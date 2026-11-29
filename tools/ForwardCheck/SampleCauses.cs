@@ -44,7 +44,7 @@ internal sealed class SampleCauses
         }
     }
 
-    public void Record(Hole hole, SampleCauseCounts counts)
+    public string Record(Hole hole, SampleCauseCounts counts)
     {
         var effect = hole.Effect is { IsEdge: false } reference ? Graph.Effect(reference.Occurrence) : null;
         string layer = Recover.Reason(hole.Layer.ToString(), hole.Obligation);
@@ -79,6 +79,7 @@ internal sealed class SampleCauses
         }
         else key = SampleCauseCounts.Pattern(layer, hole.What, hole.Reason);
         counts.Add(key, hole.What + "：" + hole.Reason, address, hole.Derived, usage);
+        return key;
     }
 
     private static bool IsUnnamedCall(NativeEffect e) => e.Detail.StartsWith("未命名的调用：", StringComparison.Ordinal)

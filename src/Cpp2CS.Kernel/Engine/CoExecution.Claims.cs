@@ -46,9 +46,8 @@ public sealed partial class CoExecution
         public readonly HashSet<EffectRef> Touched = [], After = [];
         public readonly HashSet<BlockId> Before = [];
         public readonly SortedSet<string> Rows = new(StringComparer.Ordinal);
-        /// <summary>能到达落点所在块的块；在环上的块。</summary>
+        /// <summary>能到达落点所在块的块。</summary>
         public required bool[] Reaching;
-        public required bool[] Cyclic;
         public int Landings;
         public bool Peeking;
         /// <summary>被消费的分支所在的块；被占用的块末上、在某条路径上走过而没被占用的出口。</summary>
@@ -63,6 +62,7 @@ public sealed partial class CoExecution
     }
 
     private ClaimRun? run;
+    private Side? claimEntry;
 
     internal static ImmutableArray<Passing>? ConventionOrReason(MethodShape method, out Passing? result, out string reason)
     {
@@ -99,22 +99,7 @@ public sealed partial class CoExecution
                     if (exit.Kind == ExitKind.Target && reaching[exit.Target.Index]) { reaching[b] = changed = true; break; }
             }
         }
-        // 在环上的块：沿至少一条边能回到自己。
-        var cyclic = new bool[reaching.Length];
-        for (int b = 0; b < cyclic.Length; b++)
-        {
-            var seen = new bool[cyclic.Length];
-            var pending = new Stack<int>();
-            pending.Push(b);
-            while (pending.Count > 0 && !cyclic[b])
-                foreach (var exit in snapshot.Terminator(new BlockId(pending.Pop())).Exits)
-                {
-                    if (exit.Kind != ExitKind.Target) continue;
-                    if (exit.Target.Index == b) cyclic[b] = true;
-                    else if (!seen[exit.Target.Index]) { seen[exit.Target.Index] = true; pending.Push(exit.Target.Index); }
-                }
-        }
-        var run = new ClaimRun { Claim = claim, Template = template, OwnOnly = ownOnly, Reaching = reaching, Cyclic = cyclic };
+        var run = new ClaimRun { Claim = claim, Template = template, OwnOnly = ownOnly, Reaching = reaching };
         foreach (var effect in claim.Occupied)
         {
             if (effect.IsEdge) { run.Edges.Add(effect.Edge); run.Terminators.Add(effect.Block); }
@@ -172,7 +157,8 @@ public sealed partial class CoExecution
         }
         if (context.InitializerOf is { } initialized) conditions = conditions.WithInitialized(initialized);
         var none = ImmutableDictionary<int, int>.Empty;
-        Explore(new State(new Side(native.Entry, 0, NativeEntryEnvironment(host, convention), none), new Side(template.Entry, 0, env, none),
+        claimEntry = new Side(template.Entry, 0, env, none);
+        Explore(new State(new Side(native.Entry, 0, NativeEntryEnvironment(host, convention), none), claimEntry,
             conditions, Epoch: 1, Serial: 0, [], [], EntryMemory(convention, returned))
         {
             Trail = new Trail(false, [], [], [], [], 1, false, false, []),
@@ -196,6 +182,15 @@ public sealed partial class CoExecution
         trail = state.Trail!;
         switch (onNative.Kind)
         {
+            case EventKind.LoopHead:
+                // 首次由窗口内进入头时，核对本次到达，也核对从其后任意一圈到达落点的路径。
+                Explore(ContextAtHead(state with
+                {
+                    Template = claimEntry!, Inner = null,
+                    Trail = new Trail(false, [], [], [], [], state.Epoch, false, false, trail.Outside),
+                }));
+                Explore(state with { Native = state.Native with { Arrived = false } });
+                return;
             case EventKind.Fork:
                 ForkClaim(state, onNative);
                 return;
@@ -429,7 +424,7 @@ public sealed partial class CoExecution
             var first = Machine(ref probe, inner: false);
             if (first.Kind == EventKind.Throw && probe.Trail!.Tail) kind = first.Exception;
         }
-        catch (Refuted)
+        catch (Refuted e) when (e.Verdict != Verdict.Budget)
         {
             // 这一臂上有读不懂的东西：它不是只抛出尾。随后正式走这一臂时同一个原因会再次出现并成为反驳。
         }

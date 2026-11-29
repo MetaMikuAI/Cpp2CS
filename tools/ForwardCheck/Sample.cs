@@ -24,6 +24,7 @@ internal static class Sample
         public SampleCauseCounts? Causes { get; set; }
         public Dictionary<string, Group> Holes { get; set; } = [];
         public string? First { get; set; }
+        public string? FirstCause { get; set; }
         public string? Error { get; set; }
         public string? Endpoint { get; set; }
         public string? FirstNativeOperation { get; set; }
@@ -38,6 +39,8 @@ internal static class Sample
         public Item Item => item;
         public Result Result = new();
         public bool Lifted, Complete, Written, Timeout;
+        public bool? HasLoop;
+        public int IrreducibleEdges;
         public int? Effects;
         public int Covered;
         public double Milliseconds;
@@ -53,6 +56,11 @@ internal static class Sample
                 default:
                     string[] fields = message.Split(' ');
                     if (fields[0] == "效果") Effects = int.Parse(fields[1], CultureInfo.InvariantCulture);
+                    else if (fields[0] == "环")
+                    {
+                        HasLoop = fields[1] == "1";
+                        IrreducibleEdges = int.Parse(fields[2], CultureInfo.InvariantCulture);
+                    }
                     else if (fields[0] == "选中") Covered = int.Parse(fields[1], CultureInfo.InvariantCulture);
                     else throw new InvalidDataException($"未知工作进程消息 {message}");
                     break;
@@ -222,7 +230,8 @@ internal static class Sample
             if (rowsPath != null)
                 File.WriteAllLines(rowsPath, records.Take(plan.Count).Select(r => JsonSerializer.Serialize(new
                 {
-                    r.Item.Key, r.Item.Address, r.Complete, r.Status, r.Result.First, r.Result.FirstNativeOperation, r.Result.Error, r.Effects, r.Result.Causes
+                    r.Item.Key, r.Item.Address, r.Complete, r.Status, r.HasLoop, r.IrreducibleEdges, r.Result.First,
+                    r.Result.FirstCause, r.Result.FirstNativeOperation, r.Result.Error, r.Effects, r.Result.Endpoint, r.Result.Causes
                 })));
             if (causes)
             {

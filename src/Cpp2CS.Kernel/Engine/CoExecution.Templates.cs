@@ -73,12 +73,13 @@ public sealed partial class CoExecution
         }
         catch (Refuted refuted)
         {
-            return new(refuted.Verdict, refuted.Message, engine.paths, engine.steps, [.. engine.assumptions]);
+            return new(refuted.Verdict, engine.Failure(refuted), engine.paths, engine.steps, [.. engine.assumptions]);
         }
     }
 
     private void RunTemplates()
     {
+        RequireReducible(leftGraph!, templateGraph);
         var method = body.Method;
         var conditions = PathConditions.Empty(terms);
         ImmutableDictionary<Term, Term> leftEnv = ImmutableDictionary<Term, Term>.Empty, rightEnv = leftEnv;
@@ -108,7 +109,7 @@ public sealed partial class CoExecution
     {
         (template, templateGraph, leftTemplate, leftGraph) = (leftTemplate!, leftGraph!, template, templateGraph);
         var swapped = state with { Native = state.Template, Template = state.Native, NativeWrites = state.TemplateWrites, TemplateWrites = state.NativeWrites };
-        var reached = Template(ref swapped);
+        var reached = Template(ref swapped, left: true);
         state = swapped with { Native = swapped.Template, Template = swapped.Native, NativeWrites = swapped.TemplateWrites, TemplateWrites = swapped.NativeWrites };
         (template, templateGraph, leftTemplate, leftGraph) = (leftTemplate!, leftGraph!, template, templateGraph);
         return reached;
@@ -124,6 +125,7 @@ public sealed partial class CoExecution
         if (onRight.Kind == EventKind.Vacuous) { paths++; return; }
         if (onRight.Kind == EventKind.Fork) { Fork(state, onRight, native: false); return; }
         if (onRight.Kind == EventKind.Return && rightCaller is not null) { Resume(state, onRight, left: false); return; }
+        if (AtCut(state, onLeft, onRight)) return;
         var conditions = state.Conditions;
         switch (onLeft.Kind, onRight.Kind)
         {
@@ -256,7 +258,7 @@ public sealed partial class CoExecution
             ? new Caller(leftTemplate!, leftGraph!, call.After!, leftGraph!.Results(call.Occurrence), outer)
             : new Caller(template, templateGraph, call.After!, templateGraph.Results(call.Occurrence), outer);
         Continue(state with { Inlines = state.Inlines + 1 }, left, graph, placed!, caller,
-            new Side(graph.Entry, 0, env, ImmutableDictionary<int, int>.Empty));
+            new Side(graph.Entry, 0, env, ImmutableDictionary<int, int>.Empty) { Callee = true });
         return true;
     }
 

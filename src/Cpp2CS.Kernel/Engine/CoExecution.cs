@@ -16,7 +16,7 @@ public enum Verdict : byte
     MissingFact,
     /// <summary>缺独立关系的行：两个位置不能证明不重叠，或一次越过没有依据。</summary>
     MissingIndependence,
-    /// <summary>对应不成立，或用到了尚未实现的理论（环上的切点配对、展开路径、运行时内联体）。</summary>
+    /// <summary>对应不成立，或缺少相应的证明规则。</summary>
     Insufficient,
     /// <summary>步数预算耗尽。</summary>
     Budget,
@@ -42,7 +42,7 @@ public sealed partial class CoExecution
     private sealed class Refuted(Verdict verdict, string detail) : Exception(detail)
     {
         public Verdict Verdict => verdict;
-        /// <summary>原因是引擎还没有实现设计里的某一部分（环上的切点配对、展开出口、由跳转完成的调用）。</summary>
+        /// <summary>原因是引擎缺少相应的证明规则。</summary>
         public bool Unsupported { get; init; }
     }
 
@@ -51,7 +51,13 @@ public sealed partial class CoExecution
     /// Ended：这个位置排在一次不返回的调用之后（设计 7.5），不属于任何执行；路径在那次调用处已经结束。
     /// </summary>
     private sealed record Side(BlockId Block, int Index, ImmutableDictionary<Term, Term> Env, ImmutableDictionary<int, int> Visits,
-        ExceptionKind Thrown = ExceptionKind.None, bool Ended = false);
+        ExceptionKind Thrown = ExceptionKind.None, bool Ended = false)
+    {
+        public bool Arrived { get; init; }
+        public bool Callee { get; init; }
+        public ImmutableStack<EdgeId> Route { get; init; } = ImmutableStack<EdgeId>.Empty;
+        public ImmutableStack<BlockId> Heads { get; init; } = ImmutableStack<BlockId>.Empty;
+    }
 
     /// <summary>一次堆上的写入，以及写入之后本侧的内存版本。</summary>
     private readonly record struct Store(Term Address, Term Value, Term Version, TypeShape? Type);
@@ -68,6 +74,8 @@ public sealed partial class CoExecution
         ImmutableList<Store> NativeWrites, ImmutableList<Store> TemplateWrites, PrivateMemory? Memory)
     {
         public Inner? Inner { get; init; }
+        public ImmutableStack<Invariant> Cuts { get; init; } = ImmutableStack<Invariant>.Empty;
+        public bool Inducting { get; init; }
         public ImmutableDictionary<Term, Term> Objects { get; init; } = ImmutableDictionary<Term, Term>.Empty;
         public ImmutableDictionary<Term, TypeShape> ObjectTypes { get; init; } = ImmutableDictionary<Term, TypeShape>.Empty;
         public ImmutableDictionary<Term, Term> Exposed { get; init; } = ImmutableDictionary<Term, Term>.Empty;
@@ -85,7 +93,7 @@ public sealed partial class CoExecution
     private enum Role : byte { Native, Template, Inner }
 
     /// <summary>Ended：上一个事件是一次不返回的调用，路径在那里已经结束；此后的出现与出口不属于任何执行。</summary>
-    private enum EventKind : byte { Fork, Call, Throw, Return, Initialize, Trap, Vacuous, Allocate, Landing, Departed, Ended }
+    private enum EventKind : byte { Fork, Call, Throw, Return, Initialize, Trap, Vacuous, Allocate, Landing, Departed, Ended, LoopHead, LoopExit }
 
     private sealed record Event(EventKind Kind)
     {
@@ -161,7 +169,7 @@ public sealed partial class CoExecution
         }
         catch (Refuted refuted)
         {
-            return new(refuted.Verdict, refuted.Message, engine?.paths ?? 0, engine?.steps ?? 0, [.. engine?.assumptions ?? []]);
+            return new(refuted.Verdict, engine?.Failure(refuted) ?? refuted.Message, engine?.paths ?? 0, engine?.steps ?? 0, [.. engine?.assumptions ?? []]);
         }
     }
 
@@ -260,6 +268,7 @@ public sealed partial class CoExecution
 
     private void Run()
     {
+        RequireReducible(nativeGraph, templateGraph);
         var method = body.Method;
         var convention = Convention(method, out var returned);
         var env = ImmutableDictionary<Term, Term>.Empty;
@@ -293,6 +302,7 @@ public sealed partial class CoExecution
 
     private void Explore(State state)
     {
+        Trace(state);
         if (run is not null) { ExploreClaim(state); return; }
         if (leftTemplate is not null) { ExploreTemplates(state); return; }
         var onNative = Machine(ref state, inner: false);
@@ -307,6 +317,7 @@ public sealed partial class CoExecution
             throw new Refuted(Verdict.Insufficient, "写出的方法体在这条路径上没有定义：一步的有定义条件与路径条件矛盾");
         if (onTemplate.Kind is EventKind.Vacuous or EventKind.Ended) { paths++; return; }
         if (onTemplate.Kind == EventKind.Fork) { Fork(state, onTemplate, native: false); return; }
+        if (AtCut(state, onNative, onTemplate)) return;
         Match(state, onNative, onTemplate);
     }
 
@@ -613,16 +624,18 @@ public sealed partial class CoExecution
         return result;
     }
 
-    private Side Enter(IFlowGraph graph, Side side, Exit exit, ref State state, Role role)
+    private Side Enter(IFlowGraph graph, Side side, Exit exit, int ordinal, ref State state, Role role)
     {
         var values = Values(exit.Arguments, side, ref state, lower: role == Role.Template, foreign: role == Role.Inner);
         var parameters = graph.Parameters(exit.Target);
         var env = side.Env;
         for (int i = 0; i < parameters.Length; i++) env = env.SetItem(parameters[i], values[i]);
-        // 环上的切点配对与模拟不变式（设计 9.3）尚未实现：一条路径第二次进入同一个块时停下。
         int visits = side.Visits.GetValueOrDefault(exit.Target.Index) + 1;
-        if (visits > 1) throw new Refuted(Verdict.Insufficient, "方法里有环：切点配对尚未实现") { Unsupported = true };
-        return new Side(exit.Target, 0, env, side.Visits.SetItem(exit.Target.Index, visits));
+        return side with
+        {
+            Block = exit.Target, Index = 0, Env = env, Visits = side.Visits.SetItem(exit.Target.Index, visits),
+            Route = side.Route.Push(new(side.Block, ordinal)), Arrived = true,
+        };
     }
 
     /// <summary>块末的终结：能判定就前进并返回空；不能判定的分支返回分叉；返回与陷阱返回事件。</summary>
@@ -631,10 +644,11 @@ public sealed partial class CoExecution
         var side = role switch { Role.Native => state.Native, Role.Inner => state.Inner!.Side, _ => state.Template };
         bool lower = role == Role.Template, foreign = role == Role.Inner;
         var terminator = graph.Terminator(side.Block);
-        Side Go(Exit exit, ref State s)
+        Side Go(int ordinal, ref State s)
         {
+            var exit = terminator.Exits[ordinal];
             if (exit.Kind != ExitKind.Target) throw new Refuted(Verdict.Insufficient, $"分支的一臂直接是 {exit.Kind}");
-            return Enter(graph, side, exit, ref s, role);
+            return Enter(graph, side, exit, ordinal, ref s, role);
         }
         void Advance(Side next, ref State s) => s = Place(s, role, next);
         switch (terminator.Kind)
@@ -646,7 +660,7 @@ public sealed partial class CoExecution
                 var exit = terminator.Exits[0];
                 switch (exit.Kind)
                 {
-                    case ExitKind.Target: Advance(Go(exit, ref state), ref state); return null;
+                    case ExitKind.Target: Advance(Go(0, ref state), ref state); return null;
                     case ExitKind.Return: return new Event(EventKind.Return) { Values = Values(exit.Arguments, side, ref state, lower, foreign) };
                     case ExitKind.Trap: return new Event(EventKind.Trap);
                     // 块的最后一个出现是函数范围里的最后一条指令：对托管方法的调用在那里已经作为事件对上，路径在那次调用处结束。
@@ -659,14 +673,14 @@ public sealed partial class CoExecution
                 var condition = Value(terminator.Condition!, side, ref state, lower, foreign);
                 if (state.Conditions.Decide(condition) is bool taken)
                 {
-                    Advance(Go(terminator.Exits[taken ? 0 : 1], ref state), ref state);
+                    Advance(Go(taken ? 0 : 1, ref state), ref state);
                     if (run is not null && role == Role.Native) state = Decided(state, new EdgeId(side.Block, taken ? 0 : 1));
                     return null;
                 }
                 var forked = state;
                 return new Event(EventKind.Fork)
                 {
-                    Arms = [([(condition, true)], Go(terminator.Exits[0], ref forked)), ([(condition, false)], Go(terminator.Exits[1], ref forked))],
+                    Arms = [([(condition, true)], Go(0, ref forked)), ([(condition, false)], Go(1, ref forked))],
                 };
             }
             default:
@@ -676,7 +690,7 @@ public sealed partial class CoExecution
                 if (selector.IsConstant)
                 {
                     int chosen = selector.Value < (UInt128)last ? (int)selector.Value : last;
-                    Advance(Go(terminator.Exits[chosen], ref state), ref state);
+                    Advance(Go(chosen, ref state), ref state);
                     if (run is not null && role == Role.Native) state = Decided(state, new EdgeId(side.Block, chosen));
                     return null;
                 }
@@ -686,10 +700,10 @@ public sealed partial class CoExecution
                 for (int i = 0; i < last; i++)
                 {
                     var equal = terms.Eq(selector, terms.Constant(i, selector.Width));
-                    arms.Add(([(equal, true)], Go(terminator.Exits[i], ref forked)));
+                    arms.Add(([(equal, true)], Go(i, ref forked)));
                     others.Add((equal, false));
                 }
-                arms.Add((others.ToImmutable(), Go(terminator.Exits[last], ref forked)));
+                arms.Add((others.ToImmutable(), Go(last, ref forked)));
                 return new Event(EventKind.Fork) { Arms = arms.ToImmutable() };
             }
         }
@@ -702,19 +716,22 @@ public sealed partial class CoExecution
         var role = inner ? Role.Inner : Role.Native;
         while (true)
         {
+            Trace(state);
             Step();
             var snapshot = inner ? state.Inner!.Snapshot : native;
             IFlowGraph graph = inner ? snapshot : nativeGraph;
             var side = inner ? state.Inner!.Side : state.Native;
+            if (side.Arrived)
+            {
+                if (Arrival(ref state, role, inner ? null : nativeGraph, side) is { } boundary) return boundary;
+                side = inner ? state.Inner!.Side : state.Native;
+            }
             if (run is not null && !inner && side.Block == run.Claim.Landing.Block && side.Index == run.Claim.Landing.Index)
                 return new Event(EventKind.Landing);
             if (side.Ended) return new Event(EventKind.Ended);
             // 证明一条声明时，走进到不了落点的块就离开了它的窗口（被占用的边之后的只抛出尾除外）。
             if (run is not null && !inner && !run.Peeking && side.Index == 0 && !run.Reaching[side.Block.Index] && !state.Trail!.Tail)
                 return new Event(EventKind.Departed);
-            // 落点之前的路径经过环上的块：一次走查只代表第一次经过，后几次经过时的事实要靠切点处的归纳，尚未建立。
-            if (run is not null && !inner && side.Index == 0 && run.Cyclic[side.Block.Index])
-                throw new Refuted(Verdict.Insufficient, $"通往落点的路径经过环上的块 B{side.Block.Index}：环的处理（切点配对）尚未建立") { Unsupported = true };
             if (side.Index >= graph.OccurrenceCount(side.Block))
             {
                 if (Leave(graph, ref state, role) is { } departed) return departed;
@@ -1099,13 +1116,13 @@ public sealed partial class CoExecution
     }
 
     /// <summary>模板走到它的下一个事件。这一步使路径条件矛盾时，这条路径不存在，结果是空的事件。</summary>
-    private Event Template(ref State state)
+    private Event Template(ref State state, bool left = false)
     {
-        var reached = Advance(ref state);
+        var reached = Advance(ref state, left);
         return state.Infeasible ? new Event(EventKind.Vacuous) : reached;
     }
 
-    private Event Advance(ref State state)
+    private Event Advance(ref State state, bool left)
     {
         while (true)
         {
@@ -1131,12 +1148,18 @@ public sealed partial class CoExecution
                 state = state with { Inner = null, Template = resumed };
                 continue;
             }
+            Trace(state, swapped: left);
             Step();
             var side = state.Template;
+            if (side.Arrived)
+            {
+                if (Arrival(ref state, Role.Template, templateGraph, side) is { } boundary) return boundary;
+                side = state.Template;
+            }
             if (side.Thrown != ExceptionKind.None) return new Event(EventKind.Throw) { Exception = side.Thrown };
             if (side.Index >= templateGraph.OccurrenceCount(side.Block))
             {
-                if (Leave(templateGraph, ref state, Role.Template) is { } left) return left;
+                if (Leave(templateGraph, ref state, Role.Template) is { } departed) return departed;
                 continue;
             }
             var id = new OccurrenceId(side.Block, side.Index);
@@ -1249,6 +1272,8 @@ public sealed partial class CoExecution
         EventKind.Initialize => "类初始化",
         EventKind.Allocate => "新对象",
         EventKind.Departed => "走进到不了落点的块",
+        EventKind.LoopHead => "循环头",
+        EventKind.LoopExit => "离开循环",
         EventKind.Ended => "不返回的调用",
         _ => e.Kind.ToString(),
     };

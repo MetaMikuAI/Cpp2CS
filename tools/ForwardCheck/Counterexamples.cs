@@ -499,6 +499,14 @@ internal static class Counterexamples
             // ldarg.0; brtrue.s L; ldarg.2; ret; L: ldarg.1; ret——条件成立时返回第 1 个形参。下降把选择写成带栈上汇合的转移，
             // 核对表达式时读出的项须与真实 IL 两条路径合成的选择相同；两支互换的写法读出的项须与它不同。
             new("选择的两支不能互换", "ECMA-335 III.3.18 brtrue；语料 Control.Conditional 的真实 IL", SelectArms),
+            new("循环上界包含端点", "语料 Control.For 的 blt.s 改为 ble.s；n 为 0 时多调用一次 Opaque", () =>
+                LoopMutation(metadata, "For", 21, 0x32, 0x31, "环的去向不同")),
+            new("循环累加写到下标", "语料 Control.For 的 add 后 stloc.0 改为 stloc.1，回边上的累加器与下标均改变", () =>
+                LoopMutation(metadata, "For", 14, 0x0a, 0x0b, "切点归纳不成立")),
+            new("循环前成立的正数条件在右移后失效", "语料 Control.While 的 starg.s 改写 a；a 为 1 时下一圈退出，返回 1", () =>
+                LoopMutation(metadata, "While", 17, 0x06, 0x16, "返回值不同", positiveEntry: true)),
+            new("只有一侧回到循环头", "语料 Control.While 的 bgt.s 改跳到返回，a 为 1 时少做一次累加", () =>
+                LoopMutation(metadata, "While", 16, 0xf3, 0x00, "同一路径第二次进入")),
 
             // ---- 写法的合法性 ----
 
@@ -665,6 +673,35 @@ internal static class Counterexamples
             return missing.Count == 0 ? null : $"没有列出：{string.Join("；", missing)}（列出的是：{string.Join("；", failure.Violations)}）";
         }
         return "错误的快照通过了构造";
+    }
+
+    private static string? LoopMutation(SrmMetadata metadata, string name, int offset, byte original, byte replacement,
+        string reason, bool positiveEntry = false)
+    {
+        var module = metadata.Load("Corpus.Cases");
+        if (module?.FindTopLevel("Corpus", "Control") is not { } type) return "程序集目录缺少语料 Corpus.Control";
+        var handle = module.Md.GetTypeDefinition(type).GetMethods().Single(h =>
+            module.Md.GetString(module.Md.GetMethodDefinition(h).Name) == name);
+        var body = metadata.Body(module, MetadataTokens.GetToken(handle));
+        if (offset >= body.Code.Length || body.Code[offset] != original) return $"真实 IL 的 IL_{offset:x4} 与变异依据不符";
+        var changed = body.Code.SetItem(offset, replacement);
+        if (positiveEntry)
+        {
+            // 两侧同加入口检查：a > 0 进入原循环，否则返回 0；变异的一侧在循环出口把 r 换成 0。
+            byte[] prefix = [0x02, 0x16, 0x30, 0x02, 0x16, 0x2a];
+            body = body with { Code = [.. prefix, .. body.Code] };
+            changed = [.. prefix, .. changed];
+        }
+        var pool = new TermPool();
+        var tokens = metadata.Tokens(module, body.Method.Entity);
+        FlowGraph<TemplateEffect> Graph(ImmutableArray<byte> code, int graph) =>
+            IlExpander.Expand(body with { Code = code }, metadata.Facts, tokens, pool, graph, 64).Graph;
+        var left = Graph(body.Code, 1);
+        var control = CoExecution.Equivalent(left, Graph(body.Code, 2), body, new LayoutFacts());
+        if (control.Verdict != Verdict.Proved) return "原循环与自身未证同：" + control.Detail;
+        var mutation = CoExecution.Equivalent(left, Graph(changed, 3), body, new LayoutFacts());
+        return mutation.Verdict == Verdict.Insufficient && mutation.Detail.StartsWith(reason, StringComparison.Ordinal)
+            ? null : $"变异应反驳在“{reason}”：{mutation.Verdict} {mutation.Detail}";
     }
 
     private static string? InitLocals(SrmMetadata metadata)

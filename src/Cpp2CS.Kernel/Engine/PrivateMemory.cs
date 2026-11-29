@@ -46,6 +46,18 @@ internal sealed record PrivateMemory(TermPool Terms, ImmutableArray<PrivateMemor
         return null;
     }
 
+    internal PrivateMemory AtLoopHead()
+    {
+        Area Forget(Area area)
+        {
+            var words = ImmutableDictionary<long, Word>.Empty;
+            // 结果区可能已分段接收过返回值。整段重写前，不能假定余下的字节从未用于间接返回。
+            if (area.Kind == Kind.Result) words = words.Add(0, new(area.Bytes * 8, null, PartialResult: true));
+            return area with { UnknownInitial = true, Words = words };
+        }
+        return this with { Areas = [.. Areas.Select(Forget)] };
+    }
+
     internal Part? Locate(Term address, int bits, out string reason)
     {
         reason = "";

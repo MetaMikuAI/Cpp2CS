@@ -9,11 +9,18 @@ namespace Cpp2CS.Kernel.Sources;
 /// </summary>
 public sealed class FlowShape
 {
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IFlowGraph, FlowShape> shapes = new();
+    public static FlowShape Of(IFlowGraph graph) => shapes.GetValue(graph, static g => new FlowShape(g));
+
     public IFlowGraph Graph { get; }
     private readonly ImmutableArray<EdgeId>[] inEdges;
     private readonly int[] order;          // 块 → 逆后序序号
     private readonly int[] dominator;      // 块 → 直接支配者；入口是它自己
     private readonly bool[] loopHead;
+    private readonly Dictionary<BlockId, HashSet<BlockId>> natural = [];
+    private readonly HashSet<BlockId> irreducible = [];
+    /// <summary>可达的逆后序回边中，目标不支配源块的边数。</summary>
+    public int IrreducibleEdges { get; }
 
     public FlowShape(IFlowGraph graph)
     {
@@ -84,9 +91,50 @@ public sealed class FlowShape
         }
 
         loopHead = new bool[count];
+        var multipleEntries = new HashSet<BlockId>();
         for (int b = 0; b < count; b++)
             foreach (var edge in inEdges[b])
-                if (IsBackEdge(edge)) loopHead[b] = true;
+            {
+                if (order[edge.Source.Index] < 0 || !IsBackEdge(edge)) continue;
+                loopHead[b] = true;
+                var head = new BlockId(b);
+                if (!Dominates(head, edge.Source))
+                {
+                    IrreducibleEdges++;
+                    multipleEntries.Add(head);
+                    continue;
+                }
+                if (!natural.TryGetValue(head, out var members)) natural.Add(head, members = [head]);
+                var pending = new Stack<BlockId>();
+                pending.Push(edge.Source);
+                while (pending.TryPop(out var member))
+                {
+                    if (!members.Add(member)) continue;
+                    foreach (var predecessor in InEdges(member))
+                        if (order[predecessor.Source.Index] >= 0) pending.Push(predecessor.Source);
+                }
+            }
+        // 按原图的逆后序遍历转置图，标出含上述回边的强连通分量。分量外的声明仍可独立证明。
+        if (multipleEntries.Count != 0)
+        {
+            var seen = new bool[count];
+            foreach (int b in reverse)
+            {
+                if (seen[b]) continue;
+                var region = new List<BlockId>();
+                var pending = new Stack<BlockId>();
+                pending.Push(new(b));
+                while (pending.TryPop(out var block))
+                {
+                    if (seen[block.Index]) continue;
+                    seen[block.Index] = true;
+                    region.Add(block);
+                    foreach (var incomingEdge in InEdges(block))
+                        if (order[incomingEdge.Source.Index] >= 0) pending.Push(incomingEdge.Source);
+                }
+                if (region.Any(multipleEntries.Contains)) irreducible.UnionWith(region);
+            }
+        }
     }
 
     private int Intersect(int a, int b)
@@ -108,6 +156,9 @@ public sealed class FlowShape
 
     /// <summary>循环头：某条回边的目标。</summary>
     public bool IsLoopHead(BlockId block) => loopHead[block.Index];
+
+    internal bool InNaturalLoop(BlockId head, BlockId block) => natural[head].Contains(block);
+    internal bool InIrreducibleRegion(BlockId block) => irreducible.Contains(block);
 
     /// <summary>a 是否支配 b（含 a 等于 b）。</summary>
     public bool Dominates(BlockId a, BlockId b)

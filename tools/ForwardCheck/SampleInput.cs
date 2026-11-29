@@ -111,11 +111,15 @@ internal sealed class SampleInput
         void Failure(string layer, string reason)
         {
             result.Hole(layer, reason);
-            result.Causes?.Add(SampleCauseCounts.Pattern(layer, "", reason), reason, item.Address);
+            result.FirstCause = SampleCauseCounts.Pattern(layer, "", reason);
+            result.Causes?.Add(result.FirstCause, reason, item.Address);
         }
         var lift = target.Lift(item.Address);
         if (lift.Snapshot is not { } snapshot) { Failure("前端", lift.Reason ?? "未产出快照"); return; }
         progress("提升");
+        var shape = Cpp2CS.Kernel.Sources.FlowShape.Of(snapshot);
+        bool hasLoop = snapshot.Blocks.Any(b => shape.IsLoopHead(b.Id));
+        progress($"环 {(hasLoop ? 1 : 0)} {shape.IrreducibleEdges}");
         var entity = new EntityRef(EntityKind.Method, item.Key);
         MethodShape host;
         try { host = metadata.Method(entity); }
@@ -163,7 +167,11 @@ internal sealed class SampleInput
                         _ => snapshot[site.Occurrence].Kind.ToString(),
                     };
                 var diagnosis = new SampleCauses(view);
-                foreach (var hole in body.Holes) diagnosis.Record(hole, counts);
+                foreach (var hole in body.Holes)
+                {
+                    string cause = diagnosis.Record(hole, counts);
+                    if (hole == first) result.FirstCause = cause;
+                }
             }
             return;
         }

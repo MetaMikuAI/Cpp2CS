@@ -155,7 +155,7 @@ public sealed class EffectGraph
     {
         Snapshot = snapshot;
         Host = host;
-        Shape = new FlowShape(snapshot);
+        Shape = FlowShape.Of(snapshot);
         terms = snapshot.Terms;
         placed = new PlacedGraph(snapshot);
         int count = snapshot.BlockCount;

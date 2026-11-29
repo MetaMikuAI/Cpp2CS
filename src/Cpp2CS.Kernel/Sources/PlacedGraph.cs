@@ -11,6 +11,8 @@ namespace Cpp2CS.Kernel.Sources;
 public sealed class PlacedGraph : IFlowGraph
 {
     private readonly IFlowGraph inner;
+    private FlowShape? shape;
+    internal FlowShape Shape => shape ??= FlowShape.Of(inner);
     private readonly ImmutableArray<Term>[][] operands;
     private readonly Terminator[] terminators;
 

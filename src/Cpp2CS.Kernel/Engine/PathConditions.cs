@@ -77,6 +77,30 @@ public sealed class PathConditions
     public bool Initialized(EntityRef type) => initialized.Contains(type);
     public PathConditions WithInitialized(EntityRef type) => new(terms, literals, constants, initialized.Add(type), immutable, upper);
 
+    /// <summary>切点处只保留与携带值、读取无关的条件，以及已经触发的类初始化。</summary>
+    internal PathConditions AtLoopHead(HashSet<Term> generalized)
+    {
+        var memo = new Dictionary<Term, bool>();
+        bool Stable(Term t)
+        {
+            if (memo.TryGetValue(t, out bool stable)) return stable;
+            return memo[t] = (t.IsConstant || !generalized.Contains(t))
+                && t is not { Kind: TermKind.Attribute, Attribute.Value: KernelAttributes.Load or KernelAttributes.LoadAfter
+                    or KernelAttributes.FrameWord or KernelAttributes.ImageWord or KernelAttributes.ExposedContent or KernelAttributes.ArgumentCopy
+                    or KernelAttributes.RgctxTable }
+                && t.Operands.All(Stable);
+        }
+        return new(terms, literals.RemoveRange(literals.Keys.Where(t => !Stable(t))),
+            constants.RemoveRange(constants.Keys.Where(t => !Stable(t))), initialized, ImmutableDictionary<Term, int>.Empty,
+            upper.RemoveRange(upper.Keys.Where(t => !Stable(t))));
+    }
+
+    internal bool Implies(PathConditions invariant) =>
+        invariant.initialized.IsSubsetOf(initialized)
+        && invariant.literals.All(p => Decide(p.Key) == p.Value)
+        && invariant.constants.All(p => Same(p.Key, p.Value))
+        && invariant.upper.All(p => UpperBound(p.Key) is { } bound && bound <= p.Value);
+
     /// <summary>
     /// 登记一个运行时不可变的位置：它上面的读取与历元无关。已有文字、等式与上界里这个位置上的读取换成与历元无关的写法，键随之更新；
     /// 换写之后两条文字成了同一个条件而取值相反、成了与取值相反的常量，或同一个项等于两个不同的常量，说明这组条件不能同时成立，返回空。
