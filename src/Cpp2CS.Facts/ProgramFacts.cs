@@ -37,9 +37,11 @@ public sealed class ProgramFacts : ILiftingFacts
 
     public CallSignature? Signature(ulong target) => Calls.Signature(target);
 
+    // 登记只给出整指针宽度的定址读取所指的实体。是否已经安装及是否可改写由使用方另证。
     public UsageSlot? ReadUsage(Expr? value) => value is Load { Address: Const address } read
         && read.Width == ImageContract.PointerBits && address.Width == read.Width ? Usages.At(address.Value) : null;
 
+    // 注册身份即使无法给出统一 ABI，也不能把入口当作匿名的外提代码。
     public bool HasKnownCallIdentity(ulong target) =>
         EntriesAt(target).Length != 0 || Helpers.At(target) is { Kind: not HelperKind.Unknown };
 

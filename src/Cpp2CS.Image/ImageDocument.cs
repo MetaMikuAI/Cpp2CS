@@ -38,6 +38,7 @@ public sealed class ImageDocument
     public IReadOnlyList<CodeRelocation> CodeRelocations { get; }
     private readonly int maximumRelocationSize;
     private (ulong Start, ulong End)[] startupWrites = [];
+    private ImageSection? readOnlyRelocatedPointerSection;
 
     /// <summary>ELF PT_GNU_EH_FRAME 指向的 .eh_frame_hdr 虚拟地址。</summary>
     public ulong? EhFrameHeader { get; private init; }
@@ -118,6 +119,10 @@ public sealed class ImageDocument
     public ulong? FixedReadOnlyPointer(ulong address) => address % (ulong)PointerSize == 0
         && RelocatedPointer(address) is { } pointer && !SymbolSlots.ContainsKey(address) && !Imports.ContainsKey(address)
         && ReadOnlyData(address, PointerSize, relocatedPointer: true) ? pointer : null;
+
+    /// <summary>该地址是否为只经加载器重定位写入、初始化后只读的间接指针槽（如 ELF .got 中的 RELRO 重定位项）。</summary>
+    public bool IsReadOnlyRelocatedPointerSlot(ulong address) =>
+        readOnlyRelocatedPointerSection is { } section && section.Contains(address) && FixedReadOnlyPointer(address) is not null;
 
     public bool IsWritableMetadataStorage(ulong address, int size)
     {
@@ -426,6 +431,7 @@ public sealed class ImageDocument
             EhFrameHeader = ehFrameHeader,
             RelroRanges = relroRanges,
             Sections = sections.OrderBy(x => x.Address).ToArray(),
+            readOnlyRelocatedPointerSection = sections.FirstOrDefault(s => s.Name == ".got"),
             Exports = exports,
             Imports = imports,
             NeededLibraries = neededLibraries.Distinct(StringComparer.Ordinal).ToArray(),

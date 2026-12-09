@@ -3,8 +3,14 @@ using System.Collections.Concurrent;
 namespace Cpp2CS.Front.Arm64;
 
 /// <summary>
-/// ARM64 运行时辅助函数身份提供者（W6 实现）：识别托管代码调用的非托管目标。
-/// 依据：PLT 导入、il2cpp_* 导出跳板链、固定结构与指纹、元数据槽位解码器、异常构造闭包。
+/// 识别托管代码（il2cpp 节）调用的非托管目标（W6 提供者实现）。依据只用代码与符号事实，不读调试信息：
+/// 1. PLT 导入名；
+/// 2. il2cpp_* 导出：从导出与候选各自沿“细跳板”（首条为 B，或至多 8 条且只有一次调用的包装）前进，链路相交即同一实现；
+/// 3. 异常：闭包内有函数以 ("System", "XxxException") C 字符串构造异常；若同时到达 Raise 则为 Throw，否则 GetException。
+///    Throw 还要求函数本身不返回（没有 ret，也不以 B/BR 跳到会返回的函数）：会返回的是条件抛出（判空、越界、类型检查、icall 解析），
+///    其中只认精确形态 "cbz x0 → 抛出 NRE；ret"（未内联的判空，NullCheck），其余记为 Unknown；
+/// 4. 元数据槽位初始化：调用点以 X0 传槽地址，包装、完整解码发布函数和分派表均与独立具名实现核对。
+/// 识别不出的目标保持 Unknown 并按调用点数排序报告，不按启发式强行命名。
 /// </summary>
 public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDirectory
 {
@@ -71,6 +77,9 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
         return batch;
     }
 
+    /// <summary>
+    /// targets：托管代码调用的、没有托管所有者的目标及调用点数；slotAddressesBeforeCall：目标 → BL 前实际将已知元数据槽地址写入 X0 的次数。
+    /// </summary>
     public static RuntimeHelpers Identify(CodeMap map, CodeScan scan, RuntimeStructLayout layout,
         IReadOnlyDictionary<ulong, int> targets, IReadOnlyDictionary<ulong, int> slotAddressesBeforeCall)
     {
@@ -141,6 +150,7 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
             var depth = 0;
             foreach (var hop in Chain(address))
             {
+                // 语义导出优先于一般导出；同为语义导出时取离导出更近者
                 if (!exportChains.TryGetValue(hop, out var existing) || (existing.Kind == HelperKind.Export && kind != HelperKind.Export)
                     || (existing.Kind != HelperKind.Export && kind != HelperKind.Export && depth < existing.Depth))
                     exportChains[hop] = (kind, name, depth);
@@ -149,6 +159,7 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
         }
     }
 
+    /// <summary>沿细跳板前进：入口即 B，或至多 ThinLimit 条且恰有一次调用/尾调用、无其他引用的包装。</summary>
     private IEnumerable<ulong> Chain(ulong address)
     {
         var seen = new HashSet<ulong>();
@@ -163,11 +174,13 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
 
     private ulong? Thin(ulong address)
     {
+        // 导出跳板可以没有独立的展开表入口，首条无条件跳转仍给出完整的目标证据。
         if (map.Word(address) is { } first && A64.IsB(first)) return A64.Imm26Target(first, address);
         var index = map.EntryIndex(address);
         if (index < 0) return null;
         var function = map.Functions[index];
         if (function.Size > ThinLimit * 4) return null;
+        // 导出 API 外层常有 catch(...) 落地块，其中的 __cxa_begin_catch/__cxa_end_catch/terminate 不算包装的调用
         var refs = scan.Of(index).ToArray().Where(r => !IsExceptionPlumbing(r.Target)).ToArray();
         return refs.Length == 1 && refs[0].Kind is RefKind.Call or RefKind.TailCall ? refs[0].Target : null;
     }
@@ -177,6 +190,7 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
 
     private string? ImportAt(ulong target) => map.At(target) is { Region: CodeRegion.Plt, Import: var name } ? name : null;
 
+    /// <summary>函数内的指令字（勘误补丁已还原）。</summary>
     private IEnumerable<(ulong Pc, uint Word)> Words(ulong address, int limit)
     {
         var function = map.At(address);
@@ -199,6 +213,8 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
         return HelperKind.Unknown;
     }
 
+    // GenericMethod::GetGenericVirtualMethod(slot,requested) 将 slot 定义、class_inst、requested.method_inst
+    // 组成三指针键并传给 GetMethod(key,true)。只归零该 BL 的重定位，指令、两个分支、返回和其他字节均需匹配。
     private bool GenericMethodKey(ulong entry) => GenericMethodKey(entry, map.Image, map.At, map.Word);
 
     internal static bool GenericMethodKey(ulong entry, ImageDocument image, Func<ulong, CodeFunction?> rangeAt, Func<ulong, uint?> wordAt)
@@ -208,6 +224,7 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
             && lookup != entry;
     }
 
+    // 仅归零已经验证为 BL 的重定位；返回每个真实被调目标供具体契约独立验证。
     private ulong[]? MatchRuntimeBody(ulong entry, int size, ReadOnlySpan<int> offsets, string digest) =>
         MatchRuntimeBody(entry, size, offsets, digest, map.Image, map.At, map.Word);
 
@@ -231,6 +248,7 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
         return System.Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)) == digest ? targets : null;
     }
 
+    // 只穿过首条就是无条件跳转的入口，保证进入目标时仍使用原实参。
     public ulong? DirectBody(ulong entry)
     {
         var seen = new HashSet<ulong>();
@@ -242,6 +260,7 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
         return null;
     }
 
+    /// <summary>结构规则：只依赖精确偏移与固定指令序列，命中的都写明依据。</summary>
     private (HelperKind Kind, string? Detail, string Evidence)? Structural(ulong target, ulong[] chain)
     {
         var body = chain[^1];
@@ -272,6 +291,7 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
             && CheckedByteArrayBody(words) && calls is [var bounds]
             && InternalCall(bounds) is { Kind: HelperKind.Throw, Detail: "System.IndexOutOfRangeException" })
             return (HelperKind.ReadByteArray, null, "完整函数按数组长度检查下标，越界时抛出 IndexOutOfRangeException，否则读取一个字节并返回");
+        // ARM64 引用 CAS：独占读写重试、完整屏障、GC 写屏障，最后返回交换前的引用。
         if (words is [0xa9bf4ffe, 0xc85ffc08, 0xeb02011f, 0x540000a1, 0xc809fc01, 0x35ffff89,
             0x52800029, 0x14000003, 0xd5033f5f, 0x2a1f03e9, 0xd5033bbf, 0x7100013f, 0x9a881053,
             var barrierCall, 0xaa1303e0, 0xa8c14ffe, 0xd65f03c0]
@@ -279,6 +299,7 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
             && A64.IsBl(barrierCall) && calls is [var writeBarrier] && BarrierAt(writeBarrier) is { Destination: 0, StoredValue: null })
             return (HelperKind.CompareExchangeReference, null, "ldaxr/stlxr 比较交换重试；dmb ish；GC 写屏障；返回旧引用");
         var imports = calls.Select(ImportAt).Where(n => n is not null).ToArray();
+        // 证明传给 __cxa_throw 的就是入口 x0 指向的托管异常。RTTI 名或不返回本身不能说明异常的来源。
         if (RethrowsInput(body, words) && chain.SkipLast(1).All(ForwardsException))
             return (HelperKind.Rethrow, null, "以无析构回调的 Il2CppExceptionWrapper 重新抛出原实参 x0");
         if (words is [0xf81f0ffe, var begin, var terminate] && A64.IsBl(begin) && A64.IsBl(terminate)
@@ -288,8 +309,10 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
             return (HelperKind.UnwindResume, null, "不返回的 libunwind 入口同时引用自身名与恢复展开失败的精确诊断");
         if (InitializesClassLayout(target))
             return (HelperKind.InitializedTypeInfo, null, $"同一 klass 传给具名用点确定的初始化实现 0x{classLayoutInitializer:x}；异常句柄非零时取异常重抛，正常返回原 klass");
+        // cbz x0, ...（0xB4000000 | imm19 << 5 | Rt=0）出现在前 6 条：空对象直接返回
         if (calls.Length >= 1 && KindAt(calls[0]) == HelperKind.IsAssignableFrom && words.Take(6).Any(w => (w & 0xFF00001F) == 0xB4000000))
             return (HelperKind.IsInst, null, $"空对象直接返回，否则调用 is_assignable_from 实现 0x{calls[0]:x}");
+        // parent 与 offset 必须来自 x1(FieldInfo)，使仅接受 x0(FieldInfo) 的静态字段访问器保留独立语义。
         if (map.At(body) is { Region: CodeRegion.Runtime, ExceptionRegions.Length: 0, Size: 32 } fieldBody && fieldBody.Start == body
             && words is [0xf9400828, 0xb9801829, 0xb9402908, 0x8b090009, 0xd100412a, 0x7100011f, 0x9a8aa120, 0xd65f03c0]
             && chain.All(h => h == body || map.Word(h) is { } word && A64.IsB(word)))
@@ -299,6 +322,7 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
 
     private ulong? interfaceSlowPath, genericVirtualResolver;
 
+    /// <summary>ldr xA, [x0, #klass]; ldr xB, [xA, #image]; ldr x0, [xB, #assembly]; b 实现。</summary>
     private bool ExecutingAssemblyBody(ulong address)
     {
         if (map.Word(address) is not { } klass || map.Word(address + 4) is not { } image || map.Word(address + 8) is not { } assembly
@@ -322,6 +346,7 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
         return ExceptionFacts.TypeName(map.Image, A64.AdrpPage(page, entry + 16) + A64.AddImmediate(offset)) == ExceptionFacts.WrapperName;
     }
 
+    /// <summary>动态库解析器分别报告库和入口查找失败，并支持当前进程域中的动态符号。只穿过不改变实参的尾跳。</summary>
     public bool IsImportResolver(ulong entry) => importResolvers.GetOrAdd(entry, target => DirectBody(target) is { } body
         && References(body, "__InternalDynamic") && References(body, "Unable to load DLL '")
         && References(body, "Unable to find an entry point named '") && References(body, "'. Tried the following entry points: "));
@@ -360,6 +385,7 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
                 return new(target, e.Kind, e.Kind == HelperKind.Export || e.Kind == HelperKind.VirtualMethodLookup ? e.Export : null,
                     $"跳板链 {string.Join(" → ", chain.TakeWhile(h => h != hop).Append(hop).Select(h => $"0x{h:x}"))} 与导出 {e.Export} 相交", calls);
             }
+        // 没有独立展开表项的参数搬运跳板不在 Thin 的调用索引内。
         if (BarrierAt(target) is { } wrapper)
             return BarrierHelper(null, wrapper);
         foreach (var hop in chain.Skip(1))
@@ -381,6 +407,7 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
             if (raises && CanReturn(target, 2))
             {
                 var head = Words(target, 2).Select(x => x.Word).ToArray();
+                // cbz x0, 抛出路径；ret
                 if (exceptions[0] == "System.NullReferenceException" && head is [var cbz, var ret] && (cbz & 0xFF00001F) == 0xB4000000 && A64.IsRet(ret))
                     return new(target, HelperKind.NullCheck, null, "cbz x0 → 抛出 NullReferenceException，否则 ret（未内联的判空）", calls);
                 return new(target, HelperKind.Unknown, null,
@@ -402,6 +429,7 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
         }
     }
 
+    /// <summary>函数可能返回：含 ret 或 BR，或以 B 跳出自身范围到可能返回的函数（depth 用尽时按可能返回处理）。</summary>
     private bool CanReturn(ulong address, int depth)
     {
         if (map.At(address) is not { } function) return true;
@@ -413,6 +441,7 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
         return false;
     }
 
+    /// <summary>从 address 出发，经直接调用与尾调用可达的小函数集合（含自身），深度与规模受限。</summary>
     private List<ulong> Closure(ulong address)
     {
         var result = new List<ulong>();

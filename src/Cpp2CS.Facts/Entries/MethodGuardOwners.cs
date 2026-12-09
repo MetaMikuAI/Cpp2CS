@@ -28,6 +28,7 @@ public sealed class MethodGuardOwners
         }
     }
 
+    // 当前方法的独占读写已从 CFG 核对。符号归属还需排除其他方法和重定位持有该地址。
     public string? DeclaredOwner(ulong entry, ulong flag, ulong read, ulong set)
     {
         var image = scan.Functions.Image;
@@ -41,6 +42,7 @@ public sealed class MethodGuardOwners
             foreach (var candidate in fast)
             {
                 if (candidate == expectedRead || candidate == expectedSet) continue;
+                // 线性配对可能来自另一臂。仅当这条指令在所有来路都访问另一地址时，才能排除该冲突。
                 if (scan.Functions.At(candidate.Site) is not { } containing) return null;
                 var proved = scan.FixedDataReferences(containing.Start)
                     .Where(r => r.Site == candidate.Site && r.Kind == candidate.Kind && r.Size == candidate.Size).ToArray();

@@ -5,23 +5,30 @@ namespace Cpp2CS.Front.Arm64;
 
 using Storage = Cpp2CS.Ir.Storage;
 
-/// <summary>全程序 ARM64 异常事实检查（不改变 helper 分类、异常边或恢复判定）。</summary>
+/// <summary>全程序异常事实。只增加检查；不改变 helper 分类、异常边或恢复判定。</summary>
 public static class ExceptionFacts
 {
     public const string WrapperName = "22Il2CppExceptionWrapper";
     public const string ThrowWrapperCheck = "eh.E1.throw-wrapper";
     public const string SelectorWrapperCheck = "eh.E2.selector-wrapper";
 
+    /// <summary>
+    /// 托管异常总以析构回调为空的 Il2CppExceptionWrapper 抛出、以 wrapper catch 捕获（全映像检查 E1、E2 均通过）。
+    /// 成立时结束 catch 不会再次抛出托管异常。
+    /// </summary>
     public static bool WrapperWithoutDestructor(FactChecks checks) =>
         checks.All.Any(c => c.Name == ThrowWrapperCheck && c.Passed) && checks.All.Any(c => c.Name == SelectorWrapperCheck && c.Passed);
 
     public sealed record ThrowSite(ulong Entry, ulong Site, CodeRegion Region, bool CalledByManaged, bool ThrowHelperPath, ulong? TypeInfo, ulong? Destructor, string? Name);
 
+    /// <summary>检查真正传给 __cxa_throw 的 x1，不能以“函数引用过 wrapper 名”替代实参证明。</summary>
     public static ThrowSite[] Throws(CodeMap map, CodeScan scan, IHelperDirectory helpers)
     {
         var result = new List<ThrowSite>();
         var targets = map.Functions.Where(f => f.Import == "__cxa_throw").Select(f => f.Start).ToHashSet();
         if (map.Image.Exports.TryGetValue("__cxa_throw", out var implementation)) targets.Add(implementation);
+        // Raise/Rethrow 也有只含一次调用的导出/包装；顺着唯一调用走到真正抛出点。
+        // 多调用函数不任意选一条路，仍由全映像逐点普查报告其所有直接 __cxa_throw。
         var paths = new HashSet<ulong>();
         var roots = helpers.Helpers.Values.Where(h => h.Kind is HelperKind.Raise or HelperKind.Rethrow or HelperKind.Throw).Select(h => h.Address).ToList();
         if (map.Image.Exports.TryGetValue("il2cpp_raise_exception", out var raise)) roots.Add(raise);
@@ -69,6 +76,7 @@ public static class ExceptionFacts
                 else if ((w & 0xffe0ffe0) == 0xaa0003e0) // MOV Xd, Xm（ORR Xd, XZR, Xm）
                     registers[A64.Rd(w)] = ((w >> 16) & 31) == 31 ? 0 : registers[(w >> 16) & 31];
                 else if (A64.IsUnsignedOffsetAccess(w) && A64.IsStore(w) || w == A64.Nop) { }
+                // 未列出的指令全部失效，不能借近邻引用跨越调用、分支、写回访存或未知写寄存器。
                 else Array.Clear(registers);
                 registers[31] = null;
             }
@@ -76,6 +84,8 @@ public static class ExceptionFacts
         return result.ToArray();
     }
 
+    // 全程序见证中有将 RTTI 提到循环外的 callee-saved 寄存器。只对直线证明失败处，
+    // 沿全部原生前驱（含 LSDA 边）反查同一个常量；未知跳转/写入/入口值一律拒绝。
     private static ulong? AcrossBlocks(CodeMap map, CodeFunction function, ulong site)
     {
         var predecessors = new Dictionary<ulong, List<ulong>>();
@@ -92,6 +102,7 @@ public static class ExceptionFacts
             var statements = new List<Stmt>();
             Arm64Lifter.Lift(pc, w, statements);
             decoded.Add(pc, statements);
+            // 单指令语义同时决定前驱和寄存器定义。未知控制流不能给出完整的到达路径。
             if (A64.IsTrap(w)) continue;
             switch (statements.LastOrDefault())
             {
@@ -113,6 +124,7 @@ public static class ExceptionFacts
             foreach (var pc in previous)
             {
                 var statements = decoded[pc];
+                // HINT 空间还包括指针认证等带隐式寄存器写入的扩展，只有真正的 NOP 可作无写入证明。
                 if (statements.Any(s => s is Opaque or Nop { Text: not "prfm" }) && map.Word(pc) != A64.Nop) return null;
                 if (statements.Any(s => s is Call) && state.Register is not (>= 19 and <= 28)) return null;
                 var writes = statements.OfType<Assign>().Where(a => a.Target == Storage.Gpr(state.Register)).ToArray();
@@ -158,6 +170,7 @@ public static class ExceptionFacts
                     total++;
                     if (action.Filter < 0) { typed.Add($"0x{function.Start:x}: filter {action.Filter}"); continue; }
                     var slot = action.TypeInfo;
+                    // 本映像使用 indirect 类型表：必须由加载器重定位证明槽位的内容。
                     var type = slot is > 0 ? map.Image.RelocatedPointer(slot.Value) : null;
                     if (slot == 0)
                     {

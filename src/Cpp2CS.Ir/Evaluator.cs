@@ -5,9 +5,14 @@ namespace Cpp2CS.Ir;
 /// IR 的具体解释器。用于差分测试（提升器对照 Unicorn、化简前后对照），不参与恢复流程。
 /// 未初始化的内存按地址哈希取值，便于在另一侧复现。
 /// 遇到无法求值的构造时记录 Failure 并返回 0；调用方必须检查 Failure，Failure 非空时结果无效。
+/// 调用与返回按调用方给出的返回地址存储执行：传入 <paramref name="returnLink"/> 时读写链接寄存器；
+/// <paramref name="returnLink"/> 为 null 且传入 <paramref name="stackPointer"/> 时按 <paramref name="pointerBytes"/> 压栈/出栈。
 /// </summary>
-public sealed class Evaluator
+public sealed class Evaluator(Storage? returnLink = null, Storage? stackPointer = null, int pointerBytes = 8)
 {
+    private readonly Storage? returnLink = returnLink;
+    private readonly Storage? stackPointer = stackPointer;
+    private readonly int pointerBytes = pointerBytes;
     public readonly Dictionary<Storage, UInt128> Registers = new();
     public readonly Dictionary<ulong, byte> Written = new();
     /// <summary>当前标志位 NZCV（bit3=N, bit2=Z, bit1=C, bit0=V）；为 null 表示不可求值。</summary>
@@ -36,6 +41,12 @@ public sealed class Evaluator
         UInt128 value = 0;
         for (var i = width / 8 - 1; i >= 0; i--) value = (value << 8) | ReadByte(address + (ulong)i);
         return value;
+    }
+
+    private void WriteMemory(ulong address, UInt128 value, int byteCount)
+    {
+        for (var i = 0; i < byteCount; i++)
+            Written[address + (ulong)i] = (byte)(value >> (i * 8));
     }
 
     public void Run(IReadOnlyList<Stmt> statements, ulong pc, ulong nextPc)
@@ -73,16 +84,34 @@ public sealed class Evaluator
                 NextPc = jump.Target;
                 break;
             case Call call:
-                // 与硬件对照：调用写 LR 并转移
+                // 与硬件对照：按调用约定的返回地址存储保存 nextPc 并转移
                 var target = (ulong)Eval(call.Target);
-                Registers[Storage.Gpr(30)] = nextPc;
+                if (returnLink is { } callLink) Registers[callLink] = nextPc;
+                else if (stackPointer is { } callSp)
+                {
+                    var nextSp = unchecked((ulong)Get(callSp) - (ulong)pointerBytes);
+                    Registers[callSp] = nextSp;
+                    WriteMemory(nextSp, nextPc, pointerBytes);
+                }
+                else
+                {
+                    Fail("call without return address storage");
+                    break;
+                }
                 NextPc = target;
                 break;
             case IndirectJump indirect:
                 NextPc = (ulong)Eval(indirect.Target);
                 break;
             case Return:
-                NextPc = (ulong)Get(Storage.Gpr(30));
+                if (returnLink is { } retLink) NextPc = (ulong)Get(retLink);
+                else if (stackPointer is { } retSp)
+                {
+                    var currentSp = (ulong)Get(retSp);
+                    NextPc = (ulong)ReadMemory(currentSp, pointerBytes * 8);
+                    Registers[retSp] = unchecked(currentSp + (ulong)pointerBytes);
+                }
+                else Fail("return without return address storage");
                 break;
             case Nop:
                 break;

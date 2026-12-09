@@ -7,17 +7,24 @@ namespace Cpp2CS.Waist;
 
 public enum RefKind : byte
 {
+    /// <summary>直接调用。</summary>
     Call,
+    /// <summary>跳出所在函数的无条件跳转：尾调用。</summary>
     TailCall,
+    /// <summary>构造出的地址（代码指针、数据地址）。</summary>
     Address,
+    /// <summary>从定址全局位置读取。</summary>
     Load,
+    /// <summary>向定址全局位置写入。</summary>
     Store,
+    /// <summary>PC 相对地址。</summary>
     Adr,
 }
 
 /// <summary>函数内的一处代码或数据引用。Size 只对 Load/Store 有意义（访问字节宽度）。</summary>
 public readonly record struct CodeRef(ulong Site, ulong Target, RefKind Kind, byte Size)
 {
+    // 线性索引额外记录配对锚点相距的字节数。独立 CFG 得到的物理引用无需配对也能核对。
     private readonly ulong anchorOffset;
 
     public CodeRef(ulong site, ulong target, RefKind kind, byte size, ulong anchorSite) : this(site, target, kind, size) =>
@@ -29,7 +36,7 @@ public readonly record struct CodeRef(ulong Site, ulong Target, RefKind Kind, by
     public bool Equals(CodeRef other) => Site == other.Site && Target == other.Target && Kind == other.Kind && Size == other.Size;
     public override int GetHashCode() => HashCode.Combine(Site, Target, Kind, Size);
 
-    /// <summary>完整读取不可变重定位字时，返回其中保存的指针。</summary>
+    // Target 始终是原指令的地址。只有完整读取不可变重定位字时，才能取得其中保存的指针。
     public ulong? LoadedPointer(ImageDocument image) => Kind == RefKind.Load && Size == image.PointerSize
         ? image.FixedReadOnlyPointer(Target) : null;
 }
@@ -53,7 +60,7 @@ public interface ICodeScan
     IReadOnlyList<CodeRef> FixedDataReferences(ulong entry);
 }
 
-/// <summary>GC 写屏障入口参数位置契约（按 C 原型整数实参序号计）。StoredValue 为 null 表示纯通知入口。</summary>
+/// <summary>GC 写屏障入口参数位置契约（按 C 原型整数实参序号计）：入口中真正的目标地址及写入的引用。只有通知的入口不写引用（StoredValue 为 null）。</summary>
 public sealed record WriteBarrierContract(int Destination, int? StoredValue)
 {
     public int? Receiver { get; init; }
@@ -65,7 +72,7 @@ public sealed record WriteBarrierContract(int Destination, int? StoredValue)
         ArgumentPositions.Select(p => convention.IntegerArguments[p]).ToArray();
 }
 
-/// <summary>一个被托管代码调用的运行时辅助函数。</summary>
+/// <summary>一个被托管代码调用的运行时辅助函数。Evidence 说明依据；CallSites 为托管调用点数。</summary>
 public sealed record RuntimeHelper(ulong Address, HelperKind Kind, string? Detail, string Evidence, int CallSites)
 {
     public WriteBarrierContract? Barrier { get; init; }
@@ -91,12 +98,14 @@ public interface IHelperDirectory
     RuntimeHelper? At(ulong address);
 }
 
-/// <summary>一个调用目标读取与写出的寄存器及依据。</summary>
+/// <summary>一个调用目标读取与写出的寄存器，以及依据。</summary>
 public sealed record CallSignature(Storage[] Reads, Storage[] Results, string Source)
 {
     public HelperPrototype? HelperPrototype { get; init; }
+    /// <summary>托管签名中 MethodInfo* 参数的寄存器（IL2CPP 常不设置它，或原样转传调用方收到的值）。</summary>
     public Storage? MethodInfo { get; init; }
 
+    // 按物理来源重排输入。运行时导出的初次探查还会捕获原型之外的寄存器。
     public Expr[]? Capture(Call call, bool allowExtraSources = false)
     {
         if (call.Memory.Length != 0 || call.Sources.Length != call.Arguments.Length

@@ -107,6 +107,7 @@ public static class FactsBuilder
         return new(new ProgramFacts(basis), machine);
     }
 
+    /// <summary>托管代码调用的、没有托管所有者的目标：运行时 helper、导入桩，以及托管代码节中生成的无元数据函数。</summary>
     private static RuntimeHelpers IdentifyArm64Helpers(CodeMap map, CodeScan scan, RuntimeStructLayout layout,
         Registrations registrations, UsageSlots usages, FactChecks checks)
     {

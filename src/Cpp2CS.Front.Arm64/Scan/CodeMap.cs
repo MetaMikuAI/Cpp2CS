@@ -5,6 +5,7 @@ namespace Cpp2CS.Front.Arm64;
 /// <summary>
 /// Cortex-A53 勘误 843419 补丁：Site 处原指令被链接器换成 B Stub，Stub 执行 Original 后跳回 Site+4。
 /// AdrpPageOffset：Site 之前 1–4 条内最近一条 ADRP 的页内偏移；没有 ADRP 为 null。
+/// 本映像中这一偏移集中在 0xFF8/0xFFC（勘误条件本身）与 0x020/0x024（同一条件整体后移 0x28 字节）两簇。
 /// </summary>
 public sealed record ErratumPatch(ulong Site, ulong Stub, uint Original, int? AdrpPageOffset);
 
@@ -173,6 +174,7 @@ public sealed class CodeMap : IFunctionDirectory
                 else if (A64.IsB(w) && !patches.ContainsKey(pc))
                 {
                     var target = A64.Imm26Target(w, pc);
+                    // 函数内跳转不是入口证据；只有跳出所在函数的 B 才算
                     var owner = Owner(pc);
                     if (owner < 0 || !list[owner].Contains(target)) Candidate(target, "b");
                 }

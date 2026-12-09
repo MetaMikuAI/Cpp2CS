@@ -2,7 +2,7 @@
 namespace Cpp2CS.Facts;
 
 /// <summary>一个运行时元数据槽位（v27+ 全局变量，初值为编码令牌，运行时替换为指针）。</summary>
-/// <summary>LoadingFunctions：直接读取槽位内容的函数数；AddressingFunctions：取得槽位地址（经 GOT 或 ADRP+ADD）的函数数。</summary>
+/// <summary>LoadingFunctions：直接读取槽位内容的函数数；AddressingFunctions：取得槽位地址（经只读重定位指针槽或取址引用）的函数数。</summary>
 public sealed record UsageSlot(ulong Address, Usage Usage, int LoadingFunctions, int AddressingFunctions)
 {
     public bool HasDirectWrite { get; init; }
@@ -13,8 +13,8 @@ public sealed record UsageSlot(ulong Address, Usage Usage, int LoadingFunctions,
 
 /// <summary>
 /// 元数据槽位表。以托管代码对槽位的引用为锚：被引用且初值能按 ((kind&lt;&lt;29)|(index&lt;&lt;1))+1 解码的位置即槽位。
-/// 本映像以 PIC 方式经 GOT 访问全局变量：ADRP+LDR 读出 .got 项（RELATIVE 重定位给出槽位地址），
-/// 再把槽位地址交给初始化 helper 或从中读取运行时指针；因此引用分为直接（ADRP+LDR/ADD 到槽位）与经 GOT 两类。
+/// PIC 映像可经只读重定位指针槽读出槽位地址，再把槽位地址交给初始化 helper 或从中读取运行时指针；
+/// 因此引用分为直接访问槽位与经只读重定位指针槽间接取址两类。
 /// 另对可写数据节逐字扫描可解码的值，用于核对（只被扫描到而无代码引用的，单独列出，不并入槽位表）。
 /// </summary>
 public sealed class UsageSlots
@@ -22,7 +22,7 @@ public sealed class UsageSlots
     public required IReadOnlyDictionary<ulong, UsageSlot> Slots { get; init; }
     /// <summary>可写数据中可解码、但没有托管代码引用的位置。</summary>
     public required IReadOnlyDictionary<ulong, Usage> UnreferencedDecodable { get; init; }
-    /// <summary>调用目标 → BL 前一条确实将槽地址写入 X0 的调用点数（含 GOT 重定位）。</summary>
+    /// <summary>调用目标 → 调用前确实将槽地址放入首个参数寄存器的调用点数（含经只读重定位指针槽）。</summary>
     public required IReadOnlyDictionary<ulong, int> SlotAddressBeforeCall { get; init; }
 
     public UsageSlot? At(ulong address) => Slots.GetValueOrDefault(address);
@@ -52,12 +52,11 @@ public sealed class UsageSlots
             }
         }
 
-        var got = image.Section(".got");
         ulong? SlotOf(CodeRef reference)
         {
             if (reference.Kind is not (RefKind.Load or RefKind.Address)) return null;
             var target = reference.Target;
-            if (reference.Kind == RefKind.Load && reference.Size == size && got?.Contains(target) == true)
+            if (reference.Kind == RefKind.Load && reference.Size == size && image.IsReadOnlyRelocatedPointerSlot(target))
             {
                 if (reference.LoadedPointer(image) is not { } pointer) return null;
                 target = pointer;
@@ -82,6 +81,7 @@ public sealed class UsageSlots
                     continue;
                 }
                 if (SlotOf(r) is not { } slot) continue;
+                // 经只读重定位指针槽或取址引用得到的是槽位地址；直接读槽位得到的是槽位内容。
                 var bucket = r.Kind == RefKind.Load && slot == r.Target ? loads : addresses;
                 if (!bucket.TryGetValue(slot, out var set)) bucket[slot] = set = [];
                 set.Add(i);

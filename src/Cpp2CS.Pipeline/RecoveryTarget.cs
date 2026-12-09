@@ -15,6 +15,7 @@ public sealed record RecoveryTarget(MethodRef Instance, ulong Entry)
 
     public static RecoveryTarget Find(ProgramFacts facts, ulong entry, string name) => Find(facts.Model, entry, name);
 
+    /// <summary>清单每行给出入口和方法名，同址重载可再用程序集和定义令牌定位。</summary>
     public static RecoveryTarget[] ReadList(ProgramModel model, TextReader reader, bool forInspection = false)
     {
         var seen = new HashSet<MethodDef>();
@@ -26,6 +27,7 @@ public sealed record RecoveryTarget(MethodRef Instance, ulong Entry)
         }).ToArray();
     }
 
+    /// <summary>注册见证须指明实际实例；允许同一定义的不同原生入口或布局。</summary>
     public static RecoveryTarget[] ReadRegisteredList(ProgramModel model, TextReader reader)
     {
         var seen = new HashSet<(MethodDef, ulong, string)>();
@@ -50,6 +52,7 @@ public sealed record RecoveryTarget(MethodRef Instance, ulong Entry)
             number++;
             if (line.Length == 0 || line.StartsWith('#')) continue;
             var fields = line.Split('\t');
+            // execute 也可重放旧式带诊断尾列的清单；四列正式身份一经指明就必须与元数据匹配。
             if (allowAnnotations && fields.Length > 2 && !(fields.Length == 4 &&
                 (fields[2].EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
                  || uint.TryParse(Hex(fields[3]), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var id)
@@ -102,6 +105,7 @@ public sealed record RecoveryTarget(MethodRef Instance, ulong Entry)
         if (bindings.Length == 1) return new(bindings[0], entry);
         if (!selectDefinition)
             throw new InvalidDataException($"0x{entry:x} 处的开放名称 {name} 对应多个注册布局，请指定具体实例名：\n{string.Join("\n", bindings.Select(m => $"  0x{entry:x}\t{m}\t{m.Method.Owner.Assembly}\t0x{m.Method.Token:x8}").Order(StringComparer.Ordinal))}");
+        // 恢复定义沿用自动选取时的固定见证。完整发布由全部实例和无布局绑定的开放证明共同裁定。
         var witness = MethodEntries.SelectDefinition(bindings.Select(m => new NativeMethodEntry(m, entry)));
         return new(witness.Instance, entry);
     }

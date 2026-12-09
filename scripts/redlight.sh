@@ -101,6 +101,8 @@ for base in ("src", "tests"):
 
 # --- Helpers for scanning C# source files ---
 ARCH_FREE_PROJECTS = [
+    "Cpp2CS.Ir",
+    "Cpp2CS.Waist",
     "Cpp2CS.Machine",
     "Cpp2CS.Facts",
     "Cpp2CS.Kernel.Vocabulary",

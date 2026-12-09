@@ -14,21 +14,18 @@ public interface IImageContract
     int PointerBits => DataLayout.PointerBits;
     ulong PreferredBase => Image.PreferredBase;
 
-    /// <summary>常量内存 address 处 width 位的值（含只读重定位槽，如 RELRO GOT）；非常量内存返回 null。</summary>
+    /// <summary>常量内存 address 处 width 位的值（含只经重定位写入的只读指针槽）；非常量内存返回 null。</summary>
     ulong? ConstantAt(ulong address, int width);
 }
 
 /// <summary>基于 <see cref="ImageDocument"/> 的标准映像视图实现。</summary>
 public sealed class ImageView : IImageContract
 {
-    private readonly ImageSection? got;
-
     public ImageView(ImageDocument image, RuntimeStructLayout? runtimeLayout = null, string versionSeries = "2022.3")
     {
         Image = image;
         DataLayout = TargetDataLayout.For(image);
         RuntimeLayout = runtimeLayout ?? RuntimeLayoutTable.Get(DataLayout, versionSeries);
-        got = image.Section(".got");
     }
 
     public ImageDocument Image { get; }
@@ -37,7 +34,7 @@ public sealed class ImageView : IImageContract
 
     public ulong? ConstantAt(ulong address, int width)
     {
-        if (got is not null && got.Contains(address))
+        if (Image.IsReadOnlyRelocatedPointerSlot(address))
             return width == DataLayout.PointerBits ? Image.FixedReadOnlyPointer(address) : null;
         return Image.ReadConstantBits(address, width);
     }

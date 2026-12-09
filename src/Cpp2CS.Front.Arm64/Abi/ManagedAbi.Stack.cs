@@ -22,6 +22,7 @@ public sealed partial class ManagedAbi
     /// <summary>
     /// 补齐既有 Stack 分类未表达的存储位置。AAPCS64 B.4 先把大非 HFA 值替换为指针，
     /// C.6/C.17 按至少 8 字节对齐分配栈槽；隐藏 MethodInfo 是最后一个指针参数。
+    /// 寄存器分类仍由 Classify 提供；独立 AAPCS 分类器逐签名复核这些偏移。
     /// </summary>
     public StackArguments StackArguments(AbiSignature signature)
     {

@@ -6,6 +6,8 @@ namespace Cpp2CS.Front.Arm64;
 
 public sealed partial class RuntimeHelpers
 {
+    // Object::GetVirtualMethod 的 obj 和请求 MethodInfo 是已知来源。沿同一正常入边追踪空表/耗尽的回退调用、
+    // 精确命中的 vtable 项、项中的 MethodInfo 以及它作为普通返回或泛型解析器实参的用途。
     private (ulong? Interface, ulong? Generic) DispatchTargets()
     {
         if (!map.Image.Exports.TryGetValue("il2cpp_object_get_virtual_method", out var export)
@@ -49,6 +51,7 @@ public sealed partial class RuntimeHelpers
                     {
                         var from = use;
                         var exit = use.Successors[side];
+                        // SSA 复制可能留下只含物理寄存器写记录的顺序块。只读取其后继的实际 φ 行，保留机器写。
                         if (exit.Statements.Count == 0 && exit.Successors is [var next]) { from = exit; exit = next; }
                         if (NativePaths.Incoming(exit, from) is not { } row) continue;
                         if (exit.Statements.LastOrDefault() is Return { Value: { } value } && Project(value, row) == method) returnsMethod = true;

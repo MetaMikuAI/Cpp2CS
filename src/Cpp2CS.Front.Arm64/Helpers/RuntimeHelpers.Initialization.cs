@@ -12,6 +12,7 @@ public sealed partial class RuntimeHelpers
 {
     private readonly ulong? staticFieldsOffset;
 
+    // 从本映像导出读取 klass 的静态字段区。完整叶函数只能从 x0 读出一个指针，再以 x0 返回。
     private ulong? FindStaticFieldsOffset()
     {
         if (!map.Image.Exports.TryGetValue("il2cpp_class_get_static_field_data", out var entry)
@@ -24,6 +25,7 @@ public sealed partial class RuntimeHelpers
     public Symbol? StaticStorage(Symbol? basis, ulong offset) =>
         basis is { Kind: SymbolKind.Class, Value: TypeRef owner } && offset == staticFieldsOffset ? new(SymbolKind.StaticFields, owner) : null;
 
+    // 类构造的入口可以直接转入导出实现，或先对同一 klass 做 Runtime::ClassInit 的完成位检查。
     private bool ClassConstructorEntry(ulong target, ulong exported)
     {
         if (DirectBody(exported) is not { } implementation || DirectBody(target) is not { } entry) return false;
@@ -59,6 +61,7 @@ public sealed partial class RuntimeHelpers
         return Lowering.Registers(body, machine.Convention, new ConservativeCallModel(machine.Convention), new Read(X0, 64)).Count == 0 ? body : null;
     }
 
+    // 对未识别的原生包装只传递一个寄存器等式；嵌套调用的参数、内存和异常效果仍按未知调用处理。
     public bool ReturnsInputX0(ulong target) => returnsX0.GetOrAdd(target, address =>
     {
         if (DirectBody(address) is not { } entry || CallsOf(entry).Take(2).Count() != 1 || NativeBody(entry) is not { } body) return false;
@@ -66,6 +69,7 @@ public sealed partial class RuntimeHelpers
         return exits.Any(s => s is Return) && exits.All(s => s is Trap || s is Return r && r.Value == InputX0);
     });
 
+    // 丢弃 AAPCS64 非易失寄存器在本帧的保存。其他内存操作、访问顺序与控制转移都参与核对。
     private static Stmt[] BodyOf(Block block, CodeMap? map = null) => block.Statements.Where(s => !SavedRegister(s, map)).ToArray();
 
     private static bool SavedRegister(Stmt statement, CodeMap? map)
@@ -73,6 +77,7 @@ public sealed partial class RuntimeHelpers
         if (statement is not Store { Target.Width: 64, Value: Use { Width: 64, Variable: { Version: 0,
                 Storage: { Bank: Bank.Gpr, Index: >= 19 and <= 30 } reg } } } save) return false;
         if (save.Target is FrameAddress { Offset: <= -8 }) return true;
+        // 入口的 stp 同时分配帧并保存两字。第二个地址可保留为 (entrySP - n) + 8。
         if (AddressForm.Member(save.Target) is not (FrameAddress { Offset: 0 }, var displacement)
             || map == null || map.At(save.Address)?.Start != save.Address || map.Word(save.Address) is not { } pair
             || (pair & 0xffc003e0u) != 0xa98003e0u) return false;
@@ -94,17 +99,22 @@ public sealed partial class RuntimeHelpers
 
     private bool ReferencePredicate(ulong entry)
     {
+        // 完整已命名实现：读 method->genericMethod/context.method_inst/type_argv[0]，按 valuetype 分支；
+        // 值类型执行 FromIl2CppType(type,true)、InitFromCodegen，再读 klass->has_references。
         if (MatchRuntimeBody(entry, 80, [8, 44, 60], "D15F54E19B766855A33301A80EE448B01314BD2A13E7111A6AAC96D0BD264ED6")
             is not [var context, var convert, var init]) return false;
         return map.At(context) is { Size: 8, ExceptionRegions.Length: 0 } && !map.Image.HasStartupWrite(context, 8)
-            && map.Word(context) == 0x91002000 && map.Word(context + 4) == 0xd65f03c0
+            && map.Word(context) == 0x91002000 && map.Word(context + 4) == 0xd65f03c0 // &genericMethod->context
             && ClassFromTypeImplementation() is { } from && DirectBody(convert) == from && InitializesClassLayout(init)
             && map.Image.Exports.TryGetValue("il2cpp_class_has_references", out var api) && DirectBody(api) is { } reader
             && map.At(reader) is { Size: >= 40, ExceptionRegions.Length: 0 } control && control.Start == reader && !map.Image.HasStartupWrite(reader, 40)
+            // 已安装布局时具名 API 走 tbnz 快边，同样从 klass+ClassBitflags1 的低半字返回 bit 5。
             && Words(reader, 4).Select(w => w.Word).SequenceEqual([0xa9bf4ffeu, 0x91000013u | ((uint)layout.ClassBitflags1 << 10), 0x79400268u, 0x37400088u])
             && map.Word(reader + 28) == 0x53051500 && map.Word(reader + 32) == 0xa8c14ffe && map.Word(reader + 36) == 0xd65f03c0;
     }
 
+    // Class::FromSystemType 从反射对象读取 type，经 FromIl2CppType 转成 klass，初始化它，再返回该 klass。
+    // Class::IsAssignableFrom 对两个类调用同一初始化入口。这两个具名使用点限定了内部调用的角色。
     private ulong? FindClassLayoutInitializer()
     {
         var exports = map.Image.Exports;

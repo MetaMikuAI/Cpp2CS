@@ -3,6 +3,7 @@ namespace Cpp2CS.Front.Arm64;
 /// <summary>
 /// ARM64 逐函数代码引用扫描（W6 实现）。ADRP 配对：记住每个寄存器最近一次 ADRP 的页地址，
 /// 被 ADD/LDR/STR 以该寄存器为基址使用时生成引用；寄存器被改写或距离超过 64 条指令后失效。
+/// Of/All 是快速候选索引；分支改写可造成误配，非近邻引用也可能缺失。不得从未命中推断地址私有。
 /// </summary>
 public sealed partial class CodeScan : ICodeScan
 {

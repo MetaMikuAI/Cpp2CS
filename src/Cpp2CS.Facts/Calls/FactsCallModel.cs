@@ -28,6 +28,7 @@ public sealed class FactsCallModel : ICallModel
         conservative = new ConservativeCallModel(convention);
     }
 
+    /// <summary>固定 helper 的物理读写与投影共用原型，其余 ABI 按已证的原生约定捕获。</summary>
     private CallSignature? Helper(RuntimeHelper helper) => RuntimeHelperAbi.Signature(helper, convention) ?? helper.Kind switch
     {
         HelperKind.WriteBarrier when helper.Barrier is { } barrier => new(barrier.Arguments(convention), [], "gc-write-barrier"),
@@ -63,7 +64,7 @@ public sealed class FactsCallModel : ICallModel
         CallSignature? signature;
         if (entries.Length != 0) signature = Registered(entries);
         else signature = facts.Helpers.At(target) is { } helper ? Helper(helper) : null;
-        // 机器 SSA 仅捕获寄存器；栈上隐藏参数不进入 Call.Sources。
+        // 机器 SSA 仅捕获寄存器。隐藏参数的栈偏移参与共识，但不能作为 Call.Sources 中的一项。
         if (signature?.MethodInfo is { Bank: Bank.Stack }) signature = signature with { MethodInfo = null };
         return cache[target] = signature;
     }
@@ -87,6 +88,8 @@ public sealed class FactsCallModel : ICallModel
             };
             if (next is null) return null;
             if (common is null) { common = next; continue; }
+            // 机器 SSA 复制整个寄存器，参数名、签名顺序和寄存器内有效位数不改变这次读取。
+            // 返回寄存器的顺序同时用作结果编号，保留其一致性。
             if (common.MethodInfo != next.MethodInfo || !common.Results.AsSpan().SequenceEqual(next.Results)) return null;
             if (!common.Reads.AsSpan().SequenceEqual(next.Reads))
             {
