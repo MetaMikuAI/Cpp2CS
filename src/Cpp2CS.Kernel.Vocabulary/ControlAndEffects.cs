@@ -76,7 +76,7 @@ public sealed record GuardInfo(
     EdgeId ThrowEdge,
     EdgeId SurvivingEdge,
     GuardThrowKind ThrowKind,
-    string? ExceptionTypeName,
+    TypeRef? ExceptionType,
     CallSiteId? ThrowCall,
     ValueId? ThrownExceptionValue,
     RegionId ThrowRegion,

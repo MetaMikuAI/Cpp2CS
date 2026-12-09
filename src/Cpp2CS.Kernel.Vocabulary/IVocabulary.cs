@@ -11,9 +11,6 @@ public interface IVocabulary
 {
     // ---- 上下文与站点枚举 ----
 
-    /// <summary>当前正在恢复的方法签名。</summary>
-    MethodRef CurrentMethod { get; }
-
     /// <summary>目标指针字节宽度（仅用于与字宽相关的语义对齐判断，不暴露架构或 ABI 标识）。</summary>
     int PointerSize { get; }
 
