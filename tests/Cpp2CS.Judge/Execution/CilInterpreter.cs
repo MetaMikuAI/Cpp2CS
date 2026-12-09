@@ -1028,6 +1028,8 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
     private static StackValue Convert(Code code, StackValue value)
     {
         if (value.Kind == StackKind.F)
+            // K3 / ECMA-335 III.3.27 / 模板目录 §2.28：非 ovf 的浮点转整数输入越界时结果未指定，
+            // 经 Unsupported 退出本例比较（现状已满足：范围内按向零截断，越界含 NaN/±∞ 均不比较）。
             return code switch
             {
                 Code.Conv_R4 => StackValue.F32(value.Float),

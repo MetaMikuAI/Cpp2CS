@@ -85,6 +85,17 @@ internal sealed partial class StructAbi(WorldIndex index)
         else foreach (var leaf in Observable(type, bytes)) yield return leaf;
     }
 
+    /// <summary>
+    /// ECMA-335 I.8.2.1：值由字段组成；AAPCS 片可能含未指定填充，调用/返回事件只记录叶子。
+    /// K3 / ECMA-335 I.12.1.3：浮点 NaN 的符号位与载荷位不参与结果比较，任意 NaN 归一为规范静默 NaN（NaN 与 NaN 相等）。
+    /// </summary>
     public IEnumerable<ulong> Observable(TypeRef type, byte[] bytes) => Classifier.Leaves(type)
-        .Select(l => Bits(bytes.AsSpan(l.Offset, l.Size)));
+        .Select(l => CanonicalizeObservable(l.Type, Bits(bytes.AsSpan(l.Offset, l.Size))));
+
+    private ulong CanonicalizeObservable(TypeRef type, ulong bits) => index.Types.Kind(type) switch
+    {
+        TypeKind.Float when float.IsNaN(BitConverter.UInt32BitsToSingle((uint)bits)) => 0x7FC0_0000UL,
+        TypeKind.Double when double.IsNaN(BitConverter.UInt64BitsToDouble(bits)) => 0x7FF8_0000_0000_0000UL,
+        _ => bits,
+    };
 }
