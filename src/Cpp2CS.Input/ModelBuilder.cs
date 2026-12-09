@@ -97,7 +97,7 @@ namespace Cpp2CS.Input
                     _ => throw new NotSupportedException(image.Format.ToString()),
                 };
                 il2Cpp.SetProperties(metadata.Version, metadata.metadataUsagesCount);
-                var (code, registration) = FindRegistration(il2Cpp, metadata, binaryPath, image.InstructionSet);
+                var (code, registration) = FindRegistration(il2Cpp, metadata, binaryPath, image.Machine);
                 if (il2Cpp.IsDumped) throw new NotSupportedException("只支持磁盘映像，不支持内存转储");
                 var builder = new ModelBuilder(metadata, il2Cpp, image) { CodeRegistration = code, MetadataRegistration = registration };
                 return (builder.Build(il2Cpp.MapVATR<Il2CppMetadataRegistration>(registration)), builder);
@@ -116,11 +116,11 @@ namespace Cpp2CS.Input
         /// 这里从输出取回，连同最终版本号按 文件名+大小+修改时间 缓存在工作目录的 .cpp2cs/registration，之后直接以缓存值调用 Init。
         /// 以最终版本号重放 Init 与原过程等价：Init 内只有从旧版本号出发的修正分支。
         /// </summary>
-        private static (ulong Code, ulong Metadata) FindRegistration(Il2Cpp il2Cpp, Metadata metadata, string binaryPath, InstructionSet instructionSet)
+        private static (ulong Code, ulong Metadata) FindRegistration(Il2Cpp il2Cpp, Metadata metadata, string binaryPath, ImageMachine machine)
         {
             var invariant = System.Globalization.CultureInfo.InvariantCulture;
             var file = new FileInfo(binaryPath);
-            var cache = Path.Combine(".cpp2cs", "registration", $"{instructionSet}-{file.Name}-{file.Length}-{file.LastWriteTimeUtc.Ticks}.txt");
+            var cache = Path.Combine(".cpp2cs", "registration", $"{machine}-{file.Name}-{file.Length}-{file.LastWriteTimeUtc.Ticks}.txt");
             if (File.Exists(cache))
             {
                 var parts = File.ReadAllText(cache).Split(' ');

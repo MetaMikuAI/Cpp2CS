@@ -16,15 +16,15 @@ public sealed partial class ManagedTypes
         _ => false,
     };
 
-    internal bool SingleReferenceAggregate(TypeRef type) => ((type as GenericParameterRef)?.NativeAggregate ?? type) is DefinitionRef owner
+    public bool SingleReferenceAggregate(TypeRef type) => ((type as GenericParameterRef)?.NativeAggregate ?? type) is DefinitionRef owner
         && Kind(owner) == TypeKind.Struct && StorageBits(owner) == 64 && FixedFieldLayout(owner, FieldStorage.Unboxed)
         && Layouts.FixedInstanceFieldType(owner, 0, 64, FieldStorage.Unboxed) is { } field && IsReferenceType(field);
 
-    internal bool CopyableAggregate(TypeRef type) => type is DefinitionRef value && Kind(value) == TypeKind.Struct
+    public bool CopyableAggregate(TypeRef type) => type is DefinitionRef value && Kind(value) == TypeKind.Struct
         && FixedFieldLayout(value, FieldStorage.Unboxed) && Layouts.Of(value) is { HasReferences: false } && Unmanaged(value);
 
     // 一维与多维数组使用同一个元素存储区。常量位移可以指向整个元素或其中唯一的字段。
-    internal (int Size, long Index, IReadOnlyList<FieldRef> Path, TypeRef Type)? ArrayAccessAt(TypeRef element, long offset, int width)
+    public (int Size, long Index, IReadOnlyList<FieldRef> Path, TypeRef Type)? ArrayAccessAt(TypeRef element, long offset, int width)
     {
         var size = Size(element);
         if (size <= 0 || offset < long.MinValue + Layouts.DataLayout.ArrayDataOffset) return null;
@@ -35,7 +35,7 @@ public sealed partial class ManagedTypes
     }
 
     // 内存位宽在寄存器扩展之前确定。布尔最低位和按位置传递的不透明值保留各自的表示。
-    internal bool WholeElement(TypeRef element, int width) => width switch
+    public bool WholeElement(TypeRef element, int width) => width switch
     {
         -1 => SharedTypes.IsVariableSized(element),
         1 => Kind(element) == TypeKind.Bool,
@@ -53,10 +53,10 @@ public sealed partial class ManagedTypes
         }
     }
 
-    internal IEnumerable<TypeLayout?> FieldLayouts(TypeRef owner, FieldStorage area) => Layouts.FieldLayouts(owner, area);
+    public IEnumerable<TypeLayout?> FieldLayouts(TypeRef owner, FieldStorage area) => Layouts.FieldLayouts(owner, area);
 
     /// <summary>原生字段偏移可取自元数据，或按所有相关成员的已知存储布局计算。开放形参本身没有默认指针宽度。</summary>
-    internal bool FixedFieldLayout(DefinitionRef owner, FieldStorage area) => Layouts.FixedFieldLayout(owner, area);
+    public bool FixedFieldLayout(DefinitionRef owner, FieldStorage area) => Layouts.FixedFieldLayout(owner, area);
 
     /// <summary>按字节偏移和位宽求唯一字段路径。嵌套字段按值布局进入，实例字段的声明者保留基类的具体实参。</summary>
     public (IReadOnlyList<FieldRef> Path, TypeRef Type)? FieldAt(TypeRef owner, long offset, int width, FieldStorage storage = FieldStorage.Instance) =>

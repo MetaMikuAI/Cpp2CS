@@ -14,7 +14,7 @@ public sealed record PrimitiveRef(string Name) : TypeRef
 
 public sealed record DefinitionRef(TypeDef Definition, IReadOnlyList<TypeRef> Arguments) : TypeRef
 {
-    internal static DefinitionRef Open(TypeDef type) => new(type, type.OpenArguments());
+    public static DefinitionRef Open(TypeDef type) => new(type, type.OpenArguments());
 
     public bool Equals(DefinitionRef? other) => other is not null && Definition == other.Definition && Arguments.SequenceEqual(other.Arguments);
     public override int GetHashCode() => Arguments.Aggregate(Definition.Index, (h, a) => HashCode.Combine(h, a));
@@ -64,33 +64,33 @@ public sealed record GenericParameterRef(string Name, bool IsMethod, int Positio
 public static class TypeRefs
 {
     /// <summary>运行时类型身份还区分开放参数的元数据声明者。原生布局见证不改变托管类型。</summary>
-    internal static readonly IEqualityComparer<DefinitionRef> Instantiations =
+    public static readonly IEqualityComparer<DefinitionRef> Instantiations =
         EqualityComparer<DefinitionRef>.Create((a, b) => a is null ? b is null : b is not null && SameInstantiation(a, b), t => t.GetHashCode());
 
     /// <summary>实体供原生分析使用时，还须核对每个开放参数在本入口的表示。</summary>
-    internal static readonly IEqualityComparer<TypeRef> Representations = EqualityComparer<TypeRef>.Create(
+    public static readonly IEqualityComparer<TypeRef> Representations = EqualityComparer<TypeRef>.Create(
         (a, b) => ReferenceEquals(a, b) || a is not null && b is not null && SameInstantiation(a, b, native: true), t => t.GetHashCode());
 
     /// <summary>接收者的基类链上与成员声明对应的托管实例。</summary>
-    internal static DefinitionRef? DeclaringInstance(this TypeRef? receiver, TypeDef owner)
+    public static DefinitionRef? DeclaringInstance(this TypeRef? receiver, TypeDef owner)
     {
         for (var current = receiver; current is DefinitionRef d; current = d.Definition.BaseType?.Substitute(d.Arguments, []))
             if (d.Definition == owner) return d;
         return null;
     }
 
-    internal static bool HasInstantiation(this TypeRef type) => type.HasInstantiation(null);
+    public static bool HasInstantiation(this TypeRef type) => type.HasInstantiation(null);
 
-    internal static bool HasInstantiation(this TypeRef type, Func<GenericParameterRef, bool>? scope, bool requireDeclaration = true) =>
+    public static bool HasInstantiation(this TypeRef type, Func<GenericParameterRef, bool>? scope, bool requireDeclaration = true) =>
         !type.Contains(t => t is DefinitionRef d && d.Arguments.Count != d.Definition.GenericParameters.Count
             || t is GenericParameterRef g && (requireDeclaration && g.Parameter is null || scope?.Invoke(g) == false));
 
-    internal static bool SameArguments(IReadOnlyList<TypeRef> a, IReadOnlyList<TypeRef> b, bool native = false) =>
+    public static bool SameArguments(IReadOnlyList<TypeRef> a, IReadOnlyList<TypeRef> b, bool native = false) =>
         a.Count == b.Count && a.Zip(b).All(p => SameInstantiation(p.First, p.Second, native));
 
     public static bool SameInstantiation(TypeRef a, TypeRef b) => SameInstantiation(a, b, native: false);
 
-    internal static bool SameInstantiation(TypeRef a, TypeRef b, bool native) => a.Equals(b) && (a, b) switch
+    public static bool SameInstantiation(TypeRef a, TypeRef b, bool native) => a.Equals(b) && (a, b) switch
     {
         (GenericParameterRef x, GenericParameterRef y) =>
             (x.Parameter is not null ? ReferenceEquals(x.Parameter, y.Parameter) : ReferenceEquals(x, y))
@@ -109,7 +109,7 @@ public static class TypeRefs
     /// <summary>类型里出现类型形参（还没有代入实参）。</summary>
     public static bool ContainsGenericParameter(this TypeRef type) => type.Contains(t => t is GenericParameterRef);
 
-    internal static bool Contains(this TypeRef type, Func<TypeRef, bool> match) => match(type) || type switch
+    public static bool Contains(this TypeRef type, Func<TypeRef, bool> match) => match(type) || type switch
     {
         DefinitionRef d => d.Arguments.Any(a => a.Contains(match)),
         ArrayRef a => a.Element.Contains(match),
@@ -199,14 +199,14 @@ public sealed class TypeDef
     public required TypeAttributes Attributes { get; init; }
     public required bool IsValueType { get; init; }
     public required bool IsEnum { get; init; }
-    internal int ByValueTypeIndex { get; init; } = -1;
+    public int ByValueTypeIndex { get; init; } = -1;
     /// <summary>运行时元数据明确无静态构造，创建类（含泛型实例）时完成位即为 1。</summary>
-    internal bool NoNativeClassConstructor { get; init; }
-    internal bool? ImportedOrWindowsRuntime { get; init; }
+    public bool NoNativeClassConstructor { get; init; }
+    public bool? ImportedOrWindowsRuntime { get; init; }
     public TypeDef? DeclaringType { get; internal set; }
     /// <summary>本类型声明的泛型参数（嵌套类型按 CLR 规则包含外层类型的参数）。</summary>
     public IReadOnlyList<GenericParameterDef> GenericParameters { get; internal set; } = [];
-    internal IReadOnlyList<TypeRef> OpenArguments() => GenericParameters.Select(p => p.Reference(false)).ToArray();
+    public IReadOnlyList<TypeRef> OpenArguments() => GenericParameters.Select(p => p.Reference(false)).ToArray();
     public TypeRef? BaseType { get; internal set; }
     public IReadOnlyList<TypeRef> Interfaces { get; internal set; } = [];
     public IReadOnlyList<FieldDef> Fields { get; internal set; } = [];
@@ -315,7 +315,7 @@ public sealed class MethodDef
     /// <summary>ECMA-335 II.10.5.3 对精确类初始化规定的调用点。</summary>
     public bool IsReferenceConstructor => Name == ".ctor" && !IsStatic && !Owner.IsValueType;
     public bool TriggersTypeInitialization => IsStatic || Name == ".ctor" || Owner.IsValueType;
-    internal bool TriggersPreciseInitializer => TriggersTypeInitialization && Owner.HasPreciseInitializer;
+    public bool TriggersPreciseInitializer => TriggersTypeInitialization && Owner.HasPreciseInitializer;
     public bool IsAbstract => (Attributes & MethodAttributes.Abstract) != 0;
     private bool HasManagedEntry => !IsAbstract && (Attributes & MethodAttributes.PinvokeImpl) == 0;
     /// <summary>原程序集具备托管 IL 正文；同步方法也有正文。</summary>
@@ -327,7 +327,7 @@ public sealed class MethodDef
         && (ImplAttributes & (MethodImplAttributes.CodeTypeMask | MethodImplAttributes.ManagedMask
             | MethodImplAttributes.InternalCall | MethodImplAttributes.Synchronized)) == 0;
     // 调用点已唯一绑定登记本体及 ABI 时，纯 InternalCall 可直接引用原程序集保留的运行时声明。
-    internal bool CanCallRegisteredEntry => CanUseManagedBody || HasManagedEntry && ImplAttributes == MethodImplAttributes.InternalCall;
+    public bool CanCallRegisteredEntry => CanUseManagedBody || HasManagedEntry && ImplAttributes == MethodImplAttributes.InternalCall;
 
     /// <summary>派生类可以覆盖：虚方法，不是 final，所在类型也没有封闭。对其他方法 call 与 callvirt 进入同一方法体，callvirt 只多一次判空。</summary>
     public bool IsOverridable => IsVirtual && (Attributes & MethodAttributes.Final) == 0 && (Owner.Attributes & System.Reflection.TypeAttributes.Sealed) == 0;
@@ -361,9 +361,9 @@ public sealed class EventDef
 /// <summary>方法引用：泛型定义上的方法加上类与方法实参（可能为空）。</summary>
 public sealed record MethodRef(MethodDef Method, IReadOnlyList<TypeRef> TypeArguments, IReadOnlyList<TypeRef> MethodArguments)
 {
-    internal bool IsClosed => HasInstantiation(static _ => false);
+    public bool IsClosed => HasInstantiation(static _ => false);
 
-    internal bool HasInstantiation(Func<GenericParameterRef, bool>? scope = null, bool requireDeclaration = true) =>
+    public bool HasInstantiation(Func<GenericParameterRef, bool>? scope = null, bool requireDeclaration = true) =>
         MethodArguments.Count == Method.GenericParameters.Count && DeclaringType.HasInstantiation(scope, requireDeclaration)
         && MethodArguments.All(t => t.HasInstantiation(scope, requireDeclaration));
 
@@ -371,7 +371,7 @@ public sealed record MethodRef(MethodDef Method, IReadOnlyList<TypeRef> TypeArgu
         method.Owner.OpenArguments(),
         method.GenericParameters.Select(p => p.Reference(true)).ToArray());
 
-    internal bool SameInstantiation(MethodRef other, bool native = false) => Method == other.Method
+    public bool SameInstantiation(MethodRef other, bool native = false) => Method == other.Method
         && TypeRefs.SameInstantiation(DeclaringType, other.DeclaringType, native) && TypeRefs.SameArguments(MethodArguments, other.MethodArguments, native);
 
     public bool Equals(MethodRef? other) => other is not null && Method == other.Method && TypeArguments.SequenceEqual(other.TypeArguments) && MethodArguments.SequenceEqual(other.MethodArguments);
@@ -379,8 +379,8 @@ public sealed record MethodRef(MethodDef Method, IReadOnlyList<TypeRef> TypeArgu
     public TypeRef DeclaringType => new DefinitionRef(Method.Owner, TypeArguments);
 
     /// <summary>机器 ABI 分配位置之前的托管形参。值类型 this 为托管地址，静态方法从参数零开始。</summary>
-    internal int FirstArgument => Method.IsStatic ? 0 : -1;
-    internal (TypeRef Type, ParameterAttributes Attributes) Argument(int index)
+    public int FirstArgument => Method.IsStatic ? 0 : -1;
+    public (TypeRef Type, ParameterAttributes Attributes) Argument(int index)
     {
         if (index < 0) return (Method.Owner.IsValueType ? new ByRefRef(DeclaringType) : DeclaringType, 0);
         var parameter = Method.Parameters[index];
@@ -388,7 +388,7 @@ public sealed record MethodRef(MethodDef Method, IReadOnlyList<TypeRef> TypeArgu
     }
 
     /// <summary>引入调用会否多触发精确类构造。已知初始化来自原始操作或调用方入口，均须对应同一运行时类型实例。</summary>
-    internal bool AddsTypeInitialization(MethodRef caller, TypeRef? initialized = null)
+    public bool AddsTypeInitialization(MethodRef caller, TypeRef? initialized = null)
     {
         if (!Method.TriggersPreciseInitializer) return false;
         var owner = DeclaringType;
@@ -403,7 +403,7 @@ public sealed record MethodRef(MethodDef Method, IReadOnlyList<TypeRef> TypeArgu
 public sealed record FieldRef(FieldDef Field, TypeRef DeclaringType)
 {
     /// <summary>证明中使用的字段位置：元数据声明与声明类型的实际实例及原生表示必须一致。</summary>
-    internal static readonly IEqualityComparer<FieldRef> Representations = EqualityComparer<FieldRef>.Create(
+    public static readonly IEqualityComparer<FieldRef> Representations = EqualityComparer<FieldRef>.Create(
         (a, b) => ReferenceEquals(a, b) || a is not null && b is not null && a.Field == b.Field
             && TypeRefs.Representations.Equals(a.DeclaringType, b.DeclaringType), f => f.GetHashCode());
 
@@ -417,9 +417,9 @@ public enum UsageKind { TypeInfo = 1, Il2CppType = 2, MethodDef = 3, FieldInfo =
 public sealed record Usage(UsageKind Kind, uint Index, object Value)
 {
     /// <summary>字符串缓存以元数据索引分项，多个原生槽可以发布同一项。</summary>
-    internal string SlotName(ulong address) => $"0x{address:x} {Kind}[{Index}]";
-    internal string DescribeSlot(ulong address) => Value is TypeRef or MethodRef or FieldRef ? $"{SlotName(address)}（{Value}）" : SlotName(address);
-    internal string ResolutionEffect => Kind == UsageKind.StringLiteral
+    public string SlotName(ulong address) => $"0x{address:x} {Kind}[{Index}]";
+    public string DescribeSlot(ulong address) => Value is TypeRef or MethodRef or FieldRef ? $"{SlotName(address)}（{Value}）" : SlotName(address);
+    public string ResolutionEffect => Kind == UsageKind.StringLiteral
         ? $"字符串表[{Index}] 未命中时可能分配字符串。竞争发布保留先到的对象，胜者执行 GC 写屏障"
         : "冷路径可能加载元数据、分配或抛出";
 
@@ -493,7 +493,7 @@ public sealed class ProgramModel
     private HashSet<string>? repeatedLiterals;
 
     // IL2CPP 按索引缓存对象，ldstr 按文本驻留。不同索引的相同文本可能具有不同引用身份。
-    internal bool PreservesLiteralIdentity(Usage usage) => usage.Kind != UsageKind.StringLiteral
+    public bool PreservesLiteralIdentity(Usage usage) => usage.Kind != UsageKind.StringLiteral
         || usage.Value is string text && !LazyInitializer.EnsureInitialized(ref repeatedLiterals, () =>
     {
         var seen = new HashSet<string>(StringComparer.Ordinal);

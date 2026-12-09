@@ -2,6 +2,12 @@ using Cpp2CS.Image;
 
 namespace Cpp2CS.Model;
 
+/// <summary>目标指令集架构。</summary>
+public enum InstructionSet { Arm64, X64 }
+
+/// <summary>目标 C++ / 运行时 ABI。</summary>
+public enum TargetAbi { Itanium, Msvc }
+
 /// <summary>由已验证的映像格式确定的 IL2CPP 目标数据布局。对象头依次保存类指针和监视器指针。</summary>
 public sealed class TargetDataLayout
 {
@@ -21,7 +27,13 @@ public sealed class TargetDataLayout
         _ => throw new NotSupportedException($"不支持的目标组合：{instructionSet}/{targetAbi}"),
     };
 
-    public static TargetDataLayout For(ImageDocument image) => For(image.InstructionSet, image.TargetAbi);
+    public static TargetDataLayout For(ImageDocument image) => (image.Format, image.Machine) switch
+    {
+        (BinaryFormat.Elf64, ImageMachine.Arm64) => ElfArm64,
+        (BinaryFormat.Elf64, ImageMachine.X64) => ElfX64,
+        (BinaryFormat.Pe64, ImageMachine.X64) => PeX64,
+        _ => throw new NotSupportedException($"不支持的映像格式与架构组合：{image.Format}/{image.Machine}"),
+    };
 
     public InstructionSet InstructionSet { get; }
     public TargetAbi TargetAbi { get; }

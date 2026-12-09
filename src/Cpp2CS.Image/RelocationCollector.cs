@@ -28,9 +28,9 @@ internal sealed class RelocationCollector(ImageReader reader, List<ImageRange> r
         tables.Add(new(name, format, offset, size, stride));
     }
 
-    public void ScanElf(InstructionSet instructionSet)
+    public void ScanElf(ImageMachine machine)
     {
-        var prefix = instructionSet == InstructionSet.Arm64 ? "AARCH64" : "X86_64";
+        var prefix = machine == ImageMachine.Arm64 ? "AARCH64" : "X86_64";
         foreach (var table in tables)
         {
             var kinds = new Dictionary<string, long>();
@@ -66,14 +66,14 @@ internal sealed class RelocationCollector(ImageReader reader, List<ImageRange> r
                 }
                 var info = reader.U64(position + 8);
                 var kind = (uint)info;
-                var size = ElfWidth(instructionSet, kind);
+                var size = ElfWidth(machine, kind);
                 if (size == 0) { Increment(kinds, $"{prefix}_NONE"); continue; }
                 Record(address, size, $"{prefix}_{kind}", position, kinds);
                 // REL 格式的加数在目标位置本身，读取时取文件内容即可，不进入表
                 if (table.Format == "RELA")
                 {
                     var addend = reader.I64(position + 16);
-                    if (instructionSet == InstructionSet.Arm64)
+                    if (machine == ImageMachine.Arm64)
                     {
                         if (kind == 1027) Pointers[address] = (ulong)addend;
                         else if (kind is 257 or 1025 or 1026) SymbolPointers[address] = ((uint)(info >> 32), addend);
@@ -194,9 +194,9 @@ internal sealed class RelocationCollector(ImageReader reader, List<ImageRange> r
             CodeRelocations.Add(new(address, size, kind, position));
     }
 
-    private static int ElfWidth(InstructionSet instructionSet, uint kind) => instructionSet switch
+    private static int ElfWidth(ImageMachine machine, uint kind) => machine switch
     {
-        InstructionSet.Arm64 => kind switch
+        ImageMachine.Arm64 => kind switch
         {
             0 => 0,
             257 or 260 or 307 or 1025 or 1026 or 1027 or 1028 or 1029 or 1030 or 1032 => 8,
@@ -207,7 +207,7 @@ internal sealed class RelocationCollector(ImageReader reader, List<ImageRange> r
             1031 => 16,
             _ => throw new NotSupportedException($"AArch64 relocation type {kind} 未支持，不能确认代码覆盖")
         },
-        InstructionSet.X64 => kind switch
+        ImageMachine.X64 => kind switch
         {
             0 => 0,
             1 or 6 or 7 or 8 or 16 or 17 or 18 or 24 or 25 or 27 or 28 or 29 or 31 or 33 or 37 => 8,
@@ -217,7 +217,7 @@ internal sealed class RelocationCollector(ImageReader reader, List<ImageRange> r
             36 => 16,
             _ => throw new NotSupportedException($"x86-64 relocation type {kind} 未支持，不能确认代码覆盖")
         },
-        _ => throw new NotSupportedException($"未支持的 ELF 指令集：{instructionSet}"),
+        _ => throw new NotSupportedException($"未支持的 ELF 机器类型：{machine}"),
     };
 
     private static void Increment(Dictionary<string, long> counts, string kind) => counts[kind] = counts.GetValueOrDefault(kind) + 1;

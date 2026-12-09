@@ -10,7 +10,7 @@ internal sealed class ElfTables
     internal ElfSection[] Sections { get; }
     internal uint ProgramCount { get; }
     internal ushort Machine { get; }
-    internal InstructionSet InstructionSet => Machine == 183 ? InstructionSet.Arm64 : InstructionSet.X64;
+    internal ImageMachine MachineKind => Machine == 183 ? ImageMachine.Arm64 : ImageMachine.X64;
 
     internal ElfTables(ImageReader reader)
     {

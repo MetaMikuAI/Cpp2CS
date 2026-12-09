@@ -5,20 +5,20 @@ public sealed record ValueProjection(IReadOnlyList<FieldRef> Path, TypeRef Type,
 {
     public bool Contains(int bit, int width) => Bit >= 0 && width > 0 && bit >= Bit && (long)bit + width <= (long)Bit + Width;
     public bool Fits(int width) => Fits(Bit, Width, width);
-    internal static bool Fits(int bit, int width, int available) => bit >= 0 && width > 0 && (long)bit + width <= available;
+    public static bool Fits(int bit, int width, int available) => bit >= 0 && width > 0 && (long)bit + width <= available;
 
     // 调用方已经验证两个投影的边界。同根的两个半开位区间接壤时没有重叠。
-    internal bool Overlaps(ValueProjection other) => Bit < (long)other.Bit + other.Width && other.Bit < (long)Bit + Width;
+    public bool Overlaps(ValueProjection other) => Bit < (long)other.Bit + other.Width && other.Bit < (long)Bit + Width;
 
     // 嵌套字段必须先落在其直接父字段内。未知偏移不能通过与父偏移相加变回正数。
-    internal int OffsetIn(int parentBit, int parentWidth) =>
+    public int OffsetIn(int parentBit, int parentWidth) =>
         parentBit >= 0 && (long)parentBit + parentWidth <= int.MaxValue && Fits(parentWidth) ? parentBit + Bit : -1;
 
-    internal ValueProjection Within(ValueProjection parent) =>
+    public ValueProjection Within(ValueProjection parent) =>
         this with { Path = [.. parent.Path, .. Path], Bit = OffsetIn(parent.Bit, parent.Width) };
 
     /// <summary>选择互不重叠的完整字段，覆盖所有候选字段实际占用的位；分离的区间之间可以有填充。</summary>
-    internal static IReadOnlyList<ValueProjection>? SelectCover(IEnumerable<ValueProjection> candidates, bool preferNarrow)
+    public static IReadOnlyList<ValueProjection>? SelectCover(IEnumerable<ValueProjection> candidates, bool preferNarrow)
     {
         var fields = candidates.OrderBy(f => f.Bit).ToArray();
         if (fields.Any(f => !f.Fits(int.MaxValue))) return null;
@@ -54,7 +54,7 @@ public sealed record ValueProjection(IReadOnlyList<FieldRef> Path, TypeRef Type,
     }
 
     /// <summary>已加载值内的连续字段片段。Bit 是片段在值中的起点；每一位必须恰好属于一个完整可取的字段。</summary>
-    internal static IReadOnlyList<(ValueProjection Field, int Bit, int Width)>? Cover(IEnumerable<ValueProjection> fields,
+    public static IReadOnlyList<(ValueProjection Field, int Bit, int Width)>? Cover(IEnumerable<ValueProjection> fields,
         int low, int width, int valueWidth)
     {
         if (!Fits(low, width, valueWidth)) return null;

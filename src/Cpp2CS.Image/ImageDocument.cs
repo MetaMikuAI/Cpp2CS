@@ -29,8 +29,7 @@ public sealed class ImageDocument
     public ReadOnlyMemory<byte> Bytes => bytes;
     public string Sha256 { get; }
     public BinaryFormat Format { get; }
-    public InstructionSet InstructionSet { get; }
-    public TargetAbi TargetAbi { get; }
+    public ImageMachine Machine { get; }
     public int PointerSize { get; }
     public ulong PreferredBase { get; }
     public IReadOnlyList<ImageRange> Ranges { get; }
@@ -144,15 +143,14 @@ public sealed class ImageDocument
     /// <summary>导出符号：ELF 动态符号表中已定义的函数，PE 导出表中的名称导出。</summary>
     public IReadOnlyDictionary<string, ulong> Exports { get; private init; } = new Dictionary<string, ulong>();
 
-    private ImageDocument(byte[] bytes, BinaryFormat format, InstructionSet instructionSet, TargetAbi targetAbi, int pointerSize, ulong preferredBase, List<ImageRange> ranges,
+    private ImageDocument(byte[] bytes, BinaryFormat format, ImageMachine machine, int pointerSize, ulong preferredBase, List<ImageRange> ranges,
         List<RelocationTableSummary> tables, List<CodeRelocation> codeRelocations)
     {
         this.bytes = bytes;
         runtimeSeries = new(() => UnityRuntimeVersion.Read(this));
         Sha256 = Convert.ToHexString(SHA256.HashData(bytes));
         Format = format;
-        InstructionSet = instructionSet;
-        TargetAbi = targetAbi;
+        Machine = machine;
         PointerSize = pointerSize;
         PreferredBase = preferredBase;
         Ranges = ranges.OrderBy(r => r.Address).ToArray();
@@ -411,7 +409,7 @@ public sealed class ImageDocument
             }
             else if (tags.GetValueOrDefault(2) != 0) throw new InvalidDataException("缺少 DT_JMPREL");
         }
-        collector.ScanElf(elf.InstructionSet);
+        collector.ScanElf(elf.MachineKind);
         var fixups = collector.Pointers;
         var imports = new Dictionary<ulong, string>();
         var slots = new Dictionary<ulong, string>();
@@ -423,7 +421,7 @@ public sealed class ImageDocument
             if (entry.Section != 0) fixups[address] = unchecked(entry.VA + (ulong)addend);
             else imports[address] = entry.Name;
         }
-        var image = new ImageDocument(reader.Bytes, BinaryFormat.Elf64, elf.InstructionSet, TargetAbi.Itanium, sizeof(ulong), ranges.Min(r => r.Address), ranges, collector.Summaries, collector.CodeRelocations)
+        var image = new ImageDocument(reader.Bytes, BinaryFormat.Elf64, elf.MachineKind, sizeof(ulong), ranges.Min(r => r.Address), ranges, collector.Summaries, collector.CodeRelocations)
         {
             EhFrameHeader = ehFrameHeader,
             RelroRanges = relroRanges,
@@ -520,7 +518,7 @@ public sealed class ImageDocument
         var exports = new Dictionary<string, ulong>(StringComparer.Ordinal);
         if (directoryCount > 0 && reader.U32(optional + 112) is var exportRva and not 0)
             ReadPeExports(reader, ranges, imageBase, exportRva, exports);
-        var image = new ImageDocument(reader.Bytes, BinaryFormat.Pe64, InstructionSet.X64, TargetAbi.Msvc, sizeof(ulong), imageBase, ranges, collector.Summaries, collector.CodeRelocations)
+        var image = new ImageDocument(reader.Bytes, BinaryFormat.Pe64, ImageMachine.X64, sizeof(ulong), imageBase, ranges, collector.Summaries, collector.CodeRelocations)
         {
             ExceptionDirectory = exceptionDirectory,
             Sections = sections,

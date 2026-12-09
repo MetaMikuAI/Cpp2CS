@@ -78,8 +78,8 @@ internal static class Program
         var summary = new
         {
             format = model.Image.Format.ToString(),
-            instructionSet = model.Image.InstructionSet.ToString(),
-            targetAbi = model.Image.TargetAbi.ToString(),
+            instructionSet = model.DataLayout.InstructionSet.ToString(),
+            targetAbi = model.DataLayout.TargetAbi.ToString(),
             metadataVersion = model.MetadataVersion,
             registrationVersion = regInfo.Version,
             codeRegistration = $"0x{regInfo.Code:x}",
@@ -96,7 +96,7 @@ internal static class Program
             JsonSerializer.Serialize(summary, new JsonSerializerOptions { WriteIndented = true }),
             new UTF8Encoding(false));
 
-        Console.WriteLine($"format={model.Image.Format} isa={model.Image.InstructionSet} abi={model.Image.TargetAbi} functions={functions.Ranges.Count} skipped={functions.Skipped.Count} entries={registrations.Entries.Count} problems={problems.Count}");
+        Console.WriteLine($"format={model.Image.Format} isa={model.DataLayout.InstructionSet} abi={model.DataLayout.TargetAbi} functions={functions.Ranges.Count} skipped={functions.Skipped.Count} entries={registrations.Entries.Count} problems={problems.Count}");
         return 0;
     }
 
