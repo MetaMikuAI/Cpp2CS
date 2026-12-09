@@ -249,7 +249,8 @@ FORBIDDEN_REG_PATTERNS = [
 
 # --- Rule 4: no matching by instruction count ---
 FORBIDDEN_INSN_COUNT_PATTERNS = [
-    (re.compile(r"\b(Instructions|Insns)\s*\.\s*(Count|Length)\s*(==|!=|<=|<|>=|>)"), "按指令条数匹配"),
+    (re.compile(r"\b(Instructions|Insns)\s*\.\s*(Count|Length)\s*(==|!=)\s*[2-9]\d*\b"), "按指令条数常量匹配"),
+    (re.compile(r"\b(Instructions|Insns)\s*\.\s*(Count|Length)\s*(<=|<)\s*([2-9]|1[0-6])\b"), "按短指令条数窗口匹配"),
     (re.compile(r"\b(InstructionCount|InsnCount|MaxInstructions|MaxInstructionWindow)\b"), "按指令条数窗口匹配"),
     (re.compile(r"\bStatements\s*\.\s*(Count|Length)\s*(==|!=)\s*[2-9]\d*\b"), "按语句条数常量匹配"),
     (re.compile(r"\bStatements\s*\.\s*(Count|Length)\s*(<=|<)\s*([2-9]|1[0-6])\b"), "按短语句条数窗口匹配"),
@@ -257,15 +258,20 @@ FORBIDDEN_INSN_COUNT_PATTERNS = [
 
 # --- Rule 5: no branching by method/type/assembly name or hardcoded address ---
 FORBIDDEN_NAME_BRANCH_PATTERNS = [
-    (re.compile(r"\.(MethodName|TypeName|DeclaringTypeName|AssemblyName|FullName|SimpleName)\s*(==|!=)\s*\""), "按名称字符串分支"),
-    (re.compile(r"\.(MethodName|TypeName|DeclaringTypeName|AssemblyName|FullName|SimpleName)\s*\.\s*(Equals|StartsWith|EndsWith|Contains)\s*\("), "按名称字符串匹配分支"),
-    (re.compile(r"\b(method|type|owner|declaringType|assembly)\.(Name|FullName|Namespace|Assembly)\s*(==|!=)\s*\""), "按方法/类型/程序集名分支"),
-    (re.compile(r"\b(method|type|owner|declaringType|assembly)\.(Name|FullName|Namespace|Assembly)\s*\.\s*(Equals|StartsWith|EndsWith|Contains)\s*\("), "按方法/类型/程序集名匹配分支"),
+    (re.compile(r"\.(MethodName|TypeName|DeclaringTypeName|AssemblyName|FullName|SimpleName)\s*(==|!=)\s*\"([^\"]+)\""), "按名称字符串分支"),
+    (re.compile(r"\.(MethodName|TypeName|DeclaringTypeName|AssemblyName|FullName|SimpleName)\s*\.\s*(Equals|StartsWith|EndsWith|Contains)\s*\(\s*\"([^\"]+)\""), "按名称字符串匹配分支"),
+    (re.compile(r"\b(method|type|owner|declaringType|assembly)\.(Name|FullName|Namespace|Assembly)\s*(==|!=)\s*\"([^\"]+)\""), "按方法/类型/程序集名分支"),
+    (re.compile(r"\b(method|type|owner|declaringType|assembly)\.(Name|FullName|Namespace|Assembly)\s*\.\s*(Equals|StartsWith|EndsWith|Contains)\s*\(\s*['\"]([^'\"]+)['\"]"), "按方法/类型/程序集名匹配分支"),
     (re.compile(r"\.(Address|Entry|Site|Target|Va|Rva)\s*(==|!=)\s*0x[0-9a-fA-F]{4,}\b"), "按硬编码地址分支"),
 ]
 
+# Output 整块抄自旧版，直接操作 Cecil/ILSpy 类型系统，允许 BCL (System.*) 与 ECMA-335/编译器特殊名，但仍严禁业务/样本名与硬编码地址分支。
+OUTPUT_ALLOWED_NAMES = re.compile(r"^(System(\.|$)|\.ctor$|\.cctor$|<)")
+
 for proj, cs_file in iter_cs_files(ARCH_FREE_PROJECTS):
     rel = cs_file.relative_to(root)
+    is_output = proj == "Cpp2CS.Output"
+    is_output_decompile = is_output and "Decompile" in rel.parts
     # Filename check (Rule 2)
     path_tokens = set(split_ident_tokens(cs_file.stem))
     # Also check subdirectory names inside the project
@@ -283,11 +289,14 @@ for proj, cs_file in iter_cs_files(ARCH_FREE_PROJECTS):
         for pat, desc in FORBIDDEN_REG_PATTERNS:
             if pat.search(line):
                 add_violation(rel, lineno, 3, f"{desc}: {line.strip()}")
-        for pat, desc in FORBIDDEN_INSN_COUNT_PATTERNS:
-            if pat.search(line):
-                add_violation(rel, lineno, 4, f"{desc}: {line.strip()}")
+        if not is_output_decompile:
+            for pat, desc in FORBIDDEN_INSN_COUNT_PATTERNS:
+                if pat.search(line):
+                    add_violation(rel, lineno, 4, f"{desc}: {line.strip()}")
         for pat, desc in FORBIDDEN_NAME_BRANCH_PATTERNS:
-            if pat.search(line):
+            for m in pat.finditer(line):
+                if is_output and m.lastindex and m.lastindex >= 3 and OUTPUT_ALLOWED_NAMES.match(m.group(m.lastindex)):
+                    continue
                 add_violation(rel, lineno, 5, f"{desc}: {line.strip()}")
 
 

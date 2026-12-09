@@ -19,7 +19,7 @@ public sealed partial class ManagedAbi(ITypeLayouts layouts, CallingConvention? 
     public TargetDataLayout DataLayout => layouts.DataLayout;
     public CallingConvention Convention { get; } = convention ?? Arm64Machine.CreateConvention();
 
-    internal static bool SharedValue(TypeRef type) => SharedTypes.IsVariableSized(type);
+    public static bool SharedValue(TypeRef type) => SharedTypes.IsVariableSized(type);
 
     public TypeKind? Kind(TypeRef type) => ValueRepresentation.Kind(type);
     public int Size(TypeRef type) => ValueRepresentation.Size(type, layouts);

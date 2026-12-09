@@ -38,7 +38,7 @@ public sealed class MethodEntries
             .Select(owner => new NativeMethodEntry(owner.Method, pair.Key)))
             .GroupBy(e => e.Instance.Method).Select(SelectDefinition).OrderBy(e => e.Instance.Method.Index);
 
-    internal static NativeMethodEntry SelectDefinition(IEnumerable<NativeMethodEntry> candidates) => candidates
+    public static NativeMethodEntry SelectDefinition(IEnumerable<NativeMethodEntry> candidates) => candidates
         .OrderBy(e => e.Instance.TypeArguments.Concat(e.Instance.MethodArguments)
             .Any(a => !ManagedTypes.IsReferenceType(a) || FieldLayouts.IsFullyShared(a)))
         .ThenBy(e => e.Address).ThenBy(e => NativeBindings.Key(e.Instance), StringComparer.Ordinal).First();
