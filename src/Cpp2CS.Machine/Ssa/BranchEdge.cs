@@ -4,7 +4,7 @@ using Cpp2CS.Machine.Flow;
 namespace Cpp2CS.Machine.Ssa;
 
 /// <summary>条件成立或不成立的一条正常边。相同目标的分支无法单凭目标块证明条件。</summary>
-internal readonly record struct BranchEdge(Block From, Block To, int Side)
+public readonly record struct BranchEdge(Block From, Block To, int Side)
 {
     public static BranchEdge? Get(Block from, Branch branch, bool truth)
     {

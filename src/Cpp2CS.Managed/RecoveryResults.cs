@@ -1,13 +1,13 @@
 namespace Cpp2CS.Managed;
 
-internal sealed record ClassTableSlot(DefinitionRef Owner, long Offset, MethodRef Method)
+public sealed record ClassTableSlot(DefinitionRef Owner, long Offset, MethodRef Method)
 {
     public bool Equals(ClassTableSlot? other) => other is not null && Offset == other.Offset && TypeRefs.Representations.Equals(Owner, other.Owner)
         && NativeBindings.MethodInstances.Equals(Method, other.Method);
     public override int GetHashCode() => HashCode.Combine(Owner, Offset, Method);
 }
 
-internal sealed record ConditionalInlineTemplate(ManagedBody Body, ClassTableSlot Slot, ulong Entry, ulong Read);
+public sealed record ConditionalInlineTemplate(ManagedBody Body, ClassTableSlot Slot, ulong Entry, ulong Read);
 
 /// <summary>未恢复之处：编号与来源独立于可读说明，派生诊断保留根因编号。</summary>
 public sealed record RecoveryHole(ulong Address, string Reason, bool Derived = false)
@@ -63,7 +63,7 @@ public sealed record MethodRecoveryResult(MethodRef Method, ulong Entry, Managed
     // 带前置条件的独立原生模板，不具有可发布定义体的含义。
     internal ConditionalInlineTemplate? ConditionalTemplate { get; init; }
     // 构造方法的每条正常返回都经过其中一次本类 RGCTX 表的实际读取。异常出口不提供此事实。
-    internal IReadOnlyList<ulong> NormalReturnClassTableWitnesses { get; init; } = [];
+    public IReadOnlyList<ulong> NormalReturnClassTableWitnesses { get; init; } = [];
 
     /// <summary>完整解码的无展开表叶函数长度。只证明原生区间，可与含洞的恢复结果并存。</summary>
     public long? DecodedLeafBytes { get; init; }

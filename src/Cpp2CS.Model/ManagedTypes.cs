@@ -77,7 +77,7 @@ public sealed partial class ManagedTypes
         && Underlying(new DefinitionRef(shared, [])).Equals(Underlying(e)) ? new DefinitionRef(shared, []) : null;
 
     /// <summary>反查入口时，共享代表及调用方开放参数的原生布局都不能唯一指认托管实参。</summary>
-    internal (bool Owner, bool Method) AmbiguousParameters(MethodRef entry, MethodRef caller)
+    public (bool Owner, bool Method) AmbiguousParameters(MethodRef entry, MethodRef caller)
     {
         if (entry.TypeArguments.Count + entry.MethodArguments.Count == 0) return default;
         var arguments = entry.TypeArguments.Concat(entry.MethodArguments);
@@ -154,7 +154,7 @@ public sealed partial class ManagedTypes
     };
 
     /// <summary>合流时两个托管引用均可赋给的类型。已知继承或接口关系时保留更具体的类型。</summary>
-    internal TypeRef? CommonReference(TypeRef a, TypeRef b)
+    public TypeRef? CommonReference(TypeRef a, TypeRef b)
     {
         if (!IsReferenceType(a) || !IsReferenceType(b)) return null;
         if (a.Equals(b)) return TypeRefs.Representations.Equals(a, b) ? a : Object;
@@ -166,7 +166,7 @@ public sealed partial class ManagedTypes
     }
 
     // 原生槽位中的同形泛型还需共享同一参数来源和布局见证。托管赋值本身不依赖该见证。
-    internal bool CanAssignRepresentation(TypeRef from, TypeRef to) =>
+    public bool CanAssignRepresentation(TypeRef from, TypeRef to) =>
         IsAssignable(from, to, native: true);
 
     /// <summary>from 的值能否不经转换赋给 to；按元数据处理继承、接口及引用实参的泛型变体。</summary>

@@ -5,7 +5,7 @@ namespace Cpp2CS.Facts;
 /// <summary>委托身份只取元数据继承链和精确签名；不能用类型名或规范共享入口代替具体类型。</summary>
 public static class DelegateFacts
 {
-    internal static MethodRef? CacheInitializer(TypeRef type) => type is DefinitionRef { Definition: { IsValueType: false, DeclaringType: not null } d } owner
+    public static MethodRef? CacheInitializer(TypeRef type) => type is DefinitionRef { Definition: { IsValueType: false, DeclaringType: not null } d } owner
         && (d.Attributes & TypeAttributes.Sealed) != 0 && d.CustomAttributes.Any(a => a.Constructor.Owner is
             { Assembly: "mscorlib.dll", FullName: "System.Runtime.CompilerServices.CompilerGeneratedAttribute" })
         && d.Fields.Any(f => f.IsStatic && (f.Attributes & FieldAttributes.InitOnly) != 0

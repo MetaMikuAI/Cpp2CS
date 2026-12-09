@@ -1,4 +1,5 @@
 using Cpp2CS.Ir;
+using Cpp2CS.Model;
 using Cpp2CS.Runtime;
 
 namespace Cpp2CS.Waist;
@@ -67,5 +68,14 @@ public sealed class CallingConvention
             _ => [],
         };
         return new(reads, results, source);
+    }
+
+    /// <summary>按 C 原型换算 libm 数学导入函数的寄存器签名。</summary>
+    public CallSignature MathCallSignature(MathImportSignature signature)
+    {
+        var args = new CArgKind[signature.Parameters.Length];
+        for (var i = 0; i < args.Length; i++)
+            args[i] = signature.IsInteger(i) ? CArgKind.Integer : CArgKind.Float;
+        return CCallSignature(args, CArgKind.Float, "libm");
     }
 }

@@ -13,6 +13,7 @@ public sealed record CodeFunction(ulong Start, ulong End, CodeRegion Region, Bou
 
     /// <summary>受保护的异常区间（call-site 到落地入口）。</summary>
     public ExceptionRegion[] ExceptionRegions { get; init; } = [];
+    public bool HasExceptionRegions => ExceptionRegions.Length > 0;
 
     /// <summary>附属片段（例如链式展开区间）。</summary>
     public FunctionRange[] Fragments { get; init; } = [];

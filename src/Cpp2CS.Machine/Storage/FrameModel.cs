@@ -153,7 +153,7 @@ public sealed class FrameModel
     public bool Unobserved(long offset, int bytes) => NoOtherRead(offset, bytes, except: null);
 
     /// <summary>唯一正常来源的精确私有栈写。只豁免消费调用的栈读，其他调用、直接读取与地址逃逸仍可观察这次写入。</summary>
-    internal Store? ExclusiveStackInput(Block block, int index, int displacement, int bytes)
+    public Store? ExclusiveStackInput(Block block, int index, int displacement, int bytes)
     {
         if (block.IsLandingPad || block.Handler is not null || displacement < 0 || bytes <= 0
             || block.Statements[index] is not Call { StackPointer: { } pointer } call || Slot(pointer) is not { } sp
@@ -635,7 +635,7 @@ public sealed class FrameModel
 }
 
 /// <summary>私有帧内存的转发：读取在每条路径上都来自同值的完整写入时，改写为该值；不再被观察的写入随之删除。</summary>
-internal static class FrameForwarding
+public static class FrameForwarding
 {
     private const int Rounds = 8;
 

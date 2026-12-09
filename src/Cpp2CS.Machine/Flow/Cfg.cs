@@ -37,7 +37,7 @@ public sealed class Block
 public sealed partial class MachineFunction
 {
     public required ulong Entry { get; init; }
-    internal AbiPiece? UnboundReceiver { get; init; }
+    public AbiPiece? UnboundReceiver { get; init; }
     internal Ir.Storage? StackPointer { get; init; }
     public required CodeFunction Range { get; init; }
     public required List<Block> Blocks { get; set; }
@@ -112,7 +112,7 @@ public sealed partial class MachineFunction
         Dead.RemoveAll(d => !reachable.Contains(d.Block) && !needed.Contains(d.Define.Target));
     }
 
-    internal static List<Block> ReversePostorder(Block entry, out HashSet<Block> seen)
+    public static List<Block> ReversePostorder(Block entry, out HashSet<Block> seen)
     {
         var order = new List<Block>();
         seen = new HashSet<Block>();
@@ -214,7 +214,7 @@ public sealed partial class MachineFunction
     }
 
     /// <summary>前驱位置对应的实际后继槽，包括同源同目标的正常边和异常边。</summary>
-    internal static int SuccessorIndex(Block to, int predecessor) =>
+    public static int SuccessorIndex(Block to, int predecessor) =>
         OppositeIndex(to.Predecessors, predecessor, to.Predecessors[predecessor].Successors, to);
 
     private static int OppositeIndex(List<Block> edges, int index, List<Block> opposite, Block match)

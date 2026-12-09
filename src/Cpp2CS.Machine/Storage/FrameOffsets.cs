@@ -3,7 +3,7 @@ using Cpp2CS.Ir;
 namespace Cpp2CS.Machine.Storage;
 
 /// <summary>相对入口 SP 的确定偏移。保留 φ/选择作为地址逃逸的阶段只登记直线别名。</summary>
-internal sealed class FrameOffsets(bool mergeAlternatives)
+public sealed class FrameOffsets(bool mergeAlternatives)
 {
     private readonly Dictionary<Variable, long> offsets = [];
 

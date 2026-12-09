@@ -132,7 +132,7 @@ public sealed partial class ManagedTypes
     }
 
     /// <summary>显式布局中从字段起点到终点的一组连续整数视图，每一位恰由选中的一个字段提供。</summary>
-    internal IReadOnlyList<ValueProjection>? IntegerFieldCover(FieldRef field, Func<FieldRef, bool> available)
+    public IReadOnlyList<ValueProjection>? IntegerFieldCover(FieldRef field, Func<FieldRef, bool> available)
     {
         if (field.DeclaringType is not DefinitionRef owner || (owner.Definition.Attributes & System.Reflection.TypeAttributes.LayoutMask)
             != System.Reflection.TypeAttributes.ExplicitLayout || Project(owner, [field]) is not { } target || Kind(target.Type) != TypeKind.Int) return null;
@@ -144,7 +144,7 @@ public sealed partial class ManagedTypes
     }
 
     /// <summary>判定存储间隙或整值写入之前，每个叶子的位范围必须已知且位于结构体内。</summary>
-    internal ValueProjection[]? BoundedProjections(DefinitionRef structure, out int width)
+    public ValueProjection[]? BoundedProjections(DefinitionRef structure, out int width)
     {
         width = StorageBits(structure);
         if (width <= 0) return null;
@@ -155,7 +155,7 @@ public sealed partial class ManagedTypes
     }
 
     /// <summary>每一位都由一个完整字段叶子覆盖。空隙、重叠和越界均不构成完整来源。</summary>
-    internal IReadOnlyList<ValueProjection>? CompleteProjections(DefinitionRef structure) =>
+    public IReadOnlyList<ValueProjection>? CompleteProjections(DefinitionRef structure) =>
         BoundedProjections(structure, out var width) is { } leaves
             ? ValueProjection.Cover(leaves, 0, width, width)?.Select(p => p.Field).ToArray() : null;
 

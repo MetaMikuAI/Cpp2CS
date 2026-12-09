@@ -35,10 +35,10 @@ public sealed record MethodHandleValue(MethodRef Method, TypeRef Type, int Width
 public sealed record StaticCallValue(MethodRef Method, TypeRef Type, int Width, bool Inlined) : ManagedValue(Type, Width);
 public sealed record NewArrayValue(ArrayRef ArrayType, ManagedValue Length) : ManagedValue(ArrayType, 64);
 /// <summary>同一对象的原生分配与实际调用的构造函数。内联构造的调用目标可能是基类。</summary>
-internal sealed record NativeConstruction(ulong Allocation, ulong Address, DefinitionRef Allocated, MethodRef Target);
+public sealed record NativeConstruction(ulong Allocation, ulong Address, DefinitionRef Allocated, MethodRef Target);
 public abstract record ConstructedValue(TypeRef Type) : ManagedValue(Type, 64)
 {
-    internal NativeConstruction? Origin { get; init; }
+    public NativeConstruction? Origin { get; init; }
 }
 public sealed record NewObjectValue(MethodRef Constructor, IReadOnlyList<ManagedValue> Arguments) : ConstructedValue(Constructor.DeclaringType)
 {

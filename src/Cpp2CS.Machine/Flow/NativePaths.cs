@@ -180,13 +180,13 @@ public static class NativePaths
         return SameRow(pad, first, second, (_, left, right) => equal(left, right));
     }
 
-    internal static bool SameExceptionContext(CodeFunction range, ulong first, ulong last)
+    public static bool SameExceptionContext(CodeFunction range, ulong first, ulong last)
     {
         return range.Contains(first) && range.Contains(last) && range.ExceptionTargetAt(first) == range.ExceptionTargetAt(last);
     }
 
     /// <summary>回溯所有到达 to 的正常路径；每条都须经过 from，且 [from, to) 中的语句均通过检查。</summary>
-    internal static bool AllBetween(MachineFunction function, StatementPoint from, StatementPoint to, Func<Stmt, bool> preserves)
+    public static bool AllBetween(MachineFunction function, StatementPoint from, StatementPoint to, Func<Stmt, bool> preserves)
     {
         if ((uint)from.Index > (uint)from.Block.Statements.Count || (uint)to.Index > (uint)to.Block.Statements.Count)
             return false;
