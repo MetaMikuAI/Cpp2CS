@@ -440,14 +440,16 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                 }
                 case Code.Stelem_Ref:
                 {
-                    // ECMA-335 III.4.27：按数组实际的元素类型检查。
+                    // K4 D1（模板目录 §2.3）：il2cpp 展开为 NullCheck → ArrayElementTypeCheck → SetAt（越界检查），
+                    // 判空之后先做元素类型检查，最后才检查下标越界。
                     var type = Primitive(Code.Stelem_Ref);
                     var value = Pop();
                     var position = Pop();
                     var array = Pop();
-                    var address = Element(side, type, position, array);
-                    if (value.Bits != 0 && side.TypeOf(array.Bits) is ArrayRef { Element: var element } && !Types.IsAssignable(side.TypeOf(value.Bits), element))
+                    var arrayRef = NotNull(array);
+                    if (value.Bits != 0 && side.TypeOf(arrayRef) is ArrayRef { Element: var element } && !Types.IsAssignable(side.TypeOf(value.Bits), element))
                         throw new CilThrow(Types.Corlib("System.ArrayTypeMismatchException"));
+                    var address = Element(side, type, position, array);
                     WriteValue(side, type, address, value);
                     break;
                 }
