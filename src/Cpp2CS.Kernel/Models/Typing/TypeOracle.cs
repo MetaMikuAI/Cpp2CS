@@ -258,7 +258,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     }
 
     // 调用绑定会替代元数据操作数；不在此消除选择条件自身的观察。
-    private Symbol? MetadataOperand(Sym value) => WholeFact<Symbol>(value, false,
+    internal Symbol? MetadataOperand(Sym value) => WholeFact<Symbol>(value, false,
         source => source switch { EntitySym e => e.Symbol, ReadSym read => LoadedEntry(read)?.Entity, _ => null }, static (a, b) => a.Equals(b));
 
     internal TypeRef? StackSlotSizeRead(ReadSym read, TypeRef? requiredTableOwner = null) => ClassLayoutRead(read, (ulong)RuntimeLayout.ClassStackSlotSize, requiredTableOwner);

@@ -74,7 +74,7 @@ public sealed partial class MachineFunction
     }
 
     /// <summary>同一图的规则与嵌套清理共用编号。已删除的定义仍用于回溯机器状态，其编号也须保留。</summary>
-    internal Variable FreshTemporary(int width)
+    public Variable FreshTemporary(int width)
     {
         nextTemporary ??= checked(Blocks.SelectMany(b => b.Statements).Concat(Dead.Select(d => d.Define))
             .SelectMany(ReferencedStorage).Where(s => s.Bank == Bank.Temp).Select(s => s.Index).DefaultIfEmpty(-1).Max() + 1);

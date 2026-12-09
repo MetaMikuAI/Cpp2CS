@@ -41,7 +41,7 @@ public static class NativeInputs
     }
 
     // 未分类的间接出口也能观察其他寄存器。原输入进入任何其他位置即拒绝，只在本路径的完整覆写处停止追踪。
-    internal static bool UnreadBeforeIndirectExit(LiftedFunction lifted, Storage input)
+    public static bool UnreadBeforeIndirectExit(LiftedFunction lifted, Storage input)
     {
         var function = lifted.Function;
         if (!lifted.Succeeded || function.Problems.Count != 0 || function.Dead.Count != 0 || function.UnresolvedIndirectJumps == 0

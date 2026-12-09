@@ -47,7 +47,13 @@ public sealed partial class MachineFunction
     public int JumpTables { get; internal set; }
     internal bool HasStackGuard { get; set; }
     public Block EntryBlock => Blocks[0];
-    internal bool ContainsBlock(Block block) => (uint)block.Index < (uint)Blocks.Count && ReferenceEquals(Blocks[block.Index], block);
+    public bool ContainsBlock(Block block) => (uint)block.Index < (uint)Blocks.Count && ReferenceEquals(Blocks[block.Index], block);
+    public Block CreateBlock(ulong start, ulong end)
+    {
+        var block = new Block(start) { End = end, Index = Blocks.Count };
+        Blocks.Add(block);
+        return block;
+    }
     /// <summary>传播删去的死定义及其所在块：机器状态里这些寄存器仍被写过，追溯某条指令处寄存器的值时需要它们。</summary>
     public List<(Block Block, Define Define)> Dead { get; } = [];
 
@@ -169,7 +175,7 @@ public sealed partial class MachineFunction
     }
 
     /// <summary>用已选定的正常入边行替换终结语句和正常出口，异常出口保留原行。</summary>
-    internal static void ReplaceNormalExits(Block head, IEnumerable<Stmt> insert, Stmt terminator,
+    public static void ReplaceNormalExits(Block head, IEnumerable<Stmt> insert, Stmt terminator,
         params (Block To, IReadOnlyDictionary<Variable, Variable> Row)[] exits)
     {
         foreach (var (to, row) in exits)

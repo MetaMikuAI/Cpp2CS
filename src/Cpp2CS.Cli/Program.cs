@@ -1,11 +1,16 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using Cpp2CS.Facts;
 using Cpp2CS.Image;
 using Cpp2CS.Input;
+using Cpp2CS.Ir;
+using Cpp2CS.Kernel.Spine;
 using Cpp2CS.Machine.Lifting;
 using Cpp2CS.Model;
 using Cpp2CS.Pipeline;
+using Cpp2CS.Runtime;
 
 namespace Cpp2CS.Cli;
 
@@ -32,6 +37,7 @@ internal static class Program
     {
         ["facts", var binary, var metadata, var output] => RunFacts(binary, metadata, output),
         ["ssa", var binary, var metadata, .. var addresses] when addresses.Length > 0 => RunSsa(binary, metadata, Hex(addresses)),
+        ["spine", var binary, var metadata, .. var options] => RunSpine(binary, metadata, options),
         _ => Usage(),
     };
 
@@ -40,13 +46,14 @@ internal static class Program
         Console.Error.WriteLine("""
             用法: cpp2cs facts <binary> <global-metadata.dat> <output>
                   cpp2cs ssa   <binary> <global-metadata.dat> <十六进制入口>...
+                  cpp2cs spine <binary> <global-metadata.dat> [--assembly <名称>]
             """);
         return 2;
     }
 
     private static ulong[] Hex(string[] options) => options
         .Where(o => o.StartsWith("0x", StringComparison.OrdinalIgnoreCase) || !o.StartsWith("--", StringComparison.Ordinal))
-        .Select(a => Convert.ToUInt64(a.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? a[2..] : a, 16))
+        .Select(a => System.Convert.ToUInt64(a.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? a[2..] : a, 16))
         .ToArray();
 
     private static int RunFacts(string binaryPath, string metadataPath, string output)
@@ -150,5 +157,117 @@ internal static class Program
             Console.Write(lifted.Function);
         }
         return 0;
+    }
+
+    private static int RunSpine(string binaryPath, string metadataPath, string[] options)
+    {
+        string? assemblyFilter = null;
+        for (var i = 0; i < options.Length; i++)
+        {
+            if (options[i] == "--assembly" && i + 1 < options.Length) assemblyFilter = options[++i];
+        }
+
+        var watch = Stopwatch.StartNew();
+        var bundle = FactsBuilder.Build(binaryPath, metadataPath, Console.Error.WriteLine);
+        var facts = bundle.Facts;
+        var types = new ManagedTypes(facts.Model, facts.Layouts);
+        var abi = facts.Base.Abi;
+        var engine = new KernelEngine(bundle.Machine, facts, types, abi);
+        var methodEntries = new MethodEntries(facts, types);
+
+        var targets = new List<(MethodRef Method, ulong Entry)>();
+        foreach (var assembly in facts.Model.Assemblies)
+        {
+            if (assemblyFilter is not null && !string.Equals(assembly.Name, assemblyFilter, StringComparison.OrdinalIgnoreCase))
+                continue;
+            foreach (var type in assembly.Types)
+            {
+                foreach (var method in type.Methods)
+                {
+                    if (methodEntries.ForDefinition(method) is { } witness)
+                        targets.Add((witness.Instance, witness.Address));
+                }
+            }
+        }
+
+        var roundDist = new SortedDictionary<int, int>();
+        var decisionDist = new Dictionary<RuleDecisionStatus, int>();
+        var succeeded = 0;
+        var failed = 0;
+        var crashed = 0;
+        var maxRounds = 0;
+        var noRuntimeMethods = 0;
+        var noRuntimeDirectCalls = 0;
+        var noRuntimeUnboundDirectCalls = 0;
+        var failureSamples = new List<string>();
+        var rejectedSamples = new List<string>();
+        var unboundSamples = new List<string>();
+
+        foreach (var (method, entry) in targets)
+        {
+            try
+            {
+                var result = engine.Run(method, entry);
+                roundDist[result.Rounds] = roundDist.GetValueOrDefault(result.Rounds) + 1;
+                if (result.Rounds > maxRounds) maxRounds = result.Rounds;
+                foreach (var d in result.Decisions)
+                {
+                    decisionDist[d.Status] = decisionDist.GetValueOrDefault(d.Status) + 1;
+                    if (d.Status is RuleDecisionStatus.Rejected or RuleDecisionStatus.Conflict && rejectedSamples.Count < 20)
+                        rejectedSamples.Add($"{method} @0x{d.Address:x} [{d.Status}] {d.CatalogId}: {d.Reason}");
+                }
+
+                if (result.Succeeded && result.GraphG is { } graph)
+                {
+                    succeeded++;
+                    var allCalls = graph.Blocks.SelectMany(b => b.Statements).OfType<Call>().ToArray();
+                    var hasRuntimeHelper = allCalls.Any(c =>
+                        c.Kind is CallKind.Indirect or CallKind.TailIndirect
+                        || (c.Target is Const t && facts.Helpers.At(t.Value) is { Kind: not HelperKind.Unknown and not HelperKind.Import }));
+                    if (!hasRuntimeHelper)
+                    {
+                        noRuntimeMethods++;
+                        foreach (var c in allCalls)
+                        {
+                            if (c.Op?.Kind == OpKind.Import) continue;
+                            if (c.Kind is CallKind.Direct or CallKind.Tail && c.Target is Const tc && facts.Registrations.BodyMethodsAt(tc.Value).Length > 0)
+                            {
+                                noRuntimeDirectCalls++;
+                                var hasIdentity = c.Resolved is not null;
+                                var sig = hasIdentity ? abi.Machine(c.Resolved!, out _) : null;
+                                var narrowed = sig is not null && sig.InputPieces()
+                                    .Where(p => p.Piece.Register.Bank is Bank.Gpr or Bank.Vec)
+                                    .All(p => c.CapturedIndex(p.Piece.Register, p.Piece.Width) >= 0);
+                                if (!hasIdentity || !narrowed)
+                                {
+                                    noRuntimeUnboundDirectCalls++;
+                                    unboundSamples.Add($"{method} -> call@0x{c.Address:x} target=0x{tc.Value:x} resolved={c.Resolved} narrowed={narrowed}");
+                                }
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    failed++;
+                    if (failureSamples.Count < 20)
+                        failureSamples.Add($"{method} (0x{entry:x}): {result.Failure?.Reason ?? "unknown"}");
+                }
+            }
+            catch (Exception ex)
+            {
+                crashed++;
+                failureSamples.Add($"CRASH {method} (0x{entry:x}): {ex.GetType().Name}: {ex.Message}");
+            }
+        }
+
+        Console.WriteLine($"targets={targets.Count} succeeded={succeeded} failed={failed} crashed={crashed} maxRounds={maxRounds} elapsed={watch.Elapsed.TotalSeconds:F2}s");
+        Console.WriteLine("rounds: " + string.Join(", ", roundDist.Select(p => $"{p.Key}={p.Value}")));
+        Console.WriteLine("decisions: " + string.Join(", ", decisionDist.OrderBy(p => p.Key).Select(p => $"{p.Key}={p.Value}")));
+        Console.WriteLine($"noRuntimeMethods={noRuntimeMethods} directCalls={noRuntimeDirectCalls} unboundOrUnnarrowed={noRuntimeUnboundDirectCalls}");
+        foreach (var s in unboundSamples) Console.WriteLine("  UNBOUND: " + s);
+        foreach (var s in rejectedSamples) Console.WriteLine("  REJECT: " + s);
+        foreach (var s in failureSamples) Console.WriteLine("  FAIL: " + s);
+        return crashed == 0 && noRuntimeUnboundDirectCalls == 0 ? 0 : 1;
     }
 }
