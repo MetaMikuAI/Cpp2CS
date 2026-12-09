@@ -22,10 +22,10 @@ public static class ManagedAccess
         || Field(types, caller.Method.Owner, field, receiver);
 
     // 组合值的目标是新的结构体局部，包括在调用方自身构造器中生成的组合值。
-    internal static bool CanComposeField(ManagedTypes types, MethodRef caller, FieldRef field) =>
+    public static bool CanComposeField(ManagedTypes types, MethodRef caller, FieldRef field) =>
         CanWriteField(caller, field, onThis: false) && Field(types, caller, field, field.DeclaringType);
 
-    internal static bool Field(ManagedTypes types, MethodRef caller, FieldRef field, TypeRef? receiver, bool requiresStorage) =>
+    public static bool Field(ManagedTypes types, MethodRef caller, FieldRef field, TypeRef? receiver, bool requiresStorage) =>
         Field(types, caller, field, receiver) && (!requiresStorage || CanWriteField(caller, field));
 
     public static bool Field(ManagedTypes types, TypeDef caller, FieldRef field, TypeRef? receiver) =>

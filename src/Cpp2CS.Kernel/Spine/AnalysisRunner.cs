@@ -1,6 +1,7 @@
 using Cpp2CS.Ir;
 using Cpp2CS.Kernel.Models;
 using Cpp2CS.Kernel.Models.Calls;
+using Cpp2CS.Kernel.Models.Effects;
 using Cpp2CS.Kernel.Models.Memory;
 using Cpp2CS.Kernel.Models.Typing;
 using Cpp2CS.Kernel.Models.Values;
@@ -66,7 +67,14 @@ internal static class AnalysisRunner
         var values = ValueModel.Build(copy, environment);
         var oracle = new TypeOracle(types, facts, method, environment.Shape, values, layout);
         var analysis = new MethodAnalysis(method, graphG.Entry, signature, copy, layout, values) { Environment = environment };
-        var typeUsePlan = new TypeUseAnalysis(analysis, oracle, isNonNullAt).Run();
+        var nonNullFacts = isNonNullAt is null ? new NonNullFacts(values, oracle) : null;
+        Func<ReadSym, bool> nonNullCheck = isNonNullAt ?? (read =>
+        {
+            var block = values.BlockOf(read.Site);
+            var idx = block.Statements.IndexOf(read.Site);
+            return idx >= 0 && nonNullFacts!.At(block, idx).Contains(SymTable.Resolve(read.Address));
+        });
+        var typeUsePlan = new TypeUseAnalysis(analysis, oracle, nonNullCheck).Run();
 
         var dominatorsG = Dominators.Compute(graphG);
         var dominatorsCopy = Dominators.Compute(copy);

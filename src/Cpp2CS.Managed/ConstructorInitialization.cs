@@ -3,9 +3,9 @@ namespace Cpp2CS.Managed;
 /// <summary>验证各可达路径上的 this 初始化与初始化前使用，不限制 C# 表达形式。</summary>
 public static class ConstructorInitialization
 {
-    internal static bool Parameterless(MethodDef method) => method is { IsReferenceConstructor: true, Parameters.Count: 0, GenericParameters.Count: 0 } && ManagedTypes.IsVoid(method.ReturnType);
+    public static bool Parameterless(MethodDef method) => method is { IsReferenceConstructor: true, Parameters.Count: 0, GenericParameters.Count: 0 } && ManagedTypes.IsVoid(method.ReturnType);
 
-    internal static MethodRef? Parameterless(DefinitionRef type) => type.Arguments.Count == 0 && type.Definition.GenericParameters.Count == 0 &&
+    public static MethodRef? Parameterless(DefinitionRef type) => type.Arguments.Count == 0 && type.Definition.GenericParameters.Count == 0 &&
         type.Definition.Methods.Where(Parameterless).ToArray() is [var ctor]
         ? MethodRef.Open(ctor) : null;
 

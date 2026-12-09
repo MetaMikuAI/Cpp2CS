@@ -4,10 +4,10 @@ using Cpp2CS.Ir;
 namespace Cpp2CS.Machine.Algebra;
 
 /// <summary>把原生分配及其后的构造合为 newobj 时，两步之间的执行与异常去向必须相容。</summary>
-internal static class AllocationPairing
+public static class AllocationPairing
 {
     /// <summary>从分配出发，每条正常路径都必须恰好到达一个已核实的构造点。互斥分支可以各自调用同一托管构造函数。</summary>
-    internal static ConstructionBlocker? PathProblem(Block source, Call allocation, Call constructor, Func<Block, Block, bool> forward,
+    public static ConstructionBlocker? PathProblem(Block source, Call allocation, Call constructor, Func<Block, Block, bool> forward,
         Func<Stmt, bool> transparent, Func<Call, bool> isConstructor, Func<Block, Call, ConstructionBlocker?> unwind)
     {
         if (allocation.Defines.FirstOrDefault() is not { } created)
@@ -51,7 +51,7 @@ internal static class AllocationPairing
         return bypassed is null ? null : new(ConstructionBlockerKind.Path, bypassed.Start, null, "有入边绕过分配或重复进入构造");
     }
 
-    internal static ConstructionBlocker? MotionProblem(CodeFunction range, IncomingPlacement arm, Call allocation, Block destination,
+    public static ConstructionBlocker? MotionProblem(CodeFunction range, IncomingPlacement arm, Call allocation, Block destination,
         Call constructor, IReadOnlySet<Variable> aliases, IReadOnlyList<Stmt> prefix)
     {
         var block = arm.Predecessor;
@@ -70,7 +70,7 @@ internal static class AllocationPairing
     }
 
     /// <summary>从合流点移回前驱末尾时，匹配实际插入位置与两条可抛出指令的 LSDA 动作和异常 φ 输入。</summary>
-    internal static bool CanPlacePair(CodeFunction range, IncomingPlacement arm, Block join, Call allocation, Call constructor)
+    public static bool CanPlacePair(CodeFunction range, IncomingPlacement arm, Block join, Call allocation, Call constructor)
     {
         var parent = arm.Predecessor;
         if (parent.End <= parent.Start || !range.Contains(parent.Start)) return false;
@@ -101,7 +101,7 @@ internal static class AllocationPairing
         or Unary or Compare or Ir.Convert or Select or Logical or Not or Extract or Insert or Flags or TestFlags or ConditionalFlags
         or Binary { Op: not (BinOp.SDiv or BinOp.UDiv or BinOp.SRem or BinOp.URem) };
 
-    internal static ConstructionBlocker? UnwindProblem(CodeFunction range, Block source, Call allocation, Block destination, Call constructor,
+    public static ConstructionBlocker? UnwindProblem(CodeFunction range, Block source, Call allocation, Block destination, Call constructor,
         Func<Variable, Variable, bool>? equal = null)
     {
         // newobj 同时承载分配（含 OOM / 类初始化）和构造的异常。两端必须有同一异常去向，

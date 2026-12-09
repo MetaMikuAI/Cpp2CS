@@ -38,15 +38,17 @@ internal static class Program
         ["facts", var binary, var metadata, var output] => RunFacts(binary, metadata, output),
         ["ssa", var binary, var metadata, .. var addresses] when addresses.Length > 0 => RunSsa(binary, metadata, Hex(addresses)),
         ["spine", var binary, var metadata, .. var options] => RunSpine(binary, metadata, options),
+        ["recover", var binary, var metadata, var output, .. var options] => RecoverCommand.Run(binary, metadata, output, options),
         _ => Usage(),
     };
 
     private static int Usage()
     {
         Console.Error.WriteLine("""
-            用法: cpp2cs facts <binary> <global-metadata.dat> <output>
-                  cpp2cs ssa   <binary> <global-metadata.dat> <十六进制入口>...
-                  cpp2cs spine <binary> <global-metadata.dat> [--assembly <名称>]
+            用法: cpp2cs facts   <binary> <global-metadata.dat> <output>
+                  cpp2cs ssa     <binary> <global-metadata.dat> <十六进制入口>...
+                  cpp2cs spine   <binary> <global-metadata.dat> [--assembly <名称>]
+                  cpp2cs recover <binary> <global-metadata.dat> <output> (--all | --assemblies <表> | --namespaces <表> | --methods <文件> | --types <文件>) [--jobs N] [--no-source]
             """);
         return 2;
     }

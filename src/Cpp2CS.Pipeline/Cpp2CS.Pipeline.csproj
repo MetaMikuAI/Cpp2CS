@@ -4,6 +4,7 @@
     <AssemblyName>Cpp2CS.Pipeline</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="Microsoft.ILVerification" />
     <ProjectReference Include="../Cpp2CS.Image/Cpp2CS.Image.csproj" />
     <ProjectReference Include="../Cpp2CS.Model/Cpp2CS.Model.csproj" />
     <ProjectReference Include="../Cpp2CS.Runtime/Cpp2CS.Runtime.csproj" />

@@ -1,9 +1,9 @@
 namespace Cpp2CS.Managed.Analysis;
 
 /// <summary>逐叶子检查每次读取前的必定初始化。布局和被追踪的存储由调用方给出。</summary>
-internal static class DefiniteInitialization
+public static class DefiniteInitialization
 {
-    internal static IEnumerable<T> Uninitialized<T>(ManagedBody body, IReadOnlySet<T> all,
+    public static IEnumerable<T> Uninitialized<T>(ManagedBody body, IReadOnlySet<T> all,
         Func<ManagedValue, IEnumerable<T>> under) where T : notnull
     {
         if (body.Blocks.Count == 0) yield break;

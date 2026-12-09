@@ -75,7 +75,19 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
         if (call.Op is { Kind: OpKind.CallConstrained, Operand: ValueTuple<TypeRef, MethodRef> direct })
             return new(call, [direct.Item2], abi.ConstrainedMachine(direct.Item1, direct.Item2));
         var method = call.Resolved ?? DispatchResolution.DeclaredTarget(call);
-        return method is null ? null : new(call, [method], abi.Machine(method, out _));
+        if (method is null) return null;
+        var signature = abi.Machine(method, out _);
+        if (call is { Op: null, Kind: CallKind.Direct or CallKind.Tail, Target: Const target } && signature is not null)
+        {
+            var address = target.Value;
+            bool Ignored(Storage register) => !call.HasMethodInfoRead(register) && unused(address, register);
+            return new(call, [method], signature)
+            {
+                NativeUnread = new(() => signature.InputPieces().Where(input => input.Value?.Transfer != Transfer.ResultBuffer)
+                    .Select(input => input.Piece.Register).Where(r => r.Bank is Bank.Gpr or Bank.Vec && Ignored(r)).ToHashSet()),
+            };
+        }
+        return new(call, [method], signature);
     }
 
     public CallShape Of(Call call)

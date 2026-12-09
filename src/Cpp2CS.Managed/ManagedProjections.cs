@@ -3,13 +3,13 @@ namespace Cpp2CS.Managed;
 /// <summary>已求值整体的字段关系。Discarded 的求值不能因取字段而被删除。</summary>
 public sealed record ManagedProjection(ManagedValue Value, IReadOnlyList<ManagedValue> Discarded);
 
-internal enum FieldUse { Read, Write, Address }
+public enum FieldUse { Read, Write, Address }
 
 /// <summary>按布局投影托管值。读取的观察时刻由使用方提供，不创建或猜测内存版本。</summary>
 public static class ManagedProjections
 {
     /// <summary>字符串自身的实现必须访问登记的长度字段，不能递归调用公开的 Length。</summary>
-    internal static ManagedValue? StringLength(ManagedTypes types, MethodRef caller, ManagedValue text, bool write)
+    public static ManagedValue? StringLength(ManagedTypes types, MethodRef caller, ManagedValue text, bool write)
     {
         if (caller.Method.Owner != types.String.Definition)
             return write ? null : new StringLengthValue(text, types.Int32);
@@ -21,12 +21,12 @@ public static class ManagedProjections
     }
 
     /// <summary>由已解析的字段路径构造托管访问。原生访问通过内嵌结构的地址到达叶子；按值快照只投影已经取得的值。</summary>
-    internal static ManagedValue? FieldPath(ManagedTypes types, ManagedValue receiver, IReadOnlyList<FieldRef> path, TypeRef leaf,
+    public static ManagedValue? FieldPath(ManagedTypes types, ManagedValue receiver, IReadOnlyList<FieldRef> path, TypeRef leaf,
         bool store, Func<FieldValue, FieldUse, ManagedValue?> bind, bool snapshot = false) =>
         FieldPath(types, receiver, path, leaf, store ? FieldUse.Write : FieldUse.Read,
             (owner, field, type, use) => bind(new FieldValue(owner!, field, type, types.ValueWidth(type)), use), snapshot);
 
-    internal static ManagedValue? FieldPath(ManagedTypes types, ManagedValue? receiver, IReadOnlyList<FieldRef> path, TypeRef? leaf,
+    public static ManagedValue? FieldPath(ManagedTypes types, ManagedValue? receiver, IReadOnlyList<FieldRef> path, TypeRef? leaf,
         FieldUse lastUse, Func<ManagedValue?, FieldRef, TypeRef, FieldUse, ManagedValue?> bind, bool snapshot = false)
     {
         for (var i = 0; i < path.Count; i++)
@@ -46,7 +46,7 @@ public static class ManagedProjections
     }
 
     /// <summary>直接字段访问按实际接收者检查权限；只有读写可由已证明的访问器代替。</summary>
-    internal static ManagedValue? BindField(ManagedTypes types, MethodRef caller, ManagedValue? receiver, FieldRef field, TypeRef type, FieldUse use,
+    public static ManagedValue? BindField(ManagedTypes types, MethodRef caller, ManagedValue? receiver, FieldRef field, TypeRef type, FieldUse use,
         Func<FieldRef, TypeRef, bool, TypeRef?, FieldAccessor?>? findAccessor = null, ulong? deferAt = null)
     {
         FieldAccessor? accessor = null;

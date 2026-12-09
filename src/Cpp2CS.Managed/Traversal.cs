@@ -196,7 +196,7 @@ public static class ManagedValues
     public static IEnumerable<ManagedValue> Inputs(ManagedStatement statement) => Inputs(statement, Children);
 
     /// <summary>写入、显式取址和可能按地址传递的接收者都能观察存储身份。</summary>
-    internal static IEnumerable<ManagedValue> ExposedStorage(ManagedStatement statement)
+    public static IEnumerable<ManagedValue> ExposedStorage(ManagedStatement statement)
     {
         if (statement is ManagedStore store) yield return store.Target;
         if (statement is ManagedVolatileField { Stored: not null } field) yield return field.Field;

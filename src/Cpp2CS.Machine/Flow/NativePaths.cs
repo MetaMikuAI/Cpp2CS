@@ -168,7 +168,7 @@ public static class NativePaths
     }
 
     /// <summary>复用同一处理入口时，两条物理异常边必须传入等价的整行 SSA 实参。</summary>
-    internal static bool SameExceptionInputs(Block a, Block b, Func<Variable, Variable, bool> equal)
+    public static bool SameExceptionInputs(Block a, Block b, Func<Variable, Variable, bool> equal)
     {
         if (a.Handler != b.Handler) return false;
         if (a.Handler is not { } pad) return true;

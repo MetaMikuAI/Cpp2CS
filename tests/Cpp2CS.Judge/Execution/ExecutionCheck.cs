@@ -42,7 +42,7 @@ internal static partial class ExecutionCheck
             Console.Error.WriteLine(e.Message);
             return 2;
         }
-        var recovery = createRecovery?.Invoke(bundle, types) ?? new UnimplementedMethodRecovery();
+        var recovery = createRecovery?.Invoke(bundle, types) ?? new KernelRecoveryAdapter(bundle, types);
         var results = targets.Select(t => t.Recover(recovery)).ToArray();
         // 依赖闭包与 recover 相同：透明构造（内联证明）的被调构造函数一并写出，对照时透明执行。
         var dependencies = new List<MethodRecoveryResult>();

@@ -5,7 +5,7 @@ namespace Cpp2CS.Managed;
 /// <summary>带托管类型的值。Width 是值在机器上的位宽（比较结果为 1，bool 字段为 8）。</summary>
 public abstract record ManagedValue(TypeRef Type, int Width)
 {
-    internal static ManagedValue Default(ManagedTypes types, TypeRef type) => types.Kind(type) == TypeKind.Struct
+    public static ManagedValue Default(ManagedTypes types, TypeRef type) => types.Kind(type) == TypeKind.Struct
         || type is GenericParameterRef { IsReference: false, NativeScalar: null }
         ? new ComposedValue(type, []) : new ConstantValue(0, type, types.ValueWidth(type));
 }
@@ -16,7 +16,7 @@ public sealed record LocalValue(Variable Variable, TypeRef Type, int Width) : Ma
 /// <summary>Bits 保存原始位型，浮点常量也不经过数值转换。</summary>
 public sealed record ConstantValue(ulong Bits, TypeRef Type, int Width) : ManagedValue(Type, Width)
 {
-    internal static ConstantValue? Number(ManagedTypes types, TypeRef type, ulong bits)
+    public static ConstantValue? Number(ManagedTypes types, TypeRef type, ulong bits)
     {
         if (types.Kind(type) is not (TypeKind.Int or TypeKind.Float or TypeKind.Double)) return null;
         var width = types.ValueWidth(type);
@@ -76,14 +76,14 @@ public sealed record FieldValue(ManagedValue Receiver, FieldRef Field, TypeRef T
 /// <summary>对调用方不可访问、等待内联的逆证明的访问：原生地址、证明失败时洞的原因与是否为写入。只在恢复过程中出现。</summary>
 public sealed record PendingAccess(ulong Address, string Reason, bool Write)
 {
-    internal static PendingAccess? Of(ManagedValue value) => value switch
+    public static PendingAccess? Of(ManagedValue value) => value switch
     {
         FieldValue field => field.Pending,
         StaticFieldValue field => field.Pending,
         _ => null,
     };
 
-    internal static bool In(ManagedStatement statement) => ManagedValues.Walk(statement).Any(v => Of(v) is not null);
+    public static bool In(ManagedStatement statement) => ManagedValues.Walk(statement).Any(v => Of(v) is not null);
 }
 /// <summary>根或字段存储位置的托管地址；不把机器地址当整数。</summary>
 public sealed record AddressValue(ManagedValue Target) : ManagedValue(new ByRefRef(Target.Type), 64);

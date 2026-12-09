@@ -2,7 +2,7 @@
 namespace Cpp2CS.Managed;
 
 /// <summary>按已核实的元数据缓存访问或稳定诊断编码归类。</summary>
-internal static class RecoveryCategories
+public static class RecoveryCategories
 {
     public const string InlineConstructor = "recovery.InlineConstructor";
     public const string InlineMethodAccess = "recovery.InlineMethodAccess";

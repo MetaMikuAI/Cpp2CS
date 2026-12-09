@@ -19,14 +19,14 @@ public sealed record RecoveryHole(ulong Address, string Reason, bool Derived = f
     public int? CauseId { get; init; }
     public ConstructionBlocker? ConstructionBlocker { get; init; }
 
-    internal MetadataCacheAccess? MetadataCache { get; init; }
-    internal ulong? GuardBranch { get; init; }
+    public MetadataCacheAccess? MetadataCache { get; init; }
+    public ulong? GuardBranch { get; init; }
 
     // 方法内的生产者身份。只有缺失值的生产者也保留在最终诊断中，消费者才有可公布的根因。
-    internal HoleProducer? MissingValue { get; init; }
-    internal HoleProducer? RequiredValue { get; init; }
+    public HoleProducer? MissingValue { get; init; }
+    public HoleProducer? RequiredValue { get; init; }
 
-    internal static RecoveryHole[] Collect(IEnumerable<RecoveryHole> reports)
+    public static RecoveryHole[] Collect(IEnumerable<RecoveryHole> reports)
     {
         var holes = reports.DistinctBy(h => (h.Address, h.Code, h.Reason, h.MissingValue, h.RequiredValue, h.MetadataCache, h.GuardBranch))
             .Select((h, i) => h with { Id = i + 1, Derived = false, CauseId = null }).ToArray();
@@ -46,13 +46,13 @@ public sealed record RecoveryHole(ulong Address, string Reason, bool Derived = f
 }
 
 // 只带方法内的读取编号或调用点身份，诊断结果无需持有原生语句和 SSA 图。
-internal readonly record struct HoleProducer(int ReadId, Cpp2CS.Ir.CallSite? Call = null)
+public readonly record struct HoleProducer(int ReadId, Cpp2CS.Ir.CallSite? Call = null)
 {
-    internal HoleProducer(Cpp2CS.Ir.CallSite call) : this(0, call) { }
+    public HoleProducer(Cpp2CS.Ir.CallSite call) : this(0, call) { }
 }
 
-internal enum MetadataCacheAction { ReadGuard, SetGuard, ResolveSlot }
-internal readonly record struct MetadataCacheAccess(MetadataCacheAction Action, ulong Storage);
+public enum MetadataCacheAction { ReadGuard, SetGuard, ResolveSlot }
+public readonly record struct MetadataCacheAccess(MetadataCacheAction Action, ulong Storage);
 
 public enum RuntimeDeclarationKind { Delegate, PlatformInvoke }
 public sealed record VerifiedNativeRange(ulong Start, ulong End, string Evidence);
