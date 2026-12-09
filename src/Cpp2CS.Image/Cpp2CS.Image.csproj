@@ -3,4 +3,7 @@
     <RootNamespace>Cpp2CS.Image</RootNamespace>
     <AssemblyName>Cpp2CS.Image</AssemblyName>
   </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Iced" />
+  </ItemGroup>
 </Project>

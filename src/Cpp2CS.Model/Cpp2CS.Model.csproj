@@ -4,6 +4,7 @@
     <AssemblyName>Cpp2CS.Model</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Cpp2CS.Input" />
     <ProjectReference Include="../Cpp2CS.Image/Cpp2CS.Image.csproj" />
   </ItemGroup>
 </Project>
