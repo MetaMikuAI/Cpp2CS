@@ -116,6 +116,9 @@ public sealed partial class ManagedTypes
 
     public static bool IsVoid(TypeRef type) => ValueRepresentation.Primitive(type)?.Kind == TypeKind.Void;
 
+    public static bool IsMulticastDelegate(TypeDef definition) =>
+        definition.Assembly == "mscorlib.dll" && definition.FullName == "System.MulticastDelegate";
+
     /// <summary>Nullable 没有值时装箱为 null；引用和开放形参的装箱也无法单凭操作证明非空。</summary>
     public static bool AlwaysBoxesToObject(TypeRef? type) => type is DefinitionRef { Definition: { IsValueType: true } d }
         && d.FullName != "System.Nullable" && !IsVoid(type);

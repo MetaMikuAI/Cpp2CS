@@ -25,15 +25,15 @@ public sealed class TypeLayout
     public bool IsValueType => Type.Definition.IsValueType;
     public int ValueSize => InstanceSize >= 0 ? InstanceSize - DataLayout.ObjectHeaderSize : -1;
     // 未知字段之前的连续区间仍有确定偏移；不完整区域的余下字节不能判作填充。
-    internal bool ThreadStaticsComplete { get; init; } = true;
-    internal bool Complete(FieldStorage area) => area switch
+    public bool ThreadStaticsComplete { get; init; } = true;
+    public bool Complete(FieldStorage area) => area switch
     {
         FieldStorage.Static => StaticSize >= 0,
         FieldStorage.ThreadStatic => ThreadStaticsComplete,
         _ => InstanceSize >= 0 && MinimumAlignment > 0,
     };
 
-    internal IReadOnlyList<FieldSlot> Slots(FieldStorage area) => area switch
+    public IReadOnlyList<FieldSlot> Slots(FieldStorage area) => area switch
     {
         FieldStorage.Static => Statics, FieldStorage.ThreadStatic => ThreadStatics, _ => Fields,
     };

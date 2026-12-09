@@ -1,0 +1,119 @@
+namespace Cpp2CS.Front.Arm64;
+
+/// <summary>
+/// 以托管代码的实际用法核验 <see cref="RuntimeStructLayout"/> 中的偏移。
+/// </summary>
+public static class LayoutChecks
+{
+    private const int LookBack = 8;
+
+    public static void Run(FactChecks checks, CodeMap map, CodeScan scan, IHelperDirectory helpers, RuntimeStructLayout layout)
+    {
+        var classInit = helpers.Helpers.Values.Where(h => h.Kind == HelperKind.ClassInit).Select(h => h.Address).ToHashSet();
+        var selfGuarded = classInit.Where(a => map.At(a) is { } f && Linear(map, f, Math.Min(f.End, a + 4 * 4), 4, w => IsLoad(w, layout.ClassCctorFinishedOrNoCctor, 4))).ToHashSet();
+        var interfaceLookup = helpers.Helpers.Values.Where(h => h.Kind == HelperKind.InterfaceLookup).Select(h => h.Address).ToHashSet();
+        long initSites = 0, selfGuardedSites = 0, interfaceSites = 0, blr = 0, vtable = 0, interfaceHit = 0, invoke = 0, methodPointer = 0, other = 0;
+        var initMissing = new List<string>();
+        var interfaceMissing = new List<string>();
+        var otherSamples = new List<string>();
+        for (var i = 0; i < map.Functions.Count; i++)
+        {
+            var function = map.Functions[i];
+            if (function.Region != CodeRegion.Managed) continue;
+            foreach (var r in scan.Of(i))
+            {
+                if (r.Kind != RefKind.Call) continue;
+                if (classInit.Contains(r.Target))
+                {
+                    initSites++;
+                    if (selfGuarded.Contains(r.Target)) { selfGuardedSites++; continue; }
+                    if (!Before(map, function, r.Site, 12, w => IsLoad(w, layout.ClassCctorFinishedOrNoCctor, 4)))
+                        initMissing.Add($"0x{r.Site:x}");
+                }
+                else if (interfaceLookup.Contains(r.Target))
+                {
+                    interfaceSites++;
+                    if (!Before(map, function, r.Site, 32, w => IsLoad(w, layout.ClassInterfaceOffsetsCount, 2))
+                        || !Before(map, function, r.Site, 32, w => IsLoad(w, layout.ClassInterfaceOffsets, 8)))
+                        interfaceMissing.Add($"0x{r.Site:x}");
+                }
+            }
+            for (var pc = function.Start; pc + 4 <= function.End; pc += 4)
+            {
+                if (map.Word(pc) is not { } w || !A64.IsBlr(w)) continue;
+                blr++;
+                var target = A64.Rn(w);
+                var source = LoadOffsetInto(map, function, pc, target);
+                if (source is { } off && off >= layout.ClassVtable && (off - layout.ClassVtable) % layout.VirtualInvokeDataSize == 0) vtable++;
+                else if (source == 0 && Linear(map, function, pc, LookBack + 4, x => A64.IsAddImmediate64(x) && A64.AddImmediate(x) == (ulong)layout.ClassVtable)) interfaceHit++;
+                else if (source == layout.DelegateInvokeImpl) invoke++;
+                else if (source == layout.MethodPointer) methodPointer++;
+                else
+                {
+                    other++;
+                    if (otherSamples.Count < 12) otherSamples.Add($"0x{pc:x}（目标装载偏移 {(source is { } o ? $"0x{o:x}" : "无")}）");
+                }
+            }
+        }
+        checks.Add("layout.cctor-guard", "Warning", initSites, initMissing,
+            $"每个 ClassInit 调用点之前 12 条内（或跳到其所在块的分支之前）读取 Il2CppClass+0x{layout.ClassCctorFinishedOrNoCctor:x}（cctor_finished_or_no_cctor，4 字节）；" +
+            $"调用自带守卫入口（{string.Join("、", selfGuarded.Select(a => $"0x{a:x}"))}）的 {selfGuardedSites} 处不需要");
+        checks.Add("layout.interface-scan", "Error", interfaceSites, interfaceMissing,
+            $"每个 InterfaceLookup 调用点之前 32 条内读取 +0x{layout.ClassInterfaceOffsetsCount:x}（interface_offsets_count，2 字节）与 +0x{layout.ClassInterfaceOffsets:x}（interfaceOffsets）");
+        checks.Add("layout.indirect-calls", "Warning", blr, otherSamples.Take(12).ToArray(),
+            $"托管代码 BLR {blr} 处：目标装载自 vtable 槽（+0x{layout.ClassVtable:x}+16n）{vtable}，接口命中（klass+16·(offset+slot)+0x{layout.ClassVtable:x}）{interfaceHit}，" +
+            $"委托 invoke_impl（+0x{layout.DelegateInvokeImpl:x}）{invoke}，偏移 0 的方法指针（MethodInfo.methodPointer 等）{methodPointer}，其他 {other}（样例见下，非违例）");
+    }
+
+    private static bool IsLoad(uint w, int offset, int size) =>
+        A64.IsUnsignedOffsetAccess(w) && !A64.IsStore(w) && A64.AccessSize(w) == size && (int)A64.AccessOffset(w) == offset;
+
+    private static bool Before(CodeMap map, CodeFunction function, ulong site, int count, Func<uint, bool> predicate)
+    {
+        if (Linear(map, function, site, count, predicate)) return true;
+        var start = site;
+        while (start > function.Start && map.Word(start - 4) is { } p && !A64.IsB(p) && !A64.IsRet(p) && !A64.IsBr(p)) start -= 4;
+        for (var pc = function.Start; pc + 4 <= function.End; pc += 4)
+        {
+            if (map.Word(pc) is not { } w) continue;
+            var target = A64.ConditionalTarget(w, pc) ?? (A64.IsB(w) ? A64.Imm26Target(w, pc) : null);
+            if (target is not { } t || t < start || t > site) continue;
+            if (Linear(map, function, pc + 4, count + 1, predicate)) return true;
+            if ((A64.IsCbz(w) || A64.IsTbz(w)) && DefinedBy(map, function, pc, A64.Rd(w), predicate)) return true;
+        }
+        return false;
+    }
+
+    private static bool DefinedBy(CodeMap map, CodeFunction function, ulong site, int reg, Func<uint, bool> predicate)
+    {
+        for (var pc = site; pc > function.Start; pc -= 4)
+        {
+            if (map.Word(pc - 4) is not { } w) return false;
+            if (A64.MayWriteRd(w) && A64.Rd(w) == reg) return predicate(w);
+        }
+        return false;
+    }
+
+    private static bool Linear(CodeMap map, CodeFunction function, ulong site, int count, Func<uint, bool> predicate)
+    {
+        for (var k = 1; k <= count && site >= function.Start + 4UL * (ulong)k; k++)
+            if (map.Word(site - 4UL * (ulong)k) is { } w && predicate(w)) return true;
+        return false;
+    }
+
+    private static int? LoadOffsetInto(CodeMap map, CodeFunction function, ulong site, int reg)
+    {
+        for (var k = 1; k <= LookBack && site >= function.Start + 4UL * (ulong)k; k++)
+        {
+            if (map.Word(site - 4UL * (ulong)k) is not { } w) return null;
+            if (A64.IsUnsignedOffsetAccess(w) && !A64.IsStore(w) && A64.Rd(w) == reg && A64.AccessSize(w) == 8) return (int)A64.AccessOffset(w);
+            if ((w & 0xFFC00000) == 0xA9400000 && (A64.Rd(w) == reg || (int)((w >> 10) & 31) == reg))
+            {
+                var imm = (int)(((long)((ulong)((w >> 15) & 0x7F) << 57)) >> 57) * 8;
+                return A64.Rd(w) == reg ? imm : imm + 8;
+            }
+            if (A64.MayWriteRd(w) && A64.Rd(w) == reg) return null;
+        }
+        return null;
+    }
+}

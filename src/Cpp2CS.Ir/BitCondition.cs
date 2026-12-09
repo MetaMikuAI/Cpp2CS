@@ -1,19 +1,19 @@
 namespace Cpp2CS.Ir;
 
 /// <summary>条件只观察一个来源的哪些位。分支方向 0 为目标边，1 为顺序边。</summary>
-internal sealed record BitCondition<T>(T Source, ulong Bits, bool TestsZero, Expr Condition) where T : Expr
+public sealed record BitCondition<T>(T Source, ulong Bits, bool TestsZero, Expr Condition) where T : Expr
 {
-    internal int? FullZeroSide => TestsZero && Bits == Expr.Mask(Source.Width) ? Side(0) : null;
-    internal int? ClearBitSide(int bit) => (uint)bit < (uint)Source.Width && Bits == (1UL << bit) ? OppositeSides(Bits) : null;
+    public int? FullZeroSide => TestsZero && Bits == Expr.Mask(Source.Width) ? Side(0) : null;
+    public int? ClearBitSide(int bit) => (uint)bit < (uint)Source.Width && Bits == (1UL << bit) ? OppositeSides(Bits) : null;
 
     // 仅供来源已证明只能取 0/1 的标记；两个值穷尽该字段的整个域。
-    internal int? BinaryClearSide => OppositeSides(1);
+    public int? BinaryClearSide => OppositeSides(1);
 
     private int? OppositeSides(ulong set) => Side(0) is { } clear && Side(set) == 1 - clear ? clear : null;
     private int? Side(ulong value) => Fold.Simplify(ExprMap.Map(Condition, e => e == Source ? Expr.C(value, Source.Width) : null))
         is Const result ? result.Value == 0 ? 1 : 0 : null;
 
-    internal static BitCondition<T>? Parse(Expr condition)
+    public static BitCondition<T>? Parse(Expr condition)
     {
         var value = condition;
         while (value is Not not) value = not.Operand;

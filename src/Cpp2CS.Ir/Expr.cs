@@ -67,8 +67,8 @@ public abstract record Expr(int Width)
 public sealed record Const(ulong Value, int Width) : Expr(Width)
 {
     // Const 的有效载荷是低 64 位；更宽常量的高位为零。调用方先验证切片处于操作数范围内。
-    internal static ulong SliceBits(ulong value, int low, int width) => low >= 64 ? 0 : (value >> low) & Mask(width);
-    internal Const Slice(int low, int width) => new(SliceBits(Value, low, width), width);
+    public static ulong SliceBits(ulong value, int low, int width) => low >= 64 ? 0 : (value >> low) & Mask(width);
+    public Const Slice(int low, int width) => new(SliceBits(Value, low, width), width);
     public long Signed => Width >= 64 ? unchecked((long)Value) : (long)(Value << (64 - Width)) >> (64 - Width);
     public override string ToString() => Width == 1 ? (Value != 0 ? "true" : "false") : $"0x{Value:x}";
 }
@@ -83,7 +83,7 @@ public sealed record Read(Storage Storage, int Width) : Expr(Width)
 public sealed record Use(Variable Variable, int Width) : Expr(Width)
 {
     // 通用定义代入只能提供实际存在的低位。宽读所需的高位由写寄存器指令的语义给出。
-    internal Expr? FromDefinition(Expr? value) => value is not null && (Width == value.Width || Width > 0 && Width < value.Width) && Width <= Variable.Width
+    public Expr? FromDefinition(Expr? value) => value is not null && (Width == value.Width || Width > 0 && Width < value.Width) && Width <= Variable.Width
         ? Fold.Convert(ConvKind.Truncate, value, Width) : null;
 
     public override string ToString() => Width == Variable.Width ? Variable.ToString() : $"{Variable}.{Width}";
@@ -133,9 +133,9 @@ public sealed record Not(Expr Operand) : Expr(1)
 /// <summary>位段提取：Operand 的 [Low, Low+Width) 位。</summary>
 public sealed record Extract(Expr Operand, int Low, int Width) : Expr(Width)
 {
-    internal static bool Fits(int sourceWidth, ulong low, int width) =>
+    public static bool Fits(int sourceWidth, ulong low, int width) =>
         width > 0 && width <= sourceWidth && low <= (ulong)(sourceWidth - width);
-    internal bool InBounds => Low >= 0 && Fits(Operand.Width, (ulong)Low, Width);
+    public bool InBounds => Low >= 0 && Fits(Operand.Width, (ulong)Low, Width);
     public override string ToString() => $"{Operand}[{Low}:{Width}]";
 }
 

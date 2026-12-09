@@ -29,10 +29,10 @@ public static class Fold
     private static Const C(ulong value, int width) => Expr.C(value, width);
     private static bool IsConst(Expr e, ulong value) => e is Const c && c.Value == (value & Expr.Mask(c.Width));
     private static ulong Mask(int width) => Expr.Mask(width);
-    internal static long SignExtend(ulong value, int width) => width >= 64 ? (long)value : (long)(value << (64 - width)) >> (64 - width);
+    public static long SignExtend(ulong value, int width) => width >= 64 ? (long)value : (long)(value << (64 - width)) >> (64 - width);
 
     // 位移与基址等宽；帧、绝对地址和嵌套的常量加法统一由 Binary 归一。
-    internal static Expr AddOffset(Expr address, long bytes) => bytes == 0 ? address
+    public static Expr AddOffset(Expr address, long bytes) => bytes == 0 ? address
         : Binary(BinOp.Add, address, C(unchecked((ulong)bytes), address.Width), address.Width);
 
     public static Expr Binary(BinOp op, Expr left, Expr right, int width)
@@ -99,7 +99,7 @@ public static class Fold
     }
 
     /// <summary>整数位运算与无符号除余。操作数由调用者按源语言截取，结果保留 width 位。</summary>
-    internal static ulong? IntegerBits(BinOp op, ulong a, ulong b, int width)
+    public static ulong? IntegerBits(BinOp op, ulong a, ulong b, int width)
     {
         int Shift() => (int)(b % (ulong)width);
         ulong? result = op switch
@@ -134,7 +134,7 @@ public static class Fold
         return new Unary(op, operand, width);
     }
 
-    internal static bool IsBitIdentity(ConvKind kind, int fromWidth, int toWidth) =>
+    public static bool IsBitIdentity(ConvKind kind, int fromWidth, int toWidth) =>
         fromWidth == toWidth && kind is ConvKind.ZeroExtend or ConvKind.SignExtend or ConvKind.Truncate or ConvKind.Bitcast;
 
     public static Expr Convert(ConvKind kind, Expr operand, int width)
@@ -264,7 +264,7 @@ public static class Fold
     }
 
     /// <summary>同宽按位或等于零，当且仅当两个操作数均为零。短路只可省去常量或已取得的 SSA 值。</summary>
-    internal static Expr? SplitZeroTest(Cond cond, Binary bits, Expr right)
+    public static Expr? SplitZeroTest(Cond cond, Binary bits, Expr right)
     {
         static bool Snapshot(Expr value, int width) => value.Width == width && (value is Const
             || value is Use { Variable.Version: >= 0 } read && width <= read.Variable.Width);

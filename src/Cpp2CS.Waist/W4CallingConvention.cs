@@ -1,0 +1,71 @@
+using Cpp2CS.Ir;
+using Cpp2CS.Runtime;
+
+namespace Cpp2CS.Waist;
+
+/// <summary>C 原型实参或返回值的寄存器类别。</summary>
+public enum CArgKind : byte { Void, Integer, Float }
+
+/// <summary>W4 调用约定契约：栈指针、实参与返回寄存器、保存与破坏寄存器、返回地址位置、红区与影子空间。</summary>
+public sealed class CallingConvention
+{
+    public required Storage StackPointer { get; init; }
+    public Storage? FramePointer { get; init; }
+    /// <summary>用寄存器保存调用返回地址时指明物理来源；返回地址在栈上时为 null。</summary>
+    public Storage? ReturnLink { get; init; }
+    public bool ReturnAddressOnStack => ReturnLink is null;
+    /// <summary>栈指针下方的红区字节数（如 SysV x86_64 为 128，其余为 0）。</summary>
+    public int RedZoneSize { get; init; }
+    /// <summary>调用方在栈上为寄存器实参预留的影子空间字节数（如 Win64 为 32，其余为 0）。</summary>
+    public int ShadowSpaceSize { get; init; }
+    /// <summary>整数与浮点实参是否共享位置序号（Win64 为 true，AAPCS64/SysV 为 false）。</summary>
+    public bool PositionalSlots { get; init; }
+    /// <summary>被调用者在所有出口完整保留的通用寄存器。</summary>
+    public IReadOnlyList<Storage> PreservedIntegers { get; init; } = [];
+    /// <summary>实例调用接收者位置独立于未知返回类型时给出。</summary>
+    public AbiPiece? UnboundReceiver { get; init; }
+    public required Storage[] IntegerArguments { get; init; }
+    public required Storage[] FloatArguments { get; init; }
+    /// <summary>大结构返回值的专用地址寄存器（无专用寄存器而走首个整数参数时为 null）。</summary>
+    public Storage? IndirectResult { get; init; }
+    public required Storage[] IntegerResults { get; init; }
+    public required Storage[] FloatResults { get; init; }
+    /// <summary>调用后整体失效的存储单元。</summary>
+    public required Storage[] Clobbered { get; init; }
+    /// <summary>调用后仅低 64 位保留的向量寄存器。</summary>
+    public Storage[] LowHalfPreserved { get; init; } = [];
+
+    /// <summary>按 C 原型将纯整数/指针 helper 原型换算为寄存器签名。</summary>
+    public CallSignature PrototypeSignature(HelperPrototype prototype)
+    {
+        var reads = new Storage[prototype.ParameterCount];
+        for (var i = 0; i < reads.Length; i++) reads[i] = IntegerArguments[i];
+        Storage[] results = prototype.ReturnsValue ? [IntegerResults[0]] : [];
+        return new(reads, results, prototype.Evidence) { HelperPrototype = prototype };
+    }
+
+    /// <summary>按 C 原型的实参与返回类别换算寄存器签名（支持分槽与按位置共享槽两种 ABI）。</summary>
+    public CallSignature CCallSignature(ReadOnlySpan<CArgKind> parameters, CArgKind returnKind, string source)
+    {
+        var reads = new Storage[parameters.Length];
+        int gpr = 0, vec = 0;
+        for (var i = 0; i < parameters.Length; i++)
+        {
+            if (PositionalSlots)
+            {
+                reads[i] = parameters[i] == CArgKind.Float ? FloatArguments[i] : IntegerArguments[i];
+            }
+            else
+            {
+                reads[i] = parameters[i] == CArgKind.Float ? FloatArguments[vec++] : IntegerArguments[gpr++];
+            }
+        }
+        Storage[] results = returnKind switch
+        {
+            CArgKind.Integer => [IntegerResults[0]],
+            CArgKind.Float => [FloatResults[0]],
+            _ => [],
+        };
+        return new(reads, results, source);
+    }
+}

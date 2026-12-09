@@ -18,7 +18,7 @@ public static class ExprMap
     }
 
     /// <summary>沿完整、等宽的 SSA 副本取得来源变量和它的终端定义。定义由调用方提供，读取、计算和 φ 不在这里展开。</summary>
-    internal static (Use Source, Expr? Definition)? CopySource(Use input, Func<Use, Expr?> definition)
+    public static (Use Source, Expr? Definition)? CopySource(Use input, Func<Use, Expr?> definition)
     {
         var width = input.Width;
         HashSet<Variable>? seen = null;
@@ -34,7 +34,7 @@ public static class ExprMap
     }
 
     // 仅用于比较 SSA 定义；按实际使用位宽截断，允许调用者保留指定读取的 SSA 身份。
-    internal static Expr Expand(Expr expr, IReadOnlyDictionary<Variable, Expr> definitions, int depth, Variable? preserve = null, Variable? second = null) =>
+    public static Expr Expand(Expr expr, IReadOnlyDictionary<Variable, Expr> definitions, int depth, Variable? preserve = null, Variable? second = null) =>
         depth == 0 ? expr : Fold.Simplify(Map(expr, e =>
             e is Use use && use.Variable != preserve && use.Variable != second && definitions.TryGetValue(use.Variable, out var value)
                 ? use.FromDefinition(Expand(value, definitions, depth - 1, preserve, second)) : null));
@@ -140,7 +140,7 @@ public static class ExprMap
     };
 
     // 只在从几个等值表达式中挑一个作为后续来源时使用。实体相同，不能代替物理观察相同。
-    internal static bool SameSource(Expr left, Expr right)
+    public static bool SameSource(Expr left, Expr right)
     {
         if (ReferenceEquals(left, right)) return true;
         if (left != right) return false;

@@ -1,0 +1,87 @@
+using Cpp2CS.Ir;
+
+namespace Cpp2CS.Front.Arm64;
+
+using Storage = Cpp2CS.Ir.Storage;
+
+/// <summary>Android ARM64 的 TLS 栈保护契约（W9）：Bionic TLS_SLOT_STACK_GUARD = 5（偏移 40）。</summary>
+public sealed class Arm64StackGuard : IStackGuardContract
+{
+    public const int AndroidArm64GuardOffset = 5 * 8;
+    public static readonly Arm64StackGuard Instance = new();
+
+    public bool IsThreadPointer(Expr value) => value is Intrinsic { Name: "sysreg_tpidr_el0", Arguments.Length: 0 };
+
+    public bool IsGuardLoad(Expr expression) => expression is Load
+    {
+        Width: 64,
+        Address: Binary { Op: BinOp.Add, Left: var register, Right: Const { Value: AndroidArm64GuardOffset } },
+    } && IsThreadPointer(register);
+
+    public bool IsFailureImport(string importSymbol) => importSymbol == "__stack_chk_fail";
+}
+
+/// <summary>ARM64 机器前端（W3/W4/W7/W8/W9）：指令字经 <see cref="CodeMap.Word"/> 读取，勘误 843419 补丁位置返回原指令。</summary>
+public sealed class Arm64Machine : IInstructionLifter
+{
+    public Arm64Machine(CodeMap code, IImageContract? imageContract = null)
+    {
+        Code = code;
+        ImageContract = imageContract ?? new ImageView(code.Image);
+        Convention = CreateConvention();
+        Exceptions = new StandardExceptionContract(new ExceptionEntryAbi(Storage.Gpr(0), Storage.Gpr(1)));
+        JumpTables = new ExpressionJumpTableContract(
+            JumpTableEntryEncoding.ScaledOffsetFromAnchor,
+            JumpTableEntryEncoding.RelativeToTable,
+            JumpTableEntryEncoding.DirectAddress);
+        StackGuard = Arm64StackGuard.Instance;
+    }
+
+    public CodeMap Code { get; }
+    public IImageContract ImageContract { get; }
+    public ImageDocument Image => Code.Image;
+    public CallingConvention Convention { get; }
+    public IExceptionContract Exceptions { get; }
+    public IJumpTableContract JumpTables { get; }
+    public IStackGuardContract StackGuard { get; }
+
+    public static CallingConvention CreateConvention() => new()
+    {
+        StackPointer = Storage.Gpr(Arm64Lifter.Sp),
+        FramePointer = Storage.Gpr(29),
+        ReturnLink = Storage.Gpr(Arm64Lifter.Lr),
+        RedZoneSize = 0,
+        ShadowSpaceSize = 0,
+        PositionalSlots = false,
+        PreservedIntegers = Enumerable.Range(19, 11).Select(Storage.Gpr).ToArray(),
+        UnboundReceiver = new(Storage.Gpr(0), TargetDataLayout.ElfArm64.PointerBits, 0),
+        IntegerArguments = Enumerable.Range(0, 8).Select(Storage.Gpr).ToArray(),
+        FloatArguments = Enumerable.Range(0, 8).Select(Storage.Vec).ToArray(),
+        IndirectResult = Storage.Gpr(8),
+        IntegerResults = [Storage.Gpr(0), Storage.Gpr(1)],
+        FloatResults = Enumerable.Range(0, 4).Select(Storage.Vec).ToArray(),
+        Clobbered =
+        [
+            .. Enumerable.Range(0, 19).Select(Storage.Gpr),
+            Storage.Gpr(Arm64Lifter.Lr),
+            .. Enumerable.Range(0, 8).Select(Storage.Vec),
+            .. Enumerable.Range(16, 16).Select(Storage.Vec),
+            Storage.Flags,
+        ],
+        LowHalfPreserved = Enumerable.Range(8, 8).Select(Storage.Vec).ToArray(),
+    };
+
+    public int Lift(ulong address, List<Stmt> output)
+    {
+        if ((address & 3) != 0 || Code.Word(address) is not { } word) return 0;
+        Arm64Lifter.Lift(address, word, output);
+        return 4;
+    }
+
+    public bool HasGlobalDataReference(ulong start, ulong end)
+    {
+        for (var pc = start; pc < end; pc += 4)
+            if (Code.Word(pc) is { } w && A64.IsAdrp(w)) return true;
+        return false;
+    }
+}

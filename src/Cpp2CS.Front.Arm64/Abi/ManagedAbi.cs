@@ -1,0 +1,200 @@
+using Cpp2CS.Ir;
+
+namespace Cpp2CS.Front.Arm64;
+
+using Storage = Cpp2CS.Ir.Storage;
+
+/// <summary>
+/// IL2CPP 托管方法的 AArch64 调用约定（AAPCS64，W5 实现）。IL2CPP 把托管方法生成为 C 函数：
+/// (this, 参数..., const MethodInfo*)，值类型的 this 为指向数据的指针。
+/// 整数/指针/引用依次占 x0–x7，float/double 依次占 v0–v7；HFA（1–4 个同类浮点成员）占连续 v 寄存器；
+/// 其余不超过 16 字节的结构占 1–2 个 x 寄存器（不拆分到栈），更大的结构传副本地址；返回值同理，大结构经 x8 写回。
+/// 完全共享的类型参数占一个整数寄存器；其返回缓冲区放在显式参数之后、MethodInfo 之前。
+/// 大小与成员布局取自 <see cref="ITypeLayouts"/>；缺少原生实例见证的开放类型参数无法分类（返回 null）。
+/// </summary>
+public sealed partial class ManagedAbi(ITypeLayouts layouts, CallingConvention? convention = null) : IManagedAbi
+{
+    private const int Registers = 8;
+
+    public TargetDataLayout DataLayout => layouts.DataLayout;
+    public CallingConvention Convention { get; } = convention ?? Arm64Machine.CreateConvention();
+
+    internal static bool SharedValue(TypeRef type) => SharedTypes.IsVariableSized(type);
+
+    public TypeKind? Kind(TypeRef type) => ValueRepresentation.Kind(type);
+    public int Size(TypeRef type) => ValueRepresentation.Size(type, layouts);
+
+    /// <summary>值类型的实例字段（偏移相对值的起点，不含对象头）；没有布局为 null。</summary>
+    public IReadOnlyList<(TypeRef Type, int Offset)>? Fields(DefinitionRef type) =>
+        layouts.Of(type) is { } layout ? layout.Fields.Select(f => (f.Type, f.Offset - layout.DataLayout.ObjectHeaderSize)).ToList() : null;
+
+    /// <summary>签名中的类型以 method 的实参代入。无法分类时返回 null 并给出原因。</summary>
+    public AbiSignature? Classify(MethodRef method, out string? problem)
+    {
+        problem = null;
+        var definition = method.Method;
+        int gpr = 0, vec = 0;
+        var self = definition.IsStatic ? null : new AbiValue(method.Argument(-1).Type, Passing.Registers, [new(Storage.Gpr(gpr++), 64, 0)]);
+        var parameters = new AbiValue[definition.Parameters.Count];
+        for (var i = 0; i < parameters.Length; i++)
+        {
+            if (Argument(method.Argument(i).Type, ref gpr, ref vec, out problem) is not { } value)
+            {
+                problem = $"参数 {definition.Parameters[i].Name}: {problem}";
+                return null;
+            }
+            parameters[i] = value;
+        }
+        var returnType = method.Concrete(definition.ReturnType);
+        AbiValue? result;
+        if (SharedValue(returnType))
+        {
+            if (gpr >= Registers) { problem = "完全共享返回缓冲区的栈传递尚未支持"; return null; }
+            result = new(returnType, Passing.Indirect, [new AbiPiece(Storage.Gpr(gpr++), 64, 0)]);
+        }
+        else result = ClassifyReturn(returnType, out problem);
+        AbiPiece? methodInfo = gpr < Registers ? new AbiPiece(Storage.Gpr(gpr), 64, 0) : null;
+        if (problem is not null)
+        {
+            problem = $"返回值: {problem}";
+            return null;
+        }
+        return new AbiSignature(self, parameters, methodInfo, result);
+    }
+
+    private AbiValue? Argument(TypeRef type, ref int gpr, ref int vec, out string? problem)
+    {
+        problem = null;
+        if (SharedValue(type))
+        {
+            if (gpr >= Registers) { problem = "完全共享参数的栈传递尚未支持"; return null; }
+            return new(type, Passing.Shared, [new AbiPiece(Storage.Gpr(gpr++), 64, 0)]);
+        }
+        switch (Kind(type))
+        {
+            case null:
+                problem = $"无法确定类别的类型 {type}";
+                return null;
+            case TypeKind.Struct:
+                {
+                    var size = Size(type);
+                    if (size <= 0)
+                    {
+                        problem = $"大小未知的结构 {type}";
+                        return null;
+                    }
+                    if (Hfa(type) is { } hfa)
+                    {
+                        if (vec + hfa.Count > Registers)
+                        {
+                            vec = Registers;
+                            return new AbiValue(type, Passing.Stack, []);
+                        }
+                        var pieces = new AbiPiece[hfa.Count];
+                        for (var k = 0; k < hfa.Count; k++) pieces[k] = new AbiPiece(Storage.Vec(vec++), hfa.Width, k * hfa.Width / 8);
+                        return new AbiValue(type, Passing.Registers, pieces);
+                    }
+                    if (size > 16)
+                    {
+                        if (gpr >= Registers) return new AbiValue(type, Passing.Stack, []);
+                        return new AbiValue(type, Passing.Indirect, [new AbiPiece(Storage.Gpr(gpr++), 64, 0)]);
+                    }
+                    var words = (size + 7) / 8;
+                    if (gpr + words > Registers)
+                    {
+                        gpr = Registers;
+                        return new AbiValue(type, Passing.Stack, []);
+                    }
+                    var parts = new AbiPiece[words];
+                    for (var k = 0; k < words; k++) parts[k] = new AbiPiece(Storage.Gpr(gpr++), Math.Min(64, (size - k * 8) * 8), k * 8);
+                    return new AbiValue(type, Passing.Registers, parts);
+                }
+            case TypeKind.Void:
+                problem = "void 参数";
+                return null;
+            case { } scalar:
+                return Scalar(type, scalar, scalar.IsFloating() ? vec++ : gpr++, out problem);
+        }
+    }
+
+    public AbiValue? ClassifyReturn(TypeRef type, out string? problem)
+    {
+        problem = null;
+        switch (Kind(type))
+        {
+            case TypeKind.Void:
+                return null;
+            case null:
+                problem = $"无法确定类别的类型 {type}";
+                return null;
+            case TypeKind.Struct:
+                {
+                    var size = Size(type);
+                    if (size <= 0)
+                    {
+                        problem = $"大小未知的结构 {type}";
+                        return null;
+                    }
+                    if (Hfa(type) is { } hfa)
+                        return new AbiValue(type, Passing.Registers, Enumerable.Range(0, hfa.Count).Select(k => new AbiPiece(Storage.Vec(k), hfa.Width, k * hfa.Width / 8)).ToArray());
+                    if (size > 16) return new AbiValue(type, Passing.Indirect, [new AbiPiece(Storage.Gpr(8), 64, 0)]);
+                    return new AbiValue(type, Passing.Registers, Enumerable.Range(0, (size + 7) / 8)
+                        .Select(k => new AbiPiece(Storage.Gpr(k), Math.Min(64, (size - k * 8) * 8), k * 8)).ToArray());
+                }
+            case { } scalar:
+                return Scalar(type, scalar, 0, out problem);
+        }
+    }
+
+    private AbiValue? Scalar(TypeRef type, TypeKind kind, int index, out string? problem)
+    {
+        var width = ValueRepresentation.ScalarBits(type, kind, layouts);
+        if (width is not (8 or 16 or 32 or 64))
+        {
+            problem = $"无法确定标量位宽 {type}";
+            return null;
+        }
+        problem = null;
+        if (index >= Registers) return new(type, Passing.Stack, []);
+        var register = kind.IsFloating() ? Storage.Vec(index) : Storage.Gpr(index);
+        return new(type, Passing.Registers, [new AbiPiece(register, width, 0)]);
+    }
+
+    /// <summary>同质浮点聚合：展开后 1–4 个成员全为 float 或全为 double，且无空洞。</summary>
+    internal (int Count, int Width)? Hfa(TypeRef type)
+    {
+        if (type is GenericParameterRef { NativeAggregate: { } aggregate }) return Hfa(aggregate);
+        var members = new List<TypeKind>();
+        if (!Flatten(type, members) || members.Count is 0 or > 4) return null;
+        if (members.Any(m => m != members[0])) return null;
+        var width = members[0] == TypeKind.Float ? 32 : 64;
+        return Size(type) == members.Count * width / 8 ? (members.Count, width) : null;
+    }
+
+    private bool Flatten(TypeRef type, List<TypeKind> members)
+    {
+        if (type is not DefinitionRef d || Fields(d) is not { } fields) return false;
+        var offset = 0;
+        foreach (var (fieldType, fieldOffset) in fields.OrderBy(f => f.Offset))
+        {
+            if (fieldOffset != offset) return false;
+            var size = Size(fieldType);
+            if (size <= 0) return false;
+            offset += size;
+            var kind = Kind(fieldType);
+            switch (kind)
+            {
+                case TypeKind.Float or TypeKind.Double:
+                    members.Add(kind.Value);
+                    break;
+                case TypeKind.Struct:
+                    if (!Flatten(fieldType, members)) return false;
+                    break;
+                default:
+                    return false;
+            }
+            if (members.Count > 4) return false;
+        }
+        return offset == Size(type);
+    }
+}

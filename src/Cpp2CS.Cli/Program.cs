@@ -1,44 +1,84 @@
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using Cpp2CS.Image;
 using Cpp2CS.Input;
+using Cpp2CS.Machine.Lifting;
 using Cpp2CS.Model;
+using Cpp2CS.Pipeline;
 
 namespace Cpp2CS.Cli;
 
 internal static class Program
 {
+    private static readonly JsonSerializerOptions Json = new()
+    {
+        WriteIndented = true,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
+
     public static int Main(string[] args)
     {
-        if (args.Length == 0)
+        Console.OutputEncoding = Encoding.UTF8;
+        try { return Run(args); }
+        catch (InvalidDataException ex)
         {
-            Console.Error.WriteLine("用法: cpp2cs facts <binary> <global-metadata.dat> <output>");
+            Console.Error.WriteLine(ex.Message);
             return 2;
         }
-        return args[0] switch
-        {
-            "facts" => RunFacts(args[1..]),
-            _ => Unknown(args[0]),
-        };
     }
 
-    private static int Unknown(string command)
+    private static int Run(string[] args) => args switch
     {
-        Console.Error.WriteLine($"未知命令: {command}");
+        ["facts", var binary, var metadata, var output] => RunFacts(binary, metadata, output),
+        ["ssa", var binary, var metadata, .. var addresses] when addresses.Length > 0 => RunSsa(binary, metadata, Hex(addresses)),
+        _ => Usage(),
+    };
+
+    private static int Usage()
+    {
+        Console.Error.WriteLine("""
+            用法: cpp2cs facts <binary> <global-metadata.dat> <output>
+                  cpp2cs ssa   <binary> <global-metadata.dat> <十六进制入口>...
+            """);
         return 2;
     }
 
-    private static int RunFacts(string[] args)
-    {
-        if (args.Length != 3)
-        {
-            Console.Error.WriteLine("用法: cpp2cs facts <binary> <global-metadata.dat> <output>");
-            return 2;
-        }
-        var (binaryPath, metadataPath, output) = (args[0], args[1], args[2]);
-        Directory.CreateDirectory(output);
+    private static ulong[] Hex(string[] options) => options
+        .Where(o => o.StartsWith("0x", StringComparison.OrdinalIgnoreCase) || !o.StartsWith("--", StringComparison.Ordinal))
+        .Select(a => Convert.ToUInt64(a.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? a[2..] : a, 16))
+        .ToArray();
 
-        var (model, regInfo) = ModelBuilder.LoadModel(binaryPath, metadataPath);
+    private static int RunFacts(string binaryPath, string metadataPath, string output)
+    {
+        Directory.CreateDirectory(output);
+        var loaded = ModelBuilder.LoadModel(binaryPath, metadataPath);
+        if (loaded.Model.Image.Machine == ImageMachine.Arm64)
+        {
+            var bundle = FactsBuilder.Build(loaded, Console.Error.WriteLine);
+            var facts = bundle.Facts;
+            var summary = new
+            {
+                binarySha256 = facts.Model.Image.Sha256,
+                metadataVersion = facts.Model.MetadataVersion,
+                timings = facts.Timings,
+                checks = facts.Checks.All,
+            };
+            File.WriteAllText(Path.Combine(output, "summary.json"), JsonSerializer.Serialize(summary, Json), new UTF8Encoding(false));
+            FactsWriter.Write(facts, output);
+            foreach (var check in facts.Checks.All)
+            {
+                var mark = check.Severity == "Info" ? "  " : check.Passed ? "✓ " : check.Severity == "Error" ? "✗ " : "! ";
+                Console.WriteLine($"{mark}{check.Name}: {check.Violations}/{check.Total} — {check.Detail}");
+                foreach (var sample in check.Samples) Console.WriteLine($"      {sample}");
+            }
+            return facts.Checks.AnyErrors ? 1 : 0;
+        }
+        return RunBasicFacts(loaded.Model, loaded.Registration, output);
+    }
+
+    private static int RunBasicFacts(ProgramModel model, RegistrationInfo regInfo, string output)
+    {
         var functions = FunctionTable.Build(model.Image);
         var (registrations, problems) = RegistrationReader.Read(model, regInfo.Code, regInfo.Metadata, regInfo.Version);
 
@@ -50,7 +90,7 @@ internal static class Program
             _ => "Other",
         };
 
-        WriteTsv(Path.Combine(output, "functions.tsv"),
+        FactsWriter.Tsv(Path.Combine(output, "functions.tsv"),
             ["start", "end", "region", "evidence", "lsda_regions", "import", "entries"],
             functions.Ranges.Select(f => new[]
             {
@@ -63,7 +103,7 @@ internal static class Program
                 string.Join(";", registrations.At(f.Start).Select(e => $"{e.Kind}={e.Method?.ToString() ?? e.Detail ?? e.Index.ToString()}")),
             }));
 
-        WriteTsv(Path.Combine(output, "rgctx.tsv"),
+        FactsWriter.Tsv(Path.Combine(output, "rgctx.tsv"),
             ["image", "token", "index", "kind", "value"],
             registrations.Rgctx.OrderBy(p => p.Key.Image, StringComparer.Ordinal).ThenBy(p => p.Key.Token)
                 .SelectMany(p => p.Value.Select((r, i) => new[]
@@ -92,19 +132,23 @@ internal static class Program
             methodEntries = registrations.Entries.Count(e => e.Kind == EntryKind.Method),
             genericMethodEntries = registrations.Entries.Count(e => e.Kind == EntryKind.GenericMethod),
         };
-        File.WriteAllText(Path.Combine(output, "summary.json"),
-            JsonSerializer.Serialize(summary, new JsonSerializerOptions { WriteIndented = true }),
-            new UTF8Encoding(false));
-
+        File.WriteAllText(Path.Combine(output, "summary.json"), JsonSerializer.Serialize(summary, Json), new UTF8Encoding(false));
         Console.WriteLine($"format={model.Image.Format} isa={model.DataLayout.InstructionSet} abi={model.DataLayout.TargetAbi} functions={functions.Ranges.Count} skipped={functions.Skipped.Count} entries={registrations.Entries.Count} problems={problems.Count}");
         return 0;
     }
 
-    private static void WriteTsv(string path, string[] header, IEnumerable<string[]> rows)
+    private static int RunSsa(string binaryPath, string metadataPath, ulong[] entries)
     {
-        using var writer = new StreamWriter(path, false, new UTF8Encoding(false));
-        writer.WriteLine(string.Join('\t', header));
-        foreach (var row in rows)
-            writer.WriteLine(string.Join('\t', row.Select(v => v.Replace('\t', ' ').Replace('\n', ' ').Replace('\r', ' '))));
+        var bundle = FactsBuilder.Build(binaryPath, metadataPath);
+        var facts = bundle.Facts;
+        var lifter = new FunctionLifter(bundle.Machine, facts);
+        foreach (var entry in entries)
+        {
+            Console.WriteLine($"== 0x{entry:x} {string.Join(" | ", facts.EntriesAt(entry).Select(e => e.ToString()))}");
+            var lifted = lifter.Lift(entry);
+            foreach (var error in lifted.Errors) Console.WriteLine($"  ! {error}");
+            Console.Write(lifted.Function);
+        }
+        return 0;
     }
 }

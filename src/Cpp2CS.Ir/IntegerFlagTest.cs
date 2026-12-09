@@ -1,18 +1,18 @@
 namespace Cpp2CS.Ir;
 
-internal enum FlagSubject { Operands, Result, Clear, Set }
+public enum FlagSubject { Operands, Result, Clear, Set }
 
 /// <summary>条件检查原来的两个操作数、定宽结果与零，或直接由已知标志决定。</summary>
-internal readonly record struct IntegerFlagTest(FlagSubject Subject, Cond Condition = Cond.Eq)
+public readonly record struct IntegerFlagTest(FlagSubject Subject, Cond Condition = Cond.Eq)
 {
-    internal static BinOp ResultOperation(FlagKind producer) => producer switch
+    public static BinOp ResultOperation(FlagKind producer) => producer switch
     {
         FlagKind.Add => BinOp.Add, FlagKind.Sub => BinOp.Sub, FlagKind.Logic => BinOp.And,
         _ => throw new ArgumentOutOfRangeException(nameof(producer)),
     };
 
     // 无符号条件按减法关系命名。逻辑指令清空进位：x86 CF 表示借位，ARM C 表示没有借位。
-    internal static IntegerFlagTest? Of(FlagKind producer, FlagCondition code, bool carryIsBorrow = false)
+    public static IntegerFlagTest? Of(FlagKind producer, FlagCondition code, bool carryIsBorrow = false)
     {
         if (producer is not (FlagKind.Add or FlagKind.Sub or FlagKind.Logic)
             || producer == FlagKind.Add && code is not (FlagCondition.Eq or FlagCondition.Ne or FlagCondition.Mi or FlagCondition.Pl)) return null;

@@ -63,9 +63,9 @@ public sealed partial class ManagedTypes
         Layouts.FieldAt(owner, offset, width, storage);
 }
 
-internal static class LayoutFields
+public static class LayoutFields
 {
-    internal static bool FixedFieldLayout(this ITypeLayouts layouts, DefinitionRef owner, FieldStorage area)
+    public static bool FixedFieldLayout(this ITypeLayouts layouts, DefinitionRef owner, FieldStorage area)
     {
         if (!owner.HasInstantiation()) return false;
         if (owner.Arguments.Count == 0) return layouts.Of(owner) is { FromMetadata: true };
@@ -76,7 +76,7 @@ internal static class LayoutFields
     }
 
     // 固定对象或未装箱值中的物理字段。完整字节范围必须位于该值之内，路径上不能有显式重叠布局。
-    internal static TypeRef? FixedInstanceFieldType(this ITypeLayouts layouts, DefinitionRef owner, int offset, int width, FieldStorage area)
+    public static TypeRef? FixedInstanceFieldType(this ITypeLayouts layouts, DefinitionRef owner, int offset, int width, FieldStorage area)
     {
         if (area is not (FieldStorage.Instance or FieldStorage.Unboxed) || offset < 0 || width <= 0 || width % 8 != 0
             || !layouts.FixedFieldLayout(owner, area) || layouts.Of(owner) is not { } layout) return null;
@@ -86,7 +86,7 @@ internal static class LayoutFields
     }
 
     /// <summary>对象沿实例化基类链查找；内嵌值和静态区域只含本声明上的字段。</summary>
-    internal static IEnumerable<TypeLayout?> FieldLayouts(this ITypeLayouts layouts, TypeRef owner, FieldStorage area)
+    public static IEnumerable<TypeLayout?> FieldLayouts(this ITypeLayouts layouts, TypeRef owner, FieldStorage area)
     {
         for (var declaring = owner as DefinitionRef; declaring is not null; declaring = area == FieldStorage.Instance
             ? declaring.Definition.BaseType?.Substitute(declaring.Arguments, []) as DefinitionRef : null)
@@ -94,7 +94,7 @@ internal static class LayoutFields
     }
 
     /// <summary>按字节偏移和位宽求唯一字段路径。嵌套字段按值布局进入，实例字段的声明者保留基类的具体实参。</summary>
-    internal static (IReadOnlyList<FieldRef> Path, TypeRef Type)? FieldAt(this ITypeLayouts layouts, TypeRef owner, long offset, int width, FieldStorage storage = FieldStorage.Instance)
+    public static (IReadOnlyList<FieldRef> Path, TypeRef Type)? FieldAt(this ITypeLayouts layouts, TypeRef owner, long offset, int width, FieldStorage storage = FieldStorage.Instance)
     {
         int StorageBits(TypeRef t) => ValueRepresentation.StorageBits(t, ValueRepresentation.Kind(t), layouts);
         if (owner is not DefinitionRef root || offset is < 0 or > int.MaxValue || width <= 0) return null;

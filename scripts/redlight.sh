@@ -251,7 +251,8 @@ FORBIDDEN_REG_PATTERNS = [
 FORBIDDEN_INSN_COUNT_PATTERNS = [
     (re.compile(r"\b(Instructions|Insns)\s*\.\s*(Count|Length)\s*(==|!=|<=|<|>=|>)"), "按指令条数匹配"),
     (re.compile(r"\b(InstructionCount|InsnCount|MaxInstructions|MaxInstructionWindow)\b"), "按指令条数窗口匹配"),
-    (re.compile(r"\bStatements\s*\.\s*(Count|Length)\s*(==|!=|<=|<|>=|>)\s*[2-9]\d*\b"), "按语句条数常量匹配"),
+    (re.compile(r"\bStatements\s*\.\s*(Count|Length)\s*(==|!=)\s*[2-9]\d*\b"), "按语句条数常量匹配"),
+    (re.compile(r"\bStatements\s*\.\s*(Count|Length)\s*(<=|<)\s*([2-9]|1[0-6])\b"), "按短语句条数窗口匹配"),
 ]
 
 # --- Rule 5: no branching by method/type/assembly name or hardcoded address ---

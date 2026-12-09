@@ -1,9 +1,9 @@
 namespace Cpp2CS.Model;
 
 /// <summary>托管类型的值类别和实际存储宽度。原生绑定只对所属入口提供布局见证。</summary>
-internal static class ValueRepresentation
+public static class ValueRepresentation
 {
-    internal static (TypeKind Kind, int? FixedSize, bool SignedInteger)? Primitive(TypeRef type)
+    public static (TypeKind Kind, int? FixedSize, bool SignedInteger)? Primitive(TypeRef type)
     {
         var name = type switch
         {
@@ -28,7 +28,7 @@ internal static class ValueRepresentation
     }
 
     // 未绑定形参及全共享 Any 既可能是对象引用，也可能是值；struct 约束只证明值语义。
-    internal static bool? IsReference(TypeRef type) => type switch
+    public static bool? IsReference(TypeRef type) => type switch
     {
         ArrayRef or GenericParameterRef { IsReference: true } => true,
         GenericParameterRef { NativeScalar: not null } or GenericParameterRef { NativeAggregate: not null } => false,
@@ -39,7 +39,7 @@ internal static class ValueRepresentation
         _ => false,
     };
 
-    internal static TypeKind? Kind(TypeRef type)
+    public static TypeKind? Kind(TypeRef type)
     {
         if (IsReference(type) == true) return TypeKind.Reference;
         return type switch
@@ -52,20 +52,20 @@ internal static class ValueRepresentation
         };
     }
 
-    internal static int Size(TypeRef type, ITypeLayouts layouts) => layouts.TrySizeAndAlignment(type)?.Size ?? -1;
+    public static int Size(TypeRef type, ITypeLayouts layouts) => layouts.TrySizeAndAlignment(type)?.Size ?? -1;
 
-    internal static int StorageBits(TypeRef type, TypeKind? kind, ITypeLayouts layouts)
+    public static int StorageBits(TypeRef type, TypeKind? kind, ITypeLayouts layouts)
     {
         if (kind is null or TypeKind.Void) return -1;
         var bytes = Size(type, layouts);
         return bytes is > 0 and <= int.MaxValue / 8 ? bytes * 8 : -1;
     }
 
-    internal static bool IsScalar(this TypeKind? kind) => kind is TypeKind.Bool or TypeKind.Int or TypeKind.Reference
+    public static bool IsScalar(this TypeKind? kind) => kind is TypeKind.Bool or TypeKind.Int or TypeKind.Reference
         or TypeKind.Pointer or TypeKind.Float or TypeKind.Double;
 
-    internal static bool IsFloating(this TypeKind kind) => kind is TypeKind.Float or TypeKind.Double;
+    public static bool IsFloating(this TypeKind kind) => kind is TypeKind.Float or TypeKind.Double;
 
-    internal static int ScalarBits(TypeRef type, TypeKind? kind, ITypeLayouts layouts) =>
+    public static int ScalarBits(TypeRef type, TypeKind? kind, ITypeLayouts layouts) =>
         kind.IsScalar() ? StorageBits(type, kind, layouts) : -1;
 }

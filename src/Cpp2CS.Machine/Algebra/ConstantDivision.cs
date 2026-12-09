@@ -1,0 +1,133 @@
+using Cpp2CS.Ir;
+
+namespace Cpp2CS.Machine.Algebra;
+
+/// <summary>
+/// 将有完整舍入修正和误差界证明的乘高位序列还原成常量除法：有符号带符号位修正，无符号带被除数上界。
+/// 已还原的商再乘回除数、从同一被除数中减去时还原成取余。
+/// </summary>
+internal sealed class ConstantDivision(Func<Variable, Expr?> definition)
+{
+    internal Expr? Simplify(Binary value) => value switch
+    {
+        Binary { Op: BinOp.Add, Width: 32 or 64 } add
+            => Quotient(add.Left, add.Right, add.Width) ?? Quotient(add.Right, add.Left, add.Width),
+        Binary { Op: BinOp.LShr, Width: 64, Right: Const { Value: <= 63 } amount } shifted
+            => UnsignedQuotient(Resolve(shifted.Left), (int)amount.Value),
+        Binary { Op: BinOp.MulHighU } => UnsignedQuotient(value, 0),
+        Binary { Op: BinOp.Sub, Width: 64 } sub => Remainder(sub),
+        _ => null,
+    };
+
+    private Expr Resolve(Expr expression)
+    {
+        for (var depth = 0; depth < 16 && expression is Use use && use.FromDefinition(definition(use.Variable)) is { } value; depth++)
+            expression = value;
+        return expression;
+    }
+
+    private static bool Scalar(Expr value) =>
+        ExprMap.Walk(value).All(e => e is Use or Const or Binary or Unary or Ir.Convert or Compare or Select or Extract or Insert);
+
+    private Expr? Quotient(Expr quotient, Expr correction, int width)
+    {
+        // 加法只观察结果位宽：先截两项再相加，与全宽相加后取相同低位等价。
+        // 乘积、移位来源和符号位的匹配仍使用完整的 SSA 值。
+        Expr Addend(Expr value) => Resolve(value) switch
+        {
+            Ir.Convert { Kind: ConvKind.Truncate, Operand.Width: 64 } low when low.Width == width => low.Operand,
+            var source => source,
+        };
+        if (Addend(correction) is not Binary { Op: BinOp.LShr, Width: 64, Right: Const { Value: 63 } } sign) return null;
+        quotient = Addend(quotient);
+        var shift = 0;
+        // 仅观察低位时，逻辑右移与算术右移在这些位上相同。
+        if (quotient is Extract { InBounds: true, Operand.Width: 64 } slice && slice.Width == width)
+        {
+            shift = slice.Low;
+            quotient = Resolve(slice.Operand);
+        }
+        else if (quotient is Binary { Op: BinOp.AShr or BinOp.LShr, Width: 64, Right: Const { Value: <= 62 } amount } shifted
+            && (shifted.Op == BinOp.AShr || width <= 64 - (int)amount.Value))
+        {
+            shift = (int)amount.Value;
+            quotient = Resolve(shifted.Left);
+        }
+        if (Resolve(sign.Left) != quotient) return null;
+
+        var product = quotient;
+        Expr? added = null;
+        if (quotient is Binary { Op: BinOp.Add, Width: 64 } add)
+        {
+            product = Resolve(add.Left);
+            added = add.Right;
+            if (product is not Binary { Op: BinOp.MulHighS })
+            {
+                product = Resolve(add.Right);
+                added = add.Left;
+            }
+        }
+        if (product is not Binary
+            {
+                Op: BinOp.MulHighS, Width: 64, Left: { Width: 64 } input,
+                Right: Const { Width: 64, Value: > 0 } magic
+            }
+            || !Scalar(input)
+            || (magic.Value <= long.MaxValue ? added is not null : added != input)) return null;
+
+        // 负乘数 m 的高位积加 n 等于 floor(n*(m+2^64)/2^64)，结果仍在有符号范围内。
+        // 必须加回同一输入，并使用加回之后的符号位；此时 magic.Value 即有效的正乘数。
+
+        var scale = UInt128.One << (64 + shift);
+        var divisor = scale / magic.Value + 1;
+        if (divisor < 2 || divisor > (UInt128)long.MaxValue) return null;
+        var error = divisor * magic.Value - scale;
+        // M*d = 2^(64+s)+e，0<e<d 保证 M=ceil(2^(64+s)/d)。
+        // e<=2^(s+1) 使 |n|*e<=2^(64+s)：正数向下取整、负数加符号位后向零截断均等于 n/d。
+        // e=0 时负整倍数会多加 1，因此必须拒绝；除数为正且大于 1，不引入除零或溢出异常。
+        if (error == 0 || error >= divisor || error > UInt128.One << (shift + 1)) return null;
+        return Fold.Convert(ConvKind.Truncate, new Binary(BinOp.SDiv, input, Expr.C((ulong)divisor, 64), 64), width);
+    }
+
+    /// <summary>
+    /// floor(n*M/2^(64+s))：取 d=ceil(2^(64+s)/M)，误差 e=M*d-2^(64+s)。n=qd+r 时结果为 q+floor((r+n*e/2^(64+s))/d)，
+    /// 被除数上界 N 满足 N*e&lt;2^(64+s) 时对所有 n&lt;=N 等于 n/d（Granlund–Montgomery）。上界取自移位、掩码和零扩展。
+    /// </summary>
+    private Expr? UnsignedQuotient(Expr product, int shift)
+    {
+        if (product is not Binary { Op: BinOp.MulHighU, Width: 64, Left: { Width: 64 } input, Right: Const { Width: 64, Value: > 0 } magic }
+            || !Scalar(input)) return null;
+        var scale = UInt128.One << (64 + shift);
+        var divisor = (scale + magic.Value - 1) / magic.Value;
+        if (divisor < 2 || divisor > ulong.MaxValue) return null;
+        var error = divisor * magic.Value - scale;
+        if (IntegerBounds.Maximum(input, definition) * error >= scale) return null;
+        return new Binary(BinOp.UDiv, input, Expr.C((ulong)divisor, 64), 64);
+    }
+
+    /// <summary>n*c-(n/d)*(c*d) 按模 2^64 等于 (n%d)*c：截断除法下 n-(n/d)*d 即余数，有符号与无符号相同。</summary>
+    private Expr? Remainder(Binary sub)
+    {
+        if (Resolve(sub.Right) is not Binary { Op: BinOp.Mul, Width: 64 } product) return null;
+        var (quotient, scaled) = Resolve(product.Right) is Const right ? (Resolve(product.Left), right)
+            : Resolve(product.Left) is Const left ? (Resolve(product.Right), left) : (null, null);
+        if (quotient is not Binary { Op: BinOp.UDiv or BinOp.SDiv, Width: 64, Right: Const divisor } division || scaled is null) return null;
+        var (dividend, factor) = Resolve(sub.Left) switch
+        {
+            Binary { Op: BinOp.Mul, Right: Const c } m => (m.Left, c.Value),
+            Binary { Op: BinOp.Mul, Left: Const c } m => (m.Right, c.Value),
+            Binary { Op: BinOp.Shl, Right: Const { Value: < 64 } c } m => (m.Left, 1UL << (int)c.Value),
+            _ => (sub.Left, 1UL),
+        };
+        if (divisor.Value == 0 || division.Op == BinOp.SDiv && divisor.Value == ulong.MaxValue
+            || dividend.Width != 64 || unchecked(factor * divisor.Value) != scaled.Value || !Scalar(dividend) || !Scalar(division.Left)) return null;
+        // 两个独立的内存读取即使地址相同，也不能据此认作同一被除数快照。
+        if (dividend != division.Left)
+        {
+            var source = Resolve(dividend);
+            if (!Scalar(source) || source != Resolve(division.Left)) return null;
+        }
+        var remainder = new Binary(division.Op == BinOp.UDiv ? BinOp.URem : BinOp.SRem, division.Left, divisor, 64);
+        return factor == 1 ? remainder : new Binary(BinOp.Mul, remainder, Expr.C(factor, 64), 64);
+    }
+}

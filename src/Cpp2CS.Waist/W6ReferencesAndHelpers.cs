@@ -1,0 +1,137 @@
+using Cpp2CS.Image;
+using Cpp2CS.Ir;
+using Cpp2CS.Model;
+using Cpp2CS.Runtime;
+
+namespace Cpp2CS.Waist;
+
+public enum RefKind : byte
+{
+    Call,
+    TailCall,
+    Address,
+    Load,
+    Store,
+    Adr,
+}
+
+/// <summary>函数内的一处代码或数据引用。Size 只对 Load/Store 有意义（访问字节宽度）。</summary>
+public readonly record struct CodeRef(ulong Site, ulong Target, RefKind Kind, byte Size)
+{
+    private readonly ulong anchorOffset;
+
+    public CodeRef(ulong site, ulong target, RefKind kind, byte size, ulong anchorSite) : this(site, target, kind, size) =>
+        anchorOffset = site >= anchorSite ? site - anchorSite : 0;
+
+    /// <summary>配对取址锚点（例如页基址指令）的地址；单条指令引用时为 null。</summary>
+    public ulong? AnchorSite => anchorOffset == 0 ? null : Site - anchorOffset;
+
+    public bool Equals(CodeRef other) => Site == other.Site && Target == other.Target && Kind == other.Kind && Size == other.Size;
+    public override int GetHashCode() => HashCode.Combine(Site, Target, Kind, Size);
+
+    /// <summary>完整读取不可变重定位字时，返回其中保存的指针。</summary>
+    public ulong? LoadedPointer(ImageDocument image) => Kind == RefKind.Load && Size == image.PointerSize
+        ? image.FixedReadOnlyPointer(Target) : null;
+}
+
+/// <summary>函数内的统计：间接调用、间接跳转、返回及越界条件分支数。</summary>
+public readonly record struct FunctionShape(int IndirectCalls, int IndirectJumps, int Returns, int EscapingConditionals);
+
+/// <summary>W6 代码引用扫描契约：函数内的直接调用、尾调用与数据引用索引。</summary>
+public interface ICodeScan
+{
+    IFunctionDirectory Functions { get; }
+    IReadOnlyList<CodeRef> All { get; }
+    IReadOnlyList<(ulong Site, ulong Target)> EscapingConditionals { get; }
+    ReadOnlySpan<CodeRef> Of(int function);
+    FunctionShape ShapeOf(int function);
+
+    /// <summary>判定 reference 是否恰为紧邻 callSite 之前将元数据槽地址放入首个参数寄存器的引用。</summary>
+    bool IsDirectSlotArgument(CodeRef reference, ulong slot, ulong callSite, ulong functionStart);
+
+    /// <summary>实际 CFG 的所有来路均给出同一地址时的定址数据引用。</summary>
+    IReadOnlyList<CodeRef> FixedDataReferences(ulong entry);
+}
+
+/// <summary>GC 写屏障入口参数位置契约（按 C 原型整数实参序号计）。StoredValue 为 null 表示纯通知入口。</summary>
+public sealed record WriteBarrierContract(int Destination, int? StoredValue)
+{
+    public int? Receiver { get; init; }
+
+    public int[] ArgumentPositions => new int?[] { Receiver, Destination, StoredValue }
+        .OfType<int>().Distinct().Order().ToArray();
+
+    public Storage[] Arguments(CallingConvention convention) =>
+        ArgumentPositions.Select(p => convention.IntegerArguments[p]).ToArray();
+}
+
+/// <summary>一个被托管代码调用的运行时辅助函数。</summary>
+public sealed record RuntimeHelper(ulong Address, HelperKind Kind, string? Detail, string Evidence, int CallSites)
+{
+    public WriteBarrierContract? Barrier { get; init; }
+    /// <summary>每个正常出口的返回值均是所选元数据槽解析后的值。</summary>
+    public bool ReturnsInitializedMetadata { get; init; }
+    /// <summary>由提供者核实的精确 C 原型（例如导出包装的实参数）；为空时回退 <see cref="HelperPrototypes.Fixed"/>。</summary>
+    public HelperPrototype? Prototype { get; init; }
+
+    public override string ToString() => Detail is null ? Kind.ToString() : $"{Kind}({Detail})";
+}
+
+/// <summary>W6 helper 身份提供者契约（符号、指纹或语义提供者均实现此接口）。</summary>
+public interface IHelperIdentityProvider
+{
+    string Name { get; }
+    IReadOnlyDictionary<ulong, RuntimeHelper> Identify(IReadOnlyDictionary<ulong, int> callSites);
+}
+
+/// <summary>汇总后的运行时 helper 目录。</summary>
+public interface IHelperDirectory
+{
+    IReadOnlyDictionary<ulong, RuntimeHelper> Helpers { get; }
+    RuntimeHelper? At(ulong address);
+}
+
+/// <summary>一个调用目标读取与写出的寄存器及依据。</summary>
+public sealed record CallSignature(Storage[] Reads, Storage[] Results, string Source)
+{
+    public HelperPrototype? HelperPrototype { get; init; }
+    public Storage? MethodInfo { get; init; }
+
+    public Expr[]? Capture(Call call, bool allowExtraSources = false)
+    {
+        if (call.Memory.Length != 0 || call.Sources.Length != call.Arguments.Length
+            || !allowExtraSources && call.Sources.Length != Reads.Length
+            || call.Sources.Distinct().Count() != call.Sources.Length) return null;
+        var arguments = new Expr[Reads.Length];
+        for (var i = 0; i < Reads.Length; i++)
+        {
+            var index = call.ArgumentIndex(Reads[i]);
+            if (index < 0 || call.Arguments[index].Width != Reads[i].Width || call.Arguments[index] is Unknown) return null;
+            arguments[i] = call.Arguments[index];
+        }
+        return arguments;
+    }
+}
+
+/// <summary>调用与返回的数据流约定：调用读取哪些存储、把结果写到哪里、破坏哪些存储。</summary>
+public interface ICallModel
+{
+    IReadOnlyList<Storage> Reads(Call call);
+    IReadOnlyList<Storage> Results(Call call);
+    IReadOnlyList<Storage> Clobbers(Call call);
+}
+
+/// <summary>机器层函数提升所需的基础事实视图（由 Facts 实现，隔离 Machine 与 Facts 的循环依赖）。</summary>
+public interface ILiftingFacts
+{
+    IImageContract ImageContract { get; }
+    IFunctionDirectory Code { get; }
+    ICodeScan Scan { get; }
+    IHelperDirectory Helpers { get; }
+    ICallModel CallModel { get; }
+    bool PromoteFrameSlots { get; }
+
+    CallSignature? Signature(ulong target);
+    bool HasKnownCallIdentity(ulong target);
+    bool IsSharedFieldWriteTemplate(ulong target);
+}
