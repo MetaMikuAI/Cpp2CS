@@ -172,13 +172,11 @@ internal static partial class ExecutionCheck
                 if (native.PlannedThrowReached && cil.PlannedThrowReached) throwCases++;
                 if (Environment.GetEnvironmentVariable("EXECUTION_TRACE") == $"0x{tested.Method.Address:x}")
                     Console.WriteLine($"    种子 {seed}：{string.Join(" | ", cil.Events.Select(e => e.Text))}");
-                var (difference, nativeMetadata) = Trace.Compare(world, native, cil);
+                var difference = Trace.Compare(world, native, cil);
                 if (difference is not null)
-                    mismatches.Add($"种子 {seed}：{difference}" + (nativeMetadata is null ? "" : $"；{nativeMetadata}"));
-                else if (nativeMetadata is not null)
-                    unsupported[nativeMetadata] = unsupported.GetValueOrDefault(nativeMetadata) + 1;
+                    mismatches.Add($"种子 {seed}：{difference}");
                 else matches++;
-                if (verbose && (difference is not null || nativeMetadata is not null))
+                if (verbose && difference is not null)
                 {
                     Console.WriteLine($"    种子 {seed} 原生：{string.Join(" | ", native.Events.Select(e => e.Text))}");
                     Console.WriteLine($"    种子 {seed} CIL ：{string.Join(" | ", cil.Events.Select(e => e.Text))}");

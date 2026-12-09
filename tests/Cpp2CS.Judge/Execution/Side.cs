@@ -4,8 +4,8 @@ using Cpp2CS.Model;
 
 namespace Cpp2CS.Judge.Execution;
 
-/// <summary>保留原始事件顺序及写入日志位置。原生元数据槽操作在 CIL 解释器中没有对应的观测点。</summary>
-internal sealed record TraceEvent(string Text, int Log, bool NativeMetadata);
+/// <summary>保留原始事件顺序及写入日志位置。</summary>
+internal sealed record TraceEvent(string Text, int Log);
 
 /// <summary>
 /// 一侧（原生或 CIL）的一次执行：内存读写、写入日志与事件序列。
@@ -85,7 +85,7 @@ internal abstract partial class Side(World world)
     /// <summary>按次序写入的可观察字节。</summary>
     public IReadOnlyList<(ulong Address, byte Value)> WriteLog => log;
 
-    public void Event(string text, bool nativeMetadata = false) => Events.Add(new TraceEvent(text, log.Count, nativeMetadata));
+    public void Event(string text) => Events.Add(new TraceEvent(text, log.Count));
 
     /// <summary>下一次调用的序号（两侧按同样的顺序取返回值）。</summary>
     public int NextCall() => calls++;
@@ -195,12 +195,11 @@ internal abstract partial class Side(World world)
 internal static class Trace
 {
     /// <summary>
-    /// 可对齐的每个事件都比较文本与截至该时刻的全部写入。原生槽操作另记第一处原始位置；
-    /// 即使其余事件吻合，经过该操作的执行仍未完全验证。
+    /// 逐事件比较事件文本与截至该时刻的全部可观察内存写入。
+    /// 元数据槽的读取、解析与发布按 K3 不产生事件（模板目录 §1.5；il2cpp-codegen-il2cpp.cpp:101-115）。
     /// </summary>
-    public static (string? Difference, string? NativeMetadata) Compare(World world, Side native, Side cil)
+    public static string? Compare(World world, Side native, Side cil)
     {
-        string? nativeMetadata = null;
         var (nState, cState) = (new Dictionary<ulong, byte>(), new Dictionary<ulong, byte>());
         var differs = new SortedSet<ulong>();
         var (nAt, cAt) = (0, 0);
@@ -219,22 +218,17 @@ internal static class Trace
         {
             var n = native.Events[nIndex];
             var c = cIndex < cil.Events.Count ? cil.Events[cIndex] : null;
-            if (n.NativeMetadata)
-            {
-                nativeMetadata ??= $"原生事件 {nIndex} {n.Text} 在 CIL 中没有观测点，下一 CIL 事件 {cIndex} {c?.Text ?? "（无）"}";
-                continue;
-            }
             if (n.Text != c?.Text)
-                return ($"原生事件 {nIndex} {n.Text}，CIL 事件 {cIndex} {c?.Text ?? "（无）"}", nativeMetadata);
+                return $"原生事件 {nIndex} {n.Text}，CIL 事件 {cIndex} {c?.Text ?? "（无）"}";
             Replay(native, nState, ref nAt, n.Log);
             Replay(cil, cState, ref cAt, c!.Log);
             if (differs.Count > 0)
             {
                 var address = differs.Min;
-                return ($"原生事件 {nIndex}、CIL 事件 {cIndex}（{n.Text}）时内存 0x{address:x}：原生 {Value(nState, address):x2}，CIL {Value(cState, address):x2}", nativeMetadata);
+                return $"原生事件 {nIndex}、CIL 事件 {cIndex}（{n.Text}）时内存 0x{address:x}：原生 {Value(nState, address):x2}，CIL {Value(cState, address):x2}";
             }
             cIndex++;
         }
-        return (cIndex < cil.Events.Count ? $"原生事件已结束，CIL 事件 {cIndex} {cil.Events[cIndex].Text}" : null, nativeMetadata);
+        return cIndex < cil.Events.Count ? $"原生事件已结束，CIL 事件 {cIndex} {cil.Events[cIndex].Text}" : null;
     }
 }

@@ -390,10 +390,10 @@ internal sealed partial class NativeMachine : IDisposable
         {
             case HelperKind.InitMetadata:
             {
+                // K3（模板目录 §1.5；il2cpp-codegen-il2cpp.cpp:101-115）：元数据槽的读取、解析与发布属于运行时簿记，不记作可观察事件。
                 var slot = X(0);
                 if (facts.Usages.At(slot) is null) throw new Unsupported($"0x{slot:x} 不是元数据槽位");
                 var word = side.Read64(slot);
-                side.Event($"metadata.atomic 0x{slot:x}", nativeMetadata: true);
                 if (!ProgramModel.IsResolvedUsageWord(word))
                 {
                     var usage = facts.Model.DecodeUsageWord(word) ?? throw new Unsupported($"槽 0x{slot:x} 的当前令牌 0x{word:x} 未知");
@@ -404,7 +404,6 @@ internal sealed partial class NativeMachine : IDisposable
                         Span<byte> bytes = stackalloc byte[8];
                         BinaryPrimitives.WriteUInt64LittleEndian(bytes, word);
                         uc.Write(slot, bytes);
-                        side.Event($"metadata.publish {usage.SlotName(slot)}", nativeMetadata: true);
                     }
                 }
                 if (helper.ReturnsInitializedMetadata) Result(word);
