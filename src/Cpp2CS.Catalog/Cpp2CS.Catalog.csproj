@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Cpp2CS.Catalog</RootNamespace>
+    <AssemblyName>Cpp2CS.Catalog</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Cpp2CS.Model/Cpp2CS.Model.csproj" />
+    <ProjectReference Include="../Cpp2CS.Runtime/Cpp2CS.Runtime.csproj" />
+    <ProjectReference Include="../Cpp2CS.Kernel.Vocabulary/Cpp2CS.Kernel.Vocabulary.csproj" />
+  </ItemGroup>
+</Project>

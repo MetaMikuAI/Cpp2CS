@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>Cpp2CS.Judge</RootNamespace>
+    <AssemblyName>Cpp2CS.Judge</AssemblyName>
+    <ServerGarbageCollection>true</ServerGarbageCollection>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Cpp2CS.Image/Cpp2CS.Image.csproj" />
+    <ProjectReference Include="../../src/Cpp2CS.Model/Cpp2CS.Model.csproj" />
+    <ProjectReference Include="../../src/Cpp2CS.Runtime/Cpp2CS.Runtime.csproj" />
+    <ProjectReference Include="../../src/Cpp2CS.Ir/Cpp2CS.Ir.csproj" />
+    <ProjectReference Include="../../src/Cpp2CS.Managed/Cpp2CS.Managed.csproj" />
+    <ProjectReference Include="../../src/Cpp2CS.Input/Cpp2CS.Input.csproj" />
+    <ProjectReference Include="../../src/Cpp2CS.Waist/Cpp2CS.Waist.csproj" />
+    <ProjectReference Include="../../src/Cpp2CS.Machine/Cpp2CS.Machine.csproj" />
+    <ProjectReference Include="../../src/Cpp2CS.Facts/Cpp2CS.Facts.csproj" />
+    <ProjectReference Include="../../src/Cpp2CS.Front.Arm64/Cpp2CS.Front.Arm64.csproj" />
+    <ProjectReference Include="../../src/Cpp2CS.Front.X64/Cpp2CS.Front.X64.csproj" />
+    <ProjectReference Include="../../src/Cpp2CS.Kernel.Vocabulary/Cpp2CS.Kernel.Vocabulary.csproj" />
+    <ProjectReference Include="../../src/Cpp2CS.Catalog/Cpp2CS.Catalog.csproj" />
+    <ProjectReference Include="../../src/Cpp2CS.Kernel/Cpp2CS.Kernel.csproj" />
+    <ProjectReference Include="../../src/Cpp2CS.Output/Cpp2CS.Output.csproj" />
+    <ProjectReference Include="../../src/Cpp2CS.Pipeline/Cpp2CS.Pipeline.csproj" />
+  </ItemGroup>
+</Project>

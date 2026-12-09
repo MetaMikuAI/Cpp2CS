@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Cpp2CS.Machine</RootNamespace>
+    <AssemblyName>Cpp2CS.Machine</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Cpp2CS.Image/Cpp2CS.Image.csproj" />
+    <ProjectReference Include="../Cpp2CS.Model/Cpp2CS.Model.csproj" />
+    <ProjectReference Include="../Cpp2CS.Runtime/Cpp2CS.Runtime.csproj" />
+    <ProjectReference Include="../Cpp2CS.Ir/Cpp2CS.Ir.csproj" />
+    <ProjectReference Include="../Cpp2CS.Waist/Cpp2CS.Waist.csproj" />
+  </ItemGroup>
+</Project>

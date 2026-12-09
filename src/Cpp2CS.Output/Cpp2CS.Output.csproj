@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Cpp2CS.Output</RootNamespace>
+    <AssemblyName>Cpp2CS.Output</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Cpp2CS.Model/Cpp2CS.Model.csproj" />
+    <ProjectReference Include="../Cpp2CS.Runtime/Cpp2CS.Runtime.csproj" />
+    <ProjectReference Include="../Cpp2CS.Ir/Cpp2CS.Ir.csproj" />
+    <ProjectReference Include="../Cpp2CS.Managed/Cpp2CS.Managed.csproj" />
+    <ProjectReference Include="../Cpp2CS.Facts/Cpp2CS.Facts.csproj" />
+  </ItemGroup>
+</Project>

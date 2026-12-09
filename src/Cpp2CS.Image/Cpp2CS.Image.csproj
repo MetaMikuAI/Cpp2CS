@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Cpp2CS.Image</RootNamespace>
+    <AssemblyName>Cpp2CS.Image</AssemblyName>
+  </PropertyGroup>
+</Project>

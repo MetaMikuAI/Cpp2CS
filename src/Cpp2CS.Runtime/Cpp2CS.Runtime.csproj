@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Cpp2CS.Runtime</RootNamespace>
+    <AssemblyName>Cpp2CS.Runtime</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Cpp2CS.Model/Cpp2CS.Model.csproj" />
+  </ItemGroup>
+</Project>

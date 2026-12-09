@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Cpp2CS.Input</RootNamespace>
+    <AssemblyName>Cpp2CS.Input</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Cpp2CS.Image/Cpp2CS.Image.csproj" />
+    <ProjectReference Include="../Cpp2CS.Model/Cpp2CS.Model.csproj" />
+  </ItemGroup>
+</Project>
