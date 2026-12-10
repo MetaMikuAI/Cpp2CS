@@ -144,6 +144,14 @@ public static class RuntimeOps
         return true;
     }
 
+    /// <summary>从运行时操作数（字符串全名或异常元数据类型）提取异常类型全名。</summary>
+    internal static string? ExceptionName(object? operand) => operand switch
+    {
+        string name when !string.IsNullOrEmpty(name) => name,
+        DefinitionRef def => def.Definition.FullName,
+        _ => null,
+    };
+
     /// <summary>比较表示越界（或取反后表示越界）时，下标与长度的原始操作数。下标为 0 时可简化为判零。</summary>
     internal static (Sym Index, Sym Length)? BoundsCondition(Sym condition, bool outside = true) =>
         SymTable.Resolve(condition) is OpSym { Op: { Kind: OperatorKind.Compare } c, Args: [var left, var right] }
@@ -514,18 +522,18 @@ public static class RuntimeOps
             Behavior = new(EffectKind.Allocate, ExceptionEffect.Any),
             Lower = (IRuntimeLowering c, out ManagedStatement? terminal) =>
             {
-                terminal = c.Op.Operand is string name && c.ExceptionConstructor(name) is { } ctor ? new ManagedThrow(c.Call.Address, new NewObjectValue(ctor, [])) : null;
+                terminal = ExceptionName(c.Op.Operand) is { } name && c.ExceptionConstructor(name) is { } ctor ? new ManagedThrow(c.Call.Address, new NewObjectValue(ctor, [])) : null;
                 return terminal is not null;
             },
         };
         yield return new(OpKind.NewException)
         {
             Behavior = new(EffectKind.Allocate, ExceptionEffect.Any),
-            ResultType = (call, t) => call.Op!.Operand is string name ? t.ExceptionType(name) : null,
+            ResultType = (call, t) => call.Op?.Operand is TypeRef tr ? tr : ExceptionName(call.Op?.Operand) is { } name ? t.ExceptionType(name) : null,
             Lower = (IRuntimeLowering c, out ManagedStatement? terminal) =>
             {
                 terminal = null;
-                if (c.Op.Operand is not string name || c.ExceptionConstructor(name) is not { } ctor) return false;
+                if (ExceptionName(c.Op.Operand) is not { } name || c.ExceptionConstructor(name) is not { } ctor) return false;
                 c.Emit(new ManagedAssignment(c.Call.Address, c.Local(c.Result, ctor.DeclaringType), new NewObjectValue(ctor, [])));
                 return true;
             },
@@ -537,7 +545,7 @@ public static class RuntimeOps
             Lower = (IRuntimeLowering c, out ManagedStatement? terminal) =>
             {
                 terminal = null;
-                if (c.Op.Operand is not string name || c.Arguments.Count != 1 || c.ExceptionConstructor(name) is not { } ctor) return false;
+                if (ExceptionName(c.Op.Operand) is not { } name || c.Arguments.Count != 1 || c.ExceptionConstructor(name) is not { } ctor) return false;
                 // 下标越界的条件：index >=u length；下标为常量 0 时 clang 化简为 length == 0。
                 if (name == "System.IndexOutOfRangeException" && BoundsCondition(c.Arguments[0]) is var (index, length) && c.AbsorbBounds(index, length)) return true;
                 c.Emit(new ManagedCheck(c.Call.Address, c.Input(0), ctor));

@@ -332,8 +332,9 @@ internal sealed partial class EffectAnalysis(MethodAnalysis analysis, TypeOracle
                     if (MatchesBoundsProof(pos, len, resolvedArray, wanted, dimension))
                         return true;
                     break;
-                case { Kind: OpKind.ThrowIf, Operand: "System.IndexOutOfRangeException" }
-                    when operands is [_, var cond, ..] && RuntimeOps.BoundsCondition(cond) is var (pos, len):
+                case { Kind: OpKind.ThrowIf } op
+                    when RuntimeOps.ExceptionName(op.Operand) == "System.IndexOutOfRangeException"
+                    && operands is [_, var cond, ..] && RuntimeOps.BoundsCondition(cond) is var (pos, len):
                     if (MatchesBoundsProof(pos, len, resolvedArray, wanted, dimension))
                         return true;
                     break;
@@ -423,7 +424,8 @@ internal sealed partial class EffectAnalysis(MethodAnalysis analysis, TypeOracle
         return call.Op switch
         {
             { Kind: OpKind.BoundsCheck } when operands is [_, var position, var length, ..] => BoundsAbsorbed(block, index + 1, position, length),
-            { Kind: OpKind.ThrowIf, Operand: "System.IndexOutOfRangeException" } when operands is [_, var condition, ..] && RuntimeOps.BoundsCondition(condition) is var (position, length) =>
+            { Kind: OpKind.ThrowIf } op when RuntimeOps.ExceptionName(op.Operand) == "System.IndexOutOfRangeException"
+                && operands is [_, var condition, ..] && RuntimeOps.BoundsCondition(condition) is var (position, length) =>
                 BoundsAbsorbed(block, index + 1, position, length),
             _ => false,
         };

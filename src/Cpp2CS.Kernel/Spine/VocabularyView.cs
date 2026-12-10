@@ -24,6 +24,7 @@ internal sealed class VocabularyView : IVocabulary
     private readonly AccessSiteId[] accessIds;
     private readonly BlockId[] joinBlockIds;
     private readonly Dictionary<BranchSiteId, RegionInfo?> branchRegionCache = [];
+    private readonly Dictionary<BranchSiteId, GuardInfo?> branchGuardCache = [];
 
     public VocabularyView(AnalysisSnapshot snapshot)
     {
@@ -56,7 +57,14 @@ internal sealed class VocabularyView : IVocabulary
         var rec = index.Call(call);
         if (rec.CopyCall is not { Kind: CallKind.Direct or CallKind.Tail, Target: Const target }) return null;
         if (snapshot.Facts.Helpers.At(target.Value) is not { Kind: not HelperKind.Unknown } helper) return null;
-        return new HelperCallInfo(helper.Kind, helper.Detail, helper.ReturnsInitializedMetadata, RuntimeHelperAbi.Find(helper));
+        var exType = helper.Kind switch
+        {
+            HelperKind.NullCheck => snapshot.Types.ExceptionType("System.NullReferenceException"),
+            HelperKind.Throw or HelperKind.GetException when !string.IsNullOrEmpty(helper.Detail) =>
+                snapshot.Types.ExceptionType(helper.Detail),
+            _ => null,
+        };
+        return new HelperCallInfo(helper.Kind, helper.Detail, helper.ReturnsInitializedMetadata, RuntimeHelperAbi.Find(helper), exType);
     }
 
     public ValueId? Argument(CallSiteId call, int argIndex)
@@ -163,8 +171,179 @@ internal sealed class VocabularyView : IVocabulary
         return null;
     }
 
-    // P4.3 实现：按图纸 6.5，未实现查询返回 null，不抛异常、不猜。
-    public GuardInfo? Guard(BranchSiteId branch) => null;
+    public GuardInfo? Guard(BranchSiteId branch)
+    {
+        if (!index.IsValid(branch)) return null;
+        if (branchGuardCache.TryGetValue(branch, out var cached)) return cached;
+        var computed = ComputeGuard(branch);
+        branchGuardCache[branch] = computed;
+        return computed;
+    }
+
+    private GuardInfo? ComputeGuard(BranchSiteId branch)
+    {
+        var region = Region(branch);
+        if (region is null || region.Arms.Count != 2 || region.Exits.Count != 1 || region.ExceptionExits.Count > 1)
+            return null;
+
+        var arm0 = region.Arms[0];
+        var arm1 = region.Arms[1];
+        RegionArm? throwArm = null;
+        RegionArm? survivingArm = null;
+        if (arm0.OnlyThrows && !arm1.OnlyThrows && arm1.GoesDirectlyToExit)
+        {
+            throwArm = arm0;
+            survivingArm = arm1;
+        }
+        else if (arm1.OnlyThrows && !arm0.OnlyThrows && arm0.GoesDirectlyToExit)
+        {
+            throwArm = arm1;
+            survivingArm = arm0;
+        }
+        if (throwArm is null || survivingArm is null) return null;
+
+        var effects = Effects(throwArm.ArmRegion);
+        if (effects.Count == 0 || effects.Any(e => e.Kind != EffectKind.Call || e.Call is null))
+            return null;
+
+        GuardThrowKind kind;
+        TypeRef? exceptionType;
+        CallSiteId throwCall;
+        ValueId? thrownValue = null;
+
+        if (effects.Count == 1)
+        {
+            var c0 = effects[0].Call!.Value;
+            if (!TryClassifyDirectThrowCall(c0, out kind, out exceptionType, out thrownValue))
+                return null;
+            throwCall = c0;
+        }
+        else if (effects.Count == 2)
+        {
+            var c0 = effects[0].Call!.Value;
+            var c1 = effects[1].Call!.Value;
+            if (!TryClassifyExceptionFactoryCall(c0, out kind, out exceptionType, out var factoryResult))
+                return null;
+            if (!IsRaiseCall(c1))
+                return null;
+            if (Argument(c1, 0) is not { } raisedArg || !SameValue(raisedArg, factoryResult))
+                return null;
+            throwCall = c1;
+            thrownValue = factoryResult;
+        }
+        else
+        {
+            return null;
+        }
+
+        BlockId? exceptionExit = region.ExceptionExits.Count == 1 ? region.ExceptionExits[0] : null;
+        return new GuardInfo(
+            branch,
+            throwArm.EntryEdge,
+            survivingArm.EntryEdge,
+            kind,
+            exceptionType,
+            throwCall,
+            thrownValue,
+            throwArm.ArmRegion,
+            region.SharedTerminalBlocks.Count > 0,
+            exceptionExit);
+    }
+
+    private bool TryClassifyDirectThrowCall(
+        CallSiteId callId,
+        out GuardThrowKind kind,
+        out TypeRef? exceptionType,
+        out ValueId? thrownValue)
+    {
+        kind = default;
+        exceptionType = null;
+        thrownValue = null;
+
+        var helper = Helper(callId);
+        var info = Call(callId);
+
+        if (helper is { Kind: HelperKind.NullCheck } || info.ResolvedOp is { Kind: OpKind.NullCheck })
+        {
+            kind = GuardThrowKind.NullReference;
+            exceptionType = snapshot.Types.ExceptionType("System.NullReferenceException");
+            return exceptionType is not null;
+        }
+
+        if (helper is { Kind: HelperKind.Throw, Detail: { Length: > 0 } hDetail })
+        {
+            exceptionType = helper.ExceptionType ?? snapshot.Types.ExceptionType(hDetail);
+            if (exceptionType is null) return false;
+            kind = ClassifyExceptionKind(hDetail);
+            return true;
+        }
+
+        if (info.ResolvedOp is { Kind: OpKind.ThrowNew } throwOp)
+        {
+            var exName = Models.Runtime.RuntimeOps.ExceptionName(throwOp.Operand);
+            exceptionType = throwOp.Operand as TypeRef ?? (exName is not null ? snapshot.Types.ExceptionType(exName) : null);
+            if (exceptionType is null) return false;
+            kind = ClassifyExceptionKind(exName);
+            return true;
+        }
+
+        if (IsRaiseCall(callId) || helper is { Kind: HelperKind.Rethrow } || info.ResolvedOp is { Kind: OpKind.Rethrow })
+        {
+            thrownValue = Argument(callId, 0);
+            exceptionType = thrownValue is { } v ? TypeOf(v) : null;
+            kind = GuardThrowKind.ManagedThrow;
+            return true;
+        }
+
+        return false;
+    }
+
+    private bool TryClassifyExceptionFactoryCall(
+        CallSiteId callId,
+        out GuardThrowKind kind,
+        out TypeRef? exceptionType,
+        out ValueId resultValue)
+    {
+        kind = default;
+        exceptionType = null;
+        resultValue = default;
+
+        var helper = Helper(callId);
+        var info = Call(callId);
+        if (info.Results.Count == 0) return false;
+
+        string? exName = null;
+        if (helper is { Kind: HelperKind.GetException, Detail: { Length: > 0 } hDetail })
+        {
+            exName = hDetail;
+            exceptionType = helper.ExceptionType ?? snapshot.Types.ExceptionType(hDetail);
+        }
+        else if (info.ResolvedOp is { Kind: OpKind.NewException } newOp)
+        {
+            exName = Models.Runtime.RuntimeOps.ExceptionName(newOp.Operand);
+            exceptionType = newOp.Operand as TypeRef ?? (exName is not null ? snapshot.Types.ExceptionType(exName) : null);
+        }
+
+        if (exceptionType is null) return false;
+        kind = ClassifyExceptionKind(exName);
+        resultValue = info.Results[0];
+        return true;
+    }
+
+    private bool IsRaiseCall(CallSiteId callId) =>
+        Helper(callId) is { Kind: HelperKind.Raise }
+        || Call(callId).ResolvedOp is { Kind: OpKind.Throw or OpKind.ThrowManaged };
+
+    private static GuardThrowKind ClassifyExceptionKind(string? fullName) => fullName switch
+    {
+        "System.NullReferenceException" => GuardThrowKind.NullReference,
+        "System.IndexOutOfRangeException" => GuardThrowKind.IndexOutOfRange,
+        "System.InvalidCastException" => GuardThrowKind.InvalidCast,
+        "System.ArrayTypeMismatchException" => GuardThrowKind.ArrayTypeMismatch,
+        "System.OverflowException" => GuardThrowKind.Overflow,
+        "System.DivideByZeroException" => GuardThrowKind.DivideByZero,
+        _ => GuardThrowKind.Other,
+    };
 
     public RegionInfo? Region(BranchSiteId branch)
     {
@@ -308,7 +487,8 @@ internal sealed class VocabularyView : IVocabulary
         var ops = snapshot.Values.Operands(rec.CopyBranch);
         var condSym = ops.Count > 0 ? SymTable.Resolve(ops[0]) : snapshot.Values.Syms.Unknown("branch", 1);
         var condId = index.InternValue(condSym);
-        return new BranchInfo(branch, rec.BlockId, rec.TrueEdge, rec.FalseEdge, condId, BuildPredicate(condSym, condId));
+        var falseCondId = index.InternValue(SymTable.Resolve(snapshot.Values.Syms.Not(condSym)));
+        return new BranchInfo(branch, rec.BlockId, rec.TrueEdge, rec.FalseEdge, condId, BuildPredicate(condSym, condId), falseCondId);
     }
 
     public AccessInfo Access(AccessSiteId access)

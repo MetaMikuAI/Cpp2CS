@@ -383,16 +383,12 @@ internal sealed class AnalysisIndex
                 {
                     index.graphVarDefSites.TryAdd(def, (gb, si));
                     if (def.Storage.Bank == Bank.Local) continue;
-                    var sym = valueModel.Of(def);
-                    var vid = index.InternValue(sym);
-                    index.AddGraphVariable(vid, def);
+                    RegisterGraphVariable(index, valueModel.Of(def), def);
                 }
                 foreach (var input in stmt.Inputs())
                 {
                     if (input.Version != 0 || input.Storage.Bank == Bank.Local) continue;
-                    var sym = valueModel.Of(input);
-                    var vid = index.InternValue(sym);
-                    index.AddGraphVariable(vid, input);
+                    RegisterGraphVariable(index, valueModel.Of(input), input);
                 }
             }
         }
@@ -554,6 +550,28 @@ internal sealed class AnalysisIndex
         guardFlags.Add(address);
         guardFlagIds[address] = id;
         return id;
+    }
+
+    private static void RegisterGraphVariable(AnalysisIndex index, Sym sym, Variable variable)
+    {
+        var cur = SymTable.Resolve(sym);
+        for (var depth = 0; depth < 4; depth++)
+        {
+            var vid = index.InternValue(cur);
+            index.AddGraphVariable(vid, variable);
+            if (cur is ConcatSym { Parts: [var low, ..] } && low.Width > 0 && low.Width < variable.Width)
+            {
+                cur = SymTable.Resolve(low);
+                continue;
+            }
+            if (cur is OpSym { Op: { Kind: OperatorKind.Convert, Conversion: ConvKind.ZeroExtend or ConvKind.SignExtend }, Args: [var inner] }
+                && inner.Width > 0 && inner.Width < variable.Width)
+            {
+                cur = SymTable.Resolve(inner);
+                continue;
+            }
+            break;
+        }
     }
 
     private void AddGraphVariable(ValueId vid, Variable variable)

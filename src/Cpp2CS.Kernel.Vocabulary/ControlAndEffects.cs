@@ -17,7 +17,8 @@ public sealed record HelperCallInfo(
     HelperKind Kind,
     string? Detail,
     bool ReturnsInitializedMetadata,
-    HelperPrototype? Prototype);
+    HelperPrototype? Prototype,
+    TypeRef? ExceptionType = null);
 
 /// <summary>
 /// 调用点的只读视图。
@@ -47,11 +48,16 @@ public sealed record BranchInfo(
     EdgeId TrueEdge,
     EdgeId FalseEdge,
     ValueId ConditionValue,
-    ConditionPredicate Predicate)
+    ConditionPredicate Predicate,
+    ValueId? FalseConditionValue = null)
 {
     /// <summary>返回沿指定出边成立时的分支谓词（FalseEdge 自动翻转极性；非本分支出边或无法精确翻转时返回 null）。</summary>
     public ConditionPredicate? ConditionForEdge(EdgeId edge) =>
         edge == TrueEdge ? Predicate : edge == FalseEdge ? Predicate.TryInvert() : null;
+
+    /// <summary>返回沿指定出边成立时的布尔条件值（FalseEdge 自动取反；非本分支出边时返回 null）。</summary>
+    public ValueId? ConditionValueForEdge(EdgeId edge) =>
+        edge == TrueEdge ? ConditionValue : edge == FalseEdge ? FalseConditionValue : null;
 }
 
 /// <summary>守卫分支抛出侧的异常分类。</summary>

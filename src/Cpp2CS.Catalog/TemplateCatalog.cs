@@ -1,5 +1,6 @@
 using Cpp2CS.Catalog.F1;
 using Cpp2CS.Catalog.F2;
+using Cpp2CS.Catalog.F3;
 using Cpp2CS.Kernel.Vocabulary;
 
 namespace Cpp2CS.Catalog;
@@ -19,5 +20,11 @@ public static class TemplateCatalog
         // F2: 类初始化检查
         new ClassInitGuardRecognizer(),
         new ClassInitCallRecognizer(),
+
+        // F3: 判空、越界、抛出
+        new NullCheckRecognizer(),
+        new BoundsCheckRecognizer(),
+        new ThrowIfRecognizer(),
+        new ThrowHelperRecognizer(),
     ];
 }

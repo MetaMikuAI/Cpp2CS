@@ -21,7 +21,7 @@ public static class HelperPrototypes
         HelperKind.IsAssignableFrom => new(OpKind.IsAssignableFrom, 2, true),
         HelperKind.Rethrow => new(OpKind.Rethrow, 1, false),
         HelperKind.Throw => new(OpKind.ThrowNew, 0, false),
-        HelperKind.GetException => new(OpKind.NewException, 0, true),
+        HelperKind.GetException when detail is not ("System.ArgumentException" or "System.ArgumentNullException") => new(OpKind.NewException, 0, true),
         HelperKind.MemoryBarrier => new(OpKind.MemoryBarrier, 0, false),
         HelperKind.CompareExchangeReference => new(OpKind.CompareExchangeReference, 3, true),
         HelperKind.ReadByteArray => new(OpKind.ReadByteArray, 2, true, "native-array-read"),

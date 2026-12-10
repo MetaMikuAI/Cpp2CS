@@ -337,6 +337,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             {
                 var rec = index.Call(c.Fact.Call);
                 return fp.InteriorBlocksG.Contains(rec.GraphBlock)
+                    || fp.SharedTerminalBlocksG.Contains(rec.GraphBlock)
                     || ReferenceEquals(rec.GraphBlock, fp.EntryBlockG);
             });
             if (hasCallInRegionOrEntryBlock) deferredRegions.Add(r);
@@ -372,20 +373,21 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         // 6. 提交最内层互不重叠的区域事实；与已改写区域共享任何出口/触及块的后续区域延后至下一轮，
         //    避免前一个区域改写使后一个区域的 φ 前驱下标或支配信息失效。
         var touchedRegionBlocks = new HashSet<Block>(ReferenceEqualityComparer.Instance);
+        var touchedSharedTerminals = new HashSet<Block>(ReferenceEqualityComparer.Instance);
         var reservedForRegions = new HashSet<Block>(ReferenceEqualityComparer.Instance);
         foreach (var deferredPlan in deferredRegions)
         {
             if (!conflictedRegions.Contains(deferredPlan))
-                RecordTouchedBlocks(deferredPlan, reservedForRegions);
+                RecordTouchedBlocks(deferredPlan, reservedForRegions, includeSharedTerminals: true);
         }
         var rewroteEscapingVars = false;
         foreach (var plan in selectedRegions)
         {
-            if (rewroteEscapingVars || RegionOverlapsTouched(plan, touchedRegionBlocks))
+            if (rewroteEscapingVars || RegionOverlapsTouched(plan, touchedRegionBlocks, touchedSharedTerminals))
             {
                 Record(plan.Item, RuleDecisionStatus.Deferred, "与本轮已应用区域共享边界块或逃逸改写，延后至下一轮");
                 deferredCount++;
-                RecordTouchedBlocks(plan, reservedForRegions);
+                RecordTouchedBlocks(plan, reservedForRegions, includeSharedTerminals: true);
                 continue;
             }
 
@@ -394,14 +396,15 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 Record(plan.Item, RuleDecisionStatus.Applied, reason);
                 appliedCount++;
                 rewroteEscapingVars |= hadEscapingRewrite;
-                RecordTouchedBlocks(plan, touchedRegionBlocks);
-                RecordTouchedBlocks(plan, reservedForRegions);
+                RecordTouchedBlocks(plan, touchedRegionBlocks, includeSharedTerminals: plan.RetainedExceptionTarget is not null);
+                touchedSharedTerminals.UnionWith(plan.Footprint.SharedTerminalBlocksG);
+                RecordTouchedBlocks(plan, reservedForRegions, includeSharedTerminals: true);
             }
             else if (deferRegion)
             {
                 Record(plan.Item, RuleDecisionStatus.Deferred, reason ?? "提交区域改写前入口语句已变动，延后至下一轮");
                 deferredCount++;
-                RecordTouchedBlocks(plan, reservedForRegions);
+                RecordTouchedBlocks(plan, reservedForRegions, includeSharedTerminals: true);
             }
             else
             {
@@ -455,20 +458,28 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         return new ApplyRoundResult(appliedCount, deferredCount, rejectedCount, conflictCount, ssaError);
     }
 
-    private static bool RegionOverlapsTouched(RegionApplyPlan plan, HashSet<Block> touched)
+    private static bool RegionOverlapsTouched(
+        RegionApplyPlan plan,
+        HashSet<Block> touched,
+        HashSet<Block> touchedSharedTerminals)
     {
-        if (touched.Count == 0) return false;
+        if (touched.Count == 0 && touchedSharedTerminals.Count == 0) return false;
         var fp = plan.Footprint;
-        if (fp.OwnedBlocksG.Overlaps(touched) || fp.SharedTerminalBlocksG.Overlaps(touched)) return true;
-        if (plan.ExitBlocks.Any(touched.Contains)) return true;
-        if (plan.RetainedExceptionTarget is { } ex && touched.Contains(ex)) return true;
+        if (fp.OwnedBlocksG.Overlaps(touched) || fp.OwnedBlocksG.Overlaps(touchedSharedTerminals)) return true;
+        if (fp.SharedTerminalBlocksG.Overlaps(touched)) return true;
+        if (plan.ExitBlocks.Any(b => touched.Contains(b) || touchedSharedTerminals.Contains(b))) return true;
+        if (plan.RetainedExceptionTarget is { } ex)
+        {
+            if (touched.Contains(ex) || touchedSharedTerminals.Contains(ex)) return true;
+            if (fp.SharedTerminalBlocksG.Overlaps(touchedSharedTerminals)) return true;
+        }
         return false;
     }
 
-    private static void RecordTouchedBlocks(RegionApplyPlan plan, HashSet<Block> touched)
+    private static void RecordTouchedBlocks(RegionApplyPlan plan, HashSet<Block> touched, bool includeSharedTerminals)
     {
         touched.UnionWith(plan.Footprint.OwnedBlocksG);
-        touched.UnionWith(plan.Footprint.SharedTerminalBlocksG);
+        if (includeSharedTerminals) touched.UnionWith(plan.Footprint.SharedTerminalBlocksG);
         touched.UnionWith(plan.ExitBlocks);
         if (plan.RetainedExceptionTarget is { } ex) touched.Add(ex);
     }
@@ -1540,6 +1551,17 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 reason = $"区域存在除 {retainedExTarget} 外的其他异常出口";
                 return false;
             }
+            if (!ReferenceEquals(entryBlockG.Handler, retainedExTarget))
+            {
+                for (var i = 0; i < entryStmtIndexG; i++)
+                {
+                    if (entryBlockG.Statements[i] is Call)
+                    {
+                        reason = $"入口块 {entryBlockG} 在区域入口前已含调用且原无对应异常边，不能借用区域异常出口 {retainedExTarget}";
+                        return false;
+                    }
+                }
+            }
         }
         else if (actualExceptionTargets.Count > 0)
         {
@@ -1627,6 +1649,9 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 return false;
             if (opReg.Operation.Kind == OpKind.RunClassConstructor
                 && !VerifyRunClassConstructorGuard(fact, opReg, vocabulary, out reason))
+                return false;
+            if (opReg.Operation.Kind is OpKind.NullCheck or OpKind.BoundsCheck or OpKind.ThrowIf
+                && !VerifyCheckRegionCondition(fact, opReg, snapshot, vocabulary, out reason))
                 return false;
 
             foreach (var argId in opReg.Arguments)
@@ -2392,6 +2417,127 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
 
         reason = null;
         return true;
+    }
+
+    private static bool VerifyCheckRegionCondition(
+        RegionFact fact,
+        OperationRegion opReg,
+        AnalysisSnapshot snapshot,
+        VocabularyView vocabulary,
+        out string? reason)
+    {
+        if (fact.Entry.AsBranch is not { } branchId)
+        {
+            reason = $"检查类区域操作 {opReg.Operation.Kind} 的入口必须是条件分支";
+            return false;
+        }
+        var regionInfo = vocabulary.Region(branchId);
+        if (regionInfo is null || regionInfo.Exits.Count != 1 || regionInfo.Arms.Count != 2)
+        {
+            reason = $"检查类区域操作 {opReg.Operation.Kind} 要求单出口双臂守卫分支";
+            return false;
+        }
+
+        var arm0 = regionInfo.Arms[0];
+        var arm1 = regionInfo.Arms[1];
+        RegionArm? throwArm = null;
+        if (arm0.OnlyThrows && !arm1.OnlyThrows && arm1.GoesDirectlyToExit) throwArm = arm0;
+        else if (arm1.OnlyThrows && !arm0.OnlyThrows && arm0.GoesDirectlyToExit) throwArm = arm1;
+        if (throwArm is null)
+        {
+            reason = $"检查类区域操作 {opReg.Operation.Kind} 要求恰有一臂只通向抛出且另一臂直达出口";
+            return false;
+        }
+
+        var branch = vocabulary.Branch(branchId);
+        var brRec = snapshot.Index.Branch(branchId);
+        var brOps = snapshot.Values.Operands(brRec.CopyBranch);
+        if (brOps.Count == 0)
+        {
+            reason = "入口分支缺少条件操作数";
+            return false;
+        }
+
+        var rawCondSym = SymTable.Resolve(brOps[0]);
+        var throwCondSym = throwArm.EntryEdge == branch.TrueEdge
+            ? rawCondSym
+            : throwArm.EntryEdge == branch.FalseEdge
+                ? SymTable.Resolve(snapshot.Values.Syms.Not(rawCondSym))
+                : null;
+        if (throwCondSym is null)
+        {
+            reason = "无法确定入口分支走向抛出侧的条件极性";
+            return false;
+        }
+
+        var throwPred = branch.ConditionForEdge(throwArm.EntryEdge);
+        var index = snapshot.Index;
+
+        switch (opReg.Operation.Kind)
+        {
+            case OpKind.NullCheck:
+                if (throwPred is not { Kind: ConditionKind.EqualZero })
+                {
+                    reason = $"NullCheck 要求入口分支沿抛出侧为判零条件（实际为 {throwPred?.Kind.ToString() ?? "未知"}）";
+                    return false;
+                }
+                if (opReg.Arguments.Count != 1 || !vocabulary.SameValue(opReg.Arguments[0], throwPred.Left))
+                {
+                    reason = "NullCheck 的操作数与入口分支被判零的值不等价";
+                    return false;
+                }
+                reason = null;
+                return true;
+
+            case OpKind.BoundsCheck:
+                if (opReg.Arguments.Count != 2)
+                {
+                    reason = "BoundsCheck 要求恰好 2 个操作数（下标, 长度）";
+                    return false;
+                }
+                var idxArg = opReg.Arguments[0];
+                var lenArg = opReg.Arguments[1];
+                if (!index.IsValid(idxArg) || !index.IsValid(lenArg))
+                {
+                    reason = "BoundsCheck 操作数句柄无效";
+                    return false;
+                }
+                var predMatch =
+                    (throwPred is { Kind: ConditionKind.UnsignedGreaterOrEqual, Right: { } r1 }
+                        && vocabulary.SameValue(idxArg, throwPred.Left) && vocabulary.SameValue(lenArg, r1))
+                    || (throwPred is { Kind: ConditionKind.UnsignedLessOrEqual, Right: { } r2 }
+                        && vocabulary.SameValue(idxArg, r2) && vocabulary.SameValue(lenArg, throwPred.Left));
+                var symMatch = !predMatch
+                    && Models.Runtime.RuntimeOps.BoundsCondition(throwCondSym, outside: true) is var (expIdx, expLen)
+                    && Equals(SymTable.Resolve(index.Value(idxArg)), SymTable.Resolve(expIdx))
+                    && Equals(SymTable.Resolve(index.Value(lenArg)), SymTable.Resolve(expLen));
+                if (!predMatch && !symMatch)
+                {
+                    reason = "BoundsCheck 的 (下标, 长度) 操作数与入口分支沿抛出侧的越界条件不符";
+                    return false;
+                }
+                reason = null;
+                return true;
+
+            case OpKind.ThrowIf:
+                if (opReg.Arguments.Count != 1 || !index.IsValid(opReg.Arguments[0]))
+                {
+                    reason = "ThrowIf 缺少有效的条件操作数";
+                    return false;
+                }
+                var claimedCond = SymTable.Resolve(index.Value(opReg.Arguments[0]));
+                if (!Equals(claimedCond, throwCondSym))
+                {
+                    reason = "ThrowIf 的条件操作数与入口分支沿抛出侧的条件（含极性）不一致";
+                    return false;
+                }
+                reason = null;
+                return true;
+
+            default:
+                reason = $"不支持对 {opReg.Operation.Kind} 执行检查条件核对";
+                return false;
+        }
     }
 
     private static bool TryRelocateEntryStatementIndex(

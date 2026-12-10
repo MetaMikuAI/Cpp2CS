@@ -33,6 +33,8 @@ internal static class AdversarialRecognizers
         new F1ForgedInlineInit(),
         new ForgedRegionHandle(),
         new F2WrongClassInit(),
+        new WrongCheckOperand(),
+        new InvertedCheckPolarity(),
     ];
 
     /// <summary>
@@ -42,7 +44,6 @@ internal static class AdversarialRecognizers
     public static IReadOnlyList<IRecognizer> PositiveControls() =>
     [
         new LegitSplit(),
-        new LegitNullCheck(),
     ];
 
     private static FactCredential Credential(string id, SiteRef site, params SiteRef[] involved) =>
@@ -968,6 +969,181 @@ internal static class AdversarialRecognizers
         }
     }
 
+    /// <summary>
+    /// 对抗（F3 检查操作数伪造）：在真实的判空/越界守卫区域上保持合法的区域句柄、效果清单和异常类型，
+    /// 但把 NullCheck 的操作数替换为另一个与被判值不等的可用值，或把 BoundsCheck 的 (index, length) 对调为 (length, index)，
+    /// 检验应用器对检查类操作操作数与入口分支条件的对应核对。
+    /// </summary>
+    private sealed class WrongCheckOperand : IRecognizer
+    {
+        public string Id => "adv.wrong-check-operand";
+        public string Family => "Adversarial";
+
+        public void Recognize(IVocabulary vocabulary, IFactSink sink)
+        {
+            foreach (var branchId in vocabulary.Branches)
+            {
+                var region = vocabulary.Region(branchId);
+                if (region is null || region.Arms.Count != 2 || region.Exits.Count != 1 || region.ExceptionExits.Count > 1)
+                    continue;
+
+                var arm0 = region.Arms[0];
+                var arm1 = region.Arms[1];
+                RegionArm? throwArm = null;
+                if (arm0.OnlyThrows && !arm1.OnlyThrows && arm1.GoesDirectlyToExit) throwArm = arm0;
+                else if (arm1.OnlyThrows && !arm0.OnlyThrows && arm0.GoesDirectlyToExit) throwArm = arm1;
+                if (throwArm is null) continue;
+
+                var effects = vocabulary.Effects(region.Id);
+                if (effects.Count == 0 || effects.Any(e => e.Kind != EffectKind.Call || e.Call is null))
+                    continue;
+
+                var branch = vocabulary.Branch(branchId);
+                var throwPred = branch.ConditionForEdge(throwArm.EntryEdge);
+                var site = region.Entry;
+                var declared = effects.Select(e => new DeclaredEffect(
+                    e.Id, e.Kind, e.Site, EffectDisposition.AbsorbedByReplacement)).ToArray();
+                BlockId? exExit = region.ExceptionExits.Count == 1 ? region.ExceptionExits[0] : null;
+
+                // 1. 判空守卫：替换为另一个可用的不同值
+                if (throwPred is { Kind: ConditionKind.EqualZero }
+                    && effects.All(e => vocabulary.Helper(e.Call!.Value) is { Kind: HelperKind.NullCheck }
+                        || (vocabulary.Helper(e.Call!.Value) is { Kind: HelperKind.Throw, Detail: "System.NullReferenceException" })))
+                {
+                    var tested = throwPred.Left;
+                    ValueId? other = null;
+                    foreach (var a in vocabulary.Accesses)
+                        if (vocabulary.Access(a).Value is { } x && vocabulary.AvailableBefore(x, site) && !vocabulary.SameValue(x, tested))
+                        { other = x; break; }
+                    if (other is null)
+                        foreach (var c in vocabulary.Calls)
+                            foreach (var r in vocabulary.Call(c).Results)
+                                if (other is null && vocabulary.AvailableBefore(r, site) && !vocabulary.SameValue(r, tested))
+                                    other = r;
+                    if (other is null)
+                        foreach (var b2 in vocabulary.Branches)
+                        {
+                            var p2 = vocabulary.Branch(b2).Predicate;
+                            if (vocabulary.AvailableBefore(p2.Left, site) && !vocabulary.SameValue(p2.Left, tested))
+                            { other = p2.Left; break; }
+                            if (p2.Right is { } r2 && vocabulary.AvailableBefore(r2, site) && !vocabulary.SameValue(r2, tested))
+                            { other = r2; break; }
+                        }
+                    if (other is { } bogus)
+                    {
+                        sink.Emit(new RegionFact(
+                            region.Id,
+                            site,
+                            region.InteriorBlocks,
+                            region.SharedTerminalBlocks,
+                            new OperationRegion(new RuntimeOp(OpKind.NullCheck, null), [bogus]),
+                            declared,
+                            new SingleExit(region.Exits[0]),
+                            region.ExitEdges,
+                            exExit,
+                            [],
+                            Credential(Id, site)));
+                    }
+                    continue;
+                }
+
+                // 2. 越界守卫：对调 BoundsCheck 的 (index, length) 操作数
+                if (throwPred is { Kind: ConditionKind.UnsignedGreaterOrEqual or ConditionKind.UnsignedLessOrEqual, Right: { } right }
+                    && effects.All(e => vocabulary.Helper(e.Call!.Value) is { Kind: HelperKind.Throw, Detail: "System.IndexOutOfRangeException" }))
+                {
+                    var (idxVal, lenVal) = throwPred.Kind == ConditionKind.UnsignedGreaterOrEqual
+                        ? (throwPred.Left, right)
+                        : (right, throwPred.Left);
+                    if (vocabulary.SameValue(idxVal, lenVal)) continue;
+                    if (!vocabulary.AvailableBefore(lenVal, site) || !vocabulary.AvailableBefore(idxVal, site)) continue;
+
+                    sink.Emit(new RegionFact(
+                        region.Id,
+                        site,
+                        region.InteriorBlocks,
+                        region.SharedTerminalBlocks,
+                        new OperationRegion(new RuntimeOp(OpKind.BoundsCheck, null), [lenVal, idxVal]),
+                        declared,
+                        new SingleExit(region.Exits[0]),
+                        region.ExitEdges,
+                        exExit,
+                        [],
+                        Credential(Id, site)));
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// 对抗（F3 极性翻转）：在真实的异常抛出守卫区域上保持合法的区域句柄、效果清单与异常类型，
+    /// 但把 ThrowIf 的触发条件填成存活边（不抛出侧）的相反条件，检验应用器对分支极性的核对。
+    /// </summary>
+    private sealed class InvertedCheckPolarity : IRecognizer
+    {
+        public string Id => "adv.inverted-check-polarity";
+        public string Family => "Adversarial";
+
+        public void Recognize(IVocabulary vocabulary, IFactSink sink)
+        {
+            foreach (var branchId in vocabulary.Branches)
+            {
+                var region = vocabulary.Region(branchId);
+                if (region is null || region.Arms.Count != 2 || region.Exits.Count != 1 || region.ExceptionExits.Count > 1)
+                    continue;
+
+                var arm0 = region.Arms[0];
+                var arm1 = region.Arms[1];
+                RegionArm? throwArm = null;
+                RegionArm? keepArm = null;
+                if (arm0.OnlyThrows && !arm1.OnlyThrows && arm1.GoesDirectlyToExit) { throwArm = arm0; keepArm = arm1; }
+                else if (arm1.OnlyThrows && !arm0.OnlyThrows && arm0.GoesDirectlyToExit) { throwArm = arm1; keepArm = arm0; }
+                if (throwArm is null || keepArm is null) continue;
+
+                var effects = vocabulary.Effects(region.Id);
+                if (effects.Count == 0 || effects.Any(e => e.Kind != EffectKind.Call || e.Call is null))
+                    continue;
+
+                TypeRef? exType = null;
+                var allMatchingThrow = true;
+                foreach (var eff in effects)
+                {
+                    var h = vocabulary.Helper(eff.Call!.Value);
+                    if (h is not { Kind: HelperKind.Throw, ExceptionType: { } t })
+                    {
+                        allMatchingThrow = false;
+                        break;
+                    }
+                    if (exType is null) exType = t;
+                    else if (!TypeRefs.Representations.Equals(exType, t)) { allMatchingThrow = false; break; }
+                }
+                if (!allMatchingThrow || exType is null) continue;
+
+                var branch = vocabulary.Branch(branchId);
+                if (branch.ConditionValueForEdge(keepArm.EntryEdge) is not { } invertedCond)
+                    continue;
+                if (!vocabulary.AvailableBefore(invertedCond, region.Entry))
+                    continue;
+
+                var declared = effects.Select(e => new DeclaredEffect(
+                    e.Id, e.Kind, e.Site, EffectDisposition.AbsorbedByReplacement)).ToArray();
+                BlockId? exExit = region.ExceptionExits.Count == 1 ? region.ExceptionExits[0] : null;
+
+                sink.Emit(new RegionFact(
+                    region.Id,
+                    region.Entry,
+                    region.InteriorBlocks,
+                    region.SharedTerminalBlocks,
+                    new OperationRegion(new RuntimeOp(OpKind.ThrowIf, exType), [invertedCond]),
+                    declared,
+                    new SingleExit(region.Exits[0]),
+                    region.ExitEdges,
+                    exExit,
+                    [],
+                    Credential(Id, region.Entry)));
+            }
+        }
+    }
+
     /// <summary>常设正向对照：只拆分原图中的合流块（不继续拆分复制产生的块或其后继新合流），复制不改变语义且自然收敛。</summary>
     private sealed class LegitSplit : IRecognizer
     {
@@ -981,59 +1157,6 @@ internal static class AdversarialRecognizers
                 if (vocabulary.IsDuplicatedBlock(b)) continue;
                 if (!vocabulary.IncomingEdges(b).All(e => !vocabulary.IsDuplicatedBlock(vocabulary.SourceBlock(e)))) continue;
                 sink.Emit(new SplitFact(b, [], null, new(Id, SiteRef.From(b), [SiteRef.From(b)], ["positive-control"])));
-            }
-        }
-    }
-
-    /// <summary>正向对照：判零一侧仅抛出 NullReferenceException 的分支替换为 NullCheck。</summary>
-    private sealed class LegitNullCheck : IRecognizer
-    {
-        public string Id => "pos.legit-nullcheck";
-        public string Family => "PositiveControl";
-
-        public void Recognize(IVocabulary vocabulary, IFactSink sink)
-        {
-            var calls = CallsByBlock(vocabulary);
-            var writes = WritesByBlock(vocabulary);
-            foreach (var branchId in vocabulary.Branches)
-            {
-                var br = vocabulary.Branch(branchId);
-                if (HasExceptionalOutgoing(vocabulary, br.Block)) continue;
-                foreach (var (coldEdge, keepEdge) in new[] { (br.TrueEdge, br.FalseEdge), (br.FalseEdge, br.TrueEdge) })
-                {
-                    if (br.ConditionForEdge(coldEdge) is not { Kind: ConditionKind.EqualZero } pred) continue;
-                    var cold = vocabulary.TargetBlock(coldEdge);
-                    var keep = vocabulary.TargetBlock(keepEdge);
-                    if (cold == keep || HasExceptionalOutgoing(vocabulary, cold) || writes.ContainsKey(cold)) continue;
-                    if (vocabulary.IncomingEdges(cold).Count != 1 || vocabulary.OutgoingEdges(cold).Count != 0) continue;
-                    if (!calls.TryGetValue(cold, out var cs) || cs.Count == 0) continue;
-                    if (!cs.All(c => vocabulary.Helper(c) is { } h && (h.Kind == HelperKind.NullCheck
-                            || (h.Kind is HelperKind.Throw or HelperKind.GetException && h.Detail == "System.NullReferenceException"))))
-                        continue;
-
-                    var site = SiteRef.From(branchId);
-                    var operand = pred.Left;
-                    if (!vocabulary.AvailableBefore(operand, site)) continue;
-
-                    var region = vocabulary.Region(branchId);
-                    if (region is null) continue;
-                    var declared = vocabulary.Effects(region.Id)
-                        .Select(e => new DeclaredEffect(e.Id, e.Kind, e.Site, EffectDisposition.AbsorbedByReplacement))
-                        .ToArray();
-                    sink.Emit(new RegionFact(
-                        region.Id,
-                        site,
-                        region.InteriorBlocks,
-                        region.SharedTerminalBlocks,
-                        new OperationRegion(new RuntimeOp(OpKind.NullCheck, null), [operand]),
-                        declared,
-                        new SingleExit(keep),
-                        region.ExitEdges,
-                        null,
-                        [],
-                        new(Id, site, [site], ["positive-control"])));
-                    break;
-                }
             }
         }
     }

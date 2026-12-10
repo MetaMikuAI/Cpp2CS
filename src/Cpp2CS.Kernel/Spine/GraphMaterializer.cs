@@ -136,7 +136,17 @@ internal static class GraphMaterializer
                 return true;
             }
 
-            // 3. 切片与零扩展拼接
+            // 3. 切片、投影 φ 与零扩展拼接
+            if (sym is PhiSym { Projection: { } proj })
+            {
+                if (!TryMaterializeSym(proj.Whole, targetBlockG, targetStmtIndexG, snapshot, depth + 1, visiting, out var wholeExpr))
+                    return false;
+                expr = proj.Low == 0
+                    ? (wholeExpr!.Width == sym.Width ? wholeExpr : new Ir.Convert(ConvKind.Truncate, wholeExpr, sym.Width))
+                    : new Extract(wholeExpr!, proj.Low, sym.Width);
+                return true;
+            }
+
             if (sym is SliceSym slice)
             {
                 if (!TryMaterializeSym(slice.Base, targetBlockG, targetStmtIndexG, snapshot, depth + 1, visiting, out var baseExpr))
