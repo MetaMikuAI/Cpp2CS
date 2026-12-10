@@ -10,6 +10,7 @@ internal static class Program
         {
             ["execute", var binary, var metadata, var list, .. var options] => Execution.ExecutionCheck.Run(binary, metadata, list, options),
             ["adversarial", var binary, var metadata, .. var options] => Adversarial.AdversarialCheck.Run(binary, metadata, options),
+            ["x64-diff", var binary, var metadata, .. var options] => Differential.X64DifferentialCheck.Run(binary, metadata, options),
             _ => Usage(),
         };
     }
@@ -19,6 +20,7 @@ internal static class Program
         Console.Error.WriteLine("用法:");
         Console.Error.WriteLine("  Cpp2CS.Judge execute <libil2cpp.so> <global-metadata.dat> <方法清单> [--cases N] [--time-limit 秒] [--output 结果.tsv] [--csharp 程序集 --csharp-assembly 名称 --csharp-references 目录] [--verbose]");
         Console.Error.WriteLine("  Cpp2CS.Judge adversarial <libil2cpp.so> <global-metadata.dat> [--assemblies 名称,...] [--output 目录] [--fact-cache-file 文件] [--only id,...] [--jobs N]");
+        Console.Error.WriteLine("  Cpp2CS.Judge x64-diff <libil2cpp.so> <global-metadata.dat> [--assemblies 名称,... | --truth 清单.json] [--all-section] [--trials N] [--seed N]");
         return 2;
     }
 }

@@ -29,7 +29,7 @@ public static class Propagate
         Const or Use or FrameAddress or Symbol => true,
         Ir.Convert { Operand: Const or Use or FrameAddress } => true,
         Binary { Op: BinOp.Add or BinOp.Sub, Left: Use or Symbol or FrameAddress, Right: Const } => true,
-        Flags or ConditionalFlags => !ExprMap.Walk(value).Any(e => e is Load or Intrinsic),
+        Flags or ConditionalFlags or MergeFlags or ExplicitFlags => !ExprMap.Walk(value).Any(e => e is Load or Intrinsic),
         _ => false,
     };
 

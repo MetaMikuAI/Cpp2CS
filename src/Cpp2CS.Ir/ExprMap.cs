@@ -110,6 +110,17 @@ public static class ExprMap
                     var a = Map(c.Condition, f); var b = Map(c.Taken, f);
                     return ReferenceEquals(a, c.Condition) && ReferenceEquals(b, c.Taken) ? c : c with { Condition = a, Taken = b };
                 }
+            case MergeFlags m:
+                {
+                    var a = Map(m.BaseFlags, f); var b = Map(m.NewFlags, f);
+                    return ReferenceEquals(a, m.BaseFlags) && ReferenceEquals(b, m.NewFlags) ? m : m with { BaseFlags = a, NewFlags = b };
+                }
+            case ExplicitFlags ef:
+                {
+                    var n = Map(ef.Neg, f); var z = Map(ef.Zero, f); var c = Map(ef.Carry, f); var v = Map(ef.Overflow, f); var p = Map(ef.Parity, f);
+                    return ReferenceEquals(n, ef.Neg) && ReferenceEquals(z, ef.Zero) && ReferenceEquals(c, ef.Carry) && ReferenceEquals(v, ef.Overflow) && ReferenceEquals(p, ef.Parity)
+                        ? ef : new ExplicitFlags(n, z, c, v, p);
+                }
             case Intrinsic i:
                 {
                     var args = MapItems(i.Arguments, f, static (a, rewrite) => Map(a, rewrite));
@@ -135,6 +146,8 @@ public static class ExprMap
         Flags f => f.Right is null ? [f.Left] : [f.Left, f.Right],
         TestFlags t => [t.FlagsValue],
         ConditionalFlags c => [c.Condition, c.Taken],
+        MergeFlags m => [m.BaseFlags, m.NewFlags],
+        ExplicitFlags ef => [ef.Neg, ef.Zero, ef.Carry, ef.Overflow, ef.Parity],
         Intrinsic i => i.Arguments,
         _ => [],
     };

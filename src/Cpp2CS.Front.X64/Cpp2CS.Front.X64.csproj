@@ -11,5 +11,6 @@
     <ProjectReference Include="../Cpp2CS.Waist/Cpp2CS.Waist.csproj" />
     <ProjectReference Include="../Cpp2CS.Machine/Cpp2CS.Machine.csproj" />
     <ProjectReference Include="../Cpp2CS.Facts/Cpp2CS.Facts.csproj" />
+    <PackageReference Include="Iced" />
   </ItemGroup>
 </Project>

@@ -98,7 +98,7 @@ public static class AllocationPairing
 
     // SSA use 只是先前已取得的位。寄存器间的复制与无异常算术本身没有重新读取来源内存。
     private static bool RegisterComputation(Expr value) => value is Const or Use or Entry or FrameAddress or Symbol
-        or Unary or Compare or Ir.Convert or Select or Logical or Not or Extract or Insert or Flags or TestFlags or ConditionalFlags
+        or Unary or Compare or Ir.Convert or Select or Logical or Not or Extract or Insert or Flags or TestFlags or ConditionalFlags or MergeFlags or ExplicitFlags
         or Binary { Op: not (BinOp.SDiv or BinOp.UDiv or BinOp.SRem or BinOp.URem) };
 
     public static ConstructionBlocker? UnwindProblem(CodeFunction range, Block source, Call allocation, Block destination, Call constructor,

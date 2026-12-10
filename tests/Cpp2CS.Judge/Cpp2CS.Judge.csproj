@@ -24,5 +24,6 @@
     <ProjectReference Include="../../src/Cpp2CS.Output/Cpp2CS.Output.csproj" />
     <ProjectReference Include="../../src/Cpp2CS.Pipeline/Cpp2CS.Pipeline.csproj" />
     <PackageReference Include="Mono.Cecil" />
+    <PackageReference Include="Iced" />
   </ItemGroup>
 </Project>

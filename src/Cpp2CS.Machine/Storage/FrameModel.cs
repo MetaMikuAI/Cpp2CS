@@ -301,7 +301,7 @@ public sealed class FrameModel
         foreach (var store in stores)
         {
             if (Slot(store.Target) is not { } start || (requirePure ? !IncomingValues.Pure(store.Value, metadata: false)
-                : ExprMap.Walk(store.Value).Any(e => e is Load or Read or Unknown or Intrinsic or Flags or TestFlags or ConditionalFlags))) return null;
+                : ExprMap.Walk(store.Value).Any(e => e is Load or Read or Unknown or Intrinsic or Flags or TestFlags or ConditionalFlags or MergeFlags or ExplicitFlags))) return null;
             var value = Fold.Extract(store.Value, checked((int)(offset - start) * 8), width);
             if (common is not null && !Equals(common, value)) return null;
             common = value;

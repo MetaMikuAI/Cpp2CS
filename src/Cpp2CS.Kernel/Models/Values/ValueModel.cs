@@ -273,7 +273,7 @@ public sealed partial class ValueModel
                 return Syms.Unknown(u.Reason, u.Width, u.Source);
             case Intrinsic i:
                 return Syms.Intrinsic(i.Name, i.Arguments.Select(Eval).ToArray(), i.Width);
-            case Flags or TestFlags or ConditionalFlags:
+            case Flags or TestFlags or ConditionalFlags or MergeFlags or ExplicitFlags:
                 return Syms.Unknown("未归一的标志位", Math.Max(1, expression.Width));
             default:
                 return Syms.Unknown($"表达式 {expression.GetType().Name}", Math.Max(1, expression.Width));

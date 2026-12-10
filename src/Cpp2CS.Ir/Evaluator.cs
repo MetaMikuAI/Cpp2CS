@@ -8,16 +8,19 @@ namespace Cpp2CS.Ir;
 /// 调用与返回按调用方给出的返回地址存储执行：传入 <paramref name="returnLink"/> 时读写链接寄存器；
 /// <paramref name="returnLink"/> 为 null 且传入 <paramref name="stackPointer"/> 时按 <paramref name="pointerBytes"/> 压栈/出栈。
 /// </summary>
-public sealed class Evaluator(Storage? returnLink = null, Storage? stackPointer = null, int pointerBytes = 8)
+public sealed class Evaluator(Storage? returnLink = null, Storage? stackPointer = null, int pointerBytes = 8, bool negativeDefaultNaN = false)
 {
     private readonly Storage? returnLink = returnLink;
     private readonly Storage? stackPointer = stackPointer;
     private readonly int pointerBytes = pointerBytes;
+    private readonly bool negativeDefaultNaN = negativeDefaultNaN;
     public readonly Dictionary<Storage, UInt128> Registers = new();
     public readonly Dictionary<ulong, byte> Written = new();
-    /// <summary>当前标志位 NZCV（bit3=N, bit2=Z, bit1=C, bit0=V）；为 null 表示不可求值。</summary>
+    /// <summary>当前标志位 PNZCV（bit4=P, bit3=N, bit2=Z, bit1=C, bit0=V）；为 null 表示不可求值。</summary>
     public int? Nzcv;
     public ulong? NextPc;
+    public ulong FsBase;
+    public ulong GsBase;
     public string? Failure;
 
     public static byte MemoryByte(ulong address)
@@ -114,6 +117,7 @@ public sealed class Evaluator(Storage? returnLink = null, Storage? stackPointer 
                 else Fail("return without return address storage");
                 break;
             case Nop:
+            case Fence:
                 break;
             case OrderedAccess access:
                 Failure = $"unevaluable atomic observation {access.Order}";
@@ -166,6 +170,10 @@ public sealed class Evaluator(Storage? returnLink = null, Storage? stackPointer 
         var args = intrinsic.Arguments;
         switch (intrinsic.Name)
         {
+            case "fs_base":
+                return FsBase;
+            case "gs_base":
+                return GsBase;
             case "vdup.8" or "vdup.16" or "vdup.32" or "vdup.64":
                 {
                     var size = int.Parse(intrinsic.Name.AsSpan(5));
@@ -196,20 +204,47 @@ public sealed class Evaluator(Storage? returnLink = null, Storage? stackPointer 
                         if (double.IsNaN(x) || double.IsNaN(y)) return 0b0011;
                         return x == y ? 0b0110 : x < y ? 0b1000 : 0b0010;
                     }
-                    if (flags.Kind == FlagKind.Logic)
+                    if (flags.Kind == FlagKind.FloatUnorderedCompare)
+                    {
+                        var b = Eval(flags.Right!) & Mask(width);
+                        var (x, y) = (ToDouble(a, width), ToDouble(b, width));
+                        if (double.IsNaN(x) || double.IsNaN(y)) return FlagBits.P | FlagBits.Z; // ZF=1, CF=1 (C_ir=0), PF=1
+                        if (x == y) return FlagBits.Z | FlagBits.C; // ZF=1, CF=0 (C_ir=1), PF=0
+                        if (x < y) return 0; // ZF=0, CF=1 (C_ir=0), PF=0
+                        return FlagBits.C; // ZF=0, CF=0 (C_ir=1), PF=0
+                    }
+                    if (flags.Kind is FlagKind.Logic or FlagKind.LogicSetCarry)
                     {
                         var r = flags.Right is null ? a : a & Eval(flags.Right) & Mask(width);
-                        return Nz(r, width);
+                        return Nzp(r, width) | (flags.Kind == FlagKind.LogicSetCarry ? FlagBits.C : 0);
                     }
                     var right = Eval(flags.Right!) & Mask(width);
                     var sub = flags.Kind == FlagKind.Sub;
                     var result = (sub ? a - right : a + right) & Mask(width);
-                    var carry = sub ? a >= right : result < a;
+                    var carry = sub ? a >= right
+                        : flags.Kind == FlagKind.AddInvertedCarry ? result >= a
+                        : result < a;
                     var sa = Signed(a, width);
                     var sb = Signed(right, width);
                     var sr = Signed(result, width);
                     var overflow = sub ? (sa < 0) != (sb < 0) && (sr < 0) != (sa < 0) : (sa < 0) == (sb < 0) && (sr < 0) != (sa < 0);
-                    return Nz(result, width) | (carry ? 2 : 0) | (overflow ? 1 : 0);
+                    return Nzp(result, width) | (carry ? FlagBits.C : 0) | (overflow ? FlagBits.V : 0);
+                }
+            case MergeFlags merge:
+                {
+                    var baseVal = FlagsOf(merge.BaseFlags);
+                    var newVal = FlagsOf(merge.NewFlags);
+                    if (baseVal is null || newVal is null) return null;
+                    return (baseVal.Value & merge.PreserveMask) | (newVal.Value & ~merge.PreserveMask & FlagBits.All);
+                }
+            case ExplicitFlags ef:
+                {
+                    var n = Eval(ef.Neg) != 0 ? FlagBits.N : 0;
+                    var z = Eval(ef.Zero) != 0 ? FlagBits.Z : 0;
+                    var c = Eval(ef.Carry) != 0 ? FlagBits.C : 0;
+                    var v = Eval(ef.Overflow) != 0 ? FlagBits.V : 0;
+                    var p = Eval(ef.Parity) != 0 ? FlagBits.P : 0;
+                    return Failure is not null ? null : n | z | c | v | p;
                 }
             case ConditionalFlags conditional:
                 return Eval(conditional.Condition) != 0 ? FlagsOf(conditional.Taken) : conditional.Nzcv;
@@ -221,14 +256,21 @@ public sealed class Evaluator(Storage? returnLink = null, Storage? stackPointer 
         }
     }
 
-    private static int Nz(UInt128 result, int width) => (((result >> (width - 1)) & 1) != 0 ? 8 : 0) | (result == 0 ? 4 : 0);
+    private static int Nzp(UInt128 result, int width)
+    {
+        var n = ((result >> (width - 1)) & 1) != 0 ? FlagBits.N : 0;
+        var z = result == 0 ? FlagBits.Z : 0;
+        var p = (System.Numerics.BitOperations.PopCount((uint)(byte)result) & 1) == 0 ? FlagBits.P : 0;
+        return n | z | p;
+    }
 
     public static bool Holds(FlagCondition code, int nzcv)
     {
-        var n = (nzcv & 8) != 0;
-        var z = (nzcv & 4) != 0;
-        var c = (nzcv & 2) != 0;
-        var v = (nzcv & 1) != 0;
+        var p = (nzcv & FlagBits.P) != 0;
+        var n = (nzcv & FlagBits.N) != 0;
+        var z = (nzcv & FlagBits.Z) != 0;
+        var c = (nzcv & FlagBits.C) != 0;
+        var v = (nzcv & FlagBits.V) != 0;
         return code switch
         {
             FlagCondition.Eq => z,
@@ -245,6 +287,8 @@ public sealed class Evaluator(Storage? returnLink = null, Storage? stackPointer 
             FlagCondition.Lt => n != v,
             FlagCondition.Gt => !z && n == v,
             FlagCondition.Le => z || n != v,
+            FlagCondition.Parity => p,
+            FlagCondition.NoParity => !p,
             FlagCondition.Al or FlagCondition.Nv => true,
             _ => throw new NotSupportedException(code.ToString()),
         };
@@ -271,6 +315,12 @@ public sealed class Evaluator(Storage? returnLink = null, Storage? stackPointer 
                     if (width > 64) return Fail("ashr128");
                     return (ulong)(Signed(a, width) >> count);
                 }
+            case BinOp.Rol:
+                {
+                    var count = (int)(b % (uint)width);
+                    a &= Mask(width);
+                    return count == 0 ? a : (a << count) | (a >> (width - count));
+                }
             case BinOp.Ror:
                 {
                     var count = (int)(b % (uint)width);
@@ -281,6 +331,14 @@ public sealed class Evaluator(Storage? returnLink = null, Storage? stackPointer 
             case BinOp.URem: return b == 0 ? 0 : a % b;
             case BinOp.SDiv or BinOp.SRem:
                 {
+                    if (width == 128)
+                    {
+                        var x128 = (Int128)a;
+                        var y128 = (Int128)b;
+                        if (y128 == 0) return 0;
+                        if (y128 == -1) return binary.Op == BinOp.SDiv ? (UInt128)(Int128.Zero - x128) : 0;
+                        return (UInt128)(binary.Op == BinOp.SDiv ? x128 / y128 : x128 % y128);
+                    }
                     var x = Signed(a, width);
                     var y = Signed(b, width);
                     if (y == 0) return 0;
@@ -375,6 +433,7 @@ public sealed class Evaluator(Storage? returnLink = null, Storage? stackPointer 
             case UnOp.Neg: return UInt128.Zero - a;
             case UnOp.Not: return ~a;
             case UnOp.Clz: return UInt128.LeadingZeroCount(a) - (UInt128)(128 - width);
+            case UnOp.Ctz: return a == 0 ? (UInt128)width : UInt128.TrailingZeroCount(a);
             case UnOp.Cls:
                 {
                     var sign = (a >> (width - 1)) & 1;
@@ -426,12 +485,12 @@ public sealed class Evaluator(Storage? returnLink = null, Storage? stackPointer 
         return FromDouble(result, width);
     }
 
-    /// <summary>无效运算产生的默认 NaN（ARM 为正号静默 NaN；.NET 在 x64 上会给出负号）。</summary>
-    private static UInt128 DefaultNaN(int width) => width switch
+    /// <summary>无效运算产生的默认静默 NaN（正号默认，或按目标约定取负号静默 NaN）。</summary>
+    private UInt128 DefaultNaN(int width) => width switch
     {
-        32 => 0x7FC00000u,
-        16 => 0x7E00u,
-        _ => 0x7FF8000000000000UL,
+        32 => negativeDefaultNaN ? 0xFFC00000u : 0x7FC00000u,
+        16 => negativeDefaultNaN ? 0xFE00u : 0x7E00u,
+        _ => negativeDefaultNaN ? 0xFFF8000000000000UL : 0x7FF8000000000000UL,
     };
 
     private static UInt128 SwapBytes(UInt128 value, int width, int unit)
@@ -505,19 +564,37 @@ public sealed class Evaluator(Storage? returnLink = null, Storage? stackPointer 
             case ConvKind.FloatToSInt:
                 {
                     var x = ToDouble(a, from);
-                    if (double.IsNaN(x)) return 0;
                     var min = -Math.Pow(2, to - 1);
                     var max = Math.Pow(2, to - 1);
+                    if (convert.FloatOverflow == FloatOverflowMode.Indefinite)
+                    {
+                        var indefinite = UInt128.One << (to - 1);
+                        if (double.IsNaN(x)) return indefinite;
+                        var rounded = convert.RoundToEven ? Math.Round(x, MidpointRounding.ToEven) : Math.Truncate(x);
+                        if (double.IsInfinity(rounded) || rounded < min || rounded >= max) return indefinite;
+                        return (UInt128)(Int128)(long)rounded;
+                    }
+                    if (double.IsNaN(x)) return 0;
                     if (x <= min) return (UInt128)(Int128)(long)min;
                     if (x >= max) return (ulong)(long)(max - 1 >= long.MaxValue ? long.MaxValue : (long)max - 1);
-                    return (UInt128)(Int128)(long)Math.Truncate(x);
+                    var val = convert.RoundToEven ? Math.Round(x, MidpointRounding.ToEven) : Math.Truncate(x);
+                    return (UInt128)(Int128)(long)val;
                 }
             case ConvKind.FloatToUInt:
                 {
                     var x = ToDouble(a, from);
+                    if (convert.FloatOverflow == FloatOverflowMode.Indefinite)
+                    {
+                        var indefinite = UInt128.One << (to - 1);
+                        if (double.IsNaN(x)) return indefinite;
+                        var rounded = convert.RoundToEven ? Math.Round(x, MidpointRounding.ToEven) : Math.Truncate(x);
+                        if (double.IsInfinity(rounded) || rounded < 0 || rounded >= Math.Pow(2, to)) return indefinite;
+                        return (ulong)rounded;
+                    }
                     if (double.IsNaN(x) || x <= 0) return 0;
                     if (x >= Math.Pow(2, to)) return Mask(to);
-                    return (ulong)Math.Truncate(x);
+                    var val = convert.RoundToEven ? Math.Round(x, MidpointRounding.ToEven) : Math.Truncate(x);
+                    return (ulong)val;
                 }
             default: return Fail(convert.Kind.ToString());
         }
