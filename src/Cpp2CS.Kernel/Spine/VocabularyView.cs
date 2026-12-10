@@ -364,12 +364,6 @@ internal sealed class VocabularyView : IVocabulary
         return depth;
     }
 
-    // ---- 供内核内建识别器使用的受控辅助查询（仅限 Cpp2CS.Kernel 内部）----
-
-    /// <summary>查询类型模型对直接调用的唯一解析结果（含泛型消歧与代码折叠筛选），供内建 DirectCallRecognizer 使用。</summary>
-    internal CallBinding DirectCallBinding(CallSiteId call) =>
-        snapshot.Types.Binding(index.Call(call).CopyCall);
-
     // ---- 内部位置与实体归一化 ----
 
     internal MemoryLocation LocateAddress(Sym address, int bitWidth, Stmt? statement)

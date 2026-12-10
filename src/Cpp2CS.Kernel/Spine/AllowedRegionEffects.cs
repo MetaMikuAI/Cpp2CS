@@ -24,6 +24,7 @@ internal sealed record ObservedRegionEffect(
     ulong Address,
     HelperKind? HelperKind = null,
     OpKind? ExistingOpKind = null,
+    TypeRef? ThrownExceptionType = null,
     bool IsManagedCall = false,
     WriteLocationClass WriteClass = WriteLocationClass.Unknown,
     bool IsZeroInitializedGuardByte = false,
@@ -33,7 +34,7 @@ internal sealed record ObservedRegionEffect(
 /// <summary>
 /// 内核持有的不可变“允许带走的效果”白名单表（设计图纸 6.3）。
 /// 效果清单本身只能证明识别器逐项认了账，不能证明带走该效果合法；
-/// 每种替换操作允许带走哪些 helper 调用与哪类位置写入，完全由本表固定规定，Catalog 识别器无法修改。
+/// 每种替换操作允许带走哪些 helper 调用（含精确异常类型匹配）与哪类位置写入，完全由本表固定规定，Catalog 识别器无法修改。
 /// 未列进表的运行时操作，区域事实一律拒绝；任何 Unmodeled 效果或托管调用/托管内存写入一律拒绝。
 /// </summary>
 internal static class AllowedRegionEffects
@@ -41,7 +42,8 @@ internal static class AllowedRegionEffects
     private sealed record OperationAllowance(
         IReadOnlySet<HelperKind> AllowedHelpers,
         IReadOnlySet<OpKind> AllowedExistingOps,
-        IReadOnlySet<RuntimeFieldKind> AllowedOrderedReadFields);
+        IReadOnlySet<RuntimeFieldKind> AllowedOrderedReadFields,
+        bool RequiresMatchingExceptionType = false);
 
     // 初期只填入目前与近端模板族（F1–F3）实际用到的运行时操作；后续模板族在对应步骤逐项审定并加入。
     private static readonly Dictionary<OpKind, OperationAllowance> Table = new()
@@ -64,69 +66,73 @@ internal static class AllowedRegionEffects
                 RuntimeFieldKind.ClassCctorStarted,
             }),
 
-        // F3: 判空守卫（冷侧仅可调用抛出/判空异常 helper）
+        // F3: 判空守卫（冷侧仅可带走明确抛出 System.NullReferenceException 的 helper/操作，禁止通用 Raise/Throw/ThrowManaged）
         [OpKind.NullCheck] = new(
             AllowedHelpers: new HashSet<HelperKind>
             {
-                HelperKind.Raise,
-                HelperKind.Throw,
                 HelperKind.NullCheck,
+                HelperKind.Throw,
                 HelperKind.GetException,
             },
             AllowedExistingOps: new HashSet<OpKind>
             {
-                OpKind.Throw,
+                OpKind.NullCheck,
                 OpKind.ThrowNew,
                 OpKind.NewException,
-                OpKind.NullCheck,
-                OpKind.ThrowManaged,
             },
-            AllowedOrderedReadFields: new HashSet<RuntimeFieldKind>()),
+            AllowedOrderedReadFields: new HashSet<RuntimeFieldKind>(),
+            RequiresMatchingExceptionType: true),
 
-        // F3: 越界守卫（冷侧仅可调用抛出异常 helper）
+        // F3: 越界守卫（冷侧仅可带走明确抛出 System.IndexOutOfRangeException 的 helper/操作，禁止通用 Raise/Throw/ThrowManaged）
         [OpKind.BoundsCheck] = new(
             AllowedHelpers: new HashSet<HelperKind>
             {
-                HelperKind.Raise,
                 HelperKind.Throw,
                 HelperKind.GetException,
             },
             AllowedExistingOps: new HashSet<OpKind>
             {
-                OpKind.Throw,
+                OpKind.BoundsCheck,
                 OpKind.ThrowNew,
                 OpKind.NewException,
-                OpKind.ThrowManaged,
             },
-            AllowedOrderedReadFields: new HashSet<RuntimeFieldKind>()),
+            AllowedOrderedReadFields: new HashSet<RuntimeFieldKind>(),
+            RequiresMatchingExceptionType: true),
 
-        // F3: 一般条件抛出守卫
+        // F3: 一般条件抛出守卫（冷侧仅可带走与操作数异常类型完全一致的 helper/操作，禁止通用 Raise/Throw/ThrowManaged）
         [OpKind.ThrowIf] = new(
             AllowedHelpers: new HashSet<HelperKind>
             {
-                HelperKind.Raise,
                 HelperKind.Throw,
                 HelperKind.GetException,
             },
             AllowedExistingOps: new HashSet<OpKind>
             {
-                OpKind.Throw,
+                OpKind.ThrowIf,
                 OpKind.ThrowNew,
                 OpKind.NewException,
-                OpKind.ThrowManaged,
             },
-            AllowedOrderedReadFields: new HashSet<RuntimeFieldKind>()),
+            AllowedOrderedReadFields: new HashSet<RuntimeFieldKind>(),
+            RequiresMatchingExceptionType: true),
     };
 
-    /// <summary>判断替换形态本身是否列在内核白名单表中。</summary>
-    public static bool SupportsReplacement(RegionReplacement replacement, out string? reason)
+    /// <summary>判断替换形态本身是否列在内核白名单表中（检查类操作须能解析出目标异常元数据类型）。</summary>
+    public static bool SupportsReplacement(
+        RegionReplacement replacement,
+        TypeRef? expectedExceptionType,
+        out string? reason)
     {
         switch (replacement)
         {
             case EliminateRegion:
                 reason = null;
                 return true;
-            case OperationRegion op when Table.ContainsKey(op.Operation.Kind):
+            case OperationRegion op when Table.TryGetValue(op.Operation.Kind, out var allowance):
+                if (allowance.RequiresMatchingExceptionType && expectedExceptionType is null)
+                {
+                    reason = $"检查类操作 {op.Operation.Kind} 缺少可解析的目标异常元数据类型";
+                    return false;
+                }
                 reason = null;
                 return true;
             case OperationRegion op:
@@ -143,6 +149,7 @@ internal static class AllowedRegionEffects
         RegionReplacement replacement,
         ObservedRegionEffect effect,
         EffectDisposition disposition,
+        TypeRef? expectedExceptionType,
         out string? reason)
     {
         if (effect.Kind == EffectKind.Unmodeled)
@@ -160,7 +167,7 @@ internal static class AllowedRegionEffects
         return replacement switch
         {
             EliminateRegion => CheckK3Elimination(effect, disposition, out reason),
-            OperationRegion op => CheckOperationReplacement(op.Operation.Kind, effect, disposition, out reason),
+            OperationRegion op => CheckOperationReplacement(op.Operation.Kind, effect, disposition, expectedExceptionType, out reason),
             _ => Reject($"未知的区域替换形态 {replacement.GetType().Name}", out reason),
         };
     }
@@ -205,7 +212,12 @@ internal static class AllowedRegionEffects
         }
     }
 
-    private static bool CheckOperationReplacement(OpKind opKind, ObservedRegionEffect effect, EffectDisposition disposition, out string? reason)
+    private static bool CheckOperationReplacement(
+        OpKind opKind,
+        ObservedRegionEffect effect,
+        EffectDisposition disposition,
+        TypeRef? expectedExceptionType,
+        out string? reason)
     {
         if (!Table.TryGetValue(opKind, out var allowance))
             return Reject($"运行时操作 {opKind} 未列在内核允许带走效果的白名单表中", out reason);
@@ -216,13 +228,24 @@ internal static class AllowedRegionEffects
         switch (effect.Kind)
         {
             case EffectKind.Call:
-                if (effect.HelperKind is { } hk && allowance.AllowedHelpers.Contains(hk)
-                    || effect.ExistingOpKind is { } existing && allowance.AllowedExistingOps.Contains(existing))
+                var kindAllowed = (effect.HelperKind is { } hk && allowance.AllowedHelpers.Contains(hk))
+                    || (effect.ExistingOpKind is { } existing && allowance.AllowedExistingOps.Contains(existing));
+                if (!kindAllowed)
+                    return Reject($"操作 {opKind} 不允许带走调用 {DescribeCall(effect)}（0x{effect.Address:x}）", out reason);
+
+                if (allowance.RequiresMatchingExceptionType)
                 {
-                    reason = null;
-                    return true;
+                    if (expectedExceptionType is null || effect.ThrownExceptionType is null
+                        || !TypeRefs.Representations.Equals(expectedExceptionType, effect.ThrownExceptionType))
+                    {
+                        return Reject(
+                            $"操作 {opKind} 要求异常类型 {expectedExceptionType?.ToString() ?? "未知"}，不允许带走异常类型为 {effect.ThrownExceptionType?.ToString() ?? "任意/未知"} 的调用 {DescribeCall(effect)}（0x{effect.Address:x}）",
+                            out reason);
+                    }
                 }
-                return Reject($"操作 {opKind} 不允许带走调用 {DescribeCall(effect)}（0x{effect.Address:x}）", out reason);
+
+                reason = null;
+                return true;
 
             case EffectKind.MemoryWrite:
                 return Reject($"操作 {opKind} 不允许带走内存写入 {effect.WriteClass}（0x{effect.Address:x}）", out reason);

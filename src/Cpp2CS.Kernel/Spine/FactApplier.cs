@@ -4,6 +4,7 @@ using Cpp2CS.Kernel.Models.Memory;
 using Cpp2CS.Kernel.Models.Values;
 using Cpp2CS.Kernel.Vocabulary;
 using Cpp2CS.Machine.Flow;
+using Cpp2CS.Machine.Lifting;
 using Cpp2CS.Machine.Ssa;
 
 namespace Cpp2CS.Kernel.Spine;
@@ -22,7 +23,9 @@ internal sealed record ApplyRoundResult(
 /// <summary>
 /// 应用器（设计图纸 6.3）：整个内核中唯一修改机器图 G 的代码。
 /// 对调用事实、区域事实、拆分事实各有一套与具体模板无关的固定核对与改写逻辑。
-/// 不相信任何识别器，所有结构、效果、支配、出口值与签名不变量全部独立核对，改写后统一校验 SSA。
+/// 不相信任何识别器：所有调用身份、签名、不返回属性、区域结构、函数出口禁止、效果清单与异常类型白名单、
+/// 支配与出口值不变量全部先在只读快照上独立核对；非法事实直接拒绝，不参与同站点冲突仲裁也不会让进程崩溃；
+/// 改写后统一清理不可达块并校验 SSA。
 /// </summary>
 internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
 {
@@ -52,6 +55,23 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         };
     }
 
+    private abstract record ValidatedPlan(CandidateItem Item);
+
+    private sealed record CallApplyPlan(
+        CandidateItem Item,
+        CallFact Fact,
+        Block BlockG,
+        CallSite Site,
+        RuntimeOp? TargetOp,
+        MethodRef? TargetResolved,
+        Expr? DelegateReceiver,
+        bool DoesNotReturn,
+        Expr[] NewArgs,
+        Storage[] NewSources,
+        Storage[] NewResults,
+        Variable[] NewDefines,
+        Variable[] LiveDropped) : ValidatedPlan(Item);
+
     private sealed record ResolvedRegionFootprint(
         CandidateItem Item,
         RegionFact Fact,
@@ -60,6 +80,47 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         HashSet<Block> InteriorBlocksG,
         HashSet<Block> SharedTerminalBlocksG,
         HashSet<Block> OwnedBlocksG);
+
+    private sealed record RegionApplyPlan(
+        CandidateItem Item,
+        ResolvedRegionFootprint Footprint,
+        List<(Block From, int Slot, Block To)> ActualNormalExitEdges,
+        Block? SingleExitTarget,
+        Block? BranchTrueTarget,
+        Block? BranchFalseTarget,
+        Block? RetainedExceptionTarget,
+        List<Expr> ReplacementArgExprs,
+        ulong? NativeExceptionSite,
+        HashSet<Variable> RegionDefs,
+        Dictionary<Variable, ExitValueSource> MappingsByEscape,
+        Dictionary<(Block ExitBlock, Variable PhiTarget), ExitValueSource> MappingsByExitPhi,
+        List<Block> ExitBlocks) : ValidatedPlan(Item);
+
+    private sealed record SplitApplyPlan(
+        CandidateItem Item,
+        SplitFact Fact,
+        Block JoinBlockG,
+        List<List<int>> Groups) : ValidatedPlan(Item);
+
+    /// <summary>过滤掉目标站点无效或已被先前轮次拒绝的事实，供求精循环在超轮数探测时复用。</summary>
+    public List<EmittedFact> FilterUnrejected(
+        IReadOnlyList<EmittedFact> emitted,
+        AnalysisSnapshot snapshot,
+        HashSet<FactRejectionKey> rejectedKeys)
+    {
+        var index = snapshot.Index;
+        var remaining = new List<EmittedFact>();
+        foreach (var entry in emitted)
+        {
+            if (!index.TryStableKey(entry.Fact.Target, out var stableKey, out _))
+                continue;
+            var fingerprint = BuildSemanticFingerprint(entry.Fact, index);
+            if (rejectedKeys.Contains(new FactRejectionKey(stableKey, fingerprint)))
+                continue;
+            remaining.Add(entry);
+        }
+        return remaining;
+    }
 
     public ApplyRoundResult ApplyRound(
         int round,
@@ -98,7 +159,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 item.Fact.Credential.CheckedConditions));
         }
 
-        // 1. 解析每条事实的跨轮稳定站点并过滤先前轮次已拒绝的同一事实（图纸 6.2）
+        // 1. 解析每条事实的跨轮稳定站点与语义指纹，并过滤先前轮次已拒绝的同一事实（图纸 6.2）
         var candidates = new List<CandidateItem>();
         foreach (var (recognizer, fact) in emitted)
         {
@@ -128,72 +189,122 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
 
         if (candidates.Count == 0) return new(0, 0, rejectedCount, 0, null);
 
-        // 2. 按稳定站点分组：去重与同站点冲突仲裁（图纸 6.3）
-        var active = new List<CandidateItem>();
-        foreach (var group in candidates.GroupBy(c => c.TargetKey))
+        // 2. 先在只读快照上逐条独立核对候选事实（图纸 6.3）：
+        //    非法事实直接拒绝并记入 rejectedKeys，不进入冲突仲裁，避免错误事实污染合法事实或产生伪冲突洞。
+        var validated = new List<ValidatedPlan>();
+        foreach (var item in candidates)
         {
-            var unique = new List<CandidateItem>();
-            foreach (var item in group)
+            switch (item.Fact)
             {
-                if (unique.Any(u => u.Fact.SemanticEquals(item.Fact)))
+                case CallFact cf:
+                    var callStatus = ValidateCallFact(item, cf, snapshot, out var callPlan, out var callReason);
+                    if (callStatus == RuleDecisionStatus.Applied && callPlan is not null)
+                    {
+                        validated.Add(callPlan);
+                    }
+                    else if (callStatus == RuleDecisionStatus.NoOp)
+                    {
+                        Record(item, RuleDecisionStatus.NoOp, callReason);
+                    }
+                    else
+                    {
+                        Record(item, RuleDecisionStatus.Rejected, callReason ?? "调用事实核对未通过");
+                        rejectedKeys.Add(item.RejectionKey);
+                        rejectedCount++;
+                    }
+                    break;
+
+                case RegionFact rf:
+                    if (ValidateRegionFact(item, rf, snapshot, vocabulary, out var regionPlan, out var regionReason)
+                        && regionPlan is not null)
+                    {
+                        validated.Add(regionPlan);
+                    }
+                    else
+                    {
+                        Record(item, RuleDecisionStatus.Rejected, regionReason ?? "区域事实核对未通过");
+                        rejectedKeys.Add(item.RejectionKey);
+                        rejectedCount++;
+                    }
+                    break;
+
+                case SplitFact sf:
+                    if (ValidateSplitFact(item, sf, snapshot, out var splitPlan, out var splitReason)
+                        && splitPlan is not null)
+                    {
+                        validated.Add(splitPlan);
+                    }
+                    else
+                    {
+                        Record(item, RuleDecisionStatus.Rejected, splitReason ?? "拆分事实核对未通过");
+                        rejectedKeys.Add(item.RejectionKey);
+                        rejectedCount++;
+                    }
+                    break;
+
+                default:
+                    Record(item, RuleDecisionStatus.Rejected, $"不支持的事实类型 {item.Fact.GetType().Name}");
+                    rejectedKeys.Add(item.RejectionKey);
+                    rejectedCount++;
+                    break;
+            }
+        }
+
+        if (validated.Count == 0) return new(0, 0, rejectedCount, 0, null);
+
+        // 3. 按稳定站点分组：对已通过独立核对的事实做去重与同站点冲突仲裁（图纸 6.3）
+        var active = new List<ValidatedPlan>();
+        foreach (var group in validated.GroupBy(v => v.Item.TargetKey))
+        {
+            var unique = new List<ValidatedPlan>();
+            foreach (var plan in group)
+            {
+                if (unique.Any(u => u.Item.Fact.SemanticEquals(plan.Item.Fact)))
                 {
-                    Record(item, RuleDecisionStatus.Deduplicated, "与同站点等价事实合并");
+                    Record(plan.Item, RuleDecisionStatus.Deduplicated, "与同站点等价事实合并");
                     continue;
                 }
-                unique.Add(item);
+                unique.Add(plan);
             }
 
             if (unique.Count > 1)
             {
-                var summary = string.Join(" / ", unique.Select(u => $"{u.Fact.Credential.CatalogId}:{u.FactKind}"));
+                var summary = string.Join(" / ", unique.Select(u => $"{u.Item.Fact.Credential.CatalogId}:{u.Item.FactKind}"));
                 var reason = $"同站点产出互不相容的事实：{summary}";
-                foreach (var item in unique)
+                foreach (var plan in unique)
                 {
-                    Record(item, RuleDecisionStatus.Conflict, reason);
-                    rejectedKeys.Add(item.RejectionKey);
+                    Record(plan.Item, RuleDecisionStatus.Conflict, reason);
+                    rejectedKeys.Add(plan.Item.RejectionKey);
                     conflictCount++;
                 }
-                holes.Add(new HoleRecord(HoleCategory.ProofFailure, unique[0].Address, reason, Rule: "FactApplier.Conflict"));
+                holes.Add(new HoleRecord(HoleCategory.ProofFailure, unique[0].Item.Address, reason, Rule: "FactApplier.Conflict"));
                 continue;
             }
 
             active.Add(unique[0]);
         }
 
-        // 3. 分类调用事实、区域事实与拆分事实，处理区域嵌套与重叠冲突（图纸 6.2）
-        var callItems = active.Where(a => a.Fact is CallFact).ToList();
-        var splitItems = active.Where(a => a.Fact is SplitFact).ToList();
-        var regionFootprints = new List<ResolvedRegionFootprint>();
+        // 4. 分类已通过核对的调用事实、区域事实与拆分事实，处理区域嵌套与重叠冲突（图纸 6.2）
+        var callPlans = active.OfType<CallApplyPlan>().ToList();
+        var regionPlans = active.OfType<RegionApplyPlan>().ToList();
+        var splitPlans = active.OfType<SplitApplyPlan>().ToList();
 
-        foreach (var item in active.Where(a => a.Fact is RegionFact))
+        var deferredRegions = new HashSet<RegionApplyPlan>(ReferenceEqualityComparer.Instance);
+        var conflictedRegions = new HashSet<RegionApplyPlan>(ReferenceEqualityComparer.Instance);
+
+        for (var i = 0; i < regionPlans.Count; i++)
         {
-            var rf = (RegionFact)item.Fact;
-            if (!TryResolveRegionFootprint(item, rf, snapshot, out var footprint, out var resolveError))
+            for (var j = i + 1; j < regionPlans.Count; j++)
             {
-                Record(item, RuleDecisionStatus.Rejected, resolveError);
-                rejectedKeys.Add(item.RejectionKey);
-                rejectedCount++;
-                continue;
-            }
-            regionFootprints.Add(footprint!);
-        }
+                var a = regionPlans[i];
+                var b = regionPlans[j];
+                if (!a.Footprint.OwnedBlocksG.Overlaps(b.Footprint.OwnedBlocksG)) continue;
 
-        var deferredRegions = new HashSet<ResolvedRegionFootprint>(ReferenceEqualityComparer.Instance);
-        var conflictedRegions = new HashSet<ResolvedRegionFootprint>(ReferenceEqualityComparer.Instance);
-
-        for (var i = 0; i < regionFootprints.Count; i++)
-        {
-            for (var j = i + 1; j < regionFootprints.Count; j++)
-            {
-                var a = regionFootprints[i];
-                var b = regionFootprints[j];
-                if (!a.OwnedBlocksG.Overlaps(b.OwnedBlocksG)) continue;
-
-                if (IsStrictlyNestedInside(a, b))
+                if (IsStrictlyNestedInside(a.Footprint, b.Footprint))
                 {
                     deferredRegions.Add(b);
                 }
-                else if (IsStrictlyNestedInside(b, a))
+                else if (IsStrictlyNestedInside(b.Footprint, a.Footprint))
                 {
                     deferredRegions.Add(a);
                 }
@@ -215,13 +326,16 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         }
 
         // 若有调用事实落入某个区域事实内部，将外层区域延后一轮以便基于收窄后的调用重新识别
-        var callSitesByBlock = callItems.Select(c => index.Call(((CallFact)c.Fact).Call)).ToList();
-        foreach (var r in regionFootprints)
+        foreach (var r in regionPlans)
         {
             if (conflictedRegions.Contains(r) || deferredRegions.Contains(r)) continue;
-            var hasInnerCall = callSitesByBlock.Any(c =>
-                r.InteriorBlocksG.Contains(c.GraphBlock)
-                || (ReferenceEquals(c.GraphBlock, r.EntryBlockG) && c.GraphStatementIndex >= r.EntryStmtIndexG));
+            var fp = r.Footprint;
+            var hasInnerCall = callPlans.Any(c =>
+            {
+                var rec = index.Call(c.Fact.Call);
+                return fp.InteriorBlocksG.Contains(rec.GraphBlock)
+                    || (ReferenceEquals(rec.GraphBlock, fp.EntryBlockG) && rec.GraphStatementIndex >= fp.EntryStmtIndexG);
+            });
             if (hasInnerCall) deferredRegions.Add(r);
         }
 
@@ -232,91 +346,83 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             deferredCount++;
         }
 
-        var selectedRegions = regionFootprints
+        var selectedRegions = regionPlans
             .Where(r => !conflictedRegions.Contains(r) && !deferredRegions.Contains(r))
             .ToList();
 
-        // 4. 应用调用事实
-        foreach (var item in callItems)
+        // 5. 提交已核对的调用事实
+        foreach (var plan in callPlans)
         {
-            var status = ApplyCallFact((CallFact)item.Fact, snapshot, out var reason);
-            switch (status)
+            if (CommitCallFact(plan, out var reason))
             {
-                case RuleDecisionStatus.Applied:
-                    Record(item, RuleDecisionStatus.Applied, reason);
-                    appliedCount++;
-                    break;
-                case RuleDecisionStatus.NoOp:
-                    Record(item, RuleDecisionStatus.NoOp, reason);
-                    break;
-                default:
-                    Record(item, RuleDecisionStatus.Rejected, reason);
-                    rejectedKeys.Add(item.RejectionKey);
-                    rejectedCount++;
-                    break;
-            }
-        }
-
-        // 5. 应用最内层互不重叠的区域事实
-        var touchedRegionBlocks = new HashSet<Block>(ReferenceEqualityComparer.Instance);
-        foreach (var region in selectedRegions)
-        {
-            if (ApplyRegionFact(region, snapshot, vocabulary, out var reason))
-            {
-                Record(region.Item, RuleDecisionStatus.Applied, reason);
+                Record(plan.Item, RuleDecisionStatus.Applied, reason);
                 appliedCount++;
-                touchedRegionBlocks.UnionWith(region.OwnedBlocksG);
-                if (region.Fact.Exits is SingleExit se && index.IsValid(se.Target))
-                    touchedRegionBlocks.Add(index.GraphBlock(se.Target));
-                else if (region.Fact.Exits is BranchExit be)
-                {
-                    if (index.IsValid(be.TrueTarget)) touchedRegionBlocks.Add(index.GraphBlock(be.TrueTarget));
-                    if (index.IsValid(be.FalseTarget)) touchedRegionBlocks.Add(index.GraphBlock(be.FalseTarget));
-                }
             }
             else
             {
-                Record(region.Item, RuleDecisionStatus.Rejected, reason);
-                rejectedKeys.Add(region.Item.RejectionKey);
+                Record(plan.Item, RuleDecisionStatus.Rejected, reason);
+                rejectedKeys.Add(plan.Item.RejectionKey);
                 rejectedCount++;
             }
         }
 
-        // 6. 应用与本轮区域改写不交的拆分事实（每轮至多拆一个重叠外的合流块以保证块表稳定，其余延后）
-        var appliedSplit = false;
-        foreach (var item in splitItems)
+        // 6. 提交最内层互不重叠的区域事实；与已改写区域共享任何出口/触及块的后续区域延后至下一轮，
+        //    避免前一个区域改写使后一个区域的 φ 前驱下标或支配信息失效。
+        var touchedRegionBlocks = new HashSet<Block>(ReferenceEqualityComparer.Instance);
+        var rewroteEscapingVars = false;
+        foreach (var plan in selectedRegions)
         {
-            var sf = (SplitFact)item.Fact;
-            if (!index.IsValid(sf.JoinBlock))
+            if (rewroteEscapingVars || RegionOverlapsTouched(plan, touchedRegionBlocks))
             {
-                Record(item, RuleDecisionStatus.Rejected, "拆分目标块句柄无效");
-                rejectedKeys.Add(item.RejectionKey);
-                rejectedCount++;
-                continue;
-            }
-            var joinG = index.GraphBlock(sf.JoinBlock);
-            if (appliedSplit || touchedRegionBlocks.Contains(joinG))
-            {
-                Record(item, RuleDecisionStatus.Deferred, "与本轮控制流改写相邻，延后至下一轮");
+                Record(plan.Item, RuleDecisionStatus.Deferred, "与本轮已应用区域共享边界块或逃逸改写，延后至下一轮");
                 deferredCount++;
                 continue;
             }
 
-            if (ApplySplitFact(sf, joinG, snapshot, out var reason))
+            if (CommitRegionFact(plan, snapshot, out var hadEscapingRewrite, out var reason))
             {
-                Record(item, RuleDecisionStatus.Applied, reason);
+                Record(plan.Item, RuleDecisionStatus.Applied, reason);
+                appliedCount++;
+                rewroteEscapingVars |= hadEscapingRewrite;
+                RecordTouchedBlocks(plan, touchedRegionBlocks);
+            }
+            else
+            {
+                Record(plan.Item, RuleDecisionStatus.Rejected, reason);
+                rejectedKeys.Add(plan.Item.RejectionKey);
+                rejectedCount++;
+            }
+        }
+
+        // 7. 提交与本轮区域改写不交的拆分事实（每轮至多拆一个合流块以保证块表稳定，其余延后）
+        var appliedSplit = false;
+        foreach (var plan in splitPlans)
+        {
+            var touchesRegion = touchedRegionBlocks.Contains(plan.JoinBlockG)
+                || plan.JoinBlockG.Predecessors.Any(touchedRegionBlocks.Contains)
+                || plan.JoinBlockG.Successors.Any(touchedRegionBlocks.Contains);
+            if (appliedSplit || touchesRegion)
+            {
+                Record(plan.Item, RuleDecisionStatus.Deferred, "与本轮控制流改写相邻，延后至下一轮");
+                deferredCount++;
+                continue;
+            }
+
+            if (CommitSplitFact(plan, snapshot, out var reason))
+            {
+                Record(plan.Item, RuleDecisionStatus.Applied, reason);
                 appliedCount++;
                 appliedSplit = true;
             }
             else
             {
-                Record(item, RuleDecisionStatus.Rejected, reason);
-                rejectedKeys.Add(item.RejectionKey);
+                Record(plan.Item, RuleDecisionStatus.Rejected, reason);
+                rejectedKeys.Add(plan.Item.RejectionKey);
                 rejectedCount++;
             }
         }
 
-        // 7. 改写后统一清理不可达块并校验 SSA（图纸 6.2 & 6.3）
+        // 8. 改写后统一清理不可达块并校验 SSA（图纸 6.2 & 6.3）
         string? ssaError = null;
         if (appliedCount > 0)
         {
@@ -331,18 +437,46 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         return new ApplyRoundResult(appliedCount, deferredCount, rejectedCount, conflictCount, ssaError);
     }
 
+    private static bool RegionOverlapsTouched(RegionApplyPlan plan, HashSet<Block> touched)
+    {
+        if (touched.Count == 0) return false;
+        var fp = plan.Footprint;
+        if (fp.OwnedBlocksG.Overlaps(touched) || fp.SharedTerminalBlocksG.Overlaps(touched)) return true;
+        if (plan.ExitBlocks.Any(touched.Contains)) return true;
+        if (plan.RetainedExceptionTarget is { } ex && touched.Contains(ex)) return true;
+        return false;
+    }
+
+    private static void RecordTouchedBlocks(RegionApplyPlan plan, HashSet<Block> touched)
+    {
+        touched.UnionWith(plan.Footprint.OwnedBlocksG);
+        touched.UnionWith(plan.Footprint.SharedTerminalBlocksG);
+        touched.UnionWith(plan.ExitBlocks);
+        if (plan.RetainedExceptionTarget is { } ex) touched.Add(ex);
+    }
+
     // =========================================================================
     // 1. 调用事实核对与改写
     // =========================================================================
 
-    private RuleDecisionStatus ApplyCallFact(CallFact fact, AnalysisSnapshot snapshot, out string? reason)
+    private RuleDecisionStatus ValidateCallFact(
+        CandidateItem item,
+        CallFact fact,
+        AnalysisSnapshot snapshot,
+        out CallApplyPlan? plan,
+        out string? reason)
     {
+        plan = null;
         var index = snapshot.Index;
         var graphG = snapshot.GraphG;
+        if (!index.IsValid(fact.Call))
+        {
+            reason = "调用点句柄无效";
+            return RuleDecisionStatus.Rejected;
+        }
         var callRec = index.Call(fact.Call);
         var blockG = callRec.GraphBlock;
 
-        // 从当前 G 上重新查找该 CallSite（防止同轮其它改写移动了语句索引）
         var stmtIndex = FindCallIndex(blockG, callRec.GraphCall.Site);
         if (stmtIndex < 0)
         {
@@ -351,7 +485,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         }
         var callG = (Call)blockG.Statements[stmtIndex];
 
-        // 1. 解析签名规格（通过 W4/W5）并独立核对身份
+        // 1. 解析签名规格（通过 W4/W5）并独立核对身份（图纸 6.3）
         List<(Storage Reg, int MinWidth)> expectedReads = [];
         List<Storage> expectedResults = [];
         bool requiresStackPointer = false;
@@ -361,6 +495,24 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
 
         if (fact.Signature is ManagedSignatureSpec managedSpec)
         {
+            if (fact.Identity is not ManagedCallIdentity mid)
+            {
+                reason = "托管签名规格必须配对 ManagedCallIdentity";
+                return RuleDecisionStatus.Rejected;
+            }
+            if (!NativeBindings.MethodInstances.Equals(mid.Method, managedSpec.Method))
+            {
+                reason = $"调用身份 {mid.Method} 与签名方法 {managedSpec.Method} 不一致";
+                return RuleDecisionStatus.Rejected;
+            }
+
+            if (!VerifyManagedIdentity(callG, mid, snapshot, out targetOp, out targetResolved, out delegateReceiverExpr, out reason))
+                return RuleDecisionStatus.Rejected;
+
+            // 核对 DoesNotReturn：只有内核自己独立知道目标不返回时才允许为 true
+            if (!VerifyDoesNotReturn(callG, targetOp, fact.DoesNotReturn, snapshot, out reason))
+                return RuleDecisionStatus.Rejected;
+
             var machineSig = managedSpec.Form switch
             {
                 ManagedSignatureForm.Standard => snapshot.Abi.Machine(managedSpec.Method, out _),
@@ -393,34 +545,28 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                         expectedResults.Add(piece.Register);
                 }
             }
-
-            if (fact.Identity is not ManagedCallIdentity mid)
-            {
-                reason = "托管签名规格必须配对 ManagedCallIdentity";
-                return RuleDecisionStatus.Rejected;
-            }
-            if (!NativeBindings.MethodInstances.Equals(mid.Method, managedSpec.Method))
-            {
-                reason = $"调用身份 {mid.Method} 与签名方法 {managedSpec.Method} 不一致";
-                return RuleDecisionStatus.Rejected;
-            }
-
-            if (!VerifyManagedIdentity(callG, mid, snapshot, out targetOp, out targetResolved, out delegateReceiverExpr, out reason))
-                return RuleDecisionStatus.Rejected;
         }
         else if (fact.Signature is CPrototypeSignatureSpec cSpec)
         {
-            var cArgs = new CArgKind[cSpec.Parameters.Count];
-            for (var i = 0; i < cSpec.Parameters.Count; i++)
-                cArgs[i] = cSpec.Parameters[i] == CValueKind.IntegerOrPointer ? CArgKind.Integer : CArgKind.Float;
-            var cRet = cSpec.Return switch
+            if (!VerifyNonManagedIdentity(callG, fact.Identity, cSpec, snapshot, out targetOp, out var verifiedCSpec, out reason))
+                return RuleDecisionStatus.Rejected;
+
+            // 核对 DoesNotReturn：只有内核自己独立知道目标不返回时才允许为 true
+            if (!VerifyDoesNotReturn(callG, targetOp, fact.DoesNotReturn, snapshot, out reason))
+                return RuleDecisionStatus.Rejected;
+
+            var effectiveSpec = verifiedCSpec!;
+            var cArgs = new CArgKind[effectiveSpec.Parameters.Count];
+            for (var i = 0; i < effectiveSpec.Parameters.Count; i++)
+                cArgs[i] = effectiveSpec.Parameters[i] == CValueKind.IntegerOrPointer ? CArgKind.Integer : CArgKind.Float;
+            var cRet = effectiveSpec.Return switch
             {
                 null => CArgKind.Void,
                 CValueKind.IntegerOrPointer => CArgKind.Integer,
                 _ => CArgKind.Float,
             };
             var cSig = snapshot.Abi.Convention.CCallSignature(cArgs, cRet, "call-fact");
-            var activeIndices = cSpec.ActiveParameterIndices ?? Enumerable.Range(0, cSpec.Parameters.Count).ToArray();
+            var activeIndices = effectiveSpec.ActiveParameterIndices ?? Enumerable.Range(0, effectiveSpec.Parameters.Count).ToArray();
             var seenReads = new HashSet<Storage>();
             foreach (var idx in activeIndices)
             {
@@ -430,7 +576,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                     return RuleDecisionStatus.Rejected;
                 }
                 var reg = cSig.Reads[idx];
-                var minWidth = cSpec.Parameters[idx] switch
+                var minWidth = effectiveSpec.Parameters[idx] switch
                 {
                     CValueKind.Float32 => 32,
                     CValueKind.Float64 => 64,
@@ -440,9 +586,6 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             }
             if (!callG.IsTail && !fact.DoesNotReturn)
                 expectedResults.AddRange(cSig.Results);
-
-            if (!VerifyNonManagedIdentity(callG, fact.Identity, snapshot, out targetOp, out reason))
-                return RuleDecisionStatus.Rejected;
         }
         else
         {
@@ -479,32 +622,17 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
 
         var newArgs = new List<Expr>();
         var newSources = new List<Storage>();
-        if (fact.Identity is RuntimeOpCallIdentity { ExplicitArguments: { Count: > 0 } explicitArgs })
+        for (var i = 0; i < prefixCount; i++) newArgs.Add(callG.Arguments[i]);
+        foreach (var (reg, minWidth) in expectedReads)
         {
-            foreach (var argId in explicitArgs)
+            var captured = callG.CapturedIndex(reg, minWidth);
+            if (captured < 0)
             {
-                if (!TryMaterializeExprInGraph(argId, blockG, stmtIndex, snapshot, out var expr, out var matError))
-                {
-                    reason = $"显式运行时实参不可用：{matError}";
-                    return RuleDecisionStatus.Rejected;
-                }
-                newArgs.Add(expr!);
+                reason = $"调用点未捕获签名所需的输入存储 {reg}（至少 {minWidth} 位）";
+                return RuleDecisionStatus.Rejected;
             }
-        }
-        else
-        {
-            for (var i = 0; i < prefixCount; i++) newArgs.Add(callG.Arguments[i]);
-            foreach (var (reg, minWidth) in expectedReads)
-            {
-                var captured = callG.CapturedIndex(reg, minWidth);
-                if (captured < 0)
-                {
-                    reason = $"调用点未捕获签名所需的输入存储 {reg}（至少 {minWidth} 位）";
-                    return RuleDecisionStatus.Rejected;
-                }
-                newArgs.Add(callG.Arguments[captured]);
-                newSources.Add(reg);
-            }
+            newArgs.Add(callG.Arguments[captured]);
+            newSources.Add(reg);
         }
 
         var newResults = new List<Storage>();
@@ -532,7 +660,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
 
         // 若被裁掉的结果在后续语句中仍有活使用，需确认能够安全插入 clobber 定义，否则视为与调用现场不兼容
         var liveDropped = FindLiveVariables(graphG, droppedDefines);
-        if (liveDropped.Count > 0 && (stmtIndex == blockG.Statements.Count - 1 && (blockG.Handler is not null || callG.EndsNormalFlow)))
+        if (liveDropped.Count > 0 && stmtIndex == blockG.Statements.Count - 1 && (blockG.Handler is not null || callG.EndsNormalFlow))
         {
             reason = $"被收窄掉的调用结果 {string.Join(", ", liveDropped)} 在调用点出口仍被观察";
             return RuleDecisionStatus.Rejected;
@@ -554,28 +682,56 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             return RuleDecisionStatus.NoOp;
         }
 
-        // 4. 在 G 上提交改写
+        plan = new CallApplyPlan(
+            item,
+            fact,
+            blockG,
+            callG.Site,
+            targetOp,
+            targetResolved,
+            delegateReceiverExpr,
+            fact.DoesNotReturn,
+            newArgs.ToArray(),
+            newSources.ToArray(),
+            newResults.ToArray(),
+            newDefines.ToArray(),
+            liveDropped.ToArray());
+        reason = null;
+        return RuleDecisionStatus.Applied;
+    }
+
+    private static bool CommitCallFact(CallApplyPlan plan, out string? reason)
+    {
+        var blockG = plan.BlockG;
+        var stmtIndex = FindCallIndex(blockG, plan.Site);
+        if (stmtIndex < 0)
+        {
+            reason = "调用点在提交改写前已不存在";
+            return false;
+        }
+        var callG = (Call)blockG.Statements[stmtIndex];
+
         var updatedCall = callG with
         {
-            Op = targetOp,
-            Resolved = targetResolved,
-            DoesNotReturn = fact.DoesNotReturn,
-            DelegateReceiver = delegateReceiverExpr,
-            Arguments = newArgs.ToArray(),
-            Sources = newSources.ToArray(),
-            Results = newResults.ToArray(),
-            Defines = newDefines.ToArray(),
+            Op = plan.TargetOp,
+            Resolved = plan.TargetResolved,
+            DoesNotReturn = plan.DoesNotReturn,
+            DelegateReceiver = plan.DelegateReceiver,
+            Arguments = plan.NewArgs,
+            Sources = plan.NewSources,
+            Results = plan.NewResults,
+            Defines = plan.NewDefines,
         };
         blockG.Statements[stmtIndex] = updatedCall;
 
-        if (liveDropped.Count > 0)
+        if (plan.LiveDropped.Length > 0)
         {
             var insertAt = stmtIndex + 1;
-            foreach (var v in liveDropped)
+            foreach (var v in plan.LiveDropped)
                 blockG.Statements.Insert(insertAt++, new Define(callG.Address, v, callG.Site.Clobbered(v.Storage).Read(v.Width)));
         }
 
-        if (fact.DoesNotReturn && !callG.DoesNotReturn)
+        if (plan.DoesNotReturn && !callG.DoesNotReturn)
         {
             if (stmtIndex + 1 < blockG.Statements.Count)
                 blockG.Statements.RemoveRange(stmtIndex + 1, blockG.Statements.Count - (stmtIndex + 1));
@@ -584,7 +740,40 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         }
 
         reason = null;
-        return RuleDecisionStatus.Applied;
+        return true;
+    }
+
+    private static bool VerifyDoesNotReturn(
+        Call callG,
+        RuntimeOp? targetOp,
+        bool claimedDoesNotReturn,
+        AnalysisSnapshot snapshot,
+        out string? reason)
+    {
+        var kernelKnowsNoReturn = KernelKnowsDoesNotReturn(callG, targetOp, snapshot);
+        if (claimedDoesNotReturn && !kernelKnowsNoReturn)
+        {
+            reason = "内核无法独立证实该调用点不返回，拒绝采纳 DoesNotReturn=true 声明";
+            return false;
+        }
+        if (!claimedDoesNotReturn && callG.DoesNotReturn)
+        {
+            reason = "调用点已被内核证实不返回，不能改标为可返回";
+            return false;
+        }
+        reason = null;
+        return true;
+    }
+
+    private static bool KernelKnowsDoesNotReturn(Call callG, RuntimeOp? targetOp, AnalysisSnapshot snapshot)
+    {
+        if (callG.DoesNotReturn) return true;
+        if (targetOp is { } op && HelperPrototypes.IsNoReturnOp(op.Kind)) return true;
+        if (callG is { Kind: CallKind.Direct or CallKind.Tail, Target: Const target }
+            && snapshot.Facts.Helpers.At(target.Value) is { Kind: not HelperKind.Unknown } helper
+            && HelperPrototypes.IsNoReturn(helper.Kind, helper.Detail))
+            return true;
+        return false;
     }
 
     private static bool VerifyManagedIdentity(
@@ -603,6 +792,11 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         switch (identity.Dispatch)
         {
             case ManagedDispatchKind.Direct:
+                if (callG.Op is not null)
+                {
+                    reason = $"调用点已绑定运行时操作 {callG.Op}，不能改标为直接托管调用";
+                    return false;
+                }
                 if (callG is not { Kind: CallKind.Direct or CallKind.Tail, Target: Const target })
                 {
                     reason = "直接托管调用事实只能应用于直接调用点";
@@ -623,79 +817,18 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 reason = null;
                 return true;
 
+            // 间接/虚/接口/委托/方法指针/受约束/泛型虚/三种调用器在 P4.6、P4.12 接入目标位置与槽号核对前一律拒绝（图纸 6.3）
             case ManagedDispatchKind.Virtual:
-                if (identity.VtableSlot is not (>= 0 and var vslot))
-                {
-                    reason = "虚调用事实缺少有效虚表槽号";
-                    return false;
-                }
-                op = new RuntimeOp(OpKind.CallVirtual, vslot);
-                reason = null;
-                return true;
-
             case ManagedDispatchKind.Interface:
-                if (identity.InterfaceType is null || identity.VtableSlot is not (>= 0 and var islot))
-                {
-                    reason = "接口调用事实缺少接口类型或槽号";
-                    return false;
-                }
-                op = new RuntimeOp(OpKind.CallInterface, (identity.InterfaceType, islot));
-                reason = null;
-                return true;
-
             case ManagedDispatchKind.Delegate:
-                if (identity.DelegateReceiver is not { } recvId)
-                {
-                    reason = "委托调用事实缺少委托接收者";
-                    return false;
-                }
-                var callBlock = snapshot.Index.FindCallBySite(callG.Site)!.GraphBlock;
-                var callIdx = FindCallIndex(callBlock, callG.Site);
-                if (!TryMaterializeExprInGraph(recvId, callBlock, callIdx, snapshot, out delegateReceiver, out reason))
-                    return false;
-                op = new RuntimeOp(OpKind.CallDelegate, identity.Method);
-                reason = null;
-                return true;
-
             case ManagedDispatchKind.MethodPointer:
-                op = new RuntimeOp(OpKind.CallMethodPointer, identity.Method);
-                reason = null;
-                return true;
-
             case ManagedDispatchKind.ConstrainedDirect:
-                if (identity.Constraint is null)
-                {
-                    reason = "受约束直接调用缺少约束类型";
-                    return false;
-                }
-                op = new RuntimeOp(OpKind.CallConstrained, (identity.Constraint, identity.Method));
-                reason = null;
-                return true;
-
             case ManagedDispatchKind.GenericVirtual:
-                op = new RuntimeOp(OpKind.CallGenericVirtual, identity.Method);
-                reason = null;
-                return true;
-
             case ManagedDispatchKind.Invoker:
-                op = new RuntimeOp(OpKind.InvokeGeneric, identity.Method);
-                reason = null;
-                return true;
-
             case ManagedDispatchKind.VirtualInvoker:
-                op = new RuntimeOp(OpKind.InvokeVirtualGeneric, identity.Method);
-                reason = null;
-                return true;
-
             case ManagedDispatchKind.ConstrainedInvoker:
-                if (identity.Constraint is null)
-                {
-                    reason = "受约束调用器事实缺少约束类型";
-                    return false;
-                }
-                op = new RuntimeOp(OpKind.InvokeConstrainedGeneric, (identity.Constraint, identity.Method));
-                reason = null;
-                return true;
+                reason = $"托管分派形式 {identity.Dispatch} 的目标位置与元数据槽号核对尚未接入应用器，拒绝采纳";
+                return false;
 
             default:
                 reason = $"不支持的托管分派形式 {identity.Dispatch}";
@@ -706,40 +839,193 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
     private static bool VerifyNonManagedIdentity(
         Call callG,
         CallIdentity identity,
+        CPrototypeSignatureSpec claimedSpec,
         AnalysisSnapshot snapshot,
         out RuntimeOp? op,
+        out CPrototypeSignatureSpec? expectedSpec,
         out string? reason)
     {
         op = null;
+        expectedSpec = null;
+
+        if (callG.Resolved is not null)
+        {
+            reason = $"调用点已绑定托管方法 {callG.Resolved}，不能改标为非托管/运行时操作调用";
+            return false;
+        }
+        if (callG is not { Kind: CallKind.Direct or CallKind.Tail, Target: Const target })
+        {
+            reason = "运行时操作与外部符号调用事实只能应用于直接调用点";
+            return false;
+        }
+        if (snapshot.Facts.Helpers.At(target.Value) is not { Kind: not HelperKind.Unknown } helper)
+        {
+            reason = $"目标 0x{target.Value:x} 不是已识别的运行时 helper 或外部符号";
+            return false;
+        }
+
         switch (identity)
         {
             case ExternalCallIdentity ext:
-                if (callG is not { Kind: CallKind.Direct or CallKind.Tail, Target: Const target })
-                {
-                    reason = "外部符号调用事实只能应用于直接调用点";
-                    return false;
-                }
-                var helper = snapshot.Facts.Helpers.At(target.Value);
+            {
                 var expectedHelperKind = ext.Kind == ExternalCallKind.Import ? HelperKind.Import : HelperKind.Export;
-                if (helper is null || helper.Kind != expectedHelperKind || helper.Detail != ext.SymbolName)
+                if (helper.Kind != expectedHelperKind || !string.Equals(helper.Detail, ext.SymbolName, StringComparison.Ordinal))
                 {
-                    reason = $"目标 0x{target.Value:x} 与声明的外部符号 {ext.Kind}:{ext.SymbolName} 不符";
+                    reason = $"目标 0x{target.Value:x}（{helper.Kind}:{helper.Detail}）与声明的外部符号 {ext.Kind}:{ext.SymbolName} 不符";
                     return false;
                 }
-                op = ext.Operation ?? new RuntimeOp(ext.Kind == ExternalCallKind.Import ? OpKind.Import : OpKind.Export, ext.SymbolName);
+                if (!TryExpectedExternalSpec(helper, out expectedSpec, out var expectedOp))
+                {
+                    reason = $"外部符号 {ext.Kind}:{ext.SymbolName} 未在内核 C 原型表中登记，拒绝采纳";
+                    return false;
+                }
+                if (!Equals(claimedSpec, expectedSpec))
+                {
+                    reason = $"外部符号 {ext.Kind}:{ext.SymbolName} 声明的 C 原型与内核原型表不符";
+                    return false;
+                }
+                if (ext.Operation is not null && !Equals(ext.Operation, expectedOp))
+                {
+                    reason = $"外部符号 {ext.Kind}:{ext.SymbolName} 声明的操作 {ext.Operation} 与内核表 {expectedOp} 不符";
+                    return false;
+                }
+                op = expectedOp;
                 reason = null;
                 return true;
+            }
 
             case RuntimeOpCallIdentity runtime:
+            {
+                if (runtime.ExplicitArguments is { Count: > 0 })
+                {
+                    reason = "RuntimeOpCallIdentity.ExplicitArguments 在有对应实参来源核对前一律拒绝";
+                    return false;
+                }
+                if (!TryExpectedRuntimeHelperSpec(helper, out var expectedOpKind, out expectedSpec))
+                {
+                    reason = $"helper {helper.Kind} 未在内核运行时操作原型表中登记，拒绝采纳";
+                    return false;
+                }
+                if (runtime.Operation.Kind != expectedOpKind)
+                {
+                    reason = $"目标 helper {helper.Kind} 对应操作 {expectedOpKind}，与声明的 {runtime.Operation.Kind} 不符";
+                    return false;
+                }
+                if (expectedOpKind is OpKind.ThrowNew or OpKind.NewException
+                    && !MatchesHelperExceptionOperand(runtime.Operation.Operand, helper.Detail, snapshot))
+                {
+                    reason = $"异常 helper（{helper.Detail ?? "未知"}）与声明的操作数 {runtime.Operation.Operand ?? "null"} 不符";
+                    return false;
+                }
+                if (!Equals(claimedSpec, expectedSpec))
+                {
+                    reason = $"helper {helper.Kind} 声明的 C 原型与内核原型表不符";
+                    return false;
+                }
                 op = runtime.Operation;
                 reason = null;
                 return true;
+            }
 
             default:
-                op = null;
                 reason = $"C 原型签名不支持调用身份 {identity.GetType().Name}";
                 return false;
         }
+    }
+
+    private static bool TryExpectedExternalSpec(
+        RuntimeHelper helper,
+        out CPrototypeSignatureSpec? spec,
+        out RuntimeOp? op)
+    {
+        spec = null;
+        op = null;
+        if (helper.Kind == HelperKind.Import && helper.Detail is { Length: > 0 } sym)
+        {
+            if (ImportCallRecognizer.StandardImportSpec(sym) is { } stdSpec)
+            {
+                spec = stdSpec;
+                op = new RuntimeOp(OpKind.Import, sym);
+                return true;
+            }
+            if (HelperPrototypes.Fixed(HelperKind.Import, sym) is { } fixedProto)
+            {
+                spec = CPrototypeSignatureSpec.FromHelperPrototype(fixedProto);
+                op = fixedProto.Operation is { } pk
+                    ? new RuntimeOp(pk, null)
+                    : new RuntimeOp(OpKind.Import, sym);
+                return true;
+            }
+            return false;
+        }
+        if (helper.Kind == HelperKind.Export && helper.Detail is { Length: > 0 } expSym
+            && RuntimeHelperAbi.Find(helper) is { } expProto)
+        {
+            spec = CPrototypeSignatureSpec.FromHelperPrototype(expProto);
+            op = expProto.Operation is { } pk
+                ? new RuntimeOp(pk, expSym)
+                : new RuntimeOp(OpKind.Export, expSym);
+            return true;
+        }
+        return false;
+    }
+
+    private static bool TryExpectedRuntimeHelperSpec(
+        RuntimeHelper helper,
+        out OpKind expectedOpKind,
+        out CPrototypeSignatureSpec? spec)
+    {
+        if (RuntimeHelperAbi.Find(helper) is { Operation: { } protoOp } proto)
+        {
+            expectedOpKind = protoOp;
+            spec = CPrototypeSignatureSpec.FromHelperPrototype(proto);
+            return true;
+        }
+
+        switch (helper.Kind)
+        {
+            case HelperKind.Raise:
+                expectedOpKind = OpKind.Throw;
+                spec = new CPrototypeSignatureSpec([CValueKind.IntegerOrPointer], null);
+                return true;
+            case HelperKind.Unbox:
+                expectedOpKind = OpKind.Unbox;
+                spec = new CPrototypeSignatureSpec([CValueKind.IntegerOrPointer, CValueKind.IntegerOrPointer], CValueKind.IntegerOrPointer);
+                return true;
+            case HelperKind.NewArray:
+                expectedOpKind = OpKind.NewArray;
+                spec = new CPrototypeSignatureSpec([CValueKind.IntegerOrPointer, CValueKind.IntegerOrPointer], CValueKind.IntegerOrPointer);
+                return true;
+            case HelperKind.ArrayElementAddress:
+                expectedOpKind = OpKind.ArrayElementAddress;
+                spec = new CPrototypeSignatureSpec([CValueKind.IntegerOrPointer, CValueKind.IntegerOrPointer], CValueKind.IntegerOrPointer);
+                return true;
+            case HelperKind.WriteBarrier when helper.Barrier is { } barrier:
+                expectedOpKind = OpKind.WriteBarrier;
+                var positions = barrier.ArgumentPositions;
+                var paramCount = positions.Length == 0 ? 0 : positions[^1] + 1;
+                spec = new CPrototypeSignatureSpec(
+                    Enumerable.Repeat(CValueKind.IntegerOrPointer, paramCount).ToArray(),
+                    null,
+                    positions);
+                return true;
+            default:
+                expectedOpKind = default;
+                spec = null;
+                return false;
+        }
+    }
+
+    private static bool MatchesHelperExceptionOperand(object? operand, string? helperDetail, AnalysisSnapshot snapshot)
+    {
+        if (string.IsNullOrEmpty(helperDetail)) return false;
+        var expectedType = snapshot.Types.ExceptionType(helperDetail);
+        return operand switch
+        {
+            TypeRef tr when expectedType is not null => TypeRefs.Representations.Equals(tr, expectedType),
+            string name => string.Equals(name, helperDetail, StringComparison.Ordinal),
+            _ => false,
+        };
     }
 
     // =========================================================================
@@ -837,13 +1123,56 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         return ReferenceEquals(inner.EntryBlockG, outer.EntryBlockG) && inner.EntryStmtIndexG > outer.EntryStmtIndexG;
     }
 
-    private bool ApplyRegionFact(
-        ResolvedRegionFootprint region,
+    private static TypeRef? ResolveExpectedExceptionType(RegionReplacement replacement, AnalysisSnapshot snapshot)
+    {
+        if (replacement is not OperationRegion opReg) return null;
+        return opReg.Operation.Kind switch
+        {
+            OpKind.NullCheck => snapshot.Types.ExceptionType("System.NullReferenceException"),
+            OpKind.BoundsCheck => snapshot.Types.ExceptionType("System.IndexOutOfRangeException"),
+            OpKind.ThrowIf => opReg.Operation.Operand switch
+            {
+                TypeRef tr => tr,
+                string name when !string.IsNullOrEmpty(name) => snapshot.Types.ExceptionType(name),
+                _ => null,
+            },
+            _ => null,
+        };
+    }
+
+    private static bool ContainsFunctionExitStatement(Block block, int startIndex, out string? exitDesc)
+    {
+        for (var i = Math.Max(0, startIndex); i < block.Statements.Count; i++)
+        {
+            switch (block.Statements[i])
+            {
+                case Return:
+                    exitDesc = $"区域块 {block} 包含函数返回语句 Return，不允许并入区域";
+                    return true;
+                case Call { IsTail: true }:
+                    exitDesc = $"区域块 {block} 包含尾调用，不允许并入区域";
+                    return true;
+                case IndirectJump { Targets.Length: 0 }:
+                    exitDesc = $"区域块 {block} 包含目标未知的间接跳转，不允许并入区域";
+                    return true;
+            }
+        }
+        exitDesc = null;
+        return false;
+    }
+
+    private bool ValidateRegionFact(
+        CandidateItem item,
+        RegionFact fact,
         AnalysisSnapshot snapshot,
         VocabularyView vocabulary,
+        out RegionApplyPlan? plan,
         out string? reason)
     {
-        var fact = region.Fact;
+        plan = null;
+        if (!TryResolveRegionFootprint(item, fact, snapshot, out var region, out reason) || region is null)
+            return false;
+
         var index = snapshot.Index;
         var graphG = snapshot.GraphG;
         var entryBlockG = region.EntryBlockG;
@@ -853,14 +1182,20 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         var owned = region.OwnedBlocksG;
 
         // (A) 检查替换形态是否在内核白名单表中（图纸 6.3）
-        if (!AllowedRegionEffects.SupportsReplacement(fact.Replacement, out reason))
+        var expectedExceptionType = ResolveExpectedExceptionType(fact.Replacement, snapshot);
+        if (!AllowedRegionEffects.SupportsReplacement(fact.Replacement, expectedExceptionType, out reason))
             return false;
 
-        // (B) 核对单入口结构：所有内部块由入口支配且没有外部前驱
-        var domG = Dominators.Compute(graphG);
+        // (B) 核对单入口结构：所有内部块由入口支配且没有外部前驱（使用分析快照上的 DominatorsG，不会因不可达块崩溃）
+        var domG = snapshot.DominatorsG;
+        if ((uint)entryBlockG.Index >= (uint)graphG.Blocks.Count)
+        {
+            reason = "区域入口块索引越界";
+            return false;
+        }
         foreach (var b in interior)
         {
-            if (!domG.Dominates(entryBlockG.Index, b.Index))
+            if ((uint)b.Index >= (uint)graphG.Blocks.Count || !domG.Dominates(entryBlockG.Index, b.Index))
             {
                 reason = $"内部块 {b} 不被区域入口 {entryBlockG} 支配";
                 return false;
@@ -872,7 +1207,16 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             }
         }
 
-        // 核对共享终结块：不得存在通向外部正常流的路径（只允许通向共享终结集内部、不返回调用、陷入或异常出口）
+        // (B2) 区域里不许出现离开函数的语句（Return、尾调用、无目标间接跳转）（图纸 6.3）
+        if (ContainsFunctionExitStatement(entryBlockG, entryStmtIndexG, out reason))
+            return false;
+        foreach (var b in interior)
+        {
+            if (ContainsFunctionExitStatement(b, 0, out reason))
+                return false;
+        }
+
+        // 核对共享终结块：不得存在通向外部正常流的路径，也不得包含离开函数的语句
         foreach (var s in shared)
         {
             if (s.NormalSuccessors.Any(n => !shared.Contains(n)))
@@ -880,11 +1224,8 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 reason = $"共享终结块 {s} 存在正常出口，违反无正常出口不变量";
                 return false;
             }
-            if (s.Statements.LastOrDefault() is Return)
-            {
-                reason = $"共享终结块 {s} 包含 Return，不是无正常出口的抛出终结块";
+            if (ContainsFunctionExitStatement(s, 0, out reason))
                 return false;
-            }
         }
 
         // (C) 核对正常出口与异常出口
@@ -928,6 +1269,13 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         if (declaredExitEdges.Count != actualNormalExitEdges.Count || !actualNormalExitEdges.All(declaredExitEdges.Contains))
         {
             reason = $"声明的出口边（{declaredExitEdges.Count} 条）与主图 G 实际正常出口边（{actualNormalExitEdges.Count} 条）不一致";
+            return false;
+        }
+
+        // 整段消去（EliminateRegion）必须恰有一个正常出口（SingleExit）（图纸 6.3）
+        if (fact.Replacement is EliminateRegion && fact.Exits is not SingleExit)
+        {
+            reason = $"K3 整段消去（EliminateRegion）必须恰有一个正常出口（SingleExit），不能使用 {fact.Exits.GetType().Name}";
             return false;
         }
 
@@ -980,7 +1328,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 return false;
         }
 
-        // 核对异常出口
+        // 核对异常出口：RetainedExceptionExit 必须是区域实际存在的唯一异常出口，不允许凭空捏造异常边
         Block? retainedExTarget = null;
         if (fact.RetainedExceptionExit is { } exId)
         {
@@ -989,6 +1337,11 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             if (fact.Replacement is EliminateRegion)
             {
                 reason = "K3 整段消去不允许保留异常出口";
+                return false;
+            }
+            if (!actualExceptionTargets.Contains(retainedExTarget))
+            {
+                reason = $"声明的保留异常出口 {retainedExTarget} 不是该区域实际存在的异常出口";
                 return false;
             }
             if (actualExceptionTargets.Any(t => !ReferenceEquals(t, retainedExTarget)))
@@ -1003,7 +1356,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             return false;
         }
 
-        // (D) 独立计算区域内全部可观察效果，并逐项核对声明清单与内核白名单表（图纸 6.3）
+        // (D) 独立计算区域内全部可观察效果，并逐项核对声明清单与内核白名单表（含精确异常类型）（图纸 6.3）
         var observedEffects = CollectObservedEffects(region, snapshot, vocabulary, out var unescapedWrittenCells);
         if (observedEffects.Count != fact.DeclaredEffects.Count)
         {
@@ -1033,7 +1386,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             }
             matchedDeclared.Add(matchIdx);
             var declared = fact.DeclaredEffects[matchIdx];
-            if (!AllowedRegionEffects.IsAllowed(fact.Replacement, actual, declared.Disposition, out reason))
+            if (!AllowedRegionEffects.IsAllowed(fact.Replacement, actual, declared.Disposition, expectedExceptionType, out reason))
                 return false;
         }
 
@@ -1042,6 +1395,11 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         ulong? nativeExceptionSite = null;
         if (fact.Replacement is OperationRegion opReg)
         {
+            if (opReg.ResultCount < 0)
+            {
+                reason = "OperationRegion.ResultCount 不能为负数";
+                return false;
+            }
             foreach (var argId in opReg.Arguments)
             {
                 if (!TryMaterializeExprInGraph(argId, entryBlockG, entryStmtIndexG, snapshot, out var expr, out var err))
@@ -1084,6 +1442,11 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
 
         foreach (var mapping in fact.ExitValues)
         {
+            if (!index.IsValid(mapping.OutgoingValue))
+            {
+                reason = $"ExitValueMapping 出口值句柄 {mapping.OutgoingValue} 无效";
+                return false;
+            }
             if (!VerifyExitValueSource(mapping.Source, fact.Replacement, entryBlockG, entryStmtIndexG, snapshot, out reason))
                 return false;
 
@@ -1134,7 +1497,116 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             }
         }
 
-        // 为每个出口块的全部 φ 构造替换后的入边值，并核对无未声明的内部定义/分歧
+        // 只读预检全部正常出口块 φ 行
+        foreach (var exitG in exitBlocks)
+        {
+            var collapsedPredIndices = actualNormalExitEdges
+                .Where(e => ReferenceEquals(e.To, exitG))
+                .Select(e => TryPredecessorIndex(e.From, e.Slot))
+                .ToArray();
+            if (collapsedPredIndices.Length == 0 || collapsedPredIndices.Any(pi => pi < 0))
+            {
+                reason = $"出口块 {exitG} 的前驱边索引无效";
+                return false;
+            }
+
+            foreach (var stmt in exitG.Statements)
+            {
+                if (stmt is not Phi phi) break;
+                if (mappingsByExitPhi.ContainsKey((exitG, phi.Target))) continue;
+
+                // 未显式声明时，仅当所有折叠入边都携带同一个区域前已定义变量时才允许直接保留
+                if (collapsedPredIndices.Any(pi => (uint)pi >= (uint)phi.Sources.Length))
+                {
+                    reason = $"出口块 {exitG} 的 φ {phi.Target} 源数组长度与前驱数不匹配";
+                    return false;
+                }
+                var first = phi.Sources[collapsedPredIndices[0]];
+                var uniformPreRegion = first is not null && !regionDefs.Contains(first)
+                    && collapsedPredIndices.All(pi => Equals(phi.Sources[pi], first));
+                if (!uniformPreRegion)
+                {
+                    reason = $"出口块 {exitG} 的 φ {phi.Target} 依赖区域内部值或各折叠入边不一致，但缺少 ExitValues 声明";
+                    return false;
+                }
+            }
+        }
+
+        // 只读预检保留的异常出口块 φ 行（如有）
+        if (retainedExTarget is not null)
+        {
+            var exPredIndices = new List<int>();
+            foreach (var b in owned.Concat(shared))
+            {
+                if (ReferenceEquals(b.Handler, retainedExTarget) && b.Successors.Count > 0)
+                {
+                    var pi = TryPredecessorIndex(b, b.Successors.Count - 1);
+                    if (pi >= 0) exPredIndices.Add(pi);
+                }
+            }
+            if (exPredIndices.Count == 0)
+            {
+                reason = $"保留异常出口 {retainedExTarget} 缺少来自区域的异常前驱边";
+                return false;
+            }
+            foreach (var stmt in retainedExTarget.Statements)
+            {
+                if (stmt is not Phi phi) break;
+                if (exPredIndices.Any(pi => (uint)pi >= (uint)phi.Sources.Length))
+                {
+                    reason = $"异常出口 {retainedExTarget} 的 φ {phi.Target} 源数组长度异常";
+                    return false;
+                }
+                var first = phi.Sources[exPredIndices[0]];
+                if (first is null || regionDefs.Contains(first) || !exPredIndices.All(pi => Equals(phi.Sources[pi], first)))
+                {
+                    reason = $"异常出口 {retainedExTarget} 的 φ {phi.Target} 依赖区域内定义，暂不支持跨区域异常重接";
+                    return false;
+                }
+            }
+        }
+
+        plan = new RegionApplyPlan(
+            item,
+            region,
+            actualNormalExitEdges,
+            singleExitTarget,
+            branchTrueTarget,
+            branchFalseTarget,
+            retainedExTarget,
+            replacementArgExprs,
+            nativeExceptionSite,
+            regionDefs,
+            mappingsByEscape,
+            mappingsByExitPhi,
+            exitBlocks);
+        reason = null;
+        return true;
+    }
+
+    private static bool CommitRegionFact(
+        RegionApplyPlan plan,
+        AnalysisSnapshot snapshot,
+        out bool hadEscapingRewrite,
+        out string? reason)
+    {
+        hadEscapingRewrite = false;
+        var region = plan.Footprint;
+        var fact = region.Fact;
+        var graphG = snapshot.GraphG;
+        var entryBlockG = region.EntryBlockG;
+        var entryStmtIndexG = region.EntryStmtIndexG;
+        var interior = region.InteriorBlocksG;
+        var shared = region.SharedTerminalBlocksG;
+        var owned = region.OwnedBlocksG;
+
+        if ((uint)entryStmtIndexG >= (uint)entryBlockG.Statements.Count)
+        {
+            reason = "提交区域改写前入口语句索引失效";
+            return false;
+        }
+
+        // 构造替换操作结果变量与出口 φ 行
         var exitPhiRows = new Dictionary<Block, Dictionary<Variable, Variable>>(ReferenceEqualityComparer.Instance);
         var helperDefines = new List<Stmt>();
         var resultVars = new Variable[fact.Replacement is OperationRegion opR ? opR.ResultCount : 0];
@@ -1152,6 +1624,11 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             switch (source)
             {
                 case ReplacementResultSource rr:
+                    if ((uint)rr.ResultIndex >= (uint)resultVars.Length)
+                    {
+                        matErr = $"ReplacementResultSource({rr.ResultIndex}) 越界";
+                        return null;
+                    }
                     matErr = null;
                     return resultVars[rr.ResultIndex];
                 case PreRegionValueSource pre:
@@ -1172,66 +1649,71 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             }
         }
 
-        foreach (var exitG in exitBlocks)
+        foreach (var exitG in plan.ExitBlocks)
         {
             var row = new Dictionary<Variable, Variable>();
-            var collapsedPredIndices = actualNormalExitEdges
+            var collapsedPredIndices = plan.ActualNormalExitEdges
                 .Where(e => ReferenceEquals(e.To, exitG))
-                .Select(e => MachineFunction.PredecessorIndex(e.From, e.Slot))
+                .Select(e => TryPredecessorIndex(e.From, e.Slot))
                 .ToArray();
+            if (collapsedPredIndices.Length == 0 || collapsedPredIndices.Any(pi => pi < 0))
+            {
+                reason = $"提交区域改写前出口块 {exitG} 的前驱边失效";
+                return false;
+            }
 
             foreach (var stmt in exitG.Statements)
             {
                 if (stmt is not Phi phi) break;
-                if (mappingsByExitPhi.TryGetValue((exitG, phi.Target), out var mappedSource))
+                if (plan.MappingsByExitPhi.TryGetValue((exitG, phi.Target), out var mappedSource))
                 {
                     var v = MaterializeSourceVariable(mappedSource, phi.Target.Width, out reason);
                     if (v is null) return false;
                     row[phi.Target] = v;
                     continue;
                 }
-
-                // 未显式声明时，仅当所有折叠入边都携带同一个区域前已定义变量时才允许直接保留
-                var first = phi.Sources[collapsedPredIndices[0]];
-                var uniformPreRegion = first is not null && !regionDefs.Contains(first)
-                    && collapsedPredIndices.All(pi => Equals(phi.Sources[pi], first));
-                if (!uniformPreRegion)
+                if ((uint)collapsedPredIndices[0] >= (uint)phi.Sources.Length || phi.Sources[collapsedPredIndices[0]] is not { } first)
                 {
-                    reason = $"出口块 {exitG} 的 φ {phi.Target} 依赖区域内部值或各折叠入边不一致，但缺少 ExitValues 声明";
+                    reason = $"出口块 {exitG} 的 φ {phi.Target} 入边缺失";
                     return false;
                 }
-                row[phi.Target] = first!;
+                row[phi.Target] = first;
             }
             exitPhiRows[exitG] = row;
         }
 
-        // 核对保留的异常出口块的 φ 行（如有）
         Dictionary<Variable, Variable>? exPhiRow = null;
-        if (retainedExTarget is not null)
+        if (plan.RetainedExceptionTarget is { } retainedExTarget)
         {
             var exPredIndices = new List<int>();
             foreach (var b in owned.Concat(shared))
             {
-                if (ReferenceEquals(b.Handler, retainedExTarget))
-                    exPredIndices.Add(MachineFunction.PredecessorIndex(b, b.Successors.Count - 1));
+                if (ReferenceEquals(b.Handler, retainedExTarget) && b.Successors.Count > 0)
+                {
+                    var pi = TryPredecessorIndex(b, b.Successors.Count - 1);
+                    if (pi >= 0) exPredIndices.Add(pi);
+                }
+            }
+            if (exPredIndices.Count == 0)
+            {
+                reason = $"异常出口 {retainedExTarget} 缺少异常前驱边";
+                return false;
             }
             exPhiRow = [];
             foreach (var stmt in retainedExTarget.Statements)
             {
                 if (stmt is not Phi phi) break;
-                var first = exPredIndices.Count > 0 ? phi.Sources[exPredIndices[0]] : null;
-                if (first is null || regionDefs.Contains(first) || !exPredIndices.All(pi => Equals(phi.Sources[pi], first)))
+                if ((uint)exPredIndices[0] >= (uint)phi.Sources.Length || phi.Sources[exPredIndices[0]] is not { } first)
                 {
-                    reason = $"异常出口 {retainedExTarget} 的 φ {phi.Target} 依赖区域内定义，暂不支持跨区域异常重接";
+                    reason = $"异常出口 {retainedExTarget} 的 φ {phi.Target} 入边缺失";
                     return false;
                 }
                 exPhiRow[phi.Target] = first;
             }
         }
 
-        // 构造逃逸变量的直接替换表达式
         var escapingExprMap = new Dictionary<Variable, Expr>();
-        foreach (var (escVar, src) in mappingsByEscape)
+        foreach (var (escVar, src) in plan.MappingsByEscape)
         {
             var v = MaterializeSourceVariable(src, escVar.Width, out reason);
             if (v is null) return false;
@@ -1245,12 +1727,12 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             var opCall = new Call(entryAddr, CallKind.Direct, Expr.C(0, snapshot.Facts.ImageContract.PointerBits))
             {
                 Op = opReplace.Operation,
-                Arguments = replacementArgExprs.ToArray(),
+                Arguments = plan.ReplacementArgExprs.ToArray(),
                 Sources = [],
                 Results = resultStorages,
                 Defines = resultVars,
                 DoesNotReturn = fact.Exits is NoNormalExit,
-                NativeExceptionSite = nativeExceptionSite,
+                NativeExceptionSite = plan.NativeExceptionSite,
             };
             inserted.Add(opCall);
         }
@@ -1276,24 +1758,25 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 break;
 
             case SingleExit:
-                entryBlockG.Statements.Add(new Jump(entryAddr, singleExitTarget!.Start));
-                MachineFunction.AddEdge(entryBlockG, singleExitTarget, p => exitPhiRows[singleExitTarget][p.Target]);
+                entryBlockG.Statements.Add(new Jump(entryAddr, plan.SingleExitTarget!.Start));
+                MachineFunction.AddEdge(entryBlockG, plan.SingleExitTarget, p => exitPhiRows[plan.SingleExitTarget][p.Target]);
                 break;
 
             case BranchExit:
                 var condExpr = new Compare(Cond.Ne, new Use(resultVars[0], resultVars[0].Width), Expr.C(0, resultVars[0].Width));
-                entryBlockG.Statements.Add(new Branch(entryAddr, condExpr, branchTrueTarget!.Start, branchFalseTarget!.Start));
-                MachineFunction.AddEdge(entryBlockG, branchTrueTarget, p => exitPhiRows[branchTrueTarget][p.Target]);
-                MachineFunction.AddEdge(entryBlockG, branchFalseTarget, p => exitPhiRows[branchFalseTarget][p.Target]);
+                entryBlockG.Statements.Add(new Branch(entryAddr, condExpr, plan.BranchTrueTarget!.Start, plan.BranchFalseTarget!.Start));
+                MachineFunction.AddEdge(entryBlockG, plan.BranchTrueTarget, p => exitPhiRows[plan.BranchTrueTarget][p.Target]);
+                MachineFunction.AddEdge(entryBlockG, plan.BranchFalseTarget, p => exitPhiRows[plan.BranchFalseTarget][p.Target]);
                 break;
         }
 
-        if (retainedExTarget is not null)
-            MachineFunction.AddEdge(entryBlockG, retainedExTarget, p => exPhiRow![p.Target], exceptional: true);
+        if (plan.RetainedExceptionTarget is not null)
+            MachineFunction.AddEdge(entryBlockG, plan.RetainedExceptionTarget, p => exPhiRow![p.Target], exceptional: true);
 
         // 改写区域外对逃逸变量的直接使用
         if (escapingExprMap.Count > 0)
         {
+            hadEscapingRewrite = true;
             foreach (var blk in graphG.Blocks)
             {
                 if (interior.Contains(blk)) continue;
@@ -1336,7 +1819,6 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         var effects = new List<ObservedRegionEffect>();
         var writtenCells = new List<Cell>();
         var facts = snapshot.Facts;
-        var index = snapshot.Index;
 
         void ScanBlock(Block blockG, int startIndex)
         {
@@ -1395,15 +1877,20 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 else if (stmt is Call call)
                 {
                     if (!inRegion) continue;
+                    RuntimeHelper? helper = null;
                     HelperKind? helperKind = null;
                     var isManaged = call.Resolved is not null;
                     if (call is { Kind: CallKind.Direct or CallKind.Tail, Target: Const target })
                     {
-                        if (facts.Helpers.At(target.Value) is { Kind: not HelperKind.Unknown } helper)
-                            helperKind = helper.Kind;
+                        if (facts.Helpers.At(target.Value) is { Kind: not HelperKind.Unknown } h)
+                        {
+                            helper = h;
+                            helperKind = h.Kind;
+                        }
                         if (facts.Registrations.BodyMethodsAt(target.Value).Length > 0)
                             isManaged = true;
                     }
+                    var thrownExceptionType = ResolveObservedExceptionType(call, helper, snapshot);
                     effects.Add(new ObservedRegionEffect(
                         EffectKind.Call,
                         StableSiteKey.ForCall(call.Site, call.Address),
@@ -1411,6 +1898,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                         call.Address,
                         HelperKind: helperKind,
                         ExistingOpKind: call.Op?.Kind,
+                        ThrownExceptionType: thrownExceptionType,
                         IsManagedCall: isManaged));
                 }
                 else if (stmt is Fence fence)
@@ -1440,6 +1928,38 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         foreach (var s in region.SharedTerminalBlocksG) ScanBlock(s, 0);
         unescapedWrittenCells = writtenCells;
         return effects;
+    }
+
+    private static TypeRef? ResolveObservedExceptionType(Call call, RuntimeHelper? helper, AnalysisSnapshot snapshot)
+    {
+        if (call.Op is { } op)
+        {
+            return op.Kind switch
+            {
+                OpKind.NullCheck => snapshot.Types.ExceptionType("System.NullReferenceException"),
+                OpKind.BoundsCheck => snapshot.Types.ExceptionType("System.IndexOutOfRangeException"),
+                OpKind.ThrowNew or OpKind.NewException or OpKind.ThrowIf => op.Operand switch
+                {
+                    TypeRef tr => tr,
+                    string name when !string.IsNullOrEmpty(name) => snapshot.Types.ExceptionType(name),
+                    _ => null,
+                },
+                _ => null,
+            };
+        }
+
+        if (helper is not null)
+        {
+            return helper.Kind switch
+            {
+                HelperKind.NullCheck => snapshot.Types.ExceptionType("System.NullReferenceException"),
+                HelperKind.Throw or HelperKind.GetException when !string.IsNullOrEmpty(helper.Detail) =>
+                    snapshot.Types.ExceptionType(helper.Detail),
+                _ => null,
+            };
+        }
+
+        return null;
     }
 
     private static (WriteLocationClass Class, bool IsZeroGuard, RuntimeFieldKind? RuntimeField) ClassifyWriteLocation(
@@ -1502,10 +2022,19 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
     // 3. 拆分事实核对与改写（设计图纸 6.3）
     // =========================================================================
 
-    private bool ApplySplitFact(SplitFact fact, Block joinG, AnalysisSnapshot snapshot, out string? reason)
+    private static bool ValidateSplitFact(
+        CandidateItem item,
+        SplitFact fact,
+        AnalysisSnapshot snapshot,
+        out SplitApplyPlan? plan,
+        out string? reason)
     {
+        plan = null;
         var graphG = snapshot.GraphG;
         var index = snapshot.Index;
+
+        if (!index.IsValid(fact.JoinBlock)) { reason = "拆分目标块句柄无效"; return false; }
+        var joinG = index.GraphBlock(fact.JoinBlock);
 
         // 1. 核对前置不变量
         if (ReferenceEquals(joinG, graphG.EntryBlock)) { reason = "不能拆分函数入口块"; return false; }
@@ -1552,8 +2081,8 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                         reason = $"边 {eid} 不是合流块 {joinG} 的正常入边";
                         return false;
                     }
-                    var pi = MachineFunction.PredecessorIndex(er.FromG, er.SuccessorSlot);
-                    if (!covered.Add(pi)) { reason = $"入边 {eid} 在 EdgeGroups 中重复出现"; return false; }
+                    var pi = TryPredecessorIndex(er.FromG, er.SuccessorSlot);
+                    if (pi < 0 || !covered.Add(pi)) { reason = $"入边 {eid} 无效或在 EdgeGroups 中重复出现"; return false; }
                     predIndices.Add(pi);
                 }
                 groups.Add(predIndices);
@@ -1571,10 +2100,27 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             return false;
         }
 
-        // 3. 如有 SplitThrough，先将合流块切分为前缀与续接块（目前支持全块拆分，SplitThrough 若不在末尾则切块）
+        // 3. 如有 SplitThrough，当前仅支持整块拆分
         if (fact.SplitThrough is not null)
         {
             reason = "部分前缀 SplitThrough 拆分暂未启用，请使用整块拆分";
+            return false;
+        }
+
+        plan = new SplitApplyPlan(item, fact, joinG, groups);
+        reason = null;
+        return true;
+    }
+
+    private bool CommitSplitFact(SplitApplyPlan plan, AnalysisSnapshot snapshot, out string? reason)
+    {
+        var graphG = snapshot.GraphG;
+        var joinG = plan.JoinBlockG;
+        var groups = plan.Groups;
+
+        if (joinG.Predecessors.Count < 2)
+        {
+            reason = "提交拆分前合流块入度已改变";
             return false;
         }
 
@@ -1633,7 +2179,9 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 var j = group[0];
                 foreach (var phi in phis)
                 {
-                    var srcExpr = phi.Sources[j] is { } src ? src.Read(phi.Target.Width) : new Unknown("φ 来源缺失", phi.Target.Width);
+                    var srcExpr = (uint)j < (uint)phi.Sources.Length && phi.Sources[j] is { } src
+                        ? src.Read(phi.Target.Width)
+                        : new Unknown("φ 来源缺失", phi.Target.Width);
                     copyBlock.Statements.Add(new Define(phi.Address, phi.Target, srcExpr));
                 }
             }
@@ -1681,6 +2229,21 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
     // =========================================================================
     // 4. 辅助工具
     // =========================================================================
+
+    private static int TryPredecessorIndex(Block from, int successorSlot)
+    {
+        if ((uint)successorSlot >= (uint)from.Successors.Count) return -1;
+        var to = from.Successors[successorSlot];
+        var occurrence = 0;
+        for (var i = 0; i < successorSlot; i++)
+            if (ReferenceEquals(from.Successors[i], to)) occurrence++;
+        for (var p = 0; p < to.Predecessors.Count; p++)
+        {
+            if (ReferenceEquals(to.Predecessors[p], from) && occurrence-- == 0)
+                return p;
+        }
+        return -1;
+    }
 
     private static bool CanSplitCopyFrom(Block from, Block merge)
     {
@@ -1758,7 +2321,9 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         if (regionDefs.Count == 0) return escaping;
         var exitEdgePreds = exitEdges
             .GroupBy(e => e.To)
-            .ToDictionary(g => g.Key, g => g.Select(e => MachineFunction.PredecessorIndex(e.From, e.Slot)).ToHashSet());
+            .ToDictionary(
+                g => g.Key,
+                g => g.Select(e => TryPredecessorIndex(e.From, e.Slot)).Where(pi => pi >= 0).ToHashSet());
 
         foreach (var blk in graphG.Blocks)
         {
@@ -1826,12 +2391,13 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
     private static bool VariableAvailableBefore(Variable variable, Block targetBlockG, int targetStmtIndexG, MachineFunction graphG, Dominators domG)
     {
         if (variable.Version == 0) return true;
+        if ((uint)targetBlockG.Index >= (uint)graphG.Blocks.Count) return false;
         foreach (var blk in graphG.Blocks)
         {
             for (var i = 0; i < blk.Statements.Count; i++)
             {
                 if (!blk.Statements[i].Definitions().Contains(variable)) continue;
-                if (!domG.Dominates(blk.Index, targetBlockG.Index)) return false;
+                if ((uint)blk.Index >= (uint)graphG.Blocks.Count || !domG.Dominates(blk.Index, targetBlockG.Index)) return false;
                 return !ReferenceEquals(blk, targetBlockG) || i < targetStmtIndexG;
             }
         }
@@ -1872,6 +2438,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
 
     private static Variable? FindPhiTargetForValue(Block exitBlockG, ValueId outgoingValue, AnalysisSnapshot snapshot)
     {
+        if (!snapshot.Index.IsValid(outgoingValue)) return null;
         var targetSym = SymTable.Resolve(snapshot.Index.Value(outgoingValue));
         foreach (var st in exitBlockG.Statements)
         {
@@ -1899,7 +2466,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
 
         Sym? expectedSym = source switch
         {
-            PreRegionValueSource pre => SymTable.Resolve(snapshot.Index.Value(pre.Value)),
+            PreRegionValueSource pre when snapshot.Index.IsValid(pre.Value) => SymTable.Resolve(snapshot.Index.Value(pre.Value)),
             ConstantExitSource cst => snapshot.Values.Syms.Const(cst.Value.RawBits, cst.Value.BitWidth),
             _ => null,
         };
@@ -1907,7 +2474,8 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
 
         foreach (var edge in exitEdges.Where(e => ReferenceEquals(e.To, exitG)))
         {
-            var pi = MachineFunction.PredecessorIndex(edge.From, edge.Slot);
+            var pi = TryPredecessorIndex(edge.From, edge.Slot);
+            if ((uint)pi >= (uint)phi.Sources.Length) { reason = $"出口 φ {phiTarget} 前驱下标越界"; return false; }
             var incoming = phi.Sources[pi];
             if (incoming is null) { reason = $"出口 φ {phiTarget} 存在缺失入边"; return false; }
             var actual = SymTable.Resolve(snapshot.Values.Of(incoming));
@@ -1931,12 +2499,130 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             : new Ir.Convert(ConvKind.ZeroExtend, expr, width);
     }
 
-    /// <summary>生成跨轮次稳定的事实语义指纹（仅用于记住被拒绝的同一事实，不含本轮句柄编号）。</summary>
+    // =========================================================================
+    // 5. 跨轮稳定的事实语义指纹（不含任何本轮临时句柄编号）
+    // =========================================================================
+
     private static string BuildSemanticFingerprint(Fact fact, AnalysisIndex index) => fact switch
     {
-        CallFact cf => $"Call|{cf.Identity}|{cf.Signature}|dnr={cf.DoesNotReturn}",
-        RegionFact rf => $"Region|{rf.Replacement}|{rf.Exits}|int={string.Join(",", rf.InteriorBlocks.Where(index.IsValid).Select(b => index.GraphBlock(b).Start.ToString("x")).OrderBy(s => s))}",
-        SplitFact sf => $"Split|groups={sf.EdgeGroups.Count}|through={sf.SplitThrough?.Kind}",
+        CallFact cf => $"Call|{StableCallIdentity(cf.Identity, index)}|{StableCallSignature(cf.Signature)}|dnr={cf.DoesNotReturn}",
+        RegionFact rf => BuildRegionFingerprint(rf, index),
+        SplitFact sf => BuildSplitFingerprint(sf, index),
         _ => fact.GetType().Name,
     };
+
+    private static string BuildRegionFingerprint(RegionFact rf, AnalysisIndex index)
+    {
+        var repl = rf.Replacement switch
+        {
+            EliminateRegion => "Elim",
+            OperationRegion op =>
+                $"Op({op.Operation.Kind}:{op.Operation.Operand}|args={string.Join(",", op.Arguments.Select(a => StableValue(a, index)))}|res={op.ResultCount}|ex={StableCall(op.ExceptionSource, index)})",
+            _ => rf.Replacement.GetType().Name,
+        };
+        var exits = rf.Exits switch
+        {
+            NoNormalExit => "None",
+            SingleExit se => $"Single({StableBlock(se.Target, index)})",
+            BranchExit be => $"Branch({StableBlock(be.TrueTarget, index)},{StableBlock(be.FalseTarget, index)})",
+            _ => rf.Exits.GetType().Name,
+        };
+        var interior = string.Join(",", rf.InteriorBlocks.Select(b => StableBlock(b, index)).OrderBy(s => s, StringComparer.Ordinal));
+        var shared = string.Join(",", rf.SharedTerminalBlocks.Select(b => StableBlock(b, index)).OrderBy(s => s, StringComparer.Ordinal));
+        var covered = string.Join(",", rf.CoveredExitEdges.Select(e => StableEdge(e, index)).OrderBy(s => s, StringComparer.Ordinal));
+        var effects = string.Join(",", rf.DeclaredEffects
+            .Select(d => $"{d.Kind}@{StableSite(d.Site, index)}:{d.Disposition}")
+            .OrderBy(s => s, StringComparer.Ordinal));
+        var exitVals = string.Join(",", rf.ExitValues
+            .Select(m => $"{StableValue(m.OutgoingValue, index)}@{StableOptionalBlock(m.ExitBlock, index)}={StableExitSource(m.Source, index)}")
+            .OrderBy(s => s, StringComparer.Ordinal));
+        return $"Region|{repl}|{exits}|ex={StableOptionalBlock(rf.RetainedExceptionExit, index)}|int={interior}|sh={shared}|cov={covered}|eff={effects}|vals={exitVals}";
+    }
+
+    private static string BuildSplitFingerprint(SplitFact sf, AnalysisIndex index)
+    {
+        var groups = string.Join(";", sf.EdgeGroups
+            .Select(g => string.Join(",", g.Select(e => StableEdge(e, index)).OrderBy(s => s, StringComparer.Ordinal)))
+            .OrderBy(s => s, StringComparer.Ordinal));
+        var through = sf.SplitThrough is { } st ? StableSite(st, index) : "none";
+        return $"Split|join={StableBlock(sf.JoinBlock, index)}|groups=[{groups}]|through={through}";
+    }
+
+    private static string StableCallIdentity(CallIdentity identity, AnalysisIndex index) => identity switch
+    {
+        ManagedCallIdentity m =>
+            $"Managed({m.Dispatch}|{m.Method}|c={m.Constraint}|slot={m.VtableSlot}|itf={m.InterfaceType}|recv={StableOptionalValue(m.DelegateReceiver, index)})",
+        RuntimeOpCallIdentity r =>
+            $"RuntimeOp({r.Operation.Kind}:{r.Operation.Operand}|explicit={string.Join(",", (r.ExplicitArguments ?? []).Select(a => StableValue(a, index)))})",
+        ExternalCallIdentity e =>
+            $"External({e.Kind}:{e.SymbolName}|op={e.Operation?.Kind}:{e.Operation?.Operand})",
+        _ => identity.GetType().Name,
+    };
+
+    private static string StableCallSignature(CallSignatureSpec signature) => signature switch
+    {
+        ManagedSignatureSpec m => $"ManagedSig({m.Form}|{m.Method}|c={m.Constraint})",
+        CPrototypeSignatureSpec c =>
+            $"CSig({string.Join(",", c.Parameters)}->{c.Return?.ToString() ?? "void"}|act={string.Join(",", c.ActiveParameterIndices ?? [])})",
+        _ => signature.GetType().Name,
+    };
+
+    private static string StableExitSource(ExitValueSource source, AnalysisIndex index) => source switch
+    {
+        ReplacementResultSource rr => $"Res({rr.ResultIndex})",
+        PreRegionValueSource pre => $"Pre({StableValue(pre.Value, index)})",
+        ConstantExitSource cst => $"Const({cst.Value.Kind}:0x{cst.Value.RawBits:x}:{cst.Value.BitWidth})",
+        _ => source.GetType().Name,
+    };
+
+    private static string StableBlock(BlockId id, AnalysisIndex index) =>
+        index.IsValid(id) ? $"B@{index.GraphBlock(id).Start:x}" : "B@invalid";
+
+    private static string StableOptionalBlock(BlockId? id, AnalysisIndex index) =>
+        id is { } b ? StableBlock(b, index) : "none";
+
+    private static string StableEdge(EdgeId id, AnalysisIndex index)
+    {
+        if (!index.IsValid(id)) return "E@invalid";
+        var er = index.Edge(id);
+        return $"{er.FromG.Start:x}->{er.ToG.Start:x}#{er.SuccessorSlot}{(er.IsExceptional ? "!" : "")}";
+    }
+
+    private static string StableCall(CallSiteId? id, AnalysisIndex index)
+    {
+        if (id is not { } cid) return "none";
+        return index.IsValid(cid) ? $"call@0x{index.Call(cid).GraphCall.Address:x}" : "call@invalid";
+    }
+
+    private static string StableSite(SiteRef site, AnalysisIndex index) =>
+        index.TryStableKey(site, out var key, out _) ? key.ToString() : $"invalid:{site.Kind}";
+
+    private static string StableOptionalValue(ValueId? id, AnalysisIndex index) =>
+        id is { } v ? StableValue(v, index) : "none";
+
+    private static string StableValue(ValueId id, AnalysisIndex index)
+    {
+        if (!index.IsValid(id)) return "val@invalid";
+        return StableSym(SymTable.Resolve(index.Value(id)), depth: 0);
+    }
+
+    private static string StableSym(Sym sym, int depth)
+    {
+        if (depth > 4) return "...";
+        return sym switch
+        {
+            ConstSym c => $"c:0x{c.Value:x}:{c.Width}",
+            ArgSym a => $"arg:{a.Index}:{a.Width}",
+            EntitySym e => $"ent:{e.Symbol.Kind}:{e.Symbol.Value}",
+            LocalSym l => $"loc:{l.Space}:{l.Offset}",
+            ResultSym r => $"res@0x{r.Site.Address:x}#{r.Index}",
+            OutSym o => $"out@0x{o.Site.Address:x}#{o.Argument}",
+            ReadSym rd => $"rd@0x{rd.Site.Address:x}({StableSym(SymTable.Resolve(rd.Address), depth + 1)}):{rd.Width}",
+            PhiSym ph => $"phi@{ph.Block.Start:x}:{ph.Width}",
+            SliceSym sl => $"sl({StableSym(SymTable.Resolve(sl.Base), depth + 1)},{sl.Low},{sl.Width})",
+            ConcatSym cc => $"cat({string.Join(",", cc.Parts.Select(p => StableSym(SymTable.Resolve(p), depth + 1)))})",
+            OpSym op => $"op({op.Op}:{string.Join(",", op.Args.Select(a => StableSym(SymTable.Resolve(a), depth + 1)))})",
+            _ => $"unk:{sym.Width}",
+        };
+    }
 }

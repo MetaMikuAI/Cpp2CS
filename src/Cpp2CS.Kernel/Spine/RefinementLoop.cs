@@ -10,6 +10,21 @@ namespace Cpp2CS.Kernel.Spine;
 
 using Storage = Cpp2CS.Ir.Storage;
 
+/// <summary>
+/// 供内建 DirectCallRecognizer 在构造时注入的当前轮直接调用解析槽。
+/// 每轮分析完成后由 <see cref="RefinementLoop"/> 绑定到最新快照，避免识别器将 <see cref="IVocabulary"/> 向下转型。
+/// </summary>
+internal sealed class DirectCallOracleSlot
+{
+    public AnalysisSnapshot? Current { get; set; }
+
+    public CallBinding? Resolve(CallSiteId call)
+    {
+        if (Current is not { } snapshot || !snapshot.Index.IsValid(call)) return null;
+        return snapshot.Types.Binding(snapshot.Index.Call(call).CopyCall);
+    }
+}
+
 /// <summary>单次方法求精循环的最终产出。</summary>
 internal sealed record RefinementResult(
     AnalysisSnapshot? FinalSnapshot,
@@ -22,14 +37,16 @@ internal sealed record RefinementResult(
 /// <summary>
 /// 求精循环（设计图纸 6.2）：
 /// 在主图 G 上循环执行（至多 12 轮）：副本分析 A → 识别器产出事实 Δ → 应用器独立核对并改写 G → 校验 SSA。
-/// 结束条件：某轮采纳事实数为 0 时收敛结束；被拒绝的事实按跨轮稳定站点记住，后续轮次不再算作新事实；
-/// 超过 12 轮仍持续产出新事实时报洞并列出第 12 轮仍在产生的事实。
+/// 结束条件：某轮无事实被采纳且无新延后推进（有延后且本轮有拒绝/冲突推进时继续下一轮）；
+/// 被拒绝的事实按跨轮稳定站点与语义指纹记住，后续轮次与超轮数探测均不再算作新事实；
+/// 超过 12 轮仍持续产出未拒绝的新事实时报洞并列出第 12 轮后仍在产生的事实。
 /// </summary>
 internal sealed class RefinementLoop
 {
     public const int MaxRounds = 12;
 
     private readonly IReadOnlyList<IRecognizer> recognizers;
+    private readonly DirectCallOracleSlot directCallOracle;
     private readonly IReadOnlySet<string> platformTags;
     private readonly FactApplier applier;
     private readonly ProgramFacts facts;
@@ -40,6 +57,7 @@ internal sealed class RefinementLoop
 
     public RefinementLoop(
         IReadOnlyList<IRecognizer> recognizers,
+        DirectCallOracleSlot directCallOracle,
         IReadOnlySet<string> platformTags,
         ProgramFacts facts,
         ManagedTypes types,
@@ -48,6 +66,7 @@ internal sealed class RefinementLoop
         Storage stackPointer)
     {
         this.recognizers = recognizers;
+        this.directCallOracle = directCallOracle;
         this.platformTags = platformTags;
         this.facts = facts;
         this.types = types;
@@ -70,60 +89,72 @@ internal sealed class RefinementLoop
         AnalysisSnapshot? lastSnapshot = null;
         var roundsRun = 0;
 
-        for (var round = 1; round <= MaxRounds; round++)
+        try
         {
-            roundsRun = round;
+            for (var round = 1; round <= MaxRounds; round++)
+            {
+                roundsRun = round;
+                if (!AnalysisRunner.Run(graphG, method, signature, shapes, types, facts, abi, calls, stackPointer)
+                    .TryGet(out var snapshot, out var analysisFailure))
+                {
+                    holes.Add(new HoleRecord(HoleCategory.ProofFailure, analysisFailure.Address, analysisFailure.Reason, analysisFailure.Rule));
+                    return new RefinementResult(null, roundsRun, ExceededMaxRounds: false, decisions, holes, analysisFailure);
+                }
+
+                lastSnapshot = snapshot;
+                directCallOracle.Current = snapshot;
+                var vocabulary = new VocabularyView(snapshot);
+                var emitted = CollectFacts(activeRecognizers, vocabulary);
+
+                var rejectedBefore = rejectedKeys.Count;
+                var outcome = applier.ApplyRound(round, snapshot, vocabulary, emitted, rejectedKeys, decisions, holes);
+                if (outcome.SsaError is not null)
+                {
+                    var failure = RecoveryDiagnostics.Fail(graphG.Entry, $"求精第 {round} 轮后 SSA 不成立：{outcome.SsaError}", rule: "RefinementLoop.Ssa");
+                    return new RefinementResult(null, roundsRun, ExceededMaxRounds: false, decisions, holes, failure);
+                }
+
+                // 若本轮采纳了新事实，或者存在被延后的外层事实且本轮有内层事实因拒绝/冲突加入 rejectedKeys，则继续下一轮。
+                var hasDeferredProgress = outcome.DeferredCount > 0 && rejectedKeys.Count > rejectedBefore;
+                if (outcome.AppliedCount == 0 && !hasDeferredProgress)
+                {
+                    // 本轮无任何事实被采纳且无延后推进，循环收敛；lastSnapshot 正是在当前稳态 G 上算出的最终分析 A。
+                    return new RefinementResult(lastSnapshot, roundsRun, ExceededMaxRounds: false, decisions, holes, Failure: null);
+                }
+            }
+
+            // 第 12 轮仍有推进：在改写后的 G 上重做最终分析并探测是否仍在持续产出未曾拒绝的新事实
             if (!AnalysisRunner.Run(graphG, method, signature, shapes, types, facts, abi, calls, stackPointer)
-                .TryGet(out var snapshot, out var analysisFailure))
+                .TryGet(out var finalSnapshot, out var finalFailure))
             {
-                holes.Add(new HoleRecord(HoleCategory.ProofFailure, analysisFailure.Address, analysisFailure.Reason, analysisFailure.Rule));
-                return new RefinementResult(null, roundsRun, ExceededMaxRounds: false, decisions, holes, analysisFailure);
+                holes.Add(new HoleRecord(HoleCategory.ProofFailure, finalFailure.Address, finalFailure.Reason, finalFailure.Rule));
+                return new RefinementResult(null, roundsRun, ExceededMaxRounds: false, decisions, holes, finalFailure);
             }
 
-            lastSnapshot = snapshot;
-            var vocabulary = new VocabularyView(snapshot);
-            var emitted = CollectFacts(activeRecognizers, vocabulary);
-
-            var outcome = applier.ApplyRound(round, snapshot, vocabulary, emitted, rejectedKeys, decisions, holes);
-            if (outcome.SsaError is not null)
+            directCallOracle.Current = finalSnapshot;
+            var finalVocab = new VocabularyView(finalSnapshot);
+            var remaining = applier.FilterUnrejected(CollectFacts(activeRecognizers, finalVocab), finalSnapshot, rejectedKeys);
+            if (remaining.Count > 0)
             {
-                var failure = RecoveryDiagnostics.Fail(graphG.Entry, $"求精第 {round} 轮后 SSA 不成立：{outcome.SsaError}", rule: "RefinementLoop.Ssa");
-                return new RefinementResult(null, roundsRun, ExceededMaxRounds: false, decisions, holes, failure);
+                var remainingDesc = string.Join("；", remaining.Take(8).Select(e =>
+                    $"{e.Fact.Credential.CatalogId}@{e.Fact.Target}"));
+                var reason = $"求精循环超过 {MaxRounds} 轮仍未收敛，第 {MaxRounds} 轮后仍产出 {remaining.Count} 条新事实：{remainingDesc}";
+                holes.Add(new HoleRecord(HoleCategory.ProofFailure, graphG.Entry, reason, Rule: "RefinementLoop.MaxRounds"));
+                return new RefinementResult(
+                    finalSnapshot,
+                    roundsRun,
+                    ExceededMaxRounds: true,
+                    decisions,
+                    holes,
+                    RecoveryDiagnostics.Fail(graphG.Entry, reason, rule: "RefinementLoop.MaxRounds"));
             }
 
-            if (outcome.AppliedCount == 0)
-            {
-                // 本轮无任何事实被采纳，循环收敛；lastSnapshot 正是在当前稳态 G 上算出的最终分析 A。
-                return new RefinementResult(lastSnapshot, roundsRun, ExceededMaxRounds: false, decisions, holes, Failure: null);
-            }
+            return new RefinementResult(finalSnapshot, roundsRun, ExceededMaxRounds: false, decisions, holes, Failure: null);
         }
-
-        // 第 12 轮仍有事实被采纳：在改写后的 G 上重做最终分析并探测是否仍在持续产出新事实
-        if (!AnalysisRunner.Run(graphG, method, signature, shapes, types, facts, abi, calls, stackPointer)
-            .TryGet(out var finalSnapshot, out var finalFailure))
+        finally
         {
-            holes.Add(new HoleRecord(HoleCategory.ProofFailure, finalFailure.Address, finalFailure.Reason, finalFailure.Rule));
-            return new RefinementResult(null, roundsRun, ExceededMaxRounds: false, decisions, holes, finalFailure);
+            directCallOracle.Current = null;
         }
-
-        var finalVocab = new VocabularyView(finalSnapshot);
-        var remaining = CollectFacts(activeRecognizers, finalVocab);
-        if (remaining.Count > 0)
-        {
-            var remainingDesc = string.Join("；", remaining.Take(8).Select(e =>
-                $"{e.Fact.Credential.CatalogId}@{e.Fact.Target}"));
-            var reason = $"求精循环超过 {MaxRounds} 轮仍未收敛，第 {MaxRounds} 轮后仍产出 {remaining.Count} 条事实：{remainingDesc}";
-            holes.Add(new HoleRecord(HoleCategory.ProofFailure, graphG.Entry, reason, Rule: "RefinementLoop.MaxRounds"));
-            return new RefinementResult(
-                finalSnapshot,
-                roundsRun,
-                ExceededMaxRounds: true,
-                decisions,
-                holes,
-                RecoveryDiagnostics.Fail(graphG.Entry, reason, rule: "RefinementLoop.MaxRounds"));
-        }
-
-        return new RefinementResult(finalSnapshot, roundsRun, ExceededMaxRounds: false, decisions, holes, Failure: null);
     }
 
     private static List<EmittedFact> CollectFacts(IRecognizer[] activeRecognizers, VocabularyView vocabulary)

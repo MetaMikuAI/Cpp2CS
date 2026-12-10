@@ -1,3 +1,4 @@
+using Cpp2CS.Kernel.Models.Calls;
 using Cpp2CS.Kernel.Vocabulary;
 
 namespace Cpp2CS.Kernel.Spine;
@@ -8,9 +9,9 @@ namespace Cpp2CS.Kernel.Spine;
 /// </summary>
 internal static class BuiltinRecognizers
 {
-    public static IReadOnlyList<IRecognizer> CreateDefault() =>
+    public static IReadOnlyList<IRecognizer> CreateDefault(Func<CallSiteId, CallBinding?>? resolveDirectBinding = null) =>
     [
-        new DirectCallRecognizer(),
+        new DirectCallRecognizer(resolveDirectBinding),
         new ImportCallRecognizer(),
     ];
 }
@@ -18,9 +19,9 @@ internal static class BuiltinRecognizers
 /// <summary>
 /// 内建识别器：直接托管调用绑定（设计图纸 6.6）。
 /// 优先经词汇查询隐藏 MethodInfo 实体与单一非泛型候选；涉及泛型共享或代码折叠多候选时，
-/// 经内核类型模型核对接收者与实参类型，仅在能够唯一证明托管实例时产出调用事实。
+/// 经构造时显式传入的内核类型模型委托核对接收者与实参类型，不把词汇向下转型成内核实现。
 /// </summary>
-internal sealed class DirectCallRecognizer : IRecognizer
+internal sealed class DirectCallRecognizer(Func<CallSiteId, CallBinding?>? resolveDirectBinding = null) : IRecognizer
 {
     public string Id => "builtin.direct-call";
     public string Family => "Builtin";
@@ -53,8 +54,8 @@ internal sealed class DirectCallRecognizer : IRecognizer
                 chosen = single;
                 evidence = "single-non-generic-candidate";
             }
-            // 3. 泛型候选或代码折叠多候选由内核类型模型（接收者/实参类型 + AmbiguousParameters 核对）唯一确定
-            else if (vocabulary is VocabularyView view && view.DirectCallBinding(callId) is { Method: { } bound } binding)
+            // 3. 泛型候选或代码折叠多候选由构造时传入的内核类型模型唯一确定
+            else if (resolveDirectBinding?.Invoke(callId) is { Method: { } bound } binding)
             {
                 chosen = bound;
                 evidence = string.IsNullOrEmpty(binding.Reason) ? "type-model-binding" : binding.Reason;
@@ -117,7 +118,7 @@ internal sealed class ImportCallRecognizer : IRecognizer
         }
     }
 
-    private static CPrototypeSignatureSpec? StandardImportSpec(string symbol)
+    internal static CPrototypeSignatureSpec? StandardImportSpec(string symbol)
     {
         switch (symbol)
         {

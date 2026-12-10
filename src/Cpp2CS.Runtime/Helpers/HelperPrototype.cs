@@ -37,4 +37,16 @@ public static class HelperPrototypes
         HelperKind.Import when detail == "__cxa_end_catch" => new(OpKind.EndCatch, 0, false, "libc++abi"),
         _ => null,
     };
+
+    /// <summary>内核独立确认的不返回 helper / 导入函数集合，用于应用器核对调用事实的 DoesNotReturn 声明。</summary>
+    public static bool IsNoReturn(HelperKind kind, string? detail = null) => kind switch
+    {
+        HelperKind.Throw or HelperKind.Raise or HelperKind.Rethrow or HelperKind.Terminate or HelperKind.UnwindResume => true,
+        HelperKind.Import when detail is "_Unwind_Resume" or "__cxa_throw" or "__stack_chk_fail" or "abort" => true,
+        _ => false,
+    };
+
+    /// <summary>内核独立确认的不返回运行时操作集合。</summary>
+    public static bool IsNoReturnOp(OpKind kind) => kind is
+        OpKind.Throw or OpKind.ThrowNew or OpKind.Rethrow or OpKind.Terminate or OpKind.ResumeUnwind or OpKind.ThrowManaged;
 }

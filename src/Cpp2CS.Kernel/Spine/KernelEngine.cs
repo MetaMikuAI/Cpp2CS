@@ -58,11 +58,13 @@ public sealed class KernelEngine
         calleeInputs = new CalleeInputOracle(facts, abi, inputLifter);
         shapes = new CallShapes(facts, abi, calleeInputs.UnusedInput, m => (entries ??= new MethodEntries(facts, types)).Of(m));
 
-        var allRecognizers = new List<IRecognizer>(BuiltinRecognizers.CreateDefault());
+        var directCallOracle = new DirectCallOracleSlot();
+        var allRecognizers = new List<IRecognizer>(BuiltinRecognizers.CreateDefault(directCallOracle.Resolve));
         if (catalogRecognizers is not null) allRecognizers.AddRange(catalogRecognizers);
 
         loop = new RefinementLoop(
             allRecognizers,
+            directCallOracle,
             platformTags ?? new HashSet<string>(StringComparer.Ordinal),
             facts,
             types,
