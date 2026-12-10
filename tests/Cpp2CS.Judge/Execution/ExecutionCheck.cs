@@ -15,8 +15,26 @@ internal static partial class ExecutionCheck
 {
     private const int Cases = 32;
 
+    internal sealed record ExecutionSummary(
+        int Tested,
+        int Written,
+        int Verified,
+        int Partial,
+        int Mismatch,
+        int NotCheckable,
+        int NotWritten,
+        int CheckerFailed,
+        string? FirstFailure,
+        int ExitCode);
+
     public static int Run(string binary, string metadata, string list, string[] options,
-        Func<FactsBundle, ManagedTypes, IMethodRecovery>? createRecovery = null)
+        Func<FactsBundle, ManagedTypes, IMethodRecovery>? createRecovery = null) =>
+        RunSummary(binary, metadata, list, options, createRecovery, prebuiltBundle: null, quiet: false).ExitCode;
+
+    internal static ExecutionSummary RunSummary(string binary, string metadata, string list, string[] options,
+        Func<FactsBundle, ManagedTypes, IMethodRecovery>? createRecovery = null,
+        FactsBundle? prebuiltBundle = null,
+        bool quiet = false)
     {
         var caseCount = options.SkipWhile(o => o != "--cases").Skip(1).FirstOrDefault() is { } requested ? int.Parse(requested) : Cases;
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(caseCount);
@@ -27,7 +45,7 @@ internal static partial class ExecutionCheck
         // 每个方法的墙钟上限（秒）；超时的用例记为不可检查，不计入一致。
         TimeSpan? timeLimit = options.SkipWhile(o => o != "--time-limit").Skip(1).FirstOrDefault() is { } seconds
             ? TimeSpan.FromSeconds(double.Parse(seconds, System.Globalization.CultureInfo.InvariantCulture)) : null;
-        var bundle = FactsBuilder.Build(binary, metadata, options: runOptions);
+        var bundle = prebuiltBundle ?? FactsBuilder.Build(binary, metadata, options: runOptions);
         var facts = bundle.Facts;
         var types = new ManagedTypes(facts.Model, facts.Layouts);
         RecoveryTarget[] targets;
@@ -39,8 +57,8 @@ internal static partial class ExecutionCheck
         }
         catch (InvalidDataException e)
         {
-            Console.Error.WriteLine(e.Message);
-            return 2;
+            if (!quiet) Console.Error.WriteLine(e.Message);
+            return new ExecutionSummary(0, 0, 0, 0, 0, 0, 0, 0, e.Message, 2);
         }
         var recovery = createRecovery?.Invoke(bundle, types) ?? new KernelRecoveryAdapter(bundle, types);
         var results = targets.Select(t => t.Recover(recovery)).ToArray();
@@ -72,6 +90,7 @@ internal static partial class ExecutionCheck
         var verdicts = new Dictionary<ExecutionVerdict, int>();
         var output = options.SkipWhile(o => o != "--output").Skip(1).FirstOrDefault();
         using var table = output is null ? null : new StreamWriter(output) { AutoFlush = true };
+        string? firstFailure = null;
         for (var i = 0; i < results.Length; i++)
         {
             var result = results[i];
@@ -83,11 +102,29 @@ internal static partial class ExecutionCheck
                     : Guarded(targets[i].Instance, skeleton, cecil, interpreter, machine, index, verbose, caseCount, result.Entry, timeLimit);
             verdicts[outcome.Verdict] = verdicts.GetValueOrDefault(outcome.Verdict) + 1;
             table?.WriteLine($"0x{result.Entry:x}\t{result.Method}\t{outcome.Verdict.Label()}\t{outcome.Matches}/{caseCount}\t{outcome.Coverage:F2}\t{outcome.Detail.TrimStart('；')}");
-            if (outcome.Verdict != ExecutionVerdict.Verified) Console.WriteLine($"  {outcome.Verdict.Label()} {name}{outcome.Detail}");
+            if (outcome.Verdict != ExecutionVerdict.Verified)
+            {
+                firstFailure ??= $"{outcome.Verdict.Label()} {name}{outcome.Detail}";
+                if (!quiet) Console.WriteLine($"  {outcome.Verdict.Label()} {name}{outcome.Detail}");
+            }
         }
-        Console.WriteLine($"执行对照：写出 {results.Count(r => r.Body is not null && !problems.ContainsKey(r.Body))}/{results.Length}，"
-            + string.Join("，", verdicts.OrderBy(p => p.Key).Select(p => $"{p.Key.Label()} {p.Value}")));
-        return ExecutionVerdicts.ExitCode(verdicts.Keys);
+        var writtenCount = results.Count(r => r.Body is not null && !problems.ContainsKey(r.Body));
+        if (!quiet)
+        {
+            Console.WriteLine($"执行对照：写出 {writtenCount}/{results.Length}，"
+                + string.Join("，", verdicts.OrderBy(p => p.Key).Select(p => $"{p.Key.Label()} {p.Value}")));
+        }
+        return new ExecutionSummary(
+            results.Length,
+            writtenCount,
+            verdicts.GetValueOrDefault(ExecutionVerdict.Verified),
+            verdicts.GetValueOrDefault(ExecutionVerdict.Partial),
+            verdicts.GetValueOrDefault(ExecutionVerdict.Mismatch),
+            verdicts.GetValueOrDefault(ExecutionVerdict.NotCheckable),
+            verdicts.GetValueOrDefault(ExecutionVerdict.NotWritten),
+            verdicts.GetValueOrDefault(ExecutionVerdict.CheckerFailed),
+            firstFailure,
+            ExecutionVerdicts.ExitCode(verdicts.Keys));
     }
 
 

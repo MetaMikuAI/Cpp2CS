@@ -119,6 +119,9 @@ public interface IVocabulary
     /// <summary>控制流边是否为异常展开边。</summary>
     bool IsExceptionalEdge(EdgeId edge);
 
+    /// <summary>判断基本块是否为拆分复制产生的合成块（false 表示原图中的原始基本块）。</summary>
+    bool IsDuplicatedBlock(BlockId block);
+
     /// <summary>判断值 value 是否在站点 site 之前已定义并支配该站点（可安全用作替换操作数或出口不变量）。</summary>
     bool AvailableBefore(ValueId value, SiteRef site);
 

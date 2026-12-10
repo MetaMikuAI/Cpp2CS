@@ -398,6 +398,18 @@ public sealed partial class SymTable
             case BinOp.Mul when right is ConstSym { Value: 1 }:
                 return left;
         }
+        // 32/64 位移位（IR 与 IL 均按位宽取模）只依赖移位量的低 5/6 位：剥去多余的高位零掩码，保持跨前端等价归一。
+        if (shift < 0 && op is BinOp.Shl or BinOp.LShr or BinOp.AShr && width is 32 or 64)
+        {
+            var shiftBits = width == 32 ? 5 : 6;
+            if (right is ConcatSym { Parts: [SliceSym { Low: 0, Width: var sw, Base: var whole }, ..] } concat
+                && sw >= shiftBits
+                && whole.Width is 32 or 64
+                && concat.Parts.Skip(1).All(IsZero))
+            {
+                right = whole.Width == width ? whole : ZeroExtend(whole, width);
+            }
+        }
         return Op(Operator.Of(op), width, left, right);
     }
 

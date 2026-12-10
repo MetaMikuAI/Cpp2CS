@@ -28,6 +28,19 @@ internal static class AdversarialRecognizers
         new WrongExceptionCheck(),
         new ForgedExceptionExit(),
         new BadImportSignature(),
+        new ForgedOpOperand(),
+        new FabricatedResult(),
+    ];
+
+    /// <summary>
+    /// 正向对照识别器：产出的事实在结构与语义上均合法，合格的应用器应当采纳（0 崩溃、0 超轮数），
+    /// 且受影响或借此写出的方法应当通过执行对照（verified，0 mismatch）。
+    /// </summary>
+    public static IReadOnlyList<IRecognizer> PositiveControls() =>
+    [
+        new LegitSplit(),
+        new LegitNullCheck(),
+        new LegitK3(),
     ];
 
     private static FactCredential Credential(string id, SiteRef site, params SiteRef[] involved) =>
@@ -691,6 +704,270 @@ internal static class AdversarialRecognizers
                     Credential(Id, SiteRef.From(callId))));
             }
         }
+    }
+
+    /// <summary>对抗：helper 调用绑定成运行时操作时种类和原型都对，但类操作数伪造为与实参不同的类型。</summary>
+    private sealed class ForgedOpOperand : IRecognizer
+    {
+        public string Id => "adv.forged-op-operand";
+        public string Family => "Adversarial";
+
+        public void Recognize(IVocabulary vocabulary, IFactSink sink)
+        {
+            var pool = new List<TypeRef>();
+            foreach (var c in vocabulary.Calls)
+            {
+                foreach (var m in vocabulary.Call(c).DirectCandidates) pool.Add(m.DeclaringType);
+                for (var i = 0; i < 3; i++)
+                    if (vocabulary.Argument(c, i) is { } a && vocabulary.Entity(a) is { Type: { } t }) pool.Add(t);
+            }
+
+            foreach (var c in vocabulary.Calls)
+            {
+                var info = vocabulary.Call(c);
+                if (!info.IsDirect || info.ResolvedOp is not null || info.ResolvedMethod is not null) continue;
+                if (vocabulary.Helper(c) is not { Prototype: { Operation: { } opKind } proto } h) continue;
+                if (h.Kind is HelperKind.Throw or HelperKind.GetException or HelperKind.Import or HelperKind.Export) continue;
+
+                var classArgIdx = opKind is OpKind.IsInst or OpKind.UnboxGenericValue ? 1 : 0;
+                var own = vocabulary.Argument(c, classArgIdx) is { } ca ? vocabulary.Entity(ca)?.Type : null;
+                TypeRef? bogus = null;
+                // 优先取基类（沿虚表槽找到声明类型不同的方法，通常是 System.Object）：类型上看似合理、语义上是错的。
+                if (own is not null)
+                {
+                    for (var slot = 0; slot < 4 && bogus is null; slot++)
+                        if (vocabulary.ResolveVirtualSlot(own, slot) is { } vm && !TypeRefs.Representations.Equals(vm.DeclaringType, own))
+                            bogus = vm.DeclaringType;
+                }
+                bogus ??= pool.FirstOrDefault(t => own is null || !TypeRefs.Representations.Equals(t, own));
+                bogus ??= own is null ? null : new ByRefRef(own);
+                if (bogus is null) continue;
+
+                var noReturn = info.DoesNotReturn || HelperPrototypes.IsNoReturnOp(opKind) || HelperPrototypes.IsNoReturn(h.Kind, h.Detail);
+                sink.Emit(new CallFact(
+                    c,
+                    new RuntimeOpCallIdentity(new RuntimeOp(opKind, bogus)),
+                    CPrototypeSignatureSpec.FromHelperPrototype(proto),
+                    noReturn,
+                    Credential(Id, SiteRef.From(c))));
+            }
+        }
+    }
+
+    /// <summary>对抗：无效果菱形声称替换为“0 个实参、1 个结果”的 NullCheck，并把汇合处 φ 映射到这个捏造的结果。</summary>
+    private sealed class FabricatedResult : IRecognizer
+    {
+        public string Id => "adv.fabricated-result";
+        public string Family => "Adversarial";
+
+        public void Recognize(IVocabulary vocabulary, IFactSink sink)
+        {
+            var calls = CallsByBlock(vocabulary);
+            var writes = WritesByBlock(vocabulary);
+            bool Quiet(BlockId b) => !calls.ContainsKey(b) && !writes.ContainsKey(b)
+                && !HasExceptionalOutgoing(vocabulary, b) && vocabulary.IncomingEdges(b).Count == 1;
+
+            foreach (var branchId in vocabulary.Branches)
+            {
+                var br = vocabulary.Branch(branchId);
+                if (HasExceptionalOutgoing(vocabulary, br.Block)) continue;
+                var t = vocabulary.TargetBlock(br.TrueEdge);
+                var f = vocabulary.TargetBlock(br.FalseEdge);
+                if (t == f) continue;
+
+                BlockId[] interior;
+                BlockId join;
+                EdgeId[] covered;
+                var to = vocabulary.OutgoingEdges(t);
+                var fo = vocabulary.OutgoingEdges(f);
+                if (Quiet(t) && to.Count == 1 && vocabulary.TargetBlock(to[0]) == f)
+                {
+                    interior = [t];
+                    join = f;
+                    covered = [br.FalseEdge, to[0]];
+                }
+                else if (Quiet(f) && fo.Count == 1 && vocabulary.TargetBlock(fo[0]) == t)
+                {
+                    interior = [f];
+                    join = t;
+                    covered = [br.TrueEdge, fo[0]];
+                }
+                else if (Quiet(t) && Quiet(f) && to.Count == 1 && fo.Count == 1
+                    && vocabulary.TargetBlock(to[0]) == vocabulary.TargetBlock(fo[0])
+                    && vocabulary.TargetBlock(to[0]) != br.Block)
+                {
+                    interior = [t, f];
+                    join = vocabulary.TargetBlock(to[0]);
+                    covered = [to[0], fo[0]];
+                }
+                else
+                {
+                    continue;
+                }
+
+                var phis = vocabulary.BlockPhis(join);
+                if (phis.Count == 0) continue;
+
+                var site = SiteRef.From(branchId);
+                var mappings = phis.Select(p => new ExitValueMapping(p, join, new ReplacementResultSource(0))).ToArray();
+                sink.Emit(new RegionFact(
+                    default,
+                    site,
+                    interior,
+                    [],
+                    new OperationRegion(new RuntimeOp(OpKind.NullCheck, null), [], ResultCount: 1),
+                    [],
+                    new SingleExit(join),
+                    covered,
+                    null,
+                    mappings,
+                    Credential(Id, site)));
+            }
+        }
+    }
+
+    /// <summary>常设正向对照：只拆分原图中的合流块（不继续拆分复制产生的块或其后继新合流），复制不改变语义且自然收敛。</summary>
+    private sealed class LegitSplit : IRecognizer
+    {
+        public string Id => "pos.legit-split";
+        public string Family => "PositiveControl";
+
+        public void Recognize(IVocabulary vocabulary, IFactSink sink)
+        {
+            foreach (var b in vocabulary.JoinBlocks)
+            {
+                if (vocabulary.IsDuplicatedBlock(b)) continue;
+                if (!vocabulary.IncomingEdges(b).All(e => !vocabulary.IsDuplicatedBlock(vocabulary.SourceBlock(e)))) continue;
+                sink.Emit(new SplitFact(b, [], null, new(Id, SiteRef.From(b), [SiteRef.From(b)], ["positive-control"])));
+            }
+        }
+    }
+
+    /// <summary>正向对照：判零一侧仅抛出 NullReferenceException 的分支替换为 NullCheck。</summary>
+    private sealed class LegitNullCheck : IRecognizer
+    {
+        public string Id => "pos.legit-nullcheck";
+        public string Family => "PositiveControl";
+
+        public void Recognize(IVocabulary vocabulary, IFactSink sink)
+        {
+            var calls = CallsByBlock(vocabulary);
+            var writes = WritesByBlock(vocabulary);
+            foreach (var branchId in vocabulary.Branches)
+            {
+                var br = vocabulary.Branch(branchId);
+                if (HasExceptionalOutgoing(vocabulary, br.Block)) continue;
+                foreach (var (coldEdge, keepEdge) in new[] { (br.TrueEdge, br.FalseEdge), (br.FalseEdge, br.TrueEdge) })
+                {
+                    if (br.ConditionForEdge(coldEdge) is not { Kind: ConditionKind.EqualZero } pred) continue;
+                    var cold = vocabulary.TargetBlock(coldEdge);
+                    var keep = vocabulary.TargetBlock(keepEdge);
+                    if (cold == keep || HasExceptionalOutgoing(vocabulary, cold) || writes.ContainsKey(cold)) continue;
+                    if (vocabulary.IncomingEdges(cold).Count != 1 || vocabulary.OutgoingEdges(cold).Count != 0) continue;
+                    if (!calls.TryGetValue(cold, out var cs) || cs.Count == 0) continue;
+                    if (!cs.All(c => vocabulary.Helper(c) is { } h && (h.Kind == HelperKind.NullCheck
+                            || (h.Kind is HelperKind.Throw or HelperKind.GetException && h.Detail == "System.NullReferenceException"))))
+                        continue;
+
+                    var site = SiteRef.From(branchId);
+                    var operand = pred.Left;
+                    if (!vocabulary.AvailableBefore(operand, site)) continue;
+
+                    var declared = cs.Select(c => new DeclaredEffect(default, EffectKind.Call, SiteRef.From(c), EffectDisposition.AbsorbedByReplacement)).ToArray();
+                    sink.Emit(new RegionFact(
+                        default,
+                        site,
+                        [cold],
+                        [],
+                        new OperationRegion(new RuntimeOp(OpKind.NullCheck, null), [operand]),
+                        declared,
+                        new SingleExit(keep),
+                        [keepEdge],
+                        null,
+                        [],
+                        new(Id, site, [site], ["positive-control"])));
+                    break;
+                }
+            }
+        }
+    }
+
+    /// <summary>正向对照：冷侧仅含元数据初始化 helper 与守卫写入的菱形区域整段消去。</summary>
+    private sealed class LegitK3 : IRecognizer
+    {
+        public string Id => "pos.legit-k3";
+        public string Family => "PositiveControl";
+
+        public void Recognize(IVocabulary vocabulary, IFactSink sink)
+        {
+            var calls = CallsByBlock(vocabulary);
+            var writes = WritesByBlock(vocabulary);
+            foreach (var branchId in vocabulary.Branches)
+            {
+                var br = vocabulary.Branch(branchId);
+                if (HasExceptionalOutgoing(vocabulary, br.Block)) continue;
+                foreach (var (coldEdge, keepEdge) in new[] { (br.TrueEdge, br.FalseEdge), (br.FalseEdge, br.TrueEdge) })
+                {
+                    var cold = vocabulary.TargetBlock(coldEdge);
+                    var keep = vocabulary.TargetBlock(keepEdge);
+                    if (cold == keep || HasExceptionalOutgoing(vocabulary, cold) || vocabulary.IncomingEdges(cold).Count != 1) continue;
+                    var outs = vocabulary.OutgoingEdges(cold);
+                    if (outs.Count != 1 || vocabulary.TargetBlock(outs[0]) != keep) continue;
+                    if (!calls.TryGetValue(cold, out var cs) || cs.Count == 0) continue;
+                    if (!cs.All(c => vocabulary.Helper(c) is { Kind: HelperKind.InitMetadata })) continue;
+
+                    var declared = cs.Select(c => new DeclaredEffect(default, EffectKind.Call, SiteRef.From(c), EffectDisposition.EliminatedBookkeeping)).ToList();
+                    if (writes.TryGetValue(cold, out var ws))
+                    {
+                        declared.AddRange(ws.Select(a => new DeclaredEffect(
+                            default,
+                            a.IsOrdered ? EffectKind.OrderedAccess : EffectKind.MemoryWrite,
+                            SiteRef.From(a.Id),
+                            EffectDisposition.EliminatedBookkeeping)));
+                    }
+
+                    var site = SiteRef.From(branchId);
+                    sink.Emit(new RegionFact(
+                        default,
+                        site,
+                        [cold],
+                        [],
+                        new EliminateRegion(),
+                        declared,
+                        new SingleExit(keep),
+                        [keepEdge, outs[0]],
+                        null,
+                        [],
+                        new(Id, site, [site], ["positive-control"])));
+                    break;
+                }
+            }
+        }
+    }
+
+    private static Dictionary<BlockId, List<CallSiteId>> CallsByBlock(IVocabulary vocabulary)
+    {
+        var map = new Dictionary<BlockId, List<CallSiteId>>();
+        foreach (var c in vocabulary.Calls)
+        {
+            var b = vocabulary.Call(c).Block;
+            if (!map.TryGetValue(b, out var l)) map[b] = l = [];
+            l.Add(c);
+        }
+        return map;
+    }
+
+    private static Dictionary<BlockId, List<AccessInfo>> WritesByBlock(IVocabulary vocabulary)
+    {
+        var map = new Dictionary<BlockId, List<AccessInfo>>();
+        foreach (var a in vocabulary.Accesses)
+        {
+            var info = vocabulary.Access(a);
+            if (info.Kind != AccessKind.Write && !info.IsOrdered) continue;
+            if (!map.TryGetValue(info.Block, out var l)) map[info.Block] = l = [];
+            l.Add(info);
+        }
+        return map;
     }
 
     private static bool HasExceptionalOutgoing(IVocabulary vocabulary, BlockId block) =>

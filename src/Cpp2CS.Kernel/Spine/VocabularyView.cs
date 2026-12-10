@@ -325,6 +325,8 @@ internal sealed class VocabularyView : IVocabulary
     public BlockId SourceBlock(EdgeId edge) => index.Edge(edge).FromId;
     public BlockId TargetBlock(EdgeId edge) => index.Edge(edge).ToId;
     public bool IsExceptionalEdge(EdgeId edge) => index.Edge(edge).IsExceptional;
+    public bool IsDuplicatedBlock(BlockId block) =>
+        index.IsValid(block) && index.GraphBlock(block).Start >= FactApplier.SyntheticBlockBase;
 
     public bool AvailableBefore(ValueId value, SiteRef site)
     {

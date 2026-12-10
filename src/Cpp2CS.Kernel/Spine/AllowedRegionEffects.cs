@@ -29,7 +29,8 @@ internal sealed record ObservedRegionEffect(
     WriteLocationClass WriteClass = WriteLocationClass.Unknown,
     bool IsZeroInitializedGuardByte = false,
     RuntimeFieldKind? RuntimeField = null,
-    OrderedAccessKind OrderedKind = OrderedAccessKind.None);
+    OrderedAccessKind OrderedKind = OrderedAccessKind.None,
+    TypeRef? CorroboratedClass = null);
 
 /// <summary>
 /// 内核持有的不可变“允许带走的效果”白名单表（设计图纸 6.3）。

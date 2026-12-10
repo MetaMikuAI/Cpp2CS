@@ -374,9 +374,19 @@ internal sealed partial class X64LiftEmitter
         var isZeroCount = SaveTemp(IsZero(count));
         var isOneCount = new Compare(Cond.Eq, count, C(1, w));
         var beyond = new Compare(Cond.Uge, count, C((ulong)w, w));
-        var fill = m == Mnemonic.Sar ? Resize(SignBit(oldVal), w, signed: true) : C(0, w);
         var rawShift = new Binary(binOp, oldVal, count, w);
-        var shifted = SaveTemp(new Select(isZeroCount, oldVal, new Select(beyond, fill, rawShift, w), w));
+        // 32 位和 64 位操作数的计数掩码后不会越界，计数为 0 时结果等于移 0 位，值直接写成移位；8 位和 16 位保留三路选择。
+        Expr shiftedExpr;
+        if (w is 32 or 64)
+        {
+            shiftedExpr = rawShift;
+        }
+        else
+        {
+            var fill = m == Mnemonic.Sar ? Resize(SignBit(oldVal), w, signed: true) : C(0, w);
+            shiftedExpr = new Select(isZeroCount, oldVal, new Select(beyond, fill, rawShift, w), w);
+        }
+        var shifted = SaveTemp(shiftedExpr);
         writeBack(shifted);
 
         var lastBitPos = m is Mnemonic.Shl or Mnemonic.Sal
