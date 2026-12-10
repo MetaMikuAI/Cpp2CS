@@ -97,11 +97,12 @@ internal sealed partial class BodyBuilder
         if (oracle.ValueTypeFlagsRead(read) is { } classified)
             return Hole(read.Site.Address, $"运行时类 {classified} 的 byval_arg 标志读取未核实", types.UInt32, "recovery.ReadLocation");
         if (CaughtFieldRead(read, address) is { } caught) return caught;
+        var readSite = SiteOf(read.Site);
         if (oracle.ReadChoices(read) is { } choices)
         {
-            var result = LocationValue(choices[^1].Place, address);
+            var result = LocationValue(choices[^1].Place, address, site: readSite);
             for (var i = choices.Count - 2; i >= 0; i--)
-                result = new ChoiceValue(View(choices[i].When!, types.Boolean, address), LocationValue(choices[i].Place, address),
+                result = new ChoiceValue(View(choices[i].When!, types.Boolean, address), LocationValue(choices[i].Place, address, site: readSite),
                     result, result.Type, read.Width);
             return result;
         }
@@ -116,7 +117,13 @@ internal sealed partial class BodyBuilder
             return Hole(read.Site.Address, reason, raw, "recovery.ReadLocation",
                 missing: RawReadType(read) is null ? read : null, metadataCache: guard?.Source);
         }
-        return LocationValue(location, address);
+        return LocationValue(location, address, site: readSite);
+    }
+
+    private (Block Block, int Index) SiteOf(Stmt statement)
+    {
+        var block = values.BlockOf(statement);
+        return (block, block.Statements.IndexOf(statement));
     }
 
     /// <summary>取得实际存储的地址。指针转交保留其原有类型，取字段地址不能通过访问器或重叠字段的拼值代替。</summary>
@@ -138,7 +145,7 @@ internal sealed partial class BodyBuilder
     /// <summary>
     /// 位置的托管值。内嵌字段的读写从存储地址到达叶子，按值访问存储本身时才取出整个值。
     /// </summary>
-    private ManagedValue LocationValue(Location location, ulong address, bool store = false)
+    private ManagedValue LocationValue(Location location, ulong address, bool store = false, (Block Block, int Index)? site = null)
     {
         var path = location.Path;
         ManagedValue InStorage(ManagedValue storage) => path.Count == 0 ? storage
@@ -170,6 +177,11 @@ internal sealed partial class BodyBuilder
                 }
             case LocationKind.Element:
                 {
+                    var at = site ?? currentSite;
+                    if (at is null || location.Base is null
+                        || !effects.HasProvenNonNull(at.Value.Block, at.Value.Index, location.Base)
+                        || !effects.HasProvenBounds(at.Value.Block, at.Value.Index, location.Base, location.Index, location.ConstantIndex, dimension: null))
+                        return Hole(address, "未检查的访问", location.Type, RecoveryCategories.UncheckedAccess);
                     var array = View(location.Base!, location.Through ?? oracle.TypeOf(location.Base!), address);
                     var index = location.Index is { } i ? ElementIndex(i, address) : new ConstantValue((ulong)location.ConstantIndex, types.Int32, 32);
                     var element = array.Type is ArrayRef a ? a.Element : location.Type;
@@ -177,16 +189,34 @@ internal sealed partial class BodyBuilder
                 }
             case LocationKind.MultiElement:
                 {
+                    var at = site ?? currentSite;
+                    if (at is null || location.Base is null || location.Indices is null
+                        || !effects.HasProvenNonNull(at.Value.Block, at.Value.Index, location.Base)
+                        || !Enumerable.Range(0, location.Indices.Count).All(d =>
+                            effects.HasProvenBounds(at.Value.Block, at.Value.Index, location.Base, location.Indices[d], 0, dimension: d)))
+                        return Hole(address, "未检查的访问", location.Type, RecoveryCategories.UncheckedAccess);
                     var array = View(location.Base!, location.Through ?? oracle.TypeOf(location.Base!), address);
                     var indices = location.Indices!.Select(i => View(i, types.Int32, address)).ToArray();
                     var element = array.Type is ArrayRef a ? a.Element : location.Type;
                     return InStorage(new MultiArrayElementValue(array, indices, element, Width(element)));
                 }
             case LocationKind.Dimension or LocationKind.LowerBound:
-                return new ArrayBoundValue(View(location.Base!, location.Through ?? oracle.TypeOf(location.Base!), address), (int)location.ConstantIndex,
-                    location.Kind == LocationKind.LowerBound, types.Int32);
+                {
+                    var at = site ?? currentSite;
+                    if (at is null || location.Base is null
+                        || !effects.HasProvenNonNull(at.Value.Block, at.Value.Index, location.Base))
+                        return Hole(address, "未检查的访问", types.Int32, RecoveryCategories.UncheckedAccess);
+                    return new ArrayBoundValue(View(location.Base!, location.Through ?? oracle.TypeOf(location.Base!), address), (int)location.ConstantIndex,
+                        location.Kind == LocationKind.LowerBound, types.Int32);
+                }
             case LocationKind.Length:
-                return new ArrayLengthValue(View(location.Base!, location.Through ?? oracle.TypeOf(location.Base!), address), types.Int32, 32);
+                {
+                    var at = site ?? currentSite;
+                    if (at is null || location.Base is null
+                        || !effects.HasProvenNonNull(at.Value.Block, at.Value.Index, location.Base))
+                        return Hole(address, "未检查的访问", types.Int32, RecoveryCategories.UncheckedAccess);
+                    return new ArrayLengthValue(View(location.Base!, location.Through ?? oracle.TypeOf(location.Base!), address), types.Int32, 32);
+                }
             case LocationKind.StringLength:
                 return fields.StringLength(View(location.Base!, types.String, address), store)
                     ?? Hole(address, "内存 字符串长度位置缺少可直接访问的实例字段", types.Int32, store ? "recovery.WriteLocation" : "recovery.ReadLocation");

@@ -1,6 +1,7 @@
 using Cpp2CS.Ir;
 using Cpp2CS.Machine.Algebra;
 using Cpp2CS.Machine.Flow;
+using Cpp2CS.Machine.Ssa;
 using Cpp2CS.Kernel.Lowering;
 using Cpp2CS.Kernel.Models.Runtime;
 using Cpp2CS.Kernel.Models.Typing;
@@ -25,6 +26,7 @@ internal sealed partial class EffectAnalysis(MethodAnalysis analysis, TypeOracle
     private readonly MachineEffects semantics = new(analysis.Values, oracle);
     private readonly NonNullFacts nonNullFacts = new(analysis.Values, oracle);
     private Dictionary<Block, int>? positions;
+    private Dominators? dominators;
 
     /// <summary>
     /// 边在逆后序上向前：任何环都含一条不向前的边。值的定义支配它的使用，从使用走到定义要经过环，
@@ -215,6 +217,144 @@ internal sealed partial class EffectAnalysis(MethodAnalysis analysis, TypeOracle
 
     /// <summary>判空的对象在此处已知非空：检查不会失败。</summary>
     public bool KnownNonNull(Block block, int index, Sym target) => nonNullFacts.At(block, index).Contains(SymTable.Resolve(target));
+
+    /// <summary>
+    /// K8 严格非空证明：不凭先前未检查的内存解引用推导非空，只接受支配此处的显式判空、
+    /// 新分配对象（NewObject / NewArray / 必然装箱为对象的 Box）或支配分支的非空边。
+    /// </summary>
+    public bool HasProvenNonNull(Block block, int index, Sym target)
+    {
+        var resolved = SymTable.Resolve(target);
+        if (HasProvenNonNullInBlock(block, Math.Min(index, block.Statements.Count), resolved))
+            return true;
+
+        var tree = dominators ??= Dominators.Compute(values.Function);
+        var child = block;
+        while (!child.IsLandingPad)
+        {
+            var idom = tree.Idom[child.Index];
+            if (idom < 0 || idom == child.Index)
+                break;
+            var parent = values.Function.Blocks[idom];
+
+            // 支配分支的非空边（如 if (arr == null) return 0; return arr.Length;）
+            if (parent.Statements.LastOrDefault() is Branch branch
+                && values.Operands(branch) is [var condition]
+                && SymTable.Resolve(condition) is OpSym { Op: { Kind: OperatorKind.Compare, Cond: Cond.Eq or Cond.Ne } test, Args: [var left, var right] })
+            {
+                Sym? tested = right is ConstSym { Value: 0 } ? left
+                    : left is ConstSym { Value: 0 } ? right
+                    : null;
+                if (tested is not null && ReferenceEquals(SymTable.Resolve(tested), resolved)
+                    && BranchEdge.Get(parent, branch, test.Cond == Cond.Ne) is { } edge
+                    && edge.DominatesEntry(child, tree))
+                    return true;
+            }
+
+            var bodyDominates = parent.Handler is null
+                || parent.NormalSuccessors.Any(to => BranchEdge.NormalEntryDominates(parent, to, child, tree));
+            if (bodyDominates && HasProvenNonNullInBlock(parent, parent.Statements.Count, resolved))
+                return true;
+
+            child = parent;
+        }
+        return false;
+    }
+
+    private bool HasProvenNonNullInBlock(Block block, int end, Sym resolvedTarget)
+    {
+        for (var i = 0; i < end; i++)
+        {
+            var statement = block.Statements[i];
+            if (statement is Call { Op.Kind: OpKind.NullCheck } check
+                && values.Operands(check) is [_, var tested, ..]
+                && ReferenceEquals(SymTable.Resolve(tested), resolvedTarget))
+                return true;
+            if (statement is Call allocated && (allocated.Op?.Kind is OpKind.NewObject or OpKind.NewArray
+                || allocated.Op?.Kind == OpKind.Box && ManagedTypes.AlwaysBoxesToObject(oracle.ClassOperand(allocated)))
+                && ReferenceEquals(values.Syms.Result(allocated, 0, 64), resolvedTarget))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// K8 严格越界检查证明：要求支配此处的显式越界检查（BoundsCheck / ThrowIf(IndexOutOfRangeException)）
+    /// 或支配路径上的无符号上界分支，已对同一数组、同一维的同一下标（或更大的非负常量上界）做过检查。
+    /// </summary>
+    public bool HasProvenBounds(Block block, int index, Sym array, Sym? indexSym, long constIndex, int? dimension)
+    {
+        var resolvedArray = SymTable.Resolve(array);
+        var wanted = indexSym is not null
+            ? TypeOracle.ArrayIndex(indexSym)
+            : values.Syms.Const(unchecked((ulong)constIndex), 32);
+
+        if (HasProvenBoundsInBlock(block, Math.Min(index, block.Statements.Count), resolvedArray, wanted, dimension))
+            return true;
+
+        // 支配分支路径条件（例如 if ((uint)i >= (uint)arr.Length) Grow(); arr[i] = v;）
+        foreach (var guard in oracle.PathConditions(block))
+        {
+            if (RuntimeOps.BoundsCondition(guard.Condition, outside: !guard.Taken) is { Index.Width: 32, Length.Width: 32 } test
+                && MatchesBoundsProof(test.Index, test.Length, resolvedArray, wanted, dimension))
+                return true;
+        }
+
+        var tree = dominators ??= Dominators.Compute(values.Function);
+        var child = block;
+        while (!child.IsLandingPad)
+        {
+            var idom = tree.Idom[child.Index];
+            if (idom < 0 || idom == child.Index)
+                break;
+            var parent = values.Function.Blocks[idom];
+
+            var bodyDominates = parent.Handler is null
+                || parent.NormalSuccessors.Any(to => BranchEdge.NormalEntryDominates(parent, to, child, tree));
+            if (bodyDominates && HasProvenBoundsInBlock(parent, parent.Statements.Count, resolvedArray, wanted, dimension))
+                return true;
+
+            child = parent;
+        }
+        return false;
+    }
+
+    private bool HasProvenBoundsInBlock(Block block, int end, Sym resolvedArray, Sym wanted, int? dimension)
+    {
+        for (var i = 0; i < end; i++)
+        {
+            if (block.Statements[i] is not Call call)
+                continue;
+            var operands = values.Operands(call);
+            switch (call.Op)
+            {
+                case { Kind: OpKind.BoundsCheck } when operands is [_, var pos, var len, ..]:
+                    if (MatchesBoundsProof(pos, len, resolvedArray, wanted, dimension))
+                        return true;
+                    break;
+                case { Kind: OpKind.ThrowIf, Operand: "System.IndexOutOfRangeException" }
+                    when operands is [_, var cond, ..] && RuntimeOps.BoundsCondition(cond) is var (pos, len):
+                    if (MatchesBoundsProof(pos, len, resolvedArray, wanted, dimension))
+                        return true;
+                    break;
+            }
+        }
+        return false;
+    }
+
+    private bool MatchesBoundsProof(Sym checkPos, Sym checkLen, Sym resolvedArray, Sym wanted, int? dimension)
+    {
+        if (Extent(checkLen) is not { } bound
+            || !ReferenceEquals(bound.Array, resolvedArray)
+            || bound.Dimension != dimension)
+            return false;
+        var pos = TypeOracle.ArrayIndex(checkPos);
+        if (ReferenceEquals(pos, wanted))
+            return true;
+        if (wanted is ConstSym k && pos is ConstSym m && k.Value <= m.Value && m.Value <= uint.MaxValue)
+            return true;
+        return false;
+    }
 
     /// <summary>
     /// 越界检查被吸收：直线路径上随后第一个有副作用或可能抛出的语句是对同一数组、同一下标的元素读写（ldelem/stelem 自行检查下标，III.4.7）。

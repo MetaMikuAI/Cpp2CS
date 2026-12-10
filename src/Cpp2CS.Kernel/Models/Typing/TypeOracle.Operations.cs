@@ -86,8 +86,19 @@ public sealed partial class TypeOracle
     /// <summary>值的每条路径都能按类型解释。φ 的下界略过没有类型的来源（寄存器里的残值），这里逐路径核对。</summary>
     private bool Interpretable(Sym content, TypeRef type, bool receiver)
     {
-        bool Compatible(Sym source) => source is UndefSym ? !receiver
-            : source is not UnknownSym && TypeOf(source) is { } actual && types.IsAssignable(actual, type);
+        bool Compatible(Sym source)
+        {
+            source = SymTable.Resolve(source);
+            if (source is UndefSym) return !receiver;
+            if (source is UnknownSym) return false;
+            if (!receiver && source is ConstSym c)
+                return types.Kind(type) is TypeKind.Int or TypeKind.Bool or TypeKind.Float or TypeKind.Double or TypeKind.Pointer
+                    || c.Value == 0 && ManagedTypes.IsReferenceType(type);
+            if (!receiver && source is ConcatSym { Parts: [var low, ..] } concat
+                && concat.Parts.Skip(1).All(static p => p is ConstSym { Value: 0 } or UndefSym))
+                return Compatible(low);
+            return TypeOf(source) is { } actual && types.IsAssignable(actual, type);
+        }
         content = SymTable.Resolve(content);
         return content is PhiSym phi && (receiver || phi.Projection is null)
             ? phi.AllSources(Compatible, requireEverySource: receiver) : Compatible(content);

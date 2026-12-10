@@ -7,6 +7,7 @@ public static class RecoveryCategories
     public const string InlineConstructor = "recovery.InlineConstructor";
     public const string InlineMethodAccess = "recovery.InlineMethodAccess";
     public const string InlineFieldAccess = "recovery.InlineFieldAccess";
+    public const string UncheckedAccess = "recovery.UncheckedAccess";
 
     public static string Of(RecoveryHole hole) => hole.MetadataCache.HasValue ? "metadata-cache" : hole.Code switch
     {
@@ -29,7 +30,7 @@ public static class RecoveryCategories
         "recovery.BuildExceptionBody" or "recovery.ExceptionCopies" or "recovery.ExceptionEdge" or "recovery.RouteExceptionSources" => "exception",
         "recovery.BoxFrame" or "recovery.FrameSlots" or "recovery.ProveFrameInitialization" => "frame",
         "recovery.LowerSharedValues" or "recovery.SharedAddress" or "recovery.SharedValue" => "generic",
-        "recovery.ArrayElementCheck" or "recovery.ArrayStructLocation" or "recovery.FrameLocation" or "recovery.Index" or "recovery.Location" or "recovery.StructAddress" => "memory",
+        "recovery.ArrayElementCheck" or "recovery.ArrayStructLocation" or "recovery.FrameLocation" or "recovery.Index" or "recovery.Location" or "recovery.StructAddress" or UncheckedAccess => "memory",
         "recovery.Prepare" or "x64.abi" or "x64.call-abi" => "signature",
         "recovery.Compose" or "recovery.DefineFragment" or "recovery.IndirectInvocation" or "recovery.InsertedFragment" or "recovery.Pack" or "recovery.ProveReturnBuffer" or "recovery.RegisterStructArgument" or "recovery.Run" or "recovery.Slice" or "recovery.StructReturn" => "struct",
         "recovery.Binary" or "recovery.CheckFloatingConstructorOrder" or "recovery.Coerce" or "recovery.Comparison" or "recovery.Conversion" or "recovery.FloatingNegation" or "recovery.InferTypes" or "recovery.LocalOf" or "recovery.Recover" or "recovery.Truth" or "recovery.Variable" or "recovery.variable-type" => "type",

@@ -39,6 +39,7 @@ internal sealed partial class BodyBuilder
     private EffectAnalysis effects = null!;
     private IReadOnlyList<Block> order = [];
     private Block? currentBlock;
+    private (Block Block, int Index)? currentSite;
     private int nextLocal;
 
     private readonly InlineEvidence fields;
@@ -88,10 +89,12 @@ internal sealed partial class BodyBuilder
             for (var i = 0; i < block.Statements.Count && exit is null; i++)
             {
                 scalarUse = (block, i);
+                currentSite = (block, i);
                 exit = Lower(block, i, output);
                 if (expressionBudgetStop is not null) return ExpressionBudgetFailure();
                 if (block.Statements[i] is Define defined) NoteScalar(defined, block, i, output);
             }
+            currentSite = null;
             currentOutput = null;
             if (exit is null && output.LastOrDefault() is not (ManagedThrow or ManagedRethrow or ManagedReturn or ManagedEndFault or ManagedHole { Terminal: true }))
                 exit = block.NormalSuccessorCount == 1 ? new Jump(block.End)
@@ -123,6 +126,7 @@ internal sealed partial class BodyBuilder
             var side = MachineFunction.SuccessorIndex(to, predecessor);
             var exceptional = side == from.NormalSuccessorCount;
             currentOutput = exceptional ? null : outputs.GetValueOrDefault(from);
+            currentSite = (from, from.Statements.Count);
             sharedEdge = from.NormalSuccessorCount > 1;
             if (!copies.TryGetValue((from, side), out var list)) copies[(from, side)] = list = [];
             return list;
@@ -157,6 +161,7 @@ internal sealed partial class BodyBuilder
         }
         if (expressionBudgetStop is not null) return ExpressionBudgetFailure();
         currentOutput = null;
+        currentSite = null;
         sharedEdge = false;
         ManagedEdge Edge(Block from, int side) => new(from.Successors[side].Start, copies.GetValueOrDefault((from, side)) ?? []);
         var blocks = new List<ManagedBlock>();

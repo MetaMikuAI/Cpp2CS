@@ -53,7 +53,10 @@ public static class HoleClassifier
             return HoleCategory.MissingLocation;
         }
 
-        // 5. 证明失败（冲突、超过求精轮数上限、SSA/效果/类型/构造/内联证明未通过）
+        // 5. 证明失败（冲突、超过求精轮数上限、SSA/效果/类型/构造/内联证明未通过、K8 未检查访问）
+        if (code == RecoveryCategories.UncheckedAccess)
+            return HoleCategory.ProofFailure;
+
         return HoleCategory.ProofFailure;
     }
 
