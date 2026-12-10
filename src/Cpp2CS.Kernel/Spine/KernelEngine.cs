@@ -60,6 +60,7 @@ public sealed class KernelEngine
 
         var directCallOracle = new DirectCallOracleSlot();
         var allRecognizers = new List<IRecognizer>(BuiltinRecognizers.CreateDefault(directCallOracle.Resolve));
+        allRecognizers.AddRange(Cpp2CS.Catalog.TemplateCatalog.All());
         if (catalogRecognizers is not null) allRecognizers.AddRange(catalogRecognizers);
 
         loop = new RefinementLoop(

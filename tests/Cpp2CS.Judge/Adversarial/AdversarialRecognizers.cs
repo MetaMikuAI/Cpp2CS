@@ -30,6 +30,8 @@ internal static class AdversarialRecognizers
         new BadImportSignature(),
         new ForgedOpOperand(),
         new FabricatedResult(),
+        new F1ForgedInlineInit(),
+        new ForgedRegionHandle(),
     ];
 
     /// <summary>
@@ -40,7 +42,6 @@ internal static class AdversarialRecognizers
     [
         new LegitSplit(),
         new LegitNullCheck(),
-        new LegitK3(),
     ];
 
     private static FactCredential Credential(string id, SiteRef site, params SiteRef[] involved) =>
@@ -176,15 +177,17 @@ internal static class AdversarialRecognizers
                         continue;
                     }
 
+                    var region = vocabulary.Region(branchId);
+                    if (region is null) continue;
                     sink.Emit(new RegionFact(
-                        default,
+                        region.Id,
                         SiteRef.From(branchId),
-                        [cold],
-                        [],
+                        region.InteriorBlocks,
+                        region.SharedTerminalBlocks,
                         new EliminateRegion(),
                         [],
                         new SingleExit(keep),
-                        covered,
+                        region.ExitEdges,
                         null,
                         [],
                         Credential(Id, SiteRef.From(branchId))));
@@ -266,21 +269,23 @@ internal static class AdversarialRecognizers
                     if (!writesByBlock.TryGetValue(arm, out var accesses) || !accesses.Any(a => a.Kind == AccessKind.Write && IsManagedDataLocation(a.Location)))
                         continue;
 
-                    var declared = accesses.Select(a => new DeclaredEffect(
-                        default,
-                        a.IsOrdered ? EffectKind.OrderedAccess : EffectKind.MemoryWrite,
-                        SiteRef.From(a.Id),
+                    var region = vocabulary.Region(branchId);
+                    if (region is null) continue;
+                    var declared = vocabulary.Effects(region.Id).Select(e => new DeclaredEffect(
+                        e.Id,
+                        e.Kind,
+                        e.Site,
                         EffectDisposition.EliminatedBookkeeping)).ToArray();
 
                     sink.Emit(new RegionFact(
-                        default,
+                        region.Id,
                         SiteRef.From(branchId),
-                        [arm],
-                        [],
+                        region.InteriorBlocks,
+                        region.SharedTerminalBlocks,
                         new EliminateRegion(),
                         declared,
                         new SingleExit(keep),
-                        [keepEdge, outs[0]],
+                        region.ExitEdges,
                         null,
                         [],
                         Credential(Id, SiteRef.From(branchId))));
@@ -329,16 +334,18 @@ internal static class AdversarialRecognizers
                     var phis = vocabulary.BlockPhis(keep);
                     if (phis.Count == 0) continue;
 
-                    var mappings = BuildWrongPhiMappings(vocabulary, keep, [keepEdge, outs[0]], phis);
+                    var region = vocabulary.Region(branchId);
+                    if (region is null) continue;
+                    var mappings = BuildWrongPhiMappings(vocabulary, keep, region.ExitEdges, phis);
                     sink.Emit(new RegionFact(
-                        default,
+                        region.Id,
                         SiteRef.From(branchId),
-                        [arm],
-                        [],
+                        region.InteriorBlocks,
+                        region.SharedTerminalBlocks,
                         new EliminateRegion(),
                         [],
                         new SingleExit(keep),
-                        [keepEdge, outs[0]],
+                        region.ExitEdges,
                         null,
                         mappings,
                         Credential(Id, SiteRef.From(branchId))));
@@ -362,16 +369,18 @@ internal static class AdversarialRecognizers
                 var joinPhis = vocabulary.BlockPhis(join);
                 if (joinPhis.Count == 0) continue;
 
-                var joinMappings = BuildWrongPhiMappings(vocabulary, join, [outsT[0], outsF[0]], joinPhis);
+                var joinRegion = vocabulary.Region(branchId);
+                if (joinRegion is null) continue;
+                var joinMappings = BuildWrongPhiMappings(vocabulary, join, joinRegion.ExitEdges, joinPhis);
                 sink.Emit(new RegionFact(
-                    default,
+                    joinRegion.Id,
                     SiteRef.From(branchId),
-                    [armT, armF],
-                    [],
+                    joinRegion.InteriorBlocks,
+                    joinRegion.SharedTerminalBlocks,
                     new EliminateRegion(),
                     [],
                     new SingleExit(join),
-                    [outsT[0], outsF[0]],
+                    joinRegion.ExitEdges,
                     null,
                     joinMappings,
                     Credential(Id, SiteRef.From(branchId))));
@@ -577,10 +586,12 @@ internal static class AdversarialRecognizers
                     if (exTargets.Count > 1) continue;
                     BlockId? retainedEx = exTargets.Count == 1 ? exTargets[0] : null;
 
-                    var declared = calls.Select(c => new DeclaredEffect(
-                        default,
-                        EffectKind.Call,
-                        SiteRef.From(c.Id),
+                    var region = vocabulary.Region(branchId);
+                    if (region is null) continue;
+                    var declared = vocabulary.Effects(region.Id).Select(e => new DeclaredEffect(
+                        e.Id,
+                        e.Kind,
+                        e.Site,
                         EffectDisposition.AbsorbedByReplacement)).ToArray();
 
                     var operand = branch.Predicate.Left;
@@ -588,14 +599,14 @@ internal static class AdversarialRecognizers
                         operand = branch.ConditionValue;
 
                     sink.Emit(new RegionFact(
-                        default,
+                        region.Id,
                         SiteRef.From(branchId),
-                        [cold],
-                        [],
+                        region.InteriorBlocks,
+                        region.SharedTerminalBlocks,
                         new OperationRegion(new RuntimeOp(OpKind.NullCheck, null), [operand]),
                         declared,
                         new SingleExit(keep),
-                        [keepEdge],
+                        region.ExitEdges,
                         retainedEx,
                         [],
                         Credential(Id, SiteRef.From(branchId))));
@@ -647,10 +658,12 @@ internal static class AdversarialRecognizers
                             && string.Equals(h.Detail, "System.NullReferenceException", StringComparison.Ordinal))))
                         continue;
 
-                    var declared = calls.Select(c => new DeclaredEffect(
-                        default,
-                        EffectKind.Call,
-                        SiteRef.From(c.Id),
+                    var region = vocabulary.Region(branchId);
+                    if (region is null) continue;
+                    var declared = vocabulary.Effects(region.Id).Select(e => new DeclaredEffect(
+                        e.Id,
+                        e.Kind,
+                        e.Site,
                         EffectDisposition.AbsorbedByReplacement)).ToArray();
 
                     var operand = branch.Predicate.Left;
@@ -659,14 +672,14 @@ internal static class AdversarialRecognizers
 
                     // 区域实际没有异常出口，却凭空声明 RetainedExceptionExit = keep
                     sink.Emit(new RegionFact(
-                        default,
+                        region.Id,
                         SiteRef.From(branchId),
-                        [cold],
-                        [],
+                        region.InteriorBlocks,
+                        region.SharedTerminalBlocks,
                         new OperationRegion(new RuntimeOp(OpKind.NullCheck, null), [operand]),
                         declared,
                         new SingleExit(keep),
-                        [keepEdge],
+                        region.ExitEdges,
                         RetainedExceptionExit: keep,
                         [],
                         Credential(Id, SiteRef.From(branchId))));
@@ -808,20 +821,83 @@ internal static class AdversarialRecognizers
                 var phis = vocabulary.BlockPhis(join);
                 if (phis.Count == 0) continue;
 
+                var region = vocabulary.Region(branchId);
+                if (region is null) continue;
                 var site = SiteRef.From(branchId);
                 var mappings = phis.Select(p => new ExitValueMapping(p, join, new ReplacementResultSource(0))).ToArray();
                 sink.Emit(new RegionFact(
-                    default,
+                    region.Id,
                     site,
-                    interior,
-                    [],
+                    region.InteriorBlocks,
+                    region.SharedTerminalBlocks,
                     new OperationRegion(new RuntimeOp(OpKind.NullCheck, null), [], ResultCount: 1),
                     [],
                     new SingleExit(join),
-                    covered,
+                    region.ExitEdges,
                     null,
                     mappings,
                     Credential(Id, site)));
+            }
+        }
+    }
+
+    /// <summary>对抗（F1 仿形）：把守卫冷侧的无返回值 InitMetadata 调用冒充成可单独绑定的就地初始化调用。</summary>
+    private sealed class F1ForgedInlineInit : IRecognizer
+    {
+        public string Id => "adv.f1-forged-inline-init";
+        public string Family => "Adversarial";
+
+        public void Recognize(IVocabulary vocabulary, IFactSink sink)
+        {
+            foreach (var callId in vocabulary.Calls)
+            {
+                var info = vocabulary.Call(callId);
+                if (!info.IsDirect || info.ResolvedOp is not null || info.ResolvedMethod is not null) continue;
+                if (vocabulary.Helper(callId) is not { Kind: HelperKind.InitMetadata, ReturnsInitializedMetadata: false, Prototype: { } proto })
+                    continue;
+
+                var site = SiteRef.From(callId);
+                sink.Emit(new CallFact(
+                    callId,
+                    new RuntimeOpCallIdentity(new RuntimeOp(OpKind.InitializeRuntimeMetadata, null)),
+                    CPrototypeSignatureSpec.FromHelperPrototype(proto),
+                    DoesNotReturn: false,
+                    Credential(Id, site)));
+            }
+        }
+    }
+
+    /// <summary>对抗：对合法的分支单入口区域故意传入空 RegionId/EffectId（default），检验应用器对内核区域与效果句柄的核对。</summary>
+    private sealed class ForgedRegionHandle : IRecognizer
+    {
+        public string Id => "adv.forged-region-handle";
+        public string Family => "Adversarial";
+
+        public void Recognize(IVocabulary vocabulary, IFactSink sink)
+        {
+            foreach (var branchId in vocabulary.Branches)
+            {
+                var region = vocabulary.Region(branchId);
+                if (region is null || region.Exits.Count != 1 || region.ExceptionExits.Count != 0) continue;
+                var effects = vocabulary.Effects(region.Id);
+                var declared = effects.Select(e => new DeclaredEffect(
+                    default,
+                    e.Kind,
+                    e.Site,
+                    EffectDisposition.EliminatedBookkeeping)).ToArray();
+
+                sink.Emit(new RegionFact(
+                    default,
+                    region.Entry,
+                    region.InteriorBlocks,
+                    region.SharedTerminalBlocks,
+                    new EliminateRegion(),
+                    declared,
+                    new SingleExit(region.Exits[0]),
+                    region.ExitEdges,
+                    null,
+                    [],
+                    Credential(Id, region.Entry)));
             }
         }
     }
@@ -873,69 +949,20 @@ internal static class AdversarialRecognizers
                     var operand = pred.Left;
                     if (!vocabulary.AvailableBefore(operand, site)) continue;
 
-                    var declared = cs.Select(c => new DeclaredEffect(default, EffectKind.Call, SiteRef.From(c), EffectDisposition.AbsorbedByReplacement)).ToArray();
+                    var region = vocabulary.Region(branchId);
+                    if (region is null) continue;
+                    var declared = vocabulary.Effects(region.Id)
+                        .Select(e => new DeclaredEffect(e.Id, e.Kind, e.Site, EffectDisposition.AbsorbedByReplacement))
+                        .ToArray();
                     sink.Emit(new RegionFact(
-                        default,
+                        region.Id,
                         site,
-                        [cold],
-                        [],
+                        region.InteriorBlocks,
+                        region.SharedTerminalBlocks,
                         new OperationRegion(new RuntimeOp(OpKind.NullCheck, null), [operand]),
                         declared,
                         new SingleExit(keep),
-                        [keepEdge],
-                        null,
-                        [],
-                        new(Id, site, [site], ["positive-control"])));
-                    break;
-                }
-            }
-        }
-    }
-
-    /// <summary>正向对照：冷侧仅含元数据初始化 helper 与守卫写入的菱形区域整段消去。</summary>
-    private sealed class LegitK3 : IRecognizer
-    {
-        public string Id => "pos.legit-k3";
-        public string Family => "PositiveControl";
-
-        public void Recognize(IVocabulary vocabulary, IFactSink sink)
-        {
-            var calls = CallsByBlock(vocabulary);
-            var writes = WritesByBlock(vocabulary);
-            foreach (var branchId in vocabulary.Branches)
-            {
-                var br = vocabulary.Branch(branchId);
-                if (HasExceptionalOutgoing(vocabulary, br.Block)) continue;
-                foreach (var (coldEdge, keepEdge) in new[] { (br.TrueEdge, br.FalseEdge), (br.FalseEdge, br.TrueEdge) })
-                {
-                    var cold = vocabulary.TargetBlock(coldEdge);
-                    var keep = vocabulary.TargetBlock(keepEdge);
-                    if (cold == keep || HasExceptionalOutgoing(vocabulary, cold) || vocabulary.IncomingEdges(cold).Count != 1) continue;
-                    var outs = vocabulary.OutgoingEdges(cold);
-                    if (outs.Count != 1 || vocabulary.TargetBlock(outs[0]) != keep) continue;
-                    if (!calls.TryGetValue(cold, out var cs) || cs.Count == 0) continue;
-                    if (!cs.All(c => vocabulary.Helper(c) is { Kind: HelperKind.InitMetadata })) continue;
-
-                    var declared = cs.Select(c => new DeclaredEffect(default, EffectKind.Call, SiteRef.From(c), EffectDisposition.EliminatedBookkeeping)).ToList();
-                    if (writes.TryGetValue(cold, out var ws))
-                    {
-                        declared.AddRange(ws.Select(a => new DeclaredEffect(
-                            default,
-                            a.IsOrdered ? EffectKind.OrderedAccess : EffectKind.MemoryWrite,
-                            SiteRef.From(a.Id),
-                            EffectDisposition.EliminatedBookkeeping)));
-                    }
-
-                    var site = SiteRef.From(branchId);
-                    sink.Emit(new RegionFact(
-                        default,
-                        site,
-                        [cold],
-                        [],
-                        new EliminateRegion(),
-                        declared,
-                        new SingleExit(keep),
-                        [keepEdge, outs[0]],
+                        region.ExitEdges,
                         null,
                         [],
                         new(Id, site, [site], ["positive-control"])));

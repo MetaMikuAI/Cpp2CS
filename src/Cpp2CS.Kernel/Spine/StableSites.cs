@@ -192,6 +192,25 @@ internal sealed record AccessRecord(
     ReadSym? ReadSym,
     StableSiteKey StableKey);
 
+/// <summary>单轮分析快照中的区域记录，同时锚定副本句柄与主图 G 的块集合。</summary>
+internal sealed record RegionRecord(
+    RegionId Id,
+    RegionId ParentBranchRegion,
+    RegionInfo Info,
+    Block EntryBlockG,
+    int EntryStmtIndexG,
+    HashSet<Block> InteriorBlocksG,
+    HashSet<Block> SharedTerminalBlocksG,
+    bool IsWholeBranchRegion);
+
+/// <summary>单轮分析快照中的区域效果记录，用于在应用器中核对 DeclaredEffect.Effect 句柄。</summary>
+internal sealed record EffectRecord(
+    EffectId Id,
+    RegionId Region,
+    RegionId ParentBranchRegion,
+    RegionEffect Info,
+    StableSiteKey StableKey);
+
 /// <summary>
 /// 按恢复器实例缓存的原生被调方未读输入证明（基于 <see cref="NativeInputs.Observe"/>）。
 /// 不依赖旧 L2 内部状态；递归调用自身时保守返回未知（false）。
@@ -267,10 +286,16 @@ internal sealed class AnalysisIndex
 
     private readonly List<AccessRecord> accesses = [];
     private readonly Dictionary<ReadSym, AccessRecord> readSymAccesses = [];
+    private readonly Dictionary<StableSiteKey, AccessRecord> accessesByKey = [];
 
     private readonly List<Sym> values = [];
     private readonly Dictionary<Sym, ValueId> valueIds = [];
-    private readonly Dictionary<ValueId, Variable> graphVariables = [];
+    private readonly Dictionary<ValueId, List<Variable>> graphVariablesByValue = [];
+    private readonly Dictionary<Variable, (Block BlockG, int StmtIndexG)> graphVarDefSites = [];
+
+    private readonly List<RegionRecord> regions = [];
+    private readonly List<EffectRecord> effects = [];
+    private readonly Dictionary<RegionId, IReadOnlyList<RegionEffect>> effectsByRegion = [];
 
     private readonly List<Cell> cells = [];
     private readonly Dictionary<Cell, FrameCellId> cellIds = new(ReferenceEqualityComparer.Instance);
@@ -348,24 +373,26 @@ internal sealed class AnalysisIndex
             }
         }
 
-        // 5. 索引 G 中每个寄存器 SSA 变量对应的代表符号值（用于应用器把 ValueId 还原回 G 上的可用 Expr）
+        // 5. 索引 G 中每个寄存器 SSA 变量的定义点与代表符号值（供 GraphMaterializer 在 G 上物化可用 Expr）
         foreach (var gb in graphG.Blocks)
         {
-            foreach (var stmt in gb.Statements)
+            for (var si = 0; si < gb.Statements.Count; si++)
             {
+                var stmt = gb.Statements[si];
                 foreach (var def in stmt.Definitions())
                 {
+                    index.graphVarDefSites.TryAdd(def, (gb, si));
                     if (def.Storage.Bank == Bank.Local) continue;
                     var sym = valueModel.Of(def);
                     var vid = index.InternValue(sym);
-                    index.graphVariables.TryAdd(vid, def);
+                    index.AddGraphVariable(vid, def);
                 }
                 foreach (var input in stmt.Inputs())
                 {
                     if (input.Version != 0 || input.Storage.Bank == Bank.Local) continue;
                     var sym = valueModel.Of(input);
                     var vid = index.InternValue(sym);
-                    index.graphVariables.TryAdd(vid, input);
+                    index.AddGraphVariable(vid, input);
                 }
             }
         }
@@ -417,6 +444,7 @@ internal sealed class AnalysisIndex
                         StableSiteKey.ForAccess(gb, stmt.Address, ord, AccessKind.Read));
                     index.accesses.Add(arec);
                     index.readSymAccesses[read] = arec;
+                    index.accessesByKey.TryAdd(arec.StableKey, arec);
                     index.InternValue(read);
                 }
 
@@ -446,6 +474,7 @@ internal sealed class AnalysisIndex
                             ReadSym: null,
                             StableSiteKey.ForAccess(gb, store.Address, ord, AccessKind.Write));
                         index.accesses.Add(arec);
+                        index.accessesByKey.TryAdd(arec.StableKey, arec);
                     }
                 }
                 else if (stmt is OrderedAccess ordered)
@@ -477,6 +506,7 @@ internal sealed class AnalysisIndex
                             ReadSym: null,
                             StableSiteKey.ForAccess(gb, ordered.Address, ord, isWrite ? AccessKind.Write : AccessKind.Read));
                         index.accesses.Add(arec);
+                        index.accessesByKey.TryAdd(arec.StableKey, arec);
                     }
                 }
             }
@@ -526,6 +556,34 @@ internal sealed class AnalysisIndex
         return id;
     }
 
+    private void AddGraphVariable(ValueId vid, Variable variable)
+    {
+        if (!graphVariablesByValue.TryGetValue(vid, out var list))
+            graphVariablesByValue[vid] = list = [];
+        if (!list.Contains(variable))
+            list.Add(variable);
+    }
+
+    public RegionId AllocateRegionId()
+    {
+        var id = new RegionId(regions.Count);
+        regions.Add(null!);
+        return id;
+    }
+
+    public void RegisterRegion(RegionRecord record) => regions[record.Id.Index] = record;
+
+    public EffectId AddEffect(RegionId region, RegionId parentBranchRegion, RegionEffect effect, StableSiteKey stableKey)
+    {
+        var id = new EffectId(effects.Count);
+        var withId = effect with { Id = id };
+        effects.Add(new EffectRecord(id, region, parentBranchRegion, withId, stableKey));
+        return id;
+    }
+
+    public void SetRegionEffects(RegionId region, IReadOnlyList<RegionEffect> list) => effectsByRegion[region] = list;
+    public bool TryGetRegionEffects(RegionId region, out IReadOnlyList<RegionEffect> list) => effectsByRegion.TryGetValue(region, out list!);
+
     public bool TryGetBlockId(Block copyBlock, out BlockId id) => copyBlockIds.TryGetValue(copyBlock, out id);
     public bool TryGetGraphBlockId(Block graphBlock, out BlockId id) => graphBlockIds.TryGetValue(graphBlock, out id);
     public bool IsValid(BlockId id) => id.IsValid && id.Index < copyBlocks.Count;
@@ -535,6 +593,8 @@ internal sealed class AnalysisIndex
     public bool IsValid(BranchSiteId id) => id.IsValid && id.Index < branches.Count;
     public bool IsValid(AccessSiteId id) => id.IsValid && id.Index < accesses.Count;
     public bool IsValid(FrameCellId id) => id.IsValid && id.Index < cells.Count;
+    public bool IsValid(RegionId id) => id.IsValid && id.Index < regions.Count && regions[id.Index] is not null;
+    public bool IsValid(EffectId id) => id.IsValid && id.Index < effects.Count;
 
     public Block CopyBlock(BlockId id) => copyBlocks[id.Index];
     public Block GraphBlock(BlockId id) => graphBlocks[id.Index];
@@ -544,6 +604,8 @@ internal sealed class AnalysisIndex
     public BranchRecord Branch(BranchSiteId id) => branches[id.Index];
     public AccessRecord Access(AccessSiteId id) => accesses[id.Index];
     public Cell Cell(FrameCellId id) => cells[id.Index];
+    public RegionRecord Region(RegionId id) => regions[id.Index];
+    public EffectRecord Effect(EffectId id) => effects[id.Index];
 
     public FrameCellId? FindCellId(Cell cell) => cellIds.TryGetValue(cell, out var id) ? id : null;
     public BranchRecord? BranchIn(BlockId block) => branchByBlock.TryGetValue(block, out var rec) ? rec : null;
@@ -552,7 +614,23 @@ internal sealed class AnalysisIndex
     public CallRecord? FindCall(Call copyCall) => callsByCopy.TryGetValue(copyCall, out var rec) ? rec : null;
     public CallRecord? FindCallBySite(CallSite site) => callsBySite.TryGetValue(site, out var rec) ? rec : null;
     public AccessRecord? FindReadAccess(ReadSym read) => readSymAccesses.TryGetValue(read, out var rec) ? rec : null;
-    public Variable? TryGraphVariable(ValueId id) => graphVariables.TryGetValue(id, out var v) ? v : null;
+    public AccessRecord? FindAccessByKey(StableSiteKey key) => accessesByKey.TryGetValue(key, out var rec) ? rec : null;
+    public Variable? TryGraphVariable(ValueId id) => graphVariablesByValue.TryGetValue(id, out var list) && list.Count > 0 ? list[0] : null;
+    public IReadOnlyList<Variable> GraphVariablesFor(Sym sym) =>
+        valueIds.TryGetValue(SymTable.Resolve(sym), out var vid) && graphVariablesByValue.TryGetValue(vid, out var list)
+            ? list : [];
+    public bool TryGraphVarDefinition(Variable variable, out Block blockG, out int stmtIndexG)
+    {
+        if (graphVarDefSites.TryGetValue(variable, out var site))
+        {
+            blockG = site.BlockG;
+            stmtIndexG = site.StmtIndexG;
+            return true;
+        }
+        blockG = null!;
+        stmtIndexG = -1;
+        return false;
+    }
 
     public bool TryStableKey(SiteRef site, out StableSiteKey key, out ulong address)
     {

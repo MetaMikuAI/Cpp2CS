@@ -95,6 +95,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         HashSet<Variable> RegionDefs,
         Dictionary<Variable, ExitValueSource> MappingsByEscape,
         Dictionary<(Block ExitBlock, Variable PhiTarget), ExitValueSource> MappingsByExitPhi,
+        Dictionary<(Block ExitBlock, Variable PhiTarget), Variable> DefaultExitPhiVars,
         List<Block> ExitBlocks) : ValidatedPlan(Item);
 
     private sealed record SplitApplyPlan(
@@ -939,6 +940,20 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 }
                 if (!VerifyCallOperationOperand(copyCall, helper, expectedSpec, runtime.Operation, shape, snapshot, out reason))
                     return false;
+                // K3 就地元数据初始化：仅接受带返回值的 inline 变体，且实参 0 必须是已登记的可表示元数据槽常量地址
+                if (expectedOpKind == OpKind.InitializeRuntimeMetadata)
+                {
+                    if (!helper.ReturnsInitializedMetadata)
+                    {
+                        reason = "无返回值的元数据初始化 helper 只能随守卫区域整段消去，不能单独绑定为就地初始化调用";
+                        return false;
+                    }
+                    if (!HasValidMetadataSlotArgument(copyCall, expectedSpec, snapshot))
+                    {
+                        reason = "就地元数据初始化调用的实参 0 不是已登记的可表示元数据槽常量地址";
+                        return false;
+                    }
+                }
                 op = runtime.Operation;
                 reason = null;
                 return true;
@@ -1086,6 +1101,29 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 reason = $"调用事实不支持操作数规则 {shape.OperandRule}（{operation.Kind}）";
                 return false;
         }
+    }
+
+    private static bool HasValidMetadataSlotArgument(Call copyCall, CPrototypeSignatureSpec spec, AnalysisSnapshot snapshot)
+    {
+        if (spec.Parameters.Count < 1) return false;
+        var cArgs = new CArgKind[spec.Parameters.Count];
+        for (var i = 0; i < spec.Parameters.Count; i++)
+            cArgs[i] = spec.Parameters[i] == CValueKind.IntegerOrPointer ? CArgKind.Integer : CArgKind.Float;
+        var cRet = spec.Return switch
+        {
+            null => CArgKind.Void,
+            CValueKind.IntegerOrPointer => CArgKind.Integer,
+            _ => CArgKind.Float,
+        };
+        var cSig = snapshot.Abi.Convention.CCallSignature(cArgs, cRet, "init-metadata-slot");
+        if (cSig.Reads.Length < 1) return false;
+        var captured = copyCall.ArgumentIndex(cSig.Reads[0]);
+        if (captured < 0) return false;
+        var args = snapshot.Values.Arguments(copyCall);
+        if (captured >= args.Count) return false;
+        return SymTable.Resolve(args[captured]) is ConstSym slot
+            && snapshot.Facts.Usages.At(slot.Value) is { } usage
+            && usage.CanRepresentValue(snapshot.Facts.Model);
     }
 
     private static TypeRef? ResolveCallClassArgument(
@@ -1336,6 +1374,41 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 return false;
         }
 
+        // (B3) 核对内核区域句柄：分支入口的区域事实须携带内核 Region 查询颁发的句柄，且块集合与内核计算结果完全一致
+        if (fact.Entry.Kind == SiteKind.Branch)
+        {
+            if (!fact.Region.IsValid || !index.IsValid(fact.Region))
+            {
+                reason = $"分支区域事实缺少有效的内核 Region 句柄（收到 {fact.Region}）";
+                return false;
+            }
+            var regionRec = index.Region(fact.Region);
+            if (!regionRec.IsWholeBranchRegion || regionRec.Info.Entry != fact.Entry)
+            {
+                reason = $"区域句柄 {fact.Region} 与入口站点 {fact.Entry} 不匹配";
+                return false;
+            }
+            if (!regionRec.InteriorBlocksG.SetEquals(interior) || !regionRec.SharedTerminalBlocksG.SetEquals(shared))
+            {
+                reason = $"区域事实声明的块集合与内核区域 {fact.Region} 不一致";
+                return false;
+            }
+        }
+        else if (fact.Region.IsValid)
+        {
+            if (!index.IsValid(fact.Region))
+            {
+                reason = $"区域句柄 {fact.Region} 无效";
+                return false;
+            }
+            var regionRec = index.Region(fact.Region);
+            if (!regionRec.InteriorBlocksG.SetEquals(interior) || !regionRec.SharedTerminalBlocksG.SetEquals(shared))
+            {
+                reason = $"区域事实声明的块集合与内核区域 {fact.Region} 不一致";
+                return false;
+            }
+        }
+
         // (C) 核对正常出口与异常出口
         var actualNormalExitEdges = new List<(Block From, int Slot, Block To)>();
         var actualExceptionTargets = new HashSet<Block>(ReferenceEqualityComparer.Instance);
@@ -1494,6 +1567,28 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             }
             matchedDeclared.Add(matchIdx);
             var declared = fact.DeclaredEffects[matchIdx];
+            if (fact.Entry.Kind == SiteKind.Branch)
+            {
+                if (!declared.Effect.IsValid || !index.IsValid(declared.Effect))
+                {
+                    reason = $"分支区域效果声明缺少有效的内核 Effect 句柄（{declared.Kind}@{declared.Site}）";
+                    return false;
+                }
+                var effRec = index.Effect(declared.Effect);
+                if (effRec.ParentBranchRegion != fact.Region || effRec.Info.Kind != declared.Kind || !effRec.StableKey.Equals(actual.StableKey))
+                {
+                    reason = $"效果句柄 {declared.Effect} 与区域 {fact.Region} 的实际效果 {actual.Kind}@{actual.StableKey} 不匹配";
+                    return false;
+                }
+            }
+            else if (declared.Effect.IsValid)
+            {
+                if (!index.IsValid(declared.Effect) || !index.Effect(declared.Effect).StableKey.Equals(actual.StableKey))
+                {
+                    reason = $"效果句柄 {declared.Effect} 与实际效果 {actual.Kind}@{actual.StableKey} 不匹配";
+                    return false;
+                }
+            }
             if (!AllowedRegionEffects.IsAllowed(fact.Replacement, actual, declared.Disposition, expectedExceptionType, out reason))
                 return false;
         }
@@ -1618,14 +1713,25 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             }
         }
 
+        // 收集区域内部调用破坏的调用者保存存储：冷侧调用破坏的寄存器在汇合 φ 中不代表冷侧新计算出的托管值
+        var regionClobberedStorages = new HashSet<Storage>();
+        for (var i = entryStmtIndexG; i < entryBlockG.Statements.Count; i++)
+            if (entryBlockG.Statements[i] is Call c)
+                foreach (var st in calls.Clobbers(c)) regionClobberedStorages.Add(st);
+        foreach (var b in interior)
+            foreach (var stmt in b.Statements)
+                if (stmt is Call c)
+                    foreach (var st in calls.Clobbers(c)) regionClobberedStorages.Add(st);
+
         // 只读预检全部正常出口块 φ 行
+        var defaultExitPhiVars = new Dictionary<(Block ExitBlock, Variable PhiTarget), Variable>();
         foreach (var exitG in exitBlocks)
         {
-            var collapsedPredIndices = actualNormalExitEdges
+            var collapsedEdges = actualNormalExitEdges
                 .Where(e => ReferenceEquals(e.To, exitG))
-                .Select(e => TryPredecessorIndex(e.From, e.Slot))
+                .Select(e => (Edge: e, PredIndex: TryPredecessorIndex(e.From, e.Slot)))
                 .ToArray();
-            if (collapsedPredIndices.Length == 0 || collapsedPredIndices.Any(pi => pi < 0))
+            if (collapsedEdges.Length == 0 || collapsedEdges.Any(x => x.PredIndex < 0))
             {
                 reason = $"出口块 {exitG} 的前驱边索引无效";
                 return false;
@@ -1636,20 +1742,47 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 if (stmt is not Phi phi) break;
                 if (mappingsByExitPhi.ContainsKey((exitG, phi.Target))) continue;
 
-                // 未显式声明时，仅当所有折叠入边都携带同一个区域前已定义变量时才允许直接保留
-                if (collapsedPredIndices.Any(pi => (uint)pi >= (uint)phi.Sources.Length))
+                // 未显式声明时，仅当所有非区域内调用破坏的折叠入边都携带同一个区域前已定义变量时才允许直接保留
+                if (collapsedEdges.Any(x => (uint)x.PredIndex >= (uint)phi.Sources.Length))
                 {
                     reason = $"出口块 {exitG} 的 φ {phi.Target} 源数组长度与前驱数不匹配";
                     return false;
                 }
-                var first = phi.Sources[collapsedPredIndices[0]];
-                var uniformPreRegion = first is not null && !regionDefs.Contains(first)
-                    && collapsedPredIndices.All(pi => Equals(phi.Sources[pi], first));
-                if (!uniformPreRegion)
+
+                Variable? preVar = null;
+                var uniformPreRegion = true;
+                foreach (var (edge, pi) in collapsedEdges)
+                {
+                    var src = phi.Sources[pi];
+                    if (src is null)
+                    {
+                        uniformPreRegion = false;
+                        break;
+                    }
+                    // 仅当来源是区域内部块出口边上由区域内合法调用破坏的寄存器（Version < 0）时，忽略该冷侧破坏项
+                    if (interior.Contains(edge.From) && src.Version < 0 && regionClobberedStorages.Contains(src.Storage))
+                        continue;
+                    if (regionDefs.Contains(src))
+                    {
+                        uniformPreRegion = false;
+                        break;
+                    }
+                    if (preVar is null)
+                    {
+                        preVar = src;
+                    }
+                    else if (!Equals(preVar, src))
+                    {
+                        uniformPreRegion = false;
+                        break;
+                    }
+                }
+                if (!uniformPreRegion || preVar is null)
                 {
                     reason = $"出口块 {exitG} 的 φ {phi.Target} 依赖区域内部值或各折叠入边不一致，但缺少 ExitValues 声明";
                     return false;
                 }
+                defaultExitPhiVars[(exitG, phi.Target)] = preVar;
             }
         }
 
@@ -1700,6 +1833,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             regionDefs,
             mappingsByEscape,
             mappingsByExitPhi,
+            defaultExitPhiVars,
             exitBlocks);
         reason = null;
         return true;
@@ -1794,6 +1928,11 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                     var v = MaterializeSourceVariable(mappedSource, phi.Target.Width, out reason);
                     if (v is null) return false;
                     row[phi.Target] = v;
+                    continue;
+                }
+                if (plan.DefaultExitPhiVars.TryGetValue((exitG, phi.Target), out var preVar))
+                {
+                    row[phi.Target] = preVar;
                     continue;
                 }
                 if ((uint)collapsedPredIndices[0] >= (uint)phi.Sources.Length || phi.Sources[collapsedPredIndices[0]] is not { } first)
@@ -2620,54 +2759,8 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         int targetStmtIndexG,
         AnalysisSnapshot snapshot,
         out Expr? expr,
-        out string? reason)
-    {
-        var index = snapshot.Index;
-        if (!index.IsValid(valueId))
-        {
-            expr = null;
-            reason = $"值句柄 {valueId} 无效";
-            return false;
-        }
-        var sym = SymTable.Resolve(index.Value(valueId));
-        if (sym is ConstSym c)
-        {
-            expr = Expr.C(c.Value, c.Width);
-            reason = null;
-            return true;
-        }
-        if (sym is EntitySym e)
-        {
-            expr = e.Symbol;
-            reason = null;
-            return true;
-        }
-        if (index.TryGraphVariable(valueId) is { } v && VariableAvailableBefore(v, targetBlockG, targetStmtIndexG, snapshot.GraphG, snapshot.DominatorsG))
-        {
-            expr = new Use(v, v.Width);
-            reason = null;
-            return true;
-        }
-        expr = null;
-        reason = $"值 {valueId} 在主图 G 的 {targetBlockG}#{targetStmtIndexG} 处不可用或无法物化";
-        return false;
-    }
-
-    private static bool VariableAvailableBefore(Variable variable, Block targetBlockG, int targetStmtIndexG, MachineFunction graphG, Dominators domG)
-    {
-        if (variable.Version == 0) return true;
-        if ((uint)targetBlockG.Index >= (uint)graphG.Blocks.Count) return false;
-        foreach (var blk in graphG.Blocks)
-        {
-            for (var i = 0; i < blk.Statements.Count; i++)
-            {
-                if (!blk.Statements[i].Definitions().Contains(variable)) continue;
-                if ((uint)blk.Index >= (uint)graphG.Blocks.Count || !domG.Dominates(blk.Index, targetBlockG.Index)) return false;
-                return !ReferenceEquals(blk, targetBlockG) || i < targetStmtIndexG;
-            }
-        }
-        return false;
-    }
+        out string? reason) =>
+        GraphMaterializer.TryMaterialize(valueId, targetBlockG, targetStmtIndexG, snapshot, out expr, out reason);
 
     private static bool VerifyExitValueSource(
         ExitValueSource source,

@@ -49,6 +49,11 @@ internal sealed class MethodEnvironment(MethodRef method, MachineSignature signa
         var storage = call.Results[index];
         if (Layout.Of(storage) is { } cell) return Written(syms, call, cell, arguments);
         if (call.ReturnedInput(index) is { } inputIndex) return arguments[inputIndex];
+        // K3 冷路径就地元数据初始化：il2cpp_codegen_initialize_runtime_metadata_inline(&slot) 的返回值即该槽对应的元数据实体。
+        if (call.Op is { Kind: OpKind.InitializeRuntimeMetadata } && call.Results.Length == 1 && index == 0
+            && arguments.Count == 1 && SymTable.Resolve(arguments[0]) is ConstSym initSlot
+            && shapes.Facts.Usages.At(initSlot.Value) is { } initUsage && initUsage.CanRepresentValue(shapes.Facts.Model))
+            return syms.Entity(Symbol.FromUsage(initUsage.Usage));
         if (call.Op is { } op && RuntimeOps.Of(op.Kind)?.ResultWidths?.Invoke(call) is { } widths && index < widths.Count)
             return syms.Result(call, widths.Count == 1 ? 0 : index + 1, widths[index]);
         if (Shape(call).IsRuntime)

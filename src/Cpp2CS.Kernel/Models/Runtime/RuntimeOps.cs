@@ -242,18 +242,27 @@ public static class RuntimeOps
             Behavior = EffectSummary.None,
             Lower = None,
         };
-        // 已证明不执行的冷路径由 CFG 消除；仍在图中的 helper 在原调用点有初始化义务。
-        foreach (var (kind, size, reason) in new[]
+        // 已证明不执行的冷路径由 CFG 消除；仍在图中的 InitClass 在原调用点有初始化义务。
+        yield return new(OpKind.InitClass)
         {
-            (OpKind.InitClass, -1, "类布局初始化：慢路径可能发布布局或重新抛出缓存的初始化异常"),
-            (OpKind.InitializeRuntimeMetadata, 8, "元数据初始化：原址的原子读写和发布顺序缺少托管表示，冷解析还可能分配或抛出"),
-        })
-            yield return new(kind)
+            Behavior = EffectSummary.MetadataInitialization,
+            PointerEffects = (_, _) => [new PointerEffect(0, 0, -1, MemoryAccess.ReadWrite)],
+            Unrepresented = ("recovery.MetadataInitialization", "类布局初始化：慢路径可能发布布局或重新抛出缓存的初始化异常"),
+        };
+        // K3 冷路径上的就地初始化（il2cpp_codegen_initialize_runtime_metadata_inline）：实参是已登记元数据槽常量地址且返回值即该槽实体，
+        // 其内部分配与屏障不计托管事件；未满足该条件的无返回值初始化调用仍报洞。
+        yield return new(OpKind.InitializeRuntimeMetadata)
+        {
+            Behavior = EffectSummary.None,
+            Lower = (IRuntimeLowering c, out ManagedStatement? terminal) =>
             {
-                Behavior = EffectSummary.MetadataInitialization,
-                PointerEffects = (_, _) => [new PointerEffect(0, 0, size, MemoryAccess.ReadWrite)],
-                Unrepresented = ("recovery.MetadataInitialization", reason),
-            };
+                terminal = null;
+                return c.Call.Results.Length == 1 && c.Arguments.Count == 1
+                    && SymTable.Resolve(c.Arguments[0]) is ConstSym slot
+                    && c.Types.Model.WritableUsageAt(slot.Value) is not null;
+            },
+            Unrepresented = ("recovery.MetadataInitialization", "元数据初始化：原址的原子读写和发布顺序缺少托管表示，冷解析还可能分配或抛出"),
+        };
         yield return new(OpKind.ExecutingAssembly)
         {
             ResultType = (_, t) => t.Types.CorlibDefinition("System.Reflection.Assembly") is { } assembly ? new DefinitionRef(assembly, []) : null,

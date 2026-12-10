@@ -23,6 +23,7 @@ internal sealed class VocabularyView : IVocabulary
     private readonly BranchSiteId[] branchIds;
     private readonly AccessSiteId[] accessIds;
     private readonly BlockId[] joinBlockIds;
+    private readonly Dictionary<BranchSiteId, RegionInfo?> branchRegionCache = [];
 
     public VocabularyView(AnalysisSnapshot snapshot)
     {
@@ -153,11 +154,17 @@ internal sealed class VocabularyView : IVocabulary
     // P4.3 实现：按图纸 6.5，未实现查询返回 null，不抛异常、不猜。
     public GuardInfo? Guard(BranchSiteId branch) => null;
 
-    // P4.1 实现：按图纸 6.5，未实现查询返回 null，不抛异常、不猜。
-    public RegionInfo? Region(BranchSiteId branch) => null;
+    public RegionInfo? Region(BranchSiteId branch)
+    {
+        if (!index.IsValid(branch)) return null;
+        if (branchRegionCache.TryGetValue(branch, out var cached)) return cached;
+        var computed = RegionAnalyzer.ComputeBranchRegion(branch, snapshot);
+        branchRegionCache[branch] = computed;
+        return computed;
+    }
 
-    // P4.1 实现：按图纸 6.5，未实现查询返回空列表，不抛异常、不猜。
-    public IReadOnlyList<RegionEffect> Effects(RegionId region) => [];
+    public IReadOnlyList<RegionEffect> Effects(RegionId region) =>
+        RegionAnalyzer.GetOrComputeEffects(region, snapshot);
 
     public bool SameValue(ValueId left, ValueId right)
     {
@@ -331,8 +338,9 @@ internal sealed class VocabularyView : IVocabulary
     public bool AvailableBefore(ValueId value, SiteRef site)
     {
         if (!index.IsValid(value)) return false;
-        if (!TrySiteLocation(site, out var targetBlock, out var targetStmtIndex)) return false;
-        return SymAvailableBefore(SymTable.Resolve(index.Value(value)), targetBlock, targetStmtIndex, new HashSet<Sym>());
+        if (!GraphMaterializer.TrySiteLocationG(site, index, out var targetBlockG, out var targetStmtIndexG))
+            return false;
+        return GraphMaterializer.TryMaterialize(value, targetBlockG, targetStmtIndexG, snapshot, out _, out _);
     }
 
     // P4.8 / P4.11 实现：按图纸 6.5，未实现查询返回空列表，不抛异常、不猜。
@@ -661,17 +669,23 @@ internal sealed class VocabularyView : IVocabulary
         {
             left = SymTable.Resolve(left);
             right = SymTable.Resolve(right);
-            if (cmp.Op.Cond is Cond.Eq or Cond.Ne && right is ConstSym { Value: 0 })
+            if (cmp.Op.Cond is Cond.Eq or Cond.Ne)
             {
-                // 识别 (x & (1 << k)) ==/!= 0 与 (x >> k) & 1 ==/!= 0 的位测试形式
-                if (TryBitTest(left) is var (subject, bitIndex))
+                Sym? nonZeroSide = null;
+                if (right is ConstSym { Value: 0 }) nonZeroSide = left;
+                else if (left is ConstSym { Value: 0 }) nonZeroSide = right;
+                if (nonZeroSide is not null)
+                {
+                    // 识别 (x & (1 << k)) ==/!= 0、(x >> k) & 1 ==/!= 0 与位切片单比特测试形式
+                    if (TryBitTest(nonZeroSide) is var (subject, bitIndex))
+                        return new ConditionPredicate(
+                            cmp.Op.Cond == Cond.Eq ? ConditionKind.BitZero : ConditionKind.BitNonZero,
+                            index.InternValue(UnwrapZeroExtend(subject)),
+                            BitIndex: bitIndex);
                     return new ConditionPredicate(
-                        cmp.Op.Cond == Cond.Eq ? ConditionKind.BitZero : ConditionKind.BitNonZero,
-                        index.InternValue(subject),
-                        BitIndex: bitIndex);
-                return new ConditionPredicate(
-                    cmp.Op.Cond == Cond.Eq ? ConditionKind.EqualZero : ConditionKind.NotEqualZero,
-                    index.InternValue(left));
+                        cmp.Op.Cond == Cond.Eq ? ConditionKind.EqualZero : ConditionKind.NotEqualZero,
+                        index.InternValue(UnwrapZeroExtend(nonZeroSide)));
+                }
             }
 
             var kind = cmp.Op.Cond switch
@@ -703,12 +717,38 @@ internal sealed class VocabularyView : IVocabulary
             return BuildPredicate(SymTable.Resolve(inner), index.InternValue(inner)).TryInvert()
                 ?? new ConditionPredicate(ConditionKind.EqualZero, index.InternValue(inner));
 
-        return new ConditionPredicate(ConditionKind.NotEqualZero, condId);
+        // 单比特表达式（如 SymTable 将 ((x & 1) != 0) 规范为 x[0:1]）直接归为位测试谓词
+        if (TryBitTest(condSym) is var (directSubject, directBit))
+            return new ConditionPredicate(
+                ConditionKind.BitNonZero,
+                index.InternValue(UnwrapZeroExtend(directSubject)),
+                BitIndex: directBit);
+
+        return new ConditionPredicate(ConditionKind.NotEqualZero, index.InternValue(UnwrapZeroExtend(condSym)));
+    }
+
+    private static Sym UnwrapZeroExtend(Sym sym)
+    {
+        while (true)
+        {
+            sym = SymTable.Resolve(sym);
+            if (sym is ConcatSym { Parts: [var low, ..] } concat
+                && concat.Parts.Skip(1).All(static p => p is ConstSym { Value: 0 }))
+            {
+                sym = low;
+                continue;
+            }
+            return sym;
+        }
     }
 
     private static (Sym Subject, int BitIndex)? TryBitTest(Sym expr)
     {
-        if (expr is OpSym { Op.Kind: OperatorKind.Binary, Op.Binary: BinOp.And, Args: [var lhs, ConstSym mask] }
+        var unwrapped = UnwrapZeroExtend(expr);
+        if (unwrapped is SliceSym { Width: 1, Base: var sliceBase, Low: var sliceBit })
+            return (SymTable.Resolve(sliceBase), sliceBit);
+
+        if (unwrapped is OpSym { Op.Kind: OperatorKind.Binary, Op.Binary: BinOp.And, Args: [var lhs, ConstSym mask] }
             && mask.Value != 0 && (mask.Value & (mask.Value - 1)) == 0)
         {
             var bit = System.Numerics.BitOperations.TrailingZeroCount(mask.Value);
@@ -719,73 +759,6 @@ internal sealed class VocabularyView : IVocabulary
             return (lhs, bit);
         }
         return null;
-    }
-
-    private bool TrySiteLocation(SiteRef site, out Block block, out int stmtIndex)
-    {
-        switch (site.Kind)
-        {
-            case SiteKind.Call when site.AsCall is { } cid && index.IsValid(cid):
-                var c = index.Call(cid);
-                block = c.CopyBlock;
-                stmtIndex = c.CopyStatementIndex;
-                return true;
-            case SiteKind.Branch when site.AsBranch is { } bid && index.IsValid(bid):
-                var b = index.Branch(bid);
-                block = b.CopyBlock;
-                stmtIndex = b.CopyBlock.Statements.Count - 1;
-                return true;
-            case SiteKind.Access when site.AsAccess is { } aid && index.IsValid(aid):
-                var a = index.Access(aid);
-                block = a.CopyBlock;
-                stmtIndex = a.CopyBlock.Statements.IndexOf(a.CopyStatement);
-                return stmtIndex >= 0;
-            case SiteKind.Block when site.AsBlock is { } blkid && index.IsValid(blkid):
-                block = index.CopyBlock(blkid);
-                stmtIndex = 0;
-                return true;
-            default:
-                block = null!;
-                stmtIndex = -1;
-                return false;
-        }
-    }
-
-    private bool SymAvailableBefore(Sym sym, Block targetBlock, int targetStmtIndex, HashSet<Sym> seen)
-    {
-        sym = SymTable.Resolve(sym);
-        if (!seen.Add(sym)) return true;
-        switch (sym)
-        {
-            case ConstSym or ArgSym or EntitySym or LocalSym:
-                return true;
-            case PhiSym phi:
-                return snapshot.DominatorsCopy.Dominates(phi.Block.Index, targetBlock.Index)
-                    && (!ReferenceEquals(phi.Block, targetBlock) || targetStmtIndex > 0);
-            case ResultSym res:
-                return StatementBefore(res.Site, targetBlock, targetStmtIndex);
-            case OutSym outRes:
-                return StatementBefore(outRes.Site, targetBlock, targetStmtIndex);
-            case ReadSym read:
-                return StatementBefore(read.Site, targetBlock, targetStmtIndex);
-            case SliceSym slice:
-                return SymAvailableBefore(slice.Base, targetBlock, targetStmtIndex, seen);
-            case ConcatSym concat:
-                return concat.Parts.All(p => SymAvailableBefore(p, targetBlock, targetStmtIndex, seen));
-            case OpSym op:
-                return op.Args.All(a => SymAvailableBefore(a, targetBlock, targetStmtIndex, seen));
-            default:
-                return false;
-        }
-    }
-
-    private bool StatementBefore(Stmt defStmt, Block targetBlock, int targetStmtIndex)
-    {
-        var defBlock = snapshot.Values.BlockOf(defStmt);
-        if (!snapshot.DominatorsCopy.Dominates(defBlock.Index, targetBlock.Index)) return false;
-        if (!ReferenceEquals(defBlock, targetBlock)) return true;
-        var defIndex = defBlock.Statements.IndexOf(defStmt);
-        return defIndex >= 0 && defIndex < targetStmtIndex;
     }
 
     private static CallSignature? ImportSignature(string? symbol, CallingConvention convention) => symbol switch
