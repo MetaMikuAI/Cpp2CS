@@ -372,6 +372,12 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         // 6. 提交最内层互不重叠的区域事实；与已改写区域共享任何出口/触及块的后续区域延后至下一轮，
         //    避免前一个区域改写使后一个区域的 φ 前驱下标或支配信息失效。
         var touchedRegionBlocks = new HashSet<Block>(ReferenceEqualityComparer.Instance);
+        var reservedForRegions = new HashSet<Block>(ReferenceEqualityComparer.Instance);
+        foreach (var deferredPlan in deferredRegions)
+        {
+            if (!conflictedRegions.Contains(deferredPlan))
+                RecordTouchedBlocks(deferredPlan, reservedForRegions);
+        }
         var rewroteEscapingVars = false;
         foreach (var plan in selectedRegions)
         {
@@ -379,6 +385,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             {
                 Record(plan.Item, RuleDecisionStatus.Deferred, "与本轮已应用区域共享边界块或逃逸改写，延后至下一轮");
                 deferredCount++;
+                RecordTouchedBlocks(plan, reservedForRegions);
                 continue;
             }
 
@@ -388,11 +395,13 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 appliedCount++;
                 rewroteEscapingVars |= hadEscapingRewrite;
                 RecordTouchedBlocks(plan, touchedRegionBlocks);
+                RecordTouchedBlocks(plan, reservedForRegions);
             }
             else if (deferRegion)
             {
                 Record(plan.Item, RuleDecisionStatus.Deferred, reason ?? "提交区域改写前入口语句已变动，延后至下一轮");
                 deferredCount++;
+                RecordTouchedBlocks(plan, reservedForRegions);
             }
             else
             {
@@ -402,13 +411,14 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             }
         }
 
-        // 7. 提交与本轮区域改写不交的拆分事实（每轮至多拆一个合流块以保证块表稳定，其余延后）
+        // 7. 提交与本轮区域改写（含因等待内层调用/区域而延后的合法区域）不交的拆分事实
+        //    （收缩类区域优先于控制流展开拆分，且每轮至多拆一个合流块以保证块表稳定）
         var appliedSplit = false;
         foreach (var plan in splitPlans)
         {
-            var touchesRegion = touchedRegionBlocks.Contains(plan.JoinBlockG)
-                || plan.JoinBlockG.Predecessors.Any(touchedRegionBlocks.Contains)
-                || plan.JoinBlockG.Successors.Any(touchedRegionBlocks.Contains);
+            var touchesRegion = reservedForRegions.Contains(plan.JoinBlockG)
+                || plan.JoinBlockG.Predecessors.Any(reservedForRegions.Contains)
+                || plan.JoinBlockG.Successors.Any(reservedForRegions.Contains);
             if (appliedSplit || touchesRegion)
             {
                 Record(plan.Item, RuleDecisionStatus.Deferred, "与本轮控制流改写相邻，延后至下一轮");
@@ -1615,6 +1625,9 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             }
             if (!VerifyRegionOperationOperand(opReg, shape, observedEffects, vocabulary, out reason))
                 return false;
+            if (opReg.Operation.Kind == OpKind.RunClassConstructor
+                && !VerifyRunClassConstructorGuard(fact, opReg, vocabulary, out reason))
+                return false;
 
             foreach (var argId in opReg.Arguments)
             {
@@ -1671,13 +1684,16 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 if (!index.IsValid(exitBlkId)) { reason = "ExitValueMapping 出口块句柄无效"; return false; }
                 var exitG = index.GraphBlock(exitBlkId);
                 if (!exitBlocks.Contains(exitG)) { reason = $"ExitValueMapping 指向非出口块 {exitG}"; return false; }
-                var phiVar = FindPhiTargetForValue(exitG, mapping.OutgoingValue, snapshot);
-                if (phiVar is null) { reason = $"出口块 {exitG} 上未找到对应 {mapping.OutgoingValue} 的 φ"; return false; }
+                var phiVars = FindPhiTargetsForValue(exitG, mapping.OutgoingValue, snapshot);
+                if (phiVars.Count == 0) { reason = $"出口块 {exitG} 上未找到对应 {mapping.OutgoingValue} 的 φ"; return false; }
 
                 // 独立核对：PreRegionValueSource / ConstantExitSource 在所有折叠到该出口的入边上语义一致；ReplacementResultSource 须在合法结果范围内
-                if (!VerifyCollapsedPhiEdges(exitG, phiVar, mapping.Source, fact.Replacement, actualNormalExitEdges, snapshot, out reason))
-                    return false;
-                mappingsByExitPhi[(exitG, phiVar)] = mapping.Source;
+                foreach (var phiVar in phiVars)
+                {
+                    if (!VerifyCollapsedPhiEdges(exitG, phiVar, mapping.Source, fact.Replacement, actualNormalExitEdges, snapshot, out reason))
+                        return false;
+                    mappingsByExitPhi[(exitG, phiVar)] = mapping.Source;
+                }
             }
             else
             {
@@ -2304,6 +2320,80 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         }
     }
 
+    private static bool VerifyRunClassConstructorGuard(
+        RegionFact fact,
+        OperationRegion opReg,
+        VocabularyView vocabulary,
+        out string? reason)
+    {
+        if (fact.Entry.AsBranch is not { } branchId)
+        {
+            reason = "类初始化守卫区域事实的入口必须是条件分支";
+            return false;
+        }
+        var regionInfo = vocabulary.Region(branchId);
+        if (regionInfo is null || regionInfo.Exits.Count != 1 || regionInfo.Arms.Count != 2)
+        {
+            reason = "类初始化守卫区域必须是双臂单出口守卫菱形";
+            return false;
+        }
+        var arm0 = regionInfo.Arms[0];
+        var arm1 = regionInfo.Arms[1];
+        if (arm0.OnlyThrows || arm1.OnlyThrows)
+        {
+            reason = "类初始化守卫区域不允许包含仅抛出臂";
+            return false;
+        }
+
+        var expectedClass = opReg.Operation.Operand as TypeRef;
+        if (expectedClass is null && opReg.Arguments.Count > 0)
+            expectedClass = vocabulary.Entity(opReg.Arguments[0])?.Type;
+        if (expectedClass is null)
+        {
+            reason = "类初始化守卫替换操作缺少目标类实体";
+            return false;
+        }
+
+        var branch = vocabulary.Branch(branchId);
+        var matchedGuard = false;
+        TypeRef? seenGuardClass = null;
+        foreach (var (candidateCold, candidateFast) in new[] { (arm0, arm1), (arm1, arm0) })
+        {
+            if (vocabulary.Effects(candidateFast.ArmRegion).Count != 0)
+                continue;
+            var coldPred = branch.ConditionForEdge(candidateCold.EntryEdge);
+            if (coldPred is not ({ Kind: ConditionKind.EqualZero } or { Kind: ConditionKind.BitZero }))
+                continue;
+            if (vocabulary.LoadAccess(coldPred.Left) is not { } flagAccess
+                || vocabulary.Location(flagAccess) is not RuntimeFieldLocation
+                {
+                    Struct: RuntimeStructKind.Class,
+                    Field: RuntimeFieldKind.ClassCctorFinishedOrNoCctor,
+                    Base: var klassVal,
+                })
+                continue;
+
+            var guardClass = vocabulary.Entity(klassVal) is { Kind: MetadataEntityKind.Class, Type: { } t } ? t : null;
+            seenGuardClass ??= guardClass;
+            if (guardClass is not null && TypeRefs.Representations.Equals(guardClass, expectedClass))
+            {
+                matchedGuard = true;
+                break;
+            }
+        }
+
+        if (!matchedGuard)
+        {
+            reason = seenGuardClass is not null
+                ? $"类初始化守卫入口分支检查的类（{seenGuardClass}）与替换操作声明的类（{expectedClass}）不一致"
+                : "类初始化守卫区域的入口分支未按 Il2CppClass.cctor_finished_or_no_cctor == 0 守卫无副作用快臂与冷臂";
+            return false;
+        }
+
+        reason = null;
+        return true;
+    }
+
     private static bool TryRelocateEntryStatementIndex(
         SiteRef entry,
         Block entryBlockG,
@@ -2794,16 +2884,18 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         }
     }
 
-    private static Variable? FindPhiTargetForValue(Block exitBlockG, ValueId outgoingValue, AnalysisSnapshot snapshot)
+    private static List<Variable> FindPhiTargetsForValue(Block exitBlockG, ValueId outgoingValue, AnalysisSnapshot snapshot)
     {
-        if (!snapshot.Index.IsValid(outgoingValue)) return null;
+        var result = new List<Variable>();
+        if (!snapshot.Index.IsValid(outgoingValue)) return result;
         var targetSym = SymTable.Resolve(snapshot.Index.Value(outgoingValue));
         foreach (var st in exitBlockG.Statements)
         {
             if (st is not Phi phi) break;
-            if (Equals(SymTable.Resolve(snapshot.Values.Of(phi.Target)), targetSym)) return phi.Target;
+            if (Equals(SymTable.Resolve(snapshot.Values.Of(phi.Target)), targetSym))
+                result.Add(phi.Target);
         }
-        return null;
+        return result;
     }
 
     private static bool VerifyCollapsedPhiEdges(

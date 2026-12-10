@@ -143,12 +143,24 @@ internal sealed class VocabularyView : IVocabulary
     public ValueId? EdgeValue(ValueId phiValue, EdgeId incomingEdge)
     {
         if (!index.IsValid(phiValue) || !index.IsValid(incomingEdge)) return null;
-        if (SymTable.Resolve(index.Value(phiValue)) is not PhiSym phi) return null;
         var edge = index.Edge(incomingEdge);
-        if (!ReferenceEquals(phi.Block, edge.ToCopy)) return null;
+        var resolved = SymTable.Resolve(index.Value(phiValue));
         var predIndex = MachineFunction.PredecessorIndex(edge.FromCopy, edge.SuccessorSlot);
-        if ((uint)predIndex >= (uint)phi.Sources.Length || phi.Sources[predIndex] is not { } source) return null;
-        return index.InternValue(source);
+        if (resolved is PhiSym phi && ReferenceEquals(phi.Block, edge.ToCopy))
+        {
+            if ((uint)predIndex >= (uint)phi.Sources.Length || phi.Sources[predIndex] is not { } source) return null;
+            return index.InternValue(source);
+        }
+        // SymTable 可能已将两侧等价的 φ（如冷侧重载同一元数据槽）折叠为非 PhiSym 的常/既有值；
+        // 此时按目标块上对应 Phi 语句取该入边来源值，保证出口 φ 查询与 RegionInfo.ExitPhis 一致。
+        foreach (var stmt in edge.ToCopy.Statements)
+        {
+            if (stmt is not Phi p) break;
+            if (!Equals(SymTable.Resolve(snapshot.Values.Of(p.Target)), resolved)) continue;
+            if ((uint)predIndex >= (uint)p.Sources.Length || p.Sources[predIndex] is not { } srcVar) return null;
+            return index.InternValue(snapshot.Values.Of(srcVar));
+        }
+        return null;
     }
 
     // P4.3 实现：按图纸 6.5，未实现查询返回 null，不抛异常、不猜。

@@ -32,6 +32,7 @@ internal static class AdversarialRecognizers
         new FabricatedResult(),
         new F1ForgedInlineInit(),
         new ForgedRegionHandle(),
+        new F2WrongClassInit(),
     ];
 
     /// <summary>
@@ -892,6 +893,71 @@ internal static class AdversarialRecognizers
                     region.InteriorBlocks,
                     region.SharedTerminalBlocks,
                     new EliminateRegion(),
+                    declared,
+                    new SingleExit(region.Exits[0]),
+                    region.ExitEdges,
+                    null,
+                    [],
+                    Credential(Id, region.Entry)));
+            }
+        }
+    }
+
+    /// <summary>对抗（F2 似是而非）：在真实的类初始化守卫区域上声明错误类的 RunClassConstructor，检验类操作数印证与守卫类核对。</summary>
+    private sealed class F2WrongClassInit : IRecognizer
+    {
+        public string Id => "adv.f2-wrong-class-init";
+        public string Family => "Adversarial";
+
+        public void Recognize(IVocabulary vocabulary, IFactSink sink)
+        {
+            foreach (var branchId in vocabulary.Branches)
+            {
+                var region = vocabulary.Region(branchId);
+                if (region is null || region.Exits.Count != 1 || region.ExceptionExits.Count != 0
+                    || region.SharedTerminalBlocks.Count != 0 || region.Arms.Count != 2)
+                    continue;
+
+                RegionArm? coldArm = null;
+                if (region.Arms[0].GoesDirectlyToExit && !region.Arms[1].GoesDirectlyToExit && !region.Arms[1].OnlyThrows)
+                    coldArm = region.Arms[1];
+                else if (region.Arms[1].GoesDirectlyToExit && !region.Arms[0].GoesDirectlyToExit && !region.Arms[0].OnlyThrows)
+                    coldArm = region.Arms[0];
+                if (coldArm is null) continue;
+
+                var coldPred = vocabulary.Branch(branchId).ConditionForEdge(coldArm.EntryEdge);
+                if (coldPred is not ({ Kind: ConditionKind.EqualZero } or { Kind: ConditionKind.BitZero })) continue;
+                if (vocabulary.LoadAccess(coldPred.Left) is not { } flagRead) continue;
+                if (vocabulary.Location(flagRead) is not RuntimeFieldLocation
+                    {
+                        Struct: RuntimeStructKind.Class,
+                        Field: RuntimeFieldKind.ClassCctorFinishedOrNoCctor,
+                        Base: var klassVal,
+                    })
+                    continue;
+                if (vocabulary.Entity(klassVal) is not { Kind: MetadataEntityKind.Class, Type: { } ownerType }) continue;
+
+                var effects = vocabulary.Effects(region.Id);
+                if (effects.Count == 0) continue;
+
+                TypeRef? bogus = null;
+                for (var slot = 0; slot < 4 && bogus is null; slot++)
+                    if (vocabulary.ResolveVirtualSlot(ownerType, slot) is { } vm && !TypeRefs.Representations.Equals(vm.DeclaringType, ownerType))
+                        bogus = vm.DeclaringType;
+                bogus ??= new ByRefRef(ownerType);
+
+                var declared = effects.Select(e => new DeclaredEffect(
+                    e.Id,
+                    e.Kind,
+                    e.Site,
+                    EffectDisposition.AbsorbedByReplacement)).ToArray();
+
+                sink.Emit(new RegionFact(
+                    region.Id,
+                    region.Entry,
+                    region.InteriorBlocks,
+                    region.SharedTerminalBlocks,
+                    new OperationRegion(new RuntimeOp(OpKind.RunClassConstructor, bogus), []),
                     declared,
                     new SingleExit(region.Exits[0]),
                     region.ExitEdges,

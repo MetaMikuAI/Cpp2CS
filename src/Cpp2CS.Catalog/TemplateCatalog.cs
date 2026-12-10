@@ -1,4 +1,5 @@
 using Cpp2CS.Catalog.F1;
+using Cpp2CS.Catalog.F2;
 using Cpp2CS.Kernel.Vocabulary;
 
 namespace Cpp2CS.Catalog;
@@ -14,5 +15,9 @@ public static class TemplateCatalog
         // F1: 元数据守卫与槽读取
         new MetadataGuardRecognizer(),
         new InlineMetadataInitRecognizer(),
+
+        // F2: 类初始化检查
+        new ClassInitGuardRecognizer(),
+        new ClassInitCallRecognizer(),
     ];
 }
