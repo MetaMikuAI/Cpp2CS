@@ -38,6 +38,14 @@ public sealed class X64Machine : IInstructionLifter
         StackGuard = SysVX64StackGuard.Instance;
     }
 
+    /// <summary>Itanium C++ / Clang ELF ABI 专有的异常展开与终止符号映射，注入给符号 helper 提供者。</summary>
+    public static readonly IReadOnlyDictionary<string, HelperKind> ElfAbiHelperSymbols =
+        new Dictionary<string, HelperKind>(StringComparer.Ordinal)
+        {
+            ["__clang_call_terminate"] = HelperKind.Terminate,
+            ["_Unwind_Resume"] = HelperKind.UnwindResume,
+        };
+
     public IImageContract ImageContract { get; }
     public ImageDocument Image => ImageContract.Image;
     public CallingConvention Convention { get; }
@@ -63,7 +71,8 @@ public sealed class X64Machine : IInstructionLifter
             Storage.Gpr(X64Registers.R14),
             Storage.Gpr(X64Registers.R15),
         ],
-        UnboundReceiver = new(X64Registers.GprRdi, TargetDataLayout.ElfX64.PointerBits, 0),
+        // SysV 大结构返回值占用 rdi，会将实例方法的 this 后移至 rsi，故未知返回类型时不能固定假定接收者在 rdi
+        UnboundReceiver = null,
         IntegerArguments =
         [
             X64Registers.GprRdi,
@@ -74,7 +83,8 @@ public sealed class X64Machine : IInstructionLifter
             Storage.Gpr(X64Registers.R9),
         ],
         FloatArguments = Enumerable.Range(0, 8).Select(Storage.Vec).ToArray(),
-        IndirectResult = X64Registers.GprRdi,
+        // SysV 没有独立的间接结果寄存器，大结构返回缓冲区占用首个整数参数寄存器 rdi
+        IndirectResult = null,
         IntegerResults = [X64Registers.GprRax, X64Registers.GprRdx],
         FloatResults = [Storage.Vec(0), Storage.Vec(1)],
         Clobbered =

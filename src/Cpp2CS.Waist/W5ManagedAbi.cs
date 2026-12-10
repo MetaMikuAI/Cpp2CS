@@ -60,7 +60,7 @@ public enum Transfer : byte
 
 /// <summary>
 /// 一个 IL 值在机器上的位置。Index：-1 为 this，0.. 为参数，<see cref="MachineSignature.ReturnIndex"/> 为返回值。
-/// Pieces 的 Register 为寄存器，或相对被调用者入口 SP 的栈槽 <see cref="Storage.Slot"/>；
+/// Pieces 的 Register 为寄存器，或相对调用方调用点 SP 栈实参区起点的栈槽 <see cref="Storage.Slot"/>（被调用者入口处须加上 <see cref="CallingConvention.IncomingStackArgumentOffset"/>）；
 /// Piece.Offset 是该片在值中的字节偏移。Size 为值（或被指内存）的字节数，未知为 -1。
 /// </summary>
 public sealed record MachineValue(int Index, TypeRef Type, Transfer Transfer, AbiPiece[] Pieces, int Size, MemoryAccess Access)

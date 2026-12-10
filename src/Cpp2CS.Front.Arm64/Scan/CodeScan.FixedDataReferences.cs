@@ -39,7 +39,7 @@ public sealed partial class CodeScan
                 else if (statement is OrderedAccess read) Add(read.Pointer, read.Width / 8, RefKind.Load, read.Address);
                 else if (statement is Assign assign && assign.Target.Bank == Bank.Gpr && assign.Value.Width == 64
                     && Map.Word(assign.Address) is { } word && (A64.IsAdr(word) || A64.IsAddImmediate64(word)))
-                    Add(assign.Value, 0, A64.IsAdr(word) ? RefKind.Adr : RefKind.Address, assign.Address);
+                    Add(assign.Value, 0, RefKind.Address, assign.Address);
                 state.Step(transfer);
             }
 

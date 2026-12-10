@@ -76,8 +76,15 @@ public sealed class UsageSlots
                 var r = refs[k];
                 if (r.Kind == RefKind.Call)
                 {
-                    if (k > 0 && SlotOf(refs[k - 1]) is { } slotArgument && scan.IsDirectSlotArgument(refs[k - 1], slotArgument, r.Site, map.Functions[i].Start))
-                        beforeCall[r.Target] = beforeCall.GetValueOrDefault(r.Target) + 1;
+                    for (var j = k - 1; j >= 0 && j >= k - 4; j--)
+                    {
+                        if (refs[j].Kind is RefKind.Call or RefKind.TailCall) break;
+                        if (SlotOf(refs[j]) is { } slotArgument && scan.PassesAddressAsFirstArgument(refs[j], slotArgument, r.Site, map.Functions[i]))
+                        {
+                            beforeCall[r.Target] = beforeCall.GetValueOrDefault(r.Target) + 1;
+                            break;
+                        }
+                    }
                     continue;
                 }
                 if (SlotOf(r) is not { } slot) continue;
@@ -112,7 +119,7 @@ public sealed class UsageSlots
     {
         checks.Info("usage.slots", Slots.Count, "被托管代码引用的元数据槽位，按种类：" + string.Join("，",
             Slots.Values.GroupBy(s => s.Usage.Kind).OrderBy(g => g.Key).Select(g => $"{g.Key}={g.Count()}")) +
-            $"；只取地址（经 GOT/ADRP+ADD）的 {Slots.Values.Count(s => s.LoadingFunctions == 0)} 个，有直接读取的 {Slots.Values.Count(s => s.LoadingFunctions > 0)} 个");
+            $"；只取地址（含经只读重定位指针槽）的 {Slots.Values.Count(s => s.LoadingFunctions == 0)} 个，有直接读取的 {Slots.Values.Count(s => s.LoadingFunctions > 0)} 个");
         checks.Add("usage.unreferenced-decodable", "Warning", Slots.Count + UnreferencedDecodable.Count,
             UnreferencedDecodable.OrderBy(p => p.Key).Select(p => $"0x{p.Key:x} {p.Value}").ToArray(),
             "可写数据中能解码为令牌、但托管代码不引用的位置（死槽位或偶然值）：" + string.Join("，",

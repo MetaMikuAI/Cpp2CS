@@ -58,12 +58,13 @@ internal sealed class MemoryPromotion
         this.shapes = shapes;
         this.abi = abi;
         callMemory = new(shapes, abi);
+        var incomingBias = abi.Convention.IncomingStackArgumentOffset(abi.DataLayout);
         foreach (var value in signature.Indirections)
         {
             if (value.Transfer is not (Transfer.Copy or Transfer.ResultBuffer) || value.PointerStorage(abi.DataLayout) is not { } register) continue;
             var space = value.Transfer == Transfer.Copy ? LocalSpace.Copy(value.Index) : LocalSpace.Result;
             if (register.Bank == Bank.Gpr) pointers[register] = space;
-            else if (register.Bank == Bank.Stack && value.Transfer == Transfer.Copy) stackCopies.Add(register.Index, space);
+            else if (register.Bank == Bank.Stack && value.Transfer == Transfer.Copy) stackCopies.Add(register.Index + incomingBias, space);
         }
     }
 

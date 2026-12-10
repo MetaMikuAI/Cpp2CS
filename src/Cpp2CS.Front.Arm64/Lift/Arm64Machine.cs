@@ -37,6 +37,14 @@ public sealed class Arm64Machine : IInstructionLifter
         StackGuard = Arm64StackGuard.Instance;
     }
 
+    /// <summary>Itanium C++ / Clang ELF ABI 专有的异常展开与终止符号映射，注入给符号 helper 提供者。</summary>
+    public static readonly IReadOnlyDictionary<string, HelperKind> ElfAbiHelperSymbols =
+        new Dictionary<string, HelperKind>(StringComparer.Ordinal)
+        {
+            ["__clang_call_terminate"] = HelperKind.Terminate,
+            ["_Unwind_Resume"] = HelperKind.UnwindResume,
+        };
+
     public CodeMap Code { get; }
     public IImageContract ImageContract { get; }
     public ImageDocument Image => Code.Image;

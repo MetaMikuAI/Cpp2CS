@@ -97,18 +97,11 @@ public sealed class FrameModel
     {
         this.function = function;
         this.calls = calls;
-        // 只把入口指令实际从 SP 划出的范围当成本次调用的帧，不从见过的任意帧相对偏移猜长度。
-        if (function.StackPointer is { } sp)
-        {
-            var entryWrites = function.EntryBlock.Statements.OfType<Define>()
-                .Concat(function.Dead.Where(p => p.Block == function.EntryBlock).Select(p => p.Define))
-                .Where(d => d.Address == function.Entry && d.Target.Storage == sp).Select(d => fixedSlots.At(d.Value)).Distinct();
-            if (entryWrites.ToArray() is [long bottom] && bottom < 0) entryFrameBottom = bottom;
-        }
         foreach (var statement in function.Blocks.SelectMany(b => b.Statements))
             if (statement is Define define) definitions[define.Target] = define.Value;
         SolvePointers();
         if (pointersExhausted) return;
+        entryFrameBottom = ComputeEntryFrameBottom();
         foreach (var block in function.Blocks)
         {
             int? callOrEscape = null, publication = null;
@@ -132,9 +125,62 @@ public sealed class FrameModel
         if (held.Count > 0) SolveEscapes();
     }
 
-    /// <summary>整个半开区间由入口处的 SP 调整实际分配。正偏移及未经证明的扩展一律不在内。</summary>
+    /// <summary>整个半开区间由入口序言对 SP 的固定下调实际分配。正偏移及未经证明的扩展一律不在内。</summary>
     public bool ContainsAllocatedLocal(long offset, int bytes) =>
         bytes > 0 && offset >= entryFrameBottom && offset <= -(long)bytes;
+
+    /// <summary>
+    /// 只把入口块序言（首个调用/分支/控制转移/动态 SP 改写/SP 上调之前）实际从 SP 划出的固定范围当成本次调用的帧，
+    /// 兼容单指令序言与多指令序言，不从见过的任意帧相对偏移猜长度。
+    /// </summary>
+    private long ComputeEntryFrameBottom()
+    {
+        if (function.StackPointer is not { } sp) return 0;
+        var entry = function.EntryBlock;
+        var firstStop = ulong.MaxValue;
+        foreach (var stmt in entry.Statements)
+        {
+            if (stmt is Call or Opaque or Fence or Branch or Jump or IndirectJump or Return or Trap)
+            {
+                firstStop = stmt.Address;
+                break;
+            }
+        }
+        var spDefines = entry.Statements.OfType<Define>()
+            .Concat(function.Dead.Where(p => p.Block == entry).Select(p => p.Define))
+            .Where(d => d.Target.Storage == sp && d.Address < firstStop)
+            .OrderBy(d => d.Address)
+            .ThenBy(d => d.Target.Version)
+            .ToArray();
+        if (spDefines.Length == 0) return 0;
+
+        // 入口块里已删除的 SP 定义可能链式引用前一条已删除定义（例如连续 push 后接 sub rsp）。
+        var deadSpOffsets = new Dictionary<Variable, long>();
+        long? ResolveSp(Expr expr) => fixedSlots.At(expr) ?? expr switch
+        {
+            Use { Width: 64, Variable.Width: 64 } use when deadSpOffsets.TryGetValue(use.Variable, out var off) => off,
+            Binary { Width: 64 } when AddressForm.Displacement(expr) is { } step && ResolveSp(step.Basis) is { } b => b + unchecked((long)step.Offset),
+            _ => null,
+        };
+
+        long bottom = 0;
+        foreach (var group in spDefines.GroupBy(d => d.Address))
+        {
+            long? next = null;
+            var ambiguous = false;
+            foreach (var d in group)
+            {
+                var resolved = ResolveSp(d.Value);
+                if (resolved is { } val) deadSpOffsets[d.Target] = val;
+                if (resolved is null) { ambiguous = true; break; }
+                if (next is { } prev && prev != resolved) { ambiguous = true; break; }
+                next = resolved;
+            }
+            if (ambiguous || next is not { } lowered || lowered >= bottom) break;
+            bottom = lowered;
+        }
+        return bottom;
+    }
 
     public bool ContainsAllocatedLocal(Expr address, int bytes) => Slot(address) is { } offset && ContainsAllocatedLocal(offset, bytes);
 

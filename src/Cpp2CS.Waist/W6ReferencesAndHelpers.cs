@@ -17,8 +17,6 @@ public enum RefKind : byte
     Load,
     /// <summary>向定址全局位置写入。</summary>
     Store,
-    /// <summary>PC 相对地址。</summary>
-    Adr,
 }
 
 /// <summary>函数内的一处代码或数据引用。Size 只对 Load/Store 有意义（访问字节宽度）。</summary>
@@ -53,8 +51,8 @@ public interface ICodeScan
     ReadOnlySpan<CodeRef> Of(int function);
     FunctionShape ShapeOf(int function);
 
-    /// <summary>判定 reference 是否恰为紧邻 callSite 之前将元数据槽地址放入首个参数寄存器的引用。</summary>
-    bool IsDirectSlotArgument(CodeRef reference, ulong slot, ulong callSite, ulong functionStart);
+    /// <summary>判定 reference 是否将定址目标 address 作为首个 C 实参传给 callSite（不依赖指令宽度或特定取址序列）。</summary>
+    bool PassesAddressAsFirstArgument(CodeRef reference, ulong address, ulong callSite, CodeFunction function);
 
     /// <summary>实际 CFG 的所有来路均给出同一地址时的定址数据引用。</summary>
     IReadOnlyList<CodeRef> FixedDataReferences(ulong entry);

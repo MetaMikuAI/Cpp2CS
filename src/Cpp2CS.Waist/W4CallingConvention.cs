@@ -15,6 +15,8 @@ public sealed class CallingConvention
     /// <summary>用寄存器保存调用返回地址时指明物理来源；返回地址在栈上时为 null。</summary>
     public Storage? ReturnLink { get; init; }
     public bool ReturnAddressOnStack => ReturnLink is null;
+    /// <summary>被调用者入口 SP 到第 0 个栈实参的字节偏移（返回地址在栈上时为指针宽度，否则为 0）。</summary>
+    public int IncomingStackArgumentOffset(TargetDataLayout layout) => ReturnAddressOnStack ? layout.PointerSize : 0;
     /// <summary>栈指针下方的红区字节数（如 SysV x86_64 为 128，其余为 0）。</summary>
     public int RedZoneSize { get; init; }
     /// <summary>调用方在栈上为寄存器实参预留的影子空间字节数（如 Win64 为 32，其余为 0）。</summary>

@@ -167,6 +167,8 @@ public sealed class ImageDocument
 
     public string? MethodGuardSymbolSource => MethodGuardSymbols.Values.FirstOrDefault()?.Source;
     public IReadOnlyDictionary<ulong, MethodGuardSymbol> MethodGuardSymbols { get; private set; } = ElfMethodGuardSymbols.Empty;
+    public string? DebugSymbolSource { get; private set; }
+    public IReadOnlyDictionary<ulong, DebugFunctionSymbol[]> DebugFunctionSymbols { get; private set; } = ElfMethodGuardSymbols.EmptyFunctions;
 
     public static ImageDocument Load(string path) => Parse(File.ReadAllBytes(path), path);
 
@@ -439,7 +441,13 @@ public sealed class ImageDocument
             pointerFixups = fixups,
             startupWrites = collector.StartupWrites(imports.Keys, sizeof(ulong)),
         };
-        if (path is not null) image.MethodGuardSymbols = ElfMethodGuardSymbols.Read(path, elf, image);
+        if (path is not null)
+        {
+            var (guards, funcSymbols, debugSource) = ElfMethodGuardSymbols.ReadAll(path, elf, image);
+            image.MethodGuardSymbols = guards;
+            image.DebugFunctionSymbols = funcSymbols;
+            image.DebugSymbolSource = debugSource;
+        }
         return image;
     }
 

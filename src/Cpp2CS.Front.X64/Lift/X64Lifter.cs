@@ -60,7 +60,14 @@ internal sealed partial class X64LiftEmitter(Instruction ins, List<Stmt> output)
     private static Read FlagsRead => new(Storage.Flags, 0);
 
     private void Emit(Stmt stmt) => output.Add(stmt);
-    private void SetFlags(Expr value) => Emit(new Assign(pc, Storage.Flags, value));
+    private void SetFlags(Expr value)
+    {
+        // 把标志位表达式中嵌套的 Load 提升到当前指令处的临时变量，既保持访存严格发生在比较/测试点，
+        // 又使惰性标志位不含 Load，确保 SSA 传播把全部 TestFlags 归一为 Compare。
+        if (ExprMap.Walk(value).Any(e => e is Load))
+            value = ExprMap.Map(value, e => e is Load load ? SaveTemp(load) : null);
+        Emit(new Assign(pc, Storage.Flags, value));
+    }
 
     private Read SaveTemp(Expr expr)
     {
@@ -335,7 +342,7 @@ internal sealed partial class X64LiftEmitter(Instruction ins, List<Stmt> output)
                 return false;
             }
             var savedAddr = addr is Const ? addr : SaveTemp(addr);
-            current = new Load(savedAddr, width);
+            current = SaveTemp(new Load(savedAddr, width));
             writeBack = v => Emit(new Store(pc, savedAddr, Resize(v, width)));
             return true;
         }

@@ -5,34 +5,162 @@ namespace Cpp2CS.Image;
 
 public sealed record MethodGuardSymbol(ulong Entry, ulong Size, string Owner, string Source);
 
-/// <summary>把经 GNU debuglink 检查的局部静态对象绑定到定义它的函数；旁侧符号缺失时原生代码仍可独立加载。</summary>
+/// <summary>来自旁侧符号文件的函数符号记录（已剥离平台编译器修饰得到规范限定名与参数摘要）。</summary>
+public sealed record DebugFunctionSymbol(ulong Address, ulong Size, string RawName, string QualifiedName, int? ParameterCount, string? FirstParameterType);
+
+/// <summary>把经 GNU debuglink 检查的旁侧符号文件解析为局部静态守卫归属与函数符号表；旁侧符号缺失时原生代码仍可独立加载。</summary>
 internal static class ElfMethodGuardSymbols
 {
     internal static readonly IReadOnlyDictionary<ulong, MethodGuardSymbol> Empty = new Dictionary<ulong, MethodGuardSymbol>();
+    internal static readonly IReadOnlyDictionary<ulong, DebugFunctionSymbol[]> EmptyFunctions = new Dictionary<ulong, DebugFunctionSymbol[]>();
 
-    internal static IReadOnlyDictionary<ulong, MethodGuardSymbol> Read(string path, ElfTables main, ImageDocument image)
+    internal static (IReadOnlyDictionary<ulong, MethodGuardSymbol> Guards, IReadOnlyDictionary<ulong, DebugFunctionSymbol[]> Functions, string? Source)
+        ReadAll(string path, ElfTables main, ImageDocument image)
     {
         try
         {
-            if (main.Sections.Where(s => s.Name == ".gnu_debuglink" && s.Type == 1).ToArray() is not [var link]) return Empty;
+            if (main.Sections.Where(s => s.Name == ".gnu_debuglink" && s.Type == 1).ToArray() is not [var link]) return (Empty, EmptyFunctions, null);
             var filename = main.Reader.String(link.Offset, link.Size, 0);
-            if (filename is "" or "." or ".." || !filename.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.')) return Empty;
+            if (filename is "" or "." or ".." || !filename.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.')) return (Empty, EmptyFunctions, null);
             var crcOffset = (filename.Length + 4) & ~3;
-            if ((ulong)crcOffset + 4 != link.Size || BuildId(main) is not { } buildId) return Empty;
+            if ((ulong)crcOffset + 4 != link.Size || BuildId(main) is not { } buildId) return (Empty, EmptyFunctions, null);
             var crc = main.Reader.U32(link.Offset + crcOffset);
             var file = new FileInfo(Path.Combine(Path.GetDirectoryName(path) ?? "", filename));
-            if (!file.Exists || (file.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0 || file.Length < 64) return Empty;
+            if (!file.Exists || (file.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0 || file.Length < 64) return (Empty, EmptyFunctions, null);
             var reader = new ImageReader(File.ReadAllBytes(file.FullName));
-            if (Crc32(reader.Bytes) != crc) return Empty;
+            if (Crc32(reader.Bytes) != crc) return (Empty, EmptyFunctions, null);
             var debug = new ElfTables(reader);
-            if (reader.U16(16) != main.Reader.U16(16) || debug.Machine != main.Machine || BuildId(debug) != buildId) return Empty;
+            if (reader.U16(16) != main.Reader.U16(16) || debug.Machine != main.Machine || BuildId(debug) != buildId) return (Empty, EmptyFunctions, null);
             var hash = Convert.ToHexStringLower(SHA256.HashData(reader.Bytes));
-            return Guards(debug, image, $"GNU debuglink={filename} CRC32={crc:x8} BuildID={buildId} SHA256={hash}");
+            var source = $"GNU debuglink={filename} CRC32={crc:x8} BuildID={buildId} SHA256={hash}";
+            return (Guards(debug, image, source), FunctionSymbols(debug, image), source);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or OverflowException)
         {
-            return Empty;
+            return (Empty, EmptyFunctions, null);
         }
+    }
+
+    private static IReadOnlyDictionary<ulong, DebugFunctionSymbol[]> FunctionSymbols(ElfTables elf, ImageDocument image)
+    {
+        if (elf.Sections.Where(s => s.Type == 2).ToArray() is not [var table]) return EmptyFunctions;
+        var matchesImage = elf.Sections.Select(s => image.Sections.Any(m => m.Name == s.Name && m.Address == s.VA
+            && m.Size == s.Size && m.Flags == s.Flags)).ToArray();
+        var grouped = new Dictionary<ulong, List<DebugFunctionSymbol>>();
+        foreach (var symbol in elf.Symbols(table))
+        {
+            var (name, info, index, address, size) = symbol;
+            if (string.IsNullOrEmpty(name) || index == 0 || index >= elf.Sections.Length || !matchesImage[index]) continue;
+            var kind = info & 15;
+            if (kind is not (2 or 10)) continue; // STT_FUNC / STT_GNU_IFUNC
+            var section = elf.Sections[index];
+            if ((section.Flags & 4) == 0) continue;
+            if (address < section.VA || address - section.VA >= section.Size) continue;
+            var (qualified, paramCount, firstParam) = ParseItaniumSymbol(name);
+            if (!grouped.TryGetValue(address, out var list)) grouped[address] = list = [];
+            if (!list.Any(existing => existing.RawName == name))
+                list.Add(new(address, size, name, qualified, paramCount, firstParam));
+        }
+        return grouped.ToDictionary(p => p.Key, p => p.Value.ToArray());
+    }
+
+    /// <summary>
+    /// 轻量解析 Itanium C++ 修饰名，提取规范限定名（如 il2cpp::vm::ClassInlines::InitFromCodegenSlow）、
+    /// 简单参数个数与首个结构体指针参数名（供重载区分）。无法解析的模板/复杂参数保留完整限定名，参数摘要为 null。
+    /// </summary>
+    internal static (string QualifiedName, int? ParameterCount, string? FirstParameterType) ParseItaniumSymbol(string raw)
+    {
+        if (!raw.StartsWith("_Z", StringComparison.Ordinal) || raw.Length < 4)
+            return (raw, null, null);
+        var i = 2;
+        string qualified;
+        if (raw[i] == 'N')
+        {
+            i++;
+            // 可选 cv/ref 限定符（K/V/r）
+            while (i < raw.Length && raw[i] is 'K' or 'V' or 'r') i++;
+            var parts = new List<string>();
+            while (i < raw.Length && raw[i] != 'E')
+            {
+                if (raw[i] == 'L') { i++; continue; }
+                if (!TryReadLengthPrefixed(raw, ref i, out var part))
+                    return (raw, null, null);
+                parts.Add(part);
+                // 含模板实参（I...E）的符号不拆开，避免混淆模板实例名
+                if (i < raw.Length && raw[i] == 'I')
+                    return (raw, null, null);
+            }
+            if (i >= raw.Length || raw[i] != 'E' || parts.Count == 0)
+                return (raw, null, null);
+            i++; // consume 'E'
+            qualified = string.Join("::", parts);
+        }
+        else
+        {
+            if (raw[i] == 'L') i++;
+            if (!TryReadLengthPrefixed(raw, ref i, out var name))
+                return (raw, null, null);
+            if (i < raw.Length && raw[i] == 'I')
+                return (raw, null, null);
+            qualified = name;
+        }
+
+        if (i >= raw.Length) return (qualified, null, null);
+        if (i == raw.Length - 1 && raw[i] == 'v') return (qualified, 0, null);
+
+        var count = 0;
+        string? firstParam = null;
+        while (i < raw.Length)
+        {
+            if (!TrySkipSimpleType(raw, ref i, out var typeName))
+                return (qualified, null, firstParam);
+            if (count == 0) firstParam = typeName;
+            count++;
+        }
+        return (qualified, count, firstParam);
+    }
+
+    private static bool TryReadLengthPrefixed(string s, ref int i, out string name)
+    {
+        name = "";
+        if (i >= s.Length || !char.IsAsciiDigit(s[i]) || s[i] == '0') return false;
+        var start = i;
+        while (i < s.Length && char.IsAsciiDigit(s[i])) i++;
+        if (!int.TryParse(s.AsSpan(start, i - start), NumberStyles.None, CultureInfo.InvariantCulture, out var len))
+            return false;
+        if (len <= 0 || i + len > s.Length) return false;
+        name = s.Substring(i, len);
+        i += len;
+        return true;
+    }
+
+    private static bool TrySkipSimpleType(string s, ref int i, out string? named)
+    {
+        named = null;
+        while (i < s.Length && s[i] is 'P' or 'R' or 'K' or 'V' or 'r') i++;
+        if (i >= s.Length) return false;
+        if (char.IsAsciiDigit(s[i]))
+            return TryReadLengthPrefixed(s, ref i, out named);
+        if (s[i] == 'S')
+        {
+            i++;
+            if (i < s.Length && s[i] == '_') { i++; return true; }
+            while (i < s.Length && char.IsAsciiLetterOrDigit(s[i])) i++;
+            if (i < s.Length && s[i] == '_') { i++; return true; }
+            return false;
+        }
+        if (s[i] == 'D' && i + 1 < s.Length && s[i + 1] is 's' or 'i' or 'n')
+        {
+            i += 2;
+            return true;
+        }
+        // 基本内置类型编码（v/b/c/a/h/s/t/i/j/l/m/x/y/f/d/e/w）
+        if ("vbchstijlmxyfedwa".Contains(s[i]))
+        {
+            i++;
+            return true;
+        }
+        return false;
     }
 
     private static string? BuildId(ElfTables elf)

@@ -32,7 +32,7 @@ public static class CodeChecks
             "托管代码节中没有缺少展开信息的被引用入口；运行时节中的：" + string.Join("，", map.ReferencedWithoutUnwind.Select(p => $"{Hex(p.Key)}({p.Value})")));
 
         checks.Add("scan.conditional-escape", "Error", map.Functions.Count, scan.EscapingConditionals.Select(e => $"{Where(e.Site)} → {Where(e.Target)}").ToArray(),
-            "条件分支（B.cond/CBZ/TBZ）不离开所在函数");
+            "条件分支不跳入其他函数内部");
 
         var calls = new List<string>();
         var tails = new List<string>();
@@ -50,7 +50,7 @@ public static class CodeChecks
                     tailCount++;
                     if (!map.IsEntry(r.Target)) tails.Add($"{Where(r.Site)} → {Where(r.Target)}");
                     break;
-                case RefKind.Address or RefKind.Adr when image.IsExecutable(r.Target):
+                case RefKind.Address when image.SectionAt(r.Target) is { Executable: true }:
                     // 同一函数内的代码地址是局部标号（跳转表基址等），不是入口
                     if (map.At(r.Site) is { } owner && owner.Contains(r.Target)) { localLabels++; break; }
                     pointerCount++;
@@ -58,9 +58,9 @@ public static class CodeChecks
                     break;
             }
         }
-        checks.Add("scan.call-targets", "Error", callCount, calls, "BL 目标都是函数入口（含 PLT 桩）");
-        checks.Add("scan.tailcall-targets", "Error", tailCount, tails, "跳出函数的 B 目标都是函数入口（勘误补丁已还原）");
-        checks.Add("scan.code-pointers", "Error", pointerCount, codePointers, $"ADRP+ADD / ADR 构造的、指向所在函数之外的代码地址都是函数入口（函数内局部标号 {localLabels} 处）");
+        checks.Add("scan.call-targets", "Error", callCount, calls, "直接调用目标都是函数入口（含导入桩）");
+        checks.Add("scan.tailcall-targets", "Error", tailCount, tails, "跳出函数的尾调用目标都是函数入口");
+        checks.Add("scan.code-pointers", "Error", pointerCount, codePointers, $"指令构造的、指向所在函数之外的代码地址都是函数入口（函数内局部标号 {localLabels} 处）");
 
         var relocated = image.RelocatedPointerTargets().Where(image.IsExecutable).Distinct().ToArray();
         checks.Add("reloc.code-pointers", "Error", relocated.Length,
@@ -75,7 +75,7 @@ public static class CodeChecks
         var calledOnly = new HashSet<ulong>(scan.All.Where(r => r.Kind is RefKind.Call or RefKind.TailCall).Select(r => r.Target));
         var unowned = managed.Where(f => !registrations.ByAddress.ContainsKey(f.Start)).ToArray();
         checks.Info("managed.functions", managed.Length,
-            $"有注册表所有者 {owned}；无所有者 {unowned.Length}（其中被 BL/B 调用 {unowned.Count(f => calledOnly.Contains(f.Start))}，" +
+            $"有注册表所有者 {owned}；无所有者 {unowned.Length}（其中被直接/尾调用 {unowned.Count(f => calledOnly.Contains(f.Start))}，" +
             $"无代码引用 {unowned.Count(f => !calledOnly.Contains(f.Start))}）");
         checks.Info("registrations.addresses", registrations.ByAddress.Count,
             $"注册表入口 {registrations.Entries.Count} 条落在 {registrations.ByAddress.Count} 个不同地址；" +

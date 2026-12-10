@@ -62,7 +62,7 @@ internal static class Program
     {
         Directory.CreateDirectory(output);
         var loaded = ModelBuilder.LoadModel(binaryPath, metadataPath);
-        if (loaded.Model.Image.Machine == ImageMachine.Arm64)
+        if (loaded.Model.Image.Machine is ImageMachine.Arm64 or ImageMachine.X64)
         {
             var bundle = FactsBuilder.Build(loaded, Console.Error.WriteLine);
             var facts = bundle.Facts;

@@ -100,15 +100,19 @@ internal sealed class MethodEnvironment(MethodRef method, MachineSignature signa
             return Bytes(syms, cell, syms.Arg(copy.Index, copy.Size * 8), 0);
         var bytes = new Sym?[cell.Size];
         if (cell.Space == LocalSpace.Frame)
+        {
+            var incomingBias = shapes.Abi.Convention.IncomingStackArgumentOffset(shapes.Abi.DataLayout);
             foreach (var (value, piece) in signature.StackInputs())
             {
-                var start = Math.Max(cell.Start, piece.Register.Index);
-                var end = Math.Min(cell.End, piece.Register.Index + piece.Width / 8);
+                var pieceStart = piece.Register.Index + incomingBias;
+                var start = Math.Max(cell.Start, pieceStart);
+                var end = Math.Min(cell.End, pieceStart + piece.Width / 8);
                 if (start >= end) continue;
                 var content = Input(syms, value, piece);
                 for (var at = start; at < end; at++)
-                    bytes[at - cell.Start] = syms.Slice(content, (int)(at - piece.Register.Index) * 8, 8);
+                    bytes[at - cell.Start] = syms.Slice(content, (int)(at - pieceStart) * 8, 8);
             }
+        }
         return syms.Concat(bytes.Select(b => b ?? syms.Undef(8)));
     }
 

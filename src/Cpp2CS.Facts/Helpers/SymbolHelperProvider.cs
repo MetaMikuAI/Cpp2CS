@@ -1,0 +1,197 @@
+using Cpp2CS.Image;
+
+namespace Cpp2CS.Facts;
+
+/// <summary>
+/// helper 身份的符号提供者（W6 实现）：读取映像旁侧符号表（<see cref="ImageDocument.DebugFunctionSymbols"/>）、
+/// 导入桩与直接导出，按纯数据表将 IL2CPP 运行时辅助函数名映射为 <see cref="HelperKind"/>、精确 C 原型与写屏障契约。
+/// 不含任何平台/编译器专有名称或字节指纹；ABI 专有异常展开/终止符号可由前端经 <paramref name="abiSymbols"/> 注入。
+/// </summary>
+public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirectory
+{
+    private sealed record HelperRule(
+        string QualifiedName,
+        HelperKind Kind,
+        string? Detail = null,
+        bool ReturnsInitializedMetadata = false,
+        WriteBarrierContract? Barrier = null,
+        HelperPrototype? Prototype = null,
+        int? ParameterCount = null,
+        string? FirstParameterType = null)
+    {
+        public bool Matches(DebugFunctionSymbol symbol) =>
+            string.Equals(symbol.QualifiedName, QualifiedName, StringComparison.Ordinal)
+            && (ParameterCount is null || symbol.ParameterCount == ParameterCount)
+            && (FirstParameterType is null || string.Equals(symbol.FirstParameterType, FirstParameterType, StringComparison.Ordinal));
+    }
+
+    // 纯 IL2CPP 运行时函数名到 HelperKind 的数据表（出处：libil2cpp codegen 与 vm 头文件）。
+    private static readonly HelperRule[] Rules =
+    [
+        new("il2cpp_codegen_initialize_runtime_metadata", HelperKind.InitMetadata, ReturnsInitializedMetadata: false),
+        new("il2cpp_codegen_initialize_runtime_metadata_inline", HelperKind.InitMetadata, ReturnsInitializedMetadata: true),
+        new("il2cpp::vm::ClassInlines::InitFromCodegenSlow", HelperKind.InitializedTypeInfo, ParameterCount: 1),
+        new("InitializedTypeInfo", HelperKind.InitializedTypeInfo, ParameterCount: 1),
+        new("il2cpp_codegen_runtime_class_init", HelperKind.ClassInit),
+        new("il2cpp_codegen_runtime_class_init_inline", HelperKind.ClassInit),
+        new("il2cpp_runtime_class_init", HelperKind.ClassInit),
+        new("Il2CppCodeGenWriteBarrier", HelperKind.WriteBarrier, Barrier: new WriteBarrierContract(0, null)),
+        new("Il2CppCodeGenWriteBarrierForClass", HelperKind.WriteBarrier, Barrier: new WriteBarrierContract(1, null)),
+        new("Il2CppCodeGenWriteBarrierForType", HelperKind.WriteBarrier, Barrier: new WriteBarrierContract(1, null)),
+        new("il2cpp_gc_wbarrier_set_field", HelperKind.WriteBarrier, Barrier: new WriteBarrierContract(1, 2)),
+        new("il2cpp_codegen_object_new", HelperKind.ObjectNew),
+        new("il2cpp_object_new", HelperKind.ObjectNew),
+        new("il2cpp_codegen_raise_null_reference_exception", HelperKind.Throw, Detail: "System.NullReferenceException"),
+        new("il2cpp_codegen_raise_index_out_of_range_exception", HelperKind.Throw, Detail: "System.IndexOutOfRangeException"),
+        new("il2cpp_codegen_raise_divide_by_zero_exception", HelperKind.Throw, Detail: "System.DivideByZeroException"),
+        new("il2cpp_codegen_raise_overflow_exception", HelperKind.Throw, Detail: "System.OverflowException"),
+        new("il2cpp_codegen_raise_out_of_memory_exception", HelperKind.Throw, Detail: "System.OutOfMemoryException"),
+        new("RaiseInvalidCastException", HelperKind.Throw, Detail: "System.InvalidCastException"),
+        new("il2cpp_codegen_raise_invalid_cast_exception", HelperKind.Throw, Detail: "System.InvalidCastException"),
+        new("il2cpp_codegen_raise_profile_exception", HelperKind.Throw, Detail: "System.NotSupportedException"),
+        new("il2cpp_codegen_raise_exception", HelperKind.Raise, Prototype: new HelperPrototype(OpKind.Throw, 2, false)),
+        new("il2cpp_raise_exception", HelperKind.Raise, Prototype: new HelperPrototype(OpKind.Throw, 1, false)),
+        new("il2cpp_codegen_rethrow_exception", HelperKind.Rethrow),
+        new("il2cpp::utils::RethrowException", HelperKind.Rethrow),
+        new("Box", HelperKind.Box, ParameterCount: 2),
+        new("il2cpp_value_box", HelperKind.Box),
+        new("Unbox_internal", HelperKind.Unbox, Prototype: new HelperPrototype(OpKind.Unbox, 1, true)),
+        new("il2cpp_object_unbox", HelperKind.Unbox, Prototype: new HelperPrototype(OpKind.Unbox, 1, true)),
+        new("UnBox_Any", HelperKind.UnboxAny),
+        new("IsInst", HelperKind.IsInst, ParameterCount: 2),
+        new("IsInstClass", HelperKind.IsInst, ParameterCount: 2),
+        new("IsInstSealed", HelperKind.IsInst, ParameterCount: 2),
+        new("il2cpp_codegen_class_is_assignable_from", HelperKind.IsAssignableFrom),
+        new("il2cpp_class_is_assignable_from", HelperKind.IsAssignableFrom),
+        new("il2cpp::vm::ClassInlines::GetInterfaceInvokeDataFromVTableSlowPath", HelperKind.InterfaceLookup, FirstParameterType: "Il2CppObject"),
+        new("SZArrayNew", HelperKind.NewArray, Prototype: new HelperPrototype(OpKind.NewArray, 2, true)),
+        new("ArrayNewSpecific", HelperKind.NewArray, Prototype: new HelperPrototype(OpKind.NewArray, 2, true)),
+        new("il2cpp_array_new_specific", HelperKind.NewArray, Prototype: new HelperPrototype(OpKind.NewArray, 2, true)),
+        new("GenArrayNew", HelperKind.NewArrayFull, Prototype: new HelperPrototype(OpKind.NewArray, 2, true)),
+        new("il2cpp_array_new_full", HelperKind.NewArrayFull, Prototype: new HelperPrototype(OpKind.NewArray, 3, true)),
+        new("il2cpp_codegen_memory_barrier", HelperKind.MemoryBarrier),
+        new("il2cpp::vm::Thread::FullMemoryBarrier", HelperKind.MemoryBarrier),
+        new("il2cpp::icalls::mscorlib::System::Threading::Thread::MemoryBarrier", HelperKind.MemoryBarrier),
+        new("il2cpp_codegen_get_instance_field_data_pointer", HelperKind.FieldAddress),
+        new("NullCheck", HelperKind.NullCheck, ParameterCount: 1),
+        new("il2cpp_codegen_get_array_type_mismatch_exception", HelperKind.GetException, Detail: "System.ArrayTypeMismatchException"),
+        new("il2cpp_codegen_get_argument_exception", HelperKind.GetException, Detail: "System.ArgumentException"),
+        new("il2cpp_codegen_get_argument_null_exception", HelperKind.GetException, Detail: "System.ArgumentNullException"),
+        new("il2cpp_codegen_get_overflow_exception", HelperKind.GetException, Detail: "System.OverflowException"),
+        new("il2cpp_codegen_would_box_to_non_null", HelperKind.GenericHasValue),
+        new("il2cpp_codegen_runtime_constrained_call", HelperKind.ConstrainedCall),
+        new("il2cpp::icalls::mscorlib::System::Threading::Interlocked::CompareExchange_T", HelperKind.CompareExchangeReference),
+        new("il2cpp_codegen_get_generic_virtual_method_internal", HelperKind.GenericVirtualResolver),
+        new("il2cpp_codegen_is_reference_or_contains_references", HelperKind.ReferenceOrContainsReferences),
+        new("il2cpp_codegen_get_executing_assembly", HelperKind.ExecutingAssembly),
+        new("il2cpp_object_get_virtual_method", HelperKind.VirtualMethodLookup),
+        new("il2cpp_string_new_len", HelperKind.StringNew),
+    ];
+
+    private static readonly ILookup<string, HelperRule> RulesByName = Rules.ToLookup(r => r.QualifiedName, StringComparer.Ordinal);
+
+    private readonly IFunctionDirectory map;
+    private readonly IReadOnlyDictionary<string, HelperKind> abiSymbols;
+    private readonly Dictionary<ulong, string[]> exportsByAddress;
+    private readonly Dictionary<ulong, RuntimeHelper> helpers = [];
+
+    public string Name => "symbol-table";
+    public IReadOnlyDictionary<ulong, RuntimeHelper> Helpers => helpers;
+
+    public SymbolHelperProvider(IFunctionDirectory map, IReadOnlyDictionary<string, HelperKind>? abiSymbols = null)
+    {
+        this.map = map;
+        this.abiSymbols = abiSymbols ?? new Dictionary<string, HelperKind>(StringComparer.Ordinal);
+        exportsByAddress = map.Image.Exports
+            .GroupBy(p => p.Value)
+            .ToDictionary(g => g.Key, g => g.Select(p => p.Key).OrderBy(n => n, StringComparer.Ordinal).ToArray());
+    }
+
+    public RuntimeHelper? At(ulong address) => helpers.GetValueOrDefault(address);
+
+    public IReadOnlyDictionary<ulong, RuntimeHelper> Identify(IReadOnlyDictionary<ulong, int> callSites)
+    {
+        var batch = new Dictionary<ulong, RuntimeHelper>(callSites.Count);
+        foreach (var (target, count) in callSites)
+        {
+            var helper = Classify(target, count);
+            helpers[target] = helper;
+            batch[target] = helper;
+        }
+        return batch;
+    }
+
+    private RuntimeHelper Classify(ulong address, int sites)
+    {
+        // 1. 导入桩（PLT）
+        if (map.At(address) is { Region: CodeRegion.Plt } stub && stub.Start == address)
+        {
+            return stub.Import is not null
+                ? new RuntimeHelper(address, HelperKind.Import, stub.Import, "导入桩", sites)
+                : new RuntimeHelper(address, HelperKind.Unknown, null, "无符号导入桩", sites);
+        }
+
+        // 2. 旁侧符号表匹配（IL2CPP 规则表 + 前端注入的 ABI 符号表）
+        if (map.Image.DebugFunctionSymbols.TryGetValue(address, out var symbols) && symbols.Length > 0)
+        {
+            var matched = new List<(RuntimeHelper Helper, string Symbol)>();
+            foreach (var symbol in symbols)
+            {
+                if (abiSymbols.TryGetValue(symbol.RawName, out var abiKind) || abiSymbols.TryGetValue(symbol.QualifiedName, out abiKind))
+                {
+                    matched.Add((new RuntimeHelper(address, abiKind, null, $"符号 {symbol.QualifiedName}", sites), symbol.QualifiedName));
+                    continue;
+                }
+                foreach (var rule in RulesByName[symbol.QualifiedName])
+                {
+                    if (!rule.Matches(symbol)) continue;
+                    matched.Add((new RuntimeHelper(address, rule.Kind, rule.Detail, $"符号 {symbol.QualifiedName}", sites)
+                    {
+                        ReturnsInitializedMetadata = rule.ReturnsInitializedMetadata,
+                        Barrier = rule.Barrier,
+                        Prototype = rule.Prototype,
+                    }, symbol.QualifiedName));
+                }
+            }
+
+            if (matched.Count > 0)
+            {
+                var first = matched[0].Helper;
+                var consistent = matched.All(m =>
+                    m.Helper.Kind == first.Kind
+                    && m.Helper.Detail == first.Detail
+                    && m.Helper.ReturnsInitializedMetadata == first.ReturnsInitializedMetadata
+                    && Equals(m.Helper.Barrier, first.Barrier)
+                    && Equals(m.Helper.Prototype, first.Prototype));
+                if (consistent) return first;
+                return new RuntimeHelper(address, HelperKind.Unknown, null,
+                    "同址符号映射到冲突的 helper 种类：" + string.Join(", ", matched.Select(m => $"{m.Symbol}->{m.Helper.Kind}").Distinct()), sites);
+            }
+        }
+
+        // 3. 直接命中导出的 il2cpp_* 符号（不沿跳板猜测，防止短包装误认）
+        if (exportsByAddress.TryGetValue(address, out var exports))
+        {
+            foreach (var exportName in exports)
+            {
+                var rule = RulesByName[exportName].FirstOrDefault();
+                if (rule is not null)
+                {
+                    return new RuntimeHelper(address, rule.Kind, rule.Detail, $"直接导出 {exportName}", sites)
+                    {
+                        ReturnsInitializedMetadata = rule.ReturnsInitializedMetadata,
+                        Barrier = rule.Barrier,
+                        Prototype = rule.Prototype,
+                    };
+                }
+            }
+            if (exports.FirstOrDefault(e => e.StartsWith("il2cpp_", StringComparison.Ordinal)) is { } genericExport)
+                return new RuntimeHelper(address, HelperKind.Export, genericExport, $"直接导出 {genericExport}", sites);
+        }
+
+        var names = map.Image.DebugFunctionSymbols.TryGetValue(address, out var dbg) && dbg.Length > 0
+            ? "未映射符号：" + string.Join(", ", dbg.Select(d => d.QualifiedName).Distinct().Take(3))
+            : "无符号记录";
+        return new RuntimeHelper(address, HelperKind.Unknown, null, names, sites);
+    }
+}

@@ -30,10 +30,10 @@ public sealed partial class CodeScan : ICodeScan
 
     public FunctionShape ShapeOf(int function) => shapes[function];
 
-    public bool IsDirectSlotArgument(CodeRef argument, ulong slot, ulong callSite, ulong functionStart)
+    public bool PassesAddressAsFirstArgument(CodeRef argument, ulong slot, ulong callSite, CodeFunction function)
     {
         // 用调用前连续的 ADRP + ADD X0/LDR X0 重算地址。跨块的地址共识由 FixedDataReferences 核对。
-        if (argument.Site + 4 != callSite || argument.Site < functionStart + 4
+        if (argument.Site + 4 != callSite || argument.Site < function.Start + 4
             || Map.Word(callSite) is not { } branch || !A64.IsBl(branch)
             || Map.Word(argument.Site - 4) is not { } page || !A64.IsAdrp(page)
             || A64.Rd(page) == 31 || Map.Word(argument.Site) is not { } word || A64.Rn(word) != A64.Rd(page) || A64.Rd(word) != 0) return false;
@@ -98,7 +98,7 @@ public sealed partial class CodeScan : ICodeScan
             if (A64.IsBlr(w)) { indirectCalls++; Clobber(live); continue; }
             if (A64.IsBr(w)) { indirectJumps++; continue; }
             if (A64.IsRet(w)) { returns++; continue; }
-            if (A64.IsAdr(w)) { list.Add(new(pc, A64.AdrTarget(w, pc), RefKind.Adr, 0)); live[A64.Rd(w)] = false; continue; }
+            if (A64.IsAdr(w)) { list.Add(new(pc, A64.AdrTarget(w, pc), RefKind.Address, 0)); live[A64.Rd(w)] = false; continue; }
             if (A64.IsAdrp(w))
             {
                 var rd = A64.Rd(w);
