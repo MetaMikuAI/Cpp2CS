@@ -2387,7 +2387,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             if (vocabulary.Effects(candidateFast.ArmRegion).Count != 0)
                 continue;
             var coldPred = branch.ConditionForEdge(candidateCold.EntryEdge);
-            if (coldPred is not ({ Kind: ConditionKind.EqualZero } or { Kind: ConditionKind.BitZero }))
+            if (coldPred is not ({ Kind: ConditionKind.EqualZero } or { Kind: ConditionKind.BitZero, BitIndex: 0 }))
                 continue;
             if (vocabulary.LoadAccess(coldPred.Left) is not { } flagAccess
                 || vocabulary.Location(flagAccess) is not RuntimeFieldLocation
@@ -3063,7 +3063,11 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             reason = null;
             return true;
         }
-        var phi = exitG.Statements.OfType<Phi>().FirstOrDefault(p => Equals(p.Target, phiTarget));
+        var evalBlock = snapshot.Index.TryGetGraphBlockId(exitG, out var exitId)
+            ? snapshot.Index.CopyBlock(exitId)
+            : exitG;
+        var phi = evalBlock.Statements.OfType<Phi>().FirstOrDefault(p => Equals(p.Target, phiTarget))
+            ?? exitG.Statements.OfType<Phi>().FirstOrDefault(p => Equals(p.Target, phiTarget));
         if (phi is null) { reason = $"未找到 φ {phiTarget}"; return false; }
 
         Sym? expectedSym = source switch

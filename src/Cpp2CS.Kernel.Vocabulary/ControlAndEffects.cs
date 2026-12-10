@@ -15,7 +15,6 @@ public enum CallForm : byte
 /// <summary>运行时 helper 调用的识别信息（对应词汇的 Helper 查询）。</summary>
 public sealed record HelperCallInfo(
     HelperKind Kind,
-    string? Detail,
     bool ReturnsInitializedMetadata,
     HelperPrototype? Prototype,
     TypeRef? ExceptionType = null);

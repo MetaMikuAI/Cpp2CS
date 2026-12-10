@@ -191,6 +191,9 @@ public sealed partial class SymTable
                 }
             case OpSym { Op: { Kind: OperatorKind.Convert } op } convert when op.Conversion == ConvKind.SignExtend && low + width <= convert.Args[0].Width:
                 return Slice(convert.Args[0], low, width);
+            case OpSym { Op: { Kind: OperatorKind.Convert } op } convert when op.Conversion == ConvKind.SignExtend && low == 0
+                && width > convert.Args[0].Width && width is 16 or 32 or 64 && convert.Args[0].Width is 8 or 16 or 32:
+                return Convert(ConvKind.SignExtend, convert.Args[0], width);
             // 跨过原值最高位的片：原值从 low 起的高段，再按其最高位（即原值的符号位）扩展。只改写成标准宽度的整数，
             // 其余宽度的片仍按整体的切片下降。
             case OpSym { Op: { Kind: OperatorKind.Convert } op } convert when op.Conversion == ConvKind.SignExtend && low > 0 && low < convert.Args[0].Width
@@ -484,6 +487,8 @@ public sealed partial class SymTable
             case ConvKind.Truncate: return Slice(operand, 0, width);
             case ConvKind.Bitcast when operand.Width == width: return operand;
             case ConvKind.SignExtend when operand.Width >= width: return Slice(operand, 0, width);
+            case ConvKind.SignExtend when operand is OpSym { Op: { Kind: OperatorKind.Convert, Conversion: ConvKind.SignExtend }, Args: [{ Width: 8 or 16 } inner] }:
+                return Convert(ConvKind.SignExtend, inner, width);
             case ConvKind.SignExtend when operand is ConstSym c: return Const(unchecked((ulong)c.Signed), width);
             // 符号扩展只看最高位，低位的零片留在原位；形式与 sext(x) << k 的规范化相同。
             case ConvKind.SignExtend when operand is ConcatSym { Parts: [ConstSym { Value: 0 } zero, ..] }:

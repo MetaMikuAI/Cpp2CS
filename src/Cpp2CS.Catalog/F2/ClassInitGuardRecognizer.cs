@@ -40,7 +40,7 @@ public sealed class ClassInitGuardRecognizer : IRecognizer
                 if (vocabulary.Effects(candidateFast.ArmRegion).Count != 0)
                     continue;
                 var pred = branch.ConditionForEdge(candidateCold.EntryEdge);
-                if (pred is not ({ Kind: ConditionKind.EqualZero } or { Kind: ConditionKind.BitZero }))
+                if (pred is not ({ Kind: ConditionKind.EqualZero } or { Kind: ConditionKind.BitZero, BitIndex: 0 }))
                     continue;
                 if (vocabulary.LoadAccess(pred.Left) is not { } readAccess)
                     continue;
@@ -125,7 +125,7 @@ public sealed class ClassInitGuardRecognizer : IRecognizer
             if (!allValid || initCallCount == 0)
                 continue;
 
-            if (!TryBuildExitMappings(vocabulary, region, out var exitMappings))
+            if (vocabulary.PreRegionExitMappings(region.Id) is not { } exitMappings)
                 continue;
 
             var credential = new FactCredential(
@@ -163,70 +163,5 @@ public sealed class ClassInitGuardRecognizer : IRecognizer
             return true;
         return vocabulary.Entity(candidate) is { Kind: MetadataEntityKind.Class, Type: { } candType }
             && TypeRefs.Representations.Equals(candType, ownerType);
-    }
-
-    private static bool TryBuildExitMappings(
-        IVocabulary vocabulary,
-        RegionInfo region,
-        out List<ExitValueMapping> mappings)
-    {
-        mappings = [];
-        var exitBlock = region.Exits[0];
-        var seenPhis = new HashSet<ValueId>();
-        foreach (var phiVal in region.ExitPhis)
-        {
-            if (!seenPhis.Add(phiVal))
-                continue;
-
-            ValueId? preRegionVal = null;
-            var hasNonUnknown = false;
-            var hasUnknownEdge = false;
-            var allEdgesValid = true;
-            var allSamePreRegion = true;
-            foreach (var exitEdge in region.ExitEdges)
-            {
-                var edgeVal = vocabulary.EdgeValue(phiVal, exitEdge);
-                if (edgeVal is null)
-                {
-                    allEdgesValid = false;
-                    break;
-                }
-                if (vocabulary.Kind(edgeVal.Value) == ValueKind.Unknown)
-                {
-                    hasUnknownEdge = true;
-                    continue;
-                }
-
-                hasNonUnknown = true;
-                if (preRegionVal is null)
-                {
-                    if (vocabulary.AvailableBefore(edgeVal.Value, region.Entry))
-                        preRegionVal = edgeVal.Value;
-                    else
-                        allSamePreRegion = false;
-                }
-                else if (!vocabulary.SameValue(edgeVal.Value, preRegionVal.Value))
-                {
-                    allSamePreRegion = false;
-                }
-            }
-            if (!allEdgesValid)
-                return false;
-            if (!hasNonUnknown)
-                continue;
-
-            if (hasUnknownEdge)
-            {
-                if (preRegionVal is null || !allSamePreRegion)
-                    return false;
-                continue;
-            }
-
-            if (preRegionVal is null || !allSamePreRegion)
-                return false;
-
-            mappings.Add(new ExitValueMapping(phiVal, exitBlock, new PreRegionValueSource(preRegionVal.Value)));
-        }
-        return true;
     }
 }

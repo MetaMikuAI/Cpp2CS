@@ -61,6 +61,9 @@ public sealed class Arm64Machine : IInstructionLifter
         RedZoneSize = 0,
         ShadowSpaceSize = 0,
         PositionalSlots = false,
+        // AAPCS64 不要求调用方或被调方扩展窄于 32 位的整数高位，由接收方自行截断/扩展
+        NarrowArgumentExtension = NarrowIntegerExtension.None,
+        NarrowReturnExtension = NarrowIntegerExtension.None,
         PreservedIntegers = Enumerable.Range(19, 11).Select(Storage.Gpr).ToArray(),
         UnboundReceiver = new(Storage.Gpr(0), TargetDataLayout.ElfArm64.PointerBits, 0),
         IntegerArguments = Enumerable.Range(0, 8).Select(Storage.Gpr).ToArray(),

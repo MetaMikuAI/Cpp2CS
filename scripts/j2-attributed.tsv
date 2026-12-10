@@ -1,0 +1,7 @@
+# J2 跨平台执行对照已归因行为差异清单（格式：assembly<TAB>method<TAB>signature<TAB>reason）
+# 仅收录已逐个核对原生机器码、确认属于编译器跨架构代码生成差异且两侧恢复各自忠于原生码的条目。
+assembly	method	signature	reason
+mscorlib.dll	System.Text.StringBuilder.Append	instance System.Text.StringBuilder(char)	LLVM 跨架构返回参数优化差异：arm64 尾调返回被调结果，x86_64 保存并返回 this；两侧均忠于各自机器码，对照器调用桩返回新对象导致表观分歧
+mscorlib.dll	System.Text.StringBuilder.AppendFormat	instance System.Text.StringBuilder(string,object)	LLVM 跨架构返回参数优化差异：arm64 直接返回 AppendFormatHelper 结果，x86_64 经被调者保存寄存器 mov rax, r15 返回 this；两侧均忠于各自机器码，对照器调用桩返回新对象导致表观分歧
+mscorlib.dll	System.Text.StringBuilder.AppendFormat	instance System.Text.StringBuilder(string,object,object)	LLVM 跨架构返回参数优化差异：arm64 直接返回 AppendFormatHelper 结果，x86_64 经被调者保存寄存器 mov rax, r15 返回 this；两侧均忠于各自机器码，对照器调用桩返回新对象导致表观分歧
+mscorlib.dll	System.Text.StringBuilder.AppendFormat	instance System.Text.StringBuilder(System.IFormatProvider,string,object)	LLVM 跨架构返回参数优化差异：arm64 直接返回 AppendFormatHelper 结果，x86_64 经被调者保存寄存器 mov rax, r12 返回 this；两侧均忠于各自机器码，对照器调用桩返回新对象导致表观分歧

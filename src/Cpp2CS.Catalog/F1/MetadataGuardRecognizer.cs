@@ -116,6 +116,9 @@ public sealed class MetadataGuardRecognizer : IRecognizer
             if (!allValid || initCallCount == 0 || flagWriteCount == 0)
                 continue;
 
+            if (vocabulary.PreRegionExitMappings(region.Id) is not { } exitMappings)
+                continue;
+
             var credential = new FactCredential(
                 Id,
                 region.Entry,
@@ -132,7 +135,7 @@ public sealed class MetadataGuardRecognizer : IRecognizer
                 new SingleExit(region.Exits[0]),
                 region.ExitEdges,
                 null,
-                [],
+                exitMappings,
                 credential));
         }
     }

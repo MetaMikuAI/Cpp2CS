@@ -64,7 +64,17 @@ internal sealed class VocabularyView : IVocabulary
                 snapshot.Types.ExceptionType(helper.Detail),
             _ => null,
         };
-        return new HelperCallInfo(helper.Kind, helper.Detail, helper.ReturnsInitializedMetadata, RuntimeHelperAbi.Find(helper), exType);
+        return new HelperCallInfo(helper.Kind, helper.ReturnsInitializedMetadata, RuntimeHelperAbi.Find(helper), exType);
+    }
+
+    internal RuntimeHelper? RawHelper(CallSiteId call)
+    {
+        if (!index.IsValid(call)) return null;
+        var rec = index.Call(call);
+        return rec.CopyCall is { Kind: CallKind.Direct or CallKind.Tail, Target: Const target }
+            && snapshot.Facts.Helpers.At(target.Value) is { Kind: not HelperKind.Unknown } helper
+            ? helper
+            : null;
     }
 
     public ValueId? Argument(CallSiteId call, int argIndex)
@@ -270,7 +280,7 @@ internal sealed class VocabularyView : IVocabulary
             return exceptionType is not null;
         }
 
-        if (helper is { Kind: HelperKind.Throw, Detail: { Length: > 0 } hDetail })
+        if (helper is { Kind: HelperKind.Throw } && RawHelper(callId) is { Detail: { Length: > 0 } hDetail })
         {
             exceptionType = helper.ExceptionType ?? snapshot.Types.ExceptionType(hDetail);
             if (exceptionType is null) return false;
@@ -313,7 +323,7 @@ internal sealed class VocabularyView : IVocabulary
         if (info.Results.Count == 0) return false;
 
         string? exName = null;
-        if (helper is { Kind: HelperKind.GetException, Detail: { Length: > 0 } hDetail })
+        if (helper is { Kind: HelperKind.GetException } && RawHelper(callId) is { Detail: { Length: > 0 } hDetail })
         {
             exName = hDetail;
             exceptionType = helper.ExceptionType ?? snapshot.Types.ExceptionType(hDetail);
@@ -356,6 +366,74 @@ internal sealed class VocabularyView : IVocabulary
 
     public IReadOnlyList<RegionEffect> Effects(RegionId region) =>
         RegionAnalyzer.GetOrComputeEffects(region, snapshot);
+
+    public IReadOnlyList<ExitValueMapping>? PreRegionExitMappings(RegionId region)
+    {
+        if (!index.IsValid(region)) return null;
+        var info = index.Region(region).Info;
+        if (info.Exits.Count != 1) return null;
+
+        var exitBlock = info.Exits[0];
+        var mappings = new List<ExitValueMapping>();
+        var seenPhis = new HashSet<ValueId>();
+        foreach (var phiVal in info.ExitPhis)
+        {
+            if (!seenPhis.Add(phiVal))
+                continue;
+
+            ValueId? preRegionVal = null;
+            var hasNonUnknown = false;
+            var hasUnknownEdge = false;
+            var allEdgesValid = true;
+            var allSamePreRegion = true;
+            foreach (var exitEdge in info.ExitEdges)
+            {
+                var edgeVal = EdgeValue(phiVal, exitEdge);
+                if (edgeVal is null)
+                {
+                    allEdgesValid = false;
+                    break;
+                }
+                if (Kind(edgeVal.Value) == ValueKind.Unknown)
+                {
+                    hasUnknownEdge = true;
+                    continue;
+                }
+
+                hasNonUnknown = true;
+                if (preRegionVal is null)
+                {
+                    if (AvailableBefore(edgeVal.Value, info.Entry))
+                        preRegionVal = edgeVal.Value;
+                    else
+                        allSamePreRegion = false;
+                }
+                else if (!SameValue(edgeVal.Value, preRegionVal.Value))
+                {
+                    allSamePreRegion = false;
+                }
+            }
+
+            if (!allEdgesValid)
+                return null;
+            if (!hasNonUnknown)
+                continue;
+
+            if (hasUnknownEdge)
+            {
+                if (preRegionVal is null || !allSamePreRegion)
+                    return null;
+                continue;
+            }
+
+            if (preRegionVal is null || !allSamePreRegion)
+                return null;
+
+            mappings.Add(new ExitValueMapping(phiVal, exitBlock, new PreRegionValueSource(preRegionVal.Value)));
+        }
+
+        return mappings;
+    }
 
     public bool SameValue(ValueId left, ValueId right)
     {

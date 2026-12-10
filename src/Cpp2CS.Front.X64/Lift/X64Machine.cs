@@ -62,6 +62,9 @@ public sealed class X64Machine : IInstructionLifter
         RedZoneSize = 128,
         ShadowSpaceSize = 0,
         PositionalSlots = false,
+        // clang SysV AMD64：调用方按有无符号把窄于 32 位的整数实参扩展至 32 位（signext/zeroext）；返回值高位不保证扩展
+        NarrowArgumentExtension = NarrowIntegerExtension.ExtendedTo32,
+        NarrowReturnExtension = NarrowIntegerExtension.None,
         PreservedIntegers =
         [
             X64Registers.GprRbx,

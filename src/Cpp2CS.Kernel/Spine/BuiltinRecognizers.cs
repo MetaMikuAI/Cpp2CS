@@ -90,14 +90,16 @@ internal sealed class ImportCallRecognizer : IRecognizer
 
     public void Recognize(IVocabulary vocabulary, IFactSink sink)
     {
+        if (vocabulary is not VocabularyView view)
+            return;
+
         foreach (var callId in vocabulary.Calls)
         {
             var info = vocabulary.Call(callId);
             if (!info.IsDirect || info.ResolvedOp is not null || info.ResolvedMethod is not null)
                 continue;
 
-            var helper = vocabulary.Helper(callId);
-            if (helper is not { Kind: HelperKind.Import, Detail: { } symbol })
+            if (view.RawHelper(callId) is not { Kind: HelperKind.Import, Detail: { } symbol })
                 continue;
 
             var spec = StandardImportSpec(symbol);

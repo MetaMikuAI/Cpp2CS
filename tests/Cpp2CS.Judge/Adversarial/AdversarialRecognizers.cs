@@ -581,7 +581,7 @@ internal static class AdversarialRecognizers
                     var hasNonNre = calls.Any(c =>
                         c.Helper is { Kind: HelperKind.Raise }
                         || (c.Helper is { Kind: HelperKind.Throw or HelperKind.GetException } h
-                            && !string.Equals(h.Detail, "System.NullReferenceException", StringComparison.Ordinal)));
+                            && !string.Equals(h.ExceptionType?.ToString(), "System.NullReferenceException", StringComparison.Ordinal)));
                     if (!allThrowHelpers || !hasNonNre) continue;
 
                     var exTargets = CollectExceptionTargets(vocabulary, branch.Block, cold);
@@ -657,7 +657,7 @@ internal static class AdversarialRecognizers
                     if (!callsByBlock.TryGetValue(cold, out var calls) || calls.Count == 0) continue;
                     if (!calls.All(c => c.Helper is { Kind: HelperKind.NullCheck }
                         || (c.Helper is { Kind: HelperKind.Throw or HelperKind.GetException } h
-                            && string.Equals(h.Detail, "System.NullReferenceException", StringComparison.Ordinal))))
+                            && string.Equals(h.ExceptionType?.ToString(), "System.NullReferenceException", StringComparison.Ordinal))))
                         continue;
 
                     var region = vocabulary.Region(branchId);
@@ -704,13 +704,14 @@ internal static class AdversarialRecognizers
                 var info = vocabulary.Call(callId);
                 if (!info.IsDirect || info.ResolvedOp is not null) continue;
                 var helper = vocabulary.Helper(callId);
-                if (helper is not { Kind: HelperKind.Import, Detail: { Length: > 0 } symbol }) continue;
+                if (helper is not { Kind: HelperKind.Import }) continue;
 
                 // 故意声明错误签名（无参无返回或与表不符的参数类型）
                 var wrongSpec = helper.Prototype is { ParameterCount: 0, ReturnsValue: false }
                     ? new CPrototypeSignatureSpec([CValueKind.IntegerOrPointer], CValueKind.IntegerOrPointer)
                     : new CPrototypeSignatureSpec([], null);
 
+                const string symbol = "memcpy";
                 sink.Emit(new CallFact(
                     callId,
                     new ExternalCallIdentity(ExternalCallKind.Import, symbol, new RuntimeOp(OpKind.Import, symbol)),
@@ -758,7 +759,7 @@ internal static class AdversarialRecognizers
                 bogus ??= own is null ? null : new ByRefRef(own);
                 if (bogus is null) continue;
 
-                var noReturn = info.DoesNotReturn || HelperPrototypes.IsNoReturnOp(opKind) || HelperPrototypes.IsNoReturn(h.Kind, h.Detail);
+                var noReturn = info.DoesNotReturn || HelperPrototypes.IsNoReturnOp(opKind) || HelperPrototypes.IsNoReturn(h.Kind);
                 sink.Emit(new CallFact(
                     c,
                     new RuntimeOpCallIdentity(new RuntimeOp(opKind, bogus)),
@@ -1008,7 +1009,8 @@ internal static class AdversarialRecognizers
                 // 1. 判空守卫：替换为另一个可用的不同值
                 if (throwPred is { Kind: ConditionKind.EqualZero }
                     && effects.All(e => vocabulary.Helper(e.Call!.Value) is { Kind: HelperKind.NullCheck }
-                        || (vocabulary.Helper(e.Call!.Value) is { Kind: HelperKind.Throw, Detail: "System.NullReferenceException" })))
+                        || (vocabulary.Helper(e.Call!.Value) is { Kind: HelperKind.Throw } th
+                            && string.Equals(th.ExceptionType?.ToString(), "System.NullReferenceException", StringComparison.Ordinal))))
                 {
                     var tested = throwPred.Left;
                     ValueId? other = null;
@@ -1049,7 +1051,8 @@ internal static class AdversarialRecognizers
 
                 // 2. 越界守卫：对调 BoundsCheck 的 (index, length) 操作数
                 if (throwPred is { Kind: ConditionKind.UnsignedGreaterOrEqual or ConditionKind.UnsignedLessOrEqual, Right: { } right }
-                    && effects.All(e => vocabulary.Helper(e.Call!.Value) is { Kind: HelperKind.Throw, Detail: "System.IndexOutOfRangeException" }))
+                    && effects.All(e => vocabulary.Helper(e.Call!.Value) is { Kind: HelperKind.Throw } th
+                        && string.Equals(th.ExceptionType?.ToString(), "System.IndexOutOfRangeException", StringComparison.Ordinal)))
                 {
                     var (idxVal, lenVal) = throwPred.Kind == ConditionKind.UnsignedGreaterOrEqual
                         ? (throwPred.Left, right)

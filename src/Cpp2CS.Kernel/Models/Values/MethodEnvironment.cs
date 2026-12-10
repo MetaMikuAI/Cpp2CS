@@ -37,12 +37,29 @@ internal sealed class MethodEnvironment(MethodRef method, MachineSignature signa
     private Sym Input(SymTable syms, MachineValue? value, AbiPiece piece) => value switch
     {
         null => syms.Entity(new Symbol(SymbolKind.Method, method)),
-        { Transfer: Transfer.Value } => syms.Slice(syms.Arg(value.Index, ValueWidth(value)), piece.Offset * 8, piece.Width),
+        { Transfer: Transfer.Value } => NarrowExtendedArgument(syms, value, piece),
         { Transfer: Transfer.Reference } => syms.Arg(value.Index, piece.Width),
         { Transfer: Transfer.Copy } => syms.Local(LocalSpace.Copy(value.Index), 0),
         { Transfer: Transfer.ResultBuffer } => syms.Local(LocalSpace.Result, 0),
         _ => syms.Unknown($"入口 {piece.Register}", piece.Width),
     };
+
+    private Sym NarrowExtendedArgument(SymTable syms, MachineValue value, AbiPiece piece)
+    {
+        var width = ValueWidth(value);
+        var slice = syms.Slice(syms.Arg(value.Index, width), piece.Offset * 8, piece.Width);
+        if (shapes.Abi.Convention.NarrowArgumentExtension == NarrowIntegerExtension.ExtendedTo32
+            && value.Pieces.Length == 1 && piece.Offset == 0 && piece.Width < 32 && width == piece.Width
+            && value.Index >= 0 && value.Index < method.Method.Parameters.Count)
+        {
+            var paramType = method.Argument(value.Index).Type;
+            if (ValueRepresentation.Kind(paramType) is TypeKind.Int or TypeKind.Bool)
+                return ManagedTypes.IsSigned(paramType)
+                    ? syms.Convert(ConvKind.SignExtend, slice, 32)
+                    : syms.ZeroExtend(slice, 32);
+        }
+        return slice;
+    }
 
     public Sym? CallResult(SymTable syms, Call call, int index, IReadOnlyList<Sym> arguments)
     {
@@ -56,13 +73,41 @@ internal sealed class MethodEnvironment(MethodRef method, MachineSignature signa
             return syms.Entity(Symbol.FromUsage(initUsage.Usage));
         if (call.Op is { } op && RuntimeOps.Of(op.Kind)?.ResultWidths?.Invoke(call) is { } widths && index < widths.Count)
             return syms.Result(call, widths.Count == 1 ? 0 : index + 1, widths[index]);
-        if (Shape(call).IsRuntime)
+        var shape = Shape(call);
+        if (shape.IsRuntime)
             return storage == shapes.Abi.Convention.IntegerResults[0] || call.Results.Length == 1 ? syms.Result(call, 0, shapes.Facts.ImageContract.PointerBits) : null;
-        if (Shape(call).Signature?.Return is not { Transfer: Transfer.Value } result) return null;
+        if (shape.Signature?.Return is not { Transfer: Transfer.Value } result) return null;
         foreach (var piece in result.Pieces)
             if (piece.Register == storage)
-                return syms.Slice(syms.Result(call, 0, ValueWidth(result)), piece.Offset * 8, piece.Width);
+            {
+                var width = ValueWidth(result);
+                var slice = syms.Slice(syms.Result(call, 0, width), piece.Offset * 8, piece.Width);
+                if (shapes.Abi.Convention.NarrowReturnExtension == NarrowIntegerExtension.ExtendedTo32
+                    && result.Pieces.Length == 1 && piece.Offset == 0 && piece.Width < 32 && width == piece.Width
+                    && TryUniformNarrowReturnSignedness(shape.Candidates, out var isSigned))
+                    return isSigned
+                        ? syms.Convert(ConvKind.SignExtend, slice, 32)
+                        : syms.ZeroExtend(slice, 32);
+                return slice;
+            }
         return null;
+    }
+
+    private static bool TryUniformNarrowReturnSignedness(IReadOnlyList<MethodRef> candidates, out bool isSigned)
+    {
+        isSigned = false;
+        if (candidates.Count == 0) return false;
+        bool? agreed = null;
+        foreach (var candidate in candidates)
+        {
+            var retType = candidate.Concrete(candidate.Method.ReturnType);
+            if (ValueRepresentation.Kind(retType) is not (TypeKind.Int or TypeKind.Bool)) return false;
+            var signed = ManagedTypes.IsSigned(retType);
+            if (agreed is { } prev && prev != signed) return false;
+            agreed = signed;
+        }
+        isSigned = agreed!.Value;
+        return true;
     }
 
     /// <summary>读取元数据槽、只读常量数据、已知类的静态字段区、MethodInfo.klass 及虚表项。</summary>
@@ -109,13 +154,13 @@ internal sealed class MethodEnvironment(MethodRef method, MachineSignature signa
             var incomingBias = shapes.Abi.Convention.IncomingStackArgumentOffset(shapes.Abi.DataLayout);
             foreach (var (value, piece) in signature.StackInputs())
             {
+                var content = Input(syms, value, piece);
                 var pieceStart = piece.Register.Index + incomingBias;
                 var start = Math.Max(cell.Start, pieceStart);
-                var end = Math.Min(cell.End, pieceStart + piece.Width / 8);
+                var end = Math.Min(cell.End, pieceStart + content.Width / 8);
                 if (start >= end) continue;
-                var content = Input(syms, value, piece);
                 for (var at = start; at < end; at++)
-                    bytes[at - cell.Start] = syms.Slice(content, (int)(at - pieceStart) * 8, 8);
+                    bytes[at - cell.Start] ??= syms.Slice(content, (int)(at - pieceStart) * 8, 8);
             }
         }
         return syms.Concat(bytes.Select(b => b ?? syms.Undef(8)));

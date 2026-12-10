@@ -33,75 +33,98 @@ internal static class RegionAnalyzer
         var graphG = snapshot.GraphG;
         var domG = snapshot.DominatorsG;
 
-        // 1. 先检查单侧仅抛出（无正常出口）的守卫形态
-        var trueThrows = TryCollectThrowOnlyArm(trueG, entryG, falseG, graphG, domG, out var trueThrowInt, out var trueThrowShared);
-        var falseThrows = TryCollectThrowOnlyArm(falseG, entryG, trueG, graphG, domG, out var falseThrowInt, out var falseThrowShared);
-
         Block? joinG = null;
         HashSet<Block>? armTInt = null, armTShared = null;
         HashSet<Block>? armFInt = null, armFShared = null;
         bool armTDirect = false, armFDirect = false;
         bool armTThrows = false, armFThrows = false;
 
-        if (trueThrows && !falseThrows)
+        // 1. 先检查纯非对称菱形（一臂无内部终结块且独占汇合到另一臂，含汇合出口自身仅抛出的情况如无条件抛出方法前的元数据守卫）
+        if (TryCollectArmToTarget(trueG, entryG, falseG, graphG, domG, out var pureTInt, out var pureTShared)
+            && pureTShared.Count == 0 && !pureTInt.Any(b => b.NormalSuccessorCount == 0))
         {
             joinG = falseG;
-            armTInt = trueThrowInt;
-            armTShared = trueThrowShared;
-            armTThrows = true;
+            armTInt = pureTInt;
+            armTShared = pureTShared;
             armFInt = [];
             armFShared = [];
             armFDirect = true;
         }
-        else if (falseThrows && !trueThrows)
+        else if (TryCollectArmToTarget(falseG, entryG, trueG, graphG, domG, out var pureFInt, out var pureFShared)
+            && pureFShared.Count == 0 && !pureFInt.Any(b => b.NormalSuccessorCount == 0))
         {
             joinG = trueG;
-            armFInt = falseThrowInt;
-            armFShared = falseThrowShared;
-            armFThrows = true;
+            armFInt = pureFInt;
+            armFShared = pureFShared;
             armTInt = [];
             armTShared = [];
             armTDirect = true;
         }
-        else if (!trueThrows && !falseThrows)
+        else
         {
-            // 2. 非对称菱形：一臂直接到汇合块，另一臂经独占内部块回到该汇合块（如 F1/F2）
-            if (TryCollectArmToTarget(trueG, entryG, falseG, graphG, domG, out var tInt, out var tShared))
+            // 2. 再检查单侧仅抛出（无正常出口）的守卫形态
+            var trueThrows = TryCollectThrowOnlyArm(trueG, entryG, falseG, graphG, domG, out var trueThrowInt, out var trueThrowShared);
+            var falseThrows = TryCollectThrowOnlyArm(falseG, entryG, trueG, graphG, domG, out var falseThrowInt, out var falseThrowShared);
+
+            if (trueThrows && !falseThrows)
             {
                 joinG = falseG;
-                armTInt = tInt;
-                armTShared = tShared;
+                armTInt = trueThrowInt;
+                armTShared = trueThrowShared;
+                armTThrows = true;
                 armFInt = [];
                 armFShared = [];
                 armFDirect = true;
             }
-            else if (TryCollectArmToTarget(falseG, entryG, trueG, graphG, domG, out var fInt, out var fShared))
+            else if (falseThrows && !trueThrows)
             {
                 joinG = trueG;
-                armFInt = fInt;
-                armFShared = fShared;
+                armFInt = falseThrowInt;
+                armFShared = falseThrowShared;
+                armFThrows = true;
                 armTInt = [];
                 armTShared = [];
                 armTDirect = true;
             }
-            else if (TryCollectSymmetricDiamond(trueG, falseG, entryG, graphG, domG,
-                out var symJoin, out var stInt, out var stShared, out var sfInt, out var sfShared))
+            else if (trueThrows == falseThrows)
             {
-                // 3. 对称双臂菱形：两臂分别经独占内部块汇合于同一出口块
-                joinG = symJoin;
-                armTInt = stInt;
-                armTShared = stShared;
-                armFInt = sfInt;
-                armFShared = sfShared;
+                // 3. 含共享终结块的非对称菱形或对称双臂菱形
+                if (TryCollectArmToTarget(trueG, entryG, falseG, graphG, domG, out var tInt, out var tShared))
+                {
+                    joinG = falseG;
+                    armTInt = tInt;
+                    armTShared = tShared;
+                    armFInt = [];
+                    armFShared = [];
+                    armFDirect = true;
+                }
+                else if (TryCollectArmToTarget(falseG, entryG, trueG, graphG, domG, out var fInt, out var fShared))
+                {
+                    joinG = trueG;
+                    armFInt = fInt;
+                    armFShared = fShared;
+                    armTInt = [];
+                    armTShared = [];
+                    armTDirect = true;
+                }
+                else if (TryCollectSymmetricDiamond(trueG, falseG, entryG, graphG, domG,
+                    out var symJoin, out var stInt, out var stShared, out var sfInt, out var sfShared))
+                {
+                    joinG = symJoin;
+                    armTInt = stInt;
+                    armTShared = stShared;
+                    armFInt = sfInt;
+                    armFShared = sfShared;
+                }
+                else
+                {
+                    return null;
+                }
             }
             else
             {
                 return null;
             }
-        }
-        else
-        {
-            return null;
         }
 
         var interiorG = new HashSet<Block>(ReferenceEqualityComparer.Instance);

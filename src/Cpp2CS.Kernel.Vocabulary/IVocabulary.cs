@@ -61,6 +61,13 @@ public interface IVocabulary
     /// <summary>11. 区域内的全部可观察效果（调用、内存写入、有序访存、未建模效果），按次序返回。</summary>
     IReadOnlyList<RegionEffect> Effects(RegionId region);
 
+    /// <summary>
+    /// 尝试为单出口区域的全部出口 φ 构建等价区域前值对应：
+    /// 若每个非未知出口 φ 沿所有折叠入边都携带同一个在区域入口前已可用的值，返回对应清单；
+    /// 否则（存在区域内新定义或各入边不等价）返回 null。
+    /// </summary>
+    IReadOnlyList<ExitValueMapping>? PreRegionExitMappings(RegionId region);
+
     /// <summary>12. 两个值经符号与位来源规范化后是否等价。</summary>
     bool SameValue(ValueId left, ValueId right);
 

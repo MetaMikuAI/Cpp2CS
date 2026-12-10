@@ -14,7 +14,7 @@ id:        f1.metadata-guard
     - Call：Helper 为 HelperKind.InitMetadata，且 Argument 0 为已登记元数据槽地址（Entity.IsSlotAddress = true 或 AddressOf 为 MetadataSlotLocation），至少 1 次
     - MemoryWrite 或 OrderedAccess(Store)：Location 为同一个守卫标志 GuardFlagLocation(f, IsZeroInitializedWritableByte = true)，写入值为非零常量，至少 1 次
     - 不含任何其他可观察效果
-  全部声明效果处置为 EliminatedBookkeeping；出口 φ 除冷侧调用破坏的调用者保存寄存器外均为区域前既有值
+  全部声明效果处置为 EliminatedBookkeeping；通过 PreRegionExitMappings(r) 取得出口 φ 到区域前等价既有值的对应清单
 平台条件:  无
 ```
 

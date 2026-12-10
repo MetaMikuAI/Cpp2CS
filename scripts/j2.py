@@ -28,6 +28,41 @@ sys.path.insert(0, str(SCRIPT_DIR))
 from j0 import MethodKey, format_key, is_emitted_clean, load_recover_dir  # noqa: E402
 
 
+DEFAULT_ATTRIBUTED = SCRIPT_DIR / "j2-attributed.tsv"
+
+
+AttributedKey = Tuple[str, str, str]  # (assembly, declaring_type.method_name, signature)
+
+
+def to_attributed_key(key: MethodKey) -> AttributedKey:
+    assembly, decl_type, method_name, signature = key
+    target = f"{decl_type}.{method_name}" if decl_type else method_name
+    return (assembly, target, signature)
+
+
+def load_attributed_list(path: Optional[Path]) -> Dict[AttributedKey, str]:
+    """Load attributed behavioral-difference entries (TSV: assembly, method, signature, reason)."""
+    result: Dict[AttributedKey, str] = {}
+    if path is None or not path.is_file():
+        return result
+    with path.open("r", encoding="utf-8") as f:
+        for lineno, raw in enumerate(f, start=1):
+            line = raw.rstrip("\r\n")
+            if not line or line.lstrip().startswith("#"):
+                continue
+            cols = line.split("\t")
+            if len(cols) >= 4:
+                asm, method, sig, reason = cols[0].strip(), cols[1].strip(), cols[2].strip(), cols[3].strip()
+                if asm == "assembly" and method == "method":
+                    continue
+                if not reason:
+                    raise SystemExit(f"已归因清单 {path}:{lineno} 缺少原因列")
+                result[(asm, method, sig)] = reason
+            else:
+                raise SystemExit(f"已归因清单 {path}:{lineno} 格式错误（需要 4 列：assembly\\tmethod\\tsignature\\treason）")
+    return result
+
+
 def load_emitted_index(recover_dir: Path) -> Dict[Tuple[str, int], Tuple[str, str]]:
     """Map (assembly, token_int) -> (entry_hex, method_display) from emitted.tsv."""
     emitted_path = recover_dir / "emitted.tsv"
@@ -130,11 +165,20 @@ def main() -> int:
     parser.add_argument("--metadata", type=Path, help="Path to global-metadata.dat (required with --judge)")
     parser.add_argument("--time-limit", type=float, default=20.0, help="Per-method Judge time limit in seconds")
     parser.add_argument("--cases", type=int, default=None, help="Override Judge test case count")
+    parser.add_argument(
+        "--attributed",
+        type=Path,
+        default=DEFAULT_ATTRIBUTED,
+        help="Optional TSV file of attributed behavioral differences (assembly, method, signature, reason)",
+    )
+    parser.add_argument("--no-attributed", action="store_true", help="Disable attributed behavioral-difference list")
     parser.add_argument("--output", type=Path, help="Optional TSV report output path")
     args = parser.parse_args()
 
     if args.judge is not None and (args.arm64_so is None or args.metadata is None):
         parser.error("--judge requires --arm64-so and --metadata")
+
+    attributed = {} if args.no_attributed else load_attributed_list(args.attributed)
 
     arm64 = load_recover_dir(args.arm64_dir)
     other = load_recover_dir(args.other_dir)
@@ -169,6 +213,7 @@ def main() -> int:
             arm64_no_ref.append(key)
 
     exec_verified: List[Tuple[MethodKey, str]] = []
+    exec_attributed: List[Tuple[MethodKey, str, str, str]] = []
     exec_mismatch: List[Tuple[MethodKey, str, str]] = []
     exec_unresolved: List[Tuple[MethodKey, str, str]] = []
 
@@ -209,7 +254,11 @@ def main() -> int:
                     if verdict == "verified":
                         exec_verified.append((key, detail))
                     elif verdict == "mismatch":
-                        exec_mismatch.append((key, verdict, detail))
+                        akey = to_attributed_key(key)
+                        if akey in attributed:
+                            exec_attributed.append((key, attributed[akey], verdict, detail))
+                        else:
+                            exec_mismatch.append((key, verdict, detail))
                     else:
                         exec_unresolved.append((key, verdict, detail))
         else:
@@ -220,42 +269,37 @@ def main() -> int:
     consistent = len(strict_same) + len(exec_verified)
     pct = (100.0 * consistent / arm64_total) if arm64_total > 0 else 0.0
 
-    print(f"ARM64 参照写出数: {arm64_total}")
-    print(f"一致: {consistent}/{arm64_total} ({pct:.1f}%)（严格相同 {len(strict_same)}，经执行确认 {len(exec_verified)}）")
-    print(f"不一致/缺失: {len(exec_mismatch) + len(exec_unresolved) + len(other_missing)}（执行 mismatch {len(exec_mismatch)}，未能裁定 {len(exec_unresolved)}，另一平台未写出 {len(other_missing)}）")
-    print(f"无参照（ARM64 有洞但另一平台写出）: {len(arm64_no_ref)}")
-    print()
-
     tsv_lines = ["status\tassembly\tmethod\tsignature\tdetail"]
     for key in strict_same:
-        line = f"严格相同\t{format_key(key)}\t"
-        tsv_lines.append(line)
-        print(line)
+        tsv_lines.append(f"严格相同\t{format_key(key)}\t")
     for key, detail in exec_verified:
-        line = f"经执行确认\t{format_key(key)}\t{detail}"
-        tsv_lines.append(line)
-        print(line)
+        tsv_lines.append(f"经执行确认\t{format_key(key)}\t{detail}")
+    for key, reason, verdict, detail in exec_attributed:
+        tsv_lines.append(f"已归因差异\t{format_key(key)}\t{reason}（{verdict}: {detail}）")
     for key, verdict, detail in exec_mismatch:
-        line = f"行为不一致\t{format_key(key)}\t{verdict}: {detail}"
-        tsv_lines.append(line)
-        print(line)
+        tsv_lines.append(f"行为不一致\t{format_key(key)}\t{verdict}: {detail}")
     for key, verdict, detail in exec_unresolved:
-        line = f"未能裁定\t{format_key(key)}\t{verdict}: {detail}"
-        tsv_lines.append(line)
-        print(line)
+        tsv_lines.append(f"未能裁定\t{format_key(key)}\t{verdict}: {detail}")
     for key, _, o_rec in other_missing:
         reason = "另一平台未发布" if o_rec is None else ("另一平台有洞" if o_rec.get("hasUnrecovered") else "另一平台未写出 CIL")
-        line = f"另一平台未写出\t{format_key(key)}\t{reason}"
-        tsv_lines.append(line)
-        print(line)
+        tsv_lines.append(f"另一平台未写出\t{format_key(key)}\t{reason}")
     for key in arm64_no_ref:
-        line = f"无参照\t{format_key(key)}\tARM64 有洞"
-        tsv_lines.append(line)
-        print(line)
+        tsv_lines.append(f"无参照\t{format_key(key)}\tARM64 有洞")
 
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text("\n".join(tsv_lines) + "\n", encoding="utf-8")
+
+    print(f"ARM64 参照写出数: {arm64_total}")
+    print(f"一致: {consistent}/{arm64_total} ({pct:.1f}%)（严格相同 {len(strict_same)}，经执行确认 {len(exec_verified)}）")
+    print(
+        f"不一致/缺失: {len(exec_mismatch) + len(exec_attributed) + len(exec_unresolved) + len(other_missing)}"
+        f"（执行 mismatch {len(exec_mismatch)}，已归因差异 {len(exec_attributed)}，未能裁定 {len(exec_unresolved)}，另一平台未写出 {len(other_missing)}）"
+    )
+    print(f"无参照（ARM64 有洞但另一平台写出）: {len(arm64_no_ref)}")
+    print()
+    for line in tsv_lines[1:]:
+        print(line)
 
     return 1 if exec_mismatch else 0
 

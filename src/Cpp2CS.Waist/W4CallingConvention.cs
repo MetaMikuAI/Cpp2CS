@@ -7,7 +7,16 @@ namespace Cpp2CS.Waist;
 /// <summary>C 原型实参或返回值的寄存器类别。</summary>
 public enum CArgKind : byte { Void, Integer, Float }
 
-/// <summary>W4 调用约定契约：栈指针、实参与返回寄存器、保存与破坏寄存器、返回地址位置、红区与影子空间。</summary>
+/// <summary>窄于 32 位的标量整数（含 bool/char/窄枚举）实参或返回值的高位扩展约定（W4）。</summary>
+public enum NarrowIntegerExtension : byte
+{
+    /// <summary>高位未定义，由接收方自行截断或按类型扩展。</summary>
+    None,
+    /// <summary>发送方按类型的有无符号将其扩展至 32 位，接收方可直接读取完整 32 位槽。</summary>
+    ExtendedTo32,
+}
+
+/// <summary>W4 调用约定契约：栈指针、实参与返回寄存器、保存与破坏寄存器、返回地址位置、红区、影子空间与窄整数扩展约定。</summary>
 public sealed class CallingConvention
 {
     public required Storage StackPointer { get; init; }
@@ -23,6 +32,10 @@ public sealed class CallingConvention
     public int ShadowSpaceSize { get; init; }
     /// <summary>整数与浮点实参是否共享位置序号（Win64 为 true，AAPCS64/SysV 为 false）。</summary>
     public bool PositionalSlots { get; init; }
+    /// <summary>窄于 32 位的整数实参高位是否由调用方按有无符号扩展至 32 位。</summary>
+    public NarrowIntegerExtension NarrowArgumentExtension { get; init; } = NarrowIntegerExtension.None;
+    /// <summary>窄于 32 位的整数返回值高位是否由被调用方按有无符号扩展至 32 位。</summary>
+    public NarrowIntegerExtension NarrowReturnExtension { get; init; } = NarrowIntegerExtension.None;
     /// <summary>被调用者在所有出口完整保留的通用寄存器。</summary>
     public IReadOnlyList<Storage> PreservedIntegers { get; init; } = [];
     /// <summary>实例调用接收者位置独立于未知返回类型时给出。</summary>

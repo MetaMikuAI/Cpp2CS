@@ -26,9 +26,6 @@ public sealed class ClassInitCallRecognizer : IRecognizer
             if (helper is not { Kind: HelperKind.ClassInit, Prototype: { } proto })
                 continue;
 
-            if (IsInsideClassInitGuardColdArm(vocabulary, info.Block))
-                continue;
-
             if (vocabulary.Argument(callId, 0) is not { } arg0
                 || vocabulary.Entity(arg0) is not { Kind: MetadataEntityKind.Class, Type: { } ownerType })
                 continue;
@@ -41,28 +38,5 @@ public sealed class ClassInitCallRecognizer : IRecognizer
                 DoesNotReturn: false,
                 new FactCredential(Id, site, [site], ["helper-class-init", "arg0-class-entity"])));
         }
-    }
-
-    private static bool IsInsideClassInitGuardColdArm(IVocabulary vocabulary, BlockId block)
-    {
-        var incoming = vocabulary.IncomingEdges(block);
-        if (incoming.Count != 1 || vocabulary.IsExceptionalEdge(incoming[0]))
-            return false;
-
-        var predEdge = incoming[0];
-        var predBlock = vocabulary.SourceBlock(predEdge);
-        if (vocabulary.BranchIn(predBlock) is not { } predBranchId)
-            return false;
-
-        var pred = vocabulary.Branch(predBranchId).ConditionForEdge(predEdge);
-        if (pred is not ({ Kind: ConditionKind.EqualZero } or { Kind: ConditionKind.BitZero }))
-            return false;
-
-        return vocabulary.LoadAccess(pred.Left) is { } flagRead
-            && vocabulary.Location(flagRead) is RuntimeFieldLocation
-            {
-                Struct: RuntimeStructKind.Class,
-                Field: RuntimeFieldKind.ClassCctorFinishedOrNoCctor,
-            };
     }
 }
