@@ -1,6 +1,6 @@
 namespace Cpp2CS.Judge;
 
-/// <summary>执行对照入口。execute：原生机器码与写出的 CIL 在同一合成内存上的执行对照。</summary>
+/// <summary>裁判入口。execute：原生与 CIL 执行对照；adversarial：J6 对抗识别器验收。</summary>
 internal static class Program
 {
     private static int Main(string[] args)
@@ -9,13 +9,16 @@ internal static class Program
         return args switch
         {
             ["execute", var binary, var metadata, var list, .. var options] => Execution.ExecutionCheck.Run(binary, metadata, list, options),
+            ["adversarial", var binary, var metadata, .. var options] => Adversarial.AdversarialCheck.Run(binary, metadata, options),
             _ => Usage(),
         };
     }
 
     private static int Usage()
     {
-        Console.Error.WriteLine("用法: Cpp2CS.Judge execute <libil2cpp.so> <global-metadata.dat> <方法清单> [--cases N] [--time-limit 秒] [--output 结果.tsv] [--csharp 程序集 --csharp-assembly 名称 --csharp-references 目录] [--verbose]");
+        Console.Error.WriteLine("用法:");
+        Console.Error.WriteLine("  Cpp2CS.Judge execute <libil2cpp.so> <global-metadata.dat> <方法清单> [--cases N] [--time-limit 秒] [--output 结果.tsv] [--csharp 程序集 --csharp-assembly 名称 --csharp-references 目录] [--verbose]");
+        Console.Error.WriteLine("  Cpp2CS.Judge adversarial <libil2cpp.so> <global-metadata.dat> [--assemblies 名称,...] [--output 目录] [--fact-cache-file 文件] [--only id,...] [--jobs N]");
         return 2;
     }
 }
