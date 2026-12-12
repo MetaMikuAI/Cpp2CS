@@ -22,6 +22,8 @@ public sealed class SpineRunResult
     public MethodAnalysis? Analysis { get; init; }
     public TypeOracle? Types { get; init; }
     internal AnalysisSnapshot? Snapshot { get; init; }
+    /// <summary>图纸 5.4：经代码折叠多候选按（程序集名，token）升序选中的调用点（键为调用指令地址，值为全部通过现场核对的候选）。</summary>
+    public IReadOnlyDictionary<ulong, IReadOnlyList<MethodRef>> AmbiguousFoldedCalls { get; init; } = new Dictionary<ulong, IReadOnlyList<MethodRef>>();
 
     public bool Succeeded => Failure is null && Snapshot is not null;
 }
@@ -135,6 +137,7 @@ public sealed class KernelEngine
             Analysis = refinement.FinalSnapshot?.ToMethodAnalysis(),
             Types = refinement.FinalSnapshot?.Types,
             Snapshot = refinement.FinalSnapshot,
+            AmbiguousFoldedCalls = refinement.AmbiguousFoldedCalls ?? new Dictionary<ulong, IReadOnlyList<MethodRef>>(),
         };
     }
 }

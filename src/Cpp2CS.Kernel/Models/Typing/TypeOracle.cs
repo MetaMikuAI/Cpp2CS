@@ -319,9 +319,13 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     private CallBinding ResolveCall(Call call)
     {
         var shape = shapes(call);
+        if (shape.HasMixedAbi)
+            return ResolveFoldedCall(call, shape, values.Arguments(call));
         if (shape.TargetProblem is { } problem) return new(null, problem);
         var candidates = shape.Candidates;
         if (candidates.Count == 0) return new(null, "未取得托管调用目标");
+        if (candidates.Count > 1)
+            return ResolveFoldedCall(call, shape, values.Arguments(call));
         var inputs = values.Arguments(call);
         var hidden = shape.Signature?.MethodInfo;
         var argument = hidden is null ? null : values.BoundInput(call, hidden, MachineSignature.MethodInfoIndex);
@@ -553,6 +557,8 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         cursors.Clear();
         offsetCursors.Clear();
         cellTypes = null;
+        observedVars = null;
+        varUsers = null;
     }
 
     /// <summary>φ 的下界：来源定义类型的汇合；没有引用、托管指针或指针类型时，来源可能都是位置的地址。</summary>

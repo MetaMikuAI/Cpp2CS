@@ -12,9 +12,32 @@ public sealed record CallResolution(ulong Site, ulong? NativeEntry, int TypeVers
 /// <summary>当前类型解中一次调用可采用的托管身份，以及决定它的证据或缺口。</summary>
 public sealed record CallBinding(MethodRef? Method, string Reason)
 {
+    /// <summary>代码折叠多候选经调用现场核对后剩余的候选（多于 1 个时记录）。</summary>
+    public IReadOnlyList<MethodRef>? SurvivingCandidates { get; init; }
+
+    /// <summary>该调用通过代码折叠多候选按（程序集名，token）升序消歧选中，方法需标"折叠候选不唯一"。</summary>
+    public bool FoldedAmbiguous { get; init; }
+
     // 调用身份与后续实参、帧、返回值的降级分开记录；拒绝身份时也保留入口的真实候选。
     public CallResolution At(ulong site, ulong? nativeEntry, int typeVersion, int block, IReadOnlyList<MethodRef> candidates,
-        string origin, string? targetProblem = null) => new(site, nativeEntry, typeVersion,
+        string origin, string? targetProblem = null)
+    {
+        if (SurvivingCandidates is { Count: > 1 } surviving)
+        {
+            var resolved = Method is not null && targetProblem is null;
+            var list = surviving.Select(m => new CallCandidate(
+                m,
+                resolved && NativeBindings.MethodInstances.Equals(m, Method!)
+                    ? "折叠候选-按程序集与token升序选中"
+                    : "折叠候选-通过现场核对")).ToArray();
+            return new(site, nativeEntry, typeVersion, list, Method, resolved ? "selected" : "blocked")
+            {
+                Block = block,
+                Reason = targetProblem ?? (FoldedAmbiguous ? "折叠候选不唯一" : Reason),
+            };
+        }
+        return new(site, nativeEntry, typeVersion,
             candidates.Select(m => new CallCandidate(m, origin)).ToArray(), Method, Method is not null && targetProblem is null ? "selected" : "blocked")
         { Block = block, Reason = targetProblem ?? Reason };
+    }
 }

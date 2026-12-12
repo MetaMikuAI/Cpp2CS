@@ -10,15 +10,25 @@ public sealed record CallShape(Call Call, IReadOnlyList<MethodRef> Candidates, M
     internal string? TargetProblem { get; init; }
     internal Func<MethodRef, MachineSignature?>? DirectInstance { get; init; }
     internal IReadOnlyList<MethodRef> EntryCandidates { get; init; } = Candidates;
+    /// <summary>直接调用入口下每个注册候选及其各自的机器签名（代码折叠时各候选签名可不同）。</summary>
+    internal IReadOnlyList<(MethodRef Method, MachineSignature? Signature, string? Problem)> CandidateForms { get; init; } = [];
+    /// <summary>入口存在多个候选且彼此机器签名不一致，但至少有一个候选具有有效机器签名。</summary>
+    internal bool HasMixedAbi => Signature is null && CandidateForms.Count > 1 && CandidateForms.Any(f => f.Signature is not null);
+    /// <summary>被调原生入口是否不读取指定寄存器（供混合 ABI 代码折叠的逐候选核对查询）。</summary>
+    internal Func<Storage, bool>? UnusedRegister { get; init; }
 
     // 只有实际需要核对的隐藏输入才能独立指名实例。未证未读的物理槽继续核对可能的身份冲突。
     internal AbiPiece? MethodInfoInput => Signature?.MethodInfo is { } piece && !Unused.Contains(piece.Register) ? piece : null;
 
     internal bool ProvesMethodInfo(MethodRef instance) => MethodInfoInput is not null && ProvesInstance(instance);
 
-    internal bool ProvesInstance(MethodRef instance) => TargetProblem is null && Signature is { } signature
-        && (DirectInstance is { } prove ? Candidates.Any(c => c.Method == instance.Method)
-            && prove(instance) is { } actual && CallShapes.SameShape(signature, actual) : Candidates.Contains(instance, NativeBindings.MethodInstances));
+    internal bool ProvesInstance(MethodRef instance) =>
+        DirectInstance is { } prove
+            ? (TargetProblem is null || HasMixedAbi)
+                && Candidates.Any(c => c.Method == instance.Method)
+                && prove(instance) is { } actual
+                && (Signature is null || CallShapes.SameShape(Signature, actual))
+            : TargetProblem is null && Signature is not null && Candidates.Contains(instance, NativeBindings.MethodInstances);
 
     /// <summary>被调方机器码不读取的输入寄存器：原生代码对这些位置的 IL 实参没有约束。</summary>
     public IReadOnlySet<Storage> Unused
@@ -138,10 +148,20 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
         }
         if (sawMethod && named is null)
             return new(call, methods, null) { TargetProblem = "隐藏 MethodInfo 与目标地址的实例或 ABI 不符" };
-        if (signature is null) return new(call, methods, null) { TargetProblem = entry.Problem };
+        if (signature is null)
+            return new(call, methods, null)
+            {
+                TargetProblem = entry.Problem,
+                DirectInstance = Prove,
+                EntryCandidates = methods,
+                CandidateForms = entry.Forms,
+                UnusedRegister = Ignored,
+            };
         return new(call, named is not null ? [named] : methods, signature)
         {
             DirectInstance = Prove, EntryCandidates = methods,
+            CandidateForms = entry.Forms,
+            UnusedRegister = Ignored,
             NativeUnread = new(() => signature.InputPieces().Where(input => input.Value?.Transfer != Transfer.ResultBuffer)
                 .Select(input => input.Piece.Register).Where(r => r.Bank is Bank.Gpr or Bank.Vec && Ignored(r)).ToHashSet()),
         };

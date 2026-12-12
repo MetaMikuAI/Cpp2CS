@@ -144,7 +144,8 @@ public sealed class KernelMethodRecovery
             spine.Types,
             spine.Snapshot.TypeUses,
             new InlineEvidence(types, spine.Method),
-            NullInlineProof.Instance);
+            NullInlineProof.Instance,
+            spine.AmbiguousFoldedCalls);
         analyses.Add(new("lowering", spine.Rounds, spine.Rounds, 0, lowered.Holes.Count, Math.Round(clock.Elapsed.TotalMilliseconds - lowerStart, 3)));
 
         var allHoles = RecoveryHole.Collect(spineHoles.Concat(lowered.Holes));
@@ -162,6 +163,7 @@ public sealed class KernelMethodRecovery
                 Rejections = rejections,
                 Calls = lowered.Calls,
                 Analyses = analyses,
+                HasAmbiguousFoldedCall = lowered.HasAmbiguousFoldedCall,
             };
         }
 
@@ -172,6 +174,7 @@ public sealed class KernelMethodRecovery
             Rejections = rejections,
             Calls = lowered.Calls,
             Analyses = analyses,
+            HasAmbiguousFoldedCall = lowered.HasAmbiguousFoldedCall,
         };
     }
 

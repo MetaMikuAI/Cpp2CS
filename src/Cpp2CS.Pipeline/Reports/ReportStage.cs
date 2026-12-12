@@ -128,6 +128,7 @@ internal static class ReportStage
                         address = partialProblem.Address is { } site ? $"0x{site:x}" : null, reason = partialProblem.Message },
                     instanceCheckStatus = result.UncheckedInstances > 0 ? "实例未全部核对" : null,
                     uncheckedInstances = result.UncheckedInstances > 0 ? result.UncheckedInstances : (int?)null,
+                    foldedCallStatus = result.HasAmbiguousFoldedCall ? "折叠候选不唯一" : null,
                     statements = result.Body?.Blocks.Sum(b => b.Statements.Count),
                     regions = result.Body?.Regions.Count,
                     features = result.Body is { } body ? Features(body) : null,

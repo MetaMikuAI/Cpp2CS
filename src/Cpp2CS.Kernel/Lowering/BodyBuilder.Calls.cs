@@ -22,8 +22,13 @@ internal sealed partial class BodyBuilder
         var signature = shape.Signature;
         var binding = oracle.Binding(call);
         var callee = binding.Method;
-        var targetFailure = shape.TargetProblem ?? (callee is null ? binding.Reason : signature is null ? "托管目标的机器签名未证" : null);
+        var targetFailure = (shape.HasMixedAbi ? null : shape.TargetProblem) ?? (callee is null ? binding.Reason : signature is null ? "托管目标的机器签名未证" : null);
         var origin = call.Resolved is not null || call.Op is not null ? "分派" : "原生入口";
+        if (callee is not null && targetFailure is null && ambiguousFoldedCalls.TryGetValue(call.Address, out var foldedSurviving) && foldedSurviving.Count > 1)
+        {
+            ambiguousFoldedBlocks.Add(block);
+            binding = binding with { SurvivingCandidates = foldedSurviving, FoldedAmbiguous = true };
+        }
         callResolutions.Add(binding.At(call.Address, call.Target is Const native ? native.Value : null, oracle.TypeRevision,
             block.Index, shape.EntryCandidates, origin, targetFailure));
         if (signature is null || callee is null)

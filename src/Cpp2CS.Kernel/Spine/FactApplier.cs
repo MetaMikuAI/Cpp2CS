@@ -75,7 +75,8 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         Storage[] NewResults,
         Variable[] NewDefines,
         Variable[] LiveDropped,
-        Block? ClobberBlockG = null) : ValidatedPlan(Item);
+        Block? ClobberBlockG = null,
+        IReadOnlyList<MethodRef>? AmbiguousFoldedCandidates = null) : ValidatedPlan(Item);
 
     private sealed record ResolvedRegionFootprint(
         CandidateItem Item,
@@ -135,7 +136,9 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         IReadOnlyList<EmittedFact> emitted,
         HashSet<FactRejectionKey> rejectedKeys,
         List<RuleDecision> decisions,
-        List<HoleRecord> holes)
+        List<HoleRecord> holes,
+        bool allowFoldedTieBreak = false,
+        Dictionary<ulong, IReadOnlyList<MethodRef>>? ambiguousFoldedCalls = null)
     {
         if (emitted.Count == 0) return new(0, 0, 0, 0, null);
 
@@ -203,7 +206,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             switch (item.Fact)
             {
                 case CallFact cf:
-                    var callStatus = ValidateCallFact(item, cf, snapshot, out var callPlan, out var callReason);
+                    var callStatus = ValidateCallFact(item, cf, snapshot, allowFoldedTieBreak, out var callPlan, out var callReason);
                     if (callStatus == RuleDecisionStatus.Applied && callPlan is not null)
                     {
                         validated.Add(callPlan);
@@ -367,6 +370,8 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 Record(plan.Item, RuleDecisionStatus.Applied, reason);
                 appliedCount++;
                 touchedByCalls.Add(index.Call(plan.Fact.Call).GraphBlock);
+                if (plan.AmbiguousFoldedCandidates is { Count: > 1 } folded && ambiguousFoldedCalls is not null)
+                    ambiguousFoldedCalls[plan.Item.Address] = folded;
             }
             else
             {
@@ -589,6 +594,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         CandidateItem item,
         CallFact fact,
         AnalysisSnapshot snapshot,
+        bool allowFoldedTieBreak,
         out CallApplyPlan? plan,
         out string? reason)
     {
@@ -619,6 +625,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         MethodRef? targetResolved = callG.Resolved;
         Expr? delegateReceiverExpr = callG.DelegateReceiver;
         Expr targetExpr = callG.Target;
+        IReadOnlyList<MethodRef>? ambiguousFoldedCandidates = null;
 
         if (fact.Signature is ManagedSignatureSpec managedSpec)
         {
@@ -633,7 +640,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 return RuleDecisionStatus.Rejected;
             }
 
-            if (!VerifyManagedIdentity(callG, callRec.CopyCall, blockG, stmtIndex, mid, snapshot, out targetOp, out targetResolved, out delegateReceiverExpr, out targetExpr, out reason))
+            if (!VerifyManagedIdentity(callG, callRec.CopyCall, blockG, stmtIndex, mid, snapshot, allowFoldedTieBreak, out targetOp, out targetResolved, out delegateReceiverExpr, out targetExpr, out ambiguousFoldedCandidates, out reason))
                 return RuleDecisionStatus.Rejected;
 
             // 核对 DoesNotReturn：只有内核自己独立知道目标不返回时才允许为 true
@@ -851,7 +858,8 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             newResults.ToArray(),
             newDefines.ToArray(),
             liveDropped.ToArray(),
-            clobberBlockG);
+            clobberBlockG,
+            ambiguousFoldedCandidates);
         reason = null;
         return RuleDecisionStatus.Applied;
     }
@@ -952,16 +960,19 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         int stmtIndexG,
         ManagedCallIdentity identity,
         AnalysisSnapshot snapshot,
+        bool allowFoldedTieBreak,
         out RuntimeOp? op,
         out MethodRef? resolved,
         out Expr? delegateReceiver,
         out Expr targetExpr,
+        out IReadOnlyList<MethodRef>? ambiguousFoldedCandidates,
         out string? reason)
     {
         op = callG.Op;
         resolved = identity.Method;
         delegateReceiver = callG.DelegateReceiver;
         targetExpr = callG.Target;
+        ambiguousFoldedCandidates = null;
 
         switch (identity.Dispatch)
         {
@@ -977,7 +988,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                     return false;
                 }
                 var shape = snapshot.Shapes.Of(callG with { Resolved = null });
-                if (shape.TargetProblem is { } problem)
+                if (shape.TargetProblem is { } problem && !shape.HasMixedAbi)
                 {
                     reason = $"直接调用入口核对失败：{problem}";
                     return false;
@@ -986,6 +997,19 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 {
                     reason = $"目标入口 0x{target.Value:x} 无法证明托管方法实例 {identity.Method}";
                     return false;
+                }
+                if (shape.Candidates.Count > 1 && callG.Resolved is null)
+                {
+                    var kernelBinding = allowFoldedTieBreak
+                        ? snapshot.Types.ResolveWithFoldedTieBreak(copyCall)
+                        : snapshot.Types.Binding(copyCall);
+                    if (kernelBinding.Method is null || !NativeBindings.MethodInstances.Equals(kernelBinding.Method, identity.Method))
+                    {
+                        reason = $"直接调用多候选核对未选中 {identity.Method}（内核判定：{kernelBinding.Reason}）";
+                        return false;
+                    }
+                    if (kernelBinding.FoldedAmbiguous && kernelBinding.SurvivingCandidates is { Count: > 1 } surviving)
+                        ambiguousFoldedCandidates = surviving;
                 }
                 op = null;
                 reason = null;

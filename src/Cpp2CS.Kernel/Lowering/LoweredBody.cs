@@ -8,4 +8,5 @@ internal sealed record LoweredBody(ManagedBody? Body, IReadOnlyList<RecoveryHole
     IReadOnlyDictionary<Variable, NativeConstruction> Constructions, int NextLocal)
 {
     public IReadOnlyList<CallResolution> Calls { get; init; } = [];
+    public bool HasAmbiguousFoldedCall { get; init; }
 }

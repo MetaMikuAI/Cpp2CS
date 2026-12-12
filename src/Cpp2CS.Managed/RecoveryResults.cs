@@ -83,4 +83,6 @@ public sealed record MethodRecoveryResult(MethodRef Method, ulong Entry, Managed
     public int CheckedOtherInstances { get; init; }
     /// <summary>K11：泛型定义其余不同入口的注册实例中未能恢复/核对的个数（大于 0 时标为"实例未全部核对"，不进硬数字）。</summary>
     public int UncheckedInstances { get; init; }
+    /// <summary>图纸 5.4：方法中至少有一处可达调用经代码折叠多候选按（程序集名，token）升序选中，标为"折叠候选不唯一"。</summary>
+    public bool HasAmbiguousFoldedCall { get; init; }
 }

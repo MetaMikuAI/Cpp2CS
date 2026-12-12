@@ -45,21 +45,26 @@ internal sealed partial class BodyBuilder
     private readonly InlineEvidence fields;
     private readonly IInlineProof templates;
     private readonly Dictionary<Variable, NativeConstruction> pendingConstructions = [];
+    private readonly IReadOnlyDictionary<ulong, IReadOnlyList<MethodRef>> ambiguousFoldedCalls;
+    private readonly HashSet<Block> ambiguousFoldedBlocks = new(ReferenceEqualityComparer.Instance);
 
-    private BodyBuilder(MethodAnalysis analysis, TypeOracle oracle, TypeUsePlan uses, InlineEvidence fields, IInlineProof templates)
+    private BodyBuilder(MethodAnalysis analysis, TypeOracle oracle, TypeUsePlan uses, InlineEvidence fields, IInlineProof templates,
+        IReadOnlyDictionary<ulong, IReadOnlyList<MethodRef>>? ambiguousFoldedCalls)
     {
         this.analysis = analysis;
         this.oracle = oracle;
         this.fields = fields;
         this.templates = templates;
+        this.ambiguousFoldedCalls = ambiguousFoldedCalls ?? new Dictionary<ulong, IReadOnlyList<MethodRef>>();
         types = oracle.Types;
         values = analysis.Values;
         this.uses = uses;
     }
 
-    public static LoweredBody Build(MethodAnalysis analysis, TypeOracle oracle, TypeUsePlan uses, InlineEvidence fields, IInlineProof templates)
+    public static LoweredBody Build(MethodAnalysis analysis, TypeOracle oracle, TypeUsePlan uses, InlineEvidence fields, IInlineProof templates,
+        IReadOnlyDictionary<ulong, IReadOnlyList<MethodRef>>? ambiguousFoldedCalls = null)
     {
-        var builder = new BodyBuilder(analysis, oracle, uses, fields, templates);
+        var builder = new BodyBuilder(analysis, oracle, uses, fields, templates, ambiguousFoldedCalls);
         return builder.Run() with { Calls = builder.callResolutions };
     }
 
@@ -194,7 +199,10 @@ internal sealed partial class BodyBuilder
             r.Try.Where(reachable.Contains).Select(b => b.Start).ToArray(), r.Pad.Start, r.Handler.Where(reachable.Contains).Select(b => b.Start).ToArray(),
             r.BeginCatch is { } begin ? exceptions[begin] : null, r.IsCatch ? ManagedRegionKind.Catch : ManagedRegionKind.Fault)).ToArray();
         var body = new ManagedBody(analysis.Method, blocks) { Regions = managedRegions };
-        return new(body, holes, new Dictionary<Variable, NativeConstruction>(pendingConstructions), nextLocal);
+        return new(body, holes, new Dictionary<Variable, NativeConstruction>(pendingConstructions), nextLocal)
+        {
+            HasAmbiguousFoldedCall = ambiguousFoldedBlocks.Any(reachable.Contains),
+        };
     }
 
     /// <summary>沿托管终结语句的出边与区域的处理入口可达的块。</summary>

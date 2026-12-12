@@ -18,11 +18,15 @@ using Storage = Cpp2CS.Ir.Storage;
 internal sealed class DirectCallOracleSlot
 {
     public AnalysisSnapshot? Current { get; set; }
+    public bool AllowFoldedTieBreak { get; set; }
 
     public CallBinding? Resolve(CallSiteId call)
     {
         if (Current is not { } snapshot || !snapshot.Index.IsValid(call)) return null;
-        return snapshot.Types.Binding(snapshot.Index.Call(call).CopyCall);
+        var copyCall = snapshot.Index.Call(call).CopyCall;
+        return AllowFoldedTieBreak
+            ? snapshot.Types.ResolveWithFoldedTieBreak(copyCall)
+            : snapshot.Types.Binding(copyCall);
     }
 
     public IReadOnlyList<BlockId> FindSplitCandidates()
@@ -51,7 +55,8 @@ internal sealed record RefinementResult(
     bool ExceededMaxRounds,
     IReadOnlyList<RuleDecision> Decisions,
     IReadOnlyList<HoleRecord> Holes,
-    RecoveryFailure? Failure);
+    RecoveryFailure? Failure,
+    IReadOnlyDictionary<ulong, IReadOnlyList<MethodRef>>? AmbiguousFoldedCalls = null);
 
 /// <summary>
 /// 求精循环（设计图纸 6.2）：
@@ -104,6 +109,7 @@ internal sealed class RefinementLoop
         var rejectedKeys = new HashSet<FactRejectionKey>();
         var decisions = new List<RuleDecision>();
         var holes = new List<HoleRecord>();
+        var ambiguousFoldedCalls = new Dictionary<ulong, IReadOnlyList<MethodRef>>();
 
         AnalysisSnapshot? lastSnapshot = null;
         var roundsRun = 0;
@@ -117,11 +123,12 @@ internal sealed class RefinementLoop
                     .TryGet(out var snapshot, out var analysisFailure))
                 {
                     holes.Add(new HoleRecord(HoleCategory.ProofFailure, analysisFailure.Address, analysisFailure.Reason, analysisFailure.Rule));
-                    return new RefinementResult(null, roundsRun, ExceededMaxRounds: false, decisions, holes, analysisFailure);
+                    return new RefinementResult(null, roundsRun, ExceededMaxRounds: false, decisions, holes, analysisFailure, ambiguousFoldedCalls);
                 }
 
                 lastSnapshot = snapshot;
                 directCallOracle.Current = snapshot;
+                directCallOracle.AllowFoldedTieBreak = false;
                 var vocabulary = new VocabularyView(snapshot);
                 var emitted = CollectFacts(activeRecognizers, vocabulary);
 
@@ -130,15 +137,31 @@ internal sealed class RefinementLoop
                 if (outcome.SsaError is not null)
                 {
                     var failure = RecoveryDiagnostics.Fail(graphG.Entry, $"求精第 {round} 轮后 SSA 不成立：{outcome.SsaError}", rule: "RefinementLoop.Ssa");
-                    return new RefinementResult(null, roundsRun, ExceededMaxRounds: false, decisions, holes, failure);
+                    return new RefinementResult(null, roundsRun, ExceededMaxRounds: false, decisions, holes, failure, ambiguousFoldedCalls);
                 }
 
                 // 若本轮采纳了新事实，或者存在被延后的外层事实且本轮有内层事实因拒绝/冲突加入 rejectedKeys，则继续下一轮。
                 var hasDeferredProgress = outcome.DeferredCount > 0 && rejectedKeys.Count > rejectedBefore;
                 if (outcome.AppliedCount == 0 && !hasDeferredProgress)
                 {
+                    // 常规轮次收敛后再检查代码折叠多候选消歧（图纸 5.4）：按（程序集名，token）升序取首项并记录其余候选。
+                    if (HasPendingFoldedTieBreak(snapshot))
+                    {
+                        directCallOracle.AllowFoldedTieBreak = true;
+                        var tieEmitted = CollectFacts(activeRecognizers, vocabulary);
+                        directCallOracle.AllowFoldedTieBreak = false;
+                        var tieOutcome = applier.ApplyRound(round, snapshot, vocabulary, tieEmitted, rejectedKeys, decisions, holes,
+                            allowFoldedTieBreak: true, ambiguousFoldedCalls: ambiguousFoldedCalls);
+                        if (tieOutcome.SsaError is not null)
+                        {
+                            var failure = RecoveryDiagnostics.Fail(graphG.Entry, $"求精第 {round} 轮代码折叠消歧后 SSA 不成立：{tieOutcome.SsaError}", rule: "RefinementLoop.Ssa");
+                            return new RefinementResult(null, roundsRun, ExceededMaxRounds: false, decisions, holes, failure, ambiguousFoldedCalls);
+                        }
+                        if (tieOutcome.AppliedCount > 0)
+                            continue;
+                    }
                     // 本轮无任何事实被采纳且无延后推进，循环收敛；lastSnapshot 正是在当前稳态 G 上算出的最终分析 A。
-                    return new RefinementResult(lastSnapshot, roundsRun, ExceededMaxRounds: false, decisions, holes, Failure: null);
+                    return new RefinementResult(lastSnapshot, roundsRun, ExceededMaxRounds: false, decisions, holes, Failure: null, ambiguousFoldedCalls);
                 }
             }
 
@@ -147,10 +170,11 @@ internal sealed class RefinementLoop
                 .TryGet(out var finalSnapshot, out var finalFailure))
             {
                 holes.Add(new HoleRecord(HoleCategory.ProofFailure, finalFailure.Address, finalFailure.Reason, finalFailure.Rule));
-                return new RefinementResult(null, roundsRun, ExceededMaxRounds: false, decisions, holes, finalFailure);
+                return new RefinementResult(null, roundsRun, ExceededMaxRounds: false, decisions, holes, finalFailure, ambiguousFoldedCalls);
             }
 
             directCallOracle.Current = finalSnapshot;
+            directCallOracle.AllowFoldedTieBreak = false;
             var finalVocab = new VocabularyView(finalSnapshot);
             var remaining = applier.FilterUnrejected(CollectFacts(activeRecognizers, finalVocab), finalSnapshot, rejectedKeys);
             if (remaining.Count > 0)
@@ -165,15 +189,33 @@ internal sealed class RefinementLoop
                     ExceededMaxRounds: true,
                     decisions,
                     holes,
-                    RecoveryDiagnostics.Fail(graphG.Entry, reason, rule: "RefinementLoop.MaxRounds"));
+                    RecoveryDiagnostics.Fail(graphG.Entry, reason, rule: "RefinementLoop.MaxRounds"),
+                    ambiguousFoldedCalls);
             }
 
-            return new RefinementResult(finalSnapshot, roundsRun, ExceededMaxRounds: false, decisions, holes, Failure: null);
+            return new RefinementResult(finalSnapshot, roundsRun, ExceededMaxRounds: false, decisions, holes, Failure: null, ambiguousFoldedCalls);
         }
         finally
         {
             directCallOracle.Current = null;
+            directCallOracle.AllowFoldedTieBreak = false;
         }
+    }
+
+    private static bool HasPendingFoldedTieBreak(AnalysisSnapshot snapshot)
+    {
+        foreach (var block in snapshot.Copy.Blocks)
+        {
+            foreach (var stmt in block.Statements)
+            {
+                if (stmt is not Call { Op: null, Resolved: null, Kind: CallKind.Direct or CallKind.Tail, Target: Const } call)
+                    continue;
+                var binding = snapshot.Types.Binding(call);
+                if (binding.Method is null && binding.SurvivingCandidates is { Count: > 1 })
+                    return true;
+            }
+        }
+        return false;
     }
 
     private static List<EmittedFact> CollectFacts(IRecognizer[] activeRecognizers, VocabularyView vocabulary)
