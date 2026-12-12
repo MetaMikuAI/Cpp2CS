@@ -1,147 +1,87 @@
 using System.Buffers.Binary;
 using Cpp2CS.Facts;
-using Cpp2CS.Front.Arm64;
-using Cpp2CS.Image;
-using Cpp2CS.Ir;
 using Cpp2CS.Machine.Flow;
-using Cpp2CS.Machine.Lifting;
 using Cpp2CS.Model;
 
 namespace Cpp2CS.Judge.Execution;
 
-/// <summary>原生一侧：内存在 Unicorn 中。</summary>
-internal sealed class NativeSide(World world, Unicorn uc) : Side(world)
+/// <summary>原生一侧：内存在平台模拟器中。</summary>
+internal sealed class NativeSide(World world, INativeMemory memory) : Side(world)
 {
-    public override void Read(ulong address, Span<byte> bytes) => uc.Read(address, bytes);
-    protected override void Store(ulong address, ReadOnlySpan<byte> bytes) => uc.Write(address, bytes);
+    public override void Read(ulong address, Span<byte> bytes) => memory.Read(address, bytes);
+    protected override void Store(ulong address, ReadOnlySpan<byte> bytes) => memory.Write(address, bytes);
     public void Logged(ulong address, ReadOnlySpan<byte> bytes) => Log(address, bytes);
 }
 
 /// <summary>
-/// 在 Unicorn 中执行被测方法的原机器码。映像的 PT_LOAD 段按 VA 映射一次，应用 RELATIVE 重定位，外部符号填毒值；
-/// 每个用例把 World 的初始字节写入 Runtime 区、清空 Heap 区、恢复映像中被改写的字节（守卫字节、槽位）。
-/// 控制离开被测函数（及其 erratum 跳板）时：到返回哨兵即结束；到运行时服务类 helper 按其语义打桩（判空等普通代码类的 helper 照常执行）；
-/// 到其他地址视为调用，
-/// 记录调用事件、按 World 给出返回值、回到 LR（LR 为哨兵时是尾调用，随即结束）。
-/// 原生侧调用的目标和返回值要与 CIL 侧对应位置的调用一致，所以 CIL 侧先执行，这里按序号取它的被调方法来解读实参与返回类型。
+/// 平台无关的原生执行核心（K10）：通过 <see cref="INativePlatform"/> 驱动具体架构模拟器执行原机器码，
+/// 在控制离开被测函数时按统一规则处理哨兵返回、委托陷阱、运行时 helper 桩与托管调用事件；
+/// 映像装载、寄存器/栈实参布局、调用返回机制与异常展开均由平台层实现。
 /// </summary>
-[ShapeModel("原生执行", Basis = "Unicorn 执行原始 ARM64 机器码（ARM ARM）；运行时服务按 libil2cpp 的行为建模，未建模的调用作为事件如实记录并参与比较")]
+[ShapeModel("原生执行", Basis = "平台无关核心驱动 Unicorn 执行原机器码；运行时服务按 libil2cpp 行为建模，未建模的调用作为事件如实记录并参与比较")]
 internal sealed partial class NativeMachine : IDisposable
 {
     private const ulong InstructionLimit = 200_000;
-    private static readonly byte[] emptyRuntime = new byte[World.RuntimeSize];
-    private readonly Unicorn uc = new();
+    private const ulong ReturnBuffer = World.StackBase + 0x10000;
+
+    private readonly INativePlatform platform;
     private readonly ProgramFacts facts;
     private readonly NoReturnOracle noReturn;
-    private readonly HashSet<ulong> erratumStubs;
     private readonly Dictionary<ulong, byte> saved = new();
-    private readonly Unicorn.CodeHook blockHook;
-    private readonly Unicorn.MemoryHook writeHook;
-    private readonly Unicorn.InvalidMemoryHook unmappedHook;
+    private readonly List<CodeFunction> entered = new();
+
     private NativeSide side = null!;
     private CodeFunction function = null!;
     private IReadOnlyList<MethodRef> callees = [];
-    private Aapcs64Classifier.Signature tested = null!;
+    private NativeAbiSignature tested = null!;
     private TypeRef testedReturnType = null!;
-    private const ulong ReturnBuffer = World.StackBase + 0x10000;
-    private readonly List<CodeFunction> entered = new();
-    private readonly Dictionary<ulong, bool> genericVirtualHelpers = new();
-    private bool lastBlockEndedWithBr;
+    private bool lastBlockEndedWithIndirectJump;
     private Exception? failure;
-
-    private readonly CodeMap codeMap;
-    private readonly RuntimeHelpers arm64Helpers;
 
     public NativeMachine(ProgramFacts facts)
     {
         this.facts = facts;
-        codeMap = (CodeMap)facts.Code;
-        arm64Helpers = (RuntimeHelpers)facts.Helpers;
-        noReturn = new(new Arm64Machine(codeMap, facts.ImageContract), codeMap);
-        erratumStubs = codeMap.Patches.Values.Select(p => p.Stub).ToHashSet();
-        var image = facts.Model.Image;
-        var pages = image.Ranges.Select(r => (Start: r.Address & ~0xFFFUL, End: (r.Address + r.MemorySize + 0xFFF) & ~0xFFFUL)).OrderBy(p => p.Start).ToList();
-        for (var i = 0; i < pages.Count; i++)
-        {
-            var (start, end) = pages[i];
-            while (i + 1 < pages.Count && pages[i + 1].Start <= end) end = Math.Max(end, pages[++i].End);
-            uc.Map(start, end - start);
-        }
-        var bytes = image.Bytes.ToArray();
-        var zeroFill = new List<(ulong, ulong)>();
-        foreach (var (address, target) in image.RelocatedPointers)
-        {
-            var mapping = image.Resolve(address);
-            if (mapping.Kind == AddressKind.FileBacked) BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan((int)mapping.FileOffset!.Value), target);
-            else if (mapping.Kind == AddressKind.ZeroFill) zeroFill.Add((address, target));
-        }
-        foreach (var address in image.Imports.Keys)
-            if (image.Resolve(address) is { Kind: AddressKind.FileBacked } mapping)
-                BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan((int)mapping.FileOffset!.Value), 0x6B6B_0000_0000_0000UL | (address & 0xFFFF_FFFF));
-        foreach (var range in image.Ranges.Where(r => r.FileSize > 0))
-            uc.Write(range.Address, bytes.AsSpan((int)range.FileOffset, (int)range.FileSize));
-        Span<byte> pointer = stackalloc byte[8];
-        foreach (var (address, target) in zeroFill)
-        {
-            BinaryPrimitives.WriteUInt64LittleEndian(pointer, target);
-            uc.Write(address, pointer);
-        }
-        uc.Map(World.RuntimeBase, World.RuntimeSize);
-        uc.Map(World.HeapBase, World.HeapSize);
-        uc.Map(World.ExceptionBase, World.ExceptionSize);
-        uc.Map(World.StackBase, World.StackSize);
-        MapThread(uc, detail => failure ??= new Unsupported(detail));
-        uc.Map(World.CodeBase, World.CodeSize);
-        var trap = new byte[World.CodeSize];
-        for (var i = 0; i < trap.Length; i += 4) BinaryPrimitives.WriteUInt32LittleEndian(trap.AsSpan(i), 0xD4200000); // brk #0
-        uc.Write(World.CodeBase, trap);
-        blockHook = OnBlock;
-        writeHook = OnWrite;
-        unmappedHook = OnUnmapped;
-        uc.OnBlock(blockHook);
-        uc.OnWrite(writeHook);
-        uc.OnUnmapped(unmappedHook);
-        // 零链接基址的映像头不是真实进程中的空指针页；无效指针访问不能借 ELF 头映射伪装成正常返回。
-        uc.OnNullPage((_, _, address, _, _, _) =>
-        {
-            failure ??= new Unsupported($"原生访问空指针页 0x{address:x}（pc 0x{uc.Reg(Unicorn.RegPc):x}）");
-            uc.Stop();
-        });
+        platform = NativePlatformFactory.CreatePlatform(facts);
+        noReturn = new(NativePlatformFactory.CreateLifter(facts), facts.Code);
+        platform.Initialize(
+            OnBlock,
+            OnWrite,
+            OnUnmapped,
+            address => failure ??= new Unsupported($"原生访问空指针页 0x{address:x}（pc 0x{platform.Pc:x}）"),
+            detail => failure ??= new Unsupported(detail));
     }
 
     /// <summary>本次执行覆盖的被测函数基本块（地址, 字节数）。</summary>
     public HashSet<(ulong Address, uint Size)> Covered { get; } = new();
 
+    public int InferredIdentityChecks { get; private set; }
+    public int GenericVirtualResolutions { get; private set; }
+
     /// <summary>
     /// 执行 method（入口 entry）。arguments 为按 ABI 各部分排列的实参位型；calleesFromCil 为 CIL 侧依次调用的方法。
     /// 环境不足时抛出 <see cref="Unsupported"/>。
     /// </summary>
-    public NativeSide Run(World world, MethodRef method, Aapcs64Classifier.Signature signature, IReadOnlyList<byte[]> arguments, IReadOnlyList<MethodRef> calleesFromCil, ulong? entry = null)
+    public NativeSide Run(World world, MethodRef method, NativeAbiSignature signature, IReadOnlyList<byte[]> arguments, IReadOnlyList<MethodRef> calleesFromCil, ulong? entry = null)
     {
         var start = entry ?? method.Method.Address;
         function = facts.Code.At(start) ?? throw new Unsupported("入口不在代码地图中");
-        side = new NativeSide(world, uc);
+        side = new NativeSide(world, platform);
         tested = signature;
         testedReturnType = method.Method.ReturnType.Substitute(method.TypeArguments, method.MethodArguments);
         callees = calleesFromCil;
         entered.Clear();
         pendingWrites.Clear();
-        lastBlockEndedWithBr = false;
+        lastBlockEndedWithIndirectJump = false;
         failure = null;
-        ResetUnwind();
+        platform.ResetUnwind();
         // 映像恢复原状；Heap 区不必清零：每次分配都先写 0
         Restore();
-        InitializeRuntime(uc, world.RuntimeBytes);
-        InitializeThread(uc);
+        platform.InitializeRuntime(world.RuntimeBytes);
+        platform.InitializeThread();
         world.Active = side;
         try
         {
-            for (var i = 0; i <= 28; i++) uc.SetReg(Unicorn.X(i), 0x5A5A_0000_0000_0000UL | (ulong)i << 8);
-            for (var i = 0; i < 32; i++) uc.SetReg(Unicorn.D(i), 0);
-            uc.SetReg(Unicorn.X(29), 0);
-            uc.SetReg(Unicorn.X(30), World.Sentinel);
-            uc.SetReg(Unicorn.RegSp, World.StackBase + World.StackSize - 0x100);
-            uc.SetReg(Unicorn.RegNzcv, 0);
+            platform.ResetEntryState(World.Sentinel);
             var locations = StructAbi.Arguments(signature);
             if (locations.Length != arguments.Count) throw new InvalidOperationException("实参个数与 ABI 不符");
             var copy = World.StackBase + 0x20000;
@@ -150,7 +90,7 @@ internal sealed partial class NativeMachine : IDisposable
                 var location = locations[i];
                 if (location.Indirect)
                 {
-                    uc.Write(copy, arguments[i]);
+                    platform.Write(copy, arguments[i]);
                     side.ArgumentCopy(copy, StructAbi.ArgumentTypes(method)[i], i);
                     PutLocation(location, StructAbi.Bytes(copy, 8), pointer: true);
                     copy = (copy + (ulong)arguments[i].Length + 15) & ~15UL;
@@ -160,15 +100,15 @@ internal sealed partial class NativeMachine : IDisposable
             PutLocation(signature.MethodInfo, StructAbi.Bytes(world.MethodInfo(method), 8));
             if (signature.Return is { Indirect: true })
             {
-                uc.Write(ReturnBuffer, new byte[world.StorageSize(testedReturnType)]);
-                uc.SetReg(Unicorn.X(8), ReturnBuffer);
+                platform.Write(ReturnBuffer, new byte[world.StorageSize(testedReturnType)]);
+                PutLocation(signature.Return, StructAbi.Bytes(ReturnBuffer, 8), pointer: true);
             }
             world.CheckDeadline();
             var timeout = world.Deadline is { } deadline ? (ulong)Math.Max(1, (deadline - DateTime.UtcNow).TotalMicroseconds) : 0;
-            var error = uc.Start(start, InstructionLimit, timeout);
+            var error = platform.Start(start, InstructionLimit, timeout);
             if (failure is not null) throw failure is Unsupported or InvalidDataException ? failure : new Unsupported($"原生侧出错：{failure.Message}");
             if (side.Result is null) world.CheckDeadline();
-            if (side.Result is null) throw new Unsupported(error != 0 ? $"原生执行出错：{Unicorn.Error(error)} @0x{uc.Reg(Unicorn.RegPc):x}" : "原生执行超过指令数上限");
+            if (side.Result is null) throw new Unsupported(error != 0 ? $"原生执行出错：{platform.FormatError(error)} @0x{platform.Pc:x}" : "原生执行超过指令数上限");
             return side;
         }
         finally
@@ -177,30 +117,9 @@ internal sealed partial class NativeMachine : IDisposable
         }
     }
 
-    internal static void InitializeRuntime(Unicorn engine, ReadOnlySpan<byte> initial)
-    {
-        // 本例未分配区也须恢复初值，原生指针访问不能读到上一例残留。
-        engine.Write(World.RuntimeBase, emptyRuntime);
-        engine.Write(World.RuntimeBase, initial);
-    }
-
-    private void SetPiece(Aapcs64Classifier.Piece piece, ulong value)
-    {
-        if (piece.Register.Bank == Bank.Gpr) uc.SetReg(Unicorn.X(piece.Register.Index), value);
-        else if (piece.Register.Bank == Bank.Vec) uc.SetReg(Unicorn.D(piece.Register.Index), Side.Mask(value, piece.Width));
-        else throw new Unsupported($"实参位置 {piece.Register}");
-    }
-
-    private ulong GetPiece(Aapcs64Classifier.Piece piece) => piece.Register.Bank switch
-    {
-        Bank.Gpr => Side.Mask(uc.Reg(Unicorn.X(piece.Register.Index)), piece.Width),
-        Bank.Vec => Side.Mask(uc.Reg(Unicorn.D(piece.Register.Index)), piece.Width),
-        _ => throw new Unsupported($"位置 {piece.Register}"),
-    };
-
     private void Restore()
     {
-        foreach (var (address, value) in saved) uc.Write(address, [value]);
+        foreach (var (address, value) in saved) platform.Write(address, [value]);
         saved.Clear();
     }
 
@@ -208,10 +127,10 @@ internal sealed partial class NativeMachine : IDisposable
     {
         Span<byte> original = stackalloc byte[1];
         for (var a = address; a < address + (ulong)size; a++)
-            if (!saved.ContainsKey(a) && uc.TryRead(a, original)) saved.Add(a, original[0]);
+            if (!saved.ContainsKey(a) && platform.TryRead(a, original)) saved.Add(a, original[0]);
     }
 
-    private void OnWrite(IntPtr _, int type, ulong address, int size, long value, IntPtr user)
+    private void OnWrite(ulong address, int size)
     {
         if (World.Compared(address))
         {
@@ -220,53 +139,49 @@ internal sealed partial class NativeMachine : IDisposable
         else if (address - World.StackBase >= World.StackSize && address - World.ExceptionBase >= World.ExceptionSize) SaveImage(address, size);
     }
 
-    private bool OnUnmapped(IntPtr _, int type, ulong address, int size, long value, IntPtr user)
+    private bool OnUnmapped(ulong address, int size)
     {
-        failure ??= new Unsupported($"访问未映射地址 0x{address:x}（pc 0x{uc.Reg(Unicorn.RegPc):x}）");
+        failure ??= new Unsupported($"访问未映射地址 0x{address:x}（pc 0x{platform.Pc:x}）");
         return false;
     }
 
-    private bool EndsWithIndirectBranch(ulong address, uint size)
-    {
-        if (size < 4) return false;
-        Span<byte> raw = stackalloc byte[4];
-        return uc.TryRead(address + size - 4, raw) && A64.IsBr(BinaryPrimitives.ReadUInt32LittleEndian(raw));
-    }
-
-    private void OnBlock(IntPtr _, ulong address, uint size, IntPtr user)
+    private void OnBlock(ulong address, uint size)
     {
         try
         {
-            var fromIndirectJump = lastBlockEndedWithBr;
-            lastBlockEndedWithBr = false;
-            // 递归调用自身入口也是调用（K7 第 7 处：上一条执行的指令为间接跳转 br 时按尾调用自身记事件；首次进入与直接跳转回入口维持原样）
-            var recursive = address == function.Start && (uc.Reg(Unicorn.X(30)) != World.Sentinel || fromIndirectJump);
-            if (!recursive && (function.Contains(address) || erratumStubs.Contains(address) || entered.Any(f => f.Contains(address))))
+            var fromIndirectJump = lastBlockEndedWithIndirectJump;
+            lastBlockEndedWithIndirectJump = false;
+            // 递归调用自身入口也是调用（K7 第 7 处：上一条执行的指令为间接跳转时按尾调用自身记事件；首次进入与直接跳转回入口维持原样）
+            var recursive = address == function.Start && (platform.ReturnAddress != World.Sentinel || fromIndirectJump);
+            if (!recursive && (function.Contains(address) || platform.IsErratumStub(address) || entered.Any(f => f.Contains(address))))
             {
-                if (function.Contains(address)) helperFrame = null;
+                if (function.Contains(address)) platform.ClearHelperFrame();
                 // entered 缓存代码范围，不缓存调用帧；同一 helper 的后续调用也必须保存本次入口上下文。
-                else if (entered.Any(f => f.Start == address)) EnterHelperFrame();
+                else if (entered.Any(f => f.Start == address)) platform.EnterHelperFrame();
                 if (function.Contains(address)) Covered.Add((address, size));
-                lastBlockEndedWithBr = EndsWithIndirectBranch(address, size);
+                lastBlockEndedWithIndirectJump = platform.EndsWithIndirectJump(address, size);
                 return;
             }
             FlushWrites();
             if (address == World.Sentinel) { Finish(); return; }
+            if (platform.TryHandlePlatformUtility(address, side, Back)) return;
             // 只替代 GC 的页位图。包装中的实参搬运及引用写入由原始指令执行。
-            if (address == arm64Helpers.CardMark) { Back(); return; }
-            if (arm64Helpers.BarrierAt(address) is not null)
+            if (platform.IsCardMark(address)) { Back(); return; }
+            if (platform.IsPassThroughBarrier(address))
             {
-                lastBlockEndedWithBr = EndsWithIndirectBranch(address, size);
+                lastBlockEndedWithIndirectJump = platform.EndsWithIndirectJump(address, size);
+                return;
+            }
+            if (platform.ImportAtSentinel(address) is { } externalImport)
+            {
+                Helper(new RuntimeHelper(address, HelperKind.Import, externalImport, "pe-iat-sentinel", 0));
                 return;
             }
             if (side.World.DelegateAtTrap(address) is { } binding) { CallDelegate(binding); return; }
             if (facts.Helpers.At(address) is { } helper)
             {
-                if (!genericVirtualHelpers.TryGetValue(address, out var genericVirtual))
-                    genericVirtualHelpers[address] = genericVirtual = GenericVirtualDispatch.Matches(facts, address);
-                if (genericVirtual)
+                if (platform.TryResolveGenericVirtual(facts, address, side.World))
                 {
-                    uc.SetReg(Unicorn.X(0), GenericVirtualDispatch.Resolve(side.World, uc.Reg(Unicorn.X(0)), uc.Reg(Unicorn.X(1))));
                     GenericVirtualResolutions++;
                     Back();
                     return;
@@ -276,8 +191,8 @@ internal sealed partial class NativeMachine : IDisposable
                 if (helper.Kind is HelperKind.NullCheck or HelperKind.Unknown or HelperKind.CompareExchangeReference or HelperKind.FieldAddress or HelperKind.ReadByteArray or HelperKind.GenericHasValue && facts.Code.At(address) is { } body && body.Start == address)
                 {
                     entered.Add(body);
-                    EnterHelperFrame();
-                    lastBlockEndedWithBr = EndsWithIndirectBranch(address, size);
+                    platform.EnterHelperFrame();
+                    lastBlockEndedWithIndirectJump = platform.EndsWithIndirectJump(address, size);
                     return;
                 }
                 Helper(helper);
@@ -288,8 +203,8 @@ internal sealed partial class NativeMachine : IDisposable
                 && facts.Code.RegionOf(address) == CodeRegion.Managed)
             {
                 entered.Add(local);
-                EnterHelperFrame();
-                lastBlockEndedWithBr = EndsWithIndirectBranch(address, size);
+                platform.EnterHelperFrame();
+                lastBlockEndedWithIndirectJump = platform.EndsWithIndirectJump(address, size);
                 return;
             }
             // 委托的 Invoke 由运行时实现（ECMA-335 II.14.6），原生入口只转发到 invoke_impl：照常执行这段机器码，事件由陷阱记录，与内联的委托调用相同。
@@ -297,21 +212,21 @@ internal sealed partial class NativeMachine : IDisposable
                 && side.World.Index.MethodsAt(address).ToArray() is [_, ..] invokes && invokes.All(DelegateModel.IsInvoke))
             {
                 entered.Add(forwarder);
-                EnterHelperFrame();
-                lastBlockEndedWithBr = EndsWithIndirectBranch(address, size);
+                platform.EnterHelperFrame();
+                lastBlockEndedWithIndirectJump = platform.EndsWithIndirectJump(address, size);
                 return;
             }
             else Call(address);
         }
         catch (PlannedThrow e)
         {
-            try { RaiseObject(e.Object); }
-            catch (Exception failure2) { failure ??= failure2; uc.Stop(); }
+            try { platform.RaiseObject(e.Object, side, function); }
+            catch (Exception failure2) { failure ??= failure2; platform.Stop(); }
         }
         catch (Exception e)
         {
             failure ??= e;
-            uc.Stop();
+            platform.Stop();
         }
     }
 
@@ -321,19 +236,14 @@ internal sealed partial class NativeMachine : IDisposable
         if (returned is null) side.Return("void");
         else side.Return(string.Join(", ", side.World.Index.StructAbi.Observable(testedReturnType,
             ReadLocation(returned, returned.Indirect ? ReturnBuffer : null)).Select(v => $"0x{v:x}")));
-        uc.Stop();
+        platform.Stop();
     }
 
-    /// <summary>从 helper 或被调方法返回：回到 LR；LR 是哨兵时被测方法随即结束。</summary>
+    /// <summary>从 helper 或被调方法返回调用方；返回地址是哨兵时被测方法随即结束。</summary>
     private void Back()
     {
-        var lr = uc.Reg(Unicorn.X(30));
-        if (lr == World.Sentinel) Finish();
-        else uc.SetReg(Unicorn.RegPc, lr);
+        if (platform.ReturnToCaller(World.Sentinel)) Finish();
     }
-
-    public int InferredIdentityChecks { get; private set; }
-    public int GenericVirtualResolutions { get; private set; }
 
     private void Call(ulong address)
     {
@@ -396,7 +306,12 @@ internal sealed partial class NativeMachine : IDisposable
         if (signature.Return is { } returned)
         {
             var value = side.EnumArrayReturn(callee, arguments) ?? world.ReturnBytes(ordinal, returnType);
-            if (returned.Indirect) side.Write(GetPiece(returned.Pieces[0]), value);
+            if (returned.Indirect)
+            {
+                var buffer = GetPiece(returned.Pieces[0]);
+                side.Write(buffer, value);
+                if (platform.ReturnBufferReturnedInIntResult) platform.SetIntResult(buffer);
+            }
             else PutLocation(returned, value);
         }
         Back();
@@ -404,17 +319,17 @@ internal sealed partial class NativeMachine : IDisposable
 
     private void Helper(RuntimeHelper helper)
     {
-        if (ExceptionHelper(helper)) return;
+        if (platform.TryExceptionHelper(helper, side, function, Back)) return;
         var world = side.World;
-        ulong X(int i) => uc.Reg(Unicorn.X(i));
-        void Result(ulong value) => uc.SetReg(Unicorn.X(0), value);
+        ulong Arg(int i) => platform.GetIntArg(i);
+        void Result(ulong value) => platform.SetIntResult(value);
         TypeRef TypeOfKlass(ulong klass) => world.TypeOfKlass(klass) ?? throw new Unsupported($"helper {helper} 的 klass 不是合成的");
         switch (helper.Kind)
         {
             case HelperKind.InitMetadata:
             {
                 // K3（模板目录 §1.5；il2cpp-codegen-il2cpp.cpp:101-115）：元数据槽的读取、解析与发布属于运行时簿记，不记作可观察事件。
-                var slot = X(0);
+                var slot = Arg(0);
                 if (facts.Usages.At(slot) is null) throw new Unsupported($"0x{slot:x} 不是元数据槽位");
                 var word = side.Read64(slot);
                 if (!ProgramModel.IsResolvedUsageWord(word))
@@ -426,35 +341,41 @@ internal sealed partial class NativeMachine : IDisposable
                         SaveImage(slot, 8);
                         Span<byte> bytes = stackalloc byte[8];
                         BinaryPrimitives.WriteUInt64LittleEndian(bytes, word);
-                        uc.Write(slot, bytes);
+                        platform.Write(slot, bytes);
                     }
                 }
                 if (helper.ReturnsInitializedMetadata) Result(word);
                 break;
             }
             case HelperKind.ClassInit:
-                side.RunClassConstructor(TypeOfKlass(X(0)));
+                side.RunClassConstructor(TypeOfKlass(Arg(0)));
                 break;
             case HelperKind.InitializedTypeInfo or HelperKind.MemoryBarrier:
                 break;
+            case HelperKind.WriteBarrier when helper.Barrier is { } barrier:
+            {
+                if (barrier.StoredValue is { } valPos)
+                    side.WriteValue(Arg(barrier.Destination), Arg(valPos), 8);
+                break;
+            }
             case HelperKind.ObjectNew:
             {
                 // Object::New → NewAllocSpecific：分配后、返回前对该类调用 Runtime::ClassInit（il2cpp_runtime_class_init）
-                var type = TypeOfKlass(X(0));
-                Result(side.New(type, (int)side.ReadValue(X(0) + RuntimeLayout.ClassInstanceSize, 4)));
+                var type = TypeOfKlass(Arg(0));
+                Result(side.New(type, (int)side.ReadValue(Arg(0) + RuntimeLayout.ClassInstanceSize, 4)));
                 side.RunClassConstructor(type);
                 break;
             }
             case HelperKind.NewArray:
-                Result(side.NewArray(TypeOfKlass(X(0)) as ArrayRef ?? throw new Unsupported("NewArray 的 klass 不是数组"), (long)X(1)));
+                Result(side.NewArray(TypeOfKlass(Arg(0)) as ArrayRef ?? throw new Unsupported("NewArray 的 klass 不是数组"), (long)Arg(1)));
                 break;
             case HelperKind.Box:
             {
-                var type = TypeOfKlass(X(0));
+                var type = TypeOfKlass(Arg(0));
                 if (type is DefinitionRef { Definition.FullName: "System.Nullable" }) throw new Unsupported("Nullable 装箱");
                 var size = world.StorageSize(type);
                 var data = new byte[size];
-                side.Read(X(1), data);
+                side.Read(Arg(1), data);
                 // Object::Box 也经 NewAllocSpecific 分配（同样触发类初始化），再复制值
                 var box = side.New(type, RuntimeLayout.ObjectHeaderSize + size);
                 side.RunClassConstructor(type);
@@ -464,24 +385,24 @@ internal sealed partial class NativeMachine : IDisposable
             }
             case HelperKind.IsInst:
             {
-                var instance = X(0);
-                Result(instance != 0 && world.Types.IsAssignable(side.TypeOf(instance), TypeOfKlass(X(1))) ? instance : 0);
+                var instance = Arg(0);
+                Result(instance != 0 && world.Types.IsAssignable(side.TypeOf(instance), TypeOfKlass(Arg(1))) ? instance : 0);
                 break;
             }
             case HelperKind.Unbox:
                 // Object::Unbox 只越过对象头；判空与类型检查由调用方完成。
-                Result(X(0) + RuntimeLayout.ObjectHeaderSize);
+                Result(Arg(0) + RuntimeLayout.ObjectHeaderSize);
                 break;
             case HelperKind.IsAssignableFrom:
-                Result(world.Types.IsAssignable(TypeOfKlass(X(1)), TypeOfKlass(X(0))) ? 1UL : 0);
+                Result(world.Types.IsAssignable(TypeOfKlass(Arg(1)), TypeOfKlass(Arg(0))) ? 1UL : 0);
                 break;
             case HelperKind.InterfaceLookup:
             {
-                var type = side.TypeOf(X(0)) as DefinitionRef ?? throw new Unsupported("接口查找的接收者不是类");
-                var itf = TypeOfKlass(X(1));
+                var type = side.TypeOf(Arg(0)) as DefinitionRef ?? throw new Unsupported("接口查找的接收者不是类");
+                var itf = TypeOfKlass(Arg(1));
                 var pair = type.Definition.InterfaceOffsets.FirstOrDefault(p => p.Interface.Substitute(type.Arguments, []).Equals(itf));
                 if (pair.Interface is null) throw new Unsupported($"{type} 未实现 {itf}");
-                Result(world.Klass(type) + (ulong)(RuntimeLayout.ClassVtable + (pair.Offset + (int)X(2)) * RuntimeLayout.VirtualInvokeDataSize));
+                Result(world.Klass(type) + (ulong)(RuntimeLayout.ClassVtable + (pair.Offset + (int)Arg(2)) * RuntimeLayout.VirtualInvokeDataSize));
                 break;
             }
             case HelperKind.GetException:
@@ -492,62 +413,68 @@ internal sealed partial class NativeMachine : IDisposable
             }
             case HelperKind.Import when helper.Detail == "modf":
             {
-                var fraction = NativeMathLibrary.Modf(BitConverter.Int64BitsToDouble(unchecked((long)uc.Reg(Unicorn.D(0)))), out var integral);
-                side.Write(X(0), BitConverter.GetBytes(integral));
-                uc.SetReg(Unicorn.D(0), unchecked((ulong)BitConverter.DoubleToInt64Bits(fraction)));
+                var fraction = NativeMathLibrary.Modf(BitConverter.Int64BitsToDouble(unchecked((long)platform.GetCFloatArgBits(0, 0, 64))), out var integral);
+                side.Write(platform.GetCIntArg(1, 0), BitConverter.GetBytes(integral));
+                platform.SetFloatResultBits(unchecked((ulong)BitConverter.DoubleToInt64Bits(fraction)), 64);
                 break;
             }
             case HelperKind.Import when helper.Detail == "sincosf":
             {
-                var value = BitConverter.UInt32BitsToSingle((uint)uc.Reg(Unicorn.S(0)));
+                var value = BitConverter.UInt32BitsToSingle((uint)platform.GetCFloatArgBits(0, 0, 32));
                 // 外部 libm 未包含在游戏映像中；以宿主 C 库核对 ABI，不据此证明目标平台的舍入实现。
-                side.Write(X(0), BitConverter.GetBytes(NativeMathLibrary.Sinf(value)));
-                side.Write(X(1), BitConverter.GetBytes(NativeMathLibrary.Cosf(value)));
+                side.Write(platform.GetCIntArg(1, 0), BitConverter.GetBytes(NativeMathLibrary.Sinf(value)));
+                side.Write(platform.GetCIntArg(2, 1), BitConverter.GetBytes(NativeMathLibrary.Cosf(value)));
                 break;
             }
             case HelperKind.Import when helper.Detail is "sinf" or "tanf":
             {
                 var operation = helper.Detail == "sinf" ? NativeMathLibrary.Sinf : NativeMathLibrary.Tanf;
-                var result = operation(BitConverter.UInt32BitsToSingle((uint)uc.Reg(Unicorn.S(0))));
-                uc.SetReg(Unicorn.S(0), BitConverter.SingleToUInt32Bits(result));
+                var result = operation(BitConverter.UInt32BitsToSingle((uint)platform.GetCFloatArgBits(0, 0, 32)));
+                platform.SetFloatResultBits(BitConverter.SingleToUInt32Bits(result), 32);
                 break;
             }
             case HelperKind.Import when helper.Detail is "fmodf" or "powf" or "atan2f":
             {
                 var operation = helper.Detail switch { "fmodf" => NativeMathLibrary.Fmodf, "powf" => NativeMathLibrary.Powf, _ => NativeMathLibrary.Atan2f };
-                var result = operation(BitConverter.UInt32BitsToSingle((uint)uc.Reg(Unicorn.S(0))),
-                    BitConverter.UInt32BitsToSingle((uint)uc.Reg(Unicorn.S(1))));
-                uc.SetReg(Unicorn.S(0), BitConverter.SingleToUInt32Bits(result));
+                var result = operation(BitConverter.UInt32BitsToSingle((uint)platform.GetCFloatArgBits(0, 0, 32)),
+                    BitConverter.UInt32BitsToSingle((uint)platform.GetCFloatArgBits(1, 1, 32)));
+                platform.SetFloatResultBits(BitConverter.SingleToUInt32Bits(result), 32);
                 break;
             }
             case HelperKind.Import when helper.Detail == "acos":
             {
-                var result = NativeMathLibrary.Acos(BitConverter.Int64BitsToDouble(unchecked((long)uc.Reg(Unicorn.D(0)))));
-                uc.SetReg(Unicorn.D(0), unchecked((ulong)BitConverter.DoubleToInt64Bits(result)));
+                var result = NativeMathLibrary.Acos(BitConverter.Int64BitsToDouble(unchecked((long)platform.GetCFloatArgBits(0, 0, 64))));
+                platform.SetFloatResultBits(unchecked((ulong)BitConverter.DoubleToInt64Bits(result)), 64);
                 break;
             }
             case HelperKind.Import when helper.Detail == "atan2":
             {
-                var result = NativeMathLibrary.Atan2(BitConverter.UInt64BitsToDouble(uc.Reg(Unicorn.D(0))),
-                    BitConverter.UInt64BitsToDouble(uc.Reg(Unicorn.D(1))));
-                uc.SetReg(Unicorn.D(0), BitConverter.DoubleToUInt64Bits(result));
+                var result = NativeMathLibrary.Atan2(BitConverter.UInt64BitsToDouble(platform.GetCFloatArgBits(0, 0, 64)),
+                    BitConverter.UInt64BitsToDouble(platform.GetCFloatArgBits(1, 1, 64)));
+                platform.SetFloatResultBits(BitConverter.DoubleToUInt64Bits(result), 64);
                 break;
             }
             case HelperKind.Import when helper.Detail is "memcpy" or "memmove":
             {
-                var data = new byte[X(2)];
-                side.Read(X(1), data);
-                side.Write(X(0), data);
+                var dst = Arg(0);
+                var data = new byte[Arg(2)];
+                side.Read(Arg(1), data);
+                side.Write(dst, data);
+                Result(dst);
                 break;
             }
             case HelperKind.Import when helper.Detail is "memset":
-                side.Write(X(0), Enumerable.Repeat((byte)X(1), (int)X(2)).ToArray());
+            {
+                var dst = Arg(0);
+                side.Write(dst, Enumerable.Repeat((byte)Arg(1), (int)Arg(2)).ToArray());
+                Result(dst);
                 break;
+            }
             default:
                 throw new Unsupported($"helper {helper}");
         }
         Back();
     }
 
-    public void Dispose() => uc.Dispose();
+    public void Dispose() => platform.Dispose();
 }

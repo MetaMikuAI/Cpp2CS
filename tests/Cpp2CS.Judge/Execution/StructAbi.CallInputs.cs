@@ -7,7 +7,7 @@ namespace Cpp2CS.Judge.Execution;
 
 internal sealed partial class StructAbi
 {
-    private readonly FunctionLifter inputLifter = new(new Arm64Machine((CodeMap)index.Facts.Code, index.Facts.ImageContract), index.Facts);
+    private readonly FunctionLifter inputLifter = new(NativePlatformFactory.CreateLifter(index.Facts), index.Facts);
     private readonly Dictionary<MethodRef, int[]> unusedInputs = new();
     private readonly Dictionary<ulong, HashSet<Storage>?> nativeInputReads = new();
 

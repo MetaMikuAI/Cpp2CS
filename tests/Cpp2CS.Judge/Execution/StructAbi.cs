@@ -4,30 +4,31 @@ using Cpp2CS.Model;
 
 namespace Cpp2CS.Judge.Execution;
 
-/// <summary>L5 的 ABI 入口；布局来自 L1，分配来自独立 AAPCS64 分类器，绝不以 L3 的分类布置原生实参。</summary>
-[ShapeModel("结构体", Basis = "AAPCS64 第 6.8 节的参数与返回值分类（HFA、不超过 16 字节经通用寄存器、更大的按引用、x8 间接返回）；值类型布局取 L1 字段布局")]
+/// <summary>L5 的 ABI 入口；布局来自 L1，分配来自独立平台 ABI 分类器，绝不以 L3 的分类布置原生实参。</summary>
+[ShapeModel("结构体", Basis = "各平台独立 ABI 分类器（ARM64 AAPCS64 / Win64 Microsoft x64），与前端分类逐项核对；值类型布局取 L1 字段布局")]
 internal sealed partial class StructAbi(WorldIndex index)
 {
-    public Aapcs64Classifier Classifier { get; } = new(index.Facts.Layouts);
-    private readonly Dictionary<MethodRef, Aapcs64Classifier.Signature> checkedSignatures = new();
+    public INativeAbiClassifier Classifier { get; } = NativePlatformFactory.CreateClassifier(index.Facts);
+    private readonly Dictionary<MethodRef, NativeAbiSignature> checkedSignatures = new();
 
-    public Aapcs64Classifier.Signature Signature(MethodRef method)
+    public NativeAbiSignature Signature(MethodRef method)
     {
         if (checkedSignatures.TryGetValue(method, out var cached)) return cached;
-        // 完全共享泛型的不透明值不是 AAPCS64 的取值，独立分类器无从核对。
-        if (method.Method.Parameters.Any(p => ManagedAbi.SharedValue(method.Concrete(p.Type))) || ManagedAbi.SharedValue(method.Concrete(method.Method.ReturnType)))
+        // 完全共享泛型的不透明值不是原生 ABI 的固定取值，独立分类器无从核对。
+        if (method.Method.Parameters.Any(p => SharedTypes.IsVariableSized(method.Concrete(p.Type))) || SharedTypes.IsVariableSized(method.Concrete(method.Method.ReturnType)))
             throw new Unsupported("完全共享泛型的不透明值");
-        Aapcs64Classifier.Signature native;
+        var frontendAbi = index.Facts.Base.Abi;
+        NativeAbiSignature native;
         try { native = Classifier.Classify(method); }
         catch (NotSupportedException e)
         {
-            if (index.Abi.Classify(method, out _) is not null)
+            if (frontendAbi.Classify(method, out _) is not null)
                 throw new InvalidDataException($"对照器错误 ABI 单边分类：{method}：独立侧拒绝 {e.Message}");
             throw new Unsupported($"独立 ABI：{e.Message}");
         }
-        var managed = index.Abi.Classify(method, out var problem)
+        var managed = frontendAbi.Classify(method, out var problem)
             ?? throw new InvalidDataException($"对照器错误 ABI 单边分类：{method}：{problem}");
-        void Check(AbiValue? a, Aapcs64Classifier.Location? b)
+        void Check(AbiValue? a, NativeAbiLocation? b)
         {
             if (a is null && b is null) return;
             if (a is null || b is null) throw new InvalidDataException($"对照器错误 ABI 返回类别：{method}");
@@ -42,7 +43,7 @@ internal sealed partial class StructAbi(WorldIndex index)
         Check(managed.Return, native.Return);
         if (managed.MethodInfo?.Register != native.MethodInfo.Pieces.FirstOrDefault()?.Register)
             throw new InvalidDataException($"对照器错误 ABI MethodInfo：{method}");
-        var stack = index.Abi.StackArguments(managed);
+        var stack = frontendAbi.StackArguments(managed);
         if (stack.MethodInfoOffset != native.MethodInfo.StackOffset || stack.Size != native.StackBytes
             || stack.Parameters.Any(p => p.Offset != native.Parameters[p.Index].StackOffset || p.Indirect != native.Parameters[p.Index].Indirect))
             throw new InvalidDataException($"对照器错误 ABI 栈布局：{method}");
@@ -54,7 +55,7 @@ internal sealed partial class StructAbi(WorldIndex index)
         [.. method.Method.IsStatic ? Array.Empty<TypeRef>() : [method.Method.Owner.IsValueType ? new ByRefRef(method.DeclaringType) : method.DeclaringType],
          .. method.Method.Parameters.Select(p => p.Type.Substitute(method.TypeArguments, method.MethodArguments))];
 
-    public static Aapcs64Classifier.Location[] Arguments(Aapcs64Classifier.Signature signature) =>
+    public static NativeAbiLocation[] Arguments(NativeAbiSignature signature) =>
         signature.This is { } self ? [self, .. signature.Parameters] : signature.Parameters;
 
     public static ulong Bits(ReadOnlySpan<byte> bytes)

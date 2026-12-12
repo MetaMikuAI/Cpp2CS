@@ -1,0 +1,94 @@
+using Cpp2CS.Facts;
+using Cpp2CS.Image;
+
+namespace Cpp2CS.Judge.Execution;
+
+/// <summary>原生侧模拟内存读写契约，使 <see cref="NativeSide"/> 与具体 CPU 模拟器解耦。</summary>
+internal interface INativeMemory
+{
+    void Read(ulong address, Span<byte> bytes);
+    void Write(ulong address, ReadOnlySpan<byte> bytes);
+    bool TryRead(ulong address, Span<byte> bytes);
+}
+
+/// <summary>
+/// 原生执行器的平台层契约（K10）：封装映像装载、模拟器寄存器读写、调用/返回拦截、
+/// K7 第 7 处间接尾跳判定、线程/栈保护环境与平台异常展开；平台无关核心保留在 <see cref="NativeMachine"/>。
+/// </summary>
+internal interface INativePlatform : INativeMemory, IDisposable
+{
+    ulong Pc { get; set; }
+    ulong Sp { get; set; }
+    /// <summary>按当前入口/调用点 SP 计算栈实参基址（ARM64 为 SP；x86-64 因返回地址占 8 字节，若栈偏移相对调用前 SP 则为 SP+8）。</summary>
+    ulong StackArgBase { get; }
+    /// <summary>当前帧的返回地址（ARM64 为 LR，x86-64 为 [RSP]）。</summary>
+    ulong ReturnAddress { get; }
+    /// <summary>大结构经隐藏返回缓冲区返回时，被调方是否同时在整数结果寄存器返回该指针（Win64 为 true，ARM64 为 false）。</summary>
+    bool ReturnBufferReturnedInIntResult { get; }
+
+    void Initialize(
+        Action<ulong, uint> onBlock,
+        Action<ulong, int> onWrite,
+        Func<ulong, int, bool> onUnmapped,
+        Action<ulong> onNullPage,
+        Action<string> onUnsupported);
+
+    void InitializeRuntime(ReadOnlySpan<byte> initial);
+    void InitializeThread();
+    void ResetEntryState(ulong returnSentinel);
+
+    int Start(ulong start, ulong instructionLimit, ulong timeoutMicros);
+    void Stop();
+    string FormatError(int errorCode);
+
+    ulong GetRegisterPiece(NativeAbiPiece piece);
+    void SetRegisterPiece(NativeAbiPiece piece, ulong value);
+    ulong GetIntArg(int index);
+    void SetIntResult(ulong value);
+    /// <summary>读取混合类型 C 导入函数的整数/指针实参（分槽 ABI 取 intOnlyIndex，按位置共享槽 ABI 取 positionalIndex）。</summary>
+    ulong GetCIntArg(int positionalIndex, int intOnlyIndex);
+    /// <summary>读取混合类型 C 导入函数的浮点实参位型（32 位或 64 位）。</summary>
+    ulong GetCFloatArgBits(int positionalIndex, int floatOnlyIndex, int width);
+    void SetFloatResultBits(ulong bits, int width);
+
+    /// <summary>从被拦截的 helper 或被调方法返回调用方；若返回目标为哨兵则返回 true（被测方法结束）。</summary>
+    bool ReturnToCaller(ulong returnSentinel);
+
+    /// <summary>K7 第 7 处：刚执行完的原生基本块是否以间接跳转结束（ARM64 br / x86-64 jmp reg/mem）。</summary>
+    bool EndsWithIndirectJump(ulong address, uint size);
+
+    bool IsErratumStub(ulong address);
+    bool IsCardMark(ulong address);
+    bool IsPassThroughBarrier(ulong address);
+    string? ImportAtSentinel(ulong address);
+    bool TryHandlePlatformUtility(ulong address, NativeSide side, Action back);
+    bool TryResolveGenericVirtual(ProgramFacts facts, ulong address, World world);
+
+    void ResetUnwind();
+    void EnterHelperFrame();
+    void ClearHelperFrame();
+    void RaiseObject(ulong value, NativeSide side, CodeFunction function);
+    bool TryExceptionHelper(RuntimeHelper helper, NativeSide side, CodeFunction function, Action back);
+}
+
+/// <summary>按映像架构与格式装配原生执行平台层、独立 ABI 分类器与 K7 第 6 处未读输入提升器。</summary>
+internal static class NativePlatformFactory
+{
+    public static INativePlatform CreatePlatform(ProgramFacts facts) => facts.Model.Image.Machine switch
+    {
+        ImageMachine.Arm64 => new Arm64NativePlatform(facts),
+        var m => throw new NotSupportedException($"原生执行对照器暂不支持架构 {m}（格式 {facts.Model.Image.Format}）"),
+    };
+
+    public static INativeAbiClassifier CreateClassifier(ProgramFacts facts) => facts.Model.Image.Machine switch
+    {
+        ImageMachine.Arm64 => new Aapcs64Classifier(facts.Layouts),
+        var m => throw new NotSupportedException($"独立 ABI 分类器暂不支持架构 {m}（格式 {facts.Model.Image.Format}）"),
+    };
+
+    public static IInstructionLifter CreateLifter(ProgramFacts facts) => facts.Model.Image.Machine switch
+    {
+        ImageMachine.Arm64 => new Arm64Machine((CodeMap)facts.Code, facts.ImageContract),
+        var m => throw new NotSupportedException($"对照器未读输入分析暂不支持架构 {m}"),
+    };
+}

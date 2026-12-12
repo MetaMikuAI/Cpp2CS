@@ -153,7 +153,7 @@ internal static partial class ExecutionCheck
         var definition = skeleton.Method(tested.Method);
         var entry = nativeEntry ?? tested.Method.Address;
         var function = index.Facts.Code.At(entry)!;
-        Aapcs64Classifier.Signature signature;
+        NativeAbiSignature signature;
         try { signature = index.StructAbi.Signature(tested); }
         catch (Unsupported e) { return new Outcome(ExecutionVerdict.NotCheckable, 0, 0, $"；{e.Message}", e.Message); }
         // 世界按恢复体的提示生成，和 CIL 的对照用同一批输入。
@@ -285,7 +285,7 @@ internal static partial class ExecutionCheck
     }
 
     /// <summary>按 ABI 合成实参：this 为声明类型（或其具体子类）的对象，值类型的 this 为指向数据的指针；其余参数按类型取值。</summary>
-    private static (List<byte[]> Bits, List<StackValue> Values) Arguments(World world, CilInterpreter interpreter, MethodRef method, Aapcs64Classifier.Signature signature)
+    private static (List<byte[]> Bits, List<StackValue> Values) Arguments(World world, CilInterpreter interpreter, MethodRef method, NativeAbiSignature signature)
     {
         var bits = new List<byte[]>();
         var values = new List<StackValue>();

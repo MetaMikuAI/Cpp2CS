@@ -78,11 +78,11 @@ internal sealed partial class NativeMachine
         if (signature.Parameters.Any(a => a.StackOffset is not null)
             || signature.MethodInfo.StackOffset is not null || signature.Return is { } r && (r.Indirect || r.StackOffset is not null || r.Pieces.Length != 1))
             throw new Unsupported("委托栈上传参或聚合返回尚未建模");
-        if (uc.Reg(Unicorn.X(0)) != (binding.Method.Method.IsStatic ? binding.Receiver : binding.Target)
+        if (platform.GetIntArg(0) != (binding.Method.Method.IsStatic ? binding.Receiver : binding.Target)
             || StructAbi.Bits(ReadLocation(signature.MethodInfo)) != world.MethodInfo(binding.Method))
             throw new InvalidOperationException("委托陷阱收到的 method_code/method 与合成输入不一致");
         var ordinal = side.NextCall();
-        // Invoke 仍是单播边界；按 AAPCS64 读取寄存器或间接副本，按 ECMA 值字段记录，不比较填充。
+        // Invoke 仍是单播边界；按平台 ABI 读取寄存器或间接副本，按 ECMA 值字段记录，不比较填充。
         // ref 实参与普通调用同样比较内容和别名关系，不比较两台执行器的物理栈地址；第一项是接收者。
         var inputs = new[] { BitConverter.GetBytes(binding.Receiver) }.Concat(signature.Parameters.Select(a => (byte[])ReadLocation(a))).ToArray();
         DelegateModel.Event(side, binding.Receiver, world.Index.StructAbi.ObservableArguments(side, binding.Invoke, StructAbi.ArgumentTypes(binding.Invoke), inputs).Skip(1));
@@ -90,8 +90,7 @@ internal sealed partial class NativeMachine
         {
             var returnType = binding.Invoke.Method.ReturnType.Substitute(binding.Invoke.TypeArguments, binding.Invoke.MethodArguments);
             var value = world.ReturnValue(ordinal, returnType);
-            var register = result.Pieces[0].Register;
-            uc.SetReg(register.Bank == Cpp2CS.Ir.Bank.Gpr ? Unicorn.X(register.Index) : Unicorn.D(register.Index), value);
+            SetPiece(result.Pieces[0], value);
         }
         Back();
     }
