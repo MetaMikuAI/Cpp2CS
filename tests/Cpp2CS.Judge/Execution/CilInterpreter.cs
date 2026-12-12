@@ -455,14 +455,17 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                 }
                 case Code.Stelem_Any:
                 {
-                    var type = context.Type((TypeReference)operand);
+                    var rawOperand = (TypeReference)operand;
+                    var type = context.Type(rawOperand);
                     var value = Pop();
                     var position = Pop();
                     var array = Pop();
-                    if (ManagedTypes.IsReferenceType(type))
+                    if (rawOperand is not GenericParameter && ManagedTypes.IsReferenceType(type))
                     {
-                        // K7 第 3 处补全（K4 D1）：引用类型的 stelem <T> 与 stelem.ref 同路径：
+                        // K7 第 3 处补全（K4 D1）：具体引用类型的 stelem <T> 与 stelem.ref 同路径：
                         // 判空 → 按数组实际元素类型检查 ArrayTypeMismatchException → 越界检查。
+                        // K4 D3：指令操作数（代入泛型实参之前）为泛型参数（!T / !!T）时，il2cpp 不生成
+                        // ArrayElementTypeCheck，仅经 Element 判空与查越界。
                         var arrayRef = NotNull(array);
                         if (value.Bits != 0 && side.TypeOf(arrayRef) is ArrayRef { Element: var element } && !Types.IsAssignable(side.TypeOf(value.Bits), element))
                             throw new CilThrow(Types.Corlib("System.ArrayTypeMismatchException"));
