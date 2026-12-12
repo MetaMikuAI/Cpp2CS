@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using Cpp2CS.Facts;
+using Cpp2CS.Front.Arm64;
 using Cpp2CS.Image;
 using Cpp2CS.Ir;
 using Cpp2CS.Machine.Flow;
@@ -45,6 +46,7 @@ internal sealed partial class NativeMachine : IDisposable
     private const ulong ReturnBuffer = World.StackBase + 0x10000;
     private readonly List<CodeFunction> entered = new();
     private readonly Dictionary<ulong, bool> genericVirtualHelpers = new();
+    private bool lastBlockEndedWithBr;
     private Exception? failure;
 
     private readonly CodeMap codeMap;
@@ -124,6 +126,7 @@ internal sealed partial class NativeMachine : IDisposable
         callees = calleesFromCil;
         entered.Clear();
         pendingWrites.Clear();
+        lastBlockEndedWithBr = false;
         failure = null;
         ResetUnwind();
         // 映像恢复原状；Heap 区不必清零：每次分配都先写 0
@@ -223,25 +226,39 @@ internal sealed partial class NativeMachine : IDisposable
         return false;
     }
 
+    private bool EndsWithIndirectBranch(ulong address, uint size)
+    {
+        if (size < 4) return false;
+        Span<byte> raw = stackalloc byte[4];
+        return uc.TryRead(address + size - 4, raw) && A64.IsBr(BinaryPrimitives.ReadUInt32LittleEndian(raw));
+    }
+
     private void OnBlock(IntPtr _, ulong address, uint size, IntPtr user)
     {
         try
         {
-            // 递归调用自身入口也是调用
-            var recursive = address == function.Start && uc.Reg(Unicorn.X(30)) != World.Sentinel;
+            var fromIndirectJump = lastBlockEndedWithBr;
+            lastBlockEndedWithBr = false;
+            // 递归调用自身入口也是调用（K7 第 7 处：上一条执行的指令为间接跳转 br 时按尾调用自身记事件；首次进入与直接跳转回入口维持原样）
+            var recursive = address == function.Start && (uc.Reg(Unicorn.X(30)) != World.Sentinel || fromIndirectJump);
             if (!recursive && (function.Contains(address) || erratumStubs.Contains(address) || entered.Any(f => f.Contains(address))))
             {
                 if (function.Contains(address)) helperFrame = null;
                 // entered 缓存代码范围，不缓存调用帧；同一 helper 的后续调用也必须保存本次入口上下文。
                 else if (entered.Any(f => f.Start == address)) EnterHelperFrame();
                 if (function.Contains(address)) Covered.Add((address, size));
+                lastBlockEndedWithBr = EndsWithIndirectBranch(address, size);
                 return;
             }
             FlushWrites();
             if (address == World.Sentinel) { Finish(); return; }
             // 只替代 GC 的页位图。包装中的实参搬运及引用写入由原始指令执行。
             if (address == arm64Helpers.CardMark) { Back(); return; }
-            if (arm64Helpers.BarrierAt(address) is not null) return;
+            if (arm64Helpers.BarrierAt(address) is not null)
+            {
+                lastBlockEndedWithBr = EndsWithIndirectBranch(address, size);
+                return;
+            }
             if (side.World.DelegateAtTrap(address) is { } binding) { CallDelegate(binding); return; }
             if (facts.Helpers.At(address) is { } helper)
             {
@@ -260,6 +277,7 @@ internal sealed partial class NativeMachine : IDisposable
                 {
                     entered.Add(body);
                     EnterHelperFrame();
+                    lastBlockEndedWithBr = EndsWithIndirectBranch(address, size);
                     return;
                 }
                 Helper(helper);
@@ -271,6 +289,7 @@ internal sealed partial class NativeMachine : IDisposable
             {
                 entered.Add(local);
                 EnterHelperFrame();
+                lastBlockEndedWithBr = EndsWithIndirectBranch(address, size);
                 return;
             }
             // 委托的 Invoke 由运行时实现（ECMA-335 II.14.6），原生入口只转发到 invoke_impl：照常执行这段机器码，事件由陷阱记录，与内联的委托调用相同。
@@ -279,6 +298,7 @@ internal sealed partial class NativeMachine : IDisposable
             {
                 entered.Add(forwarder);
                 EnterHelperFrame();
+                lastBlockEndedWithBr = EndsWithIndirectBranch(address, size);
                 return;
             }
             else Call(address);
