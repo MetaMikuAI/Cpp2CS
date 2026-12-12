@@ -68,12 +68,14 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         RuntimeOp? TargetOp,
         MethodRef? TargetResolved,
         Expr? DelegateReceiver,
+        Expr TargetExpr,
         bool DoesNotReturn,
         Expr[] NewArgs,
         Storage[] NewSources,
         Storage[] NewResults,
         Variable[] NewDefines,
-        Variable[] LiveDropped) : ValidatedPlan(Item);
+        Variable[] LiveDropped,
+        Block? ClobberBlockG = null) : ValidatedPlan(Item);
 
     private sealed record ResolvedRegionFootprint(
         CandidateItem Item,
@@ -560,6 +562,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         RuntimeOp? targetOp = callG.Op;
         MethodRef? targetResolved = callG.Resolved;
         Expr? delegateReceiverExpr = callG.DelegateReceiver;
+        Expr targetExpr = callG.Target;
 
         if (fact.Signature is ManagedSignatureSpec managedSpec)
         {
@@ -574,7 +577,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 return RuleDecisionStatus.Rejected;
             }
 
-            if (!VerifyManagedIdentity(callG, mid, snapshot, out targetOp, out targetResolved, out delegateReceiverExpr, out reason))
+            if (!VerifyManagedIdentity(callG, callRec.CopyCall, blockG, stmtIndex, mid, snapshot, out targetOp, out targetResolved, out delegateReceiverExpr, out targetExpr, out reason))
                 return RuleDecisionStatus.Rejected;
 
             // 核对 DoesNotReturn：只有内核自己独立知道目标不返回时才允许为 true
@@ -599,8 +602,11 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
 
             requiresStackPointer = machineSig.StackInputs().Any();
             var seenReads = new HashSet<Storage>();
-            foreach (var (_, piece) in machineSig.InputPieces())
+            foreach (var (argValue, piece) in machineSig.InputPieces())
             {
+                // 委托调用的接收者经 DelegateReceiver 承载，隐式 method_code / method 字段读取随归一化丢弃
+                if (mid.Dispatch == ManagedDispatchKind.Delegate && argValue is { Index: < 0 })
+                    continue;
                 if (piece.Register.Bank is not (Bank.Gpr or Bank.Vec)) continue;
                 if (seenReads.Add(piece.Register)) expectedReads.Add((piece.Register, piece.Width));
             }
@@ -731,17 +737,28 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
 
         // 若被裁掉的结果在后续语句中仍有活使用，需确认能够安全插入 clobber 定义，否则视为与调用现场不兼容
         var liveDropped = FindLiveVariables(graphG, droppedDefines);
+        Block? clobberBlockG = null;
         if (liveDropped.Count > 0 && stmtIndex == blockG.Statements.Count - 1 && (blockG.Handler is not null || callG.EndsNormalFlow))
         {
-            reason = $"被收窄掉的调用结果 {string.Join(", ", liveDropped)} 在调用点出口仍被观察";
-            return RuleDecisionStatus.Rejected;
+            if (blockG.Handler is not null && !callG.EndsNormalFlow && blockG.NormalSuccessorCount == 1
+                && blockG.NormalSuccessors.First() is { Predecessors.Count: 1 } normSucc
+                && AllUsesDominatedBy(graphG, liveDropped, blockG, normSucc))
+            {
+                clobberBlockG = normSucc;
+            }
+            else
+            {
+                reason = $"被收窄掉的调用结果 {string.Join(", ", liveDropped)} 在调用点出口仍被观察";
+                return RuleDecisionStatus.Rejected;
+            }
         }
 
         // 幂等检查：若改写后与当前 callG 完全一致则视作 NoOp（避免死循环）
         var identityUnchanged = Equals(callG.Op, targetOp)
             && (callG.Resolved is null ? targetResolved is null : targetResolved is not null && NativeBindings.MethodInstances.Equals(callG.Resolved, targetResolved))
             && callG.DoesNotReturn == fact.DoesNotReturn
-            && Equals(callG.DelegateReceiver, delegateReceiverExpr);
+            && Equals(callG.DelegateReceiver, delegateReceiverExpr)
+            && Equals(callG.Target, targetExpr);
         var signatureUnchanged = callG.Sources.Length == newSources.Count
             && callG.Sources.AsSpan().SequenceEqual(newSources.ToArray())
             && callG.Arguments.Length == newArgs.Count
@@ -761,12 +778,14 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             targetOp,
             targetResolved,
             delegateReceiverExpr,
+            targetExpr,
             fact.DoesNotReturn,
             newArgs.ToArray(),
             newSources.ToArray(),
             newResults.ToArray(),
             newDefines.ToArray(),
-            liveDropped.ToArray());
+            liveDropped.ToArray(),
+            clobberBlockG);
         reason = null;
         return RuleDecisionStatus.Applied;
     }
@@ -788,6 +807,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             Resolved = plan.TargetResolved,
             DoesNotReturn = plan.DoesNotReturn,
             DelegateReceiver = plan.DelegateReceiver,
+            Target = plan.TargetExpr,
             Arguments = plan.NewArgs,
             Sources = plan.NewSources,
             Results = plan.NewResults,
@@ -797,9 +817,20 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
 
         if (plan.LiveDropped.Length > 0)
         {
-            var insertAt = stmtIndex + 1;
-            foreach (var v in plan.LiveDropped)
-                blockG.Statements.Insert(insertAt++, new Define(callG.Address, v, callG.Site.Clobbered(v.Storage).Read(v.Width)));
+            if (plan.ClobberBlockG is { } targetBlock)
+            {
+                var insertAt = 0;
+                while (insertAt < targetBlock.Statements.Count && targetBlock.Statements[insertAt] is Phi)
+                    insertAt++;
+                foreach (var v in plan.LiveDropped)
+                    targetBlock.Statements.Insert(insertAt++, new Define(callG.Address, v, callG.Site.Clobbered(v.Storage).Read(v.Width)));
+            }
+            else
+            {
+                var insertAt = stmtIndex + 1;
+                foreach (var v in plan.LiveDropped)
+                    blockG.Statements.Insert(insertAt++, new Define(callG.Address, v, callG.Site.Clobbered(v.Storage).Read(v.Width)));
+            }
         }
 
         if (plan.DoesNotReturn && !callG.DoesNotReturn)
@@ -849,16 +880,21 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
 
     private static bool VerifyManagedIdentity(
         Call callG,
+        Call copyCall,
+        Block blockG,
+        int stmtIndexG,
         ManagedCallIdentity identity,
         AnalysisSnapshot snapshot,
         out RuntimeOp? op,
         out MethodRef? resolved,
         out Expr? delegateReceiver,
+        out Expr targetExpr,
         out string? reason)
     {
         op = callG.Op;
         resolved = identity.Method;
         delegateReceiver = callG.DelegateReceiver;
+        targetExpr = callG.Target;
 
         switch (identity.Dispatch)
         {
@@ -888,11 +924,277 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 reason = null;
                 return true;
 
-            // 间接/虚/接口/委托/方法指针/受约束/泛型虚/三种调用器在 P4.6、P4.12 接入目标位置与槽号核对前一律拒绝（图纸 6.3）
             case ManagedDispatchKind.Virtual:
+            {
+                if (callG.Op is not null)
+                {
+                    reason = $"调用点已绑定运行时操作 {callG.Op}，不能改标为虚调用";
+                    return false;
+                }
+                if (callG.Kind is not (CallKind.Indirect or CallKind.TailIndirect))
+                {
+                    reason = "虚调用事实只能应用于间接调用点";
+                    return false;
+                }
+                if (identity.VtableSlot is not (int slot and >= 0 and < ushort.MaxValue))
+                {
+                    reason = $"虚调用缺少有效的虚表槽号（收到 {identity.VtableSlot?.ToString() ?? "null"}）";
+                    return false;
+                }
+                if (snapshot.Abi.Machine(identity.Method, out _) is not { This: { } selfPiece, MethodInfo: { } infoPiece })
+                {
+                    reason = $"无法按虚调用签名分类方法 {identity.Method}";
+                    return false;
+                }
+                var ops = snapshot.Values.Operands(copyCall);
+                if (ops.Count == 0)
+                {
+                    reason = "间接调用缺少目标操作数";
+                    return false;
+                }
+                var copyArgs = snapshot.Values.Arguments(copyCall);
+                var receiver = SymTable.Resolve(snapshot.Values.ArgumentContent(copyCall, selfPiece, copyArgs));
+                if (receiver is UnknownSym or UndefSym)
+                {
+                    reason = "虚调用缺少有效的接收者实参";
+                    return false;
+                }
+                var layout = snapshot.Facts.ImageContract.RuntimeLayout;
+                var ptrBits = snapshot.Facts.ImageContract.PointerBits;
+                if (SymTable.Resolve(ops[0]) is not ReadSym { Order: MemoryOrder.None } ptrRead
+                    || ptrRead.Width != ptrBits
+                    || snapshot.Types.Decompose(ptrRead.Address) is not (var ptrRoot, var ptrOffset, null, _)
+                    || layout.VtableEntryAt(ptrOffset) is not (var actualSlot, VtableField.MethodPointer))
+                {
+                    reason = "虚调用目标不是从类虚表槽读取的方法指针";
+                    return false;
+                }
+                if (actualSlot != slot)
+                {
+                    reason = $"虚调用声明的虚表槽号 {slot} 与调用目标读取的槽号 {actualSlot} 不符";
+                    return false;
+                }
+                if (!IsKlassReadOf(ptrRoot, receiver, ptrBits, snapshot.Types))
+                {
+                    reason = "虚调用目标的虚表类指针并非来自该调用的接收者对象头";
+                    return false;
+                }
+                var hidden = ReadCallPieceInput(snapshot, copyCall, infoPiece, MachineSignature.MethodInfoIndex);
+                if (hidden is null
+                    || SymTable.Resolve(hidden) is not ReadSym { Order: MemoryOrder.None } miRead
+                    || miRead.Width != ptrBits
+                    || snapshot.Types.Decompose(miRead.Address) is not (var miRoot, var miOffset, null, _)
+                    || layout.VtableEntryAt(miOffset) is not (var miSlot, VtableField.MethodInfo)
+                    || miSlot != slot
+                    || (!ReferenceEquals(SymTable.Resolve(miRoot), SymTable.Resolve(ptrRoot))
+                        && !IsKlassReadOf(miRoot, receiver, ptrBits, snapshot.Types)))
+                {
+                    reason = $"虚调用隐藏 MethodInfo 实参与同接收者槽 {slot} 的虚表项不符";
+                    return false;
+                }
+                var expectedMethod = snapshot.Types.VirtualMethod(ops[0], receiver, VtableField.MethodPointer);
+                if (expectedMethod is null || !NativeBindings.MethodInstances.Equals(expectedMethod, identity.Method))
+                {
+                    reason = $"虚调用声明的方法 {identity.Method} 与接收者槽 {slot} 解析出的 {expectedMethod?.ToString() ?? "未知"} 不符";
+                    return false;
+                }
+                op = new RuntimeOp(OpKind.CallVirtual, slot);
+                reason = null;
+                return true;
+            }
+
             case ManagedDispatchKind.Interface:
+            {
+                if (callG.Op is not null)
+                {
+                    reason = $"调用点已绑定运行时操作 {callG.Op}，不能改标为接口调用";
+                    return false;
+                }
+                if (callG.Kind is not (CallKind.Indirect or CallKind.TailIndirect))
+                {
+                    reason = "接口调用事实只能应用于间接调用点";
+                    return false;
+                }
+                if (identity.InterfaceType is not DefinitionRef { Definition.IsInterface: true } ifaceType
+                    || identity.VtableSlot is not (int slot and >= 0 and < ushort.MaxValue))
+                {
+                    reason = "接口调用缺少有效的接口类型或槽号";
+                    return false;
+                }
+                if (snapshot.Abi.Machine(identity.Method, out _) is not { This: { } selfPiece, MethodInfo: { } infoPiece })
+                {
+                    reason = $"无法按接口调用签名分类方法 {identity.Method}";
+                    return false;
+                }
+                var ops = snapshot.Values.Operands(copyCall);
+                if (ops.Count == 0)
+                {
+                    reason = "接口调用缺少目标操作数";
+                    return false;
+                }
+                var copyArgs = snapshot.Values.Arguments(copyCall);
+                var receiver = SymTable.Resolve(snapshot.Values.ArgumentContent(copyCall, selfPiece, copyArgs));
+                if (receiver is UnknownSym or UndefSym)
+                {
+                    reason = "接口调用缺少有效的接收者实参";
+                    return false;
+                }
+                if (DispatchLookupSource.FromField(ops[0], VtableField.MethodPointer, snapshot.Types) is not { Index: 0, Site: var lookup } row
+                    || lookup.Op?.Kind != OpKind.InterfaceInvokeData)
+                {
+                    reason = "接口调用目标并非来自 InterfaceInvokeData.methodPtr";
+                    return false;
+                }
+                if (snapshot.Types.InterfaceSlot(lookup, receiver) is not (var actualContract, var actualSlot))
+                {
+                    reason = "InterfaceInvokeData 的接收者或接口槽与当前接口调用不匹配";
+                    return false;
+                }
+                if (!TypeRefs.Representations.Equals(actualContract, ifaceType) || actualSlot != slot)
+                {
+                    reason = $"接口调用声明 ({ifaceType}, {slot}) 与查找操作 ({actualContract}, {actualSlot}) 不符";
+                    return false;
+                }
+                var hidden = ReadCallPieceInput(snapshot, copyCall, infoPiece, MachineSignature.MethodInfoIndex);
+                if (!ReferenceEquals(DispatchLookupSource.FromField(hidden, VtableField.MethodInfo, snapshot.Types), row))
+                {
+                    reason = "接口调用隐藏 MethodInfo 并非来自同一次 InterfaceInvokeData.method";
+                    return false;
+                }
+                var expectedMethod = DispatchResolution.Slot(ifaceType, slot, interfaceOnly: true);
+                if (expectedMethod is null || !NativeBindings.MethodInstances.Equals(expectedMethod, identity.Method))
+                {
+                    reason = $"接口调用声明的方法 {identity.Method} 与接口槽 ({ifaceType}, {slot}) 解析出的 {expectedMethod?.ToString() ?? "未知"} 不符";
+                    return false;
+                }
+                op = new RuntimeOp(OpKind.CallInterface, ValueTuple.Create<object?, int>(ifaceType, slot));
+                reason = null;
+                return true;
+            }
+
             case ManagedDispatchKind.Delegate:
+            {
+                if (callG.Op is not null)
+                {
+                    reason = $"调用点已绑定运行时操作 {callG.Op}，不能改标为委托调用";
+                    return false;
+                }
+                if (callG.Kind is not (CallKind.Indirect or CallKind.TailIndirect))
+                {
+                    reason = "委托调用事实只能应用于间接调用点";
+                    return false;
+                }
+                if (identity.DelegateReceiver is not { } delValId || !snapshot.Index.IsValid(delValId))
+                {
+                    reason = "委托调用缺少有效的 DelegateReceiver 句柄";
+                    return false;
+                }
+                var ops = snapshot.Values.Operands(copyCall);
+                if (ops.Count == 0)
+                {
+                    reason = "委托调用缺少目标操作数";
+                    return false;
+                }
+                var layout = snapshot.Facts.ImageContract.RuntimeLayout;
+                var ptrBits = snapshot.Facts.ImageContract.PointerBits;
+                if (!TryReadDelegateField(ops[0], layout.DelegateInvokeImpl, ptrBits, snapshot.Types, out var actualDelegate))
+                {
+                    reason = "委托调用目标并非读取自 Il2CppDelegate.invoke_impl";
+                    return false;
+                }
+                var claimedDelegate = SymTable.Resolve(snapshot.Index.Value(delValId));
+                if (!ReferenceEquals(actualDelegate, claimedDelegate))
+                {
+                    reason = "委托调用声明的 DelegateReceiver 与 invoke_impl 所属委托对象不符";
+                    return false;
+                }
+                if (snapshot.Types.TypeOf(actualDelegate) is not DefinitionRef delDef
+                    || DelegateFacts.Invoke(delDef) is not { } expectedInvoke
+                    || !NativeBindings.MethodInstances.Equals(expectedInvoke, identity.Method))
+                {
+                    reason = $"委托调用声明的方法 {identity.Method} 与委托类型 {snapshot.Types.TypeOf(actualDelegate)?.ToString() ?? "未知"} 的 Invoke 方法不符";
+                    return false;
+                }
+                if (snapshot.Abi.Machine(identity.Method, out _) is not { This: { } selfPiece, MethodInfo: { } infoPiece })
+                {
+                    reason = $"无法按委托 Invoke 签名分类方法 {identity.Method}";
+                    return false;
+                }
+                var copyArgs = snapshot.Values.Arguments(copyCall);
+                var ctxSym = snapshot.Values.ArgumentContent(copyCall, selfPiece, copyArgs);
+                var hiddenSym = ReadCallPieceInput(snapshot, copyCall, infoPiece, MachineSignature.MethodInfoIndex);
+                if (!TryReadDelegateField(ctxSym, layout.DelegateMethodCode, ptrBits, snapshot.Types, out var ctxDel)
+                    || !ReferenceEquals(ctxDel, actualDelegate))
+                {
+                    reason = "委托调用的上下文实参并非读取自同一委托的 method_code";
+                    return false;
+                }
+                if (hiddenSym is null
+                    || !TryReadDelegateField(hiddenSym, layout.DelegateMethod, ptrBits, snapshot.Types, out var miDel)
+                    || !ReferenceEquals(miDel, actualDelegate))
+                {
+                    reason = "委托调用的隐藏 MethodInfo 并非读取自同一委托的 method 字段";
+                    return false;
+                }
+                if (!TryMaterializeExprInGraph(delValId, blockG, stmtIndexG, snapshot, out var delExpr, out var matErr))
+                {
+                    reason = $"委托接收者在调用点不可用：{matErr}";
+                    return false;
+                }
+                op = new RuntimeOp(OpKind.CallDelegate, identity.Method);
+                delegateReceiver = delExpr;
+                targetExpr = new Symbol(SymbolKind.Method, identity.Method);
+                reason = null;
+                return true;
+            }
+
             case ManagedDispatchKind.MethodPointer:
+            {
+                if (callG.Op is not null)
+                {
+                    reason = $"调用点已绑定运行时操作 {callG.Op}，不能改标为方法指针调用";
+                    return false;
+                }
+                if (callG.Kind is not (CallKind.Indirect or CallKind.TailIndirect))
+                {
+                    reason = "方法指针调用事实只能应用于间接调用点";
+                    return false;
+                }
+                var ops = snapshot.Values.Operands(copyCall);
+                if (ops.Count == 0)
+                {
+                    reason = "方法指针调用缺少目标操作数";
+                    return false;
+                }
+                var layout = snapshot.Facts.ImageContract.RuntimeLayout;
+                var ptrBits = snapshot.Facts.ImageContract.PointerBits;
+                MethodRef? actualMethod = SymTable.Resolve(ops[0]) switch
+                {
+                    EntitySym { Symbol: { Kind: SymbolKind.MethodPointer, Value: MethodRef m } } => m,
+                    ReadSym { Order: MemoryOrder.None } r when r.Width == ptrBits
+                        && snapshot.Types.Decompose(r.Address) is (EntitySym { Symbol: { Kind: SymbolKind.Method, Value: MethodRef m } }, var off, null, _)
+                        && off == layout.MethodPointer => m,
+                    _ => null,
+                };
+                if (actualMethod is null || !NativeBindings.MethodInstances.Equals(actualMethod, identity.Method))
+                {
+                    reason = $"方法指针目标解析为 {actualMethod?.ToString() ?? "未知"}，与声明的方法 {identity.Method} 不符";
+                    return false;
+                }
+                if (snapshot.Abi.Machine(identity.Method, out _) is { MethodInfo: { } infoPiece }
+                    && ReadCallPieceInput(snapshot, copyCall, infoPiece, MachineSignature.MethodInfoIndex) is { } hiddenVal
+                    && SymTable.Resolve(hiddenVal) is EntitySym { Symbol: { Kind: SymbolKind.Method, Value: MethodRef hiddenMethod } }
+                    && !NativeBindings.MethodInstances.Equals(hiddenMethod, identity.Method))
+                {
+                    reason = $"方法指针调用隐藏 MethodInfo {hiddenMethod} 与目标方法 {identity.Method} 不符";
+                    return false;
+                }
+                op = new RuntimeOp(OpKind.CallMethodPointer, identity.Method);
+                reason = null;
+                return true;
+            }
+
+            // 受约束/泛型虚/三种调用器在后续对应模板族接入核对前一律拒绝（图纸 6.3）
             case ManagedDispatchKind.ConstrainedDirect:
             case ManagedDispatchKind.GenericVirtual:
             case ManagedDispatchKind.Invoker:
@@ -905,6 +1207,24 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 reason = $"不支持的托管分派形式 {identity.Dispatch}";
                 return false;
         }
+    }
+
+    private static bool IsKlassReadOf(Sym klassSym, Sym expectedOwner, int ptrBits, TypeOracle oracle) =>
+        SymTable.Resolve(klassSym) is ReadSym { Order: MemoryOrder.None } klassRead
+        && klassRead.Width == ptrBits
+        && oracle.Decompose(klassRead.Address) is (var owner, 0, null, _)
+        && ReferenceEquals(SymTable.Resolve(owner), SymTable.Resolve(expectedOwner));
+
+    private static bool TryReadDelegateField(Sym value, int expectedOffset, int ptrBits, TypeOracle oracle, out Sym delegateRoot)
+    {
+        delegateRoot = null!;
+        if (SymTable.Resolve(value) is not ReadSym { Order: MemoryOrder.None } read
+            || read.Width != ptrBits
+            || oracle.Decompose(read.Address) is not (var root, var offset, null, _)
+            || offset != expectedOffset)
+            return false;
+        delegateRoot = SymTable.Resolve(root);
+        return delegateRoot is not (UnknownSym or UndefSym);
     }
 
     private static bool VerifyNonManagedIdentity(
@@ -1900,6 +2220,8 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
 
                 Variable? preVar = null;
                 var uniformPreRegion = true;
+                var sawClobbered = false;
+                var sawInternalDef = false;
                 foreach (var (edge, pi) in collapsedEdges)
                 {
                     var src = phi.Sources[pi];
@@ -1910,11 +2232,14 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                     }
                     // 仅当来源是区域内部块出口边上由区域内合法调用破坏的寄存器（Version < 0）时，忽略该冷侧破坏项
                     if (interior.Contains(edge.From) && src.Version < 0 && regionClobberedStorages.Contains(src.Storage))
+                    {
+                        sawClobbered = true;
                         continue;
+                    }
                     if (regionDefs.Contains(src))
                     {
-                        uniformPreRegion = false;
-                        break;
+                        sawInternalDef = true;
+                        continue;
                     }
                     if (preVar is null)
                     {
@@ -1926,14 +2251,39 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                         break;
                     }
                 }
-                if (!uniformPreRegion || preVar is null)
+                if (!uniformPreRegion)
                 {
                     reason = $"出口块 {exitG} 的 φ {phi.Target} 依赖区域内部值或各折叠入边不一致，但缺少 ExitValues 声明";
+                    return false;
+                }
+                if (sawInternalDef)
+                {
+                    if (sawClobbered && preVar is null)
+                    {
+                        defaultExitPhiVars[(exitG, phi.Target)] = new Variable(phi.Target.Storage, -1);
+                        continue;
+                    }
+                    reason = $"出口块 {exitG} 的 φ {phi.Target} 依赖区域内部值或各折叠入边不一致，但缺少 ExitValues 声明";
+                    return false;
+                }
+                if (preVar is null)
+                {
+                    if (sawClobbered)
+                    {
+                        defaultExitPhiVars[(exitG, phi.Target)] = new Variable(phi.Target.Storage, -1);
+                        continue;
+                    }
+                    reason = $"出口块 {exitG} 的 φ {phi.Target} 缺少有效前驱来源";
                     return false;
                 }
                 defaultExitPhiVars[(exitG, phi.Target)] = preVar;
             }
         }
+
+        // 只读预检接口分派区域（InterfaceInvokeData）：使用 InterfaceOffsetSearch 独立核对快慢路径一致
+        if (fact.Replacement is OperationRegion { Operation.Kind: OpKind.InterfaceInvokeData } ifaceOpReg
+            && !VerifyInterfaceDispatchRegion(region, ifaceOpReg, singleExitTarget, actualNormalExitEdges, mappingsByExitPhi, snapshot, vocabulary, out reason))
+            return false;
 
         // 只读预检保留的异常出口块 φ 行（如有）
         if (retainedExTarget is not null)
@@ -2447,10 +2797,171 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 reason = null;
                 return true;
 
+            case OpOperandRule.InterfaceSlot:
+                if (opReg.Operation.Operand is not ValueTuple<object?, int> { Item1: DefinitionRef { Definition.IsInterface: true } iface, Item2: int slot and >= 0 and < ushort.MaxValue })
+                {
+                    reason = $"区域替换操作 {opReg.Operation.Kind} 要求 (接口类型, 槽号) 操作数";
+                    return false;
+                }
+                if (opReg.Arguments.Count != 3
+                    || vocabulary.Entity(opReg.Arguments[1]) is not { Kind: MetadataEntityKind.Class, Type: { } argIface, IsSlotAddress: false }
+                    || !TypeRefs.Representations.Equals(argIface, iface)
+                    || vocabulary.Constant(opReg.Arguments[2]) is not { } argSlotConst
+                    || argSlotConst.RawBits != (ulong)slot)
+                {
+                    reason = $"区域替换操作 {opReg.Operation.Kind} 的操作数 ({iface}, {slot}) 与实参 #1/#2 不符";
+                    return false;
+                }
+                reason = null;
+                return true;
+
             default:
                 reason = $"区域替换操作 {opReg.Operation.Kind} 不支持操作数规则 {shape.OperandRule}";
                 return false;
         }
+    }
+
+    private static bool VerifyInterfaceDispatchRegion(
+        ResolvedRegionFootprint region,
+        OperationRegion opReg,
+        Block? mergeG,
+        List<(Block From, int Slot, Block To)> actualNormalExitEdges,
+        Dictionary<(Block ExitBlock, Variable PhiTarget), ExitValueSource> mappingsByExitPhi,
+        AnalysisSnapshot snapshot,
+        VocabularyView vocabulary,
+        out string? reason)
+    {
+        if (mergeG is null || actualNormalExitEdges.Count != 2 || region.SharedTerminalBlocksG.Count != 0)
+        {
+            reason = "InterfaceInvokeData 区域必须为双出口边、单出口且无共享终结块的区域";
+            return false;
+        }
+        if (opReg.Operation.Operand is not ValueTuple<object?, int> { Item1: DefinitionRef { Definition.IsInterface: true }, Item2: int claimedSlot })
+        {
+            reason = "InterfaceInvokeData 缺少有效的 (接口类型, 槽号) 操作数";
+            return false;
+        }
+
+        // 在区域内部找到唯一的 InterfaceLookup 慢路径调用
+        Block? slowG = null;
+        Call? lookupCallG = null;
+        foreach (var blk in region.InteriorBlocksG)
+        {
+            foreach (var stmt in blk.Statements)
+            {
+                if (stmt is not Call c) continue;
+                if (lookupCallG is not null)
+                {
+                    reason = "InterfaceInvokeData 区域只允许包含 1 条 InterfaceLookup 慢路径调用";
+                    return false;
+                }
+                if (c is not { Kind: CallKind.Direct or CallKind.Tail, Target: Const target }
+                    || snapshot.Facts.Helpers.At(target.Value) is not { Kind: HelperKind.InterfaceLookup })
+                {
+                    reason = "InterfaceInvokeData 区域内的调用必须是 HelperKind.InterfaceLookup";
+                    return false;
+                }
+                slowG = blk;
+                lookupCallG = c;
+            }
+        }
+        if (slowG is null || lookupCallG is null)
+        {
+            reason = "InterfaceInvokeData 区域内未找到 HelperKind.InterfaceLookup 慢路径调用";
+            return false;
+        }
+
+        if (snapshot.Index.FindCallBySite(lookupCallG.Site) is not { } lookupRec
+            || vocabulary.Argument(lookupRec.Id, 0) is not { } lkArg0 || !vocabulary.SameValue(lkArg0, opReg.Arguments[0])
+            || vocabulary.Argument(lookupRec.Id, 1) is not { } lkArg1 || !vocabulary.SameValue(lkArg1, opReg.Arguments[1])
+            || vocabulary.Argument(lookupRec.Id, 2) is not { } lkArg2 || !vocabulary.SameValue(lkArg2, opReg.Arguments[2]))
+        {
+            reason = "InterfaceInvokeData 替换实参与慢路径 InterfaceLookup 的 3 个实参不符";
+            return false;
+        }
+
+        if (InterfaceLookupOperands.Bind(lookupCallG, snapshot.Abi.Convention, conservative: true) is not { } inputs)
+        {
+            reason = "无法按 C 原型绑定慢路径 InterfaceLookup 的实参与返回寄存器";
+            return false;
+        }
+
+        var slowExitG = slowG;
+        while (slowExitG.NormalSuccessors.ToArray() is [var only]
+            && !ReferenceEquals(only, mergeG)
+            && !ReferenceEquals(only, slowG)
+            && region.InteriorBlocksG.Contains(only)
+            && only.Predecessors.Count == 1
+            && only.Statements.All(s => s is Jump or Nop))
+        {
+            slowExitG = only;
+        }
+
+        var slowEdge = actualNormalExitEdges.FirstOrDefault(e => ReferenceEquals(e.From, slowExitG));
+        var fastEdge = actualNormalExitEdges.FirstOrDefault(e => !ReferenceEquals(e.From, slowExitG));
+        if (slowEdge.From is null || fastEdge.From is null)
+        {
+            reason = "InterfaceInvokeData 区域的出口边无法区分慢路径出口与快路径命中块";
+            return false;
+        }
+
+        var slowPredIdx = TryPredecessorIndex(slowEdge.From, slowEdge.Slot);
+        var fastPredIdx = TryPredecessorIndex(fastEdge.From, fastEdge.Slot);
+        if (slowPredIdx < 0 || fastPredIdx < 0)
+        {
+            reason = "InterfaceInvokeData 出口前驱索引无效";
+            return false;
+        }
+
+        var resultPhis = mappingsByExitPhi
+            .Where(kv => ReferenceEquals(kv.Key.ExitBlock, mergeG) && kv.Value is ReplacementResultSource { ResultIndex: 0 })
+            .Select(kv => kv.Key.PhiTarget)
+            .ToArray();
+        if (resultPhis.Length != 1)
+        {
+            reason = "InterfaceInvokeData 要求出口块恰有 1 个 φ 映射到 ReplacementResultSource(0)";
+            return false;
+        }
+
+        var dataPhi = mergeG.Statements.OfType<Phi>().FirstOrDefault(p => Equals(p.Target, resultPhis[0]));
+        if (dataPhi is null
+            || (uint)slowPredIdx >= (uint)dataPhi.Sources.Length
+            || (uint)fastPredIdx >= (uint)dataPhi.Sources.Length
+            || dataPhi.Sources[slowPredIdx] is not { } slowVar
+            || dataPhi.Sources[fastPredIdx] is not { } fastVar)
+        {
+            reason = "无法定位 InterfaceInvokeData 出口 φ 的快慢路径来源变量";
+            return false;
+        }
+        if (!Equals(slowVar, inputs.Data))
+        {
+            reason = "InterfaceInvokeData 出口 φ 沿慢路径边的值与 InterfaceLookup 返回值不符";
+            return false;
+        }
+
+        var definitions = new Dictionary<Variable, Expr>();
+        foreach (var blk in snapshot.GraphG.Blocks)
+        {
+            foreach (var stmt in blk.Statements)
+            {
+                if (stmt is Define def) definitions.TryAdd(def.Target, def.Value);
+            }
+        }
+
+        var layout = snapshot.Facts.ImageContract.RuntimeLayout;
+        if (InterfaceOffsetSearch.Match(layout, fastEdge.From, slowG, new Use(fastVar, 64), inputs, definitions) is not { } match)
+        {
+            reason = "快路径未通过 InterfaceOffsetSearch 独立核对（接口偏移表遍历、接口类比较或 vtable[offset + slot] 计算不符）";
+            return false;
+        }
+        if (match.Slot.Value != (ulong)claimedSlot)
+        {
+            reason = $"InterfaceInvokeData 声明槽号 {claimedSlot} 与核对槽号 {match.Slot.Value} 不符";
+            return false;
+        }
+
+        reason = null;
+        return true;
     }
 
     private static bool VerifyRunClassConstructorGuard(
@@ -3226,6 +3737,81 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                     if (set.Contains(input)) live.Add(input);
         return live;
     }
+
+    private static bool AllUsesDominatedBy(MachineFunction graphG, HashSet<Variable> vars, Block callBlockG, Block normSucc)
+    {
+        var dom = Dominators.Compute(graphG);
+        foreach (var blk in graphG.Blocks)
+        {
+            foreach (var st in blk.Statements)
+            {
+                if (st is Phi phi)
+                {
+                    for (var i = 0; i < phi.Sources.Length; i++)
+                    {
+                        if (!vars.Contains(phi.Sources[i])) continue;
+                        if (ReferenceEquals(blk, normSucc)) return false;
+                        if (i >= blk.Predecessors.Count || !dom.Dominates(normSucc.Index, blk.Predecessors[i].Index))
+                            return false;
+                    }
+                    continue;
+                }
+                foreach (var input in st.Inputs())
+                {
+                    if (!vars.Contains(input)) continue;
+                    if (ReferenceEquals(blk, callBlockG) || !dom.Dominates(normSucc.Index, blk.Index))
+                        return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    internal static Sym? ReadCallPieceInput(AnalysisSnapshot snapshot, Call copyCall, AbiPiece piece, int valueIndex)
+    {
+        if (snapshot.Values.BoundInput(copyCall, piece, valueIndex)?.Value is { } bound)
+            return bound;
+        if (piece.Register.Bank != Bank.Stack || copyCall.StackPointer is not { } sp)
+            return null;
+        if (TryFrameOffset(sp, snapshot.Values) is not { } spOffset)
+            return null;
+        var targetOffset = unchecked(spOffset + piece.Register.Index);
+        var targetBytes = piece.Width / 8;
+        if (targetBytes <= 0 || piece.Width % 8 != 0)
+            return null;
+        var block = snapshot.Values.BlockOf(copyCall);
+        var callIdx = block.Statements.IndexOf(copyCall);
+        if (callIdx <= 0) return null;
+        for (var i = callIdx - 1; i >= 0; i--)
+        {
+            var st = block.Statements[i];
+            if (st is Call or OrderedAccess) return null;
+            if (st is not Store store) continue;
+            var sops = snapshot.Values.Operands(store);
+            if (sops.Count >= 2 && SymTable.Resolve(sops[0]) is LocalSym { Space.Kind: LocalKind.Frame, Offset: var off })
+            {
+                var bytes = store.Value.Width / 8;
+                if (off == targetOffset && store.Value.Width == piece.Width)
+                    return SymTable.Resolve(sops[1]);
+                if (off < targetOffset + targetBytes && targetOffset < off + bytes)
+                    return null;
+            }
+            else
+            {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static long? TryFrameOffset(Expr expr, ValueModel values) => expr switch
+    {
+        FrameAddress f => f.Offset,
+        Binary { Op: BinOp.Add, Left: var l, Right: Const r } when TryFrameOffset(l, values) is { } lo => unchecked(lo + r.Signed),
+        Binary { Op: BinOp.Sub, Left: var l, Right: Const r } when TryFrameOffset(l, values) is { } lo => unchecked(lo - r.Signed),
+        Use u when SymTable.Resolve(values.Of(u.Variable)) is LocalSym { Space.Kind: LocalKind.Frame, Offset: var off } => off,
+        _ => (long?)null,
+    };
 
     private static HashSet<Variable> CollectRegionDefinitions(Block entryBlockG, int entryStmtIndexG, HashSet<Block> interior)
     {

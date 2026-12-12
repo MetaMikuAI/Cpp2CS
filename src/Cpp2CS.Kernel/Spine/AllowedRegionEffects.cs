@@ -136,6 +136,18 @@ internal static class AllowedRegionEffects
             AllowedOrderedReadFields: new HashSet<RuntimeFieldKind>(),
             RequiresMatchingExceptionType: true,
             ExceptionTypeAppliesToFactoryAndThrowOnly: true),
+
+        // F5: 接口分派查找（只允许带走慢路径 InterfaceLookup helper 调用）
+        [OpKind.InterfaceInvokeData] = new(
+            AllowedHelpers: new HashSet<HelperKind>
+            {
+                HelperKind.InterfaceLookup,
+            },
+            AllowedExistingOps: new HashSet<OpKind>
+            {
+                OpKind.InterfaceInvokeData,
+            },
+            AllowedOrderedReadFields: new HashSet<RuntimeFieldKind>()),
     };
 
     /// <summary>判断替换形态本身是否列在内核白名单表中（检查类操作须能解析出目标异常元数据类型）。</summary>

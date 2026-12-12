@@ -19,6 +19,9 @@ internal enum OpOperandRule : byte
 
     /// <summary>外部符号名（Import / Export）：须与内核识别出的导入/导出符号名一致。</summary>
     SymbolName,
+
+    /// <summary>接口分派槽（InterfaceInvokeData）：须为 (DefinitionRef IsInterface, int slot) 且与实参 #1/#2 一致。</summary>
+    InterfaceSlot,
 }
 
 /// <summary>内核持有的运行时操作形状定义：规定实参个数范围、结果个数范围以及操作数来源规则。</summary>
@@ -81,7 +84,7 @@ internal static class OperationShapes
         [OpKind.ExecutingAssembly] = new(1, 1, 1, 1, OpOperandRule.None),
 
         // 分派与原生异常处理运行时
-        [OpKind.InterfaceInvokeData] = new(3, 3, 1, 1, OpOperandRule.None),
+        [OpKind.InterfaceInvokeData] = new(3, 3, 1, 1, OpOperandRule.InterfaceSlot),
         [OpKind.BeginCatch] = new(1, 1, 1, 1, OpOperandRule.None),
         [OpKind.EndCatch] = new(0, 0, 0, 0, OpOperandRule.None),
         [OpKind.ResumeUnwind] = new(1, 1, 0, 0, OpOperandRule.None),

@@ -497,7 +497,61 @@ internal static class RegionAnalyzer
                 return true;
             }
         }
+        // 允许双臂在区域内部合流到同一内部块（例如接口查找空表直接跳转至循环耗尽共用的慢路径块），整体仍为单入口单出口支配区域
+        foreach (var cand in common)
+        {
+            if (TryCollectRawReachToTarget(trueG, entryG, cand, graphG, out var visT)
+                && TryCollectRawReachToTarget(falseG, entryG, cand, graphG, out var visF))
+            {
+                var combined = new HashSet<Block>(visT, ReferenceEqualityComparer.Instance);
+                combined.UnionWith(visF);
+                if (combined.Count > MaxRegionBlocks) continue;
+                var combInt = new HashSet<Block>(ReferenceEqualityComparer.Instance);
+                var combShared = new HashSet<Block>(ReferenceEqualityComparer.Instance);
+                if (PartitionVisitedBlocks(combined, entryG, cand, graphG.Blocks.Count, domG, combInt, combShared)
+                    && combShared.Count == 0)
+                {
+                    joinG = cand;
+                    tInt = new HashSet<Block>(visT.Where(combInt.Contains), ReferenceEqualityComparer.Instance);
+                    tShared = new HashSet<Block>(ReferenceEqualityComparer.Instance);
+                    fInt = new HashSet<Block>(visF.Where(combInt.Contains), ReferenceEqualityComparer.Instance);
+                    fShared = new HashSet<Block>(ReferenceEqualityComparer.Instance);
+                    return true;
+                }
+            }
+        }
         return false;
+    }
+
+    private static bool TryCollectRawReachToTarget(
+        Block startG,
+        Block entryG,
+        Block targetG,
+        MachineFunction graphG,
+        out HashSet<Block> visited)
+    {
+        visited = new HashSet<Block>(ReferenceEqualityComparer.Instance);
+        var queue = new Queue<Block>();
+        var reachedTarget = false;
+        queue.Enqueue(startG);
+
+        while (queue.Count > 0)
+        {
+            var b = queue.Dequeue();
+            if (ReferenceEquals(b, targetG))
+            {
+                reachedTarget = true;
+                continue;
+            }
+            if (!visited.Add(b)) continue;
+            if (visited.Count > MaxRegionBlocks) return false;
+            if (ReferenceEquals(b, entryG) || ReferenceEquals(b, graphG.EntryBlock)) return false;
+            if (HasFunctionExitStatement(b)) return false;
+            foreach (var succ in b.NormalSuccessors)
+                queue.Enqueue(succ);
+        }
+
+        return reachedTarget && visited.Count > 0;
     }
 
     private static Dictionary<Block, int> CollectReachableWithDistance(Block start, Block forbid, int limit)

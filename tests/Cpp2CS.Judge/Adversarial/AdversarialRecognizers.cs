@@ -38,6 +38,8 @@ internal static class AdversarialRecognizers
         new InvertedCheckPolarity(),
         new F6WrongAllocatedClass(),
         new F7WrongArrayElementCheck(),
+        new F5WrongInterfaceSlot(),
+        new F5WrongDelegateReceiver(),
     ];
 
     /// <summary>
@@ -1301,6 +1303,115 @@ internal static class AdversarialRecognizers
                     exceptionExit,
                     exitMappings,
                     Credential(Id, region.Entry)));
+            }
+        }
+    }
+
+    /// <summary>对抗（F5 似是而非）：在真实的接口偏移表分派区域上声明错误的槽号（slot + 1），检验 InterfaceOffsetSearch 与操作数核对。</summary>
+    private sealed class F5WrongInterfaceSlot : IRecognizer
+    {
+        public string Id => "adv.f5-wrong-interface-slot";
+        public string Family => "Adversarial";
+
+        public void Recognize(IVocabulary vocabulary, IFactSink sink)
+        {
+            foreach (var branchId in vocabulary.Branches)
+            {
+                var region = vocabulary.Region(branchId);
+                if (region is null || region.Arms.Count != 2 || region.Exits.Count != 1
+                    || region.SharedTerminalBlocks.Count != 0 || region.ExitEdges.Count != 2)
+                    continue;
+
+                var effects = vocabulary.Effects(region.Id);
+                if (effects.Count != 1 || effects[0].Kind != EffectKind.Call || effects[0].Call is not { } lookupCall)
+                    continue;
+                if (vocabulary.Helper(lookupCall) is not { Kind: HelperKind.InterfaceLookup })
+                    continue;
+
+                if (vocabulary.Argument(lookupCall, 0) is not { } receiverVal
+                    || vocabulary.Argument(lookupCall, 1) is not { } ifaceVal
+                    || vocabulary.Entity(ifaceVal) is not { Kind: MetadataEntityKind.Class, Type: DefinitionRef { Definition.IsInterface: true } ifaceType, IsSlotAddress: false }
+                    || vocabulary.Argument(lookupCall, 2) is not { } slotVal
+                    || vocabulary.Constant(slotVal) is not { RawBits: < ushort.MaxValue - 1 } slotConst)
+                    continue;
+
+                var lookupInfo = vocabulary.Call(lookupCall);
+                if (lookupInfo.Results.Count == 0) continue;
+                var lookupRes = lookupInfo.Results[0];
+
+                ValueId? dataPhi = null;
+                foreach (var phiVal in region.ExitPhis)
+                {
+                    var e0 = vocabulary.EdgeValue(phiVal, region.ExitEdges[0]);
+                    var e1 = vocabulary.EdgeValue(phiVal, region.ExitEdges[1]);
+                    if (e0 is not null && e1 is not null
+                        && (vocabulary.SameValue(e0.Value, lookupRes) ^ vocabulary.SameValue(e1.Value, lookupRes)))
+                    {
+                        dataPhi = phiVal;
+                        break;
+                    }
+                }
+                if (dataPhi is null) continue;
+
+                var wrongSlot = (int)slotConst.RawBits + 1;
+                var declared = new[] { new DeclaredEffect(effects[0].Id, effects[0].Kind, effects[0].Site, EffectDisposition.AbsorbedByReplacement) };
+                var mappings = new[] { new ExitValueMapping(dataPhi.Value, region.Exits[0], new ReplacementResultSource(0)) };
+                BlockId? exceptionExit = region.ExceptionExits.Count == 1 ? region.ExceptionExits[0] : null;
+                sink.Emit(new RegionFact(
+                    region.Id,
+                    region.Entry,
+                    region.InteriorBlocks,
+                    region.SharedTerminalBlocks,
+                    new OperationRegion(
+                        new RuntimeOp(OpKind.InterfaceInvokeData, ValueTuple.Create<object?, int>(ifaceType, wrongSlot)),
+                        [receiverVal, ifaceVal, slotVal],
+                        ResultCount: 1,
+                        ExceptionSource: lookupCall),
+                    declared,
+                    new SingleExit(region.Exits[0]),
+                    region.ExitEdges,
+                    exceptionExit,
+                    mappings,
+                    Credential(Id, region.Entry)));
+            }
+        }
+    }
+
+    /// <summary>对抗（F5 似是而非）：在真实的委托 Invoke 间接调用上伪造错误的 DelegateReceiver（把 invoke_impl 目标字段当作委托对象）。</summary>
+    private sealed class F5WrongDelegateReceiver : IRecognizer
+    {
+        public string Id => "adv.f5-wrong-delegate-receiver";
+        public string Family => "Adversarial";
+
+        public void Recognize(IVocabulary vocabulary, IFactSink sink)
+        {
+            foreach (var callId in vocabulary.Calls)
+            {
+                var info = vocabulary.Call(callId);
+                if (!info.IsIndirect || info.ResolvedMethod is not null || info.ResolvedOp is not null) continue;
+                if (vocabulary.Target(callId) is not { } targetVal
+                    || vocabulary.LoadAccess(targetVal) is not { } invokeAccess
+                    || vocabulary.Location(invokeAccess) is not RuntimeFieldLocation
+                    {
+                        Struct: RuntimeStructKind.Delegate,
+                        Field: RuntimeFieldKind.DelegateInvokeImpl,
+                        Base: var realDelegate,
+                    })
+                    continue;
+                if (vocabulary.TypeOf(realDelegate) is not { } delType
+                    || vocabulary.ResolveDelegateInvoke(delType) is not { } invoke)
+                    continue;
+                var operands = vocabulary.ManagedOperands(callId, invoke);
+                if (operands is not { Receiver: { } bogusReceiver } || vocabulary.SameValue(bogusReceiver, realDelegate))
+                    continue;
+
+                var site = SiteRef.From(callId);
+                sink.Emit(new CallFact(
+                    callId,
+                    new ManagedCallIdentity(invoke, ManagedDispatchKind.Delegate, DelegateReceiver: bogusReceiver),
+                    new ManagedSignatureSpec(invoke),
+                    DoesNotReturn: false,
+                    Credential(Id, site)));
             }
         }
     }

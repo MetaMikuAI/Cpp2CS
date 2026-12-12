@@ -29,6 +29,11 @@ public sealed record HelperCallInfo(
     TypeRef? ExceptionType = null,
     WriteBarrierInfo? WriteBarrier = null);
 
+/// <summary>按指定托管方法的机器签名从调用点提取的接收者与隐藏 MethodInfo 操作数（不含物理寄存器编号）。</summary>
+public sealed record ManagedCallOperands(
+    ValueId? Receiver,
+    ValueId? HiddenMethodInfo);
+
 /// <summary>
 /// 调用点的只读视图。
 /// ResolvedOp 与 ResolvedMethod 只暴露本轮之前已经确立的正向事实，供下游识别器单调依赖。

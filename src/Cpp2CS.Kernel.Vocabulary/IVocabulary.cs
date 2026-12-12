@@ -99,6 +99,9 @@ public interface IVocabulary
     /// <summary>调用点的完整只读视图。</summary>
     CallInfo Call(CallSiteId call);
 
+    /// <summary>按指定托管方法签名从调用点提取接收者与隐藏 MethodInfo 实参值（经由内核 ABI 映射，不暴露物理存储）；签名不可分类返回 null。</summary>
+    ManagedCallOperands? ManagedOperands(CallSiteId call, MethodRef method);
+
     /// <summary>条件分支点的完整只读视图（含按边归一化的谓词）。</summary>
     BranchInfo Branch(BranchSiteId branch);
 

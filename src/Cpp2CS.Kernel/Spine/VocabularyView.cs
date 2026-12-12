@@ -580,6 +580,32 @@ internal sealed class VocabularyView : IVocabulary
             copyCall.Resolved);
     }
 
+    public ManagedCallOperands? ManagedOperands(CallSiteId call, MethodRef method)
+    {
+        if (!index.IsValid(call)) return null;
+        if (snapshot.Abi.Machine(method, out _) is not { } signature) return null;
+        var copyCall = index.Call(call).CopyCall;
+        var args = snapshot.Values.Arguments(copyCall);
+
+        ValueId? receiver = null;
+        if (signature.This is { } self)
+        {
+            var content = snapshot.Values.ArgumentContent(copyCall, self, args);
+            if (content is not (UnknownSym or UndefSym))
+                receiver = index.InternValue(content);
+        }
+
+        ValueId? hidden = null;
+        if (signature.MethodInfo is { } info
+            && FactApplier.ReadCallPieceInput(snapshot, copyCall, info, MachineSignature.MethodInfoIndex) is { } boundSym
+            && boundSym is not (UnknownSym or UndefSym))
+        {
+            hidden = index.InternValue(boundSym);
+        }
+
+        return new ManagedCallOperands(receiver, hidden);
+    }
+
     public BranchInfo Branch(BranchSiteId branch)
     {
         var rec = index.Branch(branch);
@@ -697,7 +723,14 @@ internal sealed class VocabularyView : IVocabulary
                 ? snapshot.Types.Locate(address, bitWidth) ?? snapshot.Types.ViewLocate(address, bitWidth, statement)
                 : snapshot.Types.Locate(address, bitWidth);
             if (located is not null && ConvertManagedLocation(located, bitWidth) is { } managed)
+            {
+                // Il2CppDelegate 在核心库中声明了与运行时派发头同偏移的私有字段；
+                // 词汇层对委托对象的运行时派发字段统一呈现为 RuntimeFieldLocation(Delegate, ...)。
+                if (managed is ManagedFieldLocation
+                    && TryRuntimeField(address, pointerSize) is { Struct: RuntimeStructKind.Delegate } delegateField)
+                    return delegateField;
                 return managed;
+            }
         }
 
         // 3. 帧单元地址（未提升或取址）

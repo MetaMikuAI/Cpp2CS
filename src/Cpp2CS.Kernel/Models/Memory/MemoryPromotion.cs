@@ -49,6 +49,8 @@ internal sealed class MemoryPromotion
     private readonly Dictionary<long, LocalSpace> stackCopies = [];
     private readonly Dictionary<Load, LocalSpace?> incomingPointers = new(ReferenceEqualityComparer.Instance);
     private readonly List<Access> accesses = [];
+    private readonly List<(long Offset, int Size)> frameReads = [];
+    private readonly List<(long Offset, int Size)> unboundStackWrites = [];
     private Dictionary<(CallSite Call, int ValueBit), ulong>? methodInfoWrites;
 
     private MemoryPromotion(MachineFunction function, MachineSignature signature, Func<Call, CallShape> shapes, IManagedAbi abi)
@@ -147,6 +149,8 @@ internal sealed class MemoryPromotion
     private MemoryLayout Partition()
     {
         accesses.Clear();
+        frameReads.Clear();
+        unboundStackWrites.Clear();
         definitions.Clear();
         incomingPointers.Clear();
         IndexIncomingPointers();
@@ -154,8 +158,40 @@ internal sealed class MemoryPromotion
             foreach (var statement in block.Statements)
                 if (statement is Define define) definitions[define.Target] = define.Value;
         foreach (var block in function.Blocks)
-            foreach (var statement in block.Statements)
+        {
+            long? blockUnboundSp = null;
+            for (var i = 0; i < block.Statements.Count; i++)
+            {
+                var statement = block.Statements[i];
                 Collect(statement);
+                if (statement is Call { Op: null, StackPointer: { } sp } unbound
+                    && shapes(unbound).Signature is null
+                    && Resolve(sp) is (LocalSpace { Kind: LocalKind.Frame }, var spOff))
+                {
+                    blockUnboundSp = blockUnboundSp is { } prev ? Math.Min(prev, spOff) : spOff;
+                }
+            }
+            if (blockUnboundSp is { } spMin)
+            {
+                foreach (var statement in block.Statements)
+                {
+                    if (statement is Store store
+                        && Resolve(store.Target) is (LocalSpace { Kind: LocalKind.Frame }, var off)
+                        && off >= spMin)
+                    {
+                        unboundStackWrites.Add((off, store.Value.Width / 8));
+                    }
+                }
+            }
+        }
+        if (unboundStackWrites.Count > 0)
+        {
+            foreach (var (off, size) in unboundStackWrites)
+            {
+                if (!frameReads.Any(r => r.Offset < off + size && off < r.Offset + r.Size))
+                    Escape(LocalSpace.Frame, off, "未绑定调用的栈传参");
+            }
+        }
         var cells = new List<Cell>();
         foreach (var group in accesses.GroupBy(a => a.Space))
         {
@@ -231,8 +267,15 @@ internal sealed class MemoryPromotion
                             && other.Offset < effect.Offset + effect.Size && effect.Offset < other.Offset + other.Size))
                             Escape(effect.Space, effect.Offset, "调用的 ref 实参重叠");
                     foreach (var effect in effects)
-                        if (effect.Size > 0) Add(effect.Space, effect.Offset, effect.Size);
+                    {
+                        if (effect.Size > 0)
+                        {
+                            Add(effect.Space, effect.Offset, effect.Size);
+                            if (effect.Space == LocalSpace.Frame && (effect.Access & MemoryAccess.Read) != 0)
+                                frameReads.Add((effect.Offset, effect.Size));
+                        }
                         else Escape(effect.Space, effect.Offset, "调用访问范围未知");
+                    }
                     var covered = effects.Select(e => e.Argument).ToHashSet();
                     // 隐藏 MethodInfo 的寄存器只传方法指针，里面残留的旧值不是实参。
                     if (shape.Signature?.MethodInfo is { } hidden && call.ArgumentIndex(hidden.Register) is >= 0 and var slot) covered.Add(slot);
@@ -256,7 +299,12 @@ internal sealed class MemoryPromotion
     {
         if (expression is Load load)
         {
-            if (Resolve(load.Address) is var (space, offset)) Add(space, offset, load.Width / 8);
+            if (Resolve(load.Address) is var (space, offset))
+            {
+                var size = load.Width / 8;
+                Add(space, offset, size);
+                if (space == LocalSpace.Frame) frameReads.Add((offset, size));
+            }
             else Walk(load.Address, "地址运算");
             return;
         }
