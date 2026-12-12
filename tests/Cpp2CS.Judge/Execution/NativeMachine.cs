@@ -22,7 +22,7 @@ internal sealed class NativeSide(World world, INativeMemory memory) : Side(world
 [ShapeModel("原生执行", Basis = "平台无关核心驱动 Unicorn 执行原机器码；运行时服务按 libil2cpp 行为建模，未建模的调用作为事件如实记录并参与比较")]
 internal sealed partial class NativeMachine : IDisposable
 {
-    private const ulong InstructionLimit = 200_000;
+    internal const ulong InstructionLimit = 200_000;
     private const ulong ReturnBuffer = World.StackBase + 0x10000;
     private static readonly byte[] emptyStack = new byte[World.StackSize];
 

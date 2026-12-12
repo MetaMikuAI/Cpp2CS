@@ -166,8 +166,8 @@ internal sealed class NoReturnExit : Exception
 [ShapeModel("CIL 基本语义", Basis = "ECMA-335 第 III 部分的指令语义，由解释器逐条实现；托管对象、数组与静态字段按 L1 运行时布局放在两侧共用的合成内存里")]
 internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
 {
-    // 高于原生侧的指令数上限：原生能结束的执行，正确的 CIL 也能在这个步数内结束
-    private const int StepLimit = 1_000_000;
+    // K7 第 15 处：CIL 侧步数上限取原生指令数上限的 64 倍；超过仍记 diverge、判 mismatch。
+    private const int StepLimit = (int)(NativeMachine.InstructionLimit * 64);
     private NoReturnOracle? noReturn;
     private ManagedTypes Types => index.Types;
 
