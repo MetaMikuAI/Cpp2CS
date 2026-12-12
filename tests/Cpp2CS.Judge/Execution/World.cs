@@ -18,9 +18,13 @@ internal sealed class WorldIndex
     private readonly Dictionary<MethodRef, ulong> addresses = new();
     private readonly Dictionary<MethodRef, ulong> fake = new();
     private readonly Dictionary<ulong, MethodRef> fakeMethods = new();
+    private const int MaxCorlibCandidates = 12;
     private readonly Dictionary<TypeRef, DefinitionRef[]> concrete = new();
     private readonly Dictionary<TypeRef, DefinitionRef[]> candidates = new();
     private readonly Dictionary<(TypeRef, TypeRef), TypeRef[]> hintCandidates = new();
+    private readonly Dictionary<TypeRef, DefinitionRef[]> covariantElements = new();
+    private readonly Dictionary<DefinitionRef, bool> buildable = new();
+    private readonly Dictionary<DefinitionRef, (int RefFields, int TotalFields, int InstanceSize)> complexity = new();
 
     public WorldIndex(ProgramFacts facts, ManagedTypes types)
     {
@@ -97,13 +101,190 @@ internal sealed class WorldIndex
     public IReadOnlyList<MethodRef> MethodsAt(ulong address) =>
         fakeMethods.TryGetValue(address, out var method) ? [method] : byAddress.TryGetValue(address, out var list) ? list : [];
 
-    /// <summary>作为 type 类型输入对象的候选：Concrete 中去掉字符串与 mscorlib 的类（System.Object 除外）。</summary>
+    /// <summary>
+    /// K7 第 8 处：作为 type 类型输入对象的候选（只增不减，选候选时即排除不可合成的类）：
+    /// - 声明类型为 System.Object 时维持既有规则（排除 string 与 mscorlib 其余类，保留 System.Object 自身）；
+    /// - 声明类型为抽象类、接口或其他类型时不再排除 mscorlib，保留全部可合成的非 mscorlib 候选，
+    ///   并按字段复杂度（引用字段数、总字段数、实例大小、原元数据序）确定性补充至多 MaxCorlibCandidates 个可合成的 mscorlib 候选。
+    /// </summary>
     public DefinitionRef[] Candidates(TypeRef type)
     {
         if (candidates.TryGetValue(type, out var found)) return found;
-        found = Concrete(type).Where(c => !c.Equals(Types.String) && c.Definition.Assembly != "mscorlib.dll" || c.Equals(Types.Object)).ToArray();
+        if (type.Equals(Types.Object))
+        {
+            found = Concrete(type)
+                .Where(c => (!c.Equals(Types.String) && c.Definition.Assembly != "mscorlib.dll" || c.Equals(Types.Object)) && IsBuildable(c))
+                .ToArray();
+        }
+        else
+        {
+            found = SelectCandidates(Concrete(type));
+        }
         candidates.Add(type, found);
         return found;
+    }
+
+    /// <summary>
+    /// 引用数组协变输入的可选真子类元素类型（仅引用类型元素，排除声明元素类型自身及不可合成类型）。
+    /// </summary>
+    public DefinitionRef[] CovariantArrayElements(TypeRef elementType)
+    {
+        if (covariantElements.TryGetValue(elementType, out var found)) return found;
+        if (!ManagedTypes.IsReferenceType(elementType))
+        {
+            covariantElements.Add(elementType, []);
+            return [];
+        }
+        IEnumerable<DefinitionRef> pool = elementType.Equals(Types.Object)
+            ? Candidates(elementType).Prepend(Types.String)
+            : Candidates(elementType);
+        found = pool.Where(c => !c.Equals(elementType) && IsBuildable(c)).Distinct().ToArray();
+        covariantElements.Add(elementType, found);
+        return found;
+    }
+
+    private DefinitionRef[] SelectCandidates(IEnumerable<DefinitionRef> source)
+    {
+        var nonCorlib = new List<DefinitionRef>();
+        var corlib = new List<(DefinitionRef Type, (int RefFields, int TotalFields, int InstanceSize) Cost, int Order)>();
+        var order = 0;
+        foreach (var c in source)
+        {
+            order++;
+            if (!IsBuildable(c)) continue;
+            if (c.Definition.Assembly != "mscorlib.dll") nonCorlib.Add(c);
+            else corlib.Add((c, Complexity(c), order));
+        }
+        if (corlib.Count > MaxCorlibCandidates)
+        {
+            corlib.Sort(static (a, b) =>
+            {
+                var cmp = a.Cost.RefFields.CompareTo(b.Cost.RefFields);
+                if (cmp != 0) return cmp;
+                cmp = a.Cost.TotalFields.CompareTo(b.Cost.TotalFields);
+                if (cmp != 0) return cmp;
+                cmp = a.Cost.InstanceSize.CompareTo(b.Cost.InstanceSize);
+                if (cmp != 0) return cmp;
+                return a.Order.CompareTo(b.Order);
+            });
+            corlib.RemoveRange(MaxCorlibCandidates, corlib.Count - MaxCorlibCandidates);
+        }
+        foreach (var item in corlib) nonCorlib.Add(item.Type);
+        return nonCorlib.ToArray();
+    }
+
+    /// <summary>判断候选类是否具备完整布局与可合成字段，在选候选阶段即剔除不可构造类型。</summary>
+    public bool IsBuildable(DefinitionRef type) => IsBuildable(type, []);
+
+    private bool IsBuildable(DefinitionRef type, HashSet<TypeRef> visiting)
+    {
+        if (buildable.TryGetValue(type, out var cached)) return cached;
+        if (!visiting.Add(type)) return true;
+        var result = CheckBuildable(type, visiting);
+        visiting.Remove(type);
+        if (visiting.Count == 0) buildable[type] = result;
+        return result;
+    }
+
+    private bool CheckBuildable(DefinitionRef type, HashSet<TypeRef> visiting)
+    {
+        if (type.Equals(Types.String)) return true;
+        if (type.Definition.Name == "<Module>") return false;
+        if (!HasKlassLayout(type, visiting)) return false;
+        if (DelegateModel.Invoke(type) is not null) return true;
+        for (TypeRef? current = type; current is DefinitionRef c; current = c.Definition.BaseType?.Substitute(c.Arguments, []))
+        {
+            var layout = Facts.Layouts.Of(c);
+            if (layout is null) return false;
+            foreach (var slot in layout.Fields)
+            {
+                var fieldType = slot.Type.Substitute(c.Arguments, []);
+                if (!IsBuildableField(fieldType, visiting)) return false;
+            }
+        }
+        return true;
+    }
+
+    private bool HasKlassLayout(DefinitionRef type, HashSet<TypeRef> visiting)
+    {
+        if (Facts.Layouts.Of(type) is null) return false;
+        var underlying = ManagedTypes.Underlying(type);
+        if (!underlying.Equals(type) && (underlying is not DefinitionRef ud || Facts.Layouts.Of(ud) is null))
+            return false;
+        if (type.Definition.DeclaringType is { } outer)
+        {
+            var outerRef = new DefinitionRef(outer, type.Arguments.Take(outer.GenericParameters.Count).ToArray());
+            if (!HasKlassLayout(outerRef, visiting)) return false;
+        }
+        if (type.Definition.BaseType?.Substitute(type.Arguments, []) is DefinitionRef baseType && !HasKlassLayout(baseType, visiting))
+            return false;
+        foreach (var pair in type.Definition.InterfaceOffsets)
+        {
+            if (pair.Interface.Substitute(type.Arguments, []) is not DefinitionRef iface || Facts.Layouts.Of(iface) is null)
+                return false;
+            if (iface.Definition.DeclaringType is { } io)
+            {
+                var ioRef = new DefinitionRef(io, iface.Arguments.Take(io.GenericParameters.Count).ToArray());
+                if (!HasKlassLayout(ioRef, visiting)) return false;
+            }
+        }
+        return true;
+    }
+
+    private bool IsBuildableField(TypeRef fieldType, HashSet<TypeRef> visiting)
+    {
+        switch (Types.Kind(fieldType))
+        {
+            case TypeKind.Bool or TypeKind.Int or TypeKind.Float or TypeKind.Double:
+                return Types.Size(fieldType) > 0;
+            case TypeKind.Pointer:
+                if (fieldType is ByRefRef b) return IsBuildableField(b.Element, visiting);
+                return fieldType is PointerRef || Types.Size(fieldType) > 0;
+            case TypeKind.Struct:
+                if (fieldType is not DefinitionRef sd || Types.Size(sd) <= 0 || Facts.Layouts.Of(sd) is not { } sl)
+                    return false;
+                if (!visiting.Add(sd)) return true;
+                var ok = HasKlassLayout(sd, visiting) && sl.Fields.All(f => IsBuildableField(f.Type.Substitute(sd.Arguments, []), visiting));
+                visiting.Remove(sd);
+                return ok;
+            case TypeKind.Reference:
+                if (fieldType is ArrayRef arr)
+                {
+                    if (!arr.IsVector) return false;
+                    if (arr.Element is DefinitionRef ed && !HasKlassLayout(ed, visiting)) return false;
+                    return IsBuildableField(arr.Element, visiting);
+                }
+                if (fieldType is DefinitionRef fd
+                    && !fd.Definition.IsInterface
+                    && (fd.Definition.Attributes & TypeAttributes.Abstract) == 0
+                    && !fd.Equals(Types.Object))
+                    return IsBuildable(fd, visiting);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private (int RefFields, int TotalFields, int InstanceSize) Complexity(DefinitionRef type)
+    {
+        if (complexity.TryGetValue(type, out var cached)) return cached;
+        if (type.Equals(Types.String)) return complexity[type] = (0, 0, 0);
+        var ownLayout = Facts.Layouts.Of(type);
+        var instanceSize = ownLayout?.InstanceSize ?? int.MaxValue;
+        if (DelegateModel.Invoke(type) is not null) return complexity[type] = (0, 1, instanceSize);
+        var refs = 0;
+        var total = 0;
+        for (TypeRef? current = type; current is DefinitionRef c; current = c.Definition.BaseType?.Substitute(c.Arguments, []))
+        {
+            if (Facts.Layouts.Of(c) is not { } layout) break;
+            foreach (var slot in layout.Fields)
+            {
+                total++;
+                var ft = slot.Type.Substitute(c.Arguments, []);
+                if (ManagedTypes.IsReferenceType(ft)) refs++;
+            }
+        }
+        return complexity[type] = (refs, total, instanceSize);
     }
 
     /// <summary>
@@ -113,9 +294,20 @@ internal sealed class WorldIndex
     public TypeRef[] HintCandidates(TypeRef declared, TypeRef hint)
     {
         if (hintCandidates.TryGetValue((declared, hint), out var found)) return found;
-        found = hint is DefinitionRef { Definition: var h } && (h.IsInterface || (h.Attributes & TypeAttributes.Abstract) != 0)
-            ? Candidates(declared).Where(c => Types.IsAssignable(c, hint)).ToArray<TypeRef>()
-            : hint is DefinitionRef && Types.IsAssignable(hint, declared) ? [hint] : [];
+        if (hint is DefinitionRef { Definition: var h } && (h.IsInterface || (h.Attributes & TypeAttributes.Abstract) != 0))
+        {
+            found = declared.Equals(Types.Object)
+                ? Candidates(declared).Where(c => Types.IsAssignable(c, hint)).ToArray<TypeRef>()
+                : SelectCandidates(Concrete(declared).Where(c => Types.IsAssignable(c, hint))).ToArray<TypeRef>();
+        }
+        else if (hint is DefinitionRef hd && Types.IsAssignable(hd, declared) && IsBuildable(hd))
+        {
+            found = [hd];
+        }
+        else
+        {
+            found = [];
+        }
         hintCandidates.Add((declared, hint), found);
         return found;
     }
@@ -629,7 +821,12 @@ internal sealed partial class World
     {
         var rng = Rng(key + "#type");
         if (declared.Equals(Types.String)) return String(RandomText(rng));
-        if (declared is ArrayRef { IsVector: true } array) return Array(array, key, depth, rng.Next(4));
+        if (declared is ArrayRef { IsVector: true } array)
+        {
+            var length = rng.Next(4);
+            var actual = PickArrayType(array, rng);
+            return Array(actual, key, depth, length);
+        }
         var type = declared;
         // 提示类型可作为 declared 的值时直接取用；是接口或抽象类时，取 declared 的具体子类中同时满足它的
         var hinted = Hints.Types.Select(t => Index.HintCandidates(declared, t)).Where(c => c.Length > 0).ToArray();
@@ -644,7 +841,16 @@ internal sealed partial class World
             if (candidates.Length == 0) return 0;
             type = candidates[rng.Next(candidates.Length)];
         }
+        if (type.Equals(Types.String)) return String(RandomText(rng));
         return type is DefinitionRef concrete ? Instance(concrete, key, depth) : throw new Unsupported($"对象 {type} 的布局");
+    }
+
+    private ArrayRef PickArrayType(ArrayRef declared, SplitMix rng)
+    {
+        var subtypes = Index.CovariantArrayElements(declared.Element);
+        if (subtypes.Length > 0 && rng.Next(3) == 0)
+            return new ArrayRef(subtypes[rng.Next(subtypes.Length)], 1);
+        return declared;
     }
 
     /// <summary>恰为 type 类型的输入对象（字段按键取值）。</summary>
