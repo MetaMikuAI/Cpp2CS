@@ -315,8 +315,6 @@ public sealed class MethodDef
     public bool IsVirtual => (Attributes & MethodAttributes.Virtual) != 0;
     /// <summary>是否为引用类型实例构造函数。</summary>
     public bool IsReferenceConstructor => Name == ".ctor" && !IsStatic && !Owner.IsValueType;
-    public bool TriggersTypeInitialization => IsStatic || Name == ".ctor" || Owner.IsValueType;
-    public bool TriggersPreciseInitializer => TriggersTypeInitialization && Owner.HasPreciseInitializer;
     public bool IsAbstract => (Attributes & MethodAttributes.Abstract) != 0;
     private bool HasManagedEntry => !IsAbstract && (Attributes & MethodAttributes.PinvokeImpl) == 0;
     /// <summary>原程序集具备托管 IL 正文；同步方法也有正文。</summary>
