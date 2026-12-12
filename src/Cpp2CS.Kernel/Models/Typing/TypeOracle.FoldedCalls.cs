@@ -769,60 +769,201 @@ public sealed partial class TypeOracle
     private bool HasClassInitEvidence(Call call, MethodRef candidate, MachineSignature candSig, IReadOnlyList<Sym> inputs)
     {
         var owner = candidate.DeclaringType;
-        // 1. 同类静态/构造/精确初始化方法在入口处已保证声明类型完成初始化
+        // 1. 入口保证（K5）：仅依据 OwnerInitializedOnEntry（本类 .cctor 或非 beforefieldinit 精确初始化）；
+        // 同类静态方法间的调用按 K5 仍触发类初始化，不能以 method.Method.IsStatic 豁免。
         if (TypeRefs.SameInstantiation(owner, method.DeclaringType)
-            && (ClassInitialization.OwnerInitializedOnEntry(method.Method) || method.Method.IsStatic))
+            && ClassInitialization.OwnerInitializedOnEntry(method.Method))
             return true;
 
-        // 2. 引用类型 newobj 由前置 NewObject 分配点触发 Runtime::ClassInit
+        // 2. 引用类型 newobj 由支配当前调用的前置 NewObject 分配点触发 Runtime::ClassInit
         if (candidate.Method.IsReferenceConstructor && candSig.This is { Transfer: Transfer.Value } selfVal
             && TryReadValueArg(call, selfVal, inputs, out var selfSym)
-            && SymTable.Resolve(selfSym) is ResultSym { IsAllocatedObject: true })
+            && SymTable.Resolve(selfSym) is ResultSym { IsAllocatedObject: true } alloc
+            && ClassOperand(alloc.Site) is { } allocType
+            && TypeRefs.SameInstantiation(allocType, owner)
+            && ClassInitialization.TriggersOnNewObject(allocType))
             return true;
 
-        // 3. 方法内存在对 owner 的显式初始化、类元数据引用、静态字段访问或已绑定触发调用
-        foreach (var block in values.Function.Blocks)
+        // 3. 沿支配树检查所有严格支配当前调用的语句与 F2 守卫合流块，只认两类依据：
+        //    (a) 支配这次调用的显式初始化检查（RunClassConstructor、InitClass、直接 ClassInit helper 或未折叠 F2 检查区域）；
+        //    (b) 支配这次调用、按 ClassInitialization 规则会触发 owner 初始化的语句（静态字段读写、会触发的已绑定调用、newobj、box）。
+        //    单纯引用该类的元数据（Class 指针、typeof 等）不算依据。
+        var callBlock = values.BlockOf(call);
+        if (callBlock is null) return false;
+        var callIndex = callBlock.Statements.IndexOf(call);
+        if (callIndex < 0) return false;
+
+        viewDominators ??= Dominators.Compute(values.Function);
+        var blocks = values.Function.Blocks;
+        for (var current = callBlock; ;)
         {
-            foreach (var stmt in block.Statements)
+            var limit = ReferenceEquals(current, callBlock) ? callIndex : current.Statements.Count;
+            for (var i = limit - 1; i >= 0; i--)
             {
-                if (stmt is Call other && !ReferenceEquals(other, call))
-                {
-                    if (other.Op is { Kind: OpKind.RunClassConstructor or OpKind.InitClass or OpKind.NewObject or OpKind.Box }
-                        && ClassOperand(other) is { } opType
-                        && TypeRefs.SameInstantiation(opType, owner))
-                        return true;
-                    if (other.Resolved is { } resolved && ClassInitialization.TriggersOnCall(resolved, method)
-                        && TypeRefs.SameInstantiation(resolved.DeclaringType, owner))
-                        return true;
-                }
-                foreach (var op in values.Operands(stmt))
-                {
-                    if (ReferencesClassMetadata(op, owner))
-                        return true;
-                }
+                if (StatementInitializesClass(current.Statements[i], owner))
+                    return true;
             }
+            if (IsDominatingClassInitGuardMerge(current, owner))
+                return true;
+            var parent = viewDominators.Idom[current.Index];
+            if (parent < 0 || parent == current.Index) break;
+            current = blocks[parent];
         }
 
         return false;
     }
 
-    private static bool ReferencesClassMetadata(Sym sym, TypeRef owner, int depth = 0)
+    private bool StatementInitializesClass(Stmt stmt, TypeRef owner)
+    {
+        if (stmt is Call other)
+        {
+            if (other.Op is { Kind: OpKind.RunClassConstructor or OpKind.InitClass }
+                && ClassOperand(other) is { } initType
+                && TypeRefs.SameInstantiation(initType, owner))
+                return true;
+            if (other.Op is { Kind: OpKind.NewObject }
+                && ClassOperand(other) is { } newType
+                && TypeRefs.SameInstantiation(newType, owner)
+                && ClassInitialization.TriggersOnNewObject(newType))
+                return true;
+            if (other.Op is { Kind: OpKind.Box }
+                && ClassOperand(other) is { } boxType
+                && TypeRefs.SameInstantiation(boxType, owner)
+                && ClassInitialization.TriggersOnBox(boxType))
+                return true;
+            if (other.Op is null && other.Target is Const target
+                && facts.Helpers.At(target.Value)?.Kind == HelperKind.ClassInit
+                && values.Operands(other) is [_, var clsArg, ..]
+                && MetadataOperand(clsArg) is { Kind: SymbolKind.Class, Value: TypeRef rawType }
+                && TypeRefs.SameInstantiation(rawType, owner))
+                return true;
+            if (other.Resolved is { } resolved
+                && ClassInitialization.TriggersOnCall(resolved, method)
+                && TypeRefs.SameInstantiation(resolved.DeclaringType, owner))
+                return true;
+        }
+
+        if (!ClassInitialization.TriggersOnStaticField(owner))
+            return false;
+
+        if (stmt.MemoryWrite is { Width: var writeWidth } && values.Operands(stmt) is [var writeAddr, ..])
+        {
+            if (IsStaticFieldOf(writeAddr, writeWidth, owner))
+                return true;
+        }
+
+        if (stmt is OrderedAccess { Stored: null, Width: var readWidth } && values.Operands(stmt) is [var readAddr, ..])
+        {
+            if (IsStaticFieldOf(readAddr, readWidth, owner))
+                return true;
+        }
+
+        foreach (var op in values.Operands(stmt))
+        {
+            if (ContainsDominatingStaticRead(op, stmt, owner))
+                return true;
+        }
+
+        return false;
+    }
+
+    private bool IsStaticFieldOf(Sym address, int width, TypeRef owner) =>
+        Locate(address, width) is { Kind: LocationKind.Static or LocationKind.ThreadStatic, Owner: { } fieldOwner }
+        && TypeRefs.SameInstantiation(fieldOwner, owner);
+
+    private bool ContainsDominatingStaticRead(Sym sym, Stmt site, TypeRef owner, int depth = 0)
     {
         if (depth > 4) return false;
         sym = SymTable.Resolve(sym);
         switch (sym)
         {
-            case EntitySym { Symbol: { Kind: SymbolKind.Class or SymbolKind.StaticFields or SymbolKind.ThreadStaticFields, Value: TypeRef t } }:
-                return TypeRefs.SameInstantiation(t, owner);
             case ReadSym read:
-                return ReferencesClassMetadata(read.Address, owner, depth + 1);
+                return ReferenceEquals(read.Site, site) && IsStaticFieldOf(read.Address, read.Width, owner);
+            case SliceSym slice:
+                return ContainsDominatingStaticRead(slice.Base, site, owner, depth + 1);
+            case ConcatSym concat:
+                foreach (var part in concat.Parts)
+                    if (ContainsDominatingStaticRead(part, site, owner, depth + 1)) return true;
+                return false;
             case OpSym op:
-                foreach (var a in op.Args)
-                    if (ReferencesClassMetadata(a, owner, depth + 1)) return true;
+                foreach (var arg in op.Args)
+                    if (ContainsDominatingStaticRead(arg, site, owner, depth + 1)) return true;
                 return false;
             default:
                 return false;
         }
+    }
+
+    /// <summary>识别尚未被 F2 折叠的经典类初始化守卫菱形合流块：快路径检测 cctor_finished!=0，慢路径调 ClassInit(owner) 后汇合。</summary>
+    private bool IsDominatingClassInitGuardMerge(Block merge, TypeRef owner)
+    {
+        if (merge.Predecessors.Count != 2) return false;
+        var p0 = merge.Predecessors[0];
+        var p1 = merge.Predecessors[1];
+        return MatchesGuardDiamond(p0, p1, merge, owner) || MatchesGuardDiamond(p1, p0, merge, owner);
+    }
+
+    private bool MatchesGuardDiamond(Block guard, Block slow, Block merge, TypeRef owner)
+    {
+        if (slow.Predecessors.Count != 1 || !ReferenceEquals(slow.Predecessors[0], guard)) return false;
+        if (slow.NormalSuccessorCount != 1 || !ReferenceEquals(slow.Successors[0], merge)) return false;
+        if (guard.NormalSuccessorCount != 2) return false;
+        if (guard.Statements.LastOrDefault() is not Branch branch) return false;
+
+        // 快路径须由 guard 直接跳到 merge，且条件判定 owner->cctor_finished_or_no_cctor != 0
+        var takenBlock = guard.Successors[0];
+        var fallBlock = guard.Successors[1];
+        bool skipWhenTrue;
+        if (ReferenceEquals(takenBlock, merge) && ReferenceEquals(fallBlock, slow)) skipWhenTrue = true;
+        else if (ReferenceEquals(fallBlock, merge) && ReferenceEquals(takenBlock, slow)) skipWhenTrue = false;
+        else return false;
+
+        if (values.Operands(branch) is not [var cond]) return false;
+        if (!ChecksCctorFinished(cond, skipWhenTrue, owner)) return false;
+
+        // 慢路径须调用 ClassInit(owner)（含已被 f2.class-init-call 改写为 RunClassConstructor/InitClass 的情形）
+        foreach (var s in slow.Statements)
+        {
+            if (s is Call c)
+            {
+                if (c.Op is { Kind: OpKind.RunClassConstructor or OpKind.InitClass }
+                    && ClassOperand(c) is { } initType
+                    && TypeRefs.SameInstantiation(initType, owner))
+                    return true;
+                if (c.Op is null && c.Target is Const target
+                    && facts.Helpers.At(target.Value)?.Kind == HelperKind.ClassInit
+                    && values.Operands(c) is [_, var clsArg, ..]
+                    && MetadataOperand(clsArg) is { Kind: SymbolKind.Class, Value: TypeRef rawType }
+                    && TypeRefs.SameInstantiation(rawType, owner))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private bool ChecksCctorFinished(Sym condition, bool skipWhenTrue, TypeRef owner)
+    {
+        condition = SymTable.Resolve(condition);
+        if (condition is not OpSym { Op.Kind: OperatorKind.Compare, Args: [var left, var right] } cmp)
+            return false;
+        Sym? tested = null;
+        if (SymTable.Resolve(right) is ConstSym { Value: 0 }) tested = left;
+        else if (SymTable.Resolve(left) is ConstSym { Value: 0 }) tested = right;
+        if (tested is null) return false;
+
+        var wantedCond = skipWhenTrue ? Cond.Ne : Cond.Eq;
+        if (cmp.Op.Cond != wantedCond) return false;
+
+        tested = SymTable.Resolve(tested);
+        if (tested is SliceSym slice) tested = SymTable.Resolve(slice.Base);
+        if (tested is not ReadSym read) return false;
+        var addr = SymTable.Resolve(read.Address);
+        if (addr is not OpSym { Op: { Kind: OperatorKind.Binary, Binary: BinOp.Add }, Args: [var cls, var off] })
+            return false;
+        if (SymTable.Resolve(off) is not ConstSym offset || offset.Value != (ulong)RuntimeLayout.ClassCctorFinishedOrNoCctor)
+            return false;
+        return MetadataOperand(cls) is { Kind: SymbolKind.Class, Value: TypeRef clsType }
+            && TypeRefs.SameInstantiation(clsType, owner);
     }
 
     private bool IsValueArgCompatible(Sym valSym, TypeRef expected, bool isReceiver, bool isDelegateMethodParam)
