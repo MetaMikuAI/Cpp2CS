@@ -135,12 +135,21 @@ internal sealed partial class BodyBuilder
         {
             FieldValue { Pending: not null } f => MissingFieldStorage(f.Field, storage.Type, address, f.Receiver),
             StaticFieldValue { Pending: not null } f => MissingFieldStorage(f.Field, storage.Type, address),
+            // 不带 readonly. 前缀的 ldelema / 多维数组 Address 在运行时要求数组的精确元素类型一致（ECMA-335 III.4.9）；
+            // 原生指针运算没有这一检查，仅当元素类型无法被协变数组替代（值类型或非接口的 sealed 类）时才安全。
+            ArrayElementValue { Type: var elem } when MayHaveCovariantArray(elem) =>
+                Hole(address, $"数组元素取址 {elem} 缺少精确元素类型证明", elem, RecoveryCategories.UncheckedAccess),
+            MultiArrayElementValue { Type: var elem } when MayHaveCovariantArray(elem) =>
+                Hole(address, $"多维数组元素取址 {elem} 缺少精确元素类型证明", elem, RecoveryCategories.UncheckedAccess),
             HoleValue hole => hole,
             _ => null,
         };
         if (missing is not null) return missing with { Type = new ByRefRef(storage.Type), Width = types.Layouts.DataLayout.PointerBits };
         return storage is IndirectValue indirect ? indirect.Address : new AddressValue(storage);
     }
+
+    private static bool MayHaveCovariantArray(TypeRef elementType) => elementType is not DefinitionRef { Definition: var def }
+        || (!def.IsValueType && (def.IsInterface || (def.Attributes & System.Reflection.TypeAttributes.Sealed) == 0));
 
     /// <summary>
     /// 位置的托管值。内嵌字段的读写从存储地址到达叶子，按值访问存储本身时才取出整个值。
