@@ -12,6 +12,7 @@ public interface IInstructionLifter
     IExceptionContract Exceptions { get; }
     IJumpTableContract JumpTables { get; }
     IStackGuardContract StackGuard { get; }
+    IPlatformImports PlatformImports { get; }
 
     /// <summary>提升 address 处的一条指令并返回其字节长度；不可读时返回 0。不认识的指令写出 Opaque。</summary>
     int Lift(ulong address, List<Stmt> output);

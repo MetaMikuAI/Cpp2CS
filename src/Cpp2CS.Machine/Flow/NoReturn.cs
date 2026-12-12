@@ -16,35 +16,23 @@ public sealed class NoReturnOracle
     private const int MaxDepth = 64;
     private readonly Func<ulong, CodeFunction?> rangeAt;
     private readonly Func<ulong, List<Stmt>, int> lift;
+    private readonly Func<string, bool> isNoReturnImport;
     private readonly int instructionLimit;
     private readonly Dictionary<ulong, bool> known = new();
     private readonly List<ulong> stack = [];
     /// <summary>本轮递归中被假设为“会返回”的最浅栈位置；比它深的帧得出的“会返回”不能缓存。</summary>
     private int assumedAt = int.MaxValue;
 
-    public NoReturnOracle(IInstructionLifter machine, IFunctionDirectory functions) : this(functions.At, machine.Lift, int.MaxValue) { }
+    public NoReturnOracle(IInstructionLifter machine, IFunctionDirectory functions)
+        : this(functions.At, machine.Lift, machine.PlatformImports.IsNoReturnImport, int.MaxValue) { }
 
-    internal NoReturnOracle(Func<ulong, CodeFunction?> rangeAt, Func<ulong, List<Stmt>, int> lift, int instructionLimit)
+    internal NoReturnOracle(Func<ulong, CodeFunction?> rangeAt, Func<ulong, List<Stmt>, int> lift,
+        Func<string, bool> isNoReturnImport, int instructionLimit)
     {
         this.rangeAt = rangeAt;
         this.lift = lift;
+        this.isNoReturnImport = isNoReturnImport;
         this.instructionLimit = instructionLimit;
-    }
-
-    private static readonly HashSet<string> NoReturnImports =
-    [
-        "__cxa_throw", "__cxa_rethrow", "_Unwind_Resume", "__cxa_bad_cast", "__cxa_bad_typeid", "__cxa_throw_bad_array_new_length",
-        "__cxa_call_unexpected", "__cxa_pure_virtual", "__cxa_deleted_virtual", "abort", "exit", "_exit", "_Exit", "quick_exit",
-        "__stack_chk_fail", "__assert2", "__assert_fail", "__fortify_fail", "pthread_exit", "longjmp", "siglongjmp", "_longjmp",
-        "_ZSt9terminatev", "__std_terminate", "_CxxThrowException", "ExitProcess", "_invalid_parameter_noinfo_noreturn",
-        "__report_gsfailure", "terminate", "_ZNSt6__ndk122__libcpp_verbose_abortEPKcz",
-    ];
-
-    public static bool IsNoReturnName(string name)
-    {
-        var at = name.IndexOf('@');
-        if (at > 0) name = name[..at];
-        return NoReturnImports.Contains(name) || name.StartsWith("_ZSt") && name.Contains("__throw_") || name.StartsWith("_ZNSt6__ndk120__throw_");
     }
 
     public IReadOnlyDictionary<ulong, bool> Known => known;
@@ -60,7 +48,7 @@ public sealed class NoReturnOracle
     public bool IsNoReturn(ulong target)
     {
         if (known.TryGetValue(target, out var cached)) return cached;
-        if (ImportName(target) is { } import) return known[target] = IsNoReturnName(import);
+        if (ImportName(target) is { } import) return known[target] = isNoReturnImport(import);
         if (rangeAt(target) is not { } range || range.Start != target) return known[target] = false;
         var position = stack.IndexOf(target);
         if (position >= 0)

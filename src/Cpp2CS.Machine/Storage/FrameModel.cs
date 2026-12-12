@@ -125,9 +125,12 @@ public sealed class FrameModel
         if (held.Count > 0) SolveEscapes();
     }
 
-    /// <summary>整个半开区间由入口序言对 SP 的固定下调实际分配。正偏移及未经证明的扩展一律不在内。</summary>
+    /// <summary>整个半开区间由入口序言对 SP 的固定下调实际分配，或落在调用方预留的本函数私有影子/归位空间内。</summary>
     public bool ContainsAllocatedLocal(long offset, int bytes) =>
-        bytes > 0 && offset >= entryFrameBottom && offset <= -(long)bytes;
+        bytes > 0 && (offset >= entryFrameBottom && offset <= -(long)bytes
+            || function.HomeSpaceSize > 0
+                && offset >= function.HomeSpaceStart
+                && offset <= (long)function.HomeSpaceStart + function.HomeSpaceSize - bytes);
 
     /// <summary>
     /// 只把入口块序言（首个调用/分支/控制转移/动态 SP 改写/SP 上调之前）实际从 SP 划出的固定范围当成本次调用的帧，
@@ -420,6 +423,10 @@ public sealed class FrameModel
         {
             case Call call:
                 if (MayUseStackArgument(call, offset, bytes)) return true;
+                if (function.CallShadowSpaceSize > 0
+                    && (call.Op is null || call.Op.Kind is OpKind.Import or OpKind.Export)
+                    && call.StackPointer is { } shadowSp && Slot(shadowSp) is { } callSp
+                    && FrameOffsets.Overlaps(callSp, function.CallShadowSpaceSize, offset, bytes)) return true;
                 if (ranges.TryGetValue(call.Site, out var used)
                     && used.Any(r => (r.Access & MemoryAccess.Write) != 0 && r.Touches(offset, bytes))) return true;
                 return calls.WritesEscaped(call) && !IsPrivate();
@@ -711,7 +718,7 @@ public static class FrameForwarding
                 }
             foreach (var block in function.Blocks)
                 changed |= block.Statements.RemoveAll(s => s is Store { Value.Width: > 0 } store && store.Value.Width % 8 == 0 && model.Slot(store.Target) is { } slot
-                    && slot < 0 && IncomingValues.Pure(store.Value) && model.Unobserved(slot, store.Value.Width / 8)) > 0;
+                    && model.ContainsAllocatedLocal(slot, store.Value.Width / 8) && IncomingValues.Pure(store.Value) && model.Unobserved(slot, store.Value.Width / 8)) > 0;
             if (!changed) break;
             any = true;
         }

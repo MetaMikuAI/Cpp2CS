@@ -9,6 +9,7 @@ public sealed record BaseFacts
     public Registrations Registrations { get; init; } = null!;
     public UsageSlots Usages { get; init; } = null!;
     public IHelperDirectory Helpers { get; init; } = HelperDirectory.Empty;
+    public IPlatformImports PlatformImports { get; init; } = NullPlatformImports.Instance;
     public FieldLayouts Layouts { get; init; } = null!;
     public IManagedAbi Abi { get; init; } = null!;
     public FactChecks Checks { get; init; } = null!;

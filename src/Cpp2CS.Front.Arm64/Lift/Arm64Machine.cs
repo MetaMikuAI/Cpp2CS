@@ -21,6 +21,39 @@ public sealed class Arm64StackGuard : IStackGuardContract
     public bool IsFailureImport(string importSymbol) => importSymbol == "__stack_chk_fail";
 }
 
+/// <summary>Android/Linux ARM64（Itanium + bionic/glibc）平台导入契约（W6）。</summary>
+public sealed class Arm64ElfPlatformImports : IPlatformImports
+{
+    public static readonly Arm64ElfPlatformImports Instance = new();
+
+    private static readonly HashSet<string> NoReturnImports =
+    [
+        "__cxa_throw", "__cxa_rethrow", "_Unwind_Resume", "__cxa_bad_cast", "__cxa_bad_typeid", "__cxa_throw_bad_array_new_length",
+        "__cxa_call_unexpected", "__cxa_pure_virtual", "__cxa_deleted_virtual", "abort", "exit", "_exit", "_Exit", "quick_exit",
+        "__stack_chk_fail", "__assert2", "__assert_fail", "__fortify_fail", "pthread_exit", "longjmp", "siglongjmp", "_longjmp",
+        "_ZSt9terminatev", "terminate", "_ZNSt6__ndk122__libcpp_verbose_abortEPKcz",
+    ];
+
+    public bool IsNoReturnImport(string importName)
+    {
+        var at = importName.IndexOf('@');
+        if (at > 0) importName = importName[..at];
+        return NoReturnImports.Contains(importName)
+            || importName.StartsWith("_ZSt", StringComparison.Ordinal) && importName.Contains("__throw_", StringComparison.Ordinal)
+            || importName.StartsWith("_ZNSt6__ndk120__throw_", StringComparison.Ordinal);
+    }
+
+    public CallSignature? ImportSignature(string importName, CallingConvention convention) => importName switch
+    {
+        "memcpy" or "memmove" or "memset" => convention.CCallSignature([CArgKind.Integer, CArgKind.Integer, CArgKind.Integer], CArgKind.Integer, "libc"),
+        "__stack_chk_fail" => new([], [], "libc"),
+        "modf" => convention.CCallSignature([CArgKind.Float, CArgKind.Integer], CArgKind.Float, "libm"),
+        "sincosf" => convention.CCallSignature([CArgKind.Float, CArgKind.Integer, CArgKind.Integer], CArgKind.Void, "libm"),
+        var symbol when MathImportSignature.Find(symbol) is { } signature => convention.MathCallSignature(signature),
+        _ => null,
+    };
+}
+
 /// <summary>ARM64 机器前端（W3/W4/W7/W8/W9）：指令字经 <see cref="CodeMap.Word"/> 读取，勘误 843419 补丁位置返回原指令。</summary>
 public sealed class Arm64Machine : IInstructionLifter
 {
@@ -35,6 +68,7 @@ public sealed class Arm64Machine : IInstructionLifter
             JumpTableEntryEncoding.RelativeToTable,
             JumpTableEntryEncoding.DirectAddress);
         StackGuard = Arm64StackGuard.Instance;
+        PlatformImports = Arm64ElfPlatformImports.Instance;
     }
 
     /// <summary>Itanium C++ / Clang ELF ABI 专有的异常展开与终止符号映射，注入给符号 helper 提供者。</summary>
@@ -52,6 +86,7 @@ public sealed class Arm64Machine : IInstructionLifter
     public IExceptionContract Exceptions { get; }
     public IJumpTableContract JumpTables { get; }
     public IStackGuardContract StackGuard { get; }
+    public IPlatformImports PlatformImports { get; }
 
     public static CallingConvention CreateConvention() => new()
     {

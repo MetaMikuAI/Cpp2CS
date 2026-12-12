@@ -39,6 +39,11 @@ public sealed partial class MachineFunction
     public required ulong Entry { get; init; }
     public AbiPiece? UnboundReceiver { get; init; }
     internal Ir.Storage? StackPointer { get; init; }
+    /// <summary>调用方在入口 SP 上方为本函数预留的私有归位/影子空间起点与长度（无影子空间时为 0）。</summary>
+    internal int HomeSpaceStart { get; init; }
+    internal int HomeSpaceSize { get; init; }
+    /// <summary>本函数发起对外调用时，在调用点 SP 上方为被调方预留的影子空间长度（被调方可改写）。</summary>
+    internal int CallShadowSpaceSize { get; init; }
     public required CodeFunction Range { get; init; }
     public required List<Block> Blocks { get; set; }
     public List<string> Problems { get; } = [];
@@ -75,7 +80,9 @@ public sealed partial class MachineFunction
             copy.Predecessors.AddRange(block.Predecessors.Select(b => blocks[b]));
             copy.Handler = block.Handler is { } handler ? blocks[handler] : null;
         }
-        var result = new MachineFunction { Entry = Entry, Range = Range, StackPointer = StackPointer, UnboundReceiver = UnboundReceiver, Blocks = Blocks.Select(b => blocks[b]).ToList(),
+        var result = new MachineFunction { Entry = Entry, Range = Range, StackPointer = StackPointer, UnboundReceiver = UnboundReceiver,
+            HomeSpaceStart = HomeSpaceStart, HomeSpaceSize = HomeSpaceSize, CallShadowSpaceSize = CallShadowSpaceSize,
+            Blocks = Blocks.Select(b => blocks[b]).ToList(),
             JumpTables = JumpTables, UnresolvedIndirectJumps = UnresolvedIndirectJumps, HasStackGuard = HasStackGuard };
         result.Dead.AddRange(Dead.Select(d => (blocks[d.Block], d.Define)));
         result.Problems.AddRange(Problems);
@@ -550,7 +557,11 @@ public sealed class CfgBuilder
                 ordered.Insert(0, start);
             }
             var function = new MachineFunction { Entry = entry, Range = range, StackPointer = machine.Convention.StackPointer,
-                UnboundReceiver = machine.Convention.UnboundReceiver, Blocks = ordered };
+                UnboundReceiver = machine.Convention.UnboundReceiver,
+                HomeSpaceStart = machine.Convention.HomeSpaceStart(machine.ImageContract.DataLayout),
+                HomeSpaceSize = machine.Convention.ShadowSpaceSize,
+                CallShadowSpaceSize = machine.Convention.ShadowSpaceSize,
+                Blocks = ordered };
             function.Problems.AddRange(problems);
             function.UnresolvedIndirectJumps = unresolved;
             function.JumpTables = tables.Count;

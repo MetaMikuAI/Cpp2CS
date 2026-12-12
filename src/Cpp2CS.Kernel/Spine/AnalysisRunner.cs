@@ -151,7 +151,7 @@ internal static class AnalysisRunner
                 {
                     result[(gb, si)] = cell;
                 }
-                else if (slot is < 0 && frameG.Unobserved(slot.Value, size))
+                else if (slot is not null && frameG.ContainsAllocatedLocal(slot.Value, size) && frameG.Unobserved(slot.Value, size))
                 {
                     result[(gb, si)] = null;
                 }

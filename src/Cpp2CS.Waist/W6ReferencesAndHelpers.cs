@@ -96,6 +96,24 @@ public interface IHelperDirectory
     RuntimeHelper? At(ulong address);
 }
 
+/// <summary>W6 平台导入契约：由平台前端声明本平台的不返回导入函数名与运行时/C 库导入签名，避免腰以上出现特定 ABI 或 libc 符号名。</summary>
+public interface IPlatformImports
+{
+    /// <summary>导入符号名是否表示已知不返回的外部函数。</summary>
+    bool IsNoReturnImport(string importName);
+
+    /// <summary>按导入符号名与调用约定换算寄存器签名；未知导入返回 null。</summary>
+    CallSignature? ImportSignature(string importName, CallingConvention convention);
+}
+
+/// <summary>空的平台导入实现（不声明任何平台专有符号）。</summary>
+public sealed class NullPlatformImports : IPlatformImports
+{
+    public static readonly NullPlatformImports Instance = new();
+    public bool IsNoReturnImport(string importName) => false;
+    public CallSignature? ImportSignature(string importName, CallingConvention convention) => null;
+}
+
 /// <summary>一个调用目标读取与写出的寄存器，以及依据。</summary>
 public sealed record CallSignature(Storage[] Reads, Storage[] Results, string Source)
 {

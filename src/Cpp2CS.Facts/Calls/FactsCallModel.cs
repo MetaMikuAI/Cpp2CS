@@ -36,25 +36,9 @@ public sealed class FactsCallModel : ICallModel
         HelperKind.InterfaceLookup => InterfaceLookupOperands.Signature(convention),
         HelperKind.ConstrainedCall => convention.CCallSignature(
             [CArgKind.Integer, CArgKind.Integer, CArgKind.Integer, CArgKind.Integer, CArgKind.Integer, CArgKind.Integer], CArgKind.Void, "constrained-call"),
-        HelperKind.Import => helper.Detail switch
-        {
-            "memcpy" or "memmove" or "memset" => convention.CCallSignature([CArgKind.Integer, CArgKind.Integer, CArgKind.Integer], CArgKind.Integer, "libc"),
-            "__stack_chk_fail" => new([], [], "libc"),
-            "modf" => convention.CCallSignature([CArgKind.Float, CArgKind.Integer], CArgKind.Float, "libm"),
-            "sincosf" => convention.CCallSignature([CArgKind.Float, CArgKind.Integer, CArgKind.Integer], CArgKind.Void, "libm"),
-            var symbol when MathImportSignature.Find(symbol) is { } signature => MathSignature(signature),
-            _ => null,
-        },
+        HelperKind.Import when helper.Detail is { } symbol => facts.Base.PlatformImports.ImportSignature(symbol, convention),
         _ => null,
     };
-
-    private CallSignature MathSignature(MathImportSignature signature)
-    {
-        var args = new CArgKind[signature.Parameters.Length];
-        for (var i = 0; i < args.Length; i++)
-            args[i] = signature.IsInteger(i) ? CArgKind.Integer : CArgKind.Float;
-        return convention.CCallSignature(args, CArgKind.Float, "libm");
-    }
 
     /// <summary>目标的签名；没有可靠依据时为 null（调用方使用保守约定）。</summary>
     public CallSignature? Signature(ulong target)

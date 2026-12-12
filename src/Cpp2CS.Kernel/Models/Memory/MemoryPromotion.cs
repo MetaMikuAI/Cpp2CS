@@ -90,8 +90,9 @@ internal sealed class MemoryPromotion
         IManagedAbi abi, ICallModel calls, Storage stackPointer)
     {
         var promotion = new MemoryPromotion(function, signature, shapes, abi);
-        promotion.TrimUnusedCallStacks();
+        if (abi.Convention.ShadowSpaceSize == 0) promotion.TrimUnusedCallStacks();
         if (Machine.Storage.FrameForwarding.Run(function, new CallMemoryEffects(shapes, abi, settled: true))) Propagate.Run(function, Dominators.Compute(function));
+        if (abi.Convention.ShadowSpaceSize > 0) promotion.TrimUnusedCallStacks();
         var layout = promotion.Partition();
         if (layout.Cells.Count == 0) return layout;
         if (signature.Return is { Transfer: Transfer.ResultBuffer, Size: > 0 } && layout.Cells.Any(c => c.Space == LocalSpace.Result && !c.Promoted))
