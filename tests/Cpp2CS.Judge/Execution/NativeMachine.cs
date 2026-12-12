@@ -364,6 +364,9 @@ internal sealed partial class NativeMachine : IDisposable
             {
                 var hidden = StructAbi.Bits(ReadLocation(signature.MethodInfo));
                 instance = world.MethodOfInfo(hidden) ?? throw new Unsupported($"调用 {callee} 时隐藏实参 0x{hidden:x} 不是合成的 MethodInfo");
+                // 被调方不读取隐藏 MethodInfo 时，编译器可能把调用方自身的 MethodInfo 遗留在实参寄存器中；不属于被调方法定义时判不可检查。
+                if (instance.Method != callee.Method)
+                    throw new Unsupported($"调用 {callee} 时隐藏实参 MethodInfo 属于另一方法 {instance}");
             }
         }
         if (!(callee.Method is { Name: ".ctor", Parameters.Count: 0 } && Side.InExceptionRegion(arguments[0])))
