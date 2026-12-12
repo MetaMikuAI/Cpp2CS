@@ -239,7 +239,9 @@ public sealed partial class ValueModel
             case Compare c:
                 return Syms.Compare(c.Cond, Eval(c.Left), Eval(c.Right));
             case Ir.Convert c:
-                return Syms.Convert(c.Kind, Eval(c.Operand), c.Width, c.FloatOverflow);
+                return c.RoundToEven
+                    ? Syms.Unknown("带舍入的浮点转整数未建模", c.Width)
+                    : Syms.Convert(c.Kind, Eval(c.Operand), c.Width, c.FloatOverflow);
             case Select s:
                 return Syms.Select(Eval(s.Condition), Eval(s.True), Eval(s.False), s.Width);
             case Logical l:
