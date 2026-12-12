@@ -12,12 +12,22 @@ public enum CallForm : byte
     TailIndirect,
 }
 
+/// <summary>GC 写屏障 helper 的参数位置契约（不含平台寄存器编号）。</summary>
+public sealed record WriteBarrierInfo(
+    int DestinationParameter,
+    int? StoredValueParameter,
+    IReadOnlyList<int> ActiveParameterIndices)
+{
+    public bool IsPureNotification => StoredValueParameter is null;
+}
+
 /// <summary>运行时 helper 调用的识别信息（对应词汇的 Helper 查询）。</summary>
 public sealed record HelperCallInfo(
     HelperKind Kind,
     bool ReturnsInitializedMetadata,
     HelperPrototype? Prototype,
-    TypeRef? ExceptionType = null);
+    TypeRef? ExceptionType = null,
+    WriteBarrierInfo? WriteBarrier = null);
 
 /// <summary>
 /// 调用点的只读视图。

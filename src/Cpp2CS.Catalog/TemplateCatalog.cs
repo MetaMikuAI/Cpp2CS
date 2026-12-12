@@ -2,6 +2,7 @@ using Cpp2CS.Catalog.F1;
 using Cpp2CS.Catalog.F2;
 using Cpp2CS.Catalog.F3;
 using Cpp2CS.Catalog.F6;
+using Cpp2CS.Catalog.F7;
 using Cpp2CS.Kernel.Vocabulary;
 
 namespace Cpp2CS.Catalog;
@@ -30,5 +31,10 @@ public static class TemplateCatalog
 
         // F6: 分配与构造
         new ObjectNewRecognizer(),
+
+        // F7: 数组与写屏障
+        new WriteBarrierRecognizer(),
+        new NewArrayRecognizer(),
+        new ArrayElementTypeCheckRecognizer(),
     ];
 }

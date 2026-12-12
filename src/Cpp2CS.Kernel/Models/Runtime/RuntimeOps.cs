@@ -62,6 +62,8 @@ public interface IRuntimeLowering
     bool KnownNonNull(Sym target);
     /// <summary>越界检查被随后对同一数组、同一下标的元素访问吸收；length 是数组长度的读取。</summary>
     bool AbsorbBounds(Sym index, Sym length);
+    /// <summary>引用数组元素类型检查被随后对同一数组、同一值的 stelem.ref 吸收（K4 D1）。</summary>
+    bool AbsorbArrayElementTypeCheck(Sym value, Sym array) => false;
     /// <summary>当前语句位于捕获了 exception 的 catch 处理块中。</summary>
     bool InCatchOf(Sym exception);
     /// <summary>当前语句位于 fault 处理块中。</summary>
@@ -460,9 +462,14 @@ public static class RuntimeOps
         };
         yield return new(OpKind.IsInstArrayElement)
         {
-            Inputs = (_, a, t) => a.Count == 2 ? [new(a[0], t.Types.Object), new(a[1], t.TypeOf(a[1]))] : [],
+            Inputs = (_, a, t) => a.Count == 2 ? [new(a[0], t.Types.Object), new(a[1], t.TypeOf(a[1]) ?? t.Types.Object)] : [],
             Behavior = new(EffectKind.Read, ExceptionEffect.Any),
             ResultType = (_, t) => t.Types.Object,
+            Lower = (IRuntimeLowering c, out ManagedStatement? terminal) =>
+            {
+                terminal = null;
+                return c.Arguments.Count == 2 && c.AbsorbArrayElementTypeCheck(c.Arguments[0], c.Arguments[1]);
+            },
             Unrepresented = ("recovery.RuntimeOperation",
                 "读取数组的实际元素类并测试值；未证明同一数组、下标和值的完整托管写入及其异常顺序"),
         };

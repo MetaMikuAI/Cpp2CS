@@ -64,7 +64,10 @@ internal sealed class VocabularyView : IVocabulary
                 snapshot.Types.ExceptionType(helper.Detail),
             _ => null,
         };
-        return new HelperCallInfo(helper.Kind, helper.ReturnsInitializedMetadata, RuntimeHelperAbi.Find(helper), exType);
+        WriteBarrierInfo? barrierInfo = helper.Barrier is { } b
+            ? new WriteBarrierInfo(b.Destination, b.StoredValue, b.ArgumentPositions)
+            : null;
+        return new HelperCallInfo(helper.Kind, helper.ReturnsInitializedMetadata, RuntimeHelperAbi.Find(helper), exType, barrierInfo);
     }
 
     internal RuntimeHelper? RawHelper(CallSiteId call)
@@ -381,11 +384,9 @@ internal sealed class VocabularyView : IVocabulary
             if (!seenPhis.Add(phiVal))
                 continue;
 
-            ValueId? preRegionVal = null;
-            var hasNonUnknown = false;
+            var edgeValues = new List<ValueId>();
             var hasUnknownEdge = false;
             var allEdgesValid = true;
-            var allSamePreRegion = true;
             foreach (var exitEdge in info.ExitEdges)
             {
                 var edgeVal = EdgeValue(phiVal, exitEdge);
@@ -399,35 +400,41 @@ internal sealed class VocabularyView : IVocabulary
                     hasUnknownEdge = true;
                     continue;
                 }
-
-                hasNonUnknown = true;
-                if (preRegionVal is null)
-                {
-                    if (AvailableBefore(edgeVal.Value, info.Entry))
-                        preRegionVal = edgeVal.Value;
-                    else
-                        allSamePreRegion = false;
-                }
-                else if (!SameValue(edgeVal.Value, preRegionVal.Value))
-                {
-                    allSamePreRegion = false;
-                }
+                edgeValues.Add(edgeVal.Value);
             }
 
             if (!allEdgesValid)
                 return null;
-            if (!hasNonUnknown)
+            if (edgeValues.Count == 0)
                 continue;
 
-            if (hasUnknownEdge)
+            ValueId? preRegionVal = null;
+            foreach (var candidate in edgeValues)
             {
-                if (preRegionVal is null || !allSamePreRegion)
-                    return null;
-                continue;
+                if (AvailableBefore(candidate, info.Entry))
+                {
+                    preRegionVal = candidate;
+                    break;
+                }
+            }
+            if (preRegionVal is null)
+                return null;
+
+            var preSym = SymTable.Resolve(index.Value(preRegionVal.Value));
+            var allSamePreRegion = true;
+            foreach (var ev in edgeValues)
+            {
+                if (SameValue(ev, preRegionVal.Value)) continue;
+                if (Models.Typing.VectorLength.SameImmutableLength(snapshot.Types, index.Value(ev), preSym)) continue;
+                allSamePreRegion = false;
+                break;
             }
 
-            if (preRegionVal is null || !allSamePreRegion)
+            if (!allSamePreRegion)
                 return null;
+
+            if (hasUnknownEdge)
+                continue;
 
             mappings.Add(new ExitValueMapping(phiVal, exitBlock, new PreRegionValueSource(preRegionVal.Value)));
         }
@@ -470,12 +477,26 @@ internal sealed class VocabularyView : IVocabulary
     public CallResultInfo? CallResult(ValueId value)
     {
         if (!index.IsValid(value)) return null;
-        return SymTable.Resolve(index.Value(value)) switch
+        var resolved = SymTable.Resolve(index.Value(value));
+        switch (resolved)
         {
-            ResultSym res when index.FindCall(res.Site) is { } rec => new CallResultInfo(rec.Id, res.Index, IsWriteBack: false),
-            OutSym outRes when index.FindCall(outRes.Site) is { } rec => new CallResultInfo(rec.Id, outRes.Argument, IsWriteBack: true),
-            _ => null,
-        };
+            case ResultSym res when index.FindCall(res.Site) is { } rec:
+            {
+                var slot = 0;
+                for (var i = 0; i < rec.CopyCall.Defines.Length; i++)
+                {
+                    if (rec.CopyCall.Defines[i] is not { } def) continue;
+                    if (Equals(SymTable.Resolve(snapshot.Values.Of(def)), resolved))
+                        return new CallResultInfo(rec.Id, slot, IsWriteBack: false);
+                    slot++;
+                }
+                return new CallResultInfo(rec.Id, res.Index == 0 ? 0 : res.Index - 1, IsWriteBack: false);
+            }
+            case OutSym outRes when index.FindCall(outRes.Site) is { } rec:
+                return new CallResultInfo(rec.Id, outRes.Argument, IsWriteBack: true);
+            default:
+                return null;
+        }
     }
 
     public AccessSiteId? LoadAccess(ValueId value)

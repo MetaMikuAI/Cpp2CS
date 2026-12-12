@@ -311,6 +311,9 @@ internal sealed partial class BodyBuilder
 
         public bool AbsorbBounds(Sym position, Sym length) => owner.effects.BoundsAbsorbed(block, index + 1, position, length);
 
+        public bool AbsorbArrayElementTypeCheck(Sym value, Sym array) =>
+            owner.effects.ArrayElementTypeCheckAbsorbed(block, index + 1, value, array);
+
         public bool Absorb(Sym target)
         {
             return owner.effects.Absorbed(block, index + 1, target, owner.checkedDirectCalls);

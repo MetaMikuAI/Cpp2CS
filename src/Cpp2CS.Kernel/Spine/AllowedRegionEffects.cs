@@ -44,7 +44,8 @@ internal static class AllowedRegionEffects
         IReadOnlySet<HelperKind> AllowedHelpers,
         IReadOnlySet<OpKind> AllowedExistingOps,
         IReadOnlySet<RuntimeFieldKind> AllowedOrderedReadFields,
-        bool RequiresMatchingExceptionType = false);
+        bool RequiresMatchingExceptionType = false,
+        bool ExceptionTypeAppliesToFactoryAndThrowOnly = false);
 
     // 初期只填入目前与近端模板族（F1–F3）实际用到的运行时操作；后续模板族在对应步骤逐项审定并加入。
     private static readonly Dictionary<OpKind, OperationAllowance> Table = new()
@@ -115,6 +116,26 @@ internal static class AllowedRegionEffects
             },
             AllowedOrderedReadFields: new HashSet<RuntimeFieldKind>(),
             RequiresMatchingExceptionType: true),
+
+        // F7: 引用数组元素类型检查（K4 D1：允许 IsInst 与精确抛出 System.ArrayTypeMismatchException 的工厂/抛出调用，禁止任意其他调用）
+        [OpKind.IsInstArrayElement] = new(
+            AllowedHelpers: new HashSet<HelperKind>
+            {
+                HelperKind.IsInst,
+                HelperKind.GetException,
+                HelperKind.Throw,
+                HelperKind.Raise,
+            },
+            AllowedExistingOps: new HashSet<OpKind>
+            {
+                OpKind.IsInst,
+                OpKind.NewException,
+                OpKind.ThrowNew,
+                OpKind.Throw,
+            },
+            AllowedOrderedReadFields: new HashSet<RuntimeFieldKind>(),
+            RequiresMatchingExceptionType: true,
+            ExceptionTypeAppliesToFactoryAndThrowOnly: true),
     };
 
     /// <summary>判断替换形态本身是否列在内核白名单表中（检查类操作须能解析出目标异常元数据类型）。</summary>
@@ -236,8 +257,12 @@ internal static class AllowedRegionEffects
 
                 if (allowance.RequiresMatchingExceptionType)
                 {
-                    if (expectedExceptionType is null || effect.ThrownExceptionType is null
-                        || !TypeRefs.Representations.Equals(expectedExceptionType, effect.ThrownExceptionType))
+                    var mustCheckExceptionType = !allowance.ExceptionTypeAppliesToFactoryAndThrowOnly
+                        || effect.HelperKind is HelperKind.GetException or HelperKind.Throw
+                        || effect.ExistingOpKind is OpKind.NewException or OpKind.ThrowNew;
+                    if (mustCheckExceptionType
+                        && (expectedExceptionType is null || effect.ThrownExceptionType is null
+                            || !TypeRefs.Representations.Equals(expectedExceptionType, effect.ThrownExceptionType)))
                     {
                         return Reject(
                             $"操作 {opKind} 要求异常类型 {expectedExceptionType?.ToString() ?? "未知"}，不允许带走异常类型为 {effect.ThrownExceptionType?.ToString() ?? "任意/未知"} 的调用 {DescribeCall(effect)}（0x{effect.Address:x}）",

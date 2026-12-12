@@ -56,6 +56,7 @@ internal static class OperationShapes
         [OpKind.Box] = new(2, 2, 1, 1, OpOperandRule.ClassFromCallArg, ClassArgIndex: 0),
         [OpKind.GenericHasValue] = new(2, 2, 1, 1, OpOperandRule.ClassFromCallArg, ClassArgIndex: 0),
         [OpKind.IsInst] = new(2, 2, 1, 1, OpOperandRule.ClassFromCallArg, ClassArgIndex: 1),
+        [OpKind.IsInstArrayElement] = new(2, 2, 0, 0, OpOperandRule.None),
         [OpKind.UnboxGenericValue] = new(3, 3, 1, 1, OpOperandRule.ClassFromCallArg, ClassArgIndex: 1),
         [OpKind.Unbox] = new(1, 2, 1, 1, OpOperandRule.None),
         [OpKind.IsAssignableFrom] = new(2, 2, 1, 1, OpOperandRule.None),

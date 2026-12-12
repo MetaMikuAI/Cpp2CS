@@ -50,6 +50,8 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     private Dictionary<Cell, TypeRef?>? cellTypes;
     private HashSet<Call>? returnedReceivers;
 
+    internal ValueModel Values => values;
+
     public TypeOracle(ManagedTypes types, ProgramFacts facts, MethodRef method, Func<Call, CallShape> shapes, ValueModel values, MemoryLayout? memory = null)
     {
         this.types = types;

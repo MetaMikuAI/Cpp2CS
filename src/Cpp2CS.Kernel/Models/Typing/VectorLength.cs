@@ -25,16 +25,87 @@ internal static class VectorLength
             var key = (phi, lowWord);
             if (!(active ??= []).Add(key)) return null;
             Sym? common = null;
+            var allSame = true;
+            var owners = new List<Sym?>(phi.Sources.Length);
             foreach (var next in phi.Sources)
             {
-                if (next is null) return null;
-                if (SymTable.Resolve(next) is PhiSym back && active.Contains((back, lowWord))) continue;
+                if (next is null) { active.Remove(key); return null; }
+                if (SymTable.Resolve(next) is PhiSym back && active.Contains((back, lowWord)))
+                {
+                    owners.Add(null);
+                    continue;
+                }
                 var owner = Visit(next, lowWord);
-                if (owner is null || common is not null && !ReferenceEquals(common, owner)) return null;
-                common = owner;
+                if (owner is null) { active.Remove(key); return null; }
+                owners.Add(owner);
+                if (common is null) common = owner;
+                else if (!ReferenceEquals(common, owner)) allSame = false;
             }
             active.Remove(key);
-            return common;
+            if (allSame) return common;
+
+            // 合流块各入边分别读取不同数组的不可变长度，若同块存在按相同入边次序合并这些数组引用的 φ，则该长度属于该合并数组 φ。
+            if (phi.Block is { } block && owners.All(o => o is not null))
+            {
+                foreach (var stmt in block.Statements)
+                {
+                    if (stmt is not Phi arrPhi) break;
+                    if (arrPhi.Sources.Length != owners.Count) continue;
+                    var matched = true;
+                    for (var i = 0; i < owners.Count; i++)
+                    {
+                        if (arrPhi.Sources[i] is not { } src
+                            || !ReferenceEquals(SymTable.Resolve(oracle.Values.Of(src)), owners[i]))
+                        {
+                            matched = false;
+                            break;
+                        }
+                    }
+                    if (matched) return SymTable.Resolve(oracle.Values.Of(arrPhi.Target));
+                }
+            }
+            return null;
         }
+    }
+
+    /// <summary>两个同宽、同扩展形态的符号值均直接读取同一数组的不可变长度（用于跨纯调用重载后的出口 φ 合并核对）。</summary>
+    internal static bool SameImmutableLength(TypeOracle oracle, Sym left, Sym right)
+    {
+        left = SymTable.Resolve(left);
+        right = SymTable.Resolve(right);
+        if (left.Width != right.Width) return false;
+        if (!TryDirectLengthShape(oracle, left, out var ownerL, out var readBitsL, out var extKindL)) return false;
+        if (!TryDirectLengthShape(oracle, right, out var ownerR, out var readBitsR, out var extKindR)) return false;
+        return ReferenceEquals(ownerL, ownerR) && readBitsL == readBitsR && extKindL == extKindR;
+    }
+
+    private static bool TryDirectLengthShape(TypeOracle oracle, Sym value, out Sym owner, out int readBits, out int extKind)
+    {
+        owner = null!;
+        readBits = 0;
+        extKind = 0;
+
+        ReadSym? read = null;
+        switch (value)
+        {
+            case ReadSym { Order: MemoryOrder.None } r:
+                read = r;
+                extKind = 0;
+                break;
+            case ConcatSym { Parts: [ReadSym { Order: MemoryOrder.None } r, ConstSym { Value: 0 }] }:
+                read = r;
+                extKind = 1;
+                break;
+            case OpSym { Op: { Kind: OperatorKind.Convert, Conversion: ConvKind.SignExtend }, Args: [ReadSym { Order: MemoryOrder.None } r] }:
+                read = r;
+                extKind = 2;
+                break;
+        }
+
+        if (read is null) return false;
+        if (oracle.Locate(read.Address, read.Width) is not { Kind: LocationKind.Length, Base: { } arr }) return false;
+        owner = SymTable.Resolve(arr);
+        readBits = read.Width;
+        return true;
     }
 }

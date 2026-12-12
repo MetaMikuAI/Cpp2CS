@@ -37,6 +37,7 @@ internal static class AdversarialRecognizers
         new WrongCheckOperand(),
         new InvertedCheckPolarity(),
         new F6WrongAllocatedClass(),
+        new F7WrongArrayElementCheck(),
     ];
 
     /// <summary>
@@ -1198,6 +1199,108 @@ internal static class AdversarialRecognizers
                     CPrototypeSignatureSpec.FromHelperPrototype(proto),
                     DoesNotReturn: false,
                     Credential(Id, site)));
+            }
+        }
+    }
+
+    /// <summary>对抗（F7 似是而非）：在真实的引用数组元素类型检查区域上对调 [value, array] 操作数顺序（声称为 IsInstArrayElement(array, value)）。</summary>
+    private sealed class F7WrongArrayElementCheck : IRecognizer
+    {
+        public string Id => "adv.f7-wrong-array-element-check";
+        public string Family => "Adversarial";
+
+        public void Recognize(IVocabulary vocabulary, IFactSink sink)
+        {
+            foreach (var branchId in vocabulary.Branches)
+            {
+                var region = vocabulary.Region(branchId);
+                if (region is null || region.Arms.Count != 2 || region.Exits.Count != 1 || region.ExceptionExits.Count > 1)
+                    continue;
+                if (region.EscapingValues.Count != 0)
+                    continue;
+
+                var arm0 = region.Arms[0];
+                var arm1 = region.Arms[1];
+                RegionArm? fastArm = null;
+                RegionArm? checkArm = null;
+                if (arm0.GoesDirectlyToExit && !arm0.OnlyThrows && !arm1.GoesDirectlyToExit && !arm1.OnlyThrows)
+                {
+                    fastArm = arm0;
+                    checkArm = arm1;
+                }
+                else if (arm1.GoesDirectlyToExit && !arm1.OnlyThrows && !arm0.GoesDirectlyToExit && !arm0.OnlyThrows)
+                {
+                    fastArm = arm1;
+                    checkArm = arm0;
+                }
+                if (fastArm is null || checkArm is null || vocabulary.Effects(fastArm.ArmRegion).Count != 0)
+                    continue;
+
+                var outerPred = vocabulary.Branch(branchId).ConditionForEdge(fastArm.EntryEdge);
+                if (outerPred is not { Kind: ConditionKind.EqualZero })
+                    continue;
+                var checkedValue = outerPred.Left;
+
+                var checkBlock = vocabulary.TargetBlock(checkArm.EntryEdge);
+                if (vocabulary.BranchIn(checkBlock) is not { } innerBranchId)
+                    continue;
+                var guard = vocabulary.Guard(innerBranchId);
+                if (guard is not { ThrowKind: GuardThrowKind.ArrayTypeMismatch })
+                    continue;
+
+                var innerPred = vocabulary.Branch(innerBranchId).ConditionForEdge(guard.ThrowEdge);
+                if (innerPred is not { Kind: ConditionKind.EqualZero }
+                    || vocabulary.CallResult(innerPred.Left) is not { ResultIndex: 0, Call: var isInstCall })
+                    continue;
+
+                if (vocabulary.Argument(isInstCall, 1) is not { } elemClassVal
+                    || vocabulary.LoadAccess(elemClassVal) is not { } elemAccess
+                    || vocabulary.Location(elemAccess) is not RuntimeFieldLocation
+                    {
+                        Struct: RuntimeStructKind.Class,
+                        Field: RuntimeFieldKind.ClassElementClass,
+                        Base: var klassVal,
+                    }
+                    || vocabulary.LoadAccess(klassVal) is not { } klassAccess
+                    || vocabulary.Location(klassAccess) is not RuntimeFieldLocation
+                    {
+                        Struct: RuntimeStructKind.Object or RuntimeStructKind.Array,
+                        Field: RuntimeFieldKind.ObjectKlass,
+                        Base: var arrayValue,
+                    })
+                    continue;
+
+                if (vocabulary.SameValue(checkedValue, arrayValue))
+                    continue;
+                if (!vocabulary.AvailableBefore(checkedValue, region.Entry)
+                    || !vocabulary.AvailableBefore(arrayValue, region.Entry))
+                    continue;
+
+                var effects = vocabulary.Effects(region.Id);
+                var declared = effects
+                    .Select(e => new DeclaredEffect(e.Id, e.Kind, e.Site, EffectDisposition.AbsorbedByReplacement))
+                    .ToArray();
+                var exitMappings = vocabulary.PreRegionExitMappings(region.Id);
+                if (exitMappings is null)
+                    continue;
+
+                BlockId? exceptionExit = region.ExceptionExits.Count == 1 ? region.ExceptionExits[0] : null;
+                sink.Emit(new RegionFact(
+                    region.Id,
+                    region.Entry,
+                    region.InteriorBlocks,
+                    region.SharedTerminalBlocks,
+                    new OperationRegion(
+                        new RuntimeOp(OpKind.IsInstArrayElement, null),
+                        [arrayValue, checkedValue], // 故意对调 [array, value]
+                        ResultCount: 0,
+                        ExceptionSource: guard.ThrowCall),
+                    declared,
+                    new SingleExit(region.Exits[0]),
+                    region.ExitEdges,
+                    exceptionExit,
+                    exitMappings,
+                    Credential(Id, region.Entry)));
             }
         }
     }

@@ -177,6 +177,11 @@ internal sealed partial class EffectAnalysis(MethodAnalysis analysis, TypeOracle
                         && (MachineEffects.Operation(call).Kinds & ~EffectKind.Read) == 0: continue;
                     // 被元素访问吸收的越界检查不写出，等于不存在。
                     case Call call when BoundsCheckAbsorbed(at, i, call): continue;
+                    // 被同数组元素写入吸收的引用数组类型检查（K4 D1）：stelem.ref 本身先判空再类型检查，同数组判空可跨过该检查由写入吸收。
+                    case Call { Op.Kind: OpKind.IsInstArrayElement } typeCheck
+                        when values.Operands(typeCheck) is [_, var checkedVal, var checkedArr, ..]
+                        && aliases.Contains(SymTable.Resolve(checkedArr))
+                        && ArrayElementTypeCheckAbsorbed(at, i + 1, checkedVal, checkedArr): continue;
                     default: return false;
                 }
             }
@@ -222,7 +227,10 @@ internal sealed partial class EffectAnalysis(MethodAnalysis analysis, TypeOracle
     /// K8 严格非空证明：不凭先前未检查的内存解引用推导非空，只接受支配此处的显式判空、
     /// 新分配对象（NewObject / NewArray / 必然装箱为对象的 Box）或支配分支的非空边。
     /// </summary>
-    public bool HasProvenNonNull(Block block, int index, Sym target)
+    public bool HasProvenNonNull(Block block, int index, Sym target) =>
+        HasProvenNonNull(block, index, target, null);
+
+    private bool HasProvenNonNull(Block block, int index, Sym target, HashSet<Sym>? activePhis)
     {
         var resolved = SymTable.Resolve(target);
         if (HasProvenNonNullInBlock(block, Math.Min(index, block.Statements.Count), resolved))
@@ -258,6 +266,38 @@ internal sealed partial class EffectAnalysis(MethodAnalysis analysis, TypeOracle
 
             child = parent;
         }
+
+        // SSA φ 归约：若合并块的每一条非回边入边均严格证明其来路值非空（且 φ 块支配当前站点），则该 φ 值同样严格非空。
+        if (resolved is PhiSym { Block: { } phiBlock } phi
+            && (ReferenceEquals(phiBlock, block) || tree.Dominates(phiBlock.Index, block.Index))
+            && phi.Sources.Length == phiBlock.Predecessors.Count
+            && phi.Sources.Length > 0)
+        {
+            var seen = activePhis ?? [];
+            if (seen.Add(resolved))
+            {
+                var allProven = true;
+                var sawNonBackEdge = false;
+                for (var p = 0; p < phi.Sources.Length; p++)
+                {
+                    var pred = phiBlock.Predecessors[p];
+                    var src = phi.Sources[p];
+                    if (src is null) { allProven = false; break; }
+                    if (tree.Dominates(phiBlock.Index, pred.Index) && ReferenceEquals(SymTable.Resolve(src), resolved))
+                        continue;
+                    sawNonBackEdge = true;
+                    if (!HasProvenNonNull(pred, pred.Statements.Count, src, seen))
+                    {
+                        allProven = false;
+                        break;
+                    }
+                }
+                seen.Remove(resolved);
+                if (allProven && sawNonBackEdge)
+                    return true;
+            }
+        }
+
         return false;
     }
 
@@ -282,7 +322,10 @@ internal sealed partial class EffectAnalysis(MethodAnalysis analysis, TypeOracle
     /// K8 严格越界检查证明：要求支配此处的显式越界检查（BoundsCheck / ThrowIf(IndexOutOfRangeException)）
     /// 或支配路径上的无符号上界分支，已对同一数组、同一维的同一下标（或更大的非负常量上界）做过检查。
     /// </summary>
-    public bool HasProvenBounds(Block block, int index, Sym array, Sym? indexSym, long constIndex, int? dimension)
+    public bool HasProvenBounds(Block block, int index, Sym array, Sym? indexSym, long constIndex, int? dimension) =>
+        HasProvenBounds(block, index, array, indexSym, constIndex, dimension, null);
+
+    private bool HasProvenBounds(Block block, int index, Sym array, Sym? indexSym, long constIndex, int? dimension, HashSet<Sym>? activePhis)
     {
         var resolvedArray = SymTable.Resolve(array);
         var wanted = indexSym is not null
@@ -316,6 +359,42 @@ internal sealed partial class EffectAnalysis(MethodAnalysis analysis, TypeOracle
 
             child = parent;
         }
+
+        // SSA φ 归约：若合并块每条非回边入边均对各自来路数组（及对应入边下标）严格证明越界检查，则合并数组同样具备越界证明。
+        if (resolvedArray is PhiSym { Block: { } phiBlock } phi
+            && (ReferenceEquals(phiBlock, block) || tree.Dominates(phiBlock.Index, block.Index))
+            && phi.Sources.Length == phiBlock.Predecessors.Count
+            && phi.Sources.Length > 0)
+        {
+            var seen = activePhis ?? [];
+            if (seen.Add(resolvedArray))
+            {
+                var allProven = true;
+                var sawNonBackEdge = false;
+                for (var p = 0; p < phi.Sources.Length; p++)
+                {
+                    var pred = phiBlock.Predecessors[p];
+                    var srcArr = phi.Sources[p];
+                    if (srcArr is null) { allProven = false; break; }
+                    if (tree.Dominates(phiBlock.Index, pred.Index) && ReferenceEquals(SymTable.Resolve(srcArr), resolvedArray))
+                        continue;
+                    sawNonBackEdge = true;
+                    var predIdx = indexSym;
+                    if (predIdx is not null && SymTable.Resolve(predIdx) is PhiSym idxPhi && ReferenceEquals(idxPhi.Block, phiBlock)
+                        && (uint)p < (uint)idxPhi.Sources.Length && idxPhi.Sources[p] is { } srcIdx)
+                        predIdx = srcIdx;
+                    if (!HasProvenBounds(pred, pred.Statements.Count, srcArr, predIdx, constIndex, dimension, seen))
+                    {
+                        allProven = false;
+                        break;
+                    }
+                }
+                seen.Remove(resolvedArray);
+                if (allProven && sawNonBackEdge)
+                    return true;
+            }
+        }
+
         return false;
     }
 
@@ -350,11 +429,62 @@ internal sealed partial class EffectAnalysis(MethodAnalysis analysis, TypeOracle
             || bound.Dimension != dimension)
             return false;
         var pos = TypeOracle.ArrayIndex(checkPos);
-        if (ReferenceEquals(pos, wanted))
+        if (SameArrayIndex(pos, wanted))
             return true;
         if (wanted is ConstSym k && pos is ConstSym m && k.Value <= m.Value && m.Value <= uint.MaxValue)
             return true;
         return false;
+    }
+
+    /// <summary>
+    /// 判定两个数组下标在越界语义下同值：相同规范符号，或是同一循环头基本块上初值与常步长完全一致的同步归纳 φ
+    /// （例如指针游标合成的 32 位元素计数器与原生循环计数器）。
+    /// </summary>
+    private static bool SameArrayIndex(Sym left, Sym right)
+    {
+        left = TypeOracle.ArrayIndex(left);
+        right = TypeOracle.ArrayIndex(right);
+        if (ReferenceEquals(left, right)) return true;
+        if (left is ConstSym lc && right is ConstSym rc && (lc.Value & 0xffffffffUL) == (rc.Value & 0xffffffffUL))
+            return true;
+        if (left is not PhiSym lp || right is not PhiSym rp
+            || lp.Block is null || !ReferenceEquals(lp.Block, rp.Block)
+            || lp.Sources.Length != rp.Sources.Length || lp.Sources.Length == 0)
+            return false;
+
+        var sawStep = false;
+        for (var i = 0; i < lp.Sources.Length; i++)
+        {
+            if (lp.Sources[i] is not { } ls || rp.Sources[i] is not { } rs) return false;
+            var lStep = ConstantStepOf(ls, lp);
+            var rStep = ConstantStepOf(rs, rp);
+            if (lStep is not null || rStep is not null)
+            {
+                if (lStep is null || rStep is null || lStep.Value != rStep.Value) return false;
+                sawStep = true;
+                continue;
+            }
+            var la = TypeOracle.ArrayIndex(ls);
+            var ra = TypeOracle.ArrayIndex(rs);
+            if (ReferenceEquals(la, ra)) continue;
+            if (la is ConstSym lsc && ra is ConstSym rsc && (lsc.Value & 0xffffffffUL) == (rsc.Value & 0xffffffffUL))
+                continue;
+            return false;
+        }
+        return sawStep;
+    }
+
+    private static uint? ConstantStepOf(Sym edgeSource, PhiSym self)
+    {
+        var s = TypeOracle.ArrayIndex(edgeSource);
+        if (s is OpSym { Op: { Kind: OperatorKind.Binary, Binary: BinOp.Add }, Args: [var a, var b] })
+        {
+            if (ReferenceEquals(TypeOracle.ArrayIndex(a), self) && b is ConstSym cb)
+                return (uint)(cb.Value & 0xffffffffUL);
+            if (ReferenceEquals(TypeOracle.ArrayIndex(b), self) && a is ConstSym ca)
+                return (uint)(ca.Value & 0xffffffffUL);
+        }
+        return null;
     }
 
     /// <summary>
@@ -373,24 +503,55 @@ internal sealed partial class EffectAnalysis(MethodAnalysis analysis, TypeOracle
             && ReferenceEquals(TypeOracle.ArrayIndex(test.Index), wanted) && Extent(test.Length) is { } held
             && ReferenceEquals(held.Array, bound.Array) && held.Dimension == bound.Dimension)) return true;
         var array = bound.Array;
+        var arrayAliases = new HashSet<Sym> { array };
+        var indexAliases = new HashSet<Sym> { wanted };
+        bool SameIndex(Sym candidate) => indexAliases.Any(idx => SameArrayIndex(candidate, idx));
         Func<Sym, int, bool> same;
         Func<Stmt, bool> sibling = _ => false;
         if (bound.Dimension is { } dimension)
         {
             same = (address, width) => oracle.Locate(address, width) is { Kind: LocationKind.MultiElement, Indices: { } indices } element
-                && ReferenceEquals(SymTable.Resolve(element.Base!), array) && ReferenceEquals(SymTable.Resolve(indices[dimension]), wanted);
+                && arrayAliases.Contains(SymTable.Resolve(element.Base!)) && SameIndex(indices[dimension]);
             sibling = statement => statement is Call { Op.Kind: OpKind.BoundsCheck } check && values.Operands(check) is [_, _, var other, ..]
-                && DimensionOf(other) is var (owner, _) && ReferenceEquals(owner, array);
+                && DimensionOf(other) is var (owner, _) && arrayAliases.Contains(owner);
         }
         else
         {
-            same = (address, width) => oracle.Locate(address, width) is { Kind: LocationKind.Element } element && ReferenceEquals(SymTable.Resolve(element.Base!), array)
-                && (element.Index is { } at ? ReferenceEquals(TypeOracle.ArrayIndex(at), wanted) : wanted is ConstSym c && c.Value == (ulong)element.ConstantIndex);
+            same = (address, width) => oracle.Locate(address, width) is { Kind: LocationKind.Element } element
+                && arrayAliases.Contains(SymTable.Resolve(element.Base!))
+                && (element.Index is { } at ? SameIndex(at) : indexAliases.Any(idx => idx is ConstSym c && (c.Value & 0xffffffffUL) == (ulong)(uint)element.ConstantIndex));
         }
         var nonNull = nonNullFacts.At(block, index);
         nonNull.Add(array);
-        foreach (var (statement, guarded) in Following(block, index))
+        var origin = block;
+        var prevBlock = block;
+        foreach (var (next, statement) in StraightLine.Following(block, index - 1, allowLandingPad: true, join: Forward))
         {
+            if (!ReferenceEquals(next, prevBlock))
+            {
+                var side = next.Predecessors.IndexOf(prevBlock);
+                if (side >= 0)
+                {
+                    foreach (var phi in next.Statements.OfType<Phi>())
+                    {
+                        if (phi.Sources[side] is not { } srcVar) continue;
+                        var srcSym = SymTable.Resolve(values.Of(srcVar));
+                        var dstSym = SymTable.Resolve(values.Of(phi.Target));
+                        if (arrayAliases.Contains(srcSym))
+                        {
+                            arrayAliases.Add(dstSym);
+                            nonNull.Add(dstSym);
+                        }
+                        if (SameIndex(srcSym))
+                            indexAliases.Add(TypeOracle.ArrayIndex(dstSym));
+                    }
+                }
+                prevBlock = next;
+            }
+            var guarded = next == origin || SameUnwind(origin, next);
+            if (!guarded && next.Handler is not null) return false;
+            if (statement is Call lookup && IsDispatchLookup(lookup)) return false;
+            if (statement is Nop or Phi or Ir.Jump) continue;
             if (sibling(statement)) continue;
             if (!guarded)
             {
@@ -417,6 +578,88 @@ internal sealed partial class EffectAnalysis(MethodAnalysis analysis, TypeOracle
     private (Sym Array, int Dimension)? DimensionOf(Sym length) =>
         TypeOracle.ArrayIndex(length) is ReadSym read && oracle.Locate(read.Address, read.Width) is { Kind: LocationKind.Dimension, Base: { } array } bound
             ? (SymTable.Resolve(array), (int)bound.ConstantIndex) : null;
+
+    /// <summary>
+    /// 引用数组元素类型检查被吸收（K4 D1）：从检查往后的每条前向路径上，第一个写/抛副作用（可跨过纯语句及同数组的判空、越界检查）
+    /// 均是对同一数组（含经 φ 传播别名）引用元素写入同一个值（stelem.ref 自行执行元素类型检查）。
+    /// </summary>
+    public bool ArrayElementTypeCheckAbsorbed(Block block, int index, Sym value, Sym array)
+    {
+        var resolvedValue = SymTable.Resolve(value);
+        var resolvedArray = SymTable.Resolve(array);
+        var nonNull = nonNullFacts.At(block, index);
+        nonNull.Add(resolvedArray);
+        var origin = block;
+        var budget = AbsorptionBudget;
+
+        bool Walk(Block at, int from, IReadOnlySet<Sym> arrayAliases, IReadOnlySet<Sym> valueAliases)
+        {
+            if (--budget < 0) return false;
+            var guarded = at == origin || SameUnwind(origin, at);
+            if (!guarded && at.Handler is not null) return false;
+
+            var localNonNull = new HashSet<Sym>(nonNull);
+            localNonNull.UnionWith(arrayAliases);
+
+            for (var i = from; i < at.Statements.Count; i++)
+            {
+                var statement = at.Statements[i];
+                if (statement is Nop or Phi or Ir.Jump) continue;
+                if (!guarded)
+                {
+                    if (Transparent(statement, localNonNull)) continue;
+                    return false;
+                }
+
+                switch (statement)
+                {
+                    case Define or Branch when Transparent(statement, localNonNull):
+                        continue;
+                    case Store store:
+                        var storeOps = values.Operands(store);
+                        if (storeOps.Count < 2) return false;
+                        var loc = oracle.Locate(storeOps[0], store.Value.Width);
+                        return loc is { Kind: LocationKind.Element or LocationKind.MultiElement, Base: { } arrBase }
+                            && ManagedTypes.IsReferenceType(loc.Type)
+                            && arrayAliases.Contains(SymTable.Resolve(arrBase))
+                            && valueAliases.Contains(SymTable.Resolve(storeOps[1]));
+                    case Call { Op.Kind: OpKind.NullCheck } nullCheck
+                        when values.Operands(nullCheck) is [_, var tested, ..]
+                        && arrayAliases.Contains(SymTable.Resolve(tested)):
+                        continue;
+                    case Call call when BoundsCheckAbsorbed(at, i, call):
+                        continue;
+                    case Call call when MachineEffects.Operation(call).CanDiscard:
+                        continue;
+                    default:
+                        return false;
+                }
+            }
+
+            var successors = at.NormalSuccessors.Distinct().ToArray();
+            if (successors.Length == 0) return false;
+            foreach (var next in successors)
+            {
+                if (!Forward(at, next)) return false;
+                var side = next.Predecessors.IndexOf(at);
+                if (side < 0) return false;
+                var extArr = next.Statements.OfType<Phi>()
+                    .Where(p => p.Sources[side] is { } s && arrayAliases.Contains(SymTable.Resolve(values.Of(s))))
+                    .Select(p => SymTable.Resolve(values.Of(p.Target)))
+                    .ToArray();
+                var extVal = next.Statements.OfType<Phi>()
+                    .Where(p => p.Sources[side] is { } s && valueAliases.Contains(SymTable.Resolve(values.Of(s))))
+                    .Select(p => SymTable.Resolve(values.Of(p.Target)))
+                    .ToArray();
+                var nextArr = extArr.Length == 0 ? arrayAliases : arrayAliases.Concat(extArr).ToHashSet();
+                var nextVal = extVal.Length == 0 ? valueAliases : valueAliases.Concat(extVal).ToHashSet();
+                if (!Walk(next, 0, nextArr, nextVal)) return false;
+            }
+            return true;
+        }
+
+        return Walk(block, index, new HashSet<Sym> { resolvedArray }, new HashSet<Sym> { resolvedValue });
+    }
 
     private bool BoundsCheckAbsorbed(Block block, int index, Call call)
     {

@@ -1017,6 +1017,43 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                         return false;
                     }
                 }
+                // K3 纯 GC 写屏障通知：只允许不自带存储值的通知入口，且尾调用只允许出现在 void 方法中
+                if (expectedOpKind == OpKind.WriteBarrier)
+                {
+                    if (helper.Barrier is not { StoredValue: null })
+                    {
+                        reason = "写屏障 helper 自带存储值或缺少纯通知契约，不能直接绑定为无 IL 效果的 WriteBarrier 通知";
+                        return false;
+                    }
+                    if (callG.IsTail && !ManagedTypes.IsVoid(snapshot.Method.Method.ReturnType))
+                    {
+                        reason = "非 void 方法中的写屏障尾调用缺少返回值语义，不能绑定为 WriteBarrier 通知";
+                        return false;
+                    }
+                }
+                // 数组分配：若已携带类操作数须为与 helper 维数匹配的数组类型；3 参 NewArrayFull 要求下界指针为常量 0
+                if (expectedOpKind == OpKind.NewArray)
+                {
+                    if (runtime.Operation.Operand is TypeRef arrType)
+                    {
+                        if (arrType is not ArrayRef arrRef)
+                        {
+                            reason = $"NewArray 的类操作数必须是数组类型（收到 {arrType}）";
+                            return false;
+                        }
+                        if ((helper.Kind == HelperKind.NewArrayFull) != !arrRef.IsVector)
+                        {
+                            reason = $"helper {helper.Kind} 与声明的数组类型 {arrRef} 维数不匹配";
+                            return false;
+                        }
+                    }
+                    if (helper.Kind == HelperKind.NewArrayFull && expectedSpec.Parameters.Count == 3
+                        && !HasZeroConstantArgument(copyCall, expectedSpec, 2, snapshot))
+                    {
+                        reason = "三参 NewArrayFull 的第 3 实参（下界数组指针）必须为常量 0";
+                        return false;
+                    }
+                }
                 op = runtime.Operation;
                 reason = null;
                 return true;
@@ -1073,7 +1110,12 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         if (RuntimeHelperAbi.Find(helper) is { Operation: { } protoOp } proto)
         {
             expectedOpKind = protoOp;
-            spec = CPrototypeSignatureSpec.FromHelperPrototype(proto);
+            spec = helper.Kind == HelperKind.NewArrayFull && proto.ParameterCount == 3
+                ? new CPrototypeSignatureSpec(
+                    [CValueKind.IntegerOrPointer, CValueKind.IntegerOrPointer, CValueKind.IntegerOrPointer],
+                    CValueKind.IntegerOrPointer,
+                    [0, 1])
+                : CPrototypeSignatureSpec.FromHelperPrototype(proto);
             return true;
         }
 
@@ -1187,6 +1229,26 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         return SymTable.Resolve(args[captured]) is ConstSym slot
             && snapshot.Facts.Usages.At(slot.Value) is { } usage
             && usage.CanRepresentValue(snapshot.Facts.Model);
+    }
+
+    private static bool HasZeroConstantArgument(Call copyCall, CPrototypeSignatureSpec spec, int argIndex, AnalysisSnapshot snapshot)
+    {
+        if (argIndex < 0 || argIndex >= spec.Parameters.Count) return false;
+        var cArgs = new CArgKind[spec.Parameters.Count];
+        for (var i = 0; i < spec.Parameters.Count; i++)
+            cArgs[i] = spec.Parameters[i] == CValueKind.IntegerOrPointer ? CArgKind.Integer : CArgKind.Float;
+        var cRet = spec.Return switch
+        {
+            null => CArgKind.Void,
+            CValueKind.IntegerOrPointer => CArgKind.Integer,
+            _ => CArgKind.Float,
+        };
+        var cSig = snapshot.Abi.Convention.CCallSignature(cArgs, cRet, "zero-arg");
+        if (argIndex >= cSig.Reads.Length) return false;
+        var captured = copyCall.ArgumentIndex(cSig.Reads[argIndex]);
+        if (captured < 0) return false;
+        var args = snapshot.Values.Arguments(copyCall);
+        return captured < args.Count && SymTable.Resolve(args[captured]) is ConstSym { Value: 0 };
     }
 
     private static TypeRef? ResolveCallClassArgument(
@@ -1339,6 +1401,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         {
             OpKind.NullCheck => snapshot.Types.ExceptionType("System.NullReferenceException"),
             OpKind.BoundsCheck => snapshot.Types.ExceptionType("System.IndexOutOfRangeException"),
+            OpKind.IsInstArrayElement => snapshot.Types.ExceptionType("System.ArrayTypeMismatchException"),
             OpKind.ThrowIf => opReg.Operation.Operand switch
             {
                 TypeRef tr => tr,
@@ -1694,6 +1757,9 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 return false;
             if (opReg.Operation.Kind is OpKind.NullCheck or OpKind.BoundsCheck or OpKind.ThrowIf
                 && !VerifyCheckRegionCondition(fact, opReg, snapshot, vocabulary, out reason))
+                return false;
+            if (opReg.Operation.Kind == OpKind.IsInstArrayElement
+                && !VerifyArrayElementTypeCheckRegion(fact, opReg, vocabulary, out reason))
                 return false;
 
             foreach (var argId in opReg.Arguments)
@@ -2582,6 +2648,175 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         }
     }
 
+    private static bool VerifyArrayElementTypeCheckRegion(
+        RegionFact fact,
+        OperationRegion opReg,
+        VocabularyView vocabulary,
+        out string? reason)
+    {
+        if (fact.Entry.AsBranch is not { } branchId)
+        {
+            reason = "引用数组元素类型检查区域的入口必须是条件分支";
+            return false;
+        }
+        if (opReg.Arguments.Count != 2 || opReg.ResultCount != 0 || opReg.Operation.Operand is not null)
+        {
+            reason = "IsInstArrayElement 要求恰好 2 个实参（值, 数组）、0 个结果且无操作数";
+            return false;
+        }
+
+        var regionInfo = vocabulary.Region(branchId);
+        if (regionInfo is null || regionInfo.Arms.Count != 2 || regionInfo.Exits.Count != 1)
+        {
+            reason = "IsInstArrayElement 要求双臂单出口守卫区域";
+            return false;
+        }
+
+        var arm0 = regionInfo.Arms[0];
+        var arm1 = regionInfo.Arms[1];
+        RegionArm? fastArm = null;
+        RegionArm? checkArm = null;
+        if (arm0.GoesDirectlyToExit && !arm0.OnlyThrows && !arm1.GoesDirectlyToExit && !arm1.OnlyThrows)
+        {
+            fastArm = arm0;
+            checkArm = arm1;
+        }
+        else if (arm1.GoesDirectlyToExit && !arm1.OnlyThrows && !arm0.GoesDirectlyToExit && !arm0.OnlyThrows)
+        {
+            fastArm = arm1;
+            checkArm = arm0;
+        }
+        if (fastArm is null || checkArm is null)
+        {
+            reason = "IsInstArrayElement 要求一臂为空值直达旁路且另一臂为类型检查路径";
+            return false;
+        }
+        if (vocabulary.Effects(fastArm.ArmRegion).Count != 0)
+        {
+            reason = "IsInstArrayElement 的空值旁路臂不允许包含副作用";
+            return false;
+        }
+
+        var claimedValue = opReg.Arguments[0];
+        var claimedArray = opReg.Arguments[1];
+
+        var outerPred = vocabulary.Branch(branchId).ConditionForEdge(fastArm.EntryEdge);
+        if (outerPred is not { Kind: ConditionKind.EqualZero }
+            || !vocabulary.SameValue(outerPred.Left, claimedValue))
+        {
+            reason = "IsInstArrayElement 的值实参与入口分支空值旁路判零对象不符";
+            return false;
+        }
+
+        var checkBlock = vocabulary.TargetBlock(checkArm.EntryEdge);
+        if (vocabulary.BranchIn(checkBlock) is not { } innerBranchId)
+        {
+            reason = "IsInstArrayElement 的检查臂入口块缺少条件分支";
+            return false;
+        }
+
+        var guard = vocabulary.Guard(innerBranchId);
+        if (guard is not { ThrowKind: GuardThrowKind.ArrayTypeMismatch })
+        {
+            reason = "IsInstArrayElement 的内部守卫未精确抛出 System.ArrayTypeMismatchException";
+            return false;
+        }
+
+        var exitBlock = regionInfo.Exits[0];
+        var survivingTarget = vocabulary.TargetBlock(guard.SurvivingEdge);
+        if (survivingTarget != exitBlock)
+        {
+            if (!regionInfo.InteriorBlocks.Contains(survivingTarget))
+            {
+                reason = "IsInstArrayElement 内部检查存活边未通向区域出口";
+                return false;
+            }
+            var outEdges = vocabulary.OutgoingEdges(survivingTarget);
+            if (outEdges.Count != 1 || vocabulary.IsExceptionalEdge(outEdges[0]) || vocabulary.TargetBlock(outEdges[0]) != exitBlock)
+            {
+                reason = "IsInstArrayElement 内部检查存活边经由的块未直达区域出口";
+                return false;
+            }
+        }
+
+        var innerPred = vocabulary.Branch(innerBranchId).ConditionForEdge(guard.ThrowEdge);
+        if (innerPred is not { Kind: ConditionKind.EqualZero }
+            || vocabulary.CallResult(innerPred.Left) is not { ResultIndex: 0, Call: var isInstCall })
+        {
+            reason = "IsInstArrayElement 的内部抛出分支未检验 IsInst 调用返回零";
+            return false;
+        }
+
+        var isInstHelper = vocabulary.Helper(isInstCall);
+        var isInstInfo = vocabulary.Call(isInstCall);
+        if (isInstHelper is not { Kind: HelperKind.IsInst }
+            && isInstInfo.ResolvedOp is not { Kind: OpKind.IsInst })
+        {
+            reason = "IsInstArrayElement 内部调用不是 HelperKind.IsInst 或 OpKind.IsInst";
+            return false;
+        }
+
+        if (vocabulary.Argument(isInstCall, 0) is not { } isInstArg0
+            || !vocabulary.SameValue(isInstArg0, claimedValue))
+        {
+            reason = "IsInstArrayElement 的值实参与内部 IsInst 第 0 实参不符";
+            return false;
+        }
+
+        if (vocabulary.Argument(isInstCall, 1) is not { } elemClassVal
+            || vocabulary.LoadAccess(elemClassVal) is not { } elemAccess
+            || vocabulary.Location(elemAccess) is not RuntimeFieldLocation
+            {
+                Struct: RuntimeStructKind.Class,
+                Field: RuntimeFieldKind.ClassElementClass,
+                Base: var klassVal,
+            }
+            || vocabulary.LoadAccess(klassVal) is not { } klassAccess
+            || vocabulary.Location(klassAccess) is not RuntimeFieldLocation
+            {
+                Struct: RuntimeStructKind.Object or RuntimeStructKind.Array,
+                Field: RuntimeFieldKind.ObjectKlass,
+                Base: var actualArray,
+            }
+            || !vocabulary.SameValue(actualArray, claimedArray))
+        {
+            reason = "IsInstArrayElement 的数组实参与内部 IsInst 第 1 实参（array->klass->element_class）不符";
+            return false;
+        }
+
+        var throwEffects = vocabulary.Effects(guard.ThrowRegion);
+        var regionEffects = vocabulary.Effects(regionInfo.Id);
+        if (throwEffects.Count is not (1 or 2) || regionEffects.Count != 1 + throwEffects.Count)
+        {
+            reason = "IsInstArrayElement 区域包含 IsInst 与 ArrayTypeMismatchException 抛出之外的效果";
+            return false;
+        }
+        var throwSites = new HashSet<SiteRef>(throwEffects.Select(e => e.Site));
+        var sawIsInst = false;
+        foreach (var eff in regionEffects)
+        {
+            if (eff.Kind != EffectKind.Call || eff.Call is not { } cid)
+            {
+                reason = "IsInstArrayElement 区域不允许包含非调用效果";
+                return false;
+            }
+            if (cid == isInstCall) sawIsInst = true;
+            else if (!throwSites.Contains(eff.Site))
+            {
+                reason = "IsInstArrayElement 区域包含不属于类型检查与异常抛出的调用";
+                return false;
+            }
+        }
+        if (!sawIsInst)
+        {
+            reason = "IsInstArrayElement 区域内未观察到对应的 IsInst 调用";
+            return false;
+        }
+
+        reason = null;
+        return true;
+    }
+
     private static bool TryRelocateEntryStatementIndex(
         SiteRef entry,
         Block entryBlockG,
@@ -3137,7 +3372,8 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             var incoming = phi.Sources[pi];
             if (incoming is null) { reason = $"出口 φ {phiTarget} 存在缺失入边"; return false; }
             var actual = SymTable.Resolve(snapshot.Values.Of(incoming));
-            if (!Equals(actual, expectedSym))
+            if (!Equals(actual, expectedSym)
+                && !Models.Typing.VectorLength.SameImmutableLength(snapshot.Types, actual, expectedSym))
             {
                 reason = $"出口 φ {phiTarget} 沿边 {edge.From}→{exitG} 的值与声明来源不等价";
                 return false;
