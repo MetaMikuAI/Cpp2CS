@@ -23,6 +23,7 @@ internal sealed partial class NativeMachine : IDisposable
 {
     private const ulong InstructionLimit = 200_000;
     private const ulong ReturnBuffer = World.StackBase + 0x10000;
+    private static readonly byte[] emptyStack = new byte[World.StackSize];
 
     private readonly INativePlatform platform;
     private readonly ProgramFacts facts;
@@ -74,9 +75,10 @@ internal sealed partial class NativeMachine : IDisposable
         lastBlockEndedWithIndirectJump = false;
         failure = null;
         platform.ResetUnwind();
-        // 映像恢复原状；Heap 区不必清零：每次分配都先写 0
+        // 映像恢复原状；每组输入开始前复位栈区为固定全零内容，消除跨用例/清单次序残留；Heap 区每次分配先清零
         Restore();
         platform.InitializeRuntime(world.RuntimeBytes);
+        platform.Write(World.StackBase, emptyStack);
         platform.InitializeThread();
         world.Active = side;
         try

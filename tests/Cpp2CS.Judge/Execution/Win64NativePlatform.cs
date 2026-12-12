@@ -25,7 +25,6 @@ internal sealed class Win64NativePlatform(ProgramFacts facts) : INativePlatform
     private const ulong EntryRsp = World.StackBase + World.StackSize - 0x208UL;
     private static readonly int[] IntArgRegIndices = [1, 2, 8, 9]; // RCX, RDX, R8, R9
     private static readonly byte[] emptyRuntime = new byte[World.RuntimeSize];
-    private static readonly byte[] zeroEntryStack = new byte[0x200];
 
     private readonly UnicornX64 uc = new();
     private readonly Dictionary<ulong, string> importSentinels = new();
@@ -214,7 +213,6 @@ internal sealed class Win64NativePlatform(ProgramFacts facts) : INativePlatform
         uc.SetReg(UnicornX64.GprIds[4], EntryRsp); // RSP
         uc.SetReg(UnicornX64.RegEflags, 0x202UL);
         uc.Write(EntryRsp, StructAbi.Bytes(returnSentinel, 8));
-        uc.Write(EntryRsp + 8, zeroEntryStack);
     }
 
     public int Start(ulong start, ulong instructionLimit, ulong timeoutMicros) => uc.Start(start, instructionLimit, timeoutMicros);
