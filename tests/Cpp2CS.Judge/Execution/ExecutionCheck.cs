@@ -98,11 +98,14 @@ internal static partial class ExecutionCheck
         {
             var result = results[i];
             var name = $"0x{result.Entry:x} {result.Method}";
-            var outcome = result.Body is null
-                ? new Outcome(ExecutionVerdict.NotWritten, 0, 0, $"；{result.Holes.FirstOrDefault()?.Reason ?? "没有方法体"}")
-                : problems.TryGetValue(result.Body, out var problem)
-                    ? new Outcome(ExecutionVerdict.NotWritten, 0, 0, $"；{problem}")
-                    : Guarded(targets[i].Instance, skeleton, cecil, interpreter, machine, index, verbose, caseCount, result.Entry, timeLimit);
+            // K7 第 11 处：--csharp 模式下被执行的方法体取自已发布程序集，不再要求清单里的实例自身先恢复出来。
+            var outcome = cecil.Compiled is not null
+                ? Guarded(targets[i].Instance, skeleton, cecil, interpreter, machine, index, verbose, caseCount, result.Entry, timeLimit)
+                : result.Body is null
+                    ? new Outcome(ExecutionVerdict.NotWritten, 0, 0, $"；{result.Holes.FirstOrDefault()?.Reason ?? "没有方法体"}")
+                    : problems.TryGetValue(result.Body, out var problem)
+                        ? new Outcome(ExecutionVerdict.NotWritten, 0, 0, $"；{problem}")
+                        : Guarded(targets[i].Instance, skeleton, cecil, interpreter, machine, index, verbose, caseCount, result.Entry, timeLimit);
             verdicts[outcome.Verdict] = verdicts.GetValueOrDefault(outcome.Verdict) + 1;
             table?.WriteLine($"0x{result.Entry:x}\t{result.Method}\t{outcome.Verdict.Label()}\t{outcome.Matches}/{caseCount}\t{outcome.Coverage:F2}\t{outcome.Detail.TrimStart('；')}");
             if (outcome.Verdict != ExecutionVerdict.Verified)
@@ -153,12 +156,11 @@ internal static partial class ExecutionCheck
         cecil.Context = tested;
         var definition = skeleton.Method(tested.Method);
         var entry = nativeEntry ?? tested.Method.Address;
-        var function = index.Facts.Code.At(entry)!;
+        if (index.Facts.Code.At(entry) is not { } function)
+            return new Outcome(ExecutionVerdict.NotCheckable, 0, 0, $"；入口 0x{entry:x} 缺少函数区间", "入口缺少函数区间");
         NativeAbiSignature signature;
         try { signature = index.StructAbi.Signature(tested); }
         catch (Unsupported e) { return new Outcome(ExecutionVerdict.NotCheckable, 0, 0, $"；{e.Message}", e.Message); }
-        // 世界按恢复体的提示生成，和 CIL 的对照用同一批输入。
-        var hints = HintsOf(definition, cecil);
         var executed = definition;
         if (cecil.Compiled is { } compiled)
         {
@@ -166,6 +168,8 @@ internal static partial class ExecutionCheck
             executed = body;
             interpreter.UseCompiled(body, definition, tested);
         }
+        // 世界按恢复体的提示生成（--csharp 模式下当前实例自身未恢复时退用已编译方法体），和 CIL 的对照用同一批输入。
+        var hints = HintsOf(definition.HasBody ? definition : executed, cecil);
         FieldRef[] statics;
         ThrowPlan?[] throwPlans;
         machine.Covered.Clear();
