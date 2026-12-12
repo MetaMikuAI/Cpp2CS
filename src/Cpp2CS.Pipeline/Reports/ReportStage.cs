@@ -129,12 +129,23 @@ internal static class ReportStage
                     instanceCheckStatus = result.UncheckedInstances > 0 ? "实例未全部核对" : null,
                     uncheckedInstances = result.UncheckedInstances > 0 ? result.UncheckedInstances : (int?)null,
                     foldedCallStatus = result.HasAmbiguousFoldedCall ? "折叠候选不唯一" : null,
+                    explicitInitializations = status == "emitted" && result.Body is { } emittedBody ? CountExplicitInitializations(emittedBody) : (int?)null,
                     statements = result.Body?.Blocks.Sum(b => b.Statements.Count),
                     regions = result.Body?.Regions.Count,
                     features = result.Body is { } body ? Features(body) : null,
                 }, Json));
             }
 
+    }
+
+    private static int CountExplicitInitializations(ManagedBody body)
+    {
+        var count = 0;
+        foreach (var block in body.Blocks)
+            foreach (var statement in block.Statements)
+                if (statement is ManagedCall { Invocation.Method.Method: { Name: "RunClassConstructor", Owner: { Assembly: "mscorlib.dll", FullName: "System.Runtime.CompilerServices.RuntimeHelpers" } } })
+                    count++;
+        return count;
     }
 
     public static void WriteEmitted(string output, IReadOnlyList<MethodRecoveryResult> emitted, Skeleton skeleton,

@@ -300,6 +300,9 @@ public sealed class MethodDef
     public required MethodImplAttributes ImplAttributes { get; init; }
     public required int Slot { get; init; }
     public NativeImport? NativeImport { get; init; }
+    /// <summary>是否为 K5 补入的标准库声明（样本元数据中被裁剪，骨架按固定清单按需补出无体声明）。</summary>
+    public bool IsSupplemental { get; init; }
+    public string? SupplementalProvenance { get; init; }
     public TypeRef ReturnType { get; internal set; } = new PrimitiveRef("void");
     public IReadOnlyList<ParameterDef> Parameters { get; internal set; } = [];
     public IReadOnlyList<GenericParameterDef> GenericParameters { get; internal set; } = [];

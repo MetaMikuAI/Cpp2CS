@@ -135,6 +135,19 @@ public static class RecoverySession
             emittedMethods = published.Emitted.Count(r => !dependencyDefs.Contains(r.Method.Method)),
             emitFailures = published.Problems.Count(p => !dependencyDefs.Contains(p.Key.Method.Method)),
             partialMethods = published.PartialEmitted.Count,
+            supplementalDeclarations = skeleton.SupplementalMethods.Keys
+                .OrderBy(m => m.Owner.Assembly, StringComparer.Ordinal)
+                .ThenBy(m => m.Owner.FullName, StringComparer.Ordinal)
+                .ThenBy(m => m.Name, StringComparer.Ordinal)
+                .Select(m => new
+                {
+                    assembly = m.Owner.Assembly,
+                    owner = m.Owner.FullName,
+                    name = m.Name,
+                    signature = $"{m.ReturnType} {m.Owner.FullName}::{m.Name}({string.Join(", ", m.Parameters.Select(p => p.Type))})",
+                    provenance = m.SupplementalProvenance,
+                })
+                .ToArray(),
             inputs = new
             {
                 binary = facts.Model.Image.Sha256,

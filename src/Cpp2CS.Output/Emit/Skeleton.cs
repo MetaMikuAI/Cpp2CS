@@ -34,12 +34,41 @@ public sealed partial class Skeleton
     private readonly FieldDefinition[] fields;
     private readonly Dictionary<string, TypeDef> corlib = new();
     private readonly Dictionary<(ModuleDefinition, NativeImport), MethodDefinition> nativeImports = new();
+    private readonly Dictionary<MethodDef, MethodDefinition> supplementalMethods = new();
 
     public IReadOnlyList<AssemblyDefinition> Assemblies => assemblies;
+    public IReadOnlyDictionary<MethodDef, MethodDefinition> SupplementalMethods => supplementalMethods;
     public TypeDefinition Type(TypeDef type) => types[type.Index];
-    public MethodDefinition Method(MethodDef method) => methods[method.Index];
+    public MethodDefinition Method(MethodDef method) => method.IsSupplemental ? EnsureSupplementalMethod(method) : methods[method.Index];
     public FieldDefinition Field(FieldDef field) => fields[field.Index];
     public AssemblyDefinition Assembly(string imageName) => byImage[imageName];
+
+    /// <summary>将固定清单中在当前样本下可适用的补入声明提前挂入骨架（供对照器 --csharp 解析跨程序集引用）。</summary>
+    public void EnsureStandardSupplements(ManagedTypes managedTypes)
+    {
+        foreach (var method in StandardLibrarySupplements.Applicable(managedTypes))
+            EnsureSupplementalMethod(method.Method);
+    }
+
+    private MethodDefinition EnsureSupplementalMethod(MethodDef method)
+    {
+        lock (supplementalMethods)
+        {
+            if (supplementalMethods.TryGetValue(method, out var existing)) return existing;
+            var owner = types[method.Owner.Index];
+            var module = owner.Module;
+            var definition = new MethodDefinition(method.Name, (MethodAttributes)method.Attributes, Reference(module, method.ReturnType, owner, null))
+            {
+                ImplAttributes = (MethodImplAttributes)method.ImplAttributes,
+            };
+            foreach (var parameter in method.Parameters)
+                definition.Parameters.Add(new ParameterDefinition(parameter.Name, (ParameterAttributes)parameter.Attributes,
+                    Reference(module, parameter.Type, owner, definition)));
+            owner.Methods.Add(definition);
+            supplementalMethods.Add(method, definition);
+            return definition;
+        }
+    }
 
     /// <summary>应用已由原生包装核验的导入声明；不创建方法体。</summary>
     public void ApplyDeclarations(IEnumerable<Cpp2CS.Managed.MethodRecoveryResult> results)
@@ -426,7 +455,7 @@ public sealed partial class Skeleton
     public MethodReference Reference(ModuleDefinition module, MethodRef method, IGenericParameterProvider? typeContext, IGenericParameterProvider? methodContext)
     {
         if (method.Method.NativeImport is { } imported) return NativeReference(module, method.Method, imported);
-        var reference = module.ImportReference(methods[method.Method.Index]);
+        var reference = module.ImportReference(Method(method.Method));
         if (method.TypeArguments.Count > 0)
         {
             var host = new MethodReference(reference.Name, reference.ReturnType, Reference(module, method.DeclaringType, typeContext, methodContext))

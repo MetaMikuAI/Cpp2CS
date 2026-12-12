@@ -17,6 +17,7 @@ internal static class PublishStage
         var failedPartials = new Dictionary<MethodRecoveryResult, EmissionProblem>();
         var images = skeleton.Assemblies.ToDictionary(a => a.Name.Name, a => Skeleton.ImageFileName(a.MainModule.Name), StringComparer.OrdinalIgnoreCase);
         var installed = new Dictionary<MethodRecoveryResult, ManagedBody>();
+        var writtenSupplements = 0;
         PublishedMethods? previous = null;
         while (true)
         {
@@ -34,7 +35,15 @@ internal static class PublishStage
                 if (previous is not null) skeleton.Method(result.Method.Method).Body = stubs[result];
                 emitter.MarkUnrecovered(result.Method.Method, result.Entry);
             }
-            skeleton.Write(directory, previous is null ? null : changed.Select(r => r.Method.Method.Owner.Assembly).ToHashSet());
+            HashSet<string>? changedImages = null;
+            if (previous is not null)
+            {
+                changedImages = changed.Select(r => r.Method.Method.Owner.Assembly).ToHashSet();
+                if (skeleton.SupplementalMethods.Count != writtenSupplements)
+                    foreach (var supplemental in skeleton.SupplementalMethods.Keys) changedImages.Add(supplemental.Owner.Assembly);
+            }
+            skeleton.Write(directory, changedImages);
+            writtenSupplements = skeleton.SupplementalMethods.Count;
             // 写盘后读取 Cecil 分配的最终令牌；失败时只替换发生变化的体并重写所属程序集。
             var tokens = bodies.Keys
                 .ToDictionary(r => new PublishedCilVerifier.MethodToken(Skeleton.ImageFileName(r.Method.Method.Owner.Assembly),
