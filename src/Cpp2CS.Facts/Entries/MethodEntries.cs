@@ -38,9 +38,28 @@ public sealed class MethodEntries
             .Select(owner => new NativeMethodEntry(owner.Method, pair.Key)))
             .GroupBy(e => e.Instance.Method).Select(SelectDefinition).OrderBy(e => e.Instance.Method.Index);
 
+    /// <summary>
+    /// 泛型实例是否属于引用类型共用的共享实现（全部类型实参均为非完全共享的引用类型，即 object 那一份）。
+    /// 完全共享占位类型不算引用共享见证；含任一值类型实参的实例仅为该值类型特化。
+    /// </summary>
+    public static bool IsReferenceSharedWitness(MethodRef instance)
+    {
+        var hasArguments = false;
+        foreach (var argument in instance.TypeArguments)
+        {
+            hasArguments = true;
+            if (!ManagedTypes.IsReferenceType(argument) || FieldLayouts.IsFullyShared(argument)) return false;
+        }
+        foreach (var argument in instance.MethodArguments)
+        {
+            hasArguments = true;
+            if (!ManagedTypes.IsReferenceType(argument) || FieldLayouts.IsFullyShared(argument)) return false;
+        }
+        return hasArguments;
+    }
+
     public static NativeMethodEntry SelectDefinition(IEnumerable<NativeMethodEntry> candidates) => candidates
-        .OrderBy(e => e.Instance.TypeArguments.Concat(e.Instance.MethodArguments)
-            .Any(a => !ManagedTypes.IsReferenceType(a) || FieldLayouts.IsFullyShared(a)))
+        .OrderBy(e => !IsReferenceSharedWitness(e.Instance))
         .ThenBy(e => e.Address).ThenBy(e => NativeBindings.Key(e.Instance), StringComparer.Ordinal).First();
 
     /// <summary>方法实例的原生入口；没有时为 0。</summary>

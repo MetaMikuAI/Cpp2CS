@@ -210,6 +210,8 @@ public static class RecoverySession
             if (others.Length == 0) continue;
 
             var witnessFp = emitter.Fingerprint(r.Body!, EmissionPolicy.Recovered);
+            var witnessEntry = entries.FirstOrDefault(e => e.Address == r.Entry);
+            var hasReferenceSharedWitness = MethodEntries.IsReferenceSharedWitness(witnessEntry?.Instance ?? r.Method);
             var diffs = new List<string>();
             var uncheckedCount = 0;
 
@@ -223,6 +225,8 @@ public static class RecoverySession
                     uncheckedCount++;
                     continue;
                 }
+                if (MethodEntries.IsReferenceSharedWitness(other.Instance))
+                    hasReferenceSharedWitness = true;
                 var otherFp = checkEmitter.Fingerprint(otherBody, EmissionPolicy.Recovered);
                 if (!otherFp.AsSpan().SequenceEqual(witnessFp))
                     diffs.Add($"{other.Instance} @ 0x{other.Address:x}");
@@ -238,6 +242,20 @@ public static class RecoverySession
                     Holes = RecoveryHole.Collect([
                         .. r.Holes,
                         new RecoveryHole(r.Entry, $"各实例的方法体不同：{string.Join("；", diffs)}") { Code = "recovery.GenericInstanceMismatch" },
+                    ]),
+                    CheckedOtherInstances = others.Length,
+                    UncheckedInstances = uncheckedCount,
+                };
+            }
+            else if (uncheckedCount > 0 && !hasReferenceSharedWitness)
+            {
+                holedCount++;
+                updated = r with
+                {
+                    Body = null,
+                    Holes = RecoveryHole.Collect([
+                        .. r.Holes,
+                        new RecoveryHole(r.Entry, "见证是值类型实例，其余实例未核对") { Code = "recovery.GenericValueWitnessUnchecked" },
                     ]),
                     CheckedOtherInstances = others.Length,
                     UncheckedInstances = uncheckedCount,
