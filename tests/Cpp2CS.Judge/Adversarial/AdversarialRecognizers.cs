@@ -36,6 +36,7 @@ internal static class AdversarialRecognizers
         new F2WrongClassInit(),
         new WrongCheckOperand(),
         new InvertedCheckPolarity(),
+        new F6WrongAllocatedClass(),
     ];
 
     /// <summary>
@@ -1162,6 +1163,41 @@ internal static class AdversarialRecognizers
                     exExit,
                     [],
                     Credential(Id, region.Entry)));
+            }
+        }
+    }
+
+    /// <summary>对抗（F6 似是而非）：在真实的 ObjectNew 调用点上声明与实参 0 不一致的类操作数，检验应用器对 NewObject 类操作数的核对。</summary>
+    private sealed class F6WrongAllocatedClass : IRecognizer
+    {
+        public string Id => "adv.f6-wrong-allocated-class";
+        public string Family => "Adversarial";
+
+        public void Recognize(IVocabulary vocabulary, IFactSink sink)
+        {
+            foreach (var callId in vocabulary.Calls)
+            {
+                var info = vocabulary.Call(callId);
+                if (!info.IsDirect || info.ResolvedMethod is not null) continue;
+                var helper = vocabulary.Helper(callId);
+                if (helper is not { Kind: HelperKind.ObjectNew, Prototype: { } proto }) continue;
+                if (vocabulary.Argument(callId, 0) is not { } arg0
+                    || vocabulary.Entity(arg0) is not { Kind: MetadataEntityKind.Class, Type: { } realType })
+                    continue;
+
+                TypeRef? bogus = null;
+                for (var slot = 0; slot < 4 && bogus is null; slot++)
+                    if (vocabulary.ResolveVirtualSlot(realType, slot) is { } vm && !TypeRefs.Representations.Equals(vm.DeclaringType, realType))
+                        bogus = vm.DeclaringType;
+                bogus ??= new ByRefRef(realType);
+
+                var site = SiteRef.From(callId);
+                sink.Emit(new CallFact(
+                    callId,
+                    new RuntimeOpCallIdentity(new RuntimeOp(OpKind.NewObject, bogus)),
+                    CPrototypeSignatureSpec.FromHelperPrototype(proto),
+                    DoesNotReturn: false,
+                    Credential(Id, site)));
             }
         }
     }

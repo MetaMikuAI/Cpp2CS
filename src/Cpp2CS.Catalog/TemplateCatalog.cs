@@ -1,6 +1,7 @@
 using Cpp2CS.Catalog.F1;
 using Cpp2CS.Catalog.F2;
 using Cpp2CS.Catalog.F3;
+using Cpp2CS.Catalog.F6;
 using Cpp2CS.Kernel.Vocabulary;
 
 namespace Cpp2CS.Catalog;
@@ -26,5 +27,8 @@ public static class TemplateCatalog
         new BoundsCheckRecognizer(),
         new ThrowIfRecognizer(),
         new ThrowHelperRecognizer(),
+
+        // F6: 分配与构造
+        new ObjectNewRecognizer(),
     ];
 }

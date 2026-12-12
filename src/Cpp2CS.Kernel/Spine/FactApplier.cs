@@ -668,7 +668,10 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             reason = $"调用点已有目标 {callG.Resolved}，与新目标 {targetResolved} 冲突";
             return RuleDecisionStatus.Rejected;
         }
-        if (callG.Op is not null && targetOp is not null && !Equals(callG.Op, targetOp))
+        var monotonicOpRefinement = callG.Op is { Operand: null } existingOp
+            && targetOp is { Operand: not null }
+            && existingOp.Kind == targetOp.Kind;
+        if (callG.Op is not null && targetOp is not null && !Equals(callG.Op, targetOp) && !monotonicOpRefinement)
         {
             reason = $"调用点已有操作 {callG.Op}，与新操作 {targetOp} 冲突";
             return RuleDecisionStatus.Rejected;
