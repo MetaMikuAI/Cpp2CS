@@ -37,6 +37,8 @@ public sealed class TargetDataLayout
 
     public InstructionSet InstructionSet { get; }
     public TargetAbi TargetAbi { get; }
+    /// <summary>派生类实例字段是否复用基类的尾部对齐填充（Itanium C++ ABI 为 true，MSVC C++ ABI 为 false）。</summary>
+    public bool ReusesBaseTailPadding => TargetAbi == TargetAbi.Itanium;
     public int PointerSize { get; }
     public int ObjectHeaderSize => ObjectHeaderPointers * PointerSize;
     public int PointerBits => PointerSize * 8;

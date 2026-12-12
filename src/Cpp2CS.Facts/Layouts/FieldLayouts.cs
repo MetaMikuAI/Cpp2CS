@@ -90,7 +90,9 @@ public sealed class FieldLayouts : ITypeLayouts
         var inherited = parent is null ? null : InstanceOf(parent, preferMetadata);
         var references = inherited?.References ?? false;
         if (parent is not null && inherited is not { Area.Size: >= 0 }) return new(Area.Unknown, references, false);
-        var actual = inherited?.Area.Actual ?? DataLayout.ObjectHeaderSize;
+        var actual = inherited is null
+            ? DataLayout.ObjectHeaderSize
+            : DataLayout.ReusesBaseTailPadding ? inherited.Area.Actual : inherited.Area.Size;
         var alignment = parent is null ? DataLayout.PointerSize : definition.IsValueType ? 1 : inherited!.Area.Alignment;
         var fields = definition.Fields.Where(f => !f.IsStatic).ToArray();
         var packing = Math.Max(definition.PackingSize, 0);
