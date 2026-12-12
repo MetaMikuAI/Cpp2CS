@@ -193,7 +193,7 @@ public sealed class X64CodeMap : IFunctionDirectory
             referenced.TryAdd(target, how);
         }
 
-        // 仅解码已证实函数体内的指令，避免在变长指令空隙字节上失步误报。
+        // 仅解码已证实函数体内的指令，避免在变长指令空隙字节或 PE 内嵌跳转表数据上失步误报。
         void ScanSegment(ulong segStart, ulong segEnd, CodeFunction owner)
         {
             var bytes = SectionSlice(segStart, segEnd);
@@ -201,10 +201,22 @@ public sealed class X64CodeMap : IFunctionDirectory
             var reader = new ByteArrayCodeReader(bytes.ToArray());
             var decoder = Decoder.Create(64, reader, segStart);
             var end = segStart + (ulong)bytes.Length;
+            var isPe = image.Format == BinaryFormat.Pe64;
+            var sawImageBase = false;
             while (decoder.IP < end)
             {
                 decoder.Decode(out var ins);
                 if (ins.IsInvalid || ins.Length == 0) break;
+                if (isPe)
+                {
+                    if (ins.Mnemonic == Mnemonic.Lea && ins.IsIPRelativeMemoryOperand && ins.IPRelativeMemoryAddress == image.PreferredBase)
+                        sawImageBase = true;
+                    else if (sawImageBase && ins.MemoryBase != Register.None && ins.MemoryIndex != Register.None && ins.MemoryDisplSize >= 4)
+                    {
+                        var tableAddr = unchecked(image.PreferredBase + ins.MemoryDisplacement32);
+                        if (tableAddr > ins.NextIP && tableAddr < end) end = tableAddr;
+                    }
+                }
                 if (ins.Mnemonic == Mnemonic.Call && ins.Op0Kind is IcedOpKind.NearBranch64 or IcedOpKind.NearBranch32 or IcedOpKind.NearBranch16)
                     Candidate(ins.NearBranchTarget, "call");
                 else if (ins.Mnemonic == Mnemonic.Jmp && ins.Op0Kind is IcedOpKind.NearBranch64 or IcedOpKind.NearBranch32 or IcedOpKind.NearBranch16)

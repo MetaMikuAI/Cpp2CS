@@ -220,6 +220,17 @@ internal sealed partial class X64LiftEmitter
                     return TryWriteOperand(0, PackLanes([d0, d1]));
                 }
 
+            case Mnemonic.Cvtdq2ps:
+                {
+                    if (!TryReadOperand(1, 128, out var srcRaw)) return false;
+                    var src = SaveTemp(srcRaw);
+                    var f0 = new Ir.Convert(ConvKind.SIntToFloat, Slice(src, 0, 32), 32);
+                    var f1 = new Ir.Convert(ConvKind.SIntToFloat, Slice(src, 32, 32), 32);
+                    var f2 = new Ir.Convert(ConvKind.SIntToFloat, Slice(src, 64, 32), 32);
+                    var f3 = new Ir.Convert(ConvKind.SIntToFloat, Slice(src, 96, 32), 32);
+                    return TryWriteOperand(0, PackLanes([f0, f1, f2, f3]));
+                }
+
             case Mnemonic.Cvttpd2dq:
             case Mnemonic.Cvtpd2dq:
                 {

@@ -124,6 +124,8 @@ public sealed class X64CodeScan : ICodeScan
         if (function.Region == CodeRegion.Plt) return (list, default, escaping);
 
         var infoFactory = new InstructionInfoFactory();
+        var isPe = map.Image.Format == BinaryFormat.Pe64;
+        var imageBase = map.Image.PreferredBase;
         void ScanSegment(ulong segStart, ulong segEnd)
         {
             var bytes = map.Slice(segStart, segEnd);
@@ -132,12 +134,25 @@ public sealed class X64CodeScan : ICodeScan
             var reader = new ByteArrayCodeReader(bytes.ToArray());
             var decoder = Decoder.Create(64, reader, segStart);
             var end = segStart + (ulong)bytes.Length;
+            var sawImageBase = false;
 
             while (decoder.IP < end)
             {
                 decoder.Decode(out var ins);
                 if (ins.IsInvalid || ins.Length == 0) break;
                 var pc = ins.IP;
+
+                // MSVC 常将 RVA 跳转表及字节索引表内嵌在函数尾部的 .pdata 范围内；发现指向函数尾部的内嵌表时截断线性扫描。
+                if (isPe)
+                {
+                    if (ins.Mnemonic == Mnemonic.Lea && ins.IsIPRelativeMemoryOperand && ins.IPRelativeMemoryAddress == imageBase)
+                        sawImageBase = true;
+                    else if (sawImageBase && ins.MemoryBase != Register.None && ins.MemoryIndex != Register.None && ins.MemoryDisplSize >= 4)
+                    {
+                        var tableAddr = unchecked(imageBase + ins.MemoryDisplacement32);
+                        if (tableAddr > ins.NextIP && tableAddr < end) end = tableAddr;
+                    }
+                }
 
                 switch (ins.Mnemonic)
                 {
