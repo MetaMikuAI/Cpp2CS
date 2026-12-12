@@ -22,8 +22,8 @@ internal sealed partial class StructAbi(WorldIndex index)
         try { native = Classifier.Classify(method); }
         catch (NotSupportedException e)
         {
-            if (frontendAbi.Classify(method, out _) is not null)
-                throw new InvalidDataException($"对照器错误 ABI 单边分类：{method}：独立侧拒绝 {e.Message}");
+            // K7 第 12 处：独立分类器拒绝分类（不支持的类型，如代入完全共享占位类型的定长泛型结构）时判不可检查，不算对照器错误；
+            // 两边都给出分类而结果不同时仍在下方核对中判对照器错误。
             throw new Unsupported($"独立 ABI：{e.Message}");
         }
         var managed = frontendAbi.Classify(method, out var problem)
