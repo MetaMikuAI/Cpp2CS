@@ -84,6 +84,7 @@ internal sealed class CallMemoryEffects(Func<Call, CallShape> shapes, IManagedAb
         if (shape.Signature is { } signature) return signature.StackSize;
         // 原始 SSA 尚未提升为运行时操作；完整的固定寄存器原型同样证明没有栈实参。
         if (call is { Kind: CallKind.Direct, Op: null, Target: Const target } && nativePrototype?.Invoke(target.Value) is { HelperPrototype: not null } known
+            && known.HelperPrototype.ParameterCount <= abi.Convention.IntegerArguments.Length
             && call.Sources.AsSpan().SequenceEqual(known.Reads)) return 0;
         return settled && !requireProof ? 0 : null;
     }

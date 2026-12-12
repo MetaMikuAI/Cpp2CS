@@ -76,6 +76,14 @@ internal sealed class MethodEnvironment(MethodRef method, MachineSignature signa
         var shape = Shape(call);
         if (shape.IsRuntime)
             return storage == shapes.Abi.Convention.IntegerResults[0] || call.Results.Length == 1 ? syms.Result(call, 0, shapes.Facts.ImageContract.PointerBits) : null;
+        if (shapes.Abi.Convention.ResultBufferReturnedInIntegerResult
+            && shapes.Abi.Convention.IntegerResults.Length > 0
+            && storage == shapes.Abi.Convention.IntegerResults[0]
+            && call.Op?.Kind is not (OpKind.InvokeGeneric or OpKind.InvokeVirtualGeneric or OpKind.InvokeConstrainedGeneric)
+            && shape.Signature?.Return is { Transfer: Transfer.ResultBuffer, Size: > 0 } retBuf
+            && retBuf.PointerArgumentIndex(call, shapes.Abi.DataLayout) is >= 0 and var bufIdx
+            && bufIdx < arguments.Count)
+            return arguments[bufIdx];
         if (shape.Signature?.Return is not { Transfer: Transfer.Value } result) return null;
         foreach (var piece in result.Pieces)
             if (piece.Register == storage)

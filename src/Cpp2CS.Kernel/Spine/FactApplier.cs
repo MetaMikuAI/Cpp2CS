@@ -666,13 +666,23 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 if (piece.Register.Bank is not (Bank.Gpr or Bank.Vec)) continue;
                 if (seenReads.Add(piece.Register)) expectedReads.Add((piece.Register, piece.Width));
             }
-            if (!callG.IsTail && !fact.DoesNotReturn && machineSig.Return is { Transfer: Transfer.Value } ret)
+            if (!callG.IsTail && !fact.DoesNotReturn)
             {
-                var seenRes = new HashSet<Storage>();
-                foreach (var piece in ret.Pieces)
+                if (machineSig.Return is { Transfer: Transfer.Value } ret)
                 {
-                    if (piece.Register.Bank is Bank.Gpr or Bank.Vec && seenRes.Add(piece.Register))
-                        expectedResults.Add(piece.Register);
+                    var seenRes = new HashSet<Storage>();
+                    foreach (var piece in ret.Pieces)
+                    {
+                        if (piece.Register.Bank is Bank.Gpr or Bank.Vec && seenRes.Add(piece.Register))
+                            expectedResults.Add(piece.Register);
+                    }
+                }
+                else if (snapshot.Abi.Convention.ResultBufferReturnedInIntegerResult
+                    && managedSpec.Form is ManagedSignatureForm.Standard or ManagedSignatureForm.Constrained
+                    && machineSig.Return is { Transfer: Transfer.ResultBuffer, Size: > 0 }
+                    && snapshot.Abi.Convention.IntegerResults.Length > 0)
+                {
+                    expectedResults.Add(snapshot.Abi.Convention.IntegerResults[0]);
                 }
             }
         }

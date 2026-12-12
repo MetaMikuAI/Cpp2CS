@@ -142,6 +142,60 @@ public sealed class X64Machine : IInstructionLifter
         LowHalfPreserved = [],
     };
 
+    /// <summary>Microsoft x64 (Win64) 调用约定（设计图纸 5.3）：rcx/rdx/r8/r9 与 xmm0–3 按位置共享 4 槽、返回地址在栈上、无红区、32 字节影子空间、xmm6–15 保存、sret 同时在 rax 返回。</summary>
+    public static CallingConvention CreateWin64Convention() => new()
+    {
+        StackPointer = X64Registers.GprRsp,
+        FramePointer = X64Registers.GprRbp,
+        ReturnLink = null,
+        RedZoneSize = 0,
+        ShadowSpaceSize = 32,
+        PositionalSlots = true,
+        // MSVC Win64：窄于 32 位的整数实参与返回值高位均不保证扩展
+        NarrowArgumentExtension = NarrowIntegerExtension.None,
+        NarrowReturnExtension = NarrowIntegerExtension.None,
+        ResultBufferReturnedInIntegerResult = true,
+        PreservedIntegers =
+        [
+            X64Registers.GprRbx,
+            X64Registers.GprRbp,
+            X64Registers.GprRdi,
+            X64Registers.GprRsi,
+            Storage.Gpr(X64Registers.R12),
+            Storage.Gpr(X64Registers.R13),
+            Storage.Gpr(X64Registers.R14),
+            Storage.Gpr(X64Registers.R15),
+        ],
+        PreservedVectors = Enumerable.Range(6, 10).Select(Storage.Vec).ToArray(),
+        // Win64 大结构返回值占用 rcx，会将实例方法的 this 后移至 rdx，故未知返回类型时不能固定假定接收者在 rcx
+        UnboundReceiver = null,
+        IntegerArguments =
+        [
+            X64Registers.GprRcx,
+            X64Registers.GprRdx,
+            Storage.Gpr(X64Registers.R8),
+            Storage.Gpr(X64Registers.R9),
+        ],
+        FloatArguments = Enumerable.Range(0, 4).Select(Storage.Vec).ToArray(),
+        // Win64 没有独立的间接结果寄存器，大结构返回缓冲区占用首个参数槽 rcx
+        IndirectResult = null,
+        IntegerResults = [X64Registers.GprRax],
+        FloatResults = [Storage.Vec(0)],
+        Clobbered =
+        [
+            X64Registers.GprRax,
+            X64Registers.GprRcx,
+            X64Registers.GprRdx,
+            Storage.Gpr(X64Registers.R8),
+            Storage.Gpr(X64Registers.R9),
+            Storage.Gpr(X64Registers.R10),
+            Storage.Gpr(X64Registers.R11),
+            .. Enumerable.Range(0, 6).Select(Storage.Vec),
+            Storage.Flags,
+        ],
+        LowHalfPreserved = [],
+    };
+
     public int Lift(ulong address, List<Stmt> output) => X64Lifter.Lift(Image, address, output);
 
     public bool HasGlobalDataReference(ulong start, ulong end)

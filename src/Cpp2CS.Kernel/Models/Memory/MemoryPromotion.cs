@@ -145,6 +145,24 @@ internal sealed class MemoryPromotion
         };
     }
 
+    /// <summary>大结构返回缓冲区同时由首个整数结果寄存器返回时，返回该结果变量与缓冲区地址实参的对应关系。</summary>
+    private (Variable Variable, Expr BufferExpr)? ResultBufferReturn(Call call)
+    {
+        if (!abi.Convention.ResultBufferReturnedInIntegerResult
+            || call.Kind is CallKind.Tail or CallKind.TailIndirect
+            || call.Op?.Kind is OpKind.InvokeGeneric or OpKind.InvokeVirtualGeneric or OpKind.InvokeConstrainedGeneric
+            || abi.Convention.IntegerResults.Length == 0)
+            return null;
+        var shape = shapes(call);
+        if (shape.IsRuntime || shape.Signature?.Return is not { Transfer: Transfer.ResultBuffer, Size: > 0 } ret)
+            return null;
+        var bufIdx = ret.PointerArgumentIndex(call, abi.DataLayout);
+        if (bufIdx < 0 || bufIdx >= call.Arguments.Length) return null;
+        var resIdx = Array.IndexOf(call.Results, abi.Convention.IntegerResults[0]);
+        if (resIdx < 0 || resIdx >= call.Defines.Length || call.Defines[resIdx] is not { } variable) return null;
+        return (variable, call.Arguments[bufIdx]);
+    }
+
     // ---- 收集 ----
 
     private MemoryLayout Partition()
@@ -157,7 +175,11 @@ internal sealed class MemoryPromotion
         IndexIncomingPointers();
         foreach (var block in function.Blocks)
             foreach (var statement in block.Statements)
+            {
                 if (statement is Define define) definitions[define.Target] = define.Value;
+                else if (statement is Call call && ResultBufferReturn(call) is { } retBuf)
+                    definitions[retBuf.Variable] = retBuf.BufferExpr;
+            }
         foreach (var block in function.Blocks)
         {
             long? blockUnboundSp = null;

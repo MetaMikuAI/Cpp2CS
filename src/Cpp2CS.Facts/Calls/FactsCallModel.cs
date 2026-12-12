@@ -53,8 +53,17 @@ public sealed class FactsCallModel : ICallModel
         return cache[target] = signature;
     }
 
-    private CallSignature? Metadata(AbiSignature? signature, string source) => signature is null ? null
-        : new(signature.Reads, signature.Results, source) { MethodInfo = abi.MethodInfoPiece(signature)?.Register };
+    private CallSignature? Metadata(AbiSignature? signature, string source)
+    {
+        if (signature is null) return null;
+        var results = signature.Results;
+        if (results.Length == 0 && convention.ResultBufferReturnedInIntegerResult
+            && signature.Return is { Passing: Passing.Indirect, Type: var returnType }
+            && !SharedTypes.IsVariableSized(returnType)
+            && convention.IntegerResults.Length > 0)
+            results = [convention.IntegerResults[0]];
+        return new(signature.Reads, results, source) { MethodInfo = abi.MethodInfoPiece(signature)?.Register };
+    }
 
     private CallSignature? Registered(CodeEntry[] entries)
     {

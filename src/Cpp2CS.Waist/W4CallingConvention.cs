@@ -38,6 +38,8 @@ public sealed class CallingConvention
     public NarrowIntegerExtension NarrowArgumentExtension { get; init; } = NarrowIntegerExtension.None;
     /// <summary>窄于 32 位的整数返回值高位是否由被调用方按有无符号扩展至 32 位。</summary>
     public NarrowIntegerExtension NarrowReturnExtension { get; init; } = NarrowIntegerExtension.None;
+    /// <summary>经隐藏指针传递大结构返回缓冲区（sret）时，被调用方是否同时在首个整数结果寄存器返回该缓冲区指针（Win64 为 true，AAPCS64 为 false）。</summary>
+    public bool ResultBufferReturnedInIntegerResult { get; init; }
     /// <summary>被调用者在所有出口完整保留的通用寄存器。</summary>
     public IReadOnlyList<Storage> PreservedIntegers { get; init; } = [];
     /// <summary>被调用者在所有出口完整保留的向量寄存器（如 Win64 的 XMM6–XMM15）。</summary>
