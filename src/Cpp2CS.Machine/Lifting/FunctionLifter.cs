@@ -135,6 +135,7 @@ public sealed class FunctionLifter
     public LiftedFunction Lift(MachineFunction function, Expr? returnValue, ReturnPiece[]? returnPieces, bool simplify, bool promoteFrameSlots)
     {
         if (InlinesClosures && !promoteFrameSlots) new ClosureInlining(cfg, IsClosure, IsOutlinedHelper, Machine.Convention).Run(function);
+        EliminateConstantStackProbes(function, Machine.StackGuard, Machine.Convention.StackPointer);
         var errors = Lowering.BuildRegisters(function, Machine.Convention, calls, out var dominators, returnValue, returnPieces);
         if (errors.Count > 0) return new(function, errors.Select(e => "构建: " + e).ToList());
         // 参数使用证明需要原始 SSA，不能先删除未使用的读取或简化分支。
@@ -170,6 +171,92 @@ public sealed class FunctionLifter
             }
         return changed;
     }
+
+    /// <summary>
+    /// 按 W9 栈帧探测契约消去常量大小的大栈帧探测调用：
+    /// 仅当调用前承载帧大小的寄存器在同一基本块中确定为正整数常量，且紧随其后即为 sp = sp - sizeReg 的帧分配时，
+    /// 将探测调用替换为 Nop（不产生调用事件）；动态栈分配保持原调用留洞。
+    /// </summary>
+    private static void EliminateConstantStackProbes(MachineFunction function, IStackGuardContract stackGuard, Storage stackPointer)
+    {
+        if (stackGuard.StackProbeSizeRegister is not { } sizeReg)
+            return;
+        foreach (var block in function.Blocks)
+        {
+            for (var i = 0; i < block.Statements.Count; i++)
+            {
+                if (block.Statements[i] is not Call { Kind: CallKind.Direct, Op: null, Target: Const target } call)
+                    continue;
+                if (!HasConstantSizeBefore(block, i, sizeReg))
+                    continue;
+                if (!IsFollowedByStackSubtract(block, i, stackPointer, sizeReg))
+                    continue;
+                if (!stackGuard.IsStackProbe(target.Value))
+                    continue;
+                block.Statements[i] = new Nop(call.Address, "stack probe");
+            }
+        }
+    }
+
+    private static bool HasConstantSizeBefore(Block block, int callIndex, Storage sizeReg)
+    {
+        for (var j = callIndex - 1; j >= 0; j--)
+        {
+            switch (block.Statements[j])
+            {
+                case Call:
+                    return false;
+                case Assign assign when assign.Target == sizeReg:
+                    var simplified = Ir.Fold.Simplify(assign.Value);
+                    return simplified is Const { Value: > 0 and <= 0x1000_0000 };
+            }
+        }
+        return false;
+    }
+
+    private static bool IsFollowedByStackSubtract(Block block, int callIndex, Storage stackPointer, Storage sizeReg)
+    {
+        var searchBlock = block;
+        var startIndex = callIndex + 1;
+        if (startIndex >= block.Statements.Count)
+        {
+            if (block.NormalSuccessorCount != 1) return false;
+            var succ = block.Successors[0];
+            if (succ.Predecessors.Count != 1) return false;
+            searchBlock = succ;
+            startIndex = 0;
+        }
+
+        ulong? subAddr = null;
+        var temps = new Dictionary<Storage, Expr>();
+        for (var j = startIndex; j < searchBlock.Statements.Count; j++)
+        {
+            var stmt = searchBlock.Statements[j];
+            if (stmt is Nop) continue;
+            if (subAddr is not null && stmt.Address != subAddr.Value)
+                return false;
+            subAddr ??= stmt.Address;
+            if (stmt is not Assign assign)
+                return false;
+            if (assign.Target.Bank == Bank.Temp)
+            {
+                temps[assign.Target] = SubstituteTemps(assign.Value, temps);
+                continue;
+            }
+            if (assign.Target == stackPointer)
+            {
+                var rhs = SubstituteTemps(assign.Value, temps);
+                return rhs is Binary { Op: BinOp.Sub, Left: Read { Storage: var lhs }, Right: Read { Storage: var rhsReg } }
+                    && lhs == stackPointer && rhsReg == sizeReg;
+            }
+            if (assign.Target.Bank != Bank.Flags)
+                return false;
+        }
+        return false;
+    }
+
+    private static Expr SubstituteTemps(Expr expr, Dictionary<Storage, Expr> temps) =>
+        temps.Count == 0 ? expr : ExprMap.Map(expr, e => e is Read r && temps.TryGetValue(r.Storage, out var val) ? val : null);
 
     /// <summary>常量内存 address 处 width 位的值；不是常量内存返回 null。</summary>
     public ulong? ConstantAt(ulong address, int width) => Machine.ImageContract.ConstantAt(address, width);

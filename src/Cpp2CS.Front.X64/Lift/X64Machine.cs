@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Cpp2CS.Ir;
 using Iced.Intel;
 
@@ -89,15 +90,134 @@ public sealed class SysVX64PlatformImports : IPlatformImports
     }
 }
 
-/// <summary>Windows x64 (MSVC /GS) 栈保护契约（W9）：TEB 为 gs_base，金丝雀取自 LoadConfig SecurityCookie 槽，校验失败调用 __security_check_cookie / __report_gsfailure。</summary>
-public sealed class Win64StackGuard(ulong? securityCookieSlot) : IStackGuardContract
+/// <summary>Windows x64 (MSVC /GS 与 __chkstk) 栈保护与栈帧探测契约（W9）：TEB 为 gs_base，金丝雀取自 LoadConfig SecurityCookie 槽，校验失败调用 __security_check_cookie / __report_gsfailure，大栈帧探测通过 rax 传入帧大小并按 4KB 页步进探测 TEB StackLimit (gs:[0x10])。</summary>
+public sealed class Win64StackGuard(ImageDocument image, ulong? securityCookieSlot) : IStackGuardContract
 {
+    private const ulong TebStackLimitOffset = 0x10;
+    private const ulong PageSize = 0x1000;
+    private const ulong NegPageSize = unchecked((ulong)-(long)PageSize);
+    private const int MaxProbeInstructions = 40;
+    private const ulong MaxProbeBytes = 160;
+    private readonly ConcurrentDictionary<ulong, bool> stackProbeCache = new();
+
     public bool IsThreadPointer(Expr value) => value is Intrinsic { Name: "gs_base", Arguments.Length: 0 };
 
     public bool IsGuardLoad(Expr expression) => securityCookieSlot is { } slot
         && expression is Load { Width: 64, Address: Const address } && address.Value == slot;
 
     public bool IsFailureImport(string importSymbol) => importSymbol is "__security_check_cookie" or "__report_gsfailure";
+
+    public Storage? StackProbeSizeRegister => X64Registers.GprRax;
+
+    public bool IsStackProbe(ulong target) => stackProbeCache.GetOrAdd(target, CheckStackProbe);
+
+    /// <summary>
+    /// 按提升后的 IR 语义识别 Win64 __chkstk（不依赖符号表、不看原始字节模式）：
+    /// 须为短小无调用的叶函数，保留 rax 且不写全局常量地址，读取 TEB StackLimit (gs_base + 0x10)，
+    /// 用 rax 参与减法计算目标栈界，存在向回分支并按页步长 (0x1000) 探测栈页后返回。
+    /// </summary>
+    private bool CheckStackProbe(ulong entry)
+    {
+        if (!image.IsExecutable(entry)) return false;
+
+        var stmts = new List<Stmt>();
+        var instructionAddresses = new HashSet<ulong>();
+        var branchTargets = new List<ulong>();
+        var pc = entry;
+        var maxTarget = entry;
+        var reachedReturn = false;
+        var readsStackLimit = false;
+        var subtractsSizeReg = false;
+        var stepsByPage = false;
+        var hasProbeStore = false;
+        var hasBackwardBranch = false;
+
+        for (var count = 0; count < MaxProbeInstructions && pc - entry < MaxProbeBytes; count++)
+        {
+            var start = stmts.Count;
+            var len = X64Lifter.Lift(image, pc, stmts);
+            if (len <= 0) return false;
+            instructionAddresses.Add(pc);
+
+            var sawReturnHere = false;
+            var temps = new Dictionary<Storage, Expr>();
+            for (var i = start; i < stmts.Count; i++)
+            {
+                var stmt = stmts[i];
+                switch (stmt)
+                {
+                    case Call or IndirectJump or Opaque or Trap or Fence or OrderedAccess:
+                        return false;
+                    case Assign assign when assign.Target.Bank == Bank.Temp:
+                        temps[assign.Target] = SubstituteTemps(assign.Value, temps);
+                        break;
+                    case Assign assign when assign.Target == X64Registers.GprRax:
+                        return false;
+                    case Store store:
+                        var storeTarget = SubstituteTemps(store.Target, temps);
+                        if (storeTarget is Const) return false;
+                        if (!ExprMap.Walk(storeTarget).Any(static e => e is Read { Storage: var s } && s == X64Registers.GprRsp))
+                            hasProbeStore = true;
+                        break;
+                    case Branch branch:
+                        if (branch.Target < entry || branch.Target >= entry + MaxProbeBytes) return false;
+                        branchTargets.Add(branch.Target);
+                        if (branch.Target > maxTarget) maxTarget = branch.Target;
+                        if (branch.Target <= stmt.Address) hasBackwardBranch = true;
+                        break;
+                    case Jump jump:
+                        if (jump.Target < entry || jump.Target >= entry + MaxProbeBytes) return false;
+                        branchTargets.Add(jump.Target);
+                        if (jump.Target > maxTarget) maxTarget = jump.Target;
+                        if (jump.Target <= stmt.Address) hasBackwardBranch = true;
+                        break;
+                    case Return:
+                        sawReturnHere = true;
+                        break;
+                }
+
+                foreach (var operand in ExprMap.Operands(stmt))
+                {
+                    foreach (var expr in ExprMap.Walk(SubstituteTemps(operand, temps)))
+                    {
+                        if (expr is Load
+                            {
+                                Width: 64,
+                                Address: Binary { Op: BinOp.Add, Left: var tp, Right: Const { Value: TebStackLimitOffset } },
+                            } && IsThreadPointer(tp))
+                            readsStackLimit = true;
+
+                        if (expr is Binary { Op: BinOp.Sub, Right: Read { Storage: var subReg } }
+                            && subReg == X64Registers.GprRax)
+                            subtractsSizeReg = true;
+
+                        if (expr is Binary { Op: BinOp.Add, Right: Const { Value: NegPageSize } }
+                            or Binary { Op: BinOp.Sub, Right: Const { Value: PageSize } })
+                            stepsByPage = true;
+                    }
+                }
+            }
+
+            pc += (ulong)len;
+            if (sawReturnHere && pc > maxTarget)
+            {
+                reachedReturn = true;
+                break;
+            }
+        }
+
+        if (!reachedReturn || !readsStackLimit || !subtractsSizeReg || !stepsByPage || !hasProbeStore || !hasBackwardBranch)
+            return false;
+
+        foreach (var target in branchTargets)
+            if (!instructionAddresses.Contains(target))
+                return false;
+
+        return true;
+    }
+
+    private static Expr SubstituteTemps(Expr expr, Dictionary<Storage, Expr> temps) =>
+        temps.Count == 0 ? expr : ExprMap.Map(expr, e => e is Read r && temps.TryGetValue(r.Storage, out var val) ? val : null);
 }
 
 /// <summary>Windows x64 (MSVC CRT + Win32) 平台导入契约（W6）。</summary>
@@ -170,7 +290,7 @@ public sealed class X64Machine : IInstructionLifter
                 JumpTableEntryEncoding.RelativeToTable,
                 JumpTableEntryEncoding.ScaledOffsetFromAnchor,
                 JumpTableEntryEncoding.DirectAddress);
-            StackGuard = new Win64StackGuard(imageContract.Image.WindowsLoader?.SecurityCookieSlot);
+            StackGuard = new Win64StackGuard(imageContract.Image, imageContract.Image.WindowsLoader?.SecurityCookieSlot);
             PlatformImports = Win64PlatformImports.Instance;
         }
         else
