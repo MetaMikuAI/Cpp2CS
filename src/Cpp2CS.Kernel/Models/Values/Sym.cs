@@ -47,14 +47,18 @@ public sealed class UndefSym(int width) : Sym(width)
     public override string ToString() => $"undef:{Width}";
 }
 
-/// <summary>模型表达不了的值，带原因；下降时成为洞。</summary>
-public sealed class UnknownSym(string reason, int width) : Sym(width)
+/// <summary>未知符号的结构化来源种类；用于内核判定，不依赖诊断文字。</summary>
+public enum UnknownKind : byte { Other, UnboundEntry, MissingDefinition }
+
+/// <summary>模型表达不了的值，带原因与结构化来源种类；下降时成为洞。</summary>
+public sealed class UnknownSym(string reason, int width, UnknownKind kind = UnknownKind.Other) : Sym(width)
 {
     public string Reason { get; } = reason;
-    internal UnknownSym(string reason, int width, Expr? source) : this(reason, width) => Source = source;
+    public UnknownKind Kind { get; } = kind;
+    internal UnknownSym(string reason, int width, Expr? source, UnknownKind kind = UnknownKind.Other) : this(reason, width, kind) => Source = source;
     internal Expr? Source { get; }
-    public override bool Equals(object? obj) => obj is UnknownSym o && o.Reason == Reason && o.Width == Width && o.Source == Source;
-    public override int GetHashCode() => HashCode.Combine(4, Reason, Width, Source);
+    public override bool Equals(object? obj) => obj is UnknownSym o && o.Reason == Reason && o.Width == Width && o.Kind == Kind && o.Source == Source;
+    public override int GetHashCode() => HashCode.Combine(4, Reason, Width, Kind, Source);
     public override string ToString() => $"unknown<{Reason}>";
 }
 

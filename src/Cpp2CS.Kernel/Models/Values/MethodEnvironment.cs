@@ -41,7 +41,7 @@ internal sealed class MethodEnvironment(MethodRef method, MachineSignature signa
         { Transfer: Transfer.Reference } => syms.Arg(value.Index, piece.Width),
         { Transfer: Transfer.Copy } => syms.Local(LocalSpace.Copy(value.Index), 0),
         { Transfer: Transfer.ResultBuffer } => syms.Local(LocalSpace.Result, 0),
-        _ => syms.Unknown($"入口 {piece.Register}", piece.Width),
+        _ => syms.Unknown($"入口 {piece.Register}", piece.Width, UnknownKind.UnboundEntry),
     };
 
     private Sym NarrowExtendedArgument(SymTable syms, MachineValue value, AbiPiece piece)

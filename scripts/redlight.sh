@@ -356,6 +356,15 @@ if catalog_src.is_dir():
             if cid not in catalog_entries:
                 add_violation(rel, lineno, 6, f"识别器引用的目录项 id '{cid}' 在 catalog/ 中不存在")
 
+# --- Rule 7: Kernel logic must not inspect diagnostic .Reason strings ---
+reason_check_re = re.compile(r"\.Reason\s*\.\s*(?:StartsWith|EndsWith|Contains)\b")
+for _, cs_file in iter_cs_files(["Cpp2CS.Kernel"]):
+    rel = cs_file.relative_to(root)
+    lines = strip_comments_preserve_lines(cs_file.read_text(encoding="utf-8"))
+    for lineno, line in enumerate(lines, start=1):
+        if reason_check_re.search(line):
+            add_violation(rel, lineno, 7, "Kernel 不允许按诊断文字 .Reason 做 StartsWith/EndsWith/Contains 判断")
+
 if violations:
     for v in violations:
         print(v)

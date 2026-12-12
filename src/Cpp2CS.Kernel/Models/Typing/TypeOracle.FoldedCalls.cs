@@ -390,8 +390,7 @@ public sealed partial class TypeOracle
                     return false;
                 case UnknownSym u:
                     if (u.Source is Use { Variable.Version: < 0 }) return false;
-                    if (u.Reason.StartsWith("入口 ", StringComparison.Ordinal)
-                        || u.Reason.EndsWith(" 没有定义", StringComparison.Ordinal))
+                    if (u.Kind is UnknownKind.UnboundEntry or UnknownKind.MissingDefinition)
                         return false;
                     return true;
                 case SliceSym slice:

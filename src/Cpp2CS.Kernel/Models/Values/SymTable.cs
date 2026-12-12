@@ -49,8 +49,8 @@ public sealed partial class SymTable
 
     public Sym Zero(int width) => Const(0, width);
     public Sym Undef(int width) => Intern(new UndefSym(width));
-    public Sym Unknown(string reason, int width) => Unknown(reason, width, null);
-    internal Sym Unknown(string reason, int width, Expr? source) => Intern(new UnknownSym(reason, width, source));
+    public Sym Unknown(string reason, int width, UnknownKind kind = UnknownKind.Other) => Unknown(reason, width, null, kind);
+    internal Sym Unknown(string reason, int width, Expr? source, UnknownKind kind = UnknownKind.Other) => Intern(new UnknownSym(reason, width, source, kind));
     public Sym Arg(int index, int width) => Intern(new ArgSym(index, width));
     public Sym Entity(Symbol symbol) => Intern(new EntitySym(symbol));
     public Sym Local(LocalSpace space, long offset) => Intern(new LocalSym(space, offset));
@@ -173,7 +173,7 @@ public sealed partial class SymTable
             case UndefSym:
                 return Undef(width);
             case UnknownSym u:
-                return Unknown(u.Reason, width, u.Source is { } source ? Fold.Extract(source, low, width) : null);
+                return Unknown(u.Reason, width, u.Source is { } source ? Fold.Extract(source, low, width) : null, u.Kind);
             case SliceSym s:
                 return Slice(s.Base, s.Low + low, width);
             case ConcatSym concat:

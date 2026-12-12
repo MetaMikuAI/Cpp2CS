@@ -209,9 +209,9 @@ public sealed partial class ValueModel
 
     private Sym Missing(Variable variable) => variable.Version switch
     {
-        0 => environment.Entry(Syms, variable.Storage) is { } entry ? Syms.Widen(entry, variable.Width) : Syms.Unknown($"入口 {variable.Storage}", variable.Width),
+        0 => environment.Entry(Syms, variable.Storage) is { } entry ? Syms.Widen(entry, variable.Width) : Syms.Unknown($"入口 {variable.Storage}", variable.Width, UnknownKind.UnboundEntry),
         < 0 => Eval(variable.Read(variable.Width)),
-        _ => Syms.Unknown($"{variable} 没有定义", variable.Width),
+        _ => Syms.Unknown($"{variable} 没有定义", variable.Width, UnknownKind.MissingDefinition),
     };
 
     private Sym Eval(Expr expression)
@@ -268,7 +268,7 @@ public sealed partial class ValueModel
             case ClassProperty p:
                 return Syms.Unknown($"运行时 类属性 {p}", p.Width, p);
             case Entry e:
-                return environment.Entry(Syms, e.Storage) is { } entry ? Syms.Widen(entry, e.Width) : Syms.Unknown($"入口 {e.Storage}", e.Width);
+                return environment.Entry(Syms, e.Storage) is { } entry ? Syms.Widen(entry, e.Width) : Syms.Unknown($"入口 {e.Storage}", e.Width, UnknownKind.UnboundEntry);
             case Symbol s:
                 return Syms.Entity(s);
             case Unknown u:
