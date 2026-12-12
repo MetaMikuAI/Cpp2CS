@@ -83,8 +83,8 @@ internal sealed class DirectCallRecognizer(Func<CallSiteId, CallBinding?>? resol
 }
 
 /// <summary>
-/// 内建识别器：平台无关的标准 C 内存与数学导入函数（memcpy/memmove/memset/modf/sincosf 及 libm 数学函数）。
-/// 仅使用标准 C / libm 原型，不含任何特定平台或 ABI 专有符号名。
+/// 内建识别器：由前端经 W6 <see cref="IPlatformImports.ImportPrototype"/> 声明的外部库导入函数（内存与数学函数等）。
+/// 内核不硬编码任何平台或 C 库符号名。
 /// </summary>
 internal sealed class ImportCallRecognizer : IRecognizer
 {
@@ -105,7 +105,7 @@ internal sealed class ImportCallRecognizer : IRecognizer
             if (view.RawHelper(callId) is not { Kind: HelperKind.Import, Detail: { } symbol })
                 continue;
 
-            var spec = StandardImportSpec(symbol);
+            var spec = FromPlatformImport(view.PlatformImports.ImportPrototype(symbol));
             if (spec is null) continue;
 
             var site = SiteRef.From(callId);
@@ -123,37 +123,22 @@ internal sealed class ImportCallRecognizer : IRecognizer
         }
     }
 
-    internal static CPrototypeSignatureSpec? StandardImportSpec(string symbol)
+    internal static CPrototypeSignatureSpec? FromPlatformImport(PlatformImportPrototype? proto)
     {
-        switch (symbol)
-        {
-            case "memcpy":
-            case "memmove":
-            case "memset":
-                return new CPrototypeSignatureSpec(
-                    [CValueKind.IntegerOrPointer, CValueKind.IntegerOrPointer, CValueKind.IntegerOrPointer],
-                    CValueKind.IntegerOrPointer);
-            case "modf":
-                return new CPrototypeSignatureSpec(
-                    [CValueKind.Float64, CValueKind.IntegerOrPointer],
-                    CValueKind.Float64);
-            case "sincosf":
-                return new CPrototypeSignatureSpec(
-                    [CValueKind.Float32, CValueKind.IntegerOrPointer, CValueKind.IntegerOrPointer],
-                    null);
-        }
-
-        if (MathImportSignature.Find(symbol) is { } math)
-        {
-            var floatKind = math.Single ? CValueKind.Float32 : CValueKind.Float64;
-            var parameters = new CValueKind[math.Parameters.Length];
-            for (var i = 0; i < math.Parameters.Length; i++)
-                parameters[i] = math.IsInteger(i) ? CValueKind.IntegerOrPointer : floatKind;
-            return new CPrototypeSignatureSpec(parameters, floatKind);
-        }
-
-        return null;
+        if (proto is null) return null;
+        var parameters = new CValueKind[proto.Parameters.Length];
+        for (var i = 0; i < proto.Parameters.Length; i++)
+            parameters[i] = ToValueKind(proto.Parameters[i]);
+        return new CPrototypeSignatureSpec(parameters, proto.Return is { } r ? ToValueKind(r) : null);
     }
+
+    private static CValueKind ToValueKind(ImportValueKind kind) => kind switch
+    {
+        ImportValueKind.IntegerOrPointer => CValueKind.IntegerOrPointer,
+        ImportValueKind.Float32 => CValueKind.Float32,
+        ImportValueKind.Float64 => CValueKind.Float64,
+        _ => CValueKind.IntegerOrPointer,
+    };
 }
 
 /// <summary>

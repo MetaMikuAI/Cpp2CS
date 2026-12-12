@@ -32,19 +32,12 @@ public static class HelperPrototypes
         HelperKind.InterfaceLookup => new(null, 3, true),
         HelperKind.Terminate => new(OpKind.Terminate, 1, false),
         HelperKind.UnwindResume => new(OpKind.ResumeUnwind, 1, false, "libunwind"),
-        HelperKind.Import when detail == "_Unwind_Resume" => new(OpKind.ResumeUnwind, 1, false, "libunwind"),
-        HelperKind.Import when detail == "__cxa_begin_catch" => new(OpKind.BeginCatch, 1, true, "libc++abi"),
-        HelperKind.Import when detail == "__cxa_end_catch" => new(OpKind.EndCatch, 0, false, "libc++abi"),
         _ => null,
     };
 
-    /// <summary>内核独立确认的不返回 helper / 导入函数集合，用于应用器核对调用事实的 DoesNotReturn 声明。</summary>
-    public static bool IsNoReturn(HelperKind kind, string? detail = null) => kind switch
-    {
-        HelperKind.Throw or HelperKind.Raise or HelperKind.Rethrow or HelperKind.Terminate or HelperKind.UnwindResume => true,
-        HelperKind.Import when detail is "_Unwind_Resume" or "__cxa_throw" or "__stack_chk_fail" or "abort" => true,
-        _ => false,
-    };
+    /// <summary>内核独立确认的不返回 helper 种类集合（导入符号的不返回性由前端经 W6 <c>IPlatformImports.IsNoReturnImport</c> 声明）。</summary>
+    public static bool IsNoReturn(HelperKind kind) => kind is
+        HelperKind.Throw or HelperKind.Raise or HelperKind.Rethrow or HelperKind.Terminate or HelperKind.UnwindResume;
 
     /// <summary>内核独立确认的不返回运行时操作集合。</summary>
     public static bool IsNoReturnOp(OpKind kind) => kind is

@@ -602,11 +602,11 @@ public static class RuntimeOps
         {
             ResultWidths = _ => [32, 32],
             Inputs = (_, a, t) => a.Count == 1 ? [new(a[0], t.Types.Single)] : [],
-            ResultType = (call, t) => call.Op?.Operand is "sincosf" ? t.Types.Single : null,
+            ResultType = (call, t) => call.Op?.Operand is ImportOutPairKind.SinCosSingle ? t.Types.Single : null,
             Lower = (IRuntimeLowering c, out ManagedStatement? terminal) =>
             {
                 terminal = null;
-                if (c.Op.Operand is not "sincosf" || c.Arguments.Count != 1 || c.Call.Results.Length != 2
+                if (c.Op.Operand is not ImportOutPairKind.SinCosSingle || c.Arguments.Count != 1 || c.Call.Results.Length != 2
                     || c.Types.SinCosImport() is not { } method) return false;
                 var sine = c.Local(c.ResultAt(0), c.Types.Single);
                 var cosine = c.Local(c.ResultAt(1), c.Types.Single);

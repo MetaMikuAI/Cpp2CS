@@ -66,7 +66,7 @@ public enum OpKind : byte
     UnboxGenericValue,
     /// <summary>IL 的 constrained. callvirt：Operand 为 (约束类型, 方法)；实参形式同 InvokeGeneric，接收者是约束类型的位置。</summary>
     InvokeConstrainedGeneric,
-    /// <summary>两个标量栈出参已显式化的外部调用；Operand 为符号名，Defines 按出参顺序保存结果。</summary>
+    /// <summary>两个标量栈出参已显式化的外部调用；Operand 为 <see cref="ImportOutPairKind"/>，Defines 按出参顺序保存结果。</summary>
     ImportOutPair,
     /// <summary>经过判空与越界检查的字节数组读取；参数为数组与 32 位下标。</summary>
     ReadByteArray,
@@ -80,4 +80,10 @@ public enum OpKind : byte
     ExecutingAssembly,
     /// <summary>原址解析并发布 IL2CPP 元数据槽。输入是槽地址，是否返回解析值取决于原生入口原型。</summary>
     InitializeRuntimeMetadata,
+}
+
+/// <summary>双标量出参导入的平台无关语义种类（具体导入符号名由前端经 W6 判定）。</summary>
+public enum ImportOutPairKind : byte
+{
+    SinCosSingle,
 }

@@ -67,8 +67,10 @@ internal sealed class VocabularyView : IVocabulary
         WriteBarrierInfo? barrierInfo = helper.Barrier is { } b
             ? new WriteBarrierInfo(b.Destination, b.StoredValue, b.ArgumentPositions)
             : null;
-        return new HelperCallInfo(helper.Kind, helper.ReturnsInitializedMetadata, RuntimeHelperAbi.Find(helper), exType, barrierInfo);
+        return new HelperCallInfo(helper.Kind, helper.ReturnsInitializedMetadata, RuntimeHelperAbi.Find(helper, snapshot.Facts.Base.PlatformImports), exType, barrierInfo);
     }
+
+    internal IPlatformImports PlatformImports => snapshot.Facts.Base.PlatformImports;
 
     internal RuntimeHelper? RawHelper(CallSiteId call)
     {
@@ -96,8 +98,9 @@ internal sealed class VocabularyView : IVocabulary
             && snapshot.Facts.Helpers.At(target.Value) is { Kind: not HelperKind.Unknown } helper)
         {
             var convention = snapshot.Abi.Convention;
-            var signature = RuntimeHelperAbi.Signature(helper, convention)
-                ?? (helper.Kind == HelperKind.Import ? ImportSignature(helper.Detail, convention) : null);
+            var platformImports = snapshot.Facts.Base.PlatformImports;
+            var signature = RuntimeHelperAbi.Signature(helper, convention, platformImports)
+                ?? (helper.Kind == HelperKind.Import && helper.Detail is { } imp ? platformImports.ImportSignature(imp, convention) : null);
             if (signature is not null)
             {
                 if (argIndex >= signature.Reads.Length) return null;
@@ -1084,13 +1087,4 @@ internal sealed class VocabularyView : IVocabulary
         }
         return null;
     }
-
-    private static CallSignature? ImportSignature(string? symbol, CallingConvention convention) => symbol switch
-    {
-        "memcpy" or "memmove" or "memset" => convention.CCallSignature([CArgKind.Integer, CArgKind.Integer, CArgKind.Integer], CArgKind.Integer, "libc"),
-        "modf" => convention.CCallSignature([CArgKind.Float, CArgKind.Integer], CArgKind.Float, "libm"),
-        "sincosf" => convention.CCallSignature([CArgKind.Float, CArgKind.Integer, CArgKind.Integer], CArgKind.Void, "libm"),
-        { } name when MathImportSignature.Find(name) is { } math => convention.MathCallSignature(math),
-        _ => null,
-    };
 }

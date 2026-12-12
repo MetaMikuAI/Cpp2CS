@@ -29,7 +29,7 @@ public sealed class FactsCallModel : ICallModel
     }
 
     /// <summary>固定 helper 的物理读写与投影共用原型，其余 ABI 按已证的原生约定捕获。</summary>
-    private CallSignature? Helper(RuntimeHelper helper) => RuntimeHelperAbi.Signature(helper, convention) ?? helper.Kind switch
+    private CallSignature? Helper(RuntimeHelper helper) => RuntimeHelperAbi.Signature(helper, convention, facts.Base.PlatformImports) ?? helper.Kind switch
     {
         HelperKind.WriteBarrier when helper.Barrier is { } barrier => new(barrier.Arguments(convention), [], "gc-write-barrier"),
         HelperKind.GenericVirtualResolver => convention.CCallSignature([CArgKind.Integer, CArgKind.Integer], CArgKind.Integer, "helper"),

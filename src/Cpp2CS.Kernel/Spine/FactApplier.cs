@@ -939,7 +939,8 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         if (targetOp is { } op && HelperPrototypes.IsNoReturnOp(op.Kind)) return true;
         if (callG is { Kind: CallKind.Direct or CallKind.Tail, Target: Const target }
             && snapshot.Facts.Helpers.At(target.Value) is { Kind: not HelperKind.Unknown } helper
-            && HelperPrototypes.IsNoReturn(helper.Kind, helper.Detail))
+            && (HelperPrototypes.IsNoReturn(helper.Kind)
+                || (helper.Kind == HelperKind.Import && helper.Detail is { } imp && snapshot.Facts.Base.PlatformImports.IsNoReturnImport(imp))))
             return true;
         return false;
     }
@@ -1332,7 +1333,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                     reason = $"目标 0x{target.Value:x}（{helper.Kind}:{helper.Detail}）与声明的外部符号 {ext.Kind}:{ext.SymbolName} 不符";
                     return false;
                 }
-                if (!TryExpectedExternalSpec(helper, out expectedSpec, out var expectedOp))
+                if (!TryExpectedExternalSpec(helper, snapshot.Facts.Base.PlatformImports, out expectedSpec, out var expectedOp))
                 {
                     reason = $"外部符号 {ext.Kind}:{ext.SymbolName} 未在内核 C 原型表中登记，拒绝采纳";
                     return false;
@@ -1359,7 +1360,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                     reason = "RuntimeOpCallIdentity.ExplicitArguments 在有对应实参来源核对前一律拒绝";
                     return false;
                 }
-                if (!TryExpectedRuntimeHelperSpec(helper, out var expectedOpKind, out expectedSpec))
+                if (!TryExpectedRuntimeHelperSpec(helper, snapshot.Facts.Base.PlatformImports, out var expectedOpKind, out expectedSpec))
                 {
                     reason = $"helper {helper.Kind} 未在内核运行时操作原型表中登记，拒绝采纳";
                     return false;
@@ -1453,6 +1454,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
 
     private static bool TryExpectedExternalSpec(
         RuntimeHelper helper,
+        IPlatformImports platformImports,
         out CPrototypeSignatureSpec? spec,
         out RuntimeOp? op)
     {
@@ -1460,16 +1462,16 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         op = null;
         if (helper.Kind == HelperKind.Import && helper.Detail is { Length: > 0 } sym)
         {
-            if (ImportCallRecognizer.StandardImportSpec(sym) is { } stdSpec)
+            if (ImportCallRecognizer.FromPlatformImport(platformImports.ImportPrototype(sym)) is { } stdSpec)
             {
                 spec = stdSpec;
                 op = new RuntimeOp(OpKind.Import, sym);
                 return true;
             }
-            if (HelperPrototypes.Fixed(HelperKind.Import, sym) is { } fixedProto)
+            if (platformImports.ImportHelperPrototype(sym) is { } importProto)
             {
-                spec = CPrototypeSignatureSpec.FromHelperPrototype(fixedProto);
-                op = fixedProto.Operation is { } pk
+                spec = CPrototypeSignatureSpec.FromHelperPrototype(importProto);
+                op = importProto.Operation is { } pk
                     ? new RuntimeOp(pk, null)
                     : new RuntimeOp(OpKind.Import, sym);
                 return true;
@@ -1477,7 +1479,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             return false;
         }
         if (helper.Kind == HelperKind.Export && helper.Detail is { Length: > 0 } expSym
-            && RuntimeHelperAbi.Find(helper) is { } expProto)
+            && RuntimeHelperAbi.Find(helper, platformImports) is { } expProto)
         {
             spec = CPrototypeSignatureSpec.FromHelperPrototype(expProto);
             op = expProto.Operation is { } pk
@@ -1490,10 +1492,11 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
 
     private static bool TryExpectedRuntimeHelperSpec(
         RuntimeHelper helper,
+        IPlatformImports platformImports,
         out OpKind expectedOpKind,
         out CPrototypeSignatureSpec? spec)
     {
-        if (RuntimeHelperAbi.Find(helper) is { Operation: { } protoOp } proto)
+        if (RuntimeHelperAbi.Find(helper, platformImports) is { Operation: { } protoOp } proto)
         {
             expectedOpKind = protoOp;
             spec = helper.Kind == HelperKind.NewArrayFull && proto.ParameterCount == 3

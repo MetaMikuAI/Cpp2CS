@@ -53,6 +53,40 @@ public sealed class SysVX64PlatformImports : IPlatformImports
         var symbol when MathImportSignature.Find(symbol) is { } signature => convention.MathCallSignature(signature),
         _ => null,
     };
+
+    public HelperPrototype? ImportHelperPrototype(string importName) => importName switch
+    {
+        "_Unwind_Resume" => new(Cpp2CS.Runtime.OpKind.ResumeUnwind, 1, false, "libunwind"),
+        "__cxa_begin_catch" => new(Cpp2CS.Runtime.OpKind.BeginCatch, 1, true, "libc++abi"),
+        "__cxa_end_catch" => new(Cpp2CS.Runtime.OpKind.EndCatch, 0, false, "libc++abi"),
+        _ => null,
+    };
+
+    public PlatformImportPrototype? ImportPrototype(string importName)
+    {
+        switch (importName)
+        {
+            case "memcpy":
+            case "memmove":
+            case "memset":
+                return new([ImportValueKind.IntegerOrPointer, ImportValueKind.IntegerOrPointer, ImportValueKind.IntegerOrPointer],
+                    ImportValueKind.IntegerOrPointer, "libc");
+            case "modf":
+                return new([ImportValueKind.Float64, ImportValueKind.IntegerOrPointer], ImportValueKind.Float64, "libm");
+            case "sincosf":
+                return new([ImportValueKind.Float32, ImportValueKind.IntegerOrPointer, ImportValueKind.IntegerOrPointer],
+                    null, "libm", ImportOutPairKind.SinCosSingle);
+        }
+        if (MathImportSignature.Find(importName) is { } math)
+        {
+            var floatKind = math.Single ? ImportValueKind.Float32 : ImportValueKind.Float64;
+            var parameters = new ImportValueKind[math.Parameters.Length];
+            for (var i = 0; i < math.Parameters.Length; i++)
+                parameters[i] = math.IsInteger(i) ? ImportValueKind.IntegerOrPointer : floatKind;
+            return new(parameters, floatKind, "libm");
+        }
+        return null;
+    }
 }
 
 /// <summary>Windows x64 (MSVC /GS) 栈保护契约（W9）：TEB 为 gs_base，金丝雀取自 LoadConfig SecurityCookie 槽，校验失败调用 __security_check_cookie / __report_gsfailure。</summary>
@@ -93,6 +127,31 @@ public sealed class Win64PlatformImports : IPlatformImports
         var symbol when MathImportSignature.Find(symbol) is { } signature => convention.MathCallSignature(signature),
         _ => null,
     };
+
+    public HelperPrototype? ImportHelperPrototype(string importName) => null;
+
+    public PlatformImportPrototype? ImportPrototype(string importName)
+    {
+        switch (importName)
+        {
+            case "memcpy":
+            case "memmove":
+            case "memset":
+                return new([ImportValueKind.IntegerOrPointer, ImportValueKind.IntegerOrPointer, ImportValueKind.IntegerOrPointer],
+                    ImportValueKind.IntegerOrPointer, "crt");
+            case "modf":
+                return new([ImportValueKind.Float64, ImportValueKind.IntegerOrPointer], ImportValueKind.Float64, "crt");
+        }
+        if (MathImportSignature.Find(importName) is { } math)
+        {
+            var floatKind = math.Single ? ImportValueKind.Float32 : ImportValueKind.Float64;
+            var parameters = new ImportValueKind[math.Parameters.Length];
+            for (var i = 0; i < math.Parameters.Length; i++)
+                parameters[i] = math.IsInteger(i) ? ImportValueKind.IntegerOrPointer : floatKind;
+            return new(parameters, floatKind, "crt");
+        }
+        return null;
+    }
 }
 
 /// <summary>x86_64 机器前端（W3/W4/W7/W8/W9），支持 ELF SysV AMD64 与 PE Microsoft x64 (Win64)。</summary>
