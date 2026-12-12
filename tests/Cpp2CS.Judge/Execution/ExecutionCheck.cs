@@ -89,6 +89,7 @@ internal static partial class ExecutionCheck
         interpreter.SetInline(emitter, skeleton, method => recovery.Summary(WithWitnesses(method)) is { Body: { } own, Entry: var entry }
             && written.GetValueOrDefault(method.Method)?.Entry != entry ? emitter.BuildInstance(own) : null, WithWitnesses);
         using var machine = new NativeMachine(facts);
+        interpreter.SetNoReturn(machine.NoReturn);
         var verdicts = new Dictionary<ExecutionVerdict, int>();
         var output = options.SkipWhile(o => o != "--output").Skip(1).FirstOrDefault();
         using var table = output is null ? null : new StreamWriter(output) { AutoFlush = true };

@@ -1,4 +1,5 @@
 using Cpp2CS.Facts;
+using Cpp2CS.Machine.Flow;
 using Cpp2CS.Model;
 using Cpp2CS.Output;
 using Mono.Cecil;
@@ -151,6 +152,12 @@ internal sealed class CilThrow(TypeRef type, ulong value = 0) : Exception(type.T
     public ulong Object { get; set; } = value;
 }
 
+/// <summary>K7 第 10 处：CIL 侧调用到不返回的原生入口后结束本组输入（不进入外围 try/catch）。</summary>
+internal sealed class NoReturnExit : Exception
+{
+    public static readonly NoReturnExit Instance = new();
+}
+
 /// <summary>
 /// 解释 BodyEmitter 写出的 CIL（只实现它用到的指令）。内存操作按字段布局读写与原生侧相同的合成内存；
 /// 调用不进入被调方法：记录调用事件，返回值取 World 按调用序号给出的值。
@@ -160,7 +167,11 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
 {
     // 高于原生侧的指令数上限：原生能结束的执行，正确的 CIL 也能在这个步数内结束
     private const int StepLimit = 1_000_000;
+    private NoReturnOracle? noReturn;
     private ManagedTypes Types => index.Types;
+
+    /// <summary>K7 第 10 处：绑定与原生侧共用的不返回判定器。</summary>
+    public void SetNoReturn(NoReturnOracle oracle) => noReturn = oracle;
 
     public CilSide Run(World world, MethodDefinition method, MethodRef tested, IReadOnlyList<StackValue> arguments)
     {
@@ -169,6 +180,9 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         try
         {
             Execute(side, method, tested, arguments);
+        }
+        catch (NoReturnExit)
+        {
         }
         catch (CilThrow e)
         {
@@ -908,7 +922,14 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         var bits = index.StructAbi.ObservableArguments(side, callee, arguments, rawArguments);
         if (!(callee.Method is { Name: ".ctor", Parameters.Count: 0 } && Side.InExceptionRegion(values[0].Bits)))
         {
-            try { side.CallEvent(index.CodeAddress(callee), index.StructAbi.CallInputs(callee, bits), Side.IsGenericInstance(callee) ? callee : null); }
+            var targetAddress = index.CodeAddress(callee);
+            // K7 第 10 处：调用到不返回的原生入口时，记事件后本组输入到此结束（不触发 PlannedThrow、不走外围 try/catch）。
+            if (noReturn?.IsNoReturn(targetAddress) == true)
+            {
+                side.Event($"call 0x{targetAddress:x}({string.Join(", ", index.StructAbi.CallInputs(callee, bits).Select(a => $"0x{a:x}"))}){(Side.IsGenericInstance(callee) ? $" <{callee}>" : "")}");
+                throw NoReturnExit.Instance;
+            }
+            try { side.CallEvent(targetAddress, index.StructAbi.CallInputs(callee, bits), Side.IsGenericInstance(callee) ? callee : null); }
             catch (PlannedThrow e) { throw new CilThrow(side.TypeOf(e.Object), e.Object); }
         }
         index.StructAbi.WriteBack(side, callee, ordinal, rawArguments);

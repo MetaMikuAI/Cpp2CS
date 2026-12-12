@@ -11,6 +11,7 @@ internal sealed class NativeSide(World world, INativeMemory memory) : Side(world
     public override void Read(ulong address, Span<byte> bytes) => memory.Read(address, bytes);
     protected override void Store(ulong address, ReadOnlySpan<byte> bytes) => memory.Write(address, bytes);
     public void Logged(ulong address, ReadOnlySpan<byte> bytes) => Log(address, bytes);
+    public void StopNoReturn() => Result = "noreturn";
 }
 
 /// <summary>
@@ -51,6 +52,9 @@ internal sealed partial class NativeMachine : IDisposable
             address => failure ??= new Unsupported($"原生访问空指针页 0x{address:x}（pc 0x{platform.Pc:x}）"),
             detail => failure ??= new Unsupported(detail));
     }
+
+    /// <summary>对照器自身基于被调方机器码的不返回判定（K7 第 10 处，与 CIL 解释器共用）。</summary>
+    public NoReturnOracle NoReturn => noReturn;
 
     /// <summary>本次执行覆盖的被测函数基本块（地址, 字节数）。</summary>
     public HashSet<(ulong Address, uint Size)> Covered { get; } = new();
@@ -314,8 +318,6 @@ internal sealed partial class NativeMachine : IDisposable
 
     private void Call(ulong address)
     {
-        // 普通调用桩只模拟正常返回；不能让不返回调用落入原生不可达的后续指令。
-        if (noReturn.IsNoReturn(address)) throw new Unsupported($"调用 0x{address:x} 没有正常返回路径，调用桩尚未建模");
         var world = side.World;
         var ordinal = side.CallOrdinal;
         var expected = ordinal < callees.Count ? callees[ordinal] : null;
@@ -367,7 +369,17 @@ internal sealed partial class NativeMachine : IDisposable
             }
         }
         if (!(callee.Method is { Name: ".ctor", Parameters.Count: 0 } && Side.InExceptionRegion(arguments[0])))
+        {
+            // K7 第 10 处：不返回的被调方法照常记调用事件与实参，随后原生侧到此结束（不模拟返回、不进入 try/catch）。
+            if (noReturn.IsNoReturn(address))
+            {
+                side.Event($"call 0x{address:x}({string.Join(", ", world.Index.StructAbi.CallInputs(callee, arguments).Select(a => $"0x{a:x}"))}){(instance is null ? "" : $" <{instance}>")}");
+                side.StopNoReturn();
+                platform.Stop();
+                return;
+            }
             side.CallEvent(address, world.Index.StructAbi.CallInputs(callee, arguments), instance);
+        }
         world.Index.StructAbi.WriteBack(side, callee, ordinal, rawArguments);
         var returnType = callee.Method.ReturnType.Substitute(callee.TypeArguments, callee.MethodArguments);
         if (signature.Return is { } returned)
