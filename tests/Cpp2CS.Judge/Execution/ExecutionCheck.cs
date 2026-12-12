@@ -76,6 +76,9 @@ internal static partial class ExecutionCheck
         DependencyClosure.Validate(all, problems);
         new BodyPublication(emitter).Publish(bodies.Where(b => !problems.ContainsKey(b)), EmissionPolicy.Recovered);
         var index = new WorldIndex(facts, types);
+        // P4.8 接入点：--csharp 模式下被测程序集可能引用骨架按需补入的标准库声明（如 RuntimeHelpers.RunClassConstructor），
+        // 即使清单当前批次的实例自身未恢复该调用，也需在构建 CecilModel 前将可适用补入声明挂入骨架。
+        if (options.Contains("--csharp")) skeleton.EnsureStandardSupplements(types);
         var cecil = new CecilModel(facts.Model, skeleton);
         var interpreter = new CilInterpreter(cecil, index);
         // 解释导出工程编译出的 C#，而不是恢复的 CIL；比较模型不变。

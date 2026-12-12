@@ -20,6 +20,7 @@ internal sealed class CecilModel
     {
         foreach (var type in model.Types) types.Add(skeleton.Type(type), type);
         foreach (var method in model.Methods) methods.Add(skeleton.Method(method), method);
+        foreach (var (method, definition) in skeleton.SupplementalMethods) methods.Add(definition, method);
         foreach (var field in model.Fields) fields.Add(skeleton.Field(field), field);
     }
 
