@@ -99,8 +99,8 @@ internal sealed partial class BodyBuilder
                                 continue;
                             }
                             var leaf = part.Leaf;
-                            var leafTarget = LocationValue(leaf, store.Address, store: true);
                             var slice = values.Syms.Slice(operands[1], part.Bit, part.Width);
+                            var leafTarget = LocationValue(leaf, store.Address, store: true, storedValue: slice);
                             var width = Width(leaf.Type);
                             var mask = Expr.Mask(part.Width) << part.FieldBit;
                             ManagedValue Merged(ManagedValue current, ManagedValue bits, TypeRef type)
@@ -285,7 +285,7 @@ internal sealed partial class BodyBuilder
                 StoreTo(place with { Path = [.. place.Path, .. projection.Path], Type = projection.Type }, part, address, output);
             return;
         }
-        var destination = LocationValue(place, address, store: true);
+        var destination = LocationValue(place, address, store: true, storedValue: bits);
         var value = View(bits, place.Type, address);
         output.Add(destination is LocalValue local ? new ManagedAssignment(address, local, value) : new ManagedStore(address, destination, value));
     }

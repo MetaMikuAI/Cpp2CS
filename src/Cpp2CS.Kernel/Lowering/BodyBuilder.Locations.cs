@@ -127,7 +127,7 @@ internal sealed partial class BodyBuilder
     }
 
     /// <summary>取得实际存储的地址。指针转交保留其原有类型，取字段地址不能通过访问器或重叠字段的拼值代替。</summary>
-    private ManagedValue LocationAddress(Location location, ulong address) => StorageAddress(LocationValue(location, address, store: true), address);
+    private ManagedValue LocationAddress(Location location, ulong address) => StorageAddress(LocationValue(location, address, store: true, forAddress: true), address);
 
     private ManagedValue StorageAddress(ManagedValue storage, ulong address)
     {
@@ -154,7 +154,8 @@ internal sealed partial class BodyBuilder
     /// <summary>
     /// 位置的托管值。内嵌字段的读写从存储地址到达叶子，按值访问存储本身时才取出整个值。
     /// </summary>
-    private ManagedValue LocationValue(Location location, ulong address, bool store = false, (Block Block, int Index)? site = null)
+    private ManagedValue LocationValue(Location location, ulong address, bool store = false, (Block Block, int Index)? site = null,
+        bool forAddress = false, Sym? storedValue = null)
     {
         var path = location.Path;
         ManagedValue InStorage(ManagedValue storage) => path.Count == 0 ? storage
@@ -194,6 +195,9 @@ internal sealed partial class BodyBuilder
                     var array = View(location.Base!, location.Through ?? oracle.TypeOf(location.Base!), address);
                     var index = location.Index is { } i ? ElementIndex(i, address) : new ConstantValue((ulong)location.ConstantIndex, types.Int32, 32);
                     var element = array.Type is ArrayRef a ? a.Element : location.Type;
+                    if (store && !forAddress && path.Count == 0 && Cpp2CS.Kernel.Models.Effects.EffectAnalysis.RequiresArrayElementTypeProof(element)
+                        && (storedValue is null || !effects.HasProvenArrayElementType(at.Value.Block, at.Value.Index, location.Base, storedValue)))
+                        return Hole(address, "未检查的引用数组元素类型写入", location.Type, RecoveryCategories.UncheckedAccess);
                     return InStorage(new ArrayElementValue(array, index, element, Width(element)));
                 }
             case LocationKind.MultiElement:
@@ -207,6 +211,9 @@ internal sealed partial class BodyBuilder
                     var array = View(location.Base!, location.Through ?? oracle.TypeOf(location.Base!), address);
                     var indices = location.Indices!.Select(i => View(i, types.Int32, address)).ToArray();
                     var element = array.Type is ArrayRef a ? a.Element : location.Type;
+                    if (store && !forAddress && path.Count == 0 && Cpp2CS.Kernel.Models.Effects.EffectAnalysis.RequiresArrayElementTypeProof(element)
+                        && (storedValue is null || !effects.HasProvenArrayElementType(at.Value.Block, at.Value.Index, location.Base, storedValue)))
+                        return Hole(address, "未检查的引用数组元素类型写入", location.Type, RecoveryCategories.UncheckedAccess);
                     return InStorage(new MultiArrayElementValue(array, indices, element, Width(element)));
                 }
             case LocationKind.Dimension or LocationKind.LowerBound:

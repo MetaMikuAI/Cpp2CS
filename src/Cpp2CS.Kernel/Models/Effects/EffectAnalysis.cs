@@ -580,8 +580,114 @@ internal sealed partial class EffectAnalysis(MethodAnalysis analysis, TypeOracle
             ? (SymTable.Resolve(array), (int)bound.ConstantIndex) : null;
 
     /// <summary>
+    /// K8 引用数组写入元素类型检查义务：元素类型是具体引用类型且数组可能协变
+    /// （非值类型、非泛型参数 D3、且不是非接口的 sealed 类；锯齿数组递归看其内层元素类型）。
+    /// </summary>
+    internal static bool RequiresArrayElementTypeProof(TypeRef elementType)
+    {
+        if (elementType is GenericParameterRef) return false;
+        if (!ManagedTypes.IsReferenceType(elementType)) return false;
+        if (elementType is DefinitionRef { Definition: var def })
+            return def.IsInterface || (!def.IsValueType && (def.Attributes & System.Reflection.TypeAttributes.Sealed) == 0);
+        if (elementType is ArrayRef inner)
+            return inner.Element is GenericParameterRef || RequiresArrayElementTypeProof(inner.Element);
+        return true;
+    }
+
+    /// <summary>
+    /// K8 引用数组写入元素类型证明：写入值为 null，或同一数组、同一值的 IsInstArrayElement 检查
+    /// 支配本次写入（或在到达本次写入的每条非回边前驱路径上均已通过检查）。
+    /// </summary>
+    public bool HasProvenArrayElementType(Block block, int index, Sym array, Sym value)
+    {
+        var budget = AbsorptionBudget;
+        return HasProvenArrayElementType(block, index, array, value, [], ref budget);
+    }
+
+    private bool HasProvenArrayElementType(Block block, int index, Sym array, Sym value,
+        HashSet<(Block Block, Sym Array, Sym Value)> active, ref int budget)
+    {
+        var resolvedVal = SymTable.Resolve(value);
+        if (resolvedVal is ConstSym { Value: 0 })
+            return true;
+        if (resolvedVal is OpSym { Op.Kind: OperatorKind.Select, Args: [_, var whenTrue, var whenFalse] })
+            return HasProvenArrayElementType(block, index, array, whenTrue, active, ref budget)
+                && HasProvenArrayElementType(block, index, array, whenFalse, active, ref budget);
+
+        var resolvedArr = SymTable.Resolve(array);
+        if (HasProvenArrayElementTypeInBlock(block, Math.Min(index, block.Statements.Count), resolvedArr, resolvedVal))
+            return true;
+
+        var tree = dominators ??= Dominators.Compute(values.Function);
+        var child = block;
+        while (!child.IsLandingPad)
+        {
+            var idom = tree.Idom[child.Index];
+            if (idom < 0 || idom == child.Index)
+                break;
+            var parent = values.Function.Blocks[idom];
+            var bodyDominates = parent.Handler is null
+                || parent.NormalSuccessors.Any(to => BranchEdge.NormalEntryDominates(parent, to, child, tree));
+            if (bodyDominates && HasProvenArrayElementTypeInBlock(parent, parent.Statements.Count, resolvedArr, resolvedVal))
+                return true;
+            child = parent;
+        }
+
+        // 合流/分支路径归约：每条非回边前驱路径上均证明（经 φ 映射后的）同一数组与同一值已通过元素类型检查或为 null。
+        if (!block.IsLandingPad && block.Predecessors.Count > 0 && --budget >= 0)
+        {
+            var key = (block, resolvedArr, resolvedVal);
+            if (active.Add(key))
+            {
+                var allProven = true;
+                var sawNonBackEdge = false;
+                for (var p = 0; p < block.Predecessors.Count; p++)
+                {
+                    var pred = block.Predecessors[p];
+                    var predArr = resolvedArr is PhiSym ap && ReferenceEquals(ap.Block, block) && p < ap.Sources.Length
+                        ? ap.Sources[p] : resolvedArr;
+                    var predVal = resolvedVal is PhiSym vp && ReferenceEquals(vp.Block, block) && p < vp.Sources.Length
+                        ? vp.Sources[p] : resolvedVal;
+                    if (predArr is null || predVal is null) { allProven = false; break; }
+                    var rPredArr = SymTable.Resolve(predArr);
+                    var rPredVal = SymTable.Resolve(predVal);
+                    if (tree.Dominates(block.Index, pred.Index)
+                        && ReferenceEquals(rPredArr, resolvedArr)
+                        && ReferenceEquals(rPredVal, resolvedVal))
+                        continue;
+                    sawNonBackEdge = true;
+                    if (!HasProvenArrayElementType(pred, pred.Statements.Count, rPredArr, rPredVal, active, ref budget))
+                    {
+                        allProven = false;
+                        break;
+                    }
+                }
+                active.Remove(key);
+                if (allProven && sawNonBackEdge)
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private bool HasProvenArrayElementTypeInBlock(Block block, int end, Sym resolvedArray, Sym resolvedValue)
+    {
+        for (var i = 0; i < end; i++)
+        {
+            if (block.Statements[i] is Call { Op.Kind: OpKind.IsInstArrayElement } check
+                && values.Operands(check) is [_, var checkedVal, var checkedArr, ..]
+                && ReferenceEquals(SymTable.Resolve(checkedArr), resolvedArray)
+                && ReferenceEquals(SymTable.Resolve(checkedVal), resolvedValue))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
     /// 引用数组元素类型检查被吸收（K4 D1）：从检查往后的每条前向路径上，第一个写/抛副作用（可跨过纯语句及同数组的判空、越界检查）
     /// 均是对同一数组（含经 φ 传播别名）引用元素写入同一个值（stelem.ref 自行执行元素类型检查）。
+    /// 按 K4 D3 / K8，元素类型是泛型参数的写入不带类型检查，不能吸收原生码中的类型检查。
     /// </summary>
     public bool ArrayElementTypeCheckAbsorbed(Block block, int index, Sym value, Sym array)
     {
@@ -619,9 +725,13 @@ internal sealed partial class EffectAnalysis(MethodAnalysis analysis, TypeOracle
                         var storeOps = values.Operands(store);
                         if (storeOps.Count < 2) return false;
                         var loc = oracle.Locate(storeOps[0], store.Value.Width);
-                        return loc is { Kind: LocationKind.Element or LocationKind.MultiElement, Base: { } arrBase }
-                            && ManagedTypes.IsReferenceType(loc.Type)
-                            && arrayAliases.Contains(SymTable.Resolve(arrBase))
+                        if (loc is not { Kind: LocationKind.Element or LocationKind.MultiElement, Path.Count: 0, Base: { } arrBase })
+                            return false;
+                        var elemType = (loc.Through ?? oracle.TypeOf(arrBase)) is ArrayRef arrRef ? arrRef.Element : loc.Type;
+                        // K4 D3 / K8：泛型参数元素的 stelem <T> 不带类型检查，原生类型检查不能被吸收。
+                        if (elemType is GenericParameterRef || !ManagedTypes.IsReferenceType(elemType))
+                            return false;
+                        return arrayAliases.Contains(SymTable.Resolve(arrBase))
                             && valueAliases.Contains(SymTable.Resolve(storeOps[1]));
                     case Call { Op.Kind: OpKind.NullCheck } nullCheck
                         when values.Operands(nullCheck) is [_, var tested, ..]
