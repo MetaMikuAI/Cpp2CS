@@ -4,13 +4,18 @@ using Mono.Cecil.Cil;
 
 namespace Cpp2CS.Output;
 
-/// <summary>ARM64 标量运算的 CIL 展开。输入各求值一次；采用 FPCR 默认模式（AH/DN/FZ 为 0）。</summary>
+/// <summary>原生标量运算的 CIL 展开。输入各求值一次。</summary>
 public static class NativeArithmetic
 {
-    /// <summary>FCVTZS/FCVTZU：NaN 为零，越界饱和；只对有效范围内的值使用 CIL 转换。</summary>
-    public static void FloatToInteger(ILProcessor il, int from, int width, bool signed, Func<string, TypeReference>? corlib = null)
+    /// <summary>
+    /// 浮点转整数按转换节点上的溢出模式展开（图纸 K3）：
+    /// - Saturate：NaN 为零，越界饱和；
+    /// - Indefinite：严格在 (-2^(w-1), 2^(w-1)) 之间用 conv，其余（含 NaN）得 0x80000000 或 0x8000000000000000。
+    /// </summary>
+    public static void FloatToInteger(ILProcessor il, int from, int width, bool signed, FloatOverflowMode overflow = FloatOverflowMode.Saturate, Func<string, TypeReference>? corlib = null)
     {
         if (from is not (32 or 64) || width is not (32 or 64)) throw new ArgumentOutOfRangeException(nameof(width));
+        if (overflow == FloatOverflowMode.Indefinite && !signed) throw new NotSupportedException("FloatToUInt.Indefinite");
         var module = il.Body.Method.Module;
         var floating = corlib?.Invoke(from == 32 ? "System.Single" : "System.Double")
             ?? (from == 32 ? module.TypeSystem.Single : module.TypeSystem.Double);
@@ -26,19 +31,36 @@ public static class NativeArithmetic
             if (from == 32) il.Emit(OpCodes.Ldc_R4, (float)value);
             else il.Emit(OpCodes.Ldc_R8, value);
         }
+        if (overflow == FloatOverflowMode.Indefinite)
+        {
+            var upper = Math.Pow(2, width - 1);
+            var indefinite = Instruction.Create(OpCodes.Nop);
+            var done = Instruction.Create(OpCodes.Nop);
+            il.Emit(OpCodes.Stloc, input);
+            // CIL clt/cgt 在任一操作数为 NaN 时返回 0，因此用 brfalse 即可将 NaN 与越界一并导向整型不定值。
+            il.Emit(OpCodes.Ldloc, input); Bound(upper); il.Emit(OpCodes.Clt); il.Emit(OpCodes.Brfalse, indefinite);
+            il.Emit(OpCodes.Ldloc, input); Bound(-upper); il.Emit(OpCodes.Cgt); il.Emit(OpCodes.Brfalse, indefinite);
+            il.Emit(OpCodes.Ldloc, input);
+            il.Emit(width == 32 ? OpCodes.Conv_I4 : OpCodes.Conv_I8);
+            il.Emit(OpCodes.Br, done);
+            il.Append(indefinite);
+            Bits(1UL << (width - 1));
+            il.Append(done);
+            return;
+        }
         var number = Instruction.Create(OpCodes.Nop);
         var belowUpper = Instruction.Create(OpCodes.Nop);
         var convert = Instruction.Create(OpCodes.Nop);
-        var done = Instruction.Create(OpCodes.Nop);
+        var satDone = Instruction.Create(OpCodes.Nop);
         il.Emit(OpCodes.Stloc, input);
         il.Emit(OpCodes.Ldloc, input); il.Emit(OpCodes.Ldloc, input); il.Emit(OpCodes.Ceq); il.Emit(OpCodes.Brtrue, number);
-        Bits(0); il.Emit(OpCodes.Br, done); il.Append(number);
-        var upper = Math.Pow(2, signed ? width - 1 : width);
-        il.Emit(OpCodes.Ldloc, input); Bound(upper); il.Emit(OpCodes.Clt); il.Emit(OpCodes.Brtrue, belowUpper);
+        Bits(0); il.Emit(OpCodes.Br, satDone); il.Append(number);
+        var satUpper = Math.Pow(2, signed ? width - 1 : width);
+        il.Emit(OpCodes.Ldloc, input); Bound(satUpper); il.Emit(OpCodes.Clt); il.Emit(OpCodes.Brtrue, belowUpper);
         Bits(signed ? (1UL << (width - 1)) - 1 : width == 64 ? ulong.MaxValue : uint.MaxValue);
-        il.Emit(OpCodes.Br, done); il.Append(belowUpper);
-        il.Emit(OpCodes.Ldloc, input); Bound(signed ? -upper : 0); il.Emit(OpCodes.Cgt); il.Emit(OpCodes.Brtrue, convert);
-        Bits(signed ? 1UL << (width - 1) : 0); il.Emit(OpCodes.Br, done); il.Append(convert);
+        il.Emit(OpCodes.Br, satDone); il.Append(belowUpper);
+        il.Emit(OpCodes.Ldloc, input); Bound(signed ? -satUpper : 0); il.Emit(OpCodes.Cgt); il.Emit(OpCodes.Brtrue, convert);
+        Bits(signed ? 1UL << (width - 1) : 0); il.Emit(OpCodes.Br, satDone); il.Append(convert);
         il.Emit(OpCodes.Ldloc, input);
         il.Emit((width, signed) switch
         {
@@ -47,7 +69,7 @@ public static class NativeArithmetic
             (64, true) => OpCodes.Conv_I8,
             _ => OpCodes.Conv_U8
         });
-        il.Append(done);
+        il.Append(satDone);
     }
 
     public static void Emit(ILProcessor il, BinOp operation, int width, Func<string, TypeReference>? corlib = null,

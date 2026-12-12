@@ -295,7 +295,7 @@ internal sealed partial class CilBodyWriter
             case ConvKind.FloatToSInt or ConvKind.FloatToUInt:
                 Floating(c.Operand);
                 NativeArithmetic.FloatToInteger(il, c.Operand.Width, c.Width, c.Kind == ConvKind.FloatToSInt,
-                    name => TypeReference(types.Corlib(name))); break;
+                    c.FloatOverflow, name => TypeReference(types.Corlib(name))); break;
             default: throw new NotSupportedException(c.Kind.ToString());
         }
     }

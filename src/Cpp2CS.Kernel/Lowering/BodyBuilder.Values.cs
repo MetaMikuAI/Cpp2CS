@@ -251,8 +251,10 @@ internal sealed partial class BodyBuilder
                         var aligned = new BinaryValue(BinOp.Shl, View(op.Args[0], integer, address), shift, integer, bits);
                         return Coerce(new BinaryValue(BinOp.AShr, aligned, shift, integer, bits), type, address);
                     }
+                    if (op.Op.Conversion == ConvKind.FloatToUInt && op.Op.FloatOverflow == FloatOverflowMode.Indefinite)
+                        return Hole(address, "浮点转换 FloatToUInt.Indefinite 尚未建模", expected);
                     var source = typing.Inputs[0];
-                    return new ConversionValue(op.Op.Conversion, View(op.Args[0], source, address), type, op.Width);
+                    return new ConversionValue(op.Op.Conversion, View(op.Args[0], source, address), type, op.Width, op.Op.FloatOverflow);
                 }
         }
         return Hole(address, $"运算 {op.Op} 尚未接入", expected);

@@ -195,7 +195,7 @@ internal static class GraphMaterializer
                     case OperatorKind.Convert when op.Args.Length == 1:
                         if (!TryMaterializeSym(op.Args[0], targetBlockG, targetStmtIndexG, snapshot, depth + 1, visiting, out var cv))
                             return false;
-                        expr = new Ir.Convert(op.Op.Conversion, cv!, op.Width);
+                        expr = new Ir.Convert(op.Op.Conversion, cv!, op.Width) { FloatOverflow = op.Op.FloatOverflow };
                         return true;
 
                     case OperatorKind.Select when op.Args.Length == 3:

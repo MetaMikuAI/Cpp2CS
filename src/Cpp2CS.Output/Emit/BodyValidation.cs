@@ -238,6 +238,8 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
                 break;
             case ConversionValue { Kind: ConvKind.FloatToSInt or ConvKind.FloatToUInt, Width: not (32 or 64) }:
                 return new(EmissionProblemKind.Unsupported, "浮点转换 目标需要 32 或 64 位整数");
+            case ConversionValue { Kind: ConvKind.FloatToUInt, FloatOverflow: FloatOverflowMode.Indefinite }:
+                return new(EmissionProblemKind.Unsupported, "浮点转换 FloatToUInt.Indefinite 尚未支持 CIL 写出");
             case ConversionValue c when c.Type is not GenericParameterRef { NativeScalar: not null }
                 && c.Kind != ConvKind.Bitcast && (c.Width == 0 || c.Operand.Width == 0):
                 return new(EmissionProblemKind.Unsupported, "转换 缺少标量位宽");
