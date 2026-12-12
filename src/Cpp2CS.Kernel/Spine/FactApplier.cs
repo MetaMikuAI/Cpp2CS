@@ -460,10 +460,11 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             }
         }
 
-        // 8. 改写后统一清理不可达块并校验 SSA（图纸 6.2 & 6.3）
+        // 8. 改写后统一内联无用的调用破坏传递定义、清理不可达块并校验 SSA（图纸 6.2 & 6.3）
         string? ssaError = null;
         if (appliedCount > 0)
         {
+            InlineClobberedDefines(graphG);
             var errors = Cpp2CS.Machine.Ssa.Lowering.Cleanup(graphG);
             if (errors.Count > 0)
             {
@@ -473,6 +474,61 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         }
 
         return new ApplyRoundResult(appliedCount, deferredCount, rejectedCount, conflictCount, ssaError);
+    }
+
+    /// <summary>
+    /// 消除由调用收窄或拆分留下的纯 clobber 传递定义（Define(v, Unknown{Source=clobbered})）：
+    /// 将所有 φ 来源与表达式中的 Use(v) 直接改写为 clobbered 负版本快照并删去该定义，避免在相邻调用之间留下无用定义。
+    /// </summary>
+    private static void InlineClobberedDefines(MachineFunction graphG)
+    {
+        var clobbers = new Dictionary<Variable, Variable>();
+        foreach (var block in graphG.Blocks)
+        {
+            foreach (var stmt in block.Statements)
+            {
+                if (stmt is Define { Value: Unknown { Source: Use { Variable: { Version: < 0 } clobbered } } } def
+                    && def.Target.Width <= clobbered.Width)
+                {
+                    clobbers[def.Target] = clobbered;
+                }
+            }
+        }
+        if (clobbers.Count == 0) return;
+
+        foreach (var block in graphG.Blocks)
+        {
+            for (var i = block.Statements.Count - 1; i >= 0; i--)
+            {
+                if (block.Statements[i] is Define def && clobbers.ContainsKey(def.Target))
+                    block.Statements.RemoveAt(i);
+            }
+
+            for (var i = 0; i < block.Statements.Count; i++)
+            {
+                var stmt = block.Statements[i];
+                if (stmt is Phi phi)
+                {
+                    var changed = false;
+                    var srcs = phi.Sources.ToArray();
+                    for (var k = 0; k < srcs.Length; k++)
+                    {
+                        if (srcs[k] is { } src && clobbers.TryGetValue(src, out var clobbered))
+                        {
+                            srcs[k] = clobbered;
+                            changed = true;
+                        }
+                    }
+                    if (changed) block.Statements[i] = phi with { Sources = srcs };
+                }
+                else
+                {
+                    block.Statements[i] = ExprMap.MapOperands(stmt, e => ExprMap.Map(e, node =>
+                        node is Use u && clobbers.TryGetValue(u.Variable, out var clobbered) && u.Width <= clobbered.Width
+                            ? clobbered.Read(u.Width) : null));
+                }
+            }
+        }
     }
 
     private static bool SplitTouchesCallBlocks(Block joinG, HashSet<Block> callBlocks)

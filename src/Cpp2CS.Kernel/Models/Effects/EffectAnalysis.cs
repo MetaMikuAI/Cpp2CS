@@ -3,6 +3,7 @@ using Cpp2CS.Machine.Algebra;
 using Cpp2CS.Machine.Flow;
 using Cpp2CS.Machine.Ssa;
 using Cpp2CS.Kernel.Lowering;
+using Cpp2CS.Kernel.Models.Calls;
 using Cpp2CS.Kernel.Models.Runtime;
 using Cpp2CS.Kernel.Models.Typing;
 using Cpp2CS.Kernel.Models.Values;
@@ -57,10 +58,42 @@ internal sealed partial class EffectAnalysis(MethodAnalysis analysis, TypeOracle
     }
 
     /// <summary>
-    /// 不抛出、无副作用：纯定义（其中的读取都不抛出）与无 IL 效果的运行时操作。
+    /// 不抛出、无副作用：无观察使用者的纯定义、纯定义（其中的读取都不抛出）与无 IL 效果的运行时操作。
     /// </summary>
     private bool Transparent(Stmt statement, IReadOnlySet<Sym> nonNull) =>
-        semantics.Statement(statement, nonNull).CanDiscard;
+        statement is Define define && IsUnusedPureDefine(define)
+        || semantics.Statement(statement, nonNull).CanDiscard;
+
+    /// <summary>语句实际被观察到的操作数：普通语句为全部操作数；调用点跳过被调方已证未读且求值无副作用的输入寄存器。</summary>
+    private IEnumerable<Expr> ObservedOperands(Stmt statement)
+    {
+        if (statement is not Call call) return ExprMap.Operands(statement);
+        var shape = analysis.Environment.Shape(call);
+        if (shape.Signature is null && shape.Unused.Count == 0) return ExprMap.Operands(call);
+        var unused = shape.Unused;
+        bool Ignored(Storage register, Expr argument) => unused.Contains(register)
+            && !ExprMap.Walk(argument).Any(e => e is Load or Intrinsic or StackAllocation or ClassProperty
+                || e is Binary binary && EffectSummary.Binary(binary.Op).MayThrow);
+        return CallShapes.ObservedInputs(call, shape.Signature, unused.Count == 0 ? null : Ignored);
+    }
+
+    /// <summary>无访存、无抛出且结果不被任何观察者（含调用点已观察实参）使用的纯定义。</summary>
+    private bool IsUnusedPureDefine(Define define)
+    {
+        if (values.ReadsAt(define).Count != 0) return false;
+        if (ExprMap.Walk(define.Value).Any(e => e is Load or Intrinsic or StackAllocation or ClassProperty
+            || e is Binary binary && EffectSummary.Binary(binary.Op).MayThrow)) return false;
+        return !HasObservedUse(define.Target);
+    }
+
+    private bool HasObservedUse(Variable origin) => Uses.AnyUse(origin, (consumer, variable) => consumer switch
+    {
+        Phi => false,
+        Define def => ExprMap.Walk(def.Value).Any(e => e is Load or Intrinsic or StackAllocation or ClassProperty
+            || e is Binary binary && EffectSummary.Binary(binary.Op).MayThrow),
+        Call other => ObservedOperands(other).SelectMany(ExprMap.Walk).OfType<Use>().Any(u => u.Variable == variable),
+        _ => true,
+    }, throughDefinitions: true);
 
     /// <summary>普通与委托构造沿所有正常路径核实分配时点；已证明的私有字段初始化前缀另由构造模板复核。</summary>
     internal ConstructionBlocker? ConstructionProblem(Call allocation, Call constructor, MethodRef callee, bool provenPrelude)
@@ -153,6 +186,7 @@ internal sealed partial class EffectAnalysis(MethodAnalysis analysis, TypeOracle
                 bool Receiver(int operand) => aliases.Contains(SymTable.Resolve(values.Operands(statement)[operand]));
                 switch (statement)
                 {
+                    case Define define when IsUnusedPureDefine(define): continue;
                     case Define or Branch when (semantics.Statement(statement, nonNull).Exceptions & ~ExceptionEffect.NullReference) == 0
                         && (semantics.Statement(statement, nonNull).Kinds & ~EffectKind.Read) == 0: continue;
                     case Store store: return semantics.StoredReceiver(store) is { } root && aliases.Contains(root);
@@ -205,7 +239,8 @@ internal sealed partial class EffectAnalysis(MethodAnalysis analysis, TypeOracle
     private bool? ReadWitness(Stmt statement, IReadOnlySet<Sym> known, ExceptionEffect permitted,
         Func<ReadSym, MachineEffects.ReadEffect, bool> matches)
     {
-        if (ExprMap.Operands(statement).SelectMany(ExprMap.Walk).Any(e => e is Unknown or Intrinsic or StackAllocation or ClassProperty
+        if (statement is Define define && IsUnusedPureDefine(define)) return null;
+        if (ObservedOperands(statement).SelectMany(ExprMap.Walk).Any(e => e is Unknown or Intrinsic or StackAllocation or ClassProperty
             || e is Binary binary && EffectSummary.Binary(binary.Op).MayThrow)) return false;
         var reads = values.ReadsAt(statement);
         if (reads.Count == 0) return null;
