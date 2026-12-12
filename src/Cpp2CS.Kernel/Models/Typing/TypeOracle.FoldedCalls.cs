@@ -1,3 +1,4 @@
+using System.Numerics;
 using Cpp2CS.Facts;
 using Cpp2CS.Ir;
 using Cpp2CS.Kernel.Models.Calls;
@@ -5,6 +6,7 @@ using Cpp2CS.Kernel.Models.Memory;
 using Cpp2CS.Kernel.Models.Values;
 using Cpp2CS.Machine.Flow;
 using Cpp2CS.Machine.Ssa;
+using Cpp2CS.Waist;
 
 namespace Cpp2CS.Kernel.Models.Typing;
 
@@ -57,7 +59,7 @@ public sealed partial class TypeOracle
             return hiddenBinding;
 
         EnsureCallUseIndex();
-        var observedResultTypes = CollectObservedReturnTypes(call, out var liveResultRegs, out var resultDereferenced);
+        var observedResultTypes = CollectObservedReturnTypes(call, out var liveResultRegs, out var resultDereferenced, out var maxObservedReadBits);
 
         var surviving = new List<MethodRef>();
         string? singleEvidence = null;
@@ -85,7 +87,7 @@ public sealed partial class TypeOracle
         foreach (var (entry, candSig, _) in forms)
         {
             if (candSig is null) continue;
-            if (!TryMatchFoldedCandidate(call, shape, entry, candSig, inputs, liveResultRegs, observedResultTypes, resultDereferenced, hasExactAllocatedCtor, hasDirectBaseCtor, allSameDefinition,
+            if (!TryMatchFoldedCandidate(call, shape, entry, candSig, inputs, liveResultRegs, observedResultTypes, resultDereferenced, maxObservedReadBits, hasExactAllocatedCtor, hasDirectBaseCtor, allSameDefinition,
                 out var matched, out var evidence, out var genericFailure))
             {
                 if (genericFailure is not null) lastGenericFailure ??= genericFailure;
@@ -243,6 +245,7 @@ public sealed partial class TypeOracle
         HashSet<Storage> liveResultRegs,
         IReadOnlyList<TypeRef> observedResultTypes,
         bool resultDereferenced,
+        Dictionary<Storage, int> maxObservedReadBits,
         bool hasExactAllocatedCtor,
         bool hasDirectBaseCtor,
         bool allSameDefinition,
@@ -254,12 +257,16 @@ public sealed partial class TypeOracle
         evidence = null;
         genericFailure = null;
 
-        // 1. 核对所有输入寄存器在调用点有定义、栈输入有栈指针、MethodInfo 槽合法
+        // 1. 核对所有输入寄存器在调用点有定义、栈输入有栈指针（且已定位栈写入须在所需位宽上有定义）、MethodInfo 槽合法
         foreach (var (argValue, piece) in candSig.InputPieces())
         {
             if (piece.Register.Bank == Bank.Stack)
             {
                 if (call.StackPointer is null) return false;
+                if (argValue is { Transfer: Transfer.Value }
+                    && values.BoundInput(call, piece, argValue.Index) is { Value: var stackVal }
+                    && !IsDefinedAtCall(values.Syms.Slice(stackVal, 0, Math.Min(piece.Width, stackVal.Width))))
+                    return false;
                 continue;
             }
             if (piece.Register.Bank is not (Bank.Gpr or Bank.Vec)) continue;
@@ -282,8 +289,8 @@ public sealed partial class TypeOracle
             }
         }
 
-        // 2. 核对返回值寄存器活跃度与用途类型
-        if (!IsReturnCompatible(call, entry, candSig, liveResultRegs, observedResultTypes, resultDereferenced))
+        // 2. 核对返回值寄存器活跃度、用途类型与实际读取位宽（图纸 5.4）
+        if (!IsReturnCompatible(call, entry, candSig, liveResultRegs, observedResultTypes, resultDereferenced, maxObservedReadBits))
             return false;
 
         // 3. 解析接收者与泛型声明类型代入
@@ -400,6 +407,8 @@ public sealed partial class TypeOracle
                 case PhiSym phi:
                     return phi.Sources.Length > 0
                         && phi.AllSources(leaf => Check(leaf, depth + 1), requireEverySource: true, limit: 64);
+                case OpSym op:
+                    return op.Args.Length == 0 || op.Args.All(a => Check(a, depth + 1));
                 case ResultSym res when res.Index > 0:
                     var siteShape = shapes(res.Site);
                     return siteShape.Signature is null && !siteShape.IsRuntime;
@@ -1094,16 +1103,43 @@ public sealed partial class TypeOracle
         return true;
     }
 
+    private int? ScalarIntegerBits(TypeRef type)
+    {
+        var kind = types.Kind(type);
+        if (kind is TypeKind.Int or TypeKind.Bool)
+        {
+            var size = types.Size(type);
+            return size > 0 ? size * 8 : null;
+        }
+        if (kind == TypeKind.Struct && Representation(type) is [_, _, ..]
+            && Innermost(type).Type is var inner && types.Kind(inner) is TypeKind.Int or TypeKind.Bool)
+        {
+            var size = types.Size(inner);
+            return size > 0 ? size * 8 : null;
+        }
+        return null;
+    }
+
+    /// <summary>图纸 5.4：候选返回类型在返回寄存器里实际定义的有效位数（计入 W4 窄返回值扩展契约）。</summary>
+    private int? CandidateDefinedReturnBits(TypeRef candRet)
+    {
+        if (ScalarIntegerBits(candRet) is not { } bits) return null;
+        return facts.Abi.Convention.NarrowReturnExtension == NarrowIntegerExtension.ExtendedTo32 && bits < 32
+            ? 32 : bits;
+    }
+
     private bool IsReturnCompatible(
         Call call,
         MethodRef candidate,
         MachineSignature candSig,
         HashSet<Storage> liveResultRegs,
         IReadOnlyList<TypeRef> observedResultTypes,
-        bool resultDereferenced)
+        bool resultDereferenced,
+        Dictionary<Storage, int> maxObservedReadBits)
     {
         var candRet = candidate.Concrete(candidate.Method.ReturnType);
         var candIsVoid = ManagedTypes.IsVoid(candRet);
+        var candDefinedBits = candIsVoid ? null : CandidateDefinedReturnBits(candRet);
 
         if (call.IsTail)
         {
@@ -1112,6 +1148,9 @@ public sealed partial class TypeOracle
             {
                 if (candIsVoid || candSig.Return is null) return false;
                 if (!AreValueTypesCompatible(candRet, callerRet, allowStructScalarCoercion: true))
+                    return false;
+                // 图纸 5.4：尾调用按调用方自己的返回类型算，返回类型比调用方更窄的候选出局。
+                if (candDefinedBits is { } cBits && ScalarIntegerBits(callerRet) is { } callerBits && cBits < callerBits)
                     return false;
             }
             return true;
@@ -1134,6 +1173,12 @@ public sealed partial class TypeOracle
             }
         }
 
+        // 图纸 5.4：调用方未先做窄扩展就按更宽位数读取返回寄存器时，返回类型更窄的候选出局。
+        if (candDefinedBits is { } definedBits && candSig.Return is { Transfer: Transfer.Value, Pieces: [var retPiece] }
+            && maxObservedReadBits.TryGetValue(retPiece.Register, out var observedBits)
+            && observedBits > definedBits)
+            return false;
+
         if (resultDereferenced)
         {
             if (candIsVoid) return false;
@@ -1152,6 +1197,8 @@ public sealed partial class TypeOracle
         {
             if (candIsVoid) return false;
             if (!AreValueTypesCompatible(candRet, expectedUse, allowStructScalarCoercion: true))
+                return false;
+            if (candDefinedBits is { } cBits && ScalarIntegerBits(expectedUse) is { } useBits && cBits < useBits)
                 return false;
         }
 
@@ -1243,23 +1290,30 @@ public sealed partial class TypeOracle
         }
     }
 
-    private List<TypeRef> CollectObservedReturnTypes(Call call, out HashSet<Storage> liveRegs, out bool dereferenced)
+    private List<TypeRef> CollectObservedReturnTypes(
+        Call call,
+        out HashSet<Storage> liveRegs,
+        out bool dereferenced,
+        out Dictionary<Storage, int> maxObservedReadBits)
     {
         liveRegs = [];
         dereferenced = false;
+        maxObservedReadBits = [];
         var expectedTypes = new List<TypeRef>();
         if (call.IsTail || call.Defines.Length == 0) return expectedTypes;
 
-        var tracked = new HashSet<Sym>();
         for (var r = 0; r < call.Defines.Length && r < call.Results.Length; r++)
         {
             if (call.Defines[r] is not { } defVar) continue;
             if (!observedVars!.Contains(defVar)) continue;
-            liveRegs.Add(call.Results[r]);
+            var reg = call.Results[r];
+            liveRegs.Add(reg);
             var sym = values.Of(defVar);
-            tracked.Add(sym);
-            // 追溯该返回值变量在函数中的直接观察使用
-            CollectUsesOfVar(call, defVar, sym, expectedTypes, ref dereferenced, new HashSet<Variable>());
+            var maxRead = 0;
+            // 追溯该返回值变量在函数中的直接观察使用及实际读取的最大低位宽度
+            CollectUsesOfVar(call, defVar, 0, defVar.Width, sym, expectedTypes, ref dereferenced, ref maxRead, new Dictionary<Variable, (int Low, int High)>());
+            if (maxRead > 0)
+                maxObservedReadBits[reg] = maxObservedReadBits.TryGetValue(reg, out var prev) ? Math.Max(prev, maxRead) : maxRead;
         }
 
         return expectedTypes;
@@ -1268,28 +1322,66 @@ public sealed partial class TypeOracle
     private void CollectUsesOfVar(
         Call originCall,
         Variable v,
+        int lowBit,
+        int highBit,
         Sym originSym,
         List<TypeRef> expectedTypes,
         ref bool dereferenced,
-        HashSet<Variable> visitedVars)
+        ref int maxReadBits,
+        Dictionary<Variable, (int Low, int High)> visitedRange)
     {
-        if (!visitedVars.Add(v)) return;
+        if (lowBit >= highBit) return;
+        if (visitedRange.TryGetValue(v, out var prev) && prev.Low <= lowBit && prev.High >= highBit) return;
+        visitedRange[v] = visitedRange.TryGetValue(v, out var cur)
+            ? (Math.Min(cur.Low, lowBit), Math.Max(cur.High, highBit))
+            : (lowBit, highBit);
         if (!varUsers!.TryGetValue(v, out var users)) return;
+
+        int Observed(int width) => width > lowBit ? Math.Min(highBit, width) : 0;
 
         foreach (var stmt in users)
         {
             switch (stmt)
             {
-                case Define d when d.Value is Use { Variable: var src } && src == v:
-                    CollectUsesOfVar(originCall, d.Target, originSym, expectedTypes, ref dereferenced, visitedVars);
+                case Define d:
+                    if (!observedVars!.Contains(d.Target)) break;
+                    if (TryPassThroughWidth(d.Value, v, highBit, out var nextHigh))
+                    {
+                        CollectUsesOfVar(originCall, d.Target, lowBit, nextHigh, originSym, expectedTypes, ref dereferenced, ref maxReadBits, visitedRange);
+                        break;
+                    }
+                    // x86-64 局部低位覆写（如 mov al, 1 / setcc al -> Insert(Base: v, Value: val, Low: 0)）：
+                    // d.Target 的 [0, val.Width) 不再来自 v，仅 [max(lowBit, val.Width), highBit) 仍继承自 v。
+                    if (d.Value is Insert { Base: Use { Variable: var insBase }, Value: var insVal, Low: 0 } && insBase == v)
+                    {
+                        var valRead = ReadWidthInExpr(insVal, v, Math.Min(highBit, insVal.Width));
+                        maxReadBits = Math.Max(maxReadBits, Observed(valRead));
+                        CollectUsesOfVar(originCall, d.Target, Math.Max(lowBit, insVal.Width), highBit, originSym, expectedTypes, ref dereferenced, ref maxReadBits, visitedRange);
+                        break;
+                    }
+                    if (TryExplicitNarrowExtensionBits(d.Value, v, highBit, out var extReadBits))
+                    {
+                        // 显式窄扩展（如 movzx/movsx 从 8/16 位扩展）：只消费了低 extReadBits 位，不继续沿目标变量透传
+                        maxReadBits = Math.Max(maxReadBits, Observed(extReadBits));
+                        break;
+                    }
+                    maxReadBits = Math.Max(maxReadBits, Observed(ReadWidthInExpr(d.Value, v, highBit)));
+                    break;
+                case Phi p:
+                    if (!observedVars!.Contains(p.Target)) break;
+                    if (p.Sources.Contains(v))
+                        CollectUsesOfVar(originCall, p.Target, lowBit, highBit, originSym, expectedTypes, ref dereferenced, ref maxReadBits, visitedRange);
                     break;
                 case Return ret when !ManagedTypes.IsVoid(ReturnType) && ret.Pieces.Length > 0:
                     var retOps = values.Operands(ret);
-                    var retContent = SymTable.Resolve(values.ReturnContent(ret, retOps,
-                        types.ValueWidth(ReturnType) is > 0 and var w ? w : originSym.Width));
-                    if (ReferenceEquals(retContent, originSym)
-                        || retContent is SliceSym { Low: 0 } retSl && ReferenceEquals(SymTable.Resolve(retSl.Base), originSym))
+                    var retWidth = types.ValueWidth(ReturnType) is > 0 and var w ? w : originSym.Width;
+                    var retContent = SymTable.Resolve(values.ReturnContent(ret, retOps, retWidth));
+                    if (lowBit == 0 && (ReferenceEquals(retContent, originSym)
+                        || retContent is SliceSym { Low: 0 } retSl && ReferenceEquals(SymTable.Resolve(retSl.Base), originSym)))
                         expectedTypes.Add(ReturnType);
+                    var retLimit = ScalarIntegerBits(ReturnType) is { } rb ? Math.Min(highBit, rb) : highBit;
+                    foreach (var pieceExpr in ret.Pieces)
+                        maxReadBits = Math.Max(maxReadBits, Observed(ReadWidthInExpr(pieceExpr.Value, v, retLimit)));
                     break;
                 case Store store:
                     var storeOps = values.Operands(store);
@@ -1297,17 +1389,22 @@ public sealed partial class TypeOracle
                     {
                         var addr = SymTable.Resolve(storeOps[0]);
                         var storedVal = SymTable.Resolve(storeOps[1]);
-                        if (IsDirectOrBaseOf(addr, originSym))
+                        if (lowBit == 0 && IsDirectOrBaseOf(addr, originSym))
                             dereferenced = true;
-                        if (ReferenceEquals(storedVal, originSym)
-                            || storedVal is SliceSym { Low: 0 } storeSl && ReferenceEquals(SymTable.Resolve(storeSl.Base), originSym))
+                        if (lowBit == 0 && (ReferenceEquals(storedVal, originSym)
+                            || storedVal is SliceSym { Low: 0 } storeSl && ReferenceEquals(SymTable.Resolve(storeSl.Base), originSym)))
                         {
                             if (Locate(storeOps[0], store.Value.Width) is { } place)
                                 expectedTypes.Add(place.Type);
                         }
                     }
+                    maxReadBits = Math.Max(maxReadBits, Observed(ReadWidthInExpr(store.Target, v, highBit)));
+                    maxReadBits = Math.Max(maxReadBits, Observed(ReadWidthInExpr(store.Value, v, Math.Min(highBit, store.Value.Width))));
                     break;
                 case Call other when !ReferenceEquals(other, originCall):
+                    maxReadBits = Math.Max(maxReadBits, Observed(ReadWidthInExpr(other.Target, v, highBit)));
+                    if (other.DelegateReceiver is { } dr)
+                        maxReadBits = Math.Max(maxReadBits, Observed(ReadWidthInExpr(dr, v, highBit)));
                     var otherShape = shapes(other);
                     if (otherShape.Signature is { } otherSig && TryKnownCallee(other, otherShape) is { } otherCallee)
                     {
@@ -1319,28 +1416,138 @@ public sealed partial class TypeOracle
                             var cap = values.CapturedInput(other, piece.Register, piece.Width, otherArgs);
                             if (cap is null) continue;
                             var argSym = SymTable.Resolve(values.Syms.Slice(cap, 0, piece.Width));
-                            if (ReferenceEquals(argSym, originSym)
-                                || argSym is SliceSym { Low: 0 } argSl && ReferenceEquals(SymTable.Resolve(argSl.Base), originSym))
-                                expectedTypes.Add(ArgumentType(other, otherCallee, param.Index));
+                            var paramType = ArgumentType(other, otherCallee, param.Index);
+                            if (lowBit == 0 && (ReferenceEquals(argSym, originSym)
+                                || argSym is SliceSym { Low: 0 } argSl && ReferenceEquals(SymTable.Resolve(argSl.Base), originSym)))
+                                expectedTypes.Add(paramType);
+                            var argIdx = other.CapturedIndex(piece.Register, piece.Width);
+                            if (argIdx >= 0 && argIdx < other.Arguments.Length)
+                            {
+                                var paramLimit = ScalarIntegerBits(paramType) is { } pb ? Math.Min(highBit, pb) : Math.Min(highBit, piece.Width);
+                                maxReadBits = Math.Max(maxReadBits, Observed(ReadWidthInExpr(other.Arguments[argIdx], v, paramLimit)));
+                            }
                         }
                     }
                     else if (other.Op is { } op && otherShape.IsRuntime)
                     {
-                        if (op.Kind is OpKind.NullCheck or OpKind.IsInst or OpKind.IsInstArrayElement or OpKind.Unbox or OpKind.Throw or OpKind.ThrowManaged or OpKind.InterfaceInvokeData)
+                        if (lowBit == 0 && op.Kind is OpKind.NullCheck or OpKind.IsInst or OpKind.IsInstArrayElement or OpKind.Unbox or OpKind.Throw or OpKind.ThrowManaged or OpKind.InterfaceInvokeData)
                         {
                             var ops = values.Operands(other);
                             if (ops.Count > 1 && ReferenceEquals(SymTable.Resolve(ops[1]), originSym))
                                 dereferenced = true;
                         }
+                        foreach (var argExpr in other.Arguments)
+                            maxReadBits = Math.Max(maxReadBits, Observed(ReadWidthInExpr(argExpr, v, highBit)));
                     }
                     break;
                 default:
                     // 检查任意语句中是否将 originSym 作为内存读取的基址解引用
-                    foreach (var read in values.ReadsAt(stmt))
-                        if (IsDirectOrBaseOf(SymTable.Resolve(read.Address), originSym))
-                            dereferenced = true;
+                    if (lowBit == 0)
+                        foreach (var read in values.ReadsAt(stmt))
+                            if (IsDirectOrBaseOf(SymTable.Resolve(read.Address), originSym))
+                                dereferenced = true;
+                    foreach (var opExpr in ExprMap.Operands(stmt))
+                        maxReadBits = Math.Max(maxReadBits, Observed(ReadWidthInExpr(opExpr, v, highBit)));
                     break;
             }
+        }
+    }
+
+    private static bool TryPassThroughWidth(Expr expr, Variable v, int throughBits, out int nextBits)
+    {
+        nextBits = 0;
+        switch (expr)
+        {
+            case Use { Variable: var src, Width: var w } when src == v:
+                nextBits = Math.Min(throughBits, w);
+                return true;
+            case Ir.Convert { Kind: ConvKind.Truncate, Operand: Use { Variable: var src, Width: var uw }, Width: var w } when src == v:
+                nextBits = Math.Min(throughBits, Math.Min(uw, w));
+                return true;
+            // x86-64 32 位寄存器拷贝（mov r32, eax）：提升为 ZeroExtend64(Truncate32(v)) 或 ZeroExtend64(Use(v, 32))
+            case Ir.Convert { Kind: ConvKind.ZeroExtend, Width: 64, Operand: Use { Variable: var src, Width: 32 } } when src == v:
+                nextBits = Math.Min(throughBits, 32);
+                return true;
+            case Ir.Convert { Kind: ConvKind.ZeroExtend, Width: 64, Operand: Ir.Convert { Kind: ConvKind.Truncate, Width: 32, Operand: Use { Variable: var src, Width: var uw } } } when src == v:
+                nextBits = Math.Min(throughBits, Math.Min(uw, 32));
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static bool TryExplicitNarrowExtensionBits(Expr expr, Variable v, int throughBits, out int readBits)
+    {
+        readBits = 0;
+        // 剥离 x86-64 外层 32->64 隐式零扩展
+        if (expr is Ir.Convert { Kind: ConvKind.ZeroExtend, Width: 64, Operand: { Width: 32 } inner32 })
+            expr = inner32;
+        if (expr is Ir.Convert { Kind: ConvKind.ZeroExtend or ConvKind.SignExtend, Operand: var srcExpr })
+        {
+            int? narrow = srcExpr switch
+            {
+                Use { Variable: var src, Width: var w } when src == v && w < 32 => w,
+                Ir.Convert { Kind: ConvKind.Truncate, Operand: Use { Variable: var src, Width: var uw }, Width: var w } when src == v && w < 32 => Math.Min(uw, w),
+                Extract { Operand: Use { Variable: var src, Width: var uw }, Low: 0, Width: var w } when src == v && w < 32 => Math.Min(uw, w),
+                _ => null,
+            };
+            if (narrow is { } n)
+            {
+                readBits = Math.Min(throughBits, n);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static int ReadWidthInExpr(Expr expr, Variable v, int limit)
+    {
+        if (limit <= 0) return 0;
+        switch (expr)
+        {
+            case Use u:
+                return u.Variable == v ? Math.Min(limit, u.Width) : 0;
+            case Ir.Convert { Kind: ConvKind.Truncate, Operand: var sub, Width: var w }:
+                return ReadWidthInExpr(sub, v, Math.Min(limit, w));
+            case Extract { Operand: var sub, Low: var low, Width: var w }:
+                return ReadWidthInExpr(sub, v, Math.Min(limit, low + w));
+            case Ir.Convert { Kind: ConvKind.ZeroExtend or ConvKind.SignExtend, Operand: var sub }:
+                return ReadWidthInExpr(sub, v, Math.Min(limit, sub.Width));
+            case Ir.Convert { Operand: var sub }:
+                return ReadWidthInExpr(sub, v, Math.Min(limit, sub.Width));
+            case Binary { Op: BinOp.And, Left: var l, Right: Const { Value: var mask } } when mask != 0:
+                return ReadWidthInExpr(l, v, Math.Min(limit, 64 - BitOperations.LeadingZeroCount(mask)));
+            case Binary { Op: BinOp.And, Left: Const { Value: var mask }, Right: var r } when mask != 0:
+                return ReadWidthInExpr(r, v, Math.Min(limit, 64 - BitOperations.LeadingZeroCount(mask)));
+            case Binary { Op: BinOp.Add or BinOp.Sub or BinOp.Mul or BinOp.Or or BinOp.Xor or BinOp.And, Left: var l, Right: var r }:
+                return Math.Max(ReadWidthInExpr(l, v, limit), ReadWidthInExpr(r, v, limit));
+            case Binary { Left: var l, Right: var r }:
+                return Math.Max(ReadWidthInExpr(l, v, Math.Min(limit, l.Width)), ReadWidthInExpr(r, v, Math.Min(limit, r.Width)));
+            case Unary { Op: UnOp.Neg or UnOp.Not, Operand: var sub }:
+                return ReadWidthInExpr(sub, v, limit);
+            case Unary { Operand: var sub }:
+                return ReadWidthInExpr(sub, v, Math.Min(limit, sub.Width));
+            case Compare { Left: var l, Right: var r }:
+                return Math.Max(ReadWidthInExpr(l, v, Math.Min(limit, l.Width)), ReadWidthInExpr(r, v, Math.Min(limit, r.Width)));
+            case Select { Condition: var c, True: var t, False: var f }:
+                return Math.Max(ReadWidthInExpr(c, v, Math.Min(limit, c.Width)),
+                    Math.Max(ReadWidthInExpr(t, v, limit), ReadWidthInExpr(f, v, limit)));
+            case Logical { Left: var l, Right: var r }:
+                return Math.Max(ReadWidthInExpr(l, v, Math.Min(limit, l.Width)), ReadWidthInExpr(r, v, Math.Min(limit, r.Width)));
+            case Not { Operand: var sub }:
+                return ReadWidthInExpr(sub, v, Math.Min(limit, sub.Width));
+            case Load { Address: var addr }:
+                return ReadWidthInExpr(addr, v, Math.Min(limit, addr.Width));
+            case Insert { Base: var b, Value: var val, Low: var low }:
+                var valBits = limit > low ? ReadWidthInExpr(val, v, Math.Min(limit - low, val.Width)) : 0;
+                var baseBits = (low == 0 && limit <= val.Width) ? 0 : ReadWidthInExpr(b, v, limit);
+                return Math.Max(baseBits, valBits);
+            case Intrinsic { Arguments: var args }:
+                var max = 0;
+                foreach (var a in args) max = Math.Max(max, ReadWidthInExpr(a, v, Math.Min(limit, a.Width)));
+                return max;
+            default:
+                return 0;
         }
     }
 
