@@ -38,6 +38,7 @@ internal static class X64DifferentialCheck
         string? truthJson = null;
         string? assemblyFilter = null;
         string? symbolsPath = null;
+        string? reportPath = null;
         var scanWholeIl2Cpp = false;
         var trials = 16;
         var seed = 0x2026_0319;
@@ -54,6 +55,9 @@ internal static class X64DifferentialCheck
                     break;
                 case "--symbols" when i + 1 < options.Length:
                     symbolsPath = Path.GetFullPath(options[++i]);
+                    break;
+                case "--output" when i + 1 < options.Length:
+                    reportPath = Path.GetFullPath(options[++i]);
                     break;
                 case "--all-section":
                     scanWholeIl2Cpp = true;
@@ -78,7 +82,7 @@ internal static class X64DifferentialCheck
             return 2;
         }
 
-        var fnTable = FunctionTable.Build(image);
+        var codeMap = X64CodeMap.Build(image);
 
         // 1. 确定要扫描的函数列表（优先使用 --assemblies 从元数据注册表选取，也可配合 --truth 或整节扫描）
         var functions = new List<(string Name, ulong Start, ulong End)>();
@@ -93,15 +97,14 @@ internal static class X64DifferentialCheck
                 .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
                 .ToHashSet(StringComparer.Ordinal);
             var seen = new HashSet<ulong>();
-            var fdeMap = fnTable.Ranges.Where(r => r.End > r.Start).ToDictionary(r => r.Start, r => r.End);
 
             foreach (var entry in regs.Entries)
             {
                 if (entry.Method is not { } m || entry.Address == 0) continue;
                 if (asmSet is not null && !asmSet.Contains(m.Method.Owner.Assembly)) continue;
                 if (!seen.Add(entry.Address)) continue;
-                if (fdeMap.TryGetValue(entry.Address, out var end))
-                    functions.Add(($"{m.Method.Owner.FullName}.{m.Method.Name}", entry.Address, end));
+                if (codeMap.At(entry.Address) is { } fn && fn.Start == entry.Address && fn.End > fn.Start)
+                    functions.Add(($"{m.Method.Owner.FullName}.{m.Method.Name}", fn.Start, fn.End));
             }
             functions.Sort((a, b) => a.Start.CompareTo(b.Start));
         }
@@ -117,6 +120,9 @@ internal static class X64DifferentialCheck
         var totalTraps = 0;
         var totalAtomics = 0;
 
+        var isPe = image.Format == BinaryFormat.Pe64;
+        var imageBase = image.PreferredBase;
+
         void ScanRange(string owner, ulong start, ulong end, bool recordOpaqueByFunc)
         {
             if (end <= start) return;
@@ -127,12 +133,23 @@ internal static class X64DifferentialCheck
             var decoder = Decoder.Create(64, reader, start);
             var stmts = new List<Stmt>();
             var limit = start + (ulong)rawBytes.Length;
+            var sawImageBase = false;
 
             while (decoder.IP < limit)
             {
                 var ip = decoder.IP;
                 decoder.Decode(out var ins);
                 if (ins.IsInvalid || ins.Length == 0) break;
+                if (isPe)
+                {
+                    if (ins.Mnemonic == Mnemonic.Lea && ins.IsIPRelativeMemoryOperand && ins.IPRelativeMemoryAddress == imageBase)
+                        sawImageBase = true;
+                    else if (sawImageBase && ins.MemoryBase != Register.None && ins.MemoryIndex != Register.None && ins.MemoryDisplSize >= 4)
+                    {
+                        var tableAddr = unchecked(imageBase + ins.MemoryDisplacement32);
+                        if (tableAddr > ins.NextIP && tableAddr < limit) limit = tableAddr;
+                    }
+                }
                 totalInstructions++;
 
                 stmts.Clear();
@@ -173,8 +190,8 @@ internal static class X64DifferentialCheck
             var il2cppSec = image.Section("il2cpp");
             if (il2cppSec is not null)
             {
-                var secFuncs = LoadSectionFunctions(fnTable, il2cppSec);
-                Console.WriteLine($"[x64-diff] 补充扫描 il2cpp 节 {secFuncs.Count} 个 FDE 函数以覆盖全量指令形式...");
+                var secFuncs = LoadSectionFunctions(codeMap, il2cppSec);
+                Console.WriteLine($"[x64-diff] 补充扫描 il2cpp 节 {secFuncs.Count} 个函数以覆盖全量指令形式...");
                 foreach (var (name, start, end) in secFuncs)
                     ScanRange(name, start, end, recordOpaqueByFunc: false);
             }
@@ -199,8 +216,10 @@ internal static class X64DifferentialCheck
         var rng = new Random(seed);
         var testedForms = 0;
         var passedTrials = 0;
+        var totalSkippedTrials = 0;
         var failedForms = 0;
-        var skippedForms = 0;
+        var skippedAllForms = 0;
+        var reportRows = new List<string> { "form\ttrials\texecuted\tpassed\tskipped\tstatus\tsample" };
 
         foreach (var sample in forms.Values.OrderBy(s => s.Key, StringComparer.Ordinal))
         {
@@ -210,13 +229,21 @@ internal static class X64DifferentialCheck
 
             var formFailed = false;
             var executed = 0;
+            var passed = 0;
+            var skipped = 0;
             for (var t = 0; t < trials; t++)
             {
                 var status = RunSingleTrial(sample, stmts, t, rng, out var error);
-                if (status == TrialStatus.Skipped) continue;
+                if (status == TrialStatus.Skipped)
+                {
+                    skipped++;
+                    totalSkippedTrials++;
+                    continue;
+                }
                 executed++;
                 if (status == TrialStatus.Passed)
                 {
+                    passed++;
                     passedTrials++;
                 }
                 else
@@ -230,18 +257,44 @@ internal static class X64DifferentialCheck
                 }
             }
 
+            string formStatus;
             if (executed == 0)
             {
-                skippedForms++;
-                Console.WriteLine($"  [SKIP] {sample.Key} ({sample.Owner} @ 0x{ins.IP:x}: {ins})");
+                skippedAllForms++;
+                failedForms++;
+                formStatus = "FAIL-ALL-SKIPPED";
+                Console.Error.WriteLine($"✗ ALL-SKIPPED [{sample.Key}] ({sample.Owner} @ 0x{ins.IP:x}: {ins}) trials={trials} skipped={skipped}");
             }
-            else if (!formFailed) testedForms++;
+            else if (formFailed)
+            {
+                formStatus = "FAIL";
+            }
+            else
+            {
+                testedForms++;
+                formStatus = "PASS";
+            }
+            reportRows.Add($"{sample.Key}\t{trials}\t{executed}\t{passed}\t{skipped}\t{formStatus}\t{sample.Owner} @ 0x{ins.IP:x}: {ins}");
+        }
+
+        if (reportPath is not null)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(reportPath)!);
+            File.WriteAllLines(reportPath, reportRows, new System.Text.UTF8Encoding(false));
+        }
+
+        Console.WriteLine();
+        Console.WriteLine($"[x64-diff] 每种形式试验统计（总计 {forms.Count} 种，总跳过试验 {totalSkippedTrials} 次）：");
+        foreach (var row in reportRows.Skip(1))
+        {
+            var c = row.Split('\t');
+            Console.WriteLine($"  {c[0],-44} trials={c[1],2} exec={c[2],2} pass={c[3],2} skip={c[4],2} [{c[5]}]");
         }
 
         Console.WriteLine();
         Console.WriteLine(failedForms == 0
-            ? $"✓ x64-diff 通过：{testedForms}/{forms.Count} 种指令形式全部一致（{passedTrials} 次随机/边界试验，跳过 {skippedForms}）"
-            : $"✗ x64-diff 失败：{failedForms} 种指令形式存在差异，{testedForms} 种通过（{passedTrials} 次通过）");
+            ? $"✓ x64-diff 通过：{testedForms}/{forms.Count} 种指令形式全部一致（{passedTrials} 次通过，跳过试验 {totalSkippedTrials} 次，全跳过形式 0）"
+            : $"✗ x64-diff 失败：{failedForms} 种形式未通过（其中全跳过形式 {skippedAllForms}），{testedForms} 种通过（{passedTrials} 次通过）");
         return failedForms == 0 ? 0 : 1;
     }
 
@@ -331,12 +384,14 @@ internal static class X64DifferentialCheck
             if (ins.GetOpKind(0) == IcedOpKind.Register)
             {
                 var divReg = X64Registers.TryMap(ins.GetOpRegister(0))!.Value.Slot.Index;
-                var divVal = (ulong)rng.Next(3, 5000);
+                var divVal = w == 8
+                    ? (ulong)rng.Next(3, 120)
+                    : (ulong)rng.Next(3, 5000);
                 if (ins.Mnemonic == Mnemonic.Idiv && (trialIndex & 1) != 0) divVal = unchecked(0UL - divVal);
                 gprs[divReg] = divVal;
             }
             // 将高位清为符号扩展或 0，保证商在目标位宽内
-            if (w == 8) gprs[X64Registers.Rax] = (ulong)(trialIndex % 2 == 0 ? rng.Next(0, 100) : unchecked((ushort)(short)rng.Next(-50, 50)));
+            if (w == 8) gprs[X64Registers.Rax] = (ulong)(ins.Mnemonic == Mnemonic.Div ? rng.Next(0, 100) : unchecked((ushort)(short)rng.Next(-50, 50)));
             else if (w == 16)
             {
                 var lo = (ulong)rng.Next(0, 1000);
@@ -357,7 +412,7 @@ internal static class X64DifferentialCheck
             }
         }
 
-        // 对间接跳转/调用保证目标落在规范用户地址（寄存器或内存目标槽均给出规范 48 位地址）
+        // 对间接跳转/调用或 RET 保证目标落在规范用户地址（寄存器、内存目标槽或栈顶返回地址均给出规范 48 位地址）
         ulong? preWrittenMemAddr = null;
         ulong preWrittenMemVal = 0;
         if (isIndirectCtrl)
@@ -372,6 +427,11 @@ internal static class X64DifferentialCheck
                 preWrittenMemAddr = ComputeMemoryAddress(ins, gprs);
                 preWrittenMemVal = canonicalTarget;
             }
+        }
+        else if (ins.Mnemonic == Mnemonic.Ret)
+        {
+            preWrittenMemAddr = gprs[X64Registers.Rsp];
+            preWrittenMemVal = 0x0000_0003_0000_0000UL + (ulong)(rng.Next(0, 4096) * 4);
         }
 
         // 构造初始标志位（CF, PF, ZF, SF, OF 均随机组合）
@@ -715,11 +775,11 @@ internal static class X64DifferentialCheck
         return result;
     }
 
-    private static List<(string Name, ulong Start, ulong End)> LoadSectionFunctions(FunctionTable table, ImageSection sec)
+    private static List<(string Name, ulong Start, ulong End)> LoadSectionFunctions(X64CodeMap map, ImageSection sec)
     {
         var list = new List<(string Name, ulong Start, ulong End)>();
         var secEnd = sec.Address + sec.Size;
-        foreach (var f in table.Ranges)
+        foreach (var f in map.Functions)
         {
             if (f.Start >= sec.Address && f.End <= secEnd && f.End > f.Start)
                 list.Add(($"fn_0x{f.Start:x}", f.Start, f.End));
