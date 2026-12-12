@@ -134,6 +134,12 @@ public static class RecoverySession
             {
                 binary = facts.Model.Image.Sha256,
                 metadataVersion = facts.Model.MetadataVersion,
+                symbols = new
+                {
+                    source = facts.Model.Image.DebugSymbolSource ?? "none",
+                    sha256 = facts.Model.Image.DebugSymbolSha256,
+                    functions = facts.Model.Image.DebugFunctionSymbols.Count,
+                },
             },
         };
         File.WriteAllText(Path.Combine(request.Output, "run.json"),

@@ -14,30 +14,83 @@ internal static class ElfMethodGuardSymbols
     internal static readonly IReadOnlyDictionary<ulong, MethodGuardSymbol> Empty = new Dictionary<ulong, MethodGuardSymbol>();
     internal static readonly IReadOnlyDictionary<ulong, DebugFunctionSymbol[]> EmptyFunctions = new Dictionary<ulong, DebugFunctionSymbol[]>();
 
-    internal static (IReadOnlyDictionary<ulong, MethodGuardSymbol> Guards, IReadOnlyDictionary<ulong, DebugFunctionSymbol[]> Functions, string? Source)
-        ReadAll(string path, ElfTables main, ImageDocument image)
+    internal static (IReadOnlyDictionary<ulong, MethodGuardSymbol> Guards, IReadOnlyDictionary<ulong, DebugFunctionSymbol[]> Functions, string? Source, string? Sha256)
+        ReadAll(string? path, ElfTables main, ImageDocument image, string? explicitSymbolsPath = null)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitSymbolsPath))
+            return ReadExplicit(explicitSymbolsPath, main, image);
+
+        if (path is not null)
+        {
+            var debugLink = ReadDebugLink(path, main, image);
+            if (debugLink.Source is not null)
+                return debugLink;
+        }
+
+        // ELF 自身包含 .symtab（未剥离）时，直接读取自带符号并记录来源与主映像 SHA256。
+        if (main.Sections.Any(s => s.Type == 2))
+        {
+            var hash = image.Sha256.ToLowerInvariant();
+            const string source = "elf-embedded:.symtab";
+            return (Guards(main, image, source), FunctionSymbols(main, image), source, hash);
+        }
+
+        // 无 .gnu_debuglink 且无 .symtab，但 ELF 仍带动态符号表（.dynsym）时记录来源。
+        if (image.Exports.Count > 0 || image.Imports.Count > 0)
+            return (Empty, EmptyFunctions, "elf-embedded:.dynsym", image.Sha256.ToLowerInvariant());
+
+        return (Empty, EmptyFunctions, null, null);
+    }
+
+    private static (IReadOnlyDictionary<ulong, MethodGuardSymbol> Guards, IReadOnlyDictionary<ulong, DebugFunctionSymbol[]> Functions, string? Source, string? Sha256)
+        ReadExplicit(string symbolsPath, ElfTables main, ImageDocument image)
+    {
+        var fullPath = Path.GetFullPath(symbolsPath);
+        if (!File.Exists(fullPath))
+            throw new InvalidDataException($"找不到符号表文件：{symbolsPath}");
+        var bytes = File.ReadAllBytes(fullPath);
+        if (bytes.Length >= 4 && bytes[0] == 0x7f && bytes[1] == (byte)'E' && bytes[2] == (byte)'L' && bytes[3] == (byte)'F')
+        {
+            var reader = new ImageReader(bytes);
+            var debug = new ElfTables(reader);
+            if (reader.U16(16) != main.Reader.U16(16) || debug.Machine != main.Machine)
+                throw new InvalidDataException($"显式 ELF 符号文件与目标映像不匹配：{symbolsPath}");
+            var mainBuildId = BuildId(main);
+            var debugBuildId = BuildId(debug);
+            if (mainBuildId is not null && debugBuildId is not null && mainBuildId != debugBuildId)
+                throw new InvalidDataException($"显式 ELF 符号文件 BuildID 不匹配：{symbolsPath}");
+            var hash = Convert.ToHexStringLower(SHA256.HashData(bytes));
+            var source = $"explicit-elf:{Path.GetFileName(fullPath)}" + (debugBuildId is null ? "" : $" BuildID={debugBuildId}");
+            return (Guards(debug, image, source), FunctionSymbols(debug, image), source, hash);
+        }
+        var (funcs, tsvSource, tsvHash) = PeFunctionSymbols.ReadExplicit(symbolsPath, image);
+        return (Empty, funcs, tsvSource, tsvHash);
+    }
+
+    private static (IReadOnlyDictionary<ulong, MethodGuardSymbol> Guards, IReadOnlyDictionary<ulong, DebugFunctionSymbol[]> Functions, string? Source, string? Sha256)
+        ReadDebugLink(string path, ElfTables main, ImageDocument image)
     {
         try
         {
-            if (main.Sections.Where(s => s.Name == ".gnu_debuglink" && s.Type == 1).ToArray() is not [var link]) return (Empty, EmptyFunctions, null);
+            if (main.Sections.Where(s => s.Name == ".gnu_debuglink" && s.Type == 1).ToArray() is not [var link]) return (Empty, EmptyFunctions, null, null);
             var filename = main.Reader.String(link.Offset, link.Size, 0);
-            if (filename is "" or "." or ".." || !filename.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.')) return (Empty, EmptyFunctions, null);
+            if (filename is "" or "." or ".." || !filename.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.')) return (Empty, EmptyFunctions, null, null);
             var crcOffset = (filename.Length + 4) & ~3;
-            if ((ulong)crcOffset + 4 != link.Size || BuildId(main) is not { } buildId) return (Empty, EmptyFunctions, null);
+            if ((ulong)crcOffset + 4 != link.Size || BuildId(main) is not { } buildId) return (Empty, EmptyFunctions, null, null);
             var crc = main.Reader.U32(link.Offset + crcOffset);
             var file = new FileInfo(Path.Combine(Path.GetDirectoryName(path) ?? "", filename));
-            if (!file.Exists || (file.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0 || file.Length < 64) return (Empty, EmptyFunctions, null);
+            if (!file.Exists || (file.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0 || file.Length < 64) return (Empty, EmptyFunctions, null, null);
             var reader = new ImageReader(File.ReadAllBytes(file.FullName));
-            if (Crc32(reader.Bytes) != crc) return (Empty, EmptyFunctions, null);
+            if (Crc32(reader.Bytes) != crc) return (Empty, EmptyFunctions, null, null);
             var debug = new ElfTables(reader);
-            if (reader.U16(16) != main.Reader.U16(16) || debug.Machine != main.Machine || BuildId(debug) != buildId) return (Empty, EmptyFunctions, null);
+            if (reader.U16(16) != main.Reader.U16(16) || debug.Machine != main.Machine || BuildId(debug) != buildId) return (Empty, EmptyFunctions, null, null);
             var hash = Convert.ToHexStringLower(SHA256.HashData(reader.Bytes));
-            var source = $"GNU debuglink={filename} CRC32={crc:x8} BuildID={buildId} SHA256={hash}";
-            return (Guards(debug, image, source), FunctionSymbols(debug, image), source);
+            var source = $"GNU debuglink={filename} CRC32={crc:x8} BuildID={buildId}";
+            return (Guards(debug, image, $"{source} SHA256={hash}"), FunctionSymbols(debug, image), source, hash);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or OverflowException)
         {
-            return (Empty, EmptyFunctions, null);
+            return (Empty, EmptyFunctions, null, null);
         }
     }
 

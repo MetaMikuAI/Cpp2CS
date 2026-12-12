@@ -35,8 +35,8 @@ internal static class Program
 
     private static int Run(string[] args) => args switch
     {
-        ["facts", var binary, var metadata, var output] => RunFacts(binary, metadata, output),
-        ["ssa", var binary, var metadata, .. var addresses] when addresses.Length > 0 => RunSsa(binary, metadata, Hex(addresses)),
+        ["facts", var binary, var metadata, var output, .. var options] => RunFacts(binary, metadata, output, options),
+        ["ssa", var binary, var metadata, .. var rest] when rest.Length > 0 => RunSsa(binary, metadata, rest),
         ["spine", var binary, var metadata, .. var options] => RunSpine(binary, metadata, options),
         ["recover", var binary, var metadata, var output, .. var options] => RecoverCommand.Run(binary, metadata, output, options),
         _ => Usage(),
@@ -45,10 +45,10 @@ internal static class Program
     private static int Usage()
     {
         Console.Error.WriteLine("""
-            用法: cpp2cs facts   <binary> <global-metadata.dat> <output>
-                  cpp2cs ssa     <binary> <global-metadata.dat> <十六进制入口>...
-                  cpp2cs spine   <binary> <global-metadata.dat> [--assembly <名称>]
-                  cpp2cs recover <binary> <global-metadata.dat> <output> (--all | --assemblies <表> | --namespaces <表> | --methods <文件> | --types <文件>) [--jobs N] [--no-source]
+            用法: cpp2cs facts   <binary> <global-metadata.dat> <output> [--symbols <文件>]
+                  cpp2cs ssa     <binary> <global-metadata.dat> [--symbols <文件>] <十六进制入口>...
+                  cpp2cs spine   <binary> <global-metadata.dat> [--assembly <名称>] [--symbols <文件>]
+                  cpp2cs recover <binary> <global-metadata.dat> <output> (--all | --assemblies <表> | --namespaces <表> | --methods <文件> | --types <文件>) [--symbols <文件>] [--jobs N] [--no-source]
             """);
         return 2;
     }
@@ -58,10 +58,16 @@ internal static class Program
         .Select(a => System.Convert.ToUInt64(a.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? a[2..] : a, 16))
         .ToArray();
 
-    private static int RunFacts(string binaryPath, string metadataPath, string output)
+    private static int RunFacts(string binaryPath, string metadataPath, string output, string[] options)
     {
+        string? symbolsPath = null;
+        for (var i = 0; i < options.Length; i++)
+        {
+            if (options[i] == "--symbols" && i + 1 < options.Length) symbolsPath = Path.GetFullPath(options[++i]);
+            else throw new InvalidDataException($"未知参数：{options[i]}");
+        }
         Directory.CreateDirectory(output);
-        var loaded = ModelBuilder.LoadModel(binaryPath, metadataPath);
+        var loaded = ModelBuilder.LoadModel(binaryPath, metadataPath, symbolsPath);
         if (loaded.Model.Image.Machine is ImageMachine.Arm64 or ImageMachine.X64)
         {
             var bundle = FactsBuilder.Build(loaded, Console.Error.WriteLine);
@@ -70,6 +76,12 @@ internal static class Program
             {
                 binarySha256 = facts.Model.Image.Sha256,
                 metadataVersion = facts.Model.MetadataVersion,
+                symbols = new
+                {
+                    source = facts.Model.Image.DebugSymbolSource ?? "none",
+                    sha256 = facts.Model.Image.DebugSymbolSha256,
+                    functions = facts.Model.Image.DebugFunctionSymbols.Count,
+                },
                 timings = facts.Timings,
                 checks = facts.Checks.All,
             };
@@ -146,9 +158,30 @@ internal static class Program
         return 0;
     }
 
-    private static int RunSsa(string binaryPath, string metadataPath, ulong[] entries)
+    private static int RunSsa(string binaryPath, string metadataPath, string[] rest)
     {
-        var bundle = FactsBuilder.Build(binaryPath, metadataPath);
+        string? symbolsPath = null;
+        var addrTokens = new List<string>();
+        for (var i = 0; i < rest.Length; i++)
+        {
+            if (rest[i] == "--symbols")
+            {
+                if (i + 1 >= rest.Length) throw new InvalidDataException("--symbols 缺少文件路径");
+                symbolsPath = Path.GetFullPath(rest[++i]);
+            }
+            else if (rest[i].StartsWith("--", StringComparison.Ordinal))
+            {
+                throw new InvalidDataException($"未知参数：{rest[i]}");
+            }
+            else
+            {
+                addrTokens.Add(rest[i]);
+            }
+        }
+        var entries = Hex(addrTokens.ToArray());
+        if (entries.Length == 0) return Usage();
+        var options = symbolsPath is null ? null : new Cpp2CS.Options.RecoveryOptions { SymbolsFile = symbolsPath };
+        var bundle = FactsBuilder.Build(binaryPath, metadataPath, options: options);
         var facts = bundle.Facts;
         var lifter = new FunctionLifter(bundle.Machine, facts);
         foreach (var entry in entries)
@@ -164,13 +197,17 @@ internal static class Program
     private static int RunSpine(string binaryPath, string metadataPath, string[] options)
     {
         string? assemblyFilter = null;
+        string? symbolsPath = null;
         for (var i = 0; i < options.Length; i++)
         {
             if (options[i] == "--assembly" && i + 1 < options.Length) assemblyFilter = options[++i];
+            else if (options[i] == "--symbols" && i + 1 < options.Length) symbolsPath = Path.GetFullPath(options[++i]);
+            else throw new InvalidDataException($"未知参数：{options[i]}");
         }
 
         var watch = Stopwatch.StartNew();
-        var bundle = FactsBuilder.Build(binaryPath, metadataPath, Console.Error.WriteLine);
+        var runOptions = symbolsPath is null ? null : new Cpp2CS.Options.RecoveryOptions { SymbolsFile = symbolsPath };
+        var bundle = FactsBuilder.Build(binaryPath, metadataPath, Console.Error.WriteLine, runOptions);
         var facts = bundle.Facts;
         var types = new ManagedTypes(facts.Model, facts.Layouts);
         var abi = facts.Base.Abi;

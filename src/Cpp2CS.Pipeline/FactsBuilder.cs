@@ -18,7 +18,7 @@ public sealed record FactsBundle(ProgramFacts Facts, IInstructionLifter Machine)
 public static class FactsBuilder
 {
     public static FactsBundle Build(string binaryPath, string metadataPath, Action<string>? log = null, RecoveryOptions? options = null) =>
-        Build(() => ModelBuilder.LoadModel(binaryPath, metadataPath), log, options);
+        Build(() => ModelBuilder.LoadModel(binaryPath, metadataPath, options?.SymbolsFile), log, options);
 
     public static FactsBundle Build((ProgramModel Model, RegistrationInfo Registration) input, Action<string>? log = null, RecoveryOptions? options = null) =>
         Build(() => input, log, options);

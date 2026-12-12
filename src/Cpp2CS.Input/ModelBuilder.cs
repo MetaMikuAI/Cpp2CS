@@ -75,16 +75,16 @@ namespace Cpp2CS.Input
         }
 
         /// <summary>读取独立的程序模型与注册位置，构建结束即关闭解析视图。</summary>
-        public static (ProgramModel Model, RegistrationInfo Registration) LoadModel(string binaryPath, string metadataPath)
+        public static (ProgramModel Model, RegistrationInfo Registration) LoadModel(string binaryPath, string metadataPath, string? symbolsPath = null)
         {
-            var (model, builder) = Load(binaryPath, metadataPath);
+            var (model, builder) = Load(binaryPath, metadataPath, symbolsPath);
             using (builder) return (model, builder.Registration);
         }
 
         /// <summary>保留可继续访问的 Executor，由调用方在使用完毕后释放 Builder。</summary>
-        public static (ProgramModel Model, ModelBuilder Builder) Load(string binaryPath, string metadataPath)
+        public static (ProgramModel Model, ModelBuilder Builder) Load(string binaryPath, string metadataPath, string? symbolsPath = null)
         {
-            var image = ImageDocument.Load(binaryPath);
+            var image = ImageDocument.Load(binaryPath, symbolsPath);
             var metadataBytes = new MemoryStream(File.ReadAllBytes(metadataPath));
             var view = new ParserImageStream(image.Bytes);
             try

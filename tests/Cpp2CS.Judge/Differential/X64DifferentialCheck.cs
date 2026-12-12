@@ -37,6 +37,7 @@ internal static class X64DifferentialCheck
     {
         string? truthJson = null;
         string? assemblyFilter = null;
+        string? symbolsPath = null;
         var scanWholeIl2Cpp = false;
         var trials = 16;
         var seed = 0x2026_0319;
@@ -50,6 +51,9 @@ internal static class X64DifferentialCheck
                     break;
                 case "--assemblies" when i + 1 < options.Length:
                     assemblyFilter = options[++i];
+                    break;
+                case "--symbols" when i + 1 < options.Length:
+                    symbolsPath = Path.GetFullPath(options[++i]);
                     break;
                 case "--all-section":
                     scanWholeIl2Cpp = true;
@@ -66,7 +70,7 @@ internal static class X64DifferentialCheck
             }
         }
 
-        var (model, registration) = ModelBuilder.LoadModel(binary, metadata);
+        var (model, registration) = ModelBuilder.LoadModel(binary, metadata, symbolsPath);
         var image = model.Image;
         if (image.Machine != ImageMachine.X64)
         {

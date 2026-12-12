@@ -4,72 +4,35 @@ using System.Security.Cryptography;
 namespace Cpp2CS.Image;
 
 /// <summary>
-/// 读取 PE 映像旁侧由 PDB 导出的函数符号表（<c>&lt;name&gt;-functions.tsv</c> 或 <c>win64-functions.tsv</c>）。
-/// 仅填充 <see cref="ImageDocument.DebugFunctionSymbols"/> 供 helper 符号提供者使用；缺失或校验不通过时返回空表。
+/// 读取显式指定的 PE 旁侧函数符号表（TSV：RVA、长度、作用域、名字）。
+/// 仅填充 <see cref="ImageDocument.DebugFunctionSymbols"/> 供 helper 符号提供者使用；
+/// 不再按文件名在目录树中隐式查找，未显式提供时返回空表。
 /// </summary>
 internal static class PeFunctionSymbols
 {
-    internal static (IReadOnlyDictionary<ulong, DebugFunctionSymbol[]> Functions, string? Source) ReadAll(string path, ImageDocument image)
+    internal static (IReadOnlyDictionary<ulong, DebugFunctionSymbol[]> Functions, string Source, string Sha256)
+        ReadExplicit(string symbolsPath, ImageDocument image)
     {
-        try
-        {
-            var candidate = FindSidecar(path, image);
-            if (candidate is null) return (ElfMethodGuardSymbols.EmptyFunctions, null);
-            var parsed = Parse(candidate, image);
-            if (parsed is null) return (ElfMethodGuardSymbols.EmptyFunctions, null);
-            var hash = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(candidate)));
-            return (parsed, $"PE sidecar={Path.GetFileName(candidate)} SHA256={hash}");
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or OverflowException)
-        {
-            return (ElfMethodGuardSymbols.EmptyFunctions, null);
-        }
+        var fullPath = Path.GetFullPath(symbolsPath);
+        if (!File.Exists(fullPath))
+            throw new InvalidDataException($"找不到符号表文件：{symbolsPath}");
+        var fileBytes = File.ReadAllBytes(fullPath);
+        var hash = Convert.ToHexStringLower(SHA256.HashData(fileBytes));
+        var parsed = Parse(fileBytes, image, out var valid, out var total);
+        if (parsed is null)
+            throw new InvalidDataException($"符号表格式无效或与当前映像不匹配：{symbolsPath}（有效可执行地址 {valid}/{total}）");
+        return (parsed, $"explicit-tsv:{Path.GetFileName(fullPath)}", hash);
     }
 
-    private static string? FindSidecar(string binaryPath, ImageDocument image)
-    {
-        var full = Path.GetFullPath(binaryPath);
-        var dir = Path.GetDirectoryName(full);
-        if (string.IsNullOrEmpty(dir)) return null;
-        var stem = Path.GetFileNameWithoutExtension(full);
-        string[] names = [$"{stem}-functions.tsv", "win64-functions.tsv"];
-
-        var current = new DirectoryInfo(dir);
-        for (var depth = 0; depth <= 2 && current is not null; depth++, current = current.Parent)
-        {
-            foreach (var name in names)
-            {
-                var file = new FileInfo(Path.Combine(current.FullName, name));
-                if (!file.Exists || (file.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0 || file.Length < 16)
-                    continue;
-                if (LooksCompatible(file.FullName, image))
-                    return file.FullName;
-            }
-        }
-        return null;
-    }
-
-    private static bool LooksCompatible(string filePath, ImageDocument image)
-    {
-        var checkedRows = 0;
-        var validRows = 0;
-        foreach (var line in File.ReadLines(filePath))
-        {
-            if (string.IsNullOrWhiteSpace(line)) continue;
-            if (!TryParseRow(line, out var rva, out _, out _)) continue;
-            checkedRows++;
-            var va = unchecked(image.PreferredBase + rva);
-            if (image.IsExecutable(va)) validRows++;
-            if (checkedRows >= 64) break;
-        }
-        return checkedRows > 0 && validRows * 100 >= checkedRows * 95;
-    }
-
-    private static IReadOnlyDictionary<ulong, DebugFunctionSymbol[]>? Parse(string filePath, ImageDocument image)
+    private static IReadOnlyDictionary<ulong, DebugFunctionSymbol[]>? Parse(
+        byte[] fileBytes, ImageDocument image, out long valid, out long total)
     {
         var grouped = new Dictionary<ulong, List<DebugFunctionSymbol>>();
-        long total = 0, valid = 0;
-        foreach (var line in File.ReadLines(filePath))
+        total = 0;
+        valid = 0;
+        using var stream = new MemoryStream(fileBytes, writable: false);
+        using var reader = new StreamReader(stream);
+        while (reader.ReadLine() is { } line)
         {
             if (string.IsNullOrWhiteSpace(line)) continue;
             if (!TryParseRow(line, out var rva, out var size, out var name)) continue;

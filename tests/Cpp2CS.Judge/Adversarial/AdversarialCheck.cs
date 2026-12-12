@@ -79,7 +79,9 @@ internal static class AdversarialCheck
         var all = false;
         string? outputDir = null;
         string? factCacheFile = null;
+        string? symbolsFile = null;
         string? execBinary = null;
+        string? execSymbolsFile = null;
         HashSet<string>? onlyIds = null;
         var jobs = 1;
 
@@ -102,8 +104,14 @@ internal static class AdversarialCheck
                 case "--fact-cache-file" when i + 1 < options.Length:
                     factCacheFile = Path.GetFullPath(options[++i]);
                     break;
+                case "--symbols" when i + 1 < options.Length:
+                    symbolsFile = Path.GetFullPath(options[++i]);
+                    break;
                 case "--exec-binary" when i + 1 < options.Length:
                     execBinary = Path.GetFullPath(options[++i]);
+                    break;
+                case "--exec-symbols" when i + 1 < options.Length:
+                    execSymbolsFile = Path.GetFullPath(options[++i]);
                     break;
                 case "--only" when i + 1 < options.Length:
                     onlyIds = options[++i].Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
@@ -129,7 +137,7 @@ internal static class AdversarialCheck
         Directory.CreateDirectory(tempRoot);
         factCacheFile ??= Path.Combine(tempRoot, "facts.cache");
 
-        var baseOptions = new Cpp2CS.Options.RecoveryOptions { FactCacheFile = factCacheFile };
+        var baseOptions = new Cpp2CS.Options.RecoveryOptions { FactCacheFile = factCacheFile, SymbolsFile = symbolsFile };
         var baselineDir = Path.Combine(tempRoot, "baseline");
         var baselineRequest = new RecoveryRequest(binary, metadata, baselineDir)
         {
@@ -178,7 +186,8 @@ internal static class AdversarialCheck
             if (execBinary is not null)
             {
                 var execCache = Path.Combine(tempRoot, "exec-facts.cache");
-                nativeExecBundle = FactsBuilder.Build(execBinary, metadata, options: new Cpp2CS.Options.RecoveryOptions { FactCacheFile = execCache });
+                nativeExecBundle = FactsBuilder.Build(execBinary, metadata,
+                    options: new Cpp2CS.Options.RecoveryOptions { FactCacheFile = execCache, SymbolsFile = execSymbolsFile });
                 nativeExecPath = execBinary;
                 useCSharpCrossExec = !string.Equals(Path.GetFullPath(binary), execBinary, StringComparison.Ordinal);
             }

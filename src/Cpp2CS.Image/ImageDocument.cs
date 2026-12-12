@@ -168,17 +168,18 @@ public sealed class ImageDocument
     public string? MethodGuardSymbolSource => MethodGuardSymbols.Values.FirstOrDefault()?.Source;
     public IReadOnlyDictionary<ulong, MethodGuardSymbol> MethodGuardSymbols { get; private set; } = ElfMethodGuardSymbols.Empty;
     public string? DebugSymbolSource { get; private set; }
+    public string? DebugSymbolSha256 { get; private set; }
     public IReadOnlyDictionary<ulong, DebugFunctionSymbol[]> DebugFunctionSymbols { get; private set; } = ElfMethodGuardSymbols.EmptyFunctions;
 
-    public static ImageDocument Load(string path) => Parse(File.ReadAllBytes(path), path);
+    public static ImageDocument Load(string path, string? symbolsPath = null) => Parse(File.ReadAllBytes(path), path, symbolsPath);
 
-    public static ImageDocument Parse(byte[] bytes) => Parse(bytes, null);
+    public static ImageDocument Parse(byte[] bytes) => Parse(bytes, null, null);
 
-    private static ImageDocument Parse(byte[] bytes, string? path)
+    private static ImageDocument Parse(byte[] bytes, string? path, string? symbolsPath)
     {
         var reader = new ImageReader(bytes);
-        if (reader.U32(0) == 0x464c457f) return LoadElf(reader, path);
-        if (reader.U16(0) == 0x5a4d) return LoadPe(reader, path);
+        if (reader.U32(0) == 0x464c457f) return LoadElf(reader, path, symbolsPath);
+        if (reader.U16(0) == 0x5a4d) return LoadPe(reader, symbolsPath);
         throw new InvalidDataException("需要 ELF64 (AArch64/x86-64) 或 PE32+ AMD64 文件");
     }
 
@@ -310,7 +311,7 @@ public sealed class ImageDocument
         throw new InvalidDataException($"范围未完整映射到文件：0x{address:X}+0x{size:X}");
     }
 
-    private static ImageDocument LoadElf(ImageReader reader, string? path)
+    private static ImageDocument LoadElf(ImageReader reader, string? path, string? symbolsPath)
     {
         var elf = new ElfTables(reader);
         var phoff = reader.Offset(reader.U64(32));
@@ -441,13 +442,11 @@ public sealed class ImageDocument
             pointerFixups = fixups,
             startupWrites = collector.StartupWrites(imports.Keys, sizeof(ulong)),
         };
-        if (path is not null)
-        {
-            var (guards, funcSymbols, debugSource) = ElfMethodGuardSymbols.ReadAll(path, elf, image);
-            image.MethodGuardSymbols = guards;
-            image.DebugFunctionSymbols = funcSymbols;
-            image.DebugSymbolSource = debugSource;
-        }
+        var (guards, funcSymbols, debugSource, debugSha256) = ElfMethodGuardSymbols.ReadAll(path, elf, image, symbolsPath);
+        image.MethodGuardSymbols = guards;
+        image.DebugFunctionSymbols = funcSymbols;
+        image.DebugSymbolSource = debugSource;
+        image.DebugSymbolSha256 = debugSha256;
         return image;
     }
 
@@ -464,7 +463,7 @@ public sealed class ImageDocument
         if (size != 0) collector.Add(name, format, MapFile(ranges, address, size), size, stride);
     }
 
-    private static ImageDocument LoadPe(ImageReader reader, string? path)
+    private static ImageDocument LoadPe(ImageReader reader, string? symbolsPath)
     {
         reader.Require(0, 64);
         var pe = (long)reader.U32(60);
@@ -544,11 +543,12 @@ public sealed class ImageDocument
         image.Imports = image.WindowsLoader.Imports.ToDictionary(p => p.Key, p => p.Value.Name ?? p.Value.ToString());
         image.pointerFixups = collector.InternalPePointers(image);
         image.startupWrites = collector.StartupWrites(image.WindowsLoader.StartupSlots, image.PointerSize);
-        if (path is not null)
+        if (!string.IsNullOrWhiteSpace(symbolsPath))
         {
-            var (funcSymbols, debugSource) = PeFunctionSymbols.ReadAll(path, image);
+            var (funcSymbols, debugSource, debugSha256) = PeFunctionSymbols.ReadExplicit(symbolsPath, image);
             image.DebugFunctionSymbols = funcSymbols;
             image.DebugSymbolSource = debugSource;
+            image.DebugSymbolSha256 = debugSha256;
         }
         return image;
     }

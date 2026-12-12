@@ -17,7 +17,9 @@ internal static class HelpersDiffCheck
     public static int Run(string binary, string metadata, string[] options)
     {
         var output = options.SkipWhile(o => o != "--output").Skip(1).FirstOrDefault();
-        var bundle = FactsBuilder.Build(binary, metadata);
+        var symbols = options.SkipWhile(o => o != "--symbols").Skip(1).FirstOrDefault();
+        var runOptions = symbols is null ? null : new Cpp2CS.Options.RecoveryOptions { SymbolsFile = Path.GetFullPath(symbols) };
+        var bundle = FactsBuilder.Build(binary, metadata, options: runOptions);
         var facts = bundle.Facts;
         if (facts.Model.Image.Machine != ImageMachine.Arm64)
         {
