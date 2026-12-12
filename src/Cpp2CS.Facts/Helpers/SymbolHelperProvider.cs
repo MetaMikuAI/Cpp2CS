@@ -9,6 +9,8 @@ namespace Cpp2CS.Facts;
 /// </summary>
 public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirectory
 {
+    private enum OverloadRole : byte { Unique, CalleeOfOverload, CallerOfOverload }
+
     private sealed record HelperRule(
         string QualifiedName,
         HelperKind Kind,
@@ -17,9 +19,12 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
         WriteBarrierContract? Barrier = null,
         HelperPrototype? Prototype = null,
         int? ParameterCount = null,
-        string? FirstParameterType = null)
+        string? FirstParameterType = null,
+        OverloadRole Overload = OverloadRole.Unique)
     {
-        public bool Matches(DebugFunctionSymbol symbol) =>
+        public bool HasSignatureFilter => ParameterCount is not null || FirstParameterType is not null;
+
+        public bool MatchesDecorated(DebugFunctionSymbol symbol) =>
             string.Equals(symbol.QualifiedName, QualifiedName, StringComparison.Ordinal)
             && (ParameterCount is null || symbol.ParameterCount == ParameterCount)
             && (FirstParameterType is null || string.Equals(symbol.FirstParameterType, FirstParameterType, StringComparison.Ordinal));
@@ -30,7 +35,7 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
     [
         new("il2cpp_codegen_initialize_runtime_metadata", HelperKind.InitMetadata, ReturnsInitializedMetadata: false),
         new("il2cpp_codegen_initialize_runtime_metadata_inline", HelperKind.InitMetadata, ReturnsInitializedMetadata: true),
-        new("il2cpp::vm::ClassInlines::InitFromCodegenSlow", HelperKind.InitializedTypeInfo, ParameterCount: 1),
+        new("il2cpp::vm::ClassInlines::InitFromCodegenSlow", HelperKind.InitializedTypeInfo, ParameterCount: 1, Overload: OverloadRole.CalleeOfOverload),
         new("InitializedTypeInfo", HelperKind.InitializedTypeInfo, ParameterCount: 1),
         new("il2cpp_codegen_runtime_class_init", HelperKind.ClassInit),
         new("il2cpp_codegen_runtime_class_init_inline", HelperKind.ClassInit),
@@ -63,7 +68,7 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
         new("IsInstSealed", HelperKind.IsInst, ParameterCount: 2),
         new("il2cpp_codegen_class_is_assignable_from", HelperKind.IsAssignableFrom),
         new("il2cpp_class_is_assignable_from", HelperKind.IsAssignableFrom),
-        new("il2cpp::vm::ClassInlines::GetInterfaceInvokeDataFromVTableSlowPath", HelperKind.InterfaceLookup, FirstParameterType: "Il2CppObject"),
+        new("il2cpp::vm::ClassInlines::GetInterfaceInvokeDataFromVTableSlowPath", HelperKind.InterfaceLookup, FirstParameterType: "Il2CppObject", Overload: OverloadRole.CallerOfOverload),
         new("SZArrayNew", HelperKind.NewArray, Prototype: new HelperPrototype(OpKind.NewArray, 2, true)),
         new("ArrayNewSpecific", HelperKind.NewArray, Prototype: new HelperPrototype(OpKind.NewArray, 2, true)),
         new("il2cpp_array_new_specific", HelperKind.NewArray, Prototype: new HelperPrototype(OpKind.NewArray, 2, true)),
@@ -86,25 +91,49 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
         new("il2cpp_codegen_get_executing_assembly", HelperKind.ExecutingAssembly),
         new("il2cpp_object_get_virtual_method", HelperKind.VirtualMethodLookup),
         new("il2cpp_string_new_len", HelperKind.StringNew),
+        new("il2cpp_codegen_memcpy", HelperKind.Import, Detail: "memcpy"),
+        new("il2cpp_codegen_memmove", HelperKind.Import, Detail: "memmove"),
+        new("il2cpp_codegen_memset", HelperKind.Import, Detail: "memset"),
     ];
 
     private static readonly ILookup<string, HelperRule> RulesByName = Rules.ToLookup(r => r.QualifiedName, StringComparer.Ordinal);
 
     private readonly IFunctionDirectory map;
+    private readonly ICodeScan? scan;
     private readonly IReadOnlyDictionary<string, HelperKind> abiSymbols;
+    private readonly IPlatformImports? platformImports;
+    private readonly CallingConvention? convention;
     private readonly Dictionary<ulong, string[]> exportsByAddress;
+    private readonly Dictionary<string, ulong[]> addressesByQualifiedName;
     private readonly Dictionary<ulong, RuntimeHelper> helpers = [];
 
     public string Name => "symbol-table";
     public IReadOnlyDictionary<ulong, RuntimeHelper> Helpers => helpers;
 
-    public SymbolHelperProvider(IFunctionDirectory map, IReadOnlyDictionary<string, HelperKind>? abiSymbols = null)
+    public SymbolHelperProvider(
+        IFunctionDirectory map,
+        IReadOnlyDictionary<string, HelperKind>? abiSymbols = null,
+        ICodeScan? scan = null,
+        IPlatformImports? platformImports = null,
+        CallingConvention? convention = null)
     {
         this.map = map;
+        this.scan = scan;
         this.abiSymbols = abiSymbols ?? new Dictionary<string, HelperKind>(StringComparer.Ordinal);
+        this.platformImports = platformImports;
+        this.convention = convention;
         exportsByAddress = map.Image.Exports
             .GroupBy(p => p.Value)
             .ToDictionary(g => g.Key, g => g.Select(p => p.Key).OrderBy(n => n, StringComparer.Ordinal).ToArray());
+        var byName = new Dictionary<string, HashSet<ulong>>(StringComparer.Ordinal);
+        foreach (var (addr, list) in map.Image.DebugFunctionSymbols)
+            foreach (var sym in list)
+            {
+                if (!RulesByName.Contains(sym.QualifiedName)) continue;
+                if (!byName.TryGetValue(sym.QualifiedName, out var set)) byName[sym.QualifiedName] = set = [];
+                set.Add(addr);
+            }
+        addressesByQualifiedName = byName.ToDictionary(p => p.Key, p => p.Value.Order().ToArray(), StringComparer.Ordinal);
     }
 
     public RuntimeHelper? At(ulong address) => helpers.GetValueOrDefault(address);
@@ -131,10 +160,11 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
                 : new RuntimeHelper(address, HelperKind.Unknown, null, "无符号导入桩", sites);
         }
 
-        // 2. 旁侧符号表匹配（IL2CPP 规则表 + 前端注入的 ABI 符号表）
+        // 2. 旁侧符号表匹配（IL2CPP 规则表 + 前端注入的 ABI 符号表 + 静态链接的标准库导入）
         if (map.Image.DebugFunctionSymbols.TryGetValue(address, out var symbols) && symbols.Length > 0)
         {
             var matched = new List<(RuntimeHelper Helper, string Symbol)>();
+            var isRuntimeRegion = map.RegionOf(address) == CodeRegion.Runtime;
             foreach (var symbol in symbols)
             {
                 if (abiSymbols.TryGetValue(symbol.RawName, out var abiKind) || abiSymbols.TryGetValue(symbol.QualifiedName, out abiKind))
@@ -142,15 +172,22 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
                     matched.Add((new RuntimeHelper(address, abiKind, null, $"符号 {symbol.QualifiedName}", sites), symbol.QualifiedName));
                     continue;
                 }
+                var ruleMatched = false;
                 foreach (var rule in RulesByName[symbol.QualifiedName])
                 {
-                    if (!rule.Matches(symbol)) continue;
+                    if (!MatchesRule(rule, symbol, address)) continue;
+                    ruleMatched = true;
                     matched.Add((new RuntimeHelper(address, rule.Kind, rule.Detail, $"符号 {symbol.QualifiedName}", sites)
                     {
                         ReturnsInitializedMetadata = rule.ReturnsInitializedMetadata,
                         Barrier = rule.Barrier,
                         Prototype = rule.Prototype,
                     }, symbol.QualifiedName));
+                }
+                if (!ruleMatched && isRuntimeRegion && platformImports is not null && convention is not null
+                    && platformImports.ImportSignature(symbol.QualifiedName, convention) is not null)
+                {
+                    matched.Add((new RuntimeHelper(address, HelperKind.Import, symbol.QualifiedName, $"静态运行库符号 {symbol.QualifiedName}", sites), symbol.QualifiedName));
                 }
             }
 
@@ -193,5 +230,53 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
             ? "未映射符号：" + string.Join(", ", dbg.Select(d => d.QualifiedName).Distinct().Take(3))
             : "无符号记录";
         return new RuntimeHelper(address, HelperKind.Unknown, null, names, sites);
+    }
+
+    private bool MatchesRule(HelperRule rule, DebugFunctionSymbol symbol, ulong address)
+    {
+        if (!string.Equals(symbol.QualifiedName, rule.QualifiedName, StringComparison.Ordinal))
+            return false;
+        if (!rule.HasSignatureFilter)
+            return true;
+        // 带参数摘要的修饰符号（如 ELF Itanium）直接按参数个数与首参类型精确匹配。
+        if (symbol.ParameterCount is not null || symbol.FirstParameterType is not null)
+            return rule.MatchesDecorated(symbol);
+        // 无参数摘要的符号（如 PDB 导出的未修饰名）：先看全映像该限定名是否唯一；多地址重载时按同类间调用边消歧。
+        if (!addressesByQualifiedName.TryGetValue(rule.QualifiedName, out var peers) || peers.Length == 0)
+            return false;
+        if (peers.Length == 1)
+            return true;
+        if (scan is null || rule.Overload == OverloadRole.Unique)
+            return false;
+
+        var peerSet = peers.ToHashSet();
+        var callsPeer = CallsAnyPeer(address, peerSet);
+        var calledByPeer = peers.Any(other => other != address && CallsTarget(other, address));
+        return rule.Overload switch
+        {
+            OverloadRole.CalleeOfOverload => calledByPeer && !callsPeer,
+            OverloadRole.CallerOfOverload => callsPeer && !calledByPeer,
+            _ => false,
+        };
+    }
+
+    private bool CallsAnyPeer(ulong fromAddress, HashSet<ulong> peerSet)
+    {
+        var idx = map.EntryIndex(fromAddress);
+        if (idx < 0 || scan is null) return false;
+        foreach (var r in scan.Of(idx))
+            if (r.Kind is RefKind.Call or RefKind.TailCall && r.Target != fromAddress && peerSet.Contains(r.Target))
+                return true;
+        return false;
+    }
+
+    private bool CallsTarget(ulong fromAddress, ulong target)
+    {
+        var idx = map.EntryIndex(fromAddress);
+        if (idx < 0 || scan is null) return false;
+        foreach (var r in scan.Of(idx))
+            if (r.Kind is RefKind.Call or RefKind.TailCall && r.Target == target)
+                return true;
+        return false;
     }
 }

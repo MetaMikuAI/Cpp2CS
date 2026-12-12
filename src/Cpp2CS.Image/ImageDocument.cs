@@ -178,7 +178,7 @@ public sealed class ImageDocument
     {
         var reader = new ImageReader(bytes);
         if (reader.U32(0) == 0x464c457f) return LoadElf(reader, path);
-        if (reader.U16(0) == 0x5a4d) return LoadPe(reader);
+        if (reader.U16(0) == 0x5a4d) return LoadPe(reader, path);
         throw new InvalidDataException("需要 ELF64 (AArch64/x86-64) 或 PE32+ AMD64 文件");
     }
 
@@ -464,7 +464,7 @@ public sealed class ImageDocument
         if (size != 0) collector.Add(name, format, MapFile(ranges, address, size), size, stride);
     }
 
-    private static ImageDocument LoadPe(ImageReader reader)
+    private static ImageDocument LoadPe(ImageReader reader, string? path)
     {
         reader.Require(0, 64);
         var pe = (long)reader.U32(60);
@@ -544,6 +544,12 @@ public sealed class ImageDocument
         image.Imports = image.WindowsLoader.Imports.ToDictionary(p => p.Key, p => p.Value.Name ?? p.Value.ToString());
         image.pointerFixups = collector.InternalPePointers(image);
         image.startupWrites = collector.StartupWrites(image.WindowsLoader.StartupSlots, image.PointerSize);
+        if (path is not null)
+        {
+            var (funcSymbols, debugSource) = PeFunctionSymbols.ReadAll(path, image);
+            image.DebugFunctionSymbols = funcSymbols;
+            image.DebugSymbolSource = debugSource;
+        }
         return image;
     }
 
