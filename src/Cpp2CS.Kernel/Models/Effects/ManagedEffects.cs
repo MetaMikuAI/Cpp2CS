@@ -48,7 +48,7 @@ public static class ManagedEffects
             StaticCallValue => EffectSummary.Unknown,
             // 按值取得的结构体投影只继承来源的效果。访问器实际发出调用，经托管引用的字段仍观察存储。
             FieldValue { Accessor: null, Receiver.Type: DefinitionRef { Definition.IsValueType: true } } => EffectSummary.None,
-            FieldValue { Accessor.Method.Method.TriggersPreciseInitializer: true } => EffectSummary.Initialization | Read(MemoryKind.Local),
+            FieldValue { Accessor: { } accessor } when ClassInitialization.TriggersOnCall(accessor.Method.Method) => EffectSummary.Initialization | Read(MemoryKind.Local),
             FieldValue f => Read(FieldStorage(f.Receiver)),
             StaticFieldValue => Read(MemoryKind.Static),
             ArrayLengthValue or StringLengthValue => Read(MemoryKind.Instance),

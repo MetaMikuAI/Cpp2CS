@@ -227,7 +227,8 @@ public sealed class TypeDef
     public IReadOnlyList<(TypeRef Interface, int Offset)> InterfaceOffsets { get; internal set; } = [];
 
     public bool IsInterface => (Attributes & TypeAttributes.Interface) != 0;
-    public bool HasPreciseInitializer => (Attributes & TypeAttributes.BeforeFieldInit) == 0 && Methods.Any(m => m.Name == ".cctor");
+    public bool HasClassConstructor => ClassInitialization.HasClassConstructor(this);
+    public bool HasPreciseInitializer => ClassInitialization.HasPreciseInitializer(this);
     /// <summary>C# 内建类型关键字（int、string……），其余为 null。</summary>
     public string? Keyword => Namespace != "System" || DeclaringType is not null ? null : Name switch
     {
@@ -312,7 +313,7 @@ public sealed class MethodDef
 
     public bool IsStatic => (Attributes & MethodAttributes.Static) != 0;
     public bool IsVirtual => (Attributes & MethodAttributes.Virtual) != 0;
-    /// <summary>ECMA-335 II.10.5.3 对精确类初始化规定的调用点。</summary>
+    /// <summary>是否为引用类型实例构造函数。</summary>
     public bool IsReferenceConstructor => Name == ".ctor" && !IsStatic && !Owner.IsValueType;
     public bool TriggersTypeInitialization => IsStatic || Name == ".ctor" || Owner.IsValueType;
     public bool TriggersPreciseInitializer => TriggersTypeInitialization && Owner.HasPreciseInitializer;
@@ -387,14 +388,14 @@ public sealed record MethodRef(MethodDef Method, IReadOnlyList<TypeRef> TypeArgu
         return (Concrete(parameter.Type), parameter.Attributes);
     }
 
-    /// <summary>引入调用会否多触发精确类构造。已知初始化来自原始操作或调用方入口，均须对应同一运行时类型实例。</summary>
+    /// <summary>引入调用会否多触发类构造。已知初始化来自原始操作或调用方入口，均须对应同一运行时类型实例。</summary>
     public bool AddsTypeInitialization(MethodRef caller, TypeRef? initialized = null)
     {
-        if (!Method.TriggersPreciseInitializer) return false;
+        if (!ClassInitialization.TriggersOnCall(this, caller)) return false;
         var owner = DeclaringType;
         if (!owner.HasInstantiation()) return true;
         if (initialized is not null && TypeRefs.SameInstantiation(owner, initialized)) return false;
-        return !caller.Method.TriggersTypeInitialization || !TypeRefs.SameInstantiation(owner, caller.DeclaringType);
+        return !ClassInitialization.OwnerInitializedOnEntry(caller.Method) || !TypeRefs.SameInstantiation(owner, caller.DeclaringType);
     }
     public TypeRef Concrete(TypeRef type) => type.Substitute(TypeArguments, MethodArguments);
     public override string ToString() => MethodArguments.Count == 0 ? $"{DeclaringType}.{Method.Name}" : $"{DeclaringType}.{Method.Name}<{string.Join(", ", MethodArguments)}>";

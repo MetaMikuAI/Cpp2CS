@@ -43,8 +43,8 @@ internal sealed class MachineEffects(ValueModel values, TypeOracle oracle)
             _ when header || bounds => MemoryKind.Instance,
             _ => MemoryKind.Unknown,
         };
-        // beforefieldinit 类型的初始化可以在首次访问之前的任何时刻发生（ECMA-335 II.10.5.3.2），读取不构成时序约束。
-        if (location is { Kind: LocationKind.Static, Owner: DefinitionRef owner } && (owner.Definition.Attributes & System.Reflection.TypeAttributes.BeforeFieldInit) != 0)
+        // 未定义静态构造的类型读取静态字段不会触发类初始化，读取不构成初始化时序约束。
+        if (location is { Kind: LocationKind.Static, Owner: DefinitionRef owner } && !ClassInitialization.TriggersOnStaticField(owner.Definition))
             return new(new(EffectKind.Read), null, kind, false);
         var receiver = bounds ? root : Receiver(location, read.Address);
         // 原始指针的基址加偏移可以落在另一处有效内存；对这个位置的访问不能替基址判空。

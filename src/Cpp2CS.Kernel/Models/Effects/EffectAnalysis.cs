@@ -432,14 +432,14 @@ internal sealed partial class EffectAnalysis(MethodAnalysis analysis, TypeOracle
     }
 
     /// <summary>
-    /// 直线路径上随后第一个有副作用的语句按 IL 语义触发 owner 的类初始化（ECMA-335 II.10.5.3）：访问 owner 的静态字段；
-    /// 精确初始化的类型还包括静态方法、构造函数和值类型实例方法调用。两点之间只允许不抛出的语句。
+    /// 直线路径上随后第一个有副作用的语句按 IL2CPP 类初始化规则触发 owner 的静态构造（ClassInitialization）：
+    /// 访问 owner 的静态字段，或调用满足 ClassInitialization.TriggersOnCall 的方法。两点之间只允许不抛出的语句。
     /// </summary>
     public Stmt? InitializationTrigger(Block block, int index, TypeRef owner)
     {
-        var precise = owner is DefinitionRef d && (d.Definition.Attributes & System.Reflection.TypeAttributes.BeforeFieldInit) == 0;
         if (!owner.HasInstantiation()) return null;
-        bool Static(Sym address, int width) => oracle.Locate(address, width) is { Kind: LocationKind.Static, Owner: { } o }
+        bool Static(Sym address, int width) => ClassInitialization.TriggersOnStaticField(owner)
+            && oracle.Locate(address, width) is { Kind: LocationKind.Static, Owner: { } o }
             && TypeRefs.SameInstantiation(o, owner);
         var nonNull = nonNullFacts.At(block, index);
         foreach (var (statement, guarded) in Following(block, index))
@@ -457,7 +457,7 @@ internal sealed partial class EffectAnalysis(MethodAnalysis analysis, TypeOracle
                 case Store store: return Static(values.Operands(store)[0], store.Value.Width) ? statement : null;
                 case Call call when MachineEffects.Operation(call).CanDiscard: continue;
                 case Call { Op: null } call when oracle.Callee(call) is { } callee:
-                    return precise && callee.Method.TriggersTypeInitialization && TypeRefs.SameInstantiation(callee.DeclaringType, owner) ? statement : null;
+                    return ClassInitialization.TriggersOnCall(callee, analysis.Method) && TypeRefs.SameInstantiation(callee.DeclaringType, owner) ? statement : null;
                 default: return null;
             }
         }
