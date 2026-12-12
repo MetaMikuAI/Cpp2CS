@@ -39,10 +39,14 @@ internal sealed class UnicornX64 : IDisposable
 
     public static int Xmm(int index) => 122 + index;
 
+    public const int HookCode = 4;
+    public const int HookBlock = 8;
+    public const int HookMemRead = 1024;
     public const int HookMemWrite = 2048;
     public const int HookMemUnmapped = 112;
     public const uint ProtAll = 7;
 
+    public delegate void CodeHook(IntPtr uc, ulong address, uint size, IntPtr user);
     public delegate void MemoryHook(IntPtr uc, int type, ulong address, int size, long value, IntPtr user);
     [return: MarshalAs(UnmanagedType.I1)]
     public delegate bool InvalidMemoryHook(IntPtr uc, int type, ulong address, int size, long value, IntPtr user);
@@ -81,6 +85,15 @@ internal sealed class UnicornX64 : IDisposable
         }
     }
 
+    public bool TryRead(ulong address, Span<byte> bytes)
+    {
+        unsafe
+        {
+            fixed (byte* p = bytes)
+                return uc_mem_read(handle, address, p, (nuint)bytes.Length) == 0;
+        }
+    }
+
     public ulong Reg(int id)
     {
         ulong value = 0;
@@ -114,16 +127,24 @@ internal sealed class UnicornX64 : IDisposable
         }
     }
 
+    public void OnCode(CodeHook hook) => Add(HookCode, hook);
+    public void OnBlock(CodeHook hook) => Add(HookBlock, hook);
     public void OnWrite(MemoryHook hook) => Add(HookMemWrite, hook);
     public void OnUnmapped(InvalidMemoryHook hook) => Add(HookMemUnmapped, hook);
+    public void OnAccess(ulong first, ulong last, MemoryHook hook) => Add(HookMemRead | HookMemWrite, hook, first, last);
 
-    private void Add(int type, Delegate hook)
+    private void Add(int type, Delegate hook, ulong begin = 1, ulong end = 0)
     {
         hooks.Add(hook);
-        Check(uc_hook_add(handle, out _, type, Marshal.GetFunctionPointerForDelegate(hook), IntPtr.Zero, 1, 0), "uc_hook_add");
+        Check(uc_hook_add(handle, out _, type, Marshal.GetFunctionPointerForDelegate(hook), IntPtr.Zero, begin, end), "uc_hook_add");
     }
 
     public int StepOne(ulong begin, ulong end) => uc_emu_start(handle, begin, end, 0, 1);
+
+    /// <summary>从 begin 执行，最多 count 条指令、timeout 微秒（0 为不限）；返回错误码（0 为正常结束、被 Stop 或超时）。</summary>
+    public int Start(ulong begin, ulong count, ulong timeout = 0) => uc_emu_start(handle, begin, 0, timeout, (nuint)count);
+
+    public void Stop() => uc_emu_stop(handle);
 
     public static string Error(int code) => Marshal.PtrToStringAnsi(uc_strerror(code)) ?? code.ToString();
 
@@ -142,6 +163,7 @@ internal sealed class UnicornX64 : IDisposable
     [DllImport("unicorn")] private static extern unsafe int uc_reg_write(IntPtr uc, int regid, void* value);
     [DllImport("unicorn")] private static extern unsafe int uc_reg_read(IntPtr uc, int regid, void* value);
     [DllImport("unicorn")] private static extern int uc_emu_start(IntPtr uc, ulong begin, ulong until, ulong timeout, nuint count);
+    [DllImport("unicorn")] private static extern int uc_emu_stop(IntPtr uc);
     [DllImport("unicorn")] private static extern int uc_hook_add(IntPtr uc, out IntPtr hook, int type, IntPtr callback, IntPtr userData, ulong begin, ulong end);
     [DllImport("unicorn")] private static extern IntPtr uc_strerror(int error);
 }

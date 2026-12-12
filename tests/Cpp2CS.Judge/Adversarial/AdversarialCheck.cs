@@ -194,7 +194,8 @@ internal static class AdversarialCheck
             else
             {
                 var mainBundle = FactsBuilder.Build(binary, metadata, options: baseOptions);
-                if (mainBundle.Facts.Model.Image.Machine == ImageMachine.Arm64)
+                if (mainBundle.Facts.Model.Image.Machine == ImageMachine.Arm64
+                    || (mainBundle.Facts.Model.Image.Machine == ImageMachine.X64 && mainBundle.Facts.Model.Image.Format == BinaryFormat.Pe64))
                 {
                     nativeExecBundle = mainBundle;
                     nativeExecPath = binary;
@@ -304,7 +305,7 @@ internal static class AdversarialCheck
                     : r.Emitted < r.BaselineEmitted ? $"EMIT REGRESSION ({r.Emitted} < {r.BaselineEmitted})!"
                     : !execOk ? $"EXEC FAIL ({r.ExecVerified}/{r.ExecTested}, mismatch={r.ExecMismatch}): {r.ExecFailure ?? "无已验证方法"}"
                     : r.ExecChecked ? $"exec verified {r.ExecVerified}/{r.ExecTested}, mismatch 0"
-                    : "exec skipped (非 ARM64 未指定 --exec-binary)";
+                    : "exec skipped (当前平台未启用原生执行且未指定 --exec-binary)";
             }
 
             if (!pass) failed++;

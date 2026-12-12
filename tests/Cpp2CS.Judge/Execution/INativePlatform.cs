@@ -1,4 +1,5 @@
 using Cpp2CS.Facts;
+using Cpp2CS.Front.X64;
 using Cpp2CS.Image;
 
 namespace Cpp2CS.Judge.Execution;
@@ -74,21 +75,24 @@ internal interface INativePlatform : INativeMemory, IDisposable
 /// <summary>按映像架构与格式装配原生执行平台层、独立 ABI 分类器与 K7 第 6 处未读输入提升器。</summary>
 internal static class NativePlatformFactory
 {
-    public static INativePlatform CreatePlatform(ProgramFacts facts) => facts.Model.Image.Machine switch
+    public static INativePlatform CreatePlatform(ProgramFacts facts) => (facts.Model.Image.Machine, facts.Model.Image.Format) switch
     {
-        ImageMachine.Arm64 => new Arm64NativePlatform(facts),
-        var m => throw new NotSupportedException($"原生执行对照器暂不支持架构 {m}（格式 {facts.Model.Image.Format}）"),
+        (ImageMachine.Arm64, BinaryFormat.Elf64) => new Arm64NativePlatform(facts),
+        (ImageMachine.X64, BinaryFormat.Pe64) => new Win64NativePlatform(facts),
+        var (m, f) => throw new NotSupportedException($"原生执行对照器暂不支持架构 {m}（格式 {f}）"),
     };
 
-    public static INativeAbiClassifier CreateClassifier(ProgramFacts facts) => facts.Model.Image.Machine switch
+    public static INativeAbiClassifier CreateClassifier(ProgramFacts facts) => (facts.Model.Image.Machine, facts.Model.Image.Format) switch
     {
-        ImageMachine.Arm64 => new Aapcs64Classifier(facts.Layouts),
-        var m => throw new NotSupportedException($"独立 ABI 分类器暂不支持架构 {m}（格式 {facts.Model.Image.Format}）"),
+        (ImageMachine.Arm64, BinaryFormat.Elf64) => new Aapcs64Classifier(facts.Layouts),
+        (ImageMachine.X64, BinaryFormat.Pe64) => new Win64Classifier(facts.Layouts),
+        var (m, f) => throw new NotSupportedException($"独立 ABI 分类器暂不支持架构 {m}（格式 {f}）"),
     };
 
     public static IInstructionLifter CreateLifter(ProgramFacts facts) => facts.Model.Image.Machine switch
     {
         ImageMachine.Arm64 => new Arm64Machine((CodeMap)facts.Code, facts.ImageContract),
+        ImageMachine.X64 => new X64Machine(facts.ImageContract),
         var m => throw new NotSupportedException($"对照器未读输入分析暂不支持架构 {m}"),
     };
 }
