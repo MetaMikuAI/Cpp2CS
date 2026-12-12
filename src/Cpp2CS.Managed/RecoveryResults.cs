@@ -79,4 +79,8 @@ public sealed record MethodRecoveryResult(MethodRef Method, ulong Entry, Managed
     public NativeImport? PlatformImport { get; init; }
     /// <summary>有洞时已恢复部分组成的方法体：洞写成 <see cref="ManagedHole"/>/<see cref="HoleValue"/>，只供阅读，不进执行对照与指标。</summary>
     public ManagedBody? Partial { get; init; }
+    /// <summary>K11：泛型定义其余不同入口的注册实例总数。</summary>
+    public int CheckedOtherInstances { get; init; }
+    /// <summary>K11：泛型定义其余不同入口的注册实例中未能恢复/核对的个数（大于 0 时标为"实例未全部核对"，不进硬数字）。</summary>
+    public int UncheckedInstances { get; init; }
 }

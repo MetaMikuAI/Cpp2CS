@@ -97,6 +97,10 @@ public static class RecoverySession
             var fullProblems = request.KeepGoing
                 ? emitter.CheckEach(candidateBodies, EmissionPolicy.Recovered)
                 : emitter.Check(candidateBodies, EmissionPolicy.Recovered);
+
+            // K11：泛型定义的方法体必须对注册表里同一定义、原生入口不同的其余实例成立。
+            VerifyGenericDefinitions(facts, types, skeleton, emitter, mainRecovery, targetResults, dependencies, allResults, fullProblems, request.KeepGoing, log);
+
             published = PublishStage.Write(assembliesDir, skeleton, allResults, dependencyDefs, emitter, types, fullProblems, request.KeepGoing);
         }
 
@@ -107,6 +111,7 @@ public static class RecoverySession
             r => r.Body is null ? null : "kernel",
             _ => null);
         ReportStage.WriteEmitted(request.Output, published.Emitted, skeleton, dependencyDefs);
+        ReportStage.WriteGenericInstances(request.Output, facts, published.Emitted, dependencyDefs);
         ReportStage.WriteUnselected(request.Output, selection);
         ReportStage.WriteSourceProblems(request.Output, new Dictionary<ManagedBody, EmissionProblem>());
 
@@ -153,6 +158,108 @@ public static class RecoverySession
             published.Emitted.Count(r => !dependencyDefs.Contains(r.Method.Method)),
             published.Problems.Count(p => !dependencyDefs.Contains(p.Key.Method.Method)),
             published.PartialEmitted.Count);
+    }
+
+    private static void VerifyGenericDefinitions(
+        ProgramFacts facts,
+        ManagedTypes types,
+        Skeleton skeleton,
+        BodyEmitter emitter,
+        KernelRecoveryAdapter recovery,
+        MethodRecoveryResult[] targetResults,
+        List<MethodRecoveryResult> dependencies,
+        MethodRecoveryResult[] allResults,
+        Dictionary<ManagedBody, EmissionProblem> fullProblems,
+        bool keepGoing,
+        Action<string> log)
+    {
+        var genericTargets = new List<int>();
+        for (var i = 0; i < allResults.Length; i++)
+        {
+            var r = allResults[i];
+            if (r.Body is null || r.Declaration is not null || fullProblems.ContainsKey(r.Body)) continue;
+            var def = r.Method.Method;
+            if (def.GenericParameters.Count == 0 && def.Owner.GenericParameters.Count == 0) continue;
+            genericTargets.Add(i);
+        }
+        if (genericTargets.Count == 0) return;
+
+        var neededDefs = genericTargets.Select(i => allResults[i].Method.Method).ToHashSet();
+        var byDefAndAddress = facts.Registrations.Entries
+            .Where(e => e is { Kind: EntryKind.GenericMethod, Body: { } inst } && e.Address != 0 && neededDefs.Contains(inst.Method))
+            .GroupBy(e => e.Body!.Method)
+            .ToDictionary(
+                g => g.Key,
+                g => g.GroupBy(e => e.Address)
+                    .OrderBy(a => a.Key)
+                    .Select(a => MethodEntries.SelectDefinition(a.Select(e => new NativeMethodEntry(e.Body!, e.Address))))
+                    .ToArray());
+
+        var watch = Stopwatch.StartNew();
+        var checkEmitter = new BodyEmitter(skeleton, types, diagnostics: null);
+        var holedCount = 0;
+        var uncheckedDefs = 0;
+        var checkedInstances = 0;
+
+        foreach (var i in genericTargets)
+        {
+            var r = allResults[i];
+            var def = r.Method.Method;
+            if (!byDefAndAddress.TryGetValue(def, out var entries)) continue;
+            var others = entries.Where(e => e.Address != r.Entry).ToArray();
+            if (others.Length == 0) continue;
+
+            var witnessFp = emitter.Fingerprint(r.Body!, EmissionPolicy.Recovered);
+            var diffs = new List<string>();
+            var uncheckedCount = 0;
+
+            foreach (var other in others)
+            {
+                checkedInstances++;
+                var otherResult = RecoverOne(new RecoveryTarget(other.Instance, other.Address), recovery, keepGoing);
+                if (otherResult.Body is not { } otherBody
+                    || checkEmitter.CheckEach([otherBody], EmissionPolicy.Recovered).Count > 0)
+                {
+                    uncheckedCount++;
+                    continue;
+                }
+                var otherFp = checkEmitter.Fingerprint(otherBody, EmissionPolicy.Recovered);
+                if (!otherFp.AsSpan().SequenceEqual(witnessFp))
+                    diffs.Add($"{other.Instance} @ 0x{other.Address:x}");
+            }
+
+            MethodRecoveryResult updated;
+            if (diffs.Count > 0)
+            {
+                holedCount++;
+                updated = r with
+                {
+                    Body = null,
+                    Holes = RecoveryHole.Collect([
+                        .. r.Holes,
+                        new RecoveryHole(r.Entry, $"各实例的方法体不同：{string.Join("；", diffs)}") { Code = "recovery.GenericInstanceMismatch" },
+                    ]),
+                    CheckedOtherInstances = others.Length,
+                    UncheckedInstances = uncheckedCount,
+                };
+            }
+            else
+            {
+                if (uncheckedCount > 0) uncheckedDefs++;
+                updated = r with
+                {
+                    CheckedOtherInstances = others.Length,
+                    UncheckedInstances = uncheckedCount,
+                };
+            }
+
+            allResults[i] = updated;
+            if (i < targetResults.Length) targetResults[i] = updated;
+            else dependencies[i - targetResults.Length] = updated;
+        }
+
+        if (checkedInstances > 0)
+            log($"k11: {watch.Elapsed.TotalSeconds:F2}s (核对 {checkedInstances} 个其余实例，留洞 {holedCount}，未全部核对 {uncheckedDefs})");
     }
 
     private static MethodRecoveryResult RecoverOne(RecoveryTarget target, KernelRecoveryAdapter recovery, bool keepGoing)

@@ -30,6 +30,9 @@ internal static class RecoveryReport
         report.AppendLine("字节按本轮选中的入口去重，只累计已知长度。共享入口的全部选中定义均成功才算完整字节。诊断桶可重叠。“仅此”只看独立洞。");
         var declarations = results.Where(r => r.Declaration is not null).ToArray();
         report.AppendLine($"运行时声明已核验：{declarations.Length} 方法 / {Bytes(declarations)} 原生字节（未恢复为 CIL 方法体，不计入字节覆盖率）");
+        var uncheckedGeneric = emitted.Where(r => r.UncheckedInstances > 0).ToArray();
+        if (uncheckedGeneric.Length > 0)
+            report.AppendLine($"泛型实例未全部核对（K11，不进硬数字）：{uncheckedGeneric.Length} 方法 / {Bytes(uncheckedGeneric)} 原生字节");
         var buckets = results.Where(r => r.Body is null && r.Declaration is null).Select(r => (Result: r,
             Categories: r.Holes.Where(h => !h.Derived).Select(h => h.Category).Distinct().ToArray())).ToArray();
         report.AppendLine($"状态对账：洞 {buckets.Length} / {Bytes(buckets.Select(b => b.Result))} 字节；写出失败 {emitProblems.Count} / {Bytes(emitProblems.Keys)} 字节；已写出 {emitted.Count} / {publishedBytes} 字节；运行时声明 {declarations.Length} / {Bytes(declarations)} 字节；入口并集 {bytes.Count} / {total} 字节");

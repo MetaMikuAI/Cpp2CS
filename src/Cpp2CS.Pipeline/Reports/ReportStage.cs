@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Security.Cryptography;
+using Cpp2CS.Facts;
 using static Cpp2CS.Pipeline.RecoveryReport;
 
 namespace Cpp2CS.Pipeline;
@@ -125,6 +126,8 @@ internal static class ReportStage
                     }) : null,
                     partialEmitProblem = partialProblem is null ? null : new { kind = partialProblem.Kind.ToString(), ilOffsets = partialProblem.ILOffsets,
                         address = partialProblem.Address is { } site ? $"0x{site:x}" : null, reason = partialProblem.Message },
+                    instanceCheckStatus = result.UncheckedInstances > 0 ? "实例未全部核对" : null,
+                    uncheckedInstances = result.UncheckedInstances > 0 ? result.UncheckedInstances : (int?)null,
                     statements = result.Body?.Blocks.Sum(b => b.Statements.Count),
                     regions = result.Body?.Regions.Count,
                     features = result.Body is { } body ? Features(body) : null,
@@ -141,6 +144,29 @@ internal static class ReportStage
             var top = Top(r.Method.Method.Owner);
             return $"{top.Assembly}\t{top.Namespace}\t{top.SimpleName}\t0x{r.Entry:x}\t{r.Method}\t0x{skeleton.Method(r.Method.Method).MetadataToken.ToUInt32():x8}\t{(dependencyMethods.Contains(r.Method.Method) ? "dependency" : "target")}";
         }));
+    }
+
+    /// <summary>K11：写出每个已发布泛型定义在注册表中的全部原生实例入口（四列清单格式，供 scripts/xinst.py 跨实例执行对照）。</summary>
+    public static void WriteGenericInstances(string output, ProgramFacts facts, IReadOnlyList<MethodRecoveryResult> emitted,
+        IReadOnlySet<MethodDef> dependencyMethods)
+    {
+        var emittedGenericDefs = emitted
+            .Where(r => !dependencyMethods.Contains(r.Method.Method))
+            .Select(r => r.Method.Method)
+            .Where(m => m.GenericParameters.Count > 0 || m.Owner.GenericParameters.Count > 0)
+            .ToHashSet();
+        var lines = facts.Registrations.Entries
+            .Where(e => e is { Kind: EntryKind.GenericMethod, Body: { } inst } && e.Address != 0 && emittedGenericDefs.Contains(inst.Method))
+            .GroupBy(e => (e.Body!.Method, e.Address))
+            .OrderBy(g => g.Key.Method.Owner.Assembly, StringComparer.Ordinal)
+            .ThenBy(g => g.Key.Method.Token)
+            .ThenBy(g => g.Key.Address)
+            .Select(g =>
+            {
+                var rep = MethodEntries.SelectDefinition(g.Select(e => new NativeMethodEntry(e.Body!, e.Address)));
+                return $"0x{rep.Address:x}\t{rep.Instance}\t{rep.Instance.Method.Owner.Assembly}\t0x{rep.Instance.Method.Token:x8}";
+            });
+        File.WriteAllLines(Path.Combine(output, "generic-instances.tsv"), lines);
     }
 
     public static void WriteUnselected(string output, SelectionStage.Selection selection)
