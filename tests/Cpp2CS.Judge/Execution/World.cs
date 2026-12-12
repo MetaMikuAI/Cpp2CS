@@ -291,10 +291,6 @@ internal sealed partial class World
     /// <summary>klass 对应的托管类型；不是合成的 klass 时为 null。</summary>
     public TypeRef? TypeOfKlass(ulong klass) => klassTypes.GetValueOrDefault(klass);
 
-    /// <summary>精确初始化的类型（没有 beforefieldinit）：首次调用其静态方法或构造函数之前就要运行静态构造（ECMA-335 II.10.5.3.1）。</summary>
-    public static bool Precise(TypeRef type) =>
-        type is DefinitionRef d && (d.Definition.Attributes & TypeAttributes.BeforeFieldInit) == 0;
-
     /// <summary>类在用例开始时是否尚未运行静态构造（只对有静态构造的类成立）。</summary>
     public bool Uninitialized(TypeRef type)
     {

@@ -247,8 +247,8 @@ internal static partial class ExecutionCheck
     /// <summary>
     /// 被测类型的静态构造正在运行，或精确初始化的调用者已触发该类型。beforefieldinit 的普通调用仍可从冷态开始。
     /// </summary>
-    private static TypeRef? InitializedOwner(MethodRef tested) => tested.Method.Name == ".cctor" || World.Precise(tested.DeclaringType)
-        ? tested.DeclaringType : null;
+    private static TypeRef? InitializedOwner(MethodRef tested) =>
+        ClassInitialization.OwnerInitializedOnEntry(tested.Method) ? tested.DeclaringType : null;
 
     /// <summary>方法 IL 中的整数常量（及其 ±1、相反数 ±1）与类型操作数（isinst、newobj、box、newarr、ldtoken）。</summary>
     private static Hints HintsOf(Mono.Cecil.MethodDefinition method, CecilModel cecil)

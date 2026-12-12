@@ -366,7 +366,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                 case Code.Ldsfld:
                 {
                     var field = context.Field((FieldReference)operand);
-                    side.RunClassConstructor(field.DeclaringType);
+                    if (ClassInitialization.TriggersOnStaticField(field.DeclaringType)) side.RunClassConstructor(field.DeclaringType);
                     var type = world.FieldType(field);
                     // ECMA-335 III.4.15：值类型的静态字段整体读出（与 ldfld 相同的结构体表示）。
                     stack.Push(ReadValue(side, type, world.StaticAddress(field)));
@@ -376,14 +376,14 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                 case Code.Ldsflda:
                 {
                     var field = context.Field((FieldReference)operand);
-                    side.RunClassConstructor(field.DeclaringType);
+                    if (ClassInitialization.TriggersOnStaticField(field.DeclaringType)) side.RunClassConstructor(field.DeclaringType);
                     stack.Push(StackValue.O(world.StaticAddress(field)));
                     break;
                 }
                 case Code.Stsfld:
                 {
                     var field = context.Field((FieldReference)operand);
-                    side.RunClassConstructor(field.DeclaringType);
+                    if (ClassInitialization.TriggersOnStaticField(field.DeclaringType)) side.RunClassConstructor(field.DeclaringType);
                     var type = world.FieldType(field);
                     WriteValue(side, type, world.StaticAddress(field), Pop());
                     break;
@@ -475,7 +475,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                     if (ManagedTypes.IsReferenceType(type)) { stack.Push(StackValue.O(value.Bits)); break; }
                     var size = world.StorageSize(type);
                     var box = side.New(type, RuntimeLayout.ObjectHeaderSize + size);
-                    if (World.Precise(type)) side.RunClassConstructor(type);
+                    if (ClassInitialization.TriggersOnBox(type)) side.RunClassConstructor(type);
                     // ECMA-335 III.4.1：box 将完整值复制到新对象，结构体不能缩成一个整数。
                     WriteValue(side, type, box + RuntimeLayout.ObjectHeaderSize, value);
                     stack.Push(StackValue.O(box));
@@ -525,14 +525,14 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                     {
                         // newobj 为值类型创建零初始化的临时存储，以其地址调用构造，再把值压栈。
                         var temporary = side.Temporary(world.StorageSize(type));
-                        if (World.Precise(type)) side.RunClassConstructor(type);
+                        if (ClassInitialization.TriggersOnNewObject(type)) side.RunClassConstructor(type);
                         InvokeAt(side, instruction, constructor, [StackValue.O(temporary), .. values]);
                         stack.Push(ReadValue(side, type, temporary));
                         break;
                     }
                     var layout = index.Facts.Layouts.Of(type) ?? throw new Unsupported($"对象 {type} 的布局");
                     var created = side.New(type, layout.InstanceSize);
-                    if (World.Precise(type)) side.RunClassConstructor(type);
+                    if (ClassInitialization.TriggersOnNewObject(type)) side.RunClassConstructor(type);
                     InvokeAt(side, instruction, constructor, [StackValue.O(created), .. values]);
                     stack.Push(StackValue.O(created));
                     break;
@@ -605,14 +605,14 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                         stack.Push(Load(target.Method.ReturnType, reflected));
                         break;
                     }
-                    // beforefieldinit 值类型的实例方法与构造函数不是初始化触发点（ECMA-335 II.10.5.3：只保证在首次访问静态字段之前）。
-                    // System.Math 的浮点内建函数对应单条 FABS/FSQRT/FRINT 指令，不访问 Math 的静态字段，不是初始化触发点。
-                    if (target.Method.TriggersPreciseInitializer && !(target.Method is { Owner.FullName: "System.Math", Name: "Abs" or "Sqrt" or "Floor" or "Ceiling" or "Truncate" or "Round", Parameters.Count: 1 }
-                        or { Owner.FullName: "System.BitConverter", Name: "SingleToInt32Bits" or "Int32BitsToSingle" or "DoubleToInt64Bits" or "Int64BitsToDouble", Parameters.Count: 1 }))
-                        side.RunClassConstructor(target.DeclaringType);
                     MethodRef callee;
                     if (constrainedTo is { } thisType) callee = Constrained(side, thisType, target, values);
                     else callee = instruction.OpCode.Code == Code.Callvirt && target.Method.IsVirtual ? Dispatch(side, values[0].Bits, target) : target;
+                    // 按单处类初始化触发规则（ClassInitialization）判定是否触发静态构造；
+                    // 恢复侧为单条浮点/位重解释机器指令合成的 Math / BitConverter 内建调用不经过托管调用，也不触发类初始化。
+                    var initTarget = constrainedTo is not null ? callee : target;
+                    if (ClassInitialization.TriggersOnCall(initTarget, tested) && !IsInlineInstructionIntrinsic(initTarget.Method))
+                        side.RunClassConstructor(initTarget.DeclaringType);
                     if (InvokeAt(side, instruction, callee, values) is { } result) stack.Push(result);
                     break;
                 }
@@ -741,6 +741,16 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         var result = CilIntegerDivision.Evaluate(left, right, unsigned, remainder);
         return result.Value ?? throw new CilThrow(Types.Corlib(result.Exception!));
     }
+
+    /// <summary>
+    /// 与 Invoke 内的内建拦截一致：恢复侧为单条浮点或位重解释机器指令合成的调用不经过托管调用，也不触发声明类型的类初始化。
+    /// </summary>
+    private static bool IsInlineInstructionIntrinsic(MethodDef method) => method is
+        { IsStatic: true, Owner.FullName: "System.BitConverter", Parameters.Count: 1,
+            Name: "SingleToInt32Bits" or "Int32BitsToSingle" or "DoubleToInt64Bits" or "Int64BitsToDouble" }
+        || method is { IsStatic: true, Owner.FullName: "System.Math", Parameters: [var param] }
+            && (ManagedTypes.PrimitiveName(param.Type) == "Single" && method.Name == "Abs"
+                || ManagedTypes.PrimitiveName(param.Type) == "Double" && method.Name is "Abs" or "Sqrt" or "Floor" or "Ceiling" or "Truncate" or "Round");
 
     private static StackValue? MathIntrinsic(string name, StackValue value, TypeRef parameter)
     {
