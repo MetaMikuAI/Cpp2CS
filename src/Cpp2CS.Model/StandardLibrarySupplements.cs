@@ -22,7 +22,11 @@ public static class StandardLibrarySupplements
         public string Signature => $"{ReturnTypeFullName} {OwnerFullName}::{Name}({string.Join(", ", Parameters.Select(p => p.TypeFullName))})";
     }
 
-    /// <summary>固定清单（每项须核实基础类库公开签名及 libil2cpp 运行时对应关系）。</summary>
+    /// <summary>
+    /// 固定清单（每项须核实基础类库公开签名及 libil2cpp 运行时对应关系）。
+    /// 注意：补入的只是方法签名（占位声明），不是真实实现；骨架里没有方法体的静态方法只能标成
+    /// <see cref="MethodImplAttributes.InternalCall"/>，该实现标志不代表真实实现的形式。
+    /// </summary>
     public static IReadOnlyList<Entry> Entries { get; } =
     [
         new(
@@ -34,8 +38,10 @@ public static class StandardLibrarySupplements
             Attributes: MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
             ImplAttributes: MethodImplAttributes.InternalCall,
             Provenance: "ECMA-335 第 IV 部分 / mscorlib 公开声明 public static void RunClassConstructor(RuntimeTypeHandle type)；"
-                + "libil2cpp icalls/mscorlib/System.Runtime.CompilerServices/RuntimeHelpers.cpp:77-86（libil2cpp.icalls:250）"
-                + "与 codegen/il2cpp-codegen-il2cpp.cpp:250-253（il2cpp-codegen-il2cpp.h:665-671）同调 il2cpp::vm::Runtime::ClassInit"),
+                + "在 Mono 的 mscorlib 中该公开重载为托管包装（检查句柄非空后调用私有内部调用 RunClassConstructor(System.IntPtr)）；"
+                + "libil2cpp 内部调用表仅登记 RunClassConstructor(System.IntPtr)（libil2cpp.icalls:250，实现于 icalls/mscorlib/System.Runtime.CompilerServices/RuntimeHelpers.cpp:77-86），"
+                + "与初始化检查慢路径 codegen/il2cpp-codegen-il2cpp.cpp:250-253（il2cpp-codegen-il2cpp.h:665-671）同调 il2cpp::vm::Runtime::ClassInit；"
+                + "由 ldtoken 所得句柄非空，两者在此行为等价（占位声明上的 InternalCall 标志仅为无体静态方法写法，不代表真实实现形式）"),
     ];
 
     internal static MethodRef? TryGet(
