@@ -8,6 +8,7 @@ public static class RuntimeLayoutTable
     private static readonly Dictionary<RuntimeLayoutKey, RuntimeStructLayout> Entries = new()
     {
         [new("2022.3", TargetAbi.Itanium)] = Layout2022_3Itanium.Instance,
+        [new("2022.3", TargetAbi.Msvc)] = Layout2022_3Msvc.Instance,
     };
 
     public static RuntimeStructLayout? TryGet(string versionSeries, TargetAbi targetAbi) =>
