@@ -491,13 +491,18 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                 }
                 case Code.Box:
                 {
-                    var type = context.Type((TypeReference)operand);
+                    var rawOperand = (TypeReference)operand;
+                    var type = context.Type(rawOperand);
                     if (type is DefinitionRef { Definition.FullName: "System.Nullable" }) throw new Unsupported("Nullable 装箱");
                     // ECMA-335 III.4.1：box 是否分配取决于 T 的确切类型，不透明的 T 只有运行时才知道，这里无从选择。
                     if (ManagedAbi.SharedValue(type)) throw new Unsupported("完全共享泛型的不透明值");
                     var value = Pop();
                     // box !T 在 T 为引用类型时保留原引用，不创建装箱对象。
                     if (ManagedTypes.IsReferenceType(type)) { stack.Push(StackValue.O(value.Bits)); break; }
+                    // K7 第 13 处：无约束类型参数的值与 null 比较时，IL 写成 box !T 后仅由一次空值判断消费；
+                    // il2cpp 在非 Nullable 值类型实例上消去此装箱与空值判断，不记分配事件，判断结果按非空。
+                    if (rawOperand is GenericParameter && TryElideValueTypeNullCheck(instructions, at, ref pc, positions, stack))
+                        break;
                     var size = world.StorageSize(type);
                     var box = side.New(type, RuntimeLayout.ObjectHeaderSize + size);
                     if (ClassInitialization.TriggersOnBox(type)) side.RunClassConstructor(type);
@@ -755,6 +760,106 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                     for (var call = callsBefore; call < side.CallEvents; call++) side.ProtectedCallEvents.Add(call);
             }
         }
+    }
+
+    // K7 第 13 处：识别“box !T 的结果仅被一次空值判断消费”的指令形状，按非空消去装箱分配事件。
+    private static bool TryElideValueTypeNullCheck(
+        Mono.Collections.Generic.Collection<Instruction> instructions,
+        int boxIndex,
+        ref int pc,
+        Dictionary<Instruction, int> positions,
+        Stack<StackValue> stack)
+    {
+        if (pc >= instructions.Count) return false;
+        var next = instructions[pc];
+        // 形状 1：box !T; brtrue(.s) / brfalse(.s)
+        switch (next.OpCode.Code)
+        {
+            case Code.Brtrue or Code.Brtrue_S:
+                pc = positions[(Instruction)next.Operand];
+                return true;
+            case Code.Brfalse or Code.Brfalse_S:
+                pc++;
+                return true;
+        }
+        // 形状 2：box !T; ldnull; ceq / cgt.un / beq(.s) / bne.un(.s)
+        if (next.OpCode.Code == Code.Ldnull && pc + 1 < instructions.Count)
+        {
+            var cmp = instructions[pc + 1];
+            switch (cmp.OpCode.Code)
+            {
+                case Code.Ceq:
+                    stack.Push(StackValue.I4(0));
+                    pc += 2;
+                    return true;
+                case Code.Cgt_Un:
+                    stack.Push(StackValue.I4(1));
+                    pc += 2;
+                    return true;
+                case Code.Beq or Code.Beq_S:
+                    pc += 2;
+                    return true;
+                case Code.Bne_Un or Code.Bne_Un_S:
+                    pc = positions[(Instruction)cmp.Operand];
+                    return true;
+            }
+        }
+        // 形状 3：ldnull; <纯值加载>; box !T; ceq / clt.un / beq(.s) / bne.un(.s)（反向操作数）
+        if (next.OpCode.Code is Code.Ceq or Code.Clt_Un or Code.Beq or Code.Beq_S or Code.Bne_Un or Code.Bne_Un_S
+            && stack.Count > 0 && stack.Peek() is { Kind: StackKind.O, Bits: 0 }
+            && PrecededByLdnullLoad(instructions, boxIndex))
+        {
+            stack.Pop();
+            switch (next.OpCode.Code)
+            {
+                case Code.Ceq:
+                    stack.Push(StackValue.I4(0));
+                    pc++;
+                    return true;
+                case Code.Clt_Un:
+                    stack.Push(StackValue.I4(1));
+                    pc++;
+                    return true;
+                case Code.Beq or Code.Beq_S:
+                    pc++;
+                    return true;
+                case Code.Bne_Un or Code.Bne_Un_S:
+                    pc = positions[(Instruction)next.Operand];
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool PrecededByLdnullLoad(Mono.Collections.Generic.Collection<Instruction> instructions, int boxIndex)
+    {
+        static bool IsSimpleLoad(Code code) => code is Code.Ldarg_0 or Code.Ldarg_1 or Code.Ldarg_2 or Code.Ldarg_3 or Code.Ldarg or Code.Ldarg_S
+            or Code.Ldloc_0 or Code.Ldloc_1 or Code.Ldloc_2 or Code.Ldloc_3 or Code.Ldloc or Code.Ldloc_S;
+        int ldnullIndex;
+        if (boxIndex >= 2 && instructions[boxIndex - 2].OpCode.Code == Code.Ldnull && IsSimpleLoad(instructions[boxIndex - 1].OpCode.Code))
+            ldnullIndex = boxIndex - 2;
+        else if (boxIndex >= 3 && instructions[boxIndex - 3].OpCode.Code == Code.Ldnull && IsSimpleLoad(instructions[boxIndex - 2].OpCode.Code)
+            && instructions[boxIndex - 1].OpCode.Code == Code.Ldfld)
+            ldnullIndex = boxIndex - 3;
+        else
+            return false;
+        // 中间加载指令与 box !T 本身不能是任何分支目标，确保栈顶下方静态必然为该 ldnull。
+        for (var i = 0; i < instructions.Count; i++)
+        {
+            var op = instructions[i].Operand;
+            if (op is Instruction target)
+            {
+                for (var j = ldnullIndex + 1; j <= boxIndex; j++)
+                    if (ReferenceEquals(target, instructions[j])) return false;
+            }
+            else if (op is Instruction[] targets)
+            {
+                for (var j = ldnullIndex + 1; j <= boxIndex; j++)
+                    for (var k = 0; k < targets.Length; k++)
+                        if (ReferenceEquals(targets[k], instructions[j])) return false;
+            }
+        }
+        return true;
     }
 
     // ECMA-335 III.3.31/3.32、III.3.55/3.56：整数除零及有符号溢出抛出；与 ARM64 原生除法的语义不同。浮点取余未接入。
