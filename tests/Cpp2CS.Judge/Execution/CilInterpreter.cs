@@ -1025,17 +1025,17 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         var arguments = StructAbi.ArgumentTypes(callee);
         if (arguments.Length != values.Length) throw new Unsupported($"被调方法 {callee} 的实参个数");
         var rawArguments = arguments.Select((type, i) => ToBytes(type, values[i])).ToArray();
-        var bits = index.StructAbi.ObservableArguments(side, callee, arguments, rawArguments);
+        var bits = index.StructAbi.ObservableArguments(side, callee, arguments, rawArguments, out var argOffsets);
         if (!(callee.Method is { Name: ".ctor", Parameters.Count: 0 } && Side.InExceptionRegion(values[0].Bits)))
         {
             var targetAddress = index.CodeAddress(callee);
             // K7 第 10 处：调用到不返回的原生入口时，记事件后本组输入到此结束（不触发 PlannedThrow、不走外围 try/catch）。
             if (noReturn?.IsNoReturn(targetAddress) == true)
             {
-                side.Event($"call 0x{targetAddress:x}({string.Join(", ", index.StructAbi.CallInputs(callee, bits).Select(a => $"0x{a:x}"))}){(Side.IsGenericInstance(callee) ? $" <{callee}>" : "")}");
+                side.Event($"call 0x{targetAddress:x}({string.Join(", ", index.StructAbi.CallInputs(callee, bits, argOffsets).Select(a => $"0x{a:x}"))}){(Side.IsGenericInstance(callee) ? $" <{callee}>" : "")}");
                 throw NoReturnExit.Instance;
             }
-            try { side.CallEvent(targetAddress, index.StructAbi.CallInputs(callee, bits), Side.IsGenericInstance(callee) ? callee : null); }
+            try { side.CallEvent(targetAddress, index.StructAbi.CallInputs(callee, bits, argOffsets), Side.IsGenericInstance(callee) ? callee : null); }
             catch (PlannedThrow e) { throw new CilThrow(side.TypeOf(e.Object), e.Object); }
         }
         index.StructAbi.WriteBack(side, callee, ordinal, rawArguments);

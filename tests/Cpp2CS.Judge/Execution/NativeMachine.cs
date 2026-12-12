@@ -327,7 +327,7 @@ internal sealed partial class NativeMachine : IDisposable
         var types = StructAbi.ArgumentTypes(callee);
         var locations = StructAbi.Arguments(signature);
         var rawArguments = locations.Select(a => ReadLocation(a)).ToArray();
-        var arguments = world.Index.StructAbi.ObservableArguments(side, callee, types, rawArguments);
+        var arguments = world.Index.StructAbi.ObservableArguments(side, callee, types, rawArguments, out var argOffsets);
         if (side.RuntimeTypeReturn(callee, arguments) is { } reflected)
         {
             var reflectionResult = signature.Return ?? throw new Unsupported("反射方法没有返回位置");
@@ -373,12 +373,12 @@ internal sealed partial class NativeMachine : IDisposable
             // K7 第 10 处：不返回的被调方法照常记调用事件与实参，随后原生侧到此结束（不模拟返回、不进入 try/catch）。
             if (noReturn.IsNoReturn(address))
             {
-                side.Event($"call 0x{address:x}({string.Join(", ", world.Index.StructAbi.CallInputs(callee, arguments).Select(a => $"0x{a:x}"))}){(instance is null ? "" : $" <{instance}>")}");
+                side.Event($"call 0x{address:x}({string.Join(", ", world.Index.StructAbi.CallInputs(callee, arguments, argOffsets).Select(a => $"0x{a:x}"))}){(instance is null ? "" : $" <{instance}>")}");
                 side.StopNoReturn();
                 platform.Stop();
                 return;
             }
-            side.CallEvent(address, world.Index.StructAbi.CallInputs(callee, arguments), instance);
+            side.CallEvent(address, world.Index.StructAbi.CallInputs(callee, arguments, argOffsets), instance);
         }
         world.Index.StructAbi.WriteBack(side, callee, ordinal, rawArguments);
         var returnType = callee.Method.ReturnType.Substitute(callee.TypeArguments, callee.MethodArguments);

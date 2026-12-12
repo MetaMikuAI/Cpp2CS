@@ -32,7 +32,10 @@ internal sealed partial class StructAbi
     /// 显式 Out 且非 In 的参数不消费初值，保留位置身份并由 WriteBack 提供后值。
     /// 按值参数副本同属私有栈存储，可被提升为新的局部；堆/静态地址保持精确比较。规则只依赖签名、实际地址和独立布局。
     /// </summary>
-    public ulong[] ObservableArguments(Side side, MethodRef method, IReadOnlyList<TypeRef> types, IReadOnlyList<byte[]> bytes)
+    public ulong[] ObservableArguments(Side side, MethodRef method, IReadOnlyList<TypeRef> types, IReadOnlyList<byte[]> bytes) =>
+        ObservableArguments(side, method, types, bytes, out _);
+
+    public ulong[] ObservableArguments(Side side, MethodRef method, IReadOnlyList<TypeRef> types, IReadOnlyList<byte[]> bytes, out int[] argOffsets)
     {
         var ranges = types.Select((t, i) => (Type: t, Index: i)).Where(v => v.Type is ByRefRef)
             .Select(v => (v.Type, v.Index, Address: Bits(bytes[v.Index])))
@@ -45,8 +48,10 @@ internal sealed partial class StructAbi
             if (ranges[i].Address < ranges[j].Address + (ulong)ranges[j].Size && ranges[j].Address < ranges[i].Address + (ulong)ranges[i].Size)
                 groups[Root(i)] = Root(j);
         var result = new List<ulong>();
+        argOffsets = new int[types.Count + 1];
         for (var i = 0; i < types.Count; i++)
         {
+            argOffsets[i] = result.Count;
             var parameter = i - (method.Method.IsStatic ? 0 : 1);
             var outputOnly = parameter >= 0 && types[i] is ByRefRef
                 && (method.Method.Parameters[parameter].Attributes & (System.Reflection.ParameterAttributes.In | System.Reflection.ParameterAttributes.Out))
@@ -69,6 +74,7 @@ internal sealed partial class StructAbi
             side.Read(ranges[slot].Address, content);
             result.AddRange(Observable(type, content));
         }
+        argOffsets[types.Count] = result.Count;
         return result.ToArray();
     }
 }

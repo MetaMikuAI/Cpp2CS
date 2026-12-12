@@ -13,16 +13,23 @@ internal sealed partial class StructAbi
 
     // 调用事件只规范化被调原生代码完全不读的寄存器输入（结构体要求所有片都不读）。
     // 证据来自未化简机器 SSA 和独立 ABI，不能取自恢复体；实参求值、调用及内存比较不变。
-    public ulong[] CallInputs(MethodRef method, ulong[] arguments)
+    // K7 第 14 处：缓存不读实参的参数下标，按 ObservableArguments 给出的实际槽位区间归零，
+    // 避免按引用实参在调用事件中展开为（逻辑地址 + 内容叶子）多槽时槽数对不上而整体放弃。
+    public ulong[] CallInputs(MethodRef method, ulong[] arguments, int[] argOffsets)
     {
-        if (!unusedInputs.TryGetValue(method, out var unused))
+        if (!unusedInputs.TryGetValue(method, out var unusedArgs))
         {
-            unused = FindUnused();
-            unusedInputs.Add(method, unused);
+            unusedArgs = FindUnused();
+            unusedInputs.Add(method, unusedArgs);
         }
-        if (unused.Length == 0) return arguments;
+        if (unusedArgs.Length == 0) return arguments;
+        if (argOffsets.Length == 0 || argOffsets[^1] != arguments.Length) return arguments;
         var observed = (ulong[])arguments.Clone();
-        foreach (var i in unused) observed[i] = 0;
+        foreach (var argIndex in unusedArgs)
+        {
+            if ((uint)(argIndex + 1) >= (uint)argOffsets.Length) return arguments;
+            for (var slot = argOffsets[argIndex]; slot < argOffsets[argIndex + 1]; slot++) observed[slot] = 0;
+        }
         return observed;
 
         int[] FindUnused()
@@ -34,14 +41,8 @@ internal sealed partial class StructAbi
             if (types.Any(t => index.Types.Kind(t) is not
                 (TypeKind.Reference or TypeKind.Int or TypeKind.Bool or TypeKind.Float or TypeKind.Double or TypeKind.Struct or TypeKind.Pointer))) return [];
             var signature = Signature(method);
-            var offsets = new int[types.Length];
-            var total = 0;
-            for (var i = 0; i < types.Length; i++)
-            {
-                offsets[i] = total;
-                total += Classifier.Leaves(types[i]).Length;
-            }
-            if (total != arguments.Length) return [];
+            var locations = Arguments(signature);
+            if (locations.Length != types.Length) return [];
             var reads = NativeInputReads(definition.Address);
             // K7 第 6 处：被调方有未解析的间接出口导致 NativeInputs.Reads 放弃时，
             // 对满足同样前置条件（非虚、非泛型）的被调逐寄存器用 NativeInputs.UnreadBeforeIndirectExit 判断。
@@ -50,11 +51,11 @@ internal sealed partial class StructAbi
             bool IsUnused(Storage register) => reads is not null
                 ? !reads.Contains(register)
                 : NativeInputs.UnreadBeforeIndirectExit(lifted!, register);
-            return Arguments(signature).Select((location, i) => (location, i))
+            return locations.Select((location, i) => (location, i))
                 .Where(p => index.Types.Kind(types[p.i]) is not TypeKind.Pointer
                     && p.location is { StackOffset: null, Indirect: false, Pieces: { Length: > 0 } pieces }
                     && pieces.All(piece => IsUnused(piece.Register)))
-                .SelectMany(p => Enumerable.Range(offsets[p.i], Classifier.Leaves(types[p.i]).Length)).ToArray();
+                .Select(p => p.i).ToArray();
         }
     }
 
