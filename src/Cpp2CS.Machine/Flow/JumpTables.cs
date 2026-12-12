@@ -62,7 +62,23 @@ public static class JumpTables
         if (outer.Count != 1) return null;
         var load = outer[0];
         if (!Decompose(load.Address, out var tableBase, out var index, out var scale)) return null;
-        if (ExprMap.Walk(index).Any(e => e is Load or Unknown or Intrinsic)) return null;
+        if (ExprMap.Walk(index).Any(e => e is Unknown or Intrinsic)) return null;
+        if (ExprMap.Walk(index).Any(e => e is Load))
+        {
+            // 两级索引跳转表（如 MSVC 字节索引表 + RVA 跳转表）：外层下标是对内层 8/16 位不可变表的零扩展读取。
+            if (UnwrapZeroExtendedLoad(index) is not { Width: 8 or 16 } innerLoad) return null;
+            if (!Decompose(innerLoad.Address, out var innerTable, out var rawIndex, out var innerScale)) return null;
+            if (ExprMap.Walk(rawIndex).Any(e => e is Load or Unknown or Intrinsic)) return null;
+            var outerCount = 0;
+            foreach (var predecessor in block.Predecessors)
+            {
+                if (Bound(machine.Convention, predecessor, block, entry, rawIndex) is not { } limit) return null;
+                outerCount = Math.Max(outerCount, limit);
+            }
+            return ReadTwoLevelTargets(machine.ImageContract, machine.JumpTables, innerTable, innerScale, innerLoad.Width,
+                tableBase, scale, load.Width, outerCount,
+                (entryAddress, word) => machine.JumpTables.EvaluateTarget(machine.Image, tableBase, entryAddress, word, target, load), inRange);
+        }
         var count = 0;
         foreach (var predecessor in block.Predecessors)
         {
@@ -71,6 +87,46 @@ public static class JumpTables
         }
         return ReadTargets(machine.ImageContract, machine.JumpTables, tableBase, scale, load.Width, count,
             (entryAddress, word) => machine.JumpTables.EvaluateTarget(machine.Image, tableBase, entryAddress, word, target, load), inRange);
+    }
+
+    private static Load? UnwrapZeroExtendedLoad(Expr expr) => expr switch
+    {
+        Load load => load,
+        Ir.Convert { Kind: ConvKind.ZeroExtend } conv => UnwrapZeroExtendedLoad(conv.Operand),
+        _ => null,
+    };
+
+    /// <summary>两级跳转表：先按有界原始下标读取内层字节/半字索引表，再按内层表项索引外层目标表。</summary>
+    public static ulong[]? ReadTwoLevelTargets(IImageContract imageContract, IJumpTableContract jumpTables,
+        ulong innerTable, ulong innerStride, int innerWidth,
+        ulong outerTable, ulong outerStride, int outerWidth, int count,
+        Func<ulong, Const, ulong?> target, Func<ulong, bool> inRange)
+    {
+        var image = imageContract.Image;
+        if (count is <= 0 or > MaxEntries || innerWidth is not (8 or 16) || outerWidth is not (8 or 16 or 32 or 64)) return null;
+        var innerBytes = innerWidth / 8;
+        var outerBytes = outerWidth / 8;
+        var targets = new ulong[count];
+        for (var i = 0; i < count; i++)
+        {
+            if (i != 0 && innerStride > (ulong.MaxValue - innerTable) / (uint)i) return null;
+            var innerAddress = innerTable + (uint)i * innerStride;
+            var innerMap = image.Resolve(innerAddress);
+            if (innerMap.Kind != AddressKind.FileBacked || innerMap.AvailableBytes < (uint)innerBytes) return null;
+            if (!jumpTables.CanReadEntry(image, innerAddress, innerBytes)) return null;
+            var innerIndex = image.ReadUnsigned(innerAddress, innerWidth);
+
+            if (innerIndex != 0 && outerStride > (ulong.MaxValue - outerTable) / innerIndex) return null;
+            var outerAddress = outerTable + innerIndex * outerStride;
+            var outerMap = image.Resolve(outerAddress);
+            if (outerMap.Kind != AddressKind.FileBacked || outerMap.AvailableBytes < (uint)outerBytes) return null;
+            var pointer = outerWidth == imageContract.PointerBits ? image.FixedReadOnlyPointer(outerAddress) : null;
+            if (pointer is null && !jumpTables.CanReadEntry(image, outerAddress, outerBytes)) return null;
+            var word = pointer ?? image.ReadUnsigned(outerAddress, outerWidth);
+            if (target(outerAddress, Expr.C(word, outerWidth)) is not { } pc || !inRange(pc)) return null;
+            targets[i] = pc;
+        }
+        return targets;
     }
 
     // 目标均由同一不可变表的完整机器字给出。相同目标仍保留每一个有序 case 边。

@@ -124,7 +124,7 @@ public sealed partial class TypeOracle
         return null;
     }
 
-    /// <summary>跳转表目标中唯一一次读取的比例下标。</summary>
+    /// <summary>跳转表目标中唯一一次读取的比例下标（支持常量基址缩放表与两级字节索引表）。</summary>
     public Sym? TableIndex(Sym target)
     {
         var stack = new Stack<Sym>();
@@ -136,9 +136,7 @@ public sealed partial class TypeOracle
             {
                 case ReadSym read:
                     if (found is not null) return null;
-                    var (root, _, index, _) = Decompose(read.Address);
-                    index ??= root is ConstSym || ReferenceEquals(root, SymTable.Resolve(read.Address)) ? null : root;
-                    if (index is null) return null;
+                    if (ExtractTableReadIndex(read) is not { } index) return null;
                     found = index;
                     break;
                 case SliceSym slice: stack.Push(slice.Base); break;
@@ -148,4 +146,25 @@ public sealed partial class TypeOracle
         }
         return found;
     }
+
+    private Sym? ExtractTableReadIndex(ReadSym read, int depth = 0)
+    {
+        if (depth > 2) return null;
+        var (root, _, index, _) = Decompose(read.Address);
+        if (index is null && AddressTerms(read.Address) is { Root: null, Index: { } scaledIndex })
+            index = scaledIndex;
+        index ??= root is ConstSym || ReferenceEquals(root, SymTable.Resolve(read.Address)) ? null : root;
+        if (index is null) return null;
+        if (UnwrapZeroExtendedRead(index) is { Width: 8 or 16 } innerRead)
+            return ExtractTableReadIndex(innerRead, depth + 1);
+        return index;
+    }
+
+    private static ReadSym? UnwrapZeroExtendedRead(Sym sym) => SymTable.Resolve(sym) switch
+    {
+        ReadSym read => read,
+        ConcatSym { Parts: [var low, ConstSym { Value: 0 }] } => UnwrapZeroExtendedRead(low),
+        OpSym { Op: { Kind: OperatorKind.Convert, Conversion: ConvKind.ZeroExtend }, Args: [var inner] } => UnwrapZeroExtendedRead(inner),
+        _ => null,
+    };
 }
