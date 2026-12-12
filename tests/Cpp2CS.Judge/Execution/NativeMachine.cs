@@ -55,6 +55,71 @@ internal sealed partial class NativeMachine : IDisposable
     /// <summary>本次执行覆盖的被测函数基本块（地址, 字节数）。</summary>
     public HashSet<(ulong Address, uint Size)> Covered { get; } = new();
 
+    /// <summary>
+    /// K7 第 9 处 / K9：覆盖率按原生侧执行过的字节的并集计算，仅计落在被测函数代码范围（主体加片段）内的字节；
+    /// 分母为这些代码范围的并集总字节数，x86-64 上再扣掉紧跟已执行 call 基本块后且位于函数范围内的单个 0xCC 字节。
+    /// </summary>
+    public double ComputeCoverage(CodeFunction code)
+    {
+        var ranges = MergeIntervals(code.Fragments
+            .Select(f => (f.Start, f.End))
+            .Prepend((code.Start, code.End))
+            .Where(r => r.End > r.Start));
+        var totalBytes = ranges.Sum(r => (long)(r.End - r.Start));
+        if (totalBytes <= 0) return 0;
+
+        var clipped = new List<(ulong Start, ulong End)>();
+        foreach (var (address, size) in Covered)
+        {
+            if (size == 0) continue;
+            var blockEnd = address + size;
+            foreach (var (rStart, rEnd) in ranges)
+            {
+                var lo = Math.Max(address, rStart);
+                var hi = Math.Min(blockEnd, rEnd);
+                if (hi > lo) clipped.Add((lo, hi));
+            }
+        }
+        var executed = MergeIntervals(clipped);
+        var coveredBytes = executed.Sum(r => (long)(r.End - r.Start));
+
+        var excludedTraps = new HashSet<ulong>();
+        foreach (var (address, size) in Covered)
+        {
+            if (platform.TrailingCallTrapByte(address, size, code) is { } trap
+                && !IntervalContains(executed, trap))
+                excludedTraps.Add(trap);
+        }
+
+        var denominator = totalBytes - excludedTraps.Count;
+        if (denominator <= 0) return 1.0;
+        return Math.Min(1.0, (double)coveredBytes / denominator);
+    }
+
+    private static List<(ulong Start, ulong End)> MergeIntervals(IEnumerable<(ulong Start, ulong End)> intervals)
+    {
+        var sorted = intervals.OrderBy(i => i.Start).ThenBy(i => i.End).ToList();
+        var merged = new List<(ulong Start, ulong End)>(sorted.Count);
+        foreach (var (start, end) in sorted)
+        {
+            if (merged.Count > 0 && start <= merged[^1].End)
+                merged[^1] = (merged[^1].Start, Math.Max(merged[^1].End, end));
+            else
+                merged.Add((start, end));
+        }
+        return merged;
+    }
+
+    private static bool IntervalContains(List<(ulong Start, ulong End)> merged, ulong point)
+    {
+        foreach (var (start, end) in merged)
+        {
+            if (point < start) return false;
+            if (point < end) return true;
+        }
+        return false;
+    }
+
     public int InferredIdentityChecks { get; private set; }
     public int GenericVirtualResolutions { get; private set; }
 

@@ -285,6 +285,30 @@ internal sealed class Win64NativePlatform(ProgramFacts facts) : INativePlatform
         return any && last.Mnemonic == Mnemonic.Jmp && last.Op0Kind is IcedOpKind.Register or IcedOpKind.Memory;
     }
 
+    /// <summary>K7 第 9 处：x86-64 已执行的基本块以 call 结尾、且块后紧跟的单字节是 0xCC 且位于函数范围内时，返回该字节地址。</summary>
+    public ulong? TrailingCallTrapByte(ulong blockAddress, uint blockSize, CodeFunction function)
+    {
+        if (blockSize == 0) return null;
+        var next = blockAddress + blockSize;
+        if (!function.Contains(next)) return null;
+        Span<byte> trap = stackalloc byte[1];
+        if (!uc.TryRead(next, trap) || trap[0] != 0xCC) return null;
+        var buf = new byte[blockSize];
+        if (!uc.TryRead(blockAddress, buf)) return null;
+        var reader = new ByteArrayCodeReader(buf);
+        var decoder = Decoder.Create(64, reader, blockAddress);
+        Instruction last = default;
+        var any = false;
+        while (decoder.IP < next)
+        {
+            decoder.Decode(out var ins);
+            if (ins.IsInvalid || ins.Length == 0) return null;
+            last = ins;
+            any = true;
+        }
+        return any && decoder.IP == next && last.Mnemonic == Mnemonic.Call ? next : null;
+    }
+
     public bool IsErratumStub(ulong address) => false;
     public bool IsCardMark(ulong address) => false;
     public bool IsPassThroughBarrier(ulong address) => false;

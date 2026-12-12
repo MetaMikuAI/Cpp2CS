@@ -203,6 +203,8 @@ internal sealed class Arm64NativePlatform : INativePlatform
         return uc.TryRead(address + size - 4, raw) && A64.IsBr(BinaryPrimitives.ReadUInt32LittleEndian(raw));
     }
 
+    public ulong? TrailingCallTrapByte(ulong blockAddress, uint blockSize, CodeFunction function) => null;
+
     public bool IsErratumStub(ulong address) => erratumStubs.Contains(address);
     public bool IsCardMark(ulong address) => address == arm64Helpers.CardMark;
     public bool IsPassThroughBarrier(ulong address) => arm64Helpers.BarrierAt(address) is not null;

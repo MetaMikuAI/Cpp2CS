@@ -226,10 +226,9 @@ internal static partial class ExecutionCheck
                 unsupported[e.Message] = unsupported.GetValueOrDefault(e.Message) + 1;
             }
         }
-        var covered = machine.Covered.Sum(b => (long)b.Size);
         if (arrayAccesses is not null)
             Console.WriteLine($"ARRAY_COVERAGE\t0x{tested.Method.Address:x}\t{tested}\t{arrayAccesses.Count(ArrayLoad)}\t{arrayInstructions.Count(ArrayLoad)}\t{arrayAccesses.Count(ArrayStore)}\t{arrayInstructions.Count(ArrayStore)}\t{arrayCases}\t{returns}\t{caseCount}");
-        var coverage = (double)Math.Min(covered, (long)function.Size) / function.Size;
+        var coverage = machine.ComputeCoverage(function);
         var detail = (mismatches.Count > 0 ? $"；不一致 {mismatches.Count}，首例 {mismatches[0]}" : "")
             + (unsupported.Count > 0 ? $"；不可检查 {unsupported.Values.Sum()}（{string.Join("；", unsupported.OrderByDescending(u => u.Value).Take(3).Select(u => $"{u.Value}× {u.Key}"))}）" : "");
         var verdict = ExecutionVerdicts.Classify(caseCount, matches, mismatches.Count);

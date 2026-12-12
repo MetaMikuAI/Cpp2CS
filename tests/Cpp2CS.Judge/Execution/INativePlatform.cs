@@ -58,6 +58,9 @@ internal interface INativePlatform : INativeMemory, IDisposable
     /// <summary>K7 第 7 处：刚执行完的原生基本块是否以间接跳转结束（ARM64 br / x86-64 jmp reg/mem）。</summary>
     bool EndsWithIndirectJump(ulong address, uint size);
 
+    /// <summary>K7 第 9 处：若已执行基本块以 call 结尾且紧跟其后的单字节为函数范围内的 int3（0xCC），返回该字节地址，否则返回 null。</summary>
+    ulong? TrailingCallTrapByte(ulong blockAddress, uint blockSize, CodeFunction function);
+
     bool IsErratumStub(ulong address);
     bool IsCardMark(ulong address);
     bool IsPassThroughBarrier(ulong address);
