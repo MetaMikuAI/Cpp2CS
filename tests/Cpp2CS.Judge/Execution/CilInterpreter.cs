@@ -457,9 +457,17 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                 {
                     var type = context.Type((TypeReference)operand);
                     var value = Pop();
-                    var address = Element(side, type, Pop(), Pop());
-                    if (ManagedTypes.IsReferenceType(type) && value.Bits != 0 && !Types.IsAssignable(side.TypeOf(value.Bits), type))
-                        throw new CilThrow(Types.Corlib("System.ArrayTypeMismatchException"));
+                    var position = Pop();
+                    var array = Pop();
+                    if (ManagedTypes.IsReferenceType(type))
+                    {
+                        // K7 第 3 处补全（K4 D1）：引用类型的 stelem <T> 与 stelem.ref 同路径：
+                        // 判空 → 按数组实际元素类型检查 ArrayTypeMismatchException → 越界检查。
+                        var arrayRef = NotNull(array);
+                        if (value.Bits != 0 && side.TypeOf(arrayRef) is ArrayRef { Element: var element } && !Types.IsAssignable(side.TypeOf(value.Bits), element))
+                            throw new CilThrow(Types.Corlib("System.ArrayTypeMismatchException"));
+                    }
+                    var address = Element(side, type, position, array);
                     WriteValue(side, type, address, value);
                     side.ArrayAccesses?.Add(instruction);
                     break;
