@@ -443,7 +443,8 @@ public sealed class CfgBuilder
                     break;
                 case Call call:
                     insn.IsCall = true;
-                    if (call.Kind == CallKind.Direct && call.Target is Const callee && noReturn.IsNoReturn(callee.Value))
+                    if (call.Kind == CallKind.Direct && call.Target is Const callee && noReturn.IsNoReturn(callee.Value)
+                        || call.Kind == CallKind.Indirect && call.Target is Load { Address: Const slot } && noReturn.IsNoReturnImportSlot(slot.Value))
                     {
                         insn.Ends = true;
                         statements[^1] = call with { DoesNotReturn = true };

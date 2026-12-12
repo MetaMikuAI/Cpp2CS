@@ -21,8 +21,8 @@ internal static class ExceptionRegions
 {
     public static RecoveryResult<ExceptionPlan> Build(MachineFunction function)
     {
-        if (function.Range.HasExceptionRegions || function.Blocks.Any(b => b.Handler is not null || b.IsLandingPad))
-            return RecoveryDiagnostics.Fail(function.Entry, "异常区域尚未接入（待 P5.2 实现）", rule: "ExceptionRegions");
+        if (function.Range.HasExceptionRegions || function.Range.ExceptionHandler is not null || function.Blocks.Any(b => b.Handler is not null || b.IsLandingPad))
+            return RecoveryDiagnostics.Fail(function.Entry, "异常区域尚未接入（待 P5.2/P6.2 实现）", rule: "ExceptionRegions");
         return new ExceptionPlan([], MachineFunction.ReversePostorder(function.EntryBlock, out _));
     }
 }

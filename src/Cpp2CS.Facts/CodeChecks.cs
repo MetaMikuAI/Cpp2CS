@@ -27,9 +27,13 @@ public static class CodeChecks
         checks.Add("code.gaps.unexplained", "Error", map.Gaps.Count,
             map.Gaps.Where(g => g.Kind == "unexplained").Select(g => $"{Hex(g.Start)}..{Hex(g.End)}").ToArray(),
             "可执行节中函数之外的区间：" + string.Join("，", map.Gaps.GroupBy(g => g.Kind).Select(g => $"{g.Key}={g.Count()}")));
-        checks.Add("code.referenced-without-fde.managed", "Error", map.ReferencedWithoutUnwind.Count,
-            map.ReferencedWithoutUnwind.Where(p => map.RegionOf(p.Key) == CodeRegion.Managed).Select(p => $"{Hex(p.Key)} ({p.Value})").ToArray(),
-            "托管代码节中没有缺少展开信息的被引用入口；运行时节中的：" + string.Join("，", map.ReferencedWithoutUnwind.Select(p => $"{Hex(p.Key)}({p.Value})")));
+        var managedWithoutUnwind = map.ReferencedWithoutUnwind.Where(p => map.RegionOf(p.Key) == CodeRegion.Managed).Select(p => $"{Hex(p.Key)} ({p.Value})").ToArray();
+        if (map.AllowsLeafFunctionsWithoutUnwind)
+            checks.Info("code.referenced-without-fde.managed", managedWithoutUnwind.Length,
+                $"目标 ABI 允许叶函数无展开表条目：托管代码节 {managedWithoutUnwind.Length} 个，全映像 {map.ReferencedWithoutUnwind.Count} 个");
+        else
+            checks.Add("code.referenced-without-fde.managed", "Error", map.ReferencedWithoutUnwind.Count, managedWithoutUnwind,
+                "托管代码节中没有缺少展开信息的被引用入口；运行时节中的：" + string.Join("，", map.ReferencedWithoutUnwind.Select(p => $"{Hex(p.Key)}({p.Value})")));
 
         checks.Add("scan.conditional-escape", "Error", map.Functions.Count, scan.EscapingConditionals.Select(e => $"{Where(e.Site)} → {Where(e.Target)}").ToArray(),
             "条件分支不跳入其他函数内部");

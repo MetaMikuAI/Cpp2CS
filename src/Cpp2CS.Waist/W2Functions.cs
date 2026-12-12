@@ -9,13 +9,17 @@ public enum CodeRegion { Managed, Runtime, Plt, Other }
 public sealed record CodeFunction(ulong Start, ulong End, CodeRegion Region, BoundaryEvidence Evidence)
 {
     public ulong Size => End - Start;
-    public bool Contains(ulong address) => address >= Start && address < End;
+    public bool Contains(ulong address) => (address >= Start && address < End)
+        || (Fragments.Length > 0 && Fragments.Any(f => f.Contains(address)));
 
     /// <summary>受保护的异常区间（call-site 到落地入口）。</summary>
     public ExceptionRegion[] ExceptionRegions { get; init; } = [];
     public bool HasExceptionRegions => ExceptionRegions.Length > 0;
 
-    /// <summary>附属片段（例如链式展开区间）。</summary>
+    /// <summary>平台展开表中登记的异常处理例程地址（如 PE UNWIND_INFO 的 EHANDLER/UHANDLER）；没有时为 null。</summary>
+    public ulong? ExceptionHandler { get; init; }
+
+    /// <summary>附属片段（例如非连续链式展开区间）。</summary>
     public FunctionRange[] Fragments { get; init; } = [];
 
     /// <summary>该原生地址的异常落地入口和动作偏移；没有对应条目时均为零。</summary>
@@ -51,6 +55,8 @@ public interface IFunctionDirectory
     IReadOnlyList<CodeGap> Gaps { get; }
     IReadOnlyList<string> UnwindSkipped { get; }
     IReadOnlyDictionary<ulong, string> ReferencedWithoutUnwind { get; }
+    /// <summary>目标 ABI 是否允许叶函数不生成展开表条目（Win64 PE 为 true，ELF 为 false）。</summary>
+    bool AllowsLeafFunctionsWithoutUnwind => false;
 
     int IndexOf(ulong address);
     CodeFunction? At(ulong address);

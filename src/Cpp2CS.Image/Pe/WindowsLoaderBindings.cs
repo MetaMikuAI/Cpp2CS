@@ -12,6 +12,7 @@ public sealed class WindowsLoaderBindings
 {
     public IReadOnlyDictionary<ulong, WindowsImport> Imports { get; private init; } = new Dictionary<ulong, WindowsImport>();
     public ulong? GuardDispatchSlot { get; private init; }
+    public ulong? SecurityCookieSlot { get; private init; }
     public string? ImportProblem { get; private init; }
     private ulong[] configSlots = [];
     internal IEnumerable<ulong> StartupSlots => Imports.Keys.Concat(configSlots);
@@ -28,6 +29,7 @@ public sealed class WindowsLoaderBindings
             var slot = BinaryPrimitives.ReadUInt64LittleEndian(prefix[offset..]);
             return slot != 0 && image.Resolve(slot) is { Range: not null, AvailableBytes: >= 8 } ? slot : null;
         }
+        var securityCookie = Slot(88);
         var dispatch = Slot(120);
         var slots = new Dictionary<ulong, WindowsImport>();
         var problem = ReadImports(image, imports, slots);
@@ -35,7 +37,8 @@ public sealed class WindowsLoaderBindings
         {
             Imports = problem is null ? slots : new Dictionary<ulong, WindowsImport>(), ImportProblem = problem,
             GuardDispatchSlot = dispatch is { } address && image.Resolve(address).Kind == AddressKind.FileBacked ? address : null,
-            configSlots = new[] { Slot(88), Slot(112), dispatch }.OfType<ulong>().ToArray(),
+            SecurityCookieSlot = securityCookie,
+            configSlots = new[] { securityCookie, Slot(112), dispatch }.OfType<ulong>().ToArray(),
         };
     }
 

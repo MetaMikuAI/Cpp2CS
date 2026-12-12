@@ -93,8 +93,9 @@ public sealed class X64CodeScan : ICodeScan
         return !callIns.IsInvalid && callIns.Mnemonic == Mnemonic.Call;
     }
 
-    public static X64CodeScan Run(X64CodeMap map, Register firstIntArgRegister = Register.RDI)
+    public static X64CodeScan Run(X64CodeMap map, Register? firstIntArgRegister = null)
     {
+        var firstReg = firstIntArgRegister ?? (map.Image.Format == BinaryFormat.Pe64 ? Register.RCX : Register.RDI);
         var functions = map.Functions;
         var offsets = new int[functions.Count + 1];
         var shapes = new FunctionShape[functions.Count];
@@ -112,7 +113,7 @@ public sealed class X64CodeScan : ICodeScan
         offsets[^1] = total;
         var refs = new CodeRef[total];
         for (var i = 0; i < parts.Length; i++) parts[i].CopyTo(refs, offsets[i]);
-        return new(map, refs, offsets, shapes, escaping.Where(e => e is not null).SelectMany(e => e).ToList(), firstIntArgRegister);
+        return new(map, refs, offsets, shapes, escaping.Where(e => e is not null).SelectMany(e => e).ToList(), firstReg);
     }
 
     private static (List<CodeRef>, FunctionShape, List<(ulong, ulong)>) ScanFunction(X64CodeMap map, CodeFunction function)
@@ -122,68 +123,74 @@ public sealed class X64CodeScan : ICodeScan
         int indirectCalls = 0, indirectJumps = 0, returns = 0;
         if (function.Region == CodeRegion.Plt) return (list, default, escaping);
 
-        var bytes = map.Slice(function.Start, function.End);
-        if (bytes.IsEmpty) return (list, default, escaping);
-
-        var reader = new ByteArrayCodeReader(bytes.ToArray());
-        var decoder = Decoder.Create(64, reader, function.Start);
         var infoFactory = new InstructionInfoFactory();
-        var end = function.Start + (ulong)bytes.Length;
-
-        while (decoder.IP < end)
+        void ScanSegment(ulong segStart, ulong segEnd)
         {
-            decoder.Decode(out var ins);
-            if (ins.IsInvalid || ins.Length == 0) break;
-            var pc = ins.IP;
+            var bytes = map.Slice(segStart, segEnd);
+            if (bytes.IsEmpty) return;
 
-            switch (ins.Mnemonic)
+            var reader = new ByteArrayCodeReader(bytes.ToArray());
+            var decoder = Decoder.Create(64, reader, segStart);
+            var end = segStart + (ulong)bytes.Length;
+
+            while (decoder.IP < end)
             {
-                case Mnemonic.Call:
-                    if (ins.Op0Kind is IcedOpKind.NearBranch64 or IcedOpKind.NearBranch32 or IcedOpKind.NearBranch16)
-                        list.Add(new(pc, ins.NearBranchTarget, RefKind.Call, 0));
-                    else
-                    {
-                        indirectCalls++;
-                        RecordIpRelativeMemory(ins, infoFactory, list);
-                    }
-                    continue;
+                decoder.Decode(out var ins);
+                if (ins.IsInvalid || ins.Length == 0) break;
+                var pc = ins.IP;
 
-                case Mnemonic.Jmp:
-                    if (ins.Op0Kind is IcedOpKind.NearBranch64 or IcedOpKind.NearBranch32 or IcedOpKind.NearBranch16)
-                    {
-                        var target = ins.NearBranchTarget;
-                        if (!function.Contains(target))
-                            list.Add(new(pc, target, RefKind.TailCall, 0));
-                    }
-                    else
-                    {
-                        indirectJumps++;
-                        RecordIpRelativeMemory(ins, infoFactory, list);
-                    }
-                    continue;
-
-                case Mnemonic.Ret:
-                    returns++;
-                    continue;
-            }
-
-            if (ins.IsJccShortOrNear || ins.Mnemonic is Mnemonic.Jrcxz or Mnemonic.Jecxz)
-            {
-                var target = ins.NearBranchTarget;
-                if (!function.Contains(target))
+                switch (ins.Mnemonic)
                 {
-                    // x86_64 尾调用优化可直接用条件分支跳往另一函数入口，CfgBuilder 将其合成尾调用块。
-                    if (map.IsEntry(target))
-                        list.Add(new(pc, target, RefKind.TailCall, 0));
-                    else
-                        escaping.Add((pc, target));
-                }
-                continue;
-            }
+                    case Mnemonic.Call:
+                        if (ins.Op0Kind is IcedOpKind.NearBranch64 or IcedOpKind.NearBranch32 or IcedOpKind.NearBranch16)
+                            list.Add(new(pc, ins.NearBranchTarget, RefKind.Call, 0));
+                        else
+                        {
+                            indirectCalls++;
+                            RecordIpRelativeMemory(ins, infoFactory, list);
+                        }
+                        continue;
 
-            if (ins.IsIPRelativeMemoryOperand)
-                RecordIpRelativeMemory(ins, infoFactory, list);
+                    case Mnemonic.Jmp:
+                        if (ins.Op0Kind is IcedOpKind.NearBranch64 or IcedOpKind.NearBranch32 or IcedOpKind.NearBranch16)
+                        {
+                            var target = ins.NearBranchTarget;
+                            if (!function.Contains(target))
+                                list.Add(new(pc, target, RefKind.TailCall, 0));
+                        }
+                        else
+                        {
+                            indirectJumps++;
+                            RecordIpRelativeMemory(ins, infoFactory, list);
+                        }
+                        continue;
+
+                    case Mnemonic.Ret:
+                        returns++;
+                        continue;
+                }
+
+                if (ins.IsJccShortOrNear || ins.Mnemonic is Mnemonic.Jrcxz or Mnemonic.Jecxz)
+                {
+                    var target = ins.NearBranchTarget;
+                    if (!function.Contains(target))
+                    {
+                        // x86_64 尾调用优化可直接用条件分支跳往另一函数入口，CfgBuilder 将其合成尾调用块。
+                        if (map.IsEntry(target))
+                            list.Add(new(pc, target, RefKind.TailCall, 0));
+                        else
+                            escaping.Add((pc, target));
+                    }
+                    continue;
+                }
+
+                if (ins.IsIPRelativeMemoryOperand)
+                    RecordIpRelativeMemory(ins, infoFactory, list);
+            }
         }
+
+        ScanSegment(function.Start, function.End);
+        foreach (var frag in function.Fragments) ScanSegment(frag.Start, frag.End);
 
         return (list, new(indirectCalls, indirectJumps, returns, escaping.Count), escaping);
     }

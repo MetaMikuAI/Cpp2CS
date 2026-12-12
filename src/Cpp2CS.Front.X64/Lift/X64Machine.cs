@@ -55,21 +55,77 @@ public sealed class SysVX64PlatformImports : IPlatformImports
     };
 }
 
-/// <summary>x86_64 机器前端（W3/W4/W7/W8/W9）。当前接入 SysV 调用约定，Win64 将在 P3.4 补齐。</summary>
+/// <summary>Windows x64 (MSVC /GS) 栈保护契约（W9）：TEB 为 gs_base，金丝雀取自 LoadConfig SecurityCookie 槽，校验失败调用 __security_check_cookie / __report_gsfailure。</summary>
+public sealed class Win64StackGuard(ulong? securityCookieSlot) : IStackGuardContract
+{
+    public bool IsThreadPointer(Expr value) => value is Intrinsic { Name: "gs_base", Arguments.Length: 0 };
+
+    public bool IsGuardLoad(Expr expression) => securityCookieSlot is { } slot
+        && expression is Load { Width: 64, Address: Const address } && address.Value == slot;
+
+    public bool IsFailureImport(string importSymbol) => importSymbol is "__security_check_cookie" or "__report_gsfailure";
+}
+
+/// <summary>Windows x64 (MSVC CRT + Win32) 平台导入契约（W6）。</summary>
+public sealed class Win64PlatformImports : IPlatformImports
+{
+    public static readonly Win64PlatformImports Instance = new();
+
+    private static readonly HashSet<string> NoReturnImports =
+    [
+        "_CxxThrowException", "__std_terminate", "terminate", "abort", "exit", "_exit", "_Exit", "quick_exit",
+        "ExitProcess", "RaiseException", "FatalExit", "RaiseFailFastException",
+        "__report_gsfailure", "__report_rangecheckfailure", "__scrt_fastfail", "__fastfail",
+        "_invalid_parameter_noinfo_noreturn", "_purecall", "longjmp", "_longjmp",
+        "std::_Xlength_error", "std::_Xout_of_range", "std::_Xbad_alloc", "std::_Xbad_function_call",
+    ];
+
+    public bool IsNoReturnImport(string importName) =>
+        NoReturnImports.Contains(importName)
+        || importName.StartsWith("std::_X", StringComparison.Ordinal);
+
+    public CallSignature? ImportSignature(string importName, CallingConvention convention) => importName switch
+    {
+        "memcpy" or "memmove" or "memset" => convention.CCallSignature([CArgKind.Integer, CArgKind.Integer, CArgKind.Integer], CArgKind.Integer, "crt"),
+        "__security_check_cookie" => convention.CCallSignature([CArgKind.Integer], CArgKind.Void, "crt"),
+        "__report_gsfailure" => new([], [], "crt"),
+        "modf" => convention.CCallSignature([CArgKind.Float, CArgKind.Integer], CArgKind.Float, "crt"),
+        var symbol when MathImportSignature.Find(symbol) is { } signature => convention.MathCallSignature(signature),
+        _ => null,
+    };
+}
+
+/// <summary>x86_64 机器前端（W3/W4/W7/W8/W9），支持 ELF SysV AMD64 与 PE Microsoft x64 (Win64)。</summary>
 public sealed class X64Machine : IInstructionLifter
 {
     public X64Machine(IImageContract imageContract)
     {
         ImageContract = imageContract;
-        Convention = CreateSysVConvention();
-        // Itanium SysV x86_64 落地块入口：rax = 异常对象，rdx = 类型选择器
-        Exceptions = new StandardExceptionContract(new ExceptionEntryAbi(X64Registers.GprRax, X64Registers.GprRdx));
-        JumpTables = new ExpressionJumpTableContract(
-            JumpTableEntryEncoding.RelativeToTable,
-            JumpTableEntryEncoding.ScaledOffsetFromAnchor,
-            JumpTableEntryEncoding.DirectAddress);
-        StackGuard = SysVX64StackGuard.Instance;
-        PlatformImports = SysVX64PlatformImports.Instance;
+        if (imageContract.Image.Format == BinaryFormat.Pe64)
+        {
+            Convention = CreateWin64Convention();
+            // Win64 异常处理由 P6.2 接入；含 ExceptionHandler 的方法当前在 LoweringContext 报洞。
+            Exceptions = new StandardExceptionContract(new ExceptionEntryAbi(X64Registers.GprRax, X64Registers.GprRdx));
+            JumpTables = new ExpressionJumpTableContract(
+                JumpTableEntryEncoding.RelativeToImageBase,
+                JumpTableEntryEncoding.RelativeToTable,
+                JumpTableEntryEncoding.ScaledOffsetFromAnchor,
+                JumpTableEntryEncoding.DirectAddress);
+            StackGuard = new Win64StackGuard(imageContract.Image.WindowsLoader?.SecurityCookieSlot);
+            PlatformImports = Win64PlatformImports.Instance;
+        }
+        else
+        {
+            Convention = CreateSysVConvention();
+            // Itanium SysV x86_64 落地块入口：rax = 异常对象，rdx = 类型选择器
+            Exceptions = new StandardExceptionContract(new ExceptionEntryAbi(X64Registers.GprRax, X64Registers.GprRdx));
+            JumpTables = new ExpressionJumpTableContract(
+                JumpTableEntryEncoding.RelativeToTable,
+                JumpTableEntryEncoding.ScaledOffsetFromAnchor,
+                JumpTableEntryEncoding.DirectAddress);
+            StackGuard = SysVX64StackGuard.Instance;
+            PlatformImports = SysVX64PlatformImports.Instance;
+        }
     }
 
     /// <summary>Itanium C++ / Clang ELF ABI 专有的异常展开与终止符号映射，注入给符号 helper 提供者。</summary>
@@ -78,6 +134,14 @@ public sealed class X64Machine : IInstructionLifter
         {
             ["__clang_call_terminate"] = HelperKind.Terminate,
             ["_Unwind_Resume"] = HelperKind.UnwindResume,
+        };
+
+    /// <summary>MSVC Win64 ABI 专有的终止符号映射，注入给符号 helper 提供者。</summary>
+    public static readonly IReadOnlyDictionary<string, HelperKind> Win64AbiHelperSymbols =
+        new Dictionary<string, HelperKind>(StringComparer.Ordinal)
+        {
+            ["__std_terminate"] = HelperKind.Terminate,
+            ["terminate"] = HelperKind.Terminate,
         };
 
     public IImageContract ImageContract { get; }

@@ -17,6 +17,7 @@ public sealed class NoReturnOracle
     private readonly Func<ulong, CodeFunction?> rangeAt;
     private readonly Func<ulong, List<Stmt>, int> lift;
     private readonly Func<string, bool> isNoReturnImport;
+    private readonly Func<ulong, string?> importSlotAt;
     private readonly int instructionLimit;
     private readonly Dictionary<ulong, bool> known = new();
     private readonly List<ulong> stack = [];
@@ -24,14 +25,15 @@ public sealed class NoReturnOracle
     private int assumedAt = int.MaxValue;
 
     public NoReturnOracle(IInstructionLifter machine, IFunctionDirectory functions)
-        : this(functions.At, machine.Lift, machine.PlatformImports.IsNoReturnImport, int.MaxValue) { }
+        : this(functions.At, machine.Lift, machine.PlatformImports.IsNoReturnImport, slot => functions.Image.Imports.GetValueOrDefault(slot), int.MaxValue) { }
 
     internal NoReturnOracle(Func<ulong, CodeFunction?> rangeAt, Func<ulong, List<Stmt>, int> lift,
-        Func<string, bool> isNoReturnImport, int instructionLimit)
+        Func<string, bool> isNoReturnImport, Func<ulong, string?> importSlotAt, int instructionLimit)
     {
         this.rangeAt = rangeAt;
         this.lift = lift;
         this.isNoReturnImport = isNoReturnImport;
+        this.importSlotAt = importSlotAt;
         this.instructionLimit = instructionLimit;
     }
 
@@ -44,6 +46,9 @@ public sealed class NoReturnOracle
 
     /// <summary>PLT 桩导入的符号名。</summary>
     public string? ImportName(ulong target) => rangeAt(target) is { Region: CodeRegion.Plt } stub && stub.Start == target ? stub.Import : null;
+
+    /// <summary>通过导入槽（如 PE IAT）间接调用/跳转时，该槽是否指向已知不返回导入函数。</summary>
+    public bool IsNoReturnImportSlot(ulong slot) => importSlotAt(slot) is { } import && isNoReturnImport(import);
 
     public bool IsNoReturn(ulong target)
     {
@@ -101,8 +106,11 @@ public sealed class NoReturnOracle
                 {
                     case Return:
                     case Opaque:
-                    case IndirectJump:
                     case Call { Kind: CallKind.TailIndirect }:
+                        return true;
+                    case IndirectJump { Target: Load { Address: Const slot } } when IsNoReturnImportSlot(slot.Value):
+                        break;
+                    case IndirectJump:
                         return true;
                     case Trap:
                         break;
@@ -125,6 +133,8 @@ public sealed class NoReturnOracle
                         if (PadAt(address) is { } pad) ready.Push(pad);
                         if (call is { Kind: CallKind.Direct, Target: Const callee })
                             deferred.Enqueue((InRange(next) ? next : null, callee.Value));
+                        else if (call is { Kind: CallKind.Indirect, Target: Load { Address: Const slot } } && IsNoReturnImportSlot(slot.Value))
+                            break;
                         else if (InRange(next)) ready.Push(next);
                         else return true;
                         break;
