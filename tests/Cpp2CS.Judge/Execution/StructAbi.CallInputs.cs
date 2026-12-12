@@ -43,11 +43,17 @@ internal sealed partial class StructAbi
             }
             if (total != arguments.Length) return [];
             var reads = NativeInputReads(definition.Address);
-            if (reads is null) return [];
+            // K7 第 6 处：被调方有未解析的间接出口导致 NativeInputs.Reads 放弃时，
+            // 对满足同样前置条件（非虚、非泛型）的被调逐寄存器用 NativeInputs.UnreadBeforeIndirectExit 判断。
+            var lifted = reads is null ? LiftCallee(definition.Address) : null;
+            if (reads is null && lifted is null) return [];
+            bool IsUnused(Storage register) => reads is not null
+                ? !reads.Contains(register)
+                : NativeInputs.UnreadBeforeIndirectExit(lifted!, register);
             return Arguments(signature).Select((location, i) => (location, i))
                 .Where(p => index.Types.Kind(types[p.i]) is not TypeKind.Pointer
                     && p.location is { StackOffset: null, Indirect: false, Pieces: { Length: > 0 } pieces }
-                    && pieces.All(piece => !reads.Contains(piece.Register)))
+                    && pieces.All(piece => IsUnused(piece.Register)))
                 .SelectMany(p => Enumerable.Range(offsets[p.i], Classifier.Leaves(types[p.i]).Length)).ToArray();
         }
     }
@@ -55,18 +61,23 @@ internal sealed partial class StructAbi
     // final 方法不能被重写（ECMA-335 II.15.4.2.2），入口的方法体就是调用到达的方法体；实现接口的方法通常是这种。
     private static bool Overridable(MethodDef method) => method.IsVirtual && (method.Attributes & System.Reflection.MethodAttributes.Final) == 0;
 
-    // 固定目标的转传输入逐层核对原始 SSA；递归与未知身份均不能证明未用。
-    private HashSet<Storage>? NativeInputReads(ulong entry)
+    private LiftedFunction? LiftCallee(ulong entry)
     {
-        if (nativeInputReads.TryGetValue(entry, out var cached)) return cached;
-        nativeInputReads[entry] = null;
         var methods = index.Facts.EntriesAt(entry).Select(e => e.Method).OfType<MethodRef>().Distinct().ToArray();
         if (methods.Length == 0 || methods.Any(m => Overridable(m.Method) || m.Method.GenericParameters.Count != 0
             || m.Method.Owner.GenericParameters.Count != 0 || Side.IsGenericInstance(m)
             || m.Method.Address != entry && m.Method.Address != 0)) return null;
         var returned = methods.SelectMany(m => Signature(m).Return?.Pieces ?? []).Distinct()
             .Select(p => (Expr)new Read(p.Register, p.Width)).ToArray();
-        var lifted = inputLifter.Lift(entry, returned.Length == 0 ? null : new Intrinsic("return", returned, 64), simplify: false);
+        return inputLifter.Lift(entry, returned.Length == 0 ? null : new Intrinsic("return", returned, 64), simplify: false);
+    }
+
+    // 固定目标的转传输入逐层核对原始 SSA；递归与未知身份均不能证明未用。
+    private HashSet<Storage>? NativeInputReads(ulong entry)
+    {
+        if (nativeInputReads.TryGetValue(entry, out var cached)) return cached;
+        nativeInputReads[entry] = null;
+        if (LiftCallee(entry) is not { } lifted) return null;
         return nativeInputReads[entry] = NativeInputs.Reads(lifted, index.Facts.ImageContract.RuntimeLayout,
             (call, register) => call is { Op: null, Kind: CallKind.Direct or CallKind.Tail, Target: Const target }
                 && NativeInputReads(target.Value) is { } inputs && !inputs.Contains(register));
