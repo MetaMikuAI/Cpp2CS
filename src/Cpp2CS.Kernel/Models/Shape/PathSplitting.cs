@@ -18,16 +18,20 @@ internal static class PathSplitting
     private const int MaxCopiedStatements = 16 * MaxStatements;
 
     /// <summary>寻找第一个满足复制预算且可安全按入边拆分的合流块；本方法只读，不修改控制流图。</summary>
-    public static Block? FindCandidate(MachineFunction function, ValueModel model, TypeOracle oracle)
+    public static Block? FindCandidate(MachineFunction function, ValueModel model, TypeOracle oracle) =>
+        FindCandidates(function, model, oracle).FirstOrDefault();
+
+    /// <summary>按顺序找出全部满足复制预算且可安全按入边拆分的合流块；本方法只读，不修改控制流图。</summary>
+    public static IReadOnlyList<Block> FindCandidates(MachineFunction function, ValueModel model, TypeOracle oracle)
     {
         var previous = oracle.MergedAddresses;
         oracle.MergedAddresses = false;
         try
         {
-            return Demands(model, oracle).FirstOrDefault(b => b != function.EntryBlock && b.Handler is null && !b.IsLandingPad && b.Predecessors.Count >= 2
+            return Demands(model, oracle).Where(b => b != function.EntryBlock && b.Handler is null && !b.IsLandingPad && b.Predecessors.Count >= 2
                 && b.Statements.Count <= MaxStatements && b.Predecessors.Count * b.Statements.Count <= MaxCopiedStatements && b.Predecessors.Distinct().Count() == b.Predecessors.Count && !b.Successors.Contains(b)
                 && b.Statements.All(s => s is not OrderedAccess && (!function.Range.HasExceptionRegions || function.Range.ExceptionTargetAt(s.Address) == default))
-                && b.Predecessors.All(p => CanCopyFrom(p, b)));
+                && b.Predecessors.All(p => CanCopyFrom(p, b))).ToArray();
         }
         finally { oracle.MergedAddresses = previous; }
     }

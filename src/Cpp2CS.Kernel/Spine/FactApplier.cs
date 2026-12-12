@@ -31,8 +31,10 @@ internal sealed record ApplyRoundResult(
 internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
 {
     internal const ulong SyntheticBlockBase = 0xffff_fff0_0000_0000;
-    private const int SplitMaxStatements = 96;
-    private const int SplitMaxCopiedStatements = 16 * SplitMaxStatements;
+    internal const int SplitMaxStatementsLimit = 96;
+    internal const int SplitMaxCopiedStatementsLimit = 16 * SplitMaxStatementsLimit;
+    private const int SplitMaxStatements = SplitMaxStatementsLimit;
+    private const int SplitMaxCopiedStatements = SplitMaxCopiedStatementsLimit;
 
     private sealed class CandidateItem(
         IRecognizer recognizer,
@@ -355,12 +357,14 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             .ToList();
 
         // 5. 提交已核对的调用事实
+        var touchedByCalls = new HashSet<Block>(ReferenceEqualityComparer.Instance);
         foreach (var plan in callPlans)
         {
             if (CommitCallFact(plan, out var reason))
             {
                 Record(plan.Item, RuleDecisionStatus.Applied, reason);
                 appliedCount++;
+                touchedByCalls.Add(index.Call(plan.Fact.Call).GraphBlock);
             }
             else
             {
@@ -414,26 +418,37 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             }
         }
 
-        // 7. 提交与本轮区域改写（含因等待内层调用/区域而延后的合法区域）不交的拆分事实
-        //    （收缩类区域优先于控制流展开拆分，且每轮至多拆一个合流块以保证块表稳定）
-        var appliedSplit = false;
+        // 7. 提交与本轮区域改写（含因等待内层调用/区域而延后的合法区域）、调用收窄及已提交拆分不交的拆分事实
+        //    （收缩类区域与调用收窄优先于控制流展开拆分；互不相交的合流块可在同一轮并行拆分，相邻合流块延后至下一轮）
+        var touchedBySplits = new HashSet<Block>(ReferenceEqualityComparer.Instance);
         foreach (var plan in splitPlans)
         {
             var touchesRegion = reservedForRegions.Contains(plan.JoinBlockG)
                 || plan.JoinBlockG.Predecessors.Any(reservedForRegions.Contains)
                 || plan.JoinBlockG.Successors.Any(reservedForRegions.Contains);
-            if (appliedSplit || touchesRegion)
+            var touchesSplit = touchedBySplits.Contains(plan.JoinBlockG)
+                || plan.JoinBlockG.Predecessors.Any(touchedBySplits.Contains)
+                || plan.JoinBlockG.Successors.Any(touchedBySplits.Contains);
+            var touchesCall = touchedByCalls.Count > 0 && SplitTouchesCallBlocks(plan.JoinBlockG, touchedByCalls);
+            if (touchesSplit || touchesRegion || touchesCall)
             {
-                Record(plan.Item, RuleDecisionStatus.Deferred, "与本轮控制流改写相邻，延后至下一轮");
+                Record(plan.Item, RuleDecisionStatus.Deferred, "与本轮控制流改写或调用收窄相邻，延后至下一轮");
                 deferredCount++;
                 continue;
             }
+
+            var splitNeighborhood = new List<Block>(1 + plan.JoinBlockG.Predecessors.Count + plan.JoinBlockG.Successors.Count)
+            {
+                plan.JoinBlockG,
+            };
+            splitNeighborhood.AddRange(plan.JoinBlockG.Predecessors);
+            splitNeighborhood.AddRange(plan.JoinBlockG.Successors);
 
             if (CommitSplitFact(plan, snapshot, out var reason))
             {
                 Record(plan.Item, RuleDecisionStatus.Applied, reason);
                 appliedCount++;
-                appliedSplit = true;
+                touchedBySplits.UnionWith(splitNeighborhood);
             }
             else
             {
@@ -456,6 +471,30 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         }
 
         return new ApplyRoundResult(appliedCount, deferredCount, rejectedCount, conflictCount, ssaError);
+    }
+
+    private static bool SplitTouchesCallBlocks(Block joinG, HashSet<Block> callBlocks)
+    {
+        if (callBlocks.Contains(joinG)) return true;
+        foreach (var p in joinG.Predecessors)
+            if (callBlocks.Contains(p)) return true;
+        var current = joinG;
+        for (var step = 0; step < 8; step++)
+        {
+            var nexts = current.NormalSuccessors.Distinct<Block>(ReferenceEqualityComparer.Instance).ToArray();
+            if (nexts.Length != 1)
+            {
+                foreach (var n in nexts)
+                    if (callBlocks.Contains(n)) return true;
+                break;
+            }
+            var next = nexts[0];
+            if (ReferenceEquals(next, joinG)) break;
+            if (callBlocks.Contains(next)) return true;
+            if (next.Predecessors.Count != 1) break;
+            current = next;
+        }
+        return false;
     }
 
     private static bool RegionOverlapsTouched(
@@ -2686,6 +2725,11 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             return false;
         }
         if (joinG.Successors.Contains(joinG)) { reason = "不能拆分自环合流块"; return false; }
+        if (joinG.Predecessors.Any(p => snapshot.DominatorsG.Dominates(joinG.Index, p.Index)))
+        {
+            reason = "不能拆分循环头合流块（存在回边前驱）";
+            return false;
+        }
         if (joinG.Statements.Count > SplitMaxStatements) { reason = "合流块语句数超出复制预算"; return false; }
         if (joinG.Statements.Any(s => s is OrderedAccess || (graphG.Range.HasExceptionRegions && graphG.Range.ExceptionTargetAt(s.Address) != default)))
         {
@@ -2761,6 +2805,11 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         if (joinG.Predecessors.Count < 2)
         {
             reason = "提交拆分前合流块入度已改变";
+            return false;
+        }
+        if (joinG.Statements.Count > SplitMaxStatements || groups.Count * joinG.Statements.Count > SplitMaxCopiedStatements)
+        {
+            reason = "提交拆分前合流块语句数已超出复制预算";
             return false;
         }
 

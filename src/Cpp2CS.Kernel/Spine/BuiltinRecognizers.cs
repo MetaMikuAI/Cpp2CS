@@ -4,15 +4,18 @@ using Cpp2CS.Kernel.Vocabulary;
 namespace Cpp2CS.Kernel.Spine;
 
 /// <summary>
-/// 内建识别器集合（设计图纸 6.6）：不属于模板目录，固定随内核主流程运行。
-/// 当前包含直接托管调用绑定与标准 C/数学导入函数识别；路径拆分将在 P4.4 接入。
+/// 内建识别器集合：不属于模板目录，固定随内核主流程运行。
+/// 包含直接托管调用绑定、标准 C/数学导入函数识别与通用路径拆分。
 /// </summary>
 internal static class BuiltinRecognizers
 {
-    public static IReadOnlyList<IRecognizer> CreateDefault(Func<CallSiteId, CallBinding?>? resolveDirectBinding = null) =>
+    public static IReadOnlyList<IRecognizer> CreateDefault(
+        Func<CallSiteId, CallBinding?>? resolveDirectBinding = null,
+        Func<IReadOnlyList<BlockId>>? findSplitCandidates = null) =>
     [
         new DirectCallRecognizer(resolveDirectBinding),
         new ImportCallRecognizer(),
+        new PathSplittingRecognizer(findSplitCandidates),
     ];
 }
 
@@ -150,5 +153,30 @@ internal sealed class ImportCallRecognizer : IRecognizer
         }
 
         return null;
+    }
+}
+
+/// <summary>
+/// 内建识别器：通用路径拆分。
+/// 由只读路径拆分模型在副本分析快照上判定需要按入边拆分的合流块，经 <see cref="SplitFact"/> 交由应用器独立核对并改图。
+/// </summary>
+internal sealed class PathSplittingRecognizer(Func<IReadOnlyList<BlockId>>? findSplitCandidates = null) : IRecognizer
+{
+    public string Id => "builtin.path-split";
+    public string Family => "Builtin";
+
+    public void Recognize(IVocabulary vocabulary, IFactSink sink)
+    {
+        if (findSplitCandidates is null) return;
+        foreach (var joinBlock in findSplitCandidates())
+        {
+            var site = SiteRef.From(joinBlock);
+            var credential = new FactCredential(
+                Id,
+                site,
+                [site],
+                ["distinct-phi-singleton-or-view"]);
+            sink.Emit(new SplitFact(joinBlock, [], null, credential));
+        }
     }
 }

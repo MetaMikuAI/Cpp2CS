@@ -1,6 +1,7 @@
 using Cpp2CS.Ir;
 using Cpp2CS.Kernel.Models;
 using Cpp2CS.Kernel.Models.Calls;
+using Cpp2CS.Kernel.Models.Shape;
 using Cpp2CS.Kernel.Models.Values;
 using Cpp2CS.Kernel.Vocabulary;
 using Cpp2CS.Machine.Flow;
@@ -11,7 +12,7 @@ namespace Cpp2CS.Kernel.Spine;
 using Storage = Cpp2CS.Ir.Storage;
 
 /// <summary>
-/// 供内建 DirectCallRecognizer 在构造时注入的当前轮直接调用解析槽。
+/// 供内建识别器（DirectCallRecognizer、PathSplittingRecognizer）在构造时注入的当前轮分析查询槽。
 /// 每轮分析完成后由 <see cref="RefinementLoop"/> 绑定到最新快照，避免识别器将 <see cref="IVocabulary"/> 向下转型。
 /// </summary>
 internal sealed class DirectCallOracleSlot
@@ -22,6 +23,24 @@ internal sealed class DirectCallOracleSlot
     {
         if (Current is not { } snapshot || !snapshot.Index.IsValid(call)) return null;
         return snapshot.Types.Binding(snapshot.Index.Call(call).CopyCall);
+    }
+
+    public IReadOnlyList<BlockId> FindSplitCandidates()
+    {
+        if (Current is not { } snapshot) return [];
+        var candidates = PathSplitting.FindCandidates(snapshot.Copy, snapshot.Values, snapshot.Types);
+        if (candidates.Count == 0) return [];
+        var result = new List<BlockId>(candidates.Count);
+        foreach (var copyBlock in candidates)
+        {
+            if (!snapshot.Index.TryGetBlockId(copyBlock, out var id)) continue;
+            var joinG = snapshot.Index.GraphBlock(id);
+            if (joinG.Predecessors.Any(p => snapshot.DominatorsG.Dominates(joinG.Index, p.Index))) continue;
+            if (joinG.Statements.Count > FactApplier.SplitMaxStatementsLimit) continue;
+            if (joinG.Predecessors.Count * joinG.Statements.Count > FactApplier.SplitMaxCopiedStatementsLimit) continue;
+            result.Add(id);
+        }
+        return result;
     }
 }
 

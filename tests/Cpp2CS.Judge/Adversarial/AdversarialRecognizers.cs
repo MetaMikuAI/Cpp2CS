@@ -24,6 +24,7 @@ internal static class AdversarialRecognizers
         new WrongExitValue(),
         new ConflictingFacts(),
         new SplitNonJoin(),
+        new SplitIncompleteGroups(),
         new WrongVirtualSlot(),
         new WrongExceptionCheck(),
         new ForgedExceptionExit(),
@@ -468,6 +469,24 @@ internal static class AdversarialRecognizers
             }
             foreach (var callId in vocabulary.Calls) TryEmit(vocabulary.Call(callId).Block);
             foreach (var accessId in vocabulary.Accesses) TryEmit(vocabulary.Access(accessId).Block);
+        }
+    }
+
+    /// <summary>在真实合流块上声明不完整/重复入边的 EdgeGroups 拆分，检验拆分事实的入边严格划分核对。</summary>
+    private sealed class SplitIncompleteGroups : IRecognizer
+    {
+        public string Id => "adv.split-incomplete-groups";
+        public string Family => "Adversarial";
+
+        public void Recognize(IVocabulary vocabulary, IFactSink sink)
+        {
+            foreach (var block in vocabulary.JoinBlocks)
+            {
+                var incoming = vocabulary.IncomingEdges(block);
+                if (incoming.Count < 2) continue;
+                var site = SiteRef.From(block);
+                sink.Emit(new SplitFact(block, [[incoming[0]], [incoming[0]]], null, Credential(Id, site)));
+            }
         }
     }
 

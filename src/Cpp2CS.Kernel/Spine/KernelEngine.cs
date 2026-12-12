@@ -59,7 +59,7 @@ public sealed class KernelEngine
         shapes = new CallShapes(facts, abi, calleeInputs.UnusedInput, m => (entries ??= new MethodEntries(facts, types)).Of(m));
 
         var directCallOracle = new DirectCallOracleSlot();
-        var allRecognizers = new List<IRecognizer>(BuiltinRecognizers.CreateDefault(directCallOracle.Resolve));
+        var allRecognizers = new List<IRecognizer>(BuiltinRecognizers.CreateDefault(directCallOracle.Resolve, directCallOracle.FindSplitCandidates));
         allRecognizers.AddRange(Cpp2CS.Catalog.TemplateCatalog.All());
         if (catalogRecognizers is not null) allRecognizers.AddRange(catalogRecognizers);
 
