@@ -71,6 +71,16 @@ internal interface INativePlatform : INativeMemory, IDisposable
     void ResetUnwind();
     void EnterHelperFrame();
     void ClearHelperFrame();
+    /// <summary>当前是否处于平台异常展开调用的处理体或清理动作代码范围内。</summary>
+    bool IsInActiveHandler(ulong address);
+    /// <summary>拦截处理体或清理动作返回哨兵，按平台展开状态机解析接续地址或继续展开。</summary>
+    bool TryHandleHandlerReturn(ulong address, NativeSide side, CodeFunction function);
+    /// <summary>拦截平台原生抛出/终止入口（如 C++ 运行库抛出函数），交由平台展开状态机处理。</summary>
+    bool TryHandleExceptionEntry(ulong address, NativeSide side, CodeFunction function);
+    /// <summary>当前被拦截调用点是否处于异常表保护范围内（供原生对原生核对枚举注入点）。</summary>
+    bool IsCurrentCallProtected(CodeFunction function);
+    /// <summary>单次执行内异常展开统计（展开次数、进入 catch 次数、执行清理动作次数）。</summary>
+    (int Unwinds, int Catches, int Cleanups) UnwindStats { get; }
     void RaiseObject(ulong value, NativeSide side, CodeFunction function);
     bool TryExceptionHelper(RuntimeHelper helper, NativeSide side, CodeFunction function, Action back);
 }

@@ -34,6 +34,9 @@ internal sealed class Arm64NativePlatform : INativePlatform
     private ulong wrapperType;
     private (ulong Site, ulong Sp, ulong[] Saved, ulong[] Floats)? helperFrame;
     private bool helperUnwind;
+    private int unwindCount;
+    private int catchCount;
+    private int cleanupCount;
 
     public Arm64NativePlatform(ProgramFacts facts)
     {
@@ -225,6 +228,26 @@ internal sealed class Arm64NativePlatform : INativePlatform
         Enumerable.Range(8, 8).Select(i => uc.Reg(Unicorn.D(i))).ToArray());
 
     public void ClearHelperFrame() => helperFrame = null;
+    public bool IsInActiveHandler(ulong address) => false;
+    public bool TryHandleHandlerReturn(ulong address, NativeSide side, CodeFunction function) => false;
+    public bool TryHandleExceptionEntry(ulong address, NativeSide side, CodeFunction function) => false;
+    public (int Unwinds, int Catches, int Cleanups) UnwindStats => (unwindCount, catchCount, cleanupCount);
+
+    public bool IsCurrentCallProtected(CodeFunction function)
+    {
+        if (unwindTables is null) return false;
+        var site = uc.Reg(Unicorn.X(30)) - 4;
+        if (helperFrame is { } frame && !function.Contains(site))
+        {
+            if (facts.Code.At(site) is { } body && unwindTables.GetValueOrDefault(body.Start) is { Lsda: not 0 } own
+                && own.Sites.Any(s => s.Start <= site && site < s.End && s.Landing != 0))
+                return true;
+            site = frame.Site;
+        }
+        if (!function.Contains(site)) return false;
+        return unwindTables.GetValueOrDefault(function.Start) is { Lsda: not 0 } table
+            && table.Sites.Any(s => s.Start <= site && site < s.End && s.Landing != 0);
+    }
 
     public void ResetUnwind()
     {
@@ -236,6 +259,9 @@ internal sealed class Arm64NativePlatform : INativePlatform
         exceptionObjects = new NativeExceptionObjects(WrapperBase, wrapperType);
         helperFrame = null;
         helperUnwind = false;
+        unwindCount = 0;
+        catchCount = 0;
+        cleanupCount = 0;
     }
 
     private UnwindTable TestedTable(CodeFunction function) =>
@@ -282,12 +308,14 @@ internal sealed class Arm64NativePlatform : INativePlatform
         var wrapper = exceptionObjects.Allocate(8);
         side.Synthesized(wrapper, StructAbi.Bytes(value, 8));
         exceptionObjects.StoreObject(wrapper, value);
+        unwindCount++;
         Transfer(unwinder.Throw(exceptionObjects.Throw(wrapper, wrapperType, 0), ExceptionFrames(function)), side);
     }
 
     private void Transfer(UnwindTransfer transfer, NativeSide side)
     {
         if (transfer.Escaped) { side.ThrowObject(transfer.Exception.Object); uc.Stop(); return; }
+        if (transfer.Selector == 0) cleanupCount++;
         if (helperUnwind && transfer.Frame > 0) { RestoreHelperCaller(); helperUnwind = false; }
         // Qn 的上半部同时置毒，Dn 的 callee-saved 下半部按 AAPCS64 保留。
         NativeUnwinder.Install(transfer, (i, v) => uc.SetReg(Unicorn.X(i), v),
@@ -310,10 +338,11 @@ internal sealed class Arm64NativePlatform : INativePlatform
                     case "__cxa_allocate_exception": uc.SetReg(Unicorn.X(0), exceptionObjects.Allocate(X(0))); back(); return true;
                     case "__cxa_throw":
                         exceptionObjects.StoreObject(X(0), side.Read64(X(0)));
+                        unwindCount++;
                         Transfer(unwinder.Throw(exceptionObjects.Throw(X(0), X(1), X(2)), ExceptionFrames(function)), side); return true;
-                    case "__cxa_begin_catch": uc.SetReg(Unicorn.X(0), unwinder.BeginCatch(X(0))); back(); return true;
+                    case "__cxa_begin_catch": catchCount++; uc.SetReg(Unicorn.X(0), unwinder.BeginCatch(X(0))); back(); return true;
                     case "__cxa_end_catch": unwinder.EndCatch(); back(); return true;
-                    case "__cxa_rethrow": Transfer(unwinder.Rethrow(ExceptionFrames(function)), side); return true;
+                    case "__cxa_rethrow": unwindCount++; Transfer(unwinder.Rethrow(ExceptionFrames(function)), side); return true;
                     case "_Unwind_Resume": Transfer(unwinder.Resume(X(0)), side); return true;
                 }
                 break;

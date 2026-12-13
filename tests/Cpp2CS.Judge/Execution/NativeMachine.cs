@@ -132,6 +132,9 @@ internal sealed partial class NativeMachine : IDisposable
 
     public int InferredIdentityChecks { get; private set; }
     public int GenericVirtualResolutions { get; private set; }
+    /// <summary>原生事件观察回调（仅用于只跑原生侧的核对入口，正常执行对照为 null）。</summary>
+    public Action<int, ulong, bool>? OnCallObserved { get; set; }
+    public (int Unwinds, int Catches, int Cleanups) UnwindStats => platform.UnwindStats;
 
     /// <summary>
     /// 执行 method（入口 entry）。arguments 为按 ABI 各部分排列的实参位型；calleesFromCil 为 CIL 侧依次调用的方法。
@@ -230,7 +233,7 @@ internal sealed partial class NativeMachine : IDisposable
             lastBlockEndedWithIndirectJump = false;
             // 递归调用自身入口也是调用（K7 第 7 处：上一条执行的指令为间接跳转时按尾调用自身记事件；首次进入与直接跳转回入口维持原样）
             var recursive = address == function.Start && (platform.ReturnAddress != World.Sentinel || fromIndirectJump);
-            if (!recursive && (function.Contains(address) || platform.IsErratumStub(address) || entered.Any(f => f.Contains(address))))
+            if (!recursive && (function.Contains(address) || platform.IsErratumStub(address) || platform.IsInActiveHandler(address) || entered.Any(f => f.Contains(address))))
             {
                 if (function.Contains(address)) platform.ClearHelperFrame();
                 // entered 缓存代码范围，不缓存调用帧；同一 helper 的后续调用也必须保存本次入口上下文。
@@ -241,12 +244,14 @@ internal sealed partial class NativeMachine : IDisposable
             }
             FlushWrites();
             if (address == World.Sentinel) { Finish(); return; }
+            if (platform.TryHandleHandlerReturn(address, side, function)) return;
             if (side.World.Index.IsMemoryBarrier(address))
             {
                 side.Event("barrier");
                 Back();
                 return;
             }
+            if (platform.TryHandleExceptionEntry(address, side, function)) return;
             if (platform.TryHandlePlatformUtility(address, side, Back)) return;
             // 只替代 GC 的页位图。包装中的实参搬运及引用写入由原始指令执行。
             if (platform.IsCardMark(address)) { Back(); return; }
@@ -390,6 +395,7 @@ internal sealed partial class NativeMachine : IDisposable
                 platform.Stop();
                 return;
             }
+            OnCallObserved?.Invoke(side.CallEvents, address, platform.IsCurrentCallProtected(function));
             side.CallEvent(address, world.Index.StructAbi.CallInputs(callee, arguments, argOffsets), instance);
         }
         world.Index.StructAbi.WriteBack(side, callee, ordinal, rawArguments);
