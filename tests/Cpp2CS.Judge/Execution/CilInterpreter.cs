@@ -639,10 +639,8 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                     MethodRef callee;
                     if (constrainedTo is { } thisType) callee = Constrained(side, thisType, target, values);
                     else callee = instruction.OpCode.Code == Code.Callvirt && target.Method.IsVirtual ? Dispatch(side, values[0].Bits, target) : target;
-                    // 按单处类初始化触发规则（ClassInitialization）判定是否触发静态构造；
-                    // 恢复侧为单条浮点/位重解释机器指令合成的 Math / BitConverter 内建调用不经过托管调用，也不触发类初始化。
                     var initTarget = constrainedTo is not null ? callee : target;
-                    if (ClassInitialization.TriggersOnCall(initTarget, tested) && !IsInlineInstructionIntrinsic(initTarget.Method))
+                    if (ClassInitialization.TriggersOnCall(initTarget, tested))
                         side.RunClassConstructor(initTarget.DeclaringType);
                     if (InvokeAt(side, instruction, callee, values) is { } result) stack.Push(result);
                     break;
@@ -872,16 +870,6 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         var result = CilIntegerDivision.Evaluate(left, right, unsigned, remainder);
         return result.Value ?? throw new CilThrow(Types.Corlib(result.Exception!));
     }
-
-    /// <summary>
-    /// 与 Invoke 内的内建拦截一致：恢复侧为单条浮点或位重解释机器指令合成的调用不经过托管调用，也不触发声明类型的类初始化。
-    /// </summary>
-    private static bool IsInlineInstructionIntrinsic(MethodDef method) => method is
-        { IsStatic: true, Owner.FullName: "System.BitConverter", Parameters.Count: 1,
-            Name: "SingleToInt32Bits" or "Int32BitsToSingle" or "DoubleToInt64Bits" or "Int64BitsToDouble" }
-        || method is { IsStatic: true, Owner.FullName: "System.Math", Parameters: [var param] }
-            && (ManagedTypes.PrimitiveName(param.Type) == "Single" && method.Name == "Abs"
-                || ManagedTypes.PrimitiveName(param.Type) == "Double" && method.Name is "Abs" or "Sqrt" or "Floor" or "Ceiling" or "Truncate" or "Round");
 
     private static StackValue? MathIntrinsic(string name, StackValue value, TypeRef parameter)
     {
