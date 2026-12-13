@@ -170,6 +170,11 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
     private const int StepLimit = (int)(NativeMachine.InstructionLimit * 64);
     private NoReturnOracle? noReturn;
     private ManagedTypes Types => index.Types;
+    public ulong TestedEntry { private get; set; }
+
+    // 根方法的身份在进入其他方法体时不变。同一原生入口上的折叠定义也不能按契约代算。
+    private bool IsTested(MethodRef target) => target.Method == model.Context?.Method
+        || TestedEntry != 0 && index.RegisteredAddress(target) == TestedEntry;
 
     /// <summary>K7 第 10 处：绑定与原生侧共用的不返回判定器。</summary>
     public void SetNoReturn(NoReturnOracle oracle) => noReturn = oracle;
@@ -631,7 +636,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                         values[0] = ReadValue(side, dereferenced, values[0].Bits);
                         NotNull(values[0]);
                     }
-                    if (side.RuntimeTypeReturn(target, values.Select(v => v.Bits).ToArray()) is { } reflected)
+                    if (!IsTested(target) && side.RuntimeTypeReturn(target, values.Select(v => v.Bits).ToArray()) is { } reflected)
                     {
                         stack.Push(Load(target.Method.ReturnType, reflected));
                         break;
@@ -965,6 +970,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
     /// </summary>
     private StackValue? Invoke(CilSide side, MethodRef callee, StackValue[] values)
     {
+        if (IsTested(callee)) return OrdinaryCall(side, callee, values);
         var world = side.World;
         if (callee.Method is { Name: "RunClassConstructor", Owner.FullName: "System.Runtime.CompilerServices.RuntimeHelpers" })
         {
@@ -1010,6 +1016,12 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         }
         // 已有的无参异常构造抽象不产生调用事件；被 catch 后继续执行时也不能消耗调用序号。
         if (callee.Method is { Name: ".ctor", Parameters.Count: 0 } && Side.InExceptionRegion(values[0].Bits)) return null;
+        return OrdinaryCall(side, callee, values);
+    }
+
+    private StackValue? OrdinaryCall(CilSide side, MethodRef callee, StackValue[] values)
+    {
+        var world = side.World;
         var ordinal = side.NextCall();
         side.Callees.Add(callee);
         index.StructAbi.Signature(callee);
@@ -1017,18 +1029,15 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         if (arguments.Length != values.Length) throw new Unsupported($"被调方法 {callee} 的实参个数");
         var rawArguments = arguments.Select((type, i) => ToBytes(type, values[i])).ToArray();
         var bits = index.StructAbi.ObservableArguments(side, callee, arguments, rawArguments, out var argOffsets);
-        if (!(callee.Method is { Name: ".ctor", Parameters.Count: 0 } && Side.InExceptionRegion(values[0].Bits)))
+        var targetAddress = index.CodeAddress(callee);
+        // K7 第 10 处：调用到不返回的原生入口时，记事件后本组输入到此结束（不触发 PlannedThrow、不走外围 try/catch）。
+        if (noReturn?.IsNoReturn(targetAddress) == true)
         {
-            var targetAddress = index.CodeAddress(callee);
-            // K7 第 10 处：调用到不返回的原生入口时，记事件后本组输入到此结束（不触发 PlannedThrow、不走外围 try/catch）。
-            if (noReturn?.IsNoReturn(targetAddress) == true)
-            {
-                side.Event($"call 0x{targetAddress:x}({string.Join(", ", index.StructAbi.CallInputs(callee, bits, argOffsets).Select(a => $"0x{a:x}"))}){(Side.IsGenericInstance(callee) ? $" <{callee}>" : "")}");
-                throw NoReturnExit.Instance;
-            }
-            try { side.CallEvent(targetAddress, index.StructAbi.CallInputs(callee, bits, argOffsets), Side.IsGenericInstance(callee) ? callee : null); }
-            catch (PlannedThrow e) { throw new CilThrow(side.TypeOf(e.Object), e.Object); }
+            side.Event($"call 0x{targetAddress:x}({string.Join(", ", index.StructAbi.CallInputs(callee, bits, argOffsets).Select(a => $"0x{a:x}"))}){(Side.IsGenericInstance(callee) ? $" <{callee}>" : "")}");
+            throw NoReturnExit.Instance;
         }
+        try { side.CallEvent(targetAddress, index.StructAbi.CallInputs(callee, bits, argOffsets), Side.IsGenericInstance(callee) ? callee : null); }
+        catch (PlannedThrow e) { throw new CilThrow(side.TypeOf(e.Object), e.Object); }
         index.StructAbi.WriteBack(side, callee, ordinal, rawArguments);
         var returnType = callee.Method.ReturnType.Substitute(callee.TypeArguments, callee.MethodArguments);
         return ManagedTypes.IsVoid(returnType) ? null : FromBytes(returnType, side.EnumArrayReturn(callee, bits) ?? world.ReturnBytes(ordinal, returnType));

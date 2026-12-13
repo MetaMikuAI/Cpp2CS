@@ -58,14 +58,21 @@ internal sealed class WorldIndex
     public StructAbi StructAbi { get; }
     public IReadOnlySet<TypeDef> EagerTypes { get; }
 
+    // 只查注册的实际入口。身份核对不能为没有代码的方法分配伪入口。
+    public ulong RegisteredAddress(MethodRef method)
+    {
+        if (addresses.TryGetValue(method, out var address)) return address;
+        return Shared(method) is { } shared ? addresses.GetValueOrDefault(shared) : 0;
+    }
+
     /// <summary>
     /// 方法的代码地址。泛型实例先找自身，再找共享实现（引用类型的实参换成 System.Object，IL2CPP 的共享规则）；
     /// 都没有（抽象、未生成的实例）时分配伪入口。
     /// </summary>
     public ulong CodeAddress(MethodRef method)
     {
-        if (addresses.TryGetValue(method, out var address)) return address;
-        if (Shared(method) is { } shared && addresses.TryGetValue(shared, out address)) return address;
+        var address = RegisteredAddress(method);
+        if (address != 0) return address;
         if (fake.TryGetValue(method, out address)) return address;
         address = World.CodeBase + 0x100 + (ulong)fake.Count * 4;
         fake.Add(method, address);

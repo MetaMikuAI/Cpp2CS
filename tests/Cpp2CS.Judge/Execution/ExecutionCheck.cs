@@ -159,6 +159,7 @@ internal static partial class ExecutionCheck
         cecil.Context = tested;
         var definition = skeleton.Method(tested.Method);
         var entry = nativeEntry ?? tested.Method.Address;
+        interpreter.TestedEntry = entry;
         if (index.Facts.Code.At(entry) is not { } function)
             return new Outcome(ExecutionVerdict.NotCheckable, 0, 0, $"；入口 0x{entry:x} 缺少函数区间", "入口缺少函数区间");
         // 原生侧只拦截调用，块内的栅栏指令无法逐条记录。
