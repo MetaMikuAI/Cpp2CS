@@ -170,11 +170,9 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
     private const int StepLimit = (int)(NativeMachine.InstructionLimit * 64);
     private NoReturnOracle? noReturn;
     private ManagedTypes Types => index.Types;
-    public ulong TestedEntry { private get; set; }
 
-    // 根方法的身份在进入其他方法体时不变。同一原生入口上的折叠定义也不能按契约代算。
-    private bool IsTested(MethodRef target) => target.Method == model.Context?.Method
-        || TestedEntry != 0 && index.RegisteredAddress(target) == TestedEntry;
+    // 根方法的身份在进入其他方法体时不变。共用机器码的不同定义仍各自遵循调用契约。
+    private bool IsTested(MethodRef target) => target.Method == model.Context?.Method;
 
     /// <summary>K7 第 10 处：绑定与原生侧共用的不返回判定器。</summary>
     public void SetNoReturn(NoReturnOracle oracle) => noReturn = oracle;
