@@ -225,6 +225,9 @@ internal sealed class Arm64NativePlatform : INativePlatform
         Enumerable.Range(8, 8).Select(i => uc.Reg(Unicorn.D(i))).ToArray());
 
     public void ClearHelperFrame() => helperFrame = null;
+    public bool IsInActiveHandler(ulong address) => false;
+    public bool TryHandleHandlerReturn(ulong address, NativeSide side, CodeFunction function) => false;
+    public bool TryHandleExceptionEntry(ulong address, NativeSide side, CodeFunction function) => false;
 
     public void ResetUnwind()
     {
