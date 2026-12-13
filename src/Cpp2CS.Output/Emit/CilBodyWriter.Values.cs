@@ -90,9 +90,7 @@ internal sealed partial class CilBodyWriter
             case SizeOfValue size: il.Emit(OpCodes.Sizeof, TypeReference(size.Target)); break;
             case FieldHandleValue handle: il.Emit(OpCodes.Ldtoken, FieldReference(handle.Field)); break;
             case StaticCallValue call:
-                var factory = Instruction.Create(OpCodes.Call, MethodReference(call.Method));
-                il.Append(factory);
-                if (call.Inlined) InlineCalls.Add(factory, call.Method);
+                il.Emit(OpCodes.Call, MethodReference(call.Method));
                 break;
             case MethodHandleValue handle: il.Emit(OpCodes.Ldtoken, MethodReference(handle.Method)); break;
             case BoxValue box: Value(box.Operand); il.Emit(OpCodes.Box, TypeReference(box.Boxed)); break;
@@ -110,9 +108,7 @@ internal sealed partial class CilBodyWriter
             case NewObjectValue created:
                 {
                     foreach (var argument in created.Arguments) Value(argument);
-                    var newobj = Instruction.Create(OpCodes.Newobj, MethodReference(created.Constructor));
-                    il.Append(newobj);
-                    if (created.Transparent) InlineCalls.Add(newobj, created.Constructor);
+                    il.Emit(OpCodes.Newobj, MethodReference(created.Constructor));
                     break;
                 }
             case DelegateValue delegated:

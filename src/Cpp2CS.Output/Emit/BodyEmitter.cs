@@ -12,8 +12,6 @@ public class BodyEmitter(Skeleton skeleton, ManagedTypes types, IEmissionTransfo
     private readonly Dictionary<(ManagedBody, EmissionPolicy), MethodBody> built = new(new BuiltKey());
     private readonly HashSet<(ManagedBody, EmissionPolicy)> passed = new(new BuiltKey());
     public HashSet<Instruction> ExplicitInitializations => symbols.ExplicitInitializations;
-    public Dictionary<Instruction, FieldAccessor> AccessorCalls => symbols.AccessorCalls;
-    public Dictionary<Instruction, MethodRef> InlineCalls => symbols.InlineCalls;
 
     public byte[] Fingerprint(ManagedBody recovered, EmissionPolicy policy = EmissionPolicy.Checked)
     {
@@ -176,10 +174,6 @@ public class BodyEmitter(Skeleton skeleton, ManagedTypes types, IEmissionTransfo
             throw new InvalidOperationException($"待标记的方法没有占位体：{method}");
         instructions[^3].Operand = unchecked((long)address);
     }
-
-    /// <summary>写成 CIL 但不放到骨架上：同一泛型定义的其他实例有自己的原生代码时，供执行对照使用。</summary>
-    public MethodBody BuildInstance(ManagedBody recovered) =>
-        new CilBodyWriter(skeleton, types, EmissionPolicy.Recovered, symbols, transforms).Build(recovered, skeleton.Method(recovered.Method.Method));
 
     private MethodBody Build(ManagedBody recovered, EmissionPolicy policy, Mono.Cecil.MethodDefinition method)
     {

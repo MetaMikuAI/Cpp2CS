@@ -77,8 +77,7 @@ internal sealed partial class CilBodyWriter
                 Value(element.Array); foreach (var index in element.Indices) Value(index); Value(s.Value);
                 il.Emit(OpCodes.Call, ArrayMethod((ArrayRef)element.Array.Type, "Set")); break;
             case ManagedCall c:
-                var call = Invocation(c.Invocation);
-                if (c.Inlined) InlineCalls.Add(call, c.Invocation.Method);
+                Invocation(c.Invocation);
                 if (c.Result is { } result) il.Emit(OpCodes.Stloc, Local(result));
                 else if (!ManagedTypes.IsVoid(c.Invocation.Method.Method.ReturnType)) il.Emit(OpCodes.Pop);
                 break;
