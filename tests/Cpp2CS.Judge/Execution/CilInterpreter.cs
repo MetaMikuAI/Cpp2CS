@@ -1007,8 +1007,11 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         // System.Math 的绝对值、平方根与取整：按 IEEE 754 计算（与 ARM64 的 FABS 清符号位、FSQRT/FRINT* 相同），不是调用事件。
         if (callee.Method is { IsStatic: true, Owner.FullName: "System.Math", Parameters.Count: 1 } math && MathIntrinsic(math.Name, values[0], math.Parameters[0].Type) is { } computed)
             return computed;
-        // 完全栅栏：对照在单线程中执行，栅栏不改变顺序语义（ECMA-335 I.12.6.5），原生侧的 dmb 也不产生事件。
-        if (callee.Method is { Name: "MemoryBarrier", IsStatic: true, Owner.FullName: "System.Threading.Thread" }) return null;
+        if (index.IsMemoryBarrier(callee))
+        {
+            side.Event("barrier");
+            return null;
+        }
         // 单线程对照按 BCL 的引用比较交换契约执行；原生侧仍执行独占读写指令。
         if (callee.Method is { Name: "CompareExchange", IsStatic: true, Owner.FullName: "System.Threading.Interlocked", GenericParameters.Count: 1 }
             && values.Length == 3 && callee.MethodArguments is [var exchangedType] && Types.Kind(exchangedType) == TypeKind.Reference)

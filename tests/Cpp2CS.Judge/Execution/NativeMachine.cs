@@ -29,6 +29,10 @@ internal sealed partial class NativeMachine : IDisposable
     private readonly INativePlatform platform;
     private readonly ProgramFacts facts;
     private readonly NoReturnOracle noReturn;
+    private readonly Cpp2CS.Machine.Lifting.FunctionLifter fenceLifter;
+
+    public bool HasInlineFence(ulong entry) => fenceLifter.Lift(entry, simplify: false).Function.Blocks
+        .Any(block => block.Statements.Any(stmt => stmt is Ir.Fence));
     private readonly Dictionary<ulong, byte> saved = new();
     private readonly List<CodeFunction> entered = new();
 
@@ -44,7 +48,9 @@ internal sealed partial class NativeMachine : IDisposable
     {
         this.facts = facts;
         platform = NativePlatformFactory.CreatePlatform(facts);
-        noReturn = new(NativePlatformFactory.CreateLifter(facts), facts.Code);
+        var lifter = NativePlatformFactory.CreateLifter(facts);
+        noReturn = new(lifter, facts.Code);
+        fenceLifter = new(lifter, facts);
         platform.Initialize(
             OnBlock,
             OnWrite,
@@ -235,6 +241,12 @@ internal sealed partial class NativeMachine : IDisposable
             }
             FlushWrites();
             if (address == World.Sentinel) { Finish(); return; }
+            if (side.World.Index.IsMemoryBarrier(address))
+            {
+                side.Event("barrier");
+                Back();
+                return;
+            }
             if (platform.TryHandlePlatformUtility(address, side, Back)) return;
             // 只替代 GC 的页位图。包装中的实参搬运及引用写入由原始指令执行。
             if (platform.IsCardMark(address)) { Back(); return; }
@@ -429,7 +441,10 @@ internal sealed partial class NativeMachine : IDisposable
             case HelperKind.ClassInit:
                 side.RunClassConstructor(TypeOfKlass(Arg(0)));
                 break;
-            case HelperKind.InitializedTypeInfo or HelperKind.MemoryBarrier:
+            case HelperKind.MemoryBarrier:
+                side.Event("barrier");
+                break;
+            case HelperKind.InitializedTypeInfo:
                 break;
             case HelperKind.WriteBarrier when helper.Barrier is { } barrier:
             {

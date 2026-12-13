@@ -161,6 +161,9 @@ internal static partial class ExecutionCheck
         var entry = nativeEntry ?? tested.Method.Address;
         if (index.Facts.Code.At(entry) is not { } function)
             return new Outcome(ExecutionVerdict.NotCheckable, 0, 0, $"；入口 0x{entry:x} 缺少函数区间", "入口缺少函数区间");
+        // 原生侧只拦截调用，块内的栅栏指令无法逐条记录。
+        if (machine.HasInlineFence(entry))
+            return new Outcome(ExecutionVerdict.NotCheckable, 0, 0, "；原生函数体含内联栅栏指令，无法记录栅栏事件", "原生函数体含内联栅栏指令");
         NativeAbiSignature signature;
         try { signature = index.StructAbi.Signature(tested); }
         catch (Unsupported e) { return new Outcome(ExecutionVerdict.NotCheckable, 0, 0, $"；{e.Message}", e.Message); }

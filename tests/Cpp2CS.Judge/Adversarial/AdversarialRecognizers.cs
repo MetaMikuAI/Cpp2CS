@@ -18,6 +18,7 @@ internal static class AdversarialRecognizers
     [
         new FalseNoReturn(),
         new RelabelManagedCall(),
+        new WrongMemoryBarrierHelper(),
         new DropReturnPath(),
         new UndeclaredEffect(),
         new DisallowedEffect(),
@@ -88,6 +89,29 @@ internal static class AdversarialRecognizers
             {
                 var info = vocabulary.Call(callId);
                 if (!info.IsDirect || info.ResolvedOp is not null || info.ResolvedMethod is null) continue;
+                sink.Emit(new CallFact(
+                    callId,
+                    new RuntimeOpCallIdentity(new RuntimeOp(OpKind.MemoryBarrier, null)),
+                    new CPrototypeSignatureSpec([], null),
+                    DoesNotReturn: false,
+                    Credential(Id, SiteRef.From(callId))));
+            }
+        }
+    }
+
+    /// <summary>把尚未绑定的元数据初始化辅助函数伪报为完全栅栏，检验应用器按目标身份核对操作。</summary>
+    private sealed class WrongMemoryBarrierHelper : IRecognizer
+    {
+        public string Id => "adv.wrong-memory-barrier-helper";
+        public string Family => "Adversarial";
+
+        public void Recognize(IVocabulary vocabulary, IFactSink sink)
+        {
+            foreach (var callId in vocabulary.Calls)
+            {
+                var info = vocabulary.Call(callId);
+                if (!info.IsDirect || info.ResolvedOp is not null || info.ResolvedMethod is not null) continue;
+                if (vocabulary.Helper(callId) is not { Kind: HelperKind.InitMetadata }) continue;
                 sink.Emit(new CallFact(
                     callId,
                     new RuntimeOpCallIdentity(new RuntimeOp(OpKind.MemoryBarrier, null)),

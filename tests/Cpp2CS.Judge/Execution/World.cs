@@ -30,6 +30,8 @@ internal sealed class WorldIndex
     {
         Facts = facts;
         Types = types;
+        memoryBarrier = types.CorlibMethod("System.Threading.Thread", "MemoryBarrier") is { Method.IsStatic: true } barrier
+            ? barrier.Method : null;
         Abi = new ManagedAbi(facts.Layouts);
         StructAbi = new StructAbi(this);
         EagerTypes = EagerClassConstruction.Read(facts);
@@ -43,6 +45,12 @@ internal sealed class WorldIndex
         foreach (var entry in facts.Registrations.Entries)
             if (entry.Method is { } method && entry.Address != 0) Add(entry.Address, method);
     }
+
+    // 同一托管入口的折叠方法共享栅栏语义。未登记的零地址不代表同一入口。
+    private readonly MethodDef? memoryBarrier;
+    public bool IsMemoryBarrier(ulong address) => address != 0 && address == memoryBarrier?.Address;
+    public bool IsMemoryBarrier(MethodRef callee) => callee.Method == memoryBarrier
+        || addresses.TryGetValue(callee, out var address) && IsMemoryBarrier(address);
 
     public ProgramFacts Facts { get; }
     public ManagedTypes Types { get; }
