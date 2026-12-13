@@ -189,10 +189,10 @@ def main() -> int:
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with args.output.open("w", encoding="utf-8") as f:
-            f.write("address\tinstance\tassembly\tdefinitionToken\tbatch\tverdict\tpassed\tcoverage\tdetail\n")
+            f.write("address\tinstance\tassembly\tdefinitionToken\tbatch\tverdict\tpassed\tcoverage\tdetail\tentered\n")
             for r, bi, line in sorted(results, key=lambda x: (x[0][2], x[0][3], int(x[0][0], 16), x[0][1])):
                 detail = line[5] if len(line) > 5 else ""
-                f.write(f"{r[0]}\t{r[1]}\t{r[2]}\t{r[3]}\t{bi}\t{line[2]}\t{line[3]}\t{line[4]}\t{detail}\n")
+                f.write(f"{r[0]}\t{r[1]}\t{r[2]}\t{r[3]}\t{bi}\t{line[2]}\t{line[3]}\t{line[4]}\t{detail}\t{line[6] if len(line) > 6 else '0'}\n")
 
     return 1 if mismatches else 0
 

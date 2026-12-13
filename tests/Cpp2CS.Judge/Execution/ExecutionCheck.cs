@@ -64,7 +64,7 @@ internal static partial class ExecutionCheck
         }
         var recovery = createRecovery?.Invoke(bundle, types) ?? new KernelRecoveryAdapter(bundle, types);
         var results = targets.Select(t => t.Recover(recovery)).ToArray();
-        // 依赖闭包与 recover 相同：透明构造（内联证明）的被调构造函数一并写出，对照时透明执行。
+        // 与恢复流水线一样发布被测方法和依赖的闭包。
         var dependencies = new List<MethodRecoveryResult>();
         DependencyClosure.Complete(results, dependencies, results.GroupBy(r => r.Method.Method).ToDictionary(g => g.Key, g => g.First()), recovery);
         var all = results.Concat(dependencies).ToArray();
@@ -83,14 +83,7 @@ internal static partial class ExecutionCheck
         var interpreter = new CilInterpreter(cecil, index);
         // 解释导出工程编译出的 C#，而不是恢复的 CIL；比较模型不变。
         if (options.SkipWhile(o => o != "--csharp").Skip(1).FirstOrDefault() is { } compiled)
-        {
             cecil.UseCompiled(compiled, Option(options, "--csharp-assembly"), Option(options, "--csharp-references"));
-            interpreter.SetAccessors(method => cecil.Compiled!.AutoAccessor(skeleton.Method(method)));
-        }
-        var written = all.GroupBy(r => r.Method.Method).ToDictionary(g => g.Key, g => g.First());
-        // 内联目标的实参可能提到调用方的类型参数，而 CIL 的 VAR/MVAR 只引用所在类型和方法自己的参数（ECMA-335 II.7.1）：按原生见证闭合后才能写成实例体。
-        interpreter.SetInline(emitter, skeleton, method => recovery.Summary(WithWitnesses(method)) is { Body: { } own, Entry: var entry }
-            && written.GetValueOrDefault(method.Method)?.Entry != entry ? emitter.BuildInstance(own) : null, WithWitnesses);
         using var machine = new NativeMachine(facts);
         interpreter.SetNoReturn(machine.NoReturn);
         var verdicts = new Dictionary<ExecutionVerdict, int>();
@@ -99,6 +92,7 @@ internal static partial class ExecutionCheck
         string? firstFailure = null;
         for (var i = 0; i < results.Length; i++)
         {
+            interpreter.ResetCalls();
             var result = results[i];
             var name = $"0x{result.Entry:x} {result.Method}";
             // K7 第 11 处：--csharp 模式下被执行的方法体取自已发布程序集，不再要求清单里的实例自身先恢复出来。
@@ -110,7 +104,7 @@ internal static partial class ExecutionCheck
                         ? new Outcome(ExecutionVerdict.NotWritten, 0, 0, $"；{problem}")
                         : Guarded(targets[i].Instance, skeleton, cecil, interpreter, machine, index, verbose, caseCount, result.Entry, timeLimit);
             verdicts[outcome.Verdict] = verdicts.GetValueOrDefault(outcome.Verdict) + 1;
-            table?.WriteLine($"0x{result.Entry:x}\t{result.Method}\t{outcome.Verdict.Label()}\t{outcome.Matches}/{caseCount}\t{outcome.Coverage:F2}\t{outcome.Detail.TrimStart('；')}");
+            table?.WriteLine($"0x{result.Entry:x}\t{result.Method}\t{outcome.Verdict.Label()}\t{outcome.Matches}/{caseCount}\t{outcome.Coverage:F2}\t{outcome.Detail.TrimStart('；')}\t{interpreter.EnteredCount}");
             if (outcome.Verdict != ExecutionVerdict.Verified)
             {
                 firstFailure ??= $"{outcome.Verdict.Label()} {name}{outcome.Detail}";
@@ -172,79 +166,91 @@ internal static partial class ExecutionCheck
         {
             if (compiled.Body(definition) is not { } body) return new Outcome(ExecutionVerdict.NotCheckable, 0, 0, "；C# 编译结果里没有对应方法", "C# 编译结果里没有对应方法");
             executed = body;
-            interpreter.UseCompiled(body, definition, tested);
         }
         // 世界按恢复体的提示生成（--csharp 模式下当前实例自身未恢复时退用已编译方法体），和 CIL 的对照用同一批输入。
         var hints = HintsOf(definition.HasBody ? definition : executed, cecil);
-        FieldRef[] statics;
-        ThrowPlan?[] throwPlans;
-        machine.Covered.Clear();
-        try
+        Outcome? outcome;
+        do { outcome = Pass(); } while (outcome is null);
+        return outcome;
+
+        // 一次重跑重建所有用例和覆盖统计，方法的总时限不重置。
+        Outcome? Pass()
         {
-            statics = interpreter.StaticFields(executed, tested).Distinct().ToArray();
-            throwPlans = ThrowPlans(tested, executed, cecil, interpreter, index, caseCount: caseCount);
-        }
-        catch (Unsupported e) when (cecil.Compiled is not null)
-        {
-            return new Outcome(ExecutionVerdict.NotCheckable, 0, 0, $"；{e.Message}", e.Message);
-        }
-        var throwCases = 0;
-        var matches = 0;
-        var mismatches = new List<string>();
-        var unsupported = new Dictionary<string, int>();
-        HashSet<Instruction>? arrayAccesses = Environment.GetEnvironmentVariable("EXECUTION_ARRAY_COVERAGE") == "1" ? [] : null;
-        static bool ArrayLoad(Instruction i) => i.OpCode.Code is Code.Ldelem_Any or Code.Ldelem_I1 or Code.Ldelem_U1 or Code.Ldelem_I2 or Code.Ldelem_U2;
-        static bool ArrayStore(Instruction i) => i.OpCode.Code is Code.Stelem_Any or Code.Stelem_I1 or Code.Stelem_I2;
-        HashSet<Instruction> arrayInstructions = arrayAccesses is null ? [] : definition.Body.Instructions.Where(i => ArrayLoad(i) || ArrayStore(i)).ToHashSet();
-        var arrayCases = 0;
-        var returns = 0;
-        for (var seed = 0; seed < caseCount; seed++)
-        {
-            if (deadline is { } end && DateTime.UtcNow > end)
-            {
-                unsupported[World.TimeLimitReason] = unsupported.GetValueOrDefault(World.TimeLimitReason) + caseCount - seed;
-                break;
-            }
-            var world = new World(index, seed, hints, InitializedOwner(tested)) { ThrowPlan = throwPlans[seed], Deadline = deadline };
+            FieldRef[] statics;
+            ThrowPlan?[] throwPlans;
+            machine.Covered.Clear();
             try
             {
-                foreach (var field in statics) world.PrepareStatic(field);
-                var (bits, values) = Arguments(world, interpreter, tested, signature);
-                var cil = interpreter.Run(world, executed, tested, values);
-                var native = machine.Run(world, tested, signature, bits, cil.Callees, entry);
-                if (arrayAccesses is not null)
-                {
-                    var completed = cil.ArrayAccesses!.Where(arrayInstructions.Contains).ToArray();
-                    arrayAccesses.UnionWith(completed);
-                    if (completed.Length > 0) arrayCases++;
-                    if (cil.Result?.StartsWith("return ", StringComparison.Ordinal) == true) returns++;
-                }
-                if (native.PlannedThrowReached && cil.PlannedThrowReached) throwCases++;
-                if (Environment.GetEnvironmentVariable("EXECUTION_TRACE") == $"0x{tested.Method.Address:x}")
-                    Console.WriteLine($"    种子 {seed}：{string.Join(" | ", cil.Events.Select(e => e.Text))}");
-                var difference = Trace.Compare(world, native, cil);
-                if (difference is not null)
-                    mismatches.Add($"种子 {seed}：{difference}");
-                else matches++;
-                if (verbose && difference is not null)
-                {
-                    Console.WriteLine($"    种子 {seed} 原生：{string.Join(" | ", native.Events.Select(e => e.Text))}");
-                    Console.WriteLine($"    种子 {seed} CIL ：{string.Join(" | ", cil.Events.Select(e => e.Text))}");
-                }
+                statics = interpreter.StaticFields(executed, tested).Distinct().ToArray();
+                throwPlans = ThrowPlans(tested, executed, cecil, interpreter, index, caseCount: caseCount);
             }
-            catch (Unsupported e)
+            catch (Unsupported e) when (cecil.Compiled is not null)
             {
-                unsupported[e.Message] = unsupported.GetValueOrDefault(e.Message) + 1;
+                return new Outcome(ExecutionVerdict.NotCheckable, 0, 0, $"；{e.Message}", e.Message);
             }
+            var throwCases = 0;
+            var matches = 0;
+            var mismatches = new List<string>();
+            var unsupported = new Dictionary<string, int>();
+            HashSet<Instruction>? arrayAccesses = Environment.GetEnvironmentVariable("EXECUTION_ARRAY_COVERAGE") == "1" ? [] : null;
+            static bool ArrayLoad(Instruction i) => i.OpCode.Code is Code.Ldelem_Any or Code.Ldelem_I1 or Code.Ldelem_U1 or Code.Ldelem_I2 or Code.Ldelem_U2;
+            static bool ArrayStore(Instruction i) => i.OpCode.Code is Code.Stelem_Any or Code.Stelem_I1 or Code.Stelem_I2;
+            HashSet<Instruction> arrayInstructions = arrayAccesses is null ? [] : definition.Body.Instructions.Where(i => ArrayLoad(i) || ArrayStore(i)).ToHashSet();
+            var arrayCases = 0;
+            var returns = 0;
+            for (var seed = 0; seed < caseCount; seed++)
+            {
+                if (deadline is { } end && DateTime.UtcNow > end)
+                {
+                    unsupported[World.TimeLimitReason] = unsupported.GetValueOrDefault(World.TimeLimitReason) + caseCount - seed;
+                    break;
+                }
+                var world = new World(index, seed, hints, InitializedOwner(tested)) { ThrowPlan = throwPlans[seed], Deadline = deadline };
+                try
+                {
+                    foreach (var field in statics) world.PrepareStatic(field);
+                    var (bits, values) = Arguments(world, interpreter, tested, signature);
+                    var cil = interpreter.Run(world, executed, tested, values);
+                    var native = machine.Run(world, tested, signature, bits, cil.Callees, entry);
+                    if (arrayAccesses is not null)
+                    {
+                        var completed = cil.ArrayAccesses!.Where(arrayInstructions.Contains).ToArray();
+                        arrayAccesses.UnionWith(completed);
+                        if (completed.Length > 0) arrayCases++;
+                        if (cil.Result?.StartsWith("return ", StringComparison.Ordinal) == true) returns++;
+                    }
+                    if (native.PlannedThrowReached && cil.PlannedThrowReached) throwCases++;
+                    if (Environment.GetEnvironmentVariable("EXECUTION_TRACE") == $"0x{tested.Method.Address:x}")
+                        Console.WriteLine($"    种子 {seed}：{string.Join(" | ", cil.Events.Select(e => e.Text))}");
+                    var difference = Trace.Compare(world, native, cil, out var eventIndex);
+                    if (difference is not null)
+                    {
+                        if (interpreter.Retry(cil, eventIndex, out var exhausted)) return null;
+                        if (exhausted) return new Outcome(ExecutionVerdict.NotCheckable, 0, 0, "；进入调用点重跑次数超过上限", "进入调用点重跑次数超过上限");
+                    }
+                    if (difference is not null)
+                        mismatches.Add($"种子 {seed}：{difference}");
+                    else matches++;
+                    if (verbose && difference is not null)
+                    {
+                        Console.WriteLine($"    种子 {seed} 原生：{string.Join(" | ", native.Events.Select(e => e.Text))}");
+                        Console.WriteLine($"    种子 {seed} CIL ：{string.Join(" | ", cil.Events.Select(e => e.Text))}");
+                    }
+                }
+                catch (Unsupported e)
+                {
+                    unsupported[e.Message] = unsupported.GetValueOrDefault(e.Message) + 1;
+                }
+            }
+            if (arrayAccesses is not null)
+                Console.WriteLine($"ARRAY_COVERAGE\t0x{tested.Method.Address:x}\t{tested}\t{arrayAccesses.Count(ArrayLoad)}\t{arrayInstructions.Count(ArrayLoad)}\t{arrayAccesses.Count(ArrayStore)}\t{arrayInstructions.Count(ArrayStore)}\t{arrayCases}\t{returns}\t{caseCount}");
+            var coverage = machine.ComputeCoverage(function);
+            var detail = (mismatches.Count > 0 ? $"；不一致 {mismatches.Count}，首例 {mismatches[0]}" : "")
+                + (unsupported.Count > 0 ? $"；不可检查 {unsupported.Values.Sum()}（{string.Join("；", unsupported.OrderByDescending(u => u.Value).Take(3).Select(u => $"{u.Value}× {u.Key}"))}）" : "");
+            var verdict = ExecutionVerdicts.Classify(caseCount, matches, mismatches.Count);
+            var reason = unsupported.Count > 0 ? Category(unsupported.MaxBy(u => u.Value).Key) : "";
+            return new Outcome(verdict, matches, coverage, detail, reason, throwCases);
         }
-        if (arrayAccesses is not null)
-            Console.WriteLine($"ARRAY_COVERAGE\t0x{tested.Method.Address:x}\t{tested}\t{arrayAccesses.Count(ArrayLoad)}\t{arrayInstructions.Count(ArrayLoad)}\t{arrayAccesses.Count(ArrayStore)}\t{arrayInstructions.Count(ArrayStore)}\t{arrayCases}\t{returns}\t{caseCount}");
-        var coverage = machine.ComputeCoverage(function);
-        var detail = (mismatches.Count > 0 ? $"；不一致 {mismatches.Count}，首例 {mismatches[0]}" : "")
-            + (unsupported.Count > 0 ? $"；不可检查 {unsupported.Values.Sum()}（{string.Join("；", unsupported.OrderByDescending(u => u.Value).Take(3).Select(u => $"{u.Value}× {u.Key}"))}）" : "");
-        var verdict = ExecutionVerdicts.Classify(caseCount, matches, mismatches.Count);
-        var reason = unsupported.Count > 0 ? Category(unsupported.MaxBy(u => u.Value).Key) : "";
-        return new Outcome(verdict, matches, coverage, detail, reason, throwCases);
     }
 
     /// <summary>不可检查原因的类别：去掉其中的类型、方法、地址等具体部分。</summary>
@@ -317,20 +323,5 @@ internal static partial class ExecutionCheck
             values.Add(interpreter.FromBytes(type, bytes));
         }
         return (bits, values);
-    }
-
-    /// <summary>类型参数代入入口的原生见证；没有见证的参数保持原样。</summary>
-    private static MethodRef WithWitnesses(MethodRef method)
-    {
-        TypeRef Close(TypeRef type) => type switch
-        {
-            GenericParameterRef { Binding.Layout: { } layout } => layout,
-            DefinitionRef { Arguments.Count: > 0 } d => d with { Arguments = d.Arguments.Select(Close).ToArray() },
-            ArrayRef a => a with { Element = Close(a.Element) },
-            PointerRef p => p with { Element = Close(p.Element) },
-            ByRefRef r => r with { Element = Close(r.Element) },
-            _ => type,
-        };
-        return method with { TypeArguments = method.TypeArguments.Select(Close).ToArray(), MethodArguments = method.MethodArguments.Select(Close).ToArray() };
     }
 }

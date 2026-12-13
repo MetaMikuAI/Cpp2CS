@@ -198,7 +198,7 @@ internal static class Trace
     /// 逐事件比较事件文本与截至该时刻的全部可观察内存写入。
     /// 元数据槽的读取、解析与发布按 K3 不产生事件（模板目录 §1.5；il2cpp-codegen-il2cpp.cpp:101-115）。
     /// </summary>
-    public static string? Compare(World world, Side native, Side cil)
+    public static string? Compare(World world, Side native, Side cil, out int cIndex)
     {
         var (nState, cState) = (new Dictionary<ulong, byte>(), new Dictionary<ulong, byte>());
         var differs = new SortedSet<ulong>();
@@ -213,7 +213,7 @@ internal static class Trace
                 if (Value(nState, address) != Value(cState, address)) differs.Add(address); else differs.Remove(address);
             }
         }
-        var cIndex = 0;
+        cIndex = 0;
         for (var nIndex = 0; nIndex < native.Events.Count; nIndex++)
         {
             var n = native.Events[nIndex];
@@ -225,7 +225,9 @@ internal static class Trace
             if (differs.Count > 0)
             {
                 var address = differs.Min;
-                return $"原生事件 {nIndex}、CIL 事件 {cIndex}（{n.Text}）时内存 0x{address:x}：原生 {Value(nState, address):x2}，CIL {Value(cState, address):x2}";
+                var at = cIndex;
+                cIndex = -1;
+                return $"原生事件 {nIndex}、CIL 事件 {at}（{n.Text}）时内存 0x{address:x}：原生 {Value(nState, address):x2}，CIL {Value(cState, address):x2}";
             }
             cIndex++;
         }

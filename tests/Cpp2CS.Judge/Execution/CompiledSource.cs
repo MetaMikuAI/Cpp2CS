@@ -19,6 +19,9 @@ internal sealed class CompiledSource
     private static readonly Regex Closure = new(@"^<>c__DisplayClass(?<ordinal>\d+)_\d+", RegexOptions.Compiled);
     private static readonly Regex LambdaOwner = new(@"^<(?<method>[^>]+)>(b__|g__)", RegexOptions.Compiled);
     private readonly string assembly;
+    private readonly string referencesDirectory;
+    private readonly HashSet<ModuleDefinition> outputs = [];
+    public bool IsOutput(ModuleDefinition module) => outputs.Contains(module);
     private readonly Dictionary<string, TypeDef> types = [];
     private readonly Dictionary<string, MethodDef> methods = [];
     private readonly Dictionary<string, FieldDef> fields = [];
@@ -36,9 +39,11 @@ internal sealed class CompiledSource
         IReadOnlyDictionary<FieldDefinition, FieldDef> skeletonFields)
     {
         this.assembly = assembly;
+        referencesDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(references));
         var resolver = new DefaultAssemblyResolver();
         resolver.AddSearchDirectory(references);
         Module = ModuleDefinition.ReadModule(path, new ReaderParameters { InMemory = true, AssemblyResolver = resolver });
+        outputs.Add(Module);
         PairOrdinals(skeletonTypes.Keys);
         foreach (var (type, definition) in skeletonTypes) types.TryAdd(TypeKey(type)!, definition);
         foreach (var (method, definition) in skeletonMethods) methods.TryAdd(MethodKey(method)!, definition);
@@ -174,10 +179,24 @@ internal sealed class CompiledSource
             : field.Name.StartsWith('_') && FieldKey(field, $"<{field.Name[1..]}>{BackingField}") is { } backing ? fields.GetValueOrDefault(backing)
             : null;
 
-    /// <summary>Roslyn 为自动属性生成的访问器：方法体只读写后备字段。</summary>
-    public MethodDefinition? AutoAccessor(MethodDefinition skeleton) =>
-        Body(skeleton) is { } body && body.Body.Instructions.Any(i => i.Operand is FieldReference { Name: var name } && name.EndsWith(BackingField, StringComparison.Ordinal))
-            && body.Body.Instructions.All(i => i.OpCode.Code is Code.Ldarg_0 or Code.Ldarg_1 or Code.Ldfld or Code.Stfld or Code.Ldsfld or Code.Stsfld or Code.Ret or Code.Nop) ? body : null;
+    /// <summary>调用操作数所指的实际方法体，只认被测模块和指定输出目录里的引用模块。</summary>
+    public MethodDefinition? CalledBody(MethodReference reference, MethodDef target)
+    {
+        MethodDefinition? definition;
+        try { definition = reference.Resolve(); }
+        catch (AssemblyResolutionException) { return null; }
+        if (definition is not { HasBody: true } || Method(definition) != target) return null;
+        var module = definition.Module;
+        if (module != Module)
+        {
+            var directory = string.IsNullOrEmpty(module.FileName) ? null : Path.GetDirectoryName(module.FileName);
+            if (directory is null || !string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory)), referencesDirectory, StringComparison.Ordinal))
+                return null;
+        }
+        outputs.Add(module);
+        if (normalized.Add(definition)) TypeHandles(definition.Body);
+        return definition;
+    }
 
     private string? TypeKey(TypeReference type)
     {

@@ -69,7 +69,7 @@ internal sealed class CecilModel
 
     private TypeDef Definition(TypeReference type)
     {
-        if (Compiled is { } compiled && type.Module == compiled.Module)
+        if (Compiled is { } compiled && compiled.IsOutput(type.Module))
             return compiled.Type(type) ?? throw new Unsupported($"骨架里没有 C# 的类型 {type}");
         return type.Resolve() is { } definition && types.TryGetValue(definition, out var found) ? found : throw new Unsupported($"无法解析类型 {type}");
     }
@@ -77,7 +77,7 @@ internal sealed class CecilModel
     public MethodRef Method(MethodReference method)
     {
         var element = method is GenericInstanceMethod generic ? generic.ElementMethod : method;
-        var definition = Compiled is { } compiled && element.Module == compiled.Module
+        var definition = Compiled is { } compiled && compiled.IsOutput(element.Module)
             ? compiled.Method(element) ?? throw new Unsupported($"骨架里没有 C# 的方法 {method}")
             : element.Resolve() is { } d && methods.TryGetValue(d, out var found) ? found : throw new Unsupported($"无法解析方法 {method}");
         TypeRef[] typeArguments = method.DeclaringType is GenericInstanceType g ? g.GenericArguments.Select(Type).ToArray() : [];
@@ -86,7 +86,7 @@ internal sealed class CecilModel
     }
 
     public FieldRef Field(FieldReference field) =>
-        new(Compiled is { } compiled && field.Module == compiled.Module
+        new(Compiled is { } compiled && compiled.IsOutput(field.Module)
             ? compiled.Field(field) ?? throw new Unsupported($"骨架里没有 C# 的字段 {field}")
             : field.Resolve() is { } d && fields.TryGetValue(d, out var found) ? found : throw new Unsupported($"无法解析字段 {field}"), Type(field.DeclaringType));
 }
@@ -124,6 +124,8 @@ internal sealed class CilSide(World world) : Side(world)
 
     /// <summary>依次调用的方法（已按运行时类型分派）。</summary>
     public List<MethodRef> Callees { get; } = [];
+    public Dictionary<int, (CallSite Site, bool Eligible)> CallSites { get; } = [];
+    public int Steps { get; set; }
     /// <summary>诊断实际完成的数组读写；不参与执行结果或事件比较。</summary>
     public HashSet<Instruction>? ArrayAccesses { get; } = Environment.GetEnvironmentVariable("EXECUTION_ARRAY_COVERAGE") == "1" ? [] : null;
     /// <summary>仅供输入计划枚举：实际发生且位于 try 内的调用事件序号，不参与事件比较。</summary>
@@ -199,11 +201,11 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         return side;
     }
 
-    private StackValue? Execute(CilSide side, MethodDefinition method, MethodRef tested, IReadOnlyList<StackValue> arguments, bool transparent = false, MethodBody? ownBody = null)
+    private StackValue? Execute(CilSide side, MethodDefinition method, MethodRef tested, IReadOnlyList<StackValue> arguments, bool transparent = false)
     {
         var context = model.InContext(tested);
         var world = side.World;
-        var executed = ownBody ?? method.Body;
+        var executed = method.Body;
         var instructions = executed.Instructions;
         var positions = new Dictionary<Instruction, int>();
         for (var i = 0; i < instructions.Count; i++) positions.Add(instructions[i], i);
@@ -250,14 +252,14 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         var exceptionFlow = executed.HasExceptionHandlers ? new CilExceptionFlow(executed) : null;
         var escaping = false;
         TypeRef? constraint = null;
-        for (var steps = 0; ; steps++)
+        for (; ; side.Steps++)
         {
-            if (steps > StepLimit)
+            if (side.Steps > StepLimit)
             {
                 side.Diverge();
                 return null;
             }
-            if ((steps & 0xFFF) == 0) world.CheckDeadline();
+            if ((side.Steps & 0xFFF) == 0) world.CheckDeadline();
             var at = pc;
             var instruction = instructions[pc++];
             var operand = instruction.Operand;
@@ -364,7 +366,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                         stack.Push(FromBytes(type, receiver.Data!.AsSpan(world.FieldOffset(field) - RuntimeLayout.ObjectHeaderSize, world.StorageSize(type)).ToArray()));
                     else stack.Push(ReadValue(side, type, FieldAddress(world, field, receiver)));
                     // Roslyn 认定捕获的 this 和外层闭包不为空，不再判空（callvirt 换成 call）；这种输入在 C# 的语义里不会出现。
-                    if (compiledSites.Contains(instruction) && stack.Peek().Bits == 0 && field.Field.Name is "<>4__this" or ['C', 'S', '$', '<', '>', '8', ..])
+                    if (model.Compiled?.IsOutput(method.Module) == true && stack.Peek().Bits == 0 && field.Field.Name is "<>4__this" or ['C', 'S', '$', '<', '>', '8', ..])
                         throw new Unsupported("闭包的捕获对象为空");
                     break;
                 }
@@ -560,14 +562,14 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                         // newobj 为值类型创建零初始化的临时存储，以其地址调用构造，再把值压栈。
                         var temporary = side.Temporary(world.StorageSize(type));
                         if (ClassInitialization.TriggersOnNewObject(type)) side.RunClassConstructor(type);
-                        InvokeAt(side, instruction, constructor, [StackValue.O(temporary), .. values]);
+                        InvokeAt(side, tested.Method, instruction, constructor, constructor, [StackValue.O(temporary), .. values]);
                         stack.Push(ReadValue(side, type, temporary));
                         break;
                     }
                     var layout = index.Facts.Layouts.Of(type) ?? throw new Unsupported($"对象 {type} 的布局");
                     var created = side.New(type, layout.InstanceSize);
                     if (ClassInitialization.TriggersOnNewObject(type)) side.RunClassConstructor(type);
-                    InvokeAt(side, instruction, constructor, [StackValue.O(created), .. values]);
+                    InvokeAt(side, tested.Method, instruction, constructor, constructor, [StackValue.O(created), .. values]);
                     stack.Push(StackValue.O(created));
                     break;
                 }
@@ -645,7 +647,8 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                     var initTarget = constrainedTo is not null ? callee : target;
                     if (ClassInitialization.TriggersOnCall(initTarget, tested))
                         side.RunClassConstructor(initTarget.DeclaringType);
-                    if (InvokeAt(side, instruction, callee, values) is { } result) stack.Push(result);
+                    if (InvokeAt(side, tested.Method, instruction, target, callee, values) is { } result) stack.Push(result);
+                    if (side.Result == "diverge") return null;
                     break;
                 }
                 case Code.Constrained: constraint = context.Type((TypeReference)operand); break;
@@ -966,16 +969,21 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
     /// 对 beforefieldinit 选择 CLR 允许的延迟时机：访问该类型静态字段时运行，普通调用与分配可能保持冷态。
     /// 原生侧依照实际的守卫和 helper 调用独立决定是否运行构造。
     /// </summary>
-    private StackValue? Invoke(CilSide side, MethodRef callee, StackValue[] values)
+    private StackValue? InvokeAt(CilSide side, MethodDef caller, Instruction instruction, MethodRef target, MethodRef callee, StackValue[] values)
     {
-        if (IsTested(callee)) return OrdinaryCall(side, callee, values);
+        var site = new CallSite(caller, instruction.Offset);
+        if (IsTested(callee)) return AtOrdinaryCall(side, site, instruction, target, callee, values);
         var world = side.World;
         if (callee.Method is { Name: "RunClassConstructor", Owner.FullName: "System.Runtime.CompilerServices.RuntimeHelpers" })
         {
             side.RunClassConstructor(world.TypeOfHandle(values[0].Bits));
             return null;
         }
-        if (DelegateModel.IsInvoke(callee)) return InvokeDelegate(side, callee, values);
+        if (DelegateModel.IsInvoke(callee))
+        {
+            side.CallSites[side.Events.Count] = (site, false);
+            return InvokeDelegate(side, callee, values);
+        }
         // String.Length 返回 UTF-16 单元数；原生侧仍读取实际字符串头部。
         if (callee.Method is { Name: "get_Length", IsStatic: false, Owner.FullName: "System.String", Parameters.Count: 0 })
         {
@@ -1014,7 +1022,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         }
         // 已有的无参异常构造抽象不产生调用事件；被 catch 后继续执行时也不能消耗调用序号。
         if (callee.Method is { Name: ".ctor", Parameters.Count: 0 } && Side.InExceptionRegion(values[0].Bits)) return null;
-        return OrdinaryCall(side, callee, values);
+        return AtOrdinaryCall(side, site, instruction, target, callee, values);
     }
 
     private StackValue? OrdinaryCall(CilSide side, MethodRef callee, StackValue[] values)

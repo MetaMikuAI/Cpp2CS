@@ -97,15 +97,15 @@ def run_judge_csharp(
     rows: List[Tuple[MethodKey, str, str]],
     time_limit: float,
     cases: Optional[int],
-) -> Dict[str, Tuple[str, str]]:
-    """Execute Judge --csharp for a single assembly; returns entry_hex -> (verdict, detail)."""
+) -> Dict[str, Tuple[str, str, str]]:
+    """Execute Judge --csharp for a single assembly; returns entry_hex -> (verdict, detail, entered)."""
     asm_dll = other_dir / "assemblies" / assembly
     if not asm_dll.is_file():
-        return {entry: ("uncheckable", f"缺少目标程序集 {asm_dll}") for _, entry, _ in rows}
+        return {entry: ("uncheckable", f"缺少目标程序集 {asm_dll}", "0") for _, entry, _ in rows}
     asm_name = assembly[:-4] if assembly.lower().endswith(".dll") else assembly
     refs_dir = other_dir / "assemblies"
 
-    verdicts: Dict[str, Tuple[str, str]] = {}
+    verdicts: Dict[str, Tuple[str, str, str]] = {}
     with tempfile.TemporaryDirectory(prefix="cpp2cs-j2-") as tmp:
         tmp_path = Path(tmp)
         methods_tsv = tmp_path / "methods.tsv"
@@ -144,12 +144,12 @@ def run_judge_csharp(
                         entry = cols[0].lower()
                         verdict = cols[2]
                         detail = cols[5] if len(cols) >= 6 else ""
-                        verdicts[entry] = (verdict, detail)
+                        verdicts[entry] = (verdict, detail, cols[6] if len(cols) > 6 else "0")
         elif proc.returncode != 0:
             err = (proc.stderr or proc.stdout).strip().splitlines()
             msg = err[-1] if err else f"Judge exit code {proc.returncode}"
             for _, entry_hex, _ in rows:
-                verdicts[entry_hex.lower()] = ("checker-failed", msg)
+                verdicts[entry_hex.lower()] = ("checker-failed", msg, "0")
     return verdicts
 
 
@@ -212,6 +212,7 @@ def main() -> int:
         elif not a_clean and o_clean:
             arm64_no_ref.append(key)
 
+    entered: Dict[MethodKey, str] = {}
     exec_verified: List[Tuple[MethodKey, str]] = []
     exec_attributed: List[Tuple[MethodKey, str, str, str]] = []
     exec_mismatch: List[Tuple[MethodKey, str, str]] = []
@@ -250,7 +251,7 @@ def main() -> int:
                     args.cases,
                 )
                 for key, entry_hex, _ in rows:
-                    verdict, detail = verdicts.get(entry_hex.lower(), ("missing-verdict", "对照器未返回该条目"))
+                    verdict, detail, entered[key] = verdicts.get(entry_hex.lower(), ("missing-verdict", "对照器未返回该条目", "0"))
                     if verdict == "verified":
                         exec_verified.append((key, detail))
                     elif verdict == "mismatch":
@@ -269,22 +270,22 @@ def main() -> int:
     consistent = len(strict_same) + len(exec_verified)
     pct = (100.0 * consistent / arm64_total) if arm64_total > 0 else 0.0
 
-    tsv_lines = ["status\tassembly\tmethod\tsignature\tdetail"]
+    tsv_lines = ["status\tassembly\tmethod\tsignature\tdetail\tentered"]
     for key in strict_same:
-        tsv_lines.append(f"严格相同\t{format_key(key)}\t")
+        tsv_lines.append(f"严格相同\t{format_key(key)}\t\t{entered.get(key, '0')}")
     for key, detail in exec_verified:
-        tsv_lines.append(f"经执行确认\t{format_key(key)}\t{detail}")
+        tsv_lines.append(f"经执行确认\t{format_key(key)}\t{detail}\t{entered.get(key, '0')}")
     for key, reason, verdict, detail in exec_attributed:
-        tsv_lines.append(f"已归因差异\t{format_key(key)}\t{reason}（{verdict}: {detail}）")
+        tsv_lines.append(f"已归因差异\t{format_key(key)}\t{reason}（{verdict}: {detail}）\t{entered.get(key, '0')}")
     for key, verdict, detail in exec_mismatch:
-        tsv_lines.append(f"行为不一致\t{format_key(key)}\t{verdict}: {detail}")
+        tsv_lines.append(f"行为不一致\t{format_key(key)}\t{verdict}: {detail}\t{entered.get(key, '0')}")
     for key, verdict, detail in exec_unresolved:
-        tsv_lines.append(f"未能裁定\t{format_key(key)}\t{verdict}: {detail}")
+        tsv_lines.append(f"未能裁定\t{format_key(key)}\t{verdict}: {detail}\t{entered.get(key, '0')}")
     for key, _, o_rec in other_missing:
         reason = "另一平台未发布" if o_rec is None else ("另一平台有洞" if o_rec.get("hasUnrecovered") else "另一平台未写出 CIL")
-        tsv_lines.append(f"另一平台未写出\t{format_key(key)}\t{reason}")
+        tsv_lines.append(f"另一平台未写出\t{format_key(key)}\t{reason}\t{entered.get(key, '0')}")
     for key in arm64_no_ref:
-        tsv_lines.append(f"无参照\t{format_key(key)}\tARM64 有洞")
+        tsv_lines.append(f"无参照\t{format_key(key)}\tARM64 有洞\t{entered.get(key, '0')}")
 
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
