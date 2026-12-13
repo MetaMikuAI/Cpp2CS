@@ -1409,6 +1409,33 @@ public sealed partial class TypeOracle
         }
     }
 
+    private bool IsPendingConsumer(Call origin, Call consumer) =>
+        !ReferenceEquals(consumer, origin)
+        && consumer is { Op: null, Resolved: null, Kind: CallKind.Direct or CallKind.Tail, Target: Const }
+        && Binding(consumer).SurvivingCandidates is { Count: > 1 };
+
+    // 派生值只检查能否到达未定调用，读宽由首次运算决定。合流可能有回边。
+    private bool ReachesPendingConsumer(Call origin, Variable start)
+    {
+        var seen = new HashSet<Variable>();
+        var pending = new Stack<Variable>();
+        pending.Push(start);
+        while (pending.TryPop(out var variable))
+        {
+            if (!seen.Add(variable) || !varUsers!.TryGetValue(variable, out var users)) continue;
+            foreach (var user in users)
+            {
+                switch (user)
+                {
+                    case Call call when IsPendingConsumer(origin, call): return true;
+                    case Define d: pending.Push(d.Target); break;
+                    case Phi phi: pending.Push(phi.Target); break;
+                }
+            }
+        }
+        return false;
+    }
+
     private Dictionary<Storage, int> CollectReturnReadWidths(Call call, bool pendingOnly)
     {
         var maxObservedReadBits = new Dictionary<Storage, int>();
@@ -1448,7 +1475,13 @@ public sealed partial class TypeOracle
                 if (!pendingOnly && !observedVars!.Contains(d.Target)) continue;
                 if (TryPassThroughWidth(d.Value, v, highBit, out var nextHigh))
                     max = Math.Max(max, Follow(d.Target, lowBit, nextHigh));
-                else if (!pendingOnly)
+                else if (pendingOnly)
+                {
+                    var read = Read(d.Value);
+                    if (read > lowBit && ReachesPendingConsumer(originCall, d.Target))
+                        max = Math.Max(max, read);
+                }
+                else
                 {
                     // 低位被覆写后，只有未覆盖的高位仍来自原变量。
                     if (d.Value is Insert { Base: Use { Variable: var src }, Value: var val, Low: 0 } && src == v)
@@ -1468,8 +1501,7 @@ public sealed partial class TypeOracle
             }
             if (pendingOnly)
             {
-                if (stmt is Call { Op: null, Resolved: null, Kind: CallKind.Direct or CallKind.Tail, Target: Const } consumer
-                    && !ReferenceEquals(consumer, originCall) && Binding(consumer).SurvivingCandidates is { Count: > 1 })
+                if (stmt is Call consumer && IsPendingConsumer(originCall, consumer))
                     foreach (var arg in consumer.Arguments)
                         max = Math.Max(max, Read(arg));
                 continue;
