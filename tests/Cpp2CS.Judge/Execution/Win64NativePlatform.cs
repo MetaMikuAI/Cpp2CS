@@ -356,6 +356,9 @@ internal sealed class Win64NativePlatform(ProgramFacts facts) : INativePlatform
     public void ClearHelperFrame() { }
 
     public bool IsInActiveHandler(ulong address) => unwinder?.IsInActiveHandler(address) == true;
+    public bool IsCurrentCallProtected(CodeFunction function) => unwinder?.IsCurrentCallProtected() == true;
+    public (int Unwinds, int Catches, int Cleanups) UnwindStats =>
+        unwinder is null ? (0, 0, 0) : (unwinder.UnwindsStarted, unwinder.CatchesEntered, unwinder.CleanupsExecuted);
 
     public bool TryHandleHandlerReturn(ulong address, NativeSide side, CodeFunction function) =>
         unwinder?.TryHandleReturn(address, side) == true;

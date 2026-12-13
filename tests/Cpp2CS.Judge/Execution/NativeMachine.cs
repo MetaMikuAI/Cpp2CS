@@ -132,6 +132,9 @@ internal sealed partial class NativeMachine : IDisposable
 
     public int InferredIdentityChecks { get; private set; }
     public int GenericVirtualResolutions { get; private set; }
+    /// <summary>原生事件观察回调（仅用于只跑原生侧的核对入口，正常执行对照为 null）。</summary>
+    public Action<int, ulong, bool>? OnCallObserved { get; set; }
+    public (int Unwinds, int Catches, int Cleanups) UnwindStats => platform.UnwindStats;
 
     /// <summary>
     /// 执行 method（入口 entry）。arguments 为按 ABI 各部分排列的实参位型；calleesFromCil 为 CIL 侧依次调用的方法。
@@ -392,6 +395,7 @@ internal sealed partial class NativeMachine : IDisposable
                 platform.Stop();
                 return;
             }
+            OnCallObserved?.Invoke(side.CallEvents, address, platform.IsCurrentCallProtected(function));
             side.CallEvent(address, world.Index.StructAbi.CallInputs(callee, arguments, argOffsets), instance);
         }
         world.Index.StructAbi.WriteBack(side, callee, ordinal, rawArguments);

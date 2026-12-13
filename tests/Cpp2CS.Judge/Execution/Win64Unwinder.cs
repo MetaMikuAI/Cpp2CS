@@ -187,6 +187,68 @@ internal sealed class Win64Unwinder
         return false;
     }
 
+    public bool IsCurrentCallProtected()
+    {
+        try
+        {
+            var ctx = Win64Context.Capture(uc);
+            ctx.Rip = ReadStackU64(ctx.Rsp);
+            ctx.Rsp = checked(ctx.Rsp + 8UL);
+            var catchSnapshot = activeCatches.ToArray();
+            var popped = 0;
+            for (var depth = 0; depth < MaxFrameDepth; depth++)
+            {
+                if (ctx.Rip == World.Sentinel || ctx.Rip == CleanupReturnSentinel) return false;
+                if (ctx.Rip == CatchReturnSentinel)
+                {
+                    if (popped >= catchSnapshot.Length) return false;
+                    var ac = catchSnapshot[popped++];
+                    ctx = ac.OwnerContext.Clone();
+                    var state = ac.MatchedTry.CatchHigh;
+                    if (IsStateProtected(ac.FuncInfo, state)) return true;
+                    var p = ctx.Rip > 0 ? ctx.Rip - 1UL : 0UL;
+                    StepUpFrame(ctx, fh4Image.RuntimeFunctionAt(p) ?? ac.OwnerRoot.Root, p);
+                    continue;
+                }
+                var lookupPc = ctx.Rip > 0 ? ctx.Rip - 1UL : 0UL;
+                var rf = fh4Image.RuntimeFunctionAt(lookupPc);
+                if (rf is null)
+                {
+                    ctx.Rip = ReadStackU64(ctx.Rsp);
+                    ctx.Rsp = checked(ctx.Rsp + 8UL);
+                    continue;
+                }
+                var root = fh4Image.RootsByStart[rf.RootStart];
+                if (root.HandlerKind == PeHandlerKind.Fh4 && root.Fh4 is { } fh4 && !fh4.IsCatchFunclet)
+                {
+                    var state = fh4.StateFromIp(lookupPc, rf.Start);
+                    if (IsStateProtected(fh4, state)) return true;
+                }
+                StepUpFrame(ctx, rf, lookupPc);
+            }
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsStateProtected(Fh4FuncInfo fh4, int state)
+    {
+        if (state < 0) return false;
+        for (var i = 0; i < fh4.Tries.Length; i++)
+            if (fh4.Tries[i].Low <= state && state <= fh4.Tries[i].High) return true;
+        var s = state;
+        while (s >= 0 && s < fh4.Actions.Length)
+        {
+            if (fh4.Actions[s].Kind != 0) return true;
+            if (fh4.Actions[s].NextState >= s) break;
+            s = fh4.Actions[s].NextState;
+        }
+        return false;
+    }
+
     /// <summary>从当前模拟态（刚被 call 拦截，[RSP] 为调用方返回地址）开始抛出 exception 并进入两阶段展开。</summary>
     public void Throw(Win64NativeException exception, NativeSide side)
     {

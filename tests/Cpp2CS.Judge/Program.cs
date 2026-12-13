@@ -13,6 +13,7 @@ internal static class Program
             ["x64-diff", var binary, var metadata, .. var options] => Differential.X64DifferentialCheck.Run(binary, metadata, options),
             ["helpers-diff", var binary, var metadata, .. var options] => HelpersDiffCheck.Run(binary, metadata, options),
             ["fh4-dump", var binary, .. var options] => Execution.IndependentFh4.DumpCommand(binary, options),
+            ["native-trace", var binary, var metadata, var list, .. var options] => Execution.NativeTraceCheck.Run(binary, metadata, list, options),
             _ => Usage(),
         };
     }
