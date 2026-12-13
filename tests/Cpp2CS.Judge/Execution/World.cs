@@ -778,11 +778,14 @@ internal sealed partial class World
         var rng = Rng(key);
         switch (Types.Kind(type))
         {
-            case TypeKind.Bool: return (ulong)rng.Next(2);
+            case TypeKind.Bool:
+                if (TryOverrideInt(key, out var forcedBool)) return forcedBool != 0 ? 1UL : 0UL;
+                return (ulong)rng.Next(2);
             case TypeKind.Int:
             {
                 var bits = Types.Bits(type);
                 var mask = bits == 64 ? ulong.MaxValue : (1UL << bits) - 1;
+                if (TryOverrideInt(key, out var forcedInt)) return forcedInt & mask;
                 // 方法中的常量（含 ±1）优先：比较的两个分支、枚举的特定成员都靠它走到；调用的返回值常与常量比较（如 Count() == 1），更多地取常量
                 if (Hints.Constants.Count > 0 && rng.Next(key.StartsWith("return", StringComparison.Ordinal) ? 2 : 3) == 0)
                     return Hints.Constants[rng.Next(Hints.Constants.Count)] & mask;
@@ -800,26 +803,70 @@ internal sealed partial class World
             }
             case TypeKind.Float:
             {
+                if (TryOverrideFloat(key, out var forcedFloat)) return forcedFloat & 0xFFFF_FFFFUL;
                 float[] values = [0, 1, -1, 0.5f, 2.5f, 100, -3.25f, float.NaN, 1e-3f];
                 return BitConverter.SingleToUInt32Bits(rng.Next(4) == 0 ? (float)(rng.NextDouble() * 200 - 100) : values[rng.Next(values.Length)]);
             }
             case TypeKind.Double:
             {
+                if (TryOverrideDouble(key, out var forcedDouble)) return forcedDouble;
                 double[] values = [0, 1, -1, 0.5, 2.5, 100, -3.25, double.NaN, 1e-3];
                 return BitConverter.DoubleToUInt64Bits(rng.Next(4) == 0 ? rng.NextDouble() * 200 - 100 : values[rng.Next(values.Length)]);
             }
             case TypeKind.Pointer:
                 if (type is ByRefRef b) return ValueStorage(b.Element, key);
                 if (type is PointerRef) return 0;
+                if (TryOverrideInt(key, out var forcedPtr)) return forcedPtr;
                 // 原生整数是可复制的位型；非零、高位和负值可区分结构体中的不同指针字段。
                 ulong[] pointers = [0, 1, uint.MaxValue, 1UL << 32, 1UL << 63, ulong.MaxValue];
                 return pointers[rng.Next(pointers.Length)];
             case TypeKind.Reference:
+                if (overrides?.NullArgKey is { } nullKey && key == nullKey) return 0;
+                if (overrides?.ForcedSequenceLength is not null && depth == 0 && (type.Equals(Types.String) || type is ArrayRef { IsVector: true }))
+                    return Object(type, key, depth + 1);
                 if (depth >= MaxDepth || rng.Next(5) == 0) return 0;
                 return Object(type, key, depth + 1);
             default:
                 throw new Unsupported($"类型 {type} 的输入值");
         }
+    }
+
+    private bool MatchesBoundaryTarget(string key) =>
+        overrides is not null && (overrides.TargetKey is { } target
+            ? key == target
+            : key.StartsWith("arg", StringComparison.Ordinal) || (!overrides.ArgOnly && key.StartsWith("this", StringComparison.Ordinal)));
+
+    private bool TryOverrideInt(string key, out ulong value)
+    {
+        if (overrides?.ForcedIntValue is { } forced && MatchesBoundaryTarget(key))
+        {
+            value = forced;
+            return true;
+        }
+        value = 0;
+        return false;
+    }
+
+    private bool TryOverrideFloat(string key, out ulong bits)
+    {
+        if (overrides?.ForcedFloatBits is { } forced && MatchesBoundaryTarget(key))
+        {
+            bits = forced;
+            return true;
+        }
+        bits = 0;
+        return false;
+    }
+
+    private bool TryOverrideDouble(string key, out ulong bits)
+    {
+        if (overrides?.ForcedDoubleBits is { } forced && MatchesBoundaryTarget(key))
+        {
+            bits = forced;
+            return true;
+        }
+        bits = 0;
+        return false;
     }
 
     private ulong SharedInteger(int which)
@@ -832,10 +879,13 @@ internal sealed partial class World
     public ulong Object(TypeRef declared, string key, int depth)
     {
         var rng = Rng(key + "#type");
-        if (declared.Equals(Types.String)) return String(RandomText(rng));
+        if (declared.Equals(Types.String))
+            return String(overrides?.ForcedSequenceLength is { } strLen && depth <= 2 ? RandomText(rng, strLen) : RandomText(rng));
         if (declared is ArrayRef { IsVector: true } array)
         {
-            var length = rng.Next(4);
+            var length = overrides?.ForcedSequenceLength is { } arrLen
+                && (depth <= 1 || depth == 2 && !ManagedTypes.IsReferenceType(array.Element))
+                ? arrLen : rng.Next(4);
             var actual = PickArrayType(array, rng);
             return Array(actual, key, depth, length);
         }
@@ -853,7 +903,8 @@ internal sealed partial class World
             if (candidates.Length == 0) return 0;
             type = candidates[rng.Next(candidates.Length)];
         }
-        if (type.Equals(Types.String)) return String(RandomText(rng));
+        if (type.Equals(Types.String))
+            return String(overrides?.ForcedSequenceLength is { } chosenStrLen && depth <= 2 ? RandomText(rng, chosenStrLen) : RandomText(rng));
         return type is DefinitionRef concrete ? Instance(concrete, key, depth) : throw new Unsupported($"对象 {type} 的布局");
     }
 
@@ -892,6 +943,12 @@ internal sealed partial class World
     {
         const string alphabet = "ab/_.\\0Z";
         return rng.Next(6) == 0 ? "" : new string(Enumerable.Range(0, rng.Next(1, 7)).Select(_ => alphabet[rng.Next(alphabet.Length)]).ToArray());
+    }
+
+    private static string RandomText(SplitMix rng, int fixedLength)
+    {
+        const string alphabet = "ab/_.\\0Z";
+        return new string(Enumerable.Range(0, fixedLength).Select(_ => alphabet[rng.Next(alphabet.Length)]).ToArray());
     }
 
     /// <summary>字符串对象（内容相同的字符串共用一个对象，字面量也是如此）。</summary>

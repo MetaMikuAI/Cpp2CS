@@ -186,7 +186,7 @@ internal static partial class ExecutionCheck
         }
         // 世界按恢复体的提示生成（--csharp 模式下当前实例自身未恢复时退用已编译方法体），和 CIL 的对照用同一批输入。
         var hints = HintsOf(definition.HasBody ? definition : executed, cecil);
-        TargetedPlan? targetedPlan = null;
+        NativeMethodAnalysis? nativeAnalysis = null;
         Outcome? outcome;
         do { outcome = Pass(); } while (outcome is null);
         return outcome;
@@ -272,7 +272,8 @@ internal static partial class ExecutionCheck
             var currentStats = baseStats;
             if (maxExtraCases > 0 && mismatches.Count == 0 && !currentStats.IsFull && (deadline is null || DateTime.UtcNow <= deadline))
             {
-                targetedPlan ??= TargetedInputs.Plan(machine, index, tested, entry, signature, maxExtraCases);
+                nativeAnalysis ??= TargetedInputs.AnalyzeNative(machine, index.Facts, entry);
+                var targetedPlan = TargetedInputs.Plan(nativeAnalysis, index, tested, signature, machine.Covered, maxExtraCases);
                 for (var extraIndex = 0; extraIndex < targetedPlan.Cases.Count && extraCases < maxExtraCases; extraIndex++)
                 {
                     if (deadline is { } end && DateTime.UtcNow > end) break;
