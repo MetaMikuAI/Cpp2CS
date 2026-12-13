@@ -31,7 +31,7 @@ internal sealed partial class BodyBuilder
             var routine = write ? types.CorlibMethod("System.Threading.Volatile", "Write", address.Type, field.Type)
                 : types.CorlibMethod("System.Threading.Volatile", "Read", address.Type);
             if (routine is { Method.IsStatic: true } && !routine.Method.Owner.Methods.Any(m => m.Name == ".cctor")
-                && !routine.Method.Equals(analysis.Method.Method) && (write ? ManagedTypes.IsVoid(routine.Method.ReturnType) : routine.Method.ReturnType.Equals(field.Type)))
+                && (write ? ManagedTypes.IsVoid(routine.Method.ReturnType) : routine.Method.ReturnType.Equals(field.Type)))
             {
                 var args = stored is not null ? new ManagedValue[] { address, stored } : [address];
                 output.Add(new ManagedCall(access.Address, new(routine, null, args, false), result));

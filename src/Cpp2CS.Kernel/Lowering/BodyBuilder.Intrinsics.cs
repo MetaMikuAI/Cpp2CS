@@ -4,6 +4,29 @@ namespace Cpp2CS.Kernel.Lowering;
 
 internal sealed partial class BodyBuilder
 {
+    // 只检查实际会写出的合成调用。原生托管调用有独立的绑定记录，newobj 有原生构造来源。
+    private bool SynthesizesSelfCall(ManagedStatement statement)
+    {
+        var self = analysis.Method.Method;
+        if (statement is ManagedCall call && call.Invocation.Method.Method == self
+            && !callResolutions.Any(r => r.Site == call.Address && r.Selected?.Method == self)) return true;
+        if (statement is ManagedCheck check && check.Exception.Method == self) return true;
+        foreach (var value in ManagedValues.Walk(statement))
+        {
+            var target = value switch
+            {
+                NewObjectValue { Origin: null } created => created.Constructor,
+                UnaryValue unary => InstructionIntrinsics.MathMethod(types, unary),
+                StringLengthValue => types.CorlibMethod("System.String", "get_Length"),
+                ArrayLengthValue { Array.Type: ArrayRef { IsVector: false } } => types.CorlibMethod("System.Array", "get_Length"),
+                ArrayBoundValue bound => types.CorlibMethod("System.Array", bound.Lower ? "GetLowerBound" : "GetLength", types.Int32),
+                _ => null,
+            };
+            if (target?.Method == self) return true;
+        }
+        return false;
+    }
+
     // 标量共享会改变求值位置。在最终的语句处核对，包含隐式位搬运、条件分支和出边复制。
     private void CheckInstructionIntrinsics(IReadOnlyList<ManagedBlock> blocks)
     {
@@ -31,7 +54,7 @@ internal sealed partial class BodyBuilder
                     index = source.Statements.Count;
                 bool Initialized(TypeRef owner) => oracle.HasClassInitEvidence(owner, source, index);
 
-                // 四个目标都是同一引用类型的静态方法，触发条件相同。未裁剪的具体签名由输出器核对。
+                // 核心库内只用重叠字段，不能合成 BitConverter 自调用。库外的四个目标触发条件相同。
                 if (floating && converter is { IsValueType: false } && converter.Assembly != analysis.Method.Method.Owner.Assembly
                     && (!ClassInitialization.HasClassConstructor(converter) || Initialized(new DefinitionRef(converter, []))))
                     statement = statement with { CanCallBitConverter = true };

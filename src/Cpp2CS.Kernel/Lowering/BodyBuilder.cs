@@ -70,10 +70,6 @@ internal sealed partial class BodyBuilder
 
     private LoweredBody Run()
     {
-        // 内部调用声明没有可替代的托管方法体。把完全栅栏写进其自身会变成递归调用。
-        if (analysis.Method.Method == types.CorlibMethod("System.Threading.Thread", "MemoryBarrier")?.Method)
-            return new(null, [new RecoveryHole(analysis.Function.EntryBlock.Start, "缺少 Thread.MemoryBarrier 的内部调用声明，不能生成自调用")
-                { Code = "recovery.RuntimeOperation" }], new Dictionary<Variable, NativeConstruction>(), 0);
         if (!ExceptionRegions.Build(analysis.Function).TryGet(out var plan, out var failure))
             return new(null, [failure.ToHole()], new Dictionary<Variable, NativeConstruction>(), 0);
         regions = plan.Regions;
@@ -198,6 +194,12 @@ internal sealed partial class BodyBuilder
             ((List<ManagedStatement>)block.Statements).RemoveAll(s => omissibleReads.Contains(s) && s is ManagedAssignment a && !readLocals.Contains(a.Target.Variable));
         ShareScalars(blocks);
         CheckInstructionIntrinsics(blocks);
+        if (blocks.SelectMany(b => b.Statements).FirstOrDefault(SynthesizesSelfCall) is { } recursive)
+        {
+            holes.Add(new RecoveryHole(recursive.Address, $"{analysis.Method} 的方法体就是这个运算本身，不能合成为对自己的调用")
+                { Code = "recovery.RuntimeOperation" });
+            return new(null, holes, pendingConstructions, nextLocal);
+        }
         foreach (var result in constructions.Where(r => !locals.ContainsKey(r)))
             holes.Add(new RecoveryHole(result.Site.Address, "构造 分配后没有构造函数调用"));
         var managedRegions = regions.Where(r => reachable.Contains(r.Pad) && r.Try.Any(reachable.Contains)).Select(r => new ManagedRegion(
