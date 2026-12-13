@@ -73,8 +73,8 @@ public sealed record FieldValue(ManagedValue Receiver, FieldRef Field, TypeRef T
     public FieldAccessor? Accessor { get; init; }
     public PendingAccess? Pending { get; init; }
 }
-/// <summary>对调用方不可访问、等待内联的逆证明的访问：原生地址、证明失败时洞的原因与是否为写入。只在恢复过程中出现。</summary>
-public sealed record PendingAccess(ulong Address, string Reason, bool Write)
+/// <summary>对调用方不可访问、等待内联的逆证明的访问：原生地址、证明失败时洞的原因、是否为写入，以及访问前声明类型是否已有类初始化依据。只在恢复过程中出现。</summary>
+public sealed record PendingAccess(ulong Address, string Reason, bool Write, bool OwnerInitialized = false)
 {
     public static PendingAccess? Of(ManagedValue value) => value switch
     {

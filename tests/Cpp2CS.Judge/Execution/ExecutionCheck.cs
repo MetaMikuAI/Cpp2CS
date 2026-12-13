@@ -64,11 +64,14 @@ internal static partial class ExecutionCheck
         }
         var recovery = createRecovery?.Invoke(bundle, types) ?? new KernelRecoveryAdapter(bundle, types);
         var results = targets.Select(t => t.Recover(recovery)).ToArray();
-        // 与恢复流水线一样发布被测方法和依赖的闭包。
-        var dependencies = new List<MethodRecoveryResult>();
-        DependencyClosure.Complete(results, dependencies, results.GroupBy(r => r.Method.Method).ToDictionary(g => g.Key, g => g.First()), recovery);
-        var all = results.Concat(dependencies).ToArray();
         var skeleton = new Skeleton(facts.Model);
+        // 与恢复流水线一致：先执行两步 K13 访问器折回，再补齐依赖闭包。
+        var fold = AccessorFoldContext.Run(facts, types, skeleton, results, recovery, keepGoing: true, verifyGenericCandidates: true);
+        var dependencies = new List<MethodRecoveryResult>();
+        var byDef = results.GroupBy(r => r.Method.Method).ToDictionary(g => g.Key, g => g.First());
+        foreach (var (def, res) in fold.CandidateResults) byDef.TryAdd(def, res);
+        DependencyClosure.Complete(results, dependencies, byDef, d => fold.FoldResult(recovery.RecoverDefinition(d)));
+        var all = results.Concat(dependencies).ToArray();
         skeleton.ApplyDeclarations(all);
         var emitter = new BodyEmitter(skeleton, types, diagnostics: runOptions.Diagnostics);
         var bodies = all.Where(r => r.Body is not null).Select(r => r.Body!).ToArray();

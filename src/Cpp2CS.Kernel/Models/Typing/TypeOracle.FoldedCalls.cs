@@ -831,6 +831,36 @@ public sealed partial class TypeOracle
         return false;
     }
 
+    /// <summary>
+    /// 沿支配树定位待证访问源地址（防止路径拆分命中无关副本或自身作证），核对严格支配该点的类初始化依据。
+    /// </summary>
+    internal bool HasClassInitEvidenceAtSite(TypeRef owner, Block block, int stmtIndex, ulong siteAddress)
+    {
+        if (siteAddress == 0)
+            return HasClassInitEvidence(owner, block, stmtIndex);
+
+        var pIdx = block.Statements.FindIndex(s => s.Address == siteAddress);
+        if (pIdx >= 0)
+        {
+            var idx = stmtIndex >= 0 ? Math.Min(pIdx, stmtIndex) : pIdx;
+            return HasClassInitEvidence(owner, block, idx);
+        }
+
+        viewDominators ??= Dominators.Compute(values.Function);
+        var blocks = values.Function.Blocks;
+        for (var current = block; ;)
+        {
+            var parent = viewDominators.Idom[current.Index];
+            if (parent < 0 || parent == current.Index) break;
+            current = blocks[parent];
+            var idx = current.Statements.FindIndex(s => s.Address == siteAddress);
+            if (idx >= 0)
+                return HasClassInitEvidence(owner, current, idx);
+        }
+
+        return false;
+    }
+
     private bool StatementInitializesClass(Stmt stmt, TypeRef owner)
     {
         if (stmt is Call other)

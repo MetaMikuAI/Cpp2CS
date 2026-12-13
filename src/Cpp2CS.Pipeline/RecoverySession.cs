@@ -61,11 +61,14 @@ public static class RecoverySession
         }
         log($"recover: {recoverWatch.Elapsed.TotalSeconds:F2}s ({targets.Length} 个方法)");
 
-        // 依赖闭包（透明构造等依赖一并补齐）
+        // 两步 K13 访问器折回（在全部方法基础恢复完成后按固定次序建摘要并折回）→ 依赖闭包
+        var skeleton = new Skeleton(facts.Model);
         var mainRecovery = new KernelRecoveryAdapter(bundle, types, recognizers, platformTags, finished);
+        var fold = AccessorFoldContext.Run(facts, types, skeleton, targetResults, mainRecovery, request.KeepGoing, verifyGenericCandidates: true, log: log);
         var dependencies = new List<MethodRecoveryResult>();
         var byDef = targetResults.GroupBy(r => r.Method.Method).ToDictionary(g => g.Key, g => g.First());
-        DependencyClosure.Complete(targetResults, dependencies, byDef, mainRecovery);
+        foreach (var (def, res) in fold.CandidateResults) byDef.TryAdd(def, res);
+        DependencyClosure.Complete(targetResults, dependencies, byDef, d => fold.FoldResult(mainRecovery.RecoverDefinition(d)));
         var dependencyDefs = dependencies.Select(d => d.Method.Method).ToHashSet();
         var allResults = targetResults.Concat(dependencies).ToArray();
 
@@ -79,7 +82,6 @@ public static class RecoverySession
         if (Directory.Exists(assembliesDir)) Directory.Delete(assembliesDir, true);
         Directory.CreateDirectory(assembliesDir);
 
-        var skeleton = new Skeleton(facts.Model);
         skeleton.ApplyDeclarations(allResults);
         var emitter = new BodyEmitter(skeleton, types, diagnostics: request.Options.Diagnostics);
 
@@ -99,7 +101,7 @@ public static class RecoverySession
                 : emitter.Check(candidateBodies, EmissionPolicy.Recovered);
 
             // K11：泛型定义的方法体必须对注册表里同一定义、原生入口不同的其余实例成立。
-            VerifyGenericDefinitions(facts, types, skeleton, emitter, mainRecovery, targetResults, dependencies, allResults, fullProblems, request.KeepGoing, log);
+            VerifyGenericDefinitions(facts, types, skeleton, emitter, mainRecovery, fold, targetResults, dependencies, allResults, fullProblems, request.KeepGoing, log);
 
             published = PublishStage.Write(assembliesDir, skeleton, allResults, dependencyDefs, emitter, types, fullProblems, request.KeepGoing);
         }
@@ -180,6 +182,7 @@ public static class RecoverySession
         Skeleton skeleton,
         BodyEmitter emitter,
         KernelRecoveryAdapter recovery,
+        AccessorFoldContext fold,
         MethodRecoveryResult[] targetResults,
         List<MethodRecoveryResult> dependencies,
         MethodRecoveryResult[] allResults,
@@ -232,7 +235,7 @@ public static class RecoverySession
             foreach (var other in others)
             {
                 checkedInstances++;
-                var otherResult = RecoverOne(new RecoveryTarget(other.Instance, other.Address), recovery, keepGoing);
+                var otherResult = fold.FoldResult(RecoverOne(new RecoveryTarget(other.Instance, other.Address), recovery, keepGoing));
                 if (otherResult.Body is not { } otherBody
                     || checkEmitter.CheckEach([otherBody], EmissionPolicy.Recovered).Count > 0)
                 {

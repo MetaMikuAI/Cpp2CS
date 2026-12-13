@@ -194,6 +194,7 @@ internal sealed partial class BodyBuilder
             ((List<ManagedStatement>)block.Statements).RemoveAll(s => omissibleReads.Contains(s) && s is ManagedAssignment a && !readLocals.Contains(a.Target.Variable));
         ShareScalars(blocks);
         CheckInstructionIntrinsics(blocks);
+        AnnotatePendingAccesses(blocks);
         if (blocks.SelectMany(b => b.Statements).FirstOrDefault(SynthesizesSelfCall) is { } recursive)
         {
             holes.Add(new RecoveryHole(recursive.Address, $"{analysis.Method} 的方法体就是这个运算本身，不能合成为对自己的调用")

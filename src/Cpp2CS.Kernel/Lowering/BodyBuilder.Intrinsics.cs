@@ -75,4 +75,41 @@ internal sealed partial class BodyBuilder
             }
         }
     }
+
+    // K13 第 5 条：为每处待证字段访问记录其在访问点之前是否已有声明类型的类初始化依据（共用 HasClassInitEvidence，且不以自身作证）。
+    private void AnnotatePendingAccesses(IReadOnlyList<ManagedBlock> blocks)
+    {
+        foreach (var block in blocks)
+        {
+            var statements = (List<ManagedStatement>)block.Statements;
+            Block? source = null;
+            for (var i = 0; i < statements.Count; i++)
+            {
+                var statement = statements[i];
+                if (!PendingAccess.In(statement)) continue;
+                source ??= analysis.Function.Blocks.First(b => b.Start == block.Address);
+                var stmtIndex = source.Statements.FindIndex(s => s.Address == statement.Address);
+                if (stmtIndex < 0 && statement.Address == source.End && statement is ManagedJump)
+                    stmtIndex = source.Statements.Count;
+
+                bool OwnerInitialized(TypeRef owner, ulong pendingAddress) =>
+                    oracle.HasClassInitEvidenceAtSite(owner, source, stmtIndex, pendingAddress);
+
+                ManagedValue Annotate(ManagedValue value)
+                {
+                    var mapped = ManagedValues.Map(value, Annotate);
+                    return mapped switch
+                    {
+                        FieldValue { Pending: { } pending } field =>
+                            field with { Pending = pending with { OwnerInitialized = OwnerInitialized(field.Field.DeclaringType, pending.Address) } },
+                        StaticFieldValue { Pending: { } pending } field =>
+                            field with { Pending = pending with { OwnerInitialized = OwnerInitialized(field.Field.DeclaringType, pending.Address) } },
+                        _ => mapped,
+                    };
+                }
+
+                statements[i] = ManagedValues.Map(statement, Annotate, Annotate);
+            }
+        }
+    }
 }

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Security.Cryptography;
 using Cpp2CS.Facts;
+using Cpp2CS.Kernel.Inlining;
 using static Cpp2CS.Pipeline.RecoveryReport;
 
 namespace Cpp2CS.Pipeline;
@@ -132,6 +133,9 @@ internal static class ReportStage
                     explicitInitializations = status == "emitted" && result.Body is { } emittedBody ? CountExplicitInitializations(emittedBody) : (int?)null,
                     explicitBarriers = status == "emitted" && result.Body is { } barrierBody
                         ? barrierBody.Blocks.Sum(b => b.Statements.Count(s => s is ManagedCall call && call.Invocation.Method.Method == memoryBarrier))
+                        : (int?)null,
+                    foldedAccessors = status == "emitted" && result.Body is { } accessorBody
+                        ? AccessorFolding.CountFoldedAccessors(accessorBody)
                         : (int?)null,
                     statements = result.Body?.Blocks.Sum(b => b.Statements.Count),
                     regions = result.Body?.Regions.Count,
