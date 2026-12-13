@@ -325,7 +325,7 @@ internal static class RegionAnalyzer
                     var eid = index.AddEffect(regionId, rec.ParentBranchRegion, eff, stableKey);
                     result.Add(eff with { Id = eid });
                 }
-                else if (stmt is Opaque or Trap or IndirectJump { Targets.Length: 0 })
+                else if (stmt is Opaque or Trap or IndirectJump { Targets.Length: 0 } or CatchEntry or Rethrow or ContinueUnwind)
                 {
                     if (!inRegion) continue;
                     var stableKey = StableSiteKey.ForBlock(blockG);

@@ -34,7 +34,7 @@ internal sealed partial class BodyBuilder
     /// <summary>清零序列的整体写入计划（<see cref="ZeroPlan"/>）与已经写出的位置。</summary>
     private readonly Dictionary<Store, List<(Location? Place, long Start, long End, Store? Emitter)>> zeroPlans = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<Location> emittedZeros = new(ReferenceEqualityComparer.Instance);
-    private readonly Dictionary<Call, LocalValue> exceptions = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<CatchEntry, LocalValue> exceptions = new(ReferenceEqualityComparer.Instance);
     private IReadOnlyList<ExceptionRegionPlan> regions = [];
     private EffectAnalysis effects = null!;
     private IReadOnlyList<Block> order = [];
@@ -80,8 +80,8 @@ internal sealed partial class BodyBuilder
 
     private LoweredBody LowerBlocks()
     {
-        foreach (var region in regions.Where(r => r.BeginCatch is not null))
-            exceptions[region.BeginCatch!] = NewLocal(types.Corlib("System.Exception"));
+        foreach (var region in regions.Where(r => r.CatchEntry is not null))
+            exceptions[region.CatchEntry!] = NewLocal(types.Corlib("System.Exception"));
         var lowered = new List<(Block Block, List<ManagedStatement> Statements, Terminator? Exit)>();
         var holeRanges = new Dictionary<Block, (int From, int To)>();
         foreach (var block in order)
@@ -175,7 +175,9 @@ internal sealed partial class BodyBuilder
             // 异常边的 φ 赋值放在可能抛出的语句之前：异常离开时局部已持有入边的值。
             if (block.Handler is not null && copies.TryGetValue((block, block.Successors.Count - 1), out var exceptional))
             {
-                var at = statements.FindLastIndex(s => s is ManagedCall or ManagedCheck or ManagedThrow);
+                var at = exit is Statement { Value: ManagedThrow or ManagedRethrow }
+                    ? statements.Count
+                    : statements.FindLastIndex(s => s is ManagedCall or ManagedCheck or ManagedThrow or ManagedRethrow || ManagedEffects.Statement(s).MayThrow);
                 statements.InsertRange(at < 0 ? statements.Count : at, exceptional.Select(c => (ManagedStatement)new ManagedAssignment(block.End, c.Target, c.Value) { ExceptionArrival = true }));
             }
             switch (exit)
@@ -203,10 +205,18 @@ internal sealed partial class BodyBuilder
         }
         foreach (var result in constructions.Where(r => !locals.ContainsKey(r)))
             holes.Add(new RecoveryHole(result.Site.Address, "构造 分配后没有构造函数调用"));
-        var managedRegions = regions.Where(r => reachable.Contains(r.Pad) && r.Try.Any(reachable.Contains)).Select(r => new ManagedRegion(
-            r.Try.Where(reachable.Contains).Select(b => b.Start).ToArray(), r.Pad.Start, r.Handler.Where(reachable.Contains).Select(b => b.Start).ToArray(),
-            r.BeginCatch is { } begin ? exceptions[begin] : null, r.IsCatch ? ManagedRegionKind.Catch : ManagedRegionKind.Fault)).ToArray();
+        var managedRegions = regions
+            .Where(r => reachable.Contains(r.Pad) && r.Try.Any(reachable.Contains))
+            .Select(r => new ManagedRegion(
+                r.Try.Where(reachable.Contains).Select(b => b.Start).ToArray(),
+                r.Pad.Start,
+                r.Handler.Where(reachable.Contains).Select(b => b.Start).ToArray(),
+                r.CatchEntry is { } catchEntry ? exceptions[catchEntry] : null,
+                r.IsCatch ? ManagedRegionKind.Catch : ManagedRegionKind.Fault))
+            .ToArray();
         var body = new ManagedBody(analysis.Method, blocks) { Regions = managedRegions };
+        if (managedRegions.Length > 0 && blocks.Select(b => b.Address).Distinct().Count() == blocks.Count)
+            body = ExceptionEntries.Run(body, () => NewLocal(types.Int32));
         return new(body, holes, new Dictionary<Variable, NativeConstruction>(pendingConstructions), nextLocal)
         {
             HasAmbiguousFoldedCall = ambiguousFoldedBlocks.Any(reachable.Contains),

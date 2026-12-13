@@ -88,7 +88,8 @@ internal sealed class MachineEffects(ValueModel values, TypeOracle oracle)
 
     public static EffectSummary Operation(Stmt statement) => statement switch
     {
-        Define or Phi or Nop or Jump or Branch or Return or IndirectJump => EffectSummary.None,
+        Define or Phi or Nop or Jump or Branch or Return or IndirectJump or CatchEntry => EffectSummary.None,
+        Rethrow or ContinueUnwind => new(EffectKind.None, ExceptionEffect.Any),
         Fence { Kind: FenceKind.FullMemory } => new(EffectKind.Order),
         OrderedAccess m => new((m.Stored is null ? EffectKind.Read : EffectKind.Write) | EffectSummary.MemoryOrdering(m.Order), ExceptionEffect.Any),
         Store => new(EffectKind.Write, ExceptionEffect.Any),

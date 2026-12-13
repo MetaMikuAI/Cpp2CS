@@ -38,41 +38,39 @@ internal sealed partial class BodyBuilder
 
     private int Width(TypeRef type) => types.ValueWidth(type);
 
-    private Dictionary<Call, HashSet<TypeRef>>? caughtTypes;
+    private Dictionary<CatchEntry, HashSet<TypeRef>>? caughtTypes;
 
     /// <summary>
     /// 每个 catch 的异常类型：处理块里对异常对象的类型判断（il2cpp_class_is_assignable_from）的目标类型；
     /// 判断通过后的字段读取按其中在该偏移处有字段的类型解释；没有判断的 catch 不在其中。
     /// </summary>
-    private Dictionary<Call, HashSet<TypeRef>> CaughtTypes()
+    private Dictionary<CatchEntry, HashSet<TypeRef>> CaughtTypes()
     {
         if (caughtTypes is not null) return caughtTypes;
-        var found = new Dictionary<Call, HashSet<TypeRef>>();
+        var found = new Dictionary<CatchEntry, HashSet<TypeRef>>(ReferenceEqualityComparer.Instance);
         foreach (var call in analysis.Function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Where(c => c.Op?.Kind == OpKind.IsAssignableFrom))
         {
             var operands = values.Operands(call);
             if (operands.Count < 3 || SymTable.Resolve(operands[1]) is not EntitySym { Symbol: { Kind: SymbolKind.Class, Value: TypeRef target } }
-                || oracle.ClassOwner(operands[2]) is not { } owner || SymTable.Resolve(owner) is not ReadSym holder
-                || oracle.Decompose(holder.Address) is not (ResultSym { Site: { Op.Kind: OpKind.BeginCatch } begin }, 0, null, _)) continue;
-            if (!found.TryGetValue(begin, out var set)) found[begin] = set = [];
+                || oracle.ClassOwner(operands[2]) is not { } owner || SymTable.Resolve(owner) is not CaughtExceptionSym caught) continue;
+            if (!found.TryGetValue(caught.Site, out var set)) found[caught.Site] = set = [];
             set.Add(target);
         }
         return caughtTypes = found;
     }
 
-    /// <summary>异常包装对象之上的托管异常对象的字段：包装里的指针是被捕获的对象，类型由 catch 的类型判断给出。</summary>
+    /// <summary>被捕获托管异常对象的字段：类型由 catch 内的类型判断给出。</summary>
     private ManagedValue? CaughtFieldRead(ReadSym read, ulong address)
     {
-        if (oracle.Decompose(read.Address) is not (ReadSym holder, var offset, null, _)
-            || oracle.Decompose(holder.Address) is not (ResultSym { Site: { Op.Kind: OpKind.BeginCatch } begin }, 0, null, _)
-            || !exceptions.TryGetValue(begin, out var exception) || !CaughtTypes().TryGetValue(begin, out var tested)) return null;
+        if (oracle.Decompose(read.Address) is not (CaughtExceptionSym caught, var offset, null, _)
+            || !exceptions.TryGetValue(caught.Site, out var exception) || !CaughtTypes().TryGetValue(caught.Site, out var tested)) return null;
         // 被判断的类型中，只有一个在这个偏移处恰有一个字段时，读取按它解释。
         var matches = tested.OfType<DefinitionRef>()
             .Select(t => (Type: t, Field: types.FieldAt(t, offset, read.Width)))
             .Where(m => m.Field is { Path.Count: 1 }).ToArray();
         if (matches.Length != 1) return null;
-        var (caught, (path, fieldType)) = (matches[0].Type, matches[0].Field!.Value);
-        return FieldAccess(new CheckedCastValue(exception, caught), path[0], fieldType, false, address);
+        var (caughtType, (path, fieldType)) = (matches[0].Type, matches[0].Field!.Value);
+        return FieldAccess(new CheckedCastValue(exception, caughtType), path[0], fieldType, false, address);
     }
 
     private static string AccessLocation(Sym address, int width) =>
@@ -92,8 +90,6 @@ internal sealed partial class BodyBuilder
             return Hole(read.Site.Address, TypeOracle.DescribeUnverifiedRead(context), UnresolvedReadType(read), "recovery.GenericContext");
         if (oracle.StackSlotSizeRead(read) is { } layout)
             return Hole(read.Site.Address, $"运行时类 {layout} +0x{oracle.RuntimeLayout.ClassStackSlotSize:x} 的 32 位原生读取未核实", types.UInt32, "recovery.ReadLocation");
-        if (oracle.Decompose(read.Address) is (ResultSym { Site: { Op.Kind: OpKind.BeginCatch } begin }, 0, null, _) && exceptions.TryGetValue(begin, out var exception))
-            return exception;
         if (oracle.ValueTypeFlagsRead(read) is { } classified)
             return Hole(read.Site.Address, $"运行时类 {classified} 的 byval_arg 标志读取未核实", types.UInt32, "recovery.ReadLocation");
         if (CaughtFieldRead(read, address) is { } caught) return caught;

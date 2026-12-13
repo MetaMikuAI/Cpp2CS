@@ -50,8 +50,21 @@ internal sealed partial class BodyBuilder
             case OrderedAccess access:
                 LowerOrdered(access, operands, output);
                 return null;
-            case Define or Phi or Nop or Assign:
+            case Define or Phi or Nop or Assign or CatchEntry:
                 return null;
+            case Rethrow rethrow:
+                {
+                    var enclosing = regions.FirstOrDefault(r => r.Handler.Contains(block));
+                    if (enclosing is not { IsCatch: true, CatchEntry: { } entry })
+                        return Fail(rethrow.Address, "异常 再抛语句不在捕获处理体内", terminal: true);
+                    if (operands.Count > 0 && (SymTable.Resolve(operands[0]) is not CaughtExceptionSym caught || !ReferenceEquals(caught.Site, entry)))
+                        return Fail(rethrow.Address, "异常 再抛对象不是当前捕获处理体的异常对象", terminal: true);
+                    return new Statement(new ManagedRethrow(rethrow.Address));
+                }
+            case ContinueUnwind cu:
+                return regions.FirstOrDefault(r => r.Handler.Contains(block)) is { IsCatch: false }
+                    ? new Statement(new ManagedEndFault(cu.Address))
+                    : Fail(cu.Address, "异常 继续展开语句不在清理处理体内", terminal: true);
             case Fence fence:
                 if (fence.Kind == FenceKind.FullMemory && RuntimeOps.MemoryBarrier(types, fence.Address) is { } barrier)
                 {

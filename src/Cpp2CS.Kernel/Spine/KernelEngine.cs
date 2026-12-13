@@ -55,7 +55,7 @@ public sealed class KernelEngine
         this.types = types;
         this.abi = abi;
 
-        lifter = new FunctionLifter(machine, facts) { InlinesClosures = true };
+        lifter = new FunctionLifter(machine, facts) { InlinesClosures = true, NormalizesExceptions = true };
         var inputLifter = new FunctionLifter(machine, facts);
         calleeInputs = new CalleeInputOracle(facts, abi, inputLifter);
         shapes = new CallShapes(facts, abi, calleeInputs.UnusedInput, m => (entries ??= new MethodEntries(facts, types)).Of(m));

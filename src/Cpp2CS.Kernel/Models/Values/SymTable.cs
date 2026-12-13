@@ -15,6 +15,7 @@ public sealed partial class SymTable
     private readonly Dictionary<Sym, Sym> interned = [];
     private readonly Dictionary<(CallSite, int), ResultSym> results = [];
     private readonly Dictionary<(CallSite, int), OutSym> outs = [];
+    private readonly Dictionary<CatchEntry, CaughtExceptionSym> caught = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<(Stmt, int), ReadSym> reads = new(new SiteComparer());
     private readonly Dictionary<object, PhiSym> phis = [];
     private readonly Dictionary<(PhiSym, int, int), PhiSym> projections = [];
@@ -64,6 +65,12 @@ public sealed partial class SymTable
     public OutSym Out(Call site, int argument, int width)
     {
         if (!outs.TryGetValue((site.Site, argument), out var sym)) outs[(site.Site, argument)] = sym = Fresh(new OutSym(site, argument, width));
+        return sym;
+    }
+
+    public CaughtExceptionSym Caught(CatchEntry site)
+    {
+        if (!caught.TryGetValue(site, out var sym)) caught[site] = sym = Fresh(new CaughtExceptionSym(site, site.Target.Width));
         return sym;
     }
 

@@ -30,7 +30,7 @@ internal static class PathSplitting
         {
             return Demands(model, oracle).Where(b => b != function.EntryBlock && b.Handler is null && !b.IsLandingPad && b.Predecessors.Count >= 2
                 && b.Statements.Count <= MaxStatements && b.Predecessors.Count * b.Statements.Count <= MaxCopiedStatements && b.Predecessors.Distinct().Count() == b.Predecessors.Count && !b.Successors.Contains(b)
-                && b.Statements.All(s => s is not OrderedAccess && (!function.Range.HasExceptionRegions || function.Range.ExceptionTargetAt(s.Address) == default))
+                && b.Statements.All(s => s is not (OrderedAccess or CatchEntry or Rethrow or ContinueUnwind) && (!function.Range.HasExceptionRegions || function.Range.ExceptionTargetAt(s.Address) == default))
                 && b.Predecessors.All(p => CanCopyFrom(p, b))).ToArray();
         }
         finally { oracle.MergedAddresses = previous; }

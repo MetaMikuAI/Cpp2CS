@@ -98,6 +98,13 @@ public sealed class OutSym(Call site, int argument, int width) : Sym(width)
     public override string ToString() => $"out{(Argument == MachineSignature.ReturnIndex ? "ret" : Argument.ToString())}@{Site.Address:x}";
 }
 
+/// <summary>异常捕获入口（W7 归一 <see cref="CatchEntry"/>）交付的被接住托管异常对象。</summary>
+public sealed class CaughtExceptionSym(CatchEntry site, int width) : Sym(width)
+{
+    public CatchEntry Site { get; } = site;
+    public override string ToString() => $"caught@{Site.Address:x}";
+}
+
 /// <summary>某程序点对内存的一次读取。Site 是读取所在语句，Ordinal 区分同一语句中的多次读取。</summary>
 public sealed class ReadSym(Stmt site, int ordinal, Sym address, int width, MemoryOrder order) : Sym(width)
 {

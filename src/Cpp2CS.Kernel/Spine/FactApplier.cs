@@ -2769,7 +2769,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                         fence.Address,
                         OrderedKind: OrderedAccessKind.Fence));
                 }
-                else if (stmt is Opaque or Trap or IndirectJump { Targets.Length: 0 })
+                else if (stmt is Opaque or Trap or IndirectJump { Targets.Length: 0 } or CatchEntry or Rethrow or ContinueUnwind)
                 {
                     if (!inRegion) continue;
                     effects.Add(new ObservedRegionEffect(
@@ -3573,7 +3573,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             return false;
         }
         if (joinG.Statements.Count > SplitMaxStatements) { reason = "合流块语句数超出复制预算"; return false; }
-        if (joinG.Statements.Any(s => s is OrderedAccess || (graphG.Range.HasExceptionRegions && graphG.Range.ExceptionTargetAt(s.Address) != default)))
+        if (joinG.Statements.Any(s => s is OrderedAccess or CatchEntry or Rethrow or ContinueUnwind || (graphG.Range.HasExceptionRegions && graphG.Range.ExceptionTargetAt(s.Address) != default)))
         {
             reason = "合流块含受异常保护或有序访存语句";
             return false;

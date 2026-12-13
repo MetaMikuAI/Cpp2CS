@@ -94,6 +94,8 @@ internal sealed partial class BodyBuilder
                 return new AddressValue(CellLocal(local));
             case LocalSym local when analysis.Memory.Find(local.Space, local.Offset, 1) is { Promoted: false } && oracle.Locate(local, 8) is { } place:
                 return LocationAddress(place, address);
+            case CaughtExceptionSym caught when exceptions.TryGetValue(caught.Site, out var exception):
+                return Coerce(exception, expected, address);
             case ResultSym or OutSym:
                 return Hole(address, $"值 {sym}", expected, "recovery.CallReturn", required: sym);
             case UndefSym:

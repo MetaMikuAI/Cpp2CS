@@ -99,7 +99,7 @@ internal sealed partial class CilBodyWriter
                     for (var i = 0; i < cases.Length; i++) { il.Append(cases[i]); Edge(w.Cases[i]); }
                     break;
                 }
-            case ManagedThrow { PreserveStackTrace: false } t:
+            case ManagedThrow t:
                 Value(t.Exception);
                 il.Emit(OpCodes.Throw);
                 if (t.FromNullReferenceHelper) symbols.ImplicitNullThrows.Add(body.Instructions[^1]);

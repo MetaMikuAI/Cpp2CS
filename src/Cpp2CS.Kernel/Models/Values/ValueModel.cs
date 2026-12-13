@@ -193,6 +193,9 @@ public sealed partial class ValueModel
             case Define define:
                 values[define.Target] = list[0];
                 break;
+            case CatchEntry catchEntry:
+                values[catchEntry.Target] = Syms.Caught(catchEntry);
+                break;
             case Call call:
                 {
                     var arguments = list.AsSpan(1, call.Arguments.Length).ToArray();

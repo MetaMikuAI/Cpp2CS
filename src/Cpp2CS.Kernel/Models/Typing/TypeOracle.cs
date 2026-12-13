@@ -496,7 +496,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                 return output.Argument == MachineSignature.ReturnIndex ? callee.Concrete(callee.Method.ReturnType)
                     : output.Argument == -1 && callee.Method.Owner.IsValueType ? callee.DeclaringType
                     : (output.Argument < 0 ? null : callee.Concrete(callee.Method.Parameters[output.Argument].Type)) is ByRefRef byRef ? byRef.Element : null;
-            case ReadSym read when Decompose(read.Address) is (ResultSym { Site.Op.Kind: OpKind.BeginCatch }, 0, null, _):
+            case CaughtExceptionSym:
                 return types.Corlib("System.Exception");
             case ReadSym read:
                 return ReadChoices(read)?[0].Place.Type ?? Locate(read.Address, read.Width)?.Type;

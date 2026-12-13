@@ -1,31 +1,7 @@
 using Cpp2CS.Ir;
 using Cpp2CS.Kernel.Models;
-using Cpp2CS.Machine.Flow;
 
 namespace Cpp2CS.Kernel.Lowering;
-
-/// <summary>
-/// 异常区域计划的最小契约（P5.2 接入完整 Itanium 异常区域与 finally 前，
-/// 不含异常区域的方法返回空区域集合 + 逆后序，含异常区域的方法明确报洞）。
-/// </summary>
-internal sealed record ExceptionRegionPlan(
-    Block Pad,
-    HashSet<Block> Try,
-    HashSet<Block> Handler,
-    Call? BeginCatch,
-    bool IsCatch);
-
-internal sealed record ExceptionPlan(IReadOnlyList<ExceptionRegionPlan> Regions, IReadOnlyList<Block> Order);
-
-internal static class ExceptionRegions
-{
-    public static RecoveryResult<ExceptionPlan> Build(MachineFunction function)
-    {
-        if (function.Range.HasExceptionRegions || function.Range.ExceptionHandler is not null || function.Blocks.Any(b => b.Handler is not null || b.IsLandingPad))
-            return RecoveryDiagnostics.Fail(function.Entry, "异常区域尚未接入（待 P5.2/P6.2 实现）", rule: "ExceptionRegions");
-        return new ExceptionPlan([], MachineFunction.ReversePostorder(function.EntryBlock, out _));
-    }
-}
 
 /// <summary>
 /// 下降阶段的成员访问权限查询（对应 P5.1 完整内联逆之前的无内联访问边界）。
