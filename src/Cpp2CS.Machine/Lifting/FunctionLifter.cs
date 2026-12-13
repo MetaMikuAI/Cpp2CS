@@ -32,92 +32,49 @@ public sealed class FunctionLifter
         this.calls = calls ?? facts.CallModel;
     }
 
-    /// <summary>恢复方法体（帧内存交给恢复层时）把外提的闭包函数展开回调用方；事实层的分析只看函数本身，不展开。</summary>
+    /// <summary>恢复方法体（帧内存交给恢复层时）把没有登记入口的直接调用目标展开回调用方；事实层的分析只看函数本身，不展开。</summary>
     public bool InlinesClosures { get; init; }
 
-    private readonly Dictionary<ulong, bool> closures = [];
-    private readonly Dictionary<ulong, bool> outlined = [];
-    private const int OutlinedHelperBytes = 96;
-
-    /// <summary>
-    /// 闭包函数：没有任何元数据或运行时依据的函数，入口只读第一个实参，而且只把它当作基址访问内存。
-    /// 带额外实参的（如共享泛型的 MethodInfo）是普通方法，不算。
-    /// </summary>
-    private bool IsClosure(ulong target)
-    {
-        if (closures.TryGetValue(target, out var known)) return known;
-        closures[target] = false;
-        return closures[target] = ClosureShape(target);
-    }
-
-    /// <summary>
-    /// codegen 内联成员函数的外提副本：没有任何元数据或运行时依据，不引用元数据或全局数据，很小，
-    /// 其中的调用只有写屏障、实例检查和抛出。真正的托管方法即使未注册也要读元数据槽或调用其他方法，不符合这个形态。
-    /// 经 FieldInfo 写字段的模板由恢复层按字段地址展开，不在这里处理。
-    /// </summary>
-    private bool IsOutlinedHelper(ulong target)
-    {
-        if (outlined.TryGetValue(target, out var known)) return known;
-        return outlined[target] = OutlinedHelperShape(target);
-    }
+    private readonly Dictionary<ulong, bool> inlineable = [];
+    // 可行性门槛：防大型函数造成代码膨胀或控制流块数爆炸。
+    private const ulong MaxInlineBytes = 768;
+    private const int MaxInlineBlocks = 48;
 
     public CallSignature? Signature(ulong target) => facts.Signature(target);
 
-    private bool OutlinedHelperShape(ulong target)
+    /// <summary>
+    /// 按代码对象身份判定可否展开：目标是代码目录中某个托管/运行时区函数的精确起点，
+    /// 既不是登记的托管方法、也不是已知辅助函数、导入或栈探测桩，也不是共享字段写模板。
+    /// 形态条件仅作可行性门槛：自有异常表、超限体积/块数、CFG 问题、不透明语句、内存屏障与部分保留寄存器写入均不展开。
+    /// </summary>
+    private bool CanInlineTarget(ulong target)
     {
-        if (facts.Code.RegionOf(target) is not (CodeRegion.Managed or CodeRegion.Runtime) || facts.HasKnownCallIdentity(target)
-            || facts.Code.At(target) is not { ExceptionRegions.Length: 0, Size: <= OutlinedHelperBytes } range || range.Start != target
-            || facts.IsSharedFieldWriteTemplate(target)) return false;
-        if (Machine.HasGlobalDataReference(range.Start, range.End)) return false;
-        var inner = cfg.Build(target);
-        if (!CanInline(inner)) return false;
-        var called = inner.Blocks.SelectMany(b => b.Statements).OfType<Call>().ToArray();
-        return called.Length > 0 && called.All(c => c.Target is Const callee && facts.Helpers.At(callee.Value)?.Kind
-            is HelperKind.WriteBarrier or HelperKind.IsInst or HelperKind.Throw or HelperKind.GetException or HelperKind.Raise);
+        if (inlineable.TryGetValue(target, out var known)) return known;
+        inlineable[target] = false;
+        return inlineable[target] = CheckInlineTarget(target);
     }
 
-    private bool ClosureShape(ulong target)
+    private bool CheckInlineTarget(ulong target)
     {
-        // lambda 这类模板实例可能与 libil2cpp 同段，不能按代码区区分；已知的 helper 和导入都不算。
-        if (facts.Code.RegionOf(target) is not (CodeRegion.Managed or CodeRegion.Runtime) || facts.HasKnownCallIdentity(target)
-            || facts.Code.At(target) is not { } range || range.Start != target) return false;
-        if (!CanInline(cfg.Build(target))) return false;
-        var lifted = Lift(target);
-        if (!lifted.Succeeded) return false;
-        var convention = Machine.Convention;
-        var first = convention.IntegerArguments[0];
-        var others = convention.IntegerArguments.Skip(1).Concat(convention.FloatArguments).ToHashSet();
-        static Storage? Input(Expr value) => value switch
-        {
-            Entry entry => entry.Storage,
-            Use { Variable: { Version: 0 } variable } => variable.Storage,
-            _ => null,
-        };
-        bool IsBase(Expr value) => Input(value) == first || value is Binary { Op: BinOp.Add, Right: Const } offset && Input(offset.Left) == first;
-        var bases = 0;
-        var inputs = 0;
-        foreach (var block in lifted.Function.Blocks)
-            foreach (var statement in block.Statements)
+        if (facts.Code.At(target) is not { } range || range.Start != target) return false;
+        if (range.Region is not (CodeRegion.Managed or CodeRegion.Runtime) || range.Import is not null) return false;
+        if (facts.HasKnownCallIdentity(target) || Machine.StackGuard.IsStackProbe(target) || facts.IsSharedFieldWriteTemplate(target)) return false;
+        if (range.HasExceptionRegions || range.ExceptionHandler is not null) return false;
+        if (range.Size > MaxInlineBytes) return false;
+        var callee = cfg.Build(target);
+        EliminateConstantStackProbes(callee, Machine.StackGuard, Machine.Convention.StackPointer);
+        if (callee.Problems.Count > 0 || callee.Blocks.Count > MaxInlineBlocks) return false;
+        foreach (var block in callee.Blocks)
+            foreach (var stmt in block.Statements)
             {
-                if (statement is Store store && IsBase(store.Target)) bases++;
-                // 闭包只消费捕获区基址。转传给内部调用的入口值也需核对，包含尚未证明未读的隐藏参数。
-                foreach (var node in ExprMap.Operands(statement).SelectMany(ExprMap.Walk))
-                {
-                    if (node is Load load && IsBase(load.Address)) bases++;
-                    if (Input(node) is not { } input) continue;
-                    if (others.Contains(input)) return false;
-                    if (input == first) inputs++;
-                }
+                if (stmt is Opaque or Fence) return false;
+                if (stmt.RegisterWrite is { } write && Machine.Convention.LowHalfPreserved.Contains(write)) return false;
             }
-        return inputs > 0 && inputs == bases;
+        return true;
     }
 
     /// <summary>是否做帧槽提升（默认是）；环境变量 CPP2CS_FRAME_SLOTS=off 时关闭，用于对比与排查。</summary>
     public bool PromoteFrameSlots => facts.PromoteFrameSlots;
-
-    // 展开副本能够重命名完整保留的寄存器；部分保留寄存器的写入仍须跨异常出口还原。
-    private bool CanInline(MachineFunction callee) => callee.Problems.Count == 0 && !callee.Blocks
-        .SelectMany(b => b.Statements).OfType<Assign>().Any(a => Machine.Convention.LowHalfPreserved.Contains(a.Target));
 
     public IInstructionLifter Machine { get; }
     public ICallModel Calls => calls;
@@ -134,8 +91,9 @@ public sealed class FunctionLifter
 
     public LiftedFunction Lift(MachineFunction function, Expr? returnValue, ReturnPiece[]? returnPieces, bool simplify, bool promoteFrameSlots)
     {
-        if (InlinesClosures && !promoteFrameSlots) new ClosureInlining(cfg, IsClosure, IsOutlinedHelper, Machine.Convention).Run(function);
         EliminateConstantStackProbes(function, Machine.StackGuard, Machine.Convention.StackPointer);
+        if (InlinesClosures && !promoteFrameSlots)
+            new ClosureInlining(cfg, CanInlineTarget, Machine.Convention, Machine.ImageContract.DataLayout, Machine.StackGuard).Run(function);
         var errors = Lowering.BuildRegisters(function, Machine.Convention, calls, out var dominators, returnValue, returnPieces);
         if (errors.Count > 0) return new(function, errors.Select(e => "构建: " + e).ToList());
         // 参数使用证明需要原始 SSA，不能先删除未使用的读取或简化分支。
@@ -177,7 +135,7 @@ public sealed class FunctionLifter
     /// 仅当调用前承载帧大小的寄存器在同一基本块中确定为正整数常量，且紧随其后即为 sp = sp - sizeReg 的帧分配时，
     /// 将探测调用替换为 Nop（不产生调用事件）；动态栈分配保持原调用留洞。
     /// </summary>
-    private static void EliminateConstantStackProbes(MachineFunction function, IStackGuardContract stackGuard, Storage stackPointer)
+    internal static void EliminateConstantStackProbes(MachineFunction function, IStackGuardContract stackGuard, Storage stackPointer)
     {
         if (stackGuard.StackProbeSizeRegister is not { } sizeReg)
             return;

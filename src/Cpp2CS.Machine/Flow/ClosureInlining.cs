@@ -1,20 +1,27 @@
+using System.Collections.Immutable;
 using Cpp2CS.Ir;
+using Cpp2CS.Machine.Lifting;
 
 namespace Cpp2CS.Machine.Flow;
 
 using Storage = Cpp2CS.Ir.Storage;
 
 /// <summary>
-/// IL2CPP 把 finally 写成按引用捕获局部的 lambda（<c>il2cpp::utils::Finally([&amp;]{...})</c>）。clang 不内联时，闭包留在调用方的栈上，
-/// 其中存着被捕获局部的地址，lambda 成为一个没有元数据的函数。这些局部因此看起来地址逃逸，方法里对它们的读写都无法恢复。
-/// 这里在 SSA 之前把这种调用展开回调用方：机器语义不变，SP 相对的访问落到调用方的帧下方，闭包内容经帧转发回到被捕获的局部。
-/// 被调函数里的调用抛出异常时，在它自己的 try 内进入它的落地块（finally 体里的 catch），其余进入调用点的落地块。
-/// 展开器在异常离开被调函数时恢复 SP 和被调用者保存的寄存器，正常返回时被调函数自己恢复它们，
-/// 所以调用方在任何出口看到的都是调用前的值：副本里写这些寄存器的地方改用专属的临时存储，调用方的寄存器不变。
-/// codegen 头文件里的内联成员函数（Array::SetAt、ArrayElementTypeCheck）clang 不内联时同样成为没有元数据的函数，
-/// 展开方式相同；展开之后与内联的形式一致，由 L2 按运行时操作恢复。
+/// 在寄存器 SSA 之前把没有登记托管入口、也不是已知辅助函数/导入的直接调用与尾调用目标克隆回调用方。
+/// 克隆保留精确的机器语义：
+/// 1. 栈指针：返回地址压栈的 ABI 在普通直接调用处显式下调一个指针宽度，使被调方的归位空间与栈实参偏移落到调用方帧的对应槽；
+///    被调方内部的尾调用在转为普通调用时把栈指针补回一个指针宽度，与调用前栈顶一致；尾调用自身不压栈。
+/// 2. 被调用者保存寄存器（含完整保留的整数与向量寄存器）以及链接寄存器：改用按原宽度的专属临时存储，调用方原寄存器在任意出口保持不变。
+/// 3. 控制流：普通调用下被调方的返回与可返回尾调用接入续接块，不返回尾调用保持终结且不接续接块；
+///    调用点为尾调用时保留被调方的返回与尾调用；调用点为不返回直接调用时仅在被调方无任何返回路径时展开。
+/// 4. 递归与规模限制：按调用链祖先集合禁止直接或间接递归，限制嵌套深度与总新增块数。
 /// </summary>
-internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosure, Func<ulong, bool> isOutlined, CallingConvention convention)
+internal sealed class ClosureInlining(
+    CfgBuilder cfg,
+    Func<ulong, bool> canInline,
+    CallingConvention convention,
+    TargetDataLayout layout,
+    IStackGuardContract stackGuard)
 {
     private const int MaxDepth = 3;
     private const int MaxBlocks = 4096;
@@ -29,102 +36,159 @@ internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosur
     {
         nextLabel = MachineFunction.SyntheticLabels(function.Blocks);
         var depth = new Dictionary<Block, int>();
+        var ancestors = new Dictionary<Block, ImmutableHashSet<ulong>>();
+        var rootAncestors = ImmutableHashSet.Create(function.Entry);
         var added = 0;
         var changed = false;
         var work = new Stack<Block>(function.Blocks);
+        foreach (var b in function.Blocks) ancestors[b] = rootAncestors;
+
         while (work.TryPop(out var block))
         {
             var level = depth.GetValueOrDefault(block);
             if (level >= MaxDepth || added >= MaxBlocks) continue;
-            bool Candidate(Stmt statement) => statement is Call { Kind: CallKind.Direct, DoesNotReturn: false, Target: Const target }
-                && target.Value != function.Entry && (isOutlined(target.Value) || isClosure(target.Value));
-            var index = block.Statements.FindIndex(Candidate);
-            while (index >= 0 && !isOutlined(((Const)((Call)block.Statements[index]).Target).Value) && !StackAddressInFirstArgument(block, index))
-                index = block.Statements.FindIndex(index + 1, Candidate);
-            if (index < 0) continue;
-            var call = (Call)block.Statements[index];
-            var callee = cfg.Build(((Const)call.Target).Value);
-            if (callee.Problems.Count > 0) continue;
-            var (blocks, continuation) = Inline(block, index, callee);
-            added += blocks.Count;
-            changed = true;
-            function.Blocks.AddRange(blocks);
-            function.Blocks.Add(continuation);
-            depth[continuation] = level;
-            foreach (var clone in blocks) depth[clone] = level + 1;
-            work.Push(continuation);
-            foreach (var clone in blocks) work.Push(clone);
+            var active = ancestors.GetValueOrDefault(block, rootAncestors);
+
+            var inlined = false;
+            for (var index = 0; index < block.Statements.Count; index++)
+            {
+                if (block.Statements[index] is not Call { Target: Const target } call) continue;
+                if (active.Contains(target.Value)) continue;
+
+                var isDirect = call.Kind == CallKind.Direct;
+                var isTail = call.Kind == CallKind.Tail;
+                if (!isDirect && !isTail) continue;
+                if (isTail && (index != block.Statements.Count - 1 || block.NormalSuccessorCount != 0 || block.Handler is not null)) continue;
+                if (isDirect && call.DoesNotReturn && (index != block.Statements.Count - 1 || block.NormalSuccessorCount != 0)) continue;
+                if (!canInline(target.Value)) continue;
+
+                var callee = cfg.Build(target.Value);
+                FunctionLifter.EliminateConstantStackProbes(callee, stackGuard, convention.StackPointer);
+                if (callee.Problems.Count > 0) continue;
+                if (isDirect && call.DoesNotReturn && !CalleeNeverReturns(callee)) continue;
+
+                var (blocks, continuation) = Inline(block, index, callee);
+                added += blocks.Count;
+                changed = true;
+                var nextAncestors = active.Add(target.Value);
+                function.Blocks.AddRange(blocks);
+                if (continuation is not null)
+                {
+                    function.Blocks.Add(continuation);
+                    depth[continuation] = level;
+                    ancestors[continuation] = active;
+                    work.Push(continuation);
+                }
+                foreach (var clone in blocks)
+                {
+                    depth[clone] = level + 1;
+                    ancestors[clone] = nextAncestors;
+                    work.Push(clone);
+                }
+                inlined = true;
+                break;
+            }
+            if (inlined) continue;
         }
         if (changed) function.Renumber();
     }
 
-    /// <summary>调用时第一个实参是栈地址：调用之前最近一次写入它的是 SP 或帧指针加常量（可经同块的另一个寄存器）。沿唯一前驱回溯，遇到调用为止。</summary>
-    private bool StackAddressInFirstArgument(Block block, int call)
+    private bool CalleeNeverReturns(MachineFunction callee)
     {
-        var at = block;
-        var end = call;
-        for (var steps = 0; steps < 4; steps++)
-        {
-            for (var i = end - 1; i >= 0; i--)
+        foreach (var block in callee.Blocks)
+            foreach (var stmt in block.Statements)
             {
-                if (at.Statements[i] is Call) return false;
-                if (at.Statements[i] is Assign assign && assign.Target == convention.IntegerArguments[0]) return IsStackAddress(assign.Value, at, i);
+                if (stmt is Return) return false;
+                if (stmt is Call { Kind: CallKind.Tail or CallKind.TailIndirect } tail && !IsNoReturnCall(tail)) return false;
             }
-            if (at.Predecessors is not [var predecessor]) return false;
-            at = predecessor;
-            end = at.Statements.Count;
-        }
-        return false;
+        return true;
     }
 
-    private bool IsStackAddress(Expr value, Block block, int before) => value switch
-    {
-        Read { Storage: var storage } when storage == convention.StackPointer || storage == convention.FramePointer => true,
-        Read { Storage: var storage } => Definition(storage, block, before) is var (source, at) && IsStackAddress(source, block, at),
-        Binary { Op: BinOp.Add or BinOp.Sub, Right: Const } binary => IsStackAddress(binary.Left, block, before),
-        _ => false,
-    };
+    private bool IsNoReturnCall(Call call) =>
+        call is { Kind: CallKind.Direct or CallKind.Tail, Target: Const target } && cfg.NoReturn.IsNoReturn(target.Value)
+        || call is { Kind: CallKind.Indirect or CallKind.TailIndirect, Target: Load { Address: Const slot } } && cfg.NoReturn.IsNoReturnImportSlot(slot.Value);
 
-    /// <summary>同块内 before 之前对存储的最近一次写入；其间有调用时不成立。</summary>
-    private static (Expr Value, int Index)? Definition(Storage storage, Block block, int before)
-    {
-        for (var i = before - 1; i >= 0; i--)
-        {
-            var statement = block.Statements[i];
-            if (statement is Call) return null;
-            if (statement.RegisterWrite == storage) return statement is Assign assign ? (assign.Value, i) : null;
-        }
-        return null;
-    }
-
-    /// <summary>把 block 中 index 处的调用换成 callee 的一份副本。返回新块与调用之后的续接块。</summary>
-    private (List<Block> Blocks, Block Continuation) Inline(Block block, int index, MachineFunction callee)
+    /// <summary>把 block 中 index 处的调用换成 callee 的一份副本。返回新块与可选的续接块。</summary>
+    private (List<Block> Blocks, Block? Continuation) Inline(Block block, int index, MachineFunction callee)
     {
         var call = (Call)block.Statements[index];
+        var callerIsTail = call.Kind == CallKind.Tail;
+        var hasContinuation = call.Kind == CallKind.Direct && !call.DoesNotReturn;
         var handler = block.Handler;
-        var continuation = Fresh(block.End);
-        continuation.Statements = [.. block.Statements.Skip(index + 1)];
+        Block? continuation = null;
 
-        // 调用之后的语句和原有的正常后继归续接块；异常边属于这次调用，由副本里的调用继承。
-        var normal = block.NormalSuccessors.ToArray();
         if (handler is not null) MachineFunction.RemoveEdgeAt(block, block.Successors.Count - 1);
-        foreach (var successor in normal)
+        if (hasContinuation)
         {
-            successor.Predecessors[successor.Predecessors.IndexOf(block)] = continuation;
-            continuation.Successors.Add(successor);
+            continuation = Fresh(block.End);
+            continuation.Statements = [.. block.Statements.Skip(index + 1)];
+
+            // 调用之后的语句和原有的正常后继归续接块；异常边属于这次调用，由副本里的调用继承。
+            var normal = block.NormalSuccessors.ToArray();
+            foreach (var successor in normal)
+            {
+                successor.Predecessors[successor.Predecessors.IndexOf(block)] = continuation;
+                continuation.Successors.Add(successor);
+            }
         }
         block.Successors.Clear();
         block.Statements.RemoveRange(index, block.Statements.Count - index);
 
-        // 副本写的 SP 和被调用者保存寄存器换成专属存储，入口时取调用方的值。
-        var renamed = callee.Blocks.SelectMany(b => b.Statements).Select(s => s.RegisterWrite).OfType<Storage>()
-            .Where(t => t == convention.StackPointer || convention.PreservedIntegers.Contains(t))
-            .Distinct().ToDictionary(t => t, _ => Storage.Temp(temporaries++));
-        foreach (var (register, temporary) in renamed) block.Statements.Add(new Assign(call.Address, temporary, new Read(register, register.Width)));
-        var movesStack = renamed.TryGetValue(convention.StackPointer, out var stack);
+        // 收集副本写入（及读取链接寄存器）的存储单元，按实际位宽分配专属临时存储。
+        var sp = convention.StackPointer;
+        var pushesReturnAddress = convention.ReturnAddressOnStack && call.Kind == CallKind.Direct;
+        var written = new HashSet<Storage>();
+        var touchesLink = false;
+        var returnLink = convention.ReturnLink;
+        foreach (var b in callee.Blocks)
+            foreach (var s in b.Statements)
+            {
+                if (s.RegisterWrite is { } w)
+                {
+                    written.Add(w);
+                    if (returnLink is { } rl && w == rl) touchesLink = true;
+                }
+                if (returnLink is { } link && !touchesLink
+                    && ExprMap.Operands(s).SelectMany(ExprMap.Walk).Any(e => e is Read r && r.Storage == link))
+                    touchesLink = true;
+            }
+
+        var renamed = new Dictionary<Storage, Storage>();
+        var movesStack = pushesReturnAddress || call.StackPointer is not null || written.Contains(sp);
+        Storage stack = default;
+        if (movesStack)
+        {
+            stack = new Storage(Bank.Temp, temporaries++, sp.Width);
+            renamed[sp] = stack;
+            var callerSp = call.StackPointer ?? new Read(sp, sp.Width);
+            Expr initialSp = pushesReturnAddress
+                ? new Binary(BinOp.Sub, callerSp, Expr.C((ulong)layout.PointerSize, sp.Width), sp.Width)
+                : callerSp;
+            block.Statements.Add(new Assign(call.Address, stack, initialSp));
+        }
+        foreach (var register in written)
+        {
+            if (register == sp) continue;
+            if (!convention.PreservedIntegers.Contains(register) && !convention.PreservedVectors.Contains(register)) continue;
+            var temporary = new Storage(Bank.Temp, temporaries++, register.Width);
+            renamed[register] = temporary;
+            block.Statements.Add(new Assign(call.Address, temporary, new Read(register, register.Width)));
+        }
+        if (returnLink is { } linkReg && touchesLink)
+        {
+            var linkTemp = new Storage(Bank.Temp, temporaries++, linkReg.Width);
+            renamed[linkReg] = linkTemp;
+            Expr initialLink = call.Kind == CallKind.Direct
+                ? Expr.C(call.Address, linkReg.Width)
+                : new Read(linkReg, linkReg.Width);
+            block.Statements.Add(new Assign(call.Address, linkTemp, initialLink));
+        }
+
         Stmt Rename(Stmt statement)
         {
-            var mapped = renamed.Count == 0 ? statement : ExprMap.MapOperands(statement, e => ExprMap.Map(e, v => v is Read read && renamed.TryGetValue(read.Storage, out var temporary) ? new Read(temporary, read.Width) : null));
+            var mapped = renamed.Count == 0
+                ? statement
+                : ExprMap.MapOperands(statement, e => ExprMap.Map(e, v => v is Read read && renamed.TryGetValue(read.Storage, out var temporary) ? new Read(temporary, read.Width) : null));
             if (mapped.RegisterWrite is not { } result || !renamed.TryGetValue(result, out var target)) return mapped with { };
             return mapped switch
             {
@@ -138,13 +202,31 @@ internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosur
             var copy = ((Call)Rename(original)).Duplicate();
             return movesStack ? copy with { StackPointer = new Read(stack, stack.Width) } : copy;
         }
+        Call CopiedConvertedTail(Block targetBlock, Call tail)
+        {
+            var copy = ((Call)Rename(tail)).Duplicate() with
+            {
+                Kind = tail.Kind == CallKind.Tail ? CallKind.Direct : CallKind.Indirect,
+            };
+            if (!movesStack) return copy;
+            if (!pushesReturnAddress) return copy with { StackPointer = new Read(stack, stack.Width) };
+            // 返回地址在栈上的 ABI：被调方尾跳时栈顶停在压入返回地址处，转为普通调用时补回调用前栈顶。
+            var preCallSp = new Storage(Bank.Temp, temporaries++, sp.Width);
+            targetBlock.Statements.Add(new Assign(tail.Address, preCallSp,
+                new Binary(BinOp.Add, new Read(stack, stack.Width), Expr.C((ulong)layout.PointerSize, sp.Width), sp.Width)));
+            return copy with { StackPointer = new Read(preCallSp, preCallSp.Width) };
+        }
+
         var clones = callee.Blocks.ToDictionary(b => b, b =>
         {
             var clone = Fresh(b.End);
             clone.IsLandingPad = b.IsLandingPad;
             return clone;
         });
-        var starts = callee.Blocks.ToDictionary(b => b.Start, b => clones[b].Start);
+        // 入口处于环上时，CfgBuilder 会插入与循环头同 Start 的空前置块；后遍历覆盖确保跳转指向循环头，入口边进入前置块。
+        var starts = new Dictionary<ulong, ulong>(callee.Blocks.Count);
+        foreach (var b in callee.Blocks) starts[b.Start] = clones[b].Start;
+
         var created = new List<Block>();
         foreach (var original in callee.Blocks)
         {
@@ -162,12 +244,27 @@ internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosur
                         current.Statements.Add(Rename(selector with { Value = Expr.C(unchecked((ulong)filter), selector.Value.Width) }));
                         break;
                     case Return:
-                        Link(current, continuation);
+                        if (callerIsTail) current.Statements.Add(Rename(statements[i]));
+                        else Link(current, continuation!);
                         break;
                     case Call { Kind: CallKind.Tail or CallKind.TailIndirect } tail:
-                        // 尾调用返回到被调函数的调用者，也就是这里的续接点。
-                        current = Called(current, Copied(tail) with { Kind = tail.Kind == CallKind.Tail ? CallKind.Direct : CallKind.Indirect }, thrown, created);
-                        Link(current, continuation);
+                        if (callerIsTail)
+                        {
+                            current.Statements.Add(Copied(tail));
+                        }
+                        else if (IsNoReturnCall(tail) || continuation is null)
+                        {
+                            var converted = CopiedConvertedTail(current, tail) with { DoesNotReturn = true };
+                            current = Terminal(current, converted, thrown);
+                        }
+                        else
+                        {
+                            var converted = CopiedConvertedTail(current, tail);
+                            current = thrown is null
+                                ? Append(current, converted)
+                                : Called(current, converted, thrown, created);
+                            Link(current, continuation);
+                        }
                         break;
                     case Call inner:
                         // 落地块只接在块末尾的调用上：调用点在 try 内时，副本里的每个调用各自结束一个块。

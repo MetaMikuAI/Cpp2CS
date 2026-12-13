@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Cpp2CS.Image;
 
 namespace Cpp2CS.Facts;
@@ -103,9 +104,11 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
     private readonly IReadOnlyDictionary<string, HelperKind> abiSymbols;
     private readonly IPlatformImports? platformImports;
     private readonly CallingConvention? convention;
+    private readonly Func<ulong, bool>? isRegistered;
     private readonly Dictionary<ulong, string[]> exportsByAddress;
     private readonly Dictionary<string, ulong[]> addressesByQualifiedName;
     private readonly Dictionary<ulong, RuntimeHelper> helpers = [];
+    private readonly ConcurrentDictionary<ulong, RuntimeHelper?> onDemand = new();
 
     public string Name => "symbol-table";
     public IReadOnlyDictionary<ulong, RuntimeHelper> Helpers => helpers;
@@ -115,13 +118,15 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
         IReadOnlyDictionary<string, HelperKind>? abiSymbols = null,
         ICodeScan? scan = null,
         IPlatformImports? platformImports = null,
-        CallingConvention? convention = null)
+        CallingConvention? convention = null,
+        Func<ulong, bool>? isRegistered = null)
     {
         this.map = map;
         this.scan = scan;
         this.abiSymbols = abiSymbols ?? new Dictionary<string, HelperKind>(StringComparer.Ordinal);
         this.platformImports = platformImports;
         this.convention = convention;
+        this.isRegistered = isRegistered;
         exportsByAddress = map.Image.Exports
             .GroupBy(p => p.Value)
             .ToDictionary(g => g.Key, g => g.Select(p => p.Key).OrderBy(n => n, StringComparer.Ordinal).ToArray());
@@ -136,7 +141,13 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
         addressesByQualifiedName = byName.ToDictionary(p => p.Key, p => p.Value.Order().ToArray(), StringComparer.Ordinal);
     }
 
-    public RuntimeHelper? At(ulong address) => helpers.GetValueOrDefault(address);
+    public RuntimeHelper? At(ulong address)
+    {
+        if (helpers.TryGetValue(address, out var known)) return known;
+        if (isRegistered is null || isRegistered(address)) return null;
+        if (map.At(address) is not { } fn || fn.Start != address) return null;
+        return onDemand.GetOrAdd(address, static (addr, self) => self.Classify(addr, 0), this);
+    }
 
     public IReadOnlyDictionary<ulong, RuntimeHelper> Identify(IReadOnlyDictionary<ulong, int> callSites)
     {

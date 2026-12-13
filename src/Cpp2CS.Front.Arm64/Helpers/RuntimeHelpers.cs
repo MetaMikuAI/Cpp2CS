@@ -38,24 +38,34 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
     private readonly CodeScan scan;
     private readonly RuntimeStructLayout layout;
     private readonly IReadOnlyDictionary<ulong, int> slotAddressesBeforeCall;
+    private readonly Func<ulong, bool>? isRegistered;
     private readonly Dictionary<ulong, (HelperKind Kind, string Export, int Depth)> exportChains = new();
     private readonly ConcurrentDictionary<ulong, RuntimeHelper> helpers = new();
+    private readonly ConcurrentDictionary<ulong, RuntimeHelper?> onDemand = new();
     private readonly ConcurrentDictionary<ulong, bool> importResolvers = new();
     private bool initialized;
 
     public string Name => "arm64-structural";
     public IReadOnlyDictionary<ulong, RuntimeHelper> Helpers => helpers;
 
-    public RuntimeHelpers(CodeMap map, CodeScan scan, RuntimeStructLayout layout, IReadOnlyDictionary<ulong, int> slotAddressesBeforeCall)
+    public RuntimeHelpers(CodeMap map, CodeScan scan, RuntimeStructLayout layout,
+        IReadOnlyDictionary<ulong, int> slotAddressesBeforeCall, Func<ulong, bool>? isRegistered = null)
     {
         this.map = map;
         this.scan = scan;
         this.layout = layout;
         this.slotAddressesBeforeCall = slotAddressesBeforeCall;
+        this.isRegistered = isRegistered;
         staticFieldsOffset = FindStaticFieldsOffset();
     }
 
-    public RuntimeHelper? At(ulong address) => helpers.GetValueOrDefault(address);
+    public RuntimeHelper? At(ulong address)
+    {
+        if (helpers.TryGetValue(address, out var known)) return known;
+        if (!initialized || isRegistered is null || isRegistered(address)) return null;
+        if (map.At(address) is not { } fn || fn.Start != address) return null;
+        return onDemand.GetOrAdd(address, static (addr, self) => self.WithPrototype(self.Classify(addr, 0)), this);
+    }
 
     /// <summary>运行时模板内部的调用也沿导出链和指令形态识别，不要求它被托管函数直接调用。</summary>
     public RuntimeHelper InternalCall(ulong address)
@@ -81,9 +91,10 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
     /// targets：托管代码调用的、没有托管所有者的目标及调用点数；slotAddressesBeforeCall：目标 → BL 前实际将已知元数据槽地址写入 X0 的次数。
     /// </summary>
     public static RuntimeHelpers Identify(CodeMap map, CodeScan scan, RuntimeStructLayout layout,
-        IReadOnlyDictionary<ulong, int> targets, IReadOnlyDictionary<ulong, int> slotAddressesBeforeCall)
+        IReadOnlyDictionary<ulong, int> targets, IReadOnlyDictionary<ulong, int> slotAddressesBeforeCall,
+        Func<ulong, bool>? isRegistered = null)
     {
-        var result = new RuntimeHelpers(map, scan, layout, slotAddressesBeforeCall);
+        var result = new RuntimeHelpers(map, scan, layout, slotAddressesBeforeCall, isRegistered);
         result.Identify(targets);
         return result;
     }

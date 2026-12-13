@@ -189,7 +189,7 @@ public static class FactsBuilder
                 if (r.Kind is RefKind.Call or RefKind.TailCall && !registrations.ByAddress.ContainsKey(r.Target))
                     targets[r.Target] = targets.GetValueOrDefault(r.Target) + 1;
         }
-        var provider = new SymbolHelperProvider(map, abiSymbols, scan, platformImports, convention);
+        var provider = new SymbolHelperProvider(map, abiSymbols, scan, platformImports, convention, registrations.ByAddress.ContainsKey);
         provider.Identify(targets);
         var all = provider.Helpers.Values.ToArray();
         string Census(IEnumerable<RuntimeHelper> list) => string.Join("，", list.GroupBy(h => h.Kind).OrderByDescending(g => g.Sum(h => h.CallSites))
@@ -218,7 +218,7 @@ public static class FactsBuilder
                 if (r.Kind is RefKind.Call or RefKind.TailCall && !registrations.ByAddress.ContainsKey(r.Target))
                     targets[r.Target] = targets.GetValueOrDefault(r.Target) + 1;
         }
-        var helpers = RuntimeHelpers.Identify(map, scan, layout, targets, usages.SlotAddressBeforeCall);
+        var helpers = RuntimeHelpers.Identify(map, scan, layout, targets, usages.SlotAddressBeforeCall, registrations.ByAddress.ContainsKey);
         var all = helpers.Helpers.Values.ToArray();
         string Census(IEnumerable<RuntimeHelper> list) => string.Join("，", list.GroupBy(h => h.Kind).OrderByDescending(g => g.Sum(h => h.CallSites))
             .Select(g => $"{g.Key}={g.Count()}个/{g.Sum(h => h.CallSites)}次"));
