@@ -214,52 +214,119 @@ internal sealed record EffectRecord(
 /// <summary>
 /// 按恢复器实例缓存的原生被调方未读输入证明（基于 <see cref="NativeInputs.Observe"/>）。
 /// 不依赖旧 L2 内部状态；递归调用自身时保守返回未知（false）。
+/// 纯无跨节点环的结果进入 <c>pureCache</c> 跨调用复用；涉及跨节点环的顶层结果仅进入 <c>rootCache</c> 供顶层命中，
+/// 递归展开期间只使用本次根调用私有的临时 <c>local</c> 表并在结束或异常时清空，保证每个缓存项均等价于以自身为根从空缓存求值。
 /// </summary>
 internal sealed class CalleeInputOracle(ProgramFacts facts, IManagedAbi abi, FunctionLifter inputLifter)
 {
-    private readonly Dictionary<ulong, NativeInputs.Observation> observations = [];
-    private readonly Dictionary<ulong, HashSet<Storage>> genericIdentityInputs = [];
+    private readonly Dictionary<ulong, (NativeInputs.Observation Reads, HashSet<Storage>? GenericIdentities)> pureCache = [];
+    private readonly Dictionary<ulong, (NativeInputs.Observation Reads, HashSet<Storage>? GenericIdentities)> rootCache = [];
+    private readonly Dictionary<ulong, (NativeInputs.Observation Reads, HashSet<Storage>? GenericIdentities)> local = [];
+    private readonly List<ulong> stack = [];
+    private int assumedAt = int.MaxValue;
+    private bool multiNodeCycle;
+    private bool usedLocal;
 
     /// <summary>仅明确的直接托管调用可丢弃原生未读的捕获。泛型身份即使没有机器读取，托管调用仍需它选择实例。</summary>
     public bool UnusedArgument(Call call, Storage register) =>
         call is { Op: null, Kind: CallKind.Direct or CallKind.Tail, Target: Const target }
-        && UnusedInput(target.Value, register)
-        && genericIdentityInputs.GetValueOrDefault(target.Value)?.Contains(register) != true;
+        && Observe(target.Value) is var (reads, identities)
+        && reads.MayRead(register) == false
+        && identities?.Contains(register) != true;
 
-    public bool UnusedInput(ulong entry, Storage register)
+    public bool UnusedInput(ulong entry, Storage register) =>
+        Observe(entry).Reads.MayRead(register) == false;
+
+    private (NativeInputs.Observation Reads, HashSet<Storage>? GenericIdentities) Observe(ulong entry)
     {
-        if (!observations.TryGetValue(entry, out var reads))
+        if (pureCache.TryGetValue(entry, out var cached)) return cached;
+        if (stack.Count == 0 && rootCache.TryGetValue(entry, out cached)) return cached;
+        if (stack.Count > 0 && local.TryGetValue(entry, out cached))
         {
-            // 递归中的输入保持未知，直至本次分析取得证据。
-            observations.Add(entry, default);
-            var methods = facts.Registrations.BodyMethodsAt(entry);
-            reads = default;
-            if (methods.Length > 0 && inputLifter.Signature(entry) is not null
-                && methods.All(m => !m.TypeArguments.Concat(m.MethodArguments).Any(FieldLayouts.IsFullyShared)))
-            {
-                var signatures = methods.Select(m => abi.Classify(m, out _)).ToArray();
-                if (signatures.All(s => s is not null))
-                {
-                    var identities = methods.Zip(signatures)
-                        .Where(p => p.First.Method.GenericParameters.Count > 0 || p.First.Method.Owner.GenericParameters.Count > 0)
-                        .Select(p => p.Second!.MethodInfo?.Register).OfType<Storage>().ToHashSet();
-                    if (identities.Count > 0) genericIdentityInputs.Add(entry, identities);
-
-                    // 同地址的多个所有者取返回寄存器并集，不能把另一签名的返回输入误判为未用。
-                    var returned = signatures.SelectMany(s => s!.Return?.Pieces ?? []).Distinct()
-                        .Select(p => (Expr)new Read(p.Register, p.Width)).ToArray();
-                    var lifted = inputLifter.Lift(entry, returned.Length == 0 ? null : new Intrinsic("return", returned, 64), simplify: false);
-                    reads = NativeInputs.Observe(lifted, facts.ImageContract.RuntimeLayout, UnusedArgument);
-                    if (methods.Length == 1 && identities.Count == 0 && signatures[0]!.MethodInfo is { } hidden
-                        && reads.MayRead(hidden.Register) == null && NativeInputs.UnreadBeforeIndirectExit(lifted, hidden.Register))
-                    {
-                        reads = reads with { Unobserved = (reads.Unobserved ?? new HashSet<Storage>()).Append(hidden.Register).ToHashSet() };
-                    }
-                }
-            }
-            observations[entry] = reads;
+            usedLocal = true;
+            return cached;
         }
-        return reads.MayRead(register) == false;
+        var position = stack.IndexOf(entry);
+        if (position >= 0)
+        {
+            assumedAt = Math.Min(assumedAt, position);
+            if (position < stack.Count - 1) multiNodeCycle = true;
+            return default;
+        }
+
+        var depth = stack.Count;
+        var savedAssumed = assumedAt;
+        var savedMulti = multiNodeCycle;
+        var savedLocal = usedLocal;
+        assumedAt = int.MaxValue;
+        multiNodeCycle = false;
+        usedLocal = false;
+        stack.Add(entry);
+        var completed = false;
+        (NativeInputs.Observation Reads, HashSet<Storage>? GenericIdentities) result = default;
+        try
+        {
+            result = Compute(entry);
+            completed = true;
+        }
+        finally
+        {
+            stack.RemoveAt(depth);
+            var frameAssumed = assumedAt;
+            var frameMulti = multiNodeCycle;
+            var frameLocal = usedLocal;
+            if (depth == 0) local.Clear();
+
+            if (completed)
+            {
+                if (!frameLocal && !frameMulti && frameAssumed >= depth)
+                    pureCache[entry] = result;
+                else if (depth == 0)
+                    rootCache[entry] = result;
+                else
+                    local[entry] = result;
+
+                assumedAt = Math.Min(savedAssumed, frameAssumed < depth ? frameAssumed : int.MaxValue);
+                multiNodeCycle = savedMulti || frameMulti;
+                usedLocal = savedLocal || frameLocal;
+            }
+            else
+            {
+                assumedAt = savedAssumed;
+                multiNodeCycle = savedMulti;
+                usedLocal = savedLocal;
+            }
+        }
+        return result;
+    }
+
+    private (NativeInputs.Observation Reads, HashSet<Storage>? GenericIdentities) Compute(ulong entry)
+    {
+        var methods = facts.Registrations.BodyMethodsAt(entry);
+        if (methods.Length == 0 || inputLifter.Signature(entry) is null
+            || methods.Any(m => m.TypeArguments.Concat(m.MethodArguments).Any(FieldLayouts.IsFullyShared)))
+            return default;
+
+        var signatures = methods.Select(m => abi.Classify(m, out _)).ToArray();
+        if (signatures.Any(s => s is null))
+            return default;
+
+        var identities = methods.Zip(signatures)
+            .Where(p => p.First.Method.GenericParameters.Count > 0 || p.First.Method.Owner.GenericParameters.Count > 0)
+            .Select(p => p.Second!.MethodInfo?.Register).OfType<Storage>().ToHashSet();
+        var genericIdentities = identities.Count > 0 ? identities : null;
+
+        // 同地址的多个所有者取返回寄存器并集，不能把另一签名的返回输入误判为未用。
+        var returned = signatures.SelectMany(s => s!.Return?.Pieces ?? []).Distinct()
+            .Select(p => (Expr)new Read(p.Register, p.Width)).ToArray();
+        var lifted = inputLifter.Lift(entry, returned.Length == 0 ? null : new Intrinsic("return", returned, 64), simplify: false);
+        var reads = NativeInputs.Observe(lifted, facts.ImageContract.RuntimeLayout, UnusedArgument);
+        if (methods.Length == 1 && identities.Count == 0 && signatures[0]!.MethodInfo is { } hidden
+            && reads.MayRead(hidden.Register) == null && NativeInputs.UnreadBeforeIndirectExit(lifted, hidden.Register))
+        {
+            reads = reads with { Unobserved = (reads.Unobserved ?? new HashSet<Storage>()).Append(hidden.Register).ToHashSet() };
+        }
+        return (reads, genericIdentities);
     }
 }
 
