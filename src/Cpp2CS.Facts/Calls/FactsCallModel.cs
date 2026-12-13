@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Cpp2CS.Ir;
 using Cpp2CS.Machine.Lifting;
 using Cpp2CS.Machine.Ssa;
@@ -10,7 +11,7 @@ using Storage = Cpp2CS.Ir.Storage;
 /// 按事实层确定调用读写的寄存器：
 /// 托管方法入口按前端托管 ABI（<see cref="IManagedAbi"/>）；调用器按 InvokerMethod 原型；
 /// 运行时 helper 按 C 原型与调用约定换算；其余（间接调用、未识别目标、无法分类的签名）退回保守约定。
-/// 实例按目标缓存，不是线程安全的。
+/// 实例按目标线程安全地缓存签名。
 /// </summary>
 public sealed class FactsCallModel : ICallModel
 {
@@ -18,7 +19,7 @@ public sealed class FactsCallModel : ICallModel
     private readonly IManagedAbi abi;
     private readonly ConservativeCallModel conservative;
     private readonly CallingConvention convention;
-    private readonly Dictionary<ulong, CallSignature?> cache = new();
+    private readonly ConcurrentDictionary<ulong, CallSignature?> cache = new();
 
     public FactsCallModel(ProgramFacts facts, IManagedAbi abi)
     {
@@ -41,16 +42,17 @@ public sealed class FactsCallModel : ICallModel
     };
 
     /// <summary>目标的签名；没有可靠依据时为 null（调用方使用保守约定）。</summary>
-    public CallSignature? Signature(ulong target)
+    public CallSignature? Signature(ulong target) => cache.GetOrAdd(target, ComputeSignature);
+
+    private CallSignature? ComputeSignature(ulong target)
     {
-        if (cache.TryGetValue(target, out var cached)) return cached;
         var entries = facts.EntriesAt(target);
         CallSignature? signature;
         if (entries.Length != 0) signature = Registered(entries);
         else signature = facts.Helpers.At(target) is { } helper ? Helper(helper) : null;
         // 机器 SSA 仅捕获寄存器。隐藏参数的栈偏移参与共识，但不能作为 Call.Sources 中的一项。
         if (signature?.MethodInfo is { Bank: Bank.Stack }) signature = signature with { MethodInfo = null };
-        return cache[target] = signature;
+        return signature;
     }
 
     private CallSignature? Metadata(AbiSignature? signature, string source)
