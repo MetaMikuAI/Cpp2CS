@@ -51,6 +51,8 @@ public sealed partial class MachineFunction
     public int UnresolvedIndirectJumps { get; internal set; }
     public int JumpTables { get; internal set; }
     internal bool HasStackGuard { get; set; }
+    /// <summary>W7 平台无关的异常归一结果（开启异常归一后由 Machine 层填充，供内核消费）。</summary>
+    public NormalizedExceptions? NormalizedExceptions { get; internal set; }
     public Block EntryBlock => Blocks[0];
     public bool ContainsBlock(Block block) => (uint)block.Index < (uint)Blocks.Count && ReferenceEquals(Blocks[block.Index], block);
     public Block CreateBlock(ulong start, ulong end)
@@ -83,7 +85,8 @@ public sealed partial class MachineFunction
         var result = new MachineFunction { Entry = Entry, Range = Range, StackPointer = StackPointer, UnboundReceiver = UnboundReceiver,
             HomeSpaceStart = HomeSpaceStart, HomeSpaceSize = HomeSpaceSize, CallShadowSpaceSize = CallShadowSpaceSize,
             Blocks = Blocks.Select(b => blocks[b]).ToList(),
-            JumpTables = JumpTables, UnresolvedIndirectJumps = UnresolvedIndirectJumps, HasStackGuard = HasStackGuard };
+            JumpTables = JumpTables, UnresolvedIndirectJumps = UnresolvedIndirectJumps, HasStackGuard = HasStackGuard,
+            NormalizedExceptions = NormalizedExceptions };
         result.Dead.AddRange(Dead.Select(d => (blocks[d.Block], d.Define)));
         result.Problems.AddRange(Problems);
         return result;

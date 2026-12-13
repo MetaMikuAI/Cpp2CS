@@ -29,14 +29,29 @@ public sealed record CodeFunction(ulong Start, ulong End, CodeRegion Region, Bou
         return (region?.LandingPad ?? 0, region?.ActionOffset ?? 0);
     }
 
-    /// <summary>所有通往该原生落地入口的异常行对托管异常给出同一过滤序号时，才能折叠 selector。</summary>
+    /// <summary>所有通往该原生落地入口的异常行对托管异常（按动作链顺序取首条命中）给出同一过滤序号时，才能折叠 selector。</summary>
     public long? ExceptionSelectorAt(ulong landingPad)
     {
-        var selectors = ExceptionRegions.Where(r => r.LandingPad == landingPad).SelectMany(r => r.Actions
-            .Where(a => a.Kind != "cleanup")
-            .Select(a => a.Kind is "typed-catch" or "catch-all" ? (long?)a.Filter : null)
-            .DefaultIfEmpty(0)).Distinct().Take(2).ToArray();
-        return selectors is [var only] ? only : null;
+        long? common = null;
+        var found = false;
+        foreach (var region in ExceptionRegions)
+        {
+            if (region.LandingPad != landingPad) continue;
+            found = true;
+            long? selector = 0;
+            foreach (var action in region.Actions)
+            {
+                if (action.Filter < 0) { selector = null; break; }
+                if (action.Kind == "cleanup") continue;
+                if (action.Kind is "typed-catch" or "catch-all") { selector = action.Filter; break; }
+                selector = null;
+                break;
+            }
+            if (selector is null) return null;
+            if (common is null) common = selector;
+            else if (common.Value != selector.Value) return null;
+        }
+        return found ? common : null;
     }
 
     /// <summary>导入桩所引用的动态符号名。</summary>

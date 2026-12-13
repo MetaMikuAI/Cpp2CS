@@ -23,4 +23,13 @@ public sealed class FactChecks
     public void Info(string name, long total, string detail) => checks.Add(new(name, "Info", total, 0, detail, []));
 
     public bool AnyErrors => checks.Any(c => c.Severity == "Error" && !c.Passed);
+
+    /// <summary>全映像异常事实检查名称常量（E1/E2，由各前端注册并核验）。</summary>
+    public const string ThrowWrapperCheck = "eh.E1.throw-wrapper";
+    public const string SelectorWrapperCheck = "eh.E2.selector-wrapper";
+
+    /// <summary>全映像异常事实 E1、E2 均已注册且零违例时返回 true。</summary>
+    public bool WrapperWithoutDestructor =>
+        checks.Any(c => c.Name == ThrowWrapperCheck && c.Passed)
+        && checks.Any(c => c.Name == SelectorWrapperCheck && c.Passed);
 }

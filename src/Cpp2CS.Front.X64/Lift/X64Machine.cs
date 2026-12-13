@@ -283,8 +283,10 @@ public sealed class X64Machine : IInstructionLifter
         if (imageContract.Image.Format == BinaryFormat.Pe64)
         {
             Convention = CreateWin64Convention();
-            // Win64 异常处理由 P6.2 接入；含 ExceptionHandler 的方法当前在 LoweringContext 报洞。
-            Exceptions = new StandardExceptionContract(new ExceptionEntryAbi(X64Registers.GprRax, X64Registers.GprRdx));
+            // Win64 异常处理由 P6.2 接入；含 ExceptionHandler 的方法经 W7 返回明确留洞原因。
+            Exceptions = new StandardExceptionContract(
+                new ExceptionEntryAbi(X64Registers.GprRax, X64Registers.GprRdx),
+                unsupportedReason: static fn => fn.ExceptionHandler is not null || fn.HasExceptionRegions ? "Win64 异常尚未接入" : null);
             JumpTables = new ExpressionJumpTableContract(
                 JumpTableEntryEncoding.RelativeToImageBase,
                 JumpTableEntryEncoding.RelativeToTable,
@@ -297,7 +299,10 @@ public sealed class X64Machine : IInstructionLifter
         {
             Convention = CreateSysVConvention();
             // Itanium SysV x86_64 落地块入口：rax = 异常对象，rdx = 类型选择器
-            Exceptions = new StandardExceptionContract(new ExceptionEntryAbi(X64Registers.GprRax, X64Registers.GprRdx));
+            Exceptions = new StandardExceptionContract(
+                new ExceptionEntryAbi(X64Registers.GprRax, X64Registers.GprRdx),
+                classifyCall: ClassifyElfExceptionCall,
+                isWrapperTypeInfo: X64ExceptionFacts.IsWrapperTypeInfo);
             JumpTables = new ExpressionJumpTableContract(
                 JumpTableEntryEncoding.RelativeToTable,
                 JumpTableEntryEncoding.ScaledOffsetFromAnchor,
@@ -322,6 +327,30 @@ public sealed class X64Machine : IInstructionLifter
             ["__std_terminate"] = HelperKind.Terminate,
             ["terminate"] = HelperKind.Terminate,
         };
+
+    /// <summary>按 W6 helper 身份分类 ELF SysV Itanium 异常运行时调用（W7 契约）。</summary>
+    public static ExceptionCallRole ClassifyElfExceptionCall(RuntimeHelper? helper)
+    {
+        if (helper is null) return ExceptionCallRole.None;
+        return helper.Kind switch
+        {
+            HelperKind.Terminate => ExceptionCallRole.Terminate,
+            HelperKind.UnwindResume => ExceptionCallRole.ResumeUnwind,
+            HelperKind.Rethrow => ExceptionCallRole.RethrowManaged,
+            HelperKind.Import when helper.Detail is { } imp => imp switch
+            {
+                "__cxa_begin_catch" => ExceptionCallRole.BeginCatch,
+                "__cxa_end_catch" => ExceptionCallRole.EndCatch,
+                "_Unwind_Resume" => ExceptionCallRole.ResumeUnwind,
+                "__cxa_rethrow" => ExceptionCallRole.RethrowActive,
+                "__cxa_allocate_exception" => ExceptionCallRole.AllocateWrapper,
+                "__cxa_throw" => ExceptionCallRole.ThrowWrapper,
+                "_ZSt9terminatev" or "terminate" => ExceptionCallRole.Terminate,
+                _ => ExceptionCallRole.None,
+            },
+            _ => ExceptionCallRole.None,
+        };
+    }
 
     public IImageContract ImageContract { get; }
     public ImageDocument Image => ImageContract.Image;

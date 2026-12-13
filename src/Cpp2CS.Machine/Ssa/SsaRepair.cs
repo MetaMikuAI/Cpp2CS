@@ -46,6 +46,8 @@ public static class SsaRepair
                         break;
                     case Call call when call.Defines.Any(d => d is not null && renamed.ContainsKey(d)):
                         throw new InvalidOperationException($"SSA 修复不处理调用结果 {call}");
+                    case CatchEntry catchEntry when renamed.ContainsKey(catchEntry.Target):
+                        throw new InvalidOperationException($"SSA 修复不处理异常入口定义 {catchEntry}");
                     default:
                         block.Statements[i] = ExprMap.MapOperands(statement, Map);
                         break;
@@ -53,7 +55,7 @@ public static class SsaRepair
             }
         foreach (var (block, statement) in inserts)
         {
-            var at = block.Statements.Count > 0 && block.Statements[^1] is Jump or Branch or IndirectJump or Return or Call { Kind: CallKind.Tail or CallKind.TailIndirect }
+            var at = block.Statements.Count > 0 && block.Statements[^1] is Jump or Branch or IndirectJump or Return or Rethrow or ContinueUnwind or Call { Kind: CallKind.Tail or CallKind.TailIndirect }
                 ? block.Statements.Count - 1 : block.Statements.Count;
             block.Statements.Insert(at, statement);
         }

@@ -144,6 +144,7 @@ public static class FactsBuilder
         usages.Check(checks, registrations);
         var abiHelperSymbols = isPe ? X64Machine.Win64AbiHelperSymbols : X64Machine.ElfAbiHelperSymbols;
         var helpers = Step("helpers", () => IdentifySymbolHelpers(map, scan, registrations, checks, abiHelperSymbols, machine.PlatformImports, machine.Convention));
+        if (!isPe) Step("checks.exceptions", () => { X64ExceptionFacts.Check(checks, map, scan, helpers); return 0; });
         var layouts = new FieldLayouts(model);
         Step("layouts", () => { layouts.Check(checks); return 0; });
         var generic = registrations.Entries.Where(e => e.Kind is EntryKind.GenericMethod or EntryKind.GenericAdjustorThunk && e.Method is not null).ToArray();

@@ -96,7 +96,10 @@ public sealed class Arm64Machine : IInstructionLifter
         Code = code;
         ImageContract = imageContract ?? new ImageView(code.Image);
         Convention = CreateConvention();
-        Exceptions = new StandardExceptionContract(new ExceptionEntryAbi(Storage.Gpr(0), Storage.Gpr(1)));
+        Exceptions = new StandardExceptionContract(
+            new ExceptionEntryAbi(Storage.Gpr(0), Storage.Gpr(1)),
+            classifyCall: ClassifyElfExceptionCall,
+            isWrapperTypeInfo: ExceptionFacts.IsWrapperTypeInfo);
         JumpTables = new ExpressionJumpTableContract(
             JumpTableEntryEncoding.ScaledOffsetFromAnchor,
             JumpTableEntryEncoding.RelativeToTable,
@@ -112,6 +115,30 @@ public sealed class Arm64Machine : IInstructionLifter
             ["__clang_call_terminate"] = HelperKind.Terminate,
             ["_Unwind_Resume"] = HelperKind.UnwindResume,
         };
+
+    /// <summary>按 W6 helper 身份分类 ELF Itanium 异常运行时调用（W7 契约）。</summary>
+    public static ExceptionCallRole ClassifyElfExceptionCall(RuntimeHelper? helper)
+    {
+        if (helper is null) return ExceptionCallRole.None;
+        return helper.Kind switch
+        {
+            HelperKind.Terminate => ExceptionCallRole.Terminate,
+            HelperKind.UnwindResume => ExceptionCallRole.ResumeUnwind,
+            HelperKind.Rethrow => ExceptionCallRole.RethrowManaged,
+            HelperKind.Import when helper.Detail is { } imp => imp switch
+            {
+                "__cxa_begin_catch" => ExceptionCallRole.BeginCatch,
+                "__cxa_end_catch" => ExceptionCallRole.EndCatch,
+                "_Unwind_Resume" => ExceptionCallRole.ResumeUnwind,
+                "__cxa_rethrow" => ExceptionCallRole.RethrowActive,
+                "__cxa_allocate_exception" => ExceptionCallRole.AllocateWrapper,
+                "__cxa_throw" => ExceptionCallRole.ThrowWrapper,
+                "_ZSt9terminatev" or "terminate" => ExceptionCallRole.Terminate,
+                _ => ExceptionCallRole.None,
+            },
+            _ => ExceptionCallRole.None,
+        };
+    }
 
     public CodeMap Code { get; }
     public IImageContract ImageContract { get; }

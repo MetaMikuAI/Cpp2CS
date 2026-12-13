@@ -43,6 +43,7 @@ public abstract record Stmt(ulong Address)
         Phi p => [p.Target],
         OrderedAccess { Defined: { } target } => [target],
         Call c => c.Defines.OfType<Variable>(),
+        CatchEntry c => [c.Target],
         _ => [],
     };
 
@@ -300,4 +301,22 @@ public sealed record Fence(ulong Address, FenceKind Kind, string Instruction) : 
 public sealed record Nop(ulong Address, string Text) : Stmt(Address)
 {
     public override string ToString() => $"nop {Text}";
+}
+
+/// <summary>异常捕获处理入口（W7 归一形状）：交付被接住的托管异常对象，而非原生包装对象或寄存器。</summary>
+public sealed record CatchEntry(ulong Address, Variable Target) : Stmt(Address)
+{
+    public override string ToString() => $"{Target} = catch_exception()";
+}
+
+/// <summary>异常处理体出口（W7 归一形状）：把当前捕获处理体接住的同一个托管异常对象原样再抛。</summary>
+public sealed record Rethrow(ulong Address, Expr? Exception = null) : Stmt(Address)
+{
+    public override string ToString() => Exception is null ? "rethrow" : $"rethrow {Exception}";
+}
+
+/// <summary>异常清理处理体出口（W7 归一形状）：清理完成后继续向外展开当前异常。</summary>
+public sealed record ContinueUnwind(ulong Address) : Stmt(Address)
+{
+    public override string ToString() => "continue_unwind";
 }

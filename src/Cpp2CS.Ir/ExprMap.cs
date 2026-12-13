@@ -187,6 +187,7 @@ public static class ExprMap
         Branch b => [b.Condition],
         IndirectJump j => [j.Target],
         Return r => [.. r.Value is { } v ? new[] { v } : [], .. r.Pieces.Select(p => p.Value), .. r.Buffer is { } b ? new[] { b } : []],
+        Rethrow { Exception: { } ex } => [ex],
         _ => [],
     };
 
@@ -231,6 +232,11 @@ public static class ExprMap
                     });
                     return ReferenceEquals(v, r.Value) && ReferenceEquals(b, r.Buffer) && ReferenceEquals(pieces, r.Pieces)
                         ? r : r with { Value = v, Buffer = b, Pieces = pieces };
+                }
+            case Rethrow { Exception: { } ex } rethrow:
+                {
+                    var v = f(ex);
+                    return ReferenceEquals(v, ex) ? rethrow : rethrow with { Exception = v };
                 }
             default: return stmt;
         }

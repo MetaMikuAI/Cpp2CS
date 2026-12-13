@@ -37,6 +37,7 @@ internal static class Program
     {
         ["facts", var binary, var metadata, var output, .. var options] => RunFacts(binary, metadata, output, options),
         ["ssa", var binary, var metadata, .. var rest] when rest.Length > 0 => RunSsa(binary, metadata, rest),
+        ["eh-audit", var binary, var metadata, .. var options] => EhAuditCommand.Run(binary, metadata, options),
         ["spine", var binary, var metadata, .. var options] => RunSpine(binary, metadata, options),
         ["recover", var binary, var metadata, var output, .. var options] => RecoverCommand.Run(binary, metadata, output, options),
         _ => Usage(),
@@ -161,6 +162,7 @@ internal static class Program
     private static int RunSsa(string binaryPath, string metadataPath, string[] rest)
     {
         string? symbolsPath = null;
+        var dumpEh = false;
         var addrTokens = new List<string>();
         for (var i = 0; i < rest.Length; i++)
         {
@@ -168,6 +170,10 @@ internal static class Program
             {
                 if (i + 1 >= rest.Length) throw new InvalidDataException("--symbols 缺少文件路径");
                 symbolsPath = Path.GetFullPath(rest[++i]);
+            }
+            else if (rest[i] == "--eh")
+            {
+                dumpEh = true;
             }
             else if (rest[i].StartsWith("--", StringComparison.Ordinal))
             {
@@ -183,12 +189,17 @@ internal static class Program
         var options = symbolsPath is null ? null : new Cpp2CS.Options.RecoveryOptions { SymbolsFile = symbolsPath };
         var bundle = FactsBuilder.Build(binaryPath, metadataPath, options: options);
         var facts = bundle.Facts;
-        var lifter = new FunctionLifter(bundle.Machine, facts);
+        var lifter = dumpEh
+            ? new FunctionLifter(bundle.Machine, facts) { InlinesClosures = true, NormalizesExceptions = true }
+            : new FunctionLifter(bundle.Machine, facts);
         foreach (var entry in entries)
         {
             Console.WriteLine($"== 0x{entry:x} {string.Join(" | ", facts.EntriesAt(entry).Select(e => e.ToString()))}");
-            var lifted = lifter.Lift(entry);
+            var lifted = dumpEh
+                ? lifter.Lift(lifter.ControlFlow(entry), null, null, simplify: true, promoteFrameSlots: false)
+                : lifter.Lift(entry);
             foreach (var error in lifted.Errors) Console.WriteLine($"  ! {error}");
+            if (dumpEh) EhAuditCommand.PrintNormalizedShape(lifted.Function, Console.Out);
             Console.Write(lifted.Function);
         }
         return 0;

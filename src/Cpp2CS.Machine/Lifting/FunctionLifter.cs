@@ -35,6 +35,9 @@ public sealed class FunctionLifter
     /// <summary>恢复方法体（帧内存交给恢复层时）把外提的闭包函数展开回调用方；事实层的分析只看函数本身，不展开。</summary>
     public bool InlinesClosures { get; init; }
 
+    /// <summary>在寄存器 SSA 传播完成后执行机器层异常归一（W7），将原生异常机制译为平台无关入口值与四种显式出口。</summary>
+    public bool NormalizesExceptions { get; init; }
+
     private readonly Dictionary<ulong, bool> closures = [];
     private readonly Dictionary<ulong, bool> outlined = [];
     private const int OutlinedHelperBytes = 96;
@@ -149,7 +152,10 @@ public sealed class FunctionLifter
             do Propagate.Run(function, dominators);
             while (FoldConstantMemory(function));
         }
-        return new(function, SsaCheck.Verify(function, dominators));
+        var verify = SsaCheck.Verify(function, dominators);
+        if (verify.Count == 0 && NormalizesExceptions && !promoteFrameSlots)
+            ExceptionNormalization.Run(function, Machine, facts);
+        return new(function, verify);
     }
 
     /// <summary>常量地址上的读取若来自常量内存则替换为常量。返回是否有替换。</summary>

@@ -47,5 +47,7 @@ public sealed class ProgramFacts : ILiftingFacts
 
     public bool IsSharedFieldWriteTemplate(ulong target) => Base.SharedFieldWriteTemplate?.Invoke(target) == true;
 
+    public bool ExceptionWrapperWithoutDestructor => Checks.WrapperWithoutDestructor;
+
     public CodeEntry[] EntriesAt(ulong address) => Base.EntriesAt(address);
 }

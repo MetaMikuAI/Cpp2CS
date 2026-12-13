@@ -43,6 +43,12 @@ public sealed class PathCopy(Func<Variable, Variable> fresh, Dictionary<Variable
                     Map[define.Target] = variable;
                     return define with { Target = variable };
                 }
+            case CatchEntry catchEntry:
+                {
+                    var variable = fresh(catchEntry.Target);
+                    Map[catchEntry.Target] = variable;
+                    return catchEntry with { Target = variable };
+                }
             case Call call:
                 {
                     var variables = call.Defines.Select(v => v is null ? null! : fresh(v)).ToArray();

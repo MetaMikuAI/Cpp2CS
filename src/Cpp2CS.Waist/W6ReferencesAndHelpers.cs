@@ -177,4 +177,6 @@ public interface ILiftingFacts
     CallSignature? Signature(ulong target);
     bool HasKnownCallIdentity(ulong target);
     bool IsSharedFieldWriteTemplate(ulong target);
+    /// <summary>全映像异常事实 E1、E2 均成立（托管异常总以无析构包装类抛出且正 action 只有包装类与 catch-all）。</summary>
+    bool ExceptionWrapperWithoutDestructor => false;
 }

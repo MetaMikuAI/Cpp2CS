@@ -148,6 +148,16 @@ public static class ExceptionFacts
         return end < 0 ? null : Encoding.UTF8.GetString(bytes[..end]);
     }
 
+    public static bool IsWrapperTypeInfo(ImageDocument image, ulong address)
+    {
+        if (TypeName(image, address) == WrapperName) return true;
+        if (image.Section(".got")?.Contains(address) == true
+            && image.FixedReadOnlyPointer(address) is { } ptr
+            && TypeName(image, ptr) == WrapperName)
+            return true;
+        return false;
+    }
+
     public static void Check(FactChecks checks, CodeMap map, CodeScan scan, IHelperDirectory helpers)
     {
         var throws = Throws(map, scan, helpers);
