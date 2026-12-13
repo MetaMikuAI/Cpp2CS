@@ -19,7 +19,7 @@ internal static class Program
     private static int Usage()
     {
         Console.Error.WriteLine("用法:");
-        Console.Error.WriteLine("  Cpp2CS.Judge execute <binary> <global-metadata.dat> <方法清单> [--symbols 文件] [--cases N] [--time-limit 秒] [--output 结果.tsv] [--csharp 程序集 --csharp-assembly 名称 --csharp-references 目录] [--verbose]");
+        Console.Error.WriteLine("  Cpp2CS.Judge execute <binary> <global-metadata.dat> <方法清单> [--symbols 文件] [--cases N] [--extra-cases N] [--time-limit 秒] [--output 结果.tsv] [--csharp 程序集 --csharp-assembly 名称 --csharp-references 目录] [--verbose]");
         Console.Error.WriteLine("  Cpp2CS.Judge adversarial <binary> <global-metadata.dat> [--symbols 文件] [--assemblies 名称,...] [--output 目录] [--fact-cache-file 文件] [--exec-binary 二进制] [--exec-symbols 文件] [--only id,...] [--jobs N]");
         Console.Error.WriteLine("  Cpp2CS.Judge x64-diff <binary> <global-metadata.dat> [--symbols 文件] [--assemblies 名称,... | --truth 清单.json] [--all-section] [--trials N] [--seed N]");
         Console.Error.WriteLine("  Cpp2CS.Judge helpers-diff <binary> <global-metadata.dat> [--symbols 文件] [--output 结果.tsv]");

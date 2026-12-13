@@ -33,6 +33,9 @@ internal sealed partial class NativeMachine : IDisposable
 
     public bool HasInlineFence(ulong entry) => fenceLifter.Lift(entry, simplify: false).Function.Blocks
         .Any(block => block.Statements.Any(stmt => stmt is Ir.Fence));
+
+    internal Cpp2CS.Machine.Lifting.LiftedFunction LiftNative(ulong entry, bool simplify) =>
+        fenceLifter.Lift(entry, returnValue: null, returnPieces: null, simplify: simplify, promoteFrameSlots: false);
     private readonly Dictionary<ulong, byte> saved = new();
     private readonly List<CodeFunction> entered = new();
 
@@ -65,18 +68,27 @@ internal sealed partial class NativeMachine : IDisposable
     /// <summary>本次执行覆盖的被测函数基本块（地址, 字节数）。</summary>
     public HashSet<(ulong Address, uint Size)> Covered { get; } = new();
 
+    /// <summary>覆盖率统计：已执行并集字节、有效分母字节与比值。</summary>
+    internal readonly record struct CoverageStats(long CoveredBytes, long Denominator, double Ratio)
+    {
+        public long MissingBytes => Math.Max(0, Denominator - CoveredBytes);
+        public bool IsFull => Denominator <= 0 || CoveredBytes >= Denominator;
+    }
+
     /// <summary>
-    /// K7 第 9 处 / K9：覆盖率按原生侧执行过的字节的并集计算，仅计落在被测函数代码范围（主体加片段）内的字节；
+    /// 覆盖率按原生侧执行过的字节的并集计算，仅计落在被测函数代码范围（主体加片段）内的字节；
     /// 分母为这些代码范围的并集总字节数，x86-64 上再扣掉紧跟已执行 call 基本块后且位于函数范围内的单个 0xCC 字节。
     /// </summary>
-    public double ComputeCoverage(CodeFunction code)
+    public double ComputeCoverage(CodeFunction code) => ComputeCoverageStats(code).Ratio;
+
+    public CoverageStats ComputeCoverageStats(CodeFunction code)
     {
         var ranges = MergeIntervals(code.Fragments
             .Select(f => (f.Start, f.End))
             .Prepend((code.Start, code.End))
             .Where(r => r.End > r.Start));
         var totalBytes = ranges.Sum(r => (long)(r.End - r.Start));
-        if (totalBytes <= 0) return 0;
+        if (totalBytes <= 0) return new CoverageStats(0, 0, 0);
 
         var clipped = new List<(ulong Start, ulong End)>();
         foreach (var (address, size) in Covered)
@@ -102,8 +114,8 @@ internal sealed partial class NativeMachine : IDisposable
         }
 
         var denominator = totalBytes - excludedTraps.Count;
-        if (denominator <= 0) return 1.0;
-        return Math.Min(1.0, (double)coveredBytes / denominator);
+        if (denominator <= 0) return new CoverageStats(0, 0, 1.0);
+        return new CoverageStats(coveredBytes, denominator, Math.Min(1.0, (double)coveredBytes / denominator));
     }
 
     private static List<(ulong Start, ulong End)> MergeIntervals(IEnumerable<(ulong Start, ulong End)> intervals)

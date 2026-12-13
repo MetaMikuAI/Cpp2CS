@@ -399,17 +399,20 @@ internal sealed partial class World
     private readonly HashSet<TypeRef> uninitialized = new();
 
     private readonly TypeRef? initializedOwner;
+    private readonly InputOverrides? overrides;
 
     /// <summary>
     /// hints：被测方法用到的常量与类型（取值时优先尝试，使比较、类型检查的各分支都有机会走到）。
     /// initializedOwner：按 CLR 的保证在被测方法执行时已经（或正在）初始化的类型，不会被选为未初始化。
+    /// overrides：定向补跑时的取值覆盖；基础用例传入 null，行为完全不变。
     /// </summary>
-    public World(WorldIndex index, int seed, Hints hints, TypeRef? initializedOwner)
+    public World(WorldIndex index, int seed, Hints hints, TypeRef? initializedOwner, InputOverrides? overrides = null)
     {
         Index = index;
         this.seed = seed;
         Hints = hints;
         this.initializedOwner = initializedOwner;
+        this.overrides = overrides;
     }
 
     public Hints Hints { get; }
@@ -539,7 +542,8 @@ internal sealed partial class World
         Put64(klass + RuntimeLayout.ClassKlass, klass);
         // CodeGenModule 注册的 eager 类型在程序启动时完成构造；完整注册表与特性交叉核对见 EagerClassConstruction。
         var pending = definition is { } withCctor && withCctor.Definition.Methods.Any(m => m.Name == ".cctor") && !type.Equals(initializedOwner)
-            && !Index.EagerTypes.Contains(withCctor.Definition) && Rng($"cctor:{type}").Next(3) == 0;
+            && !Index.EagerTypes.Contains(withCctor.Definition)
+            && (overrides?.ForceUninitializedClasses == true || Rng($"cctor:{type}").Next(3) == 0);
         if (pending) uninitialized.Add(type);
         Put32(klass + RuntimeLayout.ClassCctorStarted, pending ? 0u : 1);
         Put32(klass + RuntimeLayout.ClassCctorFinishedOrNoCctor, pending ? 0u : 1);
