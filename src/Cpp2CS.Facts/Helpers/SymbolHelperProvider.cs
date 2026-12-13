@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using Cpp2CS.Image;
 
 namespace Cpp2CS.Facts;
@@ -105,10 +106,12 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
     private readonly CallingConvention? convention;
     private readonly Dictionary<ulong, string[]> exportsByAddress;
     private readonly Dictionary<string, ulong[]> addressesByQualifiedName;
-    private readonly Dictionary<ulong, RuntimeHelper> helpers = [];
+    private Dictionary<ulong, RuntimeHelper>? mutableHelpers = [];
+    private FrozenDictionary<ulong, RuntimeHelper>? frozenHelpers;
 
     public string Name => "symbol-table";
-    public IReadOnlyDictionary<ulong, RuntimeHelper> Helpers => helpers;
+    public bool IsFrozen => frozenHelpers is not null;
+    public IReadOnlyDictionary<ulong, RuntimeHelper> Helpers => (IReadOnlyDictionary<ulong, RuntimeHelper>?)frozenHelpers ?? mutableHelpers!;
 
     public SymbolHelperProvider(
         IFunctionDirectory map,
@@ -136,15 +139,27 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
         addressesByQualifiedName = byName.ToDictionary(p => p.Key, p => p.Value.Order().ToArray(), StringComparer.Ordinal);
     }
 
-    public RuntimeHelper? At(ulong address) => helpers.GetValueOrDefault(address);
+    public RuntimeHelper? At(ulong address) => frozenHelpers is not null
+        ? frozenHelpers.GetValueOrDefault(address)
+        : mutableHelpers!.GetValueOrDefault(address);
+
+    /// <summary>冻结对外可见的 helper 目录；冻结后禁止再写入，只读供并行恢复查询。</summary>
+    public void Freeze()
+    {
+        if (frozenHelpers is not null) return;
+        frozenHelpers = mutableHelpers!.ToFrozenDictionary();
+        mutableHelpers = null;
+    }
 
     public IReadOnlyDictionary<ulong, RuntimeHelper> Identify(IReadOnlyDictionary<ulong, int> callSites)
     {
+        if (frozenHelpers is not null)
+            throw new InvalidOperationException("helper 目录已冻结，禁止在事实阶段结束后写入。");
         var batch = new Dictionary<ulong, RuntimeHelper>(callSites.Count);
         foreach (var (target, count) in callSites)
         {
             var helper = Classify(target, count);
-            helpers[target] = helper;
+            mutableHelpers![target] = helper;
             batch[target] = helper;
         }
         return batch;
