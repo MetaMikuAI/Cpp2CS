@@ -197,6 +197,7 @@ internal sealed partial class BodyBuilder
         foreach (var block in blocks)
             ((List<ManagedStatement>)block.Statements).RemoveAll(s => omissibleReads.Contains(s) && s is ManagedAssignment a && !readLocals.Contains(a.Target.Variable));
         ShareScalars(blocks);
+        CheckInstructionIntrinsics(blocks);
         foreach (var result in constructions.Where(r => !locals.ContainsKey(r)))
             holes.Add(new RecoveryHole(result.Site.Address, "构造 分配后没有构造函数调用"));
         var managedRegions = regions.Where(r => reachable.Contains(r.Pad) && r.Try.Any(reachable.Contains)).Select(r => new ManagedRegion(

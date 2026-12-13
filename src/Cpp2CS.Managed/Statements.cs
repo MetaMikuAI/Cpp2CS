@@ -1,6 +1,10 @@
 namespace Cpp2CS.Managed;
 
-public abstract record ManagedStatement(ulong Address);
+public abstract record ManagedStatement(ulong Address)
+{
+    /// <summary>本语句中的位搬运可调用 BitConverter 而不会新增类初始化。缺少证明时使用局部重叠字段。</summary>
+    public bool CanCallBitConverter { get; init; }
+}
 public sealed record ManagedAssignment(ulong Address, LocalValue Target, ManagedValue Value) : ManagedStatement(Address)
 {
     /// <summary>

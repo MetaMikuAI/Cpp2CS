@@ -7,6 +7,7 @@ namespace Cpp2CS.Output;
 internal sealed partial class CilBodyWriter
 {
     private ulong statementAddress;
+    private bool canCallBitConverter;
 
     /// <summary>元素下标：int32 原样，64 位下标转为 native int（ECMA-335 III.4.7）。</summary>
     private void ElementIndex(ManagedValue index)
@@ -37,6 +38,7 @@ internal sealed partial class CilBodyWriter
     private void Statement(ManagedStatement statement)
     {
         statementAddress = statement.Address;
+        canCallBitConverter = statement.CanCallBitConverter;
         switch (statement)
         {
             case ManagedAssignment a: Value(a.Value); il.Emit(OpCodes.Stloc, Local(a.Target)); break;

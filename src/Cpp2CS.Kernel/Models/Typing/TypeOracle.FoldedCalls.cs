@@ -789,13 +789,7 @@ public sealed partial class TypeOracle
     private bool HasClassInitEvidence(Call call, MethodRef candidate, MachineSignature candSig, IReadOnlyList<Sym> inputs)
     {
         var owner = candidate.DeclaringType;
-        // 1. 入口保证（K5）：仅依据 OwnerInitializedOnEntry（本类 .cctor 或非 beforefieldinit 精确初始化）；
-        // 同类静态方法间的调用按 K5 仍触发类初始化，不能以 method.Method.IsStatic 豁免。
-        if (TypeRefs.SameInstantiation(owner, method.DeclaringType)
-            && ClassInitialization.OwnerInitializedOnEntry(method.Method))
-            return true;
-
-        // 2. 引用类型 newobj 由支配当前调用的前置 NewObject 分配点触发 Runtime::ClassInit
+        // 引用类型 newobj 由支配当前调用的前置 NewObject 分配点触发 Runtime::ClassInit
         if (candidate.Method.IsReferenceConstructor && candSig.This is { Transfer: Transfer.Value } selfVal
             && TryReadValueArg(call, selfVal, inputs, out var selfSym)
             && SymTable.Resolve(selfSym) is ResultSym { IsAllocatedObject: true } alloc
@@ -804,20 +798,24 @@ public sealed partial class TypeOracle
             && ClassInitialization.TriggersOnNewObject(allocType))
             return true;
 
-        // 3. 沿支配树检查所有严格支配当前调用的语句与 F2 守卫合流块，只认两类依据：
-        //    (a) 支配这次调用的显式初始化检查（RunClassConstructor、InitClass、直接 ClassInit helper 或未折叠 F2 检查区域）；
-        //    (b) 支配这次调用、按 ClassInitialization 规则会触发 owner 初始化的语句（静态字段读写、会触发的已绑定调用、newobj、box）。
-        //    单纯引用该类的元数据（Class 指针、typeof 等）不算依据。
-        var callBlock = values.BlockOf(call);
-        if (callBlock is null) return false;
-        var callIndex = callBlock.Statements.IndexOf(call);
-        if (callIndex < 0) return false;
+        var block = values.BlockOf(call);
+        return HasClassInitEvidence(owner, block, block.Statements.IndexOf(call));
+    }
 
+    /// <summary>入口已有保证，或初始化依据严格支配当前求值点。当前位置自身的效果不能作证。</summary>
+    internal bool HasClassInitEvidence(TypeRef owner, Block block, int index)
+    {
+        if (TypeRefs.SameInstantiation(owner, method.DeclaringType)
+            && ClassInitialization.OwnerInitializedOnEntry(method.Method))
+            return true;
+        if (index < 0) return false;
+
+        // 只认显式检查（含守卫合流）及按类初始化规则会触发的语句。单纯引用元数据不算依据。
         viewDominators ??= Dominators.Compute(values.Function);
         var blocks = values.Function.Blocks;
-        for (var current = callBlock; ;)
+        for (var current = block; ;)
         {
-            var limit = ReferenceEquals(current, callBlock) ? callIndex : current.Statements.Count;
+            var limit = ReferenceEquals(current, block) ? index : current.Statements.Count;
             for (var i = limit - 1; i >= 0; i--)
             {
                 if (StatementInitializesClass(current.Statements[i], owner))

@@ -22,19 +22,13 @@ internal sealed partial class CilBodyWriter
 
     private void MathCall(UnaryValue value)
     {
-        var single = value.Width == 32;
+        var function = InstructionIntrinsics.MathMethod(types, value)
+            ?? throw new NotSupportedException($"核心库缺少 Math.{InstructionIntrinsics.MathName(value.Op)}");
+        var widen = value.Width == 32 && function.Method.Parameters[0].Type.Equals(types.Double);
         Floating(value.Operand);
-        if (value.Op == UnOp.FAbs)
-        {
-            var abs = types.CorlibMethod("System.Math", "Abs", single ? types.Single : types.Double) ?? throw new NotSupportedException("核心库缺少 Math.Abs");
-            il.Emit(OpCodes.Call, MethodReference(abs));
-            return;
-        }
-        if (single) il.Emit(OpCodes.Conv_R8);
-        var name = CilOperators.Math(value.Op) ?? throw new NotSupportedException(value.Op.ToString());
-        var function = types.CorlibMethod("System.Math", name, types.Double) ?? throw new NotSupportedException($"核心库缺少 Math.{name}(double)");
+        if (widen) il.Emit(OpCodes.Conv_R8);
         il.Emit(OpCodes.Call, MethodReference(function));
-        if (single) il.Emit(OpCodes.Conv_R4);
+        if (widen) il.Emit(OpCodes.Conv_R4);
     }
 
     private void Address(ManagedValue value)

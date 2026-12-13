@@ -183,7 +183,7 @@ internal sealed partial class CilBodyWriter
             case UnaryValue swap when CilOperators.ByteSwap(types, swap):
                 ReverseBytes(swap); break;
             // 浮点的绝对值、平方根与取整写成 System.Math 的调用（float 经 double 计算：这些运算对 float 的值结果精确，转回 float 不再舍入）
-            case UnaryValue math when CilOperators.Math(math.Op) is not null:
+            case UnaryValue math when InstructionIntrinsics.MathName(math.Op) is not null:
                 MathCall(math); break;
             case UnaryValue u:
                 if (u.Op == UnOp.FNeg) Floating(u.Operand); else Integer(u.Operand, false);
@@ -252,7 +252,7 @@ internal sealed partial class CilBodyWriter
             if (b.Op is BinOp.FMin or BinOp.FMax or BinOp.FMinNumber or BinOp.FMaxNumber) { Floating(b.Left); Floating(b.Right); }
             else { Integer(b.Left, b.Op is BinOp.SDiv or BinOp.SRem); Integer(b.Right, b.Op is BinOp.SDiv or BinOp.SRem); }
             NativeArithmetic.Emit(il, b.Op, b.Width, name => TypeReference(types.Corlib(name)),
-                rightConstant: b.Right is ConstantValue constant ? constant.Bits : null);
+                rightConstant: b.Right is ConstantValue constant ? constant.Bits : null, canCallBitConverter: canCallBitConverter);
             Normalize(b);
             return;
         }
@@ -400,7 +400,7 @@ internal sealed partial class CilBodyWriter
         if (!BitConversions.Supports(types, from, to)) throw new NotSupportedException($"不支持的位重解释: {from} → {to}");
         var storage = Temp(from);
         il.Emit(OpCodes.Stloc, storage);
-        BitConversions.LoadLocal(il, storage, types.Bits(from), toFloat);
+        BitConversions.LoadLocal(il, storage, types.Bits(from), toFloat, canCallBitConverter);
     }
 
     private void Normalize(ManagedValue value)

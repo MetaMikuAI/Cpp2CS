@@ -73,7 +73,7 @@ public static class NativeArithmetic
     }
 
     public static void Emit(ILProcessor il, BinOp operation, int width, Func<string, TypeReference>? corlib = null,
-        ulong? rightConstant = null)
+        ulong? rightConstant = null, bool canCallBitConverter = false)
     {
         if (width is not (32 or 64)) throw new ArgumentOutOfRangeException(nameof(width));
         // 已知非零且不会触发有符号溢出的除数不需要原生异常行为的保护分支。
@@ -143,8 +143,8 @@ public static class NativeArithmetic
         var xb = Local(integer); var yb = Local(integer);
         var fromBits = Instruction.Create(OpCodes.Stloc, xb);
         il.Emit(OpCodes.Stloc, y); il.Emit(OpCodes.Stloc, x);
-        BitConversions.LoadLocal(il, x, width, floating: false); il.Emit(OpCodes.Stloc, xb);
-        BitConversions.LoadLocal(il, y, width, floating: false); il.Emit(OpCodes.Stloc, yb);
+        BitConversions.LoadLocal(il, x, width, floating: false, canCallBitConverter); il.Emit(OpCodes.Stloc, xb);
+        BitConversions.LoadLocal(il, y, width, floating: false, canCallBitConverter); il.Emit(OpCodes.Stloc, yb);
         var unequal = Instruction.Create(OpCodes.Nop);
         il.Emit(OpCodes.Ldloc, x); il.Emit(OpCodes.Ldloc, y); il.Emit(OpCodes.Ceq); il.Emit(OpCodes.Brfalse, unequal);
         // 相等的有限数位型相同；对 ±0，min 取符号位 OR，max 取 AND。
@@ -175,6 +175,6 @@ public static class NativeArithmetic
         il.Emit(OpCodes.Ldloc, x); il.Emit(OpCodes.Ldloc, y);
         il.Emit(minimum ? OpCodes.Clt : OpCodes.Cgt); il.Emit(OpCodes.Brfalse, second);
         il.Emit(OpCodes.Ldloc, x); il.Emit(OpCodes.Br, done); il.Append(second); il.Emit(OpCodes.Ldloc, y); il.Emit(OpCodes.Br, done);
-        il.Append(fromBits); BitConversions.LoadLocal(il, xb, width, floating: true); il.Append(done);
+        il.Append(fromBits); BitConversions.LoadLocal(il, xb, width, floating: true, canCallBitConverter); il.Append(done);
     }
 }

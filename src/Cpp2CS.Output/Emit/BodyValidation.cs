@@ -233,7 +233,7 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
             case UnaryValue u:
                 if (u.Width == 0 || u.Operand.Width == 0)
                     return new(EmissionProblemKind.Unsupported, "运算 缺少标量位宽");
-                if (CilOperators.Unary(u.Op) is null && CilOperators.Math(u.Op) is null && !CilOperators.ByteSwap(types, u))
+                if (CilOperators.Unary(u.Op) is null && InstructionIntrinsics.MathName(u.Op) is null && !CilOperators.ByteSwap(types, u))
                     return new(EmissionProblemKind.Unsupported, $"运算 {u.Op} 尚未支持 CIL 写出");
                 break;
             case ConversionValue { Kind: ConvKind.FloatToSInt or ConvKind.FloatToUInt, Width: not (32 or 64) }:
@@ -262,7 +262,7 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
     {
         ConversionValue { Type: GenericParameterRef { NativeScalar: not null } } => [],
         ConversionValue { Kind: ConvKind.FloatToFloat or ConvKind.FloatToSInt or ConvKind.FloatToUInt } c => [c.Operand],
-        UnaryValue { Op: UnOp.FNeg or UnOp.FAbs or UnOp.FSqrt or UnOp.FFloor or UnOp.FCeil or UnOp.FTrunc or UnOp.FRoundEven } u => [u.Operand],
+        UnaryValue u when u.Op == UnOp.FNeg || InstructionIntrinsics.MathName(u.Op) is not null => [u.Operand],
         BinaryValue b when b.Op is BinOp.FMin or BinOp.FMax or BinOp.FMinNumber or BinOp.FMaxNumber
             || b.Op is not (BinOp.SDiv or BinOp.UDiv) && types.Kind(b.Type) is TypeKind.Float or TypeKind.Double => [b.Left, b.Right],
         ComparisonValue { Condition: Cond.FEq or Cond.FNe or Cond.FUne or Cond.FLt or Cond.FLe or Cond.FGt or Cond.FGe

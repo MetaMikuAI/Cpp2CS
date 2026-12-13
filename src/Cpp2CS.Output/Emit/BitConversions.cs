@@ -27,21 +27,12 @@ internal static class BitConversions
     };
 
     // 先使用目标核心库已声明的精确位转换。核心库自身不能通过调用自己实现位转换。
-    public static void LoadLocal(ILProcessor il, VariableDefinition local, int width, bool floating)
+    public static void LoadLocal(ILProcessor il, VariableDefinition local, int width, bool floating, bool canCallBitConverter)
     {
         var module = il.Body.Method.Module;
         var core = CoreLibrary(module);
-        var (floatName, intName, converterName) = (width, floating) switch
-        {
-            (32, false) => ("Single", "Int32", "SingleToInt32Bits"),
-            (32, true) => ("Single", "Int32", "Int32BitsToSingle"),
-            (64, false) => ("Double", "Int64", "DoubleToInt64Bits"),
-            (64, true) => ("Double", "Int64", "Int64BitsToDouble"),
-            _ => throw new ArgumentOutOfRangeException(nameof(width)),
-        };
-        var from = floating ? intName : floatName;
-        var to = floating ? floatName : intName;
-        if (module != core && core.GetType("System", "BitConverter") is { IsPublic: true } converter
+        var (from, to, converterName) = InstructionIntrinsics.BitMethod(width, floating);
+        if (canCallBitConverter && module != core && core.GetType(InstructionIntrinsics.BitsOwner) is { IsPublic: true } converter
             && converter.Methods.Where(m => m.Name == converterName && m.IsPublic && m.IsStatic && !m.HasGenericParameters
                 && m.Parameters.Count == 1 && m.Parameters[0].ParameterType.Resolve() == core.GetType("System", from)
                 && m.ReturnType.Resolve() == core.GetType("System", to)).Take(2).ToArray() is [var method])
@@ -51,7 +42,7 @@ internal static class BitConversions
             return;
         }
 
-        // 核心库或裁剪掉 BitConverter 的目标：数值字段在同一个局部的偏移 0 重叠，引用不离开局部。
+        // 不能直接调用时：数值字段在同一个局部的偏移 0 重叠，引用不离开局部。
         var storage = storageTypes.GetValue(module, m => DefineStorage(m, core));
         var bits = il.Body.Variables.FirstOrDefault(v => v.VariableType == storage);
         if (bits is null) il.Body.Variables.Add(bits = new VariableDefinition(storage));
