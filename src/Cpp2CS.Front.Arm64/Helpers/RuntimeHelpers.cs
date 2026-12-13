@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Collections.Frozen;
 
 namespace Cpp2CS.Front.Arm64;
 
@@ -39,12 +40,15 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
     private readonly RuntimeStructLayout layout;
     private readonly IReadOnlyDictionary<ulong, int> slotAddressesBeforeCall;
     private readonly Dictionary<ulong, (HelperKind Kind, string Export, int Depth)> exportChains = new();
-    private readonly ConcurrentDictionary<ulong, RuntimeHelper> helpers = new();
+    private Dictionary<ulong, RuntimeHelper>? mutableHelpers = new();
+    private FrozenDictionary<ulong, RuntimeHelper>? frozenHelpers;
+    private readonly ConcurrentDictionary<ulong, RuntimeHelper> internalCalls = new();
     private readonly ConcurrentDictionary<ulong, bool> importResolvers = new();
     private bool initialized;
 
     public string Name => "arm64-structural";
-    public IReadOnlyDictionary<ulong, RuntimeHelper> Helpers => helpers;
+    public bool IsFrozen => frozenHelpers is not null;
+    public IReadOnlyDictionary<ulong, RuntimeHelper> Helpers => (IReadOnlyDictionary<ulong, RuntimeHelper>?)frozenHelpers ?? mutableHelpers!;
 
     public RuntimeHelpers(CodeMap map, CodeScan scan, RuntimeStructLayout layout, IReadOnlyDictionary<ulong, int> slotAddressesBeforeCall)
     {
@@ -55,23 +59,36 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
         staticFieldsOffset = FindStaticFieldsOffset();
     }
 
-    public RuntimeHelper? At(ulong address) => helpers.GetValueOrDefault(address);
+    public RuntimeHelper? At(ulong address) => frozenHelpers is not null
+        ? frozenHelpers.GetValueOrDefault(address)
+        : mutableHelpers!.GetValueOrDefault(address);
 
-    /// <summary>运行时模板内部的调用也沿导出链和指令形态识别，不要求它被托管函数直接调用。</summary>
+    /// <summary>冻结对外可见的 helper 目录；冻结后禁止再写入，只读供并行恢复查询。</summary>
+    public void Freeze()
+    {
+        if (frozenHelpers is not null) return;
+        EnsureInitialized();
+        frozenHelpers = mutableHelpers!.ToFrozenDictionary();
+        mutableHelpers = null;
+    }
+
+    /// <summary>运行时模板内部的调用也沿导出链和指令形态识别，不要求它被托管函数直接调用；结果仅存私有缓存，不改写对外可见的 <see cref="Helpers"/>。</summary>
     public RuntimeHelper InternalCall(ulong address)
     {
         EnsureInitialized();
-        return helpers.GetOrAdd(address, a => WithPrototype(Classify(a, 0)));
+        return internalCalls.GetOrAdd(address, a => WithPrototype(Classify(a, 0)));
     }
 
     public IReadOnlyDictionary<ulong, RuntimeHelper> Identify(IReadOnlyDictionary<ulong, int> callSites)
     {
+        if (frozenHelpers is not null)
+            throw new InvalidOperationException("helper 目录已冻结，禁止在事实阶段结束后写入。");
         EnsureInitialized();
         var batch = new Dictionary<ulong, RuntimeHelper>(callSites.Count);
         foreach (var (target, count) in callSites)
         {
             var helper = WithPrototype(Classify(target, count));
-            helpers[target] = helper;
+            mutableHelpers![target] = helper;
             batch[target] = helper;
         }
         return batch;
@@ -288,7 +305,7 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
                 return (HelperKind.UnboxAny, null, "按 byval_arg 值类型位分支：引用做实例检查后写入 storage，值类型比较 element_class 后取盒内地址，Nullable 写入 storage");
         }
         if (map.At(body) is { ExceptionRegions.Length: 0 } range && range.Start == body
-            && CheckedByteArrayBody(words) && calls is [var bounds]
+            && CheckedByteArrayBody(words) && calls is [var bounds] && bounds != target
             && InternalCall(bounds) is { Kind: HelperKind.Throw, Detail: "System.IndexOutOfRangeException" })
             return (HelperKind.ReadByteArray, null, "完整函数按数组长度检查下标，越界时抛出 IndexOutOfRangeException，否则读取一个字节并返回");
         // ARM64 引用 CAS：独占读写重试、完整屏障、GC 写屏障，最后返回交换前的引用。

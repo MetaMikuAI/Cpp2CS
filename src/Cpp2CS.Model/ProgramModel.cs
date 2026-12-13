@@ -177,13 +177,13 @@ public sealed class AssemblyDef
     public bool SharesInternalsWith(AssemblyDef other)
     {
         if (other == this) return true;
-        friends ??= CustomAttributes
+        var list = LazyInitializer.EnsureInitialized(ref friends, () => CustomAttributes
             .Where(a => a.Constructor.Owner is { Namespace: "System.Runtime.CompilerServices", Name: "InternalsVisibleToAttribute" })
             .Select(a => a.Arguments is [{ Value: string friend }] ? friend.Split(',') : null)
             .OfType<string[]>()
-            .Select(parts => (parts[0].Trim(), parts.Skip(1).Select(p => p.Split('=', 2)).Where(p => p.Length == 2 && p[0].Trim() == "PublicKey").Select(p => p[1].Trim()).FirstOrDefault()))
-            .ToArray();
-        return friends.Any(f => string.Equals(f.Name, other.AssemblyName, StringComparison.OrdinalIgnoreCase)
+            .Select(parts => (Name: parts[0].Trim(), PublicKey: parts.Skip(1).Select(p => p.Split('=', 2)).Where(p => p.Length == 2 && p[0].Trim() == "PublicKey").Select(p => p[1].Trim()).FirstOrDefault()))
+            .ToArray());
+        return list.Any(f => string.Equals(f.Name, other.AssemblyName, StringComparison.OrdinalIgnoreCase)
             && (f.PublicKey is null || string.Equals(f.PublicKey, Convert.ToHexString(other.PublicKey), StringComparison.OrdinalIgnoreCase)));
     }
 }
@@ -454,8 +454,8 @@ public sealed class ProgramModel
     public bool SharesInternals(string owner, string caller)
     {
         if (owner == caller) return true;
-        images ??= Assemblies.ToDictionary(a => a.Name);
-        return images.TryGetValue(owner, out var granting) && images.TryGetValue(caller, out var friend) && granting.SharesInternalsWith(friend);
+        var map = LazyInitializer.EnsureInitialized(ref images, () => Assemblies.ToDictionary(a => a.Name));
+        return map.TryGetValue(owner, out var granting) && map.TryGetValue(caller, out var friend) && granting.SharesInternalsWith(friend);
     }
 
     /// <summary>
