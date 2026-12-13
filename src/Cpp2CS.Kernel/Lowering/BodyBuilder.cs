@@ -70,6 +70,10 @@ internal sealed partial class BodyBuilder
 
     private LoweredBody Run()
     {
+        // 内部调用声明没有可替代的托管方法体。把完全栅栏写进其自身会变成递归调用。
+        if (analysis.Method.Method == types.CorlibMethod("System.Threading.Thread", "MemoryBarrier")?.Method)
+            return new(null, [new RecoveryHole(analysis.Function.EntryBlock.Start, "缺少 Thread.MemoryBarrier 的内部调用声明，不能生成自调用")
+                { Code = "recovery.RuntimeOperation" }], new Dictionary<Variable, NativeConstruction>(), 0);
         if (!ExceptionRegions.Build(analysis.Function).TryGet(out var plan, out var failure))
             return new(null, [failure.ToHole()], new Dictionary<Variable, NativeConstruction>(), 0);
         regions = plan.Regions;

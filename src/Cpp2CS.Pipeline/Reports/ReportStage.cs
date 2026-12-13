@@ -82,7 +82,7 @@ internal static class ReportStage
     }
 
     public static void WriteRecovery(string output, MethodRecoveryResult[] results, IReadOnlyDictionary<ulong, long> bytes,
-        IReadOnlySet<MethodDef> dependencies, PublishedMethods published, Func<MethodRecoveryResult, string?> bodySource,
+        IReadOnlySet<MethodDef> dependencies, PublishedMethods published, MethodDef? memoryBarrier, Func<MethodRecoveryResult, string?> bodySource,
         Func<MethodRecoveryResult, string?> accessorProof)
     {
         using (var writer = new StreamWriter(Path.Combine(output, "recovery.jsonl")))
@@ -130,6 +130,9 @@ internal static class ReportStage
                     uncheckedInstances = result.UncheckedInstances > 0 ? result.UncheckedInstances : (int?)null,
                     foldedCallStatus = result.HasAmbiguousFoldedCall ? "折叠候选不唯一" : null,
                     explicitInitializations = status == "emitted" && result.Body is { } emittedBody ? CountExplicitInitializations(emittedBody) : (int?)null,
+                    explicitBarriers = status == "emitted" && result.Body is { } barrierBody
+                        ? barrierBody.Blocks.Sum(b => b.Statements.Count(s => s is ManagedCall call && call.Invocation.Method.Method == memoryBarrier))
+                        : (int?)null,
                     statements = result.Body?.Blocks.Sum(b => b.Statements.Count),
                     regions = result.Body?.Regions.Count,
                     features = result.Body is { } body ? Features(body) : null,

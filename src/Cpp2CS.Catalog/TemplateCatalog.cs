@@ -4,6 +4,7 @@ using Cpp2CS.Catalog.F3;
 using Cpp2CS.Catalog.F5;
 using Cpp2CS.Catalog.F6;
 using Cpp2CS.Catalog.F7;
+using Cpp2CS.Catalog.F12;
 using Cpp2CS.Kernel.Vocabulary;
 
 namespace Cpp2CS.Catalog;
@@ -44,5 +45,8 @@ public static class TemplateCatalog
         new WriteBarrierRecognizer(),
         new NewArrayRecognizer(),
         new ArrayElementTypeCheckRecognizer(),
+
+        // F12: 完全栅栏
+        new MemoryBarrierRecognizer(),
     ];
 }

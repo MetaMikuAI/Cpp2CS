@@ -108,6 +108,7 @@ public static class RecoverySession
         ReportStage.WritePublications(request.Output, allResults, skeleton);
         ReportStage.WriteTraces(request.Output, targetResults);
         ReportStage.WriteRecovery(request.Output, allResults, bytes, dependencyDefs, published,
+            types.CorlibMethod("System.Threading.Thread", "MemoryBarrier")?.Method,
             r => r.Body is null ? null : "kernel",
             _ => null);
         ReportStage.WriteEmitted(request.Output, published.Emitted, skeleton, dependencyDefs);
