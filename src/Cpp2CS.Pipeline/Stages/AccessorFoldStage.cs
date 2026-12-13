@@ -152,17 +152,7 @@ public sealed class AccessorFoldContext
     {
         if (candidateResults.TryGetValue(definition, out var existing))
             return existing;
-        MethodRecoveryResult recovered;
-        if (!keepGoing) recovered = recovery.RecoverDefinition(definition);
-        else
-        {
-            try { recovered = recovery.RecoverDefinition(definition); }
-            catch (Exception ex)
-            {
-                recovered = new MethodRecoveryResult(MethodRef.Open(definition), 0, null,
-                    [new RecoveryHole(0, $"内部异常 {ex.GetType().Name}: {ex.Message}") { Code = "recovery.Crash" }]);
-            }
-        }
+        var recovered = GenericInstanceCheck.RecoverDefinition(definition, recovery, keepGoing);
         candidateResults[definition] = recovered;
         return recovered;
     }
@@ -173,52 +163,14 @@ public sealed class AccessorFoldContext
         if (def.GenericParameters.Count == 0 && def.Owner.GenericParameters.Count == 0)
             return true;
 
-        genericEntriesByDef ??= facts.Registrations.Entries
-            .Where(e => e is { Kind: EntryKind.GenericMethod, Body: { } } && e.Address != 0)
-            .GroupBy(e => e.Body!.Method)
-            .ToDictionary(
-                g => g.Key,
-                g => g.GroupBy(e => e.Address)
-                    .OrderBy(a => a.Key)
-                    .Select(a => MethodEntries.SelectDefinition(a.Select(e => new NativeMethodEntry(e.Body!, e.Address))))
-                    .ToArray());
-
-        if (!genericEntriesByDef.TryGetValue(def, out var entries))
-            return true;
-        var others = entries.Where(e => e.Address != candidate.Entry).ToArray();
-        if (others.Length == 0)
-            return true;
-
-        var witnessFp = checkEmitter.Fingerprint(candidate.Body!, EmissionPolicy.Recovered);
-        var witnessEntry = entries.FirstOrDefault(e => e.Address == candidate.Entry);
-        var hasReferenceSharedWitness = MethodEntries.IsReferenceSharedWitness(witnessEntry?.Instance ?? candidate.Method);
-        var uncheckedCount = 0;
-
-        foreach (var other in others)
-        {
-            MethodRecoveryResult otherResult;
-            var target = new RecoveryTarget(other.Instance, other.Address);
-            if (!keepGoing) otherResult = target.Recover(recovery);
-            else
-            {
-                try { otherResult = target.Recover(recovery); }
-                catch { uncheckedCount++; continue; }
-            }
-            if (otherResult.Body is not { } otherBody
-                || checkEmitter.CheckEach([otherBody], EmissionPolicy.Recovered).Count > 0)
-            {
-                uncheckedCount++;
-                continue;
-            }
-            if (MethodEntries.IsReferenceSharedWitness(other.Instance))
-                hasReferenceSharedWitness = true;
-            var otherFp = checkEmitter.Fingerprint(otherBody, EmissionPolicy.Recovered);
-            if (!otherFp.AsSpan().SequenceEqual(witnessFp))
-                return false;
-        }
-
-        if (uncheckedCount > 0 && !hasReferenceSharedWitness)
-            return false;
-        return true;
+        genericEntriesByDef ??= GenericInstanceCheck.BuildEntriesByDef(facts);
+        var verified = GenericInstanceCheck.Verify(
+            candidate,
+            genericEntriesByDef,
+            checkEmitter,
+            checkEmitter,
+            other => GenericInstanceCheck.RecoverOne(new RecoveryTarget(other.Instance, other.Address), recovery, keepGoing),
+            out _);
+        return verified.Body is not null;
     }
 }

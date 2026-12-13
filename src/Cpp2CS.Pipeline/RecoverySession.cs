@@ -202,15 +202,7 @@ public static class RecoverySession
         if (genericTargets.Count == 0) return;
 
         var neededDefs = genericTargets.Select(i => allResults[i].Method.Method).ToHashSet();
-        var byDefAndAddress = facts.Registrations.Entries
-            .Where(e => e is { Kind: EntryKind.GenericMethod, Body: { } inst } && e.Address != 0 && neededDefs.Contains(inst.Method))
-            .GroupBy(e => e.Body!.Method)
-            .ToDictionary(
-                g => g.Key,
-                g => g.GroupBy(e => e.Address)
-                    .OrderBy(a => a.Key)
-                    .Select(a => MethodEntries.SelectDefinition(a.Select(e => new NativeMethodEntry(e.Body!, e.Address))))
-                    .ToArray());
+        var byDefAndAddress = GenericInstanceCheck.BuildEntriesByDef(facts, neededDefs);
 
         var watch = Stopwatch.StartNew();
         var checkEmitter = new BodyEmitter(skeleton, types, diagnostics: null);
@@ -221,72 +213,17 @@ public static class RecoverySession
         foreach (var i in genericTargets)
         {
             var r = allResults[i];
-            var def = r.Method.Method;
-            if (!byDefAndAddress.TryGetValue(def, out var entries)) continue;
-            var others = entries.Where(e => e.Address != r.Entry).ToArray();
-            if (others.Length == 0) continue;
-
-            var witnessFp = emitter.Fingerprint(r.Body!, EmissionPolicy.Recovered);
-            var witnessEntry = entries.FirstOrDefault(e => e.Address == r.Entry);
-            var hasReferenceSharedWitness = MethodEntries.IsReferenceSharedWitness(witnessEntry?.Instance ?? r.Method);
-            var diffs = new List<string>();
-            var uncheckedCount = 0;
-
-            foreach (var other in others)
-            {
-                checkedInstances++;
-                var otherResult = fold.FoldResult(RecoverOne(new RecoveryTarget(other.Instance, other.Address), recovery, keepGoing));
-                if (otherResult.Body is not { } otherBody
-                    || checkEmitter.CheckEach([otherBody], EmissionPolicy.Recovered).Count > 0)
-                {
-                    uncheckedCount++;
-                    continue;
-                }
-                if (MethodEntries.IsReferenceSharedWitness(other.Instance))
-                    hasReferenceSharedWitness = true;
-                var otherFp = checkEmitter.Fingerprint(otherBody, EmissionPolicy.Recovered);
-                if (!otherFp.AsSpan().SequenceEqual(witnessFp))
-                    diffs.Add($"{other.Instance} @ 0x{other.Address:x}");
-            }
-
-            MethodRecoveryResult updated;
-            if (diffs.Count > 0)
-            {
-                holedCount++;
-                updated = r with
-                {
-                    Body = null,
-                    Holes = RecoveryHole.Collect([
-                        .. r.Holes,
-                        new RecoveryHole(r.Entry, $"各实例的方法体不同：{string.Join("；", diffs)}") { Code = "recovery.GenericInstanceMismatch" },
-                    ]),
-                    CheckedOtherInstances = others.Length,
-                    UncheckedInstances = uncheckedCount,
-                };
-            }
-            else if (uncheckedCount > 0 && !hasReferenceSharedWitness)
-            {
-                holedCount++;
-                updated = r with
-                {
-                    Body = null,
-                    Holes = RecoveryHole.Collect([
-                        .. r.Holes,
-                        new RecoveryHole(r.Entry, "见证是值类型实例，其余实例未核对") { Code = "recovery.GenericValueWitnessUnchecked" },
-                    ]),
-                    CheckedOtherInstances = others.Length,
-                    UncheckedInstances = uncheckedCount,
-                };
-            }
-            else
-            {
-                if (uncheckedCount > 0) uncheckedDefs++;
-                updated = r with
-                {
-                    CheckedOtherInstances = others.Length,
-                    UncheckedInstances = uncheckedCount,
-                };
-            }
+            var updated = GenericInstanceCheck.Verify(
+                r,
+                byDefAndAddress,
+                emitter,
+                checkEmitter,
+                other => fold.FoldResult(RecoverOne(new RecoveryTarget(other.Instance, other.Address), recovery, keepGoing)),
+                out var checkedNow);
+            if (checkedNow == 0) continue;
+            checkedInstances += checkedNow;
+            if (updated.Body is null) holedCount++;
+            else if (updated.UncheckedInstances > 0) uncheckedDefs++;
 
             allResults[i] = updated;
             if (i < targetResults.Length) targetResults[i] = updated;
@@ -297,14 +234,6 @@ public static class RecoverySession
             log($"k11: {watch.Elapsed.TotalSeconds:F2}s (核对 {checkedInstances} 个其余实例，留洞 {holedCount}，未全部核对 {uncheckedDefs})");
     }
 
-    private static MethodRecoveryResult RecoverOne(RecoveryTarget target, KernelRecoveryAdapter recovery, bool keepGoing)
-    {
-        if (!keepGoing) return target.Recover(recovery);
-        try { return target.Recover(recovery); }
-        catch (Exception ex)
-        {
-            return new MethodRecoveryResult(target.Method, target.Entry, null,
-                [new RecoveryHole(target.Entry, $"内部异常 {ex.GetType().Name}: {ex.Message}") { Code = "recovery.Crash" }]);
-        }
-    }
+    private static MethodRecoveryResult RecoverOne(RecoveryTarget target, KernelRecoveryAdapter recovery, bool keepGoing) =>
+        GenericInstanceCheck.RecoverOne(target, recovery, keepGoing);
 }
