@@ -16,7 +16,16 @@ internal sealed record InputOverrides(
     ulong? ForcedIntValue = null,
     ulong? ForcedFloatBits = null,
     ulong? ForcedDoubleBits = null,
-    bool ArgOnly = true);
+    bool ArgOnly = true,
+    bool ForceReturnNull = false,
+    bool ForceReturnNonNull = false,
+    int? ForcedNullReturnOrdinal = null,
+    ulong? ForcedReturnIntValue = null,
+    ulong? ForcedReturnFloatBits = null,
+    ulong? ForcedReturnDoubleBits = null,
+    int MaxReturnOrdinal = 8,
+    string? ReceiverTypeKey = null,
+    DefinitionRef? ForcedReceiverType = null);
 
 /// <summary>一组定向补跑规格：所属类别标签与对应的输入覆盖。</summary>
 internal sealed record TargetedCase(string Category, InputOverrides Overrides);
@@ -29,7 +38,9 @@ internal sealed record NativeMethodAnalysis(
     IReadOnlyList<ulong> BitMasks,
     IReadOnlyList<uint> Float32Constants,
     IReadOnlyList<ulong> Float64Constants,
-    bool HasManagedCalls);
+    bool HasManagedCalls,
+    bool HasFloatCompare,
+    bool HasVirtualOrInterfaceDispatch);
 
 /// <summary>原生基本块内的比较常量及其控制流出口地址，用于按原生未覆盖边排定优先级。</summary>
 internal sealed record NativeBlockConstants(
@@ -64,10 +75,14 @@ internal static class TargetedInputs
     public const string NullArgCategory = "null-arg";
     public const string LongSequenceCategory = "long-seq";
     public const string BoundaryCategory = "boundary";
+    public const string ReturnValueCategory = "return-val";
+    public const string ReceiverTypeCategory = "receiver-type";
 
     private const int ClassInitBudget = 24;
     private const int NullArgBudget = 12;
     private const int LongSeqBudget = 8;
+    private const int ReturnValBudget = 24;
+    private const int ReceiverTypeBudget = 16;
     private static readonly int[] SequenceLengths = [4, 8, 16, 17];
 
     /// <summary>
@@ -94,11 +109,13 @@ internal static class TargetedInputs
         var float64 = new List<ulong>();
         var seenF64 = new HashSet<ulong>();
 
+        var hasFloatCompare = false;
         CollectUsageTypesFromScan(facts, entry, types, seenTypes);
-        CollectFromFunction(simplified.Function, facts, constants, types, seenTypes, blockConstants, bitMasks, seenMasks, float32, seenF32, float64, seenF64);
-        CollectFromFunction(raw.Function, facts, constants, types, seenTypes, null, bitMasks, seenMasks, float32, seenF32, float64, seenF64);
+        CollectFromFunction(simplified.Function, facts, constants, types, seenTypes, blockConstants, bitMasks, seenMasks, float32, seenF32, float64, seenF64, ref hasFloatCompare);
+        CollectFromFunction(raw.Function, facts, constants, types, seenTypes, null, bitMasks, seenMasks, float32, seenF32, float64, seenF64, ref hasFloatCompare);
 
         var hasManagedCalls = HasNativeManagedCalls(facts, entry, simplified.Function);
+        var hasVirtualOrInterfaceDispatch = HasNativeVirtualOrInterfaceDispatch(facts, entry, simplified.Function);
 
         return new NativeMethodAnalysis(
             new Hints(constants.ToArray(), types),
@@ -107,7 +124,9 @@ internal static class TargetedInputs
             bitMasks,
             float32,
             float64,
-            hasManagedCalls);
+            hasManagedCalls,
+            hasFloatCompare,
+            hasVirtualOrInterfaceDispatch);
     }
 
     public static TargetedPlan Plan(
@@ -169,9 +188,28 @@ internal static class TargetedInputs
             }
         }
 
+        // 预留给第（五）（六）类的名额，避免边界值耗尽全部 96 组预算；不适用时名额全留给第（四）类。
+        var receiverPlans = analysis.HasVirtualOrInterfaceDispatch
+            ? CollectReceiverTypePlans(argTypes, signature, analysis, index)
+            : [];
+        var reserveReturn = analysis.HasManagedCalls ? 20 : 0;
+        var reserveReceiver = receiverPlans.Count > 0 ? Math.Min(ReceiverTypeBudget, receiverPlans.Sum(p => p.Candidates.Count)) : 0;
+        var boundaryLimit = Math.Max(cases.Count, maxExtraCases - reserveReturn - reserveReceiver);
+
         // （四）整数实参取原生比较常量及邻值、类型边界值；浮点取 NaN、无穷、正负零及原生浮点常量
-        if (cases.Count < maxExtraCases)
-            AddBoundaryCases(cases, analysis, index, tested, signature, argTypes, firstParam, covered, maxExtraCases);
+        if (cases.Count < boundaryLimit)
+            AddBoundaryCases(cases, analysis, index, tested, signature, argTypes, firstParam, covered, boundaryLimit);
+
+        // （五）被调方法的返回值取空、0、1、边界值与未覆盖分支比较常量
+        if (analysis.HasManagedCalls && cases.Count < maxExtraCases)
+        {
+            var returnLimit = Math.Min(maxExtraCases - reserveReceiver, cases.Count + ReturnValBudget);
+            AddReturnValueCases(cases, analysis, covered, Math.Max(cases.Count, returnLimit));
+        }
+
+        // （六）接口调用和虚调用的接收者换一个实现类型（仅更换 World.Object 所选具体实现类型，不改世界建模）
+        if (receiverPlans.Count > 0 && cases.Count < maxExtraCases)
+            AddReceiverTypeCases(cases, receiverPlans, Math.Min(maxExtraCases, cases.Count + ReceiverTypeBudget));
 
         return new TargetedPlan(analysis.Hints, cases, analysis.ClassInitSites);
     }
@@ -504,6 +542,205 @@ internal static class TargetedInputs
         }
     }
 
+    private sealed record ReceiverTypePlan(string Key, IReadOnlyList<DefinitionRef> Candidates);
+
+    private static void AddReturnValueCases(
+        List<TargetedCase> cases,
+        NativeMethodAnalysis analysis,
+        HashSet<(ulong Address, uint Size)> covered,
+        int limit)
+    {
+        if (cases.Count >= limit) return;
+        // 1. 引用返回值：全部为空、全部非空、以及前 k 次非空而第 k 次为空（覆盖串联的判空早退分支）
+        cases.Add(new TargetedCase(ReturnValueCategory, new InputOverrides(ForceReturnNull: true)));
+        if (cases.Count < limit)
+            cases.Add(new TargetedCase(ReturnValueCategory, new InputOverrides(ForceReturnNonNull: true)));
+        for (var nullOrdinal = 1; nullOrdinal <= 3 && cases.Count < limit; nullOrdinal++)
+            cases.Add(new TargetedCase(ReturnValueCategory, new InputOverrides(ForcedNullReturnOrdinal: nullOrdinal)));
+
+        // 2. 整数/布尔返回值：优先取 0、1、-1、原生未覆盖分支比较常量、位测试掩码，再取边界值与邻值
+        var values = new List<(ulong Value, int MaxOrdinal)>();
+        var seen = new HashSet<ulong>();
+        void Add(ulong v, int maxOrdinal = 8)
+        {
+            if (seen.Add(v)) values.Add((v, maxOrdinal));
+        }
+
+        var borderExact = new List<ulong>();
+        var borderNeighbor = new List<ulong>();
+        foreach (var bc in analysis.BlockConstants)
+        {
+            var isBorder = !TargetedPlan.IsCovered(bc.BlockStart, covered)
+                || bc.Successors.Any(s => !TargetedPlan.IsCovered(s, covered));
+            if (!isBorder) continue;
+            borderExact.AddRange(bc.ExactConstants);
+            borderNeighbor.AddRange(bc.NeighborConstants);
+        }
+
+        Add(0UL);
+        Add(1UL);
+        Add(ulong.MaxValue); // -1
+        foreach (var v in borderExact) Add(v);
+        foreach (var mask in analysis.BitMasks) Add(mask);
+        Add(2UL);
+        Add(0x8000_0000UL, maxOrdinal: 2); // int.MinValue
+        Add(0x7FFF_FFFFUL, maxOrdinal: 2); // int.MaxValue
+        Add(1UL << 63, maxOrdinal: 2); // long.MinValue
+        Add(long.MaxValue, maxOrdinal: 2);
+        foreach (var v in borderNeighbor) Add(v);
+
+        // 若原生代码含浮点比较，同时给浮点/双精度返回值安排 NaN、±Inf、±0.0
+        if (analysis.HasFloatCompare)
+        {
+            (ulong F32, ulong F64)[] floatSpecials =
+            [
+                (BitConverter.SingleToUInt32Bits(float.NaN), BitConverter.DoubleToUInt64Bits(double.NaN)),
+                (BitConverter.SingleToUInt32Bits(float.PositiveInfinity), BitConverter.DoubleToUInt64Bits(double.PositiveInfinity)),
+                (BitConverter.SingleToUInt32Bits(float.NegativeInfinity), BitConverter.DoubleToUInt64Bits(double.NegativeInfinity)),
+                (BitConverter.SingleToUInt32Bits(0.0f), BitConverter.DoubleToUInt64Bits(0.0d)),
+                (BitConverter.SingleToUInt32Bits(-0.0f), BitConverter.DoubleToUInt64Bits(-0.0d)),
+            ];
+            foreach (var (f32, f64) in floatSpecials)
+            {
+                if (cases.Count >= limit) return;
+                cases.Add(new TargetedCase(ReturnValueCategory, new InputOverrides(ForcedReturnFloatBits: f32, ForcedReturnDoubleBits: f64)));
+            }
+        }
+
+        foreach (var (v, maxOrd) in values)
+        {
+            if (cases.Count >= limit) break;
+            cases.Add(new TargetedCase(ReturnValueCategory, new InputOverrides(ForcedReturnIntValue: v, MaxReturnOrdinal: maxOrd)));
+        }
+    }
+
+    private static List<ReceiverTypePlan> CollectReceiverTypePlans(
+        TypeRef[] argTypes,
+        NativeAbiSignature signature,
+        NativeMethodAnalysis analysis,
+        WorldIndex index)
+    {
+        var plans = new List<ReceiverTypePlan>();
+        void CollectForSlot(string key, TypeRef declared)
+        {
+            if (declared is not DefinitionRef d || d.Definition.IsValueType) return;
+            if (!d.Definition.IsInterface && (d.Definition.Attributes & TypeAttributes.Sealed) != 0) return;
+
+            var pool = new List<DefinitionRef>();
+            var seen = new HashSet<DefinitionRef>();
+
+            void AddIfValid(DefinitionRef cand)
+            {
+                if (!index.IsBuildable(cand) || !index.Types.IsAssignable(cand, d)) return;
+                // 具体类接收者换用真子类；接口与抽象类允许枚举全部可合成实现类
+                if (!d.Definition.IsInterface && (d.Definition.Attributes & TypeAttributes.Abstract) == 0 && cand.Equals(d)) return;
+                if (seen.Add(cand)) pool.Add(cand);
+            }
+
+            // 1. 优先加入原生元数据槽位引用的具体候选（覆盖 isinst / 特定实现分派）
+            foreach (var hintType in analysis.Hints.Types)
+            {
+                foreach (var hc in index.HintCandidates(d, hintType))
+                    if (hc is DefinitionRef hd) AddIfValid(hd);
+            }
+
+            // 2. 枚举 WorldIndex 提供的候选实现类，对接口优先挑目标接口位于 InterfaceOffsets 非首项的实现
+            var candidates = index.Candidates(d);
+            if (d.Definition.IsInterface)
+            {
+                int InterfaceIndex(DefinitionRef c)
+                {
+                    var offs = c.Definition.InterfaceOffsets;
+                    for (var i = 0; i < offs.Count; i++)
+                        if (offs[i].Interface.Substitute(c.Arguments, []).Equals(d)) return i;
+                    return -1;
+                }
+                foreach (var c in candidates.OrderByDescending(c => InterfaceIndex(c) > 0).ThenByDescending(c => c.Definition.InterfaceOffsets.Count))
+                    AddIfValid(c);
+            }
+            else
+            {
+                foreach (var c in candidates)
+                    AddIfValid(c);
+            }
+
+            if (d.Equals(index.Types.Object) || index.Types.IsAssignable(index.Types.String, d))
+                AddIfValid(index.Types.String);
+
+            if (pool.Count > 0)
+                plans.Add(new ReceiverTypePlan(key, pool));
+        }
+
+        for (var pos = 0; pos < argTypes.Length; pos++)
+        {
+            var isThis = pos == 0 && signature.This is not null;
+            var rawType = argTypes[pos];
+            var declared = rawType is ByRefRef b ? b.Element : rawType;
+            var key = isThis ? "this" : $"arg{pos}";
+            CollectForSlot(key, declared);
+        }
+
+        // 若 this 为具体类或结构体，同时收集其直接接口/非密封引用字段（如 comparer、nextSink、stream），覆盖成员接收者上的虚/接口调用
+        if (signature.This is not null && argTypes.Length > 0)
+        {
+            var thisType = argTypes[0] is ByRefRef tb ? tb.Element : argTypes[0];
+            if (thisType is DefinitionRef td && !td.Definition.IsInterface && (td.Definition.Attributes & TypeAttributes.Abstract) == 0)
+            {
+                for (TypeRef? cur = td; cur is DefinitionRef c; cur = c.Definition.BaseType?.Substitute(c.Arguments, []))
+                {
+                    if (index.Facts.Layouts.Of(c) is not { } layout) break;
+                    foreach (var slot in layout.Fields)
+                    {
+                        var ft = slot.Type.Substitute(c.Arguments, []);
+                        CollectForSlot($"this.{slot.Field.Name}", ft);
+                    }
+                }
+            }
+        }
+
+        return plans;
+    }
+
+    private static void AddReceiverTypeCases(
+        List<TargetedCase> cases,
+        List<ReceiverTypePlan> plans,
+        int limit)
+    {
+        var maxDepth = plans.Max(p => p.Candidates.Count);
+        for (var idx = 0; idx < maxDepth && cases.Count < limit; idx++)
+        {
+            foreach (var plan in plans)
+            {
+                if (cases.Count >= limit) break;
+                if (idx >= plan.Candidates.Count) continue;
+                cases.Add(new TargetedCase(ReceiverTypeCategory, new InputOverrides(
+                    ReceiverTypeKey: plan.Key,
+                    ForcedReceiverType: plan.Candidates[idx])));
+            }
+        }
+    }
+
+    private static bool HasNativeVirtualOrInterfaceDispatch(ProgramFacts facts, ulong entry, Cpp2CS.Machine.Flow.MachineFunction function)
+    {
+        var fnIndex = facts.Code.EntryIndex(entry);
+        if (fnIndex >= 0)
+        {
+            if (facts.Scan.ShapeOf(fnIndex).IndirectCalls > 0) return true;
+            foreach (var r in facts.Scan.Of(fnIndex))
+            {
+                if (r.Kind is RefKind.Call or RefKind.TailCall
+                    && facts.Helpers.At(r.Target)?.Kind is HelperKind.InterfaceLookup or HelperKind.IsInst or HelperKind.IsAssignableFrom)
+                    return true;
+            }
+        }
+        foreach (var block in function.Blocks)
+            foreach (var stmt in block.Statements)
+                if (stmt is Call c && (c.Kind is CallKind.Indirect or CallKind.TailIndirect
+                    || c.Target is Const t && facts.Helpers.At(t.Value)?.Kind is HelperKind.InterfaceLookup or HelperKind.IsInst or HelperKind.IsAssignableFrom))
+                    return true;
+        return false;
+    }
+
     private static bool HasNativeManagedCalls(ProgramFacts facts, ulong entry, Cpp2CS.Machine.Flow.MachineFunction function)
     {
         var fnIndex = facts.Code.EntryIndex(entry);
@@ -597,7 +834,8 @@ internal static class TargetedInputs
         List<uint> float32,
         HashSet<uint> seenF32,
         List<ulong> float64,
-        HashSet<ulong> seenF64)
+        HashSet<ulong> seenF64,
+        ref bool hasFloatCompare)
     {
         var defs = new Dictionary<Variable, Expr>();
         foreach (var block in function.Blocks)
@@ -734,10 +972,12 @@ internal static class TargetedInputs
                         switch (expr)
                         {
                             case Compare(var cond, var left, var right) when IsFloatCompare(cond):
+                                hasFloatCompare = true;
                                 RecordFloatOperand(left);
                                 RecordFloatOperand(right);
                                 break;
                             case Flags(FlagKind.FloatCompare or FlagKind.FloatUnorderedCompare, var left, var right, _):
+                                hasFloatCompare = true;
                                 RecordFloatOperand(left);
                                 if (right is not null) RecordFloatOperand(right);
                                 break;

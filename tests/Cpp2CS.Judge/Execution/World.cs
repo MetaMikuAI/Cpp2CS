@@ -779,13 +779,13 @@ internal sealed partial class World
         switch (Types.Kind(type))
         {
             case TypeKind.Bool:
-                if (TryOverrideInt(key, out var forcedBool)) return forcedBool != 0 ? 1UL : 0UL;
+                if (TryOverrideInt(key, depth, out var forcedBool)) return forcedBool != 0 ? 1UL : 0UL;
                 return (ulong)rng.Next(2);
             case TypeKind.Int:
             {
                 var bits = Types.Bits(type);
                 var mask = bits == 64 ? ulong.MaxValue : (1UL << bits) - 1;
-                if (TryOverrideInt(key, out var forcedInt)) return forcedInt & mask;
+                if (TryOverrideInt(key, depth, out var forcedInt)) return forcedInt & mask;
                 // 方法中的常量（含 ±1）优先：比较的两个分支、枚举的特定成员都靠它走到；调用的返回值常与常量比较（如 Count() == 1），更多地取常量
                 if (Hints.Constants.Count > 0 && rng.Next(key.StartsWith("return", StringComparison.Ordinal) ? 2 : 3) == 0)
                     return Hints.Constants[rng.Next(Hints.Constants.Count)] & mask;
@@ -803,25 +803,38 @@ internal sealed partial class World
             }
             case TypeKind.Float:
             {
-                if (TryOverrideFloat(key, out var forcedFloat)) return forcedFloat & 0xFFFF_FFFFUL;
+                if (TryOverrideFloat(key, depth, out var forcedFloat)) return forcedFloat & 0xFFFF_FFFFUL;
                 float[] values = [0, 1, -1, 0.5f, 2.5f, 100, -3.25f, float.NaN, 1e-3f];
                 return BitConverter.SingleToUInt32Bits(rng.Next(4) == 0 ? (float)(rng.NextDouble() * 200 - 100) : values[rng.Next(values.Length)]);
             }
             case TypeKind.Double:
             {
-                if (TryOverrideDouble(key, out var forcedDouble)) return forcedDouble;
+                if (TryOverrideDouble(key, depth, out var forcedDouble)) return forcedDouble;
                 double[] values = [0, 1, -1, 0.5, 2.5, 100, -3.25, double.NaN, 1e-3];
                 return BitConverter.DoubleToUInt64Bits(rng.Next(4) == 0 ? rng.NextDouble() * 200 - 100 : values[rng.Next(values.Length)]);
             }
             case TypeKind.Pointer:
                 if (type is ByRefRef b) return ValueStorage(b.Element, key);
                 if (type is PointerRef) return 0;
-                if (TryOverrideInt(key, out var forcedPtr)) return forcedPtr;
+                if (TryOverrideInt(key, depth, out var forcedPtr)) return forcedPtr;
                 // 原生整数是可复制的位型；非零、高位和负值可区分结构体中的不同指针字段。
                 ulong[] pointers = [0, 1, uint.MaxValue, 1UL << 32, 1UL << 63, ulong.MaxValue];
                 return pointers[rng.Next(pointers.Length)];
             case TypeKind.Reference:
                 if (overrides?.NullArgKey is { } nullKey && key == nullKey) return 0;
+                if (overrides is not null && depth == 0 && TryParseReturnKey(key, out var retOrd, out var isDirect) && isDirect)
+                {
+                    if (overrides.ForceReturnNull && retOrd < overrides.MaxReturnOrdinal) return 0;
+                    if (overrides.ForceReturnNonNull && retOrd < overrides.MaxReturnOrdinal)
+                        return Object(type, key, depth + 1);
+                    if (overrides.ForcedNullReturnOrdinal is { } targetNullOrd)
+                    {
+                        if (retOrd == targetNullOrd) return 0;
+                        if (retOrd < targetNullOrd) return Object(type, key, depth + 1);
+                    }
+                }
+                if (overrides?.ForcedReceiverType is not null && overrides.ReceiverTypeKey == key && depth <= 1)
+                    return Object(type, key, depth + 1);
                 if (overrides?.ForcedSequenceLength is not null && depth == 0 && (type.Equals(Types.String) || type is ArrayRef { IsVector: true }))
                     return Object(type, key, depth + 1);
                 if (depth >= MaxDepth || rng.Next(5) == 0) return 0;
@@ -831,38 +844,75 @@ internal sealed partial class World
         }
     }
 
+    private static bool TryParseReturnKey(string key, out int ordinal, out bool isDirect)
+    {
+        ordinal = -1;
+        isDirect = false;
+        if (!key.StartsWith("return", StringComparison.Ordinal) || key.Length <= 6) return false;
+        var i = 6;
+        var value = 0;
+        while (i < key.Length && key[i] is >= '0' and <= '9')
+        {
+            if (value > 1_000_000) return false;
+            value = value * 10 + (key[i] - '0');
+            i++;
+        }
+        if (i == 6) return false;
+        ordinal = value;
+        isDirect = i == key.Length;
+        return isDirect || key[i] == '.';
+    }
+
+    private bool MatchesReturnOverride(string key, int depth) =>
+        overrides is not null && depth == 0 && TryParseReturnKey(key, out var ordinal, out _) && ordinal < overrides.MaxReturnOrdinal;
+
     private bool MatchesBoundaryTarget(string key) =>
         overrides is not null && (overrides.TargetKey is { } target
             ? key == target
             : key.StartsWith("arg", StringComparison.Ordinal) || (!overrides.ArgOnly && key.StartsWith("this", StringComparison.Ordinal)));
 
-    private bool TryOverrideInt(string key, out ulong value)
+    private bool TryOverrideInt(string key, int depth, out ulong value)
     {
         if (overrides?.ForcedIntValue is { } forced && MatchesBoundaryTarget(key))
         {
             value = forced;
             return true;
         }
+        if (overrides?.ForcedReturnIntValue is { } forcedRet && MatchesReturnOverride(key, depth))
+        {
+            value = forcedRet;
+            return true;
+        }
         value = 0;
         return false;
     }
 
-    private bool TryOverrideFloat(string key, out ulong bits)
+    private bool TryOverrideFloat(string key, int depth, out ulong bits)
     {
         if (overrides?.ForcedFloatBits is { } forced && MatchesBoundaryTarget(key))
         {
             bits = forced;
             return true;
         }
+        if (overrides?.ForcedReturnFloatBits is { } forcedRet && MatchesReturnOverride(key, depth))
+        {
+            bits = forcedRet;
+            return true;
+        }
         bits = 0;
         return false;
     }
 
-    private bool TryOverrideDouble(string key, out ulong bits)
+    private bool TryOverrideDouble(string key, int depth, out ulong bits)
     {
         if (overrides?.ForcedDoubleBits is { } forced && MatchesBoundaryTarget(key))
         {
             bits = forced;
+            return true;
+        }
+        if (overrides?.ForcedReturnDoubleBits is { } forcedRet && MatchesReturnOverride(key, depth))
+        {
+            bits = forcedRet;
             return true;
         }
         bits = 0;
@@ -879,6 +929,8 @@ internal sealed partial class World
     public ulong Object(TypeRef declared, string key, int depth)
     {
         var rng = Rng(key + "#type");
+        if (overrides?.ForcedReceiverType is { } forcedReceiver && overrides.ReceiverTypeKey == key)
+            return forcedReceiver.Equals(Types.String) ? String(RandomText(rng)) : Instance(forcedReceiver, key, depth);
         if (declared.Equals(Types.String))
             return String(overrides?.ForcedSequenceLength is { } strLen && depth <= 2 ? RandomText(rng, strLen) : RandomText(rng));
         if (declared is ArrayRef { IsVector: true } array)
