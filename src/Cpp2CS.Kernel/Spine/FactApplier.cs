@@ -201,15 +201,20 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         // 2. 先在只读快照上逐条独立核对候选事实（图纸 6.3）：
         //    非法事实直接拒绝并记入 rejectedKeys，不进入冲突仲裁，避免错误事实污染合法事实或产生伪冲突洞。
         var validated = new List<ValidatedPlan>();
+        var blockedCalls = new List<(CandidateItem Item, HashSet<Variable> LiveResults, string Reason)>();
         foreach (var item in candidates)
         {
             switch (item.Fact)
             {
                 case CallFact cf:
-                    var callStatus = ValidateCallFact(item, cf, snapshot, allowFoldedTieBreak, out var callPlan, out var callReason);
+                    var callStatus = ValidateCallFact(item, cf, snapshot, allowFoldedTieBreak, out var callPlan, out var callReason, out var liveResults);
                     if (callStatus == RuleDecisionStatus.Applied && callPlan is not null)
                     {
                         validated.Add(callPlan);
+                    }
+                    else if (liveResults is not null && callReason is not null)
+                    {
+                        blockedCalls.Add((item, liveResults, callReason));
                     }
                     else if (callStatus == RuleDecisionStatus.NoOp)
                     {
@@ -259,7 +264,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             }
         }
 
-        if (validated.Count == 0) return new(0, 0, rejectedCount, 0, null);
+        if (validated.Count == 0 && blockedCalls.Count == 0) return new(0, 0, rejectedCount, 0, null);
 
         // 3. 按稳定站点分组：对已通过独立核对的事实做去重与同站点冲突仲裁（图纸 6.3）
         var active = new List<ValidatedPlan>();
@@ -381,10 +386,11 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             }
         }
 
-        // 6. 提交最内层互不重叠的区域事实；与已改写区域共享任何出口/触及块的后续区域延后至下一轮，
-        //    避免前一个区域改写使后一个区域的 φ 前驱下标或支配信息失效。
+        // 6. 同轮只提交互不干扰的最内层区域。没有 φ 的公共异常出口只增删各自的前驱边，
+        //    可在同轮重接，但不能同时作为区域内块、共享终结块或正常出口。
         var touchedRegionBlocks = new HashSet<Block>(ReferenceEqualityComparer.Instance);
         var touchedSharedTerminals = new HashSet<Block>(ReferenceEqualityComparer.Instance);
+        var sharedHandlers = new HashSet<Block>(ReferenceEqualityComparer.Instance);
         var reservedForRegions = new HashSet<Block>(ReferenceEqualityComparer.Instance);
         foreach (var deferredPlan in deferredRegions)
         {
@@ -394,7 +400,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         var rewroteEscapingVars = false;
         foreach (var plan in selectedRegions)
         {
-            if (rewroteEscapingVars || RegionOverlapsTouched(plan, touchedRegionBlocks, touchedSharedTerminals))
+            if (rewroteEscapingVars || RegionOverlapsTouched(plan, touchedRegionBlocks, touchedSharedTerminals, sharedHandlers))
             {
                 Record(plan.Item, RuleDecisionStatus.Deferred, "与本轮已应用区域共享边界块或逃逸改写，延后至下一轮");
                 deferredCount++;
@@ -407,6 +413,10 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 Record(plan.Item, RuleDecisionStatus.Applied, reason);
                 appliedCount++;
                 rewroteEscapingVars |= hadEscapingRewrite;
+                if (plan.RetainedExceptionTarget is { } handler && handler.Statements.FirstOrDefault() is not Phi
+                    && !plan.Footprint.OwnedBlocksG.Contains(handler) && !plan.Footprint.SharedTerminalBlocksG.Contains(handler)
+                    && !plan.ExitBlocks.Contains(handler))
+                    sharedHandlers.Add(handler);
                 RecordTouchedBlocks(plan, touchedRegionBlocks, includeSharedTerminals: plan.RetainedExceptionTarget is not null);
                 touchedSharedTerminals.UnionWith(plan.Footprint.SharedTerminalBlocksG);
                 RecordTouchedBlocks(plan, reservedForRegions, includeSharedTerminals: true);
@@ -475,6 +485,23 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             {
                 ssaError = errors[0];
                 holes.Add(new HoleRecord(HoleCategory.ProofFailure, graphG.Entry, $"改写后 SSA 校验失败：{ssaError}", Rule: "FactApplier.Ssa"));
+            }
+        }
+
+        // 下游调用在同轮收窄后，原先观察结果的 φ 可能已被清理。仅在这些使用全部消失时
+        // 留给下一轮重新识别并完整核对；本轮不提交受阻的调用，也不复用旧快照的计划。
+        foreach (var (item, liveResults, reason) in blockedCalls)
+        {
+            if (appliedCount > 0 && ssaError is null && FindLiveVariables(graphG, liveResults).Count == 0)
+            {
+                Record(item, RuleDecisionStatus.Deferred, "调用结果的活使用已消失，延后至下一轮重新核对");
+                deferredCount++;
+            }
+            else
+            {
+                Record(item, RuleDecisionStatus.Rejected, reason);
+                rejectedKeys.Add(item.RejectionKey);
+                rejectedCount++;
             }
         }
 
@@ -563,7 +590,8 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
     private static bool RegionOverlapsTouched(
         RegionApplyPlan plan,
         HashSet<Block> touched,
-        HashSet<Block> touchedSharedTerminals)
+        HashSet<Block> touchedSharedTerminals,
+        HashSet<Block> sharedHandlers)
     {
         if (touched.Count == 0 && touchedSharedTerminals.Count == 0) return false;
         var fp = plan.Footprint;
@@ -572,7 +600,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         if (plan.ExitBlocks.Any(b => touched.Contains(b) || touchedSharedTerminals.Contains(b))) return true;
         if (plan.RetainedExceptionTarget is { } ex)
         {
-            if (touched.Contains(ex) || touchedSharedTerminals.Contains(ex)) return true;
+            if (touchedSharedTerminals.Contains(ex) || (touched.Contains(ex) && !sharedHandlers.Contains(ex))) return true;
             if (fp.SharedTerminalBlocksG.Overlaps(touchedSharedTerminals)) return true;
         }
         return false;
@@ -596,9 +624,11 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         AnalysisSnapshot snapshot,
         bool allowFoldedTieBreak,
         out CallApplyPlan? plan,
-        out string? reason)
+        out string? reason,
+        out HashSet<Variable>? liveResults)
     {
         plan = null;
+        liveResults = null;
         var index = snapshot.Index;
         var graphG = snapshot.GraphG;
         if (!index.IsValid(fact.Call))
@@ -821,6 +851,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             }
             else
             {
+                liveResults = liveDropped;
                 reason = $"被收窄掉的调用结果 {string.Join(", ", liveDropped)} 在调用点出口仍被观察";
                 return RuleDecisionStatus.Rejected;
             }
