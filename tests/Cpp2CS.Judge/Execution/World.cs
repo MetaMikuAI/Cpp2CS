@@ -182,20 +182,17 @@ internal sealed class WorldIndex
     }
 
     /// <summary>判断候选类是否具备完整布局与可合成字段，在选候选阶段即剔除不可构造类型。</summary>
-    public bool IsBuildable(DefinitionRef type) => IsBuildable(type, []);
-
-    private bool IsBuildable(DefinitionRef type, HashSet<TypeRef> visiting)
+    public bool IsBuildable(DefinitionRef type)
     {
         if (buildable.TryGetValue(type, out var cached)) return cached;
-        if (!visiting.Add(type)) return true;
-        var result = CheckBuildable(type, visiting);
-        visiting.Remove(type);
-        if (visiting.Count == 0) buildable[type] = result;
-        return result;
+        // 每条字段路径都要求可构造。每个闭合类型在本次检查中展开一次，任一失败直接传至根。
+        // 环中的中间结果依赖尚未检查完的字段，只有根的最终结论可以跨检查复用。
+        return buildable[type] = CheckBuildable(type, []);
     }
 
-    private bool CheckBuildable(DefinitionRef type, HashSet<TypeRef> visiting)
+    private bool CheckBuildable(DefinitionRef type, HashSet<TypeRef> visited)
     {
+        if (!visited.Add(type)) return true;
         if (type.Equals(Types.String)) return true;
         if (type.Definition.Name == "<Module>") return false;
         if (!HasKlassLayout(type)) return false;
@@ -207,14 +204,14 @@ internal sealed class WorldIndex
             foreach (var slot in layout.Fields)
             {
                 var fieldType = slot.Type.Substitute(c.Arguments, []);
-                if (!IsBuildableField(fieldType, visiting)) return false;
+                if (!IsBuildableField(fieldType, visited)) return false;
             }
         }
         return true;
     }
 
     // 布局关系可以成环，例如类型实现自己的嵌套接口。与 Klass 一样按闭合类型去重，
-    // 单独记录已检查的布局，避免字段构造的 visiting 提前跳过根类型或漏查其他分支。
+    // 单独记录已检查的布局，避免字段构造的 visited 提前跳过根类型或漏查其他分支。
     private bool HasKlassLayout(DefinitionRef root)
     {
         var pending = new Stack<DefinitionRef>();
@@ -242,34 +239,32 @@ internal sealed class WorldIndex
         return true;
     }
 
-    private bool IsBuildableField(TypeRef fieldType, HashSet<TypeRef> visiting)
+    private bool IsBuildableField(TypeRef fieldType, HashSet<TypeRef> visited)
     {
         switch (Types.Kind(fieldType))
         {
             case TypeKind.Bool or TypeKind.Int or TypeKind.Float or TypeKind.Double:
                 return Types.Size(fieldType) > 0;
             case TypeKind.Pointer:
-                if (fieldType is ByRefRef b) return IsBuildableField(b.Element, visiting);
+                if (fieldType is ByRefRef b) return IsBuildableField(b.Element, visited);
                 return fieldType is PointerRef || Types.Size(fieldType) > 0;
             case TypeKind.Struct:
                 if (fieldType is not DefinitionRef sd || Types.Size(sd) <= 0 || Facts.Layouts.Of(sd) is not { } sl)
                     return false;
-                if (!visiting.Add(sd)) return true;
-                var ok = HasKlassLayout(sd) && sl.Fields.All(f => IsBuildableField(f.Type.Substitute(sd.Arguments, []), visiting));
-                visiting.Remove(sd);
-                return ok;
+                if (!visited.Add(sd)) return true;
+                return HasKlassLayout(sd) && sl.Fields.All(f => IsBuildableField(f.Type.Substitute(sd.Arguments, []), visited));
             case TypeKind.Reference:
                 if (fieldType is ArrayRef arr)
                 {
                     if (!arr.IsVector) return false;
                     if (arr.Element is DefinitionRef ed && !HasKlassLayout(ed)) return false;
-                    return IsBuildableField(arr.Element, visiting);
+                    return IsBuildableField(arr.Element, visited);
                 }
                 if (fieldType is DefinitionRef fd
                     && !fd.Definition.IsInterface
                     && (fd.Definition.Attributes & TypeAttributes.Abstract) == 0
                     && !fd.Equals(Types.Object))
-                    return IsBuildable(fd, visiting);
+                    return buildable.TryGetValue(fd, out var cached) ? cached : CheckBuildable(fd, visited);
                 return true;
             default:
                 return false;
