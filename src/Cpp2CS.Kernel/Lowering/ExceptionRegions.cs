@@ -25,6 +25,7 @@ internal sealed record ExceptionPlan(IReadOnlyList<ExceptionRegionPlan> Regions,
 /// <list type="bullet">
 /// <item>若机器层异常归一失败，返回归一记录中的明确失败原因（如各失败子类或未接入平台说明）。</item>
 /// <item>对每个活动处理入口，以抛出块的最近公共支配者求 try 范围（若覆盖发往别处的抛出点则退到 <see cref="Between"/>）；处理块为入口支配的块且禁止外部前驱。</item>
+/// <item>try 范围内不带异常边的块不得含可抛语句（调用、再抛、继续展开），否则留洞。</item>
 /// <item>核对区域之间只嵌套或不相交，按区域嵌套排布连续块序（处理入口固定为处理区首块），并按内层优先排序供 CIL 异常表直接写出。</item>
 /// </list>
 /// </summary>
@@ -114,6 +115,13 @@ internal static class ExceptionRegions
             foreach (var block in region.Try)
                 if (Foreign(block, region.Pad, region.Try))
                     return RecoveryDiagnostics.Fail(block.Start, "异常 try 扩张覆盖了发往其他处理体的调用", rule: "ExceptionRegions");
+
+        // try 的范围按支配关系求，会比异常表登记的宽；只许多圈进不会抛出的块。
+        // 没有异常边的块里的调用，原生代码中异常直接向外传播，圈进 try 会被这个处理体接住。
+        foreach (var region in regions)
+            foreach (var block in region.Try)
+                if (block.Handler is null && block.Statements.Any(s => s is Call or Rethrow or ContinueUnwind))
+                    return RecoveryDiagnostics.Fail(block.Start, "异常 try 范围内有不带异常边的可抛语句", rule: "ExceptionRegions");
 
         // 区域之间只能嵌套（一个区域整体位于另一个的 try 或处理块中）或不相交。
         foreach (var a in regions)
