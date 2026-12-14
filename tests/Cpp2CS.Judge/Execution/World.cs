@@ -198,7 +198,7 @@ internal sealed class WorldIndex
     {
         if (type.Equals(Types.String)) return true;
         if (type.Definition.Name == "<Module>") return false;
-        if (!HasKlassLayout(type, visiting)) return false;
+        if (!HasKlassLayout(type)) return false;
         if (DelegateModel.Invoke(type) is not null) return true;
         for (TypeRef? current = type; current is DefinitionRef c; current = c.Definition.BaseType?.Substitute(c.Arguments, []))
         {
@@ -213,27 +213,30 @@ internal sealed class WorldIndex
         return true;
     }
 
-    private bool HasKlassLayout(DefinitionRef type, HashSet<TypeRef> visiting)
+    // 布局关系可以成环，例如类型实现自己的嵌套接口。与 Klass 一样按闭合类型去重，
+    // 单独记录已检查的布局，避免字段构造的 visiting 提前跳过根类型或漏查其他分支。
+    private bool HasKlassLayout(DefinitionRef root)
     {
-        if (Facts.Layouts.Of(type) is null) return false;
-        var underlying = ManagedTypes.Underlying(type);
-        if (!underlying.Equals(type) && (underlying is not DefinitionRef ud || Facts.Layouts.Of(ud) is null))
-            return false;
-        if (type.Definition.DeclaringType is { } outer)
+        var pending = new Stack<DefinitionRef>();
+        var seen = new HashSet<DefinitionRef>();
+        pending.Push(root);
+        while (pending.TryPop(out var type))
         {
-            var outerRef = new DefinitionRef(outer, type.Arguments.Take(outer.GenericParameters.Count).ToArray());
-            if (!HasKlassLayout(outerRef, visiting)) return false;
-        }
-        if (type.Definition.BaseType?.Substitute(type.Arguments, []) is DefinitionRef baseType && !HasKlassLayout(baseType, visiting))
-            return false;
-        foreach (var pair in type.Definition.InterfaceOffsets)
-        {
-            if (pair.Interface.Substitute(type.Arguments, []) is not DefinitionRef iface || Facts.Layouts.Of(iface) is null)
+            if (!seen.Add(type)) continue;
+            if (Facts.Layouts.Of(type) is null) return false;
+            var underlying = ManagedTypes.Underlying(type);
+            if (!underlying.Equals(type) && (underlying is not DefinitionRef ud || Facts.Layouts.Of(ud) is null))
                 return false;
-            if (iface.Definition.DeclaringType is { } io)
+            if (type.Definition.DeclaringType is { } outer)
+                pending.Push(new DefinitionRef(outer, type.Arguments.Take(outer.GenericParameters.Count).ToArray()));
+            if (type.Definition.BaseType?.Substitute(type.Arguments, []) is DefinitionRef baseType)
+                pending.Push(baseType);
+            foreach (var pair in type.Definition.InterfaceOffsets)
             {
-                var ioRef = new DefinitionRef(io, iface.Arguments.Take(io.GenericParameters.Count).ToArray());
-                if (!HasKlassLayout(ioRef, visiting)) return false;
+                if (pair.Interface.Substitute(type.Arguments, []) is not DefinitionRef iface || Facts.Layouts.Of(iface) is null)
+                    return false;
+                if (iface.Definition.DeclaringType is { } io)
+                    pending.Push(new DefinitionRef(io, iface.Arguments.Take(io.GenericParameters.Count).ToArray()));
             }
         }
         return true;
@@ -252,14 +255,14 @@ internal sealed class WorldIndex
                 if (fieldType is not DefinitionRef sd || Types.Size(sd) <= 0 || Facts.Layouts.Of(sd) is not { } sl)
                     return false;
                 if (!visiting.Add(sd)) return true;
-                var ok = HasKlassLayout(sd, visiting) && sl.Fields.All(f => IsBuildableField(f.Type.Substitute(sd.Arguments, []), visiting));
+                var ok = HasKlassLayout(sd) && sl.Fields.All(f => IsBuildableField(f.Type.Substitute(sd.Arguments, []), visiting));
                 visiting.Remove(sd);
                 return ok;
             case TypeKind.Reference:
                 if (fieldType is ArrayRef arr)
                 {
                     if (!arr.IsVector) return false;
-                    if (arr.Element is DefinitionRef ed && !HasKlassLayout(ed, visiting)) return false;
+                    if (arr.Element is DefinitionRef ed && !HasKlassLayout(ed)) return false;
                     return IsBuildableField(arr.Element, visiting);
                 }
                 if (fieldType is DefinitionRef fd
