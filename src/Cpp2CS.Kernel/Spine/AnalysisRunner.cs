@@ -31,6 +31,7 @@ internal sealed class AnalysisSnapshot
     public required Dominators DominatorsG { get; init; }
     public required Dominators DominatorsCopy { get; init; }
     public required AnalysisIndex Index { get; init; }
+    internal RepeatedBranchProof RepeatedBranches { get; } = new();
     public required ProgramFacts Facts { get; init; }
     public required IManagedAbi Abi { get; init; }
     public required CallShapes Shapes { get; init; }

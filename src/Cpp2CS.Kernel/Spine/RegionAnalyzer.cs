@@ -14,7 +14,7 @@ internal static class RegionAnalyzer
 {
     private const int MaxRegionBlocks = 64;
 
-    public static RegionInfo? ComputeBranchRegion(BranchSiteId branchId, AnalysisSnapshot snapshot)
+    public static RegionInfo? ComputeBranchRegion(BranchSiteId branchId, AnalysisSnapshot snapshot, bool paired = false)
     {
         var index = snapshot.Index;
         if (!index.IsValid(branchId)) return null;
@@ -39,8 +39,22 @@ internal static class RegionAnalyzer
         bool armTDirect = false, armFDirect = false;
         bool armTThrows = false, armFThrows = false;
 
+        // 双出口查询单独截取两臂，不把出口之后可能存在的共同汇合点当成区域边界。
+        if (paired)
+        {
+            bool IsArm(Block arm) => arm.Predecessors.Count == 1 && arm.Predecessors[0] == entryG
+                && arm.Handler is null && arm.Statements.LastOrDefault() is Branch terminal && arm.HasBranchSuccessors(terminal)
+                && arm.Successors[0] != arm.Successors[1]
+                && arm.Successors.All(b => b != entryG && b != trueG && b != falseG);
+            if (entryG.Handler is not null || !IsArm(trueG) || !IsArm(falseG)
+                || !trueG.Successors.All(falseG.Successors.Contains)) return null;
+            armTInt = [trueG];
+            armFInt = [falseG];
+            armTShared = [];
+            armFShared = [];
+        }
         // 1. 先检查纯非对称菱形（一臂无内部终结块且独占汇合到另一臂，含汇合出口自身仅抛出的情况如无条件抛出方法前的元数据守卫）
-        if (TryCollectArmToTarget(trueG, entryG, falseG, graphG, domG, out var pureTInt, out var pureTShared)
+        else if (TryCollectArmToTarget(trueG, entryG, falseG, graphG, domG, out var pureTInt, out var pureTShared)
             && pureTShared.Count == 0 && !pureTInt.Any(b => b.NormalSuccessorCount == 0))
         {
             joinG = falseG;

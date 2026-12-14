@@ -58,6 +58,9 @@ public interface IVocabulary
     /// <summary>10. 以该分支为入口的单入口区域（内部块、双臂、正常与异常出口、出口 φ 与逃逸值）；无法构成单入口区域时返回 null。</summary>
     RegionInfo? Region(BranchSiteId branch);
 
+    /// <summary>两臂分别分支到同一对出口的单入口区域。仅说明控制流，不保证两臂语义一致。</summary>
+    RegionInfo? PairedBranchRegion(BranchSiteId branch);
+
     /// <summary>11. 区域内的全部可观察效果（调用、内存写入、有序访存、未建模效果），按次序返回。</summary>
     IReadOnlyList<RegionEffect> Effects(RegionId region);
 

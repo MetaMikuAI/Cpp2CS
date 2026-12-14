@@ -272,6 +272,9 @@ public sealed record SingleExit(BlockId Target) : RegionExitPlan;
 /// <summary>保留双出口条件分支（替换操作产生布尔结果 0，非零走 TrueTarget、零走 FalseTarget，如内联 TypeCheck）。</summary>
 public sealed record BranchExit(BlockId TrueTarget, BlockId FalseTarget) : RegionExitPlan;
 
+/// <summary>两臂各自的托管分支相同时，保留指定臂的原分支；条件不来自替换操作的结果。</summary>
+public sealed record RepeatedBranchExit(EdgeId Arm) : RegionExitPlan;
+
 /// <summary>区域出口处某活跃值或出口 φ 的替代来源。</summary>
 public abstract record ExitValueSource;
 

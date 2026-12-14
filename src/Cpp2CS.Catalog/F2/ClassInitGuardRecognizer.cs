@@ -18,8 +18,9 @@ public sealed class ClassInitGuardRecognizer : IRecognizer
     {
         foreach (var branchId in vocabulary.Branches)
         {
-            var region = vocabulary.Region(branchId);
-            if (region is null || region.Exits.Count != 1 || region.ExceptionExits.Count != 0
+            var pair = vocabulary.PairedBranchRegion(branchId);
+            var region = pair ?? vocabulary.Region(branchId);
+            if (region is null || region.Exits.Count != (pair is null ? 1 : 2) || region.ExceptionExits.Count != 0
                 || region.SharedTerminalBlocks.Count != 0 || region.Arms.Count != 2)
                 continue;
 
@@ -66,7 +67,7 @@ public sealed class ClassInitGuardRecognizer : IRecognizer
                 continue;
 
             var effects = vocabulary.Effects(region.Id);
-            if (effects.Count == 0)
+            if (effects.Count == 0 || pair is not null && effects.Count != 1)
                 continue;
 
             var initCallCount = 0;
@@ -83,7 +84,7 @@ public sealed class ClassInitGuardRecognizer : IRecognizer
                         var callInfo = vocabulary.Call(callId);
                         var isClassInitCall = helper is { Kind: HelperKind.ClassInit }
                             || callInfo.ResolvedOp is { Kind: OpKind.RunClassConstructor };
-                        if (!isClassInitCall)
+                        if (!isClassInitCall || pair is not null && callInfo.ResolvedOp is not { Kind: OpKind.RunClassConstructor })
                         {
                             allValid = false;
                             break;
@@ -125,14 +126,18 @@ public sealed class ClassInitGuardRecognizer : IRecognizer
             if (!allValid || initCallCount == 0)
                 continue;
 
-            if (vocabulary.PreRegionExitMappings(region.Id) is not { } exitMappings)
+            // 双出口只允许原样留下的入口前值；不声明任何逃逸值或 φ 的替代来源。
+            IReadOnlyList<ExitValueMapping>? exitMappings = pair is null ? vocabulary.PreRegionExitMappings(region.Id) : [];
+            if (exitMappings is null)
                 continue;
 
             var credential = new FactCredential(
                 Id,
                 region.Entry,
                 involved,
-                ["cctor-finished-zero-check", "cold-arm-class-init-only", "matching-class-entity"]);
+                pair is null
+                    ? ["cctor-finished-zero-check", "cold-arm-class-init-only", "matching-class-entity"]
+                    : ["cctor-finished-zero-check", "cold-arm-class-init-only", "matching-class-entity", "paired-branch-exits"]);
 
             sink.Emit(new RegionFact(
                 region.Id,
@@ -141,7 +146,7 @@ public sealed class ClassInitGuardRecognizer : IRecognizer
                 region.SharedTerminalBlocks,
                 new OperationRegion(new RuntimeOp(OpKind.RunClassConstructor, ownerType), []),
                 declared,
-                new SingleExit(region.Exits[0]),
+                pair is null ? new SingleExit(region.Exits[0]) : new RepeatedBranchExit(fastArm.EntryEdge),
                 region.ExitEdges,
                 null,
                 exitMappings,

@@ -94,6 +94,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         Block? SingleExitTarget,
         Block? BranchTrueTarget,
         Block? BranchFalseTarget,
+        Branch? PreservedBranch,
         Block? RetainedExceptionTarget,
         List<Expr> ReplacementArgExprs,
         ulong? NativeExceptionSite,
@@ -2265,6 +2266,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         Block? singleExitTarget = null;
         Block? branchTrueTarget = null;
         Block? branchFalseTarget = null;
+        Branch? preservedBranch = null;
         switch (fact.Exits)
         {
             case NoNormalExit:
@@ -2283,6 +2285,23 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                     reason = $"SingleExit 目标 {singleExitTarget} 与实际正常出口不符";
                     return false;
                 }
+                break;
+
+            case RepeatedBranchExit repeated:
+                if (fact.Replacement is not OperationRegion { Operation.Kind: OpKind.RunClassConstructor,
+                        ResultCount: 0, Arguments.Count: 0, ExceptionSource: null }
+                    || fact.ExitValues.Count != 0 || fact.RetainedExceptionExit is not null
+                    || fact.Entry.AsBranch is not { } entryBranch
+                    || vocabulary.PairedBranchRegion(entryBranch) is not { } paired || paired.Id != fact.Region
+                    || !paired.Arms.Any(a => a.EntryEdge == repeated.Arm))
+                {
+                    reason = "复制分支出口必须是无替代值、无异常出口的双臂类初始化区域";
+                    return false;
+                }
+                var arm = index.Edge(repeated.Arm).ToG;
+                branchTrueTarget = arm.Successors[0];
+                branchFalseTarget = arm.Successors[1];
+                preservedBranch = (Branch)arm.Statements[^1];
                 break;
 
             case BranchExit be:
@@ -2471,6 +2490,9 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
 
         // (G) 核对区域内全部逃逸定义及出口 φ 的值对应关系（图纸 6.3）
         var regionDefs = CollectRegionDefinitions(entryBlockG, entryStmtIndexG, interior);
+        if (fact.Exits is RepeatedBranchExit duplicate
+            && !snapshot.RepeatedBranches.Verify(snapshot, duplicate, interior, regionDefs, out reason))
+            return false;
         var escapingVars = FindEscapingDefinitions(graphG, owned, regionDefs, actualNormalExitEdges);
         var exitBlocks = actualNormalExitEdges.Select(e => e.To).Distinct().ToList();
 
@@ -2693,6 +2715,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             singleExitTarget,
             branchTrueTarget,
             branchFalseTarget,
+            preservedBranch,
             retainedExTarget,
             replacementArgExprs,
             nativeExceptionSite,
@@ -2895,11 +2918,12 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 MachineFunction.AddEdge(entryBlockG, plan.SingleExitTarget, p => exitPhiRows[plan.SingleExitTarget][p.Target]);
                 break;
 
-            case BranchExit:
-                var condExpr = new Compare(Cond.Ne, new Use(resultVars[0], resultVars[0].Width), Expr.C(0, resultVars[0].Width));
-                entryBlockG.Statements.Add(new Branch(entryAddr, condExpr, plan.BranchTrueTarget!.Start, plan.BranchFalseTarget!.Start));
-                MachineFunction.AddEdge(entryBlockG, plan.BranchTrueTarget, p => exitPhiRows[plan.BranchTrueTarget][p.Target]);
-                MachineFunction.AddEdge(entryBlockG, plan.BranchFalseTarget, p => exitPhiRows[plan.BranchFalseTarget][p.Target]);
+            case BranchExit or RepeatedBranchExit:
+                entryBlockG.Statements.Add(plan.PreservedBranch ?? new Branch(entryAddr,
+                    new Compare(Cond.Ne, new Use(resultVars[0], resultVars[0].Width), Expr.C(0, resultVars[0].Width)),
+                    plan.BranchTrueTarget!.Start, plan.BranchFalseTarget!.Start));
+                MachineFunction.AddEdge(entryBlockG, plan.BranchTrueTarget!, p => exitPhiRows[plan.BranchTrueTarget!][p.Target]);
+                MachineFunction.AddEdge(entryBlockG, plan.BranchFalseTarget!, p => exitPhiRows[plan.BranchFalseTarget!][p.Target]);
                 break;
         }
 
@@ -3384,10 +3408,12 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             reason = "类初始化守卫区域事实的入口必须是条件分支";
             return false;
         }
-        var regionInfo = vocabulary.Region(branchId);
-        if (regionInfo is null || regionInfo.Exits.Count != 1 || regionInfo.Arms.Count != 2)
+        var repeated = fact.Exits as RepeatedBranchExit;
+        var regionInfo = repeated is null ? vocabulary.Region(branchId) : vocabulary.PairedBranchRegion(branchId);
+        if (regionInfo is null || regionInfo.Id != fact.Region || regionInfo.Arms.Count != 2
+            || regionInfo.Exits.Count != (repeated is null ? 1 : 2))
         {
-            reason = "类初始化守卫区域必须是双臂单出口守卫菱形";
+            reason = "类初始化守卫区域与声明的出口计划不符";
             return false;
         }
         var arm0 = regionInfo.Arms[0];
@@ -3412,6 +3438,11 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         TypeRef? seenGuardClass = null;
         foreach (var (candidateCold, candidateFast) in new[] { (arm0, arm1), (arm1, arm0) })
         {
+            if (repeated is not null && (candidateFast.EntryEdge != repeated.Arm
+                || vocabulary.Effects(candidateCold.ArmRegion) is not [{ Call: { } init }]
+                || vocabulary.Call(init).ResolvedOp is not { Kind: OpKind.RunClassConstructor, Operand: TypeRef owner }
+                || !TypeRefs.Representations.Equals(owner, expectedClass)))
+                continue;
             if (vocabulary.Effects(candidateFast.ArmRegion).Count != 0)
                 continue;
             var coldPred = branch.ConditionForEdge(candidateCold.EntryEdge);
@@ -4423,6 +4454,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             NoNormalExit => "None",
             SingleExit se => $"Single({StableBlock(se.Target, index)})",
             BranchExit be => $"Branch({StableBlock(be.TrueTarget, index)},{StableBlock(be.FalseTarget, index)})",
+            RepeatedBranchExit re => $"Repeated({StableEdge(re.Arm, index)})",
             _ => rf.Exits.GetType().Name,
         };
         var interior = string.Join(",", rf.InteriorBlocks.Select(b => StableBlock(b, index)).OrderBy(s => s, StringComparer.Ordinal));

@@ -24,6 +24,7 @@ internal sealed class VocabularyView : IVocabulary
     private readonly AccessSiteId[] accessIds;
     private readonly BlockId[] joinBlockIds;
     private readonly Dictionary<BranchSiteId, RegionInfo?> branchRegionCache = [];
+    private readonly Dictionary<BranchSiteId, RegionInfo?> pairedRegionCache = [];
     private readonly Dictionary<BranchSiteId, GuardInfo?> branchGuardCache = [];
 
     public VocabularyView(AnalysisSnapshot snapshot)
@@ -368,6 +369,13 @@ internal sealed class VocabularyView : IVocabulary
         var computed = RegionAnalyzer.ComputeBranchRegion(branch, snapshot);
         branchRegionCache[branch] = computed;
         return computed;
+    }
+
+    public RegionInfo? PairedBranchRegion(BranchSiteId branch)
+    {
+        if (!index.IsValid(branch)) return null;
+        if (pairedRegionCache.TryGetValue(branch, out var cached)) return cached;
+        return pairedRegionCache[branch] = RegionAnalyzer.ComputeBranchRegion(branch, snapshot, paired: true);
     }
 
     public IReadOnlyList<RegionEffect> Effects(RegionId region) =>
