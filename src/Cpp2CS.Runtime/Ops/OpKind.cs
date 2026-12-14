@@ -12,6 +12,8 @@ public enum OpKind : byte
     IsInstArrayElement,
     /// <summary>内联的类继承检查（IsInstClass 快速路径）：参数为对象的 Il2CppClass*，结果为 1 表示是 Operand 类型或其子类。</summary>
     TypeCheck,
+    /// <summary>内联的类继承守卫检查（CastclassClass 等）：参数为对象的 Il2CppClass*，Operand 为 (目标类型, 异常类型)；不匹配时抛出指定异常。</summary>
+    CheckType,
     /// <summary>条件成立时抛出 Operand 指名的异常（判空、越界之外的检查）。</summary>
     ThrowIf,
     /// <summary>判空：参数为空时抛出 NullReferenceException。</summary>

@@ -116,6 +116,26 @@ internal static class RegionAnalyzer
                     armFInt = sfInt;
                     armFShared = sfShared;
                 }
+                else if (TryCollectTwoExitShortCircuit(trueG, falseG, entryG, graphG, domG, out var scArmIsTrue, out var scInt))
+                {
+                    joinG = null;
+                    if (scArmIsTrue)
+                    {
+                        armTInt = scInt;
+                        armTShared = [];
+                        armFInt = [];
+                        armFShared = [];
+                        armFDirect = true;
+                    }
+                    else
+                    {
+                        armFInt = scInt;
+                        armFShared = [];
+                        armTInt = [];
+                        armTShared = [];
+                        armTDirect = true;
+                    }
+                }
                 else
                 {
                     return null;
@@ -188,6 +208,8 @@ internal static class RegionAnalyzer
 
         if (joinG is not null && (exitBlocksG.Count != 1 || !ReferenceEquals(exitBlocksG[0], joinG)))
             return null;
+        if (joinG is null && exitBlocksG.Count != 2)
+            return null;
 
         // 收集出口 φ 与逃逸定义
         var exitPhis = new List<ValueId>();
@@ -213,11 +235,12 @@ internal static class RegionAnalyzer
         var interiorIds = interiorG.OrderBy(b => b.Index).Select(b => index.TryGetGraphBlockId(b, out var id) ? id : default).ToArray();
         var sharedIds = sharedG.OrderBy(b => b.Index).Select(b => index.TryGetGraphBlockId(b, out var id) ? id : default).ToArray();
 
-        BlockId? joinBlockId = joinG is not null && index.TryGetGraphBlockId(joinG, out var jid) ? jid : null;
+        BlockId? trueDirectExitId = armTDirect && index.TryGetGraphBlockId(trueG, out var tdId) ? tdId : null;
+        BlockId? falseDirectExitId = armFDirect && index.TryGetGraphBlockId(falseG, out var fdId) ? fdId : null;
         var arms = new[]
         {
-            new RegionArm(br.TrueEdge, armTId, armTDirect, armTDirect ? joinBlockId : null, armTThrows),
-            new RegionArm(br.FalseEdge, armFId, armFDirect, armFDirect ? joinBlockId : null, armFThrows),
+            new RegionArm(br.TrueEdge, armTId, armTDirect, trueDirectExitId, armTThrows),
+            new RegionArm(br.FalseEdge, armFId, armFDirect, falseDirectExitId, armFThrows),
         };
 
         var wholeInfo = new RegionInfo(
@@ -235,8 +258,8 @@ internal static class RegionAnalyzer
             escapingValues);
 
         index.RegisterRegion(new RegionRecord(wholeId, wholeId, wholeInfo, entryG, entryStmtIdx, interiorG, sharedG, IsWholeBranchRegion: true));
-        RegisterArmRegion(armTId, wholeId, br.TrueEdge, entryG, entryStmtIdx, armTInt!, armTShared!, armTDirect ? joinBlockId : null, snapshot);
-        RegisterArmRegion(armFId, wholeId, br.FalseEdge, entryG, entryStmtIdx, armFInt!, armFShared!, armFDirect ? joinBlockId : null, snapshot);
+        RegisterArmRegion(armTId, wholeId, br.TrueEdge, entryG, entryStmtIdx, armTInt!, armTShared!, trueDirectExitId, snapshot);
+        RegisterArmRegion(armFId, wholeId, br.FalseEdge, entryG, entryStmtIdx, armFInt!, armFShared!, falseDirectExitId, snapshot);
 
         return wholeInfo;
     }
@@ -520,6 +543,69 @@ internal static class RegionAnalyzer
                 }
             }
         }
+        return false;
+    }
+
+    /// <summary>
+    /// 双出口短接单入口区域（例如 A &amp;&amp; B 的两级条件分支，或二级计算块与共享失败块各自通向同一合流块）：
+    /// 仅在全部单出口菱形与仅抛出守卫尝试失败后调用，保持纯图论判定。
+    /// </summary>
+    private static bool TryCollectTwoExitShortCircuit(
+        Block trueG,
+        Block falseG,
+        Block entryG,
+        MachineFunction graphG,
+        Dominators domG,
+        out bool armIsTrue,
+        out HashSet<Block> interiorG)
+    {
+        armIsTrue = false;
+        interiorG = new HashSet<Block>(ReferenceEqualityComparer.Instance);
+
+        foreach (var (isTrue, armStart, sharedExit) in new[] { (true, trueG, falseG), (false, falseG, trueG) })
+        {
+            if (ReferenceEquals(armStart, entryG) || ReferenceEquals(armStart, graphG.EntryBlock)
+                || ReferenceEquals(armStart, sharedExit) || HasFunctionExitStatement(armStart))
+                continue;
+            if ((uint)armStart.Index >= (uint)graphG.Blocks.Count || !domG.Dominates(entryG.Index, armStart.Index))
+                continue;
+            if (armStart.Predecessors.Count == 0 || armStart.Predecessors.Any(p => !ReferenceEquals(p, entryG)))
+                continue;
+
+            // 形态 A：armStart 为二路条件分支，其中一路通向 sharedExit，另一路通向其他外部块
+            if (armStart.NormalSuccessorCount == 2)
+            {
+                var s0 = armStart.Successors[0];
+                var s1 = armStart.Successors[1];
+                if (!ReferenceEquals(s0, s1) && (ReferenceEquals(s0, sharedExit) || ReferenceEquals(s1, sharedExit)))
+                {
+                    var other = ReferenceEquals(s0, sharedExit) ? s1 : s0;
+                    if (!ReferenceEquals(other, entryG) && !ReferenceEquals(other, armStart) && !ReferenceEquals(other, sharedExit))
+                    {
+                        armIsTrue = isTrue;
+                        interiorG.Add(armStart);
+                        return true;
+                    }
+                }
+            }
+
+            // 形态 B：armStart 与共享失败块 sharedExit 各自唯一正常跳向同一个合流块
+            if (armStart.NormalSuccessorCount == 1 && sharedExit.NormalSuccessorCount == 1)
+            {
+                var armNext = armStart.Successors[0];
+                var sharedNext = sharedExit.Successors[0];
+                if (ReferenceEquals(armNext, sharedNext)
+                    && !ReferenceEquals(armNext, entryG)
+                    && !ReferenceEquals(armNext, armStart)
+                    && !ReferenceEquals(armNext, sharedExit))
+                {
+                    armIsTrue = isTrue;
+                    interiorG.Add(armStart);
+                    return true;
+                }
+            }
+        }
+
         return false;
     }
 

@@ -40,6 +40,7 @@ internal sealed partial class BodyBuilder
     private IReadOnlyList<Block> order = [];
     private Block? currentBlock;
     private (Block Block, int Index)? currentSite;
+    private (Block From, int Side)? currentEdge;
     private int nextLocal;
 
     private readonly InlineEvidence fields;
@@ -132,6 +133,7 @@ internal sealed partial class BodyBuilder
             var exceptional = side == from.NormalSuccessorCount;
             currentOutput = exceptional ? null : outputs.GetValueOrDefault(from);
             currentSite = (from, from.Statements.Count);
+            currentEdge = exceptional ? null : (from, side);
             sharedEdge = from.NormalSuccessorCount > 1;
             if (!copies.TryGetValue((from, side), out var list)) copies[(from, side)] = list = [];
             return list;
@@ -167,6 +169,7 @@ internal sealed partial class BodyBuilder
         if (expressionBudgetStop is not null) return ExpressionBudgetFailure();
         currentOutput = null;
         currentSite = null;
+        currentEdge = null;
         sharedEdge = false;
         ManagedEdge Edge(Block from, int side) => new(from.Successors[side].Start, copies.GetValueOrDefault((from, side)) ?? []);
         var blocks = new List<ManagedBlock>();

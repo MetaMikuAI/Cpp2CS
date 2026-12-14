@@ -1,6 +1,7 @@
 using Cpp2CS.Catalog.F1;
 using Cpp2CS.Catalog.F2;
 using Cpp2CS.Catalog.F3;
+using Cpp2CS.Catalog.F4;
 using Cpp2CS.Catalog.F5;
 using Cpp2CS.Catalog.F6;
 using Cpp2CS.Catalog.F7;
@@ -31,6 +32,12 @@ public static class TemplateCatalog
         new BoundsCheckRecognizer(),
         new ThrowIfRecognizer(),
         new ThrowHelperRecognizer(),
+
+        // F4: 类型检查与转换
+        new IsInstCallRecognizer(),
+        new IsAssignableFromCallRecognizer(),
+        new TypeHierarchyCheckRecognizer(),
+        new TypeHierarchyThrowRecognizer(),
 
         // F5: 虚调用、接口调用、委托
         new VirtualCallRecognizer(),

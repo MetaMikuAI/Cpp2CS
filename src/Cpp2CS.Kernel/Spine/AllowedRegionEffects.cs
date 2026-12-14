@@ -148,6 +148,28 @@ internal static class AllowedRegionEffects
                 OpKind.InterfaceInvokeData,
             },
             AllowedOrderedReadFields: new HashSet<RuntimeFieldKind>()),
+
+        // F4: 内联类继承检查（HasParentUnsafe，模板目录 §2.14；ClassInlines.h:16；零副作用区域）
+        [OpKind.TypeCheck] = new(
+            AllowedHelpers: new HashSet<HelperKind>(),
+            AllowedExistingOps: new HashSet<OpKind>(),
+            AllowedOrderedReadFields: new HashSet<RuntimeFieldKind>()),
+
+        // F4: 内联 IsInstClass 区域（HasParentUnsafe + Select，模板目录 §2.14；零副作用区域）
+        [OpKind.IsInst] = new(
+            AllowedHelpers: new HashSet<HelperKind>(),
+            AllowedExistingOps: new HashSet<OpKind>(),
+            AllowedOrderedReadFields: new HashSet<RuntimeFieldKind>()),
+
+        // F4: 内联类继承守卫检查（CastclassClass 等，模板目录 §2.14；仅允许吸收异常类型一致的 ThrowIf）
+        [OpKind.CheckType] = new(
+            AllowedHelpers: new HashSet<HelperKind>(),
+            AllowedExistingOps: new HashSet<OpKind>
+            {
+                OpKind.ThrowIf,
+            },
+            AllowedOrderedReadFields: new HashSet<RuntimeFieldKind>(),
+            RequiresMatchingExceptionType: true),
     };
 
     /// <summary>判断替换形态本身是否列在内核白名单表中（检查类操作须能解析出目标异常元数据类型）。</summary>

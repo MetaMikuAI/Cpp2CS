@@ -2045,6 +2045,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             OpKind.NullCheck => snapshot.Types.ExceptionType("System.NullReferenceException"),
             OpKind.BoundsCheck => snapshot.Types.ExceptionType("System.IndexOutOfRangeException"),
             OpKind.IsInstArrayElement => snapshot.Types.ExceptionType("System.ArrayTypeMismatchException"),
+            OpKind.CheckType => opReg.Operation.Operand is ValueTuple<TypeRef, TypeRef> (_, var checkEx) ? checkEx : null,
             OpKind.ThrowIf => opReg.Operation.Operand switch
             {
                 TypeRef tr => tr,
@@ -2608,6 +2609,18 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             && !VerifyInterfaceDispatchRegion(region, ifaceOpReg, singleExitTarget, actualNormalExitEdges, mappingsByExitPhi, snapshot, vocabulary, out reason))
             return false;
 
+        // 只读预检 F4 内联类继承检查区域（TypeCheck / 内联 IsInst）与连续继承守卫（CheckType）
+        if (fact.Replacement is OperationRegion { Operation.Kind: OpKind.TypeCheck or OpKind.IsInst } tcOpReg
+            && !TypeHierarchyVerification.VerifyInlineTypeCheckRegion(
+                fact, tcOpReg, entryBlockG, interior, shared, singleExitTarget, branchTrueTarget, branchFalseTarget,
+                retainedExTarget, observedEffects, mappingsByEscape, mappingsByExitPhi, snapshot, vocabulary, out reason))
+            return false;
+        if (fact.Replacement is OperationRegion { Operation.Kind: OpKind.CheckType } ctOpReg
+            && !TypeHierarchyVerification.VerifyCheckTypeRegion(
+                fact, ctOpReg, entryBlockG, entryStmtIndexG, interior, shared, singleExitTarget,
+                observedEffects, mappingsByEscape, mappingsByExitPhi, snapshot, vocabulary, out reason))
+            return false;
+
         // 只读预检保留的异常出口块 φ 行（如有）
         if (retainedExTarget is not null)
         {
@@ -2710,7 +2723,11 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                         return null;
                     }
                     matErr = null;
-                    return resultVars[rr.ResultIndex];
+                    var rv = resultVars[rr.ResultIndex];
+                    if (rv.Width == width) return rv;
+                    var rTmp = graphG.FreshTemporary(width);
+                    helperDefines.Add(new Define(entryAddr, rTmp, FitWidth(new Use(rv, rv.Width), width)));
+                    return rTmp;
                 case PreRegionValueSource pre:
                     if (!TryMaterializeExprInGraph(pre.Value, entryBlockG, entryStmtIndexG, snapshot, out var expr, out matErr))
                         return null;
@@ -3026,6 +3043,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             {
                 OpKind.NullCheck => snapshot.Types.ExceptionType("System.NullReferenceException"),
                 OpKind.BoundsCheck => snapshot.Types.ExceptionType("System.IndexOutOfRangeException"),
+                OpKind.CheckType => op.Operand is ValueTuple<TypeRef, TypeRef> (_, var checkEx) ? checkEx : null,
                 OpKind.ThrowNew or OpKind.NewException or OpKind.ThrowIf => op.Operand switch
                 {
                     TypeRef tr => tr,
@@ -3078,6 +3096,23 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 return true;
 
             case OpOperandRule.ClassFromCallArg:
+                if (opReg.Operation.Kind == OpKind.IsInst)
+                {
+                    if (opReg.Operation.Operand is not DefinitionRef instClass || !TypeHierarchyVerification.IsValidHierarchyClass(instClass))
+                    {
+                        reason = "内联 IsInst 区域的操作数须为非接口、非 Nullable、无型变类";
+                        return false;
+                    }
+                    if (opReg.Arguments.Count != 2
+                        || vocabulary.Entity(opReg.Arguments[1]) is not { Kind: MetadataEntityKind.Class, Type: { } instArgClass, IsSlotAddress: false }
+                        || !TypeRefs.Representations.Equals(instArgClass, instClass))
+                    {
+                        reason = $"内联 IsInst 区域声明的类操作数 {instClass} 与实参 #1 不一致";
+                        return false;
+                    }
+                    reason = null;
+                    return true;
+                }
                 var corroborated = observedEffects
                     .Where(e => e.CorroboratedClass is not null)
                     .Select(e => e.CorroboratedClass!)
@@ -3133,6 +3168,26 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                     || argSlotConst.RawBits != (ulong)slot)
                 {
                     reason = $"区域替换操作 {opReg.Operation.Kind} 的操作数 ({iface}, {slot}) 与实参 #1/#2 不符";
+                    return false;
+                }
+                reason = null;
+                return true;
+
+            case OpOperandRule.HierarchyClass:
+                if (opReg.Operation.Operand is not DefinitionRef hierarchyClass || !TypeHierarchyVerification.IsValidHierarchyClass(hierarchyClass))
+                {
+                    reason = $"区域替换操作 {opReg.Operation.Kind} 要求非接口、非 Nullable、无型变的类操作数";
+                    return false;
+                }
+                reason = null;
+                return true;
+
+            case OpOperandRule.HierarchyClassThrow:
+                if (opReg.Operation.Operand is not ValueTuple<TypeRef, TypeRef> (var hTarget, var hEx)
+                    || !TypeHierarchyVerification.IsValidHierarchyClass(hTarget)
+                    || hEx is null)
+                {
+                    reason = $"区域替换操作 {opReg.Operation.Kind} 要求 (非接口非 Nullable 无型变类, 异常类型) 操作数";
                     return false;
                 }
                 reason = null;

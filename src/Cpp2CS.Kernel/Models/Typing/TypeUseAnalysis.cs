@@ -283,6 +283,9 @@ internal sealed class TypeUseAnalysis(MethodAnalysis analysis, TypeOracle oracle
                 Use(array, arrayType, user);
                 Use(op.Args[0], Types.Boolean, user);
                 break;
+            case OpSym op when oracle.IsInstSelect(op) is var (subject, _):
+                Use(subject, Types.Object, user);
+                break;
             case OpSym op:
                 if (op.Op.Kind == OperatorKind.Compare && op.Op.Cond is Cond.Eq or Cond.Ne
                     && oracle.ClassIdentity(op.Args[0], op.Args[1]) is var (owner, _)) { Use(owner, Types.Object, user); break; }

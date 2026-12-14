@@ -146,6 +146,6 @@ internal static class ConstructedClassTable
         if (statement is Call { Op.Kind: OpKind.WriteBarrier } notify)
             return analysis.Values.Operands(notify) is [_, var destination] && ObjectField(destination, oracle.Types.Layouts.DataLayout.PointerBits);
         return statement is Define or Phi or Jump or Branch or Return or Trap or Nop
-            or Call { Op.Kind: OpKind.InitClass or OpKind.NullCheck or OpKind.BoundsCheck or OpKind.ThrowIf };
+            or Call { Op.Kind: OpKind.InitClass or OpKind.NullCheck or OpKind.BoundsCheck or OpKind.ThrowIf or OpKind.CheckType };
     }
 }

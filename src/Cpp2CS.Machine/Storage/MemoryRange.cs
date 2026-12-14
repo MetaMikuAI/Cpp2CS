@@ -26,7 +26,7 @@ public readonly struct MemoryRange
         if (statement is Assign or Define or Phi or Nop or Jump or Branch or IndirectJump or Return
             or OrderedAccess { Order: MemoryOrder.RelaxedAtomic, Stored: null }) return true;
         // 正常返回的这些操作只检查或读取实参。其他调用仍可能改变未建模的运行时内存。
-        if (statement is Call { Op.Kind: OpKind.NullCheck or OpKind.BoundsCheck or OpKind.ThrowIf or OpKind.ReadByteArray }) return true;
+        if (statement is Call { Op.Kind: OpKind.NullCheck or OpKind.BoundsCheck or OpKind.ThrowIf or OpKind.CheckType or OpKind.ReadByteArray }) return true;
         if (statement is Store && (written ?? WrittenBy(statement)) is { } write
             && (Disjoint(write) || mapped is not null && frame is not null && SeparateFrameAndImage(write, frame, mapped))) return true;
         // acquire 可以取得别的线程的写入。共享读取也不能从 release 之前重新采样到其后。

@@ -635,6 +635,8 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                 return types.Boolean;
             case OperatorKind.Select when PinnedArray(op) is var (_, pinned):
                 return new PointerRef(pinned.Element);
+            case OperatorKind.Select when IsInstSelect(op) is var (_, target):
+                return ManagedTypes.IsReferenceType(target) ? target : types.Object;
             case OperatorKind.Select:
                 return Defined(op.Args[1]) is { } a ? (Defined(op.Args[2]) is { } b ? Join(a, b) : a) : Defined(op.Args[2]);
             case OperatorKind.Binary when op.Op.Binary is BinOp.FAdd or BinOp.FSub or BinOp.FMul or BinOp.FDiv or BinOp.FMin or BinOp.FMax or BinOp.FMinNumber or BinOp.FMaxNumber:
