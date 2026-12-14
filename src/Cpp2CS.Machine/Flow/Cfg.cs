@@ -99,6 +99,18 @@ public sealed partial class MachineFunction
         }
     }
 
+    // 异常归一在副本中分配捕获对象和暂存值。提交副本时一并接管其临时名，
+    // 避免后续改写从原图缓存的编号开始分配，覆盖归一产生的定义。
+    internal void AdoptNormalizedGraph(MachineFunction normalized)
+    {
+        Blocks = normalized.Blocks;
+        Dead.Clear();
+        Dead.AddRange(normalized.Dead);
+        Problems.Clear();
+        Problems.AddRange(normalized.Problems);
+        nextTemporary = normalized.nextTemporary;
+    }
+
     /// <summary>重新按逆后序编号并删除不可达块（变换之后调用）。</summary>
     public void Renumber()
     {

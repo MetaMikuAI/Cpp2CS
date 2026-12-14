@@ -50,22 +50,13 @@ public static class ExceptionNormalization
         var outcome = NormalizeInPlace(work, machine, facts);
         if (outcome.Succeeded)
         {
-            ApplyGraph(function, work);
+            function.AdoptNormalizedGraph(work);
             function.NormalizedExceptions = outcome;
             return true;
         }
 
         function.NormalizedExceptions = outcome;
         return false;
-    }
-
-    private static void ApplyGraph(MachineFunction target, MachineFunction normalized)
-    {
-        target.Blocks = normalized.Blocks;
-        target.Dead.Clear();
-        target.Dead.AddRange(normalized.Dead);
-        target.Problems.Clear();
-        target.Problems.AddRange(normalized.Problems);
     }
 
     private static NormalizedExceptions Fail(ExceptionFailureKind kind, string reason, ExceptionNormalizationStats? stats = null) =>
