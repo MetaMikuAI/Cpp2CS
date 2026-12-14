@@ -132,7 +132,7 @@ internal sealed class MethodEnvironment(MethodRef method, MachineSignature signa
                 return syms.Const(bits, width);
             return null;
         }
-        if (width != imageContract.PointerBits) return null;
+        if (width != imageContract.PointerBits && width != 16) return null;
         // 接口查找返回具体实现的表项。保留它的物理读取，调用或委托绑定时才解释声明。
         var (entity, offset) = resolved switch
         {
@@ -141,6 +141,14 @@ internal sealed class MethodEnvironment(MethodRef method, MachineSignature signa
             _ => (null, 0L),
         };
         var runtimeLayout = imageContract.RuntimeLayout;
+        if (width == 16)
+        {
+            if (entity is { Symbol: { Kind: SymbolKind.Method, Value: MethodRef slottedMethod } }
+                && offset == runtimeLayout.MethodSlot
+                && slottedMethod.Method.Slot is >= 0 and < ushort.MaxValue)
+                return syms.Const((ulong)slottedMethod.Method.Slot, 16);
+            return null;
+        }
         if (entity is { Symbol: { Kind: SymbolKind.Class, Value: TypeRef staticOwner } } && offset == runtimeLayout.ClassStaticFields)
             return syms.Entity(new Symbol(SymbolKind.StaticFields, staticOwner));
         if (entity is { Symbol: { Kind: SymbolKind.Method, Value: MethodRef methodOwner } } && offset == runtimeLayout.MethodKlass)

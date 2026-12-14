@@ -39,6 +39,7 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
     private readonly CodeScan scan;
     private readonly RuntimeStructLayout layout;
     private readonly IReadOnlyDictionary<ulong, int> slotAddressesBeforeCall;
+    private readonly Func<ulong, bool>? isRegistered;
     private readonly Dictionary<ulong, (HelperKind Kind, string Export, int Depth)> exportChains = new();
     private Dictionary<ulong, RuntimeHelper>? mutableHelpers = new();
     private FrozenDictionary<ulong, RuntimeHelper>? frozenHelpers;
@@ -50,18 +51,24 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
     public bool IsFrozen => frozenHelpers is not null;
     public IReadOnlyDictionary<ulong, RuntimeHelper> Helpers => (IReadOnlyDictionary<ulong, RuntimeHelper>?)frozenHelpers ?? mutableHelpers!;
 
-    public RuntimeHelpers(CodeMap map, CodeScan scan, RuntimeStructLayout layout, IReadOnlyDictionary<ulong, int> slotAddressesBeforeCall)
+    public RuntimeHelpers(CodeMap map, CodeScan scan, RuntimeStructLayout layout,
+        IReadOnlyDictionary<ulong, int> slotAddressesBeforeCall, Func<ulong, bool>? isRegistered = null)
     {
         this.map = map;
         this.scan = scan;
         this.layout = layout;
         this.slotAddressesBeforeCall = slotAddressesBeforeCall;
+        this.isRegistered = isRegistered;
         staticFieldsOffset = FindStaticFieldsOffset();
     }
 
-    public RuntimeHelper? At(ulong address) => frozenHelpers is not null
-        ? frozenHelpers.GetValueOrDefault(address)
-        : mutableHelpers!.GetValueOrDefault(address);
+    public RuntimeHelper? At(ulong address)
+    {
+        if (Helpers.TryGetValue(address, out var known)) return known;
+        if (!initialized || isRegistered is null || isRegistered(address)) return null;
+        if (map.At(address) is not { } fn || fn.Start != address) return null;
+        return InternalCall(address);
+    }
 
     /// <summary>冻结对外可见的 helper 目录；冻结后禁止再写入，只读供并行恢复查询。</summary>
     public void Freeze()
@@ -98,9 +105,10 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
     /// targets：托管代码调用的、没有托管所有者的目标及调用点数；slotAddressesBeforeCall：目标 → BL 前实际将已知元数据槽地址写入 X0 的次数。
     /// </summary>
     public static RuntimeHelpers Identify(CodeMap map, CodeScan scan, RuntimeStructLayout layout,
-        IReadOnlyDictionary<ulong, int> targets, IReadOnlyDictionary<ulong, int> slotAddressesBeforeCall)
+        IReadOnlyDictionary<ulong, int> targets, IReadOnlyDictionary<ulong, int> slotAddressesBeforeCall,
+        Func<ulong, bool>? isRegistered = null)
     {
-        var result = new RuntimeHelpers(map, scan, layout, slotAddressesBeforeCall);
+        var result = new RuntimeHelpers(map, scan, layout, slotAddressesBeforeCall, isRegistered);
         result.Identify(targets);
         return result;
     }

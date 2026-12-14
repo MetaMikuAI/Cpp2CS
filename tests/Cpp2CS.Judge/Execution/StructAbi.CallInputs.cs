@@ -51,8 +51,13 @@ internal sealed partial class StructAbi
             bool IsUnused(Storage register) => reads is not null
                 ? !reads.Contains(register)
                 : NativeInputs.UnreadBeforeIndirectExit(lifted!, register);
+            // 空值类型的实例调用仍传入托管指针。只在完整的原生读取证明下忽略未用的接收者，
+            // 保留构造器写回、显式指针和按引用参数（包括可能与接收者重叠的槽）。
+            var emptyReceiver = reads is not null && definition is { IsStatic: false, Name: not ".ctor", Owner.IsValueType: true }
+                && definition.Owner.Fields.All(field => field.IsStatic)
+                && types is [ByRefRef, ..] && types.Skip(1).All(t => index.Types.Kind(t) != TypeKind.Pointer);
             return locations.Select((location, i) => (location, i))
-                .Where(p => index.Types.Kind(types[p.i]) is not TypeKind.Pointer
+                .Where(p => (index.Types.Kind(types[p.i]) is not TypeKind.Pointer || p.i == 0 && emptyReceiver)
                     && p.location is { StackOffset: null, Indirect: false, Pieces: { Length: > 0 } pieces }
                     && pieces.All(piece => IsUnused(piece.Register)))
                 .Select(p => p.i).ToArray();

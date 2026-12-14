@@ -515,6 +515,8 @@ internal sealed class VocabularyView : IVocabulary
         {
             OpSym op => ToValueOperation(op),
             SliceSym slice => new ValueOperation(ValueOpKind.Truncate, [index.InternValue(slice.Base)], slice.Width),
+            ConcatSym concat when concat.Parts.Length >= 2 && concat.Parts.Skip(1).All(static p => p is ConstSym { Value: 0 }) =>
+                new ValueOperation(ValueOpKind.ZeroExtend, [index.InternValue(concat.Parts[0])], concat.Width),
             ConcatSym concat => new ValueOperation(ValueOpKind.Other, concat.Parts.Select(index.InternValue).ToArray(), concat.Width),
             _ => null,
         };
@@ -684,7 +686,8 @@ internal sealed class VocabularyView : IVocabulary
 
     public int? TypeHierarchyDepth(TypeRef type)
     {
-        if (type is not DefinitionRef def || def.Definition.IsInterface) return null;
+        if (type is not DefinitionRef def || def.Definition.IsInterface
+            || (def.Definition.IsValueType && !ManagedTypes.AlwaysBoxesToObject(def))) return null;
         var depth = 0;
         for (TypeRef? cur = def; cur is DefinitionRef d; cur = d.Definition.BaseType?.Substitute(d.Arguments, []))
         {
@@ -797,10 +800,14 @@ internal sealed class VocabularyView : IVocabulary
             return null;
         }
 
-        // 动态下标的运行时表项（如 typeHierarchy[i]、rgctx_data[i]、vtable[slot]）
-        if (structKind == RuntimeStructKind.TypeHierarchy && offset == 0 && scale == pointerSize)
+        // 动态下标的运行时表项（如 typeHierarchy[i]、typeHierarchy[depth - 1]、rgctx_data[i]、vtable[slot]）
+        if (structKind == RuntimeStructKind.TypeHierarchy && scale == pointerSize && offset % pointerSize == 0)
+        {
+            var elemOffset = offset / pointerSize;
             return new RuntimeFieldLocation(index.InternValue(root), RuntimeStructKind.TypeHierarchy, RuntimeFieldKind.TypeHierarchyEntry,
-                DynamicIndex: index.InternValue(dynamicIndex));
+                ConstantIndex: elemOffset != 0 ? (int)elemOffset : null,
+                DynamicIndex: index.InternValue(UnwrapZeroExtend(dynamicIndex)));
+        }
         if (structKind == RuntimeStructKind.RgctxTable && offset == 0 && scale == pointerSize)
             return new RuntimeFieldLocation(index.InternValue(root), RuntimeStructKind.RgctxTable, RuntimeFieldKind.RgctxEntry,
                 DynamicIndex: index.InternValue(dynamicIndex));
@@ -832,18 +839,19 @@ internal sealed class VocabularyView : IVocabulary
             };
         }
 
-        // 2. 来自已知运行时操作或字段读取的值
+        // 2. 来自已知运行时操作或字段读取的值（托管分派操作回落到第 3 步按返回值的托管类型推断）
         if (root is ResultSym { Site.Op.Kind: var opKind })
         {
-            return opKind switch
+            var opStruct = opKind switch
             {
-                OpKind.InitClass => RuntimeStructKind.Class,
+                OpKind.InitClass => (RuntimeStructKind?)RuntimeStructKind.Class,
                 OpKind.InterfaceInvokeData => RuntimeStructKind.VirtualInvokeData,
                 OpKind.ResolveGenericVirtual => RuntimeStructKind.MethodInfo,
                 OpKind.NewObject or OpKind.Box => RuntimeStructKind.Object,
                 OpKind.NewArray => RuntimeStructKind.Array,
                 _ => null,
             };
+            if (opStruct is not null) return opStruct;
         }
 
         if (root is ReadSym read)
@@ -1014,6 +1022,15 @@ internal sealed class VocabularyView : IVocabulary
                         index.InternValue(UnwrapZeroExtend(nonZeroSide)));
                 }
             }
+            // 无符号零比较的代数恒等式：0 >=_u x 与 x <=_u 0 等价于 x == 0；0 <_u x 与 x >_u 0 等价于 x != 0
+            if (cmp.Op.Cond == Cond.Uge && left is ConstSym { Value: 0 })
+                return new ConditionPredicate(ConditionKind.EqualZero, index.InternValue(UnwrapZeroExtend(right)));
+            if (cmp.Op.Cond == Cond.Ule && right is ConstSym { Value: 0 })
+                return new ConditionPredicate(ConditionKind.EqualZero, index.InternValue(UnwrapZeroExtend(left)));
+            if (cmp.Op.Cond == Cond.Ult && left is ConstSym { Value: 0 })
+                return new ConditionPredicate(ConditionKind.NotEqualZero, index.InternValue(UnwrapZeroExtend(right)));
+            if (cmp.Op.Cond == Cond.Ugt && right is ConstSym { Value: 0 })
+                return new ConditionPredicate(ConditionKind.NotEqualZero, index.InternValue(UnwrapZeroExtend(left)));
 
             var kind = cmp.Op.Cond switch
             {
@@ -1037,6 +1054,16 @@ internal sealed class VocabularyView : IVocabulary
                 Cond.FOrdered => ConditionKind.FloatOrdered,
                 _ => ConditionKind.Opaque,
             };
+            // 无符号大小比较与相等比较在无损前提下剥离外层零扩展，统一窄字段比较形态
+            if (cmp.Op.Cond is Cond.Ult or Cond.Ule or Cond.Ugt or Cond.Uge or Cond.Eq or Cond.Ne)
+            {
+                var uLeft = UnwrapZeroExtend(left);
+                var uRight = UnwrapZeroExtend(right);
+                var canUnwrapLeft = right is not ConstSym rc || uLeft.Width >= 64 || rc.Value < (1UL << uLeft.Width);
+                var canUnwrapRight = left is not ConstSym lc || uRight.Width >= 64 || lc.Value < (1UL << uRight.Width);
+                if (canUnwrapLeft) left = uLeft;
+                if (canUnwrapRight) right = uRight;
+            }
             return new ConditionPredicate(kind, index.InternValue(left), index.InternValue(right));
         }
 
@@ -1063,6 +1090,17 @@ internal sealed class VocabularyView : IVocabulary
                 && concat.Parts.Skip(1).All(static p => p is ConstSym { Value: 0 }))
             {
                 sym = low;
+                continue;
+            }
+            if (sym is OpSym { Op: { Kind: OperatorKind.Convert, Conversion: ConvKind.ZeroExtend }, Args: [var z] })
+            {
+                sym = z;
+                continue;
+            }
+            if (sym is SliceSym { Low: 0, Width: var w, Base: var b }
+                && UnwrapZeroExtend(b) is { } inner && inner.Width <= w)
+            {
+                sym = inner;
                 continue;
             }
             return sym;

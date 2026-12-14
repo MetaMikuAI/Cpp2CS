@@ -65,7 +65,8 @@ public static class X64ExceptionFacts
                 {
                     var typeInfo = registers[X64Registers.Rsi] ?? AcrossBlocks(map, function, decoded, pc, X64Registers.Rsi);
                     var destructor = registers[X64Registers.Rdx] ?? AcrossBlocks(map, function, decoded, pc, X64Registers.Rdx);
-                    result.Add(new(function.Start, pc, function.Region, helpers.At(function.Start) is not null,
+                    // 直接调用证据只来自扫描生成的目录。按需识别也能给未被托管代码直接调用的入口分类。
+                    result.Add(new(function.Start, pc, function.Region, helpers.Helpers.ContainsKey(function.Start),
                         paths.Contains(function.Start), typeInfo, destructor, typeInfo is { } type ? TypeName(map.Image, type) : null));
                 }
 

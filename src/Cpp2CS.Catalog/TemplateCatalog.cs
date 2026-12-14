@@ -1,9 +1,11 @@
 using Cpp2CS.Catalog.F1;
 using Cpp2CS.Catalog.F2;
 using Cpp2CS.Catalog.F3;
+using Cpp2CS.Catalog.F4;
 using Cpp2CS.Catalog.F5;
 using Cpp2CS.Catalog.F6;
 using Cpp2CS.Catalog.F7;
+using Cpp2CS.Catalog.F11;
 using Cpp2CS.Catalog.F12;
 using Cpp2CS.Kernel.Vocabulary;
 
@@ -31,6 +33,12 @@ public static class TemplateCatalog
         new ThrowIfRecognizer(),
         new ThrowHelperRecognizer(),
 
+        // F4: 类型检查与转换
+        new IsInstCallRecognizer(),
+        new IsAssignableFromCallRecognizer(),
+        new TypeHierarchyCheckRecognizer(),
+        new TypeHierarchyThrowRecognizer(),
+
         // F5: 虚调用、接口调用、委托
         new VirtualCallRecognizer(),
         new InterfaceDispatchRecognizer(),
@@ -45,6 +53,11 @@ public static class TemplateCatalog
         new WriteBarrierRecognizer(),
         new NewArrayRecognizer(),
         new ArrayElementTypeCheckRecognizer(),
+
+        // F11: 泛型虚方法与受约束直接调用
+        new GenericVirtualResolveRecognizer(),
+        new GenericVirtualCallRecognizer(),
+        new ConstrainedDirectCallRecognizer(),
 
         // F12: 完全栅栏
         new MemoryBarrierRecognizer(),

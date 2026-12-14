@@ -503,6 +503,22 @@ public static class RuntimeOps
                 return true;
             },
         };
+        // 内联的继承守卫检查：实参是对象的类指针，对象不是目标类型及其子类时抛出指定异常。
+        yield return new(OpKind.CheckType)
+        {
+            Inputs = (_, a, t) => a.Count == 1 && t.ClassOwner(a[0]) is { } owner ? [new(owner, t.Types.Object)] : [],
+            Behavior = new(EffectKind.None, ExceptionEffect.Any),
+            Lower = (IRuntimeLowering c, out ManagedStatement? terminal) =>
+            {
+                terminal = null;
+                if (c.Op.Operand is not ValueTuple<TypeRef, TypeRef> (var target, var exceptionType)
+                    || ExceptionName(exceptionType) is not { } name || c.ExceptionConstructor(name) is not { } ctor
+                    || c.Arguments.Count != 1 || c.ClassOwner(c.Arguments[0]) is null) return false;
+                var failed = new ComparisonValue(Cond.Eq, new IsInstValue(c.Input(0), target), new ConstantValue(0, c.Types.Object, 64), c.Types.Boolean);
+                c.Emit(new ManagedCheck(c.Call.Address, failed, ctor));
+                return true;
+            },
+        };
         yield return new(OpKind.Throw)
         {
             Inputs = (_, a, t) => a.Count > 0 ? [new(a[0], t.Types.Object)] : [],

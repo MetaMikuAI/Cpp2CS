@@ -61,7 +61,8 @@ public static class ExceptionFacts
                 if (sites.Contains(pc))
                 {
                     var typeInfo = registers[1] ?? AcrossBlocks(map, function, pc);
-                    result.Add(new(function.Start, pc, function.Region, helpers.At(function.Start) is not null,
+                    // 直接调用证据只来自扫描生成的目录。按需识别也能给未被托管代码直接调用的入口分类。
+                    result.Add(new(function.Start, pc, function.Region, helpers.Helpers.ContainsKey(function.Start),
                         paths.Contains(function.Start), typeInfo, registers[2], typeInfo is { } type ? TypeName(map.Image, type) : null));
                 }
                 if (map.Word(pc) is not { } w) { Array.Clear(registers); continue; }

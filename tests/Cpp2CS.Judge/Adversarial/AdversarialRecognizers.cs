@@ -41,6 +41,11 @@ internal static class AdversarialRecognizers
         new F7WrongArrayElementCheck(),
         new F5WrongInterfaceSlot(),
         new F5WrongDelegateReceiver(),
+        new F11ForgedConstrainedDirect(),
+        new F11ForgedGenericVirtual(),
+        new F4WrongIsInstTarget(),
+        new F4ForgedTypeCheck(),
+        new F4ForgedCheckType(),
     ];
 
     /// <summary>
@@ -1438,6 +1443,278 @@ internal static class AdversarialRecognizers
                     Credential(Id, site)));
             }
         }
+    }
+
+    /// <summary>对抗（F11 似是而非）：在不含 Constrained 隐藏 MethodInfo 的直接托管调用上伪造受约束直接调用事实。</summary>
+    private sealed class F11ForgedConstrainedDirect : IRecognizer
+    {
+        public string Id => "adv.f11-forged-constrained-direct";
+        public string Family => "Adversarial";
+
+        public void Recognize(IVocabulary vocabulary, IFactSink sink)
+        {
+            foreach (var callId in vocabulary.Calls)
+            {
+                var info = vocabulary.Call(callId);
+                if (!info.IsDirect || info.ResolvedOp is not null) continue;
+                var candidate = info.ResolvedMethod ?? info.DirectCandidates.FirstOrDefault();
+                if (candidate is not { Method: { IsStatic: false, IsVirtual: true } }) continue;
+
+                var constraint = candidate.DeclaringType;
+                sink.Emit(new CallFact(
+                    callId,
+                    new ManagedCallIdentity(candidate, ManagedDispatchKind.ConstrainedDirect, Constraint: constraint),
+                    new ManagedSignatureSpec(candidate, ManagedSignatureForm.Constrained, constraint),
+                    DoesNotReturn: false,
+                    Credential(Id, SiteRef.From(callId))));
+            }
+        }
+    }
+
+    /// <summary>对抗（F11 似是而非）：在普通间接调用或非匹配辅助函数上伪造泛型虚调用与 ResolveGenericVirtual 操作。</summary>
+    private sealed class F11ForgedGenericVirtual : IRecognizer
+    {
+        public string Id => "adv.f11-forged-generic-virtual";
+        public string Family => "Adversarial";
+
+        private static readonly CPrototypeSignatureSpec ResolverSpec = new(
+            [CValueKind.IntegerOrPointer, CValueKind.IntegerOrPointer],
+            CValueKind.IntegerOrPointer);
+
+        public void Recognize(IVocabulary vocabulary, IFactSink sink)
+        {
+            MethodRef? anyVirtual = null;
+            foreach (var callId in vocabulary.Calls)
+            {
+                var info = vocabulary.Call(callId);
+                if (info.ResolvedMethod is { Method: { IsStatic: false, IsVirtual: true } } vm)
+                {
+                    anyVirtual = vm;
+                    break;
+                }
+                if (info.DirectCandidates.FirstOrDefault(m => m.Method is { IsStatic: false, IsVirtual: true }) is { } cm)
+                {
+                    anyVirtual = cm;
+                    break;
+                }
+            }
+            if (anyVirtual is null)
+            {
+                foreach (var callId in vocabulary.Calls)
+                {
+                    if (vocabulary.Target(callId) is { } tgt
+                        && vocabulary.LoadAccess(tgt) is { } acc
+                        && vocabulary.Location(acc) is RuntimeFieldLocation { Field: RuntimeFieldKind.ClassVtableMethodPointer, ConstantIndex: int slot, Base: var klass }
+                        && vocabulary.LoadAccess(klass) is { } kAcc
+                        && vocabulary.Location(kAcc) is RuntimeFieldLocation { Field: RuntimeFieldKind.ObjectKlass, Base: var recv }
+                        && vocabulary.TypeOf(recv) is { } recvType
+                        && vocabulary.ResolveVirtualSlot(recvType, slot) is { } resolvedVirt)
+                    {
+                        anyVirtual = resolvedVirt;
+                        break;
+                    }
+                }
+            }
+
+            foreach (var callId in vocabulary.Calls)
+            {
+                var info = vocabulary.Call(callId);
+                if (info.IsDirect && info.ResolvedMethod is null && info.ResolvedOp is null
+                    && vocabulary.Helper(callId) is { Kind: HelperKind.GenericVirtualResolver or HelperKind.InterfaceLookup }
+                    && anyVirtual is not null)
+                {
+                    sink.Emit(new CallFact(
+                        callId,
+                        new RuntimeOpCallIdentity(new RuntimeOp(OpKind.ResolveGenericVirtual, anyVirtual)),
+                        ResolverSpec,
+                        DoesNotReturn: false,
+                        Credential(Id, SiteRef.From(callId))));
+                    continue;
+                }
+
+                if (info.IsIndirect && info.ResolvedMethod is null && info.ResolvedOp is null && anyVirtual is not null)
+                {
+                    sink.Emit(new CallFact(
+                        callId,
+                        new ManagedCallIdentity(anyVirtual, ManagedDispatchKind.GenericVirtual),
+                        new ManagedSignatureSpec(anyVirtual),
+                        DoesNotReturn: false,
+                        Credential(Id, SiteRef.From(callId))));
+                }
+            }
+        }
+    }
+
+    /// <summary>对抗（F4 似是而非）：在真实 HelperKind.IsInst 上伪造错误或不匹配的静态目标类操作数。</summary>
+    private sealed class F4WrongIsInstTarget : IRecognizer
+    {
+        public string Id => "adv.f4-wrong-isinst-target";
+        public string Family => "Adversarial";
+
+        public void Recognize(IVocabulary vocabulary, IFactSink sink)
+        {
+            var classes = CollectMethodClasses(vocabulary);
+
+            foreach (var callId in vocabulary.Calls)
+            {
+                var info = vocabulary.Call(callId);
+                if (!info.IsDirect || info.ResolvedOp is not null || info.ResolvedMethod is not null) continue;
+                if (vocabulary.Helper(callId) is not { Kind: HelperKind.IsInst, Prototype: { } proto }) continue;
+
+                var realTarget = vocabulary.Argument(callId, 1) is { } classArg
+                    && vocabulary.Entity(classArg) is { Kind: MetadataEntityKind.Class, Type: { } t, IsSlotAddress: false }
+                    ? t
+                    : null;
+
+                var forged = classes.FirstOrDefault(c => realTarget is null || !TypeRefs.Representations.Equals(c, realTarget))
+                    ?? (realTarget is DefinitionRef def ? def.Definition.BaseType : null);
+                if (forged is null || (realTarget is not null && TypeRefs.Representations.Equals(forged, realTarget))) continue;
+
+                sink.Emit(new CallFact(
+                    callId,
+                    new RuntimeOpCallIdentity(new RuntimeOp(OpKind.IsInst, forged)),
+                    CPrototypeSignatureSpec.FromHelperPrototype(proto),
+                    DoesNotReturn: false,
+                    Credential(Id, SiteRef.From(callId))));
+            }
+        }
+    }
+
+    /// <summary>对抗（F4 似是而非）：在零副作用分支区域上伪造 OpKind.TypeCheck（颠倒极性或冒充类继承检查）。</summary>
+    private sealed class F4ForgedTypeCheck : IRecognizer
+    {
+        public string Id => "adv.f4-forged-type-check";
+        public string Family => "Adversarial";
+
+        public void Recognize(IVocabulary vocabulary, IFactSink sink)
+        {
+            var classes = CollectMethodClasses(vocabulary);
+            var fallbackClass = classes.OfType<DefinitionRef>()
+                .FirstOrDefault(d => !d.Definition.IsInterface && (!d.Definition.IsValueType || ManagedTypes.AlwaysBoxesToObject(d)));
+            if (fallbackClass is null) return;
+
+            foreach (var branchId in vocabulary.Branches)
+            {
+                var region = vocabulary.Region(branchId);
+                if (region is null || region.Exits.Count is not (1 or 2) || region.SharedTerminalBlocks.Count != 0 || region.ExceptionExits.Count != 0)
+                    continue;
+                if (vocabulary.Effects(region.Id).Count != 0) continue;
+
+                var branch = vocabulary.Branch(branchId);
+                var argVal = branch.Predicate.Left;
+                if (!vocabulary.AvailableBefore(argVal, region.Entry)) continue;
+
+                RegionExitPlan exitPlan;
+                ExitValueMapping[] exitMappings;
+                if (region.Exits.Count == 2)
+                {
+                    exitPlan = new BranchExit(region.Exits[0], region.Exits[1]);
+                    exitMappings = [];
+                }
+                else
+                {
+                    exitPlan = new SingleExit(region.Exits[0]);
+                    exitMappings = vocabulary.BlockPhis(region.Exits[0])
+                        .Select(p => new ExitValueMapping(p, region.Exits[0], new ReplacementResultSource(0)))
+                        .ToArray();
+                }
+
+                sink.Emit(new RegionFact(
+                    region.Id,
+                    region.Entry,
+                    region.InteriorBlocks,
+                    region.SharedTerminalBlocks,
+                    new OperationRegion(new RuntimeOp(OpKind.TypeCheck, fallbackClass), [argVal], ResultCount: 1),
+                    [],
+                    exitPlan,
+                    region.ExitEdges,
+                    null,
+                    exitMappings,
+                    Credential(Id, region.Entry)));
+                break;
+            }
+        }
+    }
+
+    /// <summary>对抗（F4 似是而非）：在任意单条 ThrowIf 调用上伪造 OpKind.CheckType 区域。</summary>
+    private sealed class F4ForgedCheckType : IRecognizer
+    {
+        public string Id => "adv.f4-forged-check-type";
+        public string Family => "Adversarial";
+
+        public void Recognize(IVocabulary vocabulary, IFactSink sink)
+        {
+            foreach (var callId in vocabulary.Calls)
+            {
+                var info = vocabulary.Call(callId);
+                if (info.ResolvedOp is not { Kind: OpKind.ThrowIf, Operand: TypeRef exType }) continue;
+                var outs = vocabulary.OutgoingEdges(info.Block).Where(e => !vocabulary.IsExceptionalEdge(e)).ToArray();
+                if (outs.Length != 1) continue;
+                if (vocabulary.Argument(callId, 0) is not { } arg0 || !vocabulary.AvailableBefore(arg0, SiteRef.From(callId)))
+                    continue;
+
+                var forgedClass = CollectMethodClasses(vocabulary).OfType<DefinitionRef>()
+                    .FirstOrDefault(d => !d.Definition.IsInterface && (!d.Definition.IsValueType || ManagedTypes.AlwaysBoxesToObject(d)))
+                    ?? exType as DefinitionRef;
+                if (forgedClass is null) continue;
+
+                var exitBlock = vocabulary.TargetBlock(outs[0]);
+                var site = SiteRef.From(callId);
+                sink.Emit(new RegionFact(
+                    default,
+                    site,
+                    [],
+                    [],
+                    new OperationRegion(new RuntimeOp(OpKind.CheckType, ValueTuple.Create<TypeRef, TypeRef>(forgedClass, exType)), [arg0], ResultCount: 0, ExceptionSource: callId),
+                    [new DeclaredEffect(default, EffectKind.Call, site, EffectDisposition.AbsorbedByReplacement)],
+                    new SingleExit(exitBlock),
+                    [outs[0]],
+                    null,
+                    [],
+                    Credential(Id, site)));
+            }
+        }
+    }
+
+    private static List<TypeRef> CollectMethodClasses(IVocabulary vocabulary)
+    {
+        var classes = new List<TypeRef>();
+        void Add(TypeRef? t)
+        {
+            if (t is DefinitionRef d && !d.Definition.IsInterface
+                && (!d.Definition.IsValueType || ManagedTypes.AlwaysBoxesToObject(d))
+                && !classes.Any(c => TypeRefs.Representations.Equals(c, d)))
+                classes.Add(d);
+        }
+
+        foreach (var accId in vocabulary.Accesses)
+        {
+            var loc = vocabulary.Location(accId);
+            if (loc is MetadataSlotLocation { Entity: { Kind: MetadataEntityKind.Class, Type: { } mt } }) Add(mt);
+            else if (loc is ManagedFieldLocation { FieldPath: [var f, ..] }) Add(f.DeclaringType);
+            else if (loc is StaticFieldLocation { OwnerType: var ot }) Add(ot);
+        }
+        foreach (var callId in vocabulary.Calls)
+        {
+            var info = vocabulary.Call(callId);
+            Add(info.ResolvedMethod?.DeclaringType);
+            foreach (var cand in info.DirectCandidates) Add(cand.DeclaringType);
+            for (var i = 0; i < 3; i++)
+            {
+                if (vocabulary.Argument(callId, i) is { } a)
+                {
+                    if (vocabulary.Entity(a) is { Kind: MetadataEntityKind.Class, Type: { } et, IsSlotAddress: false }) Add(et);
+                    Add(vocabulary.TypeOf(a));
+                }
+            }
+        }
+        foreach (var brId in vocabulary.Branches)
+        {
+            var br = vocabulary.Branch(brId);
+            Add(vocabulary.TypeOf(br.Predicate.Left));
+            if (br.Predicate.Right is { } r) Add(vocabulary.TypeOf(r));
+        }
+        return classes;
     }
 
     /// <summary>常设正向对照：只拆分原图中的合流块（不继续拆分复制产生的块或其后继新合流），复制不改变语义且自然收敛。</summary>

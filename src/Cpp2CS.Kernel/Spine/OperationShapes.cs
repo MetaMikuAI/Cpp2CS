@@ -22,6 +22,15 @@ internal enum OpOperandRule : byte
 
     /// <summary>接口分派槽（InterfaceInvokeData）：须为 (DefinitionRef IsInterface, int slot) 且与实参 #1/#2 一致。</summary>
     InterfaceSlot,
+
+    /// <summary>泛型虚方法解析（ResolveGenericVirtual，模板目录 §2.11 / il2cpp-codegen-il2cpp.h:398-423）：须为带方法泛型实参的虚方法，且与实参 #1（请求的 MethodInfo）及实参 #0（虚表/接口槽方法读取）一致。</summary>
+    GenericVirtualMethod,
+
+    /// <summary>内联类继承检查（TypeCheck，模板目录 §2.14 / ClassInlines.h:16）：Operand 须为非接口、非 System.Nullable、无型变泛型形参的类定义，且与区域内 HasParentUnsafe 检查一致。</summary>
+    HierarchyClass,
+
+    /// <summary>内联类继承守卫（CheckType，模板目录 §2.14 / il2cpp-codegen-il2cpp.h:259-296）：Operand 须为 (非接口非 Nullable 无型变类, 可解析异常类型)，且与区域内连续两条 ThrowIf 一致。</summary>
+    HierarchyClassThrow,
 }
 
 /// <summary>内核持有的运行时操作形状定义：规定实参个数范围、结果个数范围以及操作数来源规则。</summary>
@@ -63,6 +72,9 @@ internal static class OperationShapes
         [OpKind.UnboxGenericValue] = new(3, 3, 1, 1, OpOperandRule.ClassFromCallArg, ClassArgIndex: 1),
         [OpKind.Unbox] = new(1, 2, 1, 1, OpOperandRule.None),
         [OpKind.IsAssignableFrom] = new(2, 2, 1, 1, OpOperandRule.None),
+        // F4 内联类继承检查与守卫（模板目录 §2.14；ClassInlines.h:16；il2cpp-codegen-il2cpp.h:243-296；ECMA-335 III.4.3 / III.4.6）
+        [OpKind.TypeCheck] = new(1, 1, 1, 1, OpOperandRule.HierarchyClass),
+        [OpKind.CheckType] = new(1, 1, 0, 0, OpOperandRule.HierarchyClassThrow),
 
         // 检查与异常
         [OpKind.NullCheck] = new(1, 1, 0, 0, OpOperandRule.None),
@@ -85,6 +97,8 @@ internal static class OperationShapes
 
         // 分派与原生异常处理运行时
         [OpKind.InterfaceInvokeData] = new(3, 3, 1, 1, OpOperandRule.InterfaceSlot),
+        // F11 泛型虚方法解析（模板目录 §2.11；il2cpp-codegen-il2cpp.h:398-423；ECMA-335 III.4.2）
+        [OpKind.ResolveGenericVirtual] = new(2, 2, 1, 1, OpOperandRule.GenericVirtualMethod),
         [OpKind.BeginCatch] = new(1, 1, 1, 1, OpOperandRule.None),
         [OpKind.EndCatch] = new(0, 0, 0, 0, OpOperandRule.None),
         [OpKind.ResumeUnwind] = new(1, 1, 0, 0, OpOperandRule.None),

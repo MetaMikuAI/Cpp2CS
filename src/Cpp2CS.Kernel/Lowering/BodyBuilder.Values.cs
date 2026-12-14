@@ -43,13 +43,13 @@ internal sealed partial class BodyBuilder
             // 已是该地址的整体读取时交给正常的局部/读取路径，不能递归查看同一个符号。
             if (!ReferenceEquals(aggregate?.Whole, sym)) return StructBits(sym, structure, aggregate, address);
         }
-        if (sym is not LocalSym && locals.TryGetValue(sym, out var known)) return Coerce(known, expected, address);
+        if (sym is not LocalSym && locals.TryGetValue(sym, out var known)) return Coerce(known, expected, address, sym);
         switch (sym)
         {
             case ArgSym arg:
                 {
                     var type = oracle.Parameter(arg.Index)!;
-                    return Coerce(new ArgumentValue(arg.Index, type, Width(type)), expected, address);
+                    return Coerce(new ArgumentValue(arg.Index, type, Width(type)), expected, address, sym);
                 }
             case ConstSym constant:
                 var literal = Constant(constant, expected);
@@ -64,7 +64,7 @@ internal sealed partial class BodyBuilder
                     return Coerce(IntegerBits(merged, bits, address) ?? Hole(address, $"值 跨字段的读取 {merged}", bits), expected, address);
                 }
             case ReadSym read:
-                return Coerce(Read(read, address), expected, address);
+                return Coerce(Read(read, address), expected, address, sym);
             case ResultSym { Index: 0, Site.Op.Kind: OpKind.FieldAddress } fieldResult when oracle.AddressedField(fieldResult.Site) is { } field:
                 var receiver = values.Operands(fieldResult.Site)[1];
                 var addressedField = FieldAccess(View(receiver, oracle.TypeOf(receiver), address), field, FieldType(field, null), true, address);
@@ -81,10 +81,10 @@ internal sealed partial class BodyBuilder
                     var type = oracle.TypeOf(phi) ?? expected ?? oracle.Unconstrained(phi.Width);
                     if (type is null) return Hole(address, "类型 φ 没有类型", expected);
                     phis.Add(phi);
-                    return Coerce(Local(phi, type), expected, address);
+                    return Coerce(Local(phi, type), expected, address, sym);
                 }
             case OpSym op:
-                return SharedScalar(op, Coerce(Operation(op, expected, address), expected, address));
+                return SharedScalar(op, Coerce(Operation(op, expected, address), expected, address, sym));
             case SliceSym slice:
                 return Slice(slice, expected, address);
             case ConcatSym concat:
@@ -106,7 +106,7 @@ internal sealed partial class BodyBuilder
         return Hole(address, $"值 {sym}", expected);
     }
 
-    private ManagedValue Coerce(ManagedValue value, TypeRef? expected, ulong address)
+    private ManagedValue Coerce(ManagedValue value, TypeRef? expected, ulong address, Sym? origin = null)
     {
         if (expected is null || TypeRefs.SameInstantiation(value.Type, expected)) return value;
         var (from, to) = (types.Kind(value.Type), types.Kind(expected));
@@ -140,6 +140,9 @@ internal sealed partial class BodyBuilder
         {
             if (types.IsAssignable(value.Type, expected)) return value;
             if (value is ConstantValue { Bits: 0, Width: 64 }) return new ConstantValue(0, expected, 64);
+            if (origin is not null && currentSite is var (siteBlock, siteIndex)
+                && oracle.HasProvenType(origin, expected, siteBlock, siteIndex, currentEdge))
+                return new CheckedCastValue(value, expected);
             return Hole(address, $"引用 {value.Type} 不能赋给 {expected}", expected, "recovery.InferTypes") with { Inputs = [value] };
         }
         if (Width(value.Type) == Width(expected) && value.Width is 32 or 64
@@ -211,6 +214,11 @@ internal sealed partial class BodyBuilder
                 return new NegatedValue(View(op.Args[0], types.Boolean, address), types.Boolean);
             case OperatorKind.Select when oracle.PinnedArray(op) is var (array, arrayType):
                 return new PinnedArrayValue(View(array, arrayType, address), arrayType);
+            case OperatorKind.Select when oracle.IsInstSelect(op) is var (subject, target):
+                {
+                    var boxed = ManagedTypes.IsReferenceType(target) ? null : types.Object;
+                    return new IsInstValue(View(subject, types.Object, address), target, boxed);
+                }
             case OperatorKind.Select:
                 {
                     // 各路都没有定义类型（常量之间的选择）时按期望类型解释，常量取其位型。

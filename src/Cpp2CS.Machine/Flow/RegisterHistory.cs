@@ -66,7 +66,7 @@ internal sealed class RegisterHistory(MachineFunction function, Func<Storage, bo
             var value = statement.Definitions().FirstOrDefault(v => v.Storage == storage);
             // 检查通过的正常路径不会执行慢路径调用。其他调用的易失寄存器以及没有 SSA 结果的原生写入都截断来源。
             if (value is null && (statement.RegisterWrite == storage || statement is Call call && clobbered(storage)
-                && call.Op?.Kind is not (OpKind.NullCheck or OpKind.BoundsCheck or OpKind.ThrowIf or OpKind.TypeCheck)))
+                && call.Op?.Kind is not (OpKind.NullCheck or OpKind.BoundsCheck or OpKind.ThrowIf or OpKind.TypeCheck or OpKind.CheckType)))
                 value = new(storage, -1);
             if (value is null) continue;
             if (dead is null || dead.Address < statement.Address) return value;

@@ -10,7 +10,7 @@ namespace Cpp2CS.Kernel.Models.Calls;
 
 /// <summary>按调用形状与运行时操作表回答调用对帧内存的影响；目标未确定时保守。</summary>
 /// <param name="settled">调用目标的解析已结束：仍未解析的调用只会成为洞，不再需要为它保留可能的栈实参。</param>
-internal sealed class CallMemoryEffects(Func<Call, CallShape> shapes, IManagedAbi abi, bool settled = false, Func<ulong, CallSignature?>? nativePrototype = null) : IFrameCallEffects
+internal sealed class CallMemoryEffects(Func<Call, CallShape> shapes, IManagedAbi abi, bool settled = false, Func<ulong, CallSignature?>? nativePrototype = null, IReadOnlyDictionary<CallSite, int>? unboundIndirectStackReads = null) : IFrameCallEffects
 {
     /// <summary>把签名或运行时操作给出的读写效果绑定到此次调用实际捕获的指针实参。</summary>
     internal IEnumerable<(int Argument, int Value, int Size, MemoryAccess Access, bool ByReference)> PointerArguments(Call call, CallShape shape)
@@ -86,6 +86,9 @@ internal sealed class CallMemoryEffects(Func<Call, CallShape> shapes, IManagedAb
         if (call is { Kind: CallKind.Direct, Op: null, Target: Const target } && nativePrototype?.Invoke(target.Value) is { HelperPrototype: not null } known
             && known.HelperPrototype.ParameterCount <= abi.Convention.IntegerArguments.Length
             && call.Sources.AsSpan().SequenceEqual(known.Reads)) return 0;
+        if (unboundIndirectStackReads is not null && call.Op is null && call.Kind is CallKind.Indirect or CallKind.TailIndirect
+            && unboundIndirectStackReads.TryGetValue(call.Site, out var unboundBytes))
+            return unboundBytes;
         return settled && !requireProof ? 0 : null;
     }
 }

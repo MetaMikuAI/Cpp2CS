@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Collections.Frozen;
 using Cpp2CS.Image;
 
@@ -104,10 +105,12 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
     private readonly IReadOnlyDictionary<string, HelperKind> abiSymbols;
     private readonly IPlatformImports? platformImports;
     private readonly CallingConvention? convention;
+    private readonly Func<ulong, bool>? isRegistered;
     private readonly Dictionary<ulong, string[]> exportsByAddress;
     private readonly Dictionary<string, ulong[]> addressesByQualifiedName;
     private Dictionary<ulong, RuntimeHelper>? mutableHelpers = [];
     private FrozenDictionary<ulong, RuntimeHelper>? frozenHelpers;
+    private readonly ConcurrentDictionary<ulong, RuntimeHelper> onDemand = new();
 
     public string Name => "symbol-table";
     public bool IsFrozen => frozenHelpers is not null;
@@ -118,13 +121,15 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
         IReadOnlyDictionary<string, HelperKind>? abiSymbols = null,
         ICodeScan? scan = null,
         IPlatformImports? platformImports = null,
-        CallingConvention? convention = null)
+        CallingConvention? convention = null,
+        Func<ulong, bool>? isRegistered = null)
     {
         this.map = map;
         this.scan = scan;
         this.abiSymbols = abiSymbols ?? new Dictionary<string, HelperKind>(StringComparer.Ordinal);
         this.platformImports = platformImports;
         this.convention = convention;
+        this.isRegistered = isRegistered;
         exportsByAddress = map.Image.Exports
             .GroupBy(p => p.Value)
             .ToDictionary(g => g.Key, g => g.Select(p => p.Key).OrderBy(n => n, StringComparer.Ordinal).ToArray());
@@ -139,9 +144,13 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
         addressesByQualifiedName = byName.ToDictionary(p => p.Key, p => p.Value.Order().ToArray(), StringComparer.Ordinal);
     }
 
-    public RuntimeHelper? At(ulong address) => frozenHelpers is not null
-        ? frozenHelpers.GetValueOrDefault(address)
-        : mutableHelpers!.GetValueOrDefault(address);
+    public RuntimeHelper? At(ulong address)
+    {
+        if (Helpers.TryGetValue(address, out var known)) return known;
+        if (isRegistered is null || isRegistered(address)) return null;
+        if (map.At(address) is not { } fn || fn.Start != address) return null;
+        return onDemand.GetOrAdd(address, static (addr, self) => self.Classify(addr, 0), this);
+    }
 
     /// <summary>冻结对外可见的 helper 目录；冻结后禁止再写入，只读供并行恢复查询。</summary>
     public void Freeze()

@@ -124,6 +124,70 @@ public sealed partial class TypeOracle
         return null;
     }
 
+    /// <summary>密封类相等或内联继承检查结果的条件选择（Select(match, obj, 0) / Select(!match, 0, obj)），等价于 isinst T。</summary>
+    public (Sym Object, TypeRef Type)? IsInstSelect(OpSym select)
+    {
+        if (select.Width != Layout.PointerBits
+            || select is not { Op.Kind: OperatorKind.Select, Args: [var condition, var whenTrue, var whenFalse] })
+            return null;
+        var t = SymTable.Resolve(whenTrue);
+        var f = SymTable.Resolve(whenFalse);
+        Sym candidate;
+        bool trueArm;
+        if (f is ConstSym { Value: 0 }) { candidate = t; trueArm = true; }
+        else if (t is ConstSym { Value: 0 }) { candidate = f; trueArm = false; }
+        else return null;
+
+        var cond = SymTable.Resolve(condition);
+        while (cond is OpSym { Op.Kind: OperatorKind.Not, Args: [var inner] })
+        {
+            cond = SymTable.Resolve(inner);
+            trueArm = !trueArm;
+        }
+
+        if (cond is OpSym { Op: { Kind: OperatorKind.Compare, Cond: Cond.Eq or Cond.Ne }, Args: [var left, var right] } cmp)
+        {
+            if (ClassIdentity(left, right) is var (owner, sealedType)
+                && ReferenceEquals(SymTable.Resolve(owner), candidate)
+                && (cmp.Op.Cond == Cond.Eq) == trueArm)
+                return (candidate, sealedType);
+
+            Sym? nonZero = SymTable.Resolve(right) is ConstSym { Value: 0 } ? left
+                : SymTable.Resolve(left) is ConstSym { Value: 0 } ? right : null;
+            if (nonZero is not null && TypeCheckOwner(nonZero) is var (tcOwner, tcType)
+                && ReferenceEquals(SymTable.Resolve(tcOwner), candidate)
+                && (cmp.Op.Cond == Cond.Ne) == trueArm)
+                return (candidate, tcType);
+        }
+        else if (trueArm && TypeCheckOwner(cond) is var (directOwner, directType)
+            && ReferenceEquals(SymTable.Resolve(directOwner), candidate))
+        {
+            return (candidate, directType);
+        }
+        return null;
+    }
+
+    /// <summary>剥离零扩展与低位切片后，若值来自 OpKind.TypeCheck，返回被检对象与目标类型。</summary>
+    internal (Sym Owner, TypeRef Type)? TypeCheckOwner(Sym value)
+    {
+        for (var depth = 0; depth < 8; depth++)
+        {
+            value = SymTable.Resolve(value);
+            if (value is SliceSym { Low: 0 } slice) { value = slice.Base; continue; }
+            if (value is ConcatSym { Parts: [var low, ..] } concat && concat.Parts.Skip(1).All(static p => p is ConstSym { Value: 0 }))
+            { value = low; continue; }
+            if (value is OpSym { Op: { Kind: OperatorKind.Convert, Conversion: ConvKind.ZeroExtend or ConvKind.Truncate }, Args: [var inner] })
+            { value = inner; continue; }
+            if (value is OpSym { Op: { Kind: OperatorKind.Binary, Binary: BinOp.And }, Args: [var masked, ConstSym { Value: 1 }] })
+            { value = masked; continue; }
+            break;
+        }
+        if (value is ResultSym { Index: 0, Site: { Op: { Kind: OpKind.TypeCheck, Operand: TypeRef target } } check }
+            && values.Operands(check) is [_, var klass] && ClassOwner(klass) is { } owner)
+            return (owner, target);
+        return null;
+    }
+
     /// <summary>跳转表目标中唯一一次读取的比例下标（支持常量基址缩放表与两级字节索引表）。</summary>
     public Sym? TableIndex(Sym target)
     {
