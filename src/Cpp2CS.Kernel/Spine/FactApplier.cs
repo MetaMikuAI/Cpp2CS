@@ -96,6 +96,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         Block? BranchFalseTarget,
         Branch? PreservedBranch,
         Block? RetainedExceptionTarget,
+        Dictionary<Variable, Variable>? ExceptionPhiRow,
         List<Expr> ReplacementArgExprs,
         ulong? NativeExceptionSite,
         HashSet<Variable> RegionDefs,
@@ -387,8 +388,8 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             }
         }
 
-        // 6. 同轮只提交互不干扰的最内层区域。没有 φ 的公共异常出口只增删各自的前驱边，
-        //    可在同轮重接，但不能同时作为区域内块、共享终结块或正常出口。
+        // 6. 同轮只提交互不干扰的最内层区域。共用异常出口时只增删各自的前驱边，
+        //    提交前重查本区域的 φ 行。出口不能同时作为区域内块、共享终结块或正常出口。
         var touchedRegionBlocks = new HashSet<Block>(ReferenceEqualityComparer.Instance);
         var touchedSharedTerminals = new HashSet<Block>(ReferenceEqualityComparer.Instance);
         var sharedHandlers = new HashSet<Block>(ReferenceEqualityComparer.Instance);
@@ -414,7 +415,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 Record(plan.Item, RuleDecisionStatus.Applied, reason);
                 appliedCount++;
                 rewroteEscapingVars |= hadEscapingRewrite;
-                if (plan.RetainedExceptionTarget is { } handler && handler.Statements.FirstOrDefault() is not Phi
+                if (plan.RetainedExceptionTarget is { } handler
                     && !plan.Footprint.OwnedBlocksG.Contains(handler) && !plan.Footprint.SharedTerminalBlocksG.Contains(handler)
                     && !plan.ExitBlocks.Contains(handler))
                     sharedHandlers.Add(handler);
@@ -2674,39 +2675,10 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 observedEffects, mappingsByEscape, mappingsByExitPhi, snapshot, vocabulary, out reason))
             return false;
 
-        // 只读预检保留的异常出口块 φ 行（如有）
-        if (retainedExTarget is not null)
-        {
-            var exPredIndices = new List<int>();
-            foreach (var b in owned.Concat(shared))
-            {
-                if (ReferenceEquals(b.Handler, retainedExTarget) && b.Successors.Count > 0)
-                {
-                    var pi = TryPredecessorIndex(b, b.Successors.Count - 1);
-                    if (pi >= 0) exPredIndices.Add(pi);
-                }
-            }
-            if (exPredIndices.Count == 0)
-            {
-                reason = $"保留异常出口 {retainedExTarget} 缺少来自区域的异常前驱边";
-                return false;
-            }
-            foreach (var stmt in retainedExTarget.Statements)
-            {
-                if (stmt is not Phi phi) break;
-                if (exPredIndices.Any(pi => (uint)pi >= (uint)phi.Sources.Length))
-                {
-                    reason = $"异常出口 {retainedExTarget} 的 φ {phi.Target} 源数组长度异常";
-                    return false;
-                }
-                var first = phi.Sources[exPredIndices[0]];
-                if (first is null || regionDefs.Contains(first) || !exPredIndices.All(pi => Equals(phi.Sources[pi], first)))
-                {
-                    reason = $"异常出口 {retainedExTarget} 的 φ {phi.Target} 依赖区域内定义，暂不支持跨区域异常重接";
-                    return false;
-                }
-            }
-        }
+        Dictionary<Variable, Variable>? exceptionPhiRow = null;
+        if (retainedExTarget is not null
+            && !ReadExceptionPhiRow(region, retainedExTarget, regionDefs, out exceptionPhiRow, out reason))
+            return false;
 
         plan = new RegionApplyPlan(
             item,
@@ -2717,6 +2689,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             branchFalseTarget,
             preservedBranch,
             retainedExTarget,
+            exceptionPhiRow,
             replacementArgExprs,
             nativeExceptionSite,
             regionDefs,
@@ -2724,6 +2697,44 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             mappingsByExitPhi,
             defaultExitPhiVars,
             exitBlocks);
+        reason = null;
+        return true;
+    }
+
+    // 其他区域重接同一异常出口会改变前驱序号，不能跨提交保存槽号。
+    private static bool ReadExceptionPhiRow(ResolvedRegionFootprint region, Block handler, HashSet<Variable> regionDefs,
+        out Dictionary<Variable, Variable> row, out string? reason)
+    {
+        row = [];
+        var indices = new List<int>();
+        foreach (var block in region.OwnedBlocksG.Concat(region.SharedTerminalBlocksG))
+        {
+            if (block.Handler != handler) continue;
+            var slot = block.Successors.Count - 1;
+            var index = slot >= 0 && block.Successors[slot] == handler ? TryPredecessorIndex(block, slot) : -1;
+            if ((uint)index >= (uint)handler.Predecessors.Count)
+            {
+                reason = $"异常出口 {handler} 缺少来自 {block} 的前驱槽";
+                return false;
+            }
+            indices.Add(index);
+        }
+        if (indices.Count == 0)
+        {
+            reason = $"保留异常出口 {handler} 缺少来自区域的异常前驱边";
+            return false;
+        }
+        foreach (var stmt in handler.Statements)
+        {
+            if (stmt is not Phi phi) break;
+            if (phi.Sources.Length != handler.Predecessors.Count || phi.Sources[indices[0]] is not { } first
+                || regionDefs.Contains(first) || indices.Any(i => !Equals(phi.Sources[i], first))
+                || !row.TryAdd(phi.Target, first))
+            {
+                reason = $"异常出口 {handler} 的 φ {phi.Target} 必须有唯一的区域外来源";
+                return false;
+            }
+        }
         reason = null;
         return true;
     }
@@ -2838,33 +2849,15 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             exitPhiRows[exitG] = row;
         }
 
-        Dictionary<Variable, Variable>? exPhiRow = null;
-        if (plan.RetainedExceptionTarget is { } retainedExTarget)
+        if (plan.RetainedExceptionTarget is { } handler)
         {
-            var exPredIndices = new List<int>();
-            foreach (var b in owned.Concat(shared))
+            if (!ReadExceptionPhiRow(region, handler, plan.RegionDefs, out var current, out reason)) return false;
+            if (plan.ExceptionPhiRow is not { } expected || current.Count != expected.Count
+                || current.Any(p => !expected.TryGetValue(p.Key, out var source) || !Equals(p.Value, source)))
             {
-                if (ReferenceEquals(b.Handler, retainedExTarget) && b.Successors.Count > 0)
-                {
-                    var pi = TryPredecessorIndex(b, b.Successors.Count - 1);
-                    if (pi >= 0) exPredIndices.Add(pi);
-                }
-            }
-            if (exPredIndices.Count == 0)
-            {
-                reason = $"异常出口 {retainedExTarget} 缺少异常前驱边";
+                deferred = true;
+                reason = $"异常出口 {handler} 的 φ 来源已变动，延后至下一轮重新识别";
                 return false;
-            }
-            exPhiRow = [];
-            foreach (var stmt in retainedExTarget.Statements)
-            {
-                if (stmt is not Phi phi) break;
-                if ((uint)exPredIndices[0] >= (uint)phi.Sources.Length || phi.Sources[exPredIndices[0]] is not { } first)
-                {
-                    reason = $"异常出口 {retainedExTarget} 的 φ {phi.Target} 入边缺失";
-                    return false;
-                }
-                exPhiRow[phi.Target] = first;
             }
         }
 
@@ -2928,7 +2921,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         }
 
         if (plan.RetainedExceptionTarget is not null)
-            MachineFunction.AddEdge(entryBlockG, plan.RetainedExceptionTarget, p => exPhiRow![p.Target], exceptional: true);
+            MachineFunction.AddEdge(entryBlockG, plan.RetainedExceptionTarget, p => plan.ExceptionPhiRow![p.Target], exceptional: true);
 
         // 改写区域外对逃逸变量的直接使用
         if (escapingExprMap.Count > 0)
