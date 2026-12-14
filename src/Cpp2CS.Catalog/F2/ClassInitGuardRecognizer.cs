@@ -20,7 +20,7 @@ public sealed class ClassInitGuardRecognizer : IRecognizer
         {
             var pair = vocabulary.PairedBranchRegion(branchId);
             var region = pair ?? vocabulary.Region(branchId);
-            if (region is null || region.Exits.Count != (pair is null ? 1 : 2) || region.ExceptionExits.Count != 0
+            if (region is null || region.Exits.Count != (pair is null ? 1 : 2) || region.ExceptionExits.Count > (pair is null ? 1 : 0)
                 || region.SharedTerminalBlocks.Count != 0 || region.Arms.Count != 2)
                 continue;
 
@@ -67,10 +67,11 @@ public sealed class ClassInitGuardRecognizer : IRecognizer
                 continue;
 
             var effects = vocabulary.Effects(region.Id);
-            if (effects.Count == 0 || pair is not null && effects.Count != 1)
+            var protectedInit = region.ExceptionExits.Count == 1;
+            if (effects.Count == 0 || (pair is not null || protectedInit) && effects.Count != 1)
                 continue;
 
-            var initCallCount = 0;
+            CallSiteId? initCall = null;
             var allValid = true;
             var declared = new List<DeclaredEffect>(effects.Count);
             var involved = new List<SiteRef> { region.Entry, SiteRef.From(flagReadAccess) };
@@ -94,7 +95,7 @@ public sealed class ClassInitGuardRecognizer : IRecognizer
                             allValid = false;
                             break;
                         }
-                        initCallCount++;
+                        initCall = callId;
                         declared.Add(new DeclaredEffect(eff.Id, eff.Kind, eff.Site, EffectDisposition.AbsorbedByReplacement));
                         involved.Add(eff.Site);
                         break;
@@ -123,7 +124,14 @@ public sealed class ClassInitGuardRecognizer : IRecognizer
                 if (!allValid) break;
             }
 
-            if (!allValid || initCallCount == 0)
+            if (!allValid || initCall is not { } init)
+                continue;
+
+            // 仅保留冷臂唯一初始化调用本身的异常边，快臂直接汇合。
+            if (protectedInit && (!fastArm.GoesDirectlyToExit || region.InteriorBlocks is not [var cold]
+                || region.ExceptionEdges is not [var edge] || vocabulary.SourceBlock(edge) != cold
+                || vocabulary.Call(init) is not { Block: var source, Form: CallForm.Direct, ResolvedOp.Kind: OpKind.RunClassConstructor }
+                || source != cold || vocabulary.Helper(init)?.Kind != HelperKind.ClassInit))
                 continue;
 
             // 双出口只允许原样留下的入口前值；不声明任何逃逸值或 φ 的替代来源。
@@ -131,24 +139,21 @@ public sealed class ClassInitGuardRecognizer : IRecognizer
             if (exitMappings is null)
                 continue;
 
-            var credential = new FactCredential(
-                Id,
-                region.Entry,
-                involved,
-                pair is null
-                    ? ["cctor-finished-zero-check", "cold-arm-class-init-only", "matching-class-entity"]
-                    : ["cctor-finished-zero-check", "cold-arm-class-init-only", "matching-class-entity", "paired-branch-exits"]);
+            var conditions = new List<string> { "cctor-finished-zero-check", "cold-arm-class-init-only", "matching-class-entity" };
+            if (pair is not null) conditions.Add("paired-branch-exits");
+            if (protectedInit) conditions.Add("protected-class-init");
+            var credential = new FactCredential(Id, region.Entry, involved, conditions);
 
             sink.Emit(new RegionFact(
                 region.Id,
                 region.Entry,
                 region.InteriorBlocks,
                 region.SharedTerminalBlocks,
-                new OperationRegion(new RuntimeOp(OpKind.RunClassConstructor, ownerType), []),
+                new OperationRegion(new RuntimeOp(OpKind.RunClassConstructor, ownerType), [], ExceptionSource: protectedInit ? init : null),
                 declared,
                 pair is null ? new SingleExit(region.Exits[0]) : new RepeatedBranchExit(fastArm.EntryEdge),
                 region.ExitEdges,
-                null,
+                protectedInit ? region.ExceptionExits[0] : null,
                 exitMappings,
                 credential));
         }

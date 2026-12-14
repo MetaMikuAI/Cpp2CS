@@ -2447,7 +2447,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             if (!VerifyRegionOperationOperand(opReg, shape, observedEffects, vocabulary, out reason))
                 return false;
             if (opReg.Operation.Kind == OpKind.RunClassConstructor
-                && !VerifyRunClassConstructorGuard(fact, opReg, vocabulary, out reason))
+                && !VerifyRunClassConstructorGuard(fact, opReg, snapshot, vocabulary, out reason))
                 return false;
             if (opReg.Operation.Kind is OpKind.NullCheck or OpKind.BoundsCheck or OpKind.ThrowIf
                 && !VerifyCheckRegionCondition(fact, opReg, snapshot, vocabulary, out reason))
@@ -3400,6 +3400,7 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
     private static bool VerifyRunClassConstructorGuard(
         RegionFact fact,
         OperationRegion opReg,
+        AnalysisSnapshot snapshot,
         VocabularyView vocabulary,
         out string? reason)
     {
@@ -3433,11 +3434,38 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             return false;
         }
 
+        // 异常出口的目标集合不能证明抛出来源。只允许独占冷块上的一次同类初始化，
+        // 入口前的调用、异常 φ 与正常出口的值对应另由通用区域检查核对。
+        if (fact.RetainedExceptionExit is { } handler)
+        {
+            var index = snapshot.Index;
+            if (fact.Exits is not SingleExit || regionInfo.SharedTerminalBlocks.Count != 0
+                || regionInfo.InteriorBlocks is not [var cold] || regionInfo.ExceptionEdges is not [var edge]
+                || index.Edge(edge).FromG != index.GraphBlock(cold) || index.Edge(edge).ToG != index.GraphBlock(handler)
+                || vocabulary.Effects(regionInfo.Id) is not [{ Call: { } source }] || opReg.ExceptionSource != source
+                || vocabulary.Helper(source)?.Kind != HelperKind.ClassInit
+                || index.Call(source).GraphBlock != index.GraphBlock(cold)
+                || index.Call(source).GraphCall is not { Kind: CallKind.Direct, DoesNotReturn: false,
+                    Op: { Kind: OpKind.RunClassConstructor, Operand: TypeRef owner } }
+                || !TypeRefs.Representations.Equals(owner, expectedClass)
+                || index.GraphBlock(cold).Statements.Any(s => s is not (Call or Jump or Nop or Phi)))
+            {
+                reason = "类初始化异常边必须来自独占冷块中唯一已绑定的同类初始化调用";
+                return false;
+            }
+        }
+        else if (opReg.ExceptionSource is not null)
+        {
+            reason = "无异常出口的类初始化守卫不得声明异常来源";
+            return false;
+        }
+
         var branch = vocabulary.Branch(branchId);
         var matchedGuard = false;
         TypeRef? seenGuardClass = null;
         foreach (var (candidateCold, candidateFast) in new[] { (arm0, arm1), (arm1, arm0) })
         {
+            if (fact.RetainedExceptionExit is not null && !candidateFast.GoesDirectlyToExit) continue;
             if (repeated is not null && (candidateFast.EntryEdge != repeated.Arm
                 || vocabulary.Effects(candidateCold.ArmRegion) is not [{ Call: { } init }]
                 || vocabulary.Call(init).ResolvedOp is not { Kind: OpKind.RunClassConstructor, Operand: TypeRef owner }
