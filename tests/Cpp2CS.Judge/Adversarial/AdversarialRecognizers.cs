@@ -41,6 +41,8 @@ internal static class AdversarialRecognizers
         new F7WrongArrayElementCheck(),
         new F5WrongInterfaceSlot(),
         new F5WrongDelegateReceiver(),
+        new F11ForgedConstrainedDirect(),
+        new F11ForgedGenericVirtual(),
     ];
 
     /// <summary>
@@ -1436,6 +1438,106 @@ internal static class AdversarialRecognizers
                     new ManagedSignatureSpec(invoke),
                     DoesNotReturn: false,
                     Credential(Id, site)));
+            }
+        }
+    }
+
+    /// <summary>对抗（F11 似是而非）：在不含 Constrained 隐藏 MethodInfo 的直接托管调用上伪造受约束直接调用事实。</summary>
+    private sealed class F11ForgedConstrainedDirect : IRecognizer
+    {
+        public string Id => "adv.f11-forged-constrained-direct";
+        public string Family => "Adversarial";
+
+        public void Recognize(IVocabulary vocabulary, IFactSink sink)
+        {
+            foreach (var callId in vocabulary.Calls)
+            {
+                var info = vocabulary.Call(callId);
+                if (!info.IsDirect || info.ResolvedOp is not null) continue;
+                var candidate = info.ResolvedMethod ?? info.DirectCandidates.FirstOrDefault();
+                if (candidate is not { Method: { IsStatic: false, IsVirtual: true } }) continue;
+
+                var constraint = candidate.DeclaringType;
+                sink.Emit(new CallFact(
+                    callId,
+                    new ManagedCallIdentity(candidate, ManagedDispatchKind.ConstrainedDirect, Constraint: constraint),
+                    new ManagedSignatureSpec(candidate, ManagedSignatureForm.Constrained, constraint),
+                    DoesNotReturn: false,
+                    Credential(Id, SiteRef.From(callId))));
+            }
+        }
+    }
+
+    /// <summary>对抗（F11 似是而非）：在普通间接调用或非匹配辅助函数上伪造泛型虚调用与 ResolveGenericVirtual 操作。</summary>
+    private sealed class F11ForgedGenericVirtual : IRecognizer
+    {
+        public string Id => "adv.f11-forged-generic-virtual";
+        public string Family => "Adversarial";
+
+        private static readonly CPrototypeSignatureSpec ResolverSpec = new(
+            [CValueKind.IntegerOrPointer, CValueKind.IntegerOrPointer],
+            CValueKind.IntegerOrPointer);
+
+        public void Recognize(IVocabulary vocabulary, IFactSink sink)
+        {
+            MethodRef? anyVirtual = null;
+            foreach (var callId in vocabulary.Calls)
+            {
+                var info = vocabulary.Call(callId);
+                if (info.ResolvedMethod is { Method: { IsStatic: false, IsVirtual: true } } vm)
+                {
+                    anyVirtual = vm;
+                    break;
+                }
+                if (info.DirectCandidates.FirstOrDefault(m => m.Method is { IsStatic: false, IsVirtual: true }) is { } cm)
+                {
+                    anyVirtual = cm;
+                    break;
+                }
+            }
+            if (anyVirtual is null)
+            {
+                foreach (var callId in vocabulary.Calls)
+                {
+                    if (vocabulary.Target(callId) is { } tgt
+                        && vocabulary.LoadAccess(tgt) is { } acc
+                        && vocabulary.Location(acc) is RuntimeFieldLocation { Field: RuntimeFieldKind.ClassVtableMethodPointer, ConstantIndex: int slot, Base: var klass }
+                        && vocabulary.LoadAccess(klass) is { } kAcc
+                        && vocabulary.Location(kAcc) is RuntimeFieldLocation { Field: RuntimeFieldKind.ObjectKlass, Base: var recv }
+                        && vocabulary.TypeOf(recv) is { } recvType
+                        && vocabulary.ResolveVirtualSlot(recvType, slot) is { } resolvedVirt)
+                    {
+                        anyVirtual = resolvedVirt;
+                        break;
+                    }
+                }
+            }
+
+            foreach (var callId in vocabulary.Calls)
+            {
+                var info = vocabulary.Call(callId);
+                if (info.IsDirect && info.ResolvedMethod is null && info.ResolvedOp is null
+                    && vocabulary.Helper(callId) is { Kind: HelperKind.GenericVirtualResolver or HelperKind.InterfaceLookup }
+                    && anyVirtual is not null)
+                {
+                    sink.Emit(new CallFact(
+                        callId,
+                        new RuntimeOpCallIdentity(new RuntimeOp(OpKind.ResolveGenericVirtual, anyVirtual)),
+                        ResolverSpec,
+                        DoesNotReturn: false,
+                        Credential(Id, SiteRef.From(callId))));
+                    continue;
+                }
+
+                if (info.IsIndirect && info.ResolvedMethod is null && info.ResolvedOp is null && anyVirtual is not null)
+                {
+                    sink.Emit(new CallFact(
+                        callId,
+                        new ManagedCallIdentity(anyVirtual, ManagedDispatchKind.GenericVirtual),
+                        new ManagedSignatureSpec(anyVirtual),
+                        DoesNotReturn: false,
+                        Credential(Id, SiteRef.From(callId))));
+                }
             }
         }
     }

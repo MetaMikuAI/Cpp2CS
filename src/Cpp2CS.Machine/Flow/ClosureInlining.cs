@@ -64,6 +64,7 @@ internal sealed class ClosureInlining(
 
                 var callee = cfg.Build(target.Value);
                 FunctionLifter.EliminateConstantStackProbes(callee, stackGuard, convention.StackPointer);
+                MergeIdenticalTailIndirectSuffixes(callee);
                 if (callee.Problems.Count > 0) continue;
                 if (isDirect && call.DoesNotReturn && !CalleeNeverReturns(callee)) continue;
 
@@ -197,17 +198,20 @@ internal sealed class ClosureInlining(
                 _ => mapped with { },
             };
         }
-        Call Copied(Call original)
+        var callerExceptionSite = call.NativeExceptionSite ?? call.Address;
+        Call Copied(Call original, bool inheritExceptionSite)
         {
             var copy = ((Call)Rename(original)).Duplicate();
+            if (inheritExceptionSite) copy = copy with { NativeExceptionSite = callerExceptionSite };
             return movesStack ? copy with { StackPointer = new Read(stack, stack.Width) } : copy;
         }
-        Call CopiedConvertedTail(Block targetBlock, Call tail)
+        Call CopiedConvertedTail(Block targetBlock, Call tail, bool inheritExceptionSite)
         {
             var copy = ((Call)Rename(tail)).Duplicate() with
             {
                 Kind = tail.Kind == CallKind.Tail ? CallKind.Direct : CallKind.Indirect,
             };
+            if (inheritExceptionSite) copy = copy with { NativeExceptionSite = callerExceptionSite };
             if (!movesStack) return copy;
             if (!pushesReturnAddress) return copy with { StackPointer = new Read(stack, stack.Width) };
             // 返回地址在栈上的 ABI：被调方尾跳时栈顶停在压入返回地址处，转为普通调用时补回调用前栈顶。
@@ -232,6 +236,7 @@ internal sealed class ClosureInlining(
         {
             var current = clones[original];
             created.Add(current);
+            var inheritExceptionSite = original.Handler is null;
             var thrown = original.Handler is { } own ? clones[own] : handler;
             var statements = original.Statements.ToList();
             for (var i = 0; i < statements.Count; i++)
@@ -250,16 +255,16 @@ internal sealed class ClosureInlining(
                     case Call { Kind: CallKind.Tail or CallKind.TailIndirect } tail:
                         if (callerIsTail)
                         {
-                            current.Statements.Add(Copied(tail));
+                            current.Statements.Add(Copied(tail, inheritExceptionSite));
                         }
                         else if (IsNoReturnCall(tail) || continuation is null)
                         {
-                            var converted = CopiedConvertedTail(current, tail) with { DoesNotReturn = true };
+                            var converted = CopiedConvertedTail(current, tail, inheritExceptionSite) with { DoesNotReturn = true };
                             current = Terminal(current, converted, thrown);
                         }
                         else
                         {
-                            var converted = CopiedConvertedTail(current, tail);
+                            var converted = CopiedConvertedTail(current, tail, inheritExceptionSite);
                             current = thrown is null
                                 ? Append(current, converted)
                                 : Called(current, converted, thrown, created);
@@ -269,8 +274,8 @@ internal sealed class ClosureInlining(
                     case Call inner:
                         // 落地块只接在块末尾的调用上：调用点在 try 内时，副本里的每个调用各自结束一个块。
                         current = i == statements.Count - 1 && inner.DoesNotReturn
-                            ? Terminal(current, Copied(inner), thrown)
-                            : thrown is null ? Append(current, Copied(inner)) : Called(current, Copied(inner), thrown, created);
+                            ? Terminal(current, Copied(inner, inheritExceptionSite), thrown)
+                            : thrown is null ? Append(current, Copied(inner, inheritExceptionSite)) : Called(current, Copied(inner, inheritExceptionSite), thrown, created);
                         break;
                     case Jump jump:
                         current.Statements.Add(jump with { Target = starts[jump.Target] });
@@ -331,4 +336,105 @@ internal sealed class ClosureInlining(
     }
 
     private Block Fresh(ulong end) => new(nextLabel()) { End = end };
+
+    /// <summary>
+    /// 合并同一被调函数里以完全相同语句后缀结束、且以间接尾调用终结的无后继块。
+    /// 该变换在寄存器 SSA 之前执行，仅做 (P; S) | (Q; S) -> (P | Q); S 的语义等价后缀提取，
+    /// 把编译器尾复制的同一间接尾调用及其紧邻载入/尾声归并到单一合流块。
+    /// </summary>
+    private static void MergeIdenticalTailIndirectSuffixes(MachineFunction callee)
+    {
+        if (callee.Blocks.Count < 3) return;
+        var allocLabel = MachineFunction.SyntheticLabels(callee.Blocks);
+        var changed = false;
+
+        while (true)
+        {
+            Block? first = null;
+            Block? second = null;
+            var bestSuffix = 0;
+
+            for (var i = 0; i < callee.Blocks.Count; i++)
+            {
+                var a = callee.Blocks[i];
+                if (!IsTailIndirectExitBlock(callee, a)) continue;
+                for (var j = i + 1; j < callee.Blocks.Count; j++)
+                {
+                    var b = callee.Blocks[j];
+                    if (!IsTailIndirectExitBlock(callee, b)) continue;
+                    var len = CommonTailSuffixLength(a.Statements, b.Statements);
+                    if (len > bestSuffix && len < a.Statements.Count && len < b.Statements.Count)
+                    {
+                        first = a;
+                        second = b;
+                        bestSuffix = len;
+                    }
+                }
+            }
+
+            if (first is null || second is null || bestSuffix <= 1) break;
+
+            var aStart = first.Statements.Count - bestSuffix;
+            var bStart = second.Statements.Count - bestSuffix;
+            var suffix = first.Statements.Skip(aStart).ToList();
+            var merge = new Block(allocLabel()) { End = first.End };
+            merge.Statements.AddRange(suffix);
+
+            var aJumpAddr = first.Statements[aStart].Address;
+            var bJumpAddr = second.Statements[bStart].Address;
+            first.Statements.RemoveRange(aStart, bestSuffix);
+            second.Statements.RemoveRange(bStart, bestSuffix);
+            first.Statements.Add(new Jump(aJumpAddr, merge.Start));
+            second.Statements.Add(new Jump(bJumpAddr, merge.Start));
+            Link(first, merge);
+            Link(second, merge);
+            callee.Blocks.Add(merge);
+            changed = true;
+        }
+
+        if (changed) callee.Renumber();
+    }
+
+    private static bool IsTailIndirectExitBlock(MachineFunction callee, Block block) =>
+        !ReferenceEquals(block, callee.EntryBlock)
+        && block.Handler is null
+        && !block.IsLandingPad
+        && block.Successors.Count == 0
+        && block.Statements.Count > 1
+        && block.Statements[^1] is Call { Kind: CallKind.TailIndirect };
+
+    private static int CommonTailSuffixLength(IReadOnlyList<Stmt> a, IReadOnlyList<Stmt> b)
+    {
+        var max = Math.Min(a.Count, b.Count);
+        var count = 0;
+        while (count < max)
+        {
+            var sa = a[a.Count - 1 - count];
+            var sb = b[b.Count - 1 - count];
+            if (count > 0 && sa is Call or Jump or Branch or IndirectJump or Return)
+                break;
+            if (!SamePreSsaStmt(sa, sb))
+                break;
+            count++;
+        }
+        return count;
+    }
+
+    private static bool SamePreSsaStmt(Stmt a, Stmt b) => (a, b) switch
+    {
+        (Assign x, Assign y) => x.Target == y.Target && x.Value == y.Value,
+        (Store x, Store y) => x.Target == y.Target && x.Value == y.Value,
+        (Nop, Nop) => true,
+        (Call x, Call y) => x.Kind == y.Kind
+            && x.Target == y.Target
+            && x.DoesNotReturn == y.DoesNotReturn
+            && Equals(x.Op, y.Op)
+            && Equals(x.Resolved, y.Resolved)
+            && Equals(x.DelegateReceiver, y.DelegateReceiver)
+            && Equals(x.StackPointer, y.StackPointer)
+            && x.Arguments.AsSpan().SequenceEqual(y.Arguments)
+            && x.Sources.AsSpan().SequenceEqual(y.Sources)
+            && x.Results.AsSpan().SequenceEqual(y.Results),
+        _ => false,
+    };
 }

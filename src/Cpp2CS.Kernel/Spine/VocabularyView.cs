@@ -832,18 +832,19 @@ internal sealed class VocabularyView : IVocabulary
             };
         }
 
-        // 2. 来自已知运行时操作或字段读取的值
+        // 2. 来自已知运行时操作或字段读取的值（托管分派操作回落到第 3 步按返回值的托管类型推断）
         if (root is ResultSym { Site.Op.Kind: var opKind })
         {
-            return opKind switch
+            var opStruct = opKind switch
             {
-                OpKind.InitClass => RuntimeStructKind.Class,
+                OpKind.InitClass => (RuntimeStructKind?)RuntimeStructKind.Class,
                 OpKind.InterfaceInvokeData => RuntimeStructKind.VirtualInvokeData,
                 OpKind.ResolveGenericVirtual => RuntimeStructKind.MethodInfo,
                 OpKind.NewObject or OpKind.Box => RuntimeStructKind.Object,
                 OpKind.NewArray => RuntimeStructKind.Array,
                 _ => null,
             };
+            if (opStruct is not null) return opStruct;
         }
 
         if (root is ReadSym read)
@@ -1014,6 +1015,15 @@ internal sealed class VocabularyView : IVocabulary
                         index.InternValue(UnwrapZeroExtend(nonZeroSide)));
                 }
             }
+            // 无符号零比较的代数恒等式：0 >=_u x 与 x <=_u 0 等价于 x == 0；0 <_u x 与 x >_u 0 等价于 x != 0
+            if (cmp.Op.Cond == Cond.Uge && left is ConstSym { Value: 0 })
+                return new ConditionPredicate(ConditionKind.EqualZero, index.InternValue(UnwrapZeroExtend(right)));
+            if (cmp.Op.Cond == Cond.Ule && right is ConstSym { Value: 0 })
+                return new ConditionPredicate(ConditionKind.EqualZero, index.InternValue(UnwrapZeroExtend(left)));
+            if (cmp.Op.Cond == Cond.Ult && left is ConstSym { Value: 0 })
+                return new ConditionPredicate(ConditionKind.NotEqualZero, index.InternValue(UnwrapZeroExtend(right)));
+            if (cmp.Op.Cond == Cond.Ugt && right is ConstSym { Value: 0 })
+                return new ConditionPredicate(ConditionKind.NotEqualZero, index.InternValue(UnwrapZeroExtend(left)));
 
             var kind = cmp.Op.Cond switch
             {
@@ -1063,6 +1073,12 @@ internal sealed class VocabularyView : IVocabulary
                 && concat.Parts.Skip(1).All(static p => p is ConstSym { Value: 0 }))
             {
                 sym = low;
+                continue;
+            }
+            if (sym is SliceSym { Low: 0, Width: var w, Base: var b }
+                && UnwrapZeroExtend(b) is { } inner && inner.Width <= w)
+            {
+                sym = inner;
                 continue;
             }
             return sym;

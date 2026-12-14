@@ -429,7 +429,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         return returnedReceivers.Contains(call) ? ReturnType : null;
     }
 
-    private MethodRef? ConstrainedTarget(DefinitionRef receiver, MethodRef declaration)
+    internal MethodRef? ConstrainedTarget(DefinitionRef receiver, MethodRef declaration)
     {
         if (TypeRefs.SameInstantiation(receiver, declaration.DeclaringType)) return declaration;
         var slot = declaration.Method.Slot;

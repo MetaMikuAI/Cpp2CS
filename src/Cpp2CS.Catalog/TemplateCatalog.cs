@@ -4,6 +4,7 @@ using Cpp2CS.Catalog.F3;
 using Cpp2CS.Catalog.F5;
 using Cpp2CS.Catalog.F6;
 using Cpp2CS.Catalog.F7;
+using Cpp2CS.Catalog.F11;
 using Cpp2CS.Catalog.F12;
 using Cpp2CS.Kernel.Vocabulary;
 
@@ -45,6 +46,11 @@ public static class TemplateCatalog
         new WriteBarrierRecognizer(),
         new NewArrayRecognizer(),
         new ArrayElementTypeCheckRecognizer(),
+
+        // F11: 泛型虚方法与受约束直接调用
+        new GenericVirtualResolveRecognizer(),
+        new GenericVirtualCallRecognizer(),
+        new ConstrainedDirectCallRecognizer(),
 
         // F12: 完全栅栏
         new MemoryBarrierRecognizer(),

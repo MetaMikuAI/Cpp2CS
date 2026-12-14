@@ -49,8 +49,10 @@ internal sealed class MemoryPromotion
     private readonly Dictionary<long, LocalSpace> stackCopies = [];
     private readonly Dictionary<Load, LocalSpace?> incomingPointers = new(ReferenceEqualityComparer.Instance);
     private readonly List<Access> accesses = [];
-    private readonly List<(long Offset, int Size)> frameReads = [];
-    private readonly List<(long Offset, int Size)> unboundStackWrites = [];
+    private readonly List<(Block Block, int Index, long Offset, int Size)> frameReads = [];
+    private readonly List<(Block Block, int Index, long Offset, int Size)> unboundStackWrites = [];
+    private Block? currentBlock;
+    private int currentIndex;
     private Dictionary<(CallSite Call, int ValueBit), ulong>? methodInfoWrites;
 
     private MemoryPromotion(MachineFunction function, MachineSignature signature, Func<Call, CallShape> shapes, IManagedAbi abi)
@@ -90,7 +92,8 @@ internal sealed class MemoryPromotion
         IManagedAbi abi, ICallModel calls, Storage stackPointer)
     {
         var promotion = new MemoryPromotion(function, signature, shapes, abi);
-        if (Machine.Storage.FrameForwarding.Run(function, new CallMemoryEffects(shapes, abi, settled: true))) Propagate.Run(function, Dominators.Compute(function));
+        var unboundIndirectReads = promotion.UnboundIndirectStackReads();
+        if (Machine.Storage.FrameForwarding.Run(function, new CallMemoryEffects(shapes, abi, settled: true, unboundIndirectStackReads: unboundIndirectReads))) Propagate.Run(function, Dominators.Compute(function));
         promotion.TrimUnusedCallStacks();
         var layout = promotion.Partition();
         if (layout.Cells.Count == 0) return layout;
@@ -107,6 +110,57 @@ internal sealed class MemoryPromotion
             return RecoveryDiagnostics.Fail(function.Entry, $"内存 单元 SSA：{error}", rule: "Memory");
         Propagate.Run(function, dominators);
         return layout;
+    }
+
+    /// <summary>
+    /// 为尚未绑定签名的间接调用估算紧邻同块内的传出栈实参上界（最多到该调用前最近一段无调用区间里的栈写入），
+    /// 供 FrameForwarding 保留栈传参（如隐藏 MethodInfo），同时不把函数顶部的结果缓冲区溢出槽误判为活跃。
+    /// </summary>
+    private Dictionary<CallSite, int> UnboundIndirectStackReads()
+    {
+        var defs = new Dictionary<Variable, Expr>();
+        foreach (var block in function.Blocks)
+            foreach (var stmt in block.Statements)
+                if (stmt is Define def) defs[def.Target] = def.Value;
+
+        long? FrameOffset(Expr expr, int depth = 0)
+        {
+            if (depth > 16) return null;
+            return expr switch
+            {
+                FrameAddress f => f.Offset,
+                Binary { Op: BinOp.Add, Left: var l, Right: Const r } when FrameOffset(l, depth + 1) is { } lo => unchecked(lo + r.Signed),
+                Binary { Op: BinOp.Sub, Left: var l, Right: Const r } when FrameOffset(l, depth + 1) is { } lo => unchecked(lo - r.Signed),
+                Use u when defs.TryGetValue(u.Variable, out var rhs) => FrameOffset(rhs, depth + 1),
+                _ => null,
+            };
+        }
+
+        var result = new Dictionary<CallSite, int>();
+        foreach (var block in function.Blocks)
+        {
+            for (var i = 0; i < block.Statements.Count; i++)
+            {
+                if (block.Statements[i] is not Call { Op: null, Kind: CallKind.Indirect or CallKind.TailIndirect, StackPointer: { } sp } call
+                    || shapes(call).Signature is not null
+                    || FrameOffset(sp) is not { } spOff)
+                    continue;
+                var maxBytes = 0;
+                for (var j = i - 1; j >= 0; j--)
+                {
+                    var prev = block.Statements[j];
+                    if (prev is Call or OrderedAccess) break;
+                    if (prev is Store store && store.Value.Width > 0 && store.Value.Width % 8 == 0
+                        && FrameOffset(store.Target) is { } off && off >= spOff)
+                    {
+                        var end = off - spOff + store.Value.Width / 8;
+                        if (end > maxBytes && end <= 4096) maxBytes = (int)end;
+                    }
+                }
+                result[call.Site] = maxBytes;
+            }
+        }
+        return result;
     }
 
     /// <summary>完整签名只读取寄存器时，调用不依赖保存的 SP；移除记录后清理失去用途的地址计算。</summary>
@@ -181,9 +235,12 @@ internal sealed class MemoryPromotion
             }
         foreach (var block in function.Blocks)
         {
+            currentBlock = block;
             long? blockUnboundSp = null;
+            int lastUnboundCall = -1;
             for (var i = 0; i < block.Statements.Count; i++)
             {
+                currentIndex = i;
                 var statement = block.Statements[i];
                 Collect(statement);
                 if (statement is Call { Op: null, StackPointer: { } sp } unbound
@@ -191,26 +248,28 @@ internal sealed class MemoryPromotion
                     && Resolve(sp) is (LocalSpace { Kind: LocalKind.Frame }, var spOff))
                 {
                     blockUnboundSp = blockUnboundSp is { } prev ? Math.Min(prev, spOff) : spOff;
+                    lastUnboundCall = i;
                 }
             }
             if (blockUnboundSp is { } spMin)
             {
-                foreach (var statement in block.Statements)
+                for (var i = 0; i < lastUnboundCall; i++)
                 {
-                    if (statement is Store store
+                    if (block.Statements[i] is Store store
                         && Resolve(store.Target) is (LocalSpace { Kind: LocalKind.Frame }, var off)
                         && off >= spMin)
                     {
-                        unboundStackWrites.Add((off, store.Value.Width / 8));
+                        unboundStackWrites.Add((block, i, off, store.Value.Width / 8));
                     }
                 }
             }
         }
         if (unboundStackWrites.Count > 0)
         {
-            foreach (var (off, size) in unboundStackWrites)
+            foreach (var (block, index, off, size) in unboundStackWrites)
             {
-                if (!frameReads.Any(r => r.Offset < off + size && off < r.Offset + r.Size))
+                if (!frameReads.Any(r => r.Offset < off + size && off < r.Offset + r.Size
+                    && (r.Block != block || r.Index > index)))
                     Escape(LocalSpace.Frame, off, "未绑定调用的栈传参");
             }
         }
@@ -293,8 +352,8 @@ internal sealed class MemoryPromotion
                         if (effect.Size > 0)
                         {
                             Add(effect.Space, effect.Offset, effect.Size);
-                            if (effect.Space == LocalSpace.Frame && (effect.Access & MemoryAccess.Read) != 0)
-                                frameReads.Add((effect.Offset, effect.Size));
+                            if (effect.Space == LocalSpace.Frame && (effect.Access & MemoryAccess.Read) != 0 && effect.Argument >= 0)
+                                frameReads.Add((currentBlock!, currentIndex, effect.Offset, effect.Size));
                         }
                         else Escape(effect.Space, effect.Offset, "调用访问范围未知");
                     }
@@ -325,7 +384,7 @@ internal sealed class MemoryPromotion
             {
                 var size = load.Width / 8;
                 Add(space, offset, size);
-                if (space == LocalSpace.Frame) frameReads.Add((offset, size));
+                if (space == LocalSpace.Frame) frameReads.Add((currentBlock!, currentIndex, offset, size));
             }
             else Walk(load.Address, "地址运算");
             return;

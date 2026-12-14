@@ -1285,9 +1285,154 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 return true;
             }
 
-            // 受约束/泛型虚/三种调用器在后续对应模板族接入核对前一律拒绝（图纸 6.3）
-            case ManagedDispatchKind.ConstrainedDirect:
             case ManagedDispatchKind.GenericVirtual:
+            {
+                // F11 泛型虚方法调用（模板目录 §2.11；il2cpp-codegen-il2cpp.h:398-423；ECMA-335 III.4.2）
+                if (callG.Op is not null)
+                {
+                    reason = $"调用点已绑定运行时操作 {callG.Op}，不能改标为泛型虚调用";
+                    return false;
+                }
+                if (callG.Kind is not (CallKind.Indirect or CallKind.TailIndirect))
+                {
+                    reason = "泛型虚调用事实只能应用于间接调用点";
+                    return false;
+                }
+                if (identity.Method.Method is not { IsStatic: false, IsVirtual: true }
+                    || identity.Method.MethodArguments.Count == 0)
+                {
+                    reason = $"方法 {identity.Method} 不是带方法泛型实参的虚方法";
+                    return false;
+                }
+                if (snapshot.Abi.Machine(identity.Method, out _) is not { This: { } selfPiece, MethodInfo: { } infoPiece })
+                {
+                    reason = $"无法按泛型虚调用签名分类方法 {identity.Method}";
+                    return false;
+                }
+                var ops = snapshot.Values.Operands(copyCall);
+                if (ops.Count == 0)
+                {
+                    reason = "泛型虚调用缺少目标操作数";
+                    return false;
+                }
+                var copyArgs = snapshot.Values.Arguments(copyCall);
+                var receiver = SymTable.Resolve(snapshot.Values.ArgumentContent(copyCall, selfPiece, copyArgs));
+                if (receiver is UnknownSym or UndefSym)
+                {
+                    reason = "泛型虚调用缺少有效的接收者实参";
+                    return false;
+                }
+                if (DispatchLookupSource.FromField(ops[0], VtableField.MethodPointer, snapshot.Types) is not { Index: 0, Site: var lookup } row
+                    || lookup.Op is not { Kind: OpKind.ResolveGenericVirtual, Operand: MethodRef requested }
+                    || !NativeBindings.MethodInstances.Equals(requested, identity.Method))
+                {
+                    reason = "泛型虚调用目标并非来自匹配同方法的 ResolveGenericVirtual.virtualMethodPointer";
+                    return false;
+                }
+                var hidden = ReadCallPieceInput(snapshot, copyCall, infoPiece, MachineSignature.MethodInfoIndex);
+                if (hidden is null || !ReferenceEquals(SymTable.Resolve(hidden), row))
+                {
+                    reason = "泛型虚调用隐藏 MethodInfo 并非来自同一次 ResolveGenericVirtual 返回值";
+                    return false;
+                }
+                var layout = snapshot.Facts.ImageContract.RuntimeLayout;
+                var ptrBits = snapshot.Facts.ImageContract.PointerBits;
+                var lookupOps = snapshot.Values.Operands(lookup);
+                if (lookupOps.Count < 3
+                    || SymTable.Resolve(lookupOps[1]) is not ReadSym { Order: MemoryOrder.None } declRead
+                    || declRead.Width != ptrBits)
+                {
+                    reason = "ResolveGenericVirtual 缺少有效的声明槽 MethodInfo 读取";
+                    return false;
+                }
+                if (requested.Method.Owner.IsInterface)
+                {
+                    if (DispatchLookupSource.FromField(declRead, VtableField.MethodInfo, snapshot.Types) is not { Index: 0, Site: var ifaceLookup }
+                        || snapshot.Types.InterfaceSlot(ifaceLookup, receiver) is not (var actualContract, var actualSlot)
+                        || !TypeRefs.Representations.Equals(actualContract, requested.DeclaringType)
+                        || actualSlot != requested.Method.Slot)
+                    {
+                        reason = "泛型接口虚调用的接收者或接口槽与 ResolveGenericVirtual 不符";
+                        return false;
+                    }
+                }
+                else
+                {
+                    if (snapshot.Types.Decompose(declRead.Address) is not (var declRoot, var slotOffset, null, _)
+                        || layout.VtableEntryAt(slotOffset) is not (var slot, VtableField.MethodInfo)
+                        || slot != requested.Method.Slot
+                        || !IsKlassReadOf(declRoot, receiver, ptrBits, snapshot.Types)
+                        || snapshot.Types.TypeOf(receiver) is not { } ownerType
+                        || !snapshot.Types.Types.IsAssignable(ownerType, requested.DeclaringType))
+                    {
+                        reason = "泛型类虚调用的接收者、虚表槽或声明类型与 ResolveGenericVirtual 不符";
+                        return false;
+                    }
+                }
+                op = new RuntimeOp(OpKind.CallGenericVirtual, identity.Method);
+                reason = null;
+                return true;
+            }
+
+            case ManagedDispatchKind.ConstrainedDirect:
+            {
+                // F11 受约束直接调用（模板目录 §2.12；il2cpp-codegen-il2cpp.h；ECMA-335 III.2.1）
+                if (callG.Op is not null)
+                {
+                    reason = $"调用点已绑定运行时操作 {callG.Op}，不能改标为受约束调用";
+                    return false;
+                }
+                if (callG is not { Kind: CallKind.Direct or CallKind.Tail, Target: Const constrainedTarget })
+                {
+                    reason = "受约束直接调用事实只能应用于直接调用点";
+                    return false;
+                }
+                if (identity.Constraint is not { } constraint
+                    || identity.Method.Method is not { IsStatic: false, IsVirtual: true })
+                {
+                    reason = "受约束调用缺少有效的约束类型或虚方法声明";
+                    return false;
+                }
+                if (snapshot.Abi.ConstrainedMachine(constraint, identity.Method) is not { This: not null, MethodInfo: { } infoPiece })
+                {
+                    reason = $"无法按受约束调用 ABI 分类 ({constraint}, {identity.Method})";
+                    return false;
+                }
+                var hidden = ReadCallPieceInput(snapshot, copyCall, infoPiece, MachineSignature.MethodInfoIndex);
+                Symbol? hiddenSym = hidden is null ? null : SymTable.Resolve(hidden) switch
+                {
+                    EntitySym e => e.Symbol,
+                    ReadSym r => snapshot.Types.MetadataOperand(r),
+                    _ => null,
+                };
+                if (hiddenSym is not { Kind: SymbolKind.Constrained, Value: ValueTuple<TypeRef, MethodRef> rawPair })
+                {
+                    reason = "受约束调用的隐藏 MethodInfo 并非 Constrained 元数据项";
+                    return false;
+                }
+                var instantiated = GenericContext.Instantiate(rawPair, snapshot.Method);
+                if (instantiated is not ValueTuple<TypeRef, MethodRef> actualPair
+                    || !TypeRefs.Representations.Equals(actualPair.Item1, constraint)
+                    || !NativeBindings.MethodInstances.Equals(actualPair.Item2, identity.Method))
+                {
+                    reason = $"受约束调用声明 ({constraint}, {identity.Method}) 与隐藏 MethodInfo 不符";
+                    return false;
+                }
+                var constrainedShape = snapshot.Shapes.Of(callG with { Resolved = null });
+                MethodRef? expectedImpl = constraint is DefinitionRef concreteConstraint
+                    ? snapshot.Types.ConstrainedTarget(concreteConstraint, identity.Method)
+                    : identity.Method;
+                if (expectedImpl is null || !constrainedShape.ProvesInstance(expectedImpl))
+                {
+                    reason = $"目标入口 0x{constrainedTarget.Value:x} 无法证明受约束调用实现 {expectedImpl?.ToString() ?? "未知"}";
+                    return false;
+                }
+                op = new RuntimeOp(OpKind.CallConstrained, ValueTuple.Create(constraint, identity.Method));
+                reason = null;
+                return true;
+            }
+
+            // 三种 invoker 形态在对应共享泛型模板族接入核对前一律拒绝（图纸 6.3）
             case ManagedDispatchKind.Invoker:
             case ManagedDispatchKind.VirtualInvoker:
             case ManagedDispatchKind.ConstrainedInvoker:
@@ -1550,6 +1695,10 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 expectedOpKind = OpKind.ArrayElementAddress;
                 spec = new CPrototypeSignatureSpec([CValueKind.IntegerOrPointer, CValueKind.IntegerOrPointer], CValueKind.IntegerOrPointer);
                 return true;
+            case HelperKind.GenericVirtualResolver:
+                expectedOpKind = OpKind.ResolveGenericVirtual;
+                spec = new CPrototypeSignatureSpec([CValueKind.IntegerOrPointer, CValueKind.IntegerOrPointer], CValueKind.IntegerOrPointer);
+                return true;
             case HelperKind.WriteBarrier when helper.Barrier is { } barrier:
                 expectedOpKind = OpKind.WriteBarrier;
                 var positions = barrier.ArgumentPositions;
@@ -1615,10 +1764,91 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
                 reason = null;
                 return true;
 
+            case OpOperandRule.GenericVirtualMethod:
+            {
+                if (operation.Operand is not MethodRef requested
+                    || requested.Method is not { IsStatic: false, IsVirtual: true }
+                    || requested.MethodArguments.Count == 0)
+                {
+                    reason = $"ResolveGenericVirtual 要求带方法泛型实参的虚方法操作数（收到 {operation.Operand ?? "null"}）";
+                    return false;
+                }
+                var arg1 = ResolveCallArgumentSym(copyCall, expectedSpec, 1, snapshot);
+                Symbol? miSym = arg1 is null ? null : SymTable.Resolve(arg1) switch
+                {
+                    EntitySym e => e.Symbol,
+                    ReadSym r => snapshot.Types.MetadataOperand(r),
+                    _ => null,
+                };
+                var instantiatedMi = miSym is { Kind: SymbolKind.Method } ? GenericContext.Instantiate(miSym.Value, snapshot.Method) as MethodRef : null;
+                if (instantiatedMi is null || !NativeBindings.MethodInstances.Equals(instantiatedMi, requested))
+                {
+                    reason = $"ResolveGenericVirtual 声明的方法 {requested} 与实参 #1 解析的 {instantiatedMi?.ToString() ?? "未知"} 不符";
+                    return false;
+                }
+                var arg0 = ResolveCallArgumentSym(copyCall, expectedSpec, 0, snapshot);
+                var ptrBits = snapshot.Facts.ImageContract.PointerBits;
+                var layout = snapshot.Facts.ImageContract.RuntimeLayout;
+                if (arg0 is null || SymTable.Resolve(arg0) is not ReadSym { Order: MemoryOrder.None } declRead || declRead.Width != ptrBits)
+                {
+                    reason = "ResolveGenericVirtual 的实参 #0 不是有效的声明槽 MethodInfo 读取";
+                    return false;
+                }
+                if (requested.Method.Owner.IsInterface)
+                {
+                    if (DispatchLookupSource.FromField(declRead, VtableField.MethodInfo, snapshot.Types) is not { Index: 0, Site.Op: { Kind: OpKind.InterfaceInvokeData, Operand: ValueTuple<object?, int> (DefinitionRef itf, int slot) } }
+                        || !TypeRefs.Representations.Equals(itf, requested.DeclaringType)
+                        || slot != requested.Method.Slot)
+                    {
+                        reason = $"ResolveGenericVirtual 接口声明槽读取与 ({requested.DeclaringType}, {requested.Method.Slot}) 不符";
+                        return false;
+                    }
+                }
+                else
+                {
+                    if (snapshot.Types.Decompose(declRead.Address) is not (var declRoot, var slotOffset, null, _)
+                        || layout.VtableEntryAt(slotOffset) is not (var slot, VtableField.MethodInfo)
+                        || slot != requested.Method.Slot
+                        || SymTable.Resolve(declRoot) is not ReadSym { Order: MemoryOrder.None } klassRead
+                        || klassRead.Width != ptrBits
+                        || snapshot.Types.Decompose(klassRead.Address) is not (_, 0, null, _))
+                    {
+                        reason = $"ResolveGenericVirtual 类虚表声明槽读取与槽号 {requested.Method.Slot} 不符";
+                        return false;
+                    }
+                }
+                reason = null;
+                return true;
+            }
+
             default:
                 reason = $"调用事实不支持操作数规则 {shape.OperandRule}（{operation.Kind}）";
                 return false;
         }
+    }
+
+    private static Sym? ResolveCallArgumentSym(
+        Call copyCall,
+        CPrototypeSignatureSpec spec,
+        int argIndex,
+        AnalysisSnapshot snapshot)
+    {
+        if (argIndex < 0 || argIndex >= spec.Parameters.Count) return null;
+        var cArgs = new CArgKind[spec.Parameters.Count];
+        for (var i = 0; i < spec.Parameters.Count; i++)
+            cArgs[i] = spec.Parameters[i] == CValueKind.IntegerOrPointer ? CArgKind.Integer : CArgKind.Float;
+        var cRet = spec.Return switch
+        {
+            null => CArgKind.Void,
+            CValueKind.IntegerOrPointer => CArgKind.Integer,
+            _ => CArgKind.Float,
+        };
+        var cSig = snapshot.Abi.Convention.CCallSignature(cArgs, cRet, "helper-arg");
+        if (argIndex >= cSig.Reads.Length) return null;
+        var captured = copyCall.ArgumentIndex(cSig.Reads[argIndex]);
+        if (captured < 0) return null;
+        var args = snapshot.Values.Arguments(copyCall);
+        return captured < args.Count ? SymTable.Resolve(args[captured]) : null;
     }
 
     private static bool HasValidMetadataSlotArgument(Call copyCall, CPrototypeSignatureSpec spec, AnalysisSnapshot snapshot)
@@ -3868,7 +4098,8 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
             return null;
         if (TryFrameOffset(sp, snapshot.Values) is not { } spOffset)
             return null;
-        var targetOffset = unchecked(spOffset + piece.Register.Index);
+        var stackBias = copyCall.IsTail ? snapshot.Abi.Convention.IncomingStackArgumentOffset(snapshot.Abi.DataLayout) : 0;
+        var targetOffset = unchecked(spOffset + stackBias + piece.Register.Index);
         var targetBytes = piece.Width / 8;
         if (targetBytes <= 0 || piece.Width % 8 != 0)
             return null;
@@ -3879,6 +4110,14 @@ internal sealed class FactApplier(ICallModel calls, Storage stackPointer)
         {
             var st = block.Statements[i];
             if (st is Call or OrderedAccess) return null;
+            if (st is Define def && snapshot.Layout.Of(def.Target.Storage) is { Space.Kind: LocalKind.Frame } cell)
+            {
+                if (cell.Start == targetOffset && cell.Size == targetBytes)
+                    return SymTable.Resolve(snapshot.Values.Of(def.Target));
+                if (cell.Start < targetOffset + targetBytes && targetOffset < cell.End)
+                    return null;
+                continue;
+            }
             if (st is not Store store) continue;
             var sops = snapshot.Values.Operands(store);
             if (sops.Count >= 2 && SymTable.Resolve(sops[0]) is LocalSym { Space.Kind: LocalKind.Frame, Offset: var off })
