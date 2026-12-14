@@ -267,7 +267,9 @@ internal sealed partial class NativeMachine : IDisposable
             if (platform.TryHandlePlatformUtility(address, side, Back)) return;
             // 只替代 GC 的页位图。包装中的实参搬运及引用写入由原始指令执行。
             if (platform.IsCardMark(address)) { Back(); return; }
-            if (platform.IsPassThroughBarrier(address))
+            // 写首个引用字段的托管方法也可能只有一次存储和到写屏障的尾跳。
+            // 已登记的托管入口仍需记录调用，只穿透没有托管身份的包装。
+            if (platform.IsPassThroughBarrier(address) && side.World.Index.MethodsAt(address).Count == 0)
             {
                 lastBlockEndedWithIndirectJump = platform.EndsWithIndirectJump(address, size);
                 return;
