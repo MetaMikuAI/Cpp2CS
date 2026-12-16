@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Collections.Frozen;
 using System.Text;
 using Cpp2CS.Image;
 
@@ -99,9 +100,11 @@ public sealed partial class RuntimeHelpers
     private readonly CodeMap map;
     private readonly CodeScan scan;
     private readonly Dictionary<ulong, (HelperKind Kind, string Export, int Depth)> exportChains = new();
-    private readonly ConcurrentDictionary<ulong, RuntimeHelper> helpers = new();
+    private Dictionary<ulong, RuntimeHelper>? mutableHelpers = new();
+    private FrozenDictionary<ulong, RuntimeHelper>? frozenHelpers;
+    private readonly ConcurrentDictionary<ulong, RuntimeHelper> internalCalls = new();
 
-    public IReadOnlyDictionary<ulong, RuntimeHelper> Helpers => helpers;
+    public IReadOnlyDictionary<ulong, RuntimeHelper> Helpers => (IReadOnlyDictionary<ulong, RuntimeHelper>?)frozenHelpers ?? mutableHelpers!;
 
     private RuntimeHelpers(CodeMap map, CodeScan scan)
     {
@@ -109,10 +112,20 @@ public sealed partial class RuntimeHelpers
         this.scan = scan;
     }
 
-    public RuntimeHelper? At(ulong address) => helpers.GetValueOrDefault(address);
+    public RuntimeHelper? At(ulong address) => frozenHelpers is not null
+        ? frozenHelpers.GetValueOrDefault(address)
+        : mutableHelpers!.GetValueOrDefault(address);
 
-    /// <summary>运行时模板内部的调用也沿导出链和指令形态识别，不要求它被托管函数直接调用。</summary>
-    public RuntimeHelper InternalCall(ulong address) => helpers.GetOrAdd(address, a => Classify(a, 0, 0));
+    /// <summary>冻结对外可见的 helper 目录；冻结后禁止再写入，只读供并行恢复查询。</summary>
+    public void Freeze()
+    {
+        if (frozenHelpers is not null) return;
+        frozenHelpers = mutableHelpers!.ToFrozenDictionary();
+        mutableHelpers = null;
+    }
+
+    /// <summary>运行时模板内部的调用也沿导出链和指令形态识别，不要求它被托管函数直接调用；结果仅存私有缓存，不改写对外可见的 <see cref="Helpers"/>。</summary>
+    public RuntimeHelper InternalCall(ulong address) => internalCalls.GetOrAdd(address, a => Classify(a, 0, 0));
 
     /// <summary>
     /// targets：托管代码调用的、没有托管所有者的目标及调用点数；slotAddressesBeforeCall：目标 → 调用点前紧邻构造了已解码元数据槽位地址的次数。
@@ -123,7 +136,7 @@ public sealed partial class RuntimeHelpers
         result.BuildExportChains();
         result.interfaceSlowPath = result.InterfaceSlowPath();
         foreach (var (target, count) in targets)
-            result.helpers[target] = result.Classify(target, count, slotAddressesBeforeCall.GetValueOrDefault(target));
+            result.mutableHelpers![target] = result.Classify(target, count, slotAddressesBeforeCall.GetValueOrDefault(target));
         return result;
     }
 

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Cpp2CS.Facts;
 using Cpp2CS.Machine.Flow;
 using Cpp2CS.Ir;
@@ -19,7 +20,7 @@ public sealed record CallSignature(Storage[] Reads, Storage[] Results, string So
 /// 托管方法入口按元数据签名（<see cref="ManagedAbi"/>）；调用器按 InvokerMethod 原型；
 /// 运行时 helper 按 libil2cpp 2022.3 codegen 接口的原型（见 <see cref="Helper"/>）；
 /// 其余（间接调用、未识别目标、无法分类的签名）退回保守约定。
-/// 实例按目标缓存，不是线程安全的。
+/// 实例按目标线程安全地缓存签名。
 /// </summary>
 public sealed class FactsCallModel : ICallModel
 {
@@ -27,7 +28,7 @@ public sealed class FactsCallModel : ICallModel
     private readonly ManagedAbi abi;
     private readonly ConservativeCallModel conservative;
     private readonly CallingConvention convention;
-    private readonly Dictionary<ulong, CallSignature?> cache = new();
+    private readonly ConcurrentDictionary<ulong, CallSignature?> cache = new();
 
     public FactsCallModel(BaseFacts facts, CallingConvention convention) : this(new ProgramFacts(facts, new()), convention) { }
 
@@ -84,9 +85,10 @@ public sealed class FactsCallModel : ICallModel
     };
 
     /// <summary>目标的签名；没有可靠依据时为 null（调用方使用保守约定）。</summary>
-    public CallSignature? Signature(ulong target)
+    public CallSignature? Signature(ulong target) => cache.GetOrAdd(target, ComputeSignature);
+
+    private CallSignature? ComputeSignature(ulong target)
     {
-        if (cache.TryGetValue(target, out var cached)) return cached;
         CallSignature? signature = null;
         if (facts.AdjustorTargets.At(target) is { } adjusted && abi.Classify(adjusted.Method, out _) is { } adjustedSignature)
             signature = new(adjustedSignature.Reads, adjustedSignature.Results, "registered-adjustor-target") { MethodInfo = adjustedSignature.MethodInfo?.Register };
@@ -111,7 +113,6 @@ public sealed class FactsCallModel : ICallModel
                 }
             }
         }
-        cache[target] = signature;
         return signature;
     }
 

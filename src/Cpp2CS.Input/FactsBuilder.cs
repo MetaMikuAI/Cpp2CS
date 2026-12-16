@@ -89,6 +89,7 @@ namespace Cpp2CS.Input
                 $"托管代码对运行时/PLT 目标的调用点 {sites}，未识别 {unknown.Sum(h => h.CallSites)}（{unknown.Length} 个目标）；" + Census(runtime), samples: 25);
             checks.Info("helpers.generated", generated.Sum(h => h.CallSites),
                 $"il2cpp 节中没有元数据所有者、被托管代码调用的生成函数 {generated.Length} 个；" + Census(generated));
+            helpers.Freeze();
             return helpers;
         }
     }
