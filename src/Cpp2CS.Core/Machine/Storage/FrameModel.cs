@@ -36,6 +36,11 @@ internal sealed record FrameReach(IReadOnlyList<Store> Stores, bool FromEntry, S
 internal sealed class FrameModel
 {
     private const int ReachBudget = 8192;
+    /// <summary>指向集合中的特殊值：变量可能指向帧内任意偏移，无法逐一枚举。</summary>
+    private const long UnknownOffset = long.MinValue;
+    /// <summary>单个变量可枚举的帧偏移上限；循环携带的指针算术会不断产生新偏移，超过后归为未知。</summary>
+    private const int MaxOffsets = 64;
+    private bool escapedAll;
 
     private readonly record struct CallRange(long Offset, int Size, MemoryAccess Access);
 
@@ -63,12 +68,15 @@ internal sealed class FrameModel
     }
 
     /// <summary>地址可能指向的帧偏移；不指向固定帧时为空。</summary>
-    public IReadOnlyCollection<long> Targets(Expr address) => Points(address).Distinct().ToArray();
+    public IReadOnlyCollection<long> Targets(Expr address) => Points(address).Where(o => o != UnknownOffset).Distinct().ToArray();
+
+    /// <summary>地址可能指向帧内任意偏移（指向集合溢出或经未知地址读取）。</summary>
+    private bool Unknown(Expr address) => Points(address).Any(o => o == UnknownOffset) || IndexedRoots(address).Any(o => o == UnknownOffset);
 
     /// <summary>地址唯一指向的帧偏移。</summary>
-    public long? Slot(Expr address) => Targets(address) is { Count: 1 } targets ? targets.First() : null;
+    public long? Slot(Expr address) => !Unknown(address) && Targets(address) is { Count: 1 } targets ? targets.First() : null;
 
-    public bool Escaped(long offset, int bytes) => escaped.Any(e => Overlaps(e.Offset, e.Size, offset, bytes));
+    public bool Escaped(long offset, int bytes) => escapedAll || escaped.Any(e => Overlaps(e.Offset, e.Size, offset, bytes));
 
     /// <summary>
     /// 区间不再被读取，地址未逃逸，调用也不经指针观察它。没有被直接读取过的槽可能是未解析调用的栈实参，因此要求调用不读这段栈；
@@ -83,9 +91,13 @@ internal sealed class FrameModel
             if (ranges.TryGetValue(call.Site, out var used) && used.Any(r => Overlaps(r.Offset, r.Size < 0 ? null : r.Size, offset, bytes))) return false;
             if (!spilled && ReadsOnStack(call, offset, bytes)) return false;
         }
-        return function.Blocks.SelectMany(b => b.Statements).SelectMany(ExprMap.Operands).SelectMany(ExprMap.Walk).OfType<Load>()
-            .All(load => !Points(load.Address).Any(at => at < offset + bytes && offset < at + load.Width / 8)
-                && !IndexedRoots(load.Address).Any(root => root < offset + bytes));
+        foreach (var load in function.Blocks.SelectMany(b => b.Statements).SelectMany(ExprMap.Operands).SelectMany(ExprMap.Walk).OfType<Load>())
+        {
+            if (Unknown(load.Address)) return false;
+            if (Points(load.Address).Any(at => at < offset + bytes && offset < at + load.Width / 8)) return false;
+            if (IndexedRoots(load.Address).Any(root => root < offset + bytes)) return false;
+        }
+        return true;
     }
 
     /// <summary>第 index 条语句之前，[offset, offset+bytes) 的来源。throughCalls：已知调用不改写它，只看写入。</summary>
@@ -146,12 +158,13 @@ internal sealed class FrameModel
         {
             case Store store:
                 {
+                    if (Unknown(store.Target)) return true;
                     var targets = Targets(store.Target);
                     var width = store.Value.Width / 8;
                     if (targets.Count == 0)
                     {
                         var ceiling = IndexCeiling(store.Target, 0);
-                        return IndexedRoots(store.Target).Any(root => Overlaps(root, ceiling is { } end && end > root ? checked((int)(end - root)) : null, offset, bytes))
+                        return IndexedRoots(store.Target).Any(root => root == UnknownOffset || Overlaps(root, ceiling is { } end && end > root ? checked((int)(end - root)) : null, offset, bytes))
                             || Escaped(offset, bytes);
                     }
                     if (targets.Count == 1 && targets.First() <= offset && targets.First() + width >= offset + bytes)
@@ -209,20 +222,31 @@ internal sealed class FrameModel
         foreach (var value in values)
         {
             if (!sets.TryGetValue(key, out var set)) sets[key] = set = [];
+            if (set.Contains(UnknownOffset)) continue;
+            if (value == UnknownOffset || set.Count >= MaxOffsets && !set.Contains(value))
+            {
+                set.Clear();
+                set.Add(UnknownOffset);
+                changed = true;
+                continue;
+            }
             changed |= set.Add(value);
         }
         return changed;
     }
 
+    private static IEnumerable<long> Shift(IEnumerable<long> points, long delta) =>
+        points.Select(o => o == UnknownOffset ? UnknownOffset : o + delta);
+
     private IEnumerable<long> Points(Expr expression) => expression switch
     {
         FrameAddress frame => [frame.Offset],
         Use { Width: 64 } use => pointsTo.TryGetValue(use.Variable, out var set) ? set : [],
-        Binary { Op: BinOp.Add, Right: Const c } add => Points(add.Left).Select(o => o + c.Signed),
-        Binary { Op: BinOp.Add, Left: Const c } add => Points(add.Right).Select(o => o + c.Signed),
-        Binary { Op: BinOp.Sub, Right: Const c } sub => Points(sub.Left).Select(o => o - c.Signed),
+        Binary { Op: BinOp.Add, Right: Const c } add => Shift(Points(add.Left), c.Signed),
+        Binary { Op: BinOp.Add, Left: Const c } add => Shift(Points(add.Right), c.Signed),
+        Binary { Op: BinOp.Sub, Right: Const c } sub => Shift(Points(sub.Left), -c.Signed),
         Select select => Points(select.True).Concat(Points(select.False)),
-        Load { Width: 64 } load => Points(load.Address).SelectMany(s => held.TryGetValue(s, out var values) ? values : []),
+        Load { Width: 64 } load => Points(load.Address).SelectMany(s => s == UnknownOffset ? [UnknownOffset] : held.TryGetValue(s, out var values) ? values : []),
         _ => [],
     };
 
@@ -287,7 +311,7 @@ internal sealed class FrameModel
                 if (call.DelegateReceiver is { } receiver) Walk(receiver, true);
                 for (var i = 0; i < call.Arguments.Length; i++)
                 {
-                    var targets = Targets(call.Arguments[i]);
+                    var targets = Unknown(call.Arguments[i]) ? [] : Targets(call.Arguments[i]);
                     if (targets.Count == 0) { Walk(call.Arguments[i], true); continue; }
                     var use = calls.Argument(call, i);
                     if (!ranges.TryGetValue(call.Site, out var used)) ranges[call.Site] = used = [];
@@ -311,6 +335,11 @@ internal sealed class FrameModel
         switch (expression)
         {
             case Load load:
+                if (Unknown(load.Address))
+                {
+                    if (consumed) escapedAll = true;
+                    break;
+                }
                 if (Points(load.Address).Any())
                 {
                     foreach (var at in Points(load.Address)) loaded.Add(at);
@@ -358,7 +387,11 @@ internal sealed class FrameModel
 
     private void Escape(Expr expression)
     {
-        foreach (var target in Points(expression).Concat(IndexedRoots(expression))) escaped.Add((target, null));
+        foreach (var target in Points(expression).Concat(IndexedRoots(expression)))
+        {
+            if (target == UnknownOffset) { escapedAll = true; return; }
+            escaped.Add((target, null));
+        }
     }
 
     private bool ReadsOnStack(Call call, long offset, int bytes)
@@ -377,7 +410,7 @@ internal sealed class FrameModel
             changed = false;
             foreach (var (slot, values) in held)
             {
-                if (done.Contains(slot)) continue;
+                if (slot == UnknownOffset || done.Contains(slot)) continue;
                 var observed = Escaped(slot, 8) || !loaded.Contains(slot) && statements.Any(c => ReadsOnStack(c, slot, 8))
                     || ranges.Values.Any(used => used.Any(r => Overlaps(r.Offset, r.Size < 0 ? null : r.Size, slot, 8)));
                 if (!observed) continue;
