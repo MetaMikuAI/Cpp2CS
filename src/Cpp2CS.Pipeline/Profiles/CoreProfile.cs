@@ -30,7 +30,7 @@ internal static class CoreProfile
         var types = new ManagedTypes(facts.Model, facts.Layouts);
         var selection = manifest.Step("selection", () => SelectionStage.Select(request, facts, Log));
         if (request.StubsOnly) return Stubs(request, manifest, facts, selection, Log);
-        var guard = request.KeepGoing ? new MethodGuard(() => new(facts, types), TimeSpan.FromSeconds(request.MethodTimeoutSeconds), Log) : null;
+        var guard = request.KeepGoing ? new MethodGuard(() => new(facts, types), Log) : null;
         var batch = manifest.Step("recovery", () => RecoveryStage.RecoverMethods(selection.Targets, facts, types, request.Jobs, Log, guard));
         var targets = batch.Targets;
         var summaries = guard is null ? new MethodSummaryService(batch.Recovery) : new MethodSummaryService(batch.Recovery, guard);
@@ -73,7 +73,7 @@ internal static class CoreProfile
         var files = manifest.Step("decompile", () => DecompileStage.Write(request, facts, assemblies, emitted, partialEmitted, results, selection.Methods, Log));
         report.AppendLine($"core：依赖 {dependencies.Count}，部分体 {partialEmitted.Count}，C# {files} 个类型文件");
         report.AppendLine($"源码形式限制 {sourceProblems.Count}（独立于 CIL 写出，不代表源码编译结果）");
-        if (guard is not null) report.AppendLine($"--keep-going：标记 Unrecovered 的方法 {marked}，恢复崩溃 {guard.Crashes}，超时 {guard.Timeouts}");
+        if (guard is not null) report.AppendLine($"--keep-going：标记 Unrecovered 的方法 {marked}，恢复崩溃 {guard.Crashes}");
         File.WriteAllText(Path.Combine(output, "holes.txt"), report.ToString());
         var outcome = new RecoveryRunResult(output, report.ToString(), targets.Length, emitted.Count(selectedSet.Contains),
             emitProblems.Count(p => selectedSet.Contains(p.Key)), partialEmitted.Count);
