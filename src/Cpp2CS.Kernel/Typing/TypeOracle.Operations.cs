@@ -81,9 +81,17 @@ public sealed partial class TypeOracle
     {
         content = SymTable.Resolve(content);
         if (!seen.Add(content) || content is UndefSym) return true;
+        if (content is ConstSym) return true;
+        // 零扩展的窄值（例如机器按字宽传递的 bool）高位全零，低位能按目标类型解释时整体就是该类型的零扩展值。
+        if (content is ConcatSym concat && concat.Parts.Skip(1).All(p => p is ConstSym { Value: 0 } or UndefSym)
+            && TypeOf(concat.Parts[0]) is { } low && Compatible(low, type)) return true;
         if (content is PhiSym { Projection: null } phi) return phi.Sources.All(s => s is null || Interpretable(s, type, seen));
-        return TypeOf(content) is { } actual && (actual.Equals(type) || types.IsAssignable(actual, type));
+        return TypeOf(content) is { } actual && Compatible(actual, type);
     }
+
+    private bool Compatible(TypeRef actual, TypeRef expected) =>
+        actual.Equals(expected) || types.IsAssignable(actual, expected)
+        || types.Kind(actual) == TypeKind.Bool && types.Kind(expected) == TypeKind.Bool;
 
     public (Sym Owner, TypeRef Type)? ClassIdentity(Sym left, Sym right)
     {

@@ -689,13 +689,40 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                 if (index is null) { (index, scale) = (scaled, factor); continue; }
                 // 同一下标的两个倍数分开相加（x*8 + x*4）：系数相加。
                 if (SameIndex(index, scaled)) { scale += factor; continue; }
+                if (root is not null)
+                {
+                    (index, scale) = Combine(index, scale, scaled, factor);
+                    continue;
+                }
             }
             if (variable.Length == 1) { root = term; continue; }
             if (root is null && IsAddressRoot(term)) { root = term; continue; }
             if (index is null) { (index, scale) = (term, 1); continue; }
+            if (root is not null)
+            {
+                (index, scale) = Combine(index, scale, term, 1);
+                continue;
+            }
             root ??= term;
         }
         return (root ?? address, offset, index, scale);
+
+        (Sym Index, int Scale) Combine(Sym left, int leftScale, Sym right, int rightScale)
+        {
+            var scale = Gcd(leftScale, rightScale);
+            Sym Scaled(Sym value, int factor)
+            {
+                var extended = values.Syms.ZeroExtend(value, 64);
+                return factor == 1 ? extended : values.Syms.Binary(BinOp.Mul, extended, values.Syms.Const((ulong)factor, 64), 64);
+            }
+            return (values.Syms.Binary(BinOp.Add, Scaled(left, leftScale / scale), Scaled(right, rightScale / scale), 64), scale);
+        }
+
+        static int Gcd(int a, int b)
+        {
+            while (b != 0) (a, b) = (b, a % b);
+            return Math.Abs(a);
+        }
     }
 
     private static void Flatten(Sym sym, List<Sym> terms)

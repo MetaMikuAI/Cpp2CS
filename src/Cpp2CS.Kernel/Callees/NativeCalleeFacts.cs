@@ -64,8 +64,10 @@ internal sealed class NativeCalleeFacts(ProgramFacts facts, bool recoverUnusedIn
     private HashSet<Storage>? ReadInputs(ulong entry)
     {
         var methods = facts.EntriesAt(entry).Select(e => e.Method).OfType<MethodRef>().ToArray();
-        if (methods.Length == 0 || !methods.All(m => (m.Method.Address == entry || m.Method.Address == 0)
-            && !m.TypeArguments.Concat(m.MethodArguments).Any(FieldLayouts.IsFullyShared))) return null;
+        // 与执行对照的未读实参归零规则一致：只证明非虚、非泛型、非泛型实例的直接调用目标。
+        if (methods.Length == 0 || !methods.All(m => m.Method.Address == entry && !Overridable(m.Method)
+            && m.Method.GenericParameters.Count == 0 && m.Method.Owner.GenericParameters.Count == 0
+            && m.TypeArguments.Count == 0 && m.MethodArguments.Count == 0)) return null;
         var signatures = methods.Select(m => abi.Classify(m, out _)).ToArray();
         if (signatures.Any(s => s is null)) return null;
         // 同地址的多个所有者取返回寄存器并集，不能把另一签名的返回输入误判为未用。
@@ -80,6 +82,8 @@ internal sealed class NativeCalleeFacts(ProgramFacts facts, bool recoverUnusedIn
                 : call is { Op: null, Kind: CallKind.Direct or CallKind.Tail, Target: Const target } && UnusedInput(target.Value, input) : null,
             call => delegates.ContainsKey(call) || interfaceTails.Contains(call));
     }
+
+    private static bool Overridable(Cpp2CS.Model.MethodDef method) => method.IsOverridable;
 
     internal CallingConvention Convention => inputLifter.Machine.Convention;
 }

@@ -50,6 +50,7 @@ internal static class ContractChecks
         ExternCallChecks.Run(check);
         FlowEntryChecks.Run(check);
         ReinterpretChecks.Run(check);
+        CallFactsChecks.Run(check);
         return check.Finish("平台合同");
     }
 

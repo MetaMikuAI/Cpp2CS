@@ -29,9 +29,9 @@ internal static class UsedPass
                     return true;
                 if (call.Kind is CallKind.Direct or CallKind.Tail && call.Target is Const t && state.owner.calls.Signature(t.Value) is { } signature)
                 {
-                    // 非泛型调用的隐藏 MethodInfo 不参与托管参数语义；泛型调用仍保留实例身份依赖。
+                    // 隐藏 MethodInfo 不参与托管参数语义；完全共享的泛型实例要靠它区分实例，保留依赖。
                     var methods = state.facts.EntriesAt(t.Value).Select(e => e.Method).OfType<MethodRef>().ToArray();
-                    var hidden = methods.Length > 0 && methods.All(m => m.Method.GenericParameters.Count == 0 && m.Method.Owner.GenericParameters.Count == 0) ? signature.MethodInfo : null;
+                    var hidden = methods.Length > 0 && methods.All(m => !m.TypeArguments.Concat(m.MethodArguments).Any(FieldLayouts.IsFullyShared)) ? signature.MethodInfo : null;
                     // 只有原生被调方确实读取的参数才保留合并值；未用寄存器可能只是元数据初始化的残值。
                     if (call.Arguments.Where((argument, i) => ExprMap.Walk(argument).OfType<Use>().Any(u => u.Variable == v) && (i >= call.Sources.Length || call.Sources[i] != hidden && !state.owner.UnusedInput(t.Value, call.Sources[i]))).Any())
                         return true;
