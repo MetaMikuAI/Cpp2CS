@@ -15,6 +15,8 @@ internal sealed partial class BodyBuilder
     private Terminator? LowerCall(Block block, int index, Call call, IReadOnlyList<Sym> operands, List<ManagedStatement> output)
     {
         var arguments = operands.Skip(1).Take(call.Arguments.Length).ToArray();
+        if (call.Op?.Kind == OpKind.IsInstArrayElement && arguments.Length >= 2)
+            checkedArrays.Add(SymTable.Resolve(arguments[1]));
         var shape = analysis.Environment.Shape(call);
         if (call.Op is { } op && shape.IsRuntime)
             return LowerRuntime(block, index, call, op, arguments, output);

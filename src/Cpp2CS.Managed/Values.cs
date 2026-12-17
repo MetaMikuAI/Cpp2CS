@@ -41,7 +41,11 @@ public sealed record IsInstValue(ManagedValue Operand, TypeRef Target, TypeRef? 
 public sealed record CheckedCastValue(ManagedValue Operand, TypeRef Target) : ManagedValue(Target, 64);
 public sealed record ArrayLengthValue(ManagedValue Array, TypeRef Type, int Width) : ManagedValue(Type, Width);
 public sealed record StringLengthValue(ManagedValue String, TypeRef Type) : ManagedValue(Type, 32);
-public sealed record ArrayElementValue(ManagedValue Array, ManagedValue Index, TypeRef Type, int Width) : ManagedValue(Type, Width);
+public sealed record ArrayElementValue(ManagedValue Array, ManagedValue Index, TypeRef Type, int Width) : ManagedValue(Type, Width)
+{
+    /// <summary>原生代码在写入前执行了数组元素类型检查（或元素类型不可能触发 ArrayTypeMismatch）。</summary>
+    public bool Checked { get; init; } = true;
+}
 /// <summary>多维数组的元素：读写与取址写出为数组类型的 Get、Set、Address（ECMA-335 II.14.2），各维下标为 int32，越界抛出 IndexOutOfRangeException。</summary>
 public sealed record MultiArrayElementValue(ManagedValue Array, IReadOnlyList<ManagedValue> Indices, TypeRef Type, int Width) : ManagedValue(Type, Width);
 /// <summary>分配多维数组：newobj 数组类型的构造函数，各维长度为 int32。</summary>

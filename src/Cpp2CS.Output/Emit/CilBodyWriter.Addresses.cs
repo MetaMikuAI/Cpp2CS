@@ -417,6 +417,31 @@ internal sealed partial class CilBodyWriter
         finally { active.RemoveAt(active.Count - 1); }
     }
 
+    /// <summary>
+    /// 值类型实例方法的接收者是否需要防御性副本：引用类型上的只读实例字段地址按原生代码直接传入；
+    /// 只读字段在值类型上、拆箱地址以及经偏移 0 路径到达只读字段的情形保留副本。
+    /// </summary>
+    private bool ReadonlyReceiverNeedsCopy(ManagedValue receiver) =>
+        !(IsReferenceReadonlyReceiver(receiver) && !HasValueTypeReadonly(receiver));
+
+    private bool IsReferenceReadonlyReceiver(ManagedValue value) => value switch
+    {
+        AddressValue a => IsReferenceReadonlyReceiver(a.Target),
+        FieldValue f => (IsReadonlyField(f.Field.Field) && !f.Field.Field.IsStatic && !f.Field.Field.Owner.IsValueType)
+            || IsReferenceReadonlyReceiver(f.Receiver),
+        _ => false,
+    };
+
+    private bool HasValueTypeReadonly(ManagedValue value) => value switch
+    {
+        UnboxAddressValue => true,
+        AddressValue a => HasValueTypeReadonly(a.Target),
+        FieldValue f => (IsReadonlyField(f.Field.Field) && !f.Field.Field.IsStatic && f.Field.Field.Owner.IsValueType)
+            || HasValueTypeReadonly(f.Receiver),
+        IndirectValue i => HasValueTypeReadonly(i.Address),
+        _ => false,
+    };
+
     private bool IsReadonlyAddress(ManagedValue value) => value switch
     {
         UnboxAddressValue => true,

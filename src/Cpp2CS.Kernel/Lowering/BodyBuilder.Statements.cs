@@ -18,15 +18,32 @@ internal sealed partial class BodyBuilder
         var operands = values.Operands(statement);
         if (statement is Store && oracle.Decided(operands[0], block) is var decided && !ReferenceEquals(decided, operands[0]))
             operands = [decided, .. operands.Skip(1)];
-        // 地址选择分发成条件读取时，只能快照整个选择，不能提前读取未选中的字段。
-        if (statement is Define && operands is [OpSym { Op.Kind: OperatorKind.Select } selection]
-            && Reads(statement).Any(materialized.Contains))
+        var conditional = ConditionalReadGuards(statement);
+        // 条件读取的快照：只在分支会执行的那一路求值；未被选中的一路给类型默认值。
+        foreach (var read in Reads(statement).Where(r => materialized.Contains(r) && conditional.TryGetValue(r, out _)))
         {
-            var selected = View(selection, oracle.TypeOf(selection), statement.Address);
-            output.Add(new ManagedAssignment(statement.Address, Local(selection, selected.Type), selected));
-            return null;
+            if (Read(read, statement.Address) is not { } readValue) continue;
+            ManagedValue? guard = null;
+            foreach (var path in conditional[read])
+            {
+                ManagedValue? one = null;
+                foreach (var (condition, negated) in path)
+                {
+                    ManagedValue value = View(condition, types.Boolean, statement.Address);
+                    if (negated) value = new NegatedValue(value, types.Boolean);
+                    one = one is null ? value : new BooleanValue(true, one, value, types.Boolean);
+                }
+                if (one is null) continue;
+                guard = guard is null ? one : new BooleanValue(false, guard, one, types.Boolean);
+            }
+            if (guard is null) continue;
+            ManagedValue fallback = types.Kind(readValue.Type) == TypeKind.Struct
+                ? new ComposedValue(readValue.Type, [])
+                : new ConstantValue(0, readValue.Type, Width(readValue.Type) > 0 ? Width(readValue.Type) : read.Width);
+            output.Add(new ManagedAssignment(statement.Address, Local(read, readValue.Type),
+                new ChoiceValue(guard, readValue, fallback, readValue.Type, Width(readValue.Type) > 0 ? Width(readValue.Type) : read.Width)));
         }
-        foreach (var read in Reads(statement).Concat(oracle.WholeReadsAt(statement)).Where(materialized.Contains))
+        foreach (var read in Reads(statement).Concat(oracle.WholeReadsAt(statement)).Where(r => materialized.Contains(r) && !conditional.ContainsKey(r)))
         {
             // 相邻字段合并的读取逐字段落成局部，以该段的切片为键。
             if (oracle.Parts(read) is { } leaves)
@@ -261,6 +278,9 @@ internal sealed partial class BodyBuilder
             return;
         }
         if (StoreThroughProperty(place, bits, address, output)) return;
+        if (place.Kind == LocationKind.Reference && place.Path.Count == 0 && place.ByteOffset is null && !place.Strided
+            && IsScalarAccess(place.Type) && bits.Width is 8 or 16 or 32 or 64 && bits.Width != StorageBits(place.Type))
+            place = place with { Type = types.Integer(bits.Width, false) };
         var destination = LocationValue(place, address, store: true);
         var value = View(bits, place.Type, address);
         output.Add(destination is LocalValue local ? new ManagedAssignment(address, local, value) : new ManagedStore(address, destination, value));
@@ -295,6 +315,60 @@ internal sealed partial class BodyBuilder
         oracle.TypeOf(value) is { } source && oracle.Inside(location.Type, source) is var (path, inner)
         && path.Take(types.Kind(inner) == TypeKind.Struct ? path.Count : path.Count - 1).All(f => fields.Accessible(f, f.DeclaringType))
         ? location with { Path = [.. location.Path, .. path], Type = inner } : location;
+
+    /// <summary>
+    /// 语句操作数中位于条件选择分支里的读取及其进入条件：每条路径记录（条件符号、是否取反）序列，只有选中的一支才执行，
+    /// 不能提前无条件读出。条件表达式在写出读取时才求值，避免遍历无关的 φ 来源时提前访问尚未落成局部的调用结果。
+    /// </summary>
+    private Dictionary<ReadSym, List<List<(Sym Condition, bool Negated)>>> ConditionalReadGuards(Stmt statement)
+    {
+        var result = new Dictionary<ReadSym, List<List<(Sym Condition, bool Negated)>>>();
+        var seen = new HashSet<(Sym, int)>();
+        var active = new HashSet<Sym>();
+        var nextPath = 0;
+        foreach (var operand in values.Operands(statement)) Visit(operand, null, 0, 0);
+        return result;
+
+        void Visit(Sym symbol, List<(Sym Condition, bool Negated)>? path, int pathId, int depth)
+        {
+            if (depth > 64) return;
+            symbol = SymTable.Resolve(symbol);
+            // 符号图可含循环 φ：同一条展开路径上再次遇到同一项时停止；相同路径只展开一次。
+            if (!active.Add(symbol) || !seen.Add((symbol, pathId))) return;
+            try
+            {
+                switch (symbol)
+                {
+                    case ReadSym read:
+                        if (path is null || !materialized.Contains(read)) break;
+                        if (!result.TryGetValue(read, out var list)) result[read] = list = [];
+                        list.Add([.. path]);
+                        break;
+                    case OpSym { Op.Kind: OperatorKind.Select } select when select.Args.Length >= 3:
+                        Visit(select.Args[0], path, pathId, depth + 1);
+                        var yes = path is null ? [(select.Args[0], false)] : new List<(Sym, bool)>(path) { (select.Args[0], false) };
+                        var no = path is null ? [(select.Args[0], true)] : new List<(Sym, bool)>(path) { (select.Args[0], true) };
+                        Visit(select.Args[1], yes, ++nextPath, depth + 1);
+                        Visit(select.Args[2], no, ++nextPath, depth + 1);
+                        break;
+                    case OpSym operation:
+                        foreach (var argument in operation.Args) Visit(argument, path, pathId, depth + 1);
+                        break;
+                    case SliceSym slice:
+                        Visit(slice.Base, path, pathId, depth + 1);
+                        break;
+                    case ConcatSym concat:
+                        foreach (var part in concat.Parts) Visit(part, path, pathId, depth + 1);
+                        break;
+                    case PhiSym phi:
+                        foreach (var source in phi.Sources)
+                            if (source is not null) Visit(source, path, pathId, depth + 1);
+                        break;
+                }
+            }
+            finally { active.Remove(symbol); }
+        }
+    }
 
     private ManagedValue? ReturnValue(Return ret, IReadOnlyList<Sym> operands)
     {

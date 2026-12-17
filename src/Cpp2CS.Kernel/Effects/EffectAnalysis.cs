@@ -128,7 +128,11 @@ internal sealed class EffectAnalysis(ValueModel values, TypeOracle oracle, Metho
                 // 读对象头用于类型判断时，下降后不留下解引用（isinst 对 null 不抛出），不能吸收判空；用于分派时并入随后的 callvirt。
                 var position = i;
                 bool TypeTest(ReadSym read) => oracle.Decompose(read.Address) is (var root, 0, null, _) && oracle.TypeOf(root) is { } type && ManagedTypes.IsReferenceType(type)
-                    && Following(at, position).Select(f => f.Statement).OfType<Call>().FirstOrDefault() is { Op.Kind: OpKind.ThrowIf or OpKind.TypeCheck or OpKind.IsInst };
+                    && (Following(at, position).Select(f => f.Statement).OfType<Call>().FirstOrDefault() is { Op.Kind: OpKind.ThrowIf or OpKind.TypeCheck or OpKind.IsInst }
+                        || Following(at, position).Select(f => f.Statement).OfType<Branch>().Any(branch => ClassComparison(branch, root)));
+                bool ClassComparison(Branch branch, Sym root) => values.Operands(branch) is [var condition]
+                    && SymTable.Resolve(condition) is OpSym { Op: { Kind: OperatorKind.Compare, Cond: Cond.Eq or Cond.Ne }, Args: [var left, var right] }
+                    && oracle.ClassIdentity(left, right) is var (owner, _) && ReferenceEquals(SymTable.Resolve(owner), SymTable.Resolve(root));
                 var reads = values.ReadsAt(statement).Select(r => semantics.Read(r, nonNull)).ToArray();
                 if (values.ReadsAt(statement).Any(r => semantics.Read(r, nonNull).Root is { } root && aliases.Contains(root) && !TypeTest(r))) return true;
                 if (reads.Any(r => (r.Effects.Exceptions & ~ExceptionEffect.NullReference) != 0)) return false;

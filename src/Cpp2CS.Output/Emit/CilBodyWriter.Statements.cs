@@ -15,6 +15,19 @@ internal sealed partial class CilBodyWriter
         if (index.Width == 64) il.Emit(OpCodes.Conv_I);
     }
 
+    /// <summary>
+    /// 无原生元素类型检查的数组写入是否仍需避免 stelem 的隐式检查：值类型、泛型参数、null 与静态可确定
+    /// 不会触发（元素类型封闭且值静态可赋给元素类型）的情况不需要改用 ldelema; stobj。
+    /// </summary>
+    private bool StoreNeedsElementCheck(ArrayElementValue element, ManagedValue value)
+    {
+        var type = element.Type;
+        if (!ManagedTypes.IsReferenceType(type) || type is GenericParameterRef) return false;
+        if (value is ConstantValue { Bits: 0 }) return false;
+        return !(type is DefinitionRef { Definition.Attributes: var attributes } && ((System.Reflection.TypeAttributes)attributes & System.Reflection.TypeAttributes.Sealed) != 0
+            && types.IsAssignable(value.Type, type));
+    }
+
     private void EmitBitStore(IndirectValue target, ManagedValue value)
     {
         var actual = (ByRefRef)target.Address.Type;
@@ -64,6 +77,13 @@ internal sealed partial class CilBodyWriter
             case ManagedStore { Target: StaticFieldValue f } s:
                 ValueFor(s.Value, f.Type);
                 if (f.Accessor is { } staticSetter) AccessorCall(staticSetter); else il.Emit(OpCodes.Stsfld, FieldReference(f.Field)); break;
+            case ManagedStore { Target: ArrayElementValue { Checked: false } element } s when StoreNeedsElementCheck(element, s.Value):
+                // 原生代码直接取元素地址后写入（如 Volatile.Write 的 GetAddressAt），没有数组元素类型检查；
+                // 写成 ldelema; stobj，避免 stelem 自带检查多抛 ArrayTypeMismatchException。
+                Value(element.Array); ElementIndex(element.Index);
+                il.Emit(OpCodes.Ldelema, TypeReference(element.Type));
+                ValueFor(s.Value, element.Type);
+                il.Emit(OpCodes.Stobj, TypeReference(element.Type)); break;
             case ManagedStore { Target: ArrayElementValue element } s:
                 Value(element.Array); ElementIndex(element.Index); ValueFor(s.Value, element.Type);
                 il.Emit(OpCodes.Stelem_Any, TypeReference(element.Type)); break;

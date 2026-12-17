@@ -29,6 +29,9 @@ internal static class AsReceivers
         private readonly HashSet<ulong> entries;
         private readonly Dictionary<Variable, int> reads = [];
         private readonly Dictionary<Variable, List<ManagedValue?>> definitions = [];
+        private readonly Dictionary<ManagedStatement, ulong> statementBlock = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<Variable, ManagedAssignment> isInstAssignments = [];
+        private readonly HashSet<ulong> affectedBlocks = [];
         private readonly HashSet<ManagedStatement> removed = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<ManagedStatement, ManagedStatement> replaced = new(ReferenceEqualityComparer.Instance);
 
@@ -37,8 +40,12 @@ internal static class AsReceivers
             this.body = body;
             blocks = body.Blocks.ToDictionary(b => b.Address);
             entries = body.Regions.Select(r => r.HandlerEntry).Append(body.Blocks[0].Address).ToHashSet();
-            foreach (var statement in body.Blocks.SelectMany(b => b.Statements))
+            foreach (var block in body.Blocks)
+            foreach (var statement in block.Statements)
             {
+                statementBlock[statement] = block.Address;
+                if (statement is ManagedAssignment { Value: IsInstValue } castAssignment)
+                    isInstAssignments[castAssignment.Target.Variable] = castAssignment;
                 foreach (var edge in ManagedValues.Edges(statement))
                 {
                     incoming[edge.Target] = incoming.GetValueOrDefault(edge.Target) + 1;
@@ -65,7 +72,7 @@ internal static class AsReceivers
                 {
                     if (block.Statements[i] is not ManagedCheck check || !Throws(check, "System.NullReferenceException")) continue;
                     if (NullTest(check) is { } tested) MergeNullTest(block.Address, i, check, tested);
-                    else if (TypeTest(block, i, check) is var (cast, flag)) MergeTypeTest(block.Address, i, check, cast, flag);
+                    else if (TypeTest(block, i, check) is var (cast, flag, defined)) MergeTypeTest(block.Address, i, check, cast, flag, null, defined);
                 }
             var changed = removed.Count + replaced.Count > 0;
             var blocksAfter = body.Blocks.Select(b => b with
@@ -81,7 +88,19 @@ internal static class AsReceivers
                     return current;
                 }).ToArray(),
             }).ToArray();
-            return changed ? body with { Blocks = blocksAfter } : body;
+            if (!changed) return body;
+            var regions = body.Regions;
+            if (affectedBlocks.Count > 0 && regions.Count > 0)
+            {
+                // 合并移除检查后，区域开头已被移除检查的块不再需要留在 try 中：缩短 try 的起始前缀。
+                regions = regions.Select(region =>
+                {
+                    var start = 0;
+                    while (start < region.Try.Count && affectedBlocks.Contains(region.Try[start]) && start + 1 < region.Try.Count) start++;
+                    return start == 0 ? region : region with { Try = region.Try.Skip(start).ToArray() };
+                }).ToArray();
+            }
+            return body with { Blocks = blocksAfter, Regions = regions };
         }
 
         private static bool Throws(ManagedCheck check, string exception) => check.Exception.Method.Owner.FullName == exception;
@@ -93,13 +112,17 @@ internal static class AsReceivers
         private static ManagedValue? NullTest(ManagedCheck check) =>
             check.Condition is ComparisonValue { Condition: Cond.Eq, Left: var tested and (LocalValue or ArgumentValue), Right: ConstantValue { Bits: 0 } } && ManagedTypes.IsReferenceType(tested.Type) ? tested : null;
 
-        /// <summary>类型判断：check (isinst(x) == null)，或先把 isinst(x) != null 存进局部再判这个局部。</summary>
-        private static (IsInstValue Cast, ManagedAssignment? Flag)? TypeTest(ManagedBlock block, int index, ManagedCheck check)
+        /// <summary>类型判断：check (isinst(x) == null)，或先把 isinst(x) 存进局部再判这个局部。</summary>
+        private (IsInstValue Cast, ManagedAssignment? Flag, ManagedAssignment? Defined)? TypeTest(ManagedBlock block, int index, ManagedCheck check)
         {
-            if (check.Condition is ComparisonValue { Condition: Cond.Eq, Left: IsInstValue { Operand: LocalValue or ArgumentValue } direct, Right: ConstantValue { Bits: 0 } }) return (direct, null);
-            if (check.Condition is ComparisonValue { Condition: Cond.Eq, Left: LocalValue flag, Right: ConstantValue { Bits: 0 } } && index > 0
-                && block.Statements[index - 1] is ManagedAssignment { Value: ComparisonValue { Condition: Cond.Ne, Left: IsInstValue { Operand: LocalValue or ArgumentValue } stored, Right: ConstantValue { Bits: 0 } } } assignment
-                && assignment.Target.Variable.Equals(flag.Variable)) return (stored, assignment);
+            if (check.Condition is ComparisonValue { Condition: Cond.Eq, Left: IsInstValue { Operand: LocalValue or ArgumentValue } direct, Right: ConstantValue { Bits: 0 } }) return (direct, null, null);
+            if (check.Condition is ComparisonValue { Condition: Cond.Eq, Left: LocalValue flag, Right: ConstantValue { Bits: 0 } })
+            {
+                if (index > 0 && block.Statements[index - 1] is ManagedAssignment { Value: ComparisonValue { Condition: Cond.Ne, Left: IsInstValue { Operand: LocalValue or ArgumentValue } stored, Right: ConstantValue { Bits: 0 } } } assignment
+                    && assignment.Target.Variable.Equals(flag.Variable)) return (stored, assignment, null);
+                if (definitions.GetValueOrDefault(flag.Variable) is [IsInstValue { Operand: LocalValue or ArgumentValue } defined]
+                    && isInstAssignments.TryGetValue(flag.Variable, out var defining)) return (defined, null, defining);
+            }
             return null;
         }
 
@@ -128,18 +151,19 @@ internal static class AsReceivers
             foreach (var (block, at) in Following(address, index))
             {
                 var statement = block.Statements[at];
-                if (statement is ManagedCheck next && TypeTest(block, at, next) is var (cast, flag) && Same(cast.Operand, tested))
+                if (statement is ManagedCheck next && TypeTest(block, at, next) is var (cast, flag, defined) && Same(cast.Operand, tested))
                 {
-                    if (Throws(next, "System.NullReferenceException")) removed.Add(check);
-                    else if (Throws(next, "System.InvalidCastException")) MergeTypeTest(block.Address, at, next, cast, flag, check);
+                    if (Throws(next, "System.NullReferenceException")) { removed.Add(check); affectedBlocks.Add(address); }
+                    else if (Throws(next, "System.InvalidCastException")) MergeTypeTest(block.Address, at, next, cast, flag, check, defined);
                     return;
                 }
+                if (statement is ManagedAssignment { ExceptionArrival: false, Value: IsInstValue { Operand: var operand } } castAssignment && Same(operand, tested)) continue;
                 if (statement is not ManagedAssignment { ExceptionArrival: false } assignment || !Transparent(assignment.Value) || Same(assignment.Target, tested)) return;
             }
         }
 
         /// <param name="nullTest">类型不符抛 InvalidCast 时，前面的判空。</param>
-        private void MergeTypeTest(ulong address, int index, ManagedCheck check, IsInstValue cast, ManagedAssignment? flag, ManagedCheck? nullTest = null)
+        private void MergeTypeTest(ulong address, int index, ManagedCheck check, IsInstValue cast, ManagedAssignment? flag, ManagedCheck? nullTest = null, ManagedAssignment? defined = null)
         {
             if (flag is not null && reads.GetValueOrDefault(flag.Target.Variable) != 1) return;
             var source = cast.Operand;
@@ -147,6 +171,13 @@ internal static class AsReceivers
             ManagedValue conversion = hard ? new CheckedCastValue(source, cast.Target) : cast;
             ManagedAssignment? converted = null;
             var results = new HashSet<Variable>();
+            if (defined is not null)
+            {
+                if (definitions.GetValueOrDefault(defined.Target.Variable) is not [IsInstValue])
+                    return;
+                converted = defined;
+                results.Add(defined.Target.Variable);
+            }
             foreach (var (block, at) in Following(address, index))
             {
                 var statement = block.Statements[at];
@@ -166,9 +197,10 @@ internal static class AsReceivers
                 if (access is not null)
                 {
                     removed.Add(check);
-                    if (flag is not null) removed.Add(flag);
-                    if (nullTest is not null) removed.Add(nullTest);
-                    if (converted is not null) replaced[converted] = converted with { Value = conversion };
+                    affectedBlocks.Add(address);
+                    if (flag is not null) { removed.Add(flag); affectedBlocks.Add(statementBlock[flag]); }
+                    if (nullTest is not null) { removed.Add(nullTest); affectedBlocks.Add(statementBlock[nullTest]); }
+                    if (converted is not null) { replaced[converted] = converted with { Value = conversion }; affectedBlocks.Add(statementBlock[converted]); }
                     replaced[statement] = access;
                     return;
                 }

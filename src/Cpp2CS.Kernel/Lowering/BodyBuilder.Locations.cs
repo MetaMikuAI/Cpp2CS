@@ -84,8 +84,17 @@ internal sealed partial class BodyBuilder
                 value = new BinaryValue(BinOp.LShr, value, new ConstantValue((ulong)part.FieldBit, types.Int32, 32), value.Type, Width(value.Type));
             return new ConversionValue(ConvKind.Truncate, value, types.Integer(read.Width, true), read.Width);
         }
+        if (location.Kind == LocationKind.Reference && location.Path.Count == 0 && location.ByteOffset is null && !location.Strided
+            && IsScalarAccess(location.Type) && read.Width is 8 or 16 or 32 or 64 && read.Width != StorageBits(location.Type))
+            return read.Width > StorageBits(location.Type)
+                ? LocationValue(location with { Type = types.Integer(read.Width, false) }, address)
+                : new ConversionValue(ConvKind.Truncate, LocationValue(location, address), types.Integer(read.Width, false), read.Width);
         return LocationValue(location, address);
     }
+
+    private bool IsScalarAccess(TypeRef type) => types.Kind(type) is TypeKind.Int or TypeKind.Bool or TypeKind.Float or TypeKind.Double;
+
+    private int StorageBits(TypeRef type) => types.StorageBits(type);
 
     /// <summary>
     /// 位置的托管值。写入目标（store）中值类型的根与中间字段以地址给出：stfld 需要对象引用或托管地址。
@@ -130,7 +139,10 @@ internal sealed partial class BodyBuilder
                     var array = View(location.Base!, location.Through ?? oracle.TypeOf(location.Base!), address);
                     var index = location.Index is { } i ? ElementIndex(i, address) : new ConstantValue((ulong)location.ConstantIndex, types.Int32, 32);
                     var element = array.Type is ArrayRef a ? a.Element : location.Type;
-                    ManagedValue value = new ArrayElementValue(array, index, element, Width(element));
+                    ManagedValue value = new ArrayElementValue(array, index, element, Width(element))
+                    {
+                        Checked = !store || (location.Base is { } checkedBase && checkedArrays.Contains(SymTable.Resolve(checkedBase))),
+                    };
                     return path.Count == 0 ? value : Nest(store ? new AddressValue(value) : value, path, location.Type, store, address);
                 }
             case LocationKind.MultiElement:
