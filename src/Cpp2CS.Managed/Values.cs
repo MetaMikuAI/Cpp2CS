@@ -50,7 +50,7 @@ public sealed record NewMultiArrayValue(ArrayRef ArrayType, IReadOnlyList<Manage
 public sealed record ArrayBoundValue(ManagedValue Array, int Dimension, bool Lower, TypeRef Type) : ManagedValue(Type, 32);
 public sealed record FieldValue(ManagedValue Receiver, FieldRef Field, TypeRef Type, int Width) : ManagedValue(Type, Width)
 {
-    /// <summary>F9 认回证明；保留原字段的求值位置，避免把条件表达式里的调用提前执行。</summary>
+    /// <summary>认回证明；保留原字段的求值位置，避免把条件表达式里的调用提前执行。</summary>
     public FieldAccessor? Accessor { get; init; }
     public PendingAccess? Pending { get; init; }
     /// <summary>内联的逆没有证明、按原生代码直接访问的同程序集字段；写出时不按访问权限拒绝，源码由主程序集声明的放宽承接。</summary>

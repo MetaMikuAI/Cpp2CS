@@ -16,7 +16,7 @@ public sealed class NoReturnOracle(IMachine machine, ICodeMap functions)
     private const int MaxDepth = 64;
     private readonly Dictionary<ulong, bool> known = new();
     private readonly List<ulong> stack = [];
-    /// <summary>本轮递归中被假设为“会返回”的最浅栈位置；比它深的帧得出的“会返回”不能缓存。</summary>
+    /// <summary>递归求值过程中被假设为“会返回”的最浅栈位置；比它深的帧得出的“会返回”不能缓存。</summary>
     private int assumedAt = int.MaxValue;
 
     private static readonly HashSet<string> NoReturnImports =

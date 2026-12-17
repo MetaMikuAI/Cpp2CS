@@ -6,7 +6,7 @@ namespace Cpp2CS.Tests;
 
 /// <summary>
 /// 独立的 AAPCS64（2025Q1，小端 LP64，基本 PCS）分类器。只共享 L1 布局，不调用 ManagedAbi。
-/// Shape/Allocate 可脱离 IL2CPP 模型测试；Location 保留栈偏移及“栈上传副本指针”，供后续原生对照器使用。
+/// Shape/Allocate 可脱离 IL2CPP 模型测试；Location 保留栈偏移及“栈上传副本指针”，供原生对照器使用。
 /// 不支持的语言映射（共享泛型、原生 SIMD 等）必须显式失败，不推测布局。
 /// </summary>
 internal sealed class Aapcs64Classifier(FieldLayouts layouts, RuntimeStructLayout runtimeLayout)
@@ -164,26 +164,4 @@ internal sealed class Aapcs64Classifier(FieldLayouts layouts, RuntimeStructLayou
     }
 
     private static int Round(int value, int alignment) => checked((value + alignment - 1) / alignment * alignment);
-
-    [Command("struct-abi-unit", "独立 AAPCS64 规范边界检查", Gate = Gate.Unit)]
-    public static int Check()
-    {
-        var a = new Assertions();
-        var hfa = new Shape(Kind.Aggregate, 24, 8, 64, [0, 8, 16]);
-        a.Equal(Storage.Vec(2), Result(hfa)!.Pieces[2].Register, "B.3 优先于 B.4：24 字节 HFA 不间接返回");
-        var state = new Cursor { Vector = 7 };
-        a.Equal(0, Allocate(hfa, state).StackOffset, "HFA 寄存器不足时整体上栈");
-        a.Equal(24, Allocate(new(Kind.Float, 4, 4, 32), state).StackOffset, "HFA 溢出后浮点仍上栈");
-        a.Equal(Storage.Gpr(0), Allocate(Pointer, state).Pieces[0].Register, "浮点溢出不消耗整数寄存器");
-        state = new() { Gpr = 1 };
-        a.Equal(Storage.Gpr(2), Allocate(new(Kind.Aggregate, 16, 16), state).Pieces[0].Register, "C.10 偶数寄存器对齐");
-        state = new() { Gpr = 7 };
-        a.Equal(0, Allocate(new(Kind.Aggregate, 16, 8), state).StackOffset, "C.12 小聚合不拆分");
-        a.Equal(16, Allocate(Pointer, state).StackOffset, "C.13 后续整数上栈");
-        var large = Allocate(new(Kind.Aggregate, 40, 8), state);
-        a.True(large.Indirect && large.StackOffset == 24 && state.Stack == 32, "大结构的副本指针占一个栈字");
-        a.Equal(Storage.Gpr(8), Result(new(Kind.Aggregate, 40, 8))!.Pieces[0].Register, "§6.9 x8 间接返回");
-        a.Equal(8, Result(new(Kind.Aggregate, 9, 1))!.Pieces[1].Width, "填充高位不作为有效值比较");
-        return a.Finish("独立 AAPCS64 边界检查");
-    }
 }

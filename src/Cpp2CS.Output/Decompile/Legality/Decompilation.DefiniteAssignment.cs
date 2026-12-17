@@ -163,7 +163,7 @@ public static partial class Decompilation
                         foreach (var statement in block.Statements) Exec(statement);
                         break;
                     case LabelStatement label:
-                        // 上一轮记录的所有跳转状态并入；第一轮按乐观假设（未知的跳转不限制）。
+                        // 先前迭代记录的跳转状态并入；首次迭代按乐观假设（未知的跳转不限制）。
                         if (labels.TryGetValue(label.Label!, out var incoming)) state = Join(state, incoming);
                         else if (state is null) state = new HashSet<string>(tracked);
                         break;

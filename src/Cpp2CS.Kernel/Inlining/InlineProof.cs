@@ -174,7 +174,7 @@ internal sealed class InlineProof
         // 失败按（语句，访问）记：同一语句里的另一个待证访问可能有别的候选。
         var failed = new HashSet<(ManagedStatement, ManagedValue)>(Identity.Instance);
         var progressed = false;
-        // 本轮方法体未变时得到的次级替换。
+        // 当前循环中方法体未变时得到的次级替换。
         Replacement? secondary = null;
         while (true)
         {

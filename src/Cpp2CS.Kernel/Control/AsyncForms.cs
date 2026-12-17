@@ -973,7 +973,7 @@ public static class AsyncForms
             return true;
         }
 
-        /// <summary>IsCompleted 内联后留下的判断：直接调用 IsCompleted，或读 UniTask.Status。</summary>
+        /// <summary>IsCompleted 内联后留下的判断：直接调用 IsCompleted，或读等待器的 Status。</summary>
         private static bool IsTest(ManagedCall call) =>
             call.Invocation.Method.Method.Name is "get_IsCompleted" or "get_Status" && call.Invocation.Arguments.Count == 0;
 

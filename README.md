@@ -1,55 +1,106 @@
 # Cpp2CS
 
-> **本分支计划停止维护**。 本轮尝试历时 12 天，针对特定游戏的优化后，写出率可以提升至 98%，积累了分层恢复与执行对照的经验。但剩余长尾仍难机械恢复，迁移其他游戏还是有所成本。新一轮重写正在规划中。
-> 
-> 如需沿用，强烈建议 fork 后针对具体游戏适配，再用 AI 辅助手动修补剩余长尾问题，并核对实际运行结果。
->
-> 设计见 [架构](docs/架构.md)；有效与被否定的做法、已知上限和移植要点见 [经验](docs/经验.md)。
+Cpp2CS 是面向 Unity IL2CPP 的反编译器：从 IL2CPP 二进制与匹配的元数据中恢复托管方法，输出可检查的 CIL 程序集、C# 源码，以及逐方法的恢复诊断与分级结果。
 
-Cpp2CS 从 Unity IL2CPP 二进制与匹配的元数据中恢复托管方法，输出 CIL 程序集、C# 源码和未恢复部分的诊断。
+## 支持范围
 
-恢复管线面向 Android ARM64 ELF，运行时布局按 Unity 2022.3.62f2、元数据 v31 建模。映像读取能力不代表其他平台或版本已完成恢复适配。
+当前支持 Android ARM64 ELF，目标运行时按 Unity 2022.3、元数据 v31 建模，运行时结构布局按 Unity 2022.3.62f2 与目标 ABI 给出。
+
+平台差异（指令提升、调用约定、托管签名 ABI、代码扫描、helper 目录、运行时布局、异常合同、跳转表与栈保护）由平台合同层隔离；该分层为后续扩展 x86_64 与 Windows x64 预留接口，其他平台或版本尚未完成恢复适配。
+
+实现结构见 [架构](docs/架构.md)，有效与被否定的做法、已知上限和移植要点见 [经验](docs/经验.md)。
 
 ## 构建
 
-需要 .NET 10 SDK。元数据解析使用 Il2CppDumper 子模块；CIL 写出使用 Mono.Cecil；C# 输出使用 ILSpy。
+需要 .NET 10 SDK。元数据解析使用 Il2CppDumper 子模块，CIL 写出使用 Mono.Cecil，C# 输出使用 ILSpy。
 
 ```bash
 git submodule update --init
 dotnet build Cpp2CS.slnx -c Release
 ```
 
-## 使用
+## 命令行
 
-恢复范围必须显式指定，可选命名空间、程序集、方法清单、类型清单或 `--all`：
+构建后可通过 `dotnet run --project src/Cpp2CS.Cli -c Release -- <命令> ...` 或直接运行构建出的 `cpp2cs` 程序集。恢复范围必须显式指定，且只能指定一种：
 
 ```bash
 dotnet run --project src/Cpp2CS.Cli -c Release -- recover <binary> <metadata> <output> --namespaces Example
 dotnet run --project src/Cpp2CS.Cli -c Release -- recover <binary> <metadata> <output> --methods <methods.tsv>
+dotnet run --project src/Cpp2CS.Cli -c Release -- recover <binary> <metadata> <output> --assemblies A.dll,B.dll --jobs 8
+dotnet run --project src/Cpp2CS.Cli -c Release -- recover <binary> <metadata> <output> --all --source-layout project
 ```
 
-方法清单每行是十六进制入口地址和完整方法名，以制表符分隔，必须与输入映像匹配。`--types <types.tsv>` 的清单每行是一个顶层类型全名，选择这些类型及其嵌套类型的全部方法。
-`--assemblies A.dll,B.dll` 按程序集选择；`--all` 选择全部托管方法定义；`--limit N` 限制非清单模式的方法数量；`--no-source` 跳过 C# 文件生成。
+`recover` 常用选项：
 
-`--fact-cache-file <文件>` 可在重构对比中显式固定事实快照；输入和运行选项变化仍会使它失效。默认缓存还会核对实现哈希，正式核对应包含冷启动。
+| 选项 | 作用 |
+|---|---|
+| `--all` | 选择全部托管方法定义 |
+| `--assemblies A.dll,B.dll` | 按程序集选择目标 |
+| `--namespaces A,B` | 按命名空间选择目标 |
+| `--methods <文件>` | 按方法清单选择目标；每行是十六进制入口地址与完整方法名，以制表符分隔，必须与输入映像匹配 |
+| `--types <文件>` | 按顶层类型全名清单选择目标（每行第一列）；选择这些类型及其嵌套类型的全部方法 |
+| `--symbols <文件>` | 显式加载旁侧符号表，作为 helper 身份来源 |
+| `--known-mismatch <文件>` | 已知与原生不一致的方法清单（每行首列为十六进制地址）；这些方法按洞发布，原因记为“对照不一致” |
+| `--jobs N` | 方法恢复的最大并行度，默认 1；共享基础事实，工作线程各自使用独立恢复器，结果按清单顺序汇总；程序集写出仍按顺序执行 |
+| `--no-source` | 跳过 C# 文件生成 |
+| `--source-layout project` | 按 `src/<程序集>/<命名空间>/<类型>.cs` 导出，并为每个程序集生成 `.csproj`；泛型同名类型合并到同一文件。包含所选范围内的全部类型声明，未恢复成员保留占位体。默认 `flat` 为平铺输出；生成的项目文件不代表源码已通过编译 |
 
-`--source-layout project` 按 `src/程序集.dll/命名空间/类型.cs` 导出，并为每个程序集生成 `.csproj`；泛型同名类型合并到同一文件。包含所选范围内的全部类型声明，未恢复成员仍为占位体。默认 `flat` 保持平铺输出；项目文件不代表源码已通过编译。
+其他常用命令：
 
-`--jobs N` 设置方法恢复的最大并行度，默认 `1`。例如 `--jobs 8` 同时恢复最多八个方法，共享基础事实，每个工作线程使用独立恢复器；结果按原清单顺序汇总。依赖处理和程序集写出仍按顺序执行，最终 C# 按类型并行生成。
-已有程序集可用 `source-project <程序集.dll> <输出目录>` 单独导出，依赖从程序集所在目录解析。
+- `grade <产物目录> <对照结果.tsv>`：把独立对照器的结论并入 `grades.tsv`，更新 `verified` / `mismatch` / `unverified` 等级。
+- `helper-diff <binary> <metadata> --symbols <符号文件>`：在同一组托管调用的非托管目标上对照符号提供者与指纹提供者的识别结果，列出漏认与错认。
+- `facts <binary> <metadata> <输出目录>`：建立基础事实，写出 `summary.json` 与各类 `*.tsv`。
+- `refs <binary> <metadata> <十六进制地址>`：查询所在函数的所有者、引用与引用目标身份。
+- `layout <binary> <metadata> <类型全名>`：打印类型（含泛型实例）的运行时布局。
+- `ssa <binary> <metadata> <十六进制入口>... [--idioms]`：打印函数的寄存器 SSA；加 `--idioms` 打印 L2 归一之后的形式与残余。
+- `idioms <binary> <metadata> <输出目录> [--owner 前缀] [--limit N]`：对托管函数做 L2 模板普查，写出 `idioms.txt` 与 `idiom-residuals.tsv`。
 
-其他入口：`facts` 建立基础事实，`refs` 查询函数引用，`layout` 查询字段布局，`ssa` 查看机器 IR，`idioms` 统计编译器模式。无参数运行 CLI 可查看用法。
+另有 `source-project <程序集.dll> <输出目录>` 单独导出已有程序集、`inspect` 逐层打印单个方法的恢复过程、`holes <恢复输出目录>` 汇总未恢复原因；无参数运行 CLI 可查看完整用法。
 
-## 输出
+## 输出产物
 
 | 路径 | 内容 |
 |---|---|
-| `assemblies/` | 元数据骨架与恢复的 CIL，供底层检查和执行对照 |
-| `src/` | C# 文件；工程按 C# 9.0 编译，引用 `references/`（`assemblies/` 的副本，放宽了主程序集的声明） |
-| `recovery.jsonl`、`emitted.tsv` | 逐方法诊断与完整写出清单 |
-| `publication.jsonl`、`run.json` | 方法发布体摘要与运行、产物清单 |
-| `holes.txt` | 未恢复原因与汇总 |
+| `assemblies/` | 元数据骨架与恢复的 CIL 方法体，供 ILVerify、底层检查与独立对照器使用 |
+| `src/` | C# 源码（由 `--no-source` 关闭，或由 `--source-layout project` 按工程目录导出） |
+| `grades.tsv` | 逐方法的等级与原因（地址、程序集、令牌、方法名、原生字节数、级别、原因） |
+| `emitted.tsv` | 完整写出清单（程序集、命名空间、类型、地址、方法、令牌、角色） |
+| `publication.jsonl` | 每个已发布方法体的地址、程序集、令牌与 CIL 指纹 |
+| `recovery.jsonl` | 逐方法恢复结果、洞的原因、分级与写出诊断 |
+| `call-resolution.jsonl` | 调用目标解析记录；存在多个候选时记录候选与选择结果 |
+| `holes.txt` | 未恢复原因与写出统计汇总 |
 
-部分方法可以输出可读片段，并以 `Cpp2CS.Unrecovered` 和原生地址标记缺口；完整原因见 `recovery.jsonl`，不嵌入程序集字符串堆。这些方法不计入完整写出清单。源码折叠和类型名称还原不等于整个工程可以编译或在 Unity 中运行。
+同目录还会写出 `run.json`（运行请求、输入哈希、实现哈希、阶段耗时与产物清单）、`analysis.jsonl`、`rules.jsonl`、`source-diagnostics.jsonl`、`unselected-methods.tsv` 等辅助诊断文件。部分方法可以输出可读片段，并以 `Cpp2CS.Unrecovered` 和原生地址标记缺口；完整原因见 `recovery.jsonl`，不嵌入程序集字符串堆。这些方法不计入完整写出清单。
 
-实现边界见 [架构](docs/架构.md)。
+### 分级口径
+
+每个方法恰好属于一级，按以下次序取第一个符合的等级：
+
+| 级别 | 条件 | 方法体处理 |
+|---|---|---|
+| `hole` | 恢复时留洞、崩溃、超过预算或写出失败 | 占位体，带 `Cpp2CS.Unrecovered` 标记与原生地址 |
+| `mismatch` | 对照器判 mismatch，或列入 `--known-mismatch` | 按洞处理，占位体，原因记为“对照不一致” |
+| `illegal` | 没有洞，但未通过 ILVerify | 保留方法体，加 `Cpp2CS.Illegal` 自定义特性标记，供人阅读 |
+| `verified` | 合法，且独立对照器判 verified | 照常写出 |
+| `unverified` | 合法，但对照器判 partial、不可检查或没有运行 | 照常写出 |
+
+另有 `declaration` 一类：没有托管方法体、恢复成声明的方法（委托成员、平台调用、内部调用）。这一级单列，计入合法写出。
+
+`verified` 的含义是**执行对照实际跑到的路径与原生码一致**，不是形式化证明，也不代表全部路径或全部语义都被验证。代码里只标记 `hole`、`mismatch`、`illegal`；`unverified` 不在产物方法体里标出。恢复代码不读取对照器的结论，也不按方法名或地址特判；把已知 mismatch 按清单当洞处理是发布阶段的动作。
+
+## 独立对照器
+
+`tests/Cpp2CS.Judge` 是独立的执行对照器，只读二进制、元数据与产物目录（`assemblies/`、`emitted.tsv`、`publication.jsonl`），不在进程内重新恢复方法。它解释产物中的 CIL，同时模拟执行原始原生码，比较两侧的调用事件、写入与返回值，输出逐方法的结论与覆盖率：
+
+```bash
+dotnet run --project tests/Cpp2CS.Judge -c Release -- judge <binary> <metadata> <产物目录> [方法清单] [--symbols 文件] [--cases N] [--extra-cases N] [--time-limit 秒] [--jobs N] [--output 结果.tsv] [--verbose]
+```
+
+结论取值为 `verified`、`partial`、`mismatch`、`not-checkable`、`not-written`、`checker-failed`。对照器不引用 `Kernel`、`Output`、`Pipeline`、`Cli` 工程，异常表、异常展开与调用约定分类使用独立实现；与恢复侧共用的 `Image`、`Model`、`Facts`/`Host`、前端解码等部分属于共同盲区，见 [架构](docs/架构.md)。
+
+## 已知边界
+
+- 源码折叠和类型名称还原不等于整个工程可以编译或在 Unity 中运行。
+- 局部变量名、源码级控制结构、被裁剪的成员和被常量折叠的分支在产物中已经不存在；恢复目标是语义等价、结构接近源码。
+- 执行对照只覆盖抽样输入；完全共享泛型的方法不能对照；写出数不等于语义正确。
+- `verified` 不是形式化证明；已知差异以 `mismatch` 显式记录。

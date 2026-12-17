@@ -3,7 +3,7 @@ using Cpp2CS.Ir;
 
 namespace Cpp2CS.Facts;
 
-/// <summary>F5 的全程序异常事实。只增加检查；不改变 helper 分类、异常边或恢复判定。</summary>
+/// <summary>全程序异常事实。只增加检查；不改变 helper 分类、异常边或恢复判定。</summary>
 public static class ExceptionFacts
 {
     public const string WrapperName = "22Il2CppExceptionWrapper";

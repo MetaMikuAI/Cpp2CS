@@ -10,8 +10,8 @@ internal sealed partial class NativeMethodFacts
     internal readonly Dictionary<ulong, string?> irShapes = new();
 
     /// <summary>
-    /// 方法的本地副本：IL2CPP 为跨文件内联生成的副本（例如 AsyncUniTaskMethodBuilder.get_Task），clang 没有内联时留下的函数没有注册入口，
-    /// 也没有 F8 的 MethodInfo 见证（非泛型方法不传 MethodInfo）。副本与原函数的差别只在各自的元数据初始化守卫和隐藏 MethodInfo 实参
+    /// 方法的本地副本：IL2CPP 为跨文件内联生成的副本（例如异步任务构建器的 get_Task），clang 没有内联时留下的函数没有注册入口，
+    /// 也没有隐藏 MethodInfo 实参的见证（非泛型方法不传 MethodInfo）。副本与原函数的差别只在各自的元数据初始化守卫和隐藏 MethodInfo 实参
     /// （原函数转传自己的，副本传 0）。在接收者类型的方法中找与它 L2 归一后形状相同（块序号代替地址、调用不计隐藏 MethodInfo 实参）的唯一方法。
     /// 这只决定 C# 里写哪个方法：执行对照两侧都透明执行（原生侧执行副本的机器码，CIL 侧执行该方法的方法体），身份选错会表现为不一致。
     /// </summary>
