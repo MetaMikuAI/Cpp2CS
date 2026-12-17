@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Cpp2CS.Model" />
+    <InternalsVisibleTo Include="Cpp2CS.Runtime" />
+    <InternalsVisibleTo Include="Cpp2CS.Ir" />
+    <InternalsVisibleTo Include="Cpp2CS.Managed" />
+    <InternalsVisibleTo Include="Cpp2CS.Machine" />
+    <InternalsVisibleTo Include="Cpp2CS.Facts" />
+    <InternalsVisibleTo Include="Cpp2CS.Kernel" />
+    <InternalsVisibleTo Include="Cpp2CS.Host" />
+    <InternalsVisibleTo Include="Cpp2CS.Tests" />
+    <InternalsVisibleTo Include="Cpp2CS.Input" />
+    <InternalsVisibleTo Include="Cpp2CS.Output" />
+    <InternalsVisibleTo Include="Cpp2CS.Pipeline" />
+    <InternalsVisibleTo Include="Cpp2CS.Cli" />
+  </ItemGroup>
+
+</Project>

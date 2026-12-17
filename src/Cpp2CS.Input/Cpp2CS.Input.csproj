@@ -14,7 +14,8 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Cpp2CS.Tests" />
-    <ProjectReference Include="../Cpp2CS.Core/Cpp2CS.Core.csproj" />
+    <ProjectReference Include="../Cpp2CS.Image/Cpp2CS.Image.csproj" />
+    <ProjectReference Include="../Cpp2CS.Model/Cpp2CS.Model.csproj" />
     <PackageReference Include="Mono.Cecil" />
   </ItemGroup>
 
