@@ -1535,14 +1535,16 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
 internal static class Legality
 {
     /// <summary>
-    /// 还原的调用是否写成 callvirt；不能写成调用时为 null。证明说的是这个方法体本身，调用不能分派到别的方法体：
-    /// 非虚方法的 callvirt 只多一次判空；接收者是调用方的 this 时写成非虚调用；其他接收者须没有可能的重写。
+    /// 还原的调用是否写成 callvirt；不能写成分派调用时为 null。证明说的是这个方法体本身，调用不能分派到别的方法体：
+    /// 值类型定义的方法在托管地址上直接调用，不判空也不分派；非虚方法的 callvirt 只多一次判空；
+    /// 接收者是调用方的 this 时写成非虚调用；其他接收者须没有可能的重写。
     /// </summary>
     public static bool? Dispatched(ManagedTypes types, MethodRef method, ManagedValue? receiver)
     {
         var definition = method.Method;
         if (definition.IsStatic || definition.Name == ".ctor") return false;
-        if (!definition.IsVirtual || (definition.Attributes & MethodAttributes.Final) != 0 || definition.Owner.IsValueType) return true;
+        if (definition.Owner.IsValueType) return false;
+        if (!definition.IsVirtual || (definition.Attributes & MethodAttributes.Final) != 0) return true;
         if (receiver is ArgumentValue { Index: -1 }) return false;
         return receiver?.Type is DefinitionRef type && !Overridden(types, definition, type.Definition) ? true : null;
     }

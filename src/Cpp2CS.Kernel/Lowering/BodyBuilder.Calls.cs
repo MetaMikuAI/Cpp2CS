@@ -91,8 +91,11 @@ internal sealed partial class BodyBuilder
             return call.Kind == CallKind.Tail ? new Statement(new ManagedReturn(call.Address, null)) : null;
         }
         var dispatched = shape.IsDispatch || call.Resolved is not null && call.Kind is CallKind.Indirect or CallKind.TailIndirect;
-        var invocation = new ManagedInvocation(callee, receiver, managed, Virtual: receiver is not null
-            && (dispatched || !callee.Method.IsOverridable && absorbedChecks.Contains(contents[0]))) { Constraint = TypeOracle.ConstraintOf(call) };
+        var constraint = TypeOracle.ConstraintOf(call);
+        // 无 constrained. 前缀的值类型方法是地址上的直接调用，callvirt 在值类型上不合法。
+        var invocation = new ManagedInvocation(callee, receiver, managed,
+            Virtual: VirtualCall(callee, receiver, dispatched, receiver is not null && absorbedChecks.Contains(contents[0]), constraint))
+            { Constraint = constraint };
         LocalValue? result = null;
         var returnType = callee.Concrete(callee.Method.ReturnType);
         if (!ManagedTypes.IsVoid(returnType))
@@ -137,6 +140,15 @@ internal sealed partial class BodyBuilder
             return new Statement(new ManagedReturn(call.Address, null));
         return null;
     }
+
+    /// <summary>
+    /// 是否写成 callvirt：有接收者且需要分派或保留被吸收的判空。
+    /// 无 constrained. 前缀的值类型方法在托管地址上直接调用，不分派也不判空。
+    /// </summary>
+    internal static bool VirtualCall(MethodRef callee, ManagedValue? receiver, bool dispatched, bool absorbed, TypeRef? constraint) =>
+        receiver is not null
+        && !(callee.Method.Owner.IsValueType && constraint is null)
+        && (dispatched || !callee.Method.IsOverridable && absorbed);
 
     /// <summary>
     /// 被调方不读取的按值实参：原生代码不维护这些寄存器，内容与参数类型不兼容时，接收者取类型兼容的 this，其他取默认值。

@@ -42,6 +42,7 @@ internal static class ContractChecks
         CheckExceptionContract(check);
         CheckNativeContracts(check);
         FlowChecks.Run(check);
+        ValueTypeCallChecks.Run(check);
         return check.Finish("平台合同");
     }
 
