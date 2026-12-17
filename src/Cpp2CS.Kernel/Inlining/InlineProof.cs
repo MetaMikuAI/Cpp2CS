@@ -123,7 +123,7 @@ internal sealed class InlineProof
         body = Constructions(body, constructions, constructionFailures);
         body = Accesses(body);
         body = DeadPendingReads(OverlaidReads(body));
-        body = Seal(body);
+        body = ClearCallAccess(Seal(body));
         body = SealConstructions(body, constructions, constructionFailures);
         return new(body, holes.ToArray(), rules.ToArray());
     }
@@ -144,12 +144,19 @@ internal sealed class InlineProof
         _ => null,
     };
 
-    private static IEnumerable<(ulong Block, int Index, ManagedValue Access)> Pending(ManagedBody body)
+    private sealed record Anchor(ulong Block, int Index, ManagedValue? Access, ManagedCall? Call, PendingAccess Pending);
+
+    private static IEnumerable<Anchor> Pending(ManagedBody body)
     {
         foreach (var block in body.Blocks)
             for (var i = 0; i < block.Statements.Count; i++)
-                foreach (var value in ManagedValues.Of(block.Statements[i]).Concat(ManagedValues.CopiedValues(block.Statements[i])).SelectMany(ManagedValues.Walk))
-                    if (PendingOf(value) is not null) yield return (block.Address, i, value);
+            {
+                var statement = block.Statements[i];
+                if (statement is ManagedCall { Pending: { } callPending } call)
+                    yield return new Anchor(block.Address, i, null, call, callPending);
+                foreach (var value in ManagedValues.Of(statement).Concat(ManagedValues.CopiedValues(statement)).SelectMany(ManagedValues.Walk))
+                    if (PendingOf(value) is { } pending) yield return new Anchor(block.Address, i, value, null, pending);
+            }
     }
 
     /// <summary>证明的进展：待证访问数，其次是读入待证访问的局部的使用数（一次读取可能被多个内联共用）。</summary>
@@ -171,16 +178,16 @@ internal sealed class InlineProof
     /// </summary>
     private ManagedBody Accesses(ManagedBody body)
     {
-        // 失败按（语句，访问）记：同一语句里的另一个待证访问可能有别的候选。
-        var failed = new HashSet<(ManagedStatement, ManagedValue)>(Identity.Instance);
+        // 失败按（语句，待证内容）记：同一语句里的另一个待证访问可能有别的候选。
+        var failed = new HashSet<(ManagedStatement, object)>(Identity.Instance);
         var progressed = false;
         // 当前循环中方法体未变时得到的次级替换。
         Replacement? secondary = null;
         while (true)
         {
             var statements = body.Blocks.ToDictionary(b => b.Address, b => b.Statements);
-            var next = Pending(body).Reverse().FirstOrDefault(p => !failed.Contains((statements[p.Block][p.Index], p.Access)));
-            if (next.Access is null)
+            var next = Pending(body).Reverse().FirstOrDefault(p => !failed.Contains((statements[p.Block][p.Index], p.Access ?? (object?)p.Call!)));
+            if (next is null)
             {
                 if (!progressed && secondary is { } chosen)
                 {
@@ -201,7 +208,7 @@ internal sealed class InlineProof
                 secondary = null;
                 continue;
             }
-            failed.Add((statements[next.Block][next.Index], next.Access));
+            failed.Add((statements[next.Block][next.Index], next.Access ?? (object?)next.Call!));
             if (found is not null && (secondary is null || found.Key.CompareTo(secondary.Key) < 0)) secondary = found;
         }
         return body;
@@ -209,12 +216,12 @@ internal sealed class InlineProof
 
     private ManagedBody Adopt(Replacement replacement) => Adopt(replacement.Body, replacement.At, replacement.Form, replacement.Method);
 
-    private sealed class Identity : IEqualityComparer<(ManagedStatement, ManagedValue)>
+    private sealed class Identity : IEqualityComparer<(ManagedStatement, object)>
     {
         public static readonly Identity Instance = new();
-        public bool Equals((ManagedStatement, ManagedValue) x, (ManagedStatement, ManagedValue) y) =>
+        public bool Equals((ManagedStatement, object) x, (ManagedStatement, object) y) =>
             ReferenceEquals(x.Item1, y.Item1) && ReferenceEquals(x.Item2, y.Item2);
-        public int GetHashCode((ManagedStatement, ManagedValue) key) =>
+        public int GetHashCode((ManagedStatement, object) key) =>
             HashCode.Combine(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(key.Item1), System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(key.Item2));
     }
 
@@ -316,7 +323,8 @@ internal sealed class InlineProof
         .Where(a => PendingOf(a.Value) is not null).Select(a => a.Target.Variable).ToHashSet();
 
     private static bool HasPending(ManagedStatement statement) =>
-        ManagedValues.Of(statement).Concat(ManagedValues.CopiedValues(statement)).SelectMany(ManagedValues.Walk).Any(v => PendingOf(v) is not null);
+        statement is ManagedCall { Pending: not null }
+        || ManagedValues.Of(statement).Concat(ManagedValues.CopiedValues(statement)).SelectMany(ManagedValues.Walk).Any(v => PendingOf(v) is not null);
 
     private (ManagedBody Body, Program Program, EntryFacts Facts)? analysis;
     private readonly HashSet<(ManagedBody, ulong, int)> traced = [];
@@ -332,17 +340,18 @@ internal sealed class InlineProof
     }
 
     /// <summary>锚点上覆盖最多的替换；没有待证访问减少的替换时记下失败原因（次级替换仍返回，由调用者决定是否采纳）。</summary>
-    private Replacement? Inline(ManagedBody body, (ulong Block, int Index, ManagedValue Access) anchor)
+    private Replacement? Inline(ManagedBody body, Anchor anchor)
     {
         var (field, receiver) = anchor.Access switch
         {
             FieldValue access => (access.Field, access.Receiver.Type),
             StaticFieldValue access => (access.Field, (TypeRef?)null),
-            _ => throw new InvalidOperationException(anchor.Access.ToString()),
+            _ when anchor.Call is not null => ((FieldRef?)null, (TypeRef?)null),
+            _ => throw new InvalidOperationException(anchor.Access?.ToString() ?? "null"),
         };
         if (Spent)
         {
-            failures.TryAdd(PendingOf(anchor.Access)!.Address, Exhausted);
+            failures.TryAdd(anchor.Pending.Address, Exhausted);
             return null;
         }
         var (program, facts) = Analysis(body);
@@ -358,10 +367,19 @@ internal sealed class InlineProof
         var prover = Prover();
         var reasons = new List<(string Reason, int Progress)>();
         (ManagedBody Body, (int, int, int) Key, string Form, MethodRef Method, ulong At)? best = null;
-        foreach (var (method, template) in Candidates(field, receiver))
+        var candidates = anchor.Call is { } pendingCall
+            ? CallCandidates(pendingCall.Invocation.Method, pendingCall.Invocation.Receiver?.Type)
+            : Candidates(field!, receiver!);
+        var label = anchor.Call is { } labelled ? $"调用 {labelled.Invocation.Method.Method.Name}" : field!.Field.Name;
+        foreach (var (method, template) in candidates)
         {
             if (Spent) { reasons.Add((Exhausted, int.MaxValue)); break; }
-            if (evidence.CallFailure(method, receiver, receiver is null ? field.DeclaringType : null) is { } illegal) { reasons.Add((illegal, -1)); continue; }
+            var candidateReceiver = anchor.Call is null ? receiver
+                : method.Method.IsStatic ? null : AnchorReceiverType(anchor.Call, method);
+            var initialized = anchor.Call is null
+                ? (receiver is null ? field!.DeclaringType : null)
+                : (method.Method.IsStatic && method.DeclaringType.Equals(anchor.Call.Invocation.Method.DeclaringType) ? method.DeclaringType : null);
+            if (evidence.CallFailure(method, candidateReceiver, initialized) is { } illegal) { reasons.Add((illegal, -1)); continue; }
             var (nearest, distance) = ((string?)null, -1);
             var reached = -1;
             var (starts, impossible) = (0, 0);
@@ -394,7 +412,7 @@ internal sealed class InlineProof
                 }
                 InlineTrace.Template(caller.Method, template.Body);
                 if (InlineTrace.For(caller.Method))
-                    InlineTrace.Write($"  内联 {field.Field.Name}@0x{anchor.Block:x}:{anchor.Index} {method.Method.Owner.Name}.{method.Method.Name} 起点 0x{block:x}:{index} 进度 {outcome.Progress} 步 {outcome.Steps} {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms（{outcome.Profile}）：{outcome.Failure ?? outcome.Form}");
+                    InlineTrace.Write($"  内联 {label}@0x{anchor.Block:x}:{anchor.Index} {method.Method.Owner.Name}.{method.Method.Name} 起点 0x{block:x}:{index} 进度 {outcome.Progress} 步 {outcome.Steps} {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms（{outcome.Profile}）：{outcome.Failure ?? outcome.Form}");
                 foreach (var note in InlineTrace.For(caller.Method) ? outcome.Plans : []) InlineTrace.Write($"    方案 {note}");
                 if (gained is { } g)
                 {
@@ -411,9 +429,16 @@ internal sealed class InlineProof
         }
         var result = best is { } chosen ? new Replacement(chosen.Body, chosen.Key, chosen.Form, chosen.Method, chosen.At, chosen.Key.Item1 < before.Pending) : null;
         if (result is not { Primary: true })
-            failures.TryAdd(PendingOf(anchor.Access)!.Address, reasons.Count == 0 ? "没有可作模板的方法"
+            failures.TryAdd(anchor.Pending.Address, reasons.Count == 0 ? "没有可作模板的方法"
                 : string.Join("；", reasons.OrderByDescending(r => r.Progress).Take(3).Select(r => r.Reason)));
         return result;
+    }
+
+    private static TypeRef AnchorReceiverType(ManagedCall call, MethodRef wrapper)
+    {
+        var receiver = call.Invocation.Receiver?.Type;
+        if (receiver is ByRefRef byRef) receiver = byRef.Element;
+        return receiver ?? wrapper.DeclaringType;
     }
 
     /// <summary>调用方语句里的调用模板都可能做（或可展开、或是虚调用）。</summary>
@@ -460,6 +485,43 @@ internal sealed class InlineProof
             .ThenBy(f => f.Item2.Body.Blocks.Sum(b => b.Statements.Count)).ToArray();
         return candidates[(field, receiver)] = sorted;
     }
+
+    private readonly Dictionary<(MethodRef, TypeRef?), IReadOnlyList<(MethodRef Method, Program Template)>> callCandidates = [];
+
+    /// <summary>包装待证调用的可访问候选：模板存在且方法体里调用目标方法的候选，按方法体大小排序。</summary>
+    private IReadOnlyList<(MethodRef Method, Program Template)> CallCandidates(MethodRef target, TypeRef? receiver)
+    {
+        if (callCandidates.TryGetValue((target, receiver), out var known)) return known;
+        var found = new List<(MethodRef, Program)>();
+        foreach (var method in evidence.CallCandidates(target, receiver))
+        {
+            if (method.Method == target.Method || method.Method == caller.Method) continue;
+            if (Template(method) is not { } template) continue;
+            if (!CallsTarget(template.Body, target)) continue;
+            found.Add((method, template));
+        }
+        IReadOnlyList<(MethodRef, Program)> sorted = found
+            .OrderBy(f => f.Item2.Body.Blocks.Sum(b => b.Statements.Count))
+            .ThenBy(f => $"{f.Item1.Method.Owner.FullName}.{f.Item1.Method.Name}", StringComparer.Ordinal).ToArray();
+        return callCandidates[(target, receiver)] = sorted;
+    }
+
+    private static bool CallsTarget(ManagedBody body, MethodRef target) =>
+        body.Blocks.SelectMany(b => b.Statements).Any(statement =>
+            statement is ManagedCall call && SameMethod(call.Invocation.Method, target)
+            || ManagedValues.Of(statement).Concat(ManagedValues.CopiedValues(statement)).SelectMany(ManagedValues.Walk)
+                .Any(v => v is StaticCallValue staticCall && SameMethod(staticCall.Method, target)));
+
+    private static bool SameMethod(MethodRef a, MethodRef b) =>
+        a.Equals(b) || Joint.SharedCode(a, b) || Joint.SameSlot(a.Method, b.Method);
+
+    private static ManagedBody ClearCallAccess(ManagedBody body) => body with
+    {
+        Blocks = body.Blocks.Select(b => b with
+        {
+            Statements = b.Statements.Select(s => s is ManagedCall { Pending: not null } call ? call with { Pending = null } : s).ToArray(),
+        }).ToArray(),
+    };
 
     // ---- 构造 ----
 

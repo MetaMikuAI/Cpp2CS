@@ -299,7 +299,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         || a is ArrayRef x && b is ArrayRef y && x.Rank == y.Rank && SharedType(x.Element, y.Element);
 
     /// <summary>两个虚调用解析到继承链上同一个虚表槽。</summary>
-    private static bool SameSlot(MethodDef a, MethodDef b)
+    internal static bool SameSlot(MethodDef a, MethodDef b)
     {
         if (!a.IsVirtual || !b.IsVirtual || a.Slot != b.Slot || a.Slot < 0) return false;
         static bool Derives(TypeDef type, TypeDef ancestor)

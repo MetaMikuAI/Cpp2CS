@@ -115,7 +115,7 @@ internal sealed partial class BodyBuilder
             && signature.Return is { Transfer: Transfer.Value } returned && analysis.Signature.Return is { Transfer: Transfer.Value } caller
             && MethodEnvironment.ValueWidth(caller) <= MethodEnvironment.ValueWidth(returned))
         {
-            output.Add(new ManagedCall(call.Address, invocation, result));
+            output.Add(AccessChecked(new ManagedCall(call.Address, invocation, result)));
             var bits = values.Syms.Result(call, 0, MethodEnvironment.ValueWidth(returned));
             return new Statement(new ManagedReturn(call.Address, View(values.Syms.Slice(bits, 0, MethodEnvironment.ValueWidth(caller)), own, call.Address)));
         }
@@ -124,10 +124,10 @@ internal sealed partial class BodyBuilder
             // 尾调用即调用后返回：结果寄存器原样返回，调用方没有返回值时丢弃。
             var returnsValue = oracle.ReturnType is { } target && !ManagedTypes.IsVoid(target);
             if (returnsValue && result is null) return new Statement(new ManagedHole(call.Address, "调用 尾调用的被调方法没有返回值", true));
-            output.Add(new ManagedCall(call.Address, invocation, returnsValue ? result : null) { Inlined = call.Inlined || shape.LocalCopy });
+            output.Add(AccessChecked(new ManagedCall(call.Address, invocation, returnsValue ? result : null) { Inlined = call.Inlined || shape.LocalCopy }));
             return new Statement(new ManagedReturn(call.Address, returnsValue ? result : null));
         }
-        var lowered = new ManagedCall(call.Address, invocation, result) { Inlined = call.Inlined || shape.LocalCopy };
+        var lowered = AccessChecked(new ManagedCall(call.Address, invocation, result) { Inlined = call.Inlined || shape.LocalCopy });
         output.Add(lowered);
         // 提升的单元由调用写出的版本承接；其他结果缓冲区（不透明返回值、未提升的可寻址局部、堆上的位置）要把结果写到调用者给出的位置。
         if (result is not null && signature.Return is { Transfer: Transfer.ResultBuffer } buffer
@@ -155,6 +155,16 @@ internal sealed partial class BodyBuilder
         receiver is not null
         && !(callee.Method.Owner.IsValueType && constraint is null)
         && (dispatched || !callee.Method.IsOverridable && absorbed);
+
+    /// <summary>调用对当前方法不可访问时标记为待证调用，由内联的逆按可访问包装的模板证明折回。</summary>
+    private ManagedCall AccessChecked(ManagedCall call)
+    {
+        var invocation = call.Invocation;
+        if (call.Pending is not null || call.Inlined) return call;
+        if (invocation.Method.Method.Owner == analysis.Method.Method.Owner) return call;
+        if (ManagedAccess.Method(types, analysis.Method.Method.Owner, invocation.Method, invocation.Method.Method.IsStatic ? null : invocation.Receiver?.Type)) return call;
+        return call with { Pending = new PendingAccess(call.Address, $"内存 调用 {invocation.Method} 对调用方不可访问", false) };
+    }
 
     /// <summary>
     /// 被调方不读取的按值实参：原生代码不维护这些寄存器，内容与参数类型不兼容时，接收者取类型兼容的 this，其他取默认值。

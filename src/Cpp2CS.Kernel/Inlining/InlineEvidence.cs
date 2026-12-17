@@ -65,6 +65,51 @@ internal sealed class InlineEvidence(ManagedTypes types, MethodRef caller, Func<
                 yield return method;
     }
 
+    /// <summary>
+    /// 可能把对 target 的私有/受保护调用包装成可访问调用的候选方法：target 的声明类型及其基类链、接收者类型及其基类链
+    /// 以及这些类型的外层类型与嵌套类型中的非构造方法。是否真的以 target 为模板由使用处按方法体筛选与证明。
+    /// </summary>
+    public IEnumerable<MethodRef> CallCandidates(MethodRef target, TypeRef? receiver)
+    {
+        var scopes = new List<DefinitionRef>();
+        void Add(TypeRef? type)
+        {
+            if (type is ByRefRef byRef) type = byRef.Element;
+            if (type is not DefinitionRef d || scopes.Any(s => s.Definition == d.Definition && s.Arguments.SequenceEqual(d.Arguments))) return;
+            scopes.Add(d);
+            for (var outer = d.Definition.DeclaringType; outer is not null; outer = outer.DeclaringType)
+            {
+                var outerArgs = outer.GenericParameters.Count == 0 ? Array.Empty<TypeRef>() : d.Arguments.Take(Math.Min(outer.GenericParameters.Count, d.Arguments.Count)).ToArray();
+                if (outer.GenericParameters.Count > 0 && outerArgs.Length != outer.GenericParameters.Count) break;
+                var outerRef = new DefinitionRef(outer, outerArgs);
+                if (scopes.Any(s => s.Definition == outerRef.Definition && s.Arguments.SequenceEqual(outerRef.Arguments))) break;
+                scopes.Add(outerRef);
+            }
+        }
+        void Chain(TypeRef? type)
+        {
+            for (TypeRef? cur = type; cur is DefinitionRef definition; cur = definition.Definition.BaseType?.Substitute(definition.Arguments, []))
+            {
+                var before = scopes.Count;
+                Add(definition);
+                if (scopes.Count == before) break;
+            }
+        }
+        Chain(target.DeclaringType);
+        Chain(receiver);
+        var seen = new HashSet<MethodRef>();
+        foreach (var scope in scopes)
+        {
+            var nested = new List<TypeDef> { scope.Definition };
+            for (var i = 0; i < nested.Count && nested.Count < 64; i++) nested.AddRange(nested[i].NestedTypes);
+            foreach (var definition in nested.SelectMany(t => t.Methods))
+                if (definition.GenericParameters.Count == 0 && definition.Name is not (".ctor" or ".cctor")
+                    && definition.Owner.GenericParameters.Count == scope.Arguments.Count
+                    && new MethodRef(definition, scope.Arguments, []) is var method && seen.Add(method))
+                    yield return method;
+        }
+    }
+
     /// <summary>同程序集中只有一个参数且其类型恰为 owner 的非泛型静态方法。</summary>
     private MethodRef[] ParameterReaders(DefinitionRef owner)
     {

@@ -243,8 +243,10 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         return ops.Length;
     }
 
-    private static bool HasPending(ManagedStatement statement) => ManagedValues.Of(statement).Concat(ManagedValues.CopiedValues(statement))
-        .SelectMany(ManagedValues.Walk).Any(v => v is FieldValue { Pending: not null } or StaticFieldValue { Pending: not null });
+    private static bool HasPending(ManagedStatement statement) =>
+        statement is ManagedCall { Pending: not null }
+        || ManagedValues.Of(statement).Concat(ManagedValues.CopiedValues(statement))
+            .SelectMany(ManagedValues.Walk).Any(v => v is FieldValue { Pending: not null } or StaticFieldValue { Pending: not null });
 
     private SideState CallerSide(Attempt attempt, Program program, bool tracing)
     {
