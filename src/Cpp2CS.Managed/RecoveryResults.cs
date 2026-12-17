@@ -8,7 +8,7 @@ public sealed record RecoveryHole(ulong Address, string Reason, bool Derived = f
     public int Id { get; init; }
     public int? CauseId { get; init; }
 }
-public enum RuntimeDeclarationKind { Delegate, PlatformInvoke }
+public enum RuntimeDeclarationKind { Delegate, PlatformInvoke, InternalCall }
 public sealed record MethodRecoveryResult(MethodRef Method, ulong Entry, ManagedBody? Body, IReadOnlyList<RecoveryHole> Holes)
 {
     public IReadOnlyList<PassStep> Passes { get; init; } = [];

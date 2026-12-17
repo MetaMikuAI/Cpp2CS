@@ -10,7 +10,7 @@ public static class ImageStrings
     {
         var section = image.SectionAt(address);
         if (section is null || section.Name != ".rodata") return null;
-        var bytes = image.ReadUpTo(address, 128);
+        var bytes = image.ReadUpTo(address, 512);
         var end = bytes.IndexOf((byte)0);
         if (end <= 0) return null;
         foreach (var b in bytes[..end]) if (b < 0x20 || b > 0x7e) return null;

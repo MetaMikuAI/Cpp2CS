@@ -19,6 +19,7 @@ public sealed class ProgramFacts : IFunctionFacts
     public UsageSlots Usages { get => Base.Usages; init => Base = Base with { Usages = value }; }
     public IHelperDirectory Helpers { get => Base.Helpers; init => Base = Base with { Helpers = value }; }
     public InternalCallImplementations InternalCalls { get => Base.InternalCalls; init => Base = Base with { InternalCalls = value }; }
+    public PInvokeCacheSlots PInvokeCaches { get => Base.PInvokeCaches; init => Base = Base with { PInvokeCaches = value }; }
     public FieldLayouts Layouts { get => Base.Layouts; init => Base = Base with { Layouts = value }; }
     public RuntimeStructLayout RuntimeLayout { get => Base.RuntimeLayout; init => Base = Base with { RuntimeLayout = value }; }
     public IManagedAbi Abi { get => Base.Abi; init => Base = Base with { Abi = value }; }

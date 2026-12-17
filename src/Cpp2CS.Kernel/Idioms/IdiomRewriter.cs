@@ -47,6 +47,10 @@ public enum Template
     ImportCall,
     /// <summary>同一个 wrapper 分配、写入与抛出的完整配对。</summary>
     ManagedThrow,
+    /// <summary>读全局缓存槽、为空解析并写回、经槽间接调用的 InternalCall 包装 → 对内部调用方法的直接调用。</summary>
+    InternalCallWrapper,
+    /// <summary>同样的缓存槽包装按独占槽归属与无封送签名 → 对 P/Invoke 方法的直接调用。</summary>
+    PlatformInvokeWrapper,
 }
 
 /// <summary>模板没有消化的运行时痕迹：Category 用于汇总，Detail 是样例说明。</summary>

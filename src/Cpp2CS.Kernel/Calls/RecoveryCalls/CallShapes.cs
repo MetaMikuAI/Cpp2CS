@@ -35,7 +35,9 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
         if (call.Op is { Kind: OpKind.CallConstrained, Operand: ValueTuple<TypeRef, MethodRef> direct })
             return new(call, [direct.Item2], abi.ConstrainedMachine(direct.Item1, direct.Item2));
         if (call.Resolved is { } resolved)
-            return new(call, [resolved], abi.Machine(resolved, out _));
+            return new(call, [resolved], IsExtern(resolved)
+                ? ExternMachine(abi, resolved, out _)
+                : abi.Machine(resolved, out _));
         if (call.Op is { Operand: MethodRef method } && call.Op.Kind is OpKind.CallGenericVirtual or OpKind.InvokeGeneric or OpKind.CallMethodPointer)
             return new(call, [method], abi.Machine(method, out _));
         if (call is { Op: null, Kind: CallKind.Direct or CallKind.Tail, Target: Const target })
@@ -66,13 +68,17 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
         if (candidates.Length == 0 && internalCalls.Length > 0)
             candidates = internalCalls.Select(m => new MethodRef(m, [], [])).ToArray();
         var internalSet = internalCalls.Length > 0 ? internalCalls.ToHashSet() : null;
-        var signatures = candidates.Select(c => internalSet?.Contains(c.Method) == true ? InternalCallMachine(c, out _) : abi.Machine(c, out _)).ToArray();
+        var signatures = candidates.Select(c => internalSet?.Contains(c.Method) == true ? ExternMachine(abi, c, out _) : abi.Machine(c, out _)).ToArray();
         var signature = signatures.Length > 0 && signatures.All(s => s is not null && SameShape(s, signatures[0]!)) ? signatures[0] : null;
         return direct[address] = (candidates, signature);
     }
 
-    /// <summary>内部调用的原生实现不接受隐藏的 MethodInfo* 尾参：其余实参与返回位置与托管方法定义一致。</summary>
-    private MachineSignature? InternalCallMachine(MethodRef method, out string? problem)
+    private static bool IsExtern(MethodRef method) =>
+        (method.Method.ImplAttributes & System.Reflection.MethodImplAttributes.InternalCall) != 0
+        || (method.Method.Attributes & System.Reflection.MethodAttributes.PinvokeImpl) != 0;
+
+    /// <summary>内部调用与 P/Invoke 的原生实现不接受隐藏的 MethodInfo* 尾参：其余实参与返回位置与托管方法定义一致。</summary>
+    internal static MachineSignature? ExternMachine(IManagedAbi abi, MethodRef method, out string? problem)
     {
         problem = null;
         if (abi.Classify(method, out problem) is not { } classified || abi.Machine(method, out problem) is not { } signature) return null;

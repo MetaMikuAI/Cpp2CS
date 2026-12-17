@@ -42,14 +42,18 @@ public sealed class Skeleton
     public FieldDefinition Field(FieldDef field) => fields[field.Index];
     public AssemblyDefinition Assembly(string imageName) => byImage[imageName];
 
-    /// <summary>应用已由原生包装核验的导入声明；不创建方法体。</summary>
+    /// <summary>应用已由原生包装核验的导入声明与内部调用声明；都不创建方法体。</summary>
     public void ApplyDeclarations(IEnumerable<Cpp2CS.Managed.MethodRecoveryResult> results)
     {
-        foreach (var result in results.Where(r => r.PlatformImport is not null))
+        foreach (var result in results)
         {
             var method = Method(result.Method.Method);
+            if (result.Declaration == RuntimeDeclarationKind.InternalCall
+                && ((((SR.MethodImplAttributes)method.ImplAttributes) & SR.MethodImplAttributes.InternalCall) == 0 || method.HasBody))
+                throw new InvalidDataException("内部调用声明必须保持 InternalCall 且没有方法体");
+            if (result.PlatformImport is null) continue;
             if (!method.IsPInvokeImpl || method.HasBody) throw new InvalidDataException("导入声明必须对应 extern 方法");
-            method.PInvokeInfo = ImportInfo(method.Module, result.PlatformImport!);
+            method.PInvokeInfo = ImportInfo(method.Module, result.PlatformImport);
         }
     }
 
@@ -73,7 +77,7 @@ public sealed class Skeleton
         foreach (var type in model.Types) DefineOverrides(type);
         for (var a = 0; a < model.Assemblies.Count; a++) DefineAttributes(model.Assemblies[a], assemblies[a]);
         foreach (var method in model.Methods)
-            if (methods[method.Index].HasBody) SetStubBody(method);
+            if (methods[method.Index].HasBody && (method.ImplAttributes & System.Reflection.MethodImplAttributes.InternalCall) == 0) SetStubBody(method);
     }
 
     /// <summary>没有扩展名的元数据映像按 DLL 输出，供程序集解析器查找。</summary>

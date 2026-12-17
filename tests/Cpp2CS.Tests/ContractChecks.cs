@@ -44,6 +44,7 @@ internal static class ContractChecks
         FlowChecks.Run(check);
         ValueTypeCallChecks.Run(check);
         InternalCallAndHelperChecks.Run(check);
+        ExternCallChecks.Run(check);
         return check.Finish("平台合同");
     }
 

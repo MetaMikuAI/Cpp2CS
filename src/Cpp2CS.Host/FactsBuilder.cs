@@ -42,6 +42,7 @@ namespace Cpp2CS.Input
             usages.Check(checks, registrations);
             var helpers = Step("helpers", () => IdentifyHelpers(map, scan, registrations, usages, checks, runtimeLayout));
             var internalCalls = Step("internal-calls", () => InternalCallImplementations.Build(model, map, scan, helpers, registrations, machine));
+            var pinvokeCaches = Step("pinvoke-caches", () => PInvokeCacheSlots.Build(model, map, scan));
             Step("checks.exceptions", () => { ExceptionFacts.Check(checks, map, scan, helpers); return 0; });
             Step("checks.runtime-layout", () => { LayoutChecks.Run(checks, map, scan, helpers, runtimeLayout); return 0; });
             var layouts = new FieldLayouts(model);
@@ -61,6 +62,7 @@ namespace Cpp2CS.Input
                 Usages = usages,
                 Helpers = helpers,
                 InternalCalls = internalCalls,
+                PInvokeCaches = pinvokeCaches,
                 Layouts = layouts,
                 RuntimeLayout = RuntimeLayoutTable.Get(model.TargetAbi),
                 Abi = new ManagedAbi(layouts, runtimeLayout, model.DataLayout, machine.Convention),

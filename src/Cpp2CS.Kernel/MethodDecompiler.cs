@@ -99,8 +99,11 @@ public sealed class MethodDecompiler
             } : parameter;
     }
 
-    private static MethodRecoveryResult? Declaration(MethodRef method, ulong entry) => DelegateFacts.IsRuntimeMethod(method.Method)
-        ? new(method, entry, null, []) { Declaration = RuntimeDeclarationKind.Delegate } : null;
+    private static MethodRecoveryResult? Declaration(MethodRef method, ulong entry) =>
+        (method.Method.ImplAttributes & System.Reflection.MethodImplAttributes.InternalCall) != 0
+            ? new(method, entry, null, []) { Declaration = RuntimeDeclarationKind.InternalCall }
+            : DelegateFacts.IsRuntimeMethod(method.Method)
+                ? new(method, entry, null, []) { Declaration = RuntimeDeclarationKind.Delegate } : null;
 
     /// <summary>extern 方法没有 CIL 方法体，原生入口只是解析并转发的桩：结果是一条带库名与入口的声明。</summary>
     private MethodRecoveryResult? PlatformInvoke(MethodRef method, ulong entry)

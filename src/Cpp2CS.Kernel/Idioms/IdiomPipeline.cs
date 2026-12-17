@@ -26,6 +26,7 @@ internal static class IdiomPipeline
         new("indirect.tails", s => MergedIndirectTails.Run(s.function)),
         new("interface.dispatch", s => s.InterfaceDispatch()),
         new("interface.invokes", s => SharedInterfaceTails.SplitInvokes(s.function, e => s.defs.Expand(e), s.facts.RuntimeLayout)),
+        new("extern.calls", s => s.ExternCalls()),
         Do("calls", s => s.Calls()),
         new("invoker", s => s.InvokerCalls()),
         new("shared.values", s => s.SharedValues()),
