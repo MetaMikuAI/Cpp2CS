@@ -409,7 +409,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         SameHeap(path, false);
         if (returned is null || !Solver.Apply(returned).HasFormal) return;
         var candidates = path.B.Trace.SelectMany(p => p.Nodes.Values).Concat(path.B.Frames[0].Env.Values)
-            .Where(c => !c.HasFormal && !c.IsConstant).Distinct(ReferenceEqualityComparer.Instance).Cast<Term>().Reverse().ToArray();
+            .Where(c => !c.HasFormal && !c.IsConstant).Distinct(ReferenceEqualityComparer.Instance).Cast<Term>().ToArray();
         var parts = returned.Kind == TermKind.Tuple && returned.Key is DefinitionRef structure
             ? [returned, .. returned.Args.Where((_, i) => !Terms.IsView(structure, i))] : new[] { returned };
         foreach (var part in parts)

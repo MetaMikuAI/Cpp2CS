@@ -148,6 +148,10 @@ internal sealed class Solver(TermTable terms, ManagedTypes? types = null)
             if (prefix is null) return false;
             return MatchFree(t.Args[0], terms.Address(prefix), trial);
         }
+        // 含单个未绑定形参的常量运算直接解出形参的常数值（零扩展的乘法、移位、加减），再按结构比较。
+        if (c.IsConstant && SolveConstant(t, c, trial)) return true;
+        // 地址加上形参偏移等于未加偏移的地址：偏移只能为零。
+        if (t.IsOp(OpCode.Binary) && t.BinOp == BinOp.Add && TryAddIdentity(t, c, trial)) return true;
         if (t.Kind != c.Kind || t.Code != c.Code || t.Aux != c.Aux || t.Width != c.Width || t.Args.Length != c.Args.Length
             || !Equals(t.Key, c.Key)) return false;
         var saved = new Dictionary<Term, Term>(trial, ReferenceEqualityComparer.Instance);
@@ -165,6 +169,108 @@ internal sealed class Solver(TermTable terms, ManagedTypes? types = null)
         trial.Clear();
         foreach (var (k, v) in saved) trial[k] = v;
         return false;
+    }
+
+    private bool TryAddIdentity(Term t, Term c, Dictionary<Term, Term> trial)
+    {
+        var saved = new Dictionary<Term, Term>(trial, ReferenceEqualityComparer.Instance);
+        for (var order = 0; order < 2; order++)
+        {
+            var x = t.Args[order];
+            var y = t.Args[1 - order];
+            if (MatchFree(x, c, trial) && MatchFree(y, terms.Constant(0, y.Width), trial)) return true;
+            trial.Clear();
+            foreach (var (k, v) in saved) trial[k] = v;
+        }
+        return false;
+    }
+
+    private bool SolveConstant(Term t, Term c, Dictionary<Term, Term> trial)
+    {
+        if (!t.HasFormal || t.IsConstant) return false;
+        var saved = new Dictionary<Term, Term>(trial, ReferenceEqualityComparer.Instance);
+        bool Try(Term arg, ulong bits, int width)
+        {
+            if (width <= 0 || width > 64) return false;
+            if (!SolveConstant(arg, terms.Constant(bits, width), trial)) return Restore(trial, saved);
+            return true;
+        }
+        bool Ok = false;
+        switch (t.Kind)
+        {
+            case TermKind.Atom when t.Atom == AtomKind.Formal:
+                Ok = MatchFree(t, c, trial);
+                break;
+            case TermKind.Operation when t.Op == OpCode.Convert:
+                {
+                    var arg = t.Args[0];
+                    if (t.Conv == ConvKind.ZeroExtend)
+                    {
+                        var mask = Mask(arg.Width);
+                        if ((c.Bits & ~mask & Mask(c.Width)) == 0) Ok = Try(arg, c.Bits & mask, arg.Width);
+                    }
+                    else if (t.Conv == ConvKind.SignExtend)
+                    {
+                        var bits = SignExtend(c.Bits, arg.Width, c.Width);
+                        if (bits == (c.Bits & Mask(c.Width))) Ok = Try(arg, c.Bits & Mask(arg.Width), arg.Width);
+                    }
+                    else if (t.Conv == ConvKind.Bitcast && arg.Width == c.Width) Ok = Try(arg, c.Bits, arg.Width);
+                    break;
+                }
+            case TermKind.Operation when t.Op == OpCode.Binary:
+                {
+                    var width = t.Width;
+                    if (width is <= 0 or > 64) break;
+                    var mask = Mask(width);
+                    var left = t.Args[1].IsConstant ? t.Args[0]
+                        : t.Args[0].IsConstant && Commutative(t) ? t.Args[1] : null;
+                    var constant = t.Args[1].IsConstant ? t.Args[1]
+                        : t.Args[0].IsConstant && Commutative(t) ? t.Args[0] : null;
+                    if (left is null || constant is null) break;
+                    var k = constant.Bits & mask;
+                    var target = c.Bits & mask;
+                    if (t.BinOp == BinOp.Add) Ok = Try(left, (target - k) & mask, width);
+                    else if (t.BinOp == BinOp.Sub && t.Args[0] == left) Ok = Try(left, (target + k) & mask, width);
+                    else if (t.BinOp == BinOp.Mul)
+                    {
+                        if (k != 0 && target % k == 0)
+                        {
+                            var q = target / k;
+                            if ((q & Mask(left.Width)) == q && ((q * k) & mask) == target) Ok = Try(left, q, width);
+                        }
+                        if (!Ok && (k & 1) == 1 && left.Width == width)
+                        {
+                            var inverse = Inverse(k, width);
+                            var q = (target * inverse) & mask;
+                            if (q <= Mask(left.Width)) Ok = Try(left, q, width);
+                        }
+                    }
+                    else if (t.BinOp == BinOp.Shl && k < (ulong)width && (target & Mask((int)k)) == 0)
+                        Ok = Try(left, target >> (int)k, width);
+                    else if (t.BinOp == BinOp.LShr && k < (ulong)width && (target >> (int)k) <= Mask(left.Width))
+                        Ok = Try(left, target << (int)k & mask, width);
+                    break;
+                }
+        }
+        return Ok || Restore(trial, saved);
+    }
+
+    private static ulong Mask(int width) => width >= 64 ? ulong.MaxValue : width <= 0 ? 0 : (1UL << width) - 1;
+
+    private ulong SignExtend(ulong bits, int from, int to)
+    {
+        if (from >= 64 || from <= 0) return bits & Mask(to);
+        var value = bits & Mask(from);
+        if ((value & (1UL << (from - 1))) != 0) value |= ~Mask(from);
+        return value & Mask(to);
+    }
+
+    /// <summary>奇数在 2^width 下的乘法逆元（牛顿迭代）。</summary>
+    private static ulong Inverse(ulong value, int width)
+    {
+        var inverse = value;
+        for (var i = 0; i < 6; i++) inverse *= 2 - value * inverse;
+        return inverse & Mask(width);
     }
 
     /// <summary>
