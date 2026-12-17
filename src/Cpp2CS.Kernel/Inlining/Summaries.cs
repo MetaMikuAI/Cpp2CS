@@ -83,23 +83,25 @@ internal sealed class TemplateSummaries(ManagedTypes types, InlineEvidence evide
 
     // ---- 访问器 ----
 
-    private readonly Dictionary<(MethodRef, FieldRef, bool, bool), bool> accessors = [];
+    internal enum AccessorKind { None, Exact, Widened, BoolTest }
+
+    private readonly Dictionary<(MethodRef, FieldRef, bool, bool, TypeRef?), AccessorKind> accessors = [];
 
     /// <summary>
     /// 方法是该字段的访问器：只有一条正常返回的路径，没有事件（静态字段所在类型的类初始化除外），
-    /// getter 返回该字段（入口时的内容，结构体按全部叶子），setter 恰把第一个形参写入该字段；
-    /// 抛出只有接收者为空时的空引用异常（与字段访问本身相同）。
+    /// getter 返回该字段（入口时的内容，结构体按全部叶子；也接受零扩展、符号扩展的整数读取和“字段是否非零”的布尔读取），
+    /// setter 恰把第一个形参写入该字段；抛出只有接收者为空时的空引用异常（与字段访问本身相同）。
     /// </summary>
-    public bool IsAccessor(Program program, FieldRef field, bool write, bool receiverParameter)
+    public AccessorKind IsAccessor(Program program, FieldRef field, bool write, bool receiverParameter, TypeRef declared)
     {
-        var key = (program.Method, field, write, receiverParameter);
+        var key = (program.Method, field, write, receiverParameter, declared);
         if (accessors.TryGetValue(key, out var known)) return known;
-        return accessors[key] = Accessor(program, field, write, receiverParameter);
+        return accessors[key] = Accessor(program, field, write, receiverParameter, declared);
     }
 
-    private bool Accessor(Program program, FieldRef field, bool write, bool receiverParameter)
+    private AccessorKind Accessor(Program program, FieldRef field, bool write, bool receiverParameter, TypeRef declared)
     {
-        if (program.Body.Regions.Count > 0 || Execute(program, false) is not { } run) return false;
+        if (program.Body.Regions.Count > 0 || Execute(program, false) is not { } run) return AccessorKind.None;
         var terms = run.Terms;
         var interpreter = run.Interpreter;
         var isStatic = field.Field.IsStatic;
@@ -113,26 +115,38 @@ internal sealed class TemplateSummaries(ManagedTypes types, InlineEvidence evide
         var fieldType = field.DeclaringType is DefinitionRef owner ? field.Field.Type.Substitute(owner.Arguments, []) : field.Field.Type;
         var empty = new SideState { Frames = [] };
         var returning = run.Paths.Where(p => p.End.Kind == StopKind.Return).ToArray();
-        if (returning.Length != 1) return false;
+        if (returning.Length != 1) return AccessorKind.None;
         foreach (var p in run.Paths.Where(p => p.End.Kind != StopKind.Return))
         {
-            if (p.End.Kind != StopKind.Throw || p.End.Thrown!.ExceptionType != "System.NullReferenceException" || receiver is null) return false;
-            if (run.Interpreter.Solver.Decide(p.Phi, terms.Compare(Cond.Eq, receiver, terms.Zero64)) != true) return false;
+            if (p.End.Kind != StopKind.Throw || p.End.Thrown!.ExceptionType != "System.NullReferenceException" || receiver is null) return AccessorKind.None;
+            if (run.Interpreter.Solver.Decide(p.Phi, terms.Compare(Cond.Eq, receiver, terms.Zero64)) != true) return AccessorKind.None;
         }
         var only = returning[0];
         var owners = isStatic ? ((DefinitionRef)field.DeclaringType).Definition : null;
-        if (only.Events.Any(e => !(e.Kind == EventKind.ClassInit && ReferenceEquals(e.Identity, owners)))) return false;
+        if (only.Events.Any(e => !(e.Kind == EventKind.ClassInit && ReferenceEquals(e.Identity, owners)))) return AccessorKind.None;
         var writes = only.State.Writes.Where(w => !TermTable.Immutable(w.Location) && !interpreter.Private(only.State, w.Location)).ToArray();
         if (!write)
         {
-            if (writes.Length > 0 || only.End.Value is not { } value) return false;
-            return interpreter.ReadValue(empty, location, fieldType, false) is { } expected && ReferenceEquals(expected, value);
+            if (writes.Length > 0 || only.End.Value is not { } value) return AccessorKind.None;
+            if (interpreter.ReadValue(empty, location, fieldType, false) is not { } expected) return AccessorKind.None;
+            if (ReferenceEquals(expected, value)) return AccessorKind.Exact;
+            if (types.WideningInteger(fieldType, declared) && value.IsOp(OpCode.Convert) && value.Args.Length == 1
+                && ReferenceEquals(value.Args[0], expected) && value.Width == types.ValueWidth(declared)
+                && value.Conv == (ManagedTypes.IsSigned(fieldType) ? ConvKind.SignExtend : ConvKind.ZeroExtend))
+                return AccessorKind.Widened;
+            var tested = value.IsOp(OpCode.Convert) && value.Conv == ConvKind.ZeroExtend && value.Args.Length == 1
+                && value.Width == types.ValueWidth(types.Boolean) ? value.Args[0] : value;
+            if (types.Kind(fieldType) == TypeKind.Int && declared.Equals(types.Boolean)
+                && tested.IsOp(OpCode.Compare) && tested.Cond == Cond.Ne && tested.Args.Length == 2
+                && ReferenceEquals(tested.Args[0], expected) && tested.Args[1].IsConstant && tested.Args[1].Bits == 0)
+                return AccessorKind.BoolTest;
+            return AccessorKind.None;
         }
-        if (only.End.Value is not null || run.Formals.Length < 2) return false;
+        if (only.End.Value is not null || run.Formals.Length < 2) return AccessorKind.None;
         var target = new SideState { Frames = [] };
         interpreter.Write(target, location, run.Formals[1], fieldType);
         return writes.Length == target.Writes.Count
-            && target.Writes.All(t => writes.Any(w => ReferenceEquals(w.Location, t.Location) && ReferenceEquals(w.Value, t.Value)));
+            && target.Writes.All(t => writes.Any(w => ReferenceEquals(w.Location, t.Location) && ReferenceEquals(w.Value, t.Value))) ? AccessorKind.Exact : AccessorKind.None;
     }
 
     // ---- 值类型构造 ----

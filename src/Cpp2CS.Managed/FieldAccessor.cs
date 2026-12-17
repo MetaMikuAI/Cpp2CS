@@ -10,6 +10,9 @@ public sealed record FieldAccessor(MethodRef Method, FieldRef Field, TypeRef Val
     /// <summary>静态方法的第一个参数承接实例字段的接收者。</summary>
     public bool ReceiverParameter => Method.Method.IsStatic && !Field.Field.IsStatic;
 
+    /// <summary>getter 返回字段是否非零的布尔值，只能替换与零比较中的字段读取。</summary>
+    public bool BoolTest { get; init; }
+
     public static FieldRef? FieldOf(ManagedValue value) => value switch { FieldValue f => f.Field, StaticFieldValue f => f.Field, _ => null };
     public static TypeRef? ReceiverType(ManagedValue value) => value is FieldValue f ? f.Receiver.Type : null;
 
@@ -17,6 +20,8 @@ public sealed record FieldAccessor(MethodRef Method, FieldRef Field, TypeRef Val
     public bool Matches(ManagedTypes types, TypeDef caller, ManagedValue value, bool write) => Write == write
         && Field.Equals(FieldOf(value)) && ValueType.Equals(value.Type) && Width == value.Width
         && (Method.Concrete(Write ? Method.Method.Parameters[0].Type : Method.Method.ReturnType).Equals(ValueType)
+            || !Write && types.WideningInteger(ValueType, Method.Concrete(Method.Method.ReturnType))
+            || !Write && BoolTest && Method.Concrete(Method.Method.ReturnType).Equals(types.Boolean)
             || !Write && ManagedTypes.IsReferenceType(ValueType)
                 && types.IsAssignable(ValueType, Method.Concrete(Method.Method.ReturnType)))
         && (value is StaticFieldValue ? Method.Method.IsStatic : value is FieldValue f && (ReceiverParameter

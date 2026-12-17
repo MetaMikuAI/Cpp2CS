@@ -623,8 +623,10 @@ internal sealed class InlineProof
                     : definition.Parameters.Count == 0 && definition.IsStatic == isStatic);
             if (!shape) continue;
             var declared = method.Concrete(write ? definition.Parameters[0].Type : definition.ReturnType);
-            if (!declared.Equals(valueType) && (write || !ManagedTypes.IsReferenceType(valueType)
-                || !ManagedTypes.IsReferenceType(declared) || !types.IsAssignable(valueType, declared))) continue;
+            var compatible = declared.Equals(valueType)
+                || !write && (types.WideningInteger(valueType, declared) || types.Kind(valueType) == TypeKind.Int && declared.Equals(types.Boolean)
+                    || ManagedTypes.IsReferenceType(valueType) && ManagedTypes.IsReferenceType(declared) && types.IsAssignable(valueType, declared));
+            if (!compatible) continue;
             if (evidence.CallFailure(method, receiver, isStatic ? field.DeclaringType : null) is { } illegal) { reasons.Add(illegal); continue; }
             if (Template(method) is not { } template)
             {
@@ -638,8 +640,9 @@ internal sealed class InlineProof
                     : summaries(method) is null ? $"{definition.Name} 没有原生入口" : $"{definition.Name} 不能作模板");
                 continue;
             }
-            if (!semantic.IsAccessor(template, field, write, receiverParameter)) { reasons.Add($"{definition.Name} 不是单一字段访问"); continue; }
-            found = new FieldAccessor(method, field, valueType, types.ValueWidth(valueType), write);
+            var kind = semantic.IsAccessor(template, field, write, receiverParameter, declared);
+            if (kind == TemplateSummaries.AccessorKind.None) { reasons.Add($"{definition.Name} 不是单一字段访问"); continue; }
+            found = new FieldAccessor(method, field, valueType, types.ValueWidth(valueType), write) { BoolTest = kind == TemplateSummaries.AccessorKind.BoolTest };
             break;
         }
         accessorFailures[key] = reasons.Count == 0 ? "没有签名匹配的方法" : string.Join("；", reasons.Distinct().Take(3));
@@ -649,16 +652,50 @@ internal sealed class InlineProof
     /// <summary>待证访问中有访问器的换成对访问器的调用（表达式级替换）；其余保持待证，并记下访问器失败的原因。</summary>
     private ManagedBody ResolveAccessors(ManagedBody body)
     {
+        // 布尔测试访问器只在与零比较的位置替换：对整数字段 x，(x != 0) 的布尔值与 0 比较和 x 与 0 比较同义。
+        ManagedValue BooleanOperand(ManagedValue operand)
+        {
+            var (field, type, receiver) = operand switch
+            {
+                FieldValue { Pending: { Write: false } } f => (f.Field, f.Type, f.Receiver.Type),
+                StaticFieldValue { Pending: { Write: false } } f => (f.Field, f.Type, (TypeRef?)null),
+                _ => ((FieldRef?)null, (TypeRef?)null, (TypeRef?)null),
+            };
+            if (field is null || type is null) return operand;
+            return Accessor(field, type, false, receiver) is { BoolTest: true } accessor
+                ? operand switch
+                {
+                    FieldValue f => f with { Accessor = accessor, Pending = null },
+                    StaticFieldValue sf => sf with { Accessor = accessor, Pending = null },
+                    _ => operand,
+                } : operand;
+        }
+        ManagedValue RewriteComparisons(ManagedValue value)
+        {
+            value = ManagedValues.Map(value, RewriteComparisons);
+            if (value is ComparisonValue { Condition: Cond.Eq or Cond.Ne } comparison)
+            {
+                static bool Zero(ManagedValue operand) => operand is ConstantValue { Bits: 0 };
+                var left = Zero(comparison.Right) ? BooleanOperand(comparison.Left) : comparison.Left;
+                var right = Zero(comparison.Left) ? BooleanOperand(comparison.Right) : comparison.Right;
+                if (!ReferenceEquals(left, comparison.Left) || !ReferenceEquals(right, comparison.Right))
+                    value = comparison with { Left = left, Right = right };
+            }
+            return value;
+        }
+        body = ManagedValues.Map(body, RewriteComparisons);
         ManagedValue Resolve(ManagedValue value, bool target)
         {
             value = ManagedValues.Map(value, child => Resolve(child, false));
             return value switch
             {
                 FieldValue { Pending: { } pending } field when pending.Write == target =>
-                    Accessor(field.Field, field.Type, pending.Write, field.Receiver.Type) is { } accessor ? field with { Accessor = accessor, Pending = null }
+                    Accessor(field.Field, field.Type, pending.Write, field.Receiver.Type) is { } accessor && !(accessor.BoolTest && !target)
+                        ? field with { Accessor = accessor, Pending = null }
                         : field with { Pending = WithAccessorFailure(pending, field.Field, field.Type, field.Receiver.Type) },
                 StaticFieldValue { Pending: { } pending } field when pending.Write == target =>
-                    Accessor(field.Field, field.Type, pending.Write, null) is { } accessor ? field with { Accessor = accessor, Pending = null }
+                    Accessor(field.Field, field.Type, pending.Write, null) is { } accessor && !(accessor.BoolTest && !target)
+                        ? field with { Accessor = accessor, Pending = null }
                         : field with { Pending = WithAccessorFailure(pending, field.Field, field.Type, null) },
                 _ => value,
             };

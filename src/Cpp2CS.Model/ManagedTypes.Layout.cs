@@ -2,6 +2,11 @@ namespace Cpp2CS.Model;
 
 public sealed partial class ManagedTypes
 {
+    /// <summary>整数字段值能否以更宽的整数类型返回：扩展保持数值（按字段的有符号性零扩展或符号扩展）。</summary>
+    public bool WideningInteger(TypeRef fieldType, TypeRef declared) =>
+        Kind(fieldType) == TypeKind.Int && Kind(declared) == TypeKind.Int
+        && ValueWidth(fieldType) is 8 or 16 or 32 && ValueWidth(declared) >= ValueWidth(fieldType) && ValueWidth(declared) <= 64;
+
     /// <summary>托管值的位宽；结构体由字段表达，不使用标量位宽。</summary>
     public int ValueWidth(TypeRef type) => IsReferenceType(type) || type is ByRefRef or PointerRef ? 64
         : Kind(type) == TypeKind.Struct ? 0 : Math.Max(1, Bits(type));
