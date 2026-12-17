@@ -48,6 +48,7 @@ internal static class ContractChecks
         AddressEmissionChecks.Run(check);
         InternalCallAndHelperChecks.Run(check);
         ExternCallChecks.Run(check);
+        FlowEntryChecks.Run(check);
         return check.Finish("平台合同");
     }
 

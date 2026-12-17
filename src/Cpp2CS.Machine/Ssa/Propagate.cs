@@ -1,5 +1,6 @@
 using Cpp2CS.Machine.Flow;
 using Cpp2CS.Ir;
+using IrStorage = Cpp2CS.Ir.Storage;
 
 namespace Cpp2CS.Machine.Ssa;
 
@@ -13,11 +14,11 @@ namespace Cpp2CS.Machine.Ssa;
 /// </summary>
 public static class Propagate
 {
-    public static void Run(MachineFunction function, Dominators dominators)
+    public static void Run(MachineFunction function, Dominators dominators, IrStorage? stackPointer = null)
     {
         while (true)
         {
-            var changed = Substitute(function, dominators);
+            var changed = Substitute(function, dominators, stackPointer);
             changed |= EdgeConstants.Run(function) > 0;
             if (!changed) break;
             RemoveDead(function);
@@ -35,7 +36,7 @@ public static class Propagate
         _ => false,
     };
 
-    private static bool Substitute(MachineFunction function, Dominators dominators)
+    private static bool Substitute(MachineFunction function, Dominators dominators, IrStorage? stackPointer)
     {
         var replace = new Dictionary<Variable, Expr>();
         var renamed = new Dictionary<Variable, Variable>();
@@ -95,7 +96,11 @@ public static class Propagate
         }
         Expr Resolve(Expr expr) => Fold.Simplify(ExprMap.Map(expr, e =>
         {
-            if (e is not Use use || !replace.ContainsKey(use.Variable)) return null;
+            if (e is not Use use) return null;
+            // 入口栈指针读作 FrameAddress(0)；经循环 φ 传回入口值后同样归一，避免暴露成无法定位的入口寄存器。
+            if (stackPointer is { } sp && use.Variable.Version == 0 && use.Variable.Storage == sp)
+                return Fold.Convert(ConvKind.Truncate, new FrameAddress(0), use.Width);
+            if (!replace.ContainsKey(use.Variable)) return null;
             var value = Value(use.Variable);
             return use.Width == value.Width ? value : Fold.Convert(ConvKind.Truncate, value, use.Width);
         }));

@@ -887,7 +887,11 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
     /// 续接的方案：出口分成组，每组一个目标。只有一组时调用后直接接上目标；两组时调用后按条件分派，条件在每条路径上已定
     /// （真的一组走第一个目标），且能写成调用后的表达式。
     /// </summary>
-    private sealed record Plan(IReadOnlyList<(ulong Block, int Index)> Targets, IReadOnlyList<Exit[]> Groups, Func<Exit, Term>? Condition, string Form);
+    private sealed record Plan(IReadOnlyList<(ulong Block, int Index)> Targets, IReadOnlyList<Exit[]> Groups, Func<Exit, Term>? Condition, string Form)
+    {
+        /// <summary>按调用返回值的条件表达式；参数是代表调用结果的项，取值后得到分支条件。</summary>
+        public Func<Term, Term>? Branch { get; init; }
+    }
 
     private const int DispatchLiterals = 4;
 
@@ -903,7 +907,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         var terms = attempt.Terms;
         var solver = attempt.Solver;
         // 条件把出口分成两组；两个出口时分组须与出口一致。
-        Plan? Split(Func<Exit, Term> condition, string form)
+        Plan? Split(Func<Exit, Term> condition, string form, Func<Term, Term>? branch = null)
         {
             var decided = chosen.Select(e => solver.Decide(e.Path.Path.Phi, condition(e))).ToArray();
             if (decided.Any(d => d is null) || decided.All(d => d == true) || decided.All(d => d == false)) return null;
@@ -912,12 +916,13 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             var targets = new[] { yes.Select(PointOf).Distinct().ToArray(), no.Select(PointOf).Distinct().ToArray() };
             if (targets.Any(t => t.Length != 1)) return null;
             if (points.Length == 2 && targets[0][0] == targets[1][0]) return null;
-            return new Plan([targets[0][0], targets[1][0]], [yes, no], condition, form);
+            return new Plan([targets[0][0], targets[1][0]], [yes, no], condition, form) { Branch = branch };
         }
         if (points.Length == 2 && chosen.All(e => e.Returned is { Width: > 0 }))
         {
-            if (Split(e => terms.ToBit(e.Returned!), "branch") is { } truth) yield return truth;
-            if (Split(e => terms.Compare(Cond.Eq, e.Returned!, terms.Constant(0, e.Returned!.Width)), "branch") is { } zero) yield return zero;
+            if (Split(e => terms.ToBit(e.Returned!), "branch", r => terms.ToBit(r)) is { } truth) yield return truth;
+            if (Split(e => terms.Compare(Cond.Eq, e.Returned!, terms.Constant(0, e.Returned!.Width)), "branch",
+                r => terms.Compare(Cond.Eq, r, terms.Constant(0, r.Width))) is { } zero) yield return zero;
         }
         if (points.Length <= 2)
         {
@@ -1129,6 +1134,17 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         }
         statements.InsertRange(0, start.Statements.Take(attempt.Index).Concat(early).Append(call));
         if (tail is not null) statements.AddRange(tail);
+        else if (plan.Branch is { } branch)
+        {
+            // 按返回值分派：模板返回常量时各路径的条件在项上是常量，分支条件改写成新调用结果的表达式。
+            if (result is null) { failure = "按返回值分派缺少调用结果局部"; return null; }
+            var synthetic = attempt.Terms.Atom(AtomKind.Result, new object(), result.Width, types.Kind(returnType) == TypeKind.Bool);
+            var term = branch(synthetic);
+            var held = new Dictionary<Term, ManagedValue>(ReferenceEqualityComparer.Instance) { [synthetic] = result };
+            if (term.IsConstant || Reify(attempt, After(attempt, chosen[0], result) with { Locals = held }, term, types.Boolean) is not { } written)
+            { failure = $"分派条件不能写成调用后的值（{term}）"; return null; }
+            statements.Add(new ManagedBranch(at, written, edges[0], edges[1]));
+        }
         else if (plan.Condition is { } condition)
         {
             // 条件在各路径上写成同一个调用后的表达式（在条件取常量的路径上它就是那个常量，不写）。分派在出口边的复制之前，

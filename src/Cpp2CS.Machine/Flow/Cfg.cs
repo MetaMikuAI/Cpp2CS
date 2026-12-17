@@ -199,6 +199,9 @@ public sealed class CfgBuilder
         public ulong Next => Address + (ulong)Size;
     }
 
+    private const ulong EntryStubBase = 1UL << 61;
+    private const ulong NativeAddressMask = (1UL << 48) - 1;
+
     private sealed class Exploration(CfgBuilder owner, ulong entry, CodeFunction range, IReadOnlyDictionary<ulong, int>? knownCounts)
     {
         private readonly Dictionary<ulong, Insn> insns = new();
@@ -432,8 +435,9 @@ public sealed class CfgBuilder
             var ordered = blocks.OrderBy(b => b.Start != entry).ToList();
             if (ordered[0].Predecessors.Count > 0)
             {
-                // 入口处于环上：加一个空的起始块，保证入口值只从函数外流入
-                var start = new Block(entry) { End = entry };
+                // 入口处于环上：加一个空的起始块，保证入口值只从函数外流入。
+                // 这个块不对应真实指令，用独立的高位地址，免得与同为入口地址的循环头共用地址。
+                var start = new Block(EntryStubBase | (entry & NativeAddressMask)) { End = entry };
                 Link(start, ordered[0]);
                 ordered.Insert(0, start);
             }

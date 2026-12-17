@@ -170,13 +170,13 @@ public sealed class FunctionLifter
         if (errors.Count > 0) return new(function, errors.Select(e => "构建: " + e).ToList());
         // 参数使用证明需要原始 SSA，不能先删除未使用的读取或简化分支。
         if (!simplify) return new(function, errors);
-        do Propagate.Run(function, dominators);
+        do Propagate.Run(function, dominators, Machine.Convention.StackPointer);
         while (FoldConstantMemory(function));
         // 帧槽提升：不逃逸的标量栈槽成为存储单元，只对栈槽再构建一次 SSA（FrameSlotPromotion 的条件）。
         if (promoteFrameSlots && FrameSlotPromotion.Run(function) > 0)
         {
             SsaBuilder.Build(function, dominators, s => s.Bank == Bank.Stack, calls, Machine.Convention.StackPointer);
-            do Propagate.Run(function, dominators);
+            do Propagate.Run(function, dominators, Machine.Convention.StackPointer);
             while (FoldConstantMemory(function));
         }
         return new(function, SsaCheck.Verify(function, dominators));
