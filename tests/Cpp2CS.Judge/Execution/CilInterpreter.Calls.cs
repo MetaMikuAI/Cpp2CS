@@ -47,9 +47,15 @@ internal sealed partial class CilInterpreter
         return publishedCache[key] = body is { HasBody: true } && model.IsPublished(body) ? body : null;
     }
 
+    private bool IsStringConstructor(MethodRef method) =>
+        method.DeclaringType is DefinitionRef type && type.Definition == Types.String.Definition
+        && method.Method is { Name: ".ctor", IsStatic: false };
+
     private StackValue? AtOrdinaryCall(CilSide side, CallSite site, Instruction instruction, MethodRef target, MethodRef callee, StackValue[] values)
     {
-        var eligible = (instruction.OpCode.Code == Code.Call || instruction.OpCode.Code == Code.Callvirt && !target.Method.IsOverridable)
+        var code = instruction.OpCode.Code;
+        var newobjConstructor = code == Code.Newobj && target.Method is { Name: ".ctor", IsStatic: false } && !IsStringConstructor(target);
+        var eligible = (code == Code.Call || code == Code.Callvirt && !target.Method.IsOverridable || newobjConstructor)
             && callee.Method == target.Method && !IsTested(callee) && !active.Contains(callee.Method) && active.Count < MaxDepth;
         var body = eligible ? Published(instruction, callee) : null;
         if (body is null || !entered.Contains(site))
@@ -76,11 +82,11 @@ internal sealed partial class CilInterpreter
             {
                 if (instruction.OpCode.Code is Code.Ldsfld or Code.Stsfld or Code.Ldsflda)
                     yield return context.Field((FieldReference)instruction.Operand);
-                if (next.Depth < MaxDepth && entered.Contains(new(next.Method.Method, instruction.Offset)) && instruction.Operand is MethodReference called)
-                {
-                    var method = context.Method(called);
-                    if (Published(instruction, method) is { } body) pending.Enqueue((body, method, next.Depth + 1));
-                }
+                if (next.Depth >= MaxDepth || !entered.Contains(new(next.Method.Method, instruction.Offset))
+                    || instruction.Operand is not MethodReference called) continue;
+                var method = context.Method(called);
+                if (instruction.OpCode.Code == Code.Newobj && IsStringConstructor(method)) continue;
+                if (Published(instruction, method) is { } body) pending.Enqueue((body, method, next.Depth + 1));
             }
         }
     }
