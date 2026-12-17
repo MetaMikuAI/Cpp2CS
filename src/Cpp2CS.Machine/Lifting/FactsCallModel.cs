@@ -7,13 +7,6 @@ namespace Cpp2CS.Machine.Lifting;
 
 using Storage = Cpp2CS.Ir.Storage;
 
-/// <summary>一个调用目标读取与写出的寄存器，以及依据。</summary>
-public sealed record CallSignature(Storage[] Reads, Storage[] Results, string Source)
-{
-    /// <summary>托管签名中 MethodInfo* 参数的寄存器（IL2CPP 常不设置它，或原样转传调用方收到的值）。</summary>
-    public Storage? MethodInfo { get; init; }
-}
-
 /// <summary>
 /// 按事实层给出的调用目标签名确定调用读写的寄存器：
 /// 托管方法入口按元数据签名；调用器按 InvokerMethod 原型；运行时 helper 按 C 原型；其余退回保守约定。

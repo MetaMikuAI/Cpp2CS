@@ -1,0 +1,192 @@
+using Cpp2CS.Ir;
+using Cpp2CS.Machine.Flow;
+
+namespace Cpp2CS.Tests;
+
+/// <summary>平台合同自检：目标数据布局、ARM64 调用约定与 C 原型签名槽位分配。</summary>
+internal static class ContractChecks
+{
+    private sealed class EmptyCodeMap : ICodeMap
+    {
+        public ImageDocument Image => null!;
+        public CodeFunction? At(ulong address) => null;
+        public uint? Word(ulong pc) => null;
+        public CodeRegion RegionOf(ulong address) => CodeRegion.Other;
+    }
+
+    public static int Run()
+    {
+        var check = new Assertions();
+        CheckDataLayouts(check);
+        CheckArm64Convention(check);
+        CheckSignatures(check);
+        return check.Finish("平台合同");
+    }
+
+    private static void CheckDataLayouts(Assertions check)
+    {
+        var arm64 = TargetDataLayout.ElfArm64;
+        check.True(arm64.Architecture == Architecture.Arm64 && arm64.TargetAbi == TargetAbi.Itanium, "ElfArm64 架构与 ABI");
+        check.Equal(8, arm64.PointerSize, "ElfArm64 指针宽度");
+        check.Equal(64, arm64.PointerBits, "ElfArm64 指针位数");
+        check.Equal(16, arm64.ObjectHeaderSize, "ElfArm64 对象头大小");
+        check.Equal(0x10, arm64.ArrayBoundsOffset, "ElfArm64 数组 bounds 偏移");
+        check.Equal(0x18, arm64.ArrayLengthOffset, "ElfArm64 数组长度偏移");
+        check.Equal(0x20, arm64.ArrayDataOffset, "ElfArm64 数组数据偏移");
+        check.Equal(0x10, arm64.ArrayBoundSize, "ElfArm64 数组维界大小");
+        check.True(arm64.IsArrayLength(0x18, 32) && arm64.IsArrayLength(0x18, 64) && !arm64.IsArrayLength(0x18, 16),
+            "ElfArm64 数组长度只接受 32 位或指针宽度");
+        check.Equal(0x10, arm64.StringLengthOffset, "ElfArm64 字符串长度偏移");
+        check.Equal(0x14, arm64.StringCharsOffset, "ElfArm64 字符串字符偏移");
+        check.True(arm64.IsStringLength(0x10, 32) && !arm64.IsStringLength(0x10, 64), "ElfArm64 字符串长度宽度");
+        check.Equal(0x1000UL, arm64.PointerSlotStart(0x1007), "ElfArm64 指针槽起始地址");
+
+        var elfX64 = TargetDataLayout.ElfX64;
+        check.True(elfX64.Architecture == Architecture.X64 && elfX64.TargetAbi == TargetAbi.Itanium, "ElfX64 架构与 ABI");
+        check.Equal(8, elfX64.PointerSize, "ElfX64 指针宽度");
+        check.True(elfX64.IsLittleEndian && elfX64.ReusesBaseTailPadding, "ElfX64 字节序与基类尾部填充复用");
+        var peX64 = TargetDataLayout.PeX64;
+        check.True(peX64.Architecture == Architecture.X64 && peX64.TargetAbi == TargetAbi.Msvc, "PeX64 架构与 ABI");
+        check.Equal(8, peX64.PointerSize, "PeX64 指针宽度");
+        check.True(peX64.IsLittleEndian && !peX64.ReusesBaseTailPadding, "PeX64 字节序与基类尾部填充复用");
+        check.True(arm64.IsLittleEndian, "ElfArm64 为小端");
+
+        check.True(ReferenceEquals(arm64, TargetDataLayout.For(Architecture.Arm64, TargetAbi.Itanium)), "For 返回 ElfArm64 预设");
+        check.True(ReferenceEquals(elfX64, TargetDataLayout.For(Architecture.X64, TargetAbi.Itanium)), "For 返回 ElfX64 预设");
+        check.True(ReferenceEquals(peX64, TargetDataLayout.For(Architecture.X64, TargetAbi.Msvc)), "For 返回 PeX64 预设");
+        check.True(Throws(() => TargetDataLayout.For(Architecture.Arm64, TargetAbi.Msvc)), "不支持的目标组合抛出");
+
+        check.True(ReferenceEquals(RuntimeLayoutTable.Get(arm64), RuntimeLayoutTable.Get(TargetAbi.Itanium)), "布局表按数据布局查询 Itanium");
+        check.True(ReferenceEquals(RuntimeLayoutTable.Get(peX64), RuntimeLayoutTable.Get(TargetAbi.Msvc)), "布局表按数据布局查询 MSVC");
+        check.True(ReferenceEquals(RuntimeLayoutTable.Get(peX64, "2022.3"), RuntimeLayoutTable.Get(peX64)), "布局表数据布局重载接受版本系列");
+        check.True(Throws(() => RuntimeLayoutTable.Get(peX64, "未登记")), "布局表未登记版本系列抛出");
+    }
+
+    private static void CheckArm64Convention(Assertions check)
+    {
+        var machine = new Arm64Machine(new EmptyCodeMap());
+        var convention = machine.Convention;
+        var layout = TargetDataLayout.ElfArm64;
+        check.Equal(Architecture.Arm64, machine.Architecture, "ARM64 机器架构");
+        check.Equal(Storage.Gpr(31), convention.StackPointer, "ARM64 StackPointer");
+        check.True(convention.FramePointer == Storage.Gpr(29), "ARM64 FramePointer");
+        check.True(convention.ReturnLink == Storage.Gpr(30), "ARM64 ReturnLink");
+        check.True(!convention.ReturnAddressOnStack, "ARM64 返回地址不在栈上");
+        check.Equal(0, convention.IncomingStackArgumentOffset(layout), "ARM64 入口栈实参偏移");
+        check.Equal(0, convention.CallStackArgumentOffset(layout, false), "ARM64 调用栈实参偏移");
+        check.Equal(0, convention.CallStackArgumentOffset(layout, true), "ARM64 尾调用栈实参偏移");
+        check.Equal(0, convention.HomeSpaceStart(layout), "ARM64 归位空间起点");
+        check.True(convention.IncomingStackParametersPrivate, "ARM64 入口栈实参归被调方私有");
+        check.True(convention.ByValueCopyPrivate, "ARM64 按值副本归被调方私有");
+        check.Equal(0, convention.RedZoneSize, "ARM64 红区");
+        check.Equal(0, convention.ShadowSpaceSize, "ARM64 影子空间");
+        check.True(!convention.PositionalSlots, "ARM64 整数与浮点实参分槽");
+        check.Equal(NarrowIntegerExtension.None, convention.NarrowArgumentExtension, "ARM64 窄实参扩展");
+        check.Equal(NarrowIntegerExtension.None, convention.NarrowReturnExtension, "ARM64 窄返回值扩展");
+        check.True(!convention.ResultBufferReturnedInIntegerResult, "ARM64 返回缓冲区不写入整数结果");
+        check.True(convention.PreservedIntegers.SequenceEqual(Enumerable.Range(19, 11).Select(Storage.Gpr)), "ARM64 保留通用寄存器");
+        check.Equal(0, convention.PreservedVectors.Count, "ARM64 保留向量寄存器");
+        check.True(convention.IntegerArguments.SequenceEqual(Enumerable.Range(0, 8).Select(Storage.Gpr)), "ARM64 整数实参寄存器");
+        check.True(convention.FloatArguments.SequenceEqual(Enumerable.Range(0, 8).Select(Storage.Vec)), "ARM64 浮点实参寄存器");
+        check.True(convention.IndirectResult == Storage.Gpr(8), "ARM64 返回缓冲区寄存器");
+        check.True(convention.IntegerResults.SequenceEqual([Storage.Gpr(0), Storage.Gpr(1)]), "ARM64 整数结果寄存器");
+        check.True(convention.FloatResults.SequenceEqual(Enumerable.Range(0, 4).Select(Storage.Vec)), "ARM64 浮点结果寄存器");
+        Storage[] clobbered =
+        [
+            .. Enumerable.Range(0, 19).Select(Storage.Gpr),
+            Storage.Gpr(30),
+            .. Enumerable.Range(0, 8).Select(Storage.Vec),
+            .. Enumerable.Range(16, 16).Select(Storage.Vec),
+            Storage.Flags,
+        ];
+        check.True(convention.Clobbered.SequenceEqual(clobbered), "ARM64 破坏寄存器");
+        check.True(convention.LowHalfPreserved.SequenceEqual(Enumerable.Range(8, 8).Select(Storage.Vec)), "ARM64 低半保留向量寄存器");
+    }
+
+    private static void CheckSignatures(Assertions check)
+    {
+        var arm64 = new Arm64Machine(new EmptyCodeMap()).Convention;
+        var mixed = arm64.CCallSignature([CArgKind.Integer, CArgKind.Float, CArgKind.Float, CArgKind.Integer], CArgKind.Integer, "mixed");
+        check.True(mixed.Reads.SequenceEqual([Storage.Gpr(0), Storage.Vec(0), Storage.Vec(1), Storage.Gpr(1)]), "分槽整数与浮点各自递增");
+        check.True(mixed.Results.SequenceEqual([Storage.Gpr(0)]), "整数返回值取首个整数结果寄存器");
+        check.Equal("mixed", mixed.Source, "签名保留来源");
+        check.True(new CallSignature([], [], "x") { MethodInfo = Storage.Gpr(2) }.MethodInfo == Storage.Gpr(2), "签名保留 MethodInfo 寄存器");
+
+        var floats = arm64.CCallSignature([CArgKind.Float, CArgKind.Float], CArgKind.Float, "floats");
+        check.True(floats.Reads.SequenceEqual([Storage.Vec(0), Storage.Vec(1)]) && floats.Results.SequenceEqual([Storage.Vec(0)]),
+            "浮点返回值取首个浮点结果寄存器");
+        var none = arm64.CCallSignature([], CArgKind.Void, "void");
+        check.True(none.Reads.Length == 0 && none.Results.Length == 0 && none.Source == "void", "无实参与无返回值");
+
+        var overflow = arm64.CCallSignature(
+            [CArgKind.Integer, CArgKind.Integer, CArgKind.Integer, CArgKind.Integer, CArgKind.Integer,
+             CArgKind.Integer, CArgKind.Integer, CArgKind.Integer, CArgKind.Integer, CArgKind.Float],
+            CArgKind.Void, "overflow");
+        check.True(overflow.Reads.SequenceEqual([.. Enumerable.Range(0, 8).Select(Storage.Gpr), Storage.Vec(0)]),
+            "分槽超出整数寄存器槽的实参走栈，浮点计数不受影响");
+        var floatOverflow = arm64.CCallSignature(
+            [CArgKind.Float, CArgKind.Float, CArgKind.Float, CArgKind.Float, CArgKind.Float, CArgKind.Float,
+             CArgKind.Float, CArgKind.Float, CArgKind.Float, CArgKind.Integer],
+            CArgKind.Void, "float-overflow");
+        check.True(floatOverflow.Reads.SequenceEqual([.. Enumerable.Range(0, 8).Select(Storage.Vec), Storage.Gpr(0)]),
+            "分槽超出浮点寄存器槽的实参走栈，整数计数不受影响");
+
+        var positional = PositionalConvention();
+        var shared = positional.CCallSignature([CArgKind.Integer, CArgKind.Integer, CArgKind.Float, CArgKind.Float], CArgKind.Integer, "shared");
+        check.True(shared.Reads.SequenceEqual([Storage.Gpr(0), Storage.Gpr(1), Storage.Vec(2), Storage.Vec(3)]),
+            "按位置共享槽时整数与浮点按实参序号取寄存器");
+        check.True(shared.Results.SequenceEqual([Storage.Gpr(0)]), "按位置共享槽的整数返回值");
+        var truncated = positional.CCallSignature(
+            [CArgKind.Float, CArgKind.Integer, CArgKind.Float, CArgKind.Integer, CArgKind.Integer],
+            CArgKind.Float, "positional-overflow");
+        check.True(truncated.Reads.SequenceEqual([Storage.Vec(0), Storage.Gpr(1), Storage.Vec(2), Storage.Gpr(3)]),
+            "按位置共享槽时超出槽位的实参走栈");
+        check.True(truncated.Results.SequenceEqual([Storage.Vec(0)]), "按位置共享槽的浮点返回值");
+
+        check.True(positional.ReturnAddressOnStack, "栈返回地址约定");
+        check.Equal(8, positional.IncomingStackArgumentOffset(TargetDataLayout.PeX64), "栈返回地址入口栈实参偏移");
+        check.Equal(0, positional.CallStackArgumentOffset(TargetDataLayout.PeX64, false), "普通调用栈实参偏移");
+        check.Equal(8, positional.CallStackArgumentOffset(TargetDataLayout.PeX64, true), "尾调用栈实参偏移");
+        check.Equal(8, positional.HomeSpaceStart(TargetDataLayout.PeX64), "影子空间的归位空间起点");
+        check.True(positional.NarrowArgumentExtension == NarrowIntegerExtension.ExtendedTo32
+            && positional.NarrowReturnExtension == NarrowIntegerExtension.ExtendedTo32
+            && positional.ResultBufferReturnedInIntegerResult, "窄整数扩展与返回缓冲区事实保留");
+        check.True(positional.PreservedIntegers.SequenceEqual([Storage.Gpr(6), Storage.Gpr(7), Storage.Gpr(8), Storage.Gpr(9)])
+            && positional.PreservedVectors.SequenceEqual([Storage.Vec(6), Storage.Vec(7), Storage.Vec(8), Storage.Vec(9)]),
+            "保留寄存器事实保留");
+    }
+
+    private static CallingConvention PositionalConvention() => new()
+    {
+        StackPointer = Storage.Gpr(4),
+        FramePointer = Storage.Gpr(5),
+        ReturnLink = null,
+        ShadowSpaceSize = 32,
+        PositionalSlots = true,
+        NarrowArgumentExtension = NarrowIntegerExtension.ExtendedTo32,
+        NarrowReturnExtension = NarrowIntegerExtension.ExtendedTo32,
+        ResultBufferReturnedInIntegerResult = true,
+        PreservedIntegers = Enumerable.Range(6, 4).Select(Storage.Gpr).ToArray(),
+        PreservedVectors = Enumerable.Range(6, 4).Select(Storage.Vec).ToArray(),
+        IntegerArguments = Enumerable.Range(0, 4).Select(Storage.Gpr).ToArray(),
+        FloatArguments = Enumerable.Range(0, 4).Select(Storage.Vec).ToArray(),
+        IndirectResult = null,
+        IntegerResults = [Storage.Gpr(0)],
+        FloatResults = [Storage.Vec(0)],
+        Clobbered = [Storage.Gpr(0)],
+        LowHalfPreserved = [],
+    };
+
+    private static bool Throws(Action action)
+    {
+        try
+        {
+            action();
+            return false;
+        }
+        catch (NotSupportedException)
+        {
+            return true;
+        }
+    }
+}

@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using CallingConvention = System.Runtime.InteropServices.CallingConvention;
 
 namespace Cpp2CS.Tests.Execution;
 

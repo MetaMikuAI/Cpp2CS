@@ -1,8 +1,7 @@
 using Cpp2CS.Image;
-using Cpp2CS.Machine.Flow;
 using Cpp2CS.Runtime;
 
-namespace Cpp2CS.Machine.Lifting;
+namespace Cpp2CS.Contracts;
 
 /// <summary>按事实层给出的调用目标签名查询；未命中时返回 null。</summary>
 public interface ICallFacts

@@ -20,4 +20,7 @@ public static class RuntimeLayoutTable
 
     public static RuntimeStructLayout Get(TargetAbi targetAbi, string versionSeries = "2022.3") =>
         Get(versionSeries, targetAbi);
+
+    public static RuntimeStructLayout Get(TargetDataLayout dataLayout, string versionSeries = "2022.3") =>
+        Get(versionSeries, dataLayout.TargetAbi);
 }

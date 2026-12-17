@@ -25,6 +25,8 @@
     <ProjectReference Include="../Cpp2CS.Runtime/Cpp2CS.Runtime.csproj" />
 
     <ProjectReference Include="../Cpp2CS.Ir/Cpp2CS.Ir.csproj" />
+
+    <ProjectReference Include="../Cpp2CS.Contracts/Cpp2CS.Contracts.csproj" />
   </ItemGroup>
 
 </Project>

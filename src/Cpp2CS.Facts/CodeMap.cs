@@ -7,7 +7,7 @@ namespace Cpp2CS.Facts;
 /// 全量代码地图：函数边界（FDE 为主）、勘误补丁、PLT 桩、无 FDE 的被引用入口、可执行节空隙。
 /// 读取指令一律经 <see cref="Word"/>，它对勘误补丁位置返回原指令，使函数体在逻辑上恢复为链接前的指令序列。
 /// </summary>
-public sealed class CodeMap : Cpp2CS.Machine.Flow.ICodeMap
+public sealed class CodeMap : ICodeMap
 {
     private readonly (ImageSection Section, ReadOnlyMemory<byte> Bytes)[] code;
     private readonly CodeFunction[] functions;

@@ -323,6 +323,7 @@ public sealed class ProgramModel
 {
     public required ImageDocument Image { get; init; }
     public TargetAbi TargetAbi => Image.Format == BinaryFormat.Pe64 ? TargetAbi.Msvc : TargetAbi.Itanium;
+    public TargetDataLayout DataLayout => TargetDataLayout.For(Image);
     public required double MetadataVersion { get; init; }
     public required IReadOnlyList<AssemblyDef> Assemblies { get; init; }
     public required IReadOnlyList<TypeDef> Types { get; init; }

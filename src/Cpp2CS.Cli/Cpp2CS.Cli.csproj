@@ -15,6 +15,7 @@
     <ProjectReference Include="../Cpp2CS.Model/Cpp2CS.Model.csproj" />
     <ProjectReference Include="../Cpp2CS.Runtime/Cpp2CS.Runtime.csproj" />
     <ProjectReference Include="../Cpp2CS.Ir/Cpp2CS.Ir.csproj" />
+    <ProjectReference Include="../Cpp2CS.Contracts/Cpp2CS.Contracts.csproj" />
     <ProjectReference Include="../Cpp2CS.Managed/Cpp2CS.Managed.csproj" />
     <ProjectReference Include="../Cpp2CS.Machine/Cpp2CS.Machine.csproj" />
     <ProjectReference Include="../Cpp2CS.Facts/Cpp2CS.Facts.csproj" />

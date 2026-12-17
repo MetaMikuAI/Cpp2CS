@@ -5,14 +5,6 @@ namespace Cpp2CS.Machine.Ssa;
 
 using Storage = Cpp2CS.Ir.Storage;
 
-/// <summary>调用与返回的数据流约定：调用读取哪些存储、把结果写到哪里、破坏哪些存储。</summary>
-public interface ICallModel
-{
-    IReadOnlyList<Storage> Reads(Call call);
-    IReadOnlyList<Storage> Results(Call call);
-    IReadOnlyList<Storage> Clobbers(Call call);
-}
-
 /// <summary>不知道被调用者签名时的保守约定：读全部参数寄存器，写全部结果寄存器。</summary>
 public sealed class ConservativeCallModel(CallingConvention convention) : ICallModel
 {
