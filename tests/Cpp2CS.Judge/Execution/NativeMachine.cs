@@ -167,6 +167,9 @@ internal sealed partial class NativeMachine : IDisposable
         var start = entry ?? method.Method.Address;
         function = facts.Code.At(start) ?? throw new Unsupported("入口不在代码地图中");
         side = new NativeSide(world, platform);
+        side.BeforeWrite = CommitForWrite;
+        side.BeforeThrow = OnThrowObject;
+        pendingNews.Clear();
         tested = signature;
         testedReturnType = method.Method.ReturnType.Substitute(method.TypeArguments, method.MethodArguments);
         callees = calleesFromCil;
@@ -363,6 +366,7 @@ internal sealed partial class NativeMachine : IDisposable
 
     private void Finish()
     {
+        CommitAllPendingNew();
         var returned = tested.Return;
         if (returned is null) side.Return("void");
         else side.Return(string.Join(", ", side.World.Index.StructAbi.Observable(testedReturnType,
@@ -397,6 +401,7 @@ internal sealed partial class NativeMachine : IDisposable
         var locations = StructAbi.Arguments(signature);
         var rawArguments = locations.Select(a => ReadLocation(a)).ToArray();
         var arguments = world.Index.StructAbi.ObservableArguments(side, callee, types, rawArguments, out var argOffsets);
+        CommitForCall(rawArguments, arguments);
         if (side.RuntimeTypeReturn(callee, arguments) is { } reflected)
         {
             var reflectionResult = signature.Return ?? throw new Unsupported("反射方法没有返回位置");
@@ -512,10 +517,23 @@ internal sealed partial class NativeMachine : IDisposable
             }
             case HelperKind.ObjectNew:
             {
-                // Object::New → NewAllocSpecific：分配后、返回前对该类调用 Runtime::ClassInit（il2cpp_runtime_class_init）
+                // Object::New → NewAllocSpecific：分配后、返回前对该类调用 Runtime::ClassInit（il2cpp_runtime_class_init）。
+                // 非异常对象的事件与初始写入暂挂，到首次可观察使用时再提交，对齐 IL2CPP 先分配后求值构造实参的顺序。
                 var type = TypeOfKlass(Arg(0));
-                Result(side.New(type, (int)side.ReadValue(Arg(0) + RuntimeLayout.ClassInstanceSize, 4)));
-                side.RunClassConstructor(type);
+                var size = (int)side.ReadValue(Arg(0) + RuntimeLayout.ClassInstanceSize, 4);
+                if (side.IsException(type))
+                {
+                    Result(side.New(type, size));
+                    side.RunClassConstructor(type);
+                }
+                else
+                {
+                    var initial = new List<(ulong Address, byte Value)>();
+                    var address = side.NewPending(type, size, initial);
+                    var (cctorEvent, cctorWrites) = side.TriggerPendingClassConstructor(type);
+                    pendingNews.Add(new PendingNew(address, size, type, $"new {type}", initial, cctorEvent, cctorWrites));
+                    Result(address);
+                }
                 break;
             }
             case HelperKind.NewArray:

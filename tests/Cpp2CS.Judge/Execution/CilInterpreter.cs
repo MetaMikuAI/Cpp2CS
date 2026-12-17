@@ -381,15 +381,13 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                     stack.Push(StackValue.I8(side.Read64(array + RuntimeLayout.ArrayMaxLength)));
                     break;
                 }
-                // ECMA-335 III.4.9：ldelema 返回元素存储地址，仍检查 null、下标及精确元素类型。
+                // il2cpp 的数组元素取址（GetAddressAt）只做 null 与下标检查，不按请求的元素类型检查协变数组的实际元素类型。
                 case Code.Ldelema:
                 {
                     var type = context.Type((TypeReference)operand);
                     var position = Pop();
                     var array = Pop();
                     var address = Element(side, type, position, array);
-                    if (side.TypeOf(array.Bits) is not ArrayRef actual || !actual.Element.Equals(type))
-                        throw new CilThrow(Types.Corlib("System.ArrayTypeMismatchException"));
                     stack.Push(StackValue.O(address));
                     side.ArrayAccesses?.Add(instruction);
                     break;

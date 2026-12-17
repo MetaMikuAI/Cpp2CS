@@ -64,8 +64,8 @@ internal sealed partial class StructAbi
         }
     }
 
-    // final 方法不能被重写（ECMA-335 II.15.4.2.2），入口的方法体就是调用到达的方法体；实现接口的方法通常是这种。
-    private static bool Overridable(MethodDef method) => method.IsVirtual && (method.Attributes & System.Reflection.MethodAttributes.Final) == 0;
+    // 可重写方法（非 final 且所属类型未封闭）的入口不一定到达被调方法体；final 方法或封闭类型上的虚方法不会被覆盖。
+    private static bool Overridable(MethodDef method) => method.IsOverridable;
 
     private LiftedFunction? LiftCallee(ulong entry)
     {

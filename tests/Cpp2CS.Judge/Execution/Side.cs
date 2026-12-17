@@ -45,10 +45,82 @@ internal abstract partial class Side(World world)
     /// <summary>World 合成的初始字节：写入本侧内存，不记日志。</summary>
     public void Synthesized(ulong address, ReadOnlySpan<byte> bytes) => Store(address, bytes);
 
+    /// <summary>写内存前的观察回调（原生侧用于提交挂起的构造预分配）。</summary>
+    public Action<ulong, ReadOnlySpan<byte>>? BeforeWrite { get; set; }
+
     public void Write(ulong address, ReadOnlySpan<byte> bytes)
     {
+        BeforeWrite?.Invoke(address, bytes);
         Store(address, bytes);
         Log(address, bytes);
+    }
+
+    /// <summary>
+    /// 分配非异常堆对象但不记事件也不写入写入日志：事件与初始零填充、写 klass 的日志条目由调用方暂挂，
+    /// 在首次可观察使用时经 <see cref="CommitPending"/> 提交。内存立即就绪供原生代码使用。
+    /// </summary>
+    public ulong NewPending(TypeRef type, int size, List<(ulong Address, byte Value)> initial)
+    {
+        if (IsException(type)) throw new InvalidOperationException("异常对象不暂挂分配");
+        heapTop = (heapTop + 15) & ~15UL;
+        var address = heapTop;
+        heapTop += (ulong)size;
+        if (heapTop > World.HeapBase + World.HeapSize) throw new Unsupported("堆已满");
+        World.RegisterObject(address, type);
+        Store(address, new byte[size]);
+        for (var i = 0; i < size; i++)
+            if (World.Observable(address + (ulong)i)) initial.Add((address + (ulong)i, 0));
+        Span<byte> klass = stackalloc byte[8];
+        BinaryPrimitives.WriteUInt64LittleEndian(klass, World.Klass(type));
+        Store(address + RuntimeLayout.ObjectKlass, klass);
+        for (var i = 0; i < klass.Length; i++)
+            if (World.Observable(address + RuntimeLayout.ObjectKlass + (ulong)i))
+                initial.Add((address + RuntimeLayout.ObjectKlass + (ulong)i, klass[i]));
+        return address;
+    }
+
+    public void CommitPending(IReadOnlyList<(ulong Address, byte Value)> initial, string eventText,
+        string? cctorEvent = null, IReadOnlyList<(ulong Address, byte Value)>? cctorWrites = null)
+    {
+        void Append(IReadOnlyList<(ulong Address, byte Value)> entries)
+        {
+            foreach (var (address, value) in entries)
+            {
+                if (!World.Observable(address)) continue;
+                written[address] = value;
+                if (log.Count >= LogLimit) throw new Unsupported("写入记录超过上限");
+                log.Add((address, value));
+            }
+        }
+        Append(initial);
+        Event(eventText);
+        if (cctorEvent is not null)
+        {
+            Event(cctorEvent);
+            if (cctorWrites is not null) Append(cctorWrites);
+        }
+    }
+
+    /// <summary>
+    /// 立即完成类初始化状态转换但不记日志与事件：类初始化的观察事件与标志写入随挂起的构造预分配一起提交。
+    /// 类已经初始化时不返回事件。
+    /// </summary>
+    public (string? Event, List<(ulong Address, byte Value)> Writes) TriggerPendingClassConstructor(TypeRef type)
+    {
+        if (!World.Uninitialized(type) || !initialized.Add(type)) return (null, []);
+        var klass = World.Klass(type);
+        var writes = new List<(ulong Address, byte Value)>();
+        void SilentWrite(ulong address)
+        {
+            Span<byte> bytes = stackalloc byte[4];
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes, 1);
+            Store(address, bytes);
+            for (var i = 0; i < bytes.Length; i++)
+                if (World.Observable(address + (ulong)i)) writes.Add((address + (ulong)i, bytes[i]));
+        }
+        SilentWrite(klass + RuntimeLayout.ClassCctorStarted);
+        SilentWrite(klass + RuntimeLayout.ClassCctorFinishedOrNoCctor);
+        return ($"cctor {type}", writes);
     }
 
     protected void Log(ulong address, ReadOnlySpan<byte> bytes)
@@ -152,10 +224,22 @@ internal abstract partial class Side(World world)
     public ulong ExceptionObject(TypeRef type) => New(type, (type is DefinitionRef definition ? World.Index.Facts.Layouts.Of(definition) : null)?.InstanceSize
         ?? throw new Unsupported($"异常类型 {type} 缺少布局"));
 
+    public Action<ulong>? BeforeThrow { get; set; }
+
     public void ThrowObject(ulong value)
     {
-        Event($"throw {TypeOf(value)} @0x{value:x}");
-        Result = $"throw @0x{value:x}";
+        BeforeThrow?.Invoke(value);
+        var type = TypeOf(value);
+        if (InExceptionRegion(value))
+        {
+            Event($"throw {type}");
+            Result = $"throw {type}";
+        }
+        else
+        {
+            Event($"throw {type} @0x{value:x}");
+            Result = $"throw @0x{value:x}";
+        }
     }
 
     public static bool IsGenericInstance(MethodRef method) => method.TypeArguments.Count > 0 || method.MethodArguments.Count > 0;
