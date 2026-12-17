@@ -22,6 +22,7 @@ internal static class IdiomPipeline
     private static readonly Rule[] Table =
     [
         new("metadata", Metadata),
+        new("interface.flatten", s => SharedInterfaceTails.FlattenSharedLookups(s.function, c => c.Op is null && s.owner.HelperOf(c)?.Kind == HelperKind.InterfaceLookup)),
         new("interface.tails", s => SharedInterfaceTails.Run(s.function, c => c.Op is null && s.owner.HelperOf(c)?.Kind == HelperKind.InterfaceLookup, s.Fresh)),
         new("indirect.tails", s => MergedIndirectTails.Run(s.function)),
         new("interface.dispatch", s => s.InterfaceDispatch()),

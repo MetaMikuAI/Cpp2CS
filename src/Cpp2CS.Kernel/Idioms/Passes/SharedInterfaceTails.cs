@@ -42,6 +42,121 @@ internal static class SharedInterfaceTails
                     && pointer.Sources.All(Pointer) || MergedClass(merge, call.Target))));
     }
 
+    /// <summary>
+    /// 把接口查找两臂上只做合流/定义的块展开到各入边。clang 会把多个槽位的查找快慢路径先合并成多层 φ，
+    /// 再汇到共同尾部；展开这些纯合流块后，每个槽位各自成为一条与现有尾部拆分规则同形的路径。
+    /// 只展开其定义流向查找实参或间接调用目标的块，用数据流确定范围。
+    /// </summary>
+    internal static bool FlattenSharedLookups(MachineFunction function, Func<Call, bool> isLookup)
+    {
+        var definitions = function.Blocks.SelectMany(b => b.Statements).OfType<Define>().ToDictionary(d => d.Target, d => d.Value);
+        var phis = function.Blocks.SelectMany(b => b.Statements).OfType<Phi>().ToDictionary(p => p.Target);
+        bool SingleSlot(Expr value, HashSet<Variable> active, out ulong slot)
+        {
+            slot = 0;
+            switch (value)
+            {
+                case Const { Value: <= ushort.MaxValue } constant:
+                    slot = constant.Value;
+                    return true;
+                case Ir.Convert { Kind: ConvKind.Truncate or ConvKind.ZeroExtend or ConvKind.SignExtend } converted:
+                    return SingleSlot(converted.Operand, active, out slot);
+                case Use use:
+                    if (!active.Add(use.Variable)) return false;
+                    bool ok;
+                    if (definitions.TryGetValue(use.Variable, out var definition))
+                        ok = SingleSlot(definition, active, out slot);
+                    else if (!phis.TryGetValue(use.Variable, out var phi) || phi.Sources.Length == 0)
+                        ok = false;
+                    else
+                    {
+                        ulong? first = null;
+                        ok = true;
+                        foreach (var source in phi.Sources)
+                        {
+                            if (source is null || !SingleSlot(new Use(source, phi.Target.Width), active, out slot))
+                            {
+                                ok = false;
+                                break;
+                            }
+                            if (first is null) first = slot;
+                            else if (first != slot)
+                            {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        slot = first ?? 0;
+                        ok &= first is not null;
+                    }
+                    active.Remove(use.Variable);
+                    return ok;
+                default:
+                    return false;
+            }
+        }
+        // 只有慢路径调用点的槽位不是单一常量（多个槽位合并到同一查找）时才需要展开；
+        // 单槽位模板由 interface.dispatch 直接处理，展开其合流块反而破坏该规则依赖的形状。
+        if (!function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Any(c => isLookup(c)
+            && c.Arguments.Length >= 3 && !SingleSlot(c.Arguments[2], [], out _))) return false;
+        var changed = false;
+        for (var round = 0; round < 8; round++)
+        {
+            var tainted = TaintedVariables(function, isLookup);
+            if (!TailDuplication.Run(function, merge => merge.Predecessors.Count > 1
+                && merge.Statements.All(s => s is Phi or Define or Jump or Nop)
+                && merge.Statements.OfType<Phi>().Any()
+                && merge.Statements.Any(s => s switch
+                {
+                    Phi phi => tainted.Contains(phi.Target),
+                    Define define => tainted.Contains(define.Target),
+                    _ => false,
+                }))) break;
+            changed = true;
+        }
+        return changed;
+    }
+
+    /// <summary>从接口查找实参与未解析间接调用的目标/实参反向追踪，收集定义流经的变量。</summary>
+    private static HashSet<Variable> TaintedVariables(MachineFunction function, Func<Call, bool> isLookup)
+    {
+        var deps = new Dictionary<Variable, (Expr? Value, Variable[] Sources)>();
+        foreach (var block in function.Blocks)
+            foreach (var statement in block.Statements)
+                switch (statement)
+                {
+                    case Define define:
+                        deps[define.Target] = (define.Value, []);
+                        break;
+                    case Phi phi:
+                        deps[phi.Target] = (null, phi.Sources.OfType<Variable>().ToArray());
+                        break;
+                    case Call call:
+                        var inputs = ExprMap.Operands(call).SelectMany(ExprMap.Walk).OfType<Use>().Select(u => u.Variable).Distinct().ToArray();
+                        foreach (var defined in call.Defines.OfType<Variable>()) deps[defined] = (null, inputs);
+                        break;
+                }
+        var tainted = new HashSet<Variable>();
+        var pending = new Queue<Variable>();
+        void Add(Variable variable)
+        {
+            if (tainted.Add(variable)) pending.Enqueue(variable);
+        }
+        foreach (var statement in function.Blocks.SelectMany(b => b.Statements).OfType<Call>())
+            if (isLookup(statement) || statement is { Op: null, Kind: CallKind.Indirect or CallKind.TailIndirect })
+                foreach (var variable in new[] { statement.Target }.Concat(statement.Arguments)
+                    .SelectMany(ExprMap.Walk).OfType<Use>().Select(u => u.Variable))
+                    Add(variable);
+        while (pending.TryDequeue(out var variable))
+            if (deps.TryGetValue(variable, out var definition))
+            {
+                if (definition.Value is { } value)
+                    foreach (var used in ExprMap.Walk(value).OfType<Use>()) Add(used.Variable);
+                foreach (var source in definition.Sources) Add(source);
+            }
+        return tainted;
+    }
+
     internal static bool Run(MachineFunction function, Func<Call, bool> isLookup, Func<int, Variable> fresh)
     {
         var changed = false;
