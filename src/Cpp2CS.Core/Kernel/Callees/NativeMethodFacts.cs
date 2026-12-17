@@ -2,7 +2,9 @@ using Cpp2CS.Ir;
 using Cpp2CS.Idioms;
 using Cpp2CS.Machine.Lifting;
 
-namespace Cpp2CS.Facts.Derived;
+using Cpp2CS.Facts;
+
+namespace Cpp2CS.Kernel.Callees;
 
 /// <summary>原生函数形状与身份的派生事实；缓存仅在单个恢复器实例内复用。</summary>
 internal sealed partial class NativeMethodFacts(ProgramFacts facts, FunctionLifter lifter, IdiomRewriter rewriter)

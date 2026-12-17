@@ -3,7 +3,7 @@ using Cpp2CS.Machine.Flow;
 using Cpp2CS.Idioms;
 using Cpp2CS.Ir;
 
-namespace Cpp2CS.Facts.Derived;
+namespace Cpp2CS.Kernel.Callees;
 
 internal sealed partial class NativeMethodFacts
 {

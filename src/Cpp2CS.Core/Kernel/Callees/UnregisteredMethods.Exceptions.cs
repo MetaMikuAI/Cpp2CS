@@ -1,6 +1,8 @@
 using System.Text;
 
-namespace Cpp2CS.Facts.Derived;
+using Cpp2CS.Facts;
+
+namespace Cpp2CS.Kernel.Callees;
 
 public static partial class UnregisteredInference
 {

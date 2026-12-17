@@ -32,7 +32,7 @@ internal static class UnregisteredFactsCache
         if (fixedFile is null && (directory.Length == 0 || directory.Equals("off", StringComparison.OrdinalIgnoreCase)))
         {
             log?.Invoke("未注册事实缓存：禁用");
-            return Cpp2CS.Facts.Derived.UnregisteredInference.Build(facts.Base, log);
+            return Cpp2CS.Kernel.Callees.UnregisteredInference.Build(facts.Base, log);
         }
         var key = Key(facts.Model.Image.Sha256, HashFile(metadata), fixedFile is null ? Implementation.Value : "fixed-facts-v1",
             RuntimeInformation.FrameworkDescription + "/" + RuntimeInformation.ProcessArchitecture + "/frame-slots=" + facts.Options.PromoteFrameSlots);
@@ -50,7 +50,7 @@ internal static class UnregisteredFactsCache
             return restored;
         }
         log?.Invoke("未注册事实缓存：未命中，重新分析");
-        var result = Cpp2CS.Facts.Derived.UnregisteredInference.Build(facts.Base, log);
+        var result = Cpp2CS.Kernel.Callees.UnregisteredInference.Build(facts.Base, log);
         Write(path, key, result.Capture(facts.Base), log);
         return result;
     }

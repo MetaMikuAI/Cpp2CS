@@ -1,5 +1,4 @@
 using Cpp2CS.Ir;
-using Cpp2CS.Facts;
 
 namespace Cpp2CS.Machine.Lifting;
 

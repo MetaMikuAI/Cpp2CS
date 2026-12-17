@@ -1,6 +1,8 @@
 using Cpp2CS.Ir;
 
-namespace Cpp2CS.Facts;
+namespace Cpp2CS.Machine.Arm64;
+
+using Storage = Cpp2CS.Ir.Storage;
 
 /// <summary>异常事实所需的寄存器来源解码；未知编码使整个路径无法证明。</summary>
 internal static class A64ValueFlow

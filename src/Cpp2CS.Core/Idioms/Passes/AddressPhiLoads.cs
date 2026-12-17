@@ -95,7 +95,7 @@ internal static class AddressPhiLoads
                         && phis.ContainsKey(pointer.Variable)) reading = true;
                     else if (reading || statement is not Call { Op.Kind: OpKind.NullCheck or OpKind.BoundsCheck, Defines.Length: 0 }
                         && (statement is not Define length || Unwrap(length.Value) is not Load
-                        { Width: 32, Address: Binary { Op: BinOp.Add, Right: Const { Value: Facts.RuntimeLayout.ArrayMaxLength } } }))
+                        { Width: 32, Address: Binary { Op: BinOp.Add, Right: Const { Value: RuntimeLayout.ArrayMaxLength } } }))
                     { done = true; break; }
                     prefix.Add((current, statement));
                     if (prefix.Count >= 16) { done = true; break; }

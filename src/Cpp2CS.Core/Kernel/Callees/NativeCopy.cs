@@ -1,6 +1,6 @@
 using Cpp2CS.Facts;
 
-namespace Cpp2CS.Facts.Derived;
+namespace Cpp2CS.Kernel.Callees;
 
 /// <summary>完整指令副本匹配；分支保留内外目标，其余指令逐字一致，不消除返回值计算。</summary>
 internal static class NativeCopy

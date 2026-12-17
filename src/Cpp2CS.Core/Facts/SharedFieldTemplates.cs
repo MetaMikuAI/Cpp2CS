@@ -7,7 +7,9 @@ namespace Cpp2CS.Facts;
 public static class SharedFieldTemplates
 {
     /// <summary>写入位宽（64 或 32）；按指针复制时为 -1；不是这种模板时为 0。</summary>
-    public static int WriteWidth(ProgramFacts facts, ulong address)
+    public static int WriteWidth(ProgramFacts facts, ulong address) => WriteWidth(facts.Base, address);
+
+    public static int WriteWidth(BaseFacts facts, ulong address)
     {
         uint W(int offset) => facts.Code.Word(address + (uint)offset) ?? 0;
         ulong Target(int offset) => A64.Imm26Target(W(offset), address + (uint)offset);

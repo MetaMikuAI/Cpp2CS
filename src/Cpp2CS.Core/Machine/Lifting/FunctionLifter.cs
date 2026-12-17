@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using Cpp2CS.Facts;
 using Cpp2CS.Machine.Flow;
 using Cpp2CS.Image;
 using Cpp2CS.Ir;
@@ -25,23 +24,21 @@ public sealed record LiftedFunction(MachineFunction Function, IReadOnlyList<stri
 /// </summary>
 public sealed class FunctionLifter
 {
-    private readonly ProgramFacts facts;
+    private readonly IFunctionFacts facts;
     private readonly CfgBuilder cfg;
     private readonly ICallModel calls;
     private readonly FactsCallModel knownCalls;
     private readonly ImageSection? got;
     private readonly ImageSection[] constant;
 
-    public FunctionLifter(BaseFacts facts, ICallModel? calls = null) : this(new ProgramFacts(facts, new()), calls) { }
-
-    public FunctionLifter(ProgramFacts facts, ICallModel? calls = null)
+    public FunctionLifter(IFunctionFacts facts, ICallModel? calls = null)
     {
         this.facts = facts;
         Machine = new Arm64Machine(facts.Code);
         cfg = new CfgBuilder(Machine, facts.Code);
         knownCalls = new FactsCallModel(facts, Machine.Convention);
         this.calls = calls ?? knownCalls;
-        var image = facts.Model.Image;
+        var image = facts.Image;
         got = image.Section(".got");
         constant = image.Sections.Where(s => (s.Flags & 1) == 0 && !s.Executable && s.Type == 1 /* SHT_PROGBITS */ && s.Name != ".got").ToArray();
     }
@@ -78,22 +75,22 @@ public sealed class FunctionLifter
 
     private bool OutlinedHelperShape(ulong target)
     {
-        if (facts.Code.RegionOf(target) is not (CodeRegion.Managed or CodeRegion.Runtime) || facts.Helpers.At(target) is { Kind: not HelperKind.Unknown } || knownCalls.Signature(target) is not null
+        if (facts.Code.RegionOf(target) is not (CodeRegion.Managed or CodeRegion.Runtime) || facts.HelperKindAt(target) is not HelperKind.Unknown || knownCalls.Signature(target) is not null
             || facts.Code.At(target) is not { ExceptionRegions.Length: 0, Size: <= OutlinedHelperBytes } range || range.Start != target
-            || SharedFieldTemplates.WriteWidth(facts, target) != 0) return false;
+            || facts.SharedFieldTemplateWidth(target) != 0) return false;
         for (var pc = range.Start; pc < range.End; pc += 4)
             if (facts.Code.Word(pc) is not { } word || A64.IsAdrp(word)) return false;
         var inner = cfg.Build(target);
         if (inner.Problems.Count > 0) return false;
         var called = inner.Blocks.SelectMany(b => b.Statements).OfType<Call>().ToArray();
-        return called.Length > 0 && called.All(c => c.Target is Const callee && facts.Helpers.At(callee.Value)?.Kind
+        return called.Length > 0 && called.All(c => c.Target is Const callee && facts.HelperKindAt(callee.Value)
             is HelperKind.WriteBarrier or HelperKind.IsInst or HelperKind.Throw or HelperKind.GetException or HelperKind.Raise);
     }
 
     private bool ClosureShape(ulong target)
     {
         // lambda 这类模板实例由 clang 放在 .text，与 libil2cpp 同段，不能按代码区区分；已知的 helper 和导入都不算。
-        if (facts.Code.RegionOf(target) is not (CodeRegion.Managed or CodeRegion.Runtime) || facts.Helpers.At(target) is { Kind: not HelperKind.Unknown } || knownCalls.Signature(target) is not null
+        if (facts.Code.RegionOf(target) is not (CodeRegion.Managed or CodeRegion.Runtime) || facts.HelperKindAt(target) is not HelperKind.Unknown || knownCalls.Signature(target) is not null
             || facts.Code.At(target) is not { } range || range.Start != target) return false;
         // 副本只重命名通用寄存器；改写 d8-d15 的函数不展开。
         if (cfg.Build(target).Blocks.SelectMany(b => b.Statements).OfType<Assign>().Any(a => a.Target.Bank == Bank.Vec && a.Target.Index is >= 8 and <= 15)) return false;
@@ -132,7 +129,7 @@ public sealed class FunctionLifter
     }
 
     /// <summary>是否做帧槽提升（默认是）；环境变量 CPP2CS_FRAME_SLOTS=off 时关闭，用于对比与排查。</summary>
-    public bool PromoteFrameSlots => facts.Options.PromoteFrameSlots;
+    public bool PromoteFrameSlots => facts.PromoteFrameSlots;
 
     public Arm64Machine Machine { get; }
     public ICallModel Calls => calls;
@@ -189,7 +186,7 @@ public sealed class FunctionLifter
     /// <summary>常量内存 address 处 width 位的值；不是常量内存返回 null。</summary>
     public ulong? ConstantAt(ulong address, int width)
     {
-        var image = facts.Model.Image;
+        var image = facts.Image;
         if (got is not null && got.Contains(address))
             return width == 64 && (address & 7) == 0 ? image.RelocatedPointer(address) : null;
         if (width is not (8 or 16 or 32 or 64)) return null;

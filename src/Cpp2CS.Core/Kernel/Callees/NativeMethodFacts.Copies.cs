@@ -2,7 +2,7 @@ using Cpp2CS.Facts;
 using Cpp2CS.Ir;
 using Cpp2CS.Machine.Lifting;
 
-namespace Cpp2CS.Facts.Derived;
+namespace Cpp2CS.Kernel.Callees;
 
 internal sealed partial class NativeMethodFacts
 {

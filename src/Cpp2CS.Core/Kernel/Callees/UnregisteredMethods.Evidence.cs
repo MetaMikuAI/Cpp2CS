@@ -1,9 +1,11 @@
 using Cpp2CS.Idioms;
 using Cpp2CS.Ir;
 using Cpp2CS.Machine.Lifting;
-using static Cpp2CS.Facts.UnregisteredMethods;
+using static Cpp2CS.Kernel.Callees.UnregisteredMethods;
 
-namespace Cpp2CS.Facts.Derived;
+using Cpp2CS.Facts;
+
+namespace Cpp2CS.Kernel.Callees;
 
 public static partial class UnregisteredInference
 {

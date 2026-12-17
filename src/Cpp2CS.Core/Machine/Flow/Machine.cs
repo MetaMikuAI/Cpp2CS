@@ -1,5 +1,4 @@
 using Cpp2CS.Machine.Arm64;
-using Cpp2CS.Facts;
 using Cpp2CS.Image;
 using Cpp2CS.Ir;
 
@@ -33,12 +32,12 @@ public interface IMachine
     int Lift(ulong address, List<Stmt> output);
 }
 
-/// <summary>ARM64 机器：指令字经 <see cref="CodeMap.Word"/> 读取，勘误 843419 补丁位置得到的是链接前的原指令。</summary>
-public sealed class Arm64Machine(CodeMap code) : IMachine
+/// <summary>ARM64 机器：指令字经 <see cref="ICodeMap.Word"/> 读取，勘误 843419 补丁位置得到的是链接前的原指令。</summary>
+public sealed class Arm64Machine(ICodeMap code) : IMachine
 {
     public Cpp2CS.Model.Architecture Architecture => Cpp2CS.Model.Architecture.Arm64;
     public ImageDocument Image => Code.Image;
-    public CodeMap Code { get; } = code;
+    public ICodeMap Code { get; } = code;
 
     public CallingConvention Convention { get; } = new()
     {

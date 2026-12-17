@@ -2,7 +2,6 @@ using System.Collections.Concurrent;
 using Cpp2CS.Calls;
 using Cpp2CS.Diagnostics;
 using Cpp2CS.Facts;
-using Cpp2CS.Facts.Derived;
 using Cpp2CS.Idioms;
 using Cpp2CS.Ir;
 using Cpp2CS.Machine.Flow;

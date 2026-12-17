@@ -5,7 +5,6 @@ namespace Cpp2CS.Facts;
 
 /// <summary>经指针实参对被指内存的访问。</summary>
 [Flags]
-public enum MemoryAccess : byte { None = 0, Read = 1, Write = 2, ReadWrite = Read | Write }
 
 /// <summary>托管值跨调用边界的方式。</summary>
 public enum Transfer : byte

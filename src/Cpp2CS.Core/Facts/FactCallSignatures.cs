@@ -1,0 +1,90 @@
+using Cpp2CS.Ir;
+using Cpp2CS.Machine.Lifting;
+
+namespace Cpp2CS.Facts;
+
+using Storage = Cpp2CS.Ir.Storage;
+
+/// <summary>按事实层事实计算调用目标读取与写出的存储单元；结果由调用方的缓存持有。</summary>
+internal static class FactCallSignatures
+{
+    private static Storage X(int i) => Storage.Gpr(i);
+
+    internal static CallSignature? Resolve(ProgramFacts facts, ulong target) =>
+        Resolve(facts.Base, facts.AdjustorTargets, facts.Unregistered, target);
+
+    internal static CallSignature? Resolve(BaseFacts facts, ulong target) =>
+        Resolve(facts, EmptyFactTables.Adjustors, EmptyFactTables.Unregistered, target);
+
+    /// <summary>
+    /// helper 原型（libil2cpp 2022.3 codegen/il2cpp-codegen.h 与 vm 导出）：
+    /// InitMetadata(uintptr_t* slot) → 槽位的值；InitializedTypeInfo(klass) → klass；il2cpp_runtime_class_init(klass)；
+    /// NullCheck(obj)（未内联的判空）；il2cpp_object_new(klass) → obj；il2cpp_array_new_specific(klass, length) → array；il2cpp_value_box(klass, data) → obj；
+    /// IsInst(obj, klass) → obj；il2cpp_class_is_assignable_from(klass, oklass) → bool；il2cpp_gc_wbarrier_set_field 的写屏障(ptr, value)；
+    /// 接口慢路径(obj, klass, slot) → VirtualInvokeData*；il2cpp_raise_exception(ex, lastManagedFrame)；Rethrow(ex)；
+    /// InitMethodRgctx(method) → method；dmb 屏障无参数。其余 helper 退回保守约定。
+    /// </summary>
+    private static CallSignature? Helper(RuntimeHelper helper) => helper.Kind switch
+    {
+        // vm::MetadataCache::InitializeRuntimeMetadata(uintptr_t*) 返回槽位初始化之后的值；两个包装都保留 x0（一个加 dmb 后返回，一个直接尾调用）
+        HelperKind.InitMetadata => new([X(0)], [X(0)], "helper"),
+        HelperKind.InitializedTypeInfo or HelperKind.ObjectNew or HelperKind.InitMethodRgctx => new([X(0)], [X(0)], "helper"),
+        HelperKind.ClassInit or HelperKind.NullCheck => new([X(0)], [], "helper"),
+        HelperKind.NewArray or HelperKind.Box or HelperKind.IsInst or HelperKind.IsAssignableFrom => new([X(0), X(1)], [X(0)], "helper"),
+        HelperKind.WriteBarrier => new([X(0), X(1)], [], "helper"),
+        HelperKind.InterfaceLookup => new([X(0), X(1), X(2)], [X(0)], "helper"),
+        HelperKind.Raise => new([X(0), X(1)], [], "helper"),
+        HelperKind.Rethrow => new([X(0)], [], "helper"),
+        HelperKind.Throw => new([], [], "helper"),
+        HelperKind.GetException => new([], [X(0)], "helper"),
+        HelperKind.MemoryBarrier => new([], [], "helper"),
+        HelperKind.CompareExchangeReference => new([X(0), X(1), X(2)], [X(0)], "helper"),
+        HelperKind.ReadByteArray => new([X(0), X(1)], [X(0)], "native-array-read"),
+        HelperKind.GenericHasValue => new([X(0), X(1)], [X(0)], "generic-value-check"),
+        HelperKind.ConstrainedCall => new([X(0), X(1), X(2), X(3), X(4), X(5)], [], "constrained-call"),
+        HelperKind.UnboxAny => new([X(0), X(1), X(2)], [X(0)], "unbox-any"),
+        HelperKind.Import => helper.Detail switch
+        {
+            "memcpy" or "memmove" or "memset" => new([X(0), X(1), X(2)], [X(0)], "libc"),
+            "__stack_chk_fail" => new([], [], "libc"),
+            "modf" => new([X(0), Storage.Vec(0)], [Storage.Vec(0)], "libm"),
+            "sincosf" => new([X(0), X(1), Storage.Vec(0)], [], "libm"),
+            var symbol when MathImportSignature.Find(symbol) is { } signature =>
+                new(Enumerable.Range(0, signature.Parameters.Length).Select(signature.Register).ToArray(), [Storage.Vec(0)], "libm"),
+            "__cxa_begin_catch" => new([X(0)], [X(0)], "libc++abi"),
+            "__cxa_end_catch" => new([], [], "libc++abi"),
+            _ => null,
+        },
+        _ => null,
+    };
+
+    private static CallSignature? Resolve(BaseFacts facts, IAdjustorFacts adjustors, IUnregisteredFacts unregistered, ulong target)
+    {
+        var abi = new ManagedAbi(facts.Layouts);
+        CallSignature? signature = null;
+        if (adjustors.At(target) is { } adjusted && abi.Classify(adjusted.Method, out _) is { } adjustedSignature)
+            signature = new(adjustedSignature.Reads, adjustedSignature.Results, "registered-adjustor-target") { MethodInfo = adjustedSignature.MethodInfo?.Register };
+        else if (unregistered.At(target) is { } identity)
+            signature = new(identity.Abi.Reads, identity.Abi.Results, "inferred-definition") { MethodInfo = identity.Abi.MethodInfo?.Register };
+        else if (facts.Helpers.At(target) is { } helper) signature = Helper(helper);
+        else
+        {
+            foreach (var entry in facts.EntriesAt(target))
+            {
+                if (entry.Kind == EntryKind.Invoker)
+                {
+                    // void (*InvokerMethod)(Il2CppMethodPointer, const MethodInfo*, void* obj, void** args, void* returnValue)
+                    signature = new([X(0), X(1), X(2), X(3), X(4)], [], "invoker");
+                    break;
+                }
+                if (entry is { Method: { } method, Kind: EntryKind.Method or EntryKind.GenericMethod or EntryKind.AdjustorThunk or EntryKind.GenericAdjustorThunk }
+                    && abi.Classify(method, out _) is { } classified)
+                {
+                    signature = new(classified.Reads, classified.Results, "metadata") { MethodInfo = classified.MethodInfo?.Register };
+                    break;
+                }
+            }
+        }
+        return signature;
+    }
+}

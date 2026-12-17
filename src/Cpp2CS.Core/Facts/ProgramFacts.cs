@@ -1,14 +1,16 @@
-using Cpp2CS.Facts.Derived;
+using Cpp2CS.Image;
+using Cpp2CS.Machine.Flow;
+using Cpp2CS.Machine.Lifting;
+using Cpp2CS.Runtime;
 
 namespace Cpp2CS.Facts;
 
 /// <summary>基础事实与派生事实的只读组合；初始化转发保留构造兼容性。</summary>
-public sealed class ProgramFacts
+public sealed class ProgramFacts : IFunctionFacts
 {
     public BaseFacts Base { get; private set; } = new();
-    public DerivedFacts Derived { get; private set; } = new();
     public ProgramFacts() { }
-    public ProgramFacts(BaseFacts basis, DerivedFacts derived) { Base = basis; Derived = derived; }
+    public ProgramFacts(BaseFacts basis) { Base = basis; }
     public ProgramModel Model { get => Base.Model; init => Base = Base with { Model = value }; }
     public CodeMap Code { get => Base.Code; init => Base = Base with { Code = value }; }
     public CodeScan Scan { get => Base.Scan; init => Base = Base with { Scan = value }; }
@@ -19,7 +21,14 @@ public sealed class ProgramFacts
     public FactChecks Checks { get => Base.Checks; init => Base = Base with { Checks = value }; }
     public IReadOnlyDictionary<string, double> Timings { get => Base.Timings; init => Base = Base with { Timings = value }; }
     public Cpp2CS.Options.RecoveryOptions Options { get => Base.Options; init => Base = Base with { Options = value }; }
-    public UnregisteredMethods Unregistered { get => Derived.Unregistered; init => Derived = Derived with { Unregistered = value }; }
-    public AdjustorTargets AdjustorTargets => Derived.AdjustorTargets;
+    public IUnregisteredFacts Unregistered { get; init; } = EmptyFactTables.Unregistered;
+    public IAdjustorFacts AdjustorTargets { get; init; } = EmptyFactTables.Adjustors;
     public CodeEntry[] EntriesAt(ulong address) => Base.EntriesAt(address);
+
+    ICodeMap IFunctionFacts.Code => Base.Code;
+    ImageDocument IFunctionFacts.Image => Base.Model.Image;
+    bool IFunctionFacts.PromoteFrameSlots => Base.Options.PromoteFrameSlots;
+    HelperKind IFunctionFacts.HelperKindAt(ulong address) => Base.Helpers.At(address)?.Kind ?? HelperKind.Unknown;
+    int IFunctionFacts.SharedFieldTemplateWidth(ulong address) => SharedFieldTemplates.WriteWidth(Base, address);
+    CallSignature? ICallFacts.ResolveSignature(ulong target) => FactCallSignatures.Resolve(this, target);
 }

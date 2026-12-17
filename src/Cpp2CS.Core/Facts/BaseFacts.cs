@@ -1,7 +1,12 @@
 
+using Cpp2CS.Image;
+using Cpp2CS.Machine.Flow;
+using Cpp2CS.Machine.Lifting;
+using Cpp2CS.Runtime;
+
 namespace Cpp2CS.Facts;
 
-public sealed record BaseFacts
+public sealed record BaseFacts : IFunctionFacts
 {
     public ProgramModel Model { get; init; } = null!;
     public CodeMap Code { get; init; } = null!;
@@ -14,4 +19,11 @@ public sealed record BaseFacts
     public IReadOnlyDictionary<string, double> Timings { get; init; } = null!;
     public Cpp2CS.Options.RecoveryOptions Options { get; init; } = new();
     public CodeEntry[] EntriesAt(ulong address) => Registrations.At(address);
+
+    ICodeMap IFunctionFacts.Code => Code;
+    ImageDocument IFunctionFacts.Image => Model.Image;
+    bool IFunctionFacts.PromoteFrameSlots => Options.PromoteFrameSlots;
+    HelperKind IFunctionFacts.HelperKindAt(ulong address) => Helpers.At(address)?.Kind ?? HelperKind.Unknown;
+    int IFunctionFacts.SharedFieldTemplateWidth(ulong address) => SharedFieldTemplates.WriteWidth(this, address);
+    CallSignature? ICallFacts.ResolveSignature(ulong target) => FactCallSignatures.Resolve(this, target);
 }

@@ -1,9 +1,8 @@
-namespace Cpp2CS.Facts.Derived;
+using Cpp2CS.Facts;
 
-/// <summary>注册的非泛型值类型调整桩经精确跳转指明的方法体；身份来自注册表。</summary>
-public sealed record AdjustorTarget(ulong Address, MethodRef Method, IReadOnlyList<CodeEntry> Thunks);
+namespace Cpp2CS.Kernel.Callees;
 
-public sealed class AdjustorTargets
+public sealed class AdjustorTargets : IAdjustorFacts
 {
     public static AdjustorTargets Empty { get; } = new([]);
     private readonly Dictionary<ulong, AdjustorTarget> targets;

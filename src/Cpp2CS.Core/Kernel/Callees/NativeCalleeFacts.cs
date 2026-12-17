@@ -2,7 +2,9 @@ using Cpp2CS.Ir;
 using Cpp2CS.Idioms;
 using Cpp2CS.Machine.Flow;
 
-namespace Cpp2CS.Facts.Derived;
+using Cpp2CS.Facts;
+
+namespace Cpp2CS.Kernel.Callees;
 
 /// <summary>按恢复器实例缓存的原生输入证明；递归中的结果保持未知。</summary>
 internal sealed class NativeCalleeFacts(ProgramFacts facts, bool recoverUnusedInputs)

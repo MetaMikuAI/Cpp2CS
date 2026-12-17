@@ -89,14 +89,14 @@ public sealed class IdiomResult
 /// </summary>
 public sealed class IdiomRewriter(ProgramFacts facts)
 {
-    public IdiomRewriter(BaseFacts facts) : this(new ProgramFacts(facts, new())) { }
+    public IdiomRewriter(BaseFacts facts) : this(new ProgramFacts(facts)) { }
     internal readonly ProgramFacts facts = facts;
     internal readonly ImageSection[] guardSections = facts.Model.Image.Sections
         .Where(s => (s.Flags & 1) != 0 && !s.Executable && s.Name != ".got").ToArray();
     internal readonly ManagedAbi abi = new(facts.Layouts);
     internal readonly Cpp2CS.Machine.Lifting.FactsCallModel calls = new(facts, new Arm64Machine(facts.Code).Convention);
-    private Cpp2CS.Facts.Derived.NativeCalleeFacts? nativeCallees;
-    internal Cpp2CS.Facts.Derived.NativeCalleeFacts NativeCallees => nativeCallees ??= new(facts, RecoverUnusedInputs);
+    private NativeCalleeFacts? nativeCallees;
+    internal NativeCalleeFacts NativeCallees => nativeCallees ??= new(facts, RecoverUnusedInputs);
     private Cpp2CS.Recovery.Calls.CallShapes? shapes;
     internal Cpp2CS.Recovery.Calls.CallShapes Shapes => shapes ??= new(facts, abi, (_, _) => false);
     private Cpp2CS.Recovery.Calls.CallMemoryEffects? callEffects;

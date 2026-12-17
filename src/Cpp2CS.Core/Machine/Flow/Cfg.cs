@@ -1,4 +1,3 @@
-using Cpp2CS.Facts;
 using Cpp2CS.Image;
 using Cpp2CS.Ir;
 
@@ -165,9 +164,9 @@ public sealed class CfgBuilder
     private const ulong Synthetic = 1UL << 63;
 
     private readonly IMachine machine;
-    private readonly CodeMap functions;
+    private readonly ICodeMap functions;
 
-    public CfgBuilder(IMachine machine, CodeMap functions)
+    public CfgBuilder(IMachine machine, ICodeMap functions)
     {
         this.machine = machine;
         this.functions = functions;
@@ -176,7 +175,7 @@ public sealed class CfgBuilder
 
     public NoReturnOracle NoReturn { get; }
     public IMachine Machine => machine;
-    public CodeMap Functions => functions;
+    public ICodeMap Functions => functions;
 
     /// <param name="tableCounts">已知的跳转表项数：间接跳转地址到表项个数。用于前驱里看不出上界、后续分析在 SSA 上证明了上界的跳转表；
     /// 表本身仍按局部模式读出并核对。</param>

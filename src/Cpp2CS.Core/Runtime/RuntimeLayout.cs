@@ -1,5 +1,5 @@
 
-namespace Cpp2CS.Facts;
+namespace Cpp2CS.Runtime;
 
 /// <summary>
 /// Unity 2022.3.62f2 libil2cpp 运行时结构的字段偏移（LP64）。

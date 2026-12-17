@@ -1,5 +1,5 @@
 
-namespace Cpp2CS.Facts;
+namespace Cpp2CS.Machine.Arm64;
 
 /// <summary>
 /// 事实层只需要的 AArch64 指令字解码：分支、PC 相对寻址、立即数加法与无符号偏移访存。

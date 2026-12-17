@@ -1,18 +1,11 @@
 using Cpp2CS.Ir;
 
-namespace Cpp2CS.Facts;
+using Cpp2CS.Facts;
 
-/// <summary>
-/// 未注册入口的定义身份；实例见证不是该地址的统一 MethodRef。
-/// Abi 的类型字段来自一个正见证，只查询其共同传递形态；调用的具体类型必须从该调用的 MethodRef 取得。
-/// </summary>
-public sealed record UnregisteredMethod(ulong Address, MethodDef Definition, AbiSignature Abi,
-    IReadOnlyList<MethodWitness> Witnesses, IReadOnlyList<ulong> ShapeMatches, IReadOnlyList<CodeEntry> Adjustors);
-public sealed record MethodWitness(ulong Caller, ulong Site, MethodRef Instance);
-public sealed record OwnerDecision(ulong Address, string Reason, int Sites, int Witnesses, int Instances, int? Definition);
+namespace Cpp2CS.Kernel.Callees;
 
 /// <summary>只用注册事实建立的 A+B 证据。构建时不查询正在推断的表，避免自证循环。</summary>
-public sealed partial class UnregisteredMethods
+public sealed partial class UnregisteredMethods : IUnregisteredFacts
 {
     public static UnregisteredMethods Empty { get; } = new();
     internal readonly Dictionary<ulong, UnregisteredMethod> accepted = [];
