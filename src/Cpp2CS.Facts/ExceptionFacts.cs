@@ -20,7 +20,7 @@ public static class ExceptionFacts
     public sealed record ThrowSite(ulong Entry, ulong Site, CodeRegion Region, bool CalledByManaged, bool ThrowHelperPath, ulong? TypeInfo, ulong? Destructor, string? Name);
 
     /// <summary>检查真正传给 __cxa_throw 的 x1，不能以“函数引用过 wrapper 名”替代实参证明。</summary>
-    public static ThrowSite[] Throws(CodeMap map, CodeScan scan, RuntimeHelpers helpers)
+    public static ThrowSite[] Throws(CodeMap map, CodeScan scan, IHelperDirectory helpers)
     {
         var result = new List<ThrowSite>();
         var targets = map.Functions.Where(f => f.Import == "__cxa_throw").Select(f => f.Start).ToHashSet();
@@ -136,7 +136,7 @@ public static class ExceptionFacts
         return end < 0 ? null : Encoding.UTF8.GetString(bytes[..end]);
     }
 
-    public static void Check(FactChecks checks, CodeMap map, CodeScan scan, RuntimeHelpers helpers)
+    public static void Check(FactChecks checks, CodeMap map, CodeScan scan, IHelperDirectory helpers)
     {
         var throws = Throws(map, scan, helpers);
         var relevant = throws.Where(s => s.Region == CodeRegion.Managed || s.CalledByManaged || s.ThrowHelperPath).ToArray();

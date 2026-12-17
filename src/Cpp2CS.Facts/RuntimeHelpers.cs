@@ -5,12 +5,6 @@ using Cpp2CS.Image;
 
 namespace Cpp2CS.Facts;
 
-/// <summary>一个被托管代码调用的辅助函数。Evidence 说明依据；Callers 为托管调用点数。</summary>
-public sealed record RuntimeHelper(ulong Address, HelperKind Kind, string? Detail, string Evidence, int CallSites)
-{
-    public override string ToString() => Detail is null ? Kind.ToString() : $"{Kind}({Detail})";
-}
-
 /// <summary>
 /// 识别托管代码（il2cpp 节）调用的非托管目标。依据只用代码与符号事实，不读调试信息：
 /// 1. PLT 导入名；
@@ -21,7 +15,7 @@ public sealed record RuntimeHelper(ulong Address, HelperKind Kind, string? Detai
 /// 4. 元数据槽位初始化：闭包内有令牌解码（取位 29–31 的 UBFX/LSR #29）且调用点前紧邻 ADRP+ADD 构造已解码槽位地址。
 /// 识别不出的目标保持 Unknown 并按调用点数排序报告，不按启发式强行命名。
 /// </summary>
-public sealed partial class RuntimeHelpers
+public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDirectory
 {
     private const int ThinLimit = 8;
     private const int ClosureDepth = 4;
@@ -46,23 +40,30 @@ public sealed partial class RuntimeHelpers
     private readonly CodeMap map;
     private readonly CodeScan scan;
     private readonly RuntimeStructLayout layout;
+    private readonly IReadOnlyDictionary<ulong, int> slotAddressesBeforeCall;
     private readonly Dictionary<ulong, (HelperKind Kind, string Export, int Depth)> exportChains = new();
     private Dictionary<ulong, RuntimeHelper>? mutableHelpers = new();
     private FrozenDictionary<ulong, RuntimeHelper>? frozenHelpers;
     private readonly ConcurrentDictionary<ulong, RuntimeHelper> internalCalls = new();
 
+    public string Name => "arm64-fingerprint";
     public IReadOnlyDictionary<ulong, RuntimeHelper> Helpers => (IReadOnlyDictionary<ulong, RuntimeHelper>?)frozenHelpers ?? mutableHelpers!;
 
-    private RuntimeHelpers(CodeMap map, CodeScan scan, RuntimeStructLayout layout)
+    public RuntimeHelpers(CodeMap map, CodeScan scan, RuntimeStructLayout layout, IReadOnlyDictionary<ulong, int> slotAddressesBeforeCall)
     {
         this.map = map;
         this.scan = scan;
         this.layout = layout;
+        this.slotAddressesBeforeCall = slotAddressesBeforeCall;
+        BuildExportChains();
+        interfaceSlowPath = InterfaceSlowPath();
     }
 
     public RuntimeHelper? At(ulong address) => frozenHelpers is not null
         ? frozenHelpers.GetValueOrDefault(address)
         : mutableHelpers!.GetValueOrDefault(address);
+
+    public RuntimeHelper? FrozenAt(ulong address) => frozenHelpers?.GetValueOrDefault(address);
 
     /// <summary>冻结对外可见的 helper 目录；冻结后禁止再写入，只读供并行恢复查询。</summary>
     public void Freeze()
@@ -73,18 +74,29 @@ public sealed partial class RuntimeHelpers
     }
 
     /// <summary>运行时模板内部的调用也沿导出链和指令形态识别，不要求它被托管函数直接调用；结果仅存私有缓存，不改写对外可见的 <see cref="Helpers"/>。</summary>
-    public RuntimeHelper InternalCall(ulong address) => internalCalls.GetOrAdd(address, a => Classify(a, 0, 0));
+    public RuntimeHelper? InternalCall(ulong address) => internalCalls.GetOrAdd(address, a => Classify(a, 0, 0));
+
+    public IReadOnlyDictionary<ulong, RuntimeHelper> Identify(IReadOnlyDictionary<ulong, int> callSites)
+    {
+        if (frozenHelpers is not null)
+            throw new InvalidOperationException("helper 目录已冻结，禁止在事实阶段结束后写入。");
+        var batch = new Dictionary<ulong, RuntimeHelper>(callSites.Count);
+        foreach (var (target, count) in callSites)
+        {
+            var helper = Classify(target, count, slotAddressesBeforeCall.GetValueOrDefault(target));
+            mutableHelpers![target] = helper;
+            batch[target] = helper;
+        }
+        return batch;
+    }
 
     /// <summary>
     /// targets：托管代码调用的、没有托管所有者的目标及调用点数；slotAddressesBeforeCall：目标 → 调用点前紧邻构造了已解码元数据槽位地址的次数。
     /// </summary>
     public static RuntimeHelpers Identify(CodeMap map, CodeScan scan, IReadOnlyDictionary<ulong, int> targets, IReadOnlyDictionary<ulong, int> slotAddressesBeforeCall, RuntimeStructLayout layout)
     {
-        var result = new RuntimeHelpers(map, scan, layout);
-        result.BuildExportChains();
-        result.interfaceSlowPath = result.InterfaceSlowPath();
-        foreach (var (target, count) in targets)
-            result.mutableHelpers![target] = result.Classify(target, count, slotAddressesBeforeCall.GetValueOrDefault(target));
+        var result = new RuntimeHelpers(map, scan, layout, slotAddressesBeforeCall);
+        result.Identify(targets);
         return result;
     }
 

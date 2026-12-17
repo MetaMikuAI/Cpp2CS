@@ -15,8 +15,9 @@ internal static class UnregisteredFactsCache
     private static readonly Lazy<string> Implementation = new(() =>
         HashFile(typeof(ProgramFacts).Assembly.Location) + HashFile(typeof(FactsBuilder).Assembly.Location));
 
-    internal static string Key(string image, string metadata, string implementation, string runtime) =>
-        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"unregistered-v1\n{image}\n{metadata}\n{implementation}\n{runtime}")));
+    internal static string Key(string image, string metadata, string implementation, string runtime, string? symbols = null) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+            $"unregistered-v1\n{image}\n{metadata}\n{implementation}\n{runtime}" + (symbols is null ? "" : $"\nsymbols:{symbols}"))));
 
     internal static string PathFor(string directory, string key) => Path.Combine(directory, key + ".cache");
 
@@ -34,8 +35,11 @@ internal static class UnregisteredFactsCache
             log?.Invoke("未注册事实缓存：禁用");
             return Cpp2CS.Kernel.Callees.UnregisteredInference.Build(facts.Base, log);
         }
+        var symbols = facts.Model.Image.SymbolsSource is { } source
+            ? source + (facts.Options.SymbolsFile is { } symbolsFile && File.Exists(symbolsFile) ? " sha256=" + HashFile(symbolsFile) : "")
+            : null;
         var key = Key(facts.Model.Image.Sha256, HashFile(metadata), fixedFile is null ? Implementation.Value : "fixed-facts-v1",
-            RuntimeInformation.FrameworkDescription + "/" + RuntimeInformation.ProcessArchitecture + "/frame-slots=" + facts.Options.PromoteFrameSlots);
+            RuntimeInformation.FrameworkDescription + "/" + RuntimeInformation.ProcessArchitecture + "/frame-slots=" + facts.Options.PromoteFrameSlots, symbols);
         var path = fixedFile ?? PathFor(directory, key);
         var snapshot = File.Exists(path) ? Read(path, key, log) : null;
         if (fixedFile is null && snapshot is null && File.Exists(Path.Combine(directory, "latest.cache")))

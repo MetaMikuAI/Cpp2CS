@@ -84,6 +84,16 @@ public sealed class CallingConvention
         return indices.Select(Storage.Gpr).ToArray();
     }
 
+    /// <summary>按 C 原型将纯整数/指针 helper 原型换算为寄存器签名（超出寄存器槽的参数经栈传递，不在寄存器读集中）。</summary>
+    public CallSignature PrototypeSignature(HelperPrototype prototype)
+    {
+        var count = Math.Min(prototype.ParameterCount, IntegerArguments.Length);
+        var reads = new Storage[count];
+        for (var i = 0; i < count; i++) reads[i] = IntegerArguments[i];
+        Storage[] results = prototype.ReturnsValue ? [IntegerResults[0]] : [];
+        return new(reads, results, prototype.Evidence) { HelperPrototype = prototype };
+    }
+
     /// <summary>按 C 原型的实参与返回类别换算寄存器签名（支持分槽与按位置共享槽两种 ABI；超出寄存器槽的参数经栈传递）。</summary>
     public CallSignature CCallSignature(ReadOnlySpan<CArgKind> parameters, CArgKind returnKind, string source)
     {

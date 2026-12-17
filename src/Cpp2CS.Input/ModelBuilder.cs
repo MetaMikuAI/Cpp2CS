@@ -58,9 +58,9 @@ namespace Cpp2CS.Input
             types = new TypeDef[metadata.typeDefs.Length];
         }
 
-        public static (ProgramModel Model, ModelBuilder Builder) Load(string binaryPath, string metadataPath)
+        public static (ProgramModel Model, ModelBuilder Builder) Load(string binaryPath, string metadataPath, string? symbolsPath = null)
         {
-            var image = ImageDocument.Load(binaryPath);
+            var image = ImageDocument.Load(binaryPath, symbolsPath);
             var metadata = new Metadata(new MemoryStream(File.ReadAllBytes(metadataPath)));
             var bytes = File.ReadAllBytes(binaryPath);
             Il2Cpp il2Cpp = image.Architecture switch

@@ -125,6 +125,8 @@ public enum OpKind : byte
     CallConstrained,
     /// <summary>Assembly.GetExecutingAssembly()：调用方所在程序集的反射对象。</summary>
     ExecutingAssembly,
+    /// <summary>原址解析并发布 IL2CPP 元数据槽。输入是槽地址，是否返回解析值取决于原生入口原型。</summary>
+    InitializeRuntimeMetadata,
 }
 
 /// <summary>调用所表达的运行时操作。Operand：类型（TypeRef）、异常名、槽位号等，见 <see cref="OpKind"/>。</summary>

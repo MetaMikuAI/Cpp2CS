@@ -13,7 +13,7 @@ public sealed record BaseFacts : IFunctionFacts
     public CodeScan Scan { get; init; } = null!;
     public Registrations Registrations { get; init; } = null!;
     public UsageSlots Usages { get; init; } = null!;
-    public RuntimeHelpers Helpers { get; init; } = null!;
+    public IHelperDirectory Helpers { get; init; } = null!;
     public FieldLayouts Layouts { get; init; } = null!;
     public RuntimeStructLayout RuntimeLayout { get; init; } = RuntimeLayoutTable.Get(TargetAbi.Itanium);
     public IManagedAbi Abi { get; init; } = null!;

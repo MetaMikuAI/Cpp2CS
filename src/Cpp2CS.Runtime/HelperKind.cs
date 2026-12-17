@@ -52,4 +52,8 @@ public enum HelperKind
     UnboxAny,
     /// <summary>il2cpp_codegen_get_executing_assembly(method)：method→klass→image→assembly 的反射对象，IL 的 Assembly.GetExecutingAssembly()。</summary>
     ExecutingAssembly,
+    /// <summary>按 vtable 方法定义、类实参和请求方法的实参取得封闭的泛型虚方法。</summary>
+    GenericVirtualResolver,
+    /// <summary>原生泛型谓词，唯一参数是 RuntimeHelpers.IsReferenceOrContainsReferences&lt;T&gt; 的 MethodInfo。</summary>
+    ReferenceOrContainsReferences,
 }

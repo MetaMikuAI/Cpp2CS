@@ -70,6 +70,14 @@ public sealed class ImageDocument
     /// <summary>导出符号：ELF 动态符号表中已定义的函数，PE 导出表中的名称导出。</summary>
     public IReadOnlyDictionary<string, ulong> Exports { get; private init; } = new Dictionary<string, ulong>();
 
+    /// <summary>显式提供的旁侧符号表中的函数符号；未显式提供时为空。</summary>
+    public IReadOnlyDictionary<ulong, DebugFunctionSymbol[]> DebugFunctionSymbols { get; private set; } = ExplicitSymbols.EmptyFunctions;
+
+    /// <summary>显式符号文件的来源说明；未提供符号时为 null。</summary>
+    public string? SymbolsSource { get; private set; }
+
+    internal byte[] RawBytes => bytes;
+
     private ImageDocument(byte[] bytes, Cpp2CS.Model.Architecture architecture, BinaryFormat format, ulong preferredBase, List<ImageRange> ranges,
         List<RelocationTableSummary> tables, List<CodeRelocation> codeRelocations)
     {
@@ -85,14 +93,22 @@ public sealed class ImageDocument
         maximumRelocationSize = codeRelocations.Count == 0 ? 0 : CodeRelocations.Max(r => r.Size);
     }
 
-    public static ImageDocument Load(string path) => Parse(File.ReadAllBytes(path));
+    public static ImageDocument Load(string path, string? symbolsPath = null) => Parse(File.ReadAllBytes(path), symbolsPath);
 
-    internal static ImageDocument Parse(byte[] bytes)
+    internal static ImageDocument Parse(byte[] bytes, string? symbolsPath = null)
     {
         var reader = new ImageReader(bytes);
-        if (reader.U32(0) == 0x464c457f) return LoadElf(reader);
-        if (reader.U16(0) == 0x5a4d) return LoadPe(reader);
-        throw new InvalidDataException("需要 ELF64 AArch64 或 PE32+ AMD64 文件");
+        ImageDocument image;
+        if (reader.U32(0) == 0x464c457f) image = LoadElf(reader);
+        else if (reader.U16(0) == 0x5a4d) image = LoadPe(reader);
+        else throw new InvalidDataException("需要 ELF64 AArch64 或 PE32+ AMD64 文件");
+        if (!string.IsNullOrWhiteSpace(symbolsPath))
+        {
+            var (functions, source) = ExplicitSymbols.ReadExplicit(symbolsPath, image);
+            image.DebugFunctionSymbols = functions;
+            image.SymbolsSource = source;
+        }
+        return image;
     }
 
     public AddressResolution Resolve(ulong address)

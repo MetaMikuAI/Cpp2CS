@@ -18,11 +18,12 @@ internal static class Program
         Console.OutputEncoding = System.Text.Encoding.UTF8;
         return args switch
         {
-            ["facts", var binary, var metadata, var output] => Facts(binary, metadata, output),
-            ["refs", var binary, var metadata, var address] => Refs(binary, metadata, Convert.ToUInt64(address, 16)),
+            ["facts", var binary, var metadata, var output, .. var options] => Facts(binary, metadata, output, options),
+            ["refs", var binary, var metadata, var address, .. var options] => Refs(binary, metadata, Convert.ToUInt64(address, 16), options),
             ["layout", var binary, var metadata, var type, .. var options] => Layout(binary, metadata, type, options),
             ["ssa", var binary, var metadata, .. var addresses] when addresses.Length > 0 => Ssa(binary, metadata, Hex(addresses), addresses.Contains("--idioms"), addresses),
             ["idioms", var binary, var metadata, var output, .. var options] => Idioms(binary, metadata, output, options),
+            ["helper-diff", var binary, var metadata, .. var options] => HelperDiffCommand.Run(binary, metadata, options),
             ["recover", var binary, var metadata, var output, .. var options] => RecoverCommand.Run(binary, metadata, output, options),
             ["inspect", var binary, var metadata, .. var options] when options.Length > 0 => Inspect.Run(binary, metadata, options),
             ["source-project", var assembly, var output] => SourceProject(assembly, output),
@@ -35,21 +36,24 @@ internal static class Program
     private static int Usage()
     {
         Console.Error.WriteLine("""
-            用法: cpp2cs facts  <libil2cpp.so> <global-metadata.dat> <输出目录>   建立基础事实，写出 summary.json 与 *.tsv
+            用法: cpp2cs facts  <libil2cpp.so> <global-metadata.dat> <输出目录> [--symbols 文件]   建立基础事实，写出 summary.json 与 *.tsv
                   cpp2cs refs   <libil2cpp.so> <global-metadata.dat> <十六进制地址>  打印所在函数的所有者与引用
-                  cpp2cs layout <libil2cpp.so> <global-metadata.dat> <类型全名> [--fact-cache-file 文件]  打印类型（含泛型实例）的字段布局
-                  cpp2cs ssa    <libil2cpp.so> <global-metadata.dat> <十六进制入口>... [--idioms] [--fact-cache-file 文件]
+                  cpp2cs layout <libil2cpp.so> <global-metadata.dat> <类型全名> [--fact-cache-file 文件] [--symbols 文件]  打印类型（含泛型实例）的字段布局
+                  cpp2cs ssa    <libil2cpp.so> <global-metadata.dat> <十六进制入口>... [--idioms] [--fact-cache-file 文件] [--symbols 文件]
                                                                       打印函数的寄存器 SSA（--idioms：L2 归一之后）
-                  cpp2cs idioms <libil2cpp.so> <global-metadata.dat> <输出目录> [--owner 前缀] [--limit N]
+                  cpp2cs idioms <libil2cpp.so> <global-metadata.dat> <输出目录> [--owner 前缀] [--limit N] [--symbols 文件]
                                                                       对托管函数做 L2 模板普查，写出 idioms.txt 与 idiom-residuals.tsv
-                  cpp2cs recover <libil2cpp.so> <global-metadata.dat> <输出目录> [--all | --assemblies A.dll,B.dll | --namespaces A,B] [--no-source] [--stubs-only] [--keep-going] [--limit N] [--jobs N] [--methods 清单 | --types 类型清单] [--source-layout flat|project] [--known-mismatch 文件]
+                  cpp2cs helper-diff <libil2cpp.so> <global-metadata.dat> --symbols 符号文件
+                                                                      在同一组托管调用目标上对照符号与指纹的 helper 识别结果
+                  cpp2cs recover <libil2cpp.so> <global-metadata.dat> <输出目录> [--all | --assemblies A.dll,B.dll | --namespaces A,B] [--no-source] [--stubs-only] [--keep-going] [--limit N] [--jobs N] [--methods 清单 | --types 类型清单] [--source-layout flat|project] [--known-mismatch 文件] [--symbols 文件]
                                                                       恢复范围必须显式指定，写出 CIL 与 C#；
                                                                       --methods：从外部方法清单选择目标；
                                                                       --types：按顶层类型全名清单选择这些类型（含嵌套类型）的全部方法；
                                                                       --source-layout project：按程序集/命名空间/类型导出，含范围内全部类型声明与 csproj。
                                                                       --jobs N：方法恢复的最大并行度，默认 1；程序集写出按顺序执行。
                                                                       --fact-cache-file 文件：显式固定事实快照，输入变化仍会失效；用于重构前后对比。
-                  cpp2cs inspect <libil2cpp.so> <global-metadata.dat> <十六进制入口|方法清单>... [--fact-cache-file 文件]
+                                                                      --symbols 文件：显式加载旁侧符号表作为 helper 身份来源。
+                  cpp2cs inspect <libil2cpp.so> <global-metadata.dat> <十六进制入口|方法清单>... [--fact-cache-file 文件] [--symbols 文件]
                                                                       逐层打印方法的恢复产物
                   cpp2cs holes <恢复输出目录> [--top N]
                                                                       按归一后的原因汇总未恢复方法，并统计拒绝规则与运行时痕迹
@@ -70,9 +74,9 @@ internal static class Program
     }
 
     /// <summary>打印一个函数的边界、所有者与引用普查结果（调试用）。</summary>
-    private static int Refs(string binary, string metadata, ulong address)
+    private static int Refs(string binary, string metadata, ulong address, string[] options)
     {
-        var facts = FactsBuilder.Build(binary, metadata);
+        var facts = FactsBuilder.Build(binary, metadata, options: ParseOptions(options));
         var index = facts.Code.IndexOf(address);
         if (index < 0) { Console.Error.WriteLine($"0x{address:x} 不在任何函数内"); return 1; }
         var function = facts.Code.Functions[index];
@@ -89,16 +93,34 @@ internal static class Program
 
     /// <summary>打印函数入口的寄存器 SSA（调试用）；idioms 为真时打印 L2 归一之后的形式与残余。</summary>
     /// <summary>--fact-cache-file 复用事实快照，定位问题时不必每次重建。</summary>
-    private static Cpp2CS.Options.RecoveryOptions CacheOptions(string[] options) =>
-        options.SkipWhile(o => o != "--fact-cache-file").Skip(1).FirstOrDefault() is { } cache
-            ? new Cpp2CS.Options.RecoveryOptions { FactCacheFile = Path.GetFullPath(cache) } : new();
+    private static Cpp2CS.Options.RecoveryOptions ParseOptions(string[] options)
+    {
+        string? cache = null, symbols = null;
+        for (var i = 0; i + 1 < options.Length; i++)
+        {
+            if (options[i] == "--fact-cache-file") cache = Path.GetFullPath(options[++i]);
+            else if (options[i] == "--symbols") symbols = Path.GetFullPath(options[++i]);
+        }
+        return new Cpp2CS.Options.RecoveryOptions { FactCacheFile = cache, SymbolsFile = symbols };
+    }
 
-    private static ulong[] Hex(string[] options) => options.Where(o => o.StartsWith("0x", StringComparison.Ordinal) || !o.StartsWith("--", StringComparison.Ordinal) && !File.Exists(o))
-        .Select(a => System.Convert.ToUInt64(a.StartsWith("0x", StringComparison.Ordinal) ? a[2..] : a, 16)).ToArray();
+    private static ulong[] Hex(string[] options)
+    {
+        var entries = new List<ulong>();
+        for (var i = 0; i < options.Length; i++)
+        {
+            var option = options[i];
+            if (option is "--idioms") continue;
+            if (option is "--fact-cache-file" or "--symbols") { i++; continue; }
+            if (option.StartsWith("--", StringComparison.Ordinal)) continue;
+            entries.Add(System.Convert.ToUInt64(option.StartsWith("0x", StringComparison.Ordinal) ? option[2..] : option, 16));
+        }
+        return entries.ToArray();
+    }
 
     private static int Ssa(string binary, string metadata, ulong[] entries, bool idioms, string[] options)
     {
-        var facts = FactsBuilder.Build(binary, metadata, options: CacheOptions(options));
+        var facts = FactsBuilder.Build(binary, metadata, options: ParseOptions(options));
         var lifter = new Cpp2CS.Machine.Lifting.FunctionLifter(facts);
         var rewriter = new Cpp2CS.Idioms.IdiomRewriter(facts);
         foreach (var entry in entries)
@@ -126,12 +148,16 @@ internal static class Program
     {
         string? prefix = null;
         var limit = int.MaxValue;
-        for (var i = 0; i + 1 < options.Length; i += 2)
+        string? cache = null, symbols = null;
+        for (var i = 0; i + 1 < options.Length; i++)
         {
-            if (options[i] == "--owner") prefix = options[i + 1];
-            else if (options[i] == "--limit") limit = int.Parse(options[i + 1]);
+            if (options[i] == "--owner") prefix = options[++i];
+            else if (options[i] == "--limit") limit = int.Parse(options[++i]);
+            else if (options[i] == "--fact-cache-file") cache = Path.GetFullPath(options[++i]);
+            else if (options[i] == "--symbols") symbols = Path.GetFullPath(options[++i]);
         }
-        var facts = FactsBuilder.Build(binary, metadata, Console.Error.WriteLine);
+        var facts = FactsBuilder.Build(binary, metadata, Console.Error.WriteLine,
+            options: new Cpp2CS.Options.RecoveryOptions { FactCacheFile = cache, SymbolsFile = symbols });
         var functions = facts.Code.Functions.Where(f => f.Region == CodeRegion.Managed)
             .Where(f => prefix is null || facts.EntriesAt(f.Start).Any(e => e.Method is not null && e.Method.ToString().StartsWith(prefix, StringComparison.Ordinal)))
             .Take(limit).ToArray();
@@ -146,7 +172,7 @@ internal static class Program
     /// <summary>按全名查找类型（非泛型定义按 FullName，泛型实例按运行时类型的显示名）并打印布局。</summary>
     private static int Layout(string binary, string metadata, string name, string[] options)
     {
-        var facts = FactsBuilder.Build(binary, metadata, options: CacheOptions(options));
+        var facts = FactsBuilder.Build(binary, metadata, options: ParseOptions(options));
         var matches = facts.Model.Types.Where(t => t.FullName == name && t.GenericParameters.Count == 0).Select(t => new Model.DefinitionRef(t, []))
             .Concat(facts.Model.RuntimeTypes.OfType<Model.DefinitionRef>().Where(d => d.Arguments.Count > 0 && d.ToString() == name)).Distinct().ToArray();
         if (matches.Length == 0) { Console.Error.WriteLine($"没有名为 {name} 的封闭类型"); return 1; }
@@ -165,9 +191,9 @@ internal static class Program
     }
 
     /// <summary>建立基础事实并写出 summary.json（检查结果、计时）。存在 Error 级违例时返回 1。</summary>
-    private static int Facts(string binary, string metadata, string output)
+    private static int Facts(string binary, string metadata, string output, string[] options)
     {
-        var facts = FactsBuilder.Build(binary, metadata, Console.Error.WriteLine);
+        var facts = FactsBuilder.Build(binary, metadata, Console.Error.WriteLine, options: ParseOptions(options));
         Directory.CreateDirectory(output);
         var summary = new
         {

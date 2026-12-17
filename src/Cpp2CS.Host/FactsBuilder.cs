@@ -26,7 +26,7 @@ namespace Cpp2CS.Input
                 return result;
             }
 
-            var (model, builder) = Step("model", () => ModelBuilder.Load(binaryPath, metadataPath));
+            var (model, builder) = Step("model", () => ModelBuilder.Load(binaryPath, metadataPath, options?.SymbolsFile));
             var runtimeLayout = RuntimeLayoutTable.Get(model.TargetAbi);
             var map = Step("codemap", () => CodeMap.Build(model.Image));
             var scan = Step("scan", () => CodeScan.Run(map));
@@ -71,7 +71,7 @@ namespace Cpp2CS.Input
         }
 
         /// <summary>托管代码调用的、没有托管所有者的目标：运行时 helper、PLT 导入，以及 il2cpp 节中生成的无元数据函数。</summary>
-        private static RuntimeHelpers IdentifyHelpers(CodeMap map, CodeScan scan, Registrations registrations, UsageSlots usages, FactChecks checks, RuntimeStructLayout runtimeLayout)
+        private static IHelperDirectory IdentifyHelpers(CodeMap map, CodeScan scan, Registrations registrations, UsageSlots usages, FactChecks checks, RuntimeStructLayout runtimeLayout)
         {
             var targets = new Dictionary<ulong, int>();
             for (var i = 0; i < map.Functions.Count; i++)
@@ -81,7 +81,20 @@ namespace Cpp2CS.Input
                     if (r.Kind is RefKind.Call or RefKind.TailCall && !registrations.ByAddress.ContainsKey(r.Target))
                         targets[r.Target] = targets.GetValueOrDefault(r.Target) + 1;
             }
-            var helpers = RuntimeHelpers.Identify(map, scan, targets, usages.SlotAddressBeforeCall, runtimeLayout);
+            RuntimeHelpers fingerprint;
+            SymbolHelperProvider? symbols = null;
+            IHelperDirectory helpers;
+            if (map.Image.SymbolsSource is null)
+            {
+                fingerprint = RuntimeHelpers.Identify(map, scan, targets, usages.SlotAddressBeforeCall, runtimeLayout);
+                helpers = fingerprint;
+            }
+            else
+            {
+                fingerprint = new RuntimeHelpers(map, scan, runtimeLayout, usages.SlotAddressBeforeCall);
+                symbols = new SymbolHelperProvider(map, SymbolHelperProvider.ElfAbiSymbols, scan, registrations.ByAddress.ContainsKey);
+                helpers = HelperDirectory.Merge(targets, symbols, fingerprint);
+            }
             var all = helpers.Helpers.Values.ToArray();
             string Census(IEnumerable<RuntimeHelper> list) => string.Join("，", list.GroupBy(h => h.Kind).OrderByDescending(g => g.Sum(h => h.CallSites))
                 .Select(g => $"{g.Key}={g.Count()}个/{g.Sum(h => h.CallSites)}次"));
@@ -94,7 +107,8 @@ namespace Cpp2CS.Input
                 $"托管代码对运行时/PLT 目标的调用点 {sites}，未识别 {unknown.Sum(h => h.CallSites)}（{unknown.Length} 个目标）；" + Census(runtime), samples: 25);
             checks.Info("helpers.generated", generated.Sum(h => h.CallSites),
                 $"il2cpp 节中没有元数据所有者、被托管代码调用的生成函数 {generated.Length} 个；" + Census(generated));
-            helpers.Freeze();
+            fingerprint.Freeze();
+            symbols?.Freeze();
             return helpers;
         }
     }

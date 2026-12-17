@@ -16,7 +16,7 @@ public sealed class ProgramFacts : IFunctionFacts
     public CodeScan Scan { get => Base.Scan; init => Base = Base with { Scan = value }; }
     public Registrations Registrations { get => Base.Registrations; init => Base = Base with { Registrations = value }; }
     public UsageSlots Usages { get => Base.Usages; init => Base = Base with { Usages = value }; }
-    public RuntimeHelpers Helpers { get => Base.Helpers; init => Base = Base with { Helpers = value }; }
+    public IHelperDirectory Helpers { get => Base.Helpers; init => Base = Base with { Helpers = value }; }
     public FieldLayouts Layouts { get => Base.Layouts; init => Base = Base with { Layouts = value }; }
     public RuntimeStructLayout RuntimeLayout { get => Base.RuntimeLayout; init => Base = Base with { RuntimeLayout = value }; }
     public IManagedAbi Abi { get => Base.Abi; init => Base = Base with { Abi = value }; }

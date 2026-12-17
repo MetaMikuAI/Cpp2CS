@@ -12,5 +12,7 @@ public sealed record RecoveryOptions
     public string? FactCacheDirectory { get; init; }
     /// <summary>显式复用同一份事实快照；核对输入与选项，但不随恢复器代码变化失效。</summary>
     public string? FactCacheFile { get; init; }
+    /// <summary>显式提供的旁侧符号表路径（ELF 调试符号文件或 PE 函数符号 TSV）；未提供时不加载符号。</summary>
+    public string? SymbolsFile { get; init; }
     public DiagnosticOptions Diagnostics { get; init; } = new();
 }

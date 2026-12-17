@@ -11,7 +11,7 @@ public static class LayoutChecks
 {
     private const int LookBack = 8;
 
-    public static void Run(FactChecks checks, CodeMap map, CodeScan scan, RuntimeHelpers helpers, RuntimeStructLayout layout)
+    public static void Run(FactChecks checks, CodeMap map, CodeScan scan, IHelperDirectory helpers, RuntimeStructLayout layout)
     {
         var classInit = helpers.Helpers.Values.Where(h => h.Kind == HelperKind.ClassInit).Select(h => h.Address).ToHashSet();
         // 自带守卫的 ClassInit 入口（函数开头即读取 cctor_finished_or_no_cctor，相当于 il2cpp_codegen_runtime_class_init_inline 的外联版本）：调用者不再需要守卫

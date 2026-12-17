@@ -29,6 +29,7 @@ internal static class ContractChecks
         CheckArm64Convention(check);
         CheckSignatures(check);
         CheckManagedAbi(check);
+        CheckHelperContracts(check);
         return check.Finish("平台合同");
     }
 
@@ -186,6 +187,86 @@ internal static class ContractChecks
         var defaults = new ManagedAbi(new EmptyLayouts(), runtimeLayout);
         check.True(ReferenceEquals(defaults.DataLayout, TargetDataLayout.ElfArm64) && defaults.Convention.StackPointer == Storage.Gpr(31),
             "ManagedAbi 默认布局与 ARM64 调用约定");
+    }
+
+    private sealed class FixedProvider(string name, IReadOnlyDictionary<ulong, RuntimeHelper> helpers) : IHelperIdentityProvider
+    {
+        public string Name => name;
+        public IReadOnlyDictionary<ulong, RuntimeHelper> Identify(IReadOnlyDictionary<ulong, int> callSites) => helpers;
+    }
+
+    private sealed class FixedDirectoryProvider(
+        string name,
+        IReadOnlyDictionary<ulong, RuntimeHelper> helpers,
+        IReadOnlyDictionary<ulong, RuntimeHelper> internalCalls) : IHelperIdentityProvider, IHelperDirectory
+    {
+        public string Name => name;
+        public IReadOnlyDictionary<ulong, RuntimeHelper> Helpers => helpers;
+        public RuntimeHelper? At(ulong address) => helpers.GetValueOrDefault(address);
+        public RuntimeHelper? FrozenAt(ulong address) => helpers.GetValueOrDefault(address);
+        public RuntimeHelper? InternalCall(ulong address) => internalCalls.GetValueOrDefault(address);
+        public IReadOnlyDictionary<ulong, RuntimeHelper> Identify(IReadOnlyDictionary<ulong, int> callSites) => helpers;
+    }
+
+    private static void CheckHelperContracts(Assertions check)
+    {
+        var initRgctx = HelperPrototypes.Fixed(HelperKind.InitMethodRgctx);
+        check.True(initRgctx == new HelperPrototype(OpKind.InitMethodRgctx, 1, true), "HelperPrototypes.Fixed 识别 InitMethodRgctx");
+        check.True(HelperPrototypes.Fixed(HelperKind.InitMetadata, returnsInitializedMetadata: true)
+            == new HelperPrototype(OpKind.InitializeRuntimeMetadata, 1, true), "HelperPrototypes.Fixed 保留 InitMetadata 的返回值标志");
+        check.True(HelperPrototypes.Fixed(HelperKind.UnwindResume) == new HelperPrototype(OpKind.ResumeUnwind, 1, false, "libunwind"),
+            "HelperPrototypes.Fixed 识别 UnwindResume");
+        check.True(HelperPrototypes.Fixed(HelperKind.Unknown) is null, "HelperPrototypes.Fixed 未登记种类为 null");
+        check.True(HelperPrototypes.IsNoReturn(HelperKind.Throw) && !HelperPrototypes.IsNoReturn(HelperKind.ObjectNew),
+            "HelperPrototypes.IsNoReturn 区分子返回与可返回种类");
+
+        var arm64 = new Arm64Machine(new EmptyCodeMap()).Convention;
+        var signature = arm64.PrototypeSignature(initRgctx!);
+        check.True(signature.Reads.SequenceEqual([Storage.Gpr(0)]) && signature.Results.SequenceEqual([Storage.Gpr(0)])
+            && ReferenceEquals(signature.HelperPrototype, initRgctx), "PrototypeSignature 按 helper 原型取整数实参与结果寄存器");
+        var voidSignature = arm64.PrototypeSignature(HelperPrototypes.Fixed(HelperKind.ClassInit)!);
+        check.True(voidSignature.Reads.SequenceEqual([Storage.Gpr(0)]) && voidSignature.Results.Length == 0,
+            "PrototypeSignature 无返回值不写结果");
+        check.True(new CallSignature([], [], "x") { HelperPrototype = initRgctx }.HelperPrototype == initRgctx,
+            "CallSignature 保留 HelperPrototype");
+
+        var sites = new Dictionary<ulong, int> { [0x10] = 3, [0x20] = 5, [0x30] = 2 };
+        var first = new FixedProvider("first", new Dictionary<ulong, RuntimeHelper>
+        {
+            [0x10] = new(0x10, HelperKind.Throw, "System.NullReferenceException", "first", 3),
+            [0x20] = new(0x20, HelperKind.Unknown, null, "first-unknown", 5),
+            [0x30] = new(0x30, HelperKind.Unknown, null, "first-unknown", 2),
+        });
+        var second = new FixedProvider("second", new Dictionary<ulong, RuntimeHelper>
+        {
+            [0x10] = new(0x10, HelperKind.Box, null, "second", 3),
+            [0x20] = new(0x20, HelperKind.ClassInit, null, "second", 5),
+            [0x30] = new(0x30, HelperKind.Unknown, null, "second-unknown", 2),
+        });
+        var directory = HelperDirectory.Merge(sites, first, second);
+        check.Equal(3, directory.Helpers.Count, "HelperDirectory 合并覆盖全部调用目标");
+        check.Equal(HelperKind.Throw, directory.At(0x10)?.Kind, "前序提供者已识别时优先");
+        check.Equal("first", directory.At(0x10)?.Evidence, "优先结果保留前序提供者依据");
+        check.Equal(HelperKind.ClassInit, directory.At(0x20)?.Kind, "前序提供者 Unknown 时回退下一个");
+        check.Equal(HelperKind.Unknown, directory.At(0x30)?.Kind, "全部提供者 Unknown 时保留 Unknown");
+        check.True(ReferenceEquals(directory.FrozenAt(0x20), directory.At(0x20)), "FrozenAt 与 At 查询同一冻结目录");
+
+        var primary = new FixedDirectoryProvider("primary", new Dictionary<ulong, RuntimeHelper>(),
+            new Dictionary<ulong, RuntimeHelper>
+            {
+                [0x40] = new(0x40, HelperKind.ClassInit, null, "primary", 0),
+                [0x50] = new(0x50, HelperKind.Unknown, null, "primary-unknown", 0),
+            });
+        var fallback = new FixedDirectoryProvider("fallback", new Dictionary<ulong, RuntimeHelper>(),
+            new Dictionary<ulong, RuntimeHelper>
+            {
+                [0x40] = new(0x40, HelperKind.Box, null, "fallback", 0),
+                [0x50] = new(0x50, HelperKind.NewArray, null, "fallback", 0),
+            });
+        var merged = HelperDirectory.Merge(new Dictionary<ulong, int>(), primary, fallback);
+        check.Equal(HelperKind.ClassInit, merged.InternalCall(0x40)?.Kind, "InternalCall 按提供者优先级");
+        check.Equal(HelperKind.NewArray, merged.InternalCall(0x50)?.Kind, "InternalCall 前序 Unknown 时回退下一个");
+        check.True(ReferenceEquals(merged.InternalCall(0x40), merged.InternalCall(0x40)), "InternalCall 复用私有缓存");
     }
 
     private static CallingConvention PositionalConvention() => new()
