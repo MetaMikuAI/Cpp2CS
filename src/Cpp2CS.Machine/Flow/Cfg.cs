@@ -283,9 +283,9 @@ public sealed class CfgBuilder
                     {
                         insn.FallsThrough = false;
                         insn.Ends = true;
-                        if (insn.IsCall && statements[^1] is Call { Kind: CallKind.Direct, Target: Const callee } terminalCall)
+                        if (insn.IsCall && statements[^1] is Call { Kind: CallKind.Direct, Target: Const } terminalCall)
                         {
-                            owner.NoReturn.AddEvidence(callee.Value);
+                            // 只标记当前指令：调用落在函数范围末尾，不构成该被调者不返回的通用事实。
                             statements[^1] = terminalCall with { DoesNotReturn = true };
                         }
                         else problems.Add($"0x{address:x} 顺序执行越出函数范围");

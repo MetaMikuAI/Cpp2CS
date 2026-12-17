@@ -49,18 +49,34 @@ public sealed class FunctionLifter
     public bool InlinesClosures { get; init; }
 
     private readonly Dictionary<ulong, bool> closures = [];
+    private readonly Dictionary<ulong, bool> cyclicClosures = [];
+    private readonly List<ulong> closureStack = [];
+    private bool closureCycle;
     private readonly Dictionary<ulong, bool> outlined = [];
     private const int OutlinedHelperBytes = 96;
 
     /// <summary>
     /// 闭包函数：没有任何元数据或运行时依据的函数，入口只读第一个实参，而且只把它当作基址访问内存。
     /// 带额外实参的（如共享泛型的 MethodInfo）是普通方法，不算。
+    /// 判定途中遇到正在判定的目标时按非闭包返回且不写入普通缓存，避免环路结果取决于判定入口。
     /// </summary>
     private bool IsClosure(ulong target)
     {
         if (closures.TryGetValue(target, out var known)) return known;
-        closures[target] = false;
-        return closures[target] = ClosureShape(target);
+        if (closureStack.Count == 0 && cyclicClosures.TryGetValue(target, out known)) return known;
+        if (closureStack.IndexOf(target) >= 0)
+        {
+            closureCycle = true;
+            return false;
+        }
+        var depth = closureStack.Count;
+        closureStack.Add(target);
+        var result = ClosureShape(target);
+        closureStack.RemoveAt(depth);
+        if (!closureCycle) closures[target] = result;
+        else if (depth == 0) cyclicClosures[target] = result;
+        if (depth == 0) closureCycle = false;
+        return result;
     }
 
     /// <summary>

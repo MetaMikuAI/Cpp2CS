@@ -7,7 +7,7 @@ namespace Cpp2CS.Machine.Flow;
 
 /// <summary>
 /// 判定被调用者是否不返回。证据来源：PLT 桩导入已知不返回的外部函数；调用方给出的事实（<see cref="AddEvidence"/>，如抛异常 helper）；
-/// 调用指令恰好是某函数范围内最后一条指令；在被调用者内找不到一条到达返回的路径。
+/// 在被调用者内找不到一条到达返回的路径；函数范围终点处的调用按尾调用判定。
 /// 路径搜索先走不经过调用的边，只在需要时才递归判定路径上的被调用者，所以只触及少量函数。
 /// 无法判断的情形（寄存器跳转、顺序执行越界、递归、深度超限）一律按“会返回”处理。
 /// </summary>
@@ -15,7 +15,11 @@ public sealed class NoReturnOracle(IMachine machine, ICodeMap functions)
 {
     private const int MaxDepth = 64;
     private readonly Dictionary<ulong, bool> known = new();
+    /// <summary>各缓存结论在其求值起点之上需要的最深调用栈层数；查询时剩余深度不足则该结论不可复用。</summary>
+    private readonly Dictionary<ulong, int> requiredDepth = new();
     private readonly List<ulong> stack = [];
+    /// <summary>当前各活动求值帧内达到的最深调用栈层数。</summary>
+    private readonly List<int> frameDepth = [];
     /// <summary>递归求值过程中被假设为“会返回”的最浅栈位置；比它深的帧得出的“会返回”不能缓存。</summary>
     private int assumedAt = int.MaxValue;
 
@@ -40,33 +44,77 @@ public sealed class NoReturnOracle(IMachine machine, ICodeMap functions)
     /// <summary>为判定而搜索过的函数数（统计用）。</summary>
     public int Analyzed { get; private set; }
 
-    public void AddEvidence(ulong target) => known[target] = true;
+    public void AddEvidence(ulong target)
+    {
+        known[target] = true;
+        requiredDepth[target] = 0;
+    }
 
     /// <summary>PLT 桩导入的符号名。</summary>
     public string? ImportName(ulong target) => functions.At(target) is { Region: CodeRegion.Plt } stub && stub.Start == target ? stub.Import : null;
 
     public bool IsNoReturn(ulong target)
     {
-        if (known.TryGetValue(target, out var cached)) return cached;
-        if (ImportName(target) is { } import) return known[target] = IsNoReturnName(import);
-        if (functions.At(target) is not { } range || range.Start != target) return known[target] = false;
+        if (known.TryGetValue(target, out var cached))
+        {
+            var need = requiredDepth.GetValueOrDefault(target);
+            if (stack.Count + need <= MaxDepth)
+            {
+                Reach(stack.Count + need);
+                return cached;
+            }
+        }
+        if (ImportName(target) is { } import) return Remember(target, IsNoReturnName(import), 0);
+        if (functions.At(target) is not { } range || range.Start != target) return Remember(target, false, 0);
         var position = stack.IndexOf(target);
         if (position >= 0)
         {
             assumedAt = Math.Min(assumedAt, position);
             return false;
         }
-        // 深度超限：按“会返回”近似，调用帧的结论照常缓存（保守方向）
-        if (stack.Count >= MaxDepth) return false;
+        // 深度超限按“会返回”近似；该近似与查询时的调用栈深度有关，该次查询不缓存“会返回”结论。
+        if (stack.Count >= MaxDepth)
+        {
+            assumedAt = -1;
+            return false;
+        }
         var depth = stack.Count;
         stack.Add(target);
+        frameDepth.Add(depth + 1);
         Analyzed++;
         var result = !Returns(target, range);
+        var deepest = frameDepth[^1];
+        frameDepth.RemoveAt(frameDepth.Count - 1);
         stack.RemoveAt(depth);
-        // 假设“会返回”只会增加返回路径，所以“不返回”的结论总成立；“会返回”只在不依赖外层假设时缓存
-        if (result || assumedAt >= depth) known[target] = result;
-        if (assumedAt >= depth) assumedAt = int.MaxValue;
+        Reach(deepest);
+        // 假设“会返回”只会增加返回路径，所以“不返回”的结论总成立；“会返回”只在不依赖外层假设时缓存。
+        if (result || assumedAt >= depth) Remember(target, result, deepest - depth);
+        if (depth == 0 || assumedAt >= depth) assumedAt = int.MaxValue;
         return result;
+    }
+
+    private bool Remember(ulong target, bool result, int need)
+    {
+        if (!known.TryGetValue(target, out var existing))
+        {
+            known[target] = result;
+            requiredDepth[target] = need;
+        }
+        else if (existing == result)
+        {
+            requiredDepth[target] = Math.Min(requiredDepth.GetValueOrDefault(target, need), need);
+        }
+        else if (result)
+        {
+            known[target] = true;
+            requiredDepth[target] = need;
+        }
+        return result;
+    }
+
+    private void Reach(int deepest)
+    {
+        if (frameDepth.Count > 0) frameDepth[^1] = Math.Max(frameDepth[^1], deepest);
     }
 
     internal bool Returns(ulong entry, CodeFunction range)
@@ -121,14 +169,12 @@ public sealed class NoReturnOracle(IMachine machine, ICodeMap functions)
                         break;
                     case Call call:
                         if (PadAt(address) is { } pad) ready.Push(pad);
-                        if (!InRange(next))
-                        {
-                            // 调用是展开表给出的函数范围内最后一条指令：被调用者不返回
-                            if (range.Evidence == BoundaryEvidence.EhFrame && call is { Kind: CallKind.Direct, Target: Const evidence }) known[evidence.Value] = true;
-                            break;
-                        }
-                        if (call is { Kind: CallKind.Direct, Target: Const callee }) deferred.Enqueue((next, callee.Value));
-                        else ready.Push(next);
+                        if (call is { Kind: CallKind.Direct, Target: Const callee })
+                            deferred.Enqueue((InRange(next) ? next : null, callee.Value));
+                        else if (InRange(next))
+                            ready.Push(next);
+                        else
+                            return true;
                         break;
                     default:
                         if (!InRange(next)) return true;

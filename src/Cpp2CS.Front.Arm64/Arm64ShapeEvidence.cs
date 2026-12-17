@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using Cpp2CS.Facts;
@@ -9,7 +10,7 @@ namespace Cpp2CS.Front.Arm64;
 /// <summary>ARM64 函数形状证据：指令与数据引用规范化成摘要键，并在未简化的 SSA 上证明配对地址的用途。</summary>
 public sealed class Arm64ShapeEvidence(BaseFacts facts) : INativeShapeEvidence
 {
-    private readonly Dictionary<ulong, bool> addressProofs = [];
+    private readonly ConcurrentDictionary<ulong, bool> addressProofs = new();
 
     public NativeShapeKey? TryBuildKey(CodeFunction function, out string description)
     {
@@ -115,7 +116,7 @@ public sealed class Arm64ShapeEvidence(BaseFacts facts) : INativeShapeEvidence
     public bool Verify(ulong entry, NativeShapeKey key, Action<string>? diagnostic = null)
     {
         if (addressProofs.TryGetValue(entry, out var known)) return known;
-        return addressProofs[entry] = Prove();
+        return addressProofs.GetOrAdd(entry, _ => Prove());
         bool Prove()
         {
             bool Reject(string reason) { diagnostic?.Invoke(reason); return false; }
