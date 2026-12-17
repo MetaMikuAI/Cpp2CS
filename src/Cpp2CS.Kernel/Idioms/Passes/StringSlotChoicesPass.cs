@@ -7,7 +7,7 @@ internal static class StringSlotChoicesPass
 {
     internal static bool StringSlotChoices(this IdiomState state)
     {
-        var definitions = new Defs(state.function);
+        var definitions = new Defs(state.function, state.facts.RuntimeLayout);
         var changed = false;
         foreach (var block in state.function.Blocks)
             for (var i = 0; i < block.Statements.Count; i++)

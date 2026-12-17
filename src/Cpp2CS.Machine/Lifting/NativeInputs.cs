@@ -7,13 +7,13 @@ using Storage = Cpp2CS.Ir.Storage;
 /// <summary>未化简 SSA 的入口读取；未知指令或不完整控制流不能证明参数未用。</summary>
 internal static class NativeInputs
 {
-    public static HashSet<Storage>? Reads(LiftedFunction lifted, Func<Call, Storage, bool>? unused = null, Func<Call, bool>? knownTail = null)
+    public static HashSet<Storage>? Reads(LiftedFunction lifted, RuntimeStructLayout layout, Func<Call, Storage, bool>? unused = null, Func<Call, bool>? knownTail = null)
     {
         var statements = lifted.Function.Blocks.SelectMany(b => b.Statements).ToArray();
         var tails = statements.OfType<Call>().Where(c => c.Kind == CallKind.TailIndirect).ToArray();
         if (!lifted.Succeeded || lifted.Function.Problems.Count != 0
             || lifted.Function.UnresolvedIndirectJumps != 0 && (lifted.Function.UnresolvedIndirectJumps != tails.Length
-                || !tails.All(c => VirtualTail(c, statements) || DelegateTail(c, statements) || knownTail?.Invoke(c) == true))
+                || !tails.All(c => VirtualTail(c, statements, layout) || DelegateTail(c, statements) || knownTail?.Invoke(c) == true))
             || statements.Any(s => s is Opaque or IndirectJump { Targets.Length: 0 })) return null;
         if (unused is null)
             return statements.SelectMany(s => ExprMap.Operands(s).SelectMany(ExprMap.Walk).OfType<Use>().Select(u => u.Variable)
@@ -77,13 +77,13 @@ internal static class NativeInputs
     }
 
     // 已知 vtable 取址及同一对象作为 this，足以证明该跳转是尾调用；所有实参仍参与入口读取分析。
-    private static bool VirtualTail(Call call, Stmt[] statements)
+    private static bool VirtualTail(Call call, Stmt[] statements, RuntimeStructLayout layout)
     {
         var definitions = statements.OfType<Define>().ToDictionary(d => d.Target, d => d.Value);
         Expr Expand(Expr value, int depth = 32) => depth == 0 ? value : Fold.Simplify(ExprMap.Map(value,
             e => e is Use use && definitions.TryGetValue(use.Variable, out var source) ? Expand(source, depth - 1) : null));
         if (Expand(call.Target) is not Load { Width: 64, Address: Binary { Op: BinOp.Add, Left: Load { Width: 64 } klass, Right: Const offset } }
-            || offset.Value < RuntimeLayout.ClassVtable || (offset.Value - RuntimeLayout.ClassVtable) % RuntimeLayout.VirtualInvokeDataSize != 0)
+            || offset.Value < (ulong)layout.ClassVtable || (offset.Value - (ulong)layout.ClassVtable) % (ulong)layout.VirtualInvokeDataSize != 0)
             return false;
         return call.Arguments.Length > 0 && Expand(call.Arguments[0]) == klass.Address;
     }

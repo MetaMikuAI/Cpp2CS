@@ -314,7 +314,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                     var receiver = Pop();
                     var type = world.FieldType(field);
                     if (receiver.Kind == StackKind.Struct)
-                        stack.Push(FromBytes(type, receiver.Data!.AsSpan(world.FieldOffset(field) - RuntimeLayout.ObjectHeaderSize, world.StorageSize(type)).ToArray()));
+                        stack.Push(FromBytes(type, receiver.Data!.AsSpan(world.FieldOffset(field) - world.Layout.ObjectHeaderSize, world.StorageSize(type)).ToArray()));
                     else stack.Push(ReadValue(side, type, FieldAddress(world, field, receiver)));
                     // Roslyn 认定捕获的 this 和外层闭包不为空，不再判空（callvirt 换成 call）；这种输入在 C# 的语义里不会出现。
                     if (compiledSites.Contains(instruction) && stack.Peek().Bits == 0 && field.Field.Name is "<>4__this" or ['C', 'S', '$', '<', '>', '8', ..])
@@ -369,7 +369,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                 case Code.Ldlen:
                 {
                     var array = NotNull(Pop());
-                    stack.Push(StackValue.I8(side.Read64(array + RuntimeLayout.ArrayMaxLength)));
+                    stack.Push(StackValue.I8(side.Read64(array + (ulong)side.World.Layout.ArrayMaxLength)));
                     break;
                 }
                 // ECMA-335 III.4.9：ldelema 返回元素存储地址，仍检查 null、下标及精确元素类型。
@@ -441,10 +441,10 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                     // box !T 在 T 为引用类型时保留原引用，不创建装箱对象。
                     if (ManagedTypes.IsReferenceType(type)) { stack.Push(StackValue.O(value.Bits)); break; }
                     var size = world.StorageSize(type);
-                    var box = side.New(type, RuntimeLayout.ObjectHeaderSize + size);
+                    var box = side.New(type, world.Layout.ObjectHeaderSize + size);
                     side.RunClassConstructor(type);
                     // ECMA-335 III.4.1：box 将完整值复制到新对象，结构体不能缩成一个整数。
-                    WriteValue(side, type, box + RuntimeLayout.ObjectHeaderSize, value);
+                    WriteValue(side, type, box + (ulong)world.Layout.ObjectHeaderSize, value);
                     stack.Push(StackValue.O(box));
                     break;
                 }
@@ -467,7 +467,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                     var actual = side.TypeOf(instance);
                     if (!ManagedTypes.Underlying(actual).Equals(ManagedTypes.Underlying(target)))
                         throw new CilThrow(Types.Corlib("System.InvalidCastException"));
-                    stack.Push(StackValue.I8(instance + RuntimeLayout.ObjectHeaderSize));
+                    stack.Push(StackValue.I8(instance + (ulong)world.Layout.ObjectHeaderSize));
                     break;
                 }
                 case Code.Ldftn:
@@ -741,7 +741,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
     {
         var offset = world.FieldOffset(field);
         if (field.DeclaringType is DefinitionRef { Definition.IsValueType: true })
-            return receiver.Bits + (ulong)(offset - RuntimeLayout.ObjectHeaderSize);
+            return receiver.Bits + (ulong)(offset - world.Layout.ObjectHeaderSize);
         return NotNull(receiver) + (ulong)offset;
     }
 
@@ -749,8 +749,8 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
     {
         var array = NotNull(arrayValue);
         var position = unchecked((ulong)indexValue.Integer);
-        if (position >= side.Read64(array + RuntimeLayout.ArrayMaxLength)) throw new CilThrow(Types.Corlib("System.IndexOutOfRangeException"));
-        return array + RuntimeLayout.ArrayData + position * (ulong)side.World.StorageSize(type);
+        if (position >= side.Read64(array + (ulong)side.World.Layout.ArrayMaxLength)) throw new CilThrow(Types.Corlib("System.IndexOutOfRangeException"));
+        return array + (ulong)side.World.Layout.ArrayData + position * (ulong)side.World.StorageSize(type);
     }
 
     /// <summary>callvirt 按接收者的运行时类型选择实现（接口方法经 interface offsets）。</summary>
@@ -821,7 +821,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         // String.Length 返回 UTF-16 单元数；原生侧仍读取实际字符串头部。
         if (callee.Method is { Name: "get_Length", IsStatic: false, Owner.FullName: "System.String", Parameters.Count: 0 })
         {
-            return ReadValue(side, Types.Int32, NotNull(values[0]) + RuntimeLayout.StringLength);
+            return ReadValue(side, Types.Int32, NotNull(values[0]) + (ulong)world.Layout.StringLength);
         }
         // Unsafe.As<T>(object) 只改变静态类型，方法体就是返回实参，不产生原生调用事件。
         if (callee.Method is { Name: "As", IsStatic: true, Owner.FullName: "System.Runtime.CompilerServices.Unsafe", Parameters.Count: 1 }) return values[0];

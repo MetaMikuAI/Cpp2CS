@@ -93,7 +93,7 @@ internal static class InterfaceDispatchPass
             var scaled = terms.Where(t => t is not Const && t != new Load(target, 64)).ToList();
             if (!terms.Contains(new Load(target, 64)) || scaled is not [Binary { Op: BinOp.Shl, Right: Const { Value: 4 } } shifted])
                 continue;
-            if (constant != (ulong)RuntimeLayout.VtableMethodPointer((int)slot.Value) && !(constant == (ulong)RuntimeLayout.ClassVtable && slot.Value > 0 && ExprMap.Walk(shifted.Left).Contains(Expr.C(slot.Value, 32))))
+            if (constant != (ulong)state.facts.RuntimeLayout.VtableMethodPointer((int)slot.Value) && !(constant == (ulong)state.facts.RuntimeLayout.ClassVtable && slot.Value > 0 && ExprMap.Walk(shifted.Left).Contains(Expr.C(slot.Value, 32))))
                 continue;
             var iface = state.defs.Expand(call.Arguments[1]);
             var operand = (iface is Symbol { Kind: SymbolKind.Class } c ? c.Value : null, (int)slot.Value);

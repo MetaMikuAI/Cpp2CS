@@ -21,10 +21,11 @@ public sealed partial class TypeOracle
             || SymTable.Resolve(condition) is not OpSym { Op: { Kind: OperatorKind.Compare, Cond: Cond.Eq }, Args: [var length, var zero] }
             || SymTable.Resolve(zero) is not ConstSym { Value: 0 }) return null;
         var (root, offset, index, _) = Decompose(data);
-        if (offset != RuntimeLayout.ArrayData || index is not null || TypeOf(root) is not ArrayRef { IsVector: true } array
+        if (offset != Layout.ArrayData || index is not null || TypeOf(root) is not ArrayRef { IsVector: true } array
             || !types.Unmanaged(array.Element)) return null;
         var bits = SymTable.Resolve(length) is SliceSym { Low: 0, Base: var whole } ? SymTable.Resolve(whole) : SymTable.Resolve(length);
-        return bits is ReadSym read && Decompose(read.Address) is (var owner, RuntimeLayout.ArrayMaxLength, null, _)
+        return bits is ReadSym read && Decompose(read.Address) is (var owner, var maxLengthOffset, null, _)
+            && maxLengthOffset == Layout.ArrayMaxLength
             && ReferenceEquals(SymTable.Resolve(owner), SymTable.Resolve(root)) ? (root, array) : null;
     }
 
@@ -134,8 +135,8 @@ public sealed partial class TypeOracle
             return index is null ? SlotTypes(owner, offset, statics.Kind == SymbolKind.ThreadStaticFields ? SlotKind.ThreadStatic : SlotKind.Static) : null;
         switch (TypeOf(root))
         {
-            case ArrayRef array when ElementSize(array.Element) is var size and > 0 && offset >= RuntimeLayout.ArrayData && (index is null || scale % size == 0):
-                return ValueTypes(array.Element, (offset - RuntimeLayout.ArrayData) % size);
+            case ArrayRef array when ElementSize(array.Element) is var size and > 0 && offset >= Layout.ArrayData && (index is null || scale % size == 0):
+                return ValueTypes(array.Element, (offset - Layout.ArrayData) % size);
             case DefinitionRef reference when ManagedTypes.IsReferenceType(reference) && index is null:
                 return SlotTypes(reference, offset, SlotKind.Instance);
             case ByRefRef { Element: var element } when index is null:
@@ -167,7 +168,7 @@ public sealed partial class TypeOracle
         if (type is DefinitionRef structure && types.Kind(structure) == TypeKind.Struct && types.Layouts.Of(structure) is { } layout)
             foreach (var field in layout.Fields)
             {
-                var at = offset + RuntimeLayout.ObjectHeaderSize - field.Offset;
+                var at = offset + Layout.ObjectHeaderSize - field.Offset;
                 if (at < 0 || at >= (ManagedTypes.IsReferenceType(field.Type) ? 8 : types.Size(field.Type))) continue;
                 nested = ValueTypes(field.Type, at);
                 break;
@@ -195,19 +196,21 @@ public sealed partial class TypeOracle
     /// 基址之外单独递推的字节偏移（base + φ）：同样按元素大小 size 的下标解释。start 是第一个元素相对基址的偏移：
     /// 数组为数据区起点，无类型指针缓冲区为 0。
     /// </summary>
-    private ElementCursor? OffsetCursor(PhiSym phi, int size, long start = RuntimeLayout.ArrayData)
+    private ElementCursor? OffsetCursor(PhiSym phi, int size, long? start = null)
     {
-        if (offsetCursors.TryGetValue((phi, size, start), out var known)) return known;
-        offsetCursors[(phi, size, start)] = null;
-        return offsetCursors[(phi, size, start)] = size > 0 ? FindCursor(phi, size, start) : null;
+        var origin = start ?? Layout.ArrayData;
+        if (offsetCursors.TryGetValue((phi, size, origin), out var known)) return known;
+        offsetCursors[(phi, size, origin)] = null;
+        return offsetCursors[(phi, size, origin)] = size > 0 ? FindCursor(phi, size, origin) : null;
     }
 
     /// <summary>
     /// φ 的每条边是自身加步长，或一个初值：数组上（可带比例下标）或外层游标上的地址；elementSize 不为零时初值没有数组，只是字节偏移。
     /// 步长是元素大小的倍数，各初值落在元素内的同一偏移。
     /// </summary>
-    private ElementCursor? FindCursor(PhiSym phi, int elementSize, long start = RuntimeLayout.ArrayData)
+    private ElementCursor? FindCursor(PhiSym phi, int elementSize, long? start = null)
     {
+        var origin = start ?? Layout.ArrayData;
         if (phi.Width != 64 || phi.Projection is not null || phi.Sources.Any(s => s is null)) return null;
         var edges = phi.Sources.Select(s => AddressTerms(s!)).ToArray();
         if (!edges.Any(e => ReferenceEquals(e.Root, phi) && e.Index is null && e.Offset != 0)) return null;
@@ -231,8 +234,8 @@ public sealed partial class TypeOracle
                     || array is not null && !ReferenceEquals(array, root)) return null;
                 (array, size) = (root, bytes);
             }
-            if (offset < start || index is not null && scale != size) return null;
-            var within = offset - start;
+            if (offset < origin || index is not null && scale != size) return null;
+            var within = offset - origin;
             if (inside is { } previous && previous != within % size) return null;
             inside = within % size;
             seeds[edge] = (index, within / size);
@@ -253,6 +256,6 @@ public sealed partial class TypeOracle
             if (bits.Width < 32) return null;
             syms.SetSource(counter, edge, syms.Binary(BinOp.Add, syms.Slice(bits, 0, 32), first, 32));
         }
-        return new(array, counter, start + inside.Value, size);
+        return new(array, counter, origin + inside.Value, size);
     }
 }

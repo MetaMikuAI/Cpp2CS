@@ -9,7 +9,7 @@ namespace Cpp2CS.Kernel.Callees;
 /// <summary>按恢复器实例缓存的原生输入证明；递归中的结果保持未知。</summary>
 internal sealed class NativeCalleeFacts(ProgramFacts facts, bool recoverUnusedInputs)
 {
-    private readonly ManagedAbi abi = new(facts.Layouts);
+    private readonly ManagedAbi abi = new(facts.Layouts, facts.RuntimeLayout);
     private readonly Cpp2CS.Machine.Lifting.FunctionLifter inputLifter = new(facts);
     internal readonly Dictionary<ulong, HashSet<Storage>?> nativeInputs = new();
     internal readonly Dictionary<ulong, bool> unusedResultBuffers = new();
@@ -22,7 +22,7 @@ internal sealed class NativeCalleeFacts(ProgramFacts facts, bool recoverUnusedIn
             // 未知签名保留全部可能的返回寄存器，x8 只承担间接返回地址，不是托管参数寄存器。
             var returned = convention.IntegerResults.Concat(convention.FloatResults)
                 .Select(r => (Expr)new Read(r, r.Bank == Bank.Vec ? 128 : 64)).ToArray();
-            var reads = Cpp2CS.Machine.Lifting.NativeInputs.Reads(inputLifter.Lift(entry, new Intrinsic("return", returned, 64), simplify: false));
+            var reads = Cpp2CS.Machine.Lifting.NativeInputs.Reads(inputLifter.Lift(entry, new Intrinsic("return", returned, 64), simplify: false), facts.RuntimeLayout);
             unused = convention.IndirectResult is { } buffer && reads is not null && !reads.Contains(buffer);
             unusedResultBuffers.Add(entry, unused);
         }
@@ -48,9 +48,9 @@ internal sealed class NativeCalleeFacts(ProgramFacts facts, bool recoverUnusedIn
                         .Select(p => (Expr)new Read(p.Register, p.Width)).ToArray();
                     var lifted = inputLifter.Lift(entry, returned.Length == 0 ? null : new Intrinsic("return", returned, 64), simplify: false);
                     var delegates = recoverUnusedInputs ? DelegateCallNormalizer.InputReads(facts, lifted.Function) : [];
-                    var interfaceTails = InterfaceTailProof.Find(lifted.Function, call => call is { Kind: CallKind.Direct or CallKind.Tail, Target: Const target } && facts.Code.RegionOf(target.Value) != CodeRegion.Managed && facts.Helpers.At(target.Value)?.Kind == HelperKind.InterfaceLookup);
+                    var interfaceTails = InterfaceTailProof.Find(lifted.Function, call => call is { Kind: CallKind.Direct or CallKind.Tail, Target: Const target } && facts.Code.RegionOf(target.Value) != CodeRegion.Managed && facts.Helpers.At(target.Value)?.Kind == HelperKind.InterfaceLookup, facts.RuntimeLayout);
                     // 委托尾跳转沿用完整布局与 Invoke ABI 证明；原始字段读取仍参与入口依赖分析。
-                    reads = Cpp2CS.Machine.Lifting.NativeInputs.Reads(lifted,
+                    reads = Cpp2CS.Machine.Lifting.NativeInputs.Reads(lifted, facts.RuntimeLayout,
                         recoverUnusedInputs ? (call, input) => delegates.TryGetValue(call, out var used) ? !used.Contains(input)
                             : call is { Op: null, Kind: CallKind.Direct or CallKind.Tail, Target: Const target } && UnusedInput(target.Value, input) : null,
                         call => delegates.ContainsKey(call) || interfaceTails.Contains(call));

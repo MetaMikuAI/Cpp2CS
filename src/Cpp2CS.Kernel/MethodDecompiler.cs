@@ -54,7 +54,7 @@ public sealed class MethodDecompiler
         this.finished = finished ?? [];
         lifter = new FunctionLifter(facts) { InlinesClosures = true };
         rewriter = new IdiomRewriter(facts) { RecordFilter = _ => false, RecoverUnusedInputs = true };
-        abi = new ManagedAbi(facts.Layouts);
+        abi = new ManagedAbi(facts.Layouts, facts.RuntimeLayout);
         shapes = new CallShapes(facts, abi, rewriter.UnusedInput);
         native = new NativeMethodFacts(facts, lifter, rewriter);
     }
@@ -274,7 +274,7 @@ public sealed class MethodDecompiler
         // 分派在内存提升之前解析，使经指针的调用效果有签名可依。
         var preliminary = ValueModel.Build(function, environment);
         // 路径拆分后才唯一确定的接收者。
-        if (StackBoxingPass.Run(function, new CallMemoryEffects(environment.Shape, abi), environment.Shape, abi.Size, FreshTemporaries(function)))
+        if (StackBoxingPass.Run(function, new CallMemoryEffects(environment.Shape, abi), environment.Shape, abi.Size, FreshTemporaries(function), facts.RuntimeLayout))
             preliminary = ValueModel.Build(function, environment);
         DispatchResolution.Run(function, preliminary, new TypeOracle(types, facts, method, environment.Shape, preliminary));
         // 每轮从稳定输入构建分析图，只累积已证明的调用目标，不回滚生产语句和 SSA。
@@ -306,7 +306,7 @@ public sealed class MethodDecompiler
             if (errors.Count > 0) return RecoveryDiagnostics.Fail(entry, $"L2 {errors[0]}", rule: "ExceptionStack");
         }
         // 帧提升消去异常值的栈副本后，落地跳板可能才成为纯传值链。
-        if (StackGuardNormalizer.Run(function))
+        if (StackGuardNormalizer.Run(function, facts.RuntimeLayout))
         {
             var errors = Cpp2CS.Machine.Ssa.Lowering.Cleanup(function);
             if (errors.Count > 0) return RecoveryDiagnostics.Fail(entry, $"L2 {errors[0]}", rule: "StackGuard");

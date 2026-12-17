@@ -8,7 +8,7 @@ namespace Cpp2CS.Tests.Execution;
 [ShapeModel("结构体", Basis = "AAPCS64 第 6.8 节的参数与返回值分类（HFA、不超过 16 字节经通用寄存器、更大的按引用、x8 间接返回）；值类型布局取 L1 字段布局")]
 internal sealed partial class StructAbi(WorldIndex index)
 {
-    public Aapcs64Classifier Classifier { get; } = new(index.Facts.Layouts);
+    public Aapcs64Classifier Classifier { get; } = new(index.Facts.Layouts, index.Facts.RuntimeLayout);
     private readonly Dictionary<MethodRef, Aapcs64Classifier.Signature> checkedSignatures = new();
 
     public Aapcs64Classifier.Signature Signature(MethodRef method)

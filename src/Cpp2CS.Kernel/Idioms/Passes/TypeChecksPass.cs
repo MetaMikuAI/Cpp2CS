@@ -20,17 +20,17 @@ internal static class TypeChecksPass
             // 深度比较：Ult(objDepth, typeDepth) 跳到失败一侧（或 Uge 跳到继续一侧）
             if (StripConversionsPass.StripConversions(Fold.Simplify(branch.Condition)) is not Compare { Cond: Cond.Ult or Cond.Uge } depth)
                 continue;
-            if (StripConversionsPass.StripConversions(state.RawDefinition(StripConversionsPass.StripConversions(depth.Left)) ?? depth.Left) is not Load { Width: 8, Address: Binary { Op: BinOp.Add, Right: Const { Value: RuntimeLayout.ClassTypeHierarchyDepth } } objectDepth })
+            if (StripConversionsPass.StripConversions(state.RawDefinition(StripConversionsPass.StripConversions(depth.Left)) ?? depth.Left) is not Load { Width: 8, Address: Binary { Op: BinOp.Add, Right: Const { Value: var objectDepthOffset } } objectDepth } || objectDepthOffset != (ulong)state.facts.RuntimeLayout.ClassTypeHierarchyDepth)
                 continue;
             var expandedTypeDepth = StripConversionsPass.StripConversions(state.defs.Expand(depth.Right));
-            if (expandedTypeDepth is not Load { Width: 8, Address: Binary { Op: BinOp.Add, Left: Symbol { Kind: SymbolKind.Class } type, Right: Const { Value: RuntimeLayout.ClassTypeHierarchyDepth } } })
+            if (expandedTypeDepth is not Load { Width: 8, Address: Binary { Op: BinOp.Add, Left: Symbol { Kind: SymbolKind.Class } type, Right: Const { Value: var typeDepthOffset } } } || typeDepthOffset != (ulong)state.facts.RuntimeLayout.ClassTypeHierarchyDepth)
                 continue;
             var klass = objectDepth.Left;
             var (fail, next) = depth.Cond == Cond.Ult ? (normal[0], normal[1]) : (normal[1], normal[0]);
             if (next.Predecessors.Count != 1 || next.IsLandingPad)
                 continue;
             // 继承链比较：*(klass->typeHierarchy + depth*8 - 8) == T
-            var hierarchy = Fold.Simplify(new Load(Fold.Simplify(new Binary(BinOp.Add, state.defs.Expand(klass), Expr.C(RuntimeLayout.ClassTypeHierarchy, 64), 64)), 64));
+            var hierarchy = Fold.Simplify(new Load(Fold.Simplify(new Binary(BinOp.Add, state.defs.Expand(klass), Expr.C((ulong)state.facts.RuntimeLayout.ClassTypeHierarchy, 64), 64)), 64));
             bool IsHierarchyTest(Expr e, out bool equal)
             {
                 equal = false;

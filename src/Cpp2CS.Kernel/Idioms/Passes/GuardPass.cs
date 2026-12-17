@@ -71,9 +71,9 @@ internal static class GuardPass
         Expr Field(int offset) => Fold.Simplify(new Binary(BinOp.Add, subject, Expr.C((ulong)offset, 64), 64));
         var (kind, template, enter, skip, offset, width, returnsArgument) = helpers[0] switch
         {
-            HelperKind.ClassInit => (OpKind.RunClassConstructor, Template.ClassConstructorGuard, 0UL, 1UL, RuntimeLayout.ClassCctorFinishedOrNoCctor, 32, false),
-            HelperKind.InitializedTypeInfo => (OpKind.InitClass, Template.InitClassGuard, 0UL, 1UL, RuntimeLayout.ClassBitflags1, 8, true),
-            HelperKind.InitMethodRgctx => (OpKind.InitMethodRgctx, Template.MethodRgctxGuard, 0UL, 0x1000UL, RuntimeLayout.MethodRgctxData, 64, true),
+            HelperKind.ClassInit => (OpKind.RunClassConstructor, Template.ClassConstructorGuard, 0UL, 1UL, state.facts.RuntimeLayout.ClassCctorFinishedOrNoCctor, 32, false),
+            HelperKind.InitializedTypeInfo => (OpKind.InitClass, Template.InitClassGuard, 0UL, 1UL, state.facts.RuntimeLayout.ClassBitflags1, 8, true),
+            HelperKind.InitMethodRgctx => (OpKind.InitMethodRgctx, Template.MethodRgctxGuard, 0UL, 0x1000UL, state.facts.RuntimeLayout.MethodRgctxData, 64, true),
             _ => default,
         };
         if (width == 0 || load.Address != Field(offset) || !Decides(enter, skip))

@@ -10,7 +10,7 @@ internal static class DynamicArrayElementChecksPass
         var changed = false;
         foreach (var block in state.function.Blocks)
             for (var i = 0; i < block.Statements.Count; i++)
-                if (block.Statements[i] is Call { Op: { Kind: OpKind.IsInst, Operand: null }, Arguments: [var value, var type] } call && (state.RawDefinition(type) ?? type) is Load { Width: 64, Address: var elementAddress } && SplitPass.Split(elementAddress) is (Use klass, RuntimeLayout.ClassElementClass) && state.RawDefinition(klass) is Load { Width: 64, Address: Use array })
+                if (block.Statements[i] is Call { Op: { Kind: OpKind.IsInst, Operand: null }, Arguments: [var value, var type] } call && (state.RawDefinition(type) ?? type) is Load { Width: 64, Address: var elementAddress } && SplitPass.Split(elementAddress) is (Use klass, var elementOffset) && elementOffset == (ulong)state.facts.RuntimeLayout.ClassElementClass && state.RawDefinition(klass) is Load { Width: 64, Address: Use array })
                 {
                     block.Statements[i] = call with
                     {

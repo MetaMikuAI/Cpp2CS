@@ -9,7 +9,7 @@ namespace Cpp2CS.Tests;
 /// Shape/Allocate 可脱离 IL2CPP 模型测试；Location 保留栈偏移及“栈上传副本指针”，供后续原生对照器使用。
 /// 不支持的语言映射（共享泛型、原生 SIMD 等）必须显式失败，不推测布局。
 /// </summary>
-internal sealed class Aapcs64Classifier(FieldLayouts layouts)
+internal sealed class Aapcs64Classifier(FieldLayouts layouts, RuntimeStructLayout runtimeLayout)
 {
     internal enum Kind { Void, Integer, Pointer, Float, Aggregate }
     internal sealed record Shape(Kind Kind, int Size, int Alignment, int FloatWidth = 0, int[]? HfaOffsets = null)
@@ -103,7 +103,7 @@ internal sealed class Aapcs64Classifier(FieldLayouts layouts)
             if (!active.Add(current)) throw new NotSupportedException($"递归值类型 {current}");
             var layout = layouts.Of((DefinitionRef)current) ?? throw new NotSupportedException($"布局未知 {current}");
             foreach (var slot in layout.Fields)
-                Visit(slot.Type, offset + slot.Offset - RuntimeLayout.ObjectHeaderSize,
+                Visit(slot.Type, offset + slot.Offset - runtimeLayout.ObjectHeaderSize,
                     path.Length == 0 ? slot.Field.Name : path + "." + slot.Field.Name, active);
             active.Remove(current);
         }

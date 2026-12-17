@@ -5,6 +5,7 @@ using System.Text;
 namespace Cpp2CS.Image;
 
 public sealed record ImageRange(string Name, ulong Address, long FileOffset, ulong FileSize, ulong MemorySize, bool Executable);
+public enum BinaryFormat { Elf64, Pe64 }
 public enum AddressKind { FileBacked, ZeroFill, Unmapped }
 public sealed record AddressResolution(AddressKind Kind, ImageRange? Range, long? FileOffset, ulong AvailableBytes);
 public sealed record CodeRelocation(ulong Address, int Size, string Kind, long RecordFileOffset);
@@ -22,6 +23,7 @@ public sealed class ImageDocument
     public ReadOnlyMemory<byte> Bytes => bytes;
     public string Sha256 { get; }
     public Cpp2CS.Model.Architecture Architecture { get; }
+    public BinaryFormat Format { get; }
     public ulong PreferredBase { get; }
     public IReadOnlyList<ImageRange> Ranges { get; }
     public IReadOnlyList<ImageRange> ExecutableRanges { get; }
@@ -68,12 +70,13 @@ public sealed class ImageDocument
     /// <summary>导出符号：ELF 动态符号表中已定义的函数，PE 导出表中的名称导出。</summary>
     public IReadOnlyDictionary<string, ulong> Exports { get; private init; } = new Dictionary<string, ulong>();
 
-    private ImageDocument(byte[] bytes, Cpp2CS.Model.Architecture architecture, ulong preferredBase, List<ImageRange> ranges,
+    private ImageDocument(byte[] bytes, Cpp2CS.Model.Architecture architecture, BinaryFormat format, ulong preferredBase, List<ImageRange> ranges,
         List<RelocationTableSummary> tables, List<CodeRelocation> codeRelocations)
     {
         this.bytes = bytes;
         Sha256 = Convert.ToHexString(SHA256.HashData(bytes));
         Architecture = architecture;
+        Format = format;
         PreferredBase = preferredBase;
         Ranges = ranges.OrderBy(r => r.Address).ToArray();
         ExecutableRanges = Ranges.Where(r => r.Executable).ToArray();
@@ -337,7 +340,7 @@ public sealed class ImageDocument
             if (entry.Defined) fixups[address] = unchecked(entry.Value + (ulong)addend);
             else imports[address] = entry.Name;
         }
-        return new(reader.Bytes, Cpp2CS.Model.Architecture.Arm64, ranges.Min(r => r.Address), ranges, collector.Summaries, collector.CodeRelocations)
+        return new(reader.Bytes, Cpp2CS.Model.Architecture.Arm64, BinaryFormat.Elf64, ranges.Min(r => r.Address), ranges, collector.Summaries, collector.CodeRelocations)
         {
             EhFrameHeader = ehFrameHeader,
             RelroRanges = relroRanges,
@@ -448,7 +451,7 @@ public sealed class ImageDocument
         var exports = new Dictionary<string, ulong>(StringComparer.Ordinal);
         if (directoryCount > 0 && reader.U32(optional + 112) is var exportRva and not 0)
             ReadPeExports(reader, ranges, imageBase, exportRva, exports);
-        return new(reader.Bytes, Cpp2CS.Model.Architecture.X64, imageBase, ranges, collector.Summaries, collector.CodeRelocations)
+        return new(reader.Bytes, Cpp2CS.Model.Architecture.X64, BinaryFormat.Pe64, imageBase, ranges, collector.Summaries, collector.CodeRelocations)
         {
             ExceptionDirectory = exceptionDirectory,
             Sections = ranges.Skip(1).Select(r => new ImageSection(r.Name, r.Address, r.MemorySize, 0, 2UL | (r.Executable ? 4UL : 0))).ToArray(),

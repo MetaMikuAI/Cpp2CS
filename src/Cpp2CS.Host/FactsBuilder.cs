@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using Cpp2CS.Facts;
+using Cpp2CS.Runtime;
 
 namespace Cpp2CS.Input
 {
@@ -25,6 +26,7 @@ namespace Cpp2CS.Input
             }
 
             var (model, builder) = Step("model", () => ModelBuilder.Load(binaryPath, metadataPath));
+            var runtimeLayout = RuntimeLayoutTable.Get(model.TargetAbi);
             var map = Step("codemap", () => CodeMap.Build(model.Image));
             var scan = Step("scan", () => CodeScan.Run(map));
             var (registrations, problems) = Step("registrations", () => RegistrationReader.Read(model, builder.CodeRegistration, builder.MetadataRegistration));
@@ -35,9 +37,9 @@ namespace Cpp2CS.Input
             Step("checks.code", () => { CodeChecks.Run(checks, map, scan, registrations); return 0; });
             var usages = Step("usages", () => UsageSlots.Build(model, map, scan));
             usages.Check(checks, registrations);
-            var helpers = Step("helpers", () => IdentifyHelpers(map, scan, registrations, usages, checks));
+            var helpers = Step("helpers", () => IdentifyHelpers(map, scan, registrations, usages, checks, runtimeLayout));
             Step("checks.exceptions", () => { ExceptionFacts.Check(checks, map, scan, helpers); return 0; });
-            Step("checks.runtime-layout", () => { LayoutChecks.Run(checks, map, scan, helpers); return 0; });
+            Step("checks.runtime-layout", () => { LayoutChecks.Run(checks, map, scan, helpers, runtimeLayout); return 0; });
             var layouts = new FieldLayouts(model);
             Step("layouts", () => { layouts.Check(checks); return 0; });
             var generic = registrations.Entries.Where(e => e.Kind is EntryKind.GenericMethod or EntryKind.GenericAdjustorThunk && e.Method is not null).ToArray();
@@ -54,6 +56,7 @@ namespace Cpp2CS.Input
                 Usages = usages,
                 Helpers = helpers,
                 Layouts = layouts,
+                RuntimeLayout = RuntimeLayoutTable.Get(model.TargetAbi),
                 Checks = checks,
                 Timings = timings,
                 Options = options ?? new(),
@@ -66,7 +69,7 @@ namespace Cpp2CS.Input
         }
 
         /// <summary>托管代码调用的、没有托管所有者的目标：运行时 helper、PLT 导入，以及 il2cpp 节中生成的无元数据函数。</summary>
-        private static RuntimeHelpers IdentifyHelpers(CodeMap map, CodeScan scan, Registrations registrations, UsageSlots usages, FactChecks checks)
+        private static RuntimeHelpers IdentifyHelpers(CodeMap map, CodeScan scan, Registrations registrations, UsageSlots usages, FactChecks checks, RuntimeStructLayout runtimeLayout)
         {
             var targets = new Dictionary<ulong, int>();
             for (var i = 0; i < map.Functions.Count; i++)
@@ -76,7 +79,7 @@ namespace Cpp2CS.Input
                     if (r.Kind is RefKind.Call or RefKind.TailCall && !registrations.ByAddress.ContainsKey(r.Target))
                         targets[r.Target] = targets.GetValueOrDefault(r.Target) + 1;
             }
-            var helpers = RuntimeHelpers.Identify(map, scan, targets, usages.SlotAddressBeforeCall);
+            var helpers = RuntimeHelpers.Identify(map, scan, targets, usages.SlotAddressBeforeCall, runtimeLayout);
             var all = helpers.Helpers.Values.ToArray();
             string Census(IEnumerable<RuntimeHelper> list) => string.Join("，", list.GroupBy(h => h.Kind).OrderByDescending(g => g.Sum(h => h.CallSites))
                 .Select(g => $"{g.Key}={g.Count()}个/{g.Sum(h => h.CallSites)}次"));

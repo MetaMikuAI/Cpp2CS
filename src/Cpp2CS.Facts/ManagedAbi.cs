@@ -44,7 +44,7 @@ public enum ValueKind { Void, Integer, Reference, Float, Double, Struct }
 /// 完全共享的类型参数占一个整数寄存器；其返回缓冲区放在显式参数之后、MethodInfo 之前。
 /// 大小与成员布局取自 <see cref="FieldLayouts"/>；缺少原生实例见证的开放类型参数无法分类（返回 null）。
 /// </summary>
-public sealed partial class ManagedAbi(ITypeLayouts layouts)
+public sealed partial class ManagedAbi(ITypeLayouts layouts, RuntimeStructLayout runtimeLayout)
 {
     private const int Registers = 8;
 
@@ -92,7 +92,7 @@ public sealed partial class ManagedAbi(ITypeLayouts layouts)
 
     /// <summary>值类型的实例字段（偏移相对值的起点，不含对象头）；没有布局为 null。</summary>
     public IReadOnlyList<(TypeRef Type, int Offset)>? Fields(DefinitionRef type) =>
-        layouts.Of(type) is { } layout ? layout.Fields.Select(f => (f.Type, f.Offset - RuntimeLayout.ObjectHeaderSize)).ToList() : null;
+        layouts.Of(type) is { } layout ? layout.Fields.Select(f => (f.Type, f.Offset - runtimeLayout.ObjectHeaderSize)).ToList() : null;
 
     /// <summary>签名中的类型以 method 的实参代入。无法分类时返回 null 并给出原因。</summary>
     public AbiSignature? Classify(MethodRef method, out string? problem)

@@ -22,11 +22,11 @@ internal static class ArrayPointerLoopsPass
                 if (sizes is [> 0 and var size]) arrays[new Variable(register, 0)] = size;
             }
         Func<Expr, TypeRef?>? typeOf = null;
-        return Run(state.function, arrays, state.RawDefinition, state.Fresh,
+        return Run(state.function, arrays, state.RawDefinition, state.Fresh, state.facts.RuntimeLayout,
             e => (typeOf ??= DelegateCallNormalizer.TypeQuery(state.facts, state.function))(e) is ArrayRef { IsVector: true } array ? Stride(array) : 0);
     }
 
-    internal static bool Run(MachineFunction function, IReadOnlyDictionary<Variable, int> arrays, Func<Expr, Expr?> definition, Func<Variable> fresh, Func<Expr, int>? arrayStride = null)
+    internal static bool Run(MachineFunction function, IReadOnlyDictionary<Variable, int> arrays, Func<Expr, Expr?> definition, Func<Variable> fresh, RuntimeStructLayout layout, Func<Expr, int>? arrayStride = null)
     {
         Use Root(Use value)
         {
@@ -72,7 +72,7 @@ internal static class ArrayPointerLoopsPass
                     var roots = terms.OfType<Use>().Where(u => Stride(u) > 0).ToArray();
                     var stride = roots is [var array] ? Stride(array) : initial is Const ? OffsetStride(pointer.Target) : 0;
                     if (stride <= 0
-                        || terms.OfType<Const>().Aggregate(0L, (sum, c) => sum + c.Signed) < (roots.Length == 1 ? RuntimeLayout.ArrayData : 0)
+                        || terms.OfType<Const>().Aggregate(0L, (sum, c) => sum + c.Signed) < (roots.Length == 1 ? layout.ArrayData : 0)
                         || ExprMap.Walk(initial).OfType<Use>().Any(u => u.Variable.Version != 0
                             && (!owners.TryGetValue(u.Variable, out var owner) || owner == block || !dominators.Dominates(owner.Index, block.Index)))
                         || induction.Step != (ulong)stride

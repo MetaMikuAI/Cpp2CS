@@ -26,7 +26,7 @@ public sealed partial class UnregisteredMethods
     internal static UnregisteredMethods Restore(Snapshot snapshot, BaseFacts facts)
     {
         var result = new UnregisteredMethods();
-        var abi = new ManagedAbi(facts.Layouts);
+        var abi = new ManagedAbi(facts.Layouts, facts.RuntimeLayout);
         MethodRef Method(int token) => token < 0 ? new(facts.Model.Methods[~token], [], []) : facts.Model.MethodSpecs[token];
         foreach (var item in snapshot.Methods)
         {

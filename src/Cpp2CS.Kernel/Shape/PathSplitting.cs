@@ -229,7 +229,7 @@ internal static class PathSplitting
         var accesses = model.ReadsAt(statement).Select(r => (r.Address, r.Width))
             .Concat(statement is Store store ? [(model.Operands(store)[0], store.Value.Width)] : []);
         foreach (var (address, width) in accesses)
-            if (oracle.Decompose(address) is (_, >= RuntimeLayout.ObjectHeaderSize, null, _) && oracle.Locate(address, width) is null)
+            if (oracle.Decompose(address) is (_, var offset, null, _) && offset >= oracle.Layout.ObjectHeaderSize && oracle.Locate(address, width) is null)
                 yield return (address, width);
     }
 

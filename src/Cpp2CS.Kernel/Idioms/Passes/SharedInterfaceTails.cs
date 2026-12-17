@@ -9,7 +9,7 @@ namespace Cpp2CS.Idioms;
 internal static class SharedInterfaceTails
 {
     /// <summary>接口查找、虚表读取或委托的 invoke_impl 在同一间接调用前合流时，把调用放回对应的入边。尾合并可以多层，入边的值可能又是上一层的 φ。</summary>
-    internal static bool SplitInvokes(MachineFunction function, Func<Expr, Expr> expand)
+    internal static bool SplitInvokes(MachineFunction function, Func<Expr, Expr> expand, RuntimeStructLayout layout)
     {
         var data = function.Blocks.SelectMany(b => b.Statements).OfType<Call>()
             .Where(c => c.Op?.Kind == OpKind.InterfaceInvokeData).SelectMany(c => c.Defines).ToHashSet();
@@ -22,16 +22,16 @@ internal static class SharedInterfaceTails
             if (load.Address is Use address && data.Contains(address.Variable)) return true;
             var terms = TermsPass.Terms(load.Address).ToArray();
             var offset = terms.OfType<Const>().Aggregate(0UL, (sum, c) => sum + c.Value);
-            if (offset == RuntimeLayout.DelegateInvokeImpl && terms.Count(e => e is not Const) == 1) return true;
+            if (offset == (ulong)layout.DelegateInvokeImpl && terms.Count(e => e is not Const) == 1) return true;
             return terms.Where(e => e is not Const).ToArray() is [Load { Width: 64 }]
-                && offset >= RuntimeLayout.ClassVtable && (offset - RuntimeLayout.ClassVtable) % RuntimeLayout.VirtualInvokeDataSize == 0;
+                && offset >= (ulong)layout.ClassVtable && (offset - (ulong)layout.ClassVtable) % (ulong)layout.VirtualInvokeDataSize == 0;
         }
         bool MergedClass(Block merge, Expr target)
         {
             if (expand(target) is not Load { Width: 64 } load) return false;
             var terms = TermsPass.Terms(load.Address);
             var offset = terms.OfType<Const>().Aggregate(0UL, (sum, c) => sum + c.Value);
-            return offset >= RuntimeLayout.ClassVtable && (offset - RuntimeLayout.ClassVtable) % RuntimeLayout.VirtualInvokeDataSize == 0
+            return offset >= (ulong)layout.ClassVtable && (offset - (ulong)layout.ClassVtable) % (ulong)layout.VirtualInvokeDataSize == 0
                 && terms.Where(e => e is not Const).ToArray() is [Use klass]
                 && merge.Statements.OfType<Phi>().FirstOrDefault(p => p.Target == klass.Variable) is { } classes
                 && classes.Sources.All(v => expand(new Use(v, 64)) is Load { Width: 64 });

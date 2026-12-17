@@ -18,13 +18,13 @@ internal static class SymbolsPass
             Expr? Map(Expr e)
             {
                 // FieldInfo 表按声明顺序排列，每项包含 name/type/parent/offset/token，共 32 字节。
-                if (e is Load { Width: 64, Address: Binary { Op: BinOp.Add, Left: Symbol { Kind: SymbolKind.Class, Value: DefinitionRef fieldOwner }, Right: Const { Value: RuntimeLayout.ClassFields } } } && fieldOwner.Definition.Fields.Count > 0)
+                if (e is Load { Width: 64, Address: Binary { Op: BinOp.Add, Left: Symbol { Kind: SymbolKind.Class, Value: DefinitionRef fieldOwner }, Right: Const { Value: var classFieldsOffset } } } && classFieldsOffset == (ulong)state.facts.RuntimeLayout.ClassFields && fieldOwner.Definition.Fields.Count > 0)
                 {
                     changed = true;
                     return new Symbol(SymbolKind.Field, new FieldRef(fieldOwner.Definition.Fields[0], fieldOwner));
                 }
 
-                if (e is Binary { Op: BinOp.Add, Left: Symbol { Kind: SymbolKind.Field, Value: FieldRef field }, Right: Const fieldOffset } && field.DeclaringType is DefinitionRef fieldType && fieldOffset.Value % RuntimeLayout.FieldInfoSize == 0 && fieldType.Definition.Fields.ToList().IndexOf(field.Field) + (long)fieldOffset.Value / RuntimeLayout.FieldInfoSize is var fieldIndex && fieldIndex >= 0 && fieldIndex < fieldType.Definition.Fields.Count)
+                if (e is Binary { Op: BinOp.Add, Left: Symbol { Kind: SymbolKind.Field, Value: FieldRef field }, Right: Const fieldOffset } && field.DeclaringType is DefinitionRef fieldType && fieldOffset.Value % (ulong)state.facts.RuntimeLayout.FieldInfoSize == 0 && fieldType.Definition.Fields.ToList().IndexOf(field.Field) + (long)fieldOffset.Value / (long)state.facts.RuntimeLayout.FieldInfoSize is var fieldIndex && fieldIndex >= 0 && fieldIndex < fieldType.Definition.Fields.Count)
                 {
                     changed = true;
                     return new Symbol(SymbolKind.Field, new FieldRef(fieldType.Definition.Fields[(int)fieldIndex], fieldType));
@@ -40,7 +40,7 @@ internal static class SymbolsPass
                 }
 
                 // MethodInfo.slot（uint16）：泛型实例与定义相同，取元数据中的槽位
-                if (e is Load { Width: 16, Address: Binary { Op: BinOp.Add, Left: Symbol { Kind: SymbolKind.Method, Value: MethodRef slotted }, Right: Const { Value: RuntimeLayout.MethodSlot } } } && slotted.Method.Slot is >= 0 and < 0xFFFF)
+                if (e is Load { Width: 16, Address: Binary { Op: BinOp.Add, Left: Symbol { Kind: SymbolKind.Method, Value: MethodRef slotted }, Right: Const { Value: var methodSlotOffset } } } && methodSlotOffset == (ulong)state.facts.RuntimeLayout.MethodSlot && slotted.Method.Slot is >= 0 and < 0xFFFF)
                 {
                     state.Result.Hit(Template.MethodSlot);
                     changed = true;
@@ -65,12 +65,12 @@ internal static class SymbolsPass
                 var own = basis is Use { Variable: { Version: 0 } v } && v.Storage == state.selfMethodInfo && ownDefinition is not null;
                 Symbol? found = (basis, offset) switch
                 {
-                    (Symbol { Kind: SymbolKind.Class } c, RuntimeLayout.ClassStaticFields) => new Symbol(SymbolKind.StaticFields, c.Value),
-                    (Symbol { Kind: SymbolKind.Method, Value: MethodRef m }, RuntimeLayout.MethodKlass) => new Symbol(SymbolKind.Class, m.DeclaringType),
-                    (_, RuntimeLayout.MethodKlass) when own => new Symbol(SymbolKind.Class, GenericFormPass.GenericForm(ownDefinition!.Owner)),
-                    (Symbol { Kind: SymbolKind.Method, Value: MethodRef m }, RuntimeLayout.MethodRgctxData) when rgctx => new Symbol(SymbolKind.Rgctx, TablePass.Table(m)),
-                    (_, RuntimeLayout.MethodRgctxData) when rgctx && own => new Symbol(SymbolKind.Rgctx, new RgctxTable(ownDefinition!.Owner.Assembly, ownDefinition.Token, ownDefinition.ToString(), null, null)),
-                    (Symbol { Kind: SymbolKind.Class, Value: DefinitionRef t }, RuntimeLayout.ClassRgctxData) when rgctx => new Symbol(SymbolKind.Rgctx, TablePass.Table(t)),
+                    (Symbol { Kind: SymbolKind.Class } c, var o) when o == (ulong)state.facts.RuntimeLayout.ClassStaticFields => new Symbol(SymbolKind.StaticFields, c.Value),
+                    (Symbol { Kind: SymbolKind.Method, Value: MethodRef m }, var o) when o == (ulong)state.facts.RuntimeLayout.MethodKlass => new Symbol(SymbolKind.Class, m.DeclaringType),
+                    (_, var o) when o == (ulong)state.facts.RuntimeLayout.MethodKlass && own => new Symbol(SymbolKind.Class, GenericFormPass.GenericForm(ownDefinition!.Owner)),
+                    (Symbol { Kind: SymbolKind.Method, Value: MethodRef m }, var o) when rgctx && o == (ulong)state.facts.RuntimeLayout.MethodRgctxData => new Symbol(SymbolKind.Rgctx, TablePass.Table(m)),
+                    (_, var o) when rgctx && own && o == (ulong)state.facts.RuntimeLayout.MethodRgctxData => new Symbol(SymbolKind.Rgctx, new RgctxTable(ownDefinition!.Owner.Assembly, ownDefinition.Token, ownDefinition.ToString(), null, null)),
+                    (Symbol { Kind: SymbolKind.Class, Value: DefinitionRef t }, var o) when rgctx && o == (ulong)state.facts.RuntimeLayout.ClassRgctxData => new Symbol(SymbolKind.Rgctx, TablePass.Table(t)),
                     (Symbol { Kind: SymbolKind.Rgctx, Value: RgctxTable table }, var o) when o % 8 == 0 => state.Entry(table, (int)(o / 8)),
                     _ => null,
                 };

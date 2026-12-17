@@ -93,7 +93,7 @@ public sealed class IdiomRewriter(ProgramFacts facts)
     internal readonly ProgramFacts facts = facts;
     internal readonly ImageSection[] guardSections = facts.Model.Image.Sections
         .Where(s => (s.Flags & 1) != 0 && !s.Executable && s.Name != ".got").ToArray();
-    internal readonly ManagedAbi abi = new(facts.Layouts);
+    internal readonly ManagedAbi abi = new(facts.Layouts, facts.RuntimeLayout);
     internal readonly Cpp2CS.Machine.Lifting.FactsCallModel calls = new(facts, new Arm64Machine(facts.Code).Convention);
     private NativeCalleeFacts? nativeCallees;
     internal NativeCalleeFacts NativeCallees => nativeCallees ??= new(facts, RecoverUnusedInputs);
@@ -143,7 +143,7 @@ public sealed class IdiomRewriter(ProgramFacts facts)
         if (!(state.TypeChecks() | state.CheckedTypeChains())) return false;
         var errors = Cpp2CS.Machine.Ssa.Lowering.Cleanup(function);
         if (errors.Count > 0) throw new InvalidOperationException($"类型检查识别后 SSA 不成立：{errors[0]}");
-        state.defs = new Defs(function);
+        state.defs = new Defs(function, facts.RuntimeLayout);
         SuccessfulTypeCheckValuesPass.Run(function, state.RawDefinition, state.Fresh, c => !known.Contains(c.Site));
         return true;
     }
@@ -158,7 +158,7 @@ public sealed class IdiomRewriter(ProgramFacts facts)
     {
         private readonly Dictionary<Variable, Expr> values = new();
 
-        public Defs(MachineFunction function)
+        public Defs(MachineFunction function, RuntimeStructLayout layout)
         {
             foreach (var stmt in function.Blocks.SelectMany(b => b.Statements))
                 if (stmt is Define define) values[define.Target] = define.Value;
@@ -195,8 +195,8 @@ public sealed class IdiomRewriter(ProgramFacts facts)
                 if (source is Load { Width: 64, Address: Symbol { Kind: SymbolKind.Method } }) { values[phi.Target] = source; continue; }
                 var part = source is Ir.Convert { Kind: ConvKind.ZeroExtend } conversion ? conversion.Operand : source;
                 if (part is Load { Address: Binary { Op: BinOp.Add, Left: Load { Width: 64 } or Symbol { Kind: SymbolKind.Class }, Right: Const offset } } metadata
-                    && (metadata.Width == 8 && offset.Value == RuntimeLayout.ClassTypeHierarchyDepth
-                        || metadata.Width == 64 && offset.Value == RuntimeLayout.ClassTypeHierarchy)) values[phi.Target] = source;
+                    && (metadata.Width == 8 && offset.Value == (ulong)layout.ClassTypeHierarchyDepth
+                        || metadata.Width == 64 && offset.Value == (ulong)layout.ClassTypeHierarchy)) values[phi.Target] = source;
             }
         }
 

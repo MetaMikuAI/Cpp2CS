@@ -5,6 +5,6 @@ internal static class InitializedClassLoadsPass
 {
     internal static bool InitializedClassLoads(this IdiomState state)
     {
-        return ClassInitializationFacts.Run(state.function, constructorFacts: state.self?.Method.Name != ".cctor");
+        return ClassInitializationFacts.Run(state.function, state.facts.RuntimeLayout, constructorFacts: state.self?.Method.Name != ".cctor");
     }
 }

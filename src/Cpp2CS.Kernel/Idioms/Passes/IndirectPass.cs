@@ -18,9 +18,9 @@ internal static class IndirectPass
         Template template = default;
         // vtable：target = klass->vtable[n].methodPtr，klass = *obj，obj 为第一个参数，klass->vtable[n].method 作为参数传入
         // MethodInfo* 参数可能未设置（被调用者不读它时编译器省略），所以只要求 this 与 vtable 槽位的形态
-        if (rest is [Load { Width: 64 } klass] && constant >= RuntimeLayout.ClassVtable && (constant - RuntimeLayout.ClassVtable) % RuntimeLayout.VirtualInvokeDataSize == 0 && expanded.Length > 0 && expanded[0] == klass.Address)
+        if (rest is [Load { Width: 64 } klass] && constant >= (ulong)state.facts.RuntimeLayout.ClassVtable && (constant - (ulong)state.facts.RuntimeLayout.ClassVtable) % (ulong)state.facts.RuntimeLayout.VirtualInvokeDataSize == 0 && expanded.Length > 0 && expanded[0] == klass.Address)
         {
-            op = new RuntimeOp(OpKind.CallVirtual, (int)((constant - RuntimeLayout.ClassVtable) / RuntimeLayout.VirtualInvokeDataSize));
+            op = new RuntimeOp(OpKind.CallVirtual, (int)((constant - (ulong)state.facts.RuntimeLayout.ClassVtable) / (ulong)state.facts.RuntimeLayout.VirtualInvokeDataSize));
             template = Template.VirtualCall;
         }
         // 接口：target = data->methodPtr，data 为 InterfaceInvokeData 的结果，data->method 作为参数传入
@@ -29,18 +29,18 @@ internal static class IndirectPass
             op = new RuntimeOp(OpKind.CallInterface, operand);
             template = Template.InterfaceCall;
         }
-        else if (rest is [Use { Variable: var resolvedMethod }] && constant == RuntimeLayout.MethodVirtualPointer && state.genericVirtual.TryGetValue(resolvedMethod, out var gvm))
+        else if (rest is [Use { Variable: var resolvedMethod }] && constant == (ulong)state.facts.RuntimeLayout.MethodVirtualPointer && state.genericVirtual.TryGetValue(resolvedMethod, out var gvm))
         {
             op = new RuntimeOp(OpKind.CallGenericVirtual, gvm);
             template = Template.GenericVirtualCall;
         }
-        else if (rest.Count == 1 && constant == RuntimeLayout.DelegateInvokeImpl)
+        else if (rest.Count == 1 && constant == (ulong)state.facts.RuntimeLayout.DelegateInvokeImpl)
         {
             op = new RuntimeOp(OpKind.CallDelegate, null);
             template = Template.DelegateCall;
         }
         // MethodInfo.methodPointer：target = method->methodPointer，method 本身作为参数传入
-        else if (constant == RuntimeLayout.MethodPointer && rest.Count == 1 && expanded.Contains(rest[0]))
+        else if (constant == (ulong)state.facts.RuntimeLayout.MethodPointer && rest.Count == 1 && expanded.Contains(rest[0]))
         {
             op = new RuntimeOp(OpKind.CallMethodPointer, rest[0] is Symbol { Kind: SymbolKind.Method } m ? m.Value : null);
             template = Template.MethodPointerCall;

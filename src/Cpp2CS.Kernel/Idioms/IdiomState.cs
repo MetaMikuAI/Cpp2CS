@@ -19,7 +19,7 @@ internal sealed class IdiomState(IdiomRewriter owner, MachineFunction function)
     /// <summary>由槽位读取得到的符号 → 槽位地址（模板实例的输入位置）。</summary>
     internal readonly Dictionary<Symbol, ulong> symbolSlots = new();
     internal NameSupply? Names;
-    internal Defs defs = new(function);
+    internal Defs defs = new(function, owner.facts.RuntimeLayout);
     internal readonly bool recording = owner.RecordFilter?.Invoke(function.Entry) ?? true;
     /// <summary>函数自身的托管所有者与其 MethodInfo* 入口位置（共享泛型代码由此取自身的 RGCTX）。</summary>
     internal MethodRef? self;

@@ -26,7 +26,7 @@ internal sealed class DelegateCallNormalizer
     private DelegateCallNormalizer(ProgramFacts facts, MachineFunction function)
     {
         this.facts = facts;
-        abi = new(facts.Layouts);
+        abi = new(facts.Layouts, facts.RuntimeLayout);
         var all = function.Blocks.SelectMany(b => b.Statements).ToArray();
         definitions = all.OfType<Define>().ToDictionary(d => d.Target, d => d.Value);
         foreach (var (_, dead) in function.Dead) definitions.TryAdd(dead.Target, dead.Value);
@@ -270,7 +270,7 @@ internal sealed class DelegateCallNormalizer
         {
             var candidates = frameTypes.Where(p => member.Offset >= p.Key && member.Offset + memberRead.Width / 8 <= p.Key + abi.Size(p.Value))
                 .SelectMany(p => p.Value is DefinitionRef type && facts.Layouts.Of(type) is { } layout
-                    ? FieldTypes(layout.Fields, member.Offset - p.Key + RuntimeLayout.ObjectHeaderSize, memberRead.Width) : [])
+                    ? FieldTypes(layout.Fields, member.Offset - p.Key + facts.RuntimeLayout.ObjectHeaderSize, memberRead.Width) : [])
                 .Distinct().ToArray();
             if (candidates is [var fieldType]) return fieldType;
         }
@@ -283,7 +283,7 @@ internal sealed class DelegateCallNormalizer
         if (owner is ByRefRef { Element: DefinitionRef { Definition.IsValueType: true } valueType })
         {
             owner = valueType;
-            fieldOffset += RuntimeLayout.ObjectHeaderSize;
+            fieldOffset += facts.RuntimeLayout.ObjectHeaderSize;
         }
         for (var current = owner; current is DefinitionRef type; current = type.Definition.BaseType?.Substitute(type.Arguments, []))
         {
@@ -305,8 +305,8 @@ internal sealed class DelegateCallNormalizer
         });
         if (form.Root is null || TypeOf(form.Root, new(active)) is not ArrayRef array) return null;
         var size = abi.Size(array.Element);
-        if (size <= 0 || size * 8 != load.Width || form.Offset < RuntimeLayout.ArrayData
-            || (form.Offset - RuntimeLayout.ArrayData) % size != 0) return null;
+        if (size <= 0 || size * 8 != load.Width || form.Offset < facts.RuntimeLayout.ArrayData
+            || (form.Offset - facts.RuntimeLayout.ArrayData) % size != 0) return null;
         if (form.Terms.Count == 0) return array.Element;
         if (form.Terms is not [var index]) return null;
         var scale = Top(index) switch
@@ -363,7 +363,7 @@ internal sealed class DelegateCallNormalizer
             if (abi.Kind(field.Type) == ValueKind.Struct && field.Type is DefinitionRef value
                 && facts.Layouts.Of(value) is { } layout)
             {
-                foreach (var leaf in FieldTypes(layout.Fields, offset - field.Offset + RuntimeLayout.ObjectHeaderSize, width))
+                foreach (var leaf in FieldTypes(layout.Fields, offset - field.Offset + facts.RuntimeLayout.ObjectHeaderSize, width))
                     yield return leaf;
             }
             else if (field.Offset == offset && size * 8 == width) yield return field.Type;

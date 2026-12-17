@@ -21,7 +21,9 @@ internal static class StaticFieldPhiLoadsPass
                     return Expr.C(pointer, 64);
             }
 
-            return SplitPass.Split(load.Address) is (Symbol { Kind: SymbolKind.Class } type, RuntimeLayout.ClassStaticFields) ? new Symbol(SymbolKind.StaticFields, type.Value) : mapped;
+            if (SplitPass.Split(load.Address) is (Symbol { Kind: SymbolKind.Class } type, var offset) && offset == (ulong)state.facts.RuntimeLayout.ClassStaticFields)
+                return new Symbol(SymbolKind.StaticFields, type.Value);
+            return mapped;
         }
 
         var changed = false;

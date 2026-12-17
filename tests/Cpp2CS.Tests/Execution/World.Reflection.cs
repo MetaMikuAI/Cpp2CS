@@ -16,7 +16,7 @@ internal sealed partial class World
         if (runtimeTypeObjects.TryGetValue(type, out var address)) return address;
         var runtimeType = Types.Corlib("System.RuntimeType");
         address = Reserve(Index.Facts.Layouts.Of(runtimeType)!.InstanceSize);
-        Put64(address + RuntimeLayout.ObjectKlass, Klass(runtimeType));
+        Put64(address + (ulong)Layout.ObjectKlass, Klass(runtimeType));
         runtimeTypeObjects.Add(type, address);
         reflectedRuntimeTypes.Add(address, type);
         return address;

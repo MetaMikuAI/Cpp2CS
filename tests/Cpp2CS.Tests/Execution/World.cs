@@ -27,7 +27,7 @@ internal sealed class WorldIndex
     {
         Facts = facts;
         Types = types;
-        Abi = new ManagedAbi(facts.Layouts);
+        Abi = new ManagedAbi(facts.Layouts, facts.RuntimeLayout);
         StructAbi = new StructAbi(this);
         EagerTypes = EagerClassConstruction.Read(facts);
         void Add(ulong address, MethodRef method)
@@ -218,6 +218,7 @@ internal sealed partial class World
     public WorldIndex Index { get; }
     public ManagedTypes Types => Index.Types;
     private FieldLayouts Layouts => Index.Facts.Layouts;
+    public RuntimeStructLayout Layout => Index.Facts.RuntimeLayout;
     /// <summary>当前执行侧：合成的字节同时写入它的内存。</summary>
     public Side? Active { get; set; }
     /// <summary>本方法对照的墙钟截止时刻；超过时两侧都停止，本例记为不可检查。</summary>
@@ -304,11 +305,11 @@ internal sealed partial class World
     }
 
     /// <summary>Il2CppType*：即 &amp;klass->byval_arg。</summary>
-    public ulong TypePointer(TypeRef type) => Klass(type) + RuntimeLayout.ClassByvalArg;
+    public ulong TypePointer(TypeRef type) => Klass(type) + (ulong)Layout.ClassByvalArg;
 
     /// <summary>RuntimeTypeHandle（Il2CppType*）对应的类型。</summary>
     public TypeRef TypeOfHandle(ulong handle) =>
-        TypeOfKlass(handle - RuntimeLayout.ClassByvalArg) ?? throw new Unsupported($"0x{handle:x} 不是合成的类型句柄");
+        TypeOfKlass(handle - (ulong)Layout.ClassByvalArg) ?? throw new Unsupported($"0x{handle:x} 不是合成的类型句柄");
 
     public ulong Klass(TypeRef type)
     {
@@ -332,34 +333,34 @@ internal sealed partial class World
             default:
                 throw new Unsupported($"类型 {type} 的 klass");
         }
-        klass = Reserve(RuntimeLayout.ClassVtable + vtable.Count * RuntimeLayout.VirtualInvokeDataSize, 8);
+        klass = Reserve(Layout.ClassVtable + vtable.Count * Layout.VirtualInvokeDataSize, 8);
         klasses.Add(type, klass);
         klassTypes.Add(klass, type);
 
         var name = definition?.Definition.Name ?? type.ToString();
-        Put64(klass + RuntimeLayout.ClassImage, klass);
+        Put64(klass + (ulong)Layout.ClassImage, klass);
         Put64(klass + 0x10, CString(name));
         Put64(klass + 0x18, CString(definition?.Definition.Namespace ?? ""));
-        Put8(klass + RuntimeLayout.ClassByvalArg + 0xA, TypeEnum(type));
-        Put64(klass + RuntimeLayout.ClassKlass, klass);
+        Put8(klass + (ulong)Layout.ClassByvalArg + 0xA, TypeEnum(type));
+        Put64(klass + (ulong)Layout.ClassKlass, klass);
         // CodeGenModule 注册的 eager 类型在程序启动时完成构造；完整注册表与特性交叉核对见 EagerClassConstruction。
         var pending = definition is { } withCctor && withCctor.Definition.Methods.Any(m => m.Name == ".cctor") && !type.Equals(initializedOwner)
             && !Index.EagerTypes.Contains(withCctor.Definition) && Rng($"cctor:{type}").Next(3) == 0;
         if (pending) uninitialized.Add(type);
-        Put32(klass + RuntimeLayout.ClassCctorStarted, pending ? 0u : 1);
-        Put32(klass + RuntimeLayout.ClassCctorFinishedOrNoCctor, pending ? 0u : 1);
+        Put32(klass + (ulong)Layout.ClassCctorStarted, pending ? 0u : 1);
+        Put32(klass + (ulong)Layout.ClassCctorFinishedOrNoCctor, pending ? 0u : 1);
 
         var hierarchy = new List<TypeRef>();
         if (type is ArrayRef array)
         {
             var element = Klass(array.Element);
-            Put64(klass + RuntimeLayout.ClassElementClass, element);
-            Put64(klass + RuntimeLayout.ClassCastClass, element);
-            Put64(klass + RuntimeLayout.ClassParent, Klass(Types.Corlib("System.Array")));
-            Put32(klass + RuntimeLayout.ClassInstanceSize, RuntimeLayout.ArrayData);
-            Put32(klass + RuntimeLayout.ClassElementSize, (uint)StorageSize(array.Element));
-            Put8(klass + RuntimeLayout.ClassRank, 1);
-            Put32(klass + RuntimeLayout.ClassFlags, (uint)(TypeAttributes.Public | TypeAttributes.Sealed));
+            Put64(klass + (ulong)Layout.ClassElementClass, element);
+            Put64(klass + (ulong)Layout.ClassCastClass, element);
+            Put64(klass + (ulong)Layout.ClassParent, Klass(Types.Corlib("System.Array")));
+            Put32(klass + (ulong)Layout.ClassInstanceSize, (uint)Layout.ArrayData);
+            Put32(klass + (ulong)Layout.ClassElementSize, (uint)StorageSize(array.Element));
+            Put8(klass + (ulong)Layout.ClassRank, 1);
+            Put32(klass + (ulong)Layout.ClassFlags, (uint)(TypeAttributes.Public | TypeAttributes.Sealed));
             hierarchy.AddRange(Hierarchy(Types.Corlib("System.Array")));
             hierarchy.Add(type);
         }
@@ -368,50 +369,50 @@ internal sealed partial class World
             var d = definition!;
             var layout = Layouts.Of(d) ?? throw new Unsupported($"类型 {d} 没有布局");
             var underlying = ManagedTypes.Underlying(d);
-            Put64(klass + RuntimeLayout.ClassElementClass, klass);
-            Put64(klass + RuntimeLayout.ClassCastClass, underlying.Equals(d) ? klass : Klass(underlying));
+            Put64(klass + (ulong)Layout.ClassElementClass, klass);
+            Put64(klass + (ulong)Layout.ClassCastClass, underlying.Equals(d) ? klass : Klass(underlying));
             if (d.Definition.DeclaringType is { } outer)
-                Put64(klass + RuntimeLayout.ClassDeclaringType, Klass(new DefinitionRef(outer, d.Arguments.Take(outer.GenericParameters.Count).ToArray())));
-            if (d.Definition.BaseType?.Substitute(d.Arguments, []) is { } baseType) Put64(klass + RuntimeLayout.ClassParent, Klass(baseType));
-            Put64(klass + RuntimeLayout.ClassStaticFields, Reserve(Math.Max(layout.StaticSize, 8)));
-            Put32(klass + RuntimeLayout.ClassInstanceSize, (uint)layout.InstanceSize);
-            Put32(klass + RuntimeLayout.ClassActualSize, (uint)layout.ActualSize);
-            Put32(klass + RuntimeLayout.ClassElementSize, d.Definition.IsValueType ? (uint)layout.ValueSize : 8);
-            Put32(klass + RuntimeLayout.ClassStaticFieldsSize, (uint)layout.StaticSize);
-            Put32(klass + RuntimeLayout.ClassFlags, (uint)d.Definition.Attributes);
-            Put32(klass + RuntimeLayout.ClassToken, d.Definition.Token);
-            Put8(klass + RuntimeLayout.ClassMinimumAlignment, (byte)layout.MinimumAlignment);
+                Put64(klass + (ulong)Layout.ClassDeclaringType, Klass(new DefinitionRef(outer, d.Arguments.Take(outer.GenericParameters.Count).ToArray())));
+            if (d.Definition.BaseType?.Substitute(d.Arguments, []) is { } baseType) Put64(klass + (ulong)Layout.ClassParent, Klass(baseType));
+            Put64(klass + (ulong)Layout.ClassStaticFields, Reserve(Math.Max(layout.StaticSize, 8)));
+            Put32(klass + (ulong)Layout.ClassInstanceSize, (uint)layout.InstanceSize);
+            Put32(klass + (ulong)Layout.ClassActualSize, (uint)layout.ActualSize);
+            Put32(klass + (ulong)Layout.ClassElementSize, d.Definition.IsValueType ? (uint)layout.ValueSize : 8);
+            Put32(klass + (ulong)Layout.ClassStaticFieldsSize, (uint)layout.StaticSize);
+            Put32(klass + (ulong)Layout.ClassFlags, (uint)d.Definition.Attributes);
+            Put32(klass + (ulong)Layout.ClassToken, d.Definition.Token);
+            Put8(klass + (ulong)Layout.ClassMinimumAlignment, (byte)layout.MinimumAlignment);
             var offsets = d.Definition.InterfaceOffsets;
             if (offsets.Count > 0)
             {
-                var pairs = Reserve(offsets.Count * RuntimeLayout.InterfaceOffsetPairSize, 8);
+                var pairs = Reserve(offsets.Count * Layout.InterfaceOffsetPairSize, 8);
                 for (var i = 0; i < offsets.Count; i++)
                 {
-                    Put64(pairs + (ulong)(i * RuntimeLayout.InterfaceOffsetPairSize), Klass(offsets[i].Interface.Substitute(d.Arguments, [])));
-                    Put32(pairs + (ulong)(i * RuntimeLayout.InterfaceOffsetPairSize + 8), (uint)offsets[i].Offset);
+                    Put64(pairs + (ulong)(i * Layout.InterfaceOffsetPairSize), Klass(offsets[i].Interface.Substitute(d.Arguments, [])));
+                    Put32(pairs + (ulong)(i * Layout.InterfaceOffsetPairSize + 8), (uint)offsets[i].Offset);
                 }
-                Put64(klass + RuntimeLayout.ClassInterfaceOffsets, pairs);
-                Put16(klass + RuntimeLayout.ClassInterfaceOffsetsCount, (ushort)offsets.Count);
+                Put64(klass + (ulong)Layout.ClassInterfaceOffsets, pairs);
+                Put16(klass + (ulong)Layout.ClassInterfaceOffsetsCount, (ushort)offsets.Count);
             }
             // 泛型类实例的 RGCTX（Class+0xC0）：内联的泛型类方法经 MethodInfo→klass→rgctx_data 取类（如 IUniTaskSource<T>）。
             if (d.Arguments.Count > 0 && Index.Facts.Registrations.Rgctx.TryGetValue((d.Definition.Assembly, d.Definition.Token), out var classRgctx))
-                Put64(klass + RuntimeLayout.ClassRgctxData, RgctxArray(classRgctx, t => t.Substitute(d.Arguments, [])));
+                Put64(klass + (ulong)Layout.ClassRgctxData, RgctxArray(classRgctx, t => t.Substitute(d.Arguments, [])));
             hierarchy.AddRange(Hierarchy(d));
             byte flags1 = 0x03;
             if (d.Definition.IsEnum) flags1 |= 0x04;
             if (layout.HasReferences) flags1 |= 0x20;
-            Put8(klass + RuntimeLayout.ClassBitflags1, flags1);
+            Put8(klass + (ulong)Layout.ClassBitflags1, flags1);
         }
-        Put8(klass + RuntimeLayout.ClassBitflags2, 0x21);
-        Put16(klass + RuntimeLayout.ClassVtableCount, (ushort)vtable.Count);
+        Put8(klass + (ulong)Layout.ClassBitflags2, 0x21);
+        Put16(klass + (ulong)Layout.ClassVtableCount, (ushort)vtable.Count);
         var chain = Reserve(hierarchy.Count * 8, 8);
         for (var i = 0; i < hierarchy.Count; i++) Put64(chain + (ulong)(i * 8), hierarchy[i].Equals(type) ? klass : Klass(hierarchy[i]));
-        Put64(klass + RuntimeLayout.ClassTypeHierarchy, chain);
-        Put8(klass + RuntimeLayout.ClassTypeHierarchyDepth, (byte)hierarchy.Count);
+        Put64(klass + (ulong)Layout.ClassTypeHierarchy, chain);
+        Put8(klass + (ulong)Layout.ClassTypeHierarchyDepth, (byte)hierarchy.Count);
         for (var i = 0; i < vtable.Count; i++)
             if (vtable[i] is { } method)
             {
-                var entry = klass + (ulong)(RuntimeLayout.ClassVtable + i * RuntimeLayout.VirtualInvokeDataSize);
+                var entry = klass + (ulong)(Layout.ClassVtable + i * Layout.VirtualInvokeDataSize);
                 Put64(entry, Index.CodeAddress(method));
                 Put64(entry + 8, MethodInfo(method));
             }
@@ -443,24 +444,24 @@ internal sealed partial class World
     public ulong MethodInfo(MethodRef method)
     {
         if (methodInfos.TryGetValue(method, out var info)) return info;
-        info = Reserve(RuntimeLayout.MethodInfoSize, 8);
+        info = Reserve(Layout.MethodInfoSize, 8);
         methodInfos.Add(method, info);
         methodInfoOwners.Add(info, method);
         var code = Index.CodeAddress(method);
-        Put64(info + RuntimeLayout.MethodPointer, code);
-        Put64(info + RuntimeLayout.MethodVirtualPointer, code);
-        Put64(info + RuntimeLayout.MethodName, CString(method.Method.Name));
+        Put64(info + (ulong)Layout.MethodPointer, code);
+        Put64(info + (ulong)Layout.MethodVirtualPointer, code);
+        Put64(info + (ulong)Layout.MethodName, CString(method.Method.Name));
         // 调用方几乎不读 MethodInfo 的内容；声明类型合成不了（如未实例化的泛型定义）时 klass 留 0
-        try { Put64(info + RuntimeLayout.MethodKlass, Klass(method.DeclaringType)); }
+        try { Put64(info + (ulong)Layout.MethodKlass, Klass(method.DeclaringType)); }
         catch (Unsupported) { }
-        Put32(info + RuntimeLayout.MethodToken, method.Method.Token);
-        Put16(info + RuntimeLayout.MethodFlags, (ushort)method.Method.Attributes);
-        Put16(info + RuntimeLayout.MethodSlot, (ushort)method.Method.Slot);
-        Put8(info + RuntimeLayout.MethodParametersCount, (byte)method.Method.Parameters.Count);
+        Put32(info + (ulong)Layout.MethodToken, method.Method.Token);
+        Put16(info + (ulong)Layout.MethodFlags, (ushort)method.Method.Attributes);
+        Put16(info + (ulong)Layout.MethodSlot, (ushort)method.Method.Slot);
+        Put8(info + (ulong)Layout.MethodParametersCount, (byte)method.Method.Parameters.Count);
         // 泛型方法实例的 RGCTX 数组（MethodInfo+0x38）：按元数据的 RGCTX 定义代入实例实参（内联的泛型方法经它取类，如 Array.Empty<T> 的 EmptyArray<T>）。
         if (method.MethodArguments.Count > 0
             && Index.Facts.Registrations.Rgctx.TryGetValue((method.Method.Owner.Assembly, method.Method.Token), out var entries))
-            Put64(info + RuntimeLayout.MethodRgctxData, RgctxArray(entries, t => t.Substitute(method.TypeArguments, method.MethodArguments)));
+            Put64(info + (ulong)Layout.MethodRgctxData, RgctxArray(entries, t => t.Substitute(method.TypeArguments, method.MethodArguments)));
         return info;
     }
 
@@ -513,9 +514,9 @@ internal sealed partial class World
         if (fieldInfos.TryGetValue(field, out var info)) return info;
         info = Reserve(0x20, 8);
         fieldInfos.Add(field, info);
-        Put64(info + RuntimeLayout.FieldName, CString(field.Field.Name));
-        Put64(info + RuntimeLayout.FieldParent, Klass(field.DeclaringType));
-        Put32(info + RuntimeLayout.FieldOffset, (uint)FieldOffset(field));
+        Put64(info + (ulong)Layout.FieldName, CString(field.Field.Name));
+        Put64(info + (ulong)Layout.FieldParent, Klass(field.DeclaringType));
+        Put32(info + (ulong)Layout.FieldOffset, (uint)FieldOffset(field));
         return info;
     }
 
@@ -547,7 +548,7 @@ internal sealed partial class World
 
     public ulong StaticAddress(FieldRef field)
     {
-        var block = BinaryPrimitives.ReadUInt64LittleEndian(runtime.AsSpan((int)(Klass(field.DeclaringType) + RuntimeLayout.ClassStaticFields - RuntimeBase), 8));
+        var block = BinaryPrimitives.ReadUInt64LittleEndian(runtime.AsSpan((int)(Klass(field.DeclaringType) + (ulong)Layout.ClassStaticFields - RuntimeBase), 8));
         return block + (ulong)FieldOffset(field);
     }
 
@@ -566,7 +567,7 @@ internal sealed partial class World
             RegisterValue(address, type);
             if (type is not DefinitionRef d || Layouts.Of(d) is not { } layout) throw new Unsupported($"结构 {type} 的布局");
             foreach (var slot in layout.Fields)
-                Fill(address + (ulong)(slot.Offset - RuntimeLayout.ObjectHeaderSize), slot.Type.Substitute(d.Arguments, []), $"{key}.{slot.Field.Name}", depth);
+                Fill(address + (ulong)(slot.Offset - Layout.ObjectHeaderSize), slot.Type.Substitute(d.Arguments, []), $"{key}.{slot.Field.Name}", depth);
             return;
         }
         PutValue(address, Value(type, key, depth), StorageSize(type));
@@ -657,7 +658,7 @@ internal sealed partial class World
         if (DelegateModel.Invoke(type) is { } invoke) return DelegateInstance(type, invoke, key, depth);
         if (Layouts.Of(type) is not { } layout) throw new Unsupported($"对象 {type} 的布局");
         var address = Reserve(layout.InstanceSize, 8);
-        Put64(address + RuntimeLayout.ObjectKlass, Klass(type));
+        Put64(address + (ulong)Layout.ObjectKlass, Klass(type));
         for (TypeRef? current = type; current is DefinitionRef c; current = c.Definition.BaseType?.Substitute(c.Arguments, []))
             foreach (var slot in Layouts.Of(c)!.Fields)
                 Fill(address + (ulong)slot.Offset, slot.Type.Substitute(c.Arguments, []), $"{key}.{slot.Field.Name}", depth);
@@ -667,10 +668,10 @@ internal sealed partial class World
     private ulong Array(ArrayRef type, string key, int depth, int length)
     {
         var size = StorageSize(type.Element);
-        var address = Reserve(RuntimeLayout.ArrayData + length * size, 8);
-        Put64(address + RuntimeLayout.ObjectKlass, Klass(type));
-        Put64(address + RuntimeLayout.ArrayMaxLength, (ulong)length);
-        for (var i = 0; i < length; i++) Fill(address + (ulong)(RuntimeLayout.ArrayData + i * size), type.Element, $"{key}[{i}]", depth);
+        var address = Reserve(Layout.ArrayData + length * size, 8);
+        Put64(address + (ulong)Layout.ObjectKlass, Klass(type));
+        Put64(address + (ulong)Layout.ArrayMaxLength, (ulong)length);
+        for (var i = 0; i < length; i++) Fill(address + (ulong)(Layout.ArrayData + i * size), type.Element, $"{key}[{i}]", depth);
         return address;
     }
 
@@ -684,11 +685,11 @@ internal sealed partial class World
     public ulong String(string text)
     {
         if (strings.TryGetValue(text, out var address)) return address;
-        address = Reserve(RuntimeLayout.StringChars + 2 * (text.Length + 1), 8);
+        address = Reserve(Layout.StringChars + 2 * (text.Length + 1), 8);
         strings.Add(text, address);
-        Put64(address + RuntimeLayout.ObjectKlass, Klass(Types.String));
-        Put32(address + RuntimeLayout.StringLength, (uint)text.Length);
-        Put(address + RuntimeLayout.StringChars, Encoding.Unicode.GetBytes(text));
+        Put64(address + (ulong)Layout.ObjectKlass, Klass(Types.String));
+        Put32(address + (ulong)Layout.StringLength, (uint)text.Length);
+        Put(address + (ulong)Layout.StringChars, Encoding.Unicode.GetBytes(text));
         return address;
     }
 

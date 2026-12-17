@@ -39,8 +39,8 @@ internal static class EnumElementClassesPass
                 return null;
             return SplitPass.Split(address) switch
             {
-                (Load { Width: 64, Address: var instance }, RuntimeLayout.ClassElementClass) => Element(instance),
-                (Symbol { Kind: SymbolKind.Class, Value: DefinitionRef { Definition.IsEnum: true } type }, RuntimeLayout.ClassElementClass) => type,
+                (Load { Width: 64, Address: var instance }, var offset) when offset == (ulong)state.facts.RuntimeLayout.ClassElementClass => Element(instance),
+                (Symbol { Kind: SymbolKind.Class, Value: DefinitionRef { Definition.IsEnum: true } type }, var offset) when offset == (ulong)state.facts.RuntimeLayout.ClassElementClass => type,
                 _ => null,
             };
         }

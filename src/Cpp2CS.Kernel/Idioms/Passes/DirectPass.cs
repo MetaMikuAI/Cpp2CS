@@ -103,7 +103,7 @@ internal static class DirectPass
     {
         if (value is not Load { Width: 64 } load) return false;
         var (basis, offset) = SplitPass.Split(load.Address);
-        if (basis is Load { Width: 64 } && offset == (ulong)RuntimeLayout.VtableMethodInfo(method.Method.Slot))
+        if (basis is Load { Width: 64 } && offset == (ulong)state.facts.RuntimeLayout.VtableMethodInfo(method.Method.Slot))
             return true;
         return offset == 8 && basis is Use data && state.interfaceData.TryGetValue(data.Variable, out var operand)
             && operand is ValueTuple<object?, int> slot && Equals(slot.Item1, method.DeclaringType) && slot.Item2 == method.Method.Slot;

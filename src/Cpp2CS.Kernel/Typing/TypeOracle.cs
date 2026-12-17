@@ -155,18 +155,19 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     }
 
     public ManagedTypes Types => types;
+    public RuntimeStructLayout Layout => facts.RuntimeLayout;
 
     /// <summary>从接收者运行时类的虚表读取的方法；绑定仍需虚分派，不能当作静态类型上的直接方法。</summary>
     public MethodRef? VirtualMethod(Sym pointer, Sym receiver)
     {
         if (SymTable.Resolve(pointer) is not ReadSym { Width: 64 } read
             || Decompose(read.Address) is not (ReadSym { Width: 64 } klass, var offset, null, _)
-            || offset < RuntimeLayout.ClassVtable
-            || (offset - RuntimeLayout.ClassVtable) % RuntimeLayout.VirtualInvokeDataSize is not (0 or 8)
+            || offset < Layout.ClassVtable
+            || (offset - Layout.ClassVtable) % Layout.VirtualInvokeDataSize is not (0 or 8)
             || Decompose(klass.Address) is not (var instance, 0, null, _)
             || !ReferenceEquals(SymTable.Resolve(instance), SymTable.Resolve(receiver))
             || TypeOf(receiver) is not { } owner || !ManagedTypes.IsReferenceType(owner)) return null;
-        return DispatchResolution.VirtualSlot(owner, (int)((offset - RuntimeLayout.ClassVtable) / RuntimeLayout.VirtualInvokeDataSize), types, Substitute);
+        return DispatchResolution.VirtualSlot(owner, (int)((offset - Layout.ClassVtable) / Layout.VirtualInvokeDataSize), types, Substitute);
     }
 
     public TypeRef? LocationType(Call call, int argument, int width) => argument < call.OriginalArgumentCount
@@ -338,7 +339,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             case SliceSym { Base: ReadSym read } slice when Part(read, slice.Low, slice.Width) is { } part:
                 return part.Type;
             case SliceSym slice when TypeOf(slice.Base) is { } baseType:
-                return types.Kind(baseType) == TypeKind.Struct && FieldAt(baseType, slice.Low / 8 + RuntimeLayout.ObjectHeaderSize, slice.Width, false, false) is var (_, fieldType) ? fieldType
+                return types.Kind(baseType) == TypeKind.Struct && FieldAt(baseType, slice.Low / 8 + Layout.ObjectHeaderSize, slice.Width, false, false) is var (_, fieldType) ? fieldType
                     : slice.Width == 1 ? types.Boolean : slice.Width is 8 or 16 or 32 or 64 ? types.Integer(slice.Width, false) : null;
         }
         return null;
@@ -545,7 +546,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         var chain = new List<(IReadOnlyList<FieldRef> Path, TypeRef Type)> { ([], type) };
         var current = type;
         while (chain.Count < 16 && current is DefinitionRef definition && types.Kind(definition) == TypeKind.Struct
-            && types.Layouts.Of(definition) is { Fields: [var slot] } && slot.Offset == RuntimeLayout.ObjectHeaderSize
+            && types.Layouts.Of(definition) is { Fields: [var slot] } && slot.Offset == Layout.ObjectHeaderSize
             && types.Size(definition) == (ManagedTypes.IsReferenceType(slot.Type) ? 8 : types.Size(slot.Type)))
         {
             chain.Add(([.. chain[^1].Path, new FieldRef(slot.Field, definition)], slot.Type));
@@ -565,7 +566,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             && (definition.Definition.Attributes & System.Reflection.TypeAttributes.LayoutMask) == System.Reflection.TypeAttributes.ExplicitLayout
             && types.Layouts.Of(definition) is { } layout)
             foreach (var field in layout.Fields)
-                if (field.Offset == RuntimeLayout.ObjectHeaderSize && field.Type.Equals(inner)
+                if (field.Offset == Layout.ObjectHeaderSize && field.Type.Equals(inner)
                     && StorageBits(inner) == types.Size(outer) * 8)
                     return ([new FieldRef(field.Field, definition)], inner);
         return null;
@@ -754,7 +755,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             var at = (int)(local.Offset + offset - cell.Start);
             var cellRoot = values.Syms.Local(cell.Space, cell.Start);
             if (at == 0 && types.StorageBits(cellType) == width) return new(LocationKind.Local, cellRoot, null, 0, null, [], cellType);
-            return types.Kind(cellType) == TypeKind.Struct && FieldAt(cellType, at + RuntimeLayout.ObjectHeaderSize, width, false, false) is var (cellPath, fieldType)
+            return types.Kind(cellType) == TypeKind.Struct && FieldAt(cellType, at + Layout.ObjectHeaderSize, width, false, false) is var (cellPath, fieldType)
                 ? new(LocationKind.Local, cellRoot, null, 0, null, cellPath, fieldType) : null;
         }
         if (root is EntitySym { Symbol: { Kind: SymbolKind.StaticFields or SymbolKind.ThreadStaticFields, Value: TypeRef owner } entity } && index is null)
@@ -763,15 +764,15 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             return FieldAt(owner, (int)offset, width, true, thread) is var (path, type)
                 ? new Location(thread ? LocationKind.ThreadStatic : LocationKind.Static, null, null, 0, owner, path, type) : null;
         }
-        if (index is null && BoundsOf(root) is var (multiArray, rank) && offset >= 0 && offset / RuntimeLayout.ArrayBoundSize < rank)
+        if (index is null && BoundsOf(root) is var (multiArray, rank) && offset >= 0 && offset / Layout.ArrayBoundSize < rank)
         {
-            var dimension = offset / RuntimeLayout.ArrayBoundSize;
-            return (offset % RuntimeLayout.ArrayBoundSize, width) switch
-            {
-                (RuntimeLayout.ArrayBoundLength, 32 or 64) => new(LocationKind.Dimension, multiArray, null, dimension, null, [], types.Int32),
-                (RuntimeLayout.ArrayBoundLowerBound, 32) => new(LocationKind.LowerBound, multiArray, null, dimension, null, [], types.Int32),
-                _ => null,
-            };
+            var dimension = offset / Layout.ArrayBoundSize;
+            var boundOffset = offset % Layout.ArrayBoundSize;
+            if (boundOffset == Layout.ArrayBoundLength && width is 32 or 64)
+                return new(LocationKind.Dimension, multiArray, null, dimension, null, [], types.Int32);
+            if (boundOffset == Layout.ArrayBoundLowerBound && width == 32)
+                return new(LocationKind.LowerBound, multiArray, null, dimension, null, [], types.Int32);
+            return null;
         }
         var rootType = TypeOf(root);
         // 只包住一个数组引用的结构体值：它的位就是这个引用，内联的取值化简后直接按数组访问。
@@ -782,16 +783,16 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         {
             case ArrayRef array:
                 {
-                    if (index is null && offset == RuntimeLayout.ArrayMaxLength && width is 32 or 64) return Through(new(LocationKind.Length, root, null, 0, null, [], types.Int32));
+                    if (index is null && offset == Layout.ArrayMaxLength && width is 32 or 64) return Through(new(LocationKind.Length, root, null, 0, null, [], types.Int32));
                     if (!array.IsVector) return Through(MultiElement(root, array, offset, index, scale, width));
                     // 可变大小的元素：codegen 按数组类的 element_size 计算下标，只按位置访问。
-                    if (width < 0 && ManagedAbi.SharedValue(array.Element) && offset == RuntimeLayout.ArrayData && scale == 1
+                    if (width < 0 && ManagedAbi.SharedValue(array.Element) && offset == Layout.ArrayData && scale == 1
                         && RuntimeScaledIndex(root, index) is { } scaledIndex)
                         return Through(new(LocationKind.Element, root, scaledIndex, 0, null, [], array.Element));
                     var size = ElementSize(array.Element);
                     if (size > 0 && index is not null) (index, scale) = Rescaled(index, scale, size);
-                    if (size <= 0 || index is null && offset < RuntimeLayout.ArrayData || index is not null && scale != size) return null;
-                    var within = offset - RuntimeLayout.ArrayData;
+                    if (size <= 0 || index is null && offset < Layout.ArrayData || index is not null && scale != size) return null;
+                    var within = offset - Layout.ArrayData;
                     var inside = (int)((within % size + size) % size);
                     var constant = (within - inside) / size;
                     if (index is not null && constant != 0)
@@ -807,19 +808,19 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                     if (inside == 0 && types.Kind(array.Element) != TypeKind.Struct && width > StorageBits(array.Element)) return null;
                     if (inside == 0 && (types.Kind(array.Element) != TypeKind.Struct || width == size * 8))
                         return Through(new(LocationKind.Element, root, index, constant, null, [], array.Element));
-                    return FieldAt(array.Element, inside + RuntimeLayout.ObjectHeaderSize, width, false, false) is var (path, fieldType)
+                    return FieldAt(array.Element, inside + Layout.ObjectHeaderSize, width, false, false) is var (path, fieldType)
                         ? Through(new(LocationKind.Element, root, index, constant, null, path, fieldType)) : null;
                 }
             case DefinitionRef { Definition.FullName: "System.String" }:
-                if (index is null && offset == RuntimeLayout.StringLength) return new(LocationKind.StringLength, root, null, 0, null, [], types.Int32);
-                if (offset >= RuntimeLayout.StringChars && (index is null || scale == 2 && offset == RuntimeLayout.StringChars))
-                    return new(LocationKind.StringChar, root, index, (offset - RuntimeLayout.StringChars) / 2, null, [], types.Char);
+                if (index is null && offset == Layout.StringLength) return new(LocationKind.StringLength, root, null, 0, null, [], types.Int32);
+                if (offset >= Layout.StringChars && (index is null || scale == 2 && offset == Layout.StringChars))
+                    return new(LocationKind.StringChar, root, index, (offset - Layout.StringChars) / 2, null, [], types.Char);
                 return null;
             case DefinitionRef reference when ManagedTypes.IsReferenceType(reference) && index is null:
                 return FieldAt(reference, (int)offset, width, false, false) is var (fields, fieldType2) ? new(LocationKind.Instance, root, null, 0, null, fields, fieldType2) : null;
             // 只有一个引用字段的结构体值：它的位就是这个引用，内联的取值方法化简后直接从它解引用。
             case DefinitionRef wrapper when index is null && types.Kind(wrapper) == TypeKind.Struct && types.Size(wrapper) == 8
-                && FieldAt(wrapper, RuntimeLayout.ObjectHeaderSize, 64, false, false) is var (only, onlyType) && ManagedTypes.IsReferenceType(onlyType)
+                && FieldAt(wrapper, Layout.ObjectHeaderSize, 64, false, false) is var (only, onlyType) && ManagedTypes.IsReferenceType(onlyType)
                 && onlyType is DefinitionRef { Definition.FullName: not "System.String" } wrapped
                 && FieldAt(wrapped, (int)offset, width, false, false) is var (wrappedPath, wrappedType):
                 return new(LocationKind.Instance, root, null, 0, null, [.. only, .. wrappedPath], wrappedType);
@@ -845,7 +846,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                         return new Location(LocationKind.Reference, root, null, 0, null, [], pointer.Element) { ByteOffset = displacement };
                     }
                     return index is null && types.Kind(pointer.Element) == TypeKind.Struct
-                        && FieldAt(pointer.Element, (int)offset + RuntimeLayout.ObjectHeaderSize, width, false, false) is var (pointerFields, pointerFieldType)
+                        && FieldAt(pointer.Element, (int)offset + Layout.ObjectHeaderSize, width, false, false) is var (pointerFields, pointerFieldType)
                         ? new(LocationKind.Reference, root, null, 0, null, pointerFields, pointerFieldType) : null;
                 }
             case ByRefRef or PointerRef when index is null:
@@ -855,10 +856,10 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                     if (root is PhiSym && offset == 0 && types.Kind(element) != TypeKind.Struct && width > 1 && width != StorageBits(element)) return null;
                     // 只有一个引用字段的结构体：机器读取得到的引用就是这个字段，它随后被当作对象指针使用。
                     if (offset == 0 && width == 64 && types.Kind(element) == TypeKind.Struct && types.Size(element) == 8
-                        && FieldAt(element, RuntimeLayout.ObjectHeaderSize, 64, false, false) is var (only, onlyType) && ManagedTypes.IsReferenceType(onlyType))
+                        && FieldAt(element, Layout.ObjectHeaderSize, 64, false, false) is var (only, onlyType) && ManagedTypes.IsReferenceType(onlyType))
                         return new(LocationKind.Reference, root, null, 0, null, only, onlyType);
                     if (offset == 0 && (types.Kind(element) != TypeKind.Struct || types.Size(element) * 8 == width)) return new(LocationKind.Reference, root, null, 0, null, [], element);
-                    return types.Kind(element) == TypeKind.Struct && FieldAt(element, (int)offset + RuntimeLayout.ObjectHeaderSize, width, false, false) is var (inner, innerType)
+                    return types.Kind(element) == TypeKind.Struct && FieldAt(element, (int)offset + Layout.ObjectHeaderSize, width, false, false) is var (inner, innerType)
                         ? new(LocationKind.Reference, root, null, 0, null, inner, innerType) : null;
                 }
         }
@@ -900,7 +901,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         var (root, offset, index, scale) = Decompose(address);
         if (TypeOf(root) is not PointerRef { Element: var pointee } || !ManagedTypes.IsVoid(pointee) || index is null || offset < 0 || offset >= size) return null;
         (index, scale) = Rescaled(index, scale, size);
-        if (scale != size || FieldAt(element, (int)offset + RuntimeLayout.ObjectHeaderSize, width, false, false) is not var (path, type)) return null;
+        if (scale != size || FieldAt(element, (int)offset + Layout.ObjectHeaderSize, width, false, false) is not var (path, type)) return null;
         var location = new Location(LocationKind.Reference, root, index, 0, null, path, type) { Strided = true, Element = element };
         pointerElements[(SymTable.Resolve(address), width)] = location;
         return location;
@@ -929,7 +930,8 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     /// <summary>比例是元素大小的整数倍：下标是 index 乘以倍数（如 float 数组按 i * 8 + k 访问）。其他情况不变。</summary>
     /// <summary>多维数组的 bounds 指针（Il2CppArray.bounds 的读取）所属的数组与维数。</summary>
     private (Sym Array, int Rank)? BoundsOf(Sym root) =>
-        SymTable.Resolve(root) is ReadSym { Width: 64 } read && Decompose(read.Address) is (var array, RuntimeLayout.ArrayBounds, null, _)
+        SymTable.Resolve(root) is ReadSym { Width: 64 } read && Decompose(read.Address) is (var array, var boundsOffset, null, _)
+            && boundsOffset == Layout.ArrayBounds
             && TypeOf(array) is ArrayRef { IsVector: false } type ? (SymTable.Resolve(array), type.Rank) : null;
 
     /// <summary>
@@ -942,7 +944,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         Sym linear;
         IReadOnlyList<FieldRef> path = [];
         var type = array.Element;
-        if (width < 0 && ManagedAbi.SharedValue(array.Element) && offset == RuntimeLayout.ArrayData && scale == 1
+        if (width < 0 && ManagedAbi.SharedValue(array.Element) && offset == Layout.ArrayData && scale == 1
             && (RuntimeScaledIndex(root, index) ?? RuntimeScaledIndex(root, Commuted(index))) is { } scaled)
             linear = scaled;
         else
@@ -950,13 +952,13 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             var size = ElementSize(array.Element);
             if (size <= 0) return null;
             (index, scale) = Rescaled(index, scale, size);
-            if (scale != size || offset < RuntimeLayout.ArrayData) return null;
-            var within = offset - RuntimeLayout.ArrayData;
+            if (scale != size || offset < Layout.ArrayData) return null;
+            var within = offset - Layout.ArrayData;
             var inside = (int)(within % size);
             linear = within / size == 0 ? index : values.Syms.Binary(BinOp.Add, index, values.Syms.Const(unchecked((ulong)(within / size)), index.Width), index.Width);
             if (inside != 0 || types.Kind(array.Element) == TypeKind.Struct && width != size * 8)
             {
-                if (FieldAt(array.Element, inside + RuntimeLayout.ObjectHeaderSize, width, false, false) is not var (fields, fieldType)) return null;
+                if (FieldAt(array.Element, inside + Layout.ObjectHeaderSize, width, false, false) is not var (fields, fieldType)) return null;
                 (path, type) = (fields, fieldType);
             }
             else if (width > StorageBits(array.Element)) return null;
@@ -1063,7 +1065,8 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     {
         if (SymTable.Resolve(scaled ?? array) is not OpSym { Op.Kind: OperatorKind.Binary, Args: [var size, var index] } mul || mul.Op.Binary != BinOp.Mul) return null;
         var bits = SymTable.Resolve(size) is ConcatSym { Parts: [var low, ConstSym { Value: 0 }] } ? low : size;
-        return SymTable.Resolve(bits) is ReadSym { Width: 32 } read && Decompose(read.Address) is (var klass, RuntimeLayout.ClassElementSize, null, _)
+        return SymTable.Resolve(bits) is ReadSym { Width: 32 } read && Decompose(read.Address) is (var klass, var elementSizeOffset, null, _)
+            && elementSizeOffset == Layout.ClassElementSize
             && SymTable.Resolve(klass) is ReadSym { Width: 64 } header && ReferenceEquals(SymTable.Resolve(header.Address), SymTable.Resolve(array)) ? index : null;
     }
 
@@ -1136,20 +1139,20 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         (TypeRef Owner, long Offset, bool Statics, bool Thread)? container = null;
         if (root is LocalSym local && index is null && memory.Find(local.Space, local.Offset + offset, 1) is { Promoted: false } cell
             && CellType(cell) is { } cellType && types.Kind(cellType) == TypeKind.Struct)
-            container = (cellType, local.Offset + offset - cell.Start + RuntimeLayout.ObjectHeaderSize, false, false);
+            container = (cellType, local.Offset + offset - cell.Start + Layout.ObjectHeaderSize, false, false);
         else if (root is EntitySym { Symbol: { Kind: SymbolKind.StaticFields or SymbolKind.ThreadStaticFields, Value: TypeRef owner } entity } && index is null)
             container = (owner, offset, true, entity.Kind == SymbolKind.ThreadStaticFields);
         else switch (TypeOf(root))
         {
-            case ArrayRef array when types.Kind(array.Element) == TypeKind.Struct && ElementSize(array.Element) is var size and > 0 && offset >= RuntimeLayout.ArrayData
+            case ArrayRef array when types.Kind(array.Element) == TypeKind.Struct && ElementSize(array.Element) is var size and > 0 && offset >= Layout.ArrayData
                 && (index is null || scale % size == 0):
-                container = (array.Element, (offset - RuntimeLayout.ArrayData) % size + RuntimeLayout.ObjectHeaderSize, false, false);
+                container = (array.Element, (offset - Layout.ArrayData) % size + Layout.ObjectHeaderSize, false, false);
                 break;
             case DefinitionRef reference when ManagedTypes.IsReferenceType(reference) && index is null:
                 container = (reference, offset, false, false);
                 break;
             case ByRefRef { Element: var element } when types.Kind(element) == TypeKind.Struct && index is null:
-                container = (element, offset + RuntimeLayout.ObjectHeaderSize, false, false);
+                container = (element, offset + Layout.ObjectHeaderSize, false, false);
                 break;
         }
         return container is var (o, at, statics, thread) && !Covered(o, at, statics, thread);
@@ -1158,7 +1161,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     /// <summary>布局中有字段覆盖该字节（对象头视为覆盖；值类型字段内部按其自身布局继续判断）。</summary>
     private bool Covered(TypeRef owner, long offset, bool statics, bool thread)
     {
-        if (!statics && offset < RuntimeLayout.ObjectHeaderSize) return true;
+        if (!statics && offset < Layout.ObjectHeaderSize) return true;
         for (TypeRef? current = owner; current is DefinitionRef d; current = statics ? null : d.Definition.BaseType?.Substitute(d.Arguments, []))
         {
             if (types.Layouts.Of(d) is not { } layout) return true;
@@ -1167,7 +1170,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                 var size = ManagedTypes.IsReferenceType(slot.Type) ? 8 : types.Size(slot.Type);
                 if (size <= 0) return true;
                 if (offset < slot.Offset || offset >= slot.Offset + size) continue;
-                return types.Kind(slot.Type) != TypeKind.Struct || Covered(slot.Type, offset - slot.Offset + RuntimeLayout.ObjectHeaderSize, false, false);
+                return types.Kind(slot.Type) != TypeKind.Struct || Covered(slot.Type, offset - slot.Offset + Layout.ObjectHeaderSize, false, false);
             }
         }
         return false;
@@ -1182,7 +1185,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     public (IReadOnlyList<FieldRef> Path, TypeRef Type)? FieldAt(TypeRef owner, int offset, int width, bool statics, bool threadStatics)
     {
         if (!statics && owner is DefinitionRef structure && types.Kind(structure) == TypeKind.Struct)
-            return types.Project(structure, (offset - RuntimeLayout.ObjectHeaderSize) * 8, width) is { } projection
+            return types.Project(structure, (offset - Layout.ObjectHeaderSize) * 8, width) is { } projection
                 ? (projection.Path, projection.Type) : null;
         for (TypeRef? current = owner; current is DefinitionRef d; current = statics ? null : d.Definition.BaseType?.Substitute(d.Arguments, []))
         {
@@ -1195,7 +1198,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                 var field = new FieldRef(slot.Field, d);
                 if (offset == slot.Offset && (width == size * 8 || width == 1 && types.Kind(slot.Type) == TypeKind.Bool)) return ([field], slot.Type);
                 if (types.Kind(slot.Type) == TypeKind.Struct
-                    && FieldAt(slot.Type, offset - slot.Offset + RuntimeLayout.ObjectHeaderSize, width, false, false) is var (inner, innerType))
+                    && FieldAt(slot.Type, offset - slot.Offset + Layout.ObjectHeaderSize, width, false, false) is var (inner, innerType))
                     return ([field, .. inner], innerType);
                 return null;
             }

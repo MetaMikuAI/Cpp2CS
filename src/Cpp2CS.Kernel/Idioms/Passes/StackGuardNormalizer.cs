@@ -6,9 +6,9 @@ namespace Cpp2CS.Idioms;
 /// <summary>Android ARM64 的 TLS 栈保护配对；保存值已由帧提升证明未被改写。</summary>
 internal static class StackGuardNormalizer
 {
-    internal static bool Run(MachineFunction function)
+    internal static bool Run(MachineFunction function, RuntimeStructLayout layout)
     {
-        var definitions = new IdiomRewriter.Defs(function);
+        var definitions = new IdiomRewriter.Defs(function, layout);
         // Bionic TLS_SLOT_STACK_GUARD = 5，每槽 8 字节。
         static bool Guard(Expr expression) => expression is Load
         {

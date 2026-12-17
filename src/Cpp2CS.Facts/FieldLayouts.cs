@@ -13,6 +13,7 @@ public sealed class FieldLayouts : ITypeLayouts
 {
     private const int EmptyStructSize = 1;
     private readonly ProgramModel model;
+    private readonly RuntimeStructLayout runtimeLayout;
     private readonly object gate = new();
     private readonly Dictionary<(DefinitionRef Type, string Binding), TypeLayout> cache = new();
     private readonly Dictionary<(DefinitionRef Type, string Binding), TypeLayout> computed = new();
@@ -20,7 +21,11 @@ public sealed class FieldLayouts : ITypeLayouts
     /// <summary>实例部分已排好、静态部分尚在计算的布局：类型以自身值类型作静态字段时（如 Vector2.zeroVector）由此取大小。</summary>
     private readonly Dictionary<((DefinitionRef Type, string Binding), bool), TypeLayout> provisional = new();
 
-    public FieldLayouts(ProgramModel model) => this.model = model;
+    public FieldLayouts(ProgramModel model)
+    {
+        this.model = model;
+        runtimeLayout = RuntimeLayoutTable.Get(model.TargetAbi);
+    }
 
     /// <summary>类型的布局；泛型定义（未代入实参）没有运行时布局，返回 null。</summary>
     public TypeLayout? Of(DefinitionRef type) => Layout(type, preferMetadata: true);
@@ -70,7 +75,7 @@ public sealed class FieldLayouts : ITypeLayouts
         }
         else
         {
-            actualSize = instanceSize = RuntimeLayout.ObjectHeaderSize;
+            actualSize = instanceSize = runtimeLayout.ObjectHeaderSize;
             minimumAlignment = 8;
         }
 
@@ -98,7 +103,7 @@ public sealed class FieldLayouts : ITypeLayouts
             for (var i = 0; i < instance.Length; i++) fields.Add(new FieldSlot(instance[i], FieldType(instance[i]), offsets[i]));
             instanceSize = classSize;
             if (valueType && instance.Length == 0)
-                instanceSize = actualClassSize = EmptyStructSize + RuntimeLayout.ObjectHeaderSize;
+                instanceSize = actualClassSize = EmptyStructSize + runtimeLayout.ObjectHeaderSize;
             instanceSize = UpdateForGeneric(definition, generic, instanceSize);
             instanceSize = ExplicitClassSize(definition, generic, instanceSize, actualClassSize);
             minimumAlignment = alignment;
@@ -126,7 +131,7 @@ public sealed class FieldLayouts : ITypeLayouts
         else
         {
             // 没有任何字段：值类型按 1 字节空结构（il2cpp.exe 同样如此，泛型实例经 UpdateInstanceSizeForGenericClass 取定义的 17）
-            if (valueType) instanceSize = actualSize = EmptyStructSize + RuntimeLayout.ObjectHeaderSize;
+            if (valueType) instanceSize = actualSize = EmptyStructSize + runtimeLayout.ObjectHeaderSize;
             instanceSize = ExplicitClassSize(definition, generic, UpdateForGeneric(definition, generic, instanceSize), actualSize);
         }
         provisional.Remove(((type, NativeBindings.Key(type)), preferMetadata));
@@ -136,7 +141,7 @@ public sealed class FieldLayouts : ITypeLayouts
         {
             // 运行时：非泛型类型的偏移与实例大小来自元数据（Il2CppTypeDefinitionSizes 与 fieldOffsets）
             fromMetadata = true;
-            instanceSize = valueType ? definition.Size + RuntimeLayout.ObjectHeaderSize : definition.Size;
+            instanceSize = valueType ? definition.Size + runtimeLayout.ObjectHeaderSize : definition.Size;
             fields = fields.Select(f => MetadataOffset(f.Field) is { } m ? f with { Offset = m } : f).ToList();
             staticSlots = staticSlots.Select(f => f.Field.Offset >= 0 ? f with { Offset = f.Field.Offset } : f).ToList();
         }
@@ -156,20 +161,20 @@ public sealed class FieldLayouts : ITypeLayouts
     }
 
     /// <summary>元数据中的实例字段偏移，换算为含对象头的对象相对偏移；未知返回 null。</summary>
-    private static int? MetadataOffset(FieldDef field)
+    private int? MetadataOffset(FieldDef field)
     {
         if (field.Offset < 0) return null;
-        return field.Owner.IsValueType && !field.IsStatic ? field.Offset + RuntimeLayout.ObjectHeaderSize : field.Offset;
+        return field.Owner.IsValueType && !field.IsStatic ? field.Offset + runtimeLayout.ObjectHeaderSize : field.Offset;
     }
 
     /// <summary>
     /// 非泛型类型声明了 StructLayout(Size = N)（元数据 ClassSize：固定缓冲区、__StaticArrayInitTypeSize=N、InputSystem 命令结构等）时，
     /// 实例大小为 max(声明值, 未对齐的字段末端)，不再按最小对齐取整；这与元数据 Il2CppTypeDefinitionSizes 一致。
     /// </summary>
-    private static int ExplicitClassSize(TypeDef definition, bool generic, int instanceSize, int actualSize)
+    private int ExplicitClassSize(TypeDef definition, bool generic, int instanceSize, int actualSize)
     {
         if (generic || definition.ClassSizeIsDefault != false || definition.Size <= 0) return instanceSize;
-        var declared = definition.IsValueType ? definition.Size + RuntimeLayout.ObjectHeaderSize : definition.Size;
+        var declared = definition.IsValueType ? definition.Size + runtimeLayout.ObjectHeaderSize : definition.Size;
         return Math.Max(declared, actualSize);
     }
 
@@ -195,10 +200,10 @@ public sealed class FieldLayouts : ITypeLayouts
         && Underlying(f.Type) is DefinitionRef { Definition: { IsValueType: true } t } && (t.Attributes & TypeAttributes.ExplicitLayout) != 0);
 
     /// <summary>泛型实例：若泛型定义在元数据中有显式（更大的）实例大小，以其为准。</summary>
-    private static int UpdateForGeneric(TypeDef definition, bool generic, int instanceSize)
+    private int UpdateForGeneric(TypeDef definition, bool generic, int instanceSize)
     {
         if (!generic || definition.Size <= 0) return instanceSize;
-        var declared = definition.IsValueType ? definition.Size + RuntimeLayout.ObjectHeaderSize : definition.Size;
+        var declared = definition.IsValueType ? definition.Size + runtimeLayout.ObjectHeaderSize : definition.Size;
         return Math.Max(declared, instanceSize);
     }
 
@@ -298,7 +303,7 @@ public sealed class FieldLayouts : ITypeLayouts
             types++;
             if (RuntimeDefinedTypes.Contains(definition.FullName)) { runtimeDefined++; continue; }
             var known = InvolvesExplicitStruct(definition);
-            var declared = definition.IsValueType ? definition.Size + RuntimeLayout.ObjectHeaderSize : definition.Size;
+            var declared = definition.IsValueType ? definition.Size + runtimeLayout.ObjectHeaderSize : definition.Size;
             if (layout.InstanceSize != declared) (known ? explicitDivergence : sizeMismatch).Add($"{definition}: 算法 0x{layout.InstanceSize:x}，元数据 0x{declared:x}");
             foreach (var slot in layout.Fields)
             {

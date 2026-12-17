@@ -12,6 +12,6 @@ internal static class CleanupPass
         while (Cpp2CS.Machine.Storage.FrameForwarding.Run(state.function, state.owner.CallEffects))
             state.Result.Errors.AddRange(Lowering.Cleanup(state.function));
         state.removed.Clear();
-        state.defs = new Defs(state.function);
+        state.defs = new Defs(state.function, state.facts.RuntimeLayout);
     }
 }

@@ -15,11 +15,11 @@ internal static class CheckedTypeChainsPass
         foreach (var head in state.function.Blocks)
             for (var index = 0; index < head.Statements.Count; index++)
             {
-                if (head.Statements[index] is not Call { Op.Kind: OpKind.ThrowIf, Op.Operand: "System.InvalidCastException" or "System.NullReferenceException", Arguments: [Compare { Cond: Cond.Ult } depth] } first || StripConversionsPass.StripConversions(state.defs.Expand(depth.Left)) is not Load { Width: 8, Address: Binary { Op: BinOp.Add, Right: Const { Value: RuntimeLayout.ClassTypeHierarchyDepth } } objectDepth } || StripConversionsPass.StripConversions(state.defs.Expand(depth.Right)) is not Load { Width: 8, Address: Binary { Op: BinOp.Add, Left: Symbol { Kind: SymbolKind.Class } type, Right: Const { Value: RuntimeLayout.ClassTypeHierarchyDepth } } })
+                if (head.Statements[index] is not Call { Op.Kind: OpKind.ThrowIf, Op.Operand: "System.InvalidCastException" or "System.NullReferenceException", Arguments: [Compare { Cond: Cond.Ult } depth] } first || StripConversionsPass.StripConversions(state.defs.Expand(depth.Left)) is not Load { Width: 8, Address: Binary { Op: BinOp.Add, Right: Const { Value: var objectDepthOffset } } objectDepth } || objectDepthOffset != (ulong)state.facts.RuntimeLayout.ClassTypeHierarchyDepth || StripConversionsPass.StripConversions(state.defs.Expand(depth.Right)) is not Load { Width: 8, Address: Binary { Op: BinOp.Add, Left: Symbol { Kind: SymbolKind.Class } type, Right: Const { Value: var typeDepthOffset } } } || typeDepthOffset != (ulong)state.facts.RuntimeLayout.ClassTypeHierarchyDepth)
                     continue;
                 var klass = StripConversionsPass.StripConversions(state.RawDefinition(StripConversionsPass.StripConversions(depth.Left)) ?? depth.Left);
                 var objectClass = klass is Load { Address: Binary { Left: var basis } } ? basis : objectDepth.Left;
-                var hierarchy = new Load(Fold.Simplify(new Binary(BinOp.Add, objectDepth.Left, Expr.C(RuntimeLayout.ClassTypeHierarchy, 64), 64)), 64);
+                var hierarchy = new Load(Fold.Simplify(new Binary(BinOp.Add, objectDepth.Left, Expr.C((ulong)state.facts.RuntimeLayout.ClassTypeHierarchy, 64), 64)), 64);
                 foreach (var (block, statement) in Cpp2CS.Idioms.AllocationPairing.Following(head, index))
                 {
                     if (statement is Define or Nop)

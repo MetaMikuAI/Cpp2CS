@@ -33,7 +33,7 @@ internal static class ArchitectureChecks
         var types = new ManagedTypes(facts.Model, facts.Layouts);
         var checks = new Assertions();
         var sharedReference = facts.Model.RuntimeTypes.OfType<DefinitionRef>().First(d => !d.Definition.IsValueType && FieldLayouts.IsFullyShared(d));
-        var referenceShape = new Aapcs64Classifier(facts.Layouts).Describe(sharedReference);
+        var referenceShape = new Aapcs64Classifier(facts.Layouts, facts.RuntimeLayout).Describe(sharedReference);
         checks.True(referenceShape.Kind == Aapcs64Classifier.Kind.Pointer && referenceShape.Size == 8,
             "含共享类型参数的引用仍按 AAPCS64 指针传递");
         // 环境变量 CHECKS_ONLY 给出逗号分隔的检查方法名时只运行这些检查（定向验证用）。
@@ -104,9 +104,9 @@ internal static class ArchitectureChecks
         Barriers(checks, types);
         UnchangedBarriers(checks, facts);
         CardMarkingBarriers(checks);
-        CheckedByteArrays(checks);
+        CheckedByteArrays(checks, facts);
         AffineInductions(checks);
-        ArrayOffsetInductions(checks);
+        ArrayOffsetInductions(checks, facts);
         ArrayElementTypes(checks, facts, types);
         PhiLoadWidths(checks, facts);
         FloatingOperands(checks, facts, types);
@@ -128,7 +128,7 @@ internal static class ArchitectureChecks
         var a = Pointer(first);
         var b = Pointer(second);
         var narrow = Pointer(first, 32);
-        var invoker = Pointer(first, 64, RuntimeLayout.MethodInvoker);
+        var invoker = Pointer(first, 64, facts.RuntimeLayout.MethodInvoker);
         var block = new Block(0) { Statements = [a, b, narrow, invoker, new Return(8)] };
         var function = new MachineFunction { Entry = 0, Range = new(0, 12, CodeRegion.Managed, default), Blocks = [block] };
         var values = ValueModel.Build(function, new EmptyEnvironment());
@@ -148,7 +148,7 @@ internal static class ArchitectureChecks
         var sink = MethodRef.Open(Method(owner, "Consume", 811, MethodAttributes.Public | MethodAttributes.Static));
         sink.Method.Parameters = [new("bytes", new PointerRef(types.Byte), 0, null, false)];
         sink.Method.ReturnType = types.Int32;
-        var abi = new ManagedAbi(facts.Layouts);
+        var abi = new ManagedAbi(facts.Layouts, facts.RuntimeLayout);
         var shapes = new CallShapes(facts, abi, (_, _) => false);
         var cell = new Cell(0, LocalSpace.Frame, -8, 8, "调用实参");
         TypeOracle Analyze(bool initialize, bool late = false)
@@ -180,7 +180,7 @@ internal static class ArchitectureChecks
             Attributes = TypeAttributes.Public, IsValueType = true, IsEnum = true, BaseType = new DefinitionRef(types.CorlibDefinition("System.Enum")!, []) };
         var type = new DefinitionRef(definition, []);
         var method = new MethodRef(types.CorlibDefinition("System.Enum")!.Methods.Single(m => m.Name == "ToString" && m.Parameters.Count == 0), [], []);
-        var abi = new ManagedAbi(facts.Layouts);
+        var abi = new ManagedAbi(facts.Layouts, facts.RuntimeLayout);
         bool Run(string? variant = null)
         {
             var entry = new Block(0) { Statements = [new Branch(0, Expr.C(1, 1), 4, 8)] };
@@ -200,7 +200,7 @@ internal static class ArchitectureChecks
             MachineFunction.AddEdge(left, last); MachineFunction.AddEdge(right, last);
             var function = new MachineFunction { Entry = 0, Range = new(0, 32, CodeRegion.Managed, default), Blocks = [entry, left, right, last] };
             CallShape Shape(Call c) => new(c, ReferenceEquals(c, call) ? [method] : [], ReferenceEquals(c, call) ? abi.Machine(method, out _) : null);
-            var changed = StackBoxingPass.Run(function, new CallMemoryEffects(Shape, abi), Shape, _ => 4, () => new(Storage.Temp(800), 1));
+            var changed = StackBoxingPass.Run(function, new CallMemoryEffects(Shape, abi), Shape, _ => 4, () => new(Storage.Temp(800), 1), facts.RuntimeLayout);
             return changed && last.Statements.OfType<Call>().Any(c => c.Op?.Kind == OpKind.Box
                 && c.Arguments[1] == new FrameAddress(-16)) && last.Statements.OfType<Store>().Count() >= 2;
         }
@@ -292,7 +292,7 @@ internal static class ArchitectureChecks
             function.Renumber();
             var fresh = 950;
             CallShape Shape(Call c) => new(c, [], null);
-            ExceptionStackValues.TopValues(function, new CallMemoryEffects(Shape, new ManagedAbi(facts.Layouts)), () => new(Storage.Temp(fresh++), 1));
+            ExceptionStackValues.TopValues(function, new CallMemoryEffects(Shape, new ManagedAbi(facts.Layouts, facts.RuntimeLayout)), () => new(Storage.Temp(fresh++), 1));
             return !merge.Statements.OfType<Define>().Any(d => d.Target == V(5) && d.Value is Load);
         }
         check.True(TopReplaced(pushedAfterMerge: false), "栈深是 φ 时栈顶按入边取到达的写入");
@@ -372,7 +372,7 @@ internal static class ArchitectureChecks
         definition.Parameters = [new("number", types.Int32, 0, null, false), new("reference", types.Object, 0, null, false), new("output", new ByRefRef(types.Single), ParameterAttributes.Out, null, false)];
         definition.ReturnType = types.String;
         var method = new MethodRef(definition, [], []);
-        var abi = new ManagedAbi(facts.Layouts);
+        var abi = new ManagedAbi(facts.Layouts, facts.RuntimeLayout);
         var signature = abi.Invoker(method);
         check.True(signature.Arguments[0] is { Transfer: Transfer.Copy, Size: 4, Access: MemoryAccess.Read }
             && signature.Arguments[1] is { Transfer: Transfer.Value, Size: 8 }
@@ -383,7 +383,7 @@ internal static class ArchitectureChecks
         var entity = new Symbol(SymbolKind.Method, method);
         foreach (var samePointer in new[] { true, false })
         {
-            var call = new Call(0, CallKind.Indirect, new Load(new Binary(BinOp.Add, entity, Expr.C(RuntimeLayout.MethodInvoker, 64), 64), 64))
+            var call = new Call(0, CallKind.Indirect, new Load(new Binary(BinOp.Add, entity, Expr.C((ulong)facts.RuntimeLayout.MethodInvoker, 64), 64), 64))
             {
                 Arguments = [samePointer ? new Load(entity, 64) : Expr.C(16, 64), entity, Expr.C(0, 64), new FrameAddress(-32), new FrameAddress(-8)],
                 Sources = Enumerable.Range(0, 5).Select(Storage.Gpr).ToArray(),
@@ -403,7 +403,7 @@ internal static class ArchitectureChecks
         instance.Method.ReturnType = definition.ReturnType;
         var instanceEntity = new Symbol(SymbolKind.Method, instance);
         var receiver = new Variable(Storage.Gpr(20), 1);
-        var invocation = new Call(8, CallKind.Indirect, new Load(new Binary(BinOp.Add, instanceEntity, Expr.C(RuntimeLayout.MethodInvoker, 64), 64), 64))
+        var invocation = new Call(8, CallKind.Indirect, new Load(new Binary(BinOp.Add, instanceEntity, Expr.C((ulong)facts.RuntimeLayout.MethodInvoker, 64), 64), 64))
         {
             Arguments = [new Load(instanceEntity, 64), instanceEntity, new Use(receiver, 64), new FrameAddress(-32), new FrameAddress(-8)],
             Sources = Enumerable.Range(0, 5).Select(Storage.Gpr).ToArray(),
@@ -434,7 +434,7 @@ internal static class ArchitectureChecks
             var receiver = new Variable(Storage.Gpr(19), 0);
             var other = new Variable(Storage.Gpr(20), 0);
             var data = new Variable(Storage.Temp(880), 1);
-            var slot = new Binary(BinOp.Add, new Use(data, 64), Expr.C(RuntimeLayout.VirtualInvokeDataMethod, 64), 64);
+            var slot = new Binary(BinOp.Add, new Use(data, 64), Expr.C((ulong)facts.RuntimeLayout.VirtualInvokeDataMethod, 64), 64);
             var entity = new Load(slot, 64);
             var lookup = new Call(0, CallKind.Direct, Expr.C(0, 64))
             {
@@ -442,9 +442,9 @@ internal static class ArchitectureChecks
                 Arguments = [new Use(receiver, 64), new Symbol(SymbolKind.Class, type), Expr.C(1, 64)],
                 Results = [data.Storage], Defines = [data],
             };
-            var invocation = new Call(4, CallKind.Indirect, new Load(new Binary(BinOp.Add, entity, Expr.C(RuntimeLayout.MethodInvoker, 64), 64), 64))
+            var invocation = new Call(4, CallKind.Indirect, new Load(new Binary(BinOp.Add, entity, Expr.C((ulong)facts.RuntimeLayout.MethodInvoker, 64), 64), 64))
             {
-                Arguments = [new Load(new Binary(BinOp.Add, entity, Expr.C(RuntimeLayout.MethodVirtualPointer, 64), 64), 64), entity,
+                Arguments = [new Load(new Binary(BinOp.Add, entity, Expr.C((ulong)facts.RuntimeLayout.MethodVirtualPointer, 64), 64), 64), entity,
                     new Use(sameReceiver ? receiver : other, 64), new FrameAddress(-32), new FrameAddress(-8)],
                 Sources = Enumerable.Range(0, 5).Select(Storage.Gpr).ToArray(),
             };
@@ -455,7 +455,7 @@ internal static class ArchitectureChecks
             if (!sameReceiver) continue;
             var normalized = block.Statements.OfType<Call>().Single(c => c.Op?.Kind == OpKind.InvokeVirtualGeneric);
             check.True(normalized.Op!.Operand is MethodRef { Method: var method } && method == declared, "接口槽按接口与槽号确定声明方法");
-            check.True(new CallShapes(facts, new ManagedAbi(facts.Layouts), (_, _) => false).Of(normalized) is { IsDispatch: true, IsRuntime: false, Signature.Return.Transfer: Transfer.ResultBuffer },
+            check.True(new CallShapes(facts, new ManagedAbi(facts.Layouts, facts.RuntimeLayout), (_, _) => false).Of(normalized) is { IsDispatch: true, IsRuntime: false, Signature.Return.Transfer: Transfer.ResultBuffer },
                 "分派的 invoker 按拆包后的签名以 callvirt 调用");
         }
     }
@@ -486,7 +486,7 @@ internal static class ArchitectureChecks
         var returns = Method(holder, "Make", 776, MethodAttributes.Public | MethodAttributes.Static);
         returns.Parameters = [new("value", types.Int32, 0, null, false)];
         returns.ReturnType = new DefinitionRef(variable, [open]);
-        var signature = new ManagedAbi(facts.Layouts).Classify(new MethodRef(returns, [shared], []), out _);
+        var signature = new ManagedAbi(facts.Layouts, facts.RuntimeLayout).Classify(new MethodRef(returns, [shared], []), out _);
         check.True(signature is { Return: { Passing: Passing.Indirect, Pieces: [{ Register: var buffer }] }, MethodInfo.Register: var info } && buffer == Storage.Gpr(1) && info == Storage.Gpr(2),
             "可变大小的返回缓冲区在显式参数之后、MethodInfo 之前");
 
@@ -497,19 +497,19 @@ internal static class ArchitectureChecks
             0xd61f00a0, 0xb940e008, 0x35000048, 0x97ffed51, 0xf9400aa5, 0xf94002a0, 0xaa1503e1, 0x17ffffe1, 0xf9403008, 0xaa0203f7,
             0xb40000c8, 0x3944d408, 0x36180088, 0x394002c8, 0x340001a8, 0xf9402000, 0x92800008, 0xa90022e0, 0xb940fc02, 0x910042e0,
             0xaa1603e1, 0x959b4047, 0xf9400aa5, 0xf94002a0, 0xaa1503e1, 0xaa1703e2, 0x17ffffe1];
-        check.True(RuntimeHelpers.ConstrainedCallBody(constrained), "受约束调用的完整指令证据");
+        check.True(RuntimeHelpers.ConstrainedCallBody(constrained, facts.RuntimeLayout), "受约束调用的完整指令证据");
         var skipsBox = constrained.ToArray();
         skipsBox[57] = 0xd503201f; // nop：不写盒头
-        check.True(!RuntimeHelpers.ConstrainedCallBody(skipsBox), "不写盒头的实现不是受约束调用");
+        check.True(!RuntimeHelpers.ConstrainedCallBody(skipsBox, facts.RuntimeLayout), "不写盒头的实现不是受约束调用");
         uint[] unbox = [0xa9be57fe, 0xa9014ff4, 0xb9402828, 0xaa0203f5, 0xaa0103f3, 0xaa0003f4, 0x37f800e8, 0xb4000294, 0xaa1403e0, 0xaa1303e1,
             0x9400bc8d, 0xb5000220, 0x1400001f, 0xf9403268, 0xb4000068, 0x3944d668, 0x37180228, 0xb40003b4, 0xf9400288, 0xf9402269,
             0xf9402108, 0xeb09011f, 0x540002a1, 0xaa1403e0, 0xa9414ff4, 0xa8c257fe, 0x1400bd11, 0xaa1f03e0, 0xf90002a0, 0xa9414ff4,
             0xaa1503e0, 0xa8c257fe, 0xd65f03c0, 0xb40000b4, 0xf9400288, 0xf9402261, 0xeb01011f, 0x54000141, 0xaa1403e0, 0xaa1303e1,
             0xaa1503e2, 0x9400bd04, 0x17fffff3, 0xaa1403e0, 0xaa1303e1, 0x940000fd, 0x94000015, 0xaa1403e0, 0x940000fa];
-        check.True(RuntimeHelpers.UnboxAnyBody(unbox), "unbox.any 的完整指令证据");
+        check.True(RuntimeHelpers.UnboxAnyBody(unbox, facts.RuntimeLayout), "unbox.any 的完整指令证据");
         var unchecked_ = unbox.ToArray();
         unchecked_[21] = 0xd503201f; // nop：不比较 element_class
-        check.True(!RuntimeHelpers.UnboxAnyBody(unchecked_), "不检查类型的实现不是 unbox.any");
+        check.True(!RuntimeHelpers.UnboxAnyBody(unchecked_, facts.RuntimeLayout), "不检查类型的实现不是 unbox.any");
     }
 
     /// <summary>完全共享泛型的不透明值：表示转换归一为句柄，按 sizeof(T) 的复制成为位置操作。</summary>
@@ -518,7 +518,7 @@ internal static class ArchitectureChecks
         var type = new GenericParameterRef("T", false, 0);
         var klass = new Symbol(SymbolKind.Class, type);
         Expr Field(int offset, int width) => new Load(new Binary(BinOp.Add, klass, Expr.C((ulong)offset, 64), 64), width);
-        var flag = new Compare(Cond.Slt, Field(RuntimeLayout.ClassByvalArg + 8, 32), Expr.C(0, 32));
+        var flag = new Compare(Cond.Slt, Field(facts.RuntimeLayout.ClassByvalArg + 8, 32), Expr.C(0, 32));
         var input = new Use(new Variable(Storage.Gpr(1), 0), 64);
         var size = new Variable(Storage.Temp(900), 1);
         var aligned = new Variable(Storage.Temp(901), 1);
@@ -530,7 +530,7 @@ internal static class ArchitectureChecks
             var other = new Use(new Variable(Storage.Gpr(2), 0), 64);
             var block = new Block(0) { Statements = [
                 new Store(0, saved, variant == "other-saved" ? other : input),
-                new Define(4, size, new Ir.Convert(ConvKind.ZeroExtend, Field(RuntimeLayout.ClassStackSlotSize, 32), 64)),
+                new Define(4, size, new Ir.Convert(ConvKind.ZeroExtend, Field(facts.RuntimeLayout.ClassStackSlotSize, 32), 64)),
                 new Define(8, aligned, new Binary(BinOp.And, new Binary(BinOp.Add, new Use(size, 64), Expr.C(15, 64), 64), Expr.C(0x1fffffff0, 64), 64)),
                 new Define(12, local, new Binary(BinOp.Sub, new FrameAddress(-64), new Use(aligned, 64), 64)),
                 new Define(16, picked, new Select(flag, input, saved, 64)),
@@ -631,7 +631,7 @@ internal static class ArchitectureChecks
 
     private static void FrameForwards(Assertions check, ProgramFacts facts)
     {
-        var effects = new CallMemoryEffects(new CallShapes(facts, new ManagedAbi(facts.Layouts), (_, _) => false).Of, new ManagedAbi(facts.Layouts));
+        var effects = new CallMemoryEffects(new CallShapes(facts, new ManagedAbi(facts.Layouts, facts.RuntimeLayout), (_, _) => false).Of, new ManagedAbi(facts.Layouts, facts.RuntimeLayout));
         foreach (var variant in new[] { "private", "mutable-field", "overwritten", "escaped", "before-save" })
         {
             var input = new Use(new Variable(Storage.Gpr(3), 0), 64);
@@ -875,7 +875,7 @@ internal static class ArchitectureChecks
     {
         var type = new GenericParameterRef("T", true, 0);
         var klass = new Symbol(SymbolKind.Class, type);
-        Expr Flag() => new Binary(BinOp.And, new Load(new Binary(BinOp.Add, klass, Expr.C(RuntimeLayout.ClassBitflags1, 64), 64), 8), Expr.C(1, 8), 8);
+        Expr Flag() => new Binary(BinOp.And, new Load(new Binary(BinOp.Add, klass, Expr.C((ulong)facts.RuntimeLayout.ClassBitflags1, 64), 64), 8), Expr.C(1, 8), 8);
         var result = new Variable(Storage.Gpr(0), 1);
         Call Initialize() => new(16, CallKind.Direct, Expr.C(128, 64))
             { Op = new(OpKind.InitClass, type), Arguments = [klass], Defines = [result], Results = [Storage.Gpr(0)] };
@@ -900,9 +900,9 @@ internal static class ArchitectureChecks
             var before = new Variable(Storage.Gpr(20), 1);
             var after = new Variable(Storage.Gpr(21), 1);
             var joined = new Variable(Storage.Gpr(22), 1);
-            Expr Size(Expr subject, int offset = RuntimeLayout.ClassStackSlotSize) => new Ir.Convert(ConvKind.ZeroExtend,
-                new Load(new Binary(BinOp.Add, subject, Expr.C((ulong)offset, 64), 64), 32), 64);
-            var read = new Define(0, before, Size(klass, variant == "different-size" ? RuntimeLayout.ClassStackSlotSize + 4 : RuntimeLayout.ClassStackSlotSize));
+            Expr Size(Expr subject, int? offset = null) => new Ir.Convert(ConvKind.ZeroExtend,
+                new Load(new Binary(BinOp.Add, subject, Expr.C((ulong)(offset ?? facts.RuntimeLayout.ClassStackSlotSize), 64), 64), 32), 64);
+            var read = new Define(0, before, Size(klass, variant == "different-size" ? facts.RuntimeLayout.ClassStackSlotSize + 4 : facts.RuntimeLayout.ClassStackSlotSize));
             head.Statements = [new Branch(4, new Compare(Cond.Ne, Flag(), Expr.C(0, 8)), triangle ? merge.Start : skip.Start, initialize.Start)];
             if (triangle) head.Statements.Insert(0, read);
             else skip.Statements = [read, new Jump(36, merge.Start)];
@@ -958,7 +958,7 @@ internal static class ArchitectureChecks
             var function = new MachineFunction { Entry = 0, Range = new(0, 12, CodeRegion.Managed, default), Blocks = [test, normal, failure] };
             MachineFunction.AddEdge(test, failure);
             MachineFunction.AddEdge(test, normal);
-            check.Equal(variant == "paired", StackGuardNormalizer.Run(function), $"栈保护配对 {variant}");
+            check.Equal(variant == "paired", StackGuardNormalizer.Run(function, facts.RuntimeLayout), $"栈保护配对 {variant}");
         }
     }
 
@@ -983,7 +983,7 @@ internal static class ArchitectureChecks
             MachineFunction.AddEdge(first, merge);
             MachineFunction.AddEdge(second, merge);
             var state = new IdiomState(new IdiomRewriter(facts), function);
-            var changed = pass == "static" ? state.StaticFieldPhiLoads() : AddressPhiLoads.Run(function, state.Fresh);
+            var changed = pass == "static" ? state.StaticFieldPhiLoads() : AddressPhiLoads.Run(function, state.Fresh, state.facts.RuntimeLayout);
             check.True(changed, $"{pass} 拆分向量读取");
             var reads = function.Blocks.SelectMany(b => b.Statements).OfType<Define>().Where(d => d.Value is Load).ToArray();
             check.True(reads.Length == 2 && reads.All(d => d.Target.Width == 128 && d.Value.Width == 128), $"{pass} 入边保留完整向量");
@@ -1996,7 +1996,7 @@ internal static class ArchitectureChecks
 
     private static void TypeUses(Assertions check, ProgramFacts facts, ManagedTypes types)
     {
-        var abi = new ManagedAbi(facts.Layouts);
+        var abi = new ManagedAbi(facts.Layouts, facts.RuntimeLayout);
         var shapes = new CallShapes(facts, abi, (_, _) => false);
         (TypeUsePlan Plan, TypeOracle Oracle, ValueModel Values) Analyze(MethodRef method, MachineFunction function)
         {
@@ -2112,7 +2112,7 @@ internal static class ArchitectureChecks
                 variant == "stack-methodinfo" ? new(Storage.Slot(0), 64, 0) : null, variant.StartsWith("stack-") ? 8 : 0);
             var signature = new MachineSignature([], null, null, 0);
             var result = Cpp2CS.Recovery.Memory.MemoryPromotion.Run(function, signature, c => new(c, [], callee),
-                new ManagedAbi(facts.Layouts), lifter.Calls, lifter.Machine.Convention.StackPointer);
+                new ManagedAbi(facts.Layouts, facts.RuntimeLayout), lifter.Calls, lifter.Machine.Convention.StackPointer);
             check.True(result.TryGet(out var layout, out _) && layout.Cells.All(c => c.Promoted) == (variant == "registers")
                 && (function.EntryBlock.Statements.OfType<Call>().Single().StackPointer is null) == (variant == "registers"),
                 $"调用栈指针按完整签名保留 {variant}");
@@ -2158,7 +2158,7 @@ internal static class ArchitectureChecks
             var function = new MachineFunction { Entry = 0, Range = new(0, 64, CodeRegion.Managed, default), Blocks = [entry, second, next, landing] };
             function.Renumber();
             var result = Cpp2CS.Recovery.Memory.MemoryPromotion.Run(function, new MachineSignature([], null, null, 0), c => new(c, [], callee),
-                new ManagedAbi(facts.Layouts), lifter.Calls, lifter.Machine.Convention.StackPointer);
+                new ManagedAbi(facts.Layouts, facts.RuntimeLayout), lifter.Calls, lifter.Machine.Convention.StackPointer);
             check.True(result.TryGet(out var layout, out _) && layout.Cells.Single().Promoted == promoted, $"异常路径观察单元：{name}");
         }
     }
@@ -2166,7 +2166,7 @@ internal static class ArchitectureChecks
     /// <summary>可寻址单元的类型：RGCTX 项的类型参数带上当前入口的见证；收集证据期间经单元得到的类型不留用。</summary>
     private static void AddressableCellTypes(Assertions check, ProgramFacts facts, ManagedTypes types)
     {
-        var abi = new ManagedAbi(facts.Layouts);
+        var abi = new ManagedAbi(facts.Layouts, facts.RuntimeLayout);
         var shapes = new CallShapes(facts, abi, (_, _) => false);
         var owner = Type("CellTypes", 830);
         (TypeOracle Oracle, ValueModel Values) Analyze(Cell cell, MethodRef method, params Stmt[] statements)
@@ -2242,7 +2242,7 @@ internal static class ArchitectureChecks
             [new(Storage.Gpr(8), 64, 0)], 8, MemoryAccess.Write), null, 0);
         var lifter = new Cpp2CS.Machine.Lifting.FunctionLifter(facts);
         var promoted = Cpp2CS.Recovery.Memory.MemoryPromotion.Run(indirect, signature, _ => throw new NotSupportedException(),
-            new ManagedAbi(facts.Layouts), lifter.Calls, lifter.Machine.Convention.StackPointer);
+            new ManagedAbi(facts.Layouts, facts.RuntimeLayout), lifter.Calls, lifter.Machine.Convention.StackPointer);
         check.True(promoted.TryGet(out _, out _) && indirect.EntryBlock.Statements.LastOrDefault() is Return { Pieces: [{ Value: Const { Value: 7 } }] },
             "间接返回按签名读取结果缓冲区，不让附带的目标指针返回值使地址逃逸");
     }
@@ -2595,13 +2595,13 @@ internal static class ArchitectureChecks
         check.True(!RuntimeHelpers.CardMarkingBody(externalBranch), "跳出已证明函数体的实现不能归一");
     }
 
-    private static void CheckedByteArrays(Assertions check)
+    private static void CheckedByteArrays(Assertions check, ProgramFacts facts)
     {
         uint[] body = [0xf81f0ffe, 0xb9401808, 0x6b08003f, 0x540000a2, 0x8b010008, 0x39408100, 0xf84107fe, 0xd65f03c0, 0x94000004];
-        check.True(RuntimeHelpers.CheckedByteArrayBody(body), "字节读取包含完整的无符号边界检查");
+        check.True(RuntimeHelpers.CheckedByteArrayBody(body, facts.RuntimeLayout), "字节读取包含完整的无符号边界检查");
         var signed = body.ToArray();
         signed[3] = 0x540000aa; // b.ge
-        check.True(!RuntimeHelpers.CheckedByteArrayBody(signed), "有符号比较不能替代数组下标边界检查");
+        check.True(!RuntimeHelpers.CheckedByteArrayBody(signed, facts.RuntimeLayout), "有符号比较不能替代数组下标边界检查");
         var index = new Use(new Variable(Storage.Gpr(1), 0), 32);
         check.True(DirectPass.ArrayIndex32(new Cpp2CS.Ir.Convert(ConvKind.SignExtend, index, 64)) == index
             && DirectPass.ArrayIndex32(new Use(index.Variable, 64)) is null, "地址下标必须有完整的高位扩展证据");
@@ -2640,7 +2640,7 @@ internal static class ArchitectureChecks
         }
     }
 
-    private static void ArrayOffsetInductions(Assertions check)
+    private static void ArrayOffsetInductions(Assertions check, ProgramFacts facts)
     {
         foreach (var variant in new[] { "matched", "zero-offset", "wrong-stride", "narrow-offset", "unit-counter" })
         {
@@ -2658,7 +2658,7 @@ internal static class ArchitectureChecks
             function.Renumber();
             var serial = 0;
             check.Equal(variant is "matched" or "zero-offset", ArrayPointerLoopsPass.Run(function, new Dictionary<Variable, int> { [array] = variant == "unit-counter" ? 1 : 8 },
-                e => e is Use use ? definitions.GetValueOrDefault(use.Variable) : null, () => new Variable(Storage.Temp(serial++), 1)),
+                e => e is Use use ? definitions.GetValueOrDefault(use.Variable) : null, () => new Variable(Storage.Temp(serial++), 1), facts.RuntimeLayout),
                 $"数组字节偏移计数器 {variant}");
             if (variant == "unit-counter") check.True(loop.Statements.OfType<Phi>().Any(p => p.Target == offset),
                 "已有单位计数器保留原定义，不能在自替换时删除");

@@ -8,7 +8,7 @@ internal static class NormalizePass
     {
         state.Passes.Fixpoint("idioms.normalize", 32, () =>
         {
-            state.defs = new Defs(state.function);
+            state.defs = new Defs(state.function, state.facts.RuntimeLayout);
             if (state.owner.RecoverUnusedInputs)
                 state.DiscardUnusedInputs();
             if (state.GuardFlagValues() | state.KnownMetadataGuards())

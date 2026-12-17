@@ -6,9 +6,9 @@ namespace Cpp2CS.Idioms;
 /// <summary>合流后的首个地址读取分发到必经前驱，保留读取顺序和异常区域。</summary>
 internal static class AddressPhiLoads
 {
-    public static bool Run(MachineFunction function, Func<int, Variable> fresh)
+    public static bool Run(MachineFunction function, Func<int, Variable> fresh, RuntimeStructLayout layout)
     {
-        if (GuardedReads(function, fresh)) return true;
+        if (GuardedReads(function, fresh, layout)) return true;
         var definitions = function.Blocks.SelectMany(b => b.Statements).OfType<Define>().ToDictionary(d => d.Target, d => d.Value);
         Expr Expand(Expr expression, int depth = 0)
         {
@@ -67,7 +67,7 @@ internal static class AddressPhiLoads
     }
 
     /// <summary>地址选择之后的判空、边界检查与读取一起移入原分支，不让读取越过检查。</summary>
-    private static bool GuardedReads(MachineFunction function, Func<int, Variable> fresh)
+    private static bool GuardedReads(MachineFunction function, Func<int, Variable> fresh, RuntimeStructLayout layout)
     {
         if (function.Range.ExceptionRegions.Length != 0) return false;
         static Expr Unwrap(Expr value)
@@ -75,6 +75,7 @@ internal static class AddressPhiLoads
             while (value is Ir.Convert { Kind: ConvKind.ZeroExtend or ConvKind.SignExtend or ConvKind.Truncate } conversion) value = conversion.Operand;
             return value;
         }
+        bool LengthLoad(Stmt candidate) => candidate is Define length && Unwrap(length.Value) is Load { Width: 32, Address: Binary { Op: BinOp.Add, Right: Const { Value: var offset } } } && offset == (ulong)layout.ArrayMaxLength;
         foreach (var join in function.Blocks)
         {
             var phis = join.Statements.OfType<Phi>().ToDictionary(p => p.Target);
@@ -94,8 +95,7 @@ internal static class AddressPhiLoads
                     if (statement is Define read && Unwrap(read.Value) is Load { Address: Use pointer }
                         && phis.ContainsKey(pointer.Variable)) reading = true;
                     else if (reading || statement is not Call { Op.Kind: OpKind.NullCheck or OpKind.BoundsCheck, Defines.Length: 0 }
-                        && (statement is not Define length || Unwrap(length.Value) is not Load
-                        { Width: 32, Address: Binary { Op: BinOp.Add, Right: Const { Value: RuntimeLayout.ArrayMaxLength } } }))
+                        && !LengthLoad(statement))
                     { done = true; break; }
                     prefix.Add((current, statement));
                     if (prefix.Count >= 16) { done = true; break; }

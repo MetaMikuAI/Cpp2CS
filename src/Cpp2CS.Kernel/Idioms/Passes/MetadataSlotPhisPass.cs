@@ -9,7 +9,7 @@ internal static class MetadataSlotPhisPass
     internal static bool MetadataSlotPhis(this IdiomState state)
     {
         var changed = false;
-        var definitions = new Defs(state.function);
+        var definitions = new Defs(state.function, state.facts.RuntimeLayout);
         foreach (var block in state.function.Blocks)
             foreach (var phi in block.Statements.OfType<Phi>().ToArray())
             {

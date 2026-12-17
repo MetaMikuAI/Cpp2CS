@@ -14,9 +14,9 @@ namespace Cpp2CS.Idioms;
 internal static class StackBoxingPass
 {
     internal static bool StackBoxing(this IdiomState state) =>
-        Run(state.function, state.owner.CallEffects, state.owner.Shapes.Of, state.owner.abi.Size, state.Fresh);
+        Run(state.function, state.owner.CallEffects, state.owner.Shapes.Of, state.owner.abi.Size, state.Fresh, state.facts.RuntimeLayout);
 
-    internal static bool Run(MachineFunction function, IFrameCallEffects effects, Func<Call, CallShape> shapes, Func<TypeRef, int> size, Func<Variable> fresh)
+    internal static bool Run(MachineFunction function, IFrameCallEffects effects, Func<Call, CallShape> shapes, Func<TypeRef, int> size, Func<Variable> fresh, RuntimeStructLayout layout)
     {
         FrameModel? model = null;
         var changed = false;
@@ -29,19 +29,19 @@ internal static class StackBoxingPass
                 if (receiver < 0) continue;
                 model ??= new FrameModel(function, effects);
                 if (model.Slot(call.Arguments[receiver]) is not { } frame) continue;
-                var values = model.Reach(block, i, frame + RuntimeLayout.ObjectKlass, 8);
-                if (!values.Complete || values.Stores.Select(s => Bits(model, s, frame + RuntimeLayout.ObjectKlass, 64)).Distinct().ToArray()
+                var values = model.Reach(block, i, frame + layout.ObjectKlass, 8);
+                if (!values.Complete || values.Stores.Select(s => Bits(model, s, frame + layout.ObjectKlass, 64)).Distinct().ToArray()
                     is not [Symbol { Kind: SymbolKind.Class, Value: DefinitionRef { Definition.IsValueType: true } type } header]
                     || !DerivesFrom(type, callee.DeclaringType)) continue;
                 var bytes = size(type);
                 if (bytes <= 0) continue;
-                var monitors = model.Reach(block, i, frame + RuntimeLayout.ObjectMonitor, 8);
-                if (!monitors.Complete || monitors.Stores.Any(s => Bits(model, s, frame + RuntimeLayout.ObjectMonitor, 64) is not Const { Value: ulong.MaxValue })
-                    || !model.Written(block, i, frame + RuntimeLayout.ObjectHeaderSize, bytes)) continue;
+                var monitors = model.Reach(block, i, frame + layout.ObjectMonitor, 8);
+                if (!monitors.Complete || monitors.Stores.Any(s => Bits(model, s, frame + layout.ObjectMonitor, 64) is not Const { Value: ulong.MaxValue })
+                    || !model.Written(block, i, frame + layout.ObjectHeaderSize, bytes)) continue;
                 var result = fresh();
                 block.Statements.Insert(i++, new Call(call.Address, CallKind.Direct, Expr.C(0, 64))
                 {
-                    Op = new(OpKind.Box, type), Arguments = [header, new FrameAddress(frame + RuntimeLayout.ObjectHeaderSize)],
+                    Op = new(OpKind.Box, type), Arguments = [header, new FrameAddress(frame + layout.ObjectHeaderSize)],
                     Sources = [Storage.Gpr(0), Storage.Gpr(1)], Results = [result.Storage], Defines = [result],
                 });
                 var arguments = call.Arguments.ToArray();

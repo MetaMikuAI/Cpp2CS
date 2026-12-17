@@ -48,11 +48,12 @@ internal static class OnceGuardsPass
         {
             case { Width: 8, Address: Const address } when state.owner.guardSections.Any(s => s.Contains(address.Value)):
                 return new(Kind.Metadata, initialize, skip, null, address.Value);
-            case { Width: 32, Address: Binary { Op: BinOp.Add, Left: Symbol { Kind: SymbolKind.Class, Value: TypeRef type }, Right: Const { Value: RuntimeLayout.ClassCctorFinishedOrNoCctor } } }:
+            case { Width: 32, Address: Binary { Op: BinOp.Add, Left: Symbol { Kind: SymbolKind.Class, Value: TypeRef type }, Right: Const { Value: var cctorFinishedOffset } } }
+                when cctorFinishedOffset == (ulong)state.facts.RuntimeLayout.ClassCctorFinishedOrNoCctor:
                 // 类自身的静态构造中，标志位的含义不同。
                 return state.self?.Method.Name == ".cctor" ? null : new(Kind.ClassConstructor, initialize, skip, type, 0);
-            case { Width: 8 or 16, Address: Binary { Op: BinOp.Add, Left: Symbol { Kind: SymbolKind.Class, Value: TypeRef type }, Right: Const { Value: RuntimeLayout.ClassBitflags1 } } }
-                when ClassInitializationFlags.IsBitTest(condition, flag):
+            case { Width: 8 or 16, Address: Binary { Op: BinOp.Add, Left: Symbol { Kind: SymbolKind.Class, Value: TypeRef type }, Right: Const { Value: var bitflagsOffset } } }
+                when bitflagsOffset == (ulong)state.facts.RuntimeLayout.ClassBitflags1 && ClassInitializationFlags.IsBitTest(condition, flag):
                 return new(Kind.ClassLayout, initialize, skip, type, 0);
             default:
                 return null;
@@ -379,7 +380,7 @@ internal static class OnceGuardsPass
             if (written is FrameAddress != root is FrameAddress) return true;
             if (written is Symbol || root is Symbol) return false;
             types ??= DelegateCallNormalizer.TypeQuery(state.facts, state.function);
-            return separate && at >= RuntimeLayout.ObjectHeaderSize && offset >= RuntimeLayout.ObjectHeaderSize
+            return separate && at >= (ulong)state.facts.RuntimeLayout.ObjectHeaderSize && offset >= (ulong)state.facts.RuntimeLayout.ObjectHeaderSize
                 && types(written) is { } a && ManagedTypes.IsReferenceType(a) && types(root) is { } b && ManagedTypes.IsReferenceType(b);
         }
 

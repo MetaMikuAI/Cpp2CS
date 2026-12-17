@@ -31,7 +31,7 @@ internal abstract partial class Side
             ulong Bits(object value) => Mask(value is ulong unsigned ? unsigned : unchecked((ulong)Convert.ToInt64(value)), size * 8);
             var values = element.Definition.Fields.Where(f => f.IsStatic && f.Constant is not null).Select(f => Bits(f.Constant!)).Order().ToArray();
             var array = NewArray(new ArrayRef(element, 1), values.Length);
-            for (var i = 0; i < values.Length; i++) WriteValue(array + (ulong)(RuntimeLayout.ArrayData + i * size), values[i], size);
+            for (var i = 0; i < values.Length; i++) WriteValue(array + (ulong)(Layout.ArrayData + i * size), values[i], size);
             return StructAbi.Bytes(array, 8);
         }
         if (callee.Method is { Owner.FullName: "System.Array", Name: "GetEnumerator", IsStatic: false }
@@ -43,7 +43,7 @@ internal abstract partial class Side
             return StructAbi.Bytes(iterator, 8);
         }
         if (arguments is not [var receiver] || !enumIterators.TryGetValue(receiver, out var state)) return null;
-        var length = (int)Read64(state.Array + RuntimeLayout.ArrayMaxLength);
+        var length = (int)Read64(state.Array + (ulong)Layout.ArrayMaxLength);
         if (callee.Method.Name == "MoveNext")
         {
             var next = Math.Min(state.Index + 1, length);
@@ -54,9 +54,9 @@ internal abstract partial class Side
         if (state.Index < 0 || state.Index >= length) throw new Unsupported("枚举数组的 Current 不在有效位置");
         var item = ((ArrayRef)TypeOf(state.Array)).Element;
         var itemSize = World.StorageSize(item);
-        var box = New(item, RuntimeLayout.ObjectHeaderSize + itemSize);
+        var box = New(item, Layout.ObjectHeaderSize + itemSize);
         RunClassConstructor(item);
-        WriteValue(box + RuntimeLayout.ObjectHeaderSize, ReadValue(state.Array + (ulong)(RuntimeLayout.ArrayData + state.Index * itemSize), itemSize), itemSize);
+        WriteValue(box + (ulong)Layout.ObjectHeaderSize, ReadValue(state.Array + (ulong)(Layout.ArrayData + state.Index * itemSize), itemSize), itemSize);
         return StructAbi.Bytes(box, 8);
     }
 }

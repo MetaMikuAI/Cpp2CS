@@ -242,7 +242,7 @@ internal sealed partial class BodyBuilder
         }
         var baseType = oracle.TypeOf(slice.Base) ?? (slice.Base is PhiSym ? oracle.Unconstrained(slice.Base.Width) : null);
         if (slice.Low % 8 == 0 && baseType is not null && types.Kind(baseType) == TypeKind.Struct
-            && oracle.FieldAt(baseType, slice.Low / 8 + RuntimeLayout.ObjectHeaderSize, slice.Width, false, false) is var (path, type))
+            && oracle.FieldAt(baseType, slice.Low / 8 + oracle.Layout.ObjectHeaderSize, slice.Width, false, false) is var (path, type))
             return Coerce(Nest(View(slice.Base, baseType, address), path, type, false, address), expected);
         // 跨多个字段的位片（相邻字段合并的读取、按整数使用的结构体）按字段移位与或；模运算的片在载体整数上取。
         if (slice.Width <= 64 && (oracle.FieldPieces(slice) is not null || slice.Base is OpSym modular && oracle.ModularArithmetic(modular) is not null))

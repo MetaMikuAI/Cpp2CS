@@ -7,7 +7,7 @@ namespace Cpp2CS.Idioms;
 /// <summary>接口查找的快慢路径均产生同一接收者的 VirtualInvokeData；只证明尾调用，不删除原始输入读取。</summary>
 internal static class InterfaceTailProof
 {
-    public static HashSet<Call> Find(MachineFunction function, Func<Call, bool> isLookup)
+    public static HashSet<Call> Find(MachineFunction function, Func<Call, bool> isLookup, RuntimeStructLayout layout)
     {
         var statements = function.Blocks.SelectMany(b => b.Statements).ToArray();
         var tails = statements.OfType<Call>().Where(c => c is { Kind: CallKind.TailIndirect, Op: null }).ToArray();
@@ -39,12 +39,12 @@ internal static class InterfaceTailProof
                 if (terms.Count(t => t == klass) != 1
                     || scaled is not [Binary { Op: BinOp.Shl, Width: 64, Right: Const { Value: 4 }, Left: Ir.Convert { Kind: ConvKind.SignExtend, Operand: var index, Width: 64 } }]) continue;
                 var offset = index;
-                if (constant == RuntimeLayout.ClassVtable && slot.Value != 0)
+                if (constant == (ulong)layout.ClassVtable && slot.Value != 0)
                 {
                     if (index is not Binary { Op: BinOp.Add, Width: 32, Right: Const increment } add || increment.Value != slot.Value) continue;
                     offset = add.Left;
                 }
-                else if (constant != (ulong)RuntimeLayout.VtableMethodPointer((int)slot.Value)) continue;
+                else if (constant != (ulong)layout.VtableMethodPointer((int)slot.Value)) continue;
                 if (offset is not Load { Width: 32 }) continue;
                 proven.Add(tail);
                 break;

@@ -45,6 +45,7 @@ public sealed partial class RuntimeHelpers
 
     private readonly CodeMap map;
     private readonly CodeScan scan;
+    private readonly RuntimeStructLayout layout;
     private readonly Dictionary<ulong, (HelperKind Kind, string Export, int Depth)> exportChains = new();
     private Dictionary<ulong, RuntimeHelper>? mutableHelpers = new();
     private FrozenDictionary<ulong, RuntimeHelper>? frozenHelpers;
@@ -52,10 +53,11 @@ public sealed partial class RuntimeHelpers
 
     public IReadOnlyDictionary<ulong, RuntimeHelper> Helpers => (IReadOnlyDictionary<ulong, RuntimeHelper>?)frozenHelpers ?? mutableHelpers!;
 
-    private RuntimeHelpers(CodeMap map, CodeScan scan)
+    private RuntimeHelpers(CodeMap map, CodeScan scan, RuntimeStructLayout layout)
     {
         this.map = map;
         this.scan = scan;
+        this.layout = layout;
     }
 
     public RuntimeHelper? At(ulong address) => frozenHelpers is not null
@@ -76,9 +78,9 @@ public sealed partial class RuntimeHelpers
     /// <summary>
     /// targets：托管代码调用的、没有托管所有者的目标及调用点数；slotAddressesBeforeCall：目标 → 调用点前紧邻构造了已解码元数据槽位地址的次数。
     /// </summary>
-    public static RuntimeHelpers Identify(CodeMap map, CodeScan scan, IReadOnlyDictionary<ulong, int> targets, IReadOnlyDictionary<ulong, int> slotAddressesBeforeCall)
+    public static RuntimeHelpers Identify(CodeMap map, CodeScan scan, IReadOnlyDictionary<ulong, int> targets, IReadOnlyDictionary<ulong, int> slotAddressesBeforeCall, RuntimeStructLayout layout)
     {
-        var result = new RuntimeHelpers(map, scan);
+        var result = new RuntimeHelpers(map, scan, layout);
         result.BuildExportChains();
         result.interfaceSlowPath = result.InterfaceSlowPath();
         foreach (var (target, count) in targets)
@@ -172,7 +174,7 @@ public sealed partial class RuntimeHelpers
     {
         if (!map.Image.Exports.TryGetValue("il2cpp_object_get_virtual_method", out var export)) return null;
         var body = Terminal(export);
-        if (!LoadsOffset(body, RuntimeLayout.ClassInterfaceOffsetsCount, 40) || !LoadsOffset(body, RuntimeLayout.ClassInterfaceOffsets, 40)) return null;
+        if (!LoadsOffset(body, layout.ClassInterfaceOffsetsCount, 40) || !LoadsOffset(body, layout.ClassInterfaceOffsets, 40)) return null;
         return CallsOf(body).FirstOrDefault() is var first && first != 0 ? first : null;
     }
 
@@ -187,20 +189,20 @@ public sealed partial class RuntimeHelpers
         var calls = CallsOf(body).ToArray();
         if (ExecutingAssemblyBody(target))
             return (HelperKind.ExecutingAssembly, null,
-                $"读取 MethodInfo+0x{RuntimeLayout.MethodKlass:x} klass、Il2CppClass+0x{RuntimeLayout.ClassImage:x} image、Il2CppImage+0x{RuntimeLayout.ImageAssembly:x} assembly 后尾调用取反射对象");
+                $"读取 MethodInfo+0x{layout.MethodKlass:x} klass、Il2CppClass+0x{layout.ClassImage:x} image、Il2CppImage+0x{layout.ImageAssembly:x} assembly 后尾调用取反射对象");
         if (map.At(body) is { ExceptionRegions.Length: 0 } valueRange && valueRange.Start == body
-            && valueRange.Size == 60 && GenericHasValueBody(words))
+            && valueRange.Size == 60 && GenericHasValueBody(words, layout))
             return (HelperKind.GenericHasValue, null, "完整函数按 byval_arg 值类型位、generic_class 和 nullabletype 位检查引用或 Nullable.hasValue");
         if (map.At(body) is { ExceptionRegions.Length: 0 } constrainedRange && constrainedRange.Start == body)
         {
             var longer = Words(body, 72).Select(x => x.Word).ToArray();
-            if (ConstrainedCallBody(longer))
+            if (ConstrainedCallBody(longer, layout))
                 return (HelperKind.ConstrainedCall, null, "按 byval_arg 值类型位分支：引用经 objBuffer 取对象并查找虚方法，值类型按声明类判断直接调用或装箱到 boxBuffer，最后尾调用 invoker_method");
-            if (UnboxAnyBody(longer))
+            if (UnboxAnyBody(longer, layout))
                 return (HelperKind.UnboxAny, null, "按 byval_arg 值类型位分支：引用做实例检查后写入 storage，值类型比较 element_class 后取盒内地址，Nullable 写入 storage");
         }
         if (map.At(body) is { ExceptionRegions.Length: 0 } range && range.Start == body
-            && CheckedByteArrayBody(words) && calls is [var bounds]
+            && CheckedByteArrayBody(words, layout) && calls is [var bounds]
             && InternalCall(bounds) is { Kind: HelperKind.Throw, Detail: "System.IndexOutOfRangeException" })
             return (HelperKind.ReadByteArray, null, "完整函数按数组长度检查下标，越界时抛出 IndexOutOfRangeException，否则读取一个字节并返回");
         // ARM64 引用 CAS：独占读写重试、完整屏障、GC 写屏障，最后返回交换前的引用。
@@ -222,22 +224,22 @@ public sealed partial class RuntimeHelpers
         var wrapperCalls = CallsOf(wrapper).ToArray();
         if (wrapperWords.Length <= 32 && wrapperCalls.Length >= 1)
         {
-            if (LoadsOffset(wrapper, RuntimeLayout.ClassInitializationExceptionGCHandle, 12)
-                && LoadsOffset(wrapperCalls[0], RuntimeLayout.ClassBitflags1, 8))
+            if (LoadsOffset(wrapper, layout.ClassInitializationExceptionGCHandle, 12)
+                && LoadsOffset(wrapperCalls[0], layout.ClassBitflags1, 8))
                 return (HelperKind.InitializedTypeInfo, null,
-                    $"调用 0x{wrapperCalls[0]:x}（检查 Il2CppClass+0x{RuntimeLayout.ClassBitflags1:x} 的 initialized 位）后读取 +0x{RuntimeLayout.ClassInitializationExceptionGCHandle:x} initializationExceptionGCHandle");
-            if (LoadsOffset(wrapperCalls[0], RuntimeLayout.MethodRgctxData, 4) && LoadsOffset(wrapperCalls[0], RuntimeLayout.MethodGenericMethod, 24)
+                    $"调用 0x{wrapperCalls[0]:x}（检查 Il2CppClass+0x{layout.ClassBitflags1:x} 的 initialized 位）后读取 +0x{layout.ClassInitializationExceptionGCHandle:x} initializationExceptionGCHandle");
+            if (LoadsOffset(wrapperCalls[0], layout.MethodRgctxData, 4) && LoadsOffset(wrapperCalls[0], layout.MethodGenericMethod, 24)
                 && wrapperWords.Contains(0xAA1303E0u))   // mov x0, x19：返回原参数
                 return (HelperKind.InitMethodRgctx, null,
-                    $"调用 0x{wrapperCalls[0]:x}（读取 MethodInfo+0x{RuntimeLayout.MethodRgctxData:x} rgctx_data 与 +0x{RuntimeLayout.MethodGenericMethod:x} genericMethod）后返回原 MethodInfo");
+                    $"调用 0x{wrapperCalls[0]:x}（读取 MethodInfo+0x{layout.MethodRgctxData:x} rgctx_data 与 +0x{layout.MethodGenericMethod:x} genericMethod）后返回原 MethodInfo");
         }
         // cbz x0, ...（0xB4000000 | imm19 << 5 | Rt=0）出现在前 6 条：空对象直接返回
         if (calls.Length >= 1 && KindAt(calls[0]) == HelperKind.IsAssignableFrom && words.Take(6).Any(w => (w & 0xFF00001F) == 0xB4000000))
             return (HelperKind.IsInst, null, $"空对象直接返回，否则调用 is_assignable_from 实现 0x{calls[0]:x}");
-        if (LoadsOffset(body, RuntimeLayout.ClassElementSize, 8) && words.Any(w => A64.IsAddImmediate64(w) && A64.AddImmediate(w) == RuntimeLayout.ArrayData))
-            return (HelperKind.ArrayElementAddress, null, $"读取 Il2CppClass+0x{RuntimeLayout.ClassElementSize:x} element_size，并加数组头 0x{RuntimeLayout.ArrayData:x}");
-        if (words.Length <= 10 && LoadsOffset(body, RuntimeLayout.FieldParent, 4) && LoadsOffset(body, RuntimeLayout.FieldOffset, 4) && calls.Length == 0)
-            return (HelperKind.FieldAddress, null, $"读取 FieldInfo+0x{RuntimeLayout.FieldOffset:x} offset 加到对象地址（值类型扣除对象头）");
+        if (LoadsOffset(body, layout.ClassElementSize, 8) && words.Any(w => A64.IsAddImmediate64(w) && A64.AddImmediate(w) == (ulong)layout.ArrayData))
+            return (HelperKind.ArrayElementAddress, null, $"读取 Il2CppClass+0x{layout.ClassElementSize:x} element_size，并加数组头 0x{layout.ArrayData:x}");
+        if (words.Length <= 10 && LoadsOffset(body, layout.FieldParent, 4) && LoadsOffset(body, layout.FieldOffset, 4) && calls.Length == 0)
+            return (HelperKind.FieldAddress, null, $"读取 FieldInfo+0x{layout.FieldOffset:x} offset 加到对象地址（值类型扣除对象头）");
         return null;
     }
 
@@ -250,8 +252,8 @@ public sealed partial class RuntimeHelpers
             || map.Word(address + 12) is not { } tail) return false;
         static bool Load(uint w, int from, int offset) => A64.IsUnsignedOffsetAccess(w) && (w & 0x04000000) == 0 && !A64.IsStore(w)
             && A64.AccessSize(w) == 8 && A64.Rn(w) == from && (int)A64.AccessOffset(w) == offset;
-        return Load(klass, 0, RuntimeLayout.MethodKlass) && Load(image, A64.Rd(klass), RuntimeLayout.ClassImage)
-            && Load(assembly, A64.Rd(image), RuntimeLayout.ImageAssembly) && A64.Rd(assembly) == 0 && A64.IsB(tail);
+        return Load(klass, 0, layout.MethodKlass) && Load(image, A64.Rd(klass), layout.ClassImage)
+            && Load(assembly, A64.Rd(image), layout.ImageAssembly) && A64.Rd(assembly) == 0 && A64.IsB(tail);
     }
 
     /// <summary>函数中以 ADRP+ADD 取得的 typeinfo 对象，其名称指针（+8）指向含 Il2CppExceptionWrapper 的字符串。</summary>

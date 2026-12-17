@@ -12,7 +12,7 @@ public sealed class AdjustorTargets : IAdjustorFacts
 
     public static AdjustorTargets Build(BaseFacts facts)
     {
-        var abi = new ManagedAbi(facts.Layouts);
+        var abi = new ManagedAbi(facts.Layouts, facts.RuntimeLayout);
         var candidates = new List<(ulong Address, CodeEntry Thunk)>();
         foreach (var entry in facts.Registrations.Entries.Where(e => e.Kind == EntryKind.AdjustorThunk && e.Method is not null))
         {

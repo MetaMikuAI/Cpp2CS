@@ -23,6 +23,6 @@ internal static class ReplaceLazyPass
             }
 
         state.Result.Errors.AddRange(Lowering.Cleanup(state.function));
-        state.defs = new Defs(state.function);
+        state.defs = new Defs(state.function, state.facts.RuntimeLayout);
     }
 }

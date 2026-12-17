@@ -15,6 +15,7 @@ public interface IFunctionFacts : ICallFacts
 {
     ICodeMap Code { get; }
     ImageDocument Image { get; }
+    RuntimeStructLayout RuntimeLayout { get; }
     bool PromoteFrameSlots { get; }
     HelperKind HelperKindAt(ulong address);
     /// <summary>共享字段写入模板的位宽（64 或 32）；按指针复制为 -1；不是模板为 0。</summary>

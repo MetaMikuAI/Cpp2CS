@@ -2,7 +2,7 @@
 namespace Cpp2CS.Facts;
 
 /// <summary>
-/// 以托管代码的实际用法核验 <see cref="RuntimeLayout"/> 中的偏移：
+/// 以托管代码的实际用法核验 <see cref="RuntimeStructLayout"/> 中的偏移：
 /// 1. 静态构造调用（ClassInit helper）之前读取 Il2CppClass.cctor_finished_or_no_cctor 并据此跳过；
 /// 2. 接口慢路径（InterfaceLookup）之前扫描 interface_offsets_count / interfaceOffsets；
 /// 3. 间接调用（BLR）的目标来自 vtable 槽（Il2CppClass+0x138+16n 的 methodPtr）、委托 invoke_impl，或其他来源（分别计数）。
@@ -11,11 +11,11 @@ public static class LayoutChecks
 {
     private const int LookBack = 8;
 
-    public static void Run(FactChecks checks, CodeMap map, CodeScan scan, RuntimeHelpers helpers)
+    public static void Run(FactChecks checks, CodeMap map, CodeScan scan, RuntimeHelpers helpers, RuntimeStructLayout layout)
     {
         var classInit = helpers.Helpers.Values.Where(h => h.Kind == HelperKind.ClassInit).Select(h => h.Address).ToHashSet();
         // 自带守卫的 ClassInit 入口（函数开头即读取 cctor_finished_or_no_cctor，相当于 il2cpp_codegen_runtime_class_init_inline 的外联版本）：调用者不再需要守卫
-        var selfGuarded = classInit.Where(a => map.At(a) is { } f && Linear(map, f, Math.Min(f.End, a + 4 * 4), 4, w => IsLoad(w, RuntimeLayout.ClassCctorFinishedOrNoCctor, 4))).ToHashSet();
+        var selfGuarded = classInit.Where(a => map.At(a) is { } f && Linear(map, f, Math.Min(f.End, a + 4 * 4), 4, w => IsLoad(w, layout.ClassCctorFinishedOrNoCctor, 4))).ToHashSet();
         var interfaceLookup = helpers.Helpers.Values.Where(h => h.Kind == HelperKind.InterfaceLookup).Select(h => h.Address).ToHashSet();
         long initSites = 0, selfGuardedSites = 0, interfaceSites = 0, blr = 0, vtable = 0, interfaceHit = 0, invoke = 0, methodPointer = 0, other = 0;
         var initMissing = new List<string>();
@@ -32,14 +32,14 @@ public static class LayoutChecks
                 {
                     initSites++;
                     if (selfGuarded.Contains(r.Target)) { selfGuardedSites++; continue; }
-                    if (!Before(map, function, r.Site, 12, w => IsLoad(w, RuntimeLayout.ClassCctorFinishedOrNoCctor, 4)))
+                    if (!Before(map, function, r.Site, 12, w => IsLoad(w, layout.ClassCctorFinishedOrNoCctor, 4)))
                         initMissing.Add($"0x{r.Site:x}");
                 }
                 else if (interfaceLookup.Contains(r.Target))
                 {
                     interfaceSites++;
-                    if (!Before(map, function, r.Site, 32, w => IsLoad(w, RuntimeLayout.ClassInterfaceOffsetsCount, 2))
-                        || !Before(map, function, r.Site, 32, w => IsLoad(w, RuntimeLayout.ClassInterfaceOffsets, 8)))
+                    if (!Before(map, function, r.Site, 32, w => IsLoad(w, layout.ClassInterfaceOffsetsCount, 2))
+                        || !Before(map, function, r.Site, 32, w => IsLoad(w, layout.ClassInterfaceOffsets, 8)))
                         interfaceMissing.Add($"0x{r.Site:x}");
                 }
             }
@@ -50,10 +50,10 @@ public static class LayoutChecks
                 var target = A64.Rn(w);
                 // 目标寄存器最近一次被装载：LDR Xt, [Xn, #imm] 或 LDP Xt, Xt2, [Xn, #imm]
                 var source = LoadOffsetInto(map, function, pc, target);
-                if (source is { } off && off >= RuntimeLayout.ClassVtable && (off - RuntimeLayout.ClassVtable) % RuntimeLayout.VirtualInvokeDataSize == 0) vtable++;
-                else if (source == 0 && Linear(map, function, pc, LookBack + 4, x => A64.IsAddImmediate64(x) && A64.AddImmediate(x) == RuntimeLayout.ClassVtable)) interfaceHit++;
-                else if (source == RuntimeLayout.DelegateInvokeImpl) invoke++;
-                else if (source == RuntimeLayout.MethodPointer) methodPointer++;
+                if (source is { } off && off >= layout.ClassVtable && (off - layout.ClassVtable) % layout.VirtualInvokeDataSize == 0) vtable++;
+                else if (source == 0 && Linear(map, function, pc, LookBack + 4, x => A64.IsAddImmediate64(x) && A64.AddImmediate(x) == (ulong)layout.ClassVtable)) interfaceHit++;
+                else if (source == layout.DelegateInvokeImpl) invoke++;
+                else if (source == layout.MethodPointer) methodPointer++;
                 else
                 {
                     other++;
@@ -63,13 +63,13 @@ public static class LayoutChecks
         }
         // 剩余未找到守卫的调用点：守卫寄存器经其他路径进入调用块，需要完整 CFG 前驱才能定位；偏移本身已由其余调用点确认，故记为 Warning
         checks.Add("layout.cctor-guard", "Warning", initSites, initMissing,
-            $"每个 ClassInit 调用点之前 12 条内（或跳到其所在块的分支之前）读取 Il2CppClass+0x{RuntimeLayout.ClassCctorFinishedOrNoCctor:x}（cctor_finished_or_no_cctor，4 字节）；" +
+            $"每个 ClassInit 调用点之前 12 条内（或跳到其所在块的分支之前）读取 Il2CppClass+0x{layout.ClassCctorFinishedOrNoCctor:x}（cctor_finished_or_no_cctor，4 字节）；" +
             $"调用自带守卫入口（{string.Join("、", selfGuarded.Select(a => $"0x{a:x}"))}）的 {selfGuardedSites} 处不需要");
         checks.Add("layout.interface-scan", "Error", interfaceSites, interfaceMissing,
-            $"每个 InterfaceLookup 调用点之前 32 条内读取 +0x{RuntimeLayout.ClassInterfaceOffsetsCount:x}（interface_offsets_count，2 字节）与 +0x{RuntimeLayout.ClassInterfaceOffsets:x}（interfaceOffsets）");
+            $"每个 InterfaceLookup 调用点之前 32 条内读取 +0x{layout.ClassInterfaceOffsetsCount:x}（interface_offsets_count，2 字节）与 +0x{layout.ClassInterfaceOffsets:x}（interfaceOffsets）");
         checks.Add("layout.indirect-calls", "Warning", blr, otherSamples.Take(12).ToArray(),
-            $"托管代码 BLR {blr} 处：目标装载自 vtable 槽（+0x{RuntimeLayout.ClassVtable:x}+16n）{vtable}，接口命中（klass+16·(offset+slot)+0x{RuntimeLayout.ClassVtable:x}）{interfaceHit}，" +
-            $"委托 invoke_impl（+0x{RuntimeLayout.DelegateInvokeImpl:x}）{invoke}，偏移 0 的方法指针（MethodInfo.methodPointer 等）{methodPointer}，其他 {other}（样例见下，非违例）");
+            $"托管代码 BLR {blr} 处：目标装载自 vtable 槽（+0x{layout.ClassVtable:x}+16n）{vtable}，接口命中（klass+16·(offset+slot)+0x{layout.ClassVtable:x}）{interfaceHit}，" +
+            $"委托 invoke_impl（+0x{layout.DelegateInvokeImpl:x}）{invoke}，偏移 0 的方法指针（MethodInfo.methodPointer 等）{methodPointer}，其他 {other}（样例见下，非违例）");
     }
 
     private static bool IsLoad(uint w, int offset, int size) =>

@@ -16,8 +16,8 @@ internal static class SharedValuesPass
     internal static bool SharedValues(this IdiomState state)
     {
         var changed = NameClassProperties(state);
-        if (changed) state.defs = new(state.function);
-        if (NameAllocations(state)) { changed = true; state.defs = new(state.function); }
+        if (changed) state.defs = new(state.function, state.facts.RuntimeLayout);
+        if (NameAllocations(state)) { changed = true; state.defs = new(state.function, state.facts.RuntimeLayout); }
         changed |= ValueSelections(state);
         changed |= ValueBranches(state);
         changed |= FieldWrites(state);
@@ -33,10 +33,10 @@ internal static class SharedValuesPass
             switch (part)
             {
                 case Load { Width: 32 } load when state.defs.Expand(load.Address) is Binary { Op: BinOp.Add, Left: Symbol { Kind: SymbolKind.Class, Value: TypeRef type },
-                        Right: Const { Value: RuntimeLayout.ClassStackSlotSize } }:
+                        Right: Const { Value: var stackSlotOffset } } && stackSlotOffset == (ulong)state.facts.RuntimeLayout.ClassStackSlotSize:
                     changed = true;
                     return new ClassProperty(type, ClassPropertyKind.StackSlotSize, 32);
-                case Compare when IsValueTest(state.defs.Expand(part)) is { } test:
+                case Compare when IsValueTest(state.defs.Expand(part), state.facts.RuntimeLayout) is { } test:
                     changed = true;
                     return test;
                 default:
@@ -57,11 +57,12 @@ internal static class SharedValuesPass
     }
 
     /// <summary>类的 byval_arg 标志最高位是值类型位；条件按该位取两值时方向相反即值类型测试。</summary>
-    private static Expr? IsValueTest(Expr condition)
+    private static Expr? IsValueTest(Expr condition, RuntimeStructLayout layout)
     {
         var loads = ExprMap.Walk(condition).OfType<Load>().Distinct().ToArray();
         if (loads is not [{ Width: 32, Address: Binary { Op: BinOp.Add, Left: Symbol { Kind: SymbolKind.Class, Value: TypeRef type },
-                Right: Const { Value: RuntimeLayout.ClassByvalArg + 8 } } } flag]) return null;
+                Right: Const flagLoad } } flag]) return null;
+        if (flagLoad.Value != (ulong)(layout.ClassByvalArg + 8)) return null;
         var value = DirectionPass.Direction(condition, e => e == flag ? Expr.C(0x80000000, 32) : null);
         var other = DirectionPass.Direction(condition, e => e == flag ? Expr.C(0, 32) : null);
         if (value is not (0 or 1) || other != 1 - value) return null;

@@ -15,6 +15,7 @@ public sealed record BaseFacts : IFunctionFacts
     public UsageSlots Usages { get; init; } = null!;
     public RuntimeHelpers Helpers { get; init; } = null!;
     public FieldLayouts Layouts { get; init; } = null!;
+    public RuntimeStructLayout RuntimeLayout { get; init; } = RuntimeLayoutTable.Get(TargetAbi.Itanium);
     public FactChecks Checks { get; init; } = null!;
     public IReadOnlyDictionary<string, double> Timings { get; init; } = null!;
     public Cpp2CS.Options.RecoveryOptions Options { get; init; } = new();

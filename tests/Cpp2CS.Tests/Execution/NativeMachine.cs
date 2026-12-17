@@ -166,7 +166,7 @@ internal sealed partial class NativeMachine : IDisposable
             // 泛型方法的 RGCTX 守卫同时保护全局元数据槽位；槽位初始未解析时让原生代码执行初始化路径。
             if (method.MethodArguments.Count > 0 && facts.Scan.Of(facts.Code.IndexOf(start)).ToArray()
                 .Any(r => r.Kind == RefKind.Call && facts.Helpers.At(r.Target)?.Kind == HelperKind.InitMethodRgctx))
-                uc.Write(methodInfo + RuntimeLayout.MethodRgctxData, new byte[8]);
+                uc.Write(methodInfo + (ulong)facts.RuntimeLayout.MethodRgctxData, new byte[8]);
             if (signature.Return is { Indirect: true })
             {
                 uc.Write(ReturnBuffer, new byte[world.StorageSize(testedReturnType)]);
@@ -366,19 +366,19 @@ internal sealed partial class NativeMachine : IDisposable
         }
         if (callee.Method is { IsStatic: false, Owner.FullName: "System.Enum" or "System.ValueType" or "System.Object" }
             && arguments.Length > 0 && arguments[0] is var receiver && receiver >= World.StackBase
-            && receiver + RuntimeLayout.ObjectHeaderSize + 8 <= World.StackBase + World.StackSize
-            && side.Read64(receiver + RuntimeLayout.ObjectMonitor) == ulong.MaxValue
-            && world.TypeOfKlass(side.Read64(receiver + RuntimeLayout.ObjectKlass)) is DefinitionRef { Definition.IsValueType: true } boxedType
-            && receiver + RuntimeLayout.ObjectHeaderSize + (ulong)world.StorageSize(boxedType) <= World.StackBase + World.StackSize)
+            && receiver + (ulong)facts.RuntimeLayout.ObjectHeaderSize + 8 <= World.StackBase + World.StackSize
+            && side.Read64(receiver + (ulong)facts.RuntimeLayout.ObjectMonitor) == ulong.MaxValue
+            && world.TypeOfKlass(side.Read64(receiver + (ulong)facts.RuntimeLayout.ObjectKlass)) is DefinitionRef { Definition.IsValueType: true } boxedType
+            && receiver + (ulong)facts.RuntimeLayout.ObjectHeaderSize + (ulong)world.StorageSize(boxedType) <= World.StackBase + World.StackSize)
         {
             // 原生栈临时对象的 klass、monitor=-1、值构成 Il2CppFakeBox，判定只读原生内存。
             // 值类型基类方法的栈上接收者映射为同值装箱对象；保留类型、值、其他实参和后续内存比较。
             var size = world.StorageSize(boxedType);
             var data = new byte[size];
-            side.Read(receiver + RuntimeLayout.ObjectHeaderSize, data);
-            var box = side.New(boxedType, RuntimeLayout.ObjectHeaderSize + size);
+            side.Read(receiver + (ulong)facts.RuntimeLayout.ObjectHeaderSize, data);
+            var box = side.New(boxedType, facts.RuntimeLayout.ObjectHeaderSize + size);
             side.RunClassConstructor(boxedType);
-            side.Write(box + RuntimeLayout.ObjectHeaderSize, data);
+            side.Write(box + (ulong)facts.RuntimeLayout.ObjectHeaderSize, data);
             arguments[0] = box;
         }
         if (callee.Method is { Name: ".ctor", Parameters.Count: 0 } && Side.InExceptionRegion(arguments[0])) { Back(); return; }
@@ -435,8 +435,8 @@ internal sealed partial class NativeMachine : IDisposable
             {
                 var info = X(0);
                 if (world.MethodOfInfo(info) is null) throw new Unsupported("泛型上下文初始化的 MethodInfo 不是合成的");
-                var offset = checked((int)(info + RuntimeLayout.MethodRgctxData - World.RuntimeBase));
-                uc.Write(info + RuntimeLayout.MethodRgctxData, world.RuntimeBytes.Slice(offset, 8));
+                var offset = checked((int)(info + (ulong)facts.RuntimeLayout.MethodRgctxData - World.RuntimeBase));
+                uc.Write(info + (ulong)facts.RuntimeLayout.MethodRgctxData, world.RuntimeBytes.Slice(offset, 8));
                 break;
             }
             case HelperKind.InitializedTypeInfo or HelperKind.WriteBarrier or HelperKind.MemoryBarrier:
@@ -445,7 +445,7 @@ internal sealed partial class NativeMachine : IDisposable
             {
                 // Object::New → NewAllocSpecific：分配后、返回前对该类调用 Runtime::ClassInit（il2cpp_runtime_class_init）
                 var type = TypeOfKlass(X(0));
-                Result(side.New(type, (int)side.ReadValue(X(0) + RuntimeLayout.ClassInstanceSize, 4)));
+                Result(side.New(type, (int)side.ReadValue(X(0) + (ulong)facts.RuntimeLayout.ClassInstanceSize, 4)));
                 side.RunClassConstructor(type);
                 break;
             }
@@ -460,9 +460,9 @@ internal sealed partial class NativeMachine : IDisposable
                 var data = new byte[size];
                 side.Read(X(1), data);
                 // Object::Box 也经 NewAllocSpecific 分配（同样触发类初始化），再复制值
-                var box = side.New(type, RuntimeLayout.ObjectHeaderSize + size);
+                var box = side.New(type, facts.RuntimeLayout.ObjectHeaderSize + size);
                 side.RunClassConstructor(type);
-                side.Write(box + RuntimeLayout.ObjectHeaderSize, data);
+                side.Write(box + (ulong)facts.RuntimeLayout.ObjectHeaderSize, data);
                 Result(box);
                 break;
             }
@@ -474,7 +474,7 @@ internal sealed partial class NativeMachine : IDisposable
             }
             case HelperKind.Unbox:
                 // Object::Unbox 只越过对象头；判空与类型检查由调用方完成。
-                Result(X(0) + RuntimeLayout.ObjectHeaderSize);
+                Result(X(0) + (ulong)facts.RuntimeLayout.ObjectHeaderSize);
                 break;
             case HelperKind.IsAssignableFrom:
                 Result(world.Types.IsAssignable(TypeOfKlass(X(1)), TypeOfKlass(X(0))) ? 1UL : 0);
@@ -485,7 +485,7 @@ internal sealed partial class NativeMachine : IDisposable
                 var itf = TypeOfKlass(X(1));
                 var pair = type.Definition.InterfaceOffsets.FirstOrDefault(p => p.Interface.Substitute(type.Arguments, []).Equals(itf));
                 if (pair.Interface is null) throw new Unsupported($"{type} 未实现 {itf}");
-                Result(world.Klass(type) + (ulong)(RuntimeLayout.ClassVtable + (pair.Offset + (int)X(2)) * RuntimeLayout.VirtualInvokeDataSize));
+                Result(world.Klass(type) + (ulong)(facts.RuntimeLayout.ClassVtable + (pair.Offset + (int)X(2)) * facts.RuntimeLayout.VirtualInvokeDataSize));
                 break;
             }
             case HelperKind.GetException:

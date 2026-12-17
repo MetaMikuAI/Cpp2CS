@@ -15,17 +15,17 @@ internal abstract partial class Side
         var slot = StructAbi.Bits(arguments[0]);
         var length = unchecked((int)StructAbi.Bits(arguments[1]));
         var size = World.StorageSize(element);
-        if (length < 0 || (ulong)length > (World.HeapSize - RuntimeLayout.ArrayData) / (ulong)size)
+        if (length < 0 || (ulong)length > (World.HeapSize - (ulong)Layout.ArrayData) / (ulong)size)
             throw new Unsupported("Array.Resize 长度超出非负合成堆范围");
         var original = Read64(slot);
-        var oldLength = original == 0 ? 0 : checked((int)Read64(original + RuntimeLayout.ArrayMaxLength));
+        var oldLength = original == 0 ? 0 : checked((int)Read64(original + (ulong)Layout.ArrayMaxLength));
         if (original != 0 && oldLength == length) return true;
         var resized = NewArray(array, length);
         var bytes = new byte[Math.Min(oldLength, length) * size];
         if (bytes.Length != 0)
         {
-            Read(original + RuntimeLayout.ArrayData, bytes);
-            Write(resized + RuntimeLayout.ArrayData, bytes);
+            Read(original + (ulong)Layout.ArrayData, bytes);
+            Write(resized + (ulong)Layout.ArrayData, bytes);
         }
         WriteValue(slot, resized, 8);
         return true;

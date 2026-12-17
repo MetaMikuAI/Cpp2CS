@@ -35,6 +35,7 @@ internal abstract partial class Side(World world)
     }
 
     public World World { get; } = world;
+    public RuntimeStructLayout Layout => World.Layout;
     public List<TraceEvent> Events { get; } = [];
     /// <summary>结果：return 值、throw 类型；null 表示尚未结束。</summary>
     public string? Result { get; protected set; }
@@ -109,7 +110,7 @@ internal abstract partial class Side(World world)
         if (cursor > (exception ? World.ExceptionBase + World.ExceptionSize : World.HeapBase + World.HeapSize)) throw new Unsupported("堆已满");
         World.RegisterObject(address, type);
         Write(address, new byte[size]);
-        WriteValue(address + RuntimeLayout.ObjectKlass, World.Klass(type), 8);
+        WriteValue(address + (ulong)Layout.ObjectKlass, World.Klass(type), 8);
         if (!exception) Event(detail is null ? $"new {type}" : $"new {type} {detail}");
         return address;
     }
@@ -118,16 +119,16 @@ internal abstract partial class Side(World world)
     {
         if (length < 0) throw new Unsupported("负的数组长度（OverflowException 尚未建模）");
         var elementSize = World.StorageSize(type.Element);
-        if (length > (long)(World.HeapSize - RuntimeLayout.ArrayData) / elementSize)
+        if (length > (long)(World.HeapSize - (ulong)Layout.ArrayData) / elementSize)
             throw new Unsupported("数组超出验证堆容量");
-        var address = New(type, RuntimeLayout.ArrayData + (int)length * elementSize, $"[{length}]");
-        WriteValue(address + RuntimeLayout.ArrayMaxLength, (ulong)length, 8);
+        var address = New(type, Layout.ArrayData + (int)length * elementSize, $"[{length}]");
+        WriteValue(address + (ulong)Layout.ArrayMaxLength, (ulong)length, 8);
         return address;
     }
 
     /// <summary>对象的运行时类型（读对象头的 klass）。</summary>
     public TypeRef TypeOf(ulong address) =>
-        World.TypeOfKlass(Read64(address + RuntimeLayout.ObjectKlass)) ?? throw new Unsupported($"0x{address:x} 处不是合成的对象");
+        World.TypeOfKlass(Read64(address + (ulong)Layout.ObjectKlass)) ?? throw new Unsupported($"0x{address:x} 处不是合成的对象");
 
     /// <summary>
     /// 调用事件：目标地址与按被调方 ABI 排列的实参位型（整数按宽度截取，浮点为位型）。
@@ -174,8 +175,8 @@ internal abstract partial class Side(World world)
         if (!World.Precise(type) || !World.Uninitialized(type) || !initialized.Add(type)) return;
         var klass = World.Klass(type);
         Event($"cctor {type}");
-        WriteValue(klass + RuntimeLayout.ClassCctorStarted, 1, 4);
-        WriteValue(klass + RuntimeLayout.ClassCctorFinishedOrNoCctor, 1, 4);
+        WriteValue(klass + (ulong)Layout.ClassCctorStarted, 1, 4);
+        WriteValue(klass + (ulong)Layout.ClassCctorFinishedOrNoCctor, 1, 4);
     }
 
     /// <summary>执行未在步数或指令数上限内结束。</summary>

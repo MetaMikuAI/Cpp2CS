@@ -26,7 +26,7 @@ internal static class CallsPass
                     if (at.Address == block.Start && block.Predecessors.Distinct().ToArray() is [var previous] && previous.NormalSuccessors.Count() == 1 && !block.IsLandingPad && state.Start(previous, previous.Statements.Count, call.Target, call.Arguments[0]) is var before && before.Index < previous.Statements.Count)
                         (where, at) = (previous, before);
                     if (state.Location(state.defs.Expand(call.Arguments[0]), where, at) is { } objectAt)
-                        state.Record(Template.VirtualCall, where, at, new() { ["call"] = call.Address }, new() { ["object"] = objectAt, ["offset"] = (ulong)RuntimeLayout.ClassVtable + (ulong)slot * (ulong)RuntimeLayout.VirtualInvokeDataSize });
+                        state.Record(Template.VirtualCall, where, at, new() { ["call"] = call.Address }, new() { ["object"] = objectAt, ["offset"] = (ulong)state.facts.RuntimeLayout.ClassVtable + (ulong)slot * (ulong)state.facts.RuntimeLayout.VirtualInvokeDataSize });
                 }
 
                 block.Statements[i] = rewritten;

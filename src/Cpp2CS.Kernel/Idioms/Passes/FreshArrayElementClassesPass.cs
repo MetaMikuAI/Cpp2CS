@@ -12,7 +12,7 @@ internal static class FreshArrayElementClassesPass
         foreach (var block in state.function.Blocks)
             for (var i = 0; i < block.Statements.Count; i++)
             {
-                if (block.Statements[i] is not Call { Op: { Kind: OpKind.IsInst, Operand: null } op, Arguments: [var value, var type] } call || state.defs.Expand(type) is not Load { Width: 64, Address: var elementAddress } || SplitPass.Split(elementAddress) is not (Load { Width: 64, Address: Use { Variable: var array } }, RuntimeLayout.ClassElementClass) || !arrays.TryGetValue(array, out var arrayType))
+                if (block.Statements[i] is not Call { Op: { Kind: OpKind.IsInst, Operand: null } op, Arguments: [var value, var type] } call || state.defs.Expand(type) is not Load { Width: 64, Address: var elementAddress } || SplitPass.Split(elementAddress) is not (Load { Width: 64, Address: Use { Variable: var array } }, var elementOffset) || elementOffset != (ulong)state.facts.RuntimeLayout.ClassElementClass || !arrays.TryGetValue(array, out var arrayType))
                     continue;
                 block.Statements[i] = call with
                 {

@@ -60,7 +60,7 @@ internal static class FactCallSignatures
 
     private static CallSignature? Resolve(BaseFacts facts, IAdjustorFacts adjustors, IUnregisteredFacts unregistered, ulong target)
     {
-        var abi = new ManagedAbi(facts.Layouts);
+        var abi = new ManagedAbi(facts.Layouts, facts.RuntimeLayout);
         CallSignature? signature = null;
         if (adjustors.At(target) is { } adjusted && abi.Classify(adjusted.Method, out _) is { } adjustedSignature)
             signature = new(adjustedSignature.Reads, adjustedSignature.Results, "registered-adjustor-target") { MethodInfo = adjustedSignature.MethodInfo?.Register };

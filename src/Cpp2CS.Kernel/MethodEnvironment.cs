@@ -79,7 +79,7 @@ internal sealed class MethodEnvironment(MethodRef method, MachineSignature signa
             _ => (null, 0L),
         };
         if (lookup is { Site: Call { Op: { Kind: OpKind.InterfaceInvokeData, Operand: ValueTuple<object?, int> { Item1: DefinitionRef itf } slotOperand } } }
-            && lookupOffset == RuntimeLayout.VirtualInvokeDataMethod)
+            && lookupOffset == shapes.Facts.RuntimeLayout.VirtualInvokeDataMethod)
             return DispatchResolution.Slot(itf, slotOperand.Item2, interfaceOnly: true) is { } interfaceMethod
                 ? syms.Entity(new Symbol(SymbolKind.Method, interfaceMethod)) : null;
         var (entity, offset) = resolved switch
@@ -89,12 +89,12 @@ internal sealed class MethodEnvironment(MethodRef method, MachineSignature signa
             _ => (null, 0L),
         };
         // 类的 static_fields 指针即该类的静态字段区（与 L2 的元数据符号规则相同）；路径拆分之后类才成为常量时在这里补上。
-        if (entity is { Symbol: { Kind: SymbolKind.Class, Value: TypeRef staticOwner } } && offset == RuntimeLayout.ClassStaticFields)
+        if (entity is { Symbol: { Kind: SymbolKind.Class, Value: TypeRef staticOwner } } && offset == shapes.Facts.RuntimeLayout.ClassStaticFields)
             return syms.Entity(new Symbol(SymbolKind.StaticFields, staticOwner));
-        if (entity is not { Symbol: { Kind: SymbolKind.Class, Value: DefinitionRef owner } } || offset < RuntimeLayout.ClassVtable) return null;
-        var within = offset - RuntimeLayout.ClassVtable;
-        if (within % RuntimeLayout.VirtualInvokeDataSize is not (0 or 8)) return null;
-        return DispatchResolution.Slot(owner, (int)(within / RuntimeLayout.VirtualInvokeDataSize), interfaceOnly: false) is { } method
+        if (entity is not { Symbol: { Kind: SymbolKind.Class, Value: DefinitionRef owner } } || offset < shapes.Facts.RuntimeLayout.ClassVtable) return null;
+        var within = offset - shapes.Facts.RuntimeLayout.ClassVtable;
+        if (within % shapes.Facts.RuntimeLayout.VirtualInvokeDataSize is not (0 or 8)) return null;
+        return DispatchResolution.Slot(owner, (int)(within / shapes.Facts.RuntimeLayout.VirtualInvokeDataSize), interfaceOnly: false) is { } method
             ? syms.Entity(new Symbol(SymbolKind.Method, method)) : null;
     }
 

@@ -13,12 +13,12 @@ namespace Cpp2CS.Idioms;
 /// </summary>
 internal static class InvokerCallsPass
 {
-    internal static bool InvokerCalls(this IdiomState state) => Run(state.function, state.defs, state.self, state.owner.abi, IsConstrainedCall(state.owner), Unnamed(state.owner), state.Reject);
+    internal static bool InvokerCalls(this IdiomState state) => Run(state.function, state.defs, state.self, state.owner.abi, state.facts.RuntimeLayout, IsConstrainedCall(state.owner), Unnamed(state.owner), state.Reject);
 
     /// <summary>路径拆分之后 MethodInfo 才成为单一实体的调用；规则与 L2 相同，实体已代入当前实例。</summary>
     internal static void AfterSplitting(MachineFunction function, MethodRef self, IdiomRewriter rewriter)
     {
-        while (Run(function, new IdiomRewriter.Defs(function), self, rewriter.abi, IsConstrainedCall(rewriter), Unnamed(rewriter), null)) { }
+        while (Run(function, new IdiomRewriter.Defs(function, rewriter.facts.RuntimeLayout), self, rewriter.abi, rewriter.facts.RuntimeLayout, IsConstrainedCall(rewriter), Unnamed(rewriter), null)) { }
     }
 
     private static Func<Call, bool> IsConstrainedCall(IdiomRewriter owner) => call => owner.HelperOf(call)?.Kind == HelperKind.ConstrainedCall;
@@ -28,7 +28,7 @@ internal static class InvokerCallsPass
         && owner.HelperOf(call) is null && !owner.facts.EntriesAt(target.Value).Any(e => e.Method is not null)
         && owner.facts.AdjustorTargets.At(target.Value) is null && owner.facts.Unregistered.At(target.Value) is null;
 
-    private static bool Run(MachineFunction function, IdiomRewriter.Defs defs, MethodRef? self, ManagedAbi abi, Func<Call, bool> isConstrained, Func<Call, bool> unnamed,
+    private static bool Run(MachineFunction function, IdiomRewriter.Defs defs, MethodRef? self, ManagedAbi abi, RuntimeStructLayout layout, Func<Call, bool> isConstrained, Func<Call, bool> unnamed,
         Action<string, ulong, string>? reject)
     {
         Dictionary<Variable, Call>? lookups = null;
@@ -61,7 +61,8 @@ internal static class InvokerCallsPass
                     replacement = Unpacked(call, new(OpKind.InvokeConstrainedGeneric, constrained), constrained.Item2, location, slots, buffer);
                 }
                 else if (call.Kind == CallKind.Indirect && defs.Expand(call.Target) is Load { Width: 64 } target
-                    && SplitPass.Split(target.Address) is (var info, RuntimeLayout.MethodInvoker)
+                    && SplitPass.Split(target.Address) is (var info, var invokerOffset)
+                    && invokerOffset == (ulong)layout.MethodInvoker
                     && Input(1) == info && Input(2) is { } receiver && Actual(3) is { } arguments && Actual(4) is { } output)
                 {
                     MethodRef? method;
@@ -73,11 +74,11 @@ internal static class InvokerCallsPass
                     }
                     else
                     {
-                        if (Input(0) != new Load(Offset(info, RuntimeLayout.MethodVirtualPointer), 64)) continue;
+                        if (Input(0) != new Load(Offset(info, layout.MethodVirtualPointer), 64)) continue;
                         lookups ??= function.Blocks.SelectMany(b => b.Statements).OfType<Call>()
                             .Where(c => c.Op?.Kind is OpKind.InterfaceInvokeData or OpKind.ResolveGenericVirtual && c.Defines.Length > 0 && c.Defines[0] is not null)
                             .ToDictionary(c => c.Defines[0]);
-                        method = Dispatched(info, receiver, defs, lookups);
+                        method = Dispatched(info, receiver, defs, lookups, layout);
                         dispatched = true;
                         if (method is null) continue;
                     }
@@ -139,9 +140,9 @@ internal static class InvokerCallsPass
     /// 分派查找得到的方法：接口槽 VirtualInvokeData.method，或泛型虚方法的解析结果（其声明槽来自接口查找或接收者类的虚表）。
     /// 查找的对象必须就是接收者：invoker 不重新分派，接收者换了对象就不是这次查找的方法。
     /// </summary>
-    private static MethodRef? Dispatched(Expr info, Expr receiver, IdiomRewriter.Defs defs, Dictionary<Variable, Call> lookups)
+    private static MethodRef? Dispatched(Expr info, Expr receiver, IdiomRewriter.Defs defs, Dictionary<Variable, Call> lookups, RuntimeStructLayout layout)
     {
-        Call? InterfaceLookup(Expr slot) => slot is Load { Width: 64 } load && SplitPass.Split(load.Address) is (Use data, RuntimeLayout.VirtualInvokeDataMethod)
+        Call? InterfaceLookup(Expr slot) => slot is Load { Width: 64 } load && SplitPass.Split(load.Address) is (Use data, var methodOffset) && methodOffset == (ulong)layout.VirtualInvokeDataMethod
             && lookups.TryGetValue(data.Variable, out var lookup) && lookup.Op!.Kind == OpKind.InterfaceInvokeData && defs.Expand(lookup.Arguments[0]) == receiver ? lookup : null;
         if (InterfaceLookup(info) is { Op.Operand: ValueTuple<object?, int> { Item1: DefinitionRef owner } operand })
             return DispatchResolution.Slot(owner, operand.Item2, interfaceOnly: true);
