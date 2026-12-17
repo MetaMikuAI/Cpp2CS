@@ -26,6 +26,9 @@ internal sealed partial class NativeMachine : IDisposable
     private const ulong ReturnBuffer = World.StackBase + 0x10000;
     private static readonly byte[] emptyStack = new byte[World.StackSize];
 
+    /// <summary>冻结目录中已识别为运行时服务的 helper；目录中的 Unknown 项按普通代码处理。</summary>
+    private bool RecognizedHelper(ulong address) => facts.Helpers.FrozenAt(address) is { Kind: not HelperKind.Unknown };
+
     private readonly INativePlatform platform;
     private readonly ProgramFacts facts;
     private readonly NoReturnOracle noReturn;
@@ -287,6 +290,14 @@ internal sealed partial class NativeMachine : IDisposable
                 return;
             }
             if (side.World.DelegateAtTrap(address) is { } binding) { CallDelegate(binding); return; }
+            // 执行到内部调用实现体或到实现体的纯跳转跳板时，不进入非托管实现体，
+            // 按对应的 InternalCall 托管方法记录调用事件；被测入口、已登记托管入口与冻结 helper 保持原有身份。
+            if (address != function.Start && !RecognizedHelper(address)
+                && side.World.Index.MethodsAt(address).Count == 0 && facts.InternalCalls.At(address) is { Length: > 0 })
+            {
+                Call(address);
+                return;
+            }
             if (facts.Helpers.FrozenAt(address) is { } helper)
             {
                 if (platform.TryResolveGenericVirtual(facts, address, side.World))
@@ -370,8 +381,17 @@ internal sealed partial class NativeMachine : IDisposable
         var world = side.World;
         var ordinal = side.CallOrdinal;
         var expected = ordinal < callees.Count ? callees[ordinal] : null;
-        var callee = expected is not null && world.Index.CodeAddress(expected) == address ? expected
-            : world.Index.MethodsAt(address).FirstOrDefault() ?? throw new Unsupported($"调用未知目标 0x{address:x}");
+        // 内部调用实现地址没有已登记托管入口；CIL 侧期望的方法属于该地址候选时采用期望，否则只在候选唯一时绑定。
+        var internalCalls = address != function.Start && !RecognizedHelper(address)
+            && world.Index.MethodsAt(address).Count == 0 ? facts.InternalCalls.At(address) : [];
+        var callee = internalCalls.Length > 0
+            ? expected is not null && internalCalls.Contains(expected.Method) ? expected
+                : internalCalls is [var single] ? new MethodRef(single, [], [])
+                : throw new Unsupported($"内部调用实现 0x{address:x} 对应多个方法，无法确定被调方法")
+            : expected is not null && world.Index.CodeAddress(expected) == address ? expected
+                : world.Index.MethodsAt(address).FirstOrDefault() ?? throw new Unsupported($"调用未知目标 0x{address:x}");
+        // 内部调用事件目标是托管方法注册地址，与 CIL 侧的调用目标一致；直接实现体的实参按该托管方法签名读取（无隐藏 MethodInfo* 尾参）。
+        var callTarget = internalCalls.Length > 0 ? world.Index.CodeAddress(callee) : address;
         var signature = world.Index.StructAbi.Signature(callee);
         var types = StructAbi.ArgumentTypes(callee);
         var locations = StructAbi.Arguments(signature);
@@ -420,15 +440,15 @@ internal sealed partial class NativeMachine : IDisposable
         if (!(callee.Method is { Name: ".ctor", Parameters.Count: 0 } && Side.InExceptionRegion(arguments[0])))
         {
             // 不返回的被调方法照常记调用事件与实参，随后原生侧到此结束（不模拟返回、不进入 try/catch）。
-            if (noReturn.IsNoReturn(address))
+            if (noReturn.IsNoReturn(callTarget))
             {
-                side.Event($"call 0x{address:x}({string.Join(", ", world.Index.StructAbi.CallInputs(callee, arguments, argOffsets).Select(a => $"0x{a:x}"))}){(instance is null ? "" : $" <{instance}>")}");
+                side.Event($"call 0x{callTarget:x}({string.Join(", ", world.Index.StructAbi.CallInputs(callee, arguments, argOffsets).Select(a => $"0x{a:x}"))}){(instance is null ? "" : $" <{instance}>")}");
                 side.StopNoReturn();
                 platform.Stop();
                 return;
             }
-            OnCallObserved?.Invoke(side.CallEvents, address, platform.IsCurrentCallProtected(function));
-            side.CallEvent(address, world.Index.StructAbi.CallInputs(callee, arguments, argOffsets), instance);
+            OnCallObserved?.Invoke(side.CallEvents, callTarget, platform.IsCurrentCallProtected(function));
+            side.CallEvent(callTarget, world.Index.StructAbi.CallInputs(callee, arguments, argOffsets), instance);
         }
         world.Index.StructAbi.WriteBack(side, callee, ordinal, rawArguments);
         var returnType = callee.Method.ReturnType.Substitute(callee.TypeArguments, callee.MethodArguments);
