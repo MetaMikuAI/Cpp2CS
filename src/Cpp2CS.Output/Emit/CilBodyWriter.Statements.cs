@@ -104,6 +104,32 @@ internal sealed partial class CilBodyWriter
         il.InsertAfter(location, il.Create(OpCodes.Call, Unrecovered().Fail));
     }
 
+    /// <summary>给未过 ILVerify 的方法加 Cpp2CS.Illegal 自定义特性；方法体保持不变。</summary>
+    internal void MarkIllegal(MethodDefinition method)
+    {
+        destination = method;
+        var module = method.Module;
+        var marker = module.Types.FirstOrDefault(t => t.Namespace == "Cpp2CS" && t.Name == "Illegal");
+        if (marker is null)
+        {
+            marker = new TypeDefinition("Cpp2CS", "Illegal", TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.BeforeFieldInit,
+                TypeReference(types.Corlib("System.Attribute")));
+            module.Types.Add(marker);
+            var baseCtor = skeleton.Type(types.Corlib("System.Attribute").Definition).Methods
+                .First(m => m.Name == ".ctor" && !m.IsStatic && m.Parameters.Count == 0);
+            var ctor = new MethodDefinition(".ctor", MethodAttributes.Public | MethodAttributes.HideBySig | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName,
+                TypeReference(types.Corlib("System.Void")));
+            var il = ctor.Body.GetILProcessor();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Call, module.ImportReference(baseCtor));
+            il.Emit(OpCodes.Ret);
+            marker.Methods.Add(ctor);
+        }
+        var attributeCtor = marker.Methods.First(m => m.Name == ".ctor");
+        if (!method.CustomAttributes.Any(a => a.Constructor.DeclaringType?.FullName == "Cpp2CS.Illegal"))
+            method.CustomAttributes.Add(new CustomAttribute(attributeCtor));
+    }
+
     /// <summary>洞标记只携带原生地址，完整原因留在 recovery.jsonl，避免诊断文本撑爆 #US 字符串堆。</summary>
     private (MethodReference At, MethodReference Fail, MethodDefinition Value) Unrecovered()
     {

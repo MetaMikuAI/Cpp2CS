@@ -4,6 +4,7 @@
     <ProjectReference Include="../Cpp2CS.Input/Cpp2CS.Input.csproj" />
     <ProjectReference Include="../Cpp2CS.Host/Cpp2CS.Host.csproj" />
     <ProjectReference Include="../Cpp2CS.Output/Cpp2CS.Output.csproj" />
+    <PackageReference Include="Microsoft.ILVerification" />
     <ProjectReference Include="../Cpp2CS.Image/Cpp2CS.Image.csproj" />
     <ProjectReference Include="../Cpp2CS.Model/Cpp2CS.Model.csproj" />
     <ProjectReference Include="../Cpp2CS.Runtime/Cpp2CS.Runtime.csproj" />

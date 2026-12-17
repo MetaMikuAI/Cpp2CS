@@ -22,6 +22,8 @@ public sealed record RecoveryRequest(string Binary, string Metadata, string Outp
     /// 用来得到结构完整的工程；排查问题时不要开，崩溃的堆栈只留下第一行。
     /// </summary>
     public bool KeepGoing { get; init; }
+    /// <summary>已知与原生不一致的方法清单（每行首列为十六进制地址）；这些方法按洞发布，原因“对照不一致”。</summary>
+    public string? KnownMismatch { get; init; }
     public string SourceLayout { get; init; } = "flat";
 
     public bool HasScope => (All ? 1 : 0) + (Namespaces.Length > 0 ? 1 : 0)
@@ -61,6 +63,7 @@ public sealed record RecoveryRequest(string Binary, string Metadata, string Outp
                 "--limit" => request with { Limit = int.Parse(value) },
                 "--jobs" => request with { Jobs = int.Parse(value) },
                 "--source-layout" => request with { SourceLayout = value },
+                "--known-mismatch" => request with { KnownMismatch = value },
                 _ => throw new ArgumentException($"未知参数 {option}"),
             };
         }

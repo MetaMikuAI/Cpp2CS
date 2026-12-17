@@ -98,6 +98,10 @@ public class BodyEmitter(Skeleton skeleton, ManagedTypes types, IEmissionTransfo
     public void MarkUnrecovered(MethodDef method, ulong address) =>
         new CilBodyWriter(skeleton, types, EmissionPolicy.Partial, symbols, transforms).MarkUnrecovered(skeleton.Method(method), address);
 
+    /// <summary>未过 ILVerify 的方法保留方法体，加 Cpp2CS.Illegal 标记。</summary>
+    public void MarkIllegal(MethodDef method) =>
+        new CilBodyWriter(skeleton, types, EmissionPolicy.Recovered, symbols, transforms).MarkIllegal(skeleton.Method(method));
+
     public MethodBody BuildInstance(ManagedBody recovered) =>
         new CilBodyWriter(skeleton, types, EmissionPolicy.Recovered, symbols, transforms).Build(recovered, skeleton.Method(recovered.Method.Method));
 

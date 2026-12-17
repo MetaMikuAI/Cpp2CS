@@ -68,7 +68,8 @@ internal static class ReportStage
     public static void WriteRecovery(string output, MethodRecoveryResult[] results, IReadOnlyDictionary<ulong, long> bytes,
         IReadOnlySet<MethodDef> dependencies, IReadOnlyDictionary<MethodRecoveryResult, string> emitProblems,
         IReadOnlySet<MethodRecoveryResult> partialEmitted, Func<MethodRecoveryResult, string?> bodySource,
-        Func<MethodRecoveryResult, string?> accessorProof)
+        Func<MethodRecoveryResult, string?> accessorProof,
+        Func<MethodRecoveryResult, string>? grade = null, Func<MethodRecoveryResult, string?>? gradeReason = null)
     {
         using (var writer = new StreamWriter(Path.Combine(output, "recovery.jsonl")))
             foreach (var result in results)
@@ -92,9 +93,22 @@ internal static class ReportStage
                     statements = result.Body?.Blocks.Sum(b => b.Statements.Count),
                     regions = result.Body?.Regions.Count,
                     features = result.Body is { } body ? Features(body) : null,
+                    grade = grade?.Invoke(result),
+                    gradeReason = gradeReason?.Invoke(result),
                 }, Json));
             }
 
+    }
+
+    public static void WriteGrades(string output, MethodRecoveryResult[] results, Skeleton skeleton,
+        IReadOnlyDictionary<ulong, long> bytes, Func<MethodRecoveryResult, string> grade, Func<MethodRecoveryResult, string?> reason)
+    {
+        static string Clean(string? text) => (text ?? "").Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ');
+        File.WriteAllLines(Path.Combine(output, "grades.tsv"), results.Select(result =>
+        {
+            var method = skeleton.Method(result.Method.Method);
+            return $"0x{result.Entry:x}\t{method.Module.Name}\t0x{method.MetadataToken.ToUInt32():x8}\t{Clean(result.Method.ToString())}\t{bytes[result.Entry]}\t{grade(result)}\t{Clean(reason(result))}";
+        }));
     }
 
     public static void WriteEmitted(string output, IReadOnlyList<MethodRecoveryResult> emitted, Skeleton skeleton,

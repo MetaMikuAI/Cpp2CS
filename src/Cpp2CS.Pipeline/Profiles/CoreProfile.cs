@@ -41,7 +41,12 @@ internal static class CoreProfile
             DependencyClosure.Complete(targets, dependencies, targets.ToDictionary(r => r.Method.Method), summaries);
             return dependencies.Count;
         });
+        var knownMismatch = LoadKnownMismatch(request.KnownMismatch, Log);
         var results = targets.Concat(dependencies).ToArray();
+        if (knownMismatch.Count > 0)
+            results = results.Select(r => r.Declaration is null && knownMismatch.Contains(r.Entry)
+                ? r with { Body = null, Partial = null, Holes = [new RecoveryHole(r.Entry, "对照不一致")] }
+                : r).ToArray();
         var dependencyMethods = dependencies.Select(r => r.Method.Method).ToHashSet();
         var skeleton = new Skeleton(facts.Model);
         skeleton.ApplyDeclarations(results);
@@ -57,11 +62,46 @@ internal static class CoreProfile
         var output = request.Output;
         Directory.CreateDirectory(output);
         var assemblies = Path.Combine(output, "assemblies");
-        manifest.Step("publication", () => { skeleton.Write(assemblies); return emitted.Count; });
+        var verifierFailures = new Dictionary<MethodDef, PublishedCilVerifier.Failure>();
+        manifest.Step("publication", () =>
+        {
+            skeleton.Write(assemblies);
+            var images = Directory.GetFiles(assemblies, "*.dll").ToDictionary(f => Path.GetFileNameWithoutExtension(f)!, f => Path.GetFileName(f)!);
+            var tokens = emitted.Select(r => (
+                Result: r,
+                Token: new PublishedCilVerifier.MethodToken(
+                    Skeleton.ImageFileName(r.Method.Method.Owner.Assembly),
+                    checked((int)skeleton.Method(r.Method.Method).MetadataToken.ToUInt32())))).ToArray();
+            var failures = PublishedCilVerifier.CheckAll(assemblies, images, tokens.Select(t => t.Token));
+            foreach (var (result, token) in tokens)
+                if (failures.TryGetValue(token, out var failure)) verifierFailures[result.Method.Method] = failure;
+            if (verifierFailures.Count > 0)
+            {
+                foreach (var method in verifierFailures.Keys) emitter.MarkIllegal(method);
+                skeleton.Write(assemblies);
+            }
+            return emitted.Count;
+        });
+        string GradeOf(MethodRecoveryResult result)
+        {
+            if (result.Declaration is not null) return "declaration";
+            if (knownMismatch.Contains(result.Entry)) return "mismatch";
+            if (result.Body is null || emitProblems.ContainsKey(result)) return "hole";
+            return verifierFailures.ContainsKey(result.Method.Method) ? "illegal" : "unverified";
+        }
+        string? ReasonOf(MethodRecoveryResult result) => GradeOf(result) switch
+        {
+            "mismatch" => "对照不一致",
+            "hole" => result.Holes.FirstOrDefault()?.Reason ?? emitProblems.GetValueOrDefault(result) ?? "",
+            "illegal" => verifierFailures.TryGetValue(result.Method.Method, out var failure) ? failure.Detail : "ILVerify 不合法",
+            "declaration" => result.Declaration?.ToString() ?? "",
+            _ => null,
+        };
         ReportStage.WritePublications(output, results, skeleton);
         var bytes = results.Select(r => r.Entry).Distinct().ToDictionary(e => e, e => e == 0 ? 0 : checked((long)facts.Code.At(e)!.Size));
         ReportStage.WriteRecovery(output, results, bytes, dependencyMethods, emitProblems, partialEmitted,
-            _ => "native-recovery", _ => null);
+            _ => "native-recovery", _ => null, GradeOf, ReasonOf);
+        ReportStage.WriteGrades(output, results, skeleton, bytes, GradeOf, ReasonOf);
         ReportStage.WriteTraces(output, targets);
         ReportStage.WriteEmitted(output, emitted, skeleton, dependencyMethods);
         var sourceProblems = SourceSuitability.Check(emitted.Select(r => r.Body!).Concat(partialEmitted.Select(r => r.Partial!)));
@@ -79,5 +119,22 @@ internal static class CoreProfile
             emitProblems.Count(p => selectedSet.Contains(p.Key)), partialEmitted.Count);
         manifest.Complete(outcome);
         return outcome;
+    }
+
+    private static HashSet<ulong> LoadKnownMismatch(string? path, Action<string> log)
+    {
+        var addresses = new HashSet<ulong>();
+        if (string.IsNullOrEmpty(path)) return addresses;
+        if (!File.Exists(path)) throw new FileNotFoundException("找不到 --known-mismatch 清单", path);
+        foreach (var raw in File.ReadLines(path))
+        {
+            var line = raw.Trim();
+            if (line.Length == 0 || line.StartsWith('#')) continue;
+            var field = line.Split('\t', ' ', ',')[0].Trim();
+            if (field.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) field = field[2..];
+            if (ulong.TryParse(field, System.Globalization.NumberStyles.HexNumber, null, out var address)) addresses.Add(address);
+            else log($"--known-mismatch 忽略无法解析的行：{raw}");
+        }
+        return addresses;
     }
 }
