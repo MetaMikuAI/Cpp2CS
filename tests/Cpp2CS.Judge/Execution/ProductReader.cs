@@ -78,7 +78,7 @@ internal sealed class ProductReader : IDisposable
         }
     }
 
-    public static ProductReader Load(string directory, ProgramModel model)
+    public static ProductReader Load(string directory, ProgramModel model, ManagedTypes managedTypes)
     {
         if (!Directory.Exists(directory)) throw new InvalidDataException($"找不到产物目录 {directory}");
         var emittedPath = Path.Combine(directory, "emitted.tsv");
@@ -120,6 +120,12 @@ internal sealed class ProductReader : IDisposable
             assemblies.Add(assembly);
         }
 
+        var supplements = new Dictionary<string, MethodDef>(StringComparer.Ordinal);
+        foreach (var entry in StandardLibrarySupplements.Applicable(managedTypes))
+        {
+            var method = entry.Method;
+            supplements.TryAdd($"{method.Owner.FullName}::{MethodKey(method.Name, method.GenericParameters.Count, method.Parameters.Select(p => ModelTypeKey(p.Type)), ModelTypeKey(method.ReturnType))}", method);
+        }
         var types = new Dictionary<TypeDefinition, TypeDef>();
         var methods = new Dictionary<MethodDefinition, MethodDef>();
         var fields = new Dictionary<FieldDefinition, FieldDef>();
@@ -143,6 +149,7 @@ internal sealed class ProductReader : IDisposable
                     var key = MethodKey(createdMethod.Name, createdMethod.GenericParameters.Count,
                         createdMethod.Parameters.Select(p => CecilTypeKey(p.ParameterType)), CecilTypeKey(createdMethod.ReturnType));
                     if (modelMethods.TryGetValue(key, out var modelMethod)) methods[createdMethod] = modelMethod;
+                    else if (supplements.TryGetValue($"{matched.FullName}::{key}", out var supplemental)) methods[createdMethod] = supplemental;
                 }
                 var modelFields = new Dictionary<string, FieldDef>(StringComparer.Ordinal);
                 foreach (var field in matched.Fields)

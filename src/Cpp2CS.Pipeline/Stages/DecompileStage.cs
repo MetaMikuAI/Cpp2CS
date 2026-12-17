@@ -22,7 +22,7 @@ internal static class DecompileStage
         var stubDirectory = new Lazy<string>(() =>
         {
             var directory = Path.Combine(output, "assemblies-stubs");
-            new Skeleton(facts.Model).Write(directory);
+            new Skeleton(facts.Model, new ManagedTypes(facts.Model, facts.Layouts)).Write(directory);
             return directory;
         });
         Func<string>? stubs = request.KeepGoing ? () => stubDirectory.Value : null;

@@ -8,9 +8,9 @@ namespace Cpp2CS.Pipeline;
 internal static class CoreProfile
 {
     /// <summary>跳过恢复，骨架的占位体原样写出。没有方法体可以挑选，所以源码总按工程布局导出整个范围。</summary>
-    private static RecoveryRunResult Stubs(RecoveryRequest request, RunManifest manifest, ProgramFacts facts, SelectionStage.Selection selection, Action<string> Log)
+    private static RecoveryRunResult Stubs(RecoveryRequest request, RunManifest manifest, ProgramFacts facts, ManagedTypes types, SelectionStage.Selection selection, Action<string> Log)
     {
-        var skeleton = new Skeleton(facts.Model);
+        var skeleton = new Skeleton(facts.Model, types);
         Directory.CreateDirectory(request.Output);
         var assemblies = Path.Combine(request.Output, "assemblies");
         manifest.Step("publication", () => { skeleton.Write(assemblies); return 0; });
@@ -30,7 +30,7 @@ internal static class CoreProfile
         var facts = manifest.Step("facts", () => FactsBuilder.Build(request.Binary, request.Metadata, Log, options: request.Options, derived: KernelDerivedFactsBuilder.Instance));
         var types = new ManagedTypes(facts.Model, facts.Layouts);
         var selection = manifest.Step("selection", () => SelectionStage.Select(request, facts, Log));
-        if (request.StubsOnly) return Stubs(request, manifest, facts, selection, Log);
+        if (request.StubsOnly) return Stubs(request, manifest, facts, types, selection, Log);
         var guard = request.KeepGoing ? new MethodGuard(() => new(facts, types), Log) : null;
         var batch = manifest.Step("recovery", () => RecoveryStage.RecoverMethods(selection.Targets, facts, types, request.Jobs, Log, guard));
         var targets = batch.Targets;
@@ -49,7 +49,7 @@ internal static class CoreProfile
                 ? r with { Body = null, Partial = null, Holes = [new RecoveryHole(r.Entry, "对照不一致")] }
                 : r).ToArray();
         var dependencyMethods = dependencies.Select(r => r.Method.Method).ToHashSet();
-        var skeleton = new Skeleton(facts.Model);
+        var skeleton = new Skeleton(facts.Model, types);
         skeleton.ApplyDeclarations(results);
         var emitter = new BodyEmitter(skeleton, types, diagnostics: request.Options.Diagnostics);
         var bodies = results.Where(r => r.Body is not null).Select(r => r.Body!);

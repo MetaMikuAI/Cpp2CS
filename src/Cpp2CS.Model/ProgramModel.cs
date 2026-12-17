@@ -269,6 +269,10 @@ public sealed class MethodDef
     public IReadOnlyList<CustomAttributeDef> ReturnAttributes { get; internal set; } = [];
     /// <summary>非共享实现的代码地址（首选基址下的 VA）；0 表示无实现（抽象、extern 或仅有泛型实例）。</summary>
     public ulong Address { get; internal set; }
+    /// <summary>按标准库补入清单生成的声明，不是元数据中的定义。</summary>
+    public bool IsSupplemental { get; init; }
+    /// <summary>补入声明的依据。</summary>
+    public string? SupplementalProvenance { get; init; }
 
     public bool IsStatic => (Attributes & MethodAttributes.Static) != 0;
     public bool IsVirtual => (Attributes & MethodAttributes.Virtual) != 0;

@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Collections.Concurrent;
 
 namespace Cpp2CS.Model;
 
@@ -14,6 +15,7 @@ public sealed record FieldAccess(FieldRef Field, TypeRef Type);
 public sealed partial class ManagedTypes
 {
     private readonly Dictionary<string, TypeDef> corlib = new();
+    private readonly ConcurrentDictionary<string, MethodDef> supplementalCorlibMethods = new(StringComparer.Ordinal);
 
     public ManagedTypes(ProgramModel model, ITypeLayouts layouts)
     {
@@ -73,10 +75,12 @@ public sealed partial class ManagedTypes
         _ => type,
     };
 
-    /// <summary>mscorlib 中 owner 类型名为 name、参数类型依次为 parameters 的方法；没有时为 null。</summary>
+    /// <summary>mscorlib 中 owner 类型名为 name、参数类型依次为 parameters 的方法；元数据中缺失时按固定补入清单补出声明，仍没有时为 null。</summary>
     public MethodRef? CorlibMethod(string owner, string name, params TypeRef[] parameters) =>
         CorlibDefinition(owner)?.Methods.FirstOrDefault(m => m.Name == name && m.GenericParameters.Count == 0
-            && m.Parameters.Select(p => p.Type).SequenceEqual(parameters)) is { } method ? new MethodRef(method, [], []) : null;
+            && m.Parameters.Select(p => p.Type).SequenceEqual(parameters)) is { } method
+            ? new MethodRef(method, [], [])
+            : StandardLibrarySupplements.TryGet(this, supplementalCorlibMethods, owner, name, parameters);
 
     /// <summary>System 命名空间的基元类型名（Int32、Boolean……），其他为 null。</summary>
     public static string? PrimitiveName(TypeRef type) => type is DefinitionRef { Definition: { Namespace: "System", DeclaringType: null, Assembly: "mscorlib.dll" } d, Arguments.Count: 0 }

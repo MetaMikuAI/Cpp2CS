@@ -59,7 +59,7 @@ internal static partial class ExecutionCheck
 
         var facts = FactsBuilder.Build(binary, metadata, options: runOptions, derived: null);
         var types = new ManagedTypes(facts.Model, facts.Layouts);
-        using var product = ProductReader.Load(productDirectory, facts.Model);
+        using var product = ProductReader.Load(productDirectory, facts.Model, types);
         List<JudgeCase> cases;
         try
         {

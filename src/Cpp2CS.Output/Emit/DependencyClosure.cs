@@ -38,7 +38,7 @@ public static class DependencyClosure
     }
 
     public static IEnumerable<MethodDef> Required(ManagedBody body) => Instances(body).Select(m => m.Method)
-        .Where(m => (m.ImplAttributes & System.Reflection.MethodImplAttributes.InternalCall) == 0);
+        .Where(m => !m.IsSupplemental && (m.ImplAttributes & System.Reflection.MethodImplAttributes.InternalCall) == 0);
 
     public static void Validate(IEnumerable<MethodRecoveryResult> results, Dictionary<ManagedBody, EmissionProblem> problems)
     {

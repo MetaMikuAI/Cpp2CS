@@ -55,7 +55,7 @@ public static class ClassInitialization
         return owner.IsValueType;
     }
 
-    /// <summary>带调用方上下文的调用触发判定：排除本类 .cctor 内部调用及引用类型同类构造链（this(..)）。</summary>
+    /// <summary>本类 .cctor 内部调用与引用类型的同类构造函数互调不触发本类初始化。</summary>
     public static bool TriggersOnCall(MethodRef callee, MethodRef caller)
     {
         if (!TriggersOnCall(callee.Method)) return false;

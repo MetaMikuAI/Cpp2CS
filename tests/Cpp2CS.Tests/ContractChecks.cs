@@ -43,6 +43,7 @@ internal static class ContractChecks
         CheckNativeContracts(check);
         FlowChecks.Run(check);
         ValueTypeCallChecks.Run(check);
+        ClassInitializationChecks.Run(check);
         AddressEmissionChecks.Run(check);
         InternalCallAndHelperChecks.Run(check);
         ExternCallChecks.Run(check);

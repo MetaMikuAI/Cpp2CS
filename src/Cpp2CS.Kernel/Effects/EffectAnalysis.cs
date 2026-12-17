@@ -13,7 +13,7 @@ namespace Cpp2CS.Recovery.Effects;
 /// 没有副作用，且抛出的异常不改变结果。三种证明共用同一条直线路径、同一读取异常分类与非空事实：
 /// 判空被随后经同一对象的访问吸收；越界检查被随后对同一数组同一下标的元素访问吸收；显式类构造被随后按 IL 语义触发同一初始化的访问代替。
 /// </summary>
-internal sealed class EffectAnalysis(ValueModel values, TypeOracle oracle, IReadOnlyList<ExceptionRegionPlan> regions, IReadOnlyList<Block> blocks)
+internal sealed class EffectAnalysis(ValueModel values, TypeOracle oracle, MethodRef caller, IReadOnlyList<ExceptionRegionPlan> regions, IReadOnlyList<Block> blocks)
 {
     /// <summary>判空吸收最多走过的块数。</summary>
     private const int AbsorptionBudget = 32;
@@ -268,13 +268,19 @@ internal sealed class EffectAnalysis(ValueModel values, TypeOracle oracle, IRead
     }
 
     /// <summary>
-    /// 直线路径上随后第一个有副作用的语句按 IL 语义触发 owner 的类初始化（ECMA-335 II.10.5.3）：访问 owner 的静态字段；
-    /// 调用非 beforefieldinit 的 owner 的静态方法或构造函数。类初始化本身有副作用，两点之间只允许不抛出的语句。
+    /// 直线路径上随后第一个有副作用的语句按 IL2CPP 规则触发 owner 的类初始化（ClassInitialization）：
+    /// 读写 owner 的静态字段、owner 的引用类型 newobj 或装箱、以及满足 TriggersOnCall 的 owner 方法调用。
+    /// 没有静态构造函数的封闭具体类型无需显式初始化；类初始化本身有副作用，两点之间只允许不抛出且无副作用的语句。
     /// </summary>
     public bool Initializes(Block block, int index, TypeRef owner)
     {
-        var precise = owner is DefinitionRef d && (d.Definition.Attributes & System.Reflection.TypeAttributes.BeforeFieldInit) == 0;
-        bool Static(Sym address, int width) => oracle.Locate(address, width) is { Kind: LocationKind.Static, Owner: { } o } && o.Equals(owner);
+        if (owner is DefinitionRef definition && !ClassInitialization.HasClassConstructor(definition.Definition))
+            return true;
+        bool SameOwner(TypeRef type) => TypeRefs.SameInstantiation(type, owner);
+        bool Static(Sym address, int width) =>
+            ClassInitialization.TriggersOnStaticField(owner)
+            && oracle.Locate(address, width) is { Kind: LocationKind.Static or LocationKind.ThreadStatic, Owner: { } located }
+            && SameOwner(located);
         var nonNull = NonNull(block, index);
         foreach (var (statement, guarded) in Following(block, index))
         {
@@ -283,16 +289,25 @@ internal sealed class EffectAnalysis(ValueModel values, TypeOracle oracle, IRead
                 if (Transparent(statement, nonNull)) continue;
                 return false;
             }
-            var reads = values.ReadsAt(statement).ToArray();
-            if (reads.Length > 0 && Static(reads[0].Address, reads[0].Width)) return true;
-            if (reads.Any(r => semantics.Read(r, nonNull).Effects.MayThrow)) return false;
+            var blocked = false;
+            foreach (var read in values.ReadsAt(statement))
+            {
+                if (Static(read.Address, read.Width)) return true;
+                if (semantics.Read(read, nonNull).Effects.MayThrow) { blocked = true; break; }
+            }
+            if (blocked) return false;
             switch (statement)
             {
                 case Define when Transparent(statement, nonNull): continue;
-                case Store store: return Static(values.Operands(store)[0], store.Value.Width);
+                case Store store:
+                    return Static(values.Operands(store)[0], store.Value.Width);
                 case Call call when MachineEffects.Operation(call).CanDiscard: continue;
+                case Call call when call.Op is { Kind: OpKind.NewObject } && oracle.ClassOperand(call) is { } created:
+                    return SameOwner(created) && ClassInitialization.TriggersOnNewObject(owner);
+                case Call call when call.Op is { Kind: OpKind.Box } && oracle.ClassOperand(call) is { } boxed:
+                    return SameOwner(boxed) && ClassInitialization.TriggersOnBox(owner);
                 case Call { Op: null } call when oracle.Callee(call) is { } callee:
-                    return precise && callee.DeclaringType.Equals(owner) && (callee.Method.IsStatic || callee.Method.Name == ".ctor");
+                    return SameOwner(callee.DeclaringType) && ClassInitialization.TriggersOnCall(callee, caller);
                 default: return false;
             }
         }

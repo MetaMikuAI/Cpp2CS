@@ -11,20 +11,20 @@ internal static class ClassInitializationFacts
     private sealed record Point(Block Block, int Index, Stmt Statement);
 
     /// <summary>
-    /// beforefieldinit 类型的初始化时机不受约束（ECMA-335 II.10.5.3：首次访问静态字段之前的任意时刻），运行时在字段访问处自行保证。
-    /// IL2CPP 在调用这类类型的方法之前写的显式初始化没有对应的 IL，从这里起不再存在。
+    /// 确定没有静态构造函数的封闭具体类型的显式初始化不产生托管行为，在这里消去；
+    /// 带静态构造函数的类型不论是否 beforefieldinit 都保留，开放泛型参数也不能消去。
     /// </summary>
-    internal static bool DropUnconstrained(MachineFunction function)
+    internal static bool DropWithoutConstructor(MachineFunction function)
     {
         var changed = false;
         foreach (var block in function.Blocks)
             for (var i = 0; i < block.Statements.Count; i++)
                 if (block.Statements[i] is Call { Op: { Kind: OpKind.RunClassConstructor, Operand: DefinitionRef type }, Defines.Length: 0 } call
-                    && (type.Definition.Attributes & System.Reflection.TypeAttributes.BeforeFieldInit) != 0
+                    && !ClassInitialization.HasClassConstructor(type.Definition)
                     // 块止于这个调用时事实层证明它不返回，它是块的终结。
                     && (i + 1 < block.Statements.Count || block.NormalSuccessors.Any()))
                 {
-                    block.Statements[i] = new Nop(call.Address, "beforefieldinit 类型的显式初始化");
+                    block.Statements[i] = new Nop(call.Address, "无静态构造类型的显式初始化");
                     changed = true;
                 }
         return changed;

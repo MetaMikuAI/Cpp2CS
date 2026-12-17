@@ -80,7 +80,7 @@ internal static class IdiomPipeline
         state.Passes.Run("idioms.TrimResultBuffers", () => state.TrimResultBuffers());
         ToFixedPoint(state, first: true);
         // 先做完不动点：类初始化的标志位判断要靠支配它的初始化才能折叠。
-        if (state.Passes.Run("idioms.class.beforefieldinit", () => ClassInitializationFacts.DropUnconstrained(state.function)))
+        if (state.Passes.Run("idioms.class.nocctor", () => ClassInitializationFacts.DropWithoutConstructor(state.function)))
         {
             state.Cleanup();
             ToFixedPoint(state, first: false);
