@@ -167,9 +167,17 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             || offset < Layout.ClassVtable
             || (offset - Layout.ClassVtable) % Layout.VirtualInvokeDataSize is not (0 or 8)
             || Decompose(klass.Address) is not (var instance, 0, null, _)
-            || !ReferenceEquals(SymTable.Resolve(instance), SymTable.Resolve(receiver))
             || TypeOf(receiver) is not { } owner || !ManagedTypes.IsReferenceType(owner)) return null;
-        return DispatchResolution.VirtualSlot(owner, (int)((offset - Layout.ClassVtable) / Layout.VirtualInvokeDataSize), types, Substitute);
+        var slot = (int)((offset - Layout.ClassVtable) / Layout.VirtualInvokeDataSize);
+        if (ReferenceEquals(SymTable.Resolve(instance), SymTable.Resolve(receiver)))
+            return DispatchResolution.VirtualSlot(owner, slot, types, Substitute);
+        // clang 可能把虚表读取留在接收者的同一类型值上：密封类型的运行时类唯一，虚表槽位也就唯一，
+        // 接收者与读取虚表的对象静态类型相同时，槽位方法相同（例如返回接收者的调用后紧跟虚调用）。
+        if (owner is DefinitionRef { Definition.IsValueType: false } receiverType
+            && (receiverType.Definition.Attributes & System.Reflection.TypeAttributes.Sealed) != 0
+            && TypeOf(instance) is DefinitionRef sourceType && sourceType.Equals(receiverType))
+            return DispatchResolution.VirtualSlot(receiverType, slot, types, Substitute);
+        return null;
     }
 
     public TypeRef? LocationType(Call call, int argument, int width) => argument < call.OriginalArgumentCount
