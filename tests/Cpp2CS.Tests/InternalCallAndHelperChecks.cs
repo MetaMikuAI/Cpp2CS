@@ -430,6 +430,111 @@ internal static class InternalCallAndHelperChecks
         var prototype = HelperPrototypes.Fixed(HelperKind.ResolveIcall);
         check.True(prototype is { Operation: null, ParameterCount: 1, ReturnsValue: true },
             "HelperPrototypes.Fixed 登记 ResolveIcall 为单参有返回值原型");
+
+        var exchangeWords = new Dictionary<ulong, uint>
+        {
+            [0x4000] = 0xa9bf4ffe, [0x4004] = 0xc85ffc13, [0x4008] = 0xc808fc01, [0x400c] = 0x35ffffc8,
+            [0x4010] = 0xd5033bbf, [0x4014] = 0x940007fb, [0x4018] = 0xaa1303e0, [0x401c] = 0xa8c14ffe, [0x4020] = 0xd65f03c0,
+            [0x6000] = 0xd65f03c0,
+        };
+        var exchangeImage = ExportImage("il2cpp_gc_wbarrier_set_field", 0x6000);
+        var exchangeMap = new StubCodeMap(exchangeImage, exchangeWords, Function(0x4000, 36), Function(0x6000, 4));
+        var exchangeScan = new StubScan(exchangeMap, new Dictionary<ulong, CodeRef[]>
+        {
+            [0x4000] = [new CodeRef(0x4014, 0x6000, RefKind.Call, 0)],
+        });
+        var exchange = new RuntimeHelpers(exchangeMap, exchangeScan, layout, new Dictionary<ulong, int>())
+            .Identify(new Dictionary<ulong, int> { [0x4000] = 1 });
+        check.Equal(HelperKind.ExchangeReference, exchange[0x4000].Kind,
+            "ExchangeReference 指纹：独占读写交换重试、内存屏障、GC 写屏障并返回旧引用");
+
+        var alteredWords = new Dictionary<ulong, uint>(exchangeWords) { [0x4008] = 0xc808fc02 };
+        var alteredMap = new StubCodeMap(exchangeImage, alteredWords, Function(0x4000, 36), Function(0x6000, 4));
+        var alteredScan = new StubScan(alteredMap, new Dictionary<ulong, CodeRef[]>
+        {
+            [0x4000] = [new CodeRef(0x4014, 0x6000, RefKind.Call, 0)],
+        });
+        var altered = new RuntimeHelpers(alteredMap, alteredScan, layout, new Dictionary<ulong, int>())
+            .Identify(new Dictionary<ulong, int> { [0x4000] = 1 });
+        check.Equal(HelperKind.Unknown, altered[0x4000].Kind, "引用交换指令序列不符时不识别为 ExchangeReference");
+
+        var bareWords = new Dictionary<ulong, uint>(exchangeWords);
+        var bareMap = new StubCodeMap(MinimalImage(), bareWords, Function(0x4000, 36), Function(0x6000, 4));
+        var bareScan = new StubScan(bareMap, new Dictionary<ulong, CodeRef[]>
+        {
+            [0x4000] = [new CodeRef(0x4014, 0x6000, RefKind.Call, 0)],
+        });
+        var bare = new RuntimeHelpers(bareMap, bareScan, layout, new Dictionary<ulong, int>())
+            .Identify(new Dictionary<ulong, int> { [0x4000] = 1 });
+        check.Equal(HelperKind.Unknown, bare[0x4000].Kind, "屏障调用目标不是已识别写屏障时不识别为 ExchangeReference");
+    }
+
+    private static ImageDocument ExportImage(string name, ulong address)
+    {
+        const int shoff = 0x180, shstrtabOffset = 0x300, dynstrOffset = 0x400, dynsymOffset = 0x500;
+        var strings = new List<byte> { 0 };
+        var nameOffset = 1;
+        strings.AddRange(System.Text.Encoding.ASCII.GetBytes(name));
+        strings.Add(0);
+        var shNames = new List<byte> { 0 };
+        uint AddName(string text)
+        {
+            var offset = (uint)shNames.Count;
+            shNames.AddRange(System.Text.Encoding.ASCII.GetBytes(text));
+            shNames.Add(0);
+            return offset;
+        }
+        var dynstrName = AddName(".dynstr");
+        var dynsymName = AddName(".dynsym");
+        var shstrtabName = AddName(".shstrtab");
+        var bytes = new byte[0x800];
+        var b = bytes.AsSpan();
+        bytes[0] = 0x7f; bytes[1] = (byte)'E'; bytes[2] = (byte)'L'; bytes[3] = (byte)'F';
+        bytes[4] = 2; bytes[5] = 1; bytes[6] = 1;
+        BinaryPrimitives.WriteUInt16LittleEndian(b[16..], 3);
+        BinaryPrimitives.WriteUInt16LittleEndian(b[18..], 183);
+        BinaryPrimitives.WriteUInt32LittleEndian(b[20..], 1);
+        BinaryPrimitives.WriteUInt64LittleEndian(b[32..], 64);
+        BinaryPrimitives.WriteUInt64LittleEndian(b[40..], shoff);
+        BinaryPrimitives.WriteUInt16LittleEndian(b[52..], 64);
+        BinaryPrimitives.WriteUInt16LittleEndian(b[54..], 56);
+        BinaryPrimitives.WriteUInt16LittleEndian(b[56..], 1);
+        BinaryPrimitives.WriteUInt16LittleEndian(b[58..], 64);
+        BinaryPrimitives.WriteUInt16LittleEndian(b[60..], 4);
+        BinaryPrimitives.WriteUInt16LittleEndian(b[62..], 3);
+        BinaryPrimitives.WriteUInt32LittleEndian(b[64..], 1);
+        BinaryPrimitives.WriteUInt32LittleEndian(b[68..], 4);
+        BinaryPrimitives.WriteUInt64LittleEndian(b[96..], (ulong)bytes.Length);
+        BinaryPrimitives.WriteUInt64LittleEndian(b[104..], (ulong)bytes.Length);
+        BinaryPrimitives.WriteUInt64LittleEndian(b[112..], 0x1000);
+        strings.ToArray().CopyTo(bytes, dynstrOffset);
+        shNames.ToArray().CopyTo(bytes, shstrtabOffset);
+        var sym = dynsymOffset + 24;
+        BinaryPrimitives.WriteUInt32LittleEndian(b[sym..], (uint)nameOffset);
+        bytes[sym + 4] = 0x12;
+        BinaryPrimitives.WriteUInt16LittleEndian(b[(sym + 6)..], 1);
+        BinaryPrimitives.WriteUInt64LittleEndian(b[(sym + 8)..], address);
+        BinaryPrimitives.WriteUInt64LittleEndian(b[(sym + 16)..], 4);
+        BinaryPrimitives.WriteUInt32LittleEndian(b[(shoff + 64)..], dynstrName);
+        BinaryPrimitives.WriteUInt32LittleEndian(b[(shoff + 64 + 4)..], 3);
+        BinaryPrimitives.WriteUInt64LittleEndian(b[(shoff + 64 + 8)..], 2);
+        BinaryPrimitives.WriteUInt64LittleEndian(b[(shoff + 64 + 16)..], dynstrOffset);
+        BinaryPrimitives.WriteUInt64LittleEndian(b[(shoff + 64 + 24)..], dynstrOffset);
+        BinaryPrimitives.WriteUInt64LittleEndian(b[(shoff + 64 + 32)..], (ulong)strings.Count);
+        BinaryPrimitives.WriteUInt32LittleEndian(b[(shoff + 128)..], dynsymName);
+        BinaryPrimitives.WriteUInt32LittleEndian(b[(shoff + 128 + 4)..], 11);
+        BinaryPrimitives.WriteUInt64LittleEndian(b[(shoff + 128 + 8)..], 2);
+        BinaryPrimitives.WriteUInt64LittleEndian(b[(shoff + 128 + 16)..], dynsymOffset);
+        BinaryPrimitives.WriteUInt64LittleEndian(b[(shoff + 128 + 24)..], dynsymOffset);
+        BinaryPrimitives.WriteUInt64LittleEndian(b[(shoff + 128 + 32)..], 48);
+        BinaryPrimitives.WriteUInt32LittleEndian(b[(shoff + 128 + 40)..], 1);
+        BinaryPrimitives.WriteUInt64LittleEndian(b[(shoff + 128 + 56)..], 24);
+        BinaryPrimitives.WriteUInt32LittleEndian(b[(shoff + 192)..], shstrtabName);
+        BinaryPrimitives.WriteUInt32LittleEndian(b[(shoff + 192 + 4)..], 3);
+        BinaryPrimitives.WriteUInt64LittleEndian(b[(shoff + 192 + 16)..], shstrtabOffset);
+        BinaryPrimitives.WriteUInt64LittleEndian(b[(shoff + 192 + 24)..], shstrtabOffset);
+        BinaryPrimitives.WriteUInt64LittleEndian(b[(shoff + 192 + 32)..], (ulong)shNames.Count);
+        return ImageDocument.Parse(bytes);
     }
 
     private static ImageDocument MinimalImage()
