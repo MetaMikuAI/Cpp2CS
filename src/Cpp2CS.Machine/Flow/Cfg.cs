@@ -209,10 +209,12 @@ public sealed class CfgBuilder
         private int resolvedTables;
 
         private bool InRange(ulong address) => range.Contains(address);
+        private ExceptionRegion[]? regions;
+        private ExceptionRegion[] Regions => regions ??= owner.machine.Exceptions.RegionsOf(range);
 
         private ExceptionRegion? RegionAt(ulong address)
         {
-            foreach (var region in range.ExceptionRegions)
+            foreach (var region in Regions)
                 if (address >= region.Start && address < region.End) return region;
             return null;
         }
@@ -220,7 +222,7 @@ public sealed class CfgBuilder
         public MachineFunction Run()
         {
             var roots = new List<ulong> { entry };
-            foreach (var region in range.ExceptionRegions)
+            foreach (var region in Regions)
                 if (region.LandingPad != 0 && InRange(region.LandingPad) && !roots.Contains(region.LandingPad)) roots.Add(region.LandingPad);
             foreach (var root in roots)
             {
@@ -290,7 +292,7 @@ public sealed class CfgBuilder
                     }
                     else
                     {
-                        if (insn.Ends || insn.IsCall && range.ExceptionRegions.Length > 0) leaders.Add(insn.Next);
+                        if (insn.Ends || insn.IsCall && Regions.Length > 0) leaders.Add(insn.Next);
                         work.Push(insn.Next);
                     }
                 }
@@ -364,7 +366,7 @@ public sealed class CfgBuilder
                 var start = current is null || previous is null || leaders.Contains(address) || previous.Ends || !previous.FallsThrough
                     || previous.Next != address || RegionAt(previous.Address) != RegionAt(address)
                     // 后续判空可能取得另一处抛出路径的异常边，不能把前一个调用一并纳入其 catch。
-                    || previous.IsCall && range.ExceptionRegions.Length > 0;
+                    || previous.IsCall && Regions.Length > 0;
                 if (start)
                 {
                     current = new Block(address);
@@ -415,14 +417,17 @@ public sealed class CfgBuilder
                     }
                 }
             }
-            var conv = owner.machine.Convention;
-            foreach (var root in range.ExceptionRegions.Select(r => r.LandingPad).Distinct())
+            var abi = owner.machine.Exceptions.EntryAbi;
+            foreach (var root in Regions.Select(r => r.LandingPad).Distinct())
             {
                 if (!blockAt.TryGetValue(root, out var pad) || !pad.IsLandingPad) continue;
-                pad.Statements.InsertRange(0, [
-                    new Assign(root, conv.IntegerResults[0], new Intrinsic("eh_exception", [], 64)),
-                    new Assign(root, conv.IntegerResults[1], new Intrinsic("eh_selector", [], 64)),
-                ]);
+                var injected = new List<Stmt>
+                {
+                    new Assign(root, abi.ExceptionRegister, new Intrinsic("eh_exception", [], 64)),
+                };
+                if (abi.SelectorRegister is { } selector)
+                    injected.Add(new Assign(root, selector, new Intrinsic("eh_selector", [], 64)));
+                pad.Statements.InsertRange(0, injected);
             }
             var ordered = blocks.OrderBy(b => b.Start != entry).ToList();
             if (ordered[0].Predecessors.Count > 0)

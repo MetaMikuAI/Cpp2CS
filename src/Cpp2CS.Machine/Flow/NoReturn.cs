@@ -74,7 +74,7 @@ public sealed class NoReturnOracle(IMachine machine, ICodeMap functions)
         bool InRange(ulong a) => range.Contains(a);
         ulong? PadAt(ulong a)
         {
-            foreach (var region in range.ExceptionRegions)
+            foreach (var region in machine.Exceptions.RegionsOf(range))
                 if (a >= region.Start && a < region.End && region.LandingPad != 0 && InRange(region.LandingPad)) return region.LandingPad;
             return null;
         }

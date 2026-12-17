@@ -99,7 +99,7 @@ public enum OpKind : byte
     Export,
     /// <summary>libc 等外部函数（memcpy、数学函数等）；Operand 为符号名。</summary>
     Import,
-    /// <summary>逐点证明的 allocate(8)/wrapper+0/__cxa_throw；唯一参数为托管异常对象。</summary>
+    /// <summary>逐点证明的分配(8)/包装写入/包装抛出；唯一参数为托管异常对象。</summary>
     ThrowManaged,
     /// <summary>引用原子比较交换：位置、新值、比较值 → 旧引用。</summary>
     CompareExchangeReference,

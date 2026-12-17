@@ -14,6 +14,39 @@ public sealed class Arm64Machine(ICodeMap code) : IMachine
     public ICodeMap Code { get; } = code;
 
     public CallingConvention Convention { get; } = CreateConvention();
+    public IExceptionContract Exceptions { get; } = CreateExceptionContract();
+
+    public static IExceptionContract CreateExceptionContract() => new StandardExceptionContract(
+        new ExceptionEntryAbi(Storage.Gpr(0), Storage.Gpr(1)),
+        selectorFilter: (function, landingPad) => function.ExceptionRegions
+            .Where(r => r.LandingPad == landingPad).SelectMany(r => r.Actions)
+            .FirstOrDefault(a => a.Kind == "typed-catch")?.Filter ?? 0,
+        classifyImport: ClassifyImport,
+        classifyCall: ClassifyCall,
+        isWrapperTypeInfo: (image, address) => ItaniumRttiName.Read(image, address) == WrapperTypeInfoName);
+
+    private const string WrapperTypeInfoName = "22Il2CppExceptionWrapper";
+
+    private static ExceptionCallRole ClassifyImport(string? importName) => importName switch
+    {
+        "__cxa_begin_catch" => ExceptionCallRole.BeginCatch,
+        "__cxa_end_catch" => ExceptionCallRole.EndCatch,
+        "_Unwind_Resume" => ExceptionCallRole.ResumeUnwind,
+        "__cxa_rethrow" => ExceptionCallRole.RethrowActive,
+        "__cxa_allocate_exception" => ExceptionCallRole.AllocateWrapper,
+        "__cxa_throw" => ExceptionCallRole.ThrowWrapper,
+        "_ZSt9terminatev" or "terminate" => ExceptionCallRole.Terminate,
+        _ => ExceptionCallRole.None,
+    };
+
+    private static ExceptionCallRole ClassifyCall(RuntimeHelper? helper) => helper switch
+    {
+        { Kind: HelperKind.Terminate } => ExceptionCallRole.Terminate,
+        { Kind: HelperKind.UnwindResume } => ExceptionCallRole.ResumeUnwind,
+        { Kind: HelperKind.Rethrow } => ExceptionCallRole.RethrowManaged,
+        { Kind: HelperKind.Import } => ClassifyImport(helper.Detail),
+        _ => ExceptionCallRole.None,
+    };
 
     public static CallingConvention CreateConvention() => new()
     {

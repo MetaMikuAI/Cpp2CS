@@ -1,13 +1,11 @@
 using System.Text;
 
-using Cpp2CS.Facts;
+namespace Cpp2CS.Machine.Flow;
 
-namespace Cpp2CS.Kernel.Callees;
-
-public static partial class UnregisteredInference
+/// <summary>异常表形态描述：异常区间使用函数内偏移，动作链保留顺序、筛选值和重定位后的类型身份。</summary>
+public static class ExceptionShape
 {
-    /// <summary>异常区间使用函数内偏移；动作链保留顺序、筛选值和重定位后的类型身份。</summary>
-    internal static string ExceptionShape(CodeFunction function, Func<ulong, ulong?> relocatedPointer)
+    public static string Describe(CodeFunction function, Func<ulong, ulong?> relocatedPointer)
     {
         var text = new StringBuilder();
         foreach (var region in function.ExceptionRegions)

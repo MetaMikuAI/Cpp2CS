@@ -26,18 +26,20 @@ internal static class ManagedThrowNormalizer
         };
         var matches = new List<Match>();
         foreach (var block in function.Blocks)
-            foreach (var call in block.Statements.OfType<Call>().Where(c => c.Op is { Kind: OpKind.Import, Operand: "__cxa_throw" }))
+            foreach (var call in block.Statements.OfType<Call>().Where(c => c.Op is { Kind: OpKind.Import, Operand: string importName }
+                && facts.Exceptions.ClassifyImport(importName) == ExceptionCallRole.ThrowWrapper))
             {
                 Match Fail(string reason) => new(call, null, null, null, reason);
                 if (call.Arguments.Length < 3 || Root(call.Arguments[1]) is not Const type ||
-                    ExceptionFacts.TypeName(facts.Model.Image, type.Value) != ExceptionFacts.WrapperName ||
+                    !facts.Exceptions.IsWrapperTypeInfo(facts.Model.Image, type.Value) ||
                     Root(call.Arguments[2]) is not Const { Value: 0 })
                 { matches.Add(Fail("残余/RTTI或析构器")); continue; }
                 var wrapper = Root(call.Arguments[0]);
                 if (wrapper is not Use { Width: 64 } use)
                 { matches.Add(Fail("残余/分配结果非SSA根")); continue; }
                 var allocate = all.OfType<Call>().SingleOrDefault(c => c.Defines.Contains(use.Variable));
-                if (allocate is not { Op.Kind: OpKind.Import, Op.Operand: "__cxa_allocate_exception" } ||
+                if (allocate is not { Op.Kind: OpKind.Import, Op.Operand: string allocName } ||
+                    facts.Exceptions.ClassifyImport(allocName) != ExceptionCallRole.AllocateWrapper ||
                     allocate.Defines.FirstOrDefault() != use.Variable || allocate.Arguments.Length == 0 || Root(allocate.Arguments[0]) is not Const { Value: 8 })
                 { matches.Add(Fail("残余/非allocate8")); continue; }
                 Store? write = null;

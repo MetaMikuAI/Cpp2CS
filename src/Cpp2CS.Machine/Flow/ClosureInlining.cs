@@ -14,7 +14,7 @@ using Storage = Cpp2CS.Ir.Storage;
 /// codegen 头文件里的内联成员函数（Array::SetAt、ArrayElementTypeCheck）clang 不内联时同样成为没有元数据的函数，
 /// 展开方式相同；展开之后与内联的形式一致，由 L2 按运行时操作恢复。
 /// </summary>
-internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosure, Func<ulong, bool> isOutlined, Storage firstArgument, Storage stackPointer, Storage framePointer, IReadOnlySet<Storage> preserved)
+internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosure, Func<ulong, bool> isOutlined, Storage firstArgument, Storage stackPointer, Storage framePointer, IReadOnlySet<Storage> preserved, IExceptionContract exceptions)
 {
     /// <summary>展开产生的块用这个标记位的合成地址，不与代码地址和路径复制的合成地址相交。</summary>
     private const ulong Synthetic = 1UL << 62;
@@ -151,8 +151,7 @@ internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosur
                 {
                     // selector 的取值由 LSDA 决定，副本的落地块不在调用方的异常表里：这里按被调函数的表定下。
                     case Assign { Value: Intrinsic { Name: "eh_selector" } } selector:
-                        var filter = callee.Range.ExceptionRegions.Where(r => r.LandingPad == original.Start).SelectMany(r => r.Actions)
-                            .FirstOrDefault(a => a.Kind == "typed-catch")?.Filter ?? 0;
+                        var filter = exceptions.SelectorFilterAt(callee.Range, original.Start);
                         current.Statements.Add(Rename(selector with { Value = Expr.C(unchecked((ulong)filter), selector.Value.Width) }));
                         break;
                     case Return:

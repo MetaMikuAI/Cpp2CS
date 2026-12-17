@@ -118,7 +118,7 @@ public static partial class UnregisteredInference
                 else text.Append(word.ToString("x8"));
                 text.Append(';');
             }
-            text.Append(ExceptionShape(function, facts.Model.Image.RelocatedPointer));
+            text.Append(ExceptionShape.Describe(function, facts.Model.Image.RelocatedPointer));
             describe?.Invoke(text.ToString());
             return new(System.Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text.ToString()))), guardCandidates, pairs, branches);
         }

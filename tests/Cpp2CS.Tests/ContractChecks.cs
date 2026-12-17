@@ -30,6 +30,7 @@ internal static class ContractChecks
         CheckSignatures(check);
         CheckManagedAbi(check);
         CheckHelperContracts(check);
+        CheckExceptionContract(check);
         return check.Finish("平台合同");
     }
 
@@ -267,6 +268,97 @@ internal static class ContractChecks
         check.Equal(HelperKind.ClassInit, merged.InternalCall(0x40)?.Kind, "InternalCall 按提供者优先级");
         check.Equal(HelperKind.NewArray, merged.InternalCall(0x50)?.Kind, "InternalCall 前序 Unknown 时回退下一个");
         check.True(ReferenceEquals(merged.InternalCall(0x40), merged.InternalCall(0x40)), "InternalCall 复用私有缓存");
+    }
+
+    private static void CheckExceptionContract(Assertions check)
+    {
+        var machine = new Arm64Machine(new EmptyCodeMap());
+        var contract = machine.Exceptions;
+        check.True(contract is StandardExceptionContract && ReferenceEquals(machine.Exceptions, contract), "Arm64Machine 暴露异常合同");
+        check.True(contract.EntryAbi.ExceptionRegister == Storage.Gpr(0) && contract.EntryAbi.SelectorRegister == Storage.Gpr(1),
+            "异常入口 ABI 为 x0/x1");
+        var factory = Arm64Machine.CreateExceptionContract();
+        check.True(factory.EntryAbi.ExceptionRegister == Storage.Gpr(0) && factory.EntryAbi.SelectorRegister == Storage.Gpr(1),
+            "静态工厂生成 ARM64 异常合同");
+
+        (string? Name, ExceptionCallRole Role)[] imports =
+        [
+            ("__cxa_begin_catch", ExceptionCallRole.BeginCatch),
+            ("__cxa_end_catch", ExceptionCallRole.EndCatch),
+            ("_Unwind_Resume", ExceptionCallRole.ResumeUnwind),
+            ("__cxa_rethrow", ExceptionCallRole.RethrowActive),
+            ("__cxa_allocate_exception", ExceptionCallRole.AllocateWrapper),
+            ("__cxa_throw", ExceptionCallRole.ThrowWrapper),
+            ("_ZSt9terminatev", ExceptionCallRole.Terminate),
+            ("terminate", ExceptionCallRole.Terminate),
+            ("memcpy", ExceptionCallRole.None),
+            (null, ExceptionCallRole.None),
+        ];
+        foreach (var (name, role) in imports)
+            check.Equal(role, contract.ClassifyImport(name), $"ClassifyImport({name ?? "null"})");
+
+        RuntimeHelper Helper(HelperKind kind, string? detail = null) => new(0x10, kind, detail, "test", 1);
+        (RuntimeHelper? Helper, ExceptionCallRole Role)[] calls =
+        [
+            (Helper(HelperKind.Terminate), ExceptionCallRole.Terminate),
+            (Helper(HelperKind.UnwindResume), ExceptionCallRole.ResumeUnwind),
+            (Helper(HelperKind.Rethrow), ExceptionCallRole.RethrowManaged),
+            (Helper(HelperKind.Import, "__cxa_begin_catch"), ExceptionCallRole.BeginCatch),
+            (Helper(HelperKind.Import, "__cxa_end_catch"), ExceptionCallRole.EndCatch),
+            (Helper(HelperKind.Import, "_Unwind_Resume"), ExceptionCallRole.ResumeUnwind),
+            (Helper(HelperKind.Import, "__cxa_rethrow"), ExceptionCallRole.RethrowActive),
+            (Helper(HelperKind.Import, "__cxa_allocate_exception"), ExceptionCallRole.AllocateWrapper),
+            (Helper(HelperKind.Import, "__cxa_throw"), ExceptionCallRole.ThrowWrapper),
+            (Helper(HelperKind.Import, "_ZSt9terminatev"), ExceptionCallRole.Terminate),
+            (Helper(HelperKind.Import, "memcpy"), ExceptionCallRole.None),
+            (Helper(HelperKind.ObjectNew), ExceptionCallRole.None),
+            (null, ExceptionCallRole.None),
+        ];
+        foreach (var (helper, role) in calls)
+            check.Equal(role, contract.ClassifyCall(helper), $"ClassifyCall({helper?.ToString() ?? "null"})");
+
+        var withCatch = new CodeFunction(0x10, 0x100, CodeRegion.Managed, BoundaryEvidence.EhFrame)
+        {
+            ExceptionRegions =
+            [
+                new ExceptionRegion(0x10, 0x20, 0x40)
+                {
+                    Actions =
+                    [
+                        new ExceptionAction(0x50, 0, 0, null, "cleanup"),
+                        new ExceptionAction(0x60, 1, 0, 0x80, "typed-catch"),
+                    ],
+                },
+                new ExceptionRegion(0x20, 0x30, 0x48)
+                {
+                    Actions = [new ExceptionAction(0x70, 2, 0, 0x88, "typed-catch")],
+                },
+            ],
+        };
+        var cleanupOnly = new CodeFunction(0x10, 0x100, CodeRegion.Managed, BoundaryEvidence.EhFrame)
+        {
+            ExceptionRegions =
+            [
+                new ExceptionRegion(0x10, 0x20, 0x40)
+                {
+                    Actions = [new ExceptionAction(0x50, 0, 0, null, "cleanup")],
+                },
+            ],
+        };
+        check.Equal(1L, contract.SelectorFilterAt(withCatch, 0x40), "SelectorFilterAt 取落地块首个 typed-catch 的 filter");
+        check.Equal(2L, contract.SelectorFilterAt(withCatch, 0x48), "SelectorFilterAt 按落地块匹配区域");
+        check.Equal(0L, contract.SelectorFilterAt(withCatch, 0x90), "SelectorFilterAt 无匹配落地块返回 0");
+        check.Equal(0L, contract.SelectorFilterAt(cleanupOnly, 0x40), "SelectorFilterAt 仅 cleanup 返回 0");
+
+        var standard = new StandardExceptionContract(new ExceptionEntryAbi(Storage.Gpr(4), null));
+        check.Equal(1L, standard.SelectorFilterAt(withCatch, 0x40), "标准合同默认取首个 typed-catch 的 filter");
+        check.Equal(0L, standard.SelectorFilterAt(cleanupOnly, 0x40), "标准合同默认仅 cleanup 返回 0");
+        check.True(standard.EntryAbi.ExceptionRegister == Storage.Gpr(4) && standard.EntryAbi.SelectorRegister is null
+            && standard.UnsupportedReason(withCatch) is null && !standard.IsWrapperTypeInfo(null!, 0)
+            && standard.ClassifyCall(Helper(HelperKind.Terminate)) == ExceptionCallRole.None
+            && standard.ClassifyImport("__cxa_throw") == ExceptionCallRole.None
+            && ReferenceEquals(standard.RegionsOf(withCatch), withCatch.ExceptionRegions),
+            "标准合同未提供委托时取默认实现");
     }
 
     private static CallingConvention PositionalConvention() => new()

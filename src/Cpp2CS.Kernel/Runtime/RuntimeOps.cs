@@ -434,7 +434,7 @@ public static class RuntimeOps
                 return terminal is not null;
             },
         };
-        // 逐点证明的 allocate/wrapper/__cxa_throw：抛出唯一实参中的托管异常。
+        // 逐点证明的分配/包装写入/包装抛出：抛出唯一实参中的托管异常。
         yield return new(OpKind.ThrowManaged)
         {
             Inputs = (_, a, t) => a.Count > 0 ? [new(a[0], t.Types.Object)] : [],

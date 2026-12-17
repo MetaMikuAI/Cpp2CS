@@ -15,13 +15,12 @@ namespace Cpp2CS.Recovery.Control;
 /// </summary>
 internal static class ExceptionNormalization
 {
-    public static void Run(MachineFunction function, bool wrapperWithoutDestructor)
+    public static void Run(MachineFunction function, IExceptionContract exceptions, bool wrapperWithoutDestructor)
     {
         if (!function.Blocks.Any(b => b.IsLandingPad)) return;
         foreach (var pad in function.Blocks.Where(b => b.IsLandingPad))
         {
-            var filter = function.Range.ExceptionRegions.Where(r => r.LandingPad == pad.Start).SelectMany(r => r.Actions)
-                .FirstOrDefault(a => a.Kind == "typed-catch")?.Filter ?? 0;
+            var filter = exceptions.SelectorFilterAt(function.Range, pad.Start);
             for (var i = 0; i < pad.Statements.Count; i++)
                 if (pad.Statements[i] is Define { Value: Intrinsic { Name: "eh_selector" } } selector)
                     pad.Statements[i] = selector with { Value = Expr.C(unchecked((ulong)filter), selector.Value.Width) };

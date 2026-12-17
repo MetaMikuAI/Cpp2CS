@@ -65,8 +65,8 @@ internal static class DirectPass
                     && executing.Method.Owner.Assembly == self.Method.Owner.Assembly
                 || state.defs.Expand(Arg(0)) is Use { Variable: { Version: 0 } entry } && entry.Storage == state.selfMethodInfo)
                 => (OpKind.ExecutingAssembly, null, []),
-            HelperKind.Import when helper.Detail == "__cxa_begin_catch" => (OpKind.BeginCatch, null, [Arg(0)]),
-            HelperKind.Import when helper.Detail == "__cxa_end_catch" => (OpKind.EndCatch, null, []),
+            HelperKind.Import when state.facts.Exceptions.ClassifyCall(helper) == ExceptionCallRole.BeginCatch => (OpKind.BeginCatch, null, [Arg(0)]),
+            HelperKind.Import when state.facts.Exceptions.ClassifyCall(helper) == ExceptionCallRole.EndCatch => (OpKind.EndCatch, null, []),
             HelperKind.Import => (OpKind.Import, helper.Detail, args),
             HelperKind.WriteBarrier when state.facts.Helpers.IsNotificationOnlyBarrier(helper.Address)
                 || state.PrecedingStore(block, index, Arg(0), Arg(1))

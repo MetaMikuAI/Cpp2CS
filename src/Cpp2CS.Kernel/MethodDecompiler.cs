@@ -266,7 +266,7 @@ public sealed class MethodDecompiler
         GenericContext.Instantiate(function, method);
         CleanupCalls.Run(function, address => facts.Helpers.At(address)?.Kind == HelperKind.Unknown
             ? native.CleanupThunk(address, method.Method.Owner) : null, abi.Convention);
-        ExceptionNormalization.Run(function, ExceptionFacts.WrapperWithoutDestructor(facts.Checks));
+        ExceptionNormalization.Run(function, facts.Exceptions, facts.ExceptionWrapperWithoutDestructor);
         var environment = new MethodEnvironment(method, signature, shapes);
         var splits = PathSplitting.Run(function, f => ValueModel.Build(f, environment),
             v => new TypeOracle(types, facts, method, environment.Shape, v), lifter.Calls, lifter.Machine.Convention.StackPointer, rewriter.RecognizeSplitTypeChecks);
@@ -311,7 +311,7 @@ public sealed class MethodDecompiler
             var errors = Cpp2CS.Machine.Ssa.Lowering.Cleanup(function);
             if (errors.Count > 0) return RecoveryDiagnostics.Fail(entry, $"L2 {errors[0]}", rule: "StackGuard");
         }
-        ExceptionNormalization.Run(function, ExceptionFacts.WrapperWithoutDestructor(facts.Checks));
+        ExceptionNormalization.Run(function, facts.Exceptions, facts.ExceptionWrapperWithoutDestructor);
         environment.Layout = layout;
         var values = ValueModel.Build(function, environment);
         var oracle = new TypeOracle(types, facts, method, environment.Shape, values, layout);

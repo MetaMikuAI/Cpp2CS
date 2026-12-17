@@ -29,6 +29,7 @@ namespace Cpp2CS.Input
             var (model, builder) = Step("model", () => ModelBuilder.Load(binaryPath, metadataPath, options?.SymbolsFile));
             var runtimeLayout = RuntimeLayoutTable.Get(model.TargetAbi);
             var map = Step("codemap", () => CodeMap.Build(model.Image));
+            var machine = new Arm64Machine(map);
             var scan = Step("scan", () => CodeScan.Run(map));
             var (registrations, problems) = Step("registrations", () => RegistrationReader.Read(model, builder.CodeRegistration, builder.MetadataRegistration));
 
@@ -58,7 +59,9 @@ namespace Cpp2CS.Input
                 Helpers = helpers,
                 Layouts = layouts,
                 RuntimeLayout = RuntimeLayoutTable.Get(model.TargetAbi),
-                Abi = new ManagedAbi(layouts, runtimeLayout, model.DataLayout, new Arm64Machine(map).Convention),
+                Abi = new ManagedAbi(layouts, runtimeLayout, model.DataLayout, machine.Convention),
+                Exceptions = machine.Exceptions,
+                ExceptionWrapperWithoutDestructor = ExceptionFacts.WrapperWithoutDestructor(checks),
                 Checks = checks,
                 Timings = timings,
                 Options = options ?? new(),

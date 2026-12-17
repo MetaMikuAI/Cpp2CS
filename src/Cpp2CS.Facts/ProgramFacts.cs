@@ -20,6 +20,8 @@ public sealed class ProgramFacts : IFunctionFacts
     public FieldLayouts Layouts { get => Base.Layouts; init => Base = Base with { Layouts = value }; }
     public RuntimeStructLayout RuntimeLayout { get => Base.RuntimeLayout; init => Base = Base with { RuntimeLayout = value }; }
     public IManagedAbi Abi { get => Base.Abi; init => Base = Base with { Abi = value }; }
+    public IExceptionContract Exceptions { get => Base.Exceptions; init => Base = Base with { Exceptions = value }; }
+    public bool ExceptionWrapperWithoutDestructor { get => Base.ExceptionWrapperWithoutDestructor; init => Base = Base with { ExceptionWrapperWithoutDestructor = value }; }
     public FactChecks Checks { get => Base.Checks; init => Base = Base with { Checks = value }; }
     public IReadOnlyDictionary<string, double> Timings { get => Base.Timings; init => Base = Base with { Timings = value }; }
     public Cpp2CS.Options.RecoveryOptions Options { get => Base.Options; init => Base = Base with { Options = value }; }

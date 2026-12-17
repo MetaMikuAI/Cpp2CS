@@ -1,9 +1,59 @@
+using System.Text;
 using Cpp2CS.Ir;
 
 namespace Cpp2CS.Contracts;
 
 /// <summary>异常处理入口处运行时交付的寄存器：异常对象存储与可选的 selector 存储。</summary>
 public sealed record ExceptionEntryAbi(Storage ExceptionRegister, Storage? SelectorRegister);
+
+/// <summary>平台异常合同：入口交付寄存器、异常区域、selector 取值、辅助调用角色与包装类型识别。</summary>
+public interface IExceptionContract
+{
+    ExceptionEntryAbi EntryAbi { get; }
+    ExceptionRegion[] RegionsOf(CodeFunction function) => function.ExceptionRegions;
+    long SelectorFilterAt(CodeFunction function, ulong landingPad);
+    string? UnsupportedReason(CodeFunction function) => null;
+    ExceptionCallRole ClassifyCall(RuntimeHelper? helper) => ExceptionCallRole.None;
+    ExceptionCallRole ClassifyImport(string? importName) => ExceptionCallRole.None;
+    bool IsWrapperTypeInfo(ImageDocument image, ulong address) => false;
+}
+
+/// <summary>标准异常合同：接收入口 ABI 与各查询委托，未提供的查询采用平台无关的默认实现。</summary>
+public sealed class StandardExceptionContract(
+    ExceptionEntryAbi entryAbi,
+    Func<CodeFunction, ulong, long>? selectorFilter = null,
+    Func<CodeFunction, string?>? unsupportedReason = null,
+    Func<RuntimeHelper?, ExceptionCallRole>? classifyCall = null,
+    Func<string?, ExceptionCallRole>? classifyImport = null,
+    Func<ImageDocument, ulong, bool>? isWrapperTypeInfo = null,
+    Func<CodeFunction, ExceptionRegion[]>? regionsOf = null) : IExceptionContract
+{
+    public ExceptionEntryAbi EntryAbi { get; } = entryAbi;
+
+    public ExceptionRegion[] RegionsOf(CodeFunction function) => regionsOf?.Invoke(function) ?? function.ExceptionRegions;
+
+    public long SelectorFilterAt(CodeFunction function, ulong landingPad) =>
+        selectorFilter is { } filter ? filter(function, landingPad)
+        : RegionsOf(function).Where(r => r.LandingPad == landingPad).SelectMany(r => r.Actions)
+            .FirstOrDefault(a => a.Kind == "typed-catch")?.Filter ?? 0;
+
+    public string? UnsupportedReason(CodeFunction function) => unsupportedReason?.Invoke(function);
+    public ExceptionCallRole ClassifyCall(RuntimeHelper? helper) => classifyCall?.Invoke(helper) ?? ExceptionCallRole.None;
+    public ExceptionCallRole ClassifyImport(string? importName) => classifyImport?.Invoke(importName) ?? ExceptionCallRole.None;
+    public bool IsWrapperTypeInfo(ImageDocument image, ulong address) => isWrapperTypeInfo?.Invoke(image, address) ?? false;
+}
+
+/// <summary>Itanium C++ ABI 的 RTTI 类型名：类型信息对象 +8 处的指针指向以 0 结尾的 UTF-8 名称。</summary>
+public static class ItaniumRttiName
+{
+    public static string? Read(ImageDocument image, ulong type)
+    {
+        if (image.Resolve(type).AvailableBytes < 16 || image.ReadPointer(type + 8) is not { } name) return null;
+        var bytes = image.ReadUpTo(name, 256);
+        var end = bytes.IndexOf((byte)0);
+        return end < 0 ? null : Encoding.UTF8.GetString(bytes[..end]);
+    }
+}
 
 /// <summary>前端声明的异常运行时调用身份（不按指令形状或符号名在高层判断）。</summary>
 public enum ExceptionCallRole : byte

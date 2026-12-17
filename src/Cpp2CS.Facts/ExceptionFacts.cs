@@ -1,4 +1,3 @@
-using System.Text;
 using Cpp2CS.Image;
 using Cpp2CS.Ir;
 
@@ -128,13 +127,7 @@ public static class ExceptionFacts
         return constants.Count == 1 ? constants.Single() : null;
     }
 
-    public static string? TypeName(ImageDocument image, ulong type)
-    {
-        if (image.Resolve(type).AvailableBytes < 16 || image.ReadPointer(type + 8) is not { } name) return null;
-        var bytes = image.ReadUpTo(name, 256);
-        var end = bytes.IndexOf((byte)0);
-        return end < 0 ? null : Encoding.UTF8.GetString(bytes[..end]);
-    }
+    public static string? TypeName(ImageDocument image, ulong type) => ItaniumRttiName.Read(image, type);
 
     public static void Check(FactChecks checks, CodeMap map, CodeScan scan, IHelperDirectory helpers)
     {

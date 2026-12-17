@@ -76,7 +76,8 @@ public sealed class FunctionLifter
     private bool OutlinedHelperShape(ulong target)
     {
         if (facts.Code.RegionOf(target) is not (CodeRegion.Managed or CodeRegion.Runtime) || facts.HelperKindAt(target) is not HelperKind.Unknown || knownCalls.Signature(target) is not null
-            || facts.Code.At(target) is not { ExceptionRegions.Length: 0, Size: <= OutlinedHelperBytes } range || range.Start != target
+            || facts.Code.At(target) is not { Size: <= OutlinedHelperBytes } range || range.Start != target
+            || facts.Exceptions.RegionsOf(range).Length != 0
             || facts.SharedFieldTemplateWidth(target) != 0) return false;
         for (var pc = range.Start; pc < range.End; pc += 4)
             if (facts.Code.Word(pc) is not { } word || A64.IsAdrp(word)) return false;
@@ -143,7 +144,7 @@ public sealed class FunctionLifter
         IReadOnlyDictionary<ulong, int>? tableCounts = null)
     {
         var function = cfg.Build(entry, tableCounts);
-        if (InlinesClosures && !promoteFrameSlots) new ClosureInlining(cfg, IsClosure, IsOutlinedHelper, Machine.Convention.IntegerArguments[0], Machine.Convention.StackPointer, Storage.Gpr(29), CalleeSaved).Run(function);
+        if (InlinesClosures && !promoteFrameSlots) new ClosureInlining(cfg, IsClosure, IsOutlinedHelper, Machine.Convention.IntegerArguments[0], Machine.Convention.StackPointer, Storage.Gpr(29), CalleeSaved, facts.Exceptions).Run(function);
         var dominators = Dominators.Compute(function);
         SsaBuilder.PrepareCalls(function, calls, returnValue, Machine.Convention.StackPointer, returnPieces);
         SsaBuilder.Build(function, dominators, s => s.Bank is Bank.Gpr or Bank.Vec or Bank.Flags or Bank.Temp, calls, Machine.Convention.StackPointer);

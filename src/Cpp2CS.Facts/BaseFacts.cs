@@ -17,6 +17,8 @@ public sealed record BaseFacts : IFunctionFacts
     public FieldLayouts Layouts { get; init; } = null!;
     public RuntimeStructLayout RuntimeLayout { get; init; } = RuntimeLayoutTable.Get(TargetAbi.Itanium);
     public IManagedAbi Abi { get; init; } = null!;
+    public IExceptionContract Exceptions { get; init; } = Arm64Machine.CreateExceptionContract();
+    public bool ExceptionWrapperWithoutDestructor { get; init; }
     public FactChecks Checks { get; init; } = null!;
     public IReadOnlyDictionary<string, double> Timings { get; init; } = null!;
     public Cpp2CS.Options.RecoveryOptions Options { get; init; } = new();
