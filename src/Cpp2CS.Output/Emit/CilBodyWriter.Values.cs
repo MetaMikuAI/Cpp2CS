@@ -85,7 +85,9 @@ internal sealed partial class CilBodyWriter
                 Value(cast.Operand); il.Emit(OpCodes.Castclass, TypeReference(cast.Target)); break;
             case NewObjectValue created:
                 {
-                    foreach (var argument in created.Arguments) Value(argument);
+                    for (var i = 0; i < created.Arguments.Count; i++)
+                        ValueFor(created.Arguments[i], i < created.Constructor.Method.Parameters.Count
+                            ? created.Constructor.Concrete(created.Constructor.Method.Parameters[i].Type) : null);
                     var newobj = Instruction.Create(OpCodes.Newobj, MethodReference(created.Constructor));
                     il.Append(newobj);
                     if (created.Transparent) InlineCalls.Add(newobj, created.Constructor);
@@ -125,7 +127,7 @@ internal sealed partial class CilBodyWriter
             case IndirectValue { Address: AddressValue { Target: LocalValue or FieldValue or StaticFieldValue or ArgumentValue { Index: >= 0 } } location } i
                 when location.Target.Type.Equals(i.Type):
                 Value(location.Target); break;
-            case IndirectValue i: Value(i.Address); il.Emit(OpCodes.Ldobj, TypeReference(i.Type)); break;
+            case IndirectValue i: ValueFor(i.Address, new ByRefRef(i.Type)); il.Emit(OpCodes.Ldobj, TypeReference(i.Type)); break;
             case ComposedValue c: Compose(c); break;
             case FieldValue f:
                 // 枚举的 value__ 是整个值的底层表示；以 ldobj 读取，避免 C# 泄漏不可访问的字段名。

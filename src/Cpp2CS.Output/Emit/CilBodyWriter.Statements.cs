@@ -20,13 +20,13 @@ internal sealed partial class CilBodyWriter
         statementAddress = statement.Address;
         switch (statement)
         {
-            case ManagedAssignment a: Value(a.Value); il.Emit(OpCodes.Stloc, Local(a.Target)); break;
+            case ManagedAssignment a: ValueFor(a.Value, a.Target.Type); il.Emit(OpCodes.Stloc, Local(a.Target)); break;
             case ManagedStore { Target: IndirectValue i, Value: ComposedValue { Leaves.Count: 0 } }:
-                Value(i.Address);
+                ValueFor(i.Address, new ByRefRef(i.Type), copyReadonly: false);
                 var initialization = Instruction.Create(OpCodes.Initobj, TypeReference(i.Type));
                 il.Append(initialization); ExplicitInitializations.Add(initialization); break;
             case ManagedStore { Target: IndirectValue i } s:
-                Value(i.Address); Value(s.Value); il.Emit(OpCodes.Stobj, TypeReference(i.Type)); break;
+                ValueFor(i.Address, new ByRefRef(i.Type), copyReadonly: false); Value(s.Value); il.Emit(OpCodes.Stobj, TypeReference(i.Type)); break;
             // 结构体字段清零写成 ldflda; initobj，和 C# 编译器一样；反编译器认状态机清理被提升的局部时只认这个写法。
             case ManagedStore { Target: FieldValue { Accessor: null } f, Value: ComposedValue { Leaves.Count: 0 } }:
                 Value(f.Receiver); il.Emit(OpCodes.Ldflda, FieldReference(f.Field)); il.Emit(OpCodes.Initobj, TypeReference(f.Type)); break;
@@ -49,7 +49,7 @@ internal sealed partial class CilBodyWriter
                 else if (!ManagedTypes.IsVoid(c.Invocation.Method.Method.ReturnType)) il.Emit(OpCodes.Pop);
                 break;
             case ManagedReturn r:
-                if (r.Value is { } returned) Value(returned);
+                if (r.Value is { } returned) ValueFor(returned, methodContext.Concrete(methodContext.Method.ReturnType));
                 ReturnFromBlock(); break;
             case ManagedJump j: Edge(j.Edge); break;
             case ManagedBranch b:
@@ -196,12 +196,12 @@ internal sealed partial class CilBodyWriter
         if (Sequential(edge.Copies) is { } order)
             foreach (var copy in order)
             {
-                Value(copy.Value);
+                ValueFor(copy.Value, copy.Target.Type);
                 il.Emit(OpCodes.Stloc, Local(copy.Target));
             }
         else
         {
-            foreach (var copy in edge.Copies) Value(copy.Value);
+            foreach (var copy in edge.Copies) ValueFor(copy.Value, copy.Target.Type);
             for (var i = edge.Copies.Count - 1; i >= 0; i--) il.Emit(OpCodes.Stloc, Local(edge.Copies[i].Target));
         }
         il.Emit(LeavesRegion(edge.Target) ? OpCodes.Leave : OpCodes.Br, labels[edge.Target]);
@@ -236,15 +236,22 @@ internal sealed partial class CilBodyWriter
         var parameter = through?.Parameter
             ?? (invocation is { Virtual: true, Constraint: null, Receiver: { Type: GenericParameterRef open } and (LocalValue or ArgumentValue) } ? open : null);
         if (parameter is not null && invocation.Receiver!.Type is GenericParameterRef) Address(invocation.Receiver);
-        else if (invocation.Receiver is { } receiver) Value(receiver);
+        else if (invocation.Receiver is { } receiver)
+        {
+            TypeRef? expected = through is null && invocation.Constraint is null
+                && receiver.Type is ByRefRef && !invocation.Method.Method.IsStatic && invocation.Method.Method.Owner.IsValueType
+                ? new ByRefRef(invocation.Method.DeclaringType) : null;
+            ValueFor(receiver, expected);
+        }
         for (var i = 0; i < invocation.Arguments.Count; i++)
         {
             var argument = invocation.Arguments[i];
-            Value(argument);
+            var formal = i < invocation.Method.Method.Parameters.Count
+                ? invocation.Method.Concrete(invocation.Method.Method.Parameters[i].Type) : null;
+            ValueFor(argument, formal);
             // 类型参数的值传给引用类型的形参要装箱（引用类型的实例上是空操作），CIL 才合法。
-            if (argument.Type is GenericParameterRef { IsReferenceConstrained: false } argumentType && i < invocation.Method.Method.Parameters.Count
-                && invocation.Method.Concrete(invocation.Method.Method.Parameters[i].Type) is var formal && formal is not (GenericParameterRef or ByRefRef or PointerRef)
-                && ManagedTypes.IsReferenceType(formal))
+            if (argument.Type is GenericParameterRef { IsReferenceConstrained: false } argumentType && formal is not null
+                && formal is not (GenericParameterRef or ByRefRef or PointerRef) && ManagedTypes.IsReferenceType(formal))
                 il.Emit(OpCodes.Box, TypeReference(argumentType));
         }
         if ((invocation.Constraint ?? parameter) is { } constraint) il.Emit(OpCodes.Constrained, TypeReference(constraint));

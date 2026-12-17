@@ -201,8 +201,7 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
                 break;
             case AddressValue takenAddress:
                 if (!Addressable(takenAddress.Target)) return new(EmissionProblemKind.Unsupported, "取址 需要托管存储位置");
-                // 放宽访问时取只读字段的地址照写：只读的调用接收者在 C# 里由编译器做防御性复制，真正的写入在写入语句处检查。
-                if (!IgnoreAccess && ReadonlyWriteProblem(takenAddress.Target) is { } readonlyProblem) return readonlyProblem;
+                // 只读字段的地址在调用接收者与只读传参位置写成局部副本；对只读字段的写入在写入语句处检查。
                 break;
             case FieldValue f:
                 if (f.Accessor is { } instanceAccessor ? !instanceAccessor.Matches(types, accessContext, f, instanceAccessor.Write) : !f.Unfolded && !CanAccess(f.Field, f.Receiver.Type)) return new(EmissionProblemKind.AccessDenied, $"访问权限 字段 {f.Field}");
