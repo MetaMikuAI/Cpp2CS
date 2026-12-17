@@ -29,7 +29,7 @@ internal static class ArchitectureChecks
 {
     public static int Run(string binary, string metadata, string cache)
     {
-        var facts = FactsBuilder.Build(binary, metadata, options: new RecoveryOptions { FactCacheFile = Path.GetFullPath(cache) });
+        var facts = FactsBuilder.Build(binary, metadata, options: new RecoveryOptions { FactCacheFile = Path.GetFullPath(cache) }, derived: KernelDerivedFactsBuilder.Instance);
         var types = new ManagedTypes(facts.Model, facts.Layouts);
         var checks = new Assertions();
         var sharedReference = facts.Model.RuntimeTypes.OfType<DefinitionRef>().First(d => !d.Definition.IsValueType && FieldLayouts.IsFullyShared(d));
@@ -958,7 +958,7 @@ internal static class ArchitectureChecks
             var function = new MachineFunction { Entry = 0, Range = new(0, 12, CodeRegion.Managed, default), Blocks = [test, normal, failure] };
             MachineFunction.AddEdge(test, failure);
             MachineFunction.AddEdge(test, normal);
-            check.Equal(variant == "paired", StackGuardNormalizer.Run(function, facts.RuntimeLayout), $"栈保护配对 {variant}");
+            check.Equal(variant == "paired", StackGuardNormalizer.Run(function, facts.RuntimeLayout, facts.Machine.StackGuard), $"栈保护配对 {variant}");
         }
     }
 

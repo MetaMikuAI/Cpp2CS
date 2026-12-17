@@ -6,13 +6,12 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Cpp2CS.Facts;
-using Cpp2CS.Machine.Lifting;
 
 namespace Cpp2CS.Input;
 
 internal static class UnregisteredFactsCache
 {
-    private static readonly Lazy<string> Implementation = new(() =>
+    private static readonly Lazy<string> BaseImplementation = new(() =>
         HashFile(typeof(ProgramFacts).Assembly.Location) + HashFile(typeof(FactsBuilder).Assembly.Location));
 
     internal static string Key(string image, string metadata, string implementation, string runtime, string? symbols = null) =>
@@ -27,18 +26,19 @@ internal static class UnregisteredFactsCache
         return Convert.ToHexString(SHA256.HashData(stream));
     }
 
-    public static UnregisteredMethods GetOrBuild(ProgramFacts facts, string metadata, string directory, Action<string>? log)
+    public static IUnregisteredFacts GetOrBuild(ProgramFacts facts, string metadata, string directory, Action<string>? log, IDerivedFactsBuilder derived)
     {
         var fixedFile = facts.Options.FactCacheFile;
         if (fixedFile is null && (directory.Length == 0 || directory.Equals("off", StringComparison.OrdinalIgnoreCase)))
         {
             log?.Invoke("未注册事实缓存：禁用");
-            return Cpp2CS.Kernel.Callees.UnregisteredInference.Build(facts.Base, log);
+            return derived.BuildUnregistered(facts.Base, log);
         }
         var symbols = facts.Model.Image.SymbolsSource is { } source
             ? source + (facts.Options.SymbolsFile is { } symbolsFile && File.Exists(symbolsFile) ? " sha256=" + HashFile(symbolsFile) : "")
             : null;
-        var key = Key(facts.Model.Image.Sha256, HashFile(metadata), fixedFile is null ? Implementation.Value : "fixed-facts-v1",
+        var implementation = BaseImplementation.Value + HashFile(derived.GetType().Assembly.Location);
+        var key = Key(facts.Model.Image.Sha256, HashFile(metadata), fixedFile is null ? implementation : "fixed-facts-v1",
             RuntimeInformation.FrameworkDescription + "/" + RuntimeInformation.ProcessArchitecture + "/frame-slots=" + facts.Options.PromoteFrameSlots, symbols);
         var path = fixedFile ?? PathFor(directory, key);
         var snapshot = File.Exists(path) ? Read(path, key, log) : null;
@@ -54,9 +54,14 @@ internal static class UnregisteredFactsCache
             return restored;
         }
         log?.Invoke("未注册事实缓存：未命中，重新分析");
-        var result = Cpp2CS.Kernel.Callees.UnregisteredInference.Build(facts.Base, log);
-        Write(path, key, result.Capture(facts.Base), log);
-        return result;
+        var result = derived.BuildUnregistered(facts.Base, log);
+        if (result is not UnregisteredMethods methods)
+        {
+            log?.Invoke("未注册事实缓存：派生构建器不提供可缓存实现，跳过保存");
+            return result;
+        }
+        Write(path, key, methods.Capture(facts.Base), log);
+        return methods;
     }
 
     internal static UnregisteredMethods.Snapshot? Read(string path, string key, Action<string>? log)

@@ -25,6 +25,13 @@ public interface IAdjustorFacts
     AdjustorTarget? At(ulong address);
 }
 
+/// <summary>内核派生事实的构建入口：未注册入口身份与注册调整桩目标。</summary>
+public interface IDerivedFactsBuilder
+{
+    IUnregisteredFacts BuildUnregistered(BaseFacts basis, Action<string>? log);
+    IAdjustorFacts BuildAdjustors(BaseFacts basis);
+}
+
 internal static class EmptyFactTables
 {
     private sealed class NoUnregistered : IUnregisteredFacts

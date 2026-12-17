@@ -1,7 +1,7 @@
 using Cpp2CS.Idioms;
 using Cpp2CS.Ir;
 using Cpp2CS.Machine.Lifting;
-using static Cpp2CS.Kernel.Callees.UnregisteredMethods;
+using static Cpp2CS.Facts.UnregisteredMethods;
 
 using Cpp2CS.Facts;
 
@@ -112,12 +112,11 @@ public static partial class UnregisteredInference
         }
 
         private MethodRef? UniqueCopy(CodeFunction function, Dictionary<string, List<RegisteredShape>> shapes) =>
-            shapes.TryGetValue(Fingerprint(function).Hash, out var bucket) && bucket.Select(m => m.Method).Distinct().ToArray() is [var only]
+            shapes.TryGetValue(ShapeKey(function).Hash, out var bucket) && bucket.Select(m => m.Method).Distinct().ToArray() is [var only]
             && only.TypeArguments.Count + only.MethodArguments.Count == 0 && IsComplete(only) && Signature(only) is { MethodInfo: not null } ? only : null;
 
         private CodeEntry[] Adjustors(ulong target, Observation[] sites) => sites.Select(s => s.Caller).Distinct()
-            .Where(entry => facts.Code.At(entry) is { Size: 8 } && facts.Code.Word(entry) == 0x91004000
-                && facts.Code.Word(entry + 4) is { } jump && A64.IsB(jump) && A64.Imm26Target(jump, entry + 4) == target)
+            .Where(entry => facts.Patterns.IsDirectTrampolineTo(entry, target))
             .SelectMany(facts.EntriesAt).Where(e => e.Method is not null && e.Kind is EntryKind.AdjustorThunk or EntryKind.GenericAdjustorThunk).ToArray();
 
         private void Observe(Observation[] sites)

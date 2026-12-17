@@ -1,5 +1,6 @@
 using Cpp2CS.Facts;
 using Cpp2CS.Input;
+using Cpp2CS.Kernel.Callees;
 using static Cpp2CS.Pipeline.RecoveryReport;
 
 namespace Cpp2CS.Pipeline;
@@ -26,7 +27,7 @@ internal static class CoreProfile
     {
         void Log(string message) => progress?.Invoke(message);
         var manifest = new RunManifest(request);
-        var facts = manifest.Step("facts", () => FactsBuilder.Build(request.Binary, request.Metadata, Log, options: request.Options));
+        var facts = manifest.Step("facts", () => FactsBuilder.Build(request.Binary, request.Metadata, Log, options: request.Options, derived: KernelDerivedFactsBuilder.Instance));
         var types = new ManagedTypes(facts.Model, facts.Layouts);
         var selection = manifest.Step("selection", () => SelectionStage.Select(request, facts, Log));
         if (request.StubsOnly) return Stubs(request, manifest, facts, selection, Log);

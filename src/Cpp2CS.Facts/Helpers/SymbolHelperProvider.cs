@@ -108,8 +108,8 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
 
     private static readonly ILookup<string, HelperRule> RulesByName = Rules.ToLookup(r => r.QualifiedName, StringComparer.Ordinal);
 
-    private readonly CodeMap map;
-    private readonly CodeScan? scan;
+    private readonly ICodeMap map;
+    private readonly ICodeScan? scan;
     private readonly IReadOnlyDictionary<string, HelperKind> abiSymbols;
     private readonly Func<ulong, bool>? isRegistered;
     private readonly Dictionary<ulong, string[]> exportsByAddress;
@@ -123,9 +123,9 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
     public IReadOnlyDictionary<ulong, RuntimeHelper> Helpers => (IReadOnlyDictionary<ulong, RuntimeHelper>?)frozenHelpers ?? mutableHelpers!;
 
     public SymbolHelperProvider(
-        CodeMap map,
+        ICodeMap map,
         IReadOnlyDictionary<string, HelperKind>? abiSymbols = null,
-        CodeScan? scan = null,
+        ICodeScan? scan = null,
         Func<ulong, bool>? isRegistered = null)
     {
         this.map = map;

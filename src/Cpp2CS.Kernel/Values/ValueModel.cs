@@ -240,7 +240,7 @@ public sealed partial class ValueModel
                 return c.Width <= 64 ? Syms.Const(c.Value, c.Width) : Syms.ZeroExtend(Syms.Const(c.Value, 64), c.Width);
             case Use u:
                 {
-                    // 标量浮点写入清零向量寄存器的其余位（A64）：比定义更宽的向量寄存器读取是零扩展。
+                    // 标量浮点写入清零向量寄存器的其余位：比定义更宽的向量寄存器读取是零扩展。
                     var defined = Value(u.Variable);
                     return defined.Width < u.Width && u.Variable.Storage.Bank == Bank.Vec ? Syms.ZeroExtend(defined, u.Width) : Syms.Slice(defined, 0, u.Width);
                 }

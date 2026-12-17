@@ -2,6 +2,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using Cpp2CS.Facts;
 using Cpp2CS.Input;
+using Cpp2CS.Kernel.Callees;
 
 namespace Cpp2CS.Cli;
 
@@ -76,7 +77,7 @@ internal static class Program
     /// <summary>打印一个函数的边界、所有者与引用普查结果（调试用）。</summary>
     private static int Refs(string binary, string metadata, ulong address, string[] options)
     {
-        var facts = FactsBuilder.Build(binary, metadata, options: ParseOptions(options));
+        var facts = FactsBuilder.Build(binary, metadata, options: ParseOptions(options), derived: KernelDerivedFactsBuilder.Instance);
         var index = facts.Code.IndexOf(address);
         if (index < 0) { Console.Error.WriteLine($"0x{address:x} 不在任何函数内"); return 1; }
         var function = facts.Code.Functions[index];
@@ -120,7 +121,7 @@ internal static class Program
 
     private static int Ssa(string binary, string metadata, ulong[] entries, bool idioms, string[] options)
     {
-        var facts = FactsBuilder.Build(binary, metadata, options: ParseOptions(options));
+        var facts = FactsBuilder.Build(binary, metadata, options: ParseOptions(options), derived: KernelDerivedFactsBuilder.Instance);
         var lifter = new Cpp2CS.Machine.Lifting.FunctionLifter(facts);
         var rewriter = new Cpp2CS.Idioms.IdiomRewriter(facts);
         foreach (var entry in entries)
@@ -157,7 +158,7 @@ internal static class Program
             else if (options[i] == "--symbols") symbols = Path.GetFullPath(options[++i]);
         }
         var facts = FactsBuilder.Build(binary, metadata, Console.Error.WriteLine,
-            options: new Cpp2CS.Options.RecoveryOptions { FactCacheFile = cache, SymbolsFile = symbols });
+            options: new Cpp2CS.Options.RecoveryOptions { FactCacheFile = cache, SymbolsFile = symbols }, derived: KernelDerivedFactsBuilder.Instance);
         var functions = facts.Code.Functions.Where(f => f.Region == CodeRegion.Managed)
             .Where(f => prefix is null || facts.EntriesAt(f.Start).Any(e => e.Method is not null && e.Method.ToString().StartsWith(prefix, StringComparison.Ordinal)))
             .Take(limit).ToArray();
@@ -172,7 +173,7 @@ internal static class Program
     /// <summary>按全名查找类型（非泛型定义按 FullName，泛型实例按运行时类型的显示名）并打印布局。</summary>
     private static int Layout(string binary, string metadata, string name, string[] options)
     {
-        var facts = FactsBuilder.Build(binary, metadata, options: ParseOptions(options));
+        var facts = FactsBuilder.Build(binary, metadata, options: ParseOptions(options), derived: KernelDerivedFactsBuilder.Instance);
         var matches = facts.Model.Types.Where(t => t.FullName == name && t.GenericParameters.Count == 0).Select(t => new Model.DefinitionRef(t, []))
             .Concat(facts.Model.RuntimeTypes.OfType<Model.DefinitionRef>().Where(d => d.Arguments.Count > 0 && d.ToString() == name)).Distinct().ToArray();
         if (matches.Length == 0) { Console.Error.WriteLine($"没有名为 {name} 的封闭类型"); return 1; }
@@ -193,7 +194,7 @@ internal static class Program
     /// <summary>建立基础事实并写出 summary.json（检查结果、计时）。存在 Error 级违例时返回 1。</summary>
     private static int Facts(string binary, string metadata, string output, string[] options)
     {
-        var facts = FactsBuilder.Build(binary, metadata, Console.Error.WriteLine, options: ParseOptions(options));
+        var facts = FactsBuilder.Build(binary, metadata, Console.Error.WriteLine, options: ParseOptions(options), derived: KernelDerivedFactsBuilder.Instance);
         Directory.CreateDirectory(output);
         var summary = new
         {

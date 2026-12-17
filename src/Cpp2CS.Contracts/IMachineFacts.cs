@@ -13,6 +13,7 @@ public interface ICallFacts
 public interface IFunctionFacts : ICallFacts
 {
     ICodeMap Code { get; }
+    IMachine Machine { get; }
     ImageDocument Image { get; }
     RuntimeStructLayout RuntimeLayout { get; }
     IExceptionContract Exceptions { get; }

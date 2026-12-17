@@ -5,7 +5,7 @@ namespace Cpp2CS.Facts;
 /// <summary>代码地图、引用普查与注册表入口之间的交叉不变式。</summary>
 public static class CodeChecks
 {
-    public static void Run(FactChecks checks, CodeMap map, CodeScan scan, Registrations registrations)
+    public static void Run(FactChecks checks, ICodeMap map, ICodeScan scan, Registrations registrations)
     {
         var image = map.Image;
         string Hex(ulong a) => $"0x{a:x}";

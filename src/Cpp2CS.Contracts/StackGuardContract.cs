@@ -15,3 +15,12 @@ public interface IStackGuardContract
     /// <summary>判断 target 是否为平台大栈帧探测辅助函数。</summary>
     bool IsStackProbe(ulong target) => false;
 }
+
+/// <summary>未接入前端时的空栈保护合同：不识别任何线程指针、保护读取或失败符号。</summary>
+public sealed class NullStackGuardContract : IStackGuardContract
+{
+    public static NullStackGuardContract Instance { get; } = new();
+    public bool IsThreadPointer(Expr value) => false;
+    public bool IsGuardLoad(Expr expression) => false;
+    public bool IsFailureImport(string importSymbol) => false;
+}

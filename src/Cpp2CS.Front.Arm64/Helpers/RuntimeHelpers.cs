@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Collections.Frozen;
-using System.Text;
 using Cpp2CS.Image;
 
 namespace Cpp2CS.Facts;
@@ -37,8 +36,8 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
         ("il2cpp_string_new_len", HelperKind.StringNew),
     ];
 
-    private readonly CodeMap map;
-    private readonly CodeScan scan;
+    private readonly ICodeMap map;
+    private readonly ICodeScan scan;
     private readonly RuntimeStructLayout layout;
     private readonly IReadOnlyDictionary<ulong, int> slotAddressesBeforeCall;
     private readonly Dictionary<ulong, (HelperKind Kind, string Export, int Depth)> exportChains = new();
@@ -49,7 +48,7 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
     public string Name => "arm64-fingerprint";
     public IReadOnlyDictionary<ulong, RuntimeHelper> Helpers => (IReadOnlyDictionary<ulong, RuntimeHelper>?)frozenHelpers ?? mutableHelpers!;
 
-    public RuntimeHelpers(CodeMap map, CodeScan scan, RuntimeStructLayout layout, IReadOnlyDictionary<ulong, int> slotAddressesBeforeCall)
+    public RuntimeHelpers(ICodeMap map, ICodeScan scan, RuntimeStructLayout layout, IReadOnlyDictionary<ulong, int> slotAddressesBeforeCall)
     {
         this.map = map;
         this.scan = scan;
@@ -93,7 +92,7 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
     /// <summary>
     /// targets：托管代码调用的、没有托管所有者的目标及调用点数；slotAddressesBeforeCall：目标 → 调用点前紧邻构造了已解码元数据槽位地址的次数。
     /// </summary>
-    public static RuntimeHelpers Identify(CodeMap map, CodeScan scan, IReadOnlyDictionary<ulong, int> targets, IReadOnlyDictionary<ulong, int> slotAddressesBeforeCall, RuntimeStructLayout layout)
+    public static RuntimeHelpers Identify(ICodeMap map, ICodeScan scan, IReadOnlyDictionary<ulong, int> targets, IReadOnlyDictionary<ulong, int> slotAddressesBeforeCall, RuntimeStructLayout layout)
     {
         var result = new RuntimeHelpers(map, scan, layout, slotAddressesBeforeCall);
         result.Identify(targets);
@@ -274,7 +273,7 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
         var index = map.EntryIndex(address);
         if (index < 0) return false;
         foreach (var r in scan.Of(index))
-            if (r.Kind == RefKind.Address && map.Image.ReadPointer(r.Target + 8) is { } name && CString(map.Image, name) is { } text
+            if (r.Kind == RefKind.Address && map.Image.ReadPointer(r.Target + 8) is { } name && ImageStrings.CString(map.Image, name) is { } text
                 && text.Contains("Il2CppExceptionWrapper", StringComparison.Ordinal))
                 return true;
         return false;
@@ -285,7 +284,7 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
         var index = map.EntryIndex(address);
         if (index < 0) return false;
         foreach (var r in scan.Of(index))
-            if (r.Kind == RefKind.Address && CString(map.Image, r.Target) is { } s && s.Contains(text, StringComparison.Ordinal)) return true;
+            if (r.Kind == RefKind.Address && ImageStrings.CString(map.Image, r.Target) is { } s && s.Contains(text, StringComparison.Ordinal)) return true;
         return false;
     }
 
@@ -392,21 +391,10 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
         foreach (var r in scan.Of(index))
         {
             if (r.Kind != RefKind.Address) continue;
-            var text = CString(map.Image, r.Target);
+            var text = ImageStrings.CString(map.Image, r.Target);
             if (text == "System") ns = text;
             else if (text is not null && text.EndsWith("Exception", StringComparison.Ordinal) && text.All(char.IsAsciiLetterOrDigit)) name ??= text;
         }
         return ns is not null && name is not null ? $"{ns}.{name}" : null;
-    }
-
-    internal static string? CString(ImageDocument image, ulong address)
-    {
-        var section = image.SectionAt(address);
-        if (section is null || section.Name != ".rodata") return null;
-        var bytes = image.ReadUpTo(address, 128);
-        var end = bytes.IndexOf((byte)0);
-        if (end <= 0) return null;
-        foreach (var b in bytes[..end]) if (b < 0x20 || b > 0x7e) return null;
-        return Encoding.ASCII.GetString(bytes[..end]);
     }
 }

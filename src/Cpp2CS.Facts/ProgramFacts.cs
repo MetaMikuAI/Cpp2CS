@@ -12,8 +12,9 @@ public sealed class ProgramFacts : IFunctionFacts
     public ProgramFacts() { }
     public ProgramFacts(BaseFacts basis) { Base = basis; }
     public ProgramModel Model { get => Base.Model; init => Base = Base with { Model = value }; }
-    public CodeMap Code { get => Base.Code; init => Base = Base with { Code = value }; }
-    public CodeScan Scan { get => Base.Scan; init => Base = Base with { Scan = value }; }
+    public ICodeMap Code { get => Base.Code; init => Base = Base with { Code = value }; }
+    public ICodeScan Scan { get => Base.Scan; init => Base = Base with { Scan = value }; }
+    public IMachine Machine { get => Base.Machine; init => Base = Base with { Machine = value }; }
     public Registrations Registrations { get => Base.Registrations; init => Base = Base with { Registrations = value }; }
     public UsageSlots Usages { get => Base.Usages; init => Base = Base with { Usages = value }; }
     public IHelperDirectory Helpers { get => Base.Helpers; init => Base = Base with { Helpers = value }; }
@@ -22,6 +23,8 @@ public sealed class ProgramFacts : IFunctionFacts
     public IManagedAbi Abi { get => Base.Abi; init => Base = Base with { Abi = value }; }
     public IExceptionContract Exceptions { get => Base.Exceptions; init => Base = Base with { Exceptions = value }; }
     public bool ExceptionWrapperWithoutDestructor { get => Base.ExceptionWrapperWithoutDestructor; init => Base = Base with { ExceptionWrapperWithoutDestructor = value }; }
+    public INativeCodePatterns Patterns { get => Base.Patterns; init => Base = Base with { Patterns = value }; }
+    public INativeShapeEvidence ShapeEvidence { get => Base.ShapeEvidence; init => Base = Base with { ShapeEvidence = value }; }
     public FactChecks Checks { get => Base.Checks; init => Base = Base with { Checks = value }; }
     public IReadOnlyDictionary<string, double> Timings { get => Base.Timings; init => Base = Base with { Timings = value }; }
     public Cpp2CS.Options.RecoveryOptions Options { get => Base.Options; init => Base = Base with { Options = value }; }
@@ -29,10 +32,9 @@ public sealed class ProgramFacts : IFunctionFacts
     public IAdjustorFacts AdjustorTargets { get; init; } = EmptyFactTables.Adjustors;
     public CodeEntry[] EntriesAt(ulong address) => Base.EntriesAt(address);
 
-    ICodeMap IFunctionFacts.Code => Base.Code;
     ImageDocument IFunctionFacts.Image => Base.Model.Image;
     bool IFunctionFacts.PromoteFrameSlots => Base.Options.PromoteFrameSlots;
     HelperKind IFunctionFacts.HelperKindAt(ulong address) => Base.Helpers.At(address)?.Kind ?? HelperKind.Unknown;
-    int IFunctionFacts.SharedFieldTemplateWidth(ulong address) => SharedFieldTemplates.WriteWidth(Base, address);
+    int IFunctionFacts.SharedFieldTemplateWidth(ulong address) => Base.Patterns.SharedFieldTemplateWidth(address);
     CallSignature? ICallFacts.ResolveSignature(ulong target) => FactCallSignatures.Resolve(this, target);
 }

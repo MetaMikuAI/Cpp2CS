@@ -1,5 +1,6 @@
 using Cpp2CS.Facts;
 using Cpp2CS.Input;
+using Cpp2CS.Kernel.Callees;
 using Cpp2CS.Ir;
 using Cpp2CS.Model;
 using Convert = System.Convert;
@@ -21,7 +22,7 @@ internal static class Inspect
             else if (options[i] is "--brief" or "--calls" or "--inline") continue;
             else targets.Add(options[i]);
         }
-        var facts = FactsBuilder.Build(binary, metadata, options: new Cpp2CS.Options.RecoveryOptions { FactCacheFile = cache, SymbolsFile = symbols });
+        var facts = FactsBuilder.Build(binary, metadata, options: new Cpp2CS.Options.RecoveryOptions { FactCacheFile = cache, SymbolsFile = symbols }, derived: KernelDerivedFactsBuilder.Instance);
         var types = new ManagedTypes(facts.Model, facts.Layouts);
         var decompiler = new MethodDecompiler(facts, types);
         foreach (var target in Targets(facts, types, targets))

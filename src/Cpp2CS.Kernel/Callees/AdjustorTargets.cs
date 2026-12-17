@@ -19,11 +19,9 @@ public sealed class AdjustorTargets : IAdjustorFacts
             var method = entry.Method!;
             if (method.Method.IsStatic || !method.Method.Owner.IsValueType || method.Method.Owner.GenericParameters.Count != 0
                 || method.Method.GenericParameters.Count != 0 || !UnregisteredMethods.IsClosed(method)
-                || abi.Classify(method, out _)?.This?.Pieces is not [{ Register.Bank: Ir.Bank.Gpr, Register.Index: 0, Width: 64, Offset: 0 }]) continue;
-            // add x0, x0, #16; b body。不得越过任何其他指令或改变其他实参。
-            if (facts.Code.At(entry.Address) is not { Size: 8 } thunk || thunk.Start != entry.Address
-                || facts.Code.Word(entry.Address) != 0x91004000 || facts.Code.Word(entry.Address + 4) is not { } jump || !A64.IsB(jump)) continue;
-            var target = A64.Imm26Target(jump, entry.Address + 4);
+                || abi.Classify(method, out _)?.This?.Pieces is not [{ Width: 64, Offset: 0, Register: var receiver }]
+                || receiver != abi.Convention.IntegerArguments[0]) continue;
+            if (facts.Patterns.AdjustorThunkTarget(entry.Address) is not { } target) continue;
             if (facts.Code.At(target) is not { Region: CodeRegion.Managed } body || body.Start != target || facts.EntriesAt(target).Length != 0) continue;
             candidates.Add((target, entry));
         }

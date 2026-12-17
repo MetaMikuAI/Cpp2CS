@@ -1,7 +1,7 @@
 
 using Cpp2CS.Facts;
 
-namespace Cpp2CS.Kernel.Callees;
+namespace Cpp2CS.Facts;
 
 public sealed partial class UnregisteredMethods
 {

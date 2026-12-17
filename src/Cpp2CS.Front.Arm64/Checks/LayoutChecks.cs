@@ -11,7 +11,7 @@ public static class LayoutChecks
 {
     private const int LookBack = 8;
 
-    public static void Run(FactChecks checks, CodeMap map, CodeScan scan, IHelperDirectory helpers, RuntimeStructLayout layout)
+    public static void Run(FactChecks checks, ICodeMap map, ICodeScan scan, IHelperDirectory helpers, RuntimeStructLayout layout)
     {
         var classInit = helpers.Helpers.Values.Where(h => h.Kind == HelperKind.ClassInit).Select(h => h.Address).ToHashSet();
         // 自带守卫的 ClassInit 入口（函数开头即读取 cctor_finished_or_no_cctor，相当于 il2cpp_codegen_runtime_class_init_inline 的外联版本）：调用者不再需要守卫
@@ -79,7 +79,7 @@ public static class LayoutChecks
     /// 在 site 之前 count 条内，或在跳到 site 所在块的条件/无条件分支之前 count 条内，存在满足 predicate 的指令。
     /// 编译器常把冷路径（类初始化、接口慢路径）放到函数尾部，守卫读取与调用不在同一段直线代码中。
     /// </summary>
-    private static bool Before(CodeMap map, CodeFunction function, ulong site, int count, Func<uint, bool> predicate)
+    private static bool Before(ICodeMap map, CodeFunction function, ulong site, int count, Func<uint, bool> predicate)
     {
         if (Linear(map, function, site, count, predicate)) return true;
         // 所在块的起点：向前直到上一条无条件转移（B/RET/BR）之后
@@ -97,7 +97,7 @@ public static class LayoutChecks
         return false;
     }
 
-    private static bool DefinedBy(CodeMap map, CodeFunction function, ulong site, int reg, Func<uint, bool> predicate)
+    private static bool DefinedBy(ICodeMap map, CodeFunction function, ulong site, int reg, Func<uint, bool> predicate)
     {
         for (var pc = site; pc > function.Start; pc -= 4)
         {
@@ -107,7 +107,7 @@ public static class LayoutChecks
         return false;
     }
 
-    private static bool Linear(CodeMap map, CodeFunction function, ulong site, int count, Func<uint, bool> predicate)
+    private static bool Linear(ICodeMap map, CodeFunction function, ulong site, int count, Func<uint, bool> predicate)
     {
         for (var k = 1; k <= count && site >= function.Start + 4UL * (ulong)k; k++)
             if (map.Word(site - 4UL * (ulong)k) is { } w && predicate(w)) return true;
@@ -115,7 +115,7 @@ public static class LayoutChecks
     }
 
     /// <summary>向前查找最近一条写 reg 的装载指令，返回其无符号偏移；遇到其他写 reg 的指令或超出回看范围返回 null。</summary>
-    private static int? LoadOffsetInto(CodeMap map, CodeFunction function, ulong site, int reg)
+    private static int? LoadOffsetInto(ICodeMap map, CodeFunction function, ulong site, int reg)
     {
         for (var k = 1; k <= LookBack && site >= function.Start + 4UL * (ulong)k; k++)
         {

@@ -19,7 +19,7 @@ public static class ExceptionFacts
     public sealed record ThrowSite(ulong Entry, ulong Site, CodeRegion Region, bool CalledByManaged, bool ThrowHelperPath, ulong? TypeInfo, ulong? Destructor, string? Name);
 
     /// <summary>检查真正传给 __cxa_throw 的 x1，不能以“函数引用过 wrapper 名”替代实参证明。</summary>
-    public static ThrowSite[] Throws(CodeMap map, CodeScan scan, IHelperDirectory helpers)
+    public static ThrowSite[] Throws(ICodeMap map, ICodeScan scan, IHelperDirectory helpers)
     {
         var result = new List<ThrowSite>();
         var targets = map.Functions.Where(f => f.Import == "__cxa_throw").Select(f => f.Start).ToHashSet();
@@ -83,7 +83,7 @@ public static class ExceptionFacts
 
     // 全程序见证中有将 RTTI 提到循环外的 callee-saved 寄存器。只对直线证明失败处，
     // 沿全部原生前驱（含 LSDA 边）反查同一个常量；未知跳转/写入/入口值一律拒绝。
-    private static ulong? AcrossBlocks(CodeMap map, CodeFunction function, ulong site)
+    private static ulong? AcrossBlocks(ICodeMap map, CodeFunction function, ulong site)
     {
         var predecessors = new Dictionary<ulong, List<ulong>>();
         var decoded = new Dictionary<ulong, IReadOnlyList<Stmt>>();
@@ -129,7 +129,7 @@ public static class ExceptionFacts
 
     public static string? TypeName(ImageDocument image, ulong type) => ItaniumRttiName.Read(image, type);
 
-    public static void Check(FactChecks checks, CodeMap map, CodeScan scan, IHelperDirectory helpers)
+    public static void Check(FactChecks checks, ICodeMap map, ICodeScan scan, IHelperDirectory helpers)
     {
         var throws = Throws(map, scan, helpers);
         var relevant = throws.Where(s => s.Region == CodeRegion.Managed || s.CalledByManaged || s.ThrowHelperPath).ToArray();

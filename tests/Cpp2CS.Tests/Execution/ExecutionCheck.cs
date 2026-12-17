@@ -27,7 +27,7 @@ internal static partial class ExecutionCheck
         // 每个方法的墙钟上限（秒）；超时的用例记为不可检查，不计入一致。
         TimeSpan? timeLimit = options.SkipWhile(o => o != "--time-limit").Skip(1).FirstOrDefault() is { } seconds
             ? TimeSpan.FromSeconds(double.Parse(seconds, System.Globalization.CultureInfo.InvariantCulture)) : null;
-        var facts = FactsBuilder.Build(binary, metadata, options: runOptions);
+        var facts = FactsBuilder.Build(binary, metadata, options: runOptions, derived: KernelDerivedFactsBuilder.Instance);
         var types = new ManagedTypes(facts.Model, facts.Layouts);
         var targets = ReadList(facts, list, 0, 1);
         var decompiler = new MethodDecompiler(facts, types);

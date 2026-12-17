@@ -8,6 +8,7 @@
     <Project Path="src/Cpp2CS.Managed/Cpp2CS.Managed.csproj" />
     <Project Path="src/Cpp2CS.Machine/Cpp2CS.Machine.csproj" />
     <Project Path="src/Cpp2CS.Facts/Cpp2CS.Facts.csproj" />
+    <Project Path="src/Cpp2CS.Front.Arm64/Cpp2CS.Front.Arm64.csproj" />
     <Project Path="src/Cpp2CS.Kernel/Cpp2CS.Kernel.csproj" />
     <Project Path="src/Cpp2CS.Host/Cpp2CS.Host.csproj" />
     <Project Path="src/Cpp2CS.Input/Cpp2CS.Input.csproj" />

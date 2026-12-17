@@ -54,7 +54,7 @@ internal static class EagerClassConstruction
     [Command("struct-eager-census", "提前静态初始化的全程序注册表与特性核对", Arguments = "<binary> <metadata>", Gate = Gate.Image)]
     public static int Run(string binary, string metadata)
     {
-        Read(FactsBuilder.Build(binary, metadata), Console.Out);
+        Read(FactsBuilder.Build(binary, metadata, derived: KernelDerivedFactsBuilder.Instance), Console.Out);
         return 0;
     }
 }

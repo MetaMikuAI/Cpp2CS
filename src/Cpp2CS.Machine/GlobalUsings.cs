@@ -5,5 +5,4 @@ global using Cpp2CS.Image;
 global using Cpp2CS.Contracts;
 global using Cpp2CS.Machine.Algebra;
 global using Cpp2CS.Machine.Storage;
-global using Cpp2CS.Machine.Arm64;
 global using Cpp2CS.Diagnostics;

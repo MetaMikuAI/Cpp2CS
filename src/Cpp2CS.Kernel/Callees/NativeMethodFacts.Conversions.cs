@@ -24,7 +24,7 @@ internal sealed partial class NativeMethodFacts
                 && facts.EntriesAt(m.Address).Select(e => e.Method?.Method).Distinct().Count() == 1)
                 .ToLookup(m => facts.Code.At(m.Address)!.Size);
             var matches = nativeConversionCandidates[copy.Size]
-                .Where(m => NativeCopy.Equal(copy, facts.Code.At(m.Address)!, facts.Code.Word)).Take(2).ToArray();
+                .Where(m => facts.Patterns.AreIdenticalBodies(copy, facts.Code.At(m.Address)!)).Take(2).ToArray();
             if (matches is [var only]) result = new(only, [], []);
         }
         return nativeConversions[target] = result;

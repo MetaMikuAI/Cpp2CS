@@ -1,6 +1,7 @@
 using Cpp2CS.Machine.Arm64;
 using Cpp2CS.Image;
 using Cpp2CS.Ir;
+using Cpp2CS.Front.Arm64;
 
 namespace Cpp2CS.Machine.Flow;
 
@@ -15,6 +16,7 @@ public sealed class Arm64Machine(ICodeMap code) : IMachine
 
     public CallingConvention Convention { get; } = CreateConvention();
     public IExceptionContract Exceptions { get; } = CreateExceptionContract();
+    public IStackGuardContract StackGuard { get; } = new Arm64StackGuard();
 
     public static IExceptionContract CreateExceptionContract() => new StandardExceptionContract(
         new ExceptionEntryAbi(Storage.Gpr(0), Storage.Gpr(1)),
@@ -80,6 +82,13 @@ public sealed class Arm64Machine(ICodeMap code) : IMachine
         ],
         LowHalfPreserved = Enumerable.Range(8, 8).Select(Storage.Vec).ToArray(),
     };
+
+    public bool HasGlobalDataReference(ulong start, ulong end)
+    {
+        for (var pc = start; pc < end; pc += 4)
+            if (Code.Word(pc) is not { } word || A64.IsAdrp(word)) return true;
+        return false;
+    }
 
     public int Lift(ulong address, List<Stmt> output)
     {

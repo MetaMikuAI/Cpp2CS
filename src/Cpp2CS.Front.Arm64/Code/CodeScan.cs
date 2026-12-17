@@ -1,41 +1,19 @@
 
 namespace Cpp2CS.Facts;
 
-public enum RefKind : byte
-{
-    /// <summary>BL：直接调用。</summary>
-    Call,
-    /// <summary>跳出所在函数的 B：尾调用。</summary>
-    TailCall,
-    /// <summary>ADRP + ADD：构造出的地址（代码指针、数据地址）。</summary>
-    Address,
-    /// <summary>ADRP + LDR（无符号偏移）：从该地址读取。</summary>
-    Load,
-    /// <summary>ADRP + STR（无符号偏移）：向该地址写入。</summary>
-    Store,
-    /// <summary>ADR：PC 相对地址。</summary>
-    Adr,
-}
-
-/// <summary>函数内的一处引用。Size 只对 Load/Store 有意义（访问宽度）。</summary>
-public readonly record struct CodeRef(ulong Site, ulong Target, RefKind Kind, byte Size);
-
-/// <summary>函数内的统计：间接调用、间接跳转、返回；以及违反边界不变式的分支。</summary>
-public readonly record struct FunctionShape(int IndirectCalls, int IndirectJumps, int Returns, int EscapingConditionals);
-
 /// <summary>
 /// 逐函数扫描代码引用。ADRP 配对：记住每个寄存器最近一次 ADRP 的页地址，
 /// 被 ADD/LDR/STR 以该寄存器为基址使用时生成引用；寄存器被改写或距离超过 64 条指令后失效。
 /// 这是事实层的普查扫描，不替代控制流与数据流分析；配对结果另由槽位解码、入口落点等不变式核验。
 /// </summary>
-public sealed class CodeScan
+public sealed class CodeScan : ICodeScan
 {
     private const int AdrpWindow = 64;
     private readonly CodeRef[] refs;
     private readonly int[] offsets;
     private readonly FunctionShape[] shapes;
 
-    public CodeMap Map { get; }
+    public ICodeMap Map { get; }
     public IReadOnlyList<CodeRef> All => refs;
     public IReadOnlyList<(ulong Site, ulong Target)> EscapingConditionals { get; }
 

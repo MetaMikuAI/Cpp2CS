@@ -1,5 +1,6 @@
 using Cpp2CS.Facts;
 using Cpp2CS.Input;
+using Cpp2CS.Kernel.Callees;
 using Cpp2CS.Options;
 using Cpp2CS.Runtime;
 
@@ -27,7 +28,7 @@ internal static class HelperDiffCommand
         }
 
         var runOptions = new RecoveryOptions { SymbolsFile = symbols };
-        var facts = FactsBuilder.Build(binary, metadata, options: runOptions, inferUnregistered: false);
+        var facts = FactsBuilder.Build(binary, metadata, options: runOptions, inferUnregistered: false, derived: KernelDerivedFactsBuilder.Instance);
         if (facts.Model.Image.SymbolsSource is null || facts.Model.Image.DebugFunctionSymbols.Count == 0)
         {
             Console.Error.WriteLine("未加载旁侧函数符号，无法执行符号与指纹对照。");

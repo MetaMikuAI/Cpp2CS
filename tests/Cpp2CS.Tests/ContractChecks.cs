@@ -10,7 +10,16 @@ internal static class ContractChecks
     private sealed class EmptyCodeMap : ICodeMap
     {
         public ImageDocument Image => null!;
+        public IReadOnlyList<CodeFunction> Functions => [];
+        public IReadOnlyList<(ImageSection Section, ReadOnlyMemory<byte> Bytes)> CodeSections => [];
+        public IReadOnlyDictionary<ulong, ErratumPatch> Patches => new Dictionary<ulong, ErratumPatch>();
+        public IReadOnlyList<CodeGap> Gaps => [];
+        public IReadOnlyList<string> FdeSkipped => [];
+        public IReadOnlyDictionary<ulong, string> ReferencedWithoutFde => new Dictionary<ulong, string>();
+        public int IndexOf(ulong address) => -1;
         public CodeFunction? At(ulong address) => null;
+        public bool IsEntry(ulong address) => false;
+        public int EntryIndex(ulong address) => -1;
         public uint? Word(ulong pc) => null;
         public CodeRegion RegionOf(ulong address) => CodeRegion.Other;
     }
@@ -31,6 +40,7 @@ internal static class ContractChecks
         CheckManagedAbi(check);
         CheckHelperContracts(check);
         CheckExceptionContract(check);
+        CheckNativeContracts(check);
         return check.Finish("平台合同");
     }
 
@@ -393,5 +403,40 @@ internal static class ContractChecks
         {
             return true;
         }
+    }
+
+    private static void CheckNativeContracts(Assertions check)
+    {
+        var guard = new Arm64StackGuard();
+        Expr ThreadPointer() => new Intrinsic("sysreg_tpidr_el0", [], 64);
+        Expr GuardLoad(ulong offset) => new Load(new Binary(BinOp.Add, ThreadPointer(), Expr.C(offset, 64), 64), 64);
+        check.True(guard.IsThreadPointer(ThreadPointer()), "Arm64StackGuard 识别线程指针");
+        check.True(guard.IsGuardLoad(GuardLoad(40)) && !guard.IsGuardLoad(GuardLoad(48)), "Arm64StackGuard 只接受保护槽读取");
+        check.True(!guard.IsGuardLoad(new Load(ThreadPointer(), 64)), "Arm64StackGuard 拒绝直接读取线程指针");
+        check.True(guard.IsFailureImport("__stack_chk_fail") && !guard.IsFailureImport("abort"), "Arm64StackGuard 只认栈校验失败符号");
+        var machine = new Arm64Machine(new EmptyCodeMap());
+        check.True(machine.StackGuard is Arm64StackGuard, "Arm64Machine 暴露栈保护合同");
+
+        var codeMap = new EmptyCodeMap();
+        check.True(codeMap is ICodeMap interfaceMap && !interfaceMap.IsEntry(0) && interfaceMap.EntryIndex(0) == -1 && interfaceMap.IndexOf(0) == -1,
+            "ICodeMap 只读查询面完整");
+        check.True(typeof(ICodeScan).IsAssignableFrom(typeof(CodeScan)) && typeof(ICodeMap).IsAssignableFrom(typeof(CodeMap)),
+            "代码地图与扫描实现合同接口");
+
+        var function = new CodeFunction(0, 4, CodeRegion.Managed, BoundaryEvidence.EhFrame);
+        var patterns = NullNativeCodePatterns.Instance;
+        check.True(patterns.SharedFieldTemplateWidth(0) == 0 && !patterns.IsThreadStaticLookup(0) && patterns.AdjustorThunkTarget(0) is null
+            && !patterns.IsDirectTrampolineTo(0, 0) && !patterns.AreIdenticalBodies(function, function), "空原生代码模式不识别任何模式");
+        var shape = NullNativeShapeEvidence.Instance;
+        var key = new NativeShapeKey("h", new HashSet<ulong>(), new Dictionary<ulong, ulong>(), new HashSet<ulong>());
+        check.True(shape.TryBuildKey(function, out var description) is null && description.Length == 0 && shape.Verify(0, key),
+            "空形状证据不建立键也不拒绝");
+        var none = NullStackGuardContract.Instance;
+        check.True(!none.IsThreadPointer(ThreadPointer()) && !none.IsGuardLoad(GuardLoad(40)) && !none.IsFailureImport("__stack_chk_fail"),
+            "空栈保护合同不识别任何形式");
+
+        var defaults = new BaseFacts();
+        check.True(defaults.Patterns is NullNativeCodePatterns && defaults.ShapeEvidence is NullNativeShapeEvidence && defaults.Exceptions is StandardExceptionContract,
+            "事实默认使用空前端合同与标准异常合同");
     }
 }

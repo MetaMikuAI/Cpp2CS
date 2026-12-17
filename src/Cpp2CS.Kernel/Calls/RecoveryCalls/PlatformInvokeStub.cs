@@ -39,7 +39,7 @@ internal static class PlatformInvokeStub
             return values is [{ } value] ? value.Value : null;
         }
         string? Text(int pointer, int length) => Field(pointer, 64) is { } address && Field(length, 64) is { } size
-            && RuntimeHelpers.CString(image, address) is { } text && (ulong)text.Length == size ? text : null;
+            && ImageStrings.CString(image, address) is { } text && (ulong)text.Length == size ? text : null;
         if (Text(ModuleField, ModuleLength) is not { } library || Text(EntryField, EntryLength) is not { } entry) return null;
         if (Convention(Field(ConventionField, 32)) is not { } convention || Characters(Field(CharacterField, 32)) is not { } characters) return null;
         return new NativeImport(library, entry) { CallingConvention = convention, CharSet = characters, ExactSpelling = Field(NoMangleField, 8) is not (null or 0) };

@@ -186,7 +186,7 @@ internal static class SharedValuesPass
             for (var i = 0; i < block.Statements.Count; i++)
             {
                 if (block.Statements[i] is not Call { Op: null, Target: Const target, Kind: CallKind.Direct or CallKind.Tail } call
-                    || SharedFieldTemplates.WriteWidth(state.facts, target.Value) is not (var width and not 0)) continue;
+                    || state.facts.Patterns.SharedFieldTemplateWidth(target.Value) is not (var width and not 0)) continue;
                 Expr? Argument(int register) => call.ArgumentIndex(convention.IntegerArguments[register]) is >= 0 and var at ? call.Arguments[at] : null;
                 if (Argument(0) is not { } receiver || Argument(1) is not { } field || Argument(2) is not { } value) continue;
                 var address = state.Fresh();

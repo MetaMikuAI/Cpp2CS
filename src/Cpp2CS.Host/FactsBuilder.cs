@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using Cpp2CS.Facts;
+using Cpp2CS.Front.Arm64;
 using Cpp2CS.Machine.Flow;
 using Cpp2CS.Runtime;
 
@@ -13,7 +14,7 @@ namespace Cpp2CS.Input
     /// <summary>从磁盘上的 libil2cpp.so 与 global-metadata.dat 建立 <see cref="ProgramFacts"/>，并运行全部不变式检查。</summary>
     public static class FactsBuilder
     {
-        public static ProgramFacts Build(string binaryPath, string metadataPath, Action<string>? log = null, bool inferUnregistered = true, string? cacheDirectory = null, Cpp2CS.Options.RecoveryOptions? options = null)
+        public static ProgramFacts Build(string binaryPath, string metadataPath, Action<string>? log = null, bool inferUnregistered = true, string? cacheDirectory = null, Cpp2CS.Options.RecoveryOptions? options = null, IDerivedFactsBuilder? derived = null)
         {
             var timings = new Dictionary<string, double>();
             var clock = Stopwatch.StartNew();
@@ -54,6 +55,7 @@ namespace Cpp2CS.Input
                 Model = model,
                 Code = map,
                 Scan = scan,
+                Machine = machine,
                 Registrations = registrations,
                 Usages = usages,
                 Helpers = helpers,
@@ -62,19 +64,36 @@ namespace Cpp2CS.Input
                 Abi = new ManagedAbi(layouts, runtimeLayout, model.DataLayout, machine.Convention),
                 Exceptions = machine.Exceptions,
                 ExceptionWrapperWithoutDestructor = ExceptionFacts.WrapperWithoutDestructor(checks),
+                Patterns = NullNativeCodePatterns.Instance,
+                ShapeEvidence = NullNativeShapeEvidence.Instance,
                 Checks = checks,
                 Timings = timings,
                 Options = options ?? new(),
             };
+            basis = basis with
+            {
+                Patterns = new Arm64CodePatterns(basis),
+                ShapeEvidence = new Arm64ShapeEvidence(basis),
+            };
             var registered = new ProgramFacts(basis);
-            cacheDirectory ??= basis.Options.FactCacheDirectory ?? Path.Combine(".cpp2cs", "unregistered");
-            var inferred = inferUnregistered ? Step("unregistered", () => UnregisteredFactsCache.GetOrBuild(registered, metadataPath, cacheDirectory, log)) : UnregisteredMethods.Empty;
+            IUnregisteredFacts inferred = EmptyFactTables.Unregistered;
+            IAdjustorFacts adjustors = EmptyFactTables.Adjustors;
+            if (derived is not null)
+            {
+                if (inferUnregistered)
+                {
+                    cacheDirectory ??= basis.Options.FactCacheDirectory ?? Path.Combine(".cpp2cs", "unregistered");
+                    inferred = Step("unregistered", () => UnregisteredFactsCache.GetOrBuild(registered, metadataPath, cacheDirectory, log, derived));
+                }
+                else inferred = UnregisteredMethods.Empty;
+                adjustors = derived.BuildAdjustors(basis);
+            }
             timings["total"] = Math.Round(clock.Elapsed.TotalSeconds, 3);
-            return new ProgramFacts(basis) { Unregistered = inferred, AdjustorTargets = Cpp2CS.Kernel.Callees.AdjustorTargets.Build(basis) };
+            return new ProgramFacts(basis) { Unregistered = inferred, AdjustorTargets = adjustors };
         }
 
         /// <summary>托管代码调用的、没有托管所有者的目标：运行时 helper、PLT 导入，以及 il2cpp 节中生成的无元数据函数。</summary>
-        private static IHelperDirectory IdentifyHelpers(CodeMap map, CodeScan scan, Registrations registrations, UsageSlots usages, FactChecks checks, RuntimeStructLayout runtimeLayout)
+        private static IHelperDirectory IdentifyHelpers(ICodeMap map, ICodeScan scan, Registrations registrations, UsageSlots usages, FactChecks checks, RuntimeStructLayout runtimeLayout)
         {
             var targets = new Dictionary<ulong, int>();
             for (var i = 0; i < map.Functions.Count; i++)
@@ -108,7 +127,7 @@ namespace Cpp2CS.Input
             checks.Add("helpers.runtime", "Warning", sites,
                 unknown.Select(h => $"0x{h.Address:x} {h.CallSites} 次：{h.Evidence}").ToArray(),
                 $"托管代码对运行时/PLT 目标的调用点 {sites}，未识别 {unknown.Sum(h => h.CallSites)}（{unknown.Length} 个目标）；" + Census(runtime), samples: 25);
-            checks.Info("helpers.generated", generated.Sum(h => h.CallSites),
+            checks.Info("helpers.generated", generated.Length,
                 $"il2cpp 节中没有元数据所有者、被托管代码调用的生成函数 {generated.Length} 个；" + Census(generated));
             fingerprint.Freeze();
             symbols?.Freeze();

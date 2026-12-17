@@ -7,6 +7,7 @@
     <InternalsVisibleTo Include="Cpp2CS.Ir" />
     <InternalsVisibleTo Include="Cpp2CS.Managed" />
     <InternalsVisibleTo Include="Cpp2CS.Machine" />
+    <InternalsVisibleTo Include="Cpp2CS.Front.Arm64" />
     <InternalsVisibleTo Include="Cpp2CS.Kernel" />
     <InternalsVisibleTo Include="Cpp2CS.Host" />
     <InternalsVisibleTo Include="Cpp2CS.Tests" />

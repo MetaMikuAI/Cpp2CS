@@ -2,7 +2,7 @@ using Cpp2CS.Ir;
 
 using Cpp2CS.Facts;
 
-namespace Cpp2CS.Kernel.Callees;
+namespace Cpp2CS.Facts;
 
 /// <summary>只用注册事实建立的 A+B 证据。构建时不查询正在推断的表，避免自证循环。</summary>
 public sealed partial class UnregisteredMethods : IUnregisteredFacts

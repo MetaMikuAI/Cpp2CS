@@ -21,7 +21,7 @@ public sealed class UsageSlots
 
     public UsageSlot? At(ulong address) => Slots.GetValueOrDefault(address);
 
-    public static UsageSlots Build(ProgramModel model, CodeMap map, CodeScan scan)
+    public static UsageSlots Build(ProgramModel model, ICodeMap map, ICodeScan scan)
     {
         var image = model.Image;
         var writable = image.Sections.Where(s => (s.Flags & 1) != 0 && !s.Executable && s.Type != 8).ToArray();
