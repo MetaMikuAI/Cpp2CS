@@ -180,6 +180,16 @@ internal sealed partial class BodyBuilder
             ((List<ManagedStatement>)block.Statements).RemoveAll(s => omissibleReads.Contains(s) && s is ManagedAssignment a && !readLocals.Contains(a.Target.Variable));
         foreach (var (result, _) in constructions.Where(p => !locals.ContainsKey(p.Key)))
             holes.Add(new RecoveryHole(result.Site.Address, "构造 分配后没有构造函数调用"));
+        // 合成调用不许指向当前正在恢复的方法自身：运行时操作或机器指令合成的 C# 调用不是原生调用事件。
+        foreach (var block in blocks)
+            foreach (var statement in block.Statements)
+            {
+                if (statement is ManagedCheck check && check.Exception.Method == analysis.Method.Method)
+                    holes.Add(new RecoveryHole(statement.Address, $"合成调用 {check.Exception} 指向当前方法"));
+                foreach (var value in ManagedValues.Of(statement).Concat(ManagedValues.CopiedValues(statement)).SelectMany(ManagedValues.Walk))
+                    if (SynthesizedSelfTarget(value) is { } target)
+                        holes.Add(new RecoveryHole(statement.Address, $"合成调用 {target} 指向当前方法"));
+            }
         var managedRegions = regions.Where(r => reachable.Contains(r.Pad) && r.Try.Any(reachable.Contains)).Select(r => new ManagedRegion(
             r.Try.Where(reachable.Contains).Select(b => b.Start).ToArray(), r.Pad.Start, r.Handler.Where(reachable.Contains).Select(b => b.Start).ToArray(),
             r.BeginCatch is { } begin ? exceptions[begin] : null, r.IsCatch ? ManagedRegionKind.Catch : ManagedRegionKind.Fault)).ToArray();
@@ -187,6 +197,89 @@ internal sealed partial class BodyBuilder
         return new(body, holes.DistinctBy(h => (h.Address, h.Reason)).ToArray(), new Dictionary<Variable, PendingConstruction>(pendingConstructions), nextLocal)
             { Unfolded = unfolded.DistinctBy(u => (u.Site, u.Detail)).ToArray() };
     }
+
+    /// <summary>值与目标方法名：合成值写出时会调用这个托管方法，且它正是当前恢复的方法。</summary>
+    private string? SynthesizedSelfTarget(ManagedValue value)
+    {
+        var current = analysis.Method.Method;
+        bool Is(MethodDef? method) => method is not null && method == current;
+        switch (value)
+        {
+            case StringLengthValue:
+                if (Is(types.CorlibDefinition("System.String")?.Methods.FirstOrDefault(m => m.Name == "get_Length" && !m.IsStatic && m.Parameters.Count == 0)))
+                    return "String.get_Length";
+                break;
+            case ArrayLengthValue { Array.Type: ArrayRef { IsVector: false } }:
+                if (Is(types.CorlibDefinition("System.Array")?.Methods.FirstOrDefault(m => m.Name == "get_Length" && !m.IsStatic && m.Parameters.Count == 0)))
+                    return "Array.get_Length";
+                break;
+            case ArrayBoundValue bound:
+                {
+                    var name = bound.Lower ? "GetLowerBound" : "GetLength";
+                    if (Is(types.CorlibDefinition("System.Array")?.Methods.FirstOrDefault(m => m.Name == name && !m.IsStatic && m.Parameters.Count == 1
+                        && m.Parameters[0].Type.Equals(types.Int32))))
+                        return $"Array.{name}";
+                    break;
+                }
+            case MultiArrayElementValue:
+                if (current.Owner.FullName == "System.Array" && current.Name is "Get" or "Set" or "Address")
+                    return $"Array.{current.Name}";
+                break;
+            case ConversionValue { Kind: ConvKind.Bitcast } conversion:
+                {
+                    var from = conversion.Operand.Type;
+                    var to = conversion.Type;
+                    var fromFloat = types.Kind(from) is TypeKind.Float or TypeKind.Double;
+                    var toFloat = types.Kind(to) is TypeKind.Float or TypeKind.Double;
+                    if (fromFloat == toFloat) break;
+                    // 写出优先用 Unsafe.As；目标库没有 Unsafe.As 时才回退 BitConverter。
+                    if (UnsafeAsTarget() is { } unsafeAs)
+                    {
+                        if (Is(unsafeAs)) return "Unsafe.As";
+                    }
+                    else if (BitConverterTarget(from, to) is { } bit && Is(bit))
+                        return $"BitConverter.{bit.Name}";
+                    break;
+                }
+            case UnaryValue { Op: var unary } math:
+                {
+                    var name = unary switch { UnOp.FAbs => "Abs", UnOp.FSqrt => "Sqrt", UnOp.FFloor => "Floor",
+                        UnOp.FCeil => "Ceiling", UnOp.FTrunc => "Truncate", UnOp.FRoundEven => "Round", _ => null };
+                    if (name is not null)
+                    {
+                        var parameter = unary == UnOp.FAbs && math.Width == 32 ? types.Single : types.Double;
+                        if (Is(types.CorlibMethod("System.Math", name, parameter)?.Method)) return $"Math.{name}";
+                    }
+                    break;
+                }
+        }
+        return null;
+    }
+
+    private MethodDef? BitConverterTarget(TypeRef from, TypeRef to)
+    {
+        var width = types.Bits(from);
+        if (width != types.Bits(to) || width is not (32 or 64)) return null;
+        var name = (types.Kind(from), types.Kind(to)) switch
+        {
+            (TypeKind.Float, TypeKind.Int) => "SingleToInt32Bits",
+            (TypeKind.Double, TypeKind.Int) => "DoubleToInt64Bits",
+            (TypeKind.Int, TypeKind.Float) => "Int32BitsToSingle",
+            (TypeKind.Int, TypeKind.Double) => "Int64BitsToDouble",
+            _ => null,
+        };
+        if (name is null) return null;
+        var parameter = types.Kind(from) == TypeKind.Int ? types.Integer(width, true) : from;
+        var expected = types.Kind(to) == TypeKind.Int ? types.Integer(width, true) : to;
+        return types.CorlibMethod("System.BitConverter", name, parameter) is { Method.IsStatic: true } method
+            && method.Method.ReturnType.Equals(expected) ? method.Method : null;
+    }
+
+    private MethodDef? UnsafeAsTarget() =>
+        types.CorlibDefinition("System.Runtime.CompilerServices.Unsafe")?.Methods.FirstOrDefault(m => m.IsStatic && m.Name == "As"
+            && m.GenericParameters.Count == 2 && m.Parameters.Count == 1
+            && m.Parameters[0].Type is ByRefRef { Element: GenericParameterRef { IsMethod: true, Position: 0 } }
+            && m.ReturnType is ByRefRef { Element: GenericParameterRef { IsMethod: true, Position: 1 } });
 
     /// <summary>沿托管终结语句的出边与区域的处理入口可达的块。</summary>
     private HashSet<Block> Reachable(IReadOnlyList<(Block Block, Terminator? Exit)> lowered)

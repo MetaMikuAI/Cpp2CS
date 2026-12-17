@@ -532,6 +532,7 @@ internal static class ClassInitializationChecks
         public bool AbsorbBounds(Sym index, Sym length) => throw new NotSupportedException();
         public bool InCatchOf(Sym exception) => throw new NotSupportedException();
         public MethodRef? ExceptionConstructor(string fullName) => throw new NotSupportedException();
+        public bool IsCurrent(MethodRef target) => false;
         public ManagedValue Hole(string reason, TypeRef? type) => throw new NotSupportedException();
         public Sym? ClassOwner(Sym klass) => throw new NotSupportedException();
     }

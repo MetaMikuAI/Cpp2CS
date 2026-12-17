@@ -24,4 +24,15 @@ internal static class BitConversions
         return types.CorlibMethod("System.BitConverter", name, parameter) is { Method.IsStatic: true } method
             && method.Method.ReturnType.Equals(expected) ? method : null;
     }
+
+    /// <summary>同宽位重解释的 Unsafe.As&lt;TFrom,TTo&gt;(ref TFrom) 不加 .cctor，也不产生托管调用事件。</summary>
+    public static MethodRef? UnsafeAs(ManagedTypes types, TypeRef from, TypeRef to)
+    {
+        var definition = types.CorlibDefinition("System.Runtime.CompilerServices.Unsafe");
+        var method = definition?.Methods.FirstOrDefault(m => m.IsStatic && m.Name == "As"
+            && m.GenericParameters.Count == 2 && m.Parameters.Count == 1
+            && m.Parameters[0].Type is ByRefRef { Element: GenericParameterRef { IsMethod: true, Position: 0 } }
+            && m.ReturnType is ByRefRef { Element: GenericParameterRef { IsMethod: true, Position: 1 } });
+        return method is null ? null : new MethodRef(method, [], [from, to]);
+    }
 }

@@ -275,6 +275,7 @@ internal sealed partial class BodyBuilder
             }
         }
         public MethodRef? ExceptionConstructor(string fullName) => owner.Constructor(fullName);
+        public bool IsCurrent(MethodRef target) => target.Method == owner.analysis.Method.Method;
         public ManagedValue Hole(string reason, TypeRef? type) => owner.Hole(call.Address, reason, type);
 
         public bool InFault => owner.regions.Any(r => !r.IsCatch && r.Handler.Contains(block));

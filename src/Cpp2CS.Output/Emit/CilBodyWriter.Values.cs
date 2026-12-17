@@ -128,7 +128,11 @@ internal sealed partial class CilBodyWriter
             case IndirectValue { Address: AddressValue { Target: LocalValue or FieldValue or StaticFieldValue or ArgumentValue { Index: >= 0 } } location } i
                 when location.Target.Type.Equals(i.Type):
                 Value(location.Target); break;
-            case IndirectValue i: ValueFor(i.Address, new ByRefRef(i.Type)); il.Emit(OpCodes.Ldobj, TypeReference(i.Type)); break;
+            case IndirectValue i:
+                if (i.Address.Type is ByRefRef actual && !actual.Element.Equals(i.Type)
+                    && ReinterpretScalar(actual.Element) && ReinterpretScalar(i.Type)
+                    && TryEmitBitRead(i.Address, actual.Element, i.Type)) break;
+                ValueFor(i.Address, new ByRefRef(i.Type)); il.Emit(OpCodes.Ldobj, TypeReference(i.Type)); break;
             case ComposedValue c: Compose(c); break;
             case FieldValue f:
                 // 枚举的 value__ 是整个值的底层表示；以 ldobj 读取，避免 C# 泄漏不可访问的字段名。
@@ -350,6 +354,32 @@ internal sealed partial class CilBodyWriter
             Reinterpret(value.Type, value.Width == 32 ? types.Single : types.Double);
     }
 
+    private bool ReinterpretScalar(TypeRef type) =>
+        types.Kind(type) is TypeKind.Int or TypeKind.Bool or TypeKind.Float or TypeKind.Double;
+
+    /// <summary>
+    /// 同宽（或不同宽）标量按目标类型重读：优先 Unsafe.As 保持地址重解释；目标库没有 Unsafe.As 时同宽位型回退 BitConverter。
+    /// 读取时的地址已按原元素类型给出，不经只读字段的防御性副本。
+    /// </summary>
+    private bool TryEmitBitRead(ManagedValue address, TypeRef from, TypeRef to)
+    {
+        if (BitConversions.UnsafeAs(types, from, to) is { } conversion)
+        {
+            Value(address);
+            il.Emit(OpCodes.Call, MethodReference(conversion));
+            il.Emit(OpCodes.Ldobj, TypeReference(to));
+            return true;
+        }
+        if (types.Bits(from) == types.Bits(to) && BitConversions.Find(types, from, to) is { } bits)
+        {
+            ValueFor(address, new ByRefRef(from));
+            il.Emit(OpCodes.Ldobj, TypeReference(from));
+            il.Emit(OpCodes.Call, MethodReference(bits));
+            return true;
+        }
+        return false;
+    }
+
     private void Reinterpret(TypeRef from, TypeRef to)
     {
         if ((ManagedTypes.IsNativePointer(from) || from is ByRefRef) && ManagedTypes.IsNativePointer(to))
@@ -360,6 +390,15 @@ internal sealed partial class CilBodyWriter
         var fromFloat = types.Kind(from) is TypeKind.Float or TypeKind.Double;
         var toFloat = types.Kind(to) is TypeKind.Float or TypeKind.Double;
         if (fromFloat == toFloat) return;
+        if (BitConversions.UnsafeAs(types, from, to) is { } conversion)
+        {
+            var temporary = Temp(from);
+            il.Emit(OpCodes.Stloc, temporary);
+            il.Emit(OpCodes.Ldloca, temporary);
+            il.Emit(OpCodes.Call, MethodReference(conversion));
+            il.Emit(OpCodes.Ldobj, TypeReference(to));
+            return;
+        }
         il.Emit(OpCodes.Call, MethodReference(BitConversions.Find(types, from, to)
             ?? throw new NotSupportedException($"缺少同宽位重解释: {from} → {to}")));
     }

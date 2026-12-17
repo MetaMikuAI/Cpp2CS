@@ -15,6 +15,30 @@ internal sealed partial class CilBodyWriter
         if (index.Width == 64) il.Emit(OpCodes.Conv_I);
     }
 
+    private void EmitBitStore(IndirectValue target, ManagedValue value)
+    {
+        var actual = (ByRefRef)target.Address.Type;
+        if (BitConversions.UnsafeAs(types, actual.Element, target.Type) is { } conversion)
+        {
+            ValueFor(target.Address, new ByRefRef(actual.Element), copyReadonly: false);
+            il.Emit(OpCodes.Call, MethodReference(conversion));
+            ValueFor(value, target.Type);
+            il.Emit(OpCodes.Stobj, TypeReference(target.Type));
+            return;
+        }
+        if (types.Bits(actual.Element) == types.Bits(target.Type) && BitConversions.Find(types, target.Type, actual.Element) is { } bits)
+        {
+            ValueFor(target.Address, new ByRefRef(actual.Element), copyReadonly: false);
+            ValueFor(value, target.Type);
+            il.Emit(OpCodes.Call, MethodReference(bits));
+            il.Emit(OpCodes.Stobj, TypeReference(actual.Element));
+            return;
+        }
+        ValueFor(target.Address, new ByRefRef(target.Type), copyReadonly: false);
+        ValueFor(value, target.Type);
+        il.Emit(OpCodes.Stobj, TypeReference(target.Type));
+    }
+
     private void Statement(ManagedStatement statement)
     {
         statementAddress = statement.Address;
@@ -25,6 +49,10 @@ internal sealed partial class CilBodyWriter
                 ValueFor(i.Address, new ByRefRef(i.Type), copyReadonly: false);
                 var initialization = Instruction.Create(OpCodes.Initobj, TypeReference(i.Type));
                 il.Append(initialization); ExplicitInitializations.Add(initialization); break;
+            case ManagedStore { Target: IndirectValue i } s when i.Address.Type is ByRefRef actual && !actual.Element.Equals(i.Type)
+                && ReinterpretScalar(actual.Element) && ReinterpretScalar(i.Type):
+                EmitBitStore(i, s.Value);
+                break;
             case ManagedStore { Target: IndirectValue i } s:
                 ValueFor(i.Address, new ByRefRef(i.Type), copyReadonly: false); ValueFor(s.Value, i.Type); il.Emit(OpCodes.Stobj, TypeReference(i.Type)); break;
             // 结构体字段清零写成 ldflda; initobj，和 C# 编译器一样；反编译器认状态机清理被提升的局部时只认这个写法。
@@ -251,7 +279,8 @@ internal sealed partial class CilBodyWriter
                     expected = new ByRefRef(invocation.Method.DeclaringType);
                 else if (receiver.Type is not ByRefRef) expected = target.DeclaringType;
             }
-            ValueFor(receiver, expected);
+            // 引用类型上的只读实例字段作值类型方法接收者时，原生代码直接传字段地址，不建防御性副本。
+            ValueFor(receiver, expected, copyReadonly: ReadonlyReceiverNeedsCopy(receiver));
         }
         var formalRef = through is null ? target : invocation.Method;
         for (var i = 0; i < invocation.Arguments.Count; i++)

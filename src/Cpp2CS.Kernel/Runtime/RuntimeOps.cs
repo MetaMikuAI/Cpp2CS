@@ -65,6 +65,8 @@ public interface IRuntimeLowering
     /// <summary>当前语句位于 fault 处理块中。</summary>
     bool InFault { get; }
     MethodRef? ExceptionConstructor(string fullName);
+    /// <summary>目标方法是否就是正在恢复的方法自身（G9：合成调用不许指向自己）。</summary>
+    bool IsCurrent(MethodRef target);
     ManagedValue Hole(string reason, TypeRef? type);
     /// <summary>类指针所属的对象：对象偏移 0 处的读取（运行时布局中对象头的 klass）。</summary>
     Sym? ClassOwner(Sym klass);
@@ -190,6 +192,7 @@ public static class RuntimeOps
                     && m.Parameters[2].Type.Equals(m.Parameters[1].Type) && m.ReturnType.Equals(m.Parameters[1].Type));
                 if (definition is null) return false;
                 var method = new MethodRef(definition, [], [location.Type]);
+                if (c.IsCurrent(method)) return false;
                 var arguments = new ManagedValue[] { new AddressValue(location), c.Input(1), c.Input(2) };
                 c.Emit(new ManagedCall(c.Call.Address, new ManagedInvocation(method, null, arguments, false), c.Local(c.Result, location.Type)));
                 return true;
@@ -206,6 +209,7 @@ public static class RuntimeOps
             {
                 terminal = null;
                 if (c.Types.CorlibMethod("System.Reflection.Assembly", "GetExecutingAssembly") is not { Method.IsStatic: true } executing) return false;
+                if (c.IsCurrent(executing)) return false;
                 c.Emit(new ManagedCall(c.Call.Address, new ManagedInvocation(executing, null, [], false), c.Local(c.Result, executing.Method.ReturnType)));
                 return true;
             },
@@ -217,6 +221,7 @@ public static class RuntimeOps
             {
                 terminal = null;
                 if (c.Types.CorlibMethod("System.Threading.Thread", "MemoryBarrier") is not { Method.IsStatic: true } barrier) return false;
+                if (c.IsCurrent(barrier)) return false;
                 c.Emit(new ManagedCall(c.Call.Address, new ManagedInvocation(barrier, null, [], false), null));
                 return true;
             },
@@ -232,6 +237,7 @@ public static class RuntimeOps
                 if (c.ClassOperand is not { } owner) return false;
                 if (c.InitializesNext(owner)) return true;
                 if (c.Types.CorlibMethod("System.Runtime.CompilerServices.RuntimeHelpers", "RunClassConstructor", c.Types.RuntimeTypeHandle) is not { } run) return false;
+                if (c.IsCurrent(run)) return false;
                 c.Emit(new ManagedCall(c.Call.Address, new ManagedInvocation(run, null, [new TypeHandleValue(owner, c.Types.RuntimeTypeHandle, 64)], false), null));
                 return true;
             },
@@ -381,6 +387,7 @@ public static class RuntimeOps
                     || c.Types.CorlibMethod("System.Object", "GetType") is not { } getType
                     || c.Types.CorlibMethod("System.Type", "GetElementType") is not { } getElementType
                     || c.Types.CorlibMethod("System.Type", "IsInstanceOfType", c.Types.Object) is not { } isInstance) return false;
+                if (c.IsCurrent(getType) || c.IsCurrent(getElementType) || c.IsCurrent(isInstance)) return false;
                 var operand = c.Temporary(c.Types.Object);
                 var runtimeType = c.Temporary(getType.Method.ReturnType);
                 var elementType = c.Temporary(getElementType.Method.ReturnType);
@@ -450,7 +457,8 @@ public static class RuntimeOps
             Behavior = new(EffectKind.Allocate, ExceptionEffect.Any),
             Lower = (IRuntimeLowering c, out ManagedStatement? terminal) =>
             {
-                terminal = c.Op.Operand is string name && c.ExceptionConstructor(name) is { } ctor ? new ManagedThrow(c.Call.Address, new NewObjectValue(ctor, [])) : null;
+                terminal = c.Op.Operand is string name && c.ExceptionConstructor(name) is { } ctor && !c.IsCurrent(ctor)
+                    ? new ManagedThrow(c.Call.Address, new NewObjectValue(ctor, [])) : null;
                 return terminal is not null;
             },
         };
@@ -461,7 +469,7 @@ public static class RuntimeOps
             Lower = (IRuntimeLowering c, out ManagedStatement? terminal) =>
             {
                 terminal = null;
-                if (c.Op.Operand is not string name || c.ExceptionConstructor(name) is not { } ctor) return false;
+                if (c.Op.Operand is not string name || c.ExceptionConstructor(name) is not { } ctor || c.IsCurrent(ctor)) return false;
                 c.Emit(new ManagedAssignment(c.Call.Address, c.Local(c.Result, ctor.DeclaringType), new NewObjectValue(ctor, [])));
                 return true;
             },
@@ -527,6 +535,7 @@ public static class RuntimeOps
                 terminal = null;
                 if (c.Op.Operand is not "sincosf" || c.Arguments.Count != 1 || c.Call.Results.Length != 2
                     || c.Types.SinCosImport() is not { } method) return false;
+                if (c.IsCurrent(method)) return false;
                 var sine = c.Local(c.ResultAt(0), c.Types.Single);
                 var cosine = c.Local(c.ResultAt(1), c.Types.Single);
                 c.Emit(new ManagedCall(c.Call.Address, new(method, null,
@@ -546,6 +555,7 @@ public static class RuntimeOps
                 terminal = null;
                 if (c.Op.Operand is not string symbol || MathImportSignature.Find(symbol) is not { } signature
                     || c.Types.MathImport(symbol) is not { } method) return false;
+                if (c.IsCurrent(method)) return false;
                 var arguments = new List<ManagedValue>();
                 for (var i = 0; i < signature.Parameters.Length; i++)
                 {
