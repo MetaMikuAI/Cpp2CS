@@ -20,9 +20,10 @@ public sealed record CallShape(Call Call, IReadOnlyList<MethodRef> Candidates, M
 /// 按事实解析调用目标。直接调用的地址可能被多个方法共用（相同代码折叠），候选全部保留，由类型约束选择；
 /// 候选的机器签名不一致时签名为 null。
 /// </summary>
-public sealed class CallShapes(ProgramFacts facts, ManagedAbi abi, Func<ulong, Storage, bool> unused)
+public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, Storage, bool> unused)
 {
     public ProgramFacts Facts => facts;
+    public CallingConvention Convention => abi.Convention;
     private readonly Dictionary<ulong, (MethodRef[] Candidates, MachineSignature? Signature)> direct = [];
 
     public CallShape Of(Call call)

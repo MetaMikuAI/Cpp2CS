@@ -168,7 +168,7 @@ internal static class IdiomPipeline
 
     private static bool MathImports(IdiomState state)
     {
-        if (!MathImportNormalizer.Run(state.function, state.Fresh)) return false;
+        if (!MathImportNormalizer.Run(state.function, state.Fresh, state.facts.Abi.Convention)) return false;
         if (state.facts.Options.PromoteFrameSlots && FrameSlotPromotion.Run(state.function) > 0)
             SsaBuilder.Build(state.function, Dominators.Compute(state.function), s => s.Bank == Bank.Stack, state.owner.calls, state.owner.NativeCallees.Convention.StackPointer);
         return true;

@@ -199,8 +199,8 @@ public static partial class UnregisteredInference
                         if (block.Statements[i] is Return ret)
                             block.Statements[i] = ret with
                             {
-                                Pieces = new[] { 0, 1 }.Concat(Enumerable.Range(19, 11))
-                                .Select(r => new ReturnPiece(r * 8, new Read(Storage.Gpr(r), 64))).ToArray()
+                                Pieces = machine.Convention.IntegerResults.Concat(machine.Convention.PreservedIntegers)
+                                .Select(r => new ReturnPiece(r.Index * 8, new Read(r, 64))).ToArray()
                             };
                 var dominators = Dominators.Compute(function);
                 SsaBuilder.Build(function, dominators, s => s.Bank is Bank.Gpr or Bank.Vec or Bank.Flags or Bank.Temp, calls, machine.Convention.StackPointer);
@@ -216,7 +216,7 @@ public static partial class UnregisteredInference
                     {
                         if (!key.AddressPairs.TryGetValue(stmt.Address, out var source) || source != pages[use.Variable]) return Reject($"来源 0x{stmt.Address:x} {stmt} <- {use}");
                         var word = facts.Code.Word(stmt.Address)!.Value;
-                        if (use.Variable.Storage != Storage.Gpr(A64.Rn(word))) return Reject($"基址寄存器 0x{stmt.Address:x}");
+                        if (use.Variable.Storage != A64.BaseRegister(word)) return Reject($"基址寄存器 0x{stmt.Address:x}");
                         // STR 的值也可能恰好是页寄存器；只允许它出现在地址操作数中。
                         Expr? address = stmt switch
                         {

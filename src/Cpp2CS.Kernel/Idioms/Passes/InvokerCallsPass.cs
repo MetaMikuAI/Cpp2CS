@@ -28,7 +28,7 @@ internal static class InvokerCallsPass
         && owner.HelperOf(call) is null && !owner.facts.EntriesAt(target.Value).Any(e => e.Method is not null)
         && owner.facts.AdjustorTargets.At(target.Value) is null && owner.facts.Unregistered.At(target.Value) is null;
 
-    private static bool Run(MachineFunction function, IdiomRewriter.Defs defs, MethodRef? self, ManagedAbi abi, RuntimeStructLayout layout, Func<Call, bool> isConstrained, Func<Call, bool> unnamed,
+    private static bool Run(MachineFunction function, IdiomRewriter.Defs defs, MethodRef? self, IManagedAbi abi, RuntimeStructLayout layout, Func<Call, bool> isConstrained, Func<Call, bool> unnamed,
         Action<string, ulong, string>? reject)
     {
         Dictionary<Variable, Call>? lookups = null;
@@ -36,7 +36,7 @@ internal static class InvokerCallsPass
             for (var i = 0; i < block.Statements.Count; i++)
             {
                 if (block.Statements[i] is not Call { Op: null } call) continue;
-                Expr? Actual(int register) => call.ArgumentIndex(Storage.Gpr(register)) is var index && index >= 0 ? call.Arguments[index] : null;
+                Expr? Actual(int register) => call.ArgumentIndex(abi.Convention.IntegerArguments[register]) is var index && index >= 0 ? call.Arguments[index] : null;
                 Expr? Input(int register) => Actual(register) is { } input ? defs.Expand(input) : null;
                 Call? replacement = null;
                 // 约束类型在生成代码时已确定：直接调用实现方法，MethodInfo 位上是约束解析项（目标没有登记，由这一项指名）。
@@ -58,7 +58,7 @@ internal static class InvokerCallsPass
                         reject?.Invoke("invoker.signature", call.Address, "按址实参的大小未知");
                         continue;
                     }
-                    replacement = Unpacked(call, new(OpKind.InvokeConstrainedGeneric, constrained), constrained.Item2, location, slots, buffer);
+                    replacement = Unpacked(call, new(OpKind.InvokeConstrainedGeneric, constrained), constrained.Item2, location, slots, buffer, abi);
                 }
                 else if (call.Kind == CallKind.Indirect && defs.Expand(call.Target) is Load { Width: 64 } target
                     && SplitPass.Split(target.Address) is (var info, var invokerOffset)
@@ -87,7 +87,7 @@ internal static class InvokerCallsPass
                         reject?.Invoke("invoker.signature", call.Address, "按址实参的大小未知");
                         continue;
                     }
-                    replacement = Unpacked(call, new(dispatched ? OpKind.InvokeVirtualGeneric : OpKind.InvokeGeneric, method), method, Actual(2)!, arguments, output);
+                    replacement = Unpacked(call, new(dispatched ? OpKind.InvokeVirtualGeneric : OpKind.InvokeGeneric, method), method, Actual(2)!, arguments, output, abi);
                 }
                 if (replacement is null) continue;
                 var statements = new List<Stmt> { replacement };
@@ -101,7 +101,7 @@ internal static class InvokerCallsPass
     }
 
     /// <summary>某个实参是约束解析项，且该方法签名的 MethodInfo 正落在这个实参的寄存器上。</summary>
-    private static (TypeRef, MethodRef)? Constrained(Call call, IdiomRewriter.Defs defs, MethodRef? self, ManagedAbi abi)
+    private static (TypeRef, MethodRef)? Constrained(Call call, IdiomRewriter.Defs defs, MethodRef? self, IManagedAbi abi)
     {
         for (var i = 0; i < call.Arguments.Length && i < call.Sources.Length; i++)
             if (defs.Expand(call.Arguments[i]) is Symbol { Kind: SymbolKind.Constrained, Value: ValueTuple<TypeRef, MethodRef> constrained }
@@ -112,10 +112,10 @@ internal static class InvokerCallsPass
         return null;
     }
 
-    private static bool Unsized(MachineSignature signature) => signature.Indirections.Any(a => a.Size <= 0 && !ManagedAbi.SharedValue(a.Type is ByRefRef byRef ? byRef.Element : a.Type));
+    private static bool Unsized(MachineSignature signature) => signature.Indirections.Any(a => a.Size <= 0 && !SharedTypes.IsVariableSized(a.Type is ByRefRef byRef ? byRef.Element : a.Type));
 
     /// <summary>参数数组拆成逐槽读取；结果写入返回存储，方法实体占 MethodInfo 的位置。</summary>
-    private static Call Unpacked(Call call, RuntimeOp op, MethodRef method, Expr receiver, Expr arguments, Expr output)
+    private static Call Unpacked(Call call, RuntimeOp op, MethodRef method, Expr receiver, Expr arguments, Expr output, IManagedAbi abi)
     {
         var entity = new Symbol(SymbolKind.Method, method);
         var inputs = new List<Expr>();
@@ -124,12 +124,17 @@ internal static class InvokerCallsPass
             inputs.Add(new Load(Offset(arguments, parameter * 8), 64));
         inputs.Add(entity);
         if (!ManagedTypes.IsVoid(method.Method.ReturnType)) inputs.Add(output);
+        var invoker = abi.Invoker(method);
+        var sources = invoker.Arguments.SelectMany(a => a.Pieces).Select(p => p.Register)
+            .Concat(invoker.MethodInfo is { } info ? [info.Register] : [])
+            .Concat(invoker.Return is { } returned ? returned.Pieces.Select(p => p.Register) : [])
+            .ToArray();
         return call with
         {
             Op = op,
             Target = entity,
             Arguments = inputs.ToArray(),
-            Sources = Enumerable.Range(0, inputs.Count).Select(Storage.Gpr).ToArray(),
+            Sources = sources,
             Results = [],
             Defines = [],
             StackPointer = null,

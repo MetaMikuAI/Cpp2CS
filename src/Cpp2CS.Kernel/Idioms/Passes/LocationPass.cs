@@ -13,9 +13,10 @@ internal static class LocationPass
             places.Add($"slot:0x{slot:x}");
         // 删去的槽位读取没有经过符号化，仍是对槽位地址的读取
         var slotLoad = places.Count > 0 ? new Load(Expr.C(state.symbolSlots[(Symbol)expanded], 64), 64) : null;
-        for (var i = 0; i < 31; i++)
-            if (state.ReachingBefore(head, start, Storage.Gpr(i)) is { } v && state.defs.Expand(new Use(v, 64)) is var e && (e == expanded || e == slotLoad))
-                places.Add($"x{i}");
+        var convention = state.facts.Abi.Convention;
+        foreach (var register in convention.GeneralRegisters)
+            if (state.ReachingBefore(head, start, register) is { } v && state.defs.Expand(new Use(v, 64)) is var e && (e == expanded || e == slotLoad))
+                places.Add($"x{register.Index}");
         return places.Count == 0 ? null : string.Join("+", places);
     }
 }

@@ -14,9 +14,9 @@ namespace Cpp2CS.Idioms;
 internal static class StackBoxingPass
 {
     internal static bool StackBoxing(this IdiomState state) =>
-        Run(state.function, state.owner.CallEffects, state.owner.Shapes.Of, state.owner.abi.Size, state.Fresh, state.facts.RuntimeLayout);
+        Run(state.function, state.owner.CallEffects, state.owner.Shapes.Of, state.owner.abi.Size, state.Fresh, state.facts.RuntimeLayout, state.facts.Abi.Convention);
 
-    internal static bool Run(MachineFunction function, IFrameCallEffects effects, Func<Call, CallShape> shapes, Func<TypeRef, int> size, Func<Variable> fresh, RuntimeStructLayout layout)
+    internal static bool Run(MachineFunction function, IFrameCallEffects effects, Func<Call, CallShape> shapes, Func<TypeRef, int> size, Func<Variable> fresh, RuntimeStructLayout layout, CallingConvention convention)
     {
         FrameModel? model = null;
         var changed = false;
@@ -42,7 +42,7 @@ internal static class StackBoxingPass
                 block.Statements.Insert(i++, new Call(call.Address, CallKind.Direct, Expr.C(0, 64))
                 {
                     Op = new(OpKind.Box, type), Arguments = [header, new FrameAddress(frame + layout.ObjectHeaderSize)],
-                    Sources = [Storage.Gpr(0), Storage.Gpr(1)], Results = [result.Storage], Defines = [result],
+                    Sources = [convention.IntegerArguments[0], convention.IntegerArguments[1]], Results = [result.Storage], Defines = [result],
                 });
                 var arguments = call.Arguments.ToArray();
                 arguments[receiver] = new Use(result, 64);

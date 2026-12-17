@@ -1,10 +1,6 @@
 
 namespace Cpp2CS.Facts;
 
-/// <summary>栈参数相对调用时 SP 的位置；Indirect 为大值类型副本的指针，而非值本身。</summary>
-public sealed record StackAbiValue(int Index, TypeRef Type, int Offset, int Size, bool Indirect);
-public sealed record StackAbiSignature(StackAbiValue[] Parameters, int? MethodInfoOffset, int Size);
-
 public sealed partial class ManagedAbi
 {
     public AbiPiece[] StackPieces(StackAbiValue value)

@@ -30,7 +30,7 @@ public sealed partial class UnregisteredMethods : IUnregisteredFacts
         _ => true,
     };
 
-    internal static AbiSignature? ClassifyInstance(MethodRef method, ManagedAbi abi)
+    internal static AbiSignature? ClassifyInstance(MethodRef method, IManagedAbi abi)
     {
         bool Known(TypeRef type, HashSet<TypeDef> path) => type switch
         {
@@ -57,7 +57,7 @@ public sealed partial class UnregisteredMethods : IUnregisteredFacts
     };
 
     /// <summary>每次只接受隐藏参数位置上的完整 Method 符号，不从其他参数或表达式子项猜实例。</summary>
-    public static MethodRef? Resolve(UnregisteredMethod identity, Call call, Func<Expr, Expr> expand, ManagedAbi abi, out string reason)
+    public static MethodRef? Resolve(UnregisteredMethod identity, Call call, Func<Expr, Expr> expand, IManagedAbi abi, out string reason)
     {
         reason = "MethodInfo 在栈上";
         if (identity.Abi.MethodInfo is not { } hidden) return null;

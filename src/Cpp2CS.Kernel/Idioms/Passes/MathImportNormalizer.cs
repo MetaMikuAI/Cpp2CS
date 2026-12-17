@@ -15,7 +15,7 @@ internal static class MathImportNormalizer
         return new Select(new Compare(Cond.FEq, input, integral), signedZero, new Binary(BinOp.FSub, input, integral, 64), 64);
     }
 
-    internal static bool Run(MachineFunction function, Func<Variable> fresh)
+    internal static bool Run(MachineFunction function, Func<Variable> fresh, CallingConvention convention)
     {
         var changed = false;
         foreach (var block in function.Blocks)
@@ -49,7 +49,7 @@ internal static class MathImportNormalizer
                     {
                         Op = new(OpKind.ImportOutPair, "sincosf"),
                         Arguments = [Fold.Convert(ConvKind.Truncate, angle, 32)],
-                        Sources = [Storage.Vec(0)],
+                        Sources = [convention.FloatArguments[0]],
                         Results = [sin.Storage, cos.Storage],
                         Defines = [sin, cos]
                     };
@@ -64,7 +64,7 @@ internal static class MathImportNormalizer
                         Kind: CallKind.Direct, Op: { Kind: OpKind.Import, Operand: "modf" },
                         Arguments: [FrameAddress { Offset: < 0 } frame, var operand],
                         Results: [var register], Defines: [{ } result]
-                    } call || register != Storage.Vec(0)
+                    } call || register != convention.FloatResults[0]
                     || frame.Offset + 8 > 0 || operand.Width < 64) continue;
                 var input = fresh(); var integral = fresh();
                 var value = new Use(input, 64); var integer = new Use(integral, 64);

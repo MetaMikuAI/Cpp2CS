@@ -35,7 +35,7 @@ internal static class DispatchResolution
                 { Kind: OpKind.CallMethodPointer } => MethodPointer(values.Operands(call)[0]),
                 { Kind: OpKind.CallDelegate, Operand: MethodRef invoke } => invoke,
                 { Kind: OpKind.CallInterface, Operand: ValueTuple<object?, int> { Item1: DefinitionRef itf } pair } => Slot(itf, pair.Item2, interfaceOnly: true),
-                { Kind: OpKind.CallVirtual, Operand: int slot } when Receiver(call, values) is { } receiver => VirtualSlot(oracle.TypeOf(receiver), slot, oracle.Types, oracle.Substitute),
+                { Kind: OpKind.CallVirtual, Operand: int slot } when Receiver(call, values, oracle) is { } receiver => VirtualSlot(oracle.TypeOf(receiver), slot, oracle.Types, oracle.Substitute),
                 _ => null,
             };
             if (method is not null) targets.Add(call.Site, method);
@@ -63,13 +63,13 @@ internal static class DispatchResolution
         if (oracle.Decompose(target.Address) is (ResultSym { Site: Call { Op: { Kind: OpKind.ResolveGenericVirtual, Operand: MethodRef generic } } }, var methodPointerOffset, null, _) && methodPointerOffset == oracle.Layout.MethodVirtualPointer)
             return generic;
         return oracle.Decompose(target.Address) is (_, var offset, null, _) && offset >= oracle.Layout.ClassVtable
-            && (offset - oracle.Layout.ClassVtable) % oracle.Layout.VirtualInvokeDataSize == 0 && Receiver(call, values) is { } receiver
+            && (offset - oracle.Layout.ClassVtable) % oracle.Layout.VirtualInvokeDataSize == 0 && Receiver(call, values, oracle) is { } receiver
             ? oracle.VirtualMethod(target, receiver) : null;
     }
 
-    private static Sym? Receiver(Call call, ValueModel values)
+    private static Sym? Receiver(Call call, ValueModel values, TypeOracle oracle)
     {
-        var position = Array.IndexOf(call.Sources, Storage.Gpr(0));
+        var position = Array.IndexOf(call.Sources, oracle.Convention.IntegerArguments[0]);
         return position < 0 ? null : values.Operands(call)[1 + position];
     }
 

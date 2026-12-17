@@ -1,3 +1,4 @@
+using Cpp2CS.Facts;
 using Cpp2CS.Ir;
 using Cpp2CS.Machine.Flow;
 
@@ -14,12 +15,20 @@ internal static class ContractChecks
         public CodeRegion RegionOf(ulong address) => CodeRegion.Other;
     }
 
+    private sealed class EmptyLayouts : ITypeLayouts
+    {
+        public TypeLayout? Of(DefinitionRef type) => null;
+        public (int Size, int Alignment) SizeAndAlignment(TypeRef type) => (0, 1);
+        public (int Size, int Alignment)? TrySizeAndAlignment(TypeRef type) => null;
+    }
+
     public static int Run()
     {
         var check = new Assertions();
         CheckDataLayouts(check);
         CheckArm64Convention(check);
         CheckSignatures(check);
+        CheckManagedAbi(check);
         return check.Finish("平台合同");
     }
 
@@ -88,6 +97,10 @@ internal static class ContractChecks
         check.Equal(0, convention.PreservedVectors.Count, "ARM64 保留向量寄存器");
         check.True(convention.IntegerArguments.SequenceEqual(Enumerable.Range(0, 8).Select(Storage.Gpr)), "ARM64 整数实参寄存器");
         check.True(convention.FloatArguments.SequenceEqual(Enumerable.Range(0, 8).Select(Storage.Vec)), "ARM64 浮点实参寄存器");
+        check.True(convention.UnboundReceiver is { Width: 64, Offset: 0 } unbound && unbound.Register == Storage.Gpr(0) && unbound.Register == convention.IntegerArguments[0],
+            "ARM64 未绑定接收者位置");
+        check.True(convention.GeneralRegisters.Count == 31 && convention.GeneralRegisters.All(r => r.Bank == Bank.Gpr)
+            && convention.GeneralRegisters.Select(r => r.Index).SequenceEqual(Enumerable.Range(0, 31)), "ARM64 通用寄存器为 x0..x30 共 31 个");
         check.True(convention.IndirectResult == Storage.Gpr(8), "ARM64 返回缓冲区寄存器");
         check.True(convention.IntegerResults.SequenceEqual([Storage.Gpr(0), Storage.Gpr(1)]), "ARM64 整数结果寄存器");
         check.True(convention.FloatResults.SequenceEqual(Enumerable.Range(0, 4).Select(Storage.Vec)), "ARM64 浮点结果寄存器");
@@ -154,6 +167,25 @@ internal static class ContractChecks
         check.True(positional.PreservedIntegers.SequenceEqual([Storage.Gpr(6), Storage.Gpr(7), Storage.Gpr(8), Storage.Gpr(9)])
             && positional.PreservedVectors.SequenceEqual([Storage.Vec(6), Storage.Vec(7), Storage.Vec(8), Storage.Vec(9)]),
             "保留寄存器事实保留");
+    }
+
+    private static void CheckManagedAbi(Assertions check)
+    {
+        var machine = new Arm64Machine(new EmptyCodeMap());
+        var layout = TargetDataLayout.ElfArm64;
+        var runtimeLayout = RuntimeLayoutTable.Get(layout);
+        var abi = new ManagedAbi(new EmptyLayouts(), runtimeLayout, layout, machine.Convention);
+        check.True(abi is IManagedAbi, "ManagedAbi 实现 IManagedAbi");
+        check.True(ReferenceEquals(abi.DataLayout, layout), "ManagedAbi 暴露目标数据布局");
+        check.True(ReferenceEquals(abi.Convention, machine.Convention), "ManagedAbi 暴露调用约定");
+        IManagedAbi contract = abi;
+        check.Equal(ValueKind.Void, contract.Kind(new PrimitiveRef("void")), "IManagedAbi.Kind 识别 void");
+        check.Equal(ValueKind.Integer, contract.Kind(new ByRefRef(new PrimitiveRef("void"))), "IManagedAbi.Kind 识别引用类别");
+        check.Equal(-1, contract.Size(new PrimitiveRef("void")), "IManagedAbi.Size 无布局时为 -1");
+        check.True(contract.ClassifyReturn(new PrimitiveRef("void"), out var problem) is null && problem is null, "IManagedAbi.ClassifyReturn 识别 void");
+        var defaults = new ManagedAbi(new EmptyLayouts(), runtimeLayout);
+        check.True(ReferenceEquals(defaults.DataLayout, TargetDataLayout.ElfArm64) && defaults.Convention.StackPointer == Storage.Gpr(31),
+            "ManagedAbi 默认布局与 ARM64 调用约定");
     }
 
     private static CallingConvention PositionalConvention() => new()

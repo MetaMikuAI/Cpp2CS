@@ -7,7 +7,7 @@ namespace Cpp2CS.Idioms;
 /// <summary>AAPCS64 栈上传入的标量、聚合分片及隐藏 MethodInfo：只读且不传址时改写成入口 SSA 值。</summary>
 internal static class StackInputNormalizer
 {
-    public static bool Run(MachineFunction function, ManagedAbi abi, AbiSignature[] signatures, out int? methodInfoOffset)
+    public static bool Run(MachineFunction function, IManagedAbi abi, AbiSignature[] signatures, out int? methodInfoOffset)
     {
         methodInfoOffset = null;
         if (signatures.Length == 0) return false;

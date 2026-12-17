@@ -7,7 +7,7 @@ namespace Cpp2CS.Idioms;
 /// <summary>接口查找的快慢路径均产生同一接收者的 VirtualInvokeData；只证明尾调用，不删除原始输入读取。</summary>
 internal static class InterfaceTailProof
 {
-    public static HashSet<Call> Find(MachineFunction function, Func<Call, bool> isLookup, RuntimeStructLayout layout)
+    public static HashSet<Call> Find(MachineFunction function, Func<Call, bool> isLookup, RuntimeStructLayout layout, CallingConvention convention)
     {
         var statements = function.Blocks.SelectMany(b => b.Statements).ToArray();
         var tails = statements.OfType<Call>().Where(c => c is { Kind: CallKind.TailIndirect, Op: null }).ToArray();
@@ -15,7 +15,7 @@ internal static class InterfaceTailProof
         var definitions = statements.OfType<Define>().ToDictionary(d => d.Target, d => d.Value);
         var phis = statements.OfType<Phi>().ToDictionary(p => p.Target);
         var lookups = statements.OfType<Call>().Where(c => c.Arguments.Length == 3 && c.Defines.Length == 1
-            && c.Results is [var result] && result == Storage.Gpr(0) && isLookup(c)).ToDictionary(c => c.Defines[0]);
+            && c.Results is [var result] && result == convention.IntegerResults[0] && isLookup(c)).ToDictionary(c => c.Defines[0]);
         var proven = new HashSet<Call>(ReferenceEqualityComparer.Instance);
         Expr Expand(Expr value, int depth = 32) => depth == 0 ? value : Fold.Simplify(ExprMap.Map(value,
             e => e is Use use && definitions.TryGetValue(use.Variable, out var source) && use.Width <= source.Width

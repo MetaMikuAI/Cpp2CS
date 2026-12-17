@@ -171,7 +171,7 @@ internal sealed partial class BodyBuilder
                 {
                     var element = type is ByRefRef byRef ? byRef.Element : type;
                     // 不透明值没有固定位宽，只按位置定位。
-                    var elementBits = ManagedAbi.SharedValue(element) ? -1 : types.Kind(element) == TypeKind.Struct ? types.Size(element) * 8 : Math.Max(8, Width(element));
+                    var elementBits = SharedTypes.IsVariableSized(element) ? -1 : types.Kind(element) == TypeKind.Struct ? types.Size(element) * 8 : Math.Max(8, Width(element));
                     if (SymTable.Resolve(content) is LocalSym escaped && analysis.Memory.Find(escaped.Space, escaped.Offset, 1) is { Promoted: false })
                         return oracle.Locate(escaped, elementBits) is { } escapedLocation
                             ? new AddressValue(LocationValue(escapedLocation, call.Address)) : Hole(call.Address, $"调用 ref 实参指向的可寻址局部 {escaped}", type);

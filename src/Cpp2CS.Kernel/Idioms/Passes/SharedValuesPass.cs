@@ -180,20 +180,21 @@ internal static class SharedValuesPass
     /// <summary>经 FieldInfo 写字段的模板展开成字段地址加写入，之后与内联的形式相同。</summary>
     private static bool FieldWrites(IdiomState state)
     {
+        var convention = state.facts.Abi.Convention;
         var changed = false;
         foreach (var block in state.function.Blocks)
             for (var i = 0; i < block.Statements.Count; i++)
             {
                 if (block.Statements[i] is not Call { Op: null, Target: Const target, Kind: CallKind.Direct or CallKind.Tail } call
                     || SharedFieldTemplates.WriteWidth(state.facts, target.Value) is not (var width and not 0)) continue;
-                Expr? Argument(int register) => call.ArgumentIndex(Storage.Gpr(register)) is >= 0 and var at ? call.Arguments[at] : null;
+                Expr? Argument(int register) => call.ArgumentIndex(convention.IntegerArguments[register]) is >= 0 and var at ? call.Arguments[at] : null;
                 if (Argument(0) is not { } receiver || Argument(1) is not { } field || Argument(2) is not { } value) continue;
                 var address = state.Fresh();
                 var writes = new List<Stmt>
                 {
                     new Call(call.Address, CallKind.Direct, Expr.C(0, 64))
                     {
-                        Op = new(OpKind.FieldAddress, null), Arguments = [receiver, field], Sources = [Storage.Gpr(0), Storage.Gpr(1)],
+                        Op = new(OpKind.FieldAddress, null), Arguments = [receiver, field], Sources = [convention.IntegerArguments[0], convention.IntegerArguments[1]],
                         Results = [address.Storage], Defines = [address],
                     },
                 };
@@ -202,7 +203,7 @@ internal static class SharedValuesPass
                     writes.Add(new Call(call.Address, CallKind.Direct, Expr.C(0, 64))
                     {
                         Op = new(OpKind.Import, "memcpy"), Arguments = [new Use(address, 64), value, size],
-                        Sources = [Storage.Gpr(0), Storage.Gpr(1), Storage.Gpr(2)],
+                        Sources = [convention.IntegerArguments[0], convention.IntegerArguments[1], convention.IntegerArguments[2]],
                     });
                 else continue;
                 // 模板返回 void，原调用保守定义的寄存器只是被破坏，后续调用仍按寄存器状态引用它们。

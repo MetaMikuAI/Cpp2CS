@@ -23,6 +23,7 @@ internal sealed partial class NativeMethodFacts
     internal (MethodRef Method, int Depth, bool Inlined)? CleanupThunk(ulong address, TypeDef type)
     {
         if (cleanupThunks.TryGetValue((address, type), out var cached)) return cached;
+        var convention = facts.Abi.Convention;
         (MethodRef, int, bool)? result = null;
         if (type.GenericParameters.Count == 0 && facts.Helpers.At(address)?.Kind == HelperKind.Unknown
             && facts.Code.At(address) is { Size: <= 64 } range && range.Start == address
@@ -43,7 +44,7 @@ internal sealed partial class NativeMethodFacts
                 !m.Method.IsStatic && m.Method.Owner == type && m.Method.Parameters.Count == 0 && m.Method.GenericParameters.Count == 0
                 && ManagedTypes.IsVoid(m.Method.ReturnType)).ToArray();
             if (depth is > 0 and <= 3 && chain.Length == depth && block.Statements.Count == depth + 1
-                && value is Use { Variable.Version: 0 } input && input.Variable.Storage == Storage.Gpr(0) && candidates is [var callee])
+                && value is Use { Variable.Version: 0 } input && input.Variable.Storage == convention.IntegerArguments[0] && candidates is [var callee])
                 result = (callee, depth, false);
         }
         if (result is not null) return cleanupThunks[(address, type)] = result;
@@ -52,7 +53,7 @@ internal sealed partial class NativeMethodFacts
             var receiver = thunk.Receiver;
             var depth = 0;
             while (receiver is Load { Width: 64 } load && depth < 3) { receiver = load.Address; depth++; }
-            if (depth > 0 && receiver is Use { Variable.Version: 0 } input && input.Variable.Storage == Storage.Gpr(0))
+            if (depth > 0 && receiver is Use { Variable.Version: 0 } input && input.Variable.Storage == convention.IntegerArguments[0])
             {
                 var candidates = type.Methods.Where(m => !m.IsStatic && m.Parameters.Count == 0 && ManagedTypes.IsVoid(m.ReturnType)
                     && m.Address != 0 && m.GenericParameters.Count == 0 && Dispatch(m.Address, type) is { } dispatch

@@ -80,7 +80,7 @@ public sealed record RuntimeOpRule(OpKind Kind)
 {
     public Func<Call, IReadOnlyList<int>>? ResultWidths { get; init; }
     public Func<Call, IRuntimeTyping, TypeRef?>? ResultType { get; init; }
-    public Func<Call, ManagedAbi, IEnumerable<PointerEffect>>? PointerEffects { get; init; }
+    public Func<Call, IManagedAbi, IEnumerable<PointerEffect>>? PointerEffects { get; init; }
     public EffectSummary Behavior { get; init; } = EffectSummary.Unknown;
     public Func<Call, IReadOnlyList<Sym>, IRuntimeTyping, IReadOnlyList<RuntimeInput>>? Inputs { get; init; }
     public RuntimeLowering? Lower { get; init; }

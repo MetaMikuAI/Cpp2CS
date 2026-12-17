@@ -27,7 +27,7 @@ internal sealed partial class NativeMethodFacts(ProgramFacts facts, FunctionLift
             var calls = statements.OfType<Call>().ToArray();
             static bool OnFrame(Expr address) => address is FrameAddress || address is Binary { Op: BinOp.Add, Left: FrameAddress, Right: Const };
             if (calls is [{ Target: Const called, Kind: CallKind.Tail or CallKind.Direct } call] && called.Value == target
-                && call.Arguments.FirstOrDefault() is Use { Variable: { Version: 0 } self } && self.Storage == Storage.Gpr(0)
+                && call.Arguments.FirstOrDefault() is Use { Variable: { Version: 0 } self } && self.Storage == facts.Abi.Convention.IntegerArguments[0]
                 && statements.All(s => s is Define or Phi or Nop or Jump or Return or Call || s is Store store && OnFrame(store.Target)))
                 result = constructor;
         }

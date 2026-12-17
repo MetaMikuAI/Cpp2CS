@@ -70,7 +70,7 @@ internal sealed partial class StructAbi
             .Select(p => (Expr)new Read(p.Register, p.Width)).ToArray();
         var lifted = inputLifter.Lift(entry, returned.Length == 0 ? null : new Intrinsic("return", returned, 64), simplify: false);
         var tails = InterfaceTailProof.Find(lifted.Function, c => c is { Kind: CallKind.Direct or CallKind.Tail, Target: Const target }
-            && index.Facts.Helpers.At(target.Value)?.Kind == HelperKind.InterfaceLookup && index.Facts.Code.RegionOf(target.Value) != CodeRegion.Managed, index.Facts.RuntimeLayout);
+            && index.Facts.Helpers.At(target.Value)?.Kind == HelperKind.InterfaceLookup && index.Facts.Code.RegionOf(target.Value) != CodeRegion.Managed, index.Facts.RuntimeLayout, index.Facts.Abi.Convention);
         return nativeInputReads[entry] = NativeInputs.Reads(lifted, index.Facts.RuntimeLayout,
             (call, register) => call is { Op: null, Kind: CallKind.Direct or CallKind.Tail, Target: Const target }
                 && NativeInputReads(target.Value) is { } inputs && !inputs.Contains(register), tails.Contains);

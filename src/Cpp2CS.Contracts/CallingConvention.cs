@@ -51,6 +51,8 @@ public sealed class CallingConvention
     public IReadOnlyList<Storage> PreservedVectors { get; init; } = [];
     public required Storage[] IntegerArguments { get; init; }
     public required Storage[] FloatArguments { get; init; }
+    /// <summary>实例方法未绑定接收者的位置；没有统一约定时为 null。</summary>
+    public AbiPiece? UnboundReceiver { get; init; }
     /// <summary>大结构返回值的专用地址寄存器（无专用寄存器而走首个整数参数时为 null）。</summary>
     public Storage? IndirectResult { get; init; }
     public required Storage[] IntegerResults { get; init; }
@@ -59,6 +61,28 @@ public sealed class CallingConvention
     public required Storage[] Clobbered { get; init; }
     /// <summary>调用后仅低 64 位保留的向量寄存器。</summary>
     public Storage[] LowHalfPreserved { get; init; } = [];
+
+    private IReadOnlyList<Storage>? generalRegisters;
+
+    /// <summary>调用约定涉及的通用寄存器：汇总实参/结果/间接结果/破坏/保留寄存器及帧指针、返回链接，排除栈指针，去重并按编号升序。</summary>
+    public IReadOnlyList<Storage> GeneralRegisters => generalRegisters ??= CollectGeneralRegisters();
+
+    private IReadOnlyList<Storage> CollectGeneralRegisters()
+    {
+        var indices = new SortedSet<int>();
+        void Add(Storage register)
+        {
+            if (register.Bank == Bank.Gpr && register != StackPointer) indices.Add(register.Index);
+        }
+        foreach (var register in IntegerArguments) Add(register);
+        foreach (var register in IntegerResults) Add(register);
+        if (IndirectResult is { } indirect) Add(indirect);
+        foreach (var register in Clobbered) Add(register);
+        foreach (var register in PreservedIntegers) Add(register);
+        if (FramePointer is { } frame) Add(frame);
+        if (ReturnLink is { } link) Add(link);
+        return indices.Select(Storage.Gpr).ToArray();
+    }
 
     /// <summary>按 C 原型的实参与返回类别换算寄存器签名（支持分槽与按位置共享槽两种 ABI；超出寄存器槽的参数经栈传递）。</summary>
     public CallSignature CCallSignature(ReadOnlySpan<CArgKind> parameters, CArgKind returnKind, string source)

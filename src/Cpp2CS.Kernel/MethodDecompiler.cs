@@ -36,7 +36,7 @@ public sealed class MethodDecompiler
     private readonly ManagedTypes types;
     private readonly FunctionLifter lifter;
     private readonly IdiomRewriter rewriter;
-    private readonly ManagedAbi abi;
+    private readonly IManagedAbi abi;
     private readonly CallShapes shapes;
     private readonly NativeMethodFacts native;
     /// <summary>已完成的恢复，可以跨线程共用：没有读到递归截断的结果只取决于方法和入口，与恢复的线程和次序无关。</summary>
@@ -54,7 +54,7 @@ public sealed class MethodDecompiler
         this.finished = finished ?? [];
         lifter = new FunctionLifter(facts) { InlinesClosures = true };
         rewriter = new IdiomRewriter(facts) { RecordFilter = _ => false, RecoverUnusedInputs = true };
-        abi = new ManagedAbi(facts.Layouts, facts.RuntimeLayout);
+        abi = facts.Abi;
         shapes = new CallShapes(facts, abi, rewriter.UnusedInput);
         native = new NativeMethodFacts(facts, lifter, rewriter);
     }
@@ -265,7 +265,7 @@ public sealed class MethodDecompiler
             return RecoveryDiagnostics.Fail(entry, $"L2 {idioms.Errors[0]}", rule: "Prepare");
         GenericContext.Instantiate(function, method);
         CleanupCalls.Run(function, address => facts.Helpers.At(address)?.Kind == HelperKind.Unknown
-            ? native.CleanupThunk(address, method.Method.Owner) : null);
+            ? native.CleanupThunk(address, method.Method.Owner) : null, abi.Convention);
         ExceptionNormalization.Run(function, ExceptionFacts.WrapperWithoutDestructor(facts.Checks));
         var environment = new MethodEnvironment(method, signature, shapes);
         var splits = PathSplitting.Run(function, f => ValueModel.Build(f, environment),
@@ -274,7 +274,7 @@ public sealed class MethodDecompiler
         // 分派在内存提升之前解析，使经指针的调用效果有签名可依。
         var preliminary = ValueModel.Build(function, environment);
         // 路径拆分后才唯一确定的接收者。
-        if (StackBoxingPass.Run(function, new CallMemoryEffects(environment.Shape, abi), environment.Shape, abi.Size, FreshTemporaries(function), facts.RuntimeLayout))
+        if (StackBoxingPass.Run(function, new CallMemoryEffects(environment.Shape, abi), environment.Shape, abi.Size, FreshTemporaries(function), facts.RuntimeLayout, abi.Convention))
             preliminary = ValueModel.Build(function, environment);
         DispatchResolution.Run(function, preliminary, new TypeOracle(types, facts, method, environment.Shape, preliminary));
         // 每轮从稳定输入构建分析图，只累积已证明的调用目标，不回滚生产语句和 SSA。

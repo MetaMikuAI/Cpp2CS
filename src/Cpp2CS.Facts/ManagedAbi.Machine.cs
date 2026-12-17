@@ -1,48 +1,6 @@
 using System.Reflection;
-using Cpp2CS.Ir;
 
 namespace Cpp2CS.Facts;
-
-/// <summary>经指针实参对被指内存的访问。</summary>
-[Flags]
-
-/// <summary>托管值跨调用边界的方式。</summary>
-public enum Transfer : byte
-{
-    /// <summary>值本身位于 Pieces（寄存器或栈槽）中。</summary>
-    Value,
-    /// <summary>Pieces[0] 是值副本的地址（大结构体、完全共享的类型参数）；被调用者只读这份副本。</summary>
-    Copy,
-    /// <summary>Pieces[0] 是调用者存储的地址（ref/out/in 参数、值类型的 this）。</summary>
-    Reference,
-    /// <summary>Pieces[0] 是结果缓冲区的地址；被调用者写入返回值。</summary>
-    ResultBuffer,
-}
-
-/// <summary>
-/// 一个 IL 值在机器上的位置。Index：-1 为 this，0.. 为参数，<see cref="MachineSignature.ReturnIndex"/> 为返回值。
-/// Pieces 的 Register 为寄存器，或相对调用时 SP（被调用者入口 SP）的栈槽 <see cref="Storage.Slot"/>；
-/// Piece.Offset 是该片在值中的字节偏移。Size 为值（或被指内存）的字节数，未知为 -1。
-/// </summary>
-public sealed record MachineValue(int Index, TypeRef Type, Transfer Transfer, AbiPiece[] Pieces, int Size, MemoryAccess Access)
-{
-    /// <summary>经指针传递时指针所在的位置。</summary>
-    public AbiPiece? Pointer => Transfer == Transfer.Value ? null : Pieces[0];
-}
-
-/// <summary>托管方法的完整机器签名：寄存器与栈上的实参、返回值、隐藏的 MethodInfo，以及经指针实参的内存效果。</summary>
-public sealed record MachineSignature(MachineValue[] Arguments, MachineValue? Return, AbiPiece? MethodInfo, int StackSize)
-{
-    public const int ReturnIndex = int.MaxValue;
-    /// <summary>隐藏的 MethodInfo 实参在内存效果中的值编号。</summary>
-    public const int MethodInfoIndex = int.MinValue;
-
-    public MachineValue? This => Arguments.FirstOrDefault(a => a.Index == -1);
-
-    /// <summary>调用读取或写出被指内存的全部值（含结果缓冲区）。</summary>
-    public IEnumerable<MachineValue> Indirections => Return is { Transfer: Transfer.ResultBuffer } ret
-        ? Arguments.Where(a => a.Transfer != Transfer.Value).Append(ret) : Arguments.Where(a => a.Transfer != Transfer.Value);
-}
 
 public sealed partial class ManagedAbi
 {

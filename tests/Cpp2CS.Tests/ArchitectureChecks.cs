@@ -200,7 +200,7 @@ internal static class ArchitectureChecks
             MachineFunction.AddEdge(left, last); MachineFunction.AddEdge(right, last);
             var function = new MachineFunction { Entry = 0, Range = new(0, 32, CodeRegion.Managed, default), Blocks = [entry, left, right, last] };
             CallShape Shape(Call c) => new(c, ReferenceEquals(c, call) ? [method] : [], ReferenceEquals(c, call) ? abi.Machine(method, out _) : null);
-            var changed = StackBoxingPass.Run(function, new CallMemoryEffects(Shape, abi), Shape, _ => 4, () => new(Storage.Temp(800), 1), facts.RuntimeLayout);
+            var changed = StackBoxingPass.Run(function, new CallMemoryEffects(Shape, abi), Shape, _ => 4, () => new(Storage.Temp(800), 1), facts.RuntimeLayout, facts.Abi.Convention);
             return changed && last.Statements.OfType<Call>().Any(c => c.Op?.Kind == OpKind.Box
                 && c.Arguments[1] == new FrameAddress(-16)) && last.Statements.OfType<Store>().Count() >= 2;
         }
@@ -1633,7 +1633,7 @@ internal static class ArchitectureChecks
         };
         var block = new Block(0) { Statements = [call, new Return(4)] };
         var function = new MachineFunction { Entry = 0, Range = new(0, 8, CodeRegion.Managed, default), Blocks = [block] };
-        MathImportNormalizer.Run(function, () => new Variable(Storage.Temp(0), 1));
+        MathImportNormalizer.Run(function, () => new Variable(Storage.Temp(0), 1), Arm64Machine.CreateConvention());
         var normalized = block.Statements.OfType<Call>().Single();
         check.True(RuntimeOps.Of(OpKind.Import)!.ResultWidths!(normalized).SequenceEqual([32]), "单精度数学调用的结果只有低 32 位有效");
         check.True(normalized.Sources.SequenceEqual([Storage.Vec(0), Storage.Gpr(0)]) && normalized.Arguments.All(a => a.Width == 32),

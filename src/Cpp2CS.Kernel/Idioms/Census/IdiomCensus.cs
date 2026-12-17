@@ -78,6 +78,7 @@ public sealed class IdiomCensus
     public static IdiomCensus Run(ProgramFacts facts, IReadOnlyList<CodeFunction> functions, Action<string>? log = null)
     {
         var census = new IdiomCensus();
+        var argumentRegisters = ArgumentRegisters(facts.Abi.Convention);
         var started = DateTime.UtcNow;
         var gate = new object();
         var done = 0;
@@ -102,7 +103,7 @@ public sealed class IdiomCensus
                     Add(local.Errors, "ssa:" + Category(lifted.Errors[0]), $"{name}: {lifted.Errors[0]}");
                     continue;
                 }
-                if (lifter.Calls is FactsCallModel model) entryReads[function.Start] = AbiChecks(model, lifted.Function, name, local.Abi, unset);
+                if (lifter.Calls is FactsCallModel model) entryReads[function.Start] = AbiChecks(model, lifted.Function, name, local.Abi, unset, argumentRegisters);
                 var result = rewriter.Run(lifted.Function);
                 foreach (var (template, count) in result.Hits) local.Hits[template] = local.Hits.GetValueOrDefault(template) + count;
                 foreach (var (kind, count) in result.HelperCalls) local.HelperCalls[kind] = local.HelperCalls.GetValueOrDefault(kind) + count;
@@ -145,14 +146,20 @@ public sealed class IdiomCensus
         return census;
     }
 
-    private static readonly Storage[] ArgumentRegisters = [.. Enumerable.Range(0, 9).Select(Storage.Gpr), .. Enumerable.Range(0, 8).Select(Storage.Vec)];
+    private static Storage[] ArgumentRegisters(CallingConvention convention)
+    {
+        var registers = new List<Storage>(convention.IntegerArguments);
+        if (convention.IndirectResult is { } indirect) registers.Add(indirect);
+        registers.AddRange(convention.FloatArguments);
+        return registers.ToArray();
+    }
 
     /// <summary>
     /// 调用约定的见证：函数体读取的入口参数寄存器应在自身签名之内；被调用破坏的寄存器不应再被使用。
     /// 只看非调用语句与按签名确定参数的调用（保守约定的调用会读取全部参数寄存器，不能作为见证）。
     /// </summary>
     private static int AbiChecks(FactsCallModel model, Cpp2CS.Machine.Flow.MachineFunction function, string name, Dictionary<string, Tally> residuals,
-        System.Collections.Concurrent.ConcurrentBag<(ulong, int, string)> unset)
+        System.Collections.Concurrent.ConcurrentBag<(ulong, int, string)> unset, Storage[] argumentRegisters)
     {
         var own = model.Signature(function.Entry);
         var reads = 0;
@@ -167,13 +174,13 @@ public sealed class IdiomCensus
                 var methodInfo = stmt is Call c && k > 0 && k - 1 < c.Sources.Length && c.Sources[k - 1] == callee?.MethodInfo;
                 foreach (var e in ExprMap.Walk(operands[k]))
                 {
-                    if (e is Use { Variable: { Version: 0 } r } && Array.IndexOf(ArgumentRegisters, r.Storage) is var bit and >= 0) reads |= 1 << bit;
-                    if (own is not null && e is Use { Variable: { Version: 0 } v } && ArgumentRegisters.Contains(v.Storage) && !own.Reads.Contains(v.Storage))
+                    if (e is Use { Variable: { Version: 0 } r } && Array.IndexOf(argumentRegisters, r.Storage) is var bit and >= 0) reads |= 1 << bit;
+                    if (own is not null && e is Use { Variable: { Version: 0 } v } && argumentRegisters.Contains(v.Storage) && !own.Reads.Contains(v.Storage))
                         Add(residuals, methodInfo ? "abi:methodinfo-passthrough" : $"abi:entry-read-beyond-signature:{v.Storage}", $"{name} @0x{stmt.Address:x}: {Clip(stmt)}");
                     else if (e is Unknown { Reason: var reason } && reason.EndsWith("被调用破坏"))
                     {
                         if (methodInfo) Add(residuals, "abi:methodinfo-unset", $"{name} @0x{stmt.Address:x}: {Clip(stmt)}");
-                        else if (stmt is Call { Target: Const target } unsetCall && k > 0 && k - 1 < unsetCall.Sources.Length && Array.IndexOf(ArgumentRegisters, unsetCall.Sources[k - 1]) is var argBit and >= 0)
+                        else if (stmt is Call { Target: Const target } unsetCall && k > 0 && k - 1 < unsetCall.Sources.Length && Array.IndexOf(argumentRegisters, unsetCall.Sources[k - 1]) is var argBit and >= 0)
                             unset.Add((target.Value, argBit, $"{name} @0x{stmt.Address:x}: {Clip(stmt)}"));
                         else Add(residuals, $"abi:use-of-clobbered:{stmt.GetType().Name}", $"{name} @0x{stmt.Address:x}: {Clip(stmt)}");
                     }

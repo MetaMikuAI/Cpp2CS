@@ -25,7 +25,7 @@ public static partial class UnregisteredInference
 
     private sealed partial class Builder(BaseFacts facts, Action<string>? log)
     {
-        private readonly ManagedAbi abi = new(facts.Layouts, facts.RuntimeLayout);
+        private readonly IManagedAbi abi = facts.Abi;
         private readonly Dictionary<MethodRef, AbiSignature?> signatures = [];
         private readonly Dictionary<ulong, HashSet<ulong>> guards = [];
         private readonly Dictionary<ulong, HashSet<ulong>> guardBranches = [];

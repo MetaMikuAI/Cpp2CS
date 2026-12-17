@@ -10,13 +10,14 @@ internal static class InterfaceDispatchPass
     internal static bool InterfaceDispatch(this IdiomState state)
     {
         var dominators = Dominators.Compute(state.function);
+        var convention = state.facts.Abi.Convention;
         var changed = false;
         foreach (var slow in state.function.Blocks.ToArray())
         {
             if (state.removed.Contains(slow))
                 continue;
             var call = slow.Statements.OfType<Call>().FirstOrDefault(c => c.Op is null && state.owner.HelperOf(c)?.Kind == HelperKind.InterfaceLookup);
-            if (call is null || call.Arguments.Length < 3 || call.Results.Length == 0 || call.Results[0] != Storage.Gpr(0) || call.Defines.FirstOrDefault() is not { } result)
+            if (call is null || call.Arguments.Length < 3 || call.Results.Length == 0 || call.Results[0] != convention.IntegerResults[0] || call.Defines.FirstOrDefault() is not { } result)
                 continue;
             // 慢路径块处于 try 区间时，调用之后另有一个只含跳转的块
             var slowExit = slow;

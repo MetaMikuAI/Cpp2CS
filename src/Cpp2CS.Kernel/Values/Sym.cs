@@ -88,7 +88,7 @@ public sealed class OutSym(Call site, int argument, int width) : Sym(width)
 {
     public Call Site { get; } = site;
     public int Argument { get; } = argument;
-    public override string ToString() => $"out{(Argument == Facts.MachineSignature.ReturnIndex ? "ret" : Argument.ToString())}@{Site.Address:x}";
+    public override string ToString() => $"out{(Argument == MachineSignature.ReturnIndex ? "ret" : Argument.ToString())}@{Site.Address:x}";
 }
 
 /// <summary>某程序点对内存的一次读取。Site 是读取所在语句，Ordinal 区分同一语句中的多次读取。</summary>

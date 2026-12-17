@@ -40,13 +40,13 @@ internal sealed class MemoryPromotion
     private readonly MachineFunction function;
     private readonly MachineSignature signature;
     private readonly Func<Call, CallShape> shapes;
-    private readonly ManagedAbi abi;
+    private readonly IManagedAbi abi;
     private readonly Dictionary<Variable, Expr> definitions = [];
     private readonly Dictionary<Storage, LocalSpace> pointers = [];
     private readonly Dictionary<long, LocalSpace> stackPointers = [];
     private readonly List<Access> accesses = [];
 
-    private MemoryPromotion(MachineFunction function, MachineSignature signature, Func<Call, CallShape> shapes, ManagedAbi abi)
+    private MemoryPromotion(MachineFunction function, MachineSignature signature, Func<Call, CallShape> shapes, IManagedAbi abi)
     {
         this.function = function;
         this.signature = signature;
@@ -69,7 +69,7 @@ internal sealed class MemoryPromotion
         .Any(s => s.Target is FrameAddress f && f.Offset < slot + size && slot < f.Offset + s.Value.Width / 8);
 
     public static RecoveryResult<MemoryLayout> Run(MachineFunction function, MachineSignature signature, Func<Call, CallShape> shapes,
-        ManagedAbi abi, ICallModel calls, Storage stackPointer)
+        IManagedAbi abi, ICallModel calls, Storage stackPointer)
     {
         var promotion = new MemoryPromotion(function, signature, shapes, abi);
         promotion.TrimUnusedCallStacks();

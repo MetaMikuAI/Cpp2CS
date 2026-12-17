@@ -48,6 +48,8 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     private readonly MemoryLayout memory;
     private Dictionary<Cell, TypeRef?>? cellTypes;
 
+    internal CallingConvention Convention => facts.Abi.Convention;
+
     public TypeOracle(ManagedTypes types, ProgramFacts facts, MethodRef method, Func<Call, CallShape> shapes, ValueModel values, MemoryLayout? memory = null)
     {
         this.types = types;
@@ -66,7 +68,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     {
         // 不透明局部的类型由分配点给出；不透明返回值存放在调用者的缓冲区。
         if (cell.Space.Element is { } element) return element;
-        if (cell.Space == LocalSpace.Result && ManagedAbi.SharedValue(ReturnType)) return ReturnType;
+        if (cell.Space == LocalSpace.Result && SharedTypes.IsVariableSized(ReturnType)) return ReturnType;
         // 实参副本就是形参的值：单元覆盖整个对象时，类型由签名给出，不靠用法推断。
         if (cell.Space.Kind == LocalKind.Argument && cell.Start == 0 && Parameter(cell.Space.Argument) is { } parameter
             && types.Kind(parameter) == TypeKind.Struct && types.Size(parameter) == cell.Size) return parameter;
@@ -745,7 +747,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         // 不透明值没有固定位宽，只按位置访问。
         if (width < 0 && root is LocalSym opaque && opaque.Offset == 0 && offset == 0 && index is null)
         {
-            if (opaque.Space.Kind == LocalKind.Argument && Parameter(opaque.Space.Argument) is { } parameter && ManagedAbi.SharedValue(parameter))
+            if (opaque.Space.Kind == LocalKind.Argument && Parameter(opaque.Space.Argument) is { } parameter && SharedTypes.IsVariableSized(parameter))
                 return new(LocationKind.Argument, values.Syms.Arg(opaque.Space.Argument, 64), null, 0, null, [], parameter);
             if (memory.Find(opaque.Space, 0, 1) is { Promoted: false } home && CellType(home) is { } homeType)
                 return new(LocationKind.Local, values.Syms.Local(home.Space, home.Start), null, 0, null, [], homeType);
@@ -786,7 +788,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                     if (index is null && offset == Layout.ArrayMaxLength && width is 32 or 64) return Through(new(LocationKind.Length, root, null, 0, null, [], types.Int32));
                     if (!array.IsVector) return Through(MultiElement(root, array, offset, index, scale, width));
                     // 可变大小的元素：codegen 按数组类的 element_size 计算下标，只按位置访问。
-                    if (width < 0 && ManagedAbi.SharedValue(array.Element) && offset == Layout.ArrayData && scale == 1
+                    if (width < 0 && SharedTypes.IsVariableSized(array.Element) && offset == Layout.ArrayData && scale == 1
                         && RuntimeScaledIndex(root, index) is { } scaledIndex)
                         return Through(new(LocationKind.Element, root, scaledIndex, 0, null, [], array.Element));
                     var size = ElementSize(array.Element);
@@ -944,7 +946,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         Sym linear;
         IReadOnlyList<FieldRef> path = [];
         var type = array.Element;
-        if (width < 0 && ManagedAbi.SharedValue(array.Element) && offset == Layout.ArrayData && scale == 1
+        if (width < 0 && SharedTypes.IsVariableSized(array.Element) && offset == Layout.ArrayData && scale == 1
             && (RuntimeScaledIndex(root, index) ?? RuntimeScaledIndex(root, Commuted(index))) is { } scaled)
             linear = scaled;
         else

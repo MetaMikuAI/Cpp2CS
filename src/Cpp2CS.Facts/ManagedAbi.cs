@@ -2,40 +2,6 @@ using Cpp2CS.Ir;
 
 namespace Cpp2CS.Facts;
 
-/// <summary>值在寄存器中的一段：Register 的低 Width 位是值从 Offset 字节起的内容。</summary>
-public sealed record AbiPiece(Storage Register, int Width, int Offset);
-
-public enum Passing
-{
-    /// <summary>值本身在 Pieces 所列寄存器中。</summary>
-    Registers,
-    /// <summary>寄存器 Pieces[0] 中是值副本或返回缓冲区的地址。</summary>
-    Indirect,
-    /// <summary>经栈传递。</summary>
-    Stack,
-    /// <summary>完全共享的类型参数：引用值或值类型副本地址，占一个普通整数参数位置。</summary>
-    Shared,
-}
-
-public sealed record AbiValue(TypeRef Type, Passing Passing, AbiPiece[] Pieces);
-
-/// <summary>托管方法在机器上的签名。This 为实例方法的接收者（值类型为指向数据的指针），Return 为 null 表示 void。</summary>
-public sealed record AbiSignature(AbiValue? This, AbiValue[] Parameters, AbiPiece? MethodInfo, AbiValue? Return)
-{
-    public IEnumerable<AbiValue> Arguments => This is null ? Parameters : [This, .. Parameters];
-
-    /// <summary>调用读取的寄存器：参数、MethodInfo 及间接返回缓冲区。</summary>
-    public Storage[] Reads => [.. Arguments.SelectMany(a => a.Pieces).Select(p => p.Register).Distinct(),
-        .. MethodInfo is { } m ? [m.Register] : Array.Empty<Storage>(),
-        .. Return is { Passing: Passing.Indirect } r ? [r.Pieces[0].Register] : Array.Empty<Storage>()];
-
-    /// <summary>调用写出结果的寄存器（间接返回时没有）。</summary>
-    public Storage[] Results => Return is { Passing: Passing.Registers } r ? r.Pieces.Select(p => p.Register).Distinct().ToArray() : [];
-}
-
-/// <summary>值的寄存器类别。</summary>
-public enum ValueKind { Void, Integer, Reference, Float, Double, Struct }
-
 /// <summary>
 /// IL2CPP 托管方法的 AArch64 调用约定（AAPCS64）。IL2CPP 把托管方法生成为 C 函数：
 /// (this, 参数..., const MethodInfo*)，值类型的 this 为指向数据的指针。
@@ -44,9 +10,12 @@ public enum ValueKind { Void, Integer, Reference, Float, Double, Struct }
 /// 完全共享的类型参数占一个整数寄存器；其返回缓冲区放在显式参数之后、MethodInfo 之前。
 /// 大小与成员布局取自 <see cref="FieldLayouts"/>；缺少原生实例见证的开放类型参数无法分类（返回 null）。
 /// </summary>
-public sealed partial class ManagedAbi(ITypeLayouts layouts, RuntimeStructLayout runtimeLayout)
+public sealed partial class ManagedAbi(ITypeLayouts layouts, RuntimeStructLayout runtimeLayout, TargetDataLayout? dataLayout = null, CallingConvention? convention = null) : IManagedAbi
 {
     private const int Registers = 8;
+
+    public TargetDataLayout DataLayout { get; } = dataLayout ?? TargetDataLayout.ElfArm64;
+    public CallingConvention Convention { get; } = convention ?? Arm64Machine.CreateConvention();
 
     internal static bool SharedValue(TypeRef type) => SharedTypes.IsVariableSized(type);
 

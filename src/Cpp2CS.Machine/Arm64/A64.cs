@@ -1,6 +1,8 @@
 
 namespace Cpp2CS.Machine.Arm64;
 
+using Storage = Cpp2CS.Ir.Storage;
+
 /// <summary>
 /// 事实层只需要的 AArch64 指令字解码：分支、PC 相对寻址、立即数加法与无符号偏移访存。
 /// 只按编码位精确匹配，不做语义提升；位域依据 Arm ARM（DDI 0487）A64 编码表。
@@ -46,6 +48,7 @@ public static class A64
 
     public static int Rd(uint w) => (int)(w & 31);
     public static int Rn(uint w) => (int)((w >> 5) & 31);
+    public static Storage BaseRegister(uint word) => Storage.Gpr(Rn(word));
 
     /// <summary>ADD Xd, Xn, #imm{, LSL #12}（64 位、不设标志）。</summary>
     public static bool IsAddImmediate64(uint w) => (w & 0xFF800000) == 0x91000000;

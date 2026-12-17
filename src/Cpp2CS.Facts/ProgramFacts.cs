@@ -19,6 +19,7 @@ public sealed class ProgramFacts : IFunctionFacts
     public RuntimeHelpers Helpers { get => Base.Helpers; init => Base = Base with { Helpers = value }; }
     public FieldLayouts Layouts { get => Base.Layouts; init => Base = Base with { Layouts = value }; }
     public RuntimeStructLayout RuntimeLayout { get => Base.RuntimeLayout; init => Base = Base with { RuntimeLayout = value }; }
+    public IManagedAbi Abi { get => Base.Abi; init => Base = Base with { Abi = value }; }
     public FactChecks Checks { get => Base.Checks; init => Base = Base with { Checks = value }; }
     public IReadOnlyDictionary<string, double> Timings { get => Base.Timings; init => Base = Base with { Timings = value }; }
     public Cpp2CS.Options.RecoveryOptions Options { get => Base.Options; init => Base = Base with { Options = value }; }

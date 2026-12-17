@@ -8,7 +8,7 @@ namespace Cpp2CS.Recovery.Calls;
 
 /// <summary>按调用形状与运行时操作表回答调用对帧内存的影响；目标未确定时保守。</summary>
 /// <param name="settled">调用目标的解析已结束：仍未解析的调用只会成为洞，不再需要为它保留可能的栈实参。</param>
-internal sealed class CallMemoryEffects(Func<Call, CallShape> shapes, ManagedAbi abi, bool settled = false) : IFrameCallEffects
+internal sealed class CallMemoryEffects(Func<Call, CallShape> shapes, IManagedAbi abi, bool settled = false) : IFrameCallEffects
 {
     public ArgumentUse Argument(Call call, int index)
     {

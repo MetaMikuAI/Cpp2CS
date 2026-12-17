@@ -15,7 +15,7 @@ public sealed class Arm64Machine(ICodeMap code) : IMachine
 
     public CallingConvention Convention { get; } = CreateConvention();
 
-    private static CallingConvention CreateConvention() => new()
+    public static CallingConvention CreateConvention() => new()
     {
         StackPointer = Storage.Gpr(Arm64Lifter.Sp),
         FramePointer = Storage.Gpr(29),
@@ -33,6 +33,7 @@ public sealed class Arm64Machine(ICodeMap code) : IMachine
         PreservedVectors = [],
         IntegerArguments = Enumerable.Range(0, 8).Select(Storage.Gpr).ToArray(),
         FloatArguments = Enumerable.Range(0, 8).Select(Storage.Vec).ToArray(),
+        UnboundReceiver = new(Storage.Gpr(0), TargetDataLayout.ElfArm64.PointerBits, 0),
         IndirectResult = Storage.Gpr(8),
         IntegerResults = [Storage.Gpr(0), Storage.Gpr(1)],
         FloatResults = Enumerable.Range(0, 4).Select(Storage.Vec).ToArray(),

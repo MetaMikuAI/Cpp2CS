@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using Cpp2CS.Facts;
+using Cpp2CS.Machine.Flow;
 using Cpp2CS.Runtime;
 
 namespace Cpp2CS.Input
@@ -57,6 +58,7 @@ namespace Cpp2CS.Input
                 Helpers = helpers,
                 Layouts = layouts,
                 RuntimeLayout = RuntimeLayoutTable.Get(model.TargetAbi),
+                Abi = new ManagedAbi(layouts, runtimeLayout, model.DataLayout, new Arm64Machine(map).Convention),
                 Checks = checks,
                 Timings = timings,
                 Options = options ?? new(),

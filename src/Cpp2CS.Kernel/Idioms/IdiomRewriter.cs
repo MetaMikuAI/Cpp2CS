@@ -93,7 +93,7 @@ public sealed class IdiomRewriter(ProgramFacts facts)
     internal readonly ProgramFacts facts = facts;
     internal readonly ImageSection[] guardSections = facts.Model.Image.Sections
         .Where(s => (s.Flags & 1) != 0 && !s.Executable && s.Name != ".got").ToArray();
-    internal readonly ManagedAbi abi = new(facts.Layouts, facts.RuntimeLayout);
+    internal readonly IManagedAbi abi = facts.Abi;
     internal readonly Cpp2CS.Machine.Lifting.FactsCallModel calls = new(facts, new Arm64Machine(facts.Code).Convention);
     private NativeCalleeFacts? nativeCallees;
     internal NativeCalleeFacts NativeCallees => nativeCallees ??= new(facts, RecoverUnusedInputs);
