@@ -215,7 +215,9 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             && candidates.FirstOrDefault(c => c.Method.Owner == constrained.Definition) is { } implementation)
             return callees[call] = InContext(implementation with { TypeArguments = constrained.Arguments });
         var receiver = shape.Signature?.This is { } self && self.Pieces[0].Register.Bank == Bank.Gpr ? Register(self.Pieces[0].Register) : null;
-        var receiverType = receiver is not null && call.Op?.Kind != OpKind.CallDelegate ? TypeOf(receiver) : null;
+        if (call is { Op.Kind: OpKind.CallDelegate, DelegateReceiver: not null } && 1 + call.Arguments.Length < operands.Count)
+            receiver = operands[1 + call.Arguments.Length];
+        var receiverType = receiver is not null ? TypeOf(receiver) : null;
         if (receiverType is ByRefRef byRef) receiverType = byRef.Element;
         var arguments = shape.Signature?.Arguments.Select(a => a.Transfer == Transfer.Value && a.Pieces.Length == 1 && a.Pieces[0].Register.Bank != Bank.Stack
             ? Register(a.Pieces[0].Register) : null).ToArray() ?? [];
@@ -223,7 +225,20 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         var chosen = candidates.Count == 1 ? candidates[0]
             : candidates.Where(c => Compatible(c, receiverType, arguments)).OrderBy(c => Distance(receiverType, c.DeclaringType)).FirstOrDefault() ?? candidates[0];
         if (receiverType is DefinitionRef owner && !chosen.Method.IsStatic) chosen = Specialize(chosen, owner);
+        // 同一泛型类型上的静态方法：共享实例的类型实参换成当前方法体的类型实参。
+        if (chosen.Method.IsStatic && chosen.Method.Owner.GenericParameters.Count > 0
+            && chosen.Method.Owner == method.Method.Owner && method.TypeArguments.Count == chosen.Method.Owner.GenericParameters.Count)
+            chosen = chosen with { TypeArguments = method.TypeArguments };
+        chosen = chosen.OnReceiverInstance(receiverType);
         return callees[call] = BindPlaceholders(chosen, arguments);
+    }
+
+    /// <summary>调用的接收者寄存器确实被被调方读取；寄存器被证明未用时实参由调用点合成，不构成对该值的访问。</summary>
+    public bool ReceiverUsed(Call call)
+    {
+        var shape = shapes(call);
+        if (shape.Signature?.This is not { } self || self.Pieces.Length == 0) return false;
+        return !self.Pieces.All(p => shape.Unused.Contains(p.Register));
     }
 
     /// <summary>
@@ -369,7 +384,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         ClearCaches();
         var next = new Dictionary<PhiSym, TypeRef?>();
         foreach (var phi in uses.Keys.Concat(solution.Types.Keys).Distinct().ToArray())
-            next[phi] = Resolve(Lower(phi), uses.GetValueOrDefault(phi) ?? [], phi.Width);
+            next[phi] = Resolve(phi, Lower(phi), uses.GetValueOrDefault(phi) ?? [], phi.Width);
         var state = solution.Accept(next);
         uses = [];
         ClearCaches();
@@ -425,12 +440,41 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         return joined;
     }
 
-    private TypeRef? Resolve(TypeRef? lower, IReadOnlyCollection<TypeRef> used, int width)
+    private TypeRef? Resolve(PhiSym phi, TypeRef? lower, IReadOnlyCollection<TypeRef> used, int width)
     {
         if (used.Count == 0) return lower;
         if (lower is not null && used.All(u => Fits(lower, u))) return lower;
-        var candidates = used.Where(u => (lower is null || Fits(lower, u)) && used.All(v => Fits(u, v))).ToArray();
+        bool DefinitionsFit(TypeRef candidate) =>
+            lower is null || Fits(lower, candidate)
+            || (lower is not null && ManagedTypes.IsReferenceType(lower) && ManagedTypes.IsReferenceType(candidate)
+                && SourceTypesFit(phi, candidate));
+        var candidates = used.Where(u => DefinitionsFit(u) && used.All(v => Fits(u, v))).ToArray();
         return candidates.FirstOrDefault(c => candidates.All(d => Fits(c, d))) ?? lower;
+    }
+
+    /// <summary>
+    /// 各来源类型的实际取值能否直接用作 candidate：联合下界沿基类链落到 object 时，公共接口仍由来源类型给出；
+    /// 装箱结果是引用，按装箱类型能否赋给引用类型判断；null/未定义不约束。
+    /// </summary>
+    private bool SourceTypesFit(PhiSym phi, TypeRef candidate)
+    {
+        var typed = 0;
+        foreach (var source in phi.Sources)
+        {
+            if (source is null) continue;
+            var sym = SymTable.Resolve(source);
+            if (ReferenceEquals(sym, phi) || sym is ConstSym or UndefSym || sym is PhiSym nested && active.Contains(nested)) continue;
+            if (sym is ResultSym { Index: 0 } result && result.Site.Op?.Kind == OpKind.Box && ClassOperand(result.Site) is { } boxed)
+            {
+                if (!boxed.Equals(candidate) && !types.IsBoxAssignable(boxed, candidate)) return false;
+                typed++;
+                continue;
+            }
+            if (TypeOf(sym) is not { } actual) continue;
+            if (!Fits(actual, candidate)) return false;
+            typed++;
+        }
+        return typed > 0;
     }
 
     /// <summary>a 的值可直接用作 b：相同、可赋值，或同宽的整数类（IL 栈上 bool、整数、枚举与 char 同为整数）。</summary>

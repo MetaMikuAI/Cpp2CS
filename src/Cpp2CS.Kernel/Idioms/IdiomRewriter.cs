@@ -144,12 +144,22 @@ public sealed class IdiomRewriter(ProgramFacts facts)
         var state = new IdiomState(this, function);
         var known = function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Where(c => c.Op?.Kind == OpKind.TypeCheck).Select(c => c.Site).ToHashSet();
         // 按位或而不是短路：分支形态与抛出形态可以同时存在。
-        if (!(state.TypeChecks() | state.CheckedTypeChains())) return false;
-        var errors = Cpp2CS.Machine.Ssa.Lowering.Cleanup(function);
-        if (errors.Count > 0) throw new InvalidOperationException($"类型检查识别后 SSA 不成立：{errors[0]}");
+        var changed = state.TypeChecks() | state.CheckedTypeChains();
+        if (changed)
+        {
+            var errors = Cpp2CS.Machine.Ssa.Lowering.Cleanup(function);
+            if (errors.Count > 0) throw new InvalidOperationException($"类型检查识别后 SSA 不成立：{errors[0]}");
+            state.defs = new Defs(function, facts.RuntimeLayout);
+            SuccessfulTypeCheckValuesPass.Run(function, state.RawDefinition, state.Fresh, c => !known.Contains(c.Site));
+        }
+        // 拆分复制出的块可能再次使用检查之前的原引用，重新把支配的成功检查细化到这些副本。
         state.defs = new Defs(function, facts.RuntimeLayout);
-        SuccessfulTypeCheckValuesPass.Run(function, state.RawDefinition, state.Fresh, c => !known.Contains(c.Site));
-        return true;
+        changed |= state.CheckedReferenceValues();
+        if (changed && Cpp2CS.Machine.Ssa.Lowering.Cleanup(function) is [var cleanupError, ..])
+            throw new InvalidOperationException($"类型细化后 SSA 不成立：{cleanupError}");
+        state.defs = new Defs(function, facts.RuntimeLayout);
+        changed |= CheckedClassValues.Run(function, state.RawDefinition, state.Fresh);
+        return changed;
     }
 
     /// <summary>调用目标是运行时 helper（不含托管区域中没有注册表所有者的生成函数，它们按托管调用处理）。</summary>

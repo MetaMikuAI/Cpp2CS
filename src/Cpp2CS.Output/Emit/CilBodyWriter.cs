@@ -8,6 +8,8 @@ namespace Cpp2CS.Output;
 internal sealed partial class CilBodyWriter(Skeleton skeleton, ManagedTypes types, EmissionPolicy policy, EmissionSymbols symbols, IEmissionTransforms? transforms)
 {
     private readonly Dictionary<Variable, VariableDefinition> locals = new();
+    private readonly Dictionary<Variable, TypeRef> boxedLocals = new();
+    private readonly Dictionary<Variable, TypeRef> localDeclaredTypes = new();
     private readonly Dictionary<PinnedArrayValue, VariableDefinition> pinnedArrays = new();
     private readonly Dictionary<ulong, Instruction> labels = new();
     private Dictionary<ModuleDefinition, (MethodReference At, MethodReference Fail, MethodDefinition Value)> unrecovered => symbols.Unrecovered;
@@ -30,6 +32,7 @@ internal sealed partial class CilBodyWriter(Skeleton skeleton, ManagedTypes type
         il = body.GetILProcessor();
         methodContext = recovered.Method;
         regions = recovered.Regions;
+        TrackBoxedLocals(recovered);
         var entryDefaults = transforms?.SkippedStatements(recovered, policy) ?? new HashSet<ManagedStatement>();
         foreach (var pinned in recovered.Blocks.SelectMany(b => b.Statements).SelectMany(s => ManagedValues.Of(s).Concat(ManagedValues.CopiedValues(s)))
             .SelectMany(ManagedValues.Walk).OfType<PinnedArrayValue>().Distinct())
@@ -54,7 +57,8 @@ internal sealed partial class CilBodyWriter(Skeleton skeleton, ManagedTypes type
 
     private VariableDefinition Local(LocalValue value)
     {
-        if (!locals.TryGetValue(value.Variable, out var local)) locals.Add(value.Variable, local = Temp(value.Type));
+        if (!locals.TryGetValue(value.Variable, out var local))
+            locals.Add(value.Variable, local = Temp(localDeclaredTypes.TryGetValue(value.Variable, out var declared) ? declared : value.Type));
         return local;
     }
 

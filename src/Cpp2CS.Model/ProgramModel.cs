@@ -324,6 +324,14 @@ public sealed record MethodRef(MethodDef Method, IReadOnlyList<TypeRef> TypeArgu
     public override int GetHashCode() => MethodArguments.Aggregate(TypeArguments.Aggregate(Method.Index, (h, a) => HashCode.Combine(h, a)), (h, a) => HashCode.Combine(h, a));
     public TypeRef DeclaringType => new DefinitionRef(Method.Owner, TypeArguments);
     public TypeRef Concrete(TypeRef type) => type.Substitute(TypeArguments, MethodArguments);
+    /// <summary>
+    /// 接收者是同一泛型定义的开放实例（类型参数嵌在实参里）时，调用目标改写为接收者的实例：
+    /// 共享占位类型在 C# 里写不出来，具体实例又会让泛型定义引用别的程序集。
+    /// </summary>
+    public MethodRef OnReceiverInstance(TypeRef? receiverType) =>
+        receiverType is DefinitionRef { Arguments: var open } receiver && receiver.Definition == Method.Owner
+        && open.Any(a => a.ContainsGenericParameter()) && !open.SequenceEqual(TypeArguments)
+            ? this with { TypeArguments = open } : this;
     public override string ToString() => MethodArguments.Count == 0 ? $"{DeclaringType}.{Method.Name}" : $"{DeclaringType}.{Method.Name}<{string.Join(", ", MethodArguments)}>";
 }
 

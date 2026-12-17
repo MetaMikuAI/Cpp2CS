@@ -140,7 +140,8 @@ internal sealed class EffectAnalysis(ValueModel values, TypeOracle oracle, Metho
                     case Store store: return aliases.Contains(oracle.Decompose(values.Operands(store)[0]).Root);
                     case Call { Op: null } call:
                         // 直接调用可覆盖的虚方法可能是 base 调用，不能为了判空改成动态分派；其他方法 IL 里本来就是 callvirt。
-                        return receivers is not null && oracle.Callee(call) is { Method: { IsStatic: false, IsOverridable: false } } && call.Arguments.Length > 0 && Receiver(1);
+                        return receivers is not null && oracle.Callee(call) is { Method: { IsStatic: false, IsOverridable: false } } && oracle.ReceiverUsed(call)
+                            && call.Arguments.Length > 0 && Receiver(1);
                     // 委托的接收者不在实参里，排在实参之后。
                     case Call { Op.Kind: OpKind.CallDelegate, DelegateReceiver: not null } invoke:
                         return Receiver(1 + invoke.Arguments.Length);

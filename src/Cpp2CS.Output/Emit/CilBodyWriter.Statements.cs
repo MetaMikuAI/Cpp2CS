@@ -26,27 +26,31 @@ internal sealed partial class CilBodyWriter
                 var initialization = Instruction.Create(OpCodes.Initobj, TypeReference(i.Type));
                 il.Append(initialization); ExplicitInitializations.Add(initialization); break;
             case ManagedStore { Target: IndirectValue i } s:
-                ValueFor(i.Address, new ByRefRef(i.Type), copyReadonly: false); Value(s.Value); il.Emit(OpCodes.Stobj, TypeReference(i.Type)); break;
+                ValueFor(i.Address, new ByRefRef(i.Type), copyReadonly: false); ValueFor(s.Value, i.Type); il.Emit(OpCodes.Stobj, TypeReference(i.Type)); break;
             // 结构体字段清零写成 ldflda; initobj，和 C# 编译器一样；反编译器认状态机清理被提升的局部时只认这个写法。
             case ManagedStore { Target: FieldValue { Accessor: null } f, Value: ComposedValue { Leaves.Count: 0 } }:
                 Value(f.Receiver); il.Emit(OpCodes.Ldflda, FieldReference(f.Field)); il.Emit(OpCodes.Initobj, TypeReference(f.Type)); break;
             case ManagedStore { Target: FieldValue f } s:
-                Value(f.Receiver); Value(s.Value);
+                Value(f.Receiver); ValueFor(s.Value, f.Type);
                 if (f.Accessor is { } setter) AccessorCall(setter); else il.Emit(OpCodes.Stfld, FieldReference(f.Field)); break;
             case ManagedStore { Target: StaticFieldValue f } s:
-                Value(s.Value);
+                ValueFor(s.Value, f.Type);
                 if (f.Accessor is { } staticSetter) AccessorCall(staticSetter); else il.Emit(OpCodes.Stsfld, FieldReference(f.Field)); break;
             case ManagedStore { Target: ArrayElementValue element } s:
-                Value(element.Array); ElementIndex(element.Index); Value(s.Value);
+                Value(element.Array); ElementIndex(element.Index); ValueFor(s.Value, element.Type);
                 il.Emit(OpCodes.Stelem_Any, TypeReference(element.Type)); break;
             case ManagedStore { Target: MultiArrayElementValue element } s:
-                Value(element.Array); foreach (var index in element.Indices) Value(index); Value(s.Value);
+                Value(element.Array); foreach (var index in element.Indices) Value(index); ValueFor(s.Value, element.Type);
                 il.Emit(OpCodes.Call, ArrayMethod((ArrayRef)element.Array.Type, "Set")); break;
             case ManagedCall c:
-                var call = Invocation(c.Invocation);
+                var call = Invocation(c.Invocation, out var called);
                 if (c.Inlined) InlineCalls.Add(call, c.Invocation.Method);
-                if (c.Result is { } result) il.Emit(OpCodes.Stloc, Local(result));
-                else if (!ManagedTypes.IsVoid(c.Invocation.Method.Method.ReturnType)) il.Emit(OpCodes.Pop);
+                if (c.Result is { } result)
+                {
+                    ConvertStack(called.Concrete(called.Method.ReturnType), result.Type);
+                    il.Emit(OpCodes.Stloc, Local(result));
+                }
+                else if (!ManagedTypes.IsVoid(called.Concrete(called.Method.ReturnType))) il.Emit(OpCodes.Pop);
                 break;
             case ManagedReturn r:
                 if (r.Value is { } returned) ValueFor(returned, methodContext.Concrete(methodContext.Method.ReturnType));
@@ -66,7 +70,7 @@ internal sealed partial class CilBodyWriter
                     for (var i = 0; i < cases.Length; i++) { il.Append(cases[i]); Edge(w.Cases[i]); }
                     break;
                 }
-            case ManagedThrow t: Value(t.Exception); il.Emit(OpCodes.Throw); break;
+            case ManagedThrow t: ValueFor(t.Exception, types.Object); il.Emit(OpCodes.Throw); break;
             case ManagedRethrow: il.Emit(OpCodes.Rethrow); break;
             case ManagedEndFault: il.Emit(OpCodes.Endfinally); break;
             case ManagedAwait awaited:
@@ -228,36 +232,54 @@ internal sealed partial class CilBodyWriter
         return order;
     }
 
-    private Instruction Invocation(ManagedInvocation invocation)
+    private Instruction Invocation(ManagedInvocation invocation, out MethodRef called)
     {
         // 虚调用的接收者是类型参数的值时走受约束调用（ECMA-335 III.2.1），CIL 才合法，C# 也不必转换。值在局部或参数里才有地址可取。
         // 非虚调用不改：受约束调用要判空，原生的这类调用不判空。
         var through = ThroughConstraint(invocation);
         var parameter = through?.Parameter
             ?? (invocation is { Virtual: true, Constraint: null, Receiver: { Type: GenericParameterRef open } and (LocalValue or ArgumentValue) } ? open : null);
+        var target = through?.Method ?? invocation.Method.OnReceiverInstance(invocation.Receiver?.Type);
+        called = target;
         if (parameter is not null && invocation.Receiver!.Type is GenericParameterRef) Address(invocation.Receiver);
         else if (invocation.Receiver is { } receiver)
         {
-            TypeRef? expected = through is null && invocation.Constraint is null
-                && receiver.Type is ByRefRef && !invocation.Method.Method.IsStatic && invocation.Method.Method.Owner.IsValueType
-                ? new ByRefRef(invocation.Method.DeclaringType) : null;
+            TypeRef? expected = null;
+            if (through is null && invocation.Constraint is null && !invocation.Method.Method.IsStatic)
+            {
+                if (receiver.Type is ByRefRef && invocation.Method.Method.Owner.IsValueType)
+                    expected = new ByRefRef(invocation.Method.DeclaringType);
+                else if (receiver.Type is not ByRefRef) expected = target.DeclaringType;
+            }
             ValueFor(receiver, expected);
         }
+        var formalRef = through is null ? target : invocation.Method;
         for (var i = 0; i < invocation.Arguments.Count; i++)
         {
             var argument = invocation.Arguments[i];
-            var formal = i < invocation.Method.Method.Parameters.Count
-                ? invocation.Method.Concrete(invocation.Method.Method.Parameters[i].Type) : null;
+            var formal = i < formalRef.Method.Parameters.Count
+                ? formalRef.Concrete(formalRef.Method.Parameters[i].Type) : null;
             ValueFor(argument, formal);
-            // 类型参数的值传给引用类型的形参要装箱（引用类型的实例上是空操作），CIL 才合法。
-            if (argument.Type is GenericParameterRef { IsReferenceConstrained: false } argumentType && formal is not null
-                && formal is not (GenericParameterRef or ByRefRef or PointerRef) && ManagedTypes.IsReferenceType(formal))
-                il.Emit(OpCodes.Box, TypeReference(argumentType));
         }
         if ((invocation.Constraint ?? parameter) is { } constraint) il.Emit(OpCodes.Constrained, TypeReference(constraint));
-        var call = Instruction.Create(invocation.Virtual || through is not null ? OpCodes.Callvirt : OpCodes.Call, MethodReference(through?.Method ?? OnReceiverInstance(invocation)));
+        var callVirt = invocation.Virtual || through is not null || RequiresCallVirt(invocation, target);
+        var call = Instruction.Create(callVirt ? OpCodes.Callvirt : OpCodes.Call, MethodReference(target));
         il.Append(call);
         return call;
+    }
+
+    /// <summary>
+    /// 可重写的虚方法在非当前 this 的引用接收者上用 call 调用会被验证器拒绝；接收者是类实例时写成 callvirt。
+    /// 当前实例上的直接调用保留 call，基类调用不改成分派。
+    /// </summary>
+    private bool RequiresCallVirt(ManagedInvocation invocation, MethodRef target)
+    {
+        var method = target.Method;
+        if (method.IsStatic || method.Owner.IsValueType || !method.IsOverridable) return false;
+        // ValueType 的基方法常在装箱值上直接调用：具体值类型可能覆盖了该方法，改成 callvirt 会分派到覆盖实现。
+        if (method.Owner.FullName == "System.ValueType") return false;
+        if (invocation.Receiver is ArgumentValue { Index: -1 } && !methodContext.Method.IsStatic && !methodContext.Method.Owner.IsValueType) return false;
+        return true;
     }
 
     /// <summary>
@@ -291,24 +313,4 @@ internal sealed partial class CilBodyWriter
         }
         return null;
     }
-
-    /// <summary>
-    /// 泛型定义上的方法体来自某个实例，原生调用目标是实例上的方法（如 Action&lt;Int32Enum, int, bool&gt;.Invoke、Func&lt;Task&lt;具体类型&gt;&gt;.Invoke）。
-    /// 接收者的静态类型是同一泛型定义的开放实例时（类型参数可以嵌在实参里），调用写在接收者的实例上：对象是同一个，
-    /// 而共享占位类型在 C# 里写不出来，具体实例又会让泛型定义引用别的程序集。
-    /// </summary>
-    private static MethodRef OnReceiverInstance(ManagedInvocation invocation) =>
-        invocation.Receiver?.Type is DefinitionRef { Arguments: var open } receiver && receiver.Definition == invocation.Method.Method.Owner
-        && open.Any(MentionsParameter) && !open.SequenceEqual(invocation.Method.TypeArguments)
-            ? invocation.Method with { TypeArguments = open } : invocation.Method;
-
-    private static bool MentionsParameter(TypeRef type) => type switch
-    {
-        GenericParameterRef => true,
-        DefinitionRef definition => definition.Arguments.Any(MentionsParameter),
-        ArrayRef array => MentionsParameter(array.Element),
-        PointerRef pointer => MentionsParameter(pointer.Element),
-        ByRefRef reference => MentionsParameter(reference.Element),
-        _ => false,
-    };
 }

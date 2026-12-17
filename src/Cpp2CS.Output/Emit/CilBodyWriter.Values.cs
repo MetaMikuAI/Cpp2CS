@@ -35,10 +35,9 @@ internal sealed partial class CilBodyWriter
                 il.Emit(OpCodes.Call, new GenericInstanceMethod(Unrecovered().Value) { GenericArguments = { TypeReference(hole.Type) } });
                 break;
             case ConstantValue c:
-                if (c.Type is GenericParameterRef { IsReferenceConstrained: false })
+                if (c.Type is GenericParameterRef)
                 {
-                    var zero = Temp(c.Type);
-                    il.Emit(OpCodes.Ldloca, zero); il.Emit(OpCodes.Initobj, TypeReference(c.Type)); il.Emit(OpCodes.Ldloc, zero);
+                    EmitDefault(c.Type);
                 }
                 else if (ManagedTypes.IsReferenceType(c.Type)) il.Emit(OpCodes.Ldnull);
                 else if (ManagedTypes.IsNativePointer(c.Type) || c.Type is ByRefRef)
@@ -75,14 +74,16 @@ internal sealed partial class CilBodyWriter
             case UnboxAddressValue unbox: Value(unbox.Operand); il.Emit(OpCodes.Unbox, TypeReference(unbox.Target)); break;
             case UnboxValue unbox: Value(unbox.Operand); il.Emit(OpCodes.Unbox_Any, TypeReference(unbox.Target)); break;
             case IsInstValue test:
-                Value(test.Operand);
-                if (test.Operand.Type is GenericParameterRef { IsReferenceConstrained: false }) il.Emit(OpCodes.Box, TypeReference(test.Operand.Type));
+                ValueFor(test.Operand, types.Object);
                 il.Emit(OpCodes.Isinst, TypeReference(test.Target));
-                // isinst 的结果是对象引用；开放泛型局部需要恢复为 !T 栈类型。
-                if (test.BoxedType is null && test.Target is GenericParameterRef { IsReferenceConstrained: false }) il.Emit(OpCodes.Unbox_Any, TypeReference(test.Target));
+                // isinst 的结果是对象引用；泛型参数局部需要恢复为 T 栈类型。
+                if (test.BoxedType is null && test.Target is GenericParameterRef) il.Emit(OpCodes.Unbox_Any, TypeReference(test.Target));
                 break;
             case CheckedCastValue cast:
-                Value(cast.Operand); il.Emit(OpCodes.Castclass, TypeReference(cast.Target)); break;
+                ValueFor(cast.Operand, types.Object);
+                il.Emit(OpCodes.Castclass, TypeReference(cast.Target));
+                if (cast.Target is GenericParameterRef) il.Emit(OpCodes.Unbox_Any, TypeReference(cast.Target));
+                break;
             case NewObjectValue created:
                 {
                     for (var i = 0; i < created.Arguments.Count; i++)
@@ -174,8 +175,8 @@ internal sealed partial class CilBodyWriter
                 var no = Instruction.Create(OpCodes.Nop);
                 var end = Instruction.Create(OpCodes.Nop);
                 Value(c.Condition); il.Emit(OpCodes.Brfalse, no);
-                Value(c.True); il.Emit(OpCodes.Br, end);
-                il.Append(no); Value(c.False); il.Append(end); break;
+                ValueFor(c.True, c.Type); il.Emit(OpCodes.Br, end);
+                il.Append(no); ValueFor(c.False, c.Type); il.Append(end); break;
             case BooleanValue b:
                 var shortCircuit = Instruction.Create(OpCodes.Nop);
                 var done = Instruction.Create(OpCodes.Nop);
@@ -282,15 +283,33 @@ internal sealed partial class CilBodyWriter
             return;
         }
         var floating = c.Condition is Cond.FEq or Cond.FUne or Cond.FLt or Cond.FLe or Cond.FGt or Cond.FGe or Cond.FUlt or Cond.FUle or Cond.FUgt or Cond.FUge;
+        if (c.Condition is Cond.Eq or Cond.Ne && (c.Left.Type is GenericParameterRef || c.Right.Type is GenericParameterRef))
+        {
+            var leftGeneric = c.Left.Type as GenericParameterRef;
+            var rightGeneric = c.Right.Type as GenericParameterRef;
+            TypeRef? common = null;
+            if (leftGeneric is not null && (c.Right is ConstantValue { Bits: 0 } || c.Right.Type is GenericParameterRef equalLeft && equalLeft.Equals(leftGeneric)))
+                common = leftGeneric;
+            if (rightGeneric is not null && (c.Left is ConstantValue { Bits: 0 } || c.Left.Type is GenericParameterRef equalRight && equalRight.Equals(rightGeneric)))
+                common ??= rightGeneric;
+            if (common is not null)
+            {
+                ValueFor(c.Left, common);
+                ValueFor(c.Right, common);
+            }
+            else
+            {
+                ValueFor(c.Left, types.Object);
+                ValueFor(c.Right, types.Object);
+            }
+            il.Emit(OpCodes.Ceq);
+            if (c.Condition == Cond.Ne) Invert();
+            return;
+        }
         if (ManagedTypes.IsReferenceType(c.Left.Type) || ManagedTypes.IsReferenceType(c.Right.Type))
         {
-            void Reference(ManagedValue operand)
-            {
-                if (operand is ConstantValue { Bits: 0 }) { il.Emit(OpCodes.Ldnull); return; }
-                Value(operand);
-                if (operand.Type is GenericParameterRef { IsReferenceConstrained: false }) il.Emit(OpCodes.Box, TypeReference(operand.Type));
-            }
-            Reference(c.Left); Reference(c.Right);
+            ValueFor(c.Left, types.Object);
+            ValueFor(c.Right, types.Object);
         }
         else if (floating) { Floating(c.Left); Floating(c.Right); }
         else

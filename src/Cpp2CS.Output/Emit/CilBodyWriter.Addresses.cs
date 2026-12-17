@@ -1,3 +1,4 @@
+using Cpp2CS.Ir;
 using Mono.Cecil.Cil;
 
 namespace Cpp2CS.Output;
@@ -31,8 +32,355 @@ internal sealed partial class CilBodyWriter
                 return;
             }
         }
+        // 精化读出的具体类型只在 IL 需要更具体的栈类型时才写 castclass；目标类型已经满足接收位置时不重复转换。
+        if (expected is not null && value is CheckedCastValue cast && ElidesCheckedCast(cast, expected))
+        {
+            ValueFor(cast.Operand, expected);
+            return;
+        }
+        if (expected is not null && value is not HoleValue && TryConvertValue(value, expected)) return;
         Value(value);
     }
+
+    private bool ElidesCheckedCast(CheckedCastValue cast, TypeRef expected)
+    {
+        if (!ManagedTypes.IsReferenceType(expected) || expected is GenericParameterRef) return false;
+        if (expected.Equals(types.Object)) return true;
+        var operand = cast.Operand.Type;
+        return operand is not GenericParameterRef && ManagedTypes.IsReferenceType(operand)
+            && (operand.Equals(expected) || types.IsAssignable(operand, expected));
+    }
+
+    /// <summary>
+    /// 泛型参数与引用类型之间的隐式转换（ECMA-335 III.1.8.1.2.3）：null/default 变成 default(T)，
+    /// 引用对象变成 unbox.any T，值类型参数在引用位置变成 box T。装箱对象保存了确切装箱类型时，引用位置按该类型补 castclass。
+    /// </summary>
+    private bool TryConvertValue(ManagedValue value, TypeRef expected)
+    {
+        if (expected is GenericParameterRef)
+        {
+            if (value is ConstantValue { Bits: 0 })
+            {
+                EmitDefault(expected);
+                return true;
+            }
+            if (value.Type.Equals(expected) || value.Type is GenericParameterRef) return false;
+            if (ManagedTypes.IsReferenceType(value.Type))
+            {
+                Value(value);
+                il.Emit(OpCodes.Unbox_Any, TypeReference(expected));
+                return true;
+            }
+            return false;
+        }
+        if (expected is ByRefRef or PointerRef || !ManagedTypes.IsReferenceType(expected)) return false;
+        if (value.Type is GenericParameterRef actual)
+        {
+            Value(value);
+            il.Emit(OpCodes.Box, TypeReference(actual));
+            if (!expected.Equals(types.Object)) il.Emit(OpCodes.Castclass, TypeReference(expected));
+            return true;
+        }
+        if (expected.Equals(types.Object)) return false;
+        if (value is BoxValue box)
+        {
+            Value(box);
+            il.Emit(OpCodes.Castclass, TypeReference(expected));
+            return true;
+        }
+        if (value is LocalValue local && boxedLocals.TryGetValue(local.Variable, out var boxed)
+            && types.IsBoxAssignable(boxed, expected))
+        {
+            if (localDeclaredTypes.TryGetValue(local.Variable, out var declared)
+                && (declared.Equals(expected) || types.IsAssignable(declared, expected)))
+                return false;
+            // 泛型参数的装箱没有可证明的运行时类型，补 castclass 也无法通过验证器的类型约束；保持未转换写法。
+            if (boxed is GenericParameterRef) return false;
+            Value(local);
+            il.Emit(OpCodes.Castclass, TypeReference(expected));
+            return true;
+        }
+        return false;
+    }
+
+    private void EmitDefault(TypeRef type)
+    {
+        var local = Temp(type);
+        il.Emit(OpCodes.Ldloca, local);
+        il.Emit(OpCodes.Initobj, TypeReference(type));
+        il.Emit(OpCodes.Ldloc, local);
+    }
+
+    /// <summary>与 ILVerify 同口径的栈上值转换：调用返回的引用对象写进泛型参数位置、泛型参数值写进引用位置。</summary>
+    private void ConvertStack(TypeRef actual, TypeRef expected)
+    {
+        if (actual.Equals(expected)) return;
+        if (expected is GenericParameterRef)
+        {
+            if (actual is not GenericParameterRef && ManagedTypes.IsReferenceType(actual))
+                il.Emit(OpCodes.Unbox_Any, TypeReference(expected));
+            return;
+        }
+        if (actual is GenericParameterRef && ManagedTypes.IsReferenceType(expected))
+        {
+            il.Emit(OpCodes.Box, TypeReference(actual));
+            if (!expected.Equals(types.Object)) il.Emit(OpCodes.Castclass, TypeReference(expected));
+        }
+    }
+
+    /// <summary>记录只有装箱赋值（或同类型装箱值的复制）的局部，供引用位置恢复装箱类型。</summary>
+    private void TrackBoxedLocals(ManagedBody recovered)
+    {
+        boxedLocals.Clear();
+        localDeclaredTypes.Clear();
+        var localTypes = new Dictionary<Variable, TypeRef>();
+        var definitions = new Dictionary<Variable, List<ManagedValue>?>();
+        void Define(Variable variable, TypeRef type, ManagedValue value)
+        {
+            localTypes[variable] = type;
+            if (!definitions.TryGetValue(variable, out var list)) definitions[variable] = list = [];
+            list?.Add(value);
+        }
+        foreach (var statement in recovered.Blocks.SelectMany(b => b.Statements))
+        {
+            if (statement is ManagedAssignment assignment) Define(assignment.Target.Variable, assignment.Target.Type, assignment.Value);
+            if (statement is ManagedCall { Result: { } result })
+            {
+                definitions[result.Variable] = null;
+                localTypes[result.Variable] = result.Type;
+            }
+            foreach (var edge in ManagedValues.Edges(statement))
+                foreach (var copy in edge.Copies) Define(copy.Target.Variable, copy.Target.Type, copy.Value);
+        }
+        bool changed;
+        do
+        {
+            changed = false;
+            foreach (var (variable, list) in definitions)
+            {
+                if (list is null || list.Count == 0 || boxedLocals.ContainsKey(variable)) continue;
+                TypeRef? boxed = null;
+                var valid = true;
+                foreach (var value in list)
+                {
+                    var candidate = value switch
+                    {
+                        BoxValue box => box.Boxed,
+                        LocalValue local when boxedLocals.TryGetValue(local.Variable, out var known) => known,
+                        _ => null,
+                    };
+                    if (candidate is null || boxed is not null && !boxed.Equals(candidate)) { valid = false; break; }
+                    boxed = candidate;
+                }
+                if (!valid || boxed is null) continue;
+                boxedLocals[variable] = boxed;
+                changed = true;
+            }
+        } while (changed);
+        PlanDeclaredLocalTypes(recovered, definitions, localTypes);
+    }
+
+    /// <summary>
+    /// 装箱结果只流向引用类型位置时，把局部直接声明为该位置需要的静态类型：
+    /// 具体值类型的装箱结果可以不经转换存入其基类或接口，写出体不用补只在运行时才有意义的 castclass。
+    /// </summary>
+    private void PlanDeclaredLocalTypes(ManagedBody recovered, Dictionary<Variable, List<ManagedValue>?> definitions,
+        Dictionary<Variable, TypeRef> localTypes)
+    {
+        var candidates = new HashSet<Variable>();
+        foreach (var (variable, list) in definitions)
+            if (list is { Count: > 0 } && localTypes.TryGetValue(variable, out var declared)
+                && ManagedTypes.IsReferenceType(declared) && declared is not GenericParameterRef
+                && list.Any(value => value is BoxValue box && IsConcreteBoxable(box.Boxed)))
+                candidates.Add(variable);
+        if (candidates.Count == 0) return;
+        var expected = new Dictionary<Variable, List<TypeRef>>();
+        var unplannable = new HashSet<Variable>();
+        void Read(Variable variable, TypeRef? type)
+        {
+            if (!candidates.Contains(variable)) return;
+            if (type is null || type is GenericParameterRef or ByRefRef or PointerRef || !ManagedTypes.IsReferenceType(type))
+            {
+                unplannable.Add(variable);
+                return;
+            }
+            if (!expected.TryGetValue(variable, out var list)) expected[variable] = list = [];
+            list.Add(type);
+        }
+        void Walk(ManagedValue value, TypeRef? type)
+        {
+            switch (value)
+            {
+                case LocalValue local: Read(local.Variable, type); break;
+                case ConstantValue or StringValue or TypeHandleValue or SizeOfValue or FieldHandleValue
+                    or MethodHandleValue or StaticCallValue or StaticFieldValue or HoleValue: break;
+                case BoxValue box: Walk(box.Operand, box.Boxed); break;
+                case IsInstValue test: Walk(test.Operand, types.Object); break;
+                case CheckedCastValue cast: Walk(cast.Operand, types.Object); break;
+                case UnboxAddressValue unbox: Walk(unbox.Operand, types.Object); break;
+                case UnboxValue unbox: Walk(unbox.Operand, types.Object); break;
+                case FieldValue field: Walk(field.Receiver, null); break;
+                case AddressValue address: Walk(address.Target, null); break;
+                case PinnedArrayValue pinned: Walk(pinned.Array, null); break;
+                case PointerOffsetValue pointer: Walk(pointer.Pointer, null); Walk(pointer.Offset, null); break;
+                case IndirectValue indirect: Walk(indirect.Address, new ByRefRef(indirect.Type)); break;
+                case ComposedValue composed: foreach (var leaf in composed.Leaves) Walk(leaf.Value, null); break;
+                case NewArrayValue array: Walk(array.Length, null); break;
+                case ArrayLengthValue length: Walk(length.Array, null); break;
+                case StringLengthValue length: Walk(length.String, null); break;
+                case ArrayElementValue element: Walk(element.Array, null); Walk(element.Index, null); break;
+                case MultiArrayElementValue element:
+                    Walk(element.Array, null); foreach (var index in element.Indices) Walk(index, null); break;
+                case NewMultiArrayValue array: foreach (var length in array.Lengths) Walk(length, null); break;
+                case ArrayBoundValue bound: Walk(bound.Array, null); break;
+                case NewObjectValue created:
+                    for (var i = 0; i < created.Arguments.Count; i++)
+                        Walk(created.Arguments[i], i < created.Constructor.Method.Parameters.Count
+                            ? created.Constructor.Concrete(created.Constructor.Method.Parameters[i].Type) : null);
+                    break;
+                case DelegateValue delegated: Walk(delegated.Target, null); break;
+                case BinaryValue binary: Walk(binary.Left, null); Walk(binary.Right, null); break;
+                case UnaryValue unary: Walk(unary.Operand, null); break;
+                case ConversionValue conversion: Walk(conversion.Operand, null); break;
+                case ComparisonValue comparison: Walk(comparison.Left, types.Object); Walk(comparison.Right, types.Object); break;
+                case ChoiceValue choice: Walk(choice.Condition, null); Walk(choice.True, choice.Type); Walk(choice.False, choice.Type); break;
+                case BooleanValue boolean: Walk(boolean.Left, null); Walk(boolean.Right, null); break;
+                case NegatedValue negated: Walk(negated.Operand, null); break;
+                case AsyncResultValue result: if (result.Value is { } completed) Walk(completed, null); break;
+                default: foreach (var child in ManagedValues.Children(value)) Walk(child, null); break;
+            }
+        }
+        void WalkEdge(ManagedEdge edge)
+        {
+            foreach (var copy in edge.Copies) Walk(copy.Value, copy.Target.Type);
+        }
+        foreach (var statement in recovered.Blocks.SelectMany(b => b.Statements))
+        {
+            switch (statement)
+            {
+                case ManagedAssignment assignment:
+                    Walk(assignment.Value, assignment.Target.Type);
+                    break;
+                case ManagedStore store:
+                    switch (store.Target)
+                    {
+                        case FieldValue field:
+                            Walk(field.Receiver, null); Walk(store.Value, field.Type); break;
+                        case StaticFieldValue field:
+                            Walk(store.Value, field.Type); break;
+                        case ArrayElementValue element:
+                            Walk(element.Array, null); Walk(element.Index, null); Walk(store.Value, element.Type); break;
+                        case MultiArrayElementValue element:
+                            Walk(element.Array, null); foreach (var index in element.Indices) Walk(index, null);
+                            Walk(store.Value, element.Type); break;
+                        case IndirectValue indirect:
+                            Walk(indirect.Address, new ByRefRef(indirect.Type)); Walk(store.Value, indirect.Type); break;
+                        default:
+                            Walk(store.Target, null); Walk(store.Value, null); break;
+                    }
+                    break;
+                case ManagedCall call:
+                    {
+                        var invocation = call.Invocation;
+                        var through = ThroughConstraint(invocation);
+                        var parameter = through?.Parameter
+                            ?? (invocation is { Virtual: true, Constraint: null, Receiver: { Type: GenericParameterRef open } and (LocalValue or ArgumentValue) } ? open : null);
+                        var target = through?.Method ?? invocation.Method.OnReceiverInstance(invocation.Receiver?.Type);
+                        if (invocation.Receiver is { } receiver)
+                        {
+                            if (parameter is not null && receiver.Type is GenericParameterRef) Walk(receiver, null);
+                            else
+                            {
+                                TypeRef? receiverType = null;
+                                if (through is null && invocation.Constraint is null && !invocation.Method.Method.IsStatic)
+                                {
+                                    if (receiver.Type is ByRefRef && invocation.Method.Method.Owner.IsValueType)
+                                        receiverType = new ByRefRef(invocation.Method.DeclaringType);
+                                    else if (receiver.Type is not ByRefRef) receiverType = target.DeclaringType;
+                                }
+                                Walk(receiver, receiverType);
+                            }
+                        }
+                        var formalRef = through is null ? target : invocation.Method;
+                        for (var i = 0; i < invocation.Arguments.Count; i++)
+                        {
+                            var formal = i < formalRef.Method.Parameters.Count
+                                ? formalRef.Concrete(formalRef.Method.Parameters[i].Type) : null;
+                            Walk(invocation.Arguments[i], formal);
+                        }
+                        break;
+                    }
+                case ManagedReturn returned:
+                    if (returned.Value is { } value) Walk(value, methodContext.Concrete(methodContext.Method.ReturnType));
+                    break;
+                case ManagedJump jump:
+                    WalkEdge(jump.Edge); break;
+                case ManagedBranch branch:
+                    Walk(branch.Condition, null); WalkEdge(branch.Taken); WalkEdge(branch.Fallthrough); break;
+                case ManagedSwitch table:
+                    Walk(table.Index, null); foreach (var edge in table.Cases) WalkEdge(edge); break;
+                case ManagedThrow thrown:
+                    Walk(thrown.Exception, types.Object); break;
+                case ManagedCheck check:
+                    Walk(check.Condition, null); break;
+                case ManagedAwait awaited:
+                    Walk(awaited.Task, null); break;
+            }
+        }
+        foreach (var variable in candidates)
+        {
+            if (unplannable.Contains(variable) || !expected.TryGetValue(variable, out var uses) || uses.Count == 0) continue;
+            var distinct = uses.Distinct().ToArray();
+            TypeRef? chosen = null;
+            foreach (var candidate in distinct)
+                if (distinct.All(type => candidate.Equals(type) || types.IsAssignable(candidate, type)))
+                {
+                    chosen = candidate;
+                    break;
+                }
+            if (chosen is null || chosen is GenericParameterRef || !ManagedTypes.IsReferenceType(chosen)) continue;
+            if (!localTypes.TryGetValue(variable, out var original) || original.Equals(chosen)) continue;
+            if (definitions[variable] is not { Count: > 0 } values || values.Any(value => value is null || !CanStore(value, chosen))) continue;
+            localDeclaredTypes[variable] = chosen;
+        }
+    }
+
+    private bool CanStore(ManagedValue value, TypeRef target)
+    {
+        static bool AssignableReference(TypeRef from, TypeRef target, ManagedTypes types) =>
+            from is not GenericParameterRef && ManagedTypes.IsReferenceType(from)
+            && (from.Equals(target) || types.IsAssignable(from, target));
+        switch (value)
+        {
+            case BoxValue box:
+                return IsConcreteBoxable(box.Boxed) && types.IsBoxAssignable(box.Boxed, target);
+            case LocalValue local:
+                return AssignableReference(local.Type, target, types);
+            case ArgumentValue argument:
+                return AssignableReference(argument.Type, target, types);
+            case FieldValue field:
+                return AssignableReference(field.Type, target, types);
+            case StaticFieldValue field:
+                return AssignableReference(field.Type, target, types);
+            case ArrayElementValue element:
+                return AssignableReference(element.Type, target, types);
+            case NewObjectValue created:
+                return AssignableReference(created.Type, target, types);
+            case IsInstValue test:
+                return test.BoxedType is null && AssignableReference(test.Target, target, types);
+            case CheckedCastValue cast:
+                return cast.Target is not GenericParameterRef && AssignableReference(cast.Target, target, types);
+            case ConstantValue { Bits: 0 } constant:
+                return constant.Type is not GenericParameterRef && ManagedTypes.IsReferenceType(constant.Type);
+            default:
+                return false;
+        }
+    }
+
+    private bool IsConcreteBoxable(TypeRef type) =>
+        type is not GenericParameterRef and not ArrayRef and not ByRefRef and not PointerRef
+        && !ManagedTypes.IsReferenceType(type)
+        && types.Kind(type) is TypeKind.Struct or TypeKind.Bool or TypeKind.Int or TypeKind.Float or TypeKind.Double;
 
     /// <summary>偏移 0 的字段路径唯一到达 target 时返回该路径；没有路径或存在歧义时为 null。</summary>
     private IReadOnlyList<FieldRef>? FindZeroOffsetPath(TypeRef from, TypeRef to)

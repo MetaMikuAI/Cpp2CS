@@ -95,6 +95,9 @@ internal sealed class TypeUseAnalysis(MethodAnalysis analysis, TypeOracle oracle
             return;
         }
         if (shape.Signature is not { } signature || oracle.Callee(call) is not { } callee) return;
+        if (call.DelegateReceiver is not null && 1 + call.Arguments.Length < operands.Count
+            && oracle.TypeOf(operands[1 + call.Arguments.Length]) is { } delegateType)
+            callee = callee.OnReceiverInstance(delegateType);
         var contents = signature.Arguments.Select(p => values.ArgumentContent(call, p, arguments)).ToArray();
         var construction = callee.Method.Name == ".ctor" && !callee.Method.IsStatic && contents.Length > 0
             && SymTable.Resolve(contents[0]) is ResultSym { Site.Op.Kind: OpKind.NewObject };

@@ -80,9 +80,13 @@ internal sealed partial class BodyBuilder
             var argument = value.Index < 0 && call.Op?.Kind == OpKind.CallDelegate && call.DelegateReceiver is not null
                 ? View(operands[1 + call.Arguments.Length], type, call.Address)
                 // 被吸收的判空要求接收者就是判过的值：换成默认值后 callvirt 必然抛出。
-                : value.Index < 0 && absorbedChecks.Contains(contents[i]) ? Argument(call, value, type, contents[i], arguments, output)
+                : value.Index < 0 && absorbedChecks.Contains(contents[i]) && oracle.ReceiverUsed(call) ? Argument(call, value, type, contents[i], arguments, output)
                 : Unconstrained(shape, value, type, contents[i]) ?? Argument(call, value, type, contents[i], arguments, output);
-            if (value.Index < 0) receiver = argument;
+            if (value.Index < 0)
+            {
+                receiver = argument;
+                callee = callee.OnReceiverInstance(receiver.Type);
+            }
             else managed.Add(argument);
         }
         if (construction is not null)
@@ -94,7 +98,7 @@ internal sealed partial class BodyBuilder
         var constraint = TypeOracle.ConstraintOf(call);
         // 无 constrained. 前缀的值类型方法是地址上的直接调用，callvirt 在值类型上不合法。
         var invocation = new ManagedInvocation(callee, receiver, managed,
-            Virtual: VirtualCall(callee, receiver, dispatched, receiver is not null && absorbedChecks.Contains(contents[0]), constraint))
+            Virtual: VirtualCall(callee, receiver, dispatched, receiver is not null && absorbedChecks.Contains(contents[0]) && oracle.ReceiverUsed(call), constraint))
             { Constraint = constraint };
         LocalValue? result = null;
         var returnType = callee.Concrete(callee.Method.ReturnType);
