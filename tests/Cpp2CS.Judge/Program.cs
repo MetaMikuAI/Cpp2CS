@@ -1,0 +1,52 @@
+namespace Cpp2CS.Judge;
+
+/// <summary>裁判入口：judge：原生机器码与产物目录中已发布 CIL 的执行对照。</summary>
+internal static class Program
+{
+    private static int Main(string[] args)
+    {
+        Console.OutputEncoding = System.Text.Encoding.UTF8;
+        if (args is ["judge", var binary, var metadata, var product, .. var rest])
+        {
+            string? manifest = null;
+            string[] options;
+            if (rest.Length > 0 && !rest[0].StartsWith("--", StringComparison.Ordinal))
+            {
+                manifest = rest[0];
+                options = rest[1..];
+            }
+            else options = rest;
+            return Execution.ExecutionCheck.Run(binary, metadata, product, manifest, options);
+        }
+        return Usage();
+    }
+
+    private static int Usage()
+    {
+        Console.Error.WriteLine("用法:");
+        Console.Error.WriteLine("  Cpp2CS.Judge judge <binary> <global-metadata.dat> <产物目录> [清单] [--symbols 文件] [--cases N] [--extra-cases N] [--time-limit 秒] [--jobs N] [--output 结果.tsv] [--verbose]");
+        return 2;
+    }
+}
+
+internal sealed class Assertions
+{
+    private int failures;
+    private int passes;
+
+    public void True(bool condition, string message)
+    {
+        if (condition) { passes++; return; }
+        failures++;
+        Console.WriteLine($"✗ {message}");
+    }
+
+    public void Equal<T>(T expected, T actual, string message) =>
+        True(EqualityComparer<T>.Default.Equals(expected, actual), $"{message}：期望 {expected}，实际 {actual}");
+
+    public int Finish(string name)
+    {
+        Console.WriteLine(failures == 0 ? $"✓ {name}：{passes} 项通过" : $"✗ {name}：{failures} 项失败，{passes} 项通过");
+        return failures == 0 ? 0 : 1;
+    }
+}

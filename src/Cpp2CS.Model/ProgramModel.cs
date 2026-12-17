@@ -73,6 +73,19 @@ public static class TypeRefs
         _ => false,
     };
 
+    /// <summary>两个类型引用是否为同一运行时实例：开放参数须来自同一声明者。</summary>
+    public static bool SameInstantiation(TypeRef a, TypeRef b) => a.Equals(b) && (a, b) switch
+    {
+        (GenericParameterRef x, GenericParameterRef y) =>
+            (x.Parameter is not null ? ReferenceEquals(x.Parameter, y.Parameter) : ReferenceEquals(x, y)),
+        (DefinitionRef x, DefinitionRef y) => x.Arguments.Count == y.Arguments.Count
+            && x.Arguments.Zip(y.Arguments).All(p => SameInstantiation(p.First, p.Second)),
+        (ArrayRef x, ArrayRef y) => SameInstantiation(x.Element, y.Element),
+        (PointerRef x, PointerRef y) => SameInstantiation(x.Element, y.Element),
+        (ByRefRef x, ByRefRef y) => SameInstantiation(x.Element, y.Element),
+        _ => true,
+    };
+
     /// <summary>以类与方法实参代入泛型参数；实参不足的参数保持原样。</summary>
     public static TypeRef Substitute(this TypeRef type, IReadOnlyList<TypeRef> typeArguments, IReadOnlyList<TypeRef> methodArguments) => type switch
     {
@@ -259,6 +272,8 @@ public sealed class MethodDef
 
     public bool IsStatic => (Attributes & MethodAttributes.Static) != 0;
     public bool IsVirtual => (Attributes & MethodAttributes.Virtual) != 0;
+    /// <summary>是否为引用类型实例构造函数。</summary>
+    public bool IsReferenceConstructor => Name == ".ctor" && !IsStatic && !Owner.IsValueType;
     public bool IsAbstract => (Attributes & MethodAttributes.Abstract) != 0;
     /// <summary>派生类可以覆盖：虚方法，不是 final，所在类型也没有封闭。对其他方法 call 与 callvirt 进入同一方法体，callvirt 只多一次判空。</summary>
     public bool IsOverridable => IsVirtual && (Attributes & MethodAttributes.Final) == 0 && (Owner.Attributes & System.Reflection.TypeAttributes.Sealed) == 0;
@@ -295,6 +310,11 @@ public sealed record MethodRef(MethodDef Method, IReadOnlyList<TypeRef> TypeArgu
     public static MethodRef Open(MethodDef method) => new(method,
         method.Owner.GenericParameters.Select(p => (TypeRef)new GenericParameterRef(p.Name, false, p.Position) { Parameter = p }).ToArray(),
         method.GenericParameters.Select(p => (TypeRef)new GenericParameterRef(p.Name, true, p.Position) { Parameter = p }).ToArray());
+
+    public bool IsClosed => MethodArguments.Count == Method.GenericParameters.Count
+        && Closed(DeclaringType) && MethodArguments.All(Closed);
+
+    private static bool Closed(TypeRef type) => !type.ContainsGenericParameter();
 
     public bool Equals(MethodRef? other) => other is not null && Method == other.Method && TypeArguments.SequenceEqual(other.TypeArguments) && MethodArguments.SequenceEqual(other.MethodArguments);
     public override int GetHashCode() => MethodArguments.Aggregate(TypeArguments.Aggregate(Method.Index, (h, a) => HashCode.Combine(h, a)), (h, a) => HashCode.Combine(h, a));
@@ -370,6 +390,12 @@ public sealed class ProgramModel
         }
         return usage;
     }
+
+    /// <summary>解析器的实际输入是一次原子读取的槽内容。低位清零的值已经安装，包括零。</summary>
+    public static bool IsResolvedUsageWord(ulong word) => (word & 1) == 0;
+
+    public Usage? DecodeUsageWord(ulong word) => word < uint.MaxValue && !IsResolvedUsageWord(word)
+        ? DecodeToken((uint)(word >> 29), ((uint)word & 0x1fff_ffff) >> 1) : null;
 
     public Usage? DecodeToken(uint kind, uint index) => (UsageKind)kind switch
     {

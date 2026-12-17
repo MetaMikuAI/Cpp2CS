@@ -1,4 +1,5 @@
 using Cpp2CS.Ir;
+using Cpp2CS.Machine.Flow;
 
 namespace Cpp2CS.Machine.Lifting;
 
@@ -7,6 +8,44 @@ using Storage = Cpp2CS.Ir.Storage;
 /// <summary>未化简 SSA 的入口读取；未知指令或不完整控制流不能证明参数未用。</summary>
 internal static class NativeInputs
 {
+    /// <summary>
+    /// 被调方有未解析的间接出口时证明输入寄存器未读：入口到每条路径上第一次被整体覆写之前都没有被读、
+    /// 也没有流进任何调用或间接出口。
+    /// </summary>
+    public static bool UnreadBeforeIndirectExit(LiftedFunction lifted, Storage input)
+    {
+        var function = lifted.Function;
+        if (!lifted.Succeeded || function.Problems.Count != 0 || function.Dead.Count != 0 || function.UnresolvedIndirectJumps == 0
+            || function.EntryBlock.Start != function.Entry || function.EntryBlock.Predecessors.Count != 0) return false;
+        var pending = new Queue<Block>([function.EntryBlock]);
+        var seen = new HashSet<Block>();
+        while (pending.TryDequeue(out var block))
+        {
+            if (!seen.Add(block)) continue;
+            if (block.Handler != null || block.IsLandingPad) return false;
+            var killed = false;
+            foreach (var statement in block.Statements)
+            {
+                if (statement is Phi) continue;
+                if (statement is not (Define or Store or Nop or Branch or Jump or Return or IndirectJump { Targets.Length: > 0 }
+                        or Call { Kind: CallKind.Direct or CallKind.Tail })
+                    || function.Range.ExceptionTargetAt(statement.Address) != default) return false;
+                if (statement is IndirectJump table && !table.Targets.ToHashSet().SetEquals(block.NormalSuccessors.Select(b => b.Start))) return false;
+                if (ExprMap.Operands(statement).SelectMany(ExprMap.Walk).Any(e => e is Unknown or Intrinsic or Read or Entry
+                        || e is Use use && use.Variable.Storage == input)) return false;
+                if (statement is Define d && d.Target.Storage == input)
+                {
+                    killed = true;
+                    break;
+                }
+            }
+            if (killed) continue;
+            if (block.Successors.Count == 0 && block.Statements.LastOrDefault() is not (Return or Call { DoesNotReturn: true })) return false;
+            foreach (var successor in block.Successors) pending.Enqueue(successor);
+        }
+        return true;
+    }
+
     public static HashSet<Storage>? Reads(LiftedFunction lifted, RuntimeStructLayout layout, Func<Call, Storage, bool>? unused = null, Func<Call, bool>? knownTail = null)
     {
         var statements = lifted.Function.Blocks.SelectMany(b => b.Statements).ToArray();

@@ -56,6 +56,7 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
         this.slotAddressesBeforeCall = slotAddressesBeforeCall;
         BuildExportChains();
         interfaceSlowPath = InterfaceSlowPath();
+        CardMark = FindCardMark();
     }
 
     public RuntimeHelper? At(ulong address) => frozenHelpers is not null

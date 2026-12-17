@@ -1,6 +1,6 @@
 namespace Cpp2CS.Tests;
 
-/// <summary>测试入口。execute：原生机器码与写出的 CIL 在同一合成内存上的执行对照。</summary>
+/// <summary>测试入口：模型、布局表与合同检查。</summary>
 internal static class Program
 {
     private static int Main(string[] args)
@@ -11,15 +11,13 @@ internal static class Program
             ["check-models", var binary, var metadata, var cache] => ArchitectureChecks.Run(binary, metadata, cache),
             ["check-layouts"] => LayoutTableChecks.Run(),
             ["check-contracts"] => ContractChecks.Run(),
-            ["execute", var binary, var metadata, var list, .. var options] => Execution.ExecutionCheck.Run(binary, metadata, list, options),
             _ => Usage(),
         };
     }
 
     private static int Usage()
     {
-        Console.Error.WriteLine("用法: Cpp2CS.Tests execute <libil2cpp.so> <global-metadata.dat> <方法清单> [--fact-cache-file 文件] [--cases N] [--output 结果.tsv] [--verbose]");
-        Console.Error.WriteLine("      Cpp2CS.Tests check-models <libil2cpp.so> <global-metadata.dat> <事实缓存>");
+        Console.Error.WriteLine("用法: Cpp2CS.Tests check-models <libil2cpp.so> <global-metadata.dat> <事实缓存>");
         Console.Error.WriteLine("      Cpp2CS.Tests check-layouts");
         Console.Error.WriteLine("      Cpp2CS.Tests check-contracts");
         return 2;

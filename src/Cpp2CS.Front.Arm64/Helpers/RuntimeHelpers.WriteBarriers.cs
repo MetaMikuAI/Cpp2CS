@@ -5,6 +5,60 @@ namespace Cpp2CS.Facts;
 public sealed partial class RuntimeHelpers
 {
     private readonly ConcurrentDictionary<ulong, bool> notificationBarriers = new();
+    public ulong? CardMark { get; private set; }
+    private readonly ConcurrentDictionary<ulong, WriteBarrierContract?> barriers = new();
+
+    /// <summary>从有名的三参 API 核实 *x1 = x2，且随后标记同一地址所在的页。</summary>
+    private ulong? FindCardMark()
+    {
+        if (map.Image.Architecture != Cpp2CS.Model.Architecture.Arm64 || !map.Image.Exports.TryGetValue("il2cpp_gc_wbarrier_set_field", out var api)) return null;
+        return TraceBarrier(api, null) is ({ Destination: 1, StoredValue: 2 }, var terminal) ? terminal : null;
+    }
+
+    public WriteBarrierContract? BarrierAt(ulong entry) => CardMark is { } terminal
+        ? barriers.GetOrAdd(entry, address => TraceBarrier(address, terminal)?.Contract) : null;
+
+    // 只接受寄存器搬运、至多一次完整引用写入与无条件跳转。身份与 ABI 均从当前入口计算。
+    private (WriteBarrierContract Contract, ulong Terminal)? TraceBarrier(ulong entry, ulong? terminal) =>
+        TraceArmBarrier(entry, terminal, map.Word, map.IsEntry);
+
+    internal static (WriteBarrierContract Contract, ulong Terminal)? TraceArmBarrier(ulong entry, ulong? terminal,
+        Func<ulong, uint?> wordAt, Func<ulong, bool> isEntry)
+    {
+        var regs = Enumerable.Range(0, 8).ToArray();
+        int? destination = null, value = null;
+        var operations = new List<Stmt>();
+        var pc = entry;
+        for (var count = 0; count < 24 && wordAt(pc) is { } word; count++)
+        {
+            if (terminal == pc || terminal is null && A64.IsAdrp(word)
+                && CardMarkingBody(Enumerable.Range(0, 18).Select(i => wordAt(pc + (uint)i * 4) ?? 0).ToArray()))
+                return destination is null || destination == regs[0] ? (new(regs[0], value), pc) : null;
+            operations.Clear();
+            Arm64Lifter.Lift(pc, word, operations);
+            switch (operations)
+            {
+                case [Jump jump] when A64.IsB(word):
+                    pc = jump.Target;
+                    continue;
+                case [Assign { Target: { Bank: Bank.Gpr, Index: >= 0 and < 8 } target, Value: var copied }]
+                    when Input(copied) is { } source:
+                    regs[target.Index] = source;
+                    break;
+                case [Store store] when destination is null && Input(store.Target) is { } address && Input(store.Value) is { } reference:
+                    destination = address;
+                    value = reference;
+                    break;
+                default: return null;
+            }
+            pc += 4;
+            if (isEntry(pc)) return null;
+        }
+        return null;
+
+        int? Input(Expr expression) => Fold.Simplify(expression) is Read { Width: 64, Storage: { Bank: Bank.Gpr, Index: >= 0 and < 8 } source }
+            ? regs[source.Index] : null;
+    }
 
     /// <summary>GC 位图通知只标记地址所在页，不读取或写入该地址中的引用。</summary>
     public bool IsNotificationOnlyBarrier(ulong address) => notificationBarriers.GetOrAdd(address, entry =>

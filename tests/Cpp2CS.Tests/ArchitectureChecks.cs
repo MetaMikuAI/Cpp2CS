@@ -18,7 +18,6 @@ using Cpp2CS.Recovery.Memory;
 using Cpp2CS.Recovery.Runtime;
 using Cpp2CS.Recovery.Typing;
 using Cpp2CS.Recovery.Values;
-using Cpp2CS.Tests.Execution;
 using Cecil = Mono.Cecil;
 using Cil = Mono.Cecil.Cil;
 
@@ -112,7 +111,6 @@ internal static class ArchitectureChecks
         FloatingOperands(checks, facts, types);
         StackGuards(checks, facts);
         OnceGuards(checks, facts);
-        Verdicts(checks);
         return checks.Finish("架构边界");
     }
 
@@ -2683,16 +2681,6 @@ internal static class ArchitectureChecks
         }
     }
 
-    private static void Verdicts(Assertions check)
-    {
-        check.Equal(ExecutionVerdict.Partial, ExecutionVerdicts.Classify(32, 30, 0), "部分种子通过不能称为完整验证");
-        check.Equal(3, ExecutionVerdicts.ExitCode([]), "空清单不能成功");
-        check.Equal(3, ExecutionVerdicts.ExitCode([ExecutionVerdict.NotWritten]), "没有写出不能成功");
-        check.Equal(3, ExecutionVerdicts.ExitCode([ExecutionVerdict.Verified, ExecutionVerdict.NotCheckable]), "不支持的用例使验证不完整");
-        check.Equal(1, ExecutionVerdicts.ExitCode([ExecutionVerdict.Mismatch, ExecutionVerdict.Partial]), "差异优先报告失败");
-        check.Equal(3, ExecutionVerdicts.ExitCode([ExecutionVerdict.Verified, ExecutionVerdict.CheckerFailed]), "对照器出错不能算通过");
-        check.Equal(0, ExecutionVerdicts.ExitCode([ExecutionVerdict.Verified]), "全部请求用例通过才成功");
-    }
 
     /// <summary>
     /// 夹具类型。证明被拒绝时，同程序集的调用方按原生代码直接写出访问（不留洞）；要从洞看出拒绝的检查把调用方放在 <see cref="CallerAssembly"/>。

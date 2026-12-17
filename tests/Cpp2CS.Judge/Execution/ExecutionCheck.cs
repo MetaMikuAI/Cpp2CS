@@ -1,0 +1,498 @@
+using System.Globalization;
+using Cpp2CS.Facts;
+using Cpp2CS.Input;
+using Mono.Cecil;
+using Mono.Cecil.Cil;
+
+namespace Cpp2CS.Judge.Execution;
+
+/// <summary>
+/// 执行对照（方法级差分）：从产物目录读取已发布的方法体，按若干种子合成输入与环境，在同一份合成内存上分别解释 CIL、
+/// 在 Unicorn 中执行原机器码，比较事件序列（分配、调用及实参、抛出、返回值）与事件发生时两侧写过的内存。
+/// verified：全部请求用例一致；partial：部分用例一致，其余不支持；mismatch：任一用例不一致。
+/// 没有可比较用例或方法未写出均为验证不完整；对照器内部异常直接暴露。
+/// </summary>
+internal static partial class ExecutionCheck
+{
+    private const int Cases = 32;
+    private const int DefaultMaxExtraCases = 96;
+
+    internal sealed record ExecutionSummary(
+        int Tested,
+        int Written,
+        int Verified,
+        int Partial,
+        int Mismatch,
+        int NotCheckable,
+        int NotWritten,
+        int CheckerFailed,
+        string? FirstFailure,
+        int ExitCode);
+
+    private sealed record JudgeCase(ulong Address, string Name, MethodRef? Instance, MethodDefinition? Definition, string? NotWrittenDetail);
+
+    private sealed record OutputRow(ulong Address, string Name, string Text, ExecutionVerdict Verdict, string Detail, int Order);
+
+    public static int Run(string binary, string metadata, string productDirectory, string? manifest, string[] options) =>
+        RunSummary(binary, metadata, productDirectory, manifest, options, quiet: false).ExitCode;
+
+    internal static ExecutionSummary RunSummary(string binary, string metadata, string productDirectory, string? manifest, string[] options,
+        bool quiet = false)
+    {
+        var caseCount = Option(options, "--cases") is { } requested ? int.Parse(requested, CultureInfo.InvariantCulture) : Cases;
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(caseCount);
+        var maxExtraCases = Option(options, "--extra-cases") is { } extraRequested
+            ? int.Parse(extraRequested, CultureInfo.InvariantCulture) : DefaultMaxExtraCases;
+        ArgumentOutOfRangeException.ThrowIfNegative(maxExtraCases);
+        var jobs = Option(options, "--jobs") is { } jobRequested ? int.Parse(jobRequested, CultureInfo.InvariantCulture) : 1;
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(jobs);
+        var runOptions = new RecoveryOptions();
+        if (Option(options, "--fact-cache-file") is { } cache)
+            runOptions = runOptions with { FactCacheFile = Path.GetFullPath(cache) };
+        if (Option(options, "--symbols") is { } symbols)
+            runOptions = runOptions with { SymbolsFile = Path.GetFullPath(symbols) };
+        var verbose = options.Contains("--verbose");
+        // 每个方法的墙钟上限（秒）；超时的用例记为不可检查，不计入一致。
+        TimeSpan? timeLimit = Option(options, "--time-limit") is { } seconds
+            ? TimeSpan.FromSeconds(double.Parse(seconds, CultureInfo.InvariantCulture)) : null;
+        var output = Option(options, "--output");
+
+        var facts = FactsBuilder.Build(binary, metadata, options: runOptions, derived: null);
+        var types = new ManagedTypes(facts.Model, facts.Layouts);
+        using var product = ProductReader.Load(productDirectory, facts.Model);
+        List<JudgeCase> cases;
+        try
+        {
+            cases = ReadCases(facts, product, manifest, caseCount);
+        }
+        catch (InvalidDataException e)
+        {
+            if (!quiet) Console.Error.WriteLine(e.Message);
+            return new ExecutionSummary(0, 0, 0, 0, 0, 0, 0, 0, e.Message, 2);
+        }
+
+        var results = new OutputRow[cases.Count];
+        var chunkCount = Math.Min(jobs, Math.Max(1, cases.Count));
+        Parallel.For(0, chunkCount, new ParallelOptions { MaxDegreeOfParallelism = jobs }, worker =>
+        {
+            var cecil = new CecilModel(product);
+            var index = new WorldIndex(facts, types);
+            using var machine = new NativeMachine(facts);
+            var interpreter = new CilInterpreter(cecil, index);
+            interpreter.SetNoReturn(machine.NoReturn);
+            for (var i = worker; i < cases.Count; i += chunkCount)
+            {
+                interpreter.ResetCalls();
+                var item = cases[i];
+                Outcome outcome;
+                if (item.Definition is null || item.Instance is null)
+                    outcome = new Outcome(ExecutionVerdict.NotWritten, 0, caseCount, 0, $"；{item.NotWrittenDetail ?? "没有方法体"}");
+                else
+                    outcome = Guarded(item.Instance, item.Definition, cecil, interpreter, machine, index, verbose, caseCount, maxExtraCases, item.Address, timeLimit);
+                var text = $"0x{item.Address:x}\t{item.Name}\t{outcome.Verdict.Label()}\t{outcome.Matches}/{outcome.TotalCases}\t{outcome.Coverage:F2}\t{outcome.Detail.TrimStart('；')}\t{interpreter.EnteredCount}\t{outcome.ExtraCases}\t{outcome.CoveredBy}\t{outcome.BaseSummary}\t{outcome.OutsideFrozenRuntimeFunctions}";
+                results[i] = new OutputRow(item.Address, item.Name, text, outcome.Verdict, outcome.Detail, i);
+            }
+        });
+
+        var ordered = results.OrderBy(r => r.Address).ThenBy(r => r.Name, StringComparer.Ordinal).ThenBy(r => r.Order).ToArray();
+        using (var table = output is null ? null : new StreamWriter(output) { AutoFlush = true })
+            foreach (var row in ordered) table?.WriteLine(row.Text);
+        var verdicts = new Dictionary<ExecutionVerdict, int>();
+        string? firstFailure = null;
+        foreach (var row in ordered)
+        {
+            verdicts[row.Verdict] = verdicts.GetValueOrDefault(row.Verdict) + 1;
+            if (row.Verdict != ExecutionVerdict.Verified)
+            {
+                firstFailure ??= $"{row.Verdict.Label()} 0x{row.Address:x} {row.Name}{row.Detail}";
+                if (!quiet) Console.WriteLine($"  {row.Verdict.Label()} 0x{row.Address:x} {row.Name}{row.Detail}");
+            }
+        }
+        var writtenCount = cases.Count(c => c.Definition is not null && c.Instance is not null);
+        if (!quiet)
+        {
+            Console.WriteLine($"执行对照：写出 {writtenCount}/{cases.Count}，"
+                + string.Join("，", verdicts.OrderBy(p => p.Key).Select(p => $"{p.Key.Label()} {p.Value}")));
+        }
+        return new ExecutionSummary(
+            cases.Count,
+            writtenCount,
+            verdicts.GetValueOrDefault(ExecutionVerdict.Verified),
+            verdicts.GetValueOrDefault(ExecutionVerdict.Partial),
+            verdicts.GetValueOrDefault(ExecutionVerdict.Mismatch),
+            verdicts.GetValueOrDefault(ExecutionVerdict.NotCheckable),
+            verdicts.GetValueOrDefault(ExecutionVerdict.NotWritten),
+            verdicts.GetValueOrDefault(ExecutionVerdict.CheckerFailed),
+            firstFailure,
+            ExecutionVerdicts.ExitCode(results.Select(r => r.Verdict)));
+    }
+
+    private static List<JudgeCase> ReadCases(ProgramFacts facts, ProductReader product, string? manifest, int caseCount)
+    {
+        var cases = new List<JudgeCase>();
+        if (manifest is null)
+        {
+            foreach (var row in product.Emitted)
+            {
+                if (ResolveCase(facts, product, row, out var resolved, out var detail)) cases.Add(resolved!);
+                else cases.Add(new JudgeCase(row.Address, row.Method, null, null, detail));
+            }
+            return cases;
+        }
+        if (!File.Exists(manifest)) throw new InvalidDataException($"找不到清单 {manifest}");
+        var number = 0;
+        foreach (var raw in File.ReadLines(manifest))
+        {
+            number++;
+            var line = raw.TrimEnd('\r');
+            if (line.Length == 0 || line.StartsWith('#')) continue;
+            var fields = line.Split('\t');
+            if (fields.Length < 2 || fields[1].Length == 0)
+                throw new InvalidDataException($"方法清单第 {number} 行需要入口和方法名：{line}");
+            var addressText = fields[0].StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? fields[0][2..] : fields[0];
+            if (!ulong.TryParse(addressText, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var address))
+                throw new InvalidDataException($"方法清单第 {number} 行的十六进制入口无效：{fields[0]}");
+            var name = fields[1];
+            string? assembly = null;
+            uint? token = null;
+            if (fields.Length == 4)
+            {
+                var tokenText = fields[3].StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? fields[3][2..] : fields[3];
+                if (fields[2].Length == 0 || !uint.TryParse(tokenText, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out var parsedToken))
+                    throw new InvalidDataException($"方法清单第 {number} 行需要程序集和有效的 MethodDef 令牌：{line}");
+                assembly = fields[2];
+                token = parsedToken;
+            }
+            var matches = product.Emitted.Where(r => r.Address == address && r.Method == name
+                && (assembly is null || Path.GetFileName(r.Assembly) == Path.GetFileName(assembly))
+                && (token is null || r.Token == token)).ToArray();
+            if (matches.Length > 1 && token is not null)
+                matches = matches.Where(r => r.Token == token).ToArray();
+            if (matches.Length == 1)
+            {
+                if (ResolveCase(facts, product, matches[0], out var resolved, out var detail)) cases.Add(resolved!);
+                else cases.Add(new JudgeCase(address, name, null, null, detail));
+            }
+            else if (matches.Length > 1)
+                throw new InvalidDataException($"0x{address:x} 处的 {name} 对应多个产物条目");
+            else
+                cases.Add(new JudgeCase(address, name, null, null, "没有方法体"));
+        }
+        return cases;
+    }
+
+    private static MethodDef? FindDefinition(ProgramFacts facts, ProductReader product, ProductReader.EmittedRow row)
+    {
+        var body = product.FindMethod(row.Assembly, row.Token);
+        return body is not null && product.Methods.TryGetValue(body, out var definition) ? definition : null;
+    }
+
+    private static bool ResolveCase(ProgramFacts facts, ProductReader product, ProductReader.EmittedRow row,
+        out JudgeCase? resolved, out string? detail)
+    {
+        resolved = null;
+        detail = null;
+        var body = product.FindMethod(row.Assembly, row.Token);
+        var definition = FindDefinition(facts, product, row);
+        if (body is null || definition is null)
+        {
+            detail = "产物程序集里没有对应方法";
+            return false;
+        }
+        if (!product.IsPublished(body))
+        {
+            detail = "没有方法体";
+            return false;
+        }
+        resolved = new JudgeCase(row.Address, row.Method, ResolveInstance(facts, definition, row.Address, row.Method), body, null);
+        return true;
+    }
+
+    private static MethodRef ResolveInstance(ProgramFacts facts, MethodDef definition, ulong entry, string name)
+    {
+        var owners = new List<CodeOwner>();
+        if (facts.Model.Code.TryGetValue(entry, out var list)) owners.AddRange(list);
+        foreach (var item in facts.EntriesAt(entry))
+            if (item.Method is not null && item.Kind is EntryKind.Method or EntryKind.GenericMethod or EntryKind.AdjustorThunk or EntryKind.GenericAdjustorThunk)
+                owners.Add(new CodeOwner(item.Method, item.Kind is EntryKind.GenericMethod or EntryKind.GenericAdjustorThunk));
+        var candidates = owners.Where(o => o.Method.Method == definition).Select(o => o.Method).DistinctBy(NativeBindings.Key).ToArray();
+        if (candidates.Length == 0)
+            return definition.Address == entry || definition.Address == 0
+                ? new MethodRef(definition, [], [])
+                : throw new InvalidDataException($"0x{entry:x} 处没有方法 {name} 的定义 {definition}");
+        if (candidates.Length == 1) return candidates[0];
+        var exact = candidates.Where(m => m.ToString() == name).ToArray();
+        if (exact.Length == 1) return exact[0];
+        return candidates
+            .OrderBy(m => m.TypeArguments.Concat(m.MethodArguments).Any(a => !ManagedTypes.IsReferenceType(a) || FieldLayouts.IsFullyShared(a)))
+            .ThenBy(m => NativeBindings.Key(m), StringComparer.Ordinal)
+            .First();
+    }
+
+    private static string? Option(string[] options, string name) =>
+        options.SkipWhile(o => o != name).Skip(1).FirstOrDefault();
+
+    /// <summary>Reason：不可检查时的主要原因（用例最多的一类，去掉具体类型与方法名以便汇总）。</summary>
+    private sealed record Outcome(
+        ExecutionVerdict Verdict,
+        int Matches,
+        int TotalCases,
+        double Coverage,
+        string Detail,
+        string Reason = "",
+        int ThrowCases = 0,
+        int ExtraCases = 0,
+        string CoveredBy = "-",
+        string BaseSummary = "-")
+    {
+        public int OutsideFrozenRuntimeFunctions { get; init; }
+    }
+
+    /// <summary>对照器自身出错时这个方法没有结论，记为 checker-failed 并继续；一个方法不能让整轮对照中断。</summary>
+    private static Outcome Guarded(MethodRef tested, MethodDefinition definition, CecilModel cecil, CilInterpreter interpreter, NativeMachine machine, WorldIndex index, bool verbose, int caseCount = Cases, int maxExtraCases = DefaultMaxExtraCases, ulong? nativeEntry = null, TimeSpan? timeLimit = null)
+    {
+        try { return Check(tested, definition, cecil, interpreter, machine, index, verbose, caseCount, maxExtraCases, nativeEntry, timeLimit); }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            return new Outcome(ExecutionVerdict.CheckerFailed, 0, caseCount, 0, $"；{e.GetType().Name}：{e.Message}（{e.StackTrace?.Split('\n').FirstOrDefault()?.Trim()}）");
+        }
+    }
+
+    private static Outcome Check(MethodRef tested, MethodDefinition definition, CecilModel cecil, CilInterpreter interpreter, NativeMachine machine, WorldIndex index, bool verbose, int caseCount = Cases, int maxExtraCases = DefaultMaxExtraCases, ulong? nativeEntry = null, TimeSpan? timeLimit = null)
+    {
+        var deadline = timeLimit is { } limit ? DateTime.UtcNow + limit : (DateTime?)null;
+        cecil.Context = tested;
+        machine.OutsideFrozenRuntimeFunctions.Clear();
+        var entry = nativeEntry ?? tested.Method.Address;
+        if (index.Facts.Code.At(entry) is not { } function)
+            return new Outcome(ExecutionVerdict.NotCheckable, 0, caseCount, 0, $"；入口 0x{entry:x} 缺少函数区间", "入口缺少函数区间");
+        // 原生侧只拦截调用，块内的栅栏指令无法逐条记录。
+        if (machine.HasInlineFence(entry))
+            return new Outcome(ExecutionVerdict.NotCheckable, 0, caseCount, 0, "；原生函数体含内联栅栏指令，无法记录栅栏事件", "原生函数体含内联栅栏指令");
+        NativeAbiSignature signature;
+        try { signature = index.StructAbi.Signature(tested); }
+        catch (Unsupported e) { return new Outcome(ExecutionVerdict.NotCheckable, 0, caseCount, 0, $"；{e.Message}", e.Message); }
+        var executed = definition;
+        // 世界按被解释方法体的提示生成，和 CIL 的对照用同一批输入。
+        var hints = HintsOf(executed, cecil);
+        NativeMethodAnalysis? nativeAnalysis = null;
+        Outcome? outcome;
+        do { outcome = Pass(); } while (outcome is null);
+        return outcome with { OutsideFrozenRuntimeFunctions = machine.OutsideFrozenRuntimeFunctions.Count };
+
+        // 一次重跑重建所有用例和覆盖统计，方法的总时限不重置。
+        Outcome? Pass()
+        {
+            FieldRef[] statics;
+            ThrowPlan?[] throwPlans;
+            machine.Covered.Clear();
+            statics = interpreter.StaticFields(executed, tested).Distinct().ToArray();
+            throwPlans = ThrowPlans(tested, executed, cecil, interpreter, index, caseCount: caseCount);
+            var throwCases = 0;
+            var matches = 0;
+            var mismatches = new List<string>();
+            var unsupported = new Dictionary<string, int>();
+            HashSet<Instruction>? arrayAccesses = Environment.GetEnvironmentVariable("EXECUTION_ARRAY_COVERAGE") == "1" ? [] : null;
+            static bool ArrayLoad(Instruction i) => i.OpCode.Code is Code.Ldelem_Any or Code.Ldelem_I1 or Code.Ldelem_U1 or Code.Ldelem_I2 or Code.Ldelem_U2;
+            static bool ArrayStore(Instruction i) => i.OpCode.Code is Code.Stelem_Any or Code.Stelem_I1 or Code.Stelem_I2;
+            HashSet<Instruction> arrayInstructions = arrayAccesses is null ? [] : definition.Body.Instructions.Where(i => ArrayLoad(i) || ArrayStore(i)).ToHashSet();
+            var arrayCases = 0;
+            var returns = 0;
+            for (var seed = 0; seed < caseCount; seed++)
+            {
+                if (deadline is { } end && DateTime.UtcNow > end)
+                {
+                    unsupported[World.TimeLimitReason] = unsupported.GetValueOrDefault(World.TimeLimitReason) + caseCount - seed;
+                    break;
+                }
+                var world = new World(index, seed, hints, InitializedOwner(tested)) { ThrowPlan = throwPlans[seed], Deadline = deadline };
+                try
+                {
+                    foreach (var field in statics) world.PrepareStatic(field);
+                    var (bits, values) = Arguments(world, interpreter, tested, signature);
+                    var cil = interpreter.Run(world, executed, tested, values);
+                    var native = machine.Run(world, tested, signature, bits, cil.Callees, entry);
+                    if (arrayAccesses is not null)
+                    {
+                        var completed = cil.ArrayAccesses!.Where(arrayInstructions.Contains).ToArray();
+                        arrayAccesses.UnionWith(completed);
+                        if (completed.Length > 0) arrayCases++;
+                        if (cil.Result?.StartsWith("return ", StringComparison.Ordinal) == true) returns++;
+                    }
+                    if (native.PlannedThrowReached && cil.PlannedThrowReached) throwCases++;
+                    if (Environment.GetEnvironmentVariable("EXECUTION_TRACE") == $"0x{tested.Method.Address:x}")
+                        Console.WriteLine($"    种子 {seed}：{string.Join(" | ", cil.Events.Select(e => e.Text))}");
+                    var difference = Trace.Compare(world, native, cil, out var eventIndex);
+                    if (difference is not null)
+                    {
+                        if (interpreter.Retry(cil, eventIndex, out var exhausted)) return null;
+                        if (exhausted) return new Outcome(ExecutionVerdict.NotCheckable, 0, caseCount, 0, "；进入调用点重跑次数超过上限", "进入调用点重跑次数超过上限");
+                    }
+                    if (difference is not null)
+                        mismatches.Add($"种子 {seed}：{difference}");
+                    else matches++;
+                    if (verbose && difference is not null)
+                    {
+                        Console.WriteLine($"    种子 {seed} 原生：{string.Join(" | ", native.Events.Select(e => e.Text))}");
+                        Console.WriteLine($"    种子 {seed} CIL ：{string.Join(" | ", cil.Events.Select(e => e.Text))}");
+                    }
+                }
+                catch (Unsupported e)
+                {
+                    unsupported[e.Message] = unsupported.GetValueOrDefault(e.Message) + 1;
+                }
+            }
+            if (arrayAccesses is not null)
+                Console.WriteLine($"ARRAY_COVERAGE\t0x{tested.Method.Address:x}\t{tested}\t{arrayAccesses.Count(ArrayLoad)}\t{arrayInstructions.Count(ArrayLoad)}\t{arrayAccesses.Count(ArrayStore)}\t{arrayInstructions.Count(ArrayStore)}\t{arrayCases}\t{returns}\t{caseCount}");
+
+            var baseStats = machine.ComputeCoverageStats(function);
+            var baseVerdict = ExecutionVerdicts.Classify(caseCount, matches, mismatches.Count);
+            var baseSummary = $"{baseVerdict.Label()}:{matches}/{caseCount}:{baseStats.Ratio:F2}";
+
+            var extraCases = 0;
+            var improvedCategories = new List<string>();
+            var currentStats = baseStats;
+            if (maxExtraCases > 0 && mismatches.Count == 0 && !currentStats.IsFull && (deadline is null || DateTime.UtcNow <= deadline))
+            {
+                nativeAnalysis ??= TargetedInputs.AnalyzeNative(machine, index.Facts, entry);
+                var targetedPlan = TargetedInputs.Plan(nativeAnalysis, index, tested, signature, machine.Covered, maxExtraCases);
+                for (var extraIndex = 0; extraIndex < targetedPlan.Cases.Count && extraCases < maxExtraCases; extraIndex++)
+                {
+                    if (deadline is { } end && DateTime.UtcNow > end) break;
+                    var spec = targetedPlan.Cases[extraIndex];
+                    if (spec.Category == TargetedInputs.ClassInitCategory && !targetedPlan.HasUncoveredClassInit(machine.Covered))
+                        continue;
+                    var seed = caseCount + extraIndex;
+                    var coveredSnapshot = new HashSet<(ulong Address, uint Size)>(machine.Covered);
+                    var world = new World(index, seed, targetedPlan.NativeHints, InitializedOwner(tested), spec.Overrides) { Deadline = deadline };
+                    try
+                    {
+                        foreach (var field in statics) world.PrepareStatic(field);
+                        var (bits, values) = Arguments(world, interpreter, tested, signature);
+                        var cil = interpreter.Run(world, executed, tested, values);
+                        var native = machine.Run(world, tested, signature, bits, cil.Callees, entry);
+                        var difference = Trace.Compare(world, native, cil, out var eventIndex);
+                        if (difference is not null)
+                        {
+                            if (interpreter.Retry(cil, eventIndex, out var exhausted)) return null;
+                            if (exhausted) return new Outcome(ExecutionVerdict.NotCheckable, 0, caseCount, 0, "；进入调用点重跑次数超过上限", "进入调用点重跑次数超过上限", BaseSummary: baseSummary);
+                        }
+                        extraCases++;
+                        if (difference is not null)
+                        {
+                            mismatches.Add($"种子 {seed}（{spec.Category}）：{difference}");
+                            if (verbose)
+                            {
+                                Console.WriteLine($"    种子 {seed}（{spec.Category}）原生：{string.Join(" | ", native.Events.Select(e => e.Text))}");
+                                Console.WriteLine($"    种子 {seed}（{spec.Category}）CIL ：{string.Join(" | ", cil.Events.Select(e => e.Text))}");
+                            }
+                            break;
+                        }
+                        matches++;
+                        var afterStats = machine.ComputeCoverageStats(function);
+                        if (afterStats.MissingBytes < currentStats.MissingBytes)
+                        {
+                            if (!improvedCategories.Contains(spec.Category)) improvedCategories.Add(spec.Category);
+                            currentStats = afterStats;
+                        }
+                        if (currentStats.IsFull) break;
+                    }
+                    catch (Unsupported e) when (e.Message == World.TimeLimitReason)
+                    {
+                        machine.Covered.Clear();
+                        machine.Covered.UnionWith(coveredSnapshot);
+                        break;
+                    }
+                    catch (Unsupported e)
+                    {
+                        machine.Covered.Clear();
+                        machine.Covered.UnionWith(coveredSnapshot);
+                        extraCases++;
+                        unsupported[e.Message] = unsupported.GetValueOrDefault(e.Message) + 1;
+                    }
+                }
+            }
+
+            var totalCases = caseCount + extraCases;
+            var coverage = machine.ComputeCoverageStats(function).Ratio;
+            var detail = (mismatches.Count > 0 ? $"；不一致 {mismatches.Count}，首例 {mismatches[0]}" : "")
+                + (unsupported.Count > 0 ? $"；不可检查 {unsupported.Values.Sum()}（{string.Join("；", unsupported.OrderByDescending(u => u.Value).Take(3).Select(u => $"{u.Value}× {u.Key}"))}）" : "");
+            var verdict = ExecutionVerdicts.Classify(totalCases, matches, mismatches.Count);
+            var reason = unsupported.Count > 0 ? Category(unsupported.MaxBy(u => u.Value).Key) : "";
+            var coveredBy = improvedCategories.Count == 0 ? "-" : string.Join(",", improvedCategories);
+            return new Outcome(verdict, matches, totalCases, coverage, detail, reason, throwCases, extraCases, coveredBy, baseSummary);
+        }
+    }
+
+    /// <summary>不可检查原因的类别：去掉其中的类型、方法、地址等具体部分。</summary>
+    private static string Category(string reason)
+    {
+        var text = System.Text.RegularExpressions.Regex.Replace(reason, @"0x[0-9a-f]+", "#");
+        // 原因的格式多为"描述 具体对象"或"描述 具体对象：细节"：类型名、方法名中含有 '.'、'<'，按词去掉
+        var words = text.Split(' ').Select(w => w.Contains('.') || w.Contains('<') || w.Contains('`') ? "…" : w);
+        return string.Join(' ', words);
+    }
+
+    /// <summary>
+    /// 被测类型的静态构造正在运行，或精确初始化的调用者已触发该类型。beforefieldinit 的普通调用仍可从冷态开始。
+    /// </summary>
+    private static TypeRef? InitializedOwner(MethodRef tested) =>
+        ClassInitialization.OwnerInitializedOnEntry(tested.Method) ? tested.DeclaringType : null;
+
+    /// <summary>方法 IL 中的整数常量（及其 ±1、相反数 ±1）与类型操作数（isinst、newobj、box、newarr、ldtoken）。</summary>
+    private static Hints HintsOf(Mono.Cecil.MethodDefinition method, CecilModel cecil)
+    {
+        var constants = new SortedSet<ulong>();
+        var types = new List<TypeRef>();
+        foreach (var instruction in method.Body.Instructions)
+        {
+            long? constant = instruction.OpCode.Code switch
+            {
+                Code.Ldc_I4_S => (sbyte)instruction.Operand, Code.Ldc_I4 => (int)instruction.Operand, Code.Ldc_I8 => (long)instruction.Operand,
+                >= Code.Ldc_I4_M1 and <= Code.Ldc_I4_8 => instruction.OpCode.Code - Code.Ldc_I4_0,
+                _ => null,
+            };
+            // 相反数也取：x == -3 常被写成 x + 3 == 0
+            if (constant is { } c)
+                foreach (var v in new[] { c - 1, c, c + 1, -c - 1, -c, -c + 1 }) constants.Add(unchecked((ulong)v));
+            try
+            {
+                TypeRef? type = instruction.Operand switch
+                {
+                    Mono.Cecil.TypeReference t when instruction.OpCode.Code is Code.Isinst or Code.Castclass or Code.Box or Code.Ldtoken => cecil.Type(t),
+                    Mono.Cecil.TypeReference t when instruction.OpCode.Code == Code.Newarr => new ArrayRef(cecil.Type(t), 1),
+                    Mono.Cecil.MethodReference m when instruction.OpCode.Code == Code.Newobj => cecil.Method(m).DeclaringType,
+                    _ => null,
+                };
+                if (type is not null && !types.Contains(type)) types.Add(type);
+            }
+            catch (Unsupported) { }
+        }
+        return new Hints(constants.ToArray(), types);
+    }
+
+    /// <summary>按 ABI 合成实参：this 为声明类型（或其具体子类）的对象，值类型的 this 为指向数据的指针；其余参数按类型取值。</summary>
+    private static (List<byte[]> Bits, List<StackValue> Values) Arguments(World world, CilInterpreter interpreter, MethodRef method, NativeAbiSignature signature)
+    {
+        var bits = new List<byte[]>();
+        var values = new List<StackValue>();
+        var types = StructAbi.ArgumentTypes(method);
+        for (var position = 0; position < types.Length; position++)
+        {
+            var type = types[position];
+            byte[] bytes;
+            if (position == 0 && signature.This is not null)
+            {
+                var value = type is ByRefRef b ? world.ValueStorage(b.Element, "this") : world.Object(type, "this", 0);
+                if (value == 0 && type is DefinitionRef { Definition: { IsInterface: false, IsValueType: false } } declared)
+                    value = world.Instance(declared, "this", 0);
+                if (value == 0) throw new Unsupported($"没有可作为 this 的 {type} 对象");
+                bytes = StructAbi.Bytes(value, 8);
+            }
+            else bytes = world.ValueBytes(type, $"arg{position}");
+            bits.Add(bytes);
+            values.Add(interpreter.FromBytes(type, bytes));
+        }
+        return (bits, values);
+    }
+}

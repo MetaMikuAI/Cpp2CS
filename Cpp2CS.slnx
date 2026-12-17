@@ -17,6 +17,7 @@
     <Project Path="src/Cpp2CS.Cli/Cpp2CS.Cli.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/Cpp2CS.Judge/Cpp2CS.Judge.csproj" />
     <Project Path="tests/Cpp2CS.Tests/Cpp2CS.Tests.csproj" />
   </Folder>
 </Solution>

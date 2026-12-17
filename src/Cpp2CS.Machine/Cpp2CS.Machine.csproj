@@ -14,6 +14,7 @@
     <InternalsVisibleTo Include="Cpp2CS.Output" />
     <InternalsVisibleTo Include="Cpp2CS.Pipeline" />
     <InternalsVisibleTo Include="Cpp2CS.Cli" />
+    <InternalsVisibleTo Include="Cpp2CS.Judge" />
   </ItemGroup>
 
   <ItemGroup>

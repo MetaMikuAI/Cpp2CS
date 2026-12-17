@@ -1,0 +1,87 @@
+using Cpp2CS.Model;
+using Mono.Cecil;
+using Mono.Cecil.Cil;
+
+namespace Cpp2CS.Judge.Execution;
+
+internal readonly record struct CallSite(MethodDef Caller, int Offset);
+
+internal sealed partial class CilInterpreter
+{
+    private const int MaxDepth = 4;
+    private const int MaxRetries = 64;
+    private readonly HashSet<CallSite> entered = [];
+    private readonly HashSet<MethodDef> active = [];
+    private readonly Dictionary<(Instruction Instruction, MethodDef Target), MethodDefinition?> publishedCache = [];
+    public int EnteredCount => entered.Count;
+    public void ResetCalls()
+    {
+        entered.Clear();
+        active.Clear();
+        publishedCache.Clear();
+    }
+
+    // 每次重跑只加入一个未进入过、实际可进入的调用点。嵌套调用点也按定义和偏移去重。
+    public bool Retry(CilSide side, int eventIndex, out bool exhausted)
+    {
+        exhausted = false;
+        if (!side.CallSites.TryGetValue(eventIndex, out var call) || !call.Eligible || entered.Contains(call.Site)) return false;
+        if (entered.Count == MaxRetries)
+        {
+            exhausted = true;
+            return false;
+        }
+        return entered.Add(call.Site);
+    }
+
+    // 只执行本次发布的定义体，在该调用的闭合上下文里解释 VAR/MVAR。不能用另一次恢复的实例体替换输出。
+    private MethodDefinition? Published(Instruction instruction, MethodRef callee)
+    {
+        if (!callee.IsClosed || SharedTypes.IsFullyShared(callee.DeclaringType) || callee.MethodArguments.Any(SharedTypes.IsFullyShared)) return null;
+        var key = (instruction, callee.Method);
+        if (publishedCache.TryGetValue(key, out var cached)) return cached;
+        var reference = (MethodReference)instruction.Operand;
+        MethodDefinition? body;
+        try { body = reference.Resolve(); }
+        catch (AssemblyResolutionException) { body = null; }
+        return publishedCache[key] = body is { HasBody: true } && model.IsPublished(body) ? body : null;
+    }
+
+    private StackValue? AtOrdinaryCall(CilSide side, CallSite site, Instruction instruction, MethodRef target, MethodRef callee, StackValue[] values)
+    {
+        var eligible = (instruction.OpCode.Code == Code.Call || instruction.OpCode.Code == Code.Callvirt && !target.Method.IsOverridable)
+            && callee.Method == target.Method && !IsTested(callee) && !active.Contains(callee.Method) && active.Count < MaxDepth;
+        var body = eligible ? Published(instruction, callee) : null;
+        if (body is null || !entered.Contains(site))
+        {
+            side.CallSites[side.Events.Count] = (site, body is not null);
+            return OrdinaryCall(side, callee, values);
+        }
+        active.Add(callee.Method);
+        try { return Execute(side, body, callee, values, transparent: true); }
+        finally { active.Remove(callee.Method); }
+    }
+
+    /// <summary>按已进入调用的实际泛型上下文收集静态字段，分别准备输入。</summary>
+    public IEnumerable<FieldRef> StaticFields(MethodDefinition definition, MethodRef instance)
+    {
+        var pending = new Queue<(MethodDefinition Body, MethodRef Method, int Depth)>();
+        var seen = new HashSet<MethodRef>();
+        pending.Enqueue((definition, instance, 0));
+        while (pending.TryDequeue(out var next))
+        {
+            if (!seen.Add(next.Method)) continue;
+            var context = model.InContext(next.Method);
+            foreach (var instruction in next.Body.Body.Instructions)
+            {
+                if (instruction.OpCode.Code is Code.Ldsfld or Code.Stsfld or Code.Ldsflda)
+                    yield return context.Field((FieldReference)instruction.Operand);
+                if (next.Depth < MaxDepth && entered.Contains(new(next.Method.Method, instruction.Offset)) && instruction.Operand is MethodReference called)
+                {
+                    var method = context.Method(called);
+                    if (Published(instruction, method) is { } body) pending.Enqueue((body, method, next.Depth + 1));
+                }
+            }
+        }
+    }
+}

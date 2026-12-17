@@ -12,6 +12,16 @@ public sealed record CodeFunction(ulong Start, ulong End, CodeRegion Region, Bou
     public ExceptionRegion[] ExceptionRegions { get; init; } = [];
     /// <summary>PLT 桩所引用的动态符号名。</summary>
     public string? Import { get; init; }
+    /// <summary>附属片段（例如非连续链式展开区间）。</summary>
+    public FunctionRange[] Fragments { get; init; } = [];
+    public bool HasExceptionRegions => ExceptionRegions.Length > 0;
+
+    /// <summary>该原生地址的异常落地入口和动作偏移；没有对应条目时均为零。</summary>
+    public (ulong LandingPad, ulong Action) ExceptionTargetAt(ulong address)
+    {
+        var region = ExceptionRegions.FirstOrDefault(r => r.Start <= address && address < r.End);
+        return (region?.LandingPad ?? 0, region?.ActionOffset ?? 0);
+    }
 }
 
 /// <summary>
