@@ -141,6 +141,7 @@ internal sealed class InlineProof
     {
         FieldValue field => field.Pending,
         StaticFieldValue field => field.Pending,
+        ComposedValue composed => composed.Pending,
         _ => null,
     };
 
@@ -342,11 +343,12 @@ internal sealed class InlineProof
     /// <summary>锚点上覆盖最多的替换；没有待证访问减少的替换时记下失败原因（次级替换仍返回，由调用者决定是否采纳）。</summary>
     private Replacement? Inline(ManagedBody body, Anchor anchor)
     {
+        var composedAccess = anchor.Access as ComposedValue;
         var (field, receiver) = anchor.Access switch
         {
             FieldValue access => (access.Field, access.Receiver.Type),
             StaticFieldValue access => (access.Field, (TypeRef?)null),
-            _ when anchor.Call is not null => ((FieldRef?)null, (TypeRef?)null),
+            _ when anchor.Call is not null || anchor.Access is ComposedValue => ((FieldRef?)null, (TypeRef?)null),
             _ => throw new InvalidOperationException(anchor.Access?.ToString() ?? "null"),
         };
         if (Spent)
@@ -369,14 +371,16 @@ internal sealed class InlineProof
         (ManagedBody Body, (int, int, int) Key, string Form, MethodRef Method, ulong At)? best = null;
         var candidates = anchor.Call is { } pendingCall
             ? CallCandidates(pendingCall.Invocation.Method, pendingCall.Invocation.Receiver?.Type)
-            : Candidates(field!, receiver!);
-        var label = anchor.Call is { } labelled ? $"调用 {labelled.Invocation.Method.Method.Name}" : field!.Field.Name;
+            : composedAccess is not null ? ComposedCandidates(composedAccess) : Candidates(field!, receiver!);
+        var label = anchor.Call is { } labelled ? $"调用 {labelled.Invocation.Method.Method.Name}"
+            : composedAccess is not null ? $"构造 {composedAccess.StructType}" : field!.Field.Name;
         foreach (var (method, template) in candidates)
         {
             if (Spent) { reasons.Add((Exhausted, int.MaxValue)); break; }
-            var candidateReceiver = anchor.Call is null ? receiver
+            var candidateReceiver = anchor.Call is null ? (composedAccess is not null ? null : receiver)
                 : method.Method.IsStatic ? null : AnchorReceiverType(anchor.Call, method);
-            var initialized = anchor.Call is null
+            var initialized = composedAccess is not null ? method.DeclaringType
+                : anchor.Call is null
                 ? (receiver is null ? field!.DeclaringType : null)
                 : (method.Method.IsStatic && method.DeclaringType.Equals(anchor.Call.Invocation.Method.DeclaringType) ? method.DeclaringType : null);
             if (evidence.CallFailure(method, candidateReceiver, initialized) is { } illegal) { reasons.Add((illegal, -1)); continue; }
@@ -486,6 +490,36 @@ internal sealed class InlineProof
         return candidates[(field, receiver)] = sorted;
     }
 
+    private readonly Dictionary<(TypeRef, string), IReadOnlyList<(MethodRef Method, Program Template)>> composedCandidates = [];
+
+    /// <summary>结构体值的候选工厂：声明类型上返回同一结构体的静态方法，模板访问该值的某个叶子字段。</summary>
+    private IReadOnlyList<(MethodRef Method, Program Template)> ComposedCandidates(ComposedValue composed)
+    {
+        if (composed.StructType is not DefinitionRef structure) return [];
+        // 结构体自己的工厂方法构造本类型时不再寻回同类工厂，避免工厂之间互相以对方的模板作证明。
+        if (structure.Definition == caller.Method.Owner) return [];
+        var fields = composed.Leaves.SelectMany(l => l.Path).Select(f => f.Field).ToHashSet();
+        var key = (composed.StructType, string.Join(",", fields.Select(f => f.Index).OrderBy(i => i)));
+        if (composedCandidates.TryGetValue(key, out var known)) return known;
+        var found = new List<(MethodRef, Program)>();
+        foreach (var definition in structure.Definition.Methods)
+        {
+            if (!definition.IsStatic || definition.GenericParameters.Count != 0 || definition.Name is ".ctor" or ".cctor") continue;
+            var method = new MethodRef(definition, structure.Arguments, []);
+            if (method.Method == caller.Method || !method.Concrete(definition.ReturnType).Equals(structure)) continue;
+            if (Template(method) is not { } template) continue;
+            var touches = template.Body.Blocks.SelectMany(b => b.Statements)
+                .SelectMany(s => ManagedValues.Of(s).Concat(ManagedValues.CopiedValues(s)).SelectMany(ManagedValues.Walk))
+                .Any(v => FieldAccessor.FieldOf(v) is { } f ? fields.Contains(f.Field)
+                    : v is ComposedValue c && c.Leaves.Any(l => l.Path.Any(f => fields.Contains(f.Field))));
+            if (touches) found.Add((method, template));
+        }
+        IReadOnlyList<(MethodRef, Program)> sorted = found
+            .OrderBy(f => f.Item2.Body.Blocks.Sum(b => b.Statements.Count))
+            .ThenBy(f => $"{f.Item1.Method.Owner.FullName}.{f.Item1.Method.Name}", StringComparer.Ordinal).ToArray();
+        return composedCandidates[key] = sorted;
+    }
+
     private readonly Dictionary<(MethodRef, TypeRef?), IReadOnlyList<(MethodRef Method, Program Template)>> callCandidates = [];
 
     /// <summary>包装待证调用的可访问候选：模板存在且方法体里调用目标方法的候选，按方法体大小排序。</summary>
@@ -515,6 +549,7 @@ internal sealed class InlineProof
     private static bool SameMethod(MethodRef a, MethodRef b) =>
         a.Equals(b) || Joint.SharedCode(a, b) || Joint.SameSlot(a.Method, b.Method);
 
+    /// <summary>证明未成立的待证调用去掉待证标记，保留原调用并按普通权限检查写出。</summary>
     private static ManagedBody ClearCallAccess(ManagedBody body) => body with
     {
         Blocks = body.Blocks.Select(b => b with
@@ -855,6 +890,9 @@ internal sealed class InlineProof
         }
         ManagedValue Visit(ManagedValue value)
         {
+            // 同程序集的只读结构体组成保持按叶子写出，收尾时去掉待证标记。
+            if (value is ComposedValue { Pending: not null } composed)
+                return composed with { Pending = null };
             // 写入经过的不可访问值类型字段没有证明：取不到它的地址，经过它的整个位置是洞。
             if (PendingOf(value) is null && ManagedValues.Walk(value).OfType<AddressValue>().Select(a => a.Target)
                 .OfType<FieldValue>().FirstOrDefault(f => f.Pending is { Write: true } && Unfold(f) is null) is { Pending: { } through })

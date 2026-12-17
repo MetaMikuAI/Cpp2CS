@@ -246,7 +246,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
     private static bool HasPending(ManagedStatement statement) =>
         statement is ManagedCall { Pending: not null }
         || ManagedValues.Of(statement).Concat(ManagedValues.CopiedValues(statement))
-            .SelectMany(ManagedValues.Walk).Any(v => v is FieldValue { Pending: not null } or StaticFieldValue { Pending: not null });
+            .SelectMany(ManagedValues.Walk).Any(v => v is FieldValue { Pending: not null } or StaticFieldValue { Pending: not null } or ComposedValue { Pending: not null });
 
     private SideState CallerSide(Attempt attempt, Program program, bool tracing)
     {
@@ -628,7 +628,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
     /// </summary>
     private ManagedValue? Compose(DefinitionRef structure, List<(IReadOnlyList<FieldRef> Path, ManagedValue Value)> parts, Moment moment)
     {
-        if (parts.All(p => p.Path.All(f => evidence.Accessible(f, f.DeclaringType)))) return new ComposedValue(structure, parts);
+        if (parts.All(p => p.Path.All(f => evidence.Accessible(f, f.DeclaringType)
+            && (f.Field.Attributes & System.Reflection.FieldAttributes.InitOnly) == 0))) return new ComposedValue(structure, parts);
         if (ValueConstruction?.Invoke(structure, parts) is { } construction) return new NewObjectValue(construction.Constructor, construction.Arguments) { Transparent = true };
         if (parts.All(p => p.Path.Count == 1)) return Initializer(structure, parts, moment);
         var direct = new List<(IReadOnlyList<FieldRef> Path, ManagedValue Value)>();

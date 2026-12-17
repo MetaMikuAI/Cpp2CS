@@ -271,7 +271,16 @@ internal sealed partial class BodyBuilder
     /// </summary>
     private void StoreTo(Location place, Sym bits, ulong address, List<ManagedStatement> output)
     {
-        if (Leafwise(bits, place.Type) && oracle.FieldValues(bits, (DefinitionRef)place.Type) is { } fields)
+        // 值类型构造函数写 this 的只读字段是合法的：按字段组成的值直接逐字段写回 this，不经过构造证明；
+        // 整体读出的值仍整体写入。
+        if (IsOwnStructCtorThis(place) && place.Type is DefinitionRef own && types.Kind(own) == TypeKind.Struct
+            && oracle.Aggregate(bits, own) is { Whole: null, Snapshot: null } && oracle.FieldValues(bits, own) is { } ownFields)
+        {
+            foreach (var (projection, part) in ownFields)
+                StoreTo(place with { Path = [.. place.Path, .. projection.Path], Type = projection.Type }, part, address, output);
+            return;
+        }
+        if (Leafwise(bits, place.Type!) && oracle.FieldValues(bits, (DefinitionRef)place.Type!) is { } fields)
         {
             foreach (var (projection, part) in fields)
                 StoreTo(place with { Path = [.. place.Path, .. projection.Path], Type = projection.Type }, part, address, output);
@@ -284,6 +293,14 @@ internal sealed partial class BodyBuilder
         var destination = LocationValue(place, address, store: true);
         var value = View(bits, place.Type, address);
         output.Add(destination is LocalValue local ? new ManagedAssignment(address, local, value) : new ManagedStore(address, destination, value));
+    }
+
+    private bool IsOwnStructCtorThis(Location place)
+    {
+        var method = analysis.Method.Method;
+        return method is { Name: ".ctor", IsStatic: false, Owner.IsValueType: true }
+            && place is { Kind: LocationKind.Reference, Base: ArgSym { Index: -1 }, Path.Count: 0, ByteOffset: null, Strided: false }
+            && place.Type is DefinitionRef type && type.Definition == method.Owner && type.Arguments.Count == 0;
     }
 
     /// <summary>

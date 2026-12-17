@@ -73,6 +73,8 @@ public sealed record ComposedValue(TypeRef StructType, IReadOnlyList<(IReadOnlyL
 {
     /// <summary>有同程序集的不可访问叶子、构造没有证明，按原生代码逐个写入；见 <see cref="FieldValue.Unfolded"/>。</summary>
     public bool Unfolded { get; init; }
+    /// <summary>等待内联的逆以工厂方法证明的构造；只在恢复过程中出现。</summary>
+    public PendingAccess? Pending { get; init; }
 }
 /// <summary>读取/写入已定型的结构体根，地址必须由托管存储位置证明。</summary>
 public sealed record IndirectValue(ManagedValue Address, TypeRef Type, int Width = 0) : ManagedValue(Type, Width);

@@ -403,13 +403,16 @@ internal sealed partial class BodyBuilder
     private ManagedValue Composed(DefinitionRef structure, List<(IReadOnlyList<FieldRef> Path, ManagedValue Value)> leaves, ulong address)
     {
         if (TryCompose(structure, leaves, address) is { } composed) return composed;
-        var hidden = leaves.SelectMany(l => l.Path).Where(f => !fields.Accessible(f, f.DeclaringType)).ToArray();
-        var reason = $"内存 字段 {hidden[0].Field.Owner.FullName}.{hidden[0].Field.Name} 对调用方不可访问，结构体值按叶子组成";
+        var hidden = leaves.SelectMany(l => l.Path)
+            .Where(f => !fields.Accessible(f, f.DeclaringType) || (f.Field.Attributes & System.Reflection.FieldAttributes.InitOnly) != 0).ToArray();
+        var reason = hidden[0].Field.Owner.Assembly == analysis.Method.Method.Owner.Assembly
+            ? $"内存 字段 {hidden[0].Field.Owner.FullName}.{hidden[0].Field.Name} 不可直接写入，结构体值按叶子组成"
+            : $"内存 字段 {hidden[0].Field.Owner.FullName}.{hidden[0].Field.Name} 对调用方不可访问，结构体值按叶子组成";
         if (hidden.All(f => f.Field.Owner.Assembly == analysis.Method.Method.Owner.Assembly)
             && !Inlining.InlineProof.SharedArgument(analysis.Method, [structure, .. leaves.SelectMany(l => l.Path).Select(f => f.DeclaringType)]))
         {
             unfolded.Add(new Cpp2CS.Diagnostics.RuleTrace(Inlining.InlineProof.UnfoldedRule, address, Cpp2CS.Diagnostics.RewriteStatus.Applied, "same-assembly-leaves", reason, null));
-            return new ComposedValue(structure, leaves) { Unfolded = true };
+            return new ComposedValue(structure, leaves) { Unfolded = true, Pending = new(address, reason, true) };
         }
         return Hole(address, reason, structure);
     }
@@ -420,7 +423,8 @@ internal sealed partial class BodyBuilder
     /// </summary>
     private ManagedValue? TryCompose(DefinitionRef structure, List<(IReadOnlyList<FieldRef> Path, ManagedValue Value)> leaves, ulong address)
     {
-        if (!leaves.Any(l => l.Path.Any(f => !fields.Accessible(f, f.DeclaringType)))) return new ComposedValue(structure, leaves);
+        if (!leaves.Any(l => l.Path.Any(f => !fields.Accessible(f, f.DeclaringType)
+            || (f.Field.Attributes & System.Reflection.FieldAttributes.InitOnly) != 0))) return new ComposedValue(structure, leaves);
         // 显式布局中重叠的同一段位按可访问的字段组成，不可访问的字段不必再写。
         if (leaves.Where(l => l.Path[^1] is var field && !fields.Accessible(field, field.DeclaringType) && Overlapped(field)).ToArray() is { Length: > 0 } covered)
             return TryCompose(structure, leaves.Except(covered).ToList(), address);
