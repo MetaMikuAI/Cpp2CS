@@ -52,6 +52,7 @@ internal static class ContractChecks
         ReinterpretChecks.Run(check);
         CallFactsChecks.Run(check);
         LoweringChecks.Run(check);
+        ReadonlyAccessChecks.Run(check);
         return check.Finish("平台合同");
     }
 
