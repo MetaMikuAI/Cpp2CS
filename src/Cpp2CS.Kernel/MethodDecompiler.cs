@@ -273,6 +273,7 @@ public sealed class MethodDecompiler
         var environment = new MethodEnvironment(method, signature, shapes);
         var splits = PathSplitting.Run(function, f => ValueModel.Build(f, environment),
             v => new TypeOracle(types, facts, method, environment.Shape, v), lifter.Calls, lifter.Machine.Convention.StackPointer, rewriter.RecognizeSplitTypeChecks);
+        CheckedClassValues.RefineSyntheticCasts(function);
         InvokerCallsPass.AfterSplitting(function, method, rewriter);
         // 分派在内存提升之前解析，使经指针的调用效果有签名可依。
         var preliminary = ValueModel.Build(function, environment);

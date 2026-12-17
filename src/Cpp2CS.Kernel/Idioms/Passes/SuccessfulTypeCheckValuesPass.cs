@@ -62,6 +62,16 @@ internal static class SuccessfulTypeCheckValuesPass
                 if (start is null)
                     continue;
                 var cast = fresh();
+                // castclass 让 null 通过：clang 常在非空分支里做类型检查，判空失败一侧直接沿用原值。
+                // 把 isinst 提到判空分支之前（判空条件仍测原值），结果在所有后继路径上都等于原值：
+                // null 路径结果为 null，非空错误类型由检查抛出，其余路径结果是检查成功的同一对象。
+                if (HoistBeforeNullTest(function, start, obj) is (Block pred, var branchIndex))
+                {
+                    CheckedClassValues.Refine(function, pred, int.MaxValue, obj, cast, dominators);
+                    pred.Statements.Insert(branchIndex, new Call(check.Address, CallKind.Direct, Expr.C(0, 64)) { Op = new RuntimeOp(OpKind.IsInst, type), Arguments = [obj], Results = [cast.Storage], Defines = [cast], });
+                    changed = true;
+                    break;
+                }
                 CheckedClassValues.Refine(function, start, position, obj, cast, dominators);
                 start.Statements.Insert(position, new Call(check.Address, CallKind.Direct, Expr.C(0, 64)) { Op = new RuntimeOp(OpKind.IsInst, type), Arguments = [obj], Results = [cast.Storage], Defines = [cast], });
                 changed = true;
@@ -70,5 +80,20 @@ internal static class SuccessfulTypeCheckValuesPass
         }
 
         return changed;
+    }
+
+    /// <summary>
+    /// 检查块只有一个前驱，前驱以“对象是否为空”分支，且检查块在非空一侧：返回前驱和分支语句位置。
+    /// 要求函数没有异常区，避免把错误类型路径在异常处理体里的原值也换成 isinst 结果。
+    /// </summary>
+    private static (Block? Block, int Index) HoistBeforeNullTest(MachineFunction function, Block start, Use obj)
+    {
+        if (function.Blocks.Any(b => b.Handler is not null || b.IsLandingPad)
+            || start.Predecessors is not [var pred]
+            || pred.Statements.LastOrDefault() is not Branch branch
+            || branch.Condition is not Compare { Cond: Cond.Eq or Cond.Ne, Left: var tested, Right: Const { Value: 0 } } test
+            || tested is not Use use || use.Variable != obj.Variable) return (null, -1);
+        var nonNull = test.Cond == Cond.Eq ? branch.Fallthrough : branch.Target;
+        return nonNull == start.Start ? (pred, pred.Statements.Count - 1) : (null, -1);
     }
 }

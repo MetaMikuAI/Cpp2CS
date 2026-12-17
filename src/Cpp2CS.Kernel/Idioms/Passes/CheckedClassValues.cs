@@ -60,12 +60,13 @@ internal static class CheckedClassValues
                     changed = true;
                 }
         }
+        // 类型不符即抛出（castclass 的 InvalidCast，或 as 之后访问的空引用检查）之后，密封类的 isinst 结果等于原对象。
         foreach (var block in function.Blocks)
             for (var index = 0; index < block.Statements.Count; index++)
             {
                 if (block.Statements[index] is not Call
                     {
-                        Op.Kind: OpKind.ThrowIf, Op.Operand: "System.InvalidCastException",
+                        Op.Kind: OpKind.ThrowIf, Op.Operand: "System.InvalidCastException" or "System.NullReferenceException",
                         Arguments: [Compare
                         {
                             Cond: Cond.Ne, Left: Use klass, Right: Symbol
@@ -89,6 +90,35 @@ internal static class CheckedClassValues
                 changed = true;
             }
         return changed;
+    }
+
+    /// <summary>
+    /// 路径拆分把合流块复制到各路径后，类型检查转换产生的 isinst 结果重新支配这些副本里的使用，
+    /// 把仍读原对象的位置改为读 isinst 结果。只处理结果已证明等于原对象的 isinst：
+    /// 紧跟类型不符抛出检查之后，或提到判空分支之前（判空条件仍测原对象）；普通 isinst 失败路径上是 null。
+    /// </summary>
+    internal static void RefineSyntheticCasts(MachineFunction function)
+    {
+        var dominators = Dominators.Compute(function);
+        foreach (var block in function.Blocks.ToArray())
+            for (var index = 0; index < block.Statements.Count; index++)
+            {
+                if (block.Statements[index] is not Call { Op.Kind: OpKind.IsInst, Op.Operand: TypeRef, Arguments: [Use obj], Defines: [var cast] }) continue;
+                // 只有紧跟在类型不符抛出检查之后的 isinst 才保证结果等于原对象；普通 isinst 的失败路径结果是 null。
+                var guarded = index > 0 && block.Statements[index - 1] is Call { Op.Kind: OpKind.ThrowIf } call
+                    && call.Op?.Operand is "System.InvalidCastException" or "System.NullReferenceException";
+                if (guarded)
+                {
+                    Refine(function, block, index + 1, obj, cast, dominators);
+                    continue;
+                }
+                // 提到判空分支之前（castclass 让 null 通过）的 isinst：只细化判空分支之后的后继块。
+                if (index + 1 < block.Statements.Count && block.Statements[index + 1] is Branch
+                    {
+                        Condition: Compare { Cond: Cond.Eq or Cond.Ne, Left: Use tested, Right: Const { Value: 0 } }
+                    } && tested.Variable == obj.Variable)
+                    Refine(function, block, int.MaxValue, obj, cast, dominators);
+            }
     }
 
     // 成功边直接进入合流时，转换只作用于该入边，不能覆盖其他来源。
