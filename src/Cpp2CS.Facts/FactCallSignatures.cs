@@ -39,6 +39,7 @@ internal static class FactCallSignatures
         HelperKind.GetException => new([], [X(0)], "helper"),
         HelperKind.MemoryBarrier => new([], [], "helper"),
         HelperKind.CompareExchangeReference => new([X(0), X(1), X(2)], [X(0)], "helper"),
+        HelperKind.ExchangeReference => new([X(0), X(1)], [X(0)], "helper"),
         HelperKind.ReadByteArray => new([X(0), X(1)], [X(0)], "native-array-read"),
         HelperKind.GenericHasValue => new([X(0), X(1)], [X(0)], "generic-value-check"),
         HelperKind.ConstrainedCall => new([X(0), X(1), X(2), X(3), X(4), X(5)], [], "constrained-call"),

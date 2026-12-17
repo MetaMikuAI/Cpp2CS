@@ -6,7 +6,7 @@ internal static class RecoveryCategories
 {
     public static string Of(string code) => code switch
     {
-        "recovery.CompareExchangeReference" or "recovery.CreateDelegate" or "recovery.DelegateAllocation" => "call",
+        "recovery.CompareExchangeReference" or "recovery.ExchangeReference" or "recovery.CreateDelegate" or "recovery.DelegateAllocation" => "call",
         "recovery.Allocations" => "construction",
         "recovery.Build" or "recovery.Check" or "recovery.Edge" or "recovery.Invocation" or "recovery.Translate" or "recovery.TranslateCall" => "control-flow",
         "recovery.BuildExceptionBody" or "recovery.ExceptionCopies" or "recovery.ExceptionEdge" or "recovery.RouteExceptionSources" => "exception",

@@ -97,6 +97,7 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
         new("il2cpp_codegen_would_box_to_non_null", HelperKind.GenericHasValue),
         new("il2cpp_codegen_runtime_constrained_call", HelperKind.ConstrainedCall),
         new("il2cpp::icalls::mscorlib::System::Threading::Interlocked::CompareExchange_T", HelperKind.CompareExchangeReference),
+        new("il2cpp::icalls::mscorlib::System::Threading::Interlocked::ExchangePointer", HelperKind.ExchangeReference),
         new("il2cpp_codegen_get_generic_virtual_method_internal", HelperKind.GenericVirtualResolver),
         new("il2cpp_codegen_is_reference_or_contains_references", HelperKind.ReferenceOrContainsReferences),
         new("il2cpp_codegen_get_executing_assembly", HelperKind.ExecutingAssembly),

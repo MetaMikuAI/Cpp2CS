@@ -198,6 +198,28 @@ public static class RuntimeOps
                 return true;
             },
         };
+        yield return new(OpKind.ExchangeReference)
+        {
+            Inputs = (call, a, t) => a.Count == 2 ? [new(a[0], t.LocationType(call, 0, 64) ?? t.Types.Object, RuntimeInputKind.Location), new(a[1], t.LocationType(call, 0, 64) ?? t.Types.Object)] : [],
+            Behavior = new(EffectKind.Read | EffectKind.Write | EffectKind.Capture | EffectKind.Order, ExceptionEffect.Any),
+            ResultType = (call, typing) => typing.LocationType(call, 0, 64),
+            PointerEffects = (_, _) => [new PointerEffect(0, 0, 8, MemoryAccess.ReadWrite)],
+            Lower = (IRuntimeLowering c, out ManagedStatement? terminal) =>
+            {
+                terminal = null;
+                if (c.Arguments.Count != 2 || c.Input(0) is not { } location || !ManagedTypes.IsReferenceType(location.Type)) return false;
+                var definition = c.Types.CorlibDefinition("System.Threading.Interlocked")?.Methods.FirstOrDefault(m => m.IsStatic
+                    && m.Name == "Exchange" && m.GenericParameters.Count == 1 && m.Parameters.Count == 2
+                    && m.Parameters[0].Type is ByRefRef { Element: GenericParameterRef }
+                    && m.Parameters[1].Type is GenericParameterRef && m.ReturnType.Equals(m.Parameters[1].Type));
+                if (definition is null) return false;
+                var method = new MethodRef(definition, [], [location.Type]);
+                if (c.IsCurrent(method)) return false;
+                var arguments = new ManagedValue[] { new AddressValue(location), c.Input(1) };
+                c.Emit(new ManagedCall(c.Call.Address, new ManagedInvocation(method, null, arguments, false), c.Local(c.Result, location.Type)));
+                return true;
+            },
+        };
         // GC 写屏障由托管写入承担；元数据与 RGCTX 初始化不单独写出。
         foreach (var kind in new[] { OpKind.WriteBarrier, OpKind.InitClass, OpKind.InitMethodRgctx })
             yield return new(kind) { Behavior = EffectSummary.None, Lower = None };

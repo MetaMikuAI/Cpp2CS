@@ -266,6 +266,11 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
             var barrierCall, 0xaa1303e0, 0xa8c14ffe, 0xd65f03c0]
             && A64.IsBl(barrierCall) && calls is [var writeBarrier] && KindAt(writeBarrier) == HelperKind.WriteBarrier)
             return (HelperKind.CompareExchangeReference, null, "ldaxr/stlxr 比较交换重试；dmb ish；GC 写屏障；返回旧引用");
+        // ARM64 引用交换（il2cpp-codegen.h InterlockedExchangeImplRef）：独占读旧值、写新值重试、完整屏障、GC 写屏障，返回旧引用。
+        if (words is [0xa9bf4ffe, 0xc85ffc13, 0xc808fc01, 0x35ffffc8, 0xd5033bbf,
+            var exchangeBarrierCall, 0xaa1303e0, 0xa8c14ffe, 0xd65f03c0]
+            && A64.IsBl(exchangeBarrierCall) && calls is [var exchangeBarrier] && KindAt(exchangeBarrier) == HelperKind.WriteBarrier)
+            return (HelperKind.ExchangeReference, null, "ldaxr/stlxr 单次交换重试；dmb ish；GC 写屏障；返回旧引用");
         var imports = calls.Select(ImportAt).Where(n => n is not null).ToArray();
         // finally 的闭包也可能内联了同样的抛出序列（catch 里转抛），但它正常结束时要返回；重新抛出本身不返回。
         if (imports.Contains("__cxa_allocate_exception") && imports.Contains("__cxa_throw") && ThrowsIl2CppWrapper(body) && !CanReturn(body, 2))

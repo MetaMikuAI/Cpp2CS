@@ -24,6 +24,7 @@ public static class HelperPrototypes
         HelperKind.GetException when detail is not ("System.ArgumentException" or "System.ArgumentNullException") => new(OpKind.NewException, 0, true),
         HelperKind.MemoryBarrier => new(OpKind.MemoryBarrier, 0, false),
         HelperKind.CompareExchangeReference => new(OpKind.CompareExchangeReference, 3, true),
+        HelperKind.ExchangeReference => new(OpKind.ExchangeReference, 2, true),
         HelperKind.ReadByteArray => new(OpKind.ReadByteArray, 2, true, "native-array-read"),
         HelperKind.GenericHasValue => new(OpKind.GenericHasValue, 2, true, "generic-value-check"),
         HelperKind.UnboxAny => new(OpKind.UnboxGenericValue, 3, true, "unbox-any"),

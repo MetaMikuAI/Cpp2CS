@@ -54,6 +54,7 @@ internal static class DirectPass
             HelperKind.Rethrow => (OpKind.Rethrow, null, [Arg(0)]),
             HelperKind.MemoryBarrier => (OpKind.MemoryBarrier, null, []),
             HelperKind.CompareExchangeReference => (OpKind.CompareExchangeReference, null, [Arg(0), Arg(1), Arg(2)]),
+            HelperKind.ExchangeReference => (OpKind.ExchangeReference, null, [Arg(0), Arg(1)]),
             HelperKind.Terminate => (OpKind.Terminate, null, []),
             HelperKind.UnwindResume => (OpKind.ResumeUnwind, null, [Arg(0)]),
             HelperKind.FieldAddress => (OpKind.FieldAddress, null, [Arg(0), Arg(1)]),

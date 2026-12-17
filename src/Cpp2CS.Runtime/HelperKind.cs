@@ -42,6 +42,8 @@ public enum HelperKind
     Export,
     /// <summary>引用的原子比较交换，返回旧值；参数为位置、新值、比较值。</summary>
     CompareExchangeReference,
+    /// <summary>引用的原子交换，返回旧值；参数为位置、新值。</summary>
+    ExchangeReference,
     /// <summary>按无符号下标检查长度后读取字节数组元素，返回零扩展的字节。</summary>
     ReadByteArray,
     /// <summary>按类布局检查值缓冲区是否非空，Nullable 使用 hasValue。</summary>
