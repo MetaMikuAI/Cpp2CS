@@ -37,7 +37,8 @@ public static class DependencyClosure
             .Concat(values.Select(v => v switch { FieldValue f => f.Accessor, StaticFieldValue f => f.Accessor, _ => null }).OfType<FieldAccessor>().Select(a => a.Method));
     }
 
-    public static IEnumerable<MethodDef> Required(ManagedBody body) => Instances(body).Select(m => m.Method);
+    public static IEnumerable<MethodDef> Required(ManagedBody body) => Instances(body).Select(m => m.Method)
+        .Where(m => (m.ImplAttributes & System.Reflection.MethodImplAttributes.InternalCall) == 0);
 
     public static void Validate(IEnumerable<MethodRecoveryResult> results, Dictionary<ManagedBody, EmissionProblem> problems)
     {

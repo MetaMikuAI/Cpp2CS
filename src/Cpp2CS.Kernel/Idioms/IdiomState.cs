@@ -14,10 +14,12 @@ internal sealed class IdiomState(IdiomRewriter owner, MachineFunction function)
     internal readonly Dictionary<Variable, object> interfaceData = new();
     /// <summary>泛型虚方法解析结果（MethodInfo*）→ 方法。</summary>
     internal readonly Dictionary<Variable, MethodRef> genericVirtual = new();
-    /// <summary>守卫之外的 InitMetadata 调用及其结果代表的符号；Calls 之后替换为定义（或删除）。</summary>
-    internal readonly List<(Call Call, Symbol Value)> lazyValues = [];
+    /// <summary>守卫之外的 InitMetadata 调用及其结果代表的槽符号或选择；Calls 之后替换为定义（或删除）。</summary>
+    internal readonly List<(Call Call, Expr Value)> lazyValues = [];
     /// <summary>由槽位读取得到的符号 → 槽位地址（模板实例的输入位置）。</summary>
     internal readonly Dictionary<Symbol, ulong> symbolSlots = new();
+    /// <summary>元数据槽地址 φ 改写出的槽符号 φ 变量 → 合并的槽位。</summary>
+    internal readonly Dictionary<Variable, UsageSlot[]> slotValuePhis = new();
     internal NameSupply? Names;
     internal Defs defs = new(function, owner.facts.RuntimeLayout);
     internal readonly bool recording = owner.RecordFilter?.Invoke(function.Entry) ?? true;

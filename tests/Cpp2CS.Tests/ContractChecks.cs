@@ -43,6 +43,7 @@ internal static class ContractChecks
         CheckNativeContracts(check);
         FlowChecks.Run(check);
         ValueTypeCallChecks.Run(check);
+        InternalCallAndHelperChecks.Run(check);
         return check.Finish("平台合同");
     }
 

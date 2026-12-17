@@ -41,7 +41,8 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
         if (call is { Op: null, Kind: CallKind.Direct or CallKind.Tail, Target: Const target })
         {
             var (candidates, signature) = Direct(target.Value);
-            var named = signature is null ? Named(call) : null;
+            // 内部调用的原生实现没有隐藏 MethodInfo 尾参，不能按隐藏实参见证指名实例。
+            var named = signature is null && facts.InternalCalls.At(target.Value).Length == 0 ? Named(call) : null;
             if (named is var (instance, namedSignature)) (candidates, signature) = ([instance], namedSignature);
             var ignored = signature?.Arguments.SelectMany(a => a.Pieces).Select(p => p.Register)
                 .Where(r => r.Bank is Bank.Gpr or Bank.Vec && unused(target.Value, r)).ToHashSet() ?? [];
@@ -53,6 +54,7 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
     private (MethodRef[], MachineSignature?) Direct(ulong address)
     {
         if (direct.TryGetValue(address, out var known)) return known;
+        var internalCalls = facts.InternalCalls.At(address);
         var candidates = facts.EntriesAt(address)
             .Where(e => e.Kind is EntryKind.Method or EntryKind.GenericMethod && e.Method is not null)
             .Select(e => e.Method!).Distinct().ToArray();
@@ -60,9 +62,25 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
         // 未登记在方法指针表中的方法：事实层由调用证据推断出定义，实例取自见证。
         if (candidates.Length == 0 && facts.Unregistered.At(address) is { } inferred)
             candidates = inferred.Witnesses.Select(w => w.Instance).Distinct().DefaultIfEmpty(new MethodRef(inferred.Definition, [], [])).ToArray();
-        var signatures = candidates.Select(c => abi.Machine(c, out _)).ToArray();
+        // 内部调用的原生实现地址绑定到对应的 InternalCall 托管方法定义。
+        if (candidates.Length == 0 && internalCalls.Length > 0)
+            candidates = internalCalls.Select(m => new MethodRef(m, [], [])).ToArray();
+        var internalSet = internalCalls.Length > 0 ? internalCalls.ToHashSet() : null;
+        var signatures = candidates.Select(c => internalSet?.Contains(c.Method) == true ? InternalCallMachine(c, out _) : abi.Machine(c, out _)).ToArray();
         var signature = signatures.Length > 0 && signatures.All(s => s is not null && SameShape(s, signatures[0]!)) ? signatures[0] : null;
         return direct[address] = (candidates, signature);
+    }
+
+    /// <summary>内部调用的原生实现不接受隐藏的 MethodInfo* 尾参：其余实参与返回位置与托管方法定义一致。</summary>
+    private MachineSignature? InternalCallMachine(MethodRef method, out string? problem)
+    {
+        problem = null;
+        if (abi.Classify(method, out problem) is not { } classified || abi.Machine(method, out problem) is not { } signature) return null;
+        // 隐藏的 MethodInfo 已溢出到栈时，栈实参总长度按不含尾参重新计算。
+        var stackSize = classified.MethodInfo is null
+            ? abi.StackArguments(classified with { MethodInfo = new AbiPiece(abi.Convention.IntegerArguments[0], 64, 0) }).Size
+            : signature.StackSize;
+        return signature with { MethodInfo = null, StackSize = stackSize };
     }
 
     /// <summary>

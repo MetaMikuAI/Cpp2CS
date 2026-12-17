@@ -1,0 +1,453 @@
+using System.Buffers.Binary;
+using System.Reflection;
+using Cpp2CS.Facts;
+using Cpp2CS.Idioms;
+using Cpp2CS.Image;
+using Cpp2CS.Ir;
+using Cpp2CS.Machine.Flow;
+using Cpp2CS.Machine.Lifting;
+
+namespace Cpp2CS.Tests;
+
+/// <summary>内部调用实现表、元数据槽选择改写与新增 helper 指纹的正反例。</summary>
+internal static class InternalCallAndHelperChecks
+{
+    private sealed class StubLayouts : ITypeLayouts
+    {
+        public TypeLayout? Of(DefinitionRef type) => null;
+        public (int Size, int Alignment) SizeAndAlignment(TypeRef type) => (8, 8);
+        public (int Size, int Alignment)? TrySizeAndAlignment(TypeRef type) => (8, 8);
+    }
+
+    private sealed class StubCodeMap : ICodeMap
+    {
+        private readonly Dictionary<ulong, CodeFunction> functions;
+        private readonly Dictionary<ulong, int> indices;
+        public StubCodeMap(ImageDocument? image = null, Dictionary<ulong, uint>? words = null, params CodeFunction[] list)
+        {
+            Image = image ?? MinimalImage();
+            functions = list.ToDictionary(f => f.Start);
+            indices = list.Select((f, i) => (f.Start, i)).ToDictionary(p => p.Start, p => p.i);
+            Words = words ?? [];
+        }
+        public ImageDocument Image { get; }
+        public Dictionary<ulong, uint> Words { get; }
+        public IReadOnlyList<CodeFunction> Functions => functions.Values.ToArray();
+        public IReadOnlyList<(ImageSection Section, ReadOnlyMemory<byte> Bytes)> CodeSections => [];
+        public IReadOnlyDictionary<ulong, ErratumPatch> Patches => new Dictionary<ulong, ErratumPatch>();
+        public IReadOnlyList<CodeGap> Gaps => [];
+        public IReadOnlyList<string> FdeSkipped => [];
+        public IReadOnlyDictionary<ulong, string> ReferencedWithoutFde => new Dictionary<ulong, string>();
+        public int IndexOf(ulong address) => functions.Values.FirstOrDefault(f => f.Contains(address)) is { } f ? indices[f.Start] : -1;
+        public CodeFunction? At(ulong address) => functions.Values.FirstOrDefault(f => f.Contains(address));
+        public bool IsEntry(ulong address) => functions.ContainsKey(address);
+        public int EntryIndex(ulong address) => indices.GetValueOrDefault(address, -1);
+        public uint? Word(ulong pc) => Words.TryGetValue(pc, out var word) ? word : null;
+        public CodeRegion RegionOf(ulong address) => At(address)?.Region ?? CodeRegion.Other;
+    }
+
+    private sealed class StubScan : ICodeScan
+    {
+        private readonly Dictionary<int, CodeRef[]> refs;
+        private readonly Dictionary<int, FunctionShape> shapes;
+        public StubScan(ICodeMap map, Dictionary<ulong, CodeRef[]> byStart, Dictionary<ulong, FunctionShape>? shapes = null)
+        {
+            Map = map;
+            refs = byStart.ToDictionary(p => map.EntryIndex(p.Key), p => p.Value);
+            this.shapes = (shapes ?? []).ToDictionary(p => map.EntryIndex(p.Key), p => p.Value);
+        }
+        public ICodeMap Map { get; }
+        public IReadOnlyList<CodeRef> All => refs.Values.SelectMany(r => r).ToArray();
+        public IReadOnlyList<(ulong Site, ulong Target)> EscapingConditionals => [];
+        public ReadOnlySpan<CodeRef> Of(int function) => refs.TryGetValue(function, out var list) ? list : [];
+        public FunctionShape ShapeOf(int function) => shapes.GetValueOrDefault(function, new FunctionShape(0, 0, 1, 0));
+    }
+
+    private sealed class StubMachine : IMachine
+    {
+        private readonly Dictionary<ulong, Stmt[]> program;
+        public StubMachine(Dictionary<ulong, Stmt[]>? program = null) => this.program = program ?? [];
+        public Architecture Architecture => Architecture.Arm64;
+        public ImageDocument Image => MinimalImage();
+        public CallingConvention Convention { get; } = Arm64Machine.CreateConvention();
+        public IExceptionContract Exceptions { get; } = new StandardExceptionContract(new ExceptionEntryAbi(Storage.Gpr(0), null));
+        public IStackGuardContract StackGuard => NullStackGuardContract.Instance;
+        public bool HasGlobalDataReference(ulong start, ulong end) => false;
+        public int Lift(ulong address, List<Stmt> output)
+        {
+            if (!program.TryGetValue(address, out var statements)) return 0;
+            output.AddRange(statements);
+            return 4;
+        }
+    }
+
+    public static void Run(Assertions check)
+    {
+        InternalCallImplementationsCases(check);
+        InternalCallSignatureCases(check);
+        InitMetadataSlotSelectionCases(check);
+        InitMetadataPhiSelectionCase(check);
+        HelperFingerprintCases(check);
+    }
+
+    private static void InternalCallSignatureCases(Assertions check)
+    {
+        var int32 = new TypeDef
+        {
+            Index = 0, Assembly = "mscorlib.dll", Namespace = "System", Name = "Int32", Token = 0,
+            Attributes = TypeAttributes.Public | TypeAttributes.Sealed, IsValueType = true, IsEnum = false,
+        };
+        int32.BaseType = new DefinitionRef(int32, []);
+        var intType = new DefinitionRef(int32, []);
+        var owner = new TypeDef
+        {
+            Index = 1, Assembly = "Tests.dll", Namespace = "Tests", Name = "Calls", Token = 0,
+            Attributes = TypeAttributes.Public, IsValueType = false, IsEnum = false,
+        };
+        MethodDef Add(int index, string name, ulong address, MethodAttributes attributes, TypeRef returnType, params ParameterDef[] parameters)
+        {
+            var method = new MethodDef
+            {
+                Index = index, Owner = owner, Name = name, Token = (uint)(0x06000001 + index),
+                Attributes = attributes, ImplAttributes = MethodImplAttributes.InternalCall, Slot = -1,
+                Address = address, ReturnType = returnType,
+            };
+            method.Parameters = parameters;
+            return method;
+        }
+        var instance = Add(0, "Instance", 0x9000, MethodAttributes.Public, intType);
+        var statics = Add(1, "Static", 0x9010, MethodAttributes.Public | MethodAttributes.Static, new PrimitiveRef("void"));
+        var refs = Add(2, "Refs", 0x9020, MethodAttributes.Public, intType,
+            new ParameterDef("a", new ByRefRef(intType), ParameterAttributes.None, null, false),
+            new ParameterDef("b", new ByRefRef(intType), ParameterAttributes.Out, null, false));
+        var conflictInt = Add(3, "ConflictInt", 0x9030, MethodAttributes.Public | MethodAttributes.Static, intType);
+        var conflictVoid = Add(4, "ConflictVoid", 0x9030, MethodAttributes.Public | MethodAttributes.Static, new PrimitiveRef("void"));
+        var model = new ProgramModel
+        {
+            Image = MinimalImage(), MetadataVersion = 31, Assemblies = [], Types = [int32, owner],
+            Methods = [instance, statics, refs, conflictInt, conflictVoid], Fields = [], RuntimeTypes = [],
+            MethodSpecs = [], FieldRefs = [], StringLiterals = [], Code = new Dictionary<ulong, IReadOnlyList<CodeOwner>>(),
+        };
+        var impls = new InternalCallImplementations(new Dictionary<ulong, MethodDef[]>
+        {
+            [0x9000] = [instance], [0x9010] = [statics], [0x9020] = [refs], [0x9030] = [conflictInt, conflictVoid],
+        }, new HashSet<ulong> { 0x9000, 0x9010, 0x9020, 0x9030 });
+        IFunctionFacts facts = new BaseFacts
+        {
+            Model = model, Abi = new ManagedAbi(new StubLayouts(), RuntimeLayoutTable.Get(TargetAbi.Itanium)), InternalCalls = impls,
+            Helpers = HelperDirectory.Empty, Registrations = new Registrations
+            {
+                CodeRegistration = 0, MetadataRegistration = 0, Entries = [], ByAddress = new Dictionary<ulong, CodeEntry[]>(),
+                Rgctx = new Dictionary<(string Image, uint Token), RgctxEntry[]>(), MetadataUsageSlots = [],
+                TypePointers = new Dictionary<ulong, int>(), InvokerOf = new Dictionary<MethodDef, int>(),
+            },
+        };
+        var callFacts = (ICallFacts)facts;
+        var instanceSignature = callFacts.ResolveSignature(0x9000);
+        check.True(instanceSignature is { Source: "internal-call", MethodInfo: null }
+            && instanceSignature.Reads.SequenceEqual([Storage.Gpr(0)]) && instanceSignature.Results.SequenceEqual([Storage.Gpr(0)]),
+            "内部调用原生实现去掉隐藏 MethodInfo 尾参，实例接收者与返回值位置不变");
+        var staticSignature = callFacts.ResolveSignature(0x9010);
+        check.True(staticSignature is { Source: "internal-call", MethodInfo: null }
+            && staticSignature.Reads.Length == 0 && staticSignature.Results.Length == 0,
+            "无参静态内部调用实现不把隐藏 MethodInfo 当作实参");
+        var refSignature = callFacts.ResolveSignature(0x9020);
+        check.True(refSignature is { Source: "internal-call", MethodInfo: null }
+            && refSignature.Reads.SequenceEqual([Storage.Gpr(0), Storage.Gpr(1), Storage.Gpr(2)])
+            && refSignature.Results.SequenceEqual([Storage.Gpr(0)]),
+            "实例内部调用实现保留 this、ref 与 out 的位置，只去掉隐藏 MethodInfo");
+        check.True(callFacts.ResolveSignature(0x9030) is null, "同一内部调用实现地址对应签名冲突的方法时不猜测");
+    }
+
+    private static void InitMetadataPhiSelectionCase(Assertions check)
+    {
+        const ulong helper = 0x44a6d4, slotA = 0x8100, slotB = 0x8108, slotC = 0x8110;
+        var facts = SlotFacts(helper, slotA, slotB, slotC);
+        var head = new Block(0) { End = 4 };
+        var left = new Block(4) { End = 0x0c };
+        var right = new Block(0x0c) { End = 0x14 };
+        var merge = new Block(0x14) { End = 0x24 };
+        var branchCondition = new Compare(Cond.Eq, new Use(new Variable(Storage.Gpr(0), 0), 64), Expr.C(0, 64));
+        head.Statements.Add(new Branch(0, branchCondition, 4, 0x0c));
+        var leftValue = new Variable(Storage.Temp(1), 1);
+        var rightValue = new Variable(Storage.Temp(2), 1);
+        left.Statements.Add(new Define(4, leftValue, Expr.C(slotA, 64)));
+        left.Statements.Add(new Jump(8, 0x14));
+        right.Statements.Add(new Define(0x0c, rightValue, Expr.C(slotB, 64)));
+        right.Statements.Add(new Jump(0x10, 0x14));
+        var phiValue = new Variable(Storage.Temp(3), 1);
+        var selectVariable = new Variable(Storage.Temp(4), 1);
+        var result = new Variable(Storage.Gpr(0), 1);
+        merge.Statements.Add(new Phi(0x14, phiValue, [leftValue, rightValue]));
+        merge.Statements.Add(new Define(0x14, selectVariable, new Select(branchCondition, new Use(phiValue, 64), Expr.C(slotC, 64), 64)));
+        var call = new Call(0x18, CallKind.Direct, Expr.C(helper, 64))
+        {
+            Arguments = [new Use(selectVariable, 64)], Sources = [Storage.Gpr(0)],
+            Results = [Storage.Gpr(0)], Defines = [result],
+        };
+        merge.Statements.Add(call);
+        merge.Statements.Add(new Return(0x1c));
+        MachineFunction.AddEdge(head, left);
+        MachineFunction.AddEdge(head, right);
+        MachineFunction.AddEdge(left, merge);
+        MachineFunction.AddEdge(right, merge);
+        var function = new MachineFunction
+        {
+            Entry = 0, Range = new CodeFunction(0, 0x24, CodeRegion.Managed, BoundaryEvidence.EhFrame), Blocks = [head, left, right, merge],
+        };
+        var state = new IdiomState(new IdiomRewriter(new ProgramFacts(facts)), function);
+        check.True(state.MetadataSlotPhis(), "元数据槽 φ 出现在 Select 实参中时建立槽符号 φ 与选择");
+        check.True(!merge.Statements.OfType<Call>().Any(c => c.Target == Expr.C(helper, 64)),
+            "包含槽 φ 的 InitMetadata 调用被改写为槽符号的选择");
+        check.True(merge.Statements.OfType<Define>().Any(d => d.Target == result
+                && d.Value is Select { True: Use, False: Symbol { Kind: SymbolKind.String } })
+            && state.Result.InitializedSlots.SetEquals([slotA, slotB, slotC]),
+            "选择的两臂分别来自槽符号 φ 与直接槽符号，并登记所有初始化槽位");
+    }
+
+    private static void InternalCallImplementationsCases(Assertions check)
+    {
+        var owner = new TypeDef
+        {
+            Index = 0, Assembly = "Tests.dll", Namespace = "Tests", Name = "InternalOwner", Token = 0,
+            Attributes = TypeAttributes.Public, IsValueType = false, IsEnum = false,
+        };
+        var first = new MethodDef
+        {
+            Index = 0, Owner = owner, Name = "First", Token = 0x06000001,
+            Attributes = MethodAttributes.Public | MethodAttributes.Static,
+            ImplAttributes = MethodImplAttributes.InternalCall, Slot = -1, Address = 0x100,
+        };
+        var indirect = new MethodDef
+        {
+            Index = 1, Owner = owner, Name = "Indirect", Token = 0x06000002,
+            Attributes = MethodAttributes.Public | MethodAttributes.Static,
+            ImplAttributes = MethodImplAttributes.InternalCall, Slot = -1, Address = 0x110,
+        };
+        var known = new MethodDef
+        {
+            Index = 2, Owner = owner, Name = "Known", Token = 0x06000003,
+            Attributes = MethodAttributes.Public | MethodAttributes.Static,
+            ImplAttributes = MethodImplAttributes.InternalCall, Slot = -1, Address = 0x120,
+        };
+        var twoTargets = new MethodDef
+        {
+            Index = 3, Owner = owner, Name = "TwoTargets", Token = 0x06000004,
+            Attributes = MethodAttributes.Public | MethodAttributes.Static,
+            ImplAttributes = MethodImplAttributes.InternalCall, Slot = -1, Address = 0x130,
+        };
+        owner.Methods = [first, indirect, known, twoTargets];
+        var model = new ProgramModel
+        {
+            Image = MinimalImage(), MetadataVersion = 31, Assemblies = [], Types = [owner], Methods = [first, indirect, known, twoTargets],
+            Fields = [], RuntimeTypes = [], MethodSpecs = [], FieldRefs = [], StringLiterals = [],
+            Code = new Dictionary<ulong, IReadOnlyList<CodeOwner>>(),
+        };
+        CodeFunction Function(ulong start, ulong size) => new(start, start + size, CodeRegion.Managed, BoundaryEvidence.EhFrame);
+        var map = new StubCodeMap(null, null,
+            Function(0x100, 0x10), Function(0x110, 0x10), Function(0x120, 0x10), Function(0x130, 0x10),
+            Function(0x200, 0x10), Function(0x300, 0x10), Function(0x400, 0x04),
+            Function(0x600, 0x08), Function(0x700, 0x08), Function(0x710, 0x08),
+            Function(0x900, 0x04), Function(0x910, 0x08));
+        var scan = new StubScan(map,
+            new Dictionary<ulong, CodeRef[]>
+            {
+                [0x100] = [new CodeRef(0x104, 0x200, RefKind.TailCall, 0)],
+                [0x110] = [new CodeRef(0x114, 0x500, RefKind.Call, 0)],
+                [0x120] = [new CodeRef(0x124, 0x600, RefKind.Call, 0)],
+                [0x130] = [new CodeRef(0x134, 0x700, RefKind.Call, 0), new CodeRef(0x138, 0x710, RefKind.Call, 0)],
+                [0x200] = [new CodeRef(0x204, 0x300, RefKind.TailCall, 0)],
+                [0x400] = [new CodeRef(0x400, 0x200, RefKind.TailCall, 0)],
+                [0x900] = [new CodeRef(0x900, 0x910, RefKind.TailCall, 0)],
+            },
+            new Dictionary<ulong, FunctionShape>
+            {
+                [0x110] = new FunctionShape(1, 0, 0, 0),
+            });
+        var machine = new StubMachine(new Dictionary<ulong, Stmt[]>
+        {
+            [0x204] = [new Jump(0x204, 0x300)],
+            [0x400] = [new Jump(0x400, 0x200)],
+            [0x900] = [new Jump(0x900, 0x910)],
+        });
+        var registrations = new Registrations
+        {
+            CodeRegistration = 0, MetadataRegistration = 0,
+            Entries = [new CodeEntry(0x100, EntryKind.Method, new MethodRef(first, [], []), 0, null),
+                new CodeEntry(0x600, EntryKind.Method, null, 1, "known")],
+            ByAddress = new Dictionary<ulong, CodeEntry[]>
+            {
+                [0x100] = [new CodeEntry(0x100, EntryKind.Method, new MethodRef(first, [], []), 0, null)],
+                [0x600] = [new CodeEntry(0x600, EntryKind.Method, null, 1, "known")],
+            },
+            Rgctx = new Dictionary<(string Image, uint Token), RgctxEntry[]>(),
+            MetadataUsageSlots = [], TypePointers = new Dictionary<ulong, int>(),
+            InvokerOf = new Dictionary<MethodDef, int>(),
+        };
+        var built = InternalCallImplementations.Build(model, map, scan, HelperDirectory.Empty, registrations, machine);
+        check.True(built.At(0x200).SequenceEqual([first]) && built.At(0x300).SequenceEqual([first]),
+            "InternalCall 包装的直接目标与跳转链都映射到对应方法");
+        check.True(built.At(0x400).SequenceEqual([first]) && built.Contains(0x400),
+            "纯跳转跳板把目标方法映射传播到 Methods 并进入 Blocked");
+        check.True(!built.Contains(0x110) && built.At(0x110).Length == 0, "惰性解析的间接调用包装不算内部调用实现");
+        check.True(!built.Contains(0x120) && !built.Contains(0x600), "目标已有登记身份时不映射为内部调用实现");
+        check.True(!built.Contains(0x130) && !built.Contains(0x700) && !built.Contains(0x710), "包装调用多个未知目标时不映射");
+        check.True(!built.Contains(0x900) && built.At(0x900).Length == 0, "跳到非实现地址的跳板不进入实现表");
+    }
+
+    private static BaseFacts SlotFacts(ulong helper, params ulong[] slots)
+    {
+        var map = new StubCodeMap(MinimalImage(), null, new CodeFunction(0, 0x40, CodeRegion.Managed, BoundaryEvidence.EhFrame));
+        map.Words[helper] = 0;
+        var usages = new UsageSlots
+        {
+            Slots = slots.Select((address, i) => new UsageSlot(address,
+                new Usage(UsageKind.StringLiteral, (uint)(i + 1), $"slot{i}"), 0, 0)).ToDictionary(s => s.Address),
+            UnreferencedDecodable = new Dictionary<ulong, Usage>(),
+            SlotAddressBeforeCall = new Dictionary<ulong, int>(),
+        };
+        var helpers = new HelperDirectory(new Dictionary<ulong, RuntimeHelper>
+        {
+            [helper] = new RuntimeHelper(helper, HelperKind.InitMetadata, null, "test", 1),
+        });
+        var layout = RuntimeLayoutTable.Get(TargetAbi.Itanium);
+        var abi = new ManagedAbi(new StubLayouts(), layout);
+        var model = new ProgramModel
+        {
+            Image = MinimalImage(), MetadataVersion = 31, Assemblies = [], Types = [], Methods = [], Fields = [],
+            RuntimeTypes = [], MethodSpecs = [], FieldRefs = [], StringLiterals = [],
+            Code = new Dictionary<ulong, IReadOnlyList<CodeOwner>>(),
+        };
+        return new BaseFacts
+        {
+            Model = model,
+            Code = map, Scan = new StubScan(map, new Dictionary<ulong, CodeRef[]>()),
+            Machine = new Arm64Machine(map), Registrations = new Registrations
+            {
+                CodeRegistration = 0, MetadataRegistration = 0, Entries = [], ByAddress = new Dictionary<ulong, CodeEntry[]>(),
+                Rgctx = new Dictionary<(string Image, uint Token), RgctxEntry[]>(), MetadataUsageSlots = [],
+                TypePointers = new Dictionary<ulong, int>(), InvokerOf = new Dictionary<MethodDef, int>(),
+            },
+            Usages = usages, Helpers = helpers, Layouts = new FieldLayouts(model), Abi = abi,
+            RuntimeLayout = layout, Checks = new FactChecks(), Timings = new Dictionary<string, double>(),
+        };
+    }
+
+    private static bool RewriteInitMetadata(BaseFacts facts, Expr argument, out IdiomState state, out Call call)
+    {
+        var block = new Block(0) { End = 0x20 };
+        var argumentVariable = new Variable(Storage.Temp(1), 1);
+        block.Statements.Add(new Define(4, argumentVariable, argument));
+        var result = new Variable(Storage.Gpr(0), 1);
+        call = new Call(8, CallKind.Direct, Expr.C(0x44a6d4, 64))
+        {
+            Arguments = [new Use(argumentVariable, 64)], Sources = [Storage.Gpr(0)],
+            Results = [Storage.Gpr(0)], Defines = [result],
+        };
+        block.Statements.Add(call);
+        block.Statements.Add(new Return(0x10));
+        var function = new MachineFunction
+        {
+            Entry = 0, Range = new CodeFunction(0, 0x20, CodeRegion.Managed, BoundaryEvidence.EhFrame), Blocks = [block],
+        };
+        state = new IdiomState(new IdiomRewriter(new ProgramFacts(facts)), function);
+        return state.Direct(block, 1, call) is null && state.lazyValues.Count == 1;
+    }
+
+    private static void InitMetadataSlotSelectionCases(Assertions check)
+    {
+        const ulong helper = 0x44a6d4, slotA = 0x8000, slotB = 0x8008, slotC = 0x8010;
+        var facts = SlotFacts(helper, slotA, slotB, slotC);
+        var condition = new Compare(Cond.Eq, new Use(new Variable(Storage.Gpr(0), 0), 64), Expr.C(0, 64));
+        var nested = new Select(condition, Expr.C(slotA, 64), new Select(condition, Expr.C(slotB, 64), Expr.C(slotC, 64), 64), 64);
+        check.True(RewriteInitMetadata(facts, nested, out var state, out _)
+            && state.lazyValues[0].Value is Select { True: Symbol { Kind: SymbolKind.String, Value: "slot0" }, False: Select { True: Symbol { Value: "slot1" }, False: Symbol { Value: "slot2" } } },
+            "InitMetadata 的嵌套 Select 槽地址改写为对应槽符号的 Select");
+        check.True(state.SlotValue(nested, out var slots) is Select && slots.Select(s => s.Address).SequenceEqual([slotA, slotB, slotC])
+            && state.Result.InitializedSlots.SetEquals([slotA, slotB, slotC]),
+            "嵌套 Select 的全部叶节点槽位都登记为已初始化");
+
+        var mixed = new Select(condition, Expr.C(slotA, 64), Expr.C(0x9000, 64), 64);
+        check.True(!RewriteInitMetadata(facts, mixed, out var rejected, out _) && rejected.lazyValues.Count == 0
+            && rejected.Result.InitializedSlots.Count == 0,
+            "InitMetadata 的 Select 含未登记地址时不改写");
+        check.True(!RewriteInitMetadata(facts, Expr.C(0x9008, 64), out var plain, out _) && plain.lazyValues.Count == 0,
+            "InitMetadata 的实参不是已登记槽地址时不改写");
+    }
+
+    private static void HelperFingerprintCases(Assertions check)
+    {
+        var layout = RuntimeLayoutTable.Get(TargetAbi.Itanium);
+        CodeFunction Function(ulong start, ulong size) => new(start, start + size, CodeRegion.Runtime, BoundaryEvidence.EhFrame);
+        var words = new Dictionary<ulong, uint>
+        {
+            [0x2000] = 0xb940d800, // ldr w0, [x0, #0xd8] initializationExceptionGCHandle
+            [0x2004] = 0xd65f03c0, // ret
+            [0x3000] = 0x3944d408, // ldrb w8, [x0, #0x135] initialized 位
+            [0x3004] = 0xd65f03c0,
+            [0x1000] = 0x3944d408, // ldrb w8, [x0, #0x135]
+            [0x1004] = 0xd65f03c0,
+            [0x5000] = 0x39414c08, // ldrb w8, [x0, #0x53] MethodBitflags
+            [0x5004] = 0xf9402009, // ldr x9, [x0, #0x40]
+            [0x5008] = 0xf9402029, // ldr x9, [x1, #0x40]
+            [0x500c] = 0xd65f03c0,
+            [0x7000] = 0xf9402000, // ldr x0, [x0, #0x40]
+            [0x7004] = 0x3944d408, // ldrb w8, [x0, #0x135]
+            [0x7008] = 0xd65f03c0,
+        };
+        var map = new StubCodeMap(MinimalImage(), words,
+            Function(0x1000, 0x08), Function(0x2000, 0x08), Function(0x3000, 0x08), Function(0x5000, 0x24), Function(0x7000, 0x24));
+        var scan = new StubScan(map, new Dictionary<ulong, CodeRef[]>
+        {
+            [0x1000] = [new CodeRef(0x1004, 0x2000, RefKind.TailCall, 0)],
+            [0x2000] = [new CodeRef(0x2000, 0x3000, RefKind.Call, 0)],
+            [0x5000] = [new CodeRef(0x5000, 0x6000, RefKind.Call, 0)],
+            [0x7000] = [new CodeRef(0x7004, 0x2000, RefKind.Call, 0)],
+        });
+        var helpers = new RuntimeHelpers(map, scan, layout, new Dictionary<ulong, int>());
+        var results = helpers.Identify(new Dictionary<ulong, int> { [0x1000] = 1, [0x5000] = 1, [0x7000] = 1 });
+        check.Equal(HelperKind.InitializedTypeInfo, results[0x1000].Kind, "InitializedTypeInfo 快路径指纹：检查类初始化位后进入慢路径");
+        check.Equal(HelperKind.GenericVirtualResolver, results[0x5000].Kind, "GenericVirtualResolver 指纹：按 MethodBitflags 与泛型方法上下文取封闭方法");
+        check.Equal(HelperKind.ReferenceOrContainsReferences, results[0x7000].Kind, "ReferenceOrContainsReferences 指纹：类型实参引用或类 has_references 位");
+
+        var wrongWords = new Dictionary<ulong, uint>(words);
+        wrongWords[0x1000] = 0x3944cc08; // ldrb w8, [x0, #0x133] 不是 initialized 位
+        wrongWords[0x5008] = 0xf9402429; // 第二个泛型上下文读取使用错误偏移
+        wrongWords[0x7004] = 0x3944cc08;
+        var wrongMap = new StubCodeMap(MinimalImage(), wrongWords,
+            Function(0x1000, 0x08), Function(0x2000, 0x08), Function(0x3000, 0x08), Function(0x5000, 0x24), Function(0x7000, 0x24));
+        var wrongScan = new StubScan(wrongMap, new Dictionary<ulong, CodeRef[]>
+        {
+            [0x1000] = [new CodeRef(0x1004, 0x2000, RefKind.TailCall, 0)],
+            [0x2000] = [new CodeRef(0x2000, 0x3000, RefKind.Call, 0)],
+            [0x5000] = [new CodeRef(0x5000, 0x6000, RefKind.Call, 0)],
+            [0x7000] = [new CodeRef(0x7004, 0x2000, RefKind.Call, 0)],
+        });
+        var wrong = new RuntimeHelpers(wrongMap, wrongScan, layout, new Dictionary<ulong, int>())
+            .Identify(new Dictionary<ulong, int> { [0x1000] = 1, [0x5000] = 1, [0x7000] = 1 });
+        check.True(wrong.Values.All(h => h.Kind == HelperKind.Unknown), "指纹偏移或指令证据不符时不识别");
+
+        var prototype = HelperPrototypes.Fixed(HelperKind.ResolveIcall);
+        check.True(prototype is { Operation: null, ParameterCount: 1, ReturnsValue: true },
+            "HelperPrototypes.Fixed 登记 ResolveIcall 为单参有返回值原型");
+    }
+
+    private static ImageDocument MinimalImage()
+    {
+        var bytes = new byte[120];
+        bytes[0] = 0x7f; bytes[1] = (byte)'E'; bytes[2] = (byte)'L'; bytes[3] = (byte)'F';
+        bytes[4] = 2; bytes[5] = 1; bytes[6] = 1;
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(16), 3);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(18), 183);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(20), 1);
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(32), 64);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(52), 64);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(54), 56);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(56), 1);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(64), 1);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(68), 4);
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(96), 120);
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(104), 120);
+        return ImageDocument.Parse(bytes);
+    }
+}

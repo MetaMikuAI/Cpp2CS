@@ -24,11 +24,12 @@ internal static class DirectPass
             };
         }
 
-        if (helper.Kind == HelperKind.InitMetadata && args.Length > 0 && state.defs.Expand(args[0]) is Const slotAddress && state.facts.Usages.At(slotAddress.Value) is { } slot)
+        if (helper.Kind == HelperKind.InitMetadata && args.Length > 0
+            && state.SlotValue(state.defs.Expand(args[0]), out var initializedSlots) is { } initializedValue && initializedSlots.Length > 0)
         {
-            state.Result.InitializedSlots.Add(slotAddress.Value);
+            state.Result.InitializedSlots.UnionWith(initializedSlots.Select(s => s.Address));
             state.Result.Hit(Template.LazyMetadataInit);
-            state.lazyValues.Add((call, new Symbol(SymbolOfPass.SymbolOf(slot.Usage.Kind), slot.Usage.Value)));
+            state.lazyValues.Add((call, initializedValue));
             return null;
         }
 

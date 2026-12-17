@@ -8,9 +8,9 @@ internal static class ReplaceLazyPass
 {
     internal static void ReplaceLazy(this IdiomState state)
     {
-        var calls = new Dictionary<Call, Symbol>(ReferenceEqualityComparer.Instance);
-        foreach (var (call, symbol) in state.lazyValues)
-            calls[call] = symbol;
+        var calls = new Dictionary<Call, Expr>(ReferenceEqualityComparer.Instance);
+        foreach (var (call, value) in state.lazyValues)
+            calls[call] = value;
         foreach (var block in state.function.Blocks)
             for (var i = 0; i < block.Statements.Count; i++)
             {

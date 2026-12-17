@@ -92,7 +92,8 @@ public sealed class FunctionLifter
 
     private bool OutlinedHelperShape(ulong target)
     {
-        if (facts.Code.RegionOf(target) is not (CodeRegion.Managed or CodeRegion.Runtime) || facts.HelperKindAt(target) is not HelperKind.Unknown || knownCalls.Signature(target) is not null
+        if (facts.Code.RegionOf(target) is not (CodeRegion.Managed or CodeRegion.Runtime) || facts.IsInternalCallImplementation(target)
+            || facts.HelperKindAt(target) is not HelperKind.Unknown || knownCalls.Signature(target) is not null
             || facts.Code.At(target) is not { Size: <= OutlinedHelperBytes } range || range.Start != target
             || facts.Exceptions.RegionsOf(range).Length != 0
             || facts.SharedFieldTemplateWidth(target) != 0) return false;
@@ -107,7 +108,8 @@ public sealed class FunctionLifter
     private bool ClosureShape(ulong target)
     {
         // lambda 这类模板实例由 clang 放在 .text，与 libil2cpp 同段，不能按代码区区分；已知的 helper 和导入都不算。
-        if (facts.Code.RegionOf(target) is not (CodeRegion.Managed or CodeRegion.Runtime) || facts.HelperKindAt(target) is not HelperKind.Unknown || knownCalls.Signature(target) is not null
+        if (facts.Code.RegionOf(target) is not (CodeRegion.Managed or CodeRegion.Runtime) || facts.IsInternalCallImplementation(target)
+            || facts.HelperKindAt(target) is not HelperKind.Unknown || knownCalls.Signature(target) is not null
             || facts.Code.At(target) is not { } range || range.Start != target) return false;
         // 副本只重命名通用寄存器；改写 d8-d15 的函数不展开。
         if (cfg.Build(target).Blocks.SelectMany(b => b.Statements).OfType<Assign>().Any(a => a.Target.Bank == Bank.Vec && a.Target.Index is >= 8 and <= 15)) return false;

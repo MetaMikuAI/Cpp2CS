@@ -43,6 +43,9 @@ internal static class FactCallSignatures
         HelperKind.GenericHasValue => new([X(0), X(1)], [X(0)], "generic-value-check"),
         HelperKind.ConstrainedCall => new([X(0), X(1), X(2), X(3), X(4), X(5)], [], "constrained-call"),
         HelperKind.UnboxAny => new([X(0), X(1), X(2)], [X(0)], "unbox-any"),
+        HelperKind.GenericVirtualResolver => new([X(0), X(1)], [X(0)], "helper"),
+        HelperKind.ReferenceOrContainsReferences => new([X(0)], [X(0)], "helper"),
+        HelperKind.ResolveIcall => new([X(0)], [X(0)], "helper"),
         HelperKind.Import => helper.Detail switch
         {
             "memcpy" or "memmove" or "memset" => new([X(0), X(1), X(2)], [X(0)], "libc"),
@@ -58,6 +61,21 @@ internal static class FactCallSignatures
         _ => null,
     };
 
+    // 内部调用的原生实现不接受隐藏的 MethodInfo* 尾参，其余实参与返回位置与托管方法定义一致。
+    private static CallSignature? InternalCall(IManagedAbi abi, MethodDef[] methods)
+    {
+        CallSignature? common = null;
+        foreach (var method in methods)
+        {
+            if (abi.Classify(new MethodRef(method, [], []), out _) is not { } classified) return null;
+            var reads = classified.MethodInfo is { } info ? classified.Reads.Where(r => r != info.Register).ToArray() : classified.Reads;
+            var signature = new CallSignature(reads, classified.Results, "internal-call");
+            if (common is null) common = signature;
+            else if (!common.Reads.SequenceEqual(signature.Reads) || !common.Results.SequenceEqual(signature.Results)) return null;
+        }
+        return common;
+    }
+
     private static CallSignature? Resolve(BaseFacts facts, IAdjustorFacts adjustors, IUnregisteredFacts unregistered, ulong target)
     {
         var abi = facts.Abi;
@@ -66,6 +84,8 @@ internal static class FactCallSignatures
             signature = new(adjustedSignature.Reads, adjustedSignature.Results, "registered-adjustor-target") { MethodInfo = adjustedSignature.MethodInfo?.Register };
         else if (unregistered.At(target) is { } identity)
             signature = new(identity.Abi.Reads, identity.Abi.Results, "inferred-definition") { MethodInfo = identity.Abi.MethodInfo?.Register };
+        else if (facts.InternalCalls.At(target) is { Length: > 0 } internalCalls && InternalCall(abi, internalCalls) is { } internalSignature)
+            signature = internalSignature;
         else if (facts.Helpers.At(target) is { } helper) signature = Helper(helper);
         else
         {

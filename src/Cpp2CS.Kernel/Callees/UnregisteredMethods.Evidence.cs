@@ -42,7 +42,8 @@ public static partial class UnregisteredInference
         public UnregisteredMethods Run()
         {
             var result = new UnregisteredMethods();
-            var functions = facts.Code.Functions.Where(f => f.Region == CodeRegion.Managed && facts.EntriesAt(f.Start).Length == 0).ToDictionary(f => f.Start);
+            var functions = facts.Code.Functions.Where(f => f.Region == CodeRegion.Managed && facts.EntriesAt(f.Start).Length == 0
+                && !facts.IsInternalCallImplementation(f.Start)).ToDictionary(f => f.Start);
             var sites = facts.Scan.All.Where(r => r.Kind is RefKind.Call or RefKind.TailCall && functions.ContainsKey(r.Target))
                 .Select(r => new Observation(facts.Code.At(r.Site)!.Start, r)).ToArray();
             Observe(sites);

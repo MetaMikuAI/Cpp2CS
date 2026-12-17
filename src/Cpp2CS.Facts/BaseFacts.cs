@@ -15,6 +15,7 @@ public sealed record BaseFacts : IFunctionFacts
     public Registrations Registrations { get; init; } = null!;
     public UsageSlots Usages { get; init; } = null!;
     public IHelperDirectory Helpers { get; init; } = null!;
+    public InternalCallImplementations InternalCalls { get; init; } = InternalCallImplementations.Empty;
     public FieldLayouts Layouts { get; init; } = null!;
     public RuntimeStructLayout RuntimeLayout { get; init; } = RuntimeLayoutTable.Get(TargetAbi.Itanium);
     public IManagedAbi Abi { get; init; } = null!;
@@ -31,5 +32,7 @@ public sealed record BaseFacts : IFunctionFacts
     bool IFunctionFacts.PromoteFrameSlots => Options.PromoteFrameSlots;
     HelperKind IFunctionFacts.HelperKindAt(ulong address) => Helpers.At(address)?.Kind ?? HelperKind.Unknown;
     int IFunctionFacts.SharedFieldTemplateWidth(ulong address) => Patterns.SharedFieldTemplateWidth(address);
+    public MethodDef[] InternalCallImplementationsAt(ulong address) => InternalCalls.At(address);
+    public bool IsInternalCallImplementation(ulong address) => InternalCalls.Contains(address);
     CallSignature? ICallFacts.ResolveSignature(ulong target) => FactCallSignatures.Resolve(this, target);
 }

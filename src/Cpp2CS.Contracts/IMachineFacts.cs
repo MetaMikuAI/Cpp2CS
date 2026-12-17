@@ -21,4 +21,8 @@ public interface IFunctionFacts : ICallFacts
     HelperKind HelperKindAt(ulong address);
     /// <summary>共享字段写入模板的位宽（64 或 32）；按指针复制为 -1；不是模板为 0。</summary>
     int SharedFieldTemplateWidth(ulong address);
+    /// <summary>内部调用实现地址（含纯跳转跳板入口）对应的 InternalCall 方法定义；不是内部调用入口时为空。</summary>
+    MethodDef[] InternalCallImplementationsAt(ulong address);
+    /// <summary>该地址是否为内部调用的原生实现或到实现地址的纯跳转跳板。</summary>
+    bool IsInternalCallImplementation(ulong address);
 }

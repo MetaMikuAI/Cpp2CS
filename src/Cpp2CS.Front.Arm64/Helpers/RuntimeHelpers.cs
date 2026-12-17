@@ -164,6 +164,31 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
     private bool LoadsOffset(ulong address, int offset, int limit = 24) =>
         Words(address, limit).Any(x => A64.IsUnsignedOffsetAccess(x.Word) && !A64.IsStore(x.Word) && (int)A64.AccessOffset(x.Word) == offset);
 
+    private int LoadCount(ulong address, int offset, int limit = 24) =>
+        Words(address, limit).Count(x => A64.IsUnsignedOffsetAccess(x.Word) && !A64.IsStore(x.Word) && (int)A64.AccessOffset(x.Word) == offset);
+
+    /// <summary>是否读取结构字段 offset：直接偏移读取，或先 add 基址加常量再读取该寄存器指向的位置。</summary>
+    private bool LoadsField(ulong address, int offset, int limit = 24)
+    {
+        if (LoadsOffset(address, offset, limit)) return true;
+        var bases = new HashSet<int>();
+        foreach (var (_, word) in Words(address, limit))
+        {
+            if (A64.IsAddImmediate64(word) && A64.AddImmediate(word) == (ulong)offset) bases.Add(A64.Rd(word));
+            else if (A64.IsUnsignedOffsetAccess(word) && !A64.IsStore(word) && (int)A64.AccessOffset(word) == 0 && bases.Contains(A64.Rn(word)))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>沿入口的细跳板链找到它所代表的导出名。</summary>
+    private string? ExportName(ulong target)
+    {
+        foreach (var hop in Chain(target))
+            if (exportChains.TryGetValue(hop, out var export)) return export.Export;
+        return null;
+    }
+
     private IEnumerable<ulong> CallsOf(ulong address)
     {
         var index = map.EntryIndex(address);
@@ -199,6 +224,24 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
         if (interfaceSlowPath is { } slow && chain.Contains(slow))
             return (HelperKind.InterfaceLookup, null, $"il2cpp_object_get_virtual_method 在接口偏移扫描失败后调用 0x{slow:x}");
         var calls = CallsOf(body).ToArray();
+        var head = chain.FirstOrDefault(h => map.Word(h) is not { } firstWord || !A64.IsB(firstWord), body);
+        var headWords = Words(head, 16).Select(x => x.Word).ToArray();
+        var headCalls = head == body ? calls : CallsOf(head).ToArray();
+        if (headWords.Length <= 16 && LoadsOffset(head, layout.ClassBitflags1, 16)
+            && !LoadsOffset(head, layout.MethodGenericMethod, 24)
+            && headCalls is [var classInit] && InternalCall(classInit) is { Kind: HelperKind.InitializedTypeInfo })
+            return (HelperKind.InitializedTypeInfo, null,
+                $"读取 Il2CppClass+0x{layout.ClassBitflags1:x} 的初始化位；未初始化时调用 0x{classInit:x} 完成类初始化，否则返回原参数");
+        if (words.Length <= 24 && LoadsOffset(body, layout.MethodBitflags, 24)
+            && LoadCount(body, layout.MethodGenericMethod, 32) >= 2 && calls is [var resolver] && CanReturn(body, 0))
+            return (HelperKind.GenericVirtualResolver, null,
+                $"MethodBitflags 判是否为泛型实例并读 MethodInfo+0x{layout.MethodGenericMethod:x} 的泛型方法上下文，调用 0x{resolver:x} 取封闭泛型方法");
+        if (words.Length <= 24 && LoadsOffset(body, layout.MethodGenericMethod, 24)
+            && LoadsField(body, layout.ClassBitflags1, 24)
+            && calls.Any(c => InternalCall(c) is { Kind: HelperKind.InitializedTypeInfo })
+            && CanReturn(body, 0))
+            return (HelperKind.ReferenceOrContainsReferences, null,
+                $"从 MethodInfo+0x{layout.MethodGenericMethod:x} 取泛型上下文的首个类型实参，引用类型或 Il2CppClass+0x{layout.ClassBitflags1:x} 的 has_references 位为真");
         if (ExecutingAssemblyBody(target))
             return (HelperKind.ExecutingAssembly, null,
                 $"读取 MethodInfo+0x{layout.MethodKlass:x} klass、Il2CppClass+0x{layout.ClassImage:x} image、Il2CppImage+0x{layout.ImageAssembly:x} assembly 后尾调用取反射对象");
@@ -323,6 +366,10 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
         if (exceptions.Length == 1)
         {
             var raises = closure.Any(f => exportChains.TryGetValue(f, out var e) && e.Kind == HelperKind.Raise);
+            if (raises && exceptions[0] == "System.MissingMethodException" && CanReturn(target, 2)
+                && Chain(target).Any(f => CallsOf(f).Any(c => ExportName(c) is "il2cpp_resolve_icall" or "il2cpp_codegen_resolve_icall")))
+                return new(target, HelperKind.ResolveIcall, null,
+                    "调用内部调用解析导出/函数，返回空时构造 MissingMethodException 并抛出", calls);
             if (raises && CanReturn(target, 2))
             {
                 var head = Words(target, 2).Select(x => x.Word).ToArray();

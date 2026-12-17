@@ -33,6 +33,7 @@ public static class HelperPrototypes
         HelperKind.Terminate => new(OpKind.Terminate, 1, false),
         HelperKind.UnwindResume => new(OpKind.ResumeUnwind, 1, false, "libunwind"),
         HelperKind.InitMethodRgctx => new(OpKind.InitMethodRgctx, 1, true),
+        HelperKind.ResolveIcall => new(null, 1, true),
         _ => null,
     };
 

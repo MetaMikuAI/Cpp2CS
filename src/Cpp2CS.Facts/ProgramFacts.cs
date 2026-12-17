@@ -18,6 +18,7 @@ public sealed class ProgramFacts : IFunctionFacts
     public Registrations Registrations { get => Base.Registrations; init => Base = Base with { Registrations = value }; }
     public UsageSlots Usages { get => Base.Usages; init => Base = Base with { Usages = value }; }
     public IHelperDirectory Helpers { get => Base.Helpers; init => Base = Base with { Helpers = value }; }
+    public InternalCallImplementations InternalCalls { get => Base.InternalCalls; init => Base = Base with { InternalCalls = value }; }
     public FieldLayouts Layouts { get => Base.Layouts; init => Base = Base with { Layouts = value }; }
     public RuntimeStructLayout RuntimeLayout { get => Base.RuntimeLayout; init => Base = Base with { RuntimeLayout = value }; }
     public IManagedAbi Abi { get => Base.Abi; init => Base = Base with { Abi = value }; }
@@ -36,5 +37,7 @@ public sealed class ProgramFacts : IFunctionFacts
     bool IFunctionFacts.PromoteFrameSlots => Base.Options.PromoteFrameSlots;
     HelperKind IFunctionFacts.HelperKindAt(ulong address) => Base.Helpers.At(address)?.Kind ?? HelperKind.Unknown;
     int IFunctionFacts.SharedFieldTemplateWidth(ulong address) => Base.Patterns.SharedFieldTemplateWidth(address);
+    public MethodDef[] InternalCallImplementationsAt(ulong address) => Base.InternalCalls.At(address);
+    public bool IsInternalCallImplementation(ulong address) => Base.InternalCalls.Contains(address);
     CallSignature? ICallFacts.ResolveSignature(ulong target) => FactCallSignatures.Resolve(this, target);
 }

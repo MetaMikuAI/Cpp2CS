@@ -43,6 +43,7 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
     // 纯 IL2CPP 运行时函数名到 HelperKind 的数据表（出处：libil2cpp codegen 与 vm 头文件）。
     private static readonly HelperRule[] Rules =
     [
+        new("il2cpp_codegen_resolve_icall", HelperKind.ResolveIcall),
         new("il2cpp_codegen_initialize_runtime_metadata", HelperKind.InitMetadata, ReturnsInitializedMetadata: false),
         new("il2cpp_codegen_initialize_runtime_metadata_inline", HelperKind.InitMetadata, ReturnsInitializedMetadata: true),
         new("il2cpp::vm::ClassInlines::InitFromCodegenSlow", HelperKind.InitializedTypeInfo, ParameterCount: 1, Overload: OverloadRole.CalleeOfOverload),

@@ -56,4 +56,6 @@ public enum HelperKind
     GenericVirtualResolver,
     /// <summary>原生泛型谓词，唯一参数是 RuntimeHelpers.IsReferenceOrContainsReferences&lt;T&gt; 的 MethodInfo。</summary>
     ReferenceOrContainsReferences,
+    /// <summary>il2cpp_codegen_resolve_icall(const char*)：解析内部调用入口，返回函数指针；为空时抛出 MissingMethodException。</summary>
+    ResolveIcall,
 }
