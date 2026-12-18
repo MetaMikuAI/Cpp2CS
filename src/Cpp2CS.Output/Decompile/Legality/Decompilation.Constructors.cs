@@ -40,6 +40,11 @@ public static partial class Decompilation
                         // 接收者未恢复的 object 构造函数调用，没有效果。
                         statement.Remove();
                         break;
+                    case InvocationExpression { Target: MemberReferenceExpression { MemberName: "Value" or "Ref", Target: TypeReferenceExpression { Type: var owner } } }
+                        when owner.ToString().EndsWith("Unrecovered", StringComparison.Ordinal):
+                        // 未恢复占位接收者上的构造函数调用直接移除，前面已有 Unrecovered.At。
+                        statement.Remove();
+                        break;
                 }
             }
         }
@@ -62,8 +67,10 @@ public static partial class Decompilation
             constructor.Initializer = initializer;
         }
 
+        private sealed class EffectOrigin;
+
         /// <summary>
-        /// 构造函数初始化器只能写表达式。实参用到前面的局部时，把定义它们的语句（赋值、两路分支、判空、新数组的逐元素写入）求值成表达式代回实参；
+        /// 构造函数初始化器只能写表达式。实参用到前面的局部时，把定义它们的语句（赋值、两路分支、判空、多路分支、新数组的逐元素写入）求值成表达式代回实参；
         /// 判空由随后的成员访问抛出同样的异常。求不出来或会重复求值有副作用的表达式时不改写。
         /// 调用之后还用到的局部，值是常量或函数体里没有被写过的形参时，同样代回；求值结果和基类构造之前相同。
         /// </summary>
@@ -77,6 +84,9 @@ public static partial class Decompilation
             var reused = locals.Where(l => later.Any(s => s.DescendantsAndSelf.OfType<IdentifierExpression>().Any(i => i.Identifier == l))).ToArray();
             var values = new Dictionary<string, Expression?>();
             var consumed = prologue.Where(s => s is VariableDeclarationStatement || Mentions(s)).ToArray();
+            foreach (var statement in consumed)
+                foreach (var node in statement.Descendants.Where(n => n is InvocationExpression or ObjectCreateExpression or ArrayCreateExpression))
+                    node.AddAnnotation(new EffectOrigin());
             if (!consumed.All(s => Evaluate(s, values, locals))) return false;
             var parameters = body.GetParent<ConstructorDeclaration>()!.Parameters.Select(p => p.Name).ToHashSet();
             bool Stable(Expression value) => value is PrimitiveExpression or NullReferenceExpression
@@ -90,8 +100,8 @@ public static partial class Decompilation
             // 模式声明的变量只在留在函数体里的判断中定义，代回初始化器后就不在作用域内。
             var patterns = prologue.SelectMany(s => s.Descendants.OfType<SingleVariableDesignation>()).Select(d => d.Identifier).ToHashSet();
             if (arguments.Any(a => a.DescendantsAndSelf.OfType<IdentifierExpression>().Any(i => patterns.Contains(i.Identifier)))) return false;
-            var effects = arguments.SelectMany(a => a.DescendantsAndSelf).Where(n => n is InvocationExpression or ObjectCreateExpression or ArrayCreateExpression).Select(n => n.ToString()).ToArray();
-            if (effects.Length != effects.Distinct().Count()) return false;
+            var origins = arguments.SelectMany(a => a.DescendantsAndSelf).Select(n => n.Annotation<EffectOrigin>()).OfType<EffectOrigin>().ToArray();
+            if (origins.Length != origins.Distinct().Count()) return false;
             foreach (var statement in consumed) statement.Remove();
             foreach (var identifier in later.SelectMany(s => s.DescendantsAndSelf.OfType<IdentifierExpression>()).Where(i => reused.Contains(i.Identifier)).ToArray())
                 identifier.ReplaceWith(values[identifier.Identifier]!.Clone());
@@ -147,10 +157,59 @@ public static partial class Decompilation
                     }
                     return true;
                 }
+                case SwitchStatement switchStatement when Substitute(switchStatement.Expression, values) is { } switchValue && !HasSideEffects(switchValue):
+                {
+                    var sections = switchStatement.SwitchSections.ToArray();
+                    if (sections.Length == 0) return false;
+                    SwitchSection? defaultSection = null;
+                    var branches = new List<(SwitchSection Section, Dictionary<string, Expression?> Values)>(sections.Length);
+                    foreach (var section in sections)
+                    {
+                        if (section.CaseLabels.Count == 0 || section.Statements.LastOrDefault() is not BreakStatement) return false;
+                        if (section.CaseLabels.Any(l => l.Expression is null))
+                        {
+                            if (defaultSection is not null) return false;
+                            defaultSection = section;
+                        }
+                        var branch = new Dictionary<string, Expression?>(values);
+                        foreach (var body in section.Statements.Take(section.Statements.Count - 1))
+                            if (!Evaluate(body, branch, locals)) return false;
+                        branches.Add((section, branch));
+                    }
+                    var combined = defaultSection is not null
+                        ? new Dictionary<string, Expression?>(branches.First(b => b.Section == defaultSection).Values)
+                        : new Dictionary<string, Expression?>(values);
+                    for (var i = branches.Count - 1; i >= 0; i--)
+                    {
+                        var (section, branch) = branches[i];
+                        if (section == defaultSection) continue;
+                        Expression? condition = null;
+                        foreach (var label in section.CaseLabels)
+                        {
+                            if (label.Expression is null || Substitute(label.Expression, values) is not { } caseValue) return false;
+                            var equals = new BinaryOperatorExpression(switchValue.Clone(), BinaryOperatorType.Equality, caseValue);
+                            condition = condition is null ? equals : new BinaryOperatorExpression(condition, BinaryOperatorType.ConditionalOr, equals);
+                        }
+                        if (condition is null) return false;
+                        foreach (var name in branch.Keys.Union(combined.Keys).ToArray())
+                        {
+                            branch.TryGetValue(name, out var yes);
+                            combined.TryGetValue(name, out var no);
+                            if (ReferenceEquals(yes, no)) continue;
+                            combined[name] = yes is not null && no is not null ? new ConditionalExpression(condition.Clone(), yes.Clone(), no.Clone()) : null;
+                        }
+                    }
+                    foreach (var (name, value) in combined) values[name] = value;
+                    return true;
+                }
                 default:
                     return false;
             }
         }
+
+        private static bool HasSideEffects(Expression expression) => expression.DescendantsAndSelf.Any(n =>
+            n is InvocationExpression or ObjectCreateExpression or ArrayCreateExpression or AssignmentExpression
+            || n is UnaryOperatorExpression { Operator: UnaryOperatorType.Increment or UnaryOperatorType.Decrement or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement });
 
         /// <summary>
         /// 定长的新数组按下标递增逐个写入元素，写成数组初始化器；没写到的元素是 default，新数组本来就是零，写成 null 或 default 的元素也是零。

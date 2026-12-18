@@ -34,6 +34,18 @@ public static partial class Decompilation
                     case ("System.Math", "ThrowMinMaxException"):
                         Throw(call, "ArgumentException");
                         break;
+                    case ("System.ThrowHelper", "ThrowArgumentOutOfRangeException"):
+                        Throw(call, "ArgumentOutOfRangeException");
+                        break;
+                    case ("System.ThrowHelper", "ThrowArgumentNullException"):
+                        Throw(call, "ArgumentNullException");
+                        break;
+                    case ("System.ThrowHelper", "ThrowInvalidOperationException"):
+                        Throw(call, "InvalidOperationException");
+                        break;
+                    case ("System.Linq.Error", "ArgumentNull"):
+                        Throw(call, "ArgumentNullException");
+                        break;
                     case ("System.Collections.Generic.HashSet", "AddIfNotPresent") when call.Target is MemberReferenceExpression target:
                         target.MemberName = "Add";
                         break;
@@ -43,8 +55,18 @@ public static partial class Decompilation
                     case ("UnityEngine.Quaternion", "Internal_ToEulerRad"):
                         ToEuler(call);
                         break;
+                    case ("System.Runtime.CompilerServices.RuntimeHelpers", "RunClassConstructor"):
+                        InaccessibleClassConstructor(call, context.TypeSystem.MainModule);
+                        break;
+                    case ("System.Linq.Buffer", "ToArray") when call.Target is MemberReferenceExpression { Target: ObjectCreateExpression { Arguments.Count: 1 } creation }:
+                        BufferToArray(call, method, creation);
+                        break;
                 }
             }
+            foreach (var declaration in rootNode.Descendants.OfType<VariableDeclarationStatement>().Reverse().ToArray())
+                UnusedBufferLocal(declaration);
+            foreach (var member in rootNode.Descendants.OfType<MemberReferenceExpression>().Reverse().ToArray())
+                EmptyArrayValue(member);
             foreach (var creation in rootNode.Descendants.OfType<ObjectCreateExpression>().Reverse().ToArray())
             {
                 NestedEnumerator(creation);
@@ -57,7 +79,9 @@ public static partial class Decompilation
 
         private static void Throw(InvocationExpression call, string exception)
         {
-            if (call.Parent is ExpressionStatement statement) statement.ReplaceWith(new ThrowStatement(new ObjectCreateExpression(GlobalType("System", exception))));
+            var created = new ObjectCreateExpression(GlobalType("System", exception));
+            if (call.Parent is ExpressionStatement statement) statement.ReplaceWith(new ThrowStatement(created));
+            else if (call.Parent is ThrowStatement) call.ReplaceWith(created);
         }
 
         /// <summary>string.AsSpan 展开后只取地址和长度，取到的地址没有用到时直接去掉。</summary>
@@ -249,6 +273,64 @@ public static partial class Decompilation
         {
             if ((cast.Annotation<ResolveResult>()?.Type ?? cast.Type.Annotation<ResolveResult>()?.Type)?.GetDefinition() is not { } target) return;
             if (target.FullName != "System.StringComparer" && target.GetAllBaseTypes().Any(b => b.GetDefinition()?.FullName == "System.StringComparer")) cast.ReplaceWith(cast.Expression.Clone());
+        }
+
+        /// <summary>内联外部库方法时会留下 RunClassConstructor(typeof(内部类型).TypeHandle)，源码访问不到该类型，直接移除。</summary>
+        private static void InaccessibleClassConstructor(InvocationExpression call, IModule mainModule)
+        {
+            if (call.Parent is not ExpressionStatement statement || call.Arguments.Count != 1) return;
+            if (call.Arguments.Single() is not MemberReferenceExpression { MemberName: "TypeHandle", Target: TypeOfExpression { Type: { } target } }) return;
+            if (target.Annotation<TypeResolveResult>()?.Type is not { } type || IsAccessible(type, mainModule)) return;
+            statement.Remove();
+        }
+
+        /// <summary>Array.Empty&lt;T&gt; 内联后直接读内部类型 System.EmptyArray&lt;T&gt;.Value 时折回 Array.Empty&lt;T&gt;()。</summary>
+        private static void EmptyArrayValue(MemberReferenceExpression member)
+        {
+            if (member.MemberName != "Value" || member.Annotation<MemberResolveResult>()?.Member is not IField { DeclaringType: var owner }
+                || owner.FullName != "System.EmptyArray" || owner.TypeArguments.Count != 1) return;
+            var arrayType = new TypeReferenceExpression(GlobalType("System", "Array"));
+            var empty = new MemberReferenceExpression(arrayType, "Empty", QualifiedTypes.ConvertType(owner.TypeArguments[0]));
+            member.ReplaceWith(new InvocationExpression(empty));
+        }
+
+        /// <summary>System.Linq.Enumerable.ToArray 内联后会留下内部类型 Buffer&lt;T&gt; 的构造和未使用的局部变量，折回公开方法。</summary>
+        private static void BufferToArray(InvocationExpression call, IMethod method, ObjectCreateExpression creation)
+        {
+            if (method.DeclaringType.TypeArguments is not [var elementType]) return;
+            var toArray = new MemberReferenceExpression(new TypeReferenceExpression(GlobalType("System", "Linq", "Enumerable")), "ToArray", QualifiedTypes.ConvertType(elementType));
+            call.ReplaceWith(new InvocationExpression(toArray, creation.Arguments.Single().Clone()));
+        }
+
+        private static void UnusedBufferLocal(VariableDeclarationStatement declaration)
+        {
+            var type = declaration.Type.Annotation<ResolveResult>()?.Type
+                ?? declaration.Variables.FirstOrDefault()?.Annotation<ResolveResult>()?.Type;
+            if (type?.GetDefinition()?.FullName != "System.Linq.Buffer") return;
+            if (declaration.Variables.Any(v => v.Initializer is not null and not (DefaultValueExpression or NullReferenceExpression))) return;
+            var names = declaration.Variables.Select(v => v.Name).ToHashSet();
+            if (EnclosingFunction(declaration) is not { } function) return;
+            if (function.Descendants.OfType<IdentifierExpression>().Any(i => names.Contains(i.Identifier))) return;
+            declaration.Remove();
+        }
+
+        private static bool IsAccessible(IType type, IModule mainModule) => type switch
+        {
+            ParameterizedType parameterized => IsAccessible(parameterized.GenericType, mainModule)
+                && parameterized.TypeArguments.All(a => IsAccessible(a, mainModule)),
+            ArrayType array => IsAccessible(array.ElementType, mainModule),
+            PointerType pointer => IsAccessible(pointer.ElementType, mainModule),
+            ByReferenceType byRef => IsAccessible(byRef.ElementType, mainModule),
+            _ when type.GetDefinition() is { } definition => IsDefinitionAccessible(definition, mainModule),
+            _ => true,
+        };
+
+        private static bool IsDefinitionAccessible(ITypeDefinition definition, IModule mainModule)
+        {
+            if (ReferenceEquals(definition.ParentModule, mainModule)) return true;
+            for (var current = definition; current is not null; current = current.DeclaringTypeDefinition)
+                if (current.Accessibility != Accessibility.Public) return false;
+            return true;
         }
     }
 }

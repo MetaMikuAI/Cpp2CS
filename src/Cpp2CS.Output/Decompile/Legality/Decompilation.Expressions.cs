@@ -25,10 +25,14 @@ public static partial class Decompilation
             foreach (var cast in rootNode.Descendants.OfType<CastExpression>().Reverse().ToArray()) SharedCast(cast);
             foreach (var cast in rootNode.Descendants.OfType<CastExpression>().Reverse().ToArray()) GenericCast(cast);
             foreach (var cast in rootNode.Descendants.OfType<CastExpression>().Reverse().ToArray()) FirstFieldCast(cast);
-            foreach (var cast in rootNode.Descendants.OfType<CastExpression>().Reverse().ToArray()) UnrelatedCast(cast);
+            foreach (var cast in rootNode.Descendants.OfType<CastExpression>().Reverse().ToArray()) UnrelatedCast(cast, context);
             foreach (var cast in rootNode.Descendants.OfType<CastExpression>().Where(c => c.Expression is NullReferenceExpression).ToArray()) GuardedReceiver(cast);
             foreach (var cast in rootNode.Descendants.OfType<CastExpression>().Where(c => c.Expression is NullReferenceExpression).ToArray()) NullReceiver(cast);
-            foreach (var binary in rootNode.Descendants.OfType<BinaryOperatorExpression>().Reverse().ToArray()) FloatNegation(binary);
+            foreach (var binary in rootNode.Descendants.OfType<BinaryOperatorExpression>().Reverse().ToArray())
+            {
+                FloatNegation(binary);
+                UnconstrainedDefaultEquality(binary, context);
+            }
             foreach (var call in rootNode.Descendants.OfType<InvocationExpression>().Reverse().ToArray())
             {
                 ConstrainedCall(call);
@@ -37,6 +41,7 @@ public static partial class Decompilation
                 DecimalMinMax(call);
                 SharedTypeArguments(call);
                 DelegateArguments(call, context);
+                ThrowingLambdaArguments(call);
                 AmbiguousNamedArguments(call);
                 SkipLevelCall(call, context);
             }
@@ -242,9 +247,13 @@ public static partial class Decompilation
         /// C# 的 (T)(object)x 在两个类没有继承关系时必抛 InvalidCastException。
         /// 接收者是当前类、方法又不是虚方法时写回 this，这是原来的写法；其余用 Unsafe.As，和 CIL 一样不检查。
         /// </summary>
-        private static void UnrelatedCast(CastExpression cast)
+        private static void UnrelatedCast(CastExpression cast, TransformContext context)
         {
-            if (cast.Expression is not CastExpression { Type: PrimitiveType { Keyword: "object" }, Expression: { } inner }) return;
+            if (cast.Expression is not CastExpression { Type: PrimitiveType { Keyword: "object" }, Expression: { } inner })
+            {
+                UnrelatedStructCast(cast, context);
+                return;
+            }
             var to = (cast.Type.Annotation<ResolveResult>()?.Type ?? cast.Annotation<ResolveResult>()?.Type)?.GetDefinition();
             var from = StaticType(inner)?.GetDefinition();
             if (to is not { Kind: TypeKind.Class } || from is not { Kind: TypeKind.Class } || to.Equals(from) || to.IsDerivedFrom(from) || from.IsDerivedFrom(to)) return;
@@ -260,6 +269,43 @@ public static partial class Decompilation
             inner.Remove();
             cast.ReplaceWith(new InvocationExpression(
                 new MemberReferenceExpression(new TypeReferenceExpression(GlobalType("System", "Runtime", "CompilerServices", "Unsafe")), "As", cast.Type.Clone()), inner));
+        }
+
+        /// <summary>同布局的外部结构体方法折叠后，会出现 (OtherStruct)this 的直接强转（CS0030）：改用双类型实参 Unsafe.As&lt;From, To&gt;(ref this)。</summary>
+        private static void UnrelatedStructCast(CastExpression cast, TransformContext context)
+        {
+            if (cast.Annotation<ConversionResolveResult>() is { Conversion.IsUserDefined: true }) return;
+            if (cast.Expression is not ThisReferenceExpression) return;
+            var toType = cast.Type.Annotation<ResolveResult>()?.Type ?? cast.Annotation<ResolveResult>()?.Type;
+            var fromType = StaticType(cast.Expression) ?? cast.GetParent<TypeDeclaration>()?.Annotation<TypeResolveResult>()?.Type;
+            if (toType?.GetDefinition() is not { Kind: TypeKind.Struct } to || fromType?.GetDefinition() is not { Kind: TypeKind.Struct } from || to.Equals(from)) return;
+            if (cast.Ancestors.OfType<EntityDeclaration>().Any(e => e.HasModifier(Modifiers.Readonly))) return;
+            var unsafeType = context.TypeSystem.Modules.SelectMany(m => m.TopLevelTypeDefinitions)
+                .FirstOrDefault(t => t.FullName == "System.Runtime.CompilerServices.Unsafe" && t.Accessibility == Accessibility.Public);
+            if (unsafeType is null || !unsafeType.GetMethods(m => m.Name == "As" && m.TypeParameters.Count == 2).Any())
+                return;
+            var fromAstType = StaticType(cast.Expression) is { } explicitType && (explicitType is not ITypeDefinition def || def.TypeParameterCount == 0)
+                ? QualifiedTypes.ConvertType(explicitType)
+                : EnclosingAstType(cast);
+            var target = new MemberReferenceExpression(new TypeReferenceExpression(GlobalType("System", "Runtime", "CompilerServices", "Unsafe")), "As",
+                fromAstType, cast.Type.Clone());
+            var asCall = new InvocationExpression(target, new DirectionExpression(FieldDirection.Ref, cast.Expression.Clone()));
+            if (cast.Parent is ParenthesizedExpression parenthesized) parenthesized.ReplaceWith(asCall);
+            else cast.ReplaceWith(asCall);
+        }
+
+        private static AstType EnclosingAstType(AstNode node)
+        {
+            var namespaces = node.Ancestors.OfType<NamespaceDeclaration>().Reverse().SelectMany(n => n.Identifiers).ToArray();
+            var result = namespaces.Length > 0 ? GlobalType(namespaces) : null;
+            foreach (var type in node.Ancestors.OfType<TypeDeclaration>().Reverse())
+            {
+                var typeArgs = type.TypeParameters.Select(p => (AstType)new SimpleType(p.Name));
+                result = result is null
+                    ? new SimpleType(type.Name, typeArgs)
+                    : new MemberType(result, type.Name, typeArgs);
+            }
+            return result!;
         }
 
         /// <summary>
@@ -312,6 +358,20 @@ public static partial class Decompilation
             var source = StaticType(inner);
             if (target?.GetDefinition() is not { } definition || source is null) return;
             // 具体化的代码把委托转换成实际实参的实例；委托的调用由 DelegateArguments 按原类型改写。
+            if (!viaObject && target.Kind == TypeKind.Struct && IsSharedInstance(target) && definition.Equals(source.GetDefinition()) && MentionsTypeParameter(source))
+            {
+                if (cast.Parent is VariableInitializer { Parent: VariableDeclarationStatement { Variables.Count: 1 } declaration }
+                    && (declaration.Type.Annotation<ResolveResult>()?.Type is { } localType ? localType.Equals(target) : declaration.Type.ToString() == cast.Type.ToString()))
+                {
+                    declaration.Type = QualifiedTypes.ConvertType(source);
+                    cast.ReplaceWith(inner.Clone());
+                }
+                else if (cast.Parent is not VariableInitializer and not AssignmentExpression)
+                {
+                    cast.ReplaceWith(inner.Clone());
+                }
+                return;
+            }
             if (!IsSharedInstance(target) && !(viaObject && target.Kind == TypeKind.Delegate && MentionsTypeParameter(source))) return;
             // 作为泛型方法的实参时，共享实例的转换会让类型推断冲突（CS0411）。
             var isInferred = cast.Parent is InvocationExpression call && call.Target != cast && call.Annotation<ResolveResult>() is InvocationResolveResult { Member: IMethod { TypeArguments.Count: > 0 } };
@@ -368,6 +428,95 @@ public static partial class Decompilation
         }
 
         private static bool MentionsTypeParameter(IType type) => type.Kind == TypeKind.TypeParameter || type.TypeArguments.Any(MentionsTypeParameter);
+
+        /// <summary>
+        /// 只有抛出异常的 lambda（如未恢复的匿名方法）没有返回表达式，无法推断泛型实参（CS0411）且可能命中错误重载（CS0029）。
+        /// 按反编译器解析到的委托形参类型补上显式转换，保留原方法重载与实参推断。
+        /// </summary>
+        private static void ThrowingLambdaArguments(InvocationExpression call)
+        {
+            if (call.Annotation<ResolveResult>() is not InvocationResolveResult { Member: IMethod method } invocation) return;
+            var isExtension = invocation is CSharpInvocationResolveResult { IsExtensionMethodInvocation: true };
+            var arguments = call.Arguments.ToArray();
+            for (var i = 0; i < arguments.Length; i++)
+            {
+                var argument = arguments[i];
+                var parameterIndex = isExtension ? i + 1 : i;
+                var (inner, parameter) = argument is NamedArgumentExpression named
+                    ? (named.Expression, method.Parameters.FirstOrDefault(p => p.Name == named.Name))
+                    : (argument, parameterIndex < method.Parameters.Count ? method.Parameters[parameterIndex] : null);
+                if (parameter is not { Type: { Kind: TypeKind.Delegate } delegateType }) continue;
+                var body = inner switch
+                {
+                    LambdaExpression lambda => lambda.Body,
+                    AnonymousMethodExpression anonymous => anonymous.Body,
+                    _ => null,
+                };
+                if (body is null || body is BlockStatement && body.DescendantsAndSelf.OfType<ReturnStatement>().Any()) continue;
+                if (body is not BlockStatement && body is not ThrowExpression) continue;
+                if (IsExplicitlyWritable(delegateType))
+                {
+                    var cast = new CastExpression(QualifiedTypes.ConvertType(delegateType), inner.Clone());
+                    if (argument is NamedArgumentExpression namedArg) namedArg.Expression = cast;
+                    else inner.ReplaceWith(cast);
+                }
+                else if (body is BlockStatement block && delegateType.GetDelegateInvokeMethod() is { ReturnType: var returnType }
+                    && !returnType.IsKnownType(KnownTypeCode.Void) && IsExplicitlyWritable(returnType))
+                {
+                    var hint = new IfElseStatement(new PrimitiveExpression(false),
+                        new ReturnStatement(new DefaultValueExpression(QualifiedTypes.ConvertType(returnType))));
+                    block.Statements.InsertBefore(block.Statements.FirstOrDefault(), hint);
+                }
+            }
+        }
+
+        /// <summary>
+        /// CIL 允许对无 class/struct 约束的类型参数做 == / != default(T)（CS0019）；
+        /// 改写成 EqualityComparer&lt;T&gt;.Default.Equals(x, default)（核心库无该方法时退回 is null）。
+        /// </summary>
+        private static void UnconstrainedDefaultEquality(BinaryOperatorExpression binary, TransformContext context)
+        {
+            if (binary.Operator is not (BinaryOperatorType.Equality or BinaryOperatorType.InEquality)) return;
+            Expression operand, defaulted;
+            if (binary.Right is DefaultValueExpression && binary.Left is not null) (operand, defaulted) = (binary.Left, binary.Right);
+            else if (binary.Left is DefaultValueExpression && binary.Right is not null) (operand, defaulted) = (binary.Right, binary.Left);
+            else return;
+            var type = StaticType(operand);
+            if (type is not ITypeParameter parameter || parameter.IsReferenceType == true) return;
+            var comparer = context.TypeSystem.FindType(typeof(EqualityComparer<>)).GetDefinition();
+            var hasComparer = comparer is { Accessibility: Accessibility.Public }
+                && comparer.Properties.Any(p => p.Name == "Default" && p.Getter?.Accessibility == Accessibility.Public)
+                && comparer.Methods.Any(m => m.Name == "Equals" && m.Accessibility == Accessibility.Public && m.Parameters.Count == 2);
+            Expression replacement;
+            if (hasComparer)
+            {
+                var comparerType = new MemberType(GlobalType("System", "Collections", "Generic"), "EqualityComparer");
+                comparerType.TypeArguments.Add(QualifiedTypes.ConvertType(parameter));
+                var defaultProp = new MemberReferenceExpression(new TypeReferenceExpression(comparerType), "Default");
+                replacement = new InvocationExpression(new MemberReferenceExpression(defaultProp, "Equals"), operand.Clone(), defaulted.Clone());
+                if (binary.Operator == BinaryOperatorType.InEquality)
+                    replacement = new UnaryOperatorExpression(UnaryOperatorType.Not, replacement);
+            }
+            else
+            {
+                Expression pattern = new NullReferenceExpression();
+                if (binary.Operator == BinaryOperatorType.InEquality)
+                    pattern = new UnaryOperatorExpression(UnaryOperatorType.PatternNot, pattern);
+                replacement = new BinaryOperatorExpression(operand.Clone(), BinaryOperatorType.IsPattern, pattern);
+            }
+            binary.ReplaceWith(replacement);
+        }
+
+        private static bool IsExplicitlyWritable(IType type) => type switch
+        {
+            ParameterizedType parameterized => IsExplicitlyWritable(parameterized.GenericType) && parameterized.TypeArguments.All(IsExplicitlyWritable),
+            ArrayType array => IsExplicitlyWritable(array.ElementType),
+            PointerType pointer => IsExplicitlyWritable(pointer.ElementType),
+            ByReferenceType byRef => IsExplicitlyWritable(byRef.ElementType),
+            TupleType tuple => tuple.ElementTypes.All(IsExplicitlyWritable),
+            _ => type.Kind != TypeKind.Unknown
+                && type.GetDefinition()?.Name.StartsWith("<>f__AnonymousType", StringComparison.Ordinal) != true,
+        };
 
         /// <summary>内联的 Math.Min(decimal, decimal) 留下内部的 decimal.Min(in, in)，语言不能直接调用（CS0570）。</summary>
         private static void DecimalMinMax(InvocationExpression call)

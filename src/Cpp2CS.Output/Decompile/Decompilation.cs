@@ -60,7 +60,10 @@ public static partial class Decompilation
         decompiler.AstTransforms.Add(new WritableUnboxing());
         decompiler.AstTransforms.Add(new TupleInitializers());
         decompiler.AstTransforms.Add(new InaccessibleAttributes());
+        decompiler.AstTransforms.Add(new InvalidAttributeNamedArguments());
         decompiler.AstTransforms.Add(new InterfaceTupleNames());
+        decompiler.AstTransforms.Add(new PairedOperators());
+        decompiler.AstTransforms.Add(new ObsoleteEnumValues());
         decompiler.AstTransforms.Add(new ForwardingImplementations());
         transforms?.Register(decompiler, DecompilePosition.AfterLegality);
         decompiler.AstTransforms.Add(new FieldLikeEvents());
@@ -167,10 +170,16 @@ public static partial class Decompilation
             var decompiler = CreateDecompiler(typeSystem, settings, transforms);
             decompiler.AstTransforms.Add(new RemoveCompilerGeneratedAssemblyAttributes());
             var tree = decompiler.DecompileModuleAndAssemblyAttributes();
+            InvalidAttributeNamedArguments.Strip(tree, typeSystem);
             // ILSpy 按程序集版本合成 [assembly: AssemblyVersion]；0.0.0.0 是不写该特性时的默认值，去掉（AssemblyVersionAttribute 可能已被裁剪）
+            // 签名密钥文件（AssemblyKeyFile/AssemblyKeyName/AssemblyDelaySign）在源码工程外不存在（CS7027），一并去掉。
             foreach (var attribute in tree.Descendants.OfType<ICSharpCode.Decompiler.CSharp.Syntax.Attribute>().ToArray())
-                if (attribute.Type.ToString() == "AssemblyVersion" && attribute.Arguments.SingleOrDefault() is PrimitiveExpression { Value: "0.0.0.0" })
+            {
+                var name = attribute.Type.ToString();
+                if (name is "AssemblyVersion" && attribute.Arguments.SingleOrDefault() is PrimitiveExpression { Value: "0.0.0.0" }
+                    || name is "AssemblyKeyFile" or "AssemblyKeyFileAttribute" or "AssemblyKeyName" or "AssemblyKeyNameAttribute" or "AssemblyDelaySign" or "AssemblyDelaySignAttribute")
                     attribute.Remove();
+            }
             foreach (var section in tree.Descendants.OfType<AttributeSection>().Where(s => s.Attributes.Count == 0).ToArray()) section.Remove();
             files.Add(new SourceFile(null, "", Print(tree, settings)));
         }
