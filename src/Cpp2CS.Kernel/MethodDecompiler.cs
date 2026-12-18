@@ -271,6 +271,8 @@ public sealed class MethodDecompiler
     {
         if (abi.Machine(method, out var problem) is not { } signature)
             return RecoveryDiagnostics.Fail(entry, $"签名 {problem}", rule: "Prepare");
+        if (facts.Code.At(entry) is { } range && facts.Exceptions.UnsupportedReason(range) is { } unsupported)
+            return RecoveryDiagnostics.Fail(entry, unsupported, rule: "Exceptions");
         var returnPieces = signature.Return is { Transfer: Transfer.Value } ret
             ? ret.Pieces.Select(p => new ReturnPiece(p.Offset, new Read(p.Register, p.Width))).ToArray() : null;
         var lifted = lifter.Lift(entry, null, returnPieces, simplify: true, promoteFrameSlots: false, tableCounts);
