@@ -314,10 +314,123 @@ public sealed partial class SymTable
                 return Local(local.Space, local.Offset + c.Signed);
             case BinOp.Add when right is ConstSym c && left is OpSym { Op: { Kind: OperatorKind.Binary } inner, Args: [var x, ConstSym c0] } && inner.Binary == BinOp.Add:
                 return Binary(BinOp.Add, x, Const(c0.Value + c.Value, width), width);
+            case BinOp.Add or BinOp.Sub when width <= 64 && TryCancelAddSub(op, left, right, width) is { } simplified:
+                return simplified;
+            case BinOp.UDiv or BinOp.URem or BinOp.SDiv or BinOp.SRem when width is 64 or 128 && TryReduceWideDivRem(op, left, right, width) is { } reduced:
+                return reduced;
             case BinOp.Mul when right is ConstSym { Value: 1 }:
                 return left;
         }
         return Op(Operator.Of(op), width, left, right);
+    }
+
+    private Sym? TryCancelAddSub(BinOp op, Sym left, Sym right, int width)
+    {
+        var terms = new List<(Sym Term, int Sign)>();
+        ulong constant = 0;
+        var constCount = 0;
+        void Collect(Sym sym, int sign, int depth)
+        {
+            sym = Resolve(sym);
+            if (sym is ConstSym c)
+            {
+                constant += sign > 0 ? c.Value : 0UL - c.Value;
+                constCount++;
+                return;
+            }
+            if (depth < 12 && sym is OpSym { Op: { Kind: OperatorKind.Binary } bin, Args: [var a, var b] } && a.Width == width && b.Width == width)
+            {
+                if (bin.Binary == BinOp.Add) { Collect(a, sign, depth + 1); Collect(b, sign, depth + 1); return; }
+                if (bin.Binary == BinOp.Sub) { Collect(a, sign, depth + 1); Collect(b, -sign, depth + 1); return; }
+            }
+            if (depth < 12 && sym is OpSym { Op: { Kind: OperatorKind.Unary } un, Args: [var inner] } && un.Unary == UnOp.Neg && inner.Width == width)
+            {
+                Collect(inner, -sign, depth + 1);
+                return;
+            }
+            terms.Add((sym, sign));
+        }
+
+        Collect(left, +1, 0);
+        Collect(right, op == BinOp.Add ? +1 : -1, 0);
+
+        var order = new List<Sym>();
+        var counts = new Dictionary<Sym, int>();
+        foreach (var (term, sign) in terms)
+        {
+            if (!counts.TryGetValue(term, out var current)) order.Add(term);
+            counts[term] = current + sign;
+        }
+
+        var remaining = 0;
+        foreach (var term in order) remaining += Math.Abs(counts[term]);
+        if (remaining == terms.Count && constCount < 2) return null;
+
+        constant &= Expr.Mask(width);
+        var pos = new List<Sym>();
+        var neg = new List<Sym>();
+        foreach (var term in order)
+        {
+            var count = counts[term];
+            for (var i = 0; i < count; i++) pos.Add(term);
+            for (var i = 0; i < -count; i++) neg.Add(term);
+        }
+
+        if (pos.Count == 0 && neg.Count == 0) return Const(constant, width);
+        if (pos.Count == 0)
+        {
+            var acc = constant != 0 ? Const(constant, width) : Unary(UnOp.Neg, neg[0], width);
+            for (var i = constant != 0 ? 0 : 1; i < neg.Count; i++) acc = Op(Operator.Of(BinOp.Sub), width, acc, neg[i]);
+            return acc;
+        }
+
+        var start = 1;
+        var root = pos[0];
+        if (constant != 0 && root is LocalSym local && width == 64)
+        {
+            root = Local(local.Space, local.Offset + unchecked((long)constant));
+            constant = 0;
+        }
+        for (var i = start; i < pos.Count; i++) root = Op(Operator.Of(BinOp.Add), width, root, pos[i]);
+        foreach (var n in neg) root = Op(Operator.Of(BinOp.Sub), width, root, n);
+        if (constant != 0) root = Op(Operator.Of(BinOp.Add), width, root, Const(constant, width));
+        return root;
+    }
+
+    private Sym? TryReduceWideDivRem(BinOp op, Sym left, Sym right, int width)
+    {
+        var half = width / 2;
+        if (op is BinOp.UDiv or BinOp.URem)
+        {
+            if (!IsZero(Slice(left, half, half)) || !IsZero(Slice(right, half, half))) return null;
+            return ZeroExtend(Binary(op, Slice(left, 0, half), Slice(right, 0, half), half), width);
+        }
+        if (TryUnwrapSignExtend(left, half) is { } sl && TryUnwrapSignExtend(right, half) is { } sr)
+            return Convert(ConvKind.SignExtend, Binary(op, sl, sr, half), width);
+        return null;
+    }
+
+    private Sym? TryUnwrapSignExtend(Sym sym, int half)
+    {
+        if (sym is OpSym { Op: { Kind: OperatorKind.Convert } conv, Args: [var arg0] } && conv.Conversion == ConvKind.SignExtend && arg0.Width <= half)
+            return arg0.Width == half ? arg0 : Convert(ConvKind.SignExtend, arg0, half);
+        var lo = Slice(sym, 0, half);
+        var hi = Slice(sym, half, half);
+        var signBit = Slice(lo, half - 1, 1);
+        if (hi is OpSym { Op: { Kind: OperatorKind.Convert } hconv, Args: [var bit] } && hconv.Conversion == ConvKind.SignExtend && ReferenceEquals(Resolve(bit), signBit))
+            return lo;
+        var halfMask = Expr.Mask(half);
+        if (lo is ConstSym lc && hi is ConstSym hc && (lc.Signed < 0 ? hc.Value == halfMask : hc.Value == 0))
+            return lo;
+        if (hi is ConstSym { Value: 0 } && signBit is ConstSym { Value: 0 })
+            return lo;
+        if (hi is ConstSym hNeg && hNeg.Value == halfMask && signBit is ConstSym { Value: 1 })
+            return lo;
+        if (hi is SliceSym { Base: OpSym { Op: { Kind: OperatorKind.Convert } hc3, Args: [var hx] } } hs
+            && hc3.Conversion == ConvKind.SignExtend && hx.Width <= half && hs.Low >= hx.Width
+            && ReferenceEquals(signBit, Slice(hx, hx.Width - 1, 1)))
+            return lo;
+        return null;
     }
 
     /// <summary>常量移位量；向量宽度的常量是低 64 位与全零高位的拼接。其余为 -1。</summary>
@@ -391,7 +504,10 @@ public sealed partial class SymTable
             case ConvKind.Truncate: return Slice(operand, 0, width);
             case ConvKind.Bitcast when operand.Width == width: return operand;
             case ConvKind.SignExtend when operand.Width >= width: return Slice(operand, 0, width);
-            case ConvKind.SignExtend when operand is ConstSym c: return Const(unchecked((ulong)c.Signed), width);
+            case ConvKind.SignExtend when operand is ConstSym c:
+                return width <= 64
+                    ? Const(unchecked((ulong)c.Signed), width)
+                    : Concat(Const(unchecked((ulong)c.Signed), 64), Const(c.Signed < 0 ? ulong.MaxValue : 0UL, width - 64));
             // 符号扩展只看最高位，低位的零片留在原位；形式与 sext(x) << k 的规范化相同。
             case ConvKind.SignExtend when operand is ConcatSym { Parts: [ConstSym { Value: 0 } zero, ..] }:
                 return Concat(zero, Slice(Convert(ConvKind.SignExtend, Slice(operand, zero.Width, operand.Width - zero.Width), width), 0, width - zero.Width));

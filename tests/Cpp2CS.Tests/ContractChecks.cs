@@ -61,6 +61,7 @@ internal static class ContractChecks
         CheckStackArgumentOffsets(check);
         CheckResultBufferReturnedInIntegerResult(check);
         CheckPrivateHomeSpacePromotion(check);
+        CheckSymAlgebraAndWideDivision(check);
         FlowChecks.Run(check);
         ValueTypeCallChecks.Run(check);
         ReferenceConversionChecks.Run(check);
@@ -722,5 +723,74 @@ internal static class ContractChecks
         var deadOutHome = MakeDeadHomeStore(40);
         check.True(!FrameForwarding.Run(deadOutHome, effects, winHome) && deadOutHome.Blocks[0].Statements.Any(s => s is Store),
             "反例：FrameForwarding 不删除私有影子空间之外的正偏移写入");
+    }
+
+    private static void CheckSymAlgebraAndWideDivision(Assertions check)
+    {
+        var syms = new SymTable();
+        var a = syms.Arg(0, 64);
+        var b = syms.Arg(1, 64);
+        var c = syms.Arg(2, 64);
+
+        var cancelled = syms.Binary(BinOp.Add,
+            syms.Binary(BinOp.Sub, b, a, 64),
+            syms.Binary(BinOp.Add, syms.Binary(BinOp.Add, a, syms.Const(0x20, 64), 64), c, 64),
+            64);
+        check.True(cancelled is OpSym { Op: { Kind: OperatorKind.Binary, Binary: BinOp.Add }, Args: [OpSym { Op.Binary: BinOp.Add, Args: [var left0, var right0] }, ConstSym { Value: 0x20 }] }
+            && ReferenceEquals(left0, b) && ReferenceEquals(right0, c),
+            "SymTable 加减展平抵消指针差值诱导变量中的相反符号项");
+
+        var constCancelled = syms.Binary(BinOp.Sub,
+            syms.Binary(BinOp.Add, a, syms.Const(0x14, 64), 64),
+            syms.Binary(BinOp.Add, b, syms.Const(0x14, 64), 64),
+            64);
+        check.True(constCancelled is OpSym { Op: { Kind: OperatorKind.Binary, Binary: BinOp.Sub }, Args: [var l1, var r1] }
+            && ReferenceEquals(l1, a) && ReferenceEquals(r1, b),
+            "SymTable 加减抵消两侧相等偏移常量");
+
+        var a32 = syms.Arg(0, 32);
+        var wrap32 = syms.Binary(BinOp.Sub,
+            syms.Binary(BinOp.Add, a32, syms.Const(0x10, 32), 32),
+            syms.Binary(BinOp.Add, a32, syms.Const(0x20, 32), 32),
+            32);
+        check.True(wrap32 is ConstSym { Width: 32, Value: 0xfffffff0 },
+            "SymTable 抵消 32 位模算数下的同名项与常量差");
+
+        var sdiv128 = syms.Binary(BinOp.SDiv,
+            syms.Concat(a, syms.Convert(ConvKind.SignExtend, syms.Slice(a, 63, 1), 64)),
+            syms.Concat(syms.Const(0xc92a69c000, 64), syms.Zero(64)),
+            128);
+        var sdiv64 = syms.Slice(sdiv128, 0, 64);
+        check.True(sdiv64 is OpSym { Width: 64, Op: { Kind: OperatorKind.Binary, Binary: BinOp.SDiv }, Args: [var sdivL, ConstSym { Value: 0xc92a69c000 }] }
+            && ReferenceEquals(sdivL, a),
+            "SymTable 将 cqo+idiv 构造的 128 位有符号除法约简为 64 位 SDiv");
+
+        var scaled = syms.Concat(syms.Slice(a, 0, 62), syms.Zero(2));
+        var udiv128 = syms.Binary(BinOp.UDiv,
+            syms.Concat(scaled, syms.Zero(64)),
+            syms.Concat(syms.Const(0xc92a69c000, 64), syms.Zero(64)),
+            128);
+        var udiv64 = syms.Slice(udiv128, 0, 64);
+        check.True(udiv64 is OpSym { Width: 64, Op: { Kind: OperatorKind.Binary, Binary: BinOp.UDiv }, Args: [var udivL, ConstSym { Value: 0xc92a69c000 }] }
+            && ReferenceEquals(udivL, scaled),
+            "SymTable 将三段零扩展拼接的 128 位无符号除法约简为 64 位 UDiv");
+
+        var negExt = syms.Convert(ConvKind.SignExtend, syms.Const(unchecked((ulong)-2L), 64), 128);
+        check.True(syms.Slice(negExt, 64, 64) is ConstSym { Value: ulong.MaxValue, Width: 64 },
+            "SignExtend 64 位负常量到 128 位时高 64 位保持全 1");
+
+        var nonZeroHigh = syms.Binary(BinOp.UDiv,
+            syms.Concat(a, syms.Const(1, 64)),
+            syms.Concat(syms.Const(3, 64), syms.Zero(64)),
+            128);
+        check.True(nonZeroHigh is OpSym { Width: 128, Op: { Kind: OperatorKind.Binary, Binary: BinOp.UDiv } },
+            "反例：高 64 位非零的 128 位 UDiv 不误约简为 64 位");
+
+        var badSignHigh = syms.Binary(BinOp.SDiv,
+            syms.Concat(syms.Const(unchecked((ulong)-5L), 64), syms.Zero(64)),
+            syms.Concat(syms.Const(2, 64), syms.Zero(64)),
+            128);
+        check.True(badSignHigh is OpSym { Width: 128, Op: { Kind: OperatorKind.Binary, Binary: BinOp.SDiv } },
+            "反例：高位全零的 64 位负值在 128 位 SDiv 中表示大正数，不误约简为 64 位有符号除法");
     }
 }
