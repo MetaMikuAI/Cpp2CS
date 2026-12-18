@@ -237,7 +237,17 @@ public sealed class FunctionLifter
         IReadOnlyDictionary<ulong, int>? tableCounts = null)
     {
         var function = cfg.Build(entry, tableCounts);
-        if (InlinesClosures && !promoteFrameSlots) new ClosureInlining(cfg, IsClosure, IsOutlinedHelper, Machine.Convention.IntegerArguments[0], Machine.Convention.StackPointer, Machine.Convention.FramePointer ?? Machine.Convention.StackPointer, calleeSaved, facts.Exceptions, Machine.Convention.ReturnAddressOnStack ? Machine.Convention.StackPointer.Width / 8 : 0).Run(function);
+        if (InlinesClosures && !promoteFrameSlots)
+        {
+            if (Machine.Exceptions is IExceptionCfgExpander expander)
+            {
+                var problemsBefore = function.Problems.Count;
+                expander.ExpandExceptions(function, cfg, facts, calls);
+                if (function.Problems.Count > problemsBefore)
+                    return new(function, function.Problems.Skip(problemsBefore).Select(e => "构建: " + e).ToList());
+            }
+            new ClosureInlining(cfg, IsClosure, IsOutlinedHelper, Machine.Convention.IntegerArguments[0], Machine.Convention.StackPointer, Machine.Convention.FramePointer ?? Machine.Convention.StackPointer, calleeSaved, facts.Exceptions, Machine.Convention.ReturnAddressOnStack ? Machine.Convention.StackPointer.Width / 8 : 0).Run(function);
+        }
         var dominators = Dominators.Compute(function);
         SsaBuilder.PrepareCalls(function, calls, returnValue, Machine.Convention.StackPointer, returnPieces);
         SsaBuilder.Build(function, dominators, s => s.Bank is Bank.Gpr or Bank.Vec or Bank.Flags or Bank.Temp, calls, Machine.Convention.StackPointer);

@@ -11,6 +11,7 @@ public interface IExceptionContract
 {
     ExceptionEntryAbi EntryAbi { get; }
     ExceptionRegion[] RegionsOf(CodeFunction function) => function.ExceptionRegions;
+    bool HasExceptions(CodeFunction function) => function.HasExceptionRegions;
     long SelectorFilterAt(CodeFunction function, ulong landingPad);
     string? UnsupportedReason(CodeFunction function) => null;
     ExceptionCallRole ClassifyCall(RuntimeHelper? helper) => ExceptionCallRole.None;
@@ -26,11 +27,14 @@ public sealed class StandardExceptionContract(
     Func<RuntimeHelper?, ExceptionCallRole>? classifyCall = null,
     Func<string?, ExceptionCallRole>? classifyImport = null,
     Func<ImageDocument, ulong, bool>? isWrapperTypeInfo = null,
-    Func<CodeFunction, ExceptionRegion[]>? regionsOf = null) : IExceptionContract
+    Func<CodeFunction, ExceptionRegion[]>? regionsOf = null,
+    Func<CodeFunction, bool>? hasExceptions = null) : IExceptionContract
 {
     public ExceptionEntryAbi EntryAbi { get; } = entryAbi;
 
     public ExceptionRegion[] RegionsOf(CodeFunction function) => regionsOf?.Invoke(function) ?? function.ExceptionRegions;
+
+    public bool HasExceptions(CodeFunction function) => hasExceptions?.Invoke(function) ?? function.HasExceptionRegions;
 
     public long SelectorFilterAt(CodeFunction function, ulong landingPad) =>
         selectorFilter is { } filter ? filter(function, landingPad)

@@ -83,6 +83,7 @@ internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosur
 
     private bool IsStackAddress(Expr value, Block block, int before) => value switch
     {
+        FrameAddress => true,
         Read { Storage: var storage } when storage == stackPointer || storage == framePointer => true,
         Read { Storage: var storage } => Definition(storage, block, before) is var (source, at) && IsStackAddress(source, block, at),
         Binary { Op: BinOp.Add or BinOp.Sub, Right: Const } binary => IsStackAddress(binary.Left, block, before),

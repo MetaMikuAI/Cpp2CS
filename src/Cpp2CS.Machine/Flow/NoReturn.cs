@@ -50,6 +50,11 @@ public sealed class NoReturnOracle(IMachine machine, ICodeMap functions)
         requiredDepth[target] = 0;
     }
 
+    public bool IsNoReturnImportSlot(Expr target) =>
+        target is Load { Address: Const slot }
+        && machine.Image.Imports.TryGetValue(slot.Value, out var import)
+        && (IsNoReturnName(import) || machine.PlatformImports.IsNoReturnImport(import));
+
     /// <summary>PLT 桩导入的符号名。</summary>
     public string? ImportName(ulong target) => functions.At(target) is { Region: CodeRegion.Plt } stub && stub.Start == target ? stub.Import : null;
 
@@ -147,8 +152,12 @@ public sealed class NoReturnOracle(IMachine machine, ICodeMap functions)
                 switch (statements.LastOrDefault())
                 {
                     case Return:
-                    case IndirectJump:
-                    case Call { Kind: CallKind.TailIndirect }:
+                        return true;
+                    case IndirectJump ij:
+                        if (IsNoReturnImportSlot(ij.Target)) break;
+                        return true;
+                    case Call { Kind: CallKind.TailIndirect } tailCall:
+                        if (IsNoReturnImportSlot(tailCall.Target)) break;
                         return true;
                     case Trap:
                         break;
@@ -171,6 +180,8 @@ public sealed class NoReturnOracle(IMachine machine, ICodeMap functions)
                         if (PadAt(address) is { } pad) ready.Push(pad);
                         if (call is { Kind: CallKind.Direct, Target: Const callee })
                             deferred.Enqueue((InRange(next) ? next : null, callee.Value));
+                        else if (call.Kind == CallKind.Indirect && IsNoReturnImportSlot(call.Target))
+                            break;
                         else if (InRange(next))
                             ready.Push(next);
                         else

@@ -110,6 +110,52 @@ public sealed class MachineFunction
         to.Predecessors.Add(from);
     }
 
+    public Block CreateBlock(ulong start, ulong end, bool isLandingPad = false)
+    {
+        var block = new Block(start) { End = end, IsLandingPad = isLandingPad };
+        Blocks.Add(block);
+        return block;
+    }
+
+    public Block SplitBlock(Block block, int splitIndex, ulong tailStart, bool trimOriginalEnd, bool moveHandler)
+    {
+        var tail = new Block(tailStart)
+        {
+            End = block.End,
+            Statements = [.. block.Statements.Skip(splitIndex)],
+        };
+        if (trimOriginalEnd) block.End = tailStart;
+        block.Statements.RemoveRange(splitIndex, block.Statements.Count - splitIndex);
+        foreach (var succ in block.NormalSuccessors.ToArray())
+        {
+            var idx = succ.Predecessors.IndexOf(block);
+            if (idx >= 0) succ.Predecessors[idx] = tail;
+            tail.Successors.Add(succ);
+        }
+        var oldHandler = block.Handler;
+        block.Successors.Clear();
+        block.Handler = null;
+        AddEdge(block, tail);
+        if (oldHandler is not null)
+        {
+            if (moveHandler) AttachHandler(tail, oldHandler);
+            else
+            {
+                var idx = oldHandler.Predecessors.IndexOf(block);
+                if (idx >= 0) oldHandler.Predecessors.RemoveAt(idx);
+            }
+        }
+        Blocks.Add(tail);
+        return tail;
+    }
+
+    public static void AttachHandler(Block block, Block handler)
+    {
+        block.Handler = handler;
+        block.Successors.Add(handler);
+        handler.Predecessors.Add(block);
+    }
+
     /// <summary>删除一条 from→to 边（有重边时删一条），同时删去 to 中各 φ 对应该前驱的操作数。</summary>
     public static void RemoveEdge(Block from, Block to)
     {
@@ -349,7 +395,8 @@ public sealed class CfgBuilder
                         break;
                     }
                     insn.IsCall = true;
-                    if (call.Kind == CallKind.Direct && call.Target is Const callee && owner.NoReturn.IsNoReturn(callee.Value))
+                    if ((call.Kind == CallKind.Direct && call.Target is Const callee && owner.NoReturn.IsNoReturn(callee.Value))
+                        || (call.Kind == CallKind.Indirect && owner.NoReturn.IsNoReturnImportSlot(call.Target)))
                     {
                         insn.Ends = true;
                         statements[^1] = call with { DoesNotReturn = true };

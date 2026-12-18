@@ -285,12 +285,7 @@ public sealed class X64Machine : IMachine
         {
             Convention = CreateWin64Convention();
             var winTable = WindowsExceptionTable.Read(code.Image);
-            Exceptions = new StandardExceptionContract(
-                new ExceptionEntryAbi(X64Registers.GprRax, X64Registers.GprRdx),
-                unsupportedReason: fn => PeUnsupportedReason(winTable, fn),
-                classifyImport: ClassifyWin64Import,
-                classifyCall: ClassifyWin64ExceptionCall,
-                isWrapperTypeInfo: X64ExceptionFacts.IsWrapperTypeInfoPe64);
+            Exceptions = new PeExceptionContract(winTable, code.Image, Convention);
             StackGuard = new Win64StackGuard(code.Image, code.Image.SecurityCookieSlot);
             PlatformImports = Win64PlatformImports.Instance;
         }
@@ -324,20 +319,6 @@ public sealed class X64Machine : IMachine
             ["__std_terminate"] = HelperKind.Terminate,
             ["terminate"] = HelperKind.Terminate,
         };
-
-    private static string? PeUnsupportedReason(WindowsExceptionTable table, CodeFunction fn)
-    {
-        if (table.RootsByStart.TryGetValue(fn.Start, out var root))
-        {
-            return root.HandlerKind switch
-            {
-                WindowsHandlerKind.None or WindowsHandlerKind.GsCheckOnly => null,
-                WindowsHandlerKind.Fh4 => "Win64 异常尚未接入",
-                _ => root.HandlerDetail ?? "Win64 异常尚未接入",
-            };
-        }
-        return fn.ExceptionHandler is not null || fn.HasExceptionRegions ? "Win64 异常尚未接入" : null;
-    }
 
     public static ExceptionCallRole ClassifyWin64Import(string? importName) => StripSymbolVersion(importName) switch
     {
