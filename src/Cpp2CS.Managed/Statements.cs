@@ -33,4 +33,4 @@ public sealed record ManagedAwait(ulong Address, ManagedValue Task, LocalValue? 
 /// <summary>部分方法体中未恢复的语句；Terminal 为真时它结束所在的块（未恢复的终结语句）。</summary>
 public sealed record ManagedHole(ulong Address, string Reason, bool Terminal) : ManagedStatement(Address);
 /// <summary>Condition 成立时以无参构造函数 Exception 新建异常并抛出（L2 的判空、越界与 ThrowIf 未被后续访问吸收时）。</summary>
-public sealed record ManagedCheck(ulong Address, ManagedValue Condition, MethodRef Exception) : ManagedStatement(Address);
+public sealed record ManagedCheck(ulong Address, ManagedValue Condition, MethodRef Exception, bool InNativeHandler = true) : ManagedStatement(Address);

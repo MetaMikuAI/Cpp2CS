@@ -69,7 +69,7 @@ internal static class AddressPhiLoads
     /// <summary>地址选择之后的判空、边界检查与读取一起移入原分支，不让读取越过检查。</summary>
     private static bool GuardedReads(MachineFunction function, Func<int, Variable> fresh, RuntimeStructLayout layout)
     {
-        if (function.Range.ExceptionRegions.Length != 0) return false;
+        if (function.Range.HasExceptionRegions || function.Blocks.Any(b => b.Handler is not null || b.IsLandingPad)) return false;
         static Expr Unwrap(Expr value)
         {
             while (value is Ir.Convert { Kind: ConvKind.ZeroExtend or ConvKind.SignExtend or ConvKind.Truncate } conversion) value = conversion.Operand;

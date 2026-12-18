@@ -14,7 +14,7 @@ internal sealed partial class NativeMethodFacts
         if (outlinedCalls.TryGetValue((address, returned), out var cached)) return cached;
         (MachineFunction, IdiomResult)? result = null;
         if (facts.Helpers.At(address)?.Kind == HelperKind.Unknown && facts.Code.At(address) is { } range
-            && range.Start == address && range.Size <= 1024 && range.ExceptionRegions.Length == 0
+            && range.Start == address && range.Size <= 1024 && !range.HasExceptionRegions && !facts.Exceptions.HasExceptions(range)
             && lifter.Lift(address, returned) is { Succeeded: true } lifted)
         {
             var idioms = rewriter.Run(lifted.Function);

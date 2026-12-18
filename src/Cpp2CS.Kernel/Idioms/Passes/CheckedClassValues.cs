@@ -121,7 +121,7 @@ internal static class CheckedClassValues
     {
         var target = parent.NormalSuccessors.FirstOrDefault(b => b.Start == address);
         if (target is null || target.Predecessors.Count == 1) return target;
-        if (function.Range.ExceptionRegions.Length != 0 || parent.Handler is not null || target.IsLandingPad
+        if (function.Range.HasExceptionRegions || function.Blocks.Any(b => b.Handler is not null || b.IsLandingPad) || parent.Handler is not null || target.IsLandingPad
             || branch.Target == branch.Fallthrough || target.Predecessors.Count(p => p == parent) != 1
             || parent.Successors.Count(b => b == target) != 1) return null;
         var side = target.Predecessors.IndexOf(parent);

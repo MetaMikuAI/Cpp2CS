@@ -266,6 +266,7 @@ internal sealed partial class BodyBuilder
         public ManagedTypes Types => owner.types;
         public Call Call => call;
         public RuntimeOp Op => op;
+        public bool InNativeHandler => block.Handler is not null;
         public TypeRef? ClassOperand => owner.oracle.ClassOperand(call);
         public IReadOnlyList<Sym> Arguments { get; } = arguments.Take(call.OriginalArgumentCount).ToArray();
         public Sym Result => owner.values.Syms.Result(call, 0, RuntimeOps.Of(op.Kind)?.ResultWidths?.Invoke(call) is [var width] ? width : 64);

@@ -58,6 +58,8 @@ public interface IRuntimeLowering
     bool Absorb(Sym target);
     /// <summary>对象在判空处已知非空（此前已判空、已经它访问、为分配结果或在分支的非空一侧）。</summary>
     bool KnownNonNull(Sym target);
+    /// <summary>该检查在原生代码中是否位于异常保护区内（拥有落地块边缘）。</summary>
+    bool InNativeHandler => true;
     /// <summary>越界检查被随后对同一数组、同一下标的元素访问吸收；length 是数组长度的读取。</summary>
     bool AbsorbBounds(Sym index, Sym length);
     /// <summary>当前语句位于捕获了 exception 的 catch 处理块中。</summary>
@@ -283,7 +285,7 @@ public static class RuntimeOps
                 if (c.ExceptionConstructor("System.NullReferenceException") is not { } nre) return false;
                 var value = c.Input(0);
                 var type = value.Type;
-                c.Emit(new ManagedCheck(c.Call.Address, new ComparisonValue(Cond.Eq, value, new ConstantValue(0, type, c.Types.Kind(type) == TypeKind.Reference ? 64 : c.Types.Bits(type)), c.Types.Boolean), nre));
+                c.Emit(new ManagedCheck(c.Call.Address, new ComparisonValue(Cond.Eq, value, new ConstantValue(0, type, c.Types.Kind(type) == TypeKind.Reference ? 64 : c.Types.Bits(type)), c.Types.Boolean), nre, c.InNativeHandler));
                 return true;
             },
         };
@@ -506,7 +508,7 @@ public static class RuntimeOps
                 if (c.Op.Operand is not string name || c.Arguments.Count != 1 || c.ExceptionConstructor(name) is not { } ctor) return false;
                 // 下标越界的条件：index >=u length；下标为常量 0 时 clang 化简为 length == 0。
                 if (name == "System.IndexOutOfRangeException" && BoundsCondition(c.Arguments[0]) is var (index, length) && c.AbsorbBounds(index, length)) return true;
-                c.Emit(new ManagedCheck(c.Call.Address, c.Input(0), ctor));
+                c.Emit(new ManagedCheck(c.Call.Address, c.Input(0), ctor, c.InNativeHandler));
                 return true;
             },
         };
@@ -520,7 +522,7 @@ public static class RuntimeOps
                 if (c.Arguments.Count != 2) return false;
                 if (c.AbsorbBounds(c.Arguments[0], c.Arguments[1])) return true;
                 if (c.ExceptionConstructor("System.IndexOutOfRangeException") is not { } ctor) return false;
-                c.Emit(new ManagedCheck(c.Call.Address, new ComparisonValue(Cond.Uge, c.Input(0), c.Input(1), c.Types.Boolean), ctor));
+                c.Emit(new ManagedCheck(c.Call.Address, new ComparisonValue(Cond.Uge, c.Input(0), c.Input(1), c.Types.Boolean), ctor, c.InNativeHandler));
                 return true;
             },
         };

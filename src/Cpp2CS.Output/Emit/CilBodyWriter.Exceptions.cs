@@ -43,7 +43,7 @@ internal sealed partial class CilBodyWriter
             var last = members.Max(a => positions[a]);
             return last + 1 == recovered.Blocks.Count ? end : labels[recovered.Blocks[last + 1].Address];
         }
-        foreach (var region in regions)
+        foreach (var region in regions.OrderBy(r => r.Try.Count + r.Handler.Count))
             body.ExceptionHandlers.Add(new ExceptionHandler(region.Kind switch
             {
                 ManagedRegionKind.Catch => ExceptionHandlerType.Catch,

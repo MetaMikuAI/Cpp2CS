@@ -32,6 +32,7 @@ internal static class AsReceivers
         private readonly Dictionary<ManagedStatement, ulong> statementBlock = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<Variable, ManagedAssignment> isInstAssignments = [];
         private readonly HashSet<ulong> affectedBlocks = [];
+        private readonly HashSet<ulong> keepInTry = [];
         private readonly HashSet<ManagedStatement> removed = new(ReferenceEqualityComparer.Instance);
         private readonly Dictionary<ManagedStatement, ManagedStatement> replaced = new(ReferenceEqualityComparer.Instance);
 
@@ -92,11 +93,11 @@ internal static class AsReceivers
             var regions = body.Regions;
             if (affectedBlocks.Count > 0 && regions.Count > 0)
             {
-                // 合并移除检查后，区域开头已被移除检查的块不再需要留在 try 中：缩短 try 的起始前缀。
+                // 合并移除检查后，区域开头不再包含需捕获抛出的块时才缩短 try 的起始前缀。
                 regions = regions.Select(region =>
                 {
                     var start = 0;
-                    while (start < region.Try.Count && affectedBlocks.Contains(region.Try[start]) && start + 1 < region.Try.Count) start++;
+                    while (start < region.Try.Count && affectedBlocks.Contains(region.Try[start]) && !keepInTry.Contains(region.Try[start]) && start + 1 < region.Try.Count) start++;
                     return start == 0 ? region : region with { Try = region.Try.Skip(start).ToArray() };
                 }).ToArray();
             }
@@ -200,7 +201,17 @@ internal static class AsReceivers
                     affectedBlocks.Add(address);
                     if (flag is not null) { removed.Add(flag); affectedBlocks.Add(statementBlock[flag]); }
                     if (nullTest is not null) { removed.Add(nullTest); affectedBlocks.Add(statementBlock[nullTest]); }
-                    if (converted is not null) { replaced[converted] = converted with { Value = conversion }; affectedBlocks.Add(statementBlock[converted]); }
+                    if (converted is not null)
+                    {
+                        var convertedBlock = statementBlock[converted];
+                        replaced[converted] = converted with { Value = conversion };
+                        affectedBlocks.Add(convertedBlock);
+                        if (hard && check.InNativeHandler) keepInTry.Add(convertedBlock);
+                    }
+                    else if (hard && check.InNativeHandler)
+                    {
+                        keepInTry.Add(block.Address);
+                    }
                     replaced[statement] = access;
                     return;
                 }

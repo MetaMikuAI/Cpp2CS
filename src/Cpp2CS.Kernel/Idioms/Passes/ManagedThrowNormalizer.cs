@@ -4,10 +4,10 @@ using Cpp2CS.Ir;
 
 namespace Cpp2CS.Idioms;
 
-/// <summary>只消去已逐点配对的 C++ wrapper；失败时保留原来的三步及其异常边。</summary>
+/// <summary>只消去已逐点配对的 C++ wrapper；失败时保留原来的分配/写入/抛出及其异常边。</summary>
 internal static class ManagedThrowNormalizer
 {
-    internal sealed record Match(Call Throw, Call? Allocate, Store? Write, Expr? Exception, string Reason)
+    internal sealed record Match(Call Throw, Call? Allocate, Store? Write, Expr? Exception, string Reason, bool IsEmptyRethrow = false)
     {
         public bool Proven => Reason == "命中";
     }
@@ -22,6 +22,10 @@ internal static class ManagedThrowNormalizer
             Use u when values.TryGetValue(u.Variable, out var v) => Root(v, depth - 1),
             Ir.Convert { Width: 64, Operand.Width: 64 } c => Root(c.Operand, depth - 1),
             Binary { Op: BinOp.Add, Right: Const { Value: 0 } } b => Root(b.Left, depth - 1),
+            Binary { Op: BinOp.Add, Left: var l, Right: Const r } when Root(l, depth - 1) is FrameAddress f =>
+                new FrameAddress(unchecked(f.Offset + (long)r.Value)),
+            Binary { Op: BinOp.Sub, Left: var l, Right: Const r } when Root(l, depth - 1) is FrameAddress f =>
+                new FrameAddress(unchecked(f.Offset - (long)r.Value)),
             _ => e,
         };
         ulong? ResolveTypeInfo(Expr expr)
@@ -47,11 +51,26 @@ internal static class ManagedThrowNormalizer
                 && facts.Exceptions.ClassifyImport(importName) == ExceptionCallRole.ThrowWrapper))
             {
                 Match Fail(string reason) => new(call, null, null, null, reason);
-                if (call.Arguments.Length < 3 || ResolveTypeInfo(call.Arguments[1]) is not { } type ||
+                if (call.Arguments.Length >= 2 && Root(call.Arguments[0]) is Const { Value: 0 } && Root(call.Arguments[1]) is Const { Value: 0 }
+                    && (call.Arguments.Length < 3 || Root(call.Arguments[2]) is Const { Value: 0 }))
+                {
+                    matches.Add(new(call, null, null, null, "命中", IsEmptyRethrow: true));
+                    continue;
+                }
+                if (call.Arguments.Length < 2 || ResolveTypeInfo(call.Arguments[1]) is not { } type ||
                     !facts.Exceptions.IsWrapperTypeInfo(facts.Model.Image, type) ||
-                    Root(call.Arguments[2]) is not Const { Value: 0 })
+                    (call.Arguments.Length >= 3 && Root(call.Arguments[2]) is not Const { Value: 0 }))
                 { matches.Add(Fail("残余/RTTI或析构器")); continue; }
+
                 var wrapper = Root(call.Arguments[0]);
+                if (wrapper is FrameAddress slot)
+                {
+                    if (MatchStackWrapper(block, call, slot, e => Root(e)) is { } stackWrite)
+                        matches.Add(new(call, null, stackWrite, stackWrite.Value, "命中"));
+                    else
+                        matches.Add(Fail("残余/栈wrapper写入非唯一路径"));
+                    continue;
+                }
                 if (wrapper is not Use { Width: 64 } use)
                 { matches.Add(Fail("残余/分配结果非SSA根")); continue; }
                 var allocate = all.OfType<Call>().SingleOrDefault(c => c.Defines.Contains(use.Variable));
@@ -96,6 +115,38 @@ internal static class ManagedThrowNormalizer
         return matches.ToArray();
     }
 
+    private static Store? MatchStackWrapper(Block block, Call call, FrameAddress slot, Func<Expr, Expr> root)
+    {
+        bool MentionsSlot(Expr expr) => ExprMap.Walk(expr).Any(e => root(e) is FrameAddress f && f.Offset == slot.Offset);
+        var current = block;
+        var index = block.Statements.IndexOf(call);
+        var seen = new HashSet<Block>();
+        while (seen.Add(current))
+        {
+            for (var i = index - 1; i >= 0; i--)
+            {
+                var statement = current.Statements[i];
+                if (statement is Store s)
+                {
+                    if (s.Value.Width == 64 && root(s.Target) is FrameAddress target && target.Offset == slot.Offset)
+                        return !MentionsSlot(s.Value) ? s : null;
+                    return null;
+                }
+                if (statement is Call) return null;
+                if (statement is Define d && MentionsSlot(d.Value)) return null;
+                if (statement is not (Define or Phi or Jump or Nop)) return null;
+            }
+            if (current.IsLandingPad || current.Handler is not null && current != block
+                || current.Predecessors is not [var previous]
+                || previous.Handler is not null
+                || previous.NormalSuccessors.ToArray() is not [var only] || only != current)
+                break;
+            current = previous;
+            index = current.Statements.Count;
+        }
+        return null;
+    }
+
     public static bool Run(ProgramFacts facts, MachineFunction function, IdiomResult report)
     {
         var changed = false;
@@ -106,14 +157,18 @@ internal static class ManagedThrowNormalizer
                 for (var i = 0; i < block.Statements.Count; i++)
                 {
                     var s = block.Statements[i];
-                    if (ReferenceEquals(s, match.Throw)) block.Statements[i] = match.Throw with
-                    { Op = new(OpKind.ThrowManaged, null), Arguments = [match.Exception!], Sources = [], Results = [], Defines = [] };
+                    if (ReferenceEquals(s, match.Throw))
+                    {
+                        block.Statements[i] = match.IsEmptyRethrow
+                            ? match.Throw with { Op = new(OpKind.Rethrow, null), Arguments = [], Sources = [], Results = [], Defines = [] }
+                            : match.Throw with { Op = new(OpKind.ThrowManaged, null), Arguments = [match.Exception!], Sources = [], Results = [], Defines = [] };
+                    }
                     else if (ReferenceEquals(s, match.Allocate) || ReferenceEquals(s, match.Write))
                         block.Statements[i] = new Nop(s.Address, "已配对的托管异常wrapper");
                 }
                 // allocate_exception 失败按 ABI 终止进程，不抛托管异常；消去的只是它自己的异常边。
-                if (block.Handler is not null && !block.Statements.OfType<Call>().Any() &&
-                    match.Allocate!.Address >= block.Start && match.Allocate.Address < block.End)
+                if (match.Allocate is not null && block.Handler is not null && !block.Statements.OfType<Call>().Any() &&
+                    match.Allocate.Address >= block.Start && match.Allocate.Address < block.End)
                     MachineFunction.RemoveEdgeAt(block, block.Successors.Count - 1);
             }
             report.Hit(Template.ManagedThrow);
