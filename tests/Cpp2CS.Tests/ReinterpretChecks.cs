@@ -13,6 +13,7 @@ internal static class ReinterpretChecks
         BitReinterpretationEmission(check);
         NativeArithmeticAndComparisonEmission(check);
         NativePointerStackConversionEmission(check);
+        SubWordArrayElementEmission(check);
     }
 
     private static void BitReinterpretationEmission(Assertions check)
@@ -159,5 +160,72 @@ internal static class ReinterpretChecks
         il.Emit(OpCodes.Ret);
         check.True(CilStackTypes.Check(fixture.Skeleton.Method(caller), bad) is not null,
             "未转换的 int64 存入 native int 被求值栈类型校验拒绝");
+    }
+
+    private static void SubWordArrayElementEmission(Assertions check)
+    {
+        var fixture = RuleCheckModel.Build(includeUnsafe: true);
+        var types = fixture.Types;
+        var caller = fixture.Callers["Convert"];
+        var methodRef = new MethodRef(caller, [], []);
+        var zero = new ConstantValue(0, types.Int32, 32);
+        var charArr = new LocalValue(new Variable(Storage.Temp(40), 1), new ArrayRef(types.Char, 1), 64);
+        var boolArr = new LocalValue(new Variable(Storage.Temp(41), 1), new ArrayRef(types.Boolean, 1), 64);
+        var shortArr = new LocalValue(new Variable(Storage.Temp(42), 1), new ArrayRef(types.Int16, 1), 64);
+        var charVal = new LocalValue(new Variable(Storage.Temp(43), 1), types.Char, 16);
+        var boolVal = new LocalValue(new Variable(Storage.Temp(44), 1), types.Boolean, 8);
+        var shortVal = new LocalValue(new Variable(Storage.Temp(45), 1), types.Int16, 16);
+        var body = new ManagedBody(methodRef, [new(0, [
+            new ManagedAssignment(0, charArr, new NewArrayValue(new ArrayRef(types.Char, 1), new ConstantValue(1, types.Int32, 32))),
+            new ManagedAssignment(4, boolArr, new NewArrayValue(new ArrayRef(types.Boolean, 1), new ConstantValue(1, types.Int32, 32))),
+            new ManagedAssignment(8, shortArr, new NewArrayValue(new ArrayRef(types.Int16, 1), new ConstantValue(1, types.Int32, 32))),
+            new ManagedStore(12, new ArrayElementValue(charArr, zero, types.Char, 16), new ConstantValue(',', types.Char, 16)),
+            new ManagedStore(16, new ArrayElementValue(boolArr, zero, types.Boolean, 8), new ConstantValue(1, types.Boolean, 8)),
+            new ManagedStore(20, new ArrayElementValue(shortArr, zero, types.Int16, 16), new ConstantValue(7, types.Int16, 16)),
+            new ManagedAssignment(24, charVal, new ArrayElementValue(charArr, zero, types.Char, 16)),
+            new ManagedAssignment(28, boolVal, new ArrayElementValue(boolArr, zero, types.Boolean, 8)),
+            new ManagedAssignment(32, shortVal, new ArrayElementValue(shortArr, zero, types.Int16, 16)),
+            new ManagedReturn(36, new ConversionValue(ConvKind.ZeroExtend, charVal, types.Int64, 64)),
+        ])]);
+
+        var built = new BodyEmitter(fixture.Skeleton, types).BuildInstance(body);
+        var ops = built.Instructions.Select(i => i.OpCode).ToList();
+        check.True(ops.Contains(OpCodes.Stelem_I2) && ops.Contains(OpCodes.Stelem_I1)
+            && ops.Contains(OpCodes.Ldelem_U2) && ops.Contains(OpCodes.Ldelem_U1) && ops.Contains(OpCodes.Ldelem_I2),
+            "窄整型基元数组元素读写写出专用 stelem/ldelem 指令");
+
+        fixture.Skeleton.Method(caller).Body = built;
+        var directory = Path.Combine(Path.GetTempPath(), "cpp2cs-subelem-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            fixture.Skeleton.Write(directory);
+            var images = Directory.GetFiles(directory, "*.dll").ToDictionary(f => Path.GetFileNameWithoutExtension(f)!, f => Path.GetFileName(f)!);
+            var token = new PublishedCilVerifier.MethodToken(Skeleton.ImageFileName(caller.Owner.Assembly), checked((int)fixture.Skeleton.Method(caller).MetadataToken.ToUInt32()));
+            var failures = PublishedCilVerifier.Check(directory, images, [token]);
+            check.Equal(0, failures.Count, "窄整型基元数组读写通过 ILVerify");
+
+            // 反例：直接在核心库中写出 stelem.any System.Char 时 ILVerify 报错。
+            var bad = new Mono.Cecil.Cil.MethodBody(fixture.Skeleton.Method(caller));
+            var arr = new VariableDefinition(built.Variables[0].VariableType);
+            bad.Variables.Add(arr);
+            var il = bad.GetILProcessor();
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Newarr, built.Instructions.First(i => i.OpCode == OpCodes.Newarr).Operand as Mono.Cecil.TypeReference);
+            il.Emit(OpCodes.Stloc, arr);
+            il.Emit(OpCodes.Ldloc, arr);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Ldc_I4, 44);
+            il.Emit(OpCodes.Stelem_Any, fixture.Skeleton.Reference(fixture.Skeleton.Method(caller).Module, types.Char, null, null));
+            il.Emit(OpCodes.Ldc_I8, 0L);
+            il.Emit(OpCodes.Ret);
+            fixture.Skeleton.Method(caller).Body = bad;
+            fixture.Skeleton.Write(directory);
+            var badFailures = PublishedCilVerifier.Check(directory, images, [token]);
+            check.True(badFailures.Count > 0, "核心库直接使用 stelem.any System.Char 被 ILVerify 拒绝");
+        }
+        finally
+        {
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }
     }
 }

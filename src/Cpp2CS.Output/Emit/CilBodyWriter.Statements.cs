@@ -86,7 +86,9 @@ internal sealed partial class CilBodyWriter
                 il.Emit(OpCodes.Stobj, TypeReference(element.Type)); break;
             case ManagedStore { Target: ArrayElementValue element } s:
                 Value(element.Array); ElementIndex(element.Index); ValueFor(s.Value, element.Type);
-                il.Emit(OpCodes.Stelem_Any, TypeReference(element.Type)); break;
+                if (PrimitiveArrayStore(element.Type) is { } store) il.Emit(store);
+                else il.Emit(OpCodes.Stelem_Any, TypeReference(element.Type));
+                break;
             case ManagedStore { Target: MultiArrayElementValue element } s:
                 Value(element.Array); foreach (var index in element.Indices) Value(index); ValueFor(s.Value, element.Type);
                 il.Emit(OpCodes.Call, ArrayMethod((ArrayRef)element.Array.Type, "Set")); break;

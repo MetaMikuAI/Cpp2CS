@@ -119,7 +119,10 @@ internal sealed partial class CilBodyWriter
                 il.Emit(OpCodes.Callvirt, MethodReference(new MethodRef(stringLength, [], [])));
                 break;
             case ArrayElementValue element:
-                Value(element.Array); ElementIndex(element.Index); il.Emit(OpCodes.Ldelem_Any, TypeReference(element.Type)); break;
+                Value(element.Array); ElementIndex(element.Index);
+                if (PrimitiveArrayLoad(element.Type) is { } load) il.Emit(load);
+                else il.Emit(OpCodes.Ldelem_Any, TypeReference(element.Type));
+                break;
             case AddressValue a: Address(a.Target); break;
             case PinnedArrayValue pinned:
                 PinArray(pinned); break;
@@ -460,6 +463,22 @@ internal sealed partial class CilBodyWriter
         if (name == "Set") method.Parameters.Add(new ParameterDefinition(element));
         return method;
     }
+
+    private static OpCode? PrimitiveArrayLoad(TypeRef element) => ManagedTypes.PrimitiveName(element) switch
+    {
+        "Boolean" or "Byte" => OpCodes.Ldelem_U1,
+        "SByte" => OpCodes.Ldelem_I1,
+        "Int16" => OpCodes.Ldelem_I2,
+        "Char" or "UInt16" => OpCodes.Ldelem_U2,
+        _ => null,
+    };
+
+    private static OpCode? PrimitiveArrayStore(TypeRef element) => ManagedTypes.PrimitiveName(element) switch
+    {
+        "Boolean" or "SByte" or "Byte" => OpCodes.Stelem_I1,
+        "Char" or "Int16" or "UInt16" => OpCodes.Stelem_I2,
+        _ => null,
+    };
 
     private MethodReference ArrayInstanceMethod(string name, int parameters)
     {
