@@ -33,8 +33,21 @@ public sealed partial class TypeOracle
             case OperatorKind.Binary when natural is not null && types.Kind(natural) is TypeKind.Float or TypeKind.Double:
                 return new(natural, [natural, natural]);
             case OperatorKind.Binary:
-                var binary = expected is not null && types.Kind(expected) == TypeKind.Int && types.ValueWidth(expected) == op.Width
+                var pointerBinary = op.Op.Binary is BinOp.Add or BinOp.Sub
+                    && (expected is ByRefRef or PointerRef || natural is ByRefRef or PointerRef);
+                var binary = expected is not null && (types.Kind(expected) == TypeKind.Int && types.ValueWidth(expected) == op.Width
+                        || expected is ByRefRef or PointerRef && op.Op.Binary is BinOp.Add or BinOp.Sub)
                     ? expected : natural ?? Unconstrained(op.Width);
+                if (pointerBinary && binary is ByRefRef or PointerRef)
+                {
+                    var leftType = TypeOf(op.Args[0]);
+                    var rightType = TypeOf(op.Args[1]);
+                    if (op.Op.Binary == BinOp.Add && leftType is not (ByRefRef or PointerRef) && rightType is ByRefRef or PointerRef)
+                        return new(binary, [types.Int64, binary]);
+                    if (op.Op.Binary == BinOp.Sub && rightType is ByRefRef or PointerRef)
+                        return new(binary, [binary, binary]);
+                    return new(binary, [binary, types.Int64]);
+                }
                 return new(binary, [binary, op.Op.Binary is BinOp.Shl or BinOp.LShr or BinOp.AShr ? types.Int32 : binary]);
             case OperatorKind.Unary:
                 var unary = natural ?? (expected is not null && types.Kind(expected) == TypeKind.Int && types.ValueWidth(expected) == op.Width

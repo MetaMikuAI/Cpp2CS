@@ -548,8 +548,13 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                     // 只有带符号或无符号语义的运算给出类型。
                     var operand = TypeOf(op.Args[0]);
                     if (operand is not null && types.Kind(operand) is TypeKind.Int && types.Bits(operand) == op.Width) return operand;
-                    // 指针加减常量还是指针。
-                    if (operand is PointerRef && op.Op is { Kind: OperatorKind.Binary, Binary: BinOp.Add or BinOp.Sub } && SymTable.Resolve(op.Args[1]) is ConstSym) return operand;
+                    // 指针与托管引用加减字节偏移仍保持指针或托管引用类型。
+                    if (op.Op is { Kind: OperatorKind.Binary, Binary: BinOp.Add or BinOp.Sub })
+                    {
+                        var other = TypeOf(op.Args[1]);
+                        if (operand is PointerRef or ByRefRef && other is not (ByRefRef or PointerRef)) return operand;
+                        if (op.Op.Binary == BinOp.Add && other is PointerRef or ByRefRef && operand is not (ByRefRef or PointerRef)) return other;
+                    }
                     if (op.Width is not (8 or 16 or 32 or 64) || op.Op.Kind != OperatorKind.Binary) return null;
                     return op.Op.Binary switch
                     {

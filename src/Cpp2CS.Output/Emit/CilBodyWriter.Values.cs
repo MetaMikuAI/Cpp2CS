@@ -221,6 +221,29 @@ internal sealed partial class CilBodyWriter
             Normalize(b);
             return;
         }
+        if (b.Op is BinOp.Add or BinOp.Sub && (b.Left.Type is ByRefRef || b.Right.Type is ByRefRef))
+        {
+            if (b.Op == BinOp.Sub && b.Left.Type is ByRefRef && b.Right.Type is ByRefRef)
+            {
+                Value(b.Left); Value(b.Right); il.Emit(OpCodes.Sub);
+                if (b.Type is not ByRefRef) Normalize(b);
+                return;
+            }
+            if (b.Left.Type is ByRefRef && b.Right.Type is not ByRefRef)
+            {
+                Value(b.Left); Integer(b.Right, true); il.Emit(OpCodes.Conv_I);
+                il.Emit(b.Op == BinOp.Add ? OpCodes.Add : OpCodes.Sub);
+                if (b.Type is not ByRefRef) Normalize(b);
+                return;
+            }
+            if (b.Op == BinOp.Add && b.Right.Type is ByRefRef && b.Left.Type is not ByRefRef)
+            {
+                Integer(b.Left, true); il.Emit(OpCodes.Conv_I); Value(b.Right);
+                il.Emit(OpCodes.Add);
+                if (b.Type is not ByRefRef) Normalize(b);
+                return;
+            }
+        }
         if (types.Kind(b.Type) is TypeKind.Float or TypeKind.Double) { Floating(b.Left); Floating(b.Right); }
         else
         {
@@ -243,10 +266,14 @@ internal sealed partial class CilBodyWriter
             case ConvKind.Bitcast:
                 Value(c.Operand); Reinterpret(c.Operand.Type, c.Type); break;
             case ConvKind.SignExtend:
+                if (c.Operand.Type is ByRefRef && ManagedTypes.IsNativePointer(c.Type))
+                { Value(c.Operand); il.Emit(OpCodes.Conv_I); break; }
                 Integer(c.Operand, true);
                 if (ManagedTypes.IsNativePointer(c.Type)) il.Emit(OpCodes.Conv_I); else IntegerWidth(c.Width, true);
                 break;
             case ConvKind.ZeroExtend or ConvKind.Truncate:
+                if (c.Operand.Type is ByRefRef && ManagedTypes.IsNativePointer(c.Type))
+                { Value(c.Operand); il.Emit(OpCodes.Conv_U); break; }
                 Integer(c.Operand, false);
                 if (ManagedTypes.IsNativePointer(c.Type)) il.Emit(OpCodes.Conv_U); else IntegerWidth(c.Width, false);
                 break;
@@ -326,7 +353,33 @@ internal sealed partial class CilBodyWriter
             if (c.Condition == Cond.Ne) Invert();
             return;
         }
-        if (ManagedTypes.IsReferenceType(c.Left.Type) || ManagedTypes.IsReferenceType(c.Right.Type))
+        var byRefCompare = false;
+        if (c.Left.Type is ByRefRef || c.Right.Type is ByRefRef)
+        {
+            if (c.Left.Type is ByRefRef && c.Right.Type is ByRefRef)
+            {
+                Value(c.Left); Value(c.Right);
+                byRefCompare = true;
+            }
+            else if (c.Condition is Cond.Eq or Cond.Ne && (c.Left.Type is ByRefRef && c.Right is ConstantValue { Bits: 0 }
+                || c.Right.Type is ByRefRef && c.Left is ConstantValue { Bits: 0 }))
+            {
+                void NullRefOperand(ManagedValue v) { if (v is ConstantValue { Bits: 0 }) { il.Emit(OpCodes.Ldc_I4_0); il.Emit(OpCodes.Conv_U); } else Value(v); }
+                NullRefOperand(c.Left); NullRefOperand(c.Right);
+                byRefCompare = true;
+            }
+            else
+            {
+                var signed = c.Condition is Cond.Slt or Cond.Sle or Cond.Sgt or Cond.Sge;
+                void PtrOperand(ManagedValue v)
+                {
+                    if (v.Type is ByRefRef) { Value(v); il.Emit(OpCodes.Conv_U); }
+                    else { Integer(v, signed); il.Emit(signed ? OpCodes.Conv_I : OpCodes.Conv_U); }
+                }
+                PtrOperand(c.Left); PtrOperand(c.Right);
+            }
+        }
+        else if (ManagedTypes.IsReferenceType(c.Left.Type) || ManagedTypes.IsReferenceType(c.Right.Type))
         {
             ValueFor(c.Left, types.Object);
             ValueFor(c.Right, types.Object);
@@ -344,7 +397,10 @@ internal sealed partial class CilBodyWriter
             }
             Operand(c.Left); Operand(c.Right);
         }
-        il.Emit(c.Condition switch
+        il.Emit((byRefCompare ? c.Condition switch
+        {
+            Cond.Slt => Cond.Ult, Cond.Sle => Cond.Ule, Cond.Sgt => Cond.Ugt, Cond.Sge => Cond.Uge, var other => other,
+        } : c.Condition) switch
         {
             Cond.Eq or Cond.Ne or Cond.FEq or Cond.FUne => OpCodes.Ceq,
             Cond.Slt or Cond.Sge or Cond.FLt or Cond.FUge => OpCodes.Clt,
@@ -359,7 +415,8 @@ internal sealed partial class CilBodyWriter
     private void Integer(ManagedValue value, bool signed)
     {
         Value(value);
-        if (types.Kind(value.Type) is TypeKind.Float or TypeKind.Double) Reinterpret(value.Type, types.Integer(value.Width, signed));
+        if (value.Type is ByRefRef) il.Emit(OpCodes.Conv_U);
+        else if (types.Kind(value.Type) is TypeKind.Float or TypeKind.Double) Reinterpret(value.Type, types.Integer(value.Width, signed));
         IntegerWidth(value.Width, signed);
     }
 
@@ -428,6 +485,7 @@ internal sealed partial class CilBodyWriter
 
     private void Normalize(ManagedValue value)
     {
+        if (value.Type is ByRefRef) return;
         if (types.Kind(value.Type) is TypeKind.Float or TypeKind.Double) il.Emit(value.Width == 32 ? OpCodes.Conv_R4 : OpCodes.Conv_R8);
         else if (ManagedTypes.IsNativePointer(value.Type)) il.Emit(ManagedTypes.IsSigned(value.Type) ? OpCodes.Conv_I : OpCodes.Conv_U);
         else IntegerWidth(value.Width, ManagedTypes.IsSigned(value.Type));

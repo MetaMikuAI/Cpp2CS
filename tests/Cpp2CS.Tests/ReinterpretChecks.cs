@@ -14,6 +14,7 @@ internal static class ReinterpretChecks
         NativeArithmeticAndComparisonEmission(check);
         NativePointerStackConversionEmission(check);
         SubWordArrayElementEmission(check);
+        ByRefArithmeticAndRuntimeHandleEmission(check);
     }
 
     private static void BitReinterpretationEmission(Assertions check)
@@ -234,6 +235,96 @@ internal static class ReinterpretChecks
             fixture.Skeleton.Write(directory);
             var badFailures = PublishedCilVerifier.Check(directory, images, [token]);
             check.True(badFailures.Count > 0, "核心库直接使用 stelem.any System.Char 被 ILVerify 拒绝");
+        }
+        finally
+        {
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static void ByRefArithmeticAndRuntimeHandleEmission(Assertions check)
+    {
+        var fixture = RuleCheckModel.Build(includeUnsafe: true);
+        var types = fixture.Types;
+        var intPtr = types.Corlib("System.IntPtr");
+        var rthDef = ((DefinitionRef)types.RuntimeTypeHandle).Definition;
+        var skeleton = fixture.Skeleton;
+        if (!rthDef.Methods.Any(m => m.Name == "get_Value"))
+        {
+            var getter = new MethodDef
+            {
+                Index = fixture.Model.Methods.Count,
+                Owner = rthDef,
+                Name = "get_Value",
+                Token = 0,
+                Attributes = System.Reflection.MethodAttributes.Public,
+                ImplAttributes = 0,
+                Slot = -1,
+                ReturnType = intPtr,
+                Parameters = [],
+            };
+            rthDef.Methods = [.. rthDef.Methods, getter];
+            var extendedModel = new ProgramModel
+            {
+                Image = fixture.Model.Image,
+                MetadataVersion = fixture.Model.MetadataVersion,
+                Assemblies = fixture.Model.Assemblies,
+                Types = fixture.Model.Types,
+                Methods = [.. fixture.Model.Methods, getter],
+                Fields = fixture.Model.Fields,
+                RuntimeTypes = fixture.Model.RuntimeTypes,
+                MethodSpecs = fixture.Model.MethodSpecs,
+                FieldRefs = fixture.Model.FieldRefs,
+                StringLiterals = fixture.Model.StringLiterals,
+                Code = fixture.Model.Code,
+            };
+            skeleton = new Skeleton(extendedModel);
+            var cecilGetter = skeleton.Method(getter);
+            var gil = cecilGetter.Body.GetILProcessor();
+            gil.Emit(OpCodes.Ldc_I4_0);
+            gil.Emit(OpCodes.Conv_I);
+            gil.Emit(OpCodes.Ret);
+        }
+
+        var caller = fixture.Callers["Convert"];
+        var methodRef = new MethodRef(caller, [], []);
+        var byRefByte = new ByRefRef(types.Byte);
+        var byteVal = new LocalValue(new Variable(Storage.Temp(50), 1), types.Byte, 8);
+        var refLocal = new LocalValue(new Variable(Storage.Temp(51), 1), byRefByte, 64);
+        var ptrLocal = new LocalValue(new Variable(Storage.Temp(52), 1), intPtr, 64);
+        var cmpLocal = new LocalValue(new Variable(Storage.Temp(53), 1), types.Boolean, 1);
+
+        var body = new ManagedBody(methodRef, [new(0, [
+            new ManagedAssignment(0, byteVal, new ConstantValue(1, types.Byte, 8)),
+            new ManagedAssignment(4, refLocal, new BinaryValue(BinOp.Add, new AddressValue(byteVal), new ConstantValue(0, types.Int64, 64), byRefByte, 64)),
+            new ManagedAssignment(8, cmpLocal, new ComparisonValue(Cond.Ult, refLocal, new AddressValue(byteVal), types.Boolean)),
+            new ManagedAssignment(12, cmpLocal, new ComparisonValue(Cond.Eq, refLocal, new ConstantValue(0, byRefByte, 64), types.Boolean)),
+            new ManagedReturn(16, new ConstantValue(0, types.Int64, 64)),
+        ])]);
+
+        var built = new BodyEmitter(skeleton, types).BuildInstance(body);
+        check.True(CilStackTypes.Check(skeleton.Method(caller), built) is null,
+            "ByRef 加减与比较通过求值栈类型校验");
+        var ops = built.Instructions.Select(i => i.OpCode).ToList();
+        check.True(!ops.Contains(OpCodes.Conv_U8), "ByRef 算术与比较不写出非法 conv.u8");
+
+        // 只含 RuntimeTypeHandle -> IntPtr 的方法体应通过 ILVerify。
+        var handleBody = new ManagedBody(methodRef, [new(0, [
+            new ManagedAssignment(0, ptrLocal, new TypeHandleValue(types.Int32, types.RuntimeTypeHandle, 64)),
+            new ManagedReturn(4, new ConversionValue(ConvKind.ZeroExtend, ptrLocal, types.Int64, 64)),
+        ])]);
+        var handleBuilt = new BodyEmitter(skeleton, types).BuildInstance(handleBody);
+        check.True(handleBuilt.Instructions.Any(i => i.OpCode == OpCodes.Call && (i.Operand as Mono.Cecil.MethodReference)?.Name == "get_Value"),
+            "RuntimeTypeHandle 转 IntPtr 写出 get_Value 调用");
+        skeleton.Method(caller).Body = handleBuilt;
+        var directory = Path.Combine(Path.GetTempPath(), "cpp2cs-rth-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            skeleton.Write(directory);
+            var images = Directory.GetFiles(directory, "*.dll").ToDictionary(f => Path.GetFileNameWithoutExtension(f)!, f => Path.GetFileName(f)!);
+            var token = new PublishedCilVerifier.MethodToken(Skeleton.ImageFileName(caller.Owner.Assembly), checked((int)skeleton.Method(caller).MetadataToken.ToUInt32()));
+            var failures = PublishedCilVerifier.Check(directory, images, [token]);
+            check.Equal(0, failures.Count, "RuntimeTypeHandle 经 get_Value 转 IntPtr 通过 ILVerify");
         }
         finally
         {

@@ -120,16 +120,36 @@ internal sealed partial class CilBodyWriter
     private static bool IsNativeInt(TypeRef type) =>
         ManagedTypes.IsNativePointer(type) || type is PrimitiveRef { Name: "nint" };
 
+    private static MethodDef? RuntimeHandleValueGetter(TypeRef type) =>
+        type is DefinitionRef { Definition: var def }
+        && def.FullName is "System.RuntimeTypeHandle" or "System.RuntimeFieldHandle" or "System.RuntimeMethodHandle"
+            ? def.Methods.FirstOrDefault(m => m.Name == "get_Value" && !m.IsStatic && m.Parameters.Count == 0)
+            : null;
+
     private bool NeedsScalarPointerConversion(TypeRef actual, TypeRef expected)
     {
         if (actual.Equals(expected)) return false;
-        if (IsNativeInt(expected)) return actual is ByRefRef || types.Kind(actual) == TypeKind.Int && types.ValueWidth(actual) == 64;
+        if (IsNativeInt(expected))
+            return actual is ByRefRef || RuntimeHandleValueGetter(actual) is not null
+                || types.Kind(actual) == TypeKind.Int && types.ValueWidth(actual) == 64;
         if (types.Kind(expected) == TypeKind.Int && types.ValueWidth(expected) == 64) return IsNativeInt(actual);
         return expected is ByRefRef && types.Kind(actual) == TypeKind.Int && types.ValueWidth(actual) == 64;
     }
 
     private void EmitScalarPointerConversion(TypeRef actual, TypeRef expected)
     {
+        if (IsNativeInt(expected) && RuntimeHandleValueGetter(actual) is { } getter)
+        {
+            var temp = Temp(actual);
+            il.Emit(OpCodes.Stloc, temp);
+            il.Emit(OpCodes.Ldloca, temp);
+            var arguments = actual is DefinitionRef d ? d.Arguments : [];
+            var methodRef = new MethodRef(getter, arguments, []);
+            il.Emit(OpCodes.Call, MethodReference(methodRef));
+            var returned = methodRef.Concrete(getter.ReturnType);
+            if (!expected.Equals(returned)) il.Emit(ManagedTypes.IsSigned(expected) ? OpCodes.Conv_I : OpCodes.Conv_U);
+            return;
+        }
         if (IsNativeInt(expected)) il.Emit(ManagedTypes.IsSigned(expected) ? OpCodes.Conv_I : OpCodes.Conv_U);
         else if (expected is ByRefRef) il.Emit(OpCodes.Conv_U);
         else IntegerWidth(64, ManagedTypes.IsSigned(expected));
