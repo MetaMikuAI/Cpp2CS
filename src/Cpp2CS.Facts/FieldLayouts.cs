@@ -70,7 +70,7 @@ public sealed class FieldLayouts : ITypeLayouts
         if (parent is not null)
         {
             instanceSize = parent.InstanceSize;
-            actualSize = parent.ActualSize;
+            actualSize = model.DataLayout.ReusesBaseTailPadding ? parent.ActualSize : parent.InstanceSize;
             minimumAlignment = valueType ? 1 : parent.MinimumAlignment;
         }
         else

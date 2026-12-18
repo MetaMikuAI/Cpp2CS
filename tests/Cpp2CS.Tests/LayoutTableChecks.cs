@@ -97,7 +97,7 @@ internal static class LayoutTableChecks
         ["DelegateMethodCode"] = 0x40,
     };
 
-    private static readonly Dictionary<string, int> MsvcKeyOffsets = new()
+    private static readonly Dictionary<string, int> MsvcOffsets = new()
     {
         ["ObjectKlass"] = 0x00,
         ["ObjectMonitor"] = 0x08,
@@ -111,10 +111,49 @@ internal static class LayoutTableChecks
         ["StringLength"] = 0x10,
         ["StringChars"] = 0x14,
         ["ClassImage"] = 0x00,
+        ["ClassByvalArg"] = 0x20,
+        ["ClassElementClass"] = 0x40,
+        ["ClassCastClass"] = 0x48,
+        ["ClassDeclaringType"] = 0x50,
+        ["ClassParent"] = 0x58,
+        ["ClassGenericClass"] = 0x60,
+        ["ClassTypeMetadataHandle"] = 0x68,
         ["ClassKlass"] = 0x78,
         ["ClassFields"] = 0x80,
+        ["ClassMethods"] = 0x98,
+        ["ClassNestedTypes"] = 0xA0,
+        ["ClassImplementedInterfaces"] = 0xA8,
+        ["ClassInterfaceOffsets"] = 0xB0,
+        ["ClassStaticFields"] = 0xB8,
+        ["ClassRgctxData"] = 0xC0,
+        ["ClassTypeHierarchy"] = 0xC8,
+        ["ClassUnityUserData"] = 0xD0,
+        ["ClassInitializationExceptionGCHandle"] = 0xD8,
+        ["ClassCctorStarted"] = 0xDC,
+        ["ClassCctorFinishedOrNoCctor"] = 0xE0,
+        ["ClassCctorThread"] = 0xE8,
+        ["ClassGenericContainerHandle"] = 0xF0,
         ["ClassInstanceSize"] = 0xF8,
         ["ClassStackSlotSize"] = 0xFC,
+        ["ClassActualSize"] = 0x100,
+        ["ClassElementSize"] = 0x104,
+        ["ClassNativeSize"] = 0x108,
+        ["ClassStaticFieldsSize"] = 0x10C,
+        ["ClassThreadStaticFieldsSize"] = 0x110,
+        ["ClassThreadStaticFieldsOffset"] = 0x114,
+        ["ClassFlags"] = 0x118,
+        ["ClassToken"] = 0x11C,
+        ["ClassMethodCount"] = 0x120,
+        ["ClassVtableCount"] = 0x12A,
+        ["ClassInterfacesCount"] = 0x12C,
+        ["ClassInterfaceOffsetsCount"] = 0x12E,
+        ["ClassTypeHierarchyDepth"] = 0x130,
+        ["ClassGenericRecursionDepth"] = 0x131,
+        ["ClassRank"] = 0x132,
+        ["ClassMinimumAlignment"] = 0x133,
+        ["ClassPackingSize"] = 0x134,
+        ["ClassBitflags1"] = 0x135,
+        ["ClassBitflags2"] = 0x136,
         ["ClassVtable"] = 0x138,
         ["VirtualInvokeDataSize"] = 0x10,
         ["VirtualInvokeDataMethod"] = 0x08,
@@ -123,11 +162,30 @@ internal static class LayoutTableChecks
         ["MethodPointer"] = 0x00,
         ["MethodVirtualPointer"] = 0x08,
         ["MethodInvoker"] = 0x10,
+        ["MethodName"] = 0x18,
         ["MethodKlass"] = 0x20,
+        ["MethodReturnType"] = 0x28,
+        ["MethodParameters"] = 0x30,
+        ["MethodRgctxData"] = 0x38,
+        ["MethodGenericMethod"] = 0x40,
+        ["MethodToken"] = 0x48,
+        ["MethodFlags"] = 0x4C,
+        ["MethodIflags"] = 0x4E,
+        ["MethodSlot"] = 0x50,
+        ["MethodParametersCount"] = 0x52,
+        ["MethodBitflags"] = 0x53,
         ["MethodInfoSize"] = 0x58,
+        ["ImageAssembly"] = 0x10,
+        ["FieldName"] = 0x00,
+        ["FieldType"] = 0x08,
+        ["FieldParent"] = 0x10,
         ["FieldOffset"] = 0x18,
+        ["FieldToken"] = 0x1C,
         ["FieldInfoSize"] = 0x20,
+        ["DelegateMethodPtr"] = 0x10,
         ["DelegateInvokeImpl"] = 0x18,
+        ["DelegateTarget"] = 0x20,
+        ["DelegateMethod"] = 0x28,
         ["DelegateMethodCode"] = 0x40,
     };
 
@@ -155,8 +213,9 @@ internal static class LayoutTableChecks
         check.True(ReferenceEquals(msvc, RuntimeLayoutTable.Get(TargetAbi.Msvc)), "MSVC 便捷重载返回同一布局");
         var msvcActual = Offsets(msvc);
         check.True(msvcActual.Keys.Order().SequenceEqual(ItaniumOffsets.Keys.Order()), "MSVC 字段集合与 Itanium 相同");
-        foreach (var (name, expected) in MsvcKeyOffsets)
+        foreach (var (name, expected) in MsvcOffsets)
             check.Equal(expected, msvcActual.GetValueOrDefault(name, -1), $"MSVC {name}");
+        check.Equal(MsvcOffsets.Count, msvcActual.Count, "MSVC 字段数量");
         check.Equal(0x168, msvc.VtableMethodPointer(3), "MSVC VtableMethodPointer(3)");
         check.Equal(0x170, msvc.VtableMethodInfo(3), "MSVC VtableMethodInfo(3)");
         return check.Finish("运行时布局表");

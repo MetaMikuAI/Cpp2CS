@@ -36,7 +36,8 @@ internal static class InvokerCallsPass
             for (var i = 0; i < block.Statements.Count; i++)
             {
                 if (block.Statements[i] is not Call { Op: null } call) continue;
-                Expr? Actual(int register) => call.ArgumentIndex(abi.Convention.IntegerArguments[register]) is var index && index >= 0 ? call.Arguments[index] : null;
+                Expr? Actual(int register) => register < abi.Convention.IntegerArguments.Length
+                    && call.ArgumentIndex(abi.Convention.IntegerArguments[register]) is var index && index >= 0 ? call.Arguments[index] : null;
                 Expr? Input(int register) => Actual(register) is { } input ? defs.Expand(input) : null;
                 Call? replacement = null;
                 // 约束类型在生成代码时已确定：直接调用实现方法，MethodInfo 位上是约束解析项（目标没有登记，由这一项指名）。
