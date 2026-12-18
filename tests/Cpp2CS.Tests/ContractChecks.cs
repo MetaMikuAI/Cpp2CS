@@ -63,6 +63,7 @@ internal static class ContractChecks
         CheckPrivateHomeSpacePromotion(check);
         CheckSymAlgebraAndWideDivision(check);
         CheckStackPassedIndirectArgument(check);
+        CheckJumpTableIndexTyping(check);
         FlowChecks.Run(check);
         ValueTypeCallChecks.Run(check);
         ReferenceConversionChecks.Run(check);
@@ -908,5 +909,59 @@ internal static class ContractChecks
         var leakedResult = MemoryPromotion.Run(leaked, callerSig, shapes.Of, winAbi, callModel, winAbi.Convention.StackPointer);
         check.True(leakedResult.TryGet(out var leakedLayout, out _) && leakedLayout!.Find(LocalSpace.Frame, -16, 4) is { Promoted: false },
             "反例：指针槽本身逃逸时不跳过写入逃逸检查");
+    }
+
+    private static void CheckJumpTableIndexTyping(Assertions check)
+    {
+        var fixture = RuleCheckModel.Build(false);
+        var caller = fixture.Callers.Values.First(m => m.Parameters.Count >= 2);
+        var callerRef = new MethodRef(caller, [], []);
+        var regs = new Registrations
+        {
+            CodeRegistration = 0, MetadataRegistration = 0,
+            Entries = [new CodeEntry(caller.Address, EntryKind.Method, callerRef, 0, null)],
+            ByAddress = new Dictionary<ulong, CodeEntry[]> { [caller.Address] = [new CodeEntry(caller.Address, EntryKind.Method, callerRef, 0, null)] },
+            Rgctx = new Dictionary<(string, uint), RgctxEntry[]>(), MetadataUsageSlots = [],
+            TypePointers = new Dictionary<ulong, int>(), InvokerOf = new Dictionary<MethodDef, int>(),
+        };
+        var winAbi = new Cpp2CS.Front.X64.Win64ManagedAbi(fixture.Types.Layouts, TargetDataLayout.PeX64, Cpp2CS.Front.X64.X64Machine.CreateWin64Convention());
+        var basis = new BaseFacts
+        {
+            Model = fixture.Model, Code = new EmptyCodeMap(), Machine = new ConventionMachine(Architecture.X64, winAbi.Convention),
+            Abi = winAbi, Helpers = HelperDirectory.Empty, Registrations = regs, RuntimeLayout = RuntimeLayoutTable.Get(TargetAbi.Msvc),
+        };
+        var facts = new ProgramFacts(basis);
+        var shapes = new Cpp2CS.Recovery.Calls.CallShapes(facts, winAbi, (_, _) => false);
+        var callerSig = winAbi.Machine(callerRef, out _)!;
+        var fn = new MachineFunction { Entry = caller.Address, Range = new(caller.Address, caller.Address + 0x40, CodeRegion.Managed, default), Blocks = [new(caller.Address) { End = caller.Address + 0x40, Statements = [] }] };
+        var env = new MethodEnvironment(callerRef, callerSig, shapes);
+        var values = ValueModel.Build(fn, env);
+        var oracle = new Cpp2CS.Recovery.Typing.TypeOracle(fixture.Types, facts, callerRef, s => shapes.Of(s), values);
+        var syms = values.Syms;
+        var site = new Return(caller.Address + 0x10);
+
+        var idxArg = syms.Arg(1, 32);
+        var objArg = syms.Arg(0, 64);
+        var innerTableRead = syms.Read(site, 0, syms.Binary(BinOp.Add, syms.Const(0x180000000, 64), syms.Binary(BinOp.Add, syms.Convert(ConvKind.ZeroExtend, idxArg, 64), syms.Const(0x2000, 64), 64), 64), 8);
+        var twoLevelTable = syms.Binary(BinOp.Add,
+            syms.Convert(ConvKind.ZeroExtend, syms.Read(site, 1, syms.Binary(BinOp.Add,
+                syms.Binary(BinOp.Mul,
+                    syms.Convert(ConvKind.SignExtend, innerTableRead, 64),
+                    syms.Const(4, 64), 64),
+                syms.Const(0x180001000, 64), 64), 32), 64),
+            syms.Const(0x180000000, 64), 64);
+        var twoLevelIdx = oracle.TableIndex(twoLevelTable);
+        check.True(twoLevelIdx is ConcatSym { Parts: [var innerIdx, ConstSym { Value: 0 }] }
+            && ReferenceEquals(innerIdx, idxArg), "两级常量跳转表下标解包还原原始整数索引");
+
+        var fieldRead = syms.Read(site, 2, syms.Binary(BinOp.Add, objArg, syms.Const(0x40, 64), 64), 32);
+        var fieldSwitch = syms.Binary(BinOp.Add,
+            syms.Convert(ConvKind.ZeroExtend, syms.Read(site, 3, syms.Binary(BinOp.Add,
+                syms.Binary(BinOp.Mul, syms.Convert(ConvKind.SignExtend, fieldRead, 64), syms.Const(4, 64), 64),
+                syms.Const(0x180001000, 64), 64), 32), 64),
+            syms.Const(0x180000000, 64), 64);
+        var fieldIdx = oracle.TableIndex(fieldSwitch);
+        check.True(fieldIdx is OpSym { Op: { Kind: OperatorKind.Convert, Conversion: ConvKind.SignExtend }, Args: [var innerField] }
+            && ReferenceEquals(innerField, fieldRead), "对象字段作跳转表索引时不误剥离为对象引用");
     }
 }

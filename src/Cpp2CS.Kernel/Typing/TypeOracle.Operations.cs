@@ -130,8 +130,10 @@ public sealed partial class TypeOracle
                     if (index is null) return null;
                     if (StripTableExtension(index) is ReadSym { Width: 8 or 16 or 32 } inner
                         && Decompose(inner.Address) is (var innerRoot, var innerOffset, var innerIndex, _)
-                        && innerRoot is not LocalSym && innerOffset != 0
-                        && (innerIndex ?? innerRoot) is not ConstSym
+                        && innerRoot is not LocalSym
+                        && (innerRoot is ConstSym && innerIndex is not null and not ConstSym
+                            || innerIndex is null && innerRoot is not ConstSym && (ulong)innerOffset >= 0x10000
+                                && (TypeOf(innerRoot) is not { } rootType || !ManagedTypes.IsReferenceType(rootType) && rootType is not (PointerRef or ByRefRef)))
                         && TableReadIndex(inner) is { } outerIndex)
                         index = outerIndex;
                     found = index;
