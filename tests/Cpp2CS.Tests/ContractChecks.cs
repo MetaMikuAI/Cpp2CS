@@ -60,6 +60,7 @@ internal static class ContractChecks
         CheckNativeContracts(check);
         CheckStackArgumentOffsets(check);
         CheckResultBufferReturnedInIntegerResult(check);
+        CheckPrivateHomeSpacePromotion(check);
         FlowChecks.Run(check);
         ValueTypeCallChecks.Run(check);
         ReferenceConversionChecks.Run(check);
@@ -673,5 +674,53 @@ internal static class ContractChecks
         var arm = Probe(armAbi, armMachine, RuntimeLayoutTable.Get(TargetAbi.Itanium), armAbi.Convention.IndirectResult!.Value, armAbi.Convention.IntegerResults[0], armAbi.Convention.IntegerResults[1]);
         check.True(arm.SigResults.Length == 0 && arm.Primary is null && arm.Secondary is null,
             "反例：ResultBufferReturnedInIntegerResult 为假时不把整数结果当作结果缓冲指针");
+    }
+
+    private static void CheckPrivateHomeSpacePromotion(Assertions check)
+    {
+        var winHome = Cpp2CS.Front.X64.X64Machine.CreateWin64Convention().PrivateHomeRange(TargetDataLayout.PeX64);
+        var sysvHome = Cpp2CS.Front.X64.X64Machine.CreateSysVConvention().PrivateHomeRange(TargetDataLayout.ElfX64);
+        var armHome = Arm64Machine.CreateConvention().PrivateHomeRange(TargetDataLayout.ElfArm64);
+        check.True(winHome == (8L, 40L) && sysvHome is null && armHome is null,
+            "PrivateHomeRange 仅在有私有影子空间时给出 [8, 40)");
+
+        MachineFunction MakeSlotFn(long offset, bool readFirst)
+        {
+            var slot = new FrameAddress(offset);
+            var tmp = new Variable(Storage.Gpr(0), 1);
+            var s0 = new Store(0, slot, Expr.C(99, 64));
+            var r0 = new Define(4, tmp, new Load(slot, 64));
+            var stmts = readFirst ? new List<Stmt> { r0, s0 } : new List<Stmt> { s0, r0 };
+            stmts.Add(new Return(8) { Pieces = [new(0, new Use(tmp, 64))] });
+            return new MachineFunction
+            {
+                Entry = 0,
+                Range = new(0, 12, CodeRegion.Managed, default),
+                Blocks = [new(0) { End = 12, Statements = stmts }],
+            };
+        }
+
+        check.Equal(1, Cpp2CS.Machine.Ssa.FrameSlotPromotion.Run(MakeSlotFn(16, readFirst: false), privateHome: winHome),
+            "私有影子空间内先写后读的槽可被 FrameSlotPromotion 提升");
+        check.Equal(0, Cpp2CS.Machine.Ssa.FrameSlotPromotion.Run(MakeSlotFn(16, readFirst: false), privateHome: null),
+            "反例：未提供私有影子空间时不提升正偏移槽");
+        check.Equal(0, Cpp2CS.Machine.Ssa.FrameSlotPromotion.Run(MakeSlotFn(40, readFirst: false), privateHome: winHome),
+            "反例：超出私有影子空间上界（入栈实参区）的槽不提升");
+        check.Equal(0, Cpp2CS.Machine.Ssa.FrameSlotPromotion.Run(MakeSlotFn(16, readFirst: true), privateHome: winHome),
+            "反例：私有影子空间内先读后写时不提升");
+
+        MachineFunction MakeDeadHomeStore(long offset) => new()
+        {
+            Entry = 0,
+            Range = new(0, 8, CodeRegion.Managed, default),
+            Blocks = [new(0) { End = 8, Statements = [new Store(0, new FrameAddress(offset), Expr.C(7, 64)), new Return(4)] }],
+        };
+        var effects = new TailStackCallEffects(0, 0);
+        var deadInHome = MakeDeadHomeStore(16);
+        check.True(FrameForwarding.Run(deadInHome, effects, winHome) && deadInHome.Blocks[0].Statements.All(s => s is not Store),
+            "FrameForwarding 按私有影子空间删除未观察写入");
+        var deadOutHome = MakeDeadHomeStore(40);
+        check.True(!FrameForwarding.Run(deadOutHome, effects, winHome) && deadOutHome.Blocks[0].Statements.Any(s => s is Store),
+            "反例：FrameForwarding 不删除私有影子空间之外的正偏移写入");
     }
 }

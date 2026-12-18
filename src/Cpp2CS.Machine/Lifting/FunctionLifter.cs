@@ -248,7 +248,7 @@ public sealed class FunctionLifter
         do Propagate.Run(function, dominators, Machine.Convention.StackPointer);
         while (FoldConstantMemory(function));
         // 帧槽提升：不逃逸的标量栈槽成为存储单元，只对栈槽再构建一次 SSA（FrameSlotPromotion 的条件）。
-        if (promoteFrameSlots && FrameSlotPromotion.Run(function) > 0)
+        if (promoteFrameSlots && FrameSlotPromotion.Run(function, privateHome: Machine.Convention.PrivateHomeRange(Machine.Convention.StackPointer.Width / 8)) > 0)
         {
             SsaBuilder.Build(function, dominators, s => s.Bank == Bank.Stack, calls, Machine.Convention.StackPointer);
             do Propagate.Run(function, dominators, Machine.Convention.StackPointer);

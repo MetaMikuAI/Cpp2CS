@@ -75,7 +75,7 @@ internal sealed class MemoryPromotion
     {
         var promotion = new MemoryPromotion(function, signature, shapes, abi);
         promotion.TrimUnusedCallStacks();
-        if (Machine.Storage.FrameForwarding.Run(function, new CallMemoryEffects(shapes, abi, settled: true))) Propagate.Run(function, Dominators.Compute(function));
+        if (Machine.Storage.FrameForwarding.Run(function, new CallMemoryEffects(shapes, abi, settled: true), abi.Convention.PrivateHomeRange(abi.DataLayout))) Propagate.Run(function, Dominators.Compute(function));
         var layout = promotion.Partition();
         if (layout.Cells.Count == 0) return layout;
         if (signature.Return is { Transfer: Transfer.ResultBuffer, Size: > 0 } && layout.Cells.Any(c => c.Space == LocalSpace.Result && !c.Promoted))

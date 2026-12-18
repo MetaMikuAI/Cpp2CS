@@ -29,6 +29,15 @@ public sealed class CallingConvention
     public int CallStackArgumentOffset(TargetDataLayout layout, bool isTail) => isTail ? IncomingStackArgumentOffset(layout) : 0;
     /// <summary>调用方在入口 SP 上方为本函数预留的私有影子/归位空间起点偏移（存在影子空间且返回地址在栈上时为指针宽度）。</summary>
     public int HomeSpaceStart(TargetDataLayout layout) => ShadowSpaceSize > 0 && ReturnAddressOnStack ? layout.PointerSize : 0;
+    /// <summary>本函数私有的影子/归位空间字节区间 [Start, End)；不存在或不私有时为 null。</summary>
+    public (long Start, long End)? PrivateHomeRange(TargetDataLayout layout) => PrivateHomeRange(layout.PointerSize);
+    /// <summary>按指针字节宽计算本函数私有的影子/归位空间字节区间 [Start, End)；不存在或不私有时为 null。</summary>
+    public (long Start, long End)? PrivateHomeRange(int pointerBytes)
+    {
+        if (!IncomingStackParametersPrivate || ShadowSpaceSize <= 0) return null;
+        long start = ReturnAddressOnStack ? pointerBytes : 0;
+        return (start, start + ShadowSpaceSize);
+    }
     /// <summary>调用方为本次调用在入口栈实参区分配的槽位是否归被调方私有（地址未逃逸前不被外部指针别名）。</summary>
     public bool IncomingStackParametersPrivate { get; init; }
     /// <summary>按值传递的大结构体经隐藏副本地址传入时，该副本是否归被调方私有（地址未逃逸前不被外部指针别名）。</summary>

@@ -20,9 +20,10 @@ public static class FrameSlotPromotion
 {
     private sealed record Access(long Offset, int Width, bool IsStore);
 
-    /// <summary>改写可提升的槽，返回提升的个数（为 0 时函数不变）。</summary>
+    /// <summary>改写可提升的槽，返回提升的个数（为 0 时函数不变）。privateHome 可额外指定入口 SP 上方归本函数私有的影子/归位空间字节区间。</summary>
     public static int Run(MachineFunction function, Func<Call, int, int?>? argumentSize = null,
-        IReadOnlyList<(long Offset, int Size)>? preserved = null, bool overlapping = false)
+        IReadOnlyList<(long Offset, int Size)>? preserved = null, bool overlapping = false,
+        (long Start, long End)? privateHome = null)
     {
         var statements = function.Blocks.SelectMany(b => b.Statements).ToArray();
         var aliases = new Dictionary<Variable, long>();
@@ -95,10 +96,13 @@ public static class FrameSlotPromotion
             if (!overlapping && (group.Select(a => a.Offset).Distinct().Count() != 1 || group.Select(a => a.Width).Distinct().Count() != 1)) continue;
             var offset = group[0].Offset;
             var width = checked((int)(group.Max(a => a.Offset + a.Width / 8) - offset) * 8);
-            if (offset >= 0 || width is not (8 or 16 or 32 or 64 or 128) || group.Any(a => a.Width is not (8 or 16 or 32 or 64 or 128)) || offset + width / 8 > 0) continue;
+            var inLocalFrame = offset < 0 && offset + width / 8 <= 0;
+            var inPrivateHome = privateHome is var (homeStart, homeEnd) && offset >= homeStart && offset + width / 8 <= homeEnd;
+            if ((!inLocalFrame && !inPrivateHome) || width is not (8 or 16 or 32 or 64 or 128) || group.Any(a => a.Width is not (8 or 16 or 32 or 64 or 128))) continue;
             var mixed = group.Select(a => a.Offset).Distinct().Count() != 1 || group.Select(a => a.Width).Distinct().Count() != 1;
             if (escapes.Any(e => offset + width / 8 > e.Offset && (e.Size is not { } size || offset < e.Offset + size))) continue;
             if (preserved?.Any(r => offset + width / 8 > r.Offset && offset < r.Offset + r.Size) == true) continue;
+            if (inPrivateHome && !AlwaysInitializedBeforeRead(function, offset, width, Resolve)) continue;
             // 向量清零可覆盖相邻独立局部。完整区域已通过逃逸/聚合检查，再拆成各自的存储单元。
             if (overlapping && mixed && width == 128 && group.Any(a => !a.IsStore && a.Width == 64)
                 && group.All(a => a.IsStore && a.Width == 128 || a.Width <= 64 && (a.Offset - offset) % 8 + a.Width / 8 <= 8))
@@ -130,7 +134,7 @@ public static class FrameSlotPromotion
                         block.Statements[i] = new Store(store.Address, new FrameAddress(offset), Expr.C(0, 64));
                         block.Statements.Insert(++i, new Store(store.Address, new FrameAddress(offset + 8), Expr.C(0, 64)));
                     }
-            return Run(function, argumentSize, preserved, overlapping);
+            return Run(function, argumentSize, preserved, overlapping, privateHome);
         }
         if (promoted.Count == 0) return 0;
 
@@ -156,5 +160,35 @@ public static class FrameSlotPromotion
                     block.Statements[i] = ExprMap.MapOperands(statement, e => ExprMap.Map(e, Promote));
             }
         return promoted.Count;
+    }
+
+    private static bool AlwaysInitializedBeforeRead(MachineFunction function, long offset, int width, Func<Expr, long?> resolve)
+    {
+        if (function.Blocks.Count == 0) return true;
+        var end = offset + width / 8;
+        bool ReadsSlot(Stmt statement) => ExprMap.Operands(statement).SelectMany(ExprMap.Walk)
+            .Any(e => e is Load l && resolve(l.Address) is { } at && at < end && offset < at + Math.Max(1, l.Width / 8));
+        var visited = new HashSet<Block>();
+        var queue = new Queue<Block>();
+        visited.Add(function.Blocks[0]);
+        queue.Enqueue(function.Blocks[0]);
+        while (queue.Count > 0)
+        {
+            var block = queue.Dequeue();
+            var covered = false;
+            foreach (var statement in block.Statements)
+            {
+                if (ReadsSlot(statement)) return false;
+                if (statement is Store store && resolve(store.Target) == offset && store.Value.Width == width)
+                {
+                    covered = true;
+                    break;
+                }
+            }
+            if (covered) continue;
+            foreach (var next in block.Successors)
+                if (visited.Add(next)) queue.Enqueue(next);
+        }
+        return true;
     }
 }

@@ -462,7 +462,7 @@ internal static class FrameForwarding
 {
     private const int Rounds = 8;
 
-    public static bool Run(MachineFunction function, IFrameCallEffects calls)
+    public static bool Run(MachineFunction function, IFrameCallEffects calls, (long Start, long End)? privateHome = null)
     {
         var any = false;
         for (var round = 0; round < Rounds; round++)
@@ -488,7 +488,8 @@ internal static class FrameForwarding
                 }
             foreach (var block in function.Blocks)
                 changed |= block.Statements.RemoveAll(s => s is Store { Value.Width: > 0 } store && model.Slot(store.Target) is { } slot
-                    && slot < 0 && model.Unobserved(slot, store.Value.Width / 8)) > 0;
+                    && (slot < 0 || privateHome is var (homeStart, homeEnd) && slot >= homeStart && slot + store.Value.Width / 8 <= homeEnd)
+                    && model.Unobserved(slot, store.Value.Width / 8)) > 0;
             if (!changed) break;
             any = true;
         }
