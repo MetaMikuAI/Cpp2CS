@@ -79,6 +79,7 @@ internal static class ContractChecks
         ReadonlyAccessChecks.Run(check);
         IndirectCallChecks.Run(check);
         FoldedCallChecks.Run(check);
+        Win64ExceptionChecks.Run(check);
         return check.Finish("平台合同");
     }
 
