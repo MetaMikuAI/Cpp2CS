@@ -190,6 +190,97 @@ internal sealed class Win64Classifier(FieldLayouts layouts) : INativeAbiClassifi
         a.True(!SharedTypes.IsVariableSized(new DefinitionRef(owner, []))
             && !SharedTypes.IsVariableSized(new GenericParameterRef("T", false, 0)),
             "反例：普通引用类型与非共享泛型参数不被误判为可变大小类型");
+
+        CheckFh4AndUnwinder(a);
         return a.Finish("独立 Microsoft x64 边界检查");
+    }
+
+    private static void CheckFh4AndUnwinder(Assertions a)
+    {
+        a.Equal(0u, IndependentFh4.DecodeCompressedUInt32([0x00], out var c1), "FH4 压缩整数 1 字节 0");
+        a.Equal(1, c1, "FH4 压缩整数 1 字节消费长度");
+        a.Equal(25u, IndependentFh4.DecodeCompressedUInt32([0x32], out _), "FH4 压缩整数 1 字节 25");
+        a.Equal(0x1234u, IndependentFh4.DecodeCompressedUInt32([0x0F, 0x34, 0x12, 0x00, 0x00], out var c5), "FH4 压缩整数 5 字节");
+        a.Equal(5, c5, "FH4 压缩整数 5 字节消费长度");
+        var badCompressed = false;
+        try { _ = IndependentFh4.DecodeCompressedUInt32([0x1F, 0, 0, 0, 0], out _); }
+        catch (InvalidDataException) { badCompressed = true; }
+        a.True(badCompressed, "反例：非法 FH4 5 字节前缀抛出 InvalidDataException");
+
+        var fh4 = new Fh4FuncInfo(
+            0x180667C9Cul,
+            0x38,
+            null,
+            null,
+            [
+                new Fh4UnwindAction(0, -1, 1, 0x180002990ul, 40u),
+                new Fh4UnwindAction(1, 0, 0, null, null),
+            ],
+            [
+                new Fh4IpState(0x18015B8FDul, -1, 0x18015B8E0ul),
+                new Fh4IpState(0x18015B984ul, 1, 0x18015B8E0ul),
+                new Fh4IpState(0x18015B9A3ul, -1, 0x18015B8E0ul),
+            ],
+            [new Fh4TryBlock(1, 1, 2, [new Fh4Handler(0x17, 8, 0x1807014F0ul, IndependentFh4.WrapperTypeName, 32u, 0x1804EB7F0ul, [0x18015B9B4ul])])],
+            [0x18015B8E0ul]);
+        a.Equal(-1, fh4.StateFromIp(0x18015B8E5ul, 0x18015B8E0ul), "StateFromIp 首项之前为 -1");
+        a.Equal(1, fh4.StateFromIp(0x18015B990ul, 0x18015B8E0ul), "StateFromIp 命中活跃区间状态 1");
+        a.Equal(-1, fh4.StateFromIp(0x18015B9AAul, 0x18015B8E0ul), "StateFromIp 越过末尾恢复 -1");
+        a.True(Win64Unwinder.IsStateProtected(fh4, 0) && Win64Unwinder.IsStateProtected(fh4, 1) && !Win64Unwinder.IsStateProtected(fh4, -1),
+            "cleanup 状态 0 与 try 状态 1 均受异常保护，状态 -1 不受保护");
+
+        var separated = fh4 with
+        {
+            Header = 0x3A,
+            IpStates =
+            [
+                new Fh4IpState(0x180200010ul, 0, 0x180200000ul),
+                new Fh4IpState(0x180300010ul, 1, 0x180300000ul),
+            ],
+        };
+        a.Equal(1, separated.StateFromIp(0x180300020ul, 0x180300000ul), "分离 IP 表按当前段起始地址过滤状态");
+
+        a.True(IndependentFh4.IsGsCookieOffset(0x28u) && !IndependentFh4.IsGsCookieOffset(0u) && !IndependentFh4.IsGsCookieOffset(0x200_000u),
+            "仅 GS 检查与零/过大偏移的区分");
+
+        var dummyUnwind = new PeUnwindInfo(0x180600000ul, 1, 3, 6, 0, 0, [], false, 0x18012A180ul, 0x180600020ul, null);
+        var rootRf = new PeRuntimeFunction(0x18015B8E0ul, 0x18015B9ECul, 0x18015B8E0ul, dummyUnwind);
+        var rootFn = new PeRootFunction(rootRf, [], PeHandlerKind.Fh4, "FH4", fh4);
+        var ex = new Win64NativeException(0x720000001000ul, 0x710000001000ul, IndependentFh4.WrapperTypeName);
+        var wrapperHandler = fh4.Tries[0].Handlers[0];
+        var catchAllHandler = new Fh4Handler(0x10, 0x40, null, null, null, 0x1804EB7F0ul, [0x18015B9B4ul]);
+        var foreignHandler = new Fh4Handler(0x13, 0, 0x180701500ul, ".?AUNativeThreadAbortException@@", null, 0x1804EB7F0ul, [0x18015B9B4ul]);
+        var badAdjHandler = new Fh4Handler(0x13, 0x10, 0x1807014F0ul, IndependentFh4.WrapperTypeName, null, 0x1804EB7F0ul, [0x18015B9B4ul]);
+        a.True(Win64Unwinder.MatchesHandler(wrapperHandler, ex, rootFn) && Win64Unwinder.MatchesHandler(catchAllHandler, ex, rootFn),
+            "FH4 匹配包装异常与 catch(...) 处理体");
+        a.True(!Win64Unwinder.MatchesHandler(foreignHandler, ex, rootFn), "反例：非托管异常描述符不匹配包装异常");
+        var badAdj = false;
+        try { _ = Win64Unwinder.MatchesHandler(badAdjHandler, ex, rootFn); }
+        catch (Unsupported) { badAdj = true; }
+        a.True(badAdj, "反例：未支持的 FH4 handler adjectives 触发 Unsupported");
+
+        var steps = new Queue<Win64Unwinder.UnwindStep>();
+        var ctx = new Win64Context();
+        Win64Unwinder.EnqueueCleanupSteps(fh4, 1, -1, 0x7200000FF000ul, ctx, steps, rootFn.Root.Start);
+        a.Equal(1, steps.Count, "从状态 1 展开到 -1 仅入队非零清理动作 state 0");
+
+        var badChainFh4 = fh4 with { Actions = [new Fh4UnwindAction(0, 0, 1, 0x180002990ul, 40u)] };
+        var cycleCaught = false;
+        try { Win64Unwinder.EnqueueCleanupSteps(badChainFh4, 0, -1, 0x7200000FF000ul, ctx, new(), rootFn.Root.Start); }
+        catch (InvalidDataException) { cycleCaught = true; }
+        a.True(cycleCaught, "反例：FH4 展开表前驱未递减抛出 InvalidDataException");
+
+        var badKindFh4 = fh4 with { Actions = [new Fh4UnwindAction(0, -1, 4, 0x180002990ul, null)] };
+        var unknownKindCaught = false;
+        try { Win64Unwinder.EnqueueCleanupSteps(badKindFh4, 0, -1, 0x7200000FF000ul, ctx, new(), rootFn.Root.Start); }
+        catch (Unsupported) { unknownKindCaught = true; }
+        a.True(unknownKindCaught, "反例：未知 FH4 清理动作种类触发 Unsupported");
+
+        a.Equal(0x18015B9B4ul, Win64Unwinder.ResolveCatchContinuation(rootFn, wrapperHandler, 0), "catch 返回 0 取接续表第 0 项");
+        a.Equal(0x18015B920ul, Win64Unwinder.ResolveCatchContinuation(rootFn, wrapperHandler, 0x18015B920ul), "catch 返回所属函数内直接接续地址");
+        var badCont = false;
+        try { _ = Win64Unwinder.ResolveCatchContinuation(rootFn, wrapperHandler, 0x180999999ul); }
+        catch (InvalidDataException) { badCont = true; }
+        a.True(badCont, "反例：catch 返回函数范围外地址抛出 InvalidDataException");
     }
 }

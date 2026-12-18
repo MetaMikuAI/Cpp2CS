@@ -14,7 +14,7 @@ using IcedOpKind = Iced.Intel.OpKind;
 /// 复用 <see cref="UnicornX64"/>，负责 PE 节装载与重定位、canonical 48 位 PE IAT 哨兵映射、
 /// TEB（GS_BASE：StackBase/StackLimit/Self，支撑原生 __chkstk）、LoadConfig 48 位安全 cookie
 /// （支撑原生 __security_check_cookie）、Microsoft x64 寄存器/32B 影子空间/栈实参布局、
-/// call 后 int3 覆盖率扣除、间接尾跳判定与 Iced 内联栅栏扫描；Win64 FH4 异常展开暂未接入。
+/// call 后 int3 覆盖率扣除、间接尾跳判定、Iced 内联栅栏扫描与独立 FH4 异常展开状态机接入。
 /// </summary>
 internal sealed class Win64NativePlatform(ProgramFacts facts) : INativePlatform
 {
@@ -22,6 +22,8 @@ internal sealed class Win64NativePlatform(ProgramFacts facts) : INativePlatform
     internal const ulong ImportBase = 0x7380_0000_0000UL;
     internal const ulong ImportSize = 0x10_0000UL;
     private const ulong DefaultSecurityCookie = 0x0000_2B99_2DDFA232UL;
+    private const ulong WrapperBase = World.StackBase + 0x1000UL;
+    private const ulong WrapperLimit = World.StackBase + 0xF000UL;
     // 函数入口 RSP 满足 rsp % 16 == 8（模拟 call 压入 8 字节返回地址后的对齐）；上方留 0x200 字节覆盖 32B 影子空间与栈实参。
     private const ulong EntryRsp = World.StackBase + World.StackSize - 0x208UL;
     private static readonly int[] IntArgRegIndices = [1, 2, 8, 9]; // RCX, RDX, R8, R9
@@ -33,8 +35,9 @@ internal sealed class Win64NativePlatform(ProgramFacts facts) : INativePlatform
     private readonly HashSet<ulong> terminateEntries = [];
     private ulong? securityCookieSlot;
     private ulong securityCookieValue = DefaultSecurityCookie;
-    private bool symbolsScanned;
-    private bool inHelperFrame;
+    private Fh4Image? fh4Image;
+    private Win64Unwinder? unwinder;
+    private Win64ExceptionObjects exceptionObjects = null!;
 
     private UnicornX64.CodeHook? blockHook;
     private UnicornX64.MemoryHook? writeHook;
@@ -348,12 +351,15 @@ internal sealed class Win64NativePlatform(ProgramFacts facts) : INativePlatform
 
     public void ResetUnwind()
     {
-        if (!symbolsScanned)
+        if (fh4Image is null)
         {
-            symbolsScanned = true;
-            DiscoverCxxExceptionEntries(facts.Model.Image);
+            var image = facts.Model.Image;
+            fh4Image = IndependentFh4.ReadImage(image);
+            unwinder = new Win64Unwinder(image, fh4Image, uc, facts.Code);
+            DiscoverCxxExceptionEntries(image);
         }
-        inHelperFrame = false;
+        unwinder!.Reset();
+        exceptionObjects = new Win64ExceptionObjects(WrapperBase, WrapperLimit);
     }
 
     private void DiscoverCxxExceptionEntries(ImageDocument image)
@@ -372,17 +378,22 @@ internal sealed class Win64NativePlatform(ProgramFacts facts) : INativePlatform
         }
     }
 
-    public void EnterHelperFrame() => inHelperFrame = true;
-    public void ClearHelperFrame() => inHelperFrame = false;
-    public bool IsInActiveHandler(ulong address) => false;
-    public bool IsCurrentCallProtected(CodeFunction function) => false;
-    public (int Unwinds, int Catches, int Cleanups) UnwindStats => (0, 0, 0);
-    public bool TryHandleHandlerReturn(ulong address, NativeSide side, CodeFunction function) => false;
+    public void EnterHelperFrame() { }
+    public void ClearHelperFrame() { }
+    public bool IsInActiveHandler(ulong address) => unwinder?.IsInActiveHandler(address) == true;
+    public bool IsCurrentCallProtected(CodeFunction function) => unwinder?.IsCurrentCallProtected() == true;
+    public (int Unwinds, int Catches, int Cleanups) UnwindStats =>
+        unwinder is null ? (0, 0, 0) : (unwinder.UnwindsStarted, unwinder.CatchesEntered, unwinder.CleanupsExecuted);
+    public bool TryHandleHandlerReturn(ulong address, NativeSide side, CodeFunction function) =>
+        unwinder?.TryHandleReturn(address, side) == true;
 
     public bool TryHandleExceptionEntry(ulong address, NativeSide side, CodeFunction function)
     {
         if (cxxThrowEntries.Contains(address))
-            throw new Unsupported("Win64 FH4 异常展开尚未接入");
+        {
+            HandleCxxThrow(side);
+            return true;
+        }
         if (terminateEntries.Contains(address))
             throw new InvalidDataException("异常展开 可达 terminate，不能当成托管异常离开");
         return false;
@@ -390,16 +401,8 @@ internal sealed class Win64NativePlatform(ProgramFacts facts) : INativePlatform
 
     public void RaiseObject(ulong value, NativeSide side, CodeFunction function)
     {
-        if (function.ExceptionHandler is null && !function.HasExceptionRegions && !inHelperFrame
-            && (ReturnAddress == World.Sentinel || function.Contains(ReturnAddress - 1)))
-        {
-            if (value == 0)
-                value = side.ExceptionObject(side.World.Types.Corlib("System.NullReferenceException"));
-            side.ThrowObject(value);
-            uc.Stop();
-            return;
-        }
-        throw new Unsupported("Win64 FH4 异常展开尚未接入");
+        var ex = exceptionObjects.Wrap(value, side);
+        unwinder!.Throw(ex, side);
     }
 
     public bool TryExceptionHelper(RuntimeHelper helper, NativeSide side, CodeFunction function, Action back)
@@ -416,12 +419,64 @@ internal sealed class Win64NativePlatform(ProgramFacts facts) : INativePlatform
                 throw new InvalidDataException("异常展开 可达 terminate，不能当成托管异常离开");
             case HelperKind.Import when helper.Detail is "terminate" or "__std_terminate":
                 throw new InvalidDataException("异常展开 可达 terminate，不能当成托管异常离开");
-            case HelperKind.Import when helper.Detail == "_CxxThrowException"
-                || (helper.Detail == "RaiseException" && (uint)GetIntArg(0) == 0xE06D7363u):
-                throw new Unsupported("Win64 FH4 异常展开尚未接入");
+            case HelperKind.Import when helper.Detail == "_CxxThrowException":
+                HandleCxxThrow(side);
+                return true;
+            case HelperKind.Import when helper.Detail == "RaiseException" && (uint)GetIntArg(0) == 0xE06D7363u:
+                HandleRaiseExceptionCxx(side);
+                return true;
             default:
                 return false;
         }
+    }
+
+    private void HandleCxxThrow(NativeSide side)
+    {
+        var pObject = GetIntArg(0);    // RCX
+        var pThrowInfo = GetIntArg(1); // RDX
+        DispatchCxxThrow(pObject, pThrowInfo, side);
+    }
+
+    private void HandleRaiseExceptionCxx(NativeSide side)
+    {
+        // KERNEL32!RaiseException(0xE06D7363, flags, nArgs, pArgs): pArgs = [magic, pObject, pThrowInfo, imageBase]
+        var nArgs = (uint)GetIntArg(2);
+        var pArgs = GetIntArg(3);
+        if (nArgs < 3 || pArgs == 0)
+            throw new Unsupported("不支持的 RaiseException(0xE06D7363) 参数格式");
+        var pObject = ReadU64(checked(pArgs + 8UL));
+        var pThrowInfo = ReadU64(checked(pArgs + 16UL));
+        DispatchCxxThrow(pObject, pThrowInfo, side);
+    }
+
+    private void DispatchCxxThrow(ulong pObject, ulong pThrowInfo, NativeSide side)
+    {
+        if (pObject == 0 && pThrowInfo == 0)
+        {
+            var current = unwinder!.CurrentCaughtException
+                ?? throw new InvalidOperationException("无活动 catch 时执行 C++ 空 rethrow");
+            unwinder.Throw(current, side);
+            return;
+        }
+        if (pThrowInfo == 0 || pObject == 0)
+            throw new Unsupported($"不支持的 _CxxThrowException 参数（pObject=0x{pObject:x}, pThrowInfo=0x{pThrowInfo:x}）");
+
+        var throwInfo = IndependentFh4.ReadThrowInfo(facts.Model.Image, pThrowInfo)
+            ?? throw new Unsupported($"无法解析 _CxxThrowException 的 ThrowInfo @0x{pThrowInfo:x}");
+        if (throwInfo.UnwindVa is not null)
+            throw new Unsupported($"不支持带析构器的 C++ 异常类型（ThrowInfo 0x{pThrowInfo:x}）");
+
+        var wrapperCt = throwInfo.CatchableTypes.FirstOrDefault(ct =>
+            ct.TypeName == IndependentFh4.WrapperTypeName && ct.SizeOrOffset == 8 && ct.CopyFunctionVa is null);
+        if (wrapperCt is null)
+        {
+            var names = string.Join(", ", throwInfo.CatchableTypes.Select(ct => ct.TypeName));
+            throw new Unsupported($"不支持的非包装类 C++ 异常：{names}（ThrowInfo 0x{pThrowInfo:x}）");
+        }
+
+        var managedEx = ReadU64(pObject);
+        var wrapped = exceptionObjects.Wrap(managedEx, side);
+        unwinder!.Throw(wrapped, side);
     }
 
     private ulong ReadU64(ulong address)
