@@ -81,6 +81,7 @@ internal static class ContractChecks
         FoldedCallChecks.Run(check);
         Win64ExceptionChecks.Run(check);
         SemanticHelperProviderChecks.Run(check);
+        SourceProjectLegalityChecks.Run(check);
         return check.Finish("平台合同");
     }
 
