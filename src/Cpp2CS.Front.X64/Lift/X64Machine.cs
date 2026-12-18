@@ -242,7 +242,8 @@ public sealed class Win64PlatformImports : IPlatformImports
     {
         "memcpy" or "memmove" or "memset" => convention.CCallSignature([CArgKind.Integer, CArgKind.Integer, CArgKind.Integer], CArgKind.Integer, "crt"),
         "__security_check_cookie" => convention.CCallSignature([CArgKind.Integer], CArgKind.Void, "crt"),
-        "__report_gsfailure" => new([], [], "crt"),
+        "__report_gsfailure" or "__std_terminate" or "terminate" => new([], [], "crt"),
+        "_CxxThrowException" => convention.CCallSignature([CArgKind.Integer, CArgKind.Integer], CArgKind.Void, "crt"),
         "modf" => convention.CCallSignature([CArgKind.Float, CArgKind.Integer], CArgKind.Float, "crt"),
         var symbol when MathImportSignature.Find(symbol) is { } signature => convention.MathCallSignature(signature),
         _ => null,
@@ -283,9 +284,13 @@ public sealed class X64Machine : IMachine
         if (code.Image.Format == BinaryFormat.Pe64)
         {
             Convention = CreateWin64Convention();
+            var winTable = WindowsExceptionTable.Read(code.Image);
             Exceptions = new StandardExceptionContract(
                 new ExceptionEntryAbi(X64Registers.GprRax, X64Registers.GprRdx),
-                unsupportedReason: static fn => fn.ExceptionHandler is not null || fn.HasExceptionRegions ? "Win64 异常尚未接入" : null);
+                unsupportedReason: fn => PeUnsupportedReason(winTable, fn),
+                classifyImport: ClassifyWin64Import,
+                classifyCall: ClassifyWin64ExceptionCall,
+                isWrapperTypeInfo: X64ExceptionFacts.IsWrapperTypeInfoPe64);
             StackGuard = new Win64StackGuard(code.Image, code.Image.SecurityCookieSlot);
             PlatformImports = Win64PlatformImports.Instance;
         }
@@ -311,13 +316,47 @@ public sealed class X64Machine : IMachine
             ["_Unwind_Resume"] = HelperKind.UnwindResume,
         };
 
-    /// <summary>MSVC Win64 ABI 专有的终止符号映射，注入给符号 helper 提供者。</summary>
+    /// <summary>MSVC Win64 ABI 专有的异常与终止符号映射，注入给符号 helper 提供者。</summary>
     public static readonly IReadOnlyDictionary<string, HelperKind> Win64AbiHelperSymbols =
         new Dictionary<string, HelperKind>(StringComparer.Ordinal)
         {
+            ["_CxxThrowException"] = HelperKind.Import,
             ["__std_terminate"] = HelperKind.Terminate,
             ["terminate"] = HelperKind.Terminate,
         };
+
+    private static string? PeUnsupportedReason(WindowsExceptionTable table, CodeFunction fn)
+    {
+        if (table.RootsByStart.TryGetValue(fn.Start, out var root))
+        {
+            return root.HandlerKind switch
+            {
+                WindowsHandlerKind.None or WindowsHandlerKind.GsCheckOnly => null,
+                WindowsHandlerKind.Fh4 => "Win64 异常尚未接入",
+                _ => root.HandlerDetail ?? "Win64 异常尚未接入",
+            };
+        }
+        return fn.ExceptionHandler is not null || fn.HasExceptionRegions ? "Win64 异常尚未接入" : null;
+    }
+
+    public static ExceptionCallRole ClassifyWin64Import(string? importName) => StripSymbolVersion(importName) switch
+    {
+        "_CxxThrowException" => ExceptionCallRole.ThrowWrapper,
+        "__std_terminate" or "terminate" => ExceptionCallRole.Terminate,
+        _ => ExceptionCallRole.None,
+    };
+
+    public static ExceptionCallRole ClassifyWin64ExceptionCall(RuntimeHelper? helper)
+    {
+        if (helper is null) return ExceptionCallRole.None;
+        return helper.Kind switch
+        {
+            HelperKind.Terminate => ExceptionCallRole.Terminate,
+            HelperKind.Rethrow => ExceptionCallRole.RethrowManaged,
+            HelperKind.Import => ClassifyWin64Import(helper.Detail),
+            _ => ExceptionCallRole.None,
+        };
+    }
 
     private static string? StripSymbolVersion(string? importName)
     {

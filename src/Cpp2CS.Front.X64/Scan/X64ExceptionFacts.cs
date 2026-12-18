@@ -301,4 +301,170 @@ public static class X64ExceptionFacts
             $"全托管 LSDA 正类型 action（按 call-site 计）；非空类型槽的序号必须为 1，解析后的 RTTI 名必须为 {WrapperName}。" +
             $"cleanup {cleanup} 条；catch-all {catchAll} 条另计，不冒充 wrapper catch。");
     }
+
+    public static bool IsWrapperTypeInfoPe64(ImageDocument image, ulong address) =>
+        WindowsExceptionTable.IsWrapperThrowInfo(image, address)
+        || (image.SectionAt(address) is { Executable: false }
+            && WindowsExceptionTable.ReadTypeDescriptorName(image, address) == WindowsExceptionTable.WrapperTypeName);
+
+    /// <summary>PE64（MSVC FH4）全程序异常事实核验：逐点核验 _CxxThrowException 的 ThrowInfo 与托管 FH4 handler 类型。</summary>
+    public static void CheckPe64(FactChecks checks, X64CodeMap map, X64CodeScan scan, IHelperDirectory helpers, WindowsExceptionTable? table = null)
+    {
+        table ??= WindowsExceptionTable.Read(map.Image);
+        var targets = new HashSet<ulong>();
+        foreach (var f in map.Functions.Where(f => StripAt(f.Import) == "_CxxThrowException")) targets.Add(f.Start);
+        foreach (var h in helpers.Helpers.Values.Where(h => h.Kind == HelperKind.Import && StripAt(h.Detail) == "_CxxThrowException"))
+            targets.Add(h.Address);
+        foreach (var (addr, syms) in map.Image.DebugFunctionSymbols)
+            if (syms.Any(s => s.QualifiedName == "_CxxThrowException" || s.RawName == "_CxxThrowException"))
+                targets.Add(addr);
+
+        var paths = new HashSet<ulong>();
+        var roots = helpers.Helpers.Values.Where(h => h.Kind is HelperKind.Raise or HelperKind.Rethrow or HelperKind.Throw).Select(h => h.Address).ToList();
+        if (map.Image.Exports.TryGetValue("il2cpp_raise_exception", out var raise)) roots.Add(raise);
+        foreach (var root in roots)
+        {
+            var current = root;
+            while (paths.Add(current) && map.EntryIndex(current) is var index and >= 0)
+            {
+                var calls = scan.Of(index).ToArray().Where(r => r.Kind is RefKind.Call or RefKind.TailCall).ToArray();
+                if (calls.Length != 1) break;
+                current = calls[0].Target;
+            }
+        }
+        var managedFunclets = new HashSet<ulong>();
+        foreach (var function in map.Functions.Where(f => f.Region == CodeRegion.Managed))
+        {
+            if (table.RootsByStart.TryGetValue(function.Start, out var rootFn) && rootFn.HandlerKind == WindowsHandlerKind.Fh4 && rootFn.Fh4 is { } fh4)
+                foreach (var tb in fh4.Tries)
+                    foreach (var h in tb.Handlers)
+                        managedFunclets.Add(h.EntryVa);
+        }
+
+        var throwErrors = new List<string>();
+        var throwSites = 0;
+        var relevantThrowSites = 0;
+        for (var i = 0; i < map.Functions.Count; i++)
+        {
+            var function = map.Functions[i];
+            var sites = scan.Of(i).ToArray().Where(r => r.Kind is RefKind.Call or RefKind.TailCall && targets.Contains(r.Target)).Select(r => r.Site).ToHashSet();
+            if (sites.Count == 0) continue;
+
+            var bytes = map.Slice(function.Start, function.End);
+            if (bytes.IsEmpty) continue;
+            var decoded = DecodeAll(bytes, function.Start);
+            var leaders = new HashSet<ulong>();
+            foreach (var ins in decoded)
+            {
+                if (ins.Mnemonic == Mnemonic.Jmp && ins.Op0Kind is IcedOpKind.NearBranch64 or IcedOpKind.NearBranch32 or IcedOpKind.NearBranch16 && function.Contains(ins.NearBranchTarget))
+                    leaders.Add(ins.NearBranchTarget);
+                else if ((ins.IsJccShortOrNear || ins.Mnemonic is Mnemonic.Jrcxz or Mnemonic.Jecxz) && function.Contains(ins.NearBranchTarget))
+                    leaders.Add(ins.NearBranchTarget);
+            }
+
+            var registers = new ulong?[16];
+            foreach (var ins in decoded)
+            {
+                var pc = ins.IP;
+                if (leaders.Contains(pc)) Array.Clear(registers);
+                if (sites.Contains(pc))
+                {
+                    throwSites++;
+                    var relevant = function.Region == CodeRegion.Managed || helpers.Helpers.ContainsKey(function.Start)
+                        || paths.Contains(function.Start) || managedFunclets.Contains(function.Start);
+                    if (relevant)
+                    {
+                        relevantThrowSites++;
+                        var pObj = registers[X64Registers.Rcx] ?? AcrossBlocks(map, function, decoded, pc, X64Registers.Rcx);
+                        var pThrowInfo = registers[X64Registers.Rdx] ?? AcrossBlocks(map, function, decoded, pc, X64Registers.Rdx);
+                        var isEmptyRethrow = pObj == 0 && pThrowInfo == 0;
+                        if (!isEmptyRethrow && (pThrowInfo is not { } ti || !WindowsExceptionTable.IsWrapperThrowInfo(map.Image, ti)))
+                            throwErrors.Add($"0x{function.Start:x}@0x{pc:x} rcx=0x{pObj:x} rdx=0x{pThrowInfo:x}");
+                    }
+                }
+                UpdateRegisterConst(map.Image, ins, registers, gotSectionName: null);
+            }
+        }
+        if (relevantThrowSites == 0) throwErrors.Add("没有找到托管 _CxxThrowException 见证");
+        checks.Add(ThrowWrapperCheck, "Error", relevantThrowSites, throwErrors,
+            $"全映像 _CxxThrowException {throwSites} 处；托管与抛出路径 {relevantThrowSites} 处。逐点核验 rdx 的 ThrowInfo 无析构且仅含 8 字节 {WindowsExceptionTable.WrapperTypeName}（或空再抛）。");
+
+        var handlerErrors = new List<string>();
+        long totalTyped = 0, catchAll = 0;
+        foreach (var function in map.Functions.Where(f => f.Region == CodeRegion.Managed))
+        {
+            if (!table.RootsByStart.TryGetValue(function.Start, out var rootFn) || rootFn.HandlerKind != WindowsHandlerKind.Fh4 || rootFn.Fh4 is not { } fh4)
+                continue;
+            foreach (var tb in fh4.Tries)
+                foreach (var h in tb.Handlers)
+                {
+                    if (h.IsCatchAll) { catchAll++; continue; }
+                    totalTyped++;
+                    if (h.TypeName != WindowsExceptionTable.WrapperTypeName)
+                        handlerErrors.Add($"0x{function.Start:x}@{h.EntryVa:x} type={h.TypeName ?? "未解析"}");
+                }
+        }
+        if (totalTyped == 0) handlerErrors.Add("没有找到托管 FH4 类型见证");
+        checks.Add(SelectorWrapperCheck, "Error", totalTyped, handlerErrors,
+            $"全托管 FH4 类型处理体；全部类型化描述符必须为 {WindowsExceptionTable.WrapperTypeName}。catch-all {catchAll} 条另计。");
+    }
+
+    private static string? StripAt(string? name)
+    {
+        if (name is null) return null;
+        var at = name.IndexOf('@');
+        return at > 0 ? name[..at] : name;
+    }
+
+    private static void UpdateRegisterConst(ImageDocument image, Instruction ins, ulong?[] registers, string? gotSectionName)
+    {
+        if (ins.Mnemonic is Mnemonic.Nop or Mnemonic.Endbr64) return;
+        if (ins.Mnemonic == Mnemonic.Lea && ins.Op0Kind == IcedOpKind.Register && ins.IsIPRelativeMemoryOperand
+            && X64Registers.TryMap(ins.Op0Register) is { Slot.Bank: Bank.Gpr, BitWidth: 64 } leaDst)
+        {
+            registers[leaDst.Slot.Index] = ins.IPRelativeMemoryAddress;
+        }
+        else if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == IcedOpKind.Register && ins.IsIPRelativeMemoryOperand
+            && X64Registers.TryMap(ins.Op0Register) is { Slot.Bank: Bank.Gpr, BitWidth: 64 } movLoadDst)
+        {
+            var slot = ins.IPRelativeMemoryAddress;
+            registers[movLoadDst.Slot.Index] = gotSectionName is not null && image.Section(gotSectionName)?.Contains(slot) == true
+                ? image.RelocatedPointer(slot)
+                : null;
+        }
+        else if (ins.Mnemonic == Mnemonic.Xor && ins.Op0Kind == IcedOpKind.Register && ins.Op1Kind == IcedOpKind.Register
+            && ins.Op0Register == ins.Op1Register
+            && X64Registers.TryMap(ins.Op0Register) is { Slot.Bank: Bank.Gpr, BitWidth: 32 or 64 } xorDst)
+        {
+            registers[xorDst.Slot.Index] = 0;
+        }
+        else if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == IcedOpKind.Register
+            && ins.Op1Kind is IcedOpKind.Immediate8 or IcedOpKind.Immediate16 or IcedOpKind.Immediate32 or IcedOpKind.Immediate32to64 or IcedOpKind.Immediate64
+            && X64Registers.TryMap(ins.Op0Register) is { Slot.Bank: Bank.Gpr, BitWidth: 32 or 64 } immDst)
+        {
+            registers[immDst.Slot.Index] = ins.Op1Kind switch
+            {
+                IcedOpKind.Immediate64 => ins.Immediate64,
+                IcedOpKind.Immediate32to64 => unchecked((ulong)(long)ins.Immediate32to64),
+                IcedOpKind.Immediate32 => ins.Immediate32,
+                IcedOpKind.Immediate16 => ins.Immediate16,
+                _ => ins.Immediate8,
+            };
+        }
+        else if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == IcedOpKind.Register && ins.Op1Kind == IcedOpKind.Register
+            && X64Registers.TryMap(ins.Op0Register) is { Slot.Bank: Bank.Gpr, BitWidth: 64 } regDst
+            && X64Registers.TryMap(ins.Op1Register) is { Slot.Bank: Bank.Gpr, BitWidth: 64 } regSrc)
+        {
+            registers[regDst.Slot.Index] = registers[regSrc.Slot.Index];
+        }
+        else if (ins.Mnemonic == Mnemonic.Mov && ins.Op0Kind == IcedOpKind.Memory)
+        {
+            // 纯内存写入不改通用寄存器。
+        }
+        else
+        {
+            Array.Clear(registers);
+        }
+        registers[X64Registers.Rsp] = null;
+    }
 }

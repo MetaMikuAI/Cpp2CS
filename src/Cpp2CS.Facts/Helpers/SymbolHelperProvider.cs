@@ -243,7 +243,8 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
             {
                 if (abiSymbols.TryGetValue(symbol.RawName, out var abiKind) || abiSymbols.TryGetValue(symbol.QualifiedName, out abiKind))
                 {
-                    matched.Add((new RuntimeHelper(address, abiKind, null, $"符号 {symbol.QualifiedName}", sites), symbol.QualifiedName));
+                    var detail = abiKind == HelperKind.Import ? symbol.QualifiedName : null;
+                    matched.Add((new RuntimeHelper(address, abiKind, detail, $"符号 {symbol.QualifiedName}", sites), symbol.QualifiedName));
                     continue;
                 }
                 var symbolRules = hasLibm

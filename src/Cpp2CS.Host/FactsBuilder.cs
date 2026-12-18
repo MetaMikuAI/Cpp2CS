@@ -86,7 +86,8 @@ namespace Cpp2CS.Input
                 }
                 else
                 {
-                    wrapperWithoutDestructor = false;
+                    Step("checks.exceptions", () => { X64ExceptionFacts.CheckPe64(checks, x64Map, x64Scan, helpers); return 0; });
+                    wrapperWithoutDestructor = X64ExceptionFacts.WrapperWithoutDestructor(checks);
                 }
                 map = x64Map;
                 machine = x64Machine;
