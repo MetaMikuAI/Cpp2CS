@@ -101,7 +101,7 @@ public sealed partial class TypeOracle
         return null;
     }
 
-    /// <summary>跳转表目标中唯一一次读取的比例下标。</summary>
+    /// <summary>跳转表目标中唯一一次读取的比例下标；二级索引跳转表进一步剥出外层下标。</summary>
     public Sym? TableIndex(Sym target)
     {
         var stack = new Stack<Sym>();
@@ -113,9 +113,14 @@ public sealed partial class TypeOracle
             {
                 case ReadSym read:
                     if (found is not null) return null;
-                    var (root, _, index, _) = Decompose(read.Address);
-                    index ??= root is ConstSym || ReferenceEquals(root, SymTable.Resolve(read.Address)) ? null : root;
+                    var index = TableReadIndex(read);
                     if (index is null) return null;
+                    if (StripTableExtension(index) is ReadSym { Width: 8 or 16 or 32 } inner
+                        && Decompose(inner.Address) is (var innerRoot, var innerOffset, var innerIndex, _)
+                        && innerRoot is not LocalSym && innerOffset != 0
+                        && (innerIndex ?? innerRoot) is not ConstSym
+                        && TableReadIndex(inner) is { } outerIndex)
+                        index = outerIndex;
                     found = index;
                     break;
                 case SliceSym slice: stack.Push(slice.Base); break;
@@ -124,5 +129,23 @@ public sealed partial class TypeOracle
             }
         }
         return found;
+
+        Sym? TableReadIndex(ReadSym read)
+        {
+            var (root, _, index, _) = Decompose(read.Address);
+            return index ?? (root is ConstSym || ReferenceEquals(root, SymTable.Resolve(read.Address)) ? null : root);
+        }
+
+        static Sym StripTableExtension(Sym value)
+        {
+            while (true)
+            {
+                value = SymTable.Resolve(value);
+                if (value is OpSym { Op: { Kind: OperatorKind.Convert, Conversion: ConvKind.SignExtend or ConvKind.ZeroExtend or ConvKind.Truncate }, Args: [var inner] }) value = inner;
+                else if (value is ConcatSym { Parts: [var low, ConstSym { Value: 0 }] }) value = low;
+                else if (value is SliceSym { Low: 0 } slice) value = slice.Base;
+                else return value;
+            }
+        }
     }
 }

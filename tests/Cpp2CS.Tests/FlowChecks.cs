@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using Cpp2CS.Facts;
 using Cpp2CS.Image;
 using Cpp2CS.Ir;
@@ -27,10 +28,10 @@ internal static class FlowChecks
         public CodeRegion RegionOf(ulong address) => byStart.GetValueOrDefault(address)?.Region ?? CodeRegion.Other;
     }
 
-    private sealed class StubMachine(Dictionary<ulong, Stmt[]> program) : IMachine
+    private sealed class StubMachine(Dictionary<ulong, Stmt[]> program, ImageDocument? image = null) : IMachine
     {
         public Architecture Architecture => Architecture.Arm64;
-        public ImageDocument Image => null!;
+        public ImageDocument Image => image!;
         public CallingConvention Convention { get; } = Arm64Machine.CreateConvention();
         public IExceptionContract Exceptions { get; } = new StandardExceptionContract(new ExceptionEntryAbi(Storage.Gpr(0), null));
         public IStackGuardContract StackGuard => NullStackGuardContract.Instance;
@@ -50,6 +51,7 @@ internal static class FlowChecks
         BoundaryCallIsTail(check);
         CyclicQueryOrderIsStable(check);
         DepthLimitDoesNotLeakCachedResult(check);
+        RelativeRvaAndTwoLevelJumpTables(check);
     }
 
     private static void TerminalCallIsLocal(Assertions check)
@@ -146,6 +148,197 @@ internal static class FlowChecks
         check.True(!shallowBefore && deepResult && shallowBefore == shallowAfter
             && deepFirst == deepResult && shallowAfterDeep == shallowBefore,
             "深度超限的近似结果不因别处缓存的深层结论而改变");
+    }
+
+    private static void RelativeRvaAndTwoLevelJumpTables(Assertions check)
+    {
+        const ulong baseAddress = 0x100;
+        const ulong rvaTable = 0x400;
+        const ulong indexTable = 0x440;
+        const ulong twoLevelRvaTable = 0x450;
+        const ulong badRvaTable = 0x470;
+        var rodata = new byte[0x80];
+        // 一级 RVA 表：3 项 -> 0x200, 0x204, 0x208
+        BinaryPrimitives.WriteUInt32LittleEndian(rodata.AsSpan(0x00), 0x100);
+        BinaryPrimitives.WriteUInt32LittleEndian(rodata.AsSpan(0x04), 0x104);
+        BinaryPrimitives.WriteUInt32LittleEndian(rodata.AsSpan(0x08), 0x108);
+        // 二级索引表：4 项字节索引 [1, 0, 1, 1] -> RVA 表 [0x120, 0x124] -> 0x220, 0x224
+        rodata[0x40] = 1; rodata[0x41] = 0; rodata[0x42] = 1; rodata[0x43] = 1;
+        BinaryPrimitives.WriteUInt32LittleEndian(rodata.AsSpan(0x50), 0x120);
+        BinaryPrimitives.WriteUInt32LittleEndian(rodata.AsSpan(0x54), 0x124);
+        // 反例表：含越界目标 0x900
+        BinaryPrimitives.WriteUInt32LittleEndian(rodata.AsSpan(0x70), 0x100);
+        BinaryPrimitives.WriteUInt32LittleEndian(rodata.AsSpan(0x74), 0x900);
+        var image = TableImage(rvaTable, rodata);
+
+        var r0 = Storage.Gpr(0);
+        var r1 = Storage.Gpr(1);
+        var r2 = Storage.Gpr(2);
+        var sp = Arm64Machine.CreateConvention().StackPointer;
+        var flags = Storage.Flags;
+
+        // 1. 常量基址 + 无符号 32 位 RVA，且下标为减常量的计算表达式
+        var fn1 = new CodeFunction(0x180, 0x300, CodeRegion.Managed, BoundaryEvidence.EhFrame);
+        var m1 = new StubMachine(new Dictionary<ulong, Stmt[]>
+        {
+            [0x180] =
+            [
+                new Assign(0x180, r1, new Binary(BinOp.Sub, new Ir.Convert(ConvKind.Truncate, new Read(r0, 64), 32), Expr.C(4, 32), 32)),
+                new Assign(0x180, flags, new Flags(FlagKind.Sub, new Read(r1, 32), Expr.C(2, 32), 32)),
+                new Branch(0x180, new TestFlags(new Read(flags, flags.Width), FlagCondition.Hi), 0x200, 0x184),
+            ],
+            [0x184] =
+            [
+                new Assign(0x184, r2, Expr.C(baseAddress, 64)),
+                new Assign(0x184, r1, new Binary(BinOp.Sub, new Ir.Convert(ConvKind.Truncate, new Read(r0, 64), 32), Expr.C(4, 32), 32)),
+                new Assign(0x184, r1, new Load(new Binary(BinOp.Add, new Binary(BinOp.Mul, new Ir.Convert(ConvKind.SignExtend, new Read(r1, 32), 64), Expr.C(4, 64), 64), new Binary(BinOp.Add, new Read(r2, 64), Expr.C(rvaTable - baseAddress, 64), 64), 64), 32)),
+                new IndirectJump(0x184, new Binary(BinOp.Add, new Ir.Convert(ConvKind.ZeroExtend, new Read(r1, 32), 64), new Read(r2, 64), 64)),
+            ],
+            [0x200] = [new Return(0x200)],
+            [0x204] = [new Return(0x204)],
+            [0x208] = [new Return(0x208)],
+        }, image);
+        var cfg1 = new CfgBuilder(m1, new StubCodeMap(fn1)).Build(0x180);
+        check.True(cfg1.JumpTables == 1 && cfg1.UnresolvedIndirectJumps == 0
+            && cfg1.Blocks.SelectMany(b => b.Statements).OfType<IndirectJump>().Single().Targets.SequenceEqual([0x200UL, 0x204UL, 0x208UL]),
+            "支持常量基址相对的无符号 32 位 RVA 与偏移下标跳转表");
+
+        // 2. 二级字节索引 + 32 位 RVA 跳转表
+        var fn2 = new CodeFunction(0x190, 0x300, CodeRegion.Managed, BoundaryEvidence.EhFrame);
+        var m2 = new StubMachine(new Dictionary<ulong, Stmt[]>
+        {
+            [0x190] =
+            [
+                new Assign(0x190, flags, new Flags(FlagKind.Sub, new Ir.Convert(ConvKind.Truncate, new Read(r0, 64), 32), Expr.C(3, 32), 32)),
+                new Branch(0x190, new TestFlags(new Read(flags, flags.Width), FlagCondition.Hi), 0x220, 0x194),
+            ],
+            [0x194] =
+            [
+                new Assign(0x194, r2, Expr.C(baseAddress, 64)),
+                new Assign(0x194, r1, new Load(new Binary(BinOp.Add, new Ir.Convert(ConvKind.ZeroExtend, new Ir.Convert(ConvKind.Truncate, new Read(r0, 64), 32), 64), Expr.C(indexTable, 64), 64), 8)),
+                new Assign(0x194, r1, new Load(new Binary(BinOp.Add, new Binary(BinOp.Mul, new Ir.Convert(ConvKind.ZeroExtend, new Read(r1, 8), 64), Expr.C(4, 64), 64), Expr.C(twoLevelRvaTable, 64), 64), 32)),
+                new IndirectJump(0x194, new Binary(BinOp.Add, new Ir.Convert(ConvKind.ZeroExtend, new Read(r1, 32), 64), new Read(r2, 64), 64)),
+            ],
+            [0x220] = [new Return(0x220)],
+            [0x224] = [new Return(0x224)],
+        }, image);
+        var cfg2 = new CfgBuilder(m2, new StubCodeMap(fn2)).Build(0x190);
+        check.True(cfg2.JumpTables == 1 && cfg2.UnresolvedIndirectJumps == 0
+            && cfg2.Blocks.SelectMany(b => b.Statements).OfType<IndirectJump>().Single().Targets.SequenceEqual([0x224UL, 0x220UL, 0x224UL, 0x224UL]),
+            "支持二级字节索引与 RVA 跳转表");
+
+        // 3. 位掩码上界（有栈写穿插仍可通过位掩码定长）
+        var fn3 = new CodeFunction(0x1a0, 0x300, CodeRegion.Managed, BoundaryEvidence.EhFrame);
+        var m3 = new StubMachine(new Dictionary<ulong, Stmt[]>
+        {
+            [0x1a0] =
+            [
+                new Store(0x1a0, new Binary(BinOp.Add, new Read(sp, 64), Expr.C(16, 64), 64), Expr.C(1, 32)),
+                new Assign(0x1a0, r1, new Binary(BinOp.And, new Load(new Binary(BinOp.Add, new Read(sp, 64), Expr.C(8, 64), 64), 32), Expr.C(2, 32), 32)),
+                new Assign(0x1a0, r1, new Load(new Binary(BinOp.Add, new Binary(BinOp.Mul, new Ir.Convert(ConvKind.ZeroExtend, new Read(r1, 32), 64), Expr.C(4, 64), 64), Expr.C(rvaTable, 64), 64), 32)),
+                new IndirectJump(0x1a0, new Binary(BinOp.Add, new Ir.Convert(ConvKind.ZeroExtend, new Read(r1, 32), 64), Expr.C(baseAddress, 64), 64)),
+            ],
+            [0x200] = [new Return(0x200)],
+            [0x204] = [new Return(0x204)],
+            [0x208] = [new Return(0x208)],
+        }, image);
+        var cfg3 = new CfgBuilder(m3, new StubCodeMap(fn3)).Build(0x1a0);
+        check.True(cfg3.JumpTables == 1 && cfg3.UnresolvedIndirectJumps == 0
+            && cfg3.Blocks.SelectMany(b => b.Statements).OfType<IndirectJump>().Single().Targets.SequenceEqual([0x200UL, 0x204UL, 0x208UL]),
+            "位掩码索引的跳转表不受同块无关内存写入阻断");
+
+        // 4. 反例：内存索引在比较后被写入污染，不误认作有界跳转表
+        var fn4 = new CodeFunction(0x1b0, 0x300, CodeRegion.Managed, BoundaryEvidence.EhFrame);
+        var m4 = new StubMachine(new Dictionary<ulong, Stmt[]>
+        {
+            [0x1b0] =
+            [
+                new Assign(0x1b0, flags, new Flags(FlagKind.Sub, new Load(new Binary(BinOp.Add, new Read(sp, 64), Expr.C(8, 64), 64), 32), Expr.C(2, 32), 32)),
+                new Store(0x1b0, new Binary(BinOp.Add, new Read(sp, 64), Expr.C(8, 64), 64), Expr.C(99, 32)),
+                new Branch(0x1b0, new TestFlags(new Read(flags, flags.Width), FlagCondition.Hi), 0x200, 0x1b4),
+            ],
+            [0x1b4] =
+            [
+                new Assign(0x1b4, r1, new Load(new Binary(BinOp.Add, new Read(sp, 64), Expr.C(8, 64), 64), 32)),
+                new Assign(0x1b4, r1, new Load(new Binary(BinOp.Add, new Binary(BinOp.Mul, new Ir.Convert(ConvKind.ZeroExtend, new Read(r1, 32), 64), Expr.C(4, 64), 64), Expr.C(rvaTable, 64), 64), 32)),
+                new IndirectJump(0x1b4, new Binary(BinOp.Add, new Ir.Convert(ConvKind.ZeroExtend, new Read(r1, 32), 64), Expr.C(baseAddress, 64), 64)),
+            ],
+            [0x200] = [new Return(0x200)],
+        }, image);
+        var cfg4 = new CfgBuilder(m4, new StubCodeMap(fn4)).Build(0x1b0);
+        check.True(cfg4.JumpTables == 0 && cfg4.UnresolvedIndirectJumps == 1,
+            "反例：内存下标在边界检查之后出现写入时拒绝绑定为跳转表");
+
+        // 5. 反例：RVA 目标落在函数范围外时拒绝解析
+        var fn5 = new CodeFunction(0x1c0, 0x300, CodeRegion.Managed, BoundaryEvidence.EhFrame);
+        var m5 = new StubMachine(new Dictionary<ulong, Stmt[]>
+        {
+            [0x1c0] =
+            [
+                new Assign(0x1c0, flags, new Flags(FlagKind.Sub, new Ir.Convert(ConvKind.Truncate, new Read(r0, 64), 32), Expr.C(1, 32), 32)),
+                new Branch(0x1c0, new TestFlags(new Read(flags, flags.Width), FlagCondition.Hi), 0x200, 0x1c4),
+            ],
+            [0x1c4] =
+            [
+                new Assign(0x1c4, r1, new Load(new Binary(BinOp.Add, new Binary(BinOp.Mul, new Ir.Convert(ConvKind.ZeroExtend, new Ir.Convert(ConvKind.Truncate, new Read(r0, 64), 32), 64), Expr.C(4, 64), 64), Expr.C(badRvaTable, 64), 64), 32)),
+                new IndirectJump(0x1c4, new Binary(BinOp.Add, new Ir.Convert(ConvKind.ZeroExtend, new Read(r1, 32), 64), Expr.C(baseAddress, 64), 64)),
+            ],
+            [0x200] = [new Return(0x200)],
+        }, image);
+        var cfg5 = new CfgBuilder(m5, new StubCodeMap(fn5)).Build(0x1c0);
+        check.True(cfg5.JumpTables == 0 && cfg5.UnresolvedIndirectJumps == 1,
+            "反例：RVA 跳转目标超出函数范围时拒绝解析");
+    }
+
+    private static ImageDocument TableImage(ulong tableAddress, byte[] rodata)
+    {
+        const int shoff = 0x180, shstrtabOffset = 0x300;
+        const int fileOffset = 0x400;
+        var names = new[] { "", ".rodata", ".shstrtab" };
+        var shstr = new List<byte>();
+        var nameOffsets = new uint[names.Length];
+        for (var i = 0; i < names.Length; i++)
+        {
+            nameOffsets[i] = (uint)shstr.Count;
+            shstr.AddRange(System.Text.Encoding.ASCII.GetBytes(names[i]));
+            shstr.Add(0);
+        }
+        var length = fileOffset + rodata.Length + 0x40;
+        var bytes = new byte[length];
+        bytes[0] = 0x7f; bytes[1] = (byte)'E'; bytes[2] = (byte)'L'; bytes[3] = (byte)'F';
+        bytes[4] = 2; bytes[5] = 1; bytes[6] = 1;
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(16), 3);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(18), 183);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(20), 1);
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(32), 64);
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(40), shoff);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(52), 64);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(54), 56);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(56), 1);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(58), 64);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(60), 3);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(62), 2);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(64), 1);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(68), 4);
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(96), (ulong)length);
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(104), (ulong)length);
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(112), 0x1000);
+        rodata.CopyTo(bytes, fileOffset);
+        shstr.ToArray().CopyTo(bytes, shstrtabOffset);
+        void Section(int index, uint type, ulong flags, ulong addr, ulong off, ulong size)
+        {
+            var p = shoff + index * 64;
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(p), nameOffsets[index]);
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(p + 4), type);
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(p + 8), flags);
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(p + 16), addr);
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(p + 24), off);
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(p + 32), size);
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(p + 48), 1);
+        }
+        Section(1, 1, 2, tableAddress, fileOffset, (ulong)rodata.Length);
+        Section(2, 3, 0, 0, shstrtabOffset, (ulong)shstr.Count);
+        return ImageDocument.Parse(bytes);
     }
 
 }
