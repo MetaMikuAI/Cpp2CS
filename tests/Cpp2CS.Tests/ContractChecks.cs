@@ -80,6 +80,7 @@ internal static class ContractChecks
         IndirectCallChecks.Run(check);
         FoldedCallChecks.Run(check);
         Win64ExceptionChecks.Run(check);
+        SemanticHelperProviderChecks.Run(check);
         return check.Finish("平台合同");
     }
 

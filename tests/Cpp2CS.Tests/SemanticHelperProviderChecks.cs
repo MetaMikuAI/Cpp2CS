@@ -1,0 +1,567 @@
+using System.Buffers.Binary;
+using System.Text;
+using Cpp2CS.Facts;
+using Cpp2CS.Front.X64;
+using Cpp2CS.Image;
+using Cpp2CS.Ir;
+using Cpp2CS.Machine.Flow;
+
+namespace Cpp2CS.Tests;
+
+/// <summary>无符号 IR 语义 helper 识别的白盒正反例。</summary>
+internal static class SemanticHelperProviderChecks
+{
+    private sealed class StubCodeMap(ImageDocument image, params CodeFunction[] list) : ICodeMap
+    {
+        private readonly Dictionary<ulong, CodeFunction> byStart = list.ToDictionary(f => f.Start);
+        private readonly Dictionary<ulong, int> indices = list.Select((f, i) => (f.Start, i)).ToDictionary(p => p.Start, p => p.i);
+
+        public ImageDocument Image => image;
+        public IReadOnlyList<CodeFunction> Functions => list;
+        public IReadOnlyList<(ImageSection Section, ReadOnlyMemory<byte> Bytes)> CodeSections => [];
+        public IReadOnlyDictionary<ulong, ErratumPatch> Patches => new Dictionary<ulong, ErratumPatch>();
+        public IReadOnlyList<CodeGap> Gaps => [];
+        public IReadOnlyList<string> FdeSkipped => [];
+        public IReadOnlyDictionary<ulong, string> ReferencedWithoutFde => new Dictionary<ulong, string>();
+        public int IndexOf(ulong address) => list.FirstOrDefault(f => f.Contains(address)) is { } fn ? indices[fn.Start] : -1;
+        public CodeFunction? At(ulong address) => list.FirstOrDefault(f => f.Contains(address));
+        public bool IsEntry(ulong address) => byStart.ContainsKey(address);
+        public int EntryIndex(ulong address) => indices.GetValueOrDefault(address, -1);
+        public uint? Word(ulong pc) => null;
+        public CodeRegion RegionOf(ulong address) => At(address)?.Region ?? CodeRegion.Other;
+    }
+
+    private sealed class EmptyScan(ICodeMap map) : ICodeScan
+    {
+        public ICodeMap Map => map;
+        public IReadOnlyList<CodeRef> All => [];
+        public IReadOnlyList<(ulong Site, ulong Target)> EscapingConditionals => [];
+        public ReadOnlySpan<CodeRef> Of(int function) => [];
+        public FunctionShape ShapeOf(int function) => new(0, 0, 1, 0);
+    }
+
+    private sealed class StubX64Machine : IMachine
+    {
+        private readonly Dictionary<ulong, Stmt[]> program;
+        public StubX64Machine(ImageDocument image, Dictionary<ulong, Stmt[]> program)
+        {
+            Image = image;
+            this.program = program;
+            Convention = X64Machine.CreateSysVConvention();
+            Exceptions = new StandardExceptionContract(new ExceptionEntryAbi(Convention.IntegerResults[0], Convention.IntegerArguments[2]));
+        }
+
+        public Architecture Architecture => Architecture.X64;
+        public ImageDocument Image { get; }
+        public CallingConvention Convention { get; }
+        public IExceptionContract Exceptions { get; }
+        public IStackGuardContract StackGuard => NullStackGuardContract.Instance;
+        public bool HasGlobalDataReference(ulong start, ulong end) => false;
+
+        public int Lift(ulong address, List<Stmt> output)
+        {
+            if (!program.TryGetValue(address, out var stmts)) return 0;
+            output.AddRange(stmts);
+            return 4;
+        }
+    }
+
+    public static void Run(Assertions check)
+    {
+        InitMetadataAndFenceCases(check);
+        WriteBarrierContractCases(check);
+        ThinWrapperHeapRejectionCase(check);
+        NullCheckAndExceptionClosureCases(check);
+        LeafAndAtomicReferenceCases(check);
+    }
+
+    private static void InitMetadataAndFenceCases(Assertions check)
+    {
+        var conv = X64Machine.CreateSysVConvention();
+        var arg0 = conv.IntegerArguments[0];
+        var ret = conv.IntegerResults[0];
+        var image = BuildElfImage([]);
+
+        // 0x2000: 含 LShr(..., 29) 与写 *arg0 的元数据槽解码实现（直接返回指针）。
+        // 0x2010: void 包装：direct 调用 0x2020 (-> tail 0x2000)，随后 Fence(FullMemory) 与 Return。
+        // 0x2030: 含同样解码逻辑但调用点前无解码槽引用（slotCalls == 0），反例不应识别为 InitMetadata。
+        var program = new Dictionary<ulong, Stmt[]>
+        {
+            [0x2000] =
+            [
+                new Assign(0x2000, Storage.Temp(0), new Load(new Read(arg0, 64), 64)),
+                new Assign(0x2004, Storage.Temp(1), new Binary(BinOp.LShr, new Read(Storage.Temp(0), 64), Expr.C(29, 64), 64)),
+                new Store(0x2008, new Read(arg0, 64), new Read(Storage.Temp(1), 64)),
+                new Assign(0x200c, ret, new Read(Storage.Temp(1), 64)),
+                new Return(0x200e),
+            ],
+            [0x2010] =
+            [
+                new Call(0x2010, CallKind.Direct, Expr.C(0x2020, 64)),
+                new Fence(0x2014, FenceKind.FullMemory, "mfence"),
+                new Return(0x2018),
+            ],
+            [0x2020] =
+            [
+                new Call(0x2020, CallKind.Tail, Expr.C(0x2000, 64)),
+            ],
+            [0x2030] =
+            [
+                new Assign(0x2030, Storage.Temp(0), new Load(new Read(arg0, 64), 64)),
+                new Assign(0x2034, Storage.Temp(1), new Binary(BinOp.LShr, new Read(Storage.Temp(0), 64), Expr.C(29, 64), 64)),
+                new Store(0x2038, new Read(arg0, 64), new Read(Storage.Temp(1), 64)),
+                new Assign(0x203c, ret, new Read(Storage.Temp(1), 64)),
+                new Return(0x203e),
+            ],
+        };
+
+        var map = new StubCodeMap(image,
+            Fn(0x2000, 0x2010), Fn(0x2010, 0x201c), Fn(0x2020, 0x2024), Fn(0x2030, 0x2040));
+        var provider = SemanticHelperProvider.Identify(
+            new StubX64Machine(image, program),
+            map,
+            new EmptyScan(map),
+            new Dictionary<ulong, int> { [0x2000] = 10, [0x2010] = 20, [0x2030] = 5 },
+            new Dictionary<ulong, int> { [0x2000] = 10, [0x2010] = 20 },
+            RuntimeLayoutTable.Get(TargetAbi.Itanium));
+
+        var directInit = provider.At(0x2000);
+        check.True(directInit is { Kind: HelperKind.InitMetadata, ReturnsInitializedMetadata: true },
+            "直接返回解码结果的 InitMetadata 标记 ReturnsInitializedMetadata = true");
+
+        var voidInit = provider.At(0x2010);
+        check.True(voidInit is { Kind: HelperKind.InitMetadata, ReturnsInitializedMetadata: false },
+            "先调两跳实现、再执行 FullMemory 屏障并返回的包装标记 ReturnsInitializedMetadata = false");
+
+        var noSlot = provider.At(0x2030);
+        check.True(noSlot is { Kind: HelperKind.Unknown },
+            "反例：调用点前无元数据槽引用的令牌解码函数不识别为 InitMetadata");
+    }
+
+    private static void WriteBarrierContractCases(Assertions check)
+    {
+        var conv = X64Machine.CreateSysVConvention();
+        var arg0 = conv.IntegerArguments[0];
+        var arg1 = conv.IntegerArguments[1];
+        var arg2 = conv.IntegerArguments[2];
+        var image = BuildElfImage([("il2cpp_gc_wbarrier_set_field", 0x2100)]);
+
+        // 0x2100 -> 0x2110 ([arg0]=arg1; tail 0x2120 卡表终端)
+        // 0x2130: Il2CppCodeGenWriteBarrier (arg0 -> 0x2120)
+        // 0x2140: Il2CppCodeGenWriteBarrierForClass (arg1 -> 0x2120)
+        // 0x2150: il2cpp_codegen_wbarrier_set_field wrapper (arg1, arg2 -> 0x2110)
+        var program = new Dictionary<ulong, Stmt[]>
+        {
+            [0x2100] = [new Call(0x2100, CallKind.Tail, Expr.C(0x2110, 64))],
+            [0x2110] =
+            [
+                new Store(0x2110, new Read(arg0, 64), new Read(arg1, 64)),
+                new Call(0x2114, CallKind.Tail, Expr.C(0x2120, 64)),
+            ],
+            [0x2120] = [new Return(0x2120)],
+            [0x2130] = [new Call(0x2130, CallKind.Tail, Expr.C(0x2120, 64))],
+            [0x2140] =
+            [
+                new Assign(0x2140, arg0, new Read(arg1, 64)),
+                new Call(0x2144, CallKind.Tail, Expr.C(0x2120, 64)),
+            ],
+            [0x2150] =
+            [
+                new Assign(0x2150, arg0, new Read(arg1, 64)),
+                new Assign(0x2154, arg1, new Read(arg2, 64)),
+                new Call(0x2158, CallKind.Tail, Expr.C(0x2110, 64)),
+            ],
+        };
+
+        var map = new StubCodeMap(image,
+            Fn(0x2100, 0x2104), Fn(0x2110, 0x2118), Fn(0x2120, 0x2124),
+            Fn(0x2130, 0x2134), Fn(0x2140, 0x2148), Fn(0x2150, 0x215c));
+        var provider = SemanticHelperProvider.Identify(
+            new StubX64Machine(image, program),
+            map,
+            new EmptyScan(map),
+            new Dictionary<ulong, int> { [0x2130] = 5, [0x2140] = 5, [0x2150] = 5 },
+            new Dictionary<ulong, int>(),
+            RuntimeLayoutTable.Get(TargetAbi.Itanium));
+
+        check.True(provider.At(0x2130) is { Kind: HelperKind.WriteBarrier, Barrier: { Destination: 0, StoredValue: null } },
+            "纯通知写屏障精确还原 WriteBarrierContract(0, null)");
+        check.True(provider.At(0x2140) is { Kind: HelperKind.WriteBarrier, Barrier: { Destination: 1, StoredValue: null } },
+            "ForClass 写屏障转发 arg1 到卡表终端时契约 Destination = 1（而非 0）");
+        check.True(provider.At(0x2150) is { Kind: HelperKind.WriteBarrier, Barrier: { Destination: 1, StoredValue: 2 } },
+            "wbarrier_set_field (arg1, arg2) 写屏障精确还原 WriteBarrierContract(1, 2)");
+    }
+
+    private static void ThinWrapperHeapRejectionCase(Assertions check)
+    {
+        var conv = X64Machine.CreateSysVConvention();
+        var arg0 = conv.IntegerArguments[0];
+        var arg1 = conv.IntegerArguments[1];
+        var ret = conv.IntegerResults[0];
+        var image = BuildElfImage([("il2cpp_value_box", 0x2200)]);
+
+        // 0x2210: 类似 Array::GetValueImpl，读取 [arg0] 并计算新参数后尾调 il2cpp_value_box，
+        // 必须被瘦包装链拒绝，不能误标为 Box。
+        var program = new Dictionary<ulong, Stmt[]>
+        {
+            [0x2200] = [new Return(0x2200)],
+            [0x2210] =
+            [
+                new Assign(0x2210, Storage.Temp(0), new Load(new Read(arg0, 64), 64)),
+                new Branch(0x2210, new Compare(Cond.Eq, new Read(Storage.Temp(0), 64), Expr.C(0, 64)), 0x2220, 0x2214),
+            ],
+            [0x2214] =
+            [
+                new Assign(0x2214, arg0, new Load(new Binary(BinOp.Add, new Read(Storage.Temp(0), 64), Expr.C(0x40, 64), 64), 64)),
+                new Assign(0x2215, arg1, new Binary(BinOp.Add, new Read(arg0, 64), Expr.C(0x20, 64), 64)),
+                new Call(0x2216, CallKind.Tail, Expr.C(0x2200, 64)),
+            ],
+            [0x2220] = [new Assign(0x2220, ret, Expr.C(0, 64)), new Return(0x2222)],
+        };
+
+        var map = new StubCodeMap(image, Fn(0x2200, 0x2204), Fn(0x2210, 0x2224));
+        var provider = SemanticHelperProvider.Identify(
+            new StubX64Machine(image, program),
+            map,
+            new EmptyScan(map),
+            new Dictionary<ulong, int> { [0x2200] = 5, [0x2210] = 5 },
+            new Dictionary<ulong, int>(),
+            RuntimeLayoutTable.Get(TargetAbi.Itanium));
+
+        check.True(provider.At(0x2200) is { Kind: HelperKind.Box }, "直接导出 il2cpp_value_box 识别为 Box");
+        check.True(provider.At(0x2210) is { Kind: HelperKind.Unknown },
+            "反例：读取输入字段并重算实参后调用 il2cpp_value_box 的内部调用不被瘦包装误判为 Box");
+    }
+
+    private static void NullCheckAndExceptionClosureCases(Assertions check)
+    {
+        var conv = X64Machine.CreateSysVConvention();
+        var arg0 = conv.IntegerArguments[0];
+        var arg1 = conv.IntegerArguments[1];
+        var sp = conv.StackPointer;
+        var ret = conv.IntegerResults[0];
+        var layout = RuntimeLayoutTable.Get(TargetAbi.Itanium);
+
+        var image = BuildElfImageWithImports(
+            [("il2cpp_raise_exception", 0x2300, false)],
+            ("System", 0x1000),
+            ("NullReferenceException", 0x1020),
+            ("OverflowException", 0x1040),
+            ("TypeLoadException", 0x1060),
+            ("InvalidCastException", 0x1080),
+            ("__cxa_throw", 0x23f0, IsImport: true));
+
+        // 0x2300: il2cpp_raise_exception -> 0x2304 raiseImpl (调用 __cxa_throw，不返回)
+        // 0x2310: Throw(System.NullReferenceException)
+        // 0x2320: NullCheck（在零分支包含帧槽保存 Store 后调用 0x2310）
+        // 0x2330: GetException(System.OverflowException)（单块会返回包装调 0x2338）
+        // 0x2340: InitRgctxFromCodegenSlow 反例（调用 0x2348 同时读取 MethodRgctxData 与 MethodGenericMethod，且深层含 TypeLoadException）
+        // 0x2350: 深层 2 跳泄漏反例（如 Enum::get_value，自身 2 块且第 2 跳才含 TypeLoadException，不应判为 GetException）
+        // 0x2360: 非空抛 InvalidCastException 的 NullCheck 反例
+        var program = new Dictionary<ulong, Stmt[]>
+        {
+            [0x23f0] = [],
+            [0x2300] = [new Call(0x2300, CallKind.Tail, Expr.C(0x2304, 64))],
+            [0x2304] = [new Call(0x2304, CallKind.Direct, Expr.C(0x23f0, 64))],
+            [0x2310] =
+            [
+                new Assign(0x2310, arg0, Expr.C(0x1000, 64)),
+                new Assign(0x2312, arg1, Expr.C(0x1020, 64)),
+                new Call(0x2314, CallKind.Direct, Expr.C(0x2338, 64)),
+                new Assign(0x2316, arg0, new Read(ret, 64)),
+                new Call(0x2318, CallKind.Direct, Expr.C(0x2304, 64)),
+            ],
+            [0x2320] =
+            [
+                new Branch(0x2320, new Compare(Cond.Eq, new Read(arg0, 64), Expr.C(0, 64)), 0x2328, 0x2324),
+            ],
+            [0x2324] = [new Return(0x2324)],
+            [0x2328] =
+            [
+                new Assign(0x2328, Storage.Temp(0), new Binary(BinOp.Sub, new Read(sp, 64), Expr.C(8, 64), 64)),
+                new Assign(0x2329, sp, new Read(Storage.Temp(0), 64)),
+                new Store(0x232a, new Read(Storage.Temp(0), 64), new Read(arg0, 64)),
+                new Call(0x232b, CallKind.Direct, Expr.C(0x2310, 64)),
+            ],
+            [0x2330] =
+            [
+                new Assign(0x2330, arg0, Expr.C(0x1000, 64)),
+                new Assign(0x2332, arg1, Expr.C(0x1040, 64)),
+                new Call(0x2334, CallKind.Tail, Expr.C(0x2338, 64)),
+            ],
+            [0x2338] = [new Assign(0x2338, ret, Expr.C(0x1234, 64)), new Return(0x233a)],
+            [0x2340] =
+            [
+                new Call(0x2340, CallKind.Direct, Expr.C(0x2348, 64)),
+                new Return(0x2344),
+            ],
+            [0x2348] =
+            [
+                new Assign(0x2348, Storage.Temp(0), new Load(new Binary(BinOp.Add, new Read(arg0, 64), Expr.C((ulong)layout.MethodRgctxData, 64), 64), 64)),
+                new Assign(0x234a, Storage.Temp(1), new Load(new Binary(BinOp.Add, new Read(arg0, 64), Expr.C((ulong)layout.MethodGenericMethod, 64), 64), 64)),
+                new Assign(0x234b, arg1, new Binary(BinOp.Add, new Read(Storage.Temp(0), 64), new Read(Storage.Temp(1), 64), 64)),
+                new Call(0x234c, CallKind.Direct, Expr.C(0x2358, 64)),
+                new Return(0x234e),
+            ],
+            [0x2350] =
+            [
+                new Call(0x2350, CallKind.Direct, Expr.C(0x2354, 64)),
+                new Return(0x2352),
+            ],
+            [0x2354] =
+            [
+                new Call(0x2354, CallKind.Direct, Expr.C(0x2358, 64)),
+                new Return(0x2356),
+            ],
+            [0x2358] =
+            [
+                new Assign(0x2358, arg0, Expr.C(0x1000, 64)),
+                new Assign(0x235a, arg1, Expr.C(0x1060, 64)),
+                new Call(0x235c, CallKind.Tail, Expr.C(0x2338, 64)),
+            ],
+            [0x2360] =
+            [
+                new Branch(0x2360, new Compare(Cond.Eq, new Read(arg0, 64), Expr.C(0, 64)), 0x2368, 0x2364),
+            ],
+            [0x2364] = [new Return(0x2364)],
+            [0x2368] = [new Call(0x2368, CallKind.Direct, Expr.C(0x2370, 64))],
+            [0x2370] =
+            [
+                new Assign(0x2370, arg0, Expr.C(0x1000, 64)),
+                new Assign(0x2372, arg1, Expr.C(0x1080, 64)),
+                new Call(0x2374, CallKind.Direct, Expr.C(0x2304, 64)),
+            ],
+        };
+
+        var map = new StubCodeMap(image,
+            new CodeFunction(0x23f0, 0x23f4, CodeRegion.Plt, BoundaryEvidence.EhFrame) { Import = "__cxa_throw" },
+            Fn(0x2300, 0x2304), Fn(0x2304, 0x2308), Fn(0x2310, 0x231c), Fn(0x2320, 0x2330),
+            Fn(0x2330, 0x2334), Fn(0x2338, 0x233c), Fn(0x2340, 0x2344), Fn(0x2348, 0x234c),
+            Fn(0x2350, 0x2354), Fn(0x2354, 0x2358), Fn(0x2358, 0x235c),
+            Fn(0x2360, 0x2370), Fn(0x2370, 0x2374));
+        var provider = SemanticHelperProvider.Identify(
+            new StubX64Machine(image, program),
+            map,
+            new EmptyScan(map),
+            new Dictionary<ulong, int> { [0x2310] = 5, [0x2320] = 5, [0x2330] = 5, [0x2340] = 5, [0x2350] = 5, [0x2360] = 5 },
+            new Dictionary<ulong, int>(),
+            layout);
+
+        check.True(provider.At(0x2310) is { Kind: HelperKind.Throw, Detail: "System.NullReferenceException" },
+            "不返回且到达 il2cpp_raise_exception 的包装识别为 Throw(System.NullReferenceException)");
+        check.True(provider.At(0x2320) is { Kind: HelperKind.NullCheck },
+            $"零分支含栈帧溢出写后调用 Throw(NRE) 的 3 块检查函数识别为 NullCheck（实际：{provider.At(0x2320)}）");
+        check.True(provider.At(0x2330) is { Kind: HelperKind.GetException, Detail: "System.OverflowException" },
+            "会返回且 1 跳内构造 OverflowException 而不调用抛出终端识别为 GetException(System.OverflowException)");
+        check.True(provider.At(0x2340) is { Kind: HelperKind.Unknown },
+            "反例：触及 MethodRgctxData 与 MethodGenericMethod 的 RGCTX 慢路径不误标为 GetException");
+        check.True(provider.At(0x2350) is { Kind: HelperKind.Unknown },
+            "反例：仅在 2 跳深层才出现异常字符串的函数不误标为 GetException");
+        check.True(provider.At(0x2360) is { Kind: HelperKind.Unknown },
+            $"反例：零分支调用 InvalidCastException 而非 NullReferenceException 不识别为 NullCheck（实际：{provider.At(0x2360)}）");
+    }
+
+    private static void LeafAndAtomicReferenceCases(Assertions check)
+    {
+        var conv = X64Machine.CreateSysVConvention();
+        var arg0 = conv.IntegerArguments[0];
+        var arg1 = conv.IntegerArguments[1];
+        var arg2 = conv.IntegerArguments[2];
+        var ret = conv.IntegerResults[0];
+        var layout = RuntimeLayoutTable.Get(TargetAbi.Itanium);
+        var image = BuildElfImage([("il2cpp_gc_wbarrier_set_field", 0x2400)]);
+
+        // 0x2400 -> 0x2404 ([arg0]=arg1; tail 0x2408 卡表终端)
+        // 0x2410: MemoryBarrier (Fence + Return)
+        // 0x2420 -> 0x2428: FieldAddress（读取 FieldOffset + FieldParent + ClassByvalArg+8）
+        // 0x2440: CompareExchangeReference (OrderedAccess Stored=Select + cardMark)
+        // 0x2450: ExchangeReference (OrderedAccess Stored=arg1 + cardMark)
+        var baseAddr = new Binary(BinOp.Add, new Read(arg0, 64), new Cpp2CS.Ir.Convert(ConvKind.SignExtend, new Load(new Binary(BinOp.Add, new Read(arg1, 64), Expr.C((ulong)layout.FieldOffset, 64), 64), 32), 64), 64);
+        var parentPtr = Storage.Temp(10);
+        var byvalBits = new Load(new Binary(BinOp.Add, new Read(parentPtr, 64), Expr.C((ulong)(layout.ClassByvalArg + 8), 64), 64), 32);
+
+        var program = new Dictionary<ulong, Stmt[]>
+        {
+            [0x2400] = [new Call(0x2400, CallKind.Tail, Expr.C(0x2404, 64))],
+            [0x2404] =
+            [
+                new Store(0x2404, new Read(arg0, 64), new Read(arg1, 64)),
+                new Call(0x2405, CallKind.Tail, Expr.C(0x2408, 64)),
+            ],
+            [0x2408] = [new Return(0x2408)],
+            [0x2410] =
+            [
+                new Fence(0x2410, FenceKind.FullMemory, "lock or"),
+                new Return(0x2414),
+            ],
+            [0x2420] = [new Call(0x2420, CallKind.Tail, Expr.C(0x2428, 64))],
+            [0x2428] =
+            [
+                new Assign(0x2428, parentPtr, new Load(new Binary(BinOp.Add, new Read(arg1, 64), Expr.C((ulong)layout.FieldParent, 64), 64), 64)),
+                new Assign(0x242a, Storage.Temp(11), baseAddr),
+                new Assign(0x242c, ret, new Select(
+                    new Compare(Cond.Sge, byvalBits, Expr.C(0, 32)),
+                    new Read(Storage.Temp(11), 64),
+                    new Binary(BinOp.Add, new Read(Storage.Temp(11), 64), Expr.C(unchecked((ulong)(-layout.ObjectHeaderSize)), 64), 64),
+                    64)),
+                new Return(0x242e),
+            ],
+            [0x2440] =
+            [
+                new OrderedAccess(0x2440, new Read(arg0, 64), 64, MemoryOrder.AcquireRCsc, null, Storage.Temp(20)),
+                new OrderedAccess(0x2441, new Read(arg0, 64), 64, MemoryOrder.Release,
+                    new Select(new Compare(Cond.Eq, new Read(arg2, 64), new Read(Storage.Temp(20), 64)), new Read(arg1, 64), new Read(Storage.Temp(20), 64), 64),
+                    null),
+                new Call(0x2444, CallKind.Direct, Expr.C(0x2408, 64)),
+                new Return(0x2448),
+            ],
+            [0x2450] =
+            [
+                new OrderedAccess(0x2450, new Read(arg0, 64), 64, MemoryOrder.AcquireRCsc, null, Storage.Temp(21)),
+                new OrderedAccess(0x2451, new Read(arg0, 64), 64, MemoryOrder.Release, new Read(arg1, 64), null),
+                new Call(0x2454, CallKind.Direct, Expr.C(0x2408, 64)),
+                new Return(0x2458),
+            ],
+            [0x2460] =
+            [
+                new OrderedAccess(0x2460, new Read(arg0, 64), 64, MemoryOrder.AcquireRCsc, null, Storage.Temp(22)),
+                new OrderedAccess(0x2461, new Read(arg0, 64), 64, MemoryOrder.Release, new Read(arg1, 64), null),
+                new Call(0x2464, CallKind.Tail, Expr.C(0x2408, 64)),
+            ],
+        };
+
+        var map = new StubCodeMap(image,
+            Fn(0x2400, 0x2404), Fn(0x2404, 0x2408), Fn(0x2408, 0x240c),
+            Fn(0x2410, 0x2418), Fn(0x2420, 0x2424), Fn(0x2428, 0x2432),
+            Fn(0x2440, 0x244c), Fn(0x2450, 0x245c), Fn(0x2460, 0x2468));
+        var provider = SemanticHelperProvider.Identify(
+            new StubX64Machine(image, program),
+            map,
+            new EmptyScan(map),
+            new Dictionary<ulong, int> { [0x2410] = 5, [0x2420] = 5, [0x2440] = 5, [0x2450] = 5, [0x2460] = 5 },
+            new Dictionary<ulong, int>(),
+            layout);
+
+        check.True(provider.At(0x2410) is { Kind: HelperKind.MemoryBarrier },
+            "FullMemory 屏障 + Return 叶函数识别为 MemoryBarrier");
+        check.True(provider.At(0x2420) is { Kind: HelperKind.FieldAddress },
+            "透传包装到 FieldOffset/FieldParent/ClassByvalArg+8 叶计算函数识别为 FieldAddress");
+        check.True(provider.At(0x2440) is { Kind: HelperKind.CompareExchangeReference },
+            "Select 写回的有序访存 + 卡表通知识别为 CompareExchangeReference");
+        check.True(provider.At(0x2450) is { Kind: HelperKind.ExchangeReference },
+            "无条件写回的有序访存 + 卡表通知识别为 ExchangeReference");
+        check.True(provider.At(0x2460) is { Kind: HelperKind.Unknown },
+            "反例：尾调用卡表通知的原子交换（InternalCall 形态）不误标为 ExchangeReference");
+    }
+
+    private static CodeFunction Fn(ulong start, ulong end) =>
+        new(start, end, CodeRegion.Runtime, BoundaryEvidence.EhFrame);
+
+    private static ImageDocument BuildElfImage(
+        (string Name, ulong Address)[] exports,
+        params (string Text, uint Address)[] roStrings) =>
+        BuildElfImageCore(exports.Select(e => (e.Name, e.Address, false)).ToArray(), roStrings);
+
+    private static ImageDocument BuildElfImageWithImports(
+        (string Name, ulong Address, bool IsImport)[] symbols,
+        params object[] items)
+    {
+        var symList = symbols.ToList();
+        var roList = new List<(string Text, uint Address)>();
+        foreach (var item in items)
+        {
+            if (item is ValueTuple<string, int> ro) roList.Add((ro.Item1, (uint)ro.Item2));
+            else if (item is ValueTuple<string, uint> rou) roList.Add(rou);
+            else if (item is ValueTuple<string, int, bool> sym) symList.Add((sym.Item1, (ulong)sym.Item2, sym.Item3));
+        }
+        return BuildElfImageCore(symList.ToArray(), roList.ToArray());
+    }
+
+    private static ImageDocument BuildElfImageCore(
+        (string Name, ulong Address, bool IsImport)[] symbols,
+        (string Text, uint Address)[] roStrings)
+    {
+        const int shoff = 0x180, shstrtabOffset = 0x300, dynstrOffset = 0x400, dynsymOffset = 0x600, rodataOffset = 0x1000;
+        var bytes = new byte[0x1400];
+        var b = bytes.AsSpan();
+
+        var strings = new List<byte> { 0 };
+        var entries = new List<(uint NameOff, ulong Value, ushort Shndx, byte Info)>();
+        foreach (var (name, addr, isImport) in symbols)
+        {
+            var off = (uint)strings.Count;
+            strings.AddRange(Encoding.ASCII.GetBytes(name));
+            strings.Add(0);
+            entries.Add((off, isImport ? 0UL : addr, (ushort)(isImport ? 0 : 1), (byte)(isImport ? 0x12 : 0x12)));
+        }
+
+        var shNames = new List<byte> { 0 };
+        uint AddShName(string text)
+        {
+            var off = (uint)shNames.Count;
+            shNames.AddRange(Encoding.ASCII.GetBytes(text));
+            shNames.Add(0);
+            return off;
+        }
+        var rodataName = AddShName(".rodata");
+        var dynstrName = AddShName(".dynstr");
+        var dynsymName = AddShName(".dynsym");
+        var shstrtabName = AddShName(".shstrtab");
+
+        bytes[0] = 0x7f; bytes[1] = (byte)'E'; bytes[2] = (byte)'L'; bytes[3] = (byte)'F';
+        bytes[4] = 2; bytes[5] = 1; bytes[6] = 1;
+        BinaryPrimitives.WriteUInt16LittleEndian(b[16..], 3); // ET_DYN
+        BinaryPrimitives.WriteUInt16LittleEndian(b[18..], 62); // EM_X86_64
+        BinaryPrimitives.WriteUInt32LittleEndian(b[20..], 1);
+        BinaryPrimitives.WriteUInt64LittleEndian(b[32..], 64); // e_phoff
+        BinaryPrimitives.WriteUInt64LittleEndian(b[40..], shoff);
+        BinaryPrimitives.WriteUInt16LittleEndian(b[52..], 64); // e_ehsize
+        BinaryPrimitives.WriteUInt16LittleEndian(b[54..], 56); // e_phentsize
+        BinaryPrimitives.WriteUInt16LittleEndian(b[56..], 1); // e_phnum
+        BinaryPrimitives.WriteUInt16LittleEndian(b[58..], 64); // e_shentsize
+        BinaryPrimitives.WriteUInt16LittleEndian(b[60..], 5); // e_shnum
+        BinaryPrimitives.WriteUInt16LittleEndian(b[62..], 4); // e_shstrndx
+
+        // PT_LOAD covering [0, bytes.Length)
+        BinaryPrimitives.WriteUInt32LittleEndian(b[64..], 1);
+        BinaryPrimitives.WriteUInt32LittleEndian(b[68..], 5);
+        BinaryPrimitives.WriteUInt64LittleEndian(b[96..], (ulong)bytes.Length);
+        BinaryPrimitives.WriteUInt64LittleEndian(b[104..], (ulong)bytes.Length);
+        BinaryPrimitives.WriteUInt64LittleEndian(b[112..], 0x1000);
+
+        strings.ToArray().CopyTo(bytes, dynstrOffset);
+        shNames.ToArray().CopyTo(bytes, shstrtabOffset);
+        for (var i = 0; i < entries.Count; i++)
+        {
+            var sym = dynsymOffset + (i + 1) * 24;
+            BinaryPrimitives.WriteUInt32LittleEndian(b[sym..], entries[i].NameOff);
+            bytes[sym + 4] = entries[i].Info;
+            BinaryPrimitives.WriteUInt16LittleEndian(b[(sym + 6)..], entries[i].Shndx);
+            BinaryPrimitives.WriteUInt64LittleEndian(b[(sym + 8)..], entries[i].Value);
+            BinaryPrimitives.WriteUInt64LittleEndian(b[(sym + 16)..], 4);
+        }
+
+        foreach (var (text, addr) in roStrings)
+            Encoding.ASCII.GetBytes(text + "\0").CopyTo(b[(int)addr..]);
+
+        void WriteSectionHeader(int index, uint shName, uint shType, ulong shFlags, ulong addr, ulong off, ulong size, uint link = 0, ulong entsize = 0)
+        {
+            var s = bytes.AsSpan(shoff + index * 64);
+            BinaryPrimitives.WriteUInt32LittleEndian(s[0..], shName);
+            BinaryPrimitives.WriteUInt32LittleEndian(s[4..], shType);
+            BinaryPrimitives.WriteUInt64LittleEndian(s[8..], shFlags);
+            BinaryPrimitives.WriteUInt64LittleEndian(s[16..], addr);
+            BinaryPrimitives.WriteUInt64LittleEndian(s[24..], off);
+            BinaryPrimitives.WriteUInt64LittleEndian(s[32..], size);
+            BinaryPrimitives.WriteUInt32LittleEndian(s[40..], link);
+            BinaryPrimitives.WriteUInt64LittleEndian(s[56..], entsize);
+        }
+
+        WriteSectionHeader(1, rodataName, 1, 2, rodataOffset, rodataOffset, 0x400);
+        WriteSectionHeader(2, dynstrName, 3, 2, dynstrOffset, dynstrOffset, (ulong)strings.Count);
+        WriteSectionHeader(3, dynsymName, 11, 2, dynsymOffset, dynsymOffset, (ulong)((entries.Count + 1) * 24), link: 2, entsize: 24);
+        WriteSectionHeader(4, shstrtabName, 3, 0, 0, shstrtabOffset, (ulong)shNames.Count);
+
+        return ImageDocument.Parse(bytes);
+    }
+}
