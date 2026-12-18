@@ -24,7 +24,33 @@ internal static class FactCallSignatures
     /// 接口慢路径(obj, klass, slot) → VirtualInvokeData*；il2cpp_raise_exception(ex, lastManagedFrame)；Rethrow(ex)；
     /// InitMethodRgctx(method) → method；dmb 屏障无参数。其余 helper 退回保守约定。
     /// </summary>
-    private static CallSignature? Helper(RuntimeHelper helper) => helper.Kind switch
+    private static CallSignature? Helper(BaseFacts facts, RuntimeHelper helper)
+    {
+        if (facts.Machine.Architecture == Cpp2CS.Model.Architecture.Arm64)
+            return Arm64Helper(helper);
+        var convention = facts.Abi.Convention;
+        if (helper.Kind == HelperKind.Import)
+            return facts.Machine.PlatformImports.ImportSignature(helper.Detail ?? "", convention);
+        if (helper.Kind == HelperKind.WriteBarrier)
+            return new(helper.Barrier?.Arguments(convention) ?? [convention.IntegerArguments[0], convention.IntegerArguments[1]], [], "helper");
+        if (helper.Prototype is { } explicitPrototype)
+            return convention.PrototypeSignature(explicitPrototype);
+        var prototype = helper.Kind switch
+        {
+            HelperKind.NewArray or HelperKind.NewArrayFull => new HelperPrototype(OpKind.NewArray, 2, true),
+            HelperKind.Unbox => new HelperPrototype(OpKind.Unbox, 1, true),
+            HelperKind.Raise => new HelperPrototype(OpKind.Throw, 2, false),
+            HelperKind.ConstrainedCall => new HelperPrototype(null, 6, false, "constrained-call"),
+            HelperKind.GenericVirtualResolver => new HelperPrototype(null, 2, true),
+            HelperKind.ReferenceOrContainsReferences => new HelperPrototype(null, 1, true),
+            HelperKind.VirtualMethodLookup => new HelperPrototype(null, 2, true),
+            HelperKind.StringNew => new HelperPrototype(null, 2, true),
+            _ => HelperPrototypes.Fixed(helper.Kind, helper.Detail, helper.ReturnsInitializedMetadata),
+        };
+        return prototype is null ? null : convention.PrototypeSignature(prototype);
+    }
+
+    private static CallSignature? Arm64Helper(RuntimeHelper helper) => helper.Kind switch
     {
         // vm::MetadataCache::InitializeRuntimeMetadata(uintptr_t*) 返回槽位初始化之后的值；两个包装都保留 x0（一个加 dmb 后返回，一个直接尾调用）
         HelperKind.InitMetadata => new([X(0)], [X(0)], "helper"),
@@ -87,7 +113,7 @@ internal static class FactCallSignatures
             signature = new(identity.Abi.Reads, identity.Abi.Results, "inferred-definition") { MethodInfo = identity.Abi.MethodInfo?.Register };
         else if (facts.InternalCalls.At(target) is { Length: > 0 } internalCalls && InternalCall(abi, internalCalls) is { } internalSignature)
             signature = internalSignature;
-        else if (facts.Helpers.At(target) is { } helper) signature = Helper(helper);
+        else if (facts.Helpers.At(target) is { } helper) signature = Helper(facts, helper);
         else
         {
             foreach (var entry in facts.EntriesAt(target))
@@ -95,7 +121,12 @@ internal static class FactCallSignatures
                 if (entry.Kind == EntryKind.Invoker)
                 {
                     // void (*InvokerMethod)(Il2CppMethodPointer, const MethodInfo*, void* obj, void** args, void* returnValue)
-                    signature = new([X(0), X(1), X(2), X(3), X(4)], [], "invoker");
+                    signature = facts.Machine.Architecture == Cpp2CS.Model.Architecture.Arm64
+                        ? new([X(0), X(1), X(2), X(3), X(4)], [], "invoker")
+                        : abi.Convention.CCallSignature(
+                            [CArgKind.Integer, CArgKind.Integer, CArgKind.Integer, CArgKind.Integer, CArgKind.Integer],
+                            CArgKind.Void,
+                            "invoker");
                     break;
                 }
                 if (entry is { Method: { } method, Kind: EntryKind.Method or EntryKind.GenericMethod or EntryKind.AdjustorThunk or EntryKind.GenericAdjustorThunk }

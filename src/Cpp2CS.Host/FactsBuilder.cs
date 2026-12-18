@@ -6,7 +6,10 @@ using System.IO;
 using System.Linq;
 using Cpp2CS.Facts;
 using Cpp2CS.Front.Arm64;
+using Cpp2CS.Front.X64;
+using Cpp2CS.Image;
 using Cpp2CS.Machine.Flow;
+using Cpp2CS.Model;
 using Cpp2CS.Runtime;
 
 namespace Cpp2CS.Input
@@ -29,22 +32,69 @@ namespace Cpp2CS.Input
 
             var (model, builder) = Step("model", () => ModelBuilder.Load(binaryPath, metadataPath, options?.SymbolsFile));
             var runtimeLayout = RuntimeLayoutTable.Get(model.TargetAbi);
-            var map = Step("codemap", () => CodeMap.Build(model.Image));
-            var machine = new Arm64Machine(map);
-            var scan = Step("scan", () => CodeScan.Run(map));
-            var (registrations, problems) = Step("registrations", () => RegistrationReader.Read(model, builder.CodeRegistration, builder.MetadataRegistration));
-
             var checks = new FactChecks();
+            var (registrations, problems) = Step("registrations", () => RegistrationReader.Read(model, builder.CodeRegistration, builder.MetadataRegistration));
             checks.Add("registrations.read", "Error", registrations.Entries.Count, (IReadOnlyCollection<string>)problems,
                 $"CodeRegistration 0x{builder.CodeRegistration:x}，MetadataRegistration 0x{builder.MetadataRegistration:x}，元数据版本 {model.MetadataVersion}");
-            Step("checks.code", () => { CodeChecks.Run(checks, map, scan, registrations); return 0; });
-            var usages = Step("usages", () => UsageSlots.Build(model, map, scan));
-            usages.Check(checks, registrations);
-            var helpers = Step("helpers", () => IdentifyHelpers(map, scan, registrations, usages, checks, runtimeLayout));
-            var internalCalls = Step("internal-calls", () => InternalCallImplementations.Build(model, map, scan, helpers, registrations, machine));
-            var pinvokeCaches = Step("pinvoke-caches", () => PInvokeCacheSlots.Build(model, map, scan));
-            Step("checks.exceptions", () => { ExceptionFacts.Check(checks, map, scan, helpers); return 0; });
-            Step("checks.runtime-layout", () => { LayoutChecks.Run(checks, map, scan, helpers, runtimeLayout); return 0; });
+
+            ICodeMap map;
+            IMachine machine;
+            ICodeScan scan;
+            UsageSlots usages;
+            IHelperDirectory helpers;
+            InternalCallImplementations internalCalls;
+            PInvokeCacheSlots pinvokeCaches;
+            bool wrapperWithoutDestructor;
+            bool useArm64Patterns = false;
+
+            if (model.Image.Architecture == Architecture.Arm64)
+            {
+                var armMap = Step("codemap", () => CodeMap.Build(model.Image));
+                var armMachine = new Arm64Machine(armMap);
+                var armScan = Step("scan", () => CodeScan.Run(armMap));
+                Step("checks.code", () => { CodeChecks.Run(checks, armMap, armScan, registrations); return 0; });
+                usages = Step("usages", () => UsageSlots.Build(model, armMap, armScan));
+                usages.Check(checks, registrations);
+                helpers = Step("helpers", () => IdentifyArm64Helpers(armMap, armScan, registrations, usages, checks, runtimeLayout));
+                internalCalls = Step("internal-calls", () => InternalCallImplementations.Build(model, armMap, armScan, helpers, registrations, armMachine));
+                pinvokeCaches = Step("pinvoke-caches", () => PInvokeCacheSlots.Build(model, armMap, armScan));
+                Step("checks.exceptions", () => { ExceptionFacts.Check(checks, armMap, armScan, helpers); return 0; });
+                Step("checks.runtime-layout", () => { LayoutChecks.Run(checks, armMap, armScan, helpers, runtimeLayout); return 0; });
+                map = armMap;
+                machine = armMachine;
+                scan = armScan;
+                wrapperWithoutDestructor = ExceptionFacts.WrapperWithoutDestructor(checks);
+                useArm64Patterns = true;
+            }
+            else if (model.Image.Architecture == Architecture.X64)
+            {
+                var x64Map = Step("codemap", () => X64CodeMap.Build(model.Image));
+                var x64Machine = new X64Machine(x64Map);
+                var x64Scan = Step("scan", () => X64CodeScan.Run(x64Map));
+                Step("checks.code", () => { CodeChecks.Run(checks, x64Map, x64Scan, registrations); return 0; });
+                usages = Step("usages", () => UsageSlots.Build(model, x64Map, x64Scan));
+                usages.Check(checks, registrations);
+                helpers = Step("helpers", () => IdentifyX64Helpers(x64Map, x64Scan, registrations, checks));
+                internalCalls = Step("internal-calls", () => InternalCallImplementations.Build(model, x64Map, x64Scan, helpers, registrations, x64Machine));
+                pinvokeCaches = Step("pinvoke-caches", () => PInvokeCacheSlots.Build(model, x64Map, x64Scan));
+                if (model.Image.Format == BinaryFormat.Elf64)
+                {
+                    Step("checks.exceptions", () => { X64ExceptionFacts.Check(checks, x64Map, x64Scan, helpers); return 0; });
+                    wrapperWithoutDestructor = X64ExceptionFacts.WrapperWithoutDestructor(checks);
+                }
+                else
+                {
+                    wrapperWithoutDestructor = false;
+                }
+                map = x64Map;
+                machine = x64Machine;
+                scan = x64Scan;
+            }
+            else
+            {
+                throw new NotSupportedException($"尚未支持的架构：{model.Image.Architecture}");
+            }
+
             var layouts = new FieldLayouts(model);
             Step("layouts", () => { layouts.Check(checks); return 0; });
             var generic = registrations.Entries.Where(e => e.Kind is EntryKind.GenericMethod or EntryKind.GenericAdjustorThunk && e.Method is not null).ToArray();
@@ -52,6 +102,11 @@ namespace Cpp2CS.Input
             checks.Info("generic.fully-shared", generic.Length,
                 $"泛型方法实例代码 {generic.Length} 个，其中实参含完全共享占位类型（偏移、大小经 RGCTX 在运行时取得）的 {shared.Length} 个；" +
                 $"共享实例所属 Assembly-CSharp 类型 {shared.Count(e => e.Method!.Method.Owner.Assembly == "Assembly-CSharp.dll")} 个方法");
+            IManagedAbi abi = model.Image.Architecture == Architecture.X64
+                ? (model.Image.Format == BinaryFormat.Pe64
+                    ? new Win64ManagedAbi(layouts, model.DataLayout, machine.Convention)
+                    : new SysVManagedAbi(layouts, model.DataLayout, machine.Convention))
+                : new ManagedAbi(layouts, runtimeLayout, model.DataLayout, machine.Convention);
             var basis = new BaseFacts
             {
                 Model = model,
@@ -64,21 +119,24 @@ namespace Cpp2CS.Input
                 InternalCalls = internalCalls,
                 PInvokeCaches = pinvokeCaches,
                 Layouts = layouts,
-                RuntimeLayout = RuntimeLayoutTable.Get(model.TargetAbi),
-                Abi = new ManagedAbi(layouts, runtimeLayout, model.DataLayout, machine.Convention),
+                RuntimeLayout = runtimeLayout,
+                Abi = abi,
                 Exceptions = machine.Exceptions,
-                ExceptionWrapperWithoutDestructor = ExceptionFacts.WrapperWithoutDestructor(checks),
+                ExceptionWrapperWithoutDestructor = wrapperWithoutDestructor,
                 Patterns = NullNativeCodePatterns.Instance,
                 ShapeEvidence = NullNativeShapeEvidence.Instance,
                 Checks = checks,
                 Timings = timings,
                 Options = options ?? new(),
             };
-            basis = basis with
+            if (useArm64Patterns)
             {
-                Patterns = new Arm64CodePatterns(basis),
-                ShapeEvidence = new Arm64ShapeEvidence(basis),
-            };
+                basis = basis with
+                {
+                    Patterns = new Arm64CodePatterns(basis),
+                    ShapeEvidence = new Arm64ShapeEvidence(basis),
+                };
+            }
             var registered = new ProgramFacts(basis);
             IUnregisteredFacts inferred = EmptyFactTables.Unregistered;
             IAdjustorFacts adjustors = EmptyFactTables.Adjustors;
@@ -97,16 +155,9 @@ namespace Cpp2CS.Input
         }
 
         /// <summary>托管代码调用的、没有托管所有者的目标：运行时 helper、PLT 导入，以及 il2cpp 节中生成的无元数据函数。</summary>
-        private static IHelperDirectory IdentifyHelpers(ICodeMap map, ICodeScan scan, Registrations registrations, UsageSlots usages, FactChecks checks, RuntimeStructLayout runtimeLayout)
+        private static IHelperDirectory IdentifyArm64Helpers(ICodeMap map, ICodeScan scan, Registrations registrations, UsageSlots usages, FactChecks checks, RuntimeStructLayout runtimeLayout)
         {
-            var targets = new Dictionary<ulong, int>();
-            for (var i = 0; i < map.Functions.Count; i++)
-            {
-                if (map.Functions[i].Region != CodeRegion.Managed) continue;
-                foreach (var r in scan.Of(i))
-                    if (r.Kind is RefKind.Call or RefKind.TailCall && !registrations.ByAddress.ContainsKey(r.Target))
-                        targets[r.Target] = targets.GetValueOrDefault(r.Target) + 1;
-            }
+            var targets = CollectHelperTargets(map, scan, registrations);
             RuntimeHelpers fingerprint;
             SymbolHelperProvider? symbols = null;
             IHelperDirectory helpers;
@@ -121,6 +172,40 @@ namespace Cpp2CS.Input
                 symbols = new SymbolHelperProvider(map, SymbolHelperProvider.ElfAbiSymbols, scan, registrations.ByAddress.ContainsKey);
                 helpers = HelperDirectory.Merge(targets, symbols, fingerprint);
             }
+            RecordHelperChecks(map, checks, helpers);
+            fingerprint.Freeze();
+            symbols?.Freeze();
+            return helpers;
+        }
+
+        private static IHelperDirectory IdentifyX64Helpers(ICodeMap map, ICodeScan scan, Registrations registrations, FactChecks checks)
+        {
+            var targets = CollectHelperTargets(map, scan, registrations);
+            var abiSymbols = map.Image.Format == BinaryFormat.Pe64
+                ? X64Machine.Win64AbiHelperSymbols
+                : X64Machine.ElfAbiHelperSymbols;
+            var symbols = new SymbolHelperProvider(map, abiSymbols, scan, registrations.ByAddress.ContainsKey);
+            var helpers = HelperDirectory.Merge(targets, symbols);
+            RecordHelperChecks(map, checks, helpers);
+            symbols.Freeze();
+            return helpers;
+        }
+
+        private static Dictionary<ulong, int> CollectHelperTargets(ICodeMap map, ICodeScan scan, Registrations registrations)
+        {
+            var targets = new Dictionary<ulong, int>();
+            for (var i = 0; i < map.Functions.Count; i++)
+            {
+                if (map.Functions[i].Region != CodeRegion.Managed) continue;
+                foreach (var r in scan.Of(i))
+                    if (r.Kind is RefKind.Call or RefKind.TailCall && !registrations.ByAddress.ContainsKey(r.Target))
+                        targets[r.Target] = targets.GetValueOrDefault(r.Target) + 1;
+            }
+            return targets;
+        }
+
+        private static void RecordHelperChecks(ICodeMap map, FactChecks checks, IHelperDirectory helpers)
+        {
             var all = helpers.Helpers.Values.ToArray();
             string Census(IEnumerable<RuntimeHelper> list) => string.Join("，", list.GroupBy(h => h.Kind).OrderByDescending(g => g.Sum(h => h.CallSites))
                 .Select(g => $"{g.Key}={g.Count()}个/{g.Sum(h => h.CallSites)}次"));
@@ -133,9 +218,6 @@ namespace Cpp2CS.Input
                 $"托管代码对运行时/PLT 目标的调用点 {sites}，未识别 {unknown.Sum(h => h.CallSites)}（{unknown.Length} 个目标）；" + Census(runtime), samples: 25);
             checks.Info("helpers.generated", generated.Length,
                 $"il2cpp 节中没有元数据所有者、被托管代码调用的生成函数 {generated.Length} 个；" + Census(generated));
-            fingerprint.Freeze();
-            symbols?.Freeze();
-            return helpers;
         }
     }
 }

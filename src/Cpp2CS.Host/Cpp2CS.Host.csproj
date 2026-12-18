@@ -34,6 +34,8 @@
 
     <ProjectReference Include="../Cpp2CS.Front.Arm64/Cpp2CS.Front.Arm64.csproj" />
 
+    <ProjectReference Include="../Cpp2CS.Front.X64/Cpp2CS.Front.X64.csproj" />
+
     <ProjectReference Include="../Cpp2CS.Input/Cpp2CS.Input.csproj" />
   </ItemGroup>
 

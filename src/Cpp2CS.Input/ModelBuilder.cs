@@ -63,11 +63,11 @@ namespace Cpp2CS.Input
             var image = ImageDocument.Load(binaryPath, symbolsPath);
             var metadata = new Metadata(new MemoryStream(File.ReadAllBytes(metadataPath)));
             var bytes = File.ReadAllBytes(binaryPath);
-            Il2Cpp il2Cpp = image.Architecture switch
+            Il2Cpp il2Cpp = image.Format switch
             {
-                Cpp2CS.Model.Architecture.Arm64 => new Elf64(new MemoryStream(bytes)),
-                Cpp2CS.Model.Architecture.X64 => new PE(new MemoryStream(bytes)),
-                _ => throw new NotSupportedException(image.Architecture.ToString()),
+                BinaryFormat.Elf64 => new Elf64(new MemoryStream(bytes)),
+                BinaryFormat.Pe64 => new PE(new MemoryStream(bytes)),
+                _ => throw new NotSupportedException(image.Format.ToString()),
             };
             il2Cpp.SetProperties(metadata.Version, metadata.metadataUsagesCount);
             var (codeRegistration, metadataRegistration) = FindRegistration(il2Cpp, metadata, binaryPath);
