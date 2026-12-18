@@ -57,6 +57,12 @@ internal sealed partial class CilBodyWriter
     /// </summary>
     private bool TryConvertValue(ManagedValue value, TypeRef expected)
     {
+        if (NeedsScalarPointerConversion(value.Type, expected))
+        {
+            Value(value);
+            EmitScalarPointerConversion(value.Type, expected);
+            return true;
+        }
         if (expected is GenericParameterRef)
         {
             if (value is ConstantValue { Bits: 0 })
@@ -111,10 +117,33 @@ internal sealed partial class CilBodyWriter
         il.Emit(OpCodes.Ldloc, local);
     }
 
-    /// <summary>与 ILVerify 同口径的栈上值转换：调用返回的引用对象写进泛型参数位置、泛型参数值写进引用位置。</summary>
+    private static bool IsNativeInt(TypeRef type) =>
+        ManagedTypes.IsNativePointer(type) || type is PrimitiveRef { Name: "nint" };
+
+    private bool NeedsScalarPointerConversion(TypeRef actual, TypeRef expected)
+    {
+        if (actual.Equals(expected)) return false;
+        if (IsNativeInt(expected)) return actual is ByRefRef || types.Kind(actual) == TypeKind.Int && types.ValueWidth(actual) == 64;
+        if (types.Kind(expected) == TypeKind.Int && types.ValueWidth(expected) == 64) return IsNativeInt(actual);
+        return expected is ByRefRef && types.Kind(actual) == TypeKind.Int && types.ValueWidth(actual) == 64;
+    }
+
+    private void EmitScalarPointerConversion(TypeRef actual, TypeRef expected)
+    {
+        if (IsNativeInt(expected)) il.Emit(ManagedTypes.IsSigned(expected) ? OpCodes.Conv_I : OpCodes.Conv_U);
+        else if (expected is ByRefRef) il.Emit(OpCodes.Conv_U);
+        else IntegerWidth(64, ManagedTypes.IsSigned(expected));
+    }
+
+    /// <summary>与 ILVerify 同口径的栈上值转换：调用返回的引用对象写进泛型参数位置、泛型参数值写进引用位置，以及 native int 与 int64 间转换。</summary>
     private void ConvertStack(TypeRef actual, TypeRef expected)
     {
         if (actual.Equals(expected)) return;
+        if (NeedsScalarPointerConversion(actual, expected))
+        {
+            EmitScalarPointerConversion(actual, expected);
+            return;
+        }
         if (expected is GenericParameterRef)
         {
             if (actual is not GenericParameterRef && ManagedTypes.IsReferenceType(actual))

@@ -42,7 +42,8 @@ internal sealed partial class CilBodyWriter
                 else if (ManagedTypes.IsReferenceType(c.Type)) il.Emit(OpCodes.Ldnull);
                 else if (ManagedTypes.IsNativePointer(c.Type) || c.Type is ByRefRef)
                 {
-                    il.Emit(OpCodes.Ldc_I4_0); il.Emit(OpCodes.Conv_U);
+                    if (c.Bits == 0) { il.Emit(OpCodes.Ldc_I4_0); il.Emit(OpCodes.Conv_U); }
+                    else { il.Emit(OpCodes.Ldc_I8, unchecked((long)c.Bits)); il.Emit(ManagedTypes.IsSigned(c.Type) ? OpCodes.Conv_I : OpCodes.Conv_U); }
                 }
                 // 非规范的 NaN 以整数位型输出再重解释，保留载荷。规范的静默 NaN（IL2CPP 对 float.NaN / double.NaN 的翻译，符号位不定）直接作为 NaN 常量，
                 // 反编译为 float.NaN：NaN 的符号与载荷只有按位查看时才可区分
@@ -123,7 +124,10 @@ internal sealed partial class CilBodyWriter
             case PinnedArrayValue pinned:
                 PinArray(pinned); break;
             case PointerOffsetValue pointer:
-                Value(pointer.Pointer); Value(pointer.Offset); il.Emit(OpCodes.Conv_I); il.Emit(OpCodes.Add); break;
+                ValueFor(pointer.Pointer, pointer.Pointer.Type is ByRefRef || ManagedTypes.IsNativePointer(pointer.Pointer.Type) ? pointer.Pointer.Type : pointer.Type);
+                Value(pointer.Offset); il.Emit(OpCodes.Conv_I); il.Emit(OpCodes.Add);
+                if (pointer.Pointer.Type is ByRefRef && ManagedTypes.IsNativePointer(pointer.Type)) il.Emit(OpCodes.Conv_U);
+                break;
             // 读取存储位置上的整个结构体：直接 ldloc/ldarg/ldfld/ldsfld（不对只读静态字段取址）
             case IndirectValue { Address: AddressValue { Target: LocalValue or FieldValue or StaticFieldValue or ArgumentValue { Index: >= 0 } } location } i
                 when location.Target.Type.Equals(i.Type):
@@ -236,9 +240,13 @@ internal sealed partial class CilBodyWriter
             case ConvKind.Bitcast:
                 Value(c.Operand); Reinterpret(c.Operand.Type, c.Type); break;
             case ConvKind.SignExtend:
-                Integer(c.Operand, true); IntegerWidth(c.Width, true); break;
+                Integer(c.Operand, true);
+                if (ManagedTypes.IsNativePointer(c.Type)) il.Emit(OpCodes.Conv_I); else IntegerWidth(c.Width, true);
+                break;
             case ConvKind.ZeroExtend or ConvKind.Truncate:
-                Integer(c.Operand, false); IntegerWidth(c.Width, false); break;
+                Integer(c.Operand, false);
+                if (ManagedTypes.IsNativePointer(c.Type)) il.Emit(OpCodes.Conv_U); else IntegerWidth(c.Width, false);
+                break;
             case ConvKind.SIntToFloat or ConvKind.UIntToFloat:
                 Integer(c.Operand, c.Kind == ConvKind.SIntToFloat);
                 if (c.Kind == ConvKind.UIntToFloat) il.Emit(OpCodes.Conv_R_Un);
@@ -387,9 +395,14 @@ internal sealed partial class CilBodyWriter
 
     private void Reinterpret(TypeRef from, TypeRef to)
     {
-        if ((ManagedTypes.IsNativePointer(from) || from is ByRefRef) && ManagedTypes.IsNativePointer(to))
+        if (ManagedTypes.IsNativePointer(to) && (ManagedTypes.IsNativePointer(from) || from is ByRefRef || types.Kind(from) == TypeKind.Int))
         {
             il.Emit(ManagedTypes.IsSigned(to) ? OpCodes.Conv_I : OpCodes.Conv_U);
+            return;
+        }
+        if (ManagedTypes.IsNativePointer(from) && types.Kind(to) == TypeKind.Int)
+        {
+            IntegerWidth(types.Bits(to), ManagedTypes.IsSigned(to));
             return;
         }
         var fromFloat = types.Kind(from) is TypeKind.Float or TypeKind.Double;
@@ -413,6 +426,7 @@ internal sealed partial class CilBodyWriter
     private void Normalize(ManagedValue value)
     {
         if (types.Kind(value.Type) is TypeKind.Float or TypeKind.Double) il.Emit(value.Width == 32 ? OpCodes.Conv_R4 : OpCodes.Conv_R8);
+        else if (ManagedTypes.IsNativePointer(value.Type)) il.Emit(ManagedTypes.IsSigned(value.Type) ? OpCodes.Conv_I : OpCodes.Conv_U);
         else IntegerWidth(value.Width, ManagedTypes.IsSigned(value.Type));
     }
 

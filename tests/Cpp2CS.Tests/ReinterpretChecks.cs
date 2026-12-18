@@ -12,6 +12,7 @@ internal static class ReinterpretChecks
     {
         BitReinterpretationEmission(check);
         NativeArithmeticAndComparisonEmission(check);
+        NativePointerStackConversionEmission(check);
     }
 
     private static void BitReinterpretationEmission(Assertions check)
@@ -107,5 +108,56 @@ internal static class ReinterpretChecks
             "8 位 Bswap 被体校验拒绝");
         check.True(validation.Check(new ManagedBody(methodRef, [new(0, [new ManagedReturn(0, new UnaryValue(UnOp.Bswap, u32A, types.UInt16, 16))])]), true) is not null,
             "操作数与结果不同宽的 Bswap 被体校验拒绝");
+    }
+
+    private static void NativePointerStackConversionEmission(Assertions check)
+    {
+        var fixture = RuleCheckModel.Build(includeUnsafe: true);
+        var types = fixture.Types;
+        var caller = fixture.Callers["Convert"];
+        var methodRef = new MethodRef(caller, [], []);
+        var intPtr = types.Corlib("System.IntPtr");
+        var int64Local = new LocalValue(new Variable(Storage.Temp(30), 1), types.Int64, 64);
+        var ptrLocal = new LocalValue(new Variable(Storage.Temp(31), 1), intPtr, 64);
+        var body = new ManagedBody(methodRef, [new(0, [
+            new ManagedAssignment(0, int64Local, new ConstantValue(42, types.Int64, 64)),
+            new ManagedAssignment(4, ptrLocal, int64Local),
+            new ManagedAssignment(8, int64Local, ptrLocal),
+            new ManagedAssignment(12, ptrLocal, new ConversionValue(ConvKind.SignExtend, new ConstantValue(1, types.Int32, 32), intPtr, 64)),
+            new ManagedReturn(16, new BinaryValue(BinOp.Add, int64Local, new ConstantValue(0, types.Int64, 64), types.Int64, 64)),
+        ])]);
+        var built = new BodyEmitter(fixture.Skeleton, types).BuildInstance(body);
+        check.True(CilStackTypes.Check(fixture.Skeleton.Method(caller), built) is null,
+            "native int 与 int64 间赋值与扩展通过求值栈类型校验");
+        var ops = built.Instructions.Select(i => i.OpCode).ToList();
+        check.True(ops.Contains(OpCodes.Conv_I) && ops.Contains(OpCodes.Conv_I8),
+            "native int 与 int64 转换写出 conv.i 与 conv.i8");
+
+        fixture.Skeleton.Method(caller).Body = built;
+        var directory = Path.Combine(Path.GetTempPath(), "cpp2cs-nint-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            fixture.Skeleton.Write(directory);
+            var images = Directory.GetFiles(directory, "*.dll").ToDictionary(f => Path.GetFileNameWithoutExtension(f)!, f => Path.GetFileName(f)!);
+            var token = new PublishedCilVerifier.MethodToken(Skeleton.ImageFileName(caller.Owner.Assembly), checked((int)fixture.Skeleton.Method(caller).MetadataToken.ToUInt32()));
+            var failures = PublishedCilVerifier.Check(directory, images, [token]);
+            check.Equal(0, failures.Count, "native int 与 int64 转换方法体通过 ILVerify");
+        }
+        finally
+        {
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }
+
+        // 反例校验：缺少 conv.i 直接把 int64 存入 native int 局部时求值栈校验拒绝。
+        var bad = new Mono.Cecil.Cil.MethodBody(fixture.Skeleton.Method(caller));
+        var badPtr = new VariableDefinition(built.Variables[1].VariableType);
+        bad.Variables.Add(badPtr);
+        var il = bad.GetILProcessor();
+        il.Emit(OpCodes.Ldc_I8, 42L);
+        il.Emit(OpCodes.Stloc, badPtr);
+        il.Emit(OpCodes.Ldc_I8, 0L);
+        il.Emit(OpCodes.Ret);
+        check.True(CilStackTypes.Check(fixture.Skeleton.Method(caller), bad) is not null,
+            "未转换的 int64 存入 native int 被求值栈类型校验拒绝");
     }
 }
