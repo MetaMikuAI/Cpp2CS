@@ -14,8 +14,10 @@ public static class SsaRepair
     public static void Run(MachineFunction function, IReadOnlyCollection<Variable> variables, ICallModel calls, Storage stackPointer)
     {
         if (variables.Count == 0) return;
-        var next = function.Blocks.SelectMany(b => b.Statements).SelectMany(Storages).Where(s => s.Bank == Bank.Temp)
-            .Select(s => s.Index).DefaultIfEmpty(0).Max() + 1;
+        var next = function.Blocks.SelectMany(b => b.Statements)
+            .Concat(function.Dead.Select(d => d.Define))
+            .SelectMany(Storages).Where(s => s.Bank == Bank.Temp)
+            .Select(s => s.Index).DefaultIfEmpty(-1).Max() + 1;
         var renamed = new Dictionary<Variable, Storage>();
         foreach (var variable in variables) renamed[variable] = new Storage(Bank.Temp, next++, variable.Width);
         Expr Map(Expr expression) => ExprMap.Map(expression, e => e is Use u && renamed.TryGetValue(u.Variable, out var s) ? new Read(s, u.Width) : null);
@@ -72,7 +74,16 @@ public static class SsaRepair
         switch (statement)
         {
             case Define d: yield return d.Target.Storage; break;
-            case Phi p: yield return p.Target.Storage; break;
+            case Phi p:
+                yield return p.Target.Storage;
+                foreach (var source in p.Sources)
+                    if (source is not null) yield return source.Storage;
+                break;
+            case Call c:
+                foreach (var result in c.Results) yield return result;
+                foreach (var defined in c.Defines)
+                    if (defined is not null) yield return defined.Storage;
+                break;
             case Assign a: yield return a.Target; break;
             case OrderedAccess { Result: { } r }: yield return r; break;
             case OrderedAccess { Defined: { } def }: yield return def.Storage; break;

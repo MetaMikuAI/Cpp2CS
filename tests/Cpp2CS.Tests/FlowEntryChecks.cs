@@ -12,6 +12,7 @@ internal static class FlowEntryChecks
     {
         CfgEntryLoopStub(check);
         StackPointerPhiNormalization(check);
+        SsaRepairRespectsCallDefinesAndPhis(check);
     }
 
     private sealed class StubCodeMap(params CodeFunction[] functions) : ICodeMap
@@ -99,6 +100,64 @@ internal static class FlowEntryChecks
         check.True(normalized.Blocks.SelectMany(b => b.Statements).SelectMany(s => Cpp2CS.Ir.ExprMap.Operands(s))
             .SelectMany(Cpp2CS.Ir.ExprMap.Walk).OfType<FrameAddress>().Any(), "循环或复制后的栈指针使用写为帧地址");
         check.True(HasEntrySp(unnormalized), "未提供栈指针存储时保留原始入口读取");
+    }
+
+    private static void SsaRepairRespectsCallDefinesAndPhis(Assertions check)
+    {
+        var convention = Arm64Machine.CreateConvention();
+        var t5 = new Variable(Storage.Temp(5), 1);
+        var t6 = new Variable(Storage.Temp(6), 1);
+        var r0 = new Variable(Storage.Gpr(0), 1);
+        var r1 = new Variable(Storage.Gpr(1), 1);
+        var r0Join = new Variable(Storage.Gpr(0), 2);
+        var dupVar = new Variable(Storage.Gpr(2), 1);
+        var outVar = new Variable(Storage.Gpr(2), 2);
+
+        var entry = new Block(0) { End = 0x10 };
+        entry.Statements.Add(new Branch(0, new Compare(Cond.Eq, new Use(new Variable(Storage.Gpr(0), 0), 64), Expr.C(0, 64)), 0x10, 0x20));
+
+        var left = new Block(0x10) { End = 0x20 };
+        left.Statements.Add(new Call(0x10, CallKind.Direct, Expr.C(0x1000, 64))
+        {
+            Results = [], Defines = [t5],
+        });
+        left.Statements.Add(new Define(0x14, r0, new Use(new Variable(Storage.Gpr(0), 0), 64)));
+        left.Statements.Add(new Jump(0x18, 0x30));
+
+        var right = new Block(0x20) { End = 0x30 };
+        right.Statements.Add(new Call(0x20, CallKind.Direct, Expr.C(0x1000, 64))
+        {
+            Results = [], Defines = [t6],
+        });
+        right.Statements.Add(new Define(0x24, r1, Expr.C(1, 64)));
+        right.Statements.Add(new Jump(0x28, 0x30));
+
+        // 仅在 Phi.Sources 中引用 t5/t6，并在后续块触发对 dupVar 的 SSA 修复。
+        var merge = new Block(0x30) { End = 0x40 };
+        merge.Statements.Add(new Phi(0x30, r0Join, [t5, t6]));
+        merge.Statements.Add(new Define(0x34, dupVar, new Use(r0Join, 64)));
+        merge.Statements.Add(new Jump(0x38, 0x40));
+
+        var next = new Block(0x40) { End = 0x50 };
+        next.Statements.Add(new Phi(0x40, outVar, [dupVar]));
+        next.Statements.Add(new Return(0x44) { Value = new Use(outVar, 64) });
+
+        entry.Successors.AddRange([left, right]);
+        left.Predecessors.Add(entry); left.Successors.Add(merge);
+        right.Predecessors.Add(entry); right.Successors.Add(merge);
+        merge.Predecessors.AddRange([left, right]); merge.Successors.Add(next);
+        next.Predecessors.Add(merge);
+
+        // 复制一份 dupVar 定义到 right 模拟路径拆分后的多定义场景。
+        right.Statements.Insert(right.Statements.Count - 1, new Define(0x26, dupVar, Expr.C(2, 64)));
+        var function = new MachineFunction { Entry = 0, Range = new(0, 0x50, CodeRegion.Managed, default), Blocks = [entry, left, right, merge, next] };
+        function.Renumber();
+        SsaRepair.Run(function, [dupVar], new ConservativeCallModel(convention), convention.StackPointer);
+        var errors = Cpp2CS.Machine.Ssa.Lowering.Cleanup(function);
+        check.Equal(0, errors.Count, "SsaRepair 避开 Call.Defines 与 Phi.Sources 占用的 Temp 编号后 SSA 保持合法");
+        var phi = merge.Statements.OfType<Phi>().Single();
+        check.True(phi.Sources.Contains(t5) && phi.Sources.Contains(t6),
+            "SsaRepair 不破坏上游仅在 Call.Defines 与 Phi.Sources 出现的 Temp 变量");
     }
 
 }

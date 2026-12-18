@@ -68,6 +68,7 @@ internal static class PathSplitting
         foreach (var statement in body)
             if (statement is Define define) repaired.Add(define.Target);
             else if (statement is Call call) repaired.UnionWith(call.Defines.Where(d => d is not null));
+            else if (statement is OrderedAccess { Defined: { } defined }) repaired.Add(defined);
         for (var j = 0; j < predecessors.Length; j++)
         {
             var from = predecessors[j];
@@ -114,6 +115,7 @@ internal static class PathSplitting
         Phi p => [p.Target],
         Define d => [d.Target],
         Call c => c.Defines.OfType<Variable>(),
+        OrderedAccess { Defined: { } def } => [def],
         _ => [],
     };
 
