@@ -92,13 +92,18 @@ public sealed class FrameModel
             if (ranges.TryGetValue(call.Site, out var used) && used.Any(r => Overlaps(r.Offset, r.Size < 0 ? null : r.Size, offset, bytes))) return false;
             if (!spilled && ReadsOnStack(call, offset, bytes)) return false;
         }
+        return !ReadsDirectly(offset, bytes);
+    }
+
+    internal bool ReadsDirectly(long offset, int bytes)
+    {
         foreach (var load in function.Blocks.SelectMany(b => b.Statements).SelectMany(ExprMap.Operands).SelectMany(ExprMap.Walk).OfType<Load>())
         {
-            if (Unknown(load.Address)) return false;
-            if (Points(load.Address).Any(at => at < offset + bytes && offset < at + load.Width / 8)) return false;
-            if (IndexedRoots(load.Address).Any(root => root < offset + bytes)) return false;
+            if (Unknown(load.Address)) return true;
+            if (Points(load.Address).Any(at => at < offset + bytes && offset < at + load.Width / 8)) return true;
+            if (IndexedRoots(load.Address).Any(root => root < offset + bytes)) return true;
         }
-        return true;
+        return false;
     }
 
     /// <summary>区间 [offset, offset+bytes) 在指定块集合之外不被逃逸、调用或外部路径读取所观察。</summary>

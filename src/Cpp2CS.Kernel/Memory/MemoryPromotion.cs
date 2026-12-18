@@ -45,6 +45,8 @@ internal sealed class MemoryPromotion
     private readonly Dictionary<Variable, Expr> callResults = [];
     private readonly Dictionary<Storage, LocalSpace> pointers = [];
     private readonly Dictionary<long, LocalSpace> stackPointers = [];
+    private readonly Dictionary<(Call, int ValueIndex), (LocalSpace Space, long Offset, int Size)> resolvedStackPointers = [];
+    private readonly HashSet<Store> coveredPointerStores = new(ReferenceEqualityComparer.Instance);
     private readonly List<Access> accesses = [];
 
     private MemoryPromotion(MachineFunction function, MachineSignature signature, Func<Call, CallShape> shapes, IManagedAbi abi)
@@ -76,6 +78,7 @@ internal sealed class MemoryPromotion
         var promotion = new MemoryPromotion(function, signature, shapes, abi);
         promotion.TrimUnusedCallStacks();
         if (Machine.Storage.FrameForwarding.Run(function, new CallMemoryEffects(shapes, abi, settled: true), abi.Convention.PrivateHomeRange(abi.DataLayout))) Propagate.Run(function, Dominators.Compute(function));
+        promotion.ResolveStackPointerArguments();
         var layout = promotion.Partition();
         if (layout.Cells.Count == 0) return layout;
         if (signature.Return is { Transfer: Transfer.ResultBuffer, Size: > 0 } && layout.Cells.Any(c => c.Space == LocalSpace.Result && !c.Promoted))
@@ -136,9 +139,8 @@ internal sealed class MemoryPromotion
 
     // ---- 收集 ----
 
-    private MemoryLayout Partition()
+    private void CollectDefinitions()
     {
-        accesses.Clear();
         definitions.Clear();
         callResults.Clear();
         foreach (var block in function.Blocks)
@@ -154,6 +156,94 @@ internal sealed class MemoryPromotion
                     && call.ArgumentIndex(retBuffer.Pieces[0].Register) is >= 0 and var argIdx)
                     callResults[call.Defines[resIdx]] = call.Arguments[argIdx];
             }
+    }
+
+    private void ResolveStackPointerArguments()
+    {
+        resolvedStackPointers.Clear();
+        coveredPointerStores.Clear();
+        CollectDefinitions();
+
+        var frameModel = new FrameModel(function, new CallMemoryEffects(shapes, abi, settled: true));
+        var hasUnknownCallStack = false;
+        var uncoveredCallStackRanges = new List<(long Start, long End)>();
+        var callEffects = new CallMemoryEffects(shapes, abi, settled: true);
+
+        foreach (var block in function.Blocks)
+            foreach (var statement in block.Statements)
+            {
+                if (statement is Call call)
+                {
+                    if (call.StackPointer is not { } sp || ResolveRaw(sp) is not (LocalSpace { Kind: LocalKind.Frame }, var spOff))
+                    {
+                        if (callEffects.StackRead(call) is null or > 0) hasUnknownCallStack = true;
+                        continue;
+                    }
+                    if (shapes(call).Signature is { } callee)
+                    {
+                        var argBase = abi.Convention.CallStackArgumentOffset(abi.DataLayout, call.Kind is CallKind.Tail or CallKind.TailIndirect);
+                        foreach (var value in callee.Arguments.Where(a => a.Transfer == Transfer.Value))
+                            foreach (var piece in value.Pieces.Where(p => p.Register.Bank == Bank.Stack))
+                                uncoveredCallStackRanges.Add((spOff + argBase + piece.Register.Index, spOff + argBase + piece.Register.Index + Math.Max(1, piece.Width / 8)));
+                        if (callee.MethodInfo is { Register.Bank: Bank.Stack } info)
+                            uncoveredCallStackRanges.Add((spOff + argBase + info.Register.Index, spOff + argBase + info.Register.Index + 8));
+                    }
+                    else
+                    {
+                        var read = callEffects.StackRead(call);
+                        var argOff = spOff + callEffects.StackReadOffset(call);
+                        if (read is null) uncoveredCallStackRanges.Add((argOff, long.MaxValue));
+                        else if (read > 0) uncoveredCallStackRanges.Add((argOff, argOff + read.Value));
+                    }
+                }
+            }
+
+        var failedSlots = new HashSet<long>();
+        var candidates = new List<(long SlotOffset, IReadOnlyList<Store> Stores)>();
+        foreach (var block in function.Blocks)
+            for (var i = 0; i < block.Statements.Count; i++)
+            {
+                if (block.Statements[i] is not Call call) continue;
+                if (call.StackPointer is not { } sp || ResolveRaw(sp) is not (LocalSpace { Kind: LocalKind.Frame }, var spOff)) continue;
+                if (shapes(call).Signature is not { } callee) continue;
+                var argBase = abi.Convention.CallStackArgumentOffset(abi.DataLayout, call.Kind is CallKind.Tail or CallKind.TailIndirect);
+                foreach (var value in callee.Indirections)
+                {
+                    if (value.Pointer is not { Register.Bank: Bank.Stack } pointer) continue;
+                    var slotOffset = spOff + argBase + pointer.Register.Index;
+                    var reach = frameModel.Reach(block, i, slotOffset, 8);
+                    if (!reach.Complete || reach.Stores.Any(s => s.Value.Width != 64 || Resolve(s.Value) is null))
+                    {
+                        failedSlots.Add(slotOffset);
+                        continue;
+                    }
+                    var targets = reach.Stores.Select(s => Resolve(s.Value)!.Value).Distinct().ToArray();
+                    if (targets.Length != 1)
+                    {
+                        failedSlots.Add(slotOffset);
+                        continue;
+                    }
+                    resolvedStackPointers[(call, value.Index)] = (targets[0].Space, targets[0].Offset, value.Size);
+                    candidates.Add((slotOffset, reach.Stores));
+                }
+            }
+
+        if (hasUnknownCallStack) return;
+        foreach (var (slotOffset, stores) in candidates)
+        {
+            if (slotOffset >= 0 || failedSlots.Contains(slotOffset) || frameModel.Escaped(slotOffset, 8)) continue;
+            if (frameModel.ReadsDirectly(slotOffset, 8)) continue;
+            if (uncoveredCallStackRanges.Any(r => r.Start < slotOffset + 8 && slotOffset < r.End)) continue;
+            foreach (var store in stores)
+                if (ResolveRaw(store.Target) == (LocalSpace.Frame, slotOffset))
+                    coveredPointerStores.Add(store);
+        }
+    }
+
+    private MemoryLayout Partition()
+    {
+        accesses.Clear();
+        CollectDefinitions();
         foreach (var block in function.Blocks)
             foreach (var statement in block.Statements)
                 Collect(statement);
@@ -213,7 +303,7 @@ internal sealed class MemoryPromotion
             case Store store:
                 if (Resolve(store.Target) is var (targetSpace, targetOffset)) Add(targetSpace, targetOffset, store.Value.Width / 8);
                 else Walk(store.Target, "地址运算");
-                Walk(store.Value, "存入内存");
+                if (!coveredPointerStores.Contains(store)) Walk(store.Value, "存入内存");
                 break;
             case Call { Op.Kind: OpKind.WriteBarrier or OpKind.MemoryBarrier }:
                 // 写屏障只通知 GC，对应的写入是紧邻其前的 Store。
@@ -323,6 +413,14 @@ internal sealed class MemoryPromotion
                     effects.Add(new(-1, value.Index, MethodEnvironment.ValueWidth(value), piece.Offset * 8, slotSpace,
                         slotOffset, piece.Width / 8, MemoryAccess.Read));
                 }
+            foreach (var value in callee.Indirections)
+            {
+                if (value.Pointer is not { Register: { Bank: Bank.Stack } pointer }) continue;
+                var (slotSpace, slotOffset) = MethodEnvironment.ResolveFrame(signature, abi, spOffset + argBase + pointer.Index);
+                effects.Add(new(-1, MachineSignature.StackPointerSlotValue(value.Index), 64, 0, slotSpace, slotOffset, 8, MemoryAccess.Read));
+                if (resolvedStackPointers.TryGetValue((call, value.Index), out var resolved))
+                    effects.Add(new(-1, value.Index, resolved.Size * 8, 0, resolved.Space, resolved.Offset, resolved.Size, value.Access));
+            }
             // 栈上传递的隐藏 MethodInfo：共享泛型代码的调用由它指名确切实例。
             if (callee.MethodInfo is { Register.Bank: Bank.Stack } info)
             {

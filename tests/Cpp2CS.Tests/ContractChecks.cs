@@ -62,6 +62,7 @@ internal static class ContractChecks
         CheckResultBufferReturnedInIntegerResult(check);
         CheckPrivateHomeSpacePromotion(check);
         CheckSymAlgebraAndWideDivision(check);
+        CheckStackPassedIndirectArgument(check);
         FlowChecks.Run(check);
         ValueTypeCallChecks.Run(check);
         ReferenceConversionChecks.Run(check);
@@ -511,6 +512,7 @@ internal static class ContractChecks
             TrySizeAndAlignment(type) ?? (8, 8);
         public (int Size, int Alignment)? TrySizeAndAlignment(TypeRef type) => type switch
         {
+            ByRefRef or PointerRef => (8, 8),
             DefinitionRef d when primitives.TryGetValue(d.Definition, out var p) => p,
             DefinitionRef d when layouts.TryGetValue(d.Definition, out var l) => (l.ActualSize - TypeLayout.ObjectHeaderSize, l.MinimumAlignment),
             _ => null,
@@ -792,5 +794,112 @@ internal static class ContractChecks
             128);
         check.True(badSignHigh is OpSym { Width: 128, Op: { Kind: OperatorKind.Binary, Binary: BinOp.SDiv } },
             "反例：高位全零的 64 位负值在 128 位 SDiv 中表示大正数，不误约简为 64 位有符号除法");
+    }
+
+    private static void CheckStackPassedIndirectArgument(Assertions check)
+    {
+        var int32Type = new TypeDef
+        {
+            Index = 0, Assembly = "mscorlib.dll", Namespace = "System", Name = "Int32", Token = 0,
+            Attributes = TypeAttributes.Public | TypeAttributes.Sealed, IsValueType = true, IsEnum = false,
+        };
+        var owner = new TypeDef
+        {
+            Index = 1, Assembly = "Tests.dll", Namespace = "Tests", Name = "Owner", Token = 0,
+            Attributes = TypeAttributes.Public, IsValueType = false, IsEnum = false,
+        };
+        var layouts = new StackTestLayouts();
+        layouts.Primitive(int32Type, 4);
+        var int32Ref = new DefinitionRef(int32Type, []);
+        var byRefInt = new ByRefRef(int32Ref);
+        var calleeDef = new MethodDef
+        {
+            Index = 0, Owner = owner, Name = "Callee", Token = 0x06000001,
+            Attributes = MethodAttributes.Public | MethodAttributes.Static, ImplAttributes = MethodImplAttributes.IL,
+            Slot = -1, ReturnType = new PrimitiveRef("void"), Address = 0x6000,
+            Parameters =
+            [
+                new ParameterDef("a", int32Ref, ParameterAttributes.None, null, false),
+                new ParameterDef("b", int32Ref, ParameterAttributes.None, null, false),
+                new ParameterDef("c", int32Ref, ParameterAttributes.None, null, false),
+                new ParameterDef("d", int32Ref, ParameterAttributes.None, null, false),
+                new ParameterDef("r", byRefInt, ParameterAttributes.None, null, false),
+            ],
+        };
+        var callerDef = new MethodDef
+        {
+            Index = 1, Owner = owner, Name = "Caller", Token = 0x06000002,
+            Attributes = MethodAttributes.Public | MethodAttributes.Static, ImplAttributes = MethodImplAttributes.IL,
+            Slot = -1, ReturnType = int32Ref, Address = 0x6100,
+        };
+        var calleeRef = new MethodRef(calleeDef, [], []);
+        var callerRef = new MethodRef(callerDef, [], []);
+        var model = new ProgramModel
+        {
+            Image = null!, MetadataVersion = 31, Assemblies = [], Types = [int32Type, owner], Methods = [calleeDef, callerDef],
+            Fields = [], RuntimeTypes = [], MethodSpecs = [], FieldRefs = [], StringLiterals = [],
+            Code = new Dictionary<ulong, IReadOnlyList<CodeOwner>>(),
+        };
+        var regs = new Registrations
+        {
+            CodeRegistration = 0, MetadataRegistration = 0,
+            Entries = [new CodeEntry(0x6000, EntryKind.Method, calleeRef, 0, null)],
+            ByAddress = new Dictionary<ulong, CodeEntry[]> { [0x6000] = [new CodeEntry(0x6000, EntryKind.Method, calleeRef, 0, null)] },
+            Rgctx = new Dictionary<(string, uint), RgctxEntry[]>(), MetadataUsageSlots = [],
+            TypePointers = new Dictionary<ulong, int>(), InvokerOf = new Dictionary<MethodDef, int>(),
+        };
+        var winAbi = new Cpp2CS.Front.X64.Win64ManagedAbi(layouts, TargetDataLayout.PeX64, Cpp2CS.Front.X64.X64Machine.CreateWin64Convention());
+        var basis = new BaseFacts
+        {
+            Model = model, Code = new EmptyCodeMap(), Machine = new ConventionMachine(Architecture.X64, winAbi.Convention),
+            Abi = winAbi, Helpers = HelperDirectory.Empty, Registrations = regs, RuntimeLayout = RuntimeLayoutTable.Get(TargetAbi.Msvc),
+        };
+        var facts = new ProgramFacts(basis);
+        var shapes = new Cpp2CS.Recovery.Calls.CallShapes(facts, winAbi, (_, _) => false);
+        var callerSig = winAbi.Machine(callerRef, out _)!;
+
+        MachineFunction MakeCaller(bool leakSlot)
+        {
+            var statements = new List<Stmt>
+            {
+                new Store(0, new FrameAddress(-16), Expr.C(12, 32)),
+                new Store(4, new FrameAddress(-48), new FrameAddress(-16)),
+                new Call(8, CallKind.Direct, Expr.C(0x6000, 64))
+                {
+                    StackPointer = new FrameAddress(-80),
+                    Arguments = [Expr.C(1, 64), Expr.C(2, 64), Expr.C(3, 64), Expr.C(4, 64)],
+                    Sources = [winAbi.Convention.IntegerArguments[0], winAbi.Convention.IntegerArguments[1], winAbi.Convention.IntegerArguments[2], winAbi.Convention.IntegerArguments[3]],
+                },
+            };
+            if (leakSlot) statements.Add(new Store(10, new Use(new Variable(Storage.Gpr(0), 0), 64), new FrameAddress(-48)));
+            statements.Add(new Return(12) { Value = new Load(new FrameAddress(-16), 32) });
+            return new MachineFunction
+            {
+                Entry = 0x6100,
+                Range = new(0x6100, 0x6120, CodeRegion.Managed, default),
+                Blocks = [new(0x6100) { End = 0x6120, Statements = statements }],
+            };
+        }
+
+        var callModel = new Cpp2CS.Machine.Lifting.FactsCallModel(facts, winAbi.Convention);
+        var fn = MakeCaller(leakSlot: false);
+        var promoted = MemoryPromotion.Run(fn, callerSig, shapes.Of, winAbi, callModel, winAbi.Convention.StackPointer);
+        check.True(promoted.TryGet(out var layout, out _), "栈传递 ref 实参的 MemoryPromotion 成功");
+        var targetCell = layout!.Find(LocalSpace.Frame, -16, 4);
+        var callAfter = fn.Blocks[0].Statements.OfType<Call>().Single();
+        var env = new MethodEnvironment(callerRef, callerSig, shapes) { Layout = layout };
+        var values = ValueModel.Build(fn, env);
+        var stackRefArg = shapes.Of(callAfter).Signature!.Arguments.Single(a => a.Index == 4);
+        var content = values.ArgumentContent(callAfter, stackRefArg, values.Arguments(callAfter));
+        check.True(targetCell is { Promoted: true }
+            && callAfter.Memory.Any(m => m.Value == MachineSignature.StackPointerSlotValue(4) && !m.Write)
+            && callAfter.Memory.Any(m => m.Value == 4 && m.Write)
+            && SymTable.Resolve(content) is LocalSym { Space.Kind: LocalKind.Frame, Offset: -16 },
+            "栈传递的 ref 实参槽追踪所指局部单元并由 ArgumentContent 还原其地址");
+
+        var leaked = MakeCaller(leakSlot: true);
+        var leakedResult = MemoryPromotion.Run(leaked, callerSig, shapes.Of, winAbi, callModel, winAbi.Convention.StackPointer);
+        check.True(leakedResult.TryGet(out var leakedLayout, out _) && leakedLayout!.Find(LocalSpace.Frame, -16, 4) is { Promoted: false },
+            "反例：指针槽本身逃逸时不跳过写入逃逸检查");
     }
 }

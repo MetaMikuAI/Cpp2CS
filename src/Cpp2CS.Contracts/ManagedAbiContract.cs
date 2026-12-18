@@ -67,6 +67,8 @@ public sealed record MachineSignature(MachineValue[] Arguments, MachineValue? Re
     public const int ReturnIndex = int.MaxValue;
     /// <summary>隐藏的 MethodInfo 实参在内存效果中的值编号。</summary>
     public const int MethodInfoIndex = int.MinValue;
+    /// <summary>经栈槽传入的间接实参（ref/copy/sret）指针本身在内存效果中的值编号，与普通实参及 MethodInfo 编号互斥。</summary>
+    public static int StackPointerSlotValue(int index) => index == ReturnIndex ? MethodInfoIndex + 1 : MethodInfoIndex + 3 + index;
 
     public MachineValue? This => Arguments.FirstOrDefault(a => a.Index == -1);
 

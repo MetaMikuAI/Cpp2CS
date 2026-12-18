@@ -20,6 +20,9 @@ public sealed partial class ValueModel
                     pieces.Add((access.ValueBit, Syms.Slice(arguments[cell], access.CellBit, access.Width)));
         }
         else if (call.ArgumentIndex(value.Pieces[0].Register) is var pointer and >= 0) return arguments[pointer];
+        else if (value.Pieces.Length > 0 && value.Pieces[0].Register.Bank == Bank.Stack
+            && CellContent(call, MachineSignature.StackPointerSlotValue(value.Index), arguments, write: false) is { } stackPointer)
+            return stackPointer;
         return pieces.Count == 0 ? Syms.Unknown("实参缺失", width) : Syms.Assemble(width, pieces);
     }
 
