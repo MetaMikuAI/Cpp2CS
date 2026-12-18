@@ -92,6 +92,7 @@ public sealed class SsaBuilder
     private IEnumerable<Storage> Writes(Stmt stmt) => stmt switch
     {
         Assign assign when include(assign.Target) => [assign.Target],
+        OrderedAccess { Result: { } result } when include(result) => [result],
         Call call => call.Results.Concat(calls.Clobbers(call)).Where(include),
         _ => [],
     };
@@ -265,6 +266,13 @@ public sealed class SsaBuilder
                             var version = Fresh(target);
                             Push(index[target], version);
                             output.Add(new Define(assign.Address, new Variable(target, version), value));
+                            break;
+                        }
+                    case OrderedAccess { Result: { } result } access when include(result):
+                        {
+                            var version = Fresh(result);
+                            Push(index[result], version);
+                            output.Add(access with { Defined = new Variable(result, version) });
                             break;
                         }
                     case Call call:

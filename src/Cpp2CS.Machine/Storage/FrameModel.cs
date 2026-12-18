@@ -177,7 +177,7 @@ public sealed class FrameModel
                 if (ranges.TryGetValue(call.Site, out var used)
                     && used.Any(r => (r.Access & MemoryAccess.Write) != 0 && Overlaps(r.Offset, r.Size < 0 ? null : r.Size, offset, bytes))) return true;
                 return calls.WritesEscaped(call) && Escaped(offset, bytes);
-            case Opaque:
+            case OrderedAccess or Fence or Opaque:
                 return true;
             default:
                 return false;
@@ -470,7 +470,7 @@ internal static class FrameForwarding
 
     private static Expr? Bits(FrameModel model, Store store, long slot, int width)
     {
-        if (ExprMap.Walk(store.Value).Any(e => e is Load or Intrinsic or Flags or TestFlags or ConditionalFlags)) return null;
+        if (ExprMap.Walk(store.Value).Any(e => e is Load or Intrinsic or Flags or TestFlags or ConditionalFlags or MergeFlags or ExplicitFlags)) return null;
         return Fold.Extract(store.Value, checked((int)(slot - model.Slot(store.Target)!.Value) * 8), width);
     }
 }

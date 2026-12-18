@@ -129,13 +129,14 @@ public sealed class ConcatSym(Sym[] parts) : Sym(parts.Sum(p => p.Width))
 
 public enum OperatorKind : byte { Binary, Unary, Compare, Convert, Select, And, Or, Not, Intrinsic }
 
-/// <summary>IL 层的运算。Code 是对应机器枚举（BinOp、UnOp、Cond、ConvKind）的值；Intrinsic 的名称在 Name 中。</summary>
-public readonly record struct Operator(OperatorKind Kind, byte Code, string? Name = null)
+/// <summary>IL 层的运算。Code 是对应机器枚举（BinOp、UnOp、Cond、ConvKind）的值；Intrinsic 的名称在 Name 中；FloatOverflow 仅对浮点转整数有效。</summary>
+public readonly record struct Operator(OperatorKind Kind, byte Code, string? Name = null, FloatOverflowMode FloatOverflow = FloatOverflowMode.Saturate)
 {
     public static Operator Of(BinOp op) => new(OperatorKind.Binary, (byte)op);
     public static Operator Of(UnOp op) => new(OperatorKind.Unary, (byte)op);
     public static Operator Of(Cond cond) => new(OperatorKind.Compare, (byte)cond);
-    public static Operator Of(ConvKind kind) => new(OperatorKind.Convert, (byte)kind);
+    public static Operator Of(ConvKind kind, FloatOverflowMode floatOverflow = FloatOverflowMode.Saturate) =>
+        new(OperatorKind.Convert, (byte)kind, null, kind is ConvKind.FloatToSInt or ConvKind.FloatToUInt ? floatOverflow : FloatOverflowMode.Saturate);
     public BinOp Binary => (BinOp)Code;
     public UnOp Unary => (UnOp)Code;
     public Cond Cond => (Cond)Code;
@@ -146,7 +147,8 @@ public readonly record struct Operator(OperatorKind Kind, byte Code, string? Nam
         OperatorKind.Binary => Binary.ToString(),
         OperatorKind.Unary => Unary.ToString(),
         OperatorKind.Compare => Cond.ToString(),
-        OperatorKind.Convert => Conversion.ToString(),
+        OperatorKind.Convert => Conversion is ConvKind.FloatToSInt or ConvKind.FloatToUInt && FloatOverflow != FloatOverflowMode.Saturate
+            ? $"{Conversion}.{FloatOverflow}" : Conversion.ToString(),
         OperatorKind.Intrinsic => Name!,
         _ => Kind.ToString(),
     };

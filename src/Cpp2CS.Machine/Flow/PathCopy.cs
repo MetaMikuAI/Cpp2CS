@@ -24,6 +24,12 @@ internal sealed class PathCopy(Func<Variable, Variable> fresh, Dictionary<Variab
                     Map[define.Target] = variable;
                     return define with { Target = variable };
                 }
+            case OrderedAccess { Defined: { } oldResult } access:
+                {
+                    var variable = fresh(oldResult);
+                    Map[oldResult] = variable;
+                    return access with { Defined = variable };
+                }
             case Call call:
                 {
                     var variables = call.Defines.Select(v => v is null ? null! : fresh(v)).ToArray();

@@ -64,7 +64,7 @@ public sealed class NoReturnOracle(IMachine machine, ICodeMap functions)
                 return cached;
             }
         }
-        if (ImportName(target) is { } import) return Remember(target, IsNoReturnName(import), 0);
+        if (ImportName(target) is { } import) return Remember(target, IsNoReturnName(import) || machine.PlatformImports.IsNoReturnImport(import), 0);
         if (functions.At(target) is not { } range || range.Start != target) return Remember(target, false, 0);
         var position = stack.IndexOf(target);
         if (position >= 0)

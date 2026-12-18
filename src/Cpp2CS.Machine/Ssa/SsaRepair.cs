@@ -43,6 +43,9 @@ public static class SsaRepair
                     case Define define when renamed.TryGetValue(define.Target, out var target):
                         block.Statements[i] = new Assign(define.Address, target, Map(define.Value));
                         break;
+                    case OrderedAccess { Defined: { } old } access when renamed.TryGetValue(old, out var replacement):
+                        block.Statements[i] = (OrderedAccess)ExprMap.MapOperands(access, Map) with { Result = replacement, Defined = null };
+                        break;
                     case Call call when call.Defines.Any(d => d is not null && renamed.ContainsKey(d)):
                         throw new InvalidOperationException($"SSA 修复不处理调用结果 {call}");
                     default:
@@ -71,6 +74,8 @@ public static class SsaRepair
             case Define d: yield return d.Target.Storage; break;
             case Phi p: yield return p.Target.Storage; break;
             case Assign a: yield return a.Target; break;
+            case OrderedAccess { Result: { } r }: yield return r; break;
+            case OrderedAccess { Defined: { } def }: yield return def.Storage; break;
         }
     }
 }

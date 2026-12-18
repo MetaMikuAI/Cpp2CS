@@ -26,7 +26,7 @@ public sealed class FunctionTable
 
     public static FunctionTable Build(ImageDocument image)
     {
-        if (image.Architecture == Cpp2CS.Model.Architecture.Arm64) return Arm64(image);
+        if (image.Format == BinaryFormat.Elf64) return Elf(image);
         return X64(image);
     }
 
@@ -60,10 +60,10 @@ public sealed class FunctionTable
         return found < 0 ? null : ranges[found];
     }
 
-    private static FunctionTable Arm64(ImageDocument image)
+    private static FunctionTable Elf(ImageDocument image)
     {
         if (image.EhFrameHeader is not { } header)
-            throw new InvalidDataException("ELF 没有 PT_GNU_EH_FRAME；无法核实 ARM64 函数边界");
+            throw new InvalidDataException("ELF 没有 PT_GNU_EH_FRAME；无法核实函数边界");
         var prefix = image.Read(header, 12);
         if (!prefix[..4].SequenceEqual(new byte[] { 1, 0x1b, 0x03, 0x3b }))
             throw new NotSupportedException($"未支持的 .eh_frame_hdr 编码：{Convert.ToHexString(prefix[..4])}");
@@ -122,14 +122,15 @@ public sealed class FunctionTable
         if (augmentation == "zPLR")
         {
             var personalityEncoding = cieData[offset];
-            if (augmentationSize != 11 || personalityEncoding != 0x9c)
+            int personalitySize = personalityEncoding switch { 0x9b => 4, 0x9c => 8, _ => 0 };
+            if (personalitySize == 0 || augmentationSize != 1 + personalitySize + 2)
             {
                 skipped.Add($"0x{fde:x}: 不支持的 personality 编码 0x{personalityEncoding:x2}/{augmentationSize}");
                 return;
             }
-            offset += 9;
+            offset += 1 + personalitySize;
             lsdaEncoding = cieData[offset++];
-            if (lsdaEncoding != 0x1c) { skipped.Add($"0x{fde:x}: 不支持的 LSDA 编码 0x{lsdaEncoding:x2}"); return; }
+            if (lsdaEncoding is not (0x1b or 0x1c)) { skipped.Add($"0x{fde:x}: 不支持的 LSDA 编码 0x{lsdaEncoding:x2}"); return; }
         }
         else if (augmentationSize != 1) { skipped.Add($"0x{fde:x}: 不支持的 CIE 增强长度 {augmentationSize}"); return; }
         if (cieData[offset] != 0x1b) { skipped.Add($"0x{fde:x}: 不支持的 FDE 指针编码 0x{cieData[offset]:x2}"); return; }
@@ -147,9 +148,13 @@ public sealed class FunctionTable
             ranges.Add(new(start, checked(start + range), BoundaryEvidence.EhFrame, null));
             return;
         }
-        var augmentationBytes = image.Read(fde + 16, 9);
-        if (augmentationBytes[0] != 8) { skipped.Add($"0x{fde:x}: 不支持的 FDE LSDA 增强长度 {augmentationBytes[0]}"); return; }
-        var lsda = checked((ulong)((long)fde + 17 + BinaryPrimitives.ReadInt64LittleEndian(augmentationBytes[1..])));
+        var lsdaSize = lsdaEncoding == 0x1b ? 4 : 8;
+        var augmentationBytes = image.Read(fde + 16, 1 + lsdaSize);
+        if (augmentationBytes[0] != lsdaSize) { skipped.Add($"0x{fde:x}: 不支持的 FDE LSDA 增强长度 {augmentationBytes[0]}"); return; }
+        long lsdaRel = lsdaSize == 4
+            ? BinaryPrimitives.ReadInt32LittleEndian(augmentationBytes[1..])
+            : BinaryPrimitives.ReadInt64LittleEndian(augmentationBytes[1..]);
+        var lsda = checked((ulong)((long)fde + 17 + lsdaRel));
         var regions = ExceptionTable.Read(image, lsda, start, checked(start + range));
         ranges.Add(new(start, checked(start + range), BoundaryEvidence.EhFrame, null) { ExceptionRegions = regions });
     }

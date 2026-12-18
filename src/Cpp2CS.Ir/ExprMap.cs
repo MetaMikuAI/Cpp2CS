@@ -75,6 +75,17 @@ public static class ExprMap
                     var a = Map(c.Condition, f); var b = Map(c.Taken, f);
                     return ReferenceEquals(a, c.Condition) && ReferenceEquals(b, c.Taken) ? c : c with { Condition = a, Taken = b };
                 }
+            case MergeFlags m:
+                {
+                    var a = Map(m.BaseFlags, f); var b = Map(m.NewFlags, f);
+                    return ReferenceEquals(a, m.BaseFlags) && ReferenceEquals(b, m.NewFlags) ? m : m with { BaseFlags = a, NewFlags = b };
+                }
+            case ExplicitFlags ef:
+                {
+                    var n = Map(ef.Neg, f); var z = Map(ef.Zero, f); var c = Map(ef.Carry, f); var v = Map(ef.Overflow, f); var p = Map(ef.Parity, f);
+                    return ReferenceEquals(n, ef.Neg) && ReferenceEquals(z, ef.Zero) && ReferenceEquals(c, ef.Carry) && ReferenceEquals(v, ef.Overflow) && ReferenceEquals(p, ef.Parity)
+                        ? ef : new ExplicitFlags(n, z, c, v, p);
+                }
             case Intrinsic i:
                 {
                     Expr[]? args = null;
@@ -107,6 +118,8 @@ public static class ExprMap
         Flags f => f.Right is null ? [f.Left] : [f.Left, f.Right],
         TestFlags t => [t.FlagsValue],
         ConditionalFlags c => [c.Condition, c.Taken],
+        MergeFlags m => [m.BaseFlags, m.NewFlags],
+        ExplicitFlags ef => [ef.Neg, ef.Zero, ef.Carry, ef.Overflow, ef.Parity],
         Intrinsic i => i.Arguments,
         _ => [],
     };
@@ -130,6 +143,7 @@ public static class ExprMap
         Assign a => [a.Value],
         Define d => [d.Value],
         Store s => [s.Target, s.Value],
+        OrderedAccess m => m.Stored is { } v ? [m.Pointer, v] : [m.Pointer],
         Call c => [c.Target, .. c.Arguments, .. c.DelegateReceiver is { } receiver ? new[] { receiver } : [], .. c.StackPointer is { } sp ? new[] { sp } : []],
         Branch b => [b.Condition],
         IndirectJump j => [j.Target],
@@ -148,6 +162,13 @@ public static class ExprMap
                 {
                     var t = f(s.Target); var v = f(s.Value);
                     return ReferenceEquals(t, s.Target) && ReferenceEquals(v, s.Value) ? s : s with { Target = t, Value = v };
+                }
+            case OrderedAccess access:
+                {
+                    var pointer = f(access.Pointer);
+                    var stored = access.Stored is { } value ? f(value) : null;
+                    return ReferenceEquals(pointer, access.Pointer) && ReferenceEquals(stored, access.Stored)
+                        ? access : access with { Pointer = pointer, Stored = stored };
                 }
             case Call c:
                 {

@@ -36,6 +36,18 @@ public sealed record Store(ulong Address, Expr Target, Expr Value) : Stmt(Addres
     public override string ToString() => $"[{Target}]:{Value.Width} = {Value}";
 }
 
+/// <summary>单次原子访存的顺序。</summary>
+public enum MemoryOrder : byte { None, AcquireRCsc, AcquireRCpc, Release, RelaxedAtomic }
+
+/// <summary>有序访存语句。读取结果无人使用时也保留原地址、宽度和访问次数。</summary>
+public sealed record OrderedAccess(ulong Address, Expr Pointer, int Width, MemoryOrder Order, Expr? Stored, Storage? Result) : Stmt(Address)
+{
+    public Variable? Defined { get; init; }
+    public override string ToString() => Stored is null
+        ? $"{Defined?.ToString() ?? Result?.ToString() ?? "_"} = {Order}[{Pointer}]:{Width}"
+        : $"{Order}[{Pointer}]:{Width} = {Stored}";
+}
+
 public enum CallKind : byte { Direct, Indirect, Tail, TailIndirect }
 
 /// <summary>
@@ -129,6 +141,12 @@ public enum OpKind : byte
     ExecutingAssembly,
     /// <summary>原址解析并发布 IL2CPP 元数据槽。输入是槽地址，是否返回解析值取决于原生入口原型。</summary>
     InitializeRuntimeMetadata,
+}
+
+/// <summary>两个标量栈出参已显式化的外部调用的种类。</summary>
+public enum ImportOutPairKind : byte
+{
+    SinCosSingle,
 }
 
 /// <summary>调用所表达的运行时操作。Operand：类型（TypeRef）、异常名、槽位号等，见 <see cref="OpKind"/>。</summary>
@@ -238,6 +256,14 @@ public sealed record Trap(ulong Address, string Kind) : Stmt(Address)
 public sealed record Opaque(ulong Address, string Text) : Stmt(Address)
 {
     public override string ToString() => $"opaque \"{Text}\"";
+}
+
+public enum FenceKind : byte { Unmodeled, FullMemory }
+
+/// <summary>原生顺序约束。保留未能确定托管语义的屏障及其原指令。</summary>
+public sealed record Fence(ulong Address, FenceKind Kind, string Instruction) : Stmt(Address)
+{
+    public override string ToString() => $"fence {Instruction}";
 }
 
 /// <summary>对语义无影响但值得保留的指令（屏障、预取、hint）。</summary>

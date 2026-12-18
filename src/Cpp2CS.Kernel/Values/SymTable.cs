@@ -382,7 +382,7 @@ public sealed partial class SymTable
         return Op(Operator.Of(op), width, operand);
     }
 
-    public Sym Convert(ConvKind kind, Sym operand, int width)
+    public Sym Convert(ConvKind kind, Sym operand, int width, FloatOverflowMode floatOverflow = FloatOverflowMode.Saturate)
     {
         operand = Resolve(operand);
         switch (kind)
@@ -396,9 +396,9 @@ public sealed partial class SymTable
             case ConvKind.SignExtend when operand is ConcatSym { Parts: [ConstSym { Value: 0 } zero, ..] }:
                 return Concat(zero, Slice(Convert(ConvKind.SignExtend, Slice(operand, zero.Width, operand.Width - zero.Width), width), 0, width - zero.Width));
         }
-        if (operand is ConstSym k && operand.Width <= 64 && Fold.Convert(kind, new IrConst(k.Value, k.Width), width) is IrConst folded)
+        if (floatOverflow == FloatOverflowMode.Saturate && operand is ConstSym k && operand.Width <= 64 && Fold.Convert(kind, new IrConst(k.Value, k.Width), width) is IrConst folded)
             return Const(folded.Value, width);
-        return Op(Operator.Of(kind), width, operand);
+        return Op(Operator.Of(kind, floatOverflow), width, operand);
     }
 
     public Sym Compare(Cond cond, Sym left, Sym right)

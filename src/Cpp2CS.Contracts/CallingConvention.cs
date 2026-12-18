@@ -129,4 +129,13 @@ public sealed class CallingConvention
         };
         return new(reads.ToArray(), results, source);
     }
+
+    /// <summary>按 C 原型换算 libm 数学导入函数的寄存器签名。</summary>
+    public CallSignature MathCallSignature(MathImportSignature signature)
+    {
+        var args = new CArgKind[signature.Parameters.Length];
+        for (var i = 0; i < args.Length; i++)
+            args[i] = signature.IsInteger(i) ? CArgKind.Integer : CArgKind.Float;
+        return CCallSignature(args, CArgKind.Float, "libm");
+    }
 }

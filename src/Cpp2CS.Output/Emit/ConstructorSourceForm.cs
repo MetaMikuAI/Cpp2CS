@@ -71,7 +71,7 @@ internal static class ConstructorSourceForm
                 ArrayBoundValue a => Children($"{(a.Lower ? "lower" : "length")} {a.Dimension}", [a.Array]),
                 BinaryValue b => Children($"{b.Op} {b.Type}/{b.Width}", [b.Left, b.Right]),
                 UnaryValue u => Children($"{u.Op} {u.Type}/{u.Width}", [u.Operand]),
-                ConversionValue c => Children($"{c.Kind} {c.Type}/{c.Width}", [c.Operand]),
+                ConversionValue c => Children(c.FloatOverflow == FloatOverflowMode.Saturate ? $"{c.Kind} {c.Type}/{c.Width}" : $"{c.Kind}.{c.FloatOverflow} {c.Type}/{c.Width}", [c.Operand]),
                 ComparisonValue c => Children($"{c.Condition} {c.Type}", [c.Left, c.Right]),
                 ChoiceValue c => Children($"? {c.Type}/{c.Width}", [c.Condition, c.True, c.False]),
                 BooleanValue b => Children($"{(b.IsAnd ? "&&" : "||")} {b.Type}", [b.Left, b.Right]),

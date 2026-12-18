@@ -216,9 +216,11 @@ public sealed class ImageDocument
     private static ImageDocument LoadElf(ImageReader reader)
     {
         reader.Require(0, 64);
-        if (reader.Byte(4) != 2 || reader.Byte(5) != 1 || reader.Byte(6) != 1 || reader.U16(18) != 183 ||
+        var machine = reader.U16(18);
+        if (reader.Byte(4) != 2 || reader.Byte(5) != 1 || reader.Byte(6) != 1 || machine is not (183 or 62) ||
             reader.U32(20) != 1 || reader.U16(16) is not (2 or 3) || reader.U16(52) != 64)
-            throw new InvalidDataException("需要 little-endian ELF64 AArch64 ET_EXEC/ET_DYN");
+            throw new InvalidDataException("需要 little-endian ELF64 AArch64/x86-64 ET_EXEC/ET_DYN");
+        var architecture = machine == 183 ? Cpp2CS.Model.Architecture.Arm64 : Cpp2CS.Model.Architecture.X64;
         var phoff = reader.Offset(reader.U64(32));
         var shoff = reader.Offset(reader.U64(40));
         var phsize = reader.U16(54);
@@ -344,7 +346,7 @@ public sealed class ImageDocument
             }
             else if (tags.GetValueOrDefault(2) != 0) throw new InvalidDataException("缺少 DT_JMPREL");
         }
-        collector.ScanElf();
+        collector.ScanElf(architecture);
         var fixups = collector.Pointers;
         var imports = new Dictionary<ulong, string>();
         var slots = new Dictionary<ulong, string>();
@@ -356,7 +358,7 @@ public sealed class ImageDocument
             if (entry.Defined) fixups[address] = unchecked(entry.Value + (ulong)addend);
             else imports[address] = entry.Name;
         }
-        return new(reader.Bytes, Cpp2CS.Model.Architecture.Arm64, BinaryFormat.Elf64, ranges.Min(r => r.Address), ranges, collector.Summaries, collector.CodeRelocations)
+        return new(reader.Bytes, architecture, BinaryFormat.Elf64, ranges.Min(r => r.Address), ranges, collector.Summaries, collector.CodeRelocations)
         {
             EhFrameHeader = ehFrameHeader,
             RelroRanges = relroRanges,

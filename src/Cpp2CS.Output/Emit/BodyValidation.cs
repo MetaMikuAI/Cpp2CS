@@ -236,6 +236,8 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
                 if (CilOperators.Unary(u.Op) is null && CilOperators.Math(u.Op) is null)
                     return new(EmissionProblemKind.Unsupported, $"运算 {u.Op} 尚未支持 CIL 写出");
                 break;
+            case ConversionValue { Kind: ConvKind.FloatToUInt, FloatOverflow: FloatOverflowMode.Indefinite }:
+                return new(EmissionProblemKind.Unsupported, "无符号浮点转整数不定值模式尚未支持 CIL 写出");
             case ConversionValue { Kind: ConvKind.FloatToSInt or ConvKind.FloatToUInt, Width: not (32 or 64) }:
                 return new(EmissionProblemKind.Unsupported, "浮点转换 目标需要 32 或 64 位整数");
             case ConversionValue c when c.Type is not GenericParameterRef { NativeScalar: not null }

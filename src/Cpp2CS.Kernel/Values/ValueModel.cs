@@ -211,6 +211,9 @@ public sealed partial class ValueModel
             case Define define:
                 values[define.Target] = list[0];
                 break;
+            case OrderedAccess { Defined: { } target }:
+                values[target] = Syms.Unknown("原子访存", target.Width);
+                break;
             case Call call:
                 {
                     var arguments = list.AsSpan(1, call.Arguments.Length).ToArray();
@@ -257,7 +260,9 @@ public sealed partial class ValueModel
             case Compare c:
                 return Syms.Compare(c.Cond, Eval(c.Left), Eval(c.Right));
             case Ir.Convert c:
-                return Syms.Convert(c.Kind, Eval(c.Operand), c.Width);
+                return c.RoundToEven
+                    ? Syms.Unknown("带舍入的浮点转整数未建模", c.Width)
+                    : Syms.Convert(c.Kind, Eval(c.Operand), c.Width, c.FloatOverflow);
             case Select s:
                 return Syms.Select(Eval(s.Condition), Eval(s.True), Eval(s.False), s.Width);
             case Logical l:
@@ -291,7 +296,7 @@ public sealed partial class ValueModel
                 return Syms.Unknown(u.Reason, u.Width);
             case Intrinsic i:
                 return Syms.Intrinsic(i.Name, i.Arguments.Select(Eval).ToArray(), i.Width);
-            case Flags or TestFlags or ConditionalFlags:
+            case Flags or TestFlags or ConditionalFlags or MergeFlags or ExplicitFlags:
                 return Syms.Unknown("未归一的标志位", Math.Max(1, expression.Width));
             default:
                 return Syms.Unknown($"表达式 {expression.GetType().Name}", Math.Max(1, expression.Width));

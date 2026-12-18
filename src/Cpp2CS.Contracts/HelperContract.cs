@@ -90,3 +90,32 @@ public interface IHelperDirectory
     /// <summary>该地址的写屏障是否只标记 GC 卡页而不写入引用。</summary>
     bool IsNotificationOnlyBarrier(ulong address) => false;
 }
+
+/// <summary>平台导入的 C 参数或返回值类别。</summary>
+public enum ImportValueKind : byte { IntegerOrPointer, Float32, Float64 }
+
+/// <summary>前端给出的导入函数原型描述。</summary>
+public sealed record PlatformImportPrototype(
+    ImportValueKind[] Parameters,
+    ImportValueKind? Return,
+    string Source,
+    ImportOutPairKind? OutPair = null);
+
+/// <summary>平台导入契约：由平台前端声明本平台的不返回导入函数名、异常/运行时导入原型与标准库导入签名。</summary>
+public interface IPlatformImports
+{
+    bool IsNoReturnImport(string importName);
+    CallSignature? ImportSignature(string importName, CallingConvention convention);
+    HelperPrototype? ImportHelperPrototype(string importName);
+    PlatformImportPrototype? ImportPrototype(string importName);
+}
+
+/// <summary>空的平台导入实现（不声明任何平台专有符号）。</summary>
+public sealed class NullPlatformImports : IPlatformImports
+{
+    public static readonly NullPlatformImports Instance = new();
+    public bool IsNoReturnImport(string importName) => false;
+    public CallSignature? ImportSignature(string importName, CallingConvention convention) => null;
+    public HelperPrototype? ImportHelperPrototype(string importName) => null;
+    public PlatformImportPrototype? ImportPrototype(string importName) => null;
+}

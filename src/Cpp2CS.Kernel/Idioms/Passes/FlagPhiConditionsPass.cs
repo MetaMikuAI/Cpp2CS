@@ -18,7 +18,7 @@ internal static class FlagPhiConditionsPass
                 foreach (var test in tests)
                 {
                     var conditions = phi.Sources.Select(v => Fold.TestFlags(ExpandFlags(new Use(v, 0)), test.Code)).ToArray();
-                    if (conditions.Any(c => ExprMap.Walk(c).Any(e => e is TestFlags or Flags or ConditionalFlags or Unknown or Load)))
+                    if (conditions.Any(c => ExprMap.Walk(c).Any(e => e is TestFlags or Flags or ConditionalFlags or MergeFlags or ExplicitFlags or Unknown or Load)))
                         continue;
                     var result = state.Fresh();
                     var inputs = conditions.Select(_ => state.Fresh()).ToArray();

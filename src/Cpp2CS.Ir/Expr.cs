@@ -3,7 +3,7 @@ namespace Cpp2CS.Ir;
 
 public enum BinOp : byte
 {
-    Add, Sub, Mul, SDiv, UDiv, SRem, URem, And, Or, Xor, Shl, LShr, AShr, Ror,
+    Add, Sub, Mul, SDiv, UDiv, SRem, URem, And, Or, Xor, Shl, LShr, AShr, Ror, Rol,
     MulHighS, MulHighU,
     FAdd, FSub, FMul, FDiv, FMin, FMax,
     /// <summary>单侧 quiet NaN 时取数值；signaling NaN 仍优先传播。</summary>
@@ -12,7 +12,7 @@ public enum BinOp : byte
 
 public enum UnOp : byte
 {
-    Neg, Not, Clz, Cls, Rbit, PopCount,
+    Neg, Not, Clz, Cls, Rbit, PopCount, Ctz,
     /// <summary>整个操作数的字节序反转。</summary>
     Bswap,
     /// <summary>每 16 位/32 位内部的字节序反转（ARM64 rev16/rev32）。</summary>
@@ -47,10 +47,36 @@ public enum FlagKind : byte
     Sub,
     /// <summary>L + R（cmn/adds）。</summary>
     Add,
+    /// <summary>L + R（反极性进位 !carryOut，与借位极性统一）。</summary>
+    AddInvertedCarry,
     /// <summary>逻辑结果与 0 比较（tst/ands/x64 test 等）；R 为参与 and 的另一个操作数，或者为 null 表示 L 本身。</summary>
     Logic,
+    /// <summary>逻辑结果与 0 比较（C=1 即无借位, V=0）；R 为参与 and 的另一个操作数，或者为 null 表示 L 本身。</summary>
+    LogicSetCarry,
     /// <summary>浮点比较（fcmp/ucomiss/comisd）。</summary>
     FloatCompare,
+    /// <summary>浮点比较（无序时 Z=1, C=0, P=1；相等时 Z=1, C=1, P=0；小于时 Z=0, C=0, P=0；大于时 Z=0, C=1, P=0）。</summary>
+    FloatUnorderedCompare,
+}
+
+/// <summary>浮点转整数越界或 NaN 时的语义模式。</summary>
+public enum FloatOverflowMode : byte
+{
+    /// <summary>饱和到目标整数范围（NaN 得 0）。</summary>
+    Saturate,
+    /// <summary>返回固定整数未定值（目标位宽最小有符号值，如 0x80000000）。</summary>
+    Indefinite,
+}
+
+/// <summary>统一 5 位标志掩码（bit4=P, bit3=N, bit2=Z, bit1=C, bit0=V）。</summary>
+public static class FlagBits
+{
+    public const byte V = 1;
+    public const byte C = 2;
+    public const byte Z = 4;
+    public const byte N = 8;
+    public const byte P = 16;
+    public const byte All = P | N | Z | C | V;
 }
 
 /// <summary>
@@ -104,6 +130,10 @@ public sealed record Compare(Cond Cond, Expr Left, Expr Right) : Expr(1)
 
 public sealed record Convert(ConvKind Kind, Expr Operand, int Width) : Expr(Width)
 {
+    /// <summary>浮点转整数越界或 NaN 时的语义模式：默认饱和；返回固定未定值的指令集由提升器设为 Indefinite。</summary>
+    public FloatOverflowMode FloatOverflow { get; init; } = FloatOverflowMode.Saturate;
+    /// <summary>浮点转整数是否按最近偶数舍入（默认向零截断）。</summary>
+    public bool RoundToEven { get; init; }
     public override string ToString() => $"{Kind}{Width}({Operand})";
 }
 
@@ -151,6 +181,18 @@ public sealed record TestFlags(Expr FlagsValue, FlagCondition Code) : Expr(1)
 public sealed record ConditionalFlags(Expr Condition, Expr Taken, byte Nzcv) : Expr(0)
 {
     public override string ToString() => $"ccmp({Condition}, {Taken}, #{Nzcv})";
+}
+
+/// <summary>部分标志更新：PreserveMask 中的位沿用 BaseFlags，其余位取自 NewFlags（如保留进位位的自增/自减）。</summary>
+public sealed record MergeFlags(Expr BaseFlags, Expr NewFlags, byte PreserveMask) : Expr(0)
+{
+    public override string ToString() => $"mergeflags({BaseFlags}, {NewFlags}, 0x{PreserveMask:x})";
+}
+
+/// <summary>显式逐位标志值（各操作数均为 1 位布尔表达式，对应 N、Z、C、V、P）。</summary>
+public sealed record ExplicitFlags(Expr Neg, Expr Zero, Expr Carry, Expr Overflow, Expr Parity) : Expr(0)
+{
+    public override string ToString() => $"flags({Neg}, {Zero}, {Carry}, {Overflow}, {Parity})";
 }
 
 /// <summary>相对入口 SP 的栈地址（帧分析之后出现）。</summary>

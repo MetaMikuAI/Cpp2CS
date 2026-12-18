@@ -3,7 +3,10 @@ using System.Buffers.Binary;
 namespace Cpp2CS.Image;
 
 /// <summary>LSDA action 链上的一条记录。</summary>
-public sealed record ExceptionAction(ulong Address, long Filter, long NextOffset, ulong? TypeInfo, string Kind);
+public sealed record ExceptionAction(ulong Address, long Filter, long NextOffset, ulong? TypeInfo, string Kind)
+{
+    public byte TypeEncoding { get; init; }
+}
 
 /// <summary>
 /// ARM64 .eh_frame 的 LSDA（gcc_except_table）解析。
@@ -92,7 +95,7 @@ public static class ExceptionTable
                 var type = filter > 0 ? TypeInfo(filter) : null;
                 actions.Add(new(at, filter, next, type, filter == 0 ? "cleanup"
                     : filter < 0 ? "exception-specification-unresolved"
-                    : type is null or 0 ? "catch-all" : "typed-catch"));
+                    : type is null or 0 ? "catch-all" : "typed-catch") { TypeEncoding = typeEncoding });
                 if (next == 0) return actions.ToArray();
                 cursor = checked((ulong)((long)nextAt + next));
             }

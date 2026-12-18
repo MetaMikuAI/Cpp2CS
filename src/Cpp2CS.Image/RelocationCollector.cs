@@ -27,8 +27,9 @@ internal sealed class RelocationCollector(ImageReader reader, List<ImageRange> r
         tables.Add(new(name, format, offset, size, stride));
     }
 
-    public void ScanElf()
+    public void ScanElf(Cpp2CS.Model.Architecture architecture)
     {
+        var prefix = architecture == Cpp2CS.Model.Architecture.Arm64 ? "AARCH64" : "X86_64";
         foreach (var table in tables)
         {
             var kinds = new Dictionary<string, long>();
@@ -44,7 +45,7 @@ internal sealed class RelocationCollector(ImageReader reader, List<ImageRange> r
                     if ((address & 1) == 0)
                     {
                         if (address % 8 != 0) throw new InvalidDataException("RELR 地址未按指针宽度对齐");
-                        Record(address, 8, "AARCH64_RELR", position, kinds);
+                        Record(address, 8, $"{prefix}_RELR", position, kinds);
                         fixups++;
                         next = checked(address + 8);
                         haveBase = true;
@@ -55,7 +56,7 @@ internal sealed class RelocationCollector(ImageReader reader, List<ImageRange> r
                         for (var bit = 1; bit < 64; bit++)
                             if ((address & (1UL << bit)) != 0)
                             {
-                                Record(checked(next + (ulong)(bit - 1) * 8), 8, "AARCH64_RELR", position, kinds);
+                                Record(checked(next + (ulong)(bit - 1) * 8), 8, $"{prefix}_RELR", position, kinds);
                                 fixups++;
                             }
                         next = checked(next + 63 * 8);
@@ -64,15 +65,23 @@ internal sealed class RelocationCollector(ImageReader reader, List<ImageRange> r
                 }
                 var info = reader.U64(position + 8);
                 var kind = (uint)info;
-                var size = ElfWidth(kind);
-                if (size == 0) { Increment(kinds, "AARCH64_NONE"); continue; }
-                Record(address, size, $"AARCH64_{kind}", position, kinds);
+                var size = ElfWidth(architecture, kind);
+                if (size == 0) { Increment(kinds, $"{prefix}_NONE"); continue; }
+                Record(address, size, $"{prefix}_{kind}", position, kinds);
                 // REL 格式的加数在目标位置本身，读取时取文件内容即可，不进入表
                 if (table.Format == "RELA")
                 {
                     var addend = reader.I64(position + 16);
-                    if (kind == 1027) Pointers[address] = (ulong)addend;
-                    else if (kind is 257 or 1025 or 1026) SymbolPointers[address] = ((uint)(info >> 32), addend);
+                    if (architecture == Cpp2CS.Model.Architecture.Arm64)
+                    {
+                        if (kind == 1027) Pointers[address] = (ulong)addend;
+                        else if (kind is 257 or 1025 or 1026) SymbolPointers[address] = ((uint)(info >> 32), addend);
+                    }
+                    else
+                    {
+                        if (kind == 8) Pointers[address] = (ulong)addend;
+                        else if (kind is 1 or 6 or 7) SymbolPointers[address] = ((uint)(info >> 32), addend);
+                    }
                 }
                 fixups++;
             }
@@ -135,16 +144,30 @@ internal sealed class RelocationCollector(ImageReader reader, List<ImageRange> r
             CodeRelocations.Add(new(address, size, kind, position));
     }
 
-    private static int ElfWidth(uint kind) => kind switch
+    private static int ElfWidth(Cpp2CS.Model.Architecture architecture, uint kind) => architecture switch
     {
-        0 => 0,
-        257 or 260 or 307 or 1025 or 1026 or 1027 or 1028 or 1029 or 1030 or 1032 => 8,
-        258 or 261 or 308 => 4,
-        259 or 262 => 2,
-        >= 263 and <= 280 or >= 282 and <= 293 or >= 300 and <= 306 or >= 309 and <= 312 => 4,
-        >= 512 and <= 559 => 4,
-        1031 => 16,
-        _ => throw new NotSupportedException($"AArch64 relocation type {kind} 未支持，不能确认代码覆盖")
+        Cpp2CS.Model.Architecture.Arm64 => kind switch
+        {
+            0 => 0,
+            257 or 260 or 307 or 1025 or 1026 or 1027 or 1028 or 1029 or 1030 or 1032 => 8,
+            258 or 261 or 308 => 4,
+            259 or 262 => 2,
+            >= 263 and <= 280 or >= 282 and <= 293 or >= 300 and <= 306 or >= 309 and <= 312 => 4,
+            >= 512 and <= 559 => 4,
+            1031 => 16,
+            _ => throw new NotSupportedException($"AArch64 relocation type {kind} 未支持，不能确认代码覆盖")
+        },
+        Cpp2CS.Model.Architecture.X64 => kind switch
+        {
+            0 => 0,
+            1 or 6 or 7 or 8 or 16 or 17 or 18 or 24 or 25 or 27 or 28 or 29 or 31 or 33 or 37 => 8,
+            2 or 3 or 4 or 9 or 10 or 11 or 19 or 20 or 21 or 22 or 23 or 26 or 32 or 34 or 41 or 42 => 4,
+            12 or 13 => 2,
+            14 or 15 => 1,
+            36 => 16,
+            _ => throw new NotSupportedException($"x86-64 relocation type {kind} 未支持，不能确认代码覆盖")
+        },
+        _ => throw new NotSupportedException($"未支持的 ELF 机器类型：{architecture}"),
     };
 
     private static void Increment(Dictionary<string, long> counts, string kind) => counts[kind] = counts.GetValueOrDefault(kind) + 1;

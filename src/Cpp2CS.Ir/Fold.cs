@@ -11,7 +11,9 @@ public static class Fold
     {
         Binary b => Binary(b.Op, Simplify(b.Left), Simplify(b.Right), b.Width),
         Unary u => Unary(u.Op, Simplify(u.Operand), u.Width),
-        Convert c => Convert(c.Kind, Simplify(c.Operand), c.Width),
+        Convert c => c.Kind is ConvKind.FloatToSInt or ConvKind.FloatToUInt && (c.FloatOverflow != FloatOverflowMode.Saturate || c.RoundToEven)
+            ? c with { Operand = Simplify(c.Operand) }
+            : Convert(c.Kind, Simplify(c.Operand), c.Width),
         Compare c => Compare(c.Cond, Simplify(c.Left), Simplify(c.Right)),
         Select s => Select(Simplify(s.Condition), Simplify(s.True), Simplify(s.False), s.Width),
         Logical l => Logical(l.IsAnd, Simplify(l.Left), Simplify(l.Right)),
@@ -22,6 +24,8 @@ public static class Fold
         Flags f => new Flags(f.Kind, Simplify(f.Left), f.Right is null ? null : Simplify(f.Right), f.OperandWidth),
         TestFlags t => TestFlags(Simplify(t.FlagsValue), t.Code),
         ConditionalFlags c => new ConditionalFlags(Simplify(c.Condition), Simplify(c.Taken), c.Nzcv),
+        MergeFlags m => new MergeFlags(Simplify(m.BaseFlags), Simplify(m.NewFlags), m.PreserveMask),
+        ExplicitFlags ef => new ExplicitFlags(Simplify(ef.Neg), Simplify(ef.Zero), Simplify(ef.Carry), Simplify(ef.Overflow), Simplify(ef.Parity)),
         Intrinsic i => new Intrinsic(i.Name, i.Arguments.Select(Simplify).ToArray(), i.Width),
         _ => expr,
     };
@@ -99,6 +103,7 @@ public static class Fold
             BinOp.Shl when width <= 64 => (a << Shift()) & mask,
             BinOp.LShr when width <= 64 => a >> Shift(),
             BinOp.AShr when width <= 64 => (ulong)(SignExtend(a, width) >> Shift()) & mask,
+            BinOp.Rol when width <= 64 => (Shift() == 0 ? a : (a << Shift()) | (a >> (width - Shift()))) & mask,
             BinOp.UDiv when b != 0 => a / b,
             BinOp.URem when b != 0 => a % b,
             BinOp.SDiv when b != 0 && !(SignExtend(b, width) == -1 && SignExtend(a, width) == SignExtend(1UL << (width - 1), width)) =>
@@ -373,6 +378,60 @@ public static class Fold
                         _ => new TestFlags(flags, code),
                     };
                 }
+            case Flags { Kind: FlagKind.LogicSetCarry } logicSetCarry:
+                {
+                    var value = logicSetCarry.Right is null ? logicSetCarry.Left : Binary(BinOp.And, logicSetCarry.Left, logicSetCarry.Right, logicSetCarry.OperandWidth);
+                    var zero = C(0, logicSetCarry.OperandWidth);
+                    return code switch
+                    {
+                        FlagCondition.Eq => Compare(Cond.Eq, value, zero),
+                        FlagCondition.Ne => Compare(Cond.Ne, value, zero),
+                        FlagCondition.Mi or FlagCondition.Lt => Compare(Cond.Slt, value, zero),
+                        FlagCondition.Pl or FlagCondition.Ge => Compare(Cond.Sge, value, zero),
+                        FlagCondition.Gt => Compare(Cond.Sgt, value, zero),
+                        FlagCondition.Le => Compare(Cond.Sle, value, zero),
+                        FlagCondition.Hs or FlagCondition.Vc => C(1, 1),
+                        FlagCondition.Lo or FlagCondition.Vs => C(0, 1),
+                        FlagCondition.Hi => Compare(Cond.Ne, value, zero),
+                        FlagCondition.Ls => Compare(Cond.Eq, value, zero),
+                        _ => new TestFlags(flags, code),
+                    };
+                }
+            case Flags { Kind: FlagKind.AddInvertedCarry, Right: { } right } addInv:
+                {
+                    if (code is FlagCondition.Mi or FlagCondition.Pl)
+                        return Compare(code == FlagCondition.Mi ? Cond.Slt : Cond.Sge, Binary(BinOp.Add, addInv.Left, right, addInv.OperandWidth), C(0, addInv.OperandWidth));
+                    if (code is FlagCondition.Eq or FlagCondition.Ne)
+                        return Compare(code == FlagCondition.Eq ? Cond.Eq : Cond.Ne, Binary(BinOp.Add, addInv.Left, right, addInv.OperandWidth), C(0, addInv.OperandWidth));
+                    if (right is Const amount && code is FlagCondition.Hs or FlagCondition.Lo or FlagCondition.Hi or FlagCondition.Ls)
+                    {
+                        // 反极性进位：C = !carryOut；k=0 时永不进位（C=1），否则 carryOut <=> Left >= 2^w - k
+                        if (amount.Value == 0)
+                            return code switch
+                            {
+                                FlagCondition.Hs => C(1, 1),
+                                FlagCondition.Lo => C(0, 1),
+                                FlagCondition.Hi => Compare(Cond.Ne, addInv.Left, C(0, addInv.OperandWidth)),
+                                _ => Compare(Cond.Eq, addInv.Left, C(0, addInv.OperandWidth)),
+                            };
+                        var boundary = C(unchecked(0UL - amount.Value), addInv.OperandWidth);
+                        var condition = code switch
+                        {
+                            FlagCondition.Lo => Cond.Uge,
+                            FlagCondition.Hs => Cond.Ult,
+                            FlagCondition.Hi => Cond.Ult,
+                            _ => Cond.Uge,
+                        };
+                        return Compare(condition, addInv.Left, boundary);
+                    }
+                    if (right is Const k && k.Value != 0 && k.Value != 1UL << (addInv.OperandWidth - 1) && code is FlagCondition.Ge or FlagCondition.Lt or FlagCondition.Gt or FlagCondition.Le)
+                    {
+                        var negated = C((ulong)-(long)k.Value, addInv.OperandWidth);
+                        var cond = code switch { FlagCondition.Ge => Cond.Sge, FlagCondition.Lt => Cond.Slt, FlagCondition.Gt => Cond.Sgt, _ => Cond.Sle };
+                        return Compare(cond, addInv.Left, negated);
+                    }
+                    break;
+                }
             case Flags { Kind: FlagKind.FloatCompare, Right: { } right } fc:
                 {
                     Cond? cond = code switch
@@ -394,6 +453,55 @@ public static class Fold
                     if (cond is { } c) return new Compare(c, fc.Left, right);
                     break;
                 }
+            case Flags { Kind: FlagKind.FloatUnorderedCompare, Right: { } right } fuc:
+                {
+                    if (code is FlagCondition.Mi or FlagCondition.Vs or FlagCondition.Lt) return C(0, 1);
+                    if (code is FlagCondition.Pl or FlagCondition.Vc or FlagCondition.Ge) return C(1, 1);
+                    Cond? cond = code switch
+                    {
+                        FlagCondition.Eq or FlagCondition.Le => Cond.FUeq,
+                        FlagCondition.Ne or FlagCondition.Gt => Cond.FNe,
+                        FlagCondition.Lo => Cond.FUlt,
+                        FlagCondition.Hs => Cond.FGe,
+                        FlagCondition.Ls => Cond.FUle,
+                        FlagCondition.Hi => Cond.FGt,
+                        FlagCondition.Parity => Cond.FUnordered,
+                        FlagCondition.NoParity => Cond.FOrdered,
+                        _ => null,
+                    };
+                    if (cond is { } c) return new Compare(c, fuc.Left, right);
+                    break;
+                }
+            case MergeFlags merge:
+                {
+                    var needed = NeededFlagBits(code);
+                    if ((needed & merge.PreserveMask) == 0)
+                        return TestFlags(merge.NewFlags, code);
+                    if ((needed & ~merge.PreserveMask) == 0)
+                        return TestFlags(merge.BaseFlags, code);
+                    break;
+                }
+            case ExplicitFlags ef:
+                return code switch
+                {
+                    FlagCondition.Eq => ef.Zero,
+                    FlagCondition.Ne => Not(ef.Zero),
+                    FlagCondition.Hs => ef.Carry,
+                    FlagCondition.Lo => Not(ef.Carry),
+                    FlagCondition.Mi => ef.Neg,
+                    FlagCondition.Pl => Not(ef.Neg),
+                    FlagCondition.Vs => ef.Overflow,
+                    FlagCondition.Vc => Not(ef.Overflow),
+                    FlagCondition.Hi => Logical(true, ef.Carry, Not(ef.Zero)),
+                    FlagCondition.Ls => Logical(false, Not(ef.Carry), ef.Zero),
+                    FlagCondition.Ge => Compare(Cond.Eq, ef.Neg, ef.Overflow),
+                    FlagCondition.Lt => Compare(Cond.Ne, ef.Neg, ef.Overflow),
+                    FlagCondition.Gt => Logical(true, Not(ef.Zero), Compare(Cond.Eq, ef.Neg, ef.Overflow)),
+                    FlagCondition.Le => Logical(false, ef.Zero, Compare(Cond.Ne, ef.Neg, ef.Overflow)),
+                    FlagCondition.Parity => ef.Parity,
+                    FlagCondition.NoParity => Not(ef.Parity),
+                    _ => new TestFlags(flags, code),
+                };
             case ConditionalFlags ccmp when ccmp.Condition is not Const:
                 {
                     var taken = TestFlags(ccmp.Taken, code);
@@ -405,4 +513,17 @@ public static class Fold
         }
         return new TestFlags(flags, code);
     }
+
+    private static byte NeededFlagBits(FlagCondition code) => code switch
+    {
+        FlagCondition.Eq or FlagCondition.Ne => FlagBits.Z,
+        FlagCondition.Hs or FlagCondition.Lo => FlagBits.C,
+        FlagCondition.Mi or FlagCondition.Pl => FlagBits.N,
+        FlagCondition.Vs or FlagCondition.Vc => FlagBits.V,
+        FlagCondition.Hi or FlagCondition.Ls => FlagBits.C | FlagBits.Z,
+        FlagCondition.Ge or FlagCondition.Lt => FlagBits.N | FlagBits.V,
+        FlagCondition.Gt or FlagCondition.Le => FlagBits.Z | FlagBits.N | FlagBits.V,
+        FlagCondition.Parity or FlagCondition.NoParity => FlagBits.P,
+        _ => 0,
+    };
 }
