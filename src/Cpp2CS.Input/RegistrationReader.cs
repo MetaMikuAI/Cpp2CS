@@ -32,12 +32,14 @@ namespace Cpp2CS.Input
 
         private readonly ImageDocument image;
         private readonly ProgramModel model;
+        private readonly double il2CppVersion;
         private readonly List<string> problems = new();
 
         private RegistrationReader(ImageDocument image, ProgramModel model, double il2CppVersion)
         {
             this.image = image;
             this.model = model;
+            this.il2CppVersion = il2CppVersion;
             if (il2CppVersion >= 29.1)
             {
                 crUnresolvedInstance = 72;
@@ -188,6 +190,7 @@ namespace Cpp2CS.Input
             {
                 CodeRegistration = code,
                 MetadataRegistration = meta,
+                Il2CppVersion = il2CppVersion,
                 Entries = entries,
                 ByAddress = entries.GroupBy(e => e.Address).ToDictionary(g => g.Key, g => g.ToArray()),
                 Rgctx = rgctx,

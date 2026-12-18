@@ -47,6 +47,7 @@ public sealed class Registrations
 {
     public required ulong CodeRegistration { get; init; }
     public required ulong MetadataRegistration { get; init; }
+    public double Il2CppVersion { get; init; } = 31.0;
     public required IReadOnlyList<CodeEntry> Entries { get; init; }
     /// <summary>按地址分组；同一地址的多个入口即 ICF/共享代码的全部所有者。</summary>
     public required IReadOnlyDictionary<ulong, CodeEntry[]> ByAddress { get; init; }
