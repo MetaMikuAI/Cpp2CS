@@ -295,6 +295,7 @@ public sealed class X64Machine : IMachine
             // Itanium SysV x86_64 落地块入口：rax = 异常对象，rdx = 类型选择器
             Exceptions = new StandardExceptionContract(
                 new ExceptionEntryAbi(X64Registers.GprRax, X64Registers.GprRdx),
+                classifyImport: ClassifyElfImport,
                 classifyCall: ClassifyElfExceptionCall,
                 isWrapperTypeInfo: X64ExceptionFacts.IsWrapperTypeInfo);
             StackGuard = SysVX64StackGuard.Instance;
@@ -318,6 +319,26 @@ public sealed class X64Machine : IMachine
             ["terminate"] = HelperKind.Terminate,
         };
 
+    private static string? StripSymbolVersion(string? importName)
+    {
+        if (importName is null) return null;
+        var at = importName.IndexOf('@');
+        return at > 0 ? importName[..at] : importName;
+    }
+
+    /// <summary>按导入符号名分类 ELF SysV Itanium 异常运行时导入。</summary>
+    public static ExceptionCallRole ClassifyElfImport(string? importName) => StripSymbolVersion(importName) switch
+    {
+        "__cxa_begin_catch" => ExceptionCallRole.BeginCatch,
+        "__cxa_end_catch" => ExceptionCallRole.EndCatch,
+        "_Unwind_Resume" => ExceptionCallRole.ResumeUnwind,
+        "__cxa_rethrow" => ExceptionCallRole.RethrowActive,
+        "__cxa_allocate_exception" => ExceptionCallRole.AllocateWrapper,
+        "__cxa_throw" => ExceptionCallRole.ThrowWrapper,
+        "_ZSt9terminatev" or "terminate" => ExceptionCallRole.Terminate,
+        _ => ExceptionCallRole.None,
+    };
+
     /// <summary>按 helper 身份分类 ELF SysV Itanium 异常运行时调用。</summary>
     public static ExceptionCallRole ClassifyElfExceptionCall(RuntimeHelper? helper)
     {
@@ -327,17 +348,7 @@ public sealed class X64Machine : IMachine
             HelperKind.Terminate => ExceptionCallRole.Terminate,
             HelperKind.UnwindResume => ExceptionCallRole.ResumeUnwind,
             HelperKind.Rethrow => ExceptionCallRole.RethrowManaged,
-            HelperKind.Import when helper.Detail is { } imp => imp switch
-            {
-                "__cxa_begin_catch" => ExceptionCallRole.BeginCatch,
-                "__cxa_end_catch" => ExceptionCallRole.EndCatch,
-                "_Unwind_Resume" => ExceptionCallRole.ResumeUnwind,
-                "__cxa_rethrow" => ExceptionCallRole.RethrowActive,
-                "__cxa_allocate_exception" => ExceptionCallRole.AllocateWrapper,
-                "__cxa_throw" => ExceptionCallRole.ThrowWrapper,
-                "_ZSt9terminatev" or "terminate" => ExceptionCallRole.Terminate,
-                _ => ExceptionCallRole.None,
-            },
+            HelperKind.Import => ClassifyElfImport(helper.Detail),
             _ => ExceptionCallRole.None,
         };
     }

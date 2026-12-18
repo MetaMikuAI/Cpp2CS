@@ -24,14 +24,31 @@ internal static class ManagedThrowNormalizer
             Binary { Op: BinOp.Add, Right: Const { Value: 0 } } b => Root(b.Left, depth - 1),
             _ => e,
         };
+        ulong? ResolveTypeInfo(Expr expr)
+        {
+            var root = Root(expr);
+            if (root is Const c) return c.Value;
+            if (root is Load { Width: 64 } load && Root(load.Address) is Const slot)
+            {
+                var image = facts.Model.Image;
+                var section = image.SectionAt(slot.Value);
+                if (section is null || section.Executable || !section.Contains(slot.Value + 7)) return null;
+                var inRelro = image.RelroRanges.Any(r => slot.Value >= r.Address && slot.Value - r.Address < r.Size
+                    && 8UL <= r.Size - (slot.Value - r.Address));
+                if ((section.Flags & 1) != 0 && !inRelro) return null;
+                if (image.RelocatedPointer(slot.Value) is { } relocated) return relocated;
+                if (!image.Imports.ContainsKey(slot.Value) && image.ReadPointer(slot.Value) is { } ptr) return ptr;
+            }
+            return null;
+        }
         var matches = new List<Match>();
         foreach (var block in function.Blocks)
             foreach (var call in block.Statements.OfType<Call>().Where(c => c.Op is { Kind: OpKind.Import, Operand: string importName }
                 && facts.Exceptions.ClassifyImport(importName) == ExceptionCallRole.ThrowWrapper))
             {
                 Match Fail(string reason) => new(call, null, null, null, reason);
-                if (call.Arguments.Length < 3 || Root(call.Arguments[1]) is not Const type ||
-                    !facts.Exceptions.IsWrapperTypeInfo(facts.Model.Image, type.Value) ||
+                if (call.Arguments.Length < 3 || ResolveTypeInfo(call.Arguments[1]) is not { } type ||
+                    !facts.Exceptions.IsWrapperTypeInfo(facts.Model.Image, type) ||
                     Root(call.Arguments[2]) is not Const { Value: 0 })
                 { matches.Add(Fail("残余/RTTI或析构器")); continue; }
                 var wrapper = Root(call.Arguments[0]);

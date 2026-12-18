@@ -382,6 +382,18 @@ internal static class ContractChecks
             && standard.ClassifyImport("__cxa_throw") == ExceptionCallRole.None
             && ReferenceEquals(standard.RegionsOf(withCatch), withCatch.ExceptionRegions),
             "标准合同未提供委托时取默认实现");
+
+        foreach (var (name, role) in imports)
+        {
+            check.Equal(role, Cpp2CS.Front.X64.X64Machine.ClassifyElfImport(name), $"X64 ClassifyElfImport({name ?? "null"})");
+            if (name is not null)
+                check.Equal(role, Cpp2CS.Front.X64.X64Machine.ClassifyElfImport(name + "@CXXABI_1.3"), $"X64 ClassifyElfImport({name}@CXXABI_1.3)");
+        }
+        foreach (var (helper, role) in calls)
+            check.Equal(role, Cpp2CS.Front.X64.X64Machine.ClassifyElfExceptionCall(helper), $"X64 ClassifyElfExceptionCall({helper?.ToString() ?? "null"})");
+        check.Equal(ExceptionCallRole.ThrowWrapper,
+            Cpp2CS.Front.X64.X64Machine.ClassifyElfExceptionCall(Helper(HelperKind.Import, "__cxa_throw@CXXABI_1.3")),
+            "X64 ClassifyElfExceptionCall 剥离 ELF 版本后缀");
     }
 
     private static CallingConvention PositionalConvention() => new()
