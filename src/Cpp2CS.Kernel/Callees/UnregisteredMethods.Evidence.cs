@@ -113,7 +113,8 @@ public static partial class UnregisteredInference
         }
 
         private MethodRef? UniqueCopy(CodeFunction function, Dictionary<string, List<RegisteredShape>> shapes) =>
-            shapes.TryGetValue(ShapeKey(function).Hash, out var bucket) && bucket.Select(m => m.Method).Distinct().ToArray() is [var only]
+            facts.ShapeEvidence.TryBuildKey(function, out _) is { } key
+            && shapes.TryGetValue(key.Hash, out var bucket) && bucket.Select(m => m.Method).Distinct().ToArray() is [var only]
             && only.TypeArguments.Count + only.MethodArguments.Count == 0 && IsComplete(only) && Signature(only) is { MethodInfo: not null } ? only : null;
 
         private CodeEntry[] Adjustors(ulong target, Observation[] sites) => sites.Select(s => s.Caller).Distinct()

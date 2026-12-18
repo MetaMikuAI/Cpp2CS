@@ -18,9 +18,6 @@ public static partial class UnregisteredInference
             return text;
         }
 
-        private NativeShapeKey ShapeKey(CodeFunction function) =>
-            facts.ShapeEvidence.TryBuildKey(function, out _) ?? throw new InvalidDataException($"无法建立函数 0x{function.Start:x} 的形状键");
-
         private bool ValidateGuards(ulong entry, NativeShapeKey key, FunctionLifter lifter, IdiomRewriter rewriter)
         {
             var candidates = key.GuardCandidates;
@@ -47,7 +44,7 @@ public static partial class UnregisteredInference
                 var methods = facts.EntriesAt(function.Start).Where(e => e.Kind is EntryKind.Method or EntryKind.GenericMethod)
                     .Select(e => e.Method).OfType<MethodRef>().Distinct().ToArray();
                 if (methods.Length == 0) continue;
-                var key = ShapeKey(function);
+                if (facts.ShapeEvidence.TryBuildKey(function, out _) is not { } key) continue;
                 if (!registered.TryGetValue(key.Hash, out var bucket)) registered[key.Hash] = bucket = [];
                 foreach (var method in methods) bucket.Add(new(function.Start, method, key));
             }
@@ -60,7 +57,7 @@ public static partial class UnregisteredInference
             Dictionary<string, List<RegisteredShape>> registered, out ulong[] matches)
         {
             matches = [];
-            var key = ShapeKey(function);
+            if (facts.ShapeEvidence.TryBuildKey(function, out _) is not { } key) return "B/无同形";
             if (!registered.TryGetValue(key.Hash, out var bucket)) return "B/无同形";
             if (bucket.Any(m => m.Method.Method != definition)) return "B/其他定义或歧义";
             var lifter = new FunctionLifter(facts);
