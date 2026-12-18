@@ -60,13 +60,17 @@ internal sealed partial class NativeMachine
         }
     }
 
-    private void CommitForCall(IReadOnlyList<byte[]> rawArguments, ulong[] observableArguments)
+    internal static bool MatchesPendingRange(ulong value, ulong pendingAddress, int pendingSize) =>
+        value == pendingAddress || (value > pendingAddress && value < pendingAddress + (ulong)pendingSize);
+
+    private void CommitForCall(IReadOnlyList<byte[]> rawArguments, ulong[] observableArguments, ulong[]? indirectPointers = null)
     {
         if (pendingNews.Count == 0) return;
         foreach (var pending in pendingNews.ToArray())
         {
             var used = rawArguments.Any(bytes => ContainsReference(bytes, pending))
-                || observableArguments.Any(value => value == pending.Address || (value > pending.Address && value < pending.Address + (ulong)pending.Size));
+                || observableArguments.Any(value => MatchesPendingRange(value, pending.Address, pending.Size))
+                || (indirectPointers is not null && indirectPointers.Any(value => MatchesPendingRange(value, pending.Address, pending.Size)));
             if (used) CommitPendingNew(pending);
         }
     }
@@ -83,12 +87,14 @@ internal sealed partial class NativeMachine
     private ulong GetPiece(NativeAbiPiece piece) => platform.GetRegisterPiece(piece);
     private void SetPiece(NativeAbiPiece piece, ulong value) => platform.SetRegisterPiece(piece, value);
 
+    private ulong IndirectAddress(NativeAbiLocation location) =>
+        location.StackOffset is { } slot ? side.Read64(platform.StackArgBase + (ulong)slot) : GetPiece(location.Pieces[0]);
+
     private byte[] ReadLocation(NativeAbiLocation location, ulong? indirectAddress = null)
     {
         if (location.Indirect)
         {
-            var pointer = indirectAddress ?? (location.StackOffset is { } slot
-                ? side.Read64(platform.StackArgBase + (ulong)slot) : GetPiece(location.Pieces[0]));
+            var pointer = indirectAddress ?? IndirectAddress(location);
             var value = new byte[location.Shape.Size];
             side.Read(pointer, value);
             return value;

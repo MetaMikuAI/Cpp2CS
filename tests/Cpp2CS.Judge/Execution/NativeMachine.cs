@@ -374,6 +374,18 @@ internal sealed partial class NativeMachine : IDisposable
         if (platform.ReturnToCaller(World.Sentinel)) Finish();
     }
 
+    internal static MethodRef? SelectFoldedCallee(IReadOnlyList<MethodRef> candidates, MethodRef? expected)
+    {
+        if (candidates.Count <= 1 || expected is null) return candidates.FirstOrDefault();
+        if (expected.Method is { IsStatic: false, Name: ".ctor" }
+            && candidates.FirstOrDefault(c => c.Method is { IsStatic: false, Name: ".ctor", Parameters.Count: 0 } && !Side.IsGenericInstance(c)) is { } ctor)
+            return ctor;
+        return candidates.FirstOrDefault(c => c.Method.IsStatic == expected.Method.IsStatic
+                && c.Method.Parameters.Count == expected.Method.Parameters.Count && !Side.IsGenericInstance(c))
+            ?? candidates.FirstOrDefault(c => c.Method.IsStatic == expected.Method.IsStatic && !Side.IsGenericInstance(c))
+            ?? candidates.FirstOrDefault();
+    }
+
     private void Call(ulong address)
     {
         var world = side.World;
@@ -387,12 +399,14 @@ internal sealed partial class NativeMachine : IDisposable
                 : internalCalls is [var single] ? new MethodRef(single, [], [])
                 : throw new Unsupported($"内部调用实现 0x{address:x} 对应多个方法，无法确定被调方法")
             : expected is not null && world.Index.CodeAddress(expected) == address ? expected
-                : world.Index.MethodsAt(address).FirstOrDefault() ?? throw new Unsupported($"调用未知目标 0x{address:x}");
+                : SelectFoldedCallee(world.Index.MethodsAt(address), expected) ?? throw new Unsupported($"调用未知目标 0x{address:x}");
         // 内部调用事件目标是托管方法注册地址，与 CIL 侧的调用目标一致；直接实现体的实参按该托管方法签名读取（无隐藏 MethodInfo* 尾参）。
         var callTarget = internalCalls.Length > 0 ? world.Index.CodeAddress(callee) : address;
         var signature = world.Index.StructAbi.Signature(callee);
         var types = StructAbi.ArgumentTypes(callee);
         var locations = StructAbi.Arguments(signature);
+        var indirectPointers = locations.Where(a => a.Indirect).Select(IndirectAddress).ToArray();
+        CommitForCall([], [], indirectPointers);
         var rawArguments = locations.Select(a => ReadLocation(a)).ToArray();
         var arguments = world.Index.StructAbi.ObservableArguments(side, callee, types, rawArguments, out var argOffsets);
         CommitForCall(rawArguments, arguments);

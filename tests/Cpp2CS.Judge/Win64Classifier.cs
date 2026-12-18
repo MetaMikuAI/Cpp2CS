@@ -1,5 +1,7 @@
+using System.Reflection;
 using Cpp2CS.Facts;
 using Cpp2CS.Ir;
+using Cpp2CS.Judge.Execution;
 using Cpp2CS.Model;
 
 namespace Cpp2CS.Judge;
@@ -131,6 +133,47 @@ internal sealed class Win64Classifier(FieldLayouts layouts) : INativeAbiClassifi
         a.True(s4.Indirect && s4.StackOffset == 32 && state.StackBytes == 40, "槽 4 落在调用前 SP+0x20 处，副本指针占 8 字节");
         var s5 = Allocate(Pointer, state);
         a.True(!s5.Indirect && s5.StackOffset == 40 && state.StackBytes == 48, "槽 5 落在调用前 SP+0x28");
+
+        var owner = new TypeDef
+        {
+            Index = 0, Assembly = "mscorlib.dll", Namespace = "System", Name = "Object", Token = 0x02000001,
+            Attributes = TypeAttributes.Public, IsValueType = false, IsEnum = false,
+        };
+        var spanOwner = new TypeDef
+        {
+            Index = 1, Assembly = "mscorlib.dll", Namespace = "System", Name = "DateTimeFormat", Token = 0x02000002,
+            Attributes = TypeAttributes.Public, IsValueType = false, IsEnum = false,
+        };
+        var derived = new TypeDef
+        {
+            Index = 2, Assembly = "mscorlib.dll", Namespace = "Tests", Name = "Sample", Token = 0x02000003,
+            Attributes = TypeAttributes.Public, IsValueType = false, IsEnum = false,
+        };
+        var invalidFormat = new MethodDef
+        {
+            Index = 0, Owner = spanOwner, Name = "InvalidFormatForLocal", Token = 0x06000001,
+            Attributes = MethodAttributes.Public | MethodAttributes.Static, ImplAttributes = 0, Slot = -1,
+        };
+        var objectCtor = new MethodDef
+        {
+            Index = 1, Owner = owner, Name = ".ctor", Token = 0x06000002,
+            Attributes = MethodAttributes.Public, ImplAttributes = 0, Slot = -1,
+        };
+        var derivedCtor = new MethodDef
+        {
+            Index = 2, Owner = derived, Name = ".ctor", Token = 0x06000003,
+            Attributes = MethodAttributes.Public, ImplAttributes = 0, Slot = -1,
+        };
+        var folded = new[] { new MethodRef(invalidFormat, [], []), new MethodRef(objectCtor, [], []) };
+        var expectedCtor = new MethodRef(derivedCtor, [], []);
+        a.Equal(objectCtor, NativeMachine.SelectFoldedCallee(folded, expectedCtor)?.Method,
+            "多候选 ICF 入口匹配同性质实例无参构造函数而非无关静态函数");
+        a.Equal(invalidFormat, NativeMachine.SelectFoldedCallee([folded[0]], expectedCtor)?.Method,
+            "反例：折叠入口中不存在实例无参构造函数时不得伪造期待被调方");
+        a.True(NativeMachine.MatchesPendingRange(0x710000000000, 0x710000000000, 16)
+            && NativeMachine.MatchesPendingRange(0x710000000008, 0x710000000000, 16)
+            && !NativeMachine.MatchesPendingRange(0x700000000100, 0x710000000000, 16),
+            "间接实参指针触发预分配提交，反例：对象头值不误命中预分配区间");
         return a.Finish("独立 Microsoft x64 边界检查");
     }
 }
