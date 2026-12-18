@@ -27,9 +27,11 @@ internal static class EagerClassConstruction
             throw new InvalidDataException("eager 模块名未终结");
         }
         var registration = facts.Registrations.CodeRegistration;
-        var modules = Pointer(registration + 128);
+        var (moduleCountOffset, modulesOffset) = facts.Registrations.Il2CppVersion >= 29.1 ? (120UL, 128UL) : (104UL, 112UL);
+        var moduleCount = image.ReadU32(registration + moduleCountOffset);
+        var modules = Pointer(registration + modulesOffset);
         var result = new HashSet<TypeDef>();
-        for (var i = 0; i < image.ReadU32(registration + 120); i++)
+        for (var i = 0; i < moduleCount; i++)
         {
             var module = Pointer(modules + (ulong)i * 8);
             var table = Pointer(module + 112);
@@ -47,7 +49,7 @@ internal static class EagerClassConstruction
         }
         var attributes = facts.Model.Types.Where(t => t.CustomAttributes.Any(a => a.Constructor.Owner.FullName == Attribute)).ToHashSet();
         if (!result.SetEquals(attributes)) throw new InvalidDataException($"eager 注册表与特性不符：仅表 {string.Join(',', result.Except(attributes))}；仅特性 {string.Join(',', attributes.Except(result))}");
-        report?.WriteLine($"全程序模块 {image.ReadU32(registration + 120)}；eager 类型 {result.Count}；特性交叉核对 {attributes.Count}；差异 0");
+        report?.WriteLine($"全程序模块 {moduleCount}；eager 类型 {result.Count}；特性交叉核对 {attributes.Count}；差异 0");
         return result;
     }
 
