@@ -33,7 +33,7 @@ namespace Cpp2CS.Input
             var (model, builder) = Step("model", () => ModelBuilder.Load(binaryPath, metadataPath, options?.SymbolsFile));
             var runtimeLayout = RuntimeLayoutTable.Get(model.TargetAbi);
             var checks = new FactChecks();
-            var (registrations, problems) = Step("registrations", () => RegistrationReader.Read(model, builder.CodeRegistration, builder.MetadataRegistration));
+            var (registrations, problems) = Step("registrations", () => RegistrationReader.Read(model, builder.CodeRegistration, builder.MetadataRegistration, builder.Il2CppVersion));
             checks.Add("registrations.read", "Error", registrations.Entries.Count, (IReadOnlyCollection<string>)problems,
                 $"CodeRegistration 0x{builder.CodeRegistration:x}，MetadataRegistration 0x{builder.MetadataRegistration:x}，元数据版本 {model.MetadataVersion}");
 
@@ -76,7 +76,7 @@ namespace Cpp2CS.Input
                 Step("checks.code", () => { CodeChecks.Run(checks, x64Map, x64Scan, registrations); return 0; });
                 usages = Step("usages", () => UsageSlots.Build(model, x64Map, x64Scan));
                 usages.Check(checks, registrations);
-                helpers = Step("helpers", () => IdentifyX64Helpers(x64Map, x64Scan, registrations, checks));
+                helpers = Step("helpers", () => IdentifyX64Helpers(x64Machine, x64Map, x64Scan, registrations, usages, checks, runtimeLayout));
                 internalCalls = Step("internal-calls", () => InternalCallImplementations.Build(model, x64Map, x64Scan, helpers, registrations, x64Machine));
                 pinvokeCaches = Step("pinvoke-caches", () => PInvokeCacheSlots.Build(model, x64Map, x64Scan));
                 if (model.Image.Format == BinaryFormat.Elf64)
@@ -189,16 +189,29 @@ namespace Cpp2CS.Input
             return helpers;
         }
 
-        private static IHelperDirectory IdentifyX64Helpers(ICodeMap map, ICodeScan scan, Registrations registrations, FactChecks checks)
+        private static IHelperDirectory IdentifyX64Helpers(IMachine machine, ICodeMap map, ICodeScan scan, Registrations registrations, UsageSlots usages, FactChecks checks, RuntimeStructLayout runtimeLayout)
         {
             var targets = CollectHelperTargets(map, scan, registrations);
             var abiSymbols = map.Image.Format == BinaryFormat.Pe64
                 ? X64Machine.Win64AbiHelperSymbols
                 : X64Machine.ElfAbiHelperSymbols;
-            var symbols = new SymbolHelperProvider(map, abiSymbols, scan, registrations.ByAddress.ContainsKey);
-            var helpers = HelperDirectory.Merge(targets, symbols);
+            SemanticHelperProvider semantic;
+            SymbolHelperProvider? symbols = null;
+            IHelperDirectory helpers;
+            if (map.Image.SymbolsSource is null)
+            {
+                semantic = SemanticHelperProvider.Identify(machine, map, scan, targets, usages.SlotAddressBeforeCall, runtimeLayout);
+                helpers = semantic;
+            }
+            else
+            {
+                semantic = new SemanticHelperProvider(machine, map, scan, runtimeLayout, usages.SlotAddressBeforeCall);
+                symbols = new SymbolHelperProvider(map, abiSymbols, scan, registrations.ByAddress.ContainsKey);
+                helpers = HelperDirectory.Merge(targets, symbols, semantic);
+            }
             RecordHelperChecks(map, checks, helpers);
-            symbols.Freeze();
+            semantic.Freeze();
+            symbols?.Freeze();
             return helpers;
         }
 
