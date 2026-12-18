@@ -7,8 +7,9 @@ internal sealed partial class CilInterpreter
     // ECMA-335 I.8.2.1、I.12.1.6：值类型复制值，托管指针保持存储身份；字节数组不原地修改。
     private bool Aggregate(TypeRef type) => Types.Kind(type) == TypeKind.Struct && !IsHandle(type);
 
-    public StackValue FromBytes(TypeRef type, byte[] bytes) => Aggregate(type)
-        ? new(StackKind.Struct, 0, bytes.ToArray()) : Load(type, StructAbi.Bits(bytes));
+    public StackValue FromBytes(TypeRef type, byte[] bytes) => SharedTypes.IsVariableSized(type)
+        ? throw new Unsupported("完全共享泛型的不透明值")
+        : Aggregate(type) ? new(StackKind.Struct, 0, bytes.ToArray()) : Load(type, StructAbi.Bits(bytes));
 
     private byte[] ToBytes(TypeRef type, StackValue value)
     {

@@ -174,6 +174,22 @@ internal sealed class Win64Classifier(FieldLayouts layouts) : INativeAbiClassifi
             && NativeMachine.MatchesPendingRange(0x710000000008, 0x710000000000, 16)
             && !NativeMachine.MatchesPendingRange(0x700000000100, 0x710000000000, 16),
             "间接实参指针触发预分配提交，反例：对象头值不误命中预分配区间");
+        var sharedMarker = new TypeDef
+        {
+            Index = 3, Assembly = "mscorlib.dll", Namespace = "Unity.IL2CPP.Metadata", Name = "__Il2CppFullySharedGenericType",
+            Token = 0x02000004, Attributes = TypeAttributes.Public, IsValueType = false, IsEnum = false,
+        };
+        var sharedStruct = new TypeDef
+        {
+            Index = 4, Assembly = "mscorlib.dll", Namespace = "Unity.IL2CPP.Metadata", Name = "__Il2CppFullySharedGenericStructType",
+            Token = 0x02000005, Attributes = TypeAttributes.Public | TypeAttributes.Sealed, IsValueType = true, IsEnum = false,
+        };
+        a.True(SharedTypes.IsVariableSized(new DefinitionRef(sharedMarker, []))
+            && SharedTypes.IsVariableSized(new DefinitionRef(sharedStruct, [])),
+            "完全共享泛型标记属于可变大小类型");
+        a.True(!SharedTypes.IsVariableSized(new DefinitionRef(owner, []))
+            && !SharedTypes.IsVariableSized(new GenericParameterRef("T", false, 0)),
+            "反例：普通引用类型与非共享泛型参数不被误判为可变大小类型");
         return a.Finish("独立 Microsoft x64 边界检查");
     }
 }

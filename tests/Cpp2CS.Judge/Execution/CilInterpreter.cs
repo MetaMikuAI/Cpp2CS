@@ -327,6 +327,8 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                     var type = world.FieldType(field);
                     if (receiver.Kind == StackKind.Struct)
                         stack.Push(FromBytes(type, receiver.Data!.AsSpan(world.FieldOffset(field) - RuntimeLayout.ObjectHeaderSize, world.StorageSize(type)).ToArray()));
+                    else if (receiver.Kind == StackKind.I8 && IsHandle(field.DeclaringType))
+                        stack.Push(Load(type, receiver.Bits));
                     else stack.Push(ReadValue(side, type, FieldAddress(world, field, receiver)));
                     break;
                 }

@@ -15,7 +15,9 @@ internal sealed partial class StructAbi(WorldIndex index)
     {
         if (checkedSignatures.TryGetValue(method, out var cached)) return cached;
         // 完全共享泛型的不透明值不是原生 ABI 的固定取值，独立分类器无从核对。
-        if (method.Method.Parameters.Any(p => SharedTypes.IsVariableSized(method.Concrete(p.Type))) || SharedTypes.IsVariableSized(method.Concrete(method.Method.ReturnType)))
+        if ((!method.Method.IsStatic && SharedTypes.IsVariableSized(method.DeclaringType))
+            || method.Method.Parameters.Any(p => SharedTypes.IsVariableSized(method.Concrete(p.Type)))
+            || SharedTypes.IsVariableSized(method.Concrete(method.Method.ReturnType)))
             throw new Unsupported("完全共享泛型的不透明值");
         var frontendAbi = index.Facts.Base.Abi;
         NativeAbiSignature native;
