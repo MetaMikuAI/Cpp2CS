@@ -98,8 +98,9 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
     {
         // async void 的完成标记不产生栈值，不能按普通值要求非零位宽。
         if (value is AsyncResultValue { Value: null } && ManagedTypes.IsVoid(value.Type)) return null;
-        // 开放 T 的大小由 CLR 决定；仅保留有类型的复制、字段、局部和 default(T)。
-        var genericStorage = value.Type is GenericParameterRef && value is ArgumentValue or LocalValue or FieldValue or IndirectValue or UnboxValue or ComposedValue { Leaves.Count: 0 };
+        // 开放 T 或含开放泛型参数的变长值类型（如 ValueTuple<T1, T2, T3>）的大小由 CLR 决定；仅保留有类型的复制、字段、局部和 default(T)。
+        var genericStorage = (value.Type is GenericParameterRef || value.Type is DefinitionRef { Definition.IsValueType: true } d && SharedTypes.IsVariableSized(d))
+            && value is ArgumentValue or LocalValue or FieldValue or IndirectValue or UnboxValue or ComposedValue { Leaves.Count: 0 };
         if (value.Width is not (1 or 8 or 16 or 32 or 64) && !(value.Width == 0 && (types.Kind(value.Type) == TypeKind.Struct || genericStorage))) return new(EmissionProblemKind.Unsupported, $"位宽 {value.Width} 尚未支持");
         // C# 里每个值的类型都可能要按名写出（局部变量声明、转换）
         if (!CanAccess(value.Type)) return new(EmissionProblemKind.AccessDenied, $"访问权限 类型 {value.Type}");
@@ -291,8 +292,9 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
         return accessor.Matches(types, accessContext, value, write) ? null : new(EmissionProblemKind.AccessDenied, "访问权限 访问器证明与字段访问不符");
     }
 
-    // IntPtr/UIntPtr 是可装箱的 CLR 值类型；裸指针与托管地址仍不可装箱。
+    // IntPtr/UIntPtr 及含开放泛型参数的值类型（如 ValueTuple<T1, T2, T3>）均是可装箱/拆箱的 CLR 值类型；裸指针与托管地址仍不可装箱。
     private bool Boxable(TypeRef type) => types.Kind(type) is TypeKind.Int or TypeKind.Bool or TypeKind.Float or TypeKind.Double or TypeKind.Struct
+        || type is DefinitionRef { Definition.IsValueType: true } d && SharedTypes.IsVariableSized(d)
         || type.Equals(types.IntPtr) || type.Equals(types.Corlib("System.UIntPtr"));
 
     private EmissionProblem? DelegateProblem(DelegateValue value)

@@ -214,6 +214,18 @@ internal static class ReferenceConversionChecks
         check.True(concreteDefaultIl.All(i => i.OpCode != OpCodes.Initobj), "非泛型值类型目标不写 default(T)");
         negative.Add((concreteDefault, "null 到具体值类型缺少默认值构造"));
 
+        var openPairUnbox = fixture.Methods["OpenPairUnbox"];
+        var openPairRef = new DefinitionRef(openPairUnbox.Owner, [new GenericParameterRef("T", false, 0) { Parameter = openPairUnbox.Owner.GenericParameters[0] }]);
+        var pairPtr = new LocalValue(new Variable(Storage.Temp(4), 1), new ByRefRef(openPairRef), 64);
+        var pairCopy = new LocalValue(new Variable(Storage.Temp(5), 1), openPairRef, 0);
+        var openPairIl = Emit(openPairUnbox, Body(openPairUnbox,
+            new ManagedAssignment(0, pairPtr, new UnboxAddressValue(new ArgumentValue(0, objectType, 64), openPairRef)),
+            new ManagedAssignment(4, pairCopy, new IndirectValue(pairPtr, openPairRef, 0)),
+            new ManagedReturn(8, pairCopy)));
+        check.True(openPairIl.Any(i => i.OpCode == OpCodes.Unbox || i.OpCode == OpCodes.Unbox_Any) && openPairIl.Any(i => i.OpCode == OpCodes.Ldobj),
+            "含开放泛型参数的变长值类型支持拆箱取址、位宽 0 局部与间接加载");
+        positive.Add(openPairUnbox);
+
         var directory = Path.Combine(Path.GetTempPath(), "cpp2cs-reference-" + Guid.NewGuid().ToString("N"));
         try
         {
@@ -352,12 +364,28 @@ internal static class ReferenceConversionChecks
         var nullObject = AddMethod(callerType, "NullObject", Ref(objectType));
         var concreteValueDefault = AddMethod(callerType, "ConcreteValueDefault", Ref(structType));
 
+        var pairType = AddType("Tests.dll", "Tests", "OpenPair`1", true, TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.SequentialLayout);
+        var pairParam = new GenericParameterDef { Name = "T", Position = 0, Attributes = GenericParameterAttributes.None };
+        pairType.GenericParameters = [pairParam];
+        pairType.BaseType = Ref(valueType);
+        var pairField = new FieldDef
+        {
+            Index = fields.Count, Owner = pairType, Name = "Item",
+            Type = new GenericParameterRef("T", false, 0) { Parameter = pairParam },
+            Attributes = System.Reflection.FieldAttributes.Public, Offset = 0,
+        };
+        fields.Add(pairField);
+        pairType.Fields = [pairField];
+        var openPairInst = new DefinitionRef(pairType, [new GenericParameterRef("T", false, 0) { Parameter = pairParam }]);
+        var openPairUnbox = AddMethod(pairType, "UnboxSelf", openPairInst, Ref(objectType));
+
         var map = new Dictionary<string, MethodDef>
         {
             ["MakeIface"] = boxForIface, ["MakeIfaceLocal"] = boxForLocal, ["ReferenceView"] = referenceView,
             ["BadReturn"] = badReturn, ["ToT"] = toT, ["AsT"] = asT, ["Same"] = same, ["GenericToOther"] = genericToOther,
             ["BoxToObject"] = boxToObject, ["BoxClassToObject"] = boxClassToObject, ["NoBox"] = noBox, ["StructToObject"] = structToObject,
             ["DefaultT"] = defaultT, ["IsDefault"] = isDefault, ["NullObject"] = nullObject, ["ConcreteValueDefault"] = concreteValueDefault,
+            ["OpenPairUnbox"] = openPairUnbox,
         };
         var mscorlib = new AssemblyDef
         {
@@ -367,7 +395,7 @@ internal static class ReferenceConversionChecks
         var tests = new AssemblyDef
         {
             Name = "Tests.dll", AssemblyName = "Tests", Version = new Version(1, 0, 0, 0),
-            Culture = "", PublicKey = [], Types = [interfaceType, structType, baseType, derivedType, callerType],
+            Culture = "", PublicKey = [], Types = [interfaceType, structType, baseType, derivedType, callerType, pairType],
         };
         var model = new ProgramModel
         {
