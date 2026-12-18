@@ -89,6 +89,8 @@ internal sealed class RelocationCollector(ImageReader reader, List<ImageRange> r
         }
     }
 
+    private readonly List<(ulong Address, int Width)> peFixups = [];
+
     public void ScanPe(long offset, uint size, ulong imageBase)
     {
         reader.Require(offset, size);
@@ -127,11 +129,37 @@ internal sealed class RelocationCollector(ImageReader reader, List<ImageRange> r
                 }
                 var address = checked(imageBase + page + (uint)(item & 0xfff));
                 Record(address, width, $"PE_{kind}", position, kinds);
+                peFixups.Add((address, width));
                 fixups++;
             }
             consumed += blockSize;
         }
         Summaries.Add(new("BaseRelocationDirectory", "PE_BASE", offset, size, records, fixups, kinds));
+    }
+
+    // PE32+ 中只有 DIR64 是完整的 8 字节指针；排除 IAT、SecurityCookie 与 GuardCF 槽位后按文件值解析静态内部指针。
+    internal Dictionary<ulong, ulong> InternalPePointers(ImageDocument image)
+    {
+        if (image.WindowsLoader is not { ImportProblem: null } loader) return [];
+        var excluded = new HashSet<ulong>();
+        foreach (var slot in loader.StartupSlots)
+            for (var delta = -7; delta < 8; delta++) excluded.Add(unchecked(slot + (ulong)delta));
+        peFixups.Sort();
+        var pointers = new Dictionary<ulong, ulong>();
+        ulong priorEnd = 0;
+        for (var i = 0; i < peFixups.Count; i++)
+        {
+            var (address, width) = peFixups[i];
+            var end = address + (uint)width;
+            if (width == 8 && address >= priorEnd && (i + 1 == peFixups.Count || end <= peFixups[i + 1].Address)
+                && !excluded.Contains(address) && image.Resolve(address) is { Kind: AddressKind.FileBacked, AvailableBytes: >= 8 })
+            {
+                var target = image.ReadU64(address);
+                if (image.Resolve(target).Kind != AddressKind.Unmapped && !excluded.Contains(target)) pointers.Add(address, target);
+            }
+            priorEnd = Math.Max(priorEnd, end);
+        }
+        return pointers;
     }
 
     private void Record(ulong address, int size, string kind, long position, Dictionary<string, long> kinds)

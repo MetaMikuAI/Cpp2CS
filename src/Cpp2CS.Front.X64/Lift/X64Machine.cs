@@ -286,7 +286,7 @@ public sealed class X64Machine : IMachine
             Exceptions = new StandardExceptionContract(
                 new ExceptionEntryAbi(X64Registers.GprRax, X64Registers.GprRdx),
                 unsupportedReason: static fn => fn.ExceptionHandler is not null || fn.HasExceptionRegions ? "Win64 异常尚未接入" : null);
-            StackGuard = new Win64StackGuard(code.Image, null);
+            StackGuard = new Win64StackGuard(code.Image, code.Image.SecurityCookieSlot);
             PlatformImports = Win64PlatformImports.Instance;
         }
         else

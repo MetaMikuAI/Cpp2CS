@@ -37,6 +37,12 @@ public sealed class ImageDocument
     /// <summary>PE 异常目录（.pdata）的虚拟地址与长度。</summary>
     public (ulong Address, ulong Size)? ExceptionDirectory { get; private init; }
 
+    /// <summary>PE 加载器绑定（IAT 导入与 LoadConfig 目录的 SecurityCookie / GuardCF 槽位）。</summary>
+    public WindowsLoaderBindings? WindowsLoader { get; private set; }
+
+    /// <summary>PE LoadConfig 目录给出的栈保护 Cookie 槽虚拟地址。</summary>
+    public ulong? SecurityCookieSlot => WindowsLoader?.SecurityCookieSlot;
+
     private IReadOnlyDictionary<ulong, ulong> pointerFixups = new Dictionary<ulong, ulong>();
 
     /// <summary>加载器重定位记录明确指定的指针；不把文件中的任意整数当作地址。</summary>
@@ -48,8 +54,8 @@ public sealed class ImageDocument
     /// <summary>重定位指针：(指针所在地址, 指针值)。</summary>
     public IEnumerable<KeyValuePair<ulong, ulong>> RelocatedPointers => pointerFixups;
 
-    /// <summary>引用未定义动态符号的指针位置（GOT、JUMP_SLOT）及符号名。</summary>
-    public IReadOnlyDictionary<ulong, string> Imports { get; private init; } = new Dictionary<ulong, string>();
+    /// <summary>引用未定义动态符号的指针位置（GOT、JUMP_SLOT、PE IAT）及符号名。</summary>
+    public IReadOnlyDictionary<ulong, string> Imports { get; private set; } = new Dictionary<ulong, string>();
 
     /// <summary>ELF DT_NEEDED 中声明的动态库名，不从导入符号名推测库名。</summary>
     public IReadOnlyList<string> NeededLibraries { get; private init; } = [];
@@ -169,6 +175,13 @@ public sealed class ImageDocument
     public uint ReadU32(ulong address) => BinaryPrimitives.ReadUInt32LittleEndian(Read(address, 4));
     public ulong ReadU64(ulong address) => BinaryPrimitives.ReadUInt64LittleEndian(Read(address, 8));
     public int ReadI32(ulong address) => BinaryPrimitives.ReadInt32LittleEndian(Read(address, 4));
+
+    public string? ReadAsciiZ(ulong address, int maxLength = 4096)
+    {
+        var span = ReadUpTo(address, maxLength);
+        var end = span.IndexOf((byte)0);
+        return end >= 0 ? Encoding.ASCII.GetString(span[..end]) : null;
+    }
 
     public bool HasCodeRelocation(ulong address, int size)
     {
@@ -434,6 +447,7 @@ public sealed class ImageDocument
             throw new InvalidDataException("PE 映像大小或对齐错误");
         _ = checked(imageBase + imageSize);
         var ranges = new List<ImageRange> { new("Headers", imageBase, 0, headersSize, headersSize, false) };
+        var sections = new List<ImageSection>(count);
         var sectionTable = checked(optional + optionalSize);
         reader.Require(sectionTable, checked((ulong)count * 40));
         if ((ulong)(sectionTable + count * 40L) > headersSize) throw new InvalidDataException("PE section table 超过 SizeOfHeaders");
@@ -450,7 +464,12 @@ public sealed class ImageDocument
             if (memorySize == 0) continue;
             if (rva % sectionAlignment != 0 || (rawSize != 0 && rawOffset % fileAlignment != 0) || (ulong)rva + memorySize > imageSize)
                 throw new InvalidDataException($"PE section {name} 范围或对齐错误");
-            ranges.Add(new(name, checked(imageBase + rva), rawOffset, Math.Min(rawSize, memorySize), memorySize, (reader.U32(s + 36) & 0x20000000) != 0));
+            var characteristics = reader.U32(s + 36);
+            var executable = (characteristics & 0x20000000) != 0;
+            var writable = (characteristics & 0x80000000) != 0;
+            var address = checked(imageBase + rva);
+            ranges.Add(new(name, address, rawOffset, Math.Min(rawSize, memorySize), memorySize, executable));
+            sections.Add(new(name, address, memorySize, 0, 2UL | (writable ? 1UL : 0) | (executable ? 4UL : 0)));
         }
         ValidateRanges(reader, ranges);
         var directoryCount = reader.U32(optional + 108);
@@ -469,12 +488,18 @@ public sealed class ImageDocument
         var exports = new Dictionary<string, ulong>(StringComparer.Ordinal);
         if (directoryCount > 0 && reader.U32(optional + 112) is var exportRva and not 0)
             ReadPeExports(reader, ranges, imageBase, exportRva, exports);
-        return new(reader.Bytes, Cpp2CS.Model.Architecture.X64, BinaryFormat.Pe64, imageBase, ranges, collector.Summaries, collector.CodeRelocations)
+        var image = new ImageDocument(reader.Bytes, Cpp2CS.Model.Architecture.X64, BinaryFormat.Pe64, imageBase, ranges, collector.Summaries, collector.CodeRelocations)
         {
             ExceptionDirectory = exceptionDirectory,
-            Sections = ranges.Skip(1).Select(r => new ImageSection(r.Name, r.Address, r.MemorySize, 0, 2UL | (r.Executable ? 4UL : 0))).ToArray(),
+            Sections = sections.ToArray(),
             Exports = exports,
         };
+        (uint Rva, uint Size) Directory(int index) => directoryCount > index
+            ? (reader.U32(optional + 112 + index * 8), reader.U32(optional + 116 + index * 8)) : default;
+        image.WindowsLoader = WindowsLoaderBindings.Read(image, Directory(1), Directory(10));
+        image.Imports = image.WindowsLoader.Imports.ToDictionary(p => p.Key, p => p.Value.Name ?? p.Value.ToString());
+        image.pointerFixups = collector.InternalPePointers(image);
+        return image;
     }
 
     private static void ReadPeExports(ImageReader reader, List<ImageRange> ranges, ulong imageBase, uint rva, Dictionary<string, ulong> exports)
