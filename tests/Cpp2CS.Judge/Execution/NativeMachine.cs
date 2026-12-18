@@ -34,13 +34,7 @@ internal sealed partial class NativeMachine : IDisposable
     private readonly NoReturnOracle noReturn;
     private readonly Cpp2CS.Machine.Lifting.FunctionLifter fenceLifter;
 
-    public bool HasInlineFence(ulong entry)
-    {
-        if (facts.Code.At(entry) is not { } range) return false;
-        for (var pc = range.Start; pc < range.End; pc += 4)
-            if (facts.Code.Word(pc) is { } word && (word & 0xFFFFF09F) == 0xD503309F) return true;
-        return false;
-    }
+    public bool HasInlineFence(ulong entry) => platform.HasInlineFence(entry);
 
     internal LiftedFunction LiftNative(ulong entry, bool simplify) =>
         fenceLifter.Lift(entry, returnValue: null, returnPieces: null, simplify: simplify, promoteFrameSlots: false);
@@ -498,7 +492,7 @@ internal sealed partial class NativeMachine : IDisposable
                         platform.Write(slot, bytes);
                     }
                 }
-                if (helper.ReturnsInitializedMetadata || ReturnsMetadataValue(helper.Address)) Result(word);
+                if (helper.ReturnsInitializedMetadata || platform.ReturnsMetadataValue(helper.Address)) Result(word);
                 break;
             }
             case HelperKind.ClassInit:
@@ -644,25 +638,6 @@ internal sealed partial class NativeMachine : IDisposable
                 throw new Unsupported($"helper {helper}");
         }
         Back();
-    }
-
-    private bool ReturnsMetadataValue(ulong entry)
-    {
-        var seen = new HashSet<ulong>();
-        var pc = entry;
-        while (seen.Add(pc) && facts.Code.Word(pc) is { } word)
-        {
-            if (A64.IsB(word)) { pc = A64.Imm26Target(word, pc); continue; }
-            break;
-        }
-        if (facts.Code.Word(pc) is not { } first) return false;
-        if (first == 0x52800021 && facts.Code.Word(pc + 4) is { } tail && A64.IsB(tail)) return true;
-        if (first == 0xf81f0ffe
-            && facts.Code.Word(pc + 4) is { } call && A64.IsBl(call)
-            && facts.Code.Word(pc + 8) == 0xD5033BBF
-            && facts.Code.Word(pc + 12) == 0xf84107fe
-            && facts.Code.Word(pc + 16) == 0xd65f03c0) return false;
-        return false;
     }
 
     public void Dispose() => platform.Dispose();

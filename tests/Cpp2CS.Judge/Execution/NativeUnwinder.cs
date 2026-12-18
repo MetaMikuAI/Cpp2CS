@@ -115,4 +115,17 @@ internal sealed class NativeUnwinder
         flags(0xf0000000);
         gpr(0, transfer.Exception.Unwind); gpr(1, unchecked((ulong)transfer.Selector)); pc(transfer.Landing);
     }
+
+    /// <summary>SysV AMD64：保留 RBX/RBP/RSP/R12–R15；EH 数据寄存器 RAX/RDX 由 personality 安装。</summary>
+    public static void InstallSysVX64(UnwindTransfer transfer, Action<int, ulong> gpr, Action<int, UInt128> xmm,
+        Action<ulong> pc, Action<ulong> flags)
+    {
+        if (transfer.Escaped) throw new InvalidOperationException("离开方法不安装落地上下文");
+        ReadOnlySpan<int> callerSavedGprs = [0, 1, 2, 6, 7, 8, 9, 10, 11];
+        foreach (var i in callerSavedGprs) gpr(i, 0xdead000000000000UL | (uint)i);
+        for (var i = 0; i < 16; i++)
+            xmm(i, new UInt128(0xdead000000002000UL | (uint)i, 0xdead000000001000UL | (uint)i));
+        flags(0xAD7UL);
+        gpr(0, transfer.Exception.Unwind); gpr(2, unchecked((ulong)transfer.Selector)); pc(transfer.Landing);
+    }
 }

@@ -60,6 +60,12 @@ internal interface INativePlatform : INativeMemory, IDisposable
     /// <summary>若已执行基本块以 call 结尾且紧跟其后的单字节为函数范围内的 int3（0xCC），返回该字节地址，否则返回 null。</summary>
     ulong? TrailingCallTrapByte(ulong blockAddress, uint blockSize, CodeFunction function);
 
+    /// <summary>被测原生函数体内是否含内联内存栅栏指令（无法按块调用拦截记录栅栏事件）。</summary>
+    bool HasInlineFence(ulong entry);
+
+    /// <summary>未标 ReturnsInitializedMetadata 的元数据初始化包装是否实际向调用方返回已解析槽值。</summary>
+    bool ReturnsMetadataValue(ulong entry);
+
     bool IsErratumStub(ulong address);
     bool IsCardMark(ulong address);
     bool IsPassThroughBarrier(ulong address);
@@ -90,12 +96,14 @@ internal static class NativePlatformFactory
     public static INativePlatform CreatePlatform(ProgramFacts facts) => (facts.Model.Image.Architecture, facts.Model.Image.Format) switch
     {
         (Cpp2CS.Model.Architecture.Arm64, BinaryFormat.Elf64) => new Arm64NativePlatform(facts),
+        (Cpp2CS.Model.Architecture.X64, BinaryFormat.Elf64) => new SysVX64NativePlatform(facts),
         var (m, f) => throw new NotSupportedException($"原生执行对照器暂不支持架构 {m}（格式 {f}）"),
     };
 
     public static INativeAbiClassifier CreateClassifier(ProgramFacts facts) => (facts.Model.Image.Architecture, facts.Model.Image.Format) switch
     {
         (Cpp2CS.Model.Architecture.Arm64, BinaryFormat.Elf64) => new Aapcs64Classifier(facts.Layouts),
+        (Cpp2CS.Model.Architecture.X64, BinaryFormat.Elf64) => new SysVClassifier(facts.Layouts),
         var (m, f) => throw new NotSupportedException($"独立 ABI 分类器暂不支持架构 {m}（格式 {f}）"),
     };
 }

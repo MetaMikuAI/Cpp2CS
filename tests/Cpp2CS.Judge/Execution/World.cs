@@ -32,7 +32,7 @@ internal sealed class WorldIndex
         Types = types;
         memoryBarrier = types.CorlibMethod("System.Threading.Thread", "MemoryBarrier") is { Method.IsStatic: true } barrier
             ? barrier.Method : null;
-        Abi = new ManagedAbi(facts.Layouts, facts.RuntimeLayout, facts.Model.DataLayout, facts.Machine.Convention);
+        Abi = facts.Base.Abi;
         StructAbi = new StructAbi(this);
         EagerTypes = EagerClassConstruction.Read(facts);
         void Add(ulong address, MethodRef method)
@@ -54,7 +54,7 @@ internal sealed class WorldIndex
 
     public ProgramFacts Facts { get; }
     public ManagedTypes Types { get; }
-    public ManagedAbi Abi { get; }
+    public IManagedAbi Abi { get; }
     public StructAbi StructAbi { get; }
     public IReadOnlySet<TypeDef> EagerTypes { get; }
 

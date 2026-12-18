@@ -209,6 +209,33 @@ internal sealed class Arm64NativePlatform : INativePlatform
 
     public ulong? TrailingCallTrapByte(ulong blockAddress, uint blockSize, CodeFunction function) => null;
 
+    public bool HasInlineFence(ulong entry)
+    {
+        if (facts.Code.At(entry) is not { } range) return false;
+        for (var pc = range.Start; pc < range.End; pc += 4)
+            if (facts.Code.Word(pc) is { } word && (word & 0xFFFFF09F) == 0xD503309F) return true;
+        return false;
+    }
+
+    public bool ReturnsMetadataValue(ulong entry)
+    {
+        var seen = new HashSet<ulong>();
+        var pc = entry;
+        while (seen.Add(pc) && facts.Code.Word(pc) is { } word)
+        {
+            if (A64.IsB(word)) { pc = A64.Imm26Target(word, pc); continue; }
+            break;
+        }
+        if (facts.Code.Word(pc) is not { } first) return false;
+        if (first == 0x52800021 && facts.Code.Word(pc + 4) is { } tail && A64.IsB(tail)) return true;
+        if (first == 0xf81f0ffe
+            && facts.Code.Word(pc + 4) is { } call && A64.IsBl(call)
+            && facts.Code.Word(pc + 8) == 0xD5033BBF
+            && facts.Code.Word(pc + 12) == 0xf84107fe
+            && facts.Code.Word(pc + 16) == 0xd65f03c0) return false;
+        return false;
+    }
+
     public bool IsErratumStub(ulong address) => erratumStubs.Contains(address);
     public bool IsCardMark(ulong address) => barrierHelpers.CardMark is { } mark && address == mark;
     public bool IsPassThroughBarrier(ulong address) => barrierHelpers.BarrierAt(address) is not null;
