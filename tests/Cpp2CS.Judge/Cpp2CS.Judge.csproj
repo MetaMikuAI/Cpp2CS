@@ -17,7 +17,9 @@
     <ProjectReference Include="../../src/Cpp2CS.Facts/Cpp2CS.Facts.csproj" />
     <ProjectReference Include="../../src/Cpp2CS.Input/Cpp2CS.Input.csproj" />
     <ProjectReference Include="../../src/Cpp2CS.Front.Arm64/Cpp2CS.Front.Arm64.csproj" />
+    <ProjectReference Include="../../src/Cpp2CS.Front.X64/Cpp2CS.Front.X64.csproj" />
     <ProjectReference Include="../../src/Cpp2CS.Host/Cpp2CS.Host.csproj" />
+    <PackageReference Include="Iced" />
     <PackageReference Include="Mono.Cecil" />
   </ItemGroup>
 </Project>

@@ -1,6 +1,6 @@
 namespace Cpp2CS.Judge;
 
-/// <summary>裁判入口：judge：原生机器码与产物目录中已发布 CIL 的执行对照。</summary>
+/// <summary>裁判入口：judge：原生机器码与产物目录中已发布 CIL 的执行对照；x64-diff：x64 单指令差分检查。</summary>
 internal static class Program
 {
     private static int Main(string[] args)
@@ -18,6 +18,8 @@ internal static class Program
             else options = rest;
             return Execution.ExecutionCheck.Run(binary, metadata, product, manifest, options);
         }
+        if (args is ["x64-diff", var x64Binary, var x64Metadata, .. var diffOptions])
+            return Differential.X64DifferentialCheck.Run(x64Binary, x64Metadata, diffOptions);
         return Usage();
     }
 
@@ -25,6 +27,7 @@ internal static class Program
     {
         Console.Error.WriteLine("用法:");
         Console.Error.WriteLine("  Cpp2CS.Judge judge <binary> <global-metadata.dat> <产物目录> [清单] [--symbols 文件] [--cases N] [--extra-cases N] [--time-limit 秒] [--jobs N] [--output 结果.tsv] [--verbose]");
+        Console.Error.WriteLine("  Cpp2CS.Judge x64-diff <binary> <global-metadata.dat> [--truth 文件] [--assemblies 列表] [--symbols 文件] [--output 文件] [--all-section] [--trials N] [--seed 整数]");
         return 2;
     }
 }
