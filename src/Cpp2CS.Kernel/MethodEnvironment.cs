@@ -54,7 +54,16 @@ internal sealed class MethodEnvironment(MethodRef method, MachineSignature signa
             return syms.Result(call, widths.Count == 1 ? 0 : index + 1, widths[index]);
         if (Shape(call).IsRuntime)
             return storage == shapes.Convention.IntegerResults[0] || call.Results.Length == 1 ? syms.Result(call, 0, 64) : null;
-        if (Shape(call).Signature?.Return is not { Transfer: Transfer.Value } result) return null;
+        if (Shape(call).Signature?.Return is not { } result) return null;
+        if (result.Transfer == Transfer.ResultBuffer)
+            return shapes.Convention.ResultBufferReturnedInIntegerResult
+                && shapes.Convention.IntegerResults.Length > 0
+                && storage == shapes.Convention.IntegerResults[0]
+                && result.Pieces.Length > 0
+                && call.ArgumentIndex(result.Pieces[0].Register) is >= 0 and var bufferArg
+                ? arguments[bufferArg]
+                : null;
+        if (result.Transfer != Transfer.Value) return null;
         foreach (var piece in result.Pieces)
             if (piece.Register == storage)
                 return syms.Slice(syms.Result(call, 0, ValueWidth(result)), piece.Offset * 8, piece.Width);

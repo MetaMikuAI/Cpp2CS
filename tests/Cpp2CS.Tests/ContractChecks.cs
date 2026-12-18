@@ -6,6 +6,7 @@ using Cpp2CS.Machine.Flow;
 using Cpp2CS.Machine.Storage;
 using Cpp2CS.Recovery;
 using Cpp2CS.Recovery.Memory;
+using Cpp2CS.Recovery.Values;
 
 namespace Cpp2CS.Tests;
 
@@ -29,6 +30,17 @@ internal static class ContractChecks
         public CodeRegion RegionOf(ulong address) => CodeRegion.Other;
     }
 
+    private sealed class ConventionMachine(Architecture architecture, CallingConvention convention) : IMachine
+    {
+        public Architecture Architecture => architecture;
+        public ImageDocument Image => null!;
+        public CallingConvention Convention => convention;
+        public IExceptionContract Exceptions { get; } = new StandardExceptionContract(new ExceptionEntryAbi(convention.IntegerResults[0], convention.IntegerResults.Length > 1 ? convention.IntegerResults[1] : null));
+        public IStackGuardContract StackGuard => NullStackGuardContract.Instance;
+        public bool HasGlobalDataReference(ulong start, ulong end) => false;
+        public int Lift(ulong address, List<Stmt> output) => 0;
+    }
+
     private sealed class EmptyLayouts : ITypeLayouts
     {
         public TypeLayout? Of(DefinitionRef type) => null;
@@ -47,6 +59,7 @@ internal static class ContractChecks
         CheckExceptionContract(check);
         CheckNativeContracts(check);
         CheckStackArgumentOffsets(check);
+        CheckResultBufferReturnedInIntegerResult(check);
         FlowChecks.Run(check);
         ValueTypeCallChecks.Run(check);
         ReferenceConversionChecks.Run(check);
@@ -585,5 +598,80 @@ internal static class ContractChecks
         var tailModel = new FrameModel(tailFn, new TailStackCallEffects(offset: 8, size: 8));
         check.True(!tailModel.Unobserved(8, 8) && tailModel.Unobserved(0, 8),
             "FrameModel 按尾调用 StackReadOffset 识别 [sp+8..+16) 被读取而不误保返回地址槽 [sp+0..+8)");
+    }
+
+    private static void CheckResultBufferReturnedInIntegerResult(Assertions check)
+    {
+        var bigStructType = new TypeDef
+        {
+            Index = 1, Assembly = "Tests.dll", Namespace = "Tests", Name = "BigResult", Token = 0,
+            Attributes = TypeAttributes.Public | TypeAttributes.SequentialLayout | TypeAttributes.Sealed, IsValueType = true, IsEnum = false,
+        };
+        var owner = new TypeDef
+        {
+            Index = 2, Assembly = "Tests.dll", Namespace = "Tests", Name = "Owner", Token = 0,
+            Attributes = TypeAttributes.Public, IsValueType = false, IsEnum = false,
+        };
+        var layouts = new StackTestLayouts();
+        layouts.Struct(bigStructType, 24, 8);
+        var bigRef = new DefinitionRef(bigStructType, []);
+        var calleeDef = new MethodDef
+        {
+            Index = 0, Owner = owner, Name = "Make", Token = 0x06000001,
+            Attributes = MethodAttributes.Public | MethodAttributes.Static, ImplAttributes = MethodImplAttributes.IL,
+            Slot = -1, ReturnType = bigRef, Address = 0x5000,
+        };
+        var calleeRef = new MethodRef(calleeDef, [], []);
+        var model = new ProgramModel
+        {
+            Image = null!, MetadataVersion = 31, Assemblies = [], Types = [bigStructType, owner], Methods = [calleeDef],
+            Fields = [], RuntimeTypes = [], MethodSpecs = [], FieldRefs = [], StringLiterals = [],
+            Code = new Dictionary<ulong, IReadOnlyList<CodeOwner>>(),
+        };
+        var regs = new Registrations
+        {
+            CodeRegistration = 0, MetadataRegistration = 0,
+            Entries = [new CodeEntry(0x5000, EntryKind.Method, calleeRef, 0, null)],
+            ByAddress = new Dictionary<ulong, CodeEntry[]> { [0x5000] = [new CodeEntry(0x5000, EntryKind.Method, calleeRef, 0, null)] },
+            Rgctx = new Dictionary<(string, uint), RgctxEntry[]>(), MetadataUsageSlots = [],
+            TypePointers = new Dictionary<ulong, int>(), InvokerOf = new Dictionary<MethodDef, int>(),
+        };
+
+        (Sym? Primary, Sym? Secondary, Storage[] SigResults) Probe(IManagedAbi abi, IMachine machine, RuntimeStructLayout runtimeLayout, Storage bufReg, Storage primaryRes, Storage secondaryRes)
+        {
+            var basis = new BaseFacts
+            {
+                Model = model, Code = new EmptyCodeMap(), Machine = machine, Abi = abi,
+                Helpers = HelperDirectory.Empty, Registrations = regs, RuntimeLayout = runtimeLayout,
+            };
+            var facts = new ProgramFacts(basis);
+            var sigResults = ((ICallFacts)facts).ResolveSignature(0x5000)?.Results ?? [];
+            var callerSig = abi.Machine(calleeRef, out _)!;
+            var shapes = new Cpp2CS.Recovery.Calls.CallShapes(facts, abi, (_, _) => false);
+            var env = new MethodEnvironment(calleeRef, callerSig, shapes);
+            var syms = new SymTable();
+            var bufSym = syms.Local(LocalSpace.Frame, -32);
+            var call = new Call(0x100, CallKind.Direct, Expr.C(0x5000, 64))
+            {
+                Arguments = [new FrameAddress(-32)],
+                Sources = [bufReg],
+                Results = [primaryRes, secondaryRes],
+            };
+            return (env.CallResult(syms, call, 0, [bufSym]), env.CallResult(syms, call, 1, [bufSym]), sigResults);
+        }
+
+        var winAbi = new Cpp2CS.Front.X64.Win64ManagedAbi(layouts, TargetDataLayout.PeX64, Cpp2CS.Front.X64.X64Machine.CreateWin64Convention());
+        var winMachine = new ConventionMachine(Architecture.X64, winAbi.Convention);
+        var win = Probe(winAbi, winMachine, RuntimeLayoutTable.Get(TargetAbi.Msvc), winAbi.Convention.IntegerArguments[0], winAbi.Convention.IntegerResults[0], winAbi.Convention.IntegerArguments[1]);
+        check.True(win.SigResults.SequenceEqual([winAbi.Convention.IntegerResults[0]])
+            && win.Primary is LocalSym { Space.Kind: LocalKind.Frame, Offset: -32 }
+            && win.Secondary is null,
+            "ResultBufferReturnedInIntegerResult 为真时调用签名与 CallResult 沿首个整数结果返回缓冲指针");
+
+        var armAbi = new ManagedAbi(layouts, RuntimeLayoutTable.Get(TargetAbi.Itanium));
+        var armMachine = new Arm64Machine(new EmptyCodeMap());
+        var arm = Probe(armAbi, armMachine, RuntimeLayoutTable.Get(TargetAbi.Itanium), armAbi.Convention.IndirectResult!.Value, armAbi.Convention.IntegerResults[0], armAbi.Convention.IntegerResults[1]);
+        check.True(arm.SigResults.Length == 0 && arm.Primary is null && arm.Secondary is null,
+            "反例：ResultBufferReturnedInIntegerResult 为假时不把整数结果当作结果缓冲指针");
     }
 }

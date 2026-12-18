@@ -42,6 +42,7 @@ internal sealed class MemoryPromotion
     private readonly Func<Call, CallShape> shapes;
     private readonly IManagedAbi abi;
     private readonly Dictionary<Variable, Expr> definitions = [];
+    private readonly Dictionary<Variable, Expr> callResults = [];
     private readonly Dictionary<Storage, LocalSpace> pointers = [];
     private readonly Dictionary<long, LocalSpace> stackPointers = [];
     private readonly List<Access> accesses = [];
@@ -126,6 +127,7 @@ internal sealed class MemoryPromotion
             Load { Address: FrameAddress slot, Width: 64 } when stackPointers.TryGetValue(slot.Offset, out var space) => (space, 0),
             Use { Variable: { Version: 0 } v } when pointers.TryGetValue(v.Storage, out var space) => (space, 0),
             Use { Variable: var v, Width: 64 } when definitions.TryGetValue(v, out var value) => ResolveRaw(value, depth + 1),
+            Use { Variable: var v, Width: 64 } when callResults.TryGetValue(v, out var value) => ResolveRaw(value, depth + 1),
             Binary { Op: BinOp.Add, Right: Const c } b when ResolveRaw(b.Left, depth + 1) is var (space, offset) => (space, offset + unchecked((long)c.Value)),
             Binary { Op: BinOp.Sub, Right: Const c } b when ResolveRaw(b.Left, depth + 1) is var (space, offset) => (space, offset - unchecked((long)c.Value)),
             _ => null,
@@ -138,9 +140,20 @@ internal sealed class MemoryPromotion
     {
         accesses.Clear();
         definitions.Clear();
+        callResults.Clear();
         foreach (var block in function.Blocks)
             foreach (var statement in block.Statements)
+            {
                 if (statement is Define define) definitions[define.Target] = define.Value;
+                else if (statement is Call call && abi.Convention.ResultBufferReturnedInIntegerResult
+                    && abi.Convention.IntegerResults.Length > 0
+                    && shapes(call).Signature?.Return is { Transfer: Transfer.ResultBuffer } retBuffer
+                    && retBuffer.Pieces.Length > 0
+                    && Array.IndexOf(call.Results, abi.Convention.IntegerResults[0]) is >= 0 and var resIdx
+                    && resIdx < call.Defines.Length
+                    && call.ArgumentIndex(retBuffer.Pieces[0].Register) is >= 0 and var argIdx)
+                    callResults[call.Defines[resIdx]] = call.Arguments[argIdx];
+            }
         foreach (var block in function.Blocks)
             foreach (var statement in block.Statements)
                 Collect(statement);

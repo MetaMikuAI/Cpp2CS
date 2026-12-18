@@ -88,6 +88,13 @@ internal static class FactCallSignatures
         _ => null,
     };
 
+    private static Storage[] ResultsOf(IManagedAbi abi, AbiSignature signature) =>
+        signature.Return is { Passing: Passing.Indirect }
+        && abi.Convention.ResultBufferReturnedInIntegerResult
+        && abi.Convention.IntegerResults.Length > 0
+            ? [abi.Convention.IntegerResults[0]]
+            : signature.Results;
+
     // 内部调用的原生实现不接受隐藏的 MethodInfo* 尾参，其余实参与返回位置与托管方法定义一致。
     private static CallSignature? InternalCall(IManagedAbi abi, MethodDef[] methods)
     {
@@ -96,7 +103,7 @@ internal static class FactCallSignatures
         {
             if (abi.Classify(new MethodRef(method, [], []), out _) is not { } classified) return null;
             var reads = classified.MethodInfo is { } info ? classified.Reads.Where(r => r != info.Register).ToArray() : classified.Reads;
-            var signature = new CallSignature(reads, classified.Results, "internal-call");
+            var signature = new CallSignature(reads, ResultsOf(abi, classified), "internal-call");
             if (common is null) common = signature;
             else if (!common.Reads.SequenceEqual(signature.Reads) || !common.Results.SequenceEqual(signature.Results)) return null;
         }
@@ -108,9 +115,9 @@ internal static class FactCallSignatures
         var abi = facts.Abi;
         CallSignature? signature = null;
         if (adjustors.At(target) is { } adjusted && abi.Classify(adjusted.Method, out _) is { } adjustedSignature)
-            signature = new(adjustedSignature.Reads, adjustedSignature.Results, "registered-adjustor-target") { MethodInfo = adjustedSignature.MethodInfo?.Register };
+            signature = new(adjustedSignature.Reads, ResultsOf(abi, adjustedSignature), "registered-adjustor-target") { MethodInfo = adjustedSignature.MethodInfo?.Register };
         else if (unregistered.At(target) is { } identity)
-            signature = new(identity.Abi.Reads, identity.Abi.Results, "inferred-definition") { MethodInfo = identity.Abi.MethodInfo?.Register };
+            signature = new(identity.Abi.Reads, ResultsOf(abi, identity.Abi), "inferred-definition") { MethodInfo = identity.Abi.MethodInfo?.Register };
         else if (facts.InternalCalls.At(target) is { Length: > 0 } internalCalls && InternalCall(abi, internalCalls) is { } internalSignature)
             signature = internalSignature;
         else if (facts.Helpers.At(target) is { } helper) signature = Helper(facts, helper);
@@ -132,7 +139,7 @@ internal static class FactCallSignatures
                 if (entry is { Method: { } method, Kind: EntryKind.Method or EntryKind.GenericMethod or EntryKind.AdjustorThunk or EntryKind.GenericAdjustorThunk }
                     && abi.Classify(method, out _) is { } classified)
                 {
-                    signature = new(classified.Reads, classified.Results, "metadata") { MethodInfo = classified.MethodInfo?.Register };
+                    signature = new(classified.Reads, ResultsOf(abi, classified), "metadata") { MethodInfo = classified.MethodInfo?.Register };
                     break;
                 }
             }
