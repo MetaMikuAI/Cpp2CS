@@ -5,7 +5,7 @@ namespace Cpp2CS.Idioms;
 
 internal static class MergePass
 {
-    internal static Dictionary<Variable, Variable>? Merge(this IdiomState state, Block head, List<Block> chain, Block merge, Expr? resultEquals, Func<Variable, Variable?>? reload)
+    internal static Dictionary<Variable, Variable>? Merge(this IdiomState state, Block head, List<Block> chain, Block merge, Expr? resultEquals, Func<Variable, Variable?>? reload, Func<Variable, Expr>? resolveInside = null)
     {
         var regionIndex = merge.Predecessors.IndexOf(chain[^1]);
         var headIndex = merge.Predecessors.IndexOf(head);
@@ -35,7 +35,9 @@ internal static class MergePass
                 continue;
             }
 
-            if (call is null && Low(state.defs.Expand(new Use(inside, 64))) == Low(state.defs.Expand(new Use(skipped, 64))))
+            var insideValue = resolveInside is not null ? resolveInside(inside) : state.defs.Expand(new Use(inside, inside.Width));
+            var skippedValue = state.defs.Expand(new Use(skipped, skipped.Width));
+            if (call is null && Low(insideValue) == Low(skippedValue))
                 continue;
             if (state.Used(phi.Target))
                 return null;

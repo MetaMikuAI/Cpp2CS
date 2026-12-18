@@ -101,6 +101,38 @@ public sealed class FrameModel
         return true;
     }
 
+    /// <summary>区间 [offset, offset+bytes) 在指定块集合之外不被逃逸、调用或外部路径读取所观察。</summary>
+    public bool UnobservedOutside(IReadOnlyCollection<Block> insideBlocks, long offset, int bytes)
+    {
+        if (Escaped(offset, bytes)) return false;
+        var inside = insideBlocks as IReadOnlySet<Block> ?? insideBlocks.ToHashSet();
+        var insideStores = inside.SelectMany(b => b.Statements).OfType<Store>().ToHashSet(ReferenceEqualityComparer.Instance);
+        var spilled = loaded.Any(l => l >= offset && l < offset + bytes);
+        foreach (var block in function.Blocks)
+        {
+            if (inside.Contains(block)) continue;
+            for (var i = 0; i < block.Statements.Count; i++)
+            {
+                var statement = block.Statements[i];
+                if (statement is Call call)
+                {
+                    if (ranges.TryGetValue(call.Site, out var used) && used.Any(r => Overlaps(r.Offset, r.Size < 0 ? null : r.Size, offset, bytes)))
+                        return false;
+                    if (!spilled && ReadsOnStack(call, offset, bytes))
+                        return false;
+                }
+                foreach (var load in ExprMap.Operands(statement).SelectMany(ExprMap.Walk).OfType<Load>())
+                {
+                    if (Unknown(load.Address) || IndexedRoots(load.Address).Any(root => root < offset + bytes)) return false;
+                    if (!Points(load.Address).Any(at => at < offset + bytes && offset < at + load.Width / 8)) continue;
+                    var reach = Reach(block, i, offset, bytes);
+                    if (!reach.Complete || reach.Stores.Any(insideStores.Contains)) return false;
+                }
+            }
+        }
+        return true;
+    }
+
     /// <summary>第 index 条语句之前，[offset, offset+bytes) 的来源。throughCalls：已知调用不改写它，只看写入。</summary>
     public FrameReach Reach(Block block, int index, long offset, int bytes, bool throughCalls = false)
     {

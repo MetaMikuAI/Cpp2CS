@@ -80,6 +80,7 @@ internal static class IndirectCallChecks
         SealedVtableDispatch(check);
         ExchangeReference(check);
         UnboxGuardSymmetricAndSingleArg(check);
+        VectorSpillAcrossGuard(check);
     }
 
     private static void HoistCastBeforeNullTest(Assertions check)
@@ -470,6 +471,87 @@ internal static class IndirectCallChecks
                 check.True(Equals(unbox.Op?.Operand, valueType) && block.Statements[0] is Nop,
                     "拆箱守卫消去并补全单参 Unbox 目标类型");
             }
+        }
+    }
+
+    private static void VectorSpillAcrossGuard(Assertions check)
+    {
+        var baseModel = RuleCheckModel.Build(false).Model;
+        var map = new StubCodeMap(baseModel.Image);
+        const ulong helper = 0x6000;
+        var helpers = new HelperDirectory(new Dictionary<ulong, RuntimeHelper>
+        {
+            [helper] = new(helper, HelperKind.ClassInit, null, "test", 1),
+        });
+        var layout = RuntimeLayoutTable.Get(TargetAbi.Itanium);
+        var facts = new ProgramFacts(new BaseFacts
+        {
+            Model = baseModel, Code = map, Scan = new StubScan(map), Machine = new StubMachine(baseModel.Image),
+            Registrations = new Registrations { CodeRegistration = 0, MetadataRegistration = 0, Entries = [], ByAddress = new Dictionary<ulong, CodeEntry[]>(), Rgctx = new Dictionary<(string, uint), RgctxEntry[]>(), MetadataUsageSlots = [], TypePointers = new Dictionary<ulong, int>(), InvokerOf = new Dictionary<MethodDef, int>() },
+            Usages = new UsageSlots { Slots = new Dictionary<ulong, UsageSlot>(), UnreferencedDecodable = new Dictionary<ulong, Usage>(), SlotAddressBeforeCall = new Dictionary<ulong, int>() },
+            Helpers = helpers, Layouts = new FieldLayouts(baseModel), Abi = new ManagedAbi(new StubLayouts(), layout),
+            RuntimeLayout = layout, Checks = new FactChecks(), Timings = new Dictionary<string, double>(),
+        });
+        var owner = new DefinitionRef(new TypeDef
+        {
+            Index = 906, Assembly = "Tests.dll", Namespace = "Tests", Name = "GuardedType", Token = 0,
+            Attributes = TypeAttributes.Public | TypeAttributes.Sealed, IsValueType = false, IsEnum = false,
+        }, []);
+
+        foreach (var variant in new[] { "spill-reload", "reused-slot-overwritten-outside", "observed-outside", "modified-value" })
+        {
+            var inV0 = new Variable(Storage.Vec(0), 0);
+            var v0Guard = new Variable(Storage.Vec(0), 1);
+            var v0Merged = new Variable(Storage.Vec(0), 2);
+            var flag = new Variable(Storage.Gpr(1), 1);
+            var outVar = new Variable(Storage.Gpr(2), 1);
+            var flagLoad = new Load(new Binary(BinOp.Add, new Symbol(SymbolKind.Class, owner), Expr.C((ulong)layout.ClassCctorFinishedOrNoCctor, 64), 64), 32);
+
+            var head = new Block(0) { End = 0x10 };
+            head.Statements.Add(new Define(0, flag, flagLoad));
+            head.Statements.Add(new Branch(4, new Compare(Cond.Ne, new Use(flag, 32), Expr.C(0, 32)), 0x20, 0x10));
+
+            var guard = new Block(0x10) { End = 0x20 };
+            if (variant != "modified-value")
+            {
+                guard.Statements.Add(new Store(0x10, new FrameAddress(-8), new Ir.Convert(ConvKind.Truncate, new Use(inV0, 128), 64)));
+                guard.Statements.Add(new Call(0x14, CallKind.Direct, Expr.C(helper, 64))
+                {
+                    Arguments = [new Symbol(SymbolKind.Class, owner)], Sources = [Storage.Gpr(0)],
+                });
+                guard.Statements.Add(new Define(0x18, v0Guard, new Ir.Convert(ConvKind.ZeroExtend, new Load(new FrameAddress(-8), 64), 128)));
+            }
+            else
+            {
+                guard.Statements.Add(new Call(0x14, CallKind.Direct, Expr.C(helper, 64))
+                {
+                    Arguments = [new Symbol(SymbolKind.Class, owner)], Sources = [Storage.Gpr(0)],
+                });
+                guard.Statements.Add(new Define(0x18, v0Guard, new Ir.Convert(ConvKind.ZeroExtend, Expr.C(0, 64), 128)));
+            }
+            guard.Statements.Add(new Jump(0x1c, 0x20));
+
+            var merge = new Block(0x20) { End = 0x40 };
+            merge.Statements.Add(new Phi(0x20, v0Merged, [inV0, v0Guard]));
+            if (variant == "reused-slot-overwritten-outside")
+                merge.Statements.Add(new Store(0x24, new FrameAddress(-8), Expr.C(123, 64)));
+            if (variant is "reused-slot-overwritten-outside" or "observed-outside")
+                merge.Statements.Add(new Define(0x28, outVar, new Load(new FrameAddress(-8), 64)));
+            else
+                merge.Statements.Add(new Define(0x28, outVar, new Ir.Convert(ConvKind.Truncate, new Use(v0Merged, 128), 64)));
+            merge.Statements.Add(new Return(0x30) { Value = new Use(outVar, 64) });
+
+            head.Successors.AddRange([merge, guard]);
+            guard.Predecessors.Add(head);
+            guard.Successors.Add(merge);
+            merge.Predecessors.AddRange([head, guard]);
+
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x40, CodeRegion.Managed, default), Blocks = [head, guard, merge] };
+            function.Renumber();
+            var state = new IdiomState(new IdiomRewriter(facts), function);
+            var collapsed = state.Guards();
+            var expect = variant is "spill-reload" or "reused-slot-overwritten-outside";
+            check.Equal(expect, collapsed, $"守卫体私有栈槽向量保存重载判定（{variant}）");
         }
     }
 }
