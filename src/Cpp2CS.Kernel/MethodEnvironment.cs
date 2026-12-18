@@ -111,7 +111,7 @@ internal sealed class MethodEnvironment(MethodRef method, MachineSignature signa
             var incomingBase = abi.Convention.IncomingStackArgumentOffset(abi.DataLayout);
             foreach (var arg in signature.Arguments)
             {
-                if (!IsPrivateStackValueParameter(arg)) continue;
+                if (!IsPrivateStackValueParameter(arg, abi)) continue;
                 var start = incomingBase + arg.Pieces.Min(p => (long)p.Register.Index);
                 if (frameOffset >= start && frameOffset < start + arg.Size)
                     return (LocalSpace.Copy(arg.Index), frameOffset - start);
@@ -120,8 +120,9 @@ internal sealed class MethodEnvironment(MethodRef method, MachineSignature signa
         return (LocalSpace.Frame, frameOffset);
     }
 
-    internal static bool IsPrivateStackValueParameter(MachineValue value) =>
+    internal static bool IsPrivateStackValueParameter(MachineValue value, IManagedAbi abi) =>
         value.Transfer == Transfer.Value && value.Size > 0
+        && abi.Kind(value.Type) == ValueKind.Struct
         && value.Pieces.Length > 0 && value.Pieces.All(p => p.Register.Bank == Bank.Stack);
 
     /// <summary>单元的入口内容：栈传入的实参、实参副本的对应字节，其余未定义。</summary>

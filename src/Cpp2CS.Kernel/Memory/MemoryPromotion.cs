@@ -177,7 +177,7 @@ internal sealed class MemoryPromotion
     /// <summary>空间所代表对象的字节数；范围不由访问决定的空间（实参副本、私有栈传值参数、结果缓冲区）才有。</summary>
     private int ObjectSize(LocalSpace space) => space.Kind == LocalKind.Argument
         ? signature.Arguments.FirstOrDefault(a => a.Index == space.Argument
-            && (a.Transfer == Transfer.Copy || abi.Convention.IncomingStackParametersPrivate && MethodEnvironment.IsPrivateStackValueParameter(a)))?.Size ?? 0
+            && (a.Transfer == Transfer.Copy || abi.Convention.IncomingStackParametersPrivate && MethodEnvironment.IsPrivateStackValueParameter(a, abi)))?.Size ?? 0
         : space == LocalSpace.Result ? signature.Return?.Size ?? 0 : 0;
 
     private static Cell Make(int id, LocalSpace space, long start, long end, string? escape) =>
@@ -282,16 +282,22 @@ internal sealed class MemoryPromotion
             if (position < 0 || Resolve(call.Arguments[position]) is not var (space, offset)) continue;
             effects.Add(new(position, value.Index, value.Size * 8, 0, space, offset, value.Size, value.Access));
         }
-        if (call.StackPointer is { } sp && Resolve(sp) is (LocalSpace { Kind: LocalKind.Frame }, var spOffset))
+        if (call.StackPointer is { } sp && ResolveRaw(sp) is (LocalSpace { Kind: LocalKind.Frame }, var spOffset))
         {
             var argBase = abi.Convention.CallStackArgumentOffset(abi.DataLayout, call.Kind is CallKind.Tail or CallKind.TailIndirect);
             foreach (var value in callee.Arguments.Where(a => a.Transfer == Transfer.Value))
                 foreach (var piece in value.Pieces.Where(p => p.Register.Bank == Bank.Stack))
-                    effects.Add(new(-1, value.Index, MethodEnvironment.ValueWidth(value), piece.Offset * 8, LocalSpace.Frame,
-                        spOffset + argBase + piece.Register.Index, piece.Width / 8, MemoryAccess.Read));
+                {
+                    var (slotSpace, slotOffset) = MethodEnvironment.ResolveFrame(signature, abi, spOffset + argBase + piece.Register.Index);
+                    effects.Add(new(-1, value.Index, MethodEnvironment.ValueWidth(value), piece.Offset * 8, slotSpace,
+                        slotOffset, piece.Width / 8, MemoryAccess.Read));
+                }
             // 栈上传递的隐藏 MethodInfo：共享泛型代码的调用由它指名确切实例。
             if (callee.MethodInfo is { Register.Bank: Bank.Stack } info)
-                effects.Add(new(-1, MachineSignature.MethodInfoIndex, 64, 0, LocalSpace.Frame, spOffset + argBase + info.Register.Index, 8, MemoryAccess.Read));
+            {
+                var (slotSpace, slotOffset) = MethodEnvironment.ResolveFrame(signature, abi, spOffset + argBase + info.Register.Index);
+                effects.Add(new(-1, MachineSignature.MethodInfoIndex, 64, 0, slotSpace, slotOffset, 8, MemoryAccess.Read));
+            }
         }
         return effects;
     }
