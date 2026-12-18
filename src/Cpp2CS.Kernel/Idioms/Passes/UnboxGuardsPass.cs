@@ -73,17 +73,34 @@ internal static class UnboxGuardsPass
     {
         for (var j = checkIndex + 1; j < block.Statements.Count; j++)
         {
-            if (block.Statements[j] is Nop or Jump) continue;
+            if (SkippableBeforeUnbox(block.Statements[j])) continue;
             return block.Statements[j] is Call { Op.Kind: OpKind.Unbox } call ? (block, j, call) : (null, -1, null);
         }
         if (block.NormalSuccessors.ToArray() is [var next] && next.Predecessors.Count == 1)
         {
             for (var j = 0; j < next.Statements.Count; j++)
             {
-                if (next.Statements[j] is Nop) continue;
+                if (SkippableBeforeUnbox(next.Statements[j])) continue;
                 return next.Statements[j] is Call { Op.Kind: OpKind.Unbox } call ? (next, j, call) : (null, -1, null);
             }
         }
         return (null, -1, null);
     }
+
+    private static bool SkippableBeforeUnbox(Stmt statement) => statement switch
+    {
+        Nop or Jump => true,
+        Define d => IsPureBeforeUnbox(d.Value),
+        Store s => IsPrivateFrameAddress(s.Target) && IsPureBeforeUnbox(s.Value),
+        _ => false,
+    };
+
+    private static bool IsPrivateFrameAddress(Expr target) => target switch
+    {
+        FrameAddress or StackAllocation => true,
+        Binary { Op: BinOp.Add or BinOp.Sub, Left: var left, Right: Const } => left is FrameAddress or StackAllocation,
+        _ => false,
+    };
+
+    private static bool IsPureBeforeUnbox(Expr expr) => !ExprMap.Walk(expr).Any(e => e is Load or Binary { Op: BinOp.SDiv or BinOp.UDiv or BinOp.SRem or BinOp.URem });
 }

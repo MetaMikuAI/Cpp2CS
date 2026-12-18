@@ -64,6 +64,7 @@ internal static class ContractChecks
         CheckSymAlgebraAndWideDivision(check);
         CheckStackPassedIndirectArgument(check);
         CheckJumpTableIndexTyping(check);
+        CheckUnboxGuardAcrossFrameStore(check);
         FlowChecks.Run(check);
         ValueTypeCallChecks.Run(check);
         ReferenceConversionChecks.Run(check);
@@ -963,5 +964,106 @@ internal static class ContractChecks
         var fieldIdx = oracle.TableIndex(fieldSwitch);
         check.True(fieldIdx is OpSym { Op: { Kind: OperatorKind.Convert, Conversion: ConvKind.SignExtend }, Args: [var innerField] }
             && ReferenceEquals(innerField, fieldRead), "对象字段作跳转表索引时不误剥离为对象引用");
+    }
+
+    private static void CheckUnboxGuardAcrossFrameStore(Assertions check)
+    {
+        var fixture = RuleCheckModel.Build(false);
+        var structType = new DefinitionRef(fixture.Model.Types.First(t => t.IsValueType), []);
+        var regs = new Registrations
+        {
+            CodeRegistration = 0, MetadataRegistration = 0, Entries = [],
+            ByAddress = new Dictionary<ulong, CodeEntry[]>(),
+            Rgctx = new Dictionary<(string, uint), RgctxEntry[]>(), MetadataUsageSlots = [],
+            TypePointers = new Dictionary<ulong, int>(), InvokerOf = new Dictionary<MethodDef, int>(),
+        };
+        var winAbi = new Cpp2CS.Front.X64.Win64ManagedAbi(fixture.Types.Layouts, TargetDataLayout.PeX64, Cpp2CS.Front.X64.X64Machine.CreateWin64Convention());
+        var basis = new BaseFacts
+        {
+            Model = fixture.Model, Code = new EmptyCodeMap(), Machine = new ConventionMachine(Architecture.X64, winAbi.Convention),
+            Abi = winAbi, Helpers = HelperDirectory.Empty, Registrations = regs, RuntimeLayout = RuntimeLayoutTable.Get(TargetAbi.Msvc),
+        };
+        var facts = new ProgramFacts(basis);
+        var objVar = new Variable(Storage.Gpr(2), 0);
+        var klassVar = new Variable(Storage.Temp(100), 1);
+        var savedVar = new Variable(Storage.Gpr(7), 0);
+        var unboxedVar = new Variable(Storage.Gpr(0), 1);
+
+        var elemOff = (ulong)facts.RuntimeLayout.ClassElementClass;
+        var objElem = new Load(new Binary(BinOp.Add, new Load(new Use(objVar, 64), 64), Expr.C(elemOff, 64), 64), 64);
+        var typeElem = new Load(new Binary(BinOp.Add, new Symbol(SymbolKind.Class, structType), Expr.C(elemOff, 64), 64), 64);
+
+        var b0 = new Block(0x1000)
+        {
+            End = 0x1010,
+            Statements =
+            [
+                new Call(0x1004, CallKind.Direct, Expr.C(0, 64))
+                {
+                    Op = new(OpKind.ThrowIf, "System.InvalidCastException"),
+                    Arguments = [new Compare(Cond.Ne, typeElem, objElem)],
+                },
+                new Jump(0x100c, 0x1010),
+            ],
+        };
+        var b1 = new Block(0x1010)
+        {
+            End = 0x1020,
+            Statements =
+            [
+                new Store(0x1010, new Binary(BinOp.Add, new FrameAddress(0), Expr.C(0x18, 64), 64), new Use(savedVar, 64)),
+                new Call(0x1014, CallKind.Direct, Expr.C(0, 64))
+                {
+                    Op = new(OpKind.Unbox, null),
+                    Arguments = [new Use(objVar, 64), Expr.C(0, 64)],
+                    Results = [Storage.Gpr(0)],
+                    Defines = [unboxedVar],
+                },
+                new Return(0x1018),
+            ],
+        };
+        var fn = new MachineFunction { Entry = 0x1000, Range = new(0x1000, 0x1020, CodeRegion.Managed, default), Blocks = [b0, b1] };
+        MachineFunction.AddEdge(b0, b1);
+        fn.Renumber();
+        var state = new IdiomState(new IdiomRewriter(facts), fn);
+        check.True(state.UnboxGuards()
+            && b1.Statements.OfType<Call>().Any(c => c.Op?.Kind == OpKind.Unbox && Equals(c.Op.Operand, structType))
+            && b0.Statements.All(s => s is not Call { Op.Kind: OpKind.ThrowIf }),
+            "UnboxGuardsPass 跨越私有帧槽写回指令折叠拆箱类型检查");
+
+        var negB0 = new Block(0x2000)
+        {
+            End = 0x2010,
+            Statements =
+            [
+                new Call(0x2004, CallKind.Direct, Expr.C(0, 64))
+                {
+                    Op = new(OpKind.ThrowIf, "System.InvalidCastException"),
+                    Arguments = [new Compare(Cond.Ne, typeElem, objElem)],
+                },
+                new Jump(0x200c, 0x2010),
+            ],
+        };
+        var negB1 = new Block(0x2010)
+        {
+            End = 0x2020,
+            Statements =
+            [
+                new Store(0x2010, new Use(objVar, 64), Expr.C(0, 64)),
+                new Call(0x2014, CallKind.Direct, Expr.C(0, 64))
+                {
+                    Op = new(OpKind.Unbox, null),
+                    Arguments = [new Use(objVar, 64), Expr.C(0, 64)],
+                    Results = [Storage.Gpr(0)],
+                    Defines = [unboxedVar],
+                },
+                new Return(0x2018),
+            ],
+        };
+        var negFn = new MachineFunction { Entry = 0x2000, Range = new(0x2000, 0x2020, CodeRegion.Managed, default), Blocks = [negB0, negB1] };
+        MachineFunction.AddEdge(negB0, negB1);
+        negFn.Renumber();
+        var negState = new IdiomState(new IdiomRewriter(facts), negFn);
+        check.True(!negState.UnboxGuards(), "反例：ThrowIf 与 Unbox 之间存在非帧槽内存写入时不折叠");
     }
 }
