@@ -486,6 +486,13 @@ internal static class ContractChecks
         var defaults = new BaseFacts();
         check.True(defaults.Patterns is NullNativeCodePatterns && defaults.ShapeEvidence is NullNativeShapeEvidence && defaults.Exceptions is StandardExceptionContract,
             "事实默认使用空前端合同与标准异常合同");
+        var x64Patterns = new Cpp2CS.Front.X64.X64CodePatterns(defaults);
+        var x64Shape = new Cpp2CS.Front.X64.X64ShapeEvidence(defaults);
+        check.True(x64Patterns.SharedFieldTemplateWidth(0) == 0 && !x64Patterns.IsThreadStaticLookup(0)
+            && x64Patterns.AdjustorThunkTarget(0) is null && !x64Patterns.IsDirectTrampolineTo(0, 0)
+            && x64Shape.TryBuildKey(new CodeFunction(0, 0, CodeRegion.Managed, BoundaryEvidence.EhFrame), out _) is null
+            && x64Shape.Verify(0, key),
+            "x64 代码模式与形状证据实现前端合同");
     }
 
     private sealed class StackTestLayouts : ITypeLayouts

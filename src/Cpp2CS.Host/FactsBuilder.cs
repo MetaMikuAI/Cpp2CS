@@ -46,6 +46,7 @@ namespace Cpp2CS.Input
             PInvokeCacheSlots pinvokeCaches;
             bool wrapperWithoutDestructor;
             bool useArm64Patterns = false;
+            bool useX64Patterns = false;
 
             if (model.Image.Architecture == Architecture.Arm64)
             {
@@ -71,6 +72,7 @@ namespace Cpp2CS.Input
                 var x64Map = Step("codemap", () => X64CodeMap.Build(model.Image));
                 var x64Machine = new X64Machine(x64Map);
                 var x64Scan = Step("scan", () => X64CodeScan.Run(x64Map));
+                useX64Patterns = true;
                 Step("checks.code", () => { CodeChecks.Run(checks, x64Map, x64Scan, registrations); return 0; });
                 usages = Step("usages", () => UsageSlots.Build(model, x64Map, x64Scan));
                 usages.Check(checks, registrations);
@@ -135,6 +137,14 @@ namespace Cpp2CS.Input
                 {
                     Patterns = new Arm64CodePatterns(basis),
                     ShapeEvidence = new Arm64ShapeEvidence(basis),
+                };
+            }
+            else if (useX64Patterns)
+            {
+                basis = basis with
+                {
+                    Patterns = new X64CodePatterns(basis),
+                    ShapeEvidence = new X64ShapeEvidence(basis),
                 };
             }
             var registered = new ProgramFacts(basis);
