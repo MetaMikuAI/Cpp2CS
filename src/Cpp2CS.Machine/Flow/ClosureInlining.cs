@@ -14,7 +14,7 @@ using Storage = Cpp2CS.Ir.Storage;
 /// codegen 头文件里的内联成员函数（Array::SetAt、ArrayElementTypeCheck）clang 不内联时同样成为没有元数据的函数，
 /// 展开方式相同；展开之后与内联的形式一致，由 L2 按运行时操作恢复。
 /// </summary>
-internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosure, Func<ulong, bool> isOutlined, Storage firstArgument, Storage stackPointer, Storage framePointer, IReadOnlySet<Storage> preserved, IExceptionContract exceptions)
+internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosure, Func<ulong, bool> isOutlined, Storage firstArgument, Storage stackPointer, Storage framePointer, IReadOnlySet<Storage> preserved, IExceptionContract exceptions, int returnAddressSize = 0)
 {
     /// <summary>展开产生的块用这个标记位的合成地址，不与代码地址和路径复制的合成地址相交。</summary>
     private const ulong Synthetic = 1UL << 62;
@@ -37,7 +37,7 @@ internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosur
         {
             var level = depth.GetValueOrDefault(block);
             if (level >= MaxDepth || added >= MaxBlocks) continue;
-            bool Candidate(Stmt statement) => statement is Call { Kind: CallKind.Direct, DoesNotReturn: false, Target: Const target }
+            bool Candidate(Stmt statement) => statement is Call { Kind: CallKind.Direct or CallKind.Tail, DoesNotReturn: false, Target: Const target }
                 && target.Value != function.Entry && (isOutlined(target.Value) || isClosure(target.Value));
             var index = block.Statements.FindIndex(Candidate);
             while (index >= 0 && !isOutlined(((Const)((Call)block.Statements[index]).Target).Value) && !StackAddressInFirstArgument(block, index))
@@ -50,10 +50,13 @@ internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosur
             added += blocks.Count;
             changed = true;
             function.Blocks.AddRange(blocks);
-            function.Blocks.Add(continuation);
-            depth[continuation] = level;
+            if (continuation is not null)
+            {
+                function.Blocks.Add(continuation);
+                depth[continuation] = level;
+                work.Push(continuation);
+            }
             foreach (var clone in blocks) depth[clone] = level + 1;
-            work.Push(continuation);
             foreach (var clone in blocks) work.Push(clone);
         }
         if (changed) function.Renumber();
@@ -97,29 +100,44 @@ internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosur
         return null;
     }
 
-    /// <summary>把 block 中 index 处的调用换成 callee 的一份副本。返回新块与调用之后的续接块。</summary>
-    private (List<Block> Blocks, Block Continuation) Inline(Block block, int index, MachineFunction callee)
+    /// <summary>把 block 中 index 处的调用换成 callee 的一份副本。返回新块与调用之后的续接块（尾调用时无续接块）。</summary>
+    private (List<Block> Blocks, Block? Continuation) Inline(Block block, int index, MachineFunction callee)
     {
         var call = (Call)block.Statements[index];
+        var isTail = call.Kind == CallKind.Tail;
         var handler = block.Handler;
-        var continuation = Fresh(block.End);
-        continuation.Statements = [.. block.Statements.Skip(index + 1)];
+        var continuation = isTail ? null : Fresh(block.End);
+        if (continuation is not null) continuation.Statements = [.. block.Statements.Skip(index + 1)];
 
         // 调用之后的语句和原有的正常后继归续接块；异常边属于这次调用，由副本里的调用继承。
         var normal = block.NormalSuccessors.ToArray();
         if (handler is not null) MachineFunction.RemoveEdgeAt(block, block.Successors.Count - 1);
-        foreach (var successor in normal)
-        {
-            successor.Predecessors[successor.Predecessors.IndexOf(block)] = continuation;
-            continuation.Successors.Add(successor);
-        }
+        if (continuation is not null)
+            foreach (var successor in normal)
+            {
+                successor.Predecessors[successor.Predecessors.IndexOf(block)] = continuation;
+                continuation.Successors.Add(successor);
+            }
         block.Successors.Clear();
         block.Statements.RemoveRange(index, block.Statements.Count - index);
 
         // 副本写的 SP 和被调用者保存寄存器换成专属存储，入口时取调用方的值。
+        // 返回地址在栈上时，进入非尾调用被调前硬件 call 会压栈 returnAddressSize 字节，
+        // 若被调读取或改写了 SP，入口临时 SP 须扣减该偏移以对齐被调视角下的实参槽与影子空间；
+        // 尾调用时调用方已弹回自身帧，SP 本身即指向返回地址，无需扣减。
+        var adjustCallSp = !isTail && returnAddressSize != 0;
+        var readsStack = adjustCallSp && callee.Blocks.SelectMany(b => b.Statements)
+            .SelectMany(ExprMap.Operands).SelectMany(ExprMap.Walk).OfType<Read>().Any(r => r.Storage == stackPointer);
         var renamed = callee.Blocks.SelectMany(b => b.Statements).OfType<Assign>().Select(a => a.Target).Where(t => t == stackPointer || preserved.Contains(t))
+            .Concat(readsStack ? [stackPointer] : Array.Empty<Storage>())
             .Distinct().ToDictionary(t => t, _ => Storage.Temp(temporaries++));
-        foreach (var (register, temporary) in renamed) block.Statements.Add(new Assign(call.Address, temporary, new Read(register, register.Width)));
+        foreach (var (register, temporary) in renamed)
+        {
+            Expr initial = new Read(register, register.Width);
+            if (register == stackPointer && adjustCallSp)
+                initial = Fold.Binary(BinOp.Sub, initial, Expr.C((ulong)returnAddressSize, register.Width), register.Width);
+            block.Statements.Add(new Assign(call.Address, temporary, initial));
+        }
         var movesStack = renamed.TryGetValue(stackPointer, out var stack);
         Stmt Rename(Stmt statement)
         {
@@ -130,6 +148,14 @@ internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosur
         {
             var copy = ((Call)Rename(original)).Duplicate();
             return movesStack ? copy with { StackPointer = new Read(stack, stack.Width) } : copy;
+        }
+        Call CopiedTail(Call original)
+        {
+            if (isTail) return Copied(original);
+            var copy = Copied(original) with { Kind = original.Kind == CallKind.Tail ? CallKind.Direct : CallKind.Indirect };
+            if (movesStack && returnAddressSize != 0)
+                copy = copy with { StackPointer = Fold.Binary(BinOp.Add, new Read(stack, stack.Width), Expr.C((ulong)returnAddressSize, stack.Width), stack.Width) };
+            return copy;
         }
         var clones = callee.Blocks.ToDictionary(b => b, b =>
         {
@@ -154,13 +180,19 @@ internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosur
                         var filter = exceptions.SelectorFilterAt(callee.Range, original.Start);
                         current.Statements.Add(Rename(selector with { Value = Expr.C(unchecked((ulong)filter), selector.Value.Width) }));
                         break;
-                    case Return:
-                        Link(current, continuation);
+                    case Return ret:
+                        if (continuation is null) current.Statements.Add(Rename(ret));
+                        else Link(current, continuation);
                         break;
                     case Call { Kind: CallKind.Tail or CallKind.TailIndirect } tail:
-                        // 尾调用返回到被调函数的调用者，也就是这里的续接点。
-                        current = Called(current, Copied(tail) with { Kind = tail.Kind == CallKind.Tail ? CallKind.Direct : CallKind.Indirect }, thrown, created);
-                        Link(current, continuation);
+                        // 非尾调用内联时，被调的尾调用返回到续接点；尾调用内联时保持尾调用语义。
+                        if (continuation is null)
+                            current = Terminal(current, CopiedTail(tail), thrown);
+                        else
+                        {
+                            current = Called(current, CopiedTail(tail), thrown, created);
+                            Link(current, continuation);
+                        }
                         break;
                     case Call inner:
                         // 落地块只接在块末尾的调用上：调用点在 try 内时，副本里的每个调用各自结束一个块。

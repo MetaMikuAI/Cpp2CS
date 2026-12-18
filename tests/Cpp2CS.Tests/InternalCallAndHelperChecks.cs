@@ -66,13 +66,18 @@ internal static class InternalCallAndHelperChecks
     private sealed class StubMachine : IMachine
     {
         private readonly Dictionary<ulong, Stmt[]> program;
-        public StubMachine(Dictionary<ulong, Stmt[]>? program = null) => this.program = program ?? [];
+        private readonly Func<ulong, ulong, bool>? hasGlobalData;
+        public StubMachine(Dictionary<ulong, Stmt[]>? program = null, Func<ulong, ulong, bool>? hasGlobalData = null)
+        {
+            this.program = program ?? [];
+            this.hasGlobalData = hasGlobalData;
+        }
         public Architecture Architecture => Architecture.Arm64;
         public ImageDocument Image => MinimalImage();
         public CallingConvention Convention { get; } = Arm64Machine.CreateConvention();
         public IExceptionContract Exceptions { get; } = new StandardExceptionContract(new ExceptionEntryAbi(Storage.Gpr(0), null));
         public IStackGuardContract StackGuard => NullStackGuardContract.Instance;
-        public bool HasGlobalDataReference(ulong start, ulong end) => false;
+        public bool HasGlobalDataReference(ulong start, ulong end) => hasGlobalData?.Invoke(start, end) ?? false;
         public int Lift(ulong address, List<Stmt> output)
         {
             if (!program.TryGetValue(address, out var statements)) return 0;
@@ -88,6 +93,7 @@ internal static class InternalCallAndHelperChecks
         InitMetadataSlotSelectionCases(check);
         InitMetadataPhiSelectionCase(check);
         HelperFingerprintCases(check);
+        OutlinedInvokerInliningCases(check);
     }
 
     private static void InternalCallSignatureCases(Assertions check)
@@ -467,6 +473,128 @@ internal static class InternalCallAndHelperChecks
         var bare = new RuntimeHelpers(bareMap, bareScan, layout, new Dictionary<ulong, int>())
             .Identify(new Dictionary<ulong, int> { [0x4000] = 1 });
         check.Equal(HelperKind.Unknown, bare[0x4000].Kind, "屏障调用目标不是已识别写屏障时不识别为 ExchangeReference");
+    }
+
+    private static void OutlinedInvokerInliningCases(Assertions check)
+    {
+        var layout = RuntimeLayoutTable.Get(TargetAbi.Itanium);
+        var x0 = Storage.Gpr(0);
+        var x1 = Storage.Gpr(1);
+        var x2 = Storage.Gpr(2);
+        var x3 = Storage.Gpr(3);
+        var x19 = Storage.Gpr(19);
+        const ulong callerDirect = 0x1000;
+        const ulong callerTail = 0x1100;
+        const ulong callerNeg = 0x1200;
+        const ulong virtualStub = 0x2000;
+        const ulong ifaceStub = 0x2100;
+        const ulong globalStub = 0x2200;
+        const ulong unknownCallStub = 0x2300;
+        const ulong registeredStub = 0x2400;
+        const ulong ifaceLookup = 0x3000;
+        const ulong otherCallee = 0x3100;
+
+        var functions = new[]
+        {
+            new CodeFunction(callerDirect, callerDirect + 16, CodeRegion.Managed, BoundaryEvidence.EhFrame),
+            new CodeFunction(callerTail, callerTail + 8, CodeRegion.Managed, BoundaryEvidence.EhFrame),
+            new CodeFunction(callerNeg, callerNeg + 20, CodeRegion.Managed, BoundaryEvidence.EhFrame),
+            new CodeFunction(virtualStub, virtualStub + 24, CodeRegion.Runtime, BoundaryEvidence.Reference),
+            new CodeFunction(ifaceStub, ifaceStub + 24, CodeRegion.Runtime, BoundaryEvidence.Reference),
+            new CodeFunction(globalStub, globalStub + 24, CodeRegion.Runtime, BoundaryEvidence.Reference),
+            new CodeFunction(unknownCallStub, unknownCallStub + 24, CodeRegion.Runtime, BoundaryEvidence.Reference),
+            new CodeFunction(registeredStub, registeredStub + 24, CodeRegion.Managed, BoundaryEvidence.EhFrame),
+        };
+        var map = new StubCodeMap(MinimalImage(), [], functions);
+        var program = new Dictionary<ulong, Stmt[]>
+        {
+            // 1. 直接与尾调用虚调用器桩
+            [callerDirect] = [new Call(callerDirect, CallKind.Direct, Expr.C(virtualStub, 64))],
+            [callerDirect + 4] = [new Call(callerDirect + 4, CallKind.Direct, Expr.C(ifaceStub, 64))],
+            [callerDirect + 8] = [new Return(callerDirect + 8)],
+            [callerTail] = [new Call(callerTail, CallKind.Tail, Expr.C(virtualStub, 64))],
+            [virtualStub] = [new Assign(virtualStub, x2, new Load(new Read(x1, 64), 64))],
+            [virtualStub + 4] = [new Assign(virtualStub + 4, x3, new Load(new Binary(BinOp.Add, new Binary(BinOp.Add, new Read(x2, 64), new Binary(BinOp.Shl, new Read(x0, 64), Expr.C(4, 64), 64), 64), Expr.C((ulong)layout.ClassVtable, 64), 64), 64))],
+            [virtualStub + 8] = [new Call(virtualStub + 8, CallKind.TailIndirect, new Read(x3, 64))],
+
+            // 2. 接口调用器桩（读 ClassInterfaceOffsets + 调 InterfaceLookup 后间接尾跳）
+            [ifaceStub] = [new Assign(ifaceStub, x2, new Load(new Read(x0, 64), 64))],
+            [ifaceStub + 4] = [new Assign(ifaceStub + 4, x19, new Load(new Binary(BinOp.Add, new Read(x2, 64), Expr.C((ulong)layout.ClassInterfaceOffsets, 64), 64), 64))],
+            [ifaceStub + 8] = [new Call(ifaceStub + 8, CallKind.Direct, Expr.C(ifaceLookup, 64))],
+            [ifaceStub + 12] = [new Call(ifaceStub + 12, CallKind.TailIndirect, new Load(new Read(x19, 64), 64))],
+
+            // 3. 反例桩：含全局引用 / 含未知直接调用 / 已有托管注册入口
+            [globalStub] = [new Assign(globalStub, x2, new Load(new Read(x1, 64), 64))],
+            [globalStub + 4] = [new Assign(globalStub + 4, x3, new Load(new Binary(BinOp.Add, new Read(x2, 64), Expr.C((ulong)layout.ClassVtable, 64), 64), 64))],
+            [globalStub + 8] = [new Call(globalStub + 8, CallKind.TailIndirect, new Read(x3, 64))],
+            [unknownCallStub] = [new Call(unknownCallStub, CallKind.Direct, Expr.C(otherCallee, 64))],
+            [unknownCallStub + 4] = [new Call(unknownCallStub + 4, CallKind.TailIndirect, new Read(x0, 64))],
+            [registeredStub] = [new Assign(registeredStub, x2, new Load(new Read(x1, 64), 64))],
+            [registeredStub + 4] = [new Assign(registeredStub + 4, x3, new Load(new Binary(BinOp.Add, new Read(x2, 64), Expr.C((ulong)layout.ClassVtable, 64), 64), 64))],
+            [registeredStub + 8] = [new Call(registeredStub + 8, CallKind.TailIndirect, new Read(x3, 64))],
+            [callerNeg] = [new Call(callerNeg, CallKind.Direct, Expr.C(globalStub, 64))],
+            [callerNeg + 4] = [new Call(callerNeg + 4, CallKind.Direct, Expr.C(unknownCallStub, 64))],
+            [callerNeg + 8] = [new Call(callerNeg + 8, CallKind.Direct, Expr.C(registeredStub, 64))],
+            [callerNeg + 12] = [new Return(callerNeg + 12)],
+        };
+        var machine = new StubMachine(program, (start, _) => start == globalStub);
+        var model = new ProgramModel
+        {
+            Image = map.Image, MetadataVersion = 31, Assemblies = [], Types = [], Methods = [],
+            Fields = [], RuntimeTypes = [], MethodSpecs = [], FieldRefs = [], StringLiterals = [],
+            Code = new Dictionary<ulong, IReadOnlyList<CodeOwner>>(),
+        };
+        var regOwner = new TypeDef
+        {
+            Index = 0, Assembly = "a.dll", Namespace = "N", Name = "T", Token = 1,
+            Attributes = TypeAttributes.Public, IsValueType = false, IsEnum = false,
+        };
+        var regMethod = new MethodDef
+        {
+            Index = 0, Owner = regOwner,
+            Name = "M", Token = 0x06000001, Attributes = MethodAttributes.Public, ImplAttributes = MethodImplAttributes.IL,
+            Slot = -1, ReturnType = new PrimitiveRef("void"), Address = registeredStub,
+        };
+        var regEntry = new CodeEntry(registeredStub, EntryKind.Method, new MethodRef(regMethod, [], []), 0, null);
+        var facts = new BaseFacts
+        {
+            Model = model, Code = map, Machine = machine, RuntimeLayout = layout,
+            Abi = new ManagedAbi(new StubLayouts(), layout),
+            Helpers = new HelperDirectory(new Dictionary<ulong, RuntimeHelper>
+            {
+                [ifaceLookup] = new(ifaceLookup, HelperKind.InterfaceLookup, null, "test", 1),
+            }),
+            Registrations = new Registrations
+            {
+                CodeRegistration = 0, MetadataRegistration = 0,
+                Entries = [regEntry],
+                ByAddress = new Dictionary<ulong, CodeEntry[]> { [registeredStub] = [regEntry] },
+                Rgctx = new Dictionary<(string, uint), RgctxEntry[]>(), MetadataUsageSlots = [],
+                TypePointers = new Dictionary<ulong, int>(), InvokerOf = new Dictionary<MethodDef, int>(),
+            },
+        };
+        var lifter = new FunctionLifter(facts) { InlinesClosures = true };
+
+        var directLifted = lifter.Lift(callerDirect, null, null, simplify: true, promoteFrameSlots: false);
+        var directCalls = directLifted.Function.Blocks.SelectMany(b => b.Statements).OfType<Call>().ToArray();
+        check.True(directLifted.Succeeded
+            && !directCalls.Any(c => c.Target is Const t && (t.Value == virtualStub || t.Value == ifaceStub))
+            && directCalls.Count(c => c.Kind == CallKind.Indirect) == 2
+            && directCalls.Any(c => c.Target is Const t && t.Value == ifaceLookup),
+            "语义内联未注册的虚调用器与接口调用器桩并展开为间接调用");
+
+        var tailLifted = lifter.Lift(callerTail, null, null, simplify: true, promoteFrameSlots: false);
+        var tailCalls = tailLifted.Function.Blocks.SelectMany(b => b.Statements).OfType<Call>().ToArray();
+        check.True(tailLifted.Succeeded
+            && !tailCalls.Any(c => c.Target is Const t && t.Value == virtualStub)
+            && tailCalls.Any(c => c.Kind == CallKind.TailIndirect),
+            "尾调用虚调用器桩时内联并保持尾派发语义");
+
+        var negLifted = lifter.Lift(callerNeg, null, null, simplify: true, promoteFrameSlots: false);
+        var negTargets = negLifted.Function.Blocks.SelectMany(b => b.Statements).OfType<Call>()
+            .Select(c => (c.Target as Const)?.Value ?? 0).ToHashSet();
+        check.True(negLifted.Succeeded && negTargets.Contains(globalStub) && negTargets.Contains(unknownCallStub) && negTargets.Contains(registeredStub),
+            "反例：含全局数据引用、未知直接调用或已注册入口时不误内联");
     }
 
     private static ImageDocument ExportImage(string name, ulong address)

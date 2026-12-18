@@ -53,7 +53,9 @@ public sealed class FunctionLifter
     private readonly List<ulong> closureStack = [];
     private bool closureCycle;
     private readonly Dictionary<ulong, bool> outlined = [];
+    private readonly HashSet<ulong> outlinedActive = [];
     private const int OutlinedHelperBytes = 96;
+    private const int InvokerHelperBytes = 256;
 
     /// <summary>
     /// 闭包函数：没有任何元数据或运行时依据的函数，入口只读第一个实参，而且只把它当作基址访问内存。
@@ -92,17 +94,90 @@ public sealed class FunctionLifter
 
     private bool OutlinedHelperShape(ulong target)
     {
-        if (facts.Code.RegionOf(target) is not (CodeRegion.Managed or CodeRegion.Runtime) || facts.IsInternalCallImplementation(target)
-            || facts.HelperKindAt(target) is not HelperKind.Unknown || knownCalls.Signature(target) is not null
-            || facts.Code.At(target) is not { Size: <= OutlinedHelperBytes } range || range.Start != target
-            || facts.Exceptions.RegionsOf(range).Length != 0
-            || facts.SharedFieldTemplateWidth(target) != 0) return false;
-        if (Machine.HasGlobalDataReference(range.Start, range.End)) return false;
-        var inner = cfg.Build(target);
-        if (inner.Problems.Count > 0) return false;
-        var called = inner.Blocks.SelectMany(b => b.Statements).OfType<Call>().ToArray();
-        return called.Length > 0 && called.All(c => c.Target is Const callee && facts.HelperKindAt(callee.Value)
-            is HelperKind.WriteBarrier or HelperKind.IsInst or HelperKind.Throw or HelperKind.GetException or HelperKind.Raise);
+        if (!outlinedActive.Add(target)) return false;
+        try
+        {
+            if (facts.Code.RegionOf(target) is not (CodeRegion.Managed or CodeRegion.Runtime) || facts.IsInternalCallImplementation(target)
+                || facts.HelperKindAt(target) is not HelperKind.Unknown || knownCalls.Signature(target) is not null
+                || facts.Code.At(target) is not { Size: <= InvokerHelperBytes } range || range.Start != target
+                || facts.Exceptions.RegionsOf(range).Length != 0
+                || facts.SharedFieldTemplateWidth(target) != 0) return false;
+            if (Machine.HasGlobalDataReference(range.Start, range.End)) return false;
+            var inner = cfg.Build(target);
+            if (inner.Problems.Count > 0) return false;
+            var called = inner.Blocks.SelectMany(b => b.Statements).OfType<Call>().ToArray();
+            if (called.Length == 0) return false;
+            if (range.Size <= OutlinedHelperBytes && called.All(c => c.Target is Const callee && facts.HelperKindAt(callee.Value)
+                is HelperKind.WriteBarrier or HelperKind.IsInst or HelperKind.Throw or HelperKind.GetException or HelperKind.Raise))
+                return true;
+            return IsDispatchInvoker(target, inner, called);
+        }
+        finally { outlinedActive.Remove(target); }
+    }
+
+    /// <summary>
+    /// 语义识别未注册的虚方法/接口/泛型虚调用器桩（不依赖符号名）：
+    /// 无递归、无异常区、无全局数据引用，仅读虚表/接口偏移表或调用 InterfaceLookup/GenericVirtualResolver 后经间接调用/尾跳派发。
+    /// </summary>
+    private bool IsDispatchInvoker(ulong target, MachineFunction inner, Call[] called)
+    {
+        if (inner.Blocks.SelectMany(b => b.Statements).Any(s => s is Opaque or Trap)) return false;
+        if (called.Any(c => c.Target is Const callee && callee.Value == target)) return false;
+        var indirect = called.Where(c => c.Kind is CallKind.Indirect or CallKind.TailIndirect).ToArray();
+        if (indirect.Length == 0) return false;
+        var direct = called.Where(c => c.Kind is CallKind.Direct or CallKind.Tail).ToArray();
+        if (!direct.All(c => c.Target is Const callee && facts.HelperKindAt(callee.Value)
+            is HelperKind.InterfaceLookup or HelperKind.GenericVirtualResolver))
+            return false;
+        var lifted = Lift(target);
+        if (!lifted.Succeeded) return false;
+        var definitions = lifted.Function.Blocks.SelectMany(b => b.Statements).OfType<Define>().ToDictionary(d => d.Target, d => d.Value);
+        var layout = facts.RuntimeLayout;
+        if (direct.Length > 0)
+            return HasClassTableAccess(lifted.Function, definitions, layout);
+        var liftedIndirect = lifted.Function.Blocks.SelectMany(b => b.Statements).OfType<Call>()
+            .Where(c => c.Kind is CallKind.Indirect or CallKind.TailIndirect).ToArray();
+        return liftedIndirect.Length > 0 && liftedIndirect.All(c => IsVtableDispatchTarget(c.Target, definitions, layout));
+    }
+
+    private static Expr ExpandDefinitions(Expr expr, IReadOnlyDictionary<Variable, Expr> definitions, int depth = 0) =>
+        depth >= 8 ? expr : ExprMap.Map(expr, node => node is Use use && definitions.TryGetValue(use.Variable, out var value)
+            ? Fold.Convert(ConvKind.Truncate, ExpandDefinitions(value, definitions, depth + 1), use.Width) : null);
+
+    private static bool IsVtableDispatchTarget(Expr target, IReadOnlyDictionary<Variable, Expr> definitions, Runtime.RuntimeStructLayout layout)
+    {
+        if (ExpandDefinitions(target, definitions) is not Load { Width: 64 } load) return false;
+        var hasClassLoad = false;
+        var hasVtableOffset = false;
+        void WalkAdd(Expr expr)
+        {
+            if (expr is Binary { Op: BinOp.Add } add)
+            {
+                WalkAdd(add.Left);
+                WalkAdd(add.Right);
+                return;
+            }
+            if (expr is Load { Width: 64 }) hasClassLoad = true;
+            else if (expr is Const c && c.Value >= (ulong)layout.ClassVtable
+                && (c.Value - (ulong)layout.ClassVtable) % (ulong)layout.VirtualInvokeDataSize == 0
+                && c.Value <= (ulong)layout.ClassVtable + 4096UL * (ulong)layout.VirtualInvokeDataSize)
+                hasVtableOffset = true;
+        }
+        WalkAdd(load.Address);
+        return hasClassLoad && hasVtableOffset;
+    }
+
+    private static bool HasClassTableAccess(MachineFunction function, IReadOnlyDictionary<Variable, Expr> definitions, Runtime.RuntimeStructLayout layout)
+    {
+        foreach (var expr in function.Blocks.SelectMany(b => b.Statements).SelectMany(ExprMap.Operands).SelectMany(ExprMap.Walk))
+        {
+            if (expr is Load load && ExpandDefinitions(load.Address, definitions) is Binary { Op: BinOp.Add, Right: Const offset })
+            {
+                if (offset.Value == (ulong)layout.ClassInterfaceOffsets || offset.Value == (ulong)layout.ClassVtable)
+                    return true;
+            }
+        }
+        return false;
     }
 
     private bool ClosureShape(ulong target)
@@ -162,7 +237,7 @@ public sealed class FunctionLifter
         IReadOnlyDictionary<ulong, int>? tableCounts = null)
     {
         var function = cfg.Build(entry, tableCounts);
-        if (InlinesClosures && !promoteFrameSlots) new ClosureInlining(cfg, IsClosure, IsOutlinedHelper, Machine.Convention.IntegerArguments[0], Machine.Convention.StackPointer, Machine.Convention.FramePointer ?? Machine.Convention.StackPointer, calleeSaved, facts.Exceptions).Run(function);
+        if (InlinesClosures && !promoteFrameSlots) new ClosureInlining(cfg, IsClosure, IsOutlinedHelper, Machine.Convention.IntegerArguments[0], Machine.Convention.StackPointer, Machine.Convention.FramePointer ?? Machine.Convention.StackPointer, calleeSaved, facts.Exceptions, Machine.Convention.ReturnAddressOnStack ? Machine.Convention.StackPointer.Width / 8 : 0).Run(function);
         var dominators = Dominators.Compute(function);
         SsaBuilder.PrepareCalls(function, calls, returnValue, Machine.Convention.StackPointer, returnPieces);
         SsaBuilder.Build(function, dominators, s => s.Bank is Bank.Gpr or Bank.Vec or Bank.Flags or Bank.Temp, calls, Machine.Convention.StackPointer);
