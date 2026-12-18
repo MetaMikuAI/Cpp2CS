@@ -79,6 +79,7 @@ internal static class IndirectCallChecks
         SharedLookupFlatten(check);
         SealedVtableDispatch(check);
         ExchangeReference(check);
+        UnboxGuardSymmetricAndSingleArg(check);
     }
 
     private static void HoistCastBeforeNullTest(Assertions check)
@@ -150,33 +151,40 @@ internal static class IndirectCallChecks
 
     private static void ClassCheckRefinement(Assertions check)
     {
-        foreach (var variant in new[] { "sealed", "open", "wrong-comparison" })
+        foreach (var variant in new[] { "sealed", "direct-load-swapped", "open", "wrong-comparison" })
         {
             var typeDef = new TypeDef
             {
                 Index = 902, Assembly = "Tests.dll", Namespace = "Tests", Name = "Checked", Token = 0,
-                Attributes = TypeAttributes.Public | (variant == "sealed" ? TypeAttributes.Sealed : 0), IsValueType = false, IsEnum = false,
+                Attributes = TypeAttributes.Public | (variant is "sealed" or "direct-load-swapped" ? TypeAttributes.Sealed : 0), IsValueType = false, IsEnum = false,
             };
             var type = new DefinitionRef(typeDef, []);
             var obj = new Variable(Storage.Gpr(0), 0);
             var klass = new Variable(Storage.Gpr(1), 1);
             var result = new Variable(Storage.Gpr(2), 1);
             var block = new Block(0) { End = 0x20 };
-            block.Statements.Add(new Define(0, klass, new Load(new Use(obj, 64), 64)));
+            var load = new Load(new Use(obj, 64), 64);
+            var cond = variant == "wrong-comparison" ? Cond.Eq : Cond.Ne;
+            var sym = new Symbol(SymbolKind.Class, type);
+            var cmp = variant == "direct-load-swapped"
+                ? new Compare(cond, sym, load)
+                : new Compare(cond, new Use(klass, 64), sym);
+            if (variant != "direct-load-swapped")
+                block.Statements.Add(new Define(0, klass, load));
             block.Statements.Add(new Call(4, CallKind.Direct, Expr.C(0, 64))
             {
                 Op = new(OpKind.ThrowIf, "System.NullReferenceException"),
-                Arguments = [new Compare(variant == "wrong-comparison" ? Cond.Eq : Cond.Ne, new Use(klass, 64), new Symbol(SymbolKind.Class, type))],
+                Arguments = [cmp],
             });
             block.Statements.Add(new Define(8, result, new Binary(BinOp.Add, new Use(obj, 64), Expr.C(1, 64), 64)));
             block.Statements.Add(new Return(0x10));
             var function = new MachineFunction { Entry = 0, Range = new(0, 0x20, CodeRegion.Managed, default), Blocks = [block] };
-            var definitions = new Dictionary<Variable, Expr> { [klass] = new Load(new Use(obj, 64), 64) };
+            var definitions = new Dictionary<Variable, Expr> { [klass] = load };
             Expr? Definition(Use value) => definitions.GetValueOrDefault(value.Variable);
             var next = 100;
             Variable Fresh() => new(Storage.Gpr(20 + next++), 1);
             var changed = CheckedClassValues.Run(function, Definition, Fresh);
-            var expect = variant == "sealed";
+            var expect = variant is "sealed" or "direct-load-swapped";
             check.Equal(expect, changed, $"抛空引用检查后的密封类 isinst 细化（{variant}）");
             if (expect)
                 check.True(block.Statements.OfType<Call>().Any(c => c.Op?.Kind == OpKind.IsInst && c.Op.Operand is DefinitionRef d && d.Definition == typeDef)
@@ -401,5 +409,67 @@ internal static class IndirectCallChecks
         var rewritten = state.Direct(block, 0, call);
         check.True(rewritten is { Op: { Kind: OpKind.ExchangeReference }, Arguments.Length: 2 },
             "DirectPass 把引用原子交换 helper 归一为 ExchangeReference 运行时操作");
+    }
+
+    private static void UnboxGuardSymmetricAndSingleArg(Assertions check)
+    {
+        var baseModel = RuleCheckModel.Build(false).Model;
+        var map = new StubCodeMap(baseModel.Image);
+        var layout = RuntimeLayoutTable.Get(TargetAbi.Itanium);
+        var facts = new ProgramFacts(new BaseFacts
+        {
+            Model = baseModel, Code = map, Scan = new StubScan(map), Machine = new StubMachine(baseModel.Image),
+            Registrations = new Registrations { CodeRegistration = 0, MetadataRegistration = 0, Entries = [], ByAddress = new Dictionary<ulong, CodeEntry[]>(), Rgctx = new Dictionary<(string, uint), RgctxEntry[]>(), MetadataUsageSlots = [], TypePointers = new Dictionary<ulong, int>(), InvokerOf = new Dictionary<MethodDef, int>() },
+            Usages = new UsageSlots { Slots = new Dictionary<ulong, UsageSlot>(), UnreferencedDecodable = new Dictionary<ulong, Usage>(), SlotAddressBeforeCall = new Dictionary<ulong, int>() },
+            Helpers = HelperDirectory.Empty, Layouts = new FieldLayouts(baseModel), Abi = new ManagedAbi(new StubLayouts(), layout),
+            RuntimeLayout = layout, Checks = new FactChecks(), Timings = new Dictionary<string, double>(),
+        });
+        var valueType = new DefinitionRef(new TypeDef
+        {
+            Index = 904, Assembly = "Tests.dll", Namespace = "Tests", Name = "Point", Token = 0,
+            Attributes = TypeAttributes.Public | TypeAttributes.Sealed, IsValueType = true, IsEnum = false,
+        }, []);
+        var otherType = new DefinitionRef(new TypeDef
+        {
+            Index = 905, Assembly = "Tests.dll", Namespace = "Tests", Name = "Other", Token = 0,
+            Attributes = TypeAttributes.Public | TypeAttributes.Sealed, IsValueType = true, IsEnum = false,
+        }, []);
+        var elemOff = (ulong)layout.ClassElementClass;
+        foreach (var variant in new[] { "swapped-single-arg", "other-obj", "wrong-offset", "mismatched-operand" })
+        {
+            var obj = new Variable(Storage.Gpr(0), 0);
+            var otherObj = new Variable(Storage.Gpr(1), 0);
+            var res = new Variable(Storage.Gpr(0), 1);
+            var off = variant == "wrong-offset" ? elemOff + 8 : elemOff;
+            var objElem = new Load(new Binary(BinOp.Add, new Load(new Use(obj, 64), 64), Expr.C(off, 64), 64), 64);
+            var typeElem = new Load(new Binary(BinOp.Add, new Symbol(SymbolKind.Class, valueType), Expr.C(off, 64), 64), 64);
+            var unboxArg = variant == "other-obj" ? otherObj : obj;
+            var unboxOperand = variant == "mismatched-operand" ? otherType : null;
+            var block = new Block(0) { End = 0x10 };
+            block.Statements.Add(new Call(0, CallKind.Direct, Expr.C(0, 64))
+            {
+                Op = new(OpKind.ThrowIf, "System.InvalidCastException"),
+                Arguments = [new Compare(Cond.Ne, typeElem, objElem)],
+            });
+            block.Statements.Add(new Call(4, CallKind.Direct, Expr.C(0, 64))
+            {
+                Op = new(OpKind.Unbox, unboxOperand),
+                Arguments = [new Use(unboxArg, 64), Expr.C(0, 64)],
+                Results = [Storage.Gpr(0)],
+                Defines = [res],
+            });
+            block.Statements.Add(new Return(8));
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x10, CodeRegion.Managed, default), Blocks = [block] };
+            var state = new IdiomState(new IdiomRewriter(facts), function);
+            var changed = state.UnboxGuards();
+            var expect = variant == "swapped-single-arg";
+            check.Equal(expect, changed, $"拆箱守卫对称匹配直接加载与单参类型补全（{variant}）");
+            if (expect)
+            {
+                var unbox = block.Statements.OfType<Call>().Single(c => c.Op?.Kind == OpKind.Unbox);
+                check.True(Equals(unbox.Op?.Operand, valueType) && block.Statements[0] is Nop,
+                    "拆箱守卫消去并补全单参 Unbox 目标类型");
+            }
+        }
     }
 }

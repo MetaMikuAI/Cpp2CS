@@ -17,10 +17,10 @@ internal static class CheckedClassValues
             for (var index = 0; index < block.Statements.Count; index++)
             {
                 if (block.Statements[index] is not Define { Value: Select { Condition: Compare { Cond: Cond.Eq or Cond.Ne } test } select } selected) continue;
-                var (compared, expected) = test.Left is Symbol ? (test.Right, test.Left) : (test.Left, test.Right);
-                if (compared is not Use checkedClass || expected is not Symbol { Kind: SymbolKind.Class, Value: DefinitionRef { Definition.IsValueType: false } selectedType }
+                var (compared, selectedType) = MatchClassCompare(test, definition);
+                if (compared is null || selectedType is not { Definition.IsValueType: false }
                     || (selectedType.Definition.Attributes & TypeAttributes.Sealed) == 0
-                    || definition(checkedClass) is not Load { Width: 64, Address: Use original }
+                    || UnwrapLoadAddress(compared, definition) is not Use original
                     || (test.Cond == Cond.Eq ? select.True : select.False) != original
                     || (test.Cond == Cond.Eq ? select.False : select.True) is not Const { Value: 0 }) continue;
                 block.Statements[index] = new Call(selected.Address, CallKind.Direct, Expr.C(0, 64))
@@ -31,9 +31,9 @@ internal static class CheckedClassValues
             }
             if (block.Statements.LastOrDefault() is not Branch { Condition: Compare { Cond: Cond.Eq or Cond.Ne } compare } branch)
                 continue;
-            var (left, right) = compare.Left is Symbol ? (compare.Right, compare.Left) : (compare.Left, compare.Right);
-            if (left is not Use klass || right is not Symbol { Kind: SymbolKind.Class, Value: DefinitionRef type }
-                || type.Definition.FullName == "System.Nullable" || definition(klass) is not Load { Width: 64, Address: Use value })
+            var (left, type) = MatchClassCompare(compare, definition);
+            if (left is null || type is null
+                || type.Definition.FullName == "System.Nullable" || UnwrapLoadAddress(left, definition) is not Use value)
                 continue;
             var success = block.NormalSuccessors.SingleOrDefault(b => b.Start == (compare.Cond == Cond.Eq ? branch.Target : branch.Fallthrough));
             if (success is null) continue;
@@ -67,17 +67,12 @@ internal static class CheckedClassValues
                 if (block.Statements[index] is not Call
                     {
                         Op.Kind: OpKind.ThrowIf, Op.Operand: "System.InvalidCastException" or "System.NullReferenceException",
-                        Arguments: [Compare
-                        {
-                            Cond: Cond.Ne, Left: Use klass, Right: Symbol
-                            {
-                                Kind: SymbolKind.Class,
-                                Value: DefinitionRef { Definition.IsValueType: false } type
-                            }
-                        }]
-                    } check
+                        Arguments: [Compare { Cond: Cond.Ne } checkCompare]
+                    } check) continue;
+                var (klassExpr, type) = MatchClassCompare(checkCompare, definition);
+                if (klassExpr is null || type is not { Definition.IsValueType: false }
                     || (type.Definition.Attributes & TypeAttributes.Sealed) == 0
-                    || definition(klass) is not Load { Width: 64, Address: Use { Width: 64 } value }) continue;
+                    || UnwrapLoadAddress(klassExpr, definition) is not Use { Width: 64 } value) continue;
                 var cast = fresh();
                 if (!Refine(function, block, index + 1, value, cast, dominators)) continue;
                 block.Statements.Insert(++index, new Call(check.Address, CallKind.Direct, Expr.C(0, 64))
@@ -173,4 +168,26 @@ internal static class CheckedClassValues
             }
         return changed;
     }
+
+    private static (Expr? ClassExpr, DefinitionRef? Type) MatchClassCompare(Compare compare, Func<Use, Expr?> definition)
+    {
+        Symbol? AsClassSymbol(Expr expr) => expr switch
+        {
+            Symbol { Kind: SymbolKind.Class } sym => sym,
+            Use u when definition(u) is Symbol { Kind: SymbolKind.Class } sym => sym,
+            _ => null,
+        };
+        if (AsClassSymbol(compare.Right) is { Value: DefinitionRef rightType })
+            return (compare.Left, rightType);
+        if (AsClassSymbol(compare.Left) is { Value: DefinitionRef leftType })
+            return (compare.Right, leftType);
+        return (null, null);
+    }
+
+    private static Expr? UnwrapLoadAddress(Expr expr, Func<Use, Expr?> definition) => expr switch
+    {
+        Load { Width: 64, Address: var addr } => addr,
+        Use use when definition(use) is Load { Width: 64, Address: var addr } => addr,
+        _ => null,
+    };
 }
