@@ -33,11 +33,23 @@ public static class SourceProject
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             File.WriteAllText(path, stripped);
         }
-        File.WriteAllText(Path.Combine(directory, "Properties", "AwaiterExtensions.cs"), AwaiterExtensions);
+        if (HasAwaiterSupport(references))
+        {
+            var awaiterPath = Path.Combine(directory, "Properties", "AwaiterExtensions.cs");
+            Directory.CreateDirectory(Path.GetDirectoryName(awaiterPath)!);
+            File.WriteAllText(awaiterPath, AwaiterExtensions);
+        }
         var project = new XElement("Project", new XAttribute("Sdk", "Microsoft.NET.Sdk"),
             new XElement("PropertyGroup",
                 new XElement("AssemblyName", module.Assembly.Name.Name),
-                new XElement("TargetFramework", "net40"),
+                new XElement("TargetFramework", "netstandard2.0"),
+                new XElement("DisableImplicitFrameworkReferences", true),
+                new XElement("SkipResolvePackageAssets", true),
+                new XElement("GenerateDependencyFile", false),
+                new XElement("NoStdLib", true),
+                new XElement("NoConfig", true),
+                new XElement("EnableNETAnalyzers", false),
+                new XElement("ProduceReferenceAssembly", false),
                 new XElement("GenerateAssemblyInfo", false),
                 new XElement("GenerateTargetFrameworkAttribute", false),
                 new XElement("LangVersion", Decompilation.TargetLanguageVersion),
@@ -54,9 +66,18 @@ public static class SourceProject
             new XElement("ItemGroup", Directory.GetFiles(references, "*.dll").OrderBy(f => f, StringComparer.Ordinal)
                 .Where(f => !string.Equals(Path.GetFileName(f), Path.GetFileName(assemblyPath), StringComparison.OrdinalIgnoreCase))
                 .Select(file => new XElement("Reference", new XAttribute("Include", Path.GetFileNameWithoutExtension(file)),
-                    new XElement("HintPath", Path.Combine("references", Path.GetFileName(file)))))));
+                    new XElement("HintPath", Path.Combine("references", Path.GetFileName(file))),
+                    new XElement("Private", false)))));
         new XDocument(project).Save(Path.Combine(directory, FileName(module.Assembly.Name.Name) + ".csproj"));
         return count;
+    }
+
+    private static bool HasAwaiterSupport(string referencesDirectory)
+    {
+        var corlib = Path.Combine(referencesDirectory, "mscorlib.dll");
+        if (!File.Exists(corlib)) return false;
+        using var module = ModuleDefinition.ReadModule(corlib);
+        return module.GetType("System.Runtime.CompilerServices", "INotifyCompletion") is { IsPublic: true };
     }
 
     /// <summary>
@@ -79,6 +100,8 @@ public static class SourceProject
         ("System.Runtime.InteropServices", "FieldOffsetAttribute", "internal sealed class FieldOffsetAttribute : global::System.Attribute { public FieldOffsetAttribute(int offset) { } }"),
         ("System.Runtime.CompilerServices", "MethodImplOptions", "internal enum MethodImplOptions { Unmanaged = 4, NoInlining = 8, ForwardRef = 16, Synchronized = 32, NoOptimization = 64, PreserveSig = 128, AggressiveInlining = 256, AggressiveOptimization = 512, InternalCall = 4096 }"),
         ("System.Runtime.CompilerServices", "MethodImplAttribute", "internal sealed class MethodImplAttribute : global::System.Attribute { public MethodImplAttribute() { } public MethodImplAttribute(short value) { } public MethodImplAttribute(MethodImplOptions methodImplOptions) { } }"),
+        ("System.Runtime.CompilerServices", "SpecialNameAttribute", "internal sealed class SpecialNameAttribute : global::System.Attribute { }"),
+        ("System.Runtime.CompilerServices", "IndexerNameAttribute", "internal sealed class IndexerNameAttribute : global::System.Attribute { public IndexerNameAttribute(string indexerName) { } }"),
         // 程序集版本由编译器写进程序集表，不是特性实例；元数据里只剩版本号，类型本身被裁掉。
         ("System.Reflection", "AssemblyVersionAttribute", "internal sealed class AssemblyVersionAttribute : global::System.Attribute { public AssemblyVersionAttribute(string version) { } }"),
     ];
@@ -92,7 +115,7 @@ public static class SourceProject
         var corlib = Path.Combine(searchDirectory, "mscorlib.dll");
         if (!File.Exists(corlib)) return "";
         using var module = ModuleDefinition.ReadModule(corlib);
-        var missing = PseudoAttributes.Where(a => module.GetType(a.Namespace, a.Name) is null).GroupBy(a => a.Namespace);
+        var missing = PseudoAttributes.Where(a => module.GetType(a.Namespace, a.Name) is not { IsPublic: true }).GroupBy(a => a.Namespace);
         return string.Concat(missing.Select(g => $"namespace {g.Key}\n{{\n{string.Concat(g.Select(a => $"    {a.Declaration}\n"))}}}\n"));
     }
 

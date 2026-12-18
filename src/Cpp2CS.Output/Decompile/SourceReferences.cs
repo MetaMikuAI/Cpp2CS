@@ -19,10 +19,13 @@ public static class SourceReferences
         using var resolver = new DirectoryResolver(searchDirectory);
         var main = resolver.Resolve(Path.GetFileNameWithoutExtension(assemblyPath)).MainModule;
         var changed = new HashSet<ModuleDefinition>();
+        StubIllegalBodies(main, changed);
         new Declarations(main, changed).Apply();
+        IsolateSyntheticTypes(resolver.Modules, main, changed);
+        SanitizeCorlib(resolver.Modules, main, changed);
         AddStrippedBuilderMembers(resolver.Modules, changed);
         AddPlaceholderReference(main, changed);
-        AddStrippedRuntimeMembers(resolver.Modules, changed);
+        AddStrippedRuntimeMembers(resolver.Modules, main, changed);
         AddReadOnlyModifiers(resolver.Modules, changed);
         foreach (var file in Directory.GetFiles(searchDirectory, "*.dll"))
         {
@@ -63,20 +66,47 @@ public static class SourceReferences
     }
 
     /// <summary>生成的源码要用到、但被裁掉的运行时成员：补占位声明，只为源码能绑定。</summary>
-    private static void AddStrippedRuntimeMembers(IReadOnlyList<ModuleDefinition> modules, HashSet<ModuleDefinition> changed)
+    private static void AddStrippedRuntimeMembers(IReadOnlyList<ModuleDefinition> modules, ModuleDefinition main, HashSet<ModuleDefinition> changed)
     {
+        var hasPublicUnsafe = modules.Any(m => m.GetType("System.Runtime.CompilerServices", "Unsafe") is { IsPublic: true });
+        if (!hasPublicUnsafe)
+        {
+            var corlib = modules.FirstOrDefault(m => string.Equals(m.Assembly.Name.Name, "mscorlib", StringComparison.OrdinalIgnoreCase));
+            if (corlib is not null && corlib != main && corlib.GetType("System.Runtime.CompilerServices", "Unsafe") is { IsPublic: false } internalUnsafe)
+            {
+                internalUnsafe.Attributes = internalUnsafe.Attributes & ~TypeAttributes.VisibilityMask | TypeAttributes.Public;
+                foreach (var method in internalUnsafe.Methods.Where(m => m.IsAssembly))
+                    method.Attributes = method.Attributes & ~MethodAttributes.MemberAccessMask | MethodAttributes.Public;
+                changed.Add(corlib);
+            }
+        }
         foreach (var module in modules)
         {
-            if (module.GetType("System.Runtime.CompilerServices", "Unsafe") is { IsPublic: true } unsafeType && unsafeType.Methods.All(m => m.Name != "AsPointer"))
+            if (module.GetType("System.Runtime.CompilerServices", "Unsafe") is { IsPublic: true } unsafeType)
             {
-                var method = new MethodDefinition("AsPointer", MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig, module.TypeSystem.Void);
-                var parameter = new GenericParameter("T", method);
-                method.GenericParameters.Add(parameter);
-                method.ReturnType = new PointerType(module.TypeSystem.Void);
-                method.Parameters.Add(new ParameterDefinition("value", ParameterAttributes.None, new ByReferenceType(parameter)));
-                Throwing(method);
-                unsafeType.Methods.Add(method);
-                changed.Add(module);
+                if (unsafeType.Methods.All(m => m.Name != "AsPointer"))
+                {
+                    var method = new MethodDefinition("AsPointer", MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig, module.TypeSystem.Void);
+                    var parameter = new GenericParameter("T", method);
+                    method.GenericParameters.Add(parameter);
+                    method.ReturnType = new PointerType(module.TypeSystem.Void);
+                    method.Parameters.Add(new ParameterDefinition("value", ParameterAttributes.None, new ByReferenceType(parameter)));
+                    Throwing(method);
+                    unsafeType.Methods.Add(method);
+                    changed.Add(module);
+                }
+                if (!unsafeType.Methods.Any(m => m.Name == "AddByteOffset" && m.IsPublic && m.Parameters.Count == 2 && m.Parameters[1].ParameterType.FullName == "System.IntPtr"))
+                {
+                    var method = new MethodDefinition("AddByteOffset", MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig, module.TypeSystem.Void);
+                    var parameter = new GenericParameter("T", method);
+                    method.GenericParameters.Add(parameter);
+                    method.ReturnType = new ByReferenceType(parameter);
+                    method.Parameters.Add(new ParameterDefinition("source", ParameterAttributes.None, new ByReferenceType(parameter)));
+                    method.Parameters.Add(new ParameterDefinition("byteOffset", ParameterAttributes.None, module.TypeSystem.IntPtr));
+                    Throwing(method);
+                    unsafeType.Methods.Add(method);
+                    changed.Add(module);
+                }
             }
             if (module.GetType("System", "RuntimeMethodHandle") is { } handle && handle.Methods.All(m => m.Name != "GetFunctionPointer"))
             {
@@ -115,9 +145,64 @@ public static class SourceReferences
 
     private static void Throwing(MethodDefinition method)
     {
+        method.Body = new MethodBody(method);
         var il = method.Body.GetILProcessor();
         il.Emit(OpCodes.Ldnull);
         il.Emit(OpCodes.Throw);
+    }
+
+    /// <summary>在源码导出副本上将未过 ILVerify 的 [Cpp2CS.Illegal] 方法体替换为占位体，保留声明与标记。</summary>
+    private static void StubIllegalBodies(ModuleDefinition main, HashSet<ModuleDefinition> changed)
+    {
+        foreach (var method in main.GetTypes().SelectMany(t => t.Methods))
+        {
+            if (!method.HasBody || !method.CustomAttributes.Any(a => a.Constructor.DeclaringType?.FullName == "Cpp2CS.Illegal")) continue;
+            Throwing(method);
+            changed.Add(main);
+        }
+    }
+
+    /// <summary>
+    /// 隔离非主模块生成的 Cpp2CS 合成类型（设为非公开并移入独立命名空间），
+    /// 避免多程序集同时编译或存在 InternalsVisibleTo 时触发 CS0433/CS0436 冲突。
+    /// </summary>
+    private static void IsolateSyntheticTypes(IReadOnlyList<ModuleDefinition> modules, ModuleDefinition main, HashSet<ModuleDefinition> changed)
+    {
+        for (var i = 0; i < modules.Count; i++)
+        {
+            var module = modules[i];
+            if (module == main) continue;
+            var isolated = $"Cpp2CS.Isolated_{i}";
+            foreach (var type in module.Types)
+            {
+                if (type.Namespace != "Cpp2CS" || type.Name is not ("Illegal" or "Unrecovered" or "Await" or "NativeImports")) continue;
+                type.Attributes = type.Attributes & ~TypeAttributes.VisibilityMask | TypeAttributes.NotPublic;
+                type.Namespace = isolated;
+                changed.Add(module);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Roslyn 要求作为依赖引用的核心库不带外部程序集引用，否则无法识别为 corlib（CS0518）。
+    /// 非主模块的核心库只作元数据引用时清空方法体并清除外部引用；主模块本身是核心库时只把带 Illegal 标记的异常方法体换回占位体。
+    /// </summary>
+    private static void SanitizeCorlib(IReadOnlyList<ModuleDefinition> modules, ModuleDefinition main, HashSet<ModuleDefinition> changed)
+    {
+        var corlib = modules.FirstOrDefault(m => string.Equals(m.Assembly.Name.Name, "mscorlib", StringComparison.OrdinalIgnoreCase));
+        if (corlib is null || corlib.AssemblyReferences.Count == 0) return;
+        foreach (var method in corlib.GetTypes().SelectMany(t => t.Methods))
+        {
+            if (!method.HasBody) continue;
+            if (corlib == main && !method.CustomAttributes.Any(a => a.Constructor.DeclaringType?.FullName == "Cpp2CS.Illegal")) continue;
+            Throwing(method);
+            changed.Add(corlib);
+        }
+        if (corlib != main)
+        {
+            corlib.AssemblyReferences.Clear();
+            changed.Add(corlib);
+        }
     }
 
     /// <summary>占位值的类型实参不能是按引用类型：按引用的占位写成 Unrecovered.Ref&lt;T&gt;。</summary>
@@ -460,12 +545,47 @@ public static class SourceReferences
             return field.DeclaringType.Properties.FirstOrDefault(p => p.Name == name);
         }
 
-        /// <summary>这次访问只能写成字段：取了会被写的地址，或者写入时属性没有 set 且不在本类构造函数里。</summary>
+        /// <summary>这次访问只能写成字段：属性访问器不是可折叠的自动属性实现，或取了会被写的地址，或写入时属性没有 set 且不在本类构造函数里。</summary>
         private static bool RequiresField(FieldDefinition field, PropertyDefinition property, MethodDefinition method, Instruction instruction)
         {
+            if (!IsAutoProperty(property, field)) return true;
             if (instruction.OpCode.Code is Code.Ldflda or Code.Ldsflda) return Writes(instruction);
-            if (instruction.OpCode.Code is not (Code.Stfld or Code.Stsfld)) return property.GetMethod is null;
+            if (instruction.OpCode.Code is not (Code.Stfld or Code.Stsfld)) return false;
             return property.SetMethod is null && !InOwnInitializer(field, method, instruction);
+        }
+
+        private static bool IsAutoProperty(PropertyDefinition property, FieldDefinition field) =>
+            IsAutoAccessor(property.GetMethod, field, setter: false)
+            && (property.SetMethod is null || IsAutoAccessor(property.SetMethod, field, setter: true));
+
+        private static bool IsAutoAccessor(MethodDefinition? accessor, FieldDefinition field, bool setter)
+        {
+            if (accessor is null || !accessor.HasBody) return false;
+            if (accessor.CustomAttributes.Any(a => a.Constructor.DeclaringType?.FullName == "Cpp2CS.Illegal")) return false;
+            var accesses = 0;
+            foreach (var instruction in accessor.Body.Instructions)
+            {
+                switch (instruction.OpCode.Code)
+                {
+                    case Code.Nop or Code.Ret or Code.Br or Code.Br_S:
+                    case Code.Stloc or Code.Stloc_S or Code.Stloc_0 or Code.Stloc_1 or Code.Stloc_2 or Code.Stloc_3:
+                    case Code.Ldloc or Code.Ldloc_S or Code.Ldloc_0 or Code.Ldloc_1 or Code.Ldloc_2 or Code.Ldloc_3:
+                        break;
+                    case Code.Ldarg_0 when !field.IsStatic || setter:
+                    case Code.Ldarg_1 when setter && !field.IsStatic:
+                    case Code.Ldarg or Code.Ldarg_S when instruction.Operand is ParameterDefinition p && (p.Index == -1 && !field.IsStatic || setter && p.Index == 0):
+                        break;
+                    case Code.Ldfld when !setter && !field.IsStatic && instruction.Operand is FieldReference r && r.Resolve() == field:
+                    case Code.Ldsfld when !setter && field.IsStatic && instruction.Operand is FieldReference r2 && r2.Resolve() == field:
+                    case Code.Stfld when setter && !field.IsStatic && instruction.Operand is FieldReference r3 && r3.Resolve() == field:
+                    case Code.Stsfld when setter && field.IsStatic && instruction.Operand is FieldReference r4 && r4.Resolve() == field:
+                        accesses++;
+                        break;
+                    default:
+                        return false;
+                }
+            }
+            return accesses == 1;
         }
 
         /// <summary>只读字段和只有 get 的属性只能在本类构造函数里经 this 写入。</summary>
