@@ -19,8 +19,8 @@ namespace Cpp2CS.Input
     {
         // Il2CppCodeRegistration
         private const int CrReversePInvokeCount = 0, CrReversePInvoke = 8, CrGenericMethodCount = 16, CrGenericMethods = 24,
-            CrGenericAdjustors = 32, CrInvokerCount = 40, CrInvokers = 48, CrUnresolvedCount = 56, CrUnresolvedVirtual = 64,
-            CrUnresolvedInstance = 72, CrUnresolvedStatic = 80, CrInteropCount = 88, CrInterop = 96, CrModuleCount = 120, CrModules = 128;
+            CrGenericAdjustors = 32, CrInvokerCount = 40, CrInvokers = 48, CrUnresolvedCount = 56, CrUnresolvedVirtual = 64;
+        private readonly int crUnresolvedInstance, crUnresolvedStatic, crInteropCount, crInterop, crModuleCount, crModules;
         // Il2CppCodeGenModule
         private const int CmName = 0, CmMethodCount = 8, CmMethods = 16, CmAdjustorCount = 24, CmAdjustors = 32, CmInvokerIndices = 40,
             CmReversePInvokeCount = 48, CmReversePInvokeIndices = 56, CmRgctxRangeCount = 64, CmRgctxRanges = 72, CmRgctxCount = 80,
@@ -34,17 +34,35 @@ namespace Cpp2CS.Input
         private readonly ProgramModel model;
         private readonly List<string> problems = new();
 
-        private RegistrationReader(ImageDocument image, ProgramModel model)
+        private RegistrationReader(ImageDocument image, ProgramModel model, double il2CppVersion)
         {
             this.image = image;
             this.model = model;
+            if (il2CppVersion >= 29.1)
+            {
+                crUnresolvedInstance = 72;
+                crUnresolvedStatic = 80;
+                crInteropCount = 88;
+                crInterop = 96;
+                crModuleCount = 120;
+                crModules = 128;
+            }
+            else
+            {
+                crUnresolvedInstance = -1;
+                crUnresolvedStatic = -1;
+                crInteropCount = 72;
+                crInterop = 80;
+                crModuleCount = 104;
+                crModules = 112;
+            }
         }
 
         public IReadOnlyList<string> Problems => problems;
 
-        public static (Registrations Registrations, IReadOnlyList<string> Problems) Read(ProgramModel model, ulong codeRegistration, ulong metadataRegistration)
+        public static (Registrations Registrations, IReadOnlyList<string> Problems) Read(ProgramModel model, ulong codeRegistration, ulong metadataRegistration, double il2CppVersion = 31.0)
         {
-            var reader = new RegistrationReader(model.Image, model);
+            var reader = new RegistrationReader(model.Image, model, il2CppVersion);
             return (reader.Build(codeRegistration, metadataRegistration), reader.problems);
         }
 
@@ -81,7 +99,7 @@ namespace Cpp2CS.Input
             var invokerOf = new Dictionary<MethodDef, int>();
             var rgctx = new Dictionary<(string, uint), RgctxEntry[]>();
             var reverseWrappers = Pointers(Pointer(code + CrReversePInvoke), U32(code + CrReversePInvokeCount));
-            var modules = Pointers(Pointer(code + CrModules), U32(code + CrModuleCount));
+            var modules = Pointers(Pointer(code + (ulong)crModules), U32(code + (ulong)crModuleCount));
             foreach (var module in modules)
             {
                 var name = ReadCString(Pointer(module + CmName));
@@ -142,15 +160,16 @@ namespace Cpp2CS.Input
             var invokers = Pointers(Pointer(code + CrInvokers), U32(code + CrInvokerCount));
             for (var i = 0; i < invokers.Length; i++) Add(invokers[i], EntryKind.Invoker, null, i, null);
             var unresolved = U32(code + CrUnresolvedCount);
-            foreach (var (offset, kind) in new[] { (CrUnresolvedVirtual, EntryKind.UnresolvedVirtualCall), (CrUnresolvedInstance, EntryKind.UnresolvedInstanceCall), (CrUnresolvedStatic, EntryKind.UnresolvedStaticCall) })
+            foreach (var (offset, kind) in new[] { (CrUnresolvedVirtual, EntryKind.UnresolvedVirtualCall), (crUnresolvedInstance, EntryKind.UnresolvedInstanceCall), (crUnresolvedStatic, EntryKind.UnresolvedStaticCall) })
             {
+                if (offset < 0) continue;
                 var array = Pointer(code + (ulong)offset);
                 if (array == 0) continue;
                 var pointers = Pointers(array, unresolved);
                 for (var i = 0; i < pointers.Length; i++) Add(pointers[i], kind, null, i, null);
             }
-            var interop = Pointer(code + CrInterop);
-            for (var i = 0u; i < U32(code + CrInteropCount); i++)
+            var interop = Pointer(code + (ulong)crInterop);
+            for (var i = 0u; i < U32(code + (ulong)crInteropCount); i++)
             {
                 var row = interop + i * InteropSize;
                 var type = Pointer(row + 48);

@@ -499,7 +499,7 @@ internal sealed partial class X64LiftEmitter(Instruction ins, List<Stmt> output)
                     return true;
                 }
 
-            case Mnemonic.Xadd:
+                case Mnemonic.Xadd:
                 {
                     if (ins.Op0Kind != IcedOpKind.Memory || !TryOperandWidth(0, out var width) || width is not (8 or 16 or 32 or 64))
                         return false;
@@ -513,6 +513,17 @@ internal sealed partial class X64LiftEmitter(Instruction ins, List<Stmt> output)
                     Emit(new OrderedAccess(pc, savedAddr, width, MemoryOrder.Release, new Binary(BinOp.Add, oldVal, savedDelta, width), null));
                     TryWriteOperand(1, oldVal);
                     SetFlags(new Flags(FlagKind.AddInvertedCarry, oldVal, savedDelta, width));
+                    return true;
+                }
+
+            case Mnemonic.Or:
+                {
+                    // MSVC 等编译器以 lock or [rsp], 0 表达全内存屏障。
+                    if (ins.Op0Kind != IcedOpKind.Memory || !TryOperandWidth(0, out var width) || width is not (8 or 16 or 32 or 64))
+                        return false;
+                    if (!TryReadOperand(1, width, out var mask) || mask is not Const { Value: 0 })
+                        return false;
+                    Emit(new Fence(pc, FenceKind.FullMemory, "lock or"));
                     return true;
                 }
 

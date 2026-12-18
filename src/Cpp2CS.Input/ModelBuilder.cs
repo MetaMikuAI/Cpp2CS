@@ -48,6 +48,7 @@ namespace Cpp2CS.Input
         /// <summary>定位到的 Il2CppCodeRegistration / Il2CppMetadataRegistration 虚拟地址（已含 Il2CppDumper 的版本修正）。</summary>
         public ulong CodeRegistration { get; private init; }
         public ulong MetadataRegistration { get; private init; }
+        public double Il2CppVersion { get; private init; }
 
         private ModelBuilder(Metadata metadata, Il2Cpp il2Cpp, ImageDocument image)
         {
@@ -72,7 +73,12 @@ namespace Cpp2CS.Input
             il2Cpp.SetProperties(metadata.Version, metadata.metadataUsagesCount);
             var (codeRegistration, metadataRegistration) = FindRegistration(il2Cpp, metadata, binaryPath);
             if (il2Cpp.IsDumped) throw new NotSupportedException("只支持磁盘映像，不支持内存转储");
-            var builder = new ModelBuilder(metadata, il2Cpp, image) { CodeRegistration = codeRegistration, MetadataRegistration = metadataRegistration };
+            var builder = new ModelBuilder(metadata, il2Cpp, image)
+            {
+                CodeRegistration = codeRegistration,
+                MetadataRegistration = metadataRegistration,
+                Il2CppVersion = il2Cpp.Version,
+            };
             return (builder.Build(il2Cpp.MapVATR<Il2CppMetadataRegistration>(metadataRegistration)), builder);
         }
 
