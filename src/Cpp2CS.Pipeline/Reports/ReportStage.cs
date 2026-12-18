@@ -75,27 +75,51 @@ internal static class ReportStage
             foreach (var result in results)
             {
                 var status = result.Declaration is not null ? "runtime-declaration" : result.Body is null ? "hole" : emitProblems.ContainsKey(result) ? "emit-failed" : "emitted";
-                writer.WriteLine(JsonSerializer.Serialize(new
-                {
-                    address = $"0x{result.Entry:x}",
-                    method = result.Method.ToString(),
-                    status,
-                    bytes = bytes[result.Entry],
-                    dependency = dependencies.Contains(result.Method.Method),
-                    bodySource = result.Declaration is not null ? "runtime-declaration" : result.Body is null ? null : bodySource(result),
-                    declaration = result.Declaration?.ToString(),
-                    platformImport = result.PlatformImport,
-                    accessorProof = accessorProof(result),
-                    holes = result.Holes.Select(h => new { address = $"0x{h.Address:x}", reason = h.Reason, derived = h.Derived, code = h.Code, category = h.Category, id = h.Id, causeId = h.CauseId }),
-                    rejections = result.Body is null ? result.Rejections.Select(r => new { rule = r.Rule, address = $"0x{r.Address:x}", reason = r.Reason }) : null,
-                    emitProblem = emitProblems.GetValueOrDefault(result),
-                    partial = partialEmitted.Contains(result),
-                    statements = result.Body?.Blocks.Sum(b => b.Statements.Count),
-                    regions = result.Body?.Regions.Count,
-                    features = result.Body is { } body ? Features(body) : null,
-                    grade = grade?.Invoke(result),
-                    gradeReason = gradeReason?.Invoke(result),
-                }, Json));
+                object row = result.HasAmbiguousFoldedCall
+                    ? new
+                    {
+                        address = $"0x{result.Entry:x}",
+                        method = result.Method.ToString(),
+                        status,
+                        bytes = bytes[result.Entry],
+                        dependency = dependencies.Contains(result.Method.Method),
+                        bodySource = result.Declaration is not null ? "runtime-declaration" : result.Body is null ? null : bodySource(result),
+                        declaration = result.Declaration?.ToString(),
+                        platformImport = result.PlatformImport,
+                        accessorProof = accessorProof(result),
+                        holes = result.Holes.Select(h => new { address = $"0x{h.Address:x}", reason = h.Reason, derived = h.Derived, code = h.Code, category = h.Category, id = h.Id, causeId = h.CauseId }),
+                        rejections = result.Body is null ? result.Rejections.Select(r => new { rule = r.Rule, address = $"0x{r.Address:x}", reason = r.Reason }) : null,
+                        emitProblem = emitProblems.GetValueOrDefault(result),
+                        partial = partialEmitted.Contains(result),
+                        statements = result.Body?.Blocks.Sum(b => b.Statements.Count),
+                        regions = result.Body?.Regions.Count,
+                        features = result.Body is { } bodyA ? Features(bodyA) : null,
+                        grade = grade?.Invoke(result),
+                        gradeReason = gradeReason?.Invoke(result),
+                        foldedCallStatus = "折叠候选不唯一",
+                    }
+                    : new
+                    {
+                        address = $"0x{result.Entry:x}",
+                        method = result.Method.ToString(),
+                        status,
+                        bytes = bytes[result.Entry],
+                        dependency = dependencies.Contains(result.Method.Method),
+                        bodySource = result.Declaration is not null ? "runtime-declaration" : result.Body is null ? null : bodySource(result),
+                        declaration = result.Declaration?.ToString(),
+                        platformImport = result.PlatformImport,
+                        accessorProof = accessorProof(result),
+                        holes = result.Holes.Select(h => new { address = $"0x{h.Address:x}", reason = h.Reason, derived = h.Derived, code = h.Code, category = h.Category, id = h.Id, causeId = h.CauseId }),
+                        rejections = result.Body is null ? result.Rejections.Select(r => new { rule = r.Rule, address = $"0x{r.Address:x}", reason = r.Reason }) : null,
+                        emitProblem = emitProblems.GetValueOrDefault(result),
+                        partial = partialEmitted.Contains(result),
+                        statements = result.Body?.Blocks.Sum(b => b.Statements.Count),
+                        regions = result.Body?.Regions.Count,
+                        features = result.Body is { } body ? Features(body) : null,
+                        grade = grade?.Invoke(result),
+                        gradeReason = gradeReason?.Invoke(result),
+                    };
+                writer.WriteLine(JsonSerializer.Serialize(row, Json));
             }
 
     }

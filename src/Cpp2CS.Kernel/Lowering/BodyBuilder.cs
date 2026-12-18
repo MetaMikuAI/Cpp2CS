@@ -30,6 +30,8 @@ internal sealed partial class BodyBuilder
     private readonly HashSet<PhiSym> phis = [];
     private readonly List<RecoveryHole> holes = [];
     private readonly List<Cpp2CS.Diagnostics.RuleTrace> unfolded = [];
+    private readonly List<CallResolution> callResolutions = [];
+    private readonly HashSet<Block> ambiguousFoldedBlocks = [];
     private readonly Dictionary<ResultSym, Call> constructions = [];
     private readonly HashSet<Sym> absorbedChecks = [];
     /// <summary>原生代码做过元素类型检查的数组对象（IsInstArrayElement 的数组实参），写入时保留 stelem 的同一检查语义。</summary>
@@ -213,7 +215,11 @@ internal sealed partial class BodyBuilder
             r.BeginCatch is { } begin ? exceptions[begin] : null, r.IsCatch ? ManagedRegionKind.Catch : ManagedRegionKind.Fault)).ToArray();
         var body = ExceptionEntries.Run(new ManagedBody(analysis.Method, blocks) { Regions = managedRegions }, () => NewLocal(types.Int32));
         return new(body, holes.DistinctBy(h => (h.Address, h.Reason)).ToArray(), new Dictionary<Variable, PendingConstruction>(pendingConstructions), nextLocal)
-            { Unfolded = unfolded.DistinctBy(u => (u.Site, u.Detail)).ToArray() };
+        {
+            Unfolded = unfolded.DistinctBy(u => (u.Site, u.Detail)).ToArray(),
+            Calls = callResolutions,
+            HasAmbiguousFoldedCall = ambiguousFoldedBlocks.Any(reachable.Contains),
+        };
     }
 
     /// <summary>值与目标方法名：合成值写出时会调用这个托管方法，且它正是当前恢复的方法。</summary>

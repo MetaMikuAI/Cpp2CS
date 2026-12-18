@@ -43,12 +43,15 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     private readonly Func<Call, CallShape> shapes;
     private readonly Dictionary<Sym, TypeRef?> memo = [];
     private readonly HashSet<Sym> active = [];
-    private readonly Dictionary<Call, MethodRef?> callees = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<Call, CallBinding> callees = new(ReferenceEqualityComparer.Instance);
     private readonly ValueModel values;
     private readonly MemoryLayout memory;
     private Dictionary<Cell, TypeRef?>? cellTypes;
 
     internal CallingConvention Convention => facts.Abi.Convention;
+    internal IManagedAbi Abi => facts.Abi;
+    internal RuntimeStructLayout RuntimeLayout => facts.RuntimeLayout;
+    internal int TypeRevision => solution.Revision;
 
     public TypeOracle(ManagedTypes types, ProgramFacts facts, MethodRef method, Func<Call, CallShape> shapes, ValueModel values, MemoryLayout? memory = null)
     {
@@ -201,13 +204,22 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     /// 实例方法的接收者类型确定声明类型的类型实参时按接收者代入；相同代码折叠的候选按接收者与实参类型选择，
     /// 无法区分时取第一个（折叠的候选机器码相同）。
     /// </summary>
-    public MethodRef? Callee(Call call)
+    public MethodRef? Callee(Call call) => Binding(call).Method;
+
+    internal CallBinding Binding(Call call)
     {
         if (callees.TryGetValue(call, out var known)) return known;
-        callees[call] = null;
+        callees[call] = new(null, "调用目标依赖正在求解的类型");
+        return callees[call] = ResolveCall(call);
+    }
+
+    private CallBinding ResolveCall(Call call)
+    {
         var shape = shapes(call);
+        if (call.Resolved is null && shape.IsFolded)
+            return ResolveFoldedCall(call, shape, values.Arguments(call));
         var candidates = shape.Candidates;
-        if (candidates.Count == 0) return null;
+        if (candidates.Count == 0) return new(null, shape.TargetProblem ?? "未取得托管调用目标");
         var operands = values.Operands(call);
         Sym? Register(Storage storage) => call.ArgumentIndex(storage) is var k and >= 0 && k + 1 < operands.Count ? operands[1 + k] : null;
         Sym? StackInfo() => call.Memory.FirstOrDefault(m => !m.Write && m.Value == MachineSignature.MethodInfoIndex) is { } access
@@ -216,12 +228,12 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         if (shape.Signature?.MethodInfo is { } info && (info.Register.Bank == Bank.Stack ? StackInfo() : Register(info.Register)) is { } infoSym
             && SymTable.Resolve(infoSym) is EntitySym { Symbol: { Kind: SymbolKind.Method, Value: MethodRef exact } }
             && candidates.Any(c => c.Method == exact.Method))
-            return callees[call] = InContext(exact);
+            return new(InContext(exact), "隐藏 MethodInfo 指名入口候选");
         // 约束调用的 RGCTX 项指名接收者的确切类型，折叠的候选里取声明在该类型上的方法。
         if (shape.Signature?.MethodInfo is { Register.Bank: not Bank.Stack } constrainedInfo && Register(constrainedInfo.Register) is { } constrainedSym
             && SymTable.Resolve(constrainedSym) is EntitySym { Symbol: { Kind: SymbolKind.Constrained, Value: ValueTuple<TypeRef, MethodRef> { Item1: DefinitionRef constrained } } }
             && candidates.FirstOrDefault(c => c.Method.Owner == constrained.Definition) is { } implementation)
-            return callees[call] = InContext(implementation with { TypeArguments = constrained.Arguments });
+            return new(InContext(implementation with { TypeArguments = constrained.Arguments }), "约束 RGCTX 指名入口候选");
         var receiver = shape.Signature?.This is { } self && self.Pieces[0].Register.Bank == Bank.Gpr ? Register(self.Pieces[0].Register) : null;
         if (call is { Op.Kind: OpKind.CallDelegate, DelegateReceiver: not null } && 1 + call.Arguments.Length < operands.Count)
             receiver = operands[1 + call.Arguments.Length];
@@ -229,7 +241,6 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         if (receiverType is ByRefRef byRef) receiverType = byRef.Element;
         var arguments = shape.Signature?.Arguments.Select(a => a.Transfer == Transfer.Value && a.Pieces.Length == 1 && a.Pieces[0].Register.Bank != Bank.Stack
             ? Register(a.Pieces[0].Register) : null).ToArray() ?? [];
-        // 兼容的候选中取声明类型离接收者最近的（折叠的候选机器码相同，最派生的声明对接收者一定可用）。
         var chosen = candidates.Count == 1 ? candidates[0]
             : candidates.Where(c => Compatible(c, receiverType, arguments)).OrderBy(c => Distance(receiverType, c.DeclaringType)).FirstOrDefault() ?? candidates[0];
         if (receiverType is DefinitionRef owner && !chosen.Method.IsStatic) chosen = Specialize(chosen, owner);
@@ -238,7 +249,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             && chosen.Method.Owner == method.Method.Owner && method.TypeArguments.Count == chosen.Method.Owner.GenericParameters.Count)
             chosen = chosen with { TypeArguments = method.TypeArguments };
         chosen = chosen.OnReceiverInstance(receiverType);
-        return callees[call] = BindPlaceholders(chosen, arguments);
+        return new(BindPlaceholders(chosen, arguments), "调用现场与入口候选一致");
     }
 
     /// <summary>调用的接收者寄存器确实被被调方读取；寄存器被证明未用时实参由调用点合成，不构成对该值的访问。</summary>
@@ -408,6 +419,8 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         cursors.Clear();
         offsetCursors.Clear();
         cellTypes = null;
+        observedVars = null;
+        varUsers = null;
     }
 
     /// <summary>φ 的下界：来源定义类型的汇合；没有引用、托管指针或指针类型时，来源可能都是位置的地址。</summary>

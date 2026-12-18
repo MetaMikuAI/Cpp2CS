@@ -44,4 +44,34 @@ public sealed partial class ValueModel
     /// <summary>返回位置按 ABI 对应到同一个逻辑值，不把寄存器间的空隙补成零。</summary>
     public Sym ReturnContent(Return ret, IReadOnlyList<Sym> operands, int width) => Syms.Assemble(width,
         ret.Pieces.Zip(operands.Skip(ret.Value is null ? 0 : 1)).Select(p => (p.First.Offset * 8, p.Second)));
+
+    public IReadOnlyList<Sym> Arguments(Call call)
+    {
+        var list = Operands(call);
+        if (list.Count <= 1) return [];
+        var count = Math.Min(call.Arguments.Length, list.Count - 1);
+        var result = new Sym[count];
+        for (var i = 0; i < count; i++) result[i] = list[1 + i];
+        return result;
+    }
+
+    public Sym? CapturedInput(Call call, Storage register, int width, IReadOnlyList<Sym> inputs)
+    {
+        var index = call.ArgumentIndex(register);
+        return index >= 0 && index < inputs.Count ? inputs[index] : null;
+    }
+
+    public (Sym Value, ulong? Store)? BoundInput(Call call, AbiPiece piece, int valueIndex)
+    {
+        var args = Arguments(call);
+        if (piece.Register.Bank != Bank.Stack)
+        {
+            var index = call.ArgumentIndex(piece.Register);
+            if (index < 0 || index >= args.Count) return null;
+            return (Syms.Slice(args[index], 0, Math.Min(piece.Width, args[index].Width)), null);
+        }
+        if (CellContent(call, valueIndex, args, write: false) is { } cellVal)
+            return (Syms.Slice(cellVal, 0, Math.Min(piece.Width, cellVal.Width)), null);
+        return null;
+    }
 }

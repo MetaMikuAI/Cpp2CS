@@ -19,4 +19,8 @@ public static class NativeBindings
     };
 
     public static string Key(MethodRef method) => string.Join(';', method.TypeArguments.Select(Key)) + "|" + string.Join(';', method.MethodArguments.Select(Key));
+
+    public static readonly IEqualityComparer<MethodRef> MethodInstances = EqualityComparer<MethodRef>.Create(
+        (a, b) => ReferenceEquals(a, b) || a is not null && b is not null && a.Equals(b) && Key(a) == Key(b),
+        m => HashCode.Combine(m, Key(m)));
 }

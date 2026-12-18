@@ -19,6 +19,9 @@ internal static class RecoveryReport
         report.AppendLine("字节均按入口去重；各桶会重叠，不可直接相加。并集用于对账；“仅此”只看独立洞。");
         var declarations = results.Where(r => r.Declaration is not null).ToArray();
         report.AppendLine($"运行时声明已核验：{declarations.Length} 方法 / {Bytes(declarations)} 原生字节（未恢复为 CIL 方法体，不计入字节覆盖率）");
+        var ambiguousFolded = emitted.Where(r => r.HasAmbiguousFoldedCall).ToArray();
+        if (ambiguousFolded.Length > 0)
+            report.AppendLine($"折叠候选不唯一：{ambiguousFolded.Length} 方法 / {Bytes(ambiguousFolded)} 原生字节");
         var buckets = results.Where(r => r.Body is null && r.Declaration is null).Select(r => (Result: r,
             Categories: r.Holes.Where(h => !h.Derived).Select(h => Category(h.Reason)).Distinct().ToArray())).ToArray();
         report.AppendLine($"状态对账：洞 {buckets.Length} / {Bytes(buckets.Select(b => b.Result))} 字节；写出失败 {emitProblems.Count} / {Bytes(emitProblems.Keys)} 字节；已写出 {emitted.Count} / {Bytes(emitted)} 字节；运行时声明 {declarations.Length} / {Bytes(declarations)} 字节；入口并集 {bytes.Count} / {total} 字节");

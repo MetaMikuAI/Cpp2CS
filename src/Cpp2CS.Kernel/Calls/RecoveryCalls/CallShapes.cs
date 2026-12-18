@@ -10,6 +10,25 @@ public sealed record CallShape(Call Call, IReadOnlyList<MethodRef> Candidates, M
     public IReadOnlySet<Storage> Unused { get; init; } = new HashSet<Storage>();
     /// <summary>目标没有注册入口，由 MethodInfo 实参指名：原生调用的是这个方法的本地副本，执行对照按方法体透明执行。</summary>
     public bool LocalCopy { get; init; }
+    /// <summary>直接调用入口下每个注册候选及其各自的机器签名（代码折叠时各候选签名可不同）。</summary>
+    internal IReadOnlyList<(MethodRef Method, MachineSignature? Signature, string? Problem)> CandidateForms { get; init; } = [];
+    /// <summary>入口是否存在多个折叠候选。</summary>
+    internal bool IsFolded { get; init; }
+    /// <summary>入口存在多个折叠候选且彼此机器签名不一致，但至少有一个候选具有有效机器签名。</summary>
+    internal bool HasMixedAbi => IsFolded && Signature is null && CandidateForms.Count > 1 && CandidateForms.Any(f => f.Signature is not null);
+    internal IReadOnlyList<MethodRef> EntryCandidates { get; init; } = Candidates;
+    internal Func<MethodRef, MachineSignature?>? DirectInstance { get; init; }
+    internal Func<Storage, bool>? UnusedRegister { get; init; }
+    internal string? TargetProblem { get; init; }
+
+    internal bool ProvesInstance(MethodRef instance) =>
+        DirectInstance is { } prove
+            ? (TargetProblem is null || HasMixedAbi)
+                && Candidates.Any(c => c.Method == instance.Method)
+                && prove(instance) is { } actual
+                && (Signature is null || CallShapes.SameShape(Signature, actual))
+            : TargetProblem is null && Signature is not null && Candidates.Contains(instance, NativeBindings.MethodInstances);
+
     /// <summary>经运行时分派的托管调用：按托管签名传参，以 callvirt 调用。</summary>
     public bool IsDispatch => Call.Op?.Kind is OpKind.CallVirtual or OpKind.CallInterface or OpKind.CallDelegate or OpKind.CallGenericVirtual or OpKind.InvokeVirtualGeneric or OpKind.InvokeConstrainedGeneric or OpKind.CallConstrained;
     public bool IsRuntime => Call.Op is not null && !IsDispatch
@@ -17,15 +36,25 @@ public sealed record CallShape(Call Call, IReadOnlyList<MethodRef> Candidates, M
 }
 
 /// <summary>
-/// 按事实解析调用目标。直接调用的地址可能被多个方法共用（相同代码折叠），候选全部保留，由类型约束选择；
-/// 候选的机器签名不一致时签名为 null。
+/// 按事实解析调用目标。直接调用的地址可能被多个方法共用（相同代码折叠），候选与各自机器签名全部保留，由类型约束逐候选核对；
+/// 候选的机器签名不一致时公共签名为 null，但保留 <see cref="CallShape.CandidateForms"/> 供逐候选筛选。
 /// </summary>
-public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, Storage, bool> unused)
+public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, Storage, bool> unused, Func<MethodRef, ulong>? registeredEntry = null)
 {
     public ProgramFacts Facts => facts;
     public IManagedAbi Abi => abi;
     public CallingConvention Convention => abi.Convention;
-    private readonly Dictionary<ulong, (MethodRef[] Candidates, MachineSignature? Signature)> direct = [];
+
+    private sealed record DirectEntry(
+        MethodRef[] Candidates,
+        (MethodRef Method, MachineSignature? Signature, string? Problem)[] Forms,
+        MachineSignature? Common,
+        string? Problem,
+        bool HasInternalCalls,
+        bool IsFolded);
+
+    private readonly Dictionary<ulong, DirectEntry> direct = [];
+    private MethodEntries? entries;
 
     public CallShape Of(Call call)
     {
@@ -36,31 +65,85 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
         if (call.Op is { Kind: OpKind.CallConstrained, Operand: ValueTuple<TypeRef, MethodRef> direct })
             return new(call, [direct.Item2], abi.ConstrainedMachine(direct.Item1, direct.Item2));
         if (call.Resolved is { } resolved)
-            return new(call, [resolved], IsExtern(resolved)
-                ? ExternMachine(abi, resolved, out _)
-                : abi.Machine(resolved, out _));
+        {
+            var sig = IsExtern(resolved) ? ExternMachine(abi, resolved, out _) : abi.Machine(resolved, out _);
+            if (call is { Op: null, Kind: CallKind.Direct or CallKind.Tail, Target: Const directTarget })
+            {
+                var entry = Direct(directTarget.Value);
+                var ignored = UnusedRegisters(sig, directTarget.Value);
+                return new(call, [resolved], sig)
+                {
+                    Unused = ignored,
+                    EntryCandidates = entry.Candidates.Length > 0 ? entry.Candidates : [resolved],
+                    CandidateForms = entry.Forms,
+                    IsFolded = entry.IsFolded,
+                    UnusedRegister = r => unused(directTarget.Value, r),
+                };
+            }
+            return new(call, [resolved], sig);
+        }
         if (call.Op is { Operand: MethodRef method } && call.Op.Kind is OpKind.CallGenericVirtual or OpKind.InvokeGeneric or OpKind.CallMethodPointer)
             return new(call, [method], abi.Machine(method, out _));
         if (call is { Op: null, Kind: CallKind.Direct or CallKind.Tail, Target: Const target })
         {
-            var (candidates, signature) = Direct(target.Value);
-            // 内部调用的原生实现没有隐藏 MethodInfo 尾参，不能按隐藏实参见证指名实例。
-            var named = signature is null && facts.InternalCalls.At(target.Value).Length == 0 ? Named(call) : null;
-            if (named is var (instance, namedSignature)) (candidates, signature) = ([instance], namedSignature);
-            var ignored = signature?.Arguments.SelectMany(a => a.Pieces).Select(p => p.Register)
-                .Where(r => r.Bank is Bank.Gpr or Bank.Vec && unused(target.Value, r)).ToHashSet() ?? [];
-            return new(call, candidates, signature) { Unused = ignored, LocalCopy = named is not null };
+            var entry = Direct(target.Value);
+            var candidates = entry.Candidates;
+            var signature = entry.Common;
+            if (candidates.Length <= 1)
+            {
+                // 内部调用的原生实现没有隐藏 MethodInfo 尾参，不能按隐藏实参见证指名实例。
+                var named = signature is null && !entry.HasInternalCalls ? Named(call) : null;
+                if (named is var (instance, namedSignature)) (candidates, signature) = ([instance], namedSignature);
+                return new(call, candidates, signature)
+                {
+                    Unused = UnusedRegisters(signature, target.Value),
+                    LocalCopy = named is not null,
+                    CandidateForms = entry.Forms,
+                    EntryCandidates = candidates,
+                    IsFolded = entry.IsFolded,
+                    UnusedRegister = r => unused(target.Value, r),
+                    TargetProblem = named is not null ? null : entry.Problem,
+                };
+            }
+
+            MachineSignature? Prove(MethodRef instance)
+            {
+                var forms = entry.Forms.Where(f => f.Method.Method == instance.Method && f.Signature is not null).ToArray();
+                if (forms.Length == 0) return null;
+                var instanceSig = abi.Machine(instance, out _);
+                if (instanceSig is null || !forms.Any(f => SameShape(f.Signature!, instanceSig))) return null;
+                if (forms.Any(f => NativeBindings.MethodInstances.Equals(f.Method, instance))) return instanceSig;
+                var implementation = registeredEntry is not null ? registeredEntry(instance)
+                    : (entries ??= new MethodEntries(facts, new ManagedTypes(facts.Model, facts.Layouts))).Of(instance);
+                return implementation == target.Value ? instanceSig : null;
+            }
+
+            return new(call, candidates, signature)
+            {
+                Unused = UnusedRegisters(signature, target.Value),
+                CandidateForms = entry.Forms,
+                EntryCandidates = candidates,
+                IsFolded = entry.IsFolded,
+                DirectInstance = Prove,
+                UnusedRegister = r => unused(target.Value, r),
+                TargetProblem = entry.Problem,
+            };
         }
         return new(call, [], null);
     }
 
-    private (MethodRef[], MachineSignature?) Direct(ulong address)
+    private HashSet<Storage> UnusedRegisters(MachineSignature? signature, ulong address) =>
+        signature?.Arguments.SelectMany(a => a.Pieces).Select(p => p.Register)
+            .Where(r => r.Bank is Bank.Gpr or Bank.Vec && unused(address, r)).ToHashSet() ?? [];
+
+    private DirectEntry Direct(ulong address)
     {
         if (direct.TryGetValue(address, out var known)) return known;
         var internalCalls = facts.InternalCalls.At(address);
         var candidates = facts.EntriesAt(address)
             .Where(e => e.Kind is EntryKind.Method or EntryKind.GenericMethod && e.Method is not null)
             .Select(e => e.Method!).Distinct().ToArray();
+        var isFolded = candidates.Select(c => c.Method).Distinct().Count() > 1;
         if (candidates.Length == 0 && facts.AdjustorTargets.At(address) is { } adjusted) candidates = [adjusted.Method];
         // 未登记在方法指针表中的方法：事实层由调用证据推断出定义，实例取自见证。
         if (candidates.Length == 0 && facts.Unregistered.At(address) is { } inferred)
@@ -69,9 +152,17 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
         if (candidates.Length == 0 && internalCalls.Length > 0)
             candidates = internalCalls.Select(m => new MethodRef(m, [], [])).ToArray();
         var internalSet = internalCalls.Length > 0 ? internalCalls.ToHashSet() : null;
-        var signatures = candidates.Select(c => internalSet?.Contains(c.Method) == true ? ExternMachine(abi, c, out _) : abi.Machine(c, out _)).ToArray();
-        var signature = signatures.Length > 0 && signatures.All(s => s is not null && SameShape(s, signatures[0]!)) ? signatures[0] : null;
-        return direct[address] = (candidates, signature);
+        var forms = candidates.Select(c =>
+        {
+            var sig = internalSet?.Contains(c.Method) == true ? ExternMachine(abi, c, out var p) : abi.Machine(c, out p);
+            return (Method: c, Signature: sig, Problem: p);
+        }).ToArray();
+        var common = forms.Length > 0 && forms.All(f => f.Signature is not null && SameShape(f.Signature!, forms[0].Signature!))
+            ? forms[0].Signature : null;
+        var problem = isFolded && forms.Length > 1 && common is null
+            ? forms.FirstOrDefault(f => f.Problem is not null).Problem ?? "目标地址的候选 ABI 不一致"
+            : null;
+        return direct[address] = new(candidates, forms, common, problem, internalCalls.Length > 0, isFolded);
     }
 
     private static bool IsExtern(MethodRef method) =>
@@ -105,10 +196,47 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
 
     /// <summary>直接调用目标的各候选及其机器签名（检查用）。</summary>
     public IEnumerable<(MethodRef Method, MachineSignature? Signature, string? Problem)> Candidates(ulong address) =>
-        Direct(address).Item1.Select(c => (c, abi.Machine(c, out var problem), problem));
+        Direct(address).Forms;
+
+    internal static IEnumerable<(MachineValue? Value, AbiPiece Piece)> InputPieces(MachineSignature signature)
+    {
+        foreach (var arg in signature.Arguments)
+            foreach (var piece in arg.Pieces)
+                yield return (arg, piece);
+        if (signature.Return is { Transfer: Transfer.ResultBuffer } ret)
+            foreach (var piece in ret.Pieces)
+                yield return (ret, piece);
+        if (signature.MethodInfo is { } info)
+            yield return (null, info);
+    }
+
+    internal static IEnumerable<Expr> ObservedInputs(Call call, MachineSignature? signature, Func<Storage, Expr, bool>? unusedRegister = null)
+    {
+        var offset = call.Arguments.Length - call.Sources.Length;
+        if (signature is null || offset < 0)
+        {
+            for (var i = 0; i < call.Arguments.Length; i++)
+            {
+                if (i >= offset && unusedRegister?.Invoke(call.Sources[i - offset], call.Arguments[i]) == true) continue;
+                yield return call.Arguments[i];
+            }
+            yield break;
+        }
+        var inputs = InputPieces(signature).Select(p => p.Piece.Register).ToHashSet();
+        for (var i = 0; i < call.Arguments.Length; i++)
+        {
+            if (i >= offset)
+            {
+                var reg = call.Sources[i - offset];
+                if (call.Arguments[i] is Use && !inputs.Contains(reg)) continue;
+                if (unusedRegister?.Invoke(reg, call.Arguments[i]) == true) continue;
+            }
+            yield return call.Arguments[i];
+        }
+    }
 
     /// <summary>两个签名占用相同的机器位置并有相同的内存效果。</summary>
-    private static bool SameShape(MachineSignature a, MachineSignature b) =>
+    internal static bool SameShape(MachineSignature a, MachineSignature b) =>
         a.Arguments.Length == b.Arguments.Length && a.Arguments.Zip(b.Arguments).All(p => Same(p.First, p.Second))
         && (a.Return is null) == (b.Return is null) && (a.Return is null || Same(a.Return, b.Return!))
         && a.MethodInfo == b.MethodInfo;

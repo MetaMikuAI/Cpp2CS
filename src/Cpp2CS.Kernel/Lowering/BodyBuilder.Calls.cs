@@ -21,6 +21,24 @@ internal sealed partial class BodyBuilder
         if (call.Op is { } op && shape.IsRuntime)
             return LowerRuntime(block, index, call, op, arguments, output);
         var signature = shape.Signature;
+        MethodRef? callee = null;
+        if (analysis.FoldedCalls.TryGetValue(call.Site, out var foldedBinding))
+        {
+            callee = signature is not null ? oracle.Callee(call) : foldedBinding.Method;
+            if (foldedBinding.FoldedAmbiguous && foldedBinding.Method is not null && signature is not null && callee is not null)
+                ambiguousFoldedBlocks.Add(block);
+            var targetFailure = foldedBinding.Method is null ? foldedBinding.Reason : signature is null ? "调用 目标或签名未知" : null;
+            callResolutions.Add(foldedBinding.At(call.Address, call.Target is Const native ? native.Value : null,
+                oracle.TypeRevision, block.Index, shape.EntryCandidates, "原生入口", targetFailure));
+        }
+        else if (shape.IsFolded)
+        {
+            var binding = oracle.Binding(call);
+            callee = signature is not null ? binding.Method : null;
+            var targetFailure = binding.Method is null ? binding.Reason : signature is null ? "调用 目标或签名未知" : null;
+            callResolutions.Add(binding.At(call.Address, call.Target is Const native ? native.Value : null,
+                oracle.TypeRevision, block.Index, shape.EntryCandidates, "原生入口", targetFailure));
+        }
         if (signature is null)
         {
             output.Add(new ManagedHole(call.Address, "调用 目标或签名未知", false));
@@ -28,7 +46,7 @@ internal sealed partial class BodyBuilder
             return call.Kind is CallKind.Tail or CallKind.TailIndirect ? new Statement(new ManagedHole(call.Address, "调用 尾调用", true)) : null;
         }
         var contents = signature.Arguments.Select(v => values.ArgumentContent(call, v, arguments)).ToArray();
-        var callee = oracle.Callee(call);
+        callee ??= oracle.Callee(call);
         if (callee is null)
         {
             holes.Add(new(call.Address, "调用 目标未知"));

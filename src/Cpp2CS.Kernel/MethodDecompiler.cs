@@ -24,6 +24,8 @@ public sealed record MethodAnalysis(MethodRef Method, ulong Entry, MachineSignat
     internal MethodEnvironment Environment { get; init; } = null!;
     /// <summary>路径拆分复制的合流块数。</summary>
     public int Splits { get; init; }
+    /// <summary>直接调用代码折叠候选的核对与消歧结果。</summary>
+    internal IReadOnlyDictionary<CallSite, CallBinding> FoldedCalls { get; init; } = new Dictionary<CallSite, CallBinding>();
 }
 
 /// <summary>
@@ -147,8 +149,20 @@ public sealed class MethodDecompiler
         var body = ReferenceViews.Run(LeafCopies.Run(LocalCoalescing.Run(recovered.Body), types), types);
         var holes = lowered.Holes.Concat(recovered.Holes).DistinctBy(h => (h.Address, h.Reason)).ToArray();
         var unfolded = lowered.Unfolded.Concat(recovered.Rules).ToArray();
-        return holes.Length == 0 ? new(analysis.Method, analysis.Entry, body, []) { Rules = unfolded }
-            : new(analysis.Method, analysis.Entry, null, holes) { Partial = body, Rules = unfolded };
+        return holes.Length == 0
+            ? new(analysis.Method, analysis.Entry, body, [])
+            {
+                Rules = unfolded,
+                Calls = lowered.Calls,
+                HasAmbiguousFoldedCall = lowered.HasAmbiguousFoldedCall,
+            }
+            : new(analysis.Method, analysis.Entry, null, holes)
+            {
+                Partial = body,
+                Rules = unfolded,
+                Calls = lowered.Calls,
+                HasAmbiguousFoldedCall = lowered.HasAmbiguousFoldedCall,
+            };
     }
 
     /// <summary>写出的方法体还原成源码编译器的形态；内联证明用的方法体不经过这一步。</summary>
@@ -284,6 +298,8 @@ public sealed class MethodDecompiler
         // 每轮从稳定输入构建分析图，只累积已证明的调用目标，不回滚生产语句和 SSA。
         var prepared = function;
         var targets = new Dictionary<CallSite, MethodRef>();
+        var foldedCalls = new Dictionary<CallSite, CallBinding>();
+        var tieBreakDone = false;
         MemoryLayout layout;
         while (true)
         {
@@ -299,7 +315,41 @@ public sealed class MethodDecompiler
             var discovered = DispatchResolution.Find(function, promoted, promotedOracle).ToDictionary();
             foreach (var (site, invoke) in DelegateCallNormalizer.Discover(facts, function, RootType(promotedOracle, promoted)))
                 discovered.TryAdd(site, invoke);
-            if (discovered.Count == 0) break;
+            var pendingFolded = function.Blocks.SelectMany(b => b.Statements).OfType<Call>()
+                .Where(c => c is { Op: null, Resolved: null, Kind: CallKind.Direct or CallKind.Tail, Target: Const } && environment.Shape(c).IsFolded)
+                .ToArray();
+            if (pendingFolded.Length > 0)
+            {
+                var snapshot = new MethodAnalysis(method, entry, signature, function, idioms, layout, promoted) { Environment = environment };
+                new TypeUseAnalysis(snapshot, promotedOracle).Run();
+                foreach (var call in pendingFolded)
+                {
+                    var binding = promotedOracle.Binding(call);
+                    foldedCalls[call.Site] = binding;
+                    if (binding.Method is { } unique)
+                        discovered.TryAdd(call.Site, unique);
+                }
+            }
+            if (discovered.Count == 0)
+            {
+                if (!tieBreakDone && pendingFolded.Length > 0)
+                {
+                    tieBreakDone = true;
+                    foreach (var call in pendingFolded)
+                    {
+                        var resolved = promotedOracle.ResolveWithFoldedTieBreak(call);
+                        foldedCalls[call.Site] = resolved;
+                        if (resolved.Method is { } chosen)
+                            discovered.TryAdd(call.Site, chosen);
+                    }
+                    if (discovered.Count > 0)
+                    {
+                        foreach (var (site, target) in discovered) targets.Add(site, target);
+                        continue;
+                    }
+                }
+                break;
+            }
             foreach (var (site, target) in discovered) targets.Add(site, target);
         }
         // 活动异常栈的长度字段提升之后才是 SSA 值：栈顶可以按路径求出，读完之后 push 不再被观察。
@@ -328,7 +378,12 @@ public sealed class MethodDecompiler
             foreach (var (address, count) in tableCounts ?? new Dictionary<ulong, int>()) counts.TryAdd(address, count);
             return Analyze(method, entry, counts, tableRound + 1);
         }
-        return new MethodAnalysis(method, entry, signature, function, idioms, layout, values) { Environment = environment, Splits = splits };
+        return new MethodAnalysis(method, entry, signature, function, idioms, layout, values)
+        {
+            Environment = environment,
+            Splits = splits,
+            FoldedCalls = foldedCalls,
+        };
     }
 
     /// <summary>

@@ -274,7 +274,25 @@ internal sealed class MemoryPromotion
                     effects.Add(new(effect.Argument, effect.Value, effect.Size * 8, 0, space, offset, effect.Size, effect.Access));
             return effects;
         }
-        if (shapes(call).Signature is not { } callee) return effects;
+        var shape = shapes(call);
+        if (shape.Signature is not { } callee)
+        {
+            if (shape.HasMixedAbi && call.StackPointer is { } pendingSp && ResolveRaw(pendingSp) is (LocalSpace { Kind: LocalKind.Frame }, var pendingSpOffset))
+            {
+                var argBase = abi.Convention.CallStackArgumentOffset(abi.DataLayout, call.Kind is CallKind.Tail or CallKind.TailIndirect);
+                foreach (var (_, candSig, _) in shape.CandidateForms)
+                {
+                    if (candSig is null) continue;
+                    foreach (var (_, piece) in CallShapes.InputPieces(candSig))
+                    {
+                        if (piece.Register.Bank != Bank.Stack) continue;
+                        var (slotSpace, slotOffset) = MethodEnvironment.ResolveFrame(signature, abi, pendingSpOffset + argBase + piece.Register.Index);
+                        effects.Add(new(-1, 0, 0, 0, slotSpace, slotOffset, 0, MemoryAccess.Read));
+                    }
+                }
+            }
+            return effects;
+        }
         foreach (var value in callee.Indirections)
         {
             var pointer = value.Pieces[0].Register;

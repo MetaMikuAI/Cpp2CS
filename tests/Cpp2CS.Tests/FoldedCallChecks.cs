@@ -1,0 +1,418 @@
+using System.Reflection;
+using Cpp2CS.Facts;
+using Cpp2CS.Front.X64;
+using Cpp2CS.Ir;
+using Cpp2CS.Machine.Flow;
+using Cpp2CS.Recovery;
+using Cpp2CS.Recovery.Calls;
+using Cpp2CS.Recovery.Typing;
+using Cpp2CS.Recovery.Values;
+
+namespace Cpp2CS.Tests;
+
+/// <summary>代码折叠逐候选筛选、保守读宽与 Win64 栈金丝雀契约单测。</summary>
+internal static class FoldedCallChecks
+{
+    public static void Run(Assertions check)
+    {
+        Win64SecurityCookie(check);
+        MixedAbiFiltering(check);
+        ClassInitStrictDominance(check);
+        NarrowReturnAndPointerDereference(check);
+        MultiPendingChainAndTieBreak(check);
+    }
+
+    private static void Win64SecurityCookie(Assertions check)
+    {
+        var image = RuleCheckModel.Build(false).Model.Image;
+        const ulong cookieSlot = 0x180012340;
+        var guard = new Win64StackGuard(image, cookieSlot);
+        var noSlot = new Win64StackGuard(image, null);
+
+        check.True(guard.IsThreadPointer(new Intrinsic("gs_base", [], 64)),
+            "Win64 栈保护识别 gs_base 为线程指针");
+        check.True(!guard.IsThreadPointer(new Intrinsic("fs_base", [], 64)),
+            "Win64 栈保护拒绝 fs_base");
+        check.True(guard.IsGuardLoad(new Load(Expr.C(cookieSlot, 64), 64)),
+            "Win64 栈保护匹配 SecurityCookieSlot 64 位读取");
+        check.True(!guard.IsGuardLoad(new Load(Expr.C(cookieSlot + 8, 64), 64)),
+            "Win64 栈保护拒绝非 SecurityCookieSlot 读取");
+        check.True(!guard.IsGuardLoad(new Load(Expr.C(cookieSlot, 64), 32)),
+            "Win64 栈保护拒绝非 64 位金丝雀读取");
+        check.True(!noSlot.IsGuardLoad(new Load(Expr.C(cookieSlot, 64), 64)),
+            "无 SecurityCookieSlot 时 Win64 栈保护不匹配任意常量地址读取");
+        check.True(guard.IsFailureImport("__security_check_cookie") && guard.IsFailureImport("__report_gsfailure")
+            && !guard.IsFailureImport("__stack_chk_fail"),
+            "Win64 栈保护只识别 MSVC 金丝雀失败导入");
+    }
+
+    private static void MixedAbiFiltering(Assertions check)
+    {
+        var f = BuildFixture();
+        const ulong entry = 0x4000;
+        var t = f.AddType("Tests.dll", "Mixed", TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
+        var single = f.AddMethod(t, "One", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000001,
+            f.Param("a", f.Int32));
+        var three = f.AddMethod(t, "Three", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000002,
+            f.Param("a", f.Int32), f.Param("b", f.Int32), f.Param("c", f.Int32));
+        var caller = f.AddMethod(t, "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000003);
+
+        // 传入 2 个槽位（arg0 与 single 的 MethodInfo 槽）：three 缺少第 3 个实参被淘汰，single 唯一存活。
+        var callWithTwoSlots = new Call(0x10, CallKind.Direct, Expr.C(entry, 64))
+        {
+            Arguments = [Expr.C(7, 64), Expr.C(0, 64)],
+            Sources = [Storage.Gpr(0), Storage.Gpr(1)],
+        };
+        var ok = AnalyzeFolded(f, entry, [single, three], caller, [callWithTwoSlots, new Return(0x14)], out var bindingOk, out var shapeOk);
+        check.True(shapeOk.HasMixedAbi && shapeOk.Signature is null && shapeOk.CandidateForms.Count == 2,
+            "不同 ABI 折叠候选保留 CandidateForms 且公共签名为空");
+        check.True(ok && bindingOk.Method?.Method == single && !bindingOk.FoldedAmbiguous && bindingOk.SurvivingCandidates?.Count == 1,
+            "混合 ABI 折叠调用逐候选检查实参定义，淘汰缺参候选后保留唯一合法目标");
+
+        // 只传入 0 个实参：两个候选都因缺少必需实参而被淘汰。
+        var callNoArgs = new Call(0x10, CallKind.Direct, Expr.C(entry, 64));
+        AnalyzeFolded(f, entry, [single, three], caller, [callNoArgs, new Return(0x14)], out var bindingFail, out _);
+        check.True(bindingFail.Method is null && bindingFail.SurvivingCandidates is null && !bindingFail.FoldedAmbiguous,
+            "全部混合 ABI 候选实参均未定义时不选出目标");
+    }
+
+    private static void ClassInitStrictDominance(Assertions check)
+    {
+        var f = BuildFixture();
+        const ulong entry = 0x4100;
+        var needsInit = f.AddType("Tests.dll", "NeedsInit", TypeAttributes.Public);
+        f.AddMethod(needsInit, ".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName,
+            f.Void, 0x06000010);
+        var noInit = f.AddType("Tests.dll", "NoInit", TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
+        var callerOwner = f.AddType("Tests.dll", "InitCaller", TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
+
+        // 让需要类初始化的候选拥有更靠前的 token，验证即便按决胜序靠前也会在未支配时被类初始化规则淘汰。
+        var candNeeds = f.AddMethod(needsInit, "Work", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000011);
+        var candClean = f.AddMethod(noInit, "Work", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000012);
+        var extCaller = f.AddMethod(callerOwner, "External", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000013);
+        var sameOwnerCaller = f.AddMethod(needsInit, "Inside", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000014);
+
+        var needsRef = new DefinitionRef(needsInit, []);
+        Call MakeCall(ulong addr) => new(addr, CallKind.Direct, Expr.C(entry, 64))
+        {
+            Arguments = [Expr.C(0, 64)],
+            Sources = [Storage.Gpr(0)],
+        };
+
+        // 1) 仅有纯 Class 元数据符号引用（不触发类初始化）-> NeedsInit 被淘汰，选 NoInit。
+        var metaV = new Variable(Storage.Gpr(10), 1);
+        var pureMetaCall = MakeCall(0x20);
+        AnalyzeFolded(f, entry, [candNeeds, candClean], extCaller,
+            [new Define(0x10, metaV, new Symbol(SymbolKind.Class, needsRef)), pureMetaCall, new Return(0x24)],
+            out var pureMetaBinding, out _);
+        check.True(pureMetaBinding.Method?.Method == candClean && pureMetaBinding.SurvivingCandidates?.Count == 1,
+            "纯 Class 元数据引用不构成类初始化证据，需要类初始化的候选被淘汰");
+
+        // 2) RunClassConstructor 出现在折叠调用之后 -> 不严格支配，NeedsInit 仍被淘汰。
+        var postInitCall = MakeCall(0x10);
+        AnalyzeFolded(f, entry, [candNeeds, candClean], extCaller,
+            [postInitCall, new Call(0x20, CallKind.Direct, Expr.C(0, 64)) { Op = new RuntimeOp(OpKind.RunClassConstructor, needsRef) }, new Return(0x24)],
+            out var postInitBinding, out _);
+        check.True(postInitBinding.Method?.Method == candClean && postInitBinding.SurvivingCandidates?.Count == 1,
+            "折叠调用之后的 RunClassConstructor 不满足严格支配，不作为类初始化依据");
+
+        // 3) RunClassConstructor 在前置支配块内 -> NeedsInit 与 NoInit 同时存活，按 token 决胜选 NeedsInit。
+        var domCall = MakeCall(0x30);
+        var b0 = new Block(0) { End = 0x20, Statements = [
+            new Call(0x10, CallKind.Direct, Expr.C(0, 64)) { Op = new RuntimeOp(OpKind.RunClassConstructor, needsRef) },
+            new Jump(0x18, 1),
+        ] };
+        var b1 = new Block(1) { End = 0x40, Statements = [domCall, new Return(0x34)] };
+        MachineFunction.AddEdge(b0, b1);
+        AnalyzeFoldedBlocks(f, entry, [candNeeds, candClean], extCaller, [b0, b1], domCall, out var domBinding, out var oracleDom, out _);
+        var tieBroken = oracleDom.ResolveWithFoldedTieBreak(domCall);
+        check.True(domBinding.Method is null && domBinding.SurvivingCandidates?.Count == 2
+            && tieBroken.Method?.Method == candNeeds && tieBroken.FoldedAmbiguous,
+            "前驱块严格支配的 RunClassConstructor 使有静态构造的候选存活并在决胜时按序胜出");
+
+        // 4) 调用者本身属于 NeedsInit：入口即完成自身类初始化 -> NeedsInit 存活。
+        var insideCall = MakeCall(0x20);
+        AnalyzeFolded(f, entry, [candNeeds, candClean], sameOwnerCaller,
+            [insideCall, new Return(0x24)], out var insideBinding, out _);
+        check.True(insideBinding.Method is null && insideBinding.SurvivingCandidates?.Count == 2,
+            "调用者隶属精确初始化同一类型时入口即已完成类初始化，该类型候选存活");
+    }
+
+    private static void NarrowReturnAndPointerDereference(Assertions check)
+    {
+        var f = BuildFixture();
+        var t = f.AddType("Tests.dll", "Returns", TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
+        var caller = f.AddMethod(t, "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Int32, 0x06000020);
+
+        // A) 窄返回（Byte）与宽返回（Int32）：宽读取淘汰 Byte，显式 8 位截断/掩码允许 Byte 存活。
+        const ulong retEntry = 0x4200;
+        var retByte = f.AddMethod(t, "RetByte", MethodAttributes.Public | MethodAttributes.Static, f.Byte, 0x06000021);
+        var retInt = f.AddMethod(t, "RetInt", MethodAttributes.Public | MethodAttributes.Static, f.Int32, 0x06000022);
+        var r0 = new Variable(Storage.Gpr(0), 1);
+
+        Call MakeRetCall() => new(0x10, CallKind.Direct, Expr.C(retEntry, 64))
+        {
+            Arguments = [Expr.C(0, 64)],
+            Sources = [Storage.Gpr(0)],
+            Results = [Storage.Gpr(0)],
+            Defines = [r0],
+        };
+
+        var wideUseCall = MakeRetCall();
+        var wideOut = new Variable(Storage.Gpr(1), 1);
+        AnalyzeFolded(f, retEntry, [retByte, retInt], caller,
+            [wideUseCall, new Define(0x14, wideOut, new Ir.Convert(ConvKind.ZeroExtend, new Binary(BinOp.Add, new Ir.Convert(ConvKind.Truncate, new Use(r0, 64), 32), Expr.C(1, 32), 32), 64)), new Return(0x18) { Value = new Use(wideOut, 64) }],
+            out var wideBinding, out _);
+        check.True(wideBinding.Method?.Method == retInt && wideBinding.SurvivingCandidates?.Count == 1,
+            "32 位算术读取折叠返回值时淘汰窄返回候选 Byte，保留 Int32");
+
+        var maskedCall = MakeRetCall();
+        var maskedOut = new Variable(Storage.Gpr(1), 1);
+        AnalyzeFolded(f, retEntry, [retByte, retInt], caller,
+            [maskedCall, new Define(0x14, maskedOut, new Binary(BinOp.And, new Use(r0, 64), Expr.C(0xff, 64), 64)), new Return(0x18) { Value = new Use(maskedOut, 64) }],
+            out var maskedBinding, out _);
+        check.True(maskedBinding.Method is null && maskedBinding.SurvivingCandidates?.Count == 2,
+            "仅按 8 位掩码读取折叠返回值时窄返回候选 Byte 保留存活");
+
+        // B) 返回值被指针解引用：Int32 候选被淘汰，Object 候选唯一存活。
+        const ulong ptrEntry = 0x4300;
+        var retIntPtr = f.AddMethod(t, "RetIntPtr", MethodAttributes.Public | MethodAttributes.Static, f.Int32, 0x06000023);
+        var retObj = f.AddMethod(t, "RetObj", MethodAttributes.Public | MethodAttributes.Static, f.Object, 0x06000024);
+        var p0 = new Variable(Storage.Gpr(0), 2);
+        var pOut = new Variable(Storage.Gpr(1), 2);
+        var derefCall = new Call(0x10, CallKind.Direct, Expr.C(ptrEntry, 64))
+        {
+            Arguments = [Expr.C(0, 64)],
+            Sources = [Storage.Gpr(0)],
+            Results = [Storage.Gpr(0)],
+            Defines = [p0],
+        };
+        AnalyzeFolded(f, ptrEntry, [retIntPtr, retObj], caller,
+            [derefCall, new Define(0x14, pOut, new Load(new Use(p0, 64), 64)), new Return(0x18) { Value = new Use(pOut, 64) }],
+            out var derefBinding, out _);
+        check.True(derefBinding.Method?.Method == retObj && derefBinding.SurvivingCandidates?.Count == 1,
+            "返回值参与内存解引用时淘汰标量 Int32 候选，保留引用类型候选");
+    }
+
+    private static void MultiPendingChainAndTieBreak(Assertions check)
+    {
+        var f = BuildFixture();
+        var tA = f.AddType("A.dll", "Alpha", TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
+        var tZ = f.AddType("Z.dll", "Zeta", TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
+        var caller = f.AddMethod(tA, "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000001);
+
+        const ulong e1 = 0x4400;
+        const ulong e2 = 0x4500;
+        // c1 返回值流向 c2 的 64 位参数：即使 A.dll 的 RetByte token 更靠前，c2 按寄存器全宽读取会在决胜时跳过 RetByte（仅留 Z.dll 的 RetInt64）。
+        var c1Byte = f.AddMethod(tA, "GetByte", MethodAttributes.Public | MethodAttributes.Static, f.Byte, 0x06000002);
+        var c1Long = f.AddMethod(tZ, "GetInt64", MethodAttributes.Public | MethodAttributes.Static, f.Int64, 0x06000003);
+
+        var c2Z = f.AddMethod(tZ, "UseZ", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000004, f.Param("x", f.Int64));
+        var c2AHigh = f.AddMethod(tA, "UseHigh", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000020, f.Param("x", f.Int64));
+        var c2ALow = f.AddMethod(tA, "UseLow", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000010, f.Param("x", f.Int64));
+
+        var v1 = new Variable(Storage.Gpr(0), 1);
+        var c1 = new Call(0x10, CallKind.Direct, Expr.C(e1, 64))
+        {
+            Arguments = [Expr.C(0, 64)],
+            Sources = [Storage.Gpr(0)],
+            Results = [Storage.Gpr(0)],
+            Defines = [v1],
+        };
+        var c2 = new Call(0x20, CallKind.Direct, Expr.C(e2, 64))
+        {
+            Arguments = [new Use(v1, 64), Expr.C(0, 64)],
+            Sources = [Storage.Gpr(0), Storage.Gpr(1)],
+        };
+        var block = new Block(0) { End = 0x30, Statements = [c1, c2, new Return(0x24)] };
+        var function = new MachineFunction { Entry = 0, Range = new(0, 0x30, CodeRegion.Managed, default), Blocks = [block] };
+        var facts = f.BuildFacts(new Dictionary<ulong, MethodRef[]>
+        {
+            [e1] = [new(c1Byte, [], []), new(c1Long, [], [])],
+            [e2] = [new(c2Z, [], []), new(c2AHigh, [], []), new(c2ALow, [], [])],
+        });
+        var values = ValueModel.Build(function, new TestValueEnv());
+        var shapes = new CallShapes(facts, facts.Abi, (_, _) => false);
+        var oracle = new TypeOracle(f.Types, facts, new MethodRef(caller, [], []), shapes.Of, values);
+
+        var b1 = oracle.Binding(c1);
+        var tie1 = oracle.ResolveWithFoldedTieBreak(c1);
+        var b2 = oracle.Binding(c2);
+        var tie2 = oracle.ResolveWithFoldedTieBreak(c2);
+        check.True(b1.Method is null && b1.SurvivingCandidates?.Count == 2
+            && tie1.Method?.Method == c1Long && tie1.FoldedAmbiguous,
+            "待决链路决胜时按后继未决折叠调用的实参全宽读取约束跳过上游窄返回候选，避免决胜错选");
+        check.True(b2.Method is null && b2.SurvivingCandidates?.Count == 3
+            && tie2.Method?.Method == c2ALow && tie2.FoldedAmbiguous,
+            "收敛后仍存在多候选时按 (assembly, token) 升序决胜并保留模糊标记");
+    }
+
+    private static bool AnalyzeFolded(
+        Fixture f,
+        ulong entry,
+        MethodDef[] candidates,
+        MethodDef caller,
+        Stmt[] statements,
+        out CallBinding binding,
+        out CallShape shape)
+    {
+        var call = statements.OfType<Call>().First(c => c.Target is Const { Value: var v } && v == entry);
+        var block = new Block(0) { End = 0x40, Statements = [.. statements] };
+        var ok = AnalyzeFoldedBlocks(f, entry, candidates, caller, [block], call, out binding, out _, out var shapes);
+        shape = shapes.Of(call);
+        return ok;
+    }
+
+    private static bool AnalyzeFoldedBlocks(
+        Fixture f,
+        ulong entry,
+        MethodDef[] candidates,
+        MethodDef caller,
+        Block[] blocks,
+        Call call,
+        out CallBinding binding,
+        out TypeOracle oracle,
+        out CallShapes shapes)
+    {
+        var function = new MachineFunction { Entry = 0, Range = new(0, 0x100, CodeRegion.Managed, default), Blocks = [.. blocks] };
+        function.Renumber();
+        var facts = f.BuildFacts(new Dictionary<ulong, MethodRef[]>
+        {
+            [entry] = candidates.Select(c => new MethodRef(c, [], [])).ToArray(),
+        });
+        var values = ValueModel.Build(function, new TestValueEnv());
+        shapes = new CallShapes(facts, facts.Abi, (_, _) => false);
+        oracle = new TypeOracle(f.Types, facts, new MethodRef(caller, [], []), shapes.Of, values);
+        binding = oracle.Binding(call);
+        return binding.Method is not null;
+    }
+
+    private static Fixture BuildFixture() => new();
+
+    private sealed class TestValueEnv : IValueEnvironment
+    {
+        public Sym? Entry(SymTable syms, Storage storage) => null;
+        public Sym? CallResult(SymTable syms, Call call, int index, IReadOnlyList<Sym> arguments) => null;
+        public Sym? MetadataRead(SymTable syms, Sym address, int width) => null;
+    }
+
+    private sealed class TestLayouts : ITypeLayouts
+    {
+        private readonly Dictionary<string, (int Size, int Alignment)> sizes = new(StringComparer.Ordinal)
+        {
+            ["Void"] = (0, 1), ["Boolean"] = (1, 1), ["Char"] = (2, 2), ["SByte"] = (1, 1), ["Byte"] = (1, 1),
+            ["Int16"] = (2, 2), ["UInt16"] = (2, 2), ["Int32"] = (4, 4), ["UInt32"] = (4, 4),
+            ["Int64"] = (8, 8), ["UInt64"] = (8, 8), ["Single"] = (4, 4), ["Double"] = (8, 8),
+            ["IntPtr"] = (8, 8), ["UIntPtr"] = (8, 8),
+        };
+
+        public TypeLayout? Of(DefinitionRef type) => null;
+        public (int Size, int Alignment) SizeAndAlignment(TypeRef type) => TrySizeAndAlignment(type) ?? (8, 8);
+        public (int Size, int Alignment)? TrySizeAndAlignment(TypeRef type) =>
+            type is DefinitionRef d && sizes.TryGetValue(d.Definition.Name, out var s) ? s : (8, 8);
+    }
+
+    private sealed class Fixture
+    {
+        private readonly ProgramModel baseModel;
+        private readonly List<TypeDef> types;
+        private readonly List<MethodDef> methods;
+        private readonly Dictionary<string, AssemblyDef> assemblies;
+
+        public Fixture()
+        {
+            var built = RuleCheckModel.Build(false);
+            baseModel = built.Model;
+            types = baseModel.Types.ToList();
+            methods = baseModel.Methods.ToList();
+            assemblies = baseModel.Assemblies.ToDictionary(a => a.Name, StringComparer.Ordinal);
+            Void = new PrimitiveRef("void");
+            Byte = new DefinitionRef(types.First(t => t.Name == "Byte"), []);
+            Int32 = new DefinitionRef(types.First(t => t.Name == "Int32"), []);
+            Int64 = new DefinitionRef(types.First(t => t.Name == "Int64"), []);
+            Object = new DefinitionRef(types.First(t => t.Name == "Object"), []);
+            Model = baseModel;
+            Types = new ManagedTypes(Model, new TestLayouts());
+        }
+
+        public TypeRef Void { get; }
+        public TypeRef Byte { get; }
+        public TypeRef Int32 { get; }
+        public TypeRef Int64 { get; }
+        public TypeRef Object { get; }
+        public ProgramModel Model { get; private set; }
+        public ManagedTypes Types { get; private set; }
+
+        public TypeDef AddType(string assembly, string name, TypeAttributes attributes)
+        {
+            if (!assemblies.TryGetValue(assembly, out var asm))
+            {
+                asm = new AssemblyDef
+                {
+                    Name = assembly, AssemblyName = Path.GetFileNameWithoutExtension(assembly),
+                    Version = new Version(1, 0, 0, 0), Culture = "", PublicKey = [], Types = [],
+                };
+                assemblies[assembly] = asm;
+            }
+            var type = new TypeDef
+            {
+                Index = types.Count, Assembly = assembly, Namespace = "Tests", Name = name, Token = 0x02000001u + (uint)types.Count,
+                Attributes = attributes, IsValueType = false, IsEnum = false,
+                BaseType = Object,
+            };
+            types.Add(type);
+            asm.Types = [.. asm.Types, type];
+            RebuildModel();
+            return type;
+        }
+
+        public MethodDef AddMethod(TypeDef owner, string name, MethodAttributes attributes, TypeRef returnType, uint token, params ParameterDef[] parameters)
+        {
+            var method = new MethodDef
+            {
+                Index = methods.Count, Owner = owner, Name = name, Token = token,
+                Attributes = attributes, ImplAttributes = 0, Slot = -1, ReturnType = returnType, Parameters = parameters,
+            };
+            methods.Add(method);
+            owner.Methods = [.. owner.Methods, method];
+            RebuildModel();
+            return method;
+        }
+
+        public ParameterDef Param(string name, TypeRef type) => new(name, type, 0, null, false);
+
+        public ProgramFacts BuildFacts(Dictionary<ulong, MethodRef[]> entriesByAddress)
+        {
+            var layout = RuntimeLayoutTable.Get(TargetAbi.Itanium);
+            var byAddress = entriesByAddress.ToDictionary(
+                kv => kv.Key,
+                kv => kv.Value.Select((m, i) => new CodeEntry(kv.Key, EntryKind.Method, m, i, null)).ToArray());
+            var allEntries = byAddress.Values.SelectMany(x => x).ToArray();
+            return new ProgramFacts(new BaseFacts
+            {
+                Model = Model,
+                RuntimeLayout = layout,
+                Abi = new ManagedAbi(new TestLayouts(), layout),
+                Registrations = new Registrations
+                {
+                    CodeRegistration = 0, MetadataRegistration = 0,
+                    Entries = allEntries, ByAddress = byAddress,
+                    Rgctx = new Dictionary<(string, uint), RgctxEntry[]>(),
+                    MetadataUsageSlots = [], TypePointers = new Dictionary<ulong, int>(), InvokerOf = new Dictionary<MethodDef, int>(),
+                },
+            });
+        }
+
+        private void RebuildModel()
+        {
+            Model = new ProgramModel
+            {
+                Image = baseModel.Image, MetadataVersion = baseModel.MetadataVersion,
+                Assemblies = assemblies.Values.ToArray(), Types = types, Methods = methods, Fields = baseModel.Fields,
+                RuntimeTypes = baseModel.RuntimeTypes, MethodSpecs = baseModel.MethodSpecs,
+                FieldRefs = baseModel.FieldRefs, StringLiterals = baseModel.StringLiterals, Code = baseModel.Code,
+            };
+            Types = new ManagedTypes(Model, new TestLayouts());
+        }
+    }
+}

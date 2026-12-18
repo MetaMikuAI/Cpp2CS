@@ -10,6 +10,7 @@ internal sealed class TypeSolution
     private const int MaxRounds = 64;
     private readonly List<IReadOnlyDictionary<PhiSym, TypeRef?>> history = [];
     public IReadOnlyDictionary<PhiSym, TypeRef?> Types { get; private set; } = new Dictionary<PhiSym, TypeRef?>();
+    public int Revision => history.Count;
 
     public TypeSolveState Accept(Dictionary<PhiSym, TypeRef?> next)
     {

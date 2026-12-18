@@ -38,7 +38,9 @@ internal sealed class CallMemoryEffects(Func<Call, CallShape> shapes, IManagedAb
     {
         var shape = shapes(call);
         if (call.Op is { Kind: not (OpKind.Import or OpKind.Export) } && shape.IsRuntime) return 0;
-        return shape.Signature?.StackSize ?? (settled ? 0 : null);
+        if (shape.Signature is { } signature) return signature.StackSize;
+        if (shape.HasMixedAbi) return shape.CandidateForms.Where(f => f.Signature is not null).Max(f => f.Signature!.StackSize);
+        return settled ? 0 : null;
     }
 
     public int StackReadOffset(Call call)
