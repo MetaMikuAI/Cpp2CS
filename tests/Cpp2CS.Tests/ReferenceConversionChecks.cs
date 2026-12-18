@@ -140,6 +140,45 @@ internal static class ReferenceConversionChecks
         check.True(badIl.All(i => i.OpCode != OpCodes.Castclass), "没有成功类型检查支配的基类到具体类不补 castclass");
         negative.Add((badReturn, "无类型检查支配的基类到具体类"));
 
+        var intType = fixture.Types.Int32;
+        var guard = new LocalValue(new Variable(Storage.Temp(2), 2), intType, 32);
+        var selectBody = new ManagedBody(new MethodRef(referenceView, [], []), [
+            new ManagedBlock(0, [
+                new ManagedAssignment(0, flag, isDerived),
+                new ManagedBranch(4, flag,
+                    new ManagedEdge(8, [new ManagedCopy(guard, new ConstantValue(1, intType, 32))]),
+                    new ManagedEdge(8, [new ManagedCopy(guard, new ConstantValue(0, intType, 32))])),
+            ]),
+            new ManagedBlock(8, [
+                new ManagedReturn(8, new ChoiceValue(
+                    new ComparisonValue(Cond.Ne, guard, new ConstantValue(0, intType, 32), booleanType),
+                    new ArgumentValue(0, baseType, 64),
+                    new ConstantValue(0, baseType, 64),
+                    baseType, 64)),
+            ]),
+        ]);
+        var narrowedSelect = ReferenceViews.Run(selectBody, fixture.Types);
+        check.True(narrowedSelect.Blocks[1].Statements[0] is ManagedReturn { Value: ChoiceValue { Type: var narrowedType, True: CheckedCastValue } }
+            && narrowedType.Equals(derivedType), "经边拷贝 0/1 标记关联条件的选择表达式在真分支补 castclass");
+        var badGuardBody = new ManagedBody(new MethodRef(badReturn, [], []), [
+            new ManagedBlock(0, [
+                new ManagedAssignment(0, flag, isDerived),
+                new ManagedBranch(4, flag,
+                    new ManagedEdge(8, [new ManagedCopy(guard, new ConstantValue(1, intType, 32))]),
+                    new ManagedEdge(8, [new ManagedCopy(guard, new ConstantValue(1, intType, 32))])),
+            ]),
+            new ManagedBlock(8, [
+                new ManagedReturn(8, new ChoiceValue(
+                    new ComparisonValue(Cond.Ne, guard, new ConstantValue(0, intType, 32), booleanType),
+                    new ArgumentValue(0, baseType, 64),
+                    new ConstantValue(0, baseType, 64),
+                    baseType, 64)),
+            ]),
+        ]);
+        var unnarrowed = ReferenceViews.Run(badGuardBody, fixture.Types);
+        check.True(unnarrowed.Blocks[1].Statements[0] is ManagedReturn { Value: ChoiceValue { True: ArgumentValue } },
+            "反例：两边都赋同一标记值时不把选择分支精化为派生类");
+
         // 第 2 类：object / 引用到泛型参数 T 写出 unbox.any T；同类型不转换。
         var toT = fixture.Methods["ToT"];
         var toTIl = Emit(toT, Body(toT, new ManagedReturn(0, new ArgumentValue(0, objectType, 64))));
