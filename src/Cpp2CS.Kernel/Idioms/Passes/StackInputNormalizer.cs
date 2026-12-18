@@ -29,6 +29,7 @@ internal static class StackInputNormalizer
             foreach (var offset in candidates.Keys.Where(o => slots.GetValueOrDefault(o) != candidates[o]).ToArray()) candidates.Remove(offset);
         }
         if (candidates.Count == 0) return false;
+        var incomingBase = abi.Convention.IncomingStackArgumentOffset(abi.DataLayout);
         var statements = function.Blocks.SelectMany(b => b.Statements).ToArray();
         var aliases = new Dictionary<Variable, long>();
         long? Offset(Expr expression) => expression switch
@@ -51,7 +52,7 @@ internal static class StackInputNormalizer
         void Visit(Expr expression)
         {
             if (expression is Load load && Offset(load.Address) is not null) return;
-            if (Offset(expression) is { } at) { if (at >= 0) escaped.Add(at); return; }
+            if (Offset(expression) is { } at) { if (at >= incomingBase) escaped.Add(at - incomingBase); return; }
             foreach (var child in ExprMap.Children(expression)) Visit(child);
         }
         foreach (var statement in statements)
@@ -59,7 +60,8 @@ internal static class StackInputNormalizer
             if (statement is Define define && aliases.ContainsKey(define.Target)) continue;
             if (statement is Store store && Offset(store.Target) is { } at)
             {
-                foreach (var offset in candidates.Keys.Where(o => at < o + candidates[o] / 8 && o < at + store.Value.Width / 8).ToArray())
+                var argAt = at - incomingBase;
+                foreach (var offset in candidates.Keys.Where(o => argAt < o + candidates[o] / 8 && o < argAt + store.Value.Width / 8).ToArray())
                 {
                     if (!writes.TryGetValue(offset, out var list)) writes.Add(offset, list = []);
                     list.Add(store);
@@ -83,19 +85,21 @@ internal static class StackInputNormalizer
                 && stores.All(s => !entryIndices.TryGetValue(s, out var index) || index > statementIndex);
         Expr? Map(Expr expression)
         {
-            if (expression is not Load load || Offset(load.Address) is not { } at || at < 0 || at > int.MaxValue)
+            if (expression is not Load load || Offset(load.Address) is not { } at)
                 return null;
+            var argAt = at - incomingBase;
+            if (argAt < 0 || argAt > int.MaxValue) return null;
             foreach (var (offset, width) in candidates)
-                if (Available(offset) && at >= offset && at + load.Width / 8 <= offset + width / 8)
+                if (Available(offset) && argAt >= offset && argAt + load.Width / 8 <= offset + width / 8)
                 {
                     promoted.Add(offset);
                     var whole = new Use(new Variable(Storage.Slot(offset), 0), width);
-                    return at == offset && load.Width == width ? whole : new Extract(whole, checked((int)(at - offset) * 8), load.Width);
+                    return argAt == offset && load.Width == width ? whole : new Extract(whole, checked((int)(argAt - offset) * 8), load.Width);
                 }
             var parts = new List<(int Offset, int Width)>();
             for (var covered = 0; covered < load.Width;)
             {
-                var offset = checked((int)at + covered / 8);
+                var offset = checked((int)argAt + covered / 8);
                 if (!Available(offset) || !candidates.TryGetValue(offset, out var width) || covered + width > load.Width)
                     return null;
                 parts.Add((offset, width));
@@ -107,7 +111,7 @@ internal static class StackInputNormalizer
             {
                 promoted.Add(part.Offset);
                 var value = new Use(new Variable(Storage.Slot(part.Offset), 0), part.Width);
-                result = parts.Count == 1 ? value : new Insert(result, value, checked((int)(part.Offset - at) * 8));
+                result = parts.Count == 1 ? value : new Insert(result, value, checked((int)(part.Offset - argAt) * 8));
             }
             return result;
         }

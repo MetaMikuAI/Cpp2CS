@@ -98,6 +98,32 @@ internal sealed class MethodEnvironment(MethodRef method, MachineSignature signa
             ? syms.Entity(new Symbol(SymbolKind.Method, method)) : null;
     }
 
+    public Sym Frame(SymTable syms, long frameOffset)
+    {
+        var (space, offset) = ResolveFrame(signature, shapes.Abi, frameOffset);
+        return syms.Local(space, offset);
+    }
+
+    internal static (LocalSpace Space, long Offset) ResolveFrame(MachineSignature signature, IManagedAbi abi, long frameOffset)
+    {
+        if (abi.Convention.IncomingStackParametersPrivate)
+        {
+            var incomingBase = abi.Convention.IncomingStackArgumentOffset(abi.DataLayout);
+            foreach (var arg in signature.Arguments)
+            {
+                if (!IsPrivateStackValueParameter(arg)) continue;
+                var start = incomingBase + arg.Pieces.Min(p => (long)p.Register.Index);
+                if (frameOffset >= start && frameOffset < start + arg.Size)
+                    return (LocalSpace.Copy(arg.Index), frameOffset - start);
+            }
+        }
+        return (LocalSpace.Frame, frameOffset);
+    }
+
+    internal static bool IsPrivateStackValueParameter(MachineValue value) =>
+        value.Transfer == Transfer.Value && value.Size > 0
+        && value.Pieces.Length > 0 && value.Pieces.All(p => p.Register.Bank == Bank.Stack);
+
     /// <summary>单元的入口内容：栈传入的实参、实参副本的对应字节，其余未定义。</summary>
     private Sym Initial(SymTable syms, Cell cell)
     {
@@ -105,6 +131,8 @@ internal sealed class MethodEnvironment(MethodRef method, MachineSignature signa
         if (cell.Space.Kind == LocalKind.Argument && signature.Arguments.FirstOrDefault(a => a.Index == cell.Space.Argument) is { Size: > 0 } copy)
             return Bytes(syms, cell, syms.Arg(copy.Index, copy.Size * 8), 0);
         if (cell.Space == LocalSpace.Frame)
+        {
+            var incomingBase = shapes.Convention.IncomingStackArgumentOffset(shapes.Facts.Abi.DataLayout);
             foreach (var value in signature.Arguments)
                 foreach (var piece in value.Pieces.Where(p => p.Register.Bank == Bank.Stack))
                 {
@@ -113,10 +141,11 @@ internal sealed class MethodEnvironment(MethodRef method, MachineSignature signa
                         : syms.Local(LocalSpace.Copy(value.Index), 0);
                     for (var b = 0; b < content.Width / 8; b++)
                     {
-                        var at = piece.Register.Index + b - cell.Start;
+                        var at = incomingBase + piece.Register.Index + b - cell.Start;
                         if (at >= 0 && at < cell.Size) bytes[at] = syms.Slice(content, b * 8, 8);
                     }
                 }
+        }
         return syms.Concat(bytes.Select(b => b ?? syms.Undef(8)));
     }
 

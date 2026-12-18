@@ -25,6 +25,7 @@ internal sealed partial class BodyBuilder
     private readonly ManagedTypes types;
     private readonly ValueModel values;
     private readonly Dictionary<Sym, LocalValue> locals = [];
+    private readonly Dictionary<int, LocalValue> argumentCopyLocals = [];
     private readonly HashSet<ReadSym> materialized = [];
     private readonly HashSet<PhiSym> phis = [];
     private readonly List<RecoveryHole> holes = [];
@@ -180,6 +181,21 @@ internal sealed partial class BodyBuilder
             .OfType<LocalValue>().Select(l => l.Variable).ToHashSet();
         foreach (var block in blocks)
             ((List<ManagedStatement>)block.Statements).RemoveAll(s => omissibleReads.Contains(s) && s is ManagedAssignment a && !readLocals.Contains(a.Target.Variable));
+        if (argumentCopyLocals.Count > 0 && blocks.Count > 0)
+        {
+            var initCopies = argumentCopyLocals.OrderBy(p => p.Key)
+                .Select(p => (ManagedStatement)new ManagedAssignment(analysis.Function.Entry, p.Value,
+                    new ArgumentValue(p.Key, p.Value.Type, Width(p.Value.Type))))
+                .ToList();
+            if (order[0].Predecessors.Count == 0)
+                ((List<ManagedStatement>)blocks[0].Statements).InsertRange(0, initCopies);
+            else
+            {
+                var prologueLabel = blocks.Max(b => b.Address) + 1;
+                initCopies.Add(new ManagedJump(analysis.Function.Entry, new ManagedEdge(blocks[0].Address, [])));
+                blocks.Insert(0, new ManagedBlock(prologueLabel, initCopies));
+            }
+        }
         foreach (var (result, _) in constructions.Where(p => !locals.ContainsKey(p.Key)))
             holes.Add(new RecoveryHole(result.Site.Address, "构造 分配后没有构造函数调用"));
         // 合成调用不许指向当前正在恢复的方法自身：运行时操作或机器指令合成的 C# 调用不是原生调用事件。

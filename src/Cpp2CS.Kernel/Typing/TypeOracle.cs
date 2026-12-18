@@ -713,6 +713,9 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             }
             root ??= term;
         }
+        if (root is LocalSym { Space.Kind: LocalKind.Frame } frame && index is null
+            && values.Environment.Frame(values.Syms, frame.Offset + offset) is LocalSym { Space.Kind: not LocalKind.Frame } mapped)
+            return (mapped, 0, null, 0);
         return (root ?? address, offset, index, scale);
 
         (Sym Index, int Scale) Combine(Sym left, int leftScale, Sym right, int rightScale)

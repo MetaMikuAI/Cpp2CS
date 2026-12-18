@@ -57,9 +57,10 @@ internal sealed class MemoryPromotion
         if (signature.Return is { Transfer: Transfer.ResultBuffer } result && result.Pieces[0].Register.Bank == Bank.Gpr)
             pointers[result.Pieces[0].Register] = LocalSpace.Result;
         // 实参副本的指针经栈槽传入：槽里的 64 位值就是副本地址，只要函数不改写这个槽。
+        var incomingBase = abi.Convention.IncomingStackArgumentOffset(abi.DataLayout);
         foreach (var value in signature.Arguments.Where(a => a.Transfer == Transfer.Copy && a.Pieces[0].Register.Bank == Bank.Stack))
         {
-            var slot = (long)value.Pieces[0].Register.Index;
+            var slot = incomingBase + (long)value.Pieces[0].Register.Index;
             if (!WritesFrame(slot, 8)) stackPointers[slot] = LocalSpace.Copy(value.Index);
         }
     }
@@ -107,8 +108,14 @@ internal sealed class MemoryPromotion
 
     // ---- 地址 ----
 
-    /// <summary>局部地址：帧地址、副本或结果缓冲区指针的入口值，加常量。</summary>
+    /// <summary>局部地址：帧地址、副本或结果缓冲区指针的入口值，加常量；私有栈传递的值参数映射到对应的参数副本空间。</summary>
     private (LocalSpace Space, long Offset)? Resolve(Expr expression, int depth = 0)
+    {
+        if (ResolveRaw(expression, depth) is not var (space, offset)) return null;
+        return space == LocalSpace.Frame ? MethodEnvironment.ResolveFrame(signature, abi, offset) : (space, offset);
+    }
+
+    private (LocalSpace Space, long Offset)? ResolveRaw(Expr expression, int depth = 0)
     {
         if (depth > 16) return null;
         return expression switch
@@ -118,9 +125,9 @@ internal sealed class MemoryPromotion
             Entry { Storage: var s } when pointers.TryGetValue(s, out var space) => (space, 0),
             Load { Address: FrameAddress slot, Width: 64 } when stackPointers.TryGetValue(slot.Offset, out var space) => (space, 0),
             Use { Variable: { Version: 0 } v } when pointers.TryGetValue(v.Storage, out var space) => (space, 0),
-            Use { Variable: var v, Width: 64 } when definitions.TryGetValue(v, out var value) => Resolve(value, depth + 1),
-            Binary { Op: BinOp.Add, Right: Const c } b when Resolve(b.Left, depth + 1) is var (space, offset) => (space, offset + unchecked((long)c.Value)),
-            Binary { Op: BinOp.Sub, Right: Const c } b when Resolve(b.Left, depth + 1) is var (space, offset) => (space, offset - unchecked((long)c.Value)),
+            Use { Variable: var v, Width: 64 } when definitions.TryGetValue(v, out var value) => ResolveRaw(value, depth + 1),
+            Binary { Op: BinOp.Add, Right: Const c } b when ResolveRaw(b.Left, depth + 1) is var (space, offset) => (space, offset + unchecked((long)c.Value)),
+            Binary { Op: BinOp.Sub, Right: Const c } b when ResolveRaw(b.Left, depth + 1) is var (space, offset) => (space, offset - unchecked((long)c.Value)),
             _ => null,
         };
     }
@@ -167,9 +174,10 @@ internal sealed class MemoryPromotion
         return new MemoryLayout(cells);
     }
 
-    /// <summary>空间所代表对象的字节数；范围不由访问决定的空间（实参副本、结果缓冲区）才有。</summary>
+    /// <summary>空间所代表对象的字节数；范围不由访问决定的空间（实参副本、私有栈传值参数、结果缓冲区）才有。</summary>
     private int ObjectSize(LocalSpace space) => space.Kind == LocalKind.Argument
-        ? signature.Arguments.FirstOrDefault(a => a.Index == space.Argument && a.Transfer == Transfer.Copy)?.Size ?? 0
+        ? signature.Arguments.FirstOrDefault(a => a.Index == space.Argument
+            && (a.Transfer == Transfer.Copy || abi.Convention.IncomingStackParametersPrivate && MethodEnvironment.IsPrivateStackValueParameter(a)))?.Size ?? 0
         : space == LocalSpace.Result ? signature.Return?.Size ?? 0 : 0;
 
     private static Cell Make(int id, LocalSpace space, long start, long end, string? escape) =>
@@ -276,13 +284,14 @@ internal sealed class MemoryPromotion
         }
         if (call.StackPointer is { } sp && Resolve(sp) is (LocalSpace { Kind: LocalKind.Frame }, var spOffset))
         {
+            var argBase = abi.Convention.CallStackArgumentOffset(abi.DataLayout, call.Kind is CallKind.Tail or CallKind.TailIndirect);
             foreach (var value in callee.Arguments.Where(a => a.Transfer == Transfer.Value))
                 foreach (var piece in value.Pieces.Where(p => p.Register.Bank == Bank.Stack))
                     effects.Add(new(-1, value.Index, MethodEnvironment.ValueWidth(value), piece.Offset * 8, LocalSpace.Frame,
-                        spOffset + piece.Register.Index, piece.Width / 8, MemoryAccess.Read));
+                        spOffset + argBase + piece.Register.Index, piece.Width / 8, MemoryAccess.Read));
             // 栈上传递的隐藏 MethodInfo：共享泛型代码的调用由它指名确切实例。
             if (callee.MethodInfo is { Register.Bank: Bank.Stack } info)
-                effects.Add(new(-1, MachineSignature.MethodInfoIndex, 64, 0, LocalSpace.Frame, spOffset + info.Register.Index, 8, MemoryAccess.Read));
+                effects.Add(new(-1, MachineSignature.MethodInfoIndex, 64, 0, LocalSpace.Frame, spOffset + argBase + info.Register.Index, 8, MemoryAccess.Read));
         }
         return effects;
     }

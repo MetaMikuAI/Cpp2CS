@@ -1,6 +1,11 @@
+using System.Reflection;
 using Cpp2CS.Facts;
+using Cpp2CS.Idioms;
 using Cpp2CS.Ir;
 using Cpp2CS.Machine.Flow;
+using Cpp2CS.Machine.Storage;
+using Cpp2CS.Recovery;
+using Cpp2CS.Recovery.Memory;
 
 namespace Cpp2CS.Tests;
 
@@ -41,6 +46,7 @@ internal static class ContractChecks
         CheckHelperContracts(check);
         CheckExceptionContract(check);
         CheckNativeContracts(check);
+        CheckStackArgumentOffsets(check);
         FlowChecks.Run(check);
         ValueTypeCallChecks.Run(check);
         ReferenceConversionChecks.Run(check);
@@ -463,5 +469,120 @@ internal static class ContractChecks
         var defaults = new BaseFacts();
         check.True(defaults.Patterns is NullNativeCodePatterns && defaults.ShapeEvidence is NullNativeShapeEvidence && defaults.Exceptions is StandardExceptionContract,
             "事实默认使用空前端合同与标准异常合同");
+    }
+
+    private sealed class StackTestLayouts : ITypeLayouts
+    {
+        private readonly Dictionary<TypeDef, TypeLayout> layouts = [];
+        private readonly Dictionary<TypeDef, (int Size, int Alignment)> primitives = [];
+        public void Primitive(TypeDef type, int size) => primitives[type] = (size, Math.Min(size, 8));
+        public void Struct(TypeDef owner, int size, int alignment) =>
+            layouts[owner] = new TypeLayout
+            {
+                Type = new DefinitionRef(owner, []),
+                InstanceSize = TypeLayout.ObjectHeaderSize + size,
+                ActualSize = TypeLayout.ObjectHeaderSize + size,
+                MinimumAlignment = alignment,
+                HasReferences = false,
+                Fields = [],
+                Statics = [],
+                StaticSize = 0,
+                ThreadStatics = [],
+                FromMetadata = true,
+            };
+        public TypeLayout? Of(DefinitionRef type) => layouts.GetValueOrDefault(type.Definition);
+        public (int Size, int Alignment) SizeAndAlignment(TypeRef type) =>
+            TrySizeAndAlignment(type) ?? (8, 8);
+        public (int Size, int Alignment)? TrySizeAndAlignment(TypeRef type) => type switch
+        {
+            DefinitionRef d when primitives.TryGetValue(d.Definition, out var p) => p,
+            DefinitionRef d when layouts.TryGetValue(d.Definition, out var l) => (l.ActualSize - TypeLayout.ObjectHeaderSize, l.MinimumAlignment),
+            _ => null,
+        };
+    }
+
+    private sealed class TailStackCallEffects(int offset, int size) : IFrameCallEffects
+    {
+        public ArgumentUse Argument(Call call, int index) => ArgumentUse.Unknown;
+        public bool WritesEscaped(Call call) => true;
+        public int? StackRead(Call call) => size;
+        public int StackReadOffset(Call call) => offset;
+    }
+
+    private static void CheckStackArgumentOffsets(Assertions check)
+    {
+        var int64Type = new TypeDef
+        {
+            Index = 1, Assembly = "mscorlib.dll", Namespace = "System", Name = "Int64", Token = 0,
+            Attributes = TypeAttributes.Public | TypeAttributes.Sealed, IsValueType = true, IsEnum = false,
+        };
+        var bigStructType = new TypeDef
+        {
+            Index = 2, Assembly = "Tests.dll", Namespace = "Tests", Name = "ThreeLongs", Token = 0,
+            Attributes = TypeAttributes.Public | TypeAttributes.SequentialLayout | TypeAttributes.Sealed, IsValueType = true, IsEnum = false,
+        };
+        var layouts = new StackTestLayouts();
+        layouts.Primitive(int64Type, 8);
+        layouts.Struct(bigStructType, 24, 8);
+
+        var abi = new Cpp2CS.Front.X64.SysVManagedAbi(layouts, TargetDataLayout.ElfX64, Cpp2CS.Front.X64.X64Machine.CreateSysVConvention());
+        var bigRef = new DefinitionRef(bigStructType, []);
+        var int64Ref = new DefinitionRef(int64Type, []);
+        var sig = new AbiSignature(null, [new AbiValue(bigRef, Passing.Stack, [])], null, new AbiValue(int64Ref, Passing.Registers, []));
+
+        // 1. StackInputNormalizer 扣除 IncomingStackArgumentOffset(8)：[Frame+8..+32) 映射到 stk_0/8/10，[Frame+0] 返回地址槽不提升。
+        var fn = new MachineFunction
+        {
+            Entry = 0, Range = new(0, 0x20, CodeRegion.Managed, default),
+            Blocks = [new Block(0)
+            {
+                End = 0x20,
+                Statements =
+                [
+                    new Define(0, new Variable(Storage.Gpr(0), 1), new Load(new FrameAddress(8), 64)),
+                    new Define(4, new Variable(Storage.Gpr(1), 1), new Load(new FrameAddress(16), 64)),
+                    new Define(8, new Variable(Storage.Gpr(2), 1), new Load(new FrameAddress(24), 64)),
+                    new Define(12, new Variable(Storage.Gpr(3), 1), new Load(new FrameAddress(0), 64)),
+                    new Return(16),
+                ],
+            }],
+        };
+        var promoted = StackInputNormalizer.Run(fn, abi, [sig], out _);
+        var defines = fn.Blocks[0].Statements.OfType<Define>().ToArray();
+        check.True(promoted
+            && defines[0].Value is Use { Variable.Storage: var s0 } && s0 == Storage.Slot(0)
+            && defines[1].Value is Use { Variable.Storage: var s1 } && s1 == Storage.Slot(8)
+            && defines[2].Value is Use { Variable.Storage: var s2 } && s2 == Storage.Slot(16)
+            && defines[3].Value is Load { Address: FrameAddress { Offset: 0 } },
+            "StackInputNormalizer 扣除返回地址偏移 8 映射栈参数并拒绝提升返回地址槽");
+
+        // 2. MethodEnvironment.ResolveFrame 把逃逸的栈值大结构体帧区间映射为 LocalSpace.Copy(param.Index)。
+        var machineSig = new MachineSignature(
+            [new MachineValue(0, bigRef, Transfer.Value, [new(Storage.Slot(0), 64, 0), new(Storage.Slot(8), 64, 8), new(Storage.Slot(16), 64, 16)], 24, MemoryAccess.Read)],
+            new MachineValue(MachineSignature.ReturnIndex, int64Ref, Transfer.Value, [new(Storage.Gpr(0), 64, 0)], 8, MemoryAccess.Write),
+            null,
+            24);
+        check.Equal((LocalSpace.Copy(0), 0L), MethodEnvironment.ResolveFrame(machineSig, abi, 8), "栈传值大结构体起点映射到 Copy(0)+0");
+        check.Equal((LocalSpace.Copy(0), 16L), MethodEnvironment.ResolveFrame(machineSig, abi, 24), "栈传值大结构体末片映射到 Copy(0)+16");
+        check.Equal((LocalSpace.Frame, 0L), MethodEnvironment.ResolveFrame(machineSig, abi, 0), "返回地址槽不映射到参数副本");
+        check.Equal((LocalSpace.Frame, 32L), MethodEnvironment.ResolveFrame(machineSig, abi, 32), "越过参数范围的帧偏移保持 Frame");
+
+        // 3. FrameModel.Unobserved 按 StackReadOffset + StackRead 判断尾调用栈读区间：保护 [sp+8..+16) 不被误判为未观察，不误保 [sp+0..+8)。
+        var tailFn = new MachineFunction
+        {
+            Entry = 0, Range = new(0, 0x20, CodeRegion.Managed, default),
+            Blocks = [new Block(0)
+            {
+                End = 0x20,
+                Statements =
+                [
+                    new Store(0, new FrameAddress(8), Expr.C(42, 64)),
+                    new Call(4, CallKind.Tail, Expr.C(0x1000, 64)) { StackPointer = new FrameAddress(0) },
+                ],
+            }],
+        };
+        var tailModel = new FrameModel(tailFn, new TailStackCallEffects(offset: 8, size: 8));
+        check.True(!tailModel.Unobserved(8, 8) && tailModel.Unobserved(0, 8),
+            "FrameModel 按尾调用 StackReadOffset 识别 [sp+8..+16) 被读取而不误保返回地址槽 [sp+0..+8)");
     }
 }

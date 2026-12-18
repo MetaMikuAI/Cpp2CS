@@ -16,6 +16,9 @@ public interface IValueEnvironment
 
     /// <summary>运行时元数据上的读取（地址为已知实体加常量）按事实得到的值；null 表示不是或没有依据。</summary>
     Sym? MetadataRead(SymTable syms, Sym address, int width);
+
+    /// <summary>固定帧偏移对应的局部地址符号（默认为帧空间）。</summary>
+    Sym Frame(SymTable syms, long offset) => syms.Local(LocalSpace.Frame, offset);
 }
 
 /// <summary>
@@ -41,6 +44,7 @@ public sealed partial class ValueModel
 
     public SymTable Syms { get; } = new();
     public MachineFunction Function => function;
+    internal IValueEnvironment Environment => environment;
     public int Passes { get; private set; }
 
     private ValueModel(MachineFunction function, IValueEnvironment environment)
@@ -254,7 +258,18 @@ public sealed partial class ValueModel
                     return Syms.Read(site!, ordinal++, address, load.Width);
                 }
             case Binary b:
-                return Syms.Binary(b.Op, Eval(b.Left), Eval(b.Right), b.Width);
+                {
+                    var left = Eval(b.Left);
+                    var right = Eval(b.Right);
+                    if (b.Op is BinOp.Add or BinOp.Sub && SymTable.Resolve(left) is LocalSym { Space.Kind: LocalKind.Frame } frame
+                        && SymTable.Resolve(right) is ConstSym constant)
+                    {
+                        var shifted = b.Op == BinOp.Add ? frame.Offset + constant.Signed : frame.Offset - constant.Signed;
+                        if (environment.Frame(Syms, shifted) is LocalSym { Space.Kind: not LocalKind.Frame } mapped)
+                            return mapped;
+                    }
+                    return Syms.Binary(b.Op, left, right, b.Width);
+                }
             case Unary u:
                 return Syms.Unary(u.Op, Eval(u.Operand), u.Width);
             case Compare c:
@@ -283,7 +298,7 @@ public sealed partial class ValueModel
                     return Syms.Concat(parts);
                 }
             case FrameAddress f:
-                return Syms.Local(LocalSpace.Frame, f.Offset);
+                return environment.Frame(Syms, f.Offset);
             case StackAllocation a:
                 return Syms.Local(LocalSpace.Dynamic(a.Site, a.Element), 0);
             case ClassProperty p:

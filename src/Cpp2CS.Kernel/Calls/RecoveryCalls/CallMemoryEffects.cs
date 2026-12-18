@@ -40,4 +40,11 @@ internal sealed class CallMemoryEffects(Func<Call, CallShape> shapes, IManagedAb
         if (call.Op is { Kind: not (OpKind.Import or OpKind.Export) } && shape.IsRuntime) return 0;
         return shape.Signature?.StackSize ?? (settled ? 0 : null);
     }
+
+    public int StackReadOffset(Call call)
+    {
+        var shape = shapes(call);
+        if (call.Op is { Kind: not (OpKind.Import or OpKind.Export) } && shape.IsRuntime) return 0;
+        return abi.Convention.CallStackArgumentOffset(abi.DataLayout, call.Kind is CallKind.Tail or CallKind.TailIndirect);
+    }
 }

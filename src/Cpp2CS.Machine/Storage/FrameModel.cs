@@ -18,6 +18,8 @@ public interface IFrameCallEffects
     bool WritesEscaped(Call call);
     /// <summary>调用从栈上读取的实参字节数；未知时为 null。</summary>
     int? StackRead(Call call);
+    /// <summary>调用栈实参区相对于 call.StackPointer 的起始字节偏移（普通调用为 0，返回地址在栈上的尾调用跳过返回地址）。</summary>
+    int StackReadOffset(Call call) => 0;
 }
 
 /// <summary>程序点上某段帧内存的来源。Complete 时每条路径都到达 Stores 中的完整写入。</summary>
@@ -395,8 +397,10 @@ public sealed class FrameModel
 
     private bool ReadsOnStack(Call call, long offset, int bytes)
     {
-        if (call.StackPointer is not { } pointer || Slot(pointer) is not { } sp || offset + bytes <= sp) return false;
-        return calls.StackRead(call) is not { } read || offset < sp + read;
+        if (call.StackPointer is not { } pointer || Slot(pointer) is not { } sp) return false;
+        var argStart = sp + calls.StackReadOffset(call);
+        if (offset + bytes <= argStart) return false;
+        return calls.StackRead(call) is not { } read || offset < argStart + read;
     }
 
     /// <summary>栈槽中的地址：槽本身可被观察，或可能作为未读取的栈实参传出时，其中的地址也逃逸。</summary>

@@ -19,6 +19,10 @@ internal sealed partial class BodyBuilder
         {
             var cell = analysis.Memory.Find(root.Space, root.Offset, 1)!;
             locals[root] = local = NewLocal(oracle.CellType(cell)!);
+            if (cell.Space.Kind == LocalKind.Argument && cell.Start == 0
+                && oracle.Parameter(cell.Space.Argument) is { } paramType
+                && local.Type.Equals(paramType))
+                argumentCopyLocals.TryAdd(cell.Space.Argument, local);
         }
         return local;
     }

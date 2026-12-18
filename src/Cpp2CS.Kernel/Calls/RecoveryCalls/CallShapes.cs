@@ -23,6 +23,7 @@ public sealed record CallShape(Call Call, IReadOnlyList<MethodRef> Candidates, M
 public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, Storage, bool> unused)
 {
     public ProgramFacts Facts => facts;
+    public IManagedAbi Abi => abi;
     public CallingConvention Convention => abi.Convention;
     private readonly Dictionary<ulong, (MethodRef[] Candidates, MachineSignature? Signature)> direct = [];
 
