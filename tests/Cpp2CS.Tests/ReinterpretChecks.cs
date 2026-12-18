@@ -61,12 +61,19 @@ internal static class ReinterpretChecks
         var bswap32Out = new LocalValue(new Variable(Storage.Temp(10), 1), types.UInt32, 32);
         var bswap64Out = new LocalValue(new Variable(Storage.Temp(11), 1), types.UInt64, 64);
         var fueqOut = new LocalValue(new Variable(Storage.Temp(12), 1), types.Boolean, 1);
+        var mulHighS32 = new LocalValue(new Variable(Storage.Temp(13), 1), types.Int32, 32);
+        var mulHighU64 = new LocalValue(new Variable(Storage.Temp(14), 1), types.UInt64, 64);
+        var mulHighS64 = new LocalValue(new Variable(Storage.Temp(15), 1), types.Int64, 64);
+        var i64A = new LocalValue(new Variable(Storage.Temp(16), 1), types.Int64, 64);
+        var i64B = new LocalValue(new Variable(Storage.Temp(17), 1), types.Int64, 64);
 
         var body = new ManagedBody(methodRef, [new(0, [
             new ManagedAssignment(0, int32A, new ConstantValue(10, types.Int32, 32)),
             new ManagedAssignment(4, int32B, new ConstantValue(3, types.Int32, 32)),
             new ManagedAssignment(8, u64A, new ConstantValue(10, types.UInt64, 64)),
             new ManagedAssignment(12, u64B, new ConstantValue(3, types.UInt64, 64)),
+            new ManagedAssignment(14, i64A, new ConstantValue(unchecked((ulong)-10L), types.Int64, 64)),
+            new ManagedAssignment(15, i64B, new ConstantValue(3, types.Int64, 64)),
             new ManagedAssignment(16, u16A, new ConstantValue(0x1234, types.UInt16, 16)),
             new ManagedAssignment(20, u32A, new ConstantValue(0x12345678, types.UInt32, 32)),
             new ManagedAssignment(24, sremOut, new BinaryValue(BinOp.SRem, int32A, int32B, types.Int32, 32)),
@@ -74,6 +81,9 @@ internal static class ReinterpretChecks
             new ManagedAssignment(32, bswap16Out, new UnaryValue(UnOp.Bswap, u16A, types.UInt16, 16)),
             new ManagedAssignment(36, bswap32Out, new UnaryValue(UnOp.Bswap, u32A, types.UInt32, 32)),
             new ManagedAssignment(40, bswap64Out, new UnaryValue(UnOp.Bswap, u64A, types.UInt64, 64)),
+            new ManagedAssignment(41, mulHighS32, new BinaryValue(BinOp.MulHighS, int32A, int32B, types.Int32, 32)),
+            new ManagedAssignment(42, mulHighU64, new BinaryValue(BinOp.MulHighU, u64A, u64B, types.UInt64, 64)),
+            new ManagedAssignment(43, mulHighS64, new BinaryValue(BinOp.MulHighS, i64A, i64B, types.Int64, 64)),
             new ManagedAssignment(44, fueqOut, new ComparisonValue(Cond.FUeq, arg, arg, types.Boolean)),
             new ManagedReturn(48, new ConversionValue(ConvKind.ZeroExtend, fueqOut, types.Int64, 64)),
         ])]);
@@ -109,6 +119,8 @@ internal static class ReinterpretChecks
             "8 位 Bswap 被体校验拒绝");
         check.True(validation.Check(new ManagedBody(methodRef, [new(0, [new ManagedReturn(0, new UnaryValue(UnOp.Bswap, u32A, types.UInt16, 16))])]), true) is not null,
             "操作数与结果不同宽的 Bswap 被体校验拒绝");
+        check.True(validation.Check(new ManagedBody(methodRef, [new(0, [new ManagedReturn(0, new BinaryValue(BinOp.MulHighS, u16A, u16A, types.UInt16, 16))])]), true) is not null,
+            "反例：16 位 MulHighS 被体校验拒绝");
     }
 
     private static void NativePointerStackConversionEmission(Assertions check)

@@ -23,7 +23,9 @@ internal static class CilOperators
 
     /// <summary>需要按原生语义展开的运算（包括除零/溢出保护与 IEEE 极值）。</summary>
     public static bool NativeArithmetic(BinOp op) => op is
-        BinOp.SDiv or BinOp.UDiv or BinOp.SRem or BinOp.URem or BinOp.FMin or BinOp.FMax or BinOp.FMinNumber or BinOp.FMaxNumber;
+        BinOp.SDiv or BinOp.UDiv or BinOp.SRem or BinOp.URem
+        or BinOp.MulHighS or BinOp.MulHighU
+        or BinOp.FMin or BinOp.FMax or BinOp.FMinNumber or BinOp.FMaxNumber;
 
     public static OpCode? Unary(UnOp op) => op switch
     {

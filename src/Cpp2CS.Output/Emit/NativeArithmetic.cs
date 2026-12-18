@@ -195,6 +195,49 @@ public static class NativeArithmetic
             il.Append(done);
             return;
         }
+        if (operation is BinOp.MulHighS or BinOp.MulHighU)
+        {
+            var isSignedMul = operation == BinOp.MulHighS;
+            if (width == 32)
+            {
+                var right = Local(corlib?.Invoke(isSignedMul ? "System.Int32" : "System.UInt32")
+                    ?? (isSignedMul ? module.TypeSystem.Int32 : module.TypeSystem.UInt32));
+                il.Emit(OpCodes.Stloc, right);
+                il.Emit(isSignedMul ? OpCodes.Conv_I8 : OpCodes.Conv_U8);
+                il.Emit(OpCodes.Ldloc, right);
+                il.Emit(isSignedMul ? OpCodes.Conv_I8 : OpCodes.Conv_U8);
+                il.Emit(OpCodes.Mul);
+                il.Emit(OpCodes.Ldc_I4, 32);
+                il.Emit(isSignedMul ? OpCodes.Shr : OpCodes.Shr_Un);
+                il.Emit(isSignedMul ? OpCodes.Conv_I4 : OpCodes.Conv_U4);
+                return;
+            }
+            var a = Local(integer); var b = Local(integer);
+            var aLo = Local(integer); var aHi = Local(integer);
+            var bLo = Local(integer); var bHi = Local(integer);
+            var p1 = Local(integer); var p2 = Local(integer);
+            il.Emit(OpCodes.Stloc, b); il.Emit(OpCodes.Stloc, a);
+            il.Emit(OpCodes.Ldloc, a); il.Emit(OpCodes.Ldc_I8, 0xffffffffL); il.Emit(OpCodes.And); il.Emit(OpCodes.Stloc, aLo);
+            il.Emit(OpCodes.Ldloc, a); il.Emit(OpCodes.Ldc_I4, 32); il.Emit(OpCodes.Shr_Un); il.Emit(OpCodes.Stloc, aHi);
+            il.Emit(OpCodes.Ldloc, b); il.Emit(OpCodes.Ldc_I8, 0xffffffffL); il.Emit(OpCodes.And); il.Emit(OpCodes.Stloc, bLo);
+            il.Emit(OpCodes.Ldloc, b); il.Emit(OpCodes.Ldc_I4, 32); il.Emit(OpCodes.Shr_Un); il.Emit(OpCodes.Stloc, bHi);
+            il.Emit(OpCodes.Ldloc, aHi); il.Emit(OpCodes.Ldloc, bLo); il.Emit(OpCodes.Mul); il.Emit(OpCodes.Stloc, p1);
+            il.Emit(OpCodes.Ldloc, aLo); il.Emit(OpCodes.Ldloc, bHi); il.Emit(OpCodes.Mul); il.Emit(OpCodes.Stloc, p2);
+            il.Emit(OpCodes.Ldloc, aLo); il.Emit(OpCodes.Ldloc, bLo); il.Emit(OpCodes.Mul);
+            il.Emit(OpCodes.Ldc_I4, 32); il.Emit(OpCodes.Shr_Un);
+            il.Emit(OpCodes.Ldloc, p1); il.Emit(OpCodes.Ldc_I8, 0xffffffffL); il.Emit(OpCodes.And); il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Ldloc, p2); il.Emit(OpCodes.Ldc_I8, 0xffffffffL); il.Emit(OpCodes.And); il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Ldc_I4, 32); il.Emit(OpCodes.Shr_Un);
+            il.Emit(OpCodes.Ldloc, aHi); il.Emit(OpCodes.Ldloc, bHi); il.Emit(OpCodes.Mul); il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Ldloc, p1); il.Emit(OpCodes.Ldc_I4, 32); il.Emit(OpCodes.Shr_Un); il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Ldloc, p2); il.Emit(OpCodes.Ldc_I4, 32); il.Emit(OpCodes.Shr_Un); il.Emit(OpCodes.Add);
+            if (isSignedMul)
+            {
+                il.Emit(OpCodes.Ldloc, a); il.Emit(OpCodes.Ldc_I4, 63); il.Emit(OpCodes.Shr); il.Emit(OpCodes.Ldloc, b); il.Emit(OpCodes.And); il.Emit(OpCodes.Sub);
+                il.Emit(OpCodes.Ldloc, b); il.Emit(OpCodes.Ldc_I4, 63); il.Emit(OpCodes.Shr); il.Emit(OpCodes.Ldloc, a); il.Emit(OpCodes.And); il.Emit(OpCodes.Sub);
+            }
+            return;
+        }
         if (operation is not (BinOp.FMin or BinOp.FMax or BinOp.FMinNumber or BinOp.FMaxNumber)) throw new ArgumentOutOfRangeException(nameof(operation));
         var minimum = operation is BinOp.FMin or BinOp.FMinNumber;
         var numberPreferred = operation is BinOp.FMinNumber or BinOp.FMaxNumber;
