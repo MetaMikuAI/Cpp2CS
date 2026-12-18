@@ -97,6 +97,7 @@ internal static class NativePlatformFactory
     {
         (Cpp2CS.Model.Architecture.Arm64, BinaryFormat.Elf64) => new Arm64NativePlatform(facts),
         (Cpp2CS.Model.Architecture.X64, BinaryFormat.Elf64) => new SysVX64NativePlatform(facts),
+        (Cpp2CS.Model.Architecture.X64, BinaryFormat.Pe64) => new Win64NativePlatform(facts),
         var (m, f) => throw new NotSupportedException($"原生执行对照器暂不支持架构 {m}（格式 {f}）"),
     };
 
@@ -104,6 +105,7 @@ internal static class NativePlatformFactory
     {
         (Cpp2CS.Model.Architecture.Arm64, BinaryFormat.Elf64) => new Aapcs64Classifier(facts.Layouts),
         (Cpp2CS.Model.Architecture.X64, BinaryFormat.Elf64) => new SysVClassifier(facts.Layouts),
+        (Cpp2CS.Model.Architecture.X64, BinaryFormat.Pe64) => new Win64Classifier(facts.Layouts),
         var (m, f) => throw new NotSupportedException($"独立 ABI 分类器暂不支持架构 {m}（格式 {f}）"),
     };
 }
