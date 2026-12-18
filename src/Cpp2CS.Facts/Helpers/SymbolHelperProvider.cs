@@ -65,6 +65,11 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
         new("RaiseInvalidCastException", HelperKind.Throw, Detail: "System.InvalidCastException"),
         new("il2cpp_codegen_raise_invalid_cast_exception", HelperKind.Throw, Detail: "System.InvalidCastException"),
         new("il2cpp_codegen_raise_profile_exception", HelperKind.Throw, Detail: "System.NotSupportedException"),
+        new("il2cpp::vm::RaiseOverflowException", HelperKind.Throw, Detail: "System.OverflowException"),
+        new("il2cpp::vm::Exception::RaiseDivideByZeroException", HelperKind.Throw, Detail: "System.DivideByZeroException"),
+        new("il2cpp::vm::Exception::RaiseIndexOutOfRangeException", HelperKind.Throw, Detail: "System.IndexOutOfRangeException"),
+        new("il2cpp::vm::Exception::RaiseNullReferenceException", HelperKind.Throw, Detail: "System.NullReferenceException"),
+        new("il2cpp::vm::Exception::RaiseOutOfMemoryException", HelperKind.Throw, Detail: "System.OutOfMemoryException"),
         new("il2cpp_codegen_raise_exception", HelperKind.Raise, Prototype: new HelperPrototype(OpKind.Throw, 2, false)),
         new("il2cpp_raise_exception", HelperKind.Raise, Prototype: new HelperPrototype(OpKind.Throw, 1, false)),
         new("il2cpp_codegen_rethrow_exception", HelperKind.Rethrow),
@@ -94,6 +99,8 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
         new("il2cpp_codegen_get_argument_exception", HelperKind.GetException, Detail: "System.ArgumentException"),
         new("il2cpp_codegen_get_argument_null_exception", HelperKind.GetException, Detail: "System.ArgumentNullException"),
         new("il2cpp_codegen_get_overflow_exception", HelperKind.GetException, Detail: "System.OverflowException"),
+        new("il2cpp_codegen_get_invalid_cast_exception", HelperKind.GetException, Detail: "System.InvalidCastException"),
+        new("il2cpp_codegen_get_not_supported_exception", HelperKind.GetException, Detail: "System.NotSupportedException"),
         new("il2cpp_codegen_would_box_to_non_null", HelperKind.GenericHasValue),
         new("il2cpp_codegen_runtime_constrained_call", HelperKind.ConstrainedCall),
         new("il2cpp::icalls::mscorlib::System::Threading::Interlocked::CompareExchange_T", HelperKind.CompareExchangeReference),
@@ -106,7 +113,31 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
         new("il2cpp_codegen_memcpy", HelperKind.Import, Detail: "memcpy"),
         new("il2cpp_codegen_memmove", HelperKind.Import, Detail: "memmove"),
         new("il2cpp_codegen_memset", HelperKind.Import, Detail: "memset"),
+        new("memcpy", HelperKind.Import, Detail: "memcpy"),
+        new("memmove", HelperKind.Import, Detail: "memmove"),
+        new("memset", HelperKind.Import, Detail: "memset"),
+        new("modf", HelperKind.Import, Detail: "modf"),
+        new("sincosf", HelperKind.Import, Detail: "sincosf"),
+        .. MathImportRules(),
     ];
+
+    private static HelperRule[] MathImportRules()
+    {
+        string[] bases =
+        [
+            "sin", "cos", "tan", "asin", "acos", "atan",
+            "exp", "exp2", "log", "log2", "log10", "logb",
+            "sqrt", "cbrt", "fabs", "floor", "ceil", "round", "trunc",
+            "fmod", "pow", "atan2", "hypot", "ldexp", "scalbn",
+        ];
+        var rules = new List<HelperRule>(bases.Length * 2);
+        foreach (var name in bases)
+        {
+            rules.Add(new(name, HelperKind.Import, Detail: name));
+            rules.Add(new(name + "f", HelperKind.Import, Detail: name + "f"));
+        }
+        return [.. rules];
+    }
 
     private static readonly ILookup<string, HelperRule> RulesByName = Rules.ToLookup(r => r.QualifiedName, StringComparer.Ordinal);
 

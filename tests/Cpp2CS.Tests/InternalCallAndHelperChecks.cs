@@ -95,6 +95,7 @@ internal static class InternalCallAndHelperChecks
         HelperFingerprintCases(check);
         OutlinedInvokerInliningCases(check);
         SplitArmInterfaceSlotZeroAndBridgeCases(check);
+        StaticCrtImportAndExceptionHelperSymbolCases(check);
     }
 
     private static void InternalCallSignatureCases(Assertions check)
@@ -714,6 +715,62 @@ internal static class InternalCallAndHelperChecks
         negFn.Renumber();
         var negState = new IdiomState(new IdiomRewriter(wrapped), negFn);
         check.True(!negState.InterfaceDispatch(), "反例：非零槽位快路径缺少槽位偏移项时不误折叠双臂接口派发");
+    }
+
+    private static void StaticCrtImportAndExceptionHelperSymbolCases(Assertions check)
+    {
+        var tsv = Path.Combine(Path.GetTempPath(), "cpp2cs-crt-syms-" + Guid.NewGuid().ToString("N") + ".tsv");
+        try
+        {
+            File.WriteAllText(tsv, string.Join("\n",
+                "0x00\t16\tG\tmemset",
+                "0x10\t16\tG\tmemcpy",
+                "0x20\t16\tG\tfloor",
+                "0x30\t16\tG\til2cpp_codegen_get_invalid_cast_exception",
+                "0x40\t16\tG\til2cpp::vm::Exception::RaiseNullReferenceException",
+                "0x50\t16\tG\tcustom_unmapped_helper") + "\n");
+            var bytes = new byte[120];
+            bytes[0] = 0x7f; bytes[1] = (byte)'E'; bytes[2] = (byte)'L'; bytes[3] = (byte)'F';
+            bytes[4] = 2; bytes[5] = 1; bytes[6] = 1;
+            BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(16), 3);
+            BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(18), 183);
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(20), 1);
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(32), 64);
+            BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(52), 64);
+            BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(54), 56);
+            BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(56), 1);
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(64), 1);
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(68), 5);
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(80), 0x2000);
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(88), 0x2000);
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(96), 120);
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(104), 0x100);
+            var image = ImageDocument.Parse(bytes, tsv);
+            var map = new StubCodeMap(image, null,
+                new CodeFunction(0x2000, 0x2010, CodeRegion.Managed, BoundaryEvidence.EhFrame),
+                new CodeFunction(0x2010, 0x2020, CodeRegion.Managed, BoundaryEvidence.EhFrame),
+                new CodeFunction(0x2020, 0x2030, CodeRegion.Managed, BoundaryEvidence.EhFrame),
+                new CodeFunction(0x2030, 0x2040, CodeRegion.Managed, BoundaryEvidence.EhFrame),
+                new CodeFunction(0x2040, 0x2050, CodeRegion.Managed, BoundaryEvidence.EhFrame),
+                new CodeFunction(0x2050, 0x2060, CodeRegion.Managed, BoundaryEvidence.EhFrame));
+            var provider = new SymbolHelperProvider(map, isRegistered: _ => false);
+            var identified = provider.Identify(new Dictionary<ulong, int>
+            {
+                [0x2000] = 1, [0x2010] = 1, [0x2020] = 1, [0x2030] = 1, [0x2040] = 1, [0x2050] = 1,
+            });
+            check.True(identified[0x2000] is { Kind: HelperKind.Import, Detail: "memset" }
+                && identified[0x2010] is { Kind: HelperKind.Import, Detail: "memcpy" }
+                && identified[0x2020] is { Kind: HelperKind.Import, Detail: "floor" },
+                "静态链接的标准 CRT 内存与数学函数按符号映射为 Import helper");
+            check.True(identified[0x2030] is { Kind: HelperKind.GetException, Detail: "System.InvalidCastException" }
+                && identified[0x2040] is { Kind: HelperKind.Throw, Detail: "System.NullReferenceException" },
+                "VM 异常抛出与 InvalidCast 获取函数按符号映射为对应 helper");
+            check.Equal(HelperKind.Unknown, identified[0x2050].Kind, "反例：未在规则表中的符号保持 Unknown");
+        }
+        finally
+        {
+            if (File.Exists(tsv)) File.Delete(tsv);
+        }
     }
 
     private static ImageDocument ExportImage(string name, ulong address)
