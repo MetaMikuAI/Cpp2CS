@@ -11,9 +11,6 @@ internal static class KnownMetadataGuardsPass
     /// </summary>
     internal static bool GuardFlagValues(this IdiomState state)
     {
-        var writes = state.function.Blocks.SelectMany(b => b.Statements.Select(s => (Block: b, Statement: s)))
-            .Where(w => w.Statement is Store { Target: Const, Value: Use { Width: 8 } }).ToArray();
-        if (writes.Length == 0) return false;
         var dominators = Dominators.Compute(state.function);
         bool KnownOne(Variable value, Block at) => state.function.Blocks.Any(b =>
             b.Statements.LastOrDefault() is Branch branch
@@ -21,12 +18,19 @@ internal static class KnownMetadataGuardsPass
             && b.NormalSuccessors.FirstOrDefault(s => s.Start == (test.Cond == Cond.Eq ? branch.Target : branch.Fallthrough)) is { Predecessors.Count: 1 } taken
             && dominators.Dominates(taken.Index, at.Index));
         var changed = false;
-        foreach (var (block, statement) in writes)
+        foreach (var block in state.function.Blocks)
         {
-            var store = (Store)statement;
-            if (!KnownOne(((Use)store.Value).Variable, block)) continue;
-            block.Statements[block.Statements.IndexOf(store)] = store with { Value = Expr.C(1, 8) };
-            changed = true;
+            for (var i = 0; i < block.Statements.Count; i++)
+            {
+                if (block.Statements[i] is not Store { Target: Const target, Value: not Const } store) continue;
+                if (store.Value is Use { Width: 8 } use && KnownOne(use.Variable, block))
+                    block.Statements[i] = store with { Value = Expr.C(1, 8) };
+                else if (state.owner.guardSections.Any(s => s.Contains(target.Value))
+                    && state.defs.Expand(store.Value) is Const constant && constant.Width == store.Value.Width)
+                    block.Statements[i] = store with { Value = constant };
+                else continue;
+                changed = true;
+            }
         }
         return changed;
     }

@@ -110,6 +110,8 @@ internal static class OnceGuardsPass
                     var width = Observed(phi.Target, []);
                     if (width == 0 || phi.Sources.Length != merge.Predecessors.Count) continue;
                     var (skipped, initialized) = (Normal(new Use(phi.Sources[a], width), fast, 0), Normal(new Use(phi.Sources[b], width), taken, 0));
+                    if (guard.Kind == Kind.Metadata && OnlySetToOne(guard.Flag))
+                        skipped = Fold.Simplify(ExprMap.Map(skipped, part => part is Load { Width: 8, Address: Const addr } && addr.Value == guard.Flag ? Expr.C(1, 8) : null));
                     // 生成代码在守卫里只做初始化，不给局部赋值：这种 φ 只能来自 clang 的部分冗余消除，
                     // 快路径复用已有的值（不是读取），初始化可能改写内存的一臂重新读取。保留的正是重新读取的一臂。
                     // 两臂都是读取而位置不同时不成立。初始化调用破坏的寄存器不会再被真正读取，这一臂的值没有意义。
@@ -202,10 +204,11 @@ internal static class OnceGuardsPass
                             line.Previous = current;
                             line.Returned = finished;
                             return true;
-                        case Define define when !shared && !ExprMap.Walk(define.Value).Any(e => e is Intrinsic or Unknown):
+                        case Define define when !shared && IsSafeGuardDefine(define.Value):
                             line.Values[define.Target] = Normal(define.Value, line, 0);
                             break;
-                        case Store { Target: Const target, Value: Const { Value: 1, Width: 8 } } set when initializing && guard.Kind == Kind.Metadata && target.Value == guard.Flag:
+                        case Store { Target: Const target } set when initializing && guard.Kind == Kind.Metadata && target.Value == guard.Flag
+                            && Normal(set.Value, line, 0) is Const { Value: 1, Width: 8 }:
                             line.FlagStore = set;
                             line.FlagBlock = current;
                             break;
@@ -384,13 +387,24 @@ internal static class OnceGuardsPass
                 && types(written) is { } a && ManagedTypes.IsReferenceType(a) && types(root) is { } b && ManagedTypes.IsReferenceType(b);
         }
 
-        /// <summary>表达式观察变量的位数：与常量掩码相与时只观察掩码内的位（bool 结果常写成 x &amp; 0xff）。</summary>
+        /// <summary>表达式观察变量的位数：与常量掩码相与或截断时只观察对应位（bool 结果常写成 x &amp; 0xff 或 Truncate8）。</summary>
         private static int ObservedBits(Expr expression, Variable variable) => expression switch
         {
             Use use => use.Variable == variable ? use.Width : 0,
             Binary { Op: BinOp.And, Left: Use { } masked, Right: Const mask } when masked.Variable == variable => System.Numerics.BitOperations.Log2(mask.Value | 1) + 1,
+            Ir.Convert { Kind: ConvKind.Truncate, Width: var width, Operand: Use truncated } when truncated.Variable == variable => Math.Min(truncated.Width, width),
+            Extract { Operand: Use extracted, Low: var low, Width: var width } when extracted.Variable == variable => Math.Min(extracted.Width, low + width),
             _ => ExprMap.Children(expression).Select(child => ObservedBits(child, variable)).DefaultIfEmpty(0).Max(),
         };
+
+        private static bool IsSafeGuardDefine(Expr value) => value switch
+        {
+            Insert { Base: Unknown, Value: var low, Low: 0 } => !ExprMap.Walk(low).Any(e => e is Intrinsic or Unknown),
+            _ => !ExprMap.Walk(value).Any(e => e is Intrinsic or Unknown),
+        };
+
+        private bool OnlySetToOne(ulong flag) => !state.All.OfType<Store>().Any(s =>
+            s.Target is Const target && target.Value == flag && state.defs.Expand(s.Value) is not Const { Value: 1, Width: 8 });
 
         /// <summary>同一个值的不同写法归一：走 fmov 还是直接读内存只差一层位重解释；取高位可以写成移位后截断，也可以写成取位段。</summary>
         private static Expr Plain(Expr value) => Fold.Simplify(ExprMap.Map(value, part => part switch

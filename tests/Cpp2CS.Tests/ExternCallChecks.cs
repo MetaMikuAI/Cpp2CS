@@ -176,6 +176,7 @@ internal static class ExternCallChecks
         InternalCallWrapperCases(check, fixture);
         InternalCallRejectCases(check, fixture);
         PlatformInvokeCases(check, fixture);
+        PartialRegisterMetadataGuardCases(check, fixture);
     }
 
     private static void InternalCallDeclarationCases(Assertions check, ModelFixture fixture)
@@ -313,7 +314,72 @@ internal static class ExternCallChecks
         [ResolveIcall] = new RuntimeHelper(ResolveIcall, HelperKind.ResolveIcall, null, "test", 1),
     });
 
-    private static ProgramFacts Facts(ProgramModel model, ImageDocument image, IHelperDirectory? helpers = null, PInvokeCacheSlots? pInvokes = null)
+    private static void PartialRegisterMetadataGuardCases(Assertions check, ModelFixture fixture)
+    {
+        const ulong initHelper = 0x4500;
+        const ulong flag = 0x600;
+        const ulong usageSlot = 0x700;
+        var image = TestImage("Tests.ExternOwner::Target(System.Int32)", writableAddress: flag);
+        var model = Copy(fixture.Model, image);
+        var helpers = new HelperDirectory(new Dictionary<ulong, RuntimeHelper>
+        {
+            [initHelper] = new RuntimeHelper(initHelper, HelperKind.InitMetadata, null, "test", 1),
+        });
+        var usages = new UsageSlots
+        {
+            Slots = new Dictionary<ulong, UsageSlot>
+            {
+                [usageSlot] = new(usageSlot, new Usage(UsageKind.StringLiteral, 1, "s0"), 0, 0),
+            },
+            UnreferencedDecodable = new Dictionary<ulong, Usage>(),
+            SlotAddressBeforeCall = new Dictionary<ulong, int>(),
+        };
+        var facts = Facts(model, image, helpers, usages: usages);
+        MachineFunction BuildGuard(bool narrowObservation, bool cleanStores)
+        {
+            var head = new Block(0x100) { End = 0x110 };
+            var slow = new Block(0x110) { End = 0x120 };
+            var merge = new Block(0x120) { End = 0x138 };
+            var flagRead = new Variable(Storage.Gpr(1), 1);
+            var slowReg = new Variable(Storage.Gpr(1), 2);
+            var mergedReg = new Variable(Storage.Gpr(1), 3);
+            head.Statements.Add(new Define(0x100, flagRead, new Ir.Convert(ConvKind.ZeroExtend, new Load(Expr.C(flag, 64), 8), 64)));
+            head.Statements.Add(new Branch(0x108, new Compare(Cond.Ne, new Ir.Convert(ConvKind.Truncate, new Use(flagRead, 64), 8), Expr.C(0, 8)), merge.Start, slow.Start));
+            slow.Statements.Add(new Call(0x110, CallKind.Direct, Expr.C(initHelper, 64)) { Arguments = [Expr.C(usageSlot, 64)] });
+            slow.Statements.Add(new Define(0x114, slowReg, new Insert(new Unknown("r1 被调用破坏", 64), Expr.C(1, 8), 0)));
+            slow.Statements.Add(new Store(0x118, Expr.C(flag, 64), new Ir.Convert(ConvKind.Truncate, new Use(slowReg, 64), 8)));
+            slow.Statements.Add(new Jump(0x11c, merge.Start));
+            merge.Statements.Add(new Phi(0x120, mergedReg, [flagRead, slowReg]));
+            if (!cleanStores)
+                merge.Statements.Add(new Store(0x124, Expr.C(flag, 64), Expr.C(2, 8)));
+            var observed = narrowObservation
+                ? (Expr)new Ir.Convert(ConvKind.Truncate, new Use(mergedReg, 64), 8)
+                : new Use(mergedReg, 64);
+            merge.Statements.Add(new Return(0x128) { Value = observed });
+            var function = new MachineFunction { Entry = head.Start, Range = new(head.Start, 0x138, CodeRegion.Managed, default), Blocks = [head, slow, merge] };
+            MachineFunction.AddEdge(head, merge);
+            MachineFunction.AddEdge(head, slow);
+            MachineFunction.AddEdge(slow, merge);
+            function.Renumber();
+            return function;
+        }
+        var okFn = BuildGuard(narrowObservation: true, cleanStores: true);
+        var okState = new IdiomState(new IdiomRewriter(facts), okFn);
+        check.True(okState.GuardFlagValues(), "含高位未知的低字节写常量在守卫节内化简为 1:8");
+        check.True(okState.OnceGuards(), "部分寄存器写 1 置位守卫且合并 φ 仅被截断观察低 8 位时可折叠");
+
+        var wideLeakFn = BuildGuard(narrowObservation: false, cleanStores: true);
+        var wideState = new IdiomState(new IdiomRewriter(facts), wideLeakFn);
+        wideState.GuardFlagValues();
+        check.True(!wideState.OnceGuards(), "反例：合并 φ 被 64 位完整观察而暴露未定义高位时不得折叠守卫");
+
+        var dirtyFlagFn = BuildGuard(narrowObservation: true, cleanStores: false);
+        var dirtyState = new IdiomState(new IdiomRewriter(facts), dirtyFlagFn);
+        dirtyState.GuardFlagValues();
+        check.True(!dirtyState.OnceGuards(), "反例：同一守卫标志存在非 1 写入时不得把快路径等价为 1:8");
+    }
+
+    private static ProgramFacts Facts(ProgramModel model, ImageDocument image, IHelperDirectory? helpers = null, PInvokeCacheSlots? pInvokes = null, UsageSlots? usages = null)
     {
         var map = new StubCodeMap(image);
         var layout = RuntimeLayoutTable.Get(TargetAbi.Itanium);
@@ -327,7 +393,7 @@ internal static class ExternCallChecks
                 Rgctx = new Dictionary<(string Image, uint Token), RgctxEntry[]>(), MetadataUsageSlots = [],
                 TypePointers = new Dictionary<ulong, int>(), InvokerOf = new Dictionary<MethodDef, int>(),
             },
-            Usages = new UsageSlots
+            Usages = usages ?? new UsageSlots
             {
                 Slots = new Dictionary<ulong, UsageSlot>(),
                 UnreferencedDecodable = new Dictionary<ulong, Usage>(),

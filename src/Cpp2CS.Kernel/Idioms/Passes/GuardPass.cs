@@ -36,12 +36,12 @@ internal static class GuardPass
                     case Call call when state.defs.Expand(call.Arguments.FirstOrDefault() ?? Expr.C(0, 64)) is Const slot && state.facts.Usages.At(slot.Value) is not null:
                         slots.Add(slot.Value);
                         break;
-                    case Store { Target: Const target, Value: Const { Value: 1, Width: 8 } } when target.Value == guard.Value:
+                    case Store { Target: Const target } store when target.Value == guard.Value && state.defs.Expand(store.Value) is Const { Value: 1, Width: 8 }:
                         sets++;
                         break;
                     case Store store when spills.TryRecordStore(store):
                         break;
-                    case Define { Value: Const or Symbol } or Nop or Jump:
+                    case Define { Value: Const or Symbol or Insert { Base: Unknown, Value: Const, Low: 0 } } or Nop or Jump:
                         break;
                     case Define define when spills.TryAcceptDefine(define):
                         break;
