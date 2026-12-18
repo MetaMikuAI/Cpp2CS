@@ -94,6 +94,7 @@ internal static class InternalCallAndHelperChecks
         InitMetadataPhiSelectionCase(check);
         HelperFingerprintCases(check);
         OutlinedInvokerInliningCases(check);
+        SplitArmInterfaceSlotZeroAndBridgeCases(check);
     }
 
     private static void InternalCallSignatureCases(Assertions check)
@@ -595,6 +596,124 @@ internal static class InternalCallAndHelperChecks
             .Select(c => (c.Target as Const)?.Value ?? 0).ToHashSet();
         check.True(negLifted.Succeeded && negTargets.Contains(globalStub) && negTargets.Contains(unknownCallStub) && negTargets.Contains(registeredStub),
             "反例：含全局数据引用、未知直接调用或已注册入口时不误内联");
+    }
+
+    private static void SplitArmInterfaceSlotZeroAndBridgeCases(Assertions check)
+    {
+        var layout = RuntimeLayoutTable.Get(TargetAbi.Itanium);
+        const ulong lookup = 0x44a6d4;
+        var baseFacts = SlotFacts(lookup, 0x8100, 0x8108, 0x8110);
+        var facts = baseFacts with
+        {
+            Helpers = new HelperDirectory(new Dictionary<ulong, RuntimeHelper>
+            {
+                [lookup] = new(lookup, HelperKind.InterfaceLookup, null, "test", 1),
+            }),
+        };
+        var obj = new Variable(Storage.Gpr(1), 0);
+        var iface = new Variable(Storage.Gpr(2), 0);
+        var offset = new Variable(Storage.Temp(1), 1);
+        var lookupRet = new Variable(Storage.Gpr(0), 1);
+        var slowRes = new Variable(Storage.Gpr(0), 2);
+        var hitRes = new Variable(Storage.Gpr(0), 3);
+        var mergedRes = new Variable(Storage.Gpr(0), 4);
+
+        var entry = new Block(0) { End = 4 };
+        var head = new Block(4) { End = 0x10 };
+        var slowCall = new Block(0x10) { End = 0x20 };
+        var slowBridge = new Block(0x20) { End = 0x24 };
+        var hitCall = new Block(0x24) { End = 0x34 };
+        var hitBridge = new Block(0x34) { End = 0x38 };
+        var merge = new Block(0x38) { End = 0x40 };
+
+        entry.Statements.Add(new Jump(0, 4));
+        head.Statements.Add(new Branch(8, new Compare(Cond.Eq, new Use(offset, 32), Expr.C(0, 32)), 0x10, 0x24));
+        slowCall.Statements.Add(new Call(0x10, CallKind.Direct, Expr.C(lookup, 64))
+        {
+            Arguments = [new Use(obj, 64), new Use(iface, 64), Expr.C(0, 32)],
+            Sources = [Storage.Gpr(0), Storage.Gpr(1), Storage.Gpr(2)],
+            Results = [Storage.Gpr(0)],
+            Defines = [lookupRet],
+        });
+        slowCall.Statements.Add(new Call(0x18, CallKind.Indirect, new Load(new Use(lookupRet, 64), 64))
+        {
+            Arguments = [new Use(obj, 64), new Load(new Binary(BinOp.Add, new Use(lookupRet, 64), Expr.C((ulong)layout.VirtualInvokeDataMethod, 64), 64), 64)],
+            Results = [Storage.Gpr(0)],
+            Defines = [slowRes],
+        });
+        slowBridge.Statements.Add(new Jump(0x20, 0x38));
+
+        var klass = new Load(new Use(obj, 64), 64);
+        var slotPtr = new Binary(BinOp.Add,
+            new Binary(BinOp.Add, klass, new Binary(BinOp.Shl, new Use(offset, 64), Expr.C(4, 64), 64), 64),
+            Expr.C((ulong)layout.ClassVtable, 64), 64);
+        hitCall.Statements.Add(new Call(0x28, CallKind.Indirect, new Load(slotPtr, 64))
+        {
+            Arguments = [new Use(obj, 64), new Load(new Binary(BinOp.Add, slotPtr, Expr.C((ulong)layout.VirtualInvokeDataMethod, 64), 64), 64)],
+            Results = [Storage.Gpr(0)],
+            Defines = [hitRes],
+        });
+        hitBridge.Statements.Add(new Jump(0x34, 0x38));
+
+        merge.Statements.Add(new Phi(0x38, mergedRes, [slowRes, hitRes]));
+        merge.Statements.Add(new Return(0x3c) { Value = new Use(mergedRes, 64) });
+
+        MachineFunction.AddEdge(entry, head);
+        MachineFunction.AddEdge(head, slowCall);
+        MachineFunction.AddEdge(head, hitCall);
+        MachineFunction.AddEdge(slowCall, slowBridge);
+        MachineFunction.AddEdge(hitCall, hitBridge);
+        MachineFunction.AddEdge(slowBridge, merge);
+        MachineFunction.AddEdge(hitBridge, merge);
+
+        var fn = new MachineFunction
+        {
+            Entry = 0,
+            Range = new CodeFunction(0, 0x40, CodeRegion.Managed, BoundaryEvidence.EhFrame),
+            Blocks = [entry, head, slowCall, slowBridge, hitCall, hitBridge, merge],
+        };
+        fn.Renumber();
+        var wrapped = new ProgramFacts(facts);
+        var state = new IdiomState(new IdiomRewriter(wrapped), fn);
+        check.True(state.InterfaceDispatch(), "双臂尾派发支持零号槽位与调用后纯跳转续接块桥接");
+        var calls = fn.Blocks.Where(b => !state.removed.Contains(b)).SelectMany(b => b.Statements).OfType<Call>().ToArray();
+        check.True(calls.Any(c => c.Op is { Kind: OpKind.InterfaceInvokeData, Operand: System.Runtime.CompilerServices.ITuple { Length: 2 } pair } && pair[1] is 0)
+            && calls.Count(c => c.Kind == CallKind.Indirect) == 1,
+            "零号槽位双臂派发折叠为一次 InterfaceInvokeData 与一次间接调用");
+
+        // 反例：槽位为 1 但快路径缺少槽位偏移项时不误折叠
+        var negEntry = new Block(0) { End = 4 };
+        var negHead = new Block(4) { End = 0x10 };
+        var negSlow = new Block(0x10) { End = 0x20 };
+        var negHit = new Block(0x20) { End = 0x30 };
+        var negMerge = new Block(0x30) { End = 0x38 };
+        var negRet = new Variable(Storage.Gpr(0), 10);
+        negEntry.Statements.Add(new Jump(0, 4));
+        negHead.Statements.Add(new Branch(8, new Compare(Cond.Eq, new Use(offset, 32), Expr.C(0, 32)), 0x10, 0x20));
+        negSlow.Statements.Add(new Call(0x10, CallKind.Direct, Expr.C(lookup, 64))
+        {
+            Arguments = [new Use(obj, 64), new Use(iface, 64), Expr.C(1, 32)],
+            Sources = [Storage.Gpr(0), Storage.Gpr(1), Storage.Gpr(2)],
+            Results = [Storage.Gpr(0)],
+            Defines = [negRet],
+        });
+        negSlow.Statements.Add(new Call(0x18, CallKind.Indirect, new Load(new Use(negRet, 64), 64)) { Arguments = [new Use(obj, 64)] });
+        negHit.Statements.Add(new Call(0x20, CallKind.Indirect, new Load(slotPtr, 64)) { Arguments = [new Use(obj, 64)] });
+        negMerge.Statements.Add(new Return(0x34));
+        MachineFunction.AddEdge(negEntry, negHead);
+        MachineFunction.AddEdge(negHead, negSlow);
+        MachineFunction.AddEdge(negHead, negHit);
+        MachineFunction.AddEdge(negSlow, negMerge);
+        MachineFunction.AddEdge(negHit, negMerge);
+        var negFn = new MachineFunction
+        {
+            Entry = 0,
+            Range = new CodeFunction(0, 0x38, CodeRegion.Managed, BoundaryEvidence.EhFrame),
+            Blocks = [negEntry, negHead, negSlow, negHit, negMerge],
+        };
+        negFn.Renumber();
+        var negState = new IdiomState(new IdiomRewriter(wrapped), negFn);
+        check.True(!negState.InterfaceDispatch(), "反例：非零槽位快路径缺少槽位偏移项时不误折叠双臂接口派发");
     }
 
     private static ImageDocument ExportImage(string name, ulong address)

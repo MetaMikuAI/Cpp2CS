@@ -124,7 +124,7 @@ internal static class InterfaceDispatchPass
         if (!terms.Contains(new Load(target, 64)) || scaled is not [Binary { Op: BinOp.Shl, Right: Const { Value: 4 } } shifted])
             return false;
         return constant == (ulong)state.facts.RuntimeLayout.VtableMethodPointer((int)slotValue)
-            || constant == (ulong)state.facts.RuntimeLayout.ClassVtable && slotValue > 0 && ExprMap.Walk(shifted.Left).Contains(Expr.C(slotValue, 32));
+            || constant == (ulong)state.facts.RuntimeLayout.ClassVtable && (slotValue == 0 || ExprMap.Walk(shifted.Left).Contains(Expr.C(slotValue, 32)));
     }
 
     /// <summary>快慢两臂各自内联尾派发（未先合流 VirtualInvokeData*）时，还原为一次接口查找与一次接口调用。</summary>
@@ -136,15 +136,21 @@ internal static class InterfaceDispatchPass
             if (state.removed.Contains(slow)) continue;
             var call = slow.Statements.OfType<Call>().FirstOrDefault(c => c.Op is null && state.owner.HelperOf(c)?.Kind == HelperKind.InterfaceLookup);
             if (call is null || call.Arguments.Length < 3 || call.Defines.FirstOrDefault() is not { } result) continue;
-            var slowExit = slow;
-            while (slowExit.NormalSuccessors.ToArray() is [var only] && only.Predecessors.Count == 1
+            var slowCallBlock = slow;
+            while (slowCallBlock.NormalSuccessors.ToArray() is [var only] && only.Predecessors.Count == 1
                 && only != slow && !only.Statements.Any(s => ReferenceEquals(s, call))
-                && slowExit.Statements.All(s => s is Define or Phi or Jump or Nop || ReferenceEquals(s, call)))
-                slowExit = only;
-            if (slowExit.Statements.LastOrDefault() is not Call { Op: null, Kind: CallKind.Indirect or CallKind.TailIndirect } indirectSlow
+                && slowCallBlock.Statements.All(s => s is Define or Phi or Jump or Nop || ReferenceEquals(s, call)))
+                slowCallBlock = only;
+            if (slowCallBlock.Statements.LastOrDefault() is not Call { Op: null, Kind: CallKind.Indirect or CallKind.TailIndirect } indirectSlow
                 || ReferenceEquals(indirectSlow, call)) continue;
             if (state.defs.Expand(indirectSlow.Target) is not Load { Width: 64 } slowLoad
                 || slowLoad.Address is not Use slowPtr || slowPtr.Variable != result) continue;
+
+            // 非尾调用内联在尾派发调用后接一个空白/纯跳转续接块（尤其在 try 内有异常边时）
+            var slowExit = slowCallBlock;
+            while (slowExit.NormalSuccessors.ToArray() is [var only] && only.Predecessors.Count == 1
+                && only.Statements.All(s => s is Jump or Nop) && only != slowCallBlock)
+                slowExit = only;
 
             Block? merge = null;
             if (indirectSlow.Kind == CallKind.Indirect)
@@ -187,12 +193,15 @@ internal static class InterfaceDispatchPass
                 if (!dominators.Dominates(head.Index, b.Index) || region.Count > 32 || b.IsLandingPad) valid = false;
                 foreach (var n in b.NormalSuccessors) work.Push(n);
             }
-            if (!valid || !region.Contains(slow) || !region.Contains(slowExit)) continue;
+            if (!valid || !region.Contains(slow) || !region.Contains(slowCallBlock) || !region.Contains(slowExit)) continue;
             if (merge is not null && (merge.Predecessors.Contains(head) || merge.Predecessors.Count(region.Contains) != 2)) continue;
             var exits = region.Where(b => merge is not null ? b.NormalSuccessors.Contains(merge) : !b.NormalSuccessors.Any()).Distinct().ToArray();
             if (exits.Length != 2 || !exits.Contains(slowExit)) continue;
             var hit = exits.Single(b => b != slowExit);
-            if (hit.Statements.LastOrDefault() is not Call { Op: null } indirectHit || indirectHit.Kind != indirectSlow.Kind) continue;
+            var hitCallBlock = hit;
+            while (hitCallBlock.Statements.All(s => s is Jump or Nop) && hitCallBlock.Predecessors is [var prev] && region.Contains(prev))
+                hitCallBlock = prev;
+            if (hitCallBlock.Statements.LastOrDefault() is not Call { Op: null } indirectHit || indirectHit.Kind != indirectSlow.Kind) continue;
             if (!region.SelectMany(b => b.Statements).All(s => s is Define or Phi or Branch or Jump or Nop
                 || ReferenceEquals(s, call) || ReferenceEquals(s, indirectSlow) || ReferenceEquals(s, indirectHit))) continue;
             if (indirectSlow.Defines.Length != indirectHit.Defines.Length
