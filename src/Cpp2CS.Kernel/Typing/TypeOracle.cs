@@ -845,12 +845,19 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         if (pointerElements.TryGetValue((SymTable.Resolve(address), width), out var viewed)) return viewed;
         var (root, offset, index, scale) = Decompose(address);
         // 不透明值没有固定位宽，只按位置访问。
-        if (width < 0 && root is LocalSym opaque && opaque.Offset == 0 && offset == 0 && index is null)
+        if (width < 0 && root is LocalSym opaque && index is null)
         {
-            if (opaque.Space.Kind == LocalKind.Argument && Parameter(opaque.Space.Argument) is { } parameter && SharedTypes.IsVariableSized(parameter))
-                return new(LocationKind.Argument, values.Syms.Arg(opaque.Space.Argument, 64), null, 0, null, [], parameter);
-            if (memory.Find(opaque.Space, 0, 1) is { Promoted: false } home && CellType(home) is { } homeType)
-                return new(LocationKind.Local, values.Syms.Local(home.Space, home.Start), null, 0, null, [], homeType);
+            if (opaque.Offset == 0 && offset == 0)
+            {
+                if (opaque.Space.Kind == LocalKind.Argument && Parameter(opaque.Space.Argument) is { } parameter && SharedTypes.IsVariableSized(parameter))
+                    return new(LocationKind.Argument, values.Syms.Arg(opaque.Space.Argument, 64), null, 0, null, [], parameter);
+                if (memory.Find(opaque.Space, 0, 1) is { Promoted: false } home && CellType(home) is { } homeType)
+                    return new(LocationKind.Local, values.Syms.Local(home.Space, home.Start), null, 0, null, [], homeType);
+            }
+            if (opaque.Space.Kind == LocalKind.Dynamic
+                && memory.Find(opaque.Space, opaque.Offset + offset, 1) is { Promoted: false } dyn
+                && dyn.Start == opaque.Offset + offset && CellType(dyn) is { } dynType)
+                return new(LocationKind.Local, values.Syms.Local(dyn.Space, dyn.Start), null, 0, null, [], dynType);
         }
         if (root is LocalSym local && index is null && memory.Find(local.Space, local.Offset + offset, width / 8) is { Promoted: false } cell && CellType(cell) is { } cellType)
         {

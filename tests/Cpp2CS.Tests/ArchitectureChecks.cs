@@ -548,6 +548,32 @@ internal static class ArchitectureChecks
             var selection = block.Statements.OfType<Define>().Single(d => d.Target == picked).Value;
             check.Equal(variant != "other-saved", selection == input, $"形参地址归一为句柄 {variant}");
         }
+        {
+            // 带溢出夹紧选择 (size + 15) 的动态分配与含偏移的帧指针基址
+            var clampSize = new Variable(Storage.Temp(904), 1);
+            var clamped = new Variable(Storage.Temp(905), 1);
+            var clampAligned = new Variable(Storage.Temp(906), 1);
+            var clampLocal = new Variable(Storage.Temp(907), 1);
+            var clampBlock = new Block(0)
+            {
+                Statements =
+                [
+                    new Define(4, clampSize, new Ir.Convert(ConvKind.ZeroExtend, Field(facts.RuntimeLayout.ClassStackSlotSize, 32), 64)),
+                    new Define(8, clamped, new Select(
+                        new Compare(Cond.Ugt, new Binary(BinOp.Add, new Use(clampSize, 64), Expr.C(15, 64), 64), new Use(clampSize, 64)),
+                        new Binary(BinOp.Add, new Use(clampSize, 64), Expr.C(15, 64), 64),
+                        Expr.C(0x0ffffffffffffff0, 64), 64)),
+                    new Define(12, clampAligned, new Binary(BinOp.And, new Use(clamped, 64), Expr.C(0xfffffffffffffff0, 64), 64)),
+                    new Define(16, clampLocal, new Binary(BinOp.Sub, new Binary(BinOp.Add, new FrameAddress(0), Expr.C(unchecked((ulong)-120L), 64), 64), new Use(clampAligned, 64), 64)),
+                    new Return(20),
+                ],
+            };
+            var clampFn = new MachineFunction { Entry = 0, Range = new(0, 24, CodeRegion.Managed, default), Blocks = [clampBlock] };
+            var clampState = new IdiomState(new IdiomRewriter(facts), clampFn);
+            check.True(clampState.SharedValues()
+                && clampBlock.Statements.OfType<Define>().Any(d => d.Target == clampLocal && d.Value is StackAllocation),
+                "带溢出夹紧与加减帧基址的 stackslot_size 动态分配归一为 StackAllocation");
+        }
         // invoker 槽的两种表示合流：isValue(T) ? a : *a。
         foreach (var variant in new[] { "repr", "different" })
         {

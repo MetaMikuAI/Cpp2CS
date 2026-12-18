@@ -74,7 +74,37 @@ internal static class SharedValuesPass
     {
         ClassProperty { Kind: ClassPropertyKind.StackSlotSize } size => size.Type,
         Ir.Convert { Kind: ConvKind.ZeroExtend or ConvKind.Truncate } conversion => SlotSizeOf(conversion.Operand),
+        Extract { Low: 0 } extract => SlotSizeOf(extract.Operand),
         _ => null,
+    };
+
+    private static Expr? StackSizeBeforeAlign(IdiomState state, Expr expr)
+    {
+        Expr? UnwrapClamp(Expr candidate, Func<Variable, Phi?> phis)
+        {
+            var expanded = state.defs.Expand(candidate);
+            if (expanded is Binary { Op: BinOp.Add, Left: var size, Right: Const { Value: 15 } }) return size;
+            if (expanded is Select select && IsClampConst(state.defs.Expand(select.False)))
+                return UnwrapClamp(select.True, phis);
+            if (expanded is Select selectRev && IsClampConst(state.defs.Expand(selectRev.True)))
+                return UnwrapClamp(selectRev.False, phis);
+            if (expanded is Use use && phis(use.Variable) is { Sources: [var a, var b] })
+            {
+                if (IsClampConst(state.defs.Expand(new Use(b, 64)))) return UnwrapClamp(new Use(a, 64), phis);
+                if (IsClampConst(state.defs.Expand(new Use(a, 64)))) return UnwrapClamp(new Use(b, 64), phis);
+            }
+            return null;
+        }
+        static bool IsClampConst(Expr e) => e is Const { Value: 0x0ffffffffffffff0 or 0xfffffffffffffff0 };
+        var byTarget = state.function.Blocks.SelectMany(b => b.Statements).OfType<Phi>().ToDictionary(p => p.Target);
+        return UnwrapClamp(expr, v => byTarget.GetValueOrDefault(v));
+    }
+
+    private static bool IsStackOrigin(Expr expr) => expr switch
+    {
+        FrameAddress or StackAllocation => true,
+        Binary { Op: BinOp.Add or BinOp.Sub, Left: var left, Right: Const } => IsStackOrigin(left),
+        _ => false,
     };
 
     /// <summary>向下分配一个按 16 字节对齐的 stackslot_size(T)：T 的局部。</summary>
@@ -85,10 +115,10 @@ internal static class SharedValuesPass
             for (var i = 0; i < block.Statements.Count; i++)
             {
                 if (block.Statements[i] is not Define { Value: Binary { Op: BinOp.Sub, Left: var from, Right: var aligned } } define
-                    || state.defs.Expand(aligned) is not Binary { Op: BinOp.And, Left: Binary { Op: BinOp.Add, Left: var size, Right: Const { Value: 15 } },
-                        Right: Const { Value: 0x1fffffff0 or 0xfffffffffffffff0 } }
-                    || SlotSizeOf(size) is not { } type
-                    || state.defs.Expand(from) is not (FrameAddress or Binary { Op: BinOp.Sub } or StackAllocation)) continue;
+                    || state.defs.Expand(aligned) is not Binary { Op: BinOp.And, Left: var unaligned, Right: Const { Value: 0x1fffffff0 or 0xfffffffffffffff0 } }
+                    || StackSizeBeforeAlign(state, unaligned) is not { } size
+                    || SlotSizeOf(state.defs.Expand(size)) is not { } type
+                    || !IsStackOrigin(state.defs.Expand(from))) continue;
                 block.Statements[i] = define with { Value = new StackAllocation(define.Address, type) };
                 changed = true;
             }
