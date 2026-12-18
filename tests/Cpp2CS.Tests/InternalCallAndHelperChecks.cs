@@ -96,6 +96,7 @@ internal static class InternalCallAndHelperChecks
         OutlinedInvokerInliningCases(check);
         SplitArmInterfaceSlotZeroAndBridgeCases(check);
         StaticCrtImportAndExceptionHelperSymbolCases(check);
+        ReadOnlyStringSectionCases(check);
     }
 
     private static void InternalCallSignatureCases(Assertions check)
@@ -771,6 +772,46 @@ internal static class InternalCallAndHelperChecks
         {
             if (File.Exists(tsv)) File.Delete(tsv);
         }
+    }
+
+    private static void ReadOnlyStringSectionCases(Assertions check)
+    {
+        const ulong imageBase = 0x180000000UL;
+        var bytes = new byte[0x3000];
+        var s = bytes.AsSpan();
+        bytes[0] = (byte)'M'; bytes[1] = (byte)'Z';
+        BinaryPrimitives.WriteUInt32LittleEndian(s[60..], 64);
+        BinaryPrimitives.WriteUInt32LittleEndian(s[64..], 0x4550);
+        BinaryPrimitives.WriteUInt16LittleEndian(s[68..], 0x8664);
+        BinaryPrimitives.WriteUInt16LittleEndian(s[70..], 2);
+        BinaryPrimitives.WriteUInt16LittleEndian(s[84..], 112);
+        var opt = 88;
+        BinaryPrimitives.WriteUInt16LittleEndian(s[opt..], 0x20b);
+        BinaryPrimitives.WriteUInt64LittleEndian(s[(opt + 24)..], imageBase);
+        BinaryPrimitives.WriteUInt32LittleEndian(s[(opt + 32)..], 0x1000);
+        BinaryPrimitives.WriteUInt32LittleEndian(s[(opt + 36)..], 0x200);
+        BinaryPrimitives.WriteUInt32LittleEndian(s[(opt + 56)..], 0x3000);
+        BinaryPrimitives.WriteUInt32LittleEndian(s[(opt + 60)..], 0x400);
+        var sec = opt + 112;
+        void WriteSection(int index, string name, uint rva, uint offset, uint characteristics)
+        {
+            var span = bytes.AsSpan(sec + index * 40);
+            System.Text.Encoding.ASCII.GetBytes(name).CopyTo(span);
+            BinaryPrimitives.WriteUInt32LittleEndian(span[8..], 0x1000);
+            BinaryPrimitives.WriteUInt32LittleEndian(span[12..], rva);
+            BinaryPrimitives.WriteUInt32LittleEndian(span[16..], 0x1000);
+            BinaryPrimitives.WriteUInt32LittleEndian(span[20..], offset);
+            BinaryPrimitives.WriteUInt32LittleEndian(span[36..], characteristics);
+        }
+        WriteSection(0, ".rdata", 0x1000, 0x1000, 0x40000040);
+        WriteSection(1, ".data", 0x2000, 0x2000, 0xC0000040);
+        System.Text.Encoding.ASCII.GetBytes("System.Array::Clear\0").CopyTo(s[0x1000..]);
+        System.Text.Encoding.ASCII.GetBytes("System.Writable::Bad\0").CopyTo(s[0x2000..]);
+        var image = ImageDocument.Parse(bytes);
+        check.Equal("System.Array::Clear", ImageStrings.CString(image, imageBase + 0x1000),
+            "PE 只读数据节 .rdata 中的 C 字符串可正常读取");
+        check.True(ImageStrings.CString(image, imageBase + 0x2000) is null,
+            "反例：可写数据节 .data 中的字符串不被视为只读 C 字符串");
     }
 
     private static ImageDocument ExportImage(string name, ulong address)

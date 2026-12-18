@@ -3,13 +3,13 @@ using Cpp2CS.Image;
 
 namespace Cpp2CS.Facts;
 
-/// <summary>只读映像中的 C 字符串读取：目标必须在 .rodata 内，且为以 0 结尾的可打印 ASCII。</summary>
+/// <summary>只读映像中的 C 字符串读取：目标必须在只读数据节（.rodata / .rdata）内，且为以 0 结尾的可打印 ASCII。</summary>
 public static class ImageStrings
 {
     public static string? CString(ImageDocument image, ulong address)
     {
         var section = image.SectionAt(address);
-        if (section is null || section.Name != ".rodata") return null;
+        if (section is null || section.Writable || section.Executable || section.Name is not (".rodata" or ".rdata")) return null;
         var bytes = image.ReadUpTo(address, 512);
         var end = bytes.IndexOf((byte)0);
         if (end <= 0) return null;

@@ -12,6 +12,7 @@ public sealed record CodeRelocation(ulong Address, int Size, string Kind, long R
 /// <summary>节头表中的一节。Flags 为 ELF sh_flags（2 SHF_ALLOC，4 SHF_EXECINSTR）；PE 节以可执行位换算。</summary>
 public sealed record ImageSection(string Name, ulong Address, ulong Size, uint Type, ulong Flags)
 {
+    public bool Writable => (Flags & 1) != 0;
     public bool Executable => (Flags & 4) != 0;
     public bool Contains(ulong address) => address >= Address && address - Address < Size;
 }
