@@ -34,7 +34,7 @@ internal static class FlowChecks
         public ImageDocument Image => image!;
         public CallingConvention Convention { get; } = Arm64Machine.CreateConvention();
         public IExceptionContract Exceptions { get; } = new StandardExceptionContract(new ExceptionEntryAbi(Storage.Gpr(0), null));
-        public IStackGuardContract StackGuard => NullStackGuardContract.Instance;
+        public IStackGuardContract StackGuard { get; init; } = NullStackGuardContract.Instance;
         public bool HasGlobalDataReference(ulong start, ulong end) => false;
 
         public int Lift(ulong address, List<Stmt> output)
@@ -52,6 +52,7 @@ internal static class FlowChecks
         CyclicQueryOrderIsStable(check);
         DepthLimitDoesNotLeakCachedResult(check);
         RelativeRvaAndTwoLevelJumpTables(check);
+        StackProbeBecomesNopInCfg(check);
     }
 
     private static void TerminalCallIsLocal(Assertions check)
@@ -341,4 +342,33 @@ internal static class FlowChecks
         return ImageDocument.Parse(bytes);
     }
 
+    private sealed class ProbeGuard(ulong probeTarget) : IStackGuardContract
+    {
+        public bool IsThreadPointer(Expr value) => false;
+        public bool IsGuardLoad(Expr expression) => false;
+        public bool IsFailureImport(string importSymbol) => false;
+        public Storage? StackProbeSizeRegister => Storage.Gpr(0);
+        public bool IsStackProbe(ulong target) => target == probeTarget;
+    }
+
+    private static void StackProbeBecomesNopInCfg(Assertions check)
+    {
+        var fn = new CodeFunction(0x100, 0x114, CodeRegion.Managed, BoundaryEvidence.EhFrame);
+        var code = new StubCodeMap(fn);
+        var machine = new StubMachine(new Dictionary<ulong, Stmt[]>
+        {
+            [0x100] = [new Assign(0x100, Storage.Gpr(0), Expr.C(0x2000, 64))],
+            [0x104] = [new Call(0x104, CallKind.Direct, Expr.C(0x9000, 64))],
+            [0x108] = [new Call(0x108, CallKind.Direct, Expr.C(0x9004, 64))],
+            [0x10c] = [new Assign(0x10c, Storage.Gpr(31), new Binary(BinOp.Sub, new Read(Storage.Gpr(31), 64), new Read(Storage.Gpr(0), 64), 64))],
+            [0x110] = [new Return(0x110)],
+        })
+        { StackGuard = new ProbeGuard(0x9000) };
+        var cfg = new CfgBuilder(machine, code).Build(0x100);
+        var stmts = cfg.Blocks.SelectMany(b => b.Statements).ToArray();
+        check.True(!stmts.OfType<Call>().Any(c => c.Target is Const { Value: 0x9000 })
+            && stmts.OfType<Nop>().Any(n => n.Address == 0x104)
+            && stmts.OfType<Call>().Any(c => c.Target is Const { Value: 0x9004 }),
+            "CfgBuilder 将平台栈探测调用替换为空操作并保留普通调用");
+    }
 }

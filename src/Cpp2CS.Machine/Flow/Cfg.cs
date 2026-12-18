@@ -342,6 +342,12 @@ public sealed class CfgBuilder
                     insn.Ends = true;
                     break;
                 case Call call:
+                    if (call.Kind == CallKind.Direct && call.Target is Const probe && owner.machine.StackGuard.IsStackProbe(probe.Value))
+                    {
+                        statements[^1] = new Nop(call.Address, "stack probe");
+                        insn.FallsThrough = true;
+                        break;
+                    }
                     insn.IsCall = true;
                     if (call.Kind == CallKind.Direct && call.Target is Const callee && owner.NoReturn.IsNoReturn(callee.Value))
                     {
