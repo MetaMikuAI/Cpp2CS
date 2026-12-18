@@ -103,7 +103,8 @@ internal static class SharedValuesPass
     private static bool IsStackOrigin(Expr expr) => expr switch
     {
         FrameAddress or StackAllocation => true,
-        Binary { Op: BinOp.Add or BinOp.Sub, Left: var left, Right: Const } => IsStackOrigin(left),
+        Binary { Op: BinOp.Add, Left: var left, Right: Const } => IsStackOrigin(left),
+        Binary { Op: BinOp.Sub, Left: var left } => IsStackOrigin(left),
         _ => false,
     };
 
