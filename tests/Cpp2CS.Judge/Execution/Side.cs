@@ -169,7 +169,7 @@ internal abstract partial class Side(World world)
     public static bool InExceptionRegion(ulong address) => address - World.ExceptionBase < World.ExceptionSize;
 
     /// <summary>新建 type 的对象（size 为含对象头的大小）：清零、写 klass；非异常对象记一个 new 事件。</summary>
-    public ulong New(TypeRef type, int size, string? detail = null)
+    public ulong New(TypeRef type, int size, string? detail = null, long arrayLength = -1)
     {
         var exception = IsException(type);
         ref var cursor = ref exception ? ref exceptionTop : ref heapTop;
@@ -178,6 +178,8 @@ internal abstract partial class Side(World world)
         cursor += (ulong)size;
         if (cursor > (exception ? World.ExceptionBase + World.ExceptionSize : World.HeapBase + World.HeapSize)) throw new Unsupported("堆已满");
         World.RegisterObject(address, type);
+        if (type is ArrayRef array && arrayLength > 0)
+            World.RegisterArray(address, array.Element, arrayLength, World.StorageSize(array.Element));
         Write(address, new byte[size]);
         WriteValue(address + RuntimeLayout.ObjectKlass, World.Klass(type), 8);
         if (!exception) Event(detail is null ? $"new {type}" : $"new {type} {detail}");
@@ -190,7 +192,7 @@ internal abstract partial class Side(World world)
         var elementSize = World.StorageSize(type.Element);
         if (length > (long)(World.HeapSize - RuntimeLayout.ArrayData) / elementSize)
             throw new Unsupported("数组超出验证堆容量");
-        var address = New(type, RuntimeLayout.ArrayData + (int)length * elementSize, $"[{length}]");
+        var address = New(type, RuntimeLayout.ArrayData + (int)length * elementSize, $"[{length}]", length);
         WriteValue(address + RuntimeLayout.ArrayMaxLength, (ulong)length, 8);
         return address;
     }

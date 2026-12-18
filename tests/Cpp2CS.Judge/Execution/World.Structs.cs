@@ -6,6 +6,7 @@ namespace Cpp2CS.Judge.Execution;
 internal sealed partial class World
 {
     private readonly HashSet<ulong> padding = [];
+    private readonly Dictionary<TypeRef, int[]> structPadding = new();
     private readonly Dictionary<(int, TypeRef), byte[]> structReturns = new();
     private readonly Dictionary<(int Call, int Argument, TypeRef Type), byte[]> callWrites = new();
 
@@ -20,21 +21,45 @@ internal sealed partial class World
     public bool Observable(ulong address) => Compared(address) && !padding.Contains(address);
 
     /// <summary>仅排除已由字段布局证明的结构体填充；普通对象/运行时数据的比较规则不变。</summary>
-    public void RegisterValue(ulong address, TypeRef type)
+    private int[] PaddingOffsets(TypeRef type)
     {
-        if (!Aapcs64Classifier.IsStruct(type)) return;
+        if (structPadding.TryGetValue(type, out var cached)) return cached;
+        if (!NativeAbiTypes.IsStruct(type)) return structPadding[type] = [];
         var bytes = new bool[StorageSize(type)];
         foreach (var leaf in Index.StructAbi.Classifier.Leaves(type))
             for (var i = 0; i < leaf.Size; i++) bytes[leaf.Offset + i] = true;
-        for (var i = 0; i < bytes.Length; i++) if (!bytes[i]) padding.Add(address + (ulong)i);
+        var list = new List<int>();
+        for (var i = 0; i < bytes.Length; i++) if (!bytes[i]) list.Add(i);
+        return structPadding[type] = list.ToArray();
+    }
+
+    public void RegisterValue(ulong address, TypeRef type)
+    {
+        foreach (var offset in PaddingOffsets(type)) padding.Add(address + (ulong)offset);
     }
 
     public void RegisterObject(ulong address, TypeRef type)
     {
+        if (NativeAbiTypes.IsStruct(type))
+        {
+            RegisterValue(address + (ulong)RuntimeLayout.ObjectHeaderSize, type);
+            return;
+        }
         for (var current = type as DefinitionRef; current is not null;
              current = current.Definition.BaseType?.Substitute(current.Arguments, []) as DefinitionRef)
             if (Layouts.Of(current) is { } layout)
                 foreach (var field in layout.Fields) RegisterValue(address + (ulong)field.Offset, field.Type);
+    }
+
+    public void RegisterArray(ulong address, TypeRef element, long length, int elementSize)
+    {
+        var offsets = PaddingOffsets(element);
+        if (offsets.Length == 0) return;
+        for (long i = 0; i < length; i++)
+        {
+            var item = address + (ulong)RuntimeLayout.ArrayData + (ulong)(i * elementSize);
+            foreach (var offset in offsets) padding.Add(item + (ulong)offset);
+        }
     }
 
     public byte[] ValueBytes(TypeRef type, string key)
