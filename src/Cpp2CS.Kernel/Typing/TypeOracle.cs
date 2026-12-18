@@ -754,13 +754,21 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         }
     }
 
-    private static void Flatten(Sym sym, List<Sym> terms)
+    private void Flatten(Sym sym, List<Sym> terms)
     {
         sym = SymTable.Resolve(sym);
         if (sym is OpSym { Op.Kind: OperatorKind.Binary } add && add.Op.Binary == BinOp.Add)
         {
             Flatten(add.Args[0], terms);
             Flatten(add.Args[1], terms);
+        }
+        else if (sym is OpSym { Width: 64, Op.Kind: OperatorKind.Binary, Args: [var inner, ConstSym { Value: > 1 and <= 4096 } factor] } mul
+            && mul.Op.Binary == BinOp.Mul
+            && SymTable.Resolve(inner) is OpSym { Width: 64, Op.Kind: OperatorKind.Binary, Args: [var left, ConstSym c] } innerAdd
+            && innerAdd.Op.Binary == BinOp.Add)
+        {
+            Flatten(values.Syms.Binary(BinOp.Mul, left, factor, 64), terms);
+            terms.Add(values.Syms.Const(unchecked(c.Value * factor.Value), 64));
         }
         else terms.Add(sym);
     }

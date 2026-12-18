@@ -726,10 +726,11 @@ internal static class InternalCallAndHelperChecks
             File.WriteAllText(tsv, string.Join("\n",
                 "0x00\t16\tG\tmemset",
                 "0x10\t16\tG\tmemcpy",
-                "0x20\t16\tG\tfloor",
+                "0x20\t16\tG\tmodf",
                 "0x30\t16\tG\til2cpp_codegen_get_invalid_cast_exception",
                 "0x40\t16\tG\til2cpp::vm::Exception::RaiseNullReferenceException",
-                "0x50\t16\tG\tcustom_unmapped_helper") + "\n");
+                "0x50\t16\tG\tcustom_unmapped_helper",
+                "0x60\t16\tG\tsqrt") + "\n");
             var bytes = new byte[120];
             bytes[0] = 0x7f; bytes[1] = (byte)'E'; bytes[2] = (byte)'L'; bytes[3] = (byte)'F';
             bytes[4] = 2; bytes[5] = 1; bytes[6] = 1;
@@ -753,16 +754,19 @@ internal static class InternalCallAndHelperChecks
                 new CodeFunction(0x2020, 0x2030, CodeRegion.Managed, BoundaryEvidence.EhFrame),
                 new CodeFunction(0x2030, 0x2040, CodeRegion.Managed, BoundaryEvidence.EhFrame),
                 new CodeFunction(0x2040, 0x2050, CodeRegion.Managed, BoundaryEvidence.EhFrame),
-                new CodeFunction(0x2050, 0x2060, CodeRegion.Managed, BoundaryEvidence.EhFrame));
+                new CodeFunction(0x2050, 0x2060, CodeRegion.Managed, BoundaryEvidence.EhFrame),
+                new CodeFunction(0x2060, 0x2070, CodeRegion.Managed, BoundaryEvidence.EhFrame));
             var provider = new SymbolHelperProvider(map, isRegistered: _ => false);
             var identified = provider.Identify(new Dictionary<ulong, int>
             {
-                [0x2000] = 1, [0x2010] = 1, [0x2020] = 1, [0x2030] = 1, [0x2040] = 1, [0x2050] = 1,
+                [0x2000] = 1, [0x2010] = 1, [0x2020] = 1, [0x2030] = 1, [0x2040] = 1, [0x2050] = 1, [0x2060] = 1,
             });
             check.True(identified[0x2000] is { Kind: HelperKind.Import, Detail: "memset" }
                 && identified[0x2010] is { Kind: HelperKind.Import, Detail: "memcpy" }
-                && identified[0x2020] is { Kind: HelperKind.Import, Detail: "floor" },
-                "静态链接的标准 CRT 内存与数学函数按符号映射为 Import helper");
+                && identified[0x2020] is { Kind: HelperKind.Import, Detail: "modf" },
+                "静态链接的标准 CRT 内存与 modf 函数按符号映射为 Import helper");
+            check.Equal(HelperKind.Unknown, identified[0x2060].Kind,
+                "反例：映像不含 libm.so 依赖时不将静态数学函数抢占为 Import helper，保留给 InternalCall 绑定");
             check.True(identified[0x2030] is { Kind: HelperKind.GetException, Detail: "System.InvalidCastException" }
                 && identified[0x2040] is { Kind: HelperKind.Throw, Detail: "System.NullReferenceException" },
                 "VM 异常抛出与 InvalidCast 获取函数按符号映射为对应 helper");

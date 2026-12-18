@@ -117,9 +117,11 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
         new("memmove", HelperKind.Import, Detail: "memmove"),
         new("memset", HelperKind.Import, Detail: "memset"),
         new("modf", HelperKind.Import, Detail: "modf"),
-        new("sincosf", HelperKind.Import, Detail: "sincosf"),
-        .. MathImportRules(),
     ];
+
+    private static readonly ILookup<string, HelperRule> LibmRulesByName = MathImportRules()
+        .Append(new HelperRule("sincosf", HelperKind.Import, Detail: "sincosf"))
+        .ToLookup(r => r.QualifiedName, StringComparer.Ordinal);
 
     private static HelperRule[] MathImportRules()
     {
@@ -145,6 +147,7 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
     private readonly ICodeScan? scan;
     private readonly IReadOnlyDictionary<string, HelperKind> abiSymbols;
     private readonly Func<ulong, bool>? isRegistered;
+    private readonly bool hasLibm;
     private readonly Dictionary<ulong, string[]> exportsByAddress;
     private readonly Dictionary<string, ulong[]> addressesByQualifiedName;
     private Dictionary<ulong, RuntimeHelper>? mutableHelpers = [];
@@ -165,6 +168,7 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
         this.scan = scan;
         this.abiSymbols = abiSymbols ?? ElfAbiSymbols;
         this.isRegistered = isRegistered;
+        hasLibm = map.Image.NeededLibraries.Any(n => n is "libm.so" or "libm.so.6");
         exportsByAddress = map.Image.Exports
             .GroupBy(p => p.Value)
             .ToDictionary(g => g.Key, g => g.Select(p => p.Key).OrderBy(n => n, StringComparer.Ordinal).ToArray());
@@ -172,7 +176,7 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
         foreach (var (addr, list) in map.Image.DebugFunctionSymbols)
             foreach (var sym in list)
             {
-                if (!RulesByName.Contains(sym.QualifiedName)) continue;
+                if (!RulesByName.Contains(sym.QualifiedName) && !(hasLibm && LibmRulesByName.Contains(sym.QualifiedName))) continue;
                 if (!byName.TryGetValue(sym.QualifiedName, out var set)) byName[sym.QualifiedName] = set = [];
                 set.Add(addr);
             }
@@ -242,7 +246,10 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
                     matched.Add((new RuntimeHelper(address, abiKind, null, $"符号 {symbol.QualifiedName}", sites), symbol.QualifiedName));
                     continue;
                 }
-                foreach (var rule in RulesByName[symbol.QualifiedName])
+                var symbolRules = hasLibm
+                    ? RulesByName[symbol.QualifiedName].Concat(LibmRulesByName[symbol.QualifiedName])
+                    : RulesByName[symbol.QualifiedName];
+                foreach (var rule in symbolRules)
                 {
                     if (!MatchesRule(rule, symbol, address)) continue;
                     matched.Add((new RuntimeHelper(address, rule.Kind, rule.Detail, $"符号 {symbol.QualifiedName}", sites)
