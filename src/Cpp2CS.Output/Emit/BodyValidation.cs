@@ -224,15 +224,17 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
                     return new(EmissionProblemKind.Unsupported, $"运算 {b.Op} 尚未支持 CIL 写出");
                 if (CilOperators.NativeArithmetic(b.Op) && b.Width is not (32 or 64))
                     return new(EmissionProblemKind.Unsupported, $"运算 {b.Op} 需要 32 或 64 位标量");
-                // CIL rem 对零除数和 MinValue rem -1 抛出，ARM64 没有对应的取余指令，只写出不会抛出的常量除数。
-                if (b.Op is BinOp.SRem or BinOp.URem && (b.Right is not ConstantValue { Bits: var divisor }
-                    || (divisor & Expr.Mask(b.Width)) == 0 || b.Op == BinOp.SRem && (divisor & Expr.Mask(b.Width)) == Expr.Mask(b.Width)))
-                    return new(EmissionProblemKind.Unsupported, $"运算 {b.Op} 需要不会抛出的常量除数");
                 if (b.Left.Width != b.Width || b.Right.Width != b.Width && b.Op is not (BinOp.Shl or BinOp.LShr or BinOp.AShr)) return new(EmissionProblemKind.Unsupported, "运算 位宽不一致");
                 break;
             case UnaryValue u:
                 if (u.Width == 0 || u.Operand.Width == 0)
                     return new(EmissionProblemKind.Unsupported, "运算 缺少标量位宽");
+                if (u.Op == UnOp.Bswap)
+                {
+                    if (u.Width is not (16 or 32 or 64) || u.Operand.Width != u.Width)
+                        return new(EmissionProblemKind.Unsupported, $"运算 {u.Op} 需要同宽 16/32/64 位标量");
+                    break;
+                }
                 if (CilOperators.Unary(u.Op) is null && CilOperators.Math(u.Op) is null)
                     return new(EmissionProblemKind.Unsupported, $"运算 {u.Op} 尚未支持 CIL 写出");
                 break;
@@ -248,7 +250,7 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
                     && !ManagedTypes.IsReferenceType(c.Left.Type) && !ManagedTypes.IsReferenceType(c.Right.Type))
                     return new(EmissionProblemKind.Unsupported, "比较 非引用操作数缺少标量位宽");
                 if (c.Condition is not (Cond.Eq or Cond.Ne or Cond.Slt or Cond.Sle or Cond.Sgt or Cond.Sge or Cond.Ult or Cond.Ule or Cond.Ugt or Cond.Uge
-                    or Cond.FEq or Cond.FNe or Cond.FUne or Cond.FLt or Cond.FLe or Cond.FGt or Cond.FGe or Cond.FUlt or Cond.FUle or Cond.FUgt or Cond.FUge
+                    or Cond.FEq or Cond.FNe or Cond.FUeq or Cond.FUne or Cond.FLt or Cond.FLe or Cond.FGt or Cond.FGe or Cond.FUlt or Cond.FUle or Cond.FUgt or Cond.FUge
                     or Cond.FOrdered or Cond.FUnordered))
                     return new(EmissionProblemKind.Unsupported, $"比较 {c.Condition} 尚未支持");
                 break;
@@ -265,7 +267,7 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
         UnaryValue { Op: UnOp.FNeg or UnOp.FAbs or UnOp.FSqrt or UnOp.FFloor or UnOp.FCeil or UnOp.FTrunc or UnOp.FRoundEven } u => [u.Operand],
         BinaryValue b when b.Op is BinOp.FMin or BinOp.FMax or BinOp.FMinNumber or BinOp.FMaxNumber
             || b.Op is not (BinOp.SDiv or BinOp.UDiv) && types.Kind(b.Type) is TypeKind.Float or TypeKind.Double => [b.Left, b.Right],
-        ComparisonValue { Condition: Cond.FEq or Cond.FNe or Cond.FUne or Cond.FLt or Cond.FLe or Cond.FGt or Cond.FGe
+        ComparisonValue { Condition: Cond.FEq or Cond.FNe or Cond.FUeq or Cond.FUne or Cond.FLt or Cond.FLe or Cond.FGt or Cond.FGe
             or Cond.FUlt or Cond.FUle or Cond.FUgt or Cond.FUge or Cond.FOrdered or Cond.FUnordered } c => [c.Left, c.Right],
         _ => [],
     };

@@ -76,24 +76,80 @@ public static class NativeArithmetic
         il.Append(done);
     }
 
+    public static void ByteSwap(ILProcessor il, int width, Func<string, TypeReference>? corlib = null)
+    {
+        if (width is not (16 or 32 or 64)) throw new ArgumentOutOfRangeException(nameof(width));
+        var module = il.Body.Method.Module;
+        var type = width == 64
+            ? corlib?.Invoke("System.UInt64") ?? module.TypeSystem.UInt64
+            : corlib?.Invoke("System.UInt32") ?? module.TypeSystem.UInt32;
+        var value = new VariableDefinition(type);
+        il.Body.Variables.Add(value);
+        il.Emit(OpCodes.Stloc, value);
+        if (width == 16)
+        {
+            il.Emit(OpCodes.Ldloc, value); il.Emit(OpCodes.Ldc_I4, 0xff); il.Emit(OpCodes.And); il.Emit(OpCodes.Ldc_I4_8); il.Emit(OpCodes.Shl);
+            il.Emit(OpCodes.Ldloc, value); il.Emit(OpCodes.Ldc_I4_8); il.Emit(OpCodes.Shr_Un); il.Emit(OpCodes.Ldc_I4, 0xff); il.Emit(OpCodes.And);
+            il.Emit(OpCodes.Or);
+            il.Emit(OpCodes.Conv_U2);
+            return;
+        }
+        if (width == 32)
+        {
+            il.Emit(OpCodes.Ldloc, value); il.Emit(OpCodes.Ldc_I4, 0x000000ff); il.Emit(OpCodes.And); il.Emit(OpCodes.Ldc_I4, 24); il.Emit(OpCodes.Shl);
+            il.Emit(OpCodes.Ldloc, value); il.Emit(OpCodes.Ldc_I4, 0x0000ff00); il.Emit(OpCodes.And); il.Emit(OpCodes.Ldc_I4_8); il.Emit(OpCodes.Shl);
+            il.Emit(OpCodes.Or);
+            il.Emit(OpCodes.Ldloc, value); il.Emit(OpCodes.Ldc_I4_8); il.Emit(OpCodes.Shr_Un); il.Emit(OpCodes.Ldc_I4, 0x0000ff00); il.Emit(OpCodes.And);
+            il.Emit(OpCodes.Or);
+            il.Emit(OpCodes.Ldloc, value); il.Emit(OpCodes.Ldc_I4, 24); il.Emit(OpCodes.Shr_Un);
+            il.Emit(OpCodes.Or);
+            return;
+        }
+        void Part(ulong mask, int shift, bool right)
+        {
+            il.Emit(OpCodes.Ldloc, value);
+            if (right)
+            {
+                il.Emit(OpCodes.Ldc_I4, shift);
+                il.Emit(OpCodes.Shr_Un);
+                if (mask != ulong.MaxValue) { il.Emit(OpCodes.Ldc_I8, unchecked((long)mask)); il.Emit(OpCodes.And); }
+            }
+            else
+            {
+                il.Emit(OpCodes.Ldc_I8, unchecked((long)mask));
+                il.Emit(OpCodes.And);
+                il.Emit(OpCodes.Ldc_I4, shift);
+                il.Emit(OpCodes.Shl);
+            }
+        }
+        Part(0x00000000000000ffUL, 56, false);
+        Part(0x000000000000ff00UL, 40, false); il.Emit(OpCodes.Or);
+        Part(0x0000000000ff0000UL, 24, false); il.Emit(OpCodes.Or);
+        Part(0x00000000ff000000UL, 8, false); il.Emit(OpCodes.Or);
+        Part(0x00000000ff000000UL, 8, true); il.Emit(OpCodes.Or);
+        Part(0x0000000000ff0000UL, 24, true); il.Emit(OpCodes.Or);
+        Part(0x000000000000ff00UL, 40, true); il.Emit(OpCodes.Or);
+        Part(ulong.MaxValue, 56, true); il.Emit(OpCodes.Or);
+    }
+
     public static void Emit(ILProcessor il, BinOp operation, int width, Func<string, TypeReference>? corlib = null,
         Func<string, MethodReference>? bitConverter = null, ulong? rightConstant = null)
     {
         if (width is not (32 or 64)) throw new ArgumentOutOfRangeException(nameof(width));
-        if (operation is BinOp.SRem or BinOp.URem)
-        {
-            // 写出检查保证除数是非零常量，有符号时也不是 -1：rem 不会抛出，结果与截断除法的余数相同。
-            if (rightConstant is not { } divisor || (divisor & Expr.Mask(width)) == 0
-                || operation == BinOp.SRem && (divisor & Expr.Mask(width)) == Expr.Mask(width)) throw new ArgumentOutOfRangeException(nameof(rightConstant));
-            il.Emit(operation == BinOp.SRem ? OpCodes.Rem : OpCodes.Rem_Un);
-            return;
-        }
+        var isSignedDivRem = operation is BinOp.SDiv or BinOp.SRem;
+        var isDivRem = isSignedDivRem || operation is BinOp.UDiv or BinOp.URem;
         // 已知非零且不会触发有符号溢出的除数不需要原生异常行为的保护分支。
-        if (operation is BinOp.SDiv or BinOp.UDiv && rightConstant is { } constant
+        if (isDivRem && rightConstant is { } constant
             && (constant & Expr.Mask(width)) != 0
-            && (operation == BinOp.UDiv || (constant & Expr.Mask(width)) != Expr.Mask(width)))
+            && (!isSignedDivRem || (constant & Expr.Mask(width)) != Expr.Mask(width)))
         {
-            il.Emit(operation == BinOp.SDiv ? OpCodes.Div : OpCodes.Div_Un);
+            il.Emit(operation switch
+            {
+                BinOp.SDiv => OpCodes.Div,
+                BinOp.UDiv => OpCodes.Div_Un,
+                BinOp.SRem => OpCodes.Rem,
+                _ => OpCodes.Rem_Un,
+            });
             return;
         }
         var module = il.Body.Method.Module;
@@ -111,23 +167,31 @@ public static class NativeArithmetic
             else il.Emit(OpCodes.Ldc_I8, unchecked((long)value));
         }
         var done = Instruction.Create(OpCodes.Nop);
-        if (operation is BinOp.SDiv or BinOp.UDiv)
+        if (isDivRem)
         {
-            var type = operation == BinOp.SDiv ? corlib?.Invoke(width == 32 ? "System.Int32" : "System.Int64") ?? (width == 32 ? module.TypeSystem.Int32 : module.TypeSystem.Int64) : integer;
+            var type = isSignedDivRem ? corlib?.Invoke(width == 32 ? "System.Int32" : "System.Int64") ?? (width == 32 ? module.TypeSystem.Int32 : module.TypeSystem.Int64) : integer;
             var left = Local(type); var right = Local(type);
             il.Emit(OpCodes.Stloc, right); il.Emit(OpCodes.Stloc, left);
             var nonzero = Instruction.Create(OpCodes.Nop);
             il.Emit(OpCodes.Ldloc, right); il.Emit(OpCodes.Brtrue, nonzero);
             Bits(0); il.Emit(OpCodes.Br, done); il.Append(nonzero);
-            if (operation == BinOp.SDiv)
+            if (isSignedDivRem)
             {
                 var divide = Instruction.Create(OpCodes.Nop);
                 il.Emit(OpCodes.Ldloc, right); Bits(ulong.MaxValue); il.Emit(OpCodes.Ceq); il.Emit(OpCodes.Brfalse, divide);
-                // ARM64 的最小整数 / -1 回绕；CIL div 会抛出，因此使用不检查溢出的 neg。
-                il.Emit(OpCodes.Ldloc, left); il.Emit(OpCodes.Neg); il.Emit(OpCodes.Br, done); il.Append(divide);
+                // 最小整数 / -1 回绕且余数为 0；CIL div/rem 会抛出，因此单独返回取负或 0。
+                if (operation == BinOp.SDiv) { il.Emit(OpCodes.Ldloc, left); il.Emit(OpCodes.Neg); }
+                else Bits(0);
+                il.Emit(OpCodes.Br, done); il.Append(divide);
             }
             il.Emit(OpCodes.Ldloc, left); il.Emit(OpCodes.Ldloc, right);
-            il.Emit(operation == BinOp.SDiv ? OpCodes.Div : OpCodes.Div_Un);
+            il.Emit(operation switch
+            {
+                BinOp.SDiv => OpCodes.Div,
+                BinOp.UDiv => OpCodes.Div_Un,
+                BinOp.SRem => OpCodes.Rem,
+                _ => OpCodes.Rem_Un,
+            });
             il.Append(done);
             return;
         }

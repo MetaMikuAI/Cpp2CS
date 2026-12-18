@@ -21,7 +21,7 @@ internal static class CilOperators
         _ => null,
     };
 
-    /// <summary>需要按原生语义展开的运算。取余只来自常量除法的还原，除数是非零常量（有符号时也不是 -1）。</summary>
+    /// <summary>需要按原生语义展开的运算（包括除零/溢出保护与 IEEE 极值）。</summary>
     public static bool NativeArithmetic(BinOp op) => op is
         BinOp.SDiv or BinOp.UDiv or BinOp.SRem or BinOp.URem or BinOp.FMin or BinOp.FMax or BinOp.FMinNumber or BinOp.FMaxNumber;
 

@@ -167,6 +167,10 @@ internal sealed partial class CilBodyWriter
             // 浮点的绝对值、平方根与取整写成 System.Math 的调用（float 经 double 计算：这些运算对 float 的值结果精确，转回 float 不再舍入）
             case UnaryValue math when CilOperators.Math(math.Op) is not null:
                 MathCall(math); break;
+            case UnaryValue { Op: UnOp.Bswap } u:
+                Integer(u.Operand, false);
+                NativeArithmetic.ByteSwap(il, u.Width, name => TypeReference(types.Corlib(name)));
+                Normalize(u); break;
             case UnaryValue u:
                 if (u.Op == UnOp.FNeg) Floating(u.Operand); else Integer(u.Operand, false);
                 il.Emit(CilOperators.Unary(u.Op) ?? throw new NotSupportedException(u.Op.ToString()));
@@ -271,19 +275,20 @@ internal sealed partial class CilBodyWriter
 
     private void Comparison(ComparisonValue c)
     {
-        if (c.Condition is Cond.FOrdered or Cond.FUnordered or Cond.FNe)
+        if (c.Condition is Cond.FOrdered or Cond.FUnordered or Cond.FNe or Cond.FUeq)
         {
             // 两个操作数只求值一次；无序比较在任一操作数为 NaN 时成立。
             var left = Temp(c.Left.Width == 32 ? types.Single : types.Double);
             var right = Temp(c.Right.Width == 32 ? types.Single : types.Double);
             Floating(c.Left); il.Emit(OpCodes.Stloc, left);
             Floating(c.Right); il.Emit(OpCodes.Stloc, right);
+            var orderedInequality = c.Condition is Cond.FNe or Cond.FUeq;
             il.Emit(OpCodes.Ldloc, left); il.Emit(OpCodes.Ldloc, right);
-            il.Emit(c.Condition == Cond.FNe ? OpCodes.Clt : OpCodes.Clt_Un);
+            il.Emit(orderedInequality ? OpCodes.Clt : OpCodes.Clt_Un);
             il.Emit(OpCodes.Ldloc, left); il.Emit(OpCodes.Ldloc, right);
-            il.Emit(c.Condition == Cond.FNe ? OpCodes.Cgt : OpCodes.Cgt_Un);
-            il.Emit(c.Condition == Cond.FNe ? OpCodes.Or : OpCodes.And);
-            if (c.Condition == Cond.FOrdered) Invert();
+            il.Emit(orderedInequality ? OpCodes.Cgt : OpCodes.Cgt_Un);
+            il.Emit(orderedInequality ? OpCodes.Or : OpCodes.And);
+            if (c.Condition is Cond.FOrdered or Cond.FUeq) Invert();
             return;
         }
         var floating = c.Condition is Cond.FEq or Cond.FUne or Cond.FLt or Cond.FLe or Cond.FGt or Cond.FGe or Cond.FUlt or Cond.FUle or Cond.FUgt or Cond.FUge;
