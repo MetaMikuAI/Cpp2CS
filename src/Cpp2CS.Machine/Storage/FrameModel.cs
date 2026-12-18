@@ -83,14 +83,16 @@ public sealed class FrameModel
     /// 区间不再被读取，地址未逃逸，调用也不经指针观察它。没有被直接读取过的槽可能是未解析调用的栈实参，因此要求调用不读这段栈；
     /// 被读取过的槽是私有保存，不在实参区。
     /// </summary>
-    public bool Unobserved(long offset, int bytes)
+    public bool Unobserved(long offset, int bytes) => Unobserved(offset, bytes, spillConfirmed: true);
+
+    internal bool Unobserved(long offset, int bytes, bool spillConfirmed)
     {
         if (Escaped(offset, bytes)) return false;
-        var spilled = loaded.Any(l => l >= offset && l < offset + bytes);
+        var spilled = spillConfirmed && loaded.Any(l => l >= offset && l < offset + bytes);
         foreach (var call in function.Blocks.SelectMany(b => b.Statements).OfType<Call>())
         {
             if (ranges.TryGetValue(call.Site, out var used) && used.Any(r => Overlaps(r.Offset, r.Size < 0 ? null : r.Size, offset, bytes))) return false;
-            if (!spilled && ReadsOnStack(call, offset, bytes)) return false;
+            if ((calls.StackRead(call) is not null || !spilled) && ReadsOnStack(call, offset, bytes)) return false;
         }
         return !ReadsDirectly(offset, bytes);
     }
@@ -123,7 +125,7 @@ public sealed class FrameModel
                 {
                     if (ranges.TryGetValue(call.Site, out var used) && used.Any(r => Overlaps(r.Offset, r.Size < 0 ? null : r.Size, offset, bytes)))
                         return false;
-                    if (!spilled && ReadsOnStack(call, offset, bytes))
+                    if ((calls.StackRead(call) is not null || !spilled) && ReadsOnStack(call, offset, bytes))
                         return false;
                 }
                 foreach (var load in ExprMap.Operands(statement).SelectMany(ExprMap.Walk).OfType<Load>())
@@ -474,6 +476,7 @@ internal static class FrameForwarding
         {
             var model = new FrameModel(function, calls);
             var changed = false;
+            var forwardedStores = new HashSet<Store>(ReferenceEqualityComparer.Instance);
             foreach (var block in function.Blocks)
                 for (var i = 0; i < block.Statements.Count; i++)
                 {
@@ -483,8 +486,9 @@ internal static class FrameForwarding
                     var forwarded = false;
                     var rewritten = ExprMap.MapOperands(statement, operand => Fold.Simplify(ExprMap.Map(operand, e =>
                     {
-                        if (e is not Load load || Forward(model, block, index, load) is not { } value) return null;
+                        if (e is not Load load || Forward(model, block, index, load, out var reachStores) is not { } value) return null;
                         forwarded = true;
+                        forwardedStores.UnionWith(reachStores);
                         return value;
                     })));
                     if (!forwarded) continue;
@@ -494,20 +498,23 @@ internal static class FrameForwarding
             foreach (var block in function.Blocks)
                 changed |= block.Statements.RemoveAll(s => s is Store { Value.Width: > 0 } store && model.Slot(store.Target) is { } slot
                     && (slot < 0 || privateHome is var (homeStart, homeEnd) && slot >= homeStart && slot + store.Value.Width / 8 <= homeEnd)
-                    && model.Unobserved(slot, store.Value.Width / 8)) > 0;
+                    && model.Unobserved(slot, store.Value.Width / 8, forwardedStores.Contains(store))) > 0;
             if (!changed) break;
             any = true;
         }
         return any;
     }
 
-    private static Expr? Forward(FrameModel model, Block block, int index, Load load)
+    private static Expr? Forward(FrameModel model, Block block, int index, Load load, out IReadOnlyList<Store> stores)
     {
+        stores = [];
         if (load.Width % 8 != 0 || model.Slot(load.Address) is not { } slot) return null;
         var reach = model.Reach(block, index, slot, load.Width / 8);
         if (!reach.Complete) return null;
         var values = reach.Stores.Select(store => Bits(model, store, slot, load.Width)).Distinct().ToArray();
-        return values is [{ } value] ? value : null;
+        if (values is not [{ } value]) return null;
+        stores = reach.Stores;
+        return value;
     }
 
     private static Expr? Bits(FrameModel model, Store store, long slot, int width)

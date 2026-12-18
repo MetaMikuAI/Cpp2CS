@@ -528,7 +528,7 @@ internal static class ContractChecks
         };
     }
 
-    private sealed class TailStackCallEffects(int offset, int size) : IFrameCallEffects
+    private sealed class TailStackCallEffects(int offset, int? size) : IFrameCallEffects
     {
         public ArgumentUse Argument(Call call, int index) => ArgumentUse.Unknown;
         public bool WritesEscaped(Call call) => true;
@@ -611,6 +611,52 @@ internal static class ContractChecks
         var tailModel = new FrameModel(tailFn, new TailStackCallEffects(offset: 8, size: 8));
         check.True(!tailModel.Unobserved(8, 8) && tailModel.Unobserved(0, 8),
             "FrameModel 按尾调用 StackReadOffset 识别 [sp+8..+16) 被读取而不误保返回地址槽 [sp+0..+8)");
+
+        // 4. 同槽既被直接读取（如内联桩转发前）又被已知栈签名调用读取时，FrameForwarding 不得删去该调用的栈实参写入。
+        var sharedSlotFn = (int stackReadSize) => new MachineFunction
+        {
+            Entry = 0, Range = new(0, 0x30, CodeRegion.Managed, default),
+            Blocks = [new Block(0)
+            {
+                End = 0x30,
+                Statements =
+                [
+                    new Store(0, new FrameAddress(-16), Expr.C(77, 64)),
+                    new Assign(4, Storage.Gpr(0), new Load(new FrameAddress(-16), 64)),
+                    new Call(8, CallKind.Direct, Expr.C(0x2000, 64)) { StackPointer = new FrameAddress(-24) },
+                ],
+            }],
+        };
+        var keptArgFn = sharedSlotFn(16);
+        FrameForwarding.Run(keptArgFn, new TailStackCallEffects(offset: 0, size: 16));
+        check.True(keptArgFn.Blocks[0].Statements.Any(s => s is Store),
+            "已知栈签名调用读取同槽时，FrameForwarding 保留栈实参写入");
+        var removedSpillFn = sharedSlotFn(0);
+        FrameForwarding.Run(removedSpillFn, new TailStackCallEffects(offset: 0, size: 0));
+        check.True(removedSpillFn.Blocks[0].Statements.All(s => s is not Store),
+            "反例：调用不读该栈槽时，FrameForwarding 仍删去已转发的栈槽写入");
+
+        // 5. 未知栈大小调用前同槽先被加载再覆写时，未转发的新写入不得被当作私有保存删去。
+        var unknownCallArgFn = new MachineFunction
+        {
+            Entry = 0, Range = new(0, 0x30, CodeRegion.Managed, default),
+            Blocks = [new Block(0)
+            {
+                End = 0x30,
+                Statements =
+                [
+                    new Store(0, new FrameAddress(-16), Expr.C(1, 64)),
+                    new Assign(4, Storage.Gpr(0), new Load(new FrameAddress(-16), 64)),
+                    new Store(8, new FrameAddress(-16), Expr.C(2, 64)),
+                    new Call(12, CallKind.Indirect, Expr.C(0x3000, 64)) { StackPointer = new FrameAddress(-24) },
+                ],
+            }],
+        };
+        FrameForwarding.Run(unknownCallArgFn, new TailStackCallEffects(offset: 0, size: null));
+        check.Equal(1, unknownCallArgFn.Blocks[0].Statements.OfType<Store>().Count(),
+            "未知栈大小调用前覆写同槽时，保留未被读取的新栈实参写入");
+        check.True(unknownCallArgFn.Blocks[0].Statements.OfType<Store>().Single().Value is Const { Value: 2 },
+            "反例：已转发的旧写入被删去，保留后续送往未知调用的新写入");
     }
 
     private static void CheckResultBufferReturnedInIntegerResult(Assertions check)
