@@ -21,6 +21,8 @@ internal static class UnboxGuardsPass
                 var (unboxBlock, unboxIndex, unbox) = FindFollowingUnbox(block, i);
                 if (unbox is null || unbox.Arguments.Length == 0 || !Equals(state.defs.Expand(unbox.Arguments[0]), state.defs.Expand(obj!)))
                     continue;
+                if (unbox.Arguments.Length > 1 && state.defs.Expand(unbox.Arguments[1]) is Symbol { Kind: SymbolKind.Class } expected
+                    && !Equals(expected.Value, type)) continue;
                 if (unbox.Op?.Operand is { } existing)
                 {
                     if (!Equals(existing, type)) continue;

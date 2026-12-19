@@ -158,6 +158,8 @@ public sealed class IdiomRewriter(ProgramFacts facts)
         if (changed && Cpp2CS.Machine.Ssa.Lowering.Cleanup(function) is [var cleanupError, ..])
             throw new InvalidOperationException($"类型细化后 SSA 不成立：{cleanupError}");
         state.defs = new Defs(function, facts.RuntimeLayout);
+        // il2cpp-codegen-il2cpp.h 的 UnBox 按 element_class 检查类型。共享尾部拆开后才可能得到唯一的目标类。
+        changed |= state.UnboxGuards();
         changed |= CheckedClassValues.Run(function, state.RawDefinition, state.Fresh);
         return changed;
     }

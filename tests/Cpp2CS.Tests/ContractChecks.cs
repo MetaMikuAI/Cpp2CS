@@ -1018,7 +1018,7 @@ internal static class ContractChecks
     private static void CheckUnboxGuardAcrossFrameStore(Assertions check)
     {
         var fixture = RuleCheckModel.Build(false);
-        var structType = new DefinitionRef(fixture.Model.Types.First(t => t.IsValueType), []);
+        var structType = fixture.Types.Int32;
         var regs = new Registrations
         {
             CodeRegistration = 0, MetadataRegistration = 0, Entries = [],
@@ -1079,6 +1079,36 @@ internal static class ContractChecks
             && b1.Statements.OfType<Call>().Any(c => c.Op?.Kind == OpKind.Unbox && Equals(c.Op.Operand, structType))
             && b0.Statements.All(s => s is not Call { Op.Kind: OpKind.ThrowIf }),
             "UnboxGuardsPass 跨越私有帧槽写回指令折叠拆箱类型检查");
+
+        bool SplitGuard(Variable instance, TypeRef expected, bool fold)
+        {
+            var block = new Block(0)
+            {
+                Statements =
+                [
+                    new Call(0, CallKind.Direct, Expr.C(0, 64))
+                    {
+                        Op = new(OpKind.ThrowIf, "System.InvalidCastException"),
+                        Arguments = [new Compare(Cond.Ne, objElem, typeElem)],
+                    },
+                    new Call(4, CallKind.Direct, Expr.C(0, 64))
+                    {
+                        Op = new(OpKind.Unbox, null),
+                        Arguments = [new Use(instance, 64), new Symbol(SymbolKind.Class, expected)],
+                    },
+                    new Return(8),
+                ],
+            };
+            var split = new MachineFunction { Entry = 0, Range = new(0, 12, CodeRegion.Managed, default), Blocks = [block] };
+            split.Renumber();
+            new IdiomRewriter(facts).RecognizeSplitTypeChecks(split);
+            if (!fold) return block.Statements.Any(s => s is Call { Op.Kind: OpKind.ThrowIf });
+            return block.Statements.All(s => s is not Call { Op.Kind: OpKind.ThrowIf })
+                && block.Statements.OfType<Call>().Any(c => c.Op?.Kind == OpKind.Unbox && Equals(c.Op.Operand, structType));
+        }
+        check.True(SplitGuard(objVar, structType, true), "路径拆分后按唯一目标类恢复拆箱检查");
+        check.True(SplitGuard(savedVar, structType, false), "拆箱对象不同保留检查");
+        check.True(SplitGuard(objVar, fixture.Target, false), "拆箱目标类与检查不同保留检查");
 
         var negB0 = new Block(0x2000)
         {
