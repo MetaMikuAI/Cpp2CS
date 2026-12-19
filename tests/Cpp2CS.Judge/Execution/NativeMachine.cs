@@ -488,6 +488,14 @@ internal sealed partial class NativeMachine : IDisposable
         TypeRef TypeOfKlass(ulong klass) => world.TypeOfKlass(klass) ?? throw new Unsupported($"helper {helper} 的 klass 不是合成的");
         switch (helper.Kind)
         {
+            case HelperKind.InitMethodRgctx:
+            {
+                var info = Arg(0);
+                if (!world.TryInitMethodRgctx(info))
+                    throw new Unsupported($"InitMethodRgctx 未识别泛型方法上下文 0x{info:x}");
+                Result(info);
+                break;
+            }
             case HelperKind.InitMetadata:
             {
                 // 元数据槽的读取、解析与发布属于运行时簿记，不记作可观察事件。

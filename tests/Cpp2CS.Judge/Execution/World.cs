@@ -655,12 +655,24 @@ internal sealed partial class World
         Put16(info + RuntimeLayout.MethodFlags, (ushort)method.Method.Attributes);
         Put16(info + RuntimeLayout.MethodSlot, (ushort)method.Method.Slot);
         Put8(info + RuntimeLayout.MethodParametersCount, (byte)method.Method.Parameters.Count);
-        // 泛型方法实例的 RGCTX 数组（MethodInfo+0x38）：按元数据的 RGCTX 定义代入实例实参（内联的泛型方法经它取类，如 Array.Empty<T> 的 EmptyArray<T>）。
         // 热态发布已登记的表。冷态保留空指针，使原生调用方实际执行慢臂。
-        if ((seed & 1) == 0 && method.MethodArguments.Count > 0
-            && Index.Facts.Registrations.Rgctx.TryGetValue((method.Method.Owner.Assembly, method.Method.Token), out var entries))
-            Put64(info + RuntimeLayout.MethodRgctxData, RgctxArray(entries, t => t.Substitute(method.TypeArguments, method.MethodArguments)));
+        if ((seed & 1) == 0 && method.MethodArguments.Count > 0) TryInitMethodRgctx(info);
         return info;
+    }
+
+    public bool TryInitMethodRgctx(ulong info)
+    {
+        if (MethodOfInfo(info) is not { MethodArguments.Count: > 0 } method
+            || !Index.Facts.Registrations.Rgctx.TryGetValue((method.Method.Owner.Assembly, method.Method.Token), out var entries))
+            return false;
+        var slot = info + RuntimeLayout.MethodRgctxData;
+        if (BinaryPrimitives.ReadUInt64LittleEndian(runtime.AsSpan((int)(slot - RuntimeBase))) == 0)
+        {
+            // 先合成各槽再发布。Put64 同步到当前执行侧，元数据簿记不进入写入日志。
+            var array = RgctxArray(entries, t => t.Substitute(method.TypeArguments, method.MethodArguments));
+            Put64(slot, array);
+        }
+        return true;
     }
 
     private int rgctxDepth;

@@ -24,6 +24,8 @@ internal static class Program
             return SysVClassifier.Check();
         if (args is ["win64-abi-unit"])
             return Win64Classifier.Check();
+        if (args is ["execution-unit", var image, var data])
+            return Execution.ExecutionUnit.Check(image, data);
         return Usage();
     }
 
@@ -34,6 +36,7 @@ internal static class Program
         Console.Error.WriteLine("  Cpp2CS.Judge x64-diff <binary> <global-metadata.dat> [--truth 文件] [--assemblies 列表] [--symbols 文件] [--output 文件] [--all-section] [--trials N] [--seed 整数]");
         Console.Error.WriteLine("  Cpp2CS.Judge sysv-abi-unit");
         Console.Error.WriteLine("  Cpp2CS.Judge win64-abi-unit");
+        Console.Error.WriteLine("  Cpp2CS.Judge execution-unit <binary> <global-metadata.dat>");
         return 2;
     }
 }
