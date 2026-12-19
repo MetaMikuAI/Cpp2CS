@@ -546,6 +546,7 @@ internal sealed partial class World
         Put32(klass + RuntimeLayout.ClassCctorStarted, pending ? 0u : 1);
         Put32(klass + RuntimeLayout.ClassCctorFinishedOrNoCctor, pending ? 0u : 1);
 
+        var rl = RuntimeLayout.ForVersion(Index.Facts.Registrations.Il2CppVersion);
         var hierarchy = new List<TypeRef>();
         if (type is ArrayRef array)
         {
@@ -554,9 +555,9 @@ internal sealed partial class World
             Put64(klass + RuntimeLayout.ClassCastClass, element);
             Put64(klass + RuntimeLayout.ClassParent, Klass(Types.Corlib("System.Array")));
             Put32(klass + RuntimeLayout.ClassInstanceSize, RuntimeLayout.ArrayData);
-            Put32(klass + RuntimeLayout.ClassElementSize, (uint)StorageSize(array.Element));
-            Put8(klass + RuntimeLayout.ClassRank, 1);
-            Put32(klass + RuntimeLayout.ClassFlags, (uint)(TypeAttributes.Public | TypeAttributes.Sealed));
+            Put32(klass + rl.ClassElementSize, (uint)StorageSize(array.Element));
+            Put8(klass + rl.ClassRank, 1);
+            Put32(klass + rl.ClassFlags, (uint)(TypeAttributes.Public | TypeAttributes.Sealed));
             hierarchy.AddRange(Hierarchy(Types.Corlib("System.Array")));
             hierarchy.Add(type);
         }
@@ -572,12 +573,12 @@ internal sealed partial class World
             if (d.Definition.BaseType?.Substitute(d.Arguments, []) is { } baseType) Put64(klass + RuntimeLayout.ClassParent, Klass(baseType));
             Put64(klass + RuntimeLayout.ClassStaticFields, Reserve(Math.Max(layout.StaticSize, 8)));
             Put32(klass + RuntimeLayout.ClassInstanceSize, (uint)layout.InstanceSize);
-            Put32(klass + RuntimeLayout.ClassActualSize, (uint)layout.ActualSize);
-            Put32(klass + RuntimeLayout.ClassElementSize, d.Definition.IsValueType ? (uint)layout.ValueSize : 8);
-            Put32(klass + RuntimeLayout.ClassStaticFieldsSize, (uint)layout.StaticSize);
-            Put32(klass + RuntimeLayout.ClassFlags, (uint)d.Definition.Attributes);
-            Put32(klass + RuntimeLayout.ClassToken, d.Definition.Token);
-            Put8(klass + RuntimeLayout.ClassMinimumAlignment, (byte)layout.MinimumAlignment);
+            Put32(klass + rl.ClassActualSize, (uint)layout.ActualSize);
+            Put32(klass + rl.ClassElementSize, d.Definition.IsValueType ? (uint)layout.ValueSize : 8);
+            Put32(klass + rl.ClassStaticFieldsSize, (uint)layout.StaticSize);
+            Put32(klass + rl.ClassFlags, (uint)d.Definition.Attributes);
+            Put32(klass + rl.ClassToken, d.Definition.Token);
+            Put8(klass + rl.ClassMinimumAlignment, (byte)layout.MinimumAlignment);
             var offsets = d.Definition.InterfaceOffsets;
             if (offsets.Count > 0)
             {
@@ -588,7 +589,7 @@ internal sealed partial class World
                     Put32(pairs + (ulong)(i * RuntimeLayout.InterfaceOffsetPairSize + 8), (uint)offsets[i].Offset);
                 }
                 Put64(klass + RuntimeLayout.ClassInterfaceOffsets, pairs);
-                Put16(klass + RuntimeLayout.ClassInterfaceOffsetsCount, (ushort)offsets.Count);
+                Put16(klass + rl.ClassInterfaceOffsetsCount, (ushort)offsets.Count);
             }
             // 泛型类实例的 RGCTX（Class+0xC0）：内联的泛型类方法经 MethodInfo→klass→rgctx_data 取类（如 IUniTaskSource<T>）。
             if (d.Arguments.Count > 0 && Index.Facts.Registrations.Rgctx.TryGetValue((d.Definition.Assembly, d.Definition.Token), out var classRgctx))
@@ -597,14 +598,14 @@ internal sealed partial class World
             byte flags1 = 0x03;
             if (d.Definition.IsEnum) flags1 |= 0x04;
             if (layout.HasReferences) flags1 |= 0x20;
-            Put8(klass + RuntimeLayout.ClassBitflags1, flags1);
+            Put8(klass + rl.ClassBitflags1, flags1);
         }
-        Put8(klass + RuntimeLayout.ClassBitflags2, 0x21);
-        Put16(klass + RuntimeLayout.ClassVtableCount, (ushort)vtable.Count);
+        Put8(klass + rl.ClassBitflags2, 0x21);
+        Put16(klass + rl.ClassVtableCount, (ushort)vtable.Count);
         var chain = Reserve(hierarchy.Count * 8, 8);
         for (var i = 0; i < hierarchy.Count; i++) Put64(chain + (ulong)(i * 8), hierarchy[i].Equals(type) ? klass : Klass(hierarchy[i]));
         Put64(klass + RuntimeLayout.ClassTypeHierarchy, chain);
-        Put8(klass + RuntimeLayout.ClassTypeHierarchyDepth, (byte)hierarchy.Count);
+        Put8(klass + rl.ClassTypeHierarchyDepth, (byte)hierarchy.Count);
         for (var i = 0; i < vtable.Count; i++)
             if (vtable[i] is { } method)
             {

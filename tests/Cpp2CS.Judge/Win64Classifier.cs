@@ -120,6 +120,7 @@ internal sealed class Win64Classifier(FieldLayouts layouts) : INativeAbiClassifi
     public static int Check()
     {
         var a = new Assertions();
+        RuntimeLayout.CheckOffsets(a);
         var state = new Cursor();
         var s0 = Allocate(new(NativeAbiKind.Float, 4, 4, 32), state);
         a.Equal(Storage.Vec(0), s0.Pieces[0].Register, "槽 0 标量 float 走 XMM0");

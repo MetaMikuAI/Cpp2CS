@@ -244,6 +244,7 @@ internal sealed class SysVClassifier(FieldLayouts layouts) : INativeAbiClassifie
     public static int Check()
     {
         var a = new Assertions();
+        RuntimeLayout.CheckOffsets(a);
 
         // 1. 大结构返回值占 rdi 并顺延后续整数参数到 rsi/rdx
         var state = new Cursor();

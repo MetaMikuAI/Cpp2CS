@@ -1,13 +1,45 @@
 namespace Cpp2CS.Judge;
 
-/// <summary>
-/// 执行对照器使用的 Unity 2022.3.62f2 libil2cpp 运行时结构字段偏移（LP64，与 <see cref="Layout2022_3Itanium"/> 一致）。
-/// 来源：nneonneo/Il2CppVersions headers/2022.3.62f2.h，用 gcc offsetof 计算；与 Il2CppDumper 生成的 il2cpp.h 不同
-/// （后者缺 stack_slot_size，instance_size 之后的字段整体偏 4 字节）。代码中的使用情况另由普查核验。
-/// </summary>
+/// <summary>按 Il2CppVersions 的 2021.3.58f1.h 与 2022.3.62f2.h 独立核对的类字段偏移。缺失字段记为 -1。</summary>
+internal sealed record VersionOffsets(
+    int ClassStackSlotSize, uint ClassActualSize, uint ClassElementSize, uint ClassNativeSize,
+    uint ClassStaticFieldsSize, uint ClassThreadStaticFieldsSize, uint ClassThreadStaticFieldsOffset,
+    uint ClassFlags, uint ClassToken, uint ClassMethodCount, uint ClassVtableCount, uint ClassInterfacesCount,
+    uint ClassInterfaceOffsetsCount, uint ClassTypeHierarchyDepth, uint ClassGenericRecursionDepth,
+    uint ClassRank, uint ClassMinimumAlignment, int ClassNaturalAlignment, uint ClassPackingSize,
+    uint ClassBitflags1, uint ClassBitflags2);
+
 internal static class RuntimeLayout
 {
-    public const string UnityVersion = "2022.3.62f2";
+    private static readonly VersionOffsets V2022_3 = new(
+        ClassStackSlotSize: 0xFC, ClassActualSize: 0x100, ClassElementSize: 0x104, ClassNativeSize: 0x108,
+        ClassStaticFieldsSize: 0x10C, ClassThreadStaticFieldsSize: 0x110, ClassThreadStaticFieldsOffset: 0x114,
+        ClassFlags: 0x118, ClassToken: 0x11C, ClassMethodCount: 0x120, ClassVtableCount: 0x12A, ClassInterfacesCount: 0x12C,
+        ClassInterfaceOffsetsCount: 0x12E, ClassTypeHierarchyDepth: 0x130, ClassGenericRecursionDepth: 0x131,
+        ClassRank: 0x132, ClassMinimumAlignment: 0x133, ClassNaturalAlignment: -1, ClassPackingSize: 0x134,
+        ClassBitflags1: 0x135, ClassBitflags2: 0x136);
+
+    private static readonly VersionOffsets V2021_3 = new(
+        ClassStackSlotSize: -1, ClassActualSize: 0xFC, ClassElementSize: 0x100, ClassNativeSize: 0x104,
+        ClassStaticFieldsSize: 0x108, ClassThreadStaticFieldsSize: 0x10C, ClassThreadStaticFieldsOffset: 0x110,
+        ClassFlags: 0x114, ClassToken: 0x118, ClassMethodCount: 0x11C, ClassVtableCount: 0x126, ClassInterfacesCount: 0x128,
+        ClassInterfaceOffsetsCount: 0x12A, ClassTypeHierarchyDepth: 0x12C, ClassGenericRecursionDepth: 0x12D,
+        ClassRank: 0x12E, ClassMinimumAlignment: 0x12F, ClassNaturalAlignment: 0x130, ClassPackingSize: 0x131,
+        ClassBitflags1: 0x132, ClassBitflags2: 0x133);
+
+    public static VersionOffsets ForVersion(double il2CppVersion) => il2CppVersion < 29.1 ? V2021_3 : V2022_3;
+
+    internal static void CheckOffsets(Assertions check)
+    {
+        check.Equal(new VersionOffsets(-1, 0xFC, 0x100, 0x104, 0x108, 0x10C, 0x110, 0x114, 0x118, 0x11C,
+            0x126, 0x128, 0x12A, 0x12C, 0x12D, 0x12E, 0x12F, 0x130, 0x131, 0x132, 0x133),
+            ForVersion(29.0), "Unity 2021.3 类布局");
+        check.Equal(new VersionOffsets(0xFC, 0x100, 0x104, 0x108, 0x10C, 0x110, 0x114, 0x118, 0x11C, 0x120,
+            0x12A, 0x12C, 0x12E, 0x130, 0x131, 0x132, 0x133, -1, 0x134, 0x135, 0x136),
+            ForVersion(29.1), "Unity 2022.3 类布局");
+        check.True(ReferenceEquals(ForVersion(29.1), ForVersion(31.0)), "版本 31 沿用 29.1 类布局");
+        check.True(ClassInstanceSize == 0xF8 && ClassVtable == 0x138, "类布局的共同边界");
+    }
 
     public const int ObjectKlass = 0x00, ObjectMonitor = 0x08, ObjectHeaderSize = sizeof(ulong) * TargetDataLayout.ObjectHeaderPointers;
     public const int ArrayBounds = 0x10, ArrayMaxLength = 0x18, ArrayData = 0x20;
@@ -20,14 +52,6 @@ internal static class RuntimeLayout
         ClassNestedTypes = 0xA0, ClassImplementedInterfaces = 0xA8, ClassInterfaceOffsets = 0xB0, ClassStaticFields = 0xB8, ClassRgctxData = 0xC0,
         ClassTypeHierarchy = 0xC8, ClassUnityUserData = 0xD0, ClassInitializationExceptionGCHandle = 0xD8, ClassCctorStarted = 0xDC,
         ClassCctorFinishedOrNoCctor = 0xE0, ClassCctorThread = 0xE8, ClassGenericContainerHandle = 0xF0, ClassInstanceSize = 0xF8,
-        ClassStackSlotSize = 0xFC, ClassActualSize = 0x100, ClassElementSize = 0x104, ClassNativeSize = 0x108, ClassStaticFieldsSize = 0x10C,
-        ClassThreadStaticFieldsSize = 0x110, ClassThreadStaticFieldsOffset = 0x114, ClassFlags = 0x118, ClassToken = 0x11C, ClassMethodCount = 0x120,
-        ClassVtableCount = 0x12A, ClassInterfacesCount = 0x12C, ClassInterfaceOffsetsCount = 0x12E, ClassTypeHierarchyDepth = 0x130,
-        ClassGenericRecursionDepth = 0x131, ClassRank = 0x132, ClassMinimumAlignment = 0x133, ClassPackingSize = 0x134,
-        /// <summary>位域首字节：bit0 initialized_and_no_error，bit1 initialized，bit2 enumtype，bit3 nullabletype，bit4 is_generic，bit5 has_references，bit6 init_pending，bit7 size_init_pending。</summary>
-        ClassBitflags1 = 0x135,
-        /// <summary>位域次字节：bit0 size_inited，bit1 has_finalize，bit2 has_cctor，bit3 is_blittable，bit4 is_import_or_windows_runtime，bit5 is_vtable_initialized，bit6 is_byref_like。</summary>
-        ClassBitflags2 = 0x136,
         ClassVtable = 0x138;
     /// <summary>VirtualInvokeData { methodPtr; method }。</summary>
     public const int VirtualInvokeDataSize = 0x10, VirtualInvokeDataMethod = 0x08;
