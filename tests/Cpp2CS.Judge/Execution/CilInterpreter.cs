@@ -848,23 +848,22 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         return result.Value ?? throw new CilThrow(Types.Corlib(result.Exception!));
     }
 
-    private static StackValue? MathIntrinsic(string name, StackValue value, TypeRef parameter)
+    private static StackValue MathIntrinsic(ContractIntrinsic operation, StackValue value)
     {
-        var single = ManagedTypes.PrimitiveName(parameter) == "Single";
-        if (!single && ManagedTypes.PrimitiveName(parameter) != "Double") return null;
         var x = value.Double;
-        double? result = name switch
+        var result = operation switch
         {
-            "Abs" => single ? BitConverter.Int32BitsToSingle(BitConverter.SingleToInt32Bits((float)x) & 0x7FFFFFFF) : BitConverter.Int64BitsToDouble(BitConverter.DoubleToInt64Bits(x) & 0x7FFFFFFFFFFFFFFF),
-            "Sqrt" when !single => Math.Sqrt(x),
-            "Floor" when !single => Math.Floor(x),
-            "Ceiling" when !single => Math.Ceiling(x),
-            "Truncate" when !single => Math.Truncate(x),
-            "Round" when !single => Math.Round(x, MidpointRounding.ToEven),
-            _ => null,
+            ContractIntrinsic.AbsSingle => BitConverter.Int32BitsToSingle(BitConverter.SingleToInt32Bits((float)x) & 0x7FFFFFFF),
+            ContractIntrinsic.Abs => BitConverter.Int64BitsToDouble(BitConverter.DoubleToInt64Bits(x) & 0x7FFFFFFFFFFFFFFF),
+            ContractIntrinsic.Sqrt => Math.Sqrt(x),
+            ContractIntrinsic.Floor => Math.Floor(x),
+            ContractIntrinsic.Ceiling => Math.Ceiling(x),
+            ContractIntrinsic.Truncate => Math.Truncate(x),
+            ContractIntrinsic.Round => Math.Round(x, MidpointRounding.ToEven),
+            _ => throw new ArgumentOutOfRangeException(nameof(operation)),
         };
         // 负数开平方产生的 NaN 按 ARM64 的默认 NaN（ArmNaN），不用宿主 x86 的负号 NaN。
-        return result is { } r ? single ? StackValue.F32((float)ArmNaN(r, x, x)) : StackValue.F(ArmNaN(r, x, x)) : null;
+        return operation == ContractIntrinsic.AbsSingle ? StackValue.F32((float)ArmNaN(result, x, x)) : StackValue.F(ArmNaN(result, x, x));
     }
 
     private ulong NotNull(StackValue value) =>
@@ -955,52 +954,40 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
     {
         var site = new CallSite(caller, instruction.Offset);
         if (IsTested(callee)) return AtOrdinaryCall(side, site, instruction, target, callee, values);
-        var world = side.World;
-        if (callee.Method is { Name: "RunClassConstructor", Owner.FullName: "System.Runtime.CompilerServices.RuntimeHelpers" })
-        {
-            side.RunClassConstructor(world.TypeOfHandle(values[0].Bits));
-            return null;
-        }
         if (DelegateModel.IsInvoke(callee))
         {
             side.CallSites[side.Events.Count] = (site, false);
             return InvokeDelegate(side, callee, values);
         }
-        // String.Length 返回 UTF-16 单元数；原生侧仍读取实际字符串头部。
-        if (callee.Method is { Name: "get_Length", IsStatic: false, Owner.FullName: "System.String", Parameters.Count: 0 })
+        var operation = ContractIntrinsics.Classify(callee, Types);
+        switch (operation)
         {
-            return ReadValue(side, Types.Int32, NotNull(values[0]) + RuntimeLayout.StringLength);
-        }
-        // Unsafe.As<T>(object) 只改变静态类型，方法体就是返回实参，不产生原生调用事件。
-        if (callee.Method is { Name: "As", IsStatic: true, Owner.FullName: "System.Runtime.CompilerServices.Unsafe", Parameters.Count: 1 }) return values[0];
-        // BitConverter 的四个按位转换由 BCL 契约定义；不产生原生调用事件，不做数值转换。
-        if (callee.Method is { IsStatic: true, Owner.FullName: "System.BitConverter", Parameters.Count: 1 } conversion)
-        {
-            var converted = conversion.Name switch
-            {
-                "SingleToInt32Bits" => StackValue.I4(BitConverter.SingleToInt32Bits(values[0].Float)),
-                "DoubleToInt64Bits" => StackValue.I8(Raw(Types.Double, values[0])),
-                "Int32BitsToSingle" => StackValue.F32(BitConverter.Int32BitsToSingle(values[0].Int32)),
-                "Int64BitsToDouble" => StackValue.F(BitConverter.UInt64BitsToDouble(values[0].Bits)),
-                _ => (StackValue?)null,
-            };
-            if (converted is { } bitPattern) return bitPattern;
-        }
-        // System.Math 的绝对值、平方根与取整：按 IEEE 754 计算（与 ARM64 的 FABS 清符号位、FSQRT/FRINT* 相同），不是调用事件。
-        if (callee.Method is { IsStatic: true, Owner.FullName: "System.Math", Parameters.Count: 1 } math && MathIntrinsic(math.Name, values[0], math.Parameters[0].Type) is { } computed)
-            return computed;
-        if (index.IsMemoryBarrier(callee))
-        {
-            side.Event("barrier");
-            return null;
-        }
-        // 单线程对照按 BCL 的引用比较交换契约执行；原生侧仍执行独占读写指令。
-        if (callee.Method is { Name: "CompareExchange", IsStatic: true, Owner.FullName: "System.Threading.Interlocked", GenericParameters.Count: 1 }
-            && values.Length == 3 && callee.MethodArguments is [var exchangedType] && Types.Kind(exchangedType) == TypeKind.Reference)
-        {
-            var old = side.Read64(values[0].Bits);
-            if (old == values[2].Bits) side.WriteValue(values[0].Bits, values[1].Bits, 8);
-            return StackValue.O(old);
+            case ContractIntrinsic.RunClassConstructor:
+                side.RunClassConstructor(side.World.TypeOfHandle(values[0].Bits));
+                return null;
+            case ContractIntrinsic.StringLength:
+                return ReadValue(side, Types.Int32, NotNull(values[0]) + RuntimeLayout.StringLength);
+            case ContractIntrinsic.UnsafeAs:
+                return values[0];
+            case ContractIntrinsic.SingleToInt32Bits:
+                return StackValue.I4(BitConverter.SingleToInt32Bits(values[0].Float));
+            case ContractIntrinsic.DoubleToInt64Bits:
+                return StackValue.I8(Raw(Types.Double, values[0]));
+            case ContractIntrinsic.Int32BitsToSingle:
+                return StackValue.F32(BitConverter.Int32BitsToSingle(values[0].Int32));
+            case ContractIntrinsic.Int64BitsToDouble:
+                return StackValue.F(BitConverter.UInt64BitsToDouble(values[0].Bits));
+            case ContractIntrinsic.None or ContractIntrinsic.CompareExchangeReference when index.IsMemoryBarrier(callee):
+                side.Event("barrier");
+                return null;
+            case ContractIntrinsic.CompareExchangeReference:
+                var old = side.Read64(values[0].Bits);
+                if (old == values[2].Bits) side.WriteValue(values[0].Bits, values[1].Bits, 8);
+                return StackValue.O(old);
+            case ContractIntrinsic.None:
+                break;
+            default:
+                return MathIntrinsic(operation, values[0]);
         }
         // 已有的无参异常构造抽象不产生调用事件；被 catch 后继续执行时也不能消耗调用序号。
         if (callee.Method is { Name: ".ctor", Parameters.Count: 0 } && Side.InExceptionRegion(values[0].Bits)) return null;

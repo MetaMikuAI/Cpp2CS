@@ -43,6 +43,7 @@ internal sealed partial class NativeMachine : IDisposable
 
     private NativeSide side = null!;
     private CodeFunction function = null!;
+    private MethodDef testedMethod = null!;
     private IReadOnlyList<MethodRef> callees = [];
     private NativeAbiSignature tested = null!;
     private TypeRef testedReturnType = null!;
@@ -165,6 +166,7 @@ internal sealed partial class NativeMachine : IDisposable
         side.BeforeThrow = OnThrowObject;
         pendingNews.Clear();
         tested = signature;
+        testedMethod = method.Method;
         testedReturnType = method.Method.ReturnType.Substitute(method.TypeArguments, method.MethodArguments);
         callees = calleesFromCil;
         entered.Clear();
@@ -256,7 +258,13 @@ internal sealed partial class NativeMachine : IDisposable
             {
                 if (function.Contains(address)) platform.ClearHelperFrame();
                 // entered 缓存代码范围，不缓存调用帧；同一 helper 的后续调用也必须保存本次入口上下文。
-                else if (entered.Any(f => f.Start == address)) platform.EnterHelperFrame();
+                else if (entered.Any(f => f.Start == address))
+                {
+                    var methods = side.World.Index.MethodsAt(address);
+                    if (ContractIntrinsics.CanEnter(methods, testedMethod, side.World.Types))
+                        CheckIntrinsicInstance(methods);
+                    platform.EnterHelperFrame();
+                }
                 if (function.Contains(address)) Covered.Add((address, size));
                 lastBlockEndedWithIndirectJump = platform.EndsWithIndirectJump(address, size);
                 return;
@@ -287,6 +295,18 @@ internal sealed partial class NativeMachine : IDisposable
                 return;
             }
             if (side.World.DelegateAtTrap(address) is { } binding) { CallDelegate(binding); return; }
+            var registered = side.World.Index.MethodsAt(address);
+            if (!recursive && address - World.CodeBase >= World.CodeSize
+                && ContractIntrinsics.CanEnter(registered, testedMethod, side.World.Types))
+            {
+                if (facts.Code.At(address) is not { } intrinsic || intrinsic.Start != address)
+                    throw new Unsupported($"内建入口 0x{address:x} 缺少函数区间");
+                CheckIntrinsicInstance(registered);
+                entered.Add(intrinsic);
+                platform.EnterHelperFrame();
+                lastBlockEndedWithIndirectJump = platform.EndsWithIndirectJump(address, size);
+                return;
+            }
             // 执行到内部调用实现体或到实现体的纯跳转跳板时，不进入非托管实现体，
             // 按对应的 InternalCall 托管方法记录调用事件；被测入口、已登记托管入口与冻结 helper 保持原有身份。
             if (address != function.Start && !RecognizedHelper(address)
@@ -315,7 +335,7 @@ internal sealed partial class NativeMachine : IDisposable
                 Helper(helper);
             }
             // 没有注册入口、也没有定义身份的托管函数（如方法的本地副本）是普通代码：照常执行，不打桩、不记调用事件。
-            // CIL 侧对应的调用由恢复路径标为透明（执行被认定方法的方法体），两侧的可观察事件都来自实际执行。
+            // CIL 侧按首差和发布清单进入方法体，两侧独立产生事件。
             else if (side.World.Index.MethodsAt(address).FirstOrDefault() is null && facts.Code.At(address) is { } local && local.Start == address
                 && facts.Code.RegionOf(address) == CodeRegion.Managed)
             {
@@ -372,6 +392,27 @@ internal sealed partial class NativeMachine : IDisposable
     private void Back()
     {
         if (platform.ReturnToCaller(World.Sentinel)) Finish();
+    }
+
+    private void CheckIntrinsicInstance(IReadOnlyList<MethodRef> methods)
+    {
+        if (!methods.Any(Side.IsGenericInstance)) return;
+        var callee = methods[0];
+        if (methods.Any(m => m.Method != callee.Method))
+            throw new Unsupported("泛型内建入口对应多个方法定义");
+        var actual = HiddenInstance(callee, side.World.Index.StructAbi.Signature(callee));
+        if (ContractIntrinsics.Classify(actual, side.World.Types) == ContractIntrinsic.None)
+            throw new Unsupported($"隐藏实参 {actual} 不符合内建契约");
+    }
+
+    private MethodRef HiddenInstance(MethodRef callee, NativeAbiSignature signature)
+    {
+        var hidden = StructAbi.Bits(ReadLocation(signature.MethodInfo));
+        var instance = side.World.MethodOfInfo(hidden) ?? throw new Unsupported($"调用 {callee} 时隐藏实参 0x{hidden:x} 不是合成的 MethodInfo");
+        // 被调方不读隐藏实参时，寄存器里可能仍是调用方的 MethodInfo。
+        if (instance.Method != callee.Method)
+            throw new Unsupported($"调用 {callee} 时隐藏实参 MethodInfo 属于另一方法 {instance}");
+        return instance;
     }
 
     internal static MethodRef? SelectFoldedCallee(IReadOnlyList<MethodRef> candidates, MethodRef? expected)
@@ -441,14 +482,7 @@ internal sealed partial class NativeMachine : IDisposable
         if (Side.IsGenericInstance(callee))
         {
             if (callee.Method.Name == ".ctor" && DelegateConstructorInstance(callee, arguments[0]) is { } constructor) instance = constructor;
-            else
-            {
-                var hidden = StructAbi.Bits(ReadLocation(signature.MethodInfo));
-                instance = world.MethodOfInfo(hidden) ?? throw new Unsupported($"调用 {callee} 时隐藏实参 0x{hidden:x} 不是合成的 MethodInfo");
-                // 被调方不读取隐藏 MethodInfo 时，编译器可能把调用方自身的 MethodInfo 遗留在实参寄存器中；不属于被调方法定义时判不可检查。
-                if (instance.Method != callee.Method)
-                    throw new Unsupported($"调用 {callee} 时隐藏实参 MethodInfo 属于另一方法 {instance}");
-            }
+            else instance = HiddenInstance(callee, signature);
         }
         if (!(callee.Method is { Name: ".ctor", Parameters.Count: 0 } && Side.InExceptionRegion(arguments[0])))
         {
