@@ -64,6 +64,7 @@ internal static class ContractChecks
         CheckZeroPhiWidth(check);
         CheckSymAlgebraAndWideDivision(check);
         CheckStackPassedIndirectArgument(check);
+        CheckPrivateSpills(check);
         CheckJumpTableIndexTyping(check);
         ArrayAddressChecks.Run(check);
         CheckUnboxGuardAcrossFrameStore(check);
@@ -1025,6 +1026,52 @@ internal static class ContractChecks
         var leakedResult = MemoryPromotion.Run(leaked, callerSig, shapes.Of, winAbi, callModel, winAbi.Convention.StackPointer);
         check.True(leakedResult.TryGet(out var leakedLayout, out _) && leakedLayout!.Find(LocalSpace.Frame, -16, 4) is { Promoted: false },
             "反例：指针槽本身逃逸时不跳过写入逃逸检查");
+    }
+
+    private static void CheckPrivateSpills(Assertions check)
+    {
+        var fixture = RuleCheckModel.Build(false);
+        var facts = GuardFacts(fixture);
+        var abi = facts.Abi;
+        var pointer = abi.Convention.IntegerArguments[0];
+        var home = abi.Convention.PrivateHomeRange(abi.DataLayout)!.Value;
+        var model = new Cpp2CS.Machine.Lifting.FactsCallModel(facts, abi.Convention);
+        var value = new MachineValue(0, fixture.Types.Int32, Transfer.Reference, [new(pointer, 64, 0)], 4, MemoryAccess.ReadWrite);
+        var prior = new MachineSignature([value], null, null, 0);
+        bool Promoted(long offset, bool result, Func<Expr, Stmt>? observe = null)
+        {
+            var slot = new FrameAddress(offset);
+            var signature = result
+                ? new MachineSignature([], value with { Index = MachineSignature.ReturnIndex, Transfer = Transfer.ResultBuffer, Access = MemoryAccess.Write }, null, 0)
+                : new MachineSignature([value with { Transfer = Transfer.Copy, Access = MemoryAccess.Read }], null, null, 0);
+            var statements = new List<Stmt>
+            {
+                new Store(0, slot, Expr.C(0, 32)),
+                new Call(1, CallKind.Direct, Expr.C(1, 64)) { Sources = [pointer], Arguments = [slot] },
+                new Store(2, slot, new Entry(pointer)),
+                new Store(3, new Load(slot, 64), Expr.C(9, 32)),
+            };
+            if (observe is not null) statements.Add(observe(slot));
+            statements.Add(new Return(5));
+            var fn = new MachineFunction { Entry = 0, Range = new(0, 6, CodeRegion.Managed, default), Blocks = [new(0) { Statements = statements }] };
+            var promotion = MemoryPromotion.Run(fn, signature, c => new(c, [], c.Address == 1 ? prior : null), abi, model, abi.Convention.StackPointer);
+            return promotion.TryGet(out var layout, out _) && layout.Find(result ? LocalSpace.Result : LocalSpace.Copy(0), 0, 4) is { Promoted: true };
+        }
+        check.True(Promoted(home.Start, true) && Promoted(-16, false), "前一次调用观察同址旧值不妨碍结果指针和副本指针的私有暂存");
+        check.True(!Promoted(home.End, true) && !Promoted(home.Start, true, s => new Store(4, new Entry(abi.Convention.IntegerArguments[1]), new Load(s, 64))),
+            "反例：跨帧暂存或读回后写入可见内存仍逃逸");
+        check.True(!Promoted(-16, true, s => new Call(4, CallKind.Indirect, Expr.C(2, 64)) { Sources = [pointer], Arguments = [s] })
+            && !Promoted(home.Start, false, s => new Call(4, CallKind.Indirect, Expr.C(2, 64)) { Sources = [pointer], Arguments = [new Load(s, 64)] }),
+            "反例：槽地址或读回的指针传入未知调用时仍逃逸");
+
+        var slot = new FrameAddress(-8);
+        var start = new Block(0) { Statements = [new Store(0, slot, new FrameAddress(home.Start)), new Call(1, CallKind.Direct, Expr.C(1, 64))] };
+        var handler = new Block(2) { IsLandingPad = true, Statements = [new Return(2) { Value = new Load(slot, 64) }] };
+        var graph = new MachineFunction { Entry = 0, Range = new(0, 3, CodeRegion.Managed, default), Blocks = [start, handler] };
+        MachineFunction.AddEdge(start, handler);
+        start.Handler = handler;
+        var frame = new FrameModel(graph, new TailStackCallEffects(0, 0));
+        check.True(!frame.UnobservedAfter(start, 0, -8, 8, _ => true), "反例：正常返回覆盖旧值时仍检查异常边上的读取");
     }
 
     private static void CheckJumpTableIndexTyping(Assertions check)

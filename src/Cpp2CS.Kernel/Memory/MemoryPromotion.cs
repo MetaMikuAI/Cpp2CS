@@ -246,11 +246,39 @@ internal sealed class MemoryPromotion
             }
         }
 
+        CoverPrivateSpills(frameModel);
+
         bool MayObserve(Block block, int index, long slot, Store store)
         {
             var reach = frameModel.Reach(block, index, slot, 8);
             return reach.Exhausted || reach.Clobber is not null || reach.Stores.Contains(store) || reach.Stores.Any(s => ResolveRaw(s.Target) is null);
         }
+    }
+
+    /// <summary>转发后仍可能留下地址暂存，同槽在别的生存期有读取或调用效果。只忽略本次写入已无观察者的地址用途。</summary>
+    private void CoverPrivateSpills(FrameModel model)
+    {
+        var size = abi.DataLayout.PointerSize;
+        var effects = new CallMemoryEffects(shapes, abi);
+        if (function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Any(c => c.StackPointer is not null && effects.StackRead(c) is null)) return;
+        foreach (var block in function.Blocks)
+            for (var i = 0; i < block.Statements.Count; i++)
+            {
+                if (block.Statements[i] is not Store store || store.Value.Width != size * 8 || coveredPointerStores.Contains(store)
+                    || ResolveRaw(store.Target) is not ({ Kind: LocalKind.Frame }, var slot) || !PrivateSlot(slot, size)
+                    || Resolve(store.Value) is not (var space, var offset)) continue;
+                if (space.Kind == LocalKind.Frame && !PrivateSlot(offset, 1)
+                    || space.Kind == LocalKind.Argument && !abi.Convention.ByValueCopyPrivate || space.Kind == LocalKind.Dynamic) continue;
+                // 帧模型只记录寄存器实参的间接访问，另行排除经栈传指针可见的槽。
+                if (resolvedStackPointers.Values.Any(r => r.Space == LocalSpace.Frame && r.Offset < slot + size
+                    && (r.Size <= 0 || slot < r.Offset + r.Size))) continue;
+                if (model.UnobservedAfter(block, i, slot, size, call =>
+                    shapes(call).Signature?.Return is { Transfer: Transfer.ResultBuffer, Size: > 0, Pieces.Length: > 0 } result
+                    && call.ArgumentIndex(result.Pieces[0].Register) is >= 0 and var arg
+                    && ResolveRaw(call.Arguments[arg]) is ({ Kind: LocalKind.Frame }, var start)
+                    && start <= slot && start + result.Size >= slot + size))
+                    coveredPointerStores.Add(store);
+            }
     }
 
     private MemoryLayout Partition()

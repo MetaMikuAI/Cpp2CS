@@ -97,15 +97,60 @@ public sealed class FrameModel
         return !ReadsDirectly(offset, bytes);
     }
 
-    internal bool ReadsDirectly(long offset, int bytes)
+    internal bool ReadsDirectly(long offset, int bytes) =>
+        function.Blocks.SelectMany(b => b.Statements).Any(s => ReadsDirectly(s, offset, bytes));
+
+    private bool ReadsDirectly(Stmt statement, long offset, int bytes)
     {
-        foreach (var load in function.Blocks.SelectMany(b => b.Statements).SelectMany(ExprMap.Operands).SelectMany(ExprMap.Walk).OfType<Load>())
+        foreach (var load in ExprMap.Operands(statement).SelectMany(ExprMap.Walk).OfType<Load>())
         {
             if (Unknown(load.Address)) return true;
             if (Points(load.Address).Any(at => at < offset + bytes && offset < at + load.Width / 8)) return true;
             if (IndexedRoots(load.Address).Any(root => root < offset + bytes)) return true;
         }
         return false;
+    }
+
+    /// <summary>从指定写入之后检查旧值的所有观察路径。调用正常返回时才可用完整写出截断路径。</summary>
+    internal bool UnobservedAfter(Block block, int index, long offset, int bytes, Func<Call, bool> overwrites)
+    {
+        if (Escaped(offset, bytes)) return false;
+        var pending = new Stack<(Block Block, int Start)>();
+        var visited = new HashSet<Block>();
+        var steps = 0;
+        pending.Push((block, index + 1));
+        void Enter(Block next)
+        {
+            if (visited.Add(next)) pending.Push((next, 0));
+        }
+        while (pending.TryPop(out var current))
+        {
+            var killed = false;
+            for (var i = current.Start; i < current.Block.Statements.Count; i++)
+            {
+                var statement = current.Block.Statements[i];
+                if (++steps > ReachBudget || statement is OrderedAccess or Opaque || ReadsDirectly(statement, offset, bytes)) return false;
+                if (statement is Store { Target: FrameAddress target } store
+                    && target.Offset <= offset && target.Offset + store.Value.Width / 8 >= offset + bytes)
+                {
+                    killed = true;
+                    break;
+                }
+                if (statement is not Call call) continue;
+                if (current.Block.Handler is { } handler) Enter(handler);
+                if (ReadsOnStack(call, offset, bytes)
+                    || ranges.TryGetValue(call.Site, out var used) && used.Any(r => (r.Access & MemoryAccess.Read) != 0
+                        && Overlaps(r.Offset, r.Size < 0 ? null : r.Size, offset, bytes))) return false;
+                if (overwrites(call))
+                {
+                    killed = true;
+                    break;
+                }
+            }
+            if (!killed)
+                foreach (var next in current.Block.Successors) Enter(next);
+        }
+        return true;
     }
 
     /// <summary>区间 [offset, offset+bytes) 在指定块集合之外不被逃逸、调用或外部路径读取所观察。</summary>
