@@ -111,6 +111,13 @@ public sealed partial class TypeOracle
         }
 
         var ordered = OrderFoldedCandidates(surviving);
+        if (ordered.Length > 1 && ordered.All(c => c.Method.Owner.IsValueType && c.Method.Name == ".ctor")
+            && ConstructedCopyType(call) is { } copied)
+        {
+            var matches = ordered.Where(c => TypeRefs.SameInstantiation(c.DeclaringType, copied)).ToArray();
+            if (matches.Length == 1)
+                return new CallBinding(matches[0], "构造结果被完整复制给同类型形参") { SurvivingCandidates = matches };
+        }
         if (ordered.Length == 1)
             return new CallBinding(ordered[0], singleEvidence ?? "调用现场与入口候选一致")
             {
@@ -127,6 +134,33 @@ public sealed partial class TypeOracle
             return new CallBinding(null, lastGenericFailure);
 
         return new CallBinding(null, "没有与调用现场相容的入口候选");
+    }
+
+    // 值类型构造将结果写回接收者。仅采用已知调用整值复制的证据，切片、拼接或用法冲突均不消歧。
+    private TypeRef? ConstructedCopyType(Call call)
+    {
+        TypeRef? observed = null;
+        foreach (var result in call.Defines)
+        {
+            if (!varUsers!.TryGetValue(result, out var users)) continue;
+            foreach (var other in users.OfType<Call>())
+            {
+                var shape = shapes(other);
+                if (shape.Signature is not { } signature || TryKnownCallee(other, shape) is not { } callee) continue;
+                foreach (var arg in signature.Arguments)
+                {
+                    if (arg is not { Transfer: Transfer.Copy, Index: >= 0 }
+                        || values.CellContent(other, arg, values.Arguments(other), write: false) is not { } content
+                        || SymTable.Resolve(content) is not OutSym { Argument: -1 } output
+                        || !ReferenceEquals(output.Site, call) || output.Width != arg.Size * 8) continue;
+                    var expected = ArgumentType(other, callee, arg.Index);
+                    if (types.Size(expected) != arg.Size || observed is not null && !TypeRefs.SameInstantiation(observed, expected))
+                        return null;
+                    observed = expected;
+                }
+            }
+        }
+        return observed;
     }
 
     private bool TryResolveFoldedHiddenMethodInfo(

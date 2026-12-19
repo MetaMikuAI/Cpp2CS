@@ -5,6 +5,7 @@ using Cpp2CS.Ir;
 using Cpp2CS.Machine.Flow;
 using Cpp2CS.Recovery;
 using Cpp2CS.Recovery.Calls;
+using Cpp2CS.Recovery.Memory;
 using Cpp2CS.Recovery.Typing;
 using Cpp2CS.Recovery.Values;
 
@@ -19,6 +20,7 @@ internal static class FoldedCallChecks
         SharedIndirectInput(check);
         MixedAbiFiltering(check);
         NarrowArgumentIdentity(check);
+        ConstructedCopy(check);
         ClassInitStrictDominance(check);
         NarrowReturnAndPointerDereference(check);
         MultiPendingChainAndTieBreak(check);
@@ -105,6 +107,52 @@ internal static class FoldedCallChecks
         AnalyzeFolded(f, entry, [single, three], caller, [callNoArgs, new Return(0x14)], out var bindingFail, out _);
         check.True(bindingFail.Method is null && bindingFail.SurvivingCandidates is null && !bindingFail.FoldedAmbiguous,
             "全部混合 ABI 候选实参均未定义时不选出目标");
+    }
+
+    private static void ConstructedCopy(Assertions check)
+    {
+        var f = BuildFixture();
+        const ulong entry = 0x4900;
+        const MethodAttributes shared = MethodAttributes.Public | MethodAttributes.Static;
+        const MethodAttributes ctor = MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName;
+        MethodDef Constructor(string name, uint token)
+        {
+            var owner = f.AddType("Types.dll", name, TypeAttributes.Public, valueType: true);
+            owner.Size = 24;
+            owner.Fields = Enumerable.Range(0, 3).Select(i => new FieldDef
+            {
+                Index = i, Owner = owner, Name = $"Field{i}", Type = f.Int64, Attributes = FieldAttributes.Public, Offset = i * 8,
+            }).ToArray();
+            return f.AddMethod(owner, ".ctor", ctor, f.Void, token);
+        }
+        var first = Constructor("First", 0x06000001);
+        var second = Constructor("Second", 0x06000002);
+        var host = f.AddType("Types.dll", "Host", TypeAttributes.Public);
+        var caller = f.AddMethod(host, "Build", shared, f.Void, 0x06000003);
+        var takeFirst = f.AddMethod(host, "TakeFirst", shared, f.Void, 0x06000004, f.Param("item", new DefinitionRef(first.Owner, [])));
+        var takeSecond = f.AddMethod(host, "TakeSecond", shared, f.Void, 0x06000005, f.Param("item", new DefinitionRef(second.Owner, [])));
+        var cell = new Cell(0, LocalSpace.Frame, -24, 24, null);
+        var output = new Variable(cell.Storage, 1);
+        Call Consume(MethodDef method, int bits = 192) => new((ulong)method.Index + 0x20, CallKind.Direct, Expr.C(0x5000, 64))
+        {
+            Resolved = new(method, [], []), Sources = [Storage.Gpr(0), Storage.Gpr(1), cell.Storage],
+            Arguments = [new FrameAddress(-24), Expr.C(0, 64), new Use(output, 192)],
+            Memory = [new(cell.Storage, 0, 192, 0, 0, bits, false)],
+        };
+        CallBinding Resolve(params Call[] users)
+        {
+            var create = new Call(0x10, CallKind.Direct, Expr.C(entry, 64))
+            {
+                Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [new FrameAddress(-24), Expr.C(0, 64)],
+                Results = [cell.Storage], Defines = [output], Memory = [new(cell.Storage, -1, 192, 0, 0, 192, true)],
+            };
+            var block = new Block(0) { End = 0x80, Statements = [create, .. users, new Return(0x78)] };
+            AnalyzeFoldedBlocks(f, entry, [first, second], caller, [block], create, out var binding, out _, out _, new([cell]));
+            return binding;
+        }
+        check.True(Resolve(Consume(takeSecond)).Method?.Method == second, "整值复制的形参类型区分同布局的值类型构造");
+        check.True(Resolve(Consume(takeSecond, 128)).SurvivingCandidates?.Count == 2, "部分复制不能确定构造类型");
+        check.True(Resolve(Consume(takeSecond), Consume(takeFirst)).SurvivingCandidates?.Count == 2, "复制到不同类型时保留构造歧义");
     }
 
     private static void NarrowArgumentIdentity(Assertions check)
@@ -385,7 +433,8 @@ internal static class FoldedCallChecks
         Call call,
         out CallBinding binding,
         out TypeOracle oracle,
-        out CallShapes shapes)
+        out CallShapes shapes,
+        MemoryLayout? memory = null)
     {
         var function = new MachineFunction { Entry = 0, Range = new(0, 0x100, CodeRegion.Managed, default), Blocks = [.. blocks] };
         function.Renumber();
@@ -396,6 +445,7 @@ internal static class FoldedCallChecks
         shapes = new CallShapes(facts, facts.Abi, (_, _) => false);
         var callerRef = new MethodRef(caller, [], []);
         var env = new MethodEnvironment(callerRef, facts.Abi.Machine(callerRef, out _)!, shapes);
+        if (memory is not null) env.Layout = memory;
         var values = ValueModel.Build(function, env);
         oracle = new TypeOracle(f.Types, facts, callerRef, shapes.Of, values);
         binding = oracle.Binding(call);
