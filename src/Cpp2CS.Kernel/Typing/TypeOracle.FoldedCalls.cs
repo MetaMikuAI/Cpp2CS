@@ -100,11 +100,11 @@ public sealed partial class TypeOracle
 
         var ordered = OrderFoldedCandidates(surviving);
         if (ordered.Length > 1 && ordered.All(c => c.Method.Owner.IsValueType && c.Method.Name == ".ctor")
-            && ConstructedCopyType(call) is { } copied)
+            && ConstructedCopyType(call) is { } copied
+            && ordered.All(c => NonOverlappingLayout(c.DeclaringType)))
         {
-            var matches = ordered.Where(c => TypeRefs.SameInstantiation(c.DeclaringType, copied)).ToArray();
-            if (matches.Length == 1)
-                return new CallBinding(matches[0], "构造结果被完整复制给同类型形参") { SurvivingCandidates = matches };
+            ordered = ordered.Where(c => TypeRefs.SameInstantiation(c.DeclaringType, copied)).ToArray();
+            singleEvidence = "构造结果的全部用途均为同类型整值复制";
         }
         if (ordered.Length == 1)
             return new CallBinding(ordered[0], singleEvidence ?? "调用现场与入口候选一致")
@@ -124,31 +124,71 @@ public sealed partial class TypeOracle
         return new CallBinding(null, "没有与调用现场相容的入口候选");
     }
 
-    // 值类型构造将结果写回接收者。仅采用已知调用整值复制的证据，切片、拼接或用法冲突均不消歧。
+    // 值类型构造经 this 写回。只在提升后的单元完整承载该值时，SSA 的使用表才覆盖它的全部观察者。
     private TypeRef? ConstructedCopyType(Call call)
     {
+        var writes = call.Memory.Where(m => m.Write && m.Value == -1).ToArray();
+        if (writes is not [var write] || !WholeCell(write)
+            || call.Memory.Any(m => m.Write && m.Cell == write.Cell && m.Value != -1)
+            || memory.Cells.FirstOrDefault(c => c.Storage == write.Cell) is not { Promoted: true } cell
+            || Array.IndexOf(call.Results, write.Cell) is not (>= 0 and var position)
+            || call.Defines[position] is not { } result
+            || values.Of(result) is not OutSym { Argument: -1 } output || !ReferenceEquals(output.Site, call)
+            || !varUsers!.TryGetValue(result, out var users)) return null;
+
         TypeRef? observed = null;
-        foreach (var result in call.Defines)
+        foreach (var user in users)
         {
-            if (!varUsers!.TryGetValue(result, out var users)) continue;
-            foreach (var other in users.OfType<Call>())
+            if (user is not Call other || shapes(other) is not { IsFolded: false, Signature: { } signature } shape
+                || TryKnownCallee(other, shape) is not { } callee) return null;
+
+            // 同一调用还可能在目标、其他实参或地址计算中使用该值。逐次核对，不能只看重组后的位来源。
+            var index = other.ArgumentIndex(write.Cell);
+            if (index < 0 || other.Arguments[index] is not Use use || use.Variable != result || use.Width != output.Width
+                || ExprMap.Operands(other).Where((_, i) => i != index + 1)
+                    .SelectMany(ExprMap.Walk).OfType<Use>().Any(u => u.Variable == result))
+                return null;
+
+            var reads = other.Memory.Where(m => !m.Write && m.Cell == write.Cell).ToArray();
+            if (reads.Length == 0) return null;
+            foreach (var read in reads)
             {
-                var shape = shapes(other);
-                if (shape.Signature is not { } signature || TryKnownCallee(other, shape) is not { } callee) continue;
-                foreach (var arg in signature.Arguments)
-                {
-                    if (arg is not { Transfer: Transfer.Copy, Index: >= 0 }
-                        || values.CellContent(other, arg, values.Arguments(other), write: false) is not { } content
-                        || SymTable.Resolve(content) is not OutSym { Argument: -1 } output
-                        || !ReferenceEquals(output.Site, call) || output.Width != arg.Size * 8) continue;
-                    var expected = ArgumentType(other, callee, arg.Index);
-                    if (types.Size(expected) != arg.Size || observed is not null && !TypeRefs.SameInstantiation(observed, expected))
-                        return null;
-                    observed = expected;
-                }
+                if (!WholeCell(read) || read.Value < 0
+                    || signature.Arguments.FirstOrDefault(a => a.Index == read.Value) is not { Transfer: Transfer.Copy } arg
+                    || arg.Size != cell.Size || !ReferenceEquals(values.CellContent(other, arg, values.Arguments(other), write: false), output))
+                    return null;
+                var expected = ArgumentType(other, callee, arg.Index);
+                if (types.Size(expected) != cell.Size || observed is not null && !TypeRefs.SameInstantiation(observed, expected))
+                    return null;
+                observed = expected;
             }
         }
-        return observed;
+
+        if (observed is not DefinitionRef type || !NonOverlappingLayout(type)) return null;
+        var storageType = cell.Space.Kind switch
+        {
+            LocalKind.Argument => Parameter(cell.Space.Argument),
+            LocalKind.Result => ReturnType,
+            _ => cell.Space.Element,
+        };
+        return storageType is null || cell.Start == 0 && TypeRefs.SameInstantiation(storageType, type) ? type : null;
+
+        static bool WholeCell(CellAccess access) => access.ValueBit == 0 && access.CellBit == 0
+            && access.Width == access.ValueWidth && access.Width == access.Cell.Width;
+    }
+
+    private bool NonOverlappingLayout(TypeRef type)
+    {
+        if (type is not DefinitionRef structure || types.Layouts.Of(structure) is not { IsValueType: true } layout) return false;
+        var end = 0;
+        foreach (var field in types.Fields(structure))
+        {
+            if (field.Bit < end || !field.Fits(layout.ValueSize * 8)
+                || field.Type is DefinitionRef inner && types.Kind(inner) == TypeKind.Struct && !NonOverlappingLayout(inner))
+                return false;
+            end = field.Bit + field.Width;
+        }
+        return true;
     }
 
     private bool TryResolveFoldedHiddenMethodInfo(
@@ -1328,6 +1368,10 @@ public sealed partial class TypeOracle
         }
     }
 
+    // 内存提升把 this 的写回也放进 Results。观察这个单元不能推断调用必须有返回寄存器。
+    private static bool IsReceiverWriteBack(Call call, Storage result) =>
+        result.Bank == Bank.Local && call.Memory.Any(m => m.Write && m.Value == -1 && m.Cell == result);
+
     private List<TypeRef> CollectObservedReturnTypes(Call call, out HashSet<Storage> liveRegs, out bool dereferenced)
     {
         liveRegs = [];
@@ -1338,7 +1382,7 @@ public sealed partial class TypeOracle
         for (var r = 0; r < call.Defines.Length && r < call.Results.Length; r++)
         {
             if (call.Defines[r] is not { } defVar) continue;
-            if (!observedVars!.Contains(defVar)) continue;
+            if (!observedVars!.Contains(defVar) || IsReceiverWriteBack(call, call.Results[r])) continue;
             liveRegs.Add(call.Results[r]);
             var sym = values.Of(defVar);
             CollectReturnTypeUses(call, defVar, sym, expectedTypes, ref dereferenced, []);
@@ -1467,6 +1511,7 @@ public sealed partial class TypeOracle
         {
             if (call.Defines[r] is not { } defVar || !pendingOnly && !observedVars!.Contains(defVar)) continue;
             var reg = call.Results[r];
+            if (IsReceiverWriteBack(call, reg)) continue;
             var maxRead = ReadWidthOfVar(call, defVar, 0, defVar.Width, pendingOnly, []);
             if (maxRead > 0)
                 maxObservedReadBits[reg] = maxObservedReadBits.TryGetValue(reg, out var prev) ? Math.Max(prev, maxRead) : maxRead;

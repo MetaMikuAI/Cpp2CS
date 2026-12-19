@@ -115,15 +115,17 @@ internal static class FoldedCallChecks
         const ulong entry = 0x4900;
         const MethodAttributes shared = MethodAttributes.Public | MethodAttributes.Static;
         const MethodAttributes ctor = MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName;
-        MethodDef Constructor(string name, uint token)
+        MethodDef Constructor(string name, uint token, bool overlap = false)
         {
-            var owner = f.AddType("Types.dll", name, TypeAttributes.Public, valueType: true);
+            var owner = f.AddType("Types.dll", name, TypeAttributes.Public
+                | (overlap ? TypeAttributes.ExplicitLayout : TypeAttributes.SequentialLayout), valueType: true);
             owner.Size = 24;
             owner.Fields = Enumerable.Range(0, 3).Select(i => new FieldDef
             {
-                Index = i, Owner = owner, Name = $"Field{i}", Type = f.Int64, Attributes = FieldAttributes.Public, Offset = i * 8,
+                Index = i, Owner = owner, Name = $"Field{i}", Type = f.Int64, Attributes = FieldAttributes.Public,
+                Offset = overlap && i == 1 ? 0 : i * 8,
             }).ToArray();
-            return f.AddMethod(owner, ".ctor", ctor, f.Void, token);
+            return f.AddMethod(owner, ".ctor", ctor, f.Void, token, f.Param("n", f.Int32));
         }
         var first = Constructor("First", 0x06000001);
         var second = Constructor("Second", 0x06000002);
@@ -139,20 +141,47 @@ internal static class FoldedCallChecks
             Arguments = [new FrameAddress(-24), Expr.C(0, 64), new Use(output, 192)],
             Memory = [new(cell.Storage, 0, 192, 0, 0, bits, false)],
         };
-        CallBinding Resolve(params Call[] users)
+        MethodDef[] candidates = [first, second];
+        CallBinding Resolve(params Stmt[] users)
         {
             var create = new Call(0x10, CallKind.Direct, Expr.C(entry, 64))
             {
-                Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [new FrameAddress(-24), Expr.C(0, 64)],
+                Sources = [Storage.Gpr(0), Storage.Gpr(1), Storage.Gpr(2)],
+                Arguments = [new FrameAddress(-24), Expr.C(1, 64), Expr.C(0, 64)],
                 Results = [cell.Storage], Defines = [output], Memory = [new(cell.Storage, -1, 192, 0, 0, 192, true)],
             };
             var block = new Block(0) { End = 0x80, Statements = [create, .. users, new Return(0x78)] };
-            AnalyzeFoldedBlocks(f, entry, [first, second], caller, [block], create, out var binding, out _, out _, new([cell]));
-            return binding;
+            AnalyzeFoldedBlocks(f, entry, candidates, caller, [block], create, out _, out var oracle, out _, new([cell]));
+            return oracle.ResolveWithFoldedTieBreak(create);
         }
-        check.True(Resolve(Consume(takeSecond)).Method?.Method == second, "整值复制的形参类型区分同布局的值类型构造");
-        check.True(Resolve(Consume(takeSecond, 128)).SurvivingCandidates?.Count == 2, "部分复制不能确定构造类型");
-        check.True(Resolve(Consume(takeSecond), Consume(takeFirst)).SurvivingCandidates?.Count == 2, "复制到不同类型时保留构造歧义");
+        bool Ambiguous(params Stmt[] users) => Resolve(users) is { FoldedAmbiguous: true, SurvivingCandidates.Count: 2 };
+        check.True(Resolve(Consume(takeSecond)) is { FoldedAmbiguous: false, Method.Method: var match } && match == second,
+            "整值复制的形参类型排除不相容的值类型构造");
+        check.True(Resolve(Consume(takeSecond), Consume(takeSecond)).Method?.Method == second,
+            "多次整值复制的形参类型一致时仍可排除不相容候选");
+        check.True(Ambiguous(Consume(takeSecond, 128)), "部分复制不能确定构造类型");
+        check.True(Ambiguous(Consume(takeSecond), Consume(takeFirst)), "复制到不同类型时保留构造歧义");
+        check.True(Ambiguous(Consume(takeSecond), Consume(takeFirst, 128)), "整值复制另有部分用途时保留构造歧义");
+        check.True(Ambiguous(Consume(takeSecond), new Store(0x40, Expr.C(256, 64), new Use(output, 192))),
+            "整值复制另有未知类型的存储时保留构造歧义");
+        var copy = Consume(takeSecond);
+        check.True(Ambiguous(copy, Consume(takeFirst) with { Resolved = null }), "整值复制另有未知签名的调用时保留构造歧义");
+        check.True(Ambiguous(copy with { Memory = [.. copy.Memory, new(cell.Storage, 1, 64, 0, 0, 64, false)] }),
+            "同一调用另有无法解释的读取时保留构造歧义");
+        check.True(Ambiguous(copy with { Arguments = [copy.Arguments[0], copy.Arguments[1],
+            new Ir.Convert(ConvKind.Bitcast, new Use(output, 192), 192)] }), "同宽重解释不能提供构造类型证据");
+        var union = Constructor("Union", 0x06000006, overlap: true);
+        candidates = [first, union];
+        var takeUnion = f.AddMethod(host, "TakeUnion", shared, f.Void, 0x06000007, f.Param("value", new DefinitionRef(union.Owner, [])));
+        check.True(Ambiguous(Consume(takeUnion)), "整值复制涉及重叠布局时保留构造歧义");
+        var alternate = f.AddMethod(second.Owner, ".ctor", ctor, f.Void, 0x06000008, f.Param("n", f.Types.UInt32));
+        candidates = [first, second, alternate];
+        check.True(Resolve(Consume(takeSecond)) is { FoldedAmbiguous: true, SurvivingCandidates: [var a, var b] }
+            && a.Method == second && b.Method == alternate, "按整值用途排除后同类仍有多个候选时按歧义决胜");
+        var third = Constructor("Third", 0x06000009);
+        var takeThird = f.AddMethod(host, "TakeThird", shared, f.Void, 0x0600000a, f.Param("item", new DefinitionRef(third.Owner, [])));
+        check.True(Resolve(Consume(takeThird)) is { Method: null, SurvivingCandidates: null },
+            "整值用途与所有候选冲突时保留缺口");
     }
 
     private static void NarrowArgumentIdentity(Assertions check)
@@ -479,7 +508,7 @@ internal static class FoldedCallChecks
         var env = new MethodEnvironment(callerRef, facts.Abi.Machine(callerRef, out _)!, shapes);
         if (memory is not null) env.Layout = memory;
         var values = ValueModel.Build(function, env);
-        oracle = new TypeOracle(f.Types, facts, callerRef, shapes.Of, values);
+        oracle = new TypeOracle(f.Types, facts, callerRef, shapes.Of, values, memory);
         binding = oracle.Binding(call);
         return binding.Method is not null;
     }
