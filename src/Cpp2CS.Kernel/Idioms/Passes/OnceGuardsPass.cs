@@ -22,8 +22,8 @@ internal static class OnceGuardsPass
     /// </summary>
     internal static bool AfterPromotion(MachineFunction function, MethodRef method, IdiomRewriter rewriter)
     {
-        if (method.Method.Name == ".cctor" || !function.Blocks.Any(b => b.Statements.Any(s => s is Call { Op.Kind: OpKind.RunClassConstructor })
-            && b.Predecessors.Any(p => p.Statements.LastOrDefault() is Branch))) return false;
+        if (method.Method.Name == ".cctor" || !function.Blocks.Any(b =>
+            b.Statements.Any(s => s is Call { Op.Kind: OpKind.RunClassConstructor }))) return false;
         return new IdiomState(rewriter, function) { self = method }.OnceGuards(promoted: true);
     }
 
@@ -53,7 +53,6 @@ internal static class OnceGuardsPass
     // 标志可能在各前驱分别读取。只对守卫条件逐边代入，不能把可变标志登记为不可变元数据。
     private static Guard? ConstructorGuard(IdiomState state, Block head, Expr condition)
     {
-        if (!head.NormalSuccessors.Any(b => b.Statements.Any(s => s is Call { Op.Kind: OpKind.RunClassConstructor }))) return null;
         var phis = head.Statements.OfType<Phi>().ToDictionary(p => p.Target);
         Guard? common = null;
         for (var edge = 0; edge < Math.Max(1, head.Predecessors.Count); edge++)

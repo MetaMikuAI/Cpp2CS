@@ -1179,7 +1179,7 @@ internal static class ContractChecks
         var offset = (ulong)facts.RuntimeLayout.ClassCctorFinishedOrNoCctor;
         Expr Flag(TypeRef type) => new Load(new Binary(BinOp.Add, new Symbol(SymbolKind.Class, type), Expr.C(offset, 64), 64), 32);
 
-        bool FoldGuard(TypeRef other, bool write = false)
+        bool FoldGuard(TypeRef other, bool write = false, bool split = false)
         {
             var x = new Variable(Storage.Temp(0), 1);
             var y = new Variable(Storage.Temp(1), 1);
@@ -1189,20 +1189,27 @@ internal static class ContractChecks
             var head = new Block(12) { Statements = [
                 new Phi(12, flag, [x, y]), new Branch(12, new Compare(Cond.Ne, new Use(flag, 32), Expr.C(0, 32)), 20, 16),
             ] };
-            var slow = new Block(16) { Statements = [
-                new Call(16, CallKind.Direct, Expr.C(0, 64)) { Op = new(OpKind.RunClassConstructor, owner) }, new Jump(16, 20),
+            var address = split ? 18UL : 16UL;
+            var init = new Block(address) { Statements = [
+                new Call(address, CallKind.Direct, Expr.C(0, 64)) { Op = new(OpKind.RunClassConstructor, owner) }, new Jump(address, 20),
             ] };
-            if (write) slow.Statements.Insert(1, new Store(16, Expr.C(32, 64), Expr.C(1, 32)));
+            var slow = split ? new Block(16) { Statements = [new Jump(16, init.Start)] } : init;
+            if (write) slow.Statements.Insert(split ? 0 : 1, new Store(16, Expr.C(32, 64), Expr.C(1, 32)));
             var exit = new Block(20) { Statements = [new Return(20)] };
             var start = new Block(0) { Statements = [new Branch(0, new Use(new Variable(Storage.Temp(3), 0), 1), 4, 8)] };
-            var fn = new MachineFunction { Entry = 0, Range = new(0, 24, CodeRegion.Managed, default), Blocks = [start, left, right, head, slow, exit] };
+            var fn = new MachineFunction
+            {
+                Entry = 0, Range = new(0, 24, CodeRegion.Managed, default),
+                Blocks = split ? [start, left, right, head, slow, init, exit] : [start, left, right, head, init, exit],
+            };
             MachineFunction.AddEdge(start, left);
             MachineFunction.AddEdge(start, right);
             MachineFunction.AddEdge(left, head);
             MachineFunction.AddEdge(right, head);
             MachineFunction.AddEdge(head, exit);
             MachineFunction.AddEdge(head, slow);
-            MachineFunction.AddEdge(slow, exit);
+            if (split) MachineFunction.AddEdge(slow, init);
+            MachineFunction.AddEdge(init, exit);
             fn.Renumber();
             return OnceGuardsPass.AfterPromotion(fn, self, new IdiomRewriter(facts))
                 && head.Statements[^1] is Jump { Target: 16 } && head.NormalSuccessors.SequenceEqual([slow]);
@@ -1211,6 +1218,8 @@ internal static class ContractChecks
         check.True(FoldGuard(owner), "各入边检查同一类时保留初始化路径");
         check.True(!FoldGuard(fixture.Target), "各入边检查的类不同不能合并");
         check.True(!FoldGuard(owner, write: true), "类初始化慢路径存在额外写入时保留守卫");
+        check.True(FoldGuard(owner, split: true), "慢路径经跳转块到达类初始化时仍可消去守卫");
+        check.True(!FoldGuard(owner, write: true, split: true), "跳转块另有写入时保留类初始化守卫");
     }
 
     private static void CheckUnboxGuardAcrossFrameStore(Assertions check)
