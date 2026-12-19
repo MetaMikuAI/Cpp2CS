@@ -16,12 +16,26 @@ internal static class OnceGuardsPass
     private enum Kind { Metadata, ClassConstructor, ClassLayout }
     private sealed record Guard(Kind Kind, Block Initialize, Block Skip, TypeRef? Type, ulong Flag);
 
+    /// <summary>
+    /// il2cpp-codegen-il2cpp.h 的 il2cpp_codegen_runtime_class_init_inline。
+    /// 栈提升后私有溢出变成 SSA 传值，才能比较守卫两臂。每次成功都消去一个条件分支。
+    /// </summary>
+    internal static bool AfterPromotion(MachineFunction function, MethodRef method, IdiomRewriter rewriter)
+    {
+        if (method.Method.Name == ".cctor" || !function.Blocks.Any(b => b.Statements.Any(s => s is Call { Op.Kind: OpKind.RunClassConstructor })
+            && b.Predecessors.Any(p => p.Statements.LastOrDefault() is Branch))) return false;
+        return new IdiomState(rewriter, function) { self = method }.OnceGuards(promoted: true);
+    }
+
     /// <summary>折叠一个守卫；调用方在清理后继续寻找下一个。</summary>
-    internal static bool OnceGuards(this IdiomState state)
+    internal static bool OnceGuards(this IdiomState state, bool promoted = false)
     {
         foreach (var head in state.function.Blocks)
         {
-            if (state.removed.Contains(head) || head.Statements.LastOrDefault() is not Branch branch || Recognize(state, head, branch) is not { } guard) continue;
+            if (state.removed.Contains(head) || head.Statements.LastOrDefault() is not Branch branch) continue;
+            var condition = state.defs.Expand(branch.Condition);
+            var guard = promoted ? ConstructorGuard(state, head, condition) : Recognize(state, head, condition);
+            if (guard is null) continue;
             var proof = new Proof(state, head, guard);
             if (!proof.Holds(out var reason))
             {
@@ -36,10 +50,27 @@ internal static class OnceGuardsPass
         return false;
     }
 
-    private static Guard? Recognize(IdiomState state, Block head, Branch branch)
+    // 标志可能在各前驱分别读取。只对守卫条件逐边代入，不能把可变标志登记为不可变元数据。
+    private static Guard? ConstructorGuard(IdiomState state, Block head, Expr condition)
+    {
+        if (!head.NormalSuccessors.Any(b => b.Statements.Any(s => s is Call { Op.Kind: OpKind.RunClassConstructor }))) return null;
+        var phis = head.Statements.OfType<Phi>().ToDictionary(p => p.Target);
+        Guard? common = null;
+        for (var edge = 0; edge < Math.Max(1, head.Predecessors.Count); edge++)
+        {
+            var incoming = ExprMap.Map(condition, part => part is Use use && phis.TryGetValue(use.Variable, out var phi)
+                && phi.Sources.Length == head.Predecessors.Count && edge < phi.Sources.Length
+                ? new Use(phi.Sources[edge], use.Width) : null);
+            if (Recognize(state, head, state.defs.Expand(incoming)) is not { Kind: Kind.ClassConstructor } guard
+                || common is not null && guard != common) return null;
+            common = guard;
+        }
+        return common;
+    }
+
+    private static Guard? Recognize(IdiomState state, Block head, Expr condition)
     {
         if (head.NormalSuccessors.ToArray() is not [var first, var second]) return null;
-        var condition = state.defs.Expand(branch.Condition);
         if (TopLoadsPass.TopLoads(condition).Distinct().ToArray() is not [var flag]) return null;
         var side = DirectionPass.Direction(condition, ReplacePass.Replace(flag, 0));
         if (side is not (0 or 1) || DirectionPass.Direction(condition, ReplacePass.Replace(flag, 1)) != 1 - side) return null;

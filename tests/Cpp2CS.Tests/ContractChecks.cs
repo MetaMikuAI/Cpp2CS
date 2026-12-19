@@ -66,6 +66,7 @@ internal static class ContractChecks
         CheckJumpTableIndexTyping(check);
         ArrayAddressChecks.Run(check);
         CheckUnboxGuardAcrossFrameStore(check);
+        CheckPromotedConstructorGuard(check);
         FlowChecks.Run(check);
         ValueTypeCallChecks.Run(check);
         ReferenceConversionChecks.Run(check);
@@ -1016,10 +1017,8 @@ internal static class ContractChecks
             && ReferenceEquals(innerField, fieldRead), "对象字段作跳转表索引时不误剥离为对象引用");
     }
 
-    private static void CheckUnboxGuardAcrossFrameStore(Assertions check)
+    private static ProgramFacts GuardFacts(RuleCheckModel.Fixture fixture)
     {
-        var fixture = RuleCheckModel.Build(false);
-        var structType = fixture.Types.Int32;
         var regs = new Registrations
         {
             CodeRegistration = 0, MetadataRegistration = 0, Entries = [],
@@ -1033,7 +1032,57 @@ internal static class ContractChecks
             Model = fixture.Model, Code = new EmptyCodeMap(), Machine = new ConventionMachine(Architecture.X64, winAbi.Convention),
             Abi = winAbi, Helpers = HelperDirectory.Empty, Registrations = regs, RuntimeLayout = RuntimeLayoutTable.Get(TargetAbi.Msvc),
         };
-        var facts = new ProgramFacts(basis);
+        return new ProgramFacts(basis);
+    }
+
+    private static void CheckPromotedConstructorGuard(Assertions check)
+    {
+        var fixture = RuleCheckModel.Build(false);
+        var facts = GuardFacts(fixture);
+        var owner = fixture.HolderClass;
+        var self = new MethodRef(fixture.Callers["Store"], [], []);
+        var offset = (ulong)facts.RuntimeLayout.ClassCctorFinishedOrNoCctor;
+        Expr Flag(TypeRef type) => new Load(new Binary(BinOp.Add, new Symbol(SymbolKind.Class, type), Expr.C(offset, 64), 64), 32);
+
+        bool FoldGuard(TypeRef other, bool write = false)
+        {
+            var x = new Variable(Storage.Temp(0), 1);
+            var y = new Variable(Storage.Temp(1), 1);
+            var flag = new Variable(Storage.Temp(2), 1);
+            var left = new Block(4) { Statements = [new Define(4, x, Flag(owner)), new Jump(4, 12)] };
+            var right = new Block(8) { Statements = [new Define(8, y, Flag(other)), new Jump(8, 12)] };
+            var head = new Block(12) { Statements = [
+                new Phi(12, flag, [x, y]), new Branch(12, new Compare(Cond.Ne, new Use(flag, 32), Expr.C(0, 32)), 20, 16),
+            ] };
+            var slow = new Block(16) { Statements = [
+                new Call(16, CallKind.Direct, Expr.C(0, 64)) { Op = new(OpKind.RunClassConstructor, owner) }, new Jump(16, 20),
+            ] };
+            if (write) slow.Statements.Insert(1, new Store(16, Expr.C(32, 64), Expr.C(1, 32)));
+            var exit = new Block(20) { Statements = [new Return(20)] };
+            var start = new Block(0) { Statements = [new Branch(0, new Use(new Variable(Storage.Temp(3), 0), 1), 4, 8)] };
+            var fn = new MachineFunction { Entry = 0, Range = new(0, 24, CodeRegion.Managed, default), Blocks = [start, left, right, head, slow, exit] };
+            MachineFunction.AddEdge(start, left);
+            MachineFunction.AddEdge(start, right);
+            MachineFunction.AddEdge(left, head);
+            MachineFunction.AddEdge(right, head);
+            MachineFunction.AddEdge(head, exit);
+            MachineFunction.AddEdge(head, slow);
+            MachineFunction.AddEdge(slow, exit);
+            fn.Renumber();
+            return OnceGuardsPass.AfterPromotion(fn, self, new IdiomRewriter(facts))
+                && head.Statements[^1] is Jump { Target: 16 } && head.NormalSuccessors.SequenceEqual([slow]);
+        }
+
+        check.True(FoldGuard(owner), "各入边检查同一类时保留初始化路径");
+        check.True(!FoldGuard(fixture.Target), "各入边检查的类不同不能合并");
+        check.True(!FoldGuard(owner, write: true), "类初始化慢路径存在额外写入时保留守卫");
+    }
+
+    private static void CheckUnboxGuardAcrossFrameStore(Assertions check)
+    {
+        var fixture = RuleCheckModel.Build(false);
+        var structType = fixture.Types.Int32;
+        var facts = GuardFacts(fixture);
         var objVar = new Variable(Storage.Gpr(2), 0);
         var klassVar = new Variable(Storage.Temp(100), 1);
         var savedVar = new Variable(Storage.Gpr(7), 0);
