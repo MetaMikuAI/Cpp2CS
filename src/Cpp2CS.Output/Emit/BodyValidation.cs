@@ -43,6 +43,7 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
             statement is ManagedStore { Target: ArgumentValue { Index: -1 } }
             || ManagedValues.Of(statement).Concat(ManagedValues.CopiedValues(statement)).SelectMany(ManagedValues.Walk)
                 .Any(v => v is AddressValue { Target: ArgumentValue { Index: -1 } }));
+        Dictionary<Variable, List<ManagedValue>>? sources = null;
         foreach (var statement in recovered.Blocks.SelectMany(b => b.Statements))
         {
             address = statement.Address;
@@ -58,6 +59,8 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
                 return new(EmissionProblemKind.AccessDenied, $"访问权限 调用 {c.Invocation.Method}");
             if (statement is ManagedCall direct && ChangesDirectDispatch(direct.Invocation, methodContext))
                 return new(EmissionProblemKind.Unsupported, $"基类直调 {direct.Invocation.Method} 写成 callvirt 会改调重写实现");
+            if (statement is ManagedCall call && ConflictingReceiver(call.Invocation, recovered, ref sources))
+                return new(EmissionProblemKind.Unsupported, $"基类直调 {call.Invocation.Method} 的接收者来源不能保证 callvirt 仍调用原实现");
             if (statement is ManagedCall { Inlined: true } inlined
                 && !ManagedAccess.Method(types, accessContext, inlined.Invocation.Method, inlined.Invocation.Receiver?.Type))
                 return new(EmissionProblemKind.AccessDenied, $"访问权限 内联证明调用 {inlined.Invocation.Method}");
@@ -104,6 +107,68 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
     // 非当前实例的基类直调无法用可验证的 call 表示。若接收者已重写该槽，callvirt 一定改变目标。
     internal static bool ChangesDirectDispatch(ManagedInvocation invocation, MethodRef caller) =>
         invocation.CallsOverriddenBase() && RequiresCallVirt(invocation, invocation.Method, caller);
+
+    // 引用转换不改变对象身份。沿所有赋值和边复制核对实际接收者，不能把祖类的同号槽当成目标槽。
+    private bool ConflictingReceiver(ManagedInvocation call, ManagedBody body, ref Dictionary<Variable, List<ManagedValue>>? sources)
+    {
+        var target = call.Method.Method;
+        if (call.Virtual || call.Constraint is not null || target.Owner.IsInterface || target.Slot < 0
+            || call.Receiver is not { } receiver || !RequiresCallVirt(call, call.Method, methodContext)) return false;
+        var pending = new Stack<ManagedValue>();
+        var visited = new HashSet<Variable>();
+        pending.Push(receiver);
+        while (pending.TryPop(out var value))
+        {
+            switch (value)
+            {
+                case LocalValue local:
+                    if (!visited.Add(local.Variable)) continue;
+                    sources ??= LocalSources(body);
+                    if (sources.TryGetValue(local.Variable, out var assigned))
+                    {
+                        foreach (var source in assigned) pending.Push(source);
+                        continue;
+                    }
+                    break;
+                case CheckedCastValue cast:
+                    pending.Push(cast.Operand);
+                    continue;
+                case IsInstValue test:
+                    pending.Push(test.Operand);
+                    continue;
+                case ChoiceValue choice:
+                    pending.Push(choice.True);
+                    pending.Push(choice.False);
+                    continue;
+                case ConstantValue { Bits: 0 }:
+                    continue;
+            }
+            var type = value is BoxValue box ? box.Boxed : value.Type;
+            if (type is not DefinitionRef actual) continue;
+            // 只有静态上界且比目标声明类型更宽时，不能证明运行时分派仍命中直调目标。
+            if (actual.Definition != target.Owner && types.IsAssignable(call.Method.DeclaringType, actual)) return true;
+            if (!types.IsBoxAssignable(actual, call.Method.DeclaringType)) continue;
+            var table = actual.Definition.VTable;
+            if ((uint)target.Slot < (uint)table.Count && table[target.Slot] is { } slot && slot.Method != target) return true;
+        }
+        return false;
+    }
+
+    private static Dictionary<Variable, List<ManagedValue>> LocalSources(ManagedBody body)
+    {
+        var sources = new Dictionary<Variable, List<ManagedValue>>();
+        void Add(LocalValue local, ManagedValue value)
+        {
+            if (!sources.TryGetValue(local.Variable, out var values)) sources[local.Variable] = values = [];
+            values.Add(value);
+        }
+        foreach (var statement in body.Blocks.SelectMany(b => b.Statements))
+        {
+            if (statement is ManagedAssignment assignment) Add(assignment.Target, assignment.Value);
+            foreach (var copy in ManagedValues.Edges(statement).SelectMany(e => e.Copies)) Add(copy.Target, copy.Value);
+        }
+        return sources;
+    }
 
     private EmissionProblem? ScalarCopyProblem(LocalValue target, ManagedValue value)
     {

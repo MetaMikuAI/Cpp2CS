@@ -30,7 +30,7 @@ internal static class RuleCheckModel
         public required Dictionary<string, MethodDef> Callers { get; init; }
     }
 
-    internal static Fixture Build(bool includeUnsafe)
+    internal static Fixture Build(bool includeUnsafe, bool dispatch = false)
     {
         var image = MinimalImage();
         var types = new List<TypeDef>();
@@ -129,6 +129,28 @@ internal static class RuleCheckModel
         var callRead = AddMethod(caller, "CallRead", MethodAttributes.Public | MethodAttributes.Static, new PrimitiveRef("void"),
             new ParameterDef("holder", objectRef, 0, null, false));
         caller.Methods = [convert, store, callRead];
+        if (dispatch)
+        {
+            void Override(TypeDef owner, TypeDef? parent)
+            {
+                if (parent is not null) owner.BaseType = Ref(parent);
+                var implementation = new MethodDef
+                {
+                    Index = methods.Count, Owner = owner, Name = "Virtual", Token = 0,
+                    Attributes = MethodAttributes.Public | MethodAttributes.Virtual, ImplAttributes = 0, Slot = 0,
+                };
+                methods.Add(implementation);
+                owner.Methods = [.. owner.Methods, implementation];
+                owner.VTable = [new(implementation, [], [])];
+            }
+            Override(objectType, null);
+            Override(holderClass, objectType);
+            Override(caller, holderClass);
+            Override(((DefinitionRef)int32).Definition, objectType);
+            foreach (var owner in new[] { holderClass, caller })
+                owner.Methods = [.. owner.Methods, AddMethod(owner, ".ctor", MethodAttributes.Public | MethodAttributes.SpecialName
+                    | MethodAttributes.RTSpecialName, new PrimitiveRef("void"))];
+        }
         var mscorlib = new AssemblyDef { Name = "mscorlib.dll", AssemblyName = "mscorlib", Version = new Version(4, 0, 0, 0), Culture = "", PublicKey = [], Types = corlib };
         var tests = new AssemblyDef { Name = "Tests.dll", AssemblyName = "Tests", Version = new Version(1, 0, 0, 0), Culture = "", PublicKey = [], Types = [targetType, holderClass, holderStruct, caller] };
         var model = new ProgramModel

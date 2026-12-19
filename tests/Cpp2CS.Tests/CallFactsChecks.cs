@@ -50,6 +50,41 @@ internal static class CallFactsChecks
         check.True(!BodyValidation.ChangesDirectDispatch(direct, caller), "继承原实现的槽不改变目标");
 
         Forwarding(check, root, sealedOwner, direct, receiver);
+        DispatchEmission(check);
+    }
+
+    private static void DispatchEmission(Assertions check)
+    {
+        var fixture = RuleCheckModel.Build(false, dispatch: true);
+        var types = fixture.Types;
+        var caller = MethodRef.Open(fixture.Callers["CallRead"]);
+        var parent = ((DefinitionRef)fixture.HolderClass).Definition;
+        var child = caller.Method.Owner;
+        var root = ((DefinitionRef)types.Object).Definition;
+        var emitter = new BodyEmitter(fixture.Skeleton, types);
+        ManagedValue Widen(TypeDef actual) => new CheckedCastValue(
+            new NewObjectValue(MethodRef.Open(actual.Methods.Single(m => m.Name == ".ctor")), []), types.Object);
+        ManagedBody Direct(ManagedValue receiver, TypeDef owner) => new(caller,
+            [new(0, [new ManagedCall(0, new(owner.VTable[0]!, receiver, [], false), null), new ManagedReturn(4, null)])]);
+        bool Preserves(ManagedBody body, TypeDef actual)
+        {
+            if (emitter.Check([body]).TryGetValue(body, out var problem))
+                return problem.Kind == EmissionProblemKind.Unsupported && problem.Message.Contains("基类直调");
+            var call = emitter.BuildInstance(body).Instructions.Single(i => i.OpCode.Code is Mono.Cecil.Cil.Code.Callvirt or Mono.Cecil.Cil.Code.Call);
+            var target = ((ManagedCall)body.Blocks[0].Statements[0]).Invocation.Method;
+            return call.Operand is Mono.Cecil.MethodReference invoked && invoked.FullName == fixture.Skeleton.Method(target.Method).FullName
+                && (call.OpCode.Code == Mono.Cecil.Cil.Code.Call || actual.VTable[target.Method.Slot] == target);
+        }
+        var exact = Direct(Widen(parent), parent);
+        check.True(emitter.Check([exact]).Count == 0 && Preserves(exact, parent), "向上转换后仍命中原槽实现时可写出");
+        check.True(Preserves(Direct(Widen(child), parent), child), "祖类引用持有重写该槽的子类时不得把基类直调改派");
+        var boxed = new BoxValue(new ConstantValue(1, types.Int32, 32), types.Int32, types.Object);
+        check.True(Preserves(Direct(boxed, root), ((DefinitionRef)types.Int32).Definition), "装箱后的对象引用不能掩盖值类型对目标槽的重写");
+        var local = new LocalValue(new Variable(Storage.Temp(0), 1), types.Object, 64);
+        ManagedBody ThroughLocal(ManagedValue source) => new(caller,
+            [new(0, [new ManagedAssignment(0, local, source), .. Direct(local, parent).Blocks[0].Statements])]);
+        check.True(Preserves(ThroughLocal(Widen(child)), child), "局部复制不能丢失子类的重写");
+        check.True(emitter.Check([ThroughLocal(Widen(parent))]).Count == 0, "局部复制保留已知的目标实现");
     }
 
     private static void Forwarding(Assertions check, TypeDef consumer, TypeDef owner, ManagedInvocation direct, ArgumentValue receiver)
