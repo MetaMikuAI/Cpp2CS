@@ -102,20 +102,8 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
     }
 
     // 非当前实例的基类直调无法用可验证的 call 表示。若接收者已重写该槽，callvirt 一定改变目标。
-    internal static bool ChangesDirectDispatch(ManagedInvocation invocation, MethodRef caller)
-    {
-        if (invocation.Virtual || invocation.Constraint is not null
-            || invocation.Receiver?.Type is not DefinitionRef { Definition.IsValueType: false } receiver
-            || !RequiresCallVirt(invocation, invocation.Method, caller)) return false;
-        var target = invocation.Method.Method;
-        var table = receiver.Definition.VTable;
-        if (target.Owner.IsInterface || (uint)target.Slot >= (uint)table.Count
-            || table[target.Slot] is not { } implementation || implementation.Method == target) return false;
-        // 装箱后的静态类型可能是目标的祖类，不能用祖类的同号槽推断覆盖关系。
-        for (var parent = receiver.Definition.BaseType as DefinitionRef; parent is not null; parent = parent.Definition.BaseType as DefinitionRef)
-            if (parent.Definition == target.Owner) return true;
-        return false;
-    }
+    internal static bool ChangesDirectDispatch(ManagedInvocation invocation, MethodRef caller) =>
+        invocation.CallsOverriddenBase() && RequiresCallVirt(invocation, invocation.Method, caller);
 
     private EmissionProblem? ScalarCopyProblem(LocalValue target, ManagedValue value)
     {

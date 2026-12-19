@@ -1,5 +1,7 @@
 using System.Reflection;
 using Cpp2CS.Output;
+using Cpp2CS.Ir;
+using Cpp2CS.Recovery.Inlining;
 
 namespace Cpp2CS.Tests;
 
@@ -46,5 +48,25 @@ internal static class CallFactsChecks
             "隔代继承仍须核对基类槽");
         sealedOwner.VTable = [direct.Method];
         check.True(!BodyValidation.ChangesDirectDispatch(direct, caller), "继承原实现的槽不改变目标");
+
+        var self = receiver with { Index = -1 };
+        ManagedBody Wrapper(ManagedCall call, ManagedValue? result) =>
+            new(caller, [new ManagedBlock(0, [call, new ManagedReturn(4, result)])]);
+        var forward = new ManagedCall(0, direct with { Receiver = self }, null);
+        check.True(InlineProof.ForwardsBaseCall(Wrapper(forward, null), direct.Method), "无参无返回值的基类直调可按原样转发");
+        check.True(!InlineProof.ForwardsBaseCall(Wrapper(forward with { Invocation = direct }, null), direct.Method),
+            "转发到其他对象不能代表当前实例的基类调用");
+        check.True(!InlineProof.ForwardsBaseCall(Wrapper(forward with { Invocation = forward.Invocation with { Virtual = true } }, null), direct.Method),
+            "虚调用不能证明基类直调");
+        var input = new ArgumentValue(0, receiver.Type, 64);
+        var result = new LocalValue(new Variable(Storage.Temp(0), 1), receiver.Type, 64);
+        virtualMethod.ReturnType = receiver.Type;
+        virtualMethod.Parameters = [new("first", input.Type, 0, null, false), new("second", input.Type, 0, null, false)];
+        var next = input with { Index = 1 };
+        var withArgs = forward with { Invocation = forward.Invocation with { Arguments = [input, next] }, Result = result };
+        check.True(InlineProof.ForwardsBaseCall(Wrapper(withArgs, result), direct.Method), "转发按原顺序传递实参并直接返回结果");
+        check.True(!InlineProof.ForwardsBaseCall(Wrapper(withArgs with { Invocation = withArgs.Invocation with { Arguments = [next, input] } }, result),
+            direct.Method), "转发时不可交换同类型参数");
+        check.True(!InlineProof.ForwardsBaseCall(Wrapper(withArgs, input), direct.Method), "转发时不可更换返回值");
     }
 }

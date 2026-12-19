@@ -101,4 +101,19 @@ public sealed record HoleValue(string Reason, TypeRef Type, int Width) : Managed
 public sealed record ManagedInvocation(MethodRef Method, ManagedValue? Receiver, IReadOnlyList<ManagedValue> Arguments, bool Virtual)
 {
     public TypeRef? Constraint { get; init; }
+
+    /// <summary>按接收者静态类型查槽，判断基类直调是否会因改用虚分派而改变目标。</summary>
+    public bool CallsOverriddenBase()
+    {
+        var target = Method.Method;
+        if (Virtual || Constraint is not null || !target.IsOverridable || target.IsStatic
+            || Receiver?.Type is not DefinitionRef { Definition.IsValueType: false } receiver) return false;
+        var table = receiver.Definition.VTable;
+        if (target.Owner.IsInterface || (uint)target.Slot >= (uint)table.Count
+            || table[target.Slot] is not { } implementation || implementation.Method == target) return false;
+        // 装箱后的静态类型可能是目标的祖类，不能用祖类的同号槽推断覆盖关系。
+        for (var parent = receiver.Definition.BaseType as DefinitionRef; parent is not null; parent = parent.Definition.BaseType as DefinitionRef)
+            if (parent.Definition == target.Owner) return true;
+        return false;
+    }
 }

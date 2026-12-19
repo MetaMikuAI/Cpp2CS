@@ -125,7 +125,48 @@ internal sealed class InlineProof
         body = DeadPendingReads(OverlaidReads(body));
         body = ClearCallAccess(Seal(body));
         body = SealConstructions(body, constructions, constructionFailures);
+        body = RestoreBaseCalls(body);
         return new(body, holes.ToArray(), rules.ToArray());
+    }
+
+    // 嵌套类型不能在外层实例上直接调用已被重写的基类方法。只认回原生体可证的无副作用转发包装。
+    private ManagedBody RestoreBaseCalls(ManagedBody body)
+    {
+        if (caller.Method.Owner.DeclaringType is not { } outer) return body;
+        ManagedStatement Restore(ManagedStatement statement)
+        {
+            if (statement is not ManagedCall { Inlined: false, Invocation: var invocation } call
+                || invocation.Receiver is ArgumentValue { Index: -1 }
+                || invocation.Receiver?.Type is not DefinitionRef receiver || receiver.Definition != outer
+                || !invocation.CallsOverriddenBase()) return statement;
+            var target = invocation.Method;
+            foreach (var method in outer.Methods)
+            {
+                if (method.IsStatic || method.IsVirtual || method.IsReferenceConstructor || method.GenericParameters.Count != 0
+                    || method.Parameters.Count != invocation.Arguments.Count) continue;
+                var wrapper = new MethodRef(method, receiver.Arguments, []);
+                if (!wrapper.Concrete(method.ReturnType).Equals(target.Concrete(target.Method.ReturnType))
+                    || !method.Parameters.Select(p => wrapper.Concrete(p.Type)).SequenceEqual(target.Method.Parameters.Select(p => target.Concrete(p.Type)))
+                    || evidence.CallFailure(wrapper, receiver, null) is not null
+                    || Template(wrapper) is not { } template || !ForwardsBaseCall(template.Body, target)) continue;
+                rules.Add(new RuleTrace(ProofRule, call.Address, RewriteStatus.Applied, "base-forward", wrapper.ToString(), null));
+                return call with { Invocation = invocation with { Method = wrapper }, Inlined = true };
+            }
+            return statement;
+        }
+        return body with { Blocks = body.Blocks.Select(b => b with { Statements = b.Statements.Select(Restore).ToArray() }).ToArray() };
+    }
+
+    // 展开后必须恰好是目标直调。接收者、实参及返回值均原样转交，无分支、异常区域或额外读写。
+    internal static bool ForwardsBaseCall(ManagedBody body, MethodRef target)
+    {
+        if (body.Regions.Count != 0 || body.Blocks is not [{ Statements: [ManagedCall call, ManagedReturn ret] }]
+            || call.Inlined || call.Pending is not null || call.Result != ret.Value
+            || call.Invocation is not { Virtual: false, Constraint: null, Receiver: ArgumentValue { Index: -1 } } direct
+            || direct.Method != target || direct.Arguments.Count != target.Method.Parameters.Count) return false;
+        for (var i = 0; i < direct.Arguments.Count; i++)
+            if (direct.Arguments[i] is not ArgumentValue arg || arg.Index != i) return false;
+        return true;
     }
 
     private ManagedBody Adopt(ManagedBody replaced, ulong at, string form, MethodRef method)
