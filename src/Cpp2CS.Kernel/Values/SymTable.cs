@@ -324,7 +324,8 @@ public sealed partial class SymTable
         return Op(Operator.Of(op), width, left, right);
     }
 
-    private Sym? TryCancelAddSub(BinOp op, Sym left, Sym right, int width)
+    internal static (List<Sym> Order, Dictionary<Sym, int> Counts, ulong Constant, int Constants, int Terms)
+        SignedTerms(BinOp op, Sym left, Sym right, int width)
     {
         var terms = new List<(Sym Term, int Sign)>();
         ulong constant = 0;
@@ -362,9 +363,15 @@ public sealed partial class SymTable
             counts[term] = current + sign;
         }
 
+        return (order, counts, constant, constCount, terms.Count);
+    }
+
+    private Sym? TryCancelAddSub(BinOp op, Sym left, Sym right, int width)
+    {
+        var (order, counts, constant, constCount, termCount) = SignedTerms(op, left, right, width);
         var remaining = 0;
         foreach (var term in order) remaining += Math.Abs(counts[term]);
-        if (remaining == terms.Count && constCount < 2) return null;
+        if (remaining == termCount && constCount < 2) return null;
 
         constant &= Expr.Mask(width);
         var pos = new List<Sym>();

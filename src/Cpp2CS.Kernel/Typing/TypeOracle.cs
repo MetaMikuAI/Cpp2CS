@@ -685,8 +685,8 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         var terms = AddressTerms(address);
         if (terms.Root is PhiSym phi && terms.Index is null && Cursor(phi) is { } cursor)
             return (cursor.Array!, terms.Offset + cursor.Offset, cursor.Index, cursor.Size);
-        if (terms is (var left, var offset, { } right, 1) && RebasedCursor(left, right) is { } rebased)
-            return (rebased.Array!, offset + rebased.Offset, rebased.Index, rebased.Size);
+        if (RebasedCursor(address) is { } rebased)
+            return (rebased.Array!, rebased.Offset, rebased.Index, rebased.Size);
         // GetAt/SetAt 的数组头偏移可能已在循环外加到基址，循环内只递推相对数据区的字节数。
         if (terms.Index is PhiSym bytes && terms.Scale == 1 && ArrayView(terms.Root) is { } array
             && OffsetCursor(bytes, ElementSize(array.Element), array.IsVector && terms.Offset >= Layout.ArrayData ? 0 : Layout.ArrayData) is { } walked)

@@ -61,6 +61,14 @@ internal static class ArrayAddressChecks
         check.True(first is { Kind: LocationKind.Element, Index: PhiSym }
             && second is { Kind: LocationKind.Element } && second.Base == b && second.Index == first.Index,
             "等宽数组按基址差共用游标下标");
+        check.True(oracle.Locate(Add(cursor, Difference(b, a)), 64) is { Kind: LocationKind.Element } grouped
+            && grouped.Base == b && grouped.Index == first?.Index, "游标加两基址之差沿用原下标");
+        check.True(oracle.Locate(Difference(Add(cursor, b), a), 64) is { Kind: LocationKind.Element } reassociated
+            && reassociated.Base == b && reassociated.Index == first?.Index, "游标先加目标基址再减原基址沿用原下标");
+        var reverseDifference = Difference(Add(cursor, a), b);
+        var reverseLocation = oracle.Locate(reverseDifference, 64);
+        check.True(reverseLocation is { Kind: LocationKind.Reference, Index: null } && reverseLocation.Base == reverseDifference,
+            $"反向作差保留原间接地址，不得换成数组下标（{reverseLocation}）");
         check.True(oracle.Locate(Add(cursor, Difference(a, b)), 64) is null, "减去其他数组的基址不抵消");
         check.True(oracle.Locate(Add(cursor, Difference(syms.Arg(3, 64), a)), 8) is null, "元素宽度不同不能沿用游标");
 

@@ -196,15 +196,30 @@ public sealed partial class TypeOracle
     /// 同步遍历两个数组时，循环强度削减将第二个 GetAt/SetAt 的地址写成第一个游标加基址差。
     /// 只有减去的正是游标所属数组且元素等宽，才可沿用同一下标和元素内偏移。
     /// </summary>
-    private ElementCursor? RebasedCursor(Sym left, Sym right)
+    private ElementCursor? RebasedCursor(Sym address)
     {
-        if (right is PhiSym) (left, right) = (right, left);
-        if (left is not PhiSym phi || right is not OpSym
-            { Width: 64, Op: { Kind: OperatorKind.Binary, Binary: BinOp.Sub }, Args: [var target, var source] }
-            || Cursor(phi) is not { Array: { } array } cursor || !ReferenceEquals(array, SymTable.Resolve(source))
-            || TypeOf(array) is not ArrayRef { IsVector: true } || TypeOf(target) is not ArrayRef { IsVector: true } other
-            || ElementSize(other.Element) != cursor.Size) return null;
-        return cursor with { Array = SymTable.Resolve(target) };
+        if (SymTable.Resolve(address) is not OpSym { Width: 64, Op: { Kind: OperatorKind.Binary, Binary: BinOp.Add or BinOp.Sub } op,
+            Args: [{ Width: 64 } left, { Width: 64 } right] }) return null;
+        var (_, counts, constant, _, _) = SymTable.SignedTerms(op.Binary, left, right, address.Width);
+        // 游标含原数组基址一次。消去它后只允许剩下系数为一的目标数组与常量偏移。
+        Sym? source = null, first = null, second = null;
+        foreach (var (term, coefficient) in counts)
+        {
+            if (coefficient == 0) continue;
+            if (coefficient == -1 && source is null) source = term;
+            else if (coefficient == 1 && first is null) first = term;
+            else if (coefficient == 1 && second is null) second = term;
+            else return null;
+        }
+        if (source is null || first is null || second is null) return null;
+        ElementCursor? Cancel(Sym value, Sym target)
+        {
+            if (value is not PhiSym phi || Cursor(phi) is not { Array: { } array } cursor
+                || !ReferenceEquals(SymTable.Resolve(array), source) || TypeOf(source) is not ArrayRef { IsVector: true }
+                || TypeOf(target) is not ArrayRef { IsVector: true } other || ElementSize(other.Element) != cursor.Size) return null;
+            return cursor with { Array = target, Offset = unchecked(cursor.Offset + (long)constant) };
+        }
+        return Cancel(first, second) ?? Cancel(second, first);
     }
 
     /// <summary>
