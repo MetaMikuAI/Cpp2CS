@@ -16,6 +16,7 @@ internal static class FoldedCallChecks
     public static void Run(Assertions check)
     {
         Win64SecurityCookie(check);
+        SharedIndirectInput(check);
         MixedAbiFiltering(check);
         ClassInitStrictDominance(check);
         NarrowReturnAndPointerDereference(check);
@@ -44,6 +45,35 @@ internal static class FoldedCallChecks
         check.True(guard.IsFailureImport("__security_check_cookie") && guard.IsFailureImport("__report_gsfailure")
             && !guard.IsFailureImport("__stack_chk_fail"),
             "Win64 栈保护只识别 MSVC 金丝雀失败导入");
+    }
+
+    private static void SharedIndirectInput(Assertions check)
+    {
+        var f = BuildFixture();
+        var owner = f.AddType("Tests.dll", "Shared", TypeAttributes.Public);
+        var parameter = new GenericParameterDef { Name = "T", Position = 0, Attributes = 0 };
+        var type = new GenericParameterRef("T", true, 0) { Parameter = parameter };
+        var method = f.AddMethod(owner, "Read", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000001,
+            f.Param("value", type), f.Param("output", new ByRefRef(type)));
+        method.GenericParameters = [parameter];
+        var small = new MethodRef(method, [], [f.Int32]);
+        var large = new MethodRef(method, [], [f.Int64]);
+        var facts = f.BuildFacts(new() { [0x4000] = [small, large] });
+        var abi = new Win64ManagedAbi(new TestLayouts(), TargetDataLayout.PeX64, X64Machine.CreateWin64Convention());
+        var shapes = new CallShapes(facts, abi, (_, _) => false, _ => 0);
+        CallShape Shape(MethodRef witness, int slot)
+        {
+            var home = abi.Convention.PrivateHomeRange(abi.DataLayout)!.Value;
+            return shapes.Of(new Call(0, CallKind.Direct, Expr.C(0x4000, 64))
+            {
+                Sources = [abi.Convention.IntegerArguments[0], abi.Convention.IntegerArguments[1], abi.Convention.IntegerArguments[slot]],
+                Arguments = [Expr.C(1, 64), new FrameAddress(home.Start), new Symbol(SymbolKind.Method, witness)],
+            });
+        }
+        check.True(Shape(small, 2).Signature?.Indirections.Single().Size == 4
+            && Shape(large, 2).Signature?.Indirections.Single().Size == 8, "共享入口由隐藏实参确定私有槽的访问宽度");
+        check.True(Shape(small, 3).Signature is null && Shape(new MethodRef(method, [], [f.Object]), 2).Signature is null,
+            "反例：隐藏实参位置不符或实例无入口证据时保留未知访问");
     }
 
     private static void MixedAbiFiltering(Assertions check)

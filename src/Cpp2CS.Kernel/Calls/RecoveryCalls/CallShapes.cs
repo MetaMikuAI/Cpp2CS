@@ -118,6 +118,11 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
                 return implementation == target.Value ? instanceSig : null;
             }
 
+            // 同一定义的共享实例可能只有参数宽度不同。先用隐藏参数及注册入口核实实例，帧提升才能取得准确的间接访问范围。
+            if (signature is null && !entry.IsFolded && !entry.HasInternalCalls
+                && Named(call) is var (exact, _) && Prove(exact) is { } proven)
+                signature = proven;
+
             return new(call, candidates, signature)
             {
                 Unused = UnusedRegisters(signature, target.Value),
