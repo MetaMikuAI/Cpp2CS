@@ -158,6 +158,9 @@ internal sealed class MemoryPromotion
             }
     }
 
+    private bool PrivateSlot(long offset, int size) => offset <= -size
+        || abi.Convention.PrivateHomeRange(abi.DataLayout) is var (start, end) && offset >= start && offset <= end - size;
+
     private void ResolveStackPointerArguments()
     {
         resolvedStackPointers.Clear();
@@ -231,7 +234,7 @@ internal sealed class MemoryPromotion
         if (hasUnknownCallStack) return;
         foreach (var (slotOffset, stores) in candidates)
         {
-            if (slotOffset >= 0 || failedSlots.Contains(slotOffset) || frameModel.Escaped(slotOffset, 8)) continue;
+            if (!PrivateSlot(slotOffset, 8) || failedSlots.Contains(slotOffset) || frameModel.Escaped(slotOffset, 8)) continue;
             if (frameModel.ReadsDirectly(slotOffset, 8)) continue;
             // 同一栈槽可先后传递指针和值。只排除能到达其他观察点的写入，部分覆盖或来源不明时保留逃逸。
             foreach (var store in stores)

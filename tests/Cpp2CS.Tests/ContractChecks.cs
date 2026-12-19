@@ -991,6 +991,21 @@ internal static class ContractChecks
             && SymTable.Resolve(content) is LocalSym { Space.Kind: LocalKind.Frame, Offset: -16 },
             "栈传递的 ref 实参槽追踪所指局部单元并由 ArgumentContent 还原其地址");
 
+        bool PrivateArgument(long slot)
+        {
+            var test = MakeCaller(leakSlot: false);
+            var statements = test.EntryBlock.Statements;
+            var pointer = winAbi.Convention.IntegerArguments[0];
+            var copy = new MachineValue(0, int32Ref, Transfer.Copy, [new(pointer, 64, 0)], 4, MemoryAccess.Read);
+            statements[1] = new Store(4, new FrameAddress(slot), new Entry(pointer));
+            statements[2] = ((Call)statements[2]) with { StackPointer = new FrameAddress(slot - winAbi.Convention.ShadowSpaceSize) };
+            var result = MemoryPromotion.Run(test, callerSig with { Arguments = [copy] }, shapes.Of, winAbi, callModel, winAbi.Convention.StackPointer);
+            return result.TryGet(out var cells, out _) && cells.Find(LocalSpace.Copy(0), 0, 4) is { Promoted: true };
+        }
+        var home = winAbi.Convention.PrivateHomeRange(winAbi.DataLayout)!.Value;
+        check.True(PrivateArgument(home.Start), "私有归位区内的指针槽可承接已知间接实参");
+        check.True(!PrivateArgument(home.End - 4) && !PrivateArgument(0), "反例：跨过私有区边界或覆盖返回地址的槽不作为私有指针槽");
+
         // 第二次调用的隐藏参数复用第一次调用的指针槽。
         bool Reused(int overwrite)
         {
