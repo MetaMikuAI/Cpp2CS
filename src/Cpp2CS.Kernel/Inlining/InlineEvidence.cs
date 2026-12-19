@@ -110,6 +110,24 @@ internal sealed class InlineEvidence(ManagedTypes types, MethodRef caller, Func<
         }
     }
 
+    // 转发方法只从接收者的静态类型取。泛型方法需要调用点留下的实例，不能猜测类型实参。
+    public IEnumerable<MethodRef> Forwarders(DefinitionRef receiver, MethodRef target)
+    {
+        var methods = receiver.Definition.Methods.Where(m => m.GenericParameters.Count == 0)
+            .Select(m => new MethodRef(m, receiver.Arguments, []))
+            .Concat((referenced ?? []).Where(m => m.DeclaringType.Equals(receiver) && m.MethodArguments.Count == m.Method.GenericParameters.Count));
+        foreach (var method in methods.Distinct())
+        {
+            var definition = method.Method;
+            if (definition.IsStatic || definition.IsVirtual || definition.IsReferenceConstructor
+                || definition.Parameters.Count != target.Method.Parameters.Count
+                || !method.Concrete(definition.ReturnType).Equals(target.Concrete(target.Method.ReturnType))
+                || !definition.Parameters.Select(p => method.Concrete(p.Type)).SequenceEqual(target.Method.Parameters.Select(p => target.Concrete(p.Type)))
+                || CallFailure(method, receiver, null) is not null) continue;
+            yield return method;
+        }
+    }
+
     /// <summary>同程序集中只有一个参数且其类型恰为 owner 的非泛型静态方法。</summary>
     private MethodRef[] ParameterReaders(DefinitionRef owner)
     {

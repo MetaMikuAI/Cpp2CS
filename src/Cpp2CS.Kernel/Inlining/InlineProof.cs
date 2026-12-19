@@ -114,7 +114,7 @@ internal sealed class InlineProof
         rules.Clear();
         failures.Clear();
         spent = 0;
-        budget = Math.Max(MethodSteps, ItemSteps * (Pending(body).Count() + constructions.Count));
+        budget = Math.Max(MethodSteps, ItemSteps * (Pending(body).Count() + constructions.Count + DirectCalls(body).Count()));
         nextLocal = firstLocal;
         if (InlineTrace.For(caller.Method)) InlineTrace.Before?.Invoke(body);
         body = ResolveAccessors(body);
@@ -129,44 +129,104 @@ internal sealed class InlineProof
         return new(body, holes.ToArray(), rules.ToArray());
     }
 
-    // 嵌套类型不能在外层实例上直接调用已被重写的基类方法。只认回原生体可证的无副作用转发包装。
-    private ManagedBody RestoreBaseCalls(ManagedBody body)
+    // 非当前实例上的可重写方法直调也可能同时是待证访问，统一在这里检查候选的唯一性。
+    private static bool NeedsForwarder(ManagedCall call) => call is
+        { Inlined: false, Invocation: { Virtual: false, Constraint: null, Method.Method: { IsStatic: false, IsOverridable: true },
+            Receiver: { Type: DefinitionRef { Definition.IsValueType: false } } and not ArgumentValue { Index: -1 } } };
+
+    private static IEnumerable<(ulong Block, int Index, ManagedCall Call)> DirectCalls(ManagedBody body)
     {
-        if (caller.Method.Owner.DeclaringType is not { } outer) return body;
-        ManagedStatement Restore(ManagedStatement statement)
-        {
-            if (statement is not ManagedCall { Inlined: false, Invocation: var invocation } call
-                || invocation.Receiver is ArgumentValue { Index: -1 }
-                || invocation.Receiver?.Type is not DefinitionRef receiver || receiver.Definition != outer
-                || !invocation.CallsOverriddenBase()) return statement;
-            var target = invocation.Method;
-            foreach (var method in outer.Methods)
-            {
-                if (method.IsStatic || method.IsVirtual || method.IsReferenceConstructor || method.GenericParameters.Count != 0
-                    || method.Parameters.Count != invocation.Arguments.Count) continue;
-                var wrapper = new MethodRef(method, receiver.Arguments, []);
-                if (!wrapper.Concrete(method.ReturnType).Equals(target.Concrete(target.Method.ReturnType))
-                    || !method.Parameters.Select(p => wrapper.Concrete(p.Type)).SequenceEqual(target.Method.Parameters.Select(p => target.Concrete(p.Type)))
-                    || evidence.CallFailure(wrapper, receiver, null) is not null
-                    || Template(wrapper) is not { } template || !ForwardsBaseCall(template.Body, target)) continue;
-                rules.Add(new RuleTrace(ProofRule, call.Address, RewriteStatus.Applied, "base-forward", wrapper.ToString(), null));
-                return call with { Invocation = invocation with { Method = wrapper }, Inlined = true };
-            }
-            return statement;
-        }
-        return body with { Blocks = body.Blocks.Select(b => b with { Statements = b.Statements.Select(Restore).ToArray() }).ToArray() };
+        foreach (var block in body.Blocks)
+            for (var i = 0; i < block.Statements.Count; i++)
+                if (block.Statements[i] is ManagedCall call && NeedsForwarder(call))
+                    yield return (block.Address, i, call);
     }
 
-    // 展开后必须恰好是目标直调。接收者、实参及返回值均原样转交，无分支、异常区域或额外读写。
-    internal static bool ForwardsBaseCall(ManagedBody body, MethodRef target)
+    private ManagedBody RestoreBaseCalls(ManagedBody body)
     {
-        if (body.Regions.Count != 0 || body.Blocks is not [{ Statements: [ManagedCall call, ManagedReturn ret] }]
-            || call.Inlined || call.Pending is not null || call.Result != ret.Value
-            || call.Invocation is not { Virtual: false, Constraint: null, Receiver: ArgumentValue { Index: -1 } } direct
-            || direct.Method != target || direct.Arguments.Count != target.Method.Parameters.Count) return false;
-        for (var i = 0; i < direct.Arguments.Count; i++)
-            if (direct.Arguments[i] is not ArgumentValue arg || arg.Index != i) return false;
-        return true;
+        // 替换可能重组块和局部，每次成功后从新方法体重新定位尚未处理的直调。
+        var pending = DirectCalls(body).ToList();
+        while (pending.Count > 0)
+        {
+            var site = pending[^1];
+            pending.RemoveAt(pending.Count - 1);
+            var call = site.Call;
+            var count = DirectCalls(body).Count();
+            var ambiguous = false;
+            var target = call.Invocation.Method;
+            var receiver = (DefinitionRef)call.Invocation.Receiver!.Type;
+            var prover = Prover();
+            (MethodRef Method, ManagedBody Body)? found = null;
+            foreach (var method in evidence.Forwarders(receiver, target))
+            {
+                if (Spent) break;
+                if (Template(method) is not { } template || !template.Reach(Template).Contains(target)
+                    || !PreservesInvocation(template, target)) continue;
+                var (program, facts) = Analysis(body);
+                var calls = template.Reach(Template);
+                foreach (var (block, index, _) in Starts(program, site.Block, site.Index, template.EventBound, s => Possible(s, calls)))
+                {
+                    if (Spent) break;
+                    var outcome = Prove(prover, program, facts, block, index, new Candidate(method, template, ReplacementKind.Call),
+                        p => p.Block == site.Block && p.Statement == site.Index,
+                        replaced => DirectCalls(replaced).Count() < count);
+                    if (outcome.Body is not { } replaced) continue;
+                    if (found is { } first)
+                    {
+                        rules.Add(new RuleTrace(ProofRule, call.Address, RewriteStatus.Conflict, "base-forward",
+                            $"转发候选不唯一：{first.Method}、{method}", null));
+                        ambiguous = true;
+                    }
+                    else found = (method, replaced);
+                    break;
+                }
+                if (ambiguous) break;
+            }
+            if (Spent)
+            {
+                rules.Add(new RuleTrace(ProofRule, call.Address, RewriteStatus.Blocked, "base-forward", Exhausted, null));
+                return body;
+            }
+            if (!ambiguous && found is { } only)
+            {
+                body = Adopt(only.Body, call.Address, "base-forward", only.Method);
+                pending = DirectCalls(body).ToList();
+            }
+        }
+        return body;
+    }
+
+    // 区域发现可以反解实参，甚至交换两个同型参数来适配调用方。先以固定的符号输入联合执行，
+    // 核对模板在所有路径上都按原顺序传参、直调原目标并原样返回，再由区域证明核对调用现场和异常上下文。
+    private bool PreservesInvocation(Program template, MethodRef target)
+    {
+        var method = template.Method;
+        var self = new ArgumentValue(-1, method.DeclaringType, 64);
+        var parameters = method.Method.Parameters.Select(p => method.Concrete(p.Type)).ToArray();
+        var args = parameters.Select((t, i) => new ArgumentValue(i, t, types.ValueWidth(t))).ToArray();
+        var type = method.Concrete(method.Method.ReturnType);
+        var result = ManagedTypes.IsVoid(type) ? null : new LocalValue(new Variable(Storage.Temp(0), 1), type, types.ValueWidth(type));
+        var direct = new ManagedCall(0, new ManagedInvocation(target, self, args, false), result);
+        var expected = Program.Compile(new ManagedBody(method, [new ManagedBlock(0, [direct, new ManagedReturn(0, result)])]), types);
+        var terms = new TermTable(types);
+        var meter = new Meter(RegionProver.AttemptSteps);
+        var interpreter = new Interpreter(types, new Solver(terms, types), evidence) { Meter = meter };
+        var receiver = interpreter.Atom(AtomKind.Argument, -1, self.Type);
+        var inputs = parameters.Select((t, i) => interpreter.Atom(AtomKind.Argument, i, t)).ToArray();
+        var entry = new EventInfo(EventKind.Call, method, receiver, inputs, false);
+        SideState Start(Program program)
+        {
+            var state = new SideState { Frames = [] };
+            interpreter.Unfold(state, program, entry, null);
+            return state;
+        }
+        var path = new JointPath
+        {
+            A = Start(expected), B = Start(template), Phi = [terms.Not(terms.Compare(Cond.Eq, receiver, terms.Zero64))],
+        };
+        var outcomes = new Joint(interpreter, Template, JointMode.Validation).Run(path, true);
+        spent += meter.Used;
+        return outcomes.Count > 0 && outcomes.All(o => o.Success);
     }
 
     private ManagedBody Adopt(ManagedBody replaced, ulong at, string form, MethodRef method)
@@ -194,7 +254,7 @@ internal sealed class InlineProof
             for (var i = 0; i < block.Statements.Count; i++)
             {
                 var statement = block.Statements[i];
-                if (statement is ManagedCall { Pending: { } callPending } call)
+                if (statement is ManagedCall { Pending: { } callPending } call && !NeedsForwarder(call))
                     yield return new Anchor(block.Address, i, null, call, callPending);
                 foreach (var value in ManagedValues.Of(statement).Concat(ManagedValues.CopiedValues(statement)).SelectMany(ManagedValues.Walk))
                     if (PendingOf(value) is { } pending) yield return new Anchor(block.Address, i, value, null, pending);

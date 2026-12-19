@@ -49,24 +49,69 @@ internal static class CallFactsChecks
         sealedOwner.VTable = [direct.Method];
         check.True(!BodyValidation.ChangesDirectDispatch(direct, caller), "继承原实现的槽不改变目标");
 
+        Forwarding(check, root, sealedOwner, direct, receiver);
+    }
+
+    private static void Forwarding(Assertions check, TypeDef consumer, TypeDef owner, ManagedInvocation direct, ArgumentValue receiver)
+    {
+        var types = RuleCheckModel.Build(false).Types;
+        var nullCtor = new MethodRef(types.Corlib("System.NullReferenceException").Definition.Methods.Single(m => m.Name == ".ctor" && m.Parameters.Count == 0), [], []);
+        var guard = new ManagedCheck(0, new ComparisonValue(Cond.Eq, receiver, new ConstantValue(0, receiver.Type, 64), types.Boolean), nullCtor);
+        var caller = new MethodRef(new MethodDef { Index = 5, Owner = consumer, Name = "Use", Token = 0,
+            Attributes = MethodAttributes.Public | MethodAttributes.Static, ImplAttributes = 0, Slot = -1 }, [], []);
+        MethodDef Wrapper(int index, MethodAttributes access = MethodAttributes.Public) => new()
+        {
+            Index = index, Owner = owner, Name = $"Forward{index}", Token = 0, Attributes = access, ImplAttributes = 0, Slot = -1,
+            ReturnType = direct.Method.Method.ReturnType, Parameters = direct.Method.Method.Parameters,
+        };
+        var local = new LocalValue(new Variable(Storage.Temp(0), 1), receiver.Type, 64);
         var self = receiver with { Index = -1 };
-        ManagedBody Wrapper(ManagedCall call, ManagedValue? result) =>
-            new(caller, [new ManagedBlock(0, [call, new ManagedReturn(4, result)])]);
-        var forward = new ManagedCall(0, direct with { Receiver = self }, null);
-        check.True(InlineProof.ForwardsBaseCall(Wrapper(forward, null), direct.Method), "无参无返回值的基类直调可按原样转发");
-        check.True(!InlineProof.ForwardsBaseCall(Wrapper(forward with { Invocation = direct }, null), direct.Method),
-            "转发到其他对象不能代表当前实例的基类调用");
-        check.True(!InlineProof.ForwardsBaseCall(Wrapper(forward with { Invocation = forward.Invocation with { Virtual = true } }, null), direct.Method),
-            "虚调用不能证明基类直调");
-        var input = new ArgumentValue(0, receiver.Type, 64);
-        var result = new LocalValue(new Variable(Storage.Temp(0), 1), receiver.Type, 64);
-        virtualMethod.ReturnType = receiver.Type;
-        virtualMethod.Parameters = [new("first", input.Type, 0, null, false), new("second", input.Type, 0, null, false)];
-        var next = input with { Index = 1 };
-        var withArgs = forward with { Invocation = forward.Invocation with { Arguments = [input, next] }, Result = result };
-        check.True(InlineProof.ForwardsBaseCall(Wrapper(withArgs, result), direct.Method), "转发按原顺序传递实参并直接返回结果");
-        check.True(!InlineProof.ForwardsBaseCall(Wrapper(withArgs with { Invocation = withArgs.Invocation with { Arguments = [next, input] } }, result),
-            direct.Method), "转发时不可交换同类型参数");
-        check.True(!InlineProof.ForwardsBaseCall(Wrapper(withArgs, input), direct.Method), "转发时不可更换返回值");
+        var first = receiver with { Index = 0 };
+        var second = receiver with { Index = 1 };
+        TemplateResult Recover(ManagedInvocation forwarded, ManagedValue? returned, bool duplicate = false, bool extra = false,
+            bool guarded = true, bool accessible = true, bool pending = false)
+        {
+            var method = Wrapper(6, accessible ? MethodAttributes.Public : MethodAttributes.Private);
+            owner.Methods = duplicate ? [method, Wrapper(7)] : [method];
+            caller.Method.ReturnType = method.ReturnType;
+            caller.Method.Parameters = [new("receiver", receiver.Type, 0, null, false), .. method.Parameters];
+            var input = method.Parameters.Select((p, i) => new ArgumentValue(i + 1, p.Type, 64)).ToArray();
+            var result = ManagedTypes.IsVoid(method.ReturnType) ? null : local;
+            var call = new ManagedCall(4, direct with { Arguments = input }, result)
+                { Pending = pending ? new PendingAccess(4, "待证调用", false) : null };
+            var body = new ManagedBody(caller, [new ManagedBlock(0, [.. guarded ? new[] { guard } : [], call, new ManagedReturn(8, result)])]);
+            MethodRecoveryResult? Summary(MethodRef requested)
+            {
+                if (!owner.Methods.Contains(requested.Method)) return null;
+                var template = new ManagedCall(4, forwarded, result);
+                var copy = local with { Variable = new Variable(Storage.Temp(1), 1) };
+                return new(requested, 0, new ManagedBody(requested,
+                [
+                    new(0, [new ManagedJump(0, new(4, []))]),
+                    new(4, [.. extra ? new[] { template } : [], template,
+                        .. returned is null ? Array.Empty<ManagedStatement>() : [new ManagedAssignment(8, copy, returned)],
+                        new ManagedReturn(12, returned is null ? null : copy)]),
+                ]), []);
+            }
+            return new InlineProof(types, caller, Summary, new(types, caller, Summary)).Run(body, new Dictionary<Variable, PendingConstruction>(), 2);
+        }
+        static ManagedCall Remaining(TemplateResult result) => result.Body.Blocks.SelectMany(b => b.Statements).OfType<ManagedCall>().Single();
+        var simple = direct with { Receiver = self };
+        check.True(Remaining(Recover(simple, null)) is { Inlined: true, Invocation.Method.Method.IsVirtual: false },
+            "跨透明跳转的无参基类直调可证成转发");
+        check.True(!Remaining(Recover(simple, null, guarded: false)).Inlined, "不得引入额外的空引用异常");
+        check.True(!Remaining(Recover(simple, null, accessible: false)).Inlined, "不可访问的实例方法不能转发");
+        check.True(!Remaining(Recover(simple, null, extra: true)).Inlined, "额外调用不可消去");
+        var ambiguous = Recover(simple, null, duplicate: true, pending: true);
+        check.True(!Remaining(ambiguous).Inlined && ambiguous.Rules.Any(r => r.Status == RewriteStatus.Conflict),
+            "两个等效转发候选保留歧义，待证访问不能提前选定");
+        direct.Method.Method.ReturnType = receiver.Type;
+        direct.Method.Method.Parameters = [new("first", receiver.Type, 0, null, false), new("second", receiver.Type, 0, null, false)];
+        var args = simple with { Arguments = [first, second] };
+        check.True(Remaining(Recover(args, local)).Inlined, "按序转发且通过局部复制返回结果");
+        check.True(!Remaining(Recover(args with { Receiver = first }, local)).Inlined, "转发不可更换接收者");
+        check.True(!Remaining(Recover(args with { Virtual = true }, local)).Inlined, "虚调用不能证明基类直调");
+        check.True(!Remaining(Recover(args with { Arguments = [second, first] }, local)).Inlined, "转发不可交换同类型参数");
+        check.True(!Remaining(Recover(args, first)).Inlined, "转发不可更换返回值");
     }
 }
