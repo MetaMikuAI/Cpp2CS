@@ -279,9 +279,36 @@ internal sealed class MemoryPromotion
                     shapes(call).Signature?.Return is { Transfer: Transfer.ResultBuffer, Size: > 0, Pieces.Length: > 0 } result
                     && call.ArgumentIndex(result.Pieces[0].Register) is >= 0 and var arg
                     && ResolveRaw(call.Arguments[arg]) is ({ Kind: LocalKind.Frame }, var start)
-                    && start <= slot && start + result.Size >= slot + size))
+                    && start <= slot && start + result.Size >= slot + size
+                    && ResultDefines(result, (int)(slot - start), size)))
                     coveredPointerStores.Add(store);
             }
+    }
+
+    // ResultBuffer 的正常返回写入托管值。Size 还包含对齐填充，只有标量字段的字节能截断旧值的生存期。
+    private bool ResultDefines(MachineValue result, int offset, int size)
+    {
+        if ((result.Access & MemoryAccess.Write) == 0 || abi.Size(result.Type) != result.Size) return false;
+        bool Defined(TypeRef type, int at, int width)
+        {
+            if (at < 0 || at >= width) return false;
+            var kind = abi.Kind(type);
+            if (kind != ValueKind.Struct) return kind is ValueKind.Integer or ValueKind.Reference or ValueKind.Float or ValueKind.Double;
+            if (type is not DefinitionRef definition || abi.Fields(definition) is not { } fields) return false;
+            (TypeRef Type, int Offset, int Size)? owner = null;
+            foreach (var field in fields)
+            {
+                var bytes = abi.Size(field.Type);
+                if (bytes <= 0 || field.Offset < 0 || field.Offset > width - bytes) return false;
+                if (at < field.Offset || at >= field.Offset + bytes) continue;
+                if (owner is not null) return false;
+                owner = (field.Type, field.Offset, bytes);
+            }
+            return owner is { } leaf && Defined(leaf.Type, at - leaf.Offset, leaf.Size);
+        }
+        for (var i = 0; i < size; i++)
+            if (!Defined(result.Type, offset + i, result.Size)) return false;
+        return true;
     }
 
     private MemoryLayout Partition()

@@ -510,7 +510,7 @@ internal static class ContractChecks
         private readonly Dictionary<TypeDef, TypeLayout> layouts = [];
         private readonly Dictionary<TypeDef, (int Size, int Alignment)> primitives = [];
         public void Primitive(TypeDef type, int size) => primitives[type] = (size, Math.Min(size, 8));
-        public void Struct(TypeDef owner, int size, int alignment) =>
+        public void Struct(TypeDef owner, int size, int alignment, params FieldSlot[] fields) =>
             layouts[owner] = new TypeLayout
             {
                 Type = new DefinitionRef(owner, []),
@@ -518,7 +518,7 @@ internal static class ContractChecks
                 ActualSize = TypeLayout.ObjectHeaderSize + size,
                 MinimumAlignment = alignment,
                 HasReferences = false,
-                Fields = [],
+                Fields = fields,
                 Statics = [],
                 StaticSize = 0,
                 ThreadStatics = [],
@@ -1106,6 +1106,45 @@ internal static class ContractChecks
         start.Handler = handler;
         var frame = new FrameModel(graph, new TailStackCallEffects(0, 0));
         check.True(!frame.UnobservedAfter(start, 0, -8, 8, _ => true), "反例：正常返回覆盖旧值时仍检查异常边上的读取");
+
+        // 同一返回缓冲区覆盖原指针槽，正常路径随后宽读。异常路径在返回值尚未写入时读取。
+        bool? ResultOverwrites(bool gap, bool exceptional)
+        {
+            var layouts = new StackTestLayouts();
+            var word = (DefinitionRef)fixture.Types.Int32;
+            layouts.Primitive(word.Definition, 4);
+            var aggregate = new TypeDef { Index = 20, Assembly = "Tests.dll", Namespace = "Tests", Name = "Returned", Token = 0,
+                Attributes = TypeAttributes.Public | TypeAttributes.SequentialLayout, IsValueType = true, IsEnum = false };
+            FieldSlot Field(int at) => new(new FieldDef { Index = at, Owner = aggregate, Name = $"F{at}", Type = word,
+                Offset = TypeLayout.ObjectHeaderSize + at, Attributes = FieldAttributes.Public }, word, TypeLayout.ObjectHeaderSize + at);
+            layouts.Struct(aggregate, 16, 4, gap ? [Field(0), Field(8), Field(12)] : [Field(0), Field(4), Field(8), Field(12)]);
+            var callee = new MethodRef(new MethodDef { Index = 10, Owner = aggregate, Name = "Produce", Token = 0,
+                Attributes = MethodAttributes.Public | MethodAttributes.Static, ImplAttributes = 0, Slot = -1,
+                ReturnType = new DefinitionRef(aggregate, []) }, [], []);
+            var win = new Cpp2CS.Front.X64.Win64ManagedAbi(layouts, abi.DataLayout, abi.Convention);
+            var signature = win.Machine(callee, out _)!;
+            var buffer = new FrameAddress(-48);
+            var invoke = new Call(2, CallKind.Direct, Expr.C(42, 64))
+                { Sources = [signature.Return!.Pointer!.Register], Arguments = [buffer] };
+            var entry = new Block(0) { Statements = [new Store(0, new FrameAddress(-16), Expr.C(1, 32)),
+                new Store(1, buffer, new FrameAddress(-16)), invoke] };
+            var normal = new Block(3) { Statements = [new Return(3) { Value = new Load(buffer, 64) }] };
+            MachineFunction.AddEdge(entry, normal);
+            var landing = new Block(4) { IsLandingPad = true, Statements = [new Return(4) { Value = new Load(buffer, 64) }] };
+            if (exceptional)
+            {
+                MachineFunction.AddEdge(entry, landing);
+                entry.Handler = landing;
+            }
+            var fn = new MachineFunction { Entry = 0, Range = new(0, 5, CodeRegion.Managed, default),
+                Blocks = exceptional ? [entry, normal, landing] : [entry, normal] };
+            fn.Renumber();
+            var promotion = MemoryPromotion.Run(fn, new([], null, null, 0), c => new(c, [callee], signature), win, model, abi.Convention.StackPointer);
+            return promotion.TryGet(out var layout, out _) ? layout.Find(LocalSpace.Frame, -16, 4)?.Promoted : null;
+        }
+        check.True(ResultOverwrites(false, false) == true, "正常返回时连续字段写满旧指针槽");
+        check.True(ResultOverwrites(true, false) == false, "返回缓冲区包含字段空隙时宽读仍可能观察旧指针");
+        check.True(ResultOverwrites(false, true) == false, "正常返回写满旧槽也不能截断异常边的读取");
     }
 
     private static void CheckJumpTableIndexTyping(Assertions check)
