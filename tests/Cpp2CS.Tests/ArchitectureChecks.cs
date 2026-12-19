@@ -496,6 +496,14 @@ internal static class ArchitectureChecks
             0xb40000c8, 0x3944d408, 0x36180088, 0x394002c8, 0x340001a8, 0xf9402000, 0x92800008, 0xa90022e0, 0xb940fc02, 0x910042e0,
             0xaa1603e1, 0x959b4047, 0xf9400aa5, 0xf94002a0, 0xaa1503e1, 0xaa1703e2, 0x17ffffe1];
         check.True(RuntimeHelpers.ConstrainedCallBody(constrained, facts.RuntimeLayout), "受约束调用的完整指令证据");
+        // 缺失字段的偏移为 -1，除以指令的四字节单位后也会得到零。
+        var missing = RuntimeLayoutTable.Get("2021.3", TargetAbi.Itanium);
+        var zeroOffset = constrained.ToArray();
+        zeroOffset[58] = 0xb9400002;
+        check.True(RuntimeHelpers.ConstrainedCallBody(zeroOffset, missing with { ClassStackSlotSize = 0 }),
+            "其余指令匹配时零偏移可读取确实存在的栈槽大小");
+        check.True(!RuntimeHelpers.ConstrainedCallBody(zeroOffset, missing),
+            "旧布局缺少栈槽大小时零偏移加载不能匹配受约束调用");
         var skipsBox = constrained.ToArray();
         skipsBox[57] = 0xd503201f; // nop：不写盒头
         check.True(!RuntimeHelpers.ConstrainedCallBody(skipsBox, facts.RuntimeLayout), "不写盒头的实现不是受约束调用");
@@ -516,6 +524,19 @@ internal static class ArchitectureChecks
         var type = new GenericParameterRef("T", false, 0);
         var klass = new Symbol(SymbolKind.Class, type);
         Expr Field(int offset, int width) => new Load(new Binary(BinOp.Add, klass, Expr.C((ulong)offset, 64), 64), width);
+        Expr ReadSize(RuntimeStructLayout layout, int offset)
+        {
+            var block = new Block(0) { Statements = [new Return(0) { Value = Field(offset, 32) }] };
+            var function = new MachineFunction { Entry = 0, Range = new(0, 4, CodeRegion.Managed, default), Blocks = [block] };
+            var runtime = new ProgramFacts(facts.Base with { RuntimeLayout = layout });
+            new IdiomState(new IdiomRewriter(runtime), function).SharedValues();
+            return ((Return)block.Statements.Single()).Value!;
+        }
+        var old = RuntimeLayoutTable.Get("2021.3", TargetAbi.Itanium);
+        check.True(ReadSize(facts.RuntimeLayout, old.ClassActualSize) is ClassProperty { Kind: ClassPropertyKind.StackSlotSize },
+            "新布局将同偏移读取解释为栈槽大小");
+        check.True(ReadSize(old, old.ClassActualSize) is Load && ReadSize(old, old.ClassStackSlotSize) is Load,
+            "旧布局的实际大小和缺字段偏移都不能命名为栈槽大小");
         var flag = new Compare(Cond.Slt, Field(facts.RuntimeLayout.ClassByvalArg + 8, 32), Expr.C(0, 32));
         var input = new Use(new Variable(Storage.Gpr(1), 0), 64);
         var size = new Variable(Storage.Temp(900), 1);
