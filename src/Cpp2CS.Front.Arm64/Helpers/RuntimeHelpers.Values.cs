@@ -37,6 +37,7 @@ public sealed partial class RuntimeHelpers
         && w[40] == 0xd61f00a0 // br x5
         && w[56] == 0x92800008 // mov x8, -1
         && w[57] == 0xa90022e0 // stp x0, x8, [x23]：盒头
+        && layout.ClassStackSlotSize >= 0
         && w[58] == (0xb9400002u | (uint)(layout.ClassStackSlotSize / 4) << 10); // ldr w2, [x0, stack_slot_size]
 
     /// <summary>unbox.any：引用做实例检查后写入 storage 并返回其地址；值类型比较 element_class，失败抛出，成功返回盒内地址；Nullable 写入 storage。</summary>

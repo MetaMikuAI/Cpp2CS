@@ -7,9 +7,16 @@ public static class RuntimeLayoutTable
 {
     private static readonly Dictionary<RuntimeLayoutKey, RuntimeStructLayout> Entries = new()
     {
+        [new("2021.3", TargetAbi.Itanium)] = Layout2021_3Itanium.Instance,
+        [new("2021.3", TargetAbi.Msvc)] = Layout2021_3Msvc.Instance,
         [new("2022.3", TargetAbi.Itanium)] = Layout2022_3Itanium.Instance,
         [new("2022.3", TargetAbi.Msvc)] = Layout2022_3Msvc.Instance,
     };
+
+    public static string VersionSeriesFor(double il2CppVersion) => il2CppVersion < 29.1 ? "2021.3" : "2022.3";
+
+    public static RuntimeStructLayout ForVersion(TargetAbi targetAbi, double il2CppVersion) =>
+        Get(VersionSeriesFor(il2CppVersion), targetAbi);
 
     public static RuntimeStructLayout? TryGet(string versionSeries, TargetAbi targetAbi) =>
         Entries.GetValueOrDefault(new(versionSeries, targetAbi));

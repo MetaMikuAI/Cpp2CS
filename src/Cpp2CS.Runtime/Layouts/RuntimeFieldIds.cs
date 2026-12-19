@@ -202,7 +202,7 @@ public static class RuntimeFieldLookup
         if (offset == layout.ClassCctorStarted) return (RuntimeFieldKind.ClassCctorStarted, null);
         if (offset == layout.ClassCctorFinishedOrNoCctor) return (RuntimeFieldKind.ClassCctorFinishedOrNoCctor, null);
         if (offset == layout.ClassInstanceSize) return (RuntimeFieldKind.ClassInstanceSize, null);
-        if (offset == layout.ClassStackSlotSize) return (RuntimeFieldKind.ClassStackSlotSize, null);
+        if (layout.ClassStackSlotSize >= 0 && offset == layout.ClassStackSlotSize) return (RuntimeFieldKind.ClassStackSlotSize, null);
         if (offset == layout.ClassActualSize) return (RuntimeFieldKind.ClassActualSize, null);
         if (offset == layout.ClassElementSize) return (RuntimeFieldKind.ClassElementSize, null);
         if (offset == layout.ClassThreadStaticFieldsOffset) return (RuntimeFieldKind.ClassThreadStaticFieldsOffset, null);

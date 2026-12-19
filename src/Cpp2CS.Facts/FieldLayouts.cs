@@ -21,10 +21,10 @@ public sealed class FieldLayouts : ITypeLayouts
     /// <summary>实例部分已排好、静态部分尚在计算的布局：类型以自身值类型作静态字段时（如 Vector2.zeroVector）由此取大小。</summary>
     private readonly Dictionary<((DefinitionRef Type, string Binding), bool), TypeLayout> provisional = new();
 
-    public FieldLayouts(ProgramModel model)
+    public FieldLayouts(ProgramModel model, RuntimeStructLayout? runtimeLayout = null)
     {
         this.model = model;
-        runtimeLayout = RuntimeLayoutTable.Get(model.TargetAbi);
+        this.runtimeLayout = runtimeLayout ?? RuntimeLayoutTable.Get(model.TargetAbi);
     }
 
     /// <summary>类型的布局；泛型定义（未代入实参）没有运行时布局，返回 null。</summary>

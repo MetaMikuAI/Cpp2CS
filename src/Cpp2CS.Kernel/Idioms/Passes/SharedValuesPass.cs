@@ -33,7 +33,8 @@ internal static class SharedValuesPass
             switch (part)
             {
                 case Load { Width: 32 } load when state.defs.Expand(load.Address) is Binary { Op: BinOp.Add, Left: Symbol { Kind: SymbolKind.Class, Value: TypeRef type },
-                        Right: Const { Value: var stackSlotOffset } } && stackSlotOffset == (ulong)state.facts.RuntimeLayout.ClassStackSlotSize:
+                        Right: Const { Value: var stackSlotOffset } } && state.facts.RuntimeLayout.ClassStackSlotSize >= 0
+                    && stackSlotOffset == (ulong)state.facts.RuntimeLayout.ClassStackSlotSize:
                     changed = true;
                     return new ClassProperty(type, ClassPropertyKind.StackSlotSize, 32);
                 case Compare when IsValueTest(state.defs.Expand(part), state.facts.RuntimeLayout) is { } test:

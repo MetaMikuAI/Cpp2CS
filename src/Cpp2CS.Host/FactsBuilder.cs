@@ -31,7 +31,7 @@ namespace Cpp2CS.Input
             }
 
             var (model, builder) = Step("model", () => ModelBuilder.Load(binaryPath, metadataPath, options?.SymbolsFile));
-            var runtimeLayout = RuntimeLayoutTable.Get(model.TargetAbi);
+            var runtimeLayout = RuntimeLayoutTable.ForVersion(model.TargetAbi, builder.Il2CppVersion);
             var checks = new FactChecks();
             var (registrations, problems) = Step("registrations", () => RegistrationReader.Read(model, builder.CodeRegistration, builder.MetadataRegistration, builder.Il2CppVersion));
             checks.Add("registrations.read", "Error", registrations.Entries.Count, (IReadOnlyCollection<string>)problems,
@@ -98,7 +98,7 @@ namespace Cpp2CS.Input
                 throw new NotSupportedException($"尚未支持的架构：{model.Image.Architecture}");
             }
 
-            var layouts = new FieldLayouts(model);
+            var layouts = new FieldLayouts(model, runtimeLayout);
             Step("layouts", () => { layouts.Check(checks); return 0; });
             var generic = registrations.Entries.Where(e => e.Kind is EntryKind.GenericMethod or EntryKind.GenericAdjustorThunk && e.Method is not null).ToArray();
             var shared = generic.Where(e => e.Method!.TypeArguments.Concat(e.Method.MethodArguments).Any(FieldLayouts.IsFullyShared)).ToArray();
