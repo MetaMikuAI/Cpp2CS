@@ -957,6 +957,21 @@ internal static class ContractChecks
             && SymTable.Resolve(content) is LocalSym { Space.Kind: LocalKind.Frame, Offset: -16 },
             "栈传递的 ref 实参槽追踪所指局部单元并由 ArgumentContent 还原其地址");
 
+        // 第二次调用的隐藏参数复用第一次调用的指针槽。
+        bool Reused(int overwrite)
+        {
+            var reused = MakeCaller(leakSlot: false);
+            var statements = reused.EntryBlock.Statements;
+            var first = statements.OfType<Call>().Single();
+            if (overwrite > 0) statements.Insert(statements.Count - 1, new Store(9, new FrameAddress(-48), Expr.C(0, overwrite)));
+            statements.Insert(statements.Count - 1, new Store(10, new FrameAddress(-56), new FrameAddress(-24)));
+            statements.Insert(statements.Count - 1, first.Duplicate() with { Address = 11, StackPointer = new FrameAddress(-88) });
+            var result = MemoryPromotion.Run(reused, callerSig, shapes.Of, winAbi, callModel, winAbi.Convention.StackPointer);
+            return result.TryGet(out var cells, out _) && cells.Find(LocalSpace.Frame, -16, 4) is { Promoted: true };
+        }
+        check.True(Reused(64), "指针栈实参槽在另一次调用前被完整覆盖，原指针不逃逸");
+        check.True(!Reused(32) && !Reused(0), "反例：栈实参未覆盖或只覆盖低半时保留逃逸");
+
         var leaked = MakeCaller(leakSlot: true);
         var leakedResult = MemoryPromotion.Run(leaked, callerSig, shapes.Of, winAbi, callModel, winAbi.Convention.StackPointer);
         check.True(leakedResult.TryGet(out var leakedLayout, out _) && leakedLayout!.Find(LocalSpace.Frame, -16, 4) is { Promoted: false },

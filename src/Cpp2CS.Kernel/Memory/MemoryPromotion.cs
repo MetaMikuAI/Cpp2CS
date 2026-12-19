@@ -166,13 +166,13 @@ internal sealed class MemoryPromotion
 
         var frameModel = new FrameModel(function, new CallMemoryEffects(shapes, abi, settled: true));
         var hasUnknownCallStack = false;
-        var uncoveredCallStackRanges = new List<(long Start, long End)>();
+        var uncoveredCallStackRanges = new List<(Block Block, int Index, long Start, long End)>();
         var callEffects = new CallMemoryEffects(shapes, abi, settled: true);
 
         foreach (var block in function.Blocks)
-            foreach (var statement in block.Statements)
+            for (var index = 0; index < block.Statements.Count; index++)
             {
-                if (statement is Call call)
+                if (block.Statements[index] is Call call)
                 {
                     if (call.StackPointer is not { } sp || ResolveRaw(sp) is not (LocalSpace { Kind: LocalKind.Frame }, var spOff))
                     {
@@ -184,16 +184,16 @@ internal sealed class MemoryPromotion
                         var argBase = abi.Convention.CallStackArgumentOffset(abi.DataLayout, call.Kind is CallKind.Tail or CallKind.TailIndirect);
                         foreach (var value in callee.Arguments.Where(a => a.Transfer == Transfer.Value))
                             foreach (var piece in value.Pieces.Where(p => p.Register.Bank == Bank.Stack))
-                                uncoveredCallStackRanges.Add((spOff + argBase + piece.Register.Index, spOff + argBase + piece.Register.Index + Math.Max(1, piece.Width / 8)));
+                                uncoveredCallStackRanges.Add((block, index, spOff + argBase + piece.Register.Index, spOff + argBase + piece.Register.Index + Math.Max(1, piece.Width / 8)));
                         if (callee.MethodInfo is { Register.Bank: Bank.Stack } info)
-                            uncoveredCallStackRanges.Add((spOff + argBase + info.Register.Index, spOff + argBase + info.Register.Index + 8));
+                            uncoveredCallStackRanges.Add((block, index, spOff + argBase + info.Register.Index, spOff + argBase + info.Register.Index + 8));
                     }
                     else
                     {
                         var read = callEffects.StackRead(call);
                         var argOff = spOff + callEffects.StackReadOffset(call);
-                        if (read is null) uncoveredCallStackRanges.Add((argOff, long.MaxValue));
-                        else if (read > 0) uncoveredCallStackRanges.Add((argOff, argOff + read.Value));
+                        if (read is null) uncoveredCallStackRanges.Add((block, index, argOff, long.MaxValue));
+                        else if (read > 0) uncoveredCallStackRanges.Add((block, index, argOff, argOff + read.Value));
                     }
                 }
             }
@@ -233,10 +233,20 @@ internal sealed class MemoryPromotion
         {
             if (slotOffset >= 0 || failedSlots.Contains(slotOffset) || frameModel.Escaped(slotOffset, 8)) continue;
             if (frameModel.ReadsDirectly(slotOffset, 8)) continue;
-            if (uncoveredCallStackRanges.Any(r => r.Start < slotOffset + 8 && slotOffset < r.End)) continue;
+            // 同一栈槽可先后传递指针和值。只排除能到达其他观察点的写入，部分覆盖或来源不明时保留逃逸。
             foreach (var store in stores)
-                if (ResolveRaw(store.Target) == (LocalSpace.Frame, slotOffset))
-                    coveredPointerStores.Add(store);
+            {
+                if (ResolveRaw(store.Target) != (LocalSpace.Frame, slotOffset)) continue;
+                if (uncoveredCallStackRanges.Any(r => r.Start < slotOffset + 8 && slotOffset < r.End
+                    && MayObserve(r.Block, r.Index, slotOffset, store))) continue;
+                coveredPointerStores.Add(store);
+            }
+        }
+
+        bool MayObserve(Block block, int index, long slot, Store store)
+        {
+            var reach = frameModel.Reach(block, index, slot, 8);
+            return reach.Exhausted || reach.Clobber is not null || reach.Stores.Contains(store) || reach.Stores.Any(s => ResolveRaw(s.Target) is null);
         }
     }
 
