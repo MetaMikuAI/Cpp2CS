@@ -169,7 +169,7 @@ internal sealed class MemoryPromotion
 
         var frameModel = new FrameModel(function, new CallMemoryEffects(shapes, abi, settled: true));
         var hasUnknownCallStack = false;
-        var uncoveredCallStackRanges = new List<(Block Block, int Index, long Start, long End)>();
+        var observations = new List<(Block Block, int Index, long Start, long End)>();
         var callEffects = new CallMemoryEffects(shapes, abi, settled: true);
 
         foreach (var block in function.Blocks)
@@ -177,6 +177,9 @@ internal sealed class MemoryPromotion
             {
                 if (block.Statements[index] is Call call)
                 {
+                    // 寄存器传入的地址即使不逃逸，调用也能读到该位置上尚未覆盖的旧指针。
+                    foreach (var range in frameModel.IndirectReads(call))
+                        observations.Add((block, index, range.Start, range.End));
                     if (call.StackPointer is not { } sp || ResolveRaw(sp) is not (LocalSpace { Kind: LocalKind.Frame }, var spOff))
                     {
                         if (callEffects.StackRead(call) is null or > 0) hasUnknownCallStack = true;
@@ -187,16 +190,16 @@ internal sealed class MemoryPromotion
                         var argBase = abi.Convention.CallStackArgumentOffset(abi.DataLayout, call.Kind is CallKind.Tail or CallKind.TailIndirect);
                         foreach (var value in callee.Arguments.Where(a => a.Transfer == Transfer.Value))
                             foreach (var piece in value.Pieces.Where(p => p.Register.Bank == Bank.Stack))
-                                uncoveredCallStackRanges.Add((block, index, spOff + argBase + piece.Register.Index, spOff + argBase + piece.Register.Index + Math.Max(1, piece.Width / 8)));
+                                observations.Add((block, index, spOff + argBase + piece.Register.Index, spOff + argBase + piece.Register.Index + Math.Max(1, piece.Width / 8)));
                         if (callee.MethodInfo is { Register.Bank: Bank.Stack } info)
-                            uncoveredCallStackRanges.Add((block, index, spOff + argBase + info.Register.Index, spOff + argBase + info.Register.Index + 8));
+                            observations.Add((block, index, spOff + argBase + info.Register.Index, spOff + argBase + info.Register.Index + 8));
                     }
                     else
                     {
                         var read = callEffects.StackRead(call);
                         var argOff = spOff + callEffects.StackReadOffset(call);
-                        if (read is null) uncoveredCallStackRanges.Add((block, index, argOff, long.MaxValue));
-                        else if (read > 0) uncoveredCallStackRanges.Add((block, index, argOff, argOff + read.Value));
+                        if (read is null) observations.Add((block, index, argOff, long.MaxValue));
+                        else if (read > 0) observations.Add((block, index, argOff, argOff + read.Value));
                     }
                 }
             }
@@ -240,7 +243,7 @@ internal sealed class MemoryPromotion
             foreach (var store in stores)
             {
                 if (ResolveRaw(store.Target) != (LocalSpace.Frame, slotOffset)) continue;
-                if (uncoveredCallStackRanges.Any(r => r.Start < slotOffset + 8 && slotOffset < r.End
+                if (observations.Any(r => r.Start < slotOffset + 8 && slotOffset < r.End
                     && MayObserve(r.Block, r.Index, slotOffset, store))) continue;
                 coveredPointerStores.Add(store);
             }

@@ -100,6 +100,15 @@ public sealed class FrameModel
     internal bool ReadsDirectly(long offset, int bytes) =>
         function.Blocks.SelectMany(b => b.Statements).Any(s => ReadsDirectly(s, offset, bytes));
 
+    /// <summary>经寄存器实参间接读取的帧区间。大小未知时没有已知上界。</summary>
+    internal IEnumerable<(long Start, long End)> IndirectReads(Call call)
+    {
+        if (!ranges.TryGetValue(call.Site, out var used)) yield break;
+        foreach (var range in used)
+            if ((range.Access & MemoryAccess.Read) != 0)
+                yield return (range.Offset, range.Size < 0 ? long.MaxValue : range.Offset + range.Size);
+    }
+
     private bool ReadsDirectly(Stmt statement, long offset, int bytes)
     {
         foreach (var load in ExprMap.Operands(statement).SelectMany(ExprMap.Walk).OfType<Load>())

@@ -1009,19 +1009,29 @@ internal static class ContractChecks
         check.True(!PrivateArgument(home.End - 4) && !PrivateArgument(0), "反例：跨过私有区边界或覆盖返回地址的槽不作为私有指针槽");
 
         // 第二次调用的隐藏参数复用第一次调用的指针槽。
-        bool Reused(int overwrite)
+        bool Reused(int overwrite, bool readViaRegister = false, bool after = false)
         {
             var reused = MakeCaller(leakSlot: false);
             var statements = reused.EntryBlock.Statements;
             var first = statements.OfType<Call>().Single();
+            var reg = winAbi.Convention.IntegerArguments[0];
+            var reader = new MachineSignature(
+                [new MachineValue(0, new ByRefRef(new PointerRef(int32Ref)), Transfer.Reference, [new(reg, 64, 0)], 8, MemoryAccess.Read)],
+                null, null, 0);
             if (overwrite > 0) statements.Insert(statements.Count - 1, new Store(9, new FrameAddress(-48), Expr.C(0, overwrite)));
+            if (readViaRegister)
+                statements.Insert(after ? statements.Count - 1 : statements.IndexOf(first) + 1,
+                    new Call(9, CallKind.Direct, Expr.C(0x6200, 64)) { Sources = [reg], Arguments = [new FrameAddress(-48)] });
             statements.Insert(statements.Count - 1, new Store(10, new FrameAddress(-56), new FrameAddress(-24)));
             statements.Insert(statements.Count - 1, first.Duplicate() with { Address = 11, StackPointer = new FrameAddress(-88) });
-            var result = MemoryPromotion.Run(reused, callerSig, shapes.Of, winAbi, callModel, winAbi.Convention.StackPointer);
+            var result = MemoryPromotion.Run(reused, callerSig, c => c.Address == 9 ? new(c, [], reader) : shapes.Of(c),
+                winAbi, callModel, winAbi.Convention.StackPointer);
             return result.TryGet(out var cells, out _) && cells.Find(LocalSpace.Frame, -16, 4) is { Promoted: true };
         }
         check.True(Reused(64), "指针栈实参槽在另一次调用前被完整覆盖，原指针不逃逸");
         check.True(!Reused(32) && !Reused(0), "反例：栈实参未覆盖或只覆盖低半时保留逃逸");
+        check.True(!Reused(64, readViaRegister: true), "经寄存器间接读到栈槽中的旧指针时保留逃逸");
+        check.True(Reused(64, readViaRegister: true, after: true), "完整覆盖后的间接读不能观察旧指针");
 
         var leaked = MakeCaller(leakSlot: true);
         var leakedResult = MemoryPromotion.Run(leaked, callerSig, shapes.Of, winAbi, callModel, winAbi.Convention.StackPointer);
