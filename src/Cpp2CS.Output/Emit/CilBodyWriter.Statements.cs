@@ -313,24 +313,10 @@ internal sealed partial class CilBodyWriter
             ValueFor(argument, formal);
         }
         if ((invocation.Constraint ?? parameter) is { } constraint) il.Emit(OpCodes.Constrained, TypeReference(constraint));
-        var callVirt = invocation.Virtual || through is not null || RequiresCallVirt(invocation, target);
+        var callVirt = invocation.Virtual || through is not null || BodyValidation.RequiresCallVirt(invocation, target, methodContext);
         var call = Instruction.Create(callVirt ? OpCodes.Callvirt : OpCodes.Call, MethodReference(target));
         il.Append(call);
         return call;
-    }
-
-    /// <summary>
-    /// 可重写的虚方法在非当前 this 的引用接收者上用 call 调用会被验证器拒绝；接收者是类实例时写成 callvirt。
-    /// 当前实例上的直接调用保留 call，基类调用不改成分派。
-    /// </summary>
-    private bool RequiresCallVirt(ManagedInvocation invocation, MethodRef target)
-    {
-        var method = target.Method;
-        if (method.IsStatic || method.Owner.IsValueType || !method.IsOverridable) return false;
-        // ValueType 的基方法常在装箱值上直接调用：具体值类型可能覆盖了该方法，改成 callvirt 会分派到覆盖实现。
-        if (method.Owner.FullName == "System.ValueType") return false;
-        if (invocation.Receiver is ArgumentValue { Index: -1 } && !methodContext.Method.IsStatic && !methodContext.Method.Owner.IsValueType) return false;
-        return true;
     }
 
     /// <summary>

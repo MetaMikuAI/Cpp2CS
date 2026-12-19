@@ -1,4 +1,5 @@
 using System.Reflection;
+using Cpp2CS.Output;
 
 namespace Cpp2CS.Tests;
 
@@ -23,5 +24,17 @@ internal static class CallFactsChecks
         check.True(!finalMethod.IsOverridable, "final 虚方法不可重写");
         check.True(!sealedVirtual.IsOverridable, "封闭类型上的虚方法不可重写");
         check.True(!plain.IsOverridable, "非虚方法不可重写");
+
+        sealedOwner.BaseType = new DefinitionRef(owner, []);
+        sealedOwner.VTable = [new(sealedVirtual, [], [])];
+        var caller = new MethodRef(sealedVirtual, [], []);
+        var receiver = new ArgumentValue(0, new DefinitionRef(sealedOwner, []), 64);
+        var direct = new ManagedInvocation(new(virtualMethod, [], []), receiver, [], false);
+        check.True(BodyValidation.ChangesDirectDispatch(direct, caller), "非当前实例的基类直调不可改调已重写的槽");
+        check.True(!BodyValidation.ChangesDirectDispatch(direct with { Virtual = true }, caller), "原本虚分派的调用保留重写实现");
+        check.True(!BodyValidation.ChangesDirectDispatch(direct with { Receiver = receiver with { Index = -1 } }, caller),
+            "当前实例的基类直调使用 call");
+        sealedOwner.VTable = [direct.Method];
+        check.True(!BodyValidation.ChangesDirectDispatch(direct, caller), "继承原实现的槽不改变目标");
     }
 }

@@ -56,6 +56,8 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
                 return new(EmissionProblemKind.Unsupported, "受约束调用需要同类型托管地址与实例 callvirt");
             if (statement is ManagedCall c && !CanAccess(c.Invocation.Method, c.Invocation.Receiver?.Type))
                 return new(EmissionProblemKind.AccessDenied, $"访问权限 调用 {c.Invocation.Method}");
+            if (statement is ManagedCall direct && ChangesDirectDispatch(direct.Invocation, methodContext))
+                return new(EmissionProblemKind.Unsupported, $"基类直调 {direct.Invocation.Method} 写成 callvirt 会改调重写实现");
             if (statement is ManagedCall { Inlined: true } inlined
                 && !ManagedAccess.Method(types, accessContext, inlined.Invocation.Method, inlined.Invocation.Receiver?.Type))
                 return new(EmissionProblemKind.AccessDenied, $"访问权限 内联证明调用 {inlined.Invocation.Method}");
@@ -83,6 +85,32 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
             }
         }
         return null;
+    }
+
+    /// <summary>
+    /// 可重写的虚方法在非当前 this 的引用接收者上用 call 调用会被验证器拒绝；接收者是类实例时写成 callvirt。
+    /// 当前实例上的直接调用保留 call，基类调用不改成分派。
+    /// </summary>
+    internal static bool RequiresCallVirt(ManagedInvocation invocation, MethodRef target, MethodRef methodContext)
+    {
+        var method = target.Method;
+        if (method.IsStatic || method.Owner.IsValueType || !method.IsOverridable) return false;
+        // ValueType 的基方法常在装箱值上直接调用：具体值类型可能覆盖了该方法，改成 callvirt 会分派到覆盖实现。
+        if (method.Owner.FullName == "System.ValueType") return false;
+        if (invocation.Receiver is ArgumentValue { Index: -1 } && !methodContext.Method.IsStatic && !methodContext.Method.Owner.IsValueType) return false;
+        return true;
+    }
+
+    // 非当前实例的基类直调无法用可验证的 call 表示。若接收者已重写该槽，callvirt 一定改变目标。
+    internal static bool ChangesDirectDispatch(ManagedInvocation invocation, MethodRef caller)
+    {
+        if (invocation.Virtual || invocation.Constraint is not null
+            || invocation.Receiver?.Type is not DefinitionRef { Definition.IsValueType: false } receiver
+            || !RequiresCallVirt(invocation, invocation.Method, caller)) return false;
+        var target = invocation.Method.Method;
+        var table = receiver.Definition.VTable;
+        return !target.Owner.IsInterface && (uint)target.Slot < (uint)table.Count
+            && table[target.Slot] is { } implementation && implementation.Method != target;
     }
 
     private EmissionProblem? ScalarCopyProblem(LocalValue target, ManagedValue value)
