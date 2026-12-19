@@ -77,6 +77,7 @@ public sealed partial class TypeOracle
         var allSameDefinition = forms.Count > 0 && forms.All(f => f.Method.Method == forms[0].Method.Method);
 
         var hasExactAllocatedCtor = false;
+        var hasAllocatedDirectBaseCtor = false;
         var hasDirectBaseCtor = false;
         var callerIsRefCtor = method.Method.IsReferenceConstructor && method.Method.Owner.BaseType is not null;
         foreach (var (cand, candSig, _) in forms)
@@ -84,13 +85,11 @@ public sealed partial class TypeOracle
             if (candSig is null || !cand.Method.IsReferenceConstructor) continue;
             if (callerIsRefCtor && IsDirectCtorTarget(method, cand))
                 hasDirectBaseCtor = true;
-            if (!hasExactAllocatedCtor && candSig.This is { Transfer: Transfer.Value } selfPiece
-                && TryReadValueArg(call, selfPiece, inputs, out var selfSym)
-                && SymTable.Resolve(selfSym) is ResultSym { Site.Op.Kind: OpKind.NewObject } alloc
-                && ClassOperand(alloc.Site) is { } allocType
-                && TypeRefs.SameInstantiation(allocType, cand.DeclaringType))
+            if (!hasExactAllocatedCtor && ReceiverIdentity(call, candSig, inputs) is ResultSym { Site.Op.Kind: OpKind.NewObject } alloc
+                && ClassOperand(alloc.Site) is { } allocType)
             {
-                hasExactAllocatedCtor = true;
+                hasExactAllocatedCtor = TypeRefs.SameInstantiation(allocType, cand.DeclaringType);
+                hasAllocatedDirectBaseCtor |= IsDirectBase(allocType, cand.DeclaringType);
             }
         }
 
@@ -98,7 +97,7 @@ public sealed partial class TypeOracle
         {
             if (candSig is null) continue;
             if (!TryMatchFoldedCandidate(call, shape, entry, candSig, inputs, liveResultRegs, observedResultTypes,
-                resultDereferenced, maxObservedReadBits, hasExactAllocatedCtor, hasDirectBaseCtor, allSameDefinition,
+                resultDereferenced, maxObservedReadBits, hasExactAllocatedCtor, hasAllocatedDirectBaseCtor, hasDirectBaseCtor, allSameDefinition,
                 out var matched, out var evidence, out var genericFailure))
             {
                 if (genericFailure is not null) lastGenericFailure ??= genericFailure;
@@ -288,6 +287,7 @@ public sealed partial class TypeOracle
         bool resultDereferenced,
         Dictionary<Storage, int> maxObservedReadBits,
         bool hasExactAllocatedCtor,
+        bool hasAllocatedDirectBaseCtor,
         bool hasDirectBaseCtor,
         bool allSameDefinition,
         out MethodRef? matched,
@@ -378,7 +378,7 @@ public sealed partial class TypeOracle
         target = validated.Method;
 
         // 4. 核对 ECMA-335 构造函数与未初始化 this / NewObject 合法性
-        if (!CheckConstructorEligibility(call, target, candSig, inputs, hasExactAllocatedCtor, hasDirectBaseCtor))
+        if (!CheckConstructorEligibility(call, target, candSig, inputs, hasExactAllocatedCtor, hasAllocatedDirectBaseCtor, hasDirectBaseCtor))
             return false;
 
         // 5. 核对类初始化严格支配依据
@@ -435,15 +435,18 @@ public sealed partial class TypeOracle
     private static Storage? PointerStorage(MachineValue value) =>
         value.Pieces.Length > 0 && value.Pieces[0].Register.Bank is Bank.Gpr or Bank.Vec ? value.Pieces[0].Register : null;
 
-    private bool TryReadValueArg(Call call, MachineValue value, IReadOnlyList<Sym> inputs, out Sym sym)
+    // 先还原捕获值的身份，不能让候选自身的窄参数掩盖引用或地址。
+    private static Sym Unsliced(Sym value)
     {
-        sym = null!;
-        if (value.Pieces is not [var piece] || piece.Register.Bank == Bank.Stack) return false;
-        var captured = values.CapturedInput(call, piece.Register, piece.Width, inputs);
-        if (captured is null) return false;
-        sym = values.Syms.Slice(captured, 0, piece.Width);
-        return true;
+        value = SymTable.Resolve(value);
+        while (value is SliceSym slice) value = SymTable.Resolve(slice.Base);
+        return value;
     }
+
+    private Sym? ReceiverIdentity(Call call, MachineSignature signature, IReadOnlyList<Sym> inputs) =>
+        signature.This is { Transfer: Transfer.Value, Pieces: [var piece] } && piece.Register.Bank != Bank.Stack
+            && values.CapturedInput(call, piece.Register, piece.Width, inputs) is { } captured
+            ? Unsliced(captured) : null;
 
     private bool IsDefinedAtCall(Sym? sym)
     {
@@ -526,11 +529,14 @@ public sealed partial class TypeOracle
         return true;
     }
 
+    private static bool IsDirectBase(TypeRef type, TypeRef candidate) =>
+        type is DefinitionRef d && d.Definition.BaseType?.Substitute(d.Arguments, []) is { } baseType
+        && TypeRefs.SameInstantiation(candidate, baseType);
+
     private static bool IsDirectCtorTarget(MethodRef caller, MethodRef candidate) =>
         candidate.Method.IsReferenceConstructor
         && (TypeRefs.SameInstantiation(candidate.DeclaringType, caller.DeclaringType)
-            || caller.Method.Owner.BaseType?.Substitute(caller.TypeArguments, []) is { } baseType
-                && TypeRefs.SameInstantiation(candidate.DeclaringType, baseType));
+            || IsDirectBase(caller.DeclaringType, candidate.DeclaringType));
 
     private bool CheckConstructorEligibility(
         Call call,
@@ -538,39 +544,35 @@ public sealed partial class TypeOracle
         MachineSignature candSig,
         IReadOnlyList<Sym> inputs,
         bool hasExactAllocatedCtor,
+        bool hasAllocatedDirectBaseCtor,
         bool hasDirectBaseCtor)
     {
         var isRefCtor = candidate.Method.IsReferenceConstructor;
-        Sym? selfSym = null;
-        if (candSig.This is { Transfer: Transfer.Value } selfVal && TryReadValueArg(call, selfVal, inputs, out var s))
-            selfSym = SymTable.Resolve(s);
-
+        var selfSym = ReceiverIdentity(call, candSig, inputs);
         var callerIsRefCtor = method.Method.IsReferenceConstructor && method.Method.Owner.BaseType is not null;
-        if (callerIsRefCtor)
+        foreach (var arg in candSig.Arguments)
         {
-            var usesCallerThis = false;
-            foreach (var arg in candSig.Arguments)
+            if (arg.Transfer == Transfer.ResultBuffer) continue;
+            foreach (var piece in arg.Pieces)
             {
-                if (arg.Transfer == Transfer.ResultBuffer) continue;
-                if (TryReadValueArg(call, arg, inputs, out var argSym) && SymTable.Resolve(argSym) is ArgSym { Index: -1 })
-                {
-                    usesCallerThis = true;
-                    break;
-                }
+                if (piece.Register.Bank == Bank.Stack
+                    || values.CapturedInput(call, piece.Register, piece.Width, inputs) is not { } captured) continue;
+                var identity = Unsliced(captured);
+                if (arg.Index == -1 && ReferenceEquals(identity, selfSym)) continue;
+                if (callerIsRefCtor && identity is ArgSym { Index: -1 } && CanReachWithoutThisInit(call))
+                    return false;
+                if (identity is ResultSym { Site.Op.Kind: OpKind.NewObject } allocArg && CanReachWithoutObjectInit(allocArg, call))
+                    return false;
             }
+        }
 
-            if (usesCallerThis)
-            {
-                var uninitReaches = CanReachWithoutThisInit(call);
-                if (uninitReaches)
-                {
-                    if (!isRefCtor || selfSym is not ArgSym { Index: -1 }) return false;
-                    if (hasDirectBaseCtor) return IsDirectCtorTarget(method, candidate);
-                    return !TypeRefs.SameInstantiation(candidate.DeclaringType, method.DeclaringType)
-                        && types.IsAssignable(method.DeclaringType, candidate.DeclaringType);
-                }
-                if (isRefCtor && selfSym is ArgSym { Index: -1 }) return false;
-            }
+        if (callerIsRefCtor && selfSym is ArgSym { Index: -1 })
+        {
+            if (!CanReachWithoutThisInit(call)) return !isRefCtor;
+            if (!isRefCtor) return false;
+            if (hasDirectBaseCtor) return IsDirectCtorTarget(method, candidate);
+            return !TypeRefs.SameInstantiation(candidate.DeclaringType, method.DeclaringType)
+                && types.IsAssignable(method.DeclaringType, candidate.DeclaringType);
         }
 
         if (selfSym is ResultSym { Site.Op.Kind: OpKind.NewObject } allocated)
@@ -583,31 +585,15 @@ public sealed partial class TypeOracle
                 {
                     if (hasExactAllocatedCtor)
                         return TypeRefs.SameInstantiation(allocType, candidate.DeclaringType);
+                    if (hasAllocatedDirectBaseCtor)
+                        return IsDirectBase(allocType, candidate.DeclaringType);
                     return types.IsAssignable(allocType, candidate.DeclaringType);
                 }
                 return true;
             }
-            if (isRefCtor) return false;
         }
 
-        if (isRefCtor)
-        {
-            if (selfSym is ResultSym { Site.Op.Kind: OpKind.NewObject }) return true;
-            if (callerIsRefCtor && selfSym is ArgSym { Index: -1 } && IsDirectCtorTarget(method, candidate))
-                return true;
-            return false;
-        }
-
-        foreach (var arg in candSig.Arguments)
-        {
-            if (arg.Index < 0 || arg.Transfer == Transfer.ResultBuffer) continue;
-            if (TryReadValueArg(call, arg, inputs, out var argSym)
-                && SymTable.Resolve(argSym) is ResultSym { Site.Op.Kind: OpKind.NewObject } allocArg
-                && CanReachWithoutObjectInit(allocArg, call))
-                return false;
-        }
-
-        return true;
+        return !isRefCtor;
     }
 
     private bool CanReachWithoutThisInit(Call targetCall)
@@ -747,10 +733,13 @@ public sealed partial class TypeOracle
                 continue;
             }
 
-            if (arg.Pieces is [var piece] && piece.Register.Bank != Bank.Stack)
+            foreach (var piece in arg.Pieces)
             {
+                if (piece.Register.Bank == Bank.Stack) continue;
                 var captured = values.CapturedInput(call, piece.Register, piece.Width, inputs);
                 if (captured is null) return false;
+                if (piece.Width < Abi.DataLayout.PointerBits && HasManagedIdentity(captured)) return false;
+                if (arg.Pieces.Length != 1) continue;
                 var valSym = SymTable.Resolve(values.Syms.Slice(captured, 0, piece.Width));
                 var isDelegateMethodParam = arg.Index == 1 && candidate.Method.IsReferenceConstructor
                     && DelegateFacts.IsRuntimeMethod(candidate.Method);
@@ -839,9 +828,8 @@ public sealed partial class TypeOracle
     private bool HasClassInitEvidence(Call call, MethodRef candidate, MachineSignature candSig, IReadOnlyList<Sym> inputs)
     {
         var owner = candidate.DeclaringType;
-        if (candidate.Method.IsReferenceConstructor && candSig.This is { Transfer: Transfer.Value } selfVal
-            && TryReadValueArg(call, selfVal, inputs, out var selfSym)
-            && SymTable.Resolve(selfSym) is ResultSym { Site.Op.Kind: OpKind.NewObject } alloc
+        if (candidate.Method.IsReferenceConstructor
+            && ReceiverIdentity(call, candSig, inputs) is ResultSym { Site.Op.Kind: OpKind.NewObject } alloc
             && ClassOperand(alloc.Site) is { } allocType
             && TypeRefs.SameInstantiation(allocType, owner)
             && ClassInitialization.TriggersOnNewObject(allocType))
@@ -1024,8 +1012,19 @@ public sealed partial class TypeOracle
             && TypeRefs.SameInstantiation(clsType, owner);
     }
 
+    private bool HasManagedIdentity(Sym value)
+    {
+        var full = Unsliced(value);
+        if (full is LocalSym or EntitySym or ResultSym { Site.Op.Kind: OpKind.NewObject }) return true;
+        if (Defined(full) is not { } type) return false;
+        var inner = types.Kind(type) == TypeKind.Struct ? Innermost(type).Type : type;
+        return inner is ByRefRef || types.Kind(inner) == TypeKind.Reference;
+    }
+
     private bool IsValueArgCompatible(Sym valSym, TypeRef expected, bool isReceiver, bool isDelegateMethodParam)
     {
+        if (valSym is SliceSym slice && slice.Width < Abi.DataLayout.PointerBits && HasManagedIdentity(slice.Base))
+            return false;
         var expKind = types.Kind(expected);
 
         if (valSym is ConstSym c)

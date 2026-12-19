@@ -18,6 +18,7 @@ internal static class FoldedCallChecks
         Win64SecurityCookie(check);
         SharedIndirectInput(check);
         MixedAbiFiltering(check);
+        NarrowArgumentIdentity(check);
         ClassInitStrictDominance(check);
         NarrowReturnAndPointerDereference(check);
         MultiPendingChainAndTieBreak(check);
@@ -104,6 +105,88 @@ internal static class FoldedCallChecks
         AnalyzeFolded(f, entry, [single, three], caller, [callNoArgs, new Return(0x14)], out var bindingFail, out _);
         check.True(bindingFail.Method is null && bindingFail.SurvivingCandidates is null && !bindingFail.FoldedAmbiguous,
             "全部混合 ABI 候选实参均未定义时不选出目标");
+    }
+
+    private static void NarrowArgumentIdentity(Assertions check)
+    {
+        var f = BuildFixture();
+        const ulong entry = 0x4800;
+        const MethodAttributes ctor = MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName;
+        const MethodAttributes shared = MethodAttributes.Public | MethodAttributes.Static;
+        var early = f.AddType("A.dll", "Early", TypeAttributes.Public);
+        var mode = f.AddType("A.dll", "Mode", TypeAttributes.Public, isEnum: true);
+        mode.Fields = [new FieldDef { Index = 0, Owner = mode, Name = "value__", Type = f.Int32, Attributes = FieldAttributes.Public, Offset = 0 }];
+        var parent = f.AddType("Z.dll", "Parent", TypeAttributes.Public);
+        var child = f.AddType("Z.dll", "Child", TypeAttributes.Public);
+        child.BaseType = new DefinitionRef(parent, []);
+        var childType = new DefinitionRef(child, []);
+        var takeEnum = f.AddMethod(early, "Select", shared, f.Void, 0x06000001, f.Param("mode", new DefinitionRef(mode, [])));
+        var takeInt = f.AddMethod(early, "Take", shared, f.Void, 0x06000002, f.Param("number", f.Int32));
+        var rootCtor = f.AddMethod(((DefinitionRef)f.Object).Definition, ".ctor", ctor, f.Void, 0x06000003);
+        var parentCtor = f.AddMethod(parent, ".ctor", ctor, f.Void, 0x06000004);
+        var childCtor = f.AddMethod(child, ".ctor", ctor, f.Void, 0x06000005);
+        var instance = f.AddMethod(child, "Run", MethodAttributes.Public, f.Void, 0x06000006);
+        var invoke = f.AddMethod(child, "Invoke", shared, f.Void, 0x06000007, f.Param("target", childType));
+        var convert = f.AddMethod(child, "Convert", shared, f.Void, 0x06000008, f.Param("number", f.Int64));
+        var first = Storage.Gpr(0);
+        var input = new Use(new Variable(first, 0), 64);
+        Call Invoke(Expr value) => new(0x20, CallKind.Direct, Expr.C(entry, 64))
+        {
+            Sources = [first, Storage.Gpr(1)], Arguments = [value, Expr.C(0, 64)],
+        };
+
+        AnalyzeFolded(f, entry, [takeEnum, rootCtor, parentCtor], childCtor,
+            [Invoke(input), new Return(0x24)], out var chaining, out _);
+        check.True(chaining.Method?.Method == parentCtor, "未初始化的接收者只匹配直接基类构造，排除排在前面的枚举参数和更远祖类");
+
+        var result = new Variable(first, 1);
+        Call Allocate() => new(0x10, CallKind.Direct, Expr.C(0, 64))
+        {
+            Op = new RuntimeOp(OpKind.NewObject, childType), Results = [first], Defines = [result],
+        };
+        AnalyzeFolded(f, entry, [takeEnum, rootCtor, parentCtor], invoke,
+            [Allocate(), Invoke(new Use(result, 64)), new Return(0x24)], out var inlined, out _);
+        check.True(inlined.Method?.Method == parentCtor, "分配后内联构造只匹配直接基类，排除窄枚举与更远祖类");
+        AnalyzeFolded(f, entry, [takeEnum, parentCtor, childCtor], invoke,
+            [Allocate(), Invoke(new Use(result, 64)), new Return(0x24)], out var exact, out _);
+        check.True(exact.Method?.Method == childCtor, "分配类型自身的构造优先于直接基类");
+
+        AnalyzeFolded(f, entry, [takeInt, instance], invoke, [Invoke(input), new Return(0x24)], out var reference, out _);
+        check.True(reference.Method?.Method == instance, "普通托管引用实参不可切成整数抢占实例调用");
+        AnalyzeFolded(f, entry, [takeInt, instance], convert, [Invoke(input), new Return(0x24)], out var truncated, out _);
+        check.True(truncated.Method?.Method == takeInt, "长整数低位仍可传给整型参数");
+
+        DefinitionRef Struct(string name, TypeRef element, int width, int count)
+        {
+            var type = f.AddType("Z.dll", name, TypeAttributes.Public, valueType: true);
+            type.Size = width * count;
+            type.Fields = Enumerable.Range(0, count).Select(i => new FieldDef
+            {
+                Index = i, Owner = type, Name = $"Field{i}", Type = element, Attributes = FieldAttributes.Public, Offset = i * width,
+            }).ToArray();
+            return new DefinitionRef(type, []);
+        }
+
+        var pair = Struct("Pair", f.Int32, 4, 2);
+        var wrapper = Struct("Wrapper", childType, 8, 1);
+        var read = f.AddMethod(child, "Read", shared, f.Void, 0x06000009, f.Param("pair", pair));
+        var unwrap = f.AddMethod(child, "Unwrap", shared, f.Void, 0x0600000a, f.Param("wrapper", wrapper));
+        AnalyzeFolded(f, entry, [takeInt, takeEnum], unwrap, [Invoke(input), new Return(0x24)], out var wrapped, out _);
+        check.True(wrapped.SurvivingCandidates is null, "单字段包装的引用不能窄化为整数或枚举");
+        AnalyzeFolded(f, entry, [takeInt, instance], read, [Invoke(input), new Return(0x24)], out var field, out _);
+        check.True(field.Method?.Method == takeInt, "多字段结构体的低位整数字段可以按值传递");
+
+        var wide = Struct("Wide", f.Int64, 8, 2);
+        var takeWide = f.AddMethod(early, "Wide", shared, f.Void, 0x0600000b, f.Param("wide", wide));
+        Call Multi(Expr last) => new(0x20, CallKind.Direct, Expr.C(entry, 64))
+        {
+            Sources = [first, Storage.Gpr(1), Storage.Gpr(2)], Arguments = [Expr.C(1, 64), last, Expr.C(0, 64)],
+        };
+        AnalyzeFolded(f, entry, [takeWide, takeInt], childCtor, [Multi(input), new Return(0x24)], out var multiThis, out _);
+        check.True(multiThis.SurvivingCandidates is null, "多片实参的后续片也不能使用未初始化的接收者");
+        AnalyzeFolded(f, entry, [takeWide, takeInt], invoke,
+            [Allocate(), Multi(new Use(result, 64)), new Return(0x24)], out var multiObject, out _);
+        check.True(multiObject.SurvivingCandidates is null, "多片实参的后续片也不能使用未构造的分配结果");
     }
 
     private static void ClassInitStrictDominance(Assertions check)
@@ -310,9 +393,11 @@ internal static class FoldedCallChecks
         {
             [entry] = candidates.Select(c => new MethodRef(c, [], [])).ToArray(),
         });
-        var values = ValueModel.Build(function, new TestValueEnv());
         shapes = new CallShapes(facts, facts.Abi, (_, _) => false);
-        oracle = new TypeOracle(f.Types, facts, new MethodRef(caller, [], []), shapes.Of, values);
+        var callerRef = new MethodRef(caller, [], []);
+        var env = new MethodEnvironment(callerRef, facts.Abi.Machine(callerRef, out _)!, shapes);
+        var values = ValueModel.Build(function, env);
+        oracle = new TypeOracle(f.Types, facts, callerRef, shapes.Of, values);
         binding = oracle.Binding(call);
         return binding.Method is not null;
     }
@@ -336,9 +421,23 @@ internal static class FoldedCallChecks
             ["IntPtr"] = (8, 8), ["UIntPtr"] = (8, 8),
         };
 
-        public TypeLayout? Of(DefinitionRef type) => null;
+        public TypeLayout? Of(DefinitionRef type)
+        {
+            if (type.Definition.Size <= 0) return null;
+            var size = TypeLayout.ObjectHeaderSize + type.Definition.Size;
+            return new TypeLayout
+            {
+                Type = type, InstanceSize = size, ActualSize = size, MinimumAlignment = SizeAndAlignment(type).Alignment,
+                Fields = type.Definition.Fields.Select(f => new FieldSlot(f, f.Type, TypeLayout.ObjectHeaderSize + f.Offset)).ToArray(),
+                HasReferences = type.Definition.Fields.Any(f => ManagedTypes.IsReferenceType(f.Type)),
+                Statics = [], StaticSize = 0, ThreadStatics = [], FromMetadata = true,
+            };
+        }
+
         public (int Size, int Alignment) SizeAndAlignment(TypeRef type) => TrySizeAndAlignment(type) ?? (8, 8);
         public (int Size, int Alignment)? TrySizeAndAlignment(TypeRef type) =>
+            type is DefinitionRef { Definition.IsEnum: true } ? (4, 4) :
+            type is DefinitionRef { Definition: { Size: > 0 } t } ? (t.Size, SizeAndAlignment(t.Fields[0].Type).Alignment) :
             type is DefinitionRef d && sizes.TryGetValue(d.Definition.Name, out var s) ? s : (8, 8);
     }
 
@@ -373,7 +472,7 @@ internal static class FoldedCallChecks
         public ProgramModel Model { get; private set; }
         public ManagedTypes Types { get; private set; }
 
-        public TypeDef AddType(string assembly, string name, TypeAttributes attributes)
+        public TypeDef AddType(string assembly, string name, TypeAttributes attributes, bool isEnum = false, bool valueType = false)
         {
             if (!assemblies.TryGetValue(assembly, out var asm))
             {
@@ -387,7 +486,7 @@ internal static class FoldedCallChecks
             var type = new TypeDef
             {
                 Index = types.Count, Assembly = assembly, Namespace = "Tests", Name = name, Token = 0x02000001u + (uint)types.Count,
-                Attributes = attributes, IsValueType = false, IsEnum = false,
+                Attributes = attributes, IsValueType = isEnum || valueType, IsEnum = isEnum,
                 BaseType = Object,
             };
             types.Add(type);
