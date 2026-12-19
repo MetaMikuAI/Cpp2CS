@@ -239,7 +239,8 @@ public sealed partial class TypeOracle
             if (ReferenceEquals(root, phi) && index is null) continue;
             if (elementSize != 0)
             {
-                if (!ReferenceEquals(root, SymTable.Resolve(phi.Sources[edge]!))) return null;
+                // 没有独立基址项，初值只能是常量或比例下标加常量。不能把未经缩放的变量当成零。
+                if (!ReferenceEquals(root, SymTable.Resolve(phi.Sources[edge]!)) || index is null && root is not ConstSym) return null;
             }
             else
             {
@@ -249,15 +250,18 @@ public sealed partial class TypeOracle
                     || array is not null && !ReferenceEquals(array, root)) return null;
                 (array, size) = (root, bytes);
             }
-            if (offset < origin || index is not null && scale != size) return null;
-            var within = offset - origin;
-            if (inside is { } previous && previous != within % size) return null;
-            inside = within % size;
-            seeds[edge] = (index, within / size);
+            // 逆向遍历可从 data + (i - 1) * size 开始。负偏移按向下取整分解，元素内余数始终非负。
+            if (index is not null && scale != size || offset < origin && (elementSize == 0 || index is null)
+                || offset < long.MinValue + origin) return null;
+            var element = Math.DivRem(offset - origin, size, out var remainder);
+            if (remainder < 0) { element--; remainder += size; }
+            if (element is < int.MinValue or > int.MaxValue || inside is { } previous && previous != remainder) return null;
+            inside = remainder;
+            seeds[edge] = (index, element);
         }
         if (inside is null || edges.Any(e => ReferenceEquals(e.Root, phi) && e.Index is null && e.Offset % size != 0)) return null;
         var syms = values.Syms;
-        var counter = syms.Phi(phi.Block, (phi.Origin, nameof(ElementCursor), size), 32);
+        var counter = syms.Phi(phi.Block, (phi.Origin, nameof(ElementCursor), size, origin), 32);
         for (var edge = 0; edge < edges.Length; edge++)
         {
             if (seeds[edge] is not { } seed)

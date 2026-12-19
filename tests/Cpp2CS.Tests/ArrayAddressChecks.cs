@@ -63,5 +63,23 @@ internal static class ArrayAddressChecks
             "等宽数组按基址差共用游标下标");
         check.True(oracle.Locate(Add(cursor, Difference(a, b)), 64) is null, "减去其他数组的基址不抵消");
         check.True(oracle.Locate(Add(cursor, Difference(syms.Arg(3, 64), a)), 8) is null, "元素宽度不同不能沿用游标");
+
+        Sym Walk(Sym seed, long stride)
+        {
+            var bytes = syms.Phi(merge, (seed, stride), 64);
+            syms.SetSource(bytes, 0, seed);
+            syms.SetSource(bytes, 1, Add(bytes, syms.Const(unchecked((ulong)stride), 64)));
+            return Add(a, bytes);
+        }
+        var forward = Walk(syms.Zero(64), 8);
+        check.True(oracle.Locate(Add(forward, data), 64) is { Kind: LocationKind.Element, Index: PhiSym count }
+            && count.Sources[0] is ConstSym { Value: 0 }, "数组头在游标外时从零开始递推");
+        check.True(oracle.Locate(forward, 64) is null, "初值落在数组头内不能直接当作元素");
+        var last = Add(scaled, syms.Const((ulong)oracle.Layout.ArrayData - 8, 64));
+        check.True(oracle.Locate(Walk(last, -8), 64) is { Kind: LocationKind.Element, Index: PhiSym reverse }
+            && reverse.Sources[0] == syms.Binary(BinOp.Add, syms.Arg(2, 32), syms.Const(uint.MaxValue, 32), 32),
+            "比例初值含负元素偏移时还原逆向下标");
+        check.True(oracle.Locate(Walk(last, -4), 64) is null, "非整元素步长不能还原游标");
+        check.True(oracle.Locate(Add(Walk(index, 8), data), 64) is null, "未缩放的可变初值不能丢弃");
     }
 }
