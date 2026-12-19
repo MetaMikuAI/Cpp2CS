@@ -12,7 +12,39 @@ internal static class ExecutionUnit
         var checks = new Assertions();
         CheckMethodRgctx(index, checks);
         CheckIntrinsics(index, checks);
+        CheckMemoryImports(index, checks);
         return checks.Finish("执行对照");
+    }
+
+    private static void CheckMemoryImports(WorldIndex index, Assertions checks)
+    {
+        var memory = new CilSide(new World(index, 0, new Hints([], []), null));
+        void Reject(string name, ulong destination, ulong sourceOrValue, string direction)
+        {
+            try
+            {
+                NativeMachine.MemoryImport(memory, name, destination, sourceOrValue, 1);
+                checks.True(false, $"{name} 未拒绝零页{direction}");
+            }
+            catch (Unsupported e)
+            {
+                checks.True(e.Message.Contains(name + " " + direction + "地址在零页", StringComparison.Ordinal),
+                    $"{name} 应报告零页{direction}");
+            }
+        }
+
+        foreach (var name in new[] { "memcpy", "memmove" })
+        {
+            Reject(name, 0x1000, 0, "源");
+            Reject(name, 0xfff, 0x1000, "目的");
+            memory.Write(0x1000, [1, 2, 3, 4]);
+            var dst = name == "memcpy" ? 0x2000UL : 0x1001UL;
+            checks.Equal(dst, NativeMachine.MemoryImport(memory, name, dst, 0x1000, 4), $"{name} 返回目的地址");
+            checks.Equal(0x04030201UL, memory.ReadValue(dst, 4), $"{name} 保留源字节");
+        }
+        Reject("memset", 0, 1, "目的");
+        checks.Equal(0x1000UL, NativeMachine.MemoryImport(memory, "memset", 0x1000, 0, 4), "填充值零合法");
+        checks.Equal(0UL, memory.ReadValue(0x1000, 4), "零页以外按长度清零");
     }
 
     private static void CheckIntrinsics(WorldIndex index, Assertions checks)

@@ -674,26 +674,25 @@ internal sealed partial class NativeMachine : IDisposable
                 platform.SetFloatResultBits(BitConverter.DoubleToUInt64Bits(result), 64);
                 break;
             }
-            case HelperKind.Import when helper.Detail is "memcpy" or "memmove":
-            {
-                var dst = Arg(0);
-                var data = new byte[Arg(2)];
-                side.Read(Arg(1), data);
-                side.Write(dst, data);
-                Result(dst);
+            case HelperKind.Import when helper.Detail is "memcpy" or "memmove" or "memset":
+                Result(MemoryImport(side, helper.Detail, Arg(0), Arg(1), Arg(2)));
                 break;
-            }
-            case HelperKind.Import when helper.Detail is "memset":
-            {
-                var dst = Arg(0);
-                side.Write(dst, Enumerable.Repeat((byte)Arg(1), (int)Arg(2)).ToArray());
-                Result(dst);
-                break;
-            }
             default:
                 throw new Unsupported($"helper {helper}");
         }
         Back();
+    }
+
+    internal static ulong MemoryImport(Side memory, string name, ulong destination, ulong sourceOrValue, ulong count)
+    {
+        // 宿主读写不经过模拟器的零页钩子。拷贝前先检查两端，避免从映像头取数。
+        if (destination < 0x1000) throw new Unsupported($"{name} 目的地址在零页 0x{destination:x}");
+        if (name != "memset" && sourceOrValue < 0x1000) throw new Unsupported($"{name} 源地址在零页 0x{sourceOrValue:x}");
+        var data = new byte[count];
+        if (name == "memset") Array.Fill(data, (byte)sourceOrValue);
+        else memory.Read(sourceOrValue, data);
+        memory.Write(destination, data);
+        return destination;
     }
 
     public void Dispose() => platform.Dispose();
