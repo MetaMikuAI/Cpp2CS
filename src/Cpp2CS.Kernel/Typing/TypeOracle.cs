@@ -685,6 +685,8 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         var terms = AddressTerms(address);
         if (terms.Root is PhiSym phi && terms.Index is null && Cursor(phi) is { } cursor)
             return (cursor.Array!, terms.Offset + cursor.Offset, cursor.Index, cursor.Size);
+        if (terms is (var left, var offset, { } right, 1) && RebasedCursor(left, right) is { } rebased)
+            return (rebased.Array!, offset + rebased.Offset, rebased.Index, rebased.Size);
         if (terms.Index is PhiSym bytes && terms.Scale == 1 && ArrayView(terms.Root) is { } array && OffsetCursor(bytes, ElementSize(array.Element)) is { } walked)
             return (terms.Root, terms.Offset + walked.Offset, walked.Index, walked.Size);
         return terms;

@@ -25,11 +25,13 @@ internal static class ArrayAddressChecks
             new("a", new ArrayRef(fixture.Types.Object, 1), 0, null, false),
             new("b", new ArrayRef(fixture.Types.String, 1), 0, null, false),
             new("i", fixture.Types.Int32, 0, null, false),
+            new("c", new ArrayRef(fixture.Types.Byte, 1), 0, null, false),
         ];
         var facts = new ProgramFacts { Model = fixture.Model, RuntimeLayout = RuntimeLayoutTable.Get(TargetAbi.Itanium) };
         var function = new MachineFunction { Entry = 0, Range = new(0, 4, CodeRegion.Managed, default), Blocks = [new(0)] };
         var values = ValueModel.Build(function, new EmptyEnvironment());
-        var oracle = new TypeOracle(fixture.Types, facts, new MethodRef(method, [], []), c => new(c, [], null), values);
+        var types = new ManagedTypes(fixture.Model, new FieldLayouts(fixture.Model));
+        var oracle = new TypeOracle(types, facts, new MethodRef(method, [], []), c => new(c, [], null), values);
         var syms = values.Syms;
         var merge = new Block(8);
         MachineFunction.AddEdge(new Block(0), merge);
@@ -49,5 +51,17 @@ internal static class ArrayAddressChecks
         check.True(!PathSplitting.IndexedArrays(address, 32, merge, oracle), "不足整元素宽度不拆分");
         check.True(!PathSplitting.IndexedArrays(Add(Add(root, data), index), 64, merge, oracle), "下标步长与元素宽度不符不拆分");
         check.True(!PathSplitting.IndexedArrays(address, 64, new Block(12), oracle), "不在基址合流处拆分无关分支");
+
+        var cursor = syms.Phi(merge, "pointer", 64);
+        syms.SetSource(cursor, 0, Add(a, data));
+        syms.SetSource(cursor, 1, Add(cursor, syms.Const(8, 64)));
+        Sym Difference(Sym target, Sym source) => syms.Binary(BinOp.Sub, target, source, 64);
+        var first = oracle.Locate(cursor, 64);
+        var second = oracle.Locate(Add(Difference(b, a), cursor), 64);
+        check.True(first is { Kind: LocationKind.Element, Index: PhiSym }
+            && second is { Kind: LocationKind.Element } && second.Base == b && second.Index == first.Index,
+            "等宽数组按基址差共用游标下标");
+        check.True(oracle.Locate(Add(cursor, Difference(a, b)), 64) is null, "减去其他数组的基址不抵消");
+        check.True(oracle.Locate(Add(cursor, Difference(syms.Arg(3, 64), a)), 8) is null, "元素宽度不同不能沿用游标");
     }
 }

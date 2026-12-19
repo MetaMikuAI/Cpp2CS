@@ -193,6 +193,21 @@ public sealed partial class TypeOracle
     }
 
     /// <summary>
+    /// 同步遍历两个数组时，循环强度削减将第二个 GetAt/SetAt 的地址写成第一个游标加基址差。
+    /// 只有减去的正是游标所属数组且元素等宽，才可沿用同一下标和元素内偏移。
+    /// </summary>
+    private ElementCursor? RebasedCursor(Sym left, Sym right)
+    {
+        if (right is PhiSym) (left, right) = (right, left);
+        if (left is not PhiSym phi || right is not OpSym
+            { Width: 64, Op: { Kind: OperatorKind.Binary, Binary: BinOp.Sub }, Args: [var target, var source] }
+            || Cursor(phi) is not { Array: { } array } cursor || !ReferenceEquals(array, SymTable.Resolve(source))
+            || TypeOf(array) is not ArrayRef { IsVector: true } || TypeOf(target) is not ArrayRef { IsVector: true } other
+            || ElementSize(other.Element) != cursor.Size) return null;
+        return cursor with { Array = SymTable.Resolve(target) };
+    }
+
+    /// <summary>
     /// 基址之外单独递推的字节偏移（base + φ）：同样按元素大小 size 的下标解释。start 是第一个元素相对基址的偏移：
     /// 数组为数据区起点，无类型指针缓冲区为 0。
     /// </summary>
