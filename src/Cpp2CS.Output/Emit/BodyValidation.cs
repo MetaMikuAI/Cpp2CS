@@ -109,8 +109,12 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
             || !RequiresCallVirt(invocation, invocation.Method, caller)) return false;
         var target = invocation.Method.Method;
         var table = receiver.Definition.VTable;
-        return !target.Owner.IsInterface && (uint)target.Slot < (uint)table.Count
-            && table[target.Slot] is { } implementation && implementation.Method != target;
+        if (target.Owner.IsInterface || (uint)target.Slot >= (uint)table.Count
+            || table[target.Slot] is not { } implementation || implementation.Method == target) return false;
+        // 装箱后的静态类型可能是目标的祖类，不能用祖类的同号槽推断覆盖关系。
+        for (var parent = receiver.Definition.BaseType as DefinitionRef; parent is not null; parent = parent.Definition.BaseType as DefinitionRef)
+            if (parent.Definition == target.Owner) return true;
+        return false;
     }
 
     private EmissionProblem? ScalarCopyProblem(LocalValue target, ManagedValue value)
