@@ -65,6 +65,7 @@ internal static class ContractChecks
         CheckSymAlgebraAndWideDivision(check);
         CheckStackPassedIndirectArgument(check);
         CheckPrivateSpills(check);
+        CheckRetainedRegisters(check);
         CheckJumpTableIndexTyping(check);
         ArrayAddressChecks.Run(check);
         CheckUnboxGuardAcrossFrameStore(check);
@@ -1026,6 +1027,29 @@ internal static class ContractChecks
         var leakedResult = MemoryPromotion.Run(leaked, callerSig, shapes.Of, winAbi, callModel, winAbi.Convention.StackPointer);
         check.True(leakedResult.TryGet(out var leakedLayout, out _) && leakedLayout!.Find(LocalSpace.Frame, -16, 4) is { Promoted: false },
             "反例：指针槽本身逃逸时不跳过写入逃逸检查");
+    }
+
+    private static void CheckRetainedRegisters(Assertions check)
+    {
+        var fixture = RuleCheckModel.Build(false);
+        var abi = GuardFacts(fixture).Abi;
+        var first = abi.Convention.IntegerArguments[0];
+        var second = abi.Convention.IntegerArguments[1];
+        var call = new Call(1, CallKind.Direct, Expr.C(1, 64))
+        {
+            Sources = [first, second],
+            Arguments = [Expr.C(0, 64), new FrameAddress(-24)],
+        };
+        var signature = new MachineSignature([], null, new AbiPiece(first, 64, 0), 0);
+        bool Escaped(MachineSignature? callee, bool settled)
+        {
+            var model = new Cpp2CS.Recovery.Calls.CallMemoryEffects(c => new(c, [], callee), abi, settled);
+            var fn = new MachineFunction { Entry = 0, Range = new(0, 2, CodeRegion.Managed, default), Blocks = [new(0) { Statements = [call] }] };
+            return new FrameModel(fn, model).Escaped(-24, 8);
+        }
+        check.True(!Escaped(signature, true), "完整签名以外的寄存器残值不导致帧地址逃逸");
+        check.True(Escaped(signature, false) && Escaped(null, true) && Escaped(signature with { MethodInfo = new AbiPiece(second, 64, 0) }, true),
+            "反例：解析未完成、签名未知或隐藏实参占用的寄存器仍保留观察");
     }
 
     private static void CheckPrivateSpills(Assertions check)

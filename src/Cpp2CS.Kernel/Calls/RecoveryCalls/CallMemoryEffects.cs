@@ -22,6 +22,10 @@ internal sealed class CallMemoryEffects(Func<Call, CallShape> shapes, IManagedAb
             if (rule.Behavior.InvalidatesMemory) return ArgumentUse.Unknown;
             return (rule.Behavior.Kinds & EffectKind.Read) != 0 ? new(-1, MemoryAccess.Read, false) : ArgumentUse.None;
         }
+        // 调用解析结束后，完整签名以外的寄存器只保留先前的值，不会把其中的帧地址传出。
+        if (settled && call is { Op: null, Kind: CallKind.Direct or CallKind.Tail } && shape.Signature is { } known
+            && call.Sources.Length == call.Arguments.Length && call.Sources[index].Bank is Bank.Gpr or Bank.Vec
+            && !CallShapes.InputPieces(known).Any(p => p.Piece.Register == call.Sources[index])) return ArgumentUse.None;
         foreach (var value in shape.Signature?.Indirections ?? [])
             if (call.ArgumentIndex(value.Pieces[0].Register) == index) return new(value.Size, value.Access, false);
         // 按引用类型传递的栈地址只能是栈上临时对象：codegen 保证它只在这次调用期间存在，调用不改写它。
