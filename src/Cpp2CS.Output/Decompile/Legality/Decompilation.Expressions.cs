@@ -436,7 +436,8 @@ public static partial class Decompilation
         private static void ThrowingLambdaArguments(InvocationExpression call)
         {
             if (call.Annotation<ResolveResult>() is not InvocationResolveResult { Member: IMethod method } invocation) return;
-            var isExtension = invocation is CSharpInvocationResolveResult { IsExtensionMethodInvocation: true };
+            var isExtension = invocation is CSharpInvocationResolveResult { IsExtensionMethodInvocation: true }
+                || method.IsExtensionMethod && call.Arguments.Count == method.Parameters.Count - 1;
             var arguments = call.Arguments.ToArray();
             for (var i = 0; i < arguments.Length; i++)
             {
@@ -461,11 +462,31 @@ public static partial class Decompilation
                     else inner.ReplaceWith(cast);
                 }
                 else if (body is BlockStatement block && delegateType.GetDelegateInvokeMethod() is { ReturnType: var returnType }
-                    && !returnType.IsKnownType(KnownTypeCode.Void) && IsExplicitlyWritable(returnType))
+                    && !returnType.IsKnownType(KnownTypeCode.Void))
                 {
-                    var hint = new IfElseStatement(new PrimitiveExpression(false),
-                        new ReturnStatement(new DefaultValueExpression(QualifiedTypes.ConvertType(returnType))));
-                    block.Statements.InsertBefore(block.Statements.FirstOrDefault(), hint);
+                    Expression? hintExpr = null;
+                    if (IsExplicitlyWritable(returnType))
+                    {
+                        hintExpr = new DefaultValueExpression(QualifiedTypes.ConvertType(returnType));
+                    }
+                    else if (returnType.GetDefinition() is { } anon && anon.Name.StartsWith("<>f__AnonymousType", StringComparison.Ordinal))
+                    {
+                        var substitution = (returnType as ParameterizedType)?.GetSubstitution() ?? TypeParameterSubstitution.Identity;
+                        var created = new AnonymousTypeCreateExpression();
+                        var valid = true;
+                        foreach (var prop in anon.Properties)
+                        {
+                            var propType = prop.ReturnType.AcceptVisitor(substitution);
+                            if (!IsExplicitlyWritable(propType)) { valid = false; break; }
+                            created.Initializers.Add(new NamedExpression(prop.Name, new DefaultValueExpression(QualifiedTypes.ConvertType(propType))));
+                        }
+                        hintExpr = valid ? created : new PrimitiveExpression(0);
+                    }
+                    if (hintExpr is not null)
+                    {
+                        var hint = new IfElseStatement(new PrimitiveExpression(false), new ReturnStatement(hintExpr));
+                        block.Statements.InsertBefore(block.Statements.FirstOrDefault(), hint);
+                    }
                 }
             }
         }
@@ -482,7 +503,8 @@ public static partial class Decompilation
             else if (binary.Left is DefaultValueExpression && binary.Right is not null) (operand, defaulted) = (binary.Right, binary.Left);
             else return;
             var type = StaticType(operand);
-            if (type is not ITypeParameter parameter || parameter.IsReferenceType == true) return;
+            if (type is ByReferenceType byRef) type = byRef.ElementType;
+            if (type is not ITypeParameter parameter || AllowsReferenceEquality(parameter)) return;
             var comparer = context.TypeSystem.FindType(typeof(EqualityComparer<>)).GetDefinition();
             var hasComparer = comparer is { Accessibility: Accessibility.Public }
                 && comparer.Properties.Any(p => p.Name == "Default" && p.Getter?.Accessibility == Accessibility.Public)
@@ -506,6 +528,11 @@ public static partial class Decompilation
             }
             binary.ReplaceWith(replacement);
         }
+
+        private static bool AllowsReferenceEquality(ITypeParameter parameter) =>
+            parameter.HasReferenceTypeConstraint
+            || parameter.DirectBaseTypes.Any(b => b is ITypeParameter baseParam ? AllowsReferenceEquality(baseParam)
+                : b.Kind == TypeKind.Class && !b.IsKnownType(KnownTypeCode.Object) && !b.IsKnownType(KnownTypeCode.ValueType));
 
         private static bool IsExplicitlyWritable(IType type) => type switch
         {

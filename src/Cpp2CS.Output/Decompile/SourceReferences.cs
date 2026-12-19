@@ -20,6 +20,9 @@ public static class SourceReferences
         var main = resolver.Resolve(Path.GetFileNameWithoutExtension(assemblyPath)).MainModule;
         var changed = new HashSet<ModuleDefinition>();
         StubIllegalBodies(main, changed);
+        DeduplicateParameterNames(main, changed);
+        SynthesizeExplicitInterfaceProperties(main, changed);
+        WidenNestedCompilerTypes(main, changed);
         new Declarations(main, changed).Apply();
         IsolateSyntheticTypes(resolver.Modules, main, changed);
         SanitizeCorlib(resolver.Modules, main, changed);
@@ -159,6 +162,84 @@ public static class SourceReferences
             if (!method.HasBody || !method.CustomAttributes.Any(a => a.Constructor.DeclaringType?.FullName == "Cpp2CS.Illegal")) continue;
             Throwing(method);
             changed.Add(main);
+        }
+    }
+
+    /// <summary>元数据的形参列表允许同名占位参数（如编译器生成的多个 _），在 C# 普通方法签名中会触发 CS0100。</summary>
+    private static void DeduplicateParameterNames(ModuleDefinition main, HashSet<ModuleDefinition> changed)
+    {
+        foreach (var method in main.GetTypes().SelectMany(t => t.Methods))
+        {
+            if (method.Parameters.Count < 2) continue;
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var p in method.Parameters)
+                if (!string.IsNullOrEmpty(p.Name)) seen.Add(p.Name);
+            var used = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var parameter in method.Parameters)
+            {
+                if (string.IsNullOrEmpty(parameter.Name) || used.Add(parameter.Name)) continue;
+                var suffix = 2;
+                string renamed;
+                do renamed = $"{parameter.Name}{suffix++}"; while (!seen.Add(renamed) || !used.Add(renamed));
+                parameter.Name = renamed;
+                changed.Add(main);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 裁剪或恢复后显式接口属性访问器可能缺少所属 PropertyDefinition，导致反编译器写成显式方法实现并触发 CS0683。
+    /// </summary>
+    private static void SynthesizeExplicitInterfaceProperties(ModuleDefinition main, HashSet<ModuleDefinition> changed)
+    {
+        foreach (var type in main.GetTypes())
+        {
+            var owned = type.Properties.SelectMany(p => new[] { p.GetMethod, p.SetMethod }).Where(m => m is not null).ToHashSet();
+            var pending = new Dictionary<string, (MethodDefinition? Getter, MethodDefinition? Setter, TypeReference? PropertyType)>(StringComparer.Ordinal);
+            foreach (var method in type.Methods)
+            {
+                if (!method.IsSpecialName || !method.HasOverrides || owned.Contains(method)) continue;
+                var dot = method.Name.LastIndexOf('.');
+                var prefix = dot >= 0 ? method.Name[..(dot + 1)] : "";
+                var leaf = dot >= 0 ? method.Name[(dot + 1)..] : method.Name;
+                var isGetter = leaf.StartsWith("get_", StringComparison.Ordinal);
+                var isSetter = leaf.StartsWith("set_", StringComparison.Ordinal);
+                if (!isGetter && !isSetter) continue;
+                var propLeaf = leaf[4..];
+                var overridesInterfaceProperty = method.Overrides.Any(ov =>
+                    ov.Resolve() is { DeclaringType.IsInterface: true } target
+                    && target.DeclaringType.Properties.Any(p => (isGetter ? p.GetMethod : p.SetMethod) == target));
+                if (!overridesInterfaceProperty) continue;
+                var propName = prefix + propLeaf;
+                var propType = isGetter ? method.ReturnType : method.Parameters.LastOrDefault()?.ParameterType;
+                if (propType is null) continue;
+                pending.TryGetValue(propName, out var entry);
+                pending[propName] = isGetter ? (method, entry.Setter, propType) : (entry.Getter, method, entry.PropertyType ?? propType);
+            }
+            foreach (var (propName, entry) in pending)
+            {
+                if (entry.PropertyType is null) continue;
+                var property = new PropertyDefinition(propName, PropertyAttributes.None, entry.PropertyType)
+                {
+                    GetMethod = entry.Getter,
+                    SetMethod = entry.Setter,
+                };
+                type.Properties.Add(property);
+                changed.Add(main);
+            }
+        }
+    }
+
+    /// <summary>编译器生成的闭包类内部嵌套的状态机（如局部函数迭代器）在元数据里可能是 NestedPrivate，外层宿主引用其 typeof 时会触发 CS0122。</summary>
+    private static void WidenNestedCompilerTypes(ModuleDefinition main, HashSet<ModuleDefinition> changed)
+    {
+        foreach (var type in main.GetTypes())
+        {
+            if (type.IsNestedPrivate && type.DeclaringType is { } owner && owner.Name.StartsWith('<'))
+            {
+                type.Attributes = type.Attributes & ~TypeAttributes.VisibilityMask | TypeAttributes.NestedAssembly;
+                changed.Add(main);
+            }
         }
     }
 

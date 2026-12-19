@@ -58,6 +58,12 @@ public static partial class Decompilation
                     case ("System.Runtime.CompilerServices.RuntimeHelpers", "RunClassConstructor"):
                         InaccessibleClassConstructor(call, context.TypeSystem.MainModule);
                         break;
+                    case ("System.Diagnostics.TraceEventCache", "GetThreadId"):
+                        ThreadId(call, context.TypeSystem);
+                        break;
+                    case (_, ".cctor") when method is { IsConstructor: true, IsStatic: true }:
+                        StaticConstructorCall(call, method, context.TypeSystem);
+                        break;
                     case ("System.Linq.Buffer", "ToArray") when call.Target is MemberReferenceExpression { Target: ObjectCreateExpression { Arguments.Count: 1 } creation }:
                         BufferToArray(call, method, creation);
                         break;
@@ -72,9 +78,38 @@ public static partial class Decompilation
                 NestedEnumerator(creation);
                 InlinedConstructor(creation);
                 SpanFromReference(creation);
+                InaccessibleLibraryConstructor(creation);
             }
+            foreach (var declaration in rootNode.Descendants.OfType<VariableDeclarationStatement>().Reverse().ToArray())
+                UnusedRefLocal(declaration);
             foreach (var block in rootNode.Descendants.OfType<BlockStatement>().ToArray()) ReadOnlyFieldRuns(block);
             foreach (var cast in rootNode.Descendants.OfType<CastExpression>().ToArray()) ComparerImplementation(cast);
+        }
+
+        private static void ThreadId(InvocationExpression call, ICSharpCode.Decompiler.TypeSystem.ICompilation typeSystem)
+        {
+            var env = typeSystem.FindType(typeof(Environment)).GetDefinition();
+            if (env?.Properties.Any(p => p.Name == "CurrentManagedThreadId" && p.Getter?.Accessibility == Accessibility.Public) == true)
+            {
+                call.ReplaceWith(new MemberReferenceExpression(new TypeReferenceExpression(GlobalType("System", "Environment")), "CurrentManagedThreadId"));
+                return;
+            }
+            var thread = new MemberReferenceExpression(new TypeReferenceExpression(GlobalType("System", "Threading", "Thread")), "CurrentThread");
+            call.ReplaceWith(new MemberReferenceExpression(thread, "ManagedThreadId"));
+        }
+
+        private static void StaticConstructorCall(InvocationExpression call, IMethod method, ICSharpCode.Decompiler.TypeSystem.ICompilation typeSystem)
+        {
+            if (IsAccessible(method.DeclaringType, typeSystem.MainModule)
+                && typeSystem.FindType(typeof(System.Runtime.CompilerServices.RuntimeHelpers)).GetDefinition()
+                    ?.Methods.Any(m => m.Name == "RunClassConstructor" && m.Accessibility == Accessibility.Public) == true)
+            {
+                var run = new MemberReferenceExpression(new TypeReferenceExpression(GlobalType("System", "Runtime", "CompilerServices", "RuntimeHelpers")), "RunClassConstructor");
+                var handle = new MemberReferenceExpression(new TypeOfExpression(QualifiedTypes.ConvertType(method.DeclaringType)), "TypeHandle");
+                call.ReplaceWith(new InvocationExpression(run, handle));
+                return;
+            }
+            if (call.Parent is ExpressionStatement statement) statement.Remove();
         }
 
         private static void Throw(InvocationExpression call, string exception)
@@ -194,14 +229,109 @@ public static partial class Decompilation
             if (span.Name == "ReadOnlySpan" && reference is InvocationExpression { Arguments.Count: 0, Target: MemberReferenceExpression { MemberName: "GetRawStringData", Target: { } text } } raw
                 && raw.Annotation<ResolveResult>() is InvocationResolveResult { Member.DeclaringTypeDefinition.KnownTypeCode: KnownTypeCode.String }
                 && length is MemberReferenceExpression { MemberName: "Length", Target: { } measured } && measured.ToString() == text.ToString()
-                && !text.DescendantsAndSelf.Any(n => n is InvocationExpression or AssignmentExpression or UnaryOperatorExpression { Operator: UnaryOperatorType.Await or UnaryOperatorType.Increment or UnaryOperatorType.Decrement or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement }))
+                && IsSideEffectFree(text))
             {
                 var asSpan = new MemberReferenceExpression(new TypeReferenceExpression(GlobalType("System", "MemoryExtensions")), "AsSpan");
                 creation.ReplaceWith(new InvocationExpression(asSpan, text.Clone(), new PrimitiveExpression(0), length.Clone()));
                 return;
             }
+            if (span.Name == "ReadOnlySpan" && reference is IdentifierExpression refLocal && TryRewriteStringRefLocal(creation, refLocal, length))
+                return;
             if (reference is UnaryOperatorExpression { Operator: UnaryOperatorType.Dereference, Expression: var pointer })
                 creation.ReplaceWith(new ObjectCreateExpression(creation.Type.Clone(), pointer.Clone(), length.Clone()));
+        }
+
+        private static bool IsSideEffectFree(Expression expression) =>
+            !expression.DescendantsAndSelf.Any(n => n is InvocationExpression or AssignmentExpression
+                or UnaryOperatorExpression { Operator: UnaryOperatorType.Await or UnaryOperatorType.Increment or UnaryOperatorType.Decrement or UnaryOperatorType.PostIncrement or UnaryOperatorType.PostDecrement });
+
+        private static bool TryRewriteStringRefLocal(ObjectCreateExpression creation, IdentifierExpression refLocal, Expression length)
+        {
+            var statement = creation.Ancestors.OfType<Statement>().FirstOrDefault(s => s.Parent is BlockStatement);
+            if (statement?.Parent is not BlockStatement block) return false;
+            var preceding = block.Statements.TakeWhile(s => s != statement).Reverse().ToArray();
+            ExpressionStatement? rawAssign = null;
+            Expression? text = null;
+            foreach (var prev in preceding)
+            {
+                if (prev is ExpressionStatement
+                    {
+                        Expression: AssignmentExpression
+                        {
+                            Operator: AssignmentOperatorType.Assign,
+                            Left: IdentifierExpression lhs,
+                            Right: DirectionExpression
+                            {
+                                FieldDirection: FieldDirection.Ref,
+                                Expression: InvocationExpression { Arguments.Count: 0, Target: MemberReferenceExpression { MemberName: "GetRawStringData", Target: { } source } } raw,
+                            }
+                        }
+                    } assignStmt
+                    && lhs.Identifier == refLocal.Identifier
+                    && raw.Annotation<ResolveResult>() is InvocationResolveResult { Member.DeclaringTypeDefinition.KnownTypeCode: KnownTypeCode.String }
+                    && IsSideEffectFree(source))
+                {
+                    rawAssign = assignStmt;
+                    text = source;
+                    break;
+                }
+            }
+            if (rawAssign is null || text is null) return false;
+            var textStr = text.ToString();
+            var validLength = length is MemberReferenceExpression { MemberName: "Length", Target: var m } && m.ToString() == textStr;
+            if (!validLength && length is IdentifierExpression lenId)
+            {
+                validLength = preceding.Any(s => s is ExpressionStatement
+                {
+                    Expression: AssignmentExpression
+                    {
+                        Operator: AssignmentOperatorType.Assign,
+                        Left: IdentifierExpression l,
+                        Right: MemberReferenceExpression { MemberName: "Length", Target: var mt }
+                    }
+                } && l.Identifier == lenId.Identifier && mt.ToString() == textStr);
+            }
+            if (!validLength) return false;
+            var asSpan = new MemberReferenceExpression(new TypeReferenceExpression(GlobalType("System", "MemoryExtensions")), "AsSpan");
+            creation.ReplaceWith(new InvocationExpression(asSpan, text.Clone(), new PrimitiveExpression(0), length.Clone()));
+            rawAssign.Remove();
+            return true;
+        }
+
+        private static void UnusedRefLocal(VariableDeclarationStatement declaration)
+        {
+            if (declaration.Type is not ComposedType { HasRefSpecifier: true } || declaration.Variables.Count != 1) return;
+            var variable = declaration.Variables.Single();
+            if (EnclosingFunction(declaration) is not { } function) return;
+            var allUses = function.Descendants.OfType<IdentifierExpression>().Where(i => i.Identifier == variable.Name).ToArray();
+            var deadAssigns = allUses.Where(u => u.Parent is AssignmentExpression { Right: DirectionExpression { FieldDirection: FieldDirection.Ref } } a
+                && a.Left == u && a.Parent is ExpressionStatement).ToArray();
+            if (deadAssigns.Length != allUses.Length) return;
+            foreach (var u in deadAssigns) ((Statement)u.Parent!.Parent!).Remove();
+            var holderName = (variable.Initializer as DirectionExpression)?.Expression is IdentifierExpression h ? h.Identifier : null;
+            declaration.Remove();
+            if (holderName is not null && function.Descendants.OfType<IdentifierExpression>().All(i => i.Identifier != holderName))
+                foreach (var holderDecl in function.Descendants.OfType<VariableDeclarationStatement>().Where(d => d.Variables.Count == 1 && d.Variables.Single().Name == holderName).ToArray())
+                    holderDecl.Remove();
+        }
+
+        private static void InaccessibleLibraryConstructor(ObjectCreateExpression creation)
+        {
+            if (creation.Annotation<ResolveResult>() is not InvocationResolveResult { Member: IMethod { IsConstructor: true, Accessibility: not Accessibility.Public } constructor }) return;
+            if (constructor.DeclaringTypeDefinition is { Name: "TextureSheetAnimationModule", DeclaringTypeDefinition.FullName: "UnityEngine.ParticleSystem" }
+                && creation.Arguments.Count == 1 && constructor.DeclaringTypeDefinition.DeclaringTypeDefinition?.Properties.Any(p => p.Name == "textureSheetAnimation" && p.Getter?.Accessibility == Accessibility.Public) == true)
+            {
+                creation.ReplaceWith(new MemberReferenceExpression(creation.Arguments.Single().Clone(), "textureSheetAnimation"));
+                return;
+            }
+            if (constructor.DeclaringTypeDefinition?.FullName == "System.Threading.CancellationToken"
+                && constructor.Parameters.Count == 1 && constructor.Parameters[0].Type.FullName == "System.Threading.CancellationTokenSource"
+                && creation.Arguments.Count == 1
+                && constructor.Parameters[0].Type.GetDefinition()?.Properties.Any(p => p.Name == "Token" && p.Getter?.Accessibility == Accessibility.Public) == true)
+            {
+                var arg = creation.Arguments.Single().Clone();
+                creation.ReplaceWith(new MemberReferenceExpression(arg is IdentifierExpression or MemberReferenceExpression ? arg : new ParenthesizedExpression(arg), "Token"));
+            }
         }
 
         /// <summary>

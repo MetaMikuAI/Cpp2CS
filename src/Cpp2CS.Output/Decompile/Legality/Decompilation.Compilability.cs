@@ -1,7 +1,10 @@
+using ICSharpCode.Decompiler.CSharp.Resolver;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.CSharp.Transforms;
 using ICSharpCode.Decompiler.Semantics;
 using ICSharpCode.Decompiler.TypeSystem;
+using ICSharpCode.Decompiler.TypeSystem.Implementation;
+using TypeKind = ICSharpCode.Decompiler.TypeSystem.TypeKind;
 
 namespace Cpp2CS.Output;
 
@@ -204,6 +207,260 @@ public static partial class Decompilation
                 }
             }
             return null;
+        }
+    }
+
+    /// <summary>
+    /// 多个引入命名空间存在同名可见类型时，仅写短名会触发 CS0104；按解析到的类型写成完全限定名。
+    /// 工程编译时还会引用搜索目录下的全部程序集（含未直接引用的兄弟库），一并纳入可见类型检查。
+    /// </summary>
+    private sealed class AmbiguousSimpleTypes(IReadOnlyDictionary<(string Name, int Arity), HashSet<string>>? externalNamespaces = null) : IAstTransform
+    {
+        public void Run(AstNode rootNode, TransformContext context)
+        {
+            if (rootNode is SyntaxTree tree) Qualify(tree, context.TypeSystem, externalNamespaces);
+        }
+
+        internal static void Qualify(SyntaxTree tree, IDecompilerTypeSystem typeSystem,
+            IReadOnlyDictionary<(string Name, int Arity), HashSet<string>>? externalNamespaces = null)
+        {
+            var mainModule = typeSystem.MainModule;
+            var usings = tree.Members.OfType<UsingDeclaration>()
+                .Where(u => !string.IsNullOrEmpty(u.Namespace))
+                .Select(u => u.Namespace)
+                .ToHashSet(StringComparer.Ordinal);
+            if (usings.Count < 2) return;
+
+            var byName = new Dictionary<(string Name, int Arity), HashSet<string>>();
+            if (externalNamespaces is not null)
+            {
+                foreach (var (key, namespaces) in externalNamespaces)
+                    byName[key] = new HashSet<string>(namespaces, StringComparer.Ordinal);
+            }
+            foreach (var module in typeSystem.Modules)
+            {
+                foreach (var top in module.TopLevelTypeDefinitions)
+                {
+                    if (!ReferenceEquals(module, mainModule) && top.Accessibility != Accessibility.Public) continue;
+                    var key = (top.Name, top.TypeParameterCount);
+                    if (!byName.TryGetValue(key, out var set)) byName[key] = set = new HashSet<string>(StringComparer.Ordinal);
+                    set.Add(top.Namespace);
+                }
+            }
+
+            bool IsAmbiguous(AstNode node, string identifier, ITypeDefinition def)
+            {
+                if (node.Ancestors.OfType<TypeDeclaration>().Any(t =>
+                    t.TypeParameters.Any(p => p.Name == identifier)
+                    || t.Members.OfType<TypeDeclaration>().Any(n => n.Name == identifier)
+                    || (node is IdentifierExpression && t.Members.OfType<EntityDeclaration>().Any(m => m is not TypeDeclaration && m.Name == identifier))))
+                    return false;
+                if (!byName.TryGetValue((def.Name, def.TypeParameterCount), out var namespaces) || namespaces.Count < 2)
+                    return false;
+                var inScope = usings.ToHashSet(StringComparer.Ordinal);
+                foreach (var ns in node.Ancestors.OfType<NamespaceDeclaration>())
+                {
+                    var parts = ns.FullName.Split('.');
+                    for (var i = 1; i <= parts.Length; i++)
+                        inScope.Add(string.Join('.', parts[..i]));
+                }
+                var matches = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var ns in namespaces)
+                    if (inScope.Contains(ns)) matches.Add(ns);
+                return matches.Count > 1;
+            }
+
+            foreach (var simple in tree.Descendants.OfType<SimpleType>().ToArray())
+            {
+                if (simple.Parent is MemberType or UsingDeclaration or UsingAliasDeclaration or NamespaceDeclaration) continue;
+                if (string.IsNullOrEmpty(simple.Identifier)) continue;
+                var resolved = (simple.Annotation<TypeResolveResult>() ?? simple.Parent?.Annotation<TypeResolveResult>())?.Type;
+                if (resolved?.GetDefinition() is not { } def) continue;
+                if (IsAmbiguous(simple, simple.Identifier, def))
+                    simple.ReplaceWith(QualifiedTypes.ConvertType(resolved));
+            }
+
+            foreach (var id in tree.Descendants.OfType<IdentifierExpression>().ToArray())
+            {
+                if (id.Parent is not MemberReferenceExpression member || member.Target != id) continue;
+                if (string.IsNullOrEmpty(id.Identifier)) continue;
+                if (id.Annotation<TypeResolveResult>()?.Type is not { } resolved || resolved.GetDefinition() is not { } def) continue;
+                if (IsAmbiguous(id, id.Identifier, def))
+                    id.ReplaceWith(new TypeReferenceExpression(QualifiedTypes.ConvertType(resolved)));
+            }
+        }
+    }
+
+    /// <summary>
+    /// 仅部分恢复（含 Unrecovered 占位）且仍引用外部不可访问成员或违反泛型约束的函数/Lambda 体，
+    /// 由共享泛型或代码折叠串入不可编译类型时，退回对应位置的 Unrecovered.Fail 占位抛出。
+    /// </summary>
+    private sealed class InvalidUnrecoveredBodies : IAstTransform
+    {
+        public void Run(AstNode rootNode, TransformContext context)
+        {
+            var mainModule = context.TypeSystem.MainModule;
+            var conversions = CSharpConversions.Get(context.TypeSystem);
+            foreach (var block in rootNode.Descendants.OfType<BlockStatement>().Reverse().ToArray())
+            {
+                if (!IsFunctionBody(block)) continue;
+                if (FirstUnrecoveredAddress(block) is not { Found: true } marker) continue;
+                if (!HasCompilabilityDefect(block, mainModule, conversions)) continue;
+                block.Statements.Clear();
+                Expression failure = marker.Address is { } addr
+                    ? new InvocationExpression(new MemberReferenceExpression(new TypeReferenceExpression(GlobalType("Cpp2CS", "Unrecovered")), "Fail"), addr.Clone())
+                    : new NullReferenceExpression();
+                block.Statements.Add(new ThrowStatement(failure));
+            }
+        }
+
+        private static bool IsFunctionBody(BlockStatement block) => block.Parent is MethodDeclaration or ConstructorDeclaration
+            or OperatorDeclaration or Accessor or LambdaExpression or AnonymousMethodExpression or LocalFunctionDeclarationStatement;
+
+        private static bool IsNestedFunction(AstNode node) => node is LambdaExpression or AnonymousMethodExpression or LocalFunctionDeclarationStatement;
+
+        private static IEnumerable<AstNode> OwnNodes(BlockStatement block)
+        {
+            var stack = new Stack<AstNode>();
+            foreach (var child in block.Children) stack.Push(child);
+            while (stack.Count > 0)
+            {
+                var current = stack.Pop();
+                yield return current;
+                if (IsNestedFunction(current)) continue;
+                foreach (var child in current.Children) stack.Push(child);
+            }
+        }
+
+        private static (bool Found, Expression? Address) FirstUnrecoveredAddress(BlockStatement block)
+        {
+            foreach (var call in OwnNodes(block).OfType<InvocationExpression>())
+            {
+                if (call.Target is not MemberReferenceExpression { MemberName: "At" or "Value" or "Ref" or "Fail", Target: { } owner }) continue;
+                if (!owner.ToString().EndsWith("Unrecovered", StringComparison.Ordinal)) continue;
+                return (true, call.Arguments.FirstOrDefault());
+            }
+            return (false, null);
+        }
+
+        private static bool HasCompilabilityDefect(BlockStatement block, IModule mainModule, CSharpConversions conversions)
+        {
+            var enclosingType = block.GetParent<TypeDeclaration>()?.Annotation<TypeResolveResult>()?.Type.GetDefinition();
+            foreach (var node in OwnNodes(block))
+            {
+                if (node is AstType astType && astType.Parent is TypeReferenceExpression or CastExpression or ObjectCreateExpression
+                    or TypeOfExpression or VariableDeclarationStatement or MemberReferenceExpression or SimpleType or MemberType
+                    && astType.ToString() != "var")
+                {
+                    if (astType.Annotation<TypeResolveResult>()?.Type is { } resolvedType
+                        && (!IsTypeAccessible(resolvedType, mainModule) || HasInvalidTypeConstraints(resolvedType, conversions)))
+                        return true;
+                }
+                if (node is MemberReferenceExpression or IdentifierExpression or ObjectCreateExpression or InvocationExpression)
+                {
+                    switch (node.Annotation<ResolveResult>())
+                    {
+                        case InvocationResolveResult { Member: IMethod method }:
+                            if (!IsMemberAccessible(method, enclosingType, mainModule)) return true;
+                            if (method.TypeArguments.Any(a => !IsTypeAccessible(a, mainModule))) return true;
+                            if (HasInvalidMethodConstraints(method, conversions)) return true;
+                            break;
+                        case MemberResolveResult { Member: { } member }:
+                            if (!IsMemberAccessible(member, enclosingType, mainModule)) return true;
+                            break;
+                    }
+                }
+                if (node is AssignmentExpression { Operator: AssignmentOperatorType.Assign, Left: { } lhs, Right: { } rhs }
+                    && lhs.Annotation<ResolveResult>()?.Type is { Kind: TypeKind.Class } lhsType
+                    && rhs.Annotation<ResolveResult>()?.Type is { Kind: TypeKind.Class } rhsType
+                    && !conversions.ImplicitConversion(rhsType, lhsType).IsValid)
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool IsTypeAccessible(IType type, IModule mainModule) => type switch
+        {
+            ParameterizedType parameterized => IsTypeAccessible(parameterized.GenericType, mainModule)
+                && parameterized.TypeArguments.All(a => IsTypeAccessible(a, mainModule)),
+            ArrayType array => IsTypeAccessible(array.ElementType, mainModule),
+            PointerType pointer => IsTypeAccessible(pointer.ElementType, mainModule),
+            ByReferenceType byRef => IsTypeAccessible(byRef.ElementType, mainModule),
+            TupleType tuple => tuple.ElementTypes.All(e => IsTypeAccessible(e, mainModule)),
+            _ when type.GetDefinition() is { } definition => IsDefinitionAccessible(definition, mainModule),
+            _ => true,
+        };
+
+        private static bool IsDefinitionAccessible(ITypeDefinition definition, IModule mainModule)
+        {
+            if (ReferenceEquals(definition.ParentModule, mainModule)) return true;
+            var friend = definition.ParentModule?.InternalsVisibleTo(mainModule) == true;
+            for (var current = definition; current is not null; current = current.DeclaringTypeDefinition)
+            {
+                if (current.Accessibility == Accessibility.Public) continue;
+                if (friend && current.Accessibility is Accessibility.Internal or Accessibility.ProtectedOrInternal) continue;
+                return false;
+            }
+            return true;
+        }
+
+        private static bool IsMemberAccessible(IMember member, ITypeDefinition? enclosingType, IModule mainModule)
+        {
+            if (!IsTypeAccessible(member.DeclaringType, mainModule)) return false;
+            if (ReferenceEquals(member.ParentModule, mainModule)) return true;
+            if (member.Accessibility == Accessibility.Public) return true;
+            if (member.ParentModule?.InternalsVisibleTo(mainModule) == true
+                && member.Accessibility is Accessibility.Internal or Accessibility.ProtectedOrInternal)
+                return true;
+            if (member.Accessibility is Accessibility.Protected or Accessibility.ProtectedOrInternal
+                && enclosingType is not null && member.DeclaringTypeDefinition is { } owner
+                && enclosingType.IsDerivedFrom(owner))
+                return true;
+            return false;
+        }
+
+        private static bool HasInvalidTypeConstraints(IType type, CSharpConversions conversions)
+        {
+            if (type is not ParameterizedType parameterized || parameterized.GetDefinition() is not { } definition) return false;
+            if (definition.TypeParameters.Count != parameterized.TypeArguments.Count) return false;
+            var substitution = parameterized.GetSubstitution();
+            for (var i = 0; i < definition.TypeParameters.Count; i++)
+                if (!SatisfiesConstraints(parameterized.TypeArguments[i], definition.TypeParameters[i], substitution, conversions))
+                    return true;
+            return false;
+        }
+
+        private static bool HasInvalidMethodConstraints(IMethod method, CSharpConversions conversions)
+        {
+            if (method.DeclaringType is ParameterizedType owner && HasInvalidTypeConstraints(owner, conversions)) return true;
+            if (method.TypeParameters.Count == 0 || method.TypeArguments.Count != method.TypeParameters.Count) return false;
+            for (var i = 0; i < method.TypeParameters.Count; i++)
+                if (!SatisfiesConstraints(method.TypeArguments[i], method.TypeParameters[i], method.Substitution, conversions))
+                    return true;
+            return false;
+        }
+
+        private static bool SatisfiesConstraints(IType arg, ITypeParameter param, TypeVisitor substitution, CSharpConversions conversions)
+        {
+            if (param.HasValueTypeConstraint && (arg.IsReferenceType != false || arg.IsKnownType(KnownTypeCode.NullableOfT))) return false;
+            if (param.HasReferenceTypeConstraint && arg.IsReferenceType != true) return false;
+            if (param.HasDefaultConstructorConstraint)
+            {
+                if (arg is ITypeParameter tp)
+                {
+                    if (!tp.HasDefaultConstructorConstraint && !tp.HasValueTypeConstraint) return false;
+                }
+                else if (arg.Kind == TypeKind.Class && !arg.GetConstructors(c => c.Parameters.Count == 0 && c.Accessibility == Accessibility.Public).Any())
+                    return false;
+            }
+            foreach (var rawBase in param.DirectBaseTypes)
+            {
+                if (rawBase.IsKnownType(KnownTypeCode.Object) || (param.HasValueTypeConstraint && rawBase.IsKnownType(KnownTypeCode.ValueType))) continue;
+                var target = rawBase.AcceptVisitor(substitution);
+                var conversion = conversions.ImplicitConversion(arg, target);
+                if (!conversion.IsValid || conversion.IsUserDefined) return false;
+            }
+            return true;
         }
     }
 }

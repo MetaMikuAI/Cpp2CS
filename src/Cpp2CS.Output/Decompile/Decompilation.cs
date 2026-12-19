@@ -30,7 +30,8 @@ public static partial class Decompilation
     };
 
     /// <summary>与 ILSpy 导出工程（WholeProjectDecompiler）相同的附加变换：转义非法标识符（编译器生成的名字）、去掉 CLSCompliant。</summary>
-    private static CSharpDecompiler CreateDecompiler(DecompilerTypeSystem typeSystem, DecompilerSettings settings, IDecompileTransformProvider? transforms)
+    private static CSharpDecompiler CreateDecompiler(DecompilerTypeSystem typeSystem, DecompilerSettings settings, IDecompileTransformProvider? transforms,
+        IReadOnlyDictionary<(string Name, int Arity), HashSet<string>>? externalNamespaces = null)
     {
         var decompiler = new CSharpDecompiler(typeSystem, settings);
         decompiler.ILTransforms.Insert(decompiler.ILTransforms.ToList().FindIndex(t => t is ILInlining) + 1, new MergedArrayInitializers());
@@ -46,9 +47,9 @@ public static partial class Decompilation
         decompiler.AstTransforms.Add(new ConstructorCalls());
         decompiler.AstTransforms.Add(new StructConstructors());
         decompiler.AstTransforms.Add(new LibraryInternals());
+        decompiler.AstTransforms.Add(new CachedLambdas());
         decompiler.AstTransforms.Add(new ExpressionForms());
         decompiler.AstTransforms.Add(new BooleanIntegers());
-        decompiler.AstTransforms.Add(new CachedLambdas());
         decompiler.AstTransforms.Add(new ShadowedLocals());
         decompiler.AstTransforms.Add(new DefiniteAssignment());
         decompiler.AstTransforms.Add(new MemberTokens());
@@ -65,6 +66,8 @@ public static partial class Decompilation
         decompiler.AstTransforms.Add(new PairedOperators());
         decompiler.AstTransforms.Add(new ObsoleteEnumValues());
         decompiler.AstTransforms.Add(new ForwardingImplementations());
+        decompiler.AstTransforms.Add(new AmbiguousSimpleTypes(externalNamespaces));
+        decompiler.AstTransforms.Add(new InvalidUnrecoveredBodies());
         transforms?.Register(decompiler, DecompilePosition.AfterLegality);
         decompiler.AstTransforms.Add(new FieldLikeEvents());
         decompiler.AstTransforms.Add(new EventFieldNames());
@@ -125,6 +128,7 @@ public static partial class Decompilation
     public static IReadOnlyList<SourceFile> Decompile(string assemblyPath, string searchDirectory, Func<ITypeDefinition, bool> include, bool assemblyAttributes,
         bool groupByName = false, IDecompileTransformProvider? transforms = null, Func<string>? stubs = null)
     {
+        var externalNamespaces = CollectVisibleTopLevelNamespaces(searchDirectory);
         var file = new PEFile(assemblyPath);
         var resolver = new UniversalAssemblyResolver(assemblyPath, true, file.DetectTargetFrameworkId());
         resolver.AddSearchDirectory(searchDirectory);
@@ -146,7 +150,7 @@ public static partial class Decompilation
             var (handles, ns, name) = types[i];
             try
             {
-                var tree = CreateDecompiler(typeSystem, settings, transforms).DecompileTypes(handles);
+                var tree = CreateDecompiler(typeSystem, settings, transforms, externalNamespaces).DecompileTypes(handles);
                 results.Add((i, new SourceFile(name, ns, Print(tree, settings))));
             }
             // 只有调用方提供了占位程序集才继续（--keep-going）；否则照常中断。
@@ -156,7 +160,7 @@ public static partial class Decompilation
             }
         });
         var files = results.OrderBy(r => r.Index).Select(r => r.File).ToList();
-        ReferencedHiddenTypes(files, types, typeSystem, settings, transforms);
+        ReferencedHiddenTypes(files, types, typeSystem, settings, transforms, externalNamespaces);
         if (!failed.IsEmpty)
         {
             // 反编译失败的类型退回成占位体，工程的结构仍然完整。
@@ -167,7 +171,7 @@ public static partial class Decompilation
         }
         if (assemblyAttributes)
         {
-            var decompiler = CreateDecompiler(typeSystem, settings, transforms);
+            var decompiler = CreateDecompiler(typeSystem, settings, transforms, externalNamespaces);
             decompiler.AstTransforms.Add(new RemoveCompilerGeneratedAssemblyAttributes());
             var tree = decompiler.DecompileModuleAndAssemblyAttributes();
             InvalidAttributeNamedArguments.Strip(tree, typeSystem);
@@ -186,19 +190,47 @@ public static partial class Decompilation
         return files;
     }
 
+    private static IReadOnlyDictionary<(string Name, int Arity), HashSet<string>> CollectVisibleTopLevelNamespaces(string searchDirectory)
+    {
+        var map = new Dictionary<(string Name, int Arity), HashSet<string>>();
+        if (!Directory.Exists(searchDirectory)) return map;
+        foreach (var file in Directory.GetFiles(searchDirectory, "*.dll"))
+        {
+            using var pe = new PEFile(file);
+            var reader = pe.Metadata;
+            foreach (var handle in reader.TypeDefinitions)
+            {
+                var def = reader.GetTypeDefinition(handle);
+                if (def.IsNested) continue;
+                var visibility = def.Attributes & System.Reflection.TypeAttributes.VisibilityMask;
+                if (visibility != System.Reflection.TypeAttributes.Public) continue;
+                var rawName = reader.GetString(def.Name);
+                var tick = rawName.IndexOf('`');
+                var (name, arity) = tick >= 0 && int.TryParse(rawName[(tick + 1)..], out var parsed)
+                    ? (rawName[..tick], parsed)
+                    : (rawName, 0);
+                var ns = reader.GetString(def.Namespace);
+                if (!map.TryGetValue((name, arity), out var set)) map[(name, arity)] = set = new HashSet<string>(StringComparer.Ordinal);
+                set.Add(ns);
+            }
+        }
+        return map;
+    }
+
     /// <summary>
     /// 反编译器默认隐藏匿名类型、闭包和 PrivateImplementationDetails，用处还原成 new { }、lambda、数组初始化器和字符串 switch。
     /// 没还原的地方仍按名字引用它们：这时单独写出被引用的声明；引用闭包的成员不折叠闭包，否则 lambda 和闭包类型对不上。
     /// </summary>
     private static void ReferencedHiddenTypes(List<SourceFile> files, (TypeDefinitionHandle[] Handles, string Namespace, string Name)[] types,
-        DecompilerTypeSystem typeSystem, DecompilerSettings settings, IDecompileTransformProvider? transforms)
+        DecompilerTypeSystem typeSystem, DecompilerSettings settings, IDecompileTransformProvider? transforms,
+        IReadOnlyDictionary<(string Name, int Arity), HashSet<string>>? externalNamespaces = null)
     {
         void Redo((TypeDefinitionHandle[] Handles, string Namespace, string Name) type, Action<DecompilerSettings> configure)
         {
             var visible = settings.Clone();
             configure(visible);
             var index = files.FindIndex(f => f.TypeName == type.Name && f.Namespace == type.Namespace);
-            var source = new SourceFile(type.Name, type.Namespace, Print(CreateDecompiler(typeSystem, visible, transforms).DecompileTypes(type.Handles), visible));
+            var source = new SourceFile(type.Name, type.Namespace, Print(CreateDecompiler(typeSystem, visible, transforms, externalNamespaces).DecompileTypes(type.Handles), visible));
             if (index >= 0) files[index] = source; else files.Add(source);
         }
         // 反编译器有时折叠不了某个方法的闭包，留下对隐藏类型的引用。只把这些成员换成不折叠的写法，再补上它们用到的闭包，其余成员保持折叠。
@@ -206,22 +238,20 @@ public static partial class Decompilation
         // 迭代器同理：带 try 的 MoveNext 没有还原成 Roslyn 的形态，提升出来的 yield 丢了语义，这些成员保留状态机。
         void Expose((TypeDefinitionHandle[] Handles, string Namespace, string Name) type, bool closures, bool iterators)
         {
-            var folded = CreateDecompiler(typeSystem, settings, transforms).DecompileTypes(type.Handles);
-            if (closures)
-            {
-                var visible = settings.Clone();
-                visible.AnonymousMethods = false;
-                visible.AnonymousTypes = false;
-                visible.LocalFunctions = false;
-                MergeHidden(folded, CreateDecompiler(typeSystem, visible, transforms).DecompileTypes(type.Handles),
-                    text => ClosureReference.IsMatch(text) || ClosureThis.IsMatch(text) || LambdaMethod.IsMatch(text));
-            }
+            var folded = CreateDecompiler(typeSystem, settings, transforms, externalNamespaces).DecompileTypes(type.Handles);
+            var visible = settings.Clone();
+            visible.AnonymousMethods = false;
+            visible.AnonymousTypes = false;
+            visible.LocalFunctions = false;
             if (iterators)
             {
-                var visible = settings.Clone();
                 visible.YieldReturn = false;
-                MergeHidden(folded, CreateDecompiler(typeSystem, visible, transforms).DecompileTypes(type.Handles), BrokenIterator.IsMatch);
+                visible.AsyncAwait = false;
             }
+            MergeHidden(folded, CreateDecompiler(typeSystem, visible, transforms, externalNamespaces).DecompileTypes(type.Handles),
+                text => (closures && (ClosureReference.IsMatch(text) || ClosureThis.IsMatch(text) || LambdaMethod.IsMatch(text) || LocalMethod.IsMatch(text)))
+                    || (iterators && (BrokenIterator.IsMatch(text) || StateMachineReference.IsMatch(text))));
+            AmbiguousSimpleTypes.Qualify(folded, typeSystem, externalNamespaces);
             files[files.FindIndex(f => f.TypeName == type.Name && f.Namespace == type.Namespace)] = new SourceFile(type.Name, type.Namespace, Print(folded, settings));
         }
         var visibleClosures = new HashSet<TypeDefinitionHandle>();
@@ -231,9 +261,13 @@ public static partial class Decompilation
             if (file is null) continue;
             var closures = ClosureReference.Matches(file.Source).Select(m => m.Value).Distinct();
             var declared = DeclaredLambdaMethod.Matches(file.Source).Select(m => m.Groups[1].Value).ToHashSet();
+            var hiddenLocalMethod = LocalMethod.Matches(file.Source).Any(m => !declared.Contains(m.Value));
             var hiddenClosures = closures.Any(c => !file.Source.Contains("class " + c, StringComparison.Ordinal)) || ClosureThis.IsMatch(file.Source)
-                || !LambdaMethod.Matches(file.Source).All(m => declared.Contains(m.Value));
-            var brokenIterators = BrokenIterator.IsMatch(file.Source);
+                || !LambdaMethod.Matches(file.Source).All(m => declared.Contains(m.Value)) || hiddenLocalMethod;
+            var hiddenStateMachines = StateMachineReference.Matches(file.Source).Any(m =>
+                !file.Source.Contains("class " + m.Value, StringComparison.Ordinal)
+                && !file.Source.Contains("struct " + m.Value, StringComparison.Ordinal));
+            var brokenIterators = BrokenIterator.IsMatch(file.Source) || hiddenStateMachines;
             if (!hiddenClosures && !brokenIterators) continue;
             Expose(type, hiddenClosures, brokenIterators);
             if (hiddenClosures) visibleClosures.Add(type.Handles[0]);
@@ -338,7 +372,9 @@ public static partial class Decompilation
     private static readonly System.Text.RegularExpressions.Regex HiddenReference = new(@"\b_003CPrivateImplementationDetails_003E\b|\b_003C_003Ef__AnonymousType\d+\b", System.Text.RegularExpressions.RegexOptions.Compiled);
     private static readonly System.Text.RegularExpressions.Regex ClosureThis = new(@"\(_003C_003Ec__DisplayClass\d+_\d+\)(\(object\))?this\b", System.Text.RegularExpressions.RegexOptions.Compiled);
     private static readonly System.Text.RegularExpressions.Regex LambdaMethod = new(@"\b_003C\w+?_003Eb__\d+(_\d+)?\b", System.Text.RegularExpressions.RegexOptions.Compiled);
-    private static readonly System.Text.RegularExpressions.Regex DeclaredLambdaMethod = new(@"(?m)^\s*(?:public|internal|private|protected)\b[^=\r\n;]*?\b(_003C\w+?_003Eb__\d+(?:_\d+)?)(?:<[^>\r\n]*>)?\(", System.Text.RegularExpressions.RegexOptions.Compiled);
+    private static readonly System.Text.RegularExpressions.Regex LocalMethod = new(@"\b_003C\w+?_003Eg__\w+?_007C\d+(?:_\d+)?\b", System.Text.RegularExpressions.RegexOptions.Compiled);
+    private static readonly System.Text.RegularExpressions.Regex StateMachineReference = new(@"\b_003C(?:_003C)?\w+?_003Ed(?:__\d+)?\b", System.Text.RegularExpressions.RegexOptions.Compiled);
+    private static readonly System.Text.RegularExpressions.Regex DeclaredLambdaMethod = new(@"(?m)^\s*(?:public|internal|private|protected)\b[^=\r\n;]*?\b(_003C\w+?_003E[bg]__\w+?)(?:<[^>\r\n]*>)?\(", System.Text.RegularExpressions.RegexOptions.Compiled);
     private static readonly System.Text.RegularExpressions.Regex ClosureReference = new(@"\b_003C_003Ec__DisplayClass\d+_\d+\b", System.Text.RegularExpressions.RegexOptions.Compiled);
 
     private static string Print(SyntaxTree tree, DecompilerSettings settings)
