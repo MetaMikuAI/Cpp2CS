@@ -64,6 +64,7 @@ internal static class ContractChecks
         CheckSymAlgebraAndWideDivision(check);
         CheckStackPassedIndirectArgument(check);
         CheckJumpTableIndexTyping(check);
+        ArrayAddressChecks.Run(check);
         CheckUnboxGuardAcrossFrameStore(check);
         FlowChecks.Run(check);
         ValueTypeCallChecks.Run(check);

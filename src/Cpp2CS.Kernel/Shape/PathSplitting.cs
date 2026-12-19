@@ -254,7 +254,7 @@ internal static class PathSplitting
         && Root(SymTable.Resolve(tested)) is PhiSym phi && ReferenceEquals(phi.Block, merge);
 
     /// <summary>
-    /// 定位不到的读写在合流块之后没有共同的类型判断视图，而在每个前驱的末尾都能经视图定位（<see cref="TypeOracle.ViewLocate(Sym, int, Stmt)"/>）：
+    /// 定位不到的读写在合流块之后没有共同的类型判断视图，而在各来源可按数组元素或判断视图定位（<see cref="TypeOracle.ViewLocate(Sym, int, Stmt)"/>）：
     /// 各条判断路径的尾部被合并，拆开后每条路径上的访问各自按自己的判断类型解释。
     /// </summary>
     private static bool Viewed(ValueModel model, TypeOracle oracle, Stmt statement, Block merge)
@@ -263,9 +263,28 @@ internal static class PathSplitting
             .Concat(statement is Store store ? [(model.Operands(store)[0], store.Value.Width)] : []);
         foreach (var (address, width) in accesses)
             if (oracle.Locate(address, width) is null && oracle.ViewLocate(address, width, statement) is null
-                && merge.Predecessors.All(p => oracle.ViewLocate(address, width, p, p.Statements.Count) is not null))
+                && (IndexedArrays(address, width, merge, oracle)
+                    || merge.Predecessors.All(p => oracle.ViewLocate(address, width, p, p.Statements.Count) is not null)))
                 return true;
         return false;
+    }
+
+    /// <summary>
+    /// 编译器将不同数组的 GetAt/SetAt 下沉为一次变址访问，合流后丢失元素类型。
+    /// 各来源均为整元素访问才拆分，原块中的基址、下标及检查随同一条边一起代入。
+    /// </summary>
+    internal static bool IndexedArrays(Sym address, int width, Block merge, TypeOracle oracle)
+    {
+        if (oracle.Decompose(address) is not (PhiSym { Projection: null } root, var offset, not null, var scale)
+            || root.Block != merge || offset != oracle.Layout.ArrayData || scale * 8 != width) return false;
+        var elements = new HashSet<TypeRef>();
+        foreach (var source in root.Sources)
+        {
+            if (source is null || oracle.TypeOf(source) is not ArrayRef { IsVector: true } array
+                || oracle.StorageBits(array.Element) != width) return false;
+            elements.Add(array.Element);
+        }
+        return elements.Count > 1;
     }
 
     /// <summary>地址（或实体）由本块的 φ 选出，且各来源的身份不全相同。</summary>
