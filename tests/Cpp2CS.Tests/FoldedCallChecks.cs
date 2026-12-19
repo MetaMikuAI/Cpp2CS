@@ -164,13 +164,15 @@ internal static class FoldedCallChecks
         var early = f.AddType("A.dll", "Early", TypeAttributes.Public);
         var mode = f.AddType("A.dll", "Mode", TypeAttributes.Public, isEnum: true);
         mode.Fields = [new FieldDef { Index = 0, Owner = mode, Name = "value__", Type = f.Int32, Attributes = FieldAttributes.Public, Offset = 0 }];
+        var root = f.AddType("Z.dll", "Root", TypeAttributes.Public);
         var parent = f.AddType("Z.dll", "Parent", TypeAttributes.Public);
+        parent.BaseType = new DefinitionRef(root, []);
         var child = f.AddType("Z.dll", "Child", TypeAttributes.Public);
         child.BaseType = new DefinitionRef(parent, []);
         var childType = new DefinitionRef(child, []);
         var takeEnum = f.AddMethod(early, "Select", shared, f.Void, 0x06000001, f.Param("mode", new DefinitionRef(mode, [])));
         var takeInt = f.AddMethod(early, "Take", shared, f.Void, 0x06000002, f.Param("number", f.Int32));
-        var rootCtor = f.AddMethod(((DefinitionRef)f.Object).Definition, ".ctor", ctor, f.Void, 0x06000003);
+        var rootCtor = f.AddMethod(root, ".ctor", ctor, f.Void, 0x06000003);
         var parentCtor = f.AddMethod(parent, ".ctor", ctor, f.Void, 0x06000004);
         var childCtor = f.AddMethod(child, ".ctor", ctor, f.Void, 0x06000005);
         var instance = f.AddMethod(child, "Run", MethodAttributes.Public, f.Void, 0x06000006);
@@ -186,18 +188,48 @@ internal static class FoldedCallChecks
         AnalyzeFolded(f, entry, [takeEnum, rootCtor, parentCtor], childCtor,
             [Invoke(input), new Return(0x24)], out var chaining, out _);
         check.True(chaining.Method?.Method == parentCtor, "未初始化的接收者只匹配直接基类构造，排除排在前面的枚举参数和更远祖类");
+        AnalyzeFolded(f, entry, [takeEnum, rootCtor], childCtor,
+            [Invoke(input), new Return(0x24)], out var distant, out _);
+        check.True(distant.Method is null && distant.SurvivingCandidates is null, "没有直接基类候选时也不能在 this 上越级构造");
+        Call Named(MethodDef target) => new(0x20, CallKind.Direct, Expr.C(entry, 64))
+        {
+            Sources = [first, Storage.Gpr(1)], Arguments = [input, new Symbol(SymbolKind.Method, new MethodRef(target, [], []))],
+        };
+        AnalyzeFolded(f, entry, [parentCtor, rootCtor], childCtor,
+            [Named(rootCtor), new Return(0x24)], out var namedRoot, out _);
+        AnalyzeFolded(f, entry, [parentCtor, rootCtor], childCtor,
+            [Named(parentCtor), new Return(0x24)], out var namedParent, out _);
+        check.True(namedRoot.Method is null && namedParent.Method?.Method == parentCtor,
+            "隐藏实参明确指名的构造也必须满足 this 的直接构造约束");
 
         var result = new Variable(first, 1);
         Call Allocate() => new(0x10, CallKind.Direct, Expr.C(0, 64))
         {
             Op = new RuntimeOp(OpKind.NewObject, childType), Results = [first], Defines = [result],
         };
-        AnalyzeFolded(f, entry, [takeEnum, rootCtor, parentCtor], invoke,
-            [Allocate(), Invoke(new Use(result, 64)), new Return(0x24)], out var inlined, out _);
-        check.True(inlined.Method?.Method == parentCtor, "分配后内联构造只匹配直接基类，排除窄枚举与更远祖类");
-        AnalyzeFolded(f, entry, [takeEnum, parentCtor, childCtor], invoke,
-            [Allocate(), Invoke(new Use(result, 64)), new Return(0x24)], out var exact, out _);
-        check.True(exact.Method?.Method == childCtor, "分配类型自身的构造优先于直接基类");
+        bool AmbiguousAfterAllocation(MethodDef earlier, MethodDef later)
+        {
+            var call = Invoke(new Use(result, 64));
+            var block = new Block(0) { End = 0x40, Statements = [Allocate(), call, new Return(0x24)] };
+            AnalyzeFoldedBlocks(f, entry, [takeEnum, later, earlier], invoke, [block], call,
+                out var pending, out var oracle, out _);
+            var final = oracle.ResolveWithFoldedTieBreak(call);
+            return pending.Method is null && final.FoldedAmbiguous && final.Method?.Method == earlier
+                && final.SurvivingCandidates is [var a, var b] && a.Method == earlier && b.Method == later;
+        }
+        check.True(AmbiguousAfterAllocation(rootCtor, parentCtor), "分配后两个祖类构造都相容时按令牌决胜并标记歧义");
+        check.True(AmbiguousAfterAllocation(parentCtor, childCtor), "分配类型自己的构造与基类构造都相容时仍有歧义");
+
+        var parentString = f.AddMethod(parent, ".ctor", ctor, f.Void, 0x0600000c, f.Param("s", f.Types.String));
+        var rootInt = f.AddMethod(root, ".ctor", ctor, f.Void, 0x0600000d, f.Param("i", f.Int32));
+        var withNumber = new Call(0x20, CallKind.Direct, Expr.C(entry, 64))
+        {
+            Sources = [first, Storage.Gpr(1), Storage.Gpr(2)], Arguments = [new Use(result, 64), Expr.C(1, 64), Expr.C(0, 64)],
+        };
+        AnalyzeFolded(f, entry, [parentString, rootInt], invoke,
+            [Allocate(), withNumber, new Return(0x24)], out var numeric, out _);
+        check.True(numeric.Method?.Method == rootInt && !numeric.FoldedAmbiguous && numeric.SurvivingCandidates?.Count == 1,
+            "非零常量排除直接基类的字符串构造，保留祖类的整数构造");
 
         AnalyzeFolded(f, entry, [takeInt, instance], invoke, [Invoke(input), new Return(0x24)], out var reference, out _);
         check.True(reference.Method?.Method == instance, "普通托管引用实参不可切成整数抢占实例调用");

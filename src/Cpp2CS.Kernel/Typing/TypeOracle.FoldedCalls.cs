@@ -65,7 +65,12 @@ public sealed partial class TypeOracle
             : shape.Candidates.Select(c => (Method: c, Signature: shape.Signature, Problem: (string?)null)).ToArray();
 
         if (TryResolveFoldedHiddenMethodInfo(call, shape, forms, inputs, out var hiddenBinding))
+        {
+            if (hiddenBinding.Method is { } named && Abi.Machine(named, out _) is { } signature
+                && !CheckConstructorEligibility(call, named, signature, inputs))
+                return new CallBinding(null, "隐藏 MethodInfo 指名的目标与对象构造状态不符");
             return hiddenBinding;
+        }
 
         EnsureCallUseIndex();
         var observedResultTypes = CollectObservedReturnTypes(call, out var liveResultRegs, out var resultDereferenced);
@@ -76,28 +81,11 @@ public sealed partial class TypeOracle
         string? lastGenericFailure = null;
         var allSameDefinition = forms.Count > 0 && forms.All(f => f.Method.Method == forms[0].Method.Method);
 
-        var hasExactAllocatedCtor = false;
-        var hasAllocatedDirectBaseCtor = false;
-        var hasDirectBaseCtor = false;
-        var callerIsRefCtor = method.Method.IsReferenceConstructor && method.Method.Owner.BaseType is not null;
-        foreach (var (cand, candSig, _) in forms)
-        {
-            if (candSig is null || !cand.Method.IsReferenceConstructor) continue;
-            if (callerIsRefCtor && IsDirectCtorTarget(method, cand))
-                hasDirectBaseCtor = true;
-            if (!hasExactAllocatedCtor && ReceiverIdentity(call, candSig, inputs) is ResultSym { Site.Op.Kind: OpKind.NewObject } alloc
-                && ClassOperand(alloc.Site) is { } allocType)
-            {
-                hasExactAllocatedCtor = TypeRefs.SameInstantiation(allocType, cand.DeclaringType);
-                hasAllocatedDirectBaseCtor |= IsDirectBase(allocType, cand.DeclaringType);
-            }
-        }
-
         foreach (var (entry, candSig, _) in forms)
         {
             if (candSig is null) continue;
             if (!TryMatchFoldedCandidate(call, shape, entry, candSig, inputs, liveResultRegs, observedResultTypes,
-                resultDereferenced, maxObservedReadBits, hasExactAllocatedCtor, hasAllocatedDirectBaseCtor, hasDirectBaseCtor, allSameDefinition,
+                resultDereferenced, maxObservedReadBits, allSameDefinition,
                 out var matched, out var evidence, out var genericFailure))
             {
                 if (genericFailure is not null) lastGenericFailure ??= genericFailure;
@@ -320,9 +308,6 @@ public sealed partial class TypeOracle
         IReadOnlyList<TypeRef> observedResultTypes,
         bool resultDereferenced,
         Dictionary<Storage, int> maxObservedReadBits,
-        bool hasExactAllocatedCtor,
-        bool hasAllocatedDirectBaseCtor,
-        bool hasDirectBaseCtor,
         bool allSameDefinition,
         out MethodRef? matched,
         out string? evidence,
@@ -412,7 +397,7 @@ public sealed partial class TypeOracle
         target = validated.Method;
 
         // 4. 核对 ECMA-335 构造函数与未初始化 this / NewObject 合法性
-        if (!CheckConstructorEligibility(call, target, candSig, inputs, hasExactAllocatedCtor, hasAllocatedDirectBaseCtor, hasDirectBaseCtor))
+        if (!CheckConstructorEligibility(call, target, candSig, inputs))
             return false;
 
         // 5. 核对类初始化严格支配依据
@@ -576,10 +561,7 @@ public sealed partial class TypeOracle
         Call call,
         MethodRef candidate,
         MachineSignature candSig,
-        IReadOnlyList<Sym> inputs,
-        bool hasExactAllocatedCtor,
-        bool hasAllocatedDirectBaseCtor,
-        bool hasDirectBaseCtor)
+        IReadOnlyList<Sym> inputs)
     {
         var isRefCtor = candidate.Method.IsReferenceConstructor;
         var selfSym = ReceiverIdentity(call, candSig, inputs);
@@ -603,29 +585,13 @@ public sealed partial class TypeOracle
         if (callerIsRefCtor && selfSym is ArgSym { Index: -1 })
         {
             if (!CanReachWithoutThisInit(call)) return !isRefCtor;
-            if (!isRefCtor) return false;
-            if (hasDirectBaseCtor) return IsDirectCtorTarget(method, candidate);
-            return !TypeRefs.SameInstantiation(candidate.DeclaringType, method.DeclaringType)
-                && types.IsAssignable(method.DeclaringType, candidate.DeclaringType);
+            return IsDirectCtorTarget(method, candidate);
         }
 
-        if (selfSym is ResultSym { Site.Op.Kind: OpKind.NewObject } allocated)
-        {
-            var unconstructedReaches = CanReachWithoutObjectInit(allocated, call);
-            if (unconstructedReaches)
-            {
-                if (!isRefCtor) return false;
-                if (ClassOperand(allocated.Site) is { } allocType)
-                {
-                    if (hasExactAllocatedCtor)
-                        return TypeRefs.SameInstantiation(allocType, candidate.DeclaringType);
-                    if (hasAllocatedDirectBaseCtor)
-                        return IsDirectBase(allocType, candidate.DeclaringType);
-                    return types.IsAssignable(allocType, candidate.DeclaringType);
-                }
-                return true;
-            }
-        }
+        // 新分配对象的构造链可能已被内联多层，入口只能约束声明类型在这条继承链上。
+        if (selfSym is ResultSym { Site.Op.Kind: OpKind.NewObject } allocated && CanReachWithoutObjectInit(allocated, call))
+            return isRefCtor && DeclaringInstance(ClassOperand(allocated.Site), candidate.Method.Owner) is { } owner
+                && TypeRefs.SameInstantiation(owner, candidate.DeclaringType);
 
         return !isRefCtor;
     }
