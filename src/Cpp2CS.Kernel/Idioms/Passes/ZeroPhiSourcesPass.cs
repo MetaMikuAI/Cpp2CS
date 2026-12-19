@@ -11,12 +11,14 @@ internal static class ZeroPhiSourcesPass
         var dominators = Dominators.Compute(state.function);
         var zeros = new List<(Variable Value, Block From, Block To)>();
         foreach (var block in state.function.Blocks)
-            if (block.Statements.LastOrDefault() is Branch { Condition: Compare { Cond: Cond.Eq or Cond.Ne, Left: Use { Width: 64 } value, Right: Const { Value: 0 } } test } branch && block.NormalSuccessors.FirstOrDefault(b => b.Start == (test.Cond == Cond.Eq ? branch.Target : branch.Fallthrough)) is { } target)
+            // 低位为零不能证明整个向量为零，合流必须保留未比较的高位。
+            if (block.Statements.LastOrDefault() is Branch { Condition: Compare { Cond: Cond.Eq or Cond.Ne, Left: Use { Width: 64, Variable.Width: 64 } value, Right: Const { Value: 0, Width: 64 } } test } branch && block.NormalSuccessors.FirstOrDefault(b => b.Start == (test.Cond == Cond.Eq ? branch.Target : branch.Fallthrough)) is { } target)
                 zeros.Add((value.Variable, block, target));
         var changed = false;
         foreach (var block in state.function.Blocks)
             foreach (var phi in block.Statements.OfType<Phi>().ToArray())
             {
+                if (phi.Target.Width != 64) continue;
                 var sources = phi.Sources.ToArray();
                 for (var i = 0; i < sources.Length; i++)
                 {

@@ -61,6 +61,7 @@ internal static class ContractChecks
         CheckStackArgumentOffsets(check);
         CheckResultBufferReturnedInIntegerResult(check);
         CheckPrivateHomeSpacePromotion(check);
+        CheckZeroPhiWidth(check);
         CheckSymAlgebraAndWideDivision(check);
         CheckStackPassedIndirectArgument(check);
         CheckJumpTableIndexTyping(check);
@@ -785,6 +786,39 @@ internal static class ContractChecks
         var deadOutHome = MakeDeadHomeStore(40);
         check.True(!FrameForwarding.Run(deadOutHome, effects, winHome) && deadOutHome.Blocks[0].Statements.Any(s => s is Store),
             "反例：FrameForwarding 不删除私有影子空间之外的正偏移写入");
+    }
+
+    private static void CheckZeroPhiWidth(Assertions check)
+    {
+        var facts = GuardFacts(RuleCheckModel.Build(false));
+        (bool Changed, Expr Source) Rewrite(Storage storage)
+        {
+            var input = new Variable(storage, 1);
+            var alternate = new Variable(storage, 2);
+            var merged = new Variable(storage, 3);
+            var entry = new Block(0)
+            {
+                Statements =
+                [
+                    new Define(0, input, storage.Width == 64 ? new Load(new FrameAddress(-8), 64)
+                        : new Insert(Expr.C(0, 128), Expr.C(7, 16), 96)),
+                    new Branch(1, new Compare(Cond.Eq, new Use(input, 64), Expr.C(0, 64)), 4, 2),
+                ],
+            };
+            var other = new Block(2) { Statements = [new Define(2, alternate, Expr.C(1, storage.Width)), new Jump(3, 4)] };
+            var join = new Block(4) { Statements = [new Phi(4, merged, [input, alternate])] };
+            var fn = new MachineFunction { Entry = 0, Range = new(0, 6, CodeRegion.Managed, default), Blocks = [entry, other, join] };
+            MachineFunction.AddEdge(entry, join);
+            MachineFunction.AddEdge(entry, other);
+            MachineFunction.AddEdge(other, join);
+            fn.Renumber();
+            var changed = new IdiomState(new IdiomRewriter(facts), fn).ZeroPhiSources();
+            var source = join.Statements.OfType<Phi>().Single().Sources[0];
+            return (changed, entry.Statements.OfType<Define>().Single(d => d.Target == source).Value);
+        }
+        check.True(Rewrite(Storage.Gpr(0)) is (true, Const { Value: 0, Width: 64 }), "整值判零的入边可传播同宽零值");
+        check.True(Rewrite(Storage.Vec(0)) is (false, Insert { Width: 128, Low: 96, Value: Const { Value: 7 } }),
+            "反例：只比较向量低半时保留高位非零的完整来源");
     }
 
     private static void CheckSymAlgebraAndWideDivision(Assertions check)
