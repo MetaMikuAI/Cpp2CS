@@ -17,6 +17,7 @@ internal static class SourceProjectLegalityChecks
             CheckProjectAndReferences(check, temp);
             CheckMinimalCorlibGuards(check, temp);
             CheckLegalityTransforms(check, temp);
+            CheckExtendedLegalityTransforms(check, temp);
         }
         finally
         {
@@ -866,6 +867,267 @@ internal static class SourceProjectLegalityChecks
 
         assembly.Write(path);
         return path;
+    }
+
+    private static void CheckExtendedLegalityTransforms(Assertions check, string root)
+    {
+        var input = Path.Combine(root, "case4-in");
+        Directory.CreateDirectory(input);
+        var corlibPath = Path.Combine(input, "mscorlib.dll");
+        BuildCorlib(corlibPath, includeAwaiter: true, includeSpecialNames: true, makeUnsafePublic: true, includeAddByteOffset: true, externalRefName: null);
+        using (var corlibAsm = AssemblyDefinition.ReadAssembly(corlibPath, new ReaderParameters { ReadWrite = true, InMemory = true }))
+        {
+            var cm = corlibAsm.MainModule;
+            var objRef = cm.TypeSystem.Object;
+            var env = new TypeDefinition("System", "Environment", TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed, objRef);
+            var getTid = new MethodDefinition("get_CurrentManagedThreadId", MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.SpecialName, cm.TypeSystem.Int32)
+            {
+                Body = { Instructions = { Instruction.Create(OpCodes.Ldc_I4_1), Instruction.Create(OpCodes.Ret) } },
+            };
+            env.Methods.Add(getTid);
+            env.Properties.Add(new PropertyDefinition("CurrentManagedThreadId", PropertyAttributes.None, cm.TypeSystem.Int32) { GetMethod = getTid });
+            cm.Types.Add(env);
+
+            var trace = new TypeDefinition("System.Diagnostics", "TraceEventCache", TypeAttributes.Public | TypeAttributes.BeforeFieldInit, objRef);
+            trace.Methods.Add(DefaultCtor(cm, objRef));
+            trace.Methods.Add(new MethodDefinition("GetThreadId", MethodAttributes.Assembly | MethodAttributes.Static, cm.TypeSystem.Int32)
+            {
+                Body = { Instructions = { Instruction.Create(OpCodes.Ldc_I4_1), Instruction.Create(OpCodes.Ret) } },
+            });
+            cm.Types.Add(trace);
+            corlibAsm.Write(corlibPath);
+        }
+
+        string BuildNsDep(string fileName, string ns, string uniqueName, bool includeSecret)
+        {
+            using var cMod = ModuleDefinition.ReadModule(corlibPath);
+            var objRef = cMod.TypeSystem.Object;
+            using var asm = AssemblyDefinition.CreateAssembly(new AssemblyNameDefinition(Path.GetFileNameWithoutExtension(fileName), new Version(1, 0, 0, 0)), fileName, ModuleKind.Dll);
+            var mod = asm.MainModule;
+            var impObj = mod.ImportReference(objRef);
+
+            var conflict = new TypeDefinition(ns, "Conflict", TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed, impObj);
+            conflict.Methods.Add(new MethodDefinition("Ping", MethodAttributes.Public | MethodAttributes.Static, mod.TypeSystem.Int32)
+            {
+                Body = { Instructions = { Instruction.Create(OpCodes.Ldc_I4_1), Instruction.Create(OpCodes.Ret) } },
+            });
+            mod.Types.Add(conflict);
+
+            var unique = new TypeDefinition(ns, uniqueName, TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed, impObj);
+            unique.Methods.Add(new MethodDefinition("Pong", MethodAttributes.Public | MethodAttributes.Static, mod.TypeSystem.Int32)
+            {
+                Body = { Instructions = { Instruction.Create(OpCodes.Ldc_I4_2), Instruction.Create(OpCodes.Ret) } },
+            });
+            mod.Types.Add(unique);
+
+            if (includeSecret)
+            {
+                var nsTrigger = new TypeDefinition("DepB", "Trigger", TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed, impObj);
+                nsTrigger.Methods.Add(new MethodDefinition("Touch", MethodAttributes.Public | MethodAttributes.Static, mod.TypeSystem.Int32)
+                {
+                    Body = { Instructions = { Instruction.Create(OpCodes.Ldc_I4_3), Instruction.Create(OpCodes.Ret) } },
+                });
+                mod.Types.Add(nsTrigger);
+
+                var secret = new TypeDefinition(ns, "Secret", TypeAttributes.NotPublic | TypeAttributes.Class, impObj);
+                secret.Methods.Add(DefaultCtor(mod, impObj));
+                secret.Fields.Add(new FieldDefinition("Hidden", FieldAttributes.Public, mod.TypeSystem.Int32));
+                mod.Types.Add(secret);
+            }
+
+            var outPath = Path.Combine(input, fileName);
+            asm.Write(outPath);
+            return outPath;
+        }
+
+        var depAPath = BuildNsDep("DepA.dll", "DepA", "Unique", includeSecret: true);
+        var depBPath = BuildNsDep("DepB.dll", "DepB", "UniqueB", includeSecret: false);
+
+        var appPath = Path.Combine(input, "AppExt.dll");
+        using (var cMod = ModuleDefinition.ReadModule(corlibPath))
+        using (var aMod = ModuleDefinition.ReadModule(depAPath))
+        using (var asm = AssemblyDefinition.CreateAssembly(new AssemblyNameDefinition("AppExt", new Version(1, 0, 0, 0)), "AppExt.dll", ModuleKind.Dll))
+        {
+            var mod = asm.MainModule;
+            var objRef = mod.ImportReference(cMod.TypeSystem.Object);
+            var objCtor = mod.ImportReference(cMod.GetType("System.Object").Methods.First(m => m.IsConstructor));
+            var traceTid = mod.ImportReference(cMod.GetType("System.Diagnostics.TraceEventCache").Methods.First(m => m.Name == "GetThreadId"));
+            var pingA = mod.ImportReference(aMod.GetType("DepA", "Conflict").Methods.First(m => m.Name == "Ping"));
+            var pongA = mod.ImportReference(aMod.GetType("DepA", "Unique").Methods.First(m => m.Name == "Pong"));
+            var touchB = mod.ImportReference(aMod.GetType("DepB", "Trigger").Methods.First(m => m.Name == "Touch"));
+            var secretType = mod.ImportReference(aMod.GetType("DepA", "Secret"));
+            var secretField = mod.ImportReference(aMod.GetType("DepA", "Secret").Fields.First(f => f.Name == "Hidden"));
+
+            var unrecovered = new TypeDefinition("Cpp2CS", "Unrecovered", TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed, objRef);
+            var uVal = new MethodDefinition("Value", MethodAttributes.Public | MethodAttributes.Static, mod.TypeSystem.Void);
+            var uT = new GenericParameter("T", uVal);
+            uVal.GenericParameters.Add(uT);
+            uVal.ReturnType = uT;
+            uVal.Parameters.Add(new ParameterDefinition("address", ParameterAttributes.None, mod.TypeSystem.UInt64));
+            uVal.Body.Instructions.Add(Instruction.Create(OpCodes.Ldnull));
+            uVal.Body.Instructions.Add(Instruction.Create(OpCodes.Throw));
+            unrecovered.Methods.Add(uVal);
+            var exRef = mod.ImportReference(cMod.GetType("System.Exception"));
+            var uFail = new MethodDefinition("Fail", MethodAttributes.Public | MethodAttributes.Static, exRef)
+            {
+                Parameters = { new ParameterDefinition("address", ParameterAttributes.None, mod.TypeSystem.UInt64) },
+                Body = { Instructions = { Instruction.Create(OpCodes.Ldnull), Instruction.Create(OpCodes.Ret) } },
+            };
+            unrecovered.Methods.Add(uFail);
+            mod.Types.Add(unrecovered);
+
+            var iface = new TypeDefinition("Sample", "IProp", TypeAttributes.Public | TypeAttributes.Interface | TypeAttributes.Abstract);
+            var ifaceGet = new MethodDefinition("get_Value", MethodAttributes.Public | MethodAttributes.Abstract | MethodAttributes.Virtual | MethodAttributes.NewSlot | MethodAttributes.SpecialName, mod.TypeSystem.Int32);
+            iface.Methods.Add(ifaceGet);
+            iface.Properties.Add(new PropertyDefinition("Value", PropertyAttributes.None, mod.TypeSystem.Int32) { GetMethod = ifaceGet });
+            mod.Types.Add(iface);
+
+            var marker = new TypeDefinition("Sample", "IMarker", TypeAttributes.Public | TypeAttributes.Interface | TypeAttributes.Abstract);
+            mod.Types.Add(marker);
+
+            var cctorHost = new TypeDefinition("Sample", "CctorHost", TypeAttributes.Public | TypeAttributes.Class, objRef);
+            var cctor = new MethodDefinition(".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, mod.TypeSystem.Void)
+            {
+                Body = { Instructions = { Instruction.Create(OpCodes.Ret) } },
+            };
+            cctorHost.Methods.Add(cctor);
+            mod.Types.Add(cctorHost);
+
+            var host = new TypeDefinition("Sample", "ExtHost", TypeAttributes.Public | TypeAttributes.Class, objRef);
+            host.Interfaces.Add(new InterfaceImplementation(iface));
+            host.Methods.Add(DefaultCtor(mod, objCtor));
+
+            var dupParams = new MethodDefinition("DupDiscard", MethodAttributes.Public | MethodAttributes.Static, mod.TypeSystem.Void)
+            {
+                Parameters =
+                {
+                    new ParameterDefinition("_", ParameterAttributes.None, mod.TypeSystem.Int32),
+                    new ParameterDefinition("x", ParameterAttributes.None, mod.TypeSystem.Int32),
+                    new ParameterDefinition("_", ParameterAttributes.None, mod.TypeSystem.Int32),
+                },
+                Body = { Instructions = { Instruction.Create(OpCodes.Ret) } },
+            };
+            host.Methods.Add(dupParams);
+
+            var explGet = new MethodDefinition("Sample.IProp.get_Value",
+                MethodAttributes.Private | MethodAttributes.Final | MethodAttributes.Virtual | MethodAttributes.HideBySig | MethodAttributes.NewSlot | MethodAttributes.SpecialName,
+                mod.TypeSystem.Int32)
+            {
+                Overrides = { ifaceGet },
+                Body = { Instructions = { Instruction.Create(OpCodes.Ldc_I4_5), Instruction.Create(OpCodes.Ret) } },
+            };
+            host.Methods.Add(explGet);
+
+            var cmpIface = new MethodDefinition("CmpIface", MethodAttributes.Public | MethodAttributes.Static, mod.TypeSystem.Boolean);
+            var tpIface = new GenericParameter("T", cmpIface);
+            tpIface.Constraints.Add(new GenericParameterConstraint(marker));
+            cmpIface.GenericParameters.Add(tpIface);
+            cmpIface.Parameters.Add(new ParameterDefinition("x", ParameterAttributes.None, tpIface));
+            var dv1 = new VariableDefinition(tpIface);
+            cmpIface.Body.Variables.Add(dv1);
+            cmpIface.Body.InitLocals = true;
+            var cil1 = cmpIface.Body.GetILProcessor();
+            cil1.Emit(OpCodes.Ldarg_0);
+            cil1.Emit(OpCodes.Ldloca, dv1);
+            cil1.Emit(OpCodes.Initobj, tpIface);
+            cil1.Emit(OpCodes.Ldloc, dv1);
+            cil1.Emit(OpCodes.Ceq);
+            cil1.Emit(OpCodes.Ret);
+            host.Methods.Add(cmpIface);
+
+            var cmpClass = new MethodDefinition("CmpClass", MethodAttributes.Public | MethodAttributes.Static, mod.TypeSystem.Boolean);
+            var tpClass = new GenericParameter("U", cmpClass) { Attributes = GenericParameterAttributes.ReferenceTypeConstraint };
+            cmpClass.GenericParameters.Add(tpClass);
+            cmpClass.Parameters.Add(new ParameterDefinition("x", ParameterAttributes.None, tpClass));
+            var cil2 = cmpClass.Body.GetILProcessor();
+            cil2.Emit(OpCodes.Ldarg_0);
+            cil2.Emit(OpCodes.Ldnull);
+            cil2.Emit(OpCodes.Ceq);
+            cil2.Emit(OpCodes.Ret);
+            host.Methods.Add(cmpClass);
+
+            var useRefs = new MethodDefinition("UseCrossRefs", MethodAttributes.Public | MethodAttributes.Static, mod.TypeSystem.Int32)
+            {
+                Body =
+                {
+                    Instructions =
+                    {
+                        Instruction.Create(OpCodes.Call, cctor),
+                        Instruction.Create(OpCodes.Call, pingA),
+                        Instruction.Create(OpCodes.Call, pongA),
+                        Instruction.Create(OpCodes.Add),
+                        Instruction.Create(OpCodes.Call, touchB),
+                        Instruction.Create(OpCodes.Add),
+                        Instruction.Create(OpCodes.Call, traceTid),
+                        Instruction.Create(OpCodes.Add),
+                        Instruction.Create(OpCodes.Ret),
+                    },
+                },
+            };
+            host.Methods.Add(useRefs);
+
+            var brokenUnrec = new MethodDefinition("BrokenUnrec", MethodAttributes.Public | MethodAttributes.Static, mod.TypeSystem.Int32)
+            {
+                Body =
+                {
+                    Instructions =
+                    {
+                        Instruction.Create(OpCodes.Ldc_I4, 42),
+                        Instruction.Create(OpCodes.Conv_I8),
+                        Instruction.Create(OpCodes.Call, new GenericInstanceMethod(uVal) { GenericArguments = { secretType } }),
+                        Instruction.Create(OpCodes.Ldfld, secretField),
+                        Instruction.Create(OpCodes.Ret),
+                    },
+                },
+            };
+            host.Methods.Add(brokenUnrec);
+
+            var validUnrec = new MethodDefinition("ValidUnrec", MethodAttributes.Public | MethodAttributes.Static, mod.TypeSystem.Int32)
+            {
+                Body =
+                {
+                    Instructions =
+                    {
+                        Instruction.Create(OpCodes.Ldc_I4, 7),
+                        Instruction.Create(OpCodes.Conv_I8),
+                        Instruction.Create(OpCodes.Call, new GenericInstanceMethod(uVal) { GenericArguments = { mod.TypeSystem.Int32 } }),
+                        Instruction.Create(OpCodes.Ldc_I4_1),
+                        Instruction.Create(OpCodes.Add),
+                        Instruction.Create(OpCodes.Ret),
+                    },
+                },
+            };
+            host.Methods.Add(validUnrec);
+
+            mod.Types.Add(host);
+            asm.Write(appPath);
+        }
+
+        var refs = Path.Combine(root, "case4-refs");
+        SourceReferences.Prepare(appPath, input, refs);
+        var sources = Decompilation.Decompile(Path.Combine(refs, "AppExt.dll"), refs, _ => true, assemblyAttributes: false, groupByName: true);
+        var extText = sources.First(s => s.TypeName == "Sample.ExtHost").Source;
+
+        check.True(!extText.Contains("(int _, int x, int _)", StringComparison.Ordinal) && extText.Contains("_2", StringComparison.Ordinal),
+            "重复参数名 _ 消歧为不同标识符（正例）");
+        check.True(extText.Contains("IProp.Value", StringComparison.Ordinal) && !extText.Contains("IProp.get_Value", StringComparison.Ordinal),
+            "缺失 PropertyDefinition 的显式接口属性还原为属性语法（正例）");
+        check.True(extText.Contains("EqualityComparer<T>.Default.Equals", StringComparison.Ordinal),
+            "仅接口约束的类型参数 == default(T) 改写为 EqualityComparer<T>.Default.Equals（正例）");
+        check.True(!extText.Contains("EqualityComparer<U>.Default.Equals", StringComparison.Ordinal),
+            "带 class 约束的类型参数保留 == default/null 写法（反例）");
+        check.True(extText.Contains("DepA.Conflict.Ping()", StringComparison.Ordinal),
+            "多命名空间同名类型引用写成完全限定名（正例）");
+        check.True(!extText.Contains("DepA.Unique.Pong()", StringComparison.Ordinal) && extText.Contains("Unique.Pong()", StringComparison.Ordinal),
+            "无冲突的简单类型名保持短名（反例）");
+        check.True(extText.Contains("Environment.CurrentManagedThreadId", StringComparison.Ordinal) && !extText.Contains("TraceEventCache", StringComparison.Ordinal),
+            "TraceEventCache.GetThreadId 折回公开 CurrentManagedThreadId（正例）");
+        check.True(extText.Contains("RunClassConstructor(typeof(", StringComparison.Ordinal) && extText.Contains("CctorHost).TypeHandle)", StringComparison.Ordinal) && !extText.Contains("_002Ecctor", StringComparison.Ordinal),
+            "显式 .cctor 调用改写为 RuntimeHelpers.RunClassConstructor（正例）");
+        check.True(extText.Contains("throw global::Cpp2CS.Unrecovered.Fail(", StringComparison.Ordinal) && !extText.Contains("Secret", StringComparison.Ordinal),
+            "含外部不可访问成员的 Unrecovered 体退回 Unrecovered.Fail 占位（正例）");
+        check.True(extText.Contains("Unrecovered.Value<int>(7uL) + 1", StringComparison.Ordinal),
+            "可编译的 Unrecovered<int> 体保留原局部恢复语句（反例）");
     }
 
     private static MethodDefinition DefaultCtor(TypeReference voidType, TypeReference? baseType)
