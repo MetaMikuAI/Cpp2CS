@@ -1,4 +1,3 @@
-using System.Reflection;
 using Iced.Intel;
 
 namespace Cpp2CS.Judge.Execution;
@@ -191,7 +190,7 @@ internal sealed partial class ClassConstructorProof : IDisposable
             throw new Unsupported($"未建模指令 {ins}");
         switch (ins.FlowControl)
         {
-            case FlowControl.Return when ins.Mnemonic == Mnemonic.Ret && ins.OpCount == 0: Return(false); break;
+            case FlowControl.Return when ins.Code is Code.Retnq or Code.Retnq_imm16: Return(false); break;
             case FlowControl.Call when ins.Mnemonic == Mnemonic.Call:
             case FlowControl.IndirectCall:
                 transfer = (pc, ins.NextIP, ins.FlowControl == FlowControl.IndirectCall);
@@ -245,18 +244,11 @@ internal sealed partial class ClassConstructorProof : IDisposable
             }
             return false;
         }
-        if (guard != null || internalCalls.Length != 0 || index.IsMemoryBarrier(target)
-            || methods.Any(m => (m.Method.ImplAttributes & MethodImplAttributes.InternalCall) != 0
-                || (m.Method.Attributes & MethodAttributes.PinvokeImpl) != 0)
+        if (guard != null || internalCalls.Length != 0
             || Facts.Code.At(target) is not { Region: CodeRegion.Managed } body || body.Start != target)
         {
             Reject(edge.Indirect && methods.Count == 0 && internalCalls.Length == 0 ? ProofStatus.Indirect : ProofStatus.Call,
                 $"无法进入 0x{target:x} {name} frozen={helper?.ToString() ?? "未收录"} internal={internalCalls.Length} {internalCalls.FirstOrDefault()}");
-            return false;
-        }
-        if (methods.Any(m => m.Method.Name == ".cctor"))
-        {
-            Reject(ProofStatus.ClassInit, $"直接调用静态构造 0x{target:x}");
             return false;
         }
         if (frames.Count > CilInterpreter.MaxDepth || frames.Any(f => f.Body.Start == target))

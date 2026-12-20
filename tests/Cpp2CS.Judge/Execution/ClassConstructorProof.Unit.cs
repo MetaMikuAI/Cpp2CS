@@ -13,11 +13,31 @@ internal sealed partial class ClassConstructorProof
         proof.CheckArray(checks);
         proof.CheckBarrier(checks);
         proof.CheckTypes(checks);
+        proof.CheckFold(checks);
         checks.True(GuardRegisterOperation(0xaa0103f4, 8), "守卫可夹寄存器复制");
         checks.True(!GuardRegisterOperation(0xf9400014, 8), "守卫不可夹加载");
         checks.True(!GuardRegisterOperation(0x94000000, 8), "守卫不可夹调用");
         checks.True(!GuardRegisterOperation(0xaa0103e8, 8), "不可改写标志寄存器");
         return checks.Finish("静态构造证明");
+    }
+
+    private void CheckFold(Assertions checks)
+    {
+        var cold = Facts.Model.Methods.First(m => m.Name == ".cctor" && m.Address != 0
+            && m.Owner.GenericParameters.Count == 0 && !index.EagerTypes.Contains(m.Owner)
+            && Facts.Code.At(m.Address) is { Region: CodeRegion.Managed } f && f.Start == m.Address);
+        var target = Facts.Helpers.Helpers.Values.First(h => h.Kind == HelperKind.ClassInit && index.MethodsAt(h.Address).Count == 0);
+        // 仅在单元专用索引内合成折叠候选，分别投递进入入口和调用初始化服务两条边。
+        var candidates = (List<MethodRef>)index.MethodsAt(cold.Address);
+        candidates.Add(MethodRef.Open(Facts.Model.Methods.First(m => m.Name != ".cctor" && m.Address != 0)));
+        cpu.ResetEntryState(World.Sentinel);
+        checks.True(Enter(cold.Address, (0, World.Sentinel, false)) && status == null, "含静态构造候选的折叠入口可进入");
+        owner = index.Types.Object;
+        cpu.SetRegisterPiece(index.StructAbi.Signature(MethodRef.Open(cold)).MethodInfo.Pieces.Single(),
+            WorldState.Klass(new DefinitionRef(cold.Owner, [])));
+        Enter(target.Address, (cold.Address, 0, false));
+        checks.Equal(ProofStatus.ClassInit, status, "折叠入口调用冷类初始化服务仍拒绝");
+        candidates.RemoveAt(candidates.Count - 1);
     }
 
     private void CheckTypes(Assertions checks)
