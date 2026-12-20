@@ -13,6 +13,10 @@ internal sealed partial class ClassConstructorProof
         proof.CheckArray(checks);
         proof.CheckBarrier(checks);
         proof.CheckTypes(checks);
+        checks.True(GuardRegisterOperation(0xaa0103f4, 8), "守卫可夹寄存器复制");
+        checks.True(!GuardRegisterOperation(0xf9400014, 8), "守卫不可夹加载");
+        checks.True(!GuardRegisterOperation(0x94000000, 8), "守卫不可夹调用");
+        checks.True(!GuardRegisterOperation(0xaa0103e8, 8), "不可改写标志寄存器");
         return checks.Finish("静态构造证明");
     }
 

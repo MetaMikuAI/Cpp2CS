@@ -84,6 +84,22 @@ internal sealed partial class ClassConstructorProof
         return !section.Writable || Image.RelroRanges.Any(r => Inside(address, size, r.Address, r.Size));
     }
 
+    private static bool GuardRegisterOperation(uint word, int flag)
+    {
+        if (word == A64.Nop) return true;
+        if (A64.Rd(word) == flag) return false;
+        // 只接收整数寄存器运算，且标志值不得被另作他用。
+        if (A64.IsAdrp(word) || A64.IsAdr(word) || (word & 0x1f800000) == 0x12800000) return true;
+        if (A64.Rn(word) == flag) return false;
+        if ((word & 0x1f800000) is 0x11000000 or 0x12000000 or 0x13000000) return true;
+        return (word & 0x1f000000) is 0x0a000000 or 0x0b000000 && ((word >> 16) & 31) != flag;
+    }
+
+    private static bool GuardRegisterOperation(in Instruction ins) =>
+        ins.FlowControl == FlowControl.Next && ins.RflagsModified == 0
+        && ins.Mnemonic is Mnemonic.Mov or Mnemonic.Movsx or Mnemonic.Movzx or Mnemonic.Movsxd or Mnemonic.Not or Mnemonic.Xchg
+        && ins.Op0Kind == OpKind.Register && (ins.OpCount == 1 || ins.Op1Kind == OpKind.Register);
+
     // 只承认跳过整段槽发布的字节守卫。实际冷臂还须逐次核对槽、写回值和写回地址。
     private ulong? GuardStore()
     {
@@ -111,7 +127,7 @@ internal sealed partial class ClassConstructorProof
                     }
                     return end - 4;
                 }
-                if (A64.Rd(w) == A64.Rd(load) || !A64.IsAdrp(w) && (w & 0xffc00000) != 0xf9400000) break;
+                if (!GuardRegisterOperation(w, A64.Rd(load))) break;
             }
             return null;
         }
@@ -119,9 +135,7 @@ internal sealed partial class ClassConstructorProof
         if (cmp.Mnemonic != Mnemonic.Cmp || !cmp.IsIPRelativeMemoryOperand || cmp.Op1Kind != OpKind.Immediate8 || cmp.Immediate8 != 0
             || cmp.NextIP >= body.End) return null;
         var branch = Decode(cmp.NextIP);
-        // 参数保存可排在比较和跳转之间，寄存器间的 mov 不改变条件码。
-        while (branch.Mnemonic == Mnemonic.Mov && branch.Op0Kind == OpKind.Register
-            && branch.Op1Kind == OpKind.Register && branch.NextIP < body.End)
+        while (GuardRegisterOperation(branch) && branch.NextIP < body.End)
             branch = Decode(branch.NextIP);
         if (branch.Mnemonic != Mnemonic.Jne || branch.NearBranchTarget > body.End) return null;
         for (var p = branch.NextIP; p < branch.NearBranchTarget;)
