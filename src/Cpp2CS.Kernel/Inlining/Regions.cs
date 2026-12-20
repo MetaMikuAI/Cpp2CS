@@ -630,7 +630,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
     {
         if (parts.All(p => p.Path.All(f => evidence.Accessible(f, f.DeclaringType)
             && (f.Field.Attributes & System.Reflection.FieldAttributes.InitOnly) == 0))) return new ComposedValue(structure, parts);
-        if (ValueConstruction?.Invoke(structure, parts) is { } construction) return new NewObjectValue(construction.Constructor, construction.Arguments) { Transparent = true };
+        if (ValueConstruction?.Invoke(structure, parts) is { } construction) return new NewObjectValue(construction.Constructor, construction.Arguments) { Transparent = true, ProofBody = construction.Body };
         if (parts.All(p => p.Path.Count == 1)) return Initializer(structure, parts, moment);
         var direct = new List<(IReadOnlyList<FieldRef> Path, ManagedValue Value)>();
         foreach (var group in parts.GroupBy(p => p.Path[0]))
@@ -1037,14 +1037,14 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         switch (candidate.Kind)
         {
             case ReplacementKind.Construct:
-                call = new ManagedAssignment(at, candidate.Constructed!, new NewObjectValue(method, arguments) { Transparent = true });
+                call = new ManagedAssignment(at, candidate.Constructed!, new NewObjectValue(method, arguments) { Transparent = true, ProofBody = candidate.Template.Body });
                 break;
             case ReplacementKind.BaseConstructor:
-                call = new ManagedCall(at, new ManagedInvocation(method, receiver, arguments, false), null) { Inlined = true };
+                call = new ManagedCall(at, new ManagedInvocation(method, receiver, arguments, false), null) { Inlined = true, ProofBody = candidate.Template.Body };
                 break;
             default:
                 if (Legality.Dispatched(types, method, receiver) is not { } dispatched) { failure = $"{definition.Name} 可能被重写，调用不一定到这个方法体"; return null; }
-                call = new ManagedCall(at, new ManagedInvocation(method, receiver, arguments, dispatched), result) { Inlined = true };
+                call = new ManagedCall(at, new ManagedInvocation(method, receiver, arguments, dispatched), result) { Inlined = true, ProofBody = candidate.Template.Body };
                 break;
         }
         // 续接：每个目标的调用后赋值（活跃局部）、多出的写入与出口语句的改写。

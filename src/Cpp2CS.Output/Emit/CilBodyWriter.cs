@@ -18,11 +18,14 @@ internal sealed partial class CilBodyWriter(Skeleton skeleton, ManagedTypes type
     private MethodDefinition destination = null!;
     private MethodBody body = null!;
     private ILProcessor il = null!;
+    // 封闭模板仍可能引用调用方的开放类型参数。
+    public MethodDefinition? TypeContext { get; init; }
+    private MethodDefinition Context => TypeContext ?? destination;
     private MethodRef methodContext = null!;
 
-    private TypeReference TypeReference(TypeRef type) => skeleton.Reference(destination.Module, type, destination.DeclaringType, destination);
-    private FieldReference FieldReference(FieldRef field) => skeleton.Reference(destination.Module, field, destination.DeclaringType, destination);
-    private MethodReference MethodReference(MethodRef method) => skeleton.Reference(destination.Module, method, destination.DeclaringType, destination);
+    private TypeReference TypeReference(TypeRef type) => skeleton.Reference(destination.Module, type, Context.DeclaringType, Context);
+    private FieldReference FieldReference(FieldRef field) => skeleton.Reference(destination.Module, field, Context.DeclaringType, Context);
+    private MethodReference MethodReference(MethodRef method) => skeleton.Reference(destination.Module, method, Context.DeclaringType, Context);
 
     public MethodBody Build(ManagedBody recovered, MethodDefinition method)
     {

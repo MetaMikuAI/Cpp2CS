@@ -6,6 +6,8 @@ public sealed record FieldAccessor(MethodRef Method, FieldRef Field, TypeRef Val
 {
     /// <summary>字段与访问器的编译器特性、属性关联和签名符合自动属性语言定义；不是执行验证标记。</summary>
     public bool LanguageDefined { get; init; }
+    /// <summary>联合执行或语义摘要实际采用的方法体。原生调用的本地副本和源码重组没有这份证明。</summary>
+    internal ManagedBody? ProofBody { get; init; }
 
     /// <summary>静态方法的第一个参数承接实例字段的接收者。</summary>
     public bool ReceiverParameter => Method.Method.IsStatic && !Field.Field.IsStatic;

@@ -123,11 +123,15 @@ public sealed class MethodDecompiler
             : new(method, entry, null, [new(entry, "运行时 P/Invoke 桩的描述符不能识别")]);
     }
 
-    private MethodRecoveryResult Run(MethodRef method, ulong entry)
+    // 发布约束只对本次输出有效，重证结果不能进入按原生入口复用的模板缓存。
+    internal MethodRecoveryResult Reprove(MethodRecoveryResult original, IReadOnlyDictionary<MethodRef, ManagedBody> rejected) =>
+        SourceForm(Run(original.Method, original.Entry, rejected));
+
+    private MethodRecoveryResult Run(MethodRef method, ulong entry, IReadOnlyDictionary<MethodRef, ManagedBody>? rejected = null)
     {
         if (!Analyze(method, entry).TryGet(out var analysis, out var failure))
             return new(method, entry, null, [new(failure.Address, failure.Reason)]);
-        return Lower(analysis) with { Rejections = Attribution(analysis.Idioms) };
+        return Lower(analysis, types, facts, Summary, Template, rejected) with { Rejections = Attribution(analysis.Idioms) };
     }
 
     /// <summary>L2 留下的归因线索：证明被拒绝的规则，以及没有归一的运行时痕迹。</summary>
@@ -138,7 +142,8 @@ public sealed class MethodDecompiler
     public MethodRecoveryResult Lower(MethodAnalysis analysis) => Lower(analysis, types, facts, Summary, Template);
 
     internal static MethodRecoveryResult Lower(MethodAnalysis analysis, ManagedTypes types, ProgramFacts facts,
-        Func<MethodRef, MethodRecoveryResult?> summary, Func<MethodRef, MethodRecoveryResult?> template)
+        Func<MethodRef, MethodRecoveryResult?> summary, Func<MethodRef, MethodRecoveryResult?> template,
+        IReadOnlyDictionary<MethodRef, ManagedBody>? rejected = null)
     {
         var oracle = new TypeOracle(types, facts, analysis.Method, analysis.Environment.Shape, analysis.Values, analysis.Memory);
         var uses = new TypeUseAnalysis(analysis, oracle).Run();
@@ -149,7 +154,7 @@ public sealed class MethodDecompiler
             .OfType<Symbol>().Where(s => s.Kind == SymbolKind.Method).Select(s => (MethodRef)s.Value).Distinct().ToArray();
         var fields = new InlineEvidence(types, analysis.Method, summary, referenced);
         MethodRecoveryResult Attempt(MethodAnalysis input) =>
-            Prove(input, oracle, uses, fields, new InlineProof(types, input.Method, template, fields));
+            Prove(input, oracle, uses, fields, new InlineProof(types, input.Method, template, fields, rejected));
         var pending = analysis.FoldedCalls.Where(p => p.Value.ConstructorInputs.Count > 0).ToArray();
         if (pending.Length == 0) return Attempt(analysis);
 
@@ -278,7 +283,7 @@ public sealed class MethodDecompiler
     }
 
     /// <summary>
-    /// 内联证明的模板：只取已完成、没有读到递归截断的结果。这样的结果只取决于方法与入口，就是写出的方法体；
+    /// 内联证明的模板：只取已完成、没有读到递归截断的结果。发布前另行核对所选定义体。
     /// 用了模板 B 的 A 若也已完成，B 必在 A 之前完成，因此模板的使用关系无环（写出的程序不会因证明而多出递归）。
     /// 读到递归中的方法照常记为截断。
     /// </summary>

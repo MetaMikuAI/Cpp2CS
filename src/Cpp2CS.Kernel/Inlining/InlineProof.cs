@@ -13,7 +13,7 @@ internal sealed record TemplateResult(ManagedBody Body, IReadOnlyList<RecoveryHo
 /// 内联逆（模型见 docs 的内联证明理论）：调用方中一段代码与一次调用的行为等价时，把它换成这次调用。
 /// 锚点是待证访问（对调用方不可访问的字段）与待证构造；候选模板来自 <see cref="InlineEvidence"/>；
 /// 每个候选替换都经复核（原方法体与展开新调用后的方法体共同执行）才采用。访问器与值类型构造按模板的语义摘要判定。
-/// 证明不成立的访问在收尾时按原生代码写出（同程序集）或记为洞。
+/// 证明不成立的访问在收尾时按原生代码写出（同程序集或被发布核对拒绝）或记为洞。
 /// </summary>
 internal sealed class InlineProof
 {
@@ -31,8 +31,17 @@ internal sealed class InlineProof
     private readonly Dictionary<ulong, string> failures = [];
     private int nextLocal;
 
-    public InlineProof(ManagedTypes types, MethodRef caller, Func<MethodRef, MethodRecoveryResult?> summaries, InlineEvidence evidence)
+    private readonly IReadOnlyDictionary<MethodRef, ManagedBody>? rejected;
+    private readonly HashSet<FieldRef>? retained;
+
+    public InlineProof(ManagedTypes types, MethodRef caller, Func<MethodRef, MethodRecoveryResult?> summaries, InlineEvidence evidence,
+        IReadOnlyDictionary<MethodRef, ManagedBody>? rejected = null)
     {
+        this.rejected = rejected;
+        retained = rejected?.Values.SelectMany(b => b.Blocks).SelectMany(b => b.Statements)
+            .SelectMany(s => ManagedValues.Of(s).Concat(ManagedValues.CopiedValues(s))
+                .Concat(s is ManagedStore store ? [store.Target] : Array.Empty<ManagedValue>()))
+            .SelectMany(ManagedValues.Walk).Select(FieldAccessor.FieldOf).OfType<FieldRef>().ToHashSet();
         (this.types, this.caller, this.summaries, this.evidence) = (types, caller, summaries, evidence);
         semantic = new TemplateSummaries(types, evidence);
     }
@@ -41,11 +50,12 @@ internal sealed class InlineProof
 
     /// <summary>
     /// 方法的模板：它自身原生代码的恢复体。summaries 只给出与恢复上下文无关的结果（见 <see cref="MethodDecompiler.Template"/>），
-    /// 这样的结果就是写出的方法体，模板的使用关系按完成次序无环。方法不以自身为模板；含异常区域或环的方法体不作模板。
+    /// 模板的使用关系按完成次序无环。方法不以自身为模板；含异常区域或环的方法体不作模板。
     /// 发现、展开与复核都用这同一个模板。
     /// </summary>
     private Program? Template(MethodRef method)
     {
+        if (rejected?.ContainsKey(method) == true) return null;
         if (programs.TryGetValue(method, out var known)) return known;
         programs[method] = null;
         if (method.Method == caller.Method || summaries(method) is not { Body: { } body } || body.Regions.Count > 0 || !Acyclic(body)) return null;
@@ -112,6 +122,10 @@ internal sealed class InlineProof
     {
         holes.Clear();
         rules.Clear();
+        if (rejected is not null)
+            foreach (var method in rejected.Keys)
+                rules.Add(new(ProofRule, body.Blocks[0].Address, Cpp2CS.Diagnostics.RewriteStatus.Blocked, "publication",
+                    $"内联模板 {method} 没有相同的发布体", null));
         failures.Clear();
         spent = 0;
         budget = Math.Max(MethodSteps, ItemSteps * (Pending(body).Count() + constructions.Count + DirectCalls(body).Count()));
@@ -840,6 +854,7 @@ internal sealed class InlineProof
                     || ManagedTypes.IsReferenceType(valueType) && ManagedTypes.IsReferenceType(declared) && types.IsAssignable(valueType, declared));
             if (!compatible) continue;
             if (evidence.CallFailure(method, receiver, isStatic ? field.DeclaringType : null) is { } illegal) { reasons.Add(illegal); continue; }
+            if (rejected?.ContainsKey(method) == true) continue;
             if (Template(method) is not { } template)
             {
                 // 总被内联的库访问器：方法体按库的源码给出；自动属性的访问器按编译器的生成方式给出。
@@ -854,7 +869,7 @@ internal sealed class InlineProof
             }
             var kind = semantic.IsAccessor(template, field, write, receiverParameter, declared);
             if (kind == TemplateSummaries.AccessorKind.None) { reasons.Add($"{definition.Name} 不是单一字段访问"); continue; }
-            found = new FieldAccessor(method, field, valueType, types.ValueWidth(valueType), write) { BoolTest = kind == TemplateSummaries.AccessorKind.BoolTest };
+            found = new FieldAccessor(method, field, valueType, types.ValueWidth(valueType), write) { BoolTest = kind == TemplateSummaries.AccessorKind.BoolTest, ProofBody = template.Body };
             break;
         }
         accessorFailures[key] = reasons.Count == 0 ? "没有签名匹配的方法" : string.Join("；", reasons.Distinct().Take(3));
@@ -984,17 +999,21 @@ internal sealed class InlineProof
         return types.Any(Mentions);
     }
 
-    /// <summary>同程序集的字段按原生代码直接访问（源码由主程序集声明的放宽承接）；别的程序集的字段不能放宽。</summary>
+    // 被撤回的调用保留原字段操作，跨程序集访问仍由 ILVerify 判定。
+    public bool Retain(FieldRef field) => retained?.Contains(field) == true;
+    private bool Direct(FieldRef field) => (field.Field.Owner.Assembly == caller.Method.Owner.Assembly || Retain(field))
+        && !SharedArgument(caller, field.DeclaringType);
+
     private ManagedValue? Unfold(ManagedValue value) => value switch
     {
-        FieldValue field when field.Field.Field.Owner.Assembly == caller.Method.Owner.Assembly && !SharedArgument(caller, field.Field.DeclaringType)
+        FieldValue field when Direct(field.Field)
             => field with { Pending = null, Unfolded = true },
-        StaticFieldValue field when field.Field.Field.Owner.Assembly == caller.Method.Owner.Assembly && !SharedArgument(caller, field.Field.DeclaringType)
+        StaticFieldValue field when Direct(field.Field)
             => field with { Pending = null, Unfolded = true },
         _ => null,
     };
 
-    /// <summary>未证明的访问：同程序集的字段直接写出并记录，其余的值与写入目标换成洞。</summary>
+    /// <summary>未证明的访问按原生代码保留或记洞。</summary>
     private ManagedBody Seal(ManagedBody body)
     {
         string Reason(PendingAccess pending)
@@ -1021,7 +1040,8 @@ internal sealed class InlineProof
                 var reason = Reason(pending);
                 if (Unfold(value) is { } direct)
                 {
-                    rules.Add(new Cpp2CS.Diagnostics.RuleTrace(UnfoldedRule, pending.Address, Cpp2CS.Diagnostics.RewriteStatus.Applied, "same-assembly", reason, null));
+                    var code = Retain(FieldAccessor.FieldOf(value)!) ? "publication" : "same-assembly";
+                    rules.Add(new Cpp2CS.Diagnostics.RuleTrace(UnfoldedRule, pending.Address, Cpp2CS.Diagnostics.RewriteStatus.Applied, code, reason, null));
                     return ManagedValues.Map(direct, Visit);
                 }
                 holes.Add(new RecoveryHole(pending.Address, reason));

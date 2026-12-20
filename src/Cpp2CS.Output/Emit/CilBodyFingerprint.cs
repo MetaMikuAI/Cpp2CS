@@ -9,29 +9,42 @@ public static class CilBodyFingerprint
 {
     public static byte[] Describe(MethodDefinition method) => Describe(method, method.Body);
 
-    public static byte[] Describe(MethodDefinition method, MethodBody body)
+    public static byte[] Describe(MethodDefinition method, MethodBody body) => Describe(method, body, null);
+
+    // 调用点的实参属于调用方，只代入一次。成员签名里的形参属于被引用的成员，不能跟着替换。
+    internal static byte[] Describe(MethodDefinition method, MethodBody body, MethodReference? call)
     {
         using var stream = new MemoryStream();
         using var writer = new BinaryWriter(stream, Encoding.UTF8, true);
         var positions = body.Instructions.Select((i, n) => (i, n)).ToDictionary(x => x.i, x => x.n);
         int Position(Instruction? instruction) => instruction is null ? -1 : positions[instruction];
-        void Type(TypeReference type)
+        void Type(TypeReference type, bool bind = true)
         {
             // MemberRef 写盘后不保存泛型形参名字（T 可能读成 !0）；身份是所属种类与位置。
             if (type is GenericParameter parameter)
             {
+                if (bind && call is not null)
+                {
+                    var args = parameter.Type == GenericParameterType.Method
+                        ? (call as GenericInstanceMethod)?.GenericArguments : (call.DeclaringType as GenericInstanceType)?.GenericArguments;
+                    if (args is not null && parameter.Position < args.Count)
+                    {
+                        Type(args[parameter.Position], false);
+                        return;
+                    }
+                }
                 writer.Write("parameter"); writer.Write((int)parameter.Type); writer.Write(parameter.Position);
                 return;
             }
             if (type is TypeSpecification specification)
             {
                 writer.Write(type.GetType().Name);
-                Type(specification.ElementType);
+                Type(specification.ElementType, bind);
                 switch (type)
                 {
                     case GenericInstanceType generic:
                         writer.Write(generic.GenericArguments.Count);
-                        foreach (var argument in generic.GenericArguments) Type(argument);
+                        foreach (var argument in generic.GenericArguments) Type(argument, bind);
                         break;
                     case ArrayType array:
                         writer.Write(array.IsVector); writer.Write(array.Rank);
@@ -43,7 +56,7 @@ public static class CilBodyFingerprint
                             if (dimension.UpperBound is { } upper) writer.Write(upper);
                         }
                         break;
-                    case IModifierType modifier: Type(modifier.ModifierType); break;
+                    case IModifierType modifier: Type(modifier.ModifierType, bind); break;
                     case ByReferenceType or PointerType or PinnedType or SentinelType: break;
                     default: throw new NotSupportedException($"CIL 一致性检查尚不支持类型 {type.GetType()}");
                 }
@@ -74,9 +87,9 @@ public static class CilBodyFingerprint
             writer.Write((int)reference.CallingConvention & ~(int)MethodCallingConvention.Generic);
             writer.Write(reference.GenericParameters.Count);
             Type(reference.DeclaringType);
-            Type(reference.ReturnType);
+            Type(reference.ReturnType, false);
             writer.Write(reference.Parameters.Count);
-            foreach (var parameter in reference.Parameters) Type(parameter.ParameterType);
+            foreach (var parameter in reference.Parameters) Type(parameter.ParameterType, false);
             // 同模块的合成导入使用 MethodDef token；库、入口和 ABI 也是调用身份的一部分。
             var import = (reference as MethodDefinition)?.PInvokeInfo;
             if (import is not null)
@@ -111,7 +124,7 @@ public static class CilBodyFingerprint
                 case VariableDefinition variable: writer.Write(variable.Index); break;
                 case ParameterDefinition parameter: writer.Write(parameter.Index); break;
                 case MethodReference reference: Method(reference); break;
-                case FieldReference field: writer.Write(field.Name); Type(field.DeclaringType); Type(field.FieldType); break;
+                case FieldReference field: writer.Write(field.Name); Type(field.DeclaringType); Type(field.FieldType, false); break;
                 case TypeReference type: Type(type); break;
                 case string text: writer.Write(text); break;
                 case sbyte number: writer.Write(number); break;

@@ -405,8 +405,7 @@ internal sealed partial class BodyBuilder
         && types.Fields(owner).Where(f => !f.Path[0].Equals(field) && self.Contains(f.Bit, f.Width) && fields.Accessible(f.Path[0], f.Path[0].DeclaringType)).Sum(f => f.Width) == self.Width;
 
     /// <summary>
-    /// 按叶子组成结构体值；不可访问的字段由模板层证明构造。证明失败时，不可访问的字段都和调用方在同一程序集，
-    /// 按原生代码逐个写入（源码由主程序集声明的放宽承接）；否则记为洞。
+    /// 按叶子组成结构体值；不可访问的字段由模板层证明构造。同程序集或因发布核对未折回的字段按原生代码逐个写入。
     /// </summary>
     private ManagedValue Composed(DefinitionRef structure, List<(IReadOnlyList<FieldRef> Path, ManagedValue Value)> leaves, ulong address)
     {
@@ -416,10 +415,11 @@ internal sealed partial class BodyBuilder
         var reason = hidden[0].Field.Owner.Assembly == analysis.Method.Method.Owner.Assembly
             ? $"内存 字段 {hidden[0].Field.Owner.FullName}.{hidden[0].Field.Name} 不可直接写入，结构体值按叶子组成"
             : $"内存 字段 {hidden[0].Field.Owner.FullName}.{hidden[0].Field.Name} 对调用方不可访问，结构体值按叶子组成";
-        if (hidden.All(f => f.Field.Owner.Assembly == analysis.Method.Method.Owner.Assembly)
+        if (hidden.All(f => f.Field.Owner.Assembly == analysis.Method.Method.Owner.Assembly || templates.Retain(f))
             && !Inlining.InlineProof.SharedArgument(analysis.Method, [structure, .. leaves.SelectMany(l => l.Path).Select(f => f.DeclaringType)]))
         {
-            unfolded.Add(new Cpp2CS.Diagnostics.RuleTrace(Inlining.InlineProof.UnfoldedRule, address, Cpp2CS.Diagnostics.RewriteStatus.Applied, "same-assembly-leaves", reason, null));
+            var code = hidden.Any(templates.Retain) ? "publication-leaves" : "same-assembly-leaves";
+            unfolded.Add(new Cpp2CS.Diagnostics.RuleTrace(Inlining.InlineProof.UnfoldedRule, address, Cpp2CS.Diagnostics.RewriteStatus.Applied, code, reason, null));
             return new ComposedValue(structure, leaves) { Unfolded = true, Pending = new(address, reason, true) };
         }
         return Hole(address, reason, structure);
@@ -442,7 +442,7 @@ internal sealed partial class BodyBuilder
         {
             var arguments = construction.Arguments.Select((value, i) => value is AddressValue ? value
                 : Coerce(value, construction.Constructor.Concrete(construction.Constructor.Method.Parameters[i].Type), address)).ToArray();
-            return new NewObjectValue(construction.Constructor, arguments) { Transparent = true };
+            return new NewObjectValue(construction.Constructor, arguments) { Transparent = true, ProofBody = construction.Body };
         }
         if (StructUpdate(structure, leaves, address) is { } updated) return updated;
         if (leaves.All(l => l.Path.Count == 1)) return StructInitializer(structure, leaves, address);

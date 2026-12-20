@@ -102,6 +102,31 @@ public class BodyEmitter(Skeleton skeleton, ManagedTypes types, IEmissionTransfo
     public void MarkIllegal(MethodDef method) =>
         new CilBodyWriter(skeleton, types, EmissionPolicy.Recovered, symbols, transforms).MarkIllegal(skeleton.Method(method));
 
+    /// <summary>只核对最终指令仍使用的内联证明。按调用点代入开放定义，比较实际待写出的完整 CIL。</summary>
+    public IEnumerable<ManagedBody> RejectedTemplates(ManagedBody caller, IReadOnlyDictionary<MethodDef, ManagedBody> definitions,
+        Func<ManagedBody, ManagedBody> sourceForm)
+    {
+        if (!passed.Contains((caller, EmissionPolicy.Recovered))) yield break;
+        var context = skeleton.Method(caller.Method.Method);
+        foreach (var instruction in built[(caller, EmissionPolicy.Recovered)].Instructions)
+        {
+            if (!symbols.Proofs.TryGetValue(instruction, out var site)) continue;
+            var proof = site.Template;
+            if (site.Definition == proof.Method.Method && definitions.TryGetValue(site.Definition, out var definition))
+            {
+                var method = skeleton.Method(definition.Method.Method);
+                var actual = built[(definition, EmissionPolicy.Recovered)];
+                var call = (Mono.Cecil.MethodReference)instruction.Operand;
+                var writer = new CilBodyWriter(skeleton, types, EmissionPolicy.Recovered, new(), transforms) { TypeContext = context };
+                var normalized = sourceForm(proof);
+                var template = writer.Build(transforms?.Rewrite(normalized, types) ?? normalized, method);
+                if (CilBodyFingerprint.Describe(method, template).AsSpan().SequenceEqual(CilBodyFingerprint.Describe(method, actual, call)))
+                    continue;
+            }
+            yield return proof;
+        }
+    }
+
     public MethodBody BuildInstance(ManagedBody recovered) =>
         new CilBodyWriter(skeleton, types, EmissionPolicy.Recovered, symbols, transforms).Build(recovered, skeleton.Method(recovered.Method.Method));
 

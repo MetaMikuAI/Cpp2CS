@@ -5,7 +5,7 @@ using Cpp2CS.Ir;
 namespace Cpp2CS.Recovery.Inlining;
 
 /// <summary>已证明的值类型构造；实参的 IL 类型转换由下降完成。</summary>
-internal sealed record ValueConstruction(MethodRef Constructor, IReadOnlyList<ManagedValue> Arguments);
+internal sealed record ValueConstruction(MethodRef Constructor, IReadOnlyList<ManagedValue> Arguments, ManagedBody Body);
 
 /// <summary>
 /// 模板的语义摘要：模板从入口单独执行到底（形参为未知量）得到的各条路径：路径条件、事件、写入、返回值。
@@ -152,7 +152,7 @@ internal sealed class TemplateSummaries(ManagedTypes types, InlineEvidence evide
     // ---- 值类型构造 ----
 
     /// <summary>值类型构造的摘要：新值各叶子的内容（常量、形参或其叶子、经 ref 形参的读取）。</summary>
-    private sealed record ValueConstructor(MethodRef Method, Term[] Leaves, Leaf[] Shape, Interpreter Interpreter);
+    private sealed record ValueConstructor(MethodRef Method, ManagedBody Body, Term[] Leaves, Leaf[] Shape, Interpreter Interpreter);
 
     private readonly Dictionary<DefinitionRef, ValueConstructor[]> valueConstructors = [];
 
@@ -181,7 +181,7 @@ internal sealed class TemplateSummaries(ManagedTypes types, InlineEvidence evide
                 || leaf.Kind == TermKind.Read && leaf.Location.Root == RootKind.Reference && leaf.Location.Args[0].Key is int k && k >= 0
                     && leaf.Location.Args[0].IsAtom(AtomKind.Formal);
             if (!leaves.Where((_, i) => !run.Terms.IsView(structure, i)).All(Simple)) continue;
-            found.Add(new ValueConstructor(method, leaves.ToArray(), interpreter.Leaves(structure), interpreter));
+            found.Add(new ValueConstructor(method, program.Body, leaves.ToArray(), interpreter.Leaves(structure), interpreter));
         }
         return valueConstructors[structure] = found.ToArray();
     }
@@ -226,7 +226,7 @@ internal sealed class TemplateSummaries(ManagedTypes types, InlineEvidence evide
                 else valid = false;
             }
             if (!valid || binding.Any(b => b is null)) continue;
-            return new ValueConstruction(candidate.Method, binding!);
+            return new ValueConstruction(candidate.Method, binding!, candidate.Body);
         }
         return null;
     }

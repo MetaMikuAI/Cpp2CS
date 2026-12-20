@@ -37,26 +37,38 @@ internal static class CoreProfile
         var summaries = guard is null ? new MethodSummaryService(batch.Recovery) : new MethodSummaryService(batch.Recovery, guard);
         for (var i = 0; i < targets.Length; i++) summaries.Seed(selection.Targets[i], targets[i]);
         var dependencies = new List<MethodRecoveryResult>();
-        manifest.Step("dependencies", () =>
+        var recovered = targets.ToDictionary(r => r.Method.Method);
+        var full = request.All && request.Limit == int.MaxValue;
+        var local = full ? null : new LocalBodyCalls(facts, types);
+        int Complete()
         {
-            var full = request.All && request.Limit == int.MaxValue;
-            DependencyClosure.Complete(targets, dependencies, targets.ToDictionary(r => r.Method.Method), summaries,
-                full ? null : new LocalBodyCalls(facts, types).Of);
+            dependencies.Clear();
+            DependencyClosure.Complete(targets, dependencies, recovered, summaries, local is null ? null : local.Of);
             return dependencies.Count;
-        });
+        }
+        manifest.Step("dependencies", Complete);
         var knownMismatch = LoadKnownMismatch(request.KnownMismatch, Log);
-        var results = targets.Concat(dependencies).ToArray();
-        if (knownMismatch.Count > 0)
-            results = results.Select(r => r.Declaration is null && knownMismatch.Contains(r.Entry)
-                ? r with { Body = null, Partial = null, Holes = [new RecoveryHole(r.Entry, "对照不一致")] }
-                : r).ToArray();
-        var dependencyMethods = dependencies.Select(r => r.Method.Method).ToHashSet();
         var skeleton = new Skeleton(facts.Model, types);
-        skeleton.ApplyDeclarations(results);
         var emitter = new BodyEmitter(skeleton, types, diagnostics: request.Options.Diagnostics);
-        var bodies = results.Where(r => r.Body is not null).Select(r => r.Body!);
-        var problems = request.KeepGoing ? emitter.CheckEach(bodies, EmissionPolicy.Recovered) : emitter.Check(bodies, EmissionPolicy.Recovered);
-        DependencyClosure.Validate(results, problems);
+        var proofs = new InlinePublication(batch.Recovery, guard);
+        MethodRecoveryResult[] results;
+        Dictionary<ManagedBody, EmissionProblem> problems;
+        while (true)
+        {
+            results = targets.Concat(dependencies).ToArray();
+            if (knownMismatch.Count > 0)
+                results = results.Select(r => r.Declaration is null && knownMismatch.Contains(r.Entry)
+                    ? r with { Body = null, Partial = null, Holes = [new RecoveryHole(r.Entry, "对照不一致")] }
+                    : r).ToArray();
+            skeleton.ApplyDeclarations(results);
+            var bodies = results.Where(r => r.Body is not null).Select(r => r.Body!);
+            problems = request.KeepGoing ? emitter.CheckEach(bodies, EmissionPolicy.Recovered) : emitter.Check(bodies, EmissionPolicy.Recovered);
+            DependencyClosure.Validate(results, problems);
+            if (!proofs.Retry(results, emitter, problems, recovered)) break;
+            for (var i = 0; i < targets.Length; i++) targets[i] = recovered[targets[i].Method.Method];
+            Complete();
+        }
+        var dependencyMethods = dependencies.Select(r => r.Method.Method).ToHashSet();
         var published = PublishStage.Run(results, dependencyMethods, emitter, problems, request.KeepGoing);
         var marked = request.KeepGoing ? PublishStage.MarkUnrecovered(results, published, emitter) : 0;
         var emitted = published.Emitted;

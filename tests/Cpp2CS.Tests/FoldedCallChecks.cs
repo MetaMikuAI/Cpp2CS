@@ -334,6 +334,7 @@ internal static class FoldedCallChecks
 
         // 由原始 SSA 调用经折叠核对和实际下降进入联合执行。模板里的事件决定哪条祖先假设成立。
         Call? initializer = null;
+        var exclude = false;
         MethodRecoveryResult Recover(bool allocation, bool available, params MethodDef[] candidates)
         {
             var caller = new MethodRef(allocation ? invoke : childCtor, [], []);
@@ -360,7 +361,9 @@ internal static class FoldedCallChecks
                 var initialize = new ManagedCall(0, new(target, self, [], false), null);
                 return new(method, 0, new(method, [new(0, [initialize, new ManagedReturn(4, null)])]), []);
             }
-            return MethodDecompiler.Lower(analysis, f.Types, facts, Template, Template);
+            var method = MethodRef.Open(allocation ? childCtor : parentCtor);
+            var rejected = exclude ? new Dictionary<MethodRef, ManagedBody> { [method] = Template(method)!.Body! } : null;
+            return MethodDecompiler.Lower(analysis, f.Types, facts, Template, Template, rejected);
         }
 
         var chained = Recover(false, true, takeEnum, rootCtor);
@@ -378,6 +381,13 @@ internal static class FoldedCallChecks
             check.True(failed.Body is null && failed.Holes.Count > 0 && failed.Partial?.Blocks.SelectMany(b => b.Statements)
                 .Any(s => s is ManagedCall or ManagedAssignment { Value: NewObjectValue }) == false,
                 "没有构造模板时留洞，部分体也不保留祖先构造");
+
+        exclude = true;
+        foreach (var failed in new[] { Recover(false, true, takeEnum, rootCtor), Recover(true, true, rootCtor, parentCtor) })
+            check.True(failed.Body is null && failed.Holes.Count > 0 && failed.Partial?.Blocks.SelectMany(b => b.Statements)
+                .Any(s => s is ManagedCall or ManagedAssignment { Value: NewObjectValue }) == false,
+                "发布核对排除构造模板后，祖先调用仍只作证明输入");
+        exclude = false;
 
         var parentString = f.AddMethod(parent, ".ctor", ctor, f.Void, 0x0600000c, f.Param("s", f.Types.String));
         var rootInt = f.AddMethod(root, ".ctor", ctor, f.Void, 0x0600000d, f.Param("i", f.Int32));

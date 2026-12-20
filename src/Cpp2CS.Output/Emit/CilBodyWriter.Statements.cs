@@ -95,6 +95,7 @@ internal sealed partial class CilBodyWriter
             case ManagedCall c:
                 var call = Invocation(c.Invocation, out var called);
                 if (c.Inlined) InlineCalls.Add(call, c.Invocation.Method);
+                if (c.ProofBody is { } proof) symbols.Proofs.Add(call, (proof, called.Method));
                 if (c.Result is { } result)
                 {
                     ConvertStack(called.Concrete(called.Method.ReturnType), result.Type);

@@ -51,6 +51,56 @@ internal static class CallFactsChecks
 
         Forwarding(check, root, sealedOwner, direct, receiver);
         DispatchEmission(check);
+        Publication(check);
+    }
+
+    private static void Publication(Assertions check)
+    {
+        var fixture = RuleCheckModel.Build(false);
+        var emitter = new BodyEmitter(fixture.Skeleton, fixture.Types);
+        var target = MethodRef.Open(fixture.Callers["Convert"]);
+        ManagedBody Constant(ulong entry, ulong bits) => new(target,
+            [new(entry, [new ManagedReturn(entry, new ConstantValue(bits, target.Method.ReturnType, 64))])]);
+        var proof = Constant(0, 1);
+        var same = Constant(4, 1);
+        var different = Constant(0, 2);
+        var argument = new ConstantValue(0, target.Method.Parameters[0].Type, 64);
+        var call = new ManagedCall(0, new(target, null, [argument], false), null) { Inlined = true, ProofBody = proof };
+        var caller = new ManagedBody(MethodRef.Open(fixture.Callers["CallRead"]), [new(0, [call, new ManagedReturn(4, null)])]);
+        check.True(emitter.Check([caller, same, different], EmissionPolicy.Recovered).Count == 0, "内联核对使用待写出的完整体");
+        var definitions = new Dictionary<MethodDef, ManagedBody>();
+        bool Rejected() => emitter.RejectedTemplates(caller, definitions, b => b).SingleOrDefault() == proof;
+        check.True(Rejected(), "缺少发布定义时拒绝内联");
+        definitions[target.Method] = same;
+        check.True(!Rejected(), "不同入口写出同体时允许内联");
+        definitions[target.Method] = different;
+        check.True(Rejected(), "入口相同而常量不同时拒绝内联");
+
+        using var module = Mono.Cecil.ModuleDefinition.CreateModule("Tests", Mono.Cecil.ModuleKind.Dll);
+        var owner = new Mono.Cecil.TypeDefinition("Tests", "Container", Mono.Cecil.TypeAttributes.Public);
+        module.Types.Add(owner);
+        owner.GenericParameters.Add(new("T", owner));
+        var method = new Mono.Cecil.MethodDefinition("Read", Mono.Cecil.MethodAttributes.Static, module.TypeSystem.Void);
+        owner.Methods.Add(method);
+        method.GenericParameters.Add(new("U", method));
+        var instance = new Mono.Cecil.GenericInstanceType(owner);
+        instance.GenericArguments.Add(module.TypeSystem.Int32);
+        var reference = new Mono.Cecil.GenericInstanceMethod(new Mono.Cecil.MethodReference("Read", module.TypeSystem.Void, instance));
+        reference.GenericArguments.Add(module.TypeSystem.String);
+        Mono.Cecil.Cil.MethodBody Locals(Mono.Cecil.TypeReference first, Mono.Cecil.TypeReference second)
+        {
+            var body = new Mono.Cecil.Cil.MethodBody(method);
+            body.Variables.Add(new(first));
+            body.Variables.Add(new(new Mono.Cecil.ArrayType(second)));
+            body.Instructions.Add(Mono.Cecil.Cil.Instruction.Create(Mono.Cecil.Cil.OpCodes.Ret));
+            return body;
+        }
+        var open = Locals(owner.GenericParameters[0], method.GenericParameters[0]);
+        var closed = CilBodyFingerprint.Describe(method, open, reference);
+        check.True(closed.SequenceEqual(CilBodyFingerprint.Describe(method, Locals(module.TypeSystem.Int32, module.TypeSystem.String))),
+            "声明类型和方法的同位置形参分别代入，数组元素也代入");
+        check.True(!closed.SequenceEqual(CilBodyFingerprint.Describe(method, Locals(module.TypeSystem.String, module.TypeSystem.Int32))),
+            "形参种类不同不能混用实参");
     }
 
     private static void DispatchEmission(Assertions check)
