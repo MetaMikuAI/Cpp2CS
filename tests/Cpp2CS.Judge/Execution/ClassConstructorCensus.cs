@@ -4,6 +4,30 @@ namespace Cpp2CS.Judge.Execution;
 
 internal static class ClassConstructorCensus
 {
+    // 先完成全部草稿执行。已经证明的类不能改变其余候选的冷态前提。
+    public static IReadOnlySet<TypeDef> InitializedTypes(ProgramFacts facts, ManagedTypes types)
+    {
+        var index = new WorldIndex(facts, types);
+        using var proof = new ClassConstructorProof(index);
+        var initialized = index.EagerTypes.ToHashSet();
+        foreach (var (type, _, result) in Inspect(index, proof))
+            if (result?.Status == ProofStatus.Benign) initialized.Add(type);
+        return initialized;
+    }
+
+    private static IEnumerable<(TypeDef Type, ulong Entry, ConstructorResult? Result)> Inspect(
+        WorldIndex index, ClassConstructorProof proof)
+    {
+        foreach (var type in index.Facts.Model.Types.Where(ClassInitialization.HasClassConstructor))
+        {
+            var methods = type.Methods.Where(m => m.Name == ".cctor").ToArray();
+            var result = index.EagerTypes.Contains(type) ? null
+                : methods.Length == 1 ? proof.Check(methods[0])
+                : new ConstructorResult(ProofStatus.Unsupported, 0, 0, 0, 0, "多个静态构造", "");
+            yield return (type, methods[0].Address, result);
+        }
+    }
+
     public static int Run(string binary, string metadata, string prefix, string? symbols)
     {
         var facts = FactsBuilder.Build(binary, metadata, options: new RecoveryOptions { SymbolsFile = symbols }, derived: null);
@@ -17,17 +41,14 @@ internal static class ClassConstructorCensus
         report.WriteLine(header + "\tassembly\tindex\tresult\tpc\tdetail\tcalls");
         eager.WriteLine("class\tcctor\tassembly\tindex");
         var counts = new Dictionary<ProofStatus, int>();
-        foreach (var type in facts.Model.Types.Where(ClassInitialization.HasClassConstructor))
+        foreach (var (type, entry, result) in Inspect(index, proof))
         {
-            var methods = type.Methods.Where(m => m.Name == ".cctor").ToArray();
-            var key = $"{type.FullName}\t0x{methods[0].Address:x}";
-            if (index.EagerTypes.Contains(type))
+            var key = $"{type.FullName}\t0x{entry:x}";
+            if (result == null)
             {
                 eager.WriteLine($"{key}\t{type.Assembly}\t{type.Index}");
                 continue;
             }
-            var result = methods.Length == 1 ? proof.Check(methods[0])
-                : new ConstructorResult(ProofStatus.Unsupported, 0, 0, 0, 0, "多个静态构造", "");
             var row = $"{key}\t{result.Instructions}\t{result.StaticBytes}\t{result.Objects}";
             if (result.Status == ProofStatus.Benign) benign.WriteLine(row);
             report.WriteLine($"{row}\t{type.Assembly}\t{type.Index}\t{result.Status}\t0x{result.Pc:x}\t{Clean(result.Detail)}\t{Clean(result.Calls)}");

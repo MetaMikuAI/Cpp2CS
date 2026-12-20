@@ -59,6 +59,7 @@ internal static partial class ExecutionCheck
 
         var facts = FactsBuilder.Build(binary, metadata, options: runOptions, derived: null);
         var types = new ManagedTypes(facts.Model, facts.Layouts);
+        var initializedTypes = ClassConstructorCensus.InitializedTypes(facts, types);
         using var product = ProductReader.Load(productDirectory, facts.Model, types);
         List<JudgeCase> cases;
         try
@@ -76,7 +77,7 @@ internal static partial class ExecutionCheck
         Parallel.For(0, chunkCount, new ParallelOptions { MaxDegreeOfParallelism = jobs }, worker =>
         {
             var cecil = new CecilModel(product);
-            var index = new WorldIndex(facts, types);
+            var index = new WorldIndex(facts, types, initializedTypes);
             using var machine = new NativeMachine(facts);
             var interpreter = new CilInterpreter(cecil, index);
             interpreter.SetNoReturn(machine.NoReturn);
