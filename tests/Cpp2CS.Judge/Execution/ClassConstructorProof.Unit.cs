@@ -12,7 +12,27 @@ internal sealed partial class ClassConstructorProof
         var checks = new Assertions();
         proof.CheckArray(checks);
         proof.CheckBarrier(checks);
+        proof.CheckTypes(checks);
         return checks.Finish("静态构造证明");
+    }
+
+    private void CheckTypes(Assertions checks)
+    {
+        var world = new World(index, 1, new Hints([], []), null);
+        side = new NativeSide(world, cpu);
+        world.Active = side;
+        var obj = world.Klass(index.Types.Object);
+        var text = world.Klass(index.Types.String);
+        var address = side.New(index.Types.Object, RuntimeLayout.ObjectHeaderSize);
+        objects.Clear();
+        objects.Add((address, RuntimeLayout.ObjectHeaderSize));
+        checks.Equal(address, TypeCheck(HelperKind.IsInst, address, obj), "相同类型返回原对象");
+        checks.Equal(1UL, TypeCheck(HelperKind.IsAssignableFrom, obj, text), "字符串可赋给对象");
+        checks.Equal(0UL, TypeCheck(HelperKind.IsInst, 0, text), "空引用不匹配");
+        if (TypeCheck(HelperKind.IsInst, address, text) == 0)
+            Helper(new RuntimeHelper(0, HelperKind.Throw, "System.ArrayTypeMismatchException", "类型检查失败", 1));
+        checks.Equal(ProofStatus.Exception, status, "类型检查转入抛出路径时拒绝");
+        status = null;
     }
 
     private void CheckBarrier(Assertions checks)

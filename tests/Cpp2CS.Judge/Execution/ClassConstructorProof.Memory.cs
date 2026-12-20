@@ -173,6 +173,19 @@ internal sealed partial class ClassConstructorProof
         }
     }
 
+    private ulong TypeCheck(HelperKind kind, ulong first, ulong second)
+    {
+        TypeRef Type(ulong pointer) => WorldState.TypeOfKlass(pointer)
+            ?? throw new Unsupported($"类型检查的类指针未登记 0x{pointer:x}");
+        if (kind == HelperKind.IsAssignableFrom)
+            return WorldState.Types.IsAssignable(Type(second), Type(first)) ? 1UL : 0;
+        if (first == 0) return 0;
+        if (!objects.Any(o => o.Address == first)
+            && !slots.Any(s => s.Value == first && Facts.Usages.At(s.Key)?.Usage.Kind == UsageKind.StringLiteral))
+            throw new Unsupported("类型检查对象的来源不明");
+        return WorldState.Types.IsAssignable(side.TypeOf(first), Type(second)) ? first : 0;
+    }
+
     private void Helper(RuntimeHelper helper)
     {
         if (guard != null && helper.Kind != HelperKind.InitMetadata) throw new Unsupported("元数据初始化臂含其他调用");
@@ -202,6 +215,10 @@ internal sealed partial class ClassConstructorProof
                 }
                 return;
             }
+            case HelperKind.IsInst:
+            case HelperKind.IsAssignableFrom:
+                cpu.SetIntResult(TypeCheck(helper.Kind, arg, cpu.GetIntArg(1)));
+                return;
             case HelperKind.WriteBarrier:
                 Barrier(helper.Barrier, cpu.GetIntArg);
                 return;
