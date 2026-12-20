@@ -118,7 +118,7 @@ public sealed class InternalCallImplementations
         }
     }
 
-    private static bool TrySingleJump(CodeFunction function, IMachine machine, out ulong target)
+    internal static bool TrySingleJump(CodeFunction function, IMachine machine, out ulong target)
     {
         target = 0;
         var sawJump = false;

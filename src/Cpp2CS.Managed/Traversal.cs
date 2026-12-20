@@ -4,6 +4,23 @@ namespace Cpp2CS.Managed;
 /// <summary>托管值的直接子项。</summary>
 public static class ManagedValues
 {
+    /// <summary>尚未由内联证明覆盖的调用及其所在语句，含表达式中的构造和静态调用。</summary>
+    internal static IEnumerable<(ulong Site, MethodRef Method)> BoundCalls(ManagedBody body)
+    {
+        foreach (var statement in body.Blocks.SelectMany(b => b.Statements))
+        {
+            if (statement is ManagedCall { Inlined: false } call)
+                yield return (call.Address, call.Invocation.Method);
+            var values = Of(statement).Concat(CopiedValues(statement));
+            if (statement is ManagedStore store) values = values.Append(store.Target);
+            foreach (var value in values.SelectMany(Walk))
+                if (value is NewObjectValue { Transparent: false } created)
+                    yield return (statement.Address, created.Constructor);
+                else if (value is StaticCallValue { Inlined: false } factory)
+                    yield return (statement.Address, factory.Method);
+        }
+    }
+
     public static IEnumerable<ManagedValue> Children(ManagedValue value) => value switch
     {
         FieldValue f => [f.Receiver],

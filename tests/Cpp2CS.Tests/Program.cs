@@ -11,6 +11,7 @@ internal static class Program
             ["check-models", var binary, var metadata, var cache] => ArchitectureChecks.Run(binary, metadata, cache),
             ["check-layouts"] => LayoutTableChecks.Run(),
             ["check-contracts"] => ContractChecks.Run(),
+            ["check-dependencies"] => DependencyChecks.Run(),
             _ => Usage(),
         };
     }
@@ -20,6 +21,7 @@ internal static class Program
         Console.Error.WriteLine("用法: Cpp2CS.Tests check-models <libil2cpp.so> <global-metadata.dat> <事实缓存>");
         Console.Error.WriteLine("      Cpp2CS.Tests check-layouts");
         Console.Error.WriteLine("      Cpp2CS.Tests check-contracts");
+        Console.Error.WriteLine("      Cpp2CS.Tests check-dependencies");
         return 2;
     }
 }

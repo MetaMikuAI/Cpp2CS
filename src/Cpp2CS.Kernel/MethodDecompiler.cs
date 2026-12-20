@@ -170,6 +170,8 @@ public sealed class MethodDecompiler
     {
         var formed = ControlForm(result);
         if (formed.Body is not { } body) return formed;
+        if (result.Body is { } original && !ReferenceEquals(body, original))
+            formed = formed with { CallsBeforeSourceForm = ManagedValues.BoundCalls(original).ToArray() };
         var shared = SharedValues.Run(body, types, out var extracted);
         return extracted == 0 ? formed
             : formed with { Body = shared, Rules = [.. formed.Rules, new RuleTrace("shared.values", formed.Entry, RewriteStatus.Applied, "extracted", null, null)] };

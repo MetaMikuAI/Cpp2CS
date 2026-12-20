@@ -39,7 +39,9 @@ internal static class CoreProfile
         var dependencies = new List<MethodRecoveryResult>();
         manifest.Step("dependencies", () =>
         {
-            DependencyClosure.Complete(targets, dependencies, targets.ToDictionary(r => r.Method.Method), summaries);
+            var full = request.All && request.Limit == int.MaxValue;
+            DependencyClosure.Complete(targets, dependencies, targets.ToDictionary(r => r.Method.Method), summaries,
+                full ? null : new LocalBodyCalls(facts, types).Of);
             return dependencies.Count;
         });
         var knownMismatch = LoadKnownMismatch(request.KnownMismatch, Log);

@@ -15,6 +15,8 @@ public sealed record MethodRecoveryResult(MethodRef Method, ulong Entry, Managed
     public IReadOnlyList<Cpp2CS.Diagnostics.AnalysisStep> Analyses { get; init; } = [];
     public IReadOnlyList<Cpp2CS.Diagnostics.RuleTrace> Rules { get; init; } = [];
     public IReadOnlyList<Cpp2CS.Managed.CallResolution> Calls { get; init; } = [];
+    /// <summary>源码形态重组前的调用点。语句合并或移动后，语句地址不再标识全部原生调用。</summary>
+    internal IReadOnlyList<(ulong Site, MethodRef Method)>? CallsBeforeSourceForm { get; init; }
     /// <summary>方法中至少有一处可达调用经代码折叠多候选按（程序集名，token）升序选中。</summary>
     public bool HasAmbiguousFoldedCall { get; init; }
     /// <summary>L2 的拒绝记录与未消化的运行时痕迹，用于归因方法的洞。</summary>

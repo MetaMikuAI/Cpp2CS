@@ -47,7 +47,27 @@ public sealed class MethodEntries
 
     private ulong Lookup(MethodRef method) =>
         addresses.TryGetValue((method, NativeBindings.Key(method)), out var address)
-        || Shared(method) is { } shared && addresses.TryGetValue((shared, NativeBindings.Key(shared)), out address) ? address : 0;
+        || Shared(method, types) is { } shared && addresses.TryGetValue((shared, NativeBindings.Key(shared)), out address) ? address : 0;
+
+    /// <summary>调用可以指向任一登记入口，不能只与恢复定义时选中的见证地址比较。</summary>
+    internal static bool IsRegisteredTarget(MethodRef method, ulong target, ManagedTypes types,
+        Registrations registrations, Func<ulong, ulong?> jump)
+    {
+        var instance = method.IsClosed ? method : Witnessed(method) ?? method;
+        var shared = Shared(instance, types);
+        HashSet<ulong>? visited = null;
+        while (target != 0)
+        {
+            if (instance.TypeArguments.Count == 0 && instance.MethodArguments.Count == 0 && instance.Method.Address == target)
+                return true;
+            foreach (var entry in registrations.At(target))
+                if (entry.Kind is EntryKind.Method or EntryKind.GenericMethod && entry.Method is { } candidate
+                    && (candidate.Equals(instance) || candidate.Equals(shared))) return true;
+            if (jump(target) is not { } next || !(visited ??= []).Add(target)) break;
+            target = next;
+        }
+        return false;
+    }
 
     /// <summary>
     /// 实参里绑定了原生布局的泛型参数换成布局类型：调用方由某个实例的原生代码恢复时，内联进来的被调方法也是这个实例的代码。
@@ -66,7 +86,7 @@ public sealed class MethodEntries
         };
     }
 
-    private MethodRef? Shared(MethodRef method)
+    private static MethodRef? Shared(MethodRef method, ManagedTypes types)
     {
         var shared = method with { TypeArguments = method.TypeArguments.Select(types.SharedGenericArgument).ToArray(), MethodArguments = method.MethodArguments.Select(types.SharedGenericArgument).ToArray() };
         return shared.Equals(method) ? null : shared;
