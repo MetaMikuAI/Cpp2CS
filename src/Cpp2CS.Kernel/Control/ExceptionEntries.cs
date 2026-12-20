@@ -1,4 +1,5 @@
 using Cpp2CS.Ir;
+using Cpp2CS.Recovery.Effects;
 
 namespace Cpp2CS.Recovery.Control;
 
@@ -15,6 +16,81 @@ internal static class ExceptionEntries
 
     /// <summary>这个地址是分派块。其他步骤新建的块用不同的高位。</summary>
     public static bool IsDispatch(ulong address) => address >> 62 == 2;
+
+    /// <summary>异常边的值要在受保护的操作之前就绪。分配等调用下降为表达式后仍有原来的调用位置。</summary>
+    internal static int ArrivalIndex(Block block, List<ManagedStatement> statements)
+    {
+        if (block.Statements.OfType<Call>().LastOrDefault() is { } call)
+        {
+            var at = statements.FindIndex(s => s.Address == call.Address && ManagedEffects.Statement(s).MayThrow);
+            if (at >= 0) return at;
+        }
+        return statements.FindLastIndex(s => s is ManagedCall or ManagedCheck or ManagedThrow);
+    }
+
+    /// <summary>
+    /// 共同支配者扩入 try 的前缀可能在处理体所需的局部赋值之前抛出。将这段前缀留在 try 外，
+    /// 不跨越原生异常边或嵌套区域。块内切开时只添顺序边，仍由入口分派处理跨界的跳转。
+    /// </summary>
+    internal static ManagedBody TrimPrefix(ManagedBody body, IReadOnlyDictionary<ulong, Block> native)
+    {
+        var code = body.Blocks.ToDictionary(b => b.Address);
+        var fresh = 1UL << 60;
+        foreach (var handler in body.Regions.Select(r => r.HandlerEntry).ToArray())
+        {
+            var region = body.Regions.Single(r => r.HandlerEntry == handler);
+            var nested = body.Regions.Where(r => region.Try.Contains(r.HandlerEntry)).SelectMany(r => r.Try.Concat(r.Handler)).ToHashSet();
+            var last = -1;
+            var split = 0;
+            for (var i = 0; i < region.Try.Count; i++)
+            {
+                var address = region.Try[i];
+                if (nested.Contains(address) || !native.TryGetValue(address, out var origin)) break;
+                var statements = code[address].Statements;
+                var end = statements.Count;
+                if (origin.Handler is not null)
+                {
+                    var site = origin.Statements.OfType<Call>().FirstOrDefault()?.Address ?? origin.Statements.LastOrDefault()?.Address;
+                    if (site is null) break;
+                    var prefix = origin.Statements.TakeWhile(s => s.Address != site).Select(s => s.Address).ToHashSet();
+                    end = 0;
+                    while (end < statements.Count && prefix.Contains(statements[end].Address)) end++;
+                }
+                for (var j = 0; j < end; j++)
+                    if (ManagedEffects.Statement(statements[j]).MayThrow) (last, split) = (i, j + 1);
+                if (origin.Handler is not null) break;
+            }
+            if (last < 0) continue;
+            var block = code[region.Try[last]];
+            if (split == block.Statements.Count)
+            {
+                if (last + 1 == region.Try.Count) continue;
+                body = body with { Regions = body.Regions.Select(r => r == region ? r with { Try = r.Try.Skip(last + 1).ToArray() } : r).ToArray() };
+                continue;
+            }
+            while (code.ContainsKey(fresh)) fresh++;
+            var tail = new ManagedBlock(fresh++, block.Statements.Skip(split).ToArray());
+            var head = new ManagedBlock(block.Address, [.. block.Statements.Take(split), new ManagedJump(tail.Statements[0].Address, new(tail.Address, []))]);
+            var blocks = body.Blocks.ToList();
+            var at = blocks.IndexOf(block);
+            blocks[at] = head;
+            blocks.Insert(at + 1, tail);
+            code[head.Address] = head;
+            code.Add(tail.Address, tail);
+            IReadOnlyList<ulong> Extend(IReadOnlyList<ulong> list)
+            {
+                var position = list.ToList().IndexOf(block.Address);
+                return position < 0 ? list : [.. list.Take(position + 1), tail.Address, .. list.Skip(position + 1)];
+            }
+            body = body with
+            {
+                Blocks = blocks,
+                Regions = body.Regions.Select(r => r == region ? r with { Try = [tail.Address, .. r.Try.Skip(last + 1)] }
+                    : r with { Try = Extend(r.Try), Handler = Extend(r.Handler) }).ToArray(),
+            };
+        }
+        return body;
+    }
 
     public static ManagedBody Run(ManagedBody body, Func<LocalValue> newLocal)
     {
@@ -62,6 +138,7 @@ internal static class ExceptionEntries
         return body with
         {
             Blocks = blocks,
+            EntryDefaults = members.Contains(method) ? [.. body.EntryDefaults, index.Variable] : body.EntryDefaults,
             Regions = body.Regions.Select(r => r with { Try = Extend(r.Try), Handler = Extend(r.Handler) }).ToArray(),
         };
     }

@@ -61,6 +61,7 @@ internal static class ArchitectureChecks
         SharedValueModel(checks, facts, types);
         FrameForwards(checks, facts);
         ExceptionShapes(checks, types);
+        ControlFlowChecks.Run(checks, types);
         PlatformInvokeDeclarations(checks, facts, types);
         StackBoxes(checks, facts, types);
         ExceptionStacks(checks, facts);

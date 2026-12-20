@@ -14,5 +14,7 @@ public sealed record ManagedRegion(IReadOnlyList<ulong> Try, ulong HandlerEntry,
 }
 public sealed record ManagedBody(MethodRef Method, IReadOnlyList<ManagedBlock> Blocks)
 {
+    internal IReadOnlyList<Variable> EntryDefaults { get; init; } = [];
+    internal EdgeTrace? Trace { get; init; }
     public IReadOnlyList<ManagedRegion> Regions { get; init; } = [];
 }

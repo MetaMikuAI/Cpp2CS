@@ -34,6 +34,7 @@ public static class JoinCopies
         if (body.Method.Method.Name == "MoveNext" || body.Blocks.Count > BlockLimit) return body;
         var compacted = Compact(body);
         if (compacted is not null) body = compacted;
+        body.Trace?.Managed("compact", body);
         for (var pass = 0; pass < FallbackLimit; pass++)
         {
             var next = Fallback(body);

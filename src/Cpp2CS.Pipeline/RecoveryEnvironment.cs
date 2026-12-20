@@ -13,6 +13,7 @@ internal static class RecoveryEnvironment
             Emit = Environment.GetEnvironmentVariable("CPP2CS_EMIT_DEBUG") == "1",
             Exceptions = Environment.GetEnvironmentVariable("CPP2CS_EH_DEBUG") == "1",
             SourceDump = Environment.GetEnvironmentVariable("CPP2CS_SOURCE_DUMP"),
+            EdgeTrace = Entries(Environment.GetEnvironmentVariable("CPP2CS_EDGE_TRACE")),
             Frames = Entries(Environment.GetEnvironmentVariable("CPP2CS_FRAME_DEBUG")),
             Typing = Entries(Environment.GetEnvironmentVariable("CPP2CS_TYPING_TRACE")),
             Sink = new ConsoleSink(),

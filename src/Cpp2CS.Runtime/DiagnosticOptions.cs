@@ -9,6 +9,7 @@ public interface IDiagnosticSink
 
 public sealed record DiagnosticOptions
 {
+    [JsonIgnore] public IReadOnlySet<ulong> EdgeTrace { get; init; } = new HashSet<ulong>();
     public bool Emit { get; init; }
     public bool Exceptions { get; init; }
     public string? SourceDump { get; init; }

@@ -35,6 +35,8 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
         if (blockAddresses.Count != recovered.Blocks.Count) return new(EmissionProblemKind.Unsupported, "控制流 块地址重复，无法唯一确定跳转标签");
         foreach (var edge in recovered.Blocks.SelectMany(b => b.Statements).SelectMany(ManagedValues.Edges))
             if (!blockAddresses.Contains(edge.Target)) return new(EmissionProblemKind.Unsupported, $"控制流 跳转目标 0x{edge.Target:x} 不在方法体中");
+        if (Managed.Analysis.LocalDefinitions.Check(recovered) is { } missing)
+            return new(EmissionProblemKind.ControlFlow, missing);
         if (methodContext.Method.Name == ".ctor" && !methodContext.Method.IsStatic && !methodContext.Method.Owner.IsValueType)
         {
             if (ConstructorInitialization.Check(recovered, out _) is { } initializationProblem) return new(EmissionProblemKind.Constructor, initializationProblem);

@@ -21,6 +21,7 @@ namespace Cpp2CS.Recovery;
 public sealed record MethodAnalysis(MethodRef Method, ulong Entry, MachineSignature Signature, MachineFunction Function,
     IdiomResult Idioms, MemoryLayout Memory, ValueModel Values)
 {
+    internal EdgeTrace? Trace { get; init; }
     internal MethodEnvironment Environment { get; init; } = null!;
     /// <summary>路径拆分复制的合流块数。</summary>
     public int Splits { get; init; }
@@ -146,7 +147,9 @@ public sealed class MethodDecompiler
         var lowered = BodyBuilder.Build(analysis, oracle, uses, fields, templates);
         if (lowered.Body is null) return new(analysis.Method, analysis.Entry, null, lowered.Holes);
         var recovered = templates.Run(lowered.Body, lowered.Constructions, lowered.NextLocal);
+        analysis.Trace?.Managed("inline", recovered.Body);
         var body = ReferenceViews.Run(LeafCopies.Run(LocalCoalescing.Run(recovered.Body), types), types);
+        analysis.Trace?.Managed("locals", body);
         var holes = lowered.Holes.Concat(recovered.Holes).DistinctBy(h => (h.Address, h.Reason)).ToArray();
         var unfolded = lowered.Unfolded.Concat(recovered.Rules).ToArray();
         return holes.Length == 0
@@ -173,6 +176,7 @@ public sealed class MethodDecompiler
         if (result.Body is { } original && !ReferenceEquals(body, original))
             formed = formed with { CallsBeforeSourceForm = ManagedValues.BoundCalls(original).ToArray() };
         var shared = SharedValues.Run(body, types, out var extracted);
+        body.Trace?.Managed("shared", shared);
         return extracted == 0 ? formed
             : formed with { Body = shared, Rules = [.. formed.Rules, new RuleTrace("shared.values", formed.Entry, RewriteStatus.Applied, "extracted", null, null)] };
     }
@@ -187,7 +191,9 @@ public sealed class MethodDecompiler
         form = IteratorForms.Run(form, types.Boolean, method => Summary(method)?.Body, out rejected);
         if (rejected is null)
         {
+            body.Trace?.Managed("forms", form);
             var joined = JoinCopies.Run(form, out var rewrites);
+            body.Trace?.Managed("join", joined);
             return rewrites == 0 ? result with { Body = joined }
                 : result with { Body = joined, Rules = [.. result.Rules, new RuleTrace("join.copies", result.Entry, RewriteStatus.Applied, "copied", null, null)] };
         }
@@ -281,7 +287,11 @@ public sealed class MethodDecompiler
         if (!lifted.Succeeded)
             return RecoveryDiagnostics.Fail(entry, $"提升 {lifted.Errors[0]}", rule: "Prepare");
         var function = lifted.Function;
+        var diagnostics = facts.Options.Diagnostics;
+        var trace = diagnostics.EdgeTrace.Contains(entry) ? new EdgeTrace(diagnostics, entry) : null;
+        trace?.Machine("lift", function);
         var idioms = rewriter.Run(function);
+        trace?.Machine("idioms", function);
         if (idioms.Errors.Count > 0)
             return RecoveryDiagnostics.Fail(entry, $"L2 {idioms.Errors[0]}", rule: "Prepare");
         GenericContext.Instantiate(function, method);
@@ -289,8 +299,13 @@ public sealed class MethodDecompiler
             ? native.CleanupThunk(address, method.Method.Owner) : null, abi.Convention);
         ExceptionNormalization.Run(function, facts.Exceptions, facts.ExceptionWrapperWithoutDestructor);
         var environment = new MethodEnvironment(method, signature, shapes);
+        trace?.Machine("normalize", function);
+        var successors = new NativeSuccessors(function);
         var splits = PathSplitting.Run(function, f => ValueModel.Build(f, environment),
-            v => new TypeOracle(types, facts, method, environment.Shape, v), lifter.Calls, lifter.Machine.Convention.StackPointer, rewriter.RecognizeSplitTypeChecks);
+            v => new TypeOracle(types, facts, method, environment.Shape, v), lifter.Calls, lifter.Machine.Convention.StackPointer, successors.Labels, rewriter.RecognizeSplitTypeChecks, trace);
+        trace?.Machine("split", function);
+        if (successors.CheckSplit(function) is { } mismatch)
+            return RecoveryDiagnostics.Fail(mismatch.Address, mismatch.Reason, rule: "ControlFlow");
         CheckedClassValues.RefineSyntheticCasts(function);
         InvokerCallsPass.AfterSplitting(function, method, rewriter);
         // 分派在内存提升之前解析，使经指针的调用效果有签名可依。
@@ -356,6 +371,7 @@ public sealed class MethodDecompiler
             }
             foreach (var (site, target) in discovered) targets.Add(site, target);
         }
+        trace?.Machine("promote", function);
         while (OnceGuardsPass.AfterPromotion(function, method, rewriter))
         {
             var errors = Cpp2CS.Machine.Ssa.Lowering.Cleanup(function);
@@ -374,7 +390,9 @@ public sealed class MethodDecompiler
             var errors = Cpp2CS.Machine.Ssa.Lowering.Cleanup(function);
             if (errors.Count > 0) return RecoveryDiagnostics.Fail(entry, $"L2 {errors[0]}", rule: "StackGuard");
         }
+        trace?.Machine("stack", function);
         ExceptionNormalization.Run(function, facts.Exceptions, facts.ExceptionWrapperWithoutDestructor);
+        trace?.Machine("handlers", function);
         environment.Layout = layout;
         var values = ValueModel.Build(function, environment);
         var oracle = new TypeOracle(types, facts, method, environment.Shape, values, layout);
@@ -391,6 +409,7 @@ public sealed class MethodDecompiler
         {
             Environment = environment,
             Splits = splits,
+            Trace = trace,
             FoldedCalls = foldedCalls,
         };
     }
