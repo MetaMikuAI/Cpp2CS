@@ -1,4 +1,5 @@
 using Iced.Intel;
+using IR = Cpp2CS.Ir;
 
 namespace Cpp2CS.Judge.Execution;
 
@@ -10,7 +11,25 @@ internal sealed partial class ClassConstructorProof
     private readonly Dictionary<ulong, byte[]> initializers = [];
     private readonly HashSet<ulong> written = [];
     private readonly Dictionary<ulong, ulong> slots = [];
-    private (ulong Address, ulong Store, int Initializations)? guard;
+    private MetadataGuard? guard;
+
+    private sealed class MetadataGuard(ulong address, ulong branch, ulong store)
+    {
+        public ulong Address => address;
+        public ulong Branch => branch;
+        public ulong Store => store;
+        public int Initializations;
+        public List<GuardLoad> Loads { get; } = [];
+    }
+
+    public readonly record struct GuardLoad(ulong Pc, ulong Address, int Size)
+    {
+        public bool Overlaps(ulong start, ulong length) =>
+            Address <= start ? start - Address < (ulong)Size : Address - start < length;
+    }
+
+    public event Action<GuardLoad>? ObservedGuardLoad;
+
     private TypeRef? coldCheck;
 
     internal static bool Inside(ulong address, int width, ulong start, ulong length) =>
@@ -28,6 +47,19 @@ internal sealed partial class ClassConstructorProof
 
     private void Access(ulong address, int size, bool write, long value)
     {
+        if (guard is { } pending && pc < pending.Branch && status == null)
+        {
+            if (write) Reject(ProofStatus.ExternalWrite, "元数据守卫分支前写内存");
+            else
+            {
+                var load = new GuardLoad(pc, address, size);
+                ObservedGuardLoad?.Invoke(load);
+                if (load.Overlaps(pending.Address, 1))
+                    Reject(ProofStatus.ExternalRead, $"分支前加载 0x{address:x}+{size} 与标志 0x{pending.Address:x} 重叠");
+                pending.Loads.Add(load);
+                // 继续按普通访问核对来源，冷臂的槽地址要等实际调用时才能核对。
+            }
+        }
         if (Inside(address, size, World.StackBase, World.StackSize)) return;
         if (Inside(address, size, statics.Address, statics.Size))
         {
@@ -55,9 +87,9 @@ internal sealed partial class ClassConstructorProof
         {
             if (Readable(address, size)) return;
             if (size == 1 && guard == null && Image.SectionAt(address) is { Writable: true, Executable: false }
-                && side.ReadValue(address, 1) == 0 && GuardStore() is { } store)
+                && side.ReadValue(address, 1) == 0 && FindGuard(address) is { } found)
             {
-                guard = (address, store, 0);
+                guard = found;
                 return;
             }
         }
@@ -84,24 +116,46 @@ internal sealed partial class ClassConstructorProof
         return !section.Writable || Image.RelroRanges.Any(r => Inside(address, size, r.Address, r.Size));
     }
 
-    private static bool GuardRegisterOperation(uint word, int flag)
+    // 只解码当前机器指令，不使用函数分析或传播结果。加载的地址和宽度由访存回调提供。
+    private static bool GuardOperation(List<IR.Stmt> effects, IR.Storage flag) =>
+        effects.Count > 0 && effects.All(effect => effect is IR.Assign assignment
+            && assignment.Target.Bank is IR.Bank.Gpr or IR.Bank.Vec or IR.Bank.Flags or IR.Bank.Temp
+            && assignment.Target != flag
+            && !IR.ExprMap.Walk(assignment.Value).Any(e =>
+                e is IR.Unknown or IR.Intrinsic || e is IR.Read read && read.Storage == flag));
+
+    private static bool GuardOperation(ulong site, uint word, int flag)
     {
         if (word == A64.Nop) return true;
-        if (A64.Rd(word) == flag) return false;
-        // 只接收整数寄存器运算，且标志值不得被另作他用。
-        if (A64.IsAdrp(word) || A64.IsAdr(word) || (word & 0x1f800000) == 0x12800000) return true;
-        if (A64.Rn(word) == flag) return false;
-        if ((word & 0x1f800000) is 0x11000000 or 0x12000000 or 0x13000000) return true;
-        return (word & 0x1f000000) is 0x0a000000 or 0x0b000000 && ((word >> 16) & 31) != flag;
+        List<IR.Stmt> effects = [];
+        Arm64Lifter.Lift(site, word, effects);
+        return GuardOperation(effects, IR.Storage.Gpr(flag));
     }
 
-    private static bool GuardRegisterOperation(in Instruction ins) =>
-        ins.FlowControl == FlowControl.Next && ins.RflagsModified == 0
-        && ins.Mnemonic is Mnemonic.Mov or Mnemonic.Movsx or Mnemonic.Movzx or Mnemonic.Movsxd or Mnemonic.Not or Mnemonic.Xchg
-        && ins.Op0Kind == OpKind.Register && (ins.OpCount == 1 || ins.Op1Kind == OpKind.Register);
+    private static bool GuardOperation(in Instruction ins)
+    {
+        if (ins.FlowControl != FlowControl.Next || ins.RflagsModified != 0 || ins.RflagsRead != 0) return false;
+        List<IR.Stmt> effects = [];
+        Front.X64.X64Lifter.Lift(ins, effects);
+        return GuardOperation(effects, IR.Storage.Flags);
+    }
+
+    private bool CheckGuardSlot(ulong slot)
+    {
+        if (guard == null) return true;
+        foreach (var load in guard.Loads)
+        {
+            if (!load.Overlaps(slot, 8)) continue;
+            pc = load.Pc;
+            Reject(ProofStatus.ExternalRead, $"分支前加载 0x{load.Address:x}+{load.Size} 与冷臂槽 0x{slot:x} 重叠");
+            return false;
+        }
+        guard.Initializations++;
+        return true;
+    }
 
     // 只承认跳过整段槽发布的字节守卫。实际冷臂还须逐次核对槽、写回值和写回地址。
-    private ulong? GuardStore()
+    private MetadataGuard? FindGuard(ulong address)
     {
         var body = frames.Peek().Body;
         if (Arm)
@@ -125,9 +179,9 @@ internal sealed partial class ClassConstructorProof
                         if (!A64.IsBl(op) || Facts.Helpers.FrozenAt(A64.Imm26Target(op, site))?.Kind != HelperKind.InitMetadata)
                             return null;
                     }
-                    return end - 4;
+                    return new(address, p, end - 4);
                 }
-                if (!GuardRegisterOperation(w, A64.Rd(load))) break;
+                if (!GuardOperation(p, w, A64.Rd(load))) break;
             }
             return null;
         }
@@ -135,7 +189,7 @@ internal sealed partial class ClassConstructorProof
         if (cmp.Mnemonic != Mnemonic.Cmp || !cmp.IsIPRelativeMemoryOperand || cmp.Op1Kind != OpKind.Immediate8 || cmp.Immediate8 != 0
             || cmp.NextIP >= body.End) return null;
         var branch = Decode(cmp.NextIP);
-        while (GuardRegisterOperation(branch) && branch.NextIP < body.End)
+        while (branch.NextIP < body.End && GuardOperation(branch))
             branch = Decode(branch.NextIP);
         if (branch.Mnemonic != Mnemonic.Jne || branch.NearBranchTarget > body.End) return null;
         for (var p = branch.NextIP; p < branch.NearBranchTarget;)
@@ -143,7 +197,7 @@ internal sealed partial class ClassConstructorProof
             var ins = Decode(p);
             if (ins.NextIP == branch.NearBranchTarget && ins.Mnemonic == Mnemonic.Mov
                 && ins.IsIPRelativeMemoryOperand && ins.IPRelativeMemoryAddress == cmp.IPRelativeMemoryAddress
-                && ins.Op1Kind == OpKind.Immediate8 && ins.Immediate8 == 1) return p;
+                && ins.Op1Kind == OpKind.Immediate8 && ins.Immediate8 == 1) return new(address, branch.IP, p);
             if (!(ins.Mnemonic == Mnemonic.Lea && ins.IsIPRelativeMemoryOperand)
                 && !(ins.FlowControl == FlowControl.Call && Facts.Helpers.FrozenAt(ins.NearBranchTarget)?.Kind == HelperKind.InitMetadata))
                 return null;
@@ -210,6 +264,7 @@ internal sealed partial class ClassConstructorProof
             case HelperKind.InitMetadata:
             {
                 var slot = Facts.Usages.At(arg) ?? throw new Unsupported($"未登记槽 0x{arg:x}");
+                if (!CheckGuardSlot(arg)) return;
                 if (!slots.TryGetValue(arg, out var word))
                 {
                     word = WorldState.SlotValue(slot.Usage);
@@ -220,7 +275,6 @@ internal sealed partial class ClassConstructorProof
                     if (slot.Usage is { Kind: UsageKind.FieldInfo, Value: FieldRef { Field.InitialValue: { } data } })
                         initializers[word] = data;
                 }
-                if (guard is { } g) guard = (g.Address, g.Store, g.Initializations + 1);
                 if (helper.ReturnsInitializedMetadata || cpu.ReturnsMetadataValue(helper.Address)) cpu.SetIntResult(word);
                 if (calls.Count < 32)
                 {

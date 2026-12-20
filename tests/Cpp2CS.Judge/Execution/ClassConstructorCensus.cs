@@ -36,6 +36,10 @@ internal static class ClassConstructorCensus
         using var report = File.CreateText(prefix + ".census.tsv");
         using var benign = File.CreateText(prefix + ".benign.tsv");
         using var eager = File.CreateText(prefix + ".eager.tsv");
+        using var loads = File.CreateText(prefix + ".loads.tsv");
+        loads.WriteLine("index\tpc\taddress\tsize\tsection");
+        var reads = new List<ClassConstructorProof.GuardLoad>();
+        proof.ObservedGuardLoad += reads.Add;
         const string header = "class\tcctor\tinstructions\tstaticBytes\tobjects";
         benign.WriteLine(header);
         report.WriteLine(header + "\tassembly\tindex\tresult\tpc\tdetail\tcalls");
@@ -49,6 +53,12 @@ internal static class ClassConstructorCensus
                 eager.WriteLine($"{key}\t{type.Assembly}\t{type.Index}");
                 continue;
             }
+            foreach (var read in reads)
+            {
+                var section = facts.Model.Image.SectionAt(read.Address);
+                loads.WriteLine($"{type.Index}\t0x{read.Pc:x}\t0x{read.Address:x}\t{read.Size}\t{section?.Name}");
+            }
+            reads.Clear();
             var row = $"{key}\t{result.Instructions}\t{result.StaticBytes}\t{result.Objects}";
             if (result.Status == ProofStatus.Benign) benign.WriteLine(row);
             report.WriteLine($"{row}\t{type.Assembly}\t{type.Index}\t{result.Status}\t0x{result.Pc:x}\t{Clean(result.Detail)}\t{Clean(result.Calls)}");

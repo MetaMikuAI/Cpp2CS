@@ -1,4 +1,5 @@
 using Cpp2CS.Input;
+using Iced.Intel;
 
 namespace Cpp2CS.Judge.Execution;
 
@@ -13,12 +14,48 @@ internal sealed partial class ClassConstructorProof
         proof.CheckArray(checks);
         proof.CheckBarrier(checks);
         proof.CheckTypes(checks);
+        proof.CheckGuard(checks);
         proof.CheckFold(checks);
-        checks.True(GuardRegisterOperation(0xaa0103f4, 8), "守卫可夹寄存器复制");
-        checks.True(!GuardRegisterOperation(0xf9400014, 8), "守卫不可夹加载");
-        checks.True(!GuardRegisterOperation(0x94000000, 8), "守卫不可夹调用");
-        checks.True(!GuardRegisterOperation(0xaa0103e8, 8), "不可改写标志寄存器");
         return checks.Finish("静态构造证明");
+    }
+
+    private void CheckGuard(Assertions checks)
+    {
+        static bool X64(params byte[] bytes) =>
+            GuardOperation(Decoder.Create(64, new ByteArrayCodeReader(bytes), 0UL).Decode());
+
+        checks.True(GuardOperation(0, 0xaa0103f4, 8), "守卫可夹寄存器复制");
+        checks.True(!GuardOperation(0, 0x94000000, 8), "守卫不可夹调用");
+        checks.True(!GuardOperation(0, 0xaa0103e8, 8), "不可改写标志寄存器");
+        checks.True(!GuardOperation(0, 0xf9400008, 8), "加载不可覆盖标志寄存器");
+        checks.True(!GuardOperation(0, 0xf9000014, 8) && !X64(0x48, 0x89, 0x01), "拒绝分支前写内存");
+        checks.True(!X64(0x48, 0x83, 0xc0, 0x01), "拒绝改写条件码");
+
+        // 先将槽设为可读，以区分访存权限与冷臂的读写冲突。
+        var flag = World.RuntimeBase + 32;
+        var slot = flag + 16;
+        slots.Add(slot, 1);
+        guard = new(flag, 8, 20);
+        pc = 4;
+        Access(slot, 8, false, 0);
+        pc = 12;
+        checks.True(status == null && CheckGuardSlot(slot + 8) && !CheckGuardSlot(slot)
+            && status == ProofStatus.ExternalRead && pc == 4, "拒绝加载冷臂第二个槽，定位到加载");
+        status = null;
+        guard = new(flag, 8, 20);
+        pc = 4;
+        Access(flag - 4, 8, false, 0);
+        checks.Equal(ProofStatus.ExternalRead, status, "拒绝加载范围覆盖标志字节");
+        status = null;
+        guard = new(flag, 8, 20);
+        Access(slot, 8, false, 0);
+        pc = 12;
+        checks.True(GuardOperation(4, 0xf9400014, 8) && X64(0x48, 0x8b, 0x01)
+            && CheckGuardSlot(slot + 8), "允许加载与冷臂写入范围相邻的可读槽");
+        pc = 20;
+        Access(flag, 1, true, 1);
+        checks.True(status == null && guard == null, "无冲突的加载允许守卫同址置位");
+        slots.Clear();
     }
 
     private void CheckFold(Assertions checks)
@@ -76,6 +113,12 @@ internal sealed partial class ClassConstructorProof
         status = null;
         Access(other, 8, false, 0);
         checks.Equal(ProofStatus.ExternalRead, status, "拒绝直接读另一类的静态字段");
+        status = null;
+        guard = new(World.RuntimeBase, 8, 20);
+        pc = 4;
+        Access(other, 8, false, 0);
+        checks.True(status == ProofStatus.ExternalRead && pc == 4, "守卫内读外类静态字段仍在加载处拒绝");
+        guard = null;
         status = null;
         objects.Add((World.HeapBase, 16));
         Barrier(null, i => i == 0 ? statics.Address : World.HeapBase);
