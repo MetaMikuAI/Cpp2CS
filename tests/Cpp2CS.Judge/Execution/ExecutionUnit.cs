@@ -21,6 +21,7 @@ internal static class ExecutionUnit
         var memory = new CilSide(new World(index, 0, new Hints([], []), null));
         void Reject(string name, ulong destination, ulong sourceOrValue, string direction)
         {
+            var writes = memory.WriteLog.Count;
             try
             {
                 NativeMachine.MemoryImport(memory, name, destination, sourceOrValue, 1);
@@ -31,6 +32,7 @@ internal static class ExecutionUnit
                 checks.True(e.Message.Contains(name + " " + direction + "地址在零页", StringComparison.Ordinal),
                     $"{name} 应报告零页{direction}");
             }
+            checks.Equal(writes, memory.WriteLog.Count, $"{name} 零页拒绝不写入验证堆");
         }
 
         foreach (var name in new[] { "memcpy", "memmove" })
@@ -45,6 +47,102 @@ internal static class ExecutionUnit
         Reject("memset", 0, 1, "目的");
         checks.Equal(0x1000UL, NativeMachine.MemoryImport(memory, "memset", 0x1000, 0, 4), "填充值零合法");
         checks.Equal(0UL, memory.ReadValue(0x1000, 4), "零页以外按长度清零");
+
+        const ulong target = World.HeapBase + 0x100, source = target + 16;
+        void Apply(string name, ulong destination, ulong sourceOrValue, ulong count, ulong expected)
+        {
+            memory.WriteValue(target, 0xaaaaaaaa, 4);
+            memory.WriteValue(source, 0x04030201, 4);
+            var result = NativeMachine.MemoryImport(memory, name, destination, sourceOrValue, count);
+            checks.Equal(destination, result, $"{name} 长度 {count} 返回目的地址");
+            checks.Equal(expected, memory.ReadValue(target, 4), $"{name} 长度 {count} 的目的字节");
+            checks.Equal(0x04030201UL, memory.ReadValue(source, 4), $"{name} 保留相邻源区");
+        }
+
+        foreach (var name in new[] { "memcpy", "memmove" })
+        {
+            Apply(name, target, source, 4, 0x04030201);
+            Apply(name, target, source, 0, 0xaaaaaaaa);
+            Reject(name, target, 0, "源");
+            Reject(name, 0xfff, source, "目的");
+            Apply(name, target + 1, target, 3, 0xaaaaaaaa);
+        }
+        Apply("memset", target, 0, 4, 0);
+        Apply("memset", target, 0x17f, 3, 0xaa7f7f7f);
+        Apply("memset", target, 1, 0, 0xaaaaaaaa);
+        Reject("memset", 0xfff, 0, "目的");
+        try
+        {
+            NativeMachine.MemoryImport(memory, "memset", target, 0x7f, 0x8000000000000001);
+            checks.True(false, "超长填充不能截成单字节");
+        }
+        catch (Unsupported e)
+        {
+            checks.Equal("memset 请求长度超出验证堆容量：0x8000000000000001", e.Message, "超长填充保留原长");
+        }
+        catch (OverflowException)
+        {
+            checks.True(false, "超长填充应在分配前拒绝");
+        }
+        checks.Equal(0xaaaaaaaaUL, memory.ReadValue(target, 4), "超长填充保留原字节");
+        CheckImportLengths(memory.World, checks);
+    }
+
+    // 上限处逐字节核对大块写入，不为每个字节建立字典项和日志。
+    private sealed class ImportBuffer(World world) : Side(world)
+    {
+        public readonly byte[] Bytes = new byte[World.HeapSize + 2];
+        public int Accesses { get; private set; }
+
+        public override void Read(ulong address, Span<byte> bytes)
+        {
+            Accesses++;
+            Bytes.AsSpan((int)(address - 0x1000), bytes.Length).CopyTo(bytes);
+        }
+
+        protected override void Store(ulong address, ReadOnlySpan<byte> bytes)
+        {
+            Accesses++;
+            bytes.CopyTo(Bytes.AsSpan((int)(address - 0x1000)));
+        }
+    }
+
+    private static void CheckImportLengths(World world, Assertions checks)
+    {
+        var memory = new ImportBuffer(world);
+        const ulong dst = 0x1001, src = 0x1000;
+        const int size = (int)World.HeapSize;
+        var expected = new byte[memory.Bytes.Length];
+        foreach (var name in new[] { "memcpy", "memmove", "memset" })
+        {
+            for (var i = 0; i < expected.Length; i++) expected[i] = (byte)i;
+            expected.CopyTo(memory.Bytes, 0);
+            var arg = name == "memset" ? dst : src;
+            if (name == "memset") expected.AsSpan(1, size).Fill((byte)(arg & 0xff));
+            else expected.AsSpan(0, size).CopyTo(expected.AsSpan(1));
+            checks.Equal(dst, NativeMachine.MemoryImport(memory, name, dst, arg, World.HeapSize), $"{name} 接受验证堆容量");
+            checks.True(memory.Bytes.AsSpan().SequenceEqual(expected), $"{name} 上限处的重叠区和两侧字节");
+
+            foreach (var count in new[] { World.HeapSize + 1, 0x7fffffffUL, 0x80000000UL, 0x80000001UL,
+                         0x8000000000000000UL, 0x8000000000000001UL, ulong.MaxValue })
+            {
+                var accesses = memory.Accesses;
+                var before = GC.GetAllocatedBytesForCurrentThread();
+                try
+                {
+                    NativeMachine.MemoryImport(memory, name, dst, name == "memset" ? 0x7fUL : src, count);
+                    checks.True(false, $"{name} 未拒绝超长请求 0x{count:x}");
+                    break; // 首例未拒绝时不再尝试更大的分配。
+                }
+                catch (Unsupported e)
+                {
+                    var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                    checks.Equal($"{name} 请求长度超出验证堆容量：0x{count:x}", e.Message, "超长诊断");
+                    checks.Equal(accesses, memory.Accesses, $"{name} 超长时不读写");
+                    checks.True(allocated < size, $"{name} 超长时分配了 {allocated} 字节");
+                }
+            }
+        }
     }
 
     private static void CheckIntrinsics(WorldIndex index, Assertions checks)

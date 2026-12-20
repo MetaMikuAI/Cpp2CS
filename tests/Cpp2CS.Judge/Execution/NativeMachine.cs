@@ -688,6 +688,7 @@ internal sealed partial class NativeMachine : IDisposable
         // 宿主读写不经过模拟器的零页钩子。拷贝前先检查两端，避免从映像头取数。
         if (destination < 0x1000) throw new Unsupported($"{name} 目的地址在零页 0x{destination:x}");
         if (name != "memset" && sourceOrValue < 0x1000) throw new Unsupported($"{name} 源地址在零页 0x{sourceOrValue:x}");
+        if (count > World.HeapSize) throw new Unsupported($"{name} 请求长度超出验证堆容量：0x{count:x}");
         var data = new byte[count];
         if (name == "memset") Array.Fill(data, (byte)sourceOrValue);
         else memory.Read(sourceOrValue, data);
