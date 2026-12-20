@@ -149,6 +149,30 @@ internal sealed partial class ClassConstructorProof
         if (calls.Count < 32) calls.Add($"数组初始化 {size} 字节");
     }
 
+    private void Barrier(WriteBarrierContract? contract, Func<int, ulong> arg)
+    {
+        // 无精确契约时，原生调用原型为两个指针。空引用值不指向可写内存。
+        foreach (var i in contract?.ArgumentPositions ?? [0, 1])
+        {
+            var address = arg(i);
+            if (address == 0 && i != contract?.Destination) continue;
+            if (!Inside(address, 8, statics.Address, statics.Size)
+                && !Inside(address, 8, World.StackBase, World.StackSize)
+                && !objects.Any(o => Inside(address, 8, o.Address, o.Size)))
+            {
+                Reject(ProofStatus.ExternalWrite, $"写屏障参数 {i} 位于 0x{address:x}");
+                return;
+            }
+        }
+        if (contract?.StoredValue is { } position)
+        {
+            var destination = arg(contract.Destination);
+            var value = arg(position);
+            Access(destination, 8, true, (long)value);
+            if (status == null) cpu.Write(destination, StructAbi.Bytes(value, 8));
+        }
+    }
+
     private void Helper(RuntimeHelper helper)
     {
         if (guard != null && helper.Kind != HelperKind.InitMetadata) throw new Unsupported("元数据初始化臂含其他调用");
@@ -178,14 +202,8 @@ internal sealed partial class ClassConstructorProof
                 }
                 return;
             }
-            case HelperKind.WriteBarrier when helper.Barrier is { } barrier:
-                if (barrier.StoredValue is { } position)
-                {
-                    var destination = cpu.GetIntArg(barrier.Destination);
-                    var value = cpu.GetIntArg(position);
-                    Access(destination, 8, true, (long)value);
-                    if (status == null) cpu.Write(destination, StructAbi.Bytes(value, 8));
-                }
+            case HelperKind.WriteBarrier:
+                Barrier(helper.Barrier, cpu.GetIntArg);
                 return;
             case HelperKind.ClassInit:
             case HelperKind.ObjectNew:
