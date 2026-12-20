@@ -217,20 +217,29 @@ internal sealed partial class ClassConstructorProof
         if (calls.Count < 32) calls.Add($"数组初始化 {size} 字节");
     }
 
+    private bool WritableReference(ulong address) =>
+        Inside(address, 8, statics.Address, statics.Size)
+        || Inside(address, 8, World.StackBase, World.StackSize)
+        || objects.Any(o => Inside(address, 8, o.Address, o.Size));
+
     private void Barrier(WriteBarrierContract? contract, Func<int, ulong> arg)
     {
         // 无精确契约时，原生调用原型为两个指针。空引用值不指向可写内存。
-        foreach (var i in contract?.ArgumentPositions ?? [0, 1])
+        int[] positions = contract?.ArgumentPositions ?? [0, 1];
+        foreach (var i in positions)
         {
             var address = arg(i);
             if (address == 0 && i != contract?.Destination) continue;
-            if (!Inside(address, 8, statics.Address, statics.Size)
-                && !Inside(address, 8, World.StackBase, World.StackSize)
-                && !objects.Any(o => Inside(address, 8, o.Address, o.Size)))
+            if (WritableReference(address)) continue;
+            // 仅从通过范围核对的地址读取，不能用另一个免检值作依据。
+            if (i != contract?.Destination && positions.Any(j =>
+                j != i && WritableReference(arg(j)) && side.Read64(arg(j)) == address))
             {
-                Reject(ProofStatus.ExternalWrite, $"写屏障参数 {i} 位于 0x{address:x}");
-                return;
+                if (calls.Count < 32) calls.Add($"写屏障参数 {i} 已存入允许范围，值 0x{address:x}");
+                continue;
             }
+            Reject(ProofStatus.ExternalWrite, $"写屏障参数 {i} 位于 0x{address:x}");
+            return;
         }
         if (contract?.StoredValue is { } position)
         {

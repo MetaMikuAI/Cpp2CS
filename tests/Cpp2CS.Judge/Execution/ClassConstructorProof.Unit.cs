@@ -129,6 +129,19 @@ internal sealed partial class ClassConstructorProof
         Barrier(new WriteBarrierContract(0, null), _ => statics.Address + 1);
         checks.Equal(ProofStatus.ExternalWrite, status, "拒绝跨过静态区末尾的地址");
         status = null;
+
+        var reference = World.HeapBase + 0x100;
+        cpu.Write(statics.Address, StructAbi.Bytes(reference, 8));
+        Barrier(null, i => i == 0 ? statics.Address : reference);
+        checks.True(status == null, "允许本类静态区已存的范围外引用");
+        cpu.Write(statics.Address, StructAbi.Bytes(reference + 8, 8));
+        Barrier(null, i => i == 0 ? statics.Address : reference);
+        checks.Equal(ProofStatus.ExternalWrite, status, "拒绝尚未存入的范围外引用");
+        status = null;
+        cpu.Write(other, StructAbi.Bytes(reference, 8));
+        Barrier(null, i => i == 0 ? other : reference);
+        checks.Equal(ProofStatus.ExternalWrite, status, "外类静态区已存同值仍拒绝");
+        status = null;
     }
 
     private void CheckArray(Assertions checks)
