@@ -41,6 +41,21 @@ public sealed class MachineFunction
     public int UnresolvedIndirectJumps { get; internal set; }
     public int JumpTables { get; internal set; }
     public Block EntryBlock => Blocks[0];
+
+    /// <summary>只记录解码成功的指令，后续拆块、复制和合成标签不改变原始边界。</summary>
+    internal IReadOnlyDictionary<ulong, (ulong End, bool FallsThrough)>? Instructions { get; init; }
+
+    /// <summary>由展开表的解析方提供状态查询，参数为原指令的半开区间。null 表示无法判定。</summary>
+    public Func<ulong, ulong, bool?>? ProtectionByState { get; set; }
+
+    internal bool? IsProtected(ulong site)
+    {
+        if (Instructions is null || !Instructions.TryGetValue(site, out var instruction)) return null;
+        if (ProtectionByState is { } lookup) return lookup(site, instruction.End);
+        if (!Range.HasExceptionRegions || !Range.Contains(site) || instruction.End > Range.End) return null;
+        return Range.ExceptionRegions.Any(r => r.Start <= site && site < r.End && r.LandingPad != 0);
+    }
+
     /// <summary>传播删去的死定义及其所在块：机器状态里这些寄存器仍被写过，追溯某条指令处寄存器的值时需要它们。</summary>
     public List<(Block Block, Define Define)> Dead { get; } = [];
 
@@ -63,7 +78,8 @@ public sealed class MachineFunction
             copy.Handler = block.Handler is { } handler ? blocks[handler] : null;
         }
         var result = new MachineFunction { Entry = Entry, Range = Range, Blocks = Blocks.Select(b => blocks[b]).ToList(),
-            JumpTables = JumpTables, UnresolvedIndirectJumps = UnresolvedIndirectJumps };
+            JumpTables = JumpTables, UnresolvedIndirectJumps = UnresolvedIndirectJumps,
+            Instructions = Instructions, ProtectionByState = ProtectionByState };
         result.Dead.AddRange(Dead.Select(d => (blocks[d.Block], d.Define)));
         result.Problems.AddRange(Problems);
         return result;
@@ -494,7 +510,13 @@ public sealed class CfgBuilder
                 Link(start, ordered[0]);
                 ordered.Insert(0, start);
             }
-            var function = new MachineFunction { Entry = entry, Range = range, Blocks = ordered };
+            var function = new MachineFunction
+            {
+                Entry = entry, Range = range, Blocks = ordered,
+                Instructions = owner.machine.Exceptions.HasExceptions(range)
+                    ? insns.Values.Where(i => i.Size > 0).ToDictionary(i => i.Address, i => (i.Next, i.FallsThrough))
+                    : null,
+            };
             function.Problems.AddRange(problems);
             function.UnresolvedIndirectJumps = unresolved;
             function.JumpTables = resolvedTables;

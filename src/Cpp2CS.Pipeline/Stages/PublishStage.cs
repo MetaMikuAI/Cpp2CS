@@ -2,7 +2,8 @@
 namespace Cpp2CS.Pipeline;
 
 internal sealed record PublishedMethods(List<MethodRecoveryResult> Emitted, MethodRecoveryResult[] Partials,
-    HashSet<MethodRecoveryResult> PartialEmitted, Dictionary<MethodRecoveryResult, string> Problems);
+    HashSet<MethodRecoveryResult> PartialEmitted, Dictionary<MethodRecoveryResult, string> Problems,
+    Dictionary<MethodRecoveryResult, string> PartialFlowProblems);
 
 /// <summary>完整体与部分体分别校验，每个视图只提交一次发布体。</summary>
 internal static class PublishStage
@@ -23,7 +24,10 @@ internal static class PublishStage
         var partialProblems = keepGoing ? emitter.CheckEach(partials.Select(r => r.Partial!), EmissionPolicy.Partial) : emitter.Check(partials.Select(r => r.Partial!), EmissionPolicy.Partial);
         var partialEmitted = partials.Where(r => !partialProblems.ContainsKey(r.Partial!)).ToHashSet();
         publication.Publish(partialEmitted.Select(r => r.Partial!), EmissionPolicy.Partial);
-        return new(emitted, partials, partialEmitted, emitProblems);
+        // 部分体原本就是洞，保留拒绝原因，但不重复计为完整体写出失败。
+        var partialFlowProblems = partials.Where(r => partialProblems.GetValueOrDefault(r.Partial!)?.Kind == EmissionProblemKind.ControlFlow)
+            .ToDictionary(r => r, r => partialProblems[r.Partial!].Message);
+        return new(emitted, partials, partialEmitted, emitProblems, partialFlowProblems);
     }
 
     /// <summary>--keep-going：既没有写出方法体、也没有部分体的方法标成 Unrecovered。运行时声明本来就没有托管体。</summary>

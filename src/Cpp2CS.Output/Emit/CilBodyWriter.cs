@@ -30,6 +30,7 @@ internal sealed partial class CilBodyWriter(Skeleton skeleton, ManagedTypes type
     public MethodBody Build(ManagedBody recovered, MethodDefinition method)
     {
         recovered = Recovery.Control.FinallyRecovery.Run(recovered);
+        recovered.Trace?.Managed("finally", recovered);
         destination = method;
         body = new MethodBody(method) { InitLocals = true };
         il = body.GetILProcessor();
@@ -55,7 +56,36 @@ internal sealed partial class CilBodyWriter(Skeleton skeleton, ManagedTypes type
                 if (!entryDefaults.Contains(statement)) Statement(statement);
         }
         WriteExceptionTable(recovered);
+        recovered.Trace?.Write("labels", TraceLabels);
         return body;
+    }
+
+    private void TraceLabels(Action<string> row)
+    {
+        var offsets = new Dictionary<Instruction, int>();
+        var at = 0;
+        foreach (var instruction in body.Instructions)
+        {
+            offsets.Add(instruction, at);
+            at += instruction.GetSize();
+        }
+        var blocks = labels.ToDictionary(p => p.Value, p => p.Key);
+        row("block\tkind\ttarget\tsourceIL\ttargetIL\tlocals");
+        foreach (var (label, block) in blocks)
+        {
+            var accesses = new List<string>();
+            var branches = new List<Instruction>();
+            for (var ins = label.Next; ins is not null && !blocks.ContainsKey(ins); ins = ins.Next)
+            {
+                if (ins.Operand is VariableDefinition local) accesses.Add($"{ins.OpCode.Name}:V_{local.Index}");
+                if (ins.Operand is Instruction target && blocks.ContainsKey(target)) branches.Add(ins);
+            }
+            void Emit(string kind, Instruction source, Instruction? target) =>
+                row($"{block:x}\t{kind}\t{(target is null ? "" : $"{blocks[target]:x}")}\t{offsets[source]:x4}\t{(target is null ? "" : $"{offsets[target]:x4}")}\t{string.Join(',', accesses)}");
+            foreach (var branch in branches) Emit(branch.OpCode.Name, branch, (Instruction)branch.Operand);
+            if (branches.Count == 0) Emit("end", label, null);
+            foreach (var r in regions.Where(r => r.Try.Contains(block))) Emit("handler", label, labels[r.HandlerEntry]);
+        }
     }
 
     private VariableDefinition Local(LocalValue value)

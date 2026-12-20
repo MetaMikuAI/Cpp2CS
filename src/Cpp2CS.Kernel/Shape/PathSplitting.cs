@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using Cpp2CS.Ir;
 using Cpp2CS.Machine.Flow;
 using Cpp2CS.Machine.Ssa;
+using Cpp2CS.Recovery.Control;
 using Cpp2CS.Recovery.Typing;
 using Cpp2CS.Recovery.Values;
 
@@ -27,7 +28,7 @@ internal static class PathSplitting
     private const int MaxCopiedStatements = 16 * MaxStatements;
 
     public static int Run(MachineFunction function, Func<MachineFunction, ValueModel> evaluate, Func<ValueModel, TypeOracle> typing, ICallModel calls, Storage stackPointer,
-        Func<MachineFunction, bool>? recognize = null)
+        SplitLabels labels, Func<MachineFunction, bool>? recognize = null, EdgeTrace? trace = null)
     {
         var split = 0;
         for (var round = 0; round < Rounds; round++)
@@ -39,11 +40,14 @@ internal static class PathSplitting
                 && b.Statements.Count <= MaxStatements && b.Predecessors.Count * b.Statements.Count <= MaxCopiedStatements && b.Predecessors.Distinct().Count() == b.Predecessors.Count && !b.Successors.Contains(b)
                 && b.Predecessors.All(p => !p.IsLandingPad));
             if (merge is null) break;
-            SplitCriticalEdges(function, merge);
-            if (!Duplicate(function, merge, calls, stackPointer)) break;
+            SplitCriticalEdges(function, merge, labels);
+            trace?.Machine($"cut-{round}", function);
+            if (!Duplicate(function, merge, calls, stackPointer, labels)) break;
+            trace?.Machine($"duplicate-{round}", function);
             split++;
             var errors = Machine.Ssa.Lowering.Cleanup(function);
             if (errors.Count > 0) throw new InvalidOperationException($"路径拆分后 SSA 不成立：{errors[0]}");
+            trace?.Machine($"cleanup-{round}", function);
             // 分开合流之后才完整的运行时惯用法。
             if (recognize?.Invoke(function) == true)
             {
@@ -55,7 +59,7 @@ internal static class PathSplitting
     }
 
     /// <summary>把合流块连同终结语句复制到每个前驱。前驱都以跳转进入合流块。</summary>
-    private static bool Duplicate(MachineFunction function, Block merge, ICallModel calls, Storage stackPointer)
+    private static bool Duplicate(MachineFunction function, Block merge, ICallModel calls, Storage stackPointer, SplitLabels labels)
     {
         var predecessors = merge.Predecessors.ToArray();
         if (predecessors.Any(p => p.Statements.LastOrDefault() is not Ir.Jump jump || jump.Target != merge.Start)) return false;
@@ -72,6 +76,7 @@ internal static class PathSplitting
         for (var j = 0; j < predecessors.Length; j++)
         {
             var from = predecessors[j];
+            labels.CopyExit(from.Start, merge.Start);
             from.Statements.RemoveAt(from.Statements.Count - 1);
             foreach (var phi in phis)
                 from.Statements.Add(new Define(phi.Address, phi.Target, phi.Sources[j] is { } source ? new Use(source, phi.Target.Width) : new Unknown("φ 来源缺失", phi.Target.Width)));
@@ -367,8 +372,30 @@ internal static class PathSplitting
         };
     }
 
+    /// <summary>拆分后原块可能被删除，存活块数不能当作下一个编号。副本保留原生入口供出边核对。</summary>
+    internal sealed class SplitLabels
+    {
+        private ulong next = SyntheticBase;
+        private readonly Dictionary<ulong, ulong> origins = [];
+
+        // 复制后入口仍是前驱，终结语句来自被复制的合流块。
+        private readonly Dictionary<ulong, ulong> exits = [];
+        public ulong Exit(ulong label) => exits.GetValueOrDefault(label, label);
+        public void CopyExit(ulong destination, ulong source) => exits[destination] = Exit(source);
+
+        public ulong Origin(ulong label) => origins.GetValueOrDefault(label, label);
+
+        public ulong Allocate(MachineFunction function, ulong target)
+        {
+            while (function.Blocks.Any(b => b.Start == next)) next++;
+            var label = next++;
+            origins.Add(label, Origin(target));
+            return label;
+        }
+    }
+
     /// <summary>以条件分支进入合流块的边插入只含跳转的块，使每个前驱都无条件进入合流块。</summary>
-    private static void SplitCriticalEdges(MachineFunction function, Block merge)
+    private static void SplitCriticalEdges(MachineFunction function, Block merge, SplitLabels labels)
     {
         for (var j = 0; j < merge.Predecessors.Count; j++)
         {
@@ -383,7 +410,7 @@ internal static class PathSplitting
             // 从 try 内进入合流块的边也要切开：复制的语句不属于 try，不能并入前驱。
             var last = from.Statements.LastOrDefault();
             if (!(last is Ir.Branch { Target: var target, Fallthrough: var fallthrough } && target != fallthrough || last is Ir.Jump && from.Handler is not null)) continue;
-            var address = SyntheticBase + (ulong)function.Blocks.Count(b => b.Start >= SyntheticBase);
+            var address = labels.Allocate(function, merge.Start);
             var middle = new Block(address) { End = address };
             middle.Statements.Add(new Ir.Jump(address, merge.Start));
             var k = from.Successors.IndexOf(merge);

@@ -68,9 +68,12 @@ internal sealed partial class BodyBuilder
     private LoweredBody Run()
     {
         var function = analysis.Function;
+        if (NativeSuccessors.CheckLabels(function) is { } duplicate)
+            return new(null, [duplicate], new Dictionary<Variable, PendingConstruction>(), 0);
         if (!ExceptionRegions.Build(function).TryGet(out var plan, out var failure))
             return new(null, [new(failure.Address, failure.Reason)], new Dictionary<Variable, PendingConstruction>(), 0);
         regions = plan.Regions;
+        analysis.Trace?.Machine("regions", function, regions);
         effects = new(values, oracle, analysis.Method, regions, function.Blocks);
         order = plan.Order;
         return LowerBlocks();
@@ -81,7 +84,10 @@ internal sealed partial class BodyBuilder
         var function = analysis.Function;
         foreach (var region in regions.Where(r => r.BeginCatch is not null))
             exceptions[region.BeginCatch!] = NewLocal(types.Corlib("System.Exception"));
-        var lowered = new List<(Block Block, List<ManagedStatement> Statements, Terminator? Exit)>();
+        var protectedBlocks = regions.SelectMany(r => r.Try.Concat(r.Handler)).ToHashSet();
+        // 仅保留从机器语句直接下降的来源。后加的入口初始化、边赋值等不能拿块尾当作原指令。
+        var sites = regions.Count == 0 ? null : new Dictionary<ManagedStatement, ulong>(ReferenceEqualityComparer.Instance);
+        var lowered = new List<(Block Block, List<ManagedStatement> Statements, Terminator? Exit, ulong? ExitSite)>();
         var holeRanges = new Dictionary<Block, (int From, int To)>();
         foreach (var block in order)
         {
@@ -90,9 +96,16 @@ internal sealed partial class BodyBuilder
             currentBlock = block;
             var holesBefore = holes.Count;
             currentOutput = output;
+            ulong? exitSite = null;
             for (var i = 0; i < block.Statements.Count && exit is null; i++)
             {
+                var count = output.Count;
                 exit = Lower(block, i, output);
+                if (sites is null) continue;
+                var site = block.Statements[i].Address;
+                for (var j = count; j < output.Count; j++)
+                    if (output[j].Address == site) sites[output[j]] = site;
+                if (exit is not null && !(exit is Jump && site == block.End)) exitSite = site;
             }
             currentOutput = null;
             var normal = block.NormalSuccessors.ToArray();
@@ -101,7 +114,19 @@ internal sealed partial class BodyBuilder
                     // 块止于不返回的调用（事实层已证明），之后不可达；IL 仍需要终结语句。
                     : normal.Length == 0 && output.LastOrDefault() is ManagedCall or ManagedAssignment { Value: NewObjectValue } ? new Statement(new ManagedThrow(block.End, new ConstantValue(0, types.Object, 64)))
                     : Fail(block.End, "控制 块没有终结语句", terminal: true);
-            lowered.Add((block, output, exit));
+            if (protectedBlocks.Contains(block) && exit is Jump or Branch or Switch)
+            {
+                ulong[] targets = exit switch
+                {
+                    Jump jump => [jump.Target],
+                    Branch branch => [branch.Target, branch.Fallthrough],
+                    Switch table => table.Targets,
+                    _ => [],
+                };
+                if (NativeSuccessors.CheckLowering(block, targets) is { } problem)
+                    return new(null, [problem], new Dictionary<Variable, PendingConstruction>(), 0);
+            }
+            lowered.Add((block, output, exit, exitSite));
             holeRanges[block] = (holesBefore, holes.Count);
         }
         // 托管终结语句（不返回的抛出等）之后的机器块在 IL 中不可达：删去它们及其中的洞。
@@ -152,21 +177,22 @@ internal sealed partial class BodyBuilder
         }
         currentOutput = null;
         sharedEdge = false;
+        var byAddress = function.Blocks.ToDictionary(b => b.Start);
         ManagedEdge Edge(Block from, ulong target)
         {
-            var to = function.Blocks.FirstOrDefault(b => b.Start == target);
-            if (to is null) return new ManagedEdge(target, []);
+            if (!byAddress.TryGetValue(target, out var to)) return new ManagedEdge(target, []);
             var index = Enumerable.Range(0, to.Predecessors.Count).FirstOrDefault(j => to.Predecessors[j] == from, -1);
             return new ManagedEdge(target, index >= 0 && copies.TryGetValue((from, to, index), out var list) ? list : []);
         }
         var blocks = new List<ManagedBlock>();
-        foreach (var (block, statements, exit) in lowered)
+        ILookup<ulong, ulong>? fallthroughs = null;
+        foreach (var (block, statements, exit, exitSite) in lowered)
         {
             // 异常边的 φ 赋值放在可能抛出的语句之前：异常离开时局部已持有入边的值。
             if (block.Handler is { } pad && pad.Predecessors.IndexOf(block) is var padIndex and >= 0
                 && copies.TryGetValue((block, pad, padIndex), out var exceptional) && exceptional.Count > 0)
             {
-                var at = statements.FindLastIndex(s => s is ManagedCall or ManagedCheck or ManagedThrow);
+                var at = ExceptionEntries.ArrivalIndex(block, statements);
                 statements.InsertRange(at < 0 ? statements.Count : at, exceptional.Select(c => (ManagedStatement)new ManagedAssignment(block.End, c.Target, c.Value) { ExceptionArrival = true }));
             }
             switch (exit)
@@ -175,6 +201,18 @@ internal sealed partial class BodyBuilder
                 case Branch branch: statements.Add(new ManagedBranch(branch.Address, branch.Condition, Edge(block, branch.Target), Edge(block, branch.Fallthrough))); break;
                 case Statement statement: statements.Add(statement.Value); break;
                 case Switch table: statements.Add(new ManagedSwitch(table.Address, table.Index, table.Targets.Select(t => Edge(block, t)).ToArray())); break;
+            }
+            if (sites is not null && exit is not null)
+            {
+                if (exitSite is { } pc && statements[^1].Address == pc)
+                    sites[statements[^1]] = pc;
+                else if (exitSite is null && exit is Jump jump && jump.Target == block.End && function.Instructions is { } instructions)
+                {
+                    // 显式化的顺序边来自上一条原指令，块尾地址本身已是下一条指令。
+                    fallthroughs ??= instructions.Where(p => p.Value.FallsThrough).ToLookup(p => p.Value.End, p => p.Key);
+                    var origins = fallthroughs[block.End];
+                    if (origins.Count() == 1) sites[statements[^1]] = origins.Single();
+                }
             }
             blocks.Add(new ManagedBlock(block.Start, statements));
         }
@@ -213,7 +251,15 @@ internal sealed partial class BodyBuilder
         var managedRegions = regions.Where(r => reachable.Contains(r.Pad) && r.Try.Any(reachable.Contains)).Select(r => new ManagedRegion(
             r.Try.Where(reachable.Contains).Select(b => b.Start).ToArray(), r.Pad.Start, r.Handler.Where(reachable.Contains).Select(b => b.Start).ToArray(),
             r.BeginCatch is { } begin ? exceptions[begin] : null, r.IsCatch ? ManagedRegionKind.Catch : ManagedRegionKind.Fault)).ToArray();
-        var body = ExceptionEntries.Run(new ManagedBody(analysis.Method, blocks) { Regions = managedRegions }, () => NewLocal(types.Int32));
+        var loweredBody = new ManagedBody(analysis.Method, blocks) { Regions = managedRegions, Trace = analysis.Trace };
+        analysis.Trace?.Managed("lower", loweredBody);
+        if (sites is not null && managedRegions.Length > 0 && holes.Count == 0 && LocalDefinitions.Check(loweredBody) is not null)
+        {
+            loweredBody = ExceptionEntries.TrimPrefix(loweredBody, function, sites);
+            analysis.Trace?.Managed("prefix", loweredBody);
+        }
+        var body = ExceptionEntries.Run(loweredBody, () => NewLocal(types.Int32));
+        analysis.Trace?.Managed("entries", body);
         return new(body, holes.DistinctBy(h => (h.Address, h.Reason)).ToArray(), new Dictionary<Variable, PendingConstruction>(pendingConstructions), nextLocal)
         {
             Unfolded = unfolded.DistinctBy(u => (u.Site, u.Detail)).ToArray(),
@@ -308,7 +354,7 @@ internal sealed partial class BodyBuilder
     /// <summary>沿托管终结语句的出边与区域的处理入口可达的块。</summary>
     private HashSet<Block> Reachable(IReadOnlyList<(Block Block, Terminator? Exit)> lowered)
     {
-        var byStart = lowered.GroupBy(l => l.Block.Start).ToDictionary(g => g.Key, g => g.First());
+        var byStart = lowered.ToDictionary(l => l.Block.Start);
         var reached = new HashSet<Block>();
         var work = new Stack<Block>();
         void Visit(ulong address)

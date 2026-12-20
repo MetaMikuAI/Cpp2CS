@@ -11,6 +11,7 @@ public sealed record DiagnosticOptions
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool PassHits { get; init; }
+    [JsonIgnore] public IReadOnlySet<ulong> EdgeTrace { get; init; } = new HashSet<ulong>();
     public bool Emit { get; init; }
     public bool Exceptions { get; init; }
     public string? SourceDump { get; init; }
