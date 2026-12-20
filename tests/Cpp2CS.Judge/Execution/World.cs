@@ -26,7 +26,7 @@ internal sealed class WorldIndex
     private readonly Dictionary<DefinitionRef, bool> buildable = new();
     private readonly Dictionary<DefinitionRef, (int RefFields, int TotalFields, int InstanceSize)> complexity = new();
 
-    public WorldIndex(ProgramFacts facts, ManagedTypes types)
+    public WorldIndex(ProgramFacts facts, ManagedTypes types, IReadOnlySet<TypeDef>? initializedTypes = null)
     {
         Facts = facts;
         Types = types;
@@ -34,7 +34,7 @@ internal sealed class WorldIndex
             ? barrier.Method : null;
         Abi = facts.Base.Abi;
         StructAbi = new StructAbi(this);
-        EagerTypes = EagerClassConstruction.Read(facts);
+        EagerTypes = initializedTypes ?? EagerClassConstruction.Read(facts);
         void Add(ulong address, MethodRef method)
         {
             if (!byAddress.TryGetValue(address, out var list)) byAddress.Add(address, list = []);
@@ -538,7 +538,7 @@ internal sealed partial class World
         Put64(klass + 0x18, CString(definition?.Definition.Namespace ?? ""));
         Put8(klass + RuntimeLayout.ClassByvalArg + 0xA, TypeEnum(type));
         Put64(klass + RuntimeLayout.ClassKlass, klass);
-        // CodeGenModule 注册的 eager 类型在程序启动时完成构造；完整注册表与特性交叉核对见 EagerClassConstruction。
+        // 提前构造的类型和独立证明无外部效果的类型共用已初始化状态。
         var pending = definition is { } withCctor && withCctor.Definition.Methods.Any(m => m.Name == ".cctor") && !type.Equals(initializedOwner)
             && !Index.EagerTypes.Contains(withCctor.Definition)
             && (overrides?.ForceUninitializedClasses == true || Rng($"cctor:{type}").Next(3) == 0);

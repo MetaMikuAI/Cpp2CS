@@ -191,6 +191,12 @@ internal sealed class Win64NativePlatform(ProgramFacts facts) : INativePlatform
         });
     }
 
+    public void Observe(Action<ulong, uint> instruction, Action<ulong, int, bool, long> access)
+    {
+        uc.OnCode((_, pc, size, _) => instruction(pc, size));
+        uc.OnAccess(1, 0, (_, kind, address, size, value, _) => access(address, size, kind == 17, value));
+    }
+
     public void InitializeRuntime(ReadOnlySpan<byte> initial)
     {
         uc.Write(World.RuntimeBase, emptyRuntime);

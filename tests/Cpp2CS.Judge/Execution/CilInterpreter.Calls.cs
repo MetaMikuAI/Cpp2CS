@@ -8,7 +8,7 @@ internal readonly record struct CallSite(MethodDef Caller, int Offset);
 
 internal sealed partial class CilInterpreter
 {
-    private const int MaxDepth = 4;
+    internal const int MaxDepth = 4;
     private const int MaxRetries = 64;
     private readonly HashSet<CallSite> entered = [];
     private readonly HashSet<MethodDef> active = [];
