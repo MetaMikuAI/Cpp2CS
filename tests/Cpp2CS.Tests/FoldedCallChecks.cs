@@ -102,6 +102,10 @@ internal static class FoldedCallChecks
         check.True(ok && bindingOk.Method?.Method == single && !bindingOk.FoldedAmbiguous && bindingOk.SurvivingCandidates?.Count == 1,
             "混合 ABI 折叠调用逐候选检查实参定义，淘汰缺参候选后保留唯一合法目标");
 
+        var site = bindingOk.At(callWithTwoSlots.Address, entry, shapeOk.EntryCandidates);
+        check.True(site.EntryCandidates.Count == 2 && site.Remaining == 1 && site.Rejections.GetValueOrDefault("缺少输入寄存器") == 1,
+            "入口保留所有候选，调用点统计缺失输入");
+
         // 只传入 0 个实参：两个候选都因缺少必需实参而被淘汰。
         var callNoArgs = new Call(0x10, CallKind.Direct, Expr.C(entry, 64));
         AnalyzeFolded(f, entry, [single, three], caller, [callNoArgs, new Return(0x14)], out var bindingFail, out _);
@@ -388,6 +392,7 @@ internal static class FoldedCallChecks
         check.True(wideBinding.Method?.Method == retInt && wideBinding.SurvivingCandidates?.Count == 1,
             "32 位算术读取折叠返回值时淘汰窄返回候选 Byte，保留 Int32");
 
+        check.True(wideBinding.Rejections.GetValueOrDefault("返回值用途或位宽不符") == 1, "返回值核对单独计数");
         var maskedCall = MakeRetCall();
         var maskedOut = new Variable(Storage.Gpr(1), 1);
         AnalyzeFolded(f, retEntry, [retByte, retInt], caller,
@@ -464,6 +469,8 @@ internal static class FoldedCallChecks
         check.True(b1.Method is null && b1.SurvivingCandidates?.Count == 2
             && tie1.Method?.Method == c1Long && tie1.FoldedAmbiguous,
             "待决链路决胜时按后继未决折叠调用的实参全宽读取约束跳过上游窄返回候选，避免决胜错选");
+        check.True(tie1.Rejections.GetValueOrDefault("待决调用读取的返回位宽不足") == 1
+            && b1.Rejections.Count == 0 && tie2.Rejections.Count == 0, "仅统计决胜时实际跳过的候选，不改先前的诊断");
         check.True(b2.Method is null && b2.SurvivingCandidates?.Count == 3
             && tie2.Method?.Method == c2ALow && tie2.FoldedAmbiguous,
             "收敛后仍存在多候选时按 (assembly, token) 升序决胜并保留模糊标记");

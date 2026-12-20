@@ -1,45 +1,27 @@
 namespace Cpp2CS.Managed;
 
-public sealed record CallCandidate(MethodRef Method, string Evidence, string? Rejection = null);
-
-public sealed record CallResolution(ulong Site, ulong? NativeEntry, int TypeVersion, IReadOnlyList<CallCandidate> Candidates,
-    MethodRef? Selected, string Status)
-{
-    public string? Reason { get; init; }
-    public int? Block { get; init; }
-}
+/// <summary>入口候选来自注册表，调用点只保存筛选结果和各原因的计数。</summary>
+public sealed record CallResolution(ulong Site, ulong? NativeEntry, IReadOnlyList<MethodRef> EntryCandidates,
+    MethodRef? Selected, string Status, int Remaining, IReadOnlyDictionary<string, int> Rejections);
 
 /// <summary>当前类型解中一次调用可采用的托管身份，以及决定它的证据或缺口。</summary>
 public sealed record CallBinding(MethodRef? Method, string Reason)
 {
-    /// <summary>代码折叠多候选经调用现场核对后剩余的候选（多于 1 个时记录）。</summary>
+    /// <summary>现场核对后、决胜前的实例。决胜时跳过的候选只计入诊断。</summary>
     public IReadOnlyList<MethodRef>? SurvivingCandidates { get; init; }
+    public IReadOnlyDictionary<string, int> Rejections { get; init; } = System.Collections.ObjectModel.ReadOnlyDictionary<string, int>.Empty;
 
     /// <summary>该调用通过代码折叠多候选按（程序集名，token）升序消歧选中，方法需标"折叠候选不唯一"。</summary>
     public bool FoldedAmbiguous { get; init; }
 
-    public CallResolution At(ulong site, ulong? nativeEntry, int typeVersion, int block, IReadOnlyList<MethodRef> candidates,
-        string origin, string? targetProblem = null)
+    public CallResolution At(ulong site, ulong? nativeEntry, IReadOnlyList<MethodRef> candidates, string? targetProblem = null)
     {
-        if (SurvivingCandidates is { Count: > 1 } surviving)
-        {
-            var resolved = Method is not null && targetProblem is null;
-            var list = surviving.Select(m => new CallCandidate(
-                m,
-                resolved && NativeBindings.MethodInstances.Equals(m, Method!)
-                    ? "折叠候选-按程序集与token升序选中"
-                    : "折叠候选-通过现场核对")).ToArray();
-            return new(site, nativeEntry, typeVersion, list, Method, resolved ? "selected" : "blocked")
-            {
-                Block = block,
-                Reason = targetProblem ?? (FoldedAmbiguous ? "折叠候选不唯一" : Reason),
-            };
-        }
-        return new(site, nativeEntry, typeVersion,
-            candidates.Select(m => new CallCandidate(m, origin)).ToArray(), Method, Method is not null && targetProblem is null ? "selected" : "blocked")
-        {
-            Block = block,
-            Reason = targetProblem ?? Reason,
-        };
+        var selected = Method is not null && targetProblem is null;
+        var rejected = Rejections;
+        // 已经解析的直接调用可能没有经过逐个候选核对。
+        if (rejected.Count == 0 && SurvivingCandidates is null)
+            rejected = new Dictionary<string, int> { [Method is null ? Reason : "调用目标已确定"] = candidates.Count - (Method is null ? 0 : 1) };
+        return new(site, nativeEntry, candidates, Method, selected ? "selected" : "blocked",
+            candidates.Count - rejected.Values.Sum(), rejected);
     }
 }

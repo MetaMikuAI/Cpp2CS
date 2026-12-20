@@ -53,16 +53,24 @@ internal static class ReportStage
             rule.Detail,
             rule.Evidence,
         }, Json))));
+        File.WriteAllLines(Path.Combine(output, "fold-entries.jsonl"), targets.SelectMany(r => r.Calls)
+            .DistinctBy(c => c.NativeEntry).Select(c => JsonSerializer.Serialize(new
+            {
+                c.NativeEntry,
+                candidates = c.EntryCandidates.Select(m => new { method = m.ToString(), assembly = m.Method.Owner.Assembly, token = m.Method.Token }),
+            }, Json)));
         File.WriteAllLines(Path.Combine(output, "call-resolution.jsonl"), targets.SelectMany(r => r.Calls.Select(c => JsonSerializer.Serialize(new
         {
             entry = $"0x{r.Entry:x}",
             method = r.Method.ToString(),
             site = $"0x{c.Site:x}",
             c.NativeEntry,
-            c.TypeVersion,
             c.Status,
             selected = c.Selected?.ToString(),
-            candidates = c.Candidates.Select(p => new { method = p.Method.ToString(), p.Evidence, p.Rejection }),
+            selectedAssembly = c.Selected?.Method.Owner.Assembly,
+            selectedToken = c.Selected?.Method.Token,
+            remaining = c.Remaining,
+            rejections = c.Rejections,
         }, Json))));
     }
 
