@@ -52,6 +52,7 @@ internal static class Program
                                                                       --types：按顶层类型全名清单选择这些类型（含嵌套类型）的全部方法；
                                                                       --source-layout project：按程序集/命名空间/类型导出，含范围内全部类型声明与 csproj。
                                                                       --jobs N：方法恢复的最大并行度，默认 1；程序集写出按顺序执行。
+                                                                      --pass-hits：在 analysis.jsonl 中统计规则表各趟实际改写的次数。
                                                                       --fact-cache-file 文件：显式固定事实快照，输入变化仍会失效；用于重构前后对比。
                                                                       --symbols 文件：显式加载旁侧符号表作为 helper 身份来源。
                   cpp2cs inspect <libil2cpp.so> <global-metadata.dat> <十六进制入口|方法清单>... [--fact-cache-file 文件] [--symbols 文件]

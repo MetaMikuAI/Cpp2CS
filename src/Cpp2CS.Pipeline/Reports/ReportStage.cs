@@ -39,7 +39,8 @@ internal static class ReportStage
             entry = $"0x{r.Entry:x}",
             method = r.Method.ToString(),
             steps = r.Analyses,
-            passes = r.Passes,
+            passes = r.Passes.Where(p => p.RuleHit.HasValue).GroupBy(p => p.Name)
+                .Select(g => new { name = g.Key, runs = g.Count(), hits = g.Count(p => p.RuleHit == true) }),
         }, Json)));
         File.WriteAllLines(Path.Combine(output, "rules.jsonl"), targets.SelectMany(r => r.Rules.Select(rule => JsonSerializer.Serialize(new
         {

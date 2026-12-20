@@ -113,18 +113,21 @@ public sealed class MethodDecompiler
         if ((method.Method.Attributes & System.Reflection.MethodAttributes.PinvokeImpl) == 0) return null;
         var lifted = lifter.Lift(entry, null, null, simplify: true, promoteFrameSlots: false);
         if (!lifted.Succeeded) return new(method, entry, null, [new(entry, $"提升 {lifted.Errors[0]}")]);
-        rewriter.Run(lifted.Function);
+        var idioms = rewriter.Run(lifted.Function);
         var effects = new CallMemoryEffects(shapes.Of, abi);
-        return PlatformInvokeStub.Read(lifted.Function, facts.Model.Image, effects) is { } import
+        MethodRecoveryResult result = PlatformInvokeStub.Read(lifted.Function, facts.Model.Image, effects) is { } import
             ? new(method, entry, null, []) { Declaration = RuntimeDeclarationKind.PlatformInvoke, PlatformImport = import }
             : new(method, entry, null, [new(entry, "运行时 P/Invoke 桩的描述符不能识别")]);
+        return facts.Options.Diagnostics.PassHits ? result with { Passes = idioms.Passes } : result;
     }
 
     private MethodRecoveryResult Run(MethodRef method, ulong entry)
     {
-        if (!Analyze(method, entry).TryGet(out var analysis, out var failure))
-            return new(method, entry, null, [new(failure.Address, failure.Reason)]);
-        return Lower(analysis) with { Rejections = Attribution(analysis.Idioms) };
+        List<PassStep>? passes = facts.Options.Diagnostics.PassHits ? [] : null;
+        MethodRecoveryResult result = Analyze(method, entry, null, passes).TryGet(out var analysis, out var failure)
+            ? Lower(analysis) with { Rejections = Attribution(analysis.Idioms) }
+            : new(method, entry, null, [new(failure.Address, failure.Reason)]);
+        return passes is null ? result : result with { Passes = passes };
     }
 
     /// <summary>L2 留下的归因线索：证明被拒绝的规则，以及没有归一的运行时痕迹。</summary>
@@ -269,7 +272,8 @@ public sealed class MethodDecompiler
     private const int MaxTableRounds = 8;
 
     /// <param name="tableCounts">前几遍在 SSA 上证明了上界、而提升时没能解析的跳转表：跳转地址到表项个数。</param>
-    private RecoveryResult<MethodAnalysis> Analyze(MethodRef method, ulong entry, IReadOnlyDictionary<ulong, int>? tableCounts, int tableRound = 0)
+    private RecoveryResult<MethodAnalysis> Analyze(MethodRef method, ulong entry, IReadOnlyDictionary<ulong, int>? tableCounts,
+        List<PassStep>? passes = null, int tableRound = 0)
     {
         if (abi.Machine(method, out var problem) is not { } signature)
             return RecoveryDiagnostics.Fail(entry, $"签名 {problem}", rule: "Prepare");
@@ -282,6 +286,8 @@ public sealed class MethodDecompiler
             return RecoveryDiagnostics.Fail(entry, $"提升 {lifted.Errors[0]}", rule: "Prepare");
         var function = lifted.Function;
         var idioms = rewriter.Run(function);
+        // 失败前的改写和跳转表补全引起的重新分析都属于这个目标。
+        passes?.AddRange(idioms.Passes);
         if (idioms.Errors.Count > 0)
             return RecoveryDiagnostics.Fail(entry, $"L2 {idioms.Errors[0]}", rule: "Prepare");
         GenericContext.Instantiate(function, method);
@@ -385,7 +391,7 @@ public sealed class MethodDecompiler
         if (tableRound < MaxTableRounds && JumpTableCounts(function, values) is var counts && counts.Keys.Any(k => tableCounts?.ContainsKey(k) != true))
         {
             foreach (var (address, count) in tableCounts ?? new Dictionary<ulong, int>()) counts.TryAdd(address, count);
-            return Analyze(method, entry, counts, tableRound + 1);
+            return Analyze(method, entry, counts, passes, tableRound + 1);
         }
         return new MethodAnalysis(method, entry, signature, function, idioms, layout, values)
         {

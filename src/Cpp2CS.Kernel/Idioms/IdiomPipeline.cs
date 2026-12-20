@@ -96,7 +96,7 @@ internal static class IdiomPipeline
         {
             changed.Clear();
             foreach (var rule in Table)
-                if ((first && round == 0 || !rule.Once) && state.Passes.Run($"idioms.{rule.Name}", () => Apply(state, rule)))
+                if ((first && round == 0 || !rule.Once) && state.Passes.Run($"idioms.{rule.Name}", () => Apply(state, rule), static changed => changed))
                     changed.Add(rule.Name);
             if (changed.Count == 0) break;
         }

@@ -9,7 +9,7 @@ public sealed class PassList(MachineFunction function, List<PassStep> steps, Sta
 {
     public void Run(string name, Action action) => Run(name, () => { action(); return 0; });
 
-    public T Run<T>(string name, Func<T> action)
+    public T Run<T>(string name, Func<T> action, Func<T, bool>? ruleHit = null)
     {
         rewriter?.Attach(function);
         var before = Statements();
@@ -18,7 +18,7 @@ public sealed class PassList(MachineFunction function, List<PassStep> steps, Sta
         rewriter?.Attach(function);
         var after = Statements();
         steps.Add(new(name, !before.SequenceEqual(after, ReferenceEqualityComparer.Instance), before.Length, after.Length,
-            1, PassConvergence.Single, Stopwatch.GetElapsedTime(started).TotalMilliseconds));
+            1, PassConvergence.Single, Stopwatch.GetElapsedTime(started).TotalMilliseconds) { RuleHit = ruleHit?.Invoke(result) });
         return result;
     }
 
