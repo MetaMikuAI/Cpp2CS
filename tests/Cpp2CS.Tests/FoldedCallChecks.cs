@@ -219,7 +219,8 @@ internal static class FoldedCallChecks
         check.True(chaining.Method?.Method == parentCtor, "未初始化的接收者只匹配直接基类构造，排除排在前面的枚举参数和更远祖类");
         AnalyzeFolded(f, entry, [takeEnum, rootCtor], childCtor,
             [Invoke(input), new Return(0x24)], out var distant, out _);
-        check.True(distant.Method is null && distant.SurvivingCandidates is null, "没有直接基类候选时也不能在 this 上越级构造");
+        check.True(distant is { Method: null, SurvivingCandidates: null, ConstructorInputs: [var ancestor] } && ancestor.Method == rootCtor,
+            "越级构造只交给内联证明，不直接绑定");
         Call Named(MethodDef target) => new(0x20, CallKind.Direct, Expr.C(entry, 64))
         {
             Sources = [first, Storage.Gpr(1)], Arguments = [input, new Symbol(SymbolKind.Method, new MethodRef(target, [], []))],
@@ -228,7 +229,8 @@ internal static class FoldedCallChecks
             [Named(rootCtor), new Return(0x24)], out var namedRoot, out _);
         AnalyzeFolded(f, entry, [parentCtor, rootCtor], childCtor,
             [Named(parentCtor), new Return(0x24)], out var namedParent, out _);
-        check.True(namedRoot.Method is null && namedParent.Method?.Method == parentCtor,
+        check.True(namedRoot is { Method: null, ConstructorInputs: [var named] } && named.Method == rootCtor
+            && namedParent.Method?.Method == parentCtor,
             "隐藏实参明确指名的构造也必须满足 this 的直接构造约束");
 
         var result = new Variable(first, 1);
@@ -236,18 +238,66 @@ internal static class FoldedCallChecks
         {
             Op = new RuntimeOp(OpKind.NewObject, childType), Results = [first], Defines = [result],
         };
-        bool AmbiguousAfterAllocation(MethodDef earlier, MethodDef later)
+        CallBinding AfterAllocation(params MethodDef[] constructors)
         {
             var call = Invoke(new Use(result, 64));
             var block = new Block(0) { End = 0x40, Statements = [Allocate(), call, new Return(0x24)] };
-            AnalyzeFoldedBlocks(f, entry, [takeEnum, later, earlier], invoke, [block], call,
-                out var pending, out var oracle, out _);
-            var final = oracle.ResolveWithFoldedTieBreak(call);
-            return pending.Method is null && final.FoldedAmbiguous && final.Method?.Method == earlier
-                && final.SurvivingCandidates is [var a, var b] && a.Method == earlier && b.Method == later;
+            AnalyzeFoldedBlocks(f, entry, [takeEnum, .. constructors], invoke, [block], call,
+                out _, out var oracle, out _);
+            return oracle.ResolveWithFoldedTieBreak(call);
         }
-        check.True(AmbiguousAfterAllocation(rootCtor, parentCtor), "分配后两个祖类构造都相容时按令牌决胜并标记歧义");
-        check.True(AmbiguousAfterAllocation(parentCtor, childCtor), "分配类型自己的构造与基类构造都相容时仍有歧义");
+        var indirect = AfterAllocation(parentCtor, rootCtor);
+        check.True(indirect is { Method: null, FoldedAmbiguous: false, ConstructorInputs.Count: 2 }
+            && indirect.ConstructorInputs.Select(m => m.Method).ToHashSet().SetEquals([rootCtor, parentCtor]),
+            "分配后只剩两个祖类时都交给证明，不能按远近或令牌绑定");
+        check.True(AfterAllocation(parentCtor, childCtor, rootCtor) is
+            { Method.Method: var exact, FoldedAmbiguous: false, ConstructorInputs.Count: 0 } && exact == childCtor,
+            "分配类型自己的构造通过核对时只保留它");
+
+        // 由原始 SSA 调用经折叠核对和实际下降进入联合执行。模板里的事件决定哪条祖先假设成立。
+        MethodRecoveryResult Recover(bool allocation, bool available, params MethodDef[] candidates)
+        {
+            var caller = new MethodRef(allocation ? invoke : childCtor, [], []);
+            var call = Invoke(allocation ? new Use(result, 64) : input);
+            var block = new Block(0) { End = 0x40, Statements = [.. allocation ? new[] { Allocate() } : [], call, new Return(0x24)] };
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x40, CodeRegion.Managed, default), Blocks = [block] };
+            function.Renumber();
+            var facts = f.BuildFacts(new() { [entry] = candidates.Select(m => new MethodRef(m, [], [])).ToArray() });
+            var env = new MethodEnvironment(caller, facts.Abi.Machine(caller, out _)!, new CallShapes(facts, facts.Abi, (_, _) => false));
+            var values = ValueModel.Build(function, env);
+            var oracle = new TypeOracle(f.Types, facts, caller, env.Shape, values);
+            var binding = oracle.ResolveWithFoldedTieBreak(call);
+            var analysis = new MethodAnalysis(caller, 0, env.Signature, function, new(), new([]), values)
+            {
+                Environment = env,
+                FoldedCalls = new Dictionary<CallSite, CallBinding> { [call.Site] = binding },
+            };
+            MethodRecoveryResult? Template(MethodRef method)
+            {
+                if (!available || method.Method != (allocation ? childCtor : parentCtor)) return null;
+                var self = new ArgumentValue(-1, method.DeclaringType, 64);
+                var target = new MethodRef(allocation ? parentCtor : rootCtor, [], []);
+                var initialize = new ManagedCall(0, new(target, self, [], false), null);
+                return new(method, 0, new(method, [new(0, [initialize, new ManagedReturn(4, null)])]), []);
+            }
+            return MethodDecompiler.Lower(analysis, f.Types, facts, Template, Template);
+        }
+
+        var chained = Recover(false, true, takeEnum, rootCtor);
+        check.True(chained.Body?.Blocks.SelectMany(b => b.Statements).OfType<ManagedCall>().SingleOrDefault()
+            is { Inlined: true, Invocation.Method.Method: var direct } && direct == parentCtor
+            && chained.Calls is [{ Selected: null, Status: "proof-input" }], "越级调用按直接基类自己的模板证回基类构造");
+        foreach (var candidates in new[] { new[] { rootCtor, parentCtor }, new[] { parentCtor, rootCtor } })
+        {
+            var created = Recover(true, true, candidates);
+            check.True(created.Body?.Blocks.SelectMany(b => b.Statements).OfType<ManagedAssignment>()
+                .Any(a => a.Value is NewObjectValue { Transparent: true } value && value.Constructor.Method == childCtor) == true
+                && !created.HasAmbiguousFoldedCall, "祖先顺序不影响分配类型自身的 newobj 证明");
+        }
+        foreach (var failed in new[] { Recover(false, false, rootCtor, takeEnum), Recover(true, false, rootCtor, parentCtor) })
+            check.True(failed.Body is null && failed.Holes.Count > 0 && failed.Partial?.Blocks.SelectMany(b => b.Statements)
+                .Any(s => s is ManagedCall or ManagedAssignment { Value: NewObjectValue }) == false,
+                "没有构造模板时留洞，部分体也不保留祖先构造");
 
         var parentString = f.AddMethod(parent, ".ctor", ctor, f.Void, 0x0600000c, f.Param("s", f.Types.String));
         var rootInt = f.AddMethod(root, ".ctor", ctor, f.Void, 0x0600000d, f.Param("i", f.Int32));
@@ -257,8 +307,19 @@ internal static class FoldedCallChecks
         };
         AnalyzeFolded(f, entry, [parentString, rootInt], invoke,
             [Allocate(), withNumber, new Return(0x24)], out var numeric, out _);
-        check.True(numeric.Method?.Method == rootInt && !numeric.FoldedAmbiguous && numeric.SurvivingCandidates?.Count == 1,
-            "非零常量排除直接基类的字符串构造，保留祖类的整数构造");
+        check.True(numeric is { Method: null, FoldedAmbiguous: false, ConstructorInputs: [var integer] } && integer.Method == rootInt,
+            "非零常量排除直接基类的字符串构造，祖类的整数构造只供证明");
+        var childString = f.AddMethod(child, ".ctor", ctor, f.Void, 0x0600000e, f.Param("s", f.Types.String));
+        AnalyzeFolded(f, entry, [childString, rootInt], invoke,
+            [Allocate(), withNumber, new Return(0x24)], out var rejectedExact, out _);
+        check.True(rejectedExact is { Method: null, ConstructorInputs: [var remaining] } && remaining.Method == rootInt,
+            "过不了实参核对的分配类型构造不能排除相容祖先");
+
+        var later = Invoke(new Use(result, 64)) with { Address = 0x28 };
+        var both = new Block(0) { End = 0x40, Statements = [Allocate(), withNumber, later, new Return(0x30)] };
+        AnalyzeFoldedBlocks(f, entry, [childString, parentString, childCtor], invoke, [both], later,
+            out var afterRejected, out _, out _);
+        check.True(afterRejected.Method?.Method == childCtor, "先前调用中实参不符的构造不能当作对象已初始化");
 
         AnalyzeFolded(f, entry, [takeInt, instance], invoke, [Invoke(input), new Return(0x24)], out var reference, out _);
         check.True(reference.Method?.Method == instance, "普通托管引用实参不可切成整数抢占实例调用");

@@ -16,6 +16,8 @@ public sealed record ManagedCall(ulong Address, ManagedInvocation Invocation, Lo
 {
     /// <summary>由内联认回（内联认回）得到：原生代码在此处内联了被调方法，执行对照按被调方法的方法体透明执行。</summary>
     public bool Inlined { get; init; }
+    /// <summary>原生调用仅作为内联构造证明的输入，未被构造模板吸收时必须留洞。</summary>
+    internal bool ConstructorProofOnly { get; init; }
     /// <summary>对调用方不可访问、等待内联的逆证明改写成可访问包装调用；只在恢复过程中出现。</summary>
     public PendingAccess? Pending { get; init; }
 }

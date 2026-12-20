@@ -22,6 +22,9 @@ public sealed record MethodAnalysis(MethodRef Method, ulong Entry, MachineSignat
     IdiomResult Idioms, MemoryLayout Memory, ValueModel Values)
 {
     internal MethodEnvironment Environment { get; init; } = null!;
+    internal IReadOnlyDictionary<CallSite, MethodRef>? ConstructorInputs { get; init; }
+    internal MethodRef? ConstructorInput(Call call) => ConstructorInputs?.GetValueOrDefault(call.Site);
+
     /// <summary>路径拆分复制的合流块数。</summary>
     public int Splits { get; init; }
     /// <summary>直接调用代码折叠候选的核对与消歧结果。</summary>
@@ -132,7 +135,10 @@ public sealed class MethodDecompiler
         .Concat(idioms.Residuals.Select(r => new Cpp2CS.Diagnostics.RuleRejection("residual", r.Address, r.Category))).ToArray();
 
     /// <summary>类型与下降。</summary>
-    public MethodRecoveryResult Lower(MethodAnalysis analysis)
+    public MethodRecoveryResult Lower(MethodAnalysis analysis) => Lower(analysis, types, facts, Summary, Template);
+
+    internal static MethodRecoveryResult Lower(MethodAnalysis analysis, ManagedTypes types, ProgramFacts facts,
+        Func<MethodRef, MethodRecoveryResult?> summary, Func<MethodRef, MethodRecoveryResult?> template)
     {
         var oracle = new TypeOracle(types, facts, analysis.Method, analysis.Environment.Shape, analysis.Values, analysis.Memory);
         var uses = new TypeUseAnalysis(analysis, oracle).Run();
@@ -141,8 +147,46 @@ public sealed class MethodDecompiler
                 uses.State == TypeSolveState.Cycle ? "类型 φ 类型求解循环" : "类型 φ 类型求解超过预算")]);
         var referenced = analysis.Function.Blocks.SelectMany(b => b.Statements).SelectMany(ExprMap.Operands).SelectMany(ExprMap.Walk)
             .OfType<Symbol>().Where(s => s.Kind == SymbolKind.Method).Select(s => (MethodRef)s.Value).Distinct().ToArray();
-        var fields = new InlineEvidence(types, analysis.Method, Summary, referenced);
-        var templates = new InlineProof(types, analysis.Method, Template, fields);
+        var fields = new InlineEvidence(types, analysis.Method, summary, referenced);
+        MethodRecoveryResult Attempt(MethodAnalysis input) =>
+            Prove(input, oracle, uses, fields, new InlineProof(types, input.Method, template, fields));
+        var pending = analysis.FoldedCalls.Where(p => p.Value.ConstructorInputs.Count > 0).ToArray();
+        if (pending.Length == 0) return Attempt(analysis);
+
+        // 联合执行按确切的事件身份比较。每种祖先假设只进入临时下降，不写入 Resolved 或类型解。
+        const int maxTrials = 32;
+        var trials = 1;
+        foreach (var site in pending)
+        {
+            if (site.Value.ConstructorInputs.Count > maxTrials / trials)
+                return new(analysis.Method, analysis.Entry, null, [new(analysis.Entry, "构造 内联证明候选组合超过预算")]);
+            trials *= site.Value.ConstructorInputs.Count;
+        }
+
+        MethodRecoveryResult? firstFailure = null, proved = null;
+        for (var trial = 0; trial < trials; trial++)
+        {
+            var inputs = new Dictionary<CallSite, MethodRef>();
+            var index = trial;
+            foreach (var site in pending)
+            {
+                var candidates = site.Value.ConstructorInputs;
+                inputs.Add(site.Key, candidates[index % candidates.Count]);
+                index /= candidates.Count;
+            }
+            var result = Attempt(analysis with { ConstructorInputs = inputs });
+            if (result.Body is null) { firstFailure ??= result; continue; }
+            if (proved is not null)
+                return new(analysis.Method, analysis.Entry, null, [new(analysis.Entry, "构造 多组祖先调用均能通过内联证明")])
+                    { Calls = result.Calls };
+            proved = result;
+        }
+        return proved ?? firstFailure!;
+    }
+
+    private static MethodRecoveryResult Prove(MethodAnalysis analysis, TypeOracle oracle, TypeUsePlan uses, InlineEvidence fields, InlineProof templates)
+    {
+        var types = oracle.Types;
         var lowered = BodyBuilder.Build(analysis, oracle, uses, fields, templates);
         if (lowered.Body is null) return new(analysis.Method, analysis.Entry, null, lowered.Holes);
         var recovered = templates.Run(lowered.Body, lowered.Constructions, lowered.NextLocal);

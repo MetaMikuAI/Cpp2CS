@@ -66,9 +66,15 @@ public sealed partial class TypeOracle
 
         if (TryResolveFoldedHiddenMethodInfo(call, shape, forms, inputs, out var hiddenBinding))
         {
-            if (hiddenBinding.Method is { } named && Abi.Machine(named, out _) is { } signature
-                && !CheckConstructorEligibility(call, named, signature, inputs))
-                return new CallBinding(null, "隐藏 MethodInfo 指名的目标与对象构造状态不符");
+            if (hiddenBinding.Method is { } named && Abi.Machine(named, out _) is { } signature)
+            {
+                if (!CheckConstructorEligibility(call, named, signature, inputs, out var proofOnly))
+                    return new CallBinding(null, "隐藏 MethodInfo 指名的目标与对象构造状态不符");
+                if (named.Method.IsReferenceConstructor && (!CheckCandidateArguments(call, named, signature, inputs)
+                    || ClassInitialization.TriggersOnCall(named, method) && !HasClassInitEvidence(call, named, signature, inputs)))
+                    return new CallBinding(null, "隐藏 MethodInfo 指名的构造与调用现场不符");
+                if (proofOnly) return ConstructorProof([named]);
+            }
             return hiddenBinding;
         }
 
@@ -77,6 +83,7 @@ public sealed partial class TypeOracle
         var maxObservedReadBits = CollectReturnReadWidths(call, pendingOnly: false);
 
         var surviving = new List<MethodRef>();
+        var ancestors = new List<MethodRef>();
         string? singleEvidence = null;
         string? lastGenericFailure = null;
         var allSameDefinition = forms.Count > 0 && forms.All(f => f.Method.Method == forms[0].Method.Method);
@@ -86,18 +93,24 @@ public sealed partial class TypeOracle
             if (candSig is null) continue;
             if (!TryMatchFoldedCandidate(call, shape, entry, candSig, inputs, liveResultRegs, observedResultTypes,
                 resultDereferenced, maxObservedReadBits, allSameDefinition,
-                out var matched, out var evidence, out var genericFailure))
+                out var matched, out var evidence, out var genericFailure, out var proofOnly))
             {
                 if (genericFailure is not null) lastGenericFailure ??= genericFailure;
                 continue;
             }
             if (matched is not null)
             {
+                if (proofOnly) { ancestors.Add(matched); continue; }
                 surviving.Add(matched);
                 singleEvidence ??= evidence;
             }
         }
 
+        // IL2CPP 内联中间构造后可能只剩祖先调用。逐项核对完成后，才知道有无能直接写出的构造。
+        if (surviving.Any(c => c.Method.IsReferenceConstructor))
+            surviving.RemoveAll(c => !c.Method.IsReferenceConstructor);
+        else if (ancestors.Count != 0)
+            return ConstructorProof(ancestors.Distinct(NativeBindings.MethodInstances).ToArray());
         var ordered = OrderFoldedCandidates(surviving);
         if (ordered.Length > 1 && ordered.All(c => c.Method.Owner.IsValueType && c.Method.Name == ".ctor")
             && ConstructedCopyType(call) is { } copied
@@ -351,8 +364,10 @@ public sealed partial class TypeOracle
         bool allSameDefinition,
         out MethodRef? matched,
         out string? evidence,
-        out string? genericFailure)
+        out string? genericFailure,
+        out bool proofOnly)
     {
+        proofOnly = false;
         matched = null;
         evidence = null;
         genericFailure = null;
@@ -437,7 +452,7 @@ public sealed partial class TypeOracle
         target = validated.Method;
 
         // 4. 核对 ECMA-335 构造函数与未初始化 this / NewObject 合法性
-        if (!CheckConstructorEligibility(call, target, candSig, inputs))
+        if (!CheckConstructorEligibility(call, target, candSig, inputs, out proofOnly))
             return false;
 
         // 5. 核对类初始化严格支配依据
@@ -597,12 +612,17 @@ public sealed partial class TypeOracle
         && (TypeRefs.SameInstantiation(candidate.DeclaringType, caller.DeclaringType)
             || IsDirectBase(caller.DeclaringType, candidate.DeclaringType));
 
+    private static CallBinding ConstructorProof(IReadOnlyList<MethodRef> ancestors) =>
+        new(null, "祖先构造仅供内联证明") { ConstructorInputs = ancestors };
+
     private bool CheckConstructorEligibility(
         Call call,
         MethodRef candidate,
         MachineSignature candSig,
-        IReadOnlyList<Sym> inputs)
+        IReadOnlyList<Sym> inputs,
+        out bool proofOnly)
     {
+        proofOnly = false;
         var isRefCtor = candidate.Method.IsReferenceConstructor;
         var selfSym = ReceiverIdentity(call, candSig, inputs);
         var callerIsRefCtor = method.Method.IsReferenceConstructor && method.Method.Owner.BaseType is not null;
@@ -625,15 +645,22 @@ public sealed partial class TypeOracle
         if (callerIsRefCtor && selfSym is ArgSym { Index: -1 })
         {
             if (!CanReachWithoutThisInit(call)) return !isRefCtor;
-            return IsDirectCtorTarget(method, candidate);
+            proofOnly = !IsDirectCtorTarget(method, candidate);
+            return OnChain(method.DeclaringType);
         }
 
         // 新分配对象的构造链可能已被内联多层，入口只能约束声明类型在这条继承链上。
         if (selfSym is ResultSym { Site.Op.Kind: OpKind.NewObject } allocated && CanReachWithoutObjectInit(allocated, call))
-            return isRefCtor && DeclaringInstance(ClassOperand(allocated.Site), candidate.Method.Owner) is { } owner
-                && TypeRefs.SameInstantiation(owner, candidate.DeclaringType);
+        {
+            if (ClassOperand(allocated.Site) is not { } type || !OnChain(type)) return false;
+            proofOnly = !TypeRefs.SameInstantiation(type, candidate.DeclaringType);
+            return true;
+        }
 
         return !isRefCtor;
+
+        bool OnChain(TypeRef? type) => isRefCtor && DeclaringInstance(type, candidate.Method.Owner) is { } owner
+            && TypeRefs.SameInstantiation(owner, candidate.DeclaringType);
     }
 
     private bool CanReachWithoutThisInit(Call targetCall)
@@ -672,6 +699,7 @@ public sealed partial class TypeOracle
             return PassesSymInReceiverSlot(other, shapes(other).Signature, s => s is ArgSym { Index: -1 });
         }
         var otherShape = shapes(other);
+        if (otherShape.IsFolded) return CheckedInitialization(other, s => s is ArgSym { Index: -1 });
         foreach (var (cand, candSig, _) in otherShape.CandidateForms)
         {
             if (candSig is not null && IsDirectCtorTarget(method, cand)
@@ -722,6 +750,7 @@ public sealed partial class TypeOracle
             return PassesSymInReceiverSlot(other, shapes(other).Signature, s => ReferenceEquals(s, allocated));
         }
         var otherShape = shapes(other);
+        if (otherShape.IsFolded) return CheckedInitialization(other, s => ReferenceEquals(s, allocated));
         foreach (var (cand, candSig, _) in otherShape.CandidateForms)
         {
             if (candSig is not null && cand.Method.IsReferenceConstructor
@@ -730,6 +759,15 @@ public sealed partial class TypeOracle
                 return true;
         }
         return false;
+    }
+
+    // 前序折叠调用也只能用核对后的构造身份截断未初始化路径。待证调用若失败，整个方法会留洞。
+    private bool CheckedInitialization(Call call, Func<Sym, bool> receiver)
+    {
+        var binding = Binding(call);
+        var targets = binding.Method is { } target ? [target] : binding.SurvivingCandidates ?? binding.ConstructorInputs;
+        return targets.Count != 0 && targets.All(m => m.Method.IsReferenceConstructor
+            && PassesSymInReceiverSlot(call, Abi.Machine(m, out _), receiver));
     }
 
     private bool PassesSymInReceiverSlot(Call other, MachineSignature? sig, Func<Sym, bool> match)

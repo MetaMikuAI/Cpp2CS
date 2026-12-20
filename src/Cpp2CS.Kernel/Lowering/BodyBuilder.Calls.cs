@@ -20,11 +20,12 @@ internal sealed partial class BodyBuilder
         var shape = analysis.Environment.Shape(call);
         if (call.Op is { } op && shape.IsRuntime)
             return LowerRuntime(block, index, call, op, arguments, output);
-        var signature = shape.Signature;
+        var ancestor = analysis.ConstructorInput(call);
+        var signature = ancestor is null ? shape.Signature : oracle.Abi.Machine(ancestor, out _);
         MethodRef? callee = null;
         if (analysis.FoldedCalls.TryGetValue(call.Site, out var foldedBinding))
         {
-            callee = signature is not null ? oracle.Callee(call) : foldedBinding.Method;
+            callee = ancestor ?? (signature is not null ? oracle.Callee(call) : foldedBinding.Method);
             if (foldedBinding.FoldedAmbiguous && foldedBinding.Method is not null && signature is not null && callee is not null)
                 ambiguousFoldedBlocks.Add(block);
             var targetFailure = foldedBinding.Method is null ? foldedBinding.Reason : signature is null ? "调用 目标或签名未知" : null;
@@ -65,6 +66,13 @@ internal sealed partial class BodyBuilder
             pendingReceiver = Local(construction, allocatedType);
             pendingConstructions[pendingReceiver.Variable] = new(call.Address, allocatedType, callee);
             construction = null;
+        }
+        if (ancestor is not null && pendingReceiver is null && (construction is not null
+            || contents.Length == 0 || SymTable.Resolve(contents[0]) is not ArgSym { Index: -1 }))
+        {
+            const string reason = "构造 待证祖先调用的接收者不明";
+            holes.Add(new(call.Address, reason));
+            return AddHole(output, new Statement(new ManagedHole(call.Address, reason, false)));
         }
         var managed = new List<ManagedValue>();
         ManagedValue? receiver = null;
@@ -142,10 +150,10 @@ internal sealed partial class BodyBuilder
             // 尾调用即调用后返回：结果寄存器原样返回，调用方没有返回值时丢弃。
             var returnsValue = oracle.ReturnType is { } target && !ManagedTypes.IsVoid(target);
             if (returnsValue && result is null) return new Statement(new ManagedHole(call.Address, "调用 尾调用的被调方法没有返回值", true));
-            output.Add(AccessChecked(new ManagedCall(call.Address, invocation, returnsValue ? result : null) { Inlined = call.Inlined || shape.LocalCopy }));
+            output.Add(AccessChecked(new ManagedCall(call.Address, invocation, returnsValue ? result : null) { Inlined = call.Inlined || shape.LocalCopy, ConstructorProofOnly = ancestor is not null }));
             return new Statement(new ManagedReturn(call.Address, returnsValue ? result : null));
         }
-        var lowered = AccessChecked(new ManagedCall(call.Address, invocation, result) { Inlined = call.Inlined || shape.LocalCopy });
+        var lowered = AccessChecked(new ManagedCall(call.Address, invocation, result) { Inlined = call.Inlined || shape.LocalCopy, ConstructorProofOnly = ancestor is not null });
         output.Add(lowered);
         // 提升的单元由调用写出的版本承接；其他结果缓冲区（不透明返回值、未提升的可寻址局部、堆上的位置）要把结果写到调用者给出的位置。
         if (result is not null && signature.Return is { Transfer: Transfer.ResultBuffer } buffer

@@ -30,8 +30,11 @@ internal static class ConstructionPrelude
             if (statement is Define && values.ReadsAt(statement).Count == 0 || statement is Nop) continue;
             if (statement is Store && oracle.Decompose(operands[0]).Root == result && !Contains(operands[1])) continue;
             if (statement is Call { Op.Kind: OpKind.WriteBarrier } && oracle.Decompose(operands[1]).Root == result && !Contains(operands[2])) continue;
-            if (statement is not Call call || analysis.Environment.Shape(call).Signature?.This is not { } receiver
-                || oracle.Callee(call) is not { Method: { Name: ".ctor", IsStatic: false }, DeclaringType: DefinitionRef declaring } constructor
+            if (statement is not Call call) return null;
+            var ancestor = analysis.ConstructorInput(call);
+            var signature = ancestor is null ? analysis.Environment.Shape(call).Signature : oracle.Abi.Machine(ancestor, out _);
+            if (signature?.This is not { } receiver
+                || (ancestor ?? oracle.Callee(call)) is not { Method: { Name: ".ctor", IsStatic: false }, DeclaringType: DefinitionRef declaring } constructor
                 || declaring.Definition == allocated.Definition) return null;
             var content = values.ArgumentContent(call, receiver, operands.Skip(1).Take(call.Arguments.Length).ToArray());
             return SymTable.Resolve(content) == result ? (allocated, constructor, call.Address) : null;

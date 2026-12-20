@@ -121,12 +121,26 @@ internal sealed class InlineProof
         body = BaseConstructor(body);
         var constructionFailures = new Dictionary<Variable, string>();
         body = Constructions(body, constructions, constructionFailures);
+        if (body.Blocks.SelectMany(b => b.Statements).Any(s => s is ManagedCall { ConstructorProofOnly: true }))
+        {
+            // 只有构造模板能消解待证事件。失败时先封闭新对象的所有使用，再封闭剩余的越级调用。
+            body = SealConstructions(body, constructions, constructionFailures);
+            body = body with { Blocks = body.Blocks.Select(b => b with { Statements = b.Statements.Select(SealAncestor).ToArray() }).ToArray() };
+        }
         body = Accesses(body);
         body = DeadPendingReads(OverlaidReads(body));
         body = ClearCallAccess(Seal(body));
         body = SealConstructions(body, constructions, constructionFailures);
         body = RestoreBaseCalls(body);
         return new(body, holes.ToArray(), rules.ToArray());
+    }
+
+    private ManagedStatement SealAncestor(ManagedStatement statement)
+    {
+        if (statement is not ManagedCall { ConstructorProofOnly: true } call) return statement;
+        var reason = $"构造 祖先调用 {call.Invocation.Method} 未能证回直接基类构造";
+        holes.Add(new(call.Address, reason));
+        return new ManagedHole(call.Address, reason, false);
     }
 
     // 非当前实例上的可重写方法直调也可能同时是待证访问，统一在这里检查候选的唯一性。

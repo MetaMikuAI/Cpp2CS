@@ -15,12 +15,18 @@ public sealed record CallBinding(MethodRef? Method, string Reason)
     /// <summary>代码折叠多候选经调用现场核对后剩余的候选（多于 1 个时记录）。</summary>
     public IReadOnlyList<MethodRef>? SurvivingCandidates { get; init; }
 
+    /// <summary>祖先构造只提供待证事件，不是可绑定的目标，也不参加折叠决胜。</summary>
+    internal IReadOnlyList<MethodRef> ConstructorInputs { get; init; } = [];
+
     /// <summary>该调用通过代码折叠多候选按（程序集名，token）升序消歧选中，方法需标"折叠候选不唯一"。</summary>
     public bool FoldedAmbiguous { get; init; }
 
     public CallResolution At(ulong site, ulong? nativeEntry, int typeVersion, int block, IReadOnlyList<MethodRef> candidates,
         string origin, string? targetProblem = null)
     {
+        if (ConstructorInputs.Count > 0)
+            return new(site, nativeEntry, typeVersion, ConstructorInputs.Select(m => new CallCandidate(m, Reason)).ToArray(),
+                null, "proof-input") { Block = block, Reason = Reason };
         if (SurvivingCandidates is { Count: > 1 } surviving)
         {
             var resolved = Method is not null && targetProblem is null;
