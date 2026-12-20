@@ -23,6 +23,9 @@ internal sealed partial class ClassConstructorProof
 
     private void CheckFold(Assertions checks)
     {
+        var world = new World(index, 1, new Hints([], []), null, new InputOverrides(ForceUninitializedClasses: true));
+        side = new NativeSide(world, cpu);
+        world.Active = side;
         var cold = Facts.Model.Methods.First(m => m.Name == ".cctor" && m.Address != 0
             && m.Owner.GenericParameters.Count == 0 && !index.EagerTypes.Contains(m.Owner)
             && Facts.Code.At(m.Address) is { Region: CodeRegion.Managed } f && f.Start == m.Address);
@@ -67,6 +70,13 @@ internal sealed partial class ClassConstructorProof
                 && !f.Attributes.HasFlag(System.Reflection.FieldAttributes.Literal));
         var other = world.StaticAddress(new FieldRef(field, new DefinitionRef(field.Owner, [])));
         statics = (World.RuntimeBase, 8);
+        side = new NativeSide(world, cpu);
+        Access(other, 8, true, 0);
+        checks.Equal(ProofStatus.ExternalWrite, status, "拒绝直接写另一类的静态字段");
+        status = null;
+        Access(other, 8, false, 0);
+        checks.Equal(ProofStatus.ExternalRead, status, "拒绝直接读另一类的静态字段");
+        status = null;
         objects.Add((World.HeapBase, 16));
         Barrier(null, i => i == 0 ? statics.Address : World.HeapBase);
         checks.True(status == null, "本类和新对象内的地址可作写屏障参数");
