@@ -30,7 +30,7 @@ internal sealed partial class BodyBuilder
                 ambiguousFoldedBlocks.Add(block);
             var targetFailure = foldedBinding.Method is null ? foldedBinding.Reason : signature is null ? "调用 目标或签名未知" : null;
             callResolutions.Add(foldedBinding.At(call.Address, call.Target is Const native ? native.Value : null,
-                oracle.TypeRevision, block.Index, shape.EntryCandidates, "原生入口", targetFailure));
+                shape.EntryCandidates, targetFailure));
         }
         else if (shape.IsFolded)
         {
@@ -38,7 +38,7 @@ internal sealed partial class BodyBuilder
             callee = signature is not null ? binding.Method : null;
             var targetFailure = binding.Method is null ? binding.Reason : signature is null ? "调用 目标或签名未知" : null;
             callResolutions.Add(binding.At(call.Address, call.Target is Const native ? native.Value : null,
-                oracle.TypeRevision, block.Index, shape.EntryCandidates, "原生入口", targetFailure));
+                shape.EntryCandidates, targetFailure));
         }
         if (signature is null)
         {

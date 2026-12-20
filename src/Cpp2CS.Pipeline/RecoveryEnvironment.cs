@@ -10,6 +10,7 @@ internal static class RecoveryEnvironment
         FactCacheDirectory = Environment.GetEnvironmentVariable("CPP2CS_FACT_CACHE"),
         Diagnostics = new()
         {
+            PassHits = Environment.GetEnvironmentVariable("CPP2CS_PASS_HITS") == "1",
             Emit = Environment.GetEnvironmentVariable("CPP2CS_EMIT_DEBUG") == "1",
             Exceptions = Environment.GetEnvironmentVariable("CPP2CS_EH_DEBUG") == "1",
             SourceDump = Environment.GetEnvironmentVariable("CPP2CS_SOURCE_DUMP"),

@@ -9,6 +9,8 @@ public interface IDiagnosticSink
 
 public sealed record DiagnosticOptions
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool PassHits { get; init; }
     public bool Emit { get; init; }
     public bool Exceptions { get; init; }
     public string? SourceDump { get; init; }

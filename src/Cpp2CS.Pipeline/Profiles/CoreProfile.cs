@@ -110,6 +110,7 @@ internal static class CoreProfile
             "hole" => result.Holes.FirstOrDefault()?.Reason ?? emitProblems.GetValueOrDefault(result) ?? "",
             "illegal" => verifierFailures.TryGetValue(result.Method.Method, out var failure) ? failure.Detail : "ILVerify 不合法",
             "declaration" => result.Declaration?.ToString() ?? "",
+            "unverified" when result.HasAmbiguousFoldedCall => "折叠候选不唯一",
             _ => null,
         };
         ReportStage.WritePublications(output, results, skeleton);

@@ -49,6 +49,12 @@ public sealed record RecoveryRequest(string Binary, string Metadata, string Outp
             if (option == "--no-source") { request = request with { NoSource = true }; continue; }
             if (option == "--stubs-only") { request = request with { StubsOnly = true }; continue; }
             if (option == "--keep-going") { request = request with { KeepGoing = true }; continue; }
+            if (option == "--pass-hits")
+            {
+                var settings = request.Options;
+                request = request with { Options = settings with { Diagnostics = settings.Diagnostics with { PassHits = true } } };
+                continue;
+            }
             if (++i == options.Length) throw new ArgumentException($"{option} 缺少参数");
             var value = options[i];
             if (option is "--namespaces" or "--assemblies" or "--methods" or "--types") scopes++;

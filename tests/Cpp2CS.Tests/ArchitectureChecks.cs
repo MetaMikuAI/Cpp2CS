@@ -61,7 +61,8 @@ internal static class ArchitectureChecks
         SharedValueModel(checks, facts, types);
         FrameForwards(checks, facts);
         ExceptionShapes(checks, types);
-        PlatformInvokeDeclarations(checks, facts, types);
+        ExternCallChecks.PlatformInvokeDescriptors(checks, facts);
+        PlatformInvokePublicationChecks.Run(checks, facts, binary, metadata);
         StackBoxes(checks, facts, types);
         ExceptionStacks(checks, facts);
         FieldAvailability(checks, types);
@@ -620,22 +621,6 @@ internal static class ArchitectureChecks
         }
     }
 
-    /// <summary>私有栈槽的保存与读回：每条路径都到达同值的完整写入才转发。</summary>
-    /// <summary>extern 方法恢复成带库名与入口的声明，不恢复原生桩的方法体。</summary>
-    private static void PlatformInvokeDeclarations(Assertions check, ProgramFacts facts, ManagedTypes types)
-    {
-        var decompiler = new MethodDecompiler(facts, types);
-        var methods = facts.Model.Methods.Where(m => m.Address != 0 && (m.Attributes & MethodAttributes.PinvokeImpl) != 0
-            && m.GenericParameters.Count == 0 && m.Owner.GenericParameters.Count == 0).Take(8).ToArray();
-        check.True(methods.Length > 0, "样本含 extern 方法");
-        foreach (var method in methods)
-        {
-            var result = decompiler.Recover(new MethodRef(method, [], []), method.Address);
-            check.True(result is { Declaration: RuntimeDeclarationKind.PlatformInvoke, Body: null, Holes.Count: 0, PlatformImport: { Library.Length: > 0, EntryPoint.Length: > 0 } },
-                $"{method.Name} 恢复成导入声明：{string.Join("；", result.Holes.Select(h => h.Reason))}");
-        }
-    }
-
     /// <summary>异常区域的规范形：多入口 try 收拢到分派块，分派只改写从外部进入的边。</summary>
     private static void ExceptionShapes(Assertions check, ManagedTypes types)
     {
@@ -1065,13 +1050,22 @@ internal static class ArchitectureChecks
         var wrongScalar = new ArgumentValue(0, structure, 32);
         check.True(Validate(new UnaryValue(UnOp.FNeg, wrongScalar, types.Single, 32)) is not null, "相同位宽不能把结构体当作浮点标量");
         check.True(Validate(new ComparisonValue(Cond.FEq, wrongScalar, wrongScalar, types.Boolean)) is not null, "浮点比较检查隐含位重解释");
-        check.True(Validate(new ConversionValue(ConvKind.FloatToFloat, new ArgumentValue(0, types.Int32, 32), types.Double, 64)) is null,
-            "同宽整数可经核心库位重解释后转换浮点");
+        var bits = new ConstantValue(0x3f800000, types.Int32, 32);
+        var conversion = Validate(new ConversionValue(ConvKind.FloatToFloat, bits, types.Double, 64));
+        if (types.CorlibMethod("System.BitConverter", "Int32BitsToSingle", types.Int32) is { Method.IsStatic: true } convert
+            && convert.Method.ReturnType.Equals(types.Single))
+            check.True(conversion is null, "核心库提供同宽位重解释时允许转换浮点");
+        else
+            check.True(conversion is { Kind: EmissionProblemKind.Unsupported, Address: 0 },
+                "缺少整数到浮点的位重解释方法时拒绝转换");
         check.True(Validate(new ConversionValue(ConvKind.FloatToFloat, new ArgumentValue(0, types.Single, 32), types.Double, 64)) is null,
             "合法浮点扩展保留");
-        var integer = new ArgumentValue(0, types.UInt64, 64);
-        check.True(Validate(new BinaryValue(BinOp.MulHighU, integer, integer, types.UInt64, 64)) is
-            { Kind: EmissionProblemKind.Unsupported }, "未实现的高位乘法在写出前报错");
+        var integer = new ConstantValue(ulong.MaxValue, types.UInt64, 64);
+        check.True(Validate(new BinaryValue(BinOp.MulHighU, integer, integer, types.UInt64, 64)) is null,
+            "无符号高位乘法可以展开为半宽分块乘法");
+        var narrow = new ConstantValue(1, types.UInt16, 16);
+        check.True(Validate(new BinaryValue(BinOp.MulHighU, narrow, narrow, types.UInt16, 16)) is
+            { Kind: EmissionProblemKind.Unsupported }, "高位乘法不能按 16 位展开");
         check.True(Validate(new UnaryValue(UnOp.Clz, integer, types.UInt64, 64)) is
             { Kind: EmissionProblemKind.Unsupported }, "未实现的一元运算不能被写成取负");
         check.True(Validate(new UnaryValue(UnOp.Neg, integer, types.UInt64, 64)) is null, "合法一元运算保留");

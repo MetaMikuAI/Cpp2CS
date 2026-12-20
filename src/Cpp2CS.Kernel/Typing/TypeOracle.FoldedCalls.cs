@@ -27,27 +27,38 @@ public sealed partial class TypeOracle
         if (baseBinding.SurvivingCandidates is not { Count: > 1 } surviving) return baseBinding;
 
         var pendingReads = CollectReturnReadWidths(call, pendingOnly: true);
+        var rejected = new Dictionary<string, int>(baseBinding.Rejections);
         foreach (var candidate in surviving)
         {
             if (pendingReads.Count > 0 && CandidateDefinedReturnBits(candidate.Concrete(candidate.Method.ReturnType)) is { } bits
                 && (Abi.Machine(candidate, out _) is not { } signature || !CoversReturnReads(signature, bits, pendingReads)))
+            {
+                Reject(rejected, "待决调用读取的返回位宽不足");
                 continue;
+            }
             return new CallBinding(candidate, "折叠候选不唯一（按程序集与 token 升序取首项）")
             {
                 SurvivingCandidates = surviving,
+                SurvivingIndices = baseBinding.SurvivingIndices,
+                Rejections = rejected,
                 FoldedAmbiguous = true,
             };
         }
 
-        return callees[call] = baseBinding with { Reason = "折叠候选的返回位宽均不足以供另一未定折叠调用按寄存器全宽读取" };
+        return callees[call] = baseBinding with { Rejections = rejected, Reason = "折叠候选的返回位宽均不足以供另一未定折叠调用按寄存器全宽读取" };
     }
 
-    private static MethodRef[] OrderFoldedCandidates(IEnumerable<MethodRef> candidates) =>
+    private static void Reject(Dictionary<string, int> counts, string reason, int count = 1)
+    {
+        if (count > 0) counts[reason] = counts.GetValueOrDefault(reason) + count;
+    }
+
+    private static (MethodRef Instance, int Index)[] OrderFoldedCandidates(IEnumerable<(MethodRef Instance, int Index)> candidates) =>
         candidates
-            .Distinct(NativeBindings.MethodInstances)
-            .OrderBy(static m => m.Method.Owner.Assembly, StringComparer.Ordinal)
-            .ThenBy(static m => m.Method.Token)
-            .ThenBy(static m => NativeBindings.Key(m), StringComparer.Ordinal)
+            .DistinctBy(static c => c.Instance, NativeBindings.MethodInstances)
+            .OrderBy(static c => c.Instance.Method.Owner.Assembly, StringComparer.Ordinal)
+            .ThenBy(static c => c.Instance.Method.Token)
+            .ThenBy(static c => NativeBindings.Key(c.Instance), StringComparer.Ordinal)
             .ToArray();
 
     /// <summary>
@@ -65,83 +76,114 @@ public sealed partial class TypeOracle
             ? shape.CandidateForms
             : shape.Candidates.Select(c => (Method: c, Signature: shape.Signature, Problem: (string?)null)).ToArray();
 
+        var rejected = new Dictionary<string, int>();
         if (TryResolveFoldedHiddenMethodInfo(call, shape, forms, inputs, out var hiddenBinding))
         {
             if (hiddenBinding.Method is { } named && Abi.Machine(named, out _) is { } signature)
             {
                 if (!CheckConstructorEligibility(call, named, signature, inputs, out var proofOnly))
-                    return new CallBinding(null, "隐藏 MethodInfo 指名的目标与对象构造状态不符");
-                if (named.Method.IsReferenceConstructor && (!CheckCandidateArguments(call, named, signature, inputs)
+                    hiddenBinding = new CallBinding(null, "隐藏 MethodInfo 指名的目标与对象构造状态不符");
+                else if (named.Method.IsReferenceConstructor && (!CheckCandidateArguments(call, named, signature, inputs)
                     || ClassInitialization.TriggersOnCall(named, method) && !HasClassInitEvidence(call, named, signature, inputs)))
-                    return new CallBinding(null, "隐藏 MethodInfo 指名的构造与调用现场不符");
-                if (proofOnly) return ConstructorProof([named]);
-                if (ValueConstructor(named))
+                    hiddenBinding = new CallBinding(null, "隐藏 MethodInfo 指名的构造与调用现场不符");
+                else if (proofOnly)
+                    hiddenBinding = ConstructorProof([named]);
+                else if (ValueConstructor(named))
                 {
                     EnsureCallUseIndex();
                     if (FilterConstructors(call, [named]).Length == 0)
-                        return new(null, "隐藏 MethodInfo 指名的构造与整值用途冲突");
+                        hiddenBinding = new(null, "隐藏 MethodInfo 指名的构造与整值用途冲突");
                 }
             }
-            return hiddenBinding;
+            var kept = hiddenBinding.Method is not null || hiddenBinding.ConstructorInputs.Count > 0 ? 1 : 0;
+            Reject(rejected, kept == 0 ? hiddenBinding.Reason : "隐藏 MethodInfo 指名其他候选", forms.Count - kept);
+            return hiddenBinding with { Rejections = rejected };
         }
 
         EnsureCallUseIndex();
         var observedResultTypes = CollectObservedReturnTypes(call, out var liveResultRegs, out var resultDereferenced);
         var maxObservedReadBits = CollectReturnReadWidths(call, pendingOnly: false);
 
-        var surviving = new List<MethodRef>();
+        var surviving = new List<(MethodRef Instance, int Index)>();
         var ancestors = new List<MethodRef>();
         string? singleEvidence = null;
         string? lastGenericFailure = null;
         var allSameDefinition = forms.Count > 0 && forms.All(f => f.Method.Method == forms[0].Method.Method);
 
-        foreach (var (entry, candSig, _) in forms)
+        for (var index = 0; index < forms.Count; index++)
         {
-            if (candSig is null) continue;
+            var (entry, candSig, _) = forms[index];
+            if (candSig is null)
+            {
+                Reject(rejected, "无机器签名");
+                continue;
+            }
             if (!TryMatchFoldedCandidate(call, shape, entry, candSig, inputs, liveResultRegs, observedResultTypes,
                 resultDereferenced, maxObservedReadBits, allSameDefinition,
-                out var matched, out var evidence, out var genericFailure, out var proofOnly))
+                out var matched, out var evidence, out var genericFailure, out var proofOnly, out var rejection))
             {
+                Reject(rejected, rejection);
                 if (genericFailure is not null) lastGenericFailure ??= genericFailure;
                 continue;
             }
             if (matched is not null)
             {
                 if (proofOnly) { ancestors.Add(matched); continue; }
-                surviving.Add(matched);
+                surviving.Add((matched, index));
                 singleEvidence ??= evidence;
             }
         }
 
         // IL2CPP 内联中间构造后可能只剩祖先调用。逐项核对完成后，才知道有无能直接写出的构造。
-        if (surviving.Any(c => c.Method.IsReferenceConstructor))
-            surviving.RemoveAll(c => !c.Method.IsReferenceConstructor);
-        else if (ancestors.Count != 0)
-            return ConstructorProof(ancestors.Distinct(NativeBindings.MethodInstances).ToArray());
-        var ordered = OrderFoldedCandidates(surviving);
-        if (ordered.Any(ValueConstructor))
+        if (surviving.Any(c => c.Instance.Method.IsReferenceConstructor))
         {
-            var compatible = FilterConstructors(call, ordered);
-            if (compatible.Length == 0) return new(null, "值类型构造与整值用途冲突");
-            if (compatible.Length != ordered.Length) singleEvidence = "构造结果原样流入已知类型的位置";
-            ordered = compatible;
+            Reject(rejected, "已有可直接写出的构造候选", ancestors.Count);
+            Reject(rejected, "对象构造状态不符", surviving.RemoveAll(c => !c.Instance.Method.IsReferenceConstructor));
+        }
+        else if (ancestors.Count != 0)
+        {
+            var uniqueAncestors = ancestors.Distinct(NativeBindings.MethodInstances).ToArray();
+            Reject(rejected, "对象构造状态不符", surviving.Count);
+            Reject(rejected, "代入后实例重复", ancestors.Count - uniqueAncestors.Length);
+            return ConstructorProof(uniqueAncestors) with { Rejections = rejected };
+        }
+        var ordered = OrderFoldedCandidates(surviving);
+        Reject(rejected, "代入后实例重复", surviving.Count - ordered.Length);
+        if (ordered.Any(c => ValueConstructor(c.Instance)))
+        {
+            var compatible = FilterConstructors(call, ordered.Select(c => c.Instance).ToArray());
+            if (compatible.Length == 0)
+            {
+                Reject(rejected, "值类型构造与整值用途冲突", ordered.Length);
+                return new(null, "值类型构造与整值用途冲突") { Rejections = rejected };
+            }
+            if (compatible.Length != ordered.Length)
+            {
+                var allowed = compatible.ToHashSet(NativeBindings.MethodInstances);
+                Reject(rejected, "构造结果复制类型不符", ordered.Length - compatible.Length);
+                ordered = ordered.Where(c => allowed.Contains(c.Instance)).ToArray();
+                singleEvidence = "构造结果原样流入已知类型的位置";
+            }
         }
         if (ordered.Length == 1)
-            return new CallBinding(ordered[0], singleEvidence ?? "调用现场与入口候选一致")
+            return new CallBinding(ordered[0].Instance, singleEvidence ?? "调用现场与入口候选一致")
             {
-                SurvivingCandidates = ordered,
+                SurvivingCandidates = [ordered[0].Instance],
+                Rejections = rejected,
             };
 
         if (ordered.Length > 1)
             return new CallBinding(null, "多个托管方法共用入口，调用现场未能区分")
             {
-                SurvivingCandidates = ordered,
+                SurvivingCandidates = ordered.Select(c => c.Instance).ToArray(),
+                SurvivingIndices = ordered.Select(c => c.Index).ToArray(),
+                Rejections = rejected,
             };
 
         if (allSameDefinition && lastGenericFailure is not null)
-            return new CallBinding(null, lastGenericFailure);
+            return new CallBinding(null, lastGenericFailure) { Rejections = rejected };
 
-        return new CallBinding(null, "没有与调用现场相容的入口候选");
+        return new CallBinding(null, "没有与调用现场相容的入口候选") { Rejections = rejected };
     }
 
     private static bool ValueConstructor(MethodRef candidate) =>
@@ -420,7 +462,8 @@ public sealed partial class TypeOracle
         out MethodRef? matched,
         out string? evidence,
         out string? genericFailure,
-        out bool proofOnly)
+        out bool proofOnly,
+        out string rejection)
     {
         proofOnly = false;
         matched = null;
@@ -432,35 +475,35 @@ public sealed partial class TypeOracle
         {
             if (piece.Register.Bank == Bank.Stack)
             {
-                if (call.StackPointer is null) return false;
+                if (call.StackPointer is null) { rejection = "缺少栈指针"; return false; }
                 if (argValue is { Transfer: Transfer.Value }
                     && BoundInputOrStackStore(call, piece, argValue.Index) is { Value: var stackVal }
                     && !IsDefinedAtCall(values.Syms.Slice(stackVal, 0, Math.Min(piece.Width, stackVal.Width))))
-                    return false;
+                    { rejection = "栈实参无定义"; return false; }
                 continue;
             }
             if (piece.Register.Bank is not (Bank.Gpr or Bank.Vec)) continue;
 
             var captured = values.CapturedInput(call, piece.Register, piece.Width, inputs);
-            if (captured is null) return false;
+            if (captured is null) { rejection = "缺少输入寄存器"; return false; }
             var sliced = values.Syms.Slice(captured, 0, piece.Width);
             var unusedReg = IsRegisterUnused(shape, piece.Register);
 
             if (argValue is null)
             {
                 if (!(allSameDefinition && unusedReg) && !IsPlausibleMethodInfo(sliced, entry, unusedReg))
-                    return false;
+                    { rejection = "MethodInfo 不符"; return false; }
             }
             else
             {
                 if (!(allSameDefinition && unusedReg) && !IsDefinedAtCall(sliced))
-                    return false;
+                    { rejection = "寄存器实参无定义"; return false; }
             }
         }
 
         // 2. 两趟核对返回值活跃度、用途类型、指针解引用与读取位宽
         if (!IsReturnCompatible(call, entry, candSig, liveResultRegs, observedResultTypes, resultDereferenced, maxObservedReadBits))
-            return false;
+            { rejection = "返回值用途或位宽不符"; return false; }
 
         // 3. 解析接收者与泛型声明类型代入
         var self = candSig.This;
@@ -496,28 +539,30 @@ public sealed partial class TypeOracle
             ? values.CapturedInput(call, a.Pieces[0].Register, a.Pieces[0].Width, inputs) : null).ToArray();
         target = BindPlaceholders(target, candArgs);
 
-        if (owner is not null && !shape.ProvesInstance(target)) return false;
+        if (owner is not null && !shape.ProvesInstance(target)) { rejection = "接收者实例与入口不符"; return false; }
 
         var validated = ValidateManagedTarget(target, owner is not null ? "接收者与入口共同确定声明类型" : "调用现场与入口候选一致");
         if (validated.Method is null)
         {
             genericFailure = validated.Reason;
+            rejection = validated.Reason;
             return false;
         }
         target = validated.Method;
 
         // 4. 核对 ECMA-335 构造函数与未初始化 this / NewObject 合法性
         if (!CheckConstructorEligibility(call, target, candSig, inputs, out proofOnly))
-            return false;
+            { rejection = "对象构造状态不符"; return false; }
 
         // 5. 核对类初始化严格支配依据
         if (ClassInitialization.TriggersOnCall(target, method) && !HasClassInitEvidence(call, target, candSig, inputs))
-            return false;
+            { rejection = "缺少类初始化依据"; return false; }
 
         // 6. 逐个核对接收者与各实参类型相容性
         if (!CheckCandidateArguments(call, target, candSig, inputs))
-            return false;
+            { rejection = "接收者或实参类型不符"; return false; }
 
+        rejection = "";
         matched = target;
         evidence = validated.Reason;
         return true;

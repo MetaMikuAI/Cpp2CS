@@ -17,6 +17,11 @@ internal static class Program
     private static int Main(string[] args)
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
+        if (ArgumentProblem(args) is { } problem)
+        {
+            Console.Error.WriteLine(problem);
+            return 2;
+        }
         return args switch
         {
             ["facts", var binary, var metadata, var output, .. var options] => Facts(binary, metadata, output, options),
@@ -32,6 +37,49 @@ internal static class Program
             ["grade", var run, var result] => GradeCommand.Run(run, result),
             _ => Usage(),
         };
+    }
+
+    // 在绑定路径、转换地址和打开输入之前检查所有参数，包括缺少位置参数的情形。
+    private static string? ArgumentProblem(string[] args)
+    {
+        if (args.Length == 0) return null;
+        var command = args[0];
+        var required = command switch
+        {
+            "facts" or "refs" or "layout" or "idioms" or "recover" => 3,
+            "ssa" or "inspect" or "helper-diff" or "source-project" or "grade" => 2,
+            "holes" => 1,
+            _ => 0,
+        };
+        var targets = 0;
+        for (var i = 1; i < args.Length; i++)
+        {
+            var arg = args[i];
+            if (i <= required)
+            {
+                if (arg.StartsWith('-')) return $"{command} 需要位置参数，不能使用选项 {arg}";
+                continue;
+            }
+            if (!arg.StartsWith('-') && command is "ssa" or "inspect")
+            {
+                targets++;
+                continue;
+            }
+            var arity = (command, arg) switch
+            {
+                ("ssa", "--idioms") or ("inspect", "--brief" or "--inline" or "--calls") => 0,
+                ("recover", "--all" or "--no-source" or "--stubs-only" or "--keep-going" or "--pass-hits") => 0,
+                ("facts" or "refs" or "layout" or "ssa" or "inspect" or "idioms" or "recover", "--fact-cache-file" or "--symbols") => 1,
+                ("recover", "--profile" or "--namespaces" or "--assemblies" or "--methods" or "--types"
+                    or "--limit" or "--jobs" or "--source-layout" or "--known-mismatch") => 1,
+                ("idioms", "--owner" or "--limit") or ("helper-diff", "--symbols") or ("holes", "--top") => 1,
+                _ => -1,
+            };
+            if (arity < 0) return $"{command} 未知参数 {arg}";
+            if (arity == 1 && (++i == args.Length || args[i].StartsWith('-')))
+                return $"{arg} 缺少参数值{(i < args.Length ? $"，收到选项 {args[i]}" : "")}";
+        }
+        return targets == 0 && command is "ssa" or "inspect" ? $"{command} 缺少目标" : null;
     }
 
     private static int Usage()
@@ -52,6 +100,7 @@ internal static class Program
                                                                       --types：按顶层类型全名清单选择这些类型（含嵌套类型）的全部方法；
                                                                       --source-layout project：按程序集/命名空间/类型导出，含范围内全部类型声明与 csproj。
                                                                       --jobs N：方法恢复的最大并行度，默认 1；程序集写出按顺序执行。
+                                                                      --pass-hits：在 analysis.jsonl 中统计规则表各趟实际改写的次数。
                                                                       --fact-cache-file 文件：显式固定事实快照，输入变化仍会失效；用于重构前后对比。
                                                                       --symbols 文件：显式加载旁侧符号表作为 helper 身份来源。
                   cpp2cs inspect <libil2cpp.so> <global-metadata.dat> <十六进制入口|方法清单>... [--fact-cache-file 文件] [--symbols 文件]
@@ -113,7 +162,6 @@ internal static class Program
             var option = options[i];
             if (option is "--idioms") continue;
             if (option is "--fact-cache-file" or "--symbols") { i++; continue; }
-            if (option.StartsWith("--", StringComparison.Ordinal)) continue;
             entries.Add(System.Convert.ToUInt64(option.StartsWith("0x", StringComparison.Ordinal) ? option[2..] : option, 16));
         }
         return entries.ToArray();

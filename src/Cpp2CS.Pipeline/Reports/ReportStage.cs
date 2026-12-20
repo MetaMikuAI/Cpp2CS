@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Security.Cryptography;
 using static Cpp2CS.Pipeline.RecoveryReport;
 
@@ -6,6 +7,10 @@ namespace Cpp2CS.Pipeline;
 
 internal static class ReportStage
 {
+    private sealed record CallTrace(string entry, string method, string site, ulong? NativeEntry, string Status,
+        string? selected, string? selectedAssembly, uint? selectedToken, int remaining, IReadOnlyDictionary<string, int> rejections,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<int>? survivingIndices);
+
     public static void WriteSourceProblems(string output, IReadOnlyDictionary<ManagedBody, EmissionProblem> problems)
     {
         File.WriteAllLines(Path.Combine(output, "source-diagnostics.jsonl"), problems.Select(p => JsonSerializer.Serialize(new
@@ -39,7 +44,8 @@ internal static class ReportStage
             entry = $"0x{r.Entry:x}",
             method = r.Method.ToString(),
             steps = r.Analyses,
-            passes = r.Passes,
+            passes = r.Passes.Where(p => p.RuleHit.HasValue).GroupBy(p => p.Name)
+                .Select(g => new { name = g.Key, runs = g.Count(), hits = g.Count(p => p.RuleHit == true) }),
         }, Json)));
         File.WriteAllLines(Path.Combine(output, "rules.jsonl"), targets.SelectMany(r => r.Rules.Select(rule => JsonSerializer.Serialize(new
         {
@@ -52,17 +58,16 @@ internal static class ReportStage
             rule.Detail,
             rule.Evidence,
         }, Json))));
-        File.WriteAllLines(Path.Combine(output, "call-resolution.jsonl"), targets.SelectMany(r => r.Calls.Select(c => JsonSerializer.Serialize(new
-        {
-            entry = $"0x{r.Entry:x}",
-            method = r.Method.ToString(),
-            site = $"0x{c.Site:x}",
-            c.NativeEntry,
-            c.TypeVersion,
-            c.Status,
-            selected = c.Selected?.ToString(),
-            candidates = c.Candidates.Select(p => new { method = p.Method.ToString(), p.Evidence, p.Rejection }),
-        }, Json))));
+        File.WriteAllLines(Path.Combine(output, "fold-entries.jsonl"), targets.SelectMany(r => r.Calls)
+            .DistinctBy(c => c.NativeEntry).Select(c => JsonSerializer.Serialize(new
+            {
+                c.NativeEntry,
+                candidates = c.EntryCandidates.Select(m => new { method = m.ToString(), assembly = m.Method.Owner.Assembly, token = m.Method.Token }),
+            }, Json)));
+        File.WriteAllLines(Path.Combine(output, "call-resolution.jsonl"), targets.SelectMany(r => r.Calls.Select(c =>
+            JsonSerializer.Serialize(new CallTrace($"0x{r.Entry:x}", r.Method.ToString(), $"0x{c.Site:x}", c.NativeEntry, c.Status,
+                c.Selected?.ToString(), c.Selected?.Method.Owner.Assembly, c.Selected?.Method.Token,
+                c.Remaining, c.Rejections, c.SurvivingIndices), Json))));
     }
 
     public static void WriteRecovery(string output, MethodRecoveryResult[] results, IReadOnlyDictionary<ulong, long> bytes,

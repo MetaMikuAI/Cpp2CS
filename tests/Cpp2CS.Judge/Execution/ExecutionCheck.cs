@@ -29,7 +29,8 @@ internal static partial class ExecutionCheck
         string? FirstFailure,
         int ExitCode);
 
-    private sealed record JudgeCase(ulong Address, string Name, MethodRef? Instance, MethodDefinition? Definition, string? NotWrittenDetail);
+    private sealed record JudgeCase(ulong Address, string Name, MethodRef? Instance, MethodDefinition? Definition, string? NotWrittenDetail,
+        string? Assembly, uint? Token);
 
     private sealed record OutputRow(ulong Address, string Name, string Text, ExecutionVerdict Verdict, string Detail, int Order);
 
@@ -96,7 +97,12 @@ internal static partial class ExecutionCheck
 
         var ordered = results.OrderBy(r => r.Address).ThenBy(r => r.Name, StringComparer.Ordinal).ThenBy(r => r.Order).ToArray();
         using (var table = output is null ? null : new StreamWriter(output) { AutoFlush = true })
-            foreach (var row in ordered) table?.WriteLine(row.Text);
+            foreach (var row in ordered)
+            {
+                var item = cases[row.Order];
+                var token = item.Token is { } value ? $"0x{value:x8}" : "";
+                table?.WriteLine($"{row.Text}\t{item.Assembly}\t{token}");
+            }
         var verdicts = new Dictionary<ExecutionVerdict, int>();
         string? firstFailure = null;
         foreach (var row in ordered)
@@ -135,7 +141,7 @@ internal static partial class ExecutionCheck
             foreach (var row in product.Emitted)
             {
                 if (ResolveCase(facts, product, row, out var resolved, out var detail)) cases.Add(resolved!);
-                else cases.Add(new JudgeCase(row.Address, row.Method, null, null, detail));
+                else cases.Add(new JudgeCase(row.Address, row.Method, null, null, detail, row.Assembly, row.Token));
             }
             return cases;
         }
@@ -171,12 +177,12 @@ internal static partial class ExecutionCheck
             if (matches.Length == 1)
             {
                 if (ResolveCase(facts, product, matches[0], out var resolved, out var detail)) cases.Add(resolved!);
-                else cases.Add(new JudgeCase(address, name, null, null, detail));
+                else cases.Add(new JudgeCase(address, name, null, null, detail, matches[0].Assembly, matches[0].Token));
             }
             else if (matches.Length > 1)
                 throw new InvalidDataException($"0x{address:x} 处的 {name} 对应多个产物条目");
             else
-                cases.Add(new JudgeCase(address, name, null, null, "没有方法体"));
+                cases.Add(new JudgeCase(address, name, null, null, "没有方法体", assembly, token));
         }
         return cases;
     }
@@ -204,7 +210,7 @@ internal static partial class ExecutionCheck
             detail = "没有方法体";
             return false;
         }
-        resolved = new JudgeCase(row.Address, row.Method, ResolveInstance(facts, definition, row.Address, row.Method), body, null);
+        resolved = new JudgeCase(row.Address, row.Method, ResolveInstance(facts, definition, row.Address, row.Method), body, null, row.Assembly, row.Token);
         return true;
     }
 

@@ -55,7 +55,6 @@ internal static class IdiomPipeline
         new("checked.types", s => s.SuccessfulTypeCheckValues(), Once: true),
         new("checked.classes", s => CheckedClassValues.Run(s.function, s.RawDefinition, s.Fresh), Once: true),
         new("phi.zero-sources", s => s.ZeroPhiSources()),
-        new("phi.class-sources", s => s.ClassPhiSources()),
         new("phi.equal-addresses", s => s.EqualAddressPhis()),
         new("phi.static-fields", s => s.StaticFieldPhiLoads()),
         new("phi.strings", s => s.StringSlotChoices()),
@@ -96,7 +95,7 @@ internal static class IdiomPipeline
         {
             changed.Clear();
             foreach (var rule in Table)
-                if ((first && round == 0 || !rule.Once) && state.Passes.Run($"idioms.{rule.Name}", () => Apply(state, rule)))
+                if ((first && round == 0 || !rule.Once) && state.Passes.Run($"idioms.{rule.Name}", () => Apply(state, rule), static changed => changed))
                     changed.Add(rule.Name);
             if (changed.Count == 0) break;
         }
