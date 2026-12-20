@@ -347,13 +347,16 @@ public sealed class MethodDecompiler
         var prepared = function;
         var targets = new Dictionary<CallSite, MethodRef>();
         var foldedCalls = new Dictionary<CallSite, CallBinding>();
+        var constructorSignatures = new Dictionary<CallSite, MachineSignature>();
         var tieBreakDone = false;
         MemoryLayout layout;
         while (true)
         {
             function = prepared.Copy(call => targets.TryGetValue(call.Site, out var target) ? call with { Resolved = target } : call);
             environment = new MethodEnvironment(method, signature, shapes);
-            if (!MemoryPromotion.Run(function, signature, environment.Shape, abi, lifter.Calls, lifter.Machine.Convention.StackPointer).TryGet(out layout, out var memoryFailure))
+            CallShape PromotionShape(Call call) => environment.PromotionShape(call, constructorSignatures);
+            if (!MemoryPromotion.Run(function, signature, constructorSignatures.Count == 0 ? environment.Shape : PromotionShape,
+                abi, lifter.Calls, lifter.Machine.Convention.StackPointer).TryGet(out layout, out var memoryFailure))
                 return memoryFailure;
             if (rewriter.ResolvePromotedMetadata(function) && Cpp2CS.Machine.Ssa.Lowering.Cleanup(function) is [var promotedError, ..])
                 return RecoveryDiagnostics.Fail(entry, $"L2 {promotedError}", rule: "PromotedMetadata");
@@ -380,6 +383,16 @@ public sealed class MethodDecompiler
             }
             if (discovered.Count == 0)
             {
+                // 混合签名会保守地把栈实参区视为可读。核对后若只剩同一机器签名，按该签名重新提升一次。
+                var refined = false;
+                foreach (var call in pendingFolded)
+                    if (environment.Shape(call).Signature is null && !constructorSignatures.ContainsKey(call.Site)
+                        && environment.ConstructorSignature(foldedCalls[call.Site]) is { } common)
+                    {
+                        constructorSignatures.Add(call.Site, common);
+                        refined = true;
+                    }
+                if (refined) continue;
                 if (!tieBreakDone && pendingFolded.Length > 0)
                 {
                     tieBreakDone = true;

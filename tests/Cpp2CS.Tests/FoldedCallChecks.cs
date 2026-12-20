@@ -281,6 +281,23 @@ internal static class FoldedCallChecks
             && namedParent.Method?.Method == parentCtor,
             "隐藏实参明确指名的构造也必须满足 this 的直接构造约束");
 
+        var mixed = Invoke(input) with { StackPointer = new FrameAddress(-32) };
+        var callerRef = new MethodRef(childCtor, [], []);
+        var mixedFacts = f.BuildFacts(new() { [entry] = [new(takeEnum, [], []), new(rootCtor, [], [])] });
+        var mixedAbi = mixedFacts.Abi;
+        var environment = new MethodEnvironment(callerRef, mixedAbi.Machine(callerRef, out _)!, new CallShapes(mixedFacts, mixedAbi, (_, _) => false));
+        var signatures = new Dictionary<CallSite, MachineSignature> { [mixed.Site] = environment.ConstructorSignature(distant)! };
+        var frame = new MachineFunction
+        {
+            Entry = 0, Range = new(0, 0x40, CodeRegion.Managed, default),
+            Blocks = [new Block(0) { End = 0x40, Statements = [mixed, new Return(0x24)] }],
+        };
+        frame.Renumber();
+        var promoted = MemoryPromotion.Run(frame, environment.Signature, c => environment.PromotionShape(c, signatures), mixedAbi,
+            new Cpp2CS.Machine.Lifting.FactsCallModel(mixedFacts, mixedAbi.Convention), mixedAbi.Convention.StackPointer);
+        check.True(environment.Shape(mixed).HasMixedAbi && promoted.TryGet(out _, out _)
+            && frame.Blocks[0].Statements.OfType<Call>().Single() is { StackPointer: null, Resolved: null },
+            "祖先签名只用于排除无关栈读，不能把混合入口绑定到祖先");
         var result = new Variable(first, 1);
         Call Allocate() => new(0x10, CallKind.Direct, Expr.C(0, 64))
         {
@@ -349,6 +366,8 @@ internal static class FoldedCallChecks
 
         var parentString = f.AddMethod(parent, ".ctor", ctor, f.Void, 0x0600000c, f.Param("s", f.Types.String));
         var rootInt = f.AddMethod(root, ".ctor", ctor, f.Void, 0x0600000d, f.Param("i", f.Int32));
+        check.True(environment.ConstructorSignature(new(null, "待证") { ConstructorInputs = [new(rootCtor, [], []), new(rootInt, [], [])] }) is null,
+            "各祖先机器签名不同时不能缩减栈读范围");
         var withNumber = new Call(0x20, CallKind.Direct, Expr.C(entry, 64))
         {
             Sources = [first, Storage.Gpr(1), Storage.Gpr(2)], Arguments = [new Use(result, 64), Expr.C(1, 64), Expr.C(0, 64)],

@@ -23,6 +23,28 @@ internal sealed class MethodEnvironment(MethodRef method, MachineSignature signa
         return shape;
     }
 
+    // 仅向内存提升提供待证祖先共有的机器位置与读写范围，不改变类型求解中的调用身份。
+    internal CallShape PromotionShape(Call call, IReadOnlyDictionary<CallSite, MachineSignature> signatures)
+    {
+        var shape = Shape(call);
+        return shape.Signature is null && signatures.TryGetValue(call.Site, out var common)
+            ? shape with { Signature = common } : shape;
+    }
+
+    internal MachineSignature? ConstructorSignature(CallBinding binding)
+    {
+        MachineSignature? common = null;
+        foreach (var input in binding.ConstructorInputs)
+        {
+            if (shapes.Abi.Machine(input, out _) is not { } current) return null;
+            if (common is not null && (common.StackSize != current.StackSize || !CallShapes.SameShape(common, current)
+                || common.Arguments.Zip(current.Arguments).Any(a =>
+                    ManagedTypes.IsReferenceType(a.First.Type) != ManagedTypes.IsReferenceType(a.Second.Type)))) return null;
+            common = current;
+        }
+        return common;
+    }
+
     public Sym? Entry(SymTable syms, Storage storage)
     {
         if (Layout.Of(storage) is { } cell) return Initial(syms, cell);
