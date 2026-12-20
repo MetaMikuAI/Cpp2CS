@@ -38,6 +38,7 @@ public sealed partial class TypeOracle
             return new CallBinding(candidate, "折叠候选不唯一（按程序集与 token 升序取首项）")
             {
                 SurvivingCandidates = surviving,
+                SurvivingIndices = baseBinding.SurvivingIndices,
                 Rejections = rejected,
                 FoldedAmbiguous = true,
             };
@@ -51,12 +52,12 @@ public sealed partial class TypeOracle
         if (count > 0) counts[reason] = counts.GetValueOrDefault(reason) + count;
     }
 
-    private static MethodRef[] OrderFoldedCandidates(IEnumerable<MethodRef> candidates) =>
+    private static (MethodRef Instance, int Index)[] OrderFoldedCandidates(IEnumerable<(MethodRef Instance, int Index)> candidates) =>
         candidates
-            .Distinct(NativeBindings.MethodInstances)
-            .OrderBy(static m => m.Method.Owner.Assembly, StringComparer.Ordinal)
-            .ThenBy(static m => m.Method.Token)
-            .ThenBy(static m => NativeBindings.Key(m), StringComparer.Ordinal)
+            .DistinctBy(static c => c.Instance, NativeBindings.MethodInstances)
+            .OrderBy(static c => c.Instance.Method.Owner.Assembly, StringComparer.Ordinal)
+            .ThenBy(static c => c.Instance.Method.Token)
+            .ThenBy(static c => NativeBindings.Key(c.Instance), StringComparer.Ordinal)
             .ToArray();
 
     /// <summary>
@@ -89,13 +90,14 @@ public sealed partial class TypeOracle
         var observedResultTypes = CollectObservedReturnTypes(call, out var liveResultRegs, out var resultDereferenced);
         var maxObservedReadBits = CollectReturnReadWidths(call, pendingOnly: false);
 
-        var surviving = new List<MethodRef>();
+        var surviving = new List<(MethodRef Instance, int Index)>();
         string? singleEvidence = null;
         string? lastGenericFailure = null;
         var allSameDefinition = forms.Count > 0 && forms.All(f => f.Method.Method == forms[0].Method.Method);
 
-        foreach (var (entry, candSig, _) in forms)
+        for (var index = 0; index < forms.Count; index++)
         {
+            var (entry, candSig, _) = forms[index];
             if (candSig is null)
             {
                 Reject(rejected, "无机器签名");
@@ -111,33 +113,34 @@ public sealed partial class TypeOracle
             }
             if (matched is not null)
             {
-                surviving.Add(matched);
+                surviving.Add((matched, index));
                 singleEvidence ??= evidence;
             }
         }
 
         var ordered = OrderFoldedCandidates(surviving);
         Reject(rejected, "代入后实例重复", surviving.Count - ordered.Length);
-        if (ordered.Length > 1 && ordered.All(c => c.Method.Owner.IsValueType && c.Method.Name == ".ctor")
+        if (ordered.Length > 1 && ordered.All(c => c.Instance.Method.Owner.IsValueType && c.Instance.Method.Name == ".ctor")
             && ConstructedCopyType(call) is { } copied
-            && ordered.All(c => NonOverlappingLayout(c.DeclaringType)))
+            && ordered.All(c => NonOverlappingLayout(c.Instance.DeclaringType)))
         {
             var before = ordered.Length;
-            ordered = ordered.Where(c => TypeRefs.SameInstantiation(c.DeclaringType, copied)).ToArray();
+            ordered = ordered.Where(c => TypeRefs.SameInstantiation(c.Instance.DeclaringType, copied)).ToArray();
             Reject(rejected, "构造结果复制类型不符", before - ordered.Length);
             singleEvidence = "构造结果的全部用途均为同类型整值复制";
         }
         if (ordered.Length == 1)
-            return new CallBinding(ordered[0], singleEvidence ?? "调用现场与入口候选一致")
+            return new CallBinding(ordered[0].Instance, singleEvidence ?? "调用现场与入口候选一致")
             {
-                SurvivingCandidates = ordered,
+                SurvivingCandidates = [ordered[0].Instance],
                 Rejections = rejected,
             };
 
         if (ordered.Length > 1)
             return new CallBinding(null, "多个托管方法共用入口，调用现场未能区分")
             {
-                SurvivingCandidates = ordered,
+                SurvivingCandidates = ordered.Select(c => c.Instance).ToArray(),
+                SurvivingIndices = ordered.Select(c => c.Index).ToArray(),
                 Rejections = rejected,
             };
 

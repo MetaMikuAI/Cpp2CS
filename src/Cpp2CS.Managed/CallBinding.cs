@@ -2,13 +2,18 @@ namespace Cpp2CS.Managed;
 
 /// <summary>入口候选来自注册表，调用点只保存筛选结果和各原因的计数。</summary>
 public sealed record CallResolution(ulong Site, ulong? NativeEntry, IReadOnlyList<MethodRef> EntryCandidates,
-    MethodRef? Selected, string Status, int Remaining, IReadOnlyDictionary<string, int> Rejections);
+    MethodRef? Selected, string Status, int Remaining, IReadOnlyDictionary<string, int> Rejections)
+{
+    public IReadOnlyList<int>? SurvivingIndices { get; init; }
+}
 
 /// <summary>当前类型解中一次调用可采用的托管身份，以及决定它的证据或缺口。</summary>
 public sealed record CallBinding(MethodRef? Method, string Reason)
 {
     /// <summary>现场核对后、决胜前的实例。决胜时跳过的候选只计入诊断。</summary>
     public IReadOnlyList<MethodRef>? SurvivingCandidates { get; init; }
+    /// <summary>按决胜顺序排列的入口下标，指向泛型代入前的候选。</summary>
+    public IReadOnlyList<int>? SurvivingIndices { get; init; }
     public IReadOnlyDictionary<string, int> Rejections { get; init; } = System.Collections.ObjectModel.ReadOnlyDictionary<string, int>.Empty;
 
     /// <summary>该调用通过代码折叠多候选按（程序集名，token）升序消歧选中，方法需标"折叠候选不唯一"。</summary>
@@ -21,7 +26,11 @@ public sealed record CallBinding(MethodRef? Method, string Reason)
         // 已经解析的直接调用可能没有经过逐个候选核对。
         if (rejected.Count == 0 && SurvivingCandidates is null)
             rejected = new Dictionary<string, int> { [Method is null ? Reason : "调用目标已确定"] = candidates.Count - (Method is null ? 0 : 1) };
-        return new(site, nativeEntry, candidates, Method, selected ? "selected" : "blocked",
-            candidates.Count - rejected.Values.Sum(), rejected);
+        var remaining = candidates.Count - rejected.Values.Sum();
+        return new(site, nativeEntry, candidates, Method, selected ? "selected" : "blocked", remaining, rejected)
+        {
+            // 决胜按序跳过读宽不足的前缀。
+            SurvivingIndices = selected && remaining > 1 ? SurvivingIndices?.TakeLast(remaining).ToArray() : null,
+        };
     }
 }

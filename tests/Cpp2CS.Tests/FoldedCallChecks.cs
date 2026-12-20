@@ -103,7 +103,8 @@ internal static class FoldedCallChecks
             "混合 ABI 折叠调用逐候选检查实参定义，淘汰缺参候选后保留唯一合法目标");
 
         var site = bindingOk.At(callWithTwoSlots.Address, entry, shapeOk.EntryCandidates);
-        check.True(site.EntryCandidates.Count == 2 && site.Remaining == 1 && site.Rejections.GetValueOrDefault("缺少输入寄存器") == 1,
+        check.True(site.EntryCandidates.Count == 2 && site.Remaining == 1 && site.SurvivingIndices is null
+            && site.Rejections.GetValueOrDefault("缺少输入寄存器") == 1,
             "入口保留所有候选，调用点统计缺失输入");
 
         // 只传入 0 个实参：两个候选都因缺少必需实参而被淘汰。
@@ -245,8 +246,12 @@ internal static class FoldedCallChecks
             var call = Invoke(new Use(result, 64));
             var block = new Block(0) { End = 0x40, Statements = [Allocate(), call, new Return(0x24)] };
             AnalyzeFoldedBlocks(f, entry, [takeEnum, later, earlier], invoke, [block], call,
-                out var pending, out var oracle, out _);
+                out var pending, out var oracle, out var shapes);
             var final = oracle.ResolveWithFoldedTieBreak(call);
+            var candidates = shapes.Of(call).EntryCandidates;
+            check.True(final.At(call.Address, entry, candidates).SurvivingIndices is [2, 1]
+                && final.At(call.Address, entry, candidates, "签名未知").SurvivingIndices is null,
+                "仅在多候选决胜成功时按决胜顺序记录入口下标，跳过不相容的首项");
             return pending.Method is null && final.FoldedAmbiguous && final.Method?.Method == earlier
                 && final.SurvivingCandidates is [var a, var b] && a.Method == earlier && b.Method == later;
         }

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Security.Cryptography;
 using static Cpp2CS.Pipeline.RecoveryReport;
 
@@ -6,6 +7,10 @@ namespace Cpp2CS.Pipeline;
 
 internal static class ReportStage
 {
+    private sealed record CallTrace(string entry, string method, string site, ulong? NativeEntry, string Status,
+        string? selected, string? selectedAssembly, uint? selectedToken, int remaining, IReadOnlyDictionary<string, int> rejections,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<int>? survivingIndices);
+
     public static void WriteSourceProblems(string output, IReadOnlyDictionary<ManagedBody, EmissionProblem> problems)
     {
         File.WriteAllLines(Path.Combine(output, "source-diagnostics.jsonl"), problems.Select(p => JsonSerializer.Serialize(new
@@ -59,19 +64,10 @@ internal static class ReportStage
                 c.NativeEntry,
                 candidates = c.EntryCandidates.Select(m => new { method = m.ToString(), assembly = m.Method.Owner.Assembly, token = m.Method.Token }),
             }, Json)));
-        File.WriteAllLines(Path.Combine(output, "call-resolution.jsonl"), targets.SelectMany(r => r.Calls.Select(c => JsonSerializer.Serialize(new
-        {
-            entry = $"0x{r.Entry:x}",
-            method = r.Method.ToString(),
-            site = $"0x{c.Site:x}",
-            c.NativeEntry,
-            c.Status,
-            selected = c.Selected?.ToString(),
-            selectedAssembly = c.Selected?.Method.Owner.Assembly,
-            selectedToken = c.Selected?.Method.Token,
-            remaining = c.Remaining,
-            rejections = c.Rejections,
-        }, Json))));
+        File.WriteAllLines(Path.Combine(output, "call-resolution.jsonl"), targets.SelectMany(r => r.Calls.Select(c =>
+            JsonSerializer.Serialize(new CallTrace($"0x{r.Entry:x}", r.Method.ToString(), $"0x{c.Site:x}", c.NativeEntry, c.Status,
+                c.Selected?.ToString(), c.Selected?.Method.Owner.Assembly, c.Selected?.Method.Token,
+                c.Remaining, c.Rejections, c.SurvivingIndices), Json))));
     }
 
     public static void WriteRecovery(string output, MethodRecoveryResult[] results, IReadOnlyDictionary<ulong, long> bytes,
