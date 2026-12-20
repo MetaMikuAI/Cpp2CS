@@ -250,6 +250,38 @@ internal static class ExternCallChecks
             "解析分支里有其他副作用时不折回");
     }
 
+    /// <summary>静态链接的导入可以直接跳转，没有可供还原库名的 PInvokeArguments。</summary>
+    internal static void PlatformInvokeDescriptors(Assertions check, ProgramFacts facts)
+    {
+        var image = TestImage("native\0entry");
+        var effects = new CallMemoryEffects(new CallShapes(facts, facts.Abi, (_, _) => false).Of, facts.Abi);
+        NativeImport? Read(ulong length, bool descriptor = true)
+        {
+            var block = new Block(0);
+            if (descriptor)
+            {
+                block.Statements.AddRange([
+                    new Store(0, new FrameAddress(-48), Expr.C(StringAddress, 64)),
+                    new Store(4, new FrameAddress(-40), Expr.C(6, 64)),
+                    new Store(8, new FrameAddress(-32), Expr.C(StringAddress + 7, 64)),
+                    new Store(12, new FrameAddress(-24), Expr.C(length, 64)),
+                    new Store(16, new FrameAddress(-16), Expr.C(1, 32)),
+                    new Store(20, new FrameAddress(-12), Expr.C(0, 32)),
+                    new Store(24, new FrameAddress(-4), Expr.C(1, 8)),
+                ]);
+            }
+            block.Statements.Add(new Call(28, descriptor ? CallKind.Direct : CallKind.Tail, Expr.C(64, 64))
+                { Arguments = [descriptor ? new FrameAddress(-48) : Expr.C(0, 64)] });
+            var function = new MachineFunction { Entry = 0, Range = new(0, 32, CodeRegion.Managed, default), Blocks = [block] };
+            return PlatformInvokeStub.Read(function, image, effects);
+        }
+        check.True(Read(5) is { Library: "native", EntryPoint: "entry", ExactSpelling: true,
+            CallingConvention: System.Runtime.InteropServices.CallingConvention.Cdecl, CharSet: System.Runtime.InteropServices.CharSet.Ansi },
+            "从解析桩的完整描述符读取导入信息");
+        check.True(Read(4) is null, "入口长度与内容不符时拒绝描述符");
+        check.True(Read(5, descriptor: false) is null, "直接转发不推断导入描述符");
+    }
+
     private static void PlatformInvokeCases(Assertions check, ModelFixture fixture)
     {
         var image = TestImage("Tests.ExternOwner::PInvokeTarget(System.Int32)", writableAddress: PInvokeSlot);
