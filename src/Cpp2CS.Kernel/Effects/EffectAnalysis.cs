@@ -277,7 +277,7 @@ internal sealed class EffectAnalysis(ValueModel values, TypeOracle oracle, Metho
     /// 读写 owner 的静态字段、owner 的引用类型 newobj 或装箱、以及满足 TriggersOnCall 的 owner 方法调用。
     /// 没有静态构造函数的封闭具体类型无需显式初始化；类初始化本身有副作用，两点之间只允许不抛出且无副作用的语句。
     /// </summary>
-    public bool Initializes(Block block, int index, TypeRef owner)
+    public bool Initializes(Block block, int index, TypeRef owner, IReadOnlyDictionary<CallSite, MethodRef>? constructorInputs = null)
     {
         if (owner is DefinitionRef definition && !ClassInitialization.HasClassConstructor(definition.Definition))
             return true;
@@ -311,7 +311,8 @@ internal sealed class EffectAnalysis(ValueModel values, TypeOracle oracle, Metho
                     return SameOwner(created) && ClassInitialization.TriggersOnNewObject(owner);
                 case Call call when call.Op is { Kind: OpKind.Box } && oracle.ClassOperand(call) is { } boxed:
                     return SameOwner(boxed) && ClassInitialization.TriggersOnBox(owner);
-                case Call { Op: null } call when oracle.Callee(call) is { } callee:
+                // 临时下降中的祖先调用同样触发声明类型的初始化。只有构造证明吸收该事件后才能写出。
+                case Call { Op: null } call when (constructorInputs?.GetValueOrDefault(call.Site) ?? oracle.Callee(call)) is { } callee:
                     return SameOwner(callee.DeclaringType) && ClassInitialization.TriggersOnCall(callee, caller);
                 default: return false;
             }

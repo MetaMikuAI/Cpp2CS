@@ -320,11 +320,13 @@ internal static class FoldedCallChecks
             "分配类型自己的构造通过核对时只保留它");
 
         // 由原始 SSA 调用经折叠核对和实际下降进入联合执行。模板里的事件决定哪条祖先假设成立。
+        Call? initializer = null;
         MethodRecoveryResult Recover(bool allocation, bool available, params MethodDef[] candidates)
         {
             var caller = new MethodRef(allocation ? invoke : childCtor, [], []);
             var call = Invoke(allocation ? new Use(result, 64) : input);
-            var block = new Block(0) { End = 0x40, Statements = [.. allocation ? new[] { Allocate() } : [], call, new Return(0x24)] };
+            var block = new Block(0) { End = 0x40, Statements = [
+                .. allocation ? new[] { Allocate() } : [], .. initializer is null ? [] : new[] { initializer }, call, new Return(0x24)] };
             var function = new MachineFunction { Entry = 0, Range = new(0, 0x40, CodeRegion.Managed, default), Blocks = [block] };
             function.Renumber();
             var facts = f.BuildFacts(new() { [entry] = candidates.Select(m => new MethodRef(m, [], [])).ToArray() });
@@ -424,6 +426,18 @@ internal static class FoldedCallChecks
         AnalyzeFolded(f, entry, [takeWide, takeInt], invoke,
             [Allocate(), Multi(new Use(result, 64)), new Return(0x24)], out var multiObject, out _);
         check.True(multiObject.SurvivingCandidates is null, "多片实参的后续片也不能使用未构造的分配结果");
+
+        f.AddMethod(root, ".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName,
+            f.Void, 0x0600000f);
+        check.True(Recover(false, true, takeEnum, rootCtor).Body is null,
+            "待证祖先需要类初始化时，不能用证明假设充当支配证据");
+        initializer = new Call(0x18, CallKind.Direct, Expr.C(0, 64))
+            { Op = new RuntimeOp(OpKind.RunClassConstructor, new DefinitionRef(root, [])) };
+        var initialized = Recover(false, true, takeEnum, rootCtor);
+        check.True(initialized.Body?.Blocks.SelectMany(b => b.Statements).OfType<ManagedCall>().SingleOrDefault()
+            is { Inlined: true, Invocation.Method.Method: var target } && target == parentCtor
+            && initialized.Calls.Any(c => c is { Selected: null, Status: "proof-input" }),
+            "已支配的同类初始化由待证构造触发，不能在直接基类模板之外重复生成初始化");
     }
 
     private static void ClassInitStrictDominance(Assertions check)
