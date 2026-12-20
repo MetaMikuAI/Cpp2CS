@@ -33,6 +33,9 @@ internal interface INativePlatform : INativeMemory, IDisposable
         Action<ulong> onNullPage,
         Action<string> onUnsupported);
 
+    /// <summary>只在隔离的原生普查中安装逐指令及数据访存观察点。</summary>
+    void Observe(Action<ulong, uint> instruction, Action<ulong, int, bool, long> access);
+
     void InitializeRuntime(ReadOnlySpan<byte> initial);
     void InitializeThread();
     void ResetEntryState(ulong returnSentinel);
