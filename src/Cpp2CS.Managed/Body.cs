@@ -11,6 +11,8 @@ public sealed record ManagedRegion(IReadOnlyList<ulong> Try, ulong HandlerEntry,
 {
     /// <summary>catch 的类型；null 为 System.Exception（恢复出的区域一律如此，C# 输出整理可把类型判断还原成带类型的 catch）。</summary>
     public TypeRef? CatchType { get; init; }
+    /// <summary>前缀不能越过的原生保护位置，供写出检查失败时说明边界。</summary>
+    internal ulong? ProtectedPrefix { get; init; }
 }
 public sealed record ManagedBody(MethodRef Method, IReadOnlyList<ManagedBlock> Blocks)
 {

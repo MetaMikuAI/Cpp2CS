@@ -169,6 +169,9 @@ internal sealed class X64Fh4Expander
             function.Problems.Add(allocErr ?? "Win64 无法证明建立者帧");
             return;
         }
+        function.ProtectionByState = (site, end) =>
+            table.RuntimeFunctionAt(site) is { } segment && segment.RootStart == root.Root.Start && end <= segment.End
+                ? IsProtected(fh4, segment.Start, end) : null;
         new X64Fh4Expander(table, image, convention, function, cfg, facts, calls, root, fh4, prologAlloc).Run();
     }
 
@@ -245,6 +248,13 @@ internal sealed class X64Fh4Expander
             trimOriginalEnd: canUseNativeAddr,
             moveHandler: false);
         work.Enqueue((following, fixedState));
+    }
+
+    // 与异常展开使用同一查表位置。只有明确的初始状态允许移出。
+    internal static bool? IsProtected(WindowsFh4FuncInfo info, ulong segment, ulong end)
+    {
+        if (info.IsSeparated && !info.Segments.Contains(segment)) return null;
+        return info.StateFromIp(end - 1, segment) != -1;
     }
 
     private int StateAt(ulong address)

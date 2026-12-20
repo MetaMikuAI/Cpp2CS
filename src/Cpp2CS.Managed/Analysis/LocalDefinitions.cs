@@ -87,7 +87,12 @@ internal static class LocalDefinitions
                         outgoing.UnionWith(edge.Copies.Select(c => c.Target.Variable));
                         Enter(edge.Target, outgoing, path);
                     }
-                    string Problem(Variable variable) => $"控制流一致性 块 0x{block.Address:x} 在 0x{statement.Address:x} 读取的局部 {variable} 未在全部到达路径上定义";
+                    string Problem(Variable variable)
+                    {
+                        var reason = $"控制流一致性 块 0x{block.Address:x} 在 0x{statement.Address:x} 读取的局部 {variable} 未在全部到达路径上定义";
+                        var region = body.Regions.FirstOrDefault(r => r.Handler.Contains(block.Address) && r.ProtectedPrefix.HasValue);
+                        return region?.ProtectedPrefix is { } site ? $"{reason}，保护段内的前缀 0x{site:x} 不能移出 try" : reason;
+                    }
                 }
             }
             return refinements > RefinementBudget ? "控制流一致性 局部条件分析超过预算" : null;

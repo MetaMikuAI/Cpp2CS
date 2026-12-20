@@ -1,4 +1,6 @@
+using Cpp2CS.Front.X64;
 using Cpp2CS.Ir;
+using Cpp2CS.Output;
 using Cpp2CS.Machine.Flow;
 using Cpp2CS.Recovery.Control;
 using Cpp2CS.Recovery.Shape;
@@ -114,14 +116,81 @@ internal static class ControlFlowChecks
             new(1, [read, call with { Address = 2 }, new ManagedReturn(2, result)]),
             new(3, [new ManagedReturn(3, result)]),
         ]) { Regions = [new ManagedRegion([1], 3, [3], exception, ManagedRegionKind.Catch)] };
-        var native = new Dictionary<ulong, Block> { [1] = first };
-        var trimmed = ExceptionEntries.TrimPrefix(entry, native);
+        var native = new MachineFunction
+        {
+            Entry = 1, Blocks = [first, pad],
+            Range = new(1, 4, CodeRegion.Managed, BoundaryEvidence.EhFrame) { ExceptionRegions = [new(2, 3, 3)] },
+            Instructions = new Dictionary<ulong, (ulong, bool)> { [1] = (2, true), [2] = (3, true) },
+        };
+        Dictionary<ManagedStatement, ulong> Sources(ManagedBody body) =>
+            body.Blocks.SelectMany(b => b.Statements).ToDictionary(s => s, s => s.Address);
+        var trimmed = ExceptionEntries.TrimPrefix(entry, native, Sources(entry));
         check.True(LocalDefinitions.Check(entry) is not null && LocalDefinitions.Check(trimmed) is null
             && trimmed.Blocks[1].Statements[0] is ManagedCall && trimmed.Regions[0].Try.Single() == trimmed.Blocks[1].Address,
             "处理体读取的局部在进入保护范围前赋值，受保护操作留在范围内");
-        first.Statements.RemoveAt(0);
-        check.True(LocalDefinitions.Check(ExceptionEntries.TrimPrefix(entry, native)) is not null, "没有原生前缀依据时不能移动边界");
+        var unknown = Sources(entry);
+        unknown.Remove(read);
+        check.True(LocalDefinitions.Check(ExceptionEntries.TrimPrefix(entry, native, unknown)) is not null, "没有原生前缀依据时不能移动边界");
         check.True(ExceptionEntries.ArrivalIndex(first, [read, read with { Address = 2 }]) == 1, "调用降成可抛出的赋值后仍在它之前传递异常边局部");
         check.True(ExceptionEntries.ArrivalIndex(first, [read]) < 0, "无关读取不充当受保护的调用");
+
+        var owner = types.Corlib("System.Text.StringBuilder");
+        var field = new FieldRef(owner.Definition.Fields.First(f => !f.IsStatic), owner);
+        var load = read with { Value = new FieldValue(new ArgumentValue(0, owner, 64), field, types.Int32, 32) };
+        var body = entry with { Blocks = [new(1, [load, call with { Address = 2 }]), entry.Blocks[1]] };
+        var gap = ExceptionEntries.TrimPrefix(body, native, Sources(body));
+        check.True(gap.Regions[0].Try[0] != 1 && gap.Blocks[0].Statements[0] == load, "ELF 表项空隙内的读取可移出");
+
+        var states = new WindowsFh4FuncInfo(0, 0, null, null, [], [new(2, 1, 1)], [], [1]);
+        var pe = new MachineFunction
+        {
+            Entry = 1, Blocks = [first, pad],
+            Range = new(1, 5, CodeRegion.Managed, BoundaryEvidence.Pdata),
+            Instructions = new Dictionary<ulong, (ulong, bool)> { [1] = (3, true), [3] = (4, true) },
+            ProtectionByState = (_, end) => X64Fh4Expander.IsProtected(states, 1, end),
+        };
+        var peBody = body with { Blocks = [new(1, [load, call with { Address = 3 }]), body.Blocks[1]] };
+        var protectedRead = ExceptionEntries.TrimPrefix(peBody, pe, Sources(peBody));
+        var validation = new BodyValidation(types, EmissionPolicy.Recovered, method);
+        check.True(protectedRead.Regions[0].Try[0] == 1 && protectedRead.Regions[0].ProtectedPrefix == 1
+            && validation.Check(protectedRead, true) is { Kind: EmissionProblemKind.ControlFlow } failure
+            && failure.Message.Contains("保护段内的前缀"), "FH4 以指令末字节查状态，保护段内的字段读取不能移出");
+        var quiet = new ManagedAssignment(1, selector, zero);
+        var barrier = body with { Blocks = [new(1, [quiet, load with { Address = 3 }]), body.Blocks[1]] };
+        var reversed = states with { IpStates = [new(1, 0, 1), new(3, -1, 1)] };
+        pe.ProtectionByState = (_, end) => X64Fh4Expander.IsProtected(reversed, 1, end);
+        check.True(ExceptionEntries.TrimPrefix(barrier, pe, Sources(barrier)).Regions[0].Try[0] == 1,
+            "不可抛出的受保护语句也阻止跨越，状态零仍在保护范围");
+
+        var boundary = new Block(1) { End = 2 };
+        boundary.Statements.Add(operation);
+        native.Blocks = [boundary, pad];
+        var atEnd = body with { Blocks = [new(1, [call with { Address = boundary.End }, new ManagedReturn(2, result)]), body.Blocks[1]] };
+        check.True(boundary.Handler is null && ExceptionEntries.TrimPrefix(atEnd, native, Sources(atEnd)).Regions[0].ProtectedPrefix == 2,
+            "ELF 调用地址等于所在块末尾时仍按落地块表项保留");
+
+        boundary.Statements.Clear();
+        boundary.Statements.Add(operation with { Address = 1, NativeExceptionSite = 2 });
+        var folded = ExceptionEntries.TrimPrefix(body, native, Sources(body));
+        check.True(folded.Regions[0].ProtectedPrefix == 2 && folded.Regions[0].Try[0] == 1,
+            "折叠后的分支没有保护时仍要检查原生抛出点");
+        var ordinary = body with { Blocks = [new(1, [load, new ManagedReturn(1, selector)]), body.Blocks[1]] };
+        check.True(validation.Check(ExceptionEntries.TrimPrefix(ordinary, native, Sources(ordinary)), true) is { } plain
+            && !plain.Message.Contains("保护段内的前缀"), "普通路径的未定义读取不归因于其他处理体");
+
+        // 两条路径只在分派号为零时需要 result。先合流会丢失这个关系，细分后每个串联块多一个状态。
+        ManagedBody Chain(int count)
+        {
+            var dispatch = Dispatch(one);
+            var chain = Enumerable.Range(0, count).Select(n => new ManagedBlock((ulong)n + 2,
+                [new ManagedJump(2, new((ulong)n + 3, []))]));
+            var choose = new ManagedBlock((ulong)count + 2,
+                [new ManagedSwitch(2, selector, [new(5000, []), new(5001, [])])]);
+            return dispatch with { Blocks = [dispatch.Blocks[0], .. chain, choose,
+                new(5000, [new ManagedReturn(3, result)]), new(5001, [new ManagedReturn(4, zero)])] };
+        }
+        check.True(LocalDefinitions.Check(Chain(4095)) is null, "附加状态恰好达到预算仍能证明定义齐全");
+        check.True(validation.Check(Chain(4096), true) is { Kind: EmissionProblemKind.ControlFlow } budget
+            && budget.Message.Contains("局部条件分析超过预算"), "附加状态超过预算时拒绝写出");
     }
 }
