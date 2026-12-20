@@ -26,6 +26,8 @@ internal static class Program
             return SysVClassifier.Check();
         if (args is ["win64-abi-unit"])
             return Win64Classifier.Check();
+        if (args is ["cctor-unit", var inputImage, var inputData])
+            return Execution.ClassConstructorProof.Unit(inputImage, inputData);
         if (args is ["execution-unit", var image, var data])
             return Execution.ExecutionUnit.Check(image, data);
         return Usage();
@@ -39,6 +41,7 @@ internal static class Program
         Console.Error.WriteLine("  Cpp2CS.Judge cctor-census <binary> <global-metadata.dat> <输出前缀> [--symbols 文件]");
         Console.Error.WriteLine("  Cpp2CS.Judge sysv-abi-unit");
         Console.Error.WriteLine("  Cpp2CS.Judge win64-abi-unit");
+        Console.Error.WriteLine("  Cpp2CS.Judge cctor-unit <binary> <global-metadata.dat>");
         Console.Error.WriteLine("  Cpp2CS.Judge execution-unit <binary> <global-metadata.dat>");
         return 2;
     }

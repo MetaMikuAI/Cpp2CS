@@ -6,6 +6,8 @@ internal sealed partial class ClassConstructorProof
 {
     private (ulong Address, ulong Size) statics;
     private readonly List<(ulong Address, ulong Size)> objects = [];
+    private readonly Dictionary<ulong, int> arrays = [];
+    private readonly Dictionary<ulong, byte[]> initializers = [];
     private readonly HashSet<ulong> written = [];
     private readonly Dictionary<ulong, ulong> slots = [];
     private (ulong Address, ulong Store, int Initializations)? guard;
@@ -136,6 +138,17 @@ internal sealed partial class ClassConstructorProof
         return null;
     }
 
+    private void InitializeArray(ulong array, ulong handle)
+    {
+        if (!arrays.TryGetValue(array, out var size) || !initializers.TryGetValue(handle, out var data) || data.Length < size)
+        {
+            Reject(ProofStatus.Call, "数组初始化缺少本次分配的数组或足量字段数据");
+            return;
+        }
+        if (size != 0) cpu.Write(array + RuntimeLayout.ArrayData, data.AsSpan(0, size));
+        if (calls.Count < 32) calls.Add($"数组初始化 {size} 字节");
+    }
+
     private void Helper(RuntimeHelper helper)
     {
         if (guard != null && helper.Kind != HelperKind.InitMetadata) throw new Unsupported("元数据初始化臂含其他调用");
@@ -153,6 +166,8 @@ internal sealed partial class ClassConstructorProof
                     Save(arg, 8);
                     cpu.Write(arg, StructAbi.Bytes(word, 8));
                     slots.Add(arg, word);
+                    if (slot.Usage is { Kind: UsageKind.FieldInfo, Value: FieldRef { Field.InitialValue: { } data } })
+                        initializers[word] = data;
                 }
                 if (guard is { } g) guard = (g.Address, g.Store, g.Initializations + 1);
                 if (helper.ReturnsInitializedMetadata || cpu.ReturnsMetadataValue(helper.Address)) cpu.SetIntResult(word);
@@ -195,7 +210,9 @@ internal sealed partial class ClassConstructorProof
                 var length = (long)cpu.GetIntArg(1);
                 if (length < 0) { Reject(ProofStatus.Exception, "数组长度为负"); return; }
                 var address = side.NewArray(array, length);
-                objects.Add((address, (ulong)(RuntimeLayout.ArrayData + length * WorldState.StorageSize(array.Element))));
+                var size = checked((int)length * WorldState.StorageSize(array.Element));
+                arrays.Add(address, size);
+                objects.Add((address, (ulong)(RuntimeLayout.ArrayData + size)));
                 if (calls.Count < 32) calls.Add($"分配 {array} 长度 {length}");
                 cpu.SetIntResult(address);
                 return;

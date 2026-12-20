@@ -13,6 +13,7 @@ internal sealed record ConstructorResult(ProofStatus Status, int Instructions, i
 internal sealed partial class ClassConstructorProof : IDisposable
 {
     private readonly WorldIndex index;
+    private readonly MethodDef? initializeArray;
     private readonly INativePlatform cpu;
     private ProgramFacts Facts => index.Facts;
     private ImageDocument Image => Facts.Model.Image;
@@ -34,6 +35,12 @@ internal sealed partial class ClassConstructorProof : IDisposable
     public ClassConstructorProof(WorldIndex index)
     {
         this.index = index;
+        var types = index.Types;
+        var contract = types.CorlibMethod("System.Runtime.CompilerServices.RuntimeHelpers", "InitializeArray",
+            types.Corlib("System.Array"), types.RuntimeFieldHandle)?.Method;
+        if (contract is { IsStatic: true, IsSupplemental: false, Address: not 0 } && ManagedTypes.IsVoid(contract.ReturnType)
+            && Facts.Registrations.At(contract.Address).Any(e => e.Kind == EntryKind.Method && e.Method?.Method == contract))
+            initializeArray = contract;
         cpu = NativePlatformFactory.CreatePlatform(Facts);
         cpu.Initialize((_, _) => { }, (_, _) => { },
             (a, size) => { Reject(ProofStatus.Unsupported, $"未映射 0x{a:x}+{size}"); return false; },
@@ -52,6 +59,8 @@ internal sealed partial class ClassConstructorProof : IDisposable
         frames.Clear();
         calls.Clear();
         objects.Clear();
+        arrays.Clear();
+        initializers.Clear();
         written.Clear();
         slots.Clear();
         guard = null;
@@ -218,9 +227,16 @@ internal sealed partial class ClassConstructorProof : IDisposable
         }
         if (!Arm && !Inside(cpu.Sp, 8, World.StackBase, World.StackSize))
             throw new Unsupported("调用栈越界");
-        if (helper is { Kind: not HelperKind.Unknown } && methods.Count == 0)
+        var arrayCall = initializeArray?.Address == target;
+        if (arrayCall || helper is { Kind: not HelperKind.Unknown } && methods.Count == 0)
         {
-            Helper(helper);
+            if (arrayCall)
+            {
+                if (guard != null || methods.Count == 0 || methods.Any(m => m.Method != initializeArray))
+                    throw new Unsupported("数组初始化入口有歧义或位于元数据守卫内");
+                InitializeArray(cpu.GetIntArg(0), cpu.GetIntArg(1));
+            }
+            else Helper(helper!);
             if (status == null)
             {
                 if (edge.Return == 0) Return(true);
