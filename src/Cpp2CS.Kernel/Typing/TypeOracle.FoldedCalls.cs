@@ -5,6 +5,7 @@ using Cpp2CS.Machine.Flow;
 using Cpp2CS.Machine.Ssa;
 using Cpp2CS.Recovery.Calls;
 using Cpp2CS.Recovery.Memory;
+using Cpp2CS.Recovery.Runtime;
 using Cpp2CS.Recovery.Values;
 
 namespace Cpp2CS.Recovery.Typing;
@@ -187,6 +188,10 @@ public sealed partial class TypeOracle
         {
             if (!seen.Add(variable) || !varUsers!.TryGetValue(variable, out var users)) continue;
             bool Whole(Expr? expression) => expression is Use use && use.Variable == variable && use.Width == output.Width;
+            bool ReadsWhole(Call other, int value) =>
+                other.Memory.Where(m => !m.Write && m.Value == value).ToArray() is [var read] && WholeCell(read)
+                && other.ArgumentIndex(read.Cell) is >= 0 and var index && Whole(other.Arguments[index])
+                && ReferenceEquals(values.CellContent(other, value, values.Arguments(other), write: false), output);
             foreach (var user in users)
             {
                 switch (user)
@@ -204,6 +209,14 @@ public sealed partial class TypeOracle
                     case Return ret when Whole(ret.Value) || ret.Pieces is [{ Offset: 0 } piece] && Whole(piece.Value):
                         if (Known(ReturnType) is { } returned) yield return returned;
                         break;
+                    case Call { Op: { } op } runtime when shapes(runtime).IsRuntime && runtime.Memory.Any(m => !m.Write):
+                        // 装箱等操作由运行时合同给出指针所指的完整类型和逻辑值编号。
+                        var inputs = values.Arguments(runtime).Take(runtime.OriginalArgumentCount).ToArray();
+                        foreach (var input in RuntimeOps.Of(op.Kind)?.Inputs?.Invoke(runtime, inputs, this) ?? [])
+                            if (input.Kind == RuntimeInputKind.Pointee && input.Low == 0
+                                && (input.Width == 0 || input.Width == output.Width) && ReadsWhole(runtime, input.Pointee)
+                                && Known(input.Type) is { } pointee) yield return pointee;
+                        break;
                     case Call other when !ReferenceEquals(other, call):
                         if (shapes(other) is not { IsFolded: false, Signature: { } signature } shape
                             || TryKnownCallee(other, shape) is not { } callee) break;
@@ -213,11 +226,7 @@ public sealed partial class TypeOracle
                                 || argument.Pieces.All(p => shape.Unused.Contains(p.Register))) continue;
                             if (argument.Transfer == Transfer.Copy)
                             {
-                                var reads = other.Memory.Where(m => !m.Write && m.Value == argument.Index).ToArray();
-                                if (reads is not [var read] || !WholeCell(read)
-                                    || other.ArgumentIndex(read.Cell) is not (>= 0 and var index) || !Whole(other.Arguments[index])
-                                    || !ReferenceEquals(values.CellContent(other, argument, values.Arguments(other), write: false), output))
-                                    continue;
+                                if (!ReadsWhole(other, argument.Index)) continue;
                             }
                             else if (argument.Transfer != Transfer.Value || argument.Pieces is not [{ Offset: 0 } part]
                                 || part.Width != output.Width || other.ArgumentIndex(part.Register) is not (>= 0 and var slot)

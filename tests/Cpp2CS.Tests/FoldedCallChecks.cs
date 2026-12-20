@@ -173,6 +173,19 @@ internal static class FoldedCallChecks
         check.True(Second(copy with { Memory = [.. copy.Memory, new(cell.Storage, 1, 64, 0, 0, 64, false)] }),
             "同一调用的额外读取不影响整值形参");
         var otherCell = Storage.Local(1, 192);
+        var boxedType = new DefinitionRef(second.Owner, []);
+        var box = new Call(0x28, CallKind.Direct, Expr.C(0, 64))
+        {
+            Op = new RuntimeOp(OpKind.Box, boxedType),
+            Sources = [Storage.Gpr(0), Storage.Gpr(1), otherCell],
+            Arguments = [new Symbol(SymbolKind.Class, boxedType), new FrameAddress(-48), new Use(output, 192)],
+            Memory = [new(otherCell, 1, 192, 0, 0, 192, false)],
+        };
+        check.True(Second(box, unknown), "跨槽整值装箱按运行时指针输入的类型排除其他候选");
+        check.True(Ambiguous(box with { Memory = [new(otherCell, 1, 192, 0, 0, 128, false)] }),
+            "装箱只读到值的一部分时不提供类型证据");
+        check.True(Resolve(box, Consume(takeFirst)) is { Method: null, SurvivingCandidates: null },
+            "整值装箱和已知形参冲突时留洞");
         check.True(Second(copy with
         {
             Sources = [Storage.Gpr(0), Storage.Gpr(1), otherCell],
