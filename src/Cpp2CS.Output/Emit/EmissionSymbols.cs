@@ -10,6 +10,6 @@ internal sealed class EmissionSymbols
     public Dictionary<ModuleDefinition, (MethodDefinition Of, MethodDefinition Do, MethodDefinition Result, MethodDefinition Completed, MethodDefinition CompletedVoid)> Awaits { get; } = new();
     public HashSet<Instruction> ExplicitInitializations { get; } = [];
     public Dictionary<Instruction, FieldAccessor> AccessorCalls { get; } = [];
-    public Dictionary<Instruction, (ManagedBody Template, MethodDef Definition)> Proofs { get; } = [];
+    public Dictionary<Instruction, (ManagedBody Template, MethodRef Call)> Proofs { get; } = [];
     public Dictionary<Instruction, MethodRef> InlineCalls { get; } = [];
 }

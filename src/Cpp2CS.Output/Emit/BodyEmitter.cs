@@ -102,7 +102,7 @@ public class BodyEmitter(Skeleton skeleton, ManagedTypes types, IEmissionTransfo
     public void MarkIllegal(MethodDef method) =>
         new CilBodyWriter(skeleton, types, EmissionPolicy.Recovered, symbols, transforms).MarkIllegal(skeleton.Method(method));
 
-    /// <summary>只核对最终指令仍使用的内联证明。按调用点代入开放定义，比较实际待写出的完整 CIL。</summary>
+    /// <summary>只核对最终指令仍使用的内联证明。被调定义按实际调用的类型和方法实参代入后，与模板采用相同的编码选择。</summary>
     public IEnumerable<ManagedBody> RejectedTemplates(ManagedBody caller, IReadOnlyDictionary<MethodDef, ManagedBody> definitions,
         Func<ManagedBody, ManagedBody> sourceForm)
     {
@@ -112,18 +112,23 @@ public class BodyEmitter(Skeleton skeleton, ManagedTypes types, IEmissionTransfo
         {
             if (!symbols.Proofs.TryGetValue(instruction, out var site)) continue;
             var proof = site.Template;
-            if (site.Definition == proof.Method.Method && definitions.TryGetValue(site.Definition, out var definition))
+            var call = site.Call;
+            if (call.Method != proof.Method.Method || !definitions.TryGetValue(call.Method, out var definition))
             {
-                var method = skeleton.Method(definition.Method.Method);
-                var actual = built[(definition, EmissionPolicy.Recovered)];
-                var call = (Mono.Cecil.MethodReference)instruction.Operand;
-                var writer = new CilBodyWriter(skeleton, types, EmissionPolicy.Recovered, new(), transforms) { TypeContext = context };
-                var normalized = sourceForm(proof);
-                var template = writer.Build(transforms?.Rewrite(normalized, types) ?? normalized, method);
-                if (CilBodyFingerprint.Describe(method, template).AsSpan().SequenceEqual(CilBodyFingerprint.Describe(method, actual, call)))
-                    continue;
+                yield return proof;
+                continue;
             }
-            yield return proof;
+
+            var method = skeleton.Method(call.Method);
+            byte[] Encode(ManagedBody body)
+            {
+                var writer = new CilBodyWriter(skeleton, types, EmissionPolicy.Recovered, new(), transforms) { TypeContext = context };
+                var cil = writer.Build(transforms?.Rewrite(body, types) ?? body, method);
+                return CilBodyFingerprint.Describe(method, cil);
+            }
+
+            var instance = ManagedTypeMap.Instantiate(definition, call, types);
+            if (!Encode(sourceForm(proof)).AsSpan().SequenceEqual(Encode(instance))) yield return proof;
         }
     }
 

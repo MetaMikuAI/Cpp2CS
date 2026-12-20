@@ -63,7 +63,10 @@ internal static class CallFactsChecks
             [new(entry, [new ManagedReturn(entry, new ConstantValue(bits, target.Method.ReturnType, 64))])]);
         var proof = Constant(0, 1);
         var same = Constant(4, 1);
-        var different = Constant(0, 2);
+        var local = new LocalValue(new Variable(Storage.Temp(0), 1), target.Method.ReturnType, 64);
+        var different = new ManagedBody(target, [new(0, [
+            new ManagedAssignment(0, local, new ConstantValue(1, target.Method.ReturnType, 64)),
+            new ManagedReturn(4, local)])]);
         var argument = new ConstantValue(0, target.Method.Parameters[0].Type, 64);
         var call = new ManagedCall(0, new(target, null, [argument], false), null) { Inlined = true, ProofBody = proof };
         var caller = new ManagedBody(MethodRef.Open(fixture.Callers["CallRead"]), [new(0, [call, new ManagedReturn(4, null)])]);
@@ -74,33 +77,57 @@ internal static class CallFactsChecks
         definitions[target.Method] = same;
         check.True(!Rejected(), "不同入口写出同体时允许内联");
         definitions[target.Method] = different;
-        check.True(Rejected(), "入口相同而常量不同时拒绝内联");
+        check.True(Rejected(), "同入口的不同语句不能因返回值相同而折回");
+        GenericPublication(check);
+    }
 
-        using var module = Mono.Cecil.ModuleDefinition.CreateModule("Tests", Mono.Cecil.ModuleKind.Dll);
-        var owner = new Mono.Cecil.TypeDefinition("Tests", "Container", Mono.Cecil.TypeAttributes.Public);
-        module.Types.Add(owner);
-        owner.GenericParameters.Add(new("T", owner));
-        var method = new Mono.Cecil.MethodDefinition("Read", Mono.Cecil.MethodAttributes.Static, module.TypeSystem.Void);
-        owner.Methods.Add(method);
-        method.GenericParameters.Add(new("U", method));
-        var instance = new Mono.Cecil.GenericInstanceType(owner);
-        instance.GenericArguments.Add(module.TypeSystem.Int32);
-        var reference = new Mono.Cecil.GenericInstanceMethod(new Mono.Cecil.MethodReference("Read", module.TypeSystem.Void, instance));
-        reference.GenericArguments.Add(module.TypeSystem.String);
-        Mono.Cecil.Cil.MethodBody Locals(Mono.Cecil.TypeReference first, Mono.Cecil.TypeReference second)
+    private static void GenericPublication(Assertions check)
+    {
+        var f = RuleCheckModel.Build(false);
+        var method = f.Callers["Store"];
+        method.GenericParameters = [new() { Name = "U", Position = 0, Attributes = 0 }];
+        var open = MethodRef.Open(method);
+        var u = open.MethodArguments[0];
+        method.Parameters = [new("array", new ArrayRef(u, 1), 0, null, false), new("value", u, 0, null, false)];
+        var skeleton = new Skeleton(f.Model, f.Types);
+        var emitter = new BodyEmitter(skeleton, f.Types);
+        var closed = new MethodRef(method, [], [f.Types.Boolean]);
+        ConstantValue Index(ulong index) => new(index, f.Types.Int32, 32);
+        ManagedBody Stores(MethodRef owner, ulong first, ulong second)
         {
-            var body = new Mono.Cecil.Cil.MethodBody(method);
-            body.Variables.Add(new(first));
-            body.Variables.Add(new(new Mono.Cecil.ArrayType(second)));
-            body.Instructions.Add(Mono.Cecil.Cil.Instruction.Create(Mono.Cecil.Cil.OpCodes.Ret));
-            return body;
+            var type = owner.MethodArguments[0];
+            var array = new ArgumentValue(0, new ArrayRef(type, 1), 64);
+            var value = new ArgumentValue(1, type, f.Types.ValueWidth(type));
+            ManagedStore Store(ulong at, ulong index) =>
+                new(at, new ArrayElementValue(array, Index(index), type, value.Width), value);
+            return new(owner, [new(0, [Store(0, first), Store(4, second), new ManagedReturn(8, null)])]);
         }
-        var open = Locals(owner.GenericParameters[0], method.GenericParameters[0]);
-        var closed = CilBodyFingerprint.Describe(method, open, reference);
-        check.True(closed.SequenceEqual(CilBodyFingerprint.Describe(method, Locals(module.TypeSystem.Int32, module.TypeSystem.String))),
-            "声明类型和方法的同位置形参分别代入，数组元素也代入");
-        check.True(!closed.SequenceEqual(CilBodyFingerprint.Describe(method, Locals(module.TypeSystem.String, module.TypeSystem.Int32))),
-            "形参种类不同不能混用实参");
+        var template = Stores(closed, 0, 1);
+        var published = Stores(open, 0, 1);
+        var reordered = Stores(open, 1, 0);
+        var args = new ManagedValue[] { new NewArrayValue(new ArrayRef(f.Types.Boolean, 1), Index(2)),
+            new ConstantValue(1, f.Types.Boolean, 8) };
+        var call = new ManagedCall(0, new(closed, null, args, false), null) { Inlined = true, ProofBody = template };
+        var caller = new ManagedBody(MethodRef.Open(f.Callers["CallRead"]), [new(0, [call, new ManagedReturn(4, null)])]);
+        var problems = emitter.Check([caller, published, reordered], EmissionPolicy.Recovered);
+        check.True(problems.Count == 0, "开放定义与调用点都能写出 " + string.Join("、", problems.Values.Select(p => p.Message)));
+        check.True(!emitter.BuildInstance(published).Instructions.Select(i => i.OpCode)
+            .SequenceEqual(emitter.BuildInstance(template).Instructions.Select(i => i.OpCode)), "开放与封闭数组写入确实使用不同编码");
+        var definitions = new Dictionary<MethodDef, ManagedBody> { [method] = published };
+        check.True(!emitter.RejectedTemplates(caller, definitions, b => b).Any(), "相同语句仅写出编码不同仍可折回");
+        definitions[method] = reordered;
+        check.True(emitter.RejectedTemplates(caller, definitions, b => b).SingleOrDefault() == template, "数组写入先后不同拒绝折回");
+
+        method.Owner.GenericParameters = [new() { Name = "T", Position = 0, Attributes = 0 }];
+        var both = MethodRef.Open(method);
+        var t = both.TypeArguments[0];
+        var typeAndMethod = new MethodRef(method, [f.Types.Int32], [new ArrayRef(t, 1)]);
+        var parameters = new ManagedBody(both, [new(0, [
+            new ManagedReturn(0, new ArgumentValue(0, new ArrayRef(u, 1), 64))])]);
+        var instance = ManagedTypeMap.Instantiate(parameters, typeAndMethod, f.Types);
+        check.True(instance.Method == typeAndMethod && instance.Blocks[0].Statements[0] is ManagedReturn
+            { Value.Type: ArrayRef { Element: ArrayRef { Element: var actual } } } && actual.Equals(t),
+            "类和方法形参分开代入，实参中的调用方形参不再代入");
     }
 
     private static void DispatchEmission(Assertions check)

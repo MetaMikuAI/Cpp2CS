@@ -18,11 +18,23 @@ public static class ManagedTypeMap
 
     /// <summary>widthOf 给出代换后类型的值位宽（结构体为 0）；类型变化的值按它重算位宽。</summary>
     public static ManagedBody Map(ManagedBody body, Func<TypeRef, TypeRef> rename, Func<TypeRef, int>? widthOf = null)
+        => Map(body, rename, widthOf, instantiate: false);
+
+    /// <summary>只代入一次调用实参。保留访问器和间接访问，禁止在核对发布体时额外化简。</summary>
+    internal static ManagedBody Instantiate(ManagedBody body, MethodRef call, ManagedTypes types) =>
+        call.TypeArguments.Count == 0 && call.MethodArguments.Count == 0
+            ? body : Map(body, call.Concrete, types.ValueWidth, instantiate: true);
+
+    private static ManagedBody Map(ManagedBody body, Func<TypeRef, TypeRef> map, Func<TypeRef, int>? widthOf, bool instantiate)
     {
-        TypeRef map(TypeRef t) => rename(t);
         int W(TypeRef before, TypeRef after, int width) => widthOf is not null && !before.Equals(after) ? widthOf(after) : width;
         FieldRef Field(FieldRef f) => f with { DeclaringType = map(f.DeclaringType) };
         MethodRef Method(MethodRef m) => m with { TypeArguments = m.TypeArguments.Select(map).ToArray(), MethodArguments = m.MethodArguments.Select(map).ToArray() };
+        FieldAccessor? Accessor(FieldAccessor? a) => !instantiate || a is null ? null : a with
+        {
+            Method = Method(a.Method), Field = Field(a.Field), ValueType = map(a.ValueType),
+            Width = W(a.ValueType, map(a.ValueType), a.Width)
+        };
         LocalValue Local(LocalValue l) => l with { Type = map(l.Type), Width = W(l.Type, map(l.Type), l.Width) };
         ManagedValue Value(ManagedValue value) => value switch
         {
@@ -34,9 +46,9 @@ public static class ManagedTypeMap
             SizeOfValue v => v with { Target = map(v.Target) },
             FieldHandleValue v => v with { Field = Field(v.Field) },
             MethodHandleValue v => v with { Method = Method(v.Method) },
-            StaticCallValue v => v with { Method = Method(v.Method) },
+            StaticCallValue v => v with { Method = Method(v.Method), Type = map(v.Type), Width = W(v.Type, map(v.Type), v.Width) },
             NewArrayValue v => new NewArrayValue((ArrayRef)map(v.ArrayType), Value(v.Length)),
-            NewObjectValue v => new NewObjectValue(Method(v.Constructor), v.Arguments.Select(Value).ToArray()) { Transparent = v.Transparent },
+            NewObjectValue v => new NewObjectValue(Method(v.Constructor), v.Arguments.Select(Value).ToArray()) { Transparent = v.Transparent, ProofBody = v.ProofBody },
             DelegateValue v => new DelegateValue((DefinitionRef)map(v.DelegateType), Value(v.Target), Method(v.Method), v.Binding),
             BoxValue v => new BoxValue(Value(v.Operand), map(v.Boxed), map(v.ObjectType)),
             UnboxAddressValue v => new UnboxAddressValue(Value(v.Operand), map(v.Target)),
@@ -49,13 +61,16 @@ public static class ManagedTypeMap
             MultiArrayElementValue v => v with { Array = Value(v.Array), Indices = v.Indices.Select(Value).ToArray(), Type = map(v.Type), Width = W(v.Type, map(v.Type), v.Width) },
             NewMultiArrayValue v => new NewMultiArrayValue((ArrayRef)map(v.ArrayType), v.Lengths.Select(Value).ToArray()),
             ArrayBoundValue v => v with { Array = Value(v.Array), Type = map(v.Type) },
-            FieldValue v => v with { Receiver = Value(v.Receiver), Field = Field(v.Field), Type = map(v.Type), Width = W(v.Type, map(v.Type), v.Width), Accessor = null },
+            FieldValue v => v with { Receiver = Value(v.Receiver), Field = Field(v.Field), Type = map(v.Type), Width = W(v.Type, map(v.Type), v.Width), Accessor = Accessor(v.Accessor) },
             AddressValue v => new AddressValue(Value(v.Target)),
+            PinnedArrayValue v => new PinnedArrayValue(Value(v.Array), (ArrayRef)map(v.ArrayType)),
+            PointerOffsetValue v => new PointerOffsetValue(Value(v.Pointer), Value(v.Offset)) { Type = map(v.Type) },
             ComposedValue v => v with { StructType = map(v.StructType), Type = map(v.StructType), Leaves = v.Leaves.Select(l => ((IReadOnlyList<FieldRef>)l.Path.Select(Field).ToArray(), Value(l.Value))).ToArray() },
             // 结构体换成基元后，整体读取 *&x 就是 x 本身。
-            IndirectValue { Address: AddressValue a } v when widthOf is not null && widthOf(map(v.Type)) != 0 => Value(a.Target),
-            IndirectValue v => new IndirectValue(Value(v.Address), map(v.Type), widthOf?.Invoke(map(v.Type)) ?? v.Width),
-            StaticFieldValue v => v with { Field = Field(v.Field), Type = map(v.Type), Width = W(v.Type, map(v.Type), v.Width), Accessor = null },
+            IndirectValue { Address: AddressValue a } v when !instantiate && widthOf is not null && widthOf(map(v.Type)) != 0 => Value(a.Target),
+            IndirectValue v => new IndirectValue(Value(v.Address), map(v.Type),
+                instantiate ? W(v.Type, map(v.Type), v.Width) : widthOf?.Invoke(map(v.Type)) ?? v.Width),
+            StaticFieldValue v => v with { Field = Field(v.Field), Type = map(v.Type), Width = W(v.Type, map(v.Type), v.Width), Accessor = Accessor(v.Accessor) },
             BinaryValue v => v with { Left = Value(v.Left), Right = Value(v.Right), Type = map(v.Type) },
             UnaryValue v => v with { Operand = Value(v.Operand), Type = map(v.Type) },
             ConversionValue v => v with { Operand = Value(v.Operand), Type = map(v.Type) },

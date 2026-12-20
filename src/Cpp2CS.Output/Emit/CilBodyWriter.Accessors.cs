@@ -14,7 +14,7 @@ internal sealed partial class CilBodyWriter
         var instruction = Instruction.Create(OpCodes.Call, MethodReference(accessor.Method));
         il.Append(instruction);
         AccessorCalls.Add(instruction, accessor);
-        if (accessor.ProofBody is { } proof) symbols.Proofs.Add(instruction, (proof, accessor.Method.Method));
+        if (accessor.ProofBody is { } proof) symbols.Proofs.Add(instruction, (proof, accessor.Method));
         // 已证明 getter 直接返回该字段；公开接口类型可安全还原为字段的具体引用类型。
         if (!accessor.Write && ManagedTypes.IsReferenceType(accessor.ValueType)
             && !accessor.Method.Concrete(accessor.Method.Method.ReturnType).Equals(accessor.ValueType))

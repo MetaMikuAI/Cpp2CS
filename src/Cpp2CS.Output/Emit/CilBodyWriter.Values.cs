@@ -93,7 +93,7 @@ internal sealed partial class CilBodyWriter
                     var newobj = Instruction.Create(OpCodes.Newobj, MethodReference(created.Constructor));
                     il.Append(newobj);
                     if (created.Transparent) InlineCalls.Add(newobj, created.Constructor);
-                    if (created.ProofBody is { } proof) symbols.Proofs.Add(newobj, (proof, created.Constructor.Method));
+                    if (created.ProofBody is { } proof) symbols.Proofs.Add(newobj, (proof, created.Constructor));
                     break;
                 }
             case DelegateValue delegated:
