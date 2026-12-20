@@ -1,9 +1,15 @@
+using Cpp2CS.Diagnostics;
+using Cpp2CS.Facts;
 using Cpp2CS.Front.X64;
 using Cpp2CS.Ir;
+using Cpp2CS.Managed;
 using Cpp2CS.Output;
 using Cpp2CS.Machine.Flow;
+using Cpp2CS.Machine.Ssa;
 using Cpp2CS.Recovery.Control;
 using Cpp2CS.Recovery.Shape;
+using Cpp2CS.Recovery.Typing;
+using Cpp2CS.Recovery.Values;
 
 namespace Cpp2CS.Tests;
 
@@ -192,5 +198,149 @@ internal static class ControlFlowChecks
         check.True(LocalDefinitions.Check(Chain(4095)) is null, "附加状态恰好达到预算仍能证明定义齐全");
         check.True(validation.Check(Chain(4096), true) is { Kind: EmissionProblemKind.ControlFlow } budget
             && budget.Message.Contains("局部条件分析超过预算"), "附加状态超过预算时拒绝写出");
+
+        SplitCriticalEdgesKeepUniqueLabels(check);
+    }
+
+    private sealed class CaptureSink : IDiagnosticSink
+    {
+        public Dictionary<string, List<string[]>> Stages { get; } = [];
+        public void Write(string category, ulong entry, string message)
+        {
+            foreach (var line in message.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var cols = line.Split('\t');
+                if (cols.Length < 8 || cols[3] == "block") continue;
+                var stage = cols[2];
+                if (!Stages.TryGetValue(stage, out var rows)) Stages[stage] = rows = [];
+                rows.Add(cols);
+            }
+        }
+    }
+
+    private sealed class SplitEnvironment : IValueEnvironment
+    {
+        public Sym? Entry(SymTable syms, Storage storage) =>
+            storage == Storage.Gpr(0) ? syms.Arg(0, 64)
+            : storage == Storage.Gpr(1) ? syms.Arg(1, 64)
+            : null;
+        public Sym? CallResult(SymTable syms, Call call, int index, IReadOnlyList<Sym> arguments) => null;
+        public Sym? MetadataRead(SymTable syms, Sym address, int width) => null;
+    }
+
+    private static void SplitCriticalEdgesKeepUniqueLabels(Assertions check)
+    {
+        var convention = Arm64Machine.CreateConvention();
+        var fixture = RuleCheckModel.Build(false);
+        var targetMethod = fixture.Callers["Store"];
+        targetMethod.Parameters =
+        [
+            new("a", fixture.Types.Object, 0, null, false),
+            new("b", fixture.Types.Object, 0, null, false),
+        ];
+        var facts = new ProgramFacts { Model = fixture.Model, RuntimeLayout = RuntimeLayoutTable.Get(TargetAbi.Itanium) };
+        var modelTypes = new ManagedTypes(fixture.Model, new FieldLayouts(fixture.Model));
+        var caller = new MethodRef(targetMethod, [], []);
+
+        var t1 = new Variable(Storage.Temp(1), 1);
+        var t2 = new Variable(Storage.Temp(2), 1);
+        var t3 = new Variable(Storage.Temp(3), 1);
+        var t4 = new Variable(Storage.Temp(4), 1);
+        var phiA = new Variable(Storage.Temp(5), 1);
+        var phiB = new Variable(Storage.Temp(6), 1);
+        var r0 = new Variable(Storage.Gpr(0), 0);
+        var r1 = new Variable(Storage.Gpr(1), 0);
+        var r2 = new Variable(Storage.Gpr(2), 0);
+
+        var entry = new Block(0) { End = 0x10 };
+        entry.Statements.Add(new Branch(0, new Compare(Cond.Eq, new Use(r2, 64), Expr.C(0, 64)), 0x10, 0x20));
+        var p0 = new Block(0x10) { End = 0x20 };
+        p0.Statements.AddRange([
+            new Define(0x10, t1, new Use(r0, 64)),
+            new Define(0x14, t3, new Use(r0, 64)),
+            new Branch(0x18, new Compare(Cond.Eq, new Use(r2, 64), Expr.C(0, 64)), 0x40, 0x50),
+        ]);
+        var p1 = new Block(0x20) { End = 0x30 };
+        p1.Statements.AddRange([
+            new Define(0x20, t2, new Use(r1, 64)),
+            new Define(0x24, t4, new Use(r1, 64)),
+            new Branch(0x28, new Compare(Cond.Eq, new Use(r2, 64), Expr.C(0, 64)), 0x40, 0x50),
+        ]);
+        var mergeA = new Block(0x40) { End = 0x50 };
+        mergeA.Statements.AddRange([
+            new Phi(0x40, phiA, [t1, t2]),
+            new Store(0x44, new Use(phiA, 64), Expr.C(0, 32)),
+            new Return(0x48),
+        ]);
+        var mergeB = new Block(0x50) { End = 0x60 };
+        mergeB.Statements.AddRange([
+            new Phi(0x50, phiB, [t3, t4]),
+            new Store(0x54, new Use(phiB, 64), Expr.C(0, 32)),
+            new Return(0x58),
+        ]);
+
+        MachineFunction.AddEdge(entry, p0);
+        MachineFunction.AddEdge(entry, p1);
+        MachineFunction.AddEdge(p0, mergeA);
+        MachineFunction.AddEdge(p0, mergeB);
+        MachineFunction.AddEdge(p1, mergeA);
+        MachineFunction.AddEdge(p1, mergeB);
+        var function = new MachineFunction { Entry = 0, Range = new(0, 0x70, CodeRegion.Managed, default), Blocks = [entry, p0, p1, mergeA, mergeB] };
+        function.Renumber();
+
+        var sink = new CaptureSink();
+        var trace = new EdgeTrace(new DiagnosticOptions { Sink = sink }, 0);
+        Block? deleted = null;
+        Block? kept = null;
+        var redirected = false;
+        // 第一轮按逆后序先切开 mergeB 产生两个副本，改道 p0 使早期副本不可达并被清理，再在第二轮切开 mergeA。
+        var splitCount = PathSplitting.Run(
+            function,
+            fn => ValueModel.Build(fn, new SplitEnvironment()),
+            values => new TypeOracle(modelTypes, facts, caller, c => new(c, [], null), values),
+            new ConservativeCallModel(convention),
+            convention.StackPointer,
+            new PathSplitting.SplitLabels(),
+            fn =>
+            {
+                if (redirected) return false;
+                redirected = true;
+                var cutIdx = p0.Successors.FindIndex(b => b.Start >= 0xffff_fff0_0000_0000);
+                var otherIdx = p1.Successors.FindIndex(b => b.Start >= 0xffff_fff0_0000_0000);
+                deleted = p0.Successors[cutIdx];
+                kept = p1.Successors[otherIdx];
+                var exit = new Block(0x60) { End = 0x64, Statements = [new Return(0x60)] };
+                fn.Blocks.Add(exit);
+                p0.Successors[cutIdx] = exit;
+                exit.Predecessors.Add(p0);
+                deleted.Predecessors.Remove(p0);
+                var branch = (Branch)p0.Statements[^1];
+                p0.Statements[^1] = cutIdx == 0 ? branch with { Target = exit.Start } : branch with { Fallthrough = exit.Start };
+                return true;
+            },
+            trace);
+
+        bool CheckCutStage(string stage, string edgeKind, ulong mergeLabel, string[] sources)
+        {
+            if (!sink.Stages.TryGetValue(stage, out var raw)) return false;
+            var rows = raw.Select(cols => (Block: cols[3], Kind: cols[4], Target: cols[5], Index: cols[6], TargetIndex: cols[7])).ToArray();
+            var blocks = rows.Select(r => (r.Index, r.Block)).Distinct().ToArray();
+            if (blocks.Select(b => b.Block).Distinct().Count() != blocks.Length) return false;
+            foreach (var source in sources)
+            {
+                var edge = rows.Where(r => r.Block == source && r.Kind == edgeKind).ToArray();
+                if (edge.Length != 1) return false;
+                var cut = rows.Where(r => r.Index == edge[0].TargetIndex).ToArray();
+                if (cut.Length != 1 || cut[0].Kind != "jump" || cut[0].Target != $"{mergeLabel:x}") return false;
+            }
+            return true;
+        }
+
+        check.True(splitCount == 2 && deleted is not null && !function.Blocks.Contains(deleted)
+            && kept is not null && function.Blocks.Contains(kept)
+            && NativeSuccessors.CheckLabels(function) is null
+            && CheckCutStage("cut-0", "fallthrough", 0x50, ["10", "20"])
+            && CheckCutStage("cut-1", "taken", 0x40, ["10", "20"]),
+            "切关键边删掉早期副本后再切，所有块标签唯一且新块仍指向原合流块");
     }
 }
