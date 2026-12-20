@@ -142,15 +142,17 @@ internal static class FoldedCallChecks
             Memory = [new(cell.Storage, 0, 192, 0, 0, bits, false)],
         };
         MethodDef[] candidates = [first, second];
+        Call Create() => new(0x10, CallKind.Direct, Expr.C(entry, 64))
+        {
+            Sources = [Storage.Gpr(0), Storage.Gpr(1), Storage.Gpr(2)],
+            Arguments = [new FrameAddress(-24), Expr.C(1, 64), Expr.C(0, 64)],
+            Results = [cell.Storage], Defines = [output], Memory = [new(cell.Storage, -1, 192, 0, 0, 192, true)],
+        };
         CallBinding Resolve(params Stmt[] users)
         {
-            var create = new Call(0x10, CallKind.Direct, Expr.C(entry, 64))
-            {
-                Sources = [Storage.Gpr(0), Storage.Gpr(1), Storage.Gpr(2)],
-                Arguments = [new FrameAddress(-24), Expr.C(1, 64), Expr.C(0, 64)],
-                Results = [cell.Storage], Defines = [output], Memory = [new(cell.Storage, -1, 192, 0, 0, 192, true)],
-            };
-            var block = new Block(0) { End = 0x80, Statements = [create, .. users, new Return(0x78)] };
+            var create = Create();
+            var block = new Block(0) { End = 0x80, Statements = [create, .. users] };
+            if (block.Statements[^1] is not Return) block.Statements.Add(new Return(0x78));
             AnalyzeFoldedBlocks(f, entry, candidates, caller, [block], create, out _, out var oracle, out _, new([cell]));
             return oracle.ResolveWithFoldedTieBreak(create);
         }
@@ -160,20 +162,66 @@ internal static class FoldedCallChecks
         check.True(Resolve(Consume(takeSecond), Consume(takeSecond)).Method?.Method == second,
             "多次整值复制的形参类型一致时仍可排除不相容候选");
         check.True(Ambiguous(Consume(takeSecond, 128)), "部分复制不能确定构造类型");
-        check.True(Ambiguous(Consume(takeSecond), Consume(takeFirst)), "复制到不同类型时保留构造歧义");
-        check.True(Ambiguous(Consume(takeSecond), Consume(takeFirst, 128)), "整值复制另有部分用途时保留构造歧义");
-        check.True(Ambiguous(Consume(takeSecond), new Store(0x40, Expr.C(256, 64), new Use(output, 192))),
-            "整值复制另有未知类型的存储时保留构造歧义");
+        check.True(Resolve(Consume(takeSecond), Consume(takeFirst)) is { Method: null, SurvivingCandidates: null, FoldedAmbiguous: false },
+            "同一整值流向相互矛盾的形参时没有可绑定的候选");
+        bool Second(params Stmt[] users) => Resolve(users) is { FoldedAmbiguous: false, Method.Method: var m } && m == second;
+        check.True(Second(Consume(takeSecond), Consume(takeFirst, 128)), "部分读不影响已确认的整值复制");
+        var unknown = new Store(0x40, Expr.C(256, 64), new Use(output, 192));
+        check.True(Second(unknown, Consume(takeSecond)), "未知存储不影响整值形参的排除证据");
         var copy = Consume(takeSecond);
-        check.True(Ambiguous(copy, Consume(takeFirst) with { Resolved = null }), "整值复制另有未知签名的调用时保留构造歧义");
-        check.True(Ambiguous(copy with { Memory = [.. copy.Memory, new(cell.Storage, 1, 64, 0, 0, 64, false)] }),
-            "同一调用另有无法解释的读取时保留构造歧义");
+        check.True(Second(copy, Consume(takeFirst) with { Resolved = null }), "未知签名不影响已知形参的排除证据");
+        check.True(Second(copy with { Memory = [.. copy.Memory, new(cell.Storage, 1, 64, 0, 0, 64, false)] }),
+            "同一调用的额外读取不影响整值形参");
+        var otherCell = Storage.Local(1, 192);
+        check.True(Second(copy with
+        {
+            Sources = [Storage.Gpr(0), Storage.Gpr(1), otherCell],
+            Memory = [new(otherCell, 0, 192, 0, 0, 192, false)],
+        }), "原样复制到另一帧槽后仍按实参所用的 SSA 值核对");
+        var alias = new Variable(otherCell, 1);
+        var pass = copy with { Arguments = [copy.Arguments[0], copy.Arguments[1], new Use(alias, 192)] };
+        check.True(Second(new Define(0x18, alias, new Use(output, 192)), pass), "整值经 SSA 复制传给已知形参");
+        check.True(Ambiguous(new Define(0x18, alias, new Ir.Convert(ConvKind.Bitcast, new Use(output, 192), 192)), pass),
+            "SSA 复制中间有重解释时不能排除");
+        var returned = new Return(0x74) { Pieces = [new ReturnPiece(0, new Use(output, 192))] };
+        caller.ReturnType = new DefinitionRef(second.Owner, []);
+        check.True(Second(returned), "原样返回的完整值排除与返回类型冲突的构造");
+        caller.ReturnType = f.Void;
+        var target = new FieldDef { Index = 0, Owner = host, Name = "Target", Attributes = FieldAttributes.Public | FieldAttributes.Static,
+            Type = new DefinitionRef(second.Owner, []), Offset = 0 };
+        host.Size = TypeLayout.ObjectHeaderSize;
+        host.Fields = [target];
+        var store = new Store(0x30, new Symbol(SymbolKind.StaticFields, new DefinitionRef(host, [])), new Use(output, 192));
+        check.True(Second(store), "整值流向有声明类型的字段时排除冲突构造");
         check.True(Ambiguous(copy with { Arguments = [copy.Arguments[0], copy.Arguments[1],
             new Ir.Convert(ConvKind.Bitcast, new Use(output, 192), 192)] }), "同宽重解释不能提供构造类型证据");
+        // 下游签名到决胜后才可知，不能靠跨类型逐字段复制消除差异。
+        var tied = Resolve(copy with { Resolved = null });
+        var selected = Create() with { Resolved = tied.Method };
+        var consumer = new MethodRef(caller, [], []);
+        var function = new MachineFunction
+        {
+            Entry = 0, Range = new(0, 0x80, CodeRegion.Managed, default),
+            Blocks = [new Block(0) { End = 0x80, Statements = [selected, copy, new Return(0x78)] }],
+        };
+        function.Renumber();
+        var facts = f.BuildFacts(new() { [entry] = candidates.Select(m => new MethodRef(m, [], [])).ToArray() });
+        var env = new MethodEnvironment(consumer, facts.Abi.Machine(consumer, out _)!, new CallShapes(facts, facts.Abi, (_, _) => false))
+            { Layout = new([cell]) };
+        var analysis = new MethodAnalysis(consumer, 0, env.Signature, function, new(), env.Layout, ValueModel.Build(function, env))
+        {
+            Environment = env, FoldedCalls = new Dictionary<CallSite, CallBinding> { [selected.Site] = tied },
+        };
+        var late = MethodDecompiler.Lower(analysis, f.Types, facts, _ => null, _ => null);
+        check.True(tied.FoldedAmbiguous && late.Body is null && late.HasAmbiguousFoldedCall
+            && late.Holes.Any(h => h.Reason.Contains("折叠决胜后的")), "迟到的类型矛盾阻止决胜后合成转换");
+
         var union = Constructor("Union", 0x06000006, overlap: true);
         candidates = [first, union];
         var takeUnion = f.AddMethod(host, "TakeUnion", shared, f.Void, 0x06000007, f.Param("value", new DefinitionRef(union.Owner, [])));
         check.True(Ambiguous(Consume(takeUnion)), "整值复制涉及重叠布局时保留构造歧义");
+        check.True(Resolve(Consume(takeFirst), Consume(takeSecond)) is { Method: null, SurvivingCandidates: null },
+            "已知用途矛盾时不能单独留下布局不明的候选");
         var alternate = f.AddMethod(second.Owner, ".ctor", ctor, f.Void, 0x06000008, f.Param("n", f.Types.UInt32));
         candidates = [first, second, alternate];
         check.True(Resolve(Consume(takeSecond)) is { FoldedAmbiguous: true, SurvivingCandidates: [var a, var b] }
@@ -600,9 +648,10 @@ internal static class FoldedCallChecks
             return new TypeLayout
             {
                 Type = type, InstanceSize = size, ActualSize = size, MinimumAlignment = SizeAndAlignment(type).Alignment,
-                Fields = type.Definition.Fields.Select(f => new FieldSlot(f, f.Type, TypeLayout.ObjectHeaderSize + f.Offset)).ToArray(),
+                Fields = type.Definition.Fields.Where(f => !f.IsStatic).Select(f => new FieldSlot(f, f.Type, TypeLayout.ObjectHeaderSize + f.Offset)).ToArray(),
                 HasReferences = type.Definition.Fields.Any(f => ManagedTypes.IsReferenceType(f.Type)),
-                Statics = [], StaticSize = 0, ThreadStatics = [], FromMetadata = true,
+                Statics = type.Definition.Fields.Where(f => f.IsStatic).Select(f => new FieldSlot(f, f.Type, f.Offset)).ToArray(),
+                StaticSize = type.Definition.Fields.Where(f => f.IsStatic).Sum(f => SizeAndAlignment(f.Type).Size), ThreadStatics = [], FromMetadata = true,
             };
         }
 

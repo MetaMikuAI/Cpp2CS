@@ -16,6 +16,12 @@ internal sealed partial class BodyBuilder
     private ManagedValue View(Sym sym, TypeRef? expected, ulong address)
     {
         sym = SymTable.Resolve(sym);
+        // 折叠决胜不能靠跨类型字段复制补出原生没有的调用。迟至下降才暴露的冲突保留缺口。
+        if (sym is OutSym { Argument: -1 } output && expected is DefinitionRef target && types.Kind(target) == TypeKind.Struct
+            && analysis.FoldedCalls.GetValueOrDefault(output.Site.Site) is { FoldedAmbiguous: true, Method: { } chosen }
+            && chosen.Method is { Name: ".ctor", Owner.IsValueType: true }
+            && !TypeRefs.SameInstantiation(chosen.DeclaringType, target))
+            return Hole(address, $"构造 折叠决胜后的 {chosen.DeclaringType} 不能原样用作 {target}", target);
         // 取址须能写入该位置，不接受只读的访问器证明。
         if (oracle.AddressArm(sym, expected) is { } addressed) return new AddressValue(LocationValue(addressed, address, store: true));
         if (expected is DefinitionRef structure && types.Kind(expected) == TypeKind.Struct && sym is not ConcatSym && oracle.BitRepresentation(sym))

@@ -74,6 +74,12 @@ public sealed partial class TypeOracle
                     || ClassInitialization.TriggersOnCall(named, method) && !HasClassInitEvidence(call, named, signature, inputs)))
                     return new CallBinding(null, "隐藏 MethodInfo 指名的构造与调用现场不符");
                 if (proofOnly) return ConstructorProof([named]);
+                if (ValueConstructor(named))
+                {
+                    EnsureCallUseIndex();
+                    if (FilterConstructors(call, [named]).Length == 0)
+                        return new(null, "隐藏 MethodInfo 指名的构造与整值用途冲突");
+                }
             }
             return hiddenBinding;
         }
@@ -112,12 +118,12 @@ public sealed partial class TypeOracle
         else if (ancestors.Count != 0)
             return ConstructorProof(ancestors.Distinct(NativeBindings.MethodInstances).ToArray());
         var ordered = OrderFoldedCandidates(surviving);
-        if (ordered.Length > 1 && ordered.All(c => c.Method.Owner.IsValueType && c.Method.Name == ".ctor")
-            && ConstructedCopyType(call) is { } copied
-            && ordered.All(c => NonOverlappingLayout(c.DeclaringType)))
+        if (ordered.Any(ValueConstructor))
         {
-            ordered = ordered.Where(c => TypeRefs.SameInstantiation(c.DeclaringType, copied)).ToArray();
-            singleEvidence = "构造结果的全部用途均为同类型整值复制";
+            var compatible = FilterConstructors(call, ordered);
+            if (compatible.Length == 0) return new(null, "值类型构造与整值用途冲突");
+            if (compatible.Length != ordered.Length) singleEvidence = "构造结果原样流入已知类型的位置";
+            ordered = compatible;
         }
         if (ordered.Length == 1)
             return new CallBinding(ordered[0], singleEvidence ?? "调用现场与入口候选一致")
@@ -137,8 +143,24 @@ public sealed partial class TypeOracle
         return new CallBinding(null, "没有与调用现场相容的入口候选");
     }
 
-    // 值类型构造经 this 写回。只在提升后的单元完整承载该值时，SSA 的使用表才覆盖它的全部观察者。
-    private TypeRef? ConstructedCopyType(Call call)
+    private static bool ValueConstructor(MethodRef candidate) =>
+        candidate.Method is { Name: ".ctor", IsStatic: false, Owner.IsValueType: true };
+
+    private MethodRef[] FilterConstructors(Call call, MethodRef[] candidates)
+    {
+        DefinitionRef? required = null;
+        foreach (var expected in ConstructedCopyTypes(call))
+        {
+            if (required is not null && !TypeRefs.SameInstantiation(required, expected)) return [];
+            required = expected;
+        }
+        if (required is null) return candidates;
+        return candidates.Where(c => !ValueConstructor(c) || !NonOverlappingLayout(c.DeclaringType)
+            || TypeRefs.SameInstantiation(c.DeclaringType, required)).ToArray();
+    }
+
+    // IL2CPP 对按值传递的结构体可能只复制栈上的位。每条原样流入的路径独立约束构造类型。
+    private IEnumerable<DefinitionRef> ConstructedCopyTypes(Call call)
     {
         var writes = call.Memory.Where(m => m.Write && m.Value == -1).ToArray();
         if (writes is not [var write] || !WholeCell(write)
@@ -147,44 +169,68 @@ public sealed partial class TypeOracle
             || Array.IndexOf(call.Results, write.Cell) is not (>= 0 and var position)
             || call.Defines[position] is not { } result
             || values.Of(result) is not OutSym { Argument: -1 } output || !ReferenceEquals(output.Site, call)
-            || !varUsers!.TryGetValue(result, out var users)) return null;
+            || output.Width != cell.Size * 8) yield break;
 
-        TypeRef? observed = null;
-        foreach (var user in users)
-        {
-            if (user is not Call other || shapes(other) is not { IsFolded: false, Signature: { } signature } shape
-                || TryKnownCallee(other, shape) is not { } callee) return null;
-
-            // 同一调用还可能在目标、其他实参或地址计算中使用该值。逐次核对，不能只看重组后的位来源。
-            var index = other.ArgumentIndex(write.Cell);
-            if (index < 0 || other.Arguments[index] is not Use use || use.Variable != result || use.Width != output.Width
-                || ExprMap.Operands(other).Where((_, i) => i != index + 1)
-                    .SelectMany(ExprMap.Walk).OfType<Use>().Any(u => u.Variable == result))
-                return null;
-
-            var reads = other.Memory.Where(m => !m.Write && m.Cell == write.Cell).ToArray();
-            if (reads.Length == 0) return null;
-            foreach (var read in reads)
-            {
-                if (!WholeCell(read) || read.Value < 0
-                    || signature.Arguments.FirstOrDefault(a => a.Index == read.Value) is not { Transfer: Transfer.Copy } arg
-                    || arg.Size != cell.Size || !ReferenceEquals(values.CellContent(other, arg, values.Arguments(other), write: false), output))
-                    return null;
-                var expected = ArgumentType(other, callee, arg.Index);
-                if (types.Size(expected) != cell.Size || observed is not null && !TypeRefs.SameInstantiation(observed, expected))
-                    return null;
-                observed = expected;
-            }
-        }
-
-        if (observed is not DefinitionRef type || !NonOverlappingLayout(type)) return null;
         var storageType = cell.Space.Kind switch
         {
             LocalKind.Argument => Parameter(cell.Space.Argument),
             LocalKind.Result => ReturnType,
             _ => cell.Space.Element,
         };
-        return storageType is null || cell.Start == 0 && TypeRefs.SameInstantiation(storageType, type) ? type : null;
+        if (cell.Start == 0 && Known(storageType) is { } storage) yield return storage;
+
+        // 只沿等宽 SSA 复制传递身份。重解释即使在符号化后仍是同一段位，也不能据此认定类型。
+        var pending = new Stack<Variable>();
+        var seen = new HashSet<Variable>();
+        pending.Push(result);
+        while (pending.TryPop(out var variable))
+        {
+            if (!seen.Add(variable) || !varUsers!.TryGetValue(variable, out var users)) continue;
+            bool Whole(Expr? expression) => expression is Use use && use.Variable == variable && use.Width == output.Width;
+            foreach (var user in users)
+            {
+                switch (user)
+                {
+                    case Define copy when Whole(copy.Value) && copy.Target.Width == output.Width
+                        && ReferenceEquals(values.Of(copy.Target), output):
+                        pending.Push(copy.Target);
+                        break;
+                    case Store store when Whole(store.Value):
+                        if (Locate(values.Operands(store)[0], output.Width) is { } place
+                            && Known(place.Type) is { } field && place.Path.All(f =>
+                                !f.Field.Owner.IsValueType || NonOverlappingLayout(f.DeclaringType)))
+                            yield return field;
+                        break;
+                    case Return ret when Whole(ret.Value) || ret.Pieces is [{ Offset: 0 } piece] && Whole(piece.Value):
+                        if (Known(ReturnType) is { } returned) yield return returned;
+                        break;
+                    case Call other when !ReferenceEquals(other, call):
+                        if (shapes(other) is not { IsFolded: false, Signature: { } signature } shape
+                            || TryKnownCallee(other, shape) is not { } callee) break;
+                        foreach (var argument in signature.Arguments)
+                        {
+                            if (argument.Index < 0 || argument.Size != cell.Size
+                                || argument.Pieces.All(p => shape.Unused.Contains(p.Register))) continue;
+                            if (argument.Transfer == Transfer.Copy)
+                            {
+                                var reads = other.Memory.Where(m => !m.Write && m.Value == argument.Index).ToArray();
+                                if (reads is not [var read] || !WholeCell(read)
+                                    || other.ArgumentIndex(read.Cell) is not (>= 0 and var index) || !Whole(other.Arguments[index])
+                                    || !ReferenceEquals(values.CellContent(other, argument, values.Arguments(other), write: false), output))
+                                    continue;
+                            }
+                            else if (argument.Transfer != Transfer.Value || argument.Pieces is not [{ Offset: 0 } part]
+                                || part.Width != output.Width || other.ArgumentIndex(part.Register) is not (>= 0 and var slot)
+                                || !Whole(other.Arguments[slot])) continue;
+                            if (Known(ArgumentType(other, callee, argument.Index)) is { } expected) yield return expected;
+                        }
+                        break;
+                }
+            }
+        }
+
+        DefinitionRef? Known(TypeRef? type) => type is DefinitionRef definition && types.Kind(type) == TypeKind.Struct
+            && types.Size(type) == cell.Size && NonOverlappingLayout(type) ? definition : null;
 
         static bool WholeCell(CellAccess access) => access.ValueBit == 0 && access.CellBit == 0
             && access.Width == access.ValueWidth && access.Width == access.Cell.Width;
