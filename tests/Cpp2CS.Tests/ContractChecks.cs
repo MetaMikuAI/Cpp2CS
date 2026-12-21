@@ -65,6 +65,7 @@ internal static class ContractChecks
         CheckSymAlgebraAndWideDivision(check);
         CheckStackPassedIndirectArgument(check);
         CheckPrivateSpills(check);
+        CheckPartialOverwriteEscape(check);
         CheckRetainedRegisters(check);
         CheckJumpTableIndexTyping(check);
         ArrayAddressChecks.Run(check);
@@ -1387,5 +1388,96 @@ internal static class ContractChecks
         negFn.Renumber();
         var negState = new IdiomState(new IdiomRewriter(facts), negFn);
         check.True(!negState.UnboxGuards(), "反例：ThrowIf 与 Unbox 之间存在非帧槽内存写入时不折叠");
+    }
+
+    private static void CheckPartialOverwriteEscape(Assertions check)
+    {
+        var fixture = RuleCheckModel.Build(false);
+        var facts = GuardFacts(fixture);
+        var abi = facts.Abi;
+        var model = new Cpp2CS.Machine.Lifting.FactsCallModel(facts, abi.Convention);
+        var r0 = abi.Convention.IntegerResults[0];
+        var cond = new Variable(abi.Convention.IntegerArguments[0], 0);
+        var outPtr = new Use(new Variable(abi.Convention.IntegerArguments[1], 0), 64);
+        var targetSlot = new FrameAddress(-8);
+
+        bool? RunCase(Action<Block, Block, Block, Variable> wire)
+        {
+            var vInserted = new Variable(r0, 1);
+            var b0 = new Block(0)
+            {
+                End = 4,
+                Statements =
+                [
+                    new Store(0, targetSlot, Expr.C(1, 64)),
+                    new Define(1, vInserted, new Insert(targetSlot, Expr.C(0, 8), 0)),
+                ],
+            };
+            var b1 = new Block(4) { End = 8, Statements = [] };
+            var b2 = new Block(8) { End = 12, Statements = [] };
+            wire(b0, b1, b2, vInserted);
+            var blocks = b1.Statements.Count > 0 || b2.Statements.Count > 0 ? new List<Block> { b0, b1, b2 } : new List<Block> { b0 };
+            if (blocks.Count == 3)
+            {
+                b0.Statements.Add(new Branch(2, new Compare(Cond.Eq, new Use(cond, 64), Expr.C(0, 64)), b1.Start, b2.Start));
+                MachineFunction.AddEdge(b0, b1);
+                MachineFunction.AddEdge(b0, b2);
+                b1.Statements.Add(new Jump(5, b2.Start));
+                MachineFunction.AddEdge(b1, b2);
+            }
+            var fn = new MachineFunction { Entry = 0, Range = new(0, 16, CodeRegion.Managed, default), Blocks = blocks };
+            fn.Renumber();
+            var promoted = MemoryPromotion.Run(fn, new MachineSignature([], null, null, 0), c => new(c, [], null), abi, model, abi.Convention.StackPointer);
+            return promoted.TryGet(out var layout, out _) ? layout.Find(LocalSpace.Frame, -8, 8)?.Promoted : null;
+        }
+
+        // 1. 低 8 位被覆写，读者只读低 8 位：旧地址不逃逸。
+        check.True(RunCase((b0, _, _, v) =>
+        {
+            b0.Statements.Add(new Store(2, outPtr, new Extract(new Use(v, 64), 0, 8)));
+            b0.Statements.Add(new Return(3));
+        }) == true, "部分覆写低 8 位且读者只读低 8 位时旧地址不逃逸");
+
+        // 2. 低 8 位被覆写，读者读高位：旧地址逃逸。
+        check.Equal<bool?>(false, RunCase((b0, _, _, v) =>
+        {
+            b0.Statements.Add(new Store(2, outPtr, new Extract(new Use(v, 64), 8, 8)));
+            b0.Statements.Add(new Return(3));
+        }), "部分覆写低 8 位但读者读高位时旧地址逃逸");
+
+        // 3. 经 φ 合流后读了高位：旧地址逃逸。
+        check.Equal<bool?>(false, RunCase((b0, b1, b2, v) =>
+        {
+            var other = new Variable(r0, 2);
+            var merged = new Variable(r0, 3);
+            b1.Statements.Add(new Define(4, other, Expr.C(0, 64)));
+            b2.Statements.Add(new Phi(8, merged, [v, other]));
+            b2.Statements.Add(new Store(9, outPtr, new Extract(new Use(merged, 64), 8, 8)));
+            b2.Statements.Add(new Return(10));
+        }), "部分覆写结果经合流后读高位时旧地址逃逸");
+
+        // 4. 经 φ 合流后仍只读低 8 位：旧地址不逃逸。
+        check.Equal<bool?>(true, RunCase((b0, b1, b2, v) =>
+        {
+            var other = new Variable(r0, 2);
+            var merged = new Variable(r0, 3);
+            b1.Statements.Add(new Define(4, other, Expr.C(0, 64)));
+            b2.Statements.Add(new Phi(8, merged, [v, other]));
+            b2.Statements.Add(new Store(9, outPtr, new Extract(new Use(merged, 64), 0, 8)));
+            b2.Statements.Add(new Return(10));
+        }), "部分覆写结果经合流后只读低位时旧地址不逃逸");
+
+        // 5. 存进内存的宽度超过被换掉的位：旧地址逃逸。
+        check.Equal<bool?>(false, RunCase((b0, _, _, v) =>
+        {
+            b0.Statements.Add(new Store(2, outPtr, new Use(v, 16)));
+            b0.Statements.Add(new Return(3));
+        }), "部分覆写结果按超过被换位数的宽度写入内存时旧地址逃逸");
+
+        // 6. 没有读者：旧地址不逃逸。
+        check.True(RunCase((b0, _, _, _) =>
+        {
+            b0.Statements.Add(new Return(3));
+        }) == true, "部分覆写结果没有读者时旧地址不逃逸");
     }
 }
