@@ -96,28 +96,28 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
     /// 可重写的虚方法在非当前 this 的引用接收者上用 call 调用会被验证器拒绝；接收者是类实例时写成 callvirt。
     /// 当前实例上的直接调用保留 call，基类调用不改成分派。
     /// </summary>
-    internal static bool RequiresCallVirt(ManagedInvocation invocation, MethodRef target, MethodRef methodContext)
-    {
-        var method = target.Method;
-        if (method.IsStatic || method.Owner.IsValueType || !method.IsOverridable) return false;
-        // ValueType 的基方法常在装箱值上直接调用：具体值类型可能覆盖了该方法，改成 callvirt 会分派到覆盖实现。
-        if (method.Owner.FullName == "System.ValueType") return false;
-        if (invocation.Receiver is ArgumentValue { Index: -1 } && !methodContext.Method.IsStatic && !methodContext.Method.Owner.IsValueType) return false;
-        return true;
-    }
+    internal static bool RequiresCallVirt(ManagedInvocation invocation, MethodRef target, MethodRef methodContext) =>
+        ManagedDispatch.RequiresCallVirt(invocation, target, methodContext);
 
     // 非当前实例的基类直调无法用可验证的 call 表示。若接收者已重写该槽，callvirt 一定改变目标。
     internal static bool ChangesDirectDispatch(ManagedInvocation invocation, MethodRef caller) =>
         invocation.CallsOverriddenBase() && RequiresCallVirt(invocation, invocation.Method, caller);
 
-    // 引用转换不改变对象身份。沿所有赋值和边复制核对实际接收者，不能把祖类的同号槽当成目标槽。
+    // 直接调用升级为 callvirt 时，沿所有赋值、转换与分支核对每个实际接收者来源，
+    // 只有每个非空来源都能证明虚派发必然命中同一个目标时才允许升级。
     private bool ConflictingReceiver(ManagedInvocation call, ManagedBody body, ref Dictionary<Variable, List<ManagedValue>>? sources)
     {
-        var target = call.Method.Method;
-        if (call.Virtual || call.Constraint is not null || target.Owner.IsInterface || target.Slot < 0
-            || call.Receiver is not { } receiver || !RequiresCallVirt(call, call.Method, methodContext)) return false;
+        if (call.Virtual || call.Constraint is not null || call.Receiver is not { } receiver) return false;
+        // 与写出器保持一致：对接收者实例具体化后再判定是否需要 callvirt 与虚派发目标。
+        if (receiver is { Type: ByRefRef { Element: GenericParameterRef } }
+            or LocalValue { Type: GenericParameterRef }
+            or ArgumentValue { Type: GenericParameterRef })
+            return false;
+        var target = call.Method.OnReceiverInstance(receiver.Type);
+        if (!RequiresCallVirt(call, target, methodContext)) return false;
         var pending = new Stack<ManagedValue>();
         var visited = new HashSet<Variable>();
+        var sawNonNull = false;
         pending.Push(receiver);
         while (pending.TryPop(out var value))
         {
@@ -145,15 +145,12 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
                 case ConstantValue { Bits: 0 }:
                     continue;
             }
+            sawNonNull = true;
+            var exact = value is NewObjectValue or BoxValue;
             var type = value is BoxValue box ? box.Boxed : value.Type;
-            if (type is not DefinitionRef actual) continue;
-            // 只有静态上界且比目标声明类型更宽时，不能证明运行时分派仍命中直调目标。
-            if (actual.Definition != target.Owner && types.IsAssignable(call.Method.DeclaringType, actual)) return true;
-            if (!types.IsBoxAssignable(actual, call.Method.DeclaringType)) continue;
-            var table = actual.Definition.VTable;
-            if ((uint)target.Slot < (uint)table.Count && table[target.Slot] is { } slot && slot.Method != target) return true;
+            if (!ManagedDispatch.PreservesDirectTarget(types, target, type, exact)) return true;
         }
-        return false;
+        return !sawNonNull;
     }
 
     private static Dictionary<Variable, List<ManagedValue>> LocalSources(ManagedBody body)

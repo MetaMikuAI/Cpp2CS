@@ -162,6 +162,29 @@ internal static class CallFactsChecks
             [new(0, [new ManagedAssignment(0, local, source), .. Direct(local, parent).Blocks[0].Statements])]);
         check.True(Preserves(ThroughLocal(Widen(child)), child), "局部复制不能丢失子类的重写");
         check.True(emitter.Check([ThroughLocal(Widen(parent))]).Count == 0, "局部复制保留已知的目标实现");
+
+        // 开放类型上的非 final 虚方法若接收者来源不是精确实例且类型未封闭，直接调用不得悄悄升级为 callvirt。
+        var openParam = new ArgumentValue(0, fixture.HolderClass, 64);
+        var unsealedCall = Direct(openParam, parent);
+        check.True(emitter.Check([unsealedCall]).TryGetValue(unsealedCall, out var unsealedProblem)
+            && unsealedProblem.Kind == EmissionProblemKind.Unsupported && unsealedProblem.Message.Contains("基类直调"),
+            "未封闭参数接收者上的直接虚调用不得悄悄升级为 callvirt");
+        var rootOpenCall = Direct(new ArgumentValue(0, types.Object, 64), root);
+        check.True(emitter.Check([rootOpenCall]).TryGetValue(rootOpenCall, out var rootOpenProblem)
+            && rootOpenProblem.Kind == EmissionProblemKind.Unsupported && rootOpenProblem.Message.Contains("基类直调"),
+            "开放根类型参数上的直接虚调用不得悄悄升级为 callvirt");
+        var nullOnlyCall = Direct(new ConstantValue(0, fixture.HolderClass, 64), parent);
+        check.True(emitter.Check([nullOnlyCall]).TryGetValue(nullOnlyCall, out var nullOnlyProblem)
+            && nullOnlyProblem.Kind == EmissionProblemKind.Unsupported && nullOnlyProblem.Message.Contains("基类直调"),
+            "仅空常量接收者上的直接虚调用不得升级为 callvirt");
+        var sealedType = new TypeDef
+        {
+            Index = fixture.Model.Types.Count, Assembly = parent.Assembly, Namespace = parent.Namespace, Name = "SealedPeer",
+            Token = 0x020000fe, Attributes = TypeAttributes.Public | TypeAttributes.Sealed, IsValueType = false, IsEnum = false,
+            BaseType = fixture.HolderClass, VTable = parent.VTable,
+        };
+        var sealedArgCall = Direct(new ArgumentValue(0, new DefinitionRef(sealedType, []), 64), parent);
+        check.True(emitter.Check([sealedArgCall]).Count == 0, "封闭类接收者且虚表槽命中目标时允许升级为 callvirt");
     }
 
     private static void Forwarding(Assertions check, TypeDef consumer, TypeDef owner, ManagedInvocation direct, ArgumentValue receiver)
