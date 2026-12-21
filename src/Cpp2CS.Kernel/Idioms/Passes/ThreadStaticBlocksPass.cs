@@ -14,7 +14,7 @@ internal static class ThreadStaticBlocksPass
                 if (block.Statements[i] is not Call { Op: null, Target: Const target, Arguments: [Symbol { Kind: SymbolKind.Class, Value: DefinitionRef type }, ..] } call
                     || call.Defines.FirstOrDefault() is not { } result
                     || state.facts.Layouts.Of(type)?.ThreadStatics.Count is not > 0
-                    || !state.facts.Patterns.IsThreadStaticLookup(target.Value))
+                    || (state.owner.HelperOf(call)?.Kind != HelperKind.ThreadStaticData && !state.facts.Patterns.IsThreadStaticLookup(target.Value)))
                     continue;
                 block.Statements[i] = new Define(call.Address, result, new Symbol(SymbolKind.ThreadStaticFields, type));
                 var clobbered = call.Defines.Where(v => v is not null && v != result).ToHashSet();

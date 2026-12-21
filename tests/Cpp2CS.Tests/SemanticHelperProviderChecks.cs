@@ -73,6 +73,7 @@ internal static class SemanticHelperProviderChecks
         ThinWrapperHeapRejectionCase(check);
         NullCheckAndExceptionClosureCases(check);
         LeafAndAtomicReferenceCases(check);
+        ThreadStaticAndInitMethodRgctxCases(check);
     }
 
     private static void InitMetadataAndFenceCases(Assertions check)
@@ -85,6 +86,7 @@ internal static class SemanticHelperProviderChecks
         // 0x2000: 含 LShr(..., 29) 与写 *arg0 的元数据槽解码实现（直接返回指针）。
         // 0x2010: void 包装：direct 调用 0x2020 (-> tail 0x2000)，随后 Fence(FullMemory) 与 Return。
         // 0x2030: 含同样解码逻辑但调用点前无解码槽引用（slotCalls == 0），反例不应识别为 InitMetadata。
+        var saved = conv.PreservedIntegers[0];
         var program = new Dictionary<ulong, Stmt[]>
         {
             [0x2000] =
@@ -150,6 +152,7 @@ internal static class SemanticHelperProviderChecks
         // 0x2130: Il2CppCodeGenWriteBarrier (arg0 -> 0x2120)
         // 0x2140: Il2CppCodeGenWriteBarrierForClass (arg1 -> 0x2120)
         // 0x2150: il2cpp_codegen_wbarrier_set_field wrapper (arg1, arg2 -> 0x2110)
+        var saved = conv.PreservedIntegers[0];
         var program = new Dictionary<ulong, Stmt[]>
         {
             [0x2100] = [new Call(0x2100, CallKind.Tail, Expr.C(0x2110, 64))],
@@ -202,6 +205,7 @@ internal static class SemanticHelperProviderChecks
 
         // 0x2210: 类似 Array::GetValueImpl，读取 [arg0] 并计算新参数后尾调 il2cpp_value_box，
         // 必须被瘦包装链拒绝，不能误标为 Box。
+        var saved = conv.PreservedIntegers[0];
         var program = new Dictionary<ulong, Stmt[]>
         {
             [0x2200] = [new Return(0x2200)],
@@ -258,6 +262,7 @@ internal static class SemanticHelperProviderChecks
         // 0x2340: InitRgctxFromCodegenSlow 反例（调用 0x2348 同时读取 MethodRgctxData 与 MethodGenericMethod，且深层含 TypeLoadException）
         // 0x2350: 深层 2 跳泄漏反例（如 Enum::get_value，自身 2 块且第 2 跳才含 TypeLoadException，不应判为 GetException）
         // 0x2360: 非空抛 InvalidCastException 的 NullCheck 反例
+        var saved = conv.PreservedIntegers[0];
         var program = new Dictionary<ulong, Stmt[]>
         {
             [0x23f0] = [],
@@ -361,6 +366,175 @@ internal static class SemanticHelperProviderChecks
             $"反例：零分支调用 InvalidCastException 而非 NullReferenceException 不识别为 NullCheck（实际：{provider.At(0x2360)}）");
     }
 
+    private static void ThreadStaticAndInitMethodRgctxCases(Assertions check)
+    {
+        var conv = X64Machine.CreateSysVConvention();
+        var arg0 = conv.IntegerArguments[0];
+        var ret = conv.IntegerResults[0];
+        var layout = RuntimeLayoutTable.Get(TargetAbi.Itanium);
+        var image = BuildElfImageWithImports(
+            [],
+            ("pthread_getspecific", 0x31f0, IsImport: true));
+
+        // ThreadStaticData 正例：0x3000 读 [arg0 + ClassThreadStaticFieldsOffset] 后尾调 0x3010（pthread_getspecific + 高低 16 位两级加载）
+        // ThreadStaticData 反例1：0x3020 尾调写非栈内存的 0x3030
+        // ThreadStaticData 反例2：0x3040 读错偏移（ClassThreadStaticFieldsOffset - 4）
+        // ThreadStaticData 反例3：0x3050 尾调未拆分高低 16 位的 0x3060（v29 形态）
+        // InitMethodRgctx 正例：0x3100 调 0x3110 并返回 arg0；0x3110 判 [arg0 + MethodRgctxData] == 0 且读 [arg0 + MethodGenericMethod]
+        // InitMethodRgctx 反例1：0x3120 调未读 MethodGenericMethod 的 0x3130
+        // InitMethodRgctx 反例2：0x3140 不返回 arg0
+        // InitMethodRgctx 反例3：0x3150 调读 ClassInitializationExceptionGCHandle 的 0x3160
+        var saved = conv.PreservedIntegers[0];
+        var program = new Dictionary<ulong, Stmt[]>
+        {
+            [0x31f0] = [],
+            [0x3000] =
+            [
+                new Assign(0x3000, arg0, new Load(new Binary(BinOp.Add, new Read(arg0, 64), Expr.C((ulong)layout.ClassThreadStaticFieldsOffset, 64), 64), 32)),
+                new Call(0x3004, CallKind.Tail, Expr.C(0x3010, 64)),
+            ],
+            [0x3010] =
+            [
+                new Assign(0x3010, Storage.Temp(0), new Binary(BinOp.LShr, new Read(arg0, 32), Expr.C(16, 32), 32)),
+                new Assign(0x3012, Storage.Temp(1), new Binary(BinOp.And, new Read(arg0, 32), Expr.C(0xFFFF, 32), 32)),
+                new Assign(0x3014, arg0, Expr.C(0, 64)),
+                new Call(0x3016, CallKind.Direct, Expr.C(0x31f0, 64)),
+                new Assign(0x3018, Storage.Temp(2), new Load(new Binary(BinOp.Add, new Read(ret, 64), new Binary(BinOp.Shl, new Ir.Convert(ConvKind.ZeroExtend, new Read(Storage.Temp(0), 32), 64), Expr.C(3, 64), 64), 64), 64)),
+                new Assign(0x301a, ret, new Load(new Binary(BinOp.Add, new Read(Storage.Temp(2), 64), new Binary(BinOp.Shl, new Ir.Convert(ConvKind.ZeroExtend, new Read(Storage.Temp(1), 32), 64), Expr.C(3, 64), 64), 64), 64)),
+                new Return(0x301c),
+            ],
+            [0x3020] =
+            [
+                new Assign(0x3020, arg0, new Load(new Binary(BinOp.Add, new Read(arg0, 64), Expr.C((ulong)layout.ClassThreadStaticFieldsOffset, 64), 64), 32)),
+                new Call(0x3024, CallKind.Tail, Expr.C(0x3030, 64)),
+            ],
+            [0x3030] =
+            [
+                new Assign(0x3030, Storage.Temp(0), new Binary(BinOp.LShr, new Read(arg0, 32), Expr.C(16, 32), 32)),
+                new Assign(0x3032, Storage.Temp(1), new Binary(BinOp.And, new Read(arg0, 32), Expr.C(0xFFFF, 32), 32)),
+                new Call(0x3034, CallKind.Direct, Expr.C(0x31f0, 64)),
+                new Assign(0x3036, Storage.Temp(2), new Load(new Binary(BinOp.Add, new Read(ret, 64), new Binary(BinOp.Shl, new Ir.Convert(ConvKind.ZeroExtend, new Read(Storage.Temp(0), 32), 64), Expr.C(3, 64), 64), 64), 64)),
+                new Store(0x3038, new Read(Storage.Temp(2), 64), Expr.C(0, 64)),
+                new Assign(0x303a, ret, new Load(new Binary(BinOp.Add, new Read(Storage.Temp(2), 64), new Binary(BinOp.Shl, new Ir.Convert(ConvKind.ZeroExtend, new Read(Storage.Temp(1), 32), 64), Expr.C(3, 64), 64), 64), 64)),
+                new Return(0x303c),
+            ],
+            [0x3040] =
+            [
+                new Assign(0x3040, arg0, new Load(new Binary(BinOp.Add, new Read(arg0, 64), Expr.C((ulong)(layout.ClassThreadStaticFieldsOffset - 4), 64), 64), 32)),
+                new Call(0x3044, CallKind.Tail, Expr.C(0x3010, 64)),
+            ],
+            [0x3050] =
+            [
+                new Assign(0x3050, arg0, new Load(new Binary(BinOp.Add, new Read(arg0, 64), Expr.C((ulong)layout.ClassThreadStaticFieldsOffset, 64), 64), 32)),
+                new Call(0x3054, CallKind.Tail, Expr.C(0x3060, 64)),
+            ],
+            [0x3060] =
+            [
+                new Assign(0x3060, Storage.Temp(0), new Ir.Convert(ConvKind.SignExtend, new Read(arg0, 32), 64)),
+                new Call(0x3064, CallKind.Direct, Expr.C(0x31f0, 64)),
+                new Assign(0x3068, Storage.Temp(1), new Load(new Binary(BinOp.Add, new Read(ret, 64), Expr.C(0x10, 64), 64), 64)),
+                new Assign(0x306a, ret, new Load(new Binary(BinOp.Add, new Read(Storage.Temp(1), 64), new Binary(BinOp.Shl, new Read(Storage.Temp(0), 64), Expr.C(3, 64), 64), 64), 64)),
+                new Return(0x306c),
+            ],
+            [0x3100] =
+            [
+                new Assign(0x3100, saved, new Read(arg0, 64)),
+                new Call(0x3102, CallKind.Direct, Expr.C(0x3110, 64)),
+                new Assign(0x3106, ret, new Read(saved, 64)),
+                new Return(0x3108),
+            ],
+            [0x3110] =
+            [
+                new Assign(0x3110, Storage.Temp(0), new Load(new Binary(BinOp.Add, new Read(arg0, 64), Expr.C((ulong)layout.MethodRgctxData, 64), 64), 64)),
+                new Branch(0x3110, new Compare(Cond.Ne, new Read(Storage.Temp(0), 64), Expr.C(0, 64)), 0x311c, 0x3114),
+            ],
+            [0x3114] =
+            [
+                new Assign(0x3114, Storage.Temp(1), new Load(new Binary(BinOp.Add, new Read(arg0, 64), Expr.C((ulong)layout.MethodGenericMethod, 64), 64), 64)),
+                new Assign(0x3116, ret, new Read(Storage.Temp(1), 64)),
+                new Return(0x3118),
+            ],
+            [0x311c] = [new Return(0x311c)],
+            [0x3120] =
+            [
+                new Assign(0x3120, saved, new Read(arg0, 64)),
+                new Call(0x3122, CallKind.Direct, Expr.C(0x3130, 64)),
+                new Assign(0x3126, ret, new Read(saved, 64)),
+                new Return(0x3128),
+            ],
+            [0x3130] =
+            [
+                new Assign(0x3130, Storage.Temp(0), new Load(new Binary(BinOp.Add, new Read(arg0, 64), Expr.C((ulong)layout.MethodRgctxData, 64), 64), 64)),
+                new Branch(0x3130, new Compare(Cond.Ne, new Read(Storage.Temp(0), 64), Expr.C(0, 64)), 0x313c, 0x3134),
+            ],
+            [0x3134] = [new Return(0x3134)],
+            [0x313c] = [new Return(0x313c)],
+            [0x3140] =
+            [
+                new Call(0x3140, CallKind.Direct, Expr.C(0x3110, 64)),
+                new Assign(0x3144, ret, Expr.C(0, 64)),
+                new Return(0x3148),
+            ],
+            [0x3150] =
+            [
+                new Assign(0x3150, saved, new Read(arg0, 64)),
+                new Call(0x3152, CallKind.Direct, Expr.C(0x3160, 64)),
+                new Assign(0x3156, ret, new Read(saved, 64)),
+                new Return(0x3158),
+            ],
+            [0x3160] =
+            [
+                new Assign(0x3160, Storage.Temp(0), new Load(new Binary(BinOp.Add, new Read(arg0, 64), Expr.C((ulong)layout.MethodRgctxData, 64), 64), 64)),
+                new Assign(0x3162, Storage.Temp(1), new Load(new Binary(BinOp.Add, new Read(arg0, 64), Expr.C((ulong)layout.MethodGenericMethod, 64), 64), 64)),
+                new Assign(0x3164, Storage.Temp(2), new Load(new Binary(BinOp.Add, new Read(arg0, 64), Expr.C((ulong)layout.ClassInitializationExceptionGCHandle, 64), 64), 64)),
+                new Branch(0x3160, new Compare(Cond.Ne, new Read(Storage.Temp(0), 64), Expr.C(0, 64)), 0x316c, 0x3164),
+            ],
+            [0x3164] = [new Assign(0x3164, ret, new Read(Storage.Temp(2), 64)), new Return(0x3166)],
+            [0x316c] = [new Assign(0x316c, ret, new Read(Storage.Temp(1), 64)), new Return(0x316e)],
+        };
+
+        var map = new StubCodeMap(image,
+            new CodeFunction(0x31f0, 0x31f4, CodeRegion.Plt, BoundaryEvidence.EhFrame) { Import = "pthread_getspecific" },
+            Fn(0x3000, 0x3008), Fn(0x3010, 0x3020), Fn(0x3020, 0x3028), Fn(0x3030, 0x3040),
+            Fn(0x3040, 0x3048), Fn(0x3050, 0x3058), Fn(0x3060, 0x3070),
+            new CodeFunction(0x3100, 0x310c, CodeRegion.Runtime, BoundaryEvidence.EhFrame),
+            Fn(0x3110, 0x3120),
+            new CodeFunction(0x3120, 0x312c, CodeRegion.Runtime, BoundaryEvidence.EhFrame),
+            Fn(0x3130, 0x3140),
+            new CodeFunction(0x3140, 0x314c, CodeRegion.Runtime, BoundaryEvidence.EhFrame),
+            new CodeFunction(0x3150, 0x315c, CodeRegion.Runtime, BoundaryEvidence.EhFrame),
+            Fn(0x3160, 0x3170));
+
+        var provider = SemanticHelperProvider.Identify(
+            new StubX64Machine(image, program),
+            map,
+            new EmptyScan(map),
+            new Dictionary<ulong, int>
+            {
+                [0x3000] = 5, [0x3020] = 1, [0x3040] = 1, [0x3050] = 1,
+                [0x3100] = 5, [0x3120] = 1, [0x3140] = 1, [0x3150] = 1,
+            },
+            new Dictionary<ulong, int>(),
+            layout);
+
+        check.True(provider.At(0x3000) is { Kind: HelperKind.ThreadStaticData },
+            "正例：读 ClassThreadStaticFieldsOffset 并按高低 16 位查询 pthread_getspecific 识别为 ThreadStaticData");
+        check.True(provider.At(0x3020) is { Kind: HelperKind.Unknown },
+            "反例：查询函数写非栈内存时不识别为 ThreadStaticData");
+        check.True(provider.At(0x3040) is { Kind: HelperKind.Unknown },
+            "反例：读取错偏移时不识别为 ThreadStaticData");
+        check.True(provider.At(0x3050) is { Kind: HelperKind.Unknown },
+            "反例：未按高低 16 位拆分索引（v29 形态）时不识别为 ThreadStaticData");
+        check.True(provider.At(0x3100) is { Kind: HelperKind.InitMethodRgctx },
+            "正例：调用校验 MethodRgctxData 且读取 MethodGenericMethod 的初始化函数并返回 arg0 识别为 InitMethodRgctx");
+        check.True(provider.At(0x3120) is { Kind: HelperKind.Unknown },
+            "反例：被调函数未读取 MethodGenericMethod 时不识别为 InitMethodRgctx");
+        check.True(provider.At(0x3140) is { Kind: HelperKind.Unknown },
+            "反例：外层包装未返回 arg0 时不识别为 InitMethodRgctx");
+        check.True(provider.At(0x3150) is { Kind: HelperKind.Unknown },
+            "反例：被调函数读取 ClassInitializationExceptionGCHandle 时不识别为 InitMethodRgctx");
+    }
+
     private static void LeafAndAtomicReferenceCases(Assertions check)
     {
         var conv = X64Machine.CreateSysVConvention();
@@ -380,6 +554,7 @@ internal static class SemanticHelperProviderChecks
         var parentPtr = Storage.Temp(10);
         var byvalBits = new Load(new Binary(BinOp.Add, new Read(parentPtr, 64), Expr.C((ulong)(layout.ClassByvalArg + 8), 64), 64), 32);
 
+        var saved = conv.PreservedIntegers[0];
         var program = new Dictionary<ulong, Stmt[]>
         {
             [0x2400] = [new Call(0x2400, CallKind.Tail, Expr.C(0x2404, 64))],

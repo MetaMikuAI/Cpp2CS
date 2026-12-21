@@ -35,6 +35,7 @@ public static class HelperPrototypes
         HelperKind.UnwindResume => new(OpKind.ResumeUnwind, 1, false, "libunwind"),
         HelperKind.InitMethodRgctx => new(OpKind.InitMethodRgctx, 1, true),
         HelperKind.ResolveIcall => new(null, 1, true),
+        HelperKind.ThreadStaticData => new(null, 1, true),
         _ => null,
     };
 
