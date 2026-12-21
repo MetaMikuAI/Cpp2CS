@@ -30,13 +30,25 @@ internal static class OnceGuardsPass
     /// <summary>折叠一个守卫；调用方在清理后继续寻找下一个。</summary>
     internal static bool OnceGuards(this IdiomState state, bool promoted = false)
     {
+        DominatingEqualities? equalities = null;
+        var equalitiesComputed = false;
+        DominatingEqualities? GetEqualities()
+        {
+            if (!equalitiesComputed)
+            {
+                equalitiesComputed = true;
+                equalities = state.removed.Count == 0 ? DominatingEqualities.TryCreate(state.function) : null;
+            }
+            return equalities;
+        }
+
         foreach (var head in state.function.Blocks)
         {
             if (state.removed.Contains(head) || head.Statements.LastOrDefault() is not Branch branch) continue;
             var condition = state.defs.Expand(branch.Condition);
-            var guard = promoted ? ConstructorGuard(state, head, condition) : Recognize(state, head, condition);
+            var guard = promoted ? ConstructorGuard(state, head, condition, GetEqualities) : Recognize(state, head, condition, branch.Condition, GetEqualities);
             if (guard is null) continue;
-            var proof = new Proof(state, head, guard);
+            var proof = new Proof(state, head, guard, GetEqualities);
             if (!proof.Holds(out var reason))
             {
                 state.Reject($"once.{guard.Kind}", branch.Address, reason);
@@ -51,7 +63,7 @@ internal static class OnceGuardsPass
     }
 
     // 标志可能在各前驱分别读取。只对守卫条件逐边代入，不能把可变标志登记为不可变元数据。
-    private static Guard? ConstructorGuard(IdiomState state, Block head, Expr condition)
+    private static Guard? ConstructorGuard(IdiomState state, Block head, Expr condition, Func<DominatingEqualities?> getEqualities)
     {
         var phis = head.Statements.OfType<Phi>().ToDictionary(p => p.Target);
         Guard? common = null;
@@ -60,19 +72,20 @@ internal static class OnceGuardsPass
             var incoming = ExprMap.Map(condition, part => part is Use use && phis.TryGetValue(use.Variable, out var phi)
                 && phi.Sources.Length == head.Predecessors.Count && edge < phi.Sources.Length
                 ? new Use(phi.Sources[edge], use.Width) : null);
-            if (Recognize(state, head, state.defs.Expand(incoming)) is not { Kind: Kind.ClassConstructor } guard
+            if (Recognize(state, head, state.defs.Expand(incoming), null, getEqualities) is not { Kind: Kind.ClassConstructor } guard
                 || common is not null && guard != common) return null;
             common = guard;
         }
         return common;
     }
 
-    private static Guard? Recognize(IdiomState state, Block head, Expr condition)
+    private static Guard? Recognize(IdiomState state, Block head, Expr condition, Expr? rawCondition, Func<DominatingEqualities?> getEqualities)
     {
         if (head.NormalSuccessors.ToArray() is not [var first, var second]) return null;
         if (TopLoadsPass.TopLoads(condition).Distinct().ToArray() is not [var flag]) return null;
-        var side = DirectionPass.Direction(condition, ReplacePass.Replace(flag, 0));
-        if (side is not (0 or 1) || DirectionPass.Direction(condition, ReplacePass.Replace(flag, 1)) != 1 - side) return null;
+        var effective = SubstituteKnownZeroOperand(state, head, condition, rawCondition, flag, getEqualities);
+        var side = DirectionPass.Direction(effective, ReplacePass.Replace(flag, 0));
+        if (side is not (0 or 1) || DirectionPass.Direction(effective, ReplacePass.Replace(flag, 1)) != 1 - side) return null;
         var (initialize, skip) = side == 0 ? (first, second) : (second, first);
         switch (flag)
         {
@@ -88,6 +101,56 @@ internal static class OnceGuardsPass
             default:
                 return null;
         }
+    }
+
+    private static Expr SubstituteKnownZeroOperand(IdiomState state, Block head, Expr condition, Expr? rawCondition, Load flag, Func<DominatingEqualities?> getEqualities)
+    {
+        var isCandidateFlag = flag is { Width: 8, Address: Const address } && state.owner.guardSections.Any(s => s.Contains(address.Value))
+            || flag is { Width: 32, Address: Binary { Op: BinOp.Add, Left: Symbol { Kind: SymbolKind.Class }, Right: Const { Value: var offset } } }
+                && offset == (ulong)state.facts.RuntimeLayout.ClassCctorFinishedOrNoCctor;
+        if (!isCandidateFlag) return condition;
+        var directSide = DirectionPass.Direction(condition, ReplacePass.Replace(flag, 0));
+        if (directSide is 0 or 1 && DirectionPass.Direction(condition, ReplacePass.Replace(flag, 1)) == 1 - directSide) return condition;
+
+        static (int Nots, Compare? Compare) PeelCompare(Expr expr)
+        {
+            var nots = 0;
+            while (expr is Not not) { expr = not.Operand; nots++; }
+            return (nots, expr as Compare);
+        }
+        static Expr WrapNots(Expr expr, int nots)
+        {
+            for (var i = 0; i < nots; i++) expr = new Not(expr);
+            return expr;
+        }
+
+        var (nots, compare) = PeelCompare(condition);
+        if (compare is not { Cond: Cond.Eq or Cond.Ne }) return condition;
+        var leftHasFlag = TopLoadsPass.TopLoads(compare.Left).Contains(flag);
+        var rightHasFlag = TopLoadsPass.TopLoads(compare.Right).Contains(flag);
+        if (leftHasFlag == rightHasFlag) return condition;
+        var other = leftHasFlag ? compare.Right : compare.Left;
+        if (other is Const || other.Width is <= 0 or > 64) return condition;
+
+        var knownZero = getEqualities()?.TryConstant(other, head, out var value) == true && value == 0;
+        if (!knownZero && rawCondition is not null)
+        {
+            var (rawNots, rawCompare) = PeelCompare(rawCondition);
+            if (rawNots == nots && rawCompare is not null && rawCompare.Cond == compare.Cond)
+            {
+                var rawLeftHasFlag = TopLoadsPass.TopLoads(state.defs.Expand(rawCompare.Left)).Contains(flag);
+                var rawRightHasFlag = TopLoadsPass.TopLoads(state.defs.Expand(rawCompare.Right)).Contains(flag);
+                if (rawLeftHasFlag == leftHasFlag && rawRightHasFlag == rightHasFlag)
+                {
+                    var rawOther = leftHasFlag ? rawCompare.Right : rawCompare.Left;
+                    if (rawOther.Width == other.Width && !TopLoadsPass.TopLoads(state.defs.Expand(rawOther)).Contains(flag))
+                        knownZero = getEqualities()?.TryConstant(rawOther, head, out var rawValue) == true && rawValue == 0;
+                }
+            }
+        }
+        if (!knownZero) return condition;
+        var zero = Expr.C(0, other.Width);
+        return WrapNots(leftHasFlag ? compare with { Right = zero } : compare with { Left = zero }, nots);
     }
 
     /// <summary>一臂的走法：环境、写入与终点。</summary>
@@ -107,7 +170,7 @@ internal static class OnceGuardsPass
         public Block? FlagBlock { get; set; }
     }
 
-    private sealed class Proof(IdiomState state, Block head, Guard guard)
+    private sealed class Proof(IdiomState state, Block head, Guard guard, Func<DominatingEqualities?> getEqualities)
     {
         private const int Depth = 32;
         private readonly Dictionary<Variable, Expr> definitions = state.function.Blocks.SelectMany(b => b.Statements).OfType<Define>().ToDictionary(d => d.Target, d => d.Value);
@@ -240,7 +303,7 @@ internal static class OnceGuardsPass
                             line.Values[define.Target] = Normal(define.Value, line, 0);
                             break;
                         case Store { Target: Const target } set when initializing && guard.Kind == Kind.Metadata && target.Value == guard.Flag
-                            && Normal(set.Value, line, 0) is Const { Value: 1, Width: 8 }:
+                            && IsGuardOne(set.Value, current, line):
                             line.FlagStore = set;
                             line.FlagBlock = current;
                             break;
@@ -425,8 +488,20 @@ internal static class OnceGuardsPass
             _ => !ExprMap.Walk(value).Any(e => e is Intrinsic or Unknown),
         };
 
-        private bool OnlySetToOne(ulong flag) => !state.All.OfType<Store>().Any(s =>
-            s.Target is Const target && target.Value == flag && state.defs.Expand(s.Value) is not Const { Value: 1, Width: 8 });
+        private bool IsGuardOne(Expr value, Block block, Line line)
+        {
+            if (Normal(value, line, 0) is Const { Value: 1, Width: 8 }) return true;
+            if (value.Width != 8) return false;
+            return !ExprMap.Walk(value).OfType<Use>().Any(u => line.Values.ContainsKey(u.Variable))
+                && getEqualities()?.TryConstant(value, block, out var constant) == true
+                && constant == 1;
+        }
+
+        private bool OnlySetToOne(ulong flag) => !state.function.Blocks.Where(b => !state.removed.Contains(b)).Any(b =>
+            b.Statements.OfType<Store>().Any(s =>
+                s.Target is Const target && target.Value == flag
+                && state.defs.Expand(s.Value) is not Const { Value: 1, Width: 8 }
+                && !(s.Value.Width == 8 && getEqualities()?.TryConstant(s.Value, b, out var constant) == true && constant == 1)));
 
         /// <summary>同一个值的不同写法归一：走 fmov 还是直接读内存只差一层位重解释；取高位可以写成移位后截断，也可以写成取位段。</summary>
         private static Expr Plain(Expr value) => Fold.Simplify(ExprMap.Map(value, part => part switch
