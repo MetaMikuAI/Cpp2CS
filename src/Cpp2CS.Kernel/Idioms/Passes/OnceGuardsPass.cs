@@ -113,6 +113,8 @@ internal static class OnceGuardsPass
         private readonly Dictionary<Variable, Expr> definitions = state.function.Blocks.SelectMany(b => b.Statements).OfType<Define>().ToDictionary(d => d.Target, d => d.Value);
         private readonly Dictionary<Variable, Block> owners = state.function.Blocks.SelectMany(b => b.Statements.OfType<Define>().Select(d => (d.Target, Block: b))).ToDictionary(p => p.Target, p => p.Block);
         private readonly Dictionary<Variable, bool> unchanged = [];
+        private Dictionary<Variable, UInt128>? observedMasks;
+        private HashSet<Variable>? wideObserved;
         private Func<Expr, TypeRef?>? types;
         private bool loadAfterStore;
         private Line? slow;
@@ -137,7 +139,7 @@ internal static class OnceGuardsPass
                 if (a < 0 || b < 0) { reason = "两臂的汇合边不明"; return false; }
                 foreach (var phi in merge.Statements.OfType<Phi>())
                 {
-                    var width = Observed(phi.Target, []);
+                    var width = Observed(phi.Target);
                     if (width == 0 || phi.Sources.Length != merge.Predecessors.Count) continue;
                     var (skipped, initialized) = (Normal(new Use(phi.Sources[a], width), fast, 0), Normal(new Use(phi.Sources[b], width), taken, 0));
                     if (guard.Kind == Kind.Metadata && OnlySetToOne(guard.Flag))
@@ -417,16 +419,6 @@ internal static class OnceGuardsPass
                 && types(written) is { } a && ManagedTypes.IsReferenceType(a) && types(root) is { } b && ManagedTypes.IsReferenceType(b);
         }
 
-        /// <summary>表达式观察变量的位数：与常量掩码相与或截断时只观察对应位（bool 结果常写成 x &amp; 0xff 或 Truncate8）。</summary>
-        private static int ObservedBits(Expr expression, Variable variable) => expression switch
-        {
-            Use use => use.Variable == variable ? use.Width : 0,
-            Binary { Op: BinOp.And, Left: Use { } masked, Right: Const mask } when masked.Variable == variable => System.Numerics.BitOperations.Log2(mask.Value | 1) + 1,
-            Ir.Convert { Kind: ConvKind.Truncate, Width: var width, Operand: Use truncated } when truncated.Variable == variable => Math.Min(truncated.Width, width),
-            Extract { Operand: Use extracted, Low: var low, Width: var width } when extracted.Variable == variable => Math.Min(extracted.Width, low + width),
-            _ => ExprMap.Children(expression).Select(child => ObservedBits(child, variable)).DefaultIfEmpty(0).Max(),
-        };
-
         private static bool IsSafeGuardDefine(Expr value) => value switch
         {
             Insert { Base: Unknown, Value: var low, Low: 0 } => !ExprMap.Walk(low).Any(e => e is Intrinsic or Unknown),
@@ -444,12 +436,150 @@ internal static class OnceGuardsPass
             _ => null,
         }));
 
-        private int Observed(Variable variable, HashSet<Variable> seen)
+        private static UInt128 FullMask(int width) => width <= 0 ? UInt128.Zero : width >= 128 ? UInt128.MaxValue : (UInt128.One << width) - 1;
+
+        /// <summary>沿正常与异常全部块的反向按位活性分析：追踪 Insert 覆盖的位段，拿不准的表达式保守视为全宽活跃。</summary>
+        private int Observed(Variable variable)
         {
-            if (!seen.Add(variable)) return 0;
-            var statements = state.function.Blocks.SelectMany(b => b.Statements).ToArray();
-            var used = statements.SelectMany(ExprMap.Operands).Select(e => ObservedBits(e, variable)).DefaultIfEmpty(0).Max();
-            return Math.Max(used, statements.OfType<Phi>().Where(p => p.Sources.Contains(variable)).Select(p => Observed(p.Target, seen)).DefaultIfEmpty(0).Max());
+            if (observedMasks is null || wideObserved is null)
+                (observedMasks, wideObserved) = ComputeObservedMasks();
+            if (wideObserved.Contains(variable)) return variable.Width;
+            if (!observedMasks.TryGetValue(variable, out var mask) || mask == 0) return 0;
+            var hi = (ulong)(mask >> 64);
+            var bits = hi != 0
+                ? 128 - System.Numerics.BitOperations.LeadingZeroCount(hi)
+                : 64 - System.Numerics.BitOperations.LeadingZeroCount((ulong)mask);
+            return Math.Min(variable.Width, bits);
+        }
+
+        private (Dictionary<Variable, UInt128> Masks, HashSet<Variable> Wide) ComputeObservedMasks()
+        {
+            var defs = new Dictionary<Variable, Stmt>();
+            var duplicate = new HashSet<Variable>();
+            var masks = new Dictionary<Variable, UInt128>();
+            var wide = new HashSet<Variable>();
+            var work = new Stack<Variable>();
+            var queued = new HashSet<Variable>();
+
+            void Enqueue(Variable v)
+            {
+                if (defs.ContainsKey(v) && queued.Add(v)) work.Push(v);
+            }
+
+            void DemandVar(Variable v, UInt128 mask)
+            {
+                if (mask == 0) return;
+                if (v.Width > 128 || duplicate.Contains(v))
+                {
+                    if (wide.Add(v)) Enqueue(v);
+                    return;
+                }
+                var clamped = mask & FullMask(v.Width);
+                if (clamped == 0) return;
+                var prev = masks.GetValueOrDefault(v);
+                var next = prev | clamped;
+                if (next == prev) return;
+                masks[v] = next;
+                Enqueue(v);
+            }
+
+            void DemandAll(Expr expr)
+            {
+                foreach (var use in ExprMap.Walk(expr).OfType<Use>())
+                    DemandVar(use.Variable, use.Width > 128 ? UInt128.MaxValue : FullMask(use.Width));
+            }
+
+            void DemandExpr(Expr expr, UInt128 mask)
+            {
+                if (mask == 0) return;
+                switch (expr)
+                {
+                    case Use use:
+                        DemandVar(use.Variable, use.Width > 128 ? UInt128.MaxValue : mask & FullMask(use.Width));
+                        break;
+                    case Insert ins:
+                        if (ins.Low < 0 || ins.Low >= 128 || ins.Width > 128 || ins.Value.Width <= 0 || ins.Value.Width > 128 || ins.Low + ins.Value.Width > 128)
+                        {
+                            DemandAll(ins);
+                            break;
+                        }
+                        var valueMask = FullMask(ins.Value.Width);
+                        DemandExpr(ins.Value, (mask >> ins.Low) & valueMask);
+                        DemandExpr(ins.Base, mask & ~(valueMask << ins.Low));
+                        break;
+                    case Extract ext:
+                        if (ext.Low < 0 || ext.Low >= 128 || ext.Width <= 0 || ext.Width > 128 || ext.Operand.Width > 128 || ext.Low + ext.Width > 128)
+                        {
+                            DemandAll(ext);
+                            break;
+                        }
+                        DemandExpr(ext.Operand, (mask & FullMask(ext.Width)) << ext.Low);
+                        break;
+                    case Ir.Convert { Kind: ConvKind.Truncate } trunc:
+                        DemandExpr(trunc.Operand, mask & FullMask(trunc.Width));
+                        break;
+                    case Ir.Convert { Kind: ConvKind.ZeroExtend } zext:
+                        DemandExpr(zext.Operand, mask & FullMask(zext.Operand.Width));
+                        break;
+                    case Binary { Op: BinOp.And, Left: var left, Right: Const rightConst }:
+                        DemandExpr(left, mask & rightConst.Value);
+                        break;
+                    case Binary { Op: BinOp.And, Left: Const leftConst, Right: var right }:
+                        DemandExpr(right, mask & leftConst.Value);
+                        break;
+                    case Binary { Op: BinOp.Or, Left: var left, Right: Const rightConst }:
+                        DemandExpr(left, mask & ~(UInt128)rightConst.Value);
+                        break;
+                    case Binary { Op: BinOp.Or, Left: Const leftConst, Right: var right }:
+                        DemandExpr(right, mask & ~(UInt128)leftConst.Value);
+                        break;
+                    case Compare cmp:
+                        DemandExpr(cmp.Left, FullMask(cmp.Left.Width));
+                        DemandExpr(cmp.Right, FullMask(cmp.Right.Width));
+                        break;
+                    case Load load:
+                        DemandExpr(load.Address, FullMask(load.Address.Width));
+                        break;
+                    default:
+                        foreach (var child in ExprMap.Children(expr))
+                            DemandExpr(child, child.Width > 128 ? UInt128.MaxValue : FullMask(child.Width));
+                        break;
+                }
+            }
+
+            foreach (var block in state.function.Blocks)
+                foreach (var stmt in block.Statements)
+                {
+                    if (stmt is Define def)
+                    {
+                        if (!defs.TryAdd(def.Target, def)) duplicate.Add(def.Target);
+                    }
+                    else if (stmt is Phi phi)
+                    {
+                        if (!defs.TryAdd(phi.Target, phi)) duplicate.Add(phi.Target);
+                    }
+                    else if (stmt is not (Nop or Jump))
+                    {
+                        foreach (var operand in ExprMap.Operands(stmt))
+                            DemandExpr(operand, operand.Width > 128 ? UInt128.MaxValue : FullMask(operand.Width));
+                    }
+                }
+
+            foreach (var dup in duplicate)
+                if (wide.Add(dup)) Enqueue(dup);
+
+            while (work.TryPop(out var v))
+            {
+                queued.Remove(v);
+                var stmt = defs[v];
+                var mask = wide.Contains(v) ? UInt128.MaxValue : masks.GetValueOrDefault(v);
+                if (stmt is Define d)
+                    DemandExpr(d.Value, mask);
+                else if (stmt is Phi p)
+                    foreach (var src in p.Sources)
+                        DemandVar(src, mask);
+            }
+            return (masks, wide);
         }
     }
 }
