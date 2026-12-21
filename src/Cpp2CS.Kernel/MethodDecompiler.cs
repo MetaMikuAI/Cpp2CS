@@ -156,7 +156,7 @@ public sealed class MethodDecompiler
                 uses.State == TypeSolveState.Cycle ? "类型 φ 类型求解循环" : "类型 φ 类型求解超过预算")]);
         var referenced = analysis.Function.Blocks.SelectMany(b => b.Statements).SelectMany(ExprMap.Operands).SelectMany(ExprMap.Walk)
             .OfType<Symbol>().Where(s => s.Kind == SymbolKind.Method).Select(s => (MethodRef)s.Value).Distinct().ToArray();
-        var fields = new InlineEvidence(types, analysis.Method, summary, referenced);
+        var fields = new InlineEvidence(types, analysis.Method, summary, referenced, MemberReferrers.For(facts));
         MethodRecoveryResult Attempt(MethodAnalysis input) =>
             Prove(input, oracle, uses, fields, new InlineProof(types, input.Method, template, fields, rejected));
         var pending = analysis.FoldedCalls.Where(p => p.Value.ConstructorInputs.Count > 0).ToArray();

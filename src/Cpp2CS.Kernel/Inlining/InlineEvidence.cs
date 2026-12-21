@@ -7,12 +7,13 @@ namespace Cpp2CS.Recovery.Inlining;
 /// 各自只按自身形态筛选和证明；下降只查询可访问性，不做内联证明。
 /// </summary>
 internal sealed class InlineEvidence(ManagedTypes types, MethodRef caller, Func<MethodRef, MethodRecoveryResult?> summaries,
-    IReadOnlyList<MethodRef>? referenced = null)
+    IReadOnlyList<MethodRef>? referenced = null, MemberReferrers? referrers = null)
 {
     private readonly Dictionary<DefinitionRef, MethodRef[]> parameterReaders = [];
 
     public ManagedTypes Types => types;
     public MethodRef Caller => caller;
+    public MemberReferrers? Referrers => referrers;
     public MethodRecoveryResult? Summary(MethodRef method) => summaries(method);
 
     public bool Accessible(FieldRef field, TypeRef? receiver) => ManagedAccess.Field(types, caller, field, receiver);
@@ -61,16 +62,30 @@ internal sealed class InlineEvidence(ManagedTypes types, MethodRef caller, Func<
             foreach (var method in ParameterReaders(owner))
                 if (seen.Add(method)) yield return method;
         foreach (var method in referenced ?? [])
-            if (method.Method.Name is not (".ctor" or ".cctor") && seen.Add(method))
+            if (method.Method.Name != ".cctor" && seen.Add(method))
                 yield return method;
+        if (referrers is not null)
+            foreach (var method in referrers.ForField(field.Field, caller.Method.Owner.Assembly, out _))
+                if (method.Method.Name != ".cctor" && seen.Add(method))
+                    yield return method;
+    }
+
+    public IEnumerable<MethodRef> FieldReferrers(FieldRef field, out int clipped)
+    {
+        if (referrers is null) { clipped = 0; return []; }
+        return referrers.ForField(field.Field, caller.Method.Owner.Assembly, out clipped);
     }
 
     /// <summary>
     /// 可能把对 target 的私有/受保护调用包装成可访问调用的候选方法：target 的声明类型及其基类链、接收者类型及其基类链
-    /// 以及这些类型的外层类型与嵌套类型中的非构造方法。是否真的以 target 为模板由使用处按方法体筛选与证明。
+    /// 以及这些类型的外层类型与嵌套类型中的非类构造方法；另补充元数据反向引用中调用或引用 target 的方法（含跨类、跨程序集与泛型实例）。
+    /// 是否真的以 target 为模板由使用处按方法体筛选与证明。
     /// </summary>
-    public IEnumerable<MethodRef> CallCandidates(MethodRef target, TypeRef? receiver)
+    public IEnumerable<MethodRef> CallCandidates(MethodRef target, TypeRef? receiver) => CallCandidates(target, receiver, out _);
+
+    public IEnumerable<MethodRef> CallCandidates(MethodRef target, TypeRef? receiver, out int clipped)
     {
+        var list = new List<MethodRef>();
         var scopes = new List<DefinitionRef>();
         void Add(TypeRef? type)
         {
@@ -103,11 +118,22 @@ internal sealed class InlineEvidence(ManagedTypes types, MethodRef caller, Func<
             var nested = new List<TypeDef> { scope.Definition };
             for (var i = 0; i < nested.Count && nested.Count < 64; i++) nested.AddRange(nested[i].NestedTypes);
             foreach (var definition in nested.SelectMany(t => t.Methods))
-                if (definition.GenericParameters.Count == 0 && definition.Name is not (".ctor" or ".cctor")
+                if (definition.GenericParameters.Count == 0 && definition.Name != ".cctor"
                     && definition.Owner.GenericParameters.Count == scope.Arguments.Count
                     && new MethodRef(definition, scope.Arguments, []) is var method && seen.Add(method))
-                    yield return method;
+                    list.Add(method);
         }
+        foreach (var method in referenced ?? [])
+            if (method.Method.Name != ".cctor" && seen.Add(method))
+                list.Add(method);
+        clipped = 0;
+        if (referrers is not null)
+        {
+            foreach (var method in referrers.ForMethod(target.Method, caller.Method.Owner.Assembly, out clipped))
+                if (method.Method.Name != ".cctor" && seen.Add(method))
+                    list.Add(method);
+        }
+        return list;
     }
 
     // 转发方法只从接收者的静态类型取。泛型方法需要调用点留下的实例，不能猜测类型实参。

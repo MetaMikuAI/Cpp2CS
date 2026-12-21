@@ -422,7 +422,8 @@ internal sealed partial class BodyBuilder
             unfolded.Add(new Cpp2CS.Diagnostics.RuleTrace(Inlining.InlineProof.UnfoldedRule, address, Cpp2CS.Diagnostics.RewriteStatus.Applied, code, reason, null));
             return new ComposedValue(structure, leaves) { Unfolded = true, Pending = new(address, reason, true) };
         }
-        return Hole(address, reason, structure);
+        // 跨程序集或含共享 object 实参的值类型组成同样留待内联证明；收尾未证明时在 Seal 转为洞，不直接写出。
+        return new ComposedValue(structure, leaves) { Unfolded = false, Pending = new(address, reason, true) };
     }
 
     /// <summary>

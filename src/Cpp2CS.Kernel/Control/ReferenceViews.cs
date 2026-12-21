@@ -521,6 +521,20 @@ internal static class ReferenceViews
         private ManagedEdge RewriteEdge(ManagedEdge edge, BlockState state) =>
             edge with { Copies = edge.Copies.Select(c => c with { Value = RewriteValue(c.Value, state) }).ToArray() };
 
+        private TypeRef AccessibleRefinement(TypeRef narrowed, TypeRef fallback)
+        {
+            if (ManagedAccess.Type(types, body.Method.Method.Owner, narrowed)) return narrowed;
+            for (var cur = narrowed is DefinitionRef def ? def.Definition.BaseType?.Substitute(def.Arguments, []) : null;
+                cur is DefinitionRef next;
+                cur = next.Definition.BaseType?.Substitute(next.Arguments, []))
+            {
+                if (next.Equals(fallback)) return fallback;
+                if (!types.IsAssignable(next, fallback)) break;
+                if (ManagedAccess.Type(types, body.Method.Method.Owner, next)) return next;
+            }
+            return fallback;
+        }
+
         private ManagedValue RewriteValue(ManagedValue value, BlockState state)
         {
             switch (value)
@@ -530,12 +544,18 @@ internal static class ReferenceViews
                 case LocalValue local:
                     if (ManagedTypes.IsReferenceType(local.Type) && KeyOf(local) is { } localKey && LookupKey(localKey, state.Refs, []) is { Kind: RefKind.Typed, Type: { } localType }
                         && !localType.Equals(local.Type) && localType is not GenericParameterRef && types.IsAssignable(localType, local.Type))
-                        return new CheckedCastValue(local, localType);
+                    {
+                        var refined = AccessibleRefinement(localType, local.Type);
+                        return refined.Equals(local.Type) ? local : new CheckedCastValue(local, refined);
+                    }
                     return local;
                 case ArgumentValue argument:
                     if (ManagedTypes.IsReferenceType(argument.Type) && KeyOf(argument) is { } argumentKey && LookupKey(argumentKey, state.Refs, []) is { Kind: RefKind.Typed, Type: { } argumentType }
                         && !argumentType.Equals(argument.Type) && argumentType is not GenericParameterRef && types.IsAssignable(argumentType, argument.Type))
-                        return new CheckedCastValue(argument, argumentType);
+                    {
+                        var refined = AccessibleRefinement(argumentType, argument.Type);
+                        return refined.Equals(argument.Type) ? argument : new CheckedCastValue(argument, refined);
+                    }
                     return argument;
                 case ChoiceValue choice:
                     {
@@ -550,7 +570,7 @@ internal static class ReferenceViews
                         if (ManagedTypes.IsReferenceType(choice.Type)
                             && Combine(LookupValue(trueValue, trueState), LookupValue(falseValue, falseState)) is { Kind: RefKind.Typed, Type: { } combined }
                             && !combined.Equals(choice.Type) && combined is not GenericParameterRef && types.IsAssignable(combined, choice.Type))
-                            resultType = combined;
+                            resultType = AccessibleRefinement(combined, choice.Type);
                         return choice with { Condition = condition, True = trueValue, False = falseValue, Type = resultType };
                     }
                 default:
