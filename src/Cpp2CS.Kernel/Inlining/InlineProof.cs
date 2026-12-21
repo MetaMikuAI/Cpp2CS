@@ -521,7 +521,8 @@ internal sealed class InlineProof
                 : anchor.Call is null
                 ? (receiver is null ? field!.DeclaringType : null)
                 : (method.Method.IsStatic && method.DeclaringType.Equals(anchor.Call.Invocation.Method.DeclaringType) ? method.DeclaringType : null);
-            if (evidence.CallFailure(method, candidateReceiver, initialized) is { } illegal) { reasons.Add((illegal, -1)); continue; }
+            var initializedTypes = facts.At(anchor.Block, anchor.Index).Initialized;
+            if (evidence.CallFailure(method, candidateReceiver, initialized, initializedTypes) is { } illegal) { reasons.Add((illegal, -1)); continue; }
             var (nearest, distance) = ((string?)null, -1);
             var reached = -1;
             var (starts, impossible) = (0, 0);

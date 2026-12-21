@@ -83,6 +83,7 @@ internal static class ContractChecks
         LoweringChecks.Run(check);
         ReadonlyAccessChecks.Run(check);
         InlineCandidateChecks.Run(check);
+        InlineRulesChecks.Run(check);
         IndirectCallChecks.Run(check);
         FoldedCallChecks.Run(check);
         Win64ExceptionChecks.Run(check);

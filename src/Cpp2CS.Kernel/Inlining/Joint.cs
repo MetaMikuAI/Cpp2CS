@@ -24,10 +24,13 @@ internal sealed class JointPath
     public int Since { get; set; }
     /// <summary>发现：路径因等待而失败（模板停着时调用方绕回，或路径预算用尽），不是因为两侧不对应。</summary>
     public bool Stalled { get; set; }
+    /// <summary>新鲜局部单元的一一对应（A 侧单元根 → B 侧单元根，及其逆映射）。</summary>
+    public ImmutableDictionary<Term, Term> CellMap { get; set; } = ImmutableDictionary.Create<Term, Term>(ReferenceEqualityComparer.Instance);
+    public ImmutableDictionary<Term, Term> CellMapInverse { get; set; } = ImmutableDictionary.Create<Term, Term>(ReferenceEqualityComparer.Instance);
     public JointPath Clone() => new()
     {
         A = A.Clone(), B = B.Clone(), Phi = Phi, Serial = Serial, Divergence = Divergence, SeenA = SeenA, SeenB = SeenB,
-        Waiting = Waiting, Mark = Mark, Since = Since,
+        Waiting = Waiting, Mark = Mark, Since = Since, CellMap = CellMap, CellMapInverse = CellMapInverse,
     };
 }
 
@@ -321,6 +324,43 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         _ => Equals(a.Identity, b.Identity),
     };
 
+    internal static Term MapCells(TermTable terms, ImmutableDictionary<Term, Term> map, Term term)
+    {
+        if (map.Count == 0) return term;
+        return terms.Replace(term, t =>
+            t.Kind == TermKind.Location && t.Root == RootKind.Cell
+            && map.TryGetValue(terms.CellRoot(t.Aux, TermTable.CellVariable(t), FieldPath.Empty), out var mapped)
+                ? terms.CellRoot(mapped.Aux, TermTable.CellVariable(mapped), t.Path)
+                : null,
+            new(ReferenceEqualityComparer.Instance));
+    }
+
+    private bool TryPairFreshCell(JointPath path, EventInfo a, EventInfo b, int argIndex, Term x, Term y,
+        Dictionary<Term, Term> cellTrial, Dictionary<Term, Term> cellInverseTrial)
+    {
+        if (a.Kind != EventKind.Call || b.Kind != EventKind.Call) return false;
+        var xa = Solver.Apply(x);
+        if (xa.Kind != TermKind.Address || xa.Location.Root != RootKind.Cell) return false;
+        if (y.Kind != TermKind.Address || y.Location.Root != RootKind.Cell) return false;
+        if (!ReferenceEquals(xa.Location.Path, y.Location.Path)) return false;
+        var aCell = interpreter.CellOf(xa.Location);
+        var bCell = interpreter.CellOf(y.Location);
+        if (aCell.Aux == bCell.Aux) return false;
+        if (path.A.ReadCells.Contains(aCell) || path.A.LeakedCells.Contains(aCell)) return false;
+        if (path.B.ReadCells.Contains(bCell) || path.B.LeakedCells.Contains(bCell)) return false;
+        var isOutParam = a.Identity is MethodRef mr && argIndex >= 0 && argIndex < mr.Method.Parameters.Count
+            && (mr.Method.Parameters[argIndex].Attributes & System.Reflection.ParameterAttributes.Out) != 0;
+        if (aCell.Aux == 0 && !path.A.WrittenCells.Contains(aCell) && !isOutParam) return false;
+        if (bCell.Aux == 0 && !path.B.WrittenCells.Contains(bCell) && !isOutParam) return false;
+        if (path.CellMap.TryGetValue(aCell, out var existingB)) return ReferenceEquals(existingB, bCell);
+        if (path.CellMapInverse.TryGetValue(bCell, out var existingA)) return ReferenceEquals(existingA, aCell);
+        if (cellTrial.TryGetValue(aCell, out var pendingB)) return ReferenceEquals(pendingB, bCell);
+        if (cellInverseTrial.TryGetValue(bCell, out var pendingA)) return ReferenceEquals(pendingA, aCell);
+        cellTrial[aCell] = bCell;
+        cellInverseTrial[bCell] = aCell;
+        return true;
+    }
+
     /// <summary>两侧事件对应时完成它们；不对应时返回原因（不改变状态）。</summary>
     private string? Match(JointPath path, EventInfo a, EventInfo b)
     {
@@ -328,20 +368,46 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         if (a.Identity is MethodRef method && method.Method.IsOverridable && a.Virtual != b.Virtual) return "调用的分派方式不同";
         if ((a.Receiver is null) != (b.Receiver is null) || a.Arguments.Length != b.Arguments.Length) return "事件的操作数个数不同";
         var trial = new Dictionary<Term, Term>(ReferenceEqualityComparer.Instance);
+        var cellTrial = new Dictionary<Term, Term>(ReferenceEqualityComparer.Instance);
+        var cellInverseTrial = new Dictionary<Term, Term>(ReferenceEqualityComparer.Instance);
         var pairs = a.Operands.Zip(b.Operands).ToArray();
-        foreach (var (x, y) in pairs)
-            if (!Solver.MatchUnder(path.Phi, x, y, trial)) return $"事件的操作数不同（{Solver.Apply(x)} 与 {y}）";
-        // 比较失败时撤回绑定与逃逸：之后还可能改为展开调用。
+        for (var i = 0; i < pairs.Length; i++)
+        {
+            var (x, y) = pairs[i];
+            var mappedX = MapCells(Terms, path.CellMap, x);
+            if (!Solver.MatchUnder(path.Phi, mappedX, y, trial))
+            {
+                var argIndex = a.Receiver is null ? i : i - 1;
+                if (!TryPairFreshCell(path, a, b, argIndex, x, y, cellTrial, cellInverseTrial))
+                    return $"事件的操作数不同（{Solver.Apply(x)} 与 {y}）";
+            }
+        }
+        // 比较失败时撤回绑定、单元映射与逃逸：之后还可能改为展开调用。
         var binding = Solver.Snapshot();
-        var saved = (path.A.Fresh, path.A.Exposed, path.B.Fresh, path.B.Exposed);
+        var saved = (path.A.Fresh, path.A.Exposed, path.A.CallCells, path.A.LeakedCells, path.B.Fresh, path.B.Exposed, path.B.CallCells, path.B.LeakedCells);
+        var savedCells = (path.CellMap, path.CellMapInverse);
         if (trial.Count > 0) Solver.Bind(trial);
-        foreach (var operand in a.Operands) interpreter.Escape(path.A, operand);
-        foreach (var operand in b.Operands) interpreter.Escape(path.B, operand);
+        if (cellTrial.Count > 0)
+        {
+            path.CellMap = path.CellMap.AddRange(cellTrial);
+            path.CellMapInverse = path.CellMapInverse.AddRange(cellInverseTrial);
+        }
+        if (a.Kind == EventKind.Call)
+        {
+            foreach (var operand in a.Operands) interpreter.EscapeForCall(path.A, operand);
+            foreach (var operand in b.Operands) interpreter.EscapeForCall(path.B, operand);
+        }
+        else
+        {
+            foreach (var operand in a.Operands) interpreter.Escape(path.A, operand);
+            foreach (var operand in b.Operands) interpreter.Escape(path.B, operand);
+        }
         // 处理上下文只在可能抛出的点上要求相同（5.6）：不可能抛出的调用不是异常点。
         if ((SameHeap(path, false) ?? (CannotThrow(a) ? null : SameContext(path) is { } context ? $"在{Describe(new Stop(StopKind.Event) { Event = a })}处{context}" : null)) is { } different)
         {
             Solver.Reset(binding);
-            (path.A.Fresh, path.A.Exposed, path.B.Fresh, path.B.Exposed) = saved;
+            (path.A.Fresh, path.A.Exposed, path.A.CallCells, path.A.LeakedCells, path.B.Fresh, path.B.Exposed, path.B.CallCells, path.B.LeakedCells) = saved;
+            (path.CellMap, path.CellMapInverse) = savedCells;
             return different;
         }
         var serial = ++path.Serial;
@@ -407,6 +473,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     private void BindAtReturn(JointPath path, Term? returned)
     {
         SameHeap(path, false);
+        if (returned is not null) returned = MapCells(Terms, path.CellMap, returned);
         if (returned is null || !Solver.Apply(returned).HasFormal) return;
         var candidates = path.B.Trace.SelectMany(p => p.Nodes.Values).Concat(path.B.Frames[0].Env.Values)
             .Where(c => !c.HasFormal && !c.IsConstant).Distinct(ReferenceEqualityComparer.Instance).Cast<Term>().ToArray();
@@ -486,7 +553,8 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         {
             foreach (var (location, value) in a)
             {
-                var applied = Solver.Fold(path.Phi, location);
+                var applied = MapCells(Terms, path.CellMap, Solver.Fold(path.Phi, location));
+                var mappedValue = MapCells(Terms, path.CellMap, value);
                 if (applied.HasFormal)
                 {
                     var found = false;
@@ -494,7 +562,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
                     foreach (var (other, otherValue) in path.B.Writes)
                     {
                         var trial = new Dictionary<Term, Term>(ReferenceEqualityComparer.Instance);
-                        if (Solver.Match(applied, other, trial) && Solver.MatchUnder(path.Phi, value, otherValue, trial))
+                        if (Solver.Match(applied, other, trial) && Solver.MatchUnder(path.Phi, mappedValue, otherValue, trial))
                         {
                             Solver.Bind(trial);
                             found = true;
@@ -504,22 +572,36 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
                     if (!found) return $"模板写入 {applied} 在调用方没有对应";
                     continue;
                 }
-                if (ReadAs(path.B, applied, value) is not { } actual) return $"调用方 {applied} 的内容不可判定";
+                if (ReadAs(path.B, applied, mappedValue) is not { } actual) return $"调用方 {applied} 的内容不可判定";
                 // 调用方没写过这个位置时，不用它的原内容去绑定未确定的形参：那只是一次空洞的猜测，θ 又在各路径间共享。
-                if (Solver.Apply(value).HasFormal && actual.Kind == TermKind.Read && ReferenceEquals(actual.Location, applied)
+                if (Solver.Apply(mappedValue).HasFormal && actual.Kind == TermKind.Read && ReferenceEquals(actual.Location, applied)
                     && !path.B.Writes.Any(w => ReferenceEquals(w.Location, applied)))
                     return $"模板写入 {applied} 在调用方没有出现";
-                if (!Solver.UnifyUnder(path.Phi, value, actual)) return $"写入不同（{applied}：{Solver.Apply(value)} 与 {actual}）";
+                if (!Solver.UnifyUnder(path.Phi, mappedValue, actual)) return $"写入不同（{applied}：{Solver.Apply(mappedValue)} 与 {actual}）";
             }
             return null;
         }
-        foreach (var location in a.Select(w => w.Location).Concat(b.Select(w => w.Location)).Distinct(ReferenceEqualityComparer.Instance).Cast<Term>())
+        var checkedLocs = new HashSet<Term>(ReferenceEqualityComparer.Instance);
+        foreach (var (locA, valA) in a)
         {
-            var like = a.Concat(b).First(w => ReferenceEquals(w.Location, location)).Value;
-            var x = ReadAs(path.A, location, like);
-            var y = ReadAs(path.B, location, like);
-            if (x is null || y is null) return $"{location} 的内容不可判定";
-            if (!ReferenceEquals(Solver.Fold(path.Phi, x), Solver.Fold(path.Phi, y))) return $"写入不同（{location}：{x} 与 {y}）";
+            var locB = all ? locA : MapCells(Terms, path.CellMap, locA);
+            if (!checkedLocs.Add(locB)) continue;
+            var x = ReadAs(path.A, locA, valA);
+            var y = ReadAs(path.B, locB, valA);
+            if (x is null || y is null) return $"{locA} 的内容不可判定";
+            if (!ReferenceEquals(Solver.Fold(path.Phi, all ? x : MapCells(Terms, path.CellMap, x)), Solver.Fold(path.Phi, y)))
+                return $"写入不同（{locA}：{x} 与 {y}）";
+        }
+        foreach (var (locB, valB) in b)
+        {
+            if (checkedLocs.Contains(locB)) continue;
+            var locA = !all && locB.Root == RootKind.Cell && path.CellMapInverse.TryGetValue(interpreter.CellOf(locB), out var mappedA)
+                ? Terms.CellRoot(mappedA.Aux, TermTable.CellVariable(mappedA), locB.Path) : locB;
+            var x = ReadAs(path.A, locA, valB);
+            var y = ReadAs(path.B, locB, valB);
+            if (x is null || y is null) return $"{locB} 的内容不可判定";
+            if (!ReferenceEquals(Solver.Fold(path.Phi, all ? x : MapCells(Terms, path.CellMap, x)), Solver.Fold(path.Phi, y)))
+                return $"写入不同（{locB}：{x} 与 {y}）";
         }
         return null;
     }
@@ -557,7 +639,8 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         if (a.Handler != b.Handler) return "异常处理上下文不同";
         if (mode == JointMode.Discovery || a.Handler is null) return null;
         foreach (var variable in a.Live.Keys.Union(b.Live.Keys))
-            if (!a.Live.TryGetValue(variable, out var x) || !b.Live.TryGetValue(variable, out var y) || !ReferenceEquals(Solver.Fold(path.Phi, x), Solver.Fold(path.Phi, y)))
+            if (!a.Live.TryGetValue(variable, out var x) || !b.Live.TryGetValue(variable, out var y)
+                || !ReferenceEquals(Solver.Fold(path.Phi, MapCells(Terms, path.CellMap, x)), Solver.Fold(path.Phi, y)))
                 return $"处理块入口活跃的 {variable} 不同（{a.Live.GetValueOrDefault(variable)} 与 {b.Live.GetValueOrDefault(variable)}）";
         return null;
     }
@@ -565,7 +648,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     private string? SameThrow(JointPath path, ThrowInfo a, ThrowInfo b)
     {
         if (a.ExceptionType != b.ExceptionType) return $"抛出的异常不同（{a.ExceptionType ?? "对象"} 与 {b.ExceptionType ?? "对象"}）";
-        if (a.Exception is not null && (b.Exception is null || !Solver.UnifyUnder(path.Phi, a.Exception, b.Exception))) return "抛出的异常对象不同";
+        if (a.Exception is not null && (b.Exception is null || !Solver.UnifyUnder(path.Phi, MapCells(Terms, path.CellMap, a.Exception), b.Exception))) return "抛出的异常对象不同";
         if (a.Exception is not null) { interpreter.Escape(path.A, a.Exception); interpreter.Escape(path.B, b.Exception!); }
         return SameHeap(path, false) ?? SameContext(path);
     }
@@ -573,7 +656,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     private string? SameReturn(JointPath path, Term? a, Term? b)
     {
         if ((a is null) != (b is null)) return "返回值有无不同";
-        if (a is not null && !Solver.UnifyUnder(path.Phi, a, b!)) return $"返回值不同（{a} 与 {b}）";
+        if (a is not null && !Solver.UnifyUnder(path.Phi, MapCells(Terms, path.CellMap, a), b!)) return $"返回值不同（{a} 与 {b}）";
         if (a is not null) { interpreter.Escape(path.A, a); interpreter.Escape(path.B, b!); }
         return SameHeap(path, false);
     }
@@ -588,7 +671,11 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     {
         if ((a ? path.SeenB : path.SeenA).TryGetValue(block, out var earlier))
         {
-            var pair = new JointPath { A = a ? path.A : earlier, B = a ? earlier : path.B, Phi = path.Phi };
+            var pair = new JointPath
+            {
+                A = a ? path.A : earlier, B = a ? earlier : path.B, Phi = path.Phi,
+                CellMap = path.CellMap, CellMapInverse = path.CellMapInverse,
+            };
             if (Divergence(pair, block) is not { } divergence) return true;
             path.Divergence ??= $"块 0x{block:x}（先后到达）：{divergence}";
         }
@@ -615,7 +702,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
                 x ??= path.A.Entry(local);
                 y ??= path.B.Entry!(local);
             }
-            if (!ReferenceEquals(Solver.Fold(path.Phi, x), Solver.Fold(path.Phi, y))) return $"活跃的 {variable} 不同（{x} 与 {y}）";
+            if (!ReferenceEquals(Solver.Fold(path.Phi, MapCells(Terms, path.CellMap, x)), Solver.Fold(path.Phi, y))) return $"活跃的 {variable} 不同（{x} 与 {y}）";
         }
         return null;
     }

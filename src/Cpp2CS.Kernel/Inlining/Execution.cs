@@ -15,6 +15,8 @@ internal sealed record EventInfo(EventKind Kind, object Identity, Term? Receiver
     public TypeRef? Constraint { get; init; }
     /// <summary>调用或构造是从内联代码证明出的（原生代码里是被调方法的方法体，不是调用指令）。</summary>
     public bool Inlined { get; init; }
+    /// <summary>类初始化事件源于显式 CallOp（RunClassConstructor），完成时需推进当前帧指令指针。</summary>
+    public bool AdvanceOnComplete { get; init; }
     /// <summary>结果的类型；无结果为 null。</summary>
     public TypeRef? ResultType { get; init; }
     public bool Barrier => Kind is EventKind.Call or EventKind.Construct or EventKind.ClassInit;
@@ -90,6 +92,10 @@ internal sealed class SideState
     public int Version { get; set; }
     public ImmutableList<(Term Location, Term Value)> Writes { get; set; } = [];
     public ImmutableHashSet<Term> Exposed { get; set; } = ImmutableHashSet.Create<Term>(ReferenceEqualityComparer.Instance);
+    public ImmutableHashSet<Term> CallCells { get; set; } = ImmutableHashSet.Create<Term>(ReferenceEqualityComparer.Instance);
+    public ImmutableHashSet<Term> ReadCells { get; set; } = ImmutableHashSet.Create<Term>(ReferenceEqualityComparer.Instance);
+    public ImmutableHashSet<Term> WrittenCells { get; set; } = ImmutableHashSet.Create<Term>(ReferenceEqualityComparer.Instance);
+    public ImmutableHashSet<Term> LeakedCells { get; set; } = ImmutableHashSet.Create<Term>(ReferenceEqualityComparer.Instance);
     public ImmutableHashSet<Term> Fresh { get; set; } = ImmutableHashSet.Create<Term>(ReferenceEqualityComparer.Instance);
     public ImmutableHashSet<TypeDef> Initialized { get; set; } = ImmutableHashSet<TypeDef>.Empty;
     public Stop? Stop { get; set; }
@@ -120,7 +126,8 @@ internal sealed class SideState
 
     public SideState Clone() => new()
     {
-        Frames = Frames.Select(f => f.Clone()).ToList(), Version = Version, Writes = Writes, Exposed = Exposed, Fresh = Fresh,
+        Frames = Frames.Select(f => f.Clone()).ToList(), Version = Version, Writes = Writes, Exposed = Exposed,
+        CallCells = CallCells, ReadCells = ReadCells, WrittenCells = WrittenCells, LeakedCells = LeakedCells, Fresh = Fresh,
         Initialized = Initialized, Stop = Stop, Steps = Steps, Entry = Entry, Unchanged = Unchanged, Resumed = Resumed,
         Tracing = Tracing, Trace = Trace, last = last, PendingAt = PendingAt, PendingConstruct = PendingConstruct,
         AllocationTarget = AllocationTarget, OuterContext = OuterContext, Events = Events, EntryCheck = EntryCheck,
@@ -400,8 +407,10 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
         }
         if (location.Root is RootKind.Field or RootKind.Element or RootKind.MultiElement && side.Fresh.Contains(location.Args[0]))
             return Terms.Constant(0, leaf.Width);
-        if (location.Root == RootKind.Cell && freshFrame && location.Aux != 0) return Terms.Constant(0, leaf.Width);
-        var version = location.Root == RootKind.Cell && !side.Exposed.Contains(CellOf(location)) ? 0 : side.Version;
+        if (location.Root == RootKind.Cell && freshFrame && location.Aux != 0 && !side.Exposed.Contains(CellOf(location)))
+            return Terms.Constant(0, leaf.Width);
+        var version = location.Root == RootKind.Cell && !side.Exposed.Contains(CellOf(location)) ? 0
+            : IsInitializedReadonlyStatic(side, location) ? 0 : side.Version;
         var read = Terms.Read(version, location, leaf.Width, leaf.Bit);
         read.Hint ??= leaf.Type;
         return read;
@@ -447,6 +456,24 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
     /// <summary>0/1 值存入更宽的存储（bool 字段）时扩成存储宽度，与经形参或读取得到的项同宽。</summary>
     private Term Fit(Term value, int width) => value.Bit && width > value.Width ? Terms.Widen(value, width) : value;
 
+    private static bool IsInitializedReadonlyStatic(SideState side, Term location)
+    {
+        if (location.Root != RootKind.Static) return false;
+        var path = TermTable.PathOf(location);
+        if (path.Count != 1) return false;
+        var field = path.Fields[0].Field;
+        if ((field.Attributes & FieldAttributes.InitOnly) == 0 || (field.Attributes & FieldAttributes.Static) == 0) return false;
+        var owner = field.Owner;
+        return side.Initialized.Contains(owner)
+            && side.Frames.All(f => !(f.Program.Method.Method.Name == ".cctor" && ReferenceEquals(f.Program.Method.Method.Owner, owner)));
+    }
+
+    private void NoteCellRead(SideState side, Term cell)
+    {
+        if (!side.WrittenCells.Contains(cell) && !side.CallCells.Contains(cell))
+            side.ReadCells = side.ReadCells.Add(cell);
+    }
+
     private void WriteScalar(SideState side, Term location, Term value)
     {
         // 显式布局的视图：写到主叶子上。部分相交的主叶子原来的内容不可判定时，按视图位置写入（之后读取重叠的叶子不可判定）。
@@ -456,20 +483,41 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
             foreach (var (p, part) in parts) WriteScalar(side, Terms.Append(root, all[p].Path), part);
             return;
         }
+        if (location.Root == RootKind.Cell)
+            side.WrittenCells = side.WrittenCells.Add(CellOf(location));
         // 覆盖同一位置的旧写入不再需要。
         var writes = side.Writes.RemoveAll(w => ReferenceEquals(w.Location, location));
         side.Writes = writes.Add((location, value));
         if (!Private(side, location)) Escape(side, value);
     }
 
-    /// <summary>值进入公共存储或事件：其中的新对象逃逸，单元地址交出。</summary>
+    /// <summary>值进入公共存储或非调用事件：其中的新对象逃逸，单元地址交出并记为已泄漏（不可再按新鲜单元改名）。</summary>
     public void Escape(SideState side, Term value)
     {
-        foreach (var t in TermTable.Walk(value))
+        foreach (var t in TermTable.Walk(solver.Apply(value)))
         {
             if (side.Fresh.Contains(t)) side.Fresh = side.Fresh.Remove(t);
-            if (t.Kind == TermKind.Address && t.Location.Root == RootKind.Cell) side.Exposed = side.Exposed.Add(CellOf(t.Location));
+            if (t.Kind == TermKind.Address && t.Location.Root == RootKind.Cell)
+            {
+                var cell = CellOf(t.Location);
+                side.Exposed = side.Exposed.Add(cell);
+                side.LeakedCells = side.LeakedCells.Add(cell);
+            }
         }
+    }
+
+    /// <summary>已对齐调用的实参：直接传入的单元地址记为交出但不记为泄漏；其他位置出现仍按泄漏处理。</summary>
+    public void EscapeForCall(SideState side, Term value)
+    {
+        var applied = solver.Apply(value);
+        if (applied.Kind == TermKind.Address && applied.Location.Root == RootKind.Cell)
+        {
+            var cell = CellOf(applied.Location);
+            side.Exposed = side.Exposed.Add(cell);
+            side.CallCells = side.CallCells.Add(cell);
+            return;
+        }
+        Escape(side, applied);
     }
 
     /// <summary>屏障：开始新的堆版本；不可变位置与私有存储的写入保留。</summary>
@@ -583,7 +631,11 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
     private Term? LocalTerm(SideState side, Frame frame, LocalValue local)
     {
         if (frame.Program.Cells.Contains(local.Variable))
-            return ReadValue(side, Terms.CellRoot(frame.Id, local.Variable, FieldPath.Empty), local.Type, frame.Fresh);
+        {
+            var cell = Terms.CellRoot(frame.Id, local.Variable, FieldPath.Empty);
+            NoteCellRead(side, cell);
+            return ReadValue(side, cell, local.Type, frame.Fresh);
+        }
         if (frame.Env.TryGetValue(local.Variable, out var value)) return value;
         if (frame.Fresh || side.Entry is null || frame != side.Frames[0]) return null;
         value = side.Entry(local);
@@ -661,8 +713,12 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
                             value = Project(whole, load.Place.Path, load.Place.Type);
                             if (value is null) return Fail("结构体局部的字段不能投影");
                         }
-                        else if ((value = ReadValue(side, location!, load.Place.Type, frame.Fresh, phi)) is null)
-                            return Fail($"读取 {location} 的别名不可判定");
+                        else
+                        {
+                            if (load.Place.Root == RootKind.Cell) NoteCellRead(side, Terms.CellRoot(frame.Id, load.Place.Local!.Variable, FieldPath.Empty));
+                            if ((value = ReadValue(side, location!, load.Place.Type, frame.Fresh, phi)) is null)
+                                return Fail($"读取 {location} 的别名不可判定");
+                        }
                         frame.Temps[load.Target] = value;
                         if (trace is not null)
                         {
@@ -738,6 +794,23 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
                 case CallOp call:
                     {
                         var invocation = call.Call.Invocation;
+                        if (invocation.Receiver is null
+                            && invocation.Method.Method.Owner.FullName == "System.Runtime.CompilerServices.RuntimeHelpers"
+                            && invocation.Method.Method.Name == "RunClassConstructor"
+                            && call.Arguments.Length == 1
+                            && Temp(frame, call.Arguments[0]) is { Kind: TermKind.Atom, Atom: AtomKind.Token, Key: TypeHandleValue { Target: DefinitionRef targetType } })
+                        {
+                            var owner = targetType.Definition;
+                            if (!owner.Methods.Any(m => m.Name == ".cctor") || side.Initialized.Contains(owner))
+                            {
+                                frame.Op++;
+                                continue;
+                            }
+                            return new Stop(StopKind.Event)
+                            {
+                                Event = new EventInfo(EventKind.ClassInit, owner, null, [], false) { AdvanceOnComplete = true },
+                            };
+                        }
                         var receiver = call.Receiver >= 0 ? Temp(frame, call.Receiver) : null;
                         if (receiver is not null && invocation.Virtual && Check(phi, NullTest(receiver), NullReference) is { } stop) return stop;
                         return new Stop(StopKind.Event)
@@ -941,7 +1014,9 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
     /// </summary>
     public void Complete(SideState side, EventInfo evt, Term? result)
     {
-        foreach (var operand in evt.Operands) Escape(side, operand);
+        foreach (var operand in evt.Operands)
+            if (evt.Kind == EventKind.Call) EscapeForCall(side, operand);
+            else Escape(side, operand);
         if (evt.Barrier) Barrier(side);
         side.Events++;
         if (evt.Kind == EventKind.ClassInit) side.Initialized = side.Initialized.Add((TypeDef)evt.Identity);
@@ -953,7 +1028,11 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
                 side.Writes = side.Writes.Add((Terms.LengthRoot(result), Terms.Convert(ConvKind.Truncate, evt.Arguments[0], 32)));
         }
         side.Stop = null;
-        if (evt.Kind == EventKind.ClassInit) return;
+        if (evt.Kind == EventKind.ClassInit)
+        {
+            if (evt.AdvanceOnComplete && side.Frames.Count > 0) side.Top.Op++;
+            return;
+        }
         if (evt.Kind == EventKind.Allocate)
         {
             if (side.PendingConstruct is { } pending)

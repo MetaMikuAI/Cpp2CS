@@ -23,6 +23,8 @@ internal sealed class EntryState
     public required Term[] Arguments { get; init; }
     public required ImmutableList<Term> Phi { get; init; }
     public required ImmutableHashSet<TypeDef> Initialized { get; init; }
+    public ImmutableHashSet<Variable> Escaped { get; init; } = ImmutableHashSet<Variable>.Empty;
+    public ImmutableHashSet<Variable> ReadCells { get; init; } = ImmutableHashSet<Variable>.Empty;
     public required Func<LocalValue, Term> Value { get; init; }
     public required Dictionary<Variable, Term> Evaluated { get; init; }
     public required SideState Heap { get; init; }
@@ -187,7 +189,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         foreach (var (variable, fact) in facts.Vars)
             if (caller.Cells.Contains(variable) && caller.LocalOf(variable) is { } cell && active.Add(variable))
             {
-                if (Evaluate(fact) is { } content) Know(terms.CellRoot(0, variable, FieldPath.Empty), content, cell.Type);
+                if (Evaluate(fact) is { } content) Know(terms.CellRoot(0, variable, FieldPath.Empty), interpreter.Stored(content, cell.Type), cell.Type);
                 active.Remove(variable);
             }
         foreach (var (location, content) in facts.Known)
@@ -200,11 +202,15 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         foreach (var variable in facts.NonNull)
             if (caller.LocalOf(variable) is { } local && ManagedTypes.IsReferenceType(local.Type) && Local(local) is { Width: 64 } v)
                 phi = phi.Add(terms.Not(terms.Compare(Cond.Eq, v, terms.Zero64)));
+        foreach (var argIndex in facts.NonNullArgs)
+            if (argIndex >= 0 && argIndex + 1 < arguments.Length && ManagedTypes.IsReferenceType(method.Concrete(definition.Parameters[argIndex].Type)))
+                phi = phi.Add(terms.Not(terms.Compare(Cond.Eq, arguments[argIndex + 1], terms.Zero64)));
         phi = ImmutableList.CreateRange(phi.Where(l => !l.IsConstant).Distinct(ReferenceEqualityComparer.Instance).Cast<Term>());
         return new EntryState
         {
-            Arguments = arguments, Phi = phi, Initialized = facts.Initialized.ToImmutableHashSet(), Value = Local,
-            Evaluated = evaluated, Heap = heap, Evaluate = Evaluate,
+            Arguments = arguments, Phi = phi, Initialized = facts.Initialized.ToImmutableHashSet(),
+            Escaped = facts.Escaped.ToImmutableHashSet(), ReadCells = facts.ReadCells.ToImmutableHashSet(),
+            Value = Local, Evaluated = evaluated, Heap = heap, Evaluate = Evaluate,
         };
     }
 
@@ -258,6 +264,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         var side = new SideState
         {
             Frames = [frame], Initialized = attempt.Entry.Initialized, Entry = attempt.Entry.Value,
+            LeakedCells = attempt.Entry.Escaped.Select(v => attempt.Terms.CellRoot(0, v, FieldPath.Empty)).ToImmutableHashSet<Term>(ReferenceEqualityComparer.Instance),
+            ReadCells = attempt.Entry.ReadCells.Select(v => attempt.Terms.CellRoot(0, v, FieldPath.Empty)).ToImmutableHashSet<Term>(ReferenceEqualityComparer.Instance),
             Tracing = tracing, PendingAt = tracing ? (b, i) => HasPending(program.Blocks[b].Statements[i]) : null,
         };
         if (attempt.Candidate is { Kind: ReplacementKind.Construct, Constructed: { } local })
@@ -410,11 +418,12 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
                 var phi = outcome.Path.Phi;
                 var differs = writes.FirstOrDefault(w =>
                 {
-                    var location = attempt.Solver.Fold(phi, w.Location);
+                    var location = Joint.MapCells(attempt.Terms, outcome.Path.CellMap, attempt.Solver.Fold(phi, w.Location));
                     if (strict && location.HasFormal) return true;
-                    var actual = interpreter.ReadScalar(snapshot, location, new Leaf(FieldPath.Empty, HintOf(w.Value), w.Value.Width, w.Value.Bit), false);
+                    var mappedValue = Joint.MapCells(attempt.Terms, outcome.Path.CellMap, w.Value);
+                    var actual = interpreter.ReadScalar(snapshot, location, new Leaf(FieldPath.Empty, HintOf(mappedValue), mappedValue.Width, mappedValue.Bit), false);
                     var trial = new Dictionary<Term, Term>(ReferenceEqualityComparer.Instance);
-                    return actual is null || !attempt.Solver.MatchUnder(phi, w.Value, actual, trial) || strict && trial.Count > 0;
+                    return actual is null || !attempt.Solver.MatchUnder(phi, mappedValue, actual, trial) || strict && trial.Count > 0;
                 });
                 if (differs.Location is not null)
                 {
@@ -459,6 +468,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         public List<ManagedStatement>? Prelude { get; init; }
         /// <summary>调用前语句的地址。</summary>
         public ulong At { get; init; }
+        /// <summary>调用方区域内多出的写入：纯读取重算不得跨越与这些写入重叠的位置。</summary>
+        public ImmutableList<(Term Location, Term Value)>? CallerExtraWrites { get; init; }
     }
 
     private TypeRef FieldType(FieldRef field) => field.DeclaringType is DefinitionRef owner ? field.Field.Type.Substitute(owner.Arguments, []) : field.Field.Type;
@@ -518,6 +529,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
                 };
             case TermKind.Read:
                 {
+                    if (moment.CallerExtraWrites is { } extra && extra.Any(w => ReferenceEquals(w.Location, term.Location) || attempt.Interpreter.MayOverlap(moment.Heap, w.Location, term.Location)))
+                        return null;
                     var leaf = new Leaf(FieldPath.Empty, term.Hint ?? types.Int32, term.Width, term.Bit);
                     var reread = attempt.Interpreter.ReadScalar(moment.Heap, term.Location, leaf, false);
                     if (ReferenceEquals(reread, term)) return Location(attempt, moment, term.Location);
@@ -1197,13 +1210,19 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         HoldCells(attempt, locals, exit);
         if (attempt.Candidate is { Kind: ReplacementKind.Construct, Constructed: { } constructed } && exit.Point.Env.TryGetValue(constructed.Variable, out var created))
             locals[created] = constructed;
-        return new Moment { Heap = Applied(attempt.Solver, exit.Path.Path.A), Result = exit.Returned is { } r ? attempt.Solver.Apply(r) : null, ResultLocal = result, Locals = locals };
+        return new Moment
+        {
+            Heap = Applied(attempt.Solver, exit.Path.Path.A),
+            Result = exit.Returned is { } r ? attempt.Solver.Apply(Joint.MapCells(attempt.Terms, exit.Path.Path.CellMap, r)) : null,
+            ResultLocal = result, Locals = locals,
+            CallerExtraWrites = ImmutableList.CreateRange(OwnWrites(attempt, exit)),
+        };
     }
 
     /// <summary>代入绑定后的模板状态：写入表中的形参换成调用方的值。</summary>
     private static SideState Applied(Solver solver, SideState side) => new()
     {
-        Frames = [], Version = side.Version, Exposed = side.Exposed, Fresh = side.Fresh,
+        Frames = [], Version = side.Version, Exposed = side.Exposed, Fresh = side.Fresh, Initialized = side.Initialized,
         Writes = ImmutableList.CreateRange(side.Writes.Select(w => (solver.Apply(w.Location), solver.Apply(w.Value)))),
     };
 
@@ -1273,6 +1292,10 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             foreach (var (location, value) in Whole(attempt, OwnWrites(attempt, exit).ToList()))
             {
                 if (moved.Contains(location)) continue;
+                if (location.Root == RootKind.Cell && location.Aux == 0
+                    && exit.Path.Path.CellMapInverse.ContainsKey(attempt.Interpreter.CellOf(location))
+                    && !caller.LiveBefore(target.Block, target.Index).Contains(TermTable.CellVariable(location)))
+                    continue;
                 if (Location(attempt, moment, location, Use.Write) is not { } place)
                 { failure = $"调用方在区域内对 {location} 的写入不能移到调用之后（位置写不出）"; return false; }
                 if (Reify(attempt, moment, value, place.Type) is not { } written)
@@ -1302,9 +1325,17 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             Term now;
             if (caller.Cells.Contains(variable))
             {
-                if (attempt.Interpreter.ReadValue(Snapshot(exit.Point), attempt.Terms.CellRoot(0, variable, FieldPath.Empty), local.Type, false) is not { } content)
+                var cellRoot = attempt.Terms.CellRoot(0, variable, FieldPath.Empty);
+                if (attempt.Interpreter.ReadValue(Snapshot(exit.Point), cellRoot, local.Type, false) is not { } content)
                 { failure = $"局部 {variable} 的内容不可判定"; return default; }
                 now = content;
+                if (!exit.Path.Path.CellMapInverse.ContainsKey(cellRoot))
+                {
+                    var template = Applied(attempt.Solver, exit.Path.Path.A);
+                    if (attempt.Interpreter.ReadValue(template, cellRoot, local.Type, false) is { } produced
+                        && ReferenceEquals(attempt.Solver.Fold(exit.Path.Path.Phi, produced), attempt.Solver.Fold(exit.Path.Path.Phi, now)))
+                        continue;
+                }
             }
             else now = exit.Point.Env.TryGetValue(variable, out var assigned) ? assigned : entryValue;
             if (ReferenceEquals(now, entryValue) && !changed) continue;
@@ -1368,9 +1399,11 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         foreach (var (location, value) in exit.Point.Writes)
         {
             if (TermTable.Immutable(location) || interpreter.Private(snapshot, location)) continue;
+            var templateLocation = Joint.MapCells(attempt.Terms, exit.Path.Path.CellMapInverse, attempt.Solver.Fold(phi, location));
+            var templateValue = Joint.MapCells(attempt.Terms, exit.Path.Path.CellMapInverse, value);
             var leaf = new Leaf(FieldPath.Empty, value.Hint ?? types.Int32, value.Width, value.Bit);
-            if (interpreter.ReadScalar(template, attempt.Solver.Fold(phi, location), leaf, false) is { } written
-                && ReferenceEquals(attempt.Solver.Fold(phi, written), attempt.Solver.Fold(phi, value))) continue;
+            if (interpreter.ReadScalar(template, templateLocation, leaf, false) is { } written
+                && ReferenceEquals(attempt.Solver.Fold(phi, written), attempt.Solver.Fold(phi, templateValue))) continue;
             yield return (location, value);
         }
     }

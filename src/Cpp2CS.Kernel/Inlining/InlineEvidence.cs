@@ -23,12 +23,13 @@ internal sealed class InlineEvidence(ManagedTypes types, MethodRef caller, Func<
     /// initialized 是原生访问本身已触发初始化的类型（静态字段访问的所在类型）：方法体不含进入静态方法前的隐式类初始化，
     /// 因此不能额外触发其他类型的精确静态构造。
     /// </summary>
-    public string? CallFailure(MethodRef method, TypeRef? receiver, TypeRef? initialized)
+    public string? CallFailure(MethodRef method, TypeRef? receiver, TypeRef? initialized, IReadOnlySet<TypeDef>? initializedTypes = null)
     {
         var definition = method.Method;
         if (!ManagedAccess.Method(types, caller.Method.Owner, method, definition.IsStatic ? null : receiver))
             return $"{definition.Name} 对调用方不可访问";
         if (definition.IsStatic && !method.DeclaringType.Equals(initialized)
+            && initializedTypes?.Contains(definition.Owner) != true
             && (definition.Owner.Attributes & TypeAttributes.BeforeFieldInit) == 0
             && definition.Owner.Methods.Any(m => m.Name == ".cctor"))
             return $"{definition.Name} 会额外触发访问器所属类型的静态初始化";
