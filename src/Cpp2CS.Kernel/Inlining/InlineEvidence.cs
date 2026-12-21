@@ -7,7 +7,7 @@ namespace Cpp2CS.Recovery.Inlining;
 /// 各自只按自身形态筛选和证明；下降只查询可访问性，不做内联证明。
 /// </summary>
 internal sealed class InlineEvidence(ManagedTypes types, MethodRef caller, Func<MethodRef, MethodRecoveryResult?> summaries,
-    IReadOnlyList<MethodRef>? referenced = null, MemberReferrers? referrers = null)
+    IReadOnlyList<MethodRef>? referenced = null, MemberReferrers? referrers = null, Action? onReferrerUsed = null)
 {
     private readonly Dictionary<DefinitionRef, MethodRef[]> parameterReaders = [];
 
@@ -66,15 +66,27 @@ internal sealed class InlineEvidence(ManagedTypes types, MethodRef caller, Func<
             if (method.Method.Name != ".cctor" && seen.Add(method))
                 yield return method;
         if (referrers is not null)
-            foreach (var method in referrers.ForField(field.Field, caller.Method.Owner.Assembly, out _))
-                if (method.Method.Name != ".cctor" && seen.Add(method))
+        {
+            var extras = referrers.ForField(field.Field, caller.Method.Owner.Assembly, out _);
+            if (extras.Count > 0) onReferrerUsed?.Invoke();
+            foreach (var method in extras)
+                if (method.Method.Name != ".cctor" && ReferrerCompatible(method, field.DeclaringType) && seen.Add(method))
                     yield return method;
+        }
+    }
+
+    private bool ReferrerCompatible(MethodRef candidate, TypeRef owner)
+    {
+        if (candidate.TypeArguments.Count + candidate.MethodArguments.Count == 0) return true;
+        return candidate.DeclaringType.Equals(owner) && candidate.Method.GenericParameters.Count == 0;
     }
 
     public IEnumerable<MethodRef> FieldReferrers(FieldRef field, out int clipped)
     {
         if (referrers is null) { clipped = 0; return []; }
-        return referrers.ForField(field.Field, caller.Method.Owner.Assembly, out clipped);
+        var extras = referrers.ForField(field.Field, caller.Method.Owner.Assembly, out clipped);
+        if (extras.Count > 0) onReferrerUsed?.Invoke();
+        return extras;
     }
 
     /// <summary>
@@ -130,8 +142,10 @@ internal sealed class InlineEvidence(ManagedTypes types, MethodRef caller, Func<
         clipped = 0;
         if (referrers is not null)
         {
-            foreach (var method in referrers.ForMethod(target.Method, caller.Method.Owner.Assembly, out clipped))
-                if (method.Method.Name != ".cctor" && seen.Add(method))
+            var extras = referrers.ForMethod(target.Method, caller.Method.Owner.Assembly, out clipped);
+            if (extras.Count > 0) onReferrerUsed?.Invoke();
+            foreach (var method in extras)
+                if (method.Method.Name != ".cctor" && ReferrerCompatible(method, target.DeclaringType) && seen.Add(method))
                     list.Add(method);
         }
         return list;

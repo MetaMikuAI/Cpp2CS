@@ -12,6 +12,9 @@ internal sealed class MemberReferrers
     /// <summary>单个成员额外提供的最大候选数。</summary>
     public const int MaxPerMember = 32;
 
+    /// <summary>按方法或字段引用补充候选时，只考虑原生体不超过此字节数的短方法，避免为高频成员触发大方法递归恢复。</summary>
+    private const int MaxMemberReferrerBytes = 1024;
+
     /// <summary>按类型槽补充字段候选时，只考虑原生体不超过此字节数的短方法，避免为高频类型触发无关大方法恢复。</summary>
     private const int MaxTypeReferrerBytes = 512;
 
@@ -177,20 +180,21 @@ internal sealed class MemberReferrers
                 var r = refs[k];
                 if (r.Kind is RefKind.Call or RefKind.TailCall)
                 {
-                    foreach (var target in registrations.At(r.Target))
-                        if (target.Kind is EntryKind.Method or EntryKind.GenericMethod && target.Method is { } callee)
-                            foreach (var owner in owners)
-                                Add(methodSets, callee.Method, owner);
+                    if (fnSize <= MaxMemberReferrerBytes)
+                        foreach (var target in registrations.At(r.Target))
+                            if (target.Kind is EntryKind.Method or EntryKind.GenericMethod && target.Method is { } callee)
+                                foreach (var owner in owners)
+                                    Add(methodSets, callee.Method, owner);
                     continue;
                 }
                 if (r.Kind is not (RefKind.Load or RefKind.Address)) continue;
                 if (SlotOf(r) is not { } slot || usages.At(slot)?.Usage is not { } usage) continue;
                 switch (usage.Kind)
                 {
-                    case UsageKind.MethodDef or UsageKind.MethodRef when usage.Value is MethodRef mr:
+                    case UsageKind.MethodDef or UsageKind.MethodRef when usage.Value is MethodRef mr && fnSize <= MaxMemberReferrerBytes:
                         foreach (var owner in owners) Add(methodSets, mr.Method, owner);
                         break;
-                    case UsageKind.FieldInfo when usage.Value is FieldRef fr:
+                    case UsageKind.FieldInfo when usage.Value is FieldRef fr && fnSize <= MaxMemberReferrerBytes:
                         foreach (var owner in owners) Add(fieldSets, fr.Field, owner);
                         break;
                     case UsageKind.TypeInfo or UsageKind.Il2CppType when usage.Value is DefinitionRef dr && fnSize <= MaxTypeReferrerBytes:

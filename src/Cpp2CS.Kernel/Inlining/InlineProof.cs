@@ -615,13 +615,14 @@ internal sealed class InlineProof
         if (clipped > 0)
             rules.Add(new(ProofRule, 0, Cpp2CS.Diagnostics.RewriteStatus.Blocked, "candidates-cap",
                 $"字段 {field.Field.Owner.FullName}.{field.Field.Name} 的反向候选超过上限 {MemberReferrers.MaxPerMember}，截断 {clipped} 个", null));
-        var methods = evidence.Candidates(field, receiver).Where(m => m.IsClosed);
+        var methods = evidence.Candidates(field, receiver).Where(m => m.MethodArguments.Count == 0 || m.IsClosed);
         if (field.DeclaringType is DefinitionRef owner && types.Kind(owner) == TypeKind.Struct && !field.Field.IsStatic)
             methods = methods.Concat(owner.Definition.Methods.Where(m => m.Name == ".ctor" && m.GenericParameters.Count == 0 && m.Parameters.Count > 0)
                 .Select(m => new MethodRef(m, owner.Arguments, [])));
         var found = new List<(MethodRef, Program)>();
         foreach (var method in methods)
         {
+            if (method.Method.Name != ".ctor" && !ManagedAccess.Method(types, caller.Method.Owner, method, method.Method.IsStatic ? null : receiver)) continue;
             if (Template(method) is not { } template) continue;
             var touches = template.Body.Blocks.SelectMany(b => b.Statements).SelectMany(s => ManagedValues.Of(s).Concat(ManagedValues.CopiedValues(s)))
                 .SelectMany(ManagedValues.Walk).Any(v => FieldAccessor.FieldOf(v) is { } f && f.Field == field.Field);
@@ -677,7 +678,9 @@ internal sealed class InlineProof
                 $"方法 {target.Method.Owner.FullName}.{target.Method.Name} 的反向候选超过上限 {MemberReferrers.MaxPerMember}，截断 {clipped} 个", null));
         foreach (var method in list)
         {
-            if (method.Method == target.Method || method.Method == caller.Method || !method.IsClosed) continue;
+            if (method.Method == target.Method || method.Method == caller.Method || (method.MethodArguments.Count > 0 && !method.IsClosed)) continue;
+            var accessReceiver = method.Method.IsStatic ? null : (receiver ?? method.DeclaringType);
+            if (!ManagedAccess.Method(types, caller.Method.Owner, method, accessReceiver)) continue;
             if (Template(method) is not { } template) continue;
             if (!CallsTarget(template.Body, target)) continue;
             found.Add((method, template));

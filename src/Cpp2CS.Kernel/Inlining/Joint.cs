@@ -94,7 +94,15 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
             }
             if (outcome is null) continue;
             outcomes.Add(outcome);
-            if (stopAtFailure && !outcome.Success) break;
+            if (stopAtFailure && !outcome.Success
+                && !(mode == JointMode.Discovery && outcome.Path.Phi.Skip(entryLiterals).Any(l => l.HasFormal)))
+                break;
+        }
+        if (mode == JointMode.Discovery)
+        {
+            for (var i = 0; i < outcomes.Count; i++)
+                if (!outcomes[i].Success && Solver.Infeasible(outcomes[i].Path.Phi))
+                    outcomes[i] = new(outcomes[i].Path, null, true);
         }
         return outcomes;
     }

@@ -51,6 +51,8 @@ public sealed class MethodDecompiler
     private readonly Dictionary<MethodRequest, MethodRecoveryResult?> summaries = [];
     /// <summary>读到 <see cref="summaries"/> 的次数。一次恢复期间没有增加，结果才可以放进 <see cref="finished"/>。</summary>
     private int cuts;
+    private int summaryDepth;
+    private bool usedReferrers;
     private MethodEntries? entries;
 
     public MethodDecompiler(ProgramFacts facts, ManagedTypes types, ConcurrentDictionary<MethodRequest, MethodRecoveryResult>? finished = null)
@@ -82,8 +84,12 @@ public sealed class MethodDecompiler
         var request = new MethodRequest(method, entry, RecoveryMode.Instance);
         if (finished.TryGetValue(request, out var known)) return known;
         var before = cuts;
+        var prevUsed = usedReferrers;
+        usedReferrers = false;
         var result = Declaration(method, entry) ?? PlatformInvoke(method, entry) ?? Run(method, entry);
-        if (cuts == before) finished.TryAdd(request, result);
+        var consulted = usedReferrers;
+        usedReferrers = prevUsed;
+        if (cuts == before && !consulted) finished.TryAdd(request, result);
         return result;
     }
 
@@ -133,7 +139,7 @@ public sealed class MethodDecompiler
     {
         List<PassStep>? passes = facts.Options.Diagnostics.PassHits ? [] : null;
         MethodRecoveryResult result = Analyze(method, entry, null, passes).TryGet(out var analysis, out var failure)
-            ? Lower(analysis, types, facts, Summary, Template, rejected) with { Rejections = Attribution(analysis.Idioms) }
+            ? Lower(analysis, types, facts, Summary, Template, rejected, allowReferrers: summaryDepth == 0, onReferrerUsed: () => usedReferrers = true) with { Rejections = Attribution(analysis.Idioms) }
             : new(method, entry, null, [new(failure.Address, failure.Reason)]);
         return passes is null ? result : result with { Passes = passes };
     }
@@ -147,7 +153,7 @@ public sealed class MethodDecompiler
 
     internal static MethodRecoveryResult Lower(MethodAnalysis analysis, ManagedTypes types, ProgramFacts facts,
         Func<MethodRef, MethodRecoveryResult?> summary, Func<MethodRef, MethodRecoveryResult?> template,
-        IReadOnlyDictionary<MethodRef, ManagedBody>? rejected = null)
+        IReadOnlyDictionary<MethodRef, ManagedBody>? rejected = null, bool allowReferrers = false, Action? onReferrerUsed = null)
     {
         var oracle = new TypeOracle(types, facts, analysis.Method, analysis.Environment.Shape, analysis.Values, analysis.Memory);
         var uses = new TypeUseAnalysis(analysis, oracle).Run();
@@ -156,7 +162,7 @@ public sealed class MethodDecompiler
                 uses.State == TypeSolveState.Cycle ? "类型 φ 类型求解循环" : "类型 φ 类型求解超过预算")]);
         var referenced = analysis.Function.Blocks.SelectMany(b => b.Statements).SelectMany(ExprMap.Operands).SelectMany(ExprMap.Walk)
             .OfType<Symbol>().Where(s => s.Kind == SymbolKind.Method).Select(s => (MethodRef)s.Value).Distinct().ToArray();
-        var fields = new InlineEvidence(types, analysis.Method, summary, referenced, MemberReferrers.For(facts));
+        var fields = new InlineEvidence(types, analysis.Method, summary, referenced, allowReferrers ? MemberReferrers.For(facts) : null, onReferrerUsed);
         MethodRecoveryResult Attempt(MethodAnalysis input) =>
             Prove(input, oracle, uses, fields, new InlineProof(types, input.Method, template, fields, rejected));
         var pending = analysis.FoldedCalls.Where(p => p.Value.ConstructorInputs.Count > 0).ToArray();
@@ -285,7 +291,10 @@ public sealed class MethodDecompiler
         if (finished.TryGetValue(request, out var known)) return known;
         summaries[request] = null;
         var before = cuts;
-        var result = Reused(method, entry);
+        summaryDepth++;
+        MethodRecoveryResult result;
+        try { result = Reused(method, entry); }
+        finally { summaryDepth--; }
         if (cuts == before) summaries.Remove(request);
         else summaries[request] = result;
         return result;
