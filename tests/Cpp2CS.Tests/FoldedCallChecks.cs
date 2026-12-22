@@ -921,6 +921,18 @@ internal static class FoldedCallChecks
             createUnprom, out var unpromBad, out _, out _);
         check.True(unpromBad.Method is null && unpromBad.SurvivingCandidates?.Count == 2,
             "未提升帧槽在被重叠写入后不得再据此排除值类型构造候选");
+
+        // 4) 反例：中间未知调用收到槽区之前（更小偏移）的帧地址时，宽度未知按可能碰到槽区末尾处理，不得推断。
+        var unknownBefore = new Call(0x18, CallKind.Indirect, new Use(new Variable(Storage.Gpr(7), 0), 64))
+        {
+            Sources = [Storage.Gpr(0)],
+            Arguments = [new FrameAddress(-20)],
+        };
+        AnalyzeFoldedBlocks(f, entry, [first, second], caller,
+            [new Block(0) { End = 0x30, Statements = [createUnprom, unknownBefore, readUnprom, new Return(0x28)] }],
+            createUnprom, out var unpromUnknown, out _, out _);
+        check.True(unpromUnknown.Method is null && unpromUnknown.SurvivingCandidates?.Count == 2,
+            "未知调用收到更低帧偏移地址时不得按 1 字节宽度假设未触及目标槽");
     }
 
     private static void ParameterTightnessAndTiers(Assertions check)
@@ -961,6 +973,52 @@ internal static class FoldedCallChecks
         check.True(aliasBase.Tier == "纯别名" && aliasFinal.Method?.Method == aliasA
             && !aliasFinal.FoldedAmbiguous && aliasRes.Tier == "纯别名" && aliasRes.Layer2Rule == "程序集与token",
             "纯别名候选不封顶，挑中项由第二层次序决定");
+
+        // 2b) 纯别名反例：ref/out/in 修饰不同或泛型方法实参不同，均不得视为纯别名（保持封顶）。
+        var isReadOnlyType = new TypeDef
+        {
+            Index = -1, Assembly = "mscorlib.dll", Namespace = "System.Runtime.CompilerServices",
+            Name = "IsReadOnlyAttribute", Token = 0x02009999,
+            Attributes = TypeAttributes.Public | TypeAttributes.Sealed, IsValueType = false, IsEnum = false,
+        };
+        var isReadOnlyCtor = new MethodDef
+        {
+            Index = -1, Owner = isReadOnlyType, Name = ".ctor", Token = 0x06009999,
+            Attributes = MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName,
+            ImplAttributes = 0, Slot = -1,
+        };
+        var isReadOnlyAttr = new CustomAttributeDef(isReadOnlyCtor, [], [], []);
+        var byRefInt = new ByRefRef(f.Int32);
+        var byRefCaller = f.AddMethod(otherClass, "ByRefCaller", shared, f.Void, 0x06000012,
+            new ParameterDef("p", byRefInt, ParameterAttributes.None, null, false));
+        var refMethod = f.AddMethod(otherClass, "ByRefRef", shared, f.Void, 0x06000013,
+            new ParameterDef("p", byRefInt, ParameterAttributes.None, null, false));
+        var outMethod = f.AddMethod(otherClass, "ByRefOut", shared, f.Void, 0x06000014,
+            new ParameterDef("p", byRefInt, ParameterAttributes.Out, null, false));
+        var inMethod = f.AddMethod(otherClass, "ByRefIn", shared, f.Void, 0x06000015,
+            new ParameterDef("p", byRefInt, ParameterAttributes.In, null, false) { CustomAttributes = [isReadOnlyAttr] });
+        var refCall = new Call(0x10, CallKind.Direct, Expr.C(entry, 64))
+        {
+            Arguments = [new Use(new Variable(Storage.Gpr(0), 0), 64), Expr.C(0, 64)],
+            Sources = [Storage.Gpr(0), Storage.Gpr(1)],
+        };
+        AnalyzeFoldedBlocks(f, entry, [refMethod, outMethod], byRefCaller,
+            [new Block(0) { End = 0x20, Statements = [refCall, new Return(0x14)] }], refCall, out var refOutBase, out _, out _);
+        check.True(refOutBase.Tier == "封顶",
+            "ref 与 out 形参不同时不得视为纯别名");
+        AnalyzeFoldedBlocks(f, entry, [refMethod, inMethod], byRefCaller,
+            [new Block(0) { End = 0x20, Statements = [refCall, new Return(0x14)] }], refCall, out var refInBase, out _, out _);
+        check.True(refInBase.Tier == "封顶",
+            "ref 与 in 形参不同时不得视为纯别名");
+
+        var genMethodA = f.AddMethod(otherClass, "GenA", shared, f.Void, 0x06000016, f.Param("p", new DefinitionRef(midType, [])));
+        genMethodA.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = GenericParameterAttributes.None }];
+        var genMethodB = f.AddMethod(otherClass, "GenB", shared, f.Void, 0x06000017, f.Param("p", new DefinitionRef(midType, [])));
+        genMethodB.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = GenericParameterAttributes.None }];
+        AnalyzeFoldedMethodRefs(f, entry, [new(genMethodA, [], [f.Int32]), new(genMethodB, [], [f.Int64])], caller,
+            [new Block(0) { End = 0x20, Statements = [call1, new Return(0x14)] }], call1, out var genAliasBase, out _, out _);
+        check.True(genAliasBase.Tier == "封顶",
+            "泛型方法实参不同时不得视为纯别名");
 
         // 3) 跨类同签名仍然封顶。
         var crossA = f.AddMethod(baseType, "SameSig", shared, f.Void, 0x06000020, f.Param("p", new DefinitionRef(midType, [])));
@@ -1084,13 +1142,26 @@ internal static class FoldedCallChecks
         out CallBinding binding,
         out TypeOracle oracle,
         out CallShapes shapes,
+        MemoryLayout? memory = null) =>
+        AnalyzeFoldedMethodRefs(f, entry, candidates.Select(c => new MethodRef(c, [], [])).ToArray(), caller, blocks, call, out binding, out oracle, out shapes, memory);
+
+    private static bool AnalyzeFoldedMethodRefs(
+        Fixture f,
+        ulong entry,
+        MethodRef[] candidates,
+        MethodDef caller,
+        Block[] blocks,
+        Call call,
+        out CallBinding binding,
+        out TypeOracle oracle,
+        out CallShapes shapes,
         MemoryLayout? memory = null)
     {
         var function = new MachineFunction { Entry = 0, Range = new(0, 0x100, CodeRegion.Managed, default), Blocks = [.. blocks] };
         function.Renumber();
         var facts = f.BuildFacts(new Dictionary<ulong, MethodRef[]>
         {
-            [entry] = candidates.Select(c => new MethodRef(c, [], [])).ToArray(),
+            [entry] = candidates,
         });
         shapes = new CallShapes(facts, facts.Abi, (_, _) => false);
         var callerRef = new MethodRef(caller, [], []);

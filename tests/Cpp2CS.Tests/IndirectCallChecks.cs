@@ -159,13 +159,15 @@ internal static class IndirectCallChecks
             Attributes = TypeAttributes.Public, IsValueType = false, IsEnum = false,
         }, []);
 
-        foreach (var sound in new[] { true, false })
+        foreach (var variant in new[] { "sound", "inverted", "unproven", "loop" })
         {
             var obj = new Variable(Storage.Gpr(0), 0);
+            var other = new Variable(Storage.Gpr(7), 0);
             var klass = new Variable(Storage.Gpr(1), 1);
             var flag = new Variable(Storage.Gpr(2), 1);
             var one = new Variable(Storage.Gpr(3), 1);
             var zero = new Variable(Storage.Gpr(4), 1);
+            var back = new Variable(Storage.Gpr(8), 1);
             var mergedFlag = new Variable(Storage.Gpr(5), 1);
             var selected = new Variable(Storage.Gpr(6), 1);
 
@@ -173,42 +175,60 @@ internal static class IndirectCallChecks
             var trueArm = new Block(0x10) { End = 0x20 };
             var falseArm = new Block(0x20) { End = 0x30 };
             var merge = new Block(0x30) { End = 0x50 };
+            var loopTail = new Block(0x50) { End = 0x60 };
+            var exit = new Block(0x60) { End = 0x70 };
 
             entry.Statements.Add(new Define(0, klass, new Load(new Use(obj, 64), 64)));
             entry.Statements.Add(new Call(0x04, CallKind.Direct, Expr.C(0, 64))
             {
                 Op = new(OpKind.TypeCheck, type), Arguments = [new Use(klass, 64)], Results = [Storage.Gpr(2)], Defines = [flag],
             });
-            entry.Statements.Add(new Branch(0x08, new Not(new Compare(Cond.Ne, new Use(flag, 64), Expr.C(0, 64))), falseArm.Start, trueArm.Start));
-
-            trueArm.Statements.Add(new Define(0x10, one, new Ir.Convert(ConvKind.ZeroExtend, Expr.C(1, 32), 64)));
-            if (sound)
-                trueArm.Statements.Add(new Branch(0x14, new Compare(Cond.Ne, new Use(flag, 64), Expr.C(0, 64)), merge.Start, falseArm.Start));
+            if (variant == "unproven")
+                entry.Statements.Add(new Branch(0x08, new Compare(Cond.Ne, new Use(other, 64), Expr.C(0, 64)), trueArm.Start, falseArm.Start));
             else
-                trueArm.Statements.Add(new Jump(0x14, merge.Start));
+                entry.Statements.Add(new Branch(0x08, new Not(new Compare(Cond.Ne, new Use(flag, 64), Expr.C(0, 64))), falseArm.Start, trueArm.Start));
 
-            falseArm.Statements.Add(new Define(0x20, zero, Expr.C(sound ? 0ul : 1ul, 64)));
+            trueArm.Statements.Add(new Define(0x10, one, new Ir.Convert(ConvKind.ZeroExtend, Expr.C(variant == "inverted" ? 0ul : 1ul, 32), 64)));
+            trueArm.Statements.Add(new Branch(0x14, new Compare(Cond.Ne, new Use(flag, 64), Expr.C(0, 64)), merge.Start, falseArm.Start));
+
+            falseArm.Statements.Add(new Define(0x20, zero, Expr.C(variant == "inverted" ? 1ul : 0ul, 64)));
             falseArm.Statements.Add(new Jump(0x24, merge.Start));
 
-            merge.Statements.Add(new Phi(0x30, mergedFlag, [one, zero]));
+            merge.Statements.Add(new Phi(0x30, mergedFlag, variant == "loop" ? [one, zero, back] : [one, zero]));
             merge.Statements.Add(new Define(0x34, selected, new Select(
                 new Compare(Cond.Ne, new Ir.Convert(ConvKind.Truncate, new Use(mergedFlag, 64), 32), Expr.C(0, 32)),
                 new Use(obj, 64), Expr.C(0, 64), 64)));
-            merge.Statements.Add(new Return(0x40));
 
+            var blocks = new List<Block> { entry, trueArm, falseArm, merge };
             MachineFunction.AddEdge(entry, falseArm);
             MachineFunction.AddEdge(entry, trueArm);
             MachineFunction.AddEdge(trueArm, merge);
-            if (sound) MachineFunction.AddEdge(trueArm, falseArm);
+            MachineFunction.AddEdge(trueArm, falseArm);
             MachineFunction.AddEdge(falseArm, merge);
+            if (variant == "loop")
+            {
+                merge.Statements.Add(new Jump(0x40, loopTail.Start));
+                loopTail.Statements.Add(new Define(0x50, back, Expr.C(0ul, 64)));
+                loopTail.Statements.Add(new Branch(0x54, new Not(new Compare(Cond.Ne, new Use(flag, 64), Expr.C(0, 64))), merge.Start, exit.Start));
+                exit.Statements.Add(new Return(0x60));
+                MachineFunction.AddEdge(merge, loopTail);
+                MachineFunction.AddEdge(loopTail, merge);
+                MachineFunction.AddEdge(loopTail, exit);
+                blocks.Add(loopTail);
+                blocks.Add(exit);
+            }
+            else
+            {
+                merge.Statements.Add(new Return(0x40));
+            }
 
-            var function = new MachineFunction { Entry = 0, Range = new(0, 0x50, CodeRegion.Managed, default), Blocks = [entry, trueArm, falseArm, merge] };
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x70, CodeRegion.Managed, default), Blocks = blocks };
             function.Renumber();
             var defs = function.Blocks.SelectMany(b => b.Statements).OfType<Define>().ToDictionary(d => d.Target, d => d.Value);
             var next = 200;
             var changed = SuccessfulTypeCheckValuesPass.Run(function, u => defs.GetValueOrDefault(u.Variable), () => new(Storage.Gpr(20 + next++), 1));
             var isInst = merge.Statements.OfType<Call>().SingleOrDefault(c => c.Op?.Kind == OpKind.IsInst);
-            if (sound)
+            if (variant == "sound")
             {
                 check.True(changed && isInst is { Op.Operand: TypeRef t, Arguments: [Use { Variable: var src }], Defines: [var dst] }
                     && t.Equals(type) && src == obj && dst == selected,
@@ -216,8 +236,13 @@ internal static class IndirectCallChecks
             }
             else
             {
-                check.True(!changed && isInst is null,
-                    "失败分支的合流常量与 TypeCheck 极性不符时不得改写为 IsInst");
+                var label = variant switch
+                {
+                    "inverted" => "one=1/zero=0 极性接反时不得改写为 IsInst",
+                    "unproven" => "合流存在无法证明与 TypeCheck 极性一致的入边时不得改写为 IsInst",
+                    _ => "合流块存在回边时不得把上一轮 TypeCheck 结果改写为 IsInst",
+                };
+                check.True(!changed && isInst is null, label);
             }
         }
     }

@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Reflection;
 using Cpp2CS.Facts;
 using Cpp2CS.Ir;
 using Cpp2CS.Machine.Flow;
@@ -160,24 +161,42 @@ public sealed partial class TypeOracle
         return ([.. front, .. dominated], string.Join(">", steps));
     }
 
-    // 纯别名：声明类型（含泛型实例）、静态性、形参与返回类型逐个相同，且都不可重写、对调用方都可访问。
+    // 纯别名：声明类型（含泛型实例）、静态性、泛型方法实参、形参与返回类型（含 ref/out/in）逐个相同，且都不可重写、对调用方都可访问。
     private bool ArePureAliases(FoldCandidate[] candidates)
     {
         if (candidates.Length < 2) return false;
+        static bool IsReadOnly(ParameterDef p) =>
+            p.CustomAttributes.Any(a => a.Constructor.Owner is { Namespace: "System.Runtime.CompilerServices", Name: "IsReadOnlyAttribute" });
+        const ParameterAttributes RefFlags = ParameterAttributes.In | ParameterAttributes.Out;
         var first = candidates[0].Instance;
         var firstRet = first.Concrete(first.Method.ReturnType);
-        var firstParams = first.Method.Parameters.Select(p => first.Concrete(p.Type)).ToArray();
+        var firstParams = first.Method.Parameters;
+        var firstParamTypes = firstParams.Select(p => first.Concrete(p.Type)).ToArray();
+        var firstMethodArgs = first.MethodArguments;
         foreach (var cand in candidates)
         {
             var inst = cand.Instance;
             if (inst.Method.IsOverridable) return false;
             if (inst.Method.IsStatic != first.Method.IsStatic) return false;
             if (!TypeRefs.SameInstantiation(inst.DeclaringType, first.DeclaringType)) return false;
-            if (inst.Method.Parameters.Count != firstParams.Length) return false;
-            if (!TypeRefs.SameInstantiation(inst.Concrete(inst.Method.ReturnType), firstRet)) return false;
-            for (var i = 0; i < firstParams.Length; i++)
-                if (!TypeRefs.SameInstantiation(inst.Concrete(inst.Method.Parameters[i].Type), firstParams[i]))
+            if (inst.Method.GenericParameters.Count != first.Method.GenericParameters.Count) return false;
+            if (inst.MethodArguments.Count != firstMethodArgs.Count) return false;
+            for (var i = 0; i < firstMethodArgs.Count; i++)
+                if (!TypeRefs.SameInstantiation(inst.MethodArguments[i], firstMethodArgs[i]))
                     return false;
+            if (inst.Method.Parameters.Count != firstParams.Count) return false;
+            if (!TypeRefs.SameInstantiation(inst.Concrete(inst.Method.ReturnType), firstRet)) return false;
+            for (var i = 0; i < firstParams.Count; i++)
+            {
+                var p = inst.Method.Parameters[i];
+                var fp = firstParams[i];
+                if (!TypeRefs.SameInstantiation(inst.Concrete(p.Type), firstParamTypes[i]))
+                    return false;
+                if ((p.Attributes & RefFlags) != (fp.Attributes & RefFlags))
+                    return false;
+                if (IsReadOnly(p) != IsReadOnly(fp))
+                    return false;
+            }
             if (!ManagedAccess.Method(types, method.Method.Owner, inst, inst.Method.IsStatic ? null : cand.ReceiverType))
                 return false;
         }
@@ -585,7 +604,7 @@ public sealed partial class TypeOracle
                         || TryKnownCallee(other, otherShape) is not { } otherCallee)
                     {
                         var unkArgs = values.Arguments(other);
-                        if (unkArgs.Any(a => TryFrameOffset(a, out var aOff) && Overlaps(aOff, 1)))
+                        if (unkArgs.Any(a => TryFrameOffset(a, out var aOff) && aOff < slotOffset + commonSize))
                             yield break;
                         continue;
                     }

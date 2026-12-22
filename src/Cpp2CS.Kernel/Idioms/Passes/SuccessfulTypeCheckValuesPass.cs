@@ -15,9 +15,13 @@ internal static class SuccessfulTypeCheckValuesPass
         var phiMap = function.Blocks
             .SelectMany(b => b.Statements.OfType<Phi>().Select(p => (Block: b, Phi: p)))
             .ToDictionary(x => x.Phi.Target, x => x);
-        var checks = function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Where(c => c.Op?.Kind == OpKind.TypeCheck && scope?.Invoke(c) != false).ToArray();
+        var checks = function.Blocks
+            .SelectMany(b => b.Statements.OfType<Call>()
+                .Where(c => c.Op?.Kind == OpKind.TypeCheck && scope?.Invoke(c) != false)
+                .Select(c => (Block: b, Call: c)))
+            .ToArray();
         var changed = false;
-        foreach (var check in checks)
+        foreach (var (checkBlock, check) in checks)
         {
             if (check.Op?.Operand is not TypeRef type || check.Arguments is not [Use klass] || definitionOf(klass) is not Load { Width: 64, Address: Use obj } || check.Defines.FirstOrDefault() is not { } flag)
                 continue;
@@ -96,6 +100,8 @@ internal static class SuccessfulTypeCheckValuesPass
             }
             bool IsTypeCheckPhi(Block phiBlock, Phi phi)
             {
+                if (!dominators.Dominates(checkBlock.Index, phiBlock.Index)) return false;
+                if (phiBlock.Predecessors.Any(p => dominators.Dominates(phiBlock.Index, p.Index))) return false;
                 if (phi.Sources.Length < 2 || phi.Sources.Length != phiBlock.Predecessors.Count) return false;
                 bool saw0 = false, saw1 = false;
                 for (var i = 0; i < phi.Sources.Length; i++)
