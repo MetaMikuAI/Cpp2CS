@@ -15,6 +15,8 @@ internal sealed record EventInfo(EventKind Kind, object Identity, Term? Receiver
     public TypeRef? Constraint { get; init; }
     /// <summary>调用或构造是从内联代码证明出的（原生代码里是被调方法的方法体，不是调用指令）。</summary>
     public bool Inlined { get; init; }
+    /// <summary>类初始化事件源于显式 CallOp（RunClassConstructor），完成时需推进当前帧指令指针。</summary>
+    public bool AdvanceOnComplete { get; init; }
     /// <summary>结果的类型；无结果为 null。</summary>
     public TypeRef? ResultType { get; init; }
     public bool Barrier => Kind is EventKind.Call or EventKind.Construct or EventKind.ClassInit;
@@ -38,6 +40,52 @@ internal sealed record Stop(StopKind Kind)
     public string? Reason { get; init; }
 }
 
+/// <summary>按运行时类型实例区分（比较使用 <see cref="TypeRefs.SameInstantiation"/>）。</summary>
+internal sealed class InstantiationComparer : IEqualityComparer<DefinitionRef>
+{
+    public static readonly InstantiationComparer Instance = new();
+
+    public bool Equals(DefinitionRef? x, DefinitionRef? y) =>
+        ReferenceEquals(x, y) || (x is not null && y is not null && TypeRefs.SameInstantiation(x, y));
+
+    public int GetHashCode(DefinitionRef obj)
+    {
+        var hash = new HashCode();
+        Add(ref hash, obj);
+        return hash.ToHashCode();
+        static void Add(ref HashCode h, TypeRef t)
+        {
+            switch (t)
+            {
+                case DefinitionRef d:
+                    h.Add(d.Definition);
+                    h.Add(d.Arguments.Count);
+                    foreach (var a in d.Arguments) Add(ref h, a);
+                    break;
+                case ArrayRef a:
+                    h.Add(1);
+                    Add(ref h, a.Element);
+                    break;
+                case PointerRef p:
+                    h.Add(2);
+                    Add(ref h, p.Element);
+                    break;
+                case ByRefRef r:
+                    h.Add(3);
+                    Add(ref h, r.Element);
+                    break;
+                case GenericParameterRef g:
+                    h.Add(g.IsMethod);
+                    h.Add(g.Position);
+                    break;
+                default:
+                    h.Add(t.GetHashCode());
+                    break;
+            }
+        }
+    }
+}
+
 /// <summary>调用方语句开始执行时的状态，用于选择出口与改写续接语句。</summary>
 internal sealed class TracePoint(ulong block, int statement, ImmutableDictionary<Variable, Term> env, ImmutableList<(Term Location, Term Value)> writes,
     int version, int serial, ImmutableHashSet<Term> exposed, ImmutableHashSet<Term> fresh)
@@ -51,6 +99,8 @@ internal sealed class TracePoint(ulong block, int statement, ImmutableDictionary
     public int Events => serial;
     public ImmutableHashSet<Term> Exposed => exposed;
     public ImmutableHashSet<Term> Fresh => fresh;
+    public ImmutableHashSet<DefinitionRef> Initialized { get; init; } = ImmutableHashSet.Create<DefinitionRef>(InstantiationComparer.Instance);
+    public ImmutableHashSet<DefinitionRef> ActiveCctors { get; init; } = ImmutableHashSet.Create<DefinitionRef>(InstantiationComparer.Instance);
     /// <summary>这条语句中已求值的子值。</summary>
     public Dictionary<ManagedValue, Term> Nodes { get; } = new(ReferenceEqualityComparer.Instance);
     /// <summary>这条语句中发生过的待证访问。</summary>
@@ -72,11 +122,12 @@ internal sealed class Frame
     /// <summary>构造的帧：引用类型为新对象；值类型为存放新值的单元。</summary>
     public Term? Constructed { get; init; }
     public TypeRef? ConstructedType { get; init; }
+    public ImmutableHashSet<DefinitionRef> ActiveCctorsBefore { get; init; } = ImmutableHashSet.Create<DefinitionRef>(InstantiationComparer.Instance);
 
     public Frame Clone() => new()
     {
         Program = Program, Id = Id, Unit = Unit, Op = Op, Env = Env, Arguments = Arguments, Temps = (Term[])Temps.Clone(),
-        Fresh = Fresh, Constructed = Constructed, ConstructedType = ConstructedType,
+        Fresh = Fresh, Constructed = Constructed, ConstructedType = ConstructedType, ActiveCctorsBefore = ActiveCctorsBefore,
     };
 }
 
@@ -90,8 +141,14 @@ internal sealed class SideState
     public int Version { get; set; }
     public ImmutableList<(Term Location, Term Value)> Writes { get; set; } = [];
     public ImmutableHashSet<Term> Exposed { get; set; } = ImmutableHashSet.Create<Term>(ReferenceEqualityComparer.Instance);
+    public ImmutableHashSet<Term> CallCells { get; set; } = ImmutableHashSet.Create<Term>(ReferenceEqualityComparer.Instance);
+    public ImmutableHashSet<Term> ReadCells { get; set; } = ImmutableHashSet.Create<Term>(ReferenceEqualityComparer.Instance);
+    public ImmutableHashSet<Term> WrittenCells { get; set; } = ImmutableHashSet.Create<Term>(ReferenceEqualityComparer.Instance);
+    public ImmutableHashSet<Term> LeakedCells { get; set; } = ImmutableHashSet.Create<Term>(ReferenceEqualityComparer.Instance);
     public ImmutableHashSet<Term> Fresh { get; set; } = ImmutableHashSet.Create<Term>(ReferenceEqualityComparer.Instance);
-    public ImmutableHashSet<TypeDef> Initialized { get; set; } = ImmutableHashSet<TypeDef>.Empty;
+    public ImmutableHashSet<DefinitionRef> Initialized { get; set; } = ImmutableHashSet.Create<DefinitionRef>(InstantiationComparer.Instance);
+    /// <summary>当前正在执行其静态构造的类型实例集合（由当前方法与各层内联帧维护，状态重建时显式传递）。</summary>
+    public ImmutableHashSet<DefinitionRef> ActiveCctors { get; set; } = ImmutableHashSet.Create<DefinitionRef>(InstantiationComparer.Instance);
     public Stop? Stop { get; set; }
     public int Steps { get; set; }
     /// <summary>调用方的入口值（底层帧未赋值的局部）。</summary>
@@ -120,8 +177,9 @@ internal sealed class SideState
 
     public SideState Clone() => new()
     {
-        Frames = Frames.Select(f => f.Clone()).ToList(), Version = Version, Writes = Writes, Exposed = Exposed, Fresh = Fresh,
-        Initialized = Initialized, Stop = Stop, Steps = Steps, Entry = Entry, Unchanged = Unchanged, Resumed = Resumed,
+        Frames = Frames.Select(f => f.Clone()).ToList(), Version = Version, Writes = Writes, Exposed = Exposed,
+        CallCells = CallCells, ReadCells = ReadCells, WrittenCells = WrittenCells, LeakedCells = LeakedCells, Fresh = Fresh,
+        Initialized = Initialized, ActiveCctors = ActiveCctors, Stop = Stop, Steps = Steps, Entry = Entry, Unchanged = Unchanged, Resumed = Resumed,
         Tracing = Tracing, Trace = Trace, last = last, PendingAt = PendingAt, PendingConstruct = PendingConstruct,
         AllocationTarget = AllocationTarget, OuterContext = OuterContext, Events = Events, EntryCheck = EntryCheck,
     };
@@ -134,6 +192,8 @@ internal sealed class SideState
         last = (frame.Unit, op.Statement);
         var point = new TracePoint(unit.Block, op.Statement, frame.Env, Writes, Version, Events, Exposed, Fresh)
         {
+            Initialized = Initialized,
+            ActiveCctors = ActiveCctors,
             Pending = PendingAt?.Invoke(unit.Block, op.Statement) ?? false,
         };
         Trace = Trace.Add(point);
@@ -400,8 +460,10 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
         }
         if (location.Root is RootKind.Field or RootKind.Element or RootKind.MultiElement && side.Fresh.Contains(location.Args[0]))
             return Terms.Constant(0, leaf.Width);
-        if (location.Root == RootKind.Cell && freshFrame && location.Aux != 0) return Terms.Constant(0, leaf.Width);
-        var version = location.Root == RootKind.Cell && !side.Exposed.Contains(CellOf(location)) ? 0 : side.Version;
+        if (location.Root == RootKind.Cell && freshFrame && location.Aux != 0 && !side.Exposed.Contains(CellOf(location)))
+            return Terms.Constant(0, leaf.Width);
+        var version = location.Root == RootKind.Cell && !side.Exposed.Contains(CellOf(location)) ? 0
+            : IsInitializedReadonlyStatic(side, location) ? 0 : side.Version;
         var read = Terms.Read(version, location, leaf.Width, leaf.Bit);
         read.Hint ??= leaf.Type;
         return read;
@@ -447,6 +509,24 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
     /// <summary>0/1 值存入更宽的存储（bool 字段）时扩成存储宽度，与经形参或读取得到的项同宽。</summary>
     private Term Fit(Term value, int width) => value.Bit && width > value.Width ? Terms.Widen(value, width) : value;
 
+    private static bool IsInitializedReadonlyStatic(SideState side, Term location)
+    {
+        if (location.Root != RootKind.Static) return false;
+        var path = TermTable.PathOf(location);
+        if (path.Count != 1) return false;
+        var field = path.Fields[0];
+        if ((field.Field.Attributes & FieldAttributes.InitOnly) == 0 || (field.Field.Attributes & FieldAttributes.Static) == 0) return false;
+        return field.DeclaringType is DefinitionRef owner
+            && side.Initialized.Contains(owner)
+            && !side.ActiveCctors.Contains(owner);
+    }
+
+    private void NoteCellRead(SideState side, Term cell)
+    {
+        if (!side.WrittenCells.Contains(cell) && !side.CallCells.Contains(cell))
+            side.ReadCells = side.ReadCells.Add(cell);
+    }
+
     private void WriteScalar(SideState side, Term location, Term value)
     {
         // 显式布局的视图：写到主叶子上。部分相交的主叶子原来的内容不可判定时，按视图位置写入（之后读取重叠的叶子不可判定）。
@@ -456,20 +536,41 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
             foreach (var (p, part) in parts) WriteScalar(side, Terms.Append(root, all[p].Path), part);
             return;
         }
+        if (location.Root == RootKind.Cell)
+            side.WrittenCells = side.WrittenCells.Add(CellOf(location));
         // 覆盖同一位置的旧写入不再需要。
         var writes = side.Writes.RemoveAll(w => ReferenceEquals(w.Location, location));
         side.Writes = writes.Add((location, value));
         if (!Private(side, location)) Escape(side, value);
     }
 
-    /// <summary>值进入公共存储或事件：其中的新对象逃逸，单元地址交出。</summary>
+    /// <summary>值进入公共存储或非调用事件：其中的新对象逃逸，单元地址交出并记为已泄漏（不可再按新鲜单元改名）。</summary>
     public void Escape(SideState side, Term value)
     {
-        foreach (var t in TermTable.Walk(value))
+        foreach (var t in TermTable.Walk(solver.Apply(value)))
         {
             if (side.Fresh.Contains(t)) side.Fresh = side.Fresh.Remove(t);
-            if (t.Kind == TermKind.Address && t.Location.Root == RootKind.Cell) side.Exposed = side.Exposed.Add(CellOf(t.Location));
+            if (t.Kind == TermKind.Address && t.Location.Root == RootKind.Cell)
+            {
+                var cell = CellOf(t.Location);
+                side.Exposed = side.Exposed.Add(cell);
+                side.LeakedCells = side.LeakedCells.Add(cell);
+            }
         }
+    }
+
+    /// <summary>已对齐调用的实参：直接传入的单元地址记为交出但不记为泄漏；其他位置出现仍按泄漏处理。</summary>
+    public void EscapeForCall(SideState side, Term value)
+    {
+        var applied = solver.Apply(value);
+        if (applied.Kind == TermKind.Address && applied.Location.Root == RootKind.Cell)
+        {
+            var cell = CellOf(applied.Location);
+            side.Exposed = side.Exposed.Add(cell);
+            side.CallCells = side.CallCells.Add(cell);
+            return;
+        }
+        Escape(side, applied);
     }
 
     /// <summary>屏障：开始新的堆版本；不可变位置与私有存储的写入保留。</summary>
@@ -531,8 +632,8 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
                 }
             case RootKind.Static:
                 {
-                    var owner = ((DefinitionRef)place.Path[0].DeclaringType).Definition;
-                    if (PreciseInit(owner) && !side.Initialized.Contains(owner))
+                    var owner = (DefinitionRef)place.Path[0].DeclaringType;
+                    if (PreciseInit(owner.Definition) && !side.Initialized.Contains(owner))
                         return (null, new Stop(StopKind.Event) { Event = new EventInfo(EventKind.ClassInit, owner, null, [], false) });
                     return (Terms.StaticRoot(Terms.Path(place.Path)), null);
                 }
@@ -583,7 +684,11 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
     private Term? LocalTerm(SideState side, Frame frame, LocalValue local)
     {
         if (frame.Program.Cells.Contains(local.Variable))
-            return ReadValue(side, Terms.CellRoot(frame.Id, local.Variable, FieldPath.Empty), local.Type, frame.Fresh);
+        {
+            var cell = Terms.CellRoot(frame.Id, local.Variable, FieldPath.Empty);
+            NoteCellRead(side, cell);
+            return ReadValue(side, cell, local.Type, frame.Fresh);
+        }
         if (frame.Env.TryGetValue(local.Variable, out var value)) return value;
         if (frame.Fresh || side.Entry is null || frame != side.Frames[0]) return null;
         value = side.Entry(local);
@@ -661,8 +766,12 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
                             value = Project(whole, load.Place.Path, load.Place.Type);
                             if (value is null) return Fail("结构体局部的字段不能投影");
                         }
-                        else if ((value = ReadValue(side, location!, load.Place.Type, frame.Fresh, phi)) is null)
-                            return Fail($"读取 {location} 的别名不可判定");
+                        else
+                        {
+                            if (load.Place.Root == RootKind.Cell) NoteCellRead(side, Terms.CellRoot(frame.Id, load.Place.Local!.Variable, FieldPath.Empty));
+                            if ((value = ReadValue(side, location!, load.Place.Type, frame.Fresh, phi)) is null)
+                                return Fail($"读取 {location} 的别名不可判定");
+                        }
                         frame.Temps[load.Target] = value;
                         if (trace is not null)
                         {
@@ -738,6 +847,22 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
                 case CallOp call:
                     {
                         var invocation = call.Call.Invocation;
+                        if (invocation.Receiver is null
+                            && invocation.Method.Method.Owner.FullName == "System.Runtime.CompilerServices.RuntimeHelpers"
+                            && invocation.Method.Method.Name == "RunClassConstructor"
+                            && call.Arguments.Length == 1
+                            && Temp(frame, call.Arguments[0]) is { Kind: TermKind.Atom, Atom: AtomKind.Token, Key: TypeHandleValue { Target: DefinitionRef targetType } })
+                        {
+                            if (!targetType.Definition.Methods.Any(m => m.Name == ".cctor") || side.Initialized.Contains(targetType))
+                            {
+                                frame.Op++;
+                                continue;
+                            }
+                            return new Stop(StopKind.Event)
+                            {
+                                Event = new EventInfo(EventKind.ClassInit, targetType, null, [], false) { AdvanceOnComplete = true },
+                            };
+                        }
                         var receiver = call.Receiver >= 0 ? Temp(frame, call.Receiver) : null;
                         if (receiver is not null && invocation.Virtual && Check(phi, NullTest(receiver), NullReference) is { } stop) return stop;
                         return new Stop(StopKind.Event)
@@ -844,6 +969,7 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
                                 : ReadValue(side, frame.Constructed!.Location, constructed, true);
                         if (value is null && frame.ConstructedType is not null) return Fail("构造的值不可判定");
                         side.Frames.RemoveAt(side.Frames.Count - 1);
+                        side.ActiveCctors = frame.ActiveCctorsBefore;
                         Finish(side, side.Top, value);
                         continue;
                     }
@@ -941,10 +1067,12 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
     /// </summary>
     public void Complete(SideState side, EventInfo evt, Term? result)
     {
-        foreach (var operand in evt.Operands) Escape(side, operand);
+        foreach (var operand in evt.Operands)
+            if (evt.Kind == EventKind.Call) EscapeForCall(side, operand);
+            else Escape(side, operand);
         if (evt.Barrier) Barrier(side);
         side.Events++;
-        if (evt.Kind == EventKind.ClassInit) side.Initialized = side.Initialized.Add((TypeDef)evt.Identity);
+        if (evt.Kind == EventKind.ClassInit) side.Initialized = side.Initialized.Add((DefinitionRef)evt.Identity);
         if (evt.Allocates && result is not null)
         {
             solver.Allocations.Add(result);
@@ -953,7 +1081,11 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
                 side.Writes = side.Writes.Add((Terms.LengthRoot(result), Terms.Convert(ConvKind.Truncate, evt.Arguments[0], 32)));
         }
         side.Stop = null;
-        if (evt.Kind == EventKind.ClassInit) return;
+        if (evt.Kind == EventKind.ClassInit)
+        {
+            if (evt.AdvanceOnComplete && side.Frames.Count > 0) side.Top.Op++;
+            return;
+        }
         if (evt.Kind == EventKind.Allocate)
         {
             if (side.PendingConstruct is { } pending)
@@ -1026,17 +1158,20 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
         var arguments = new Term[definition.Parameters.Count + 1];
         arguments[0] = receiver ?? Terms.Zero64;
         for (var i = 0; i < definition.Parameters.Count && i < evt.Arguments.Length; i++) arguments[i + 1] = evt.Arguments[i];
+        var activeBefore = side.ActiveCctors;
+        if (definition.Name == ".cctor" && method.DeclaringType is DefinitionRef cctorOwner)
+            side.ActiveCctors = side.ActiveCctors.Add(cctorOwner);
         side.Frames.Add(new Frame
         {
             Program = template, Id = id, Unit = template.BlockUnits[template.Entry], Op = 0,
             Arguments = arguments, Temps = new Term[Math.Max(1, template.Temps)], Fresh = true,
-            Constructed = constructed, ConstructedType = constructedType,
+            Constructed = constructed, ConstructedType = constructedType, ActiveCctorsBefore = activeBefore,
         });
         side.Stop = null;
         if (constructedType is not null && !ManagedTypes.IsReferenceType(constructedType))
             Write(side, constructed!.Location, Zero(constructedType), constructedType);
         // 进入精确初始化类型的静态方法先触发类初始化（实例构造与值类型方法的触发不建模）。
-        if (definition.IsStatic && PreciseInit(definition.Owner) && !side.Initialized.Contains(definition.Owner))
-            side.Stop = new Stop(StopKind.Event) { Event = new EventInfo(EventKind.ClassInit, definition.Owner, null, [], false) };
+        if (definition.IsStatic && method.DeclaringType is DefinitionRef owner && PreciseInit(definition.Owner) && !side.Initialized.Contains(owner))
+            side.Stop = new Stop(StopKind.Event) { Event = new EventInfo(EventKind.ClassInit, owner, null, [], false) };
     }
 }

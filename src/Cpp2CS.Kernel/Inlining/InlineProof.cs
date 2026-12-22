@@ -508,11 +508,21 @@ internal sealed class InlineProof
             if (Spent) { reasons.Add((Exhausted, int.MaxValue)); break; }
             var candidateReceiver = anchor.Call is null ? (composedAccess is not null ? null : receiver)
                 : method.Method.IsStatic ? null : AnchorReceiverType(anchor.Call, method);
+            // 引用类型的实例构造只能作为构造函数自身的 this/base 初始化调用；普通方法体里不能写成 call Foo..ctor。
+            if (method.Method.IsReferenceConstructor
+                && !(caller.Method.Name == ".ctor" && !caller.Method.IsStatic
+                    && candidateReceiver is not null
+                    && anchor.Call?.Invocation.Receiver is ArgumentValue { Index: -1 }))
+            {
+                reasons.Add(($"{method.Method.Owner.Name}.{method.Method.Name}：引用类型构造函数不能作为普通调用", -1));
+                continue;
+            }
             var initialized = composedAccess is not null ? method.DeclaringType
                 : anchor.Call is null
                 ? (receiver is null ? field!.DeclaringType : null)
                 : (method.Method.IsStatic && method.DeclaringType.Equals(anchor.Call.Invocation.Method.DeclaringType) ? method.DeclaringType : null);
-            if (evidence.CallFailure(method, candidateReceiver, initialized) is { } illegal) { reasons.Add((illegal, -1)); continue; }
+            var initializedTypes = facts.At(anchor.Block, anchor.Index).Initialized;
+            if (evidence.CallFailure(method, candidateReceiver, initialized, initializedTypes) is { } illegal) { reasons.Add((illegal, -1)); continue; }
             var (nearest, distance) = ((string?)null, -1);
             var reached = -1;
             var (starts, impossible) = (0, 0);
@@ -601,13 +611,18 @@ internal sealed class InlineProof
     private IReadOnlyList<(MethodRef Method, Program Template)> Candidates(FieldRef field, TypeRef? receiver)
     {
         if (candidates.TryGetValue((field, receiver), out var known)) return known;
-        var methods = evidence.Candidates(field, receiver).Where(m => m.MethodArguments.Count == 0);
+        var extra = evidence.FieldReferrers(field, receiver, out var clipped);
+        if (clipped > 0)
+            rules.Add(new(ProofRule, 0, Cpp2CS.Diagnostics.RewriteStatus.Blocked, "candidates-cap",
+                $"字段 {field.Field.Owner.FullName}.{field.Field.Name} 的反向候选超过上限 {MemberReferrers.MaxPerMember}，截断 {clipped} 个", null));
+        var methods = evidence.Candidates(field, receiver).Where(m => m.MethodArguments.Count == 0 || m.IsClosed);
         if (field.DeclaringType is DefinitionRef owner && types.Kind(owner) == TypeKind.Struct && !field.Field.IsStatic)
             methods = methods.Concat(owner.Definition.Methods.Where(m => m.Name == ".ctor" && m.GenericParameters.Count == 0 && m.Parameters.Count > 0)
                 .Select(m => new MethodRef(m, owner.Arguments, [])));
         var found = new List<(MethodRef, Program)>();
         foreach (var method in methods)
         {
+            if (method.Method.Name != ".ctor" && !ManagedAccess.Method(types, caller.Method.Owner, method, method.Method.IsStatic ? null : receiver)) continue;
             if (Template(method) is not { } template) continue;
             var touches = template.Body.Blocks.SelectMany(b => b.Statements).SelectMany(s => ManagedValues.Of(s).Concat(ManagedValues.CopiedValues(s)))
                 .SelectMany(ManagedValues.Walk).Any(v => FieldAccessor.FieldOf(v) is { } f && f.Field == field.Field);
@@ -615,7 +630,8 @@ internal sealed class InlineProof
         }
         IReadOnlyList<(MethodRef, Program)> sorted = found
             .OrderByDescending(f => f.Item2.Body.Blocks.SelectMany(b => b.Statements).Any(s => s is ManagedStore))
-            .ThenBy(f => f.Item2.Body.Blocks.Sum(b => b.Statements.Count)).ToArray();
+            .ThenBy(f => f.Item2.Body.Blocks.Sum(b => b.Statements.Count))
+            .ThenBy(f => $"{f.Item1.Method.Owner.FullName}.{f.Item1.Method.Name}", StringComparer.Ordinal).ToArray();
         return candidates[(field, receiver)] = sorted;
     }
 
@@ -656,9 +672,15 @@ internal sealed class InlineProof
     {
         if (callCandidates.TryGetValue((target, receiver), out var known)) return known;
         var found = new List<(MethodRef, Program)>();
-        foreach (var method in evidence.CallCandidates(target, receiver))
+        var list = evidence.CallCandidates(target, receiver, out var clipped);
+        if (clipped > 0)
+            rules.Add(new(ProofRule, 0, Cpp2CS.Diagnostics.RewriteStatus.Blocked, "candidates-cap",
+                $"方法 {target.Method.Owner.FullName}.{target.Method.Name} 的反向候选超过上限 {MemberReferrers.MaxPerMember}，截断 {clipped} 个", null));
+        foreach (var method in list)
         {
-            if (method.Method == target.Method || method.Method == caller.Method) continue;
+            if (method.Method == target.Method || method.Method == caller.Method || (method.MethodArguments.Count > 0 && !method.IsClosed)) continue;
+            var accessReceiver = method.Method.IsStatic ? null : (receiver ?? method.DeclaringType);
+            if (!ManagedAccess.Method(types, caller.Method.Owner, method, accessReceiver)) continue;
             if (Template(method) is not { } template) continue;
             if (!CallsTarget(template.Body, target)) continue;
             found.Add((method, template));
@@ -1024,9 +1046,14 @@ internal sealed class InlineProof
         }
         ManagedValue Visit(ManagedValue value)
         {
-            // 同程序集的只读结构体组成保持按叶子写出，收尾时去掉待证标记。
+            // 只有已标记为 Unfolded（同程序集或发布回退）的只读结构体组成才保持按叶子写出；未证明的跨程序集组成转为洞。
             if (value is ComposedValue { Pending: not null } composed)
-                return composed with { Pending = null };
+            {
+                if (composed.Unfolded) return composed with { Pending = null };
+                var composedReason = Reason(composed.Pending);
+                holes.Add(new RecoveryHole(composed.Pending.Address, composedReason));
+                return new HoleValue(composedReason, composed.Type, composed.Width);
+            }
             // 写入经过的不可访问值类型字段没有证明：取不到它的地址，经过它的整个位置是洞。
             if (PendingOf(value) is null && ManagedValues.Walk(value).OfType<AddressValue>().Select(a => a.Target)
                 .OfType<FieldValue>().FirstOrDefault(f => f.Pending is { Write: true } && Unfold(f) is null) is { Pending: { } through })

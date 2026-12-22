@@ -122,8 +122,8 @@ internal sealed class TemplateSummaries(ManagedTypes types, InlineEvidence evide
             if (run.Interpreter.Solver.Decide(p.Phi, terms.Compare(Cond.Eq, receiver, terms.Zero64)) != true) return AccessorKind.None;
         }
         var only = returning[0];
-        var owners = isStatic ? ((DefinitionRef)field.DeclaringType).Definition : null;
-        if (only.Events.Any(e => !(e.Kind == EventKind.ClassInit && ReferenceEquals(e.Identity, owners)))) return AccessorKind.None;
+        var owners = isStatic ? field.DeclaringType as DefinitionRef : null;
+        if (only.Events.Any(e => !(e.Kind == EventKind.ClassInit && e.Identity is DefinitionRef ci && owners is not null && TypeRefs.SameInstantiation(ci, owners)))) return AccessorKind.None;
         var writes = only.State.Writes.Where(w => !TermTable.Immutable(w.Location) && !interpreter.Private(only.State, w.Location)).ToArray();
         if (!write)
         {

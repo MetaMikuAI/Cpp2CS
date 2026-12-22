@@ -45,19 +45,25 @@ public sealed class MethodDecompiler
     private readonly IManagedAbi abi;
     private readonly CallShapes shapes;
     private readonly NativeMethodFacts native;
-    /// <summary>已完成的恢复，可以跨线程共用：没有读到递归截断的结果只取决于方法和入口，与恢复的线程和次序无关。</summary>
+    /// <summary>顶层（允许查反向候选）已完成的恢复，可以跨线程共用。</summary>
     private readonly ConcurrentDictionary<MethodRequest, MethodRecoveryResult> finished;
+    /// <summary>摘要（禁止查反向候选）已完成的恢复，可以跨线程共用；与顶层缓存严格隔离。</summary>
+    private readonly ConcurrentDictionary<MethodRequest, MethodRecoveryResult> summaryFinished;
     /// <summary>本线程恢复中的方法（值为 null），以及依赖递归截断、只在本线程有效的结果。</summary>
     private readonly Dictionary<MethodRequest, MethodRecoveryResult?> summaries = [];
-    /// <summary>读到 <see cref="summaries"/> 的次数。一次恢复期间没有增加，结果才可以放进 <see cref="finished"/>。</summary>
+    /// <summary>读到 <see cref="summaries"/> 的次数。一次恢复期间没有增加，结果才可以放进缓存。</summary>
     private int cuts;
+    private int summaryDepth;
     private MethodEntries? entries;
 
-    public MethodDecompiler(ProgramFacts facts, ManagedTypes types, ConcurrentDictionary<MethodRequest, MethodRecoveryResult>? finished = null)
+    public MethodDecompiler(ProgramFacts facts, ManagedTypes types,
+        ConcurrentDictionary<MethodRequest, MethodRecoveryResult>? finished = null,
+        ConcurrentDictionary<MethodRequest, MethodRecoveryResult>? summaryFinished = null)
     {
         this.facts = facts;
         this.types = types;
         this.finished = finished ?? [];
+        this.summaryFinished = summaryFinished ?? [];
         lifter = new FunctionLifter(facts) { InlinesClosures = true };
         rewriter = new IdiomRewriter(facts) { RecordFilter = _ => false, RecoverUnusedInputs = true };
         abi = facts.Abi;
@@ -79,12 +85,22 @@ public sealed class MethodDecompiler
 
     private MethodRecoveryResult Reused(MethodRef method, ulong entry)
     {
+        var allowReferrers = summaryDepth == 0;
+        var cache = allowReferrers ? finished : summaryFinished;
         var request = new MethodRequest(method, entry, RecoveryMode.Instance);
-        if (finished.TryGetValue(request, out var known)) return known;
+        if (cache.TryGetValue(request, out var known)) return known;
         var before = cuts;
-        var result = Declaration(method, entry) ?? PlatformInvoke(method, entry) ?? Run(method, entry);
-        if (cuts == before) finished.TryAdd(request, result);
-        return result;
+        var savedDepth = summaryDepth;
+        try
+        {
+            var result = Declaration(method, entry) ?? PlatformInvoke(method, entry) ?? Run(method, entry, allowReferrers: allowReferrers);
+            if (cuts == before) cache.TryAdd(request, result);
+            return result;
+        }
+        finally
+        {
+            summaryDepth = savedDepth;
+        }
     }
 
     /// <summary>开放泛型的托管身份及当前入口提供的原生布局见证。</summary>
@@ -127,13 +143,13 @@ public sealed class MethodDecompiler
 
     // 发布约束只对本次输出有效，重证结果不能进入按原生入口复用的模板缓存。
     internal MethodRecoveryResult Reprove(MethodRecoveryResult original, IReadOnlyDictionary<MethodRef, ManagedBody> rejected) =>
-        SourceForm(Run(original.Method, original.Entry, rejected));
+        SourceForm(Run(original.Method, original.Entry, rejected, allowReferrers: summaryDepth == 0));
 
-    private MethodRecoveryResult Run(MethodRef method, ulong entry, IReadOnlyDictionary<MethodRef, ManagedBody>? rejected = null)
+    private MethodRecoveryResult Run(MethodRef method, ulong entry, IReadOnlyDictionary<MethodRef, ManagedBody>? rejected = null, bool allowReferrers = false)
     {
         List<PassStep>? passes = facts.Options.Diagnostics.PassHits ? [] : null;
         MethodRecoveryResult result = Analyze(method, entry, null, passes).TryGet(out var analysis, out var failure)
-            ? Lower(analysis, types, facts, Summary, Template, rejected) with { Rejections = Attribution(analysis.Idioms) }
+            ? Lower(analysis, types, facts, Summary, Template, rejected, allowReferrers: allowReferrers) with { Rejections = Attribution(analysis.Idioms) }
             : new(method, entry, null, [new(failure.Address, failure.Reason)]);
         return passes is null ? result : result with { Passes = passes };
     }
@@ -147,7 +163,7 @@ public sealed class MethodDecompiler
 
     internal static MethodRecoveryResult Lower(MethodAnalysis analysis, ManagedTypes types, ProgramFacts facts,
         Func<MethodRef, MethodRecoveryResult?> summary, Func<MethodRef, MethodRecoveryResult?> template,
-        IReadOnlyDictionary<MethodRef, ManagedBody>? rejected = null)
+        IReadOnlyDictionary<MethodRef, ManagedBody>? rejected = null, bool allowReferrers = false)
     {
         var oracle = new TypeOracle(types, facts, analysis.Method, analysis.Environment.Shape, analysis.Values, analysis.Memory);
         var uses = new TypeUseAnalysis(analysis, oracle).Run();
@@ -156,7 +172,7 @@ public sealed class MethodDecompiler
                 uses.State == TypeSolveState.Cycle ? "类型 φ 类型求解循环" : "类型 φ 类型求解超过预算")]);
         var referenced = analysis.Function.Blocks.SelectMany(b => b.Statements).SelectMany(ExprMap.Operands).SelectMany(ExprMap.Walk)
             .OfType<Symbol>().Where(s => s.Kind == SymbolKind.Method).Select(s => (MethodRef)s.Value).Distinct().ToArray();
-        var fields = new InlineEvidence(types, analysis.Method, summary, referenced);
+        var fields = new InlineEvidence(types, analysis.Method, summary, referenced, allowReferrers ? MemberReferrers.For(facts) : null);
         MethodRecoveryResult Attempt(MethodAnalysis input) =>
             Prove(input, oracle, uses, fields, new InlineProof(types, input.Method, template, fields, rejected));
         var pending = analysis.FoldedCalls.Where(p => p.Value.ConstructorInputs.Count > 0).ToArray();
@@ -282,17 +298,26 @@ public sealed class MethodDecompiler
             cuts++;
             return local;
         }
-        if (finished.TryGetValue(request, out var known)) return known;
+        if (summaryFinished.TryGetValue(request, out var known)) return known;
         summaries[request] = null;
         var before = cuts;
-        var result = Reused(method, entry);
-        if (cuts == before) summaries.Remove(request);
-        else summaries[request] = result;
-        return result;
+        summaryDepth++;
+        MethodRecoveryResult? result = null;
+        try
+        {
+            result = Reused(method, entry);
+            return result;
+        }
+        finally
+        {
+            summaryDepth--;
+            if (result is null || cuts == before) summaries.Remove(request);
+            else summaries[request] = result;
+        }
     }
 
     /// <summary>
-    /// 内联证明的模板：只取已完成、没有读到递归截断的结果。发布前另行核对所选定义体。
+    /// 内联证明的模板：只取已完成、没有读到递归截断的摘要结果。发布前另行核对所选定义体。
     /// 用了模板 B 的 A 若也已完成，B 必在 A 之前完成，因此模板的使用关系无环（写出的程序不会因证明而多出递归）。
     /// 读到递归中的方法照常记为截断。
     /// </summary>
@@ -300,7 +325,7 @@ public sealed class MethodDecompiler
     {
         if (Summary(method) is null) return null;
         var request = new MethodRequest(method, entries!.Of(method), RecoveryMode.Instance);
-        return finished.GetValueOrDefault(request);
+        return summaryFinished.GetValueOrDefault(request);
     }
 
     private static Func<Variable> FreshTemporaries(MachineFunction function)
