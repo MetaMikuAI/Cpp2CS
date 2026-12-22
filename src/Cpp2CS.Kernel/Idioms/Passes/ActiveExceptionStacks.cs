@@ -4,8 +4,8 @@ namespace Cpp2CS.Idioms;
 
 /// <summary>
 /// 函数里的活动异常栈（il2cpp::utils::ExceptionSupportStack）：异常对象的数组，后面紧跟 32 位的长度。进入 catch 时压入捕获到的异常，top() 读长度减一处。
-/// 识别只看写入的值：压入的都读自 __cxa_begin_catch 给出的包装。stackalloc 与 fixed 缓冲区里放不下对象引用，普通的栈上数组因此整类排除。
-/// 认定之后可以用它的类型推理：元素总是整个 8 字节读写；它和别的局部是各自独立的对象，指向别的局部的指针到不了它。
+/// 识别只看写入的值：压入的都读自 __cxa_begin_catch 给出的包装。stackalloc 与 fixed 缓冲区里放不下对象引用，不会认错；
+/// 结构体里相邻的几个引用字段也能按下标写入捕获到的异常，从写法上分不出来。因此传出去的地址按它能访问的范围判断，不凭“它是独立的对象”排除。
 /// </summary>
 internal sealed class ActiveExceptionStacks
 {
@@ -30,10 +30,14 @@ internal sealed class ActiveExceptionStacks
     private readonly HashSet<long> exposed = [];
     /// <summary>内容可能被读到的位置。</summary>
     private readonly HashSet<long> observed = [];
-    /// <summary>不会是异常栈元素的位置：放着长度，只有不足 8 字节的读写，或是调用的栈实参区。</summary>
+    /// <summary>不会是异常栈元素的位置：放着长度，或者只有不足 8 字节的读写。</summary>
     private readonly HashSet<long> foreign = [];
     /// <summary>已提升、又放得下异常对象的单元：对它们的写入已经是 SSA 值，在语句里看不见。</summary>
     private readonly List<Cell> hidden = [];
+    /// <summary>各块写过哪些这样的单元。没有人用的定义已经删去，只留下所在的块，块内的先后不可知。</summary>
+    private readonly Dictionary<Block, List<Cell>> unseen = [];
+    /// <summary>地址不是帧地址算式的读取：经合流、选择或内存得到的指针也可能指向这里。</summary>
+    private readonly List<Load> pointed = [];
     private readonly Dictionary<long, long> ends = [];
     private readonly Dictionary<long, bool> stacks = [];
     private readonly Dictionary<Source, bool> caught = [];
@@ -69,7 +73,26 @@ internal sealed class ActiveExceptionStacks
             if (cell.Size < 8) foreign.Add(cell.Start);
             else hidden.Add(cell);
         }
+        if (hidden.Count == 0) return;
+        foreach (var block in function.Blocks)
+            foreach (var statement in block.Statements)
+                if (statement is Define define) Note(block, define.Target);
+                else if (statement is Call call)
+                    foreach (var result in call.Defines.OfType<Variable>()) Note(block, result);
+        foreach (var (block, define) in function.Dead) Note(block, define.Target);
+
+        void Note(Block block, Variable target)
+        {
+            if (layout?.Of(target.Storage) is not { } cell || !hidden.Contains(cell)) return;
+            if (!unseen.TryGetValue(block, out var cells)) unseen[block] = cells = [];
+            cells.Add(cell);
+        }
     }
+
+    /// <summary>没有 catch 就没有异常栈，不必收集访问。</summary>
+    public static bool Possible(MachineFunction function) => function.Blocks.Any(b => b.Statements.Any(s => s is Call { Op.Kind: OpKind.BeginCatch }));
+
+    private FrameModel Model => model ??= new FrameModel(function, effects);
 
     // ---- 地址 ----
 
@@ -117,6 +140,7 @@ internal sealed class ActiveExceptionStacks
             if (At(load.Address) is not { } place)
             {
                 Expose(load.Address);
+                pointed.Add(load);
                 continue;
             }
             observed.Add(place.Root);
@@ -148,12 +172,7 @@ internal sealed class ActiveExceptionStacks
                 Expose(store.Value);
                 break;
             case Call call:
-                // 栈实参区从 SP 开始，写在那里的实参由调用读取。
-                if (call.StackPointer is FrameAddress top)
-                {
-                    observed.Add(top.Offset);
-                    foreign.Add(top.Offset);
-                }
+                // SP 不是传出去的地址，数组可以就在 SP 处。
                 foreach (var operand in ExprMap.Operands(call with { StackPointer = null })) Expose(operand);
                 break;
             default:
@@ -205,9 +224,6 @@ internal sealed class ActiveExceptionStacks
         foreach (var child in ExprMap.Children(expression)) Expose(child);
     }
 
-    /// <summary>有写入以 root 为基址，不论带不带下标。</summary>
-    public bool Written(long root) => writes.ContainsKey(root);
-
     /// <summary>按下标写入的各个基址。</summary>
     public IEnumerable<long> IndexedWrites => writes.Where(w => w.Value.Any(s => s.Varies)).Select(w => w.Key);
 
@@ -217,12 +233,20 @@ internal sealed class ActiveExceptionStacks
     /// <summary>[start, end) 内可能有已提升的元素。</summary>
     public bool Hidden(long start, long end) => hidden.Any(c => c.Start < end && start < c.End);
 
+    /// <summary>这个块里有对已提升的元素的写入。</summary>
+    public bool Unseen(Block block, long buffer) => unseen.TryGetValue(block, out var cells) && cells.Any(c => c.Start < End(buffer) && buffer < c.End);
+
     /// <summary>
-    /// 数组的内容还可能被读到：读取盖住它的起点，带下标的读取以它为基址，或者地址传了出去。
-    /// top() 的下标是长度减一，基址可能折叠到更低的地址。
+    /// 数组的内容还可能被读到：读取盖住它的起点，带下标的读取以它为基址，或者有地址传了出去。
+    /// top() 的下标是长度减一，基址可能折叠到更低的地址。从下方传出的地址看它能访问到哪里。
     /// </summary>
-    public bool Observed(long buffer) => Exposed(buffer, buffer + 8) || reads.Any(r => r.Start <= buffer && buffer < r.Start + r.Bytes)
-        || indexedReads.Any(r => r >= buffer - 16 && r <= buffer);
+    public bool Observed(long buffer)
+    {
+        if (Exposed(buffer, buffer + 8) || reads.Any(r => r.Start <= buffer && buffer < r.Start + r.Bytes)
+            || indexedReads.Any(r => r >= buffer - 16 && r <= buffer)) return true;
+        var bytes = Bytes(buffer, Above(buffer));
+        return Model.ReadIndirectly(buffer, bytes) || pointed.Any(load => Model.Reads(load, buffer, bytes));
+    }
 
     /// <summary>数组起点之上第一个内容可能被读到的位置。</summary>
     public long Above(long buffer) => Next(observed, buffer);
@@ -241,21 +265,82 @@ internal sealed class ActiveExceptionStacks
         return positions.Where(p => p > buffer && p < ceiling).DefaultIfEmpty(ceiling).Min();
     }
 
-    /// <summary>语句可能改写异常栈的元素。压入的下标就是长度，基址最多折叠到低一格的地址。</summary>
-    public bool MayWrite(Stmt statement, long buffer) => statement is Store store && At(store.Target) is { } target
-        && target.Root < End(buffer) && (target.Varies ? target.Root >= buffer - 8 : target.Root + store.Value.Width / 8 > buffer);
+    private static int Bytes(long start, long end) => (int)Math.Min(end - start, int.MaxValue);
+
+    /// <summary>
+    /// 语句可能改写异常栈的元素；给出下标时，只问这个下标的元素。压入的下标就是长度，基址最多折叠到低一格的地址。
+    /// 已提升的元素的写入不在这里，见 <see cref="Unseen"/>。
+    /// </summary>
+    public bool MayWrite(Stmt statement, long buffer, Expr? index = null) => statement switch
+    {
+        Store store when At(store.Target) is { } target => target.Root < End(buffer)
+            && (target.Varies ? target.Root >= buffer - 8 && !(index is not null && Apart(store, target, buffer, index)) : target.Root + store.Value.Width / 8 > buffer),
+        // 经别的指针写入和调用，只能通过传出去的地址到达这里。
+        Store or Call or Opaque => Model.MayWrite(statement, buffer, Bytes(buffer, End(buffer))),
+        OrderedAccess { Stored: not null } => Model.Escaped(buffer, Bytes(buffer, End(buffer))),
+        _ => false,
+    };
+
+    /// <summary>这块固定偏移的内存可能被语句改写。</summary>
+    public bool MayOverwrite(Stmt statement, long offset, int bytes) => Model.MayWrite(statement, offset, bytes);
+
+    /// <summary>写入的是另一个元素：两个下标是同一个变量加上不同的常量。</summary>
+    private bool Apart(Store store, Place target, long buffer, Expr index) => target.Index is { } written && store.Value.Width <= 64 && (target.Root - buffer) % 8 == 0
+        && Split(Expand(written)) is var (left, shift) && Split(Expand(index)) is var (right, offset)
+        && left == right && unchecked(shift + (uint)((target.Root - buffer) / 8)) != offset;
+
+    /// <summary>下标拆成变量加常量，只算低 32 位：长度是 32 位的，扩展、截断和加减都不影响这一段。</summary>
+    private static (Variable Base, uint Offset)? Split(Expr index)
+    {
+        var offset = 0u;
+        while (true)
+            switch (index)
+            {
+                case Ir.Convert { Kind: ConvKind.SignExtend or ConvKind.ZeroExtend or ConvKind.Truncate, Width: >= 32, Operand: { Width: >= 32 } operand }:
+                    index = operand;
+                    break;
+                case Binary { Op: BinOp.Add, Width: >= 32, Right: Const added } sum:
+                    offset = unchecked(offset + (uint)added.Value);
+                    index = sum.Left;
+                    break;
+                case Binary { Op: BinOp.Sub, Width: >= 32, Right: Const removed } difference:
+                    offset = unchecked(offset - (uint)removed.Value);
+                    index = difference.Left;
+                    break;
+                case Use { Width: >= 32 } use:
+                    return (use.Variable, offset);
+                default:
+                    return null;
+            }
+    }
+
+    // ---- 基址 ----
+
+    /// <summary>读取以 root 为基址时，它读的是从哪里开始的异常栈，变量部分还要加上多少才是下标：top() 的减一可能折叠进基址。</summary>
+    public (long Buffer, int Initial)? Base(long root)
+    {
+        if (Holds(root)) return (root, 0);
+        return Holds(root + 8) ? (root + 8, -1) : null;
+    }
+
+    /// <summary>
+    /// 下标为 -1 时读的是空栈，内容未定义。减一折叠进基址、下面一格又有写入时不成立：
+    /// 那里可能是别的局部，也可能是下标带偏移的另一种数组的第一个元素，分不出来。
+    /// </summary>
+    public bool Vacant(long buffer, int initial) => initial == 0 || !writes.ContainsKey(buffer - 8);
 
     // ---- 来历 ----
 
     /// <summary>
-    /// 从 buffer 开始的是异常栈：写进它的除了清零都是捕获到的异常，而且确实压入过。
-    /// 带下标的压入已经定下这段栈的用途；没有带下标的压入时，固定槽上的写入也要全部符合，否则那里可能是别的局部。
+    /// 从 buffer 开始的是异常栈：压入的都是捕获到的异常，而且确实压入过。
+    /// 带下标的写入都算压入，写常量的也算：清零只写固定槽，按下标写常量的是另一个数组，只是位移并进基址之后碰巧落在这里。
+    /// 有带下标的压入就定下了这段栈的用途；没有时，固定槽上清零以外的写入要全部符合，否则那里可能是别的局部。
     /// </summary>
     public bool Holds(long buffer)
     {
         if (stacks.TryGetValue(buffer, out var known)) return known;
-        var pushes = writes.GetValueOrDefault(buffer)?.Where(w => w.Store.Value is not Const).ToArray() ?? [];
-        if (pushes.Any(w => w.Varies)) pushes = pushes.Where(w => w.Varies).ToArray();
+        var stored = writes.GetValueOrDefault(buffer) ?? [];
+        var pushes = stored.Any(w => w.Varies) ? stored.Where(w => w.Varies).ToArray() : stored.Where(w => w.Store.Value is not Const).ToArray();
         return stacks[buffer] = pushes.Length > 0 && pushes.All(w => Direct(w.Store.Value, false) is { } source && Caught(source));
     }
 
@@ -333,8 +418,7 @@ internal sealed class ActiveExceptionStacks
     /// <summary>经栈槽暂存或合流的值：到达读取的写入就是它的来源。</summary>
     private Source[]? Spilled(Block block, Source loaded, long slot)
     {
-        model ??= new FrameModel(function, effects);
-        var reach = model.Reach(block, block.Statements.FindIndex(s => s is Define define && define.Target == loaded.Variable), slot, 8);
+        var reach = Model.Reach(block, block.Statements.FindIndex(s => s is Define define && define.Target == loaded.Variable), slot, 8);
         var saved = reach.Stores.Select(s => Direct(s.Value, loaded.Wrapper)).OfType<Source>().ToArray();
         return reach.Complete && saved.Length == reach.Stores.Count ? saved : null;
     }

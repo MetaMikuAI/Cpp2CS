@@ -297,7 +297,7 @@ internal static class ArchitectureChecks
             var push = new Store(8, Slot(-32, length ? new Ir.Convert(ConvKind.SignExtend, new Load(new FrameAddress(readAt), 32), 64) : new Use(V(0), 64)), new Use(V(1), 64));
             var read = new Define(12, V(2), new Load(new FrameAddress(readAt), 64));
             var entry = new Block(0) { Statements = [new Jump(0, 8)] };
-            var body = new Block(8) { IsLandingPad = true, Statements = [.. caught ? Catch(V(1)) : [], push, read, new Return(16)] };
+            var body = new Block(8) { IsLandingPad = true, Statements = [.. Catch(caught ? V(1) : V(6)), push, read, new Return(16)] };
             MachineFunction.AddEdge(entry, body);
             var function = new MachineFunction { Entry = 0, Range = new(0, 20, CodeRegion.Managed, default), Blocks = [entry, body] };
             ExceptionStackValues.Run(function, effects);

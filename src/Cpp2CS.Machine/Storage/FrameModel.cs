@@ -146,6 +146,10 @@ public sealed class FrameModel
                 yield return (range.Offset, range.Size < 0 ? Ceiling(range.Offset) : range.Offset + range.Size);
     }
 
+    /// <summary>这段内存的地址已逃逸，或某次调用经指针实参读取它。</summary>
+    internal bool ReadIndirectly(long offset, int bytes) => Escaped(offset, bytes)
+        || ranges.Values.Any(used => used.Any(r => (r.Access & MemoryAccess.Read) != 0 && Overlaps(r.Offset, r.Size < 0 ? null : r.Size, offset, bytes)));
+
     private bool ReadsDirectly(Stmt statement, long offset, int bytes)
     {
         foreach (var load in ExprMap.Operands(statement).SelectMany(ExprMap.Walk).OfType<Load>())
@@ -153,7 +157,8 @@ public sealed class FrameModel
         return false;
     }
 
-    private bool Reads(Load load, long offset, int bytes) =>
+    /// <summary>读取可能碰到这段内存；指向不明的地址按可能算。</summary>
+    internal bool Reads(Load load, long offset, int bytes) =>
         Unknown(load.Address) || Points(load.Address).Any(at => at < offset + bytes && offset < at + load.Width / 8)
         || IndexedRoots(load.Address).Any(root => IndexedOverlaps(root, null, offset, bytes));
 
@@ -283,6 +288,9 @@ public sealed class FrameModel
         }
         return true;
     }
+
+    /// <summary>语句可能改写这段内存：直接写入，或调用经指针实参与已逃逸的地址写入。</summary>
+    internal bool MayWrite(Stmt statement, long offset, int bytes) => Kill(statement, offset, bytes, out _);
 
     private bool Kill(Stmt statement, long offset, int bytes, out Store? definite)
     {
