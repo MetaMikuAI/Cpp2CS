@@ -177,6 +177,7 @@ internal static class ExternCallChecks
         InternalCallRejectCases(check, fixture);
         PlatformInvokeCases(check, fixture);
         PartialRegisterMetadataGuardCases(check, fixture);
+        DominatingEqualityGuardCases(check, fixture);
     }
 
     private static void InternalCallDeclarationCases(Assertions check, ModelFixture fixture)
@@ -674,6 +675,266 @@ internal static class ExternCallChecks
             AddTwoWayBranch(m, bs, new TestFlags(ef, FlagCondition.Mi));
         });
         check.True(!new IdiomState(new IdiomRewriter(extraFacts), explicitFlagsFn).OnceGuards(), "反例：合流值经 0 宽度 ExplicitFlags 表达式读取时不得折叠");
+    }
+
+    private static void DominatingEqualityGuardCases(Assertions check, ModelFixture fixture)
+    {
+        const ulong initHelper = 0x4500;
+        const ulong classInitHelper = 0x4540;
+        const ulong flag = 0x600;
+        const ulong usageSlot = 0x700;
+        var image = TestImage("Tests.ExternOwner::Target(System.Int32)", writableAddress: flag);
+        var model = Copy(fixture.Model, image);
+        var helpers = new HelperDirectory(new Dictionary<ulong, RuntimeHelper>
+        {
+            [initHelper] = new RuntimeHelper(initHelper, HelperKind.InitMetadata, null, "test", 1),
+            [classInitHelper] = new RuntimeHelper(classInitHelper, HelperKind.ClassInit, null, "class", 1),
+        });
+        var usages = new UsageSlots
+        {
+            Slots = new Dictionary<ulong, UsageSlot>
+            {
+                [usageSlot] = new(usageSlot, new Usage(UsageKind.StringLiteral, 1, "s0"), 0, 0),
+            },
+            UnreferencedDecodable = new Dictionary<ulong, Usage>(),
+            SlotAddressBeforeCall = new Dictionary<ulong, int>(),
+        };
+        var facts = Facts(model, image, helpers, usages: usages);
+        var classRef = new DefinitionRef(fixture.Owner, []);
+        var cctorOffset = (ulong)facts.RuntimeLayout.ClassCctorFinishedOrNoCctor;
+
+        static MachineFunction MakeGraph(List<Block> blocks, params (Block From, Block To)[] edges)
+        {
+            var end = blocks.Max(b => b.End);
+            var fn = new MachineFunction { Entry = blocks[0].Start, Range = new(blocks[0].Start, end, CodeRegion.Managed, default), Blocks = blocks };
+            foreach (var (from, to) in edges) MachineFunction.AddEdge(from, to);
+            fn.Renumber();
+            return fn;
+        }
+
+        void AddMetaGuard(Block head, Block slow, Block merge, Expr cmpOther, Expr storeValue)
+        {
+            var flagLoad = new Load(Expr.C(flag, 64), 8);
+            head.Statements.Add(new Branch(head.Start + 8, new Compare(Cond.Ne, flagLoad, cmpOther), merge.Start, slow.Start));
+            slow.Statements.Add(new Call(slow.Start, CallKind.Direct, Expr.C(initHelper, 64)) { Arguments = [Expr.C(usageSlot, 64)] });
+            slow.Statements.Add(new Store(slow.Start + 4, Expr.C(flag, 64), storeValue));
+            slow.Statements.Add(new Jump(slow.Start + 8, merge.Start));
+            merge.Statements.Add(new Return(merge.Start));
+        }
+
+        // 1. 正例：唯一前驱 + 支配 + 8 位对 8 位（等于 0），以及 32 位等于 1 对低 8 位（写入 1）。
+        {
+            var entry = new Block(0x100) { End = 0x110 };
+            var head = new Block(0x110) { End = 0x120 };
+            var other = new Block(0x120) { End = 0x130 };
+            var slow = new Block(0x130) { End = 0x140 };
+            var merge = new Block(0x140) { End = 0x150 };
+            var v = new Variable(Storage.Gpr(0), 1);
+            entry.Statements.Add(new Branch(0x108, new Compare(Cond.Ne, new Use(v, 8), Expr.C(0, 8)), other.Start, head.Start));
+            other.Statements.Add(new Return(0x120));
+            AddMetaGuard(head, slow, merge, new Use(v, 8), Expr.C(1, 8));
+            var fn = MakeGraph([entry, other, head, slow, merge], (entry, other), (entry, head), (head, merge), (head, slow), (slow, merge));
+            var eq = DominatingEqualities.TryCreate(fn)!;
+            check.True(eq.TryConstant(new Use(v, 8), head, out var c0) && c0 == 0, "查询正例：唯一前驱支配边上的低 8 位等于 0");
+            check.True(!eq.TryConstant(new Use(v, 32), head, out _), "查询反例：只证明低 8 位时读 32 位不适用");
+            check.True(!eq.TryConstant(new Binary(BinOp.Add, new Use(v, 8), Expr.C(1, 8), 8), head, out _), "查询反例：经过运算后不适用");
+            check.True(new IdiomState(new IdiomRewriter(facts), fn).OnceGuards(), "守卫正例：支配边证明低 8 位为 0 时折叠元数据守卫");
+        }
+
+        // 2. 正例：32 位等于 1，写回低 8 位为 1；反例：证明等于 1 但比较需要 0；证明等于 0 但写回需要 1。
+        {
+            var entry = new Block(0x100) { End = 0x110 };
+            var head = new Block(0x110) { End = 0x120 };
+            var other = new Block(0x120) { End = 0x130 };
+            var slow = new Block(0x130) { End = 0x140 };
+            var merge = new Block(0x140) { End = 0x150 };
+            var v = new Variable(Storage.Gpr(1), 1);
+            entry.Statements.Add(new Branch(0x108, new Compare(Cond.Ne, new Use(v, 32), Expr.C(1, 32)), other.Start, head.Start));
+            other.Statements.Add(new Return(0x120));
+            AddMetaGuard(head, slow, merge, Expr.C(0, 8), new Use(v, 8));
+            var fn = MakeGraph([entry, other, head, slow, merge], (entry, other), (entry, head), (head, merge), (head, slow), (slow, merge));
+            var eq = DominatingEqualities.TryCreate(fn)!;
+            check.True(eq.TryConstant(new Use(v, 8), slow, out var c1) && c1 == 1, "查询正例：证明 32 位等于 1 时子位段低 8 位等于 1");
+            check.True(new IdiomState(new IdiomRewriter(facts), fn).OnceGuards(), "守卫正例：支配边证明写回守卫的值为 1 时折叠");
+
+            var wrongCmpHead = new Block(0x110) { End = 0x120 };
+            var wrongCmpSlow = new Block(0x130) { End = 0x140 };
+            var wrongCmpMerge = new Block(0x140) { End = 0x150 };
+            var wrongCmpEntry = new Block(0x100) { End = 0x110 };
+            var wrongCmpOther = new Block(0x120) { End = 0x130 };
+            wrongCmpEntry.Statements.Add(new Branch(0x108, new Compare(Cond.Ne, new Use(v, 32), Expr.C(1, 32)), wrongCmpOther.Start, wrongCmpHead.Start));
+            wrongCmpOther.Statements.Add(new Return(0x120));
+            AddMetaGuard(wrongCmpHead, wrongCmpSlow, wrongCmpMerge, new Use(v, 8), Expr.C(1, 8));
+            var wrongCmpFn = MakeGraph([wrongCmpEntry, wrongCmpOther, wrongCmpHead, wrongCmpSlow, wrongCmpMerge],
+                (wrongCmpEntry, wrongCmpOther), (wrongCmpEntry, wrongCmpHead), (wrongCmpHead, wrongCmpMerge), (wrongCmpHead, wrongCmpSlow), (wrongCmpSlow, wrongCmpMerge));
+            check.True(!new IdiomState(new IdiomRewriter(facts), wrongCmpFn).OnceGuards(), "守卫反例：证明等于 1 时不得当作比较值 0 折叠");
+
+            var wrongStoreHead = new Block(0x110) { End = 0x120 };
+            var wrongStoreSlow = new Block(0x130) { End = 0x140 };
+            var wrongStoreMerge = new Block(0x140) { End = 0x150 };
+            var wrongStoreEntry = new Block(0x100) { End = 0x110 };
+            var wrongStoreOther = new Block(0x120) { End = 0x130 };
+            wrongStoreEntry.Statements.Add(new Branch(0x108, new Compare(Cond.Ne, new Use(v, 32), Expr.C(0, 32)), wrongStoreOther.Start, wrongStoreHead.Start));
+            wrongStoreOther.Statements.Add(new Return(0x120));
+            AddMetaGuard(wrongStoreHead, wrongStoreSlow, wrongStoreMerge, Expr.C(0, 8), new Use(v, 8));
+            var wrongStoreFn = MakeGraph([wrongStoreEntry, wrongStoreOther, wrongStoreHead, wrongStoreSlow, wrongStoreMerge],
+                (wrongStoreEntry, wrongStoreOther), (wrongStoreEntry, wrongStoreHead), (wrongStoreHead, wrongStoreMerge), (wrongStoreHead, wrongStoreSlow), (wrongStoreSlow, wrongStoreMerge));
+            check.True(!new IdiomState(new IdiomRewriter(facts), wrongStoreFn).OnceGuards(), "守卫反例：证明等于 0 时不得当作写回值 1 折叠");
+        }
+
+        // 3. 反例：目的块有两个前驱；使用点不被目的块支配；同分支两出口相同。
+        {
+            var entry = new Block(0x100) { End = 0x110 };
+            var alt = new Block(0x110) { End = 0x120 };
+            var head = new Block(0x120) { End = 0x130 };
+            var slow = new Block(0x130) { End = 0x140 };
+            var merge = new Block(0x140) { End = 0x150 };
+            var v = new Variable(Storage.Gpr(0), 1);
+            entry.Statements.Add(new Branch(0x108, new Compare(Cond.Eq, new Use(v, 8), Expr.C(0, 8)), head.Start, alt.Start));
+            alt.Statements.Add(new Jump(0x114, head.Start));
+            AddMetaGuard(head, slow, merge, new Use(v, 8), Expr.C(1, 8));
+            var twoPredFn = MakeGraph([entry, alt, head, slow, merge], (entry, head), (entry, alt), (alt, head), (head, merge), (head, slow), (slow, merge));
+            check.True(!DominatingEqualities.TryCreate(twoPredFn)!.TryConstant(new Use(v, 8), head, out _), "查询反例：目的块有两个前驱时不成立");
+            check.True(!new IdiomState(new IdiomRewriter(facts), twoPredFn).OnceGuards(), "守卫反例：目的块有两个前驱时不得折叠");
+
+            var ndEntry = new Block(0x100) { End = 0x110 };
+            var ndScope = new Block(0x110) { End = 0x120 };
+            var ndAlt = new Block(0x120) { End = 0x130 };
+            var ndHead = new Block(0x130) { End = 0x140 };
+            var ndSlow = new Block(0x140) { End = 0x150 };
+            var ndMerge = new Block(0x150) { End = 0x160 };
+            ndEntry.Statements.Add(new Branch(0x108, new Compare(Cond.Eq, new Use(v, 8), Expr.C(0, 8)), ndScope.Start, ndAlt.Start));
+            ndScope.Statements.Add(new Jump(0x114, ndHead.Start));
+            ndAlt.Statements.Add(new Jump(0x124, ndHead.Start));
+            AddMetaGuard(ndHead, ndSlow, ndMerge, new Use(v, 8), Expr.C(1, 8));
+            var nonDomFn = MakeGraph([ndEntry, ndScope, ndAlt, ndHead, ndSlow, ndMerge],
+                (ndEntry, ndScope), (ndEntry, ndAlt), (ndScope, ndHead), (ndAlt, ndHead), (ndHead, ndMerge), (ndHead, ndSlow), (ndSlow, ndMerge));
+            check.True(!DominatingEqualities.TryCreate(nonDomFn)!.TryConstant(new Use(v, 8), ndHead, out _), "查询反例：使用点不被目的块支配时不成立");
+            check.True(!new IdiomState(new IdiomRewriter(facts), nonDomFn).OnceGuards(), "守卫反例：使用点不被目的块支配时不得折叠");
+
+            var sameEntry = new Block(0x100) { End = 0x110 };
+            var sameHead = new Block(0x110) { End = 0x120 };
+            var sameSlow = new Block(0x120) { End = 0x130 };
+            var sameMerge = new Block(0x130) { End = 0x140 };
+            sameEntry.Statements.Add(new Branch(0x108, new Compare(Cond.Eq, new Use(v, 8), Expr.C(0, 8)), sameHead.Start, sameHead.Start));
+            AddMetaGuard(sameHead, sameSlow, sameMerge, new Use(v, 8), Expr.C(1, 8));
+            var sameTargetFn = MakeGraph([sameEntry, sameHead, sameSlow, sameMerge],
+                (sameEntry, sameHead), (sameHead, sameMerge), (sameHead, sameSlow), (sameSlow, sameMerge));
+            check.True(!DominatingEqualities.TryCreate(sameTargetFn)!.TryConstant(new Use(v, 8), sameHead, out _), "查询反例：同分支两目的块相同时不成立");
+        }
+
+        // 4. 反例：读的是合流出来的另一个变量；循环回边经 φ 换新值。
+        {
+            var entry = new Block(0x100) { End = 0x110 };
+            var left = new Block(0x110) { End = 0x120 };
+            var right = new Block(0x120) { End = 0x130 };
+            var head = new Block(0x130) { End = 0x140 };
+            var slow = new Block(0x140) { End = 0x150 };
+            var merge = new Block(0x150) { End = 0x160 };
+            var v1 = new Variable(Storage.Gpr(0), 1);
+            var v2 = new Variable(Storage.Gpr(0), 2);
+            var vp = new Variable(Storage.Gpr(0), 3);
+            entry.Statements.Add(new Branch(0x108, new Compare(Cond.Eq, new Use(v1, 8), Expr.C(0, 8)), left.Start, right.Start));
+            left.Statements.Add(new Jump(0x114, head.Start));
+            right.Statements.Add(new Jump(0x124, head.Start));
+            head.Statements.Add(new Phi(0x130, vp, [v1, v2]));
+            AddMetaGuard(head, slow, merge, new Use(vp, 8), Expr.C(1, 8));
+            var phiFn = MakeGraph([entry, left, right, head, slow, merge],
+                (entry, left), (entry, right), (left, head), (right, head), (head, merge), (head, slow), (slow, merge));
+            check.True(!DominatingEqualities.TryCreate(phiFn)!.TryConstant(new Use(vp, 8), head, out _), "查询反例：合流新变量不继承分支事实");
+            check.True(!new IdiomState(new IdiomRewriter(facts), phiFn).OnceGuards(), "守卫反例：比较对象是合流新变量时不得折叠");
+
+            var lEntry = new Block(0x100) { End = 0x110 };
+            var lInit = new Block(0x110) { End = 0x120 };
+            var lOther = new Block(0x120) { End = 0x130 };
+            var lHead = new Block(0x130) { End = 0x140 };
+            var lSlow = new Block(0x140) { End = 0x150 };
+            var lMerge = new Block(0x150) { End = 0x160 };
+            var l0 = new Variable(Storage.Gpr(2), 1);
+            var lNext = new Variable(Storage.Gpr(2), 2);
+            var lPhi = new Variable(Storage.Gpr(2), 3);
+            lEntry.Statements.Add(new Branch(0x108, new Compare(Cond.Eq, new Use(l0, 8), Expr.C(0, 8)), lInit.Start, lOther.Start));
+            lOther.Statements.Add(new Return(0x120));
+            lInit.Statements.Add(new Jump(0x114, lHead.Start));
+            lHead.Statements.Add(new Phi(0x130, lPhi, [l0, lNext]));
+            var lLoad = new Load(Expr.C(flag, 64), 8);
+            lHead.Statements.Add(new Branch(0x138, new Compare(Cond.Ne, lLoad, new Use(lPhi, 8)), lMerge.Start, lSlow.Start));
+            lSlow.Statements.Add(new Call(0x140, CallKind.Direct, Expr.C(initHelper, 64)) { Arguments = [Expr.C(usageSlot, 64)] });
+            lSlow.Statements.Add(new Store(0x144, Expr.C(flag, 64), Expr.C(1, 8)));
+            lSlow.Statements.Add(new Jump(0x148, lMerge.Start));
+            lMerge.Statements.Add(new Define(0x150, lNext, new Binary(BinOp.Add, new Use(lPhi, 8), Expr.C(1, 8), 8)));
+            lMerge.Statements.Add(new Branch(0x158, new Compare(Cond.Ult, new Use(lNext, 8), Expr.C(4, 8)), lHead.Start, lOther.Start));
+            var loopFn = MakeGraph([lEntry, lOther, lInit, lHead, lSlow, lMerge],
+                (lEntry, lInit), (lEntry, lOther), (lInit, lHead), (lHead, lMerge), (lHead, lSlow), (lSlow, lMerge), (lMerge, lHead), (lMerge, lOther));
+            check.True(!DominatingEqualities.TryCreate(loopFn)!.TryConstant(new Use(lPhi, 8), lHead, out _), "查询反例：循环回边经 φ 换新值时不成立");
+            check.True(!new IdiomState(new IdiomRewriter(facts), loopFn).OnceGuards(), "守卫反例：循环内经 φ 换新值时不得折叠");
+        }
+
+        // 5. 否定条件：取对的边成立，取错的边拒绝。
+        {
+            var entry = new Block(0x100) { End = 0x110 };
+            var ok = new Block(0x110) { End = 0x120 };
+            var bad = new Block(0x120) { End = 0x130 };
+            var okSlow = new Block(0x130) { End = 0x140 };
+            var okMerge = new Block(0x140) { End = 0x150 };
+            var v = new Variable(Storage.Gpr(0), 1);
+            entry.Statements.Add(new Branch(0x108, new Not(new Compare(Cond.Eq, new Use(v, 8), Expr.C(0, 8))), bad.Start, ok.Start));
+            bad.Statements.Add(new Return(0x120));
+            AddMetaGuard(ok, okSlow, okMerge, new Use(v, 8), Expr.C(1, 8));
+            var okFn = MakeGraph([entry, bad, ok, okSlow, okMerge], (entry, bad), (entry, ok), (ok, okMerge), (ok, okSlow), (okSlow, okMerge));
+            var eq = DominatingEqualities.TryCreate(okFn)!;
+            check.True(eq.TryConstant(new Use(v, 8), ok, out var val) && val == 0, "查询正例：否定条件在假边上成立");
+            check.True(!eq.TryConstant(new Use(v, 8), bad, out _), "查询反例：否定条件在真边上不成立");
+            check.True(new IdiomState(new IdiomRewriter(facts), okFn).OnceGuards(), "守卫正例：否定条件取对边时折叠");
+
+            var bEntry = new Block(0x100) { End = 0x110 };
+            var bOk = new Block(0x110) { End = 0x120 };
+            var bBad = new Block(0x120) { End = 0x130 };
+            var bSlow = new Block(0x130) { End = 0x140 };
+            var bMerge = new Block(0x140) { End = 0x150 };
+            bEntry.Statements.Add(new Branch(0x108, new Not(new Compare(Cond.Eq, new Use(v, 8), Expr.C(0, 8))), bBad.Start, bOk.Start));
+            bOk.Statements.Add(new Return(0x110));
+            AddMetaGuard(bBad, bSlow, bMerge, new Use(v, 8), Expr.C(1, 8));
+            var badFn = MakeGraph([bEntry, bBad, bOk, bSlow, bMerge], (bEntry, bBad), (bEntry, bOk), (bBad, bMerge), (bBad, bSlow), (bSlow, bMerge));
+            check.True(!new IdiomState(new IdiomRewriter(facts), badFn).OnceGuards(), "守卫反例：否定条件取错边时不得折叠");
+        }
+
+        // 6. 类构造守卫：32 位对 32 位成立；只证明低 8 位时 32 位拒绝；多重定义变量拒绝。
+        {
+            MachineFunction BuildCctorGuard(int provedWidth)
+            {
+                var entry = new Block(0x100) { End = 0x110 };
+                var other = new Block(0x110) { End = 0x120 };
+                var head = new Block(0x120) { End = 0x130 };
+                var slow = new Block(0x130) { End = 0x140 };
+                var merge = new Block(0x140) { End = 0x150 };
+                var v = new Variable(Storage.Gpr(0), 1);
+                entry.Statements.Add(new Branch(0x108, new Compare(Cond.Ne, new Use(v, provedWidth), Expr.C(0, provedWidth)), other.Start, head.Start));
+                other.Statements.Add(new Return(0x110));
+                var cctorLoad = new Load(new Binary(BinOp.Add, new Symbol(SymbolKind.Class, classRef), Expr.C(cctorOffset, 64), 64), 32);
+                head.Statements.Add(new Branch(0x128, new Compare(Cond.Ne, cctorLoad, new Use(v, 32)), merge.Start, slow.Start));
+                slow.Statements.Add(new Call(0x130, CallKind.Direct, Expr.C(classInitHelper, 64)) { Arguments = [new Symbol(SymbolKind.Class, classRef)] });
+                slow.Statements.Add(new Jump(0x138, merge.Start));
+                merge.Statements.Add(new Return(0x140));
+                return MakeGraph([entry, other, head, slow, merge], (entry, other), (entry, head), (head, merge), (head, slow), (slow, merge));
+            }
+            check.True(new IdiomState(new IdiomRewriter(facts), BuildCctorGuard(32)).OnceGuards(), "类构造守卫正例：支配边证明 32 位为 0 时折叠");
+            check.True(!new IdiomState(new IdiomRewriter(facts), BuildCctorGuard(8)).OnceGuards(), "类构造守卫反例：只证明低 8 位为 0 时 32 位比较不得折叠");
+
+            var dupEntry = new Block(0x100) { End = 0x110 };
+            var dupOther = new Block(0x110) { End = 0x120 };
+            var dupHead = new Block(0x120) { End = 0x130 };
+            var dupSlow = new Block(0x130) { End = 0x140 };
+            var dupMerge = new Block(0x140) { End = 0x150 };
+            var dupV = new Variable(Storage.Gpr(0), 1);
+            dupEntry.Statements.Add(new Define(0x100, dupV, Expr.C(0, 64)));
+            dupEntry.Statements.Add(new Branch(0x108, new Compare(Cond.Ne, new Use(dupV, 8), Expr.C(0, 8)), dupOther.Start, dupHead.Start));
+            dupOther.Statements.Add(new Return(0x110));
+            dupHead.Statements.Add(new Define(0x120, dupV, Expr.C(5, 64)));
+            AddMetaGuard(dupHead, dupSlow, dupMerge, new Use(dupV, 8), Expr.C(1, 8));
+            var dupFn = MakeGraph([dupEntry, dupOther, dupHead, dupSlow, dupMerge], (dupEntry, dupOther), (dupEntry, dupHead), (dupHead, dupMerge), (dupHead, dupSlow), (dupSlow, dupMerge));
+            check.True(!DominatingEqualities.TryCreate(dupFn)!.TryConstant(new Use(dupV, 8), dupHead, out _), "查询反例：多重定义变量不成立");
+        }
     }
 
     private static ProgramFacts Facts(ProgramModel model, ImageDocument image, IHelperDirectory? helpers = null, PInvokeCacheSlots? pInvokes = null, UsageSlots? usages = null)
