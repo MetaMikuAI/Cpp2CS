@@ -814,7 +814,7 @@ public sealed partial class TypeOracle
         MachineSignature candSig,
         IReadOnlyList<Sym> inputs,
         HashSet<Storage> liveResultRegs,
-        IReadOnlyList<TypeRef> observedResultTypes,
+        IReadOnlyList<ResultUse> observedResultTypes,
         bool resultDereferenced,
         Dictionary<Storage, int> maxObservedReadBits,
         bool allSameDefinition,
@@ -1731,7 +1731,7 @@ public sealed partial class TypeOracle
         MethodRef candidate,
         MachineSignature candSig,
         HashSet<Storage> liveResultRegs,
-        IReadOnlyList<TypeRef> observedResultTypes,
+        IReadOnlyList<ResultUse> observedResultTypes,
         bool resultDereferenced,
         Dictionary<Storage, int> maxObservedReadBits)
     {
@@ -1772,7 +1772,9 @@ public sealed partial class TypeOracle
         if (candDefinedBits is { } definedBits && !CoversReturnReads(candSig, definedBits, maxObservedReadBits))
             return false;
 
-        if (resultDereferenced)
+        // 经缓冲区返回时，返回的指针指向结果本身：经它的读写按结果的布局核对，不要求返回类型是引用。
+        var buffered = candSig.Return is { Transfer: Transfer.ResultBuffer };
+        if (resultDereferenced && !buffered)
         {
             if (candIsVoid) return false;
             var retKind = types.Kind(candRet);
@@ -1785,16 +1787,42 @@ public sealed partial class TypeOracle
             }
         }
 
-        foreach (var expectedUse in observedResultTypes)
+        foreach (var use in observedResultTypes)
         {
+            if (use.Buffered)
+            {
+                if (buffered && (use.Bit + use.Width > candSig.Return!.Size * 8 || use.Type is not null && !MatchesAt(candRet, use.Bit, use.Type))) return false;
+                continue;
+            }
             if (candIsVoid) return false;
-            if (!AreValueTypesCompatible(candRet, expectedUse, allowStructScalarCoercion: true))
-                return false;
+            if (use.Type is not { } expectedUse) continue;
+            var piece = candSig.Return is { Transfer: Transfer.Value } value ? value.Pieces.FirstOrDefault(p => p.Register == use.Register) : null;
+            if (!MatchesAt(candRet, (piece?.Offset ?? 0) * 8 + use.Bit, expectedUse)) return false;
             if (candDefinedBits is { } cBits && ScalarIntegerBits(expectedUse) is { } useBits && cBits < useBits)
                 return false;
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// 返回值的一处用途：结果寄存器 Register 的第 Bit 位起的 Width 位按 Type 使用，类型不明时为 null。
+    /// Buffered 时说的是返回的指针所指的内存，Bit 从指针处算起。
+    /// </summary>
+    private sealed record ResultUse(Storage Register, int Bit, int Width, TypeRef? Type, bool Buffered = false);
+
+    /// <summary>
+    /// 类型为 actual 的值从第 bit 位起能否按 expected 使用。用到的只是结构体的一段时按布局取那一段的字段比较：
+    /// 小结构体整个放在一个寄存器里返回，取其中一个字段就是取寄存器的一段。整个值按原来的规则比较。
+    /// </summary>
+    private bool MatchesAt(TypeRef actual, int bit, TypeRef expected)
+    {
+        var width = types.StorageBits(expected);
+        if (actual is not DefinitionRef structure || types.Kind(actual) != TypeKind.Struct || width <= 0 || bit == 0 && width >= types.StorageBits(actual))
+            return bit != 0 || AreValueTypesCompatible(actual, expected, allowStructScalarCoercion: true);
+        if (types.Project(structure, bit, width) is { } field) return AreValueTypesCompatible(field.Type, expected, allowStructScalarCoercion: true);
+        return expected is DefinitionRef part && types.Kind(expected) == TypeKind.Struct && types.Projections(part).ToArray() is { Length: > 0 } leaves
+            && leaves.All(l => types.Project(structure, bit + l.Bit, l.Width) is { } leaf && AreValueTypesCompatible(leaf.Type, l.Type, allowStructScalarCoercion: true));
     }
 
     /// <summary>
@@ -1886,11 +1914,11 @@ public sealed partial class TypeOracle
     private static bool IsReceiverWriteBack(Call call, Storage result) =>
         result.Bank == Bank.Local && call.Memory.Any(m => m.Write && m.Value == -1 && m.Cell == result);
 
-    private List<TypeRef> CollectObservedReturnTypes(Call call, out HashSet<Storage> liveRegs, out bool dereferenced)
+    private List<ResultUse> CollectObservedReturnTypes(Call call, out HashSet<Storage> liveRegs, out bool dereferenced)
     {
         liveRegs = [];
         dereferenced = false;
-        var expectedTypes = new List<TypeRef>();
+        var expectedTypes = new List<ResultUse>();
         if (call.Kind is CallKind.Tail or CallKind.TailIndirect || call.Defines.Length == 0) return expectedTypes;
 
         for (var r = 0; r < call.Defines.Length && r < call.Results.Length; r++)
@@ -1899,55 +1927,62 @@ public sealed partial class TypeOracle
             if (!observedVars!.Contains(defVar) || IsReceiverWriteBack(call, call.Results[r])) continue;
             liveRegs.Add(call.Results[r]);
             var sym = values.Of(defVar);
-            CollectReturnTypeUses(call, defVar, sym, expectedTypes, ref dereferenced, []);
+            CollectReturnTypeUses(call, defVar, sym, new(call.Results[r], 0, 0, null), expectedTypes, ref dereferenced, []);
         }
 
         return expectedTypes;
     }
 
+    /// <summary>origin 是 currentSym 在返回值里的位置，用途按它换算；经返回的指针读出的值继续追踪它的用途。</summary>
     private void CollectReturnTypeUses(
         Call originCall,
         Variable v,
         Sym currentSym,
-        List<TypeRef> expectedTypes,
+        ResultUse origin,
+        List<ResultUse> uses,
         ref bool dereferenced,
         HashSet<Variable> visitedVars)
     {
         if (!visitedVars.Add(v)) return;
         if (!varUsers!.TryGetValue(v, out var users)) return;
 
+        // value 是 currentSym 或它的一段时的低位。
+        int? Low(Sym value) => ReferenceEquals(value, currentSym) ? 0
+            : value is SliceSym slice && ReferenceEquals(SymTable.Resolve(slice.Base), currentSym) ? slice.Low : null;
+        void Typed(Sym value, TypeRef type)
+        {
+            if (Low(value) is { } low) uses.Add(origin with { Bit = origin.Bit + low, Width = value.Width, Type = type });
+        }
+        // 经返回的指针访问内存；缓冲区内再经读出的指针访问的是别的内存。
+        bool Accessed(Sym address, int width)
+        {
+            if (OffsetFrom(address, currentSym) is not { } offset) return IsDirectOrBaseOf(address, currentSym);
+            if (!origin.Buffered) uses.Add(origin with { Bit = (int)offset * 8, Width = width, Type = null, Buffered = true });
+            return true;
+        }
+
         foreach (var stmt in users)
         {
             switch (stmt)
             {
                 case Define d when d.Value is Use { Variable: var src } && src == v:
-                    CollectReturnTypeUses(originCall, d.Target, currentSym, expectedTypes, ref dereferenced, visitedVars);
+                    CollectReturnTypeUses(originCall, d.Target, currentSym, origin, uses, ref dereferenced, visitedVars);
                     break;
                 case Phi phi when phi.Sources.Contains(v):
-                    CollectReturnTypeUses(originCall, phi.Target, SymTable.Resolve(values.Of(phi.Target)), expectedTypes, ref dereferenced, visitedVars);
+                    CollectReturnTypeUses(originCall, phi.Target, SymTable.Resolve(values.Of(phi.Target)), origin, uses, ref dereferenced, visitedVars);
                     break;
                 case Return ret when !ManagedTypes.IsVoid(ReturnType) && ret.Pieces.Length > 0:
                     var retOps = values.Operands(ret);
                     var retContent = SymTable.Resolve(values.ReturnContent(ret, retOps,
                         types.ValueWidth(ReturnType) is > 0 and var w ? w : currentSym.Width));
-                    if (ReferenceEquals(retContent, currentSym)
-                        || retContent is SliceSym { Low: 0 } retSl && ReferenceEquals(SymTable.Resolve(retSl.Base), currentSym))
-                        expectedTypes.Add(ReturnType);
+                    Typed(retContent, ReturnType);
                     break;
                 case Store store:
                     var storeOps = values.Operands(store);
                     if (storeOps.Count >= 2)
                     {
-                        var addr = SymTable.Resolve(storeOps[0]);
-                        var storedVal = SymTable.Resolve(storeOps[1]);
-                        if (IsDirectOrBaseOf(addr, currentSym))
-                            dereferenced = true;
-                        if (ReferenceEquals(storedVal, currentSym)
-                            || storedVal is SliceSym { Low: 0 } storeSl && ReferenceEquals(SymTable.Resolve(storeSl.Base), currentSym))
-                        {
-                            if (Locate(storeOps[0], store.Value.Width) is { } place)
-                                expectedTypes.Add(place.Type);
-                        }
+                        if (Accessed(SymTable.Resolve(storeOps[0]), store.Value.Width) && !origin.Buffered) dereferenced = true;
+                        if (Low(SymTable.Resolve(storeOps[1])) is not null && Locate(storeOps[0], store.Value.Width) is { } place) Typed(SymTable.Resolve(storeOps[1]), place.Type);
                     }
                     break;
                 case Call other when !ReferenceEquals(other, originCall):
@@ -1957,9 +1992,7 @@ public sealed partial class TypeOracle
                         foreach (var (index, piece, cap) in CapturedValueArguments(other, otherSig))
                         {
                             var argSym = SymTable.Resolve(values.Syms.Slice(cap, 0, piece.Width));
-                            if (ReferenceEquals(argSym, currentSym)
-                                || argSym is SliceSym { Low: 0 } argSl && ReferenceEquals(SymTable.Resolve(argSl.Base), currentSym))
-                                expectedTypes.Add(ArgumentType(other, otherCallee, index));
+                            if (Low(argSym) is not null) Typed(argSym, ArgumentType(other, otherCallee, index));
                         }
                     }
                     else if (other.Op is { } op && otherShape.IsRuntime)
@@ -1967,18 +2000,35 @@ public sealed partial class TypeOracle
                         if (op.Kind is OpKind.NullCheck or OpKind.IsInst or OpKind.IsInstArrayElement or OpKind.Unbox or OpKind.Throw or OpKind.ThrowManaged or OpKind.InterfaceInvokeData)
                         {
                             var ops = values.Operands(other);
+                            // 这些操作要求对象引用：返回的指针指向缓冲区时不成立，按引用类型的用途记录。
                             if (ops.Count > 1 && ReferenceEquals(SymTable.Resolve(ops[1]), currentSym))
-                                dereferenced = true;
+                            {
+                                if (origin.Buffered) Typed(currentSym, types.Object);
+                                else { dereferenced = true; uses.Add(origin with { Width = 64, Type = types.Object }); }
+                            }
                         }
                     }
                     break;
                 default:
                     foreach (var read in values.ReadsAt(stmt))
-                        if (IsDirectOrBaseOf(SymTable.Resolve(read.Address), currentSym))
+                        if (Accessed(SymTable.Resolve(read.Address), read.Width) && !origin.Buffered)
+                        {
                             dereferenced = true;
+                            if (stmt is Define { Value: Load } loaded && OffsetFrom(SymTable.Resolve(read.Address), currentSym) is { } at && ReferenceEquals(SymTable.Resolve(values.Of(loaded.Target)), read))
+                                CollectReturnTypeUses(originCall, loaded.Target, read, origin with { Bit = (int)at * 8, Buffered = true }, uses, ref dereferenced, visitedVars);
+                        }
                     break;
             }
         }
+    }
+
+    /// <summary>address 相对指针 pointer 的常量偏移；不是同一个根或含下标时为 null。</summary>
+    private long? OffsetFrom(Sym address, Sym pointer)
+    {
+        if (ReferenceEquals(address, pointer)) return 0;
+        if (pointer is LocalSym from) return address is LocalSym to && to.Space == from.Space && to.Offset >= from.Offset ? to.Offset - from.Offset : null;
+        var (root, offset, index, _) = Decompose(address);
+        return index is null && offset >= 0 && ReferenceEquals(SymTable.Resolve(root), pointer) ? offset : null;
     }
 
     private IEnumerable<(int Index, AbiPiece Piece, Sym Value)> CapturedValueArguments(Call call, MachineSignature signature)

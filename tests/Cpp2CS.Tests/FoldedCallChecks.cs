@@ -31,6 +31,7 @@ internal static class FoldedCallChecks
         ConstructedCopyReferenceAndUnpromoted(check);
         ParameterTightnessAndTiers(check);
         SharedConstructorInitializes(check);
+        ReturnedPieces(check);
     }
 
     private static void Win64SecurityCookie(Assertions check)
@@ -1257,6 +1258,81 @@ internal static class FoldedCallChecks
         check.True(!Initialized(After(Box(element), new(otherCtor, [f.Object], []))), "反例：不在继承链上的定义不算初始化");
     }
 
+    /// <summary>返回值只用到一段：放在寄存器里的小结构体按布局取那一段比较；经缓冲区返回时，经返回的指针读出的内容按偏移处的字段比较。</summary>
+    private static void ReturnedPieces(Assertions check)
+    {
+        const MethodAttributes shared = MethodAttributes.Public | MethodAttributes.Static;
+        const ulong entry = 0x5200, integers = 0x5300, floats = 0x5400, longs = 0x5500, objects = 0x5600;
+        var f = BuildFixture();
+        var single = new DefinitionRef(f.Model.Types.First(t => t.Name == "Single"), []);
+        var owner = f.AddType("Tests.dll", "Source", TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
+        uint token = 0x06000100;
+        DefinitionRef Struct(string name, params (TypeRef Type, int Size)[] fields)
+        {
+            var type = f.AddType("Tests.dll", name, TypeAttributes.Public, valueType: true);
+            var at = 0;
+            var list = new List<FieldDef>();
+            foreach (var (field, size) in fields) { list.Add(new FieldDef { Index = list.Count, Owner = type, Name = $"F{list.Count}", Type = field, Attributes = FieldAttributes.Public, Offset = at }); at += size; }
+            type.Size = at;
+            type.Fields = [.. list];
+            return new DefinitionRef(type, []);
+        }
+        MethodDef Method(string name, TypeRef returned, params ParameterDef[] parameters) => f.AddMethod(owner, name, shared, returned, token++, parameters);
+        var caller = Method("Caller", f.Void);
+        var others = new Dictionary<ulong, MethodRef[]>
+        {
+            [integers] = [new(Method("TakeInteger", f.Void, f.Param("value", f.Int32)), [], [])], [floats] = [new(Method("TakeFloat", f.Void, f.Param("value", single)), [], [])],
+            [longs] = [new(Method("TakeLong", f.Void, f.Param("value", f.Int64)), [], [])], [objects] = [new(Method("TakeObject", f.Void, f.Param("value", f.Object)), [], [])],
+        };
+        var win64 = new Win64ManagedAbi(new TestLayouts(), TargetDataLayout.PeX64, X64Machine.CreateWin64Convention());
+
+        // 目标返回后，把返回寄存器（或经它读出的内容）的 [low, low + width) 位交给参数类型已知的方法。
+        MethodDef? Chosen(MethodDef[] candidates, IManagedAbi? abi, int low, int width, ulong consumer, long? offset = null, int? loaded = null, Func<Variable, Stmt>? extra = null)
+        {
+            var convention = (abi ?? f.BuildFacts([]).Abi).Convention;
+            var result = new Variable(convention.IntegerResults[0], 1);
+            var call = new Call(0x10, CallKind.Direct, Expr.C(entry, 64))
+            {
+                Sources = [convention.IntegerArguments[0], convention.IntegerArguments[1]],
+                Arguments = [offset is null ? Expr.C(0, 64) : new FrameAddress(-64), Expr.C(0, 64)], Results = [convention.IntegerResults[0]], Defines = [result],
+            };
+            var statements = new List<Stmt> { call };
+            var value = result;
+            if (extra is not null) statements.Add(extra(result));
+            if (offset is { } at)
+            {
+                value = new Variable(Storage.Temp(5) with { StackWidth = loaded ?? 64 }, 1);
+                statements.Add(new Define(0x14, value, new Load(at == 0 ? new Use(result, 64) : new Binary(BinOp.Add, new Use(result, 64), Expr.C((ulong)at, 64), 64), loaded ?? 64)));
+            }
+            Expr piece = low == 0 && width == value.Width ? new Use(value, value.Width) : new Extract(new Use(value, value.Width), low, width);
+            if (consumer == 0) statements.Add(new Store(0x18, new FrameAddress(-128), piece));
+            var target = consumer == floats ? convention.FloatArguments[0] : convention.IntegerArguments[0];
+            var info = convention.IntegerArguments[consumer == floats && !convention.PositionalSlots ? 0 : 1];
+            if (consumer != 0) statements.Add(new Call(0x18, CallKind.Direct, Expr.C(consumer, 64)) { Sources = [target, info], Arguments = [piece.Width < 64 ? new Ir.Convert(ConvKind.ZeroExtend, piece, 64) : piece, Expr.C(0, 64)] });
+            statements.Add(new Return(0x1c));
+            var block = new Block(0) { End = 0x40, Statements = [.. statements] };
+            AnalyzeFoldedMethodRefs(f, entry, candidates.Select(c => new MethodRef(c, [], [])).ToArray(), caller, [block], call, out var binding, out _, out _, others: others, abi: abi);
+            return binding.Method?.Method;
+        }
+
+        var pair = Method("Pair", Struct("IntPair", (f.Int32, 4), (f.Int32, 4)));
+        var mixed = Method("Mixed", Struct("IntFloat", (f.Int32, 4), (single, 4)));
+        var packed = Method("Packed", Struct("Packed", (f.Int64, 8)));
+        check.True(Chosen([pair, packed], null, 0, 32, integers) == pair, "小结构体在一个寄存器里返回，只取低 32 位时与第一个字段比较");
+        check.True(Chosen([pair, mixed], null, 32, 32, integers) == pair, "取高 32 位时与第二个字段比较");
+        check.True(Chosen([packed, mixed], null, 32, 32, integers) is null, "反例：取到字段的一部分或类型不同的字段时不相容");
+        check.True(Chosen([pair, mixed], null, 0, 64, longs) is null, "反例：整个结构体当作整数使用时按原来的规则比较");
+
+        var small = Method("Small", Struct("TwoLongs", (f.Int64, 8), (f.Int64, 8)));
+        var large = Method("Large", Struct("ThreeLongs", (f.Int64, 8), (f.Int64, 8), (f.Int64, 8)));
+        var text = Method("Text", Struct("LongObjects", (f.Int64, 8), (f.Object, 8), (f.Object, 8)));
+        check.True(Chosen([small, large], win64, 0, 64, longs, offset: 16) == large, "经缓冲区返回后从返回的指针读取：读取范围须在返回值之内");
+        check.True(Chosen([small, large], win64, 0, 64, 0, offset: 16) == large, "读出的内容去向没有类型时，读取范围仍须在返回值之内");
+        check.True(Chosen([large, text], win64, 0, 64, longs, offset: 8) == large && Chosen([large, text], win64, 0, 64, objects, offset: 8) == text, "从缓冲区读出的内容按偏移处的字段类型比较");
+        Stmt NullCheck(Variable result) => new Call(0x12, CallKind.Direct, Expr.C(0, 64)) { Op = new RuntimeOp(OpKind.NullCheck, null), Sources = [Storage.Temp(9)], Arguments = [new Use(result, 64)] };
+        check.True(Chosen([small, large], win64, 0, 64, longs, offset: 16, extra: NullCheck) is null, "反例：返回的指针被当作对象引用使用时，经缓冲区返回的方法不相容");
+    }
+
     private static bool AnalyzeFolded(
         Fixture f,
         ulong entry,
@@ -1297,14 +1373,15 @@ internal static class FoldedCallChecks
         out TypeOracle oracle,
         out CallShapes shapes,
         MemoryLayout? memory = null,
-        Dictionary<ulong, MethodRef[]>? others = null)
+        Dictionary<ulong, MethodRef[]>? others = null,
+        IManagedAbi? abi = null)
     {
         var function = new MachineFunction { Entry = 0, Range = new(0, 0x100, CodeRegion.Managed, default), Blocks = [.. blocks] };
         function.Renumber();
         var facts = f.BuildFacts(new Dictionary<ulong, MethodRef[]>(others ?? [])
         {
             [entry] = candidates,
-        });
+        }, abi);
         shapes = new CallShapes(facts, facts.Abi, (_, _) => false);
         var callerRef = new MethodRef(caller, [], []);
         var env = new MethodEnvironment(callerRef, facts.Abi.Machine(callerRef, out _)!, shapes);
@@ -1424,7 +1501,7 @@ internal static class FoldedCallChecks
 
         public ParameterDef Param(string name, TypeRef type) => new(name, type, 0, null, false);
 
-        public ProgramFacts BuildFacts(Dictionary<ulong, MethodRef[]> entriesByAddress)
+        public ProgramFacts BuildFacts(Dictionary<ulong, MethodRef[]> entriesByAddress, IManagedAbi? abi = null)
         {
             var layout = RuntimeLayoutTable.Get(TargetAbi.Itanium);
             var byAddress = entriesByAddress.ToDictionary(
@@ -1435,7 +1512,7 @@ internal static class FoldedCallChecks
             {
                 Model = Model,
                 RuntimeLayout = layout,
-                Abi = new ManagedAbi(new TestLayouts(), layout),
+                Abi = abi ?? new ManagedAbi(new TestLayouts(), layout),
                 Registrations = new Registrations
                 {
                     CodeRegistration = 0, MetadataRegistration = 0,
