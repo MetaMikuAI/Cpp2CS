@@ -573,6 +573,20 @@ internal sealed class Program
         return escaped;
     }
 
+    /// <summary>
+    /// 调用的目标。受约束调用的约束是值类型、并由它自己实现或重写时，目标就是那个方法，没有分派，也不装箱；
+    /// 值类型没有重写的基类方法要装箱后调用，保持原样。
+    /// </summary>
+    public static MethodRef Target(ManagedInvocation invocation)
+    {
+        var method = invocation.Method;
+        if (invocation.Constraint is not DefinitionRef { Definition: { IsValueType: true, VTable: var table } } type || method.Method.Slot < 0) return method;
+        int? start = !method.Method.Owner.IsInterface ? 0
+            : type.Definition.InterfaceOffsets.FirstOrDefault(i => i.Interface.Substitute(type.Arguments, []).Equals(method.DeclaringType)) is { Interface: not null } found ? found.Offset : null;
+        return start + method.Method.Slot is { } slot && slot < table.Count && table[slot]?.Method is { } target && target.Owner == type.Definition
+            ? new MethodRef(target, type.Arguments, method.MethodArguments) : method;
+    }
+
     private sealed class Compiler(ManagedTypes types, HashSet<Variable> cells)
     {
         public readonly List<CodeUnit> Units = [];
@@ -642,7 +656,17 @@ internal sealed class Program
                     {
                         var receiver = call.Invocation.Receiver is { } r ? Value(r) : -1;
                         var arguments = call.Invocation.Arguments.Select(Value).ToArray();
-                        ops.Add(new CallOp(statement, call, receiver, arguments));
+                        // 值类型上的受约束调用就是对实现方法的直接调用。
+                        var direct = Target(call.Invocation);
+                        // 引用类型上的受约束调用在实参求值之后读出引用，再判空、分派。
+                        if (call.Invocation is { Constraint: { } reference, Receiver: { } place } && ManagedTypes.IsReferenceType(reference))
+                        {
+                            var held = new IndirectValue(place, reference, 64);
+                            receiver = Value(held);
+                            call = call with { Invocation = call.Invocation with { Receiver = held, Constraint = null, Virtual = true } };
+                        }
+                        ops.Add(new CallOp(statement, direct.Equals(call.Invocation.Method) ? call
+                            : call with { Invocation = call.Invocation with { Method = direct, Constraint = null, Virtual = false } }, receiver, arguments));
                         break;
                     }
                 case ManagedReturn r:
@@ -775,6 +799,12 @@ internal sealed class Program
                         ops.Add(new LoadOp(statement, t, new Place(RootKind.Bound, array, bound.Dimension * 2 + (bound.Lower ? 1 : 0), null, [], null, bound.Type), value));
                         return t;
                     }
+                // 装箱一定得到对象时，与空比较的结果已定，装箱的对象没有别的用处，不算一次分配。
+                case ComparisonValue { Condition: Cond.Eq or Cond.Ne } comparison
+                    when (comparison.Left, comparison.Right) is (BoxValue, ConstantValue { Bits: 0 }) or (ConstantValue { Bits: 0 }, BoxValue)
+                        && (comparison.Left as BoxValue ?? (BoxValue)comparison.Right) is var box && EntryFacts.BoxesToObject(box.Boxed):
+                    Value(box.Operand);
+                    return Value(new ConstantValue(comparison.Condition == Cond.Ne ? 1UL : 0UL, types.Boolean, 1));
                 case StaticCallValue or NewObjectValue or NewArrayValue or NewMultiArrayValue or BoxValue or DelegateValue:
                     {
                         var operands = ManagedValues.Children(value).Select(Value).ToArray();

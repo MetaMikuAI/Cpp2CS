@@ -1,0 +1,475 @@
+using System.Reflection;
+using Cpp2CS.Image;
+using Cpp2CS.Ir;
+using Cpp2CS.Model;
+using Cpp2CS.Recovery;
+using Cpp2CS.Recovery.Inlining;
+
+namespace Cpp2CS.Tests;
+
+/// <summary>内联的 async 构建器方法：Start 的写回、值类型上的受约束调用、同一地址的两种写法与交出前写好的局部。</summary>
+internal static partial class InlineRulesChecks
+{
+    private static void Async(Assertions check)
+    {
+        Start_FoldsToBuilder(check);
+        Target_ConstrainedOnValueType(check);
+        TypeArgument_CallIsNotAnchor(check);
+        Definition_CallsThroughConstraint(check);
+        TypeArgument_WrapperStillFolds(check);
+        Constrained_OnReferenceType(check);
+        Boxed_ComparedWithNull(check);
+        Instantiate_ComparesBoxed(check);
+        Address_LeadingField(check);
+        Local_WrittenBeforeHandOver(check);
+        Call_InitializesItsClass(check);
+    }
+
+    /// <summary>
+    /// 构建器 Builder { runner; } 与状态机 Machine { &lt;&gt;t__builder }：Machine.MoveNext 不可访问；Builder.Start&lt;T&gt;(ref T) 只经约束调用它。
+    /// </summary>
+    private sealed class AsyncFixture
+    {
+        public required Env E { get; init; }
+        public required TypeDef Builder { get; init; }
+        public required FieldDef Runner { get; init; }
+        public required TypeDef Machine { get; init; }
+        public required FieldDef BuilderField { get; init; }
+        public required MethodDef InterfaceMoveNext { get; init; }
+        public required MethodDef MoveNext { get; init; }
+        public required MethodDef Start { get; init; }
+        public required TypeDef CallerType { get; init; }
+        public GenericParameterRef T => new("T", true, 0) { Parameter = Start.GenericParameters[0] };
+        public DefinitionRef MachineRef => Env.Ref(Machine);
+        public MethodRef Closed => new(Start, [], [MachineRef]);
+        public ManagedCall Constrained(TypeRef constraint) => new(1, new(Env.Ref(InterfaceMoveNext), new ArgumentValue(0, new ByRefRef(constraint), 64), [], true) { Constraint = constraint }, null);
+    }
+
+    private static AsyncFixture CreateAsync(string startName = "Start", bool valueBuilder = true, TypeRef? builderFieldType = null)
+    {
+        var e = CreateEnv();
+        var machineInterface = e.AddType(e.Core, "System.Runtime.CompilerServices", "IAsyncStateMachine", TypeAttributes.Public | TypeAttributes.Interface | TypeAttributes.Abstract);
+        var declared = e.AddSlotted(machineInterface, "MoveNext", MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.Abstract, 0, e.Void);
+        var builder = e.AddType(e.Core, "Core", "Builder", TypeAttributes.Public | TypeAttributes.Sealed, isValue: valueBuilder);
+        var runner = e.AddField(builder, "runner", FieldAttributes.Private, Env.Ref(e.Obj));
+        if (valueBuilder) e.Layouts.Struct(builder, Env.Ref(builder), (runner, Env.Ref(e.Obj), 8, 0));
+        var start = e.AddMethod(builder, startName, MethodAttributes.Public, e.Void);
+        start.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = 0 }];
+        start.Parameters = [new ParameterDef("machine", new ByRefRef(new GenericParameterRef("T", true, 0) { Parameter = start.GenericParameters[0] }), ParameterAttributes.None, null, false)];
+        var machine = e.AddType(e.App, "App", "Machine", TypeAttributes.Public | TypeAttributes.Sealed, isValue: true);
+        machine.Interfaces = [Env.Ref(machineInterface)];
+        var field = e.AddField(machine, "<>t__builder", FieldAttributes.Public, builderFieldType ?? Env.Ref(builder));
+        e.Layouts.Struct(machine, Env.Ref(machine), (field, field.Type, 8, 0));
+        var moveNext = e.AddSlotted(machine, "MoveNext", MethodAttributes.Private | MethodAttributes.Virtual | MethodAttributes.Final, 0, e.Void);
+        machine.VTable = [Env.Ref(moveNext)];
+        machine.InterfaceOffsets = [(Env.Ref(machineInterface), 0)];
+        var callerType = e.AddType(e.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class);
+        return new AsyncFixture { E = e, Builder = builder, Runner = runner, Machine = machine, BuilderField = field, InterfaceMoveNext = declared, MoveNext = moveNext, Start = start, CallerType = callerType };
+    }
+
+    private static void Start_FoldsToBuilder(Assertions check)
+    {
+        void Case(string name, bool expected, AsyncFixture f, bool local = true)
+        {
+            var e = f.E;
+            var caller = e.AddMethod(f.CallerType, "Kickoff", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("machine", new ByRefRef(f.MachineRef)));
+            var machine = Env.Local(1, f.MachineRef);
+            ManagedValue address = local ? new AddressValue(machine) : new ArgumentValue(0, new ByRefRef(f.MachineRef), 64);
+            var result = Fold(e, caller, Body(Env.Ref(caller),
+                new ManagedAssignment(0x10, machine, new ComposedValue(f.MachineRef, [])),
+                new ManagedCall(0x11, new ManagedInvocation(Env.Ref(f.MoveNext), address, [], false), null) { Pending = Denied(0x11) },
+                new ManagedReturn(0x12, null)), (f.Closed, Body(f.Closed, f.Constrained(f.MachineRef), new ManagedReturn(2, null))));
+            var folded = CallTo(result, f.Start);
+            check.Equal(expected, folded is { Invocation: { Receiver: AddressValue { Target: FieldValue { Receiver: AddressValue { Target: LocalValue at }, Field.Field: var by } }, Arguments: [AddressValue { Target: LocalValue passed }] } }
+                && at.Equals(machine) && passed.Equals(machine) && by == f.BuilderField, "async 启动：" + name);
+        }
+        Case("内联的 Start 写成对状态机自己的构建器字段调用", true, CreateAsync());
+        Case("方法不叫 Start 时不猜接收者", false, CreateAsync("Launch"));
+        Case("状态机不是调用方的局部时不猜接收者", false, CreateAsync(), local: false);
+        Case("构建器是引用类型时调用会判空，原代码没有", false, CreateAsync(valueBuilder: false));
+        var other = CreateEnv();
+        Case("构建器字段不是声明 Start 的类型", false, CreateAsync(builderFieldType: new DefinitionRef(((DefinitionRef)other.Types.Int64).Definition, [])));
+    }
+
+    private static void Target_ConstrainedOnValueType(Assertions check)
+    {
+        var f = CreateAsync();
+        var e = f.E;
+        ManagedInvocation Call(MethodDef method, TypeRef constraint) => new(Env.Ref(method), new ArgumentValue(0, new ByRefRef(constraint), 64), [], true) { Constraint = constraint };
+        void Case(string name, MethodDef expected, ManagedInvocation call) => check.True(Cpp2CS.Recovery.Inlining.Program.Target(call).Method == expected, "受约束调用的目标：" + name);
+        Case("值类型实现的接口方法", f.MoveNext, Call(f.InterfaceMoveNext, f.MachineRef));
+        Case("没有约束时不变", f.InterfaceMoveNext, Call(f.InterfaceMoveNext, f.MachineRef) with { Constraint = null });
+        Case("类型形参上不变", f.InterfaceMoveNext, Call(f.InterfaceMoveNext, f.T));
+
+        var text = e.AddSlotted(e.Obj, "Describe", MethodAttributes.Public | MethodAttributes.Virtual, 1, e.Void);
+        var inherited = e.AddMethod(e.Val, "Describe", MethodAttributes.Public | MethodAttributes.Virtual, e.Void);
+        var inheriting = e.AddType(e.App, "App", "Inherits", TypeAttributes.Public | TypeAttributes.Sealed, isValue: true);
+        inheriting.VTable = [null, Env.Ref(inherited)];
+        Case("值类型自己没有重写，实现在基类里，要装箱，不变", text, Call(text, Env.Ref(inheriting)));
+        var own = e.AddType(e.App, "App", "Overrides", TypeAttributes.Public | TypeAttributes.Sealed, isValue: true);
+        var described = e.AddMethod(own, "Describe", MethodAttributes.Public | MethodAttributes.Virtual, e.Void);
+        own.VTable = [null, Env.Ref(described)];
+        Case("值类型重写的基类方法", described, Call(text, Env.Ref(own)));
+        var holder = e.AddType(e.App, "App", "Reference", TypeAttributes.Public | TypeAttributes.Class);
+        var overriding = e.AddMethod(holder, "Describe", MethodAttributes.Public | MethodAttributes.Virtual, e.Void);
+        holder.VTable = [null, Env.Ref(overriding)];
+        Case("引用类型要按运行时类型分派，不变", text, Call(text, Env.Ref(holder)));
+
+        // 泛型接口按实参区分：只实现了 IRun<int> 时，IRun<bool> 的调用不对应它。
+        var generic = e.AddType(e.Core, "Core", "IRun`1", TypeAttributes.Public | TypeAttributes.Interface | TypeAttributes.Abstract);
+        generic.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = 0 }];
+        var run = e.AddSlotted(generic, "Run", MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.Abstract, 0, e.Void);
+        var runner = e.AddType(e.App, "App", "Runner", TypeAttributes.Public | TypeAttributes.Sealed, isValue: true);
+        var implementation = e.AddMethod(runner, "Run", MethodAttributes.Private | MethodAttributes.Virtual, e.Void);
+        runner.VTable = [Env.Ref(e.AddMethod(runner, "First", MethodAttributes.Public | MethodAttributes.Virtual, e.Void)), null, Env.Ref(implementation)];
+        runner.InterfaceOffsets = [(new DefinitionRef(generic, [e.Int32]), 2)];
+        Case("接口的起始槽", implementation, Call(run, Env.Ref(runner)) with { Method = new MethodRef(run, [e.Int32], []) });
+        Case("别的泛型接口实例不变", run, Call(run, Env.Ref(runner)) with { Method = new MethodRef(run, [e.Bool], []) });
+        runner.VTable = [null, null];
+        Case("虚表里没有这个槽时不变", run, Call(run, Env.Ref(runner)) with { Method = new MethodRef(run, [e.Int32], []) });
+        var bare = e.AddMethod(e.Obj, "Plain", MethodAttributes.Public, e.Void);
+        Case("没有槽的方法不变", bare, Call(bare, Env.Ref(own)));
+    }
+
+    /// <summary>Start 的原生实例直接调用 Machine.MoveNext，方法写成封闭实例或开放定义时都不去找包装；别的类型上的越权调用照常找。</summary>
+    private static void TypeArgument_CallIsNotAnchor(Assertions check)
+    {
+        foreach (var (own, open) in new[] { (true, false), (true, true), (false, false) })
+        {
+            var f = CreateAsync();
+            var e = f.E;
+            var wrapper = e.AddMethod(f.Machine, "Advance", MethodAttributes.Public, e.Void);
+            var self = new ArgumentValue(-1, new ByRefRef(f.MachineRef), 64);
+            var closed = open ? MethodRef.Open(f.Start) : own ? f.Closed : new MethodRef(f.Start, [], [e.Int32]);
+            var argument = new ArgumentValue(0, new ByRefRef(open ? f.T : f.MachineRef), 64);
+            var result = Fold(e, f.Start, Body(closed, new ManagedCall(0x11, new ManagedInvocation(Env.Ref(f.MoveNext), argument, [], false), null) { Pending = Denied(0x11) }, new ManagedReturn(0x12, null)),
+                (Env.Ref(wrapper), Body(Env.Ref(wrapper), new ManagedCall(1, new ManagedInvocation(Env.Ref(f.MoveNext), self, [], false), null), new ManagedReturn(2, null))));
+            check.Equal(!own, CallTo(result, wrapper) is not null, own ? $"泛型方法调用类型实参自己的方法：不是内联了包装（{(open ? "定义" : "实例")}）" : "类型实参之外的越权调用仍找包装");
+            if (own) check.True(CallTo(result, f.MoveNext) is not null, "泛型方法调用类型实参自己的方法：原样保留，不留洞");
+        }
+    }
+
+    /// <summary>类型实参的公开方法被内联后，留下对它的非虚私有方法的调用：引用类型与值类型都照常找包装。</summary>
+    private static void TypeArgument_WrapperStillFolds(Assertions check)
+    {
+        foreach (var (isValue, isVirtual) in new[] { (false, false), (false, true), (true, false) })
+            foreach (var open in new[] { false, true })
+            {
+                var f = CreateAsync();
+                var e = f.E;
+                var item = e.AddType(e.App, "App", "Item", TypeAttributes.Public | (isValue ? TypeAttributes.Sealed : TypeAttributes.Class), isValue: isValue);
+                var itemRef = Env.Ref(item);
+                if (isValue) e.Layouts.Struct(item, itemRef, (e.AddField(item, "id", FieldAttributes.Private, e.Int32), e.Int32, 4, 0));
+                TypeRef self = isValue ? new ByRefRef(itemRef) : itemRef, element = open && !isValue ? f.T : itemRef;
+                if (!isValue) f.Start.GenericParameters[0].Constraints = [itemRef];
+                var init = isVirtual ? e.AddSlotted(item, "Init", MethodAttributes.Family | MethodAttributes.Virtual, 3, e.Void) : e.AddMethod(item, "Init", MethodAttributes.Private, e.Void);
+                var publicly = e.AddMethod(item, "Open", MethodAttributes.Public, e.Void);
+                var method = open ? MethodRef.Open(f.Start) : new MethodRef(f.Start, [], [itemRef]);
+                ManagedValue receiver = new ArgumentValue(0, new ByRefRef(isValue && open ? f.T : element), 64);
+                if (!isValue) receiver = new IndirectValue(receiver, element, 64);
+                if (isValue && open) continue; // 值类型实例的接收者类型是类型形参时，Open 在它上面写不出来。
+                var result = Fold(e, f.Start, Body(method, new ManagedCheck(0x10, new ComparisonValue(Cond.Eq, isValue ? new ConstantValue(1, e.Bool, 1) : receiver, new ConstantValue(0, isValue ? e.Bool : element, isValue ? 1 : 64), e.Bool), Env.Ref(e.NreCtor)),
+                    new ManagedCall(0x11, new ManagedInvocation(Env.Ref(init), receiver, [], false), null) { Pending = Denied(0x11) }, new ManagedReturn(0x12, null)),
+                    (Env.Ref(publicly), Body(Env.Ref(publicly), new ManagedCall(1, new ManagedInvocation(Env.Ref(init), new ArgumentValue(-1, self, 64), [], false), null), new ManagedReturn(2, null))));
+                check.True(CallTo(result, publicly) is not null, $"类型实参的公开方法被内联：{(isValue ? "值类型" : "引用类型")}{(open ? "的定义" : "的实例")}仍找包装{(isVirtual ? "，直接调用虚方法" : "")}");
+            }
+    }
+
+    /// <summary>引用类型上的受约束调用：实参求值之后读出引用，判空，再分派；和读到局部、判空、虚调用相同。</summary>
+    private static void Constrained_OnReferenceType(Assertions check)
+    {
+        foreach (var tested in new[] { true, false })
+        {
+            var e = CreateEnv();
+            var node = e.AddType(e.Core, "Core", "Node", TypeAttributes.Public | TypeAttributes.Class);
+            var nodeRef = Env.Ref(node);
+            var touch = e.AddSlotted(node, "Touch", MethodAttributes.Public | MethodAttributes.Virtual, 1, e.Void);
+            var tools = e.AddType(e.Core, "Core", "Tools", TypeAttributes.Public | TypeAttributes.Class);
+            var secret = e.AddMethod(tools, "Changed", MethodAttributes.Private | MethodAttributes.Static, e.Void);
+            var update = e.AddMethod(tools, "Update", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("field", new ByRefRef(nodeRef)));
+            update.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = 0 }];
+            var instance = new MethodRef(update, [], [nodeRef]);
+            var caller = e.AddMethod(e.AddType(e.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class), "Run", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("field", new ByRefRef(nodeRef)));
+            var field = new ArgumentValue(0, new ByRefRef(nodeRef), 64);
+            var held = Env.Local(1, nodeRef);
+            var body = new List<ManagedStatement> { new ManagedAssignment(0x10, held, new IndirectValue(field, nodeRef, 64)) };
+            if (tested) body.Add(new ManagedCheck(0x11, new ComparisonValue(Cond.Eq, held, new ConstantValue(0, nodeRef, 64), e.Bool), Env.Ref(e.NreCtor)));
+            // 不判空的直接调用不是受约束调用：引用为空时行为不同。
+            body.AddRange([new ManagedCall(0x12, new ManagedInvocation(Env.Ref(touch), held, [], tested), null), new ManagedCall(0x13, new ManagedInvocation(Env.Ref(secret), null, [], false), null) { Pending = Denied(0x13) }, new ManagedReturn(0x14, null)]);
+            var result = Fold(e, caller, Body(Env.Ref(caller), [.. body]), (instance, Body(instance,
+                new ManagedCall(1, new ManagedInvocation(Env.Ref(touch), field, [], true) { Constraint = nodeRef }, null), new ManagedCall(2, new ManagedInvocation(Env.Ref(secret), null, [], false), null), new ManagedReturn(3, null))));
+            check.Equal(tested, CallTo(result, update) is { Invocation.Arguments: [var passed] } && (passed is AddressValue { Target: IndirectValue { Address: var place } } ? place : passed).Equals(field), $"引用类型上的受约束调用：{(tested ? "等于读出、判空、虚调用" : "不等于不判空的直接调用")}");
+        }
+    }
+
+    /// <summary>定义取自值类型的实例时，方法体里写成经约束的接口调用，不再提到见证实例的状态机。</summary>
+    private static void Definition_CallsThroughConstraint(Assertions check)
+    {
+        foreach (var constrained in new[] { true, false })
+        {
+            var f = CreateAsync();
+            if (constrained) f.Start.GenericParameters[0].Constraints = [Env.Ref(f.InterfaceMoveNext.Owner)];
+            var local = Env.Local(1, f.T);
+            foreach (var (name, receiver) in new (string, ManagedValue)[] { ("引用", new ArgumentValue(0, new ByRefRef(f.T), 64)), ("局部", local) })
+            {
+                var body = Body(MethodRef.Open(f.Start), new ManagedCall(1, new ManagedInvocation(Env.Ref(f.MoveNext), receiver, [], false), null) { Pending = Denied(1) }, new ManagedReturn(2, null));
+                var call = (ManagedCall)Cpp2CS.Recovery.Lowering.ConstrainedReceivers.Run(body).Blocks[0].Statements[0];
+                check.Equal(constrained, call is { Pending: null, Invocation: { Virtual: true, Constraint: GenericParameterRef { Name: "T" }, Receiver.Type: ByRefRef { Element: GenericParameterRef { Name: "T" } } } } && call.Invocation.Method.Method == f.InterfaceMoveNext,
+                    $"泛型定义：类型形参的{name}上直接调用实参的方法，{(constrained ? "写成经约束的接口调用" : "没有对应的约束时不变")}");
+            }
+        }
+    }
+
+    private static void Boxed_ComparedWithNull(Assertions check)
+    {
+        var e = CreateEnv();
+        var obj = Env.Ref(e.Obj);
+        var helper = e.AddType(e.Core, "Core", "Helper", TypeAttributes.Public | TypeAttributes.Class);
+        var secret = e.AddMethod(helper, "Secret", MethodAttributes.Private | MethodAttributes.Static, e.Void, ("x", e.Int32));
+        var use = e.AddMethod(helper, "Use", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("x", e.Int32));
+        use.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = 0 }];
+        var holder = e.AddType(e.Core, "Core", "Holder", TypeAttributes.Public | TypeAttributes.Class);
+        var count = e.AddField(holder, "Count", FieldAttributes.Public, e.Int32);
+        var nullable = e.AddType(e.Core, "System", "Nullable`1", TypeAttributes.Public | TypeAttributes.Sealed, isValue: true);
+        nullable.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = 0 }];
+        var hasValue = e.AddField(nullable, "hasValue", FieldAttributes.Private, e.Bool);
+        e.Layouts.Struct(nullable, new DefinitionRef(nullable, [e.Int32]), (hasValue, e.Bool, 1, 0));
+        var x = new ArgumentValue(0, e.Int32, 32);
+        ManagedValue Zero(TypeRef type) => new ConstantValue(0, type, 64);
+
+        void Case(string name, bool expected, ManagedValue condition)
+        {
+            var caller = e.AddMethod(e.AddType(e.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class), "Run", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("x", e.Int32));
+            var method = new MethodRef(use, [], [e.Int32]);
+            var target = new ManagedInvocation(Env.Ref(secret), null, [x], false);
+            var result = Fold(e, caller, Body(Env.Ref(caller), new ManagedCall(0x11, target, null) { Pending = Denied(0x11) }, new ManagedReturn(0x12, null)),
+                (method, Body(method, new ManagedCheck(0, condition, Env.Ref(e.NreCtor)), new ManagedCall(1, target, null), new ManagedReturn(2, null))));
+            check.Equal(expected, CallTo(result, use) is not null, "装箱后与空比较：" + name);
+        }
+        ComparisonValue Compare(ManagedValue left, ManagedValue right, Cond condition = Cond.Eq) => new(condition, left, right, e.Bool);
+        Case("值类型装箱后不是空", true, Compare(new BoxValue(x, e.Int32, obj), Zero(obj)));
+        Case("空写在左边", true, Compare(Zero(obj), new BoxValue(x, e.Int32, obj)));
+        Case("不等于空恒成立", false, Compare(new BoxValue(x, e.Int32, obj), Zero(obj), Cond.Ne));
+        Case("只处理相等与不等", false, Compare(new BoxValue(x, e.Int32, obj), Zero(obj), Cond.Ugt));
+        Case("Nullable 装箱后可能是空", false, Compare(new BoxValue(new ConstantValue(0, new DefinitionRef(nullable, [e.Int32]), 0), new DefinitionRef(nullable, [e.Int32]), obj), Zero(obj)));
+        Case("操作数仍要求值，它可能抛出", false, Compare(new BoxValue(new FieldValue(Zero(Env.Ref(holder)), Env.Ref(count), e.Int32, 32), e.Int32, obj), Zero(obj)));
+        Case("与非空对象比较不定", false, Compare(new BoxValue(x, e.Int32, obj), new StringValue("s", e.Types.String)));
+
+        // 装箱得到的对象是否已知非空：模板对它判空，调用方没有判空。装箱在证明的这一段之前，或两侧各有一次。
+        void NonNull(string name, bool expected, TypeRef boxed, bool inside)
+        {
+            var show = e.AddMethod(helper, "Show", MethodAttributes.Private | MethodAttributes.Static, e.Void, ("o", obj));
+            var wrap = e.AddMethod(helper, "Wrap", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("v", inside ? boxed : obj));
+            wrap.GenericParameters = use.GenericParameters;
+            var method = new MethodRef(wrap, [], [e.Int32]);
+            var caller = e.AddMethod(e.AddType(e.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class), "Run", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("v", boxed));
+            var (mine, own) = (Env.Local(1, obj), Env.Local(2, obj));
+            var width = e.Types.ValueWidth(boxed);
+            ManagedValue taken = inside ? own : new ArgumentValue(0, obj, 64);
+            var template = new List<ManagedStatement> { new ManagedCheck(1, Compare(taken, Zero(obj)), Env.Ref(e.NreCtor)), new ManagedCall(2, new ManagedInvocation(Env.Ref(show), null, [taken], false), null), new ManagedReturn(3, null) };
+            if (inside) template.Insert(0, new ManagedAssignment(0, own, new BoxValue(new ArgumentValue(0, boxed, width), boxed, obj)));
+            var result = Fold(e, caller, Body(Env.Ref(caller), new ManagedAssignment(0x10, mine, new BoxValue(new ArgumentValue(0, boxed, width), boxed, obj)),
+                new ManagedCall(0x11, new ManagedInvocation(Env.Ref(show), null, [mine], false), null) { Pending = Denied(0x11) }, new ManagedReturn(0x12, null)), (method, Body(method, [.. template])));
+            check.Equal(expected, CallTo(result, wrap) is not null, $"装箱的结果：{name}（{(inside ? "两侧各装箱一次" : "先装箱再进入这一段")}）");
+        }
+        foreach (var inside in new[] { false, true })
+        {
+            NonNull("值类型装箱得到新对象，非空", true, e.Int32, inside);
+            NonNull("Nullable 装箱可能得到空引用", false, new DefinitionRef(nullable, [e.Int32]), inside);
+            NonNull("类型形参装箱可能得到空引用", false, new GenericParameterRef("T", false, 0), inside);
+        }
+    }
+
+    /// <summary>类型形参的相等比较代入值类型后，仍是装箱后的引用比较。</summary>
+    private static void Instantiate_ComparesBoxed(Assertions check)
+    {
+        var f = CreateAsync();
+        var e = f.E;
+        var open = MethodRef.Open(f.Start);
+        var use = f.T;
+        ComparisonValue Mapped(TypeRef parameter, ManagedValue right, TypeRef actual, Cond condition = Cond.Eq)
+        {
+            var left = new IndirectValue(new ArgumentValue(0, new ByRefRef(parameter), 64), parameter, 64);
+            var body = ManagedTypeMap.Instantiate(Body(open, new ManagedCheck(0, new ComparisonValue(condition, left, right, e.Bool), Env.Ref(e.NreCtor)), new ManagedReturn(1, null)), new MethodRef(f.Start, [], [actual]), e.Types);
+            return (ComparisonValue)((ManagedCheck)body.Blocks[0].Statements[0]).Condition;
+        }
+        ManagedValue Null(TypeRef type) => new ConstantValue(0, type, 64);
+        foreach (var condition in new[] { Cond.Eq, Cond.Ne })
+            check.True(Mapped(use, Null(use), f.MachineRef, condition) is { Left: BoxValue { Boxed: var boxed }, Right: ConstantValue { Bits: 0, Width: 64, Type: var zero } } && boxed.Equals(f.MachineRef) && zero.Equals(e.Types.Object),
+                $"代入比较：结构体装箱后与空引用比较（{condition}）");
+        check.True(Mapped(use, Null(use), f.MachineRef, Cond.Ugt) is { Left: IndirectValue, Right: ConstantValue }, "代入比较：写出时只有相等与不等装箱，其他比较不变");
+        check.True(Mapped(use, Null(use), e.Types.String) is { Left: IndirectValue, Right: ConstantValue }, "代入比较：代入引用类型时不装箱");
+        var scalar = new GenericParameterRef("T", true, 0) { Parameter = f.Start.GenericParameters[0], Binding = new NativeBinding(NativeBindingKind.Scalar, e.Int32) };
+        check.True(Mapped(scalar, Null(scalar), e.Int32) is { Left: IndirectValue, Right: ConstantValue }, "代入比较：标量实例比较的是值，不装箱");
+        check.True(Mapped(use, new ArgumentValue(1, e.Types.Object, 64), f.MachineRef) is { Left: BoxValue, Right: ArgumentValue }, "代入比较：另一侧已是对象时只装箱类型形参的一侧");
+        check.True(ManagedTypeMap.Instantiate(Body(open, new ManagedCheck(0, new ComparisonValue(Cond.Eq, new ArgumentValue(1, e.Int32, 32), new ConstantValue(0, e.Int32, 32), e.Bool), Env.Ref(e.NreCtor))), f.Closed, e.Types)
+            .Blocks[0].Statements[0] is ManagedCheck { Condition: ComparisonValue { Left: ArgumentValue } }, "代入比较：与类型形参无关的比较不变");
+    }
+
+    /// <summary>传给 ref 形参的地址：结构体与它开头的字段地址相同，形参类型说明要的是哪一个。</summary>
+    private static void Address_LeadingField(Assertions check)
+    {
+        void Case(string name, bool expected, int runnerOffset = 0, bool twin = false, bool nested = false, bool scalar = false)
+        {
+            var e = CreateEnv();
+            var obj = Env.Ref(e.Obj);
+            var builder = e.AddType(e.Core, "Core", "Builder", TypeAttributes.Public | TypeAttributes.Sealed, isValue: true);
+            var builderRef = Env.Ref(builder);
+            var inner = e.AddType(e.Core, "Core", "Inner", TypeAttributes.Public | TypeAttributes.Sealed, isValue: true);
+            var value = e.AddField(inner, "value", FieldAttributes.Private, obj);
+            e.Layouts.Struct(inner, Env.Ref(inner), (value, obj, 8, 0));
+            var runner = e.AddField(builder, "runner", FieldAttributes.Private, nested ? Env.Ref(inner) : obj);
+            var second = e.AddField(builder, "second", FieldAttributes.Private, twin ? obj : e.Int32);
+            e.Layouts.Struct(builder, builderRef, (runner, runner.Type, 8, runnerOffset), (second, second.Type, twin ? 8 : 4, twin ? 0 : 8 - runnerOffset));
+            var element = scalar ? e.Int32 : (TypeRef)obj;
+            var secret = e.AddMethod(builder, "Register", MethodAttributes.Private | MethodAttributes.Static, e.Void, ("target", new ByRefRef(element)));
+            var use = e.AddMethod(builder, "Use", MethodAttributes.Public, e.Void);
+            var holder = e.AddType(e.App, "App", "Holder", TypeAttributes.Public | TypeAttributes.Class);
+            var field = e.AddField(holder, "builder", FieldAttributes.Public, builderRef);
+            var caller = e.AddMethod(holder, "Run", MethodAttributes.Public, e.Void);
+            var location = new FieldValue(new ArgumentValue(-1, Env.Ref(holder), 64), Env.Ref(field), builderRef, 0);
+            ManagedValue passed = new FieldValue(location, Env.Ref(runner), runner.Type, nested ? 0 : 64);
+            if (nested) passed = new FieldValue(passed, Env.Ref(value), obj, 64);
+            var result = Fold(e, caller, Body(Env.Ref(caller),
+                new ManagedCall(0x11, new ManagedInvocation(Env.Ref(secret), null, [new AddressValue(passed)], false), null) { Pending = Denied(0x11) }, new ManagedReturn(0x12, null)),
+                (Env.Ref(use), Body(Env.Ref(use), new ManagedCall(1, new ManagedInvocation(Env.Ref(secret), null, [new ArgumentValue(-1, new ByRefRef(builderRef), 64)], false), null), new ManagedReturn(2, null))));
+            check.Equal(expected, CallTo(result, use) is not null, "传给 ref 形参的地址：" + name);
+        }
+        Case("结构体的地址就是它开头字段的地址", true);
+        Case("开头的字段可以再嵌套", true, nested: true);
+        Case("字段不在开头时不是同一个地址", false, runnerOffset: 8);
+        Case("形参要的类型不是开头字段的类型", false, scalar: true);
+        Case("开头有两个同类型的字段时不选", false, twin: true);
+
+        // 基元的布局里也有一个同类型的字段，它不是结构体，不往里取。
+        var env = CreateEnv();
+        var m = env.AddField(env.Int32.Definition, "m_value", FieldAttributes.Private, env.Int32);
+        env.Layouts.Struct(env.Int32.Definition, env.Int32, (m, env.Int32, 4, 0));
+        var counter = env.AddType(env.Core, "Core", "Counter", TypeAttributes.Public | TypeAttributes.Class);
+        var reference = new ByRefRef(env.Int32);
+        var add = env.AddMethod(counter, "AddCore", MethodAttributes.Private | MethodAttributes.Static, env.Void, ("target", reference));
+        var shared = env.AddMethod(counter, "Add", MethodAttributes.Public | MethodAttributes.Static, env.Void, ("target", reference));
+        var run = env.AddMethod(env.AddType(env.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class), "Run", MethodAttributes.Public | MethodAttributes.Static, env.Void);
+        var count = Env.Local(1, env.Int32);
+        var folded = Fold(env, run, Body(Env.Ref(run), new ManagedAssignment(0x10, count, new ConstantValue(1, env.Int32, 32)),
+            new ManagedCall(0x11, new ManagedInvocation(Env.Ref(add), null, [new AddressValue(count)], false), null) { Pending = Denied(0x11) }, new ManagedReturn(0x12, null)),
+            (Env.Ref(shared), Body(Env.Ref(shared), new ManagedCall(1, new ManagedInvocation(Env.Ref(add), null, [new ArgumentValue(0, reference, 64)], false), null), new ManagedReturn(2, null))));
+        check.True(CallTo(folded, shared) is not null, "传给 ref 形参的地址：基元不当作结构体");
+    }
+
+    /// <summary>写出的调用自己会触发声明类型的类初始化，原代码没有这次初始化时不能折回。</summary>
+    private static void Call_InitializesItsClass(Assertions check)
+    {
+        void Case(string name, bool expected, bool constructor = true, bool initialized = false, bool isValue = true, bool isStatic = false, bool result = false)
+        {
+            var e = CreateEnv();
+            var token = e.AddType(e.Core, "Core", "Token", TypeAttributes.Public | TypeAttributes.BeforeFieldInit | (isValue ? TypeAttributes.Sealed : TypeAttributes.Class), isValue: isValue);
+            var tokenRef = Env.Ref(token);
+            if (isValue) e.Layouts.Struct(token, tokenRef, (e.AddField(token, "id", FieldAttributes.Private, e.Int32), e.Int32, 4, 0));
+            if (constructor) e.AddMethod(token, ".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.RTSpecialName, e.Void);
+            var secret = e.AddMethod(e.AddType(e.Core, "Core", "Helper", TypeAttributes.Public | TypeAttributes.Class), "Secret", MethodAttributes.Private | MethodAttributes.Static, result ? e.Int32 : e.Void);
+            var use = e.AddMethod(token, "Use", MethodAttributes.Public | (isStatic ? MethodAttributes.Static : 0), result ? e.Int32 : e.Void);
+            var caller = e.AddMethod(e.AddType(e.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class), "Run", MethodAttributes.Public | MethodAttributes.Static, result ? e.Int32 : e.Void,
+                ("t", isValue ? new ByRefRef(tokenRef) : tokenRef));
+            // 引用类型的实例方法自己不触发，值类型的接收者没有出现在方法体里，写回时取不到，所以让方法体提到它。
+            ManagedStatement[] Calls(ulong at, ManagedValue? self, PendingAccess? pending)
+            {
+                var value = result ? Env.Local((int)at, e.Int32) : null;
+                var touch = self is { Type: ByRefRef } ? new ManagedStatement[] { new ManagedStore(at, new IndirectValue(self, tokenRef), new ComposedValue(tokenRef, [])) } : [];
+                return [.. touch, new ManagedCall(at + 1, new ManagedInvocation(Env.Ref(secret), null, [], false), value) { Pending = pending }, new ManagedReturn(at + 2, value)];
+            }
+            var body = new List<ManagedStatement>(Calls(0x10, isStatic ? null : new ArgumentValue(0, isValue ? new ByRefRef(tokenRef) : tokenRef, 64), Denied(0x11)));
+            if (initialized) body.Insert(0, new ManagedCall(8, new ManagedInvocation(Env.Ref(e.RunCctor), null, [new TypeHandleValue(tokenRef, e.Types.RuntimeTypeHandle, 64)], false), null));
+            var folded = Fold(e, caller, Body(Env.Ref(caller), [.. body]), (Env.Ref(use), Body(Env.Ref(use), Calls(1, isStatic ? null : new ArgumentValue(-1, isValue ? new ByRefRef(tokenRef) : tokenRef, 64), null))));
+            check.Equal(expected, CallTo(folded, use) is not null, "折回的调用触发类初始化：" + name);
+        }
+        Case("值类型的实例方法，原代码没有初始化", false);
+        Case("值类型的实例方法，原代码先初始化过", true, initialized: true);
+        Case("没有静态构造函数时没有初始化", true, constructor: false);
+        Case("静态方法，原代码没有初始化", false, isValue: false, isStatic: true);
+        Case("静态方法，原代码先初始化过", true, isValue: false, isStatic: true, initialized: true);
+        Case("有返回值的静态方法，原代码没有初始化", false, isValue: false, isStatic: true, result: true);
+    }
+
+    /// <summary>局部在区域里写好后第一次把地址交出：调用之前先写好它。</summary>
+    private static void Local_WrittenBeforeHandOver(Assertions check)
+    {
+        void Case(string name, bool expected, bool handler = false, bool differs = false, bool exposed = false, bool unchanged = false, bool constructed = false, bool whole = true)
+        {
+            var e = CreateEnv();
+            var obj = Env.Ref(e.Obj);
+            var inner = e.AddType(e.Core, "Core", "Inner", TypeAttributes.Public | TypeAttributes.Sealed, isValue: true);
+            var innerRef = Env.Ref(inner);
+            var source = e.AddField(inner, "source", FieldAttributes.Private, obj);
+            e.Layouts.Struct(inner, innerRef, (source, obj, 8, 0));
+            var token = e.AddType(e.Core, "Core", "Token", TypeAttributes.Public | TypeAttributes.Sealed, isValue: true);
+            var tokenRef = Env.Ref(token);
+            var part = e.AddField(token, "part", constructed ? FieldAttributes.Private : FieldAttributes.Public, innerRef);
+            e.Layouts.Struct(token, tokenRef, (part, innerRef, 8, 0));
+            // 字段不可访问时经构造函数写回：构造函数收整个内层结构体，或只收它里面的那个字段。
+            var constructor = e.AddMethod(token, ".ctor", MethodAttributes.Public | MethodAttributes.RTSpecialName, e.Void, ("v", whole ? innerRef : obj));
+            ManagedValue own = new FieldValue(new ArgumentValue(-1, new ByRefRef(tokenRef), 64), Env.Ref(part), innerRef, 0);
+            var construct = Body(Env.Ref(constructor), new ManagedStore(0, whole ? own : new FieldValue(own, Env.Ref(source), obj, 64), new ArgumentValue(0, whole ? innerRef : obj, whole ? 0 : 64)), new ManagedReturn(1, null));
+            var helper = e.AddType(e.Core, "Core", "Helper", TypeAttributes.Public | TypeAttributes.Class);
+            var secret = e.AddMethod(helper, "Secret", MethodAttributes.Private | MethodAttributes.Static, e.Void, ("t", new ByRefRef(tokenRef)));
+            var ready = e.AddMethod(helper, "Ready", MethodAttributes.Public | MethodAttributes.Static, e.Bool);
+            var save = e.AddMethod(helper, "Save", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("t", new ByRefRef(tokenRef)));
+            var use = e.AddMethod(helper, "Use", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("t", new ByRefRef(tokenRef)));
+            var caller = e.AddMethod(e.AddType(e.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class), "Run", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("a", innerRef), ("b", innerRef));
+            var (local, flag, seen) = (Env.Local(1, tokenRef), Env.Local(2, e.Bool), Env.Local(3, tokenRef));
+            var error = Env.Local(4, obj);
+            ManagedStore Write(int argument) => new(0x20, new FieldValue(local, Env.Ref(part), innerRef, 0), new ArgumentValue(argument, innerRef, 0));
+            var pass = new ManagedCall(0x30, new ManagedInvocation(Env.Ref(secret), null, [new AddressValue(local)], false), null) { Pending = Denied(0x30) };
+            var before = new List<ManagedStatement> { new ManagedAssignment(8, local, new ComposedValue(tokenRef, [])) };
+            if (unchanged) before.Add(Write(0));
+            if (exposed) before.Add(new ManagedCall(9, new ManagedInvocation(Env.Ref(save), null, [new AddressValue(local)], false), null));
+            var ask = new ManagedCall(0x11, new ManagedInvocation(Env.Ref(ready), null, [], false), flag);
+            var branch = new ManagedBranch(0x12, flag, new(0x20, []), new(0x28, []));
+            ManagedStatement[] Side(int argument) => unchanged ? [new ManagedJump(0x22, new(0x30, []))] : [Write(argument), new ManagedJump(0x22, new(0x30, []))];
+            var blocks = new List<ManagedBlock>
+            {
+                new(0, [.. before, new ManagedJump(0xf, new(0x10, []))]), new(0x10, [ask, branch]), new(0x20, Side(0)), new(0x28, Side(differs ? 1 : 0)), new(0x30, [pass, new ManagedReturn(0x31, null)]),
+            };
+            var body = new ManagedBody(Env.Ref(caller), blocks);
+            if (handler)
+                body = body with
+                {
+                    Blocks = [.. blocks, new(0x40, [new ManagedAssignment(0x40, seen, local), new ManagedCall(0x41, new ManagedInvocation(Env.Ref(save), null, [new AddressValue(seen)], false), null), new ManagedReturn(0x42, null)])],
+                    Regions = [new ManagedRegion([0x10, 0x20, 0x28, 0x30], 0x40, [0x40], error, ManagedRegionKind.Catch)],
+                };
+            // 原代码先问 Ready，再把写好的局部交出；两条分支只是为了让写入落在第一个事件之后。
+            var template = new ManagedBody(Env.Ref(use), [new(0, [new ManagedCall(1, new ManagedInvocation(Env.Ref(ready), null, [], false), Env.Local(5, e.Bool)),
+                new ManagedCall(2, new ManagedInvocation(Env.Ref(secret), null, [new ArgumentValue(0, new ByRefRef(tokenRef), 64)], false), null), new ManagedReturn(3, null)])]);
+            var result = constructed ? Fold(e, caller, body, (Env.Ref(use), template), (Env.Ref(constructor), construct)) : Fold(e, caller, body, (Env.Ref(use), template));
+            var statements = result.Body.Blocks.SelectMany(b => b.Statements).ToList();
+            var at = statements.FindIndex(s => s is ManagedCall c && c.Invocation.Method.Method == use);
+            check.Equal(expected, at >= 0, "交出前写好的局部：" + name);
+            if (expected && !unchanged) check.True(at > 0 && statements[at - 1] is ManagedAssignment { Value: ComposedValue { Leaves: [{ Value: ArgumentValue { Index: 0 } }] } or NewObjectValue { Arguments: [ArgumentValue { Index: 0 }] } } written
+                && written.Target.Equals(local), "交出前写好的局部：" + name + "，写在调用之前");
+            if (expected && unchanged) check.True(!statements.Skip(1).Any(s => s is ManagedAssignment a && a.Target.Equals(local)), "交出前写好的局部：" + name + "，不重复写");
+        }
+        Case("整个内层结构体来自调用方的值", true);
+        Case("内层结构体整个交给构造函数", true, constructed: true);
+        Case("构造函数要的是内层结构体里不可访问的字段", false, constructed: true, whole: false);
+        Case("入口处已经写好", true, unchanged: true);
+        Case("途中的调用抛出时处理块会读到它", false, handler: true);
+        Case("各路径写的内容不同", false, differs: true);
+        Case("地址早已交出，途中的调用看得到它", false, exposed: true);
+
+        // 模板只经引用读内容，这一段里没有把地址交出去：不需要提前写。
+        var env = CreateEnv();
+        var text = Env.Ref(env.Obj);
+        var cell = env.AddType(env.Core, "Core", "Cell", TypeAttributes.Public | TypeAttributes.Sealed, isValue: true);
+        var held = env.AddField(cell, "held", FieldAttributes.Public, text);
+        env.Layouts.Struct(cell, Env.Ref(cell), (held, text, 8, 0));
+        var tools = env.AddType(env.Core, "Core", "Tools", TypeAttributes.Public | TypeAttributes.Class);
+        var show = env.AddMethod(tools, "ShowCore", MethodAttributes.Private | MethodAttributes.Static, env.Void, ("o", text));
+        var peek = env.AddMethod(tools, "Peek", MethodAttributes.Public | MethodAttributes.Static, env.Void, ("c", new ByRefRef(Env.Ref(cell))));
+        var run = env.AddMethod(env.AddType(env.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class), "Run", MethodAttributes.Public | MethodAttributes.Static, env.Void, ("c", Env.Ref(cell)));
+        var own = Env.Local(1, Env.Ref(cell));
+        var peeked = Fold(env, run, Body(Env.Ref(run), new ManagedStore(0x10, own, new ArgumentValue(0, Env.Ref(cell), 0)),
+            new ManagedCall(0x11, new ManagedInvocation(Env.Ref(show), null, [new FieldValue(own, Env.Ref(held), text, 64)], false), null) { Pending = Denied(0x11) }, new ManagedReturn(0x12, null)),
+            (Env.Ref(peek), Body(Env.Ref(peek), new ManagedCall(1, new ManagedInvocation(Env.Ref(show), null, [new FieldValue(new ArgumentValue(0, new ByRefRef(Env.Ref(cell)), 64), Env.Ref(held), text, 64)], false), null), new ManagedReturn(2, null))));
+        check.True(CallTo(peeked, peek) is not null, "交出前写好的局部：模板只经引用读内容时照常折回");
+    }
+}

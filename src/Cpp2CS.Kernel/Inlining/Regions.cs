@@ -679,13 +679,28 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             return local;
         // 逐叶子组成，缺的叶子为零。
         var parts = new List<(IReadOnlyList<FieldRef> Path, ManagedValue Value)>();
+        var whole = new HashSet<FieldRef>();
         foreach (var i in own)
         {
-            if (tuple.Args[i].IsConstant && tuple.Args[i].Bits == 0) continue;
-            if (leaves[i].Path.Count == 0 || Reify(attempt, moment, tuple.Args[i], leaves[i].Type) is not { } value) return null;
-            parts.Add((leaves[i].Path.Fields, value));
+            if (tuple.Args[i].IsConstant && tuple.Args[i].Bits == 0 || leaves[i].Path.Count > 0 && whole.Contains(leaves[i].Path.Fields[0])) continue;
+            if (leaves[i].Path.Count > 0 && Reify(attempt, moment, tuple.Args[i], leaves[i].Type) is { } value) parts.Add((leaves[i].Path.Fields, value));
+            else if (leaves[i].Path.Count > 1 && Nested(leaves[i].Path.Fields[0]) is { } nested)
+            {
+                parts.RemoveAll(p => p.Path[0].Equals(leaves[i].Path.Fields[0]));
+                parts.Add(([leaves[i].Path.Fields[0]], nested));
+                whole.Add(leaves[i].Path.Fields[0]);
+            }
+            else return null;
         }
         return Compose(structure, parts, moment);
+
+        // 内层结构体的叶子单独写不出（字段不可访问）时，整个内层结构体可能就是某个局部或位置的值。
+        ManagedValue? Nested(FieldRef field)
+        {
+            if (FieldType(field) is not DefinitionRef inner || !attempt.Interpreter.IsStruct(inner)) return null;
+            var inside = Enumerable.Range(0, leaves.Length).Where(i => leaves[i].Path.Count > 0 && leaves[i].Path.Fields[0].Equals(field)).Select(i => tuple.Args[i]);
+            return Reify(attempt, moment, attempt.Terms.Tuple(inner, inside.ToArray()), inner);
+        }
     }
 
     /// <summary>
@@ -696,7 +711,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
     {
         if (parts.All(p => p.Path.All(f => evidence.Accessible(f, f.DeclaringType)
             && (f.Field.Attributes & System.Reflection.FieldAttributes.InitOnly) == 0))) return new ComposedValue(structure, parts);
-        if (ValueConstruction?.Invoke(structure, parts) is { } construction) return new NewObjectValue(construction.Constructor, construction.Arguments) { Transparent = true, ProofBody = construction.Body };
+        if (ValueConstruction?.Invoke(structure, parts) is { } construction && construction.Arguments.All(Writable)) return new NewObjectValue(construction.Constructor, construction.Arguments) { Transparent = true, ProofBody = construction.Body };
         if (parts.All(p => p.Path.Count == 1)) return Initializer(structure, parts, moment);
         var direct = new List<(IReadOnlyList<FieldRef> Path, ManagedValue Value)>();
         foreach (var group in parts.GroupBy(p => p.Path[0]))
@@ -707,6 +722,9 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             direct.Add(([group.Key], whole));
         }
         return Compose(structure, direct, moment);
+
+        // 部分是整个内层结构体时，构造函数的实参可能取自它里面不可访问的字段，写不出。
+        bool Writable(ManagedValue argument) => ManagedValues.Walk(argument).All(v => v is not FieldValue { Accessor: null } field || evidence.Accessible(field.Field, field.Receiver.Type));
     }
 
     /// <summary>
@@ -1132,7 +1150,10 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         if (!definition.IsStatic && candidate.Kind == ReplacementKind.Call)
         {
             var bound = attempt.Solver.Apply(attempt.Formals[0]);
-            if (bound.HasFormal || Reify(attempt, before, bound, null) is not { } self) { failure = "接收者不能写回"; return null; }
+            // 模板不读接收者时，行为上看不出它是谁；async 的 Start 由编译器固定写成对状态机自己的构建器字段调用，选定之后同样要通过复核。
+            var self = !bound.HasFormal ? Reify(attempt, before, bound, null)
+                : arguments is [var machine] ? Cpp2CS.Recovery.Control.AsyncForms.Starter(method, machine, types) : null;
+            if (self is null) { failure = "接收者不能写回"; return null; }
             receiver = self;
         }
         if (candidate.Kind == ReplacementKind.BaseConstructor) receiver = new ArgumentValue(-1, caller.Method.DeclaringType, 64);
@@ -1167,6 +1188,10 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             foreach (var part in parts) moved.Add(part.Location);
             early.Add(new ManagedStore(at, place, written));
         }
+        foreach (var formal in attempt.Formals)
+            if (attempt.Solver.Apply(formal) is { Kind: TermKind.Address, Location: { Root: RootKind.Cell, Aux: 0 } storage } && caller.LocalOf(TermTable.CellVariable(storage)) is { } local
+                && HandedOver(attempt, chosen, local) is { } content && Reify(attempt, before, content, local.Type) is { } written)
+                early.Add(new ManagedAssignment(at, local, written));
         if (early.Count > 0) form += "+early";
         // 异常边赋值（5.6）：处理块入口活跃的局部在区域内第一个事件（可能抛出）处已与入口不同时，在调用之前赋好。
         if (caller.HandlerOf(attempt.Block) is { } region)
@@ -1559,6 +1584,22 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         for (var j = 0; j <= exit.Trace && j < trace.Count; j++)
             if (trace[j].Writes.Contains((location, value))) return trace[j].Events == 0;
         return false;
+    }
+
+    /// <summary>
+    /// 实参是调用方局部的地址，而这个局部到区域里才写好、然后第一次交出地址：交出时的内容，要在调用之前写好；调用之后它的内容由被调方决定，
+    /// 不在多出的写入里。交出之前途中的事件看不到这个局部，提前写不改变行为；异常处理块读到它时除外（复核在事件处不比较局部单元的内容）。
+    /// 地址在区域之前就交出、区域里没有交出、内容与入口相同时为 null；各路径的内容是否一致由复核检查。
+    /// </summary>
+    private Term? HandedOver(Attempt attempt, Exit[] chosen, LocalValue local)
+    {
+        if (attempt.Entry.Escaped.Contains(local.Variable)
+            || attempt.Caller.HandlerOf(attempt.Block) is { } region && attempt.Caller.HandlerLiveIn(region).Contains(local.Variable)) return null;
+        var cell = attempt.Terms.CellRoot(0, local.Variable, FieldPath.Empty);
+        var trace = chosen[0].Path.Path.B.Trace;
+        var first = trace.FindIndex(p => p.Exposed.Contains(cell));
+        return first > 0 && attempt.Interpreter.ReadValue(Snapshot(trace[first - 1]), cell, local.Type, false) is { } content
+            && !ReferenceEquals(content, attempt.Entry.Value(local)) ? content : null;
     }
 
     /// <summary>并行赋值写成依次赋值：目标在其他值中被读到时先存入临时局部。</summary>

@@ -643,9 +643,31 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
     /// <summary>实参按形参的存储宽度：比较得到的 0/1 值传给 bool 形参时扩成 bool 的宽度，与形参的项同宽。</summary>
     private Term Argument(Term value, MethodRef method, int index)
     {
-        if (!value.Bit || index >= method.Method.Parameters.Count) return value;
-        var width = types.ValueWidth(method.Concrete(method.Method.Parameters[index].Type));
+        if (index >= method.Method.Parameters.Count) return value;
+        var type = method.Concrete(method.Method.Parameters[index].Type);
+        if (type is ByRefRef { Element: var element }) return Leading(solver.Apply(value), element);
+        if (!value.Bit) return value;
+        var width = types.ValueWidth(type);
         return width > value.Width ? Terms.Widen(value, width) : value;
+    }
+
+    /// <summary>
+    /// 传给 ref element 的地址：地址处是结构体、它偏移 0 处的字段（可以再嵌套）类型正好是 element 时，取这个字段的地址。
+    /// 结构体与它开头的字段地址相同，原生代码看不出写的是哪一个，两侧可能各写一种；形参的类型说明要的是字段。
+    /// </summary>
+    private Term Leading(Term address, TypeRef element)
+    {
+        var location = address.Kind == TermKind.Address ? address.Location
+            : address.Kind == TermKind.Atom && address.Hint is ByRefRef ? Terms.ReferenceRoot(address, FieldPath.Empty) : null;
+        if (location is null || Stored(location) is not DefinitionRef structure || !IsStruct(structure)) return address;
+        var leading = types.Leaves(structure).Where(l => l.Offset == 0).SelectMany(l => Enumerable.Range(1, l.Path.Count).Select(n => l.Path.Take(n).ToArray()))
+            .Where(p => FieldType(p[^1]).Equals(element)).Select(p => Terms.Path(p)).Distinct().ToArray();
+        return leading is [var path] ? Terms.Address(Terms.Append(location, path)) : address;
+
+        static TypeRef FieldType(FieldRef field) => field.DeclaringType is DefinitionRef owner ? field.Field.Type.Substitute(owner.Arguments, []) : field.Field.Type;
+        // 位置里存放的类型：最内层字段的类型，或引用指向的类型；局部单元与数组元素的项里没有类型，不作判断。
+        static TypeRef? Stored(Term location) => TermTable.PathOf(location) is { Count: > 0 } path ? FieldType(path.Fields[^1])
+            : location.Root == RootKind.Reference && location.Args[0].Hint is ByRefRef { Element: var pointee } ? pointee : null;
     }
 
     private Stop Fail(string reason) => new(StopKind.Fail) { Reason = reason };
@@ -1129,7 +1151,7 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
         if (evt.Barrier) Barrier(side);
         side.Events++;
         if (evt.Kind == EventKind.ClassInit) side.Initialized = side.Initialized.Add((DefinitionRef)evt.Identity);
-        if (evt.Allocates && result is not null)
+        if (evt.Allocates && result is not null && !(evt.Kind == EventKind.Box && !EntryFacts.BoxesToObject((TypeRef)evt.Identity)))
         {
             solver.Allocations.Add(result);
             side.Fresh = side.Fresh.Add(result);

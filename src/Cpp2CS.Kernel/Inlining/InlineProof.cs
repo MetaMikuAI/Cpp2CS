@@ -289,13 +289,21 @@ internal sealed class InlineProof
 
     private sealed record Anchor(ulong Block, int Index, ManagedValue? Access, ManagedCall? Call, PendingAccess Pending);
 
+    /// <summary>
+    /// 泛型方法的原生实例直接调用类型实参自己的方法：定义里写的是经约束的接口调用，实参类型的可见性与它无关，不是内联了某个包装。
+    /// 为它找包装只会恢复实参所在类的全部方法，还会绕回正在恢复的方法。方法是封闭实例时看实参，是取自值类型实例的定义时接收者的类型是类型形参。
+    /// 只有值类型自己实现或重写的方法才会这样直接调用：引用类型上受约束调用总要分派，非虚的私有方法则是内联了实参的公开方法。
+    /// </summary>
+    private static bool OnTypeArgument(MethodRef method, ManagedInvocation invocation) =>
+        invocation.Method.Method is { IsVirtual: true, Owner.IsValueType: true } && (invocation.Receiver?.Type is GenericParameterRef or ByRefRef { Element: GenericParameterRef } || method.TypeArguments.Concat(method.MethodArguments).Any(a => a.Equals(invocation.Method.DeclaringType)));
+
     private static IEnumerable<Anchor> Pending(ManagedBody body)
     {
         foreach (var block in body.Blocks)
             for (var i = 0; i < block.Statements.Count; i++)
             {
                 var statement = block.Statements[i];
-                if (statement is ManagedCall { Pending: { } callPending } call && !NeedsForwarder(call))
+                if (statement is ManagedCall { Pending: { } callPending } call && !NeedsForwarder(call) && !OnTypeArgument(body.Method, call.Invocation))
                     yield return new Anchor(block.Address, i, null, call, callPending);
                 foreach (var value in ManagedValues.Of(statement).Concat(ManagedValues.CopiedValues(statement)).SelectMany(ManagedValues.Walk))
                     if (PendingOf(value) is { } pending) yield return new Anchor(block.Address, i, value, null, pending);
@@ -544,7 +552,7 @@ internal sealed class InlineProof
                 ? (receiver is null ? field!.DeclaringType : null)
                 : (method.Method.IsStatic && method.DeclaringType.Equals(anchor.Call.Invocation.Method.DeclaringType) ? method.DeclaringType : null);
             var initializedTypes = facts.At(anchor.Block, anchor.Index).Initialized;
-            if (evidence.CallFailure(method, candidateReceiver, initialized, initializedTypes) is { } illegal) { reasons.Add((illegal, -1)); continue; }
+            if ((evidence.CallFailure(method, candidateReceiver, initialized, initializedTypes) ?? evidence.InitializationFailure(method, initializedTypes)) is { } illegal) { reasons.Add((illegal, -1)); continue; }
             var (nearest, distance) = ((string?)null, -1);
             var reached = -1;
             var (starts, impossible) = (0, 0);
@@ -726,7 +734,7 @@ internal sealed class InlineProof
 
     private static bool CallsTarget(ManagedBody body, MethodRef target) =>
         body.Blocks.SelectMany(b => b.Statements).Any(statement =>
-            statement is ManagedCall call && SameMethod(call.Invocation.Method, target)
+            statement is ManagedCall call && SameMethod(Program.Target(call.Invocation), target)
             || ManagedValues.Of(statement).Concat(ManagedValues.CopiedValues(statement)).SelectMany(ManagedValues.Walk)
                 .Any(v => v is StaticCallValue staticCall && SameMethod(staticCall.Method, target)));
 

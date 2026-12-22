@@ -23,9 +23,9 @@ public static class ManagedTypeMap
     /// <summary>只代入一次调用实参。保留访问器和间接访问，禁止在核对发布体时额外化简。</summary>
     internal static ManagedBody Instantiate(ManagedBody body, MethodRef call, ManagedTypes types) =>
         call.TypeArguments.Count == 0 && call.MethodArguments.Count == 0
-            ? body : Map(body, call.Concrete, types.ValueWidth, instantiate: true);
+            ? body : Map(body, call.Concrete, types.ValueWidth, instantiate: true, types.Object);
 
-    private static ManagedBody Map(ManagedBody body, Func<TypeRef, TypeRef> map, Func<TypeRef, int>? widthOf, bool instantiate)
+    private static ManagedBody Map(ManagedBody body, Func<TypeRef, TypeRef> map, Func<TypeRef, int>? widthOf, bool instantiate, TypeRef? boxed = null)
     {
         int W(TypeRef before, TypeRef after, int width) => widthOf is not null && !before.Equals(after) ? widthOf(after) : width;
         FieldRef Field(FieldRef f) => f with { DeclaringType = map(f.DeclaringType) };
@@ -36,6 +36,20 @@ public static class ManagedTypeMap
             Width = W(a.ValueType, map(a.ValueType), a.Width)
         };
         LocalValue Local(LocalValue l) => l with { Type = map(l.Type), Width = W(l.Type, map(l.Type), l.Width) };
+        // 类型形参的相等比较写成装箱后比较引用（不是标量实例时）：代入值类型后仍是装箱后比较，不是两个值的比较。
+        ManagedValue Compared(ManagedValue operand, ComparisonValue comparison)
+        {
+            var mapped = Value(operand);
+            if (boxed is null || comparison.Condition is not (Cpp2CS.Ir.Cond.Eq or Cpp2CS.Ir.Cond.Ne)
+                || comparison.Left.Type is GenericParameterRef { NativeScalar: not null } || comparison.Right.Type is GenericParameterRef { NativeScalar: not null }
+                || !new[] { comparison.Left, comparison.Right }.Any(o => o.Type is GenericParameterRef && map(o.Type) is DefinitionRef { Definition.IsValueType: true })) return mapped;
+            return mapped switch
+            {
+                ConstantValue { Bits: 0 } => new ConstantValue(0, boxed, 64),
+                { Type: DefinitionRef { Definition.IsValueType: true } } => new BoxValue(mapped, mapped.Type, boxed),
+                _ => mapped,
+            };
+        }
         ManagedValue Value(ManagedValue value) => value switch
         {
             ArgumentValue v => v with { Type = map(v.Type), Width = W(v.Type, map(v.Type), v.Width) },
@@ -74,7 +88,7 @@ public static class ManagedTypeMap
             BinaryValue v => v with { Left = Value(v.Left), Right = Value(v.Right), Type = map(v.Type) },
             UnaryValue v => v with { Operand = Value(v.Operand), Type = map(v.Type) },
             ConversionValue v => v with { Operand = Value(v.Operand), Type = map(v.Type) },
-            ComparisonValue v => v with { Left = Value(v.Left), Right = Value(v.Right), Type = map(v.Type) },
+            ComparisonValue v => v with { Left = Compared(v.Left, v), Right = Compared(v.Right, v), Type = map(v.Type) },
             ChoiceValue v => v with { Condition = Value(v.Condition), True = Value(v.True), False = Value(v.False), Type = map(v.Type) },
             BooleanValue v => v with { Left = Value(v.Left), Right = Value(v.Right), Type = map(v.Type) },
             NegatedValue v => v with { Operand = Value(v.Operand), Type = map(v.Type) },

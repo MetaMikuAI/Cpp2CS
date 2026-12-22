@@ -331,7 +331,7 @@ internal sealed partial class CilBodyWriter
                 case ManagedCall call:
                     {
                         var invocation = call.Invocation;
-                        var through = ThroughConstraint(invocation);
+                        var through = invocation.ThroughConstraint();
                         var parameter = through?.Parameter
                             ?? (invocation is { Virtual: true, Constraint: null, Receiver: { Type: GenericParameterRef open } and (LocalValue or ArgumentValue) } ? open : null);
                         var target = through?.Method ?? invocation.Method.OnReceiverInstance(invocation.Receiver?.Type);

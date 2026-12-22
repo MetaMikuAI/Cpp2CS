@@ -37,6 +37,7 @@ internal static partial class InlineRulesChecks
         RuleD_RollbackRestoresCellMapInverse(check);
         Referrers_FilterBeforeCap(check);
         Foldback(check);
+        Async(check);
     }
 
     private sealed class EmptyLayouts : ITypeLayouts
@@ -95,12 +96,15 @@ internal static partial class InlineRulesChecks
             return td;
         }
 
-        public MethodDef AddMethodWithAttrs(TypeDef owner, string name, MethodAttributes attrs, TypeRef ret, params (string Name, TypeRef Type, ParameterAttributes ParamAttrs)[] ps)
+        public MethodDef AddMethodWithAttrs(TypeDef owner, string name, MethodAttributes attrs, TypeRef ret, params (string Name, TypeRef Type, ParameterAttributes ParamAttrs)[] ps) =>
+            AddSlotted(owner, name, attrs, -1, ret, ps);
+
+        public MethodDef AddSlotted(TypeDef owner, string name, MethodAttributes attrs, int slot, TypeRef ret, params (string Name, TypeRef Type, ParameterAttributes ParamAttrs)[] ps)
         {
             var m = new MethodDef
             {
                 Index = AllMethods.Count, Owner = owner, Name = name, Token = (uint)(0x06000001 + AllMethods.Count),
-                Attributes = attrs, ImplAttributes = MethodImplAttributes.IL, Slot = -1, ReturnType = ret,
+                Attributes = attrs, ImplAttributes = MethodImplAttributes.IL, Slot = slot, ReturnType = ret,
                 Parameters = ps.Select(p => new ParameterDef(p.Name, p.Type, p.ParamAttrs, null, false)).ToArray(),
             };
             owner.Methods = [.. owner.Methods, m];

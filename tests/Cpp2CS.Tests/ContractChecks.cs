@@ -92,6 +92,7 @@ internal static class ContractChecks
         DelegateCallChecks.Run(check);
         InterfaceDispatchChecks.Run(check);
         ConstrainedCallChecks.Run(check);
+        ConstrainedReceiverChecks.Run(check);
         FoldedCallChecks.Run(check);
         WholeAccessChecks.Run(check);
         Arm64ExceptionChecks.Run(check);

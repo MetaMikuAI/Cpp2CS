@@ -50,6 +50,15 @@ public static class AsyncForms
         && definition.Interfaces.OfType<DefinitionRef>().Any(i => i.Definition.FullName == "System.Runtime.CompilerServices.IAsyncStateMachine")
             ? machine : null;
 
+    /// <summary>
+    /// 构建器的 Start&lt;TStateMachine&gt;(ref TStateMachine) 的接收者：编译器写成 sm.&lt;&gt;t__builder.Start(ref sm)，sm 是调用方的局部。
+    /// 方法、实参或字段的类型不是这个形态时为 null。
+    /// </summary>
+    internal static ManagedValue? Starter(MethodRef method, ManagedValue argument, ManagedTypes types) =>
+        method.Method is { Name: "Start" } && argument is AddressValue { Target: LocalValue local } && Machine(local.Type) is { } machine
+            && machine.Definition.Fields.First(f => f.Name == BuilderName) is var builder && builder.Type.Substitute(machine.Arguments, []).Equals(method.DeclaringType)
+            ? new AddressValue(new FieldValue(argument, new FieldRef(builder, machine), method.DeclaringType, types.ValueWidth(method.DeclaringType))) : null;
+
     private static MethodRef? Method(DefinitionRef owner, string name, int parameters, IReadOnlyList<TypeRef>? methodArguments = null) =>
         owner.Definition.Methods.FirstOrDefault(m => m.Name == name && m.Parameters.Count == parameters && m.GenericParameters.Count == (methodArguments?.Count ?? 0)) is { } method
             ? new MethodRef(method, owner.Arguments, methodArguments ?? []) : null;

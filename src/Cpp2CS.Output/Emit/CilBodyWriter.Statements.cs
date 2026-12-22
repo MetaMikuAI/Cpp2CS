@@ -287,7 +287,7 @@ internal sealed partial class CilBodyWriter
     {
         // 虚调用的接收者是类型参数的值时走受约束调用（ECMA-335 III.2.1），CIL 才合法，C# 也不必转换。值在局部或参数里才有地址可取。
         // 非虚调用不改：受约束调用要判空，原生的这类调用不判空。
-        var through = ThroughConstraint(invocation);
+        var through = invocation.ThroughConstraint();
         var parameter = through?.Parameter
             ?? (invocation is { Virtual: true, Constraint: null, Receiver: { Type: GenericParameterRef open } and (LocalValue or ArgumentValue) } ? open : null);
         var target = through?.Method ?? invocation.Method.OnReceiverInstance(invocation.Receiver?.Type);
@@ -318,37 +318,5 @@ internal sealed partial class CilBodyWriter
         var call = Instruction.Create(callVirt ? OpCodes.Callvirt : OpCodes.Call, MethodReference(target));
         il.Append(call);
         return call;
-    }
-
-    /// <summary>
-    /// 泛型定义上的方法体来自值类型实例时，原生直接调用实参类型自己的方法（如 Start&lt;TStateMachine&gt; 里状态机的 MoveNext）。
-    /// 接收者是类型参数的存储，被调方法按 vtable 实现了约束里的接口方法时，写成对接口方法的受约束调用：值类型自己实现了该方法时，
-    /// 以存储地址直接调用，不装箱也不判空（ECMA-335 III.2.1），和原生相同；泛型定义也不再引用某个实例的具体类型。
-    /// 约束是泛型接口时只接受和实例的接口完全相同的写法，其余保持原样。
-    /// </summary>
-    private static (GenericParameterRef Parameter, MethodRef Method)? ThroughConstraint(ManagedInvocation invocation)
-    {
-        if (invocation is not { Virtual: false, Constraint: null, Receiver: { } receiver }) return null;
-        var parameter = receiver switch
-        {
-            { Type: ByRefRef { Element: GenericParameterRef open } } => open,
-            LocalValue or ArgumentValue when receiver.Type is GenericParameterRef open => open,
-            _ => null,
-        };
-        var method = invocation.Method.Method;
-        if (parameter?.Parameter is null || method.IsStatic || !method.Owner.IsValueType) return null;
-        var owner = method.Owner;
-        for (var slot = 0; slot < owner.VTable.Count; slot++)
-        {
-            if (owner.VTable[slot]?.Method != method) continue;
-            foreach (var (implemented, offset) in owner.InterfaceOffsets)
-            {
-                if (implemented is not DefinitionRef itf || slot < offset) continue;
-                if (itf.Definition.Methods.FirstOrDefault(m => m.Slot == slot - offset && !m.IsStatic) is not { } declared) continue;
-                var constraint = parameter.Parameter.Constraints.OfType<DefinitionRef>().FirstOrDefault(c => c.Definition == itf.Definition && c.Arguments.SequenceEqual(itf.Arguments));
-                if (constraint is not null) return (parameter, new MethodRef(declared, constraint.Arguments, []));
-            }
-        }
-        return null;
     }
 }

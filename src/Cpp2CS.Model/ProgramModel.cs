@@ -239,6 +239,8 @@ public sealed record ParameterDef(string Name, TypeRef Type, ParameterAttributes
 {
     public uint Token { get; init; }
     public IReadOnlyList<CustomAttributeDef> CustomAttributes { get; internal set; } = [];
+    /// <summary>只读引用（C# 的 in、ref readonly）。</summary>
+    public bool IsReadOnlyReference => CustomAttributes.Any(a => a.Constructor.Owner is { Namespace: "System.Runtime.CompilerServices", Name: "IsReadOnlyAttribute" });
 }
 
 /// <summary>已知 C ABI 导入的库名和精确入口；签名由所属方法描述。</summary>

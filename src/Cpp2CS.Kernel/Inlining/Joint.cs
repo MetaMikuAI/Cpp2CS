@@ -416,8 +416,8 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
             foreach (var operand in a.Operands) interpreter.Escape(path.A, operand);
             foreach (var operand in b.Operands) interpreter.Escape(path.B, operand);
         }
-        // 处理上下文只在可能抛出的点上要求相同（5.6）：不可能抛出的调用不是异常点。
-        if ((SameHeap(path, false) ?? (CannotThrow(a) ? null : SameContext(path) is { } context ? $"在{Describe(new Stop(StopKind.Event) { Event = a })}处{context}" : null)) is { } different)
+        // 处理上下文只在可能抛出的点上要求相同（5.6）：不可能抛出的调用不是异常点。会不会抛出要恢复被调方法才知道，上下文不同时才问。
+        if ((SameHeap(path, false) ?? (SameContext(path) is { } context && !CannotThrow(a) ? $"在{Describe(new Stop(StopKind.Event) { Event = a })}处{context}" : null)) is { } different)
         {
             Solver.Reset(binding);
             (path.A.Fresh, path.A.Exposed, path.A.CallCells, path.A.LeakedCells, path.B.Fresh, path.B.Exposed, path.B.CallCells, path.B.LeakedCells) = saved;
