@@ -512,7 +512,49 @@ internal sealed class MemoryPromotion
             Escape(local, at, reason);
             return;
         }
+        if (Indexed(expression) is var (array, root, index))
+        {
+            Escape(array, root, reason);
+            Walk(index, reason);
+            return;
+        }
         foreach (var child in ExprMap.Children(expression)) Walk(child, reason);
+    }
+
+    /// <summary>
+    /// 局部地址加变量下标、之后又加减常量位移的地址：位移属于基址，被访问的是移动后的位置，不是最内层的那个地址。
+    /// 没有位移的形态由 Walk 按子式处理。
+    /// </summary>
+    private (LocalSpace Space, long Offset, Expr Index)? Indexed(Expr expression)
+    {
+        long shift = 0;
+        var moved = false;
+        for (var depth = 0; depth < 16; depth++)
+            switch (expression)
+            {
+                case Binary { Op: BinOp.Add or BinOp.Sub, Right: Const c } offset:
+                    shift += offset.Op == BinOp.Add ? c.Signed : -c.Signed;
+                    moved = true;
+                    expression = offset.Left;
+                    break;
+                case Use { Width: 64 } use when moved && definitions.TryGetValue(use.Variable, out var value):
+                    expression = value;
+                    break;
+                case Binary { Op: BinOp.Add } sum when moved:
+                    // 帧上的位置先换成它所属的空间，位移之后可能落进另一个空间（如实参回存区）。
+                    if (ResolveRaw(sum.Left) is var (left, leftOffset) && Resolve(sum.Right) is null) return Shifted(left, leftOffset, sum.Right);
+                    if (ResolveRaw(sum.Right) is var (right, rightOffset) && Resolve(sum.Left) is null) return Shifted(right, rightOffset, sum.Left);
+                    return null;
+                default:
+                    return null;
+            }
+        return null;
+
+        (LocalSpace, long, Expr) Shifted(LocalSpace space, long offset, Expr index)
+        {
+            var (at, start) = space == LocalSpace.Frame ? MethodEnvironment.ResolveFrame(signature, abi, offset + shift) : (space, offset + shift);
+            return (at, start, index);
+        }
     }
 
     /// <summary>调用经指针实参与栈实参访问的局部内存。</summary>

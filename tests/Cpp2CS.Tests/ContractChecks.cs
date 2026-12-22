@@ -1063,6 +1063,33 @@ internal static class ContractChecks
         var leakedResult = MemoryPromotion.Run(leaked, callerSig, shapes.Of, winAbi, callModel, winAbi.Convention.StackPointer);
         check.True(leakedResult.TryGet(out var leakedLayout, out _) && leakedLayout!.Find(LocalSpace.Frame, -16, 4) is { Promoted: false },
             "反例：指针槽本身逃逸时不跳过写入逃逸检查");
+
+        // 帧地址加变量下标、再加常量位移的写入：被访问的是移动后的位置，那里的单元不能提升；最内层的地址只是算式的一部分。
+        bool Kept(long probe, long root, long moved)
+        {
+            var test = MakeCaller(leakSlot: false);
+            var statements = test.EntryBlock.Statements;
+            statements.Clear();
+            var address = new Binary(BinOp.Add, new Binary(BinOp.Add, new FrameAddress(root), new Use(new Variable(winAbi.Convention.IntegerArguments[1], 0), 64), 64), Expr.C((ulong)moved, 64), 64);
+            statements.AddRange([new Store(0, new FrameAddress(probe), Expr.C(0, 64)), new Store(4, address, Expr.C(1, 8)), new Return(12) { Value = new Load(new FrameAddress(probe), 64) }]);
+            var result = MemoryPromotion.Run(test, callerSig, shapes.Of, winAbi, callModel, winAbi.Convention.StackPointer);
+            return result.TryGet(out var cells, out _) && cells.Find(LocalSpace.Frame, probe, 8) is { Promoted: false };
+        }
+        check.True(Kept(probe: -24, root: -64, moved: 40) && !Kept(probe: -24, root: -64, moved: 8), "带位移的下标写入落在单元起点时单元不提升，落在别处时照常提升");
+        check.True(!Kept(probe: -64, root: -64, moved: 40), "反例：最内层的地址处没有被访问");
+
+        // 提升之后实参末尾附加单元实参，运行时操作仍按原来的实参个数识别自己的指针效果。
+        Cpp2CS.Recovery.Runtime.PointerEffect[] Boxed(bool promotedCells)
+        {
+            var box = new Call(0, CallKind.Direct, Expr.C(0, 64))
+            {
+                Op = new(OpKind.Box, new DefinitionRef(int32Type, [])),
+                Arguments = [Expr.C(0, 64), new FrameAddress(-16), .. promotedCells ? new Expr[] { new Use(new Variable(Storage.Local(0, 32), 1), 32) } : []],
+                Sources = promotedCells ? [Storage.Local(0, 32)] : [],
+            };
+            return [.. Cpp2CS.Recovery.Runtime.RuntimeOps.Of(OpKind.Box)!.PointerEffects!(box, winAbi)];
+        }
+        check.True(Boxed(false) is [{ Argument: 1 }] && Boxed(true) is [{ Argument: 1 }], "附加单元实参不改变装箱读取的对象");
     }
 
     private static void CheckRetainedRegisters(Assertions check)

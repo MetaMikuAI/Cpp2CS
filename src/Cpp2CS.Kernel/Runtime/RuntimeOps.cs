@@ -314,7 +314,7 @@ public static class RuntimeOps
             Inputs = (call, a, t) => a.Count != 2 ? [] : t.ClassOperand(call) is ArrayRef { IsVector: false } multi
                 ? Enumerable.Range(0, multi.Rank).Select(d => new RuntimeInput(a[1], t.Types.Int32, RuntimeInputKind.Pointee, 1, d * 64, 32)).ToArray()
                 : [new(a[1], t.Types.Int32)],
-            PointerEffects = (call, abi) => ClassOperand(call) is ArrayRef { IsVector: false } multi && call.Arguments.Length == 2
+            PointerEffects = (call, abi) => ClassOperand(call) is ArrayRef { IsVector: false } multi && call.OriginalArgumentCount == 2
                 ? [new PointerEffect(1, 1, 8 * multi.Rank, MemoryAccess.Read)] : [],
             Behavior = new(EffectKind.Allocate, ExceptionEffect.Any),
             ResultType = (call, t) => t.ClassOperand(call),
@@ -333,7 +333,7 @@ public static class RuntimeOps
             Inputs = (call, a, t) => a.Count == 2 ? [new(a[1], t.ClassOperand(call), RuntimeInputKind.Pointee, 1)] : [],
             Behavior = new(EffectKind.Read | EffectKind.Allocate, ExceptionEffect.Any),
             ResultType = (_, t) => t.Types.Object,
-            PointerEffects = (call, abi) => ClassOperand(call) is { } boxed && call.Arguments.Length == 2 ? [new PointerEffect(1, 1, abi.Size(boxed), MemoryAccess.Read)] : [],
+            PointerEffects = (call, abi) => ClassOperand(call) is { } boxed && call.OriginalArgumentCount == 2 ? [new PointerEffect(1, 1, abi.Size(boxed), MemoryAccess.Read)] : [],
             Lower = (IRuntimeLowering c, out ManagedStatement? terminal) =>
             {
                 terminal = null;
@@ -349,7 +349,7 @@ public static class RuntimeOps
             ResultWidths = _ => [1],
             ResultType = (_, t) => t.Types.Boolean,
             Behavior = new(EffectKind.Read, ExceptionEffect.None),
-            PointerEffects = (call, abi) => ClassOperand(call) is { } type && call.Arguments.Length == 2
+            PointerEffects = (call, abi) => ClassOperand(call) is { } type && call.OriginalArgumentCount == 2
                 ? [new PointerEffect(1, 1, abi.Kind(type) is null ? -1 : abi.Size(type), MemoryAccess.Read)] : [],
             Lower = (IRuntimeLowering c, out ManagedStatement? terminal) =>
             {
@@ -598,9 +598,9 @@ public static class RuntimeOps
             },
             PointerEffects = (call, _) => call switch
             {
-                { Op.Operand: "memcpy" or "memmove", Arguments: [_, _, Ir.Const { Value: > 0 and <= 4096 } count] } =>
+                { Op.Operand: "memcpy" or "memmove", OriginalArgumentCount: 3, Arguments: [_, _, Ir.Const { Value: > 0 and <= 4096 } count, ..] } =>
                     [new PointerEffect(0, 0, (int)count.Value, MemoryAccess.Write), new PointerEffect(1, 1, (int)count.Value, MemoryAccess.Read)],
-                { Op.Operand: "memset", Arguments: [_, _, Ir.Const { Value: > 0 and <= 4096 } length] } =>
+                { Op.Operand: "memset", OriginalArgumentCount: 3, Arguments: [_, _, Ir.Const { Value: > 0 and <= 4096 } length, ..] } =>
                     [new PointerEffect(0, 0, (int)length.Value, MemoryAccess.Write)],
                 // 长度未知的库函数只访问实参指向的内存，返回后不保留地址。
                 { Op.Operand: "memcpy" or "memmove", Arguments.Length: 3 } =>

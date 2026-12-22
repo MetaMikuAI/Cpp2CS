@@ -50,9 +50,18 @@ public sealed class FrameModel
     private readonly Dictionary<Variable, Expr> definitions = [];
     private readonly Dictionary<Variable, HashSet<long>> pointsTo = [];
     private readonly Dictionary<long, HashSet<long>> held = [];
+    /// <summary>128 位变量两个 64 位分道中的帧地址：成对搬运的闭包与结构体经它复制，地址不能在途中丢失。</summary>
+    private readonly Dictionary<(Variable Variable, int Lane), HashSet<long>> lanes = [];
+    /// <summary>把帧地址存进各槽的写入，以及地址在写入值中的 64 位分道。</summary>
+    private readonly Dictionary<long, HashSet<(Store Store, int Lane)>> writers = [];
+    private readonly Dictionary<(Store Store, Stmt Site, long Slot), bool> reaching = [];
+    private readonly Dictionary<Stmt, (Block Block, int Index)> positions = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<Call, ((long Start, long End)? Range, bool Known)> stackArguments = new(ReferenceEqualityComparer.Instance);
     /// <summary>以帧地址为基址、加变量下标得到的地址：只在作为读写地址时不算逃逸。</summary>
     private readonly Dictionary<Variable, HashSet<long>> indexed = [];
     private readonly HashSet<long> loaded = [];
+    /// <summary>不按 64 位分道取出内容的读取（窄读、带下标的读取）：读到的槽里若有地址，之后不再追踪。End 为空表示上界未知。</summary>
+    private readonly List<(long Start, long? End)> opaqueReads = [];
     /// <summary>按调用身份记录：转发改写实参后仍是同一次调用，访问范围不变。</summary>
     private readonly Dictionary<CallSite, List<CallRange>> ranges = [];
     private readonly List<(long Offset, int? Size)> escaped = [];
@@ -61,8 +70,12 @@ public sealed class FrameModel
     {
         this.function = function;
         this.calls = calls;
-        foreach (var statement in function.Blocks.SelectMany(b => b.Statements))
-            if (statement is Define define) definitions[define.Target] = define.Value;
+        foreach (var block in function.Blocks)
+            for (var i = 0; i < block.Statements.Count; i++)
+            {
+                positions[block.Statements[i]] = (block, i);
+                if (block.Statements[i] is Define define) definitions[define.Target] = define.Value;
+            }
         SolvePointers();
         foreach (var statement in function.Blocks.SelectMany(b => b.Statements)) Collect(statement);
         SolveEscapes();
@@ -85,16 +98,32 @@ public sealed class FrameModel
     /// </summary>
     public bool Unobserved(long offset, int bytes) => Unobserved(offset, bytes, spillConfirmed: true);
 
-    internal bool Unobserved(long offset, int bytes, bool spillConfirmed)
+    internal bool Unobserved(long offset, int bytes, bool spillConfirmed) =>
+        Unobserved(offset, bytes, spillConfirmed, function.Blocks.SelectMany(b => b.Statements).OfType<Call>()) && !ReadsDirectly(offset, bytes);
+
+    /// <summary>地址未逃逸，各调用也不经指针或栈实参区观察这段内存；直接读取另外判断。</summary>
+    private bool Unobserved(long offset, int bytes, bool spillConfirmed, IEnumerable<Call> observers)
     {
         if (Escaped(offset, bytes)) return false;
         var spilled = spillConfirmed && loaded.Any(l => l >= offset && l < offset + bytes);
-        foreach (var call in function.Blocks.SelectMany(b => b.Statements).OfType<Call>())
+        foreach (var call in observers)
         {
             if (ranges.TryGetValue(call.Site, out var used) && used.Any(r => Overlaps(r.Offset, r.Size < 0 ? null : r.Size, offset, bytes))) return false;
-            if ((calls.StackRead(call) is not null || !spilled) && ReadsOnStack(call, offset, bytes)) return false;
+            if ((StackArguments(call).Known || !spilled) && ReadsOnStack(call, offset, bytes)) return false;
         }
-        return !ReadsDirectly(offset, bytes);
+        return true;
+    }
+
+    /// <summary>函数当前的全部直接读取与调用。逐条判断写入有没有读者时只收集一次；写入被删去时，它的值里的读取随之去掉。</summary>
+    internal sealed class Readers(FrameModel model)
+    {
+        private readonly List<(Stmt Site, Load Load)> loads = model.function.Blocks.SelectMany(b => b.Statements)
+            .SelectMany(s => ExprMap.Operands(s).SelectMany(ExprMap.Walk).OfType<Load>().Select(l => (s, l))).ToList();
+        private readonly Call[] calls = model.function.Blocks.SelectMany(b => b.Statements).OfType<Call>().ToArray();
+
+        public void Remove(Stmt site) => loads.RemoveAll(l => ReferenceEquals(l.Site, site));
+        public bool Unobserved(long offset, int bytes, bool spillConfirmed) =>
+            model.Unobserved(offset, bytes, spillConfirmed, calls) && !loads.Any(l => model.Reads(l.Load, offset, bytes));
     }
 
     internal bool ReadsDirectly(long offset, int bytes) =>
@@ -112,13 +141,13 @@ public sealed class FrameModel
     private bool ReadsDirectly(Stmt statement, long offset, int bytes)
     {
         foreach (var load in ExprMap.Operands(statement).SelectMany(ExprMap.Walk).OfType<Load>())
-        {
-            if (Unknown(load.Address)) return true;
-            if (Points(load.Address).Any(at => at < offset + bytes && offset < at + load.Width / 8)) return true;
-            if (IndexedRoots(load.Address).Any(root => Overlaps(root, null, offset, bytes))) return true;
-        }
+            if (Reads(load, offset, bytes)) return true;
         return false;
     }
+
+    private bool Reads(Load load, long offset, int bytes) =>
+        Unknown(load.Address) || Points(load.Address).Any(at => at < offset + bytes && offset < at + load.Width / 8)
+        || IndexedRoots(load.Address).Any(root => IndexedOverlaps(root, null, offset, bytes));
 
     /// <summary>从指定写入之后检查旧值的所有观察路径。调用正常返回时才可用完整写出截断路径。</summary>
     internal bool UnobservedAfter(Block block, int index, long offset, int bytes, Func<Call, bool> overwrites)
@@ -179,12 +208,12 @@ public sealed class FrameModel
                 {
                     if (ranges.TryGetValue(call.Site, out var used) && used.Any(r => Overlaps(r.Offset, r.Size < 0 ? null : r.Size, offset, bytes)))
                         return false;
-                    if ((calls.StackRead(call) is not null || !spilled) && ReadsOnStack(call, offset, bytes))
+                    if ((StackArguments(call).Known || !spilled) && ReadsOnStack(call, offset, bytes))
                         return false;
                 }
                 foreach (var load in ExprMap.Operands(statement).SelectMany(ExprMap.Walk).OfType<Load>())
                 {
-                    if (Unknown(load.Address) || IndexedRoots(load.Address).Any(root => Overlaps(root, null, offset, bytes))) return false;
+                    if (Unknown(load.Address) || IndexedRoots(load.Address).Any(root => IndexedOverlaps(root, null, offset, bytes))) return false;
                     if (!Points(load.Address).Any(at => at < offset + bytes && offset < at + load.Width / 8)) continue;
                     var reach = Reach(block, i, offset, bytes);
                     if (!reach.Complete || reach.Stores.Any(insideStores.Contains)) return false;
@@ -258,7 +287,7 @@ public sealed class FrameModel
                     if (targets.Count == 0)
                     {
                         var ceiling = IndexCeiling(store.Target, 0);
-                        return IndexedRoots(store.Target).Any(root => root == UnknownOffset || Overlaps(root, ceiling is { } end && end > root ? checked((int)(end - root)) : null, offset, bytes))
+                        return IndexedRoots(store.Target).Any(root => root == UnknownOffset || IndexedOverlaps(root, ceiling is { } end && end > root ? end : null, offset, bytes))
                             || Escaped(offset, bytes);
                     }
                     if (targets.Count == 1 && targets.First() <= offset && targets.First() + width >= offset + bytes)
@@ -283,8 +312,15 @@ public sealed class FrameModel
         start < offset + bytes && (size is { } known ? offset < start + known : offset < Ceiling(start));
 
     /// <summary>
+    /// 帧地址加变量下标的访问。编译器会把下标的偏置并进基址，基址不一定是对象的起点，因此不能按基址所在的一侧限定上界；
+    /// 只有下标取自数组之后的计数槽时，数组止于该槽（end）。
+    /// </summary>
+    private static bool IndexedOverlaps(long root, long? end, long offset, int bytes) =>
+        root < offset + bytes && (end is not { } known || offset < known);
+
+    /// <summary>
     /// 大小未知的访问从 start 起最远能到的位置。入口 SP 以下是本函数自己的帧，以上是返回地址、实参回存区与调用方的内存：
-    /// 本函数的局部对象和传出的栈实参都不跨过入口 SP。
+    /// 本函数的局部对象和传出的栈实参都不跨过入口 SP。只用于作为完整地址传出或存入内存的帧地址。
     /// </summary>
     private static long Ceiling(long start) => start < 0 ? 0 : long.MaxValue;
 
@@ -300,21 +336,103 @@ public sealed class FrameModel
                 switch (statement)
                 {
                     case Define { Target.Width: 64 } define:
-                        changed |= Add(pointsTo, define.Target, Points(define.Value));
+                        changed |= Add(pointsTo, define.Target, Points(define.Value, define).ToArray());
                         changed |= Add(indexed, define.Target, IndexedRoots(define.Value));
                         break;
                     case Phi { Target.Width: 64 } phi:
                         foreach (var source in phi.Sources)
+                        {
                             if (pointsTo.TryGetValue(source, out var incoming)) changed |= Add(pointsTo, phi.Target, incoming.ToArray());
+                            if (indexed.TryGetValue(source, out var roots)) changed |= Add(indexed, phi.Target, roots.ToArray());
+                        }
                         break;
                     case Store { Value.Width: 64 } store:
-                        var values = Points(store.Value).ToArray();
-                        if (values.Length > 0)
-                            foreach (var slot in Points(store.Target).ToArray()) changed |= Add(held, slot, values);
+                        changed |= Hold(store, 0, Points(store.Value).ToArray());
+                        break;
+                    case Define { Target.Width: 128 } wide:
+                        for (var lane = 0; lane < 16; lane += 8) changed |= Add(lanes, (wide.Target, lane), Lane(wide.Value, lane, wide).ToArray());
+                        break;
+                    case Phi { Target.Width: 128 } wide:
+                        foreach (var source in wide.Sources)
+                            for (var lane = 0; lane < 16; lane += 8)
+                                if (lanes.TryGetValue((source, lane), out var incoming)) changed |= Add(lanes, (wide.Target, lane), incoming.ToArray());
+                        break;
+                    case Store { Value.Width: 128 } wide:
+                        for (var lane = 0; lane < 16; lane += 8) changed |= Hold(wide, lane, Lane(wide.Value, lane).ToArray());
                         break;
                 }
         }
     }
+
+    private bool Hold(Store store, int lane, long[] values)
+    {
+        if (values.Length == 0) return false;
+        var changed = false;
+        foreach (var target in Points(store.Target).ToArray())
+        {
+            var slot = target == UnknownOffset ? target : target + lane;
+            changed |= Add(held, slot, values);
+            if (!writers.TryGetValue(slot, out var stores)) writers[slot] = stores = [];
+            changed |= stores.Add((store, lane));
+        }
+        return changed;
+    }
+
+    /// <summary>
+    /// 从槽中读出的帧地址。site 给出读取所在的语句时只算能到达它的写入：同一段栈先作结果缓冲区、之后才存放地址时，较早的读取取不到地址。
+    /// </summary>
+    private IEnumerable<long> Held(long slot, Stmt? site)
+    {
+        if (!held.TryGetValue(slot, out var all)) return [];
+        if (site is null || !writers.TryGetValue(slot, out var stores)) return all;
+        return stores.Where(w => Reaches(w.Store, site, slot)).SelectMany(w => w.Store.Value.Width == 128 ? Lane(w.Store.Value, w.Lane) : Points(w.Store.Value)).ToArray();
+    }
+
+    private bool Reaches(Store store, Stmt site, long slot)
+    {
+        if (reaching.TryGetValue((store, site, slot), out var known)) return known;
+        var pending = new Stack<(Block Block, int End, bool Partial)>();
+        var visited = new HashSet<(Block, bool)>();
+        var (block, index) = positions[site];
+        pending.Push((block, index, false));
+        while (pending.TryPop(out var current))
+        {
+            var killed = false;
+            for (var i = current.End - 1; i >= 0 && !killed; i--)
+            {
+                if (ReferenceEquals(current.Block.Statements[i], store)) return reaching[(store, site, slot)] = true;
+                // 异常可能在块中任何一条语句处离开，其后的写入不一定执行过。
+                killed = !current.Partial && Overwrites(current.Block.Statements[i], slot);
+            }
+            if (killed) continue;
+            foreach (var predecessor in current.Block.Predecessors)
+            {
+                var partial = !predecessor.NormalSuccessors.Contains(current.Block);
+                if (visited.Add((predecessor, partial))) pending.Push((predecessor, predecessor.Statements.Count, partial));
+            }
+        }
+        return reaching[(store, site, slot)] = false;
+    }
+
+    /// <summary>语句完整改写 8 字节的槽：固定偏移的写入，或只写这段内存的调用（结果缓冲区）。</summary>
+    private bool Overwrites(Stmt statement, long slot) => statement switch
+    {
+        Store { Target: FrameAddress target } store => target.Offset <= slot && target.Offset + store.Value.Width / 8 >= slot + 8,
+        Call call => Enumerable.Range(0, call.Arguments.Length).Any(i => call.Arguments[i] is FrameAddress target && target.Offset <= slot
+            && calls.Argument(call, i) is { Access: MemoryAccess.Write, Retained: false, Size: var size } && target.Offset + size >= slot + 8),
+        _ => false,
+    };
+
+    /// <summary>128 位值第 lane 字节起的 64 位分道中可能的帧地址。</summary>
+    private IEnumerable<long> Lane(Expr expression, int lane, Stmt? site = null) => expression switch
+    {
+        Use { Width: 128 } use => lanes.TryGetValue((use.Variable, lane), out var set) ? set : [],
+        Load { Width: 128 } load => Points(load.Address).SelectMany(s => s == UnknownOffset ? [UnknownOffset] : Held(s + lane, site)),
+        Select { Width: 128 } select => Lane(select.True, lane, site).Concat(Lane(select.False, lane, site)),
+        Insert { Base.Width: 128, Value.Width: 64 } insert when insert.Low % 64 == 0 => insert.Low / 8 == lane ? Points(insert.Value, site) : Lane(insert.Base, lane, site),
+        Ir.Convert { Width: 128, Operand.Width: 64 } widened => lane == 0 ? Points(widened.Operand, site) : [],
+        _ => [],
+    };
 
     private static bool Add<TKey>(Dictionary<TKey, HashSet<long>> sets, TKey key, IEnumerable<long> values) where TKey : notnull
     {
@@ -338,21 +456,29 @@ public sealed class FrameModel
     private static IEnumerable<long> Shift(IEnumerable<long> points, long delta) =>
         points.Select(o => o == UnknownOffset ? UnknownOffset : o + delta);
 
-    private IEnumerable<long> Points(Expr expression) => expression switch
+    private IEnumerable<long> Points(Expr expression, Stmt? site = null) => expression switch
     {
         FrameAddress frame => [frame.Offset],
+        Use { Width: 64, Variable.Width: 128 } low => lanes.TryGetValue((low.Variable, 0), out var set) ? set : [],
         Use { Width: 64 } use => pointsTo.TryGetValue(use.Variable, out var set) ? set : [],
-        Binary { Op: BinOp.Add, Right: Const c } add => Shift(Points(add.Left), c.Signed),
-        Binary { Op: BinOp.Add, Left: Const c } add => Shift(Points(add.Right), c.Signed),
-        Binary { Op: BinOp.Sub, Right: Const c } sub => Shift(Points(sub.Left), -c.Signed),
-        Select select => Points(select.True).Concat(Points(select.False)),
-        Load { Width: 64 } load => Points(load.Address).SelectMany(s => s == UnknownOffset ? [UnknownOffset] : held.TryGetValue(s, out var values) ? values : []),
+        Binary { Op: BinOp.Add, Right: Const c } add => Shift(Points(add.Left, site), c.Signed),
+        Binary { Op: BinOp.Add, Left: Const c } add => Shift(Points(add.Right, site), c.Signed),
+        Binary { Op: BinOp.Sub, Right: Const c } sub => Shift(Points(sub.Left, site), -c.Signed),
+        Select select => Points(select.True, site).Concat(Points(select.False, site)),
+        Load { Width: 64 } load => Points(load.Address).SelectMany(s => s == UnknownOffset ? [UnknownOffset] : Held(s, site)),
+        Extract { Width: 64, Operand.Width: 128 } extract when extract.Low % 64 == 0 => Lane(extract.Operand, extract.Low / 8, site),
+        Ir.Convert { Kind: ConvKind.Truncate, Width: 64, Operand.Width: 128 } low => Lane(low.Operand, 0, site),
+        Ir.Convert { Kind: ConvKind.Bitcast, Width: 64, Operand.Width: 64 } same => Points(same.Operand, site),
         _ => [],
     };
 
-    /// <summary>帧地址加变量下标的基址；下标范围未知，访问按基址以上的任意位置计。</summary>
+    /// <summary>帧地址加变量下标（之后可以再加常量位移）的基址；下标范围未知，访问按基址以上的任意位置计。</summary>
     private IEnumerable<long> IndexedRoots(Expr expression) => expression switch
     {
+        Binary { Op: BinOp.Add, Right: Const c } add => Shift(IndexedRoots(add.Left), c.Signed),
+        Binary { Op: BinOp.Add, Left: Const c } add => Shift(IndexedRoots(add.Right), c.Signed),
+        Binary { Op: BinOp.Sub, Right: Const c } sub => Shift(IndexedRoots(sub.Left), -c.Signed),
+        Select { Width: 64 } select => IndexedRoots(select.True).Concat(IndexedRoots(select.False)),
         Use { Width: 64 } use => indexed.TryGetValue(use.Variable, out var set) ? set : [],
         Binary { Op: BinOp.Add, Right: not Const } add when Points(add.Left).Any() && !Points(add.Right).Any() => Points(add.Left),
         Binary { Op: BinOp.Add, Left: not Const } add when Points(add.Right).Any() && !Points(add.Left).Any() => Points(add.Right),
@@ -402,8 +528,8 @@ public sealed class FrameModel
                     var direct = Points(store.Target).Any();
                     if (IndexedRoots(store.Target).Any()) WalkIndex(store.Target);
                     else if (!direct) Walk(store.Target, true);
-                    // 经下标写入帧的地址按存入不可追踪的位置处理。
-                    Walk(store.Value, !direct);
+                    // 经下标写入帧的地址按存入不可追踪的位置处理；带下标的帧地址存入内存后不再追踪。
+                    Walk(store.Value, !direct || IndexedRoots(store.Value).Any());
                     break;
                 }
             case Call call:
@@ -429,8 +555,8 @@ public sealed class FrameModel
         }
     }
 
-    /// <summary>consumed 表示这个值不再只是地址的搬运：其中的帧地址就此逃逸。</summary>
-    private void Walk(Expr expression, bool consumed)
+    /// <summary>consumed 表示这个值不再只是地址的搬运：其中的帧地址就此逃逸。partial 表示它只是更大算式的一部分，不是完整地址。</summary>
+    private void Walk(Expr expression, bool consumed, bool partial = false)
     {
         switch (expression)
         {
@@ -442,28 +568,37 @@ public sealed class FrameModel
                 }
                 if (Points(load.Address).Any())
                 {
-                    foreach (var at in Points(load.Address)) loaded.Add(at);
-                    if (consumed) Escape(load);
+                    foreach (var at in Points(load.Address))
+                    {
+                        loaded.Add(at);
+                        if (load.Width == 128 && at != UnknownOffset) loaded.Add(at + 8);
+                        else if (load.Width != 64) opaqueReads.Add((at, at + load.Width / 8));
+                    }
+                    if (consumed) Escape(load, partial);
                 }
-                else if (IndexedRoots(load.Address).Any()) WalkIndex(load.Address);
+                else if (IndexedRoots(load.Address).Any())
+                {
+                    foreach (var root in IndexedRoots(load.Address)) opaqueReads.Add((root, null));
+                    WalkIndex(load.Address);
+                }
                 else Walk(load.Address, true);
                 break;
             case FrameAddress or Use:
-                if (consumed) Escape(expression);
+                if (consumed) Escape(expression, partial);
                 break;
             case Binary when !consumed && IndexedRoots(expression).Any():
                 WalkIndex(expression);
                 break;
             case Binary { Op: BinOp.Add or BinOp.Sub, Right: Const } offset:
-                Walk(offset.Left, consumed);
+                Walk(offset.Left, consumed, partial);
                 break;
             case Binary { Op: BinOp.Add, Left: Const } offset:
-                Walk(offset.Right, consumed);
+                Walk(offset.Right, consumed, partial);
                 break;
             case Select select:
                 Walk(select.Condition, true);
-                Walk(select.True, consumed);
-                Walk(select.False, consumed);
+                Walk(select.True, consumed, partial);
+                Walk(select.False, consumed, partial);
                 break;
             case Compare compare:
                 Walk(compare.Left, false);
@@ -472,8 +607,13 @@ public sealed class FrameModel
             case not null when DynamicAllocation(expression, out var size):
                 Walk(size!, true);
                 break;
+            case Insert or Extract or Ir.Convert when !consumed && (Lane(expression, 0).Any() || Lane(expression, 8).Any() || Points(expression).Any()):
+                // 分道的拼合与取出仍是地址的搬运。
+                foreach (var child in ExprMap.Children(expression)) Walk(child, false);
+                break;
             default:
-                foreach (var child in ExprMap.Children(expression!)) Walk(child, true);
+                // 在更大的算式里被消费的帧地址不是完整地址：编译器可能把其他位移并进了基址，不能限定它能到多远。
+                foreach (var child in ExprMap.Children(expression!)) Walk(child, true, partial: true);
                 break;
         }
     }
@@ -481,25 +621,43 @@ public sealed class FrameModel
     /// <summary>下标地址只检查下标本身。</summary>
     private void WalkIndex(Expr address)
     {
-        if (address is not Binary { Op: BinOp.Add } add) return;
+        if (address is not Binary { Op: BinOp.Add or BinOp.Sub } add) return;
+        if (add.Right is Const || add.Left is Const)
+        {
+            WalkIndex(add.Right is Const ? add.Left : add.Right);
+            return;
+        }
         Walk(Points(add.Left).Any() ? add.Right : add.Left, true);
     }
 
-    private void Escape(Expr expression)
+    private void Escape(Expr expression, bool partial = false)
     {
-        foreach (var target in Points(expression).Concat(IndexedRoots(expression)))
+        void Add(long target, bool unbounded)
         {
-            if (target == UnknownOffset) { escapedAll = true; return; }
-            escaped.Add((target, null));
+            if (target == UnknownOffset) escapedAll = true;
+            else escaped.Add((target, unbounded ? int.MaxValue : null));
         }
+        foreach (var target in Points(expression)) Add(target, partial);
+        foreach (var root in IndexedRoots(expression)) Add(root, true);
+        if (expression.Width == 128)
+            foreach (var target in Lane(expression, 0).Concat(Lane(expression, 8))) Add(target, partial);
     }
 
-    private bool ReadsOnStack(Call call, long offset, int bytes)
+    private bool ReadsOnStack(Call call, long offset, int bytes) =>
+        StackArguments(call).Range is var (start, end) && offset + bytes > start && offset < end;
+
+    /// <summary>调用读取的栈实参区；Known 表示签名给出了长度。每条写入都要问一遍所有调用，因此按调用记下。</summary>
+    private ((long Start, long End)? Range, bool Known) StackArguments(Call call)
     {
-        if (call.StackPointer is not { } pointer || Slot(pointer) is not { } sp) return false;
-        var argStart = sp + calls.StackReadOffset(call);
-        if (offset + bytes <= argStart) return false;
-        return offset < (calls.StackRead(call) is { } read ? argStart + read : Ceiling(argStart));
+        if (stackArguments.TryGetValue(call, out var known)) return known;
+        var read = calls.StackRead(call);
+        (long, long)? range = null;
+        if (call.StackPointer is { } pointer && Slot(pointer) is { } sp)
+        {
+            var start = sp + calls.StackReadOffset(call);
+            range = (start, read is { } bytes ? start + bytes : Ceiling(start));
+        }
+        return stackArguments[call] = (range, read is not null);
     }
 
     /// <summary>栈槽中的地址：槽本身可被观察，或可能作为未读取的栈实参传出时，其中的地址也逃逸。只写这个槽的调用读不到其中的地址。</summary>
@@ -513,7 +671,7 @@ public sealed class FrameModel
             foreach (var (slot, values) in held)
             {
                 if (slot == UnknownOffset || done.Contains(slot)) continue;
-                var observed = Escaped(slot, 8) || !loaded.Contains(slot) && statements.Any(c => ReadsOnStack(c, slot, 8))
+                var observed = Escaped(slot, 8) || opaqueReads.Any(r => IndexedOverlaps(r.Start, r.End, slot, 8)) || !loaded.Contains(slot) && statements.Any(c => ReadsOnStack(c, slot, 8))
                     || ranges.Values.Any(used => used.Any(r => (r.Access & MemoryAccess.Read) != 0 && Overlaps(r.Offset, r.Size < 0 ? null : r.Size, slot, 8)));
                 if (!observed) continue;
                 done.Add(slot);
@@ -555,10 +713,16 @@ internal static class FrameForwarding
                     block.Statements[i] = rewritten;
                     changed = true;
                 }
+            var readers = new FrameModel.Readers(model);
             foreach (var block in function.Blocks)
-                changed |= block.Statements.RemoveAll(s => s is Store { Value.Width: > 0 } store && model.Slot(store.Target) is { } slot
-                    && (slot < 0 || privateHome is var (homeStart, homeEnd) && slot >= homeStart && slot + store.Value.Width / 8 <= homeEnd)
-                    && model.Unobserved(slot, store.Value.Width / 8, forwardedStores.Contains(store))) > 0;
+                changed |= block.Statements.RemoveAll(s =>
+                {
+                    if (s is not Store { Value.Width: > 0 } store || model.Slot(store.Target) is not { } slot
+                        || slot >= 0 && !(privateHome is var (homeStart, homeEnd) && slot >= homeStart && slot + store.Value.Width / 8 <= homeEnd)
+                        || !readers.Unobserved(slot, store.Value.Width / 8, forwardedStores.Contains(store))) return false;
+                    readers.Remove(store);
+                    return true;
+                }) > 0;
             if (!changed) break;
             any = true;
         }
