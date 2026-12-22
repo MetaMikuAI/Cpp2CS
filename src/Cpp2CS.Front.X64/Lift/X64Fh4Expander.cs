@@ -679,46 +679,59 @@ internal sealed class X64Fh4Expander
             foreach (var succ in stub.Successors) succ.Predecessors.Remove(stub);
         }
 
+        // 接续路径往下可能走进父图已有的代码：在父图的块首切开，切点之后改连父图原块，同一段代码不恢复成两份。
+        foreach (var sb in sub.Blocks.ToArray())
+            if (sb.Start < SyntheticBase && FirstKnownHead(sb) is { } head)
+                sub.SplitBlock(sb, sb.Statements.FindIndex(s => s.Address >= head), head, trimOriginalEnd: true, moveHandler: false);
+
+        // 只有新增的块才继续往下合并；父图原块的后继已经在父图中。
         var map = new Dictionary<Block, Block>();
-        var added = new List<Block>();
-        foreach (var sb in sub.Blocks)
+        var added = new List<(Block Source, Block Copy)>();
+        Block Merge(Block sb)
         {
-            if (sb.Start < SyntheticBase && function.Blocks.FirstOrDefault(b => b.Start == sb.Start) is { } existing)
-            {
-                map[sb] = existing;
-            }
-            else if (sb.Start < SyntheticBase && FindContainingNativeBlock(sb.Start) is { } outer)
-            {
-                map[sb] = SplitNativeBlockAt(outer, sb.Start);
-            }
-            else
-            {
-                var fresh = function.CreateBlock(sb.Start >= SyntheticBase ? (SyntheticBase | nextSynthetic++) : sb.Start, sb.End, sb.IsLandingPad);
-                fresh.Statements = [.. sb.Statements];
-                map[sb] = fresh;
-                added.Add(fresh);
-            }
+            if (map.TryGetValue(sb, out var known)) return known;
+            if (sb.Start < SyntheticBase && function.Blocks.FirstOrDefault(b => b.Start == sb.Start) is { } existing) return map[sb] = existing;
+            if (sb.Start < SyntheticBase && FindContainingNativeBlock(sb.Start) is { } outer) return map[sb] = SplitNativeBlockAt(outer, sb.Start);
+            var fresh = function.CreateBlock(sb.Start >= SyntheticBase ? (SyntheticBase | nextSynthetic++) : sb.Start, sb.End, sb.IsLandingPad);
+            fresh.Statements = [.. sb.Statements];
+            added.Add((sb, fresh));
+            return map[sb] = fresh;
         }
 
-        foreach (var sb in sub.Blocks)
+        var entry = Merge(sub.Blocks[0]);
+        for (var i = 0; i < added.Count; i++)
         {
-            var dst = map[sb];
-            if (!added.Contains(dst)) continue;
+            var (sb, dst) = added[i];
             foreach (var succ in sb.NormalSuccessors)
             {
-                var target = map[succ];
+                var target = Merge(succ);
                 if (dst.Start != target.Start && target.Start != succ.Start)
                     RewriteEdgeTarget(dst, succ.Start, target.Start);
                 Link(dst, target);
             }
             if (sb.Handler is { } h)
-                MachineFunction.AttachHandler(dst, map[h]);
+                MachineFunction.AttachHandler(dst, Merge(h));
         }
 
-        foreach (var b in added)
-            work.Enqueue((b, null));
+        foreach (var (_, copy) in added)
+            work.Enqueue((copy, null));
 
-        return map[sub.Blocks[0]];
+        return entry;
+    }
+
+    /// <summary>父图中落在子图块中间、且正好是子图指令边界的第一个块首。两边都是同一地址上的原生代码，异常状态按地址取，归属相同。</summary>
+    private ulong? FirstKnownHead(Block sb)
+    {
+        var heads = function.Blocks.Where(b => b.Start < SyntheticBase && b.Start > sb.Start && b.Start < sb.End).Select(b => b.Start).ToHashSet();
+        if (heads.Count == 0) return null;
+        for (var at = sb.Start; at < sb.End;)
+        {
+            var next = InstructionEnd(at, sb.End);
+            if (next <= at) return null;
+            if (heads.Contains(next)) return next;
+            at = next;
+        }
+        return null;
     }
 
     private Block? FindContainingNativeBlock(ulong addr) =>

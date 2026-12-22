@@ -64,6 +64,7 @@ internal static class Win64ExceptionChecks
         CheckProgramThrowFacts(check);
         CheckUnsupportedReasons(check);
         CheckOwnerScopedFh4CloningAndIpSplit(check);
+        CheckContinuationOverlap(check);
         CheckStackWrapperThrowNormalization(check);
     }
 
@@ -339,6 +340,60 @@ internal static class Win64ExceptionChecks
             "反例：FH4 catch funclet 根入口被拒绝");
         check.True(contract.UnsupportedReason(new(ImageBase + fh3Fn, ImageBase + fh3Fn + 0x20, CodeRegion.Managed, BoundaryEvidence.Reference)) is not null,
             "反例：FH3 函数被拒绝");
+    }
+
+    /// <summary>catch 返回后的接续路径走进父图已有的代码：只有指令边界对齐时才接到父图原块，同一段代码不恢复成两份。</summary>
+    private static void CheckContinuationOverlap(Assertions check)
+    {
+        // 父函数：保护区内调用一次，跳到 tail；接续地址在 tail 之前，父图没有探索过。
+        (MachineFunction Function, ulong Continuation, ulong Tail, ulong Callee) Lift(byte[] between, int tailOffset, byte[]? tail = null)
+        {
+            var pe = new SyntheticPeBuilder();
+            var iat = pe.AddImport("VCRUNTIME140.dll", "__CxxFrameHandler4");
+            var stub = pe.AllocText(6);
+            pe.WriteText(stub, 0xFF, 0x25);
+            pe.WriteTextI32(stub + 2, unchecked((int)(iat - (stub + 6))));
+            var wrapper = pe.AddTypeDescriptor(".?AUIl2CppExceptionWrapper@@");
+            var callee = pe.AllocText(4);
+            pe.WriteText(callee, 0x31, 0xC0, 0xC3, 0x90);
+            pe.AddRuntimeFunction(callee, callee + 4, pe.AddUnwindInfo([0x01, 0x02]));
+            var funclet = pe.AllocText(8);
+            pe.WriteText(funclet, 0x48, 0x89, 0xD5, 0x31, 0xC0, 0xC3);
+            pe.AddRuntimeFunction(funclet, funclet + 6, pe.AddUnwindInfo([0x01, 0x02]));
+            // sub rsp, 28h；call callee；jmp tail；接续：between；call callee；add rsp, 28h；ret
+            var fn = pe.AllocText(0x40);
+            pe.WriteText(fn, 0x48, 0x83, 0xEC, 0x28, 0xE8);
+            pe.WriteTextI32(fn + 5, unchecked((int)(callee - (fn + 9))));
+            pe.WriteText(fn + 9, 0xEB, (byte)tailOffset);
+            pe.WriteText(fn + 11, between);
+            var at = fn + 11 + (uint)between.Length;
+            pe.WriteText(at, 0xE8);
+            pe.WriteTextI32(at + 1, unchecked((int)(callee - (at + 5))));
+            byte[] rest = tail ?? [0x48, 0x83, 0xC4, 0x28, 0xC3];
+            pe.WriteText(at + 5, rest);
+            var size = at + 5 + (uint)rest.Length - fn;
+            var info = pe.AddFh4FuncInfo(0x38, [(-1, 0, 0u, 0u)], [(0, 0, 0, [(8u, wrapper, 0x20u, funclet, [11u])])], [(0x04u, 0), (0x05u, -1)]);
+            pe.AddRuntimeFunction(fn, fn + size, pe.AddUnwindInfo([0x04, 0x42], handlerRva: stub, handlerDataWords: [info]));
+            var map = new StubCodeMap(pe.Build(),
+                new CodeFunction(ImageBase + fn, ImageBase + fn + size, CodeRegion.Managed, BoundaryEvidence.Reference),
+                new CodeFunction(ImageBase + callee, ImageBase + callee + 4, CodeRegion.Managed, BoundaryEvidence.Reference),
+                new CodeFunction(ImageBase + funclet, ImageBase + funclet + 6, CodeRegion.Managed, BoundaryEvidence.Reference));
+            var lifted = new FunctionLifter(new StubFunctionFacts(map, new X64Machine(map))) { InlinesClosures = true }
+                .Lift(ImageBase + fn, null, null, simplify: false, promoteFrameSlots: false);
+            check.True(lifted.Succeeded, $"接续路径提升成功（{string.Join("; ", lifted.Errors)}）");
+            return (lifted.Function, ImageBase + fn + 11, ImageBase + fn + 11 + (uint)tailOffset, ImageBase + callee);
+        }
+        int Calls(MachineFunction function, ulong callee) => function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Count(c => c.Target is Const { Value: var to } && to == callee);
+
+        // between 是 xor ecx, ecx，父图从它之后的 call 开始。
+        var (merged, continuation, head, target) = Lift([0x31, 0xC9], 2);
+        check.Equal(2, Calls(merged, target), "接续路径走到父图已有的块首时接到原块：保护区内与其后各一次调用");
+        check.True(merged.Blocks.FirstOrDefault(b => b.Start == continuation) is { } front && front.End == head && front.NormalSuccessors.Any(s => s.Start == head),
+            "接续块止于父图的块首，后继是父图原块");
+        // between 是 mov eax, imm32，父图跳进立即数里，从中解码出 xor ecx, ecx；nop；nop。两边指令边界不同，不是同一段代码。
+        var (separate, _, inner, shared) = Lift([0xB8, 0x31, 0xC9, 0x90, 0x90], 1);
+        check.Equal(3, Calls(separate, shared), "反例：父图块首不在接续路径的指令边界上，各自保留");
+        check.True(!separate.Blocks.Any(b => b.NormalSuccessors.Any(s => s.Start == inner) && b.Start == inner - 1), "反例：接续块不接到指令中间的块首");
     }
 
     private static void CheckOwnerScopedFh4CloningAndIpSplit(Assertions check)
