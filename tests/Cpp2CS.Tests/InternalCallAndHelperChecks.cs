@@ -905,8 +905,8 @@ internal static class InternalCallAndHelperChecks
         var merge = new Block(0x38) { End = 0x40 };
 
         entry.Statements.Add(new Jump(0, 4));
-        // 命中臂的条件与偏移取自接口表的同一项
-        var listed = new Use(new Variable(Storage.Gpr(3), 0), 64);
+        // 命中臂的条件与偏移取自接收者的接口表的同一项
+        Expr listed = new Load(new Binary(BinOp.Add, new Load(new Use(obj, 64), 64), Expr.C((ulong)layout.ClassInterfaceOffsets, 64), 64), 64);
         var found = new Compare(Cond.Ne, new Load(listed, 64), new Use(iface, 64));
         var listedOffset = new Define(0x24, offset, new Ir.Convert(ConvKind.SignExtend, new Load(new Binary(BinOp.Add, listed, Expr.C(8, 64), 64), 32), 64));
         head.Statements.Add(new Branch(8, found, 0x10, 0x24));

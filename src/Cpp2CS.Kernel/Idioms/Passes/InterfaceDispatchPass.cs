@@ -135,7 +135,8 @@ internal static class InterfaceDispatchPass
     private static Stmt? LastBeforeJump(Block block) => block.Statements.LastOrDefault(s => s is not (Jump or Nop));
 
     /// <summary>
-    /// 命中臂的偏移来自这次查找的快路径：进入命中臂的每条边都以“接口表的这一项就是要找的接口”为条件，偏移取自同一项。
+    /// 命中臂的偏移来自这次查找的快路径：进入命中臂的每条边都以“接口表的这一项就是要找的接口”为条件，偏移取自同一项，
+    /// 接口表是接收者的类的那一张。
     /// </summary>
     private static bool FromScan(IdiomState state, Block hit, HashSet<Block> region, Expr iface, Expr target, Expr fast)
     {
@@ -143,6 +144,7 @@ internal static class InterfaceDispatchPass
         while (offset is Ir.Convert or Binary { Op: BinOp.Add, Right: Const }) offset = offset is Ir.Convert conversion ? conversion.Operand : ((Binary)offset).Left;
         if (offset is not Load { Width: 32 } read) return false;
         var (at, terms) = Linear(read.Address);
+        if (!OwnTable(state, new Load(target, 64), terms)) return false;
         var entered = hit;
         while (entered.Predecessors is [var previous] && region.Contains(previous) && previous.Statements.LastOrDefault() is not Branch) entered = previous;
         return entered.Predecessors.All(p => p.Statements.LastOrDefault() is Branch branch
@@ -151,6 +153,21 @@ internal static class InterfaceDispatchPass
             && (compare.Right == iface ? compare.Left : compare.Left == iface ? compare.Right : null) is Load { Width: 64 } listed
             && Linear(listed.Address) is var (start, from) && at - start == InterfaceOffset
             && from.Count == terms.Count && from.All(t => terms.GetValueOrDefault(t.Key) == t.Value));
+    }
+
+    /// <summary>地址里恰有一项是这个类的接口表：表的地址本身，或从它出发、在循环里只加常量的指针。</summary>
+    private static bool OwnTable(IdiomState state, Expr klass, Dictionary<Expr, ulong> terms)
+    {
+        var table = new Load(Fold.Simplify(new Binary(BinOp.Add, klass, Expr.C((ulong)state.facts.RuntimeLayout.ClassInterfaceOffsets, 64), 64)), 64);
+        bool Rooted(Expr term, HashSet<Variable> seen)
+        {
+            if (term == table) return true;
+            if (term is not Use { Width: 64, Variable: var pointer }
+                || state.function.Blocks.SelectMany(b => b.Statements).OfType<Phi>().FirstOrDefault(p => p.Target == pointer) is not { } phi) return false;
+            return !seen.Add(pointer) || phi.Sources.All(source =>
+                Linear(state.defs.Full(new Use(source, 64))).Terms.ToArray() is [{ Value: 1, Key: var from }] && Rooted(from, seen));
+        }
+        return terms.Count(t => t.Value == 1 && Rooted(t.Key, [])) == 1;
     }
 
     /// <summary>接口表每一项是接口的类指针与 32 位偏移。</summary>
@@ -172,7 +189,7 @@ internal static class InterfaceDispatchPass
             overrides[p.Target] = value;
             return true;
         }
-        if (fromSlow.Version >= 0 && state.Used(p.Target)) return false;
+        if (fromSlow.Version >= 0 && state.Used(p.Target, passed: true)) return false;
         overrides[p.Target] = new Variable(p.Target.Storage, -1);
         return true;
     }
@@ -303,13 +320,15 @@ internal static class InterfaceDispatchPass
             }
             if (!indirectSlow.Sources.SequenceEqual(indirectHit.Sources) || indirectSlow.Arguments.Length != indirectHit.Arguments.Length
                 || !indirectSlow.Arguments.Zip(indirectHit.Arguments).All(p => SameArgument(p.First, p.Second))) continue;
+            // 栈上的实参相对调用时的 SP 定位，两臂的 SP 不同就不是同一组实参。
+            var (stackPointer, hitStackPointer) = (indirectSlow.StackPointer is { } slowSp ? state.defs.Full(slowSp) : null, indirectHit.StackPointer is { } hitSp ? state.defs.Full(hitSp) : null);
+            if (stackPointer != hitStackPointer) continue;
             var newDefines = indirectSlow.Defines.Select(d => state.Fresh(d.Width)).ToArray();
-            var expandedSp = indirectSlow.StackPointer is { } sp ? state.defs.Full(sp) : null;
             var dispatched = indirectSlow with
             {
                 Target = new Load(new Use(data, 64), 64),
                 Arguments = indirectSlow.Arguments.Select(RewriteData).ToArray(),
-                StackPointer = expandedSp,
+                StackPointer = stackPointer,
                 Defines = newDefines,
             };
             if (dispatched.Arguments.Concat([dispatched.StackPointer]).OfType<Expr>().SelectMany(ExprMap.Walk).OfType<Use>().Any(u => regionDefined.Contains(u.Variable)))
@@ -381,7 +400,7 @@ internal static class InterfaceDispatchPass
         {
             var sources = phi.Sources.Where((source, k) => source.Version >= 0 && calling.Contains(handler.Predecessors[k])).Distinct().ToArray();
             if (sources is [var same] && !regionDefined.Contains(same)) landing.Add(same);
-            else if (sources.Length == 0 || !state.Used(phi.Target)) landing.Add(new(phi.Target.Storage, -1));
+            else if (sources.Length == 0 || !state.Used(phi.Target, passed: true)) landing.Add(new(phi.Target.Storage, -1));
             else return null;
         }
         return [.. landing];

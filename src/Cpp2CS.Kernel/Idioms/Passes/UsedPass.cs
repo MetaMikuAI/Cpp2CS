@@ -4,7 +4,11 @@ namespace Cpp2CS.Idioms;
 
 internal static class UsedPass
 {
-    internal static bool Used(this IdiomState state, Variable variable)
+    /// <param name="passed">
+    /// 签名未知的调用把每个实参都算作使用；刚被别的调用破坏、没有重新写入的寄存器除外。初始化守卫的两臂只差一次初始化，
+    /// 两臂不同的寄存器不会是之后调用的实参，不需要这样算。
+    /// </param>
+    internal static bool Used(this IdiomState state, Variable variable, bool passed = false)
     {
         var seen = new HashSet<Variable>
         {
@@ -34,6 +38,13 @@ internal static class UsedPass
                     var hidden = methods.Length > 0 && methods.All(m => !m.TypeArguments.Concat(m.MethodArguments).Any(FieldLayouts.IsFullyShared)) ? signature.MethodInfo : null;
                     // 只有原生被调方确实读取的参数才保留合并值；未用寄存器可能只是元数据初始化的残值。
                     if (call.Arguments.Where((argument, i) => ExprMap.Walk(argument).OfType<Use>().Any(u => u.Variable == v) && (i >= call.Sources.Length || call.Sources[i] != hidden && !state.owner.UnusedInput(t.Value, call.Sources[i]))).Any())
+                        return true;
+                }
+                else if (passed)
+                {
+                    var unnamed = call.Arguments.Length - call.Sources.Length;
+                    if (call.Arguments.Where((argument, i) => ExprMap.Walk(argument).OfType<Use>().Any(u => u.Variable == v)
+                        && (i < unnamed || !call.Residual.Contains(call.Sources[i - unnamed]))).Any())
                         return true;
                 }
 
