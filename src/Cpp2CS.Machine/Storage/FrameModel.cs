@@ -18,8 +18,10 @@ public interface IFrameCallEffects
     bool WritesEscaped(Call call);
     /// <summary>调用从栈上读取的实参字节数；未知时为 null。</summary>
     int? StackRead(Call call);
-    /// <summary>调用栈实参区相对于 call.StackPointer 的起始字节偏移（普通调用为 0，返回地址在栈上的尾调用跳过返回地址）。</summary>
+    /// <summary>调用栈实参区相对于 call.StackPointer 的起始字节偏移（普通调用为 0，返回地址在栈上的尾调用跳过返回地址，有影子空间时再跳过它）。</summary>
     int StackReadOffset(Call call) => 0;
+    /// <summary>紧接在栈实参区之下、被调方可以改写而不会读取其原有内容的字节数（影子空间）。</summary>
+    int StackScratch(Call call) => 0;
 }
 
 /// <summary>程序点上某段帧内存的来源。Complete 时每条路径都到达 Stores 中的完整写入。</summary>
@@ -300,6 +302,8 @@ public sealed class FrameModel
             case Call call:
                 if (ranges.TryGetValue(call.Site, out var used)
                     && used.Any(r => (r.Access & MemoryAccess.Write) != 0 && Overlaps(r.Offset, r.Size < 0 ? null : r.Size, offset, bytes))) return true;
+                if (calls.StackScratch(call) is > 0 and var scratch && StackArguments(call).Range is var (argumentsStart, _)
+                    && offset < argumentsStart && argumentsStart - scratch < offset + bytes) return true;
                 return calls.WritesEscaped(call) && Escaped(offset, bytes);
             case OrderedAccess or Fence or Opaque:
                 return true;
@@ -644,7 +648,7 @@ public sealed class FrameModel
     }
 
     private bool ReadsOnStack(Call call, long offset, int bytes) =>
-        StackArguments(call).Range is var (start, end) && offset + bytes > start && offset < end;
+        StackArguments(call).Range is var (start, end) && start < end && offset + bytes > start && offset < end;
 
     /// <summary>调用读取的栈实参区；Known 表示签名给出了长度。每条写入都要问一遍所有调用，因此按调用记下。</summary>
     private ((long Start, long End)? Range, bool Known) StackArguments(Call call)

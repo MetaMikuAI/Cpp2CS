@@ -67,6 +67,7 @@ internal static class ContractChecks
         CheckPrivateSpills(check);
         CheckPartialOverwriteEscape(check);
         CheckRetainedRegisters(check);
+        CheckShadowSpace(check);
         CheckJumpTableIndexTyping(check);
         ArrayAddressChecks.Run(check);
         CheckUnboxGuardAcrossFrameStore(check);
@@ -1114,6 +1115,42 @@ internal static class ContractChecks
         check.True(!Escaped(signature, true), "完整签名以外的寄存器残值不导致帧地址逃逸");
         check.True(Escaped(signature, false) && Escaped(null, true) && Escaped(signature with { MethodInfo = new AbiPiece(second, 64, 0) }, true),
             "反例：解析未完成、签名未知或隐藏实参占用的寄存器仍保留观察");
+    }
+
+    /// <summary>
+    /// 影子空间属于被调方：它可以写入，但不会读取调用方留在那里的内容。外提的小函数把寄存器存进调用方预留的影子空间，展开后就是对 [sp] 的写入。
+    /// </summary>
+    private static void CheckShadowSpace(Assertions check)
+    {
+        var fixture = RuleCheckModel.Build(false);
+        var facts = GuardFacts(fixture);
+        var abi = facts.Abi;
+        // 五个整数实参：第五个在 [sp+32]，栈长度从槽 0 算起，含影子空间。
+        var five = new MachineSignature([new(4, fixture.Types.Int32, Transfer.Value, [new(Storage.Slot(32), 32, 0)], 4, MemoryAccess.None)], null, null, 40);
+        (FrameModel Frame, Block Block) Model(long slot, Expr stored, Cpp2CS.Recovery.Calls.CallShape? shape = null, CallKind kind = CallKind.Direct, long sp = -64)
+        {
+            var call = new Call(4, kind, Expr.C(1, 64)) { StackPointer = new FrameAddress(sp) };
+            var effects = new Cpp2CS.Recovery.Calls.CallMemoryEffects(c => shape ?? new(c, [], five), abi);
+            var block = new Block(0) { Statements = [new Store(0, new FrameAddress(slot), stored), call, new Return(8)] };
+            return (new(new() { Entry = 0, Range = new(0, 16, CodeRegion.Managed, default), Blocks = [block] }, effects), block);
+        }
+        bool Leaks(long slot, Cpp2CS.Recovery.Calls.CallShape? shape = null, CallKind kind = CallKind.Direct, long sp = -64) => Model(slot, new FrameAddress(-8), shape, kind, sp).Frame.Escaped(-8, 8);
+        check.True(!Leaks(-64) && !Leaks(-40), "存进影子空间的帧地址不因带栈实参的调用而逃逸");
+        check.True(Leaks(-32), "反例：影子空间之后的第一个栈实参仍被读取");
+        check.True(!Leaks(-24), "栈实参的长度已扣除影子空间：实参之后的槽不被读取");
+        check.True(!Leaks(8, null, CallKind.Tail, 0) && !Leaks(32, null, CallKind.Tail, 0) && Leaks(40, null, CallKind.Tail, 0), "尾调用的栈实参在返回地址与影子空间之后");
+        var pending = new Cpp2CS.Recovery.Calls.CallShape(new Call(4, CallKind.Direct, Expr.C(1, 64)), [], null) { IsFolded = true, CandidateForms = [(null!, five, null), (null!, new MachineSignature([], null, null, 0), null)] };
+        check.True(!Leaks(-64, pending) && Leaks(-32, pending) && !Leaks(-24, pending), "候选未定的调用按各候选中最长的栈实参区读取，同样不含影子空间");
+        FrameReach After(long slot)
+        {
+            var (frame, block) = Model(slot, Expr.C(7, 64));
+            return frame.Reach(block, 2, slot, 8);
+        }
+        check.True(!After(-64).Complete && !After(-40).Complete, "被调方可以改写影子空间：调用之后不能取调用之前的写入");
+        check.True(After(-32).Complete && After(-72).Complete, "反例：影子空间以外的私有槽不受影响");
+        // 只用寄存器传参的调用没有栈实参区：跨在区域起点上的宽写入不算被读取。
+        var registers = new Cpp2CS.Recovery.Calls.CallShape(new Call(4, CallKind.Direct, Expr.C(1, 64)), [], new MachineSignature([], null, null, 0));
+        check.True(Model(-40, new Use(new(Storage.Vec(1), 1), 128), registers).Frame.Unobserved(-40, 16), "没有栈实参的调用不读取任何栈槽");
     }
 
     private static void CheckPrivateSpills(Assertions check)

@@ -25,8 +25,10 @@ public sealed class CallingConvention
     public bool ReturnAddressOnStack => ReturnLink is null;
     /// <summary>被调用者入口 SP 到第 0 个栈实参的字节偏移（返回地址在栈上时为指针宽度，否则为 0）。</summary>
     public int IncomingStackArgumentOffset(TargetDataLayout layout) => ReturnAddressOnStack ? layout.PointerSize : 0;
-    /// <summary>对外调用点 SP 到被调方第 0 个栈实参的字节偏移：普通调用为 0，尾调用时栈顶保留本函数返回地址故等于入口偏移。</summary>
+    /// <summary>对外调用点 SP 到被调方栈槽 0 的字节偏移：普通调用为 0，尾调用时栈顶保留本函数返回地址故等于入口偏移。有影子空间时栈实参的槽号从影子空间之后开始。</summary>
     public int CallStackArgumentOffset(TargetDataLayout layout, bool isTail) => isTail ? IncomingStackArgumentOffset(layout) : 0;
+    /// <summary>对外调用点 SP 到被调方实际读取的栈实参区的字节偏移：再跳过影子空间，它只供被调方写入。</summary>
+    public int CallStackReadOffset(TargetDataLayout layout, bool isTail) => CallStackArgumentOffset(layout, isTail) + ShadowSpaceSize;
     /// <summary>调用方在入口 SP 上方为本函数预留的私有影子/归位空间起点偏移（存在影子空间且返回地址在栈上时为指针宽度）。</summary>
     public int HomeSpaceStart(TargetDataLayout layout) => ShadowSpaceSize > 0 && ReturnAddressOnStack ? layout.PointerSize : 0;
     /// <summary>本函数私有的影子/归位空间字节区间 [Start, End)；不存在或不私有时为 null。</summary>

@@ -42,15 +42,15 @@ internal sealed class CallMemoryEffects(Func<Call, CallShape> shapes, IManagedAb
     {
         var shape = shapes(call);
         if (call.Op is { Kind: not (OpKind.Import or OpKind.Export) } && shape.IsRuntime) return 0;
-        if (shape.Signature is { } signature) return signature.StackSize;
-        if (shape.HasMixedAbi) return shape.CandidateForms.Where(f => f.Signature is not null).Max(f => f.Signature!.StackSize);
+        if (shape.Signature is { } signature) return StackArgumentBytes(signature);
+        if (shape.HasMixedAbi) return shape.CandidateForms.Where(f => f.Signature is not null).Max(f => StackArgumentBytes(f.Signature!));
         return settled ? 0 : null;
     }
 
-    public int StackReadOffset(Call call)
-    {
-        var shape = shapes(call);
-        if (call.Op is { Kind: not (OpKind.Import or OpKind.Export) } && shape.IsRuntime) return 0;
-        return abi.Convention.CallStackArgumentOffset(abi.DataLayout, call.Kind is CallKind.Tail or CallKind.TailIndirect);
-    }
+    /// <summary>签名的栈长度从槽 0 算起，含影子空间；被调方只读取其后的实参。</summary>
+    private int StackArgumentBytes(MachineSignature signature) => Math.Max(0, signature.StackSize - abi.Convention.ShadowSpaceSize);
+
+    public int StackReadOffset(Call call) => abi.Convention.CallStackReadOffset(abi.DataLayout, call.Kind is CallKind.Tail or CallKind.TailIndirect);
+
+    public int StackScratch(Call call) => abi.Convention.ShadowSpaceSize;
 }
