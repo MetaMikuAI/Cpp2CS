@@ -368,6 +368,21 @@ internal static class InterfaceDispatchChecks
                     $"两臂先合流虚表项地址时折成一次接口查找 {platform}");
             }
 
+            // 每步用两次前值的长链：展开不能按 2 的次方增长，超出上限的变量当作认不出来。
+            Variable Step(int k) => new(Storage.Temp(900 + k), 1);
+            Expansion Chain(int steps) => new(v => v.Storage.Index - 900 is >= 0 and var k && k <= steps && v.Storage.Bank == Bank.Temp
+                ? k == 0 ? new Use(Other, 64) : new Binary(BinOp.Xor, new Use(Step(k - 1), 64), new Binary(BinOp.Shl, new Use(Step(k - 1), 64), Expr.C(13, 64), 64), 64) : null);
+            check.True(!ExprMap.Walk(Chain(3).Of(new Use(Step(3), 64))).OfType<Use>().Any(u => u.Variable != Other), $"短链展开到底 {platform}");
+            check.True(ExprMap.Walk(Chain(40).Of(new Use(Step(40), 64))).Count() <= 4 * Expansion.Limit, $"长链展开到上限为止，其余保留变量 {platform}");
+            var looped = new Expansion(v => v == Step(0) ? new Use(Step(1), 64) : v == Step(1) ? new Use(Step(0), 64) : null);
+            check.True(looped.Of(new Use(Step(0), 64)) is Use, $"定义成环时停下 {platform}");
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            Stmt[] Doubling(Expr seed) => [new Define(1, Step(0), seed), .. Enumerable.Range(1, 40).Select(k => new Define(1, Step(k),
+                new Binary(BinOp.Xor, new Use(Step(k - 1), 64), new Binary(BinOp.Shl, new Use(Step(k - 1), 64), Expr.C(13, 64), 64), 64)))];
+            var hashed = Run(facts, new() { Entry = Doubling(new Use(Other, 64)), HitIndex = new Use(Step(40), 64), SlowIndex = new Use(Step(40), 64) });
+            check.True(hashed.Changed && hashed.Dispatch!.Arguments[1] == new Use(Step(40), 64), $"实参由四十步双用链算出时照常折叠 {platform}");
+            check.True(!Run(facts, new() { Merged = true, Entry = Doubling(new Use(Other, 64)), Extra = (Step(40), Step(39)) }).Changed && clock.Elapsed.TotalSeconds < 5, $"四十步双用链很快返回 {platform}");
+
             var (left, right) = (new Variable(Storage.Gpr(24), 1), new Variable(Storage.Gpr(24), 2));
             Kept(new() { Merged = true, Extra = (left, right) }, "先合流虚表项地址时，合流处另一个值在两臂上不同");
             foreach (var slowSide in new[] { left, new Variable(Storage.Gpr(24), -1) })

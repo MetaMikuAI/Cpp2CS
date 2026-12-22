@@ -62,11 +62,11 @@ internal static class InterfaceDispatchPass
                 continue;
             if (call.Arguments.Take(3).SelectMany(ExprMap.Walk).OfType<Use>().Any(u => regionDefined.Contains(u.Variable)))
                 continue;
-            if (state.Full(call.Arguments[2]) is not Const slot)
+            if (state.defs.Full(call.Arguments[2]) is not Const slot)
                 continue;
-            var target = state.Full(call.Arguments[0]);
-            var fast = state.Full(new Use(selected[0].Sources[hitIndex], 64));
-            var iface = state.Full(call.Arguments[1]);
+            var target = state.defs.Full(call.Arguments[0]);
+            var fast = state.defs.Full(new Use(selected[0].Sources[hitIndex], 64));
+            var iface = state.defs.Full(call.Arguments[1]);
             if (!MatchesFastPath(state, fast, target, slot.Value) || !FromScan(state, hit, region, iface, target, fast))
                 continue;
             var operand = (iface is Symbol { Kind: SymbolKind.Class } c ? c.Value : null, (int)slot.Value);
@@ -92,9 +92,6 @@ internal static class InterfaceDispatchPass
         if (SplitArmInterfaceDispatch(state, dominators)) changed = true;
         return changed;
     }
-
-    /// <summary>展开到底。同一个值嵌在不同深度的式子里，按默认的深度上限展开会停在不同的地方，互相比较时认不出来。</summary>
-    private static Expr Full(this IdiomState state, Expr value) => state.defs.Expand(value, 32);
 
     private static bool MatchesFastPath(IdiomState state, Expr fastData, Expr target, ulong slotValue)
     {
@@ -149,7 +146,7 @@ internal static class InterfaceDispatchPass
         var entered = hit;
         while (entered.Predecessors is [var previous] && region.Contains(previous) && previous.Statements.LastOrDefault() is not Branch) entered = previous;
         return entered.Predecessors.All(p => p.Statements.LastOrDefault() is Branch branch
-            && state.Full(branch.Condition) is Compare { Cond: Cond.Eq or Cond.Ne } compare
+            && state.defs.Full(branch.Condition) is Compare { Cond: Cond.Eq or Cond.Ne } compare
             && (compare.Cond == Cond.Eq ? branch.Target : branch.Fallthrough) == entered.Start
             && (compare.Right == iface ? compare.Left : compare.Left == iface ? compare.Right : null) is Load { Width: 64 } listed
             && Linear(listed.Address) is var (start, from) && at - start == InterfaceOffset
@@ -196,7 +193,7 @@ internal static class InterfaceDispatchPass
                 slowCallBlock = only;
             if (LastBeforeJump(slowCallBlock) is not Call { Op: null, Kind: CallKind.Indirect or CallKind.TailIndirect } indirectSlow
                 || ReferenceEquals(indirectSlow, call)) continue;
-            if (state.Full(indirectSlow.Target) is not Load { Width: 64 } slowLoad
+            if (state.defs.Full(indirectSlow.Target) is not Load { Width: 64 } slowLoad
                 || slowLoad.Address is not Use slowPtr || slowPtr.Variable != result) continue;
 
             // 非尾调用内联在尾派发调用后接一个空白/纯跳转续接块（尤其在 try 内有异常边时）
@@ -268,12 +265,12 @@ internal static class InterfaceDispatchPass
             if (handler is not null && merge is null) continue;
             if (LandingSources(state, handler, calling, regionDefined) is not { } landing) continue;
             if (call.Arguments.Take(3).SelectMany(ExprMap.Walk).OfType<Use>().Any(u => regionDefined.Contains(u.Variable))) continue;
-            if (state.Full(call.Arguments[2]) is not Const slot) continue;
-            var target = state.Full(call.Arguments[0]);
-            if (state.Full(indirectHit.Target) is not Load { Width: 64 } hitLoad
+            if (state.defs.Full(call.Arguments[2]) is not Const slot) continue;
+            var target = state.defs.Full(call.Arguments[0]);
+            if (state.defs.Full(indirectHit.Target) is not Load { Width: 64 } hitLoad
                 || !MatchesFastPath(state, hitLoad.Address, target, slot.Value)) continue;
 
-            var iface = state.Full(call.Arguments[1]);
+            var iface = state.defs.Full(call.Arguments[1]);
             if (!FromScan(state, hitCallBlock, region, iface, target, hitLoad.Address)) continue;
             var operand = (iface is Symbol { Kind: SymbolKind.Class } cls ? cls.Value : null, (int)slot.Value);
             var data = state.Fresh();
@@ -286,30 +283,28 @@ internal static class InterfaceDispatchPass
             };
             var methodOffset = (ulong)state.facts.RuntimeLayout.VirtualInvokeDataMethod;
             // 只展开区域内的定义：区域内没有写入，读取搬到分派处仍是同一个值；区域外读出的值之后可能已被改写，保留变量。
-            Expr Inner(Expr expr, int depth = 16) => depth == 0 ? expr : Fold.Simplify(ExprMap.Map(expr, e =>
-                e is Use use && regionDefined.Contains(use.Variable) && state.defs.Raw(use.Variable) is { } value
-                    ? Fold.Convert(ConvKind.Truncate, Inner(value, depth - 1), use.Width) : null));
+            var inner = new Expansion(v => regionDefined.Contains(v) ? state.defs.Raw(v) : null);
             // 慢臂从查找结果的这个偏移处读取时给出偏移。
             ulong? DataField(Expr expr) => expr is Load { Width: 64 } load && Linear(load.Address) is var (at, from)
                 && from.Count == 1 && from.GetValueOrDefault(new Use(result, 64)) == 1 && (at == 0 || at == methodOffset) ? at : null;
-            Expr RewriteData(Expr expr) => Inner(expr) is var value && DataField(value) is { } at
+            Expr RewriteData(Expr expr) => inner.Of(expr) is var value && DataField(value) is { } at
                 ? new Load(at == 0 ? new Use(data, 64) : new Binary(BinOp.Add, new Use(data, 64), Expr.C(at, 64), 64), 64) : value;
             // 两臂的实参逐一相同才是同一次分派：慢臂读查找结果的字段，快臂读虚表项里同一偏移的字段。
             // 查找破坏过的寄存器不可能是分派的实参，快臂在那里只是留着别的残值。
             var (fastBase, fastTerms) = Linear(hitLoad.Address);
             bool SameArgument(Expr slowArgument, Expr hitArgument)
             {
-                var (expected, actual) = (Inner(slowArgument), Inner(hitArgument));
+                var (expected, actual) = (inner.Of(slowArgument), inner.Of(hitArgument));
                 if (expected is Unknown or Use { Variable.Version: < 0 } || expected == actual) return true;
                 // 查找结果里的方法指针只作调用目标：寄存器里留着它时不是实参。
                 if (DataField(expected) == 0) return true;
-                return DataField(expected) is { } at && state.Full(actual) is Load { Width: 64 } read && Linear(read.Address) is var (start, from)
+                return DataField(expected) is { } at && state.defs.Full(actual) is Load { Width: 64 } read && Linear(read.Address) is var (start, from)
                     && start == fastBase + at && from.Count == fastTerms.Count && from.All(t => fastTerms.GetValueOrDefault(t.Key) == t.Value);
             }
             if (!indirectSlow.Sources.SequenceEqual(indirectHit.Sources) || indirectSlow.Arguments.Length != indirectHit.Arguments.Length
                 || !indirectSlow.Arguments.Zip(indirectHit.Arguments).All(p => SameArgument(p.First, p.Second))) continue;
             var newDefines = indirectSlow.Defines.Select(d => state.Fresh(d.Width)).ToArray();
-            var expandedSp = indirectSlow.StackPointer is { } sp ? state.Full(sp) : null;
+            var expandedSp = indirectSlow.StackPointer is { } sp ? state.defs.Full(sp) : null;
             var dispatched = indirectSlow with
             {
                 Target = new Load(new Use(data, 64), 64),
@@ -395,8 +390,8 @@ internal static class InterfaceDispatchPass
     /// <summary>φ 的两侧展开后是同一个不读内存、只依赖区域之外的值的表达式时返回它；查找本身不改变这样的值，所以与走哪一臂无关。</summary>
     private static Expr? SameInBothArms(IdiomState state, Phi phi, int slowIndex, int hitIndex, HashSet<Variable> regionDefined)
     {
-        var value = state.Full(new Use(phi.Sources[hitIndex], phi.Target.Width));
-        if (state.Full(new Use(phi.Sources[slowIndex], phi.Target.Width)) != value) return null;
+        var value = state.defs.Full(new Use(phi.Sources[hitIndex], phi.Target.Width));
+        if (state.defs.Full(new Use(phi.Sources[slowIndex], phi.Target.Width)) != value) return null;
         foreach (var part in ExprMap.Walk(value))
             if (part is Load || part is Use use && regionDefined.Contains(use.Variable)) return null;
         return value;

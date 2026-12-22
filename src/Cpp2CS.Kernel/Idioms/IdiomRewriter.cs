@@ -175,9 +175,11 @@ public sealed class IdiomRewriter(ProgramFacts facts)
     internal sealed class Defs
     {
         private readonly Dictionary<Variable, Expr> values = new();
+        private readonly Expansion full;
 
         public Defs(MachineFunction function, RuntimeStructLayout layout)
         {
+            full = new(values.GetValueOrDefault);
             foreach (var stmt in function.Blocks.SelectMany(b => b.Statements))
                 if (stmt is Define define) values[define.Target] = define.Value;
                 else if (stmt is Call { Op.Kind: OpKind.InitClass, Arguments: [var subject], Defines: [{ } result] })
@@ -220,6 +222,11 @@ public sealed class IdiomRewriter(ProgramFacts facts)
 
         /// <summary>变量的定义表达式（不展开）；不是 Define 定义的为 null。</summary>
         public Expr? Raw(Variable variable) => values.GetValueOrDefault(variable);
+
+        /// <summary>
+        /// 展开到底。同一个值嵌在不同深度的式子里，按 <see cref="Expand"/> 的深度上限展开会停在不同的地方，互相比较时认不出来。
+        /// </summary>
+        public Expr Full(Expr expr) => full.Of(expr);
 
         public Expr Expand(Expr expr, int depth = 8) => depth == 0 ? expr : Fold.Simplify(ExprMap.Map(expr, e =>
             e is Use use && values.TryGetValue(use.Variable, out var value)
