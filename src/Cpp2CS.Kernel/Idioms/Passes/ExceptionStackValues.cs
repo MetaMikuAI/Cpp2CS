@@ -9,6 +9,10 @@ namespace Cpp2CS.Idioms;
 /// <summary>异常暂存栈的 push 后立即 peek：下标相同的栈数组写入与读取之间没有其他写入时，读取即写入的 SSA 值。</summary>
 internal static class ExceptionStackValues
 {
+    /// <summary>栈数组的字节偏移对应的下标：元素大小为 8，左移三位与乘八是同一种寻址。不是这种形式时为 null。</summary>
+    private static Expr? Element(Expr offset) => offset is Binary { Op: BinOp.Shl, Left: var shifted, Right: Const { Value: 3 } } ? shifted
+        : offset is Binary { Op: BinOp.Mul, Left: var scaled, Right: Const { Value: 8 } } ? scaled : null;
+
     /// <summary>
     /// 活动异常栈的 top()：data[size - 1] 的下标是常量的 φ，读取按入边分别取到达的写入，换成值的 φ。
     /// 下标为负的入边上栈是空的，读到的是未定义内容，这条入边上取 0。
@@ -69,12 +73,12 @@ internal static class ExceptionStackValues
         }
     }
 
-    /// <summary>frame + (index &lt;&lt; 3)。</summary>
+    /// <summary>frame + 下标 × 8。</summary>
     private static (long Buffer, Variable Index)? Scaled(Expr address, IReadOnlyDictionary<Variable, Define> definitions)
     {
         Expr Expand(Expr e) => e is Use use && definitions.TryGetValue(use.Variable, out var d) ? Expand(d.Value) : e;
         if (Expand(address) is not Binary { Op: BinOp.Add, Left: var left, Right: var right }) return null;
-        return (Expand(left), Expand(right)) is (FrameAddress frame, Binary { Op: BinOp.Shl, Left: Use index, Right: Const { Value: 3 } }) ? (frame.Offset, index.Variable) : null;
+        return Expand(left) is FrameAddress frame && Element(Expand(right)) is Use index ? (frame.Offset, index.Variable) : null;
     }
 
     public static bool Run(MachineFunction function)
@@ -92,11 +96,8 @@ internal static class ExceptionStackValues
             // 长度字段放在栈槽时每次使用都重新读取：同一个槽的读取是同一个下标，前提是两次读取之间没有写它（见下面的回溯）。
             return value is Use use && definitions.TryGetValue(use.Variable, out var read) && Strip(read.Value) is Load { Address: FrameAddress } field ? field : value;
         }
-        (long Buffer, Expr Index)? Slot(Expr address) => Expand(address) is Binary
-        {
-            Op: BinOp.Add, Left: FrameAddress frame,
-            Right: Binary { Op: BinOp.Shl, Left: var index, Right: Const { Value: 3 } }
-        } ? (frame.Offset, Index(index)) : null;
+        (long Buffer, Expr Index)? Slot(Expr address) => Expand(address) is Binary { Op: BinOp.Add, Left: FrameAddress frame, Right: var offset }
+            && Element(offset) is { } index ? (frame.Offset, Index(index)) : null;
         // 基址只能作为下标读写的基址出现。
         bool Exposed(Expr expression, long buffer)
         {
@@ -204,14 +205,14 @@ internal static class ExceptionStackValues
         var dominators = Dominators.Compute(function);
         static Expr Strip(Expr value) => value is Convert c ? Strip(c.Operand) : value;
         Expr Expand(Expr e) => ExprMap.Map(e, v => v is Use use && definitions.TryGetValue(use.Variable, out var d) && !ExprMap.Walk(d.Value).Any(p => p is Load) ? Expand(d.Value) : null);
-        // frame + c + (下标 << 3)。
+        // frame + c + 下标 × 8。
         (long Base, Expr Index)? Scaled(Expr address)
         {
             var terms = TermsPass.Terms(Expand(address)).ToArray();
             var rest = terms.Where(t => t is not Const).ToArray();
             return rest.Length == 2 && rest.OfType<FrameAddress>().ToArray() is [var root]
-                && rest.OfType<Binary>().ToArray() is [{ Op: BinOp.Shl, Right: Const { Value: 3 } } shift]
-                ? (root.Offset + terms.OfType<Const>().Aggregate(0L, (sum, c) => sum + c.Signed), Strip(shift.Left)) : null;
+                && rest.OfType<Binary>().ToArray() is [var offset] && Element(offset) is { } index
+                ? (root.Offset + terms.OfType<Const>().Aggregate(0L, (sum, c) => sum + c.Signed), Strip(index)) : null;
         }
         (long Buffer, Expr Index)? Pushes(Expr address) => Scaled(address) is var (root, index) ? (root, index) : null;
         var stores = function.Blocks.SelectMany(b => b.Statements).OfType<Store>().ToArray();
