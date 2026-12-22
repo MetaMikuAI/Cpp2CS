@@ -67,6 +67,9 @@ public static partial class UnregisteredInference
                 // 机器码（含引用的数据）与唯一一个注册的非泛型定义同形时，它就是这个方法的副本。
                 // 它的身份只由方法体决定，个别调用方分析不完整不影响结论。
                 var copied = definitions.Length == 0 ? UniqueCopy(functions[group.Key], shapes) : null;
+                // 机器码不同时再比归一后的形状：副本不转传 MethodInfo，寄存器分配与初始化守卫也可以不同。
+                var normalized = definitions.Length == 0 && copied is null ? NormalizedCopy(functions[group.Key]) : null;
+                copied ??= normalized?.Method;
                 if (copied is not null)
                 {
                     definition = copied.Method;
@@ -87,7 +90,8 @@ public static partial class UnregisteredInference
                         .Where(IsComplete).Any(m => Signature(m) is { } sig && Shape(sig) != Shape(signature))) reason = "ABI/候选槽位不吻合";
                     if (reason == "A/通过")
                     {
-                        reason = Compare(functions[group.Key], definition, signature, shapes, out matches);
+                        if (normalized is var (_, original)) (reason, matches) = ("接受", [original]);
+                        else reason = Compare(functions[group.Key], definition, signature, shapes, out matches);
                         // ABI 由本调用的完整实例分类；开放参数不替换成任意封闭见证。
                     }
                 }

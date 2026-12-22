@@ -16,7 +16,7 @@ internal sealed partial class NativeMethodFacts
             && lifter.Lift(address) is { Succeeded: true } lifted && rewriter.Run(lifted.Function) is { Errors.Count: 0, Residuals.Count: 0 })
             result = StateDispatch.Read(lifted.Function, call => call is { Op: null, Target: Const target, Kind: CallKind.Direct or CallKind.Tail }
                 && facts.EntriesAt(target.Value).Any(e => e.Method is { Method: { IsStatic: false, Parameters.Count: 0 } m }
-                    && m.Owner == owner && ManagedTypes.IsVoid(m.ReturnType)) ? WithoutMethodInfo(call) : null);
+                    && m.Owner == owner && ManagedTypes.IsVoid(m.ReturnType)) ? NormalizedShapes.WithoutMethodInfo(lifter, call) : null);
         return stateDispatches[(address, owner)] = result;
     }
 
@@ -29,7 +29,7 @@ internal sealed partial class NativeMethodFacts
             && facts.Code.At(address) is { Size: <= 64 } range && range.Start == address
             && lifter.Lift(address) is { Succeeded: true } direct && rewriter.Run(direct.Function) is { Errors.Count: 0, Residuals.Count: 0 }
             && direct.Function.Blocks is [var block] && block.Statements.LastOrDefault() is Call { Op: null, Kind: CallKind.Tail, Target: Const target } tail
-            && WithoutMethodInfo(tail) is { Arguments: [Use directReceiver] })
+            && NormalizedShapes.WithoutMethodInfo(lifter, tail) is { Arguments: [Use directReceiver] })
         {
             Expr value = directReceiver;
             var depth = 0;

@@ -53,6 +53,34 @@ public static partial class UnregisteredInference
             return registered;
         }
 
+        private Dictionary<string, List<ulong>>? registeredByCalls;
+        private Dictionary<ulong, string>? callKeys;
+        private NormalizedShapes? normalizedShapes;
+
+        /// <summary>
+        /// 归一后与函数形状相同的唯一登记方法及其入口。形状里含全部托管调用目标，因此只需与直接调用的托管方法集合相同的登记方法比较；
+        /// 没有托管调用的小函数同形者太多，不作判断。同形的有两个以上定义时不认。
+        /// </summary>
+        private (MethodRef Method, ulong Entry)? NormalizedCopy(CodeFunction function)
+        {
+            if (registeredByCalls is null)
+            {
+                callKeys = facts.Scan.All.Where(r => r.Kind is RefKind.Call or RefKind.TailCall && facts.Code.RegionOf(r.Target) == CodeRegion.Managed && facts.Code.At(r.Target)?.Start == r.Target)
+                    .GroupBy(r => facts.Code.At(r.Site)?.Start ?? 0).Where(g => g.Key != 0)
+                    .ToDictionary(g => g.Key, g => string.Join(',', g.Select(r => r.Target).Where(t => t != g.Key).Distinct().Order()));
+                registeredByCalls = facts.Code.Functions.Where(f => f.Region == CodeRegion.Managed && callKeys.GetValueOrDefault(f.Start) is { Length: > 0 }
+                        && facts.EntriesAt(f.Start).Any(e => e.Kind is EntryKind.Method or EntryKind.GenericMethod))
+                    .GroupBy(f => callKeys[f.Start]).ToDictionary(g => g.Key, g => g.Select(f => f.Start).ToList());
+                normalizedShapes = new(facts, new FunctionLifter(facts), new IdiomRewriter(facts) { RecordFilter = _ => false });
+            }
+            if (callKeys!.GetValueOrDefault(function.Start) is not { Length: > 0 } key || !registeredByCalls.TryGetValue(key, out var candidates)
+                || normalizedShapes!.Of(function.Start) is not { } shape) return null;
+            var same = candidates.Where(entry => normalizedShapes.Of(entry) == shape).ToArray();
+            var methods = same.SelectMany(facts.EntriesAt).Where(e => e.Kind is EntryKind.Method or EntryKind.GenericMethod).Select(e => e.Method).OfType<MethodRef>().Distinct().ToArray();
+            return methods is [var only] && only.TypeArguments.Count + only.MethodArguments.Count == 0 && IsComplete(only) && Signature(only) is { MethodInfo: not null }
+                ? (only, same[0]) : null;
+        }
+
         private string Compare(CodeFunction function, MethodDef definition, AbiSignature signature,
             Dictionary<string, List<RegisteredShape>> registered, out ulong[] matches)
         {
