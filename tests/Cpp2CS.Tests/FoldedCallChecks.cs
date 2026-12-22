@@ -1324,7 +1324,7 @@ internal static class FoldedCallChecks
         public Sym? MetadataRead(SymTable syms, Sym address, int width) => null;
     }
 
-    private sealed class TestLayouts : ITypeLayouts
+    internal sealed class TestLayouts : ITypeLayouts
     {
         private readonly Dictionary<string, (int Size, int Alignment)> sizes = new(StringComparer.Ordinal)
         {
@@ -1351,11 +1351,11 @@ internal static class FoldedCallChecks
         public (int Size, int Alignment) SizeAndAlignment(TypeRef type) => TrySizeAndAlignment(type) ?? (8, 8);
         public (int Size, int Alignment)? TrySizeAndAlignment(TypeRef type) =>
             type is DefinitionRef { Definition.IsEnum: true } ? (4, 4) :
-            type is DefinitionRef { Definition: { Size: > 0 } t } ? (t.Size, SizeAndAlignment(t.Fields[0].Type).Alignment) :
+            type is DefinitionRef { Definition: { IsValueType: true, Size: > 0 } t } ? (t.Size, SizeAndAlignment(t.Fields[0].Type).Alignment) :
             type is DefinitionRef d && sizes.TryGetValue(d.Definition.Name, out var s) ? s : (8, 8);
     }
 
-    private sealed class Fixture
+    internal sealed class Fixture
     {
         private readonly ProgramModel baseModel;
         private readonly List<TypeDef> types;

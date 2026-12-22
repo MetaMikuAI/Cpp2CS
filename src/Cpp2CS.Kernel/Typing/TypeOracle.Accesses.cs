@@ -1,6 +1,7 @@
 using Cpp2CS.Facts;
 using Cpp2CS.Ir;
 using Cpp2CS.Machine.Flow;
+using Cpp2CS.Recovery.Memory;
 using Cpp2CS.Recovery.Values;
 
 namespace Cpp2CS.Recovery.Typing;
@@ -370,9 +371,11 @@ public sealed partial class TypeOracle
         var sites = reads.Select(r => block.Statements.FindIndex(s => ReferenceEquals(s, r.Site))).ToArray();
         if (sites.Any(s => s < 0)) return null;
         var first = sites.Min();
-        // 各段之间只能是定义：其中对别处的读取不改内存；整体读取落在第一段处，后面的段读同一对象，提前读不改变异常。
+        // 整体读取落在第一段处，后面的段读同一对象，提前读不改变异常。各段之间不能有改动这段内存的语句：
+        // 定义只读内存，写屏障不改内容；写入须与整个结构体证明不相交（按段搬运时源的读取与目的的写入交错）。
         for (var i = first; i <= sites.Max(); i++)
-            if (block.Statements[i] is not Define) return null;
+            if (!(block.Statements[i] is Define or Nop or Call { Op.Kind: OpKind.WriteBarrier }
+                || block.Statements[i] is Store store && Disjoint(values.Operands(store)[0], store.Value.Width, address, total))) return null;
         var site = block.Statements[first];
         if (wholeReads.TryGetValue((site, address, total), out var whole)) return whole;
         whole = values.Syms.Read(site, -1 - wholeReads.Count, address, total);
@@ -380,6 +383,21 @@ public sealed partial class TypeOracle
         if (!wholeReadSites.TryGetValue(site, out var at)) wholeReadSites[site] = at = [];
         at.Add(whole);
         return whole;
+    }
+
+    /// <summary>
+    /// 两段内存证明不相交。根与下标相同时比较偏移；一边在本方法的帧内、另一边在堆对象里时不相交；
+    /// 两边都是对象内的固定偏移时，不论是不是同一个对象，偏移区间不重叠就不相交。经 ref 或指针的访问来历不明，不作判断。
+    /// </summary>
+    private bool Disjoint(Sym first, int firstBits, Sym second, int secondBits)
+    {
+        var (a, b) = (AccessAddress(first), AccessAddress(second));
+        var apart = a.Offset + (firstBits + 7) / 8 <= b.Offset || b.Offset + (secondBits + 7) / 8 <= a.Offset;
+        if (a with { Offset = 0 } == b with { Offset = 0 }) return apart;
+        bool Frame(Sym root) => root is LocalSym { Space.Kind: LocalKind.Frame };
+        bool Object(Sym root) => TypeOf(root) is { } type && ManagedTypes.IsReferenceType(type);
+        if (Frame(a.Root) && Object(b.Root) || Object(a.Root) && Frame(b.Root)) return true;
+        return apart && a.Index is null && b.Index is null && Object(a.Root) && Object(b.Root);
     }
 
     /// <summary>以该语句为读取处的整体读取。</summary>
