@@ -499,6 +499,13 @@ internal static class ReadonlyAccessChecks
         check.True(exact is { BoolTest: false } && exact.Method.Method == fixture.WorkerGetValue, "精确字段访问器可证明");
         check.True(flagAccessor is { BoolTest: true } && flagAccessor.Method.Method == fixture.WorkerGetFlag, "非零布尔访问器可证明");
         check.True(widened is { BoolTest: false } && widened.Method.Method == fixture.WorkerGetSmall, "整数零扩展访问器可证明");
+        var getter = new MethodRef(fixture.WorkerGetValue, [], []);
+        FieldAccessor? Replaced(ManagedBody? published) => new InlineProof(types, callerRef, Summary, new InlineEvidence(types, callerRef, Summary),
+            new Dictionary<MethodRef, ReplacedTemplate> { [getter] = new(Summary(getter)!.Body!, published) }).Accessor(secret, int32, false, workerRef);
+        var published = Summary(getter)!.Body! with { };
+        check.True(Replaced(published) is { ProofBody: { } proof } && ReferenceEquals(proof, published), "访问器以换用的发布体为依据");
+        check.True(Replaced(null) is null && Replaced(new(getter, [new(0, [new ManagedReturn(0, new ConstantValue(0, int32, 32))])])) is null,
+            "撤回的访问器和发布体不是单一字段访问的访问器都不再使用");
         var fresh = new InlineEvidence(types, callerRef, Summary);
         var negativeProver = new InlineProof(types, callerRef, Summary, fresh);
         check.True(negativeProver.Accessor(smallSigned, int32, false, workerRef) is null, "扩展方式不匹配的访问器拒绝");

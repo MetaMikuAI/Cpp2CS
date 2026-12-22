@@ -32,12 +32,19 @@ public static class DependencyClosure
         }
     }
 
+    /// <summary>方法体写出的全部值，含写入位置与合流处的复制。</summary>
+    public static IEnumerable<ManagedValue> Values(ManagedBody body)
+    {
+        var statements = body.Blocks.SelectMany(b => b.Statements).ToArray();
+        return statements.SelectMany(s => ManagedValues.Of(s).Concat(ManagedValues.CopiedValues(s)))
+            .Concat(statements.OfType<ManagedStore>().Select(s => s.Target)).SelectMany(ManagedValues.Walk);
+    }
+
     /// <summary>方法体透明依赖的方法实例：透明构造、内联调用与被内联的访问器。</summary>
     public static IEnumerable<MethodRef> Instances(ManagedBody body)
     {
         var statements = body.Blocks.SelectMany(b => b.Statements).ToArray();
-        var values = statements.SelectMany(s => ManagedValues.Of(s).Concat(ManagedValues.CopiedValues(s)))
-            .Concat(statements.OfType<ManagedStore>().Select(s => s.Target)).SelectMany(ManagedValues.Walk).ToArray();
+        var values = Values(body).ToArray();
         return values.OfType<NewObjectValue>().Where(n => n.Transparent).Select(n => n.Constructor)
             .Concat(values.OfType<StaticCallValue>().Where(c => c.Inlined).Select(c => c.Method))
             .Concat(statements.OfType<ManagedCall>().Where(c => c.Inlined).Select(c => c.Invocation.Method))

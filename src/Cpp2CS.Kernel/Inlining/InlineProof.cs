@@ -10,6 +10,12 @@ internal sealed record PendingConstruction(ulong Address, DefinitionRef Allocate
 internal sealed record TemplateResult(ManagedBody Body, IReadOnlyList<RecoveryHole> Holes, IReadOnlyList<Cpp2CS.Diagnostics.RuleTrace> Rules);
 
 /// <summary>
+/// 没有通过发布核对的模板。Proof 是原来采用的模板；Published 是待发布的定义按模板的实参代入后的方法体，重证时以它为模板，
+/// 证明成立时折回的正是将要发布的调用。Published 为 null 时方法不再作模板。
+/// </summary>
+internal sealed record ReplacedTemplate(ManagedBody Proof, ManagedBody? Published);
+
+/// <summary>
 /// 内联逆（模型见 docs 的内联证明理论）：调用方中一段代码与一次调用的行为等价时，把它换成这次调用。
 /// 锚点是待证访问（对调用方不可访问的字段）与待证构造；候选模板来自 <see cref="InlineEvidence"/>；
 /// 每个候选替换都经复核（原方法体与展开新调用后的方法体共同执行）才采用。访问器与值类型构造按模板的语义摘要判定。
@@ -31,14 +37,14 @@ internal sealed class InlineProof
     private readonly Dictionary<ulong, string> failures = [];
     private int nextLocal;
 
-    private readonly IReadOnlyDictionary<MethodRef, ManagedBody>? rejected;
+    private readonly IReadOnlyDictionary<MethodRef, ReplacedTemplate>? replaced;
     private readonly HashSet<FieldRef>? retained;
 
     public InlineProof(ManagedTypes types, MethodRef caller, Func<MethodRef, MethodRecoveryResult?> summaries, InlineEvidence evidence,
-        IReadOnlyDictionary<MethodRef, ManagedBody>? rejected = null)
+        IReadOnlyDictionary<MethodRef, ReplacedTemplate>? replaced = null)
     {
-        this.rejected = rejected;
-        retained = rejected?.Values.SelectMany(b => b.Blocks).SelectMany(b => b.Statements)
+        this.replaced = replaced;
+        retained = replaced?.Values.SelectMany(r => r.Proof.Blocks).SelectMany(b => b.Statements)
             .SelectMany(s => ManagedValues.Of(s).Concat(ManagedValues.CopiedValues(s))
                 .Concat(s is ManagedStore store ? [store.Target] : Array.Empty<ManagedValue>()))
             .SelectMany(ManagedValues.Walk).Select(FieldAccessor.FieldOf).OfType<FieldRef>().ToHashSet();
@@ -49,16 +55,17 @@ internal sealed class InlineProof
     // ---- 模板 ----
 
     /// <summary>
-    /// 方法的模板：它自身原生代码的恢复体。summaries 只给出与恢复上下文无关的结果（见 <see cref="MethodDecompiler.Template"/>），
-    /// 模板的使用关系按完成次序无环。方法不以自身为模板；含异常区域或环的方法体不作模板。
+    /// 方法的模板：它自身原生代码的恢复体，或发布核对后换用的发布体。summaries 只给出与恢复上下文无关的结果（见 <see cref="MethodDecompiler.Template"/>），
+    /// 模板的使用关系按完成次序无环；换用的发布体里没有折回的调用。方法不以自身为模板；含异常区域或环的方法体不作模板。
     /// 发现、展开与复核都用这同一个模板。
     /// </summary>
     private Program? Template(MethodRef method)
     {
-        if (rejected?.ContainsKey(method) == true) return null;
         if (programs.TryGetValue(method, out var known)) return known;
         programs[method] = null;
-        if (method.Method == caller.Method || summaries(method) is not { Body: { } body } || body.Regions.Count > 0 || !Acyclic(body)) return null;
+        if (method.Method == caller.Method) return null;
+        var source = replaced?.TryGetValue(method, out var replacement) == true ? replacement.Published : summaries(method)?.Body;
+        if (source is not { } body || body.Regions.Count > 0 || !Acyclic(body)) return null;
         return programs[method] = Program.Compile(body, types);
     }
 
@@ -122,10 +129,11 @@ internal sealed class InlineProof
     {
         holes.Clear();
         rules.Clear();
-        if (rejected is not null)
-            foreach (var method in rejected.Keys)
-                rules.Add(new(ProofRule, body.Blocks[0].Address, Cpp2CS.Diagnostics.RewriteStatus.Blocked, "publication",
-                    $"内联模板 {method} 没有相同的发布体", null));
+        if (replaced is not null)
+            foreach (var (method, replacement) in replaced)
+                rules.Add(new(ProofRule, body.Blocks[0].Address, Cpp2CS.Diagnostics.RewriteStatus.Blocked,
+                    replacement.Published is null ? "publication" : "publication.template",
+                    $"内联模板 {method} 没有相同的发布体{(replacement.Published is null ? "" : "，换用发布体重证")}", null));
         failures.Clear();
         spent = 0;
         budget = Math.Max(MethodSteps, ItemSteps * (Pending(body).Count() + constructions.Count + DirectCalls(body).Count()));
@@ -876,7 +884,8 @@ internal sealed class InlineProof
                     || ManagedTypes.IsReferenceType(valueType) && ManagedTypes.IsReferenceType(declared) && types.IsAssignable(valueType, declared));
             if (!compatible) continue;
             if (evidence.CallFailure(method, receiver, isStatic ? field.DeclaringType : null) is { } illegal) { reasons.Add(illegal); continue; }
-            if (rejected?.ContainsKey(method) == true) continue;
+            // 没有通过发布核对的方法只能以发布体为依据，不退回按库约定给出的访问器。
+            if (replaced?.ContainsKey(method) == true && Template(method) is null) continue;
             if (Template(method) is not { } template)
             {
                 // 总被内联的库访问器：方法体按库的源码给出；自动属性的访问器按编译器的生成方式给出。

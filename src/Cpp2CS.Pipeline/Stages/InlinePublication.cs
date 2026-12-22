@@ -1,18 +1,34 @@
 using Cpp2CS.Recovery;
+using Cpp2CS.Recovery.Inlining;
 
 namespace Cpp2CS.Pipeline;
 
-/// <summary>发布前核对证明。每次重证至少排除一个调用方曾采用的模板，新的调用和依赖仍须核对。</summary>
-internal sealed class InlinePublication(MethodDecompiler recovery, MethodGuard? guard)
+/// <summary>
+/// 发布前核对证明：折回的调用执行的是发布的定义，它须与证明所用的模板相同。不同时先以发布的定义按实参代入后的方法体为模板重证，
+/// 仍不成立才撤回。每次重证至少使一个模板前进一步（原模板、发布体、不再使用），新的调用和依赖仍须核对。
+/// </summary>
+/// <param name="sourceForm">模板整理成写出用的源码形态。</param>
+/// <param name="reprove">按换用后的模板重新恢复一个调用方。</param>
+internal sealed class InlinePublication(ManagedTypes types, Func<ManagedBody, ManagedBody> sourceForm,
+    Func<MethodRecoveryResult, IReadOnlyDictionary<MethodRef, ReplacedTemplate>, MethodRecoveryResult> reprove)
 {
-    private MethodDecompiler worker = recovery;
     private readonly Dictionary<ManagedBody, ManagedBody> normalized = new(ReferenceEqualityComparer.Instance);
-    private readonly Dictionary<MethodDef, Dictionary<MethodRef, ManagedBody>> rejected = [];
+    private readonly Dictionary<MethodDef, Dictionary<MethodRef, ReplacedTemplate>> replaced = [];
+    /// <summary>作为模板的发布体，已是源码形态。</summary>
+    private readonly HashSet<ManagedBody> published = new(ReferenceEqualityComparer.Instance);
+
+    public static InlinePublication For(MethodDecompiler recovery, MethodGuard? guard)
+    {
+        var worker = recovery;
+        return new(recovery.Types, proof => worker.SourceForm(new(proof.Method, proof.Blocks[0].Address, proof, [])).Body!,
+            (result, templates) => guard is null ? worker.Reprove(result, templates)
+                : guard.Run(result.Method, result.Entry, ref worker, w => w.Reprove(result, templates)));
+    }
 
     private ManagedBody SourceForm(ManagedBody proof)
     {
-        if (!normalized.TryGetValue(proof, out var body))
-            normalized[proof] = body = worker.SourceForm(new(proof.Method, proof.Blocks[0].Address, proof, [])).Body!;
+        if (published.Contains(proof)) return proof;
+        if (!normalized.TryGetValue(proof, out var body)) normalized[proof] = body = sourceForm(proof);
         return body;
     }
 
@@ -25,17 +41,50 @@ internal sealed class InlinePublication(MethodDecompiler recovery, MethodGuard? 
         foreach (var result in results)
         {
             if (result.Body is not { } caller) continue;
+            var method = result.Method.Method;
             var failures = emitter.RejectedTemplates(caller, definitions, SourceForm).ToArray();
             if (failures.Length == 0) continue;
-            var method = result.Method.Method;
-            if (!rejected.TryGetValue(method, out var excluded)) rejected[method] = excluded = [];
-            var count = excluded.Count;
-            foreach (var proof in failures) excluded.TryAdd(proof.Method, proof);
-            if (excluded.Count == count) throw new InvalidOperationException($"重证仍然使用已排除的模板：{result.Method}");
-            recovered[method] = guard is null ? worker.Reprove(result, excluded)
-                : guard.Run(result.Method, result.Entry, ref worker, w => w.Reprove(result, excluded));
+            if (!replaced.TryGetValue(method, out var templates)) replaced[method] = templates = [];
+            var advanced = false;
+            foreach (var proof in failures.DistinctBy(p => p.Method)) advanced |= Advance(templates, proof);
+            if (!advanced) throw new InvalidOperationException($"重证仍然使用已撤回的模板：{result.Method}");
+            var next = reprove(result, templates);
+            // 换用发布体之后的恢复崩溃或超时：退到撤回，不因此丢掉方法体。
+            if (next.Body is null && templates.Values.Any(t => t.Published is not null))
+            {
+                foreach (var (template, replacement) in templates.ToArray()) templates[template] = replacement with { Published = null };
+                next = reprove(result, templates);
+            }
+            recovered[method] = next;
             changed = true;
         }
         return changed;
+
+        bool Advance(Dictionary<MethodRef, ReplacedTemplate> templates, ManagedBody proof)
+        {
+            if (!templates.TryGetValue(proof.Method, out var known))
+            {
+                var body = definitions.TryGetValue(proof.Method.Method, out var definition) ? Template(definition, proof.Method, types) : null;
+                if (body is not null) published.Add(body);
+                templates.Add(proof.Method, new(proof, body));
+                return true;
+            }
+            if (known.Published is null) return false;
+            templates[proof.Method] = known with { Published = null };
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// 发布的定义按 method 的实参代入，作重证的模板。代入后的方法体须完整表示写出的代码，否则为 null：
+    /// 体内折回的调用执行的是另一个发布的定义，没有在这组实参上核对过；对类型形参的类型测试与转换写出时带一次拆箱，
+    /// 代入值类型后拆箱会抛出或把零值当成不匹配，方法体里看不到。
+    /// </summary>
+    internal static ManagedBody? Template(ManagedBody definition, MethodRef method, ManagedTypes types)
+    {
+        if (DependencyClosure.Instances(definition).Any()) return null;
+        var body = ManagedTypeMap.Instantiate(definition, method, types);
+        return DependencyClosure.Values(body).Any(v => v is IsInstValue { BoxedType: null, Target: var tested } && !ManagedTypes.IsReferenceType(tested)
+            || v is CheckedCastValue { Target: var cast } && !ManagedTypes.IsReferenceType(cast)) ? null : body;
     }
 }

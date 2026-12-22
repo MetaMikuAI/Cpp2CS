@@ -5,6 +5,7 @@ using Cpp2CS.Ir;
 using Cpp2CS.Machine.Flow;
 using Cpp2CS.Recovery;
 using Cpp2CS.Recovery.Calls;
+using Cpp2CS.Recovery.Inlining;
 using Cpp2CS.Recovery.Memory;
 using Cpp2CS.Recovery.Typing;
 using Cpp2CS.Recovery.Values;
@@ -372,6 +373,7 @@ internal static class FoldedCallChecks
         // 由原始 SSA 调用经折叠核对和实际下降进入联合执行。模板里的事件决定哪条祖先假设成立。
         Call? initializer = null;
         var exclude = false;
+        ManagedBody? substitute = null;
         MethodRecoveryResult Recover(bool allocation, bool available, params MethodDef[] candidates)
         {
             var caller = new MethodRef(allocation ? invoke : childCtor, [], []);
@@ -399,8 +401,9 @@ internal static class FoldedCallChecks
                 return new(method, 0, new(method, [new(0, [initialize, new ManagedReturn(4, null)])]), []);
             }
             var method = MethodRef.Open(allocation ? childCtor : parentCtor);
-            var rejected = exclude ? new Dictionary<MethodRef, ManagedBody> { [method] = Template(method)!.Body! } : null;
-            return MethodDecompiler.Lower(analysis, f.Types, facts, Template, Template, rejected);
+            var replaced = exclude || substitute is not null
+                ? new Dictionary<MethodRef, ReplacedTemplate> { [method] = new(Template(method)!.Body!, substitute) } : null;
+            return MethodDecompiler.Lower(analysis, f.Types, facts, Template, Template, replaced);
         }
 
         var chained = Recover(false, true, takeEnum, rootCtor);
@@ -425,6 +428,16 @@ internal static class FoldedCallChecks
                 .Any(s => s is ManagedCall or ManagedAssignment { Value: NewObjectValue }) == false,
                 "发布核对排除构造模板后，祖先调用仍只作证明输入");
         exclude = false;
+
+        var parentMethod = MethodRef.Open(parentCtor);
+        var baseCall = new ManagedCall(0, new(MethodRef.Open(rootCtor), new ArgumentValue(-1, parentMethod.DeclaringType, 64), [], false), null);
+        substitute = new(parentMethod, [new(0, [baseCall, new ManagedJump(4, new(8, []))]), new(8, [new ManagedReturn(8, null)])]);
+        check.True(Recover(false, true, takeEnum, rootCtor).Body?.Blocks.SelectMany(b => b.Statements).OfType<ManagedCall>().SingleOrDefault()
+            is { Inlined: true, ProofBody: { } used, Invocation.Method.Method: var folded } && folded == parentCtor && ReferenceEquals(used, substitute),
+            "换用的发布体结构不同但行为相同时，以它为依据折回");
+        substitute = new(parentMethod, [new(0, [new ManagedReturn(0, null)])]);
+        check.True(Recover(false, true, takeEnum, rootCtor).Body is null, "换用的发布体行为不同时证明不成立，不退回原来的模板");
+        substitute = null;
 
         var parentString = f.AddMethod(parent, ".ctor", ctor, f.Void, 0x0600000c, f.Param("s", f.Types.String));
         var rootInt = f.AddMethod(root, ".ctor", ctor, f.Void, 0x0600000d, f.Param("i", f.Int32));

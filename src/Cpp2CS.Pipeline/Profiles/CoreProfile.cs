@@ -50,7 +50,7 @@ internal static class CoreProfile
         var knownMismatch = LoadKnownMismatch(request.KnownMismatch, Log);
         var skeleton = new Skeleton(facts.Model, types);
         var emitter = new BodyEmitter(skeleton, types, diagnostics: request.Options.Diagnostics);
-        var proofs = new InlinePublication(batch.Recovery, guard);
+        var proofs = InlinePublication.For(batch.Recovery, guard);
         MethodRecoveryResult[] results;
         Dictionary<ManagedBody, EmissionProblem> problems;
         while (true)

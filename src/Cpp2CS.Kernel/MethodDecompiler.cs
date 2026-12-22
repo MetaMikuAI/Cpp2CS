@@ -142,14 +142,14 @@ public sealed class MethodDecompiler
     }
 
     // 发布约束只对本次输出有效，重证结果不能进入按原生入口复用的模板缓存。
-    internal MethodRecoveryResult Reprove(MethodRecoveryResult original, IReadOnlyDictionary<MethodRef, ManagedBody> rejected) =>
-        SourceForm(Run(original.Method, original.Entry, rejected, allowReferrers: summaryDepth == 0));
+    internal MethodRecoveryResult Reprove(MethodRecoveryResult original, IReadOnlyDictionary<MethodRef, ReplacedTemplate> replaced) =>
+        SourceForm(Run(original.Method, original.Entry, replaced, allowReferrers: summaryDepth == 0));
 
-    private MethodRecoveryResult Run(MethodRef method, ulong entry, IReadOnlyDictionary<MethodRef, ManagedBody>? rejected = null, bool allowReferrers = false)
+    private MethodRecoveryResult Run(MethodRef method, ulong entry, IReadOnlyDictionary<MethodRef, ReplacedTemplate>? replaced = null, bool allowReferrers = false)
     {
         List<PassStep>? passes = facts.Options.Diagnostics.PassHits ? [] : null;
         MethodRecoveryResult result = Analyze(method, entry, null, passes).TryGet(out var analysis, out var failure)
-            ? Lower(analysis, types, facts, Summary, Template, rejected, allowReferrers: allowReferrers) with { Rejections = Attribution(analysis.Idioms) }
+            ? Lower(analysis, types, facts, Summary, Template, replaced, allowReferrers: allowReferrers) with { Rejections = Attribution(analysis.Idioms) }
             : new(method, entry, null, [new(failure.Address, failure.Reason)]);
         return passes is null ? result : result with { Passes = passes };
     }
@@ -163,7 +163,7 @@ public sealed class MethodDecompiler
 
     internal static MethodRecoveryResult Lower(MethodAnalysis analysis, ManagedTypes types, ProgramFacts facts,
         Func<MethodRef, MethodRecoveryResult?> summary, Func<MethodRef, MethodRecoveryResult?> template,
-        IReadOnlyDictionary<MethodRef, ManagedBody>? rejected = null, bool allowReferrers = false)
+        IReadOnlyDictionary<MethodRef, ReplacedTemplate>? replaced = null, bool allowReferrers = false)
     {
         var oracle = new TypeOracle(types, facts, analysis.Method, analysis.Environment.Shape, analysis.Values, analysis.Memory);
         var uses = new TypeUseAnalysis(analysis, oracle).Run();
@@ -174,7 +174,7 @@ public sealed class MethodDecompiler
             .OfType<Symbol>().Where(s => s.Kind == SymbolKind.Method).Select(s => (MethodRef)s.Value).Distinct().ToArray();
         var fields = new InlineEvidence(types, analysis.Method, summary, referenced, allowReferrers ? MemberReferrers.For(facts) : null);
         MethodRecoveryResult Attempt(MethodAnalysis input) =>
-            Prove(input, oracle, uses, fields, new InlineProof(types, input.Method, template, fields, rejected));
+            Prove(input, oracle, uses, fields, new InlineProof(types, input.Method, template, fields, replaced));
         var pending = analysis.FoldedCalls.Where(p => p.Value.ConstructorInputs.Count > 0).ToArray();
         if (pending.Length == 0) return Attempt(analysis);
 

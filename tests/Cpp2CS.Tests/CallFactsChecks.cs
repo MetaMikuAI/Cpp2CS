@@ -1,6 +1,8 @@
 using System.Reflection;
 using Cpp2CS.Output;
 using Cpp2CS.Ir;
+using Cpp2CS.Pipeline;
+using Cpp2CS.Recovery;
 using Cpp2CS.Recovery.Inlining;
 
 namespace Cpp2CS.Tests;
@@ -79,6 +81,99 @@ internal static class CallFactsChecks
         definitions[target.Method] = different;
         check.True(Rejected(), "同入口的不同语句不能因返回值相同而折回");
         GenericPublication(check);
+        TemplateReplacement(check);
+        TemplateSubstitution(check);
+    }
+
+    /// <summary>发布核对对每个模板的处理次序：原模板与发布体不同时换用发布体，仍不成立、不能作模板或缺少发布体时撤回。</summary>
+    private static void TemplateReplacement(Assertions check)
+    {
+        var f = RuleCheckModel.Build(false);
+        var target = MethodRef.Open(f.Callers["Convert"]);
+        var caller = MethodRef.Open(f.Callers["CallRead"]);
+        var zero = new ConstantValue(0, target.Method.Parameters[0].Type, 64);
+        var nothing = new ConstantValue(0, caller.Method.Parameters[0].Type, 64);
+        ManagedBody Returns(ulong bits) => new(target, [new(0, [new ManagedReturn(0, new ConstantValue(bits, target.Method.ReturnType, 64))])]);
+        ManagedBody Calls(ManagedBody? template) => new(caller, [new(0, [
+            new ManagedCall(0, new(target, null, [zero], false), null) { Inlined = template is not null, ProofBody = template }, new ManagedReturn(4, null)])]);
+
+        // 每次重证记录所给的模板；fold 决定重证后是否仍折回。
+        (List<ReplacedTemplate> Given, ManagedBody Final) Run(Func<int, ManagedBody?> definition, Func<ReplacedTemplate, bool> fold, bool breaks = false)
+        {
+            var emitter = new BodyEmitter(f.Skeleton, f.Types);
+            var given = new List<ReplacedTemplate>();
+            // 发布体已是源码形态，不再整理。
+            var publication = new InlinePublication(f.Types, b => given.Any(g => ReferenceEquals(g.Published, b)) ? Returns(99) : b, (result, templates) =>
+            {
+                var template = templates.Values.Single();
+                given.Add(template);
+                if (breaks && template.Published is not null) return result with { Body = null };
+                return result with { Body = Calls(fold(template) ? template.Published ?? template.Proof : null) };
+            });
+            var current = new MethodRecoveryResult(caller, 0, Calls(Returns(1)), []);
+            for (var round = 0; round < 8; round++)
+            {
+                var results = definition(round) is { } body ? new[] { current, new MethodRecoveryResult(target, 0, body, []) } : [current];
+                if (emitter.Check(results.Select(r => r.Body!), EmissionPolicy.Recovered).Count != 0) throw new InvalidOperationException("用例的方法体不能写出");
+                var recovered = new Dictionary<MethodDef, MethodRecoveryResult>();
+                if (!publication.Retry(results, emitter, [], recovered)) return (given, current.Body!);
+                current = recovered[caller.Method];
+            }
+            throw new InvalidOperationException("发布核对没有终止");
+        }
+        bool Folded(ManagedBody body) => body.Blocks[0].Statements[0] is ManagedCall { ProofBody: not null };
+
+        var equal = Returns(1);
+        check.True(Run(_ => equal, _ => true) is { Given.Count: 0 } same && Folded(same.Final), "模板与发布体相同时不重证");
+        var published = Returns(2);
+        var replaced = Run(_ => published, _ => true);
+        check.True(replaced.Given is [{ Published: { } used }] && used.Blocks[0].Statements[0] is ManagedReturn { Value: ConstantValue { Bits: 2 } } && Folded(replaced.Final),
+            "模板与发布体不同时以发布体为模板重证，成立后保留折回");
+        check.True(Run(_ => published, _ => false) is { Given: [{ Published: not null }] } failed && !Folded(failed.Final),
+            "以发布体证不成立时不折回，也不再重证");
+        var later = Returns(3);
+        check.True(Run(round => round == 0 ? published : later, t => t.Published is not null) is { Given: [{ Published: not null }, { Published: null }] } stale && !Folded(stale.Final),
+            "换用之后发布体又变化，按新的发布体核对不过时撤回");
+        check.True(Run(_ => null, t => t.Published is not null) is { Given: [{ Published: null }] } missing && !Folded(missing.Final), "没有发布体时直接撤回");
+        var stuck = false;
+        try { Run(_ => null, _ => true); }
+        catch (InvalidOperationException e) { stuck = e.Message.Contains("已撤回的模板", StringComparison.Ordinal); }
+        check.True(stuck, "撤回后仍使用同一模板是内部错误，不能无限重证");
+
+        // 发布体里还有折回的调用：内层执行的是另一个发布的定义，没有在这组实参上核对过。
+        ManagedBody Nested(bool folded) => new(target, [new(0, [
+            new ManagedCall(0, new(caller, null, [nothing], false), null) { Inlined = folded, ProofBody = folded ? Calls(null) : null },
+            new ManagedReturn(4, new ConstantValue(2, target.Method.ReturnType, 64))])]);
+        var (folding, calling) = (Nested(true), Nested(false));
+        check.True(Run(_ => folding, t => t.Published is not null) is { Given: [{ Published: null }] } nested && !Folded(nested.Final), "发布体里还有折回的调用时不作模板，直接撤回");
+        check.True(Run(_ => calling, t => t.Published is not null) is { Given: [{ Published: not null }] } real && Folded(real.Final), "发布体里是原生代码本来的调用时可以作模板");
+        // 换用之后恢复中断：退到撤回，仍有方法体。
+        var interrupted = Run(_ => published, _ => false, breaks: true);
+        check.True(interrupted.Given is [{ Published: not null }, { Published: null }] && !Folded(interrupted.Final), "换用发布体后恢复中断时退到撤回，保留方法体");
+    }
+
+    /// <summary>对类型形参的类型测试与转换写出时带拆箱：代入值类型后方法体看不到这一步，不作模板；代入引用类型时没有差别。</summary>
+    private static void TemplateSubstitution(Assertions check)
+    {
+        var f = RuleCheckModel.Build(false);
+        var method = f.Callers["Store"];
+        method.GenericParameters = [new() { Name = "U", Position = 0, Attributes = 0 }];
+        var open = MethodRef.Open(method);
+        var u = open.MethodArguments[0];
+        method.Parameters = [new("value", f.Types.Object, 0, null, false)];
+        var argument = new ArgumentValue(0, f.Types.Object, 64);
+        ManagedBody Returns(ManagedValue value) => new(open, [new(0, [new ManagedReturn(0, value)])]);
+        bool Usable(ManagedBody definition, TypeRef type) => InlinePublication.Template(definition, new(method, [], [type]), f.Types) is not null;
+        foreach (var (name, value) in new (string, ManagedValue)[] { ("类型测试", new IsInstValue(argument, u)), ("转换", new CheckedCastValue(argument, u)) })
+        {
+            check.True(!Usable(Returns(value), f.Types.Int32), $"对类型形参的{name}代入值类型后不作模板");
+            check.True(Usable(Returns(value), f.Types.String), $"对类型形参的{name}代入引用类型后可以作模板");
+        }
+        check.True(Usable(Returns(new IsInstValue(argument, f.Types.Int32, f.Types.Object)), f.Types.Int32), "结果是装箱对象的类型测试没有额外拆箱，可以作模板");
+        check.True(Usable(Returns(argument), f.Types.Int32), "没有类型测试与转换时可以作模板");
+        var written = new ManagedBody(open, [new(0, [new ManagedStore(0, new ArrayElementValue(new CheckedCastValue(argument, u),
+            new ConstantValue(0, f.Types.Int32, 32), f.Types.Int32, 32), new ConstantValue(1, f.Types.Int32, 32)), new ManagedReturn(4, null)])]);
+        check.True(!Usable(written, f.Types.Int32), "写入位置里的转换同样检查");
     }
 
     private static void GenericPublication(Assertions check)
