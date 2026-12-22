@@ -196,6 +196,18 @@ internal static class ReferenceConversionChecks
             "isinst T 的引用结果在 T 位置写出 unbox.any T");
         positive.Add(asT);
 
+        // 类型测试的结果保留为对象引用：直接与 null 比较，不拆箱。拆箱再与 default(T) 比较时，值类型实例的 0 会被当成不匹配，null 会抛出。
+        check.True(objectType.Equals(Cpp2CS.Recovery.Runtime.RuntimeOps.BoxedResult(tUnconstrained, fixture.Types))
+            && objectType.Equals(Cpp2CS.Recovery.Runtime.RuntimeOps.BoxedResult(new GenericParameterRef("T", true, 0) { Parameter = fixture.ClassConstrained }, fixture.Types))
+            && objectType.Equals(Cpp2CS.Recovery.Runtime.RuntimeOps.BoxedResult(intType, fixture.Types)), "对类型形参与值类型的 isinst 结果保留为 object");
+        check.True(Cpp2CS.Recovery.Runtime.RuntimeOps.BoxedResult(derivedType, fixture.Types) is null, "对具体引用类型的 isinst 结果就是该类型");
+        var isT = fixture.Methods["ObjectIsT"];
+        var isTIl = Emit(isT, Body(isT, new ManagedReturn(0, new ComparisonValue(Cond.Ne,
+            new IsInstValue(new ArgumentValue(0, objectType, 64), tUnconstrained, objectType), new ConstantValue(0, objectType, 64), booleanType))));
+        check.True(isTIl.Any(i => i.OpCode == OpCodes.Isinst) && isTIl.Any(i => i.OpCode == OpCodes.Ldnull) && isTIl.All(i => i.OpCode != OpCodes.Unbox_Any && i.OpCode != OpCodes.Initobj),
+            "x is T 写出 isinst T 与 null 比较，不拆箱");
+        positive.Add(isT);
+
         var same = fixture.Methods["Same"];
         var sameIl = Emit(same, Body(same, new ManagedReturn(0, new ArgumentValue(0, tUnconstrained, 64))));
         check.True(sameIl.All(i => i.OpCode != OpCodes.Unbox_Any && i.OpCode != OpCodes.Box), "期待泛型参数且已是 T 时不写 unbox.any 或 box");
@@ -384,6 +396,8 @@ internal static class ReferenceConversionChecks
         toT.GenericParameters = [unconstrained];
         var asT = AddMethod(callerType, "AsT", new GenericParameterRef("T", true, 0) { Parameter = unconstrained }, Ref(objectType));
         asT.GenericParameters = [unconstrained];
+        var objectIsT = AddMethod(callerType, "ObjectIsT", Ref(primitives["Boolean"]), Ref(objectType));
+        objectIsT.GenericParameters = [unconstrained];
         var same = AddMethod(callerType, "Same", new GenericParameterRef("T", true, 0) { Parameter = unconstrained }, new GenericParameterRef("T", true, 0) { Parameter = unconstrained });
         same.GenericParameters = [unconstrained];
         var genericToOther = AddMethod(callerType, "GenericToOther",
@@ -421,7 +435,7 @@ internal static class ReferenceConversionChecks
         var map = new Dictionary<string, MethodDef>
         {
             ["MakeIface"] = boxForIface, ["MakeIfaceLocal"] = boxForLocal, ["ReferenceView"] = referenceView,
-            ["BadReturn"] = badReturn, ["ToT"] = toT, ["AsT"] = asT, ["Same"] = same, ["GenericToOther"] = genericToOther,
+            ["BadReturn"] = badReturn, ["ToT"] = toT, ["AsT"] = asT, ["ObjectIsT"] = objectIsT, ["Same"] = same, ["GenericToOther"] = genericToOther,
             ["BoxToObject"] = boxToObject, ["BoxClassToObject"] = boxClassToObject, ["NoBox"] = noBox, ["StructToObject"] = structToObject,
             ["DefaultT"] = defaultT, ["IsDefault"] = isDefault, ["NullObject"] = nullObject, ["ConcreteValueDefault"] = concreteValueDefault,
             ["OpenPairUnbox"] = openPairUnbox,

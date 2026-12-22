@@ -100,6 +100,13 @@ public static class RuntimeOps
 
     public static RuntimeOpRule? Of(OpKind kind) => rules.GetValueOrDefault(kind);
 
+    /// <summary>
+    /// isinst 的结果总是对象引用或 null：对值类型和类型形参保留为 object，在需要该类型的位置再显式拆箱。
+    /// 定义由引用类型的实例恢复时，类型形参带引用绑定，但写出的定义同样由值类型的实例执行，不能把结果直接当作 T。
+    /// </summary>
+    internal static TypeRef? BoxedResult(TypeRef target, ManagedTypes types) =>
+        target is not GenericParameterRef && ManagedTypes.IsReferenceType(target) ? null : types.Object;
+
     /// <summary>机器层上的类操作数：L2 写入的 Operand，否则为实参中的类元数据符号。</summary>
     public static TypeRef? ClassOperand(Call call) => call.Op?.Operand as TypeRef
         ?? call.Arguments.OfType<Symbol>().FirstOrDefault(s => s.Kind == SymbolKind.Class)?.Value as TypeRef;
@@ -387,13 +394,12 @@ public static class RuntimeOps
         {
             Inputs = (_, a, t) => a.Count >= 1 ? [new(a[0], t.Types.Object)] : [],
             Behavior = EffectSummary.None,
-            ResultType = (call, t) => t.ClassOperand(call) is { } target && ManagedTypes.IsReferenceType(target) ? target : t.Types.Object,
+            ResultType = (call, t) => t.ClassOperand(call) is { } target ? BoxedResult(target, t.Types) ?? target : t.Types.Object,
             Lower = (IRuntimeLowering c, out ManagedStatement? terminal) =>
             {
                 terminal = null;
                 if (c.ClassOperand is not { } target || c.Arguments.Count < 1) return false;
-                // isinst 总是返回对象引用或 null；值类型及开放泛型保留装箱状态，之后由显式拆箱读取值。
-                var boxed = ManagedTypes.IsReferenceType(target) ? null : c.Types.Object;
+                var boxed = BoxedResult(target, c.Types);
                 c.Emit(new ManagedAssignment(c.Call.Address, c.Local(c.Result, boxed ?? target), new IsInstValue(c.Input(0), target, boxed)));
                 return true;
             },
@@ -435,7 +441,7 @@ public static class RuntimeOps
                 terminal = null;
                 if (c.Arguments.Count != 2 || SymTable.Resolve(c.Arguments[0]) is not EntitySym { Symbol: { Kind: SymbolKind.Class, Value: TypeRef target } }
                     || c.ClassOwner(c.Arguments[1]) is not { } owner) return false;
-                var test = new ComparisonValue(Cond.Ne, new IsInstValue(c.Input(0), target), new ConstantValue(0, c.Types.Object, 64), c.Types.Boolean);
+                var test = new ComparisonValue(Cond.Ne, new IsInstValue(c.Input(0), target, BoxedResult(target, c.Types)), new ConstantValue(0, c.Types.Object, 64), c.Types.Boolean);
                 c.Emit(new ManagedAssignment(c.Call.Address, c.Local(c.Result, c.Types.Boolean), test));
                 return true;
             },
@@ -450,7 +456,7 @@ public static class RuntimeOps
             {
                 terminal = null;
                 if (c.Op.Operand is not TypeRef target || c.Arguments.Count != 1 || c.ClassOwner(c.Arguments[0]) is not { } owner) return false;
-                var test = new ComparisonValue(Cond.Ne, new IsInstValue(c.Input(0), target), new ConstantValue(0, c.Types.Object, 64), c.Types.Boolean);
+                var test = new ComparisonValue(Cond.Ne, new IsInstValue(c.Input(0), target, BoxedResult(target, c.Types)), new ConstantValue(0, c.Types.Object, 64), c.Types.Boolean);
                 c.Emit(new ManagedAssignment(c.Call.Address, c.Local(c.Result, c.Types.Boolean), test));
                 return true;
             },
