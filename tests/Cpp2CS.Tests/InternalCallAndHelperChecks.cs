@@ -94,6 +94,7 @@ internal static class InternalCallAndHelperChecks
         InitMetadataPhiSelectionCase(check);
         HelperFingerprintCases(check);
         OutlinedInvokerInliningCases(check);
+        NestedClosureSingleWriteTempCases(check);
         SplitArmInterfaceSlotZeroAndBridgeCases(check);
         StaticCrtImportAndExceptionHelperSymbolCases(check);
         ReadOnlyStringSectionCases(check);
@@ -598,6 +599,112 @@ internal static class InternalCallAndHelperChecks
             .Select(c => (c.Target as Const)?.Value ?? 0).ToHashSet();
         check.True(negLifted.Succeeded && negTargets.Contains(globalStub) && negTargets.Contains(unknownCallStub) && negTargets.Contains(registeredStub),
             "反例：含全局数据引用、未知直接调用或已注册入口时不误内联");
+    }
+
+    private static void NestedClosureSingleWriteTempCases(Assertions check)
+    {
+        var layout = RuntimeLayoutTable.Get(TargetAbi.Itanium);
+        var convention = Arm64Machine.CreateConvention();
+        var x0 = convention.IntegerArguments[0];
+        var x19 = Storage.Gpr(19);
+        var sp = convention.StackPointer;
+        var tempSp = Storage.Temp(1024);
+
+        const ulong callerNested = 0x10000;
+        const ulong callerMultiWrite = 0x10100;
+        const ulong callerGpr = 0x10200;
+        const ulong outerClosure = 0x11000;
+        const ulong innerClosure = 0x11100;
+        const ulong helper = 0x12000;
+
+        var map = new StubCodeMap(null, null,
+            new CodeFunction(callerNested, callerNested + 0x10, CodeRegion.Managed, BoundaryEvidence.EhFrame),
+            new CodeFunction(callerMultiWrite, callerMultiWrite + 0x20, CodeRegion.Managed, BoundaryEvidence.EhFrame),
+            new CodeFunction(callerGpr, callerGpr + 0x20, CodeRegion.Managed, BoundaryEvidence.EhFrame),
+            new CodeFunction(outerClosure, outerClosure + 0x18, CodeRegion.Managed, BoundaryEvidence.EhFrame),
+            new CodeFunction(innerClosure, innerClosure + 0x10, CodeRegion.Managed, BoundaryEvidence.EhFrame),
+            new CodeFunction(helper, helper + 0x8, CodeRegion.Managed, BoundaryEvidence.EhFrame));
+
+        var program = new Dictionary<ulong, Stmt[]>
+        {
+            [helper] = [new Return(helper)],
+            [innerClosure] =
+            [
+                new Store(innerClosure, new Read(x0, 64), Expr.C(1, 64)),
+                new Return(innerClosure + 4),
+            ],
+            [outerClosure] =
+            [
+                new Store(outerClosure, new Read(x0, 64), Expr.C(2, 64)),
+                new Call(outerClosure + 4, CallKind.Direct, Expr.C(helper, 64)),
+                new Assign(outerClosure + 8, x0, new Binary(BinOp.Add, new Read(sp, 64), Expr.C(8, 64), 64)),
+                new Call(outerClosure + 12, CallKind.Direct, Expr.C(innerClosure, 64)),
+                new Return(outerClosure + 16),
+            ],
+            [callerNested] =
+            [
+                new Assign(callerNested, x0, new Binary(BinOp.Sub, new Read(sp, 64), Expr.C(16, 64), 64)),
+                new Call(callerNested + 4, CallKind.Direct, Expr.C(outerClosure, 64)),
+                new Return(callerNested + 8),
+            ],
+            [callerMultiWrite] =
+            [
+                new Assign(callerMultiWrite, tempSp, new Binary(BinOp.Sub, new Read(sp, 64), Expr.C(8, 64), 64)),
+                new Assign(callerMultiWrite + 4, tempSp, new Binary(BinOp.Sub, new Read(tempSp, 64), Expr.C(16, 64), 64)),
+                new Call(callerMultiWrite + 8, CallKind.Direct, Expr.C(helper, 64)),
+                new Assign(callerMultiWrite + 12, x0, new Binary(BinOp.Add, new Read(tempSp, 64), Expr.C(8, 64), 64)),
+                new Call(callerMultiWrite + 16, CallKind.Direct, Expr.C(innerClosure, 64)),
+                new Return(callerMultiWrite + 20),
+            ],
+            [callerGpr] =
+            [
+                new Assign(callerGpr, x19, new Binary(BinOp.Sub, new Read(sp, 64), Expr.C(8, 64), 64)),
+                new Call(callerGpr + 4, CallKind.Direct, Expr.C(helper, 64)),
+                new Assign(callerGpr + 8, x0, new Binary(BinOp.Add, new Read(x19, 64), Expr.C(8, 64), 64)),
+                new Call(callerGpr + 12, CallKind.Direct, Expr.C(innerClosure, 64)),
+                new Return(callerGpr + 16),
+            ],
+        };
+
+        var machine = new StubMachine(program);
+        var model = new ProgramModel
+        {
+            Image = map.Image, MetadataVersion = 31, Assemblies = [], Types = [], Methods = [],
+            Fields = [], RuntimeTypes = [], MethodSpecs = [], FieldRefs = [], StringLiterals = [],
+            Code = new Dictionary<ulong, IReadOnlyList<CodeOwner>>(),
+        };
+        var facts = new BaseFacts
+        {
+            Model = model, Code = map, Machine = machine, RuntimeLayout = layout,
+            Abi = new ManagedAbi(new StubLayouts(), layout),
+            Helpers = HelperDirectory.Empty,
+            Registrations = new Registrations
+            {
+                CodeRegistration = 0, MetadataRegistration = 0, Entries = [],
+                ByAddress = new Dictionary<ulong, CodeEntry[]>(),
+                Rgctx = new Dictionary<(string, uint), RgctxEntry[]>(), MetadataUsageSlots = [],
+                TypePointers = new Dictionary<ulong, int>(), InvokerOf = new Dictionary<MethodDef, int>(),
+            },
+        };
+        var lifter = new FunctionLifter(facts) { InlinesClosures = true };
+
+        var nested = lifter.Lift(callerNested, null, null, simplify: true, promoteFrameSlots: false);
+        var nestedTargets = nested.Function.Blocks.SelectMany(b => b.Statements).OfType<Call>()
+            .Select(c => (c.Target as Const)?.Value ?? 0).ToHashSet();
+        check.True(nested.Succeeded && !nestedTargets.Contains(outerClosure) && !nestedTargets.Contains(innerClosure) && nestedTargets.Contains(helper),
+            "嵌套清理闭包中只写一次的重命名临时变量可越过调用，两层闭包全部展开");
+
+        var multi = lifter.Lift(callerMultiWrite, null, null, simplify: true, promoteFrameSlots: false);
+        var multiTargets = multi.Function.Blocks.SelectMany(b => b.Statements).OfType<Call>()
+            .Select(c => (c.Target as Const)?.Value ?? 0).ToHashSet();
+        check.True(multi.Succeeded && multiTargets.Contains(innerClosure),
+            "反例：回溯路上的重命名临时变量被写多次时不越过调用");
+
+        var gpr = lifter.Lift(callerGpr, null, null, simplify: true, promoteFrameSlots: false);
+        var gprTargets = gpr.Function.Blocks.SelectMany(b => b.Statements).OfType<Call>()
+            .Select(c => (c.Target as Const)?.Value ?? 0).ToHashSet();
+        check.True(gpr.Succeeded && gprTargets.Contains(innerClosure),
+            "反例：回溯路上的普通寄存器即使只写一次也不越过调用");
     }
 
     private static void SplitArmInterfaceSlotZeroAndBridgeCases(Assertions check)

@@ -40,7 +40,7 @@ internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosur
             bool Candidate(Stmt statement) => statement is Call { Kind: CallKind.Direct or CallKind.Tail, DoesNotReturn: false, Target: Const target }
                 && target.Value != function.Entry && (isOutlined(target.Value) || isClosure(target.Value));
             var index = block.Statements.FindIndex(Candidate);
-            while (index >= 0 && !isOutlined(((Const)((Call)block.Statements[index]).Target).Value) && !StackAddressInFirstArgument(block, index))
+            while (index >= 0 && !isOutlined(((Const)((Call)block.Statements[index]).Target).Value) && !StackAddressInFirstArgument(function, block, index))
                 index = block.Statements.FindIndex(index + 1, Candidate);
             if (index < 0) continue;
             var call = (Call)block.Statements[index];
@@ -63,7 +63,7 @@ internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosur
     }
 
     /// <summary>调用时第一个实参是栈地址：调用之前最近一次写入它的是 SP 或帧指针加常量（可经同块的另一个寄存器）。沿唯一前驱回溯，遇到调用为止。</summary>
-    private bool StackAddressInFirstArgument(Block block, int call)
+    private bool StackAddressInFirstArgument(MachineFunction function, Block block, int call)
     {
         var at = block;
         var end = call;
@@ -72,7 +72,7 @@ internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosur
             for (var i = end - 1; i >= 0; i--)
             {
                 if (at.Statements[i] is Call) return false;
-                if (at.Statements[i] is Assign assign && assign.Target == firstArgument) return IsStackAddress(assign.Value, at, i);
+                if (at.Statements[i] is Assign assign && assign.Target == firstArgument) return IsStackAddress(function, assign.Value, at, i);
             }
             if (at.Predecessors is not [var predecessor]) return false;
             at = predecessor;
@@ -81,22 +81,48 @@ internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosur
         return false;
     }
 
-    private bool IsStackAddress(Expr value, Block block, int before) => value switch
+    private bool IsStackAddress(MachineFunction function, Expr value, Block block, int before, int depth = 0) => depth <= 16 && value switch
     {
         FrameAddress => true,
         Read { Storage: var storage } when storage == stackPointer || storage == framePointer => true,
-        Read { Storage: var storage } => Definition(storage, block, before) is var (source, at) && IsStackAddress(source, block, at),
-        Binary { Op: BinOp.Add or BinOp.Sub, Right: Const } binary => IsStackAddress(binary.Left, block, before),
+        Read { Storage: var storage } => Definition(storage, block, before, IsSingleWriteRenamedTemp(function, storage)) is var (source, defBlock, at)
+            && IsStackAddress(function, source, defBlock, at, depth + 1),
+        Binary { Op: BinOp.Add or BinOp.Sub, Right: Const } binary => IsStackAddress(function, binary.Left, block, before, depth + 1),
         _ => false,
     };
 
-    /// <summary>同块内 before 之前对存储的最近一次写入；其间有调用时不成立。</summary>
-    private static (Expr Value, int Index)? Definition(Storage storage, Block block, int before)
+    private static bool IsSingleWriteRenamedTemp(MachineFunction function, Storage storage)
+    {
+        if (storage.Bank != Bank.Temp || storage.Index < FirstTemporary) return false;
+        var writes = 0;
+        foreach (var block in function.Blocks)
+            foreach (var statement in block.Statements)
+            {
+                if (statement is Assign assign && assign.Target == storage && ++writes > 1) return false;
+                if (statement is Call call && call.Results.Contains(storage)) return false;
+            }
+        return writes == 1;
+    }
+
+    /// <summary>同块内 before 之前对存储的最近一次写入；仅展开重命名产生的只写一次临时变量可越过调用并在前驱块中查找。</summary>
+    private static (Expr Value, Block Block, int Index)? Definition(Storage storage, Block block, int before, bool canCrossCalls)
     {
         for (var i = before - 1; i >= 0; i--)
         {
-            if (block.Statements[i] is Call) return null;
-            if (block.Statements[i] is Assign assign && assign.Target == storage) return (assign.Value, i);
+            if (!canCrossCalls && block.Statements[i] is Call) return null;
+            if (block.Statements[i] is Assign assign && assign.Target == storage) return (assign.Value, block, i);
+        }
+        if (!canCrossCalls) return null;
+        var visited = new HashSet<Block> { block };
+        var pending = new Stack<Block>(block.Predecessors);
+        while (pending.TryPop(out var current))
+        {
+            if (!visited.Add(current)) continue;
+            for (var i = current.Statements.Count - 1; i >= 0; i--)
+                if (current.Statements[i] is Assign assign && assign.Target == storage)
+                    return (assign.Value, current, i);
+            foreach (var predecessor in current.Predecessors)
+                pending.Push(predecessor);
         }
         return null;
     }
