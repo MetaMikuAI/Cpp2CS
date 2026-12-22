@@ -1,4 +1,6 @@
 using System.Reflection;
+using System.Text.Json;
+using Cpp2CS.Facts;
 using Cpp2CS.Ir;
 using Cpp2CS.Kernel.Callees;
 
@@ -82,5 +84,73 @@ internal static class UnregisteredObservationChecks
         var missingFirst = Observe(MakeCall([x2], [Expr.C(1, 64)]), MakeCall([x1], [new Use(v1, 64)]));
         check.Equal(0, missingFirst.Positive.Count, "第一份副本缺少寄存器时不给正见证");
         check.True(missingFirst.Symbols.TryGetValue(x1, out var mf) && mf.SequenceEqual([m1]), "第一份缺少寄存器仍保留第二份符号");
+
+        CacheRoundTrip(check);
+    }
+
+    private static void CacheRoundTrip(Assertions check)
+    {
+        var gParam = new GenericParameterDef
+        {
+            Name = "TResponse", Position = 0, Attributes = GenericParameterAttributes.ReferenceTypeConstraint,
+        };
+        var valueTask = new TypeDef
+        {
+            Index = 0, Assembly = "Tests.dll", Namespace = "System.Threading.Tasks", Name = "ValueTask`1", Token = 0x02000001,
+            Attributes = TypeAttributes.Public, IsValueType = true, IsEnum = false,
+            GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = GenericParameterAttributes.None }],
+        };
+        var caller = new TypeDef
+        {
+            Index = 1, Assembly = "Tests.dll", Namespace = "Tests", Name = "Caller`1", Token = 0x02000002,
+            Attributes = TypeAttributes.Public, IsValueType = false, IsEnum = false,
+            GenericParameters = [gParam],
+        };
+        var int32 = new TypeDef
+        {
+            Index = 2, Assembly = "mscorlib.dll", Namespace = "System", Name = "Int32", Token = 0x02000003,
+            Attributes = TypeAttributes.Public, IsValueType = true, IsEnum = false,
+        };
+        var getIsCompleted = new MethodDef
+        {
+            Index = 0, Owner = valueTask, Name = "get_IsCompleted", Token = 0x06000001,
+            Attributes = MethodAttributes.Public, ImplAttributes = 0, Slot = -1,
+        };
+        var model = new ProgramModel
+        {
+            Image = null!,
+            MetadataVersion = 31,
+            Assemblies = [],
+            Types = [valueTask, caller, int32],
+            Methods = [getIsCompleted],
+            Fields = [],
+            RuntimeTypes = [],
+            MethodSpecs = [],
+            FieldRefs = [],
+            StringLiterals = [],
+            Code = new Dictionary<ulong, IReadOnlyList<CodeOwner>>(),
+        };
+        var tResponse = new GenericParameterRef("TResponse", false, 0)
+        {
+            Parameter = gParam,
+            Binding = new NativeBinding(NativeBindingKind.Reference),
+        };
+        var owners = new Dictionary<GenericParameterDef, (int Owner, int Position, bool IsMethod)>(ReferenceEqualityComparer.Instance)
+        {
+            [gParam] = (1, 0, false),
+        };
+        var openMethod = new MethodRef(getIsCompleted, [tResponse], [new ArrayRef(new DefinitionRef(int32, []), 1) { IsVector = false }]);
+        var encoded = UnregisteredMethods.EncodeMethod(openMethod, owners);
+        var json = JsonSerializer.Serialize(new UnregisteredMethods.CachedWitness(0x100, 0x104, 0, encoded));
+        var decodedWitness = JsonSerializer.Deserialize<UnregisteredMethods.CachedWitness>(json)!;
+        var decoded = UnregisteredMethods.DecodeMethod(decodedWitness.Spec!, model);
+        check.True(decoded.Equals(openMethod), "缓存编解码保留开放泛型方法身份");
+        check.True(decoded.TypeArguments[0] is GenericParameterRef dg && ReferenceEquals(dg.Parameter, gParam)
+            && dg.Binding?.Kind == NativeBindingKind.Reference, "缓存编解码保留泛型参数约束与布局绑定");
+        check.True(decoded.MethodArguments[0] is ArrayRef { Rank: 1, IsVector: false }, "缓存编解码保留非向量数组标记");
+
+        // 旧格式 JSON 没有 Spec 字段时仍能正常反序列化。
+        var legacy = JsonSerializer.Deserialize<UnregisteredMethods.CachedWitness>("{\"Caller\":16,\"Site\":20,\"Method\":7}")!;
+        check.True(legacy.Spec is null && legacy.Method == 7, "旧格式缓存见证保持兼容");
     }
 }
