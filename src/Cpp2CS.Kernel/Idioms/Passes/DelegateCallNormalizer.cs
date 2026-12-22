@@ -80,10 +80,11 @@ internal sealed class DelegateCallNormalizer
     /// <summary>
     /// 类型求出之后才能证明的委托调用及其 Invoke；不修改函数。内存提升要按它重做：栈上传递的结构体的范围、
     /// ref 实参的读写都来自 Invoke 的签名，否则超出已写入部分的字段会被当成无人读取。
+    /// 目标可以先读进寄存器，也可以是经内存操作数调用时直接留下的读取。
     /// </summary>
     public static IEnumerable<(CallSite Site, MethodRef Invoke)> Discover(ProgramFacts facts, MachineFunction function, Func<Expr, TypeRef?> typeOf)
     {
-        var calls = function.Blocks.SelectMany(b => b.Statements.OfType<Call>().Where(c => c is { Op: null, Resolved: null, Target: Use })
+        var calls = function.Blocks.SelectMany(b => b.Statements.OfType<Call>().Where(c => c is { Op: null, Resolved: null, Target: Use or Load })
             .Select(c => (Block: b, Call: c))).ToArray();
         if (calls.Length == 0) yield break;
         var context = new DelegateCallNormalizer(facts, function);
@@ -95,7 +96,7 @@ internal sealed class DelegateCallNormalizer
     {
         static bool NeedsProof(Call call) => call.Op?.Kind == OpKind.CallDelegate
             ? call is not { Target: Symbol { Kind: SymbolKind.Method }, DelegateReceiver: not null }
-            : call.Op is null && call.Target is Use;
+            : call.Op is null && call.Target is Use or Load;
         if (!function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Any(NeedsProof)) return false;
         var context = new DelegateCallNormalizer(facts, function);
         var invalidResults = new HashSet<Variable>();
