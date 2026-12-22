@@ -30,6 +30,7 @@ internal static class FoldedCallChecks
         ReturnFlowThroughPhi(check);
         ConstructedCopyReferenceAndUnpromoted(check);
         ParameterTightnessAndTiers(check);
+        SharedConstructorInitializes(check);
     }
 
     private static void Win64SecurityCookie(Assertions check)
@@ -1198,6 +1199,64 @@ internal static class FoldedCallChecks
             "一个方法内所有折叠调用点均为纯别名时整个方法不封顶");
     }
 
+    /// <summary>共享泛型的构造只登记了共享实例：分配的是另一个实例时，它同样完成对象初始化，之后的调用才能把这个对象当实参。</summary>
+    private static void SharedConstructorInitializes(Assertions check)
+    {
+        const MethodAttributes ctor = MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName;
+        const MethodAttributes instance = MethodAttributes.Public;
+        const ulong constructor = 0x5000, entry = 0x5100;
+        var f = BuildFixture();
+        TypeDef Generic(string name, TypeRef? baseType = null)
+        {
+            var type = f.AddType("Z.dll", name, TypeAttributes.Public);
+            type.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = 0 }];
+            if (baseType is not null) type.BaseType = baseType;
+            return type;
+        }
+        var element = new DefinitionRef(f.AddType("Z.dll", "Element", TypeAttributes.Public), []);
+        var box = Generic("Box");
+        var other = Generic("Other");
+        TypeRef Box(TypeRef argument) => new DefinitionRef(box, [argument]);
+        var derived = new DefinitionRef(f.AddType("Z.dll", "DerivedBox", TypeAttributes.Public), []);
+        derived.Definition.BaseType = Box(element);
+        var boxCtor = f.AddMethod(box, ".ctor", ctor, f.Void, 0x06000001);
+        var otherCtor = f.AddMethod(other, ".ctor", ctor, f.Void, 0x06000002);
+        // 两个不同定义共用一个入口：都要求接收者已经构造完成。
+        var clear = f.AddMethod(box, "Clear", instance, f.Void, 0x06000003);
+        var reset = f.AddMethod(f.AddType("Z.dll", "Unrelated", TypeAttributes.Public), "Reset", instance, f.Void, 0x06000004);
+        var caller = f.AddMethod(reset.Owner, "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000005);
+
+        CallBinding After(TypeRef allocated, MethodRef registered, MethodRef? named = null, bool construct = true, TypeRef? used = null)
+        {
+            var result = new Variable(Storage.Gpr(0), 1);
+            Call Invoke(ulong address, ulong target, Expr info) => new(address, CallKind.Direct, Expr.C(target, 64))
+            {
+                Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [new Use(result, 64), info],
+            };
+            var allocate = new Call(0x10, CallKind.Direct, Expr.C(0, 64)) { Op = new RuntimeOp(OpKind.NewObject, allocated), Results = [Storage.Gpr(0)], Defines = [result] };
+            var use = Invoke(0x28, entry, Expr.C(0, 64));
+            var block = new Block(0) { End = 0x40, Statements = [allocate,
+                .. construct ? new Stmt[] { Invoke(0x20, constructor, named is null ? Expr.C(0, 64) : new Symbol(SymbolKind.Method, named)) } : [], use, new Return(0x2c)] };
+            AnalyzeFoldedMethodRefs(f, entry, [new(clear, [used ?? f.Object], []), new(reset, [], [])], caller, [block], use, out var binding, out _, out _,
+                others: new() { [constructor] = [registered] });
+            return binding;
+        }
+        bool Initialized(CallBinding binding) => binding.Method?.Method == clear;
+        var shared = new MethodRef(boxCtor, [f.Object], []);
+
+        check.True(Initialized(After(Box(f.Object), shared)), "分配类型与登记实例相同时构造完成初始化");
+        check.True(Initialized(After(Box(element), shared)), "分配的是引用类型的另一个实例，登记的是共享实例：同一定义的构造完成初始化");
+        check.True(Initialized(After(derived, shared)), "分配类型的基类是同一定义的另一个实例时，基类构造也算初始化");
+        check.True(Initialized(After(Box(element), shared, named: new(boxCtor, [element], []))), "MethodInfo 指名的实例就是分配类型时完成初始化");
+        check.True(!Initialized(After(Box(element), shared, construct: false)), "反例：没有构造调用时对象未初始化");
+        check.True(Initialized(After(Box(f.Int32), new(boxCtor, [f.Int32], []), used: f.Int32)), "值类型实例有自己登记的构造时完成初始化");
+        var placeholder = new DefinitionRef(f.AddType("mscorlib.dll", "__Il2CppFullySharedGenericType", TypeAttributes.Public, ns: "Unity.IL2CPP.Metadata"), []);
+        check.True(Initialized(After(Box(f.Int32), new(boxCtor, [placeholder], []), used: f.Int32)), "完全共享的构造以占位类型登记，值类型实例也由它初始化");
+        check.True(!Initialized(After(Box(f.Int32), shared, used: f.Int32)), "反例：值类型实例不能执行引用类型的共享代码，构造不成立");
+        check.True(!Initialized(After(Box(element), shared, named: new(boxCtor, [f.Types.String], []))), "反例：MethodInfo 指名了别的实例时以指名的为准，不是这个对象的构造");
+        check.True(!Initialized(After(Box(element), new(otherCtor, [f.Object], []))), "反例：不在继承链上的定义不算初始化");
+    }
+
     private static bool AnalyzeFolded(
         Fixture f,
         ulong entry,
@@ -1237,11 +1296,12 @@ internal static class FoldedCallChecks
         out CallBinding binding,
         out TypeOracle oracle,
         out CallShapes shapes,
-        MemoryLayout? memory = null)
+        MemoryLayout? memory = null,
+        Dictionary<ulong, MethodRef[]>? others = null)
     {
         var function = new MachineFunction { Entry = 0, Range = new(0, 0x100, CodeRegion.Managed, default), Blocks = [.. blocks] };
         function.Renumber();
-        var facts = f.BuildFacts(new Dictionary<ulong, MethodRef[]>
+        var facts = f.BuildFacts(new Dictionary<ulong, MethodRef[]>(others ?? [])
         {
             [entry] = candidates,
         });
@@ -1326,7 +1386,7 @@ internal static class FoldedCallChecks
         public ProgramModel Model { get; private set; }
         public ManagedTypes Types { get; private set; }
 
-        public TypeDef AddType(string assembly, string name, TypeAttributes attributes, bool isEnum = false, bool valueType = false)
+        public TypeDef AddType(string assembly, string name, TypeAttributes attributes, bool isEnum = false, bool valueType = false, string ns = "Tests")
         {
             if (!assemblies.TryGetValue(assembly, out var asm))
             {
@@ -1339,7 +1399,7 @@ internal static class FoldedCallChecks
             }
             var type = new TypeDef
             {
-                Index = types.Count, Assembly = assembly, Namespace = "Tests", Name = name, Token = 0x02000001u + (uint)types.Count,
+                Index = types.Count, Assembly = assembly, Namespace = ns, Name = name, Token = 0x02000001u + (uint)types.Count,
                 Attributes = attributes, IsValueType = isEnum || valueType, IsEnum = isEnum,
                 BaseType = Object,
             };

@@ -1208,22 +1208,33 @@ public sealed partial class TypeOracle
     private bool IsPotentialObjectInitCall(Call other, ResultSym allocated, TypeRef? allocType)
     {
         if (other.Op is not null) return false;
-        if (other.Resolved is { } resolved)
-        {
-            if (!resolved.Method.IsReferenceConstructor) return false;
-            if (allocType is not null && !types.IsAssignable(allocType, resolved.DeclaringType)) return false;
-            return PassesSymInReceiverSlot(other, shapes(other).Signature, s => ReferenceEquals(s, allocated));
-        }
         var otherShape = shapes(other);
+        if (other.Resolved is { } resolved)
+            return Constructs(other, resolved, otherShape.Signature, allocType) && PassesSymInReceiverSlot(other, otherShape.Signature, s => ReferenceEquals(s, allocated));
         if (otherShape.IsFolded) return CheckedInitialization(other, s => ReferenceEquals(s, allocated));
         foreach (var (cand, candSig, _) in otherShape.CandidateForms)
         {
-            if (candSig is not null && cand.Method.IsReferenceConstructor
-                && (allocType is null || types.IsAssignable(allocType, cand.DeclaringType))
+            if (candSig is not null && Constructs(other, cand, candSig, allocType)
                 && PassesSymInReceiverSlot(other, candSig, s => ReferenceEquals(s, allocated)))
                 return true;
         }
         return false;
+    }
+
+    /// <summary>
+    /// 入口登记的构造 candidate 能否初始化刚分配的 allocated：声明类型按定义在分配类型的继承链上找，类型实参取自那一层。
+    /// 共享代码只登记共享实例，登记的声明类型与分配类型不是同一实例，不能直接比较。MethodInfo 实参指名了实例时以指名的为准。
+    /// </summary>
+    private bool Constructs(Call call, MethodRef candidate, MachineSignature? signature, TypeRef? allocated)
+    {
+        if (!candidate.Method.IsReferenceConstructor) return false;
+        if (allocated is null) return true;
+        if (DeclaringInstance(allocated, candidate.Method.Owner) is not { } owner) return false;
+        if (signature?.MethodInfo is { } info && BoundInputOrStackStore(call, info, MachineSignature.MethodInfoIndex) is { Value: var hidden }
+            && MetadataOperand(hidden) is { Kind: SymbolKind.Method, Value: MethodRef named } && named.Method == candidate.Method)
+            return TypeRefs.SameInstantiation(InContext(named).DeclaringType, owner);
+        return owner.Arguments.Zip(candidate.TypeArguments).All(p => TypeRefs.SameInstantiation(p.First, p.Second)
+            || p.Second.Equals(types.SharedGenericArgument(p.First)) || SharedTypes.IsFullyShared(p.Second));
     }
 
     // 前序折叠调用也只能用核对后的构造身份截断未初始化路径。待证调用若失败，整个方法会留洞。
