@@ -90,6 +90,8 @@ internal static class ContractChecks
         Win64ExceptionChecks.Run(check);
         SemanticHelperProviderChecks.Run(check);
         SourceProjectLegalityChecks.Run(check);
+        UnregisteredObservationChecks.Run(check);
+        MethodGuardChecks.Run(check);
         return check.Finish("平台合同");
     }
 
