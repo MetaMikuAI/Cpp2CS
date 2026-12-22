@@ -815,6 +815,47 @@ internal static class ExternCallChecks
             check.True(!new IdiomState(new IdiomRewriter(facts), wrongStoreFn).OnceGuards(), "守卫反例：证明等于 0 时不得当作写回值 1 折叠");
         }
 
+        // 寄存器在支配边上已知等于 known，标志与 other 比较，写回 stored。寄存器自身的内容也来自一次读取。
+        bool Folds(ulong known, Func<Variable, Expr> other, Func<Variable, Expr> stored, bool dominated = true, bool ofClass = false, Cond cond = Cond.Ne, ulong away = 0, bool joined = false)
+        {
+            var (entry, head, side, slow, merge) = (new Block(0x100) { End = 0x110 }, new Block(0x110) { End = 0x120 }, new Block(0x120) { End = 0x130 }, new Block(0x130) { End = 0x140 }, new Block(0x140) { End = 0x150 });
+            var v = new Variable(Storage.Gpr(0), 1);
+            entry.Statements.Add(new Define(0x100, v, new Ir.Convert(ConvKind.ZeroExtend, new Load(new Use(new Variable(Storage.Gpr(3), 0), 64), 32), 64)));
+            entry.Statements.Add(new Branch(0x108, new Compare(Cond.Ne, new Use(v, 32), Expr.C(known, 32)), side.Start, head.Start));
+            if (dominated) side.Statements.Add(new Return(0x120));
+            else side.Statements.Add(new Jump(0x120, head.Start));
+            var read = new Variable(Storage.Temp(40), 1);
+            Expr source = ofClass ? new Load(new Binary(BinOp.Add, new Symbol(SymbolKind.Class, classRef), Expr.C(cctorOffset + away, 64), 64), 32) : new Load(Expr.C(flag, 64), 8);
+            head.Statements.Add(new Define(0x110, read, source));
+            var (taken, fallthrough) = cond == Cond.Ne ? (merge, slow) : (slow, merge);
+            head.Statements.Add(new Branch(0x118, new Compare(cond, new Use(read, source.Width), other(v)), taken.Start, fallthrough.Start));
+            if (ofClass) slow.Statements.Add(new Call(0x130, CallKind.Direct, Expr.C(classInitHelper, 64)) { Op = new RuntimeOp(OpKind.RunClassConstructor, classRef), Arguments = [new Symbol(SymbolKind.Class, classRef)] });
+            else slow.Statements.AddRange([new Call(0x130, CallKind.Direct, Expr.C(initHelper, 64)) { Arguments = [Expr.C(usageSlot, 64)] }, new Store(0x134, Expr.C(flag, 64), stored(v))]);
+            slow.Statements.Add(new Jump(0x138, merge.Start));
+            if (joined)
+            {
+                // 合流处观察标志：快路径复用读到的标志，只有它从不写成别的值时才等于 1。
+                var seen = new Variable(Storage.Temp(41), 1);
+                merge.Statements.Add(new Phi(0x140, seen, [read, new Variable(Storage.Temp(42), 1)]));
+                slow.Statements.Insert(0, new Define(0x130, new Variable(Storage.Temp(42), 1), Expr.C(1, 8)));
+                merge.Statements.Add(new Return(0x144) { Value = new Use(seen, 8) });
+            }
+            else merge.Statements.Add(new Return(0x140));
+            var edges = new List<(Block, Block)> { (entry, side), (entry, head), (head, taken), (head, fallthrough), (slow, merge) };
+            if (!dominated) edges.Add((side, head));
+            return new IdiomState(new IdiomRewriter(facts), MakeGraph([entry, side, head, slow, merge], [.. edges])).OnceGuards();
+        }
+        Expr One(Variable v) => Expr.C(1, 8);
+        Expr Less(Variable v) => new Binary(BinOp.Add, new Use(v, 8), Expr.C(0xff, 8), 8);
+        check.True(Folds(0, v => new Use(v, 32), One, ofClass: true) && Folds(0, v => new Use(v, 8), One), "守卫正例：标志与已知为 0 的寄存器比较，寄存器自身也来自一次读取");
+        check.True(!Folds(0, v => new Use(v, 32), One, dominated: false, ofClass: true) && !Folds(5, v => new Use(v, 32), One, ofClass: true),
+            "守卫反例：寄存器不一定为 0，或已知为别的值时，不当作守卫");
+        check.True(Folds(1, v => new Use(v, 8), One, cond: Cond.Ne) is false && Folds(1, v => new Binary(BinOp.Add, new Use(v, 8), Expr.C(0xff, 8), 8), One), "守卫正例：比较的一侧由已知的寄存器算出 0");
+        check.True(Folds(2, _ => Expr.C(0, 8), Less) && Folds(1, _ => Expr.C(0, 8), v => new Use(v, 8)), "守卫正例：写回的 1 由已知的寄存器算出");
+        check.True(Folds(0, _ => Expr.C(0, 32), One, ofClass: true) && !Folds(0, _ => Expr.C(0, 32), One, ofClass: true, away: 4), "守卫反例：读的不是静态构造完成标志");
+        check.True(Folds(2, _ => Expr.C(0, 8), Less, joined: true) && !Folds(3, _ => Expr.C(0, 8), Less, joined: true), "守卫正例：合流处观察标志时，由已知的寄存器算出的写回同样算写 1");
+        check.True(!Folds(3, _ => Expr.C(0, 8), Less) && !Folds(2, _ => Expr.C(0, 8), Less, dominated: false), "守卫反例：写回的值算出来不是 1，或寄存器的值未知");
+
         // 3. 反例：目的块有两个前驱；使用点不被目的块支配；同分支两出口相同。
         {
             var entry = new Block(0x100) { End = 0x110 };

@@ -125,6 +125,10 @@ internal sealed class DominatingEqualities
         return true;
     }
 
+    /// <summary>把表达式中在给定块入口已知等于常量的部分代入后化简。</summary>
+    internal Expr Substitute(Expr expr, Block at) =>
+        Fold.Simplify(ExprMap.Map(expr, part => part.Width is > 0 and <= 64 && TryConstant(part, at, out var value) ? Expr.C(value, part.Width) : null));
+
     /// <summary>检查表达式或其沿纯别名链追踪到的任一变量是否出现在给定重定义集合中。</summary>
     internal bool TouchesOverwritten(Expr expr, IReadOnlyDictionary<Variable, Expr> overwritten)
     {
