@@ -523,30 +523,33 @@ internal static class FoldedCallChecks
             Sources = [Storage.Gpr(0)],
         };
 
-        // 1) 仅有纯 Class 元数据符号引用（不触发类初始化）-> 两候选均存活，但无初始化依据的 NeedsInit 排后且封顶。
+        // 1) 仅有纯 Class 元数据符号引用（不触发类初始化）-> 第一层排除缺少初始化依据的 NeedsInit，剩余 NoInit 为唯一且不封顶。
         var metaV = new Variable(Storage.Gpr(10), 1);
         var pureMetaCall = MakeCall(0x20);
         AnalyzeFoldedBlocks(f, entry, [candNeeds, candClean], extCaller,
             [new Block(0) { End = 0x40, Statements = [new Define(0x10, metaV, new Symbol(SymbolKind.Class, needsRef)), pureMetaCall, new Return(0x24)] }],
-            pureMetaCall, out var pureMetaBinding, out var oracleMeta, out _);
+            pureMetaCall, out var pureMetaBinding, out var oracleMeta, out var metaShapes);
         var metaFinal = oracleMeta.ResolveWithFoldedTieBreak(pureMetaCall);
-        check.True(pureMetaBinding.Method is null && pureMetaBinding.SurvivingCandidates?.Count == 2
-            && metaFinal.Method?.Method == candClean && metaFinal.FoldedAmbiguous
-            && metaFinal.Tier == "封顶" && metaFinal.Layer2Rule?.Contains("类初始化") == true,
-            "纯 Class 元数据引用不构成类初始化证据，缺少类初始化依据的候选不排除而是排后并保持封顶");
+        var metaRes = metaFinal.At(0x20, entry, metaShapes.Of(pureMetaCall).EntryCandidates);
+        check.True(pureMetaBinding.Method?.Method == candClean && !pureMetaBinding.FoldedAmbiguous
+            && metaFinal.Method?.Method == candClean && !metaFinal.FoldedAmbiguous
+            && metaFinal.Tier == "唯一" && metaRes.Tier == "唯一" && metaRes.Layer2Rule is null
+            && metaRes.Layer1Eliminated is not null && metaRes.Layer1Eliminated["缺少类初始化依据"].SequenceEqual([0]),
+            "纯 Class 元数据引用不构成类初始化证据，缺依据候选被第一层排除后剩余唯一项不封顶");
 
-        // 2) RunClassConstructor 出现在折叠调用之后 -> 不严格支配，NeedsInit 仍排在 NoInit 之后。
+        // 2) RunClassConstructor 出现在折叠调用之后 -> 不严格支配，NeedsInit 仍被第一层排除，剩余 NoInit 唯一且不封顶。
         var postInitCall = MakeCall(0x10);
         AnalyzeFoldedBlocks(f, entry, [candNeeds, candClean], extCaller,
             [new Block(0) { End = 0x40, Statements = [postInitCall, new Call(0x20, CallKind.Direct, Expr.C(0, 64)) { Op = new RuntimeOp(OpKind.RunClassConstructor, needsRef) }, new Return(0x24)] }],
-            postInitCall, out var postInitBinding, out var oraclePost, out _);
+            postInitCall, out var postInitBinding, out var oraclePost, out var postShapes);
         var postFinal = oraclePost.ResolveWithFoldedTieBreak(postInitCall);
-        check.True(postInitBinding.Method is null && postInitBinding.SurvivingCandidates?.Count == 2
-            && postFinal.Method?.Method == candClean && postFinal.FoldedAmbiguous
-            && postFinal.Layer2Rule?.Contains("类初始化") == true,
-            "折叠调用之后的 RunClassConstructor 不满足严格支配，需要类初始化的候选排后并保持封顶");
+        var postRes = postFinal.At(0x10, entry, postShapes.Of(postInitCall).EntryCandidates);
+        check.True(postInitBinding.Method?.Method == candClean && postFinal.Method?.Method == candClean
+            && !postFinal.FoldedAmbiguous && postFinal.Tier == "唯一"
+            && postRes.Layer1Eliminated is not null && postRes.Layer1Eliminated["缺少类初始化依据"].SequenceEqual([0]),
+            "折叠调用之后的 RunClassConstructor 不满足严格支配，缺依据候选被第一层排除");
 
-        // 3) RunClassConstructor 在前置支配块内 -> NeedsInit 与 NoInit 同属已就绪档，按 token 决胜选 NeedsInit。
+        // 3) RunClassConstructor 在前置支配块内 -> NeedsInit 与 NoInit 均存活，按 token 决胜选 NeedsInit。
         var domCall = MakeCall(0x30);
         var b0 = new Block(0) { End = 0x20, Statements = [
             new Call(0x10, CallKind.Direct, Expr.C(0, 64)) { Op = new RuntimeOp(OpKind.RunClassConstructor, needsRef) },
@@ -558,18 +561,31 @@ internal static class FoldedCallChecks
         var tieBroken = oracleDom.ResolveWithFoldedTieBreak(domCall);
         check.True(domBinding.Method is null && domBinding.SurvivingCandidates?.Count == 2
             && tieBroken.Method?.Method == candNeeds && tieBroken.FoldedAmbiguous
-            && tieBroken.Layer2Rule == "程序集与token",
-            "前驱块严格支配的 RunClassConstructor 使有静态构造的候选不排后并在同档内按序胜出");
+            && tieBroken.Layer2Rule == "程序集与token" && tieBroken.Layer1Eliminated is null,
+            "前驱块严格支配的 RunClassConstructor 使有静态构造的候选保留并在同档内按序胜出");
 
-        // 4) 调用者本身属于 NeedsInit：入口即完成自身类初始化 -> NeedsInit 不排后。
+        // 4) 调用者本身属于 NeedsInit：入口即完成自身类初始化 -> NeedsInit 保留。
         var insideCall = MakeCall(0x20);
         AnalyzeFoldedBlocks(f, entry, [candNeeds, candClean], sameOwnerCaller,
             [new Block(0) { End = 0x40, Statements = [insideCall, new Return(0x24)] }],
             insideCall, out var insideBinding, out var oracleInside, out _);
         var insideFinal = oracleInside.ResolveWithFoldedTieBreak(insideCall);
         check.True(insideBinding.Method is null && insideBinding.SurvivingCandidates?.Count == 2
-            && insideFinal.Method?.Method == candNeeds && insideFinal.Layer2Rule == "程序集与token",
-            "调用者隶属精确初始化同一类型时入口即已完成类初始化，该类型候选不排后");
+            && insideFinal.Method?.Method == candNeeds && insideFinal.Layer2Rule == "程序集与token"
+            && insideFinal.Layer1Eliminated is null,
+            "调用者隶属精确初始化同一类型时入口即已完成类初始化，该类型候选保留");
+
+        // 5) 全部候选均缺类初始化依据时没有保底，直接留洞并记录淘汰下标。
+        var candNeeds2 = f.AddMethod(needsInit, "Work2", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000015);
+        var blockedCall = MakeCall(0x20);
+        AnalyzeFoldedBlocks(f, entry, [candNeeds, candNeeds2], extCaller,
+            [new Block(0) { End = 0x40, Statements = [blockedCall, new Return(0x24)] }],
+            blockedCall, out var blockedBinding, out _, out var blockedShapes);
+        var blockedRes = blockedBinding.At(0x20, entry, blockedShapes.Of(blockedCall).EntryCandidates);
+        check.True(blockedBinding.Method is null && blockedBinding.SurvivingCandidates is null
+            && blockedRes.Status == "blocked" && blockedRes.Layer1Fallbacks is null
+            && blockedRes.Layer1Eliminated is not null && blockedRes.Layer1Eliminated["缺少类初始化依据"].SequenceEqual([0, 1]),
+            "全部候选都缺少类初始化依据时不设保底，直接阻塞并记录淘汰下标");
     }
 
     private static void NarrowReturnAndPointerDereference(Assertions check)

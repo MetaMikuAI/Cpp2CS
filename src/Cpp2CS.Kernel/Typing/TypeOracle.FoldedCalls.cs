@@ -16,7 +16,7 @@ public sealed partial class TypeOracle
     private Dictionary<Variable, List<Stmt>>? varUsers;
 
     /// <summary>
-    /// 代码折叠多候选在收敛后按第二层次序消歧（类初始化、形参贴合、程序集与 token）。
+    /// 代码折叠多候选在收敛后按第二层次序消歧（形参贴合、程序集与 token）。
     /// 若返回值（或经定义/运算/合流到达的结果）流向本方法内另一未定折叠调用，按寄存器全宽重新过滤；
     /// 若无候选满足，调用保留缺口。只有纯别名不封顶，其余仍标记为折叠候选不唯一。
     /// </summary>
@@ -61,7 +61,6 @@ public sealed partial class TypeOracle
     private sealed record FoldCandidate(
         MethodRef Instance,
         int Index,
-        bool MissingClassInit,
         Sym? ReceiverSym,
         TypeRef? ReceiverType,
         bool ReceiverIsExact,
@@ -133,48 +132,32 @@ public sealed partial class TypeOracle
         return anyNarrower;
     }
 
-    // 第二层只排序不排除：先按类初始化、再按形参贴合（取未被支配前沿）、最后按（程序集名，token，实例键）稳定排序。
+    // 第二层只排序不排除：先按形参贴合（取未被支配前沿），最后按（程序集名，token，实例键）稳定排序。
     private (FoldCandidate[] Ordered, string Rule) OrderLayer2(FoldCandidate[] candidates)
     {
-        var steps = new List<string>(3);
-        var clean = candidates.Where(static c => !c.MissingClassInit).ToArray();
-        var missing = candidates.Where(static c => c.MissingClassInit).ToArray();
-        var hasInitSplit = clean.Length > 0 && missing.Length > 0;
-        if (hasInitSplit) steps.Add("类初始化");
-
-        FoldCandidate[] SortByTightness(FoldCandidate[] tier, bool recordStep)
+        if (candidates.Length <= 1) return (candidates, "");
+        var front = new List<FoldCandidate>();
+        var dominated = new List<FoldCandidate>();
+        for (var i = 0; i < candidates.Length; i++)
         {
-            if (tier.Length <= 1) return tier;
-            var front = new List<FoldCandidate>();
-            var dominated = new List<FoldCandidate>();
-            for (var i = 0; i < tier.Length; i++)
+            var isDominated = false;
+            for (var j = 0; j < candidates.Length; j++)
             {
-                var isDominated = false;
-                for (var j = 0; j < tier.Length; j++)
+                if (i != j && IsStrictlyTighter(candidates[j].Instance, candidates[i].Instance))
                 {
-                    if (i != j && IsStrictlyTighter(tier[j].Instance, tier[i].Instance))
-                    {
-                        isDominated = true;
-                        break;
-                    }
+                    isDominated = true;
+                    break;
                 }
-                if (isDominated) dominated.Add(tier[i]);
-                else front.Add(tier[i]);
             }
-            front.Sort(CompareStable);
-            dominated.Sort(CompareStable);
-            if (recordStep)
-            {
-                if (dominated.Count > 0) steps.Add("形参贴合");
-                if (front.Count > 1) steps.Add("程序集与token");
-            }
-            return [.. front, .. dominated];
+            if (isDominated) dominated.Add(candidates[i]);
+            else front.Add(candidates[i]);
         }
-
-        var frontTier = clean.Length > 0 ? clean : missing;
-        var sortedFront = SortByTightness(frontTier, recordStep: true);
-        var sortedBack = clean.Length > 0 && missing.Length > 0 ? SortByTightness(missing, recordStep: false) : [];
-        return ([.. sortedFront, .. sortedBack], string.Join(">", steps));
+        front.Sort(CompareStable);
+        dominated.Sort(CompareStable);
+        var steps = new List<string>(2);
+        if (dominated.Count > 0) steps.Add("形参贴合");
+        if (front.Count > 1) steps.Add("程序集与token");
+        return ([.. front, .. dominated], string.Join(">", steps));
     }
 
     // 纯别名：声明类型（含泛型实例）、静态性、形参与返回类型逐个相同，且都不可重写、对调用方都可访问。
@@ -267,9 +250,11 @@ public sealed partial class TypeOracle
             if (!TryMatchFoldedCandidate(call, shape, entry, candSig, inputs, liveResultRegs, observedResultTypes,
                 resultDereferenced, maxObservedReadBits, allSameDefinition,
                 out var matched, out var evidence, out var genericFailure, out var proofOnly, out var rejection,
-                out var missingClassInit, out var receiverSym, out var receiverType))
+                out var receiverSym, out var receiverType))
             {
                 Reject(rejected, rejection);
+                if (rejection == "缺少类初始化依据")
+                    RecordEliminated(layer1Eliminated, rejection, [index]);
                 if (genericFailure is not null) lastGenericFailure ??= genericFailure;
                 continue;
             }
@@ -279,7 +264,7 @@ public sealed partial class TypeOracle
                 var receiverIsExact = receiverSym is not null && SymTable.Resolve(receiverSym) is ResultSym { Site.Op.Kind: OpKind.NewObject };
                 var receiverIsThis = receiverSym is not null && !method.Method.IsStatic && !method.Method.Owner.IsValueType
                     && SymTable.Resolve(receiverSym) is ArgSym { Index: -1 };
-                surviving.Add(new(matched, index, missingClassInit, receiverSym, receiverType, receiverIsExact, receiverIsThis));
+                surviving.Add(new(matched, index, receiverSym, receiverType, receiverIsExact, receiverIsThis));
                 singleEvidence ??= evidence;
             }
         }
@@ -398,9 +383,9 @@ public sealed partial class TypeOracle
         }
 
         if (allSameDefinition && lastGenericFailure is not null)
-            return new CallBinding(null, lastGenericFailure) { Rejections = rejected };
+            return new CallBinding(null, lastGenericFailure) { Rejections = rejected, Layer1Eliminated = FreezeEliminated(layer1Eliminated) };
 
-        return new CallBinding(null, "没有与调用现场相容的入口候选") { Rejections = rejected };
+        return new CallBinding(null, "没有与调用现场相容的入口候选") { Rejections = rejected, Layer1Eliminated = FreezeEliminated(layer1Eliminated) };
     }
 
     private static bool ValueConstructor(MethodRef candidate) =>
@@ -819,7 +804,6 @@ public sealed partial class TypeOracle
         out string? genericFailure,
         out bool proofOnly,
         out string rejection,
-        out bool missingClassInit,
         out Sym? receiverSym,
         out TypeRef? receiverType)
     {
@@ -827,7 +811,6 @@ public sealed partial class TypeOracle
         matched = null;
         evidence = null;
         genericFailure = null;
-        missingClassInit = false;
         receiverSym = null;
         receiverType = null;
 
@@ -913,9 +896,8 @@ public sealed partial class TypeOracle
         if (!CheckConstructorEligibility(call, target, candSig, inputs, out proofOnly))
             { rejection = "对象构造状态不符"; return false; }
 
-        // 5. 类初始化缺失对普通候选不作为第一层排除，记录供第二层排序排后；待证祖先构造没有第二层排序，沿用原核对。
-        missingClassInit = ClassInitialization.TriggersOnCall(target, method) && !HasClassInitEvidence(call, target, candSig, inputs);
-        if (proofOnly && missingClassInit)
+        // 5. 触发类初始化时，调用方必须存在严格支配当前调用点的初始化依据，不带保底。
+        if (ClassInitialization.TriggersOnCall(target, method) && !HasClassInitEvidence(call, target, candSig, inputs))
             { rejection = "缺少类初始化依据"; return false; }
 
         // 6. 逐个核对接收者与各实参类型相容性
