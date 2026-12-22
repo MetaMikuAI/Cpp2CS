@@ -31,8 +31,8 @@ internal static class DispatchResolution
         {
             MethodRef? method = call.Op switch
             {
-                null when call.Kind is CallKind.Indirect or CallKind.TailIndirect => MethodPointer(values.Operands(call)[0]) ?? SplitDispatch(call, values, oracle),
-                { Kind: OpKind.CallMethodPointer } => MethodPointer(values.Operands(call)[0]),
+                null when call.Kind is CallKind.Indirect or CallKind.TailIndirect => MethodPointer(call, values, oracle) ?? SplitDispatch(call, values, oracle),
+                { Kind: OpKind.CallMethodPointer } => MethodPointer(call, values, oracle),
                 { Kind: OpKind.CallDelegate, Operand: MethodRef invoke } => invoke,
                 { Kind: OpKind.CallInterface, Operand: ValueTuple<object?, int> { Item1: DefinitionRef itf } pair } => Slot(itf, pair.Item2, interfaceOnly: true),
                 { Kind: OpKind.CallVirtual, Operand: int slot } when Receiver(call, values, oracle) is { } receiver => VirtualSlot(oracle.TypeOf(receiver), slot, oracle.Types, oracle.Substitute),
@@ -43,13 +43,25 @@ internal static class DispatchResolution
         return targets;
     }
 
-    /// <summary>符号求值已确定 MethodInfo 时，偏移零的 methodPointer 读取指向该方法。</summary>
-    private static MethodRef? MethodPointer(Sym value) => SymTable.Resolve(value) switch
+    /// <summary>
+    /// 符号求值已确定 MethodInfo 时，它的 methodPointer 指向该方法。virtualMethodPointer 供经对象头的分派使用：
+    /// 静态方法与引用类型的方法没有接收者转换，它与 methodPointer 是同一入口；值类型的实例方法可能是跳过对象头的转接函数，不认。
+    /// 实参里另有同一定义的其他实例时，共享代码按那个实例执行，也不认。
+    /// </summary>
+    private static MethodRef? MethodPointer(Call call, ValueModel values, TypeOracle oracle)
     {
-        EntitySym { Symbol: { Kind: SymbolKind.Method, Value: MethodRef method } } => method,
-        ReadSym { Width: 64, Address: EntitySym { Symbol: { Kind: SymbolKind.Method, Value: MethodRef method } } } => method,
-        _ => null,
-    };
+        var operands = values.Operands(call);
+        var method = SymTable.Resolve(operands[0]) switch
+        {
+            EntitySym { Symbol: { Kind: SymbolKind.Method, Value: MethodRef direct } } => direct,
+            ReadSym { Width: 64, Address: EntitySym { Symbol: { Kind: SymbolKind.Method, Value: MethodRef direct } } } => direct,
+            ReadSym { Width: 64 } read when oracle.Decompose(read.Address) is (EntitySym { Symbol: { Kind: SymbolKind.Method, Value: MethodRef named } }, var offset, null, _)
+                && offset == oracle.Layout.MethodVirtualPointer && (named.Method.IsStatic || ManagedTypes.IsReferenceType(named.DeclaringType)) => named,
+            _ => null,
+        };
+        return method is not null && operands.Skip(1).Any(o => SymTable.Resolve(o) is EntitySym { Symbol: { Kind: SymbolKind.Method, Value: MethodRef passed } }
+            && passed.Method == method.Method && passed != method) ? null : method;
+    }
 
     /// <summary>
     /// L2 按模板识别虚调用和接口调用时目标还是合流值；路径拆分之后目标成为单一读取，这里按同样的形态解析：

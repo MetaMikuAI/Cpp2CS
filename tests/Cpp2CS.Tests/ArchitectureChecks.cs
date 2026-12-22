@@ -129,7 +129,24 @@ internal static class ArchitectureChecks
         var b = Pointer(second);
         var narrow = Pointer(first, 32);
         var invoker = Pointer(first, 64, facts.RuntimeLayout.MethodInvoker);
-        var block = new Block(0) { Statements = [a, b, narrow, invoker, new Return(8)] };
+        // virtualMethodPointer：没有接收者转换的方法与 methodPointer 同一入口。
+        var viaVirtual = facts.RuntimeLayout.MethodVirtualPointer;
+        var structure = new TypeDef
+        {
+            Index = 821, Name = "PointerStruct", Namespace = "Tests", Assembly = "Tests.dll", Token = 0,
+            Attributes = TypeAttributes.Public | TypeAttributes.Sealed, IsValueType = true, IsEnum = false,
+        };
+        var boxed = Pointer(MethodRef.Open(Method(structure, "Instance", 822)), offset: viaVirtual);
+        var unboxed = Pointer(MethodRef.Open(Method(structure, "Instance", 822)));
+        var shared = MethodRef.Open(Method(structure, "Static", 823, MethodAttributes.Public | MethodAttributes.Static));
+        var statics = Pointer(shared, offset: viaVirtual);
+        var reference = Pointer(first, offset: viaVirtual);
+        var generic = Method(owner, "Generic", 824);
+        generic.GenericParameters = [new() { Name = "T", Position = 0, Attributes = 0 }];
+        MethodRef Instance(TypeRef argument) => new(generic, [], [argument]);
+        Call Passing(MethodRef other) => Pointer(Instance(types.Object), offset: viaVirtual) with { Arguments = [new Symbol(SymbolKind.Method, other)], Sources = [Storage.Gpr(0)] };
+        var (same, different) = (Passing(Instance(types.Object)), Passing(Instance(types.String)));
+        var block = new Block(0) { Statements = [a, b, narrow, invoker, boxed, unboxed, statics, reference, same, different, new Return(8)] };
         var function = new MachineFunction { Entry = 0, Range = new(0, 12, CodeRegion.Managed, default), Blocks = [block] };
         var values = ValueModel.Build(function, new EmptyEnvironment());
         var oracle = new TypeOracle(types, facts, first, c => new(c, [], null), values);
@@ -138,6 +155,11 @@ internal static class ArchitectureChecks
             "符号求值后的同地址调用按各自 MethodInfo 解析");
         check.True(!targets.ContainsKey(narrow.Site) && !targets.ContainsKey(invoker.Site),
             "非完整方法指针与 invoker 入口不使用普通调用签名");
+        check.True(targets.GetValueOrDefault(reference.Site) == first && targets.GetValueOrDefault(statics.Site) == shared,
+            "引用类型的方法与静态方法：virtualMethodPointer 就是该方法的入口");
+        check.True(!targets.ContainsKey(boxed.Site) && targets.ContainsKey(unboxed.Site), "值类型的实例方法：virtualMethodPointer 可能是转接函数，只认 methodPointer");
+        check.True(targets.GetValueOrDefault(same.Site) == Instance(types.Object) && !targets.ContainsKey(different.Site),
+            "实参传入同一定义的其他实例时，不按指针所在的 MethodInfo 解析");
     }
 
     private static void PartialScalarCells(Assertions check, ProgramFacts facts, ManagedTypes types)
