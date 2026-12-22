@@ -129,7 +129,7 @@ internal static class CoreProfile
         var files = manifest.Step("decompile", () => DecompileStage.Write(request, facts, assemblies, emitted, partialEmitted, results, selection.Methods, Log));
         report.AppendLine($"core：依赖 {dependencies.Count}，部分体 {partialEmitted.Count}，C# {files} 个类型文件");
         report.AppendLine($"源码形式限制 {sourceProblems.Count}（独立于 CIL 写出，不代表源码编译结果）");
-        if (guard is not null) report.AppendLine($"--keep-going：标记 Unrecovered 的方法 {marked}，恢复崩溃 {guard.Crashes}");
+        if (guard is not null) report.AppendLine($"--keep-going：标记 Unrecovered 的方法 {marked}，恢复崩溃 {guard.Crashes}" + (guard.Timeouts > 0 ? $"，恢复超时 {guard.Timeouts}" : ""));
         File.WriteAllText(Path.Combine(output, "holes.txt"), report.ToString());
         var outcome = new RecoveryRunResult(output, report.ToString(), targets.Length, emitted.Count(selectedSet.Contains),
             emitProblems.Count(p => selectedSet.Contains(p.Key)), partialEmitted.Count);
