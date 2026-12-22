@@ -110,6 +110,8 @@ internal static class FrameModelChecks
         // 带下标的帧地址存进内存、参与更大的算式后不再追踪；它不一定是对象的起点，可以落在入口 SP 以上。
         var stored = Model(new Effects(_ => ArgumentUse.None, 0), new Store(0, new Use(Temp(11), 64), new Binary(BinOp.Add, new FrameAddress(-32), index, 64)));
         check.True(stored.Escaped(-24, 8) && stored.Escaped(8, 8) && !stored.Escaped(-40, 8), "带下标的帧地址存入内存：基址以上都可能被访问");
+        var kept = Model(new Effects(_ => ArgumentUse.None, 0), new Store(0, new FrameAddress(-64), new Binary(BinOp.Add, new FrameAddress(-32), index, 64)));
+        check.True(kept.Escaped(-24, 8), "带下标的帧地址存进私有槽后，从槽里读回时不知道它的基址：同样按逃逸处理");
         var masked = Model(new Effects(_ => ArgumentUse.None, 0), new Define(0, Temp(12), new Binary(BinOp.And, new FrameAddress(-32), index, 64)));
         check.True(masked.Escaped(8, 8), "参与算式的帧地址不是完整地址，不按入口 SP 限定");
         // 带下标或窄的读取会把槽里的地址读走，之后不再追踪。

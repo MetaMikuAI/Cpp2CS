@@ -46,6 +46,7 @@ internal static class NormalizedShapeChecks
             ("看起来像变量名的字符串", new() { Text = "a1_3" }), ("两个分支的方向", new() { Swapped = true }),
             ("保存之后又被读取的槽", new() { Restores = true }), ("存进栈帧的实参", new() { SavesArgument = true }),
         ];
+        check.True(Shape(new() { Restores = true }) != Shape(new() { Restores = true, Saves = [-24, -16] }), "反例：保存之后又被读取的槽里是不同的寄存器，形状不同");
         foreach (var (name, body) in different) check.True(Shape(body) != original, $"反例：{name}不同，形状不同");
     }
 

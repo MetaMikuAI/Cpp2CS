@@ -208,9 +208,9 @@ internal static class ExceptionStackValues
             var above = offsets.Where(o => o > buffer).DefaultIfEmpty(0).Min();
             bool Written(Store store) => slot(store.Target)?.Buffer == buffer || store.Target is FrameAddress field && field.Offset >= buffer && field.Offset < above;
             var writes = function.Blocks.SelectMany(b => b.Statements.OfType<Store>().Where(Written).Select(s => (Store: s, Block: b))).ToArray();
-            // 异常栈的 push 只在 catch 路径上，正常路径上只有固定偏移的清零；其他写法是普通的栈上数组，内容可能被固定偏移读取。
+            // 异常栈的 push 只在 catch 路径上，正常路径上只有清零；其他写法是普通的栈上数组，内容可能被固定偏移读取。
             normal ??= NormalPaths(function);
-            if (writes.Any(w => normal.Contains(w.Block) && (w.Store.Value is not Const || slot(w.Store.Target) is not null))) continue;
+            if (writes.Any(w => w.Store.Value is not Const && normal.Contains(w.Block))) continue;
             if (known?.Contains(buffer) != true && !writes.Any(w => w.Store.Value is not Const)) continue;
             // 数组止于它上方的长度槽。上方最近的被读位置不是长度槽时，它可能就是数组的一个元素。
             if (above != 0 && writes.Any(w => slot(w.Store.Target) is not null) && !(lengths ??= Lengths(function, slot)).Contains(above)) continue;

@@ -19,7 +19,8 @@ internal static class CopyLoops
         Dictionary<Variable, Expr>? definitions = null;
         foreach (var block in function.Blocks)
         {
-            if (block.Handler is not null || block.IsLandingPad || block.Predecessors.Count != 2 || block.Successors.Count != 2
+            // 后继包括异常边：受保护的循环有三个后继，不在此列。
+            if (block.IsLandingPad || block.Predecessors.Count != 2 || block.Successors.Count != 2
                 || block.Statements.LastOrDefault() is not Branch branch || block.Predecessors.IndexOf(block) is not (>= 0 and var back)) continue;
             var exit = block.Successors[0] == block ? block.Successors[1] : block.Successors[0];
             if (exit == block || (branch.Target == block.Start) == (branch.Fallthrough == block.Start)) continue;
@@ -81,7 +82,7 @@ internal static class CopyLoops
         var pieces = new List<(long Offset, int Bytes)>();
         foreach (var store in body.OfType<Store>())
         {
-            if (Loaded(store.Value) is not { } load || load.Width != store.Value.Width || load.Width % 8 != 0
+            if (Loaded(store.Value) is not { } load || load.Width % 8 != 0
                 || Address(store.Target) is not var (to, offset) || Address(load.Address) is not var (from, read) || read != offset
                 || (destination ??= to) != to || (source ??= from) != from) return null;
             pieces.Add((offset, load.Width / 8));

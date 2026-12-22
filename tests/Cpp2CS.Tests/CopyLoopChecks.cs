@@ -21,13 +21,21 @@ internal static class CopyLoopChecks
         [
             ("次数不是常量", new() { Rounds = new Use(Count, 64) }),
             ("次数超过上限", new() { Rounds = Expr.C(65, 64) }),
+            ("展开后的字节超过上限", new() { Extra = 14, Rounds = Expr.C(40, 64) }),
             ("写入偏移与读取偏移不同", new() { ReadShift = 8 }),
             ("每轮写入的字节不连续", new() { SecondOffset = 24 }),
-            ("指针前进的字节与每轮搬运的字节不同", new() { DestinationStep = 48 }),
+            ("目的指针前进的字节与每轮搬运的字节不同", new() { DestinationStep = 48 }),
+            ("来源指针前进的字节与每轮搬运的字节不同", new() { SourceStep = 48 }),
+            ("两次写入经过不同的指针", new() { OtherDestination = true }),
+            ("两次读取经过不同的指针", new() { OtherSource = true }),
+            ("循环体里另有读取", new() { ExtraLoad = true }),
+            ("循环体是异常处理的入口", new() { Landing = true }),
             ("写入的不是读出的原值", new() { Changed = true }),
             ("循环体内有调用", new() { Calls = true }),
             ("循环在受保护区域内", new() { Protected = true }),
+            ("循环的出口同时是它的异常处理块", new() { ExitHandles = true }),
         ];
+        check.True(Copied(new() { Extra = 14 }) is { Loops: false, Pieces.Count: 48 }, "每轮搬运的块数不限，只限展开后的总字节");
         foreach (var (name, shape) in kept) check.True(Copied(shape) is { Loops: true }, $"反例：{name}时保留循环");
 
         int Cleared(Expr start, Storage? buffer)
@@ -49,6 +57,14 @@ internal static class CopyLoopChecks
         public long ReadShift { get; init; }
         public long SecondOffset { get; init; } = 16;
         public ulong DestinationStep { get; init; } = 32;
+        public ulong SourceStep { get; init; } = 32;
+        /// <summary>每轮在前两块之后再搬运的 16 字节块数。</summary>
+        public int Extra { get; init; }
+        public bool OtherDestination { get; init; }
+        public bool OtherSource { get; init; }
+        public bool ExtraLoad { get; init; }
+        public bool Landing { get; init; }
+        public bool ExitHandles { get; init; }
         public bool Changed { get; init; }
         public bool Calls { get; init; }
         public bool Protected { get; init; }
@@ -62,21 +78,32 @@ internal static class CopyLoopChecks
         static Variable V(int id, int width = 64) => new(Storage.Temp(id) with { StackWidth = width }, 1);
         static Expr Plus(Variable v, long offset) => new Binary(BinOp.Add, new Use(v, 64), Expr.C(unchecked((ulong)offset), 64), 64);
         var (to, from, left, to2, from2, left2, first, second) = (V(1), V(2), V(3), V(4), V(5), V(6), V(7, 128), V(8, 128));
+        var (other, other2) = (V(9), V(10));
+        var (moved, read) = (shape.DestinationStep + 16 * (ulong)shape.Extra, shape.SourceStep + 16 * (ulong)shape.Extra);
         var entry = new Block(0) { Statements = [new Define(0, V(0), shape.Rounds), new Jump(0, 16)] };
         var body = new Block(16) { Statements = [
             new Phi(16, to, [Destination, to2]), new Phi(16, from, [Source, from2]), new Phi(16, left, [V(0), left2]),
-            new Define(17, to2, Plus(to, (long)shape.DestinationStep)),
+            new Define(17, to2, Plus(to, (long)moved)),
             new Define(18, first, new Load(Plus(from, shape.ReadShift), 128)),
-            new Define(19, second, new Load(Plus(from, 16), 128)),
-            new Define(20, from2, Plus(from, 32)),
-            new Store(21, Plus(to2, -(long)shape.DestinationStep), shape.Changed ? new Binary(BinOp.Xor, new Use(first, 128), new Use(second, 128), 128) : new Use(first, 128)),
-            new Store(22, Plus(to2, shape.SecondOffset - (long)shape.DestinationStep), new Use(second, 128)),
+            new Define(19, second, new Load(Plus(shape.OtherSource ? other : from, shape.SecondOffset), 128)),
+            new Define(20, from2, Plus(from, (long)read)),
+            new Store(21, Plus(to2, -(long)moved), shape.Changed ? new Binary(BinOp.Xor, new Use(first, 128), new Use(second, 128), 128) : new Use(first, 128)),
+            new Store(22, shape.OtherDestination ? Plus(other, shape.SecondOffset) : Plus(to2, shape.SecondOffset - (long)moved), new Use(second, 128)),
             new Define(23, left2, new Binary(BinOp.Sub, new Use(left, 64), Expr.C(1, 64), 64)),
             new Branch(24, new Compare(Cond.Ne, new Use(left2, 64), Expr.C(0, 64)), 16, 32)] };
+        for (var i = shape.Extra - 1; i >= 0; i--) body.Statements.Insert(9, new Store(22, Plus(to2, 32 + 16 * i - (long)moved), new Load(Plus(from, 32 + 16 * i), 128)));
+        if (shape.ExtraLoad) body.Statements.Insert(9, new Define(22, V(11), new Load(Plus(from, 0), 64)));
+        if (shape.OtherDestination || shape.OtherSource)
+        {
+            body.Statements.Insert(3, new Define(17, other2, Plus(other, 32)));
+            body.Statements.Insert(0, new Phi(16, other, [Count, other2]));
+        }
         if (shape.Calls) body.Statements.Insert(3, new Call(16, CallKind.Direct, Expr.C(0x40, 64)));
         var exit = new Block(32) { Statements = [new Store(32, new FrameAddress(-16), new Use(to2, 64)), new Store(33, new FrameAddress(-8), new Use(from2, 64)), new Return(34)] };
         var blocks = new List<Block> { entry, body, exit };
         MachineFunction.AddEdge(entry, body); MachineFunction.AddEdge(body, body); MachineFunction.AddEdge(body, exit);
+        body.IsLandingPad = shape.Landing;
+        if (shape.ExitHandles) MachineFunction.AttachHandler(body, exit);
         if (shape.Protected)
         {
             var handler = new Block(48) { IsLandingPad = true, Statements = [new Return(48)] };
