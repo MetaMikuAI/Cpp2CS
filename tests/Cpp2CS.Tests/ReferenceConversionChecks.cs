@@ -55,6 +55,29 @@ internal static class ReferenceConversionChecks
         };
     }
 
+    /// <summary>对象引用用作没有引用约束的 T：空值取 default(T)，类型测试的结果转换成同一个 T 不会失败。</summary>
+    private static void ParameterPositions(Assertions check, ManagedTypes types, GenericParameterRef parameter, TypeRef objectType)
+    {
+        var held = new LocalValue(new Variable(Storage.Temp(0), 1), objectType, 64);
+        ManagedValue? As(ManagedValue value) => Cpp2CS.Recovery.Inlining.RegionProver.AsParameter(value, parameter, types);
+        check.True(As(held) is ChoiceValue { Condition: ComparisonValue { Condition: Cond.Ne }, True: UnboxValue, False: ComposedValue { Leaves.Count: 0 } } && As(new ConstantValue(0, objectType, 64)) is ComposedValue { Leaves.Count: 0 },
+            "证明写回时，对象引用在 T 的位置为空则取 default(T)");
+        check.True(As(new ChoiceValue(new ConstantValue(1, types.Boolean, 1), held, new ConstantValue(0, objectType, 64), objectType, 64)) is ChoiceValue { Type: GenericParameterRef, True: ChoiceValue, False: ComposedValue }
+            && As(new CheckedCastValue(held, objectType)) is null, "条件选择的各路分别转换；两次求值不一定相同的值写不出");
+
+        var terms = new Cpp2CS.Recovery.Inlining.TermTable(types);
+        var source = terms.Atom(Cpp2CS.Recovery.Inlining.AtomKind.Argument, 0, 64, false);
+        var other = new GenericParameterRef("U", true, 1);
+        var tested = terms.Operation(Cpp2CS.Recovery.Inlining.OpCode.IsInst, 0, 64, parameter, source);
+        Cpp2CS.Recovery.Inlining.Term Fails(TypeRef target, Cpp2CS.Recovery.Inlining.Term value, int aux = 0) => terms.Operation(Cpp2CS.Recovery.Inlining.OpCode.CastFails, aux, 1, target, value);
+        check.True(Fails(parameter, tested) is { IsConstant: true, Bits: 0 } && !Fails(other, tested).IsConstant && !Fails(parameter, source).IsConstant && !Fails(parameter, tested, aux: 1).IsConstant,
+            "isinst T 的结果再转换成 T 不会失败；转换成别的类型、没有测试过的值、数组存储检查仍可能失败");
+        var zero = terms.Constant(0, 64);
+        var (present, absent) = (terms.Compare(Cond.Ne, tested, zero), terms.Compare(Cond.Eq, tested, zero));
+        check.True(ReferenceEquals(terms.Choice(present, tested, zero, 64), tested) && ReferenceEquals(terms.Choice(absent, zero, tested, 64), tested)
+            && !ReferenceEquals(terms.Choice(terms.Compare(Cond.Ne, source, zero), tested, zero, 64), tested), "测试结果为空时取 default(T) 与测试结果本身是同一个项；按别的条件取舍时不是");
+    }
+
     private sealed class Fixture
     {
         public required ProgramModel Model { get; init; }
@@ -198,15 +221,19 @@ internal static class ReferenceConversionChecks
 
         // 类型测试的结果保留为对象引用：直接与 null 比较，不拆箱。拆箱再与 default(T) 比较时，值类型实例的 0 会被当成不匹配，null 会抛出。
         check.True(objectType.Equals(Cpp2CS.Recovery.Runtime.RuntimeOps.BoxedResult(tUnconstrained, fixture.Types))
-            && objectType.Equals(Cpp2CS.Recovery.Runtime.RuntimeOps.BoxedResult(new GenericParameterRef("T", true, 0) { Parameter = fixture.ClassConstrained }, fixture.Types))
             && objectType.Equals(Cpp2CS.Recovery.Runtime.RuntimeOps.BoxedResult(intType, fixture.Types)), "对类型形参与值类型的 isinst 结果保留为 object");
         check.True(Cpp2CS.Recovery.Runtime.RuntimeOps.BoxedResult(derivedType, fixture.Types) is null, "对具体引用类型的 isinst 结果就是该类型");
+        check.True(Cpp2CS.Recovery.Runtime.RuntimeOps.BoxedResult(new GenericParameterRef("T", true, 0) { Parameter = fixture.ClassConstrained }, fixture.Types) is null,
+            "约束为引用类型的 T 没有值类型的实例，isinst 结果仍是 T");
+        ParameterPositions(check, fixture.Types, tUnconstrained, objectType);
         var isT = fixture.Methods["ObjectIsT"];
         var isTIl = Emit(isT, Body(isT, new ManagedReturn(0, new ComparisonValue(Cond.Ne,
             new IsInstValue(new ArgumentValue(0, objectType, 64), tUnconstrained, objectType), new ConstantValue(0, objectType, 64), booleanType))));
         check.True(isTIl.Any(i => i.OpCode == OpCodes.Isinst) && isTIl.Any(i => i.OpCode == OpCodes.Ldnull) && isTIl.All(i => i.OpCode != OpCodes.Unbox_Any && i.OpCode != OpCodes.Initobj),
             "x is T 写出 isinst T 与 null 比较，不拆箱");
         positive.Add(isT);
+        check.True(new BodyValidation(fixture.Types, EmissionPolicy.Recovered, new MethodRef(asT, [], [])).Check(Body(asT, new ManagedReturn(0, new IsInstValue(new ArgumentValue(0, objectType, 64), new GenericParameterRef("T", true, 0)))), true)
+            is { Kind: EmissionProblemKind.Unsupported }, "没有保留对象引用的 isinst T 会在写出时立即拆箱，不接受");
 
         var same = fixture.Methods["Same"];
         var sameIl = Emit(same, Body(same, new ManagedReturn(0, new ArgumentValue(0, tUnconstrained, 64))));
@@ -240,7 +267,7 @@ internal static class ReferenceConversionChecks
         check.True(structObjectIl.All(i => i.OpCode != OpCodes.Box), "具体结构体到 object 不由泛型装箱规则补 box");
         negative.Add((structToObject, "具体结构体到引用位置缺少装箱"));
 
-        // 第 4 类：null / 0 到泛型参数 T 写出 default(T)（initobj T），比较中也是；普通引用保持 ldnull。
+        // 第 4 类：null / 0 到泛型参数 T 写出 default(T)（initobj T）；普通引用保持 ldnull。
         var defaultT = fixture.Methods["DefaultT"];
         var defaultIl = Emit(defaultT, Body(defaultT, new ManagedReturn(0, new ConstantValue(0, objectType, 64))));
         check.True(defaultIl.Any(i => i.OpCode == OpCodes.Initobj && i.Operand is Mono.Cecil.GenericParameter), "null 返回泛型参数 T 写出 initobj T");
@@ -250,9 +277,14 @@ internal static class ReferenceConversionChecks
         var isDefault = fixture.Methods["IsDefault"];
         var isDefaultIl = Emit(isDefault, Body(isDefault, new ManagedReturn(0,
             new ComparisonValue(Cond.Eq, new ArgumentValue(0, tUnconstrained, 64), new ConstantValue(0, objectType, 64), booleanType))));
-        check.True(isDefaultIl.Any(i => i.OpCode == OpCodes.Initobj && i.Operand is Mono.Cecil.GenericParameter), "泛型参数与 null 比较写出 default(T)");
-        check.True(isDefaultIl.All(i => i.OpCode != OpCodes.Ldnull), "泛型参数与 null 比较不写 ldnull");
+        // 引用共享的代码里 T 与零比较就是判空：源码只能写 x == null，装箱后比较。写成与 default(T) 比较时，值类型实例的全零值会被当成空。
+        check.True(isDefaultIl.Any(i => i.OpCode == OpCodes.Box && i.Operand is Mono.Cecil.GenericParameter) && isDefaultIl.Any(i => i.OpCode == OpCodes.Ldnull)
+            && isDefaultIl.All(i => i.OpCode != OpCodes.Initobj), "泛型参数与 null 比较：装箱后与 null 比较，不与 default(T) 比较");
         positive.Add(isDefault);
+        var scalarT = tUnconstrained with { Binding = new(NativeBindingKind.Scalar, intType) };
+        var scalarIl = Emit(isDefault, Body(isDefault, new ManagedReturn(0,
+            new ComparisonValue(Cond.Eq, new ArgumentValue(0, scalarT, 32), new ConstantValue(0, intType, 32), booleanType))));
+        check.True(scalarIl.Any(i => i.OpCode == OpCodes.Initobj) && scalarIl.All(i => i.OpCode != OpCodes.Ldnull), "反例：原生实例就是标量时按值比较");
 
         var nullObject = fixture.Methods["NullObject"];
         var nullObjIl = Emit(nullObject, Body(nullObject, new ManagedReturn(0, new ConstantValue(0, objectType, 64))));

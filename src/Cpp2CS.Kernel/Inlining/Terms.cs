@@ -352,6 +352,8 @@ internal sealed class TermTable
     public Term Operation(OpCode op, int aux, int width, object? extra, params Term[] args) =>
         // null 的类型转换与数组存储永远成立。
         op == OpCode.CastFails && args[^1] is { IsConstant: true, Bits: 0 } ? False
+        // isinst T 的结果是 null 或 T 的实例，再转换成 T 不会失败。
+        : op == OpCode.CastFails && aux == 0 && args is [var subject] && subject.IsOp(OpCode.IsInst) && extra is TypeRef target && target.Equals(subject.Key) ? False
         : InternMany(TermKind.Operation, (byte)op, aux, width, extra, args, op is OpCode.Compare or OpCode.Not or OpCode.And or OpCode.Or or OpCode.ToBit or OpCode.CastFails or OpCode.UnboxFails or OpCode.DivOverflow);
 
     private static bool Commutative(BinOp op) => op is BinOp.Add or BinOp.Mul or BinOp.And or BinOp.Or or BinOp.Xor
@@ -512,6 +514,10 @@ internal sealed class TermTable
         if (condition.IsOp(OpCode.Not)) return Choice(condition.Args[0], b, a, width);
         if (a.IsConstant && b.IsConstant && a.Bits == 1 && b.Bits == 0) return Widen(condition, width);
         if (a.IsConstant && b.IsConstant && a.Bits == 0 && b.Bits == 1) return Widen(Not(condition), width);
+        // 类型测试的结果为空时取 default(T)：引用共享的代码里就是测试结果本身。写回时按 T 的位置重新分开（见 Reify）。
+        if (Tested(a, Cond.Ne) && b is { IsConstant: true, Bits: 0 }) return a;
+        if (Tested(b, Cond.Eq) && a is { IsConstant: true, Bits: 0 }) return b;
+        bool Tested(Term value, Cond cond) => value.IsOp(OpCode.IsInst) && ReferenceEquals(condition, Compare(cond, value, Constant(0, value.Width)));
         if (width == 1 && b.IsConstant && b.Bits == 0) return And(condition, a);
         if (width == 1 && a.IsConstant && a.Bits == 1) return Or(condition, b);
         return Intern(TermKind.Operation, (byte)OpCode.Choice, 0, width, null, [condition, a, b], a.Bit && b.Bit);

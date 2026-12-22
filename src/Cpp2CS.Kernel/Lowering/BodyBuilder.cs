@@ -45,6 +45,7 @@ internal sealed partial class BodyBuilder
     private EffectAnalysis effects = null!;
     private IReadOnlyList<Block> order = [];
     private Block? currentBlock;
+    private int currentIndex;
     private int nextLocal;
 
     private readonly InlineEvidence fields;
@@ -100,6 +101,7 @@ internal sealed partial class BodyBuilder
             for (var i = 0; i < block.Statements.Count && exit is null; i++)
             {
                 var count = output.Count;
+                currentIndex = i;
                 exit = Lower(block, i, output);
                 if (sites is null) continue;
                 var site = block.Statements[i].Address;

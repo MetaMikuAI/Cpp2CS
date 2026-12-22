@@ -95,6 +95,25 @@ public sealed partial class TypeOracle
         }
     }
 
+    /// <summary>到 block 的第 index 条语句之前，支配它的条件分支或“为空则抛出”的检查已经判定 value 不为零。</summary>
+    public bool NonNullAt(Sym value, Block block, int index)
+    {
+        var zero = values.Syms.Const(0, value.Width);
+        var (present, absent) = (values.Syms.Compare(Cond.Ne, value, zero), values.Syms.Compare(Cond.Eq, value, zero));
+        if (Known(present, block) == true || Known(absent, block) == false) return true;
+        viewDominators ??= Dominators.Compute(values.Function);
+        for (var current = block; ;)
+        {
+            var limit = ReferenceEquals(current, block) ? Math.Min(index, current.Statements.Count) : current.Statements.Count;
+            for (var i = 0; i < limit; i++)
+                if (current.Statements[i] is Call { Op.Kind: OpKind.ThrowIf } guard && values.Operands(guard).Skip(1).FirstOrDefault() is { } thrown
+                    && (Implied(thrown, false, present) == true || Implied(thrown, false, absent) == false)) return true;
+            var parent = viewDominators.Idom[current.Index];
+            if (parent < 0 || parent == current.Index) return false;
+            current = values.Function.Blocks[parent];
+        }
+    }
+
     /// <summary>由支配 block 的条件分支决定的 condition 真假；沿支配树找不到时为 null。</summary>
     private bool? Known(Sym condition, Block block)
     {

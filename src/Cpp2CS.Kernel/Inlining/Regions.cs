@@ -239,7 +239,14 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         public Term[] Formals { get; set; } = [];
         /// <summary>区域必须覆盖的语句（待证访问、待证构造的基类构造调用）；出口语句满足时须改写。</summary>
         public required Func<TracePoint, bool> Anchor { get; init; }
+        /// <summary>已求出的出口时刻，按求解器的绑定版本区分。</summary>
+        public Dictionary<(Exit Exit, LocalValue? Result, int Version), Moment> Moments { get; } = [];
+        /// <summary>入口处各存储单元的内容（第一次查找时求出）。</summary>
+        public Dictionary<Term, List<CellHolder>>? Contents { get; set; }
     }
+
+    /// <summary>存储单元的一个叶子（Index 为负时是整个结构体），它在入口的内容各是 Contents 中的项。</summary>
+    private readonly record struct CellHolder(LocalValue Local, Leaf[] Leaves, Term?[] Contents, LeafAccess Fields, int Index);
 
     private static int FirstOp(Program program, ulong block, int index)
     {
@@ -471,6 +478,11 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         public LocalValue? ResultLocal { get; init; }
         /// <summary>此刻持有某个值的局部。</summary>
         public required Dictionary<Term, ManagedValue> Locals { get; init; }
+        /// <summary>
+        /// 此刻的存储单元（结构体局部）也持有它们在入口的内容，由 HeldByCell 按需查找，排在 Locals 之后；为空时不使用单元。
+        /// 单元是否仍是入口的内容以这里的状态为准（调用前就是入口状态）。
+        /// </summary>
+        public SideState? Cells { get; init; }
         /// <summary>可以写在调用之前的语句（只在调用前的时刻有）：值的写法需要先有语句时（对象初始化器）加在这里。</summary>
         public List<ManagedStatement>? Prelude { get; init; }
         /// <summary>调用前语句的地址。</summary>
@@ -481,7 +493,34 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
 
     private TypeRef FieldType(FieldRef field) => field.DeclaringType is DefinitionRef owner ? field.Field.Type.Substitute(owner.Arguments, []) : field.Field.Type;
 
-    private ManagedValue? Reify(Attempt attempt, Moment moment, Term term, TypeRef? want)
+    private ManagedValue? Reify(Attempt attempt, Moment moment, Term term, TypeRef? want) =>
+        ReifyTerm(attempt, moment, term, want) is not { } value ? null
+        // 已转成 T 的类型测试结果分不出“类型不符”和 default(T)：不能再当作对象引用使用。
+        : want is not GenericParameterRef && value.Type is GenericParameterRef { IsReferenceConstrained: false } && term.IsOp(OpCode.IsInst) ? null
+        : want is GenericParameterRef { IsReferenceConstrained: false } parameter && value.Type is not GenericParameterRef && ManagedTypes.IsReferenceType(value.Type) ? AsParameter(value, parameter, types)
+        : value;
+
+    /// <summary>
+    /// 对象引用写在没有引用约束的 T 的位置：引用共享的代码里 T 的空值与 default(T) 是同一个项，写出的定义同样由值类型的实例执行，
+    /// 对空引用拆箱会抛出，因此空值取 default(T)。值要求两次求值相同；不是局部或对它们的类型测试时写不出。
+    /// </summary>
+    internal static ManagedValue? AsParameter(ManagedValue value, GenericParameterRef parameter, ManagedTypes types)
+    {
+        var width = types.ValueWidth(parameter);
+        switch (value)
+        {
+            case ConstantValue { Bits: 0 }:
+                return new ComposedValue(parameter, []);
+            case ChoiceValue choice:
+                return AsParameter(choice.True, parameter, types) is { } yes && AsParameter(choice.False, parameter, types) is { } no ? new ChoiceValue(choice.Condition, yes, no, parameter, width) : null;
+            case LocalValue or ArgumentValue or IsInstValue { Operand: LocalValue or ArgumentValue }:
+                return new ChoiceValue(new ComparisonValue(Cond.Ne, value, new ConstantValue(0, value.Type, 64), types.Boolean), new UnboxValue(value, parameter, width), new ComposedValue(parameter, []), parameter, width);
+            default:
+                return null;
+        }
+    }
+
+    private ManagedValue? ReifyTerm(Attempt attempt, Moment moment, Term term, TypeRef? want)
     {
         var terms = attempt.Terms;
         // 常量写成常量本身：返回常量的路径上同值的常量不一定是返回值（各路径的写法由 Expression 合并）。
@@ -515,7 +554,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         if (term.Kind == TermKind.Tuple)
             for (var i = 1; i < attempt.Entry.Arguments.Length; i++)
                 if (ReferenceEquals(attempt.Entry.Arguments[i], term)) return ArgumentRoot(attempt, i - 1);
-        if (moment.Locals.TryGetValue(term, out var held)) return held;
+        if (moment.Locals.TryGetValue(term, out var held) || (held = HeldByCell(attempt, moment, term)) is not null) return held;
         switch (term.Kind)
         {
             case TermKind.Constant:
@@ -602,7 +641,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
                     return new ChoiceValue(c, t, f, t.Type, term.Width);
                 }
             case OpCode.IsInst:
-                return Sub(0) is { } o ? new IsInstValue(o, (TypeRef)term.Key!) : null;
+                return Sub(0) is { } o ? new IsInstValue(o, (TypeRef)term.Key!, Runtime.RuntimeOps.BoxedResult((TypeRef)term.Key!, types)) : null;
             default:
                 return null;
         }
@@ -971,48 +1010,88 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         var locals = new Dictionary<Term, ManagedValue>(ReferenceEqualityComparer.Instance);
         foreach (var (variable, term) in attempt.Entry.Evaluated)
             if (attempt.Caller.LocalOf(variable) is { } local && !attempt.Caller.Cells.Contains(variable)) Hold(attempt, locals, term, local);
-        HoldCells(attempt, locals, null);
-        return new Moment { Heap = attempt.Entry.Heap, Locals = locals };
+        return new Moment { Heap = attempt.Entry.Heap, Locals = locals, Cells = attempt.Entry.Heap };
     }
 
     /// <summary>
-    /// 结构体局部（存储单元）在入口的各叶子内容也由局部写出：叶子是局部的字段。调用后只在区域内没有改写这个单元时成立（exit 给出时核对）。
+    /// 结构体局部（存储单元）在入口的各叶子内容也由局部写出：叶子是局部的字段，全部叶子合起来是局部本身（全是常量的值照常写成常量）。
+    /// 调用后只在区域内没有改写这个单元时成立。大结构体的叶子很多而用到的很少，因此先按内容查，查到再核对此刻的内容。
     /// </summary>
-    private void HoldCells(Attempt attempt, Dictionary<Term, ManagedValue> locals, Exit? exit)
+    private ManagedValue? HeldByCell(Attempt attempt, Moment moment, Term term)
     {
-        var interpreter = attempt.Interpreter;
+        if (moment.Cells is not { } now) return null;
+        attempt.Contents ??= CellContents(attempt);
+        if (!attempt.Contents.TryGetValue(term, out var holders)) return null;
+        bool Unchanged(CellHolder holder, int leaf) => ReferenceEquals(now, attempt.Entry.Heap)
+            || ReferenceEquals(attempt.Interpreter.ReadScalar(now, attempt.Terms.CellRoot(0, holder.Local.Variable, holder.Leaves[leaf].Path), holder.Leaves[leaf], false), holder.Contents[leaf]);
+        foreach (var holder in holders)
+        {
+            if (holder.Index >= 0)
+            {
+                if (Unchanged(holder, holder.Index) && holder.Fields.Get(holder.Index, holder.Leaves[holder.Index]) is { } field) return field;
+            }
+            else if (Enumerable.Range(0, holder.Leaves.Length).All(i => Unchanged(holder, i))) return holder.Local;
+        }
+        return null;
+    }
+
+    private Dictionary<Term, List<CellHolder>> CellContents(Attempt attempt)
+    {
+        var found = new Dictionary<Term, List<CellHolder>>(ReferenceEqualityComparer.Instance);
+        void Add(Term content, CellHolder holder)
+        {
+            if (!found.TryGetValue(content, out var holders)) found[content] = holders = [];
+            holders.Add(holder);
+        }
         foreach (var variable in attempt.Caller.Cells)
         {
-            if (attempt.Caller.LocalOf(variable) is not { } local || local.Type is not DefinitionRef structure || !interpreter.IsStruct(structure)) continue;
-            var leaves = interpreter.Leaves(structure);
-            var contents = new Term[leaves.Length];
-            var whole = true;
+            if (attempt.Caller.LocalOf(variable) is not { } local || local.Type is not DefinitionRef structure || !attempt.Interpreter.IsStruct(structure)) continue;
+            var leaves = attempt.Interpreter.Leaves(structure);
+            var contents = new Term?[leaves.Length];
+            var fields = LeafFields(local, structure, leaves.Length);
             for (var i = 0; i < leaves.Length; i++)
             {
-                var leaf = leaves[i];
-                var location = attempt.Terms.CellRoot(0, variable, leaf.Path);
-                var content = interpreter.ReadScalar(attempt.Entry.Heap, location, leaf, false);
-                if (content is null || exit is not null && !ReferenceEquals(interpreter.ReadScalar(Snapshot(exit.Point), location, leaf, false), content))
-                {
-                    whole = false;
-                    continue;
-                }
-                contents[i] = content;
-                if (!content.IsConstant && leaf.Path.Count > 0 && Chain(local, leaf.Path.Fields) is { } field) locals.TryAdd(content, field);
+                contents[i] = attempt.Interpreter.ReadScalar(attempt.Entry.Heap, attempt.Terms.CellRoot(0, variable, leaves[i].Path), leaves[i], false);
+                if (contents[i] is { IsConstant: false } content && leaves[i].Path.Count > 0) Add(content, new(local, leaves, contents, fields, i));
             }
-            // 整个结构体值也是这个局部（全是常量的值照常写成常量）。
-            if (whole && leaves.Length > 0 && leaves[0].Path.Count > 0 && contents.Any(c => !c.IsConstant)) locals.TryAdd(attempt.Terms.Tuple(structure, contents), local);
+            if (leaves.Length > 0 && leaves[0].Path.Count > 0 && contents.All(c => c is not null) && contents.Any(c => !c!.IsConstant))
+                Add(attempt.Terms.Tuple(structure, contents!), new(local, leaves, contents, fields, -1));
         }
+        return found;
     }
 
     /// <summary>局部持有的值：标量就是局部；结构体局部的各叶子是局部的字段（不重读局部的来源，重读会带来原代码没有的隐式抛出）。</summary>
     private void Hold(Attempt attempt, Dictionary<Term, ManagedValue> locals, Term term, LocalValue local)
     {
-        locals.TryAdd(term, local);
+        // 类型测试的结果优先由保留为对象引用的局部给出。
+        if (term.IsOp(OpCode.IsInst) && local.Type is not GenericParameterRef && locals.TryGetValue(term, out var held) && held.Type is GenericParameterRef) locals[term] = local;
+        else locals.TryAdd(term, local);
         if (term.Kind != TermKind.Tuple || term.Key is not DefinitionRef structure) return;
         var leaves = attempt.Interpreter.Leaves(structure);
+        var fields = LeafFields(local, structure, leaves.Length);
         for (var i = 0; i < leaves.Length && i < term.Args.Length; i++)
-            if (!term.Args[i].IsConstant && leaves[i].Path.Count > 0 && Chain(local, leaves[i].Path.Fields) is { } field) locals.TryAdd(term.Args[i], field);
+            if (!term.Args[i].IsConstant && leaves[i].Path.Count > 0 && !locals.ContainsKey(term.Args[i]) && fields.Get(i, leaves[i]) is { } field) locals.Add(term.Args[i], field);
+    }
+
+    /// <summary>
+    /// 结构体局部的各叶子写成的字段访问。它只取决于局部、结构体类型和调用方的访问权限，与证明的状态无关：
+    /// 大结构体有上百个叶子，同一个调用方要尝试上千次，因此按需求出后一直复用。
+    /// </summary>
+    private LeafAccess LeafFields(LocalValue local, DefinitionRef structure, int count) =>
+        leafFields.TryGetValue((local, structure), out var known) ? known : leafFields[(local, structure)] = new(this, local, count);
+
+    private readonly Dictionary<(LocalValue, DefinitionRef), LeafAccess> leafFields = [];
+
+    private sealed class LeafAccess(RegionProver prover, LocalValue local, int count)
+    {
+        private readonly ManagedValue?[] values = new ManagedValue?[count];
+        private readonly bool[] resolved = new bool[count];
+
+        public ManagedValue? Get(int index, Leaf leaf)
+        {
+            if (!resolved[index]) (resolved[index], values[index]) = (true, prover.Chain(local, leaf.Path.Fields));
+            return values[index];
+        }
     }
 
     private ManagedBody? Synthesize(Attempt attempt, Exit[] chosen, Plan plan, out string form, out string? failure)
@@ -1164,7 +1243,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             var synthetic = attempt.Terms.Atom(AtomKind.Result, new object(), result.Width, types.Kind(returnType) == TypeKind.Bool);
             var term = branch(synthetic);
             var held = new Dictionary<Term, ManagedValue>(ReferenceEqualityComparer.Instance) { [synthetic] = result };
-            if (term.IsConstant || Reify(attempt, After(attempt, chosen[0], result) with { Locals = held }, term, types.Boolean) is not { } written)
+            if (term.IsConstant || Reify(attempt, After(attempt, chosen[0], result) with { Locals = held, Cells = null }, term, types.Boolean) is not { } written)
             { failure = $"分派条件不能写成调用后的值（{term}）"; return null; }
             statements.Add(new ManagedBranch(at, written, edges[0], edges[1]));
         }
@@ -1176,13 +1255,12 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             var held = new Dictionary<Term, ManagedValue>(ReferenceEqualityComparer.Instance);
             foreach (var (variable, term) in attempt.Entry.Evaluated)
                 if (caller.LocalOf(variable) is { } local && !caller.Cells.Contains(variable) && !assigned.Contains(variable)) Hold(attempt, held, term, local);
-            HoldCells(attempt, held, null);
             ManagedValue? written = null;
             foreach (var exit in chosen)
             {
                 var term = attempt.Solver.Apply(condition(exit));
                 if (term.IsConstant) continue;
-                if (Reify(attempt, After(attempt, exit, result) with { Locals = held }, term, types.Boolean) is not { } value) { failure = $"分派条件不能写成调用后的值（{term}）"; return null; }
+                if (Reify(attempt, After(attempt, exit, result) with { Locals = held, Cells = attempt.Entry.Heap }, term, types.Boolean) is not { } value) { failure = $"分派条件不能写成调用后的值（{term}）"; return null; }
                 if (written is null) written = value;
                 else if (!Cpp2CS.Managed.ManagedStructure.Value(written, value)) { failure = "分派条件在各路径上的写法不同"; return null; }
             }
@@ -1209,19 +1287,26 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
     /// <summary>调用后的时刻：模板在这条路径上的最终堆、返回值与未在区域内改写的局部。</summary>
     private Moment After(Attempt attempt, Exit exit, LocalValue? result)
     {
+        // 一个出口要为每个活跃的局部和每处写入各用一次；绑定没有变化时是同一个时刻。
+        var key = (exit, result, attempt.Solver.Version);
+        if (!attempt.Moments.TryGetValue(key, out var known)) attempt.Moments[key] = known = AfterExit(attempt, exit, result);
+        return known;
+    }
+
+    private Moment AfterExit(Attempt attempt, Exit exit, LocalValue? result)
+    {
         var locals = new Dictionary<Term, ManagedValue>(ReferenceEqualityComparer.Instance);
         foreach (var (variable, term) in attempt.Entry.Evaluated)
             if (attempt.Caller.LocalOf(variable) is { } local && !attempt.Caller.Cells.Contains(variable)
                 && (!exit.Point.Env.TryGetValue(variable, out var now) || ReferenceEquals(now, term)))
                 Hold(attempt, locals, term, local);
-        HoldCells(attempt, locals, exit);
         if (attempt.Candidate is { Kind: ReplacementKind.Construct, Constructed: { } constructed } && exit.Point.Env.TryGetValue(constructed.Variable, out var created))
             locals[created] = constructed;
         return new Moment
         {
             Heap = Applied(attempt.Solver, exit.Path.Path.A),
             Result = exit.Returned is { } r ? attempt.Solver.Apply(Joint.MapCells(attempt.Terms, exit.Path.Path.CellMap, r)) : null,
-            ResultLocal = result, Locals = locals,
+            ResultLocal = result, Locals = locals, Cells = Snapshot(exit.Point),
             CallerExtraWrites = ImmutableList.CreateRange(OwnWrites(attempt, exit)),
         };
     }
@@ -1330,22 +1415,20 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         foreach (var exit in group)
         {
             Term now;
-            if (caller.Cells.Contains(variable))
+            var cellRoot = caller.Cells.Contains(variable) ? attempt.Terms.CellRoot(0, variable, FieldPath.Empty) : null;
+            if (cellRoot is not null)
             {
-                var cellRoot = attempt.Terms.CellRoot(0, variable, FieldPath.Empty);
                 if (attempt.Interpreter.ReadValue(Snapshot(exit.Point), cellRoot, local.Type, false) is not { } content)
                 { failure = $"局部 {variable} 的内容不可判定"; return default; }
                 now = content;
-                if (!exit.Path.Path.CellMapInverse.ContainsKey(cellRoot))
-                {
-                    var template = Applied(attempt.Solver, exit.Path.Path.A);
-                    if (attempt.Interpreter.ReadValue(template, cellRoot, local.Type, false) is { } produced
-                        && ReferenceEquals(attempt.Solver.Fold(exit.Path.Path.Phi, produced), attempt.Solver.Fold(exit.Path.Path.Phi, now)))
-                        continue;
-                }
             }
             else now = exit.Point.Env.TryGetValue(variable, out var assigned) ? assigned : entryValue;
             if (ReferenceEquals(now, entryValue) && !changed) continue;
+            // 模板自己写出的单元内容不用再写。
+            if (cellRoot is not null && !exit.Path.Path.CellMapInverse.ContainsKey(cellRoot)
+                && attempt.Interpreter.ReadValue(After(attempt, exit, result).Heap, cellRoot, local.Type, false) is { } produced
+                && ReferenceEquals(attempt.Solver.Fold(exit.Path.Path.Phi, produced), attempt.Solver.Fold(exit.Path.Path.Phi, now)))
+                continue;
             changed = true;
             if (Reify(attempt, After(attempt, exit, result), now, local.Type) is not { } value)
             {

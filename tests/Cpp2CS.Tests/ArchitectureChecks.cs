@@ -65,6 +65,7 @@ internal static class ArchitectureChecks
         PlatformInvokePublicationChecks.Run(checks, facts, binary, metadata);
         ControlFlowChecks.Run(checks, types);
         StackBoxes(checks, facts, types);
+        TypeTestResults(checks, facts, types);
         ExceptionStacks(checks, facts);
         FieldAvailability(checks, types);
         PartialScalarCells(checks, facts, types);
@@ -2060,6 +2061,69 @@ internal static class ArchitectureChecks
         var staticField = new StaticFieldValue(new(field, ownerType), ownerType, 64);
         check.True(!ManagedEffects.Value(staticField).CanDiscard && ManagedEffects.Value(staticField).InvalidatesMemory,
             "静态读取的类初始化不能在内联证明中丢弃");
+    }
+
+    /// <summary>
+    /// 引用共享的代码里 default(T) 是空指针，与类型测试失败的结果同为 0；写出的定义同样由值类型的实例执行，空值在 T 的位置上取 default(T)，不能拆箱。
+    /// </summary>
+    private static void TypeTestResults(Assertions check, ProgramFacts facts, ManagedTypes types)
+    {
+        var abi = new ManagedAbi(facts.Layouts, facts.RuntimeLayout);
+        var shapes = new CallShapes(facts, abi, (_, _) => false);
+        ManagedValue? Returned(string form, bool constrained = false)
+        {
+            var owner = Type("TypeTestResults", 830);
+            var definition = Method(owner, "Get", 830, MethodAttributes.Public | MethodAttributes.Static);
+            var declared = new GenericParameterDef { Name = "T", Position = 0, Attributes = constrained ? GenericParameterAttributes.ReferenceTypeConstraint : 0 };
+            var parameter = new GenericParameterRef("T", true, 0) { Parameter = declared, Binding = new(NativeBindingKind.Reference) };
+            definition.GenericParameters = [declared];
+            definition.Parameters = [new("source", types.Object, 0, null, false)];
+            definition.ReturnType = new GenericParameterRef("T", true, 0) { Parameter = declared };
+            var method = new MethodRef(definition, [], [parameter]);
+            var (cast, zero, merged) = (new Variable(Storage.Gpr(2), 1), new Variable(Storage.Gpr(2), 2), new Variable(Storage.Gpr(2), 3));
+            var test = new Call(0, CallKind.Direct, Expr.C(0, 64))
+            {
+                Op = new(OpKind.IsInst, parameter), Arguments = [new Use(new Variable(abi.Convention.IntegerArguments[0], 0), 64)], Results = [Storage.Gpr(2)], Defines = [cast],
+            };
+            Return Give(ulong at, Expr value) => new(at) { Pieces = [new(0, value)] };
+            var isNull = new Compare(Cond.Eq, new Use(cast, 64), Expr.C(0, 64));
+            Block[] blocks;
+            if (form == "空则抛出")
+                blocks = [new(0) { Statements = [test, new Call(2, CallKind.Direct, Expr.C(0, 64)) { Op = new(OpKind.ThrowIf, "System.InvalidCastException"), Arguments = [isNull] }, Give(4, new Use(cast, 64))] }];
+            else if (form == "直接返回") blocks = [new(0) { Statements = [test, Give(4, new Use(cast, 64))] }];
+            else if (form == "选择") blocks = [new(0) { Statements = [test, Give(4, new Select(new Compare(Cond.Ult, new Use(new Variable(abi.Convention.IntegerArguments[0], 0), 64), Expr.C(64, 64)), Expr.C(0, 64), new Use(cast, 64), 64))] }];
+            else
+            {
+                var entry = new Block(0) { Statements = [test, new Branch(0, isNull, 8, 4)] };
+                var matched = new Block(4) { Statements = [form == "已判非空" ? Give(4, new Use(cast, 64)) : new Jump(4, 12)] };
+                var missed = new Block(8) { Statements = [new Define(8, zero, Expr.C(0, 64)), form == "已判非空" ? Give(8, new Use(zero, 64)) : new Jump(8, 12)] };
+                MachineFunction.AddEdge(entry, missed); MachineFunction.AddEdge(entry, matched);
+                blocks = [entry, matched, missed];
+                if (form == "合流")
+                {
+                    var end = new Block(12) { Statements = [new Phi(12, merged, [cast, zero]), Give(16, new Use(merged, 64))] };
+                    MachineFunction.AddEdge(matched, end); MachineFunction.AddEdge(missed, end);
+                    blocks = [.. blocks, end];
+                }
+            }
+            var function = new MachineFunction { Entry = 0, Range = new(0, 20, CodeRegion.Managed, default), Blocks = [.. blocks] };
+            function.Renumber();
+            var signature = abi.Machine(method, out _)!;
+            var environment = new MethodEnvironment(method, signature, shapes);
+            var values = ValueModel.Build(function, environment);
+            var oracle = new TypeOracle(types, facts, method, environment.Shape, values);
+            var analysis = new MethodAnalysis(method, 0, signature, function, new(), new([]), values) { Environment = environment };
+            var evidence = new InlineEvidence(types, method, _ => null);
+            var lowered = Cpp2CS.Recovery.Lowering.BodyBuilder.Build(analysis, oracle, new TypeUseAnalysis(analysis, oracle).Run(), evidence, new InlineProof(types, method, _ => null, evidence));
+            return lowered.Body?.Blocks.SelectMany(b => b.Statements).OfType<ManagedReturn>().FirstOrDefault(r => r.Address != 8)?.Value;
+        }
+        bool Defaulted(ManagedValue? value) => value is ChoiceValue { Condition: ComparisonValue { Condition: Cond.Ne, Right: ConstantValue { Bits: 0 } } condition, True: UnboxValue unboxed, False: ComposedValue { Leaves.Count: 0 } }
+            && condition.Left.Type.Equals(types.Object) && condition.Left == unboxed.Operand;
+        check.True(Defaulted(Returned("直接返回")) && Defaulted(Returned("合流")), "类型测试的结果、它与空值的合流用作 T：为空时取 default(T)");
+        check.True(Returned("选择") is ChoiceValue { Type: GenericParameterRef, True: ConstantValue { Bits: 0, Type: GenericParameterRef }, False: ChoiceValue { Type: GenericParameterRef } }, "条件选择的各路分别转成 T");
+        check.True(Returned("已判非空") is UnboxValue { Operand: LocalValue }, "支配这里的分支已判过非空：直接拆箱");
+        check.True(Returned("空则抛出") is UnboxValue { Operand: LocalValue }, "之前的检查为空时已抛出：直接拆箱");
+        check.True(Returned("直接返回", constrained: true) is LocalValue, "反例：约束为引用类型的 T 没有值类型的实例，结果原样使用");
     }
 
     private static void TypeUses(Assertions check, ProgramFacts facts, ManagedTypes types)

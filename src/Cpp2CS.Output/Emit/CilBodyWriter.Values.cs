@@ -333,8 +333,10 @@ internal sealed partial class CilBodyWriter
         var floating = c.Condition is Cond.FEq or Cond.FUne or Cond.FLt or Cond.FLe or Cond.FGt or Cond.FGe or Cond.FUlt or Cond.FUle or Cond.FUgt or Cond.FUge;
         if (c.Condition is Cond.Eq or Cond.Ne && (c.Left.Type is GenericParameterRef || c.Right.Type is GenericParameterRef))
         {
-            var leftGeneric = c.Left.Type as GenericParameterRef;
-            var rightGeneric = c.Right.Type as GenericParameterRef;
+            // 引用共享的代码里 T 与零、T 与 T 的比较是对象引用的比较：装箱后比较。值类型的实例不会为空，与 default(T) 比较会把全零的值当成空。
+            // 只有原生实例就是标量时才按值比较。
+            var leftGeneric = c.Left.Type is GenericParameterRef { NativeScalar: not null } leftScalar ? leftScalar : null;
+            var rightGeneric = c.Right.Type is GenericParameterRef { NativeScalar: not null } rightScalar ? rightScalar : null;
             TypeRef? common = null;
             if (leftGeneric is not null && (c.Right is ConstantValue { Bits: 0 } || c.Right.Type is GenericParameterRef equalLeft && equalLeft.Equals(leftGeneric)))
                 common = leftGeneric;

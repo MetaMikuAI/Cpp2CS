@@ -26,6 +26,14 @@ internal sealed partial class BodyBuilder
         if (oracle.AddressArm(sym, expected) is { } addressed) return new AddressValue(LocationValue(addressed, address, store: true));
         if (expected is DefinitionRef structure && types.Kind(expected) == TypeKind.Struct && sym is not ConcatSym && oracle.BitRepresentation(sym))
             return StructBits(sym, structure, address);
+        if (expected is GenericParameterRef { IsReferenceConstrained: false } parameter && NullStandsForDefault(sym) is { } typed
+            && View(sym, typed, address) is LocalValue held && held.Type.Equals(typed))
+        {
+            var unboxed = new UnboxValue(held, parameter, Width(parameter));
+            // 支配这里的分支已经判过非空时直接拆箱。
+            return currentOutput is not null && currentBlock is { } at && oracle.NonNullAt(sym, at, currentIndex) ? unboxed
+                : new ChoiceValue(new ComparisonValue(Cond.Ne, held, new ConstantValue(0, typed, 64), types.Boolean), unboxed, new ComposedValue(parameter, []), parameter, Width(parameter));
+        }
         if (sym is not LocalSym && locals.TryGetValue(sym, out var known)) return Coerce(known, expected, address);
         switch (sym)
         {
@@ -68,6 +76,10 @@ internal sealed partial class BodyBuilder
                     phis.Add(phi);
                     return Coerce(Local(phi, type), expected, address);
                 }
+            // 条件选择的一路是类型测试的结果时，各路分别转成 T：合成对象引用之后就分不出哪一路该取默认值。
+            case OpSym { Op.Kind: OperatorKind.Select, Args: [var condition, var first, var second] }
+                when expected is GenericParameterRef { IsReferenceConstrained: false } && (TypeTested(first, []) || TypeTested(second, [])):
+                return new ChoiceValue(View(condition, types.Boolean, address), View(first, expected, address), View(second, expected, address), expected, Width(expected));
             case OpSym op:
                 return Coerce(Operation(op, expected, address), expected, address);
             case SliceSym slice:
@@ -118,6 +130,30 @@ internal sealed partial class BodyBuilder
             return new ConversionValue(a < b ? (ManagedTypes.IsSigned(value.Type) ? ConvKind.SignExtend : ConvKind.ZeroExtend) : ConvKind.Truncate, value, expected, b);
         }
         return value;
+    }
+
+    /// <summary>
+    /// 类型测试的结果（以及它与空值的合流）保留为对象引用，用作没有引用约束的 T 时不能直接拆箱：引用共享的机器码里 default(T) 就是空指针，
+    /// 而写出的定义同样由值类型的实例执行，对空引用 unbox.any 会抛出。空值在 T 的位置上只能来自 default(T)。
+    /// 返回这个值的引用类型；不属于这种来源时为 null。
+    /// </summary>
+    private TypeRef? NullStandsForDefault(Sym sym)
+    {
+        sym = SymTable.Resolve(sym);
+        return sym is ResultSym or PhiSym && TypeTested(sym, []) && oracle.TypeOf(sym) is DefinitionRef type && ManagedTypes.IsReferenceType(type) ? type : null;
+    }
+
+    /// <summary>值是对没有引用约束的类型形参的类型测试结果，或在某条路径上是。</summary>
+    private bool TypeTested(Sym value, HashSet<Sym> seen)
+    {
+        value = SymTable.Resolve(value);
+        return value switch
+        {
+            ResultSym { Index: 0, Site: { Op.Kind: OpKind.IsInst } site } => oracle.ClassOperand(site) is GenericParameterRef { IsReferenceConstrained: false },
+            PhiSym phi => seen.Add(phi) && phi.Sources.Any(s => s is not null && TypeTested(s, seen)),
+            OpSym { Op.Kind: OperatorKind.Select, Args: [_, var first, var second] } => TypeTested(first, seen) || TypeTested(second, seen),
+            _ => false,
+        };
     }
 
     /// <summary>重复求值不改变结果也没有副作用的值：局部、参数以及它们的字段或解引用。</summary>

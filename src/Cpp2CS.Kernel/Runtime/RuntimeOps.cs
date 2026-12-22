@@ -102,10 +102,11 @@ public static class RuntimeOps
 
     /// <summary>
     /// isinst 的结果总是对象引用或 null：对值类型和类型形参保留为 object，在需要该类型的位置再显式拆箱。
-    /// 定义由引用类型的实例恢复时，类型形参带引用绑定，但写出的定义同样由值类型的实例执行，不能把结果直接当作 T。
+    /// 定义由引用类型的实例恢复时，类型形参带引用绑定，但写出的定义同样由值类型的实例执行，不能把结果直接当作 T；
+    /// 约束本身就限定为引用类型的形参没有值类型的实例，结果仍是 T，保留它的基类信息。
     /// </summary>
     internal static TypeRef? BoxedResult(TypeRef target, ManagedTypes types) =>
-        target is not GenericParameterRef && ManagedTypes.IsReferenceType(target) ? null : types.Object;
+        target is GenericParameterRef { IsReferenceConstrained: true } || target is not GenericParameterRef && ManagedTypes.IsReferenceType(target) ? null : types.Object;
 
     /// <summary>机器层上的类操作数：L2 写入的 Operand，否则为实参中的类元数据符号。</summary>
     public static TypeRef? ClassOperand(Call call) => call.Op?.Operand as TypeRef

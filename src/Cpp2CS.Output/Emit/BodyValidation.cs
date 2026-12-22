@@ -81,7 +81,12 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
             foreach (var value in values)
             {
                 foreach (var nested in ManagedValues.Walk(value))
+                {
+                    // 写出时会在 isinst 之后立即拆箱：类型不符时抛出，而不是得到 null。结果须先保留为对象引用。
+                    if (nested is IsInstValue { BoxedType: null, Target: GenericParameterRef { IsReferenceConstrained: false } } test)
+                        return new(EmissionProblemKind.Unsupported, $"对类型形参 {test.Target} 的类型测试没有保留对象引用");
                     if (AccessorProblem(nested, statement is ManagedStore s && ReferenceEquals(nested, s.Target)) is { } accessFailure) return accessFailure;
+                }
                 if (Problem(value) is { } problem)
                 {
                     if (diagnostics.Emit) diagnostics.Write("emit", statement.Address, $"  [写出问题] 0x{statement.Address:x} {statement}");
