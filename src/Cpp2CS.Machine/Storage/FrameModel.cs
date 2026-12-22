@@ -14,6 +14,8 @@ public readonly record struct ArgumentUse(int Size, MemoryAccess Access, bool Re
 public interface IFrameCallEffects
 {
     ArgumentUse Argument(Call call, int index);
+    /// <summary>调用如何使用经栈实参传入的指针，offset 是指针所在槽相对于 call.StackPointer 的偏移；签名没有说明这个位置时为 null。</summary>
+    ArgumentUse? StackPointerUse(Call call, long offset) => null;
     /// <summary>调用可能经已逃逸的地址写入。</summary>
     bool WritesEscaped(Call call);
     /// <summary>调用从栈上读取的实参字节数；未知时为 null。</summary>
@@ -131,7 +133,7 @@ public sealed class FrameModel
     internal bool ReadsDirectly(long offset, int bytes) =>
         function.Blocks.SelectMany(b => b.Statements).Any(s => ReadsDirectly(s, offset, bytes));
 
-    /// <summary>经寄存器实参间接读取的帧区间。大小未知时没有已知上界。</summary>
+    /// <summary>经寄存器或栈上的指针实参间接读取的帧区间。大小未知时没有已知上界。</summary>
     internal IEnumerable<(long Start, long End)> IndirectReads(Call call)
     {
         if (!ranges.TryGetValue(call.Site, out var used)) yield break;
@@ -544,20 +546,34 @@ public sealed class FrameModel
                     var targets = Unknown(call.Arguments[i]) ? [] : Targets(call.Arguments[i]);
                     if (targets.Count == 0) { Walk(call.Arguments[i], true); continue; }
                     var use = calls.Argument(call, i);
-                    if (!ranges.TryGetValue(call.Site, out var used)) ranges[call.Site] = used = [];
-                    foreach (var target in targets)
-                    {
-                        if (use.Retained) escaped.Add((target, use.Size < 0 ? null : use.Size));
-                        else if (use.Access != MemoryAccess.None) used.Add(new(target, use.Size, use.Access));
-                    }
+                    foreach (var target in targets) Pass(call, target, use);
                     Walk(call.Arguments[i], false);
                 }
+                foreach (var slot in held.Keys)
+                    if (StackPointerUse(call, slot) is { } passed)
+                        foreach (var target in Held(slot, call).Distinct()) Pass(call, target, passed);
                 break;
             default:
                 foreach (var operand in ExprMap.Operands(statement)) Walk(operand, true);
                 break;
         }
     }
+
+    /// <summary>帧地址作为指针实参传给调用：访问范围记在这次调用上，被保留的地址就此逃逸。</summary>
+    private void Pass(Call call, long target, ArgumentUse use)
+    {
+        if (target == UnknownOffset) escapedAll = true;
+        else if (use.Retained) escaped.Add((target, use.Size < 0 ? null : use.Size));
+        else if (use.Access != MemoryAccess.None)
+        {
+            if (!ranges.TryGetValue(call.Site, out var used)) ranges[call.Site] = used = [];
+            used.Add(new(target, use.Size, use.Access));
+        }
+    }
+
+    /// <summary>调用经帧槽 slot 收到的指针实参；槽不在它的栈实参区，或签名没有说明时为 null。</summary>
+    private ArgumentUse? StackPointerUse(Call call, long slot) =>
+        slot != UnknownOffset && ReadsOnStack(call, slot, 8) && Slot(call.StackPointer!) is { } sp ? calls.StackPointerUse(call, slot - sp) : null;
 
     /// <summary>consumed 表示这个值不再只是地址的搬运：其中的帧地址就此逃逸。partial 表示它只是更大算式的一部分，不是完整地址。</summary>
     private void Walk(Expr expression, bool consumed, bool partial = false)
@@ -675,7 +691,7 @@ public sealed class FrameModel
             foreach (var (slot, values) in held)
             {
                 if (slot == UnknownOffset || done.Contains(slot)) continue;
-                var observed = Escaped(slot, 8) || opaqueReads.Any(r => IndexedOverlaps(r.Start, r.End, slot, 8)) || !loaded.Contains(slot) && statements.Any(c => ReadsOnStack(c, slot, 8))
+                var observed = Escaped(slot, 8) || opaqueReads.Any(r => IndexedOverlaps(r.Start, r.End, slot, 8)) || !loaded.Contains(slot) && statements.Any(c => ReadsOnStack(c, slot, 8) && StackPointerUse(c, slot) is null)
                     || ranges.Values.Any(used => used.Any(r => (r.Access & MemoryAccess.Read) != 0 && Overlaps(r.Offset, r.Size < 0 ? null : r.Size, slot, 8)));
                 if (!observed) continue;
                 done.Add(slot);

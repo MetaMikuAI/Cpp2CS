@@ -68,6 +68,7 @@ internal static class ContractChecks
         CheckPartialOverwriteEscape(check);
         CheckRetainedRegisters(check);
         CheckShadowSpace(check);
+        CheckStackPointers(check);
         CheckJumpTableIndexTyping(check);
         ArrayAddressChecks.Run(check);
         CheckUnboxGuardAcrossFrameStore(check);
@@ -1151,6 +1152,35 @@ internal static class ContractChecks
         // 只用寄存器传参的调用没有栈实参区：跨在区域起点上的宽写入不算被读取。
         var registers = new Cpp2CS.Recovery.Calls.CallShape(new Call(4, CallKind.Direct, Expr.C(1, 64)), [], new MachineSignature([], null, null, 0));
         check.True(Model(-40, new Use(new(Storage.Vec(1), 1), 128), registers).Frame.Unobserved(-40, 16), "没有栈实参的调用不读取任何栈槽");
+    }
+
+    /// <summary>经栈传递的 ref、out 与副本指针和寄存器实参一样有确定的范围，不是无界的逃逸。</summary>
+    private static void CheckStackPointers(Assertions check)
+    {
+        var fixture = RuleCheckModel.Build(false);
+        var abi = GuardFacts(fixture).Abi;
+        var (word, text) = (fixture.Types.Int32, fixture.Types.String);
+        MachineSignature Callee(Transfer transfer, MemoryAccess access, TypeRef? type = null, int index = 32) =>
+            new([new(4, type ?? word, transfer, [new(Storage.Slot(index), 64, 0)], 4, access)], null, null, index + 8);
+        // [sp+32] 存放 frame-24 的地址，作第五个实参。
+        FrameModel Model(MachineSignature? callee, CallKind kind = CallKind.Direct, long sp = -96, long slot = -64) => Passing(callee, kind, sp, slot).Frame;
+        (FrameModel Frame, Call Call) Passing(MachineSignature? callee, CallKind kind = CallKind.Direct, long sp = -96, long slot = -64)
+        {
+            var call = new Call(4, kind, Expr.C(1, 64)) { StackPointer = new FrameAddress(sp) };
+            var effects = new Cpp2CS.Recovery.Calls.CallMemoryEffects(c => new(c, [], callee), abi);
+            return (new(new() { Entry = 0, Range = new(0, 16, CodeRegion.Managed, default), Blocks = [new(0) { Statements =
+                [new Store(0, new FrameAddress(-24), Expr.C(1, 32)), new Store(1, new FrameAddress(slot), new FrameAddress(-24)), call, new Return(8)] }] }, effects), call);
+        }
+        var reference = Callee(Transfer.Reference, MemoryAccess.ReadWrite);
+        check.True(!Model(reference).Escaped(-24, 4) && !Model(reference).Escaped(-16, 8), "经栈传递的 ref 指针不逃逸，也不触及所指对象之外的帧");
+        check.True(!Model(reference).Unobserved(-24, 4) && Model(reference).Unobserved(-20, 4), "调用在所指范围内的访问仍被看到，范围之外不受影响");
+        check.True(Model(Callee(Transfer.Value, MemoryAccess.None)).Escaped(-24, 4), "反例：按值传递的整数里的帧地址去向不明，仍然逃逸");
+        check.True(Model(Callee(Transfer.Reference, MemoryAccess.ReadWrite, index: 40)).Escaped(-24, 4) , "反例：签名没有说明的栈实参槽仍按逃逸处理");
+        check.True(Model(null).Escaped(-24, 4), "反例：签名未知的调用仍使栈上的地址逃逸");
+        check.True(!Model(Callee(Transfer.Value, MemoryAccess.None, text)).Escaped(-24, 4) && !Model(Callee(Transfer.Value, MemoryAccess.None, text)).Unobserved(-16, 8), "引用类型的实参只供这次调用读取，范围未知");
+        check.True(!Model(reference, CallKind.Tail, 0, 40).Escaped(-24, 4) && Model(reference, CallKind.Tail, 0, 32).Unobserved(-24, 4), "尾调用的栈实参在返回地址与影子空间之后");
+        IEnumerable<(long, long)> Reads(MemoryAccess access) => Passing(Callee(Transfer.Reference, access)) is var (frame, call) ? frame.IndirectReads(call) : [];
+        check.True(!Reads(MemoryAccess.Write).Any() && Reads(MemoryAccess.Read).SequenceEqual([(-24, -20)]), "只写的 out 指针不算读取，只读的 in 指针读取所指的范围");
     }
 
     private static void CheckPrivateSpills(Assertions check)

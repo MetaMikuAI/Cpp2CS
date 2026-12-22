@@ -35,6 +35,16 @@ internal sealed class CallMemoryEffects(Func<Call, CallShape> shapes, IManagedAb
         return ArgumentUse.Unknown;
     }
 
+    /// <summary>与寄存器实参同样按签名回答：ref、副本与结果缓冲区指针有确定的范围，引用类型的栈上临时对象只供读取；其余位置不作说明。</summary>
+    public ArgumentUse? StackPointerUse(Call call, long offset)
+    {
+        if (shapes(call) is not { IsRuntime: false, Signature: { } signature }) return null;
+        var slot = offset - abi.Convention.CallStackArgumentOffset(abi.DataLayout, call.Kind is CallKind.Tail or CallKind.TailIndirect);
+        bool At(MachineValue value) => value.Pieces[0].Register is { Bank: Bank.Stack } register && register.Index == slot;
+        if (signature.Indirections.FirstOrDefault(At) is { } pointed) return new(pointed.Size, pointed.Access, false);
+        return signature.Arguments.Any(a => a.Transfer == Transfer.Value && ManagedTypes.IsReferenceType(a.Type) && At(a)) ? new(-1, MemoryAccess.Read, false) : null;
+    }
+
     public bool WritesEscaped(Call call) => call.Op is not { } op || !shapes(call).IsRuntime
         || RuntimeOps.Of(op.Kind)?.Behavior.InvalidatesMemory != false;
 
