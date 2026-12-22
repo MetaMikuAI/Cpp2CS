@@ -74,6 +74,7 @@ internal static class IndirectCallChecks
     {
         HoistCastBeforeNullTest(check);
         HoistNegative(check);
+        TypeCheckPhiSelect(check);
         ClassCheckRefinement(check);
         SyntheticCastRefinement(check);
         SharedLookupFlatten(check);
@@ -149,6 +150,77 @@ internal static class IndirectCallChecks
     }
 
     private static void HoistNegative(Assertions check) { }
+
+    private static void TypeCheckPhiSelect(Assertions check)
+    {
+        var type = new DefinitionRef(new TypeDef
+        {
+            Index = 905, Assembly = "Tests.dll", Namespace = "Tests", Name = "DerivedTarget", Token = 0,
+            Attributes = TypeAttributes.Public, IsValueType = false, IsEnum = false,
+        }, []);
+
+        foreach (var sound in new[] { true, false })
+        {
+            var obj = new Variable(Storage.Gpr(0), 0);
+            var klass = new Variable(Storage.Gpr(1), 1);
+            var flag = new Variable(Storage.Gpr(2), 1);
+            var one = new Variable(Storage.Gpr(3), 1);
+            var zero = new Variable(Storage.Gpr(4), 1);
+            var mergedFlag = new Variable(Storage.Gpr(5), 1);
+            var selected = new Variable(Storage.Gpr(6), 1);
+
+            var entry = new Block(0) { End = 0x10 };
+            var trueArm = new Block(0x10) { End = 0x20 };
+            var falseArm = new Block(0x20) { End = 0x30 };
+            var merge = new Block(0x30) { End = 0x50 };
+
+            entry.Statements.Add(new Define(0, klass, new Load(new Use(obj, 64), 64)));
+            entry.Statements.Add(new Call(0x04, CallKind.Direct, Expr.C(0, 64))
+            {
+                Op = new(OpKind.TypeCheck, type), Arguments = [new Use(klass, 64)], Results = [Storage.Gpr(2)], Defines = [flag],
+            });
+            entry.Statements.Add(new Branch(0x08, new Not(new Compare(Cond.Ne, new Use(flag, 64), Expr.C(0, 64))), falseArm.Start, trueArm.Start));
+
+            trueArm.Statements.Add(new Define(0x10, one, new Ir.Convert(ConvKind.ZeroExtend, Expr.C(1, 32), 64)));
+            if (sound)
+                trueArm.Statements.Add(new Branch(0x14, new Compare(Cond.Ne, new Use(flag, 64), Expr.C(0, 64)), merge.Start, falseArm.Start));
+            else
+                trueArm.Statements.Add(new Jump(0x14, merge.Start));
+
+            falseArm.Statements.Add(new Define(0x20, zero, Expr.C(sound ? 0ul : 1ul, 64)));
+            falseArm.Statements.Add(new Jump(0x24, merge.Start));
+
+            merge.Statements.Add(new Phi(0x30, mergedFlag, [one, zero]));
+            merge.Statements.Add(new Define(0x34, selected, new Select(
+                new Compare(Cond.Ne, new Ir.Convert(ConvKind.Truncate, new Use(mergedFlag, 64), 32), Expr.C(0, 32)),
+                new Use(obj, 64), Expr.C(0, 64), 64)));
+            merge.Statements.Add(new Return(0x40));
+
+            MachineFunction.AddEdge(entry, falseArm);
+            MachineFunction.AddEdge(entry, trueArm);
+            MachineFunction.AddEdge(trueArm, merge);
+            if (sound) MachineFunction.AddEdge(trueArm, falseArm);
+            MachineFunction.AddEdge(falseArm, merge);
+
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x50, CodeRegion.Managed, default), Blocks = [entry, trueArm, falseArm, merge] };
+            function.Renumber();
+            var defs = function.Blocks.SelectMany(b => b.Statements).OfType<Define>().ToDictionary(d => d.Target, d => d.Value);
+            var next = 200;
+            var changed = SuccessfulTypeCheckValuesPass.Run(function, u => defs.GetValueOrDefault(u.Variable), () => new(Storage.Gpr(20 + next++), 1));
+            var isInst = merge.Statements.OfType<Call>().SingleOrDefault(c => c.Op?.Kind == OpKind.IsInst);
+            if (sound)
+            {
+                check.True(changed && isInst is { Op.Operand: TypeRef t, Arguments: [Use { Variable: var src }], Defines: [var dst] }
+                    && t.Equals(type) && src == obj && dst == selected,
+                    "TypeCheck 经 0/1 合流后的 Select 改写为 IsInst 以保留窄化类型");
+            }
+            else
+            {
+                check.True(!changed && isInst is null,
+                    "失败分支的合流常量与 TypeCheck 极性不符时不得改写为 IsInst");
+            }
+        }
+    }
 
     private static void ClassCheckRefinement(Assertions check)
     {

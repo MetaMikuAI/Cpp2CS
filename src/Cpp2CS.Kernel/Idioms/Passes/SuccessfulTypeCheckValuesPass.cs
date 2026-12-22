@@ -12,15 +12,105 @@ internal static class SuccessfulTypeCheckValuesPass
     internal static bool Run(MachineFunction function, Func<Use, Expr?> definitionOf, Func<Variable> fresh, Func<Call, bool>? scope = null)
     {
         var dominators = Dominators.Compute(function);
+        var phiMap = function.Blocks
+            .SelectMany(b => b.Statements.OfType<Phi>().Select(p => (Block: b, Phi: p)))
+            .ToDictionary(x => x.Phi.Target, x => x);
         var checks = function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Where(c => c.Op?.Kind == OpKind.TypeCheck && scope?.Invoke(c) != false).ToArray();
         var changed = false;
         foreach (var check in checks)
         {
             if (check.Op?.Operand is not TypeRef type || check.Arguments is not [Use klass] || definitionOf(klass) is not Load { Width: 64, Address: Use obj } || check.Defines.FirstOrDefault() is not { } flag)
                 continue;
+            bool DirectFlag(Expr value, int depth = 0) => depth < 12 && value switch
+            {
+                Use u when u.Variable == flag => true,
+                Use u when definitionOf(u) is { } definition => DirectFlag(definition, depth + 1),
+                Ir.Convert { Kind: ConvKind.Truncate or ConvKind.ZeroExtend or ConvKind.SignExtend } c => DirectFlag(c.Operand, depth + 1),
+                Binary { Op: BinOp.And, Right: Const { Value: 1 } } b => DirectFlag(b.Left, depth + 1),
+                _ => false,
+            };
+            int? ConstFlag(Variable variable)
+            {
+                Expr? current = new Use(variable, variable.Width);
+                for (var depth = 0; depth < 8 && current is not null; depth++)
+                {
+                    current = Fold.Simplify(current);
+                    if (current is Const { Value: var value })
+                        return value is 0 or 1 ? (int)value : null;
+                    if (current is Ir.Convert { Kind: ConvKind.Truncate or ConvKind.ZeroExtend or ConvKind.SignExtend } conv)
+                    {
+                        current = conv.Operand;
+                        continue;
+                    }
+                    if (current is Use u && definitionOf(u) is { } def)
+                    {
+                        current = def;
+                        continue;
+                    }
+                    return null;
+                }
+                return null;
+            }
+            int? EdgeFlagTruth(Block from, Block to, int depth, HashSet<Block> visiting)
+            {
+                if (from.Statements.LastOrDefault() is Branch br && br.Target != br.Fallthrough)
+                {
+                    var cond = Fold.Simplify(br.Condition);
+                    var negated = false;
+                    while (cond is Not inner)
+                    {
+                        negated = !negated;
+                        cond = Fold.Simplify(inner.Operand);
+                    }
+                    if (cond is Compare { Cond: Cond.Eq or Cond.Ne } cmp)
+                    {
+                        var tested = cmp.Right is Const { Value: 0 } ? cmp.Left
+                            : cmp.Left is Const { Value: 0 } ? cmp.Right : null;
+                        if (tested is not null && DirectFlag(tested))
+                        {
+                            var isEqTaken = (cmp.Cond == Cond.Eq) != negated;
+                            var eqSide = isEqTaken ? br.Target : br.Fallthrough;
+                            var neSide = isEqTaken ? br.Fallthrough : br.Target;
+                            if (to.Start == eqSide && to.Start != neSide) return 0;
+                            if (to.Start == neSide && to.Start != eqSide) return 1;
+                        }
+                    }
+                }
+                if (depth <= 0 || from.Predecessors.Count == 0 || !visiting.Add(from)) return null;
+                try
+                {
+                    int? agreed = null;
+                    foreach (var pred in from.Predecessors)
+                    {
+                        var truth = EdgeFlagTruth(pred, from, depth - 1, visiting);
+                        if (truth is null) return null;
+                        if (agreed is null) agreed = truth;
+                        else if (agreed != truth) return null;
+                    }
+                    return agreed;
+                }
+                finally
+                {
+                    visiting.Remove(from);
+                }
+            }
+            bool IsTypeCheckPhi(Block phiBlock, Phi phi)
+            {
+                if (phi.Sources.Length < 2 || phi.Sources.Length != phiBlock.Predecessors.Count) return false;
+                bool saw0 = false, saw1 = false;
+                for (var i = 0; i < phi.Sources.Length; i++)
+                {
+                    if (ConstFlag(phi.Sources[i]) is not { } value || value is not (0 or 1)) return false;
+                    if (EdgeFlagTruth(phiBlock.Predecessors[i], phiBlock, 3, []) != value) return false;
+                    saw0 |= value == 0;
+                    saw1 |= value == 1;
+                }
+                return saw0 && saw1;
+            }
             bool Flag(Expr value, int depth = 0) => depth < 12 && value switch
             {
                 Use u when u.Variable == flag => true,
+                Use u when phiMap.TryGetValue(u.Variable, out var phiEntry) && IsTypeCheckPhi(phiEntry.Block, phiEntry.Phi) => true,
                 Use u when definitionOf(u) is { } definition => Flag(definition, depth + 1),
                 Ir.Convert { Kind: ConvKind.Truncate or ConvKind.ZeroExtend or ConvKind.SignExtend } c => Flag(c.Operand, depth + 1),
                 Binary { Op: BinOp.And, Right: Const { Value: 1 } } b => Flag(b.Left, depth + 1),
