@@ -124,6 +124,7 @@ internal static class FactCallSignatures
         else if (facts.Helpers.At(target) is { } helper) signature = Helper(facts, helper);
         else
         {
+            var forms = new List<CallSignature>();
             foreach (var entry in facts.EntriesAt(target))
             {
                 if (entry.Kind == EntryKind.Invoker)
@@ -135,16 +136,33 @@ internal static class FactCallSignatures
                             [CArgKind.Integer, CArgKind.Integer, CArgKind.Integer, CArgKind.Integer, CArgKind.Integer],
                             CArgKind.Void,
                             "invoker");
-                    break;
+                    return signature;
                 }
                 if (entry is { Method: { } method, Kind: EntryKind.Method or EntryKind.GenericMethod or EntryKind.AdjustorThunk or EntryKind.GenericAdjustorThunk }
                     && abi.Classify(method, out _) is { } classified)
                 {
-                    signature = new(classified.Reads, ResultsOf(abi, classified), "metadata") { MethodInfo = classified.MethodInfo?.Register };
-                    break;
+                    var hidden = classified.MethodInfo?.Register;
+                    var form = new CallSignature(classified.Reads, ResultsOf(abi, classified), "metadata") { MethodInfo = hidden, MethodInfos = hidden is { } register ? [register] : [] };
+                    if (!forms.Any(f => f.MethodInfo == hidden && f.Reads.AsSpan().SequenceEqual(form.Reads) && f.Results.AsSpan().SequenceEqual(form.Results))) forms.Add(form);
                 }
             }
+            signature = Merge(forms);
         }
         return signature;
     }
+
+    /// <summary>
+    /// 机器码相同的方法共用一个地址，签名可以不同，实际调用哪一个要到调用点才能确定。读取与写出取各签名的并集，
+    /// 只取其中一个会丢掉另一个方法的实参或返回值；放置 MethodInfo* 的寄存器不一致时不指定。
+    /// </summary>
+    internal static CallSignature? Merge(IReadOnlyList<CallSignature> forms) => forms switch
+    {
+        [] => null,
+        [var only] => only,
+        _ => new(forms.SelectMany(f => f.Reads).Distinct().ToArray(), forms.SelectMany(f => f.Results).Distinct().ToArray(), forms[0].Source)
+        {
+            MethodInfo = forms.All(f => f.MethodInfo == forms[0].MethodInfo) ? forms[0].MethodInfo : null,
+            MethodInfos = forms.SelectMany(f => f.MethodInfos).Distinct().ToArray(),
+        },
+    };
 }

@@ -37,7 +37,7 @@ internal static class DiscardUnusedInputsPass
                 for (var k = 0; k < args.Length && k < call.Sources.Length; k++)
                 {
                     // 原生函数可不读 MethodInfo，但恢复泛型调用仍依赖它选择实例。
-                    if (call.Sources[k] == signature.MethodInfo && methods.Any(m => m.Method.GenericParameters.Count != 0 || m.Method.Owner.GenericParameters.Count != 0))
+                    if ((call.Sources[k] == signature.MethodInfo || signature.MethodInfos.Contains(call.Sources[k])) && methods.Any(m => m.Method.GenericParameters.Count != 0 || m.Method.Owner.GenericParameters.Count != 0))
                         continue;
                     if (args[k] is Unknown || !ResidualInput(args[k], []))
                         continue;
