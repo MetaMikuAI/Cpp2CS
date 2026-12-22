@@ -6,7 +6,8 @@ namespace Cpp2CS.Idioms;
 /// <summary>合流后的首个地址读取分发到必经前驱，保留读取顺序和异常区域。</summary>
 internal static class AddressPhiLoads
 {
-    public static bool Run(MachineFunction function, Func<int, Variable> fresh, RuntimeStructLayout layout)
+    /// <param name="types">查表达式的类型，用来认定同一个接收者的字段；为 null 时不作这种认定。</param>
+    public static bool Run(MachineFunction function, Func<int, Variable> fresh, RuntimeStructLayout layout, Lazy<Func<Expr, TypeRef?>>? types = null)
     {
         if (GuardedReads(function, fresh, layout)) return true;
         var definitions = function.Blocks.SelectMany(b => b.Statements).OfType<Define>().ToDictionary(d => d.Target, d => d.Value);
@@ -29,11 +30,10 @@ internal static class AddressPhiLoads
             _ => false,
         };
         var changed = false;
-        foreach (var block in function.Blocks)
+        foreach (var block in function.Blocks.ToArray())
         {
             if (block.IsLandingPad || block.Statements.FirstOrDefault(s => s is not (Phi or Nop)) is not Define read
-                || block.Predecessors.Count < 2 || block.Predecessors.Any(p => p == block || p.Handler != block.Handler
-                    || p.NormalSuccessors.Count() != 1 || !p.NormalSuccessors.Contains(block))) continue;
+                || block.Predecessors.Count < 2 || block.Predecessors.Any(p => p == block || p.Handler != block.Handler || !p.NormalSuccessors.Contains(block))) continue;
             var value = read.Value;
             while (value is Ir.Convert { Kind: ConvKind.ZeroExtend or ConvKind.SignExtend or ConvKind.Truncate } conversion)
                 value = conversion.Operand;
@@ -46,10 +46,15 @@ internal static class AddressPhiLoads
             var addresses = Enumerable.Range(0, block.Predecessors.Count).Select(i => Fold.Simplify(Expand(ExprMap.Map(address,
                 e => e is Use use && merged.TryGetValue(use.Variable, out var phi) ? new Use(phi.Sources[i], use.Width) : null)))).ToArray();
             if (addresses.Any(e => !Pure(e) || ExprMap.Walk(e).OfType<Use>().Any(u => merged.ContainsKey(u.Variable)))) continue;
-            // 分别合流的扩展限于变址常量表；普通字段、数组保留原读取形态，供后续访问器认回。
+            // 分别合流的扩展限于变址常量表，以及同一对象加不同的常量（源码是按条件选字段，不是对选出的对象取字段）；
+            // 普通字段、数组保留原读取形态，供后续访问器认回。
             var direct = load.Address is Use pointer && merged.ContainsKey(pointer.Variable);
-            if (!direct && addresses.Any(e => e is not Binary { Op: BinOp.Add, Right: Const, Left: Binary { Op: BinOp.Shl, Right: Const scale } }
-                || scale.Value > 3 || (1UL << (int)scale.Value) != (ulong)load.Width / 8)) continue;
+            var critical = block.Predecessors.Any(p => p.NormalSuccessors.Count() != 1);
+            if ((critical || !direct && addresses.Any(e => e is not Binary { Op: BinOp.Add, Right: Const, Left: Binary { Op: BinOp.Shl, Right: Const scale } }
+                || scale.Value > 3 || (1UL << (int)scale.Value) != (ulong)load.Width / 8))
+                && !SelectedAddressLoads.FieldsOfOne(types, addresses, load.Width)) continue;
+            // 浮点相等由两条分支组成，编译器只能让偏移合流；有的入边是条件分支的一侧，读取放进这条边上新加的块。
+            if (critical && !SplitConditionalEdges(function, block)) continue;
             var sources = new Variable[addresses.Length];
             for (var i = 0; i < sources.Length; i++)
             {
@@ -64,6 +69,31 @@ internal static class AddressPhiLoads
             changed = true;
         }
         return changed;
+    }
+
+    /// <summary>
+    /// 在条件分支进入合流块的边上加一个只含跳转的块。函数有异常区域时不拆：新块不对应任何原生指令，说不清属于哪个区域。
+    /// </summary>
+    private static bool SplitConditionalEdges(MachineFunction function, Block merge)
+    {
+        if (function.Range.HasExceptionRegions || function.Blocks.Any(b => b.Handler is not null)
+            || merge.Predecessors.Any(p => p.NormalSuccessors.Count() != 1
+                && (p.Statements.LastOrDefault() is not Branch branch || branch.Target == branch.Fallthrough))) return false;
+        for (var side = 0; side < merge.Predecessors.Count; side++)
+        {
+            var parent = merge.Predecessors[side];
+            if (parent.Statements.LastOrDefault() is not Branch branch) continue;
+            var label = Math.Max(NameSupply.JoinedEdgeBase, function.Blocks.Max(b => b.Start) + 1);
+            var edge = new Block(label) { End = label + 1, Statements = [new Jump(branch.Address, merge.Start)] };
+            edge.Predecessors.Add(parent);
+            edge.Successors.Add(merge);
+            parent.Successors[parent.Successors.IndexOf(merge)] = edge;
+            merge.Predecessors[side] = edge;
+            parent.Statements[^1] = branch.Target == merge.Start ? branch with { Target = label } : branch with { Fallthrough = label };
+            function.Blocks.Add(edge);
+        }
+        function.Renumber();
+        return true;
     }
 
     /// <summary>地址选择之后的判空、边界检查与读取一起移入原分支，不让读取越过检查。</summary>

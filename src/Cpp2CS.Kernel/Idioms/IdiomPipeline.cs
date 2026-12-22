@@ -64,7 +64,7 @@ internal static class IdiomPipeline
         new("loops.array-pointers", s => s.ArrayPointerLoops()),
         new("exception.stack", s => ExceptionStackValues.Run(s.function) | ExceptionStackValues.SelectedSlots(s.function, s.owner.CallEffects, s.Fresh)),
         Do("readonly.data", s => s.ReadOnlyData()),
-        new("phi.address-loads", s => AddressPhiLoads.Run(s.function, s.Fresh, s.facts.RuntimeLayout)),
+        new("phi.address-loads", s => AddressPhiLoads.Run(s.function, s.Fresh, s.facts.RuntimeLayout, s.ReceiverTypes())),
         new("phi.class-allocations", s => ClassPhiAllocations.Run(s.function,
             address => s.facts.EntriesAt(address).Any(e => e.Method is { Method: { Name: ".ctor", IsStatic: false, Parameters.Count: 0 } }), s.Fresh)),
         new("allocations.merged", s => MergedAllocationNormalizer.Run(s.function, s.facts)),

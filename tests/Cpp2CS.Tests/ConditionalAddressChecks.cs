@@ -5,6 +5,7 @@ using Cpp2CS.Idioms;
 using Cpp2CS.Ir;
 using Cpp2CS.Kernel.Callees;
 using Cpp2CS.Machine.Flow;
+using Cpp2CS.Machine.Ssa;
 
 namespace Cpp2CS.Tests;
 
@@ -26,6 +27,7 @@ internal static class ConditionalAddressChecks
         {
             var fixture = Build(arm, abi);
             SelectedLoads(check, fixture, name);
+            MergedOffsets(check, fixture, name);
             CopiedShape(check, fixture, name);
         }
     }
@@ -161,6 +163,119 @@ internal static class ConditionalAddressChecks
         }
         check.Equal(Shape(0, false), Shape(0x9000, false), $"{platform} 登记的函数与没有登记的副本含条件位移时形状相同");
         check.True(Shape(0, true) != Shape(0x9000, true), $"{platform} 按签名改写时只有登记的一份认得出字段，两边不同");
+    }
+
+    /// <summary>
+    /// 浮点相等由两条分支组成，偏移只能合流：0 → 8 或 0x10，8 → 0x18（条件分支的一侧）或 0x10，0x10 → 0x18。读取分到两条入边上。
+    /// </summary>
+    private static void MergedOffsets(Assertions check, Fixture f, string platform)
+    {
+        var self = Input(f.Self, 64);
+        var (first, second, offset, result) = (Temp(1), Temp(2), Temp(3), Temp(4));
+        Block? extra = null;
+        MachineFunction Merge(Expr address, int width, ulong one = 0x14, ulong other = 0x10, Action<Block, Block, Block, Block>? edit = null, bool regions = false)
+        {
+            var value = Input(Storage.Vec(1), 32);
+            var limit = Expr.C(0x3f800000, 32);
+            var entry = new Block(0) { End = 8, Statements = [new Branch(0, new Compare(Cond.FUnordered, value, limit), 0x10, 8)] };
+            var left = new Block(8) { End = 0x10, Statements = [new Define(8, first, C(one)), new Branch(9, new Compare(Cond.FUeq, value, limit), 0x18, 0x10)] };
+            var right = new Block(0x10) { End = 0x18, Statements = [new Define(0x10, second, C(other)), new Jump(0x11, 0x18)] };
+            var join = new Block(0x18) { End = 0x20, Statements = [new Phi(0x18, offset, [first, second]), new Define(0x18, result, new Ir.Convert(ConvKind.ZeroExtend, new Load(address, width), 64)),
+                new Return(0x1c) { Value = new Use(result, width) }] };
+            var range = new CodeFunction(0, 0x20, CodeRegion.Managed, default) { ExceptionRegions = regions ? [new(0, 4, 0)] : [] };
+            var function = new MachineFunction { Entry = 0, Range = range, Blocks = [entry, left, right, join] };
+            MachineFunction.AddEdge(entry, right);
+            MachineFunction.AddEdge(entry, left);
+            MachineFunction.AddEdge(left, join);
+            MachineFunction.AddEdge(left, right);
+            MachineFunction.AddEdge(right, join);
+            edit?.Invoke(entry, left, right, join);
+            if (extra is not null) function.Blocks.Add(extra);
+            extra = null;
+            function.Renumber();
+            return function;
+        }
+        bool Apply(MachineFunction function)
+        {
+            var next = 100;
+            return AddressPhiLoads.Run(function, bits => new Variable(new Storage(Bank.Temp, next++, bits), 1), f.Facts.RuntimeLayout, Types(f, function));
+        }
+        string Reads(MachineFunction function)
+        {
+            var join = function.Blocks.Single(b => b.Start == 0x18);
+            var phi = join.Statements.OfType<Phi>().Single(p => p.Target == result);
+            return string.Join(" ", phi.Sources.Select((source, side) => join.Predecessors[side].Statements.OfType<Define>().Single(d => d.Target == source).Value.ToString()));
+        }
+        void Split(string name, Expr address, ulong one, ulong other, int width, Action<Block, Block, Block, Block>? edit = null)
+        {
+            var function = Merge(address, width, one, other, edit);
+            check.True(Apply(function), $"{platform} 合流的偏移 {name}");
+            Expr Read(ulong at) => new Ir.Convert(ConvKind.ZeroExtend, new Load(Add(self, C(at)), width), 64);
+            check.Equal($"{Read(one)} {Read(other)}", Reads(function), $"{platform} 合流的偏移 {name}：每条入边读自己的字段");
+            check.Equal("", string.Join("；", SsaCheck.Verify(function, Dominators.Compute(function))), $"{platform} 合流的偏移 {name}：SSA 成立");
+            check.True(!function.Blocks.Any(b => b.Statements.LastOrDefault() is Branch && b.Statements.SelectMany(ExprMap.Operands).SelectMany(ExprMap.Walk).Any(e => e is Load)),
+                $"{platform} 合流的偏移 {name}：读取不放在条件分支之前");
+            check.True(function.Blocks.All(b => b.Statements.SkipLast(1).All(st => st is not (Branch or Jump or Return))), $"{platform} 合流的偏移 {name}：转移语句在块的末尾");
+            check.True(function.Blocks.All(b => b.Statements.LastOrDefault() is not (Branch or Jump) || b.NormalSuccessors.Select(n => n.Start).SequenceEqual(
+                b.Statements[^1] is Branch branch ? [branch.Target, branch.Fallthrough] : [((Jump)b.Statements[^1]).Target])), $"{platform} 合流的偏移 {name}：跳转目标与边一致");
+        }
+        void Kept(string name, Expr address, ulong one = 0x14, ulong other = 0x10, int width = 32, Action<Block, Block, Block, Block>? edit = null, bool regions = false)
+        {
+            var function = Merge(address, width, one, other, edit, regions);
+            var before = function.ToString();
+            Apply(function);
+            check.Equal(before, function.ToString(), $"{platform} 合流的偏移反例 {name}");
+        }
+        var merged = new Use(offset, 64);
+        Split("有一条入边来自条件分支", Add(merged, self), 0x14, 0x10, 32);
+        Split("条件分支的落空一侧进入合流", Add(merged, self), 0x28, 0x20, 64, (_, left, _, _) =>
+        {
+            left.Statements[^1] = new Branch(9, new Compare(Cond.FNe, Input(Storage.Vec(1), 32), Expr.C(0x3f800000, 32)), 0x10, 0x18);
+            left.Successors.Reverse();
+        });
+        Split("两条入边都来自条件分支", Add(merged, self), 0x14, 0x10, 32, (entry, _, right, _) =>
+        {
+            var next = new Block(0x20) { End = 0x28, Statements = [new Return(0x20)] };
+            right.Statements[^1] = new Branch(0x11, new Compare(Cond.Eq, Input(f.Axis, 32), Expr.C(0, 32)), 0x18, 0x20);
+            MachineFunction.AddEdge(right, next);
+            extra = next;
+        });
+        // 入边都无条件时不必加块。
+        static void Unconditional(Block left, Block right)
+        {
+            left.Statements[^1] = new Jump(9, 0x18);
+            MachineFunction.RemoveEdge(left, right);
+        }
+        Split("各入边都无条件", Add(self, merged), 0x14, 0x10, 32, (_, left, right, _) => Unconditional(left, right));
+
+        Kept("一条入边的偏移在填充里", Add(merged, self), one: 0x1a, other: 0x18, width: 8);
+        Kept("一条入边只覆盖字段的一半", Add(merged, self), one: 0x12, other: 0x18, width: 8);
+        Kept("数组元素", Add(merged, new Use(Temp(6), 64)), one: 0x24, other: 0x20, edit: (entry, _, _, _) => entry.Statements.Insert(0, new Define(0, Temp(6), new Load(Add(self, C(0x30)), 64))));
+        // 先选对象再取同一个字段：读取留在合流处。
+        Kept("各入边的对象不同", Add(new Use(Temp(7), 64), C(0x10)), edit: (entry, _, _, join) =>
+        {
+            entry.Statements.Insert(0, new Define(0, Temp(5), new Load(Add(self, C(0x40)), 64)));
+            join.Statements.Insert(0, new Phi(0x18, Temp(7), [Temp(5), new Variable(f.Self, 0)]));
+        });
+        Kept("合流的已经是整个地址，不是对象加偏移", merged);
+        Kept("合流与读取之间有写入", Add(merged, self), edit: (_, _, _, join) => join.Statements.Insert(1, new Store(0x18, Add(self, C(0x10)), Expr.C(0, 32))));
+        Kept("合流与读取之间有检查", Add(merged, self), edit: (_, _, _, join) => join.Statements.Insert(1, new Call(0x18, CallKind.Direct, C(0)) { Op = new(OpKind.NullCheck, null), Arguments = [self] }));
+        Kept("合流与读取之间有调用", Add(merged, self), edit: (_, _, _, join) => join.Statements.Insert(1, new Call(0x18, CallKind.Direct, C(Callee))));
+        Kept("函数有异常区域时不加块", Add(merged, self), regions: true);
+        var pad = new Block(0x30) { End = 0x38, IsLandingPad = true, Statements = [new Return(0x30)] };
+        Kept("前驱在另一个异常处理里", Add(merged, self), edit: (_, left, right, _) => { Unconditional(left, right); MachineFunction.AttachHandler(right, pad); });
+        var other = new Block(0x30) { End = 0x38, IsLandingPad = true, Statements = [new Return(0x30)] };
+        Kept("别处有异常处理时不加块", Add(merged, self), edit: (entry, _, _, _) => MachineFunction.AttachHandler(entry, other));
+        Kept("入边来自多路跳转", Add(merged, self), edit: (_, left, _, _) => left.Statements[^1] = new IndirectJump(9, Input(f.Axis, 64)));
+        Kept("分支的两侧都进入合流", Add(merged, self), edit: (entry, left, right, join) =>
+        {
+            left.Statements[^1] = new Branch(9, new Compare(Cond.FUeq, Input(Storage.Vec(1), 32), Expr.C(0x3f800000, 32)), 0x18, 0x18);
+            MachineFunction.RemoveEdge(left, right);
+            MachineFunction.AddEdge(left, join);
+            join.Statements[0] = new Phi(0x18, offset, [first, second, second]);
+            entry.Statements.Insert(0, new Define(0, second, C(0x10)));
+            right.Statements.RemoveAt(0);
+        });
     }
 
     /// <summary>
