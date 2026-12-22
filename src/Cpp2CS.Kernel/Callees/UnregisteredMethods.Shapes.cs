@@ -53,27 +53,42 @@ public static partial class UnregisteredInference
             return registered;
         }
 
-        private Dictionary<string, List<ulong>>? registeredByCalls;
-        private Dictionary<ulong, string>? callKeys;
+        private Dictionary<string, List<ulong>>? registeredByReferences;
         private NormalizedShapes? normalizedShapes;
 
+        /// <summary>函数的直接调用目标与引用的元数据槽。它们都出现在归一后的形状里，形状相同的函数这个集合必然相同；都没有时为空。</summary>
+        private string References(int function)
+        {
+            var self = facts.Code.Functions[function].Start;
+            var calls = new SortedSet<ulong>();
+            var slots = new SortedSet<ulong>();
+            foreach (var reference in facts.Scan.Of(function))
+                if (reference.Kind is RefKind.Call or RefKind.TailCall) { if (reference.Target != self) calls.Add(reference.Target); }
+                else if (facts.Usages.At(reference.Target) is not null) slots.Add(reference.Target);
+                else if (reference.Kind == RefKind.Load && facts.Model.Image.RelocatedPointer(reference.Target) is { } pointee && facts.Usages.At(pointee) is not null) slots.Add(pointee);
+            return calls.Count + slots.Count == 0 ? "" : $"{string.Join(',', calls)};{string.Join(',', slots)}";
+        }
+
         /// <summary>
-        /// 归一后与函数形状相同的唯一登记方法及其入口。形状里含全部托管调用目标，因此只需与直接调用的托管方法集合相同的登记方法比较；
-        /// 没有托管调用的小函数同形者太多，不作判断。同形的有两个以上定义时不认。
+        /// 归一后与函数形状相同的唯一登记方法及其入口，只需与引用集合相同的登记方法比较。
+        /// 没有任何调用与元数据引用的小函数同形者太多，不作判断。同形的有两个以上定义时不认。
         /// </summary>
         private (MethodRef Method, ulong Entry)? NormalizedCopy(CodeFunction function)
         {
-            if (registeredByCalls is null)
+            if (registeredByReferences is null)
             {
-                callKeys = facts.Scan.All.Where(r => r.Kind is RefKind.Call or RefKind.TailCall && facts.Code.RegionOf(r.Target) == CodeRegion.Managed && facts.Code.At(r.Target)?.Start == r.Target)
-                    .GroupBy(r => facts.Code.At(r.Site)?.Start ?? 0).Where(g => g.Key != 0)
-                    .ToDictionary(g => g.Key, g => string.Join(',', g.Select(r => r.Target).Where(t => t != g.Key).Distinct().Order()));
-                registeredByCalls = facts.Code.Functions.Where(f => f.Region == CodeRegion.Managed && callKeys.GetValueOrDefault(f.Start) is { Length: > 0 }
-                        && facts.EntriesAt(f.Start).Any(e => e.Kind is EntryKind.Method or EntryKind.GenericMethod))
-                    .GroupBy(f => callKeys[f.Start]).ToDictionary(g => g.Key, g => g.Select(f => f.Start).ToList());
+                registeredByReferences = [];
+                for (var i = 0; i < facts.Code.Functions.Count; i++)
+                {
+                    var candidate = facts.Code.Functions[i];
+                    if (candidate.Region != CodeRegion.Managed || !facts.EntriesAt(candidate.Start).Any(e => e.Kind is EntryKind.Method or EntryKind.GenericMethod)
+                        || References(i) is not { Length: > 0 } references) continue;
+                    if (!registeredByReferences.TryGetValue(references, out var bucket)) registeredByReferences[references] = bucket = [];
+                    bucket.Add(candidate.Start);
+                }
                 normalizedShapes = new(facts, new FunctionLifter(facts), new IdiomRewriter(facts) { RecordFilter = _ => false });
             }
-            if (callKeys!.GetValueOrDefault(function.Start) is not { Length: > 0 } key || !registeredByCalls.TryGetValue(key, out var candidates)
+            if (References(facts.Code.EntryIndex(function.Start)) is not { Length: > 0 } key || !registeredByReferences.TryGetValue(key, out var candidates)
                 || normalizedShapes!.Of(function.Start) is not { } shape) return null;
             var same = candidates.Where(entry => normalizedShapes.Of(entry) == shape).ToArray();
             var methods = same.SelectMany(facts.EntriesAt).Where(e => e.Kind is EntryKind.Method or EntryKind.GenericMethod).Select(e => e.Method).OfType<MethodRef>().Distinct().ToArray();
