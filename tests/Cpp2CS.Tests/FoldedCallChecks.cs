@@ -118,6 +118,20 @@ internal static class FoldedCallChecks
         AnalyzeFolded(f, entry, [single, three], caller, [callNoArgs, new Return(0x14)], out var bindingFail, out _);
         check.True(bindingFail.Method is null && bindingFail.SurvivingCandidates is null && !bindingFail.FoldedAmbiguous,
             "全部混合 ABI 候选实参均未定义时不选出目标");
+
+        // 共用地址的调用按各候选签名的并集记录寄存器，其中有的只是入口残值：不属于调用方形参的入口寄存器不能当作实参。
+        var two = f.AddMethod(t, "Two", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000004, f.Param("a", f.Int32), f.Param("b", f.Int32));
+        MethodDef? Chosen(Expr second)
+        {
+            var call = new Call(0x10, CallKind.Direct, Expr.C(entry, 64))
+            {
+                Arguments = [Expr.C(7, 64), second, Expr.C(0, 64)], Sources = [Storage.Gpr(0), Storage.Gpr(1), Storage.Gpr(2)],
+            };
+            AnalyzeFolded(f, entry, [single, two], caller, [call, new Return(0x14)], out var binding, out _);
+            return binding.Method?.Method;
+        }
+        check.True(Chosen(new Use(new Variable(Storage.Gpr(1), 0), 64)) == single, "第二个实参的寄存器里是入口残值：需要它的候选被淘汰");
+        check.True(Chosen(Expr.C(5, 64)) == two, "第二个实参由调用方给出时选中需要它的候选");
     }
 
     private static void ConstructedCopy(Assertions check)

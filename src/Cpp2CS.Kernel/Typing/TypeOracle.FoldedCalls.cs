@@ -983,7 +983,8 @@ public sealed partial class TypeOracle
             && values.CapturedInput(call, piece.Register, piece.Width, inputs) is { } captured
             ? Unsliced(captured) : null;
 
-    private bool IsDefinedAtCall(Sym? sym)
+    /// <param name="entryResidue">是否接受不属于调用方形参的入口寄存器：实参不接受；被调方不读的 MethodInfo 可以不设置，留着入口值。</param>
+    private bool IsDefinedAtCall(Sym? sym, bool entryResidue = false)
     {
         if (sym is null) return false;
         return Check(sym, 0);
@@ -997,8 +998,9 @@ public sealed partial class TypeOracle
                 case UndefSym:
                     return false;
                 case UnknownSym u:
-                    // 入口被破坏或未定义寄存器的未知来源不可作为有效实参
-                    if (u.Reason.Contains("被调用破坏", StringComparison.Ordinal)
+                    // 不属于调用方形参的入口寄存器、被调用破坏或没有定义的寄存器都是残值，不可作为有效实参
+                    if (!entryResidue && u.Reason.StartsWith("入口 ", StringComparison.Ordinal)
+                        || u.Reason.Contains("被调用破坏", StringComparison.Ordinal)
                         || u.Reason.Contains("没有定义", StringComparison.Ordinal))
                         return false;
                     return true;
@@ -1047,7 +1049,7 @@ public sealed partial class TypeOracle
 
     private bool IsPlausibleMethodInfo(Sym sym, MethodRef candidate, bool unusedByCallee)
     {
-        if (!IsDefinedAtCall(sym)) return false;
+        if (!IsDefinedAtCall(sym, entryResidue: true)) return false;
         sym = SymTable.Resolve(sym);
 
         if (sym is ConstSym c) return c.Value == 0;
