@@ -60,4 +60,6 @@ public enum HelperKind
     ReferenceOrContainsReferences,
     /// <summary>il2cpp_codegen_resolve_icall(const char*)：解析内部调用入口，返回函数指针；为空时抛出 MissingMethodException。</summary>
     ResolveIcall,
+    /// <summary>il2cpp_codegen_get_thread_static_data(Il2CppClass*)：取得当前线程的线程静态字段块指针。</summary>
+    ThreadStaticData,
 }

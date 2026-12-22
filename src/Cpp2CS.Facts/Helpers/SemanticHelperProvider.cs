@@ -647,7 +647,13 @@ public sealed class SemanticHelperProvider : IHelperIdentityProvider, IHelperDir
         var fn = Lift(address);
         if (fn is null) return null;
 
-        // 排除读取 MethodGenericMethod / MethodRgctxData 的泛型方法初始化函数。
+        // 排除读取 MethodGenericMethod / MethodRgctxData 的泛型方法初始化函数（先认 InitMethodRgctx，不误认作 ClassInit/InitializedTypeInfo）。
+        if (IsInitMethodRgctxHelper(address, fn, out var initRgctxCallee))
+        {
+            return new RuntimeHelper(address, HelperKind.InitMethodRgctx, null,
+                $"调用 0x{initRgctxCallee:x}（读取 MethodInfo+0x{layout.MethodRgctxData:x} 与 +0x{layout.MethodGenericMethod:x}）后返回 arg0", sites);
+        }
+
         if (AnyStatementMatches(fn, s => HasLoadAtOffset(s, layout.MethodGenericMethod) || HasLoadAtOffset(s, layout.MethodRgctxData)))
             return null;
 
@@ -812,7 +818,15 @@ public sealed class SemanticHelperProvider : IHelperIdentityProvider, IHelperDir
                 $"读取 MethodKlass+0x{layout.MethodKlass:x} → ClassImage+0x{layout.ClassImage:x} → ImageAssembly+0x{layout.ImageAssembly:x} 获取调用方程序集", sites);
         }
 
-        // 9. 静态 CRT memcpy / memset（由 il2cpp_value_box / il2cpp_object_new 语义锚定且经叶函数校验）。
+        // 9. ThreadStaticData（v31 双级索引）：读 [arg0 + ClassThreadStaticFieldsOffset] 后调 TlsGetValue/pthread_getspecific，
+        //    按 (idx >> 16) 与 (idx & 0xffff) 两级解引用返回线程静态块指针。
+        if (IsThreadStaticDataHelper(address, fn, out var tsLookup))
+        {
+            return new RuntimeHelper(address, HelperKind.ThreadStaticData, null,
+                $"读取 Il2CppClass+0x{layout.ClassThreadStaticFieldsOffset:x} 并经 0x{tsLookup:x} 按高低 16 位查询线程静态数据块", sites);
+        }
+
+        // 10. 静态 CRT memcpy / memset（由 il2cpp_value_box / il2cpp_object_new 语义锚定且经叶函数校验）。
         if (runtimeMemcpy is { } memcpyAddr && (address == memcpyAddr || chainLast == memcpyAddr)
             && IsRuntimeLeafCopyOrFill(chainLast, isFill: false))
         {
@@ -1373,6 +1387,232 @@ public sealed class SemanticHelperProvider : IHelperIdentityProvider, IHelperDir
 
         return AllCalls(fn).Any(c => c.Kind is CallKind.Direct or CallKind.Tail && c.Target is Const t
             && IsKnownKind(t.Value, HelperKind.Box));
+    }
+
+    private bool IsInitMethodRgctxHelper(ulong address, MachineFunction fn, out ulong inflateTarget)
+    {
+        inflateTarget = 0;
+        if (map.RegionOf(address) != CodeRegion.Runtime || noReturn.IsNoReturn(address)) return false;
+        if (fn.Blocks.Count > 4) return false;
+        if (AnyStatementMatches(fn, s => s is Store st && !IsStackAddress(st.Target))) return false;
+        if (!ReturnsArg0OnAllExits(fn)) return false;
+        var calls = AllCalls(fn).Where(c => !IsLandingPadCall(fn, c)).ToArray();
+        if (calls.Length != 1 || calls[0] is not { Kind: CallKind.Direct, Target: Const callee } call) return false;
+        if (call.Arguments.Length < 1 || ArgIndex(call.Arguments[0]) != 0) return false;
+        if (Lift(callee.Value) is not { } inner) return false;
+        if (AnyStatementMatches(inner, s => HasLoadAtOffset(s, layout.ClassInitializationExceptionGCHandle))) return false;
+
+        var defs = CollectDefines(inner);
+        var readsRgctx = false;
+        var readsGenericMethod = false;
+        var comparesRgctxNull = false;
+        foreach (var block in inner.Blocks)
+            foreach (var stmt in block.Statements)
+            {
+                if (stmt is Branch br && IsZeroTestOfMethodField(br.Condition, layout.MethodRgctxData, defs))
+                    comparesRgctxNull = true;
+                foreach (var op in ExprMap.Operands(stmt))
+                    foreach (var expr in ExprMap.Walk(op))
+                    {
+                        if (expr is Load { Width: 64, Address: var addr })
+                        {
+                            var a = UnwrapDefines(addr, defs, 6);
+                            if (IsOffsetFromArg(a, 0, layout.MethodRgctxData)) readsRgctx = true;
+                            if (IsOffsetFromArg(a, 0, layout.MethodGenericMethod)) readsGenericMethod = true;
+                        }
+                    }
+            }
+        if (!readsRgctx || !readsGenericMethod || !comparesRgctxNull) return false;
+        inflateTarget = callee.Value;
+        return true;
+    }
+
+    private bool IsZeroTestOfMethodField(Expr cond, int offset, Dictionary<Variable, Expr> defs)
+    {
+        var c = UnwrapDefines(cond, defs, 6);
+        Expr? lhs = null;
+        switch (c)
+        {
+            case Compare { Cond: Cond.Eq or Cond.Ne, Left: var l, Right: Const { Value: 0 } }:
+                lhs = l;
+                break;
+            case Compare { Cond: Cond.Eq or Cond.Ne, Left: Const { Value: 0 }, Right: var r }:
+                lhs = r;
+                break;
+            case TestFlags { Code: FlagCondition.Eq or FlagCondition.Ne, FlagsValue: var fl }
+                when UnwrapDefines(fl, defs, 6) is Flags { Kind: FlagKind.Logic, Left: var flL, Right: var flR }
+                    && (flR is null || Equals(UnwrapDefines(flL, defs, 6), UnwrapDefines(flR, defs, 6))):
+                lhs = flL;
+                break;
+            case TestFlags { Code: FlagCondition.Eq or FlagCondition.Ne, FlagsValue: var fl }
+                when UnwrapDefines(fl, defs, 6) is Flags { Kind: FlagKind.Sub, Left: var flL, Right: Const { Value: 0 } }:
+                lhs = flL;
+                break;
+        }
+        if (lhs is null) return false;
+        return UnwrapDefines(lhs, defs, 6) is Load { Width: 64, Address: var addr }
+            && IsOffsetFromArg(UnwrapDefines(addr, defs, 6), 0, offset);
+    }
+
+    private bool IsThreadStaticDataHelper(ulong address, MachineFunction fn, out ulong lookupTarget)
+    {
+        lookupTarget = 0;
+        if (noReturn.IsNoReturn(address) || fn.Blocks.Count != 1) return false;
+        if (AnyStatementMatches(fn, s => s is Store st && !IsStackAddress(st.Target))) return false;
+        var calls = AllCalls(fn).Where(c => !IsLandingPadCall(fn, c)).ToArray();
+        if (calls.Length != 1 || calls[0] is not { Kind: CallKind.Direct or CallKind.Tail, Target: Const next } call)
+            return false;
+        if (call.Arguments.Length < 1) return false;
+        var defs = CollectDefines(fn);
+        var argExpr = StripIntWrap(UnwrapDefines(call.Arguments[0], defs, 6));
+        if (argExpr is not Load { Width: 32, Address: var offAddr }
+            || !IsOffsetFromArg(UnwrapDefines(offAddr, defs, 6), 0, layout.ClassThreadStaticFieldsOffset))
+            return false;
+
+        var resolvedLookup = ResolveThreadStaticLookup(next.Value);
+        if (resolvedLookup == 0 || Lift(resolvedLookup) is not { } lookupFn || noReturn.IsNoReturn(resolvedLookup)) return false;
+        if (AnyStatementMatches(lookupFn, s => s is Store st && !IsStackAddress(st.Target))) return false;
+
+        var lookupCalls = AllCalls(lookupFn).Where(c => !IsLandingPadCall(lookupFn, c)).ToArray();
+        Variable? tlsVar = null;
+        var tlsCallCount = 0;
+        foreach (var lc in lookupCalls)
+        {
+            var imp = ImportNameOf(lc.Target);
+            if (imp is "TlsGetValue" or "pthread_getspecific")
+            {
+                tlsCallCount++;
+                tlsVar = lc.Defines.FirstOrDefault();
+            }
+            else if (imp is not "GetLastError")
+            {
+                return false;
+            }
+        }
+        if (tlsCallCount != 1 || tlsVar is null) return false;
+
+        var returns = lookupFn.Blocks.SelectMany(b => b.Statements).OfType<Return>().ToArray();
+        if (returns.Length == 0) return false;
+        var ldefs = CollectDefines(lookupFn);
+        foreach (var ret in returns)
+        {
+            if (ret.Value is null) return false;
+            var rVal = UnwrapDefines(ret.Value, ldefs, 8);
+            if (rVal is not Load { Width: 64, Address: var outerAddr }) return false;
+            if (!TrySplitScaled8(UnwrapDefines(outerAddr, ldefs, 8), ldefs, out var outerBase, out var lowIdx)) return false;
+            if (!IsLowWord16OfArg0(lowIdx, ldefs)) return false;
+            if (UnwrapDefines(outerBase, ldefs, 8) is not Load { Width: 64, Address: var innerAddr }) return false;
+            if (!TrySplitScaled8(UnwrapDefines(innerAddr, ldefs, 8), ldefs, out var innerBase, out var highIdx)) return false;
+            if (!IsHighWord16OfArg0(highIdx, ldefs)) return false;
+            if (UnwrapDefines(innerBase, ldefs, 8) is not Use tlsUse || tlsUse.Variable != tlsVar) return false;
+        }
+        lookupTarget = resolvedLookup;
+        return true;
+    }
+
+    private ulong ResolveThreadStaticLookup(ulong start)
+    {
+        var cur = start;
+        var seen = new HashSet<ulong>();
+        for (var hop = 0; hop < 4 && seen.Add(cur); hop++)
+        {
+            if (map.At(cur) is not { } range || range.Start != cur || range.Region == CodeRegion.Plt)
+                return 0;
+            if (Lift(cur) is not { } fn) return 0;
+            var calls = AllCalls(fn).Where(c => !IsLandingPadCall(fn, c)).ToArray();
+            if (fn.Blocks.Count == 1 && calls is [{ Kind: CallKind.Tail, Target: Const next }] && map.At(next.Value)?.Region != CodeRegion.Plt)
+            {
+                cur = next.Value;
+                continue;
+            }
+            return cur;
+        }
+        return 0;
+    }
+
+    private static Expr StripIntWrap(Expr expr) => expr switch
+    {
+        Ir.Convert { Kind: ConvKind.ZeroExtend or ConvKind.SignExtend or ConvKind.Truncate, Operand: var inner } => StripIntWrap(inner),
+        Extract { Low: 0, Width: 32, Operand: var inner } => StripIntWrap(inner),
+        _ => expr,
+    };
+
+    private static Expr StripIntWrapAndDefines(Expr expr, Dictionary<Variable, Expr> defs, int maxDepth = 8)
+    {
+        var cur = expr;
+        for (var i = 0; i < maxDepth; i++)
+        {
+            var next = StripIntWrap(cur);
+            if (next is Use u && defs.TryGetValue(u.Variable, out var dv))
+            {
+                cur = dv;
+                continue;
+            }
+            if (ReferenceEquals(next, cur)) return cur;
+            cur = next;
+        }
+        return cur;
+    }
+
+    private static bool TrySplitScaled8(Expr addr, Dictionary<Variable, Expr> defs, out Expr baseExpr, out Expr indexExpr)
+    {
+        baseExpr = null!;
+        indexExpr = null!;
+        if (addr is not Binary { Op: BinOp.Add, Left: var l, Right: var r }) return false;
+        var lu = UnwrapDefines(l, defs, 6);
+        var ru = UnwrapDefines(r, defs, 6);
+        if (IsScaledBy8(ru, out var ri)) { baseExpr = lu; indexExpr = ri; return true; }
+        if (IsScaledBy8(lu, out var li)) { baseExpr = ru; indexExpr = li; return true; }
+        return false;
+    }
+
+    private static bool IsScaledBy8(Expr e, out Expr index)
+    {
+        index = null!;
+        switch (e)
+        {
+            case Binary { Op: BinOp.Shl, Left: var l, Right: Const { Value: 3 } }:
+                index = l;
+                return true;
+            case Binary { Op: BinOp.Mul, Left: var l, Right: Const { Value: 8 } }:
+                index = l;
+                return true;
+            case Binary { Op: BinOp.Mul, Left: Const { Value: 8 }, Right: var r }:
+                index = r;
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private bool IsHighWord16OfArg0(Expr expr, Dictionary<Variable, Expr> defs)
+    {
+        var e = StripIntWrapAndDefines(expr, defs);
+        return e switch
+        {
+            Binary { Op: BinOp.LShr, Left: var l, Right: Const { Value: 16 } } => ArgIndex(StripIntWrapAndDefines(l, defs)) == 0,
+            Extract { Low: 16, Width: 16, Operand: var inner } => ArgIndex(StripIntWrapAndDefines(inner, defs)) == 0,
+            _ => false,
+        };
+    }
+
+    private bool IsLowWord16OfArg0(Expr expr, Dictionary<Variable, Expr> defs)
+    {
+        var e = UnwrapDefines(expr, defs, 8);
+        return e switch
+        {
+            Binary { Op: BinOp.And, Left: var l, Right: Const { Value: 0xFFFF } } => ArgIndex(StripIntWrapAndDefines(l, defs)) == 0,
+            Extract { Low: 0, Width: 16, Operand: var inner } => ArgIndex(StripIntWrapAndDefines(inner, defs)) == 0,
+            Ir.Convert { Kind: ConvKind.ZeroExtend, Operand: var z } => IsLowWord16OfArg0(z, defs),
+            Ir.Convert { Kind: ConvKind.Truncate, Width: 16, Operand: var inner } => ArgIndex(StripIntWrapAndDefines(inner, defs)) == 0,
+            _ => false,
+        };
+    }
+
+    private bool ReturnsArg0OnAllExits(MachineFunction fn)
+    {
+        var returns = fn.Blocks.SelectMany(b => b.Statements).OfType<Return>().ToArray();
+        return returns.Length > 0 && returns.All(r => r.Value is { } v && ArgIndex(v) == 0);
     }
 
     private bool IsExecutingAssemblyHelper(MachineFunction fn)

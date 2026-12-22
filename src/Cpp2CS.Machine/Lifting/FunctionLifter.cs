@@ -31,12 +31,14 @@ public sealed class FunctionLifter
     private readonly ImageSection? got;
     private readonly ImageSection[] constant;
     private readonly HashSet<Storage> calleeSaved;
+    private readonly HashSet<Storage> preservedVectors;
 
     public FunctionLifter(IFunctionFacts facts, ICallModel? calls = null)
     {
         this.facts = facts;
         Machine = facts.Machine;
         calleeSaved = Machine.Convention.PreservedIntegers.ToHashSet();
+        preservedVectors = Machine.Convention.PreservedVectors.ToHashSet();
         cfg = new CfgBuilder(Machine, facts.Code);
         knownCalls = new FactsCallModel(facts, Machine.Convention);
         this.calls = calls ?? knownCalls;
@@ -54,7 +56,10 @@ public sealed class FunctionLifter
     private bool closureCycle;
     private readonly Dictionary<ulong, bool> outlined = [];
     private readonly HashSet<ulong> outlinedActive = [];
+    private readonly Dictionary<ulong, bool> smallHelpers = [];
     private const int OutlinedHelperBytes = 96;
+    private const int SmallHelperBytes = 96;
+    private const int SmallHelperMaxDepth = 3;
     private const int InvokerHelperBytes = 256;
 
     /// <summary>
@@ -89,7 +94,79 @@ public sealed class FunctionLifter
     private bool IsOutlinedHelper(ulong target)
     {
         if (outlined.TryGetValue(target, out var known)) return known;
-        return outlined[target] = OutlinedHelperShape(target);
+        if (OutlinedHelperShape(target)) return outlined[target] = true;
+        var active = new HashSet<ulong>();
+        var sawCycle = false;
+        var small = IsExpandableSmallHelper(target, 0, active, ref sawCycle);
+        if (!sawCycle) outlined[target] = small;
+        return small;
+    }
+
+    /// <summary>
+    /// 未内联的小型运行时辅助函数展开判定：
+    /// 不在托管登记表/已知 helper/内部调用实现中，无异常区与全局数据引用，
+    /// 大小不超过 <see cref="SmallHelperBytes"/>、无循环/间接跳转/间接调用/未知指令/原子访问/向量被调者保存寄存器写入，
+    /// 且内部直接或尾调用均为已知 helper、已登记目标或深度不超过 <see cref="SmallHelperMaxDepth"/> 的无环同类小函数。
+    /// </summary>
+    private bool IsExpandableSmallHelper(ulong target, int depth, HashSet<ulong> active, ref bool sawCycle)
+    {
+        if (depth > SmallHelperMaxDepth) return false;
+        if (!active.Add(target))
+        {
+            sawCycle = true;
+            return false;
+        }
+        try
+        {
+            if (depth == 0 && smallHelpers.TryGetValue(target, out var cached)) return cached;
+            var result = CheckSmallHelper(target, depth, active, ref sawCycle);
+            if (depth == 0 && !sawCycle) smallHelpers[target] = result;
+            return result;
+        }
+        finally { active.Remove(target); }
+    }
+
+    private bool CheckSmallHelper(ulong target, int depth, HashSet<ulong> active, ref bool sawCycle)
+    {
+        if (facts.Code.RegionOf(target) is not CodeRegion.Runtime
+            || facts.IsInternalCallImplementation(target)
+            || facts.HelperKindAt(target) is not HelperKind.Unknown
+            || knownCalls.Signature(target) is not null
+            || facts.Code.At(target) is not { Size: <= SmallHelperBytes } range || range.Start != target
+            || facts.Exceptions.RegionsOf(range).Length != 0
+            || facts.SharedFieldTemplateWidth(target) != 0) return false;
+        if (Machine.HasGlobalDataReference(range.Start, range.End)) return false;
+
+        var inner = cfg.Build(target);
+        if (inner.Problems.Count > 0 || inner.UnresolvedIndirectJumps > 0) return false;
+        const ulong syntheticMask = 1UL << 61;
+        long totalBytes = 0;
+        foreach (var block in inner.Blocks)
+        {
+            if (block.Start < syntheticMask)
+            {
+                if (!range.Contains(block.Start)) return false;
+                if (block.End > block.Start) totalBytes += (long)(block.End - block.Start);
+            }
+            if (block.NormalSuccessors.Any(s => s.Index <= block.Index)) return false;
+            foreach (var stmt in block.Statements)
+            {
+                if (stmt is Opaque or Trap or IndirectJump or OrderedAccess) return false;
+                if (stmt is Assign assign && preservedVectors.Contains(assign.Target)) return false;
+                if (stmt is Call call)
+                {
+                    if (call.Kind is not (CallKind.Direct or CallKind.Tail) || call.Target is not Const callee)
+                        return false;
+                    if (block.Start >= syntheticMask && !facts.Code.IsEntry(callee.Value))
+                        return false;
+                    var knownCallee = facts.HelperKindAt(callee.Value) is not HelperKind.Unknown
+                        || knownCalls.Signature(callee.Value) is not null;
+                    if (!knownCallee && !IsExpandableSmallHelper(callee.Value, depth + 1, active, ref sawCycle))
+                        return false;
+                }
+            }
+        }
+        return totalBytes <= SmallHelperBytes;
     }
 
     private bool OutlinedHelperShape(ulong target)

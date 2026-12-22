@@ -30,21 +30,33 @@ internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosur
     public void Run(MachineFunction function)
     {
         var depth = new Dictionary<Block, int>();
+        var ancestors = new Dictionary<Block, (Block? Parent, ulong Function)>();
         var added = 0;
         var changed = false;
         var work = new Stack<Block>(function.Blocks);
+        bool InAncestors(Block block, ulong target)
+        {
+            if (target == function.Entry) return true;
+            for (var current = block; ancestors.TryGetValue(current, out var entry); current = entry.Parent!)
+            {
+                if (entry.Function == target) return true;
+                if (entry.Parent is null) break;
+            }
+            return false;
+        }
         while (work.TryPop(out var block))
         {
             var level = depth.GetValueOrDefault(block);
             if (level >= MaxDepth || added >= MaxBlocks) continue;
             bool Candidate(Stmt statement) => statement is Call { Kind: CallKind.Direct or CallKind.Tail, DoesNotReturn: false, Target: Const target }
-                && target.Value != function.Entry && (isOutlined(target.Value) || isClosure(target.Value));
+                && !InAncestors(block, target.Value) && (isOutlined(target.Value) || isClosure(target.Value));
             var index = block.Statements.FindIndex(Candidate);
             while (index >= 0 && !isOutlined(((Const)((Call)block.Statements[index]).Target).Value) && !StackAddressInFirstArgument(function, block, index))
                 index = block.Statements.FindIndex(index + 1, Candidate);
             if (index < 0) continue;
             var call = (Call)block.Statements[index];
-            var callee = cfg.Build(((Const)call.Target).Value);
+            var calleeAddress = ((Const)call.Target).Value;
+            var callee = cfg.Build(calleeAddress);
             if (callee.Problems.Count > 0) continue;
             var (blocks, continuation) = Inline(block, index, callee);
             added += blocks.Count;
@@ -54,10 +66,15 @@ internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosur
             {
                 function.Blocks.Add(continuation);
                 depth[continuation] = level;
+                if (ancestors.TryGetValue(block, out var parentEntry)) ancestors[continuation] = parentEntry;
                 work.Push(continuation);
             }
-            foreach (var clone in blocks) depth[clone] = level + 1;
-            foreach (var clone in blocks) work.Push(clone);
+            foreach (var clone in blocks)
+            {
+                depth[clone] = level + 1;
+                ancestors[clone] = (block, calleeAddress);
+                work.Push(clone);
+            }
         }
         if (changed) function.Renumber();
     }
@@ -160,7 +177,9 @@ internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosur
             .Distinct().ToDictionary(t => t, _ => Storage.Temp(temporaries++));
         foreach (var (register, temporary) in renamed)
         {
-            Expr initial = new Read(register, register.Width);
+            Expr initial = register == stackPointer && call.StackPointer is { } callSp
+                ? callSp
+                : new Read(register, register.Width);
             if (register == stackPointer && adjustCallSp)
                 initial = Fold.Binary(BinOp.Sub, initial, Expr.C((ulong)returnAddressSize, register.Width), register.Width);
             block.Statements.Add(new Assign(call.Address, temporary, initial));

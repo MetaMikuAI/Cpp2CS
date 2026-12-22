@@ -73,6 +73,7 @@ internal static class FactCallSignatures
         HelperKind.GenericVirtualResolver => new([X(0), X(1)], [X(0)], "helper"),
         HelperKind.ReferenceOrContainsReferences => new([X(0)], [X(0)], "helper"),
         HelperKind.ResolveIcall => new([X(0)], [X(0)], "helper"),
+        HelperKind.ThreadStaticData => new([X(0)], [X(0)], "helper"),
         HelperKind.Import => helper.Detail switch
         {
             "memcpy" or "memmove" or "memset" => new([X(0), X(1), X(2)], [X(0)], "libc"),
