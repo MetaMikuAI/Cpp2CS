@@ -324,6 +324,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
 
     private static bool SameIdentity(EventInfo a, EventInfo b) => (a.Identity, b.Identity) switch
     {
+        (DefinitionRef x, DefinitionRef y) when a.Kind == EventKind.ClassInit && b.Kind == EventKind.ClassInit => TypeRefs.SameInstantiation(x, y),
         (MethodRef x, MethodRef y) => x.Equals(y) || SharedCode(x, y) || a.Virtual && b.Virtual && SameSlot(x.Method, y.Method),
         (TypeRef x, TypeRef y) => SharedType(x, y),
         (TypeDef x, TypeDef y) => ReferenceEquals(x, y),
@@ -529,7 +530,11 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
             }
             if (!consistent || root is null || open.Count == 0) continue;
             if (path.B.Trace.FirstOrDefault(p => p.Version == version) is not { } point) continue;
-            var heap = new SideState { Frames = [], Writes = point.Writes, Version = point.Version, Exposed = point.Exposed, Fresh = point.Fresh };
+            var heap = new SideState
+            {
+                Frames = [], Writes = point.Writes, Version = point.Version, Exposed = point.Exposed, Fresh = point.Fresh,
+                Initialized = point.Initialized, ActiveCctors = point.ActiveCctors,
+            };
             var trial = new Dictionary<Term, Term>(ReferenceEqualityComparer.Instance);
             foreach (var i in open)
             {

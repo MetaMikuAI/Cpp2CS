@@ -611,7 +611,7 @@ internal sealed class InlineProof
     private IReadOnlyList<(MethodRef Method, Program Template)> Candidates(FieldRef field, TypeRef? receiver)
     {
         if (candidates.TryGetValue((field, receiver), out var known)) return known;
-        var extra = evidence.FieldReferrers(field, out var clipped);
+        var extra = evidence.FieldReferrers(field, receiver, out var clipped);
         if (clipped > 0)
             rules.Add(new(ProofRule, 0, Cpp2CS.Diagnostics.RewriteStatus.Blocked, "candidates-cap",
                 $"字段 {field.Field.Owner.FullName}.{field.Field.Name} 的反向候选超过上限 {MemberReferrers.MaxPerMember}，截断 {clipped} 个", null));

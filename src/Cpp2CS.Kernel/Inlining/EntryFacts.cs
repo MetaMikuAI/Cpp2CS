@@ -20,13 +20,15 @@ internal sealed class EntryFacts
         public HashSet<Variable> NonNull { get; init; } = [];
         public HashSet<int> NonNullArgs { get; init; } = [];
         public HashSet<Variable> Escaped { get; init; } = [];
+        public HashSet<int> EscapedArgs { get; init; } = [];
         public HashSet<Variable> ReadCells { get; init; } = [];
-        public HashSet<TypeDef> Initialized { get; init; } = [];
+        public HashSet<DefinitionRef> Initialized { get; init; } = new(InstantiationComparer.Instance);
         public State Copy() => new()
         {
             Vars = new(Vars), Known = new(Known), Literals = new(Literals),
             NonNull = [.. NonNull], NonNullArgs = [.. NonNullArgs],
-            Escaped = [.. Escaped], ReadCells = [.. ReadCells], Initialized = [.. Initialized],
+            Escaped = [.. Escaped], EscapedArgs = [.. EscapedArgs],
+            ReadCells = [.. ReadCells], Initialized = new(Initialized, InstantiationComparer.Instance),
         };
 
         /// <summary>v 等于位置 e 此刻的内容：v 的定义就是 e，或 e 已知存着与 v 相同的值。</summary>
@@ -58,6 +60,11 @@ internal sealed class EntryFacts
             var escapedBefore = Escaped.Count;
             Escaped.UnionWith(other.Escaped);
             changed |= Escaped.Count != escapedBefore;
+            var escapedArgsBefore = EscapedArgs.Count;
+            EscapedArgs.UnionWith(other.EscapedArgs);
+            changed |= EscapedArgs.Count != escapedArgsBefore;
+            changed |= NonNull.RemoveWhere(Escaped.Contains) > 0;
+            changed |= NonNullArgs.RemoveWhere(EscapedArgs.Contains) > 0;
             var readBefore = ReadCells.Count;
             ReadCells.UnionWith(other.ReadCells);
             changed |= ReadCells.Count != readBefore;
@@ -87,7 +94,7 @@ internal sealed class EntryFacts
         void Enqueue(ulong block) => pending.Add((rank.GetValueOrDefault(block, int.MaxValue), block));
         var start = new State();
         if (body.Method.DeclaringType is DefinitionRef owner && (!owner.Definition.IsValueType || body.Method.Method.IsStatic))
-            start.Initialized.Add(owner.Definition);
+            start.Initialized.Add(owner);
         entries[body.Blocks[0].Address] = start;
         foreach (var handler in roots.Skip(1)) entries[handler] = new State();
         foreach (var root in roots) Enqueue(root);
@@ -242,14 +249,43 @@ internal sealed class EntryFacts
         _ => null,
     };
 
+    private static void AddNonNull(State facts, Variable variable)
+    {
+        if (!facts.Escaped.Contains(variable)) facts.NonNull.Add(variable);
+    }
+
+    private static void AddNonNullArg(State facts, int argIndex)
+    {
+        if (!facts.EscapedArgs.Contains(argIndex)) facts.NonNullArgs.Add(argIndex);
+    }
+
+    private static void EscapeArg(State facts, int argIndex)
+    {
+        facts.EscapedArgs.Add(argIndex);
+        facts.NonNullArgs.Remove(argIndex);
+    }
+
+    private static ArgumentValue? RootArg(ManagedValue value) => value switch
+    {
+        ArgumentValue arg => arg,
+        FieldValue f when !ManagedTypes.IsReferenceType(f.Receiver.Type) && f.Receiver.Type is not (ByRefRef or PointerRef) => RootArg(f.Receiver),
+        _ => null,
+    };
+
     private void EscapeAddresses(ManagedValue value, State facts)
     {
         foreach (var address in ManagedValues.Walk(value).OfType<AddressValue>())
+        {
             if (RootLocal(address.Target) is { } local)
             {
                 facts.Escaped.Add(local.Variable);
                 Redefine(facts, local.Variable);
             }
+            else if (RootArg(address.Target) is { } arg)
+            {
+                EscapeArg(facts, arg.Index);
+            }
+        }
     }
 
     private void NoteReadCells(ManagedValue value, State facts)
@@ -270,10 +306,10 @@ internal sealed class EntryFacts
     private static bool PreciseInit(TypeDef type) =>
         (type.Attributes & System.Reflection.TypeAttributes.BeforeFieldInit) == 0 && type.Methods.Any(m => m.Name == ".cctor");
 
-    /// <summary>语句执行之后：解引用过的局部与实参非空，访问过的静态字段、精确静态调用、非值类型构造与 RunClassConstructor 的类型已初始化。</summary>
+    /// <summary>语句执行之后：必定求值到的解引用过的局部与实参非空，访问过的静态字段、精确静态调用、非值类型构造与 RunClassConstructor 的类型实例已初始化。</summary>
     private void Dereferenced(ManagedStatement statement, State facts)
     {
-        foreach (var value in ManagedValues.Of(statement).SelectMany(ManagedValues.Walk))
+        foreach (var value in ManagedValues.Of(statement).SelectMany(ManagedValues.WalkEvaluated))
         {
             var receiver = value switch
             {
@@ -285,22 +321,22 @@ internal sealed class EntryFacts
                 UnboxAddressValue u => u.Operand,
                 _ => null,
             };
-            if (receiver is LocalValue local) facts.NonNull.Add(local.Variable);
-            else if (receiver is ArgumentValue arg) facts.NonNullArgs.Add(arg.Index);
-            if (value is StaticFieldValue s2 && s2.Field.DeclaringType is DefinitionRef owner) facts.Initialized.Add(owner.Definition);
-            if (value is NewObjectValue { Type: DefinitionRef created } && !created.Definition.IsValueType) facts.Initialized.Add(created.Definition);
+            if (receiver is LocalValue local) AddNonNull(facts, local.Variable);
+            else if (receiver is ArgumentValue arg) AddNonNullArg(facts, arg.Index);
+            if (value is StaticFieldValue s2 && s2.Field.DeclaringType is DefinitionRef owner) facts.Initialized.Add(owner);
+            if (value is NewObjectValue { Type: DefinitionRef created } && !created.Definition.IsValueType) facts.Initialized.Add(created);
         }
-        if (statement is ManagedCall { Invocation: { Virtual: true, Receiver: LocalValue called } }) facts.NonNull.Add(called.Variable);
-        else if (statement is ManagedCall { Invocation: { Virtual: true, Receiver: ArgumentValue calledArg } }) facts.NonNullArgs.Add(calledArg.Index);
+        if (statement is ManagedCall { Invocation: { Virtual: true, Receiver: LocalValue called } }) AddNonNull(facts, called.Variable);
+        else if (statement is ManagedCall { Invocation: { Virtual: true, Receiver: ArgumentValue calledArg } }) AddNonNullArg(facts, calledArg.Index);
         if (statement is ManagedCall { Invocation: { Receiver: null, Method: var method, Arguments: var args } })
         {
-            if (method.DeclaringType is DefinitionRef type && PreciseInit(type.Definition)) facts.Initialized.Add(type.Definition);
+            if (method.DeclaringType is DefinitionRef type && PreciseInit(type.Definition)) facts.Initialized.Add(type);
             if (method.Method.Owner.FullName == "System.Runtime.CompilerServices.RuntimeHelpers"
                 && method.Method.Name == "RunClassConstructor"
                 && args.Count == 1)
             {
                 var arg = args[0] is LocalValue lv && facts.Vars.TryGetValue(lv.Variable, out var def) ? def : args[0];
-                if (arg is TypeHandleValue { Target: DefinitionRef initializedType }) facts.Initialized.Add(initializedType.Definition);
+                if (arg is TypeHandleValue { Target: DefinitionRef initializedType }) facts.Initialized.Add(initializedType);
             }
         }
     }
@@ -333,7 +369,7 @@ internal sealed class EntryFacts
                         break;
                     }
                     if (Evaluable(value) && !Mentions(value, variable)) facts.Vars[variable] = value;
-                    if (nonNull) facts.NonNull.Add(variable);
+                    if (nonNull) AddNonNull(facts, variable);
                     break;
                 }
             case ManagedStore s:
@@ -342,6 +378,13 @@ internal sealed class EntryFacts
                     NoteReadCells(s.Value, facts);
                     if (s.Target is not LocalValue) NoteReadCells(s.Target, facts);
                     Dereferenced(statement, facts);
+                    if (s.Target is ArgumentValue argTarget)
+                    {
+                        EscapeAddresses(s.Value, facts);
+                        facts.NonNullArgs.Remove(argTarget.Index);
+                        Kill(facts, v => MemoryReads(v).Any(read => Clobbers(s.Target, read)));
+                        break;
+                    }
                     if (s.Target is LocalValue local)
                     {
                         var value = Propagate(s.Value, facts);
@@ -352,7 +395,7 @@ internal sealed class EntryFacts
                         if (!facts.Escaped.Contains(local.Variable))
                         {
                             if (constValue is not null) facts.Vars[local.Variable] = constValue;
-                            if (nonNull) facts.NonNull.Add(local.Variable);
+                            if (nonNull) AddNonNull(facts, local.Variable);
                         }
                         break;
                     }
@@ -404,7 +447,7 @@ internal sealed class EntryFacts
             var target = edge.Copies[i].Target.Variable;
             if (!program.AddressTaken.Contains(target) && Evaluable(values[i]) && edge.Copies.All(c => !Mentions(values[i], c.Target.Variable)))
                 facts.Vars[target] = values[i];
-            if (nonNull[i] && !facts.Escaped.Contains(target)) facts.NonNull.Add(target);
+            if (nonNull[i]) AddNonNull(facts, target);
         }
     }
 

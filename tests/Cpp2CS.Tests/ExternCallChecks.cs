@@ -1,5 +1,7 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Reflection;
+using Cpp2CS.Calls;
 using Cpp2CS.Facts;
 using Cpp2CS.Idioms;
 using Cpp2CS.Image;
@@ -177,6 +179,37 @@ internal static class ExternCallChecks
         InternalCallRejectCases(check, fixture);
         PlatformInvokeCases(check, fixture);
         PartialRegisterMetadataGuardCases(check, fixture);
+        SummaryAndTopLevelCachesIsolated(check, fixture);
+    }
+
+    private static void SummaryAndTopLevelCachesIsolated(Assertions check, ModelFixture fixture)
+    {
+        var facts = Facts(fixture.Model, fixture.Model.Image);
+        var types = new ManagedTypes(facts.Model, facts.Layouts);
+        var targetRef = MethodRef.Open(fixture.Target);
+        var req = new MethodRequest(targetRef, fixture.Target.Address, RecoveryMode.Instance);
+        var topSentinel = new MethodRecoveryResult(targetRef, fixture.Target.Address, null, [new(fixture.Target.Address, "top-sentinel")]);
+        var sumSentinel = new MethodRecoveryResult(targetRef, fixture.Target.Address, null, [new(fixture.Target.Address, "sum-sentinel")]);
+
+        // 顶层缓存结果不得被摘要路径读到，摘要也不得覆盖顶层缓存。
+        var topCache = new ConcurrentDictionary<MethodRequest, MethodRecoveryResult> { [req] = topSentinel };
+        var sumCache = new ConcurrentDictionary<MethodRequest, MethodRecoveryResult>();
+        var d1 = new MethodDecompiler(facts, types, topCache, sumCache);
+        var gotSum = d1.Summary(targetRef);
+        check.True(gotSum is { Declaration: RuntimeDeclarationKind.InternalCall } && sumCache.ContainsKey(req),
+            "摘要路径不得读取顶层缓存，且应只写入摘要缓存");
+        check.True(ReferenceEquals(topCache[req], topSentinel), "摘要路径不得覆盖顶层缓存");
+        check.True(ReferenceEquals(d1.Template(targetRef), gotSum), "Template 应从摘要缓存读取");
+
+        // 摘要缓存结果不得被顶层 Recover 读到。
+        topCache.Clear();
+        sumCache[req] = sumSentinel;
+        var d2 = new MethodDecompiler(facts, types, topCache, sumCache);
+        var gotTop = d2.Recover(targetRef, fixture.Target.Address);
+        check.True(gotTop is { Declaration: RuntimeDeclarationKind.InternalCall } && topCache.ContainsKey(req),
+            "顶层 Recover 不得读取摘要缓存，且应只写入顶层缓存");
+        check.True(ReferenceEquals(sumCache[req], sumSentinel), "顶层 Recover 不得覆盖摘要缓存");
+        check.True(ReferenceEquals(d2.Template(targetRef), sumSentinel), "Template 不得返回顶层缓存结果");
     }
 
     private static void InternalCallDeclarationCases(Assertions check, ModelFixture fixture)

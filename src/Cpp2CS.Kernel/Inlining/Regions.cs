@@ -22,7 +22,7 @@ internal sealed class EntryState
 {
     public required Term[] Arguments { get; init; }
     public required ImmutableList<Term> Phi { get; init; }
-    public required ImmutableHashSet<TypeDef> Initialized { get; init; }
+    public required ImmutableHashSet<DefinitionRef> Initialized { get; init; }
     public ImmutableHashSet<Variable> Escaped { get; init; } = ImmutableHashSet<Variable>.Empty;
     public ImmutableHashSet<Variable> ReadCells { get; init; } = ImmutableHashSet<Variable>.Empty;
     public required Func<LocalValue, Term> Value { get; init; }
@@ -208,7 +208,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         phi = ImmutableList.CreateRange(phi.Where(l => !l.IsConstant).Distinct(ReferenceEqualityComparer.Instance).Cast<Term>());
         return new EntryState
         {
-            Arguments = arguments, Phi = phi, Initialized = facts.Initialized.ToImmutableHashSet(),
+            Arguments = arguments, Phi = phi, Initialized = facts.Initialized.ToImmutableHashSet(InstantiationComparer.Instance),
             Escaped = facts.Escaped.ToImmutableHashSet(), ReadCells = facts.ReadCells.ToImmutableHashSet(),
             Value = Local, Evaluated = evaluated, Heap = heap, Evaluate = Evaluate,
         };
@@ -261,9 +261,12 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             Program = program, Id = 0, Unit = program.BlockUnits[attempt.Block], Op = FirstOp(program, attempt.Block, attempt.Index),
             Arguments = attempt.Entry.Arguments, Temps = new Term[Math.Max(1, program.Temps)],
         };
+        var activeCctors = program.Method.Method.Name == ".cctor" && program.Method.DeclaringType is DefinitionRef cctorOwner
+            ? ImmutableHashSet.Create(InstantiationComparer.Instance, cctorOwner)
+            : ImmutableHashSet.Create<DefinitionRef>(InstantiationComparer.Instance);
         var side = new SideState
         {
-            Frames = [frame], Initialized = attempt.Entry.Initialized, Entry = attempt.Entry.Value,
+            Frames = [frame], Initialized = attempt.Entry.Initialized, ActiveCctors = activeCctors, Entry = attempt.Entry.Value,
             LeakedCells = attempt.Entry.Escaped.Select(v => attempt.Terms.CellRoot(0, v, FieldPath.Empty)).ToImmutableHashSet<Term>(ReferenceEqualityComparer.Instance),
             ReadCells = attempt.Entry.ReadCells.Select(v => attempt.Terms.CellRoot(0, v, FieldPath.Empty)).ToImmutableHashSet<Term>(ReferenceEqualityComparer.Instance),
             Tracing = tracing, PendingAt = tracing ? (b, i) => HasPending(program.Blocks[b].Statements[i]) : null,
@@ -293,9 +296,12 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         // 调用点的异常上下文：模板中的抛出都从调用处传出。
         var region = attempt.Caller.HandlerOf(attempt.Block);
         var live = new Dictionary<Variable, Term>();
+        var activeCctors = attempt.Caller.Method.Method.Name == ".cctor" && attempt.Caller.Method.DeclaringType is DefinitionRef cctorOwner
+            ? ImmutableHashSet.Create(InstantiationComparer.Instance, cctorOwner)
+            : ImmutableHashSet.Create<DefinitionRef>(InstantiationComparer.Instance);
         var side = new SideState
         {
-            Frames = [], Initialized = attempt.Entry.Initialized,
+            Frames = [], Initialized = attempt.Entry.Initialized, ActiveCctors = activeCctors,
             OuterContext = (region?.HandlerEntry, live),
         };
         var evt = new EventInfo(attempt.Candidate.Kind == ReplacementKind.Construct ? EventKind.Construct : EventKind.Call, method,
@@ -385,9 +391,10 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         public int Covered { get; init; }
     }
 
-    private static SideState Snapshot(TracePoint point) => new()
+    internal static SideState Snapshot(TracePoint point) => new()
     {
         Frames = [], Writes = point.Writes, Version = point.Version, Exposed = point.Exposed, Fresh = point.Fresh,
+        Initialized = point.Initialized, ActiveCctors = point.ActiveCctors,
     };
 
     /// <summary>
@@ -1220,9 +1227,9 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
     }
 
     /// <summary>代入绑定后的模板状态：写入表中的形参换成调用方的值。</summary>
-    private static SideState Applied(Solver solver, SideState side) => new()
+    internal static SideState Applied(Solver solver, SideState side) => new()
     {
-        Frames = [], Version = side.Version, Exposed = side.Exposed, Fresh = side.Fresh, Initialized = side.Initialized,
+        Frames = [], Version = side.Version, Exposed = side.Exposed, Fresh = side.Fresh, Initialized = side.Initialized, ActiveCctors = side.ActiveCctors,
         Writes = ImmutableList.CreateRange(side.Writes.Select(w => (solver.Apply(w.Location), solver.Apply(w.Value)))),
     };
 
@@ -1576,9 +1583,9 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         return null;
     }
 
-    private static SideState WithUnchanged(SideState side, IReadOnlySet<ulong> unchanged) => new()
+    internal static SideState WithUnchanged(SideState side, IReadOnlySet<ulong> unchanged) => new()
     {
-        Frames = side.Frames, Writes = side.Writes, Initialized = side.Initialized, Entry = side.Entry, Unchanged = unchanged,
+        Frames = side.Frames, Version = side.Version, Writes = side.Writes, Initialized = side.Initialized, ActiveCctors = side.ActiveCctors, Entry = side.Entry, Unchanged = unchanged,
         AllocationTarget = side.AllocationTarget, Stop = side.Stop,
     };
 }

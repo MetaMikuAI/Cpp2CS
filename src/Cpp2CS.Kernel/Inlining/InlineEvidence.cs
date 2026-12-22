@@ -7,7 +7,7 @@ namespace Cpp2CS.Recovery.Inlining;
 /// 各自只按自身形态筛选和证明；下降只查询可访问性，不做内联证明。
 /// </summary>
 internal sealed class InlineEvidence(ManagedTypes types, MethodRef caller, Func<MethodRef, MethodRecoveryResult?> summaries,
-    IReadOnlyList<MethodRef>? referenced = null, MemberReferrers? referrers = null, Action? onReferrerUsed = null)
+    IReadOnlyList<MethodRef>? referenced = null, MemberReferrers? referrers = null)
 {
     private readonly Dictionary<DefinitionRef, MethodRef[]> parameterReaders = [];
 
@@ -23,14 +23,13 @@ internal sealed class InlineEvidence(ManagedTypes types, MethodRef caller, Func<
     /// initialized 是原生访问本身已触发初始化的类型（静态字段访问的所在类型）：方法体不含进入静态方法前的隐式类初始化，
     /// 因此不能额外触发其他类型的精确静态构造。
     /// </summary>
-    public string? CallFailure(MethodRef method, TypeRef? receiver, TypeRef? initialized, IReadOnlySet<TypeDef>? initializedTypes = null)
+    public string? CallFailure(MethodRef method, TypeRef? receiver, TypeRef? initialized, IReadOnlySet<DefinitionRef>? initializedTypes = null)
     {
         var definition = method.Method;
         if (!ManagedAccess.Method(types, caller.Method.Owner, method, definition.IsStatic ? null : receiver))
             return $"{definition.Name} 对调用方不可访问";
         if (definition.IsStatic && !method.DeclaringType.Equals(initialized)
-            && initializedTypes?.Contains(definition.Owner) != true
-            && (definition.Owner.Attributes & TypeAttributes.BeforeFieldInit) == 0
+            && !(method.DeclaringType is DefinitionRef owner && initializedTypes?.Contains(owner) == true)
             && definition.Owner.Methods.Any(m => m.Name == ".cctor"))
             return $"{definition.Name} 会额外触发访问器所属类型的静态初始化";
         return null;
@@ -67,10 +66,8 @@ internal sealed class InlineEvidence(ManagedTypes types, MethodRef caller, Func<
                 yield return method;
         if (referrers is not null)
         {
-            var extras = referrers.ForField(field.Field, caller.Method.Owner.Assembly, out _);
-            if (extras.Count > 0) onReferrerUsed?.Invoke();
-            foreach (var method in extras)
-                if (method.Method.Name != ".cctor" && ReferrerCompatible(method, field.DeclaringType) && seen.Add(method))
+            foreach (var method in FieldReferrers(field, receiver, out _))
+                if (seen.Add(method))
                     yield return method;
         }
     }
@@ -81,12 +78,14 @@ internal sealed class InlineEvidence(ManagedTypes types, MethodRef caller, Func<
         return candidate.DeclaringType.Equals(owner) && candidate.Method.GenericParameters.Count == 0;
     }
 
-    public IEnumerable<MethodRef> FieldReferrers(FieldRef field, out int clipped)
+    public IEnumerable<MethodRef> FieldReferrers(FieldRef field, TypeRef? receiver, out int clipped)
     {
         if (referrers is null) { clipped = 0; return []; }
-        var extras = referrers.ForField(field.Field, caller.Method.Owner.Assembly, out clipped);
-        if (extras.Count > 0) onReferrerUsed?.Invoke();
-        return extras;
+        return referrers.ForField(field.Field, caller.Method.Owner.Assembly, out clipped, m =>
+            m.Method.Name != ".cctor"
+            && (m.MethodArguments.Count == 0 || m.IsClosed)
+            && ReferrerCompatible(m, field.DeclaringType)
+            && (m.Method.Name == ".ctor" || ManagedAccess.Method(types, caller.Method.Owner, m, m.Method.IsStatic ? null : receiver)));
     }
 
     /// <summary>
@@ -142,10 +141,15 @@ internal sealed class InlineEvidence(ManagedTypes types, MethodRef caller, Func<
         clipped = 0;
         if (referrers is not null)
         {
-            var extras = referrers.ForMethod(target.Method, caller.Method.Owner.Assembly, out clipped);
-            if (extras.Count > 0) onReferrerUsed?.Invoke();
+            var extras = referrers.ForMethod(target.Method, caller.Method.Owner.Assembly, out clipped, m =>
+                m.Method != target.Method
+                && m.Method != caller.Method
+                && m.Method.Name != ".cctor"
+                && (m.MethodArguments.Count == 0 || m.IsClosed)
+                && ReferrerCompatible(m, target.DeclaringType)
+                && ManagedAccess.Method(types, caller.Method.Owner, m, m.Method.IsStatic ? null : (receiver ?? m.DeclaringType)));
             foreach (var method in extras)
-                if (method.Method.Name != ".cctor" && ReferrerCompatible(method, target.DeclaringType) && seen.Add(method))
+                if (seen.Add(method))
                     list.Add(method);
         }
         return list;

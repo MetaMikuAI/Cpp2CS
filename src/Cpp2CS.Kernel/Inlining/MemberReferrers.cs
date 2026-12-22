@@ -23,27 +23,21 @@ internal sealed class MemberReferrers
     private readonly Dictionary<MethodDef, MethodRef[]> methodReferrers;
     private readonly Dictionary<FieldDef, MethodRef[]> fieldReferrers;
     private readonly Dictionary<TypeDef, MethodRef[]> typeReferrers;
-    private readonly Dictionary<MethodDef, int> methodClipped;
-    private readonly Dictionary<FieldDef, int> fieldClipped;
-    private readonly Dictionary<TypeDef, int> typeClipped;
+    private readonly Dictionary<MethodRef, ulong> sizes;
     private readonly ICodeMap? code;
 
     private MemberReferrers(
         ICodeMap? code,
+        Dictionary<MethodRef, ulong> sizes,
         Dictionary<MethodDef, MethodRef[]> methodReferrers,
         Dictionary<FieldDef, MethodRef[]> fieldReferrers,
-        Dictionary<TypeDef, MethodRef[]> typeReferrers,
-        Dictionary<MethodDef, int> methodClipped,
-        Dictionary<FieldDef, int> fieldClipped,
-        Dictionary<TypeDef, int> typeClipped)
+        Dictionary<TypeDef, MethodRef[]> typeReferrers)
     {
         this.code = code;
+        this.sizes = sizes;
         this.methodReferrers = methodReferrers;
         this.fieldReferrers = fieldReferrers;
         this.typeReferrers = typeReferrers;
-        this.methodClipped = methodClipped;
-        this.fieldClipped = fieldClipped;
-        this.typeClipped = typeClipped;
     }
 
     public static MemberReferrers For(ProgramFacts facts) =>
@@ -56,71 +50,59 @@ internal sealed class MemberReferrers
         Dictionary<FieldDef, MethodRef[]>? fields = null,
         Dictionary<TypeDef, MethodRef[]>? types = null)
     {
-        var (mMap, mClip) = CapAll(methods ?? []);
-        var (fMap, fClip) = CapAll(fields ?? []);
-        var (tMap, tClip) = CapAll(types ?? []);
-        return new MemberReferrers(code, mMap, fMap, tMap, mClip, fClip, tClip);
+        var sizes = new Dictionary<MethodRef, ulong>();
+        Dictionary<TKey, MethodRef[]> FreezeMap<TKey>(Dictionary<TKey, MethodRef[]> raw) where TKey : notnull =>
+            raw.ToDictionary(p => p.Key, p => Sort(p.Value.Distinct(), sizes, code, null));
+        return new MemberReferrers(code, sizes, FreezeMap(methods ?? []), FreezeMap(fields ?? []), FreezeMap(types ?? []));
     }
 
-    private static (Dictionary<TKey, MethodRef[]> Kept, Dictionary<TKey, int> Clipped) CapAll<TKey>(Dictionary<TKey, MethodRef[]> raw)
-        where TKey : notnull
-    {
-        var kept = new Dictionary<TKey, MethodRef[]>();
-        var clipped = new Dictionary<TKey, int>();
-        foreach (var (key, values) in raw)
-        {
-            var sorted = values.Distinct()
-                .OrderBy(m => m.TypeArguments.Count + m.MethodArguments.Count > 0)
-                .ThenBy(m => m.Method.Owner.FullName, StringComparer.Ordinal)
-                .ThenBy(m => m.Method.Name, StringComparer.Ordinal)
-                .ThenBy(m => m.Method.Index)
-                .ThenBy(m => m.ToString(), StringComparer.Ordinal)
-                .ToArray();
-            if (sorted.Length > MaxPerMember)
-            {
-                kept[key] = sorted[..MaxPerMember];
-                clipped[key] = sorted.Length - MaxPerMember;
-            }
-            else kept[key] = sorted;
-        }
-        return (kept, clipped);
-    }
-
-    public IReadOnlyList<MethodRef> ForMethod(MethodDef method, string preferredAssembly, out int clipped)
+    public IReadOnlyList<MethodRef> ForMethod(MethodDef method, string preferredAssembly, out int clipped, Func<MethodRef, bool>? filter = null)
     {
         if (!methodReferrers.TryGetValue(method, out var found) || found.Length == 0)
         {
             clipped = 0;
             return [];
         }
-        clipped = methodClipped.GetValueOrDefault(method);
-        return OrderFor(found, preferredAssembly);
+        return Select(found, preferredAssembly, filter, out clipped);
     }
 
-    public IReadOnlyList<MethodRef> ForField(FieldDef field, string preferredAssembly, out int clipped)
+    public IReadOnlyList<MethodRef> ForField(FieldDef field, string preferredAssembly, out int clipped, Func<MethodRef, bool>? filter = null)
     {
         var direct = fieldReferrers.TryGetValue(field, out var f) ? f : [];
-        var directClipped = fieldClipped.GetValueOrDefault(field);
-        if (direct.Length >= MaxPerMember || !typeReferrers.TryGetValue(field.Owner, out var byType) || byType.Length == 0)
+        var byType = typeReferrers.TryGetValue(field.Owner, out var t) ? t : [];
+        if (direct.Length == 0 && byType.Length == 0)
+        {
+            clipped = 0;
+            return [];
+        }
+        var directClipped = 0;
+        var directSelected = direct.Length == 0 ? [] : Select(direct, preferredAssembly, filter, out directClipped);
+        if (directSelected.Count >= MaxPerMember || byType.Length == 0)
         {
             clipped = directClipped;
-            return direct.Length == 0 ? [] : OrderFor(direct, preferredAssembly);
+            return directSelected;
         }
-        var combined = direct.Concat(byType).Distinct().ToArray();
-        var ordered = OrderFor(combined, preferredAssembly);
+        var combined = direct.Concat(byType).Distinct();
+        return Select(combined, preferredAssembly, filter, out clipped);
+    }
+
+    private IReadOnlyList<MethodRef> Select(IEnumerable<MethodRef> candidates, string preferredAssembly, Func<MethodRef, bool>? filter, out int clipped)
+    {
+        var filtered = filter is null ? candidates : candidates.Where(filter);
+        var ordered = Sort(filtered, sizes, code, preferredAssembly);
         if (ordered.Length > MaxPerMember)
         {
-            clipped = directClipped + typeClipped.GetValueOrDefault(field.Owner) + (ordered.Length - MaxPerMember);
+            clipped = ordered.Length - MaxPerMember;
             return ordered[..MaxPerMember];
         }
-        clipped = directClipped + typeClipped.GetValueOrDefault(field.Owner);
+        clipped = 0;
         return ordered;
     }
 
-    private MethodRef[] OrderFor(MethodRef[] methods, string preferredAssembly) => methods
-        .OrderBy(m => m.Method.Owner.Assembly == preferredAssembly ? 0 : 1)
+    private static MethodRef[] Sort(IEnumerable<MethodRef> methods, Dictionary<MethodRef, ulong> sizes, ICodeMap? code, string? preferredAssembly) => methods
+        .OrderBy(m => preferredAssembly is not null && m.Method.Owner.Assembly == preferredAssembly ? 0 : 1)
         .ThenBy(m => m.TypeArguments.Count + m.MethodArguments.Count > 0 ? 1 : 0)
-        .ThenBy(m => code?.At(m.Method.Address)?.Size ?? int.MaxValue)
+        .ThenBy(m => sizes.TryGetValue(m, out var sz) ? sz : (code?.At(m.Method.Address)?.Size ?? ulong.MaxValue))
         .ThenBy(m => m.Method.Owner.FullName, StringComparer.Ordinal)
         .ThenBy(m => m.Method.Name, StringComparer.Ordinal)
         .ThenBy(m => m.Method.Index)
@@ -136,7 +118,7 @@ internal sealed class MemberReferrers
         var usages = facts.Usages;
         var registrations = facts.Registrations;
         if (image is null || map is null || scan is null || usages is null || registrations is null)
-            return new MemberReferrers(map, [], [], [], [], [], []);
+            return new MemberReferrers(map, [], [], [], []);
         var writable = image.Sections.Where(s => (s.Flags & 1) != 0 && !s.Executable && s.Type != 8).ToArray();
         var got = image.Section(".got");
 
@@ -204,34 +186,15 @@ internal sealed class MemberReferrers
             }
         }
 
-        (Dictionary<TKey, MethodRef[]> Kept, Dictionary<TKey, int> Clipped) Freeze<TKey>(Dictionary<TKey, HashSet<MethodRef>> sets)
+        Dictionary<TKey, MethodRef[]> Freeze<TKey>(Dictionary<TKey, HashSet<MethodRef>> sets)
             where TKey : notnull
         {
             var kept = new Dictionary<TKey, MethodRef[]>(sets.Count);
-            var clipped = new Dictionary<TKey, int>();
             foreach (var (key, set) in sets)
-            {
-                var sorted = set
-                    .OrderBy(m => m.TypeArguments.Count + m.MethodArguments.Count > 0 ? 1 : 0)
-                    .ThenBy(m => sizes.GetValueOrDefault(m, ulong.MaxValue))
-                    .ThenBy(m => m.Method.Owner.FullName, StringComparer.Ordinal)
-                    .ThenBy(m => m.Method.Name, StringComparer.Ordinal)
-                    .ThenBy(m => m.Method.Index)
-                    .ThenBy(m => m.ToString(), StringComparer.Ordinal)
-                    .ToArray();
-                if (sorted.Length > MaxPerMember)
-                {
-                    kept[key] = sorted[..MaxPerMember];
-                    clipped[key] = sorted.Length - MaxPerMember;
-                }
-                else kept[key] = sorted;
-            }
-            return (kept, clipped);
+                kept[key] = Sort(set.Where(m => m.IsClosed && m.Method.Name != ".cctor"), sizes, map, null);
+            return kept;
         }
 
-        var (mKept, mClip) = Freeze(methodSets);
-        var (fKept, fClip) = Freeze(fieldSets);
-        var (tKept, tClip) = Freeze(typeSets);
-        return new MemberReferrers(map, mKept, fKept, tKept, mClip, fClip, tClip);
+        return new MemberReferrers(map, sizes, Freeze(methodSets), Freeze(fieldSets), Freeze(typeSets));
     }
 }

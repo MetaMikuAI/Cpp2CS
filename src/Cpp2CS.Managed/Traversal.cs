@@ -105,6 +105,26 @@ public static class ManagedValues
         }
     }
 
+    /// <summary>一定会求值的直接子项：三目运算只走条件，短路布尔运算只走左边，其余走全部子项。</summary>
+    public static IEnumerable<ManagedValue> EvaluatedChildren(ManagedValue value) => value switch
+    {
+        ChoiceValue c => [c.Condition],
+        BooleanValue b => [b.Left],
+        _ => Children(value),
+    };
+
+    /// <summary>先序枚举值及其一定会求值的子项（跳过三目分支与短路右侧）。用于得出“此后成立”的事实；使事实失效的遍历仍用 <see cref="Walk"/>。</summary>
+    public static IEnumerable<ManagedValue> WalkEvaluated(ManagedValue value)
+    {
+        var pending = new Stack<ManagedValue>();
+        pending.Push(value);
+        while (pending.TryPop(out var current))
+        {
+            yield return current;
+            foreach (var child in EvaluatedChildren(current).Reverse()) pending.Push(child);
+        }
+    }
+
     public static IEnumerable<ManagedValue> Of(ManagedInvocation invocation) =>
         invocation.Receiver is { } receiver ? invocation.Arguments.Prepend(receiver) : invocation.Arguments;
 

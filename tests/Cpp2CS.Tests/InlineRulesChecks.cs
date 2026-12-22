@@ -1,4 +1,6 @@
+using System.Collections.Immutable;
 using System.Reflection;
+using Cpp2CS.Image;
 using Cpp2CS.Ir;
 using Cpp2CS.Model;
 using Cpp2CS.Recovery;
@@ -27,6 +29,13 @@ internal static class InlineRulesChecks
         RuleD_FreshCellsBijectionFolds(check);
         RuleD_CellReadBeforeRegionDoesNotFold(check);
         RuleD_CellAddressLeakedElsewhereDoesNotFold(check);
+
+        RuleA_EscapedLocalAndArgNeverReAddedToNonNull(check);
+        RuleA_ConditionalAndShortCircuitDoNotMarkFacts(check);
+        RuleB_CctorReadonlyStaticNotImmutableAcrossBarrier(check);
+        RuleB_GenericInstantiationsInitializedSeparately(check);
+        RuleD_RollbackRestoresCellMapInverse(check);
+        Referrers_FilterBeforeCap(check);
     }
 
     private sealed class EmptyLayouts : ITypeLayouts
@@ -584,5 +593,310 @@ internal static class InlineRulesChecks
         var ev = new InlineEvidence(e.Types, Env.Ref(caller), Summary);
         var res = new InlineProof(e.Types, Env.Ref(caller), Summary, ev).Run(callerBody, new Dictionary<Variable, PendingConstruction>(), 10);
         check.True(!FoldedTo(res, pub), "规矩丁反例：地址去过别处的局部单元不得按新鲜单元改名折回");
+    }
+
+    // ---- 缓存隔离与规矩边界反例 ----
+
+    private static void RuleA_EscapedLocalAndArgNeverReAddedToNonNull(Assertions check)
+    {
+        var e = CreateEnv();
+        var box = e.AddType(e.Core, "Core", "Box", TypeAttributes.Public | TypeAttributes.Class);
+        var boxRef = Env.Ref(box);
+        var field = e.AddField(box, "Val", FieldAttributes.Public, e.Int32);
+        var save = e.AddMethod(box, "Save", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("x", new ByRefRef(boxRef)));
+        var barrier = e.AddMethod(box, "Barrier", MethodAttributes.Public | MethodAttributes.Static, e.Void);
+        var secret = e.AddMethod(box, "Secret", MethodAttributes.Private | MethodAttributes.Static, e.Void, ("x", boxRef));
+        var pub = e.AddMethod(box, "Use", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("x", boxRef));
+        var callerType = e.AddType(e.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class);
+        var caller = e.AddMethod(callerType, "Run", MethodAttributes.Public | MethodAttributes.Static, e.Int32, ("a", boxRef));
+
+        var x = Env.Local(0, boxRef);
+        var readVal = Env.Local(1, e.Int32);
+        var arg0 = new ArgumentValue(0, boxRef, 64);
+        var callerBody = new ManagedBody(Env.Ref(caller), [
+            new ManagedBlock(0, [
+                new ManagedAssignment(0x01, x, new NewObjectValue(Env.Ref(e.AddMethod(box, ".ctor", MethodAttributes.Public | MethodAttributes.RTSpecialName, e.Void)), [])),
+                new ManagedCall(0x02, new ManagedInvocation(Env.Ref(save), null, [new AddressValue(x)], false), null),
+                new ManagedCall(0x03, new ManagedInvocation(Env.Ref(save), null, [new AddressValue(arg0)], false), null),
+                new ManagedAssignment(0x04, readVal, new BinaryValue(BinOp.Add,
+                    new FieldValue(x, Env.Ref(field), e.Int32, 32),
+                    new FieldValue(arg0, Env.Ref(field), e.Int32, 32), e.Int32, 32)),
+                new ManagedCall(0x05, new ManagedInvocation(Env.Ref(barrier), null, [], false), null),
+                new ManagedCall(0x06, new ManagedInvocation(Env.Ref(secret), null, [x], false), null)
+                    { Pending = new PendingAccess(0x06, "内存 调用 Secret 对调用方不可访问", false) },
+                new ManagedReturn(0x07, readVal),
+            ]),
+        ]);
+        var facts = new EntryFacts(Cpp2CS.Recovery.Inlining.Program.Compile(callerBody, e.Types)).At(0, 5);
+        check.True(facts.Escaped.Contains(x.Variable) && !facts.NonNull.Contains(x.Variable),
+            "规矩甲反例：已逃逸局部后续解引用不得再加入 NonNull");
+        check.True(facts.EscapedArgs.Contains(0) && !facts.NonNullArgs.Contains(0),
+            "规矩甲反例：已取址实参后续解引用不得再加入 NonNullArgs");
+
+        var storeArgBody = new ManagedBody(Env.Ref(caller), [
+            new ManagedBlock(0, [
+                new ManagedAssignment(0x01, readVal, new FieldValue(arg0, Env.Ref(field), e.Int32, 32)),
+                new ManagedStore(0x02, arg0, new ConstantValue(0, boxRef, 64)),
+                new ManagedReturn(0x03, readVal),
+            ]),
+        ]);
+        var storeFacts = new EntryFacts(Cpp2CS.Recovery.Inlining.Program.Compile(storeArgBody, e.Types)).At(0, 2);
+        check.True(!storeFacts.NonNullArgs.Contains(0), "规矩甲反例：被改写的实参不得留在 NonNullArgs");
+
+        var pubBody = new ManagedBody(Env.Ref(pub), [
+            new ManagedBlock(0, [
+                new ManagedCheck(0, new ComparisonValue(Cond.Eq, new ArgumentValue(0, boxRef, 64), new ConstantValue(0, boxRef, 64), e.Bool), Env.Ref(e.NreCtor)),
+                new ManagedCall(1, new ManagedInvocation(Env.Ref(secret), null, [new ArgumentValue(0, boxRef, 64)], false), null),
+                new ManagedReturn(2, null),
+            ]),
+        ]);
+        MethodRecoveryResult? Summary(MethodRef m) => m.Method == pub ? new(m, 0x100, pubBody, []) : null;
+        var ev = new InlineEvidence(e.Types, Env.Ref(caller), Summary);
+        var res = new InlineProof(e.Types, Env.Ref(caller), Summary, ev).Run(callerBody, new Dictionary<Variable, PendingConstruction>(), 4);
+        check.True(!FoldedTo(res, pub), "规矩甲反例：逃逸局部解引用并经过屏障后不得用于裁掉模板空检");
+    }
+
+    private static void RuleA_ConditionalAndShortCircuitDoNotMarkFacts(Assertions check)
+    {
+        var e = CreateEnv();
+        var box = e.AddType(e.Core, "Core", "Box", TypeAttributes.Public | TypeAttributes.Class);
+        var boxRef = Env.Ref(box);
+        var field = e.AddField(box, "Val", FieldAttributes.Public, e.Int32);
+        var staticType = e.AddType(e.Core, "Core", "LazyStat", TypeAttributes.Public | TypeAttributes.Class);
+        e.AddMethod(staticType, ".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.RTSpecialName, e.Void);
+        var staticField = e.AddField(staticType, "S", FieldAttributes.Public | FieldAttributes.Static, e.Int32);
+        var callerType = e.AddType(e.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class);
+        var caller = e.AddMethod(callerType, "Run", MethodAttributes.Public | MethodAttributes.Static, e.Int32,
+            ("cond", e.Bool), ("a", boxRef), ("b", boxRef));
+
+        var cond = new ArgumentValue(0, e.Bool, 8);
+        var argA = new ArgumentValue(1, boxRef, 64);
+        var argB = new ArgumentValue(2, boxRef, 64);
+        var dst = Env.Local(0, e.Int32);
+        var body = new ManagedBody(Env.Ref(caller), [
+            new ManagedBlock(0, [
+                new ManagedAssignment(0x01, dst, new ChoiceValue(cond,
+                    new FieldValue(argA, Env.Ref(field), e.Int32, 32),
+                    new StaticFieldValue(Env.Ref(staticField), e.Int32, 32), e.Int32, 32)),
+                new ManagedBranch(0x02, new BooleanValue(true, cond,
+                    new ComparisonValue(Cond.Eq, new FieldValue(argB, Env.Ref(field), e.Int32, 32), new ConstantValue(0, e.Int32, 32), e.Bool),
+                    e.Bool), new ManagedEdge(1, []), new ManagedEdge(2, [])),
+            ]),
+            new ManagedBlock(1, [new ManagedReturn(0x03, dst)]),
+            new ManagedBlock(2, [new ManagedReturn(0x04, dst)]),
+        ]);
+        var prog = Cpp2CS.Recovery.Inlining.Program.Compile(body, e.Types);
+        var afterChoice = new EntryFacts(prog).At(0, 1);
+        check.True(!afterChoice.NonNullArgs.Contains(1), "规矩甲反例：三目分支内的解引用不得加入 NonNullArgs");
+        check.True(!afterChoice.Initialized.Contains(Env.Ref(staticType)), "规矩甲反例：三目分支内的静态访问不得加入 Initialized");
+
+        var positiveBody = new ManagedBody(Env.Ref(caller), [
+            new ManagedBlock(0, [
+                new ManagedAssignment(0x01, dst, new ChoiceValue(
+                    new ComparisonValue(Cond.Eq, new FieldValue(argA, Env.Ref(field), e.Int32, 32), new ConstantValue(0, e.Int32, 32), e.Bool),
+                    new ConstantValue(1, e.Int32, 32), new ConstantValue(2, e.Int32, 32), e.Int32, 32)),
+                new ManagedReturn(0x02, dst),
+            ]),
+        ]);
+        var afterPos = new EntryFacts(Cpp2CS.Recovery.Inlining.Program.Compile(positiveBody, e.Types)).At(0, 1);
+        check.True(afterPos.NonNullArgs.Contains(1), "规矩甲正例：三目条件中的解引用必然求值，应加入 NonNullArgs");
+
+        var scBody = new ManagedBody(Env.Ref(caller), [
+            new ManagedBlock(0, [
+                new ManagedAssignment(0x01, dst, new ConversionValue(ConvKind.ZeroExtend,
+                    new BooleanValue(true, cond,
+                        new ComparisonValue(Cond.Eq, new FieldValue(argB, Env.Ref(field), e.Int32, 32), new ConstantValue(0, e.Int32, 32), e.Bool),
+                        e.Bool), e.Int32, 32)),
+                new ManagedReturn(0x02, dst),
+            ]),
+        ]);
+        var afterSc = new EntryFacts(Cpp2CS.Recovery.Inlining.Program.Compile(scBody, e.Types)).At(0, 1);
+        check.True(!afterSc.NonNullArgs.Contains(2), "规矩甲反例：短路布尔右侧的解引用不得加入 NonNullArgs");
+    }
+
+    private static void RuleB_CctorReadonlyStaticNotImmutableAcrossBarrier(Assertions check)
+    {
+        var e = CreateEnv();
+        var target = e.AddType(e.Core, "Core", "CctorTarget", TypeAttributes.Public | TypeAttributes.Class);
+        var roField = e.AddField(target, "RoVal", FieldAttributes.Public | FieldAttributes.Static | FieldAttributes.InitOnly, e.Int32);
+        var cctor = e.AddMethod(target, ".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.RTSpecialName, e.Void);
+        // 确认 Applied/WithUnchanged/Snapshot 不丢掉 ActiveCctors：若丢失，RoVal 会被当作版本 0 的只读静态常量。
+        var cctorTarget = Env.Ref(target);
+        var solver = new Solver(new TermTable(e.Types), e.Types);
+        var interp = new Interpreter(e.Types, solver, new InlineEvidence(e.Types, Env.Ref(cctor), _ => null));
+        var active = ImmutableHashSet.Create(InstantiationComparer.Instance, cctorTarget);
+        var init = ImmutableHashSet.Create(InstantiationComparer.Instance, cctorTarget);
+        var state = new SideState { Frames = [], Version = 0, Initialized = init, ActiveCctors = active };
+        var loc = solver.Terms.StaticRoot(solver.Terms.Path([Env.Ref(roField)]));
+        var leaf = new Leaf(FieldPath.Empty, e.Int32, 32, false);
+        var beforeBarrier = interp.ReadScalar(state, loc, leaf, false)!;
+        check.Equal(0, beforeBarrier.Aux, "静态字段在版本 0 读取时版本号应为 0");
+        interp.Barrier(state);
+        var afterBarrier = interp.ReadScalar(state, loc, leaf, false)!;
+        check.Equal(1, afterBarrier.Aux, "规矩乙反例：本类 .cctor 执行中不得把 static readonly 视作不可变版本 0");
+        var applied = RegionProver.Applied(solver, state);
+        check.Equal(1, interp.ReadScalar(applied, loc, leaf, false)!.Aux,
+            "规矩乙反例：Applied 重建状态必须保留 ActiveCctors，跨屏障读取不得按只读静态版本 0 重算");
+        var unchanged = RegionProver.WithUnchanged(state, new HashSet<ulong>());
+        check.Equal(1, interp.ReadScalar(unchanged, loc, leaf, false)!.Aux,
+            "规矩乙反例：WithUnchanged 重建状态必须保留 ActiveCctors");
+        var point = new TracePoint(0, 0, ImmutableDictionary<Variable, Term>.Empty, [], 1, 0,
+            ImmutableHashSet.Create<Term>(ReferenceEqualityComparer.Instance),
+            ImmutableHashSet.Create<Term>(ReferenceEqualityComparer.Instance))
+        { Initialized = init, ActiveCctors = active };
+        var snapshot = RegionProver.Snapshot(point);
+        check.Equal(1, interp.ReadScalar(snapshot, loc, leaf, false)!.Aux,
+            "规矩乙反例：Snapshot 重建状态必须保留 ActiveCctors");
+    }
+
+    private static void RuleB_GenericInstantiationsInitializedSeparately(Assertions check)
+    {
+        var e = CreateEnv();
+        var gen = e.AddType(e.Core, "Core", "Gen`1", TypeAttributes.Public | TypeAttributes.Class);
+        gen.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = GenericParameterAttributes.None, Constraints = [] }];
+        e.AddMethod(gen, ".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.RTSpecialName, e.Void);
+        var secretDef = e.AddMethod(gen, "Secret", MethodAttributes.Private | MethodAttributes.Static, e.Void);
+        var pubDef = e.AddMethod(gen, "CallPub", MethodAttributes.Public | MethodAttributes.Static, e.Void);
+        var genInt = new DefinitionRef(gen, [e.Int32]);
+        var genStr = new DefinitionRef(gen, [e.Types.String]);
+        var secretStr = new MethodRef(secretDef, [e.Types.String], []);
+        var pubStr = new MethodRef(pubDef, [e.Types.String], []);
+        var pubInt = new MethodRef(pubDef, [e.Int32], []);
+
+        var callerType = e.AddType(e.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class);
+        var caller = e.AddMethod(callerType, "Run", MethodAttributes.Public | MethodAttributes.Static, e.Void);
+        var callerBody = new ManagedBody(Env.Ref(caller), [
+            new ManagedBlock(0, [
+                new ManagedCall(0x10, new ManagedInvocation(Env.Ref(e.RunCctor), null, [new TypeHandleValue(genInt, e.Types.RuntimeTypeHandle, 64)], false), null),
+                new ManagedCall(0x11, new ManagedInvocation(secretStr, null, [], false), null)
+                    { Pending = new PendingAccess(0x11, "内存 调用 Secret 对调用方不可访问", false) },
+                new ManagedReturn(0x12, null),
+            ]),
+        ]);
+        var facts = new EntryFacts(Cpp2CS.Recovery.Inlining.Program.Compile(callerBody, e.Types)).At(0, 1);
+        check.True(facts.Initialized.Contains(genInt) && !facts.Initialized.Contains(genStr),
+            "泛型实例初始化集合应区分 Gen<int> 与 Gen<string>");
+
+        var pubStrBody = new ManagedBody(pubStr, [
+            new ManagedBlock(0, [
+                new ManagedCall(0, new ManagedInvocation(Env.Ref(e.RunCctor), null, [new TypeHandleValue(genStr, e.Types.RuntimeTypeHandle, 64)], false), null),
+                new ManagedCall(1, new ManagedInvocation(secretStr, null, [], false), null),
+                new ManagedReturn(2, null),
+            ]),
+        ]);
+        MethodRecoveryResult? Summary(MethodRef m) => m.Equals(pubStr) ? new(m, 0x100, pubStrBody, []) : null;
+        var ev = new InlineEvidence(e.Types, Env.Ref(caller), Summary);
+        check.True(ev.CallFailure(pubInt, null, null, facts.Initialized) is null, "已初始化 Gen<int> 时 CallFailure 应放行 Gen<int>.CallPub");
+        check.True(ev.CallFailure(pubStr, null, null, facts.Initialized) is not null, "仅初始化 Gen<int> 时 CallFailure 不得放行 Gen<string>.CallPub");
+        var bfi = e.AddType(e.Core, "Core", "BfiType", TypeAttributes.Public | TypeAttributes.Class | TypeAttributes.BeforeFieldInit);
+        e.AddMethod(bfi, ".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.RTSpecialName, e.Void);
+        var bfiMethod = e.AddMethod(bfi, "CallPub", MethodAttributes.Public | MethodAttributes.Static, e.Void);
+        check.True(ev.CallFailure(Env.Ref(bfiMethod), null, null, facts.Initialized) is not null, "BeforeFieldInit 类型未初始化时 CallFailure 仍不得放行");
+        var res = new InlineProof(e.Types, Env.Ref(caller), Summary, ev).Run(callerBody, new Dictionary<Variable, PendingConstruction>(), 1);
+        check.True(!FoldedTo(res, pubDef), "仅初始化 Gen<int> 时不得折回会触发 Gen<string>..cctor 的模板");
+    }
+
+    private static void RuleD_RollbackRestoresCellMapInverse(Assertions check)
+    {
+        var (e, infoRef, valField, _, _, _) = BuildRuleDFixture();
+        var helper = e.AddType(e.Core, "Core", "Pair", TypeAttributes.Public | TypeAttributes.Class);
+        var foo = e.AddMethodWithAttrs(helper, "Foo", MethodAttributes.Public | MethodAttributes.Static, e.Void,
+            ("p", new ByRefRef(infoRef), ParameterAttributes.None));
+        var fooRef = Env.Ref(foo);
+        var aCell1 = Env.Local(0, infoRef);
+        var aCell2 = Env.Local(1, infoRef);
+        var bCell = Env.Local(2, infoRef);
+        var callerType = e.AddType(e.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class);
+        var caller = e.AddMethod(callerType, "Run", MethodAttributes.Public | MethodAttributes.Static, e.Void);
+
+        // 模板体 Foo：若 p.Value == 1，用新鲜单元 tmp 置 0 后再调 Foo(ref tmp) 并写回 p；否则直接返回。
+        var pArg = new ArgumentValue(0, new ByRefRef(infoRef), 64);
+        var fooBody = new ManagedBody(fooRef, [
+            new ManagedBlock(0, [
+                new ManagedBranch(0,
+                    new ComparisonValue(Cond.Eq, new FieldValue(new IndirectValue(pArg, infoRef, 0), Env.Ref(valField), e.Int32, 32),
+                        new ConstantValue(1, e.Int32, 32), e.Bool),
+                    new ManagedEdge(1, []), new ManagedEdge(2, [])),
+            ]),
+            new ManagedBlock(1, [
+                new ManagedStore(1, aCell2, new ComposedValue(infoRef, [])),
+                new ManagedStore(2, new FieldValue(aCell2, Env.Ref(valField), e.Int32, 32), new ConstantValue(0, e.Int32, 32)),
+                new ManagedCall(3, new ManagedInvocation(fooRef, null, [new AddressValue(aCell2)], false), null),
+                new ManagedStore(4, new IndirectValue(pArg, infoRef, 0), aCell2),
+                new ManagedReturn(5, null),
+            ]),
+            new ManagedBlock(2, [new ManagedReturn(6, null)]),
+        ]);
+        // A 侧：aCell1.Value = 1 后内联调用 Foo(ref aCell1)；B 侧：bCell.Value = 0 后直接调用 Foo(ref bCell)。
+        // 首次 Match 试配 (aCell1, bCell) 后因 Value 1!=0 失败并回滚；若漏回滚 CellMapInverse，展开后二次试配 (aCell2, bCell) 会被脏记录挡住。
+        var aBody = new ManagedBody(Env.Ref(caller), [
+            new ManagedBlock(0, [
+                new ManagedStore(0, aCell1, new ComposedValue(infoRef, [])),
+                new ManagedStore(1, new FieldValue(aCell1, Env.Ref(valField), e.Int32, 32), new ConstantValue(1, e.Int32, 32)),
+                new ManagedCall(2, new ManagedInvocation(fooRef, null, [new AddressValue(aCell1)], false), null) { Inlined = true },
+                new ManagedReturn(3, null),
+            ]),
+        ]);
+        var bBody = new ManagedBody(Env.Ref(caller), [
+            new ManagedBlock(0, [
+                new ManagedStore(0, bCell, new ComposedValue(infoRef, [])),
+                new ManagedStore(1, new FieldValue(bCell, Env.Ref(valField), e.Int32, 32), new ConstantValue(0, e.Int32, 32)),
+                new ManagedCall(2, new ManagedInvocation(fooRef, null, [new AddressValue(bCell)], false), null),
+                new ManagedReturn(3, null),
+            ]),
+        ]);
+        var fooProg = Cpp2CS.Recovery.Inlining.Program.Compile(fooBody, e.Types);
+        var aProg = Cpp2CS.Recovery.Inlining.Program.Compile(aBody, e.Types);
+        var bProg = Cpp2CS.Recovery.Inlining.Program.Compile(bBody, e.Types);
+        var solver = new Solver(new TermTable(e.Types), e.Types);
+        var interp = new Interpreter(e.Types, solver, new InlineEvidence(e.Types, Env.Ref(caller), _ => null));
+        var joint = new Joint(interp, m => m.Method == foo ? fooProg : null, JointMode.Discovery);
+        var start = new JointPath
+        {
+            A = new SideState { Frames = [new Frame { Program = aProg, Id = 1, Unit = aProg.BlockUnits[0], Op = 0, Arguments = [solver.Terms.Zero64], Temps = new Term[Math.Max(1, aProg.Temps)], Fresh = true }] },
+            B = new SideState { Frames = [new Frame { Program = bProg, Id = 0, Unit = bProg.BlockUnits[0], Op = 0, Arguments = [solver.Terms.Zero64], Temps = new Term[Math.Max(1, bProg.Temps)], Fresh = true }] },
+            Phi = [],
+        };
+        var outcomes = joint.Run(start, stopAtFailure: false);
+        check.True(outcomes.Count > 0 && outcomes.All(o => o.Success),
+            $"规矩丁反例：Match 失败回滚必须同时恢复 CellMap 和 CellMapInverse（失败：{string.Join("；", outcomes.Where(o => !o.Success).Select(o => o.Failure))}）");
+    }
+
+    private sealed class EmptyCodeMap : ICodeMap
+    {
+        public ImageDocument Image => null!;
+        public IReadOnlyList<CodeFunction> Functions => [];
+        public IReadOnlyList<(ImageSection Section, ReadOnlyMemory<byte> Bytes)> CodeSections => [];
+        public IReadOnlyDictionary<ulong, ErratumPatch> Patches => new Dictionary<ulong, ErratumPatch>();
+        public IReadOnlyList<CodeGap> Gaps => [];
+        public IReadOnlyList<string> FdeSkipped => [];
+        public IReadOnlyDictionary<ulong, string> ReferencedWithoutFde => new Dictionary<ulong, string>();
+        public int IndexOf(ulong address) => -1;
+        public CodeFunction? At(ulong address) => null;
+        public bool IsEntry(ulong address) => false;
+        public int EntryIndex(ulong address) => -1;
+        public uint? Word(ulong pc) => null;
+        public CodeRegion RegionOf(ulong address) => CodeRegion.Other;
+    }
+
+    private static void Referrers_FilterBeforeCap(Assertions check)
+    {
+        var e = CreateEnv();
+        var secretOwner = e.AddType(e.Core, "Core", "Secret", TypeAttributes.Public | TypeAttributes.Class);
+        var secret = e.AddMethod(secretOwner, "Hidden", MethodAttributes.Private | MethodAttributes.Static, e.Void);
+        var list = new List<MethodRef>();
+        for (var i = 0; i < 40; i++)
+        {
+            var m = e.AddMethod(secretOwner, $"A_Priv_{i:D2}", MethodAttributes.Private | MethodAttributes.Static, e.Void);
+            list.Add(Env.Ref(m));
+        }
+        var pub = e.AddMethod(secretOwner, "Z_Pub", MethodAttributes.Public | MethodAttributes.Static, e.Void);
+        list.Add(Env.Ref(pub));
+        var referrers = MemberReferrers.FromMaps(new EmptyCodeMap(), methods: new() { [secret] = list.ToArray() });
+        var callerType = e.AddType(e.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class);
+        var filtered = referrers.ForMethod(secret, e.App.Name, out var clipped, m => ManagedAccess.Method(e.Types, callerType, m, null));
+        check.Equal(1, filtered.Count, "反向候选应先过滤再截断，避免不可访问方法挤掉可访问候选");
+        check.Equal(pub, filtered[0].Method, "过滤后应保留唯一可访问候选");
+        check.Equal(0, clipped, "过滤后不超过上限时截断数应为 0");
     }
 }
