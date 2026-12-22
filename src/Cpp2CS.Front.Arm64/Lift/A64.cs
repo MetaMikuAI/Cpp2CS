@@ -4,7 +4,7 @@ namespace Cpp2CS.Machine.Arm64;
 using Storage = Cpp2CS.Ir.Storage;
 
 /// <summary>
-/// 事实层只需要的 AArch64 指令字解码：分支、PC 相对寻址、立即数加法与无符号偏移访存。
+/// 事实层只需要的 AArch64 指令字解码：分支、PC 相对寻址、立即数与移位寄存器加减、无符号偏移与寄存器偏移访存。
 /// 只按编码位精确匹配，不做语义提升；位域依据 Arm ARM（DDI 0487）A64 编码表。
 /// </summary>
 public static class A64
@@ -58,6 +58,16 @@ public static class A64
     /// <summary>LDR/STR（无符号立即数偏移），含 SIMD/FP 寄存器形式。</summary>
     public static bool IsUnsignedOffsetAccess(uint w) => (w & 0x3B000000) == 0x39000000;
 
+    /// <summary>LDR/STR（寄存器偏移，无写回），含 SIMD/FP 寄存器形式与 PRFM。</summary>
+    public static bool IsRegisterOffsetAccess(uint w) => (w & 0x3B200C00) == 0x38200800;
+
+    /// <summary>寄存器偏移访存是否写通用寄存器 Rt：SIMD/FP 形式、存储与 PRFM 都不写。</summary>
+    public static bool LoadsGeneralRegister(uint w) => (w & 0x04000000) == 0 && ((w >> 22) & 3) != 0 && (w >> 22) != 0x3E2;
+
+    /// <summary>ADD/SUB（移位寄存器），含设标志的形式；保留的移位类型与 32 位形式中越界的移位量不算。</summary>
+    public static bool IsAddSubShiftedRegister(uint w) =>
+        (w & 0x1F200000) == 0x0B000000 && ((w >> 22) & 3) < 3 && ((w >> 31) != 0 || ((w >> 10) & 63) < 32);
+
     /// <summary>无符号偏移访存的访问宽度（字节）。</summary>
     public static int AccessSize(uint w)
     {
@@ -88,7 +98,7 @@ public static class A64
         if ((w & 0xFFC00000) == 0xD5000000 && (w & 0x00200000) == 0) return false;     // 系统指令（MSR、HINT、屏障等）
         if (IsUnsignedOffsetAccess(w)) return !IsStore(w);
         if ((w & 0x3A000000) == 0x28000000) return ((w >> 22) & 1) != 0;              // LDP/STP：L 位
-        if ((w & 0x3B200C00) == 0x38000400 || (w & 0x3B200C00) == 0x38000C00 || (w & 0x3B200C00) == 0x38200800)
+        if ((w & 0x3B200C00) == 0x38000400 || (w & 0x3B200C00) == 0x38000C00 || IsRegisterOffsetAccess(w))
             return ((w >> 22) & 3) != 0;                                                // 前后变址、寄存器偏移访存
         return true;
     }

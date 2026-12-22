@@ -7,18 +7,10 @@ namespace Cpp2CS.Front.X64;
 using IcedOpKind = Iced.Intel.OpKind;
 using Storage = Cpp2CS.Ir.Storage;
 
-/// <summary>x86_64 ELF（SysV Itanium）全程序异常事实核验（E1、E2）。只增加检查；不改变 helper 分类、异常边或恢复判定。</summary>
+/// <summary>x86_64 ELF（SysV Itanium）全程序异常事实核验（E1、E2、E3）。只增加检查；不改变 helper 分类、异常边或恢复判定。</summary>
 public static class X64ExceptionFacts
 {
-    public const string WrapperName = "22Il2CppExceptionWrapper";
-    public const string ThrowWrapperCheck = "eh.E1.throw-wrapper";
-    public const string SelectorWrapperCheck = "eh.E2.selector-wrapper";
-
-    public static bool WrapperWithoutDestructor(FactChecks checks) =>
-        checks.All.Any(c => c.Name == ThrowWrapperCheck && c.Passed)
-        && checks.All.Any(c => c.Name == SelectorWrapperCheck && c.Passed);
-
-    public sealed record ThrowSite(ulong Entry, ulong Site, CodeRegion Region, bool CalledByManaged, bool ThrowHelperPath, ulong? TypeInfo, ulong? Destructor, string? Name);
+    public const string WrapperName = ThrowFacts.WrapperName;
 
     /// <summary>逐点核验传给 __cxa_throw 的 rsi（RTTI）与 rdx（析构器），不能以“函数引用过 wrapper 名”替代实参证明。</summary>
     public static ThrowSite[] Throws(X64CodeMap map, X64CodeScan scan, IHelperDirectory helpers)
@@ -260,14 +252,7 @@ public static class X64ExceptionFacts
 
     public static void Check(FactChecks checks, X64CodeMap map, X64CodeScan scan, IHelperDirectory helpers)
     {
-        var throws = Throws(map, scan, helpers);
-        var relevant = throws.Where(s => s.Region == CodeRegion.Managed || s.CalledByManaged || s.ThrowHelperPath).ToArray();
-        var errors = relevant.Where(s => s.Name != WrapperName || s.Destructor != 0)
-            .Select(s => $"0x{s.Entry:x}@0x{s.Site:x} rsi=0x{s.TypeInfo:x} destructor=0x{s.Destructor:x} RTTI={s.Name ?? "未解析"}").ToList();
-        if (relevant.Length == 0) errors.Add("没有找到托管 __cxa_throw 见证");
-        checks.Add(ThrowWrapperCheck, "Error", relevant.Length, errors,
-            $"全映像 __cxa_throw {throws.Length} 处；托管直接抛出 {relevant.Count(s => s.Region == CodeRegion.Managed)} 处；" +
-            $"抛出 helper 终端 {relevant.Count(s => s.Region != CodeRegion.Managed)} 处（含 Raise/Rethrow 唯一调用包装链）。逐点核验 rsi 的 RTTI 名为 {WrapperName}，rdx 析构器为空；不证明任意原生服务不会抛出外来异常。");
+        ThrowFacts.AddItaniumThrows(checks, Throws(map, scan, helpers), "rsi", "rdx");
 
         var typed = new List<string>();
         long total = 0, cleanup = 0, catchAll = 0;
@@ -297,7 +282,7 @@ public static class X64ExceptionFacts
                 }
             }
         if (total == 0) typed.Add("没有找到托管 LSDA 类型见证");
-        checks.Add(SelectorWrapperCheck, "Error", total, typed,
+        checks.Add(ThrowFacts.SelectorWrapperCheck, "Error", total, typed,
             $"全托管 LSDA 正类型 action（按 call-site 计）；非空类型槽的序号必须为 1，解析后的 RTTI 名必须为 {WrapperName}。" +
             $"cleanup {cleanup} 条；catch-all {catchAll} 条另计，不冒充 wrapper catch。");
     }
@@ -342,6 +327,8 @@ public static class X64ExceptionFacts
         }
 
         var throwErrors = new List<string>();
+        var destructorErrors = new List<string>();
+        var wrapperThrown = false;
         var throwSites = 0;
         var relevantThrowSites = 0;
         for (var i = 0; i < map.Functions.Count; i++)
@@ -378,16 +365,20 @@ public static class X64ExceptionFacts
                         var pObj = registers[X64Registers.Rcx] ?? AcrossBlocks(map, function, decoded, pc, X64Registers.Rcx);
                         var pThrowInfo = registers[X64Registers.Rdx] ?? AcrossBlocks(map, function, decoded, pc, X64Registers.Rdx);
                         var isEmptyRethrow = pObj == 0 && pThrowInfo == 0;
-                        if (!isEmptyRethrow && (pThrowInfo is not { } ti || !WindowsExceptionTable.IsWrapperThrowInfo(map.Image, ti)))
-                            throwErrors.Add($"0x{function.Start:x}@0x{pc:x} rcx=0x{pObj:x} rdx=0x{pThrowInfo:x}");
+                        var shown = $"0x{function.Start:x}@0x{pc:x} rcx=0x{pObj:x} rdx=0x{pThrowInfo:x}";
+                        if (pThrowInfo is { } thrown && WindowsExceptionTable.IsWrapperThrowInfo(map.Image, thrown)) wrapperThrown = true;
+                        else if (!isEmptyRethrow) throwErrors.Add(shown);
+                        if (!isEmptyRethrow && (pThrowInfo is not { } info || !WindowsExceptionTable.HasNoDestructor(map.Image, info))) destructorErrors.Add(shown);
                     }
                 }
                 UpdateRegisterConst(map.Image, ins, registers, gotSectionName: null);
             }
         }
         if (relevantThrowSites == 0) throwErrors.Add("没有找到托管 _CxxThrowException 见证");
-        checks.Add(ThrowWrapperCheck, "Error", relevantThrowSites, throwErrors,
+        if (!wrapperThrown) destructorErrors.Add($"没有抛出 {WindowsExceptionTable.WrapperTypeName} 的见证");
+        checks.Add(ThrowFacts.ThrowWrapperCheck, "Error", relevantThrowSites, throwErrors,
             $"全映像 _CxxThrowException {throwSites} 处；托管与抛出路径 {relevantThrowSites} 处。逐点核验 rdx 的 ThrowInfo 无析构且仅含 8 字节 {WindowsExceptionTable.WrapperTypeName}（或空再抛）。");
+        checks.Add(ThrowFacts.ThrowDestructorCheck, "Error", relevantThrowSites, destructorErrors, "范围同 E1；逐点核验 ThrowInfo 没有析构函数（或空再抛），且至少一处确认抛出 wrapper。");
 
         var handlerErrors = new List<string>();
         long totalTyped = 0, catchAll = 0;
@@ -405,7 +396,7 @@ public static class X64ExceptionFacts
                 }
         }
         if (totalTyped == 0) handlerErrors.Add("没有找到托管 FH4 类型见证");
-        checks.Add(SelectorWrapperCheck, "Error", totalTyped, handlerErrors,
+        checks.Add(ThrowFacts.SelectorWrapperCheck, "Error", totalTyped, handlerErrors,
             $"全托管 FH4 类型处理体；全部类型化描述符必须为 {WindowsExceptionTable.WrapperTypeName}。catch-all {catchAll} 条另计。");
     }
 

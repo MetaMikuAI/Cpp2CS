@@ -64,7 +64,7 @@ namespace Cpp2CS.Input
                 map = armMap;
                 machine = armMachine;
                 scan = armScan;
-                wrapperWithoutDestructor = ExceptionFacts.WrapperWithoutDestructor(checks);
+                wrapperWithoutDestructor = ThrowFacts.WrapperWithoutDestructor(checks);
                 useArm64Patterns = true;
             }
             else if (model.Image.Architecture == Architecture.X64)
@@ -82,12 +82,12 @@ namespace Cpp2CS.Input
                 if (model.Image.Format == BinaryFormat.Elf64)
                 {
                     Step("checks.exceptions", () => { X64ExceptionFacts.Check(checks, x64Map, x64Scan, helpers); return 0; });
-                    wrapperWithoutDestructor = X64ExceptionFacts.WrapperWithoutDestructor(checks);
+                    wrapperWithoutDestructor = ThrowFacts.WrapperWithoutDestructor(checks);
                 }
                 else
                 {
                     Step("checks.exceptions", () => { X64ExceptionFacts.CheckPe64(checks, x64Map, x64Scan, helpers); return 0; });
-                    wrapperWithoutDestructor = X64ExceptionFacts.WrapperWithoutDestructor(checks);
+                    wrapperWithoutDestructor = ThrowFacts.WrapperWithoutDestructor(checks);
                 }
                 map = x64Map;
                 machine = x64Machine;

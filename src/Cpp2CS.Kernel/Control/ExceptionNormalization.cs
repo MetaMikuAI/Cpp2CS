@@ -29,8 +29,7 @@ internal static class ExceptionNormalization
             if (block.Handler is { } pad && (Inert(pad) || wrapperWithoutDestructor && EndsCatchOnly(block)))
                 MachineFunction.RemoveEdgeAt(block, block.Successors.Count - 1);
         if (wrapperWithoutDestructor)
-            foreach (var block in function.Blocks)
-                block.Statements.RemoveAll(s => s is Call { Op.Kind: OpKind.EndCatch, Defines.Length: 0 });
+            foreach (var block in function.Blocks) RemoveEndCatches(block);
         // selector 常量先折叠分支，再收缩落地链：收缩把链上的常量移到各抛出点，之后不再参与折叠。
         Machine.Ssa.Lowering.Cleanup(function);
         while (FoldBranches(function))
@@ -42,6 +41,17 @@ internal static class ExceptionNormalization
                 MachineFunction.RemoveEdgeAt(block, block.Successors.Count - 1);
         var errors = Machine.Ssa.Lowering.Cleanup(function);
         if (errors.Count > 0) throw new InvalidOperationException($"异常入口规范化后 SSA 不成立：{errors[0]}");
+    }
+
+    /// <summary>删去结束 catch 的调用。它是方法末尾的尾调用时，返回之后就是方法返回，块仍须以返回终结。</summary>
+    private static void RemoveEndCatches(Block block)
+    {
+        for (var i = block.Statements.Count - 1; i >= 0; i--)
+        {
+            if (block.Statements[i] is not Call { Op.Kind: OpKind.EndCatch, Defines.Length: 0 } call) continue;
+            if (call.Kind is CallKind.Tail or CallKind.TailIndirect) block.Statements[i] = new Return(call.Address);
+            else block.Statements.RemoveAt(i);
+        }
     }
 
     /// <summary>块中的调用都是结束 catch。</summary>

@@ -61,6 +61,7 @@ internal static class Win64ExceptionChecks
         CheckPeTableDecodeAndClassification(check);
         CheckUnwindPrologAllocContracts(check);
         CheckThrowInfoWrapperProof(check);
+        CheckProgramThrowFacts(check);
         CheckUnsupportedReasons(check);
         CheckOwnerScopedFh4CloningAndIpSplit(check);
         CheckStackWrapperThrowNormalization(check);
@@ -190,8 +191,9 @@ internal static class Win64ExceptionChecks
         var withDtor = pe.AddThrowInfo(0, dummyFunc, 0, [(0u, wrapperTd, 8u, 0u)]);
         var withCopyCtor = pe.AddThrowInfo(0, 0, 0, [(0u, wrapperTd, 8u, dummyFunc)]);
         var nonWrapperRtti = pe.AddThrowInfo(0, 0, 0, [(0u, otherTd, 8u, 0u)]);
+        var inCode = pe.AllocText(16);
 
-        var image = pe.Build();
+        var image = pe.Build(copyToText: (goodThrowInfo, inCode, 16));
         check.True(WindowsExceptionTable.IsWrapperThrowInfo(image, ImageBase + goodThrowInfo),
             "正例：无析构器无拷贝构造的 wrapper ThrowInfo 通过证明");
         check.True(X64ExceptionFacts.IsWrapperTypeInfoPe64(image, ImageBase + goodThrowInfo),
@@ -202,6 +204,78 @@ internal static class Win64ExceptionChecks
             "反例：含非空拷贝构造函数的 CatchableType 被拒绝");
         check.True(!WindowsExceptionTable.IsWrapperThrowInfo(image, ImageBase + nonWrapperRtti),
             "反例：非 Il2CppExceptionWrapper 的 RTTI ThrowInfo 被拒绝");
+        check.True(WindowsExceptionTable.HasNoDestructor(image, ImageBase + goodThrowInfo) && WindowsExceptionTable.HasNoDestructor(image, ImageBase + nonWrapperRtti),
+            "正例：析构器为空的判断不依赖抛出对象的类型");
+        check.True(!WindowsExceptionTable.HasNoDestructor(image, ImageBase + withDtor), "反例：析构器非空");
+        check.True(WindowsExceptionTable.ReadThrowInfo(image, ImageBase + inCode) is { UnwindVa: null } && !WindowsExceptionTable.HasNoDestructor(image, ImageBase + inCode),
+            "反例：内容合法但位于可执行节的 ThrowInfo");
+    }
+
+    /// <summary>托管函数中的 _CxxThrowException 调用逐点核验后，E1、E3 与由它们得出的事实。</summary>
+    private static void CheckProgramThrowFacts(Assertions check)
+    {
+        // 每个抛出点：xor ecx, ecx（仅空再抛）；lea rdx, [ThrowInfo] 或 xor edx, edx；call。null 表示不设置 rdx。
+        (bool Wrapper, bool NoDestructor, bool Fact) Verify(params string?[] sites)
+        {
+            var pe = new SyntheticPeBuilder();
+            var wrapperTd = pe.AddTypeDescriptor(".?AUIl2CppExceptionWrapper@@");
+            var otherTd = pe.AddTypeDescriptor(".?AVCustomNativeError@@");
+            // jmp qword ptr [rip + iat]，其后以 int3 填满到下一个入口。
+            uint Stub(string symbol)
+            {
+                var iat = pe.AddImport("VCRUNTIME140.dll", symbol);
+                var rva = pe.AllocText(16);
+                pe.WriteText(rva, [0xFF, 0x25, 0, 0, 0, 0, .. Enumerable.Repeat((byte)0xCC, 10)]);
+                pe.WriteTextI32(rva + 2, unchecked((int)(iat - (rva + 6))));
+                return rva;
+            }
+            var handlerStub = Stub("__CxxFrameHandler4");
+            var callback = pe.AllocText(1);
+            pe.WriteText(callback, 0xC3);
+            var infos = new Dictionary<string, uint>
+            {
+                ["wrapper"] = pe.AddThrowInfo(0, 0, 0, [(0u, wrapperTd, 8u, 0u)]),
+                ["other"] = pe.AddThrowInfo(0, 0, 0, [(0u, otherTd, 8u, 0u)]),
+                ["destructor"] = pe.AddThrowInfo(0, callback, 0, [(0u, wrapperTd, 8u, 0u)]),
+            };
+            var throwStub = Stub("_CxxThrowException");
+            var handler = pe.AllocText(1);
+            pe.WriteText(handler, 0xC3);
+            pe.AddRuntimeFunction(handler, handler + 1, pe.AddUnwindInfo([0x04, 0x12]));
+            var size = (uint)sites.Length * 16 + 1;
+            var start = pe.AllocText(size);
+            var at = start;
+            foreach (var site in sites)
+            {
+                if (site == "rethrow") { pe.WriteText(at, 0x33, 0xC9, 0x33, 0xD2); at += 4; }
+                else if (site is not null)
+                {
+                    pe.WriteText(at, 0x48, 0x8D, 0x15);
+                    pe.WriteTextI32(at + 3, unchecked((int)(infos[site] - (at + 7))));
+                    at += 7;
+                }
+                pe.WriteText(at, 0xE8);
+                pe.WriteTextI32(at + 1, unchecked((int)(throwStub - (at + 5))));
+                at += 5;
+            }
+            while (at < start + size) pe.WriteText(at++, 0xCC);
+            var info = pe.AddFh4FuncInfo(0x38, [(-1, 0, 0u, 0u)], [(0, 0, 0, [(0u, wrapperTd, 0u, handler, [])])], [(0u, 0)]);
+            pe.AddRuntimeFunction(start, start + size, pe.AddUnwindInfo([0x04, 0x32], handlerRva: handlerStub, handlerDataWords: [info]));
+
+            var map = X64CodeMap.Build(pe.Build(codeSection: "il2cpp"));
+            var checks = new FactChecks();
+            X64ExceptionFacts.CheckPe64(checks, map, X64CodeScan.Run(map), HelperDirectory.Empty);
+            bool Passed(string name) => checks.All.Single(c => c.Name == name).Passed;
+            check.True(Passed(ThrowFacts.SelectorWrapperCheck), "合成的托管函数只捕获 wrapper");
+            return (Passed(ThrowFacts.ThrowWrapperCheck), Passed(ThrowFacts.ThrowDestructorCheck), ThrowFacts.WrapperWithoutDestructor(checks));
+        }
+
+        check.Equal((true, true, true), Verify("wrapper", "rethrow"), "抛出 wrapper 与空再抛都满足 E1、E3");
+        check.Equal((false, true, true), Verify("wrapper", "other"), "一处抛出其他类型但没有析构函数，只影响 E1");
+        check.Equal((false, false, false), Verify("wrapper", "destructor"), "一处 ThrowInfo 带析构函数，事实不成立");
+        check.Equal((false, false, false), Verify("wrapper", null), "一处 ThrowInfo 未知，事实不成立");
+        check.Equal((false, false, false), Verify("other"), "没有一处确认抛出 wrapper 时，得不出 wrapper 没有析构函数");
+        check.Equal((false, false, false), Verify(), "没有任何抛出见证时事实不成立");
     }
 
     private static void CheckUnsupportedReasons(Assertions check)
@@ -702,8 +776,10 @@ internal static class Win64ExceptionChecks
             pdataPos += 12;
         }
 
-        public ImageDocument Build()
+        /// <summary>codeSection 为代码节的名称；copyToText 把一段只读数据原样复制到代码节，用来构造内容合法但位置不对的数据。</summary>
+        public ImageDocument Build(string codeSection = ".text", (uint FromRva, uint ToRva, int Size)? copyToText = null)
         {
+            if (copyToText is { } copy) rdata.AsSpan((int)(copy.FromRva - RdataRva), copy.Size).CopyTo(text.AsSpan((int)(copy.ToRva - TextRva)));
             // 构建导入目录 (.idata 放在 .rdata 内)
             uint importDirRva = 0, importDirSize = 0;
             if (imports.Count > 0)
@@ -781,7 +857,7 @@ internal static class Win64ExceptionChecks
                 content.CopyTo(image, (int)fileOff);
             }
 
-            WriteSection(0, ".text", TextRva, headerSize + 0 * SectionFileStride, text, 0x60000020);
+            WriteSection(0, codeSection, TextRva, headerSize + 0 * SectionFileStride, text, 0x60000020);
             WriteSection(1, ".rdata", RdataRva, headerSize + 1 * SectionFileStride, rdata, 0x40000040);
             WriteSection(2, ".data", DataRva, headerSize + 2 * SectionFileStride, data, 0xC0000040);
             WriteSection(3, ".pdata", PdataRva, headerSize + 3 * SectionFileStride, pdata, 0x40000040);

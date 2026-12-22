@@ -732,6 +732,10 @@ public sealed class WindowsExceptionTable
             list.ToArray());
     }
 
+    /// <summary>抛出信息可读且没有析构函数；不核对抛出对象的类型。</summary>
+    public static bool HasNoDestructor(ImageDocument image, ulong throwInfoVa) =>
+        image.SectionAt(throwInfoVa) is { Executable: false } && ReadThrowInfo(image, throwInfoVa) is { UnwindVa: null };
+
     public static bool IsWrapperThrowInfo(ImageDocument image, ulong throwInfoVa)
     {
         if (image.SectionAt(throwInfoVa) is not { Executable: false }) return false;

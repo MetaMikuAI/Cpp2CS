@@ -35,8 +35,11 @@ public static class A64ValueFlow
             });
         }
         else if ((word & 0x3fe00800) == 0x1a800000) Unknown(rd); // CSEL/CSINC/CSINV/CSNEG
-        else if ((word & 0x1f200000) == 0x0b000000 && rd == 31 && ((word >> 22) & 3) < 3
-            && (width == 64 || ((word >> 10) & 63) < 32)) { } // 只写标志或丢弃结果的 ADD/SUB
+        else if (A64.IsAddSubShiftedRegister(word)) Unknown(rd); // 目标为 31 时只写标志或丢弃结果
+        else if (A64.IsRegisterOffsetAccess(word))
+        {
+            if (A64.LoadsGeneralRegister(word)) Unknown(rd);
+        }
         else if (A64.IsBl(word) || A64.IsBlr(word))
             result.Add(new Call(pc, CallKind.Direct, Expr.C(0, 64)));
         else if (A64.IsB(word) || A64.ConditionalTarget(word, pc) is not null || A64.IsRet(word) || A64.IsTrap(word) || word == A64.Nop) { }

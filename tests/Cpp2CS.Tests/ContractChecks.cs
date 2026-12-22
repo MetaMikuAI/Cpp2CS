@@ -87,6 +87,7 @@ internal static class ContractChecks
         InlineRulesChecks.Run(check);
         IndirectCallChecks.Run(check);
         FoldedCallChecks.Run(check);
+        Arm64ExceptionChecks.Run(check);
         Win64ExceptionChecks.Run(check);
         SemanticHelperProviderChecks.Run(check);
         SourceProjectLegalityChecks.Run(check);
