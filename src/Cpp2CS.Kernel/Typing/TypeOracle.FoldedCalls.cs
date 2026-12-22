@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Reflection;
 using Cpp2CS.Facts;
 using Cpp2CS.Ir;
 using Cpp2CS.Machine.Flow;
@@ -16,9 +17,9 @@ public sealed partial class TypeOracle
     private Dictionary<Variable, List<Stmt>>? varUsers;
 
     /// <summary>
-    /// 代码折叠多候选在收敛后按（程序集名，元数据 token，实例键）升序消歧。
+    /// 代码折叠多候选在收敛后按第二层次序消歧（形参贴合、程序集与 token）。
     /// 若返回值（或经定义/运算/合流到达的结果）流向本方法内另一未定折叠调用，按寄存器全宽重新过滤；
-    /// 若无候选满足，调用保留缺口。
+    /// 若无候选满足，调用保留缺口。只有纯别名不封顶，其余仍标记为折叠候选不唯一。
     /// </summary>
     internal CallBinding ResolveWithFoldedTieBreak(Call call)
     {
@@ -28,38 +29,179 @@ public sealed partial class TypeOracle
 
         var pendingReads = CollectReturnReadWidths(call, pendingOnly: true);
         var rejected = new Dictionary<string, int>(baseBinding.Rejections);
+        var skipped = 0;
         foreach (var candidate in surviving)
         {
             if (pendingReads.Count > 0 && CandidateDefinedReturnBits(candidate.Concrete(candidate.Method.ReturnType)) is { } bits
                 && (Abi.Machine(candidate, out _) is not { } signature || !CoversReturnReads(signature, bits, pendingReads)))
             {
                 Reject(rejected, "待决调用读取的返回位宽不足");
+                skipped++;
                 continue;
             }
-            return new CallBinding(candidate, "折叠候选不唯一（按程序集与 token 升序取首项）")
+            var isPureAlias = baseBinding.Tier == "纯别名";
+            var finalIndices = baseBinding.SurvivingIndices is { } si
+                ? (skipped == 0 ? si : si.Skip(skipped).ToArray())
+                : null;
+            return new CallBinding(candidate, isPureAlias ? "折叠候选为纯别名（行为等价）" : "折叠候选不唯一")
             {
                 SurvivingCandidates = surviving,
-                SurvivingIndices = baseBinding.SurvivingIndices,
+                SurvivingIndices = finalIndices,
                 Rejections = rejected,
-                FoldedAmbiguous = true,
+                FoldedAmbiguous = !isPureAlias,
+                Tier = isPureAlias ? "纯别名" : "封顶",
+                Layer1Eliminated = baseBinding.Layer1Eliminated,
+                Layer1Fallbacks = baseBinding.Layer1Fallbacks,
+                Layer2Rule = baseBinding.Layer2Rule,
             };
         }
 
         return callees[call] = baseBinding with { Rejections = rejected, Reason = "折叠候选的返回位宽均不足以供另一未定折叠调用按寄存器全宽读取" };
     }
 
+    private sealed record FoldCandidate(
+        MethodRef Instance,
+        int Index,
+        Sym? ReceiverSym,
+        TypeRef? ReceiverType,
+        bool ReceiverIsExact,
+        bool ReceiverIsThis);
+
     private static void Reject(Dictionary<string, int> counts, string reason, int count = 1)
     {
         if (count > 0) counts[reason] = counts.GetValueOrDefault(reason) + count;
     }
 
-    private static (MethodRef Instance, int Index)[] OrderFoldedCandidates(IEnumerable<(MethodRef Instance, int Index)> candidates) =>
+    private static void RecordEliminated(Dictionary<string, List<int>> eliminated, string rule, IEnumerable<int> indices)
+    {
+        var added = indices.Order().ToArray();
+        if (added.Length == 0) return;
+        if (!eliminated.TryGetValue(rule, out var list)) eliminated[rule] = list = [];
+        list.AddRange(added);
+    }
+
+    private static IReadOnlyDictionary<string, int[]>? FreezeEliminated(Dictionary<string, List<int>> eliminated) =>
+        eliminated.Count == 0
+            ? null
+            : eliminated.ToDictionary(static kv => kv.Key, static kv => kv.Value.Distinct().Order().ToArray());
+
+    private static FoldCandidate[] DedupeByOrder(IEnumerable<FoldCandidate> candidates) =>
         candidates
-            .DistinctBy(static c => c.Instance, NativeBindings.MethodInstances)
             .OrderBy(static c => c.Instance.Method.Owner.Assembly, StringComparer.Ordinal)
             .ThenBy(static c => c.Instance.Method.Token)
             .ThenBy(static c => NativeBindings.Key(c.Instance), StringComparer.Ordinal)
+            .DistinctBy(static c => c.Instance, NativeBindings.MethodInstances)
             .ToArray();
+
+    private static int CompareStable(FoldCandidate a, FoldCandidate b)
+    {
+        var cmp = StringComparer.Ordinal.Compare(a.Instance.Method.Owner.Assembly, b.Instance.Method.Owner.Assembly);
+        if (cmp != 0) return cmp;
+        cmp = a.Instance.Method.Token.CompareTo(b.Instance.Method.Token);
+        if (cmp != 0) return cmp;
+        return StringComparer.Ordinal.Compare(NativeBindings.Key(a.Instance), NativeBindings.Key(b.Instance));
+    }
+
+    private bool StrictSubtype(TypeRef narrow, TypeRef wide) =>
+        !TypeRefs.SameInstantiation(narrow, wide)
+        && ManagedTypes.IsReferenceType(narrow) && ManagedTypes.IsReferenceType(wide)
+        && types.IsAssignable(narrow, wide) && !types.IsAssignable(wide, narrow);
+
+    private bool IsStrictlyTighter(MethodRef better, MethodRef worse)
+    {
+        if (better.Method.IsStatic != worse.Method.IsStatic) return false;
+        if (better.Method.Parameters.Count != worse.Method.Parameters.Count) return false;
+        var anyNarrower = false;
+        if (!better.Method.IsStatic)
+        {
+            var bt = better.DeclaringType;
+            var wt = worse.DeclaringType;
+            if (!TypeRefs.SameInstantiation(bt, wt))
+            {
+                if (!StrictSubtype(bt, wt)) return false;
+                anyNarrower = true;
+            }
+        }
+        for (var i = 0; i < better.Method.Parameters.Count; i++)
+        {
+            var bt = better.Concrete(better.Method.Parameters[i].Type);
+            var wt = worse.Concrete(worse.Method.Parameters[i].Type);
+            if (TypeRefs.SameInstantiation(bt, wt)) continue;
+            if (!StrictSubtype(bt, wt)) return false;
+            anyNarrower = true;
+        }
+        return anyNarrower;
+    }
+
+    // 第二层只排序不排除：先按形参贴合（取未被支配前沿），最后按（程序集名，token，实例键）稳定排序。
+    private (FoldCandidate[] Ordered, string Rule) OrderLayer2(FoldCandidate[] candidates)
+    {
+        if (candidates.Length <= 1) return (candidates, "");
+        var front = new List<FoldCandidate>();
+        var dominated = new List<FoldCandidate>();
+        for (var i = 0; i < candidates.Length; i++)
+        {
+            var isDominated = false;
+            for (var j = 0; j < candidates.Length; j++)
+            {
+                if (i != j && IsStrictlyTighter(candidates[j].Instance, candidates[i].Instance))
+                {
+                    isDominated = true;
+                    break;
+                }
+            }
+            if (isDominated) dominated.Add(candidates[i]);
+            else front.Add(candidates[i]);
+        }
+        front.Sort(CompareStable);
+        dominated.Sort(CompareStable);
+        var steps = new List<string>(2);
+        if (dominated.Count > 0) steps.Add("形参贴合");
+        if (front.Count > 1) steps.Add("程序集与token");
+        return ([.. front, .. dominated], string.Join(">", steps));
+    }
+
+    // 纯别名：声明类型（含泛型实例）、静态性、泛型方法实参、形参与返回类型（含 ref/out/in）逐个相同，且都不可重写、对调用方都可访问。
+    private bool ArePureAliases(FoldCandidate[] candidates)
+    {
+        if (candidates.Length < 2) return false;
+        static bool IsReadOnly(ParameterDef p) =>
+            p.CustomAttributes.Any(a => a.Constructor.Owner is { Namespace: "System.Runtime.CompilerServices", Name: "IsReadOnlyAttribute" });
+        const ParameterAttributes RefFlags = ParameterAttributes.In | ParameterAttributes.Out;
+        var first = candidates[0].Instance;
+        var firstRet = first.Concrete(first.Method.ReturnType);
+        var firstParams = first.Method.Parameters;
+        var firstParamTypes = firstParams.Select(p => first.Concrete(p.Type)).ToArray();
+        var firstMethodArgs = first.MethodArguments;
+        foreach (var cand in candidates)
+        {
+            var inst = cand.Instance;
+            if (inst.Method.IsOverridable) return false;
+            if (inst.Method.IsStatic != first.Method.IsStatic) return false;
+            if (!TypeRefs.SameInstantiation(inst.DeclaringType, first.DeclaringType)) return false;
+            if (inst.Method.GenericParameters.Count != first.Method.GenericParameters.Count) return false;
+            if (inst.MethodArguments.Count != firstMethodArgs.Count) return false;
+            for (var i = 0; i < firstMethodArgs.Count; i++)
+                if (!TypeRefs.SameInstantiation(inst.MethodArguments[i], firstMethodArgs[i]))
+                    return false;
+            if (inst.Method.Parameters.Count != firstParams.Count) return false;
+            if (!TypeRefs.SameInstantiation(inst.Concrete(inst.Method.ReturnType), firstRet)) return false;
+            for (var i = 0; i < firstParams.Count; i++)
+            {
+                var p = inst.Method.Parameters[i];
+                var fp = firstParams[i];
+                if (!TypeRefs.SameInstantiation(inst.Concrete(p.Type), firstParamTypes[i]))
+                    return false;
+                if ((p.Attributes & RefFlags) != (fp.Attributes & RefFlags))
+                    return false;
+                if (IsReadOnly(p) != IsReadOnly(fp))
+                    return false;
+            }
+            if (!ManagedAccess.Method(types, method.Method.Owner, inst, inst.Method.IsStatic ? null : cand.ReceiverType))
+                return false;
+        }
+        return true;
+    }
 
     /// <summary>
     /// 逐个候选按其自身机器签名核对代码折叠调用点：
@@ -91,21 +233,27 @@ public sealed partial class TypeOracle
                 else if (ValueConstructor(named))
                 {
                     EnsureCallUseIndex();
-                    if (FilterConstructors(call, [named]).Length == 0)
+                    if (FilterConstructors(call, [named], inputs).Length == 0)
                         hiddenBinding = new(null, "隐藏 MethodInfo 指名的构造与整值用途冲突");
                 }
             }
             var kept = hiddenBinding.Method is not null || hiddenBinding.ConstructorInputs.Count > 0 ? 1 : 0;
             Reject(rejected, kept == 0 ? hiddenBinding.Reason : "隐藏 MethodInfo 指名其他候选", forms.Count - kept);
-            return hiddenBinding with { Rejections = rejected };
+            return hiddenBinding with
+            {
+                Rejections = rejected,
+                Tier = hiddenBinding.Method is not null ? "唯一" : null,
+            };
         }
 
         EnsureCallUseIndex();
         var observedResultTypes = CollectObservedReturnTypes(call, out var liveResultRegs, out var resultDereferenced);
         var maxObservedReadBits = CollectReturnReadWidths(call, pendingOnly: false);
 
-        var surviving = new List<(MethodRef Instance, int Index)>();
+        var surviving = new List<FoldCandidate>();
         var ancestors = new List<MethodRef>();
+        var layer1Eliminated = new Dictionary<string, List<int>>();
+        var layer1Fallbacks = new List<string>();
         string? singleEvidence = null;
         string? lastGenericFailure = null;
         var allSameDefinition = forms.Count > 0 && forms.All(f => f.Method.Method == forms[0].Method.Method);
@@ -120,16 +268,22 @@ public sealed partial class TypeOracle
             }
             if (!TryMatchFoldedCandidate(call, shape, entry, candSig, inputs, liveResultRegs, observedResultTypes,
                 resultDereferenced, maxObservedReadBits, allSameDefinition,
-                out var matched, out var evidence, out var genericFailure, out var proofOnly, out var rejection))
+                out var matched, out var evidence, out var genericFailure, out var proofOnly, out var rejection,
+                out var receiverSym, out var receiverType))
             {
                 Reject(rejected, rejection);
+                if (rejection == "缺少类初始化依据")
+                    RecordEliminated(layer1Eliminated, rejection, [index]);
                 if (genericFailure is not null) lastGenericFailure ??= genericFailure;
                 continue;
             }
             if (matched is not null)
             {
                 if (proofOnly) { ancestors.Add(matched); continue; }
-                surviving.Add((matched, index));
+                var receiverIsExact = receiverSym is not null && SymTable.Resolve(receiverSym) is ResultSym { Site.Op.Kind: OpKind.NewObject };
+                var receiverIsThis = receiverSym is not null && !method.Method.IsStatic && !method.Method.Owner.IsValueType
+                    && SymTable.Resolve(receiverSym) is ArgSym { Index: -1 };
+                surviving.Add(new(matched, index, receiverSym, receiverType, receiverIsExact, receiverIsThis));
                 singleEvidence ??= evidence;
             }
         }
@@ -138,61 +292,128 @@ public sealed partial class TypeOracle
         if (surviving.Any(c => c.Instance.Method.IsReferenceConstructor))
         {
             Reject(rejected, "已有可直接写出的构造候选", ancestors.Count);
+            var removedNonRef = surviving.Where(c => !c.Instance.Method.IsReferenceConstructor).Select(c => c.Index).ToArray();
+            RecordEliminated(layer1Eliminated, "构造状态", removedNonRef);
             Reject(rejected, "对象构造状态不符", surviving.RemoveAll(c => !c.Instance.Method.IsReferenceConstructor));
         }
         else if (ancestors.Count != 0)
         {
             var uniqueAncestors = ancestors.Distinct(NativeBindings.MethodInstances).ToArray();
+            RecordEliminated(layer1Eliminated, "构造状态", surviving.Select(c => c.Index));
             Reject(rejected, "对象构造状态不符", surviving.Count);
             Reject(rejected, "代入后实例重复", ancestors.Count - uniqueAncestors.Length);
-            return ConstructorProof(uniqueAncestors) with { Rejections = rejected };
+            return ConstructorProof(uniqueAncestors) with
+            {
+                Rejections = rejected,
+                Layer1Eliminated = FreezeEliminated(layer1Eliminated),
+            };
         }
-        var ordered = OrderFoldedCandidates(surviving);
+        var ordered = DedupeByOrder(surviving);
         Reject(rejected, "代入后实例重复", surviving.Count - ordered.Length);
         if (ordered.Any(c => ValueConstructor(c.Instance)))
         {
-            var compatible = FilterConstructors(call, ordered.Select(c => c.Instance).ToArray());
+            var compatible = FilterConstructors(call, ordered.Select(c => c.Instance).ToArray(), inputs);
             if (compatible.Length == 0)
             {
+                RecordEliminated(layer1Eliminated, "构造复制", ordered.Select(c => c.Index));
                 Reject(rejected, "值类型构造与整值用途冲突", ordered.Length);
-                return new(null, "值类型构造与整值用途冲突") { Rejections = rejected };
+                return new(null, "值类型构造与整值用途冲突")
+                {
+                    Rejections = rejected,
+                    Layer1Eliminated = FreezeEliminated(layer1Eliminated),
+                };
             }
             if (compatible.Length != ordered.Length)
             {
                 var allowed = compatible.ToHashSet(NativeBindings.MethodInstances);
-                Reject(rejected, "构造结果复制类型不符", ordered.Length - compatible.Length);
+                var removedCopy = ordered.Where(c => !allowed.Contains(c.Instance)).Select(c => c.Index).ToArray();
+                RecordEliminated(layer1Eliminated, "构造复制", removedCopy);
+                Reject(rejected, "构造结果复制类型不符", removedCopy.Length);
                 ordered = ordered.Where(c => allowed.Contains(c.Instance)).ToArray();
                 singleEvidence = "构造结果原样流入已知类型的位置";
             }
         }
+
+        // 第一层规则 2：访问权限（含受保护成员对接收者类型的约束），全部被排空时保底不生效。
+        if (ordered.Length > 1)
+        {
+            var accessible = ordered.Where(c =>
+                ManagedAccess.Method(types, method.Method.Owner, c.Instance, c.Instance.Method.IsStatic ? null : c.ReceiverType)).ToArray();
+            if (accessible.Length == 0)
+            {
+                layer1Fallbacks.Add("访问权限");
+            }
+            else if (accessible.Length < ordered.Length)
+            {
+                var kept = accessible.ToHashSet();
+                var removed = ordered.Where(c => !kept.Contains(c)).Select(c => c.Index).ToArray();
+                RecordEliminated(layer1Eliminated, "访问权限", removed);
+                Reject(rejected, "访问权限不符", removed.Length);
+                ordered = accessible;
+                if (ordered.Length == 1) singleEvidence = "访问权限排除其他候选";
+            }
+        }
+
+        // 第一层规则 3：派发方式（与写出阶段共用 ManagedDispatch），全部被排空时保底不生效。
+        if (ordered.Length > 1)
+        {
+            var dispatchSafe = ordered.Where(c =>
+                !ManagedDispatch.RequiresCallVirt(c.Instance, method, c.ReceiverIsThis)
+                || c.ReceiverType is not null && ManagedDispatch.PreservesDirectTarget(types, c.Instance, c.ReceiverType, c.ReceiverIsExact)).ToArray();
+            if (dispatchSafe.Length == 0)
+            {
+                layer1Fallbacks.Add("派发方式");
+            }
+            else if (dispatchSafe.Length < ordered.Length)
+            {
+                var kept = dispatchSafe.ToHashSet();
+                var removed = ordered.Where(c => !kept.Contains(c)).Select(c => c.Index).ToArray();
+                RecordEliminated(layer1Eliminated, "派发方式", removed);
+                Reject(rejected, "派发方式不符", removed.Length);
+                ordered = dispatchSafe;
+                if (ordered.Length == 1) singleEvidence = "派发方式排除其他候选";
+            }
+        }
+
         if (ordered.Length == 1)
             return new CallBinding(ordered[0].Instance, singleEvidence ?? "调用现场与入口候选一致")
             {
                 SurvivingCandidates = [ordered[0].Instance],
                 Rejections = rejected,
+                Tier = "唯一",
+                Layer1Eliminated = FreezeEliminated(layer1Eliminated),
+                Layer1Fallbacks = layer1Fallbacks.Count > 0 ? layer1Fallbacks : null,
             };
 
         if (ordered.Length > 1)
-            return new CallBinding(null, "多个托管方法共用入口，调用现场未能区分")
+        {
+            var (ranked, layer2Rule) = OrderLayer2(ordered);
+            var isPureAlias = ArePureAliases(ranked);
+            return new CallBinding(null, isPureAlias ? "折叠候选为纯别名（行为等价）" : "多个托管方法共用入口，调用现场未能区分")
             {
-                SurvivingCandidates = ordered.Select(c => c.Instance).ToArray(),
-                SurvivingIndices = ordered.Select(c => c.Index).ToArray(),
+                SurvivingCandidates = ranked.Select(c => c.Instance).ToArray(),
+                SurvivingIndices = ranked.Select(c => c.Index).ToArray(),
                 Rejections = rejected,
+                Tier = isPureAlias ? "纯别名" : "封顶",
+                Layer1Eliminated = FreezeEliminated(layer1Eliminated),
+                Layer1Fallbacks = layer1Fallbacks.Count > 0 ? layer1Fallbacks : null,
+                Layer2Rule = layer2Rule,
             };
+        }
 
         if (allSameDefinition && lastGenericFailure is not null)
-            return new CallBinding(null, lastGenericFailure) { Rejections = rejected };
+            return new CallBinding(null, lastGenericFailure) { Rejections = rejected, Layer1Eliminated = FreezeEliminated(layer1Eliminated) };
 
-        return new CallBinding(null, "没有与调用现场相容的入口候选") { Rejections = rejected };
+        return new CallBinding(null, "没有与调用现场相容的入口候选") { Rejections = rejected, Layer1Eliminated = FreezeEliminated(layer1Eliminated) };
     }
 
     private static bool ValueConstructor(MethodRef candidate) =>
         candidate.Method is { Name: ".ctor", IsStatic: false, Owner.IsValueType: true };
 
-    private MethodRef[] FilterConstructors(Call call, MethodRef[] candidates)
+    private MethodRef[] FilterConstructors(Call call, MethodRef[] candidates, IReadOnlyList<Sym> inputs)
     {
         DefinitionRef? required = null;
-        foreach (var expected in ConstructedCopyTypes(call))
+        foreach (var expected in ConstructedCopyTypes(call, candidates, inputs))
         {
             if (required is not null && !TypeRefs.SameInstantiation(required, expected)) return [];
             required = expected;
@@ -202,89 +423,227 @@ public sealed partial class TypeOracle
             || TypeRefs.SameInstantiation(c.DeclaringType, required)).ToArray();
     }
 
-    // IL2CPP 对按值传递的结构体可能只复制栈上的位。每条原样流入的路径独立约束构造类型。
-    private IEnumerable<DefinitionRef> ConstructedCopyTypes(Call call)
+    // IL2CPP 对按值传递的结构体可能只复制栈上的位或把栈槽地址传给下一个调用。每条原样流入的路径独立约束构造类型。
+    private IEnumerable<DefinitionRef> ConstructedCopyTypes(Call call, MethodRef[] candidates, IReadOnlyList<Sym> inputs)
     {
         var writes = call.Memory.Where(m => m.Write && m.Value == -1).ToArray();
-        if (writes is not [var write] || !WholeCell(write)
-            || call.Memory.Any(m => m.Write && m.Cell == write.Cell && m.Value != -1)
-            || memory.Cells.FirstOrDefault(c => c.Storage == write.Cell) is not { Promoted: true } cell
-            || Array.IndexOf(call.Results, write.Cell) is not (>= 0 and var position)
-            || call.Defines[position] is not { } result
-            || values.Of(result) is not OutSym { Argument: -1 } output || !ReferenceEquals(output.Site, call)
-            || output.Width != cell.Size * 8) yield break;
+        var promoted = writes is [var write] && WholeCell(write)
+            && !call.Memory.Any(m => m.Write && m.Cell == write.Cell && m.Value != -1)
+            && memory.Cells.FirstOrDefault(c => c.Storage == write.Cell) is { Promoted: true } cell
+            && Array.IndexOf(call.Results, write.Cell) is (>= 0 and var position)
+            && call.Defines[position] is { } result
+            && values.Of(result) is OutSym { Argument: -1 } output && ReferenceEquals(output.Site, call)
+            && output.Width == cell.Size * 8
+            ? (cell, result, output)
+            : ((Cell, Variable, OutSym)?)null;
 
-        var storageType = cell.Space.Kind switch
+        if (promoted is not { } p)
         {
-            LocalKind.Argument => Parameter(cell.Space.Argument),
-            LocalKind.Result => ReturnType,
-            _ => cell.Space.Element,
-        };
-        if (cell.Start == 0 && Known(storageType) is { } storage) yield return storage;
+            foreach (var expected in UnpromotedFrameConstructedTypes(call, candidates, inputs))
+                yield return expected;
+            yield break;
+        }
 
-        // 只沿等宽 SSA 复制传递身份。重解释即使在符号化后仍是同一段位，也不能据此认定类型。
+        var (promotedCell, promotedResult, promotedOutput) = p;
+        var storageType = promotedCell.Space.Kind switch
+        {
+            LocalKind.Argument => Parameter(promotedCell.Space.Argument),
+            LocalKind.Result => ReturnType,
+            _ => promotedCell.Space.Element,
+        };
+        if (promotedCell.Start == 0 && Known(storageType, promotedCell.Size) is { } storage) yield return storage;
+
+        // 只沿等宽 SSA 复制与整槽取址传递身份。重解释即使在符号化后仍是同一段位，也不能据此认定类型。
         var pending = new Stack<Variable>();
         var seen = new HashSet<Variable>();
-        pending.Push(result);
+        pending.Push(promotedResult);
         while (pending.TryPop(out var variable))
         {
             if (!seen.Add(variable) || !varUsers!.TryGetValue(variable, out var users)) continue;
-            bool Whole(Expr? expression) => expression is Use use && use.Variable == variable && use.Width == output.Width;
+            bool Whole(Expr? expression) => expression is Use use && use.Variable == variable && use.Width == promotedOutput.Width;
             bool ReadsWhole(Call other, int value) =>
                 other.Memory.Where(m => !m.Write && m.Value == value).ToArray() is [var read] && WholeCell(read)
                 && other.ArgumentIndex(read.Cell) is >= 0 and var index && Whole(other.Arguments[index])
-                && ReferenceEquals(values.CellContent(other, value, values.Arguments(other), write: false), output);
+                && ReferenceEquals(values.CellContent(other, value, values.Arguments(other), write: false), promotedOutput);
+            bool ReferencesWhole(Call other, MachineValue argument, IReadOnlyList<Sym> otherArgs)
+            {
+                if (PointerStorage(argument) is not { } ptrReg) return false;
+                if (values.CapturedInput(other, ptrReg, Abi.DataLayout.PointerBits, otherArgs) is not { } ptrSym) return false;
+                var resolvedPtr = SymTable.Resolve(values.Syms.Slice(ptrSym, 0, Abi.DataLayout.PointerBits));
+                if (resolvedPtr is not LocalSym loc || loc.Space != promotedCell.Space || loc.Offset != promotedCell.Start) return false;
+                var accesses = other.Memory.Where(m => m.Cell == promotedCell.Storage && m.Value == argument.Index).ToArray();
+                if (accesses.Length == 0) return false;
+                return ReferenceEquals(values.CellContent(other, argument.Index, otherArgs, write: false), promotedOutput);
+            }
             foreach (var user in users)
             {
                 switch (user)
                 {
-                    case Define copy when Whole(copy.Value) && copy.Target.Width == output.Width
-                        && ReferenceEquals(values.Of(copy.Target), output):
+                    case Define copy when Whole(copy.Value) && copy.Target.Width == promotedOutput.Width
+                        && ReferenceEquals(values.Of(copy.Target), promotedOutput):
                         pending.Push(copy.Target);
                         break;
                     case Store store when Whole(store.Value):
-                        if (Locate(values.Operands(store)[0], output.Width) is { } place
-                            && Known(place.Type) is { } field && place.Path.All(f =>
+                        if (Locate(values.Operands(store)[0], promotedOutput.Width) is { } place
+                            && Known(place.Type, promotedCell.Size) is { } field && place.Path.All(f =>
                                 !f.Field.Owner.IsValueType || NonOverlappingLayout(f.DeclaringType)))
                             yield return field;
                         break;
                     case Return ret when Whole(ret.Value) || ret.Pieces is [{ Offset: 0 } piece] && Whole(piece.Value):
-                        if (Known(ReturnType) is { } returned) yield return returned;
+                        if (Known(ReturnType, promotedCell.Size) is { } returned) yield return returned;
                         break;
                     case Call { Op: { } op } runtime when shapes(runtime).IsRuntime && runtime.Memory.Any(m => !m.Write):
                         // 装箱等操作由运行时合同给出指针所指的完整类型和逻辑值编号。
-                        var inputs = values.Arguments(runtime).Take(runtime.OriginalArgumentCount).ToArray();
-                        foreach (var input in RuntimeOps.Of(op.Kind)?.Inputs?.Invoke(runtime, inputs, this) ?? [])
+                        var runtimeInputs = values.Arguments(runtime).Take(runtime.OriginalArgumentCount).ToArray();
+                        foreach (var input in RuntimeOps.Of(op.Kind)?.Inputs?.Invoke(runtime, runtimeInputs, this) ?? [])
                             if (input.Kind == RuntimeInputKind.Pointee && input.Low == 0
-                                && (input.Width == 0 || input.Width == output.Width) && ReadsWhole(runtime, input.Pointee)
-                                && Known(input.Type) is { } pointee) yield return pointee;
+                                && (input.Width == 0 || input.Width == promotedOutput.Width) && ReadsWhole(runtime, input.Pointee)
+                                && Known(input.Type, promotedCell.Size) is { } pointee) yield return pointee;
                         break;
                     case Call other when !ReferenceEquals(other, call):
                         if (shapes(other) is not { IsFolded: false, Signature: { } signature } shape
                             || TryKnownCallee(other, shape) is not { } callee) break;
+                        var otherArgs = values.Arguments(other);
                         foreach (var argument in signature.Arguments)
                         {
-                            if (argument.Index < 0 || argument.Size != cell.Size
-                                || argument.Pieces.All(p => shape.Unused.Contains(p.Register))) continue;
-                            if (argument.Transfer == Transfer.Copy)
+                            if (argument.Size != promotedCell.Size && argument.Transfer != Transfer.Reference) continue;
+                            if (argument.Pieces.All(piece => shape.Unused.Contains(piece.Register))) continue;
+                            if (argument.Transfer == Transfer.Reference)
+                            {
+                                if (!ReferencesWhole(other, argument, otherArgs)) continue;
+                            }
+                            else if (argument.Index < 0) continue;
+                            else if (argument.Transfer == Transfer.Copy)
                             {
                                 if (!ReadsWhole(other, argument.Index)) continue;
                             }
                             else if (argument.Transfer != Transfer.Value || argument.Pieces is not [{ Offset: 0 } part]
-                                || part.Width != output.Width || other.ArgumentIndex(part.Register) is not (>= 0 and var slot)
+                                || part.Width != promotedOutput.Width || other.ArgumentIndex(part.Register) is not (>= 0 and var slot)
                                 || !Whole(other.Arguments[slot])) continue;
-                            if (Known(ArgumentType(other, callee, argument.Index)) is { } expected) yield return expected;
+                            var rawType = ArgumentType(other, callee, argument.Index);
+                            if (argument.Transfer == Transfer.Reference && rawType is ByRefRef byRef) rawType = byRef.Element;
+                            if (Known(rawType, promotedCell.Size) is { } expected) yield return expected;
                         }
                         break;
                 }
             }
         }
 
-        DefinitionRef? Known(TypeRef? type) => type is DefinitionRef definition && types.Kind(type) == TypeKind.Struct
-            && types.Size(type) == cell.Size && NonOverlappingLayout(type) ? definition : null;
+        DefinitionRef? Known(TypeRef? type, int expectedSize) => type is DefinitionRef definition && types.Kind(type) == TypeKind.Struct
+            && types.Size(type) == expectedSize && NonOverlappingLayout(type) ? definition : null;
 
         static bool WholeCell(CellAccess access) => access.ValueBit == 0 && access.CellBit == 0
             && access.Width == access.ValueWidth && access.Width == access.Cell.Width;
+    }
+
+    // 针对没有提升的局部帧槽：仅在同一基本块内、整槽等宽且无重叠写或重解释时，从后继已知调用的参数类型推断构造类型。
+    private IEnumerable<DefinitionRef> UnpromotedFrameConstructedTypes(Call call, MethodRef[] candidates, IReadOnlyList<Sym> inputs)
+    {
+        var valueCtors = candidates.Where(ValueConstructor).ToArray();
+        if (valueCtors.Length == 0) yield break;
+        Storage? commonThisReg = null;
+        var commonSize = -1;
+        foreach (var ctor in valueCtors)
+        {
+            if (Abi.Machine(ctor, out _) is not { This: { } self } || PointerStorage(self) is not { } reg) yield break;
+            var size = types.Size(ctor.DeclaringType);
+            if (size <= 0) yield break;
+            if (commonThisReg is null) { commonThisReg = reg; commonSize = size; }
+            else if (commonThisReg != reg || commonSize != size) yield break;
+        }
+        if (commonThisReg is not { } thisReg) yield break;
+        if (values.CapturedInput(call, thisReg, Abi.DataLayout.PointerBits, inputs) is not { } rawThis) yield break;
+        if (SymTable.Resolve(values.Syms.Slice(rawThis, 0, Abi.DataLayout.PointerBits)) is not LocalSym { Space.Kind: LocalKind.Frame, Offset: var slotOffset })
+            yield break;
+
+        var block = values.BlockOf(call);
+        var start = block.Statements.IndexOf(call);
+        if (start < 0) yield break;
+        var slotBits = commonSize * 8;
+
+        bool TryFrameOffset(Sym sym, out long off)
+        {
+            sym = SymTable.Resolve(sym);
+            if (sym is LocalSym { Space.Kind: LocalKind.Frame, Offset: var direct }) { off = direct; return true; }
+            if (sym is OpSym { Op: { Kind: OperatorKind.Binary, Binary: BinOp.Add }, Args: [var a, var b] })
+            {
+                if (TryFrameOffset(a, out var ba) && SymTable.Resolve(b) is ConstSym ca) { off = ba + (long)ca.Value; return true; }
+                if (TryFrameOffset(b, out var bb) && SymTable.Resolve(a) is ConstSym cb) { off = bb + (long)cb.Value; return true; }
+            }
+            off = 0;
+            return false;
+        }
+        bool Overlaps(long otherOff, int otherBytes) =>
+            otherBytes <= 0 || otherOff < slotOffset + commonSize && slotOffset < otherOff + otherBytes;
+        bool ExactSlot(Sym sym) => TryFrameOffset(sym, out var off) && off == slotOffset;
+
+        for (var i = start + 1; i < block.Statements.Count; i++)
+        {
+            var stmt = block.Statements[i];
+            if (stmt is Jump or Branch or IndirectJump or Return or Trap) yield break;
+            foreach (var read in values.ReadsAt(stmt))
+            {
+                if (TryFrameOffset(read.Address, out var rOff) && Overlaps(rOff, Math.Max(1, read.Width / 8))
+                    && (rOff != slotOffset || read.Width != slotBits))
+                    yield break;
+            }
+            switch (stmt)
+            {
+                case Define:
+                    continue;
+                case Store store:
+                    var ops = values.Operands(store);
+                    if (ops.Count == 0 || !TryFrameOffset(ops[0], out var wOff) || Overlaps(wOff, Math.Max(1, store.Value.Width / 8)))
+                        yield break;
+                    continue;
+                case OrderedAccess:
+                    yield break;
+                case Call other:
+                    var otherShape = shapes(other);
+                    if (otherShape is not { IsFolded: false, Signature: { } otherSig }
+                        || TryKnownCallee(other, otherShape) is not { } otherCallee)
+                    {
+                        var unkArgs = values.Arguments(other);
+                        if (unkArgs.Any(a => TryFrameOffset(a, out var aOff) && aOff < slotOffset + commonSize))
+                            yield break;
+                        continue;
+                    }
+                    var otherArgs = values.Arguments(other);
+                    var mayWrite = false;
+                    foreach (var argument in otherSig.Arguments)
+                    {
+                        if (argument.Pieces.All(piece => otherShape.Unused.Contains(piece.Register))) continue;
+                        if (PointerStorage(argument) is not { } argReg) continue;
+                        if (values.CapturedInput(other, argReg, Abi.DataLayout.PointerBits, otherArgs) is not { } argSym) continue;
+                        var sliced = SymTable.Resolve(values.Syms.Slice(argSym, 0, Abi.DataLayout.PointerBits));
+                        if (!TryFrameOffset(sliced, out var argOff)) continue;
+                        if (argument.Transfer is Transfer.Reference or Transfer.Copy)
+                        {
+                            if (!Overlaps(argOff, argument.Size > 0 ? argument.Size : commonSize)) continue;
+                            if (!ExactSlot(sliced)) yield break;
+                            if (argument.Transfer == Transfer.Copy && argument.Size != commonSize) yield break;
+                            var rawType = ArgumentType(other, otherCallee, argument.Index);
+                            if (argument.Transfer == Transfer.Reference && rawType is ByRefRef byRef) rawType = byRef.Element;
+                            if (rawType is DefinitionRef def && types.Kind(rawType) == TypeKind.Struct
+                                && types.Size(rawType) == commonSize && NonOverlappingLayout(rawType))
+                                yield return def;
+                            if (argument.Transfer == Transfer.Reference) mayWrite = true;
+                        }
+                        else if (Overlaps(argOff, 1))
+                        {
+                            yield break;
+                        }
+                    }
+                    if (otherSig.Return is { Transfer: Transfer.ResultBuffer } rb && PointerStorage(rb) is { } rbReg
+                        && values.CapturedInput(other, rbReg, Abi.DataLayout.PointerBits, otherArgs) is { } rbSym
+                        && TryFrameOffset(rbSym, out var rbOff) && Overlaps(rbOff, Math.Max(1, rb.Size)))
+                        yield break;
+                    if (mayWrite) yield break;
+                    continue;
+                default:
+                    continue;
+            }
+        }
     }
 
     private bool NonOverlappingLayout(TypeRef type)
@@ -463,12 +822,16 @@ public sealed partial class TypeOracle
         out string? evidence,
         out string? genericFailure,
         out bool proofOnly,
-        out string rejection)
+        out string rejection,
+        out Sym? receiverSym,
+        out TypeRef? receiverType)
     {
         proofOnly = false;
         matched = null;
         evidence = null;
         genericFailure = null;
+        receiverSym = null;
+        receiverType = null;
 
         // 1. 核对所有输入寄存器与栈槽位在调用点有定义、MethodInfo 槽合法
         foreach (var (argValue, piece) in CallShapes.InputPieces(candSig))
@@ -507,8 +870,6 @@ public sealed partial class TypeOracle
 
         // 3. 解析接收者与泛型声明类型代入
         var self = candSig.This;
-        Sym? receiverSym = null;
-        TypeRef? receiverType = null;
         if (self is not null)
         {
             if (PointerStorage(self) is { } selfReg)
@@ -554,7 +915,7 @@ public sealed partial class TypeOracle
         if (!CheckConstructorEligibility(call, target, candSig, inputs, out proofOnly))
             { rejection = "对象构造状态不符"; return false; }
 
-        // 5. 核对类初始化严格支配依据
+        // 5. 触发类初始化时，调用方必须存在严格支配当前调用点的初始化依据，不带保底。
         if (ClassInitialization.TriggersOnCall(target, method) && !HasClassInitEvidence(call, target, candSig, inputs))
             { rejection = "缺少类初始化依据"; return false; }
 
@@ -1532,7 +1893,7 @@ public sealed partial class TypeOracle
     private void CollectReturnTypeUses(
         Call originCall,
         Variable v,
-        Sym originSym,
+        Sym currentSym,
         List<TypeRef> expectedTypes,
         ref bool dereferenced,
         HashSet<Variable> visitedVars)
@@ -1545,14 +1906,17 @@ public sealed partial class TypeOracle
             switch (stmt)
             {
                 case Define d when d.Value is Use { Variable: var src } && src == v:
-                    CollectReturnTypeUses(originCall, d.Target, originSym, expectedTypes, ref dereferenced, visitedVars);
+                    CollectReturnTypeUses(originCall, d.Target, currentSym, expectedTypes, ref dereferenced, visitedVars);
+                    break;
+                case Phi phi when phi.Sources.Contains(v):
+                    CollectReturnTypeUses(originCall, phi.Target, SymTable.Resolve(values.Of(phi.Target)), expectedTypes, ref dereferenced, visitedVars);
                     break;
                 case Return ret when !ManagedTypes.IsVoid(ReturnType) && ret.Pieces.Length > 0:
                     var retOps = values.Operands(ret);
                     var retContent = SymTable.Resolve(values.ReturnContent(ret, retOps,
-                        types.ValueWidth(ReturnType) is > 0 and var w ? w : originSym.Width));
-                    if (ReferenceEquals(retContent, originSym)
-                        || retContent is SliceSym { Low: 0 } retSl && ReferenceEquals(SymTable.Resolve(retSl.Base), originSym))
+                        types.ValueWidth(ReturnType) is > 0 and var w ? w : currentSym.Width));
+                    if (ReferenceEquals(retContent, currentSym)
+                        || retContent is SliceSym { Low: 0 } retSl && ReferenceEquals(SymTable.Resolve(retSl.Base), currentSym))
                         expectedTypes.Add(ReturnType);
                     break;
                 case Store store:
@@ -1561,10 +1925,10 @@ public sealed partial class TypeOracle
                     {
                         var addr = SymTable.Resolve(storeOps[0]);
                         var storedVal = SymTable.Resolve(storeOps[1]);
-                        if (IsDirectOrBaseOf(addr, originSym))
+                        if (IsDirectOrBaseOf(addr, currentSym))
                             dereferenced = true;
-                        if (ReferenceEquals(storedVal, originSym)
-                            || storedVal is SliceSym { Low: 0 } storeSl && ReferenceEquals(SymTable.Resolve(storeSl.Base), originSym))
+                        if (ReferenceEquals(storedVal, currentSym)
+                            || storedVal is SliceSym { Low: 0 } storeSl && ReferenceEquals(SymTable.Resolve(storeSl.Base), currentSym))
                         {
                             if (Locate(storeOps[0], store.Value.Width) is { } place)
                                 expectedTypes.Add(place.Type);
@@ -1578,8 +1942,8 @@ public sealed partial class TypeOracle
                         foreach (var (index, piece, cap) in CapturedValueArguments(other, otherSig))
                         {
                             var argSym = SymTable.Resolve(values.Syms.Slice(cap, 0, piece.Width));
-                            if (ReferenceEquals(argSym, originSym)
-                                || argSym is SliceSym { Low: 0 } argSl && ReferenceEquals(SymTable.Resolve(argSl.Base), originSym))
+                            if (ReferenceEquals(argSym, currentSym)
+                                || argSym is SliceSym { Low: 0 } argSl && ReferenceEquals(SymTable.Resolve(argSl.Base), currentSym))
                                 expectedTypes.Add(ArgumentType(other, otherCallee, index));
                         }
                     }
@@ -1588,14 +1952,14 @@ public sealed partial class TypeOracle
                         if (op.Kind is OpKind.NullCheck or OpKind.IsInst or OpKind.IsInstArrayElement or OpKind.Unbox or OpKind.Throw or OpKind.ThrowManaged or OpKind.InterfaceInvokeData)
                         {
                             var ops = values.Operands(other);
-                            if (ops.Count > 1 && ReferenceEquals(SymTable.Resolve(ops[1]), originSym))
+                            if (ops.Count > 1 && ReferenceEquals(SymTable.Resolve(ops[1]), currentSym))
                                 dereferenced = true;
                         }
                     }
                     break;
                 default:
                     foreach (var read in values.ReadsAt(stmt))
-                        if (IsDirectOrBaseOf(SymTable.Resolve(read.Address), originSym))
+                        if (IsDirectOrBaseOf(SymTable.Resolve(read.Address), currentSym))
                             dereferenced = true;
                     break;
             }

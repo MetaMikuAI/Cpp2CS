@@ -9,7 +9,11 @@ internal static class ReportStage
 {
     private sealed record CallTrace(string entry, string method, string site, ulong? NativeEntry, string Status,
         string? selected, string? selectedAssembly, uint? selectedToken, int remaining, IReadOnlyDictionary<string, int> rejections,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<int>? survivingIndices);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<int>? survivingIndices,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? tier,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyDictionary<string, int[]>? layer1Eliminated,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? layer1Fallbacks,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? layer2Rule);
 
     public static void WriteSourceProblems(string output, IReadOnlyDictionary<ManagedBody, EmissionProblem> problems)
     {
@@ -67,7 +71,7 @@ internal static class ReportStage
         File.WriteAllLines(Path.Combine(output, "call-resolution.jsonl"), targets.SelectMany(r => r.Calls.Select(c =>
             JsonSerializer.Serialize(new CallTrace($"0x{r.Entry:x}", r.Method.ToString(), $"0x{c.Site:x}", c.NativeEntry, c.Status,
                 c.Selected?.ToString(), c.Selected?.Method.Owner.Assembly, c.Selected?.Method.Token,
-                c.Remaining, c.Rejections, c.SurvivingIndices), Json))));
+                c.Remaining, c.Rejections, c.SurvivingIndices, c.Tier, c.Layer1Eliminated, c.Layer1Fallbacks, c.Layer2Rule), Json))));
     }
 
     public static void WriteRecovery(string output, MethodRecoveryResult[] results, IReadOnlyDictionary<ulong, long> bytes,

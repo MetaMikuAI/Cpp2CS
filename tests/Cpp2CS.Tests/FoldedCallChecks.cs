@@ -24,6 +24,11 @@ internal static class FoldedCallChecks
         ClassInitStrictDominance(check);
         NarrowReturnAndPointerDereference(check);
         MultiPendingChainAndTieBreak(check);
+        AccessAndFallback(check);
+        DispatchAndFallback(check);
+        ReturnFlowThroughPhi(check);
+        ConstructedCopyReferenceAndUnpromoted(check);
+        ParameterTightnessAndTiers(check);
     }
 
     private static void Win64SecurityCookie(Assertions check)
@@ -518,24 +523,33 @@ internal static class FoldedCallChecks
             Sources = [Storage.Gpr(0)],
         };
 
-        // 1) 仅有纯 Class 元数据符号引用（不触发类初始化）-> NeedsInit 被淘汰，选 NoInit。
+        // 1) 仅有纯 Class 元数据符号引用（不触发类初始化）-> 第一层排除缺少初始化依据的 NeedsInit，剩余 NoInit 为唯一且不封顶。
         var metaV = new Variable(Storage.Gpr(10), 1);
         var pureMetaCall = MakeCall(0x20);
-        AnalyzeFolded(f, entry, [candNeeds, candClean], extCaller,
-            [new Define(0x10, metaV, new Symbol(SymbolKind.Class, needsRef)), pureMetaCall, new Return(0x24)],
-            out var pureMetaBinding, out _);
-        check.True(pureMetaBinding.Method?.Method == candClean && pureMetaBinding.SurvivingCandidates?.Count == 1,
-            "纯 Class 元数据引用不构成类初始化证据，需要类初始化的候选被淘汰");
+        AnalyzeFoldedBlocks(f, entry, [candNeeds, candClean], extCaller,
+            [new Block(0) { End = 0x40, Statements = [new Define(0x10, metaV, new Symbol(SymbolKind.Class, needsRef)), pureMetaCall, new Return(0x24)] }],
+            pureMetaCall, out var pureMetaBinding, out var oracleMeta, out var metaShapes);
+        var metaFinal = oracleMeta.ResolveWithFoldedTieBreak(pureMetaCall);
+        var metaRes = metaFinal.At(0x20, entry, metaShapes.Of(pureMetaCall).EntryCandidates);
+        check.True(pureMetaBinding.Method?.Method == candClean && !pureMetaBinding.FoldedAmbiguous
+            && metaFinal.Method?.Method == candClean && !metaFinal.FoldedAmbiguous
+            && metaFinal.Tier == "唯一" && metaRes.Tier == "唯一" && metaRes.Layer2Rule is null
+            && metaRes.Layer1Eliminated is not null && metaRes.Layer1Eliminated["缺少类初始化依据"].SequenceEqual([0]),
+            "纯 Class 元数据引用不构成类初始化证据，缺依据候选被第一层排除后剩余唯一项不封顶");
 
-        // 2) RunClassConstructor 出现在折叠调用之后 -> 不严格支配，NeedsInit 仍被淘汰。
+        // 2) RunClassConstructor 出现在折叠调用之后 -> 不严格支配，NeedsInit 仍被第一层排除，剩余 NoInit 唯一且不封顶。
         var postInitCall = MakeCall(0x10);
-        AnalyzeFolded(f, entry, [candNeeds, candClean], extCaller,
-            [postInitCall, new Call(0x20, CallKind.Direct, Expr.C(0, 64)) { Op = new RuntimeOp(OpKind.RunClassConstructor, needsRef) }, new Return(0x24)],
-            out var postInitBinding, out _);
-        check.True(postInitBinding.Method?.Method == candClean && postInitBinding.SurvivingCandidates?.Count == 1,
-            "折叠调用之后的 RunClassConstructor 不满足严格支配，不作为类初始化依据");
+        AnalyzeFoldedBlocks(f, entry, [candNeeds, candClean], extCaller,
+            [new Block(0) { End = 0x40, Statements = [postInitCall, new Call(0x20, CallKind.Direct, Expr.C(0, 64)) { Op = new RuntimeOp(OpKind.RunClassConstructor, needsRef) }, new Return(0x24)] }],
+            postInitCall, out var postInitBinding, out var oraclePost, out var postShapes);
+        var postFinal = oraclePost.ResolveWithFoldedTieBreak(postInitCall);
+        var postRes = postFinal.At(0x10, entry, postShapes.Of(postInitCall).EntryCandidates);
+        check.True(postInitBinding.Method?.Method == candClean && postFinal.Method?.Method == candClean
+            && !postFinal.FoldedAmbiguous && postFinal.Tier == "唯一"
+            && postRes.Layer1Eliminated is not null && postRes.Layer1Eliminated["缺少类初始化依据"].SequenceEqual([0]),
+            "折叠调用之后的 RunClassConstructor 不满足严格支配，缺依据候选被第一层排除");
 
-        // 3) RunClassConstructor 在前置支配块内 -> NeedsInit 与 NoInit 同时存活，按 token 决胜选 NeedsInit。
+        // 3) RunClassConstructor 在前置支配块内 -> NeedsInit 与 NoInit 均存活，按 token 决胜选 NeedsInit。
         var domCall = MakeCall(0x30);
         var b0 = new Block(0) { End = 0x20, Statements = [
             new Call(0x10, CallKind.Direct, Expr.C(0, 64)) { Op = new RuntimeOp(OpKind.RunClassConstructor, needsRef) },
@@ -546,15 +560,32 @@ internal static class FoldedCallChecks
         AnalyzeFoldedBlocks(f, entry, [candNeeds, candClean], extCaller, [b0, b1], domCall, out var domBinding, out var oracleDom, out _);
         var tieBroken = oracleDom.ResolveWithFoldedTieBreak(domCall);
         check.True(domBinding.Method is null && domBinding.SurvivingCandidates?.Count == 2
-            && tieBroken.Method?.Method == candNeeds && tieBroken.FoldedAmbiguous,
-            "前驱块严格支配的 RunClassConstructor 使有静态构造的候选存活并在决胜时按序胜出");
+            && tieBroken.Method?.Method == candNeeds && tieBroken.FoldedAmbiguous
+            && tieBroken.Layer2Rule == "程序集与token" && tieBroken.Layer1Eliminated is null,
+            "前驱块严格支配的 RunClassConstructor 使有静态构造的候选保留并在同档内按序胜出");
 
-        // 4) 调用者本身属于 NeedsInit：入口即完成自身类初始化 -> NeedsInit 存活。
+        // 4) 调用者本身属于 NeedsInit：入口即完成自身类初始化 -> NeedsInit 保留。
         var insideCall = MakeCall(0x20);
-        AnalyzeFolded(f, entry, [candNeeds, candClean], sameOwnerCaller,
-            [insideCall, new Return(0x24)], out var insideBinding, out _);
-        check.True(insideBinding.Method is null && insideBinding.SurvivingCandidates?.Count == 2,
-            "调用者隶属精确初始化同一类型时入口即已完成类初始化，该类型候选存活");
+        AnalyzeFoldedBlocks(f, entry, [candNeeds, candClean], sameOwnerCaller,
+            [new Block(0) { End = 0x40, Statements = [insideCall, new Return(0x24)] }],
+            insideCall, out var insideBinding, out var oracleInside, out _);
+        var insideFinal = oracleInside.ResolveWithFoldedTieBreak(insideCall);
+        check.True(insideBinding.Method is null && insideBinding.SurvivingCandidates?.Count == 2
+            && insideFinal.Method?.Method == candNeeds && insideFinal.Layer2Rule == "程序集与token"
+            && insideFinal.Layer1Eliminated is null,
+            "调用者隶属精确初始化同一类型时入口即已完成类初始化，该类型候选保留");
+
+        // 5) 全部候选均缺类初始化依据时没有保底，直接留洞并记录淘汰下标。
+        var candNeeds2 = f.AddMethod(needsInit, "Work2", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000015);
+        var blockedCall = MakeCall(0x20);
+        AnalyzeFoldedBlocks(f, entry, [candNeeds, candNeeds2], extCaller,
+            [new Block(0) { End = 0x40, Statements = [blockedCall, new Return(0x24)] }],
+            blockedCall, out var blockedBinding, out _, out var blockedShapes);
+        var blockedRes = blockedBinding.At(0x20, entry, blockedShapes.Of(blockedCall).EntryCandidates);
+        check.True(blockedBinding.Method is null && blockedBinding.SurvivingCandidates is null
+            && blockedRes.Status == "blocked" && blockedRes.Layer1Fallbacks is null
+            && blockedRes.Layer1Eliminated is not null && blockedRes.Layer1Eliminated["缺少类初始化依据"].SequenceEqual([0, 1]),
+            "全部候选都缺少类初始化依据时不设保底，直接阻塞并记录淘汰下标");
     }
 
     private static void NarrowReturnAndPointerDereference(Assertions check)
@@ -669,6 +700,422 @@ internal static class FoldedCallChecks
             "收敛后仍存在多候选时按 (assembly, token) 升序决胜并保留模糊标记");
     }
 
+    private static void AccessAndFallback(Assertions check)
+    {
+        var f = BuildFixture();
+        const ulong entry = 0x4a00;
+        var baseType = f.AddType("A.dll", "AccessBase", TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
+        var derived = f.AddType("A.dll", "AccessDerived", TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
+        derived.BaseType = new DefinitionRef(baseType, []);
+        var other = f.AddType("Z.dll", "AccessOther", TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
+        var priv = f.AddMethod(baseType, "Hidden", MethodAttributes.Private | MethodAttributes.Static, f.Void, 0x06000001);
+        var pub = f.AddMethod(other, "Visible", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000002);
+        var caller = f.AddMethod(derived, "Run", MethodAttributes.Public, f.Void, 0x06000003,
+            f.Param("other", new DefinitionRef(baseType, [])),
+            f.Param("selfLike", new DefinitionRef(derived, [])));
+        Call MakeCall(ulong addr, params Expr[] args) => new(addr, CallKind.Direct, Expr.C(entry, 64))
+        {
+            Arguments = [.. args, Expr.C(0, 64)],
+            Sources = Enumerable.Range(0, args.Length + 1).Select(Storage.Gpr).ToArray(),
+        };
+
+        // 1) 私有静态候选排在前面，访问权限过滤淘汰私有项，仅留公共项且不封顶。
+        AnalyzeFolded(f, entry, [priv, pub], caller, [MakeCall(0x10), new Return(0x14)], out var privOut, out var privShapes);
+        var privRes = privOut.At(0x10, entry, privShapes.EntryCandidates);
+        check.True(privOut.Method?.Method == pub && !privOut.FoldedAmbiguous && privOut.Tier == "唯一"
+            && privRes.Layer1Eliminated is not null && privRes.Layer1Eliminated["访问权限"].SequenceEqual([0]),
+            "访问权限排除不可访问的私有候选并记录下标，剩余唯一项不封顶");
+
+        // 2) 受保护实例方法对非派生接收者不可访问：排掉基类 protected，保留公共静态。
+        var prot = f.AddMethod(baseType, "Prot", MethodAttributes.Family, f.Void, 0x06000004);
+        var pubTakesBase = f.AddMethod(other, "PubBase", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000005,
+            f.Param("b", new DefinitionRef(baseType, [])));
+        var argBase = new Use(new Variable(Storage.Gpr(1), 0), 64);
+        AnalyzeFolded(f, entry, [prot, pubTakesBase], caller, [MakeCall(0x10, argBase), new Return(0x14)], out var protBad, out _);
+        check.True(protBad.Method?.Method == pubTakesBase && !protBad.FoldedAmbiguous && protBad.Tier == "唯一",
+            "受保护成员在非派生接收者上被访问权限规则排除");
+
+        // 3) 接收者类型满足派生关系时，受保护成员保持可访问并参与封顶。
+        var argDerived = new Use(new Variable(Storage.Gpr(2), 0), 64);
+        AnalyzeFolded(f, entry, [prot, pubTakesBase], caller, [MakeCall(0x10, argDerived), new Return(0x14)], out var protOk, out _);
+        check.True(protOk.Method is null && protOk.SurvivingCandidates?.Count == 2 && protOk.Tier == "封顶",
+            "受保护成员在派生接收者上保持可访问");
+
+        // 4) 全部候选均不可访问时保底生效：不排光候选，记录保底名称。
+        var priv2 = f.AddMethod(baseType, "Hidden2", MethodAttributes.Private | MethodAttributes.Static, f.Void, 0x06000006);
+        AnalyzeFolded(f, entry, [priv, priv2], caller, [MakeCall(0x10), new Return(0x14)], out var fbBinding, out var fbShapes);
+        var fbRes = fbBinding.At(0x10, entry, fbShapes.EntryCandidates);
+        check.True(fbBinding.Method is null && fbBinding.SurvivingCandidates?.Count == 2
+            && fbRes.Layer1Fallbacks is not null && fbRes.Layer1Fallbacks.Contains("访问权限"),
+            "全部候选都不可访问时访问权限保底生效而不排光候选");
+    }
+
+    private static void DispatchAndFallback(Assertions check)
+    {
+        var f = BuildFixture();
+        const ulong entry = 0x4b00;
+        var openType = f.AddType("A.dll", "OpenBase", TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
+        var sealedType = f.AddType("A.dll", "SealedSub", TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.BeforeFieldInit);
+        sealedType.BaseType = new DefinitionRef(openType, []);
+        var virt = f.AddMethod(openType, "Over", MethodAttributes.Public | MethodAttributes.Virtual, f.Void, 0x06000001);
+        var virt2 = f.AddMethod(openType, "Over2", MethodAttributes.Public | MethodAttributes.Virtual, f.Void, 0x06000002);
+        var nonVirt = f.AddMethod(openType, "Direct", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000003,
+            f.Param("x", new DefinitionRef(openType, [])));
+        var caller = f.AddMethod(sealedType, "Call", MethodAttributes.Public, f.Void, 0x06000004,
+            f.Param("x", new DefinitionRef(openType, [])));
+        virt = new MethodDef { Index = virt.Index, Owner = openType, Name = "Over", Token = 0x06000001,
+            Attributes = MethodAttributes.Public | MethodAttributes.Virtual, ImplAttributes = 0, Slot = 0, ReturnType = f.Void };
+        virt2 = new MethodDef { Index = virt2.Index, Owner = openType, Name = "Over2", Token = 0x06000002,
+            Attributes = MethodAttributes.Public | MethodAttributes.Virtual, ImplAttributes = 0, Slot = 1, ReturnType = f.Void };
+        openType.Methods = [virt, virt2, nonVirt];
+        openType.VTable = [MethodRef.Open(virt), MethodRef.Open(virt2)];
+        sealedType.VTable = [MethodRef.Open(virt), MethodRef.Open(virt2)];
+
+        Call MakeCall(Expr recv) => new(0x10, CallKind.Direct, Expr.C(entry, 64))
+        {
+            Arguments = [recv, Expr.C(0, 64)],
+            Sources = [Storage.Gpr(0), Storage.Gpr(1)],
+        };
+
+        // 1) 非 this 且接收者为开放类型参数：排除可重写虚方法，保留静态直调且不封顶。
+        var paramOpen = new Use(new Variable(Storage.Gpr(1), 0), 64);
+        AnalyzeFolded(f, entry, [virt, nonVirt], caller, [MakeCall(paramOpen), new Return(0x14)], out var openOut, out var openShapes);
+        var openRes = openOut.At(0x10, entry, openShapes.EntryCandidates);
+        check.True(openOut.Method?.Method == nonVirt && openOut.Tier == "唯一"
+            && openRes.Layer1Eliminated is not null && openRes.Layer1Eliminated["派发方式"].SequenceEqual([0]),
+            "非 this 开放接收者的直接调用排除可重写虚候选");
+
+        // 2) 接收者为当前实例 this（base.X() 形态）：不排除可重写候选，保留封顶。
+        var selfArg = new Use(new Variable(Storage.Gpr(0), 0), 64);
+        AnalyzeFolded(f, entry, [virt, nonVirt], caller, [MakeCall(selfArg), new Return(0x14)], out var thisOut, out _);
+        check.True(thisOut.Method is null && thisOut.SurvivingCandidates?.Count == 2 && thisOut.Tier == "封顶",
+            "当前实例接收者的直接调用保留可重写候选");
+
+        // 3) 接收者为已构造的精确分配对象（NewObject）：槽位匹配时保留可重写候选。
+        var openCtor = f.AddMethod(openType, ".ctor", MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, f.Void, 0x06000005);
+        var allocVar = new Variable(Storage.Gpr(0), 1);
+        var alloc = new Call(0x08, CallKind.Direct, Expr.C(0, 64))
+        {
+            Op = new RuntimeOp(OpKind.NewObject, new DefinitionRef(openType, [])),
+            Results = [Storage.Gpr(0)], Defines = [allocVar],
+        };
+        var initAlloc = new Call(0x0c, CallKind.Direct, Expr.C(0x5000, 64))
+        {
+            Resolved = new(openCtor, [], []),
+            Arguments = [new Use(allocVar, 64)],
+            Sources = [Storage.Gpr(0)],
+        };
+        var exactCall = MakeCall(new Use(allocVar, 64));
+        AnalyzeFoldedBlocks(f, entry, [virt, nonVirt], caller,
+            [new Block(0) { End = 0x20, Statements = [alloc, initAlloc, exactCall, new Return(0x14)] }], exactCall, out var exactOut, out _, out _);
+        check.True(exactOut.Method is null && exactOut.SurvivingCandidates?.Count == 2 && exactOut.Tier == "封顶",
+            "精确分配对象的接收者保留虚表槽匹配的可重写候选");
+
+        // 4) 全部候选均会被派发方式排除时保底生效。
+        AnalyzeFolded(f, entry, [virt, virt2], caller, [MakeCall(paramOpen), new Return(0x14)], out var dispFb, out var dispFbShapes);
+        var dispFbRes = dispFb.At(0x10, entry, dispFbShapes.EntryCandidates);
+        check.True(dispFb.Method is null && dispFb.SurvivingCandidates?.Count == 2
+            && dispFbRes.Layer1Fallbacks is not null && dispFbRes.Layer1Fallbacks.Contains("派发方式"),
+            "全部候选均会被派发规则排空时保底生效");
+    }
+
+    private static void ReturnFlowThroughPhi(Assertions check)
+    {
+        var f = BuildFixture();
+        const ulong entry = 0x4c00;
+        var host = f.AddType("A.dll", "PhiHost", TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
+        var strRef = f.Types.String;
+        var retObj = f.AddMethod(host, "RetObj", MethodAttributes.Public | MethodAttributes.Static, f.Object, 0x06000001);
+        var retStr = f.AddMethod(host, "RetStr", MethodAttributes.Public | MethodAttributes.Static, strRef, 0x06000002);
+        var caller = f.AddMethod(host, "Caller", MethodAttributes.Public | MethodAttributes.Static, strRef, 0x06000003,
+            f.Param("flag", f.Types.Boolean));
+
+        var vCall = new Variable(Storage.Gpr(0), 1);
+        var vOther = new Variable(Storage.Gpr(0), 2);
+        var vPhi = new Variable(Storage.Gpr(0), 3);
+        var call = new Call(0x10, CallKind.Direct, Expr.C(entry, 64))
+        {
+            Arguments = [Expr.C(0, 64)], Sources = [Storage.Gpr(0)],
+            Results = [Storage.Gpr(0)], Defines = [vCall],
+        };
+        var b0 = new Block(0) { End = 0x08, Statements = [new Branch(0x04, new Use(new Variable(Storage.Gpr(0), 0), 32), 1, 2)] };
+        var b1 = new Block(1) { End = 0x18, Statements = [call, new Jump(0x14, 3)] };
+        var b2 = new Block(2) { End = 0x28, Statements = [new Define(0x20, vOther, Expr.C(0, 64)), new Jump(0x24, 3)] };
+        var b3 = new Block(3) { End = 0x38, Statements = [
+            new Phi(0x30, vPhi, [vCall, vOther]),
+            new Return(0x34) { Value = new Use(vPhi, 64), Pieces = [new ReturnPiece(0, new Use(vPhi, 64))] },
+        ] };
+        MachineFunction.AddEdge(b0, b1);
+        MachineFunction.AddEdge(b0, b2);
+        MachineFunction.AddEdge(b1, b3);
+        MachineFunction.AddEdge(b2, b3);
+        AnalyzeFoldedBlocks(f, entry, [retObj, retStr], caller, [b0, b1, b2, b3], call, out var binding, out _, out _);
+        check.True(binding.Method?.Method == retStr && binding.Tier == "唯一",
+            "返回值类型要求穿透合流节点，淘汰宽返回类型 object 候选");
+    }
+
+    private static void ConstructedCopyReferenceAndUnpromoted(Assertions check)
+    {
+        var f = BuildFixture();
+        const ulong entry = 0x4d00;
+        const MethodAttributes shared = MethodAttributes.Public | MethodAttributes.Static;
+        const MethodAttributes ctor = MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName;
+        MethodDef StructCtor(string name, uint token)
+        {
+            var owner = f.AddType("Types.dll", name, TypeAttributes.Public | TypeAttributes.SequentialLayout, valueType: true);
+            owner.Size = 8;
+            owner.Fields = [new FieldDef { Index = 0, Owner = owner, Name = "Handle", Type = f.Int64, Attributes = FieldAttributes.Public, Offset = 0 }];
+            return f.AddMethod(owner, ".ctor", ctor, f.Void, token, f.Param("h", f.Int64));
+        }
+        var first = StructCtor("HandleA", 0x06000001);
+        var second = StructCtor("HandleB", 0x06000002);
+        var getB = f.AddMethod(second.Owner, "Read", MethodAttributes.Public, f.Int64, 0x06000003);
+        var host = f.AddType("Types.dll", "HandleHost", TypeAttributes.Public);
+        var caller = f.AddMethod(host, "Use", shared, f.Int64, 0x06000004);
+
+        // 1) 已提升帧槽通过 Transfer.Reference（this 引用）传给已知结构体方法。
+        var cell = new Cell(0, LocalSpace.Frame, -8, 8, null);
+        var output = new Variable(cell.Storage, 1);
+        var createPromoted = new Call(0x10, CallKind.Direct, Expr.C(entry, 64))
+        {
+            Sources = [Storage.Gpr(0), Storage.Gpr(1), Storage.Gpr(2)],
+            Arguments = [new FrameAddress(-8), Expr.C(1, 64), Expr.C(0, 64)],
+            Results = [cell.Storage], Defines = [output],
+            Memory = [new(cell.Storage, -1, 64, 0, 0, 64, true)],
+        };
+        var readPromoted = new Call(0x20, CallKind.Direct, Expr.C(0x5000, 64))
+        {
+            Resolved = new(getB, [], []),
+            Sources = [Storage.Gpr(0), cell.Storage],
+            Arguments = [new FrameAddress(-8), new Use(output, 64)],
+            Memory = [new(cell.Storage, -1, 64, 0, 0, 64, false)],
+        };
+        AnalyzeFoldedBlocks(f, entry, [first, second], caller,
+            [new Block(0) { End = 0x30, Statements = [createPromoted, readPromoted, new Return(0x28)] }],
+            createPromoted, out var promOut, out _, out _, new([cell]));
+        check.True(promOut.Method?.Method == second && promOut.Tier == "唯一",
+            "已提升的值类型构造通过按引用传参追到下一个已知调用并排除冲突候选");
+
+        // 2) 未提升帧槽：同块无重叠写与重解释时，按后续已知调用参数类型排除冲突候选。
+        var createUnprom = new Call(0x10, CallKind.Direct, Expr.C(entry, 64))
+        {
+            Sources = [Storage.Gpr(0), Storage.Gpr(1), Storage.Gpr(2)],
+            Arguments = [new FrameAddress(-16), Expr.C(1, 64), Expr.C(0, 64)],
+        };
+        var readUnprom = new Call(0x20, CallKind.Direct, Expr.C(0x5000, 64))
+        {
+            Resolved = new(getB, [], []),
+            Sources = [Storage.Gpr(0)],
+            Arguments = [new FrameAddress(-16)],
+        };
+        AnalyzeFoldedBlocks(f, entry, [first, second], caller,
+            [new Block(0) { End = 0x30, Statements = [createUnprom, readUnprom, new Return(0x28)] }],
+            createUnprom, out var unpromOk, out _, out _);
+        check.True(unpromOk.Method?.Method == second && unpromOk.Tier == "唯一",
+            "未提升整槽等宽且无重解释时可从后继已知调用确定值类型构造");
+
+        // 3) 反例：中间存在重叠写入时不得推断未提升帧槽类型。
+        var clobber = new Store(0x18, new FrameAddress(-16), Expr.C(0, 32));
+        AnalyzeFoldedBlocks(f, entry, [first, second], caller,
+            [new Block(0) { End = 0x30, Statements = [createUnprom, clobber, readUnprom, new Return(0x28)] }],
+            createUnprom, out var unpromBad, out _, out _);
+        check.True(unpromBad.Method is null && unpromBad.SurvivingCandidates?.Count == 2,
+            "未提升帧槽在被重叠写入后不得再据此排除值类型构造候选");
+
+        // 4) 反例：中间未知调用收到槽区之前（更小偏移）的帧地址时，宽度未知按可能碰到槽区末尾处理，不得推断。
+        var unknownBefore = new Call(0x18, CallKind.Indirect, new Use(new Variable(Storage.Gpr(7), 0), 64))
+        {
+            Sources = [Storage.Gpr(0)],
+            Arguments = [new FrameAddress(-20)],
+        };
+        AnalyzeFoldedBlocks(f, entry, [first, second], caller,
+            [new Block(0) { End = 0x30, Statements = [createUnprom, unknownBefore, readUnprom, new Return(0x28)] }],
+            createUnprom, out var unpromUnknown, out _, out _);
+        check.True(unpromUnknown.Method is null && unpromUnknown.SurvivingCandidates?.Count == 2,
+            "未知调用收到更低帧偏移地址时不得按 1 字节宽度假设未触及目标槽");
+    }
+
+    private static void ParameterTightnessAndTiers(Assertions check)
+    {
+        var f = BuildFixture();
+        const ulong entry = 0x4e00;
+        const MethodAttributes shared = MethodAttributes.Public | MethodAttributes.Static;
+        var baseType = f.AddType("A.dll", "ParamBase", TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
+        var midType = f.AddType("Z.dll", "ParamMid", TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
+        midType.BaseType = new DefinitionRef(baseType, []);
+        var otherClass = f.AddType("Z.dll", "OtherClass", TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
+        var caller = f.AddMethod(baseType, "Caller", shared, f.Void, 0x06000001,
+            f.Param("x", new DefinitionRef(midType, [])));
+
+        // 1) 形参贴合：Z.dll 的窄形参 (ParamMid) 排在 A.dll 的宽形参 (ParamBase) 前面，但仍封顶。
+        var wide = f.AddMethod(baseType, "Wide", shared, f.Void, 0x06000002, f.Param("p", new DefinitionRef(baseType, [])));
+        var narrow = f.AddMethod(midType, "Narrow", shared, f.Void, 0x06000003, f.Param("p", new DefinitionRef(midType, [])));
+        var call1 = new Call(0x10, CallKind.Direct, Expr.C(entry, 64))
+        {
+            Arguments = [new Use(new Variable(Storage.Gpr(0), 0), 64), Expr.C(0, 64)],
+            Sources = [Storage.Gpr(0), Storage.Gpr(1)],
+        };
+        AnalyzeFoldedBlocks(f, entry, [wide, narrow], caller,
+            [new Block(0) { End = 0x20, Statements = [call1, new Return(0x14)] }], call1, out _, out var tightOracle, out var tightShapes);
+        var tightFinal = tightOracle.ResolveWithFoldedTieBreak(call1);
+        var tightRes = tightFinal.At(0x10, entry, tightShapes.Of(call1).EntryCandidates);
+        check.True(tightFinal.Method?.Method == narrow && tightFinal.FoldedAmbiguous
+            && tightFinal.Tier == "封顶" && tightRes.Tier == "封顶" && tightRes.Layer2Rule == "形参贴合",
+            "形参声明类型更贴合的候选排在前面并保持跨类封顶");
+
+        // 2) 纯别名：同声明类型、同静态性、同签名、均不可重写、均可访问 -> 不封顶。
+        var aliasA = f.AddMethod(otherClass, "AliasA", shared, f.Void, 0x06000010, f.Param("p", new DefinitionRef(midType, [])));
+        var aliasB = f.AddMethod(otherClass, "AliasB", shared, f.Void, 0x06000011, f.Param("p", new DefinitionRef(midType, [])));
+        AnalyzeFoldedBlocks(f, entry, [aliasB, aliasA], caller,
+            [new Block(0) { End = 0x20, Statements = [call1, new Return(0x14)] }], call1, out var aliasBase, out var aliasOracle, out var aliasShapes);
+        var aliasFinal = aliasOracle.ResolveWithFoldedTieBreak(call1);
+        var aliasRes = aliasFinal.At(0x10, entry, aliasShapes.Of(call1).EntryCandidates);
+        check.True(aliasBase.Tier == "纯别名" && aliasFinal.Method?.Method == aliasA
+            && !aliasFinal.FoldedAmbiguous && aliasRes.Tier == "纯别名" && aliasRes.Layer2Rule == "程序集与token",
+            "纯别名候选不封顶，挑中项由第二层次序决定");
+
+        // 2b) 纯别名反例：ref/out/in 修饰不同或泛型方法实参不同，均不得视为纯别名（保持封顶）。
+        var isReadOnlyType = new TypeDef
+        {
+            Index = -1, Assembly = "mscorlib.dll", Namespace = "System.Runtime.CompilerServices",
+            Name = "IsReadOnlyAttribute", Token = 0x02009999,
+            Attributes = TypeAttributes.Public | TypeAttributes.Sealed, IsValueType = false, IsEnum = false,
+        };
+        var isReadOnlyCtor = new MethodDef
+        {
+            Index = -1, Owner = isReadOnlyType, Name = ".ctor", Token = 0x06009999,
+            Attributes = MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName,
+            ImplAttributes = 0, Slot = -1,
+        };
+        var isReadOnlyAttr = new CustomAttributeDef(isReadOnlyCtor, [], [], []);
+        var byRefInt = new ByRefRef(f.Int32);
+        var byRefCaller = f.AddMethod(otherClass, "ByRefCaller", shared, f.Void, 0x06000012,
+            new ParameterDef("p", byRefInt, ParameterAttributes.None, null, false));
+        var refMethod = f.AddMethod(otherClass, "ByRefRef", shared, f.Void, 0x06000013,
+            new ParameterDef("p", byRefInt, ParameterAttributes.None, null, false));
+        var outMethod = f.AddMethod(otherClass, "ByRefOut", shared, f.Void, 0x06000014,
+            new ParameterDef("p", byRefInt, ParameterAttributes.Out, null, false));
+        var inMethod = f.AddMethod(otherClass, "ByRefIn", shared, f.Void, 0x06000015,
+            new ParameterDef("p", byRefInt, ParameterAttributes.In, null, false) { CustomAttributes = [isReadOnlyAttr] });
+        var refCall = new Call(0x10, CallKind.Direct, Expr.C(entry, 64))
+        {
+            Arguments = [new Use(new Variable(Storage.Gpr(0), 0), 64), Expr.C(0, 64)],
+            Sources = [Storage.Gpr(0), Storage.Gpr(1)],
+        };
+        AnalyzeFoldedBlocks(f, entry, [refMethod, outMethod], byRefCaller,
+            [new Block(0) { End = 0x20, Statements = [refCall, new Return(0x14)] }], refCall, out var refOutBase, out _, out _);
+        check.True(refOutBase.Tier == "封顶",
+            "ref 与 out 形参不同时不得视为纯别名");
+        AnalyzeFoldedBlocks(f, entry, [refMethod, inMethod], byRefCaller,
+            [new Block(0) { End = 0x20, Statements = [refCall, new Return(0x14)] }], refCall, out var refInBase, out _, out _);
+        check.True(refInBase.Tier == "封顶",
+            "ref 与 in 形参不同时不得视为纯别名");
+
+        var genMethodA = f.AddMethod(otherClass, "GenA", shared, f.Void, 0x06000016, f.Param("p", new DefinitionRef(midType, [])));
+        genMethodA.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = GenericParameterAttributes.None }];
+        var genMethodB = f.AddMethod(otherClass, "GenB", shared, f.Void, 0x06000017, f.Param("p", new DefinitionRef(midType, [])));
+        genMethodB.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = GenericParameterAttributes.None }];
+        AnalyzeFoldedMethodRefs(f, entry, [new(genMethodA, [], [f.Int32]), new(genMethodB, [], [f.Int64])], caller,
+            [new Block(0) { End = 0x20, Statements = [call1, new Return(0x14)] }], call1, out var genAliasBase, out _, out _);
+        check.True(genAliasBase.Tier == "封顶",
+            "泛型方法实参不同时不得视为纯别名");
+
+        // 3) 跨类同签名仍然封顶。
+        var crossA = f.AddMethod(baseType, "SameSig", shared, f.Void, 0x06000020, f.Param("p", new DefinitionRef(midType, [])));
+        var crossB = f.AddMethod(otherClass, "SameSig", shared, f.Void, 0x06000021, f.Param("p", new DefinitionRef(midType, [])));
+        AnalyzeFoldedBlocks(f, entry, [crossA, crossB], caller,
+            [new Block(0) { End = 0x20, Statements = [call1, new Return(0x14)] }], call1, out _, out var crossOracle, out _);
+        var crossFinal = crossOracle.ResolveWithFoldedTieBreak(call1);
+        check.True(crossFinal.FoldedAmbiguous && crossFinal.Tier == "封顶",
+            "跨类同签名候选仍然封顶");
+
+        // 4) 静态与实例混杂仍然封顶（接收者为 this 时双方均通过派发过滤）。
+        var inst = f.AddMethod(midType, "SameInstance", MethodAttributes.Public, f.Void, 0x06000030);
+        var stat = f.AddMethod(midType, "SameStatic", shared, f.Void, 0x06000031, f.Param("p", new DefinitionRef(midType, [])));
+        var instCaller = f.AddMethod(midType, "SelfCaller", MethodAttributes.Public, f.Void, 0x06000032);
+        var selfCall = call1 with { Arguments = [new Use(new Variable(Storage.Gpr(0), 0), 64), Expr.C(0, 64)] };
+        AnalyzeFoldedBlocks(f, entry, [inst, stat], instCaller,
+            [new Block(0) { End = 0x20, Statements = [selfCall, new Return(0x14)] }], selfCall, out _, out var mixOracle, out _);
+        var mixFinal = mixOracle.ResolveWithFoldedTieBreak(selfCall);
+        check.True(mixFinal.FoldedAmbiguous && mixFinal.Tier == "封顶",
+            "静态与实例候选混杂仍然封顶");
+
+        // 5) 一个方法两处折叠：一处纯别名 + 一处封顶 -> 整个方法封顶；两处均为纯别名 -> 整个方法不封顶。
+        const ulong eAlias = 0x4f00;
+        const ulong eCross = 0x4f10;
+        var cFirst = new Call(0x10, CallKind.Direct, Expr.C(eAlias, 64))
+        {
+            Arguments = [new Use(new Variable(Storage.Gpr(0), 0), 64), Expr.C(0, 64)],
+            Sources = [Storage.Gpr(0), Storage.Gpr(1)],
+        };
+        var cSecond = new Call(0x20, CallKind.Direct, Expr.C(eCross, 64))
+        {
+            Arguments = [new Use(new Variable(Storage.Gpr(0), 0), 64), Expr.C(0, 64)],
+            Sources = [Storage.Gpr(0), Storage.Gpr(1)],
+        };
+        var fn = new MachineFunction
+        {
+            Entry = 0, Range = new(0, 0x30, CodeRegion.Managed, default),
+            Blocks = [new Block(0) { End = 0x30, Statements = [cFirst, cSecond, new Return(0x24)] }],
+        };
+        fn.Renumber();
+        var mixedFacts = f.BuildFacts(new()
+        {
+            [eAlias] = [new(aliasA, [], []), new(aliasB, [], [])],
+            [eCross] = [new(crossA, [], []), new(crossB, [], [])],
+        });
+        var callerRef = new MethodRef(caller, [], []);
+        var env = new MethodEnvironment(callerRef, mixedFacts.Abi.Machine(callerRef, out _)!, new CallShapes(mixedFacts, mixedFacts.Abi, (_, _) => false));
+        var values = ValueModel.Build(fn, env);
+        var oracle = new TypeOracle(f.Types, mixedFacts, callerRef, env.Shape, values);
+        var b1 = oracle.ResolveWithFoldedTieBreak(cFirst);
+        var b2 = oracle.ResolveWithFoldedTieBreak(cSecond);
+        var fnMixed = new MachineFunction
+        {
+            Entry = 0, Range = new(0, 0x30, CodeRegion.Managed, default),
+            Blocks = [new Block(0) { End = 0x30, Statements = [cFirst with { Resolved = b1.Method }, cSecond with { Resolved = b2.Method }, new Return(0x24)] }],
+        };
+        fnMixed.Renumber();
+        var valuesMixed = ValueModel.Build(fnMixed, env);
+        var analysisMixed = new MethodAnalysis(callerRef, 0, env.Signature, fnMixed, new(), new([]), valuesMixed)
+        {
+            Environment = env,
+            FoldedCalls = new Dictionary<CallSite, CallBinding> { [cFirst.Site] = b1, [cSecond.Site] = b2 },
+        };
+        var loweredMixed = MethodDecompiler.Lower(analysisMixed, f.Types, mixedFacts, _ => null, _ => null);
+        check.True(loweredMixed.HasAmbiguousFoldedCall && !b1.FoldedAmbiguous && b2.FoldedAmbiguous,
+            "一个方法内有一处纯别名和一处封顶时整个方法封顶");
+
+        var aliasOnlyFacts = f.BuildFacts(new()
+        {
+            [eAlias] = [new(aliasA, [], []), new(aliasB, [], [])],
+            [eCross] = [new(aliasA, [], []), new(aliasB, [], [])],
+        });
+        var envAlias = new MethodEnvironment(callerRef, aliasOnlyFacts.Abi.Machine(callerRef, out _)!, new CallShapes(aliasOnlyFacts, aliasOnlyFacts.Abi, (_, _) => false));
+        var oracleAlias = new TypeOracle(f.Types, aliasOnlyFacts, callerRef, envAlias.Shape, values);
+        var ab1 = oracleAlias.ResolveWithFoldedTieBreak(cFirst);
+        var ab2 = oracleAlias.ResolveWithFoldedTieBreak(cSecond);
+        var fnAlias = new MachineFunction
+        {
+            Entry = 0, Range = new(0, 0x30, CodeRegion.Managed, default),
+            Blocks = [new Block(0) { End = 0x30, Statements = [cFirst with { Resolved = ab1.Method }, cSecond with { Resolved = ab2.Method }, new Return(0x24)] }],
+        };
+        fnAlias.Renumber();
+        var valuesAlias = ValueModel.Build(fnAlias, envAlias);
+        var analysisAlias = new MethodAnalysis(callerRef, 0, envAlias.Signature, fnAlias, new(), new([]), valuesAlias)
+        {
+            Environment = envAlias,
+            FoldedCalls = new Dictionary<CallSite, CallBinding>
+            {
+                [cFirst.Site] = ab1,
+                [cSecond.Site] = ab2,
+            },
+        };
+        var loweredAlias = MethodDecompiler.Lower(analysisAlias, f.Types, aliasOnlyFacts, _ => null, _ => null);
+        check.True(!loweredAlias.HasAmbiguousFoldedCall && !ab1.FoldedAmbiguous && !ab2.FoldedAmbiguous,
+            "一个方法内所有折叠调用点均为纯别名时整个方法不封顶");
+    }
+
     private static bool AnalyzeFolded(
         Fixture f,
         ulong entry,
@@ -695,13 +1142,26 @@ internal static class FoldedCallChecks
         out CallBinding binding,
         out TypeOracle oracle,
         out CallShapes shapes,
+        MemoryLayout? memory = null) =>
+        AnalyzeFoldedMethodRefs(f, entry, candidates.Select(c => new MethodRef(c, [], [])).ToArray(), caller, blocks, call, out binding, out oracle, out shapes, memory);
+
+    private static bool AnalyzeFoldedMethodRefs(
+        Fixture f,
+        ulong entry,
+        MethodRef[] candidates,
+        MethodDef caller,
+        Block[] blocks,
+        Call call,
+        out CallBinding binding,
+        out TypeOracle oracle,
+        out CallShapes shapes,
         MemoryLayout? memory = null)
     {
         var function = new MachineFunction { Entry = 0, Range = new(0, 0x100, CodeRegion.Managed, default), Blocks = [.. blocks] };
         function.Renumber();
         var facts = f.BuildFacts(new Dictionary<ulong, MethodRef[]>
         {
-            [entry] = candidates.Select(c => new MethodRef(c, [], [])).ToArray(),
+            [entry] = candidates,
         });
         shapes = new CallShapes(facts, facts.Abi, (_, _) => false);
         var callerRef = new MethodRef(caller, [], []);
