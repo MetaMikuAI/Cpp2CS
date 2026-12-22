@@ -22,6 +22,7 @@ internal static class FrameModelChecks
         Ceilings(check);
         WideCopies(check);
         Indexed(check);
+        Lifetimes(check);
         Signatures(check);
     }
 
@@ -35,11 +36,11 @@ internal static class FrameModelChecks
         Entry = 0, Range = new(0, 64, CodeRegion.Managed, default), Blocks = [new(0) { Statements = [.. statements, new Return(60)] }],
     }, effects);
 
-    /// <summary>栈位先作结果缓冲区交给调用写入，后来存放局部变量的地址：只写的调用读不到这个地址。</summary>
+    /// <summary>存放局部变量地址的栈位又作结果缓冲区交给调用写入：只写的调用读不到这个地址。</summary>
     private static void Observers(Assertions check)
     {
         bool Escaped(MemoryAccess access) => Model(new Effects(_ => new(16, access, false), 0),
-            Passing(0, -48), new Store(4, new FrameAddress(-40), new FrameAddress(-80))).Escaped(-80, 8);
+            new Store(0, new FrameAddress(-40), new FrameAddress(-80)), Passing(4, -48)).Escaped(-80, 8);
         check.True(!Escaped(MemoryAccess.Write), "槽只被调用写入：其中的地址不逃逸");
         check.True(Escaped(MemoryAccess.Read) && Escaped(MemoryAccess.ReadWrite), "反例：调用读取这个槽时，其中的地址逃逸");
     }
@@ -118,6 +119,79 @@ internal static class FrameModelChecks
         FrameModel Taken(Expr address, int width) => Model(new Effects(_ => ArgumentUse.None, 0), new Store(0, new FrameAddress(-32), new FrameAddress(8)), new Define(4, Temp(13, width), new Load(address, width)));
         check.True(Taken(new Binary(BinOp.Add, new FrameAddress(-48), index, 64), 64).Escaped(8, 8) && Taken(new FrameAddress(-32), 32).Escaped(8, 8), "带下标的读取、窄读取读到存有地址的槽：地址逃逸");
         check.True(!Taken(new FrameAddress(-32), 64).Escaped(8, 8), "反例：按 64 位取出的地址仍可追踪");
+    }
+
+    /// <summary>同一个槽在不同生存期先后存放不同的内容：每个观察点只看得到能到达它的写入。</summary>
+    private static void Lifetimes(Assertions check)
+    {
+        // 地址 0 的调用读取槽 [-64, -56)，地址 1 的调用按 size 写入从 at 起的结果缓冲区。
+        Effects Known(int size = 8) => new(c => c.Address == 1 ? new(size, MemoryAccess.Write, false) : new(8, MemoryAccess.Read, false), 0);
+        Store Keep() => new(2, new FrameAddress(-64), new FrameAddress(-16));
+        bool Leaks(IFrameCallEffects effects, params Stmt[] statements) => Model(effects, statements).Escaped(-16, 8);
+        check.True(Leaks(Known(), Keep(), Passing(0, -64)), "地址存入之后调用读取这个槽：地址逃逸");
+        check.True(!Leaks(Known(), Passing(0, -64), Keep()), "调用读取在先、地址存入在后：不逃逸");
+        check.True(!Leaks(Known(), Keep(), new Store(3, new FrameAddress(-64), Expr.C(0, 64)), Passing(0, -64)), "地址已被覆盖：之后的读取看不到它");
+        check.True(Leaks(Known(), Keep(), new Store(3, new FrameAddress(-64), Expr.C(0, 32)), Passing(0, -64)), "反例：只覆盖一部分时仍按读到旧地址处理");
+        check.True(!Leaks(Known(16), Keep(), Passing(1, -72), Passing(0, -64)), "整个落在结果缓冲区里的旧地址被截断");
+        check.True(Leaks(Known(8), Keep(), Passing(1, -60), Passing(0, -64)) && Leaks(Known(12), Keep(), Passing(1, -72), Passing(0, -64)), "反例：结果缓冲区只覆盖槽的前一半或后一半");
+        var narrow = new Define(0, Temp(20, 32), new Load(new FrameAddress(-64), 32));
+        check.True(!Leaks(Known(), narrow, Keep()) && Leaks(Known(), Keep(), narrow), "窄读取同样只看得到先前的写入");
+        // 槽自身的地址逃逸：逃逸时的内容与之后存入的内容随时可能被读取，之前已经失效的内容不会。
+        // 逃逸的地址覆盖它上方的整段帧，存进去的地址取在它下方，才能分清是内容泄漏还是被直接覆盖。
+        Effects Exposed() => new(_ => ArgumentUse.Unknown, 0);
+        Store Low(long slot = -64) => new(2, new FrameAddress(slot), new FrameAddress(-96));
+        bool Sinks(IFrameCallEffects effects, params Stmt[] statements) => Model(effects, statements).Escaped(-96, 8);
+        check.True(Sinks(Exposed(), Passing(0, -64), Low()) && Sinks(Exposed(), Low(), Passing(0, -64)), "反例：槽的地址已经逃逸，逃逸时的内容与之后存入的地址都可能被读取");
+        check.True(!Sinks(Exposed(), Low(), new Store(3, new FrameAddress(-64), Expr.C(0, 64)), Passing(0, -64)), "槽的地址逃逸之前，存过的地址已被覆盖：不逃逸");
+        // 槽 -64 存放槽 -48 的地址，槽 -48 存放 -96：沿着地址逐层追。
+        Store Outer() => new(1, new FrameAddress(-64), new FrameAddress(-48));
+        check.True(Sinks(Known(), Low(-48), Outer(), Passing(0, -64)) && Sinks(Known(), Outer(), Passing(0, -64), Low(-48)), "经槽中地址间接指到的内容同样逃逸，包括之后才存入的");
+        check.True(Sinks(Known(), Low(-80), new Store(2, new FrameAddress(-48), new FrameAddress(-80)), Outer(), Passing(0, -64)), "地址套着地址时一直追到底");
+        check.True(!Sinks(Known(), Low(-48), Outer(), new Store(3, new FrameAddress(-48), Expr.C(0, 64)), Passing(0, -64)), "间接指到的内容在逃逸之前已被覆盖：不逃逸");
+
+        FrameModel Graph(IFrameCallEffects effects, Action<Block[]> link, params Stmt[][] blocks)
+        {
+            var built = blocks.Select((b, i) => new Block((ulong)i * 16) { Statements = [.. b] }).ToArray();
+            link(built);
+            return new(new() { Entry = 0, Range = new(0, 64, CodeRegion.Managed, default), Blocks = [.. built] }, effects);
+        }
+        bool Loop(bool back) => Graph(Known(), b =>
+        {
+            MachineFunction.AddEdge(b[0], b[1]);
+            if (back) MachineFunction.AddEdge(b[1], b[1]);
+            MachineFunction.AddEdge(b[1], b[2]);
+        }, [], [Passing(0, -64), Keep()], [new Return(60)]).Escaped(-16, 8);
+        check.True(Loop(back: true) && !Loop(back: false), "经回边到达的写入算，没有回边时不算");
+        bool Branches(bool joined) => Graph(Exposed(), b =>
+        {
+            MachineFunction.AddEdge(b[0], b[1]);
+            MachineFunction.AddEdge(b[0], b[2]);
+            if (joined) MachineFunction.AddEdge(b[1], b[2]);
+        }, [], [Passing(0, -64)], [Low(), new Return(60)]).Escaped(-96, 8);
+        check.True(Branches(joined: true) && !Branches(joined: false), "逃逸与存入在互不到达的分支上：不逃逸");
+        // 从写入起向后检查旧值：逃逸点在写入之前或在后面的路径上才算观察。
+        bool Hidden(params Stmt[] statements)
+        {
+            var block = new Block(0) { Statements = [.. statements, new Return(60)] };
+            return new FrameModel(new() { Entry = 0, Range = new(0, 64, CodeRegion.Managed, default), Blocks = [block] }, Exposed())
+                .UnobservedAfter(block, block.Statements.FindIndex(s => s.Address == 2), -64, 8, _ => false);
+        }
+        Store Clear() => new(3, new FrameAddress(-64), Expr.C(0, 64));
+        check.True(Hidden(Keep(), Clear(), Passing(4, -64)), "写入的内容在槽逃逸之前已被覆盖：没有观察者");
+        check.True(!Hidden(Keep(), Passing(4, -64), Clear()) && !Hidden(Passing(0, -64), Keep(), Clear()), "反例：槽在写入之前已经逃逸，或在覆盖之前逃逸");
+        bool Handled(bool exceptional) => Graph(Known(), b =>
+        {
+            if (exceptional) MachineFunction.AttachHandler(b[0], b[1]);
+            else MachineFunction.AddEdge(b[0], b[1]);
+        }, [Keep(), new Call(8, CallKind.Direct, Expr.C(0x40, 64)), new Store(9, new FrameAddress(-64), Expr.C(0, 64))], [Passing(0, -64), new Return(60)]).Escaped(-16, 8);
+        check.True(Handled(exceptional: true) && !Handled(exceptional: false), "异常可能在覆盖之前离开：处理块仍看得到旧地址");
+
+        // 签名已知的调用确实读取它的栈实参，与槽在别处有没有被直接读取无关。
+        var elsewhere = new Define(5, Temp(21), new Load(new FrameAddress(-64), 64));
+        bool OnStack(int? stack) => Leaks(new Effects(_ => ArgumentUse.None, stack), Keep(), Passing(0, -200, -64), elsewhere);
+        check.True(OnStack(8) && !OnStack(null), "已知的栈实参读取不因槽在别处被直接读取而忽略；读取长度未知时，被直接读取过的槽是私有保存");
+        Stmt[] padding = [.. Enumerable.Range(0, 9000).Select(i => new Define(0, Temp(1000 + i), Expr.C(0, 64)))];
+        check.True(Leaks(Known(), [.. padding, Passing(0, -64), Keep()]), "超出查询预算时按能到达处理");
     }
 
     /// <summary>机器码相同的方法共用地址：读取与写出取并集，隐藏 MethodInfo 的位置不一致时不指定。</summary>

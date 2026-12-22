@@ -65,10 +65,14 @@ public sealed class FrameModel
     private readonly Dictionary<Variable, HashSet<long>> indexed = [];
     private readonly HashSet<long> loaded = [];
     /// <summary>不按 64 位分道取出内容的读取（窄读、带下标的读取）：读到的槽里若有地址，之后不再追踪。End 为空表示上界未知。</summary>
-    private readonly List<(long Start, long? End)> opaqueReads = [];
+    private readonly List<(long Start, long? End, Stmt Site)> opaqueReads = [];
     /// <summary>按调用身份记录：转发改写实参后仍是同一次调用，访问范围不变。</summary>
     private readonly Dictionary<CallSite, List<CallRange>> ranges = [];
-    private readonly List<(long Offset, int? Size)> escaped = [];
+    /// <summary>逃逸的帧地址与发生逃逸的语句：从那里开始，其他代码随时可以访问它。</summary>
+    private readonly List<(long Offset, int? Size, Stmt Site)> escaped = [];
+    private readonly Dictionary<Block, HashSet<Block>> reachable = [];
+    /// <summary>正在收集用途的语句。</summary>
+    private Stmt? site;
 
     public FrameModel(MachineFunction function, IFrameCallEffects calls)
     {
@@ -81,7 +85,7 @@ public sealed class FrameModel
                 if (block.Statements[i] is Define define) definitions[define.Target] = define.Value;
             }
         SolvePointers();
-        foreach (var statement in function.Blocks.SelectMany(b => b.Statements)) Collect(statement);
+        foreach (var statement in function.Blocks.SelectMany(b => b.Statements)) Collect(site = statement);
         SolveEscapes();
     }
 
@@ -156,7 +160,9 @@ public sealed class FrameModel
     /// <summary>从指定写入之后检查旧值的所有观察路径。调用正常返回时才可用完整写出截断路径。</summary>
     internal bool UnobservedAfter(Block block, int index, long offset, int bytes, Func<Call, bool> overwrites)
     {
-        if (Escaped(offset, bytes)) return false;
+        var written = block.Statements[index];
+        if (escapedAll || escaped.Any(e => Overlaps(e.Offset, e.Size, offset, bytes) && Follows(e.Site, written))) return false;
+        var exposing = escaped.Where(e => Overlaps(e.Offset, e.Size, offset, bytes)).Select(e => e.Site).ToHashSet<Stmt>(ReferenceEqualityComparer.Instance);
         var pending = new Stack<(Block Block, int Start)>();
         var visited = new HashSet<Block>();
         var steps = 0;
@@ -171,7 +177,7 @@ public sealed class FrameModel
             for (var i = current.Start; i < current.Block.Statements.Count; i++)
             {
                 var statement = current.Block.Statements[i];
-                if (++steps > ReachBudget || statement is OrderedAccess or Opaque || ReadsDirectly(statement, offset, bytes)) return false;
+                if (++steps > ReachBudget || statement is OrderedAccess or Opaque || exposing.Contains(statement) || ReadsDirectly(statement, offset, bytes)) return false;
                 if (statement is Store { Target: FrameAddress target } store
                     && target.Offset <= offset && target.Offset + store.Value.Width / 8 >= offset + bytes)
                 {
@@ -400,12 +406,14 @@ public sealed class FrameModel
         var pending = new Stack<(Block Block, int End, bool Partial)>();
         var visited = new HashSet<(Block, bool)>();
         var (block, index) = positions[site];
+        var steps = 0;
         pending.Push((block, index, false));
         while (pending.TryPop(out var current))
         {
             var killed = false;
             for (var i = current.End - 1; i >= 0 && !killed; i--)
             {
+                if (++steps > ReachBudget) return reaching[(store, site, slot)] = true;
                 if (ReferenceEquals(current.Block.Statements[i], store)) return reaching[(store, site, slot)] = true;
                 // 异常可能在块中任何一条语句处离开，其后的写入不一定执行过。
                 killed = !current.Partial && Overwrites(current.Block.Statements[i], slot);
@@ -418,6 +426,23 @@ public sealed class FrameModel
             }
         }
         return reaching[(store, site, slot)] = false;
+    }
+
+    /// <summary>later 可以在 from 之后执行，包括经回边与异常边再次到达。</summary>
+    private bool Follows(Stmt from, Stmt later)
+    {
+        // 建模之后换掉的语句不知道位置，按能到达处理。
+        if (!positions.TryGetValue(from, out var origin) || !positions.TryGetValue(later, out var target)) return true;
+        var (start, end) = (origin.Block, target.Block);
+        if (start == end && target.Index > origin.Index) return true;
+        if (!reachable.TryGetValue(start, out var blocks))
+        {
+            reachable[start] = blocks = [];
+            var pending = new Stack<Block>(start.Successors);
+            while (pending.TryPop(out var block))
+                if (blocks.Add(block)) foreach (var successor in block.Successors) pending.Push(successor);
+        }
+        return blocks.Contains(end);
     }
 
     /// <summary>语句完整改写 8 字节的槽：固定偏移的写入，或只写这段内存的调用（结果缓冲区）。</summary>
@@ -563,7 +588,7 @@ public sealed class FrameModel
     private void Pass(Call call, long target, ArgumentUse use)
     {
         if (target == UnknownOffset) escapedAll = true;
-        else if (use.Retained) escaped.Add((target, use.Size < 0 ? null : use.Size));
+        else if (use.Retained) escaped.Add((target, use.Size < 0 ? null : use.Size, call));
         else if (use.Access != MemoryAccess.None)
         {
             if (!ranges.TryGetValue(call.Site, out var used)) ranges[call.Site] = used = [];
@@ -592,13 +617,13 @@ public sealed class FrameModel
                     {
                         loaded.Add(at);
                         if (load.Width == 128 && at != UnknownOffset) loaded.Add(at + 8);
-                        else if (load.Width != 64) opaqueReads.Add((at, at + load.Width / 8));
+                        else if (load.Width != 64) opaqueReads.Add((at, at + load.Width / 8, site!));
                     }
                     if (consumed) Escape(load, partial);
                 }
                 else if (IndexedRoots(load.Address).Any())
                 {
-                    foreach (var root in IndexedRoots(load.Address)) opaqueReads.Add((root, null));
+                    foreach (var root in IndexedRoots(load.Address)) opaqueReads.Add((root, null, site!));
                     WalkIndex(load.Address);
                 }
                 else Walk(load.Address, true);
@@ -655,7 +680,7 @@ public sealed class FrameModel
         void Add(long target, bool unbounded)
         {
             if (target == UnknownOffset) escapedAll = true;
-            else escaped.Add((target, unbounded ? int.MaxValue : null));
+            else escaped.Add((target, unbounded ? int.MaxValue : null, site!));
         }
         foreach (var target in Points(expression)) Add(target, partial);
         foreach (var root in IndexedRoots(expression)) Add(root, true);
@@ -680,25 +705,48 @@ public sealed class FrameModel
         return stackArguments[call] = (range, read is not null);
     }
 
-    /// <summary>栈槽中的地址：槽本身可被观察，或可能作为未读取的栈实参传出时，其中的地址也逃逸。只写这个槽的调用读不到其中的地址。</summary>
+    /// <summary>
+    /// 栈槽中的地址：槽本身可被观察，或可能作为未读取的栈实参传出时，其中的地址也逃逸。同一个槽在不同生存期可以先后存放不同的地址，
+    /// 每个观察点只看得到能到达它的写入；只写这个槽的调用读不到其中的地址，完整的结果缓冲区还截断先前的写入。
+    /// 槽的地址逃逸之后随时可能被读取，因此逃逸时槽里的内容和之后存进来的内容都算。
+    /// </summary>
     private void SolveEscapes()
     {
         var statements = function.Blocks.SelectMany(b => b.Statements).OfType<Call>().ToArray();
-        var done = new HashSet<long>();
-        for (var changed = true; changed;)
+        var leaked = new Dictionary<Stmt, HashSet<long>>(ReferenceEqualityComparer.Instance);
+        foreach (var (slot, stores) in writers)
+            if (slot != UnknownOffset)
+                foreach (var observer in Observers(slot))
+                    foreach (var writer in stores)
+                        if (Reaches(writer.Store, observer, slot)) Leak(writer, observer);
+        // 逃逸的地址所指的槽里可能还有地址，逐条追到底。
+        for (var next = 0; next < escaped.Count && !escapedAll; next++)
         {
-            changed = false;
-            foreach (var (slot, values) in held)
-            {
-                if (slot == UnknownOffset || done.Contains(slot)) continue;
-                var observed = Escaped(slot, 8) || opaqueReads.Any(r => IndexedOverlaps(r.Start, r.End, slot, 8)) || !loaded.Contains(slot) && statements.Any(c => ReadsOnStack(c, slot, 8) && StackPointerUse(c, slot) is null)
-                    || ranges.Values.Any(used => used.Any(r => (r.Access & MemoryAccess.Read) != 0 && Overlaps(r.Offset, r.Size < 0 ? null : r.Size, slot, 8)));
-                if (!observed) continue;
-                done.Add(slot);
-                foreach (var value in values) escaped.Add((value, null));
-                changed = true;
-            }
+            var (offset, size, from) = escaped[next];
+            foreach (var (slot, stores) in writers)
+                if (slot != UnknownOffset && Overlaps(offset, size, slot, 8))
+                    foreach (var writer in stores)
+                        if (Reaches(writer.Store, from, slot)) Leak(writer, from);
+                        else if (Follows(from, writer.Store)) Leak(writer, writer.Store);
         }
+
+        void Leak((Store Store, int Lane) writer, Stmt at)
+        {
+            foreach (var value in writer.Store.Value.Width == 128 ? Lane(writer.Store.Value, writer.Lane) : Points(writer.Store.Value))
+                if (value == UnknownOffset) escapedAll = true;
+                else
+                {
+                    if (!leaked.TryGetValue(at, out var known)) leaked[at] = known = [];
+                    if (known.Add(value)) escaped.Add((value, null, at));
+                }
+        }
+
+        Stmt[] Observers(long slot) =>
+        [
+            .. opaqueReads.Where(r => IndexedOverlaps(r.Start, r.End, slot, 8)).Select(r => r.Site),
+            .. statements.Where(c => ReadsOnStack(c, slot, 8) && (StackArguments(c).Known || !loaded.Contains(slot)) && StackPointerUse(c, slot) is null
+                || ranges.TryGetValue(c.Site, out var used) && used.Any(r => (r.Access & MemoryAccess.Read) != 0 && Overlaps(r.Offset, r.Size < 0 ? null : r.Size, slot, 8))),
+        ];
     }
 }
 
