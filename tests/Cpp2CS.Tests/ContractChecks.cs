@@ -92,6 +92,7 @@ internal static class ContractChecks
         FrameModelChecks.Run(check);
         CopyLoopChecks.Run(check);
         NormalizedShapeChecks.Run(check);
+        RuntimeCalleeChecks.Run(check);
         Win64ExceptionChecks.Run(check);
         SemanticHelperProviderChecks.Run(check);
         SourceProjectLegalityChecks.Run(check);

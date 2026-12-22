@@ -16,16 +16,78 @@ namespace Cpp2CS.Kernel.Callees;
 internal sealed class NormalizedShapes(BaseFacts facts, FunctionLifter lifter, IdiomRewriter rewriter)
 {
     private readonly Dictionary<(ulong Entry, string Returned), string?> known = [];
+    private readonly Dictionary<(ulong Entry, string Expanded, string Returned), MachineFunction?> expansions = [];
 
     public string? Of(ulong entry, IReadOnlyList<(Storage Register, int Width, int Offset)> returned)
     {
         var key = (entry, string.Join(',', returned));
         if (known.TryGetValue(key, out var shape)) return shape;
-        var lifted = lifter.Lift(entry, null, [.. returned.Select(r => new ReturnPiece(r.Offset, new Read(r.Register, r.Width)))], simplify: true, lifter.PromoteFrameSlots);
-        var convention = facts.Abi.Convention;
-        if (lifted.Succeeded && rewriter.Run(lifted.Function) is { Errors.Count: 0 })
-            shape = Render(lifted.Function, [.. convention.IntegerArguments, .. convention.FloatArguments, .. convention.IndirectResult is { } buffer ? [buffer] : Array.Empty<Storage>()], Hidden(lifter));
+        if (Normalized(entry, returned) is { } function) shape = Render(function, Arguments(), Hidden(lifter));
         return known[key] = shape;
+    }
+
+    /// <summary>把各自列出的被调函数换成副本展开之后，两个函数逐路径做同样的事。有异常区的函数还有不在正常路径上的行为，不比较。</summary>
+    public bool SamePaths((ulong Entry, SortedSet<ulong> Callees) left, (ulong Entry, SortedSet<ulong> Callees) right, IReadOnlyList<(Storage Register, int Width, int Offset)> returned) =>
+        !Protected(left.Entry) && !Protected(right.Entry) && Expanded(left.Entry, left.Callees, returned) is { } a && Expanded(right.Entry, right.Callees, returned) is { } b
+        && PathEquivalence.Same(a, b, Passed, (call, register) => FloatWidths(call, results: true).GetValueOrDefault(register, register.Width), f => Saved(f, Arguments()),
+            facts.Abi.Convention.PrivateHomeRange(facts.Abi.Convention.StackPointer.Width / 8));
+
+    private MachineFunction? Expanded(ulong entry, SortedSet<ulong> callees, IReadOnlyList<(Storage Register, int Width, int Offset)> returned)
+    {
+        var key = (entry, string.Join(',', callees), string.Join(',', returned));
+        return expansions.TryGetValue(key, out var function) ? function : expansions[key] = Normalized(entry, returned, callees.Contains);
+    }
+
+    private bool Protected(ulong entry) => facts.Exceptions.HasExceptions(facts.Code.At(entry)!);
+
+    /// <summary>
+    /// 调用真正传给被调方的实参：去掉不带信息的 MethodInfo，标量浮点只留有定义的低位。被调方可能从栈上取实参时为 null，那部分内容不在调用里。
+    /// </summary>
+    private Call? Passed(Call call)
+    {
+        if (call.Target is not Const target) return null;
+        var signature = (lifter.Calls as FactsCallModel)?.Signature(target.Value);
+        if (Callees(target.Value) is { Length: > 0 } methods ? methods.Any(m => m is null || facts.Abi.Machine(m, out _) is not { StackSize: 0 })
+            : call.Op is null && signature is null || signature?.HelperPrototype?.ParameterCount > facts.Abi.Convention.IntegerArguments.Length) return null;
+        var widths = FloatWidths(call, results: false);
+        var first = call.Arguments.Length - call.Sources.Length;
+        return WithoutMethodInfo(call with
+        {
+            Arguments = [.. call.Arguments.Select((a, i) => i >= first && widths.TryGetValue(call.Sources[i - first], out var width) ? Fold.Convert(ConvKind.Truncate, a, width) : a)],
+        }, Hidden(lifter), implied: true);
+    }
+
+    /// <summary>目标地址上的托管方法，或以它为原生实现的内部调用；不是方法的登记入口为 null。</summary>
+    private MethodRef?[] Callees(ulong target) =>
+        [.. facts.EntriesAt(target).Select(e => e.Method), .. facts.InternalCallImplementationsAt(target).Select(m => new MethodRef(m, [], []))];
+
+    /// <summary>
+    /// 被调方签名里标量浮点实参或返回值的位宽。调用约定只规定向量寄存器的这些低位，更高的位由调用方随意留着旧值或清零，被调方不看。
+    /// 同一地址有几个方法时取最宽的；不在其中的寄存器整个都算。
+    /// </summary>
+    private Dictionary<Storage, int> FloatWidths(Call call, bool results)
+    {
+        var widths = new Dictionary<Storage, int>();
+        if (call is not { Op: null, Target: Const target }) return widths;
+        foreach (var method in Callees(target.Value))
+        {
+            if (method is null || facts.Abi.Classify(method, out _) is not { } signature) return [];
+            foreach (var piece in (results ? signature.Return is { } value ? [value] : [] : signature.Arguments).Where(v => v.Passing == Passing.Registers).SelectMany(v => v.Pieces))
+                if (piece.Register.Bank == Bank.Vec) widths[piece.Register] = Math.Max(piece.Width, widths.GetValueOrDefault(piece.Register));
+        }
+        return widths;
+    }
+
+    private MachineFunction? Normalized(ulong entry, IReadOnlyList<(Storage Register, int Width, int Offset)> returned, Func<ulong, bool>? expanded = null)
+    {
+        var lifted = lifter.Lift(entry, null, [.. returned.Select(r => new ReturnPiece(r.Offset, new Read(r.Register, r.Width)))], simplify: true, lifter.PromoteFrameSlots, expanded: expanded);
+        return lifted.Succeeded && rewriter.Run(lifted.Function) is { Errors.Count: 0 } ? lifted.Function : null;
+    }
+
+    private Storage[] Arguments()
+    {
+        var convention = facts.Abi.Convention;
+        return [.. convention.IntegerArguments, .. convention.FloatArguments, .. convention.IndirectResult is { } buffer ? [buffer] : Array.Empty<Storage>()];
     }
 
     private static Func<ulong, Storage?> Hidden(FunctionLifter lifter) => target => lifter.Calls is FactsCallModel calls ? calls.Signature(target)?.MethodInfo : null;
@@ -34,12 +96,7 @@ internal sealed class NormalizedShapes(BaseFacts facts, FunctionLifter lifter, I
 
     internal static string Render(MachineFunction function, IReadOnlyList<Storage> arguments, Func<ulong, Storage?> hidden)
     {
-        var statements = function.Blocks.SelectMany(b => b.Statements).ToArray();
-        var read = statements.SelectMany(ExprMap.Operands).SelectMany(ExprMap.Walk).OfType<Load>().Select(l => l.Address).OfType<FrameAddress>().Select(f => f.Offset).ToHashSet();
-        // 恢复寄存器的读取已随返回清理掉：没有人读的保存不影响行为，返回地址的保存也一样。实参的保存留着，它的槽可能还有别的读者。
-        bool Saved(Stmt statement) => statement is Store { Target: FrameAddress frame, Value: var value } && !read.Contains(frame.Offset)
-            && (value is Extract { Operand: var whole } ? whole : value) is Use { Variable: { Version: 0, Storage: { Bank: Bank.Gpr or Bank.Vec } register } } && !arguments.Contains(register);
-
+        var saved = Saved(function, arguments);
         var names = new Dictionary<Variable, Variable>();
         Variable Name(Variable variable) => variable.Version <= 0 ? variable
             : names.TryGetValue(variable, out var name) ? name : names[variable] = new(Storage.Temp(names.Count) with { StackWidth = variable.Width }, 1);
@@ -61,9 +118,20 @@ internal sealed class NormalizedShapes(BaseFacts facts, FunctionLifter lifter, I
             text.Append('|');
             if (block.IsLandingPad) text.Append("landing:");
             if (block.Handler is { } handler) text.Append($"try {Block(handler.Start)}:");
-            foreach (var statement in block.Statements) if (!Saved(statement)) text.Append(Text(statement)).Append(';');
+            foreach (var statement in block.Statements) if (!saved(statement)) text.Append(Text(statement)).Append(';');
         }
         return text.ToString();
+    }
+
+    /// <summary>
+    /// 不影响行为的寄存器保存：恢复寄存器的读取已随返回清理掉，没有人读，返回地址的保存也一样。实参的保存不算，它的槽可能还有别的读者。
+    /// </summary>
+    internal static Func<Stmt, bool> Saved(MachineFunction function, IReadOnlyList<Storage> arguments)
+    {
+        var read = function.Blocks.SelectMany(b => b.Statements).SelectMany(ExprMap.Operands).SelectMany(ExprMap.Walk).OfType<Load>()
+            .Where(l => l.Address is FrameAddress).Select(l => (Start: ((FrameAddress)l.Address).Offset, End: ((FrameAddress)l.Address).Offset + l.Width / 8)).ToArray();
+        return statement => statement is Store { Target: FrameAddress frame, Value: var value } && !read.Any(r => r.Start < frame.Offset + value.Width / 8 && frame.Offset < r.End)
+            && (value is Extract { Operand: var whole } ? whole : value) is Use { Variable: { Version: 0, Storage: { Bank: Bank.Gpr or Bank.Vec } register } } && !arguments.Contains(register);
     }
 
     /// <summary>

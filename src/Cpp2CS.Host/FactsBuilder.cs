@@ -86,6 +86,7 @@ namespace Cpp2CS.Input
                 }
                 else
                 {
+                    helpers = Step("static-math", () => StaticMathFunctions.Name(x64Machine, x64Map, x64Scan, helpers, internalCalls));
                     Step("checks.exceptions", () => { X64ExceptionFacts.CheckPe64(checks, x64Map, x64Scan, helpers); return 0; });
                     wrapperWithoutDestructor = ThrowFacts.WrapperWithoutDestructor(checks);
                 }

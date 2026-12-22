@@ -59,6 +59,15 @@ public sealed class HelperDirectory : IHelperDirectory
         return fallback ?? Helpers.GetValueOrDefault(address);
     }
 
+    /// <summary>给原目录里没有身份的地址补上身份，其余查询不变。</summary>
+    internal static IHelperDirectory Named(IHelperDirectory directory, IReadOnlyCollection<RuntimeHelper> named)
+    {
+        if (named.Count == 0) return directory;
+        var helpers = directory.Helpers.ToDictionary(p => p.Key, p => p.Value);
+        foreach (var helper in named) helpers[helper.Address] = helper;
+        return new HelperDirectory(helpers, directory switch { HelperDirectory merged => merged.providers, IHelperIdentityProvider provider => [provider], _ => [] });
+    }
+
     public static HelperDirectory Build(IHelperIdentityProvider provider, IReadOnlyDictionary<ulong, int> callSites) =>
         Merge(callSites, provider);
 

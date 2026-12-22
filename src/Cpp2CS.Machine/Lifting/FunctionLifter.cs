@@ -309,9 +309,12 @@ public sealed class FunctionLifter
     /// <summary>returnValue 为函数自身返回值所在的寄存器读取（按签名）；为 null 时返回语句不读取任何值，返回值的计算会作为死定义删去。</summary>
     public LiftedFunction Lift(ulong entry, Expr? returnValue = null, bool simplify = true) => Lift(entry, returnValue, null, simplify, PromoteFrameSlots);
 
-    /// <summary>returnPieces 为聚合返回值各片所在的寄存器读取；promoteFrameSlots 为 false 时帧内存原样保留给恢复层的内存模型。</summary>
+    /// <summary>
+    /// returnPieces 为聚合返回值各片所在的寄存器读取；promoteFrameSlots 为 false 时帧内存原样保留给恢复层的内存模型。
+    /// expanded 选中的直接调用先换成被调函数的一份副本，机器语义不变；比较一个留作调用、一个展开在体内的两个函数时使用。
+    /// </summary>
     public LiftedFunction Lift(ulong entry, Expr? returnValue, ReturnPiece[]? returnPieces, bool simplify, bool promoteFrameSlots,
-        IReadOnlyDictionary<ulong, int>? tableCounts = null)
+        IReadOnlyDictionary<ulong, int>? tableCounts = null, Func<ulong, bool>? expanded = null)
     {
         var function = cfg.Build(entry, tableCounts);
         if (InlinesClosures && !promoteFrameSlots)
@@ -323,8 +326,9 @@ public sealed class FunctionLifter
                 if (function.Problems.Count > problemsBefore)
                     return new(function, function.Problems.Skip(problemsBefore).Select(e => "构建: " + e).ToList());
             }
-            new ClosureInlining(cfg, IsClosure, IsOutlinedHelper, Machine.Convention.IntegerArguments[0], Machine.Convention.StackPointer, Machine.Convention.FramePointer ?? Machine.Convention.StackPointer, calleeSaved, facts.Exceptions, Machine.Convention.ReturnAddressOnStack ? Machine.Convention.StackPointer.Width / 8 : 0).Run(function);
+            Inlining(IsClosure, IsOutlinedHelper).Run(function);
         }
+        if (expanded is not null) Inlining(_ => false, expanded).Run(function);
         var dominators = Dominators.Compute(function);
         SsaBuilder.PrepareCalls(function, calls, returnValue, Machine.Convention.StackPointer, returnPieces);
         SsaBuilder.Build(function, dominators, s => s.Bank is Bank.Gpr or Bank.Vec or Bank.Flags or Bank.Temp, calls, Machine.Convention.StackPointer);
@@ -344,6 +348,10 @@ public sealed class FunctionLifter
         }
         return new(function, SsaCheck.Verify(function, dominators));
     }
+
+    private ClosureInlining Inlining(Func<ulong, bool> isClosure, Func<ulong, bool> isOutlined) => new(cfg, isClosure, isOutlined,
+        Machine.Convention.IntegerArguments[0], Machine.Convention.StackPointer, Machine.Convention.FramePointer ?? Machine.Convention.StackPointer,
+        calleeSaved, facts.Exceptions, Machine.Convention.ReturnAddressOnStack ? Machine.Convention.StackPointer.Width / 8 : 0);
 
     /// <summary>常量地址上的读取若来自常量内存则替换为常量。返回是否有替换。</summary>
     private bool FoldConstantMemory(MachineFunction function)
