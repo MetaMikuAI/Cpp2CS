@@ -51,6 +51,8 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
 {
     public int PathBudget { get; init; } = 256;
     public int UnfoldDepth { get; init; } = Program.UnfoldDepth;
+    /// <summary>事件的方法与类型按完全相同比较，见 <see cref="Candidate.Exact"/>。</summary>
+    public bool Exact { get; init; }
     /// <summary>发现：模板返回后，调用方的轨迹里是否已有出口。</summary>
     public Func<JointPath, bool>? Settled { get; init; }
     /// <summary>发现：是否在模板返回后用过 Settled（用过时结果与锚点有关）。</summary>
@@ -322,8 +324,11 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         return Derives(a.Owner, b.Owner) || Derives(b.Owner, a.Owner);
     }
 
-    private static bool SameIdentity(EventInfo a, EventInfo b) => (a.Identity, b.Identity) switch
+    private bool SameIdentity(EventInfo a, EventInfo b) => (a.Identity, b.Identity) switch
     {
+        (MethodRef x, MethodRef y) when Exact => x.Equals(y),
+        (TypeRef x, TypeRef y) when Exact => TypeRefs.SameInstantiation(x, y),
+        ((DefinitionRef, MethodRef, DelegateBinding), (DefinitionRef, MethodRef, DelegateBinding)) when Exact => Equals(a.Identity, b.Identity),
         (DefinitionRef x, DefinitionRef y) when a.Kind == EventKind.ClassInit && b.Kind == EventKind.ClassInit => TypeRefs.SameInstantiation(x, y),
         (MethodRef x, MethodRef y) => x.Equals(y) || SharedCode(x, y) || a.Virtual && b.Virtual && SameSlot(x.Method, y.Method),
         (TypeRef x, TypeRef y) => SharedType(x, y),

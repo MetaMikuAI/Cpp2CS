@@ -159,7 +159,7 @@ public sealed class MethodDecompiler
         .Concat(idioms.Residuals.Select(r => new Cpp2CS.Diagnostics.RuleRejection("residual", r.Address, r.Category))).ToArray();
 
     /// <summary>类型与下降。</summary>
-    public MethodRecoveryResult Lower(MethodAnalysis analysis) => Lower(analysis, types, facts, Summary, Template);
+    public MethodRecoveryResult Lower(MethodAnalysis analysis) => Lower(analysis, types, facts, Summary, Template, allowReferrers: summaryDepth == 0);
 
     internal static MethodRecoveryResult Lower(MethodAnalysis analysis, ManagedTypes types, ProgramFacts facts,
         Func<MethodRef, MethodRecoveryResult?> summary, Func<MethodRef, MethodRecoveryResult?> template,
@@ -172,7 +172,7 @@ public sealed class MethodDecompiler
                 uses.State == TypeSolveState.Cycle ? "类型 φ 类型求解循环" : "类型 φ 类型求解超过预算")]);
         var referenced = analysis.Function.Blocks.SelectMany(b => b.Statements).SelectMany(ExprMap.Operands).SelectMany(ExprMap.Walk)
             .OfType<Symbol>().Where(s => s.Kind == SymbolKind.Method).Select(s => (MethodRef)s.Value).Distinct().ToArray();
-        var fields = new InlineEvidence(types, analysis.Method, summary, referenced, allowReferrers ? MemberReferrers.For(facts) : null);
+        var fields = InlineEvidence.For(facts, types, analysis.Method, analysis.Entry, summary, referenced, allowReferrers);
         MethodRecoveryResult Attempt(MethodAnalysis input) =>
             Prove(input, oracle, uses, fields, new InlineProof(types, input.Method, template, fields, replaced));
         var pending = analysis.FoldedCalls.Where(p => p.Value.ConstructorInputs.Count > 0).ToArray();
@@ -214,7 +214,7 @@ public sealed class MethodDecompiler
         var types = oracle.Types;
         var lowered = BodyBuilder.Build(analysis, oracle, uses, fields, templates);
         if (lowered.Body is null) return new(analysis.Method, analysis.Entry, null, lowered.Holes);
-        var recovered = templates.Run(lowered.Body, lowered.Constructions, lowered.NextLocal);
+        var recovered = templates.Run(lowered.Body, lowered.Constructions, lowered.NextLocal, unwritable: lowered.Holes.Count > 0);
         analysis.Trace?.Managed("inline", recovered.Body);
         var body = ReferenceViews.Run(LeafCopies.Run(LocalCoalescing.Run(recovered.Body), types), types);
         analysis.Trace?.Managed("locals", body);

@@ -1173,7 +1173,7 @@ internal static class ExternCallChecks
         return (state, merge);
     }
 
-    private static ImageDocument TestImage(string rodata, ulong? writableAddress = null)
+    internal static ImageDocument TestImage(string rodata, ulong? writableAddress = null, uint writableType = 8)
     {
         const int shoff = 0x180, shstrtabOffset = 0x300;
         var names = new List<string>();
@@ -1188,7 +1188,7 @@ internal static class ExternCallChecks
             (Intern(".rodata"), 1, 2, StringAddress, StringAddress, (ulong)rodata.Length + 1),
         };
         if (writableAddress is { } writable)
-            sections.Add((Intern(".bss"), 8, 3, writable, 0, 8));
+            sections.Add((Intern(writableType == 8 ? ".bss" : ".data"), writableType, 3, writable, 0, 8));
         sections.Add((Intern(".shstrtab"), 3, 0, 0, shstrtabOffset, 0));
         var table = new List<byte>();
         var offsets = new Dictionary<string, uint>();

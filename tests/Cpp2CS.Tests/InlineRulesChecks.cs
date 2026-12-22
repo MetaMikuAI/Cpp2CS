@@ -9,7 +9,7 @@ using Cpp2CS.Recovery.Inlining;
 namespace Cpp2CS.Tests;
 
 /// <summary>内联证明四条语义规矩（调用点事实裁枝、类初始化、出口中间值重算、新鲜单元改名）的正反例单元测试。</summary>
-internal static class InlineRulesChecks
+internal static partial class InlineRulesChecks
 {
     public static void Run(Assertions check)
     {
@@ -36,6 +36,7 @@ internal static class InlineRulesChecks
         RuleB_GenericInstantiationsInitializedSeparately(check);
         RuleD_RollbackRestoresCellMapInverse(check);
         Referrers_FilterBeforeCap(check);
+        Foldback(check);
     }
 
     private sealed class EmptyLayouts : ITypeLayouts

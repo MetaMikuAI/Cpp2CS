@@ -103,6 +103,8 @@ internal sealed class InlineProof
     private const long ItemSteps = 30_000;
     private const string Exhausted = "内联证明的步数预算用尽";
     private long spent;
+    /// <summary>试只由槽见证的候选用去的步数，单独限额：其他候选能用的步数不因它们减少。</summary>
+    private long witnessed;
     private long budget = MethodSteps;
 
     private bool Spent => spent >= budget;
@@ -112,7 +114,7 @@ internal sealed class InlineProof
     {
         // 与锚点无关的失败在同一方法体上换锚点时复用（只省计算，不改变结果）。
         if (!ReferenceEquals(memoBody, program.Body)) { memo.Clear(); memoBody = program.Body; }
-        var key = (candidate.Method, candidate.Kind, candidate.Constructed?.Variable, block, index);
+        var key = (candidate.Method, candidate.Kind, candidate.Constructed?.Variable, block, index, candidate.Exact);
         if (memo.TryGetValue(key, out var known)) return known with { Steps = 0 };
         var outcome = prover.Prove(program, facts, block, index, candidate, anchor, useful);
         spent += outcome.Steps;
@@ -120,13 +122,16 @@ internal sealed class InlineProof
         return outcome;
     }
 
+    private IReadOnlyList<MethodRef> witnesses = [];
     private ManagedBody? memoBody;
-    private readonly Dictionary<(MethodRef, ReplacementKind, Variable?, ulong, int), RegionProver.Outcome> memo = [];
+    private readonly Dictionary<(MethodRef, ReplacementKind, Variable?, ulong, int, bool), RegionProver.Outcome> memo = [];
 
     // ---- 入口 ----
 
-    public TemplateResult Run(ManagedBody body, IReadOnlyDictionary<Variable, PendingConstruction> constructions, int firstLocal)
+    /// <param name="unwritable">下降已经留了洞，方法无论如何写不出：不再试只由元数据槽见证的候选，它们只会改变洞的说明。</param>
+    public TemplateResult Run(ManagedBody body, IReadOnlyDictionary<Variable, PendingConstruction> constructions, int firstLocal, bool unwritable = false)
     {
+        witnesses = unwritable ? [] : evidence.Witnessed;
         holes.Clear();
         rules.Clear();
         if (replaced is not null)
@@ -511,9 +516,18 @@ internal sealed class InlineProof
             : composedAccess is not null ? ComposedCandidates(composedAccess) : Candidates(field!, receiver!);
         var label = anchor.Call is { } labelled ? $"调用 {labelled.Invocation.Method.Method.Name}"
             : composedAccess is not null ? $"构造 {composedAccess.StructType}" : field!.Field.Name;
-        foreach (var (method, template) in candidates)
+        // 只由元数据槽见证的候选放在最后，已有减少待证访问的替换时不再试。
+        IEnumerable<(MethodRef Method, Program Template)> Witnessed()
+        {
+            if (best is { } found && found.Key.Item1 < before.Pending || witnessed >= MethodSteps) yield break;
+            foreach (var witness in anchor.Call is { } call ? Wrapping(witnesses, call.Invocation.Method, call.Invocation.Receiver?.Type)
+                : field is not null ? Touching(witnesses, field, receiver) : [])
+                if (!candidates.Any(c => c.Method.Equals(witness.Method))) yield return witness;
+        }
+        foreach (var (method, template, exact) in candidates.Select(c => (c.Method, c.Template, false)).Concat(Witnessed().Select(c => (c.Method, c.Template, true))))
         {
             if (Spent) { reasons.Add((Exhausted, int.MaxValue)); break; }
+            var used = spent;
             var candidateReceiver = anchor.Call is null ? (composedAccess is not null ? null : receiver)
                 : method.Method.IsStatic ? null : AnchorReceiverType(anchor.Call, method);
             // 引用类型的实例构造只能作为构造函数自身的 this/base 初始化调用；普通方法体里不能写成 call Foo..ctor。
@@ -550,7 +564,7 @@ internal sealed class InlineProof
                     InlineTrace.Write($"  事实 0x{block:x}:{index}（迭代 {facts.Visits}/{program.Blocks.Count} 块） 局部 {string.Join("，", at.Vars.Select(v => $"{v.Key}={v.Value}"))} 存储 {string.Join("，", at.Known.Select(k => $"{k.Key}={k.Value}"))}");
                 }
                 var started = System.Diagnostics.Stopwatch.GetTimestamp();
-                var outcome = Prove(prover, program, facts, block, index, new Candidate(method, template, ReplacementKind.Call), Covers, Gains);
+                var outcome = Prove(prover, program, facts, block, index, new Candidate(method, template, ReplacementKind.Call) { Exact = exact }, Covers, Gains);
                 (ManagedBody Body, (int, int, int) Key)? gained = null;
                 if (outcome.Body is { } replaced)
                 {
@@ -577,6 +591,7 @@ internal sealed class InlineProof
             nearest ??= starts == 0 ? "没有起点（锚点语句含模板不可能发出的调用）"
                 : impossible > 0 ? $"{impossible} 个起点的第一个事件都不能对应模板的事件" : null;
             reasons.Add(($"{method.Method.Owner.Name}.{method.Method.Name}：{nearest}", distance));
+            if (exact) (witnessed, spent) = (witnessed + spent - used, used);
         }
         var result = best is { } chosen ? new Replacement(chosen.Body, chosen.Key, chosen.Form, chosen.Method, chosen.At, chosen.Key.Item1 < before.Pending) : null;
         if (result is not { Primary: true })
@@ -627,6 +642,12 @@ internal sealed class InlineProof
         if (field.DeclaringType is DefinitionRef owner && types.Kind(owner) == TypeKind.Struct && !field.Field.IsStatic)
             methods = methods.Concat(owner.Definition.Methods.Where(m => m.Name == ".ctor" && m.GenericParameters.Count == 0 && m.Parameters.Count > 0)
                 .Select(m => new MethodRef(m, owner.Arguments, [])));
+        return candidates[(field, receiver)] = Touching(methods, field, receiver);
+    }
+
+    /// <summary>可访问、方法体提到该字段的方法，先含写入的、再按方法体从小到大。</summary>
+    private IReadOnlyList<(MethodRef Method, Program Template)> Touching(IEnumerable<MethodRef> methods, FieldRef field, TypeRef? receiver)
+    {
         var found = new List<(MethodRef, Program)>();
         foreach (var method in methods)
         {
@@ -636,11 +657,10 @@ internal sealed class InlineProof
                 .SelectMany(ManagedValues.Walk).Any(v => FieldAccessor.FieldOf(v) is { } f && f.Field == field.Field);
             if (touches) found.Add((method, template));
         }
-        IReadOnlyList<(MethodRef, Program)> sorted = found
+        return found
             .OrderByDescending(f => f.Item2.Body.Blocks.SelectMany(b => b.Statements).Any(s => s is ManagedStore))
             .ThenBy(f => f.Item2.Body.Blocks.Sum(b => b.Statements.Count))
             .ThenBy(f => $"{f.Item1.Method.Owner.FullName}.{f.Item1.Method.Name}", StringComparer.Ordinal).ToArray();
-        return candidates[(field, receiver)] = sorted;
     }
 
     private readonly Dictionary<(TypeRef, string), IReadOnlyList<(MethodRef Method, Program Template)>> composedCandidates = [];
@@ -679,12 +699,18 @@ internal sealed class InlineProof
     private IReadOnlyList<(MethodRef Method, Program Template)> CallCandidates(MethodRef target, TypeRef? receiver)
     {
         if (callCandidates.TryGetValue((target, receiver), out var known)) return known;
-        var found = new List<(MethodRef, Program)>();
         var list = evidence.CallCandidates(target, receiver, out var clipped);
         if (clipped > 0)
             rules.Add(new(ProofRule, 0, Cpp2CS.Diagnostics.RewriteStatus.Blocked, "candidates-cap",
                 $"方法 {target.Method.Owner.FullName}.{target.Method.Name} 的反向候选超过上限 {MemberReferrers.MaxPerMember}，截断 {clipped} 个", null));
-        foreach (var method in list)
+        return callCandidates[(target, receiver)] = Wrapping(list, target, receiver);
+    }
+
+    /// <summary>可访问、方法体里调用目标方法的方法，按方法体从小到大。</summary>
+    private IReadOnlyList<(MethodRef Method, Program Template)> Wrapping(IEnumerable<MethodRef> methods, MethodRef target, TypeRef? receiver)
+    {
+        var found = new List<(MethodRef, Program)>();
+        foreach (var method in methods)
         {
             if (method.Method == target.Method || method.Method == caller.Method || (method.MethodArguments.Count > 0 && !method.IsClosed)) continue;
             var accessReceiver = method.Method.IsStatic ? null : (receiver ?? method.DeclaringType);
@@ -693,10 +719,9 @@ internal sealed class InlineProof
             if (!CallsTarget(template.Body, target)) continue;
             found.Add((method, template));
         }
-        IReadOnlyList<(MethodRef, Program)> sorted = found
+        return found
             .OrderBy(f => f.Item2.Body.Blocks.Sum(b => b.Statements.Count))
             .ThenBy(f => $"{f.Item1.Method.Owner.FullName}.{f.Item1.Method.Name}", StringComparer.Ordinal).ToArray();
-        return callCandidates[(target, receiver)] = sorted;
     }
 
     private static bool CallsTarget(ManagedBody body, MethodRef target) =>

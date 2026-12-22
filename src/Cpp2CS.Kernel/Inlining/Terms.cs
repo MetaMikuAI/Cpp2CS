@@ -130,6 +130,9 @@ internal sealed class Term
 /// <summary>项表：驻留、规范化与代换。一次证明（含复核）使用一张表。</summary>
 internal sealed class TermTable
 {
+    /// <summary>泛型类型的字段按类型实参完全相同区分，见 <see cref="Candidate.Exact"/>。</summary>
+    public bool Exact { get; init; }
+
     private readonly record struct Key(TermKind Kind, byte Code, int Aux, int Width, object? Extra, int A, int B, int C, int[]? More);
 
     private readonly Dictionary<Key, Term> terms = [];
@@ -199,7 +202,7 @@ internal sealed class TermTable
     /// 字段所在类型的存储身份：IL2CPP 对引用类型实参共享代码与布局，共享实例的方法体以 object 代替引用类型实参，
     /// 同一对象上 C&lt;object&gt;.f 与 C&lt;Foo&gt;.f 是同一存储。值类型实参按实际类型区分。
     /// </summary>
-    private static string StorageKey(TypeRef type) => type is DefinitionRef { Arguments.Count: > 0 } d
+    private string StorageKey(TypeRef type) => !Exact && type is DefinitionRef { Arguments.Count: > 0 } d
         ? $"{d.Definition.FullName}<{string.Join(",", d.Arguments.Select(a => ManagedTypes.IsReferenceType(a) ? "ref" : StorageKey(a)))}>"
         : type.ToString();
 

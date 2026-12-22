@@ -15,7 +15,14 @@ internal enum ReplacementKind
 }
 
 /// <summary>一次替换的模板：方法、编好的模板方法体与替换的种类；构造时 Constructed 是新对象所在的局部。</summary>
-internal sealed record Candidate(MethodRef Method, Program Template, ReplacementKind Kind, LocalValue? Constructed = null);
+internal sealed record Candidate(MethodRef Method, Program Template, ReplacementKind Kind, LocalValue? Constructed = null)
+{
+    /// <summary>
+    /// 复核时泛型实例按类型实参完全相同比较，不按共享代码。候选只由元数据槽见证时，函数里可能还引用了只差引用类型实参的另一个实例，
+    /// 共享代码分不出它们。
+    /// </summary>
+    public bool Exact { get; init; }
+}
 
 /// <summary>证明的入口：调用方在起点的状态（局部的值、共同的初始堆、路径条件、已初始化类型、实参）。</summary>
 internal sealed class EntryState
@@ -851,7 +858,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
     /// <param name="useful">替换是否有进展（覆盖了要证的内容）；没有进展的替换不算成立，继续试其他出口与方案。</param>
     public Outcome Prove(Program caller, EntryFacts facts, ulong block, int index, Candidate candidate, Func<TracePoint, bool> anchor, Func<ManagedBody, bool>? useful = null)
     {
-        var terms = new TermTable(types);
+        var terms = new TermTable(types) { Exact = candidate.Exact };
         var solver = new Solver(terms, types);
         var meter = new Meter(AttemptSteps);
         var interpreter = new Interpreter(types, solver, evidence) { Meter = meter };
@@ -1627,7 +1634,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         {
             A = WithUnchanged(oldSide, unchanged), B = WithUnchanged(newSide, unchanged), Phi = attempt.Entry.Phi,
         };
-        var joint = new Joint(interpreter, templates, JointMode.Validation) { PathBudget = 512 };
+        var joint = new Joint(interpreter, templates, JointMode.Validation) { PathBudget = 512, Exact = attempt.Candidate.Exact };
         var outcomes = joint.Run(path, true);
         return outcomes.FirstOrDefault(o => !o.Success)?.Failure;
     }

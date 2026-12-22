@@ -5,16 +5,30 @@ namespace Cpp2CS.Recovery.Inlining;
 /// <summary>
 /// 内联逆的共同依据：字段权限、候选方法的来源与调用的合法性。访问器与多语句模板使用同一组候选和同一套合法性，
 /// 各自只按自身形态筛选和证明；下降只查询可访问性，不做内联证明。
+/// referenced 是归一之后仍被引用的方法实例，witnessed 是原生代码引用过、归一之后不一定还在的泛型实例。
 /// </summary>
 internal sealed class InlineEvidence(ManagedTypes types, MethodRef caller, Func<MethodRef, MethodRecoveryResult?> summaries,
-    IReadOnlyList<MethodRef>? referenced = null, MemberReferrers? referrers = null)
+    IReadOnlyList<MethodRef>? referenced = null, MemberReferrers? referrers = null, IReadOnlyList<MethodRef>? witnessed = null)
 {
     private readonly Dictionary<DefinitionRef, MethodRef[]> parameterReaders = [];
+
+    /// <summary>
+    /// 一个方法的依据。反向引用与槽见证的候选只用于最外层的方法（outermost）：恢复模板时再展开它们会绕回正在恢复的方法，
+    /// 读到递归截断的结果不能作模板，原来能用的模板反而丢了。
+    /// </summary>
+    public static InlineEvidence For(ProgramFacts facts, ManagedTypes types, MethodRef method, ulong entry, Func<MethodRef, MethodRecoveryResult?> summaries,
+        IReadOnlyList<MethodRef> referenced, bool outermost) =>
+        new(types, method, summaries, referenced, outermost ? MemberReferrers.For(facts) : null, outermost ? MemberReferrers.Witnesses(facts, entry).Except(referenced).ToArray() : null);
 
     public ManagedTypes Types => types;
     public MethodRef Caller => caller;
     public MemberReferrers? Referrers => referrers;
     public MethodRecoveryResult? Summary(MethodRef method) => summaries(method);
+    /// <summary>
+    /// 只由元数据槽见证的候选。它们不进 <see cref="Candidates"/> 与 <see cref="CallCandidates(MethodRef, TypeRef?)"/>：
+    /// 证明先试其他来源，都不成立时再试这些，原来能证的结果与步数不变。
+    /// </summary>
+    public IReadOnlyList<MethodRef> Witnessed => witnessed ?? [];
 
     public bool Accessible(FieldRef field, TypeRef? receiver) => ManagedAccess.Field(types, caller, field, receiver);
 

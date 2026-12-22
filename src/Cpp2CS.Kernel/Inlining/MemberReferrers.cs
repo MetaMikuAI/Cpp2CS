@@ -133,6 +133,38 @@ internal sealed class MemberReferrers
         return ranks;
     }
 
+    /// <summary>代码引用指向的运行时元数据槽：经 GOT 读出槽地址，或直接读写、取址这个槽。</summary>
+    private static Func<CodeRef, ulong?> Slots(ImageDocument image, UsageSlots usages)
+    {
+        var writable = image.Sections.Where(s => (s.Flags & 1) != 0 && !s.Executable && s.Type != 8).ToArray();
+        var got = image.Section(".got");
+        return r =>
+        {
+            if (r.Kind == RefKind.Load && r.Size == 8 && got is not null && got.Contains(r.Target))
+                return image.RelocatedPointer(r.Target) is { } pointee && usages.At(pointee) is not null ? pointee : null;
+            if (r.Kind is RefKind.Load or RefKind.Address && r.Target % 8 == 0 && writable.Any(s => s.Contains(r.Target)) && usages.At(r.Target) is not null)
+                return r.Target;
+            return null;
+        };
+    }
+
+    /// <summary>
+    /// 函数引用过的封闭泛型方法实例，按槽地址排列。方法被内联之后，它的 MethodInfo 往往没有人读，归一时随初始化守卫一起消去，
+    /// 而原生代码仍要初始化这个槽：槽里的实例说明源码在这里引用过它。只说明引用过，是否真的内联了由证明判定。
+    /// </summary>
+    public static MethodRef[] Witnesses(ProgramFacts facts, ulong entry)
+    {
+        if (facts.Model?.Image is not { } image || facts.Code is not { } code || facts.Scan is not { } scan || facts.Usages is not { } usages) return [];
+        var function = code.EntryIndex(entry);
+        if (function < 0) return [];
+        var slotOf = Slots(image, usages);
+        var slots = new SortedSet<ulong>();
+        foreach (var reference in scan.Of(function))
+            if (slotOf(reference) is { } slot) slots.Add(slot);
+        return slots.Select(s => usages.At(s)!.Usage.Value).OfType<MethodRef>()
+            .Where(m => m.IsClosed && m.TypeArguments.Count + m.MethodArguments.Count > 0 && m.Method.Name != ".cctor").Distinct().ToArray();
+    }
+
     private static MemberReferrers Build(ProgramFacts facts)
     {
         var model = facts.Model;
@@ -143,17 +175,7 @@ internal sealed class MemberReferrers
         var registrations = facts.Registrations;
         if (image is null || map is null || scan is null || usages is null || registrations is null)
             return new MemberReferrers([], [], [], []);
-        var writable = image.Sections.Where(s => (s.Flags & 1) != 0 && !s.Executable && s.Type != 8).ToArray();
-        var got = image.Section(".got");
-
-        ulong? SlotOf(CodeRef r)
-        {
-            if (r.Kind == RefKind.Load && r.Size == 8 && got is not null && got.Contains(r.Target))
-                return image.RelocatedPointer(r.Target) is { } pointee && usages.At(pointee) is not null ? pointee : null;
-            if (r.Kind is RefKind.Load or RefKind.Address && r.Target % 8 == 0 && writable.Any(s => s.Contains(r.Target)) && usages.At(r.Target) is not null)
-                return r.Target;
-            return null;
-        }
+        var slotOf = Slots(image, usages);
 
         var methodSets = new Dictionary<MethodDef, HashSet<MethodRef>>();
         var fieldSets = new Dictionary<FieldDef, HashSet<MethodRef>>();
@@ -194,7 +216,7 @@ internal sealed class MemberReferrers
                     continue;
                 }
                 if (r.Kind is not (RefKind.Load or RefKind.Address)) continue;
-                if (SlotOf(r) is not { } slot || usages.At(slot)?.Usage is not { } usage) continue;
+                if (slotOf(r) is not { } slot || usages.At(slot)?.Usage is not { } usage) continue;
                 switch (usage.Kind)
                 {
                     case UsageKind.MethodDef or UsageKind.MethodRef when usage.Value is MethodRef mr && fnSize <= MaxMemberReferrerBytes:
