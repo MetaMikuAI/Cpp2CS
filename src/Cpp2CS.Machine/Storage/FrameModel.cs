@@ -56,9 +56,9 @@ public sealed class FrameModel
     private readonly Dictionary<long, HashSet<long>> held = [];
     /// <summary>128 位变量两个 64 位分道中的帧地址：成对搬运的闭包与结构体经它复制，地址不能在途中丢失。</summary>
     private readonly Dictionary<(Variable Variable, int Lane), HashSet<long>> lanes = [];
-    /// <summary>把帧地址存进各槽的写入，以及地址在写入值中的 64 位分道。</summary>
+    /// <summary>把帧地址存进各槽的写入，以及地址在写入值中的 64 位分道。路径复制出的写入与原来的内容相同而位置不同，按身份区分。</summary>
     private readonly Dictionary<long, HashSet<(Store Store, int Lane)>> writers = [];
-    private readonly Dictionary<(Store Store, Stmt Site, long Slot), bool> reaching = [];
+    private readonly Dictionary<long, SlotFlow> flows = [];
     private readonly Dictionary<Stmt, (Block Block, int Index)> positions = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<Call, ((long Start, long End)? Range, bool Known)> stackArguments = new(ReferenceEqualityComparer.Instance);
     /// <summary>以帧地址为基址、加变量下标得到的地址：只在作为读写地址时不算逃逸。</summary>
@@ -70,7 +70,8 @@ public sealed class FrameModel
     private readonly Dictionary<CallSite, List<CallRange>> ranges = [];
     /// <summary>逃逸的帧地址与发生逃逸的语句：从那里开始，其他代码随时可以访问它。</summary>
     private readonly List<(long Offset, int? Size, Stmt Site)> escaped = [];
-    private readonly Dictionary<Block, HashSet<Block>> reachable = [];
+    private BlockGraph? graph;
+    private List<(int Block, int Index, long Start, long End)>? overwriting;
     /// <summary>正在收集用途的语句。</summary>
     private Stmt? site;
 
@@ -384,7 +385,7 @@ public sealed class FrameModel
         {
             var slot = target == UnknownOffset ? target : target + lane;
             changed |= Add(held, slot, values);
-            if (!writers.TryGetValue(slot, out var stores)) writers[slot] = stores = [];
+            if (!writers.TryGetValue(slot, out var stores)) writers[slot] = stores = new(WriterIdentity.Instance);
             changed |= stores.Add((store, lane));
         }
         return changed;
@@ -396,36 +397,195 @@ public sealed class FrameModel
     private IEnumerable<long> Held(long slot, Stmt? site)
     {
         if (!held.TryGetValue(slot, out var all)) return [];
-        if (site is null || !writers.TryGetValue(slot, out var stores)) return all;
-        return stores.Where(w => Reaches(w.Store, site, slot)).SelectMany(w => w.Store.Value.Width == 128 ? Lane(w.Store.Value, w.Lane) : Points(w.Store.Value)).ToArray();
+        if (site is null || !writers.ContainsKey(slot)) return all;
+        return Flow(slot).Reaching(site).SelectMany(Stored).ToArray();
     }
 
-    private bool Reaches(Store store, Stmt site, long slot)
+    /// <summary>写入存进槽里的帧地址。</summary>
+    private IEnumerable<long> Stored((Store Store, int Lane) writer) =>
+        writer.Store.Value.Width == 128 ? Lane(writer.Store.Value, writer.Lane) : Points(writer.Store.Value);
+
+    private sealed class WriterIdentity : IEqualityComparer<(Store Store, int Lane)>
     {
-        if (reaching.TryGetValue((store, site, slot), out var known)) return known;
-        var pending = new Stack<(Block Block, int End, bool Partial)>();
-        var visited = new HashSet<(Block, bool)>();
-        var (block, index) = positions[site];
-        var steps = 0;
-        pending.Push((block, index, false));
-        while (pending.TryPop(out var current))
+        public static readonly WriterIdentity Instance = new();
+        public bool Equals((Store Store, int Lane) x, (Store Store, int Lane) y) => ReferenceEquals(x.Store, y.Store) && x.Lane == y.Lane;
+        public int GetHashCode((Store Store, int Lane) writer) => HashCode.Combine(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(writer.Store), writer.Lane);
+    }
+
+    private BlockGraph Graph => graph ??= new(function);
+
+    /// <summary>槽的到达集；求指向关系的途中又发现新的写入时重新求。</summary>
+    private SlotFlow Flow(long slot)
+    {
+        var stores = writers[slot];
+        if (flows.TryGetValue(slot, out var known) && known.Count == stores.Count) return known;
+        overwriting ??= Overwriting().ToList();
+        return flows[slot] = new(this, [.. stores], overwriting.Where(o => o.Start <= slot && o.End >= slot + 8).Select(o => (o.Block, o.Index)));
+    }
+
+    /// <summary>
+    /// 把帧地址存进同一个槽的各条写入分别能到达哪里。沿控制流向前传播一次，得到每块入口处的到达集；读取点再看它所在块里先于它的写入。
+    /// 异常可能在块中任何一条语句处离开，其后的写入不一定执行过，因此沿异常边离开时，块内的写入都可能到达，也都不截断先前的写入。
+    /// </summary>
+    private sealed class SlotFlow
+    {
+        private readonly FrameModel model;
+        private readonly (Store Store, int Lane)[] stores;
+        /// <summary>各块中与这个槽有关的语句，按次序；Writer 为空表示只改写而不存入地址。</summary>
+        private readonly Dictionary<int, List<(int Index, int? Writer, bool Overwrites)>> events = [];
+        private readonly Dictionary<int, ulong[]> entry = [];
+
+        public SlotFlow(FrameModel model, (Store Store, int Lane)[] stores, IEnumerable<(int Block, int Index)> overwriting)
         {
-            var killed = false;
-            for (var i = current.End - 1; i >= 0 && !killed; i--)
+            this.model = model;
+            this.stores = stores;
+            var killed = overwriting.ToHashSet();
+            for (var i = 0; i < stores.Length; i++)
             {
-                if (++steps > ReachBudget) return reaching[(store, site, slot)] = true;
-                if (ReferenceEquals(current.Block.Statements[i], store)) return reaching[(store, site, slot)] = true;
-                // 异常可能在块中任何一条语句处离开，其后的写入不一定执行过。
-                killed = !current.Partial && Overwrites(current.Block.Statements[i], slot);
+                var (block, index) = model.positions[stores[i].Store];
+                var at = (model.Graph.IndexOf(block), index);
+                Events(at.Item1).Add((index, i, killed.Contains(at)));
             }
-            if (killed) continue;
-            foreach (var predecessor in current.Block.Predecessors)
+            foreach (var (block, index) in killed) Events(block).Add((index, null, true));
+            // 同一条语句先截断先前的写入，再存入自己的地址。
+            foreach (var list in events.Values) list.Sort((a, b) => a.Index != b.Index ? a.Index.CompareTo(b.Index) : (a.Writer is null ? -1 : a.Writer.Value).CompareTo(b.Writer is null ? -1 : b.Writer.Value));
+            var work = new Queue<int>(events.Keys);
+            while (work.TryDequeue(out var block))
             {
-                var partial = !predecessor.NormalSuccessors.Contains(current.Block);
-                if (visited.Add((predecessor, partial))) pending.Push((predecessor, predecessor.Statements.Count, partial));
+                var after = After(block, int.MaxValue);
+                ulong[]? interrupted = null;
+                foreach (var (next, exceptional) in model.Graph.Successors(block))
+                    if (Merge(next, exceptional ? interrupted ??= Interrupted(block) : after)) work.Enqueue(next);
             }
+
+            List<(int Index, int? Writer, bool Overwrites)> Events(int block) => events.TryGetValue(block, out var list) ? list : events[block] = [];
         }
-        return reaching[(store, site, slot)] = false;
+
+        public int Count => stores.Length;
+
+        /// <summary>执行到 site 之前，地址仍可能留在槽里的写入。</summary>
+        public IEnumerable<(Store Store, int Lane)> Reaching(Stmt site)
+        {
+            var (block, index) = model.positions[site];
+            var reaching = After(model.Graph.IndexOf(block), index);
+            for (var i = 0; i < stores.Length; i++)
+                if ((reaching[i >> 6] >> i & 1) != 0) yield return stores[i];
+        }
+
+        private ulong[] Before(int block) => entry.TryGetValue(block, out var known) ? [.. known] : new ulong[(stores.Length + 63) / 64];
+
+        private ulong[] After(int block, int end)
+        {
+            var set = Before(block);
+            if (!events.TryGetValue(block, out var list)) return set;
+            var index = -1;
+            foreach (var step in list)
+            {
+                if (step.Index >= end) break;
+                // 一条语句可以有两个分道存进同一个槽，只在第一次遇到时截断。
+                if (step.Overwrites && step.Index != index) Array.Clear(set);
+                index = step.Index;
+                if (step.Writer is { } writer) set[writer >> 6] |= 1UL << writer;
+            }
+            return set;
+        }
+
+        private ulong[] Interrupted(int block)
+        {
+            var set = Before(block);
+            foreach (var step in events.GetValueOrDefault(block) ?? [])
+                if (step.Writer is { } writer) set[writer >> 6] |= 1UL << writer;
+            return set;
+        }
+
+        private bool Merge(int block, ulong[] incoming)
+        {
+            if (!entry.TryGetValue(block, out var set)) entry[block] = set = new ulong[incoming.Length];
+            var changed = false;
+            for (var i = 0; i < set.Length; i++)
+            {
+                changed |= (incoming[i] & ~set[i]) != 0;
+                set[i] |= incoming[i];
+            }
+            return changed;
+        }
+    }
+
+    /// <summary>块的编号、后继与可达关系。同一个强连通分量里的块互相可达，可达集按分量共享。</summary>
+    private sealed class BlockGraph
+    {
+        private readonly Dictionary<Block, int> indices = [];
+        private readonly (int Block, bool Exceptional)[][] successors;
+        private int[]? component;
+        private ulong[][] reachable = [];
+
+        public BlockGraph(MachineFunction function)
+        {
+            foreach (var block in function.Blocks) indices[block] = indices.Count;
+            successors = [.. function.Blocks.Select(b => b.Successors.Distinct().Select(s => (indices[s], !b.NormalSuccessors.Contains(s))).ToArray())];
+        }
+
+        public int IndexOf(Block block) => indices[block];
+        public (int Block, bool Exceptional)[] Successors(int block) => successors[block];
+
+        /// <summary>从 from 离开之后可以再到达 to；from 等于 to 时要求它在回路上。</summary>
+        public bool Reaches(int from, int to)
+        {
+            if (component is null) Solve();
+            var target = component![to];
+            return (reachable[component[from]][target >> 6] >> target & 1) != 0;
+        }
+
+        /// <summary>分量按后继先于前驱的次序完成，完成时其后继分量的可达集都已求出。</summary>
+        private void Solve()
+        {
+            var count = successors.Length;
+            component = new int[count];
+            Array.Fill(component, -1);
+            var (order, low, open) = (new int[count], new int[count], new Stack<int>());
+            var (next, sets) = (0, new List<ulong[]>());
+            var walk = new Stack<(int Block, int Edge)>();
+            for (var root = 0; root < count; root++)
+            {
+                if (order[root] != 0) continue;
+                walk.Push((root, 0));
+                while (walk.TryPop(out var at))
+                {
+                    var (block, edge) = at;
+                    if (edge == 0)
+                    {
+                        order[block] = low[block] = ++next;
+                        open.Push(block);
+                    }
+                    else if (component[successors[block][edge - 1].Block] < 0) low[block] = Math.Min(low[block], low[successors[block][edge - 1].Block]);
+                    if (edge < successors[block].Length)
+                    {
+                        walk.Push((block, edge + 1));
+                        if (order[successors[block][edge].Block] == 0) walk.Push((successors[block][edge].Block, 0));
+                        continue;
+                    }
+                    if (low[block] != order[block]) continue;
+                    var members = new List<int>();
+                    int member;
+                    do
+                    {
+                        member = open.Pop();
+                        component[member] = sets.Count;
+                        members.Add(member);
+                    } while (member != block);
+                    var set = new ulong[count / 64 + 1];
+                    foreach (var (to, _) in members.SelectMany(m => successors[m]))
+                    {
+                        var reached = component[to];
+                        set[reached >> 6] |= 1UL << reached;
+                        if (reached == sets.Count) continue;
+                        for (var i = 0; i < set.Length; i++) set[i] |= sets[reached][i];
+                    }
+                    sets.Add(set);
+                }
+            }
+            reachable = [.. sets];
+        }
     }
 
     /// <summary>later 可以在 from 之后执行，包括经回边与异常边再次到达。</summary>
@@ -433,26 +593,26 @@ public sealed class FrameModel
     {
         // 建模之后换掉的语句不知道位置，按能到达处理。
         if (!positions.TryGetValue(from, out var origin) || !positions.TryGetValue(later, out var target)) return true;
-        var (start, end) = (origin.Block, target.Block);
-        if (start == end && target.Index > origin.Index) return true;
-        if (!reachable.TryGetValue(start, out var blocks))
-        {
-            reachable[start] = blocks = [];
-            var pending = new Stack<Block>(start.Successors);
-            while (pending.TryPop(out var block))
-                if (blocks.Add(block)) foreach (var successor in block.Successors) pending.Push(successor);
-        }
-        return blocks.Contains(end);
+        return origin.Block == target.Block && target.Index > origin.Index || Graph.Reaches(Graph.IndexOf(origin.Block), Graph.IndexOf(target.Block));
     }
 
-    /// <summary>语句完整改写 8 字节的槽：固定偏移的写入，或只写这段内存的调用（结果缓冲区）。</summary>
-    private bool Overwrites(Stmt statement, long slot) => statement switch
+    /// <summary>完整改写一段固定帧内存的语句与这段内存：固定偏移的写入，或只写这段内存的调用（结果缓冲区）。</summary>
+    private IEnumerable<(int Block, int Index, long Start, long End)> Overwriting()
     {
-        Store { Target: FrameAddress target } store => target.Offset <= slot && target.Offset + store.Value.Width / 8 >= slot + 8,
-        Call call => Enumerable.Range(0, call.Arguments.Length).Any(i => call.Arguments[i] is FrameAddress target && target.Offset <= slot
-            && calls.Argument(call, i) is { Access: MemoryAccess.Write, Retained: false, Size: var size } && target.Offset + size >= slot + 8),
-        _ => false,
-    };
+        foreach (var block in function.Blocks)
+            for (var i = 0; i < block.Statements.Count; i++)
+                switch (block.Statements[i])
+                {
+                    case Store { Target: FrameAddress target } store:
+                        yield return (Graph.IndexOf(block), i, target.Offset, target.Offset + store.Value.Width / 8);
+                        break;
+                    case Call call:
+                        for (var k = 0; k < call.Arguments.Length; k++)
+                            if (call.Arguments[k] is FrameAddress result && calls.Argument(call, k) is { Access: MemoryAccess.Write, Retained: false, Size: var size })
+                                yield return (Graph.IndexOf(block), i, result.Offset, result.Offset + size);
+                        break;
+                }
+    }
 
     /// <summary>128 位值第 lane 字节起的 64 位分道中可能的帧地址。</summary>
     private IEnumerable<long> Lane(Expr expression, int lane, Stmt? site = null) => expression switch
@@ -713,32 +873,44 @@ public sealed class FrameModel
     private void SolveEscapes()
     {
         var statements = function.Blocks.SelectMany(b => b.Statements).OfType<Call>().ToArray();
-        var leaked = new Dictionary<Stmt, HashSet<long>>(ReferenceEqualityComparer.Instance);
-        foreach (var (slot, stores) in writers)
+        var stored = writers.Where(w => w.Key != UnknownOffset).SelectMany(w => w.Value).Distinct(WriterIdentity.Instance)
+            .ToDictionary(w => w, w => Stored(w).Distinct().ToArray(), WriterIdentity.Instance);
+        // 从同一处逃逸、没有给出长度的地址都能访问到同一个上界，最低的一个已包括其余；入口 SP 以上与以下的上界不同，分开记。
+        var lowest = new Dictionary<Stmt, (long Below, long Above)>(ReferenceEqualityComparer.Instance);
+        foreach (var (slot, _) in writers)
             if (slot != UnknownOffset)
                 foreach (var observer in Observers(slot))
-                    foreach (var writer in stores)
-                        if (Reaches(writer.Store, observer, slot)) Leak(writer, observer);
-        // 逃逸的地址所指的槽里可能还有地址，逐条追到底。
+                    foreach (var writer in Flow(slot).Reaching(observer)) Leak(writer, observer);
+        // 逃逸的地址所指的槽里可能还有地址，逐条追到底。同一处看到同一个槽，结果相同，只追一次。
+        var followed = new Dictionary<Stmt, HashSet<long>>(ReferenceEqualityComparer.Instance);
         for (var next = 0; next < escaped.Count && !escapedAll; next++)
         {
             var (offset, size, from) = escaped[next];
+            if (!followed.TryGetValue(from, out var seen)) followed[from] = seen = [];
             foreach (var (slot, stores) in writers)
-                if (slot != UnknownOffset && Overlaps(offset, size, slot, 8))
-                    foreach (var writer in stores)
-                        if (Reaches(writer.Store, from, slot)) Leak(writer, from);
-                        else if (Follows(from, writer.Store)) Leak(writer, writer.Store);
+            {
+                if (slot == UnknownOffset || !Overlaps(offset, size, slot, 8) || !seen.Add(slot)) continue;
+                var reaching = Flow(slot).Reaching(from).ToHashSet(WriterIdentity.Instance);
+                foreach (var writer in stores)
+                    if (reaching.Contains(writer)) Leak(writer, from);
+                    else if (Follows(from, writer.Store)) Leak(writer, writer.Store);
+            }
         }
 
         void Leak((Store Store, int Lane) writer, Stmt at)
         {
-            foreach (var value in writer.Store.Value.Width == 128 ? Lane(writer.Store.Value, writer.Lane) : Points(writer.Store.Value))
-                if (value == UnknownOffset) escapedAll = true;
-                else
+            foreach (var value in stored[writer])
+            {
+                if (value == UnknownOffset)
                 {
-                    if (!leaked.TryGetValue(at, out var known)) leaked[at] = known = [];
-                    if (known.Add(value)) escaped.Add((value, null, at));
+                    escapedAll = true;
+                    continue;
                 }
+                var (below, above) = lowest.GetValueOrDefault(at, (long.MaxValue, long.MaxValue));
+                if (value >= (value < 0 ? below : above)) continue;
+                lowest[at] = value < 0 ? (value, above) : (below, value);
+                escaped.Add((value, null, at));
+            }
         }
 
         Stmt[] Observers(long slot) =>
