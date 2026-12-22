@@ -23,12 +23,15 @@ internal static class InvokerCallsPass
 
     private static Func<Call, bool> IsConstrainedCall(IdiomRewriter owner) => call => owner.HelperOf(call)?.Kind == HelperKind.ConstrainedCall;
 
-    /// <summary>直接调用的目标既不是登记的托管方法，也不是运行时 helper。</summary>
-    private static Func<Call, bool> Unnamed(IdiomRewriter owner) => call => call is { Kind: CallKind.Direct or CallKind.Tail, Target: Const target }
-        && owner.HelperOf(call) is null && !owner.facts.EntriesAt(target.Value).Any(e => e.Method is not null)
-        && owner.facts.AdjustorTargets.At(target.Value) is null && owner.facts.Unregistered.At(target.Value) is null;
+    /// <summary>
+    /// 直接调用的目标没有名字：既不是登记的托管方法，也没有认出是哪个运行时 helper（目录里只记下地址的 Unknown 不是名字）。
+    /// 有名字时为 null，否则给出目标在 helper 目录里有没有记录。
+    /// </summary>
+    private static Func<Call, bool?> Unnamed(IdiomRewriter owner) => call => call is { Kind: CallKind.Direct or CallKind.Tail, Target: Const target }
+        && owner.HelperOf(call) is var helper && helper is null or { Kind: HelperKind.Unknown } && !owner.facts.EntriesAt(target.Value).Any(e => e.Method is not null)
+        && owner.facts.AdjustorTargets.At(target.Value) is null && owner.facts.Unregistered.At(target.Value) is null ? helper is not null : null;
 
-    private static bool Run(MachineFunction function, IdiomRewriter.Defs defs, MethodRef? self, IManagedAbi abi, RuntimeStructLayout layout, Func<Call, bool> isConstrained, Func<Call, bool> unnamed,
+    private static bool Run(MachineFunction function, IdiomRewriter.Defs defs, MethodRef? self, IManagedAbi abi, RuntimeStructLayout layout, Func<Call, bool> isConstrained, Func<Call, bool?> unnamed,
         Action<string, ulong, string>? reject)
     {
         Dictionary<Variable, Call>? lookups = null;
@@ -41,7 +44,7 @@ internal static class InvokerCallsPass
                 Expr? Input(int register) => Actual(register) is { } input ? defs.Expand(input) : null;
                 Call? replacement = null;
                 // 约束类型在生成代码时已确定：直接调用实现方法，MethodInfo 位上是约束解析项（目标没有登记，由这一项指名）。
-                if (unnamed(call) && Constrained(call, defs, self, abi) is { } constrainedDirect)
+                if (unnamed(call) is { } listed && Constrained(call, defs, self, abi, listed) is { } constrainedDirect)
                 {
                     block.Statements[i] = call with { Op = new(OpKind.CallConstrained, constrainedDirect) };
                     return true;
@@ -101,16 +104,36 @@ internal static class InvokerCallsPass
         return false;
     }
 
-    /// <summary>某个实参是约束解析项，且该方法签名的 MethodInfo 正落在这个实参的寄存器上。</summary>
-    private static (TypeRef, MethodRef)? Constrained(Call call, IdiomRewriter.Defs defs, MethodRef? self, IManagedAbi abi)
+    /// <summary>
+    /// 某个实参是约束解析项，且该方法签名的 MethodInfo 正落在这个实参的寄存器上：调用的就是这一项指名的方法。
+    /// listed 指目标在运行时函数目录里有记录、只是没认出是哪个：它更可能真是一个运行时函数，要求接收者是约束类型的地址，
+    /// 签名要读的实参寄存器在调用处都有值；否则这一项只是留在寄存器里，不说明目标。
+    /// </summary>
+    private static (TypeRef, MethodRef)? Constrained(Call call, IdiomRewriter.Defs defs, MethodRef? self, IManagedAbi abi, bool listed)
     {
         for (var i = 0; i < call.Arguments.Length && i < call.Sources.Length; i++)
-            if (defs.Expand(call.Arguments[i]) is Symbol { Kind: SymbolKind.Constrained, Value: ValueTuple<TypeRef, MethodRef> constrained }
-                && abi.ConstrainedMachine(self is not null ? (TypeRef)GenericContext.Instantiate(constrained.Item1, self)! : constrained.Item1,
-                    self is not null ? (MethodRef)GenericContext.Instantiate(constrained.Item2, self)! : constrained.Item2) is { MethodInfo: { } info } signature
-                && info.Register == call.Sources[i] && !Unsized(signature))
+        {
+            if (defs.Expand(call.Arguments[i]) is not Symbol { Kind: SymbolKind.Constrained, Value: ValueTuple<TypeRef, MethodRef> constrained }) continue;
+            var constraint = self is not null ? (TypeRef)GenericContext.Instantiate(constrained.Item1, self)! : constrained.Item1;
+            if (abi.ConstrainedMachine(constraint, self is not null ? (MethodRef)GenericContext.Instantiate(constrained.Item2, self)! : constrained.Item2) is not { MethodInfo: { } info } signature
+                || info.Register != call.Sources[i] || Unsized(signature)) continue;
+            if (!listed) return constrained;
+            Expr? Passed(Storage register) => Array.IndexOf(call.Sources, register) is var at && at >= 0 && at < call.Arguments.Length ? defs.Expand(call.Arguments[at]) : null;
+            var registers = signature.Arguments.SelectMany(a => a.Pieces).Select(p => p.Register).Where(r => r.Bank is Bank.Gpr or Bank.Vec);
+            if (registers.All(r => Passed(r) is not (null or Unknown))
+                && signature.Arguments.FirstOrDefault(a => a.Index == -1) is { Pieces: [var receiver] } && Passed(receiver.Register) is { } address && Addresses(address, constraint, self, abi))
                 return constrained;
+        }
         return null;
+    }
+
+    /// <summary>值是约束类型的地址：帧内的存储、静态存储、对象或结构体里的字段，或类型恰为它的 ref 形参。读出的指针可能是对象引用，不算。</summary>
+    private static bool Addresses(Expr value, TypeRef constraint, MethodRef? self, IManagedAbi abi)
+    {
+        if (value is FrameAddress or Symbol { Kind: SymbolKind.StaticFields } or Binary { Op: BinOp.Add, Right: Const { Value: not 0 } }) return true;
+        var register = value switch { Use { Variable: { Version: 0, Storage: var entry } } => entry, Entry { Storage: var entry } => entry, _ => (Storage?)null };
+        return register is { } parameter && self is not null && abi.Machine(self, out _) is { } signature
+            && signature.Arguments.Any(a => a.Pieces is [var piece] && piece.Register == parameter && a.Type is ByRefRef { Element: var element } && element.Equals(constraint));
     }
 
     private static bool Unsized(MachineSignature signature) => signature.Indirections.Any(a => a.Size <= 0 && !SharedTypes.IsVariableSized(a.Type is ByRefRef byRef ? byRef.Element : a.Type));
