@@ -95,7 +95,6 @@ internal static class InternalCallAndHelperChecks
         HelperFingerprintCases(check);
         OutlinedInvokerInliningCases(check);
         SmallHelperExpansionCases(check);
-        NestedClosureSingleWriteTempCases(check);
         SplitArmInterfaceSlotZeroAndBridgeCases(check);
         StaticCrtImportAndExceptionHelperSymbolCases(check);
         ReadOnlyStringSectionCases(check);
@@ -602,13 +601,14 @@ internal static class InternalCallAndHelperChecks
             "反例：含全局数据引用、未知直接调用或已注册入口时不误内联");
     }
 
-<<<<<<< HEAD
     private static void SmallHelperExpansionCases(Assertions check)
     {
         var layout = RuntimeLayoutTable.Get(TargetAbi.Itanium);
         var x0 = Storage.Gpr(0);
         var x1 = Storage.Gpr(1);
         var x2 = Storage.Gpr(2);
+        var x3 = Storage.Gpr(3);
+        var x19 = Storage.Gpr(19);
         var sp = Arm64Machine.CreateConvention().StackPointer;
 
         const ulong caller = 0x1000;
@@ -616,50 +616,68 @@ internal static class InternalCallAndHelperChecks
         const ulong outerNested = 0x2100;
         const ulong innerNested = 0x2140;
         const ulong indirectStub = 0x2200;
+        const ulong indirectCallStub = 0x2220;
+        const ulong indirectTailStub = 0x2240;
         const ulong tooBig = 0x2300;
         const ulong selfRec = 0x2400;
         const ulong mutualA = 0x2500;
         const ulong mutualB = 0x2540;
         const ulong stackHelper = 0x2600;
         const ulong callerStack = 0x1100;
+        const ulong callerStack2 = 0x1140;
+        const ulong outerStack2 = 0x2640;
+        const ulong innerStack2 = 0x2680;
         const ulong chain0 = 0x2700;
         const ulong chain1 = 0x2720;
         const ulong chain2 = 0x2740;
         const ulong chain3 = 0x2760;
         const ulong chain4 = 0x2780;
         const ulong callerChain = 0x1200;
+        const ulong callerReg = 0x1300;
+        const ulong outerReg = 0x2800;
+        const ulong innerReg = 0x2840;
 
         var functions = new[]
         {
-            new CodeFunction(caller, caller + 36, CodeRegion.Managed, BoundaryEvidence.EhFrame),
+            new CodeFunction(caller, caller + 44, CodeRegion.Managed, BoundaryEvidence.EhFrame),
             new CodeFunction(callerStack, callerStack + 24, CodeRegion.Managed, BoundaryEvidence.EhFrame),
+            new CodeFunction(callerStack2, callerStack2 + 24, CodeRegion.Managed, BoundaryEvidence.EhFrame),
             new CodeFunction(callerChain, callerChain + 8, CodeRegion.Managed, BoundaryEvidence.EhFrame),
+            new CodeFunction(callerReg, callerReg + 12, CodeRegion.Managed, BoundaryEvidence.EhFrame),
             new CodeFunction(leafAdd, leafAdd + 8, CodeRegion.Runtime, BoundaryEvidence.Reference),
             new CodeFunction(outerNested, outerNested + 12, CodeRegion.Runtime, BoundaryEvidence.Reference),
             new CodeFunction(innerNested, innerNested + 8, CodeRegion.Runtime, BoundaryEvidence.Reference),
             new CodeFunction(indirectStub, indirectStub + 8, CodeRegion.Runtime, BoundaryEvidence.Reference),
+            new CodeFunction(indirectCallStub, indirectCallStub + 8, CodeRegion.Runtime, BoundaryEvidence.Reference),
+            new CodeFunction(indirectTailStub, indirectTailStub + 4, CodeRegion.Runtime, BoundaryEvidence.Reference),
             new CodeFunction(tooBig, tooBig + 100, CodeRegion.Runtime, BoundaryEvidence.Reference),
             new CodeFunction(selfRec, selfRec + 12, CodeRegion.Runtime, BoundaryEvidence.Reference),
             new CodeFunction(mutualA, mutualA + 12, CodeRegion.Runtime, BoundaryEvidence.Reference),
             new CodeFunction(mutualB, mutualB + 12, CodeRegion.Runtime, BoundaryEvidence.Reference),
-            new CodeFunction(stackHelper, stackHelper + 24, CodeRegion.Runtime, BoundaryEvidence.Reference),
+            new CodeFunction(stackHelper, stackHelper + 20, CodeRegion.Runtime, BoundaryEvidence.Reference),
+            new CodeFunction(outerStack2, outerStack2 + 20, CodeRegion.Runtime, BoundaryEvidence.Reference),
+            new CodeFunction(innerStack2, innerStack2 + 16, CodeRegion.Runtime, BoundaryEvidence.Reference),
             new CodeFunction(chain0, chain0 + 8, CodeRegion.Runtime, BoundaryEvidence.Reference),
             new CodeFunction(chain1, chain1 + 8, CodeRegion.Runtime, BoundaryEvidence.Reference),
             new CodeFunction(chain2, chain2 + 8, CodeRegion.Runtime, BoundaryEvidence.Reference),
             new CodeFunction(chain3, chain3 + 8, CodeRegion.Runtime, BoundaryEvidence.Reference),
             new CodeFunction(chain4, chain4 + 8, CodeRegion.Runtime, BoundaryEvidence.Reference),
+            new CodeFunction(outerReg, outerReg + 16, CodeRegion.Runtime, BoundaryEvidence.Reference),
+            new CodeFunction(innerReg, innerReg + 12, CodeRegion.Runtime, BoundaryEvidence.Reference),
         };
         var map = new StubCodeMap(MinimalImage(), [], functions);
         var program = new Dictionary<ulong, Stmt[]>
         {
-            // 调用点覆盖：可展开叶函数、嵌套两层、间接跳转、超上限、自递归、互递归
+            // 调用点覆盖：可展开叶函数、嵌套两层、间接跳转、间接调用、间接尾调、超上限、自递归、互递归
             [caller] = [new Call(caller, CallKind.Direct, Expr.C(leafAdd, 64))],
             [caller + 4] = [new Call(caller + 4, CallKind.Direct, Expr.C(outerNested, 64))],
             [caller + 8] = [new Call(caller + 8, CallKind.Direct, Expr.C(indirectStub, 64))],
             [caller + 12] = [new Call(caller + 12, CallKind.Direct, Expr.C(tooBig, 64))],
             [caller + 16] = [new Call(caller + 16, CallKind.Direct, Expr.C(selfRec, 64))],
             [caller + 20] = [new Call(caller + 20, CallKind.Direct, Expr.C(mutualA, 64))],
-            [caller + 24] = [new Return(caller + 24)],
+            [caller + 24] = [new Call(caller + 24, CallKind.Direct, Expr.C(indirectCallStub, 64))],
+            [caller + 28] = [new Call(caller + 28, CallKind.Direct, Expr.C(indirectTailStub, 64))],
+            [caller + 32] = [new Return(caller + 32)],
 
             [leafAdd] = [new Assign(leafAdd, x0, new Binary(BinOp.Add, new Read(x0, 64), new Read(x1, 64), 64))],
             [leafAdd + 4] = [new Return(leafAdd + 4)],
@@ -671,6 +689,12 @@ internal static class InternalCallAndHelperChecks
             [innerNested + 4] = [new Return(innerNested + 4)],
 
             [indirectStub] = [new IndirectJump(indirectStub, new Read(x0, 64)) { Targets = [indirectStub] }],
+            [indirectCallStub] =
+            [
+                new Call(indirectCallStub, CallKind.Indirect, new Read(x0, 64)),
+                new Return(indirectCallStub + 4),
+            ],
+            [indirectTailStub] = [new Call(indirectTailStub, CallKind.TailIndirect, new Read(x0, 64))],
             [tooBig] = [new Assign(tooBig, x0, Expr.C(1, 64))],
             [tooBig + 4] = [new Return(tooBig + 4)],
 
@@ -699,7 +723,7 @@ internal static class InternalCallAndHelperChecks
             [chain4] = [new Assign(chain4, x0, Expr.C(7, 64))],
             [chain4 + 4] = [new Return(chain4 + 4)],
 
-            // 栈帧隔离：调用方写 [sp + 0x10] = 42，被调方开辟私有帧并写 [sp - 0x20 + 0x10] = 99
+            // 单层栈帧隔离（被调不恢复 sp，不隔离时调用方返回后读到的槽偏移会被冲移 -0x20 与被调相撞）
             [callerStack] = [new Assign(callerStack, sp, new Binary(BinOp.Sub, new Read(sp, 64), Expr.C(0x40, 64), 64))],
             [callerStack + 4] = [new Store(callerStack + 4, new Binary(BinOp.Add, new Read(sp, 64), Expr.C(0x10, 64), 64), Expr.C(42, 64))],
             [callerStack + 8] = [new Call(callerStack + 8, CallKind.Direct, Expr.C(stackHelper, 64))],
@@ -710,8 +734,40 @@ internal static class InternalCallAndHelperChecks
             [stackHelper] = [new Assign(stackHelper, sp, new Binary(BinOp.Sub, new Read(sp, 64), Expr.C(0x20, 64), 64))],
             [stackHelper + 4] = [new Store(stackHelper + 4, new Binary(BinOp.Add, new Read(sp, 64), Expr.C(0x10, 64), 64), Expr.C(99, 64))],
             [stackHelper + 8] = [new Assign(stackHelper + 8, x0, new Load(new Binary(BinOp.Add, new Read(sp, 64), Expr.C(0x10, 64), 64), 64))],
-            [stackHelper + 12] = [new Assign(stackHelper + 12, sp, new Binary(BinOp.Add, new Read(sp, 64), Expr.C(0x20, 64), 64))],
-            [stackHelper + 16] = [new Return(stackHelper + 16)],
+            [stackHelper + 12] = [new Return(stackHelper + 12)],
+
+            // 两层嵌套栈帧隔离（外层与内层均不恢复 sp）
+            [callerStack2] = [new Assign(callerStack2, sp, new Binary(BinOp.Sub, new Read(sp, 64), Expr.C(0x40, 64), 64))],
+            [callerStack2 + 4] = [new Store(callerStack2 + 4, new Binary(BinOp.Add, new Read(sp, 64), Expr.C(0x10, 64), 64), Expr.C(11, 64))],
+            [callerStack2 + 8] = [new Call(callerStack2 + 8, CallKind.Direct, Expr.C(outerStack2, 64))],
+            [callerStack2 + 12] = [new Assign(callerStack2 + 12, x3, new Load(new Binary(BinOp.Add, new Read(sp, 64), Expr.C(0x10, 64), 64), 64))],
+            [callerStack2 + 16] = [new Assign(callerStack2 + 16, sp, new Binary(BinOp.Add, new Read(sp, 64), Expr.C(0x40, 64), 64))],
+            [callerStack2 + 20] = [new Return(callerStack2 + 20)],
+
+            [outerStack2] = [new Assign(outerStack2, sp, new Binary(BinOp.Sub, new Read(sp, 64), Expr.C(0x20, 64), 64))],
+            [outerStack2 + 4] = [new Store(outerStack2 + 4, new Binary(BinOp.Add, new Read(sp, 64), Expr.C(0x10, 64), 64), Expr.C(22, 64))],
+            [outerStack2 + 8] = [new Call(outerStack2 + 8, CallKind.Direct, Expr.C(innerStack2, 64))],
+            [outerStack2 + 12] = [new Assign(outerStack2 + 12, x2, new Load(new Binary(BinOp.Add, new Read(sp, 64), Expr.C(0x10, 64), 64), 64))],
+            [outerStack2 + 16] = [new Return(outerStack2 + 16)],
+
+            [innerStack2] = [new Assign(innerStack2, sp, new Binary(BinOp.Sub, new Read(sp, 64), Expr.C(0x20, 64), 64))],
+            [innerStack2 + 4] = [new Store(innerStack2 + 4, new Binary(BinOp.Add, new Read(sp, 64), Expr.C(0x10, 64), 64), Expr.C(33, 64))],
+            [innerStack2 + 8] = [new Assign(innerStack2 + 8, x0, new Load(new Binary(BinOp.Add, new Read(sp, 64), Expr.C(0x10, 64), 64), 64))],
+            [innerStack2 + 12] = [new Return(innerStack2 + 12)],
+
+            // 两层展开时保留寄存器初值：外层改写 x19=20 后调内层，内层改写 x19=30 前读取的 x19 必须是 20 而非最外层的 10
+            [callerReg] = [new Assign(callerReg, x19, Expr.C(10, 64))],
+            [callerReg + 4] = [new Call(callerReg + 4, CallKind.Direct, Expr.C(outerReg, 64))],
+            [callerReg + 8] = [new Return(callerReg + 8)],
+
+            [outerReg] = [new Assign(outerReg, x19, Expr.C(20, 64))],
+            [outerReg + 4] = [new Call(outerReg + 4, CallKind.Direct, Expr.C(innerReg, 64))],
+            [outerReg + 8] = [new Assign(outerReg + 8, x2, new Read(x19, 64))],
+            [outerReg + 12] = [new Return(outerReg + 12)],
+
+            [innerReg] = [new Assign(innerReg, x0, new Read(x19, 64))],
+            [innerReg + 4] = [new Assign(innerReg + 4, x19, Expr.C(30, 64))],
+            [innerReg + 8] = [new Return(innerReg + 8)],
         };
 
         var machine = new StubMachine(program);
@@ -737,17 +793,27 @@ internal static class InternalCallAndHelperChecks
         var lifter = new FunctionLifter(facts) { InlinesClosures = true };
 
         var lifted = lifter.Lift(caller, null, null, simplify: true, promoteFrameSlots: false);
-        var targets = lifted.Function.Blocks.SelectMany(b => b.Statements).OfType<Call>()
+        var allStmts = lifted.Function.Blocks.SelectMany(b => b.Statements).ToArray();
+        var targets = allStmts.OfType<Call>()
             .Select(c => (c.Target as Const)?.Value ?? 0).ToHashSet();
         check.True(lifted.Succeeded
             && !targets.Contains(leafAdd)
             && !targets.Contains(outerNested)
             && !targets.Contains(innerNested),
             "可展开的叶函数与两层嵌套小函数均已展开");
-        check.True(targets.Contains(indirectStub), "反例：带间接跳转的小函数不展开");
+        check.True(targets.Contains(indirectStub) && !allStmts.Any(s => s.Address == indirectStub),
+            "反例：带间接跳转的小函数不展开");
+        check.True(targets.Contains(indirectCallStub) && !allStmts.Any(s => s.Address == indirectCallStub),
+            "反例：带间接调用的小函数不展开");
+        check.True(targets.Contains(indirectTailStub) && !allStmts.Any(s => s.Address == indirectTailStub),
+            "反例：带间接尾调的小函数不展开");
         check.True(targets.Contains(tooBig), "反例：超过大小上限的小函数不展开");
-        check.True(targets.Contains(selfRec), "反例：自递归小函数不展开");
-        check.True(targets.Contains(mutualA), "反例：互递归小函数不展开");
+        check.True(targets.Contains(selfRec)
+            && !allStmts.Any(s => s.Address is selfRec or selfRec + 4 or selfRec + 8),
+            "反例：自递归小函数不展开（无内联块）");
+        check.True(targets.Contains(mutualA)
+            && !allStmts.Any(s => s.Address is mutualA or mutualA + 4 or mutualA + 8 or mutualB or mutualB + 4 or mutualB + 8),
+            "反例：互递归小函数不展开（无内联块）");
 
         var chainLifted = lifter.Lift(callerChain, null, null, simplify: true, promoteFrameSlots: false);
         var chainTargets = chainLifted.Function.Blocks.SelectMany(b => b.Statements).OfType<Call>()
@@ -760,120 +826,54 @@ internal static class InternalCallAndHelperChecks
         var stores = stackStmts.OfType<Store>().ToArray();
         var callerStore = stores.FirstOrDefault(s => s.Value is Const { Value: 42 });
         var calleeStore = stores.FirstOrDefault(s => s.Value is Const { Value: 99 });
+        var callerLoad = stackStmts.OfType<Define>().FirstOrDefault(d => d.Address == callerStack + 12);
         check.True(stackLifted.Succeeded
             && !stackCalls.Any(c => c.Target is Const t && t.Value == stackHelper)
             && callerStore?.Target is FrameAddress cf
             && calleeStore?.Target is FrameAddress sf
-            && cf.Offset != sf.Offset
+            && callerLoad?.Value is Load { Address: FrameAddress cl }
             && cf.Offset == -0x30
-            && sf.Offset == -0x50,
-            "被调方写了自己的私有栈帧，偏移与调用方帧槽互不相交且不破坏调用方的值");
-    }
+            && sf.Offset == -0x50
+            && cl.Offset == -0x30,
+            "单层非平衡栈帧隔离：被调写自己的私有帧，调用方同偏移槽读写均保持 -0x30");
 
-    private static void NestedClosureSingleWriteTempCases(Assertions check)
-    {
-        var layout = RuntimeLayoutTable.Get(TargetAbi.Itanium);
-        var convention = Arm64Machine.CreateConvention();
-        var x0 = convention.IntegerArguments[0];
-        var x19 = Storage.Gpr(19);
-        var sp = convention.StackPointer;
-        var tempSp = Storage.Temp(1024);
+        var stack2Lifted = lifter.Lift(callerStack2, new Binary(BinOp.Add, new Read(x2, 64), new Read(x3, 64), 64), null, simplify: true, promoteFrameSlots: false);
+        var stack2Stmts = stack2Lifted.Function.Blocks.SelectMany(b => b.Statements).ToArray();
+        var stack2Calls = stack2Stmts.OfType<Call>().ToArray();
+        var stores2 = stack2Stmts.OfType<Store>().ToArray();
+        var s1 = stores2.FirstOrDefault(s => s.Value is Const { Value: 11 });
+        var s2 = stores2.FirstOrDefault(s => s.Value is Const { Value: 22 });
+        var s3 = stores2.FirstOrDefault(s => s.Value is Const { Value: 33 });
+        var outerLoad2 = stack2Stmts.OfType<Define>().FirstOrDefault(d => d.Address == outerStack2 + 12);
+        var callerLoad2 = stack2Stmts.OfType<Define>().FirstOrDefault(d => d.Address == callerStack2 + 12);
+        check.True(stack2Lifted.Succeeded
+            && !stack2Calls.Any(c => c.Target is Const t && (t.Value == outerStack2 || t.Value == innerStack2))
+            && s1?.Target is FrameAddress f1
+            && s2?.Target is FrameAddress f2
+            && s3?.Target is FrameAddress f3
+            && outerLoad2?.Value is Load { Address: FrameAddress ol2 }
+            && callerLoad2?.Value is Load { Address: FrameAddress cl2 }
+            && f1.Offset == -0x30
+            && f2.Offset == -0x50
+            && f3.Offset == -0x70
+            && ol2.Offset == -0x50
+            && cl2.Offset == -0x30,
+            "两层嵌套非平衡栈帧隔离：三层帧槽各自独立且外层与调用方读回各自原偏移");
 
-        const ulong callerNested = 0x10000;
-        const ulong callerMultiWrite = 0x10100;
-        const ulong callerGpr = 0x10200;
-        const ulong outerClosure = 0x11000;
-        const ulong innerClosure = 0x11100;
-        const ulong helper = 0x12000;
-
-        var map = new StubCodeMap(null, null,
-            new CodeFunction(callerNested, callerNested + 0x10, CodeRegion.Managed, BoundaryEvidence.EhFrame),
-            new CodeFunction(callerMultiWrite, callerMultiWrite + 0x20, CodeRegion.Managed, BoundaryEvidence.EhFrame),
-            new CodeFunction(callerGpr, callerGpr + 0x20, CodeRegion.Managed, BoundaryEvidence.EhFrame),
-            new CodeFunction(outerClosure, outerClosure + 0x18, CodeRegion.Managed, BoundaryEvidence.EhFrame),
-            new CodeFunction(innerClosure, innerClosure + 0x10, CodeRegion.Managed, BoundaryEvidence.EhFrame),
-            new CodeFunction(helper, helper + 0x8, CodeRegion.Managed, BoundaryEvidence.EhFrame));
-
-        var program = new Dictionary<ulong, Stmt[]>
+        var regLifted = lifter.Lift(callerReg, new Read(x0, 64), null, simplify: true, promoteFrameSlots: false);
+        var regCalls = regLifted.Function.Blocks.SelectMany(b => b.Statements).OfType<Call>().ToArray();
+        var regReturn = regLifted.Function.Blocks.SelectMany(b => b.Statements).OfType<Return>().SingleOrDefault();
+        var regDefs = regLifted.Function.Blocks.SelectMany(b => b.Statements).OfType<Define>().ToDictionary(d => d.Target, d => d.Value);
+        Expr UnwrapDef(Expr e)
         {
-            [helper] = [new Return(helper)],
-            [innerClosure] =
-            [
-                new Store(innerClosure, new Read(x0, 64), Expr.C(1, 64)),
-                new Return(innerClosure + 4),
-            ],
-            [outerClosure] =
-            [
-                new Store(outerClosure, new Read(x0, 64), Expr.C(2, 64)),
-                new Call(outerClosure + 4, CallKind.Direct, Expr.C(helper, 64)),
-                new Assign(outerClosure + 8, x0, new Binary(BinOp.Add, new Read(sp, 64), Expr.C(8, 64), 64)),
-                new Call(outerClosure + 12, CallKind.Direct, Expr.C(innerClosure, 64)),
-                new Return(outerClosure + 16),
-            ],
-            [callerNested] =
-            [
-                new Assign(callerNested, x0, new Binary(BinOp.Sub, new Read(sp, 64), Expr.C(16, 64), 64)),
-                new Call(callerNested + 4, CallKind.Direct, Expr.C(outerClosure, 64)),
-                new Return(callerNested + 8),
-            ],
-            [callerMultiWrite] =
-            [
-                new Assign(callerMultiWrite, tempSp, new Binary(BinOp.Sub, new Read(sp, 64), Expr.C(8, 64), 64)),
-                new Assign(callerMultiWrite + 4, tempSp, new Binary(BinOp.Sub, new Read(tempSp, 64), Expr.C(16, 64), 64)),
-                new Call(callerMultiWrite + 8, CallKind.Direct, Expr.C(helper, 64)),
-                new Assign(callerMultiWrite + 12, x0, new Binary(BinOp.Add, new Read(tempSp, 64), Expr.C(8, 64), 64)),
-                new Call(callerMultiWrite + 16, CallKind.Direct, Expr.C(innerClosure, 64)),
-                new Return(callerMultiWrite + 20),
-            ],
-            [callerGpr] =
-            [
-                new Assign(callerGpr, x19, new Binary(BinOp.Sub, new Read(sp, 64), Expr.C(8, 64), 64)),
-                new Call(callerGpr + 4, CallKind.Direct, Expr.C(helper, 64)),
-                new Assign(callerGpr + 8, x0, new Binary(BinOp.Add, new Read(x19, 64), Expr.C(8, 64), 64)),
-                new Call(callerGpr + 12, CallKind.Direct, Expr.C(innerClosure, 64)),
-                new Return(callerGpr + 16),
-            ],
-        };
-
-        var machine = new StubMachine(program);
-        var model = new ProgramModel
-        {
-            Image = map.Image, MetadataVersion = 31, Assemblies = [], Types = [], Methods = [],
-            Fields = [], RuntimeTypes = [], MethodSpecs = [], FieldRefs = [], StringLiterals = [],
-            Code = new Dictionary<ulong, IReadOnlyList<CodeOwner>>(),
-        };
-        var facts = new BaseFacts
-        {
-            Model = model, Code = map, Machine = machine, RuntimeLayout = layout,
-            Abi = new ManagedAbi(new StubLayouts(), layout),
-            Helpers = HelperDirectory.Empty,
-            Registrations = new Registrations
-            {
-                CodeRegistration = 0, MetadataRegistration = 0, Entries = [],
-                ByAddress = new Dictionary<ulong, CodeEntry[]>(),
-                Rgctx = new Dictionary<(string, uint), RgctxEntry[]>(), MetadataUsageSlots = [],
-                TypePointers = new Dictionary<ulong, int>(), InvokerOf = new Dictionary<MethodDef, int>(),
-            },
-        };
-        var lifter = new FunctionLifter(facts) { InlinesClosures = true };
-
-        var nested = lifter.Lift(callerNested, null, null, simplify: true, promoteFrameSlots: false);
-        var nestedTargets = nested.Function.Blocks.SelectMany(b => b.Statements).OfType<Call>()
-            .Select(c => (c.Target as Const)?.Value ?? 0).ToHashSet();
-        check.True(nested.Succeeded && !nestedTargets.Contains(outerClosure) && !nestedTargets.Contains(innerClosure) && nestedTargets.Contains(helper),
-            "嵌套清理闭包中只写一次的重命名临时变量可越过调用，两层闭包全部展开");
-
-        var multi = lifter.Lift(callerMultiWrite, null, null, simplify: true, promoteFrameSlots: false);
-        var multiTargets = multi.Function.Blocks.SelectMany(b => b.Statements).OfType<Call>()
-            .Select(c => (c.Target as Const)?.Value ?? 0).ToHashSet();
-        check.True(multi.Succeeded && multiTargets.Contains(innerClosure),
-            "反例：回溯路上的重命名临时变量被写多次时不越过调用");
-
-        var gpr = lifter.Lift(callerGpr, null, null, simplify: true, promoteFrameSlots: false);
-        var gprTargets = gpr.Function.Blocks.SelectMany(b => b.Statements).OfType<Call>()
-            .Select(c => (c.Target as Const)?.Value ?? 0).ToHashSet();
-        check.True(gpr.Succeeded && gprTargets.Contains(innerClosure),
-            "反例：回溯路上的普通寄存器即使只写一次也不越过调用");
+            for (var i = 0; i < 8 && e is Use u && regDefs.TryGetValue(u.Variable, out var next); i++) e = next;
+            return e;
+        }
+        check.True(regLifted.Succeeded
+            && !regCalls.Any(c => c.Target is Const t && (t.Value == outerReg || t.Value == innerReg))
+            && regReturn?.Value is { } rv
+            && UnwrapDef(rv) is Const { Value: 20 },
+            "两层展开时内层改名的保留寄存器初值取外层改名后的当前值而非最外层调用方值");
     }
 
     private static void SplitArmInterfaceSlotZeroAndBridgeCases(Assertions check)

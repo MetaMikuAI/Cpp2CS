@@ -1393,7 +1393,6 @@ public sealed class SemanticHelperProvider : IHelperIdentityProvider, IHelperDir
     {
         inflateTarget = 0;
         if (map.RegionOf(address) != CodeRegion.Runtime || noReturn.IsNoReturn(address)) return false;
-        if (fn.Blocks.Count > 4) return false;
         if (AnyStatementMatches(fn, s => s is Store st && !IsStackAddress(st.Target))) return false;
         if (!ReturnsArg0OnAllExits(fn)) return false;
         var calls = AllCalls(fn).Where(c => !IsLandingPadCall(fn, c)).ToArray();
@@ -1457,7 +1456,7 @@ public sealed class SemanticHelperProvider : IHelperIdentityProvider, IHelperDir
     private bool IsThreadStaticDataHelper(ulong address, MachineFunction fn, out ulong lookupTarget)
     {
         lookupTarget = 0;
-        if (noReturn.IsNoReturn(address) || fn.Blocks.Count != 1) return false;
+        if (noReturn.IsNoReturn(address)) return false;
         if (AnyStatementMatches(fn, s => s is Store st && !IsStackAddress(st.Target))) return false;
         var calls = AllCalls(fn).Where(c => !IsLandingPadCall(fn, c)).ToArray();
         if (calls.Length != 1 || calls[0] is not { Kind: CallKind.Direct or CallKind.Tail, Target: Const next } call)
@@ -1520,8 +1519,11 @@ public sealed class SemanticHelperProvider : IHelperIdentityProvider, IHelperDir
                 return 0;
             if (Lift(cur) is not { } fn) return 0;
             var calls = AllCalls(fn).Where(c => !IsLandingPadCall(fn, c)).ToArray();
-            if (fn.Blocks.Count == 1 && calls is [{ Kind: CallKind.Tail, Target: Const next }] && map.At(next.Value)?.Region != CodeRegion.Plt)
+            if (fn.Blocks.Count == 1 && calls is [{ Kind: CallKind.Tail, Target: Const next } tail] && map.At(next.Value)?.Region != CodeRegion.Plt)
             {
+                var tdefs = CollectDefines(fn);
+                if (tail.Arguments.Length < 1 || ArgIndex(UnwrapDefines(tail.Arguments[0], tdefs, 6)) != 0)
+                    return 0;
                 cur = next.Value;
                 continue;
             }

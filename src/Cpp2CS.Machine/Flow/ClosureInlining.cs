@@ -31,6 +31,7 @@ internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosur
     {
         var depth = new Dictionary<Block, int>();
         var ancestors = new Dictionary<Block, (Block? Parent, ulong Function)>();
+        var env = new Dictionary<Block, Dictionary<Storage, Storage>>();
         var added = 0;
         var changed = false;
         var work = new Stack<Block>(function.Blocks);
@@ -51,14 +52,15 @@ internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosur
             bool Candidate(Stmt statement) => statement is Call { Kind: CallKind.Direct or CallKind.Tail, DoesNotReturn: false, Target: Const target }
                 && !InAncestors(block, target.Value) && (isOutlined(target.Value) || isClosure(target.Value));
             var index = block.Statements.FindIndex(Candidate);
-            while (index >= 0 && !isOutlined(((Const)((Call)block.Statements[index]).Target).Value) && !StackAddressInFirstArgument(function, block, index))
+            while (index >= 0 && !isOutlined(((Const)((Call)block.Statements[index]).Target).Value) && !StackAddressInFirstArgument(block, index))
                 index = block.Statements.FindIndex(index + 1, Candidate);
             if (index < 0) continue;
             var call = (Call)block.Statements[index];
             var calleeAddress = ((Const)call.Target).Value;
             var callee = cfg.Build(calleeAddress);
             if (callee.Problems.Count > 0) continue;
-            var (blocks, continuation) = Inline(block, index, callee);
+            env.TryGetValue(block, out var outerRenamed);
+            var (blocks, continuation, innerEnv) = Inline(block, index, callee, outerRenamed);
             added += blocks.Count;
             changed = true;
             function.Blocks.AddRange(blocks);
@@ -67,12 +69,14 @@ internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosur
                 function.Blocks.Add(continuation);
                 depth[continuation] = level;
                 if (ancestors.TryGetValue(block, out var parentEntry)) ancestors[continuation] = parentEntry;
+                if (outerRenamed is not null) env[continuation] = outerRenamed;
                 work.Push(continuation);
             }
             foreach (var clone in blocks)
             {
                 depth[clone] = level + 1;
                 ancestors[clone] = (block, calleeAddress);
+                if (innerEnv.Count > 0) env[clone] = innerEnv;
                 work.Push(clone);
             }
         }
@@ -80,7 +84,7 @@ internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosur
     }
 
     /// <summary>调用时第一个实参是栈地址：调用之前最近一次写入它的是 SP 或帧指针加常量（可经同块的另一个寄存器）。沿唯一前驱回溯，遇到调用为止。</summary>
-    private bool StackAddressInFirstArgument(MachineFunction function, Block block, int call)
+    private bool StackAddressInFirstArgument(Block block, int call)
     {
         var at = block;
         var end = call;
@@ -89,7 +93,7 @@ internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosur
             for (var i = end - 1; i >= 0; i--)
             {
                 if (at.Statements[i] is Call) return false;
-                if (at.Statements[i] is Assign assign && assign.Target == firstArgument) return IsStackAddress(function, assign.Value, at, i);
+                if (at.Statements[i] is Assign assign && assign.Target == firstArgument) return IsStackAddress(assign.Value, at, i);
             }
             if (at.Predecessors is not [var predecessor]) return false;
             at = predecessor;
@@ -98,54 +102,28 @@ internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosur
         return false;
     }
 
-    private bool IsStackAddress(MachineFunction function, Expr value, Block block, int before, int depth = 0) => depth <= 16 && value switch
+    private bool IsStackAddress(Expr value, Block block, int before) => value switch
     {
         FrameAddress => true,
         Read { Storage: var storage } when storage == stackPointer || storage == framePointer => true,
-        Read { Storage: var storage } => Definition(storage, block, before, IsSingleWriteRenamedTemp(function, storage)) is var (source, defBlock, at)
-            && IsStackAddress(function, source, defBlock, at, depth + 1),
-        Binary { Op: BinOp.Add or BinOp.Sub, Right: Const } binary => IsStackAddress(function, binary.Left, block, before, depth + 1),
+        Read { Storage: var storage } => Definition(storage, block, before) is var (source, at) && IsStackAddress(source, block, at),
+        Binary { Op: BinOp.Add or BinOp.Sub, Right: Const } binary => IsStackAddress(binary.Left, block, before),
         _ => false,
     };
 
-    private static bool IsSingleWriteRenamedTemp(MachineFunction function, Storage storage)
-    {
-        if (storage.Bank != Bank.Temp || storage.Index < FirstTemporary) return false;
-        var writes = 0;
-        foreach (var block in function.Blocks)
-            foreach (var statement in block.Statements)
-            {
-                if (statement is Assign assign && assign.Target == storage && ++writes > 1) return false;
-                if (statement is Call call && call.Results.Contains(storage)) return false;
-            }
-        return writes == 1;
-    }
-
-    /// <summary>同块内 before 之前对存储的最近一次写入；仅展开重命名产生的只写一次临时变量可越过调用并在前驱块中查找。</summary>
-    private static (Expr Value, Block Block, int Index)? Definition(Storage storage, Block block, int before, bool canCrossCalls)
+    /// <summary>同块内 before 之前对存储的最近一次写入；其间有调用时不成立。</summary>
+    private static (Expr Value, int Index)? Definition(Storage storage, Block block, int before)
     {
         for (var i = before - 1; i >= 0; i--)
         {
-            if (!canCrossCalls && block.Statements[i] is Call) return null;
-            if (block.Statements[i] is Assign assign && assign.Target == storage) return (assign.Value, block, i);
-        }
-        if (!canCrossCalls) return null;
-        var visited = new HashSet<Block> { block };
-        var pending = new Stack<Block>(block.Predecessors);
-        while (pending.TryPop(out var current))
-        {
-            if (!visited.Add(current)) continue;
-            for (var i = current.Statements.Count - 1; i >= 0; i--)
-                if (current.Statements[i] is Assign assign && assign.Target == storage)
-                    return (assign.Value, current, i);
-            foreach (var predecessor in current.Predecessors)
-                pending.Push(predecessor);
+            if (block.Statements[i] is Call) return null;
+            if (block.Statements[i] is Assign assign && assign.Target == storage) return (assign.Value, i);
         }
         return null;
     }
 
-    /// <summary>把 block 中 index 处的调用换成 callee 的一份副本。返回新块与调用之后的续接块（尾调用时无续接块）。</summary>
-    private (List<Block> Blocks, Block? Continuation) Inline(Block block, int index, MachineFunction callee)
+    /// <summary>把 block 中 index 处的调用换成 callee 的一份副本。返回新块、调用之后的续接块（尾调用时无续接块）以及新块内的寄存器改名表。</summary>
+    private (List<Block> Blocks, Block? Continuation, Dictionary<Storage, Storage> Environment) Inline(Block block, int index, MachineFunction callee, IReadOnlyDictionary<Storage, Storage>? outerRenamed)
     {
         var call = (Call)block.Statements[index];
         var isTail = call.Kind == CallKind.Tail;
@@ -175,14 +153,18 @@ internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosur
         var renamed = callee.Blocks.SelectMany(b => b.Statements).OfType<Assign>().Select(a => a.Target).Where(t => t == stackPointer || preserved.Contains(t))
             .Concat(readsStack ? [stackPointer] : Array.Empty<Storage>())
             .Distinct().ToDictionary(t => t, _ => Storage.Temp(temporaries++));
+        var innerEnv = outerRenamed is null ? new Dictionary<Storage, Storage>() : new Dictionary<Storage, Storage>(outerRenamed);
         foreach (var (register, temporary) in renamed)
         {
             Expr initial = register == stackPointer && call.StackPointer is { } callSp
                 ? callSp
-                : new Read(register, register.Width);
+                : outerRenamed is not null && outerRenamed.TryGetValue(register, out var outerTemp)
+                    ? new Read(outerTemp, register.Width)
+                    : new Read(register, register.Width);
             if (register == stackPointer && adjustCallSp)
                 initial = Fold.Binary(BinOp.Sub, initial, Expr.C((ulong)returnAddressSize, register.Width), register.Width);
             block.Statements.Add(new Assign(call.Address, temporary, initial));
+            innerEnv[register] = temporary;
         }
         var movesStack = renamed.TryGetValue(stackPointer, out var stack);
         Stmt Rename(Stmt statement)
@@ -265,7 +247,7 @@ internal sealed class ClosureInlining(CfgBuilder cfg, Func<ulong, bool> isClosur
         }
 
         Link(block, clones[callee.EntryBlock]);
-        return (created, continuation);
+        return (created, continuation, innerEnv);
     }
 
     private static Block Append(Block block, Call call)

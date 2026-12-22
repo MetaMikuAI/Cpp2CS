@@ -380,7 +380,9 @@ internal static class SemanticHelperProviderChecks
         // ThreadStaticData 反例1：0x3020 尾调写非栈内存的 0x3030
         // ThreadStaticData 反例2：0x3040 读错偏移（ClassThreadStaticFieldsOffset - 4）
         // ThreadStaticData 反例3：0x3050 尾调未拆分高低 16 位的 0x3060（v29 形态）
+        // ThreadStaticData 反例4：0x3070 尾调修改第一个实参的跳板 0x3080 -> 0x3010
         // InitMethodRgctx 正例：0x3100 调 0x3110 并返回 arg0；0x3110 判 [arg0 + MethodRgctxData] == 0 且读 [arg0 + MethodGenericMethod]
+        // InitMethodRgctx 正例2（多块包装）：0x3170 含 5 个块仍调用 0x3110 并返回 arg0
         // InitMethodRgctx 反例1：0x3120 调未读 MethodGenericMethod 的 0x3130
         // InitMethodRgctx 反例2：0x3140 不返回 arg0
         // InitMethodRgctx 反例3：0x3150 调读 ClassInitializationExceptionGCHandle 的 0x3160
@@ -435,6 +437,25 @@ internal static class SemanticHelperProviderChecks
                 new Assign(0x3068, Storage.Temp(1), new Load(new Binary(BinOp.Add, new Read(ret, 64), Expr.C(0x10, 64), 64), 64)),
                 new Assign(0x306a, ret, new Load(new Binary(BinOp.Add, new Read(Storage.Temp(1), 64), new Binary(BinOp.Shl, new Read(Storage.Temp(0), 64), Expr.C(3, 64), 64), 64), 64)),
                 new Return(0x306c),
+            ],
+            [0x3070] =
+            [
+                new Assign(0x3070, arg0, new Load(new Binary(BinOp.Add, new Read(arg0, 64), Expr.C((ulong)layout.ClassThreadStaticFieldsOffset, 64), 64), 32)),
+                new Call(0x3074, CallKind.Tail, Expr.C(0x3080, 64)),
+            ],
+            [0x3080] =
+            [
+                new Assign(0x3080, arg0, new Binary(BinOp.Add, new Read(arg0, 32), Expr.C(4, 32), 32)),
+                new Call(0x3084, CallKind.Tail, Expr.C(0x3010, 64)),
+            ],
+            [0x3090] =
+            [
+                new Assign(0x3090, arg0, new Load(new Binary(BinOp.Add, new Read(arg0, 64), Expr.C((ulong)layout.ClassThreadStaticFieldsOffset, 64), 64), 32)),
+                new Jump(0x3094, 0x3098),
+            ],
+            [0x3098] =
+            [
+                new Call(0x3098, CallKind.Tail, Expr.C(0x3010, 64)),
             ],
             [0x3100] =
             [
@@ -491,19 +512,38 @@ internal static class SemanticHelperProviderChecks
             ],
             [0x3164] = [new Assign(0x3164, ret, new Read(Storage.Temp(2), 64)), new Return(0x3166)],
             [0x316c] = [new Assign(0x316c, ret, new Read(Storage.Temp(1), 64)), new Return(0x316e)],
+            [0x3170] =
+            [
+                new Assign(0x3170, saved, new Read(arg0, 64)),
+                new Branch(0x3170, new Compare(Cond.Eq, new Read(arg0, 64), Expr.C(0, 64)), 0x3174, 0x3178),
+            ],
+            [0x3174] = [new Jump(0x3174, 0x317c)],
+            [0x3178] = [new Jump(0x3178, 0x317c)],
+            [0x317c] =
+            [
+                new Call(0x317c, CallKind.Direct, Expr.C(0x3110, 64)),
+                new Jump(0x3180, 0x3184),
+            ],
+            [0x3184] =
+            [
+                new Assign(0x3184, ret, new Read(saved, 64)),
+                new Return(0x3186),
+            ],
         };
 
         var map = new StubCodeMap(image,
             new CodeFunction(0x31f0, 0x31f4, CodeRegion.Plt, BoundaryEvidence.EhFrame) { Import = "pthread_getspecific" },
             Fn(0x3000, 0x3008), Fn(0x3010, 0x3020), Fn(0x3020, 0x3028), Fn(0x3030, 0x3040),
             Fn(0x3040, 0x3048), Fn(0x3050, 0x3058), Fn(0x3060, 0x3070),
+            Fn(0x3070, 0x3078), Fn(0x3080, 0x3088), Fn(0x3090, 0x30a0),
             new CodeFunction(0x3100, 0x310c, CodeRegion.Runtime, BoundaryEvidence.EhFrame),
             Fn(0x3110, 0x3120),
             new CodeFunction(0x3120, 0x312c, CodeRegion.Runtime, BoundaryEvidence.EhFrame),
             Fn(0x3130, 0x3140),
             new CodeFunction(0x3140, 0x314c, CodeRegion.Runtime, BoundaryEvidence.EhFrame),
             new CodeFunction(0x3150, 0x315c, CodeRegion.Runtime, BoundaryEvidence.EhFrame),
-            Fn(0x3160, 0x3170));
+            Fn(0x3160, 0x3170),
+            new CodeFunction(0x3170, 0x318c, CodeRegion.Runtime, BoundaryEvidence.EhFrame));
 
         var provider = SemanticHelperProvider.Identify(
             new StubX64Machine(image, program),
@@ -511,8 +551,8 @@ internal static class SemanticHelperProviderChecks
             new EmptyScan(map),
             new Dictionary<ulong, int>
             {
-                [0x3000] = 5, [0x3020] = 1, [0x3040] = 1, [0x3050] = 1,
-                [0x3100] = 5, [0x3120] = 1, [0x3140] = 1, [0x3150] = 1,
+                [0x3000] = 5, [0x3020] = 1, [0x3040] = 1, [0x3050] = 1, [0x3070] = 1, [0x3090] = 1,
+                [0x3100] = 5, [0x3120] = 1, [0x3140] = 1, [0x3150] = 1, [0x3170] = 1,
             },
             new Dictionary<ulong, int>(),
             layout);
@@ -525,6 +565,10 @@ internal static class SemanticHelperProviderChecks
             "反例：读取错偏移时不识别为 ThreadStaticData");
         check.True(provider.At(0x3050) is { Kind: HelperKind.Unknown },
             "反例：未按高低 16 位拆分索引（v29 形态）时不识别为 ThreadStaticData");
+        check.True(provider.At(0x3070) is { Kind: HelperKind.Unknown },
+            "反例：中间尾跳板修改第一个实参时不识别为 ThreadStaticData");
+        check.True(provider.At(0x3090) is { Kind: HelperKind.ThreadStaticData },
+            "正例：多块包装函数仍识别为 ThreadStaticData");
         check.True(provider.At(0x3100) is { Kind: HelperKind.InitMethodRgctx },
             "正例：调用校验 MethodRgctxData 且读取 MethodGenericMethod 的初始化函数并返回 arg0 识别为 InitMethodRgctx");
         check.True(provider.At(0x3120) is { Kind: HelperKind.Unknown },
@@ -533,6 +577,8 @@ internal static class SemanticHelperProviderChecks
             "反例：外层包装未返回 arg0 时不识别为 InitMethodRgctx");
         check.True(provider.At(0x3150) is { Kind: HelperKind.Unknown },
             "反例：被调函数读取 ClassInitializationExceptionGCHandle 时不识别为 InitMethodRgctx");
+        check.True(provider.At(0x3170) is { Kind: HelperKind.InitMethodRgctx },
+            "正例：超过 4 个块的包装函数仍识别为 InitMethodRgctx");
     }
 
     private static void LeafAndAtomicReferenceCases(Assertions check)

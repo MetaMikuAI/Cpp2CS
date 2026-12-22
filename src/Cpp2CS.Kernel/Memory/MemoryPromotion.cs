@@ -464,7 +464,7 @@ internal sealed class MemoryPromotion
                     case Define define:
                         if (define.Value is Use { Variable: var uv, Width: var uw } && uv == current)
                         {
-                            if (repLow == 0 && uw <= repHigh) break;
+                            if (uw > 0 && repLow == 0 && uw <= repHigh) break;
                             if (uw == current.Width && uw == define.Target.Width)
                             {
                                 if (visited.Add(define.Target)) pending.Push(define.Target);
@@ -489,11 +489,11 @@ internal sealed class MemoryPromotion
     private static bool OnlyReplacedOccurrences(Expr expression, Variable variable, int repLow, int repHigh) => expression switch
     {
         Extract { Operand: Use { Variable: var uv } } extract when uv == variable =>
-            extract.Low >= repLow && extract.Low + extract.Width <= repHigh,
+            extract.Width > 0 && extract.Low >= repLow && extract.Low + extract.Width <= repHigh,
         Ir.Convert { Kind: ConvKind.Truncate, Operand: Use { Variable: var uv } } truncate when uv == variable =>
-            repLow == 0 && truncate.Width <= repHigh,
+            truncate.Width > 0 && repLow == 0 && truncate.Width <= repHigh,
         Use { Variable: var uv } use when uv == variable =>
-            repLow == 0 && use.Width <= repHigh,
+            use.Width > 0 && repLow == 0 && use.Width <= repHigh,
         _ => ExprMap.Children(expression).All(child => OnlyReplacedOccurrences(child, variable, repLow, repHigh)),
     };
 
