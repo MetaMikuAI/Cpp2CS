@@ -261,16 +261,17 @@ internal sealed class MemoryPromotion
             {
                 if (ResolveRaw(store.Target) != (LocalSpace.Frame, slotOffset)) continue;
                 if (observations.Any(r => r.Start < slotOffset + 8 && slotOffset < r.End
-                    && MayObserve(r.Block, r.Index, slotOffset, store))) continue;
+                    && MayObserve(r.Block, r.Index, Math.Max(r.Start, slotOffset), Math.Min(r.End, slotOffset + 8), store))) continue;
                 coveredPointerStores.Add(store);
             }
         }
 
         CoverPrivateSpills(frameModel);
 
-        bool MayObserve(Block block, int index, long slot, Store store)
+        // 只问观察点实际读到的字节：同一栈槽在别处只传一字节的值时，那里的写入也只有一字节，按整槽问会当成部分覆盖。
+        bool MayObserve(Block block, int index, long start, long end, Store store)
         {
-            var reach = frameModel.Reach(block, index, slot, 8);
+            var reach = frameModel.Reach(block, index, start, (int)(end - start));
             return reach.Exhausted || reach.Clobber is not null || reach.Stores.Contains(store) || reach.Stores.Any(s => ResolveRaw(s.Target) is null);
         }
     }

@@ -1040,6 +1040,22 @@ internal static class ContractChecks
         check.True(!Reused(64, readViaRegister: true), "经寄存器间接读到栈槽中的旧指针时保留逃逸");
         check.True(Reused(64, readViaRegister: true, after: true), "完整覆盖后的间接读不能观察旧指针");
 
+        // 第二次调用在同一栈槽只传一个窄值：写入和读取都窄于指针。
+        bool Narrowed(int overwrite, int read)
+        {
+            var reused = MakeCaller(leakSlot: false);
+            var statements = reused.EntryBlock.Statements;
+            var narrow = new MachineSignature(
+                [new MachineValue(0, int32Ref, Transfer.Value, [new(Storage.Slot(40, read), read, 0)], read / 8, MemoryAccess.Read)], null, null, 48);
+            if (overwrite > 0) statements.Insert(statements.Count - 1, new Store(9, new FrameAddress(-48), Expr.C(0, overwrite)));
+            statements.Insert(statements.Count - 1, new Call(11, CallKind.Direct, Expr.C(0x6200, 64)) { StackPointer = new FrameAddress(-88) });
+            var result = MemoryPromotion.Run(reused, callerSig, c => c.Address == 11 ? new(c, [], narrow) : shapes.Of(c),
+                winAbi, callModel, winAbi.Convention.StackPointer);
+            return result.TryGet(out var cells, out _) && cells.Find(LocalSpace.Frame, -16, 4) is { Promoted: true };
+        }
+        check.True(Narrowed(8, 8) && Narrowed(32, 8) && Narrowed(32, 32), "同一栈槽另传窄值：读到的字节都已覆盖，原指针不逃逸");
+        check.True(!Narrowed(8, 32) && !Narrowed(0, 8), "反例：窄值的读取超出覆盖的字节，或没有覆盖时保留逃逸");
+
         var leaked = MakeCaller(leakSlot: true);
         var leakedResult = MemoryPromotion.Run(leaked, callerSig, shapes.Of, winAbi, callModel, winAbi.Convention.StackPointer);
         check.True(leakedResult.TryGet(out var leakedLayout, out _) && leakedLayout!.Find(LocalSpace.Frame, -16, 4) is { Promoted: false },
