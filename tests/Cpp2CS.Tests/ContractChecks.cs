@@ -101,6 +101,7 @@ internal static class ContractChecks
         SourceProjectLegalityChecks.Run(check);
         UnregisteredObservationChecks.Run(check);
         MethodGuardChecks.Run(check);
+        ConditionalAddressChecks.Run(check);
         return check.Finish("平台合同");
     }
 

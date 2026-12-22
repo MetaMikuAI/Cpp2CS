@@ -22,6 +22,9 @@ internal sealed class IdiomState(IdiomRewriter owner, MachineFunction function)
     internal readonly Dictionary<Variable, UsageSlot[]> slotValuePhis = new();
     internal NameSupply? Names;
     internal Defs defs = new(function, owner.facts.RuntimeLayout);
+    /// <summary>按登记签名与调用结果查表达式的类型，用到时才计算；求函数形状时没有。</summary>
+    internal Lazy<Func<Expr, TypeRef?>>? ReceiverTypes() => owner.WithoutSignatures ? null : new(() => DelegateCallNormalizer.TypeQuery(facts, function));
+
     internal readonly bool recording = owner.RecordFilter?.Invoke(function.Entry) ?? true;
     /// <summary>函数自身的托管所有者与其 MethodInfo* 入口位置（共享泛型代码由此取自身的 RGCTX）。</summary>
     internal MethodRef? self;

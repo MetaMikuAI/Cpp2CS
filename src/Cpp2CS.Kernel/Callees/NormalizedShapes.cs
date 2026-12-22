@@ -13,8 +13,13 @@ namespace Cpp2CS.Kernel.Callees;
 /// 不计没有人读的寄存器保存，以及不带信息的隐藏 MethodInfo 实参。其余的常量、偏移、类型、字段、调用目标、泛型实例与返回值都保留。
 /// 返回值写在哪些寄存器里由签名给出，机器码本身看不出来，因此按给定的返回位置求形状：漏掉它时，只差返回值的两个方法（如相等与不等）会同形。
 /// </summary>
-internal sealed class NormalizedShapes(BaseFacts facts, FunctionLifter lifter, IdiomRewriter rewriter)
+internal sealed class NormalizedShapes(BaseFacts facts, FunctionLifter lifter)
 {
+    private readonly IdiomRewriter rewriter = Rewriter(facts);
+
+    /// <summary>求形状用的改写器：副本的入口没有登记签名，两边都不做要靠签名的改写。</summary>
+    internal static IdiomRewriter Rewriter(BaseFacts facts) => new(facts) { RecordFilter = _ => false, WithoutSignatures = true };
+
     private readonly Dictionary<(ulong Entry, string Returned), string?> known = [];
 
     public string? Of(ulong entry, IReadOnlyList<(Storage Register, int Width, int Offset)> returned)

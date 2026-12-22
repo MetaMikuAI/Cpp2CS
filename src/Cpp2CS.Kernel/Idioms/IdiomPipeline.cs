@@ -68,7 +68,7 @@ internal static class IdiomPipeline
         new("phi.class-allocations", s => ClassPhiAllocations.Run(s.function,
             address => s.facts.EntriesAt(address).Any(e => e.Method is { Method: { Name: ".ctor", IsStatic: false, Parameters.Count: 0 } }), s.Fresh)),
         new("allocations.merged", s => MergedAllocationNormalizer.Run(s.function, s.facts)),
-        new("select.address-loads", s => SelectedAddressLoads.Run(s.function)),
+        new("select.address-loads", s => SelectedAddressLoads.Run(s.function, s.ReceiverTypes())),
         new("division.constant", s => ConstantDivisionNormalizer.Run(s.function)),
         new("phi.flags", s => s.FlagPhiConditions()),
     ];

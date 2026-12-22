@@ -116,6 +116,8 @@ public sealed class IdiomRewriter(ProgramFacts facts)
     public bool AuditRawManagedThrows { get; init; }
     /// <summary>恢复托管调用时清理未用输入的残值；事实推断仍保留原始调用参数。</summary>
     public bool RecoverUnusedInputs { get; init; }
+    /// <summary>不做要靠登记签名给接收者定类型的改写。求函数形状时用：副本的入口没有登记签名，同一份代码两边会改写得不一样。</summary>
+    public bool WithoutSignatures { get; init; }
 
     public IdiomResult Run(MachineFunction function)
     {

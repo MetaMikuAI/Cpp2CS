@@ -86,7 +86,7 @@ public static partial class UnregisteredInference
                     if (!registeredByReferences.TryGetValue(references, out var bucket)) registeredByReferences[references] = bucket = [];
                     bucket.Add(candidate.Start);
                 }
-                normalizedShapes = new(facts, new FunctionLifter(facts), new IdiomRewriter(facts) { RecordFilter = _ => false });
+                normalizedShapes = new(facts, new FunctionLifter(facts));
             }
             if (References(facts.Code.EntryIndex(function.Start)) is not { Length: > 0 } key || !registeredByReferences.TryGetValue(key, out var candidates)) return null;
             // 返回位置按候选的签名取：两边都按它求形状。

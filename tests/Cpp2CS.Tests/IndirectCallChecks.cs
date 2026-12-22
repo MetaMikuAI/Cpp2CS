@@ -22,7 +22,7 @@ internal static class IndirectCallChecks
         public (int Size, int Alignment)? TrySizeAndAlignment(TypeRef type) => (8, 8);
     }
 
-    private sealed class StubCodeMap : ICodeMap
+    internal sealed class StubCodeMap : ICodeMap
     {
         public StubCodeMap(ImageDocument image) => Image = image;
         public ImageDocument Image { get; }
@@ -40,7 +40,7 @@ internal static class IndirectCallChecks
         public CodeRegion RegionOf(ulong address) => CodeRegion.Other;
     }
 
-    private sealed class StubScan : ICodeScan
+    internal sealed class StubScan : ICodeScan
     {
         public StubScan(ICodeMap map) => Map = map;
         public ICodeMap Map { get; }
@@ -50,7 +50,7 @@ internal static class IndirectCallChecks
         public FunctionShape ShapeOf(int function) => new(0, 0, 1, 0);
     }
 
-    private sealed class StubMachine : IMachine
+    internal sealed class StubMachine : IMachine
     {
         public StubMachine(ImageDocument image) => Image = image;
         public Architecture Architecture => Architecture.Arm64;
