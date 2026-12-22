@@ -173,6 +173,8 @@ public sealed record Call(ulong Address, CallKind Kind, Expr Target) : Stmt(Addr
     public Expr[] Arguments { get; init; } = [];
     /// <summary>Arguments 尾部各项读自的存储单元；L2 运行时操作可省略原始实参的存储身份。</summary>
     public Storage[] Sources { get; init; } = [];
+    /// <summary>Sources 中在某条路径上刚被别的调用破坏、没有重新写入的寄存器：不可能是这次调用的实参。</summary>
+    public Storage[] Residual { get; init; } = [];
     /// <summary>返回值写入的存储单元（ABI 阶段确定）。</summary>
     public Storage[] Results { get; init; } = [];
     /// <summary>SSA 之后 Results 对应的变量（一一对应）。</summary>
@@ -185,6 +187,8 @@ public sealed record Call(ulong Address, CallKind Kind, Expr Target) : Stmt(Addr
     public CellAccess[] Memory { get; init; } = [];
     /// <summary>虚调用、接口调用与委托调用经分派解析出的托管方法（委托调用为 Invoke）。</summary>
     public Model.MethodRef? Resolved { get; init; }
+    /// <summary>Resolved 取自某个确定 MethodInfo 的方法指针：直接进入该方法体，不按接收者的实际类型分派。</summary>
+    public bool ExactEntry { get; init; }
     /// <summary>原生辅助函数与托管方法体等价；写出后按方法体透明执行。</summary>
     public bool Inlined { get; init; }
     /// <summary>原生控制流证明此调用没有正常返回路径。</summary>

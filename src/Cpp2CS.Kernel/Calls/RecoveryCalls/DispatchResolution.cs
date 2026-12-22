@@ -8,37 +8,49 @@ namespace Cpp2CS.Recovery.Calls;
 
 /// <summary>
 /// 分派解析：虚调用按接收者的静态类型与虚表槽号确定声明方法，接口调用按接口与槽号，委托调用取 Invoke。
-/// 解析结果记在调用上（<see cref="Call.Resolved"/>），之后的内存效果与下降按该方法的机器签名进行。
+/// 经确定的 MethodInfo 取出的方法指针不是分派，而是直接进入该方法体（共享代码里的 base 调用就是这种形态）。
+/// 解析结果记在调用上（<see cref="Call.Resolved"/>、<see cref="Call.ExactEntry"/>），之后的内存效果与下降按该方法的机器签名进行。
 /// 内存提升前后均可查询；新增目标后由调用方按新签名重做内存提升。
 /// </summary>
 internal static class DispatchResolution
 {
+    /// <summary>解析出的目标；Exact 表示直接进入该方法体，否则按接收者的实际类型分派。</summary>
+    public readonly record struct Target(MethodRef Method, bool Exact)
+    {
+        public Call Apply(Call call) => call with { Resolved = Method, ExactEntry = Exact };
+    }
+
     public static int Run(MachineFunction function, ValueModel values, TypeOracle oracle)
     {
         var targets = Find(function, values, oracle);
         foreach (var block in function.Blocks)
             for (var i = 0; i < block.Statements.Count; i++)
-                if (block.Statements[i] is Call call && targets.TryGetValue(call.Site, out var method))
-                    block.Statements[i] = call with { Resolved = method };
+                if (block.Statements[i] is Call call && targets.TryGetValue(call.Site, out var target))
+                    block.Statements[i] = target.Apply(call);
         return targets.Count;
     }
 
     /// <summary>只读发现调用目标；事实与图改写分开，供内存与分派共同求解。</summary>
-    public static IReadOnlyDictionary<CallSite, MethodRef> Find(MachineFunction function, ValueModel values, TypeOracle oracle)
+    public static IReadOnlyDictionary<CallSite, Target> Find(MachineFunction function, ValueModel values, TypeOracle oracle)
     {
-        var targets = new Dictionary<CallSite, MethodRef>();
+        var targets = new Dictionary<CallSite, Target>();
         foreach (var call in function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Where(c => c.Resolved is null))
         {
+            var pointer = call.Op is null && call.Kind is CallKind.Indirect or CallKind.TailIndirect || call.Op is { Kind: OpKind.CallMethodPointer };
+            if (pointer && MethodPointer(call, values, oracle) is { } entry)
+            {
+                targets.Add(call.Site, new(entry, Exact: true));
+                continue;
+            }
             MethodRef? method = call.Op switch
             {
-                null when call.Kind is CallKind.Indirect or CallKind.TailIndirect => MethodPointer(call, values, oracle) ?? SplitDispatch(call, values, oracle),
-                { Kind: OpKind.CallMethodPointer } => MethodPointer(call, values, oracle),
+                null when pointer => SplitDispatch(call, values, oracle),
                 { Kind: OpKind.CallDelegate, Operand: MethodRef invoke } => invoke,
                 { Kind: OpKind.CallInterface, Operand: ValueTuple<object?, int> { Item1: DefinitionRef itf } pair } => Slot(itf, pair.Item2, interfaceOnly: true),
                 { Kind: OpKind.CallVirtual, Operand: int slot } when Receiver(call, values, oracle) is { } receiver => VirtualSlot(oracle.TypeOf(receiver), slot, oracle.Types, oracle.Substitute),
                 _ => null,
             };
-            if (method is not null) targets.Add(call.Site, method);
+            if (method is not null) targets.Add(call.Site, new(method, Exact: false));
         }
         return targets;
     }

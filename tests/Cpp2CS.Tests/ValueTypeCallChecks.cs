@@ -3,6 +3,7 @@ using System.Reflection;
 using Cpp2CS.Image;
 using Cpp2CS.Ir;
 using Cpp2CS.Output;
+using Cpp2CS.Recovery.Calls;
 using Cpp2CS.Recovery.Inlining;
 using Cpp2CS.Recovery.Lowering;
 using Mono.Cecil.Cil;
@@ -52,6 +53,17 @@ internal static class ValueTypeCallChecks
             "带 constrained. 的值类型虚调用保持 callvirt");
         check.True(BodyBuilder.VirtualCall(referenceMethod, referenceReceiver, false, true, null),
             "引用类型的吸收判空调用保持 callvirt");
+        // 分派与确切入口：同样是经指针的调用，只有前者写成 callvirt。
+        CallShape Through(CallKind kind, bool exact) => new(new Call(0, kind, Expr.C(0, 64)) { Resolved = referenceMethod, ExactEntry = exact }, [referenceMethod], null);
+        foreach (var kind in new[] { CallKind.Indirect, CallKind.TailIndirect })
+        {
+            check.True(BodyBuilder.Dispatches(Through(kind, exact: false)), $"经虚表槽解析的 {kind} 调用按接收者分派");
+            check.True(!BodyBuilder.Dispatches(Through(kind, exact: true)), $"经 MethodInfo 方法指针的 {kind} 调用直接进入该方法体，不分派");
+        }
+        check.True(!BodyBuilder.Dispatches(Through(CallKind.Direct, exact: false)), "直接调用解析出目标后仍是直接调用");
+        check.True(new[] { CallKind.Tail, CallKind.TailIndirect }.All(k => BodyBuilder.ReturnsAfter(new Call(0, k, Expr.C(0, 64))))
+            && !new[] { CallKind.Direct, CallKind.Indirect }.Any(k => BodyBuilder.ReturnsAfter(new Call(0, k, Expr.C(0, 64)))),
+            "两种尾调用之后都是返回，普通调用之后继续执行");
 
         var body = new ManagedBody(new MethodRef(fixture.CallerMethod, [], []), [new(0, [
             new ManagedCall(0, new ManagedInvocation(valueMethod, valueReceiver, [], false), null),

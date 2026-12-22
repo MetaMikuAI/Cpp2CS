@@ -859,7 +859,7 @@ public sealed partial class TypeOracle
             }
             else
             {
-                if (!(allSameDefinition && unusedReg) && !IsDefinedAtCall(sliced))
+                if (!(allSameDefinition && unusedReg) && (call.Residual.Contains(piece.Register) || !IsDefinedAtCall(sliced)))
                     { rejection = "寄存器实参无定义"; return false; }
             }
         }
@@ -1013,8 +1013,10 @@ public sealed partial class TypeOracle
                 case OpSym op:
                     return op.Args.Length == 0 || op.Args.All(a => Check(a, depth + 1));
                 case ResultSym res when res.Index > 0:
+                    // 共用地址的调用按全部候选的并集登记结果寄存器：只有每个候选都写出它时，它才是这次调用给出的值。
                     var siteShape = shapes(res.Site);
-                    return siteShape.Signature is null && !siteShape.IsRuntime;
+                    return siteShape.Signature is null && !siteShape.IsRuntime && (siteShape.CandidateForms.Count == 0
+                        || res.Index <= res.Site.Results.Length && siteShape.CandidateForms.All(f => f.Signature?.Return?.Pieces.Any(p => p.Register == res.Site.Results[res.Index - 1]) == true));
                 default:
                     return true;
             }

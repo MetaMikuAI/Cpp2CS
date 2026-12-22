@@ -4,6 +4,7 @@ using Cpp2CS.Machine.Flow;
 using Cpp2CS.Recovery.Control;
 using Cpp2CS.Recovery.Memory;
 using Cpp2CS.Recovery.Runtime;
+using Cpp2CS.Recovery.Calls;
 using Cpp2CS.Recovery.Typing;
 using Cpp2CS.Recovery.Values;
 
@@ -102,7 +103,7 @@ internal sealed partial class BodyBuilder
                     };
                     var created = Create(target);
                     output.Add(new ManagedAssignment(call.Address, Local(construction, callee.DeclaringType), created));
-                    return call.Kind == CallKind.Tail ? new Statement(new ManagedReturn(call.Address, null)) : null;
+                    return AfterConstruction(call);
                 }
             }
             var argument = value.Index < 0 && call.Op?.Kind == OpKind.CallDelegate && call.DelegateReceiver is not null
@@ -120,9 +121,9 @@ internal sealed partial class BodyBuilder
         if (construction is not null)
         {
             output.Add(new ManagedAssignment(call.Address, Local(construction, callee.DeclaringType), new NewObjectValue(callee, managed)));
-            return call.Kind == CallKind.Tail ? new Statement(new ManagedReturn(call.Address, null)) : null;
+            return AfterConstruction(call);
         }
-        var dispatched = shape.IsDispatch || call.Resolved is not null && call.Kind is CallKind.Indirect or CallKind.TailIndirect;
+        var dispatched = Dispatches(shape);
         var constraint = TypeOracle.ConstraintOf(call);
         // 无 constrained. 前缀的值类型方法是地址上的直接调用，callvirt 在值类型上不合法。
         var invocation = new ManagedInvocation(callee, receiver, managed,
@@ -200,6 +201,19 @@ internal sealed partial class BodyBuilder
             && m.Parameters.Zip(method.Parameters).All(p => TypeRefs.SameInstantiation(p.First.Type, p.Second.Type)));
         return constructor is null ? null : new MethodRef(constructor, [], []);
     }
+
+    /// <summary>构造函数没有返回值；以尾调用进入时，构造之后就是返回。</summary>
+    private static Statement? AfterConstruction(Call call) => ReturnsAfter(call) ? new Statement(new ManagedReturn(call.Address, null)) : null;
+
+    /// <summary>尾调用（直接或经指针）进入被调方法后不再回到这里，调用之后就是返回。</summary>
+    internal static bool ReturnsAfter(Call call) => call.Kind is CallKind.Tail or CallKind.TailIndirect;
+
+    /// <summary>
+    /// 调用按接收者的实际类型分派。经确定的 MethodInfo 取出的方法指针直接进入该方法体：写成 callvirt 会分派到接收者的重写，
+    /// 共享代码里的 base 调用因此会回到自身。
+    /// </summary>
+    internal static bool Dispatches(CallShape shape) =>
+        shape.IsDispatch || shape.Call is { Resolved: not null, ExactEntry: false, Kind: CallKind.Indirect or CallKind.TailIndirect };
 
     /// <summary>
     /// 是否写成 callvirt：有接收者且需要分派或保留被吸收的判空。

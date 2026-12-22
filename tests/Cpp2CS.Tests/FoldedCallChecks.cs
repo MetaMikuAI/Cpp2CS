@@ -121,17 +121,72 @@ internal static class FoldedCallChecks
 
         // 共用地址的调用按各候选签名的并集记录寄存器，其中有的只是入口残值：不属于调用方形参的入口寄存器不能当作实参。
         var two = f.AddMethod(t, "Two", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000004, f.Param("a", f.Int32), f.Param("b", f.Int32));
-        MethodDef? Chosen(Expr second)
+        MethodDef? Chosen(Expr second, params Storage[] residual)
         {
             var call = new Call(0x10, CallKind.Direct, Expr.C(entry, 64))
             {
-                Arguments = [Expr.C(7, 64), second, Expr.C(0, 64)], Sources = [Storage.Gpr(0), Storage.Gpr(1), Storage.Gpr(2)],
+                Arguments = [Expr.C(7, 64), second, Expr.C(0, 64)], Sources = [Storage.Gpr(0), Storage.Gpr(1), Storage.Gpr(2)], Residual = residual,
             };
             AnalyzeFolded(f, entry, [single, two], caller, [call, new Return(0x14)], out var binding, out _);
             return binding.Method?.Method;
         }
         check.True(Chosen(new Use(new Variable(Storage.Gpr(1), 0), 64)) == single, "第二个实参的寄存器里是入口残值：需要它的候选被淘汰");
         check.True(Chosen(Expr.C(5, 64)) == two, "第二个实参由调用方给出时选中需要它的候选");
+        check.True(Chosen(Expr.C(0, 64)) is null && Chosen(Expr.C(0, 64), Storage.Gpr(1)) == single, "某条路径上刚被别的调用破坏的寄存器不是实参，即使传播后只剩一个常量");
+        ResidualRegisters(check);
+
+        // 前一次调用也是未决的共用地址：结果寄存器按并集登记，只有它的每个候选都写出时才能当作后一次调用的实参。
+        const ulong previous = 0x4b00;
+        var first = f.AddMethod(t, "First", MethodAttributes.Public | MethodAttributes.Static, f.Int32, 0x06000005);
+        var second = f.AddMethod(t, "Second", MethodAttributes.Public | MethodAttributes.Static, f.Int64, 0x06000006);
+        var nothing = f.AddMethod(t, "Nothing", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000007);
+        CallBinding After(params MethodDef[] producers)
+        {
+            var produced = new Variable(Storage.Gpr(0), 1);
+            var moved = new Variable(Storage.Gpr(1), 1);
+            var before = new Call(0x8, CallKind.Direct, Expr.C(previous, 64)) { Arguments = [Expr.C(0, 64)], Sources = [Storage.Gpr(0)], Results = [Storage.Gpr(0)], Defines = [produced] };
+            var call = new Call(0x10, CallKind.Direct, Expr.C(entry, 64))
+            {
+                Arguments = [Expr.C(7, 64), new Use(moved, 64), Expr.C(0, 64)], Sources = [Storage.Gpr(0), Storage.Gpr(1), Storage.Gpr(2)],
+            };
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x20, CodeRegion.Managed, default),
+                Blocks = [new(0) { End = 0x18, Statements = [before, new Define(0xc, moved, new Use(produced, 64)), call, new Return(0x14)] }] };
+            var facts = f.BuildFacts(new Dictionary<ulong, MethodRef[]>
+            {
+                [previous] = [.. producers.Select(m => new MethodRef(m, [], []))], [entry] = [new(single, [], []), new(two, [], [])],
+            });
+            var shapes = new CallShapes(facts, facts.Abi, (_, _) => false);
+            return new TypeOracle(f.Types, facts, new MethodRef(caller, [], []), shapes.Of, ValueModel.Build(function, new TestValueEnv())).Binding(call);
+        }
+        check.True(After(first, second) is { Method: null, SurvivingCandidates.Count: 2 }, "前一次调用的全部候选都写出结果寄存器：可以作为后一次的实参");
+        check.True(After(first, nothing).Rejections.GetValueOrDefault("寄存器实参无定义") == 1 && !After(first, second).Rejections.ContainsKey("寄存器实参无定义"),
+            "反例：只有个别候选写出的结果寄存器不能当作后一次的实参");
+    }
+
+    /// <summary>残值在传播之前标记：φ 的一条入边上寄存器被调用破坏。传播把它并成另一条入边的常量之后，标记仍在。</summary>
+    private static void ResidualRegisters(Assertions check)
+    {
+        (Storage[] Residual, Expr Argument) Merge(bool destroyed)
+        {
+            var register = Storage.Gpr(1);
+            var (kept, other, merged) = (new Variable(register, 1), new Variable(register, destroyed ? -1 : 2), new Variable(register, 3));
+            var entry = new Block(0) { Statements = [new Define(0, kept, Expr.C(0, 64)), new Branch(0, new Use(new Variable(Storage.Gpr(0), 0), 1), 4, 8)] };
+            var left = new Block(4) { Statements = destroyed ? [new Jump(4, 8)] : [new Define(4, other, Expr.C(5, 64)), new Jump(4, 8)] };
+            var call = new Call(8, CallKind.Direct, Expr.C(0x40, 64)) { Arguments = [new Use(merged, 64)], Sources = [register] };
+            var end = new Block(8) { Statements = [new Phi(8, merged, [kept, other]), call, new Return(12)] };
+            MachineFunction.AddEdge(entry, end);
+            MachineFunction.AddEdge(entry, left);
+            MachineFunction.AddEdge(left, end);
+            var function = new MachineFunction { Entry = 0, Range = new(0, 16, CodeRegion.Managed, default), Blocks = [entry, left, end] };
+            function.Renumber();
+            Cpp2CS.Machine.Ssa.ResidualInputs.Mark(function);
+            Cpp2CS.Machine.Ssa.Propagate.Run(function, Cpp2CS.Machine.Ssa.Dominators.Compute(function));
+            var after = end.Statements.OfType<Call>().Single();
+            return (after.Residual, after.Arguments[0]);
+        }
+        var destroyed = Merge(destroyed: true);
+        check.True(destroyed.Argument is Const { Value: 0 } && destroyed.Residual is [{ Bank: Bank.Gpr, Index: 1 }], "一条路径上被破坏的寄存器：传播后是常量，残值标记保留");
+        check.True(Merge(destroyed: false).Residual.Length == 0, "反例：每条路径都写过的寄存器不是残值");
     }
 
     private static void ConstructedCopy(Assertions check)

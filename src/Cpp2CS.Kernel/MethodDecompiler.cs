@@ -396,14 +396,14 @@ public sealed class MethodDecompiler
         DispatchResolution.Run(function, preliminary, new TypeOracle(types, facts, method, environment.Shape, preliminary));
         // 每轮从稳定输入构建分析图，只累积已证明的调用目标，不回滚生产语句和 SSA。
         var prepared = function;
-        var targets = new Dictionary<CallSite, MethodRef>();
+        var targets = new Dictionary<CallSite, DispatchResolution.Target>();
         var foldedCalls = new Dictionary<CallSite, CallBinding>();
         var constructorSignatures = new Dictionary<CallSite, MachineSignature>();
         var tieBreakDone = false;
         MemoryLayout layout;
         while (true)
         {
-            function = prepared.Copy(call => targets.TryGetValue(call.Site, out var target) ? call with { Resolved = target } : call);
+            function = prepared.Copy(call => targets.TryGetValue(call.Site, out var target) ? target.Apply(call) : call);
             environment = new MethodEnvironment(method, signature, shapes);
             CallShape PromotionShape(Call call) => environment.PromotionShape(call, constructorSignatures);
             if (!MemoryPromotion.Run(function, signature, constructorSignatures.Count == 0 ? environment.Shape : PromotionShape,
@@ -416,7 +416,7 @@ public sealed class MethodDecompiler
             var promotedOracle = new TypeOracle(types, facts, method, environment.Shape, promoted, layout);
             var discovered = DispatchResolution.Find(function, promoted, promotedOracle).ToDictionary();
             foreach (var (site, invoke) in DelegateCallNormalizer.Discover(facts, function, RootType(promotedOracle, promoted)))
-                discovered.TryAdd(site, invoke);
+                discovered.TryAdd(site, new(invoke, Exact: false));
             var pendingFolded = function.Blocks.SelectMany(b => b.Statements).OfType<Call>()
                 .Where(c => c is { Op: null, Resolved: null, Kind: CallKind.Direct or CallKind.Tail, Target: Const } && environment.Shape(c).IsFolded)
                 .ToArray();
@@ -429,7 +429,7 @@ public sealed class MethodDecompiler
                     var binding = promotedOracle.Binding(call);
                     foldedCalls[call.Site] = binding;
                     if (binding.Method is { } unique)
-                        discovered.TryAdd(call.Site, unique);
+                        discovered.TryAdd(call.Site, new(unique, Exact: false));
                 }
             }
             if (discovered.Count == 0)
@@ -452,7 +452,7 @@ public sealed class MethodDecompiler
                         var resolved = promotedOracle.ResolveWithFoldedTieBreak(call);
                         foldedCalls[call.Site] = resolved;
                         if (resolved.Method is { } chosen)
-                            discovered.TryAdd(call.Site, chosen);
+                            discovered.TryAdd(call.Site, new(chosen, Exact: false));
                     }
                     if (discovered.Count > 0)
                     {

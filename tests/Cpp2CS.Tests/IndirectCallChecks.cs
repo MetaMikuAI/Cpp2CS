@@ -463,9 +463,10 @@ internal static class IndirectCallChecks
             var values = ValueModel.Build(function, new ArgumentEnvironment());
             var oracle = new TypeOracle(managed, facts, method, c => new CallShape(c, [], null), values);
             var targets = DispatchResolution.Find(function, values, oracle);
-            var resolved = targets.TryGetValue(call.Site, out var found) ? found.Method : null;
+            var resolved = targets.TryGetValue(call.Site, out var found) ? found.Method?.Method : null;
             var expect = variant == "sealed-same";
             check.Equal(expect, resolved == virtualMethod, $"密封类型虚表槽按接收者同类型解析间接虚调用（{variant}）");
+            check.True(!found.Exact, $"经虚表槽的调用仍是分派（{variant}）");
         }
     }
 

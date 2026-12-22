@@ -151,15 +151,16 @@ internal static class ArchitectureChecks
         var values = ValueModel.Build(function, new EmptyEnvironment());
         var oracle = new TypeOracle(types, facts, first, c => new(c, [], null), values);
         var targets = DispatchResolution.Find(function, values, oracle);
-        check.True(targets.GetValueOrDefault(a.Site) == first && targets.GetValueOrDefault(b.Site) == second,
+        check.True(targets.GetValueOrDefault(a.Site).Method == first && targets.GetValueOrDefault(b.Site).Method == second,
             "符号求值后的同地址调用按各自 MethodInfo 解析");
         check.True(!targets.ContainsKey(narrow.Site) && !targets.ContainsKey(invoker.Site),
             "非完整方法指针与 invoker 入口不使用普通调用签名");
-        check.True(targets.GetValueOrDefault(reference.Site) == first && targets.GetValueOrDefault(statics.Site) == shared,
+        check.True(targets.GetValueOrDefault(reference.Site).Method == first && targets.GetValueOrDefault(statics.Site).Method == shared,
             "引用类型的方法与静态方法：virtualMethodPointer 就是该方法的入口");
         check.True(!targets.ContainsKey(boxed.Site) && targets.ContainsKey(unboxed.Site), "值类型的实例方法：virtualMethodPointer 可能是转接函数，只认 methodPointer");
-        check.True(targets.GetValueOrDefault(same.Site) == Instance(types.Object) && !targets.ContainsKey(different.Site),
+        check.True(targets.GetValueOrDefault(same.Site).Method == Instance(types.Object) && !targets.ContainsKey(different.Site),
             "实参传入同一定义的其他实例时，不按指针所在的 MethodInfo 解析");
+        check.True(targets.Values.All(t => t.Exact) && targets[a.Site].Apply(a).ExactEntry, "经 MethodInfo 取出的方法指针直接进入该方法体，不是分派");
     }
 
     private static void PartialScalarCells(Assertions check, ProgramFacts facts, ManagedTypes types)
@@ -383,8 +384,8 @@ internal static class ArchitectureChecks
             var values = ValueModel.Build(function, new EmptyEnvironment());
             var oracle = new TypeOracle(types, facts, first, _ => throw new NotSupportedException(), values);
             var targets = DispatchResolution.Find(function, values, oracle);
-            check.Equal(first, targets[left.Statements.OfType<Call>().Single().Site], "左路径保留自身分派目标");
-            check.Equal(sameTarget ? first : second, targets[right.Statements.OfType<Call>().Single().Site],
+            check.Equal(first, targets[left.Statements.OfType<Call>().Single().Site].Method, "左路径保留自身分派目标");
+            check.Equal(sameTarget ? first : second, targets[right.Statements.OfType<Call>().Single().Site].Method,
                 "相同或不同的分派目标均按各自调用点登记");
         }
     }
