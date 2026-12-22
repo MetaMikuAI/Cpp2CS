@@ -88,12 +88,27 @@ public static partial class UnregisteredInference
                 }
                 normalizedShapes = new(facts, new FunctionLifter(facts), new IdiomRewriter(facts) { RecordFilter = _ => false });
             }
-            if (References(facts.Code.EntryIndex(function.Start)) is not { Length: > 0 } key || !registeredByReferences.TryGetValue(key, out var candidates)
-                || normalizedShapes!.Of(function.Start) is not { } shape) return null;
-            var same = candidates.Where(entry => normalizedShapes.Of(entry) == shape).ToArray();
+            if (References(facts.Code.EntryIndex(function.Start)) is not { Length: > 0 } key || !registeredByReferences.TryGetValue(key, out var candidates)) return null;
+            // 返回位置按候选的签名取：两边都按它求形状。
+            var same = candidates.Where(entry => Returned(entry) is { } returned
+                && normalizedShapes!.Of(function.Start, returned) is { } shape && normalizedShapes.Of(entry, returned) == shape).ToArray();
             var methods = same.SelectMany(facts.EntriesAt).Where(e => e.Kind is EntryKind.Method or EntryKind.GenericMethod).Select(e => e.Method).OfType<MethodRef>().Distinct().ToArray();
             return methods is [var only] && only.TypeArguments.Count + only.MethodArguments.Count == 0 && IsComplete(only) && Signature(only) is { MethodInfo: not null }
                 ? (only, same[0]) : null;
+        }
+
+        /// <summary>登记入口的返回值所在的寄存器；没有返回值或写入结果缓冲区时为空集合，签名未知或同一入口的方法返回位置不同时为 null。</summary>
+        private (Storage Register, int Width, int Offset)[]? Returned(ulong entry)
+        {
+            (Storage, int, int)[]? found = null;
+            foreach (var method in facts.EntriesAt(entry).Where(e => e.Kind is EntryKind.Method or EntryKind.GenericMethod).Select(e => e.Method).OfType<MethodRef>())
+            {
+                if (facts.Abi.Machine(method, out _) is not { } signature) return null;
+                (Storage, int, int)[] pieces = signature.Return is { Transfer: Transfer.Value } value ? [.. value.Pieces.Select(p => (p.Register, p.Width, p.Offset))] : [];
+                if (found is not null && !found.SequenceEqual(pieces)) return null;
+                found = pieces;
+            }
+            return found;
         }
 
         private string Compare(CodeFunction function, MethodDef definition, AbiSignature signature,

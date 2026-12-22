@@ -10,32 +10,35 @@ namespace Cpp2CS.Kernel.Callees;
 /// <summary>
 /// 函数归一之后的形状。同一份源码在不同翻译单元里编译出的副本，机器码在寄存器分配、保存寄存器的栈布局、各自的初始化守卫
 /// 和是否转传 MethodInfo 上可以不同，归一之后这些差别都消去：块用序号代替地址，变量按出现的次序统一编号，
-/// 不计被调用者保存寄存器的入栈与隐藏 MethodInfo 实参。其余的常量、偏移、类型、字段与调用目标都保留，形状相同的函数行为相同。
+/// 不计没有人读的寄存器保存，以及不带信息的隐藏 MethodInfo 实参。其余的常量、偏移、类型、字段、调用目标、泛型实例与返回值都保留。
+/// 返回值写在哪些寄存器里由签名给出，机器码本身看不出来，因此按给定的返回位置求形状：漏掉它时，只差返回值的两个方法（如相等与不等）会同形。
 /// </summary>
 internal sealed class NormalizedShapes(BaseFacts facts, FunctionLifter lifter, IdiomRewriter rewriter)
 {
-    private readonly Dictionary<ulong, string?> known = [];
+    private readonly Dictionary<(ulong Entry, string Returned), string?> known = [];
 
-    public string? Of(ulong entry)
+    public string? Of(ulong entry, IReadOnlyList<(Storage Register, int Width, int Offset)> returned)
     {
-        if (known.TryGetValue(entry, out var shape)) return shape;
-        var lifted = lifter.Lift(entry);
+        var key = (entry, string.Join(',', returned));
+        if (known.TryGetValue(key, out var shape)) return shape;
+        var lifted = lifter.Lift(entry, null, [.. returned.Select(r => new ReturnPiece(r.Offset, new Read(r.Register, r.Width)))], simplify: true, lifter.PromoteFrameSlots);
+        var convention = facts.Abi.Convention;
         if (lifted.Succeeded && rewriter.Run(lifted.Function) is { Errors.Count: 0 })
-            shape = Render(lifted.Function, facts.Abi.Convention.Clobbered, Hidden(lifter));
-        return known[entry] = shape;
+            shape = Render(lifted.Function, [.. convention.IntegerArguments, .. convention.FloatArguments, .. convention.IndirectResult is { } buffer ? [buffer] : Array.Empty<Storage>()], Hidden(lifter));
+        return known[key] = shape;
     }
 
     private static Func<ulong, Storage?> Hidden(FunctionLifter lifter) => target => lifter.Calls is FactsCallModel calls ? calls.Signature(target)?.MethodInfo : null;
 
     internal static Call WithoutMethodInfo(FunctionLifter lifter, Call call) => WithoutMethodInfo(call, Hidden(lifter));
 
-    internal static string Render(MachineFunction function, IReadOnlyList<Storage> clobbered, Func<ulong, Storage?> hidden)
+    internal static string Render(MachineFunction function, IReadOnlyList<Storage> arguments, Func<ulong, Storage?> hidden)
     {
         var statements = function.Blocks.SelectMany(b => b.Statements).ToArray();
         var read = statements.SelectMany(ExprMap.Operands).SelectMany(ExprMap.Walk).OfType<Load>().Select(l => l.Address).OfType<FrameAddress>().Select(f => f.Offset).ToHashSet();
-        // 恢复寄存器的读取已随返回清理掉：没有人读的保存不影响行为。
+        // 恢复寄存器的读取已随返回清理掉：没有人读的保存不影响行为，返回地址的保存也一样。实参的保存留着，它的槽可能还有别的读者。
         bool Saved(Stmt statement) => statement is Store { Target: FrameAddress frame, Value: var value } && !read.Contains(frame.Offset)
-            && (value is Extract { Operand: var whole } ? whole : value) is Use { Variable: { Version: 0, Storage: { Bank: Bank.Gpr or Bank.Vec } register } } && !clobbered.Contains(register);
+            && (value is Extract { Operand: var whole } ? whole : value) is Use { Variable: { Version: 0, Storage: { Bank: Bank.Gpr or Bank.Vec } register } } && !arguments.Contains(register);
 
         var names = new Dictionary<Variable, Variable>();
         Variable Name(Variable variable) => variable.Version <= 0 ? variable
@@ -49,7 +52,7 @@ internal sealed class NormalizedShapes(BaseFacts facts, FunctionLifter lifter, I
             Jump j => $"goto {Block(j.Target)}",
             Phi p => $"{Name(p.Target)} = phi({string.Join(", ", p.Sources.Select(Name))})",
             Define d => Renamed(d.Value) is var value ? $"{Name(d.Target)}:{d.Target.Width} = {value}" : "",
-            Call c => (ExprMap.MapOperands(WithoutMethodInfo(c, hidden), Renamed), c.Defines.Select(Name).ToArray()) is (Call call, var defines) ? $"{string.Join(", ", defines.Select(v => v.ToString()))} <- {call with { Defines = [] }}" : "",
+            Call c => (ExprMap.MapOperands(WithoutMethodInfo(c, hidden, implied: true), Renamed), c.Defines.Select(Name).ToArray()) is (Call call, var defines) ? $"{string.Join(", ", defines.Select(v => v.ToString()))} <- {call with { Defines = [] }}" : "",
             _ => ExprMap.MapOperands(statement, Renamed).ToString()!,
         };
         var text = new System.Text.StringBuilder();
@@ -63,11 +66,16 @@ internal sealed class NormalizedShapes(BaseFacts facts, FunctionLifter lifter, I
         return text.ToString();
     }
 
-    /// <summary>直接调用去掉隐藏 MethodInfo 实参（按被调者签名的寄存器）：原函数转传自己的 MethodInfo，副本传 0。</summary>
-    private static Call WithoutMethodInfo(Call call, Func<ulong, Storage?> hidden)
+    /// <summary>
+    /// 直接调用去掉隐藏 MethodInfo 实参（按被调者签名的寄存器）：原函数转传自己的 MethodInfo，副本传 0。
+    /// implied 时只去掉这类不带信息的值：共享泛型的目标地址相同，实例只由 MethodInfo 区分，必须留下。
+    /// </summary>
+    private static Call WithoutMethodInfo(Call call, Func<ulong, Storage?> hidden, bool implied = false)
     {
         if (call is not { Op: null, Target: Const target } || hidden(target.Value) is not { } register) return call;
-        var keep = Enumerable.Range(0, call.Sources.Length).Where(k => call.Sources[k] != register).ToArray();
+        static bool Implied(Expr value) => value is Const { Value: 0 } or Unknown or Use { Variable.Version: <= 0 }
+            or Symbol { Kind: SymbolKind.Method, Value: MethodRef { TypeArguments.Count: 0, MethodArguments.Count: 0 } };
+        var keep = Enumerable.Range(0, call.Sources.Length).Where(k => call.Sources[k] != register || implied && !Implied(call.Arguments[k])).ToArray();
         return call with { Arguments = keep.Select(k => call.Arguments[k]).ToArray(), Sources = keep.Select(k => call.Sources[k]).ToArray() };
     }
 }
