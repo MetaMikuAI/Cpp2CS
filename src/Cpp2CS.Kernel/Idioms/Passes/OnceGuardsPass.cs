@@ -438,6 +438,9 @@ internal static class OnceGuardsPass
 
         private static UInt128 FullMask(int width) => width <= 0 ? UInt128.Zero : width >= 128 ? UInt128.MaxValue : (UInt128.One << width) - 1;
 
+        /// <summary>宽度不明（0 或超出 128 位）时保守视为全宽活跃，避免 0 宽度表达式被当成无人读取。</summary>
+        private static UInt128 AllBits(int width) => width <= 0 || width > 128 ? UInt128.MaxValue : FullMask(width);
+
         /// <summary>沿正常与异常全部块的反向按位活性分析：追踪 Insert 覆盖的位段，拿不准的表达式保守视为全宽活跃。</summary>
         private int Observed(Variable variable)
         {
@@ -469,7 +472,7 @@ internal static class OnceGuardsPass
             void DemandVar(Variable v, UInt128 mask)
             {
                 if (mask == 0) return;
-                if (v.Width > 128 || duplicate.Contains(v))
+                if (v.Width <= 0 || v.Width > 128 || duplicate.Contains(v))
                 {
                     if (wide.Add(v)) Enqueue(v);
                     return;
@@ -486,16 +489,21 @@ internal static class OnceGuardsPass
             void DemandAll(Expr expr)
             {
                 foreach (var use in ExprMap.Walk(expr).OfType<Use>())
-                    DemandVar(use.Variable, use.Width > 128 ? UInt128.MaxValue : FullMask(use.Width));
+                    DemandVar(use.Variable, AllBits(use.Width));
             }
 
             void DemandExpr(Expr expr, UInt128 mask)
             {
+                if (expr.Width <= 0 || expr.Width > 128)
+                {
+                    DemandAll(expr);
+                    return;
+                }
                 if (mask == 0) return;
                 switch (expr)
                 {
                     case Use use:
-                        DemandVar(use.Variable, use.Width > 128 ? UInt128.MaxValue : mask & FullMask(use.Width));
+                        DemandVar(use.Variable, mask & AllBits(use.Width));
                         break;
                     case Insert ins:
                         if (ins.Low < 0 || ins.Low >= 128 || ins.Width > 128 || ins.Value.Width <= 0 || ins.Value.Width > 128 || ins.Low + ins.Value.Width > 128)
@@ -519,6 +527,11 @@ internal static class OnceGuardsPass
                         DemandExpr(trunc.Operand, mask & FullMask(trunc.Width));
                         break;
                     case Ir.Convert { Kind: ConvKind.ZeroExtend } zext:
+                        if (zext.Operand.Width <= 0 || zext.Operand.Width > 128)
+                        {
+                            DemandAll(zext);
+                            break;
+                        }
                         DemandExpr(zext.Operand, mask & FullMask(zext.Operand.Width));
                         break;
                     case Binary { Op: BinOp.And, Left: var left, Right: Const rightConst }:
@@ -534,15 +547,15 @@ internal static class OnceGuardsPass
                         DemandExpr(right, mask & ~(UInt128)leftConst.Value);
                         break;
                     case Compare cmp:
-                        DemandExpr(cmp.Left, FullMask(cmp.Left.Width));
-                        DemandExpr(cmp.Right, FullMask(cmp.Right.Width));
+                        DemandExpr(cmp.Left, AllBits(cmp.Left.Width));
+                        DemandExpr(cmp.Right, AllBits(cmp.Right.Width));
                         break;
                     case Load load:
-                        DemandExpr(load.Address, FullMask(load.Address.Width));
+                        DemandExpr(load.Address, AllBits(load.Address.Width));
                         break;
                     default:
                         foreach (var child in ExprMap.Children(expr))
-                            DemandExpr(child, child.Width > 128 ? UInt128.MaxValue : FullMask(child.Width));
+                            DemandExpr(child, AllBits(child.Width));
                         break;
                 }
             }
@@ -561,7 +574,7 @@ internal static class OnceGuardsPass
                     else if (stmt is not (Nop or Jump))
                     {
                         foreach (var operand in ExprMap.Operands(stmt))
-                            DemandExpr(operand, operand.Width > 128 ? UInt128.MaxValue : FullMask(operand.Width));
+                            DemandExpr(operand, AllBits(operand.Width));
                     }
                 }
 
