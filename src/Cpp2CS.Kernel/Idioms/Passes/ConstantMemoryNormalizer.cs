@@ -3,10 +3,11 @@ using Cpp2CS.Ir;
 
 namespace Cpp2CS.Idioms;
 
-/// <summary>把定长复制与栈帧清零展开为访存；复制先读取全部源值，保留重叠区域的语义。</summary>
+/// <summary>把定长复制与栈帧、结果缓冲区的清零展开为访存；复制先读取全部源值，保留重叠区域的语义。</summary>
 internal static class ConstantMemoryNormalizer
 {
-    public static bool Run(MachineFunction function, Func<Variable> fresh)
+    /// <param name="resultBuffer">函数自身结果缓冲区指针的入口寄存器；不经缓冲区返回时为 null。</param>
+    public static bool Run(MachineFunction function, Func<Variable> fresh, Storage? resultBuffer = null)
     {
         var changed = false;
         foreach (var block in function.Blocks)
@@ -17,7 +18,8 @@ internal static class ConstantMemoryNormalizer
                         Op.Kind: OpKind.Import,
                         Arguments: [var start, var source, Const { Value: > 0 and <= 4096 } size]
                     } call) continue;
-                var zero = call.Op.Operand is "memset" && start is FrameAddress && source is Const { Value: 0 };
+                var zero = call.Op.Operand is "memset" && source is Const { Value: 0 }
+                    && (start is FrameAddress || start is Use { Variable: { Version: 0, Storage: var origin } } && origin == resultBuffer);
                 var copy = call.Op.Operand is "memcpy" or "memmove";
                 if (!zero && !copy) continue;
                 Expr At(Expr root, int offset) => root is FrameAddress frame ? new FrameAddress(frame.Offset + offset)

@@ -26,6 +26,8 @@ internal sealed class IdiomState(IdiomRewriter owner, MachineFunction function)
     /// <summary>函数自身的托管所有者与其 MethodInfo* 入口位置（共享泛型代码由此取自身的 RGCTX）。</summary>
     internal MethodRef? self;
     internal Storage? selfMethodInfo;
+    /// <summary>函数自身结果缓冲区指针的入口寄存器；不经缓冲区返回，或同址各方法的位置不同时为 null。</summary>
+    internal Storage? selfResultBuffer;
     internal bool foldedRuntimeGuards;
     internal bool rgctxReady;
     internal readonly List<(Block End, ulong Guard)> initializedGuards = [];

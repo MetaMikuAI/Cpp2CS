@@ -35,7 +35,8 @@ internal static class IdiomPipeline
         new("lazy.metadata", LazyMetadata),
         Do("operands", s => s.RefreshOperands()),
         new("thread.statics", s => s.ThreadStaticBlocks()),
-        new("memory.constant", s => ConstantMemoryNormalizer.Run(s.function, s.Fresh)),
+        new("memory.constant", s => ConstantMemoryNormalizer.Run(s.function, s.Fresh, s.selfResultBuffer)),
+        new("loops.copies", s => CopyLoops.Run(s.function, s.Fresh)),
         new("math.imports", MathImports),
         new("array.fresh-elements", s => s.FreshArrayElementClasses()),
         new("array.element-checks", s => s.DynamicArrayElementChecks()),
@@ -122,6 +123,8 @@ internal static class IdiomPipeline
         var signatures = state.facts.EntriesAt(state.function.Entry).Select(e => e.Method).OfType<MethodRef>().Distinct().Select(m => state.owner.abi.Classify(m, out _)).ToArray();
         if (signatures.Length == 0 && state.facts.Unregistered.At(state.function.Entry) is { } stackIdentity)
             signatures = [stackIdentity.Abi];
+        var buffers = signatures.Select(s => s?.Return is { Passing: Passing.Indirect } result ? result.Pieces[0].Register : (Storage?)null).Distinct().ToArray();
+        if (buffers is [{ } buffer]) state.selfResultBuffer = buffer;
         if (signatures.All(s => s is not null) && StackInputNormalizer.Run(state.function, state.owner.abi, signatures.Select(s => s!).ToArray(), out var hiddenStack)
             && hiddenStack is { } offset)
             state.selfMethodInfo = Storage.Slot(offset);
