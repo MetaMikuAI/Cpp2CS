@@ -110,7 +110,8 @@ internal static class ExceptionStackValues
         return Expand(left) is FrameAddress frame && Element(Expand(right)) is Use index ? (frame.Offset, index.Variable) : null;
     }
 
-    public static bool Run(MachineFunction function)
+    /// <param name="layout">内存提升之后运行时的单元划分：长度槽通常已经提升成 SSA 值，数组的边界要从这里看。</param>
+    public static bool Run(MachineFunction function, MemoryLayout? layout = null)
     {
         var definitions = function.Blocks.SelectMany(b => b.Statements).OfType<Define>().ToDictionary(d => d.Target);
         // 读取保留为各自的 SSA 变量：同一位置的两次读取不一定相等。
@@ -179,7 +180,7 @@ internal static class ExceptionStackValues
                     changed = true;
                 }
             }
-        changed |= RemoveUnreadPushes(function, Slot);
+        changed |= RemoveUnreadPushes(function, Slot, layout: layout);
         return changed;
     }
 
@@ -187,7 +188,8 @@ internal static class ExceptionStackValues
     /// 活动异常栈的内容只有 top() 才读取；所有读取都换成值或根本没有读取时，push 不再被观察。数组的范围取到它上方第一个被读取的位置。
     /// 下标写入和长度已知时折叠成固定偏移的写入都算 push；top() 的下标是长度减一，基址可能被折叠到更低的地址，也算读取。
     /// </summary>
-    private static bool RemoveUnreadPushes(MachineFunction function, Func<Expr, (long Buffer, Expr Index)?> slot, IEnumerable<long>? known = null)
+    private static bool RemoveUnreadPushes(MachineFunction function, Func<Expr, (long Buffer, Expr Index)?> slot, IEnumerable<long>? known = null,
+        MemoryLayout? layout = null)
     {
         var statements = function.Blocks.SelectMany(b => b.Statements).ToArray();
         IEnumerable<Expr> Observations(Stmt statement) => statement switch
@@ -206,6 +208,9 @@ internal static class ExceptionStackValues
         {
             if (offsets.Contains(buffer) || indexedRoots.Any(r => r >= buffer - 16 && r < buffer)) continue;
             var above = offsets.Where(o => o > buffer).DefaultIfEmpty(0).Min();
+            // 已提升的单元不再以帧地址出现，对它的读取在这里看不见，同样算数组上方被读取的位置。没有被读取的位置时数组止于入口 SP，那之上的单元不算。
+            if (layout?.Cells.Where(c => c.Promoted && c.Space == LocalSpace.Frame && c.Start > buffer && c.Start < above).MinBy(c => c.Start) is { } promoted)
+                above = promoted.Start;
             bool Written(Store store) => slot(store.Target)?.Buffer == buffer || store.Target is FrameAddress field && field.Offset >= buffer && field.Offset < above;
             var writes = function.Blocks.SelectMany(b => b.Statements.OfType<Store>().Where(Written).Select(s => (Store: s, Block: b))).ToArray();
             // 异常栈的 push 只在 catch 路径上，正常路径上只有清零；其他写法是普通的栈上数组，内容可能被固定偏移读取。
@@ -213,7 +218,7 @@ internal static class ExceptionStackValues
             if (writes.Any(w => w.Store.Value is not Const && normal.Contains(w.Block))) continue;
             if (known?.Contains(buffer) != true && !writes.Any(w => w.Store.Value is not Const)) continue;
             // 数组止于它上方的长度槽。上方最近的被读位置不是长度槽时，它可能就是数组的一个元素。
-            if (above != 0 && writes.Any(w => slot(w.Store.Target) is not null) && !(lengths ??= Lengths(function, slot)).Contains(above)) continue;
+            if (above != 0 && writes.Any(w => slot(w.Store.Target) is not null) && !(lengths ??= Lengths(function, slot, layout)).Contains(above)) continue;
             // 跨过上方被读取位置的宽写入，不只是这个数组的内容。
             if (writes.Any(w => w.Store.Target is FrameAddress field && field.Offset + w.Store.Value.Width / 8 > above)) continue;
             foreach (var block in function.Blocks) removed |= block.Statements.RemoveAll(s => s is Store store && Written(store)) > 0;
@@ -221,18 +226,34 @@ internal static class ExceptionStackValues
         return removed;
     }
 
-    /// <summary>保存数组下标或长度的帧槽：数组的下标读自这个槽，或者由下标算出的值写入这个槽。</summary>
-    private static HashSet<long> Lengths(MachineFunction function, Func<Expr, (long Buffer, Expr Index)?> slot)
+    /// <summary>保存数组下标或长度的帧槽：数组的下标读自这个槽，或者由下标算出的值写入这个槽。槽已提升时，下标的来源里有这个单元的版本。</summary>
+    private static HashSet<long> Lengths(MachineFunction function, Func<Expr, (long Buffer, Expr Index)?> slot, MemoryLayout? layout = null)
     {
         var statements = function.Blocks.SelectMany(b => b.Statements).ToArray();
         var definitions = statements.OfType<Define>().ToDictionary(d => d.Target);
+        var phis = statements.OfType<Phi>().ToDictionary(p => p.Target);
         var found = new HashSet<long>();
         var indexes = new HashSet<Variable>();
+        var sources = new HashSet<Variable>();
         void Trace(Expr index)
         {
             foreach (var part in ExprMap.Walk(index))
                 if (part is Load { Address: FrameAddress held }) found.Add(held.Offset);
-                else if (part is Use use && indexes.Add(use.Variable) && definitions.TryGetValue(use.Variable, out var definition)) Trace(definition.Value);
+                else if (part is Use use)
+                {
+                    Read(use.Variable);
+                    if (indexes.Add(use.Variable) && definitions.TryGetValue(use.Variable, out var definition)) Trace(definition.Value);
+                }
+        }
+        // 来源可以经过合流。合流的一个来源不是下标本身，把它写入某个槽不说明那是长度槽，所以不进 indexes。
+        void Read(Variable variable)
+        {
+            if (layout is null || !sources.Add(variable)) return;
+            if (layout.Of(variable.Storage) is { } cell && cell.Space == LocalSpace.Frame) found.Add(cell.Start);
+            if (definitions.TryGetValue(variable, out var definition))
+                foreach (var use in ExprMap.Walk(definition.Value).OfType<Use>()) Read(use.Variable);
+            else if (phis.TryGetValue(variable, out var phi))
+                foreach (var source in phi.Sources) Read(source);
         }
         foreach (var address in statements.OfType<Store>().Select(s => s.Target).Concat(statements.SelectMany(ExprMap.Operands).SelectMany(ExprMap.Walk).OfType<Load>().Select(l => l.Address)))
             if (slot(address) is { } element) Trace(element.Index);
@@ -258,7 +279,7 @@ internal static class ExceptionStackValues
     /// 地址要么直接以数组为基址，要么把 size - 1 的 -1 折叠进基址，两者由 push 写入的基址区分。下标为 -1 的路径上栈是空的，读到的是未定义内容，取 0。
     /// 长度字段可能在栈槽里，所以放在内存提升之后运行。
     /// </summary>
-    public static bool TopValues(MachineFunction function, IFrameCallEffects effects, Func<Variable> fresh)
+    public static bool TopValues(MachineFunction function, IFrameCallEffects effects, Func<Variable> fresh, MemoryLayout? layout = null)
     {
         var definitions = function.Blocks.SelectMany(b => b.Statements).OfType<Define>().ToDictionary(d => d.Target);
         var phis = function.Blocks.SelectMany(b => b.Statements.OfType<Phi>().Select(p => (Phi: p, Block: b))).ToDictionary(p => p.Phi.Target);
@@ -391,7 +412,7 @@ internal static class ExceptionStackValues
                 model = null;
             }
         // 所有读取换掉之后，长度已知时折叠成固定偏移的 push 就没有下标写入可供识别了，按这里求出的数组删除。
-        if (changed) RemoveUnreadPushes(function, address => Pushes(address), buffers);
+        if (changed) RemoveUnreadPushes(function, address => Pushes(address), buffers, layout);
         return changed;
     }
 }
