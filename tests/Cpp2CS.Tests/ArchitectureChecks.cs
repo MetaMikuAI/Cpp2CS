@@ -281,44 +281,51 @@ internal static class ArchitectureChecks
     {
         static Variable V(int id) => new(Storage.Temp(900 + id), 1);
         static Expr Slot(long buffer, Expr index) => new Binary(BinOp.Add, new FrameAddress(buffer), new Binary(BinOp.Shl, index, Expr.C(3, 64), 64), 64);
-
-        // 下标写入之后读固定偏移：写入不是 top() 的来源。catch 路径上是异常栈的 push，其他路径上是普通的栈上数组。
-        // 读取的位置在数组上方时，只有它是长度槽（下标读自这里）才能确定数组止于它；否则可能就是数组的一个元素。
-        bool PushKept(bool inCatch, long readAt = -48, bool length = false)
+        // catch 的入口：取得异常包装，读出其中的异常对象。
+        static Stmt[] Catch(Variable exception)
         {
-            var push = new Store(8, Slot(-32, length ? new Load(new FrameAddress(readAt), 64) : new Use(V(0), 64)), new Use(V(1), 64));
+            var wrapper = new Variable(Storage.Temp(exception.Storage.Index + 200), 1);
+            return [new Call(1, CallKind.Direct, Expr.C(0, 64)) { Op = new(OpKind.BeginCatch, null), Defines = [wrapper] },
+                new Define(1, exception, new Load(new Use(wrapper, 64), 64))];
+        }
+        var effects = new CallMemoryEffects(c => new(c, [], null), new ManagedAbi(facts.Layouts, facts.RuntimeLayout));
+
+        // 下标写入之后读固定偏移：写入不是 top() 的来源。写的是捕获到的异常时是异常栈的 push，否则是普通的栈上数组。
+        // 读取的位置在数组上方时，只有它是长度槽（下标读自这里）才能确定数组止于它；否则可能就是数组的一个元素。
+        bool PushKept(bool caught, long readAt = -48, bool length = false)
+        {
+            var push = new Store(8, Slot(-32, length ? new Ir.Convert(ConvKind.SignExtend, new Load(new FrameAddress(readAt), 32), 64) : new Use(V(0), 64)), new Use(V(1), 64));
             var read = new Define(12, V(2), new Load(new FrameAddress(readAt), 64));
             var entry = new Block(0) { Statements = [new Jump(0, 8)] };
-            var body = new Block(8) { IsLandingPad = inCatch, Statements = [push, read, new Return(16)] };
+            var body = new Block(8) { IsLandingPad = true, Statements = [.. caught ? Catch(V(1)) : [], push, read, new Return(16)] };
             MachineFunction.AddEdge(entry, body);
             var function = new MachineFunction { Entry = 0, Range = new(0, 20, CodeRegion.Managed, default), Blocks = [entry, body] };
-            ExceptionStackValues.Run(function);
+            ExceptionStackValues.Run(function, effects);
             return body.Statements.OfType<Store>().Any();
         }
-        check.True(PushKept(inCatch: false), "不在 catch 路径上的下标写入是普通数组，内容可能被固定偏移读取，不能删");
-        check.True(!PushKept(inCatch: true), "catch 路径上的 push 没有 top() 读取时删去");
-        check.True(!PushKept(inCatch: true, readAt: -16, length: true) && PushKept(inCatch: true, readAt: -16), "数组上方读取的是长度槽时删去；不能确定时保留");
+        check.True(PushKept(caught: false), "写入的不是捕获到的异常时是普通数组，内容可能被固定偏移读取，不能删");
+        check.True(!PushKept(caught: true), "异常栈的 push 没有 top() 读取时删去");
+        check.True(!PushKept(caught: true, readAt: -16, length: true) && PushKept(caught: true, readAt: -16), "数组上方读取的是长度槽时删去；不能确定时保留");
 
         // 栈深是 φ，两条入边上栈顶已写入；variant 在 φ 之后、读取之前又写一次，入边上的内容就不再是栈顶。
         bool TopReplaced(bool pushedAfterMerge)
         {
             var (first, second) = (V(0), V(1));
-            var left = new Block(4) { Statements = [new Define(4, V(2), Expr.C(0, 64)), new Define(4, first, Expr.C(0x11, 64)),
+            var left = new Block(4) { Statements = [new Define(4, V(2), Expr.C(0, 64)), .. Catch(first),
                 new Store(4, new FrameAddress(-24), new Use(first, 64)), new Jump(4, 12)] };
-            var right = new Block(8) { Statements = [new Define(8, V(3), Expr.C(0, 64)), new Define(8, second, Expr.C(0x22, 64)),
+            var right = new Block(8) { Statements = [new Define(8, V(3), Expr.C(0, 64)), .. Catch(second),
                 new Store(8, new FrameAddress(-24), new Use(second, 64)), new Jump(8, 12)] };
             var entry = new Block(0) { Statements = [new Branch(0, Expr.C(1, 1), 4, 8)] };
             var next = new Binary(BinOp.Add, new Use(V(4), 64), Expr.C(1, 64), 64);
             var load = new Define(20, V(5), new Load(Slot(-32, next), 64));
             var merge = new Block(12) { Statements = [new Phi(12, V(4), [V(2), V(3)]), load, new Return(24)] };
-            if (pushedAfterMerge) merge.Statements.Insert(1, new Store(16, Slot(-32, next), new Use(V(6), 64)));
+            if (pushedAfterMerge) merge.Statements.InsertRange(1, [.. Catch(V(6)), new Store(16, Slot(-32, next), new Use(V(6), 64))]);
             MachineFunction.AddEdge(entry, left); MachineFunction.AddEdge(entry, right);
             MachineFunction.AddEdge(left, merge); MachineFunction.AddEdge(right, merge);
             var function = new MachineFunction { Entry = 0, Range = new(0, 28, CodeRegion.Managed, default), Blocks = [entry, left, right, merge] };
             function.Renumber();
             var fresh = 950;
-            CallShape Shape(Call c) => new(c, [], null);
-            ExceptionStackValues.TopValues(function, new CallMemoryEffects(Shape, new ManagedAbi(facts.Layouts, facts.RuntimeLayout)), () => new(Storage.Temp(fresh++), 1));
+            ExceptionStackValues.TopValues(function, effects, () => new(Storage.Temp(fresh++), 1));
             return !merge.Statements.OfType<Define>().Any(d => d.Target == V(5) && d.Value is Load);
         }
         check.True(TopReplaced(pushedAfterMerge: false), "栈深是 φ 时栈顶按入边取到达的写入");

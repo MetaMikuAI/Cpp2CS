@@ -471,14 +471,15 @@ public sealed class MethodDecompiler
             if (errors.Count > 0) return RecoveryDiagnostics.Fail(entry, $"L2 {errors[0]}", rule: "ClassConstructorGuard");
         }
         // 活动异常栈的长度字段提升之后才是 SSA 值：栈顶可以按路径求出，读完之后 push 不再被观察。
-        // 读取换掉之后，下标地址的定义要清理掉，下一轮才能确认 push 没人读。
-        for (var round = 0; round < 3 && (ExceptionStackValues.TopValues(function, new CallMemoryEffects(environment.Shape, abi, settled: true), FreshTemporaries(function), layout) | ExceptionStackValues.Run(function, layout)); round++)
+        // 读取换掉之后要清理：不再使用的读取仍算读取，清掉之后才能确认 push 没人读。
+        var stackEffects = new CallMemoryEffects(environment.Shape, abi, settled: true);
+        for (var round = 0; round < 3 && (ExceptionStackValues.TopValues(function, stackEffects, FreshTemporaries(function), layout) | ExceptionStackValues.Run(function, stackEffects, layout)); round++)
         {
             var errors = Cpp2CS.Machine.Ssa.Lowering.Cleanup(function);
             if (errors.Count > 0) return RecoveryDiagnostics.Fail(entry, $"L2 {errors[0]}", rule: "ExceptionStack");
         }
         // 栈深是常量的路径上，push 与 top() 的下标在提升之后才折叠，读写落在提升时没有单元的固定帧槽上。
-        if (ExceptionStackValues.FixedSlots(function, layout, new CallMemoryEffects(environment.Shape, abi, settled: true), abi.Convention.PrivateHomeRange(abi.DataLayout),
+        if (ExceptionStackValues.FixedSlots(function, layout, stackEffects, abi.Convention.PrivateHomeRange(abi.DataLayout),
             offset => MethodEnvironment.ResolveFrame(signature, abi, offset)))
         {
             var errors = Cpp2CS.Machine.Ssa.Lowering.Cleanup(function);

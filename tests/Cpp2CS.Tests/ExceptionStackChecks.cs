@@ -6,7 +6,7 @@ using Cpp2CS.Recovery.Memory;
 
 namespace Cpp2CS.Tests;
 
-/// <summary>活动异常栈的下标寻址：左移三位与乘八在三处识别中等价，其他元素大小不是异常栈。</summary>
+/// <summary>活动异常栈的识别与转发：压入的值读自 __cxa_begin_catch 给出的包装；左移三位与乘八在三处识别中等价，其他元素大小不是异常栈。</summary>
 internal static class ExceptionStackChecks
 {
     private sealed class NoEffects : IFrameCallEffects
@@ -33,107 +33,240 @@ internal static class ExceptionStackChecks
         }
         Fixed(check);
         Arrays(check, forms.Where(f => f.Element).Select(f => (f.Name, f.Scale)));
+        Origins(check);
+        Peeks(check);
+        Unread(check);
+        Promoted(check);
+        Joins(check);
     }
 
-    /// <summary>普通的栈上数组不是异常栈：正常路径上的下标写入不删，中间有别的写入时下标读取不取之前写入的值。</summary>
+    /// <summary>普通的栈上数组放不下对象引用，写进去的值不是捕获到的异常：不论在哪条路径上，读写都原样保留。</summary>
     private static void Arrays(Assertions check, IEnumerable<(string Name, Func<Expr, Expr> Scale)> forms)
     {
+        // V0 是下标，V9 是来历不明的值。
+        Stmt indexed = new Store(4, Element(-32, V(0)), new Use(V(9), 64)), reads = new Define(8, V(2), new Load(Element(-32, V(0)), 64));
+        Stmt stored = new Store(6, new FrameAddress(-24), new Use(V(0), 64)), read = new Define(8, V(2), new Load(new FrameAddress(-24), 64));
+        check.True(Untouched(stored, indexed, read), "a[1]=i; a[i]=v; 读 a[1]：放着下标的元素不是长度，下标写入保留");
+        check.True(Untouched(indexed, stored, reads), "a[i]=v; a[1]=i; 读 a[i]：中间写入的可能就是这个元素，读取保留");
+        check.True(Untouched(indexed, Passing(-40), reads), "结构体里的缓冲区：结构体的地址传给调用，下标写入和之后的读取都保留");
+        check.True(Untouched(new Store(4, Element(-24, V(0)), new Use(V(9), 64)), new Define(8, V(2), new Load(new FrameAddress(-32), 128))),
+            "从数组下方开始的宽读取盖住数组，下标写入保留");
+        check.True(Untouched(new Store(4, Element(-32, V(0)), Expr.C(5, 64))), "只写常量的数组没有压入过异常，不当作异常栈");
+        check.True(Untouched([.. Catch(V(1)), new Store(4, Element(-32, V(3)), new Use(V(1), 64)), indexed]), "同一个数组还按下标写入别的值时，不当作异常栈");
+
         foreach (var (name, scale) in forms)
         {
             var element = new Block(4) { Statements = [new Store(4, Slot(-32, scale(new Use(V(0), 64))), Expr.C(5, 64)),
                 new Define(8, V(2), new Load(new FrameAddress(-16), 64)), new Return(12)] };
-            Execute(element);
+            var entry = new Block(0) { Statements = [new Jump(0, 4)] };
+            MachineFunction.AddEdge(entry, element);
+            ExceptionStackValues.Run(Function(entry, element), new NoEffects());
             check.True(element.Statements.OfType<Store>().Count() == 1, $"{name}：a[i]=5; return a[2] 的下标写入保留");
             foreach (var (between, kept) in new (Stmt, string)[] {
                 (new Store(6, new FrameAddress(-16), Expr.C(7, 64)), "固定偏移写入"),
                 (new Store(6, new Binary(BinOp.Add, Slot(-32, scale(new Use(V(3), 64))), Expr.C(8, 64), 64), new Use(V(4), 64)), "带位移的下标写入") })
             {
-                var blocked = new Block(4) { IsLandingPad = true, Statements = [new Store(4, Slot(-32, scale(new Use(V(0), 64))), new Use(V(1), 64)), between,
-                    new Define(8, V(2), new Load(Slot(-32, scale(new Use(V(0), 64))), 64)), new Return(12)] };
-                Execute(blocked);
-                check.True(blocked.Statements.OfType<Define>().Single(d => d.Target == V(2)).Value is Load, $"{name}：两次访问之间的{kept}可能改写同一元素，读取保留");
+                var blocked = Handler(null, [.. Catch(V(1)), .. Catch(V(4)), new Store(4, Slot(-32, scale(new Use(V(0), 64))), new Use(V(1), 64)), between,
+                    new Define(8, V(2), new Load(Slot(-32, scale(new Use(V(0), 64))), 64))]);
+                check.True(Reads(blocked, V(2)), $"{name}：两次访问之间的{kept}可能改写同一元素，读取保留");
             }
+            // i = φ(i0, …); a[i] = x; a[2] = i0; 读 a[i]：写入 a[2] 的是合流的一个来源，它可能就是 a[i]。
+            var merged = Handler(null, [.. Catch(V(1)), new Phi(4, V(0), [V(5)]), new Store(4, Slot(-32, scale(new Use(V(0), 64))), new Use(V(1), 64)),
+                new Store(6, new FrameAddress(-16), new Use(V(5), 64)), new Define(8, V(2), new Load(Slot(-32, scale(new Use(V(0), 64))), 64))]);
+            check.True(Reads(merged, V(2)), $"{name}：下标的合流来源写入另一个元素之后，读取保留");
         }
 
-        // i = φ(i0, …); a[i] = x; a[2] = i0; 读 a[i]：写入 a[2] 的是合流的一个来源，a[2] 不是长度槽，它可能就是 a[i]。
-        foreach (var (name, scale) in forms)
-        {
-            var merged = new Block(4) { Statements = [new Phi(4, V(0), [V(5)]), new Store(4, Slot(-32, scale(new Use(V(0), 64))), new Use(V(1), 64)),
-                new Store(6, new FrameAddress(-16), new Use(V(5), 64)), new Define(8, V(2), new Load(Slot(-32, scale(new Use(V(0), 64))), 64)), new Return(12)] };
-            Execute(merged);
-            check.True(merged.Statements.OfType<Define>().Single(d => d.Target == V(2)).Value is Load, $"{name}：下标的合流来源写入另一个元素之后，读取保留");
-        }
-
-        // 只写常量的数组、正常路径上写过内容的数组都不是异常栈。
-        Func<Expr, Expr> shifted = i => new Binary(BinOp.Shl, i, Expr.C(3, 64), 64);
-        var constants = new Block(4) { IsLandingPad = true, Statements = [new Store(4, Slot(-32, shifted(new Use(V(0), 64))), Expr.C(5, 64)), new Return(12)] };
-        Execute(constants);
-        check.True(constants.Statements.OfType<Store>().Any(), "没有写入过异常对象的数组不当作异常栈");
-        Promoted(check, shifted);
         foreach (var top in new[] { false, true })
-        {
-            check.True(Empty(inHandler: true, top) && !Empty(inHandler: false, top), $"{(top ? "TopValues" : "SelectedSlots")}：空栈取 0 只对内容写在 catch 路径上的异常栈成立");
-        }
+            check.True(Empty(caught: true, top) && !Empty(caught: false, top), $"{(top ? "TopValues" : "SelectedSlots")}：空栈取 0 只对压入捕获到的异常的数组成立");
+
+        static bool Untouched(params Stmt[] statements) => Handler(null, statements).Statements.Take(statements.Length).SequenceEqual(statements);
 
         // 栈深在一条入边上是 -1（空栈）：异常栈取 0；普通数组的这条入边读的是数组之下的内容，不能换成 0。
-        static bool Empty(bool inHandler, bool top)
+        static bool Empty(bool caught, bool top)
         {
+            Stmt[] pushed = caught ? Catch(V(1)) : [new Define(4, V(1), new Load(new Use(V(7), 64), 64))];
             var entry = new Block(0) { Statements = [new Define(0, V(2), Expr.C(ulong.MaxValue, 64)), new Branch(0, Expr.C(1, 1), 4, 12)] };
-            var push = new Block(4) { IsLandingPad = inHandler, Statements = [new Define(4, V(3), Expr.C(0, 64)), new Define(4, V(1), new Load(new Use(V(7), 64), 64)),
+            var push = new Block(4) { IsLandingPad = true, Statements = [new Define(4, V(3), Expr.C(0, 64)), .. pushed,
                 new Store(4, new FrameAddress(-32), new Use(V(1), 64)), new Jump(4, 12)] };
-            var load = new Define(16, V(5), new Load(Slot(-32, new Binary(BinOp.Shl, new Use(V(4), 64), Expr.C(3, 64), 64)), 64));
-            var merge = new Block(12) { Statements = [new Phi(12, V(4), [V(2), V(3)]), load, new Return(20)] };
+            var merge = new Block(12) { Statements = [new Phi(12, V(4), [V(2), V(3)]), new Define(16, V(5), new Load(Element(-32, V(4)), 64)), new Return(20)] };
             MachineFunction.AddEdge(entry, merge);
             MachineFunction.AddEdge(entry, push);
             MachineFunction.AddEdge(push, merge);
-            var function = new MachineFunction { Entry = 0, Range = new(0, 24, CodeRegion.Managed, default), Blocks = [entry, push, merge] };
+            var function = Function(entry, push, merge);
             function.Renumber();
-            var fresh = 950;
-            if (top) ExceptionStackValues.TopValues(function, new NoEffects(), () => new(Storage.Temp(fresh++), 1));
-            else ExceptionStackValues.SelectedSlots(function, new NoEffects(), () => new(Storage.Temp(fresh++), 1));
-            return !merge.Statements.OfType<Define>().Any(d => d.Target == V(5) && d.Value is Load);
-        }
-
-        static void Execute(Block body)
-        {
-            var entry = new Block(0) { Statements = [new Jump(0, 4)] };
-            MachineFunction.AddEdge(entry, body);
-            ExceptionStackValues.Run(new() { Entry = 0, Range = new(0, 16, CodeRegion.Managed, default), Blocks = [entry, body] });
+            if (top) ExceptionStackValues.TopValues(function, new NoEffects(), Fresh());
+            else ExceptionStackValues.SelectedSlots(function, new NoEffects(), Fresh());
+            return !Reads(merge, V(5));
         }
     }
 
-    /// <summary>内存提升之后栈槽已是 SSA 值，不再以帧地址出现：数组仍止于它上方最近的单元，带下标的写入要求这个单元是长度槽。</summary>
-    private static void Promoted(Assertions check, Func<Expr, Expr> scale)
+    /// <summary>压入的值 V1 的来历：沿复制、合流、栈槽和类型判断，每个来源都到达 __cxa_begin_catch 时才是捕获到的异常。</summary>
+    private static void Origins(Assertions check)
+    {
+        Stmt other = new Define(8, V(4), new Load(new Use(V(9), 64), 64));
+        Stmt Spill(Expr value) => new Store(9, new FrameAddress(-64), value);
+        Expr Read(Variable pointer) => new Load(new Use(pointer, 64), 64);
+        Stmt reload = new Define(12, V(1), new Load(new FrameAddress(-64), 64));
+
+        check.True(Pushed(Catch(V(3)), Catch(V(4)), new Phi(12, V(1), [V(3), V(4)])), "两个落地块各自取得的异常合流后压入");
+        check.True(!Pushed(Catch(V(3)), [other], new Phi(12, V(1), [V(3), V(4)])), "反例：合流的一个来源不是捕获到的异常");
+        check.True(Pushed([Begin(V(3))], [Begin(V(4))], new Phi(12, V(5), [V(3), V(4)]), new Define(12, V(1), Read(V(5)))), "包装指针先合流，再读出异常");
+        check.True(Pushed(Catch(V(3)), Catch(V(4)), new Phi(12, V(5), [V(3), V(6)]), new Phi(12, V(6), [V(5), V(4)]), new Define(12, V(1), new Use(V(6), 64))),
+            "来源成环时，环外的来源都是捕获到的异常");
+        check.True(!Pushed(Catch(V(3)), [other], new Phi(12, V(5), [V(3), V(6)]), new Phi(12, V(6), [V(5), V(4)]), new Define(12, V(1), new Use(V(5), 64))),
+            "反例：环外有一个来源不是");
+
+        check.True(Pushed([.. Catch(V(3)), Spill(new Use(V(3), 64))], [.. Catch(V(4)), Spill(new Use(V(4), 64))], reload), "异常经栈槽合流");
+        check.True(Pushed([Begin(V(3)), Spill(new Use(V(3), 64))], [Begin(V(4)), Spill(new Use(V(4), 64))],
+            new Define(12, V(5), new Load(new FrameAddress(-64), 64)), new Define(12, V(1), Read(V(5)))), "包装指针经栈槽合流");
+        check.True(Pushed([Begin(V(3)), Spill(Read(V(3)))], [Begin(V(4)), Spill(Read(V(4)))], reload), "落地块直接把读出的异常存进栈槽");
+        check.True(!Pushed([.. Catch(V(3)), Spill(new Use(V(3), 64))], [Spill(new Use(V(9), 64))], reload), "反例：到达读取的一条写入不是捕获到的异常");
+        check.True(!Pushed([.. Catch(V(3)), Spill(new Use(V(3), 64))], [], reload), "反例：有一条路径没有写过这个栈槽");
+
+        Stmt Tested(OpKind kind) => new Call(12, CallKind.Direct, Expr.C(0, 64)) { Op = new(kind, null), Arguments = [new Use(V(3), 64), Expr.C(0x40, 64)], Defines = [V(1)] };
+        check.True(Pushed([], [], [.. Catch(V(3)), Tested(OpKind.IsInst)]), "类型判断成立之后改读判断的结果，仍是同一个异常");
+        check.True(!Pushed([], [], [.. Catch(V(3)), Tested(OpKind.NewObject)]), "反例：别的运行时操作的结果是新的值");
+        check.True(!Pushed([], [], Begin(V(1))), "反例：压入的是包装指针本身");
+        check.True(!Pushed([], [], [.. Catch(V(3)), new Define(12, V(1), Read(V(3)))]), "反例：压入的是从异常对象里读出的内容");
+        check.True(Pushed([new Store(4, new FrameAddress(-32), new Use(V(9), 64))], [], Catch(V(1))), "同一段栈在别处存过别的值，不妨碍按下标压入的异常");
+
+        // 两个前驱之后的块里执行 merge，再把 V1 按下标 V0 压入。识别为异常栈时，没有人读的 push 删去。
+        static bool Pushed(Stmt[] left, Stmt[] right, params Stmt[] merge)
+        {
+            var entry = new Block(0) { Statements = [new Branch(0, Expr.C(1, 1), 4, 8)] };
+            var first = new Block(4) { Statements = [.. left, new Jump(4, 12)] };
+            var second = new Block(8) { Statements = [.. right, new Jump(8, 12)] };
+            var last = new Block(12) { Statements = [.. merge, new Store(12, Element(-32, V(0)), new Use(V(1), 64)), new Return(16)] };
+            MachineFunction.AddEdge(entry, first);
+            MachineFunction.AddEdge(entry, second);
+            MachineFunction.AddEdge(first, last);
+            MachineFunction.AddEdge(second, last);
+            ExceptionStackValues.Run(Function(entry, first, second, last), new NoEffects());
+            return !last.Statements.OfType<Store>().Any();
+        }
+    }
+
+    /// <summary>压入与按同一下标读取之间的语句：只有可能改到同一个数组的才挡住转发。</summary>
+    private static void Peeks(Assertions check)
+    {
+        bool Forwarded(params Stmt[] between) => Between(null, between);
+        bool Between(Cell[]? cells, params Stmt[] between) => !Reads(Handler(cells, [.. Catch(V(1)), .. Catch(V(4)),
+            new Store(4, Element(-32, V(0)), new Use(V(1), 64)), .. between, new Define(8, V(2), new Load(Element(-32, V(0)), 64))]), V(2));
+        Stmt length = new Store(6, new FrameAddress(-24), Expr.C(1, 32));
+        check.True(Forwarded(length, new Store(6, new FrameAddress(-16), new Use(V(9), 64))), "数组止于 32 位的长度：长度和它上方的写入都改不到元素");
+        check.True(Forwarded(new Store(6, new FrameAddress(-40), new Use(V(9), 64))), "数组下方的写入改不到元素");
+        check.True(!Forwarded(new Store(6, new FrameAddress(-40), Expr.C(0, 128))), "反例：从数组下方开始的宽写入盖住数组");
+        check.True(Forwarded(new Store(6, Element(-64, V(3)), new Use(V(9), 64))), "写入下方的另一个数组");
+        check.True(!Forwarded(new Store(6, Element(-40, V(3)), new Use(V(4), 64))), "反例：基址低一格的下标写入可能是同一个数组的 push");
+
+        check.True(Forwarded(Passing(-40)), "下方另一个局部的地址传给调用，调用到不了异常栈");
+        check.True(!Forwarded(Passing(-32)), "反例：数组的地址传给调用，调用可能压入或弹出");
+        check.True(!Forwarded(new Define(6, V(7), new FrameAddress(-32)), new Phi(6, V(8), [V(7)])), "反例：数组的地址进入合流，之后的写入看不出是不是它");
+
+        // 已提升的单元里的写入是 SSA 值，语句里看不见。
+        Cell element = new(0, LocalSpace.Frame, -24, 8, null), depth = new(1, LocalSpace.Frame, -16, 4, null);
+        check.True(!Between([element, depth]), "反例：数组有一个元素已提升，中间可能写过它");
+        check.True(Between([depth with { Id = 0, Start = -24 }, element with { Id = 1, Start = -16 }]), "长度单元之上的已提升单元不是元素");
+
+        // 地址的写法：单独定义，或者位移加在最外层。
+        var place = new Define(4, V(7), Element(-32, V(0)));
+        var named = Handler(null, [.. Catch(V(1)), place, new Store(4, new Use(V(7), 64), new Use(V(1), 64)), new Define(8, V(2), new Load(new Use(V(7), 64), 64))]);
+        check.True(!Reads(named, V(2)) && Stores(named) == 0, "元素的地址单独定义时同样转发，push 随之删去");
+        Expr shifted = new Binary(BinOp.Add, Element(-64, V(0)), Expr.C(32, 64), 64);
+        var displaced = Handler(null, [.. Catch(V(1)), new Store(4, shifted, new Use(V(1), 64)), length, new Define(8, V(2), new Load(shifted, 64))]);
+        check.True(!Reads(displaced, V(2)) && !displaced.Statements.OfType<Store>().Any(s => s.Target == shifted), "位移加在最外层时基址是移动之后的位置");
+
+        foreach (var term in new Func<Variable, Expr>[] { v => Shifted(new Use(v, 64)), v => new Use(v, 64) })
+        {
+            Expr At(Variable extra) => new Binary(BinOp.Add, Element(-32, V(0)), term(extra), 64);
+            var mixed = Handler(null, [.. Catch(V(1)), new Store(4, At(V(3)), new Use(V(1), 64)), new Define(8, V(2), new Load(At(V(7)), 64))]);
+            check.True(Reads(mixed, V(2)), "反例：地址里还有别的变量，只看其中一个下标不能说明是同一个元素");
+        }
+
+        // 长度留在栈槽里，每次使用都重新读取。
+        Stmt Length(Variable target) => new Define(3, target, new Ir.Convert(ConvKind.SignExtend, new Load(new FrameAddress(-24), 32), 64));
+        bool Reloaded(params Stmt[] between) => !Reads(Handler(null, [.. Catch(V(1)), Length(V(7)), new Store(4, Element(-32, V(7)), new Use(V(1), 64)), .. between,
+            Length(V(8)), new Define(8, V(2), new Load(Element(-32, V(8)), 64))]), V(2));
+        check.True(Reloaded() && !Reloaded(length), "下标两次读自同一个长度槽：中间没有写它才是同一个下标");
+    }
+
+    /// <summary>没有人读的 push 删去；内容还可能被读到、数组的范围不确定时保留。V1 按下标 V0 压入从 -32 开始的数组。</summary>
+    private static void Unread(Assertions check)
+    {
+        Stmt[] push = [.. Catch(V(1)), new Store(4, Element(-32, V(0)), new Use(V(1), 64))];
+        bool Removed(params Stmt[] rest) => Stores(Handler(null, [.. push, .. rest])) == 0;
+        Stmt Loaded(Expr address, int width) => new Define(8, V(2), new Load(address, width));
+        check.True(Removed() && Removed(Loaded(new FrameAddress(-40), 64)), "没有人读的 push 删去，下方的读取与它无关");
+        check.True(!Removed(Loaded(new FrameAddress(-32), 64)) && !Removed(Loaded(new FrameAddress(-40), 128)), "反例：读取盖住数组的起点");
+        check.True(!Removed(Loaded(Element(-40, V(3)), 64)) && !Removed(Loaded(Element(-48, V(3)), 64)), "反例：top() 的下标减去的常量折叠进了基址");
+        check.True(!Removed(Loaded(Element(-24, V(3)), 64)), "反例：带下标的读取从上方一格开始，可能是同一个数组");
+        check.True(Removed(Loaded(new FrameAddress(-24), 32), Loaded(Element(-16, V(3)), 64)), "长度之上另一个数组的读取与它无关");
+        check.True(!Removed(Passing(-32)) && Removed(Passing(-40)), "数组的地址传给调用时保留，下方另一个局部的地址传出去不影响");
+        check.True(Removed(new Store(3, Element(-32, V(3)), Expr.C(0, 64))), "清零不是压入，不妨碍识别，随 push 一起删去");
+        check.True(Removed(Loaded(new FrameAddress(-24), 32)), "数组止于它上方的 32 位长度");
+        check.True(!Removed(Loaded(new FrameAddress(-24), 64)), "反例：上方按 8 字节读取的位置可能是数组的元素");
+        check.True(Stores(Handler(null, [.. push, new Store(3, new FrameAddress(-24), Expr.C(0, 32)), Loaded(new FrameAddress(-24), 64)])) == 2,
+            "反例：上方的位置在别处按 4 字节写过，这里按 8 字节读取，仍可能是元素");
+        check.True(Removed(new Define(8, V(3), new Load(new FrameAddress(-24), 64)), new Define(9, V(0), new Use(V(3), 64))), "下标读自上方的位置：那里放的是长度，不论读取多宽");
+
+        // 按下标的窄写入，基址可能是折叠出来的，不说明那个位置不是元素。
+        Expr narrow = Slot(-24, new Binary(BinOp.Shl, new Use(V(3), 64), Expr.C(2, 64), 64));
+        check.True(Stores(Handler([new(0, LocalSpace.Frame, -24, 8, null)], [.. push, new Store(6, narrow, Expr.C(1, 32))])) == 2, "反例：上方的 8 字节单元可能是元素，按下标的窄写入不能说明它不是");
+
+        // 上方另一个局部的地址传给调用：它的内容由调用读取。
+        var field = new Store(6, new FrameAddress(-16), new Use(V(9), 64));
+        var passed = Handler(null, [.. push, new Store(3, new FrameAddress(-24), Expr.C(1, 32)), field, Passing(-16)]);
+        check.True(passed.Statements.OfType<Store>().ToArray() is [var kept] && kept == field, "push 和不再使用的长度删去，地址传给调用的局部保留");
+
+        // 调用的栈实参区由被调方读取，语句里没有读取它的地方。
+        var outgoing = new Store(6, new FrameAddress(-16), new Use(V(9), 64));
+        var called = Handler(null, [.. push, outgoing, Passing(-64) with { StackPointer = new FrameAddress(-16) }]);
+        check.True(called.Statements.OfType<Store>().ToArray() is [var left] && left == outgoing, "数组不越过调用的栈实参区：push 删去，栈实参的写入保留");
+
+        // 入口 SP 之上的数组没有入口 SP 作上界，那里的固定写入可能是尾调用的栈实参。
+        Stmt[] home = [.. Catch(V(1)), new Store(4, Element(8, V(0)), new Use(V(1), 64))];
+        check.True(Stores(Handler([new(0, LocalSpace.Frame, 16, 8, null)], home)) == 1, "反例：归位空间里的数组，上方已提升的单元可能是它的元素");
+        check.True(Stores(Handler([new(0, LocalSpace.Frame, 16, 4, null)], home)) == 0, "归位空间里的数组同样止于它上方的长度");
+        check.True(Stores(Handler(null, [.. home, new Store(6, new FrameAddress(24), new Use(V(9), 64))])) == 1, "归位空间里只删 push，不删上方的固定写入");
+    }
+
+    /// <summary>内存提升之后栈槽已是 SSA 值，不再以帧地址出现：数组仍止于它上方最近的单元，带下标的写入要求这个单元不会是数组的元素。</summary>
+    private static void Promoted(Assertions check)
     {
         // 数组在 -32，单元 0 是长度槽，在 -16；read 时还读取 -8 处的另一个局部。
         var (length, next) = (new Variable(Storage.Local(0, 32), 1), new Variable(Storage.Local(0, 32), 2));
-        bool Removed(Stmt before, Expr index, bool read, params Cell[] cells)
-        {
-            var pad = new Block(4) { IsLandingPad = true, Statements = [before, new Store(5, Slot(-32, scale(index)), new Use(V(1), 64)), new Return(12)] };
-            if (read) pad.Statements.Insert(2, new Define(8, V(2), new Load(new FrameAddress(-8), 64)));
-            var entry = new Block(0) { Statements = [new Phi(0, length, [length]), new Jump(0, 4)] };
-            MachineFunction.AddEdge(entry, pad);
-            ExceptionStackValues.Run(new() { Entry = 0, Range = new(0, 16, CodeRegion.Managed, default), Blocks = [entry, pad] }, new(cells));
-            return !pad.Statements.OfType<Store>().Any();
-        }
+        bool Removed(Stmt before, Expr index, bool read, params Cell[] cells) => Stores(Handler(cells, [.. Catch(V(1)), before,
+            new Store(5, Slot(-32, Shifted(index)), new Use(V(1), 64)), .. read ? new Stmt[] { new Define(8, V(2), new Load(new FrameAddress(-8), 64)) } : []])) == 0;
         Expr held = new Ir.Convert(ConvKind.SignExtend, new Use(next, 32), 64);
         Stmt advanced = new Define(4, next, new Binary(BinOp.Add, new Use(length, 32), Expr.C(1, 32), 32)), merged = new Phi(4, next, [length]);
         Cell depth = new(0, LocalSpace.Frame, -16, 4, null), memory = depth with { Escape = "地址运算" };
         check.True(Removed(advanced, held, true, depth) && Removed(merged, held, true, depth), "长度单元已提升：数组止于它，没有人读的 push 删去");
-        check.True(!Removed(advanced, held, true, memory), "反例：长度单元没有提升时仍按帧上的读写判断，上方被读的位置不是长度槽");
         check.True(!Removed(advanced, held, true, depth with { Start = -4 }), "反例：长度单元在被读位置之上，被读的位置可能是数组的元素");
         check.True(!Removed(advanced, held, true, depth, new Cell(1, LocalSpace.Frame, -24, 8, null)), "反例：数组之上最近的已提升单元不是长度，它可能是数组的元素");
         check.True(!Removed(advanced, held, true, depth with { Space = LocalSpace.Result }), "反例：单元在另一个空间");
-        check.True(Removed(advanced, held, false, memory, new Cell(1, LocalSpace.Frame, 8, 8, null)), "入口 SP 之上的单元是传入的内容，不是数组的边界");
-        check.True(!Removed(advanced, held, false, memory, new Cell(1, LocalSpace.Frame, -24, 8, null)), "反例：入口 SP 之下的已提升单元可能是数组的元素，没有别的读取时同样保留");
-
         check.True(Removed(advanced, held, true, depth, new Cell(1, LocalSpace.Frame, -40, 8, null)), "数组之下的单元不是边界");
         check.True(Removed(advanced, held, true, depth, new Cell(1, LocalSpace.Result, -24, 8, null)), "另一个空间的单元不是边界");
-        check.True(!Removed(advanced, held, true, depth with { Space = LocalSpace.Result }, new Cell(1, LocalSpace.Frame, -16, 4, null)), "反例：下标读自另一个空间的单元，不说明帧上同一偏移是长度槽");
 
-        // 下标在寄存器里合流，来源是长度单元的一个版本。
-        check.True(Removed(new Phi(4, V(6), [length]), new Use(V(6), 64), true, depth), "下标经合流读自已提升的长度单元");
-        check.True(!Removed(new Phi(4, V(6), [V(5)]), new Use(V(6), 64), true, depth), "反例：合流的来源与长度单元无关");
+        // 下标只在寄存器里流动，长度单元的各个版本都已不再使用：4 字节的单元放不下异常对象。
+        Stmt unrelated = new Phi(4, V(6), [V(5)]);
+        Expr register = new Use(V(6), 64);
+        check.True(Removed(unrelated, register, true, depth), "长度单元没有版本可查时，按大小也能确定它不是元素");
+        check.True(!Removed(unrelated, register, true, memory), "反例：长度单元没有提升时仍按帧上的读写判断，上方被读的位置可能是元素");
+        check.True(Removed(unrelated, register, false, new Cell(0, LocalSpace.Frame, 8, 8, null), new Cell(1, LocalSpace.Frame, 16, 4, null)), "入口 SP 之上的单元是传入的内容，不是数组的边界");
+        check.True(!Removed(unrelated, register, false, new Cell(0, LocalSpace.Frame, -24, 8, null)), "反例：入口 SP 之下的已提升单元可能是数组的元素，没有别的读取时同样保留");
+
+        // 长度与别的生存期里的 8 字节内容重叠时，两者合成一个 8 字节的单元，要从下标的来源辨认。
+        var (whole, updated) = (new Variable(Storage.Local(0, 64), 1), new Variable(Storage.Local(0, 64), 2));
+        var shared = depth with { Size = 8 };
+        Stmt counted = new Define(4, updated, new Binary(BinOp.Add, new Use(whole, 64), Expr.C(1, 64), 64));
+        check.True(Removed(counted, new Ir.Convert(ConvKind.SignExtend, new Extract(new Use(updated, 64), 0, 32), 64), true, shared), "下标读自 8 字节的单元：那里放的是长度");
+        check.True(Removed(new Phi(4, V(6), [whole]), register, true, shared), "下标经合流读自已提升的长度单元");
+        check.True(Removed(new Define(4, V(6), new Binary(BinOp.Add, new Use(whole, 64), Expr.C(1, 64), 64)), register, true, shared), "下标由长度单元加减得到");
+        check.True(!Removed(unrelated, register, true, shared), "反例：合流的来源与长度单元无关");
+        check.True(!Removed(new Define(4, V(6), new Select(new Compare(Cond.Eq, new Use(whole, 64), Expr.C(0, 64)), Expr.C(0, 64), Expr.C(1, 64), 64)), register, true, shared),
+            "反例：单元只出现在选择下标的条件里，它可能是判空的元素");
+        check.True(!Removed(new Phi(4, V(6), [whole]), register, true, shared with { Space = LocalSpace.Result }, new Cell(1, LocalSpace.Frame, -16, 8, null)),
+            "反例：下标读自另一个空间的单元，不说明帧上同一偏移是长度槽");
 
         // 栈深是常量时 push 写固定槽，没有下标可供辨认长度槽，长度槽本身也可能整个消去。
         check.True(Constant(new Cell(0, LocalSpace.Frame, -16, 8, null)), "固定槽的 push 只到上方最近的单元为止，不要求那是长度槽");
@@ -144,18 +277,57 @@ internal static class ExceptionStackChecks
         {
             var entry = new Block(0) { Statements = [new Define(0, V(2), Expr.C(ulong.MaxValue, 64)), new Branch(0, Expr.C(1, 1), 4, 12)] };
             if (wide) entry.Statements.Insert(0, new Store(0, new FrameAddress(-32), Expr.C(0, 128)));
-            var push = new Block(4) { IsLandingPad = true, Statements = [new Define(4, V(3), Expr.C(0, 64)), new Define(4, V(1), new Load(new Use(V(7), 64), 64)),
+            var push = new Block(4) { IsLandingPad = true, Statements = [new Define(4, V(3), Expr.C(0, 64)), .. Catch(V(1)),
                 new Store(4, new FrameAddress(-32), new Use(V(1), 64)), new Jump(4, 12)] };
-            var merge = new Block(12) { Statements = [new Phi(12, V(4), [V(2), V(3)]),
-                new Define(16, V(5), new Load(Slot(-32, new Binary(BinOp.Shl, new Use(V(4), 64), Expr.C(3, 64), 64)), 64)), new Return(20)] };
+            var merge = new Block(12) { Statements = [new Phi(12, V(4), [V(2), V(3)]), new Define(16, V(5), new Load(Element(-32, V(4)), 64)), new Return(20)] };
             MachineFunction.AddEdge(entry, merge);
             MachineFunction.AddEdge(entry, push);
             MachineFunction.AddEdge(push, merge);
-            var function = new MachineFunction { Entry = 0, Range = new(0, 24, CodeRegion.Managed, default), Blocks = [entry, push, merge] };
+            var function = Function(entry, push, merge);
             function.Renumber();
-            var fresh = 950;
-            ExceptionStackValues.TopValues(function, new NoEffects(), () => new(Storage.Temp(fresh++), 1), new([cell]));
-            return !push.Statements.OfType<Store>().Any();
+            ExceptionStackValues.TopValues(function, new NoEffects(), Fresh(), new([cell]));
+            return Stores(push) == 0;
+        }
+    }
+
+    /// <summary>栈深是合流时按入边求栈顶：每条入边上最近一次写入数组的必须就是压入栈顶的那一次。</summary>
+    private static void Joins(Assertions check)
+    {
+        Stmt length = new Store(5, new FrameAddress(-24), Expr.C(1, 32));
+        check.True(Counted(null) && Counted(null, length), "入边上先按长度压入、长度再加一，栈顶是这次压入的值");
+        check.True(!Counted(null, new Store(5, Element(-32, V(7)), new Use(V(6), 64))), "反例：之后又按别的下标压入，两个下标可能相等");
+        check.True(!Counted(null, new Store(5, new FrameAddress(-24), new Use(V(6), 64))), "反例：之后又写了固定偏移的元素");
+        check.True(Counted(null, Passing(-40)) && !Counted(null, Passing(-32)) && !Counted(null, Passing(-24)), "数组或长度的地址传给调用时不求栈顶，下方另一个局部的地址传出去不影响");
+        Cell element = new(0, LocalSpace.Frame, -24, 8, null), depth = new(1, LocalSpace.Frame, -16, 4, null);
+        check.True(!Counted([element, depth]) && Counted([depth with { Id = 0, Start = -24 }]), "数组有一个元素已提升时，之后的压入可能看不见");
+        check.True(Deep() && !Deep(element), "栈顶所在的元素已提升时，剩下的写入可能是过期的");
+
+        // 一条入边按下标 V0 压入 V1 再加一，另一条在空栈上压入 V5；合流后读长度减一处。返回读取是否换成值。
+        static bool Counted(Cell[]? cells, params Stmt[] after) => Joined(cells,
+            [.. Catch(V(1)), .. Catch(V(6)), new Store(4, Element(-32, V(0)), new Use(V(1), 64)), .. after, new Define(4, V(2), new Binary(BinOp.Add, new Use(V(0), 64), Expr.C(1, 64), 64))],
+            [.. Catch(V(5)), new Store(8, new FrameAddress(-32), new Use(V(5), 64)), new Define(8, V(3), Expr.C(1, 64))],
+            new Binary(BinOp.Add, new Use(V(4), 64), Expr.C(ulong.MaxValue, 64), 64));
+
+        // 两条入边上栈顶分别在第二个和第一个元素。
+        static bool Deep(params Cell[] cells) => Joined(cells,
+            [.. Catch(V(1)), new Store(4, new FrameAddress(-24), new Use(V(1), 64)), new Define(4, V(2), Expr.C(1, 64))],
+            [.. Catch(V(5)), new Store(8, new FrameAddress(-32), new Use(V(5), 64)), new Define(8, V(3), Expr.C(0, 64))],
+            new Use(V(4), 64));
+
+        static bool Joined(Cell[]? cells, Stmt[] left, Stmt[] right, Expr index)
+        {
+            var entry = new Block(0) { Statements = [new Branch(0, Expr.C(1, 1), 4, 8)] };
+            var first = new Block(4) { Statements = [.. left, new Jump(4, 12)] };
+            var second = new Block(8) { Statements = [.. right, new Jump(8, 12)] };
+            var merge = new Block(12) { Statements = [new Phi(12, V(4), [V(2), V(3)]), new Define(16, V(8), new Load(Slot(-32, Shifted(index)), 64)), new Return(20)] };
+            MachineFunction.AddEdge(entry, first);
+            MachineFunction.AddEdge(entry, second);
+            MachineFunction.AddEdge(first, merge);
+            MachineFunction.AddEdge(second, merge);
+            var function = Function(entry, first, second, merge);
+            function.Renumber();
+            ExceptionStackValues.TopValues(function, new NoEffects(), Fresh(), cells is null ? null : new MemoryLayout(cells));
+            return !Reads(merge, V(8));
         }
     }
 
@@ -193,16 +365,44 @@ internal static class ExceptionStackChecks
 
     private static Variable V(int id) => new(Storage.Temp(900 + id), 1);
     private static Expr Slot(long buffer, Expr offset) => new Binary(BinOp.Add, new FrameAddress(buffer), offset, 64);
+    private static Expr Shifted(Expr index) => new Binary(BinOp.Shl, index, Expr.C(3, 64), 64);
+    private static Expr Element(long buffer, Variable index) => Slot(buffer, Shifted(new Use(index, 64)));
+    private static Call Passing(long offset) => new(6, CallKind.Direct, Expr.C(0x40, 64)) { Arguments = [new FrameAddress(offset)] };
+
+    /// <summary>catch 的入口：取得异常包装，读出其中的异常对象。</summary>
+    private static Stmt[] Catch(Variable exception)
+    {
+        var wrapper = new Variable(Storage.Temp(exception.Storage.Index + 200), 1);
+        return [Begin(wrapper), new Define(1, exception, new Load(new Use(wrapper, 64), 64))];
+    }
+
+    private static Call Begin(Variable wrapper) => new(1, CallKind.Direct, Expr.C(0, 64)) { Op = new(OpKind.BeginCatch, null), Defines = [wrapper] };
+
+    private static Func<Variable> Fresh()
+    {
+        var next = 950;
+        return () => new(Storage.Temp(next++), 1);
+    }
+
+    private static MachineFunction Function(params Block[] blocks) => new() { Entry = 0, Range = new(0, 64, CodeRegion.Managed, default), Blocks = [.. blocks] };
+    private static bool Reads(Block block, Variable value) => block.Statements.OfType<Define>().Single(d => d.Target == value).Value is Load;
+    private static int Stores(Block block) => block.Statements.OfType<Store>().Count();
+
+    /// <summary>入口之后直接进入处理块，在其中执行给定的语句；返回转发之后的处理块。</summary>
+    private static Block Handler(Cell[]? cells, params Stmt[] statements)
+    {
+        var entry = new Block(0) { Statements = [new Jump(0, 4)] };
+        var body = new Block(4) { IsLandingPad = true, Statements = [.. statements, new Return(60)] };
+        MachineFunction.AddEdge(entry, body);
+        ExceptionStackValues.Run(Function(entry, body), new NoEffects(), cells is null ? null : new MemoryLayout(cells));
+        return body;
+    }
 
     private static bool Peek(Func<Expr, Expr> scale)
     {
-        var body = new Block(4) { IsLandingPad = true, Statements = [
-            new Store(4, Slot(-32, scale(new Use(V(0), 64))), new Use(V(1), 64)),
-            new Define(8, V(2), new Load(Slot(-32, scale(new Use(V(0), 64))), 64)), new Return(12)] };
-        var entry = new Block(0) { Statements = [new Jump(0, 4)] };
-        MachineFunction.AddEdge(entry, body);
-        ExceptionStackValues.Run(new() { Entry = 0, Range = new(0, 16, CodeRegion.Managed, default), Blocks = [entry, body] });
-        return body.Statements.OfType<Define>().Single().Value is Use value && value.Variable == V(1);
+        var body = Handler(null, [.. Catch(V(1)), new Store(4, Slot(-32, scale(new Use(V(0), 64))), new Use(V(1), 64)),
+            new Define(8, V(2), new Load(Slot(-32, scale(new Use(V(0), 64))), 64))]);
+        return body.Statements.OfType<Define>().Single(d => d.Target == V(2)).Value is Use value && value.Variable == V(1);
     }
 
     private static bool Selected(Func<Expr, Expr> scale)
@@ -210,9 +410,8 @@ internal static class ExceptionStackChecks
         var index = V(4);
         var load = new Define(16, V(5), new Load(Slot(-32, scale(new Use(index, 64))), 64));
         var merge = Merge([new Phi(12, index, [V(2), V(3)]), load, new Return(20)], out var function);
-        var fresh = 950;
-        ExceptionStackValues.SelectedSlots(function, new NoEffects(), () => new(Storage.Temp(fresh++), 1));
-        return merge.Statements.OfType<Define>().Single(d => d.Target == V(5)).Value is not Load;
+        ExceptionStackValues.SelectedSlots(function, new NoEffects(), Fresh());
+        return !Reads(merge, V(5));
     }
 
     private static bool Top(Func<Expr, Expr> scale)
@@ -220,24 +419,23 @@ internal static class ExceptionStackChecks
         var next = new Binary(BinOp.Add, new Use(V(4), 64), Expr.C(1, 64), 64);
         var load = new Define(16, V(5), new Load(Slot(-32, scale(next)), 64));
         var merge = Merge([new Phi(12, V(4), [V(2), V(3)]), load, new Return(20)], out var function, slot: -24);
-        var fresh = 950;
-        ExceptionStackValues.TopValues(function, new NoEffects(), () => new(Storage.Temp(fresh++), 1));
-        return merge.Statements.OfType<Define>().Single(d => d.Target == V(5)).Value is not Load;
+        ExceptionStackValues.TopValues(function, new NoEffects(), Fresh());
+        return !Reads(merge, V(5));
     }
 
-    /// <summary>两条入边各定义栈深（V2、V3）并把自己的值写入栈上同一位置，然后合流。</summary>
+    /// <summary>两条入边各定义栈深（V2、V3）并把自己捕获到的异常写入栈上同一位置，然后合流。</summary>
     private static Block Merge(List<Stmt> statements, out MachineFunction function, long slot = -32)
     {
-        Block Side(ulong at, Variable depth, Variable stored, ulong bits) => new(at) { Statements = [
-            new Define(at, depth, Expr.C(0, 64)), new Define(at, stored, Expr.C(bits, 64)), new Store(at, new FrameAddress(slot), new Use(stored, 64)), new Jump(at, 12)] };
+        Block Side(ulong at, Variable depth, Variable stored) => new(at) { Statements = [
+            new Define(at, depth, Expr.C(0, 64)), .. Catch(stored), new Store(at, new FrameAddress(slot), new Use(stored, 64)), new Jump(at, 12)] };
         var entry = new Block(0) { Statements = [new Branch(0, Expr.C(1, 1), 4, 8)] };
-        var (left, right) = (Side(4, V(2), V(0), 0x11), Side(8, V(3), V(1), 0x22));
+        var (left, right) = (Side(4, V(2), V(0)), Side(8, V(3), V(1)));
         var merge = new Block(12) { Statements = statements };
         MachineFunction.AddEdge(entry, left);
         MachineFunction.AddEdge(entry, right);
         MachineFunction.AddEdge(left, merge);
         MachineFunction.AddEdge(right, merge);
-        function = new() { Entry = 0, Range = new(0, 24, CodeRegion.Managed, default), Blocks = [entry, left, right, merge] };
+        function = Function(entry, left, right, merge);
         function.Renumber();
         return merge;
     }
