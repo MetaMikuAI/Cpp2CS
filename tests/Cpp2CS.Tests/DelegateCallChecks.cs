@@ -50,9 +50,11 @@ internal static class DelegateCallChecks
 
         public DefinitionRef Value(string name) => new(Type("Tests.dll", "Tests", name, true, null), []);
 
-        public DefinitionRef Handler(TypeRef result, params TypeRef[] parameters)
+        public DefinitionRef Handler(TypeRef result, params TypeRef[] parameters) => Handler(Base, result, parameters);
+
+        public static DefinitionRef Handler(TypeDef parent, TypeRef result, params TypeRef[] parameters)
         {
-            var type = Type("Tests.dll", "Tests", "Handler", false, Base);
+            var type = Type("Tests.dll", "Tests", "Handler", false, parent);
             type.Methods =
             [
                 new()
@@ -134,6 +136,7 @@ internal static class DelegateCallChecks
     {
         var fixture = new Fixture();
         MemoryOperandTargets(check, fixture);
+        ResultBuffers(check, fixture);
     }
 
     /// <summary>x64 的 call/jmp [内存] 把读取直接留在目标里；与先读进寄存器的写法同样要等类型求出后补认。</summary>
@@ -167,6 +170,7 @@ internal static class DelegateCallChecks
                     Rejected(Build(Field(Root, ReceiverOffset), Field(Root, MethodOffset)), null, "根的类型未知");
                     Rejected(Build(Field(Root, ReceiverOffset), Field(Root, MethodOffset)), fixture.Object, "根只知道是 object");
                     Rejected(Build(Field(Root, ReceiverOffset), Field(Root, MethodOffset)), new DefinitionRef(fixture.Base, []), "根只知道是委托的基类");
+                    Rejected(Build(Field(Root, ReceiverOffset), Field(Root, MethodOffset)), Fixture.Handler(fixture.Object.Definition, fixture.Void), "根是带 Invoke 方法的普通类");
                     Rejected(Build(Field(Reread, ReceiverOffset), Field(Root, MethodOffset)), type, "接收者取自另一次读取");
                     Rejected(Build(Field(Root, ReceiverOffset), Field(Reread, MethodOffset)), type, "MethodInfo 取自另一次读取");
                     Rejected(Build(Field(Root, MethodOffset), Field(Root, MethodOffset)), type, "接收者不是委托的接收者字段");
@@ -178,5 +182,75 @@ internal static class DelegateCallChecks
             statements[statements.IndexOf(resolved.Call)] = resolved.Call with { Resolved = invoke };
             check.True(!DelegateCallNormalizer.Discover(facts, resolved.Function, e => e == Root ? type : null).Any(), $"已解析的调用不重复报告 {name}");
         }
+    }
+
+    /// <summary>
+    /// 大结构体经隐藏缓冲区返回：缓冲区占用第一个整数实参时，委托的接收者与 MethodInfo 各后移一位；有专用寄存器的平台不移。
+    /// 约定规定被调方交还缓冲区地址时，整数结果寄存器就是这个地址，之后经它读结果；没有这项约定的寄存器值没有含义。
+    /// </summary>
+    private static void ResultBuffers(Assertions check, Fixture fixture)
+    {
+        var buffer = new FrameAddress(-0x40);
+        foreach (var (name, abi, target) in fixture.Abis)
+        {
+            var facts = fixture.Facts(abi, target);
+            var convention = abi.Convention;
+            var registers = convention.IntegerArguments;
+            Site Build(params (Storage, Expr)[] inputs) => new(convention, true, CallKind.Indirect, inputs);
+            var type = fixture.Handler(fixture.Value("Large"));
+            var invoke = DelegateFacts.Invoke(type)!;
+            var bufferRegister = convention.IndirectResult ?? registers[0];
+            var shift = convention.IndirectResult is null ? 1 : 0;
+
+            var site = Build((bufferRegister, buffer), (registers[shift], Field(Root, ReceiverOffset)), (registers[shift + 1], Field(Root, MethodOffset)));
+            var call = site.Run(facts, type);
+            check.True(invoke.Equals(call.Resolved) && call.DelegateReceiver == Root && call.Sources.SequenceEqual([bufferRegister]),
+                $"返回大结构体的委托按签名给出的位置核对接收者，保留结果缓冲区 {name}");
+            Storage[] expected = convention.ResultBufferReturnedInIntegerResult ? [convention.IntegerResults[0]] : [];
+            check.True(call.Results.SequenceEqual(expected) && call.Defines.Length == expected.Length && site.Observed.SequenceEqual(expected),
+                $"约定交还缓冲区地址时才保留整数结果寄存器，其余结果没有含义 {name}");
+
+            check.True(Build((registers[shift], Field(Root, ReceiverOffset)), (registers[shift + 1], Field(Root, MethodOffset))).Run(facts, type).Resolved is null,
+                $"反例：没有给出结果缓冲区时不改写 {name}");
+            if (shift == 0) continue;
+            check.True(Build((registers[0], Field(Root, ReceiverOffset)), (registers[1], Field(Root, MethodOffset))).Run(facts, type).Resolved is null,
+                $"反例：缓冲区的位置上是接收者时不改写 {name}");
+            check.True(Build((registers[0], buffer), (registers[1], Field(Reread, ReceiverOffset)), (registers[2], Field(Root, MethodOffset))).Run(facts, type).Resolved is null,
+                $"反例：后移的接收者取自另一次读取时不改写 {name}");
+        }
+
+        // 8 字节的结构体经寄存器返回，接收者仍在第一个实参；12 字节的在 Win64 上经缓冲区返回。
+        var (_, win, winTarget) = fixture.Abis.Single(a => a.Name == "Win64");
+        var winFacts = fixture.Facts(win, winTarget);
+        var slots = win.Convention.IntegerArguments;
+        var result = win.Convention.IntegerResults[0];
+        (Storage, Expr)[] direct = [(slots[0], Field(Root, ReceiverOffset)), (slots[1], Field(Root, MethodOffset))];
+        (Storage, Expr)[] shifted = [(slots[0], buffer), (slots[1], Field(Root, ReceiverOffset)), (slots[2], Field(Root, MethodOffset))];
+        Call Win(DefinitionRef handler, (Storage, Expr)[] inputs, out Site site)
+        {
+            site = new(win.Convention, true, CallKind.Indirect, inputs);
+            return site.Run(winFacts, handler);
+        }
+        var pair = fixture.Handler(fixture.Value("Pair"));
+        var triple = fixture.Handler(fixture.Value("Triple"));
+        check.True(Win(pair, direct, out var small).Resolved is not null && small.Observed.SequenceEqual([result]), "可放进寄存器的结构体：接收者仍在第一个实参，结果就是返回值");
+        check.True(Win(pair, shifted, out _).Resolved is null, "反例：可放进寄存器的结构体没有结果缓冲区，接收者后移时不改写");
+        check.True(Win(triple, shifted, out var three).Resolved is not null && three.Observed.SequenceEqual([result]), "三个浮点的结构体经缓冲区返回，整数结果是缓冲区地址");
+        check.True(Win(triple, direct, out _).Resolved is null, "反例：三个浮点的结构体在第一个实参上是接收者时不改写");
+
+        var scalar = fixture.Handler(new DefinitionRef(Fixture.Type("mscorlib.dll", "System", "Double", true, null), []));
+        check.True(Win(scalar, direct, out var number).Resolved is not null && number.Observed.SequenceEqual([win.Convention.FloatResults[0]]),
+            "浮点返回值不经缓冲区：整数结果没有含义");
+
+        // 完全共享的返回值由 C++ 的 void 函数写进显式参数之后的缓冲区，不交还地址。
+        var shared = fixture.Handler(new DefinitionRef(Fixture.Type("mscorlib.dll", "Unity.IL2CPP.Metadata", "__Il2CppFullySharedGenericType", false, null), []));
+        check.True(Win(shared, [(slots[0], Field(Root, ReceiverOffset)), (slots[1], buffer), (slots[2], Field(Root, MethodOffset))], out var open).Resolved is not null
+            && open.Observed.Length == 0, "完全共享的返回值：缓冲区在实参之后，整数结果没有含义");
+
+        // 实参占满寄存器时余下的在栈上，这里没有它们的见证。
+        var wide = fixture.Handler(fixture.Value("Large"), fixture.Object, fixture.Object, fixture.Object);
+        check.True(Win(wide, [.. shifted[..2], (slots[2], Root), (slots[3], Root)], out _).Resolved is null, "反例：有实参落在栈上的委托不改写");
+        var full = fixture.Handler(fixture.Value("Large"), fixture.Object, fixture.Object);
+        check.True(Win(full, [.. shifted[..2], (slots[2], Root), (slots[3], Root)], out _).Resolved is not null, "实参正好占满寄存器：MethodInfo 在栈上，目标与接收者同根即可");
     }
 }
