@@ -56,40 +56,19 @@ internal static class InterfaceDispatchPass
             if (selected.Count != 1)
                 continue;
             var regionDefined = DefinedPass.Defined(region);
-            // 其他 φ 在命中一侧取区域内部的值时：clang 把与查找无关的纯计算下沉进两臂时，两臂的值相同，提到头块定义一次；
-            // 否则慢路径一侧必须是未定义值（或该 φ 没有实际使用），合并后改为未定义值
             var overrides = new Dictionary<Variable, Variable>();
             var hoisted = new List<Stmt>();
-            var consistent = true;
-            foreach (var p in phis.Where(p => p != selected[0] && regionDefined.Contains(p.Sources[hitIndex])))
-            {
-                if (SameInBothArms(state, p, slowIndex, hitIndex, regionDefined) is { } same)
-                {
-                    var value = state.Fresh(p.Target.Width);
-                    hoisted.Add(new Define(call.Address, value, same));
-                    overrides[p.Target] = value;
-                    continue;
-                }
-
-                if (p.Sources[slowIndex].Version >= 0 && state.Used(p.Target))
-                {
-                    consistent = false;
-                    break;
-                }
-
-                overrides[p.Target] = new Variable(p.Target.Storage, -1);
-            }
-
-            if (!consistent)
+            if (!phis.Where(p => p != selected[0]).All(p => Reconciles(state, p, slowIndex, hitIndex, regionDefined, call.Address, overrides, hoisted)))
                 continue;
             if (call.Arguments.Take(3).SelectMany(ExprMap.Walk).OfType<Use>().Any(u => regionDefined.Contains(u.Variable)))
                 continue;
-            if (state.defs.Expand(call.Arguments[2]) is not Const slot)
+            if (state.Full(call.Arguments[2]) is not Const slot)
                 continue;
-            var target = state.defs.Expand(call.Arguments[0]);
-            if (!MatchesFastPath(state, state.defs.Expand(new Use(selected[0].Sources[hitIndex], 64)), target, slot.Value))
+            var target = state.Full(call.Arguments[0]);
+            var fast = state.Full(new Use(selected[0].Sources[hitIndex], 64));
+            var iface = state.Full(call.Arguments[1]);
+            if (!MatchesFastPath(state, fast, target, slot.Value) || !FromScan(state, hit, region, iface, target, fast))
                 continue;
-            var iface = state.defs.Expand(call.Arguments[1]);
             var operand = (iface is Symbol { Kind: SymbolKind.Class } c ? c.Value : null, (int)slot.Value);
             var data = state.Fresh();
             var op = new Call(call.Address, CallKind.Direct, call.Target)
@@ -113,6 +92,9 @@ internal static class InterfaceDispatchPass
         if (SplitArmInterfaceDispatch(state, dominators)) changed = true;
         return changed;
     }
+
+    /// <summary>展开到底。同一个值嵌在不同深度的式子里，按默认的深度上限展开会停在不同的地方，互相比较时认不出来。</summary>
+    private static Expr Full(this IdiomState state, Expr value) => state.defs.Expand(value, 32);
 
     private static bool MatchesFastPath(IdiomState state, Expr fastData, Expr target, ulong slotValue)
     {
@@ -155,21 +137,47 @@ internal static class InterfaceDispatchPass
     /// <summary>块末跳转之前的最后一条语句：臂单独成块时，调用之后还有回到合流点的跳转。</summary>
     private static Stmt? LastBeforeJump(Block block) => block.Statements.LastOrDefault(s => s is not (Jump or Nop));
 
-    /// <summary>进入命中臂的条件拿接口表项与另一个接口比较时，它不是这次查找的快路径。</summary>
-    private static bool ComparesOther(IdiomState state, Block hit, HashSet<Block> region, Expr iface)
+    /// <summary>
+    /// 命中臂的偏移来自这次查找的快路径：进入命中臂的每条边都以“接口表的这一项就是要找的接口”为条件，偏移取自同一项。
+    /// </summary>
+    private static bool FromScan(IdiomState state, Block hit, HashSet<Block> region, Expr iface, Expr target, Expr fast)
     {
+        var offset = Linear(fast).Terms.Keys.Single(t => t != new Load(target, 64));
+        while (offset is Ir.Convert or Binary { Op: BinOp.Add, Right: Const }) offset = offset is Ir.Convert conversion ? conversion.Operand : ((Binary)offset).Left;
+        if (offset is not Load { Width: 32 } read) return false;
+        var (at, terms) = Linear(read.Address);
         var entered = hit;
         while (entered.Predecessors is [var previous] && region.Contains(previous) && previous.Statements.LastOrDefault() is not Branch) entered = previous;
-        return entered.Predecessors.Any(p => p.Statements.LastOrDefault() is Branch branch
-            && state.defs.Expand(branch.Condition) is var condition && StripNot(condition) is Compare { Cond: Cond.Eq or Cond.Ne } compare
-            && (compare.Left is Load { Width: 64 } && compare.Right is Symbol { Kind: SymbolKind.Class } && compare.Right != iface
-                || compare.Right is Load { Width: 64 } && compare.Left is Symbol { Kind: SymbolKind.Class } && compare.Left != iface));
+        return entered.Predecessors.All(p => p.Statements.LastOrDefault() is Branch branch
+            && state.Full(branch.Condition) is Compare { Cond: Cond.Eq or Cond.Ne } compare
+            && (compare.Cond == Cond.Eq ? branch.Target : branch.Fallthrough) == entered.Start
+            && (compare.Right == iface ? compare.Left : compare.Left == iface ? compare.Right : null) is Load { Width: 64 } listed
+            && Linear(listed.Address) is var (start, from) && at - start == InterfaceOffset
+            && from.Count == terms.Count && from.All(t => terms.GetValueOrDefault(t.Key) == t.Value));
+    }
 
-        static Expr StripNot(Expr value)
+    /// <summary>接口表每一项是接口的类指针与 32 位偏移。</summary>
+    private const ulong InterfaceOffset = 8;
+
+    /// <summary>
+    /// 合流处与分派结果无关的 φ：合并后取命中一侧的来源，要求慢臂上是同一个值，或是查找破坏过、没有含义的值。
+    /// 两臂各自算出同一个纯表达式时提到分派之前定义一次；没有使用的 φ 改为未定义值。对不上时为 false。
+    /// </summary>
+    private static bool Reconciles(IdiomState state, Phi p, int slowIndex, int hitIndex, HashSet<Variable> regionDefined, ulong address,
+        Dictionary<Variable, Variable> overrides, List<Stmt> hoisted)
+    {
+        var (fromSlow, fromHit) = (p.Sources[slowIndex], p.Sources[hitIndex]);
+        if (!regionDefined.Contains(fromHit) && (fromSlow == fromHit || fromSlow.Version < 0)) return true;
+        if (SameInBothArms(state, p, slowIndex, hitIndex, regionDefined) is { } same)
         {
-            while (value is Not not) value = not.Operand;
-            return value;
+            var value = state.Fresh(p.Target.Width);
+            hoisted.Add(new Define(address, value, same));
+            overrides[p.Target] = value;
+            return true;
         }
+        if (fromSlow.Version >= 0 && state.Used(p.Target)) return false;
+        overrides[p.Target] = new Variable(p.Target.Storage, -1);
+        return true;
     }
 
     /// <summary>快慢两臂各自内联尾派发（未先合流 VirtualInvokeData*）时，还原为一次接口查找与一次接口调用。</summary>
@@ -188,7 +196,7 @@ internal static class InterfaceDispatchPass
                 slowCallBlock = only;
             if (LastBeforeJump(slowCallBlock) is not Call { Op: null, Kind: CallKind.Indirect or CallKind.TailIndirect } indirectSlow
                 || ReferenceEquals(indirectSlow, call)) continue;
-            if (state.defs.Expand(indirectSlow.Target) is not Load { Width: 64 } slowLoad
+            if (state.Full(indirectSlow.Target) is not Load { Width: 64 } slowLoad
                 || slowLoad.Address is not Use slowPtr || slowPtr.Variable != result) continue;
 
             // 非尾调用内联在尾派发调用后接一个空白/纯跳转续接块（尤其在 try 内有异常边时）
@@ -260,13 +268,13 @@ internal static class InterfaceDispatchPass
             if (handler is not null && merge is null) continue;
             if (LandingSources(state, handler, calling, regionDefined) is not { } landing) continue;
             if (call.Arguments.Take(3).SelectMany(ExprMap.Walk).OfType<Use>().Any(u => regionDefined.Contains(u.Variable))) continue;
-            if (state.defs.Expand(call.Arguments[2]) is not Const slot) continue;
-            var target = state.defs.Expand(call.Arguments[0]);
-            if (state.defs.Expand(indirectHit.Target) is not Load { Width: 64 } hitLoad
+            if (state.Full(call.Arguments[2]) is not Const slot) continue;
+            var target = state.Full(call.Arguments[0]);
+            if (state.Full(indirectHit.Target) is not Load { Width: 64 } hitLoad
                 || !MatchesFastPath(state, hitLoad.Address, target, slot.Value)) continue;
 
-            var iface = state.defs.Expand(call.Arguments[1]);
-            if (ComparesOther(state, hitCallBlock, region, iface)) continue;
+            var iface = state.Full(call.Arguments[1]);
+            if (!FromScan(state, hitCallBlock, region, iface, target, hitLoad.Address)) continue;
             var operand = (iface is Symbol { Kind: SymbolKind.Class } cls ? cls.Value : null, (int)slot.Value);
             var data = state.Fresh();
             var op = new Call(call.Address, CallKind.Direct, call.Target)
@@ -295,13 +303,13 @@ internal static class InterfaceDispatchPass
                 if (expected is Unknown or Use { Variable.Version: < 0 } || expected == actual) return true;
                 // 查找结果里的方法指针只作调用目标：寄存器里留着它时不是实参。
                 if (DataField(expected) == 0) return true;
-                return DataField(expected) is { } at && state.defs.Expand(actual) is Load { Width: 64 } read && Linear(read.Address) is var (start, from)
+                return DataField(expected) is { } at && state.Full(actual) is Load { Width: 64 } read && Linear(read.Address) is var (start, from)
                     && start == fastBase + at && from.Count == fastTerms.Count && from.All(t => fastTerms.GetValueOrDefault(t.Key) == t.Value);
             }
             if (!indirectSlow.Sources.SequenceEqual(indirectHit.Sources) || indirectSlow.Arguments.Length != indirectHit.Arguments.Length
                 || !indirectSlow.Arguments.Zip(indirectHit.Arguments).All(p => SameArgument(p.First, p.Second))) continue;
             var newDefines = indirectSlow.Defines.Select(d => state.Fresh(d.Width)).ToArray();
-            var expandedSp = indirectSlow.StackPointer is { } sp ? state.defs.Expand(sp) : null;
+            var expandedSp = indirectSlow.StackPointer is { } sp ? state.Full(sp) : null;
             var dispatched = indirectSlow with
             {
                 Target = new Load(new Use(data, 64), 64),
@@ -326,18 +334,9 @@ internal static class InterfaceDispatchPass
                         overrides[p.Target] = defined;
                         continue;
                     }
-                    var (fromSlow, fromHit) = (p.Sources[slowIndex], p.Sources[hitIndex]);
-                    // 合并后取快臂的来源：慢臂上是同一个值，或是查找破坏过、没有含义的值。
-                    if (!regionDefined.Contains(fromHit) && (fromSlow == fromHit || fromSlow.Version < 0)) continue;
-                    if (SameInBothArms(state, p, slowIndex, hitIndex, regionDefined) is { } same)
-                    {
-                        var value = state.Fresh(p.Target.Width);
-                        hoisted.Add(new Define(call.Address, value, same));
-                        overrides[p.Target] = value;
-                        continue;
-                    }
-                    if (fromSlow.Version >= 0 && state.Used(p.Target)) { consistent = false; break; }
-                    overrides[p.Target] = new Variable(p.Target.Storage, -1);
+                    if (Reconciles(state, p, slowIndex, hitIndex, regionDefined, call.Address, overrides, hoisted)) continue;
+                    consistent = false;
+                    break;
                 }
                 if (!consistent) continue;
                 if (handler is null && head.Handler is null) CollapsePass.Collapse(head, merge, hit, [.. hoisted, op, dispatched], overrides, call.Address);
@@ -396,8 +395,8 @@ internal static class InterfaceDispatchPass
     /// <summary>φ 的两侧展开后是同一个不读内存、只依赖区域之外的值的表达式时返回它；查找本身不改变这样的值，所以与走哪一臂无关。</summary>
     private static Expr? SameInBothArms(IdiomState state, Phi phi, int slowIndex, int hitIndex, HashSet<Variable> regionDefined)
     {
-        var value = state.defs.Expand(new Use(phi.Sources[hitIndex], phi.Target.Width));
-        if (state.defs.Expand(new Use(phi.Sources[slowIndex], phi.Target.Width)) != value) return null;
+        var value = state.Full(new Use(phi.Sources[hitIndex], phi.Target.Width));
+        if (state.Full(new Use(phi.Sources[slowIndex], phi.Target.Width)) != value) return null;
         foreach (var part in ExprMap.Walk(value))
             if (part is Load || part is Use use && regionDefined.Contains(use.Variable)) return null;
         return value;

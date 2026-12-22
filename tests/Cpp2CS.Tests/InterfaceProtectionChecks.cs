@@ -11,7 +11,7 @@ namespace Cpp2CS.Tests;
 internal static class InterfaceProtectionChecks
 {
     private const ulong Lookup = 0x44a6d4;
-    private static readonly Variable Receiver = new(Storage.Gpr(20), 0), Flag = new(Storage.Gpr(21), 0);
+    private static readonly Variable Receiver = new(Storage.Gpr(20), 0), Listed = new(Storage.Gpr(21), 0);
     private static readonly Storage Kept = Storage.Gpr(24);
 
     private sealed class Layouts : ITypeLayouts
@@ -84,12 +84,12 @@ internal static class InterfaceProtectionChecks
         {
             Arguments = [self, method], Sources = registers[..2], Results = shape.Tail ? [] : [result], Defines = shape.Tail ? [] : [defined],
         };
-        head.Statements.Add(new Branch(8, new Compare(Cond.Eq, new Use(Flag, 64), Expr.C(0, 64)), find.Start, hit.Start));
+        head.Statements.Add(new Branch(8, new Compare(Cond.Ne, Word(new Use(Listed, 64)), iface), find.Start, hit.Start));
         find.Statements.Add(new Call(0x10, CallKind.Direct, Expr.C(Lookup, 64)) { Arguments = [self, iface, Expr.C(0, 32)], Sources = registers[..3], Results = [result], Defines = [data] });
         slow.Statements.Add(Invoke(0x20, Word(new Use(data, 64)), Word(Add(new Use(data, 64), Expr.C((ulong)layout.VirtualInvokeDataMethod, 64))), fromSlow));
         slowExit.Statements.Add(new Jump(0x30, merge.Start));
         Expr Entry(int extra) => Word(Add(Add(Word(self), new Binary(BinOp.Shl, new Use(offset, 64), Expr.C(4, 64), 64)), Expr.C((ulong)(layout.VtableMethodPointer(0) + extra), 64)));
-        hit.Statements.AddRange([new Define(0x40, offset, new Ir.Convert(ConvKind.SignExtend, new Load(Add(new Use(Flag, 64), Expr.C(8, 64)), 32), 64)), Invoke(0x44, Entry(0), Entry(layout.VirtualInvokeDataMethod), fromFast)]);
+        hit.Statements.AddRange([new Define(0x40, offset, new Ir.Convert(ConvKind.SignExtend, new Load(Add(new Use(Listed, 64), Expr.C(8, 64)), 32), 64)), Invoke(0x44, Entry(0), Entry(layout.VirtualInvokeDataMethod), fromFast)]);
         hitExit.Statements.Add(new Jump(0x50, merge.Start));
         merge.Statements.AddRange([new Phi(0x60, joined, [fromSlow, fromFast]), new Return(0x64) { Pieces = [new(0, new Use(joined, 64))] }]);
         var caught = new Variable(Kept, 9);

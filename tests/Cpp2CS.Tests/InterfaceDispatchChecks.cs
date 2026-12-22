@@ -108,6 +108,34 @@ internal static class InterfaceDispatchChecks
         /// <summary>慢臂第四个寄存器里是从查找结果的这个偏移处读出的值，而不是被查找破坏的残值。</summary>
         public ulong? SlowResidue { get; init; }
         public Stmt[] Entry { get; init; } = [];
+        /// <summary>命中臂的地址里多加的一项。</summary>
+        public Expr? HitExtra { get; init; }
+        /// <summary>命中臂第四个寄存器里是从虚表项的这个偏移处读出的值。</summary>
+        public ulong? HitResidue { get; init; }
+        /// <summary>命中臂的 MethodInfo 取自这个对象的类。</summary>
+        public Variable? HitMethodOwner { get; init; }
+        /// <summary>慢臂的 MethodInfo 不取自查找结果，而取自这个地址。</summary>
+        public Variable? SlowMethodOwner { get; init; }
+        /// <summary>命中臂的第四个实参放在另一个寄存器里。</summary>
+        public bool OtherSource { get; init; }
+        /// <summary>命中臂多带一个没有来源寄存器的实参。</summary>
+        public bool MoreArguments { get; init; }
+        /// <summary>接口写在比较的左边；条件写成不相等，命中在落空一侧；进入命中臂之前另经过一个块。</summary>
+        public bool InterfaceFirst { get; init; }
+        public bool Inverted { get; init; }
+        public bool Bridged { get; init; }
+        /// <summary>两臂先合流虚表项的地址，合流之后只调用一次。</summary>
+        public bool Merged { get; init; }
+        /// <summary>偏移离接口表项的距离；偏移取自另一张表；命中在条件不成立的一侧；接口表为空时也进入命中臂。</summary>
+        public ulong OffsetAt { get; init; } = 8;
+        public bool OtherTable { get; init; }
+        /// <summary>偏移的读取地址里多加的一项；偏移按 64 位读取。</summary>
+        public Expr? OffsetExtra { get; init; }
+        public bool WideOffset { get; init; }
+        /// <summary>接口表的地址经过几次复制才用到。</summary>
+        public int Copies { get; init; }
+        public bool WrongSide { get; init; }
+        public bool Unchecked { get; init; }
     }
 
     private sealed class Folded(MachineFunction function, HashSet<Block> removed, bool changed, Variable extra)
@@ -136,12 +164,24 @@ internal static class InterfaceDispatchChecks
         var (klass, count, table) = (Fresh(), Fresh(), Fresh());
         head.Statements.AddRange([new Define(0x10, klass, Word(new Use(Receiver, 64))), new Define(0x12, count, new Ir.Convert(ConvKind.ZeroExtend, new Load(Add(new Use(klass, 64), Expr.C(0x12a, 64)), 16), 64)),
             new Define(0x14, table, Word(Add(new Use(klass, 64), Expr.C(0xb0, 64)))),
-            new Branch(0x18, new Compare(Cond.Eq, new Use(count, 64), Expr.C(0, 64)), slow.Start, scan.Start)]);
+            new Branch(0x18, new Compare(Cond.Eq, new Use(count, 64), Expr.C(0, 64)), shape.Unchecked ? hit.Start : slow.Start, scan.Start)]);
+        for (var copy = 0; copy < shape.Copies; copy++)
+        {
+            var copied = Fresh();
+            head.Statements.Insert(head.Statements.Count - 1, new Define(0x15, copied, new Use(table, 64)));
+            table = copied;
+        }
         // for (i = 0; i < count; i++) if (table[i].interfaceType == wanted) 命中
         var (i, following, entryAt) = (Fresh(), Fresh(), Fresh());
+        var into = shape.Bridged ? Make(0x90) : hit;
         scan.Statements.AddRange([new Phi(0x20, i, [new Variable(Storage.Temp(499), 0), following]),
             new Define(0x22, entryAt, Add(new Use(table, 64), Times16("shift", new Use(i, 64)))),
-            new Branch(0x28, new Compare(Cond.Eq, Word(new Use(entryAt, 64)), new Symbol(SymbolKind.Class, shape.Compared)), hit.Start, step.Start)]);
+            shape.Inverted || shape.WrongSide ? new Branch(0x28, Found(shape.WrongSide ? Cond.Eq : Cond.Ne), step.Start, into.Start) : new Branch(0x28, Found(Cond.Eq), into.Start, step.Start)]);
+        Expr Found(Cond cond)
+        {
+            Expr listed = Word(new Use(entryAt, 64)), compared = new Symbol(SymbolKind.Class, shape.Compared);
+            return shape.InterfaceFirst ? new Compare(cond, compared, listed) : new Compare(cond, listed, compared);
+        }
         step.Statements.AddRange([new Define(0x30, following, Add(new Use(i, 64), Expr.C(1, 64))),
             new Branch(0x38, new Compare(Cond.Ult, new Use(following, 64), new Use(count, 64)), scan.Start, slow.Start)]);
 
@@ -151,18 +191,22 @@ internal static class InterfaceDispatchChecks
 
         var offset = Fresh();
         var hitClass = shape.HitReceiver == Receiver ? new Use(klass, 64) : Word(new Use(shape.HitReceiver, 64));
-        Expr raw = new Load(Add(new Use(entryAt, 64), Expr.C(8, 64)), 32);
+        var offsetAt = Add(shape.OtherTable ? Add(new Use(Other, 64), Times16("shift", new Use(i, 64))) : new Use(entryAt, 64), Expr.C(shape.OffsetAt, 64));
+        Expr raw = new Load(shape.OffsetExtra is { } beside ? Add(offsetAt, beside) : offsetAt, shape.WideOffset ? 64 : 32);
         if (shape.SlotInOffset) raw = new Binary(BinOp.Add, raw, Expr.C(shape.HitSlot, 32), 32);
-        Expr Data(int extra) => Add(Add(hitClass, Times16(shape.Scale, new Use(offset, 64))),
+        if (shape.HitExtra is { } more) hitClass = Add(hitClass, more);
+        Expr Data(int extra, Expr? owner = null) => Add(Add(owner ?? hitClass, Times16(shape.Scale, new Use(offset, 64))),
             Expr.C((ulong)(shape.SlotInOffset ? layout.ClassVtable : layout.VtableMethodPointer((int)shape.HitSlot)) + (ulong)extra, 64));
         if (shape.BeforeHit is not null) hit.Statements.Add(shape.BeforeHit);
-        hit.Statements.Add(new Define(0x42, offset, new Ir.Convert(ConvKind.SignExtend, raw, 64)));
+        hit.Statements.Add(new Define(0x42, offset, shape.WideOffset ? raw : new Ir.Convert(ConvKind.SignExtend, raw, 64)));
         var fast = new Call(0x44, kind, Word(Data(0)))
         {
             // 第四个寄存器是计算接口偏移留下的残值。
-            Arguments = [new Use(shape.HitReceiver, 64), shape.HitIndex, Word(Data(layout.VirtualInvokeDataMethod + (int)shape.HitMethod)), new Use(offset, 64)],
-            Sources = sources, Results = results, Defines = results.Select(r => new Variable(r, 31)).ToArray(),
+            Arguments = [new Use(shape.HitReceiver, 64), shape.HitIndex, Word(Data(layout.VirtualInvokeDataMethod + (int)shape.HitMethod, shape.HitMethodOwner is { } from ? Word(new Use(from, 64)) : null)),
+                shape.HitResidue is { } field ? Word(Data((int)field)) : new Use(offset, 64)],
+            Sources = shape.OtherSource ? [.. sources[..3], Storage.Gpr(27)] : sources, Results = results, Defines = results.Select(r => new Variable(r, 31)).ToArray(),
         };
+        if (shape.MoreArguments) fast = fast with { Arguments = [.. fast.Arguments, Expr.C(0, 64)] };
         hit.Statements.Add(fast);
         if (shape.AfterHit is not null) hit.Statements.Add(shape.AfterHit);
 
@@ -173,7 +217,7 @@ internal static class InterfaceDispatchChecks
         });
         var fallback = new Call(0x64, kind, Word(new Use(data, 64)))
         {
-            Arguments = [new Use(Receiver, 64), shape.SlowIndex, Word(Add(new Use(data, 64), Expr.C((ulong)layout.VirtualInvokeDataMethod, 64))),
+            Arguments = [new Use(Receiver, 64), shape.SlowIndex, Word(Add(new Use(shape.SlowMethodOwner ?? data, 64), Expr.C((ulong)layout.VirtualInvokeDataMethod, 64))),
                 shape.SlowResidue is { } residue ? Word(residue == 0 ? new Use(data, 64) : Add(new Use(data, 64), Expr.C(residue, 64))) : new Unknown("被调用破坏", 64)],
             Sources = sources, Results = results, Defines = results.Select(r => new Variable(r, 22)).ToArray(),
         };
@@ -183,11 +227,19 @@ internal static class InterfaceDispatchChecks
         var (joined, extra) = (new Variable(result, 41), new Variable(Storage.Gpr(24), 41));
         var blocks = new List<Block> { entry, head, scan, step, hit };
         MachineFunction.AddEdge(entry, head);
-        MachineFunction.AddEdge(head, slow);
+        MachineFunction.AddEdge(head, shape.Unchecked ? hit : slow);
         MachineFunction.AddEdge(head, scan);
         MachineFunction.AddEdge(step, scan);
-        MachineFunction.AddEdge(scan, hit);
-        MachineFunction.AddEdge(scan, step);
+        if (shape.Bridged)
+        {
+            into.Statements.Add(new Jump(0x90, hit.Start));
+            MachineFunction.AddEdge(into, hit);
+            blocks.Add(into);
+        }
+        var last = shape.Inverted || shape.WrongSide;
+        if (last) MachineFunction.AddEdge(scan, step);
+        MachineFunction.AddEdge(scan, into);
+        if (!last) MachineFunction.AddEdge(scan, step);
         MachineFunction.AddEdge(step, slow);
         if (!shape.Tail)
         {
@@ -207,9 +259,22 @@ internal static class InterfaceDispatchChecks
             if (shape.Extra is var (fromHit, fromSlow)) merge.Statements.Add(new Phi(0x70, extra, [fromSlow, fromHit]));
             merge.Statements.Add(new Return(0x74) { Pieces = [new(0, new Use(joined, 64)), .. shape.Extra is null ? Array.Empty<ReturnPiece>() : [new(8, new Use(extra, 64))]] });
         }
+        if (shape.Merged)
+        {
+            // 去掉两臂各自的调用，合流后按虚表项的地址调用一次。
+            var (near, pointer) = (Fresh(), Fresh());
+            hit.Statements[hit.Statements.IndexOf(fast)] = new Define(0x44, near, Data(0));
+            slow.Statements.Remove(fallback);
+            merge.Statements[0] = new Phi(0x70, pointer, [data, near]);
+            merge.Statements.Insert(shape.Extra is null ? 1 : 2, new Call(0x72, CallKind.Indirect, Word(new Use(pointer, 64)))
+            {
+                Arguments = [new Use(Receiver, 64), new Use(Index, 64), Word(Add(new Use(pointer, 64), Expr.C((ulong)layout.VirtualInvokeDataMethod, 64)))],
+                Sources = sources[..3], Results = results, Defines = [joined],
+            });
+        }
         blocks.Add(slow);
         if (!shape.Tail) blocks.Add(merge);
-        var function = new MachineFunction { Entry = 0, Range = new(0, 0x80, CodeRegion.Managed, default), Blocks = blocks };
+        var function = new MachineFunction { Entry = 0, Range = new(0, 0xa0, CodeRegion.Managed, default), Blocks = blocks };
         function.Renumber();
         var state = new IdiomState(new IdiomRewriter(facts), function);
         var changed = state.InterfaceDispatch();
@@ -244,6 +309,8 @@ internal static class InterfaceDispatchChecks
             Joined(new() { Slot = 3, HitSlot = 3 }, "非零槽号加在常量里");
             Joined(new() { Slot = 3, HitSlot = 3, SlotInOffset = true, Scale = "double-by-8" }, "非零槽号先加到接口偏移上");
             Joined(new() { Tail = true, Scale = "double-by-8" }, "两臂都是尾调用");
+            // 展开有深度上限：条件与偏移嵌套的深度不同，仍须认出是同一项。
+            for (var copies = 1; copies <= 7; copies++) Joined(new() { Copies = copies }, $"接口表的地址经过 {copies} 次复制");
 
             Kept(new() { Scale = "double-by-4" }, "接口偏移的倍数不是 16");
             Kept(new() { Slot = 3, HitSlot = 2 }, "槽号不同");
@@ -261,6 +328,21 @@ internal static class InterfaceDispatchChecks
                 Kept(new() { SlowResidue = (ulong)facts.RuntimeLayout.VirtualInvokeDataMethod, Tail = tail }, $"两臂的 MethodInfo 不同{(tail ? "（尾调用）" : "")}");
             }
             Kept(new() { Compared = Unrelated }, "扫描的接口与查找的接口不同");
+            foreach (var (form, name) in new[]
+            {
+                (new Shape { InterfaceFirst = true }, "接口写在比较的左边"), (new Shape { Inverted = true }, "命中在不相等的落空一侧"), (new Shape { Bridged = true }, "进入命中臂之前另经过一个块"),
+            })
+            {
+                Joined(form, name);
+                Kept(form with { Compared = Unrelated }, $"{name}而扫描的接口不同");
+            }
+            Kept(new() { HitExtra = new Use(Other, 64) }, "命中臂的地址多加了一项");
+            Kept(new() { HitExtra = Word(new Use(Receiver, 64)) }, "命中臂的地址里类指针加了两次");
+            Kept(new() { HitMethodOwner = Other }, "MethodInfo 取自另一个对象的类");
+            Kept(new() { SlowMethodOwner = Other }, "慢臂的 MethodInfo 不取自查找结果");
+            Kept(new() { SlowResidue = 16, HitResidue = 16 }, "两臂都读到虚表项之外");
+            Kept(new() { OtherSource = true }, "两臂的实参放在不同的寄存器里");
+            Kept(new() { MoreArguments = true }, "两臂的实参个数不同");
             var store = new Store(0x46, Add(new Use(Other, 64), Expr.C(16, 64)), Expr.C(1, 32));
             Kept(new() { BeforeHit = store }, "命中臂调用之前有写入");
             Kept(new() { AfterHit = store }, "命中臂调用之后还有写入");
@@ -268,7 +350,31 @@ internal static class InterfaceDispatchChecks
             Kept(new() { AfterHit = new Define(0x46, new(Storage.Gpr(25), 1), Expr.C(1, 64)) }, "命中臂调用之后还有别的计算");
             Kept(new() { AfterSlow = new Define(0x46, new(Storage.Gpr(25), 1), Expr.C(1, 64)) }, "慢臂调用之后还有别的计算");
 
+            foreach (var merged in new[] { false, true })
+            {
+                var name = merged ? "两臂先合流虚表项地址" : "两臂各自调用";
+                Kept(new() { Merged = merged, OffsetAt = 24 }, $"{name}：偏移取自接口表的下一项");
+                Kept(new() { Merged = merged, OtherTable = true }, $"{name}：偏移取自另一张表的同一下标");
+                Kept(new() { Merged = merged, OffsetExtra = new Use(Other, 64) }, $"{name}：偏移的读取地址多加了一项");
+                Kept(new() { Merged = merged, WideOffset = true }, $"{name}：偏移按 64 位读取");
+                Kept(new() { Merged = merged, WrongSide = true }, $"{name}：命中臂在接口不相同的一侧");
+                Kept(new() { Merged = merged, Unchecked = true }, $"{name}：命中臂另有一条没有比较接口的入边");
+                Kept(new() { Merged = merged, Compared = Unrelated }, $"{name}：扫描的是另一个接口");
+            }
+            foreach (var form in new[] { new Shape(), new() { InterfaceFirst = true }, new() { Inverted = true }, new() { Bridged = true }, new() { Slot = 3, HitSlot = 3, SlotInOffset = true } })
+            {
+                var once = Run(facts, form with { Merged = true });
+                check.True(once.Changed && once.Calls.Count(c => c.Op?.Kind == OpKind.InterfaceInvokeData) == 1 && once.Dispatch is not null && once.Calls.Length == 2,
+                    $"两臂先合流虚表项地址时折成一次接口查找 {platform}");
+            }
+
             var (left, right) = (new Variable(Storage.Gpr(24), 1), new Variable(Storage.Gpr(24), 2));
+            Kept(new() { Merged = true, Extra = (left, right) }, "先合流虚表项地址时，合流处另一个值在两臂上不同");
+            foreach (var slowSide in new[] { left, new Variable(Storage.Gpr(24), -1) })
+            {
+                var beside = Run(facts, new() { Merged = true, Extra = (left, slowSide) });
+                check.True(beside.Changed && beside.Phis.Single(p => p.Target == beside.Extra).Sources.Last() == left, $"先合流虚表项地址时，两臂上相同或被破坏的值照常合流 {platform}");
+            }
             Kept(new() { Extra = (left, right) }, "合流处另一个值在两臂上不同");
             var same = Run(facts, new() { Extra = (left, left) });
             check.True(same.Changed && same.Phis.Single(p => p.Target == same.Extra).Sources.Last() == left, $"两臂上相同的值照常合流 {platform}");
