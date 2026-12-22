@@ -102,6 +102,7 @@ internal static class ContractChecks
         UnregisteredObservationChecks.Run(check);
         MethodGuardChecks.Run(check);
         ConditionalAddressChecks.Run(check);
+        FloatSignBitChecks.Run(check);
         return check.Finish("平台合同");
     }
 

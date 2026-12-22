@@ -35,6 +35,8 @@ internal sealed partial class BodyBuilder
                 : new ChoiceValue(new ComparisonValue(Cond.Ne, held, new ConstantValue(0, typed, 64), types.Boolean), unboxed, new ComposedValue(parameter, []), parameter, Width(parameter));
         }
         if (sym is not LocalSym && locals.TryGetValue(sym, out var known)) return Coerce(known, expected, address);
+        // 用作浮点值的位置和浮点运算的操作数一样，改写最高位就是取绝对值或相反数。
+        if (expected is not null && types.Kind(expected) is TypeKind.Float or TypeKind.Double) sym = values.Syms.Floating(sym, Width(expected));
         switch (sym)
         {
             case ArgSym arg:

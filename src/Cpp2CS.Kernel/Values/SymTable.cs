@@ -283,6 +283,7 @@ public sealed partial class SymTable
         // 模 2 算术：低一位的加减等于异或，乘法等于与。
         if (width == 1 && op is BinOp.Add or BinOp.Sub or BinOp.Mul)
             return Binary(op == BinOp.Mul ? BinOp.And : BinOp.Xor, Slice(left, 0, 1), Slice(right, 0, 1), 1);
+        if (op is >= BinOp.FAdd and <= BinOp.FMaxNumber) (left, right) = (Floating(left, width), Floating(right, width));
         if (left is ConstSym lc && right is ConstSym rc && left.Width <= 64 && right.Width <= 64
             && Fold.Binary(op, new IrConst(lc.Value, lc.Width), new IrConst(rc.Value, rc.Width), width) is IrConst folded)
             return Const(folded.Value, width);
@@ -493,9 +494,29 @@ public sealed partial class SymTable
         return Concat(parts);
     }
 
+    /// <summary>
+    /// 按 width 位浮点数使用的值：只清掉最高位的是绝对值，只把最高位置一的是绝对值的相反数，只翻转最高位的是相反数。x86 没有对应的指令，用掩码做按位与、或、异或。
+    /// 几种写法每一位都相同，NaN 也只差符号位。同样的位当整数用时不经过这里，仍是位运算。
+    /// </summary>
+    public Sym Floating(Sym value, int width)
+    {
+        value = Resolve(value);
+        if (value.Width != width || width is not (32 or 64)) return value;
+        return value switch
+        {
+            ConcatSym { Parts: [var magnitude, ConstSym { Width: 1, Value: 0 }] } when Piece(magnitude) is var (whole, low, _) && low + width <= whole.Width
+                => Unary(UnOp.FAbs, Slice(whole, low, width), width),
+            OpSym { Op: { Kind: OperatorKind.Binary, Binary: BinOp.Or }, Args: [var operand, ConstSym mask] } when mask.Value == 1UL << (width - 1)
+                => Unary(UnOp.FNeg, Unary(UnOp.FAbs, operand, width), width),
+            OpSym { Op: { Kind: OperatorKind.Binary, Binary: BinOp.Xor }, Args: [var operand, ConstSym mask] } when mask.Value == 1UL << (width - 1)
+                => Unary(UnOp.FNeg, operand, width),
+            _ => value,
+        };
+    }
+
     public Sym Unary(UnOp op, Sym operand, int width)
     {
-        operand = Resolve(operand);
+        operand = op >= UnOp.FNeg ? Floating(operand, width) : Resolve(operand);
         if (op == UnOp.Not && width == 1 && operand.Width == 1) return Not(operand);
         if (operand is ConstSym c && Fold.Unary(op, new IrConst(c.Value, c.Width), width) is IrConst folded) return Const(folded.Value, width);
         if (op == UnOp.Not && operand is OpSym { Op: { Kind: OperatorKind.Unary } inner, Args: [var x] } && inner.Unary == UnOp.Not) return x;
@@ -504,7 +525,7 @@ public sealed partial class SymTable
 
     public Sym Convert(ConvKind kind, Sym operand, int width, FloatOverflowMode floatOverflow = FloatOverflowMode.Saturate)
     {
-        operand = Resolve(operand);
+        operand = kind is ConvKind.FloatToSInt or ConvKind.FloatToUInt or ConvKind.FloatToFloat ? Floating(operand, operand.Width) : Resolve(operand);
         switch (kind)
         {
             case ConvKind.ZeroExtend: return ZeroExtend(operand, width);
@@ -526,8 +547,9 @@ public sealed partial class SymTable
 
     public Sym Compare(Cond cond, Sym left, Sym right)
     {
-        left = Resolve(left);
-        right = Resolve(right);
+        var floating = cond is >= Cond.FEq and <= Cond.FUne;
+        left = floating ? Floating(left, left.Width) : Resolve(left);
+        right = floating ? Floating(right, right.Width) : Resolve(right);
         if (left is ConstSym lc && right is ConstSym rc && Fold.Compare(cond, new IrConst(lc.Value, lc.Width), new IrConst(rc.Value, rc.Width)) is IrConst folded)
             return Const(folded.Value, 1);
         // 只取 0/1 的值与 0 或 1 的相等比较就是那一位或其否定。
