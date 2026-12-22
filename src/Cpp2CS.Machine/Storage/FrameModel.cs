@@ -30,7 +30,7 @@ public sealed record FrameReach(IReadOnlyList<Store> Stores, bool FromEntry, Stm
 
 /// <summary>
 /// 方法的固定帧内存模型。地址按流不敏感的指向关系解析（经寄存器、私有栈槽、常量偏移与选择传递），
-/// 动态分配的区域不覆盖固定帧。地址的使用分为直接访问、调用的有界访问与逃逸；逃逸的地址可访问其上方的整段内存，
+/// 动态分配的区域不覆盖固定帧。地址的使用分为直接访问、调用的有界访问与逃逸；逃逸的地址可访问其上方直到入口 SP 的整段内存，
 /// 除非签名给出长度。各规则通过这里的查询判断“这里存的是什么、谁能看到”，不再各写一份。
 /// 调用后再读取实参区的值不属于 clang 的生成形态，因此 SP 记录本身不算访问。
 /// </summary>
@@ -106,7 +106,7 @@ public sealed class FrameModel
         if (!ranges.TryGetValue(call.Site, out var used)) yield break;
         foreach (var range in used)
             if ((range.Access & MemoryAccess.Read) != 0)
-                yield return (range.Offset, range.Size < 0 ? long.MaxValue : range.Offset + range.Size);
+                yield return (range.Offset, range.Size < 0 ? Ceiling(range.Offset) : range.Offset + range.Size);
     }
 
     private bool ReadsDirectly(Stmt statement, long offset, int bytes)
@@ -115,7 +115,7 @@ public sealed class FrameModel
         {
             if (Unknown(load.Address)) return true;
             if (Points(load.Address).Any(at => at < offset + bytes && offset < at + load.Width / 8)) return true;
-            if (IndexedRoots(load.Address).Any(root => root < offset + bytes)) return true;
+            if (IndexedRoots(load.Address).Any(root => Overlaps(root, null, offset, bytes))) return true;
         }
         return false;
     }
@@ -184,7 +184,7 @@ public sealed class FrameModel
                 }
                 foreach (var load in ExprMap.Operands(statement).SelectMany(ExprMap.Walk).OfType<Load>())
                 {
-                    if (Unknown(load.Address) || IndexedRoots(load.Address).Any(root => root < offset + bytes)) return false;
+                    if (Unknown(load.Address) || IndexedRoots(load.Address).Any(root => Overlaps(root, null, offset, bytes))) return false;
                     if (!Points(load.Address).Any(at => at < offset + bytes && offset < at + load.Width / 8)) continue;
                     var reach = Reach(block, i, offset, bytes);
                     if (!reach.Complete || reach.Stores.Any(insideStores.Contains)) return false;
@@ -280,7 +280,13 @@ public sealed class FrameModel
     }
 
     private static bool Overlaps(long start, int? size, long offset, int bytes) =>
-        start < offset + bytes && (size is null || offset < start + size);
+        start < offset + bytes && (size is { } known ? offset < start + known : offset < Ceiling(start));
+
+    /// <summary>
+    /// 大小未知的访问从 start 起最远能到的位置。入口 SP 以下是本函数自己的帧，以上是返回地址、实参回存区与调用方的内存：
+    /// 本函数的局部对象和传出的栈实参都不跨过入口 SP。
+    /// </summary>
+    private static long Ceiling(long start) => start < 0 ? 0 : long.MaxValue;
 
     // ---- 指向关系 ----
 
@@ -493,10 +499,10 @@ public sealed class FrameModel
         if (call.StackPointer is not { } pointer || Slot(pointer) is not { } sp) return false;
         var argStart = sp + calls.StackReadOffset(call);
         if (offset + bytes <= argStart) return false;
-        return calls.StackRead(call) is not { } read || offset < argStart + read;
+        return offset < (calls.StackRead(call) is { } read ? argStart + read : Ceiling(argStart));
     }
 
-    /// <summary>栈槽中的地址：槽本身可被观察，或可能作为未读取的栈实参传出时，其中的地址也逃逸。</summary>
+    /// <summary>栈槽中的地址：槽本身可被观察，或可能作为未读取的栈实参传出时，其中的地址也逃逸。只写这个槽的调用读不到其中的地址。</summary>
     private void SolveEscapes()
     {
         var statements = function.Blocks.SelectMany(b => b.Statements).OfType<Call>().ToArray();
@@ -508,7 +514,7 @@ public sealed class FrameModel
             {
                 if (slot == UnknownOffset || done.Contains(slot)) continue;
                 var observed = Escaped(slot, 8) || !loaded.Contains(slot) && statements.Any(c => ReadsOnStack(c, slot, 8))
-                    || ranges.Values.Any(used => used.Any(r => Overlaps(r.Offset, r.Size < 0 ? null : r.Size, slot, 8)));
+                    || ranges.Values.Any(used => used.Any(r => (r.Access & MemoryAccess.Read) != 0 && Overlaps(r.Offset, r.Size < 0 ? null : r.Size, slot, 8)));
                 if (!observed) continue;
                 done.Add(slot);
                 foreach (var value in values) escaped.Add((value, null));
