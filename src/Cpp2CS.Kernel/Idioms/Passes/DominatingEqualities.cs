@@ -69,6 +69,9 @@ internal sealed class DominatingEqualities
                     case Call call:
                         foreach (var target in call.Defines) RecordDef(target);
                         break;
+                    case OrderedAccess { Defined: { } target }:
+                        RecordDef(target);
+                        break;
                 }
             }
         foreach (var duplicate in duplicateDefs) pureAliases.Remove(duplicate);
@@ -86,7 +89,7 @@ internal sealed class DominatingEqualities
 
             void RecordEdge(Block scope, bool truth)
             {
-                if (scope.Predecessors.Count != 1 || scope.Predecessors[0] != block) return;
+                if (scope == function.Blocks[0] || scope.Predecessors.Count != 1 || scope.Predecessors[0] != block) return;
                 if (!TryExtractEquality(branch.Condition, truth, pureAliases, duplicateDefs, out var slice, out var value)) return;
                 if (!facts.TryGetValue(slice.Variable, out var list))
                     facts[slice.Variable] = list = [];
@@ -120,6 +123,25 @@ internal sealed class DominatingEqualities
         if (!found) return false;
         value = result;
         return true;
+    }
+
+    /// <summary>检查表达式或其沿纯别名链追踪到的任一变量是否出现在给定重定义集合中。</summary>
+    internal bool TouchesOverwritten(Expr expr, IReadOnlyDictionary<Variable, Expr> overwritten)
+    {
+        if (overwritten.Count == 0) return false;
+        foreach (var use in ExprMap.Walk(expr).OfType<Use>())
+            if (TouchesVariable(use.Variable, overwritten, 0)) return true;
+        return false;
+    }
+
+    private bool TouchesVariable(Variable variable, IReadOnlyDictionary<Variable, Expr> overwritten, int depth)
+    {
+        if (depth > 16) return true;
+        if (overwritten.ContainsKey(variable) || duplicateDefs.Contains(variable)) return true;
+        if (!pureAliases.TryGetValue(variable, out var target)) return false;
+        foreach (var use in ExprMap.Walk(target).OfType<Use>())
+            if (TouchesVariable(use.Variable, overwritten, depth + 1)) return true;
+        return false;
     }
 
     private static bool IsPureSliceOrUse(Expr expr) => expr switch
@@ -175,7 +197,8 @@ internal sealed class DominatingEqualities
         }
         if (!TryBitSlice(expr, pureAliases, duplicateDefs, 0, out slice)) return false;
         if (expr.Width != slice.Width || slice.Width > constant.Width) return false;
-        value = rawValue & Mask(slice.Width);
+        if ((rawValue & ~Mask(slice.Width)) != 0) return false;
+        value = rawValue;
         return true;
     }
 

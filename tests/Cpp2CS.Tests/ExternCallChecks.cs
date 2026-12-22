@@ -935,6 +935,76 @@ internal static class ExternCallChecks
             var dupFn = MakeGraph([dupEntry, dupOther, dupHead, dupSlow, dupMerge], (dupEntry, dupOther), (dupEntry, dupHead), (dupHead, dupMerge), (dupHead, dupSlow), (dupSlow, dupMerge));
             check.True(!DominatingEqualities.TryCreate(dupFn)!.TryConstant(new Use(dupV, 8), dupHead, out _), "查询反例：多重定义变量不成立");
         }
+
+        // 7. 慢路径改写写回守卫变量及纯别名链；有序访存重复定义；入口块作用域；常量高位超出位段。
+        {
+            var ovEntry = new Block(0x100) { End = 0x110 };
+            var ovOther = new Block(0x110) { End = 0x120 };
+            var ovHead = new Block(0x120) { End = 0x130 };
+            var ovSlow = new Block(0x130) { End = 0x140 };
+            var ovMerge = new Block(0x140) { End = 0x150 };
+            var ov = new Variable(Storage.Gpr(3), 1);
+            ovEntry.Statements.Add(new Branch(0x108, new Compare(Cond.Ne, new Use(ov, 32), Expr.C(1, 32)), ovOther.Start, ovHead.Start));
+            ovOther.Statements.Add(new Return(0x110));
+            ovSlow.Statements.Add(new Define(0x130, ov, Expr.C(0, 8)));
+            AddMetaGuard(ovHead, ovSlow, ovMerge, Expr.C(0, 8), new Use(ov, 8));
+            var ovFn = MakeGraph([ovEntry, ovOther, ovHead, ovSlow, ovMerge], (ovEntry, ovOther), (ovEntry, ovHead), (ovHead, ovMerge), (ovHead, ovSlow), (ovSlow, ovMerge));
+            check.True(!new IdiomState(new IdiomRewriter(facts), ovFn).OnceGuards(), "守卫反例：慢路径改写写回守卫的变量时不得沿用入口等于 1 的事实");
+
+            var alEntry = new Block(0x100) { End = 0x110 };
+            var alOther = new Block(0x110) { End = 0x120 };
+            var alHead = new Block(0x120) { End = 0x130 };
+            var alSlow = new Block(0x130) { End = 0x140 };
+            var alMerge = new Block(0x140) { End = 0x150 };
+            var src = new Variable(Storage.Gpr(4), 1);
+            var mid = new Variable(Storage.Gpr(5), 1);
+            var alias = new Variable(Storage.Gpr(6), 1);
+            alEntry.Statements.Add(new Branch(0x108, new Compare(Cond.Ne, new Use(src, 32), Expr.C(1, 32)), alOther.Start, alHead.Start));
+            alOther.Statements.Add(new Return(0x110));
+            alHead.Statements.Add(new Define(0x120, mid, new Use(src, 32)));
+            alHead.Statements.Add(new Define(0x124, alias, new Ir.Convert(ConvKind.Truncate, new Use(mid, 32), 8)));
+            alSlow.Statements.Add(new Define(0x130, src, Expr.C(0, 32)));
+            AddMetaGuard(alHead, alSlow, alMerge, Expr.C(0, 8), new Use(alias, 8));
+            var alFn = MakeGraph([alEntry, alOther, alHead, alSlow, alMerge], (alEntry, alOther), (alEntry, alHead), (alHead, alMerge), (alHead, alSlow), (alSlow, alMerge));
+            var alEq = DominatingEqualities.TryCreate(alFn)!;
+            check.True(alEq.TouchesOverwritten(new Use(alias, 8), new Dictionary<Variable, Expr> { [mid] = Expr.C(0, 32) }),
+                "查询反例：纯别名链中间变量被改写时必须判定为受影响");
+            check.True(!new IdiomState(new IdiomRewriter(facts), alFn).OnceGuards(),
+                "守卫反例：慢路径改写纯别名链源变量时不得沿用入口等于 1 的事实");
+
+            var oaEntry = new Block(0x100) { End = 0x110 };
+            var oaOther = new Block(0x110) { End = 0x120 };
+            var oaHead = new Block(0x120) { End = 0x130 };
+            var oaV = new Variable(Storage.Gpr(0), 1);
+            oaEntry.Statements.Add(new Define(0x100, oaV, Expr.C(0, 32)));
+            oaEntry.Statements.Add(new Branch(0x108, new Compare(Cond.Ne, new Use(oaV, 8), Expr.C(0, 8)), oaOther.Start, oaHead.Start));
+            oaOther.Statements.Add(new Return(0x110));
+            oaHead.Statements.Add(new OrderedAccess(0x120, Expr.C(0x800, 64), 32, MemoryOrder.AcquireRCsc, null, Storage.Gpr(0)) { Defined = oaV });
+            oaHead.Statements.Add(new Return(0x128));
+            var oaFn = MakeGraph([oaEntry, oaOther, oaHead], (oaEntry, oaOther), (oaEntry, oaHead));
+            check.True(!DominatingEqualities.TryCreate(oaFn)!.TryConstant(new Use(oaV, 8), oaHead, out _),
+                "查询反例：OrderedAccess.Defined 计入重复定义时不成立");
+
+            var entHead = new Block(0x100) { End = 0x110 };
+            var entOther = new Block(0x110) { End = 0x120 };
+            var entV = new Variable(Storage.Gpr(0), 1);
+            entHead.Statements.Add(new Branch(0x108, new Compare(Cond.Eq, new Use(entV, 8), Expr.C(0, 8)), entHead.Start, entOther.Start));
+            entOther.Statements.Add(new Return(0x110));
+            var entFn = MakeGraph([entHead, entOther], (entHead, entHead), (entHead, entOther));
+            check.True(!DominatingEqualities.TryCreate(entFn)!.TryConstant(new Use(entV, 8), entHead, out _),
+                "查询反例：事实作用块为函数入口块时不登记");
+
+            var hiEntry = new Block(0x100) { End = 0x110 };
+            var hiOther = new Block(0x110) { End = 0x120 };
+            var hiHead = new Block(0x120) { End = 0x130 };
+            var hiV = new Variable(Storage.Gpr(0), 1);
+            hiEntry.Statements.Add(new Branch(0x108, new Compare(Cond.Ne, new Use(hiV, 8), Expr.C(0x100, 32)), hiOther.Start, hiHead.Start));
+            hiOther.Statements.Add(new Return(0x110));
+            hiHead.Statements.Add(new Return(0x120));
+            var hiFn = MakeGraph([hiEntry, hiOther, hiHead], (hiEntry, hiOther), (hiEntry, hiHead));
+            check.True(!DominatingEqualities.TryCreate(hiFn)!.TryConstant(new Use(hiV, 8), hiHead, out _),
+                "查询反例：比较常量高位超出被比较位段时不登记");
+        }
     }
 
     private static ProgramFacts Facts(ProgramModel model, ImageDocument image, IHelperDirectory? helpers = null, PInvokeCacheSlots? pInvokes = null, UsageSlots? usages = null)

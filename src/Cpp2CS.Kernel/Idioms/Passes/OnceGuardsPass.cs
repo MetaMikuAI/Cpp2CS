@@ -492,8 +492,9 @@ internal static class OnceGuardsPass
         {
             if (Normal(value, line, 0) is Const { Value: 1, Width: 8 }) return true;
             if (value.Width != 8) return false;
-            return !ExprMap.Walk(value).OfType<Use>().Any(u => line.Values.ContainsKey(u.Variable))
-                && getEqualities()?.TryConstant(value, block, out var constant) == true
+            return getEqualities() is { } equalities
+                && !equalities.TouchesOverwritten(value, line.Values)
+                && equalities.TryConstant(value, block, out var constant)
                 && constant == 1;
         }
 
