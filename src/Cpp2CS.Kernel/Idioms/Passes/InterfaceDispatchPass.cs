@@ -116,15 +116,60 @@ internal static class InterfaceDispatchPass
 
     private static bool MatchesFastPath(IdiomState state, Expr fastData, Expr target, ulong slotValue)
     {
-        // 命中一侧的值 = klass + (offset << 4) + vtable + slot * 16，klass = *obj
-        // 槽位或者加在常量里（vtable + slot*16），或者先加到 offset 上再移位（(offset + slot) << 4）
-        var terms = TermsPass.Terms(fastData);
-        var constant = terms.OfType<Const>().Aggregate(0UL, (sum, c) => sum + c.Value);
-        var scaled = terms.Where(t => t is not Const && t != new Load(target, 64)).ToList();
-        if (!terms.Contains(new Load(target, 64)) || scaled is not [Binary { Op: BinOp.Shl, Right: Const { Value: 4 } } shifted])
-            return false;
-        return constant == (ulong)state.facts.RuntimeLayout.VtableMethodPointer((int)slotValue)
-            || constant == (ulong)state.facts.RuntimeLayout.ClassVtable && (slotValue == 0 || ExprMap.Walk(shifted.Left).Contains(Expr.C(slotValue, 32)));
+        // 命中一侧的值 = klass + offset * 16 + vtable + slot * 16，klass = *obj
+        // 槽位或者加在常量里（vtable + slot*16），或者先加到 offset 上再乘（(offset + slot) * 16）
+        var layout = state.facts.RuntimeLayout;
+        var (constant, terms) = Linear(fastData);
+        var klass = new Load(target, 64);
+        if (terms.Count != 2 || terms.GetValueOrDefault(klass) != 1) return false;
+        var (offset, scale) = terms.Single(t => t.Key != klass);
+        if (scale != (ulong)layout.VirtualInvokeDataSize) return false;
+        while (offset is Ir.Convert conversion) offset = conversion.Operand;
+        var added = offset is Binary { Op: BinOp.Add, Right: Const slot } ? slot.Value : 0;
+        return constant + added * scale == (ulong)layout.VtableMethodPointer((int)slotValue);
+    }
+
+    /// <summary>
+    /// 64 位地址写成 常量 + Σ 系数·原子（模 2^64）。左移、乘常量、与自身相加只是同一个系数的不同写法；
+    /// 扩展与更窄的加法在溢出时不能拆开，整体当作原子。
+    /// </summary>
+    internal static (ulong Constant, Dictionary<Expr, ulong> Terms) Linear(Expr address)
+    {
+        var constant = 0UL;
+        var terms = new Dictionary<Expr, ulong>();
+        void Collect(Expr value, ulong factor)
+        {
+            switch (value)
+            {
+                case Const c: constant += c.Value * factor; break;
+                case Binary { Op: BinOp.Add, Width: 64 } add: Collect(add.Left, factor); Collect(add.Right, factor); break;
+                case Binary { Op: BinOp.Mul, Width: 64, Right: Const by } product: Collect(product.Left, factor * by.Value); break;
+                case Binary { Op: BinOp.Shl, Width: 64, Right: Const { Value: < 64 } by } shifted: Collect(shifted.Left, factor << (int)by.Value); break;
+                default: terms[value] = terms.GetValueOrDefault(value) + factor; break;
+            }
+        }
+        Collect(address, 1);
+        return (constant, terms);
+    }
+
+    /// <summary>块末跳转之前的最后一条语句：臂单独成块时，调用之后还有回到合流点的跳转。</summary>
+    private static Stmt? LastBeforeJump(Block block) => block.Statements.LastOrDefault(s => s is not (Jump or Nop));
+
+    /// <summary>进入命中臂的条件拿接口表项与另一个接口比较时，它不是这次查找的快路径。</summary>
+    private static bool ComparesOther(IdiomState state, Block hit, HashSet<Block> region, Expr iface)
+    {
+        var entered = hit;
+        while (entered.Predecessors is [var previous] && region.Contains(previous) && previous.Statements.LastOrDefault() is not Branch) entered = previous;
+        return entered.Predecessors.Any(p => p.Statements.LastOrDefault() is Branch branch
+            && state.defs.Expand(branch.Condition) is var condition && StripNot(condition) is Compare { Cond: Cond.Eq or Cond.Ne } compare
+            && (compare.Left is Load { Width: 64 } && compare.Right is Symbol { Kind: SymbolKind.Class } && compare.Right != iface
+                || compare.Right is Load { Width: 64 } && compare.Left is Symbol { Kind: SymbolKind.Class } && compare.Left != iface));
+
+        static Expr StripNot(Expr value)
+        {
+            while (value is Not not) value = not.Operand;
+            return value;
+        }
     }
 
     /// <summary>快慢两臂各自内联尾派发（未先合流 VirtualInvokeData*）时，还原为一次接口查找与一次接口调用。</summary>
@@ -141,7 +186,7 @@ internal static class InterfaceDispatchPass
                 && only != slow && !only.Statements.Any(s => ReferenceEquals(s, call))
                 && slowCallBlock.Statements.All(s => s is Define or Phi or Jump or Nop || ReferenceEquals(s, call)))
                 slowCallBlock = only;
-            if (slowCallBlock.Statements.LastOrDefault() is not Call { Op: null, Kind: CallKind.Indirect or CallKind.TailIndirect } indirectSlow
+            if (LastBeforeJump(slowCallBlock) is not Call { Op: null, Kind: CallKind.Indirect or CallKind.TailIndirect } indirectSlow
                 || ReferenceEquals(indirectSlow, call)) continue;
             if (state.defs.Expand(indirectSlow.Target) is not Load { Width: 64 } slowLoad
                 || slowLoad.Address is not Use slowPtr || slowPtr.Variable != result) continue;
@@ -201,7 +246,7 @@ internal static class InterfaceDispatchPass
             var hitCallBlock = hit;
             while (hitCallBlock.Statements.All(s => s is Jump or Nop) && hitCallBlock.Predecessors is [var prev] && region.Contains(prev))
                 hitCallBlock = prev;
-            if (hitCallBlock.Statements.LastOrDefault() is not Call { Op: null } indirectHit || indirectHit.Kind != indirectSlow.Kind) continue;
+            if (LastBeforeJump(hitCallBlock) is not Call { Op: null } indirectHit || indirectHit.Kind != indirectSlow.Kind) continue;
             if (!region.SelectMany(b => b.Statements).All(s => s is Define or Phi or Branch or Jump or Nop
                 || ReferenceEquals(s, call) || ReferenceEquals(s, indirectSlow) || ReferenceEquals(s, indirectHit))) continue;
             if (indirectSlow.Defines.Length != indirectHit.Defines.Length
@@ -221,6 +266,7 @@ internal static class InterfaceDispatchPass
                 || !MatchesFastPath(state, hitLoad.Address, target, slot.Value)) continue;
 
             var iface = state.defs.Expand(call.Arguments[1]);
+            if (ComparesOther(state, hitCallBlock, region, iface)) continue;
             var operand = (iface is Symbol { Kind: SymbolKind.Class } cls ? cls.Value : null, (int)slot.Value);
             var data = state.Fresh();
             var op = new Call(call.Address, CallKind.Direct, call.Target)
@@ -231,19 +277,29 @@ internal static class InterfaceDispatchPass
                 Defines = [data],
             };
             var methodOffset = (ulong)state.facts.RuntimeLayout.VirtualInvokeDataMethod;
-            Expr RewriteData(Expr expr)
+            // 只展开区域内的定义：区域内没有写入，读取搬到分派处仍是同一个值；区域外读出的值之后可能已被改写，保留变量。
+            Expr Inner(Expr expr, int depth = 16) => depth == 0 ? expr : Fold.Simplify(ExprMap.Map(expr, e =>
+                e is Use use && regionDefined.Contains(use.Variable) && state.defs.Raw(use.Variable) is { } value
+                    ? Fold.Convert(ConvKind.Truncate, Inner(value, depth - 1), use.Width) : null));
+            // 慢臂从查找结果的这个偏移处读取时给出偏移。
+            ulong? DataField(Expr expr) => expr is Load { Width: 64 } load && Linear(load.Address) is var (at, from)
+                && from.Count == 1 && from.GetValueOrDefault(new Use(result, 64)) == 1 && (at == 0 || at == methodOffset) ? at : null;
+            Expr RewriteData(Expr expr) => Inner(expr) is var value && DataField(value) is { } at
+                ? new Load(at == 0 ? new Use(data, 64) : new Binary(BinOp.Add, new Use(data, 64), Expr.C(at, 64), 64), 64) : value;
+            // 两臂的实参逐一相同才是同一次分派：慢臂读查找结果的字段，快臂读虚表项里同一偏移的字段。
+            // 查找破坏过的寄存器不可能是分派的实参，快臂在那里只是留着别的残值。
+            var (fastBase, fastTerms) = Linear(hitLoad.Address);
+            bool SameArgument(Expr slowArgument, Expr hitArgument)
             {
-                var expanded = state.defs.Expand(expr);
-                if (expanded is Load { Width: 64 } load)
-                {
-                    if (load.Address is Use ptr && ptr.Variable == result)
-                        return new Load(new Use(data, 64), 64);
-                    if (TermsPass.Terms(load.Address).OrderBy(t => t is not Const).ToArray() is [Const c, Use mPtr]
-                        && mPtr.Variable == result && c.Value == methodOffset)
-                        return new Load(new Binary(BinOp.Add, new Use(data, 64), Expr.C(methodOffset, 64), 64), 64);
-                }
-                return expanded;
+                var (expected, actual) = (Inner(slowArgument), Inner(hitArgument));
+                if (expected is Unknown or Use { Variable.Version: < 0 } || expected == actual) return true;
+                // 查找结果里的方法指针只作调用目标：寄存器里留着它时不是实参。
+                if (DataField(expected) == 0) return true;
+                return DataField(expected) is { } at && state.defs.Expand(actual) is Load { Width: 64 } read && Linear(read.Address) is var (start, from)
+                    && start == fastBase + at && from.Count == fastTerms.Count && from.All(t => fastTerms.GetValueOrDefault(t.Key) == t.Value);
             }
+            if (!indirectSlow.Sources.SequenceEqual(indirectHit.Sources) || indirectSlow.Arguments.Length != indirectHit.Arguments.Length
+                || !indirectSlow.Arguments.Zip(indirectHit.Arguments).All(p => SameArgument(p.First, p.Second))) continue;
             var newDefines = indirectSlow.Defines.Select(d => state.Fresh(d.Width)).ToArray();
             var expandedSp = indirectSlow.StackPointer is { } sp ? state.defs.Expand(sp) : null;
             var dispatched = indirectSlow with
@@ -270,7 +326,9 @@ internal static class InterfaceDispatchPass
                         overrides[p.Target] = defined;
                         continue;
                     }
-                    if (!regionDefined.Contains(p.Sources[hitIndex])) continue;
+                    var (fromSlow, fromHit) = (p.Sources[slowIndex], p.Sources[hitIndex]);
+                    // 合并后取快臂的来源：慢臂上是同一个值，或是查找破坏过、没有含义的值。
+                    if (!regionDefined.Contains(fromHit) && (fromSlow == fromHit || fromSlow.Version < 0)) continue;
                     if (SameInBothArms(state, p, slowIndex, hitIndex, regionDefined) is { } same)
                     {
                         var value = state.Fresh(p.Target.Width);
@@ -278,7 +336,7 @@ internal static class InterfaceDispatchPass
                         overrides[p.Target] = value;
                         continue;
                     }
-                    if (p.Sources[slowIndex].Version >= 0 && state.Used(p.Target)) { consistent = false; break; }
+                    if (fromSlow.Version >= 0 && state.Used(p.Target)) { consistent = false; break; }
                     overrides[p.Target] = new Variable(p.Target.Storage, -1);
                 }
                 if (!consistent) continue;

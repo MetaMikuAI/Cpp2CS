@@ -1,0 +1,341 @@
+using System.Reflection;
+using Cpp2CS.Facts;
+using Cpp2CS.Idioms;
+using Cpp2CS.Image;
+using Cpp2CS.Ir;
+using Cpp2CS.Machine.Flow;
+using Cpp2CS.Machine.Ssa;
+
+namespace Cpp2CS.Tests;
+
+/// <summary>
+/// 接口分派的快慢两臂各自做间接调用时折成一次：沿接口表扫描、命中取虚表项、没命中调用查找函数。
+/// 只差一处就不是同一次分派的写法必须保持原样。
+/// </summary>
+internal static class InterfaceDispatchChecks
+{
+    private const ulong Lookup = 0x44a6d4;
+
+    private sealed class Layouts : ITypeLayouts
+    {
+        public TypeLayout? Of(DefinitionRef type) => null;
+        public (int Size, int Alignment) SizeAndAlignment(TypeRef type) => (8, 8);
+        public (int Size, int Alignment)? TrySizeAndAlignment(TypeRef type) => (8, 8);
+    }
+
+    private sealed class EmptyCodeMap(ImageDocument image) : ICodeMap
+    {
+        public ImageDocument Image => image;
+        public IReadOnlyList<CodeFunction> Functions => [];
+        public IReadOnlyList<(ImageSection Section, ReadOnlyMemory<byte> Bytes)> CodeSections => [];
+        public IReadOnlyDictionary<ulong, ErratumPatch> Patches => new Dictionary<ulong, ErratumPatch>();
+        public IReadOnlyList<CodeGap> Gaps => [];
+        public IReadOnlyList<string> FdeSkipped => [];
+        public IReadOnlyDictionary<ulong, string> ReferencedWithoutFde => new Dictionary<ulong, string>();
+        public int IndexOf(ulong address) => -1;
+        public CodeFunction? At(ulong address) => null;
+        public bool IsEntry(ulong address) => false;
+        public int EntryIndex(ulong address) => -1;
+        public uint? Word(ulong pc) => null;
+        public CodeRegion RegionOf(ulong address) => CodeRegion.Other;
+    }
+
+    private static ProgramFacts Facts(bool win64)
+    {
+        var model = RuleCheckModel.Build(false).Model;
+        var map = new EmptyCodeMap(model.Image);
+        var layout = RuntimeLayoutTable.Get(win64 ? TargetAbi.Msvc : TargetAbi.Itanium);
+        return new ProgramFacts(new BaseFacts
+        {
+            Model = model, Code = map, Machine = new Arm64Machine(map), RuntimeLayout = layout,
+            Abi = win64 ? new Cpp2CS.Front.X64.Win64ManagedAbi(new Layouts()) : new ManagedAbi(new Layouts(), layout),
+            Helpers = new HelperDirectory(new Dictionary<ulong, RuntimeHelper> { [Lookup] = new(Lookup, HelperKind.InterfaceLookup, null, "test", 1) }),
+            Registrations = new Registrations
+            {
+                CodeRegistration = 0, MetadataRegistration = 0, Entries = [], ByAddress = new Dictionary<ulong, CodeEntry[]>(),
+                Rgctx = new Dictionary<(string, uint), RgctxEntry[]>(), MetadataUsageSlots = [],
+                TypePointers = new Dictionary<ulong, int>(), InvokerOf = new Dictionary<MethodDef, int>(),
+            },
+        });
+    }
+
+    private static DefinitionRef Interface(string name) => new(new TypeDef
+    {
+        Index = 0, Assembly = "Tests.dll", Namespace = "Tests", Name = name, Token = 0,
+        Attributes = TypeAttributes.Public | TypeAttributes.Interface | TypeAttributes.Abstract, IsValueType = false, IsEnum = false,
+    }, []);
+
+    private static readonly DefinitionRef Wanted = Interface("IWanted"), Unrelated = Interface("IUnrelated");
+
+    private static Expr Add(Expr a, Expr b) => new Binary(BinOp.Add, a, b, 64);
+    private static Expr Word(Expr address) => new Load(address, 64);
+
+    private static readonly Variable Receiver = new(Storage.Gpr(20), 0), Other = new(Storage.Gpr(21), 0), Index = new(Storage.Gpr(22), 0), OtherIndex = new(Storage.Gpr(23), 0);
+
+    /// <summary>offset × 16 的几种写法。</summary>
+    private static Expr Times16(string form, Expr x) => form switch
+    {
+        "shift" => new Binary(BinOp.Shl, x, Expr.C(4, 64), 64),
+        "double-by-8" => new Binary(BinOp.Mul, Add(x, x), Expr.C(8, 64), 64),
+        "double-shift-3" => new Binary(BinOp.Shl, Add(x, x), Expr.C(3, 64), 64),
+        "by-8-twice" => Add(new Binary(BinOp.Mul, x, Expr.C(8, 64), 64), new Binary(BinOp.Mul, x, Expr.C(8, 64), 64)),
+        "by-16" => new Binary(BinOp.Mul, x, Expr.C(16, 64), 64),
+        "double-by-4" => new Binary(BinOp.Mul, Add(x, x), Expr.C(4, 64), 64),
+        _ => throw new ArgumentOutOfRangeException(nameof(form)),
+    };
+
+    private sealed record Shape
+    {
+        public string Scale { get; init; } = "shift";
+        /// <summary>块末的 call 之后直接跟着跳转，还是跳转另成一块。</summary>
+        public bool HitJump { get; init; } = true;
+        public bool SlowJump { get; init; }
+        public ulong Slot { get; init; }
+        public ulong HitSlot { get; init; }
+        /// <summary>槽号先加到 32 位的接口偏移上，再扩展、乘 16。</summary>
+        public bool SlotInOffset { get; init; }
+        public Variable HitReceiver { get; init; } = Receiver;
+        public Expr HitIndex { get; init; } = new Use(Index, 64);
+        public Expr SlowIndex { get; init; } = new Use(Index, 64);
+        public ulong HitMethod { get; init; }
+        public DefinitionRef Compared { get; init; } = Wanted;
+        public Stmt? BeforeHit { get; init; }
+        public Stmt? AfterHit { get; init; }
+        public Stmt? AfterSlow { get; init; }
+        /// <summary>合流处另一个 φ 在两臂上的来源。</summary>
+        public (Variable Hit, Variable Slow)? Extra { get; init; }
+        public bool Tail { get; init; }
+        /// <summary>慢臂第四个寄存器里是从查找结果的这个偏移处读出的值，而不是被查找破坏的残值。</summary>
+        public ulong? SlowResidue { get; init; }
+        public Stmt[] Entry { get; init; } = [];
+    }
+
+    private sealed class Folded(MachineFunction function, HashSet<Block> removed, bool changed, Variable extra)
+    {
+        public bool Changed => changed;
+        public Variable Extra => extra;
+        public Call[] Calls => function.Blocks.Where(b => !removed.Contains(b)).SelectMany(b => b.Statements).OfType<Call>().ToArray();
+        public Phi[] Phis => function.Blocks.Where(b => !removed.Contains(b)).SelectMany(b => b.Statements).OfType<Phi>().ToArray();
+        public Call? Dispatch => Calls.Where(c => c.Kind is CallKind.Indirect or CallKind.TailIndirect).ToArray() is [var one] ? one : null;
+    }
+
+    private static Folded Run(ProgramFacts facts, Shape shape)
+    {
+        var layout = facts.RuntimeLayout;
+        var convention = facts.Abi.Convention;
+        var registers = convention.IntegerArguments;
+        var result = convention.IntegerResults[0];
+        var iface = new Symbol(SymbolKind.Class, Wanted);
+        var next = 0;
+        Variable Fresh() => new(Storage.Temp(500 + next++), 1);
+        Block Make(ulong start) => new(start) { End = start + 0x10 };
+        var (entry, head, scan, step, hit, bridge, slow, merge) = (Make(0), Make(0x10), Make(0x20), Make(0x30), Make(0x40), Make(0x50), Make(0x60), Make(0x70));
+
+        entry.Statements.AddRange(shape.Entry);
+        entry.Statements.Add(new Jump(0xc, head.Start));
+        var (klass, count, table) = (Fresh(), Fresh(), Fresh());
+        head.Statements.AddRange([new Define(0x10, klass, Word(new Use(Receiver, 64))), new Define(0x12, count, new Ir.Convert(ConvKind.ZeroExtend, new Load(Add(new Use(klass, 64), Expr.C(0x12a, 64)), 16), 64)),
+            new Define(0x14, table, Word(Add(new Use(klass, 64), Expr.C(0xb0, 64)))),
+            new Branch(0x18, new Compare(Cond.Eq, new Use(count, 64), Expr.C(0, 64)), slow.Start, scan.Start)]);
+        // for (i = 0; i < count; i++) if (table[i].interfaceType == wanted) 命中
+        var (i, following, entryAt) = (Fresh(), Fresh(), Fresh());
+        scan.Statements.AddRange([new Phi(0x20, i, [new Variable(Storage.Temp(499), 0), following]),
+            new Define(0x22, entryAt, Add(new Use(table, 64), Times16("shift", new Use(i, 64)))),
+            new Branch(0x28, new Compare(Cond.Eq, Word(new Use(entryAt, 64)), new Symbol(SymbolKind.Class, shape.Compared)), hit.Start, step.Start)]);
+        step.Statements.AddRange([new Define(0x30, following, Add(new Use(i, 64), Expr.C(1, 64))),
+            new Branch(0x38, new Compare(Cond.Ult, new Use(following, 64), new Use(count, 64)), scan.Start, slow.Start)]);
+
+        var kind = shape.Tail ? CallKind.TailIndirect : CallKind.Indirect;
+        Storage[] sources = [registers[0], registers[1], registers[2], registers[3]];
+        Storage[] results = shape.Tail ? [] : [result];
+
+        var offset = Fresh();
+        var hitClass = shape.HitReceiver == Receiver ? new Use(klass, 64) : Word(new Use(shape.HitReceiver, 64));
+        Expr raw = new Load(Add(new Use(entryAt, 64), Expr.C(8, 64)), 32);
+        if (shape.SlotInOffset) raw = new Binary(BinOp.Add, raw, Expr.C(shape.HitSlot, 32), 32);
+        Expr Data(int extra) => Add(Add(hitClass, Times16(shape.Scale, new Use(offset, 64))),
+            Expr.C((ulong)(shape.SlotInOffset ? layout.ClassVtable : layout.VtableMethodPointer((int)shape.HitSlot)) + (ulong)extra, 64));
+        if (shape.BeforeHit is not null) hit.Statements.Add(shape.BeforeHit);
+        hit.Statements.Add(new Define(0x42, offset, new Ir.Convert(ConvKind.SignExtend, raw, 64)));
+        var fast = new Call(0x44, kind, Word(Data(0)))
+        {
+            // 第四个寄存器是计算接口偏移留下的残值。
+            Arguments = [new Use(shape.HitReceiver, 64), shape.HitIndex, Word(Data(layout.VirtualInvokeDataMethod + (int)shape.HitMethod)), new Use(offset, 64)],
+            Sources = sources, Results = results, Defines = results.Select(r => new Variable(r, 31)).ToArray(),
+        };
+        hit.Statements.Add(fast);
+        if (shape.AfterHit is not null) hit.Statements.Add(shape.AfterHit);
+
+        var data = new Variable(result, 21);
+        slow.Statements.Add(new Call(0x60, CallKind.Direct, Expr.C(Lookup, 64))
+        {
+            Arguments = [new Use(Receiver, 64), iface, Expr.C(shape.Slot, 32)], Sources = sources[..3], Results = [result], Defines = [data],
+        });
+        var fallback = new Call(0x64, kind, Word(new Use(data, 64)))
+        {
+            Arguments = [new Use(Receiver, 64), shape.SlowIndex, Word(Add(new Use(data, 64), Expr.C((ulong)layout.VirtualInvokeDataMethod, 64))),
+                shape.SlowResidue is { } residue ? Word(residue == 0 ? new Use(data, 64) : Add(new Use(data, 64), Expr.C(residue, 64))) : new Unknown("被调用破坏", 64)],
+            Sources = sources, Results = results, Defines = results.Select(r => new Variable(r, 22)).ToArray(),
+        };
+        slow.Statements.Add(fallback);
+        if (shape.AfterSlow is not null) slow.Statements.Add(shape.AfterSlow);
+
+        var (joined, extra) = (new Variable(result, 41), new Variable(Storage.Gpr(24), 41));
+        var blocks = new List<Block> { entry, head, scan, step, hit };
+        MachineFunction.AddEdge(entry, head);
+        MachineFunction.AddEdge(head, slow);
+        MachineFunction.AddEdge(head, scan);
+        MachineFunction.AddEdge(step, scan);
+        MachineFunction.AddEdge(scan, hit);
+        MachineFunction.AddEdge(scan, step);
+        MachineFunction.AddEdge(step, slow);
+        if (!shape.Tail)
+        {
+            var hitEnd = hit;
+            if (shape.HitJump) hit.Statements.Add(new Jump(0x48, merge.Start));
+            else
+            {
+                bridge.Statements.Add(new Jump(0x50, merge.Start));
+                MachineFunction.AddEdge(hit, bridge);
+                blocks.Add(bridge);
+                hitEnd = bridge;
+            }
+            if (shape.SlowJump) slow.Statements.Add(new Jump(0x68, merge.Start));
+            MachineFunction.AddEdge(slow, merge);
+            MachineFunction.AddEdge(hitEnd, merge);
+            merge.Statements.Add(new Phi(0x70, joined, [fallback.Defines[0], fast.Defines[0]]));
+            if (shape.Extra is var (fromHit, fromSlow)) merge.Statements.Add(new Phi(0x70, extra, [fromSlow, fromHit]));
+            merge.Statements.Add(new Return(0x74) { Pieces = [new(0, new Use(joined, 64)), .. shape.Extra is null ? Array.Empty<ReturnPiece>() : [new(8, new Use(extra, 64))]] });
+        }
+        blocks.Add(slow);
+        if (!shape.Tail) blocks.Add(merge);
+        var function = new MachineFunction { Entry = 0, Range = new(0, 0x80, CodeRegion.Managed, default), Blocks = blocks };
+        function.Renumber();
+        var state = new IdiomState(new IdiomRewriter(facts), function);
+        var changed = state.InterfaceDispatch();
+        return new(function, state.removed, changed, extra);
+    }
+
+    public static void Run(Assertions check)
+    {
+        foreach (var win64 in new[] { false, true })
+        {
+            var facts = Facts(win64);
+            var platform = win64 ? "Win64" : "ARM64";
+            void Joined(Shape shape, string name)
+            {
+                var folded = Run(facts, shape);
+                var dispatch = folded.Dispatch;
+                check.True(folded.Changed && folded.Calls.Count(c => c.Op?.Kind == OpKind.InterfaceInvokeData) == 1
+                    && dispatch?.Target is Load { Address: Use { Variable: var data } } && folded.Calls.Any(c => c.Defines.Contains(data))
+                    && dispatch.Arguments[1] == new Use(Index, 64) && dispatch.Arguments[3] is Unknown,
+                    $"快慢两臂折成一次接口分派：{name} {platform}");
+            }
+            void Kept(Shape shape, string name)
+            {
+                var folded = Run(facts, shape);
+                check.True(!folded.Changed && folded.Calls.All(c => c.Op is null), $"反例：{name}时不折叠 {platform}");
+            }
+
+            foreach (var scale in new[] { "shift", "double-by-8", "double-shift-3", "by-8-twice", "by-16" })
+                Joined(new() { Scale = scale }, $"偏移乘 16 的写法 {scale}");
+            Joined(new() { HitJump = false }, "命中臂的跳转另成一块");
+            Joined(new() { SlowJump = true }, "慢臂的调用之后跟着跳转");
+            Joined(new() { Slot = 3, HitSlot = 3 }, "非零槽号加在常量里");
+            Joined(new() { Slot = 3, HitSlot = 3, SlotInOffset = true, Scale = "double-by-8" }, "非零槽号先加到接口偏移上");
+            Joined(new() { Tail = true, Scale = "double-by-8" }, "两臂都是尾调用");
+
+            Kept(new() { Scale = "double-by-4" }, "接口偏移的倍数不是 16");
+            Kept(new() { Slot = 3, HitSlot = 2 }, "槽号不同");
+            Kept(new() { Slot = 3, HitSlot = 2, SlotInOffset = true }, "加在接口偏移上的槽号不同");
+            Kept(new() { Slot = 0, HitSlot = 2, SlotInOffset = true }, "慢臂是零号槽、快臂在接口偏移上加了槽号");
+            Kept(new() { HitReceiver = Other }, "接收者不同");
+            Kept(new() { HitIndex = new Use(OtherIndex, 64) }, "实参不同");
+            Kept(new() { Tail = true, HitIndex = new Use(OtherIndex, 64) }, "尾调用的实参不同");
+            Kept(new() { HitMethod = 16 }, "MethodInfo 取自另一个虚表项");
+            // 慢臂把方法指针读进寄存器再跳转，之后它只是残留，快臂在同一寄存器里可以是别的值；MethodInfo 是真正的实参。
+            foreach (var tail in new[] { false, true })
+            {
+                var leftover = Run(facts, new() { SlowResidue = 0, Tail = tail });
+                check.True(leftover.Changed && leftover.Dispatch?.Arguments.Length == 4, $"慢臂里残留的方法指针不是实参{(tail ? "（尾调用）" : "")} {platform}");
+                Kept(new() { SlowResidue = (ulong)facts.RuntimeLayout.VirtualInvokeDataMethod, Tail = tail }, $"两臂的 MethodInfo 不同{(tail ? "（尾调用）" : "")}");
+            }
+            Kept(new() { Compared = Unrelated }, "扫描的接口与查找的接口不同");
+            var store = new Store(0x46, Add(new Use(Other, 64), Expr.C(16, 64)), Expr.C(1, 32));
+            Kept(new() { BeforeHit = store }, "命中臂调用之前有写入");
+            Kept(new() { AfterHit = store }, "命中臂调用之后还有写入");
+            Kept(new() { AfterSlow = store }, "慢臂调用之后还有写入");
+            Kept(new() { AfterHit = new Define(0x46, new(Storage.Gpr(25), 1), Expr.C(1, 64)) }, "命中臂调用之后还有别的计算");
+            Kept(new() { AfterSlow = new Define(0x46, new(Storage.Gpr(25), 1), Expr.C(1, 64)) }, "慢臂调用之后还有别的计算");
+
+            var (left, right) = (new Variable(Storage.Gpr(24), 1), new Variable(Storage.Gpr(24), 2));
+            Kept(new() { Extra = (left, right) }, "合流处另一个值在两臂上不同");
+            var same = Run(facts, new() { Extra = (left, left) });
+            check.True(same.Changed && same.Phis.Single(p => p.Target == same.Extra).Sources.Last() == left, $"两臂上相同的值照常合流 {platform}");
+            var clobbered = Run(facts, new() { Extra = (left, new(Storage.Gpr(24), -1)) });
+            check.True(clobbered.Changed && clobbered.Phis.Single(p => p.Target == clobbered.Extra).Sources.Last() == left, $"慢臂上被破坏的寄存器取快臂的值 {platform}");
+
+            // 实参在区域之外读出，之后那个字段又被改写：分派处仍用读出的值，不重新读取。
+            var saved = new Variable(Storage.Gpr(26), 1);
+            var field = Add(new Use(Other, 64), Expr.C(0x20, 64));
+            var early = Run(facts, new()
+            {
+                Entry = [new Define(1, saved, Word(field)), new Store(2, field, Expr.C(0, 64))], HitIndex = new Use(saved, 64), SlowIndex = new Use(saved, 64),
+            });
+            check.True(early.Changed && early.Dispatch!.Arguments[1] == new Use(saved, 64), $"区域之外读出的实参不在分派处重新读取 {platform}");
+            var reread = new Variable(Storage.Gpr(26), 2);
+            Kept(new()
+            {
+                Entry = [new Define(1, saved, Word(field)), new Store(2, field, Expr.C(0, 64)), new Define(3, reread, Word(field))],
+                HitIndex = new Use(saved, 64), SlowIndex = new Use(reread, 64),
+            }, "实参是同一字段在改写前后的两次读取");
+
+            TailProof(check, facts, platform);
+        }
+    }
+
+    /// <summary>两臂先合流虚表项的地址再尾跳转：倍数的几种写法同样成立，接收者与槽号仍须对上。</summary>
+    private static void TailProof(Assertions check, ProgramFacts facts, string platform)
+    {
+        var layout = facts.RuntimeLayout;
+        var convention = facts.Abi.Convention;
+        bool Proven(string scale, ulong slot = 0, ulong hitSlot = 0, bool slotInOffset = false, Variable? receiver = null, bool twice = false, bool classLast = false)
+        {
+            var (head, slow, fast, merge) = (new Block(0) { End = 0x10 }, new Block(0x10) { End = 0x20 }, new Block(0x20) { End = 0x30 }, new Block(0x30) { End = 0x40 });
+            var (found, near, data, offset) = (new Variable(convention.IntegerResults[0], 1), new Variable(Storage.Temp(1), 1), new Variable(Storage.Temp(2), 1), new Variable(Storage.Temp(3), 1));
+            head.Statements.Add(new Branch(8, new Compare(Cond.Eq, new Use(Index, 64), Expr.C(0, 64)), slow.Start, fast.Start));
+            slow.Statements.AddRange([new Call(0x10, CallKind.Direct, Expr.C(Lookup, 64))
+            {
+                Arguments = [new Use(Receiver, 64), new Symbol(SymbolKind.Class, Wanted), Expr.C(slot, 32)],
+                Results = [convention.IntegerResults[0]], Defines = [found],
+            }, new Jump(0x18, merge.Start)]);
+            Expr raw = new Load(new Use(Other, 64), 32);
+            if (slotInOffset) raw = new Binary(BinOp.Add, raw, Expr.C(hitSlot, 32), 32);
+            var klass = Word(new Use(receiver ?? Receiver, 64));
+            fast.Statements.AddRange([new Define(0x20, offset, new Ir.Convert(ConvKind.SignExtend, raw, 64)),
+                new Define(0x24, near, classLast
+                    ? Add(Add(Times16(scale, new Use(offset, 64)), Expr.C((ulong)(slotInOffset ? layout.ClassVtable : layout.VtableMethodPointer((int)hitSlot)), 64)), klass)
+                    : Add(Add(twice ? Add(klass, klass) : klass, Times16(scale, new Use(offset, 64))),
+                        Expr.C((ulong)(slotInOffset ? layout.ClassVtable : layout.VtableMethodPointer((int)hitSlot)), 64))),
+                new Jump(0x28, merge.Start)]);
+            merge.Statements.AddRange([new Phi(0x30, data, [found, near]), new Call(0x34, CallKind.TailIndirect, Word(new Use(data, 64)))
+            {
+                Arguments = [new Use(Receiver, 64), Word(Add(new Use(data, 64), Expr.C((ulong)layout.VirtualInvokeDataMethod, 64)))],
+            }]);
+            MachineFunction.AddEdge(head, slow);
+            MachineFunction.AddEdge(head, fast);
+            MachineFunction.AddEdge(slow, merge);
+            MachineFunction.AddEdge(fast, merge);
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x40, CodeRegion.Managed, default), Blocks = [head, slow, fast, merge] };
+            function.Renumber();
+            return InterfaceTailProof.Find(function, c => c.Target is Const { Value: Lookup }, layout, convention).Count == 1;
+        }
+        foreach (var scale in new[] { "shift", "double-by-8", "double-shift-3", "by-8-twice", "by-16" })
+            check.True(Proven(scale) && Proven(scale, 3, 3) && Proven(scale, 3, 3, slotInOffset: true), $"接口尾跳转按同一倍数求值 {scale} {platform}");
+        check.True(Proven("shift", classLast: true) && Proven("shift", 3, 3, classLast: true) && !Proven("shift", 3, 2, classLast: true), $"接口尾跳转的类指针排在最后同样成立，槽号仍须对上 {platform}");
+        check.True(!Proven("double-by-4"), $"反例：接口尾跳转的倍数不是 16 {platform}");
+        check.True(!Proven("double-by-8", 3, 2) && !Proven("double-by-8", 3, 2, slotInOffset: true) && !Proven("double-by-8", 0, 2, slotInOffset: true), $"反例：接口尾跳转的槽号不同 {platform}");
+        check.True(!Proven("double-by-8", receiver: Other), $"反例：接口尾跳转的接收者不同 {platform}");
+        check.True(!Proven("double-by-8", twice: true), $"反例：类指针加了两次 {platform}");
+    }
+}

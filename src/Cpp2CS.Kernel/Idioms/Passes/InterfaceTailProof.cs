@@ -32,12 +32,11 @@ internal static class InterfaceTailProof
                 if (Expand(new Use(phi.Sources[side], 64)) is not Use slow || !lookups.TryGetValue(slow.Variable, out var lookup)
                     || Expand(lookup.Arguments[0]) != receiver || Expand(lookup.Arguments[2]) is not Const { Value: <= ushort.MaxValue } slot) continue;
                 var fast = Expand(new Use(phi.Sources[1 - side], 64));
-                var terms = Terms(fast).ToArray();
-                var constant = terms.OfType<Const>().Aggregate(0UL, (sum, c) => sum + c.Value);
+                var (constant, terms) = InterfaceDispatchPass.Linear(fast);
                 var klass = new Load(receiver, 64);
-                var scaled = terms.Where(t => t is not Const && t != klass).ToArray();
-                if (terms.Count(t => t == klass) != 1
-                    || scaled is not [Binary { Op: BinOp.Shl, Width: 64, Right: Const { Value: 4 }, Left: Ir.Convert { Kind: ConvKind.SignExtend, Operand: var index, Width: 64 } }]) continue;
+                if (terms.Count != 2 || terms.GetValueOrDefault(klass) != 1
+                    || terms.Single(t => t.Key != klass) is not { Key: Ir.Convert { Kind: ConvKind.SignExtend, Operand: var index, Width: 64 }, Value: var scale }
+                    || scale != (ulong)layout.VirtualInvokeDataSize) continue;
                 var offset = index;
                 if (constant == (ulong)layout.ClassVtable && slot.Value != 0)
                 {
@@ -52,7 +51,4 @@ internal static class InterfaceTailProof
         }
         return proven;
     }
-
-    private static IEnumerable<Expr> Terms(Expr value) => value is Binary { Op: BinOp.Add, Width: 64 } add
-        ? Terms(add.Left).Concat(Terms(add.Right)) : [value];
 }
