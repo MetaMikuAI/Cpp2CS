@@ -144,32 +144,90 @@ public static partial class UnregisteredInference
                 var calls = statements.OfType<Call>().ToLookup(c => c.Address);
                 foreach (var site in group)
                 {
-                    var call = calls[site.Reference.Site].SingleOrDefault(c => c.Target is Const target && target.Value == site.Reference.Target);
-                    if (call is null) continue;
-                    for (var i = 0; i < call.Arguments.Length; i++)
-                    {
-                        var storage = call.Sources[i];
-                        var symbols = Methods(call.Arguments[i], definitions, phis, []);
-                        if (symbols.Length == 0) continue;
-                        site.Symbols[storage] = symbols;
-                        if (Expand(call.Arguments[i], definitions, []) is Symbol { Kind: SymbolKind.Method, Value: MethodRef method }
-                            && Signature(method)?.MethodInfo?.Register == storage) site.Positive.Add(method);
-                    }
+                    var matches = calls[site.Reference.Site]
+                        .Where(c => c.Target is Const target && target.Value == site.Reference.Target)
+                        .ToArray();
+                    if (matches.Length == 0) continue;
+                    ObserveSite(matches, definitions, phis, method => Signature(method)?.MethodInfo?.Register, site.Symbols, site.Positive);
                 }
             }
             log?.Invoke($"未注册定义 A 普查完成：{sites.Select(s => s.Caller).Distinct().Count()} 调用者");
         }
+    }
 
-        private static Expr Expand(Expr value, Dictionary<Variable, Expr> definitions, HashSet<Variable> path) =>
-            value is Use { Width: 64 } use && definitions.TryGetValue(use.Variable, out var next) && path.Add(use.Variable) ? Expand(next, definitions, path) : value;
-
-        private static MethodRef[] Methods(Expr value, Dictionary<Variable, Expr> definitions, Dictionary<Variable, Phi> phis, HashSet<Variable> path)
+    /// <summary>
+    /// 路径复制、闭包展开与尾块复制会让同一调用点出现多条 Call 副本。
+    /// Symbols 取全部副本的并集（保留否决权）；Positive 仅在每一份副本都包含同一寄存器且展开为同一方法符号时才成立。
+    /// </summary>
+    internal static void ObserveSite(
+        IReadOnlyList<Call> matches,
+        Dictionary<Variable, Expr> definitions,
+        Dictionary<Variable, Phi> phis,
+        Func<MethodRef, Storage?> methodInfoRegister,
+        Dictionary<Storage, MethodRef[]> siteSymbols,
+        List<MethodRef> sitePositive)
+    {
+        if (matches.Count == 0) return;
+        var union = new Dictionary<Storage, HashSet<MethodRef>>();
+        var unionOrder = new Dictionary<Storage, List<MethodRef>>();
+        var positive = new Dictionary<Storage, (bool Valid, MethodRef? Method)>();
+        var first = true;
+        foreach (var call in matches)
         {
-            if (value is Symbol { Kind: SymbolKind.Method, Value: MethodRef method }) return [method];
-            if (value is Select select) return Methods(select.True, definitions, phis, new(path)).Concat(Methods(select.False, definitions, phis, new(path))).Distinct().ToArray();
-            if (value is not Use { Width: 64 } use || !path.Add(use.Variable)) return [];
-            if (definitions.TryGetValue(use.Variable, out var next)) return Methods(next, definitions, phis, path);
-            return phis.TryGetValue(use.Variable, out var phi) ? phi.Sources.SelectMany(v => Methods(new Use(v, 64), definitions, phis, new(path))).Distinct().ToArray() : [];
+            var seen = new HashSet<Storage>();
+            var offset = call.Arguments.Length - call.Sources.Length;
+            for (var i = 0; i < call.Sources.Length; i++)
+            {
+                var argIndex = offset + i;
+                if (argIndex < 0) continue;
+                var storage = call.Sources[i];
+                seen.Add(storage);
+                var arg = call.Arguments[argIndex];
+                var symbols = Methods(arg, definitions, phis, []);
+                if (symbols.Length > 0)
+                {
+                    if (!union.TryGetValue(storage, out var set))
+                    {
+                        union[storage] = set = [];
+                        unionOrder[storage] = [];
+                    }
+                    foreach (var m in symbols)
+                        if (set.Add(m)) unionOrder[storage].Add(m);
+                }
+                var expanded = Expand(arg, definitions, []) is Symbol { Kind: SymbolKind.Method, Value: MethodRef method }
+                    && methodInfoRegister(method) == storage ? method : null;
+                if (first)
+                {
+                    if (expanded is not null) positive[storage] = (true, expanded);
+                }
+                else if (positive.TryGetValue(storage, out var prev) && prev.Valid
+                    && (expanded is null || !Equals(prev.Method, expanded)))
+                {
+                    positive[storage] = (false, null);
+                }
+            }
+            if (!first)
+            {
+                foreach (var storage in positive.Keys.ToArray())
+                    if (!seen.Contains(storage)) positive[storage] = (false, null);
+            }
+            first = false;
         }
+        foreach (var (storage, list) in unionOrder)
+            siteSymbols[storage] = list.ToArray();
+        foreach (var entry in positive.Values)
+            if (entry.Valid && entry.Method is not null) sitePositive.Add(entry.Method);
+    }
+
+    private static Expr Expand(Expr value, Dictionary<Variable, Expr> definitions, HashSet<Variable> path) =>
+        value is Use { Width: 64 } use && definitions.TryGetValue(use.Variable, out var next) && path.Add(use.Variable) ? Expand(next, definitions, path) : value;
+
+    private static MethodRef[] Methods(Expr value, Dictionary<Variable, Expr> definitions, Dictionary<Variable, Phi> phis, HashSet<Variable> path)
+    {
+        if (value is Symbol { Kind: SymbolKind.Method, Value: MethodRef method }) return [method];
+        if (value is Select select) return Methods(select.True, definitions, phis, new(path)).Concat(Methods(select.False, definitions, phis, new(path))).Distinct().ToArray();
+        if (value is not Use { Width: 64 } use || !path.Add(use.Variable)) return [];
+        if (definitions.TryGetValue(use.Variable, out var next)) return Methods(next, definitions, phis, path);
+        return phis.TryGetValue(use.Variable, out var phi) ? phi.Sources.SelectMany(v => Methods(new Use(v, 64), definitions, phis, new(path))).Distinct().ToArray() : [];
     }
 }
