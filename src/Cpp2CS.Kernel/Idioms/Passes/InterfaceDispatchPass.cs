@@ -208,6 +208,12 @@ internal static class InterfaceDispatchPass
                 || Enumerable.Range(0, indirectSlow.Defines.Length).Any(i => indirectSlow.Defines[i]?.Storage != indirectHit.Defines[i]?.Storage)) continue;
 
             var regionDefined = DefinedPass.Defined(region);
+            // 折成一次之后调用仍须在原来的保护区里：查找与两臂的调用由同一个落地块保护，区域内没有别的异常边。
+            var handler = slowCallBlock.Handler;
+            Block[] calling = [slow, slowCallBlock, hitCallBlock];
+            if (calling.Any(b => b.Handler != handler) || region.Any(b => b.Handler is not null && !calling.Contains(b))) continue;
+            if (handler is not null && merge is null) continue;
+            if (LandingSources(state, handler, calling, regionDefined) is not { } landing) continue;
             if (call.Arguments.Take(3).SelectMany(ExprMap.Walk).OfType<Use>().Any(u => regionDefined.Contains(u.Variable))) continue;
             if (state.defs.Expand(call.Arguments[2]) is not Const slot) continue;
             var target = state.defs.Expand(call.Arguments[0]);
@@ -276,8 +282,25 @@ internal static class InterfaceDispatchPass
                     overrides[p.Target] = new Variable(p.Target.Storage, -1);
                 }
                 if (!consistent) continue;
-                CollapsePass.Collapse(head, merge, hit, [.. hoisted, op, dispatched], overrides, call.Address);
+                if (handler is null && head.Handler is null) CollapsePass.Collapse(head, merge, hit, [.. hoisted, op, dispatched], overrides, call.Address);
+                else
+                {
+                    // 头块与两臂不在同一个保护区：留用慢臂的调用块，它的异常边原样保留。
+                    slowCallBlock.Statements = [indirectSlow];
+                    CollapsePass.Collapse(slowCallBlock, merge, hit, [.. hoisted, op, dispatched], overrides, call.Address);
+                    for (var k = head.NormalSuccessors.Count() - 1; k >= 0; k--)
+                        MachineFunction.RemoveEdgeAt(head, k);
+                    head.Statements[^1] = new Jump(head.Statements[^1].Address, slowCallBlock.Start);
+                    MachineFunction.AddEdge(head, slowCallBlock);
+                    for (var i = 0; i < landing.Length; i++)
+                    {
+                        var phi = (Phi)handler!.Statements[i];
+                        handler.Statements[i] = phi with { Sources = [.. phi.Sources.Select((source, k) => handler.Predecessors[k] == slowCallBlock ? landing[i] : source)] };
+                    }
+                    region.Remove(slowCallBlock);
+                }
             }
+            else if (head.Handler is not null) continue;
             else
             {
                 for (var k = head.NormalSuccessors.Count() - 1; k >= 0; k--)
@@ -292,6 +315,24 @@ internal static class InterfaceDispatchPass
             changed = true;
         }
         return changed;
+    }
+
+    /// <summary>
+    /// 落地块各 φ 在合并后的调用处的来源：几条异常边上须是同一个区域之外的值。查找破坏过的寄存器没有含义，不参与比较；
+    /// 没有使用的 φ 取未定义值。对不上时为 null。
+    /// </summary>
+    private static Variable[]? LandingSources(IdiomState state, Block? handler, Block[] calling, HashSet<Variable> regionDefined)
+    {
+        if (handler is null) return [];
+        var landing = new List<Variable>();
+        foreach (var phi in handler.Statements.TakeWhile(s => s is Phi).Cast<Phi>())
+        {
+            var sources = phi.Sources.Where((source, k) => source.Version >= 0 && calling.Contains(handler.Predecessors[k])).Distinct().ToArray();
+            if (sources is [var same] && !regionDefined.Contains(same)) landing.Add(same);
+            else if (sources.Length == 0 || !state.Used(phi.Target)) landing.Add(new(phi.Target.Storage, -1));
+            else return null;
+        }
+        return [.. landing];
     }
 
     /// <summary>φ 的两侧展开后是同一个不读内存、只依赖区域之外的值的表达式时返回它；查找本身不改变这样的值，所以与走哪一臂无关。</summary>
