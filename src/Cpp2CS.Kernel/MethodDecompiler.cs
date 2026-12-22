@@ -477,6 +477,12 @@ public sealed class MethodDecompiler
             var errors = Cpp2CS.Machine.Ssa.Lowering.Cleanup(function);
             if (errors.Count > 0) return RecoveryDiagnostics.Fail(entry, $"L2 {errors[0]}", rule: "ExceptionStack");
         }
+        // 栈深是常量的路径上，push 与 top() 的下标在提升之后才折叠，读写落在提升时没有单元的固定帧槽上。
+        if (ExceptionStackValues.FixedSlots(function, layout, new CallMemoryEffects(environment.Shape, abi, settled: true), abi.Convention.PrivateHomeRange(abi.DataLayout)))
+        {
+            var errors = Cpp2CS.Machine.Ssa.Lowering.Cleanup(function);
+            if (errors.Count > 0) return RecoveryDiagnostics.Fail(entry, $"L2 {errors[0]}", rule: "ExceptionStack");
+        }
         // 帧提升消去异常值的栈副本后，落地跳板可能才成为纯传值链。
         if (StackGuardNormalizer.Run(function, facts.RuntimeLayout, facts.Machine.StackGuard))
         {

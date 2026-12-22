@@ -1,6 +1,8 @@
 using Cpp2CS.Idioms;
 using Cpp2CS.Ir;
 using Cpp2CS.Machine.Flow;
+using Cpp2CS.Recovery.Calls;
+using Cpp2CS.Recovery.Memory;
 
 namespace Cpp2CS.Tests;
 
@@ -29,6 +31,38 @@ internal static class ExceptionStackChecks
             check.Equal(element, Selected(scale), $"{name}：下标是常量的合流，读取按入边取到达的写入");
             check.Equal(element, Top(scale), $"{name}：栈深是合流，栈顶按入边取到达的写入");
         }
+        Fixed(check);
+    }
+
+    /// <summary>栈深已是常量：push 写固定槽，合流后 top() 读同一槽。单元覆盖这个槽、地址传给会保留它的调用时都不动。</summary>
+    private static void Fixed(Assertions check)
+    {
+        Cell[] none = [], other = [new(0, LocalSpace.Frame, -64, 8, null)], covered = [new(0, LocalSpace.Frame, -32, 8, "地址运算")];
+        check.Equal((true, 0), FixedSlots(none, null), "常量栈深：读取换成写入的值，写入随之删除");
+        check.Equal((true, 0), FixedSlots(other, null), "常量栈深：单元在别处，仍然转发");
+        check.Equal((false, 1), FixedSlots(covered, null), "常量栈深：写入属于已有单元，由提升决定，不在这里转发");
+        check.Equal((false, 1), FixedSlots(none, -32), "常量栈深：槽的地址被调用保留，读写都留下");
+        check.Equal((true, 0), FixedSlots(none, -8), "常量栈深：调用保留的是更高处的地址，不妨碍转发");
+    }
+
+    private static (bool Forwarded, int Stores) FixedSlots(Cell[] cells, long? passed)
+    {
+        var push = new Block(0) { Statements = [new Store(0, new FrameAddress(-32), new Use(V(1), 64)), new Jump(4, 8)] };
+        if (passed is { } offset)
+            push.Statements.Insert(1, new Call(2, CallKind.Direct, Expr.C(0x40, 64)) { Arguments = [new FrameAddress(offset)] });
+        var top = new Block(8) { Statements = [new Define(8, V(2), new Load(new FrameAddress(-32), 64)), new Return(12)] };
+        MachineFunction.AddEdge(push, top);
+        var function = new MachineFunction { Entry = 0, Range = new(0, 16, CodeRegion.Managed, default), Blocks = [push, top] };
+        ExceptionStackValues.FixedSlots(function, new(cells), new Retaining(), null);
+        return (top.Statements.OfType<Define>().Single().Value is Use value && value.Variable == V(1), push.Statements.OfType<Store>().Count());
+    }
+
+    /// <summary>目标未知的调用：保留每个实参的地址，并可能经已逃逸的地址写入。</summary>
+    private sealed class Retaining : IFrameCallEffects
+    {
+        public ArgumentUse Argument(Call call, int index) => ArgumentUse.Unknown;
+        public bool WritesEscaped(Call call) => true;
+        public int? StackRead(Call call) => 0;
     }
 
     private static Variable V(int id) => new(Storage.Temp(900 + id), 1);

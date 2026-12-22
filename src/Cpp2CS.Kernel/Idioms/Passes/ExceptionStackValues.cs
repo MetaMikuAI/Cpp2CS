@@ -2,6 +2,8 @@ using Cpp2CS.Machine.Flow;
 using Cpp2CS.Machine.Ssa;
 using Cpp2CS.Machine.Storage;
 using Cpp2CS.Ir;
+using Cpp2CS.Recovery.Calls;
+using Cpp2CS.Recovery.Memory;
 using Convert = Cpp2CS.Ir.Convert;
 
 namespace Cpp2CS.Idioms;
@@ -12,6 +14,15 @@ internal static class ExceptionStackValues
     /// <summary>栈数组的字节偏移对应的下标：元素大小为 8，左移三位与乘八是同一种寻址。不是这种形式时为 null。</summary>
     private static Expr? Element(Expr offset) => offset is Binary { Op: BinOp.Shl, Left: var shifted, Right: Const { Value: 3 } } ? shifted
         : offset is Binary { Op: BinOp.Mul, Left: var scaled, Right: Const { Value: 8 } } ? scaled : null;
+
+    /// <summary>
+    /// 栈深是常量的路径：下标在帧提升之后才折叠成常量，读写都落在提升时没有划出单元的固定帧槽上，留着就没有托管表达。
+    /// 这时按帧模型再转发一次。所有写入都属于某个单元时不做，单元内的读写由提升决定。
+    /// </summary>
+    public static bool FixedSlots(MachineFunction function, MemoryLayout layout, IFrameCallEffects effects, (long Start, long End)? privateHome) =>
+        function.Blocks.SelectMany(b => b.Statements).Any(s => s is Store { Target: FrameAddress target } store
+            && layout.Find(LocalSpace.Frame, target.Offset, store.Value.Width / 8) is null)
+        && FrameForwarding.Run(function, effects, privateHome);
 
     /// <summary>
     /// 活动异常栈的 top()：data[size - 1] 的下标是常量的 φ，读取按入边分别取到达的写入，换成值的 φ。
