@@ -458,6 +458,12 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
             if (decided == true) return value;
             if (decided is null) return null;
         }
+        return Unwritten(side, location, leaf, freshFrame);
+    }
+
+    /// <summary>写入表中没有写过的标量的内容。</summary>
+    private Term Unwritten(SideState side, Term location, Leaf leaf, bool freshFrame)
+    {
         if (location.Root is RootKind.Field or RootKind.Element or RootKind.MultiElement && side.Fresh.Contains(location.Args[0]))
             return Terms.Constant(0, leaf.Width);
         if (location.Root == RootKind.Cell && freshFrame && location.Aux != 0 && !side.Exposed.Contains(CellOf(location)))
@@ -474,8 +480,48 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
         x.Root == RootKind.Field && y.Root == RootKind.Field && ReferenceEquals(x.Key, y.Key) && !ReferenceEquals(x.Args[0], y.Args[0])
             ? Terms.Compare(Cond.Eq, x.Args[0], y.Args[0]) : null;
 
+    /// <summary>
+    /// 结构体局部的叶子位置。叶子两两不重叠（没有显式布局），整体读写时每个位置在写入表里至多一项，一次遍历就能全部对上；
+    /// 逐个叶子查表的开销是叶子数与写入数之积，大结构体有上百个叶子。含显式布局时为 null，按叶子逐个处理。
+    /// </summary>
+    private sealed record CellLeaves(Term[] Locations, Dictionary<Term, int> Index);
+    private readonly Dictionary<(Term, DefinitionRef), CellLeaves?> cellLeaves = [];
+
+    private CellLeaves? LeavesOf(Term location, TypeRef type)
+    {
+        if (location.Root != RootKind.Cell || type is not DefinitionRef structure || !IsStruct(type)) return null;
+        if (cellLeaves.TryGetValue((location, structure), out var known)) return known;
+        var all = Leaves(structure);
+        CellLeaves? found = null;
+        if (all.Length > 1 && !TermTable.PathOf(location).Fields.Concat(all.SelectMany(l => l.Path.Fields)).Any(Explicit))
+        {
+            var locations = all.Select(l => Terms.Append(location, l.Path)).ToArray();
+            var index = new Dictionary<Term, int>(ReferenceEqualityComparer.Instance);
+            for (var i = 0; i < locations.Length; i++) index[locations[i]] = i;
+            if (index.Count == locations.Length) found = new(locations, index);
+        }
+        return cellLeaves[(location, structure)] = found;
+    }
+
+    /// <summary>一次遍历写入表读出结构体局部；有写入与它部分重叠（写在叶子之外的位置）时为 null，由逐叶读取判断。</summary>
+    private Term?[]? WrittenLeaves(SideState side, Term location, CellLeaves cell)
+    {
+        var values = new Term?[cell.Locations.Length];
+        foreach (var (written, value) in side.Writes)
+            if (cell.Index.TryGetValue(written, out var i)) values[i] = value;
+            else if (MayOverlap(side, written, location)) return null;
+        return values;
+    }
+
     public Term? ReadValue(SideState side, Term location, TypeRef type, bool freshFrame, ImmutableList<Term>? phi = null)
     {
+        if (LeavesOf(location, type) is { } cell && WrittenLeaves(side, location, cell) is { } values)
+        {
+            var all = Leaves(type);
+            var contents = new Term[all.Length];
+            for (var i = 0; i < all.Length; i++) contents[i] = values[i] ?? Unwritten(side, cell.Locations[i], all[i], freshFrame);
+            return Terms.Tuple((DefinitionRef)type, contents);
+        }
         var failed = false;
         var value = Shape(type, l =>
         {
@@ -494,6 +540,16 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
             var all = Leaves(type);
             if (all.Length == value.Args.Length)
             {
+                if (LeavesOf(location, type) is { } cell)
+                {
+                    // 与逐个叶子写入相同：先去掉这些位置的旧写入，再按叶子次序追加。
+                    side.WrittenCells = side.WrittenCells.Add(CellOf(location));
+                    side.Writes = side.Writes.RemoveAll(w => cell.Index.ContainsKey(w.Location))
+                        .AddRange(all.Select((leaf, i) => (cell.Locations[i], Fit(value.Args[i], leaf.Width))));
+                    for (var i = 0; i < all.Length; i++)
+                        if (!Private(side, cell.Locations[i])) Escape(side, Fit(value.Args[i], all[i].Width));
+                    return;
+                }
                 for (var i = 0; i < all.Length; i++)
                     if (!Terms.IsView((DefinitionRef)type, i))
                         WriteScalar(side, all[i].Path.Count == 0 ? location : Terms.Append(location, all[i].Path), Fit(value.Args[i], all[i].Width));

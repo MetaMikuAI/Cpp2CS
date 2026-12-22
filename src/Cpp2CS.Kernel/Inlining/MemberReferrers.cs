@@ -23,18 +23,15 @@ internal sealed class MemberReferrers
     private readonly Dictionary<MethodDef, MethodRef[]> methodReferrers;
     private readonly Dictionary<FieldDef, MethodRef[]> fieldReferrers;
     private readonly Dictionary<TypeDef, MethodRef[]> typeReferrers;
-    private readonly Dictionary<MethodRef, ulong> sizes;
-    private readonly ICodeMap? code;
+    private readonly Dictionary<MethodRef, int> ranks;
 
     private MemberReferrers(
-        ICodeMap? code,
-        Dictionary<MethodRef, ulong> sizes,
+        Dictionary<MethodRef, int> ranks,
         Dictionary<MethodDef, MethodRef[]> methodReferrers,
         Dictionary<FieldDef, MethodRef[]> fieldReferrers,
         Dictionary<TypeDef, MethodRef[]> typeReferrers)
     {
-        this.code = code;
-        this.sizes = sizes;
+        this.ranks = ranks;
         this.methodReferrers = methodReferrers;
         this.fieldReferrers = fieldReferrers;
         this.typeReferrers = typeReferrers;
@@ -50,10 +47,11 @@ internal sealed class MemberReferrers
         Dictionary<FieldDef, MethodRef[]>? fields = null,
         Dictionary<TypeDef, MethodRef[]>? types = null)
     {
-        var sizes = new Dictionary<MethodRef, ulong>();
+        (methods, fields, types) = (methods ?? [], fields ?? [], types ?? []);
+        var ranks = Rank(methods.Values.Concat(fields.Values).Concat(types.Values).SelectMany(m => m), [], code);
         Dictionary<TKey, MethodRef[]> FreezeMap<TKey>(Dictionary<TKey, MethodRef[]> raw) where TKey : notnull =>
-            raw.ToDictionary(p => p.Key, p => Sort(p.Value.Distinct(), sizes, code, null));
-        return new MemberReferrers(code, sizes, FreezeMap(methods ?? []), FreezeMap(fields ?? []), FreezeMap(types ?? []));
+            raw.ToDictionary(p => p.Key, p => p.Value.Distinct().OrderBy(m => ranks[m]).ToArray());
+        return new MemberReferrers(ranks, FreezeMap(methods), FreezeMap(fields), FreezeMap(types));
     }
 
     public IReadOnlyList<MethodRef> ForMethod(MethodDef method, string preferredAssembly, out int clipped, Func<MethodRef, bool>? filter = null)
@@ -89,7 +87,7 @@ internal sealed class MemberReferrers
     private IReadOnlyList<MethodRef> Select(IEnumerable<MethodRef> candidates, string preferredAssembly, Func<MethodRef, bool>? filter, out int clipped)
     {
         var filtered = filter is null ? candidates : candidates.Where(filter);
-        var ordered = Sort(filtered, sizes, code, preferredAssembly);
+        var ordered = Sort(filtered, preferredAssembly);
         if (ordered.Length > MaxPerMember)
         {
             clipped = ordered.Length - MaxPerMember;
@@ -99,15 +97,41 @@ internal sealed class MemberReferrers
         return ordered;
     }
 
-    private static MethodRef[] Sort(IEnumerable<MethodRef> methods, Dictionary<MethodRef, ulong> sizes, ICodeMap? code, string? preferredAssembly) => methods
-        .OrderBy(m => preferredAssembly is not null && m.Method.Owner.Assembly == preferredAssembly ? 0 : 1)
-        .ThenBy(m => m.TypeArguments.Count + m.MethodArguments.Count > 0 ? 1 : 0)
-        .ThenBy(m => sizes.TryGetValue(m, out var sz) ? sz : (code?.At(m.Method.Address)?.Size ?? ulong.MaxValue))
-        .ThenBy(m => m.Method.Owner.FullName, StringComparer.Ordinal)
-        .ThenBy(m => m.Method.Name, StringComparer.Ordinal)
-        .ThenBy(m => m.Method.Index)
-        .ThenBy(m => m.ToString(), StringComparer.Ordinal)
+    private MethodRef[] Sort(IEnumerable<MethodRef> methods, string preferredAssembly) => methods
+        .OrderBy(m => m.Method.Owner.Assembly == preferredAssembly ? 0 : 1)
+        .ThenBy(m => ranks[m])
         .ToArray();
+
+    /// <summary>
+    /// 引用者的固定次序：非泛型在前，然后按函数大小、名称、序号与完整写法。完整程序有几十万条引用关系而引用者只有几万个，
+    /// 统一排一次名次，各张表只比较名次。写法完全相同的引用者并列，保持各表原来的先后。
+    /// </summary>
+    private static Dictionary<MethodRef, int> Rank(IEnumerable<MethodRef> methods, Dictionary<MethodRef, ulong> sizes, ICodeMap? code)
+    {
+        var names = new Dictionary<TypeDef, string>();
+        string Name(TypeDef type) => names.TryGetValue(type, out var known) ? known : names[type] = type.FullName;
+        var keys = methods.Distinct().Select(m => (Method: m, Generic: m.TypeArguments.Count + m.MethodArguments.Count > 0,
+            Size: sizes.TryGetValue(m, out var size) ? size : code?.At(m.Method.Address)?.Size ?? ulong.MaxValue, Owner: Name(m.Method.Owner))).ToArray();
+        var texts = new Dictionary<MethodRef, string>();
+        string Text(MethodRef method) => texts.TryGetValue(method, out var known) ? known : texts[method] = method.ToString();
+        int Compare((MethodRef Method, bool Generic, ulong Size, string Owner) x, (MethodRef Method, bool Generic, ulong Size, string Owner) y)
+        {
+            var order = x.Generic.CompareTo(y.Generic);
+            if (order == 0) order = x.Size.CompareTo(y.Size);
+            if (order == 0) order = string.CompareOrdinal(x.Owner, y.Owner);
+            if (order == 0) order = string.CompareOrdinal(x.Method.Method.Name, y.Method.Method.Name);
+            if (order == 0) order = x.Method.Method.Index.CompareTo(y.Method.Method.Index);
+            return order != 0 || x.Method.Equals(y.Method) ? order : string.CompareOrdinal(Text(x.Method), Text(y.Method));
+        }
+        Array.Sort(keys, Compare);
+        var ranks = new Dictionary<MethodRef, int>(keys.Length);
+        for (var (k, rank) = (0, 0); k < keys.Length; k++)
+        {
+            if (k > 0 && Compare(keys[k - 1], keys[k]) != 0) rank++;
+            ranks[keys[k].Method] = rank;
+        }
+        return ranks;
+    }
 
     private static MemberReferrers Build(ProgramFacts facts)
     {
@@ -118,7 +142,7 @@ internal sealed class MemberReferrers
         var usages = facts.Usages;
         var registrations = facts.Registrations;
         if (image is null || map is null || scan is null || usages is null || registrations is null)
-            return new MemberReferrers(map, [], [], [], []);
+            return new MemberReferrers([], [], [], []);
         var writable = image.Sections.Where(s => (s.Flags & 1) != 0 && !s.Executable && s.Type != 8).ToArray();
         var got = image.Section(".got");
 
@@ -186,15 +210,16 @@ internal sealed class MemberReferrers
             }
         }
 
+        var ranks = Rank(sizes.Keys, sizes, map);
         Dictionary<TKey, MethodRef[]> Freeze<TKey>(Dictionary<TKey, HashSet<MethodRef>> sets)
             where TKey : notnull
         {
             var kept = new Dictionary<TKey, MethodRef[]>(sets.Count);
             foreach (var (key, set) in sets)
-                kept[key] = Sort(set.Where(m => m.IsClosed && m.Method.Name != ".cctor"), sizes, map, null);
+                kept[key] = set.Where(m => m.IsClosed && m.Method.Name != ".cctor").OrderBy(m => ranks[m]).ToArray();
             return kept;
         }
 
-        return new MemberReferrers(map, sizes, Freeze(methodSets), Freeze(fieldSets), Freeze(typeSets));
+        return new MemberReferrers(ranks, Freeze(methodSets), Freeze(fieldSets), Freeze(typeSets));
     }
 }

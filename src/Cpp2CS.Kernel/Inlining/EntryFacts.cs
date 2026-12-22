@@ -169,14 +169,29 @@ internal sealed class EntryFacts
         _ => ManagedValues.Edges(statement).Select(e => (e, ((ManagedValue, bool)?)null)),
     };
 
-    /// <summary>第 index 条语句之前的事实。</summary>
+    /// <summary>
+    /// 第 index 条语句之前的事实。返回值由各次查询共用，调用者不得改动。证明会把同一个块里的每条语句都当作起点试一遍，
+    /// 因此记下已求出的点，并每隔几条语句留一个检查点，下一个起点只需补推检查点之后的语句。
+    /// </summary>
     public State At(ulong block, int index)
     {
         if (!entries.TryGetValue(block, out var entry)) return new State();
-        var facts = entry.Copy();
-        foreach (var statement in program.Blocks[block].Statements.Take(index)) Apply(statement, facts);
-        return facts;
+        if (index == 0) return entry;
+        if (points.TryGetValue((block, index), out var known)) return known;
+        var statements = program.Blocks[block].Statements;
+        var from = Math.Min(index, statements.Count) / CheckpointStride * CheckpointStride;
+        while (from > 0 && !points.ContainsKey((block, from))) from -= CheckpointStride;
+        var facts = (from == 0 ? entry : points[(block, from)]).Copy();
+        for (var i = from; i < index && i < statements.Count; i++)
+        {
+            if (i > from && i % CheckpointStride == 0) points[(block, i)] = facts.Copy();
+            Apply(statements[i], facts);
+        }
+        return points[(block, index)] = facts;
     }
+
+    private const int CheckpointStride = 8;
+    private readonly Dictionary<(ulong Block, int Index), State> points = [];
 
     // ---- 转移 ----
 
