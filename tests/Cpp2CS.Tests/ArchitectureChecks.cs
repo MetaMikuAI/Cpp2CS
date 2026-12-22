@@ -281,10 +281,11 @@ internal static class ArchitectureChecks
         static Expr Slot(long buffer, Expr index) => new Binary(BinOp.Add, new FrameAddress(buffer), new Binary(BinOp.Shl, index, Expr.C(3, 64), 64), 64);
 
         // 下标写入之后读固定偏移：写入不是 top() 的来源。catch 路径上是异常栈的 push，其他路径上是普通的栈上数组。
-        bool PushKept(bool inCatch)
+        // 读取的位置在数组上方时，只有它是长度槽（下标读自这里）才能确定数组止于它；否则可能就是数组的一个元素。
+        bool PushKept(bool inCatch, long readAt = -48, bool length = false)
         {
-            var push = new Store(8, Slot(-32, new Use(V(0), 64)), new Use(V(1), 64));
-            var read = new Define(12, V(2), new Load(new FrameAddress(-16), 64));
+            var push = new Store(8, Slot(-32, length ? new Load(new FrameAddress(readAt), 64) : new Use(V(0), 64)), new Use(V(1), 64));
+            var read = new Define(12, V(2), new Load(new FrameAddress(readAt), 64));
             var entry = new Block(0) { Statements = [new Jump(0, 8)] };
             var body = new Block(8) { IsLandingPad = inCatch, Statements = [push, read, new Return(16)] };
             MachineFunction.AddEdge(entry, body);
@@ -294,6 +295,7 @@ internal static class ArchitectureChecks
         }
         check.True(PushKept(inCatch: false), "不在 catch 路径上的下标写入是普通数组，内容可能被固定偏移读取，不能删");
         check.True(!PushKept(inCatch: true), "catch 路径上的 push 没有 top() 读取时删去");
+        check.True(!PushKept(inCatch: true, readAt: -16, length: true) && PushKept(inCatch: true, readAt: -16), "数组上方读取的是长度槽时删去；不能确定时保留");
 
         // 栈深是 φ，两条入边上栈顶已写入；variant 在 φ 之后、读取之前又写一次，入边上的内容就不再是栈顶。
         bool TopReplaced(bool pushedAfterMerge)

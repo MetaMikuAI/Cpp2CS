@@ -32,6 +32,64 @@ internal static class ExceptionStackChecks
             check.Equal(element, Top(scale), $"{name}：栈深是合流，栈顶按入边取到达的写入");
         }
         Fixed(check);
+        Arrays(check, forms.Where(f => f.Element).Select(f => (f.Name, f.Scale)));
+    }
+
+    /// <summary>普通的栈上数组不是异常栈：正常路径上的下标写入不删，中间有别的写入时下标读取不取之前写入的值。</summary>
+    private static void Arrays(Assertions check, IEnumerable<(string Name, Func<Expr, Expr> Scale)> forms)
+    {
+        foreach (var (name, scale) in forms)
+        {
+            var element = new Block(4) { Statements = [new Store(4, Slot(-32, scale(new Use(V(0), 64))), Expr.C(5, 64)),
+                new Define(8, V(2), new Load(new FrameAddress(-16), 64)), new Return(12)] };
+            Execute(element);
+            check.True(element.Statements.OfType<Store>().Count() == 1, $"{name}：a[i]=5; return a[2] 的下标写入保留");
+            foreach (var (between, kept) in new (Stmt, string)[] {
+                (new Store(6, new FrameAddress(-16), Expr.C(7, 64)), "固定偏移写入"),
+                (new Store(6, new Binary(BinOp.Add, Slot(-32, scale(new Use(V(3), 64))), Expr.C(8, 64), 64), new Use(V(4), 64)), "带位移的下标写入") })
+            {
+                var blocked = new Block(4) { IsLandingPad = true, Statements = [new Store(4, Slot(-32, scale(new Use(V(0), 64))), new Use(V(1), 64)), between,
+                    new Define(8, V(2), new Load(Slot(-32, scale(new Use(V(0), 64))), 64)), new Return(12)] };
+                Execute(blocked);
+                check.True(blocked.Statements.OfType<Define>().Single(d => d.Target == V(2)).Value is Load, $"{name}：两次访问之间的{kept}可能改写同一元素，读取保留");
+            }
+        }
+
+        // 只写常量的数组、正常路径上写过内容的数组都不是异常栈。
+        Func<Expr, Expr> shifted = i => new Binary(BinOp.Shl, i, Expr.C(3, 64), 64);
+        var constants = new Block(4) { IsLandingPad = true, Statements = [new Store(4, Slot(-32, shifted(new Use(V(0), 64))), Expr.C(5, 64)), new Return(12)] };
+        Execute(constants);
+        check.True(constants.Statements.OfType<Store>().Any(), "没有写入过异常对象的数组不当作异常栈");
+        foreach (var top in new[] { false, true })
+        {
+            check.True(Empty(inHandler: true, top) && !Empty(inHandler: false, top), $"{(top ? "TopValues" : "SelectedSlots")}：空栈取 0 只对内容写在 catch 路径上的异常栈成立");
+        }
+
+        // 栈深在一条入边上是 -1（空栈）：异常栈取 0；普通数组的这条入边读的是数组之下的内容，不能换成 0。
+        static bool Empty(bool inHandler, bool top)
+        {
+            var entry = new Block(0) { Statements = [new Define(0, V(2), Expr.C(ulong.MaxValue, 64)), new Branch(0, Expr.C(1, 1), 4, 12)] };
+            var push = new Block(4) { IsLandingPad = inHandler, Statements = [new Define(4, V(3), Expr.C(0, 64)), new Define(4, V(1), new Load(new Use(V(7), 64), 64)),
+                new Store(4, new FrameAddress(-32), new Use(V(1), 64)), new Jump(4, 12)] };
+            var load = new Define(16, V(5), new Load(Slot(-32, new Binary(BinOp.Shl, new Use(V(4), 64), Expr.C(3, 64), 64)), 64));
+            var merge = new Block(12) { Statements = [new Phi(12, V(4), [V(2), V(3)]), load, new Return(20)] };
+            MachineFunction.AddEdge(entry, merge);
+            MachineFunction.AddEdge(entry, push);
+            MachineFunction.AddEdge(push, merge);
+            var function = new MachineFunction { Entry = 0, Range = new(0, 24, CodeRegion.Managed, default), Blocks = [entry, push, merge] };
+            function.Renumber();
+            var fresh = 950;
+            if (top) ExceptionStackValues.TopValues(function, new NoEffects(), () => new(Storage.Temp(fresh++), 1));
+            else ExceptionStackValues.SelectedSlots(function, new NoEffects(), () => new(Storage.Temp(fresh++), 1));
+            return !merge.Statements.OfType<Define>().Any(d => d.Target == V(5) && d.Value is Load);
+        }
+
+        static void Execute(Block body)
+        {
+            var entry = new Block(0) { Statements = [new Jump(0, 4)] };
+            MachineFunction.AddEdge(entry, body);
+            ExceptionStackValues.Run(new() { Entry = 0, Range = new(0, 16, CodeRegion.Managed, default), Blocks = [entry, body] });
+        }
     }
 
     /// <summary>栈深已是常量：push 写固定槽，合流后 top() 读同一槽。单元覆盖这个槽、地址传给会保留它的调用时都不动。</summary>
@@ -43,6 +101,7 @@ internal static class ExceptionStackChecks
         check.Equal((false, 1), FixedSlots(covered, null), "常量栈深：写入属于已有单元，由提升决定，不在这里转发");
         check.Equal((false, 1), FixedSlots(none, -32), "常量栈深：槽的地址被调用保留，读写都留下");
         check.Equal((true, 0), FixedSlots(none, -8), "常量栈深：调用保留的是更高处的地址，不妨碍转发");
+        check.Equal((false, 1), FixedSlots([new(0, LocalSpace.Frame, -28, 8, null)], null), "常量栈深：槽与已提升的单元重叠，那里的写入已是 SSA 值，不转发");
     }
 
     private static (bool Forwarded, int Stores) FixedSlots(Cell[] cells, long? passed)
