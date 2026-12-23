@@ -65,7 +65,7 @@ public sealed class MethodDecompiler
         this.finished = finished ?? [];
         this.summaryFinished = summaryFinished ?? [];
         lifter = new FunctionLifter(facts) { InlinesClosures = true };
-        rewriter = new IdiomRewriter(facts) { RecordFilter = _ => false, RecoverUnusedInputs = true };
+        rewriter = new IdiomRewriter(facts) { RecoverUnusedInputs = true, Without = facts.Options.WithoutRules ?? new HashSet<string>() };
         abi = facts.Abi;
         shapes = new CallShapes(facts, abi, rewriter.UnusedInput);
         native = new NativeMethodFacts(facts, lifter, rewriter);
@@ -388,13 +388,13 @@ public sealed class MethodDecompiler
         trace?.Machine("split", function);
         if (successors.CheckSplit(function) is { } mismatch)
             return RecoveryDiagnostics.Fail(mismatch.Address, mismatch.Reason, rule: "ControlFlow");
-        CheckedClassValues.RefineSyntheticCasts(function);
-        InvokerCallsPass.AfterSplitting(function, method, rewriter);
+        if (rewriter.Enabled("checked.synthetic")) CheckedClassValues.RefineSyntheticCasts(function);
+        if (rewriter.Enabled("invoker@split")) InvokerCallsPass.AfterSplitting(function, method, rewriter);
         StackMethodInfo.Attach(function, environment.Shape, abi, (target, offset) => rewriter.NativeCallees.ConsumesMethodInfo(target, offset, rewriter.CallEffects));
         // 分派在内存提升之前解析，使经指针的调用效果有签名可依。
         var preliminary = ValueModel.Build(function, environment);
         // 路径拆分后才唯一确定的接收者。
-        if (StackBoxingPass.Run(function, new CallMemoryEffects(environment.Shape, abi), environment.Shape, abi.Size, FreshTemporaries(function), facts.RuntimeLayout, abi.Convention))
+        if (rewriter.Enabled("stack.boxing@split") && StackBoxingPass.Run(function, new CallMemoryEffects(environment.Shape, abi), environment.Shape, abi.Size, FreshTemporaries(function), facts.RuntimeLayout, abi.Convention))
             preliminary = ValueModel.Build(function, environment);
         DispatchResolution.Run(function, preliminary, new TypeOracle(types, facts, method, environment.Shape, preliminary));
         // 每轮从稳定输入构建分析图，只累积已证明的调用目标，不回滚生产语句和 SSA。
@@ -467,27 +467,27 @@ public sealed class MethodDecompiler
             foreach (var (site, target) in discovered) targets.Add(site, target);
         }
         trace?.Machine("promote", function);
-        while (OnceGuardsPass.AfterPromotion(function, method, rewriter))
+        while (rewriter.Enabled("once.guards@promoted") && OnceGuardsPass.AfterPromotion(function, method, rewriter))
         {
             var errors = Cpp2CS.Machine.Ssa.Lowering.Cleanup(function);
             if (errors.Count > 0) return RecoveryDiagnostics.Fail(entry, $"L2 {errors[0]}", rule: "ClassConstructorGuard");
         }
         // 活动异常栈的长度字段提升之后才是 SSA 值：栈顶可以按路径求出，读完之后 push 不再被观察。
         // 读取换掉之后，下标地址的定义要清理掉，下一轮才能确认 push 没人读。
-        for (var round = 0; round < 3 && (ExceptionStackValues.TopValues(function, new CallMemoryEffects(environment.Shape, abi, settled: true), FreshTemporaries(function), layout) | ExceptionStackValues.Run(function, layout)); round++)
+        for (var round = 0; round < 3 && rewriter.Enabled("exception.stack@promoted") && (ExceptionStackValues.TopValues(function, new CallMemoryEffects(environment.Shape, abi, settled: true), FreshTemporaries(function), layout) | ExceptionStackValues.Run(function, layout)); round++)
         {
             var errors = Cpp2CS.Machine.Ssa.Lowering.Cleanup(function);
             if (errors.Count > 0) return RecoveryDiagnostics.Fail(entry, $"L2 {errors[0]}", rule: "ExceptionStack");
         }
         // 栈深是常量的路径上，push 与 top() 的下标在提升之后才折叠，读写落在提升时没有单元的固定帧槽上。
-        if (ExceptionStackValues.FixedSlots(function, layout, new CallMemoryEffects(environment.Shape, abi, settled: true), abi.Convention.PrivateHomeRange(abi.DataLayout),
+        if (rewriter.Enabled("exception.stack@promoted") && ExceptionStackValues.FixedSlots(function, layout, new CallMemoryEffects(environment.Shape, abi, settled: true), abi.Convention.PrivateHomeRange(abi.DataLayout),
             offset => MethodEnvironment.ResolveFrame(signature, abi, offset)))
         {
             var errors = Cpp2CS.Machine.Ssa.Lowering.Cleanup(function);
             if (errors.Count > 0) return RecoveryDiagnostics.Fail(entry, $"L2 {errors[0]}", rule: "ExceptionStack");
         }
         // 帧提升消去异常值的栈副本后，落地跳板可能才成为纯传值链。
-        if (StackGuardNormalizer.Run(function, facts.RuntimeLayout, facts.Machine.StackGuard))
+        if (rewriter.Enabled("stack.guard") && StackGuardNormalizer.Run(function, facts.RuntimeLayout, facts.Machine.StackGuard))
         {
             var errors = Cpp2CS.Machine.Ssa.Lowering.Cleanup(function);
             if (errors.Count > 0) return RecoveryDiagnostics.Fail(entry, $"L2 {errors[0]}", rule: "StackGuard");
@@ -498,7 +498,7 @@ public sealed class MethodDecompiler
         environment.Layout = layout;
         var values = ValueModel.Build(function, environment);
         var oracle = new TypeOracle(types, facts, method, environment.Shape, values, layout);
-        if (DelegateCallNormalizer.Run(facts, function, idioms, RootType(oracle, values)))
+        if (rewriter.Enabled("delegates@promoted") && DelegateCallNormalizer.Run(facts, function, idioms, RootType(oracle, values)))
             values = ValueModel.Build(function, environment);
         // 提升时看不出上界的跳转表被当成了尾调用；SSA 上证明了上界时带着表项数重新提升，表的目标成为本函数的块。
         // 新块里可能还有这样的表，直到没有新表为止。

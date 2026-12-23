@@ -188,8 +188,6 @@ internal static class Program
                 Console.WriteLine($"  模板: {string.Join(", ", result.Hits.Select(p => $"{p.Key}×{p.Value}"))}");
                 foreach (var error in result.Errors) Console.WriteLine($"  ! {error}");
                 foreach (var residual in result.Residuals) Console.WriteLine($"  残余 0x{residual.Address:x} {residual.Category}: {residual.Detail}");
-                foreach (var instance in result.Instances)
-                    Console.WriteLine($"  实例 {instance.Template} 0x{instance.Head:x} {System.Text.Json.JsonSerializer.Serialize(instance.Inputs)}");
                 foreach (var (block, define) in lifted.Function.Dead) Console.WriteLine($"  删去 B{block.Index}@0x{block.Start:x} 0x{define.Address:x}: {define}");
             }
             Console.Write(lifted.Function);

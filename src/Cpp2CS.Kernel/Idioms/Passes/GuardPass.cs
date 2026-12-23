@@ -52,8 +52,6 @@ internal static class GuardPass
 
             if (sets == 0 || !Decides(0, 1) || state.Merge(head, chain, merge, null, null, spills.ResolveInside) is not { } overrides)
                 return false;
-            if (state.recording)
-                state.Record(Template.MetadataInitGuard, head, state.Start(head), new() { ["merge"] = merge.Start }, new() { ["guard"] = guard.Value, ["slots"] = slots.ToArray(), ["helpers"] = calls.Select(c => ((Const)c.Target).Value).Distinct().ToArray(), });
             CollapsePass.Collapse(head, merge, head, [], overrides, branch.Address);
             state.Remove(chain);
             state.initializedGuards.Add((head, guard.Value));
@@ -121,9 +119,6 @@ internal static class GuardPass
             Op = new RuntimeOp(kind, subject is Symbol { Kind: SymbolKind.Class } c ? c.Value : null),
             Arguments = [argument],
         };
-        var at = state.recording ? state.Start(head, argument) : default;
-        if (state.recording && state.Location(subject, head, at) is { } where)
-            state.Record(template, head, at, new() { ["merge"] = merge.Start }, new() { ["subject"] = where, ["helper"] = ((Const)helperCall.Target).Value });
         CollapsePass.Collapse(head, merge, head, [op, .. reload], merged, branch.Address);
         state.Remove(chain);
         state.Result.Hit(template);

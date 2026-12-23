@@ -177,6 +177,7 @@ internal static class ExternCallChecks
         InternalCallDeclarationCases(check, fixture);
         InternalCallWrapperCases(check, fixture);
         InternalCallRejectCases(check, fixture);
+        InternalCallNameSpelling(check, fixture);
         PlatformInvokeCases(check, fixture);
         PartialRegisterMetadataGuardCases(check, fixture);
         DominatingEqualityGuardCases(check, fixture);
@@ -300,6 +301,44 @@ internal static class ExternCallChecks
         check.True(!sideState.ExternCalls()
             && sideMerge.Statements.OfType<Call>().Single() is { Kind: CallKind.Indirect, Resolved: null },
             "解析分支里有其他副作用时不折回");
+    }
+
+    /// <summary>解析名里嵌套类型用“/”分隔，泛型保留参数个数。</summary>
+    private static void InternalCallNameSpelling(Assertions check, ModelFixture fixture)
+    {
+        TypeDef Type(int index, string @namespace, string name, TypeDef? outer = null) => new()
+        {
+            Index = index, Assembly = "Tests.dll", Namespace = @namespace, Name = name, Token = 0, DeclaringType = outer,
+            Attributes = TypeAttributes.Public, IsValueType = false, IsEnum = false,
+        };
+        var mode = Type(900, "", "Mode", fixture.Owner);
+        var list = Type(901, "Tests", "List`1");
+        // 命名空间恰好与外层类型同名的顶层类型，不是嵌套类型。
+        var lookalike = Type(902, "Tests.ExternOwner", "Mode");
+        MethodDef Method(TypeDef owner, params TypeRef[] parameters) => new()
+        {
+            Index = 900, Owner = owner, Name = "Spelled", Token = 0x06000900, Address = 0x9900, Slot = -1,
+            Attributes = MethodAttributes.Public | MethodAttributes.Static, ImplAttributes = MethodImplAttributes.InternalCall,
+            ReturnType = new DefinitionRef(fixture.Int32, []),
+            Parameters = [.. parameters.Select((type, i) => new ParameterDef($"p{i}", type, ParameterAttributes.None, null, false))],
+        };
+        var int32 = new DefinitionRef(fixture.Int32, []);
+        (string Name, string Text, MethodDef Target, bool Folded)[] cases =
+        [
+            ("嵌套类型的 ref 参数", "Tests.ExternOwner::Spelled(Tests.ExternOwner/Mode&)", Method(fixture.Owner, new ByRefRef(new DefinitionRef(mode, []))), true),
+            ("泛型实例参数", "Tests.ExternOwner::Spelled(Tests.List`1<System.Int32>)", Method(fixture.Owner, new DefinitionRef(list, [int32])), true),
+            ("声明在嵌套类型里的方法", "Tests.ExternOwner/Mode::Spelled(System.Int32)", Method(mode, int32), true),
+            ("参数是同名的顶层类型", "Tests.ExternOwner::Spelled(Tests.ExternOwner/Mode&)", Method(fixture.Owner, new ByRefRef(new DefinitionRef(lookalike, []))), false),
+            ("声明在同名的顶层类型里的方法", "Tests.ExternOwner/Mode::Spelled(System.Int32)", Method(lookalike, int32), false),
+        ];
+        foreach (var (name, text, target, folded) in cases)
+        {
+            var image = TestImage(text);
+            var facts = Facts(Copy(fixture.Model, image: image, methods: [.. fixture.Model.Methods, target]), image, helpers: ResolveHelpers());
+            var (state, merge) = BuildWrapper(facts, CacheSlot, StringAddress, target, CallKind.Indirect, false, false);
+            check.Equal(folded, state.ExternCalls(), $"内部调用解析名的写法：{name}");
+            check.Equal(folded ? MethodRef.Open(target) : null, merge.Statements.OfType<Call>().Single().Resolved, $"内部调用解析名指向的方法：{name}");
+        }
     }
 
     /// <summary>静态链接的导入可以直接跳转，没有可供还原库名的 PInvokeArguments。</summary>

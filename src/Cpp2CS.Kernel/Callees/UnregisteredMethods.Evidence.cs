@@ -128,7 +128,7 @@ public static partial class UnregisteredInference
         private void Observe(Observation[] sites)
         {
             var lifter = new FunctionLifter(facts);
-            var rewriter = new IdiomRewriter(facts) { RecordFilter = _ => false };
+            var rewriter = new IdiomRewriter(facts);
             foreach (var group in sites.GroupBy(s => s.Caller))
             {
                 var lifted = lifter.Lift(group.Key);

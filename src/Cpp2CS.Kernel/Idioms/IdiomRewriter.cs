@@ -56,15 +56,8 @@ public enum Template
 /// <summary>模板没有消化的运行时痕迹：Category 用于汇总，Detail 是样例说明。</summary>
 public readonly record struct Residual(ulong Address, string Category, string Detail);
 
-/// <summary>
-/// 一个模板实例的机器级描述，供 tests/oracle/template_oracle.py 在 Unicorn 中执行原指令验证：
-/// Head 为起始块地址；Exits 为出口块地址；Inputs 为输入的位置（槽位地址、起始时所在寄存器）与参数。
-/// </summary>
-public sealed record TemplateInstance(Template Template, ulong Function, ulong Head, IReadOnlyDictionary<string, ulong> Exits, IReadOnlyDictionary<string, object> Inputs);
-
 public sealed class IdiomResult
 {
-    public List<TemplateInstance> Instances { get; } = [];
     public Dictionary<Template, int> Hits { get; } = new();
     public List<Residual> Residuals { get; } = [];
     /// <summary>形态已命中、但证明没有成立的规则，用于把下游的洞归因到第一处拒绝。</summary>
@@ -108,8 +101,6 @@ public sealed class IdiomRewriter(ProgramFacts facts)
     internal bool UnusedInput(ulong entry, Storage register) => NativeCallees.UnusedInput(entry, register);
     internal bool UnusedResultBuffer(ulong entry) => NativeCallees.UnusedResultBuffer(entry);
 
-    /// <summary>为哪些函数（按入口）记录模板实例；null 为全部。记录要逐个寄存器回溯取值，普查全程序时按函数抽样。</summary>
-    public Func<ulong, bool>? RecordFilter { get; set; }
     /// <summary>只读普查中的宽泛委托偏移标签；恢复器使用默认的严格归一。</summary>
     public bool AuditLegacyDelegateCalls { get; init; }
     /// <summary>仅供全程序普查保留 allocate/store/throw 的原始配对证据。</summary>
@@ -118,6 +109,18 @@ public sealed class IdiomRewriter(ProgramFacts facts)
     public bool RecoverUnusedInputs { get; init; }
     /// <summary>不做要靠登记签名给接收者定类型的改写。求函数形状时用：副本的入口没有登记签名，同一份代码两边会改写得不一样。</summary>
     public bool WithoutSignatures { get; init; }
+
+    /// <summary>断开的规则；事实推断用的改写器不设置，断开只影响恢复。</summary>
+    public IReadOnlySet<string> Without { get; init; } = new HashSet<string>();
+    /// <summary>全部规则名。“@”之前是规则，之后是它在规则表之外重跑的位置；断开前者时各处都断开。</summary>
+    public static IReadOnlySet<string> Rules => IdiomPipeline.Names;
+
+    internal bool Enabled(string rule)
+    {
+        if (Without.Count == 0) return true;
+        if (!Rules.Contains(rule)) throw new InvalidOperationException($"规则 {rule} 没有登记");
+        return !Without.Contains(rule) && !Without.Contains(rule.Split('@')[0]);
+    }
 
     /// <param name="subject">
     /// 正在反编译的方法。同一个入口登记了几个方法时，共用的机器码按各自的 MethodInfo 取类和泛型实参，不能用别的方法的。
@@ -137,7 +140,7 @@ public sealed class IdiomRewriter(ProgramFacts facts)
     {
         var state = new IdiomState(this, function) { subject = subject };
         IdiomPipeline.IdentifySelf(state);
-        return state.selfMethodInfo is not null && state.Symbols(rgctx: true);
+        return state.selfMethodInfo is not null && state.Rule("metadata.symbols@promoted", () => state.Symbols(rgctx: true));
     }
 
     /// <summary>
@@ -149,23 +152,23 @@ public sealed class IdiomRewriter(ProgramFacts facts)
         var state = new IdiomState(this, function);
         var known = function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Where(c => c.Op?.Kind == OpKind.TypeCheck).Select(c => c.Site).ToHashSet();
         // 按位或而不是短路：分支形态与抛出形态可以同时存在。
-        var changed = state.TypeChecks() | state.CheckedTypeChains();
+        var changed = state.Rule("types.hierarchy@split", () => state.TypeChecks()) | state.Rule("types.chains@split", () => state.CheckedTypeChains());
         if (changed)
         {
             var errors = Cpp2CS.Machine.Ssa.Lowering.Cleanup(function);
             if (errors.Count > 0) throw new InvalidOperationException($"类型检查识别后 SSA 不成立：{errors[0]}");
             state.defs = new Defs(function, facts.RuntimeLayout);
-            SuccessfulTypeCheckValuesPass.Run(function, state.RawDefinition, state.Fresh, c => !known.Contains(c.Site));
+            state.Rule("checked.types@split", () => SuccessfulTypeCheckValuesPass.Run(function, state.RawDefinition, state.Fresh, c => !known.Contains(c.Site)));
         }
         // 拆分复制出的块可能再次使用检查之前的原引用，重新把支配的成功检查细化到这些副本。
         state.defs = new Defs(function, facts.RuntimeLayout);
-        changed |= state.CheckedReferenceValues();
+        changed |= state.Rule("checked.references@split", () => state.CheckedReferenceValues());
         if (changed && Cpp2CS.Machine.Ssa.Lowering.Cleanup(function) is [var cleanupError, ..])
             throw new InvalidOperationException($"类型细化后 SSA 不成立：{cleanupError}");
         state.defs = new Defs(function, facts.RuntimeLayout);
         // il2cpp-codegen-il2cpp.h 的 UnBox 按 element_class 检查类型。共享尾部拆开后才可能得到唯一的目标类。
-        changed |= state.UnboxGuards();
-        changed |= CheckedClassValues.Run(function, state.RawDefinition, state.Fresh);
+        changed |= state.Rule("unbox.guards@split", () => state.UnboxGuards());
+        changed |= state.Rule("checked.classes@split", () => CheckedClassValues.Run(function, state.RawDefinition, state.Fresh));
         return changed;
     }
 

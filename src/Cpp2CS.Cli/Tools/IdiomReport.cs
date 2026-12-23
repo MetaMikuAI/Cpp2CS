@@ -72,17 +72,6 @@ internal static class IdiomReport
             tsv.WriteLine($"abi\t{category}\t{tally.Count}\t{string.Join(" ‖ ", tally.Samples).Replace('\t', ' ').Replace('\n', ' ')}");
         foreach (var (category, tally) in census.Errors.OrderByDescending(p => p.Value.Count))
             tsv.WriteLine($"error\t{category}\t{tally.Count}\t{string.Join(" ‖ ", tally.Samples).Replace('\t', ' ').Replace('\n', ' ')}");
-        using (var instances = new StreamWriter(Path.Combine(output, "template-instances.jsonl")))
-            foreach (var (template, list) in census.Instances.OrderBy(p => p.Key))
-                foreach (var instance in list)
-                    instances.WriteLine(System.Text.Json.JsonSerializer.Serialize(new
-                    {
-                        template = template.ToString(),
-                        function = instance.Function,
-                        head = instance.Head,
-                        exits = instance.Exits,
-                        inputs = instance.Inputs,
-                    }));
         return text.ToString();
     }
 

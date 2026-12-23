@@ -66,9 +66,6 @@ internal static class TypeChecksPass
                     continue;
                 // 定义随成功边迁移，同一继承链条件也改用已恢复的类型检查结果。
                 var moved = next.Statements.OfType<Define>().Select(s => ExprMap.MapOperands(s, e => ExprMap.Map(e, Substitute))).ToList();
-                var at = state.recording ? state.Start(head) : default;
-                if (state.recording && state.Location(state.defs.Expand(klass), head, at) is { } klassAt && state.Location(type, head, at) is { } typeAt)
-                    state.Record(Template.InlineTypeCheck, head, at, new() { ["fail"] = fail.Start, ["success"] = success.Start }, new() { ["klass"] = klassAt, ["type"] = typeAt });
                 if (!state.Rewire(head, [op], new Branch(branch.Address, new Compare(Cond.Eq, new Use(result, 64), Expr.C(0, 64)), fail.Start, success.Start), [(fail, head), (success, next)], [next]))
                     continue;
                 success.Statements.InsertRange(success.Statements.TakeWhile(s => s is Phi).Count(), moved);

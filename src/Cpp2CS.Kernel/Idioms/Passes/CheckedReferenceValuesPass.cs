@@ -42,7 +42,7 @@ internal static class CheckedReferenceValuesPass
                     continue;
                 var cast = state.Fresh();
                 state.RefineReferenceUses(join, 0, obj, cast, dominators);
-                join.Statements.Insert(join.Statements.TakeWhile(s => s is Phi).Count(), new Call(join.Start, CallKind.Direct, Expr.C(0, 64)) { Op = new RuntimeOp(OpKind.IsInst, target), Arguments = [obj], Results = [cast.Storage], Defines = [cast], });
+                join.Statements.Insert(join.Statements.TakeWhile(s => s is Phi).Count(), new Call(join.Start, CallKind.Direct, Expr.C(0, 64)) { Op = new RuntimeOp(OpKind.IsInst, target), SameObject = CastEquality.AfterCall, Arguments = [obj], Results = [cast.Storage], Defines = [cast], });
                 changed = true;
                 break;
             }

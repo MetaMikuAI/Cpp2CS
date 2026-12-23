@@ -159,7 +159,7 @@ internal static class ExternCallsPass
                 return false;
             }
             var matches = state.facts.Model.Methods.Where(m => (m.ImplAttributes & MethodImplAttributes.InternalCall) != 0
-                && NormalizeTypeName(m.Owner.FullName) == NormalizeTypeName(parsed.TypeName)
+                && IcallTypeName(m.Owner) == parsed.TypeName
                 && m.Name == parsed.MethodName
                 && (parsed.Parameters is null || ParametersMatch(m, parsed.Parameters))).ToArray();
             if (matches.Length != 1)
@@ -347,8 +347,8 @@ internal static class ExternCallsPass
 
     private static string IcallTypeName(TypeRef type) => type switch
     {
-        DefinitionRef { Arguments.Count: > 0 } definition => $"{definition.Definition.FullName}<{string.Join(",", definition.Arguments.Select(IcallTypeName))}>",
-        DefinitionRef definition => definition.Definition.FullName,
+        DefinitionRef { Arguments.Count: > 0 } definition => $"{IcallTypeName(definition.Definition)}<{string.Join(",", definition.Arguments.Select(IcallTypeName))}>",
+        DefinitionRef definition => IcallTypeName(definition.Definition),
         PrimitiveRef primitive => primitive.Name,
         ArrayRef array => IcallTypeName(array.Element) + (array.Rank == 1 && array.IsVector ? "[]" : "[" + new string(',', array.Rank - 1) + "]"),
         ByRefRef reference => IcallTypeName(reference.Element) + "&",
@@ -357,7 +357,9 @@ internal static class ExternCallsPass
         _ => type.ToString() ?? "",
     };
 
-    private static string NormalizeTypeName(string name) => name.Replace('+', '.').Replace('/', '.');
+    /// <summary>il2cpp 写进解析名的类型全名：嵌套类型用“/”分隔，泛型保留参数个数（List`1）。</summary>
+    private static string IcallTypeName(TypeDef type) => type.DeclaringType is { } outer ? $"{IcallTypeName(outer)}/{type.Name}"
+        : type.Namespace.Length == 0 ? type.Name : $"{type.Namespace}.{type.Name}";
 
     /// <summary>P/Invoke 签名只含可直接传递的值类型、枚举、指针与按值结构体引用时不产生封送转换。</summary>
     private static bool MarshalingFree(MethodDef method)

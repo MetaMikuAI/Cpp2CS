@@ -62,6 +62,7 @@ internal static class ArchitectureChecks
         FrameForwards(checks, facts);
         ExceptionShapes(checks, types);
         ExternCallChecks.PlatformInvokeDescriptors(checks, facts);
+        RuleSwitchChecks.Run(checks, facts);
         PlatformInvokePublicationChecks.Run(checks, facts, binary, metadata);
         ControlFlowChecks.Run(checks, types);
         StackBoxes(checks, facts, types);

@@ -47,29 +47,6 @@ public sealed class IdiomCensus
     /// <summary>守卫字节 → 各处初始化的不同槽位集合（以逗号连接的十六进制地址）。同一字节属于同一个方法（内联会把它带进调用方），集合应当只有一种。</summary>
     public Dictionary<ulong, HashSet<string>> GuardSlotSets { get; } = new();
     public TimeSpan Elapsed { get; private set; }
-    /// <summary>
-    /// 每个模板保留 <see cref="InstanceLimit"/> 个实例（供 Unicorn 等价性测试）：按（函数, 起点）的散列取最小的若干个，
-    /// 即在全部实例上均匀、确定地抽样，与并行划分无关。
-    /// </summary>
-    public Dictionary<Template, List<TemplateInstance>> Instances { get; } = new();
-    public const int InstanceLimit = 400;
-
-    private static ulong SampleKey(TemplateInstance instance)
-    {
-        var x = instance.Function * 0x9E3779B97F4A7C15UL ^ instance.Head;
-        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9UL;
-        x = (x ^ (x >> 27)) * 0x94D049BB133111EBUL;
-        return x ^ (x >> 31);
-    }
-
-    private static void Keep(Dictionary<Template, List<TemplateInstance>> instances, Template template, IEnumerable<TemplateInstance> add)
-    {
-        if (!instances.TryGetValue(template, out var list)) instances[template] = list = [];
-        list.AddRange(add);
-        if (list.Count < 2 * InstanceLimit) return;
-        list.Sort((a, b) => SampleKey(a).CompareTo(SampleKey(b)));
-        list.RemoveRange(InstanceLimit, list.Count - InstanceLimit);
-    }
 
     /// <summary>某类 helper 的残余调用点数（类别形如 helper:Kind 或 helper:Kind(detail)）。</summary>
     public long ResidualCalls(HelperKind kind) => Residuals
@@ -82,9 +59,7 @@ public sealed class IdiomCensus
         var started = DateTime.UtcNow;
         var gate = new object();
         var done = 0;
-        // 函数很多时按入口散列抽 1/8 的函数记录模板实例（每个模板最终只保留 InstanceLimit 个）
-        Func<ulong, bool>? recordFilter = functions.Count > 50_000 ? entry => (entry * 0x9E3779B97F4A7C15UL >> 61) == 0 : null;
-        var lifters = new ThreadLocal<(FunctionLifter, IdiomRewriter)>(() => (new FunctionLifter(facts), new IdiomRewriter(facts) { RecordFilter = recordFilter }));
+        var lifters = new ThreadLocal<(FunctionLifter, IdiomRewriter)>(() => (new FunctionLifter(facts), new IdiomRewriter(facts)));
         var entryReads = new System.Collections.Concurrent.ConcurrentDictionary<ulong, int>();
         var unset = new System.Collections.Concurrent.ConcurrentBag<(ulong Callee, int Bit, string Sample)>();
         Parallel.ForEach(System.Collections.Concurrent.Partitioner.Create(0, functions.Count, 500), range =>
@@ -117,7 +92,6 @@ public sealed class IdiomCensus
                     if (!local.GuardSlotSets.TryGetValue(guard, out var sets)) local.GuardSlotSets[guard] = sets = [];
                     sets.Add(string.Join(",", slots.Select(x => x.ToString("x"))));
                 }
-                foreach (var instance in result.Instances) Keep(local.Instances, instance.Template, [instance]);
                 if (result.Errors.Count > 0) local.Failed++;
                 else if (result.Residuals.Count == 0) local.Clean++;
 
@@ -136,11 +110,6 @@ public sealed class IdiomCensus
             var key = !entryReads.TryGetValue(callee, out var mask) ? "abi:unset-argument:callee-not-lifted"
                 : (mask & (1 << bit)) == 0 ? "abi:unset-argument:unused-by-callee" : "abi:unset-argument:READ-by-callee";
             Add(census.Abi, key, sample);
-        }
-        foreach (var list in census.Instances.Values)
-        {
-            list.Sort((a, b) => SampleKey(a).CompareTo(SampleKey(b)));
-            if (list.Count > InstanceLimit) list.RemoveRange(InstanceLimit, list.Count - InstanceLimit);
         }
         census.Elapsed = DateTime.UtcNow - started;
         return census;
@@ -230,7 +199,6 @@ public sealed class IdiomCensus
             if (!Errors.TryGetValue(k, out var t)) Errors[k] = t = new Tally();
             t.Merge(v);
         }
-        foreach (var (k, v) in other.Instances) Keep(Instances, k, v);
         foreach (var (k, v) in other.Abi)
         {
             if (!Abi.TryGetValue(k, out var t)) Abi[k] = t = new Tally();

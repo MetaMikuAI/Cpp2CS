@@ -47,7 +47,7 @@ internal static class CheckedClassValues
                 if (!Refine(function, success, position, value, cast, dominators)) continue;
                 success.Statements.Insert(position, new Call(branch.Address, CallKind.Direct, Expr.C(0, 64))
                 {
-                    Op = new RuntimeOp(OpKind.IsInst, type), Arguments = [value], Results = [cast.Storage], Defines = [cast],
+                    Op = new RuntimeOp(OpKind.IsInst, type), SameObject = CastEquality.AfterCall, Arguments = [value], Results = [cast.Storage], Defines = [cast],
                 });
                 changed = true;
                 continue;
@@ -78,6 +78,7 @@ internal static class CheckedClassValues
                 block.Statements.Insert(++index, new Call(check.Address, CallKind.Direct, Expr.C(0, 64))
                 {
                     Op = new RuntimeOp(OpKind.IsInst, type),
+                    SameObject = CastEquality.AfterCall,
                     Arguments = [value],
                     Results = [cast.Storage],
                     Defines = [cast],
@@ -89,31 +90,16 @@ internal static class CheckedClassValues
 
     /// <summary>
     /// 路径拆分把合流块复制到各路径后，类型检查转换产生的 isinst 结果重新支配这些副本里的使用，
-    /// 把仍读原对象的位置改为读 isinst 结果。只处理结果已证明等于原对象的 isinst：
-    /// 紧跟类型不符抛出检查之后，或提到判空分支之前（判空条件仍测原对象）；普通 isinst 失败路径上是 null。
+    /// 把仍读原对象的位置改为读 isinst 结果。只处理规则自己补出并标明等于原对象的 isinst；
+    /// 原生代码里的 isinst 即使紧跟在某个检查之后，查的也可能是别的对象或类型。
     /// </summary>
     internal static void RefineSyntheticCasts(MachineFunction function)
     {
         var dominators = Dominators.Compute(function);
         foreach (var block in function.Blocks.ToArray())
             for (var index = 0; index < block.Statements.Count; index++)
-            {
-                if (block.Statements[index] is not Call { Op.Kind: OpKind.IsInst, Op.Operand: TypeRef, Arguments: [Use obj], Defines: [var cast] }) continue;
-                // 只有紧跟在类型不符抛出检查之后的 isinst 才保证结果等于原对象；普通 isinst 的失败路径结果是 null。
-                var guarded = index > 0 && block.Statements[index - 1] is Call { Op.Kind: OpKind.ThrowIf } call
-                    && call.Op?.Operand is "System.InvalidCastException" or "System.NullReferenceException";
-                if (guarded)
-                {
-                    Refine(function, block, index + 1, obj, cast, dominators);
-                    continue;
-                }
-                // 提到判空分支之前（castclass 让 null 通过）的 isinst：只细化判空分支之后的后继块。
-                if (index + 1 < block.Statements.Count && block.Statements[index + 1] is Branch
-                    {
-                        Condition: Compare { Cond: Cond.Eq or Cond.Ne, Left: Use tested, Right: Const { Value: 0 } }
-                    } && tested.Variable == obj.Variable)
-                    Refine(function, block, int.MaxValue, obj, cast, dominators);
-            }
+                if (block.Statements[index] is Call { Op.Operand: TypeRef, SameObject: not CastEquality.None and var from, Arguments: [Use obj], Defines: [var cast] })
+                    Refine(function, block, from == CastEquality.AfterCall ? index + 1 : int.MaxValue, obj, cast, dominators);
     }
 
     // 成功边直接进入合流时，转换只作用于该入边，不能覆盖其他来源。
