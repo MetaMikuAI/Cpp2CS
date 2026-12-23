@@ -6,7 +6,7 @@ namespace Cpp2CS.Recovery.Inlining;
 /// <summary>
 /// 入口事实：程序点上成立、可以在该点重新求值的事实（前向必达数据流，汇合处取交集）。
 /// 局部等于某个可重算的表达式（字段与元素读取、运算）；某个位置此刻存着某个可重算的值；路径上的分支条件；已解引用的局部非空；已初始化的类型。
-/// 写入可能重叠的位置、调用与其他屏障使涉及内存的事实失效；局部被改写使提到它的事实失效；处理块入口没有事实。
+/// 写入可能重叠的位置、调用与其他屏障使涉及内存的事实失效；局部被改写使提到它的事实失效；处理块入口只知道之前可能交出过哪些地址。
 /// 内联认回的调用等价于它的模板：模板只读（摘要中没有事件、没有对外可见的写入）时这次调用不是屏障。
 /// 这些事实描述证明入口的状态：两侧共同的初始堆与路径条件，以及调用方局部的值。
 /// </summary>
@@ -20,7 +20,7 @@ internal sealed class EntryFacts
         public HashSet<Variable> NonNull { get; init; } = [];
         public HashSet<int> NonNullArgs { get; init; } = [];
         public HashSet<Variable> Escaped { get; init; } = [];
-        /// <summary>从处理块入口可达，或事实已作废：之前交出过哪些局部的地址不全在 Escaped 里。</summary>
+        /// <summary>事实已作废，或程序点不可达：之前交出过哪些局部的地址不全在 Escaped 里。</summary>
         public bool Detached { get; set; }
         public HashSet<int> EscapedArgs { get; init; } = [];
         public HashSet<Variable> ReadCells { get; init; } = [];
@@ -99,7 +99,7 @@ internal sealed class EntryFacts
         if (body.Method.DeclaringType is DefinitionRef owner && (!owner.Definition.IsValueType || body.Method.Method.IsStatic))
             start.Initialized.Add(owner);
         entries[body.Blocks[0].Address] = start;
-        foreach (var handler in roots.Skip(1)) entries[handler] = new State { Detached = true };
+        foreach (var handler in roots.Skip(1)) entries[handler] = Exposed(handler);
         foreach (var root in roots) Enqueue(root);
         var limit = 64 * program.Blocks.Count + 1000;
         var visits = 0;
@@ -134,6 +134,26 @@ internal sealed class EntryFacts
         Visits = visits;
         if (pending.Count > 0)
             foreach (var address in entries.Keys.ToArray()) entries[address] = new State { Detached = true };
+    }
+
+    /// <summary>处理块入口的事实：控制到达它之前可能交出过地址的局部与实参。能沿正常边或异常边走到它的 try 块的语句都算上，不看先后。</summary>
+    private State Exposed(ulong handler)
+    {
+        var state = new State();
+        var seen = new HashSet<ulong>();
+        IEnumerable<ulong> Guarded(ulong entry) => program.Body.Regions.Where(r => r.HandlerEntry == entry).SelectMany(r => r.Try);
+        var pending = new Stack<ulong>(Guarded(handler));
+        while (pending.TryPop(out var address))
+        {
+            if (!program.Blocks.TryGetValue(address, out var block) || !seen.Add(address)) continue;
+            foreach (var statement in block.Statements)
+            {
+                Apply(statement, state);
+                foreach (var edge in ManagedValues.Edges(statement)) Copies(edge, state);
+            }
+            foreach (var previous in program.Predecessors(address).Concat(Guarded(address))) pending.Push(previous);
+        }
+        return new() { Escaped = state.Escaped, EscapedArgs = state.EscapedArgs };
     }
 
     /// <summary>从各根出发的逆后序编号。</summary>
