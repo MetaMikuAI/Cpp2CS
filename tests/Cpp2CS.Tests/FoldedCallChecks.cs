@@ -19,6 +19,7 @@ internal static class FoldedCallChecks
     {
         Win64SecurityCookie(check);
         SharedIndirectInput(check);
+        StackMethodInfos(check);
         MixedAbiFiltering(check);
         NarrowArgumentIdentity(check);
         ConstructedCopy(check);
@@ -61,6 +62,66 @@ internal static class FoldedCallChecks
         check.True(guard.IsFailureImport("__security_check_cookie") && guard.IsFailureImport("__report_gsfailure")
             && !guard.IsFailureImport("__stack_chk_fail"),
             "Win64 栈保护只识别 MSVC 金丝雀失败导入");
+    }
+
+    /// <summary>寄存器放不下时 MethodInfo 经栈传递：签名未知的调用由到达它的那条写入指名。</summary>
+    private static void StackMethodInfos(Assertions check)
+    {
+        var f = BuildFixture();
+        var owner = f.AddType("Tests.dll", "Stacked", TypeAttributes.Public);
+        var parameter = new GenericParameterDef { Name = "T", Position = 0, Attributes = 0 };
+        var type = new GenericParameterRef("T", true, 0) { Parameter = parameter };
+        MethodDef Generic(string name, uint token, int plain)
+        {
+            var method = f.AddMethod(owner, name, MethodAttributes.Public | MethodAttributes.Static, f.Void, token,
+                [f.Param("value", type), .. Enumerable.Range(0, plain).Select(i => f.Param($"p{i}", f.Int32))]);
+            method.GenericParameters = [parameter];
+            return method;
+        }
+        var (wide, twin, narrow) = (Generic("Wide", 0x06000001, 3), Generic("Twin", 0x06000002, 3), Generic("Narrow", 0x06000003, 1));
+        MethodRef Of(MethodDef method, TypeRef argument) => new(method, [], [argument]);
+        var (small, large) = (Of(wide, f.Int32), Of(wide, f.Int64));
+        var facts = f.BuildFacts(new() { [0x4000] = [small, large], [0x4100] = [small], [0x4200] = [Of(narrow, f.Int32), Of(narrow, f.Int64)] });
+        var abi = new Win64ManagedAbi(new TestLayouts(), TargetDataLayout.PeX64, X64Machine.CreateWin64Convention());
+        var shapes = new CallShapes(facts, abi, (_, _) => false, _ => 0);
+        const long sp = -0x68;
+        var home = sp + abi.Machine(small, out _)!.MethodInfo!.Register.Index;
+        Store Keep(MethodRef method, long at = 0) => new(1, new FrameAddress(home + at), new Symbol(SymbolKind.Method, method));
+        Call Site(ulong target = 0x4000, Expr? pointer = null) => new(2, CallKind.Direct, Expr.C(target, 64))
+        {
+            Sources = [.. abi.Convention.IntegerArguments[..4]], Arguments = [.. Enumerable.Range(0, 4).Select(i => Expr.C((ulong)i, 64))], StackPointer = pointer ?? new FrameAddress(sp),
+        };
+        // 头块之后分两路，各自执行 left、right，再合流到调用。
+        CallShape? Attached(Stmt[] head, Stmt[]? left, Stmt[]? right, Call call)
+        {
+            Block Make(ulong at, Stmt[] statements) => new(at) { End = at + 16, Statements = [.. statements] };
+            var last = Make(0x30, [call, new Return(0x38)]);
+            List<Block> blocks = left is null || right is null ? [Make(0, head), last] : [Make(0, head), Make(0x10, left), Make(0x20, right), last];
+            for (var i = 0; i + 1 < blocks.Count; i++)
+                if (blocks.Count == 2 || i > 0) MachineFunction.AddEdge(blocks[i], last);
+                else foreach (var arm in blocks.Skip(1).Take(2)) MachineFunction.AddEdge(blocks[0], arm);
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x40, CodeRegion.Managed, default), Blocks = blocks };
+            return StackMethodInfo.Attach(function, shapes.Of, abi) ? shapes.Of(last.Statements.OfType<Call>().Single()) : null;
+        }
+        CallShape? Straight(Call call, params Stmt[] head) => Attached(head, null, null, call);
+        bool Names(CallShape? shape, MethodRef method) => shape is { Signature: { } signature } && CallShapes.SameShape(signature, abi.Machine(method, out _)!)
+            && shape.Call.Arguments[^1] is Symbol { Value: MethodRef named } && named == method && shape.Call.Arguments.Length == 5 && shape.Call.Sources[^1].Bank == Bank.Stack;
+
+        check.True(shapes.Of(Site()).Signature is null && Names(Straight(Site(), Keep(small)), small) && Names(Straight(Site(), Keep(large)), large),
+            "共享实例宽度不同时，由栈上的 MethodInfo 指名实例并得到签名");
+        check.True(Names(Attached([], [Keep(large)], [Keep(large)], Site()), large) && Names(Straight(Site(), Keep(small), Keep(large)), large), "各路径存入同一个方法，或后一次覆盖前一次时，按到达的那一个指名");
+        check.True(Straight(Site(), Keep(small, at: 8)) is null, "反例：方法实体不在 MethodInfo 的位置上");
+        check.True(Straight(Site(), Keep(small), new Store(1, new FrameAddress(home), Expr.C(0, 64))) is null, "反例：调用之前已被覆盖");
+        check.True(Attached([], [Keep(small)], [], Site()) is null && Attached([], [Keep(small)], [Keep(large)], Site()) is null, "反例：只有一条路径存入，或两条路径存入不同的方法");
+        check.True(Straight(Site(), Keep(Of(twin, f.Int32))) is null, "反例：方法实体不是这个入口登记的定义");
+        var inRegister = Of(narrow, f.Int32);
+        check.True(new[] { home, sp + abi.Machine(inRegister, out _)!.MethodInfo!.Register.Index }.All(at =>
+            Straight(Site(0x4200), new Store(1, new FrameAddress(at), new Symbol(SymbolKind.Method, inRegister))) is null), "反例：这个方法的 MethodInfo 经寄存器传递");
+        var longer = Of(Generic("Longer", 0x06000004, 4), f.Int32);
+        check.True(Names(Straight(Site(0x5000), Keep(small)), small) && Straight(Site(0x5000), Keep(small), Keep(longer, at: 8)) is null, "反例：两个方法都恰好落在各自的 MethodInfo 位置上时不指名");
+        check.True(Straight(Site(0x4100), Keep(small)) is null, "签名已知的调用不改动");
+        check.True(Straight(Site(pointer: new Use(new Variable(Storage.Gpr(4), 9), 64)), Keep(small)) is null, "反例：调用处的栈指针不明");
+        check.True(Names(Straight(Site(0x5000), Keep(small)), small), "入口没有登记方法时，同样由 MethodInfo 指名");
     }
 
     private static void SharedIndirectInput(Assertions check)
