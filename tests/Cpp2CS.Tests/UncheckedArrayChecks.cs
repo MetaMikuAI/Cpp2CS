@@ -56,11 +56,12 @@ internal static class UncheckedArrayChecks
         // 先做 before，再把第 index 个元素的地址传给 ref long 形参；返回实参是怎样取的。
         var taker = f.AddType("mscorlib.dll", "Taker", TypeAttributes.Public);
         string Passing(Expr index, params Stmt[] before) => Taken(index, f.Int64, before);
-        string Taken(Expr index, TypeRef element, params Stmt[] before)
+        string Taken(Expr index, TypeRef element, params Stmt[] before) => From(element.Equals(f.Int64) ? inside : Holding(element), index, element, before);
+        string From(MethodDef method, Expr index, TypeRef element, params Stmt[] before)
         {
             var taking = f.AddMethod(taker, $"Take{token}", shared, f.Void, token++, f.Param("place", new ByRefRef(element)));
             var call = new Call(0x20, CallKind.Direct, Expr.C(0x5000, 64)) { Resolved = new(taking, [], []), Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [Element(index), Expr.C(0, 64)] };
-            var (statements, holes) = LocationChecks.Lowered(f, element.Equals(f.Int64) ? inside : Holding(element), [.. before, call]);
+            var (statements, holes) = LocationChecks.Lowered(f, method, [.. before, call]);
             return holes > 0 ? "洞" : string.Join("；", statements.OfType<ManagedCall>().Select(s => Place(s.Invocation.Arguments[0])));
         }
         string At(ManagedValue at) => at switch
@@ -124,6 +125,24 @@ internal static class UncheckedArrayChecks
         check.Equal("ref 数据区", Taken(Expr.C(0, 64), f.Object, Unless(new Compare(Cond.Eq, length, Expr.C(0, 32)))), "元素是没有密封的引用类型：ref a[0] 会多核对元素类型，从数据区取");
         check.True(Passing(Wide(new Ir.Convert(ConvKind.Truncate, wide, 32)), Long(wide)).StartsWith('['), "反例：检查的是 64 位的值、取的是它的低 32 位时，也算检查过");
         check.True(Passing(new Ir.Convert(ConvKind.SignExtend, length, 64)).StartsWith("数据区+"), "末尾之后的地址不写成 ref a[a.Length]");
+
+        check.Equal("洞", From(outside, Expr.C(0, 64), f.Int64), "引用不到核心库的内部方法、又没有检查过：写成 ref a[0] 在空数组上会多抛异常，留洞");
+        check.Equal("[0]", From(outside, Expr.C(0, 64), f.Int64, Unless(new Compare(Cond.Eq, length, Expr.C(0, 32)))), "反例：引用不到内部方法，但路上已经知道长度不为零时写 ref a[0]");
+
+        // 同一个字段隔着调用读了两次：各自检查过的各自算数，对前一次的检查管不着后一次。
+        string Twice(bool again)
+        {
+            var taking = f.AddMethod(taker, $"Take{token}", shared, f.Void, token++, f.Param("place", new ByRefRef(f.Int64)));
+            var reading = f.AddMethod(outside.Owner, $"Twice{token}", shared, f.Void, token++, f.Param("place", new ByRefRef(new ArrayRef(f.Int64, 1))), f.Param("i", f.Int32));
+            var (first, second) = (new Variable(Storage.Gpr(19), 1), new Variable(Storage.Gpr(19), 2));
+            Expr Item(Variable from) => Plus(Plus(new Use(from, 64), Expr.C(0x20, 64)), new Binary(BinOp.Shl, Wide(i), Expr.C(3, 64), 64));
+            Stmt Inside(Variable from) => new Call(0x14, CallKind.Direct, Expr.C(0, 64)) { Op = new RuntimeOp(OpKind.BoundsCheck, null), Sources = [Storage.Gpr(1), Storage.Gpr(2)], Arguments = [i, new Load(Plus(new Use(from, 64), Expr.C(0x18, 64)), 32)] };
+            Stmt Take(ulong at, Variable from) => new Call(at, CallKind.Direct, Expr.C(0x5000, 64)) { Resolved = new(taking, [], []), Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [Item(from), Expr.C(0, 64)] };
+            var (statements, holes) = LocationChecks.Lowered(f, reading, [new Define(0x10, first, new Load(items, 64)), Inside(first), Take(0x20, first), new Define(0x24, second, new Load(items, 64)), .. again ? [Inside(second)] : Array.Empty<Stmt>(), Take(0x30, second)]);
+            return $"{holes}：" + string.Join("；", statements.OfType<ManagedCall>().Select(s => Place(s.Invocation.Arguments[0])));
+        }
+        check.Equal("0：[#1]；[#1]", Twice(true), "同一个字段读了两次、各自检查过：都写 ref a[i]");
+        check.Equal("1：", Twice(false), "反例：第二次读到的数组没有检查过，对前一次的检查不算数");
 
         // 写出：过得了检查和 ILVerify。
         var array = new ArgumentValue(0, new ArrayRef(f.Int64, 1), 64);

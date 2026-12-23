@@ -12,22 +12,21 @@ namespace Cpp2CS.Recovery.Lowering;
 internal sealed partial class BodyBuilder
 {
     /// <summary>
-    /// 函数里对各数组长度的使用。Checks：对哪些下标做过越界检查（检查所在的块与次序）；Compared：长度还参与别的比较的数组，
+    /// 函数里对各数组长度的使用。Checks：对哪些下标做过越界检查（检查所在的块与次序，Of 是长度取自哪一次读到的数组，说不清时为 null）；Compared：长度还参与别的比较的数组，
     /// 循环里省去的检查就由那些比较保证。数组按从哪里读出来的认：同一个字段读两次，比较和访问可以各用一次。Arrays：取过长度的各次读取。
     /// </summary>
-    private sealed record LengthUses(IReadOnlyDictionary<string, List<(Sym Index, Block Block, int At)>> Checks, IReadOnlySet<string> Compared, IReadOnlyDictionary<string, HashSet<Sym>> Arrays, Dominators Order);
+    private sealed record LengthUses(IReadOnlyDictionary<string, List<(Sym Index, Block Block, int At, Sym? Of)>> Checks, IReadOnlySet<string> Compared, IReadOnlyDictionary<string, HashSet<Sym>> Arrays, Dominators Order);
 
     private LengthUses? lengthUses;
 
     /// <summary>
     /// 数组元素的访问没有越界检查时的写法：Base 是检查过的下标（没有就从数据区的开头起），Distance 是从它往后的元素个数。
-    /// 有检查管着它、说不清有没有，或引用不到核心库的内部方法时为 null，写数组下标。
+    /// 有检查管着它、说不清有没有时为 null，写数组下标；引用不到核心库的内部方法时，读写也只能写数组下标，界外才不同。
     /// reference：只取地址，不访问。这时恰好指到末尾之后也合法，写成数组下标会多抛异常，所以要证明了在界内才写。
     /// </summary>
     private (Sym? Base, Sym Distance)? Unchecked(Location location, TypeRef element, bool store, bool reference)
     {
-        // 指针不能作泛型实参。
-        if (element is PointerRef || !UnsafeMethods.Reaches(types, analysis.Method.Method.Owner, element)) return null;
+        if (!reference && !Unsafely(element)) return null;
         // 写入之前核对过元素类型：源码写的就是数组元素，换成引用会丢掉这次核对。
         if (store && !reference && checkedArrays.Contains(SymTable.Resolve(location.Base!))) return null;
         var uses = lengthUses ??= MeasureLengths();
@@ -39,8 +38,10 @@ internal sealed partial class BodyBuilder
         var checks = uses.Checks.GetValueOrDefault(array) ?? [];
         if (reference)
         {
-            // 只看地址分不出隔着调用读了两次同一个字段：两次可以是不同的数组，对前一个的检查说明不了后一个。
-            if (uses.Arrays.TryGetValue(array, out var read) && read.Any(a => a != SymTable.Resolve(location.Base!))) return (null, index);
+            // 只看地址分不出隔着调用读了两次同一个字段：两次可以是不同的数组，对前一个的检查说明不了后一个。只认对着这一次读到的数组做的检查。
+            var held = SymTable.Resolve(location.Base!);
+            if (uses.Arrays.TryGetValue(array, out var read) && read.Any(a => a != held))
+                return checks.Any(c => c.Of == held && Reached(c.Block, c.At) && Covers(c.Index, index, "")) ? null : (null, index);
             // 源码里写的就是 ref a[i] 时，原生和它一样检查；由别的条件推出在界内的，不能多出元素类型的核对。
             if (checks.Where(c => Reached(c.Block, c.At)).Any(c => Covers(c.Index, index, array))
                 || Exact(element) && (Divided(index, array) || Passed(array, here, uses.Order).Any(known => Covers(known, index, array)))) return null;
@@ -50,7 +51,7 @@ internal sealed partial class BodyBuilder
         // 数组本身是合流的值：检查可能在合流之前，对着各个来源做过。
         if (Sources(location.Base!, []).Any(s => uses.Compared.Contains(s) || uses.Checks.ContainsKey(s))) return null;
         (Sym Base, Sym Distance)? nearest = null;
-        foreach (var (known, block, at) in checks)
+        foreach (var (known, block, at, _) in checks)
         {
             var distance = LinearForm.Of(syms, syms.Binary(BinOp.Sub, index, syms.Convert(ConvKind.SignExtend, known, 64), 64));
             if (!reference)
@@ -67,6 +68,9 @@ internal sealed partial class BodyBuilder
         // 取数组元素的引用时核对元素类型（ldelema，III.4.9）：object[] 里装的是 string[] 就抛异常，原生没有这个核对。
         return nearest is { } from && Exact(element) ? (from.Base, from.Distance) : (null, index);
     }
+
+    /// <summary>能不能经核心库的内部方法按引用取这种元素；指针不能作泛型实参。</summary>
+    private bool Unsafely(TypeRef element) => element is not PointerRef && UnsafeMethods.Reaches(types, analysis.Method.Method.Owner, element);
 
     /// <summary>元素声明为 element 的数组，实际的元素类型只能是它。引用类型的数组可以协变，泛型的密封委托也有协变和逆变。</summary>
     private static bool Exact(TypeRef element) => element is DefinitionRef { Definition: var definition, Arguments.Count: var arguments }
@@ -177,7 +181,7 @@ internal sealed partial class BodyBuilder
 
     private LengthUses MeasureLengths()
     {
-        var checks = new Dictionary<string, List<(Sym, Block, int)>>();
+        var checks = new Dictionary<string, List<(Sym, Block, int, Sym?)>>();
         var compared = new HashSet<string>();
         var visited = new HashSet<(Sym, bool)>();
         var (arrays, collected) = (new Dictionary<string, HashSet<Sym>>(), new HashSet<Sym>());
@@ -188,10 +192,10 @@ internal sealed partial class BodyBuilder
                 if (statement is Define or Phi) continue;
                 var operands = values.Operands(statement);
                 foreach (var operand in operands) Collect(operand);
-                if (statement is Call call && Tested(call, operands) is var (position, array))
+                if (statement is Call call && Tested(call, operands) is var (position, array, of))
                 {
                     if (!checks.TryGetValue(array, out var known)) checks[array] = known = [];
-                    known.Add((SymTable.Resolve(position), block, i));
+                    known.Add((SymTable.Resolve(position), block, i, of));
                 }
                 // 说不清检查的是哪个数组的长度时，里面出现的各个长度都按参与过比较算。
                 else foreach (var operand in operands) Visit(operand, statement is Call { Op.Kind: OpKind.BoundsCheck });
@@ -210,12 +214,15 @@ internal sealed partial class BodyBuilder
             foreach (var part in value is ReadSym read ? [read.Address] : Parts(value)) Collect(part);
         }
 
-        (Sym Index, string Array)? Tested(Call call, IReadOnlyList<Sym> operands) => call.Op switch
+        (Sym Index, string Array, Sym? Of)? Tested(Call call, IReadOnlyList<Sym> operands) => call.Op switch
         {
-            { Kind: OpKind.BoundsCheck } when operands is [_, var position, var length, ..] => Measured(length) is { } array ? (position, array) : null,
-            { Kind: OpKind.ThrowIf, Operand: "System.IndexOutOfRangeException" } when operands is [_, var condition, ..] => Below(condition, false),
+            { Kind: OpKind.BoundsCheck } when operands is [_, var position, var length, ..] => Measured(length) is { } array ? (position, array, Read(length)) : null,
+            { Kind: OpKind.ThrowIf, Operand: "System.IndexOutOfRangeException" } when operands is [_, var condition, ..] => Below(condition, false) is var (index, of) ? (index, of, null) : null,
             _ => null,
         };
+
+        // 长度直接取自哪个数组；合流过的说不清。
+        Sym? Read(Sym length) => TypeOracle.LengthSource(length) is ReadSym read && oracle.Locate(read.Address, read.Width) is { Kind: LocationKind.Length, Base: { } from } ? SymTable.Resolve(from) : null;
 
         void Visit(Sym value, bool comparing)
         {
@@ -233,6 +240,8 @@ internal sealed partial class BodyBuilder
         var element = array.Type is ArrayRef a ? a.Element : location.Type;
         if (Unchecked(location, element, store, reference) is var (from, distance))
         {
+            // 只取地址时空数组也合法，写成 ref a[0] 会多抛异常。
+            if (!Unsafely(element)) return Hole(address, "内存 取没有检查过下标的元素的地址要用核心库的内部方法，这里引用不到", element);
             ManagedValue start = from is null ? new ArrayDataValue(array, element) : new AddressValue(new ArrayElementValue(array, ElementIndex(from, address), element, Width(element)));
             return new IndirectValue(SymTable.IsZero(distance) ? start : new PointerOffsetValue(start, Elements(distance, element, address)), element, Width(element));
         }
