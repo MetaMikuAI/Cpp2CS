@@ -308,7 +308,7 @@ internal sealed class MemoryPromotion
                         if (!covered.Contains(i) && (live is null || i >= call.Sources.Length || live.Contains(call.Sources[i]))) Walk(call.Arguments[i], shapes(call) is { Signature: null, IsRuntime: false } ? "未知调用的实参" : "调用实参");
                     if (call.DelegateReceiver is { } receiver) Walk(receiver, "委托接收者");
                     // 目标没有定下、SP 又算不出固定位置：从它可能指向的任何地方往上都可能是实参。
-                    if (call.StackPointer is { } top && Resolve(top) is null && new CallMemoryEffects(shapes, abi).StackRead(call) is null) Reach(top, 0, "目标未定的调用的栈实参");
+                    if (new CallMemoryEffects(shapes, abi).TakesStack(call) && Resolve(call.StackPointer!) is null) Reach(call.StackPointer!, 0, "目标未定的调用的栈实参");
                     break;
                 }
             default:

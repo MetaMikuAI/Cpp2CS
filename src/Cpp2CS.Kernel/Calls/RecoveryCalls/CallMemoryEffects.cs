@@ -38,7 +38,9 @@ internal sealed class CallMemoryEffects(Func<Call, CallShape> shapes, IManagedAb
         || RuntimeOps.Of(op.Kind)?.Behavior.InvalidatesMemory != false;
 
     /// <summary>输入已经列全的调用不再经 SP 读取实参；其余的目标还没有定下。</summary>
-    public int? StackRead(Call call) => call.StackPointer is null || settled || call.Op is { Kind: not (OpKind.Import or OpKind.Export) } && shapes(call).IsRuntime ? 0 : null;
+    public int? StackRead(Call call) => settled || !TakesStack(call) ? 0 : null;
+
+    public bool TakesStack(Call call) => call.StackPointer is not null && !(call.Op is { Kind: not (OpKind.Import or OpKind.Export) } && shapes(call).IsRuntime);
 
     public int StackReadOffset(Call call) => abi.Convention.CallStackReadOffset(abi.DataLayout, call.Kind is CallKind.Tail or CallKind.TailIndirect);
 }

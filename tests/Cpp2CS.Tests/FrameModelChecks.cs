@@ -228,9 +228,44 @@ internal static class FrameModelChecks
         check.True(Fetched(Below(-8)).Escaped(-64, 8), "帧地址减变量：读出的值可能是槽里存着的帧地址，那里从此逃逸");
         check.True(!Fetched(new FrameAddress(-16)).Escaped(-64, 8), "反例：从别的固定槽读出，存着的帧地址不逃逸");
         // SP 以帧地址为基址而位置不定：调用要取的栈实参可能就在固定槽里。输入已经列全的调用不再带着 SP。
-        FrameModel Called(Expr? pointer) => Model(new Effects(_ => ArgumentUse.None, 0), new Define(0, Temp(17), Below(-32)), new Store(4, new FrameAddress(-32), other), new Call(8, CallKind.Direct, Expr.C(0x1000, 64)) { StackPointer = pointer });
+        FrameModel Called(Expr? pointer, int? read = null) => Model(new Effects(_ => ArgumentUse.None, read), new Define(0, Temp(17), Below(-32)), new Store(4, new FrameAddress(-32), other), new Call(8, CallKind.Direct, Expr.C(0x1000, 64)) { StackPointer = pointer });
         check.True(!Called(new Use(Temp(17), 64)).Unobserved(-32, 8), "位置不定的 SP：调用可能从固定槽里取走实参");
         check.True(Called(null).Unobserved(-32, 8), "反例：输入已经列全的调用不再从栈上取实参");
+        check.True(Called(new Use(Temp(17), 64), 0).Unobserved(-32, 8), "反例：知道不经栈取实参的调用，SP 在哪里都不要紧");
+        Expr Either(Expr left, Expr right) => new Select(new Compare(Cond.Eq, other, Expr.C(0, 64)), left, right, 64);
+        check.True(!Called(Either(new FrameAddress(-32), new FrameAddress(-64))).Unobserved(-32, 8) && !Called(Either(new FrameAddress(-64), new Binary(BinOp.Add, new FrameAddress(-48), index, 64))).Unobserved(-32, 8),
+            "SP 是几个固定偏移的合流，或固定偏移与带下标地址的合流：同样位置不定");
+        // 一边是固定槽、一边是另一数组带下标的地址：两边都要登记。
+        Expr joined = new Use(Temp(18), 64);
+        Stmt[] Merge(Expr second) => [new Define(0, Temp(19), new FrameAddress(-16)), new Define(0, Temp(30), second), new Phi(1, Temp(18), [Temp(19), Temp(30)])];
+        Expr array = new Binary(BinOp.Add, new FrameAddress(-64), index, 64);
+        FrameModel Passed(ArgumentUse use, Expr second) => Model(new Effects(_ => use, 0), [.. Merge(second), new Store(2, new FrameAddress(-32), other), new Call(8, CallKind.Direct, Expr.C(0x1000, 64)) { Arguments = [joined] }]);
+        check.True(Passed(ArgumentUse.Unknown, array).Escaped(-32, 8) && !Passed(ArgumentUse.Unknown, new FrameAddress(-24)).Escaped(-32, 8), "实参是固定槽与带下标地址的合流：数组那一边也逃逸；都是固定槽时，它们之下的槽不受影响");
+        check.True(!Passed(new(8, MemoryAccess.Read, false), array).Unobserved(-32, 8) && !Passed(new(8, MemoryAccess.Read, false), array).Escaped(-32, 8), "被调方只在调用期间读：数组那一边从基址往上都可能被读到，但不逃逸");
+        check.True(Passed(new(8, MemoryAccess.Read, false), new FrameAddress(-96)).Unobserved(-32, 8), "反例：两边都是固定槽，碰不到别的槽");
+        FrameModel Loaded(Expr second) => Model(new Effects(_ => ArgumentUse.None, 0), [.. Merge(second), new Store(2, new FrameAddress(-32), new FrameAddress(-256)), new Define(4, Temp(16), new Load(joined, 64))]);
+        check.True(Loaded(array).Escaped(-256, 8), "从这种合流读出的值可能是数组那一边存着的帧地址");
+        check.True(!Loaded(new FrameAddress(-96)).Escaped(-256, 8), "反例：两边都是固定槽，取不到别的槽里的帧地址");
+        // 沿回路移动、候选偏移太多而变成位置不定的地址：存到那里的帧地址从此逃逸。
+        FrameModel Spread(ulong step, Expr value) => Model(new Effects(_ => ArgumentUse.None, 0), new Define(0, Temp(19), new FrameAddress(-1024)), new Phi(1, Temp(18), [Temp(19), Temp(30)]),
+            new Store(2, joined, value), new Define(4, Temp(30), new Binary(BinOp.Add, joined, Expr.C(step, 64), 64)));
+        check.True(Spread(8, new FrameAddress(-32)).Escaped(-32, 8), "存到候选过多、位置不定的地址：帧地址就此逃逸");
+        check.True(!Spread(0, new FrameAddress(-32)).Escaped(-32, 8), "反例：始终指向同一个槽时仍可追踪");
+        // 路径拆开之后，两条路径上各有一条内容相同的写入：来源是两条，不是一条。
+        var (top, left, right, bottom) = (new Block(0), new Block(0x10), new Block(0x20), new Block(0x30));
+        var twin = new Store(0x40, new FrameAddress(-32), other);
+        top.Statements.Add(new Branch(4, new Compare(Cond.Eq, other, Expr.C(0, 64)), 0x10, 0x20));
+        left.Statements.AddRange([twin, new Jump(0x14, 0x30)]);
+        right.Statements.AddRange([twin with { }, new Jump(0x24, 0x30)]);
+        bottom.Statements.Add(new Return(0x34));
+        MachineFunction.AddEdge(top, left);
+        MachineFunction.AddEdge(top, right);
+        MachineFunction.AddEdge(left, bottom);
+        MachineFunction.AddEdge(right, bottom);
+        var twins = new MachineFunction { Entry = 0, Range = new(0, 64, CodeRegion.Managed, default), Blocks = [top, left, right, bottom] };
+        twins.Renumber();
+        var sources = new FrameModel(twins, new Effects(_ => ArgumentUse.None, 0)).Reach(bottom, 0, -32, 8);
+        check.True(sources is { Complete: true, Stores.Count: 2 } && !ReferenceEquals(sources.Stores[0], sources.Stores[1]), "两条路径上内容相同的写入是两个来源");
         // 带下标或窄的读取会把槽里的地址读走，之后不再追踪。
         FrameModel Taken(Expr address, int width) => Model(new Effects(_ => ArgumentUse.None, 0), new Store(0, new FrameAddress(-32), new FrameAddress(8)), new Define(4, Temp(13, width), new Load(address, width)));
         check.True(Taken(new Binary(BinOp.Add, new FrameAddress(-48), index, 64), 64).Escaped(8, 8) && Taken(new FrameAddress(-32), 32).Escaped(8, 8), "带下标的读取、窄读取读到存有地址的槽：地址逃逸");

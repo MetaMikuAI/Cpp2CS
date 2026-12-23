@@ -18,6 +18,11 @@ public interface IFrameCallEffects
     bool WritesEscaped(Call call);
     /// <summary>调用从栈上读取、又没有列为操作数的实参字节数；未知时为 null。</summary>
     int? StackRead(Call call);
+    /// <summary>
+    /// 被调方可能经栈指针取走没有列出的实参：输入已经列全的调用不再带着栈指针，运行时函数的实参都已列出。
+    /// 栈指针算不出唯一的固定位置时（下标不定，或几处固定偏移的合流），取走的可能是帧上任何一处的写入。帧模型与内存提升都按它判断。
+    /// </summary>
+    bool TakesStack(Call call) => call.StackPointer is not null && StackRead(call) != 0;
     /// <summary>调用栈实参区相对于 call.StackPointer 的起始字节偏移（普通调用为 0，返回地址在栈上的尾调用跳过返回地址，有影子空间时再跳过它）。</summary>
     int StackReadOffset(Call call) => 0;
 }
@@ -111,7 +116,7 @@ public sealed class FrameModel
     public long? Slot(Expr address) => MayPointOutside(address) ? null : OnlyTarget(address);
 
     /// <summary>地址如果指向固定帧，只会是这个偏移。它也可能指向别处，只能用来划定可能的访问范围。</summary>
-    private long? OnlyTarget(Expr address) => !Unknown(address) && Targets(address) is { Count: 1 } targets ? targets.First() : null;
+    private long? OnlyTarget(Expr address) => !Unknown(address) && !IndexedRoots(address).Any() && Targets(address) is { Count: 1 } targets ? targets.First() : null;
 
     public bool Escaped(long offset, int bytes) => escapedAll || escaped.Any(e => Overlaps(e.Offset, e.Size, offset, bytes));
 
@@ -262,7 +267,8 @@ public sealed class FrameModel
                 if ((!throughCalls || statement is not Call) && Kill(statement, offset, bytes, out var store))
                 {
                     if (store is null) return new(stores, fromEntry, statement, false);
-                    if (!stores.Contains(store)) stores.Add(store);
+                    // 按身份比较：路径拆开之后，两条路径上可以各有一条内容相同的写入。
+                    if (!stores.Any(s => ReferenceEquals(s, store))) stores.Add(store);
                     stopped = true;
                 }
             }
@@ -925,15 +931,15 @@ public sealed class FrameModel
                     var direct = Points(store.Target).Any();
                     if (IndexedRoots(store.Target).Any()) WalkIndex(store.Target);
                     else if (!direct) Walk(store.Target, true);
-                    // 经下标写入帧的地址、可能落在帧外的写入，都按存入不可追踪的位置处理；带下标的帧地址存入内存后不再追踪。
-                    Walk(store.Value, !direct || MayPointOutside(store.Target) || IndexedRoots(store.Value).Any());
+                    // 经下标写入帧的地址、位置不定或可能落在帧外的写入，都按存入不可追踪的位置处理；带下标的帧地址存入内存后不再追踪。
+                    Walk(store.Value, !direct || Unknown(store.Target) || MayPointOutside(store.Target) || IndexedRoots(store.Value).Any());
                     break;
                 }
             case Call call:
                 Walk(call.Target, true);
                 if (call.DelegateReceiver is { } receiver) Walk(receiver, true);
-                // SP 以帧地址为基址而位置不定：实参区可能就是任何一个固定槽，被调方取走也可以改写，等于把整个帧交给它。输入已经列全的调用不再带着 SP。
-                if (call.StackPointer is { } unplaced && Unknown(unplaced)) escapedAll = true;
+                // 实参区可能就是任何一个固定槽，被调方取走也可以改写，等于把整个帧交给它。
+                if (calls.TakesStack(call) && Based(call.StackPointer!) && OnlyTarget(call.StackPointer!) is null) escapedAll = true;
                 for (var i = 0; i < call.Arguments.Length; i++)
                 {
                     var targets = Unknown(call.Arguments[i]) ? [] : Targets(call.Arguments[i], call);
@@ -941,6 +947,8 @@ public sealed class FrameModel
                     {
                         var use = calls.Argument(call, i);
                         foreach (var target in targets) Pass(call, target, use);
+                        // 一边是固定槽、一边是带下标的地址：下标落在哪里不知道，从基址往上都可能被访问。
+                        foreach (var root in IndexedRoots(call.Arguments[i]).Distinct()) Pass(call, root, use with { Size = -1 });
                     }
                     Walk(call.Arguments[i], consumed: targets.Count == 0);
                 }
@@ -989,12 +997,13 @@ public sealed class FrameModel
                     }
                     if (consumed) Escape(load, partial);
                 }
-                else if (IndexedRoots(load.Address).Any())
+                // 合流可能一边是固定槽、一边是带下标的地址，两边都登记。
+                if (IndexedRoots(load.Address).Any())
                 {
                     foreach (var root in IndexedRoots(load.Address)) opaqueReads.Add((root, ReadEnd(load, root), site!));
                     WalkIndex(load.Address);
                 }
-                else Walk(load.Address, true);
+                else if (!Points(load.Address).Any()) Walk(load.Address, true);
                 break;
             case FrameAddress or Use:
                 if (consumed) Escape(expression, partial);
