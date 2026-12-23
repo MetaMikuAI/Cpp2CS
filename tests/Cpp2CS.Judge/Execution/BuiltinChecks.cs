@@ -20,6 +20,7 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         ByReference();
         Unbox();
         BoxedInputs();
+        TestedThenUnboxed();
         Offsets();
         LocalStorage();
     }
@@ -306,10 +307,52 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         checks.True(ExecutionCheck.HintsOf(both.Definition, both.Model()).Boxed is [var only] && only.Equals(Types.Int32), "没有装箱的 Nullable，装的是里面的值");
     }
 
+    /// <summary>先用 isinst 判断、再用 unbox 取值的写法：要有装着这个类型的对象，拆箱之后写错了才看得出来。</summary>
+    private void TestedThenUnboxed()
+    {
+        if (Find("System.Int32", "Equals", m => m.Parameters is [{ Type: DefinitionRef { Definition.FullName: "System.Object" } }]) is not { } equals) return;
+        UnitBody Body(int added) => new(equals, (b, il) =>
+        {
+            var differs = il.Create(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Isinst, b.Type(Types.Int32));
+            il.Emit(OpCodes.Brfalse, differs);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldind_I4);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Unbox, b.Type(Types.Int32));
+            il.Emit(OpCodes.Ldind_I4);
+            il.Emit(OpCodes.Ldc_I4, added);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Ceq);
+            il.Emit(OpCodes.Ret);
+            il.Append(differs);
+            il.Emit(OpCodes.Ret);
+        });
+        Right(Body(0), "先判断类型再拆箱");
+        Wrong(Body(1), "先判断类型再拆箱，拆出来的值多加了一");
+    }
+
     /// <summary>引用加偏移不能越出 CIL 自己的局部变量：写到外面再读回来，两侧看上去相同，也不能算一致。</summary>
     private void LocalStorage()
     {
         var length = Types.CorlibMethod("System.String", "get_Length")!;
+        var nowhere = judge.Run(new UnitBody(length, (b, il) =>
+        {
+            void At()
+            {
+                il.Emit(OpCodes.Ldc_I4, 0x4000);
+                il.Emit(OpCodes.Conv_U);
+            }
+            At();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldfld, b.Field(new(Types.String.Definition.Fields.Single(f => !f.IsStatic && f.Type.Equals(Types.Int32)), Types.String)));
+            il.Emit(OpCodes.Stind_I4);
+            At();
+            il.Emit(OpCodes.Ldind_I4);
+            il.Emit(OpCodes.Ret);
+        }));
+        checks.True(nowhere.Verdict == ExecutionVerdict.NotCheckable, $"写到没有内容的地址再读回，应当不下结论：{nowhere.Verdict.Label()} {nowhere.Matches}/{nowhere.TotalCases}");
         UnitBody Through(int offset, bool unsafely) => new(length, (b, il) =>
         {
             var (value, next) = (b.Local(Types.Corlib("System.UInt64")), b.Local(Types.Corlib("System.UInt64")));
@@ -333,7 +376,7 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         foreach (var unsafely in new[] { false, true })
         {
             Right(Through(4, unsafely), "写到局部变量里面再读回");
-            foreach (var offset in new[] { 6, 8, 16, 32, -4, -16 })
+            foreach (var offset in new[] { 6, 8, 16, 32, 64, -4, -16, -32, -64 })
             {
                 var outcome = judge.Run(Through(offset, unsafely));
                 checks.True(outcome.Verdict == ExecutionVerdict.NotCheckable, $"写到局部变量之外（偏移 {offset}）再读回，应当不下结论：{outcome.Verdict.Label()} {outcome.Matches}/{outcome.TotalCases} {outcome.Detail}");

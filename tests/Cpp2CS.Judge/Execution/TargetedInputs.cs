@@ -117,7 +117,8 @@ internal static class TargetedInputs
         var hasVirtualOrInterfaceDispatch = HasNativeVirtualOrInterfaceDispatch(facts, entry, simplified.Function);
 
         return new NativeMethodAnalysis(
-            new Hints(constants.ToArray(), types),
+            // 机器码用到的值类型也给装箱输入：写出的方法体漏了拆箱时，只看它自己就看不出少了什么。
+            new Hints(constants.ToArray(), types) { Boxed = Hints.Boxable(types) },
             classInitSites.ToArray(),
             blockConstants,
             bitMasks,

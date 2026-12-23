@@ -113,17 +113,44 @@ internal sealed class CilSide(World world) : Side(world)
     private void CheckBlock(ulong address, int size)
     {
         if (size == 0 || address + (ulong)size <= World.StackBase || address >= World.StackBase + World.StackSize) return;
+        if (BlockAt(address) is not { } block || address + (ulong)size > block.Address + (ulong)block.Size)
+            throw new Unsupported($"CIL 侧访问了局部变量与分配块之外的栈内存 0x{address:x}，长 {size}");
+    }
+
+    /// <summary>地址所在的块，末尾的后一位也算在内。</summary>
+    private (ulong Address, int Size)? BlockAt(ulong address)
+    {
+        if (address - World.StackBase >= World.StackSize) return null;
         var (low, high) = (0, blocks.Count - 1);
         while (low <= high)
         {
             var middle = (low + high) / 2;
             var block = blocks[middle];
             if (address < block.Address) high = middle - 1;
-            else if (address >= block.Address + (ulong)block.Size) low = middle + 1;
-            else if (address + (ulong)size <= block.Address + (ulong)block.Size) return;
-            else break;
+            else if (address > block.Address + (ulong)block.Size) low = middle + 1;
+            else return block;
         }
-        throw new Unsupported($"CIL 侧访问了局部变量与分配块之外的栈内存 0x{address:x}，长 {size}");
+        return null;
+    }
+
+    /// <summary>
+    /// 由栈区里的地址 from 算出的地址 to 必须还在原来那一块里。各块的间隔是固定的，越出去的地址可能正好落进另一个变量，
+    /// 只看读写落没落在某一块里分不出来。按地址判断，不看求值栈上的类别：引用先转成整数再加也一样。
+    /// </summary>
+    public ulong Derived(ulong from, ulong to) => BlockAt(from) is not { } block || to - block.Address <= (ulong)block.Size ? to
+        : throw new Unsupported($"CIL 侧由栈内存 0x{from:x} 算出了它那一块之外的地址 0x{to:x}");
+
+    public bool OnStack(ulong address) => address - World.StackBase < World.StackSize;
+
+    /// <summary>
+    /// 指令写入的地方必须有内容：合成区域、异常对象或自己的栈块。写到别处不进日志，再读回来又是写进去的值，
+    /// 原生没有访问过那里时，两侧看上去相同。
+    /// </summary>
+    public ulong Writable(ulong address, int size)
+    {
+        foreach (var end in size == 0 ? [] : new[] { address, address + (ulong)size - 1 })
+            if (!World.Compared(end) && !InExceptionRegion(end) && !OnStack(end)) throw new Unsupported($"CIL 侧写入了合成区域之外的地址 0x{end:x}");
+        return address;
     }
 
     /// <summary>依次调用的方法（已按运行时类型分派）。</summary>
@@ -337,7 +364,8 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                 case Code.Initobj:
                 {
                     var type = context.Type((TypeReference)operand);
-                    side.Write(NotNull(Pop()), new byte[world.StorageSize(type)]);
+                    var size = world.StorageSize(type);
+                    side.Write(side.Writable(NotNull(Pop()), size), new byte[size]);
                     break;
                 }
                 case Code.Ldc_I4_M1: stack.Push(StackValue.I4(-1)); break;
@@ -370,20 +398,20 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                         stack.Push(FromBytes(type, receiver.Data!.AsSpan(world.FieldOffset(field) - RuntimeLayout.ObjectHeaderSize, world.StorageSize(type)).ToArray()));
                     else if (receiver.Kind == StackKind.I8 && IsHandle(field.DeclaringType))
                         stack.Push(Load(type, receiver.Bits));
-                    else stack.Push(ReadValue(side, type, FieldAddress(world, field, receiver)));
+                    else stack.Push(ReadValue(side, type, FieldAddress(side, field, receiver)));
                     break;
                 }
                 case Code.Ldflda:
                 {
                     var field = context.Field((FieldReference)operand);
-                    stack.Push(StackValue.O(FieldAddress(world, field, Pop())));
+                    stack.Push(StackValue.O(FieldAddress(side, field, Pop())));
                     break;
                 }
                 case Code.Stfld:
                 {
                     var value = Pop();
                     var field = context.Field((FieldReference)operand);
-                    WriteValue(side, world.FieldType(field), FieldAddress(world, field, Pop()), value);
+                    WriteValue(side, world.FieldType(field), FieldAddress(side, field, Pop()), value);
                     break;
                 }
                 case Code.Ldsfld:
@@ -675,8 +703,8 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                 }
                 case Code.Constrained: constraint = context.Type((TypeReference)operand); break;
 
-                case Code.Add: stack.Push(AddressArithmetic(Pop(), Pop(), subtract: false)); break;
-                case Code.Sub: stack.Push(AddressArithmetic(Pop(), Pop(), subtract: true)); break;
+                case Code.Add: stack.Push(AddressArithmetic(side, Pop(), Pop(), subtract: false)); break;
+                case Code.Sub: stack.Push(AddressArithmetic(side, Pop(), Pop(), subtract: true)); break;
                 case Code.Mul: stack.Push(Arithmetic(Pop(), Pop(), (a, b) => a * b, (a, b) => a * b)); break;
                 case Code.Div or Code.Div_Un: stack.Push(Divide(Pop(), Pop(), instruction.OpCode.Code == Code.Div_Un)); break;
                 case Code.Rem or Code.Rem_Un: stack.Push(Divide(Pop(), Pop(), instruction.OpCode.Code == Code.Rem_Un, remainder: true)); break;
@@ -921,11 +949,11 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         value.Bits != 0 ? value.Bits : throw new CilThrow(Types.Corlib("System.NullReferenceException"));
 
     /// <summary>字段地址：引用类型的字段相对对象（含对象头）；值类型的字段经指向数据的托管指针访问，减去对象头。</summary>
-    private ulong FieldAddress(World world, FieldRef field, StackValue receiver)
+    private ulong FieldAddress(CilSide side, FieldRef field, StackValue receiver)
     {
-        var offset = world.FieldOffset(field);
+        var offset = side.World.FieldOffset(field);
         if (field.DeclaringType is DefinitionRef { Definition.IsValueType: true })
-            return receiver.Bits + (ulong)(offset - RuntimeLayout.ObjectHeaderSize);
+            return side.Derived(receiver.Bits, receiver.Bits + (ulong)(offset - RuntimeLayout.ObjectHeaderSize));
         return NotNull(receiver) + (ulong)offset;
     }
 
@@ -1035,7 +1063,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
             case ContractIntrinsic.ReferenceValue:
                 return ReadValue(side, callee.Concrete(callee.Method.ReturnType), values[0].Bits);
             case ContractIntrinsic.ReferenceCreate:
-                side.WriteValue(values[0].Bits, values[1].Bits, 8);
+                side.WriteValue(side.Writable(values[0].Bits, 8), values[1].Bits, 8);
                 return null;
             case ContractIntrinsic.UnsafeMember:
                 return UnsafeMember(side, callee, values);
@@ -1135,11 +1163,17 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
     /// ECMA-335 III.1.5 表 2：加减还允许托管指针，指针加减整数得到指针，两个指针相减得到整数；native int 与 int32 运算时，后者先符号扩展。
     /// 解释器里 native int 与 int64 是同一种，int64 与 int32 混用由 ILVerify 挡住。
     /// </summary>
-    private static StackValue AddressArithmetic(StackValue right, StackValue left, bool subtract)
+    private static StackValue AddressArithmetic(CilSide side, StackValue right, StackValue left, bool subtract)
     {
         static bool Address(StackValue v) => v.Kind is StackKind.I8 or StackKind.O;
         if (left.Kind == StackKind.I4 && Address(right)) left = StackValue.I8(unchecked((ulong)left.Integer));
         else if (right.Kind == StackKind.I4 && Address(left)) right = StackValue.I8(unchecked((ulong)right.Integer));
+        if (Address(left) && Address(right))
+        {
+            // 两个地址相减得到的是距离，不再是地址。
+            if (!subtract) side.Derived(right.Bits, side.Derived(left.Bits, left.Bits + right.Bits));
+            else if (right.Kind != StackKind.O && !side.OnStack(right.Bits)) side.Derived(left.Bits, left.Bits - right.Bits);
+        }
         if ((left.Kind == StackKind.O || right.Kind == StackKind.O) && Address(left) && Address(right))
         {
             if (!subtract && left.Kind == right.Kind || subtract && left.Kind != StackKind.O) throw new Unsupported($"运算数类别不同：{left.Kind} 与 {right.Kind}");

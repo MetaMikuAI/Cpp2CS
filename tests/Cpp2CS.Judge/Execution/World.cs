@@ -382,8 +382,13 @@ internal struct SplitMix(ulong state)
 /// <summary>被测方法 IL 中出现的整数常量（含 ±1 与相反数）与类型，用于引导取值。</summary>
 internal sealed record Hints(IReadOnlyList<ulong> Constants, IReadOnlyList<TypeRef> Types)
 {
-    /// <summary>方法用 unbox.any 拆箱的值类型：对象输入里要有它们的装箱值，否则拆箱成功的那条路走不到。</summary>
+    /// <summary>方法拆箱或判断过的值类型：对象输入里要有它们的装箱值，否则拆箱成功的那条路走不到。</summary>
     public IReadOnlyList<TypeRef> Boxed { get; init; } = [];
+
+    /// <summary>其中能装箱的值类型；没有装箱的 Nullable，装的是里面的值。</summary>
+    public static IReadOnlyList<TypeRef> Boxable(IEnumerable<TypeRef> types) => [.. types
+        .Select(t => t is DefinitionRef { Definition: { FullName: "System.Nullable" }, Arguments: [var inner] } ? inner : t)
+        .Where(t => t is DefinitionRef { Definition.IsValueType: true }).Distinct()];
 }
 
 /// <summary>
@@ -975,8 +980,10 @@ internal sealed partial class World
         }
         var type = declared;
         // 提示类型可作为 declared 的值时直接取用；是接口或抽象类时，取 declared 的具体子类中同时满足它的
-        var hinted = Hints.Types.Select(t => Index.HintCandidates(declared, t)).Where(c => c.Length > 0)
-            .Concat(Hints.Boxed.Where(t => !SharedTypes.IsVariableSized(t) && Types.IsBoxAssignable(t, declared) && t is DefinitionRef boxed && Index.IsBuildable(boxed)).Select(t => new[] { t })).ToArray();
+        var hinted = Hints.Types.Select(t => Index.HintCandidates(declared, t)).Where(c => c.Length > 0).ToArray();
+        var boxes = Hints.Boxed.Where(t => !SharedTypes.IsVariableSized(t) && Types.IsBoxAssignable(t, declared) && t is DefinitionRef boxed && Index.IsBuildable(boxed)).Select(t => new[] { t }).ToArray();
+        // 两类分开抽，拆箱的类型多时不挤掉引用类型。
+        if (boxes.Length > 0 && (hinted.Length == 0 || rng.Next(2) == 0)) hinted = boxes;
         if (hinted.Length > 0 && rng.Next(2) == 0)
         {
             var group = hinted[rng.Next(hinted.Length)];
