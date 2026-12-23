@@ -179,7 +179,7 @@ internal sealed partial class BodyBuilder
     /// </summary>
     private ManagedValue ElementIndex(Sym index, ulong address)
     {
-        index = TypeOracle.ArrayIndex(index);
+        index = TypeOracle.ArrayIndex(values.Syms, index);
         return index.Width == 32 ? View(index, types.Int32, address) : View(index, types.Int64, address);
     }
 

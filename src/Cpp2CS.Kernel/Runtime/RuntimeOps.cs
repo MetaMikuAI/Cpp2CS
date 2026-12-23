@@ -521,13 +521,15 @@ public static class RuntimeOps
         };
         yield return new(OpKind.BoundsCheck)
         {
-            Inputs = (_, a, t) => a.Count == 2 ? [new(a[0], t.Types.Int32), new(a[1], t.Types.Int32)] : [],
+            // 机器比较看多少位就写多少位：下标是 64 位时截成 32 位会放过界外的值。两边宽度不同时说不清比较的是什么，留洞。
+            Inputs = (_, a, t) => a.Count == 2 && a[0].Width == a[1].Width && a[0].Width is 32 or 64 ? [.. a.Select(x => new RuntimeInput(x, t.Types.Integer(x.Width, true)))] : [],
             Behavior = new(EffectKind.None, ExceptionEffect.Bounds),
             Lower = (IRuntimeLowering c, out ManagedStatement? terminal) =>
             {
                 terminal = null;
                 if (c.Arguments.Count != 2) return false;
                 if (c.AbsorbBounds(c.Arguments[0], c.Arguments[1])) return true;
+                if (c.Arguments[0].Width != c.Arguments[1].Width || c.Arguments[0].Width is not (32 or 64)) return false;
                 if (c.ExceptionConstructor("System.IndexOutOfRangeException") is not { } ctor) return false;
                 c.Emit(new ManagedCheck(c.Call.Address, new ComparisonValue(Cond.Uge, c.Input(0), c.Input(1), c.Types.Boolean), ctor, c.InNativeHandler));
                 return true;

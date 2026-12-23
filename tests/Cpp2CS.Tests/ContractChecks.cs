@@ -71,6 +71,7 @@ internal static class ContractChecks
         CheckStackPointers(check);
         CheckJumpTableIndexTyping(check);
         ArrayAddressChecks.Run(check);
+        LocationChecks.Run(check);
         CheckUnboxGuardAcrossFrameStore(check);
         CheckPromotedConstructorGuard(check);
         FlowChecks.Run(check);

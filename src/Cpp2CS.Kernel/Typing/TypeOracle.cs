@@ -720,7 +720,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             {
                 if (index is null) { (index, scale) = (scaled, factor); continue; }
                 // 同一下标的两个倍数分开相加（x*8 + x*4）：系数相加。
-                if (SameIndex(index, scaled)) { scale += factor; continue; }
+                if (SameIndex(index, scaled)) { (index, scale) = (Restored(values.Syms, index), scale + factor); continue; }
                 if (root is not null)
                 {
                     (index, scale) = Combine(index, scale, scaled, factor);
@@ -747,7 +747,8 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             var scale = Gcd(leftScale, rightScale);
             Sym Scaled(Sym value, int factor)
             {
-                var extended = values.Syms.ZeroExtend(value, 64);
+                // 补不回来的按符号扩展：移出的高位在界内时都与符号位相同。
+                var extended = values.Syms.Convert(ConvKind.SignExtend, Restored(values.Syms, value), 64);
                 return factor == 1 ? extended : values.Syms.Binary(BinOp.Mul, extended, values.Syms.Const((ulong)factor, 64), 64);
             }
             return (values.Syms.Binary(BinOp.Add, Scaled(left, leftScale / scale), Scaled(right, rightScale / scale), 64), scale);
@@ -837,12 +838,14 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     }
 
     /// <summary>同一下标几个倍数之和：x + x*k 或 x*j + x*k（含移位写法），返回下标和系数之和。</summary>
-    private (Sym Index, int Factor)? Multiple(Sym sum)
+    private (Sym Index, int Factor)? Multiple(Sym sum, int depth = 0)
     {
         if (SymTable.Resolve(sum) is not OpSym { Op.Kind: OperatorKind.Binary, Args: [var left, var right] } add || add.Op.Binary != BinOp.Add) return null;
-        var (leftIndex, leftFactor) = Scaled(left) ?? (left, 1);
-        var (rightIndex, rightFactor) = Scaled(right) ?? (right, 1);
-        return SameIndex(leftIndex, rightIndex) && leftFactor + rightFactor is var total and > 1 and <= 4096 ? (leftIndex, total) : null;
+        // 两项本身也可以是同一下标几个倍数之和：x*7 编成 (x + x*2) + x*4。
+        (Sym Index, int Factor) Term(Sym term) => Scaled(term) ?? (depth < 3 ? Multiple(term, depth + 1) : null) ?? (term, 1);
+        var (leftIndex, leftFactor) = Term(left);
+        var (rightIndex, rightFactor) = Term(right);
+        return SameIndex(leftIndex, rightIndex) && leftFactor + rightFactor is var total and > 1 and <= 4096 ? (Restored(values.Syms, leftIndex), total) : null;
     }
 
     /// <summary>两个下标是同一个值的低位截断（移位前先截到不同宽度），按模运算相同。</summary>
