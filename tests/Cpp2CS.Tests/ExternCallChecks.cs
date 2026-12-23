@@ -465,17 +465,18 @@ internal static class ExternCallChecks
     /// <summary>静态链接的导入可以直接跳转，没有可供还原库名的 PInvokeArguments。</summary>
     internal static void PlatformInvokeDescriptors(Assertions check, ProgramFacts facts)
     {
-        var image = TestImage("native\0entry");
+        var (narrow, paths) = (TestImage("native\0entry"), TestImage("n\0a\0t\0i\0v\0e\0\0\0entry"));
         var effects = new CallMemoryEffects(new CallShapes(facts, facts.Abi, (_, _) => false).Of, facts.Abi);
-        NativeImport? Read(ulong length, bool descriptor = true)
+        NativeImport? Read(ulong length, bool descriptor = true, bool wide = false, ulong library = 6)
         {
+            var image = wide ? paths : narrow;
             var block = new Block(0);
             if (descriptor)
             {
                 block.Statements.AddRange([
                     new Store(0, new FrameAddress(-48), Expr.C(StringAddress, 64)),
-                    new Store(4, new FrameAddress(-40), Expr.C(6, 64)),
-                    new Store(8, new FrameAddress(-32), Expr.C(StringAddress + 7, 64)),
+                    new Store(4, new FrameAddress(-40), Expr.C(library, 64)),
+                    new Store(8, new FrameAddress(-32), Expr.C(StringAddress + (wide ? 14u : 7u), 64)),
                     new Store(12, new FrameAddress(-24), Expr.C(length, 64)),
                     new Store(16, new FrameAddress(-16), Expr.C(1, 32)),
                     new Store(20, new FrameAddress(-12), Expr.C(0, 32)),
@@ -490,6 +491,8 @@ internal static class ExternCallChecks
         check.True(Read(5) is { Library: "native", EntryPoint: "entry", ExactSpelling: true,
             CallingConvention: System.Runtime.InteropServices.CallingConvention.Cdecl, CharSet: System.Runtime.InteropServices.CharSet.Ansi },
             "从解析桩的完整描述符读取导入信息");
+        check.True(Read(5, wide: true) is { Library: "native", EntryPoint: "entry" }, "库名是 UTF-16 时照样读出");
+        check.True(Read(5, wide: true, library: 5) is null && Read(5, wide: true, library: 12) is null, "反例：UTF-16 库名的长度按字符算，对不上就拒绝");
         check.True(Read(4) is null, "入口长度与内容不符时拒绝描述符");
         check.True(Read(5, descriptor: false) is null, "直接转发不推断导入描述符");
     }
