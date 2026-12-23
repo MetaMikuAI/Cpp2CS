@@ -98,6 +98,7 @@ internal static class ContractChecks
         FoldedCallChecks.Run(check);
         WholeAccessChecks.Run(check);
         Arm64ExceptionChecks.Run(check);
+        WaistChecks.Run(check);
         ExceptionStackChecks.Run(check);
         FrameModelChecks.Run(check);
         CopyLoopChecks.Run(check);

@@ -52,6 +52,8 @@ public sealed class SysVX64PlatformImports : IPlatformImports
         "modf" => convention.CCallSignature([CArgKind.Float, CArgKind.Integer], CArgKind.Float, "libm"),
         "sincosf" => convention.CCallSignature([CArgKind.Float, CArgKind.Integer, CArgKind.Integer], CArgKind.Void, "libm"),
         var symbol when MathImportSignature.Find(symbol) is { } signature => convention.MathCallSignature(signature),
+        // 有 C 原型的导入，读写的寄存器从原型推出，不另抄一份。
+        var symbol when ImportHelperPrototype(symbol) is { } prototype => convention.PrototypeSignature(prototype),
         _ => null,
     };
 
