@@ -2304,7 +2304,7 @@ internal static class FoldedCallChecks
         var env = new MethodEnvironment(callerRef, facts.Abi.Machine(callerRef, out _)!, shapes);
         if (memory is not null) env.Layout = memory;
         var values = ValueModel.Build(function, env);
-        oracle = new TypeOracle(f.Types, facts, callerRef, shapes.Of, values, memory);
+        oracle = new TypeOracle(f.Types, facts, callerRef, env.Shape, values, memory);
         binding = oracle.Binding(call);
         return binding.Method is not null;
     }

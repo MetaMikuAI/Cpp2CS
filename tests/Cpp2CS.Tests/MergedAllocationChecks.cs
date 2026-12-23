@@ -20,7 +20,7 @@ internal static class MergedAllocationChecks
         var (left, right, merged) = (new Variable(Storage.Gpr(0), 1), new Variable(Storage.Gpr(0), 2), new Variable(Storage.Gpr(0), 3));
         var argument = new Variable(Storage.Gpr(1), 0);
 
-        bool Moved(Stmt between, bool handled = false)
+        bool Moved(Stmt between, bool handled = false, Stmt? before = null)
         {
             Call Allocate(ulong address, Variable into) => new(address, CallKind.Direct, Expr.C(0, 64)) { Op = new(OpKind.NewObject, type), Arguments = [new Symbol(SymbolKind.Class, type)], Results = [into.Storage], Defines = [into] };
             Block[] blocks =
@@ -31,6 +31,7 @@ internal static class MergedAllocationChecks
                 new(0x30) { End = 0x40, Statements = [new Phi(0x30, merged, [left, right]), between, new Call(0x38, CallKind.Direct, Expr.C(entry, 64)) { Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [new Use(merged, 64), new Use(argument, 64)] }, new Return(0x3c)] },
                 new(0x40) { End = 0x44, IsLandingPad = true, Statements = [new Return(0x40)] },
             ];
+            if (before is not null) blocks[0].Statements.Insert(0, before);
             foreach (var (from, to) in new[] { (0, 1), (0, 2), (1, 3), (2, 3) }) MachineFunction.AddEdge(blocks[from], blocks[to]);
             if (handled) foreach (var block in blocks[1..4]) MachineFunction.AttachHandler(block, blocks[4]);
             var function = new MachineFunction { Entry = 0, Range = new(0, 0x44, CodeRegion.Managed, default), Blocks = [.. blocks] };
@@ -39,6 +40,10 @@ internal static class MergedAllocationChecks
         var stored = new Store(0x34, new FrameAddress(-0x60), Expr.C(0, 64));
         check.True(Moved(stored), "构造之前写传出实参槽，分配看不到它，照常移到构造处");
         check.True(!Moved(stored, handled: true), "反例：有处理块时，分配抛出异常之后处理块可能读到那个槽");
+        // 取舍：槽的地址先前已经交出去时也照常移动。要看到这次写入，得在分配期间执行别的托管代码并经那个地址读它；
+        // 分配只初始化内存，类初始化另有自己的操作挡在中间，指向栈的引用也存不进堆。只有把裸指针存进静态字段、再由终结器或别的线程读它的不安全代码能分辨先后。
+        var exposed = new Call(0, CallKind.Direct, Expr.C(0x6000, 64)) { Sources = [Storage.Gpr(0)], Arguments = [new FrameAddress(-0x60)] };
+        check.True(Moved(stored, before: exposed) && !Moved(stored, handled: true, before: exposed), "槽的地址已经逃逸时，没有处理块仍然移动，有处理块仍然不移动");
         check.True(!Moved(new Store(0x34, new Use(argument, 64), Expr.C(0, 64))) && !Moved(new Store(0x34, new FrameAddress(-0x60), new Load(new Use(argument, 64), 64))), "反例：写别处的内存、或写入的值读自内存时，不能越过它移动分配");
     }
 }

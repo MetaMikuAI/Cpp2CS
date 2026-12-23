@@ -51,10 +51,11 @@ internal sealed class CallMemoryEffects(Func<Call, CallShape> shapes, IManagedAb
     public bool WritesEscaped(Call call) => call.Op is not { } op || !shapes(call).IsRuntime
         || RuntimeOps.Of(op.Kind)?.Behavior.InvalidatesMemory != false;
 
-    /// <summary>输入已经列全的调用不再经 SP 读取实参；其余的目标还没有定下。</summary>
+    /// <summary>输入已经列全的调用和登记过的运行时操作不再经 SP 读取实参；其余的目标还没有定下。</summary>
     public int? StackRead(Call call) => settled || !TakesStack(call) ? 0 : null;
 
-    public bool TakesStack(Call call) => call.StackPointer is not null && !(call.Op is { Kind: not (OpKind.Import or OpKind.Export) } && shapes(call).IsRuntime);
+    public bool TakesStack(Call call) => call.StackPointer is not null
+        && !(call.Op is { Kind: not (OpKind.Import or OpKind.Export) and var kind } && shapes(call).IsRuntime && RuntimeOps.Of(kind) is not null);
 
     public int StackReadOffset(Call call) => abi.Convention.CallStackReadOffset(abi.DataLayout, call.Kind is CallKind.Tail or CallKind.TailIndirect);
 }
