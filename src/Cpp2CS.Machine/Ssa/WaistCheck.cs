@@ -23,7 +23,7 @@ public static class WaistCheck
             {
                 void Report(int invariant, string shape, object text) => found.Add(new(invariant, shape, statement.Address, text.ToString()!));
                 if (statement is Define { Value: Insert part, Target.Storage.Bank: not Bank.Local } define && Unread(part, observed.Mask(define.Target))) Report(2, "部分写带着没有人读的位", part);
-                if (statement is Call { Kind: CallKind.Indirect or CallKind.TailIndirect, Target: not (Use or Const) } call) Report(3, "间接调用的目标不是变量", call.Target);
+                if (statement is Call { Kind: CallKind.Indirect or CallKind.TailIndirect, Target: not (Use or Const or Load { Address: Const }) } call) Report(3, "间接调用的目标不是变量", call.Target);
                 if (statement is Phi { Target.Storage.Bank: Bank.Flags } merged) Report(4, "标志位跨块", merged);
                 foreach (var e in ExprMap.Operands(statement).SelectMany(ExprMap.Walk))
                 {

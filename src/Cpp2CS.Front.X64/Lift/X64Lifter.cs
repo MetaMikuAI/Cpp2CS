@@ -448,7 +448,7 @@ internal sealed partial class X64LiftEmitter(Instruction ins, List<Stmt> output)
                 }
                 if (ins.Code == Code.Call_rm64 && TryReadOperand(0, 64, out var callTarget))
                 {
-                    Emit(new Call(pc, CallKind.Indirect, callTarget));
+                    Emit(new Call(pc, CallKind.Indirect, callTarget is Load { Address: not Const } ? SaveTemp(callTarget) : callTarget));
                     return true;
                 }
                 return false;
