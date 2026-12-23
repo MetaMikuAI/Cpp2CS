@@ -25,4 +25,8 @@
     <ProjectReference Include="../../src/Cpp2CS.Pipeline/Cpp2CS.Pipeline.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <EmbeddedResource Include="PairedCode.tsv" LogicalName="PairedCode.tsv" />
+  </ItemGroup>
+
 </Project>
