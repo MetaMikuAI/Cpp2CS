@@ -145,10 +145,26 @@ internal static class InterfaceDispatchChecks
         public bool Residue { get; init; }
         public bool WrongSide { get; init; }
         public bool Unchecked { get; init; }
+        /// <summary>合流块除两臂之外的入边；分派之前先有一次无关的调用；命中臂之后另有一条不到合流块的分支。</summary>
+        public Entrance Outside { get; init; }
+        public bool CalledBefore { get; init; }
+        public bool Diverted { get; init; }
     }
+
+    /// <summary>合流块的第三条入边：来自分派之前的分支；来自两臂之间；从合流块绕回来的回边；进入循环的边，两臂都回到循环头；分派之前的调用抛出异常时进入。</summary>
+    private enum Entrance { None, Before, Inside, Loop, Enclosing, Handler }
+
+    /// <summary>第三条入边带给合流处两个 φ 的值。</summary>
+    private static readonly Variable ForeignResult = new(Storage.Gpr(28), 1), ForeignExtra = new(Storage.Gpr(28), 2);
 
     private sealed class Folded(MachineFunction function, HashSet<Block> removed, bool changed, Variable extra)
     {
+        /// <summary>合流处的 φ 在一条入边上的来源；块按地址指定。</summary>
+        public Variable? Incoming(Phi phi, ulong from)
+        {
+            var merge = function.Blocks.Single(b => b.Statements.Contains(phi));
+            return merge.Predecessors.FindIndex(b => b.Start == from) is >= 0 and var i && phi.Sources.Length == merge.Predecessors.Count ? phi.Sources[i] : null;
+        }
         public bool Changed => changed;
         public Variable Extra => extra;
         public Call[] Calls => function.Blocks.Where(b => !removed.Contains(b)).SelectMany(b => b.Statements).OfType<Call>().ToArray();
@@ -169,7 +185,13 @@ internal static class InterfaceDispatchChecks
         var (entry, head, scan, step, hit, bridge, slow, merge) = (Make(0), Make(0x10), Make(0x20), Make(0x30), Make(0x40), Make(0x50), Make(0x60), Make(0x70));
 
         entry.Statements.AddRange(shape.Entry);
-        entry.Statements.Add(new Jump(0xc, head.Start));
+        // 第三条入边的块；它与分派之间另有一次调用时，分派头不再支配合流块，直接支配者远在这次调用之前。
+        var (outside, before, away) = (Make(0xa0), Make(0xb0), Make(0xc0));
+        var far = shape.Outside is Entrance.Before or Entrance.Handler;
+        entry.Statements.Add(shape.Outside == Entrance.Enclosing ? new Jump(0xc, outside.Start) : far ? new Branch(0xc, new Compare(Cond.Eq, new Use(Other, 64), Expr.C(0, 64)), outside.Start, before.Start) : new Jump(0xc, before.Start));
+        if (shape.CalledBefore) before.Statements.Add(new Call(0xb0, CallKind.Direct, Expr.C(0x7000, 64)));
+        before.Statements.Add(new Jump(0xb8, head.Start));
+        away.Statements.Add(new Return(0xc0));
         var (klass, count, table) = (Fresh(), Fresh(), Fresh());
         head.Statements.AddRange([new Define(0x10, klass, Word(new Use(Receiver, 64))), new Define(0x12, count, new Ir.Convert(ConvKind.ZeroExtend, new Load(Add(new Use(klass, 64), Expr.C(0x12a, 64)), 16), 64)),
             new Define(0x14, table, Word(Add(shape.TableOwner == Receiver ? new Use(klass, 64) : Word(new Use(shape.TableOwner, 64)), Expr.C((ulong)layout.ClassInterfaceOffsets, 64)))),
@@ -195,7 +217,7 @@ internal static class InterfaceDispatchChecks
         }
         if (shape.Pointer) step.Statements.Add(new Define(0x30, moved, Add(new Use(moving, 64), Expr.C(16, 64))));
         step.Statements.AddRange([new Define(0x30, following, Add(new Use(i, 64), Expr.C(1, 64))),
-            new Branch(0x38, new Compare(Cond.Ult, new Use(following, 64), new Use(count, 64)), scan.Start, slow.Start)]);
+            new Branch(0x38, new Compare(Cond.Ult, new Use(following, 64), new Use(count, 64)), scan.Start, shape.Outside == Entrance.Inside ? 0xd0 : slow.Start)]);
 
         var kind = shape.Tail ? CallKind.TailIndirect : CallKind.Indirect;
         Storage[] sources = [registers[0], registers[1], registers[2], registers[3]];
@@ -239,8 +261,10 @@ internal static class InterfaceDispatchChecks
         if (shape.AfterSlow is not null) slow.Statements.Add(shape.AfterSlow);
 
         var (joined, extra) = (new Variable(result, 41), new Variable(Storage.Gpr(24), 41));
-        var blocks = new List<Block> { entry, head, scan, step, hit };
-        MachineFunction.AddEdge(entry, head);
+        var blocks = new List<Block> { entry, before, head, scan, step, hit };
+        if (far || shape.Outside == Entrance.Enclosing) MachineFunction.AddEdge(entry, outside);
+        if (shape.Outside != Entrance.Enclosing) MachineFunction.AddEdge(entry, before);
+        MachineFunction.AddEdge(before, head);
         MachineFunction.AddEdge(head, shape.Unchecked ? hit : slow);
         MachineFunction.AddEdge(head, scan);
         MachineFunction.AddEdge(step, scan);
@@ -254,11 +278,21 @@ internal static class InterfaceDispatchChecks
         if (last) MachineFunction.AddEdge(scan, step);
         MachineFunction.AddEdge(scan, into);
         if (!last) MachineFunction.AddEdge(scan, step);
-        MachineFunction.AddEdge(step, slow);
+        if (shape.Outside == Entrance.Inside)
+        {
+            var gate = Make(0xd0);
+            gate.Statements.Add(new Branch(0xd0, new Compare(Cond.Eq, new Use(Other, 64), Expr.C(0, 64)), outside.Start, slow.Start));
+            blocks.Add(gate);
+            MachineFunction.AddEdge(step, gate);
+            MachineFunction.AddEdge(gate, outside);
+            MachineFunction.AddEdge(gate, slow);
+        }
+        else MachineFunction.AddEdge(step, slow);
         if (!shape.Tail)
         {
             var hitEnd = hit;
-            if (shape.HitJump) hit.Statements.Add(new Jump(0x48, merge.Start));
+            if (shape.Diverted) hit.Statements.Add(new Branch(0x48, new Compare(Cond.Eq, new Use(Other, 64), Expr.C(0, 64)), merge.Start, away.Start));
+            else if (shape.HitJump) hit.Statements.Add(new Jump(0x48, merge.Start));
             else
             {
                 bridge.Statements.Add(new Jump(0x50, merge.Start));
@@ -267,10 +301,35 @@ internal static class InterfaceDispatchChecks
                 hitEnd = bridge;
             }
             if (shape.SlowJump) slow.Statements.Add(new Jump(0x68, merge.Start));
+            // 第三条入边在两臂之前或之后，使 φ 的操作数次序与两臂无关。
+            if (shape.Outside is Entrance.Before or Entrance.Inside or Entrance.Enclosing)
+            {
+                outside.Statements.Add(new Jump(0xa0, merge.Start));
+                MachineFunction.AddEdge(outside, merge);
+            }
+            if (shape.Outside == Entrance.Enclosing)
+            {
+                MachineFunction.AddEdge(merge, before);
+                MachineFunction.AddEdge(merge, away);
+            }
             MachineFunction.AddEdge(slow, merge);
             MachineFunction.AddEdge(hitEnd, merge);
-            merge.Statements.Add(new Phi(0x70, joined, [fallback.Defines[0], fast.Defines[0]]));
-            if (shape.Extra is var (fromHit, fromSlow)) merge.Statements.Add(new Phi(0x70, extra, [fromSlow, fromHit]));
+            if (shape.Diverted) MachineFunction.AddEdge(hit, away);
+            if (shape.Outside == Entrance.Handler)
+            {
+                outside.Statements.AddRange([new Call(0xa0, CallKind.Direct, Expr.C(0x7000, 64)), new Jump(0xa8, away.Start)]);
+                MachineFunction.AddEdge(outside, away);
+                MachineFunction.AttachHandler(outside, merge);
+            }
+            if (shape.Outside == Entrance.Loop)
+            {
+                outside.Statements.Add(new Jump(0xa0, merge.Start));
+                MachineFunction.AddEdge(merge, outside);
+                MachineFunction.AddEdge(merge, away);
+                MachineFunction.AddEdge(outside, merge);
+            }
+            merge.Statements.Add(new Phi(0x70, joined, Incoming(fallback.Defines[0], fast.Defines[0], ForeignResult)));
+            if (shape.Extra is var (fromHit, fromSlow)) merge.Statements.Add(new Phi(0x70, extra, Incoming(fromSlow, fromHit, ForeignExtra)));
             merge.Statements.Add(new Return(0x74) { Pieces = [new(0, new Use(joined, 64)), .. shape.Extra is null || shape.ExtraPassed ? Array.Empty<ReturnPiece>() : [new(8, new Use(extra, 64))]] });
             if (shape.ExtraPassed)
                 merge.Statements.Insert(merge.Statements.Count - 1, new Call(0x73, CallKind.Indirect, Word(new Use(Other, 64)))
@@ -284,16 +343,26 @@ internal static class InterfaceDispatchChecks
             var (near, pointer) = (Fresh(), Fresh());
             hit.Statements[hit.Statements.IndexOf(fast)] = new Define(0x44, near, Data(0));
             slow.Statements.Remove(fallback);
-            merge.Statements[0] = new Phi(0x70, pointer, [data, near]);
+            merge.Statements[0] = new Phi(0x70, pointer, Incoming(data, near, ForeignResult));
             merge.Statements.Insert(shape.Extra is null ? 1 : 2, new Call(0x72, CallKind.Indirect, Word(new Use(pointer, 64)))
             {
                 Arguments = [new Use(Receiver, 64), new Use(Index, 64), Word(Add(new Use(pointer, 64), Expr.C((ulong)layout.VirtualInvokeDataMethod, 64)))],
                 Sources = sources[..3], Results = results, Defines = [joined],
             });
         }
+        Variable[] Incoming(Variable fromSlow, Variable fromHit, Variable foreign) => [.. merge.Predecessors.Select(b => b == slow ? fromSlow : b == outside ? foreign : fromHit)];
         blocks.Add(slow);
         if (!shape.Tail) blocks.Add(merge);
-        var function = new MachineFunction { Entry = 0, Range = new(0, 0xa0, CodeRegion.Managed, default), Blocks = blocks };
+        if (shape.Outside != Entrance.None) blocks.Add(outside);
+        if (shape.Outside is Entrance.Loop or Entrance.Enclosing or Entrance.Handler || shape.Diverted) blocks.Add(away);
+        if (shape.Outside is Entrance.Loop or Entrance.Enclosing)
+        {
+            // 合流之后绕回合流块（或再分派一次），或者离开。
+            var returned = (Return)merge.Statements[^1];
+            merge.Statements[^1] = new Branch(0x74, new Compare(Cond.Eq, new Use(joined, 64), Expr.C(0, 64)), shape.Outside == Entrance.Loop ? outside.Start : before.Start, away.Start);
+            away.Statements[^1] = returned;
+        }
+        var function = new MachineFunction { Entry = 0, Range = new(0, 0xe0, CodeRegion.Managed, default), Blocks = blocks };
         function.Renumber();
         var state = new IdiomState(new IdiomRewriter(facts), function);
         var changed = state.InterfaceDispatch();
@@ -432,6 +501,30 @@ internal static class InterfaceDispatchChecks
             check.True(same.Changed && same.Phis.Single(p => p.Target == same.Extra).Sources.Last() == left, $"两臂上相同的值照常合流 {platform}");
             var clobbered = Run(facts, new() { Extra = (left, new(Storage.Gpr(24), -1)) });
             check.True(clobbered.Changed && clobbered.Phis.Single(p => p.Target == clobbered.Extra).Sources.Last() == left, $"慢臂上被破坏的寄存器取快臂的值 {platform}");
+
+            // 合流块另有入边：分派头取两臂的共同支配者，不是合流块的直接支配者；这条入边带来的值原样保留。
+            foreach (var merged in new[] { false, true })
+            {
+                var name = merged ? "两臂先合流虚表项地址" : "两臂各自调用";
+                foreach (var (entrance, called, from) in new[]
+                {
+                    (Entrance.Before, false, "分派之前的分支"), (Entrance.Before, true, "分派之前的分支，中间另有一次调用"), (Entrance.Loop, true, "从合流块绕回来的回边"), (Entrance.Enclosing, true, "进入循环的边"),
+                })
+                {
+                    var entered = Run(facts, new() { Merged = merged, Outside = entrance, CalledBefore = called, Extra = (left, left) });
+                    var result = entered.Phis.SingleOrDefault(p => p.Sources.Contains(ForeignResult));
+                    var beside = entered.Phis.SingleOrDefault(p => p.Target == entered.Extra);
+                    var found = entered.Calls.SingleOrDefault(c => c.Op?.Kind == OpKind.InterfaceInvokeData)?.Defines[0];
+                    check.True(entered.Changed && found is not null && result is not null && beside is not null && entered.Incoming(result, 0xa0) == ForeignResult && entered.Incoming(beside, 0xa0) == ForeignExtra
+                        && entered.Incoming(result, 0x10) == (merged ? found : entered.Dispatch?.Defines[0]) && entered.Incoming(beside, 0x10) == left,
+                        $"{name}：合流块另有入边来自{from}时照常折叠，各 φ 按入边保留 {platform}");
+                    Kept(new() { Merged = merged, Outside = entrance, CalledBefore = called, Extra = (left, right) }, $"{name}：合流块另有入边来自{from}，另一个值在两臂上不同");
+                    Kept(new() { Merged = merged, Outside = entrance, CalledBefore = called, Diverted = true }, $"{name}：合流块另有入边来自{from}，命中臂之后还有别的分支");
+                }
+                Kept(new() { Merged = merged, Outside = Entrance.Inside }, $"{name}：合流块的第三条入边来自两臂之间");
+                Kept(new() { Merged = merged, Outside = Entrance.Handler }, $"{name}：合流块也由异常边进入");
+                Kept(new() { Merged = merged, Diverted = true }, $"{name}：命中臂之后还有别的分支");
+            }
 
             // 实参在区域之外读出，之后那个字段又被改写：分派处仍用读出的值，不重新读取。
             var saved = new Variable(Storage.Gpr(26), 1);
