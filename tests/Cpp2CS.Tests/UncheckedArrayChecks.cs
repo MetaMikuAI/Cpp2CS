@@ -54,11 +54,13 @@ internal static class UncheckedArrayChecks
             return holes > 0 ? "洞" : string.Join("；", statements.OfType<ManagedStore>().Select(s => Place(s.Target)));
         }
         // 先做 before，再把第 index 个元素的地址传给 ref long 形参；返回实参是怎样取的。
-        var taking = f.AddMethod(f.AddType("mscorlib.dll", "Taker", TypeAttributes.Public), "Take", shared, f.Void, token++, f.Param("place", new ByRefRef(f.Int64)));
-        string Passing(Expr index, params Stmt[] before)
+        var taker = f.AddType("mscorlib.dll", "Taker", TypeAttributes.Public);
+        string Passing(Expr index, params Stmt[] before) => Taken(index, f.Int64, before);
+        string Taken(Expr index, TypeRef element, params Stmt[] before)
         {
+            var taking = f.AddMethod(taker, $"Take{token}", shared, f.Void, token++, f.Param("place", new ByRefRef(element)));
             var call = new Call(0x20, CallKind.Direct, Expr.C(0x5000, 64)) { Resolved = new(taking, [], []), Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [Element(index), Expr.C(0, 64)] };
-            var (statements, holes) = LocationChecks.Lowered(f, inside, [.. before, call]);
+            var (statements, holes) = LocationChecks.Lowered(f, element.Equals(f.Int64) ? inside : Holding(element), [.. before, call]);
             return holes > 0 ? "洞" : string.Join("；", statements.OfType<ManagedCall>().Select(s => Place(s.Invocation.Arguments[0])));
         }
         string At(ManagedValue at) => at switch
@@ -118,6 +120,8 @@ internal static class UncheckedArrayChecks
         check.Equal("[#1]", Passing(Wide(i), Unless(new Compare(Cond.Ule, length, i))), "反例：长度写在比较的左边也一样");
         check.Equal("数据区+#1", Passing(Wide(i), Unless(new Compare(Cond.Ult, length, i))), "长度在左边、只知道不超过时也一样");
         check.True(Passing(Wide(new Binary(BinOp.URem, i, length, 32))).StartsWith('['), "反例：除以长度的余数总在界内，写 ref a[h % a.Length]");
+        check.True(Passing(Wide(new Binary(BinOp.SRem, i, length, 32))).StartsWith("数据区+"), "有符号的余数可以是负数，不能当作在界内");
+        check.Equal("ref 数据区", Taken(Expr.C(0, 64), f.Object, Unless(new Compare(Cond.Eq, length, Expr.C(0, 32)))), "元素是没有密封的引用类型：ref a[0] 会多核对元素类型，从数据区取");
         check.True(Passing(Wide(new Ir.Convert(ConvKind.Truncate, wide, 32)), Long(wide)).StartsWith('['), "反例：检查的是 64 位的值、取的是它的低 32 位时，也算检查过");
         check.True(Passing(new Ir.Convert(ConvKind.SignExtend, length, 64)).StartsWith("数据区+"), "末尾之后的地址不写成 ref a[a.Length]");
 
@@ -133,6 +137,14 @@ internal static class UncheckedArrayChecks
         check.True(emitter.Check([Body(outside)], EmissionPolicy.Checked).Values.ToArray() is [{ Kind: EmissionProblemKind.AccessDenied }], "反例：引用不到内部方法的地方不能这样写出");
         var built = emitter.BuildInstance(body);
         check.Equal("GetRawSzArrayData,As,Add", string.Join(",", built.Instructions.Select(x => (x.Operand as Mono.Cecil.MethodReference)?.Name).Where(x => x is not null)), "写成取数据区、换元素类型、按元素偏移三次调用");
+
+        // 只读字段的地址加偏移：加在字段原来的位置上，不能先复制到临时局部。
+        var holder = f.AddType("mscorlib.dll", "Holder", TypeAttributes.Public);
+        holder.Fields = [new() { Index = 0, Owner = holder, Name = "first", Type = f.Int64, Attributes = FieldAttributes.Public | FieldAttributes.InitOnly, Offset = 0x10 }];
+        var peek = f.AddMethod(inside.Owner, "Peek", shared, f.Int64, token++, f.Param("holder", new DefinitionRef(holder, [])));
+        var first = new AddressValue(new FieldValue(new ArgumentValue(0, new DefinitionRef(holder, []), 64), new FieldRef(holder.Fields[0], new DefinitionRef(holder, [])), f.Int64, 64));
+        var away = new BodyEmitter(new Skeleton(f.Model), f.Types).BuildInstance(new ManagedBody(new MethodRef(peek, [], []), [new(0, [new ManagedReturn(0, new IndirectValue(new PointerOffsetValue(first, new ConstantValue(8, f.Int64, 64)), f.Int64, 64))])]));
+        check.Equal("ldflda,call", string.Join(",", away.Instructions.Select(x => x.OpCode.Name).Where(x => x is "ldflda" or "call" or "stloc" or "stloc.0" or "ldloca" or "ldloca.s")), "只读字段的地址加偏移，不经过临时局部");
         skeleton.Method(inside).Body = built;
         var directory = Path.Combine(Path.GetTempPath(), "cpp2cs-unchecked-" + Guid.NewGuid().ToString("N"));
         try

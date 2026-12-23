@@ -21,14 +21,18 @@ internal static class EscapedBufferChecks
         var caller = f.AddMethod(host, "Caller", shared, f.Void, 0x06000720);
         uint token = 0x06000721;
         var callees = new Dictionary<TypeRef, MethodDef>();
-        // 帧上 [-0x40, -0x38) 清零后以 pointed* 传出去，others 是同一帧里的其他单元；返回给它定的类型。
-        TypeRef? Typed(TypeRef pointed, params Cell[] others)
+        // 帧上从 -0x40 起的 size 个字节清零后以 pointed* 传出去，others 是同一帧里的其他单元；返回给它定的类型。referenced 表示另外还以 ref 传过。
+        TypeRef? Typed(TypeRef pointed, params Cell[] others) => Sized(8, pointed, false, others);
+        TypeRef? Sized(int size, TypeRef pointed, bool referenced, params Cell[] others)
         {
-            if (!callees.TryGetValue(pointed, out var callee)) callees[pointed] = callee = f.AddMethod(host, $"Fill{token}", shared, f.Void, token++, f.Param("buffer", new PointerRef(pointed)));
-            var cell = new Cell(0, LocalSpace.Frame, -0x40, 8, "调用实参");
-            var call = new Call(0x14, CallKind.Direct, Expr.C(0x5000, 64)) { Resolved = new(callee, [], []), Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [new FrameAddress(-0x40), Expr.C(0, 64)] };
+            Call Passing(ulong at, TypeRef type)
+            {
+                if (!callees.TryGetValue(type, out var callee)) callees[type] = callee = f.AddMethod(host, $"Fill{token}", shared, f.Void, token++, f.Param("buffer", type));
+                return new(at, CallKind.Direct, Expr.C(0x5000, 64)) { Resolved = new(callee, [], []), Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [new FrameAddress(-0x40), Expr.C(0, 64)] };
+            }
+            var cell = new Cell(0, LocalSpace.Frame, -0x40, size, "调用实参");
             var function = new MachineFunction { Entry = 0, Range = new(0, 0x100, CodeRegion.Managed, default),
-                Blocks = [new Block(0) { End = 0x100, Statements = [new Store(0x10, new FrameAddress(-0x40), Expr.C(0, 64)), call, new Return(0xf0)] }] };
+                Blocks = [new Block(0) { End = 0x100, Statements = [new Store(0x10, new FrameAddress(-0x40), Expr.C(0, size * 8)), .. referenced ? new[] { Passing(0x12, new ByRefRef(pointed)) } : [], Passing(0x14, new PointerRef(pointed)), new Return(0xf0)] }] };
             function.Renumber();
             var facts = f.BuildFacts([]);
             var method = new MethodRef(caller, [], []);
@@ -39,6 +43,9 @@ internal static class EscapedBufferChecks
         check.True(Typed(f.Byte, next) is null, "指针的元素比单元小，后面紧挨着还有写入：可能是同一块缓冲区，不定成标量");
         check.True(Typed(f.Byte) is not null && Typed(f.Byte, new Cell(1, LocalSpace.Frame, -0x48, 8, null), new Cell(2, LocalSpace.Frame, -0x30, 8, null)) is not null, "后面没有紧挨着的单元时照旧");
         check.True(Typed(f.Int64, next) is null, "指针的元素恰好占满单元也一样：long* 可以指着两个 long，后一个归了别的单元就丢了写入");
+        check.True(Sized(4, f.Int32, false) is not null && Sized(4, f.Int32, false, next) is null, "后面隔着对齐留出的空隙还有单元：指针指的可以是整个结构体，不定成标量");
+        check.True(Sized(4, f.Int64, false) is null, "指针的元素比单元大：单元只是它的开头一段");
+        check.True(Sized(8, f.Int64, true) is not null && Sized(8, f.Int64, true, next) is null, "以 ref 传过、又以指针传过：同样要看后面紧挨着的单元");
         check.True(Typed(f.Byte, next with { Saves = true }) is not null, "紧挨着的是寄存器保存区时不会是同一块缓冲区，照旧");
 
         // 保存区：只写过一次，写的是不传实参的寄存器的入口值。
