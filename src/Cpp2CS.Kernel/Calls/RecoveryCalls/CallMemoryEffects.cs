@@ -26,12 +26,26 @@ internal sealed class CallMemoryEffects(Func<Call, CallShape> shapes, IManagedAb
         if (settled && call is { Op: null, Kind: CallKind.Direct or CallKind.Tail } && shape.Signature is { } known
             && call.Sources.Length == call.Arguments.Length && !known.Inputs.Any(i => i.Piece.Register == call.Sources[index])) return ArgumentUse.None;
         foreach (var value in shape.Signature?.Indirections ?? [])
-            if (call.ArgumentIndex(value.Pieces[0].Register) == index) return new(value.Size, value.Access, false);
+            if (call.ArgumentIndex(value.Pieces[0].Register) == index) return new(value.Size, value.Access, value.Transfer == Transfer.Reference && CarriesOut(shape.Signature!, value.Index));
         // 按引用类型传递的栈地址只能是栈上临时对象：codegen 保证它只在这次调用期间存在，调用不改写它。
         foreach (var value in shape.Signature?.Arguments ?? [])
             if (value.Transfer == Transfer.Value && ManagedTypes.IsReferenceType(value.Type) && call.ArgumentIndex(value.Pieces[0].Register) == index)
                 return new(-1, MemoryAccess.Read, false);
         return ArgumentUse.Unknown;
+    }
+
+    /// <summary>
+    /// 被调方可以把收到的 ref 带出去，之后经它访问所指的内存：返回值是 ref、指针或含有它们的结构体；
+    /// 或者写进另一个按 ref 传入的这种结构体，如构造函数的 this，其余的要求那里的地址指向这个实参里有的类型。
+    /// 引用存不进堆上的对象，别的去处只在调用期间有效。
+    /// </summary>
+    public static bool CarriesOut(MachineSignature signature, int reference)
+    {
+        static TypeRef Target(MachineValue value) => value.Type is ByRefRef type ? type.Element : value.Type;
+        if (signature.Return is { } result && ManagedTypes.Addresses(result.Type).Any()) return true;
+        var lent = signature.Arguments.Where(a => a.Index == reference).Select(Target).FirstOrDefault();
+        return signature.Arguments.Any(a => a.Transfer == Transfer.Reference && a.Index != reference && (a.Access & MemoryAccess.Write) != 0
+            && ManagedTypes.Addresses(Target(a)).Any(target => a.Index == -1 || target is null || lent is null || ManagedTypes.Contains(lent, target)));
     }
 
     public bool WritesEscaped(Call call) => call.Op is not { } op || !shapes(call).IsRuntime

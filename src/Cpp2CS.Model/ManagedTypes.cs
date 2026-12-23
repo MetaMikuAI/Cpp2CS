@@ -93,6 +93,30 @@ public sealed partial class ManagedTypes
     /// <summary>非托管指针值与原生整数；不包含需要保持 GC 跟踪的托管引用地址。</summary>
     public static bool IsNativePointer(TypeRef type) => type is PointerRef || PrimitiveName(type) is "IntPtr" or "UIntPtr";
 
+    /// <summary>
+    /// 值里带着的内存地址各指向什么类型：ref、指针与原生整数，或实例字段（沿值类型递归）里的这些。指向堆对象的引用不算。
+    /// void*、原生整数与共享的类型参数可以指向任何东西，给出 null。
+    /// </summary>
+    public static IEnumerable<TypeRef?> Addresses(TypeRef type) => type switch
+    {
+        ByRefRef reference => [Pointee(reference.Element)],
+        PointerRef pointer => [Pointee(pointer.Element)],
+        // 字段是原生整数，指向的类型在类型实参里。
+        DefinitionRef { Definition.FullName: "System.ByReference", Arguments: [var target] } => [Pointee(target)],
+        _ when IsNativePointer(type) => [null],
+        _ => InstanceFields(type).SelectMany(Addresses),
+    };
+
+    private static TypeRef? Pointee(TypeRef type) => IsVoid(type) || type is GenericParameterRef || SharedTypes.IsVariableSized(type) ? null : type;
+
+    /// <summary>outer 的值里有一部分是 inner：就是它，或实例字段（沿值类型递归）里有。</summary>
+    public static bool Contains(TypeRef outer, TypeRef inner) => outer.Equals(inner) || InstanceFields(outer).Any(f => Contains(f, inner));
+
+    /// <summary>结构体实例字段的类型；基元、枚举与引用类型没有。</summary>
+    private static IEnumerable<TypeRef> InstanceFields(TypeRef type) =>
+        type is DefinitionRef { Definition: { IsValueType: true, IsEnum: false } } value && PrimitiveName(value) is null
+            ? value.Definition.Fields.Where(f => !f.IsStatic).Select(f => f.Type.Substitute(value.Arguments, [])) : [];
+
     /// <summary>枚举的底层整数类型；非枚举原样返回。</summary>
     public static TypeRef Underlying(TypeRef type) =>
         type is DefinitionRef { Definition: { IsEnum: true } definition } ? definition.Fields.First(f => !f.IsStatic).Type : type;

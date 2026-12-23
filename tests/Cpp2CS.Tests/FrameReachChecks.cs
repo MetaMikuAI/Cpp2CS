@@ -74,6 +74,14 @@ internal static class FrameReachChecks
         check.True(Stacked(new([], null, null, 0)) is [true, true], "只用寄存器的被调方碰不到栈：不能转发的写入照常提升");
         check.True(Stacked(null) is [false, false], "反例：签名未知的调用可能从栈上取走它们");
 
+        // 按 ref 传给调用的局部：返回值是 ref 时它可能指回这个局部，之后经它写入，变量看不到。
+        MachineSignature Lending(TypeRef result) => new([new(0, new ByRefRef(fixture.Types.Int64), Transfer.Reference, [new(pointer, 64, 0)], 8, MemoryAccess.ReadWrite)],
+            new(MachineSignature.ReturnIndex, result, Transfer.Value, [new(abi.Convention.IntegerResults[0], 64, 0)], 8, MemoryAccess.None), null, 0);
+        bool[] Lent(TypeRef result) => Promoted([-24, -40], c => new(c, [], Lending(result)), null,
+            [new Call(4, CallKind.Direct, Expr.C(0x1000, 64)) { Sources = [pointer], Arguments = [At(-24)], Results = [abi.Convention.IntegerResults[0]], Defines = [T(9)] }, new Store(8, V(9), Expr.C(1, 64))]);
+        check.True(Lent(new ByRefRef(fixture.Types.Int64)) is [false, true], "调用返回 ref：收到的局部留在内存里，经返回的 ref 写入才看得到");
+        check.True(Lent(fixture.Types.Int64) is [true, true], "反例：返回整数的调用只在调用期间访问它，照常提升");
+
         // 回路里移动的指针。
         bool[] Loop(long step) => Promoted([-72, -40, -24], null, b =>
         {

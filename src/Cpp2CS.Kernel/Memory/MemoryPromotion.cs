@@ -293,8 +293,9 @@ internal sealed class MemoryPromotion
                             && other.Offset < effect.Offset + effect.Size && effect.Offset < other.Offset + other.Size))
                             Escape(effect.Space, effect.Offset, "调用的 ref 实参重叠");
                     foreach (var effect in effects)
-                        if (effect.Size > 0) Add(effect.Space, effect.Offset, effect.Size);
-                        else Escape(effect.Space, effect.Offset, "调用访问范围未知");
+                        if (effect.Size <= 0) Escape(effect.Space, effect.Offset, "调用访问范围未知");
+                        else accesses.Add(new(effect.Space, effect.Offset, effect.Size,
+                            references.Contains(effect) && CallMemoryEffects.CarriesOut(shapes(call).Signature!, effect.Value) ? "调用可能把 ref 实参带出去" : null));
                     var covered = effects.Select(e => e.Argument).ToHashSet();
                     // 隐藏 MethodInfo 只是方法指针，位置上残留的旧值不是实参；它在栈上而位置不定时，被取走的可能是帧上任何一处的写入。
                     if (shapes(call).Signature?.MethodInfo is { } hidden && call.ArgumentIndex(hidden.Register) is >= 0 and var slot

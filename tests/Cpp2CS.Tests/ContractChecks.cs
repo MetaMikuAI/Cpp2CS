@@ -1193,6 +1193,22 @@ internal static class ContractChecks
         check.True(!Model(reference).Unobserved(-24, 4) && Model(reference).Unobserved(-20, 4), "调用在所指范围内的访问仍被看到，范围之外不受影响");
         check.True(Model(Callee(Transfer.Value, MemoryAccess.None)).Escaped(-24, 4), "反例：按值传递的整数里的帧地址去向不明，仍然逃逸");
         check.True(!Model(Callee(Transfer.Reference, MemoryAccess.ReadWrite, index: 40)).Escaped(-24, 4), "签名没有列出的槽不是这次调用的实参，留在里面的旧地址不逃逸");
+        // 被调方能把收到的 ref 带出去：返回 ref、指针，或含有它们的结构体；或者写进另一个按 ref 传入的这种结构体。
+        DefinitionRef Structure(TypeRef content)
+        {
+            var type = new TypeDef { Index = 0, Assembly = "Tests.dll", Namespace = "Tests", Name = "Carrier", Token = 0, Attributes = System.Reflection.TypeAttributes.Public, IsValueType = true, IsEnum = false };
+            type.Fields = [new FieldDef { Index = 0, Owner = type, Name = "Value", Type = content, Attributes = System.Reflection.FieldAttributes.Public, Offset = 0 }];
+            return new(type, []);
+        }
+        bool Kept(TypeRef returned) => Model(reference with { Return = new(MachineSignature.ReturnIndex, returned, Transfer.Value, [new(abi.Convention.IntegerResults[0], 64, 0)], 8, MemoryAccess.None) }).Escaped(-24, 4);
+        check.True(Kept(new ByRefRef(word)) && Kept(new PointerRef(word)) && Kept(fixture.Types.IntPtr), "返回 ref 或指针的调用可能返回收到的 ref 实参：所指的槽逃逸");
+        check.True(Kept(Structure(new ByRefRef(word))) && Kept(Structure(Structure(new PointerRef(word)))), "返回的结构体里（含嵌套）有 ref 或指针：同样逃逸");
+        check.True(!Kept(word) && !Kept(text) && !Kept(Structure(word)) && !Kept(Structure(text)), "反例：返回值里没有地址时，ref 实参只在调用期间有效");
+        bool Written(TypeRef other, MemoryAccess access = MemoryAccess.ReadWrite, int index = -1) => Model(reference with { Arguments = [new(index, new ByRefRef(other), Transfer.Reference, [new(abi.Convention.IntegerArguments[0], 64, 0)], 8, access), .. reference.Arguments] }).Escaped(-24, 4);
+        check.True(Written(Structure(new ByRefRef(word))), "被调方可以把一个 ref 实参写进另一个按 ref 传入的结构体（构造函数的 this）");
+        check.True(Written(Structure(new ByRefRef(word)), index: 0) && Written(Structure(new PointerRef(new PrimitiveRef("void"))), index: 0), "写进另一个 ref 或 out 参数：那里的地址指向同样的类型，或指向什么不知道");
+        check.True(!Written(Structure(new ByRefRef(fixture.Types.Int64)), index: 0), "反例：那里的地址指向的类型，这个实参里没有");
+        check.True(!Written(Structure(word)) && !Written(Structure(new ByRefRef(word)), MemoryAccess.Read), "反例：那个结构体里没有地址，或被调方只读它");
         check.True(Model(null).Escaped(-24, 4), "反例：签名未知的调用仍使栈上的地址逃逸");
         check.True(!Model(Callee(Transfer.Value, MemoryAccess.None, text)).Escaped(-24, 4) && !Model(Callee(Transfer.Value, MemoryAccess.None, text)).Unobserved(-16, 8), "引用类型的实参只供这次调用读取，范围未知");
         check.True(!Model(reference, CallKind.Tail, 0, 40).Escaped(-24, 4) && Model(reference, CallKind.Tail, 0, 32).Unobserved(-24, 4), "尾调用的栈实参在返回地址与影子空间之后");
