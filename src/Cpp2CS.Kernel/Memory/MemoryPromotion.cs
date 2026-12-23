@@ -292,8 +292,9 @@ internal sealed class MemoryPromotion
                         if (effect.Size > 0) Add(effect.Space, effect.Offset, effect.Size);
                         else Escape(effect.Space, effect.Offset, "调用访问范围未知");
                     var covered = effects.Select(e => e.Argument).ToHashSet();
-                    // 隐藏 MethodInfo 的寄存器只传方法指针，里面残留的旧值不是实参。
-                    if (shapes(call).Signature?.MethodInfo is { } hidden && call.ArgumentIndex(hidden.Register) is >= 0 and var slot) covered.Add(slot);
+                    // 隐藏 MethodInfo 只是方法指针，位置上残留的旧值不是实参；它在栈上而位置不定时，被取走的可能是帧上任何一处的写入。
+                    if (shapes(call).Signature?.MethodInfo is { } hidden && call.ArgumentIndex(hidden.Register) is >= 0 and var slot
+                        && (call.Arguments[slot] is not Load { Address: var place } || Resolve(place) is not null)) covered.Add(slot);
                     // 签名已知时，输入只有签名占用的位置；其余寄存器里是调用前残留的值，被调方不读取，不是实参。
                     var live = shapes(call).Signature?.Inputs.Select(i => i.Piece.Register).ToHashSet();
                     // 指针实参经合流或下标得到时，它可能指向的每一处都被访问同样大小。
@@ -302,6 +303,8 @@ internal sealed class MemoryPromotion
                     for (var i = 0; i < call.Arguments.Length; i++)
                         if (!covered.Contains(i) && (live is null || i >= call.Sources.Length || live.Contains(call.Sources[i]))) Walk(call.Arguments[i], shapes(call) is { Signature: null, IsRuntime: false } ? "未知调用的实参" : "调用实参");
                     if (call.DelegateReceiver is { } receiver) Walk(receiver, "委托接收者");
+                    // 目标没有定下、SP 又算不出固定位置：从它可能指向的任何地方往上都可能是实参。
+                    if (call.StackPointer is { } top && Resolve(top) is null && new CallMemoryEffects(shapes, abi).StackRead(call) is null) Reach(top, 0, "目标未定的调用的栈实参");
                     break;
                 }
             default:
