@@ -179,10 +179,67 @@ internal static class ExternCallChecks
         InternalCallRejectCases(check, fixture);
         InternalCallNameSpelling(check, fixture);
         PlatformInvokeCases(check, fixture);
+        EnumeratedUnbox(check, fixture);
         PartialRegisterMetadataGuardCases(check, fixture);
         DominatingEqualityGuardCases(check, fixture);
         SummaryAndTopLevelCachesIsolated(check, fixture);
         BatchSharesFinishedResults(check, fixture);
+    }
+
+    /// <summary>
+    /// foreach (E e in Enum.GetValues(typeof(E)))：元素的类型检查一定通过，但拆箱成什么类型只有这个检查说明，不能先把检查折掉。
+    /// </summary>
+    private static void EnumeratedUnbox(Assertions check, ModelFixture fixture)
+    {
+        var next = fixture.Model.Types.Count;
+        TypeDef Type(string name, bool isEnum = false) => new()
+        {
+            Index = next++, Assembly = "mscorlib.dll", Namespace = "System", Name = name, Token = 0, Attributes = TypeAttributes.Public, IsValueType = isEnum, IsEnum = isEnum,
+        };
+        var (enums, array, reflected, color) = (Type("Enum"), Type("Array"), Type("Type"), Type("Color", isEnum: true));
+        var (obj, handle) = (fixture.Model.Types.First(t => t.Name == "Object"), fixture.Model.Types.First(t => t.Name == "RuntimeTypeHandle"));
+        var methods = new List<MethodDef>();
+        Call Invoke(TypeDef owner, string name, bool isStatic, TypeDef returns, TypeDef parameter, Variable result, params Expr[] arguments)
+        {
+            var method = new MethodDef
+            {
+                Index = fixture.Model.Methods.Count + methods.Count, Owner = owner, Name = name, Token = (uint)(0x06000100 + methods.Count), ImplAttributes = 0, Slot = -1,
+                Attributes = MethodAttributes.Public | (isStatic ? MethodAttributes.Static : 0), ReturnType = new DefinitionRef(returns, []), Address = 0xa000 + (ulong)methods.Count * 0x10,
+            };
+            method.Parameters = [new("value", new DefinitionRef(parameter, []), ParameterAttributes.None, null, false)];
+            methods.Add(method);
+            return new Call(method.Address, CallKind.Direct, Expr.C(method.Address, 64))
+            {
+                Arguments = arguments, Sources = [.. arguments.Select((_, i) => Storage.Gpr(i))], Results = [Storage.Gpr(0)], Defines = [result],
+            };
+        }
+        var (type, values, element, unboxed) = (new Variable(Storage.Gpr(0), 1), new Variable(Storage.Gpr(0), 2), new Variable(Storage.Gpr(0), 3), new Variable(Storage.Gpr(0), 4));
+        Expr Element(Expr klass) => new Load(new Binary(BinOp.Add, klass, Expr.C((ulong)RuntimeLayoutTable.Get(TargetAbi.Itanium).ClassElementClass, 64), 64), 64);
+        var block = new Block(0x100)
+        {
+            End = 0x200,
+            Statements =
+            [
+                Invoke(reflected, "GetTypeFromHandle", true, reflected, handle, type, new Symbol(SymbolKind.Type, new DefinitionRef(color, []))),
+                Invoke(enums, "GetValues", true, array, reflected, values, new Use(type, 64)),
+                Invoke(array, "GetValue", false, obj, fixture.Int32, element, new Use(values, 64), Expr.C(0, 64)),
+                new Call(0x140, CallKind.Direct, Expr.C(0, 64))
+                {
+                    Op = new(OpKind.ThrowIf, "System.InvalidCastException"),
+                    Arguments = [new Compare(Cond.Ne, Element(new Load(new Use(element, 64), 64)), Element(new Symbol(SymbolKind.Class, new DefinitionRef(color, []))))],
+                },
+                new Call(0x148, CallKind.Direct, Expr.C(0, 64)) { Op = new(OpKind.Unbox, null), Arguments = [new Use(element, 64)], Results = [Storage.Gpr(0)], Defines = [unboxed] },
+                new Return(0x150) { Value = new Ir.Convert(ConvKind.ZeroExtend, new Load(new Use(unboxed, 64), 32), 64) },
+            ],
+        };
+        var function = new MachineFunction { Entry = block.Start, Range = new CodeFunction(block.Start, block.End, CodeRegion.Managed, BoundaryEvidence.EhFrame), Blocks = [block] };
+        function.Renumber();
+        var facts = Facts(Copy(fixture.Model, methods: [.. fixture.Model.Methods, .. methods]), fixture.Model.Image,
+            entries: methods.ToDictionary(m => m.Address, m => new[] { new CodeEntry(m.Address, EntryKind.Method, MethodRef.Open(m), m.Index, null) }));
+        new IdiomRewriter(facts).Run(function);
+        var operations = function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Where(c => c.Op is not null).ToArray();
+        check.True(operations is [{ Op: { Kind: OpKind.Unbox, Operand: DefinitionRef operand }, Arguments.Length: 2 }] && operand.Definition == color,
+            $"遍历枚举的各个值再拆箱：拆箱的类型取自前面的检查 {string.Join("；", operations.Select(o => o.ToString()))}");
     }
 
     private static void SummaryAndTopLevelCachesIsolated(Assertions check, ModelFixture fixture)
@@ -966,7 +1023,7 @@ internal static class ExternCallChecks
         }
     }
 
-    private static ProgramFacts Facts(ProgramModel model, ImageDocument image, IHelperDirectory? helpers = null, PInvokeCacheSlots? pInvokes = null, UsageSlots? usages = null)
+    private static ProgramFacts Facts(ProgramModel model, ImageDocument image, IHelperDirectory? helpers = null, PInvokeCacheSlots? pInvokes = null, UsageSlots? usages = null, Dictionary<ulong, CodeEntry[]>? entries = null)
     {
         var map = new StubCodeMap(image);
         var layout = RuntimeLayoutTable.Get(TargetAbi.Itanium);
@@ -976,7 +1033,7 @@ internal static class ExternCallChecks
             Model = model, Code = map, Scan = new StubScan(map, new Dictionary<ulong, CodeRef[]>()),
             Machine = new StubMachine(image), Registrations = new Registrations
             {
-                CodeRegistration = 0, MetadataRegistration = 0, Entries = [], ByAddress = new Dictionary<ulong, CodeEntry[]>(),
+                CodeRegistration = 0, MetadataRegistration = 0, Entries = [], ByAddress = entries ?? new Dictionary<ulong, CodeEntry[]>(),
                 Rgctx = new Dictionary<(string Image, uint Token), RgctxEntry[]>(), MetadataUsageSlots = [],
                 TypePointers = new Dictionary<ulong, int>(), InvokerOf = new Dictionary<MethodDef, int>(),
             },
