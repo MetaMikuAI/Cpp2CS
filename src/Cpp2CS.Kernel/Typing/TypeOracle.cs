@@ -859,7 +859,38 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         return Untruncated(left).Equals(Untruncated(right));
     }
 
-    private bool IsAddressRoot(Sym term) => term is EntitySym or LocalSym || TypeOf(term) is { } t && (ManagedTypes.IsReferenceType(t) || t is ByRefRef or PointerRef);
+    private bool IsAddressRoot(Sym term) => term is EntitySym or LocalSym || TypeOf(term) is { } t && (ManagedTypes.IsReferenceType(t) || t is ByRefRef or PointerRef || Referent(t) is not null);
+
+    /// <summary>System.ByReference&lt;T&gt; 只放着一个 ref T（字段声明成 IntPtr）：所指的类型；其他类型为 null。</summary>
+    public static TypeRef? Referent(TypeRef? type) => type is DefinitionRef { Definition: { Namespace: "System" } wrapper, Arguments: [var element] }
+        && wrapper.Name is "ByReference" or "ByReference`1" ? element : null;
+
+    /// <summary>
+    /// 从 ByReference&lt;T&gt; 里的引用起、按 T 的大小步进的访问：Span 的索引器内联之后的形态。偏移可以含整数个元素和元素内的字段；
+    /// 步长不是 T 的整倍数、或访问跨出一个字段时不是这样的位置。
+    /// </summary>
+    private Location? ReferentElement(Sym root, TypeRef element, long offset, Sym? index, int scale, int width)
+    {
+        var size = ElementSize(element);
+        if (size <= 0) return null;
+        if (index is not null) (index, scale) = Rescaled(index, scale, size);
+        if (index is not null && scale != size) return null;
+        var inside = (int)((offset % size + size) % size);
+        var constant = (offset - inside) / size;
+        IReadOnlyList<FieldRef> path = [];
+        var type = element;
+        if (inside != 0 || width != (types.Kind(element) == TypeKind.Struct ? size * 8 : StorageBits(element)))
+        {
+            if (types.Kind(element) != TypeKind.Struct || FieldAt(element, inside + Layout.ObjectHeaderSize, width, false, false) is not var (inner, innerType)) return null;
+            (path, type) = (inner, innerType);
+        }
+        var syms = values.Syms;
+        // 比例下标可能只保留低位，丢掉的高位乘比例后都溢出：零扩展保留模 2^64 的地址。
+        var position = index is null ? constant == 0 ? null : syms.Const(unchecked((ulong)constant), 64)
+            : constant == 0 ? syms.ZeroExtend(index, 64) : syms.Binary(BinOp.Add, syms.ZeroExtend(index, 64), syms.Const(unchecked((ulong)constant), 64), 64);
+        return new Location(LocationKind.Reference, root, position, 0, null, path, type)
+        { Through = new ByRefRef(element), Strided = position is not null, Element = position is not null && path.Count > 0 ? element : null };
+    }
 
     public Location? Locate(Sym address, int width)
     {
@@ -905,6 +936,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             return null;
         }
         var rootType = TypeOf(root);
+        if (Referent(rootType) is { } referent) return ReferentElement(root, referent, offset, index, scale, width);
         // 只包住一个数组引用的结构体值：它的位就是这个引用，内联的取值化简后直接按数组访问。
         TypeRef? through = null;
         if (rootType is not ArrayRef && ArrayView(root) is { } wrappedArray) rootType = through = wrappedArray;
@@ -1283,6 +1315,9 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                 break;
             case ByRefRef { Element: var element } when types.Kind(element) == TypeKind.Struct && index is null:
                 container = (element, offset + Layout.ObjectHeaderSize, false, false);
+                break;
+            case var held when Referent(held) is { } referent && types.Kind(referent) == TypeKind.Struct && ElementSize(referent) is var size and > 0:
+                container = (referent, (offset % size + size) % size + Layout.ObjectHeaderSize, false, false);
                 break;
         }
         return container is var (o, at, statics, thread) && !Covered(o, at, statics, thread);

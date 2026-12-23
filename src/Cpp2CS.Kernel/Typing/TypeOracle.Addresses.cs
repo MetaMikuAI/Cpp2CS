@@ -141,6 +141,8 @@ public sealed partial class TypeOracle
                 return SlotTypes(reference, offset, SlotKind.Instance);
             case ByRefRef { Element: var element } when index is null:
                 return ValueTypes(element, offset);
+            case var held when Referent(held) is { } referent && ElementSize(referent) is var size and > 0:
+                return ValueTypes(referent, (offset % size + size) % size);
         }
         return null;
     }

@@ -6,12 +6,14 @@ using Cpp2CS.Model;
 using Cpp2CS.Recovery;
 using Cpp2CS.Recovery.Calls;
 using Cpp2CS.Recovery.Effects;
+using Cpp2CS.Recovery.Inlining;
+using Cpp2CS.Recovery.Lowering;
 using Cpp2CS.Recovery.Typing;
 using Cpp2CS.Recovery.Values;
 
 namespace Cpp2CS.Tests;
 
-/// <summary>元素下标的倍数与截断、跨几个字段的写入怎样定位。</summary>
+/// <summary>元素下标的倍数与截断、跨几个字段的写入、ByReference 里的引用加下标怎样定位。</summary>
 internal static class LocationChecks
 {
     private sealed class ArgumentEnvironment : IValueEnvironment
@@ -28,6 +30,7 @@ internal static class LocationChecks
         SpanningLeader(check);
         ZeroedStructures(check);
         FirstField(check);
+        ReferentElements(check);
         DeclaredSize(check);
     }
 
@@ -36,9 +39,12 @@ internal static class LocationChecks
     private static Expr Plus(Expr a, long b) => Plus(a, Expr.C((ulong)b, 64));
     private static Expr Times(Expr a, ulong b) => new Binary(BinOp.Mul, a, Expr.C(b, 64), 64);
 
-    private static (ValueModel Values, TypeOracle Oracle, MachineFunction Function, MethodRef Method) Analyze(FoldedCallChecks.Fixture f, MethodDef caller, params Stmt[] statements)
+    private static (ValueModel Values, TypeOracle Oracle, MachineFunction Function, MethodRef Method) Analyze(FoldedCallChecks.Fixture f, MethodDef caller, params Stmt[] statements) =>
+        Analyze(f, caller, [new Block(0) { End = 0x100, Statements = [.. statements, new Return(0xf0)] }]);
+
+    private static (ValueModel Values, TypeOracle Oracle, MachineFunction Function, MethodRef Method) Analyze(FoldedCallChecks.Fixture f, MethodDef caller, Block[] blocks)
     {
-        var function = new MachineFunction { Entry = 0, Range = new(0, 0x100, CodeRegion.Managed, default), Blocks = [new Block(0) { End = 0x100, Statements = [.. statements, new Return(0xf0)] }] };
+        var function = new MachineFunction { Entry = 0, Range = new(0, 0x100, CodeRegion.Managed, default), Blocks = [.. blocks] };
         function.Renumber();
         var facts = f.BuildFacts([]);
         var values = ValueModel.Build(function, new ArgumentEnvironment());
@@ -315,5 +321,103 @@ internal static class LocationChecks
         check.True(Members(declared: false, whole: false) == 2, "没有写的字节是对齐留下的填充时合成整体赋值");
         check.True(Members(declared: true, whole: false) == 0, "反例：只写固定缓冲区的首元素时，不能合成整体赋值把其余元素清零");
         check.True(Members(declared: true, whole: true) == 3, "固定缓冲区全部写到时照旧合成整体赋值");
+    }
+
+    /// <summary>Span 的索引器内联之后：ByReference 里的引用加上下标乘元素大小，读出整个元素或其中的字段。</summary>
+    private static void ReferentElements(Assertions check)
+    {
+        var f = new FoldedCallChecks.Fixture();
+        FieldDef Field(TypeDef owner, int index, string name, TypeRef type, int offset) => new() { Index = index, Owner = owner, Name = name, Type = type, Attributes = FieldAttributes.Public, Offset = offset };
+        // 元素里第 4 到 7 字节是填充。
+        var item = f.AddType("Tests.dll", "Item", TypeAttributes.Public, valueType: true);
+        item.Size = 32;
+        item.BaseType = null; // 夹具里的 ValueType 没有布局，算不出哪些字节是填充
+        item.Fields = [Field(item, 0, "Kind", f.Int32, 0), Field(item, 1, "Label", f.Object, 8), Field(item, 2, "Low", f.Int64, 16), Field(item, 3, "High", f.Int64, 24)];
+        var itemType = new DefinitionRef(item, []);
+        TypeDef Holder(string name, string space)
+        {
+            var type = f.AddType("mscorlib.dll", name, TypeAttributes.Public, valueType: true, ns: space);
+            type.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = 0 }];
+            type.Size = 8;
+            type.Fields = [Field(type, 0, "_value", new DefinitionRef(f.Model.Types.First(t => t.Name == "IntPtr"), []), 0)];
+            f.AddMethod(type, "get_Value", MethodAttributes.Public, new ByRefRef(new GenericParameterRef("T", false, 0) { Parameter = type.GenericParameters[0] }), 0x06000510);
+            return type;
+        }
+        TypeRef View(string name, TypeDef holder, TypeRef element)
+        {
+            var type = f.AddType("Tests.dll", name, TypeAttributes.Public, valueType: true);
+            type.Size = 16;
+            type.Fields = [Field(type, 0, "Pointer", new DefinitionRef(holder, [element]), 0), Field(type, 1, "Length", f.Int32, 8)];
+            return new ByRefRef(new DefinitionRef(type, []));
+        }
+        var reference = Holder("ByReference`1", "System");
+        var host = f.AddType("Tests.dll", "Host", TypeAttributes.Public);
+        MethodDef Caller(string name, TypeRef view, TypeRef returned) => f.AddMethod(host, name, MethodAttributes.Public | MethodAttributes.Static, returned, 0x06000511, f.Param("view", view), f.Param("x", f.Int64));
+        var items = Caller("Items", View("Items", reference, itemType), f.Int64);
+        var numbers = Caller("Numbers", View("Numbers", reference, f.Int64), f.Int64);
+        var box = f.AddType("Tests.dll", "Box", TypeAttributes.Public);
+        box.Size = 8;
+        box.Fields = [Field(box, 0, "First", f.Int32, 0), Field(box, 1, "Second", f.Int32, 4)];
+        var boxType = new DefinitionRef(box, []);
+        var boxes = Caller("Boxes", View("Boxes", reference, boxType), f.Int64);
+        var foreign = Caller("Foreign", View("Foreign", Holder("ByReference`1", "Tests"), itemType), f.Int64);
+        var (pointer, x) = (new Variable(Storage.Gpr(9), 1), Argument(1));
+        var start = new Use(pointer, 64);
+        (Location? Location, TypeOracle Oracle, Sym Address, SymTable Syms) At(MethodDef caller, Expr address, int width = 64)
+        {
+            var (values, oracle, function, _) = Analyze(f, caller, new Define(0x10, pointer, new Load(Argument(0), 64)), new Store(0x14, address, Expr.C(0, width)));
+            var at = values.Operands(function.EntryBlock.Statements[1])[0];
+            return (oracle.Locate(at, width), oracle, at, values.Syms);
+        }
+        bool Item(MethodDef caller, Expr address, string? field, Func<SymTable, Sym?> index, int width = 64)
+        {
+            var (location, _, _, syms) = At(caller, address, width);
+            return location is { Kind: LocationKind.Reference, Through: ByRefRef { Element: var through } } && through == itemType
+                && (field is null ? location.Path.Count == 0 && location.Type == itemType : location.Path is [{ Field.Name: var name }] && name == field)
+                && ReferenceEquals(location.Index, index(syms)) && location.Strided == (location.Index is not null) && Equals(location.Element, location.Index is not null && field is not null ? itemType : null);
+        }
+        Sym? None(SymTable syms) => null;
+        Sym? X(SymTable syms) => syms.Arg(1, 64);
+        check.True(Item(items, Plus(start, Plus(Times(x, 32), 8)), "Label", X) && Item(items, Plus(Times(x, 32), Plus(start, 8)), "Label", X), "引用加下标乘元素大小：定位到第 x 个元素的字段，相加的次序不影响");
+        check.True(Item(items, Plus(start, Times(x, 32)), null, X, 256) && Item(items, start, null, None, 256), "一次读写整个元素");
+        check.True(Item(items, Plus(start, 24), "High", None) && Item(items, Plus(start, 72), "Label", s => s.Const(2, 64)), "常量偏移含整数个元素时折成下标");
+        check.True(Item(items, Plus(start, Plus(Times(x, 32), 72)), "Label", s => s.Binary(BinOp.Add, s.Arg(1, 64), s.Const(2, 64), 64)), "下标与整数个元素的常量偏移相加");
+        check.True(Item(items, Plus(start, Plus(Times(x, 64), 8)), "Label", s => s.Binary(BinOp.Mul, s.Arg(1, 64), s.Const(2, 64), 64)), "步长是元素大小的整倍数时，倍数归到下标");
+        check.True(At(numbers, Plus(start, Times(x, 8))).Location is { Strided: true, Path.Count: 0, Type: var number } && number == f.Int64, "元素是标量时同样按下标定位");
+        check.True(At(items, Plus(start, Plus(Times(x, 8), 8))).Location is null && At(numbers, Plus(start, Times(x, 8)), 32).Location is null, "反例：步长不是元素大小的整倍数、或只访问标量的一部分时不定位");
+        check.True(At(boxes, Plus(start, Times(x, 8))).Location is { Strided: true, Type: var single } && single == boxType && At(boxes, Plus(start, 4), 32).Location is null, "反例：元素是引用时，偏移不能落进它所指的对象");
+        check.True(At(foreign, Plus(start, Plus(Times(x, 32), 8))).Location is null, "反例：别处同名的类型不是装着引用的那个");
+
+        // 按 16 字节搬运时跨过两个字段和中间的填充。
+        var (whole, oracle, address, _) = At(items, Plus(start, Times(x, 32)), 128);
+        check.True(whole is null && oracle.Split(address, 128) is [{ Bit: 0, Leaf.Path: [{ Field.Name: "Kind" }] }, { Bit: 64, Leaf.Path: [{ Field.Name: "Label" }] }], "跨几个字段的读取按元素的布局拆开，填充不算");
+
+        // 两条路径上不同元素的同一个字段合流之后，仍是那个字段的地址。
+        TypeRef? Merged(uint stride)
+        {
+            var (left, right, merged) = (new Variable(Storage.Gpr(11), 1), new Variable(Storage.Gpr(11), 2), new Variable(Storage.Gpr(11), 3));
+            var head = new Block(0) { End = 0x20, Statements = [new Define(0x10, pointer, new Load(Argument(0), 64)), new Branch(0x1c, new Compare(Cond.Eq, x, Expr.C(0, 64)), 0x20, 0x30)] };
+            var (yes, no) = (new Block(0x20) { End = 0x30, Statements = [new Define(0x20, left, Plus(start, Plus(Times(x, stride), 8))), new Jump(0x24, 0x40)] }, new Block(0x30) { End = 0x40, Statements = [new Define(0x30, right, Plus(start, 8)), new Jump(0x34, 0x40)] });
+            var join = new Block(0x40) { End = 0x50, Statements = [new Phi(0x40, merged, [left, right]), new Store(0x44, new Use(merged, 64), Expr.C(0, 64)), new Return(0x48)] };
+            MachineFunction.AddEdge(head, yes); MachineFunction.AddEdge(head, no); MachineFunction.AddEdge(yes, join); MachineFunction.AddEdge(no, join);
+            var (values, oracle, _, _) = Analyze(f, items, [head, yes, no, join]);
+            return oracle.TypeOf(values.Operands(join.Statements[1])[0]);
+        }
+        check.True(Merged(32) is ByRefRef { Element: var labelled } && labelled == f.Object && Merged(8) is not ByRefRef, "两路元素地址合流之后是同一个字段的引用，步长不符时不是");
+
+        // 写出：引用经 Value 取得，再按下标步进；字段本身声明成 IntPtr，不能当引用用。
+        var loaded = new Variable(Storage.Gpr(10), 1);
+        var (built, builtOracle, body, method) = Analyze(f, items, new Define(0x10, pointer, new Load(Argument(0), 64)), new Define(0x14, loaded, new Load(Plus(start, Plus(Times(x, 32), 16)), 64)));
+        body.EntryBlock.Statements[^1] = new Return(0xf0) { Pieces = [new(0, new Use(loaded, 64))] };
+        var facts = f.BuildFacts([]);
+        var environment = new MethodEnvironment(method, facts.Abi.Machine(method, out _)!, new CallShapes(facts, facts.Abi, (_, _) => false));
+        built = ValueModel.Build(body, environment);
+        builtOracle = new TypeOracle(f.Types, facts, method, environment.Shape, built);
+        var analysis = new MethodAnalysis(method, 0, environment.Signature, body, new(), new([]), built) { Environment = environment };
+        var evidence = new InlineEvidence(f.Types, method, _ => null);
+        var lowered = BodyBuilder.Build(analysis, builtOracle, new TypeUseAnalysis(analysis, builtOracle).Run(), evidence, new InlineProof(f.Types, method, _ => null, evidence));
+        var read = lowered.Body?.Blocks.SelectMany(b => b.Statements).SelectMany(ManagedValues.Of).SelectMany(ManagedValues.Walk).OfType<FieldValue>().FirstOrDefault(v => v.Field.Field.Name == "Low");
+        check.True(read is { Receiver: IndirectValue { Type: var target, Address: PointerOffsetValue { Pointer: FieldValue { Type: ByRefRef { Element: var held }, Accessor.Method.Method.Name: "get_Value" }, Offset: BinaryValue { Op: BinOp.Mul } } } }
+            && target == itemType && held == itemType, "读取元素的字段写成经 Value 取得的引用加下标步长");
     }
 }
