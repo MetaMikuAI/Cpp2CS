@@ -49,6 +49,12 @@ internal static class AssemblyReachChecks
             "下层程序集的方法不调用上层的同址方法；剩下一个也仍是折叠的候选，照样要核对");
         check.True(Candidates(Open(highCaller), folded, out _).Length == 4, "反例：上层的方法沿引用到得了的都留下，包括隔一层的");
         check.True(Candidates(Open(lowCaller), single, out var none).Length == 0 && none is { Signature: null, TargetProblem: not null }, "只登记了引用不到的方法时没有候选，留洞并写明原因");
+        check.True(!Named("Middle.dll").CanReach(Named("High.dll")), "下层引用不到上层");
+        Named("Low.dll").References = null;
+        Named("Middle.dll").References = [Named("Low.dll")];
+        check.True(Named("Middle.dll").CanReach(Named("High.dll")) && Candidates(Open(lowCaller), folded, out _).Length == 4, "反例：沿途有一个程序集没有引用信息时，不断定引用不到");
+        Named("Low.dll").References = [Named("mscorlib.dll")];
+        Named("Middle.dll").References = [Named("Low.dll")];
         // 恢复泛型定义时调用方的实参是开放的类型参数，真正的类型在入口的布局见证里。
         MethodRef Bound(TypeRef witness) => MethodRef.Open(genericCaller) is var open ? open with { TypeArguments = [((GenericParameterRef)open.TypeArguments[0]) with { Binding = new(NativeBindingKind.Aggregate, witness) }] } : open;
         foreach (var (form, instance) in new (string, Func<TypeRef, MethodRef>)[] { ("闭合的实例", t => Open(genericCaller, t)), ("开放的定义", Bound) })

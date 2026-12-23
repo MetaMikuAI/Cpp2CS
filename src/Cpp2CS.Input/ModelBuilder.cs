@@ -435,6 +435,13 @@ namespace Cpp2CS.Input
                 var definition = metadata.assemblyDefs[metadata.imageDefs[i].assemblyIndex];
                 assemblies[i].References = Enumerable.Range(definition.referencedAssemblyStart, definition.referencedAssemblyCount).Select(r => byAssembly[references[r]]).ToArray();
             }
+            // 每个程序集都用得到核心库。沿引用到不了核心库，说明引用表不全：转发用的程序集被裁掉了，或者生成的程序集没有登记引用。当作没有这项信息。
+            if (assemblies.FirstOrDefault(a => a.Types.Any(t => t.FullName == "System.Object")) is { } core)
+            {
+                var incomplete = assemblies.Where(a => !a.CanReach(core)).ToHashSet();
+                // 全部重新设一遍：刚才算过的可达集合不再成立。
+                foreach (var assembly in assemblies) assembly.References = incomplete.Contains(assembly) ? null : assembly.References;
+            }
         }
 
         /// <summary>
