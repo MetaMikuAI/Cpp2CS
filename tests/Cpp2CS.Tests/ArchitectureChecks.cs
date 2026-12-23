@@ -1066,6 +1066,11 @@ internal static class ArchitectureChecks
         var open = new GenericParameterRef("T", true, 0) { Binding = new(NativeBindingKind.Scalar, types.Int32, 0) };
         check.True(Validate(new ConstantValue(0, open, 32)) is null && Validate(new ConstantValue(1, open, 32)) is { Kind: EmissionProblemKind.Unsupported },
             "类型是 T 的常量只写得出 default(T)，别的数不能写成它");
+        var (one, none, argument) = (new ConstantValue(1, open, 32), new ConstantValue(0, open, 32), new ArgumentValue(0, open, 32));
+        check.True(Validate(new ComparisonValue(Cond.Eq, argument, one, types.Boolean)) is not null, "与 T 类型的非零常量比较，同样写不出");
+        check.True(Validate(new ConversionValue(ConvKind.Bitcast, one, types.Int32, 32)) is not null, "从 T 类型的非零常量转换，同样写不出");
+        check.True(Validate(new ChoiceValue(new ComparisonValue(Cond.Eq, integer, integer, types.Boolean), one, none, open, 32)) is not null, "选出来的一边是 T 类型的非零常量，同样写不出");
+        check.True(new BodyValidation(types, EmissionPolicy.Recovered, method).Check(new(method, [new(0, [new ManagedJump(0, new ManagedEdge(1, [new ManagedCopy(new LocalValue(new Variable(Storage.Temp(1), 1), open, 32), one)]))]), new(1, [new ManagedReturn(1, null)])]), true) is not null, "边上复制 T 类型的非零常量，同样写不出");
         var narrow = new ConstantValue(1, types.UInt16, 16);
         check.True(Validate(new BinaryValue(BinOp.MulHighU, narrow, narrow, types.UInt16, 16)) is
             { Kind: EmissionProblemKind.Unsupported }, "高位乘法不能按 16 位展开");
