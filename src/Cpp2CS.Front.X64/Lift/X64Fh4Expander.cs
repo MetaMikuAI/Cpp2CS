@@ -89,6 +89,11 @@ internal sealed class PeExceptionContract : IExceptionContract, IExceptionCfgExp
 
     public void ExpandExceptions(MachineFunction function, CfgBuilder cfg, IFunctionFacts facts, ICallModel calls) =>
         X64Fh4Expander.Expand(table, image, convention, function, cfg, facts, calls);
+
+    public IReadOnlyList<(ulong Handler, ulong[] Continuations)>? Catches(CodeFunction function) =>
+        !HasExceptions(function) ? []
+        : table.RootsByStart.TryGetValue(function.Start, out var root) && root.Fh4 is { } fh4
+            ? [.. fh4.Tries.SelectMany(t => t.Handlers).Select(h => (h.EntryVa, h.Continuations))] : null;
 }
 
 internal sealed class X64Fh4Expander

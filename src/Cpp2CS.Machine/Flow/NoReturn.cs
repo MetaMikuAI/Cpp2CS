@@ -132,6 +132,10 @@ public sealed class NoReturnOracle(IMachine machine, ICodeMap functions)
             return null;
         }
 
+        // 异常表不列落地块的平台：处理体是另外的片段，做完回到本函数里的接续地址。哪次调用能抛到哪个处理体不细分，任何一次调用都可能到达。
+        var catches = machine.Exceptions is IExceptionCfgExpander expander ? expander.Catches(range) : [];
+        var caught = false;
+
         var seen = new HashSet<ulong>();
         var ready = new Stack<ulong>();
         // 等待判定的调用：(调用之后的地址, 被调用者)；尾调用的“之后”为 null
@@ -178,6 +182,16 @@ public sealed class NoReturnOracle(IMachine machine, ICodeMap functions)
                         break;
                     case Call call:
                         if (PadAt(address) is { } pad) ready.Push(pad);
+                        if (!caught)
+                        {
+                            caught = true;
+                            if (catches is null) return true;
+                            foreach (var (handler, continuations) in catches)
+                            {
+                                if (continuations.Length == 0 || !continuations.All(InRange)) deferred.Enqueue((null, handler));
+                                foreach (var continuation in continuations.Where(InRange)) deferred.Enqueue((continuation, handler));
+                            }
+                        }
                         if (call is { Kind: CallKind.Direct, Target: Const callee })
                             deferred.Enqueue((InRange(next) ? next : null, callee.Value));
                         else if (call.Kind == CallKind.Indirect && IsNoReturnImportSlot(call.Target))

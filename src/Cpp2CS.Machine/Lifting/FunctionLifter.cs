@@ -133,7 +133,7 @@ public sealed class FunctionLifter
             || facts.HelperKindAt(target) is not HelperKind.Unknown
             || knownCalls.Signature(target) is not null
             || facts.Code.At(target) is not { Size: <= SmallHelperBytes } range || range.Start != target
-            || facts.Exceptions.RegionsOf(range).Length != 0
+            || facts.Exceptions.HasExceptions(range)
             || facts.SharedFieldTemplateWidth(target) != 0) return false;
         if (Machine.HasGlobalDataReference(range.Start, range.End)) return false;
 
@@ -177,7 +177,7 @@ public sealed class FunctionLifter
             if (facts.Code.RegionOf(target) is not (CodeRegion.Managed or CodeRegion.Runtime) || facts.IsInternalCallImplementation(target)
                 || facts.HelperKindAt(target) is not HelperKind.Unknown || knownCalls.Signature(target) is not null
                 || facts.Code.At(target) is not { Size: <= InvokerHelperBytes } range || range.Start != target
-                || facts.Exceptions.RegionsOf(range).Length != 0
+                || facts.Exceptions.HasExceptions(range)
                 || facts.SharedFieldTemplateWidth(target) != 0) return false;
             if (Machine.HasGlobalDataReference(range.Start, range.End)) return false;
             var inner = cfg.Build(target);

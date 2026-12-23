@@ -14,7 +14,7 @@ using Cpp2CS.Runtime;
 namespace Cpp2CS.Tests;
 
 /// <summary>Windows x64 PE64 异常表解码、所有权隔离的 FH4 展开与栈 wrapper 抛出的正反例。</summary>
-internal static class Win64ExceptionChecks
+internal static partial class Win64ExceptionChecks
 {
     private const ulong ImageBase = 0x180000000UL;
     private const uint TextRva = 0x1000;
@@ -58,6 +58,7 @@ internal static class Win64ExceptionChecks
 
     public static void Run(Assertions check)
     {
+        NoReturnThroughCatch(check);
         CheckMethodInfoConsumer(check);
         CheckPeTableDecodeAndClassification(check);
         CheckUnwindPrologAllocContracts(check);
