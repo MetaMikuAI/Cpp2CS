@@ -23,8 +23,35 @@ internal sealed partial class BodyBuilder
                 && oracle.Parameter(cell.Space.Argument) is { } paramType
                 && local.Type.Equals(paramType))
                 argumentCopyLocals.TryAdd(cell.Space.Argument, local);
+            // 经栈传进来的实参，它自己的那个槽就是形参的存储：进入时已经有内容。
+            else if (analysis.Environment.StackArgument(cell) is { } incoming && oracle.Parameter(incoming) is { } passed && local.Type.Equals(passed))
+                stackArgumentLocals.TryAdd(incoming, local);
         }
         return local;
+    }
+
+    /// <summary>从入口起，有路径在整个赋值之前就用到 variable：读它，或者取它的地址。异常可能从块里任何一处离开。</summary>
+    private static bool UsedOnEntry(IReadOnlyList<ManagedBlock> blocks, IReadOnlyList<ManagedRegion> regions, Variable variable)
+    {
+        var byAddress = blocks.ToDictionary(b => b.Address);
+        var pending = new Stack<ulong>([blocks[0].Address]);
+        var seen = new HashSet<ulong>();
+        bool Uses(IEnumerable<ManagedValue> values) => values.SelectMany(ManagedValues.Walk).Any(v => v is LocalValue local && local.Variable.Equals(variable));
+        while (pending.TryPop(out var at))
+        {
+            if (!seen.Add(at) || !byAddress.TryGetValue(at, out var block)) continue;
+            foreach (var region in regions.Where(r => r.Try.Contains(at))) pending.Push(region.HandlerEntry);
+            var assigned = false;
+            foreach (var statement in block.Statements)
+            {
+                if (Uses(statement is ManagedAssignment a ? [a.Value] : ManagedValues.Of(statement)) || Uses(ManagedValues.CopiedValues(statement))) return true;
+                if (statement is ManagedAssignment { Target: var target } && target.Variable.Equals(variable) || statement is ManagedCall { Result: { } result } && result.Variable.Equals(variable)) { assigned = true; break; }
+                foreach (var edge in ManagedValues.Edges(statement))
+                    if (!edge.Copies.Any(c => c.Target.Variable.Equals(variable))) pending.Push(edge.Target);
+            }
+            if (assigned) continue;
+        }
+        return false;
     }
 
     private LocalValue NewLocal(TypeRef type) => new(new Variable(Storage.Temp(1000 + nextLocal++), 1), type, Width(type));
@@ -204,7 +231,8 @@ internal sealed partial class BodyBuilder
         {
             var last = i == path.Count - 1;
             var type = FieldType(path[i], last ? leaf : null);
-            if (store && !last && !fields.Accessible(path[i], value.Type))
+            // 中间是引用时取出来就行，写的是它指的对象：不可访问也有 getter 可以代替。中间是值类型才需要它的地址。
+            if (store && !last && types.Kind(type) == TypeKind.Struct && !fields.Accessible(path[i], value.Type))
             {
                 var reason = $"内存 写入经过不可访问的值类型字段 {path[i].Field.Name}";
                 if (path[i].Field.Owner.Assembly != analysis.Method.Method.Owner.Assembly

@@ -8,6 +8,7 @@ using Cpp2CS.Recovery.Calls;
 using Cpp2CS.Recovery.Effects;
 using Cpp2CS.Recovery.Inlining;
 using Cpp2CS.Recovery.Lowering;
+using Cpp2CS.Recovery.Memory;
 using Cpp2CS.Recovery.Typing;
 using Cpp2CS.Recovery.Values;
 
@@ -38,6 +39,67 @@ internal static class LocationChecks
         SearchedCursor(check);
         StringData(check);
         ChosenPlace(check);
+        WrappedReference(check);
+        StackParameters(check);
+    }
+
+    /// <summary>写入经过不可访问的字段：字段是引用时取出来直接写它指的对象；是结构体时读出副本、改完再写回去。</summary>
+    private static void WrappedReference(Assertions check)
+    {
+        // Builder 只有一个私有字段，整个值就是它；native 往它指的对象、或对象里的结构体写一个成员。
+        string Written(bool wrapped, bool writable)
+        {
+            var f = new FoldedCallChecks.Fixture();
+            var node = f.AddType("Tests.dll", "Node", TypeAttributes.Public);
+            node.Size = 16;
+            node.Fields = [Member(node, 0, f.Int64, 0), Member(node, 1, f.Int64, 8)];
+            var pair = f.AddType("Tests.dll", "Pair", TypeAttributes.Public, valueType: true);
+            pair.Size = 16;
+            pair.Fields = [Member(pair, 0, f.Int64, 0), Member(pair, 1, f.Int64, 8)];
+            var holder = f.AddType("Tests.dll", "Holder", TypeAttributes.Public, valueType: wrapped);
+            holder.Size = wrapped ? 8 : 16;
+            var held = new FieldDef { Index = 0, Owner = holder, Name = "held", Type = new DefinitionRef(wrapped ? node : pair, []), Attributes = FieldAttributes.Private, Offset = 0 };
+            holder.Fields = [held];
+            var self = new DefinitionRef(holder, []);
+            var (getter, setter) = (f.AddMethod(holder, "get_Held", MethodAttributes.Public, held.Type, 0x06000950), f.AddMethod(holder, "set_Held", MethodAttributes.Public, f.Void, 0x06000951, f.Param("value", held.Type)));
+            var caller = f.AddMethod(f.AddType("Tests.dll", "Host", TypeAttributes.Public), "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000952, f.Param("holder", self), f.Param("x", f.Int64));
+            var width = f.Types.ValueWidth(held.Type);
+            var field = new FieldValue(new ArgumentValue(-1, wrapped ? new ByRefRef(self) : self, 64), new FieldRef(held, self), held.Type, width);
+            MethodRecoveryResult? Accessor(MethodRef method) => method.Method == getter ? new(method, 0x100, new(method, [new(0, [new ManagedReturn(0, field)])]), [])
+                : method.Method == setter && writable ? new(method, 0x200, new(method, [new(0, [new ManagedStore(0, field, new ArgumentValue(0, held.Type, width)), new ManagedReturn(1, null)])]), []) : null;
+            var (blocks, holes) = Lowered(f, caller, [new Block(0) { End = 0x100, Statements = [new Store(0x10, Plus(Argument(0), 0x18), Argument(1)), new Return(0xf0)] }], template: Accessor);
+            return $"{holes}：" + string.Join("；", blocks.SelectMany(b => b.Statements).Select(s => s switch
+            {
+                ManagedStore { Target: FieldValue { Field.Field.Name: var name, Receiver: var from } } => $"{(from is FieldValue { Field.Field.Name: var through, Accessor.Write: false } ? $"{through}." : from is AddressValue { Target: LocalValue } ? "副本." : "")}{name}=",
+                ManagedAssignment { Value: FieldValue { Field.Field.Name: var read } } => $"副本={read}",
+                ManagedReturn => "返回", _ => s.GetType().Name,
+            }));
+        }
+        check.Equal("0：held.F1=；返回", Written(true, true), "引用取出来直接写它的字段，不必写回去");
+        check.Equal("0：held.F1=；返回", Written(true, false), "只要取得到引用就行，不要求能写回去");
+        check.Equal("0：副本=held；副本.F1=；held=；返回", Written(false, true), "反例：结构体改的是副本，要写回去");
+    }
+
+    /// <summary>经栈传进来的形参取过地址：它的槽写成局部，进入时就有实参的内容。</summary>
+    private static void StackParameters(Assertions check)
+    {
+        // 第十个形参在栈上。before：取地址之前做什么。
+        string Entered(params Stmt[] before)
+        {
+            var f = new FoldedCallChecks.Fixture();
+            var host = f.AddType("Tests.dll", "Host", TypeAttributes.Public);
+            var callee = f.AddMethod(host, "Take", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000980, f.Param("place", new ByRefRef(f.Int64)));
+            var caller = f.AddMethod(host, "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000981, [.. Enumerable.Range(0, 10).Select(i => f.Param($"a{i}", f.Int64))]);
+            var take = new Call(0x40, CallKind.Direct, Expr.C(0x5000, 64)) { Resolved = new(callee, [], []), Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [new FrameAddress(8), Expr.C(0, 64)] };
+            var (blocks, holes) = Lowered(f, caller, [new Block(0) { End = 0x100, Statements = [.. before, take, new Return(0xf0)] }], cells: [new Cell(0, LocalSpace.Frame, 8, 8, "调用实参")]);
+            return $"{holes}：" + string.Join("；", blocks.SelectMany(b => b.Statements).Select(s => s switch
+            {
+                ManagedAssignment { Value: ArgumentValue { Index: var index } } => $"局部=实参{index}", ManagedAssignment { Value: ConstantValue { Bits: var bits } } => $"局部={bits}",
+                ManagedCall { Invocation.Arguments: [AddressValue { Target: LocalValue }] } => "传地址", ManagedReturn => "返回", _ => s.GetType().Name,
+            }));
+        }
+        check.Equal("0：局部=实参9；传地址；返回", Entered(), "槽里进来时是第十个实参");
+        check.Equal("0：局部=7；传地址；返回", Entered(new Store(0x10, new FrameAddress(8), Expr.C(7, 64))), "反例：先整个写过，不用取实参的值");
     }
 
     /// <summary>按条件选出两个位置之一再写入：选的是引用，只写一次。</summary>
@@ -391,16 +453,16 @@ internal static class LocationChecks
     internal static (ManagedStatement[] Statements, int Holes) Lowered(FoldedCallChecks.Fixture f, MethodDef caller, params Stmt[] statements) =>
         Lowered(f, caller, [new Block(0) { End = 0x100, Statements = [.. statements, new Return(0xf0)] }]) is var (blocks, holes) ? ([.. blocks.SelectMany(b => b.Statements)], holes) : default;
 
-    internal static (IReadOnlyList<ManagedBlock> Blocks, int Holes) Lowered(FoldedCallChecks.Fixture f, MethodDef caller, Block[] blocks)
+    internal static (IReadOnlyList<ManagedBlock> Blocks, int Holes) Lowered(FoldedCallChecks.Fixture f, MethodDef caller, Block[] blocks, Func<MethodRef, MethodRecoveryResult?>? template = null, Cell[]? cells = null)
     {
         var function = new MachineFunction { Entry = 0, Range = new(0, 0x100, CodeRegion.Managed, default), Blocks = [.. blocks] };
         function.Renumber();
         var facts = f.BuildFacts([]);
         var method = new MethodRef(caller, [], []);
         var signature = facts.Abi.Machine(method, out _)!;
-        var environment = new MethodEnvironment(method, signature, new CallShapes(facts, facts.Abi, (_, _) => false)) { Layout = new([]) };
+        var environment = new MethodEnvironment(method, signature, new CallShapes(facts, facts.Abi, (_, _) => false)) { Layout = new(cells ?? []) };
         var analysis = new MethodAnalysis(method, 0, signature, function, new(), environment.Layout, ValueModel.Build(function, environment)) { Environment = environment };
-        var lowered = MethodDecompiler.Lower(analysis, f.Types, facts, _ => null, _ => null);
+        var lowered = MethodDecompiler.Lower(analysis, f.Types, facts, template ?? (_ => null), template ?? (_ => null));
         return (lowered.Body?.Blocks ?? [], lowered.Holes.Count);
     }
 

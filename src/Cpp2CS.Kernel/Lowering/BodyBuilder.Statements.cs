@@ -309,6 +309,7 @@ internal sealed partial class BodyBuilder
         for (var i = 0; i + 1 < place.Path.Count; i++)
         {
             var type = FieldType(place.Path[i], null);
+            if (types.Kind(type) != TypeKind.Struct) continue;
             var holder = place with { Path = place.Path.Take(i + 1).ToArray(), Type = type };
             if (LocationValue(holder, address) is not FieldValue { Pending: not null } read) continue;
             if (LocationValue(holder, address, store: true) is not FieldValue { Pending: not null } written

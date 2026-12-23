@@ -26,6 +26,8 @@ internal sealed partial class BodyBuilder
     private readonly ValueModel values;
     private readonly Dictionary<Sym, LocalValue> locals = [];
     private readonly Dictionary<int, LocalValue> argumentCopyLocals = [];
+    /// <summary>经栈传进来的实参自己的槽，方法里取过它的地址，写成局部。</summary>
+    private readonly Dictionary<int, LocalValue> stackArgumentLocals = [];
     private readonly HashSet<ReadSym> materialized = [];
     private readonly HashSet<PhiSym> phis = [];
     private readonly List<RecoveryHole> holes = [];
@@ -226,9 +228,14 @@ internal sealed partial class BodyBuilder
             .OfType<LocalValue>().Select(l => l.Variable).ToHashSet();
         foreach (var block in blocks)
             ((List<ManagedStatement>)block.Statements).RemoveAll(s => omissibleReads.Contains(s) && s is ManagedAssignment a && !readLocals.Contains(a.Target.Variable));
-        if (argumentCopyLocals.Count > 0 && blocks.Count > 0)
+        var managedRegions = regions.Where(r => reachable.Contains(r.Pad) && r.Try.Any(reachable.Contains)).Select(r => new ManagedRegion(
+            r.Try.Where(reachable.Contains).Select(b => b.Start).ToArray(), r.Pad.Start, r.Handler.Where(reachable.Contains).Select(b => b.Start).ToArray(),
+            r.BeginCatch is { } begin ? exceptions[begin] : null, r.IsCatch ? ManagedRegionKind.Catch : ManagedRegionKind.Fault)).ToArray();
+        // 编译器也会拿这个槽另作他用；先写后读的不用从形参取初值。
+        var entering = argumentCopyLocals.Concat(blocks.Count == 0 ? [] : stackArgumentLocals.Where(p => UsedOnEntry(blocks, managedRegions, p.Value.Variable))).ToArray();
+        if (entering.Length > 0 && blocks.Count > 0)
         {
-            var initCopies = argumentCopyLocals.OrderBy(p => p.Key)
+            var initCopies = entering.OrderBy(p => p.Key)
                 .Select(p => (ManagedStatement)new ManagedAssignment(analysis.Function.Entry, p.Value,
                     new ArgumentValue(p.Key, p.Value.Type, Width(p.Value.Type))))
                 .ToList();
@@ -253,9 +260,6 @@ internal sealed partial class BodyBuilder
                     if (SynthesizedSelfTarget(value) is { } target)
                         holes.Add(new RecoveryHole(statement.Address, $"合成调用 {target} 指向当前方法"));
             }
-        var managedRegions = regions.Where(r => reachable.Contains(r.Pad) && r.Try.Any(reachable.Contains)).Select(r => new ManagedRegion(
-            r.Try.Where(reachable.Contains).Select(b => b.Start).ToArray(), r.Pad.Start, r.Handler.Where(reachable.Contains).Select(b => b.Start).ToArray(),
-            r.BeginCatch is { } begin ? exceptions[begin] : null, r.IsCatch ? ManagedRegionKind.Catch : ManagedRegionKind.Fault)).ToArray();
         var loweredBody = new ManagedBody(analysis.Method, blocks) { Regions = managedRegions, Trace = analysis.Trace };
         analysis.Trace?.Managed("lower", loweredBody);
         if (sites is not null && managedRegions.Length > 0 && holes.Count == 0 && LocalDefinitions.Check(loweredBody) is not null)

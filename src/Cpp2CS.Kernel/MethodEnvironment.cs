@@ -158,6 +158,15 @@ internal sealed class MethodEnvironment(MethodRef method, MachineSignature signa
         && abi.Kind(value.Type) == ValueKind.Struct
         && value.Pieces.Length > 0 && value.Pieces.All(p => p.Register.Bank == Bank.Stack);
 
+    /// <summary>单元恰好是哪个按值经栈传入的实参的槽；不是时为 null。</summary>
+    public int? StackArgument(Cell cell)
+    {
+        if (cell.Space != LocalSpace.Frame) return null;
+        var incomingBase = shapes.Convention.IncomingStackArgumentOffset(shapes.Facts.Abi.DataLayout);
+        return signature.Arguments.Where(v => v is { Transfer: Transfer.Value, Pieces: [{ Offset: 0, Register: { Bank: Bank.Stack, Index: var at } }] } && incomingBase + at == cell.Start && cell.Size <= v.Size)
+            .Select(v => (int?)v.Index).FirstOrDefault();
+    }
+
     /// <summary>单元的入口内容：栈传入的实参、实参副本的对应字节，其余未定义。</summary>
     private Sym Initial(SymTable syms, Cell cell)
     {
