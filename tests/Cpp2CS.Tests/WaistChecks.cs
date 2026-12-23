@@ -56,6 +56,8 @@ internal static class WaistChecks
         Same(check, "循环左移五位", "89f8c1c005", [0x13806c00], "ZeroExtend64((arg0.32 Ror 0x1b))");
         check.Equal("3 间接调用的目标不是变量", Shapes(Calls(new Load(new Binary(BinOp.Add, x, Expr.C(8, 64), 64), 64))), "核对腰：间接调用的目标不是变量");
         check.Equal("", Shapes(Calls(x)), "核对腰，合规的不报：间接调用的目标是变量");
+        check.Equal("", Shapes(Calls(new Load(Expr.C(0x1000, 64), 64))), "核对腰，合规的不报：目标是导入槽");
+        check.True(Lifted("488b07ff5020").Blocks[0].Statements.OfType<Call>().Single().Target is Use, "间接调用的目标（x64）：先读出来，再经变量调用");
         Block Partial(Expr use) => new(0) { Statements = [new Define(0, wide, new Insert(new Use(new(Storage.Vec(2), 0), 128), w, 0)), new Return(4) { Value = use }] };
         check.Equal("2 部分写带着没有人读的位", Shapes(Partial(new Use(wide, 32))), "核对腰：高位没有人读的部分写");
         check.Equal("", Shapes(Partial(new Use(wide, 128))), "核对腰，合规的不报：高位有人读的部分写");
