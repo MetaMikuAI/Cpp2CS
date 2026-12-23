@@ -17,6 +17,10 @@ internal sealed class IdiomState(IdiomRewriter owner, MachineFunction function, 
     internal readonly Dictionary<Variable, MethodRef> genericVirtual = new();
     /// <summary>守卫之外的 InitMetadata 调用及其结果代表的槽符号或选择；Calls 之后替换为定义（或删除）。</summary>
     internal readonly List<(Call Call, Expr Value, ulong[] Slots)> lazyValues = [];
+    /// <summary>命中一臂取的一定是别的槽或别的对象的接口查找，以结果作标识。后面的规则会改写命中一臂，之后不再重新考虑。</summary>
+    internal readonly HashSet<Variable> strayLookups = [];
+    /// <summary>已经折成直接调用的函数指针缓存槽。另一臂还在读这个槽时，解析和写回要等那一臂删去之后才能去掉。</summary>
+    internal readonly HashSet<ulong> resolvedSlots = [];
     /// <summary>元数据槽地址 φ 改写出的槽符号 φ 变量 → 合并的槽位。</summary>
     internal readonly Dictionary<Variable, UsageSlot[]> slotValuePhis = new();
     internal NameSupply? Names;

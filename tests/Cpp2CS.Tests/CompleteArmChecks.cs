@@ -201,7 +201,8 @@ internal static class CompleteArmChecks
         // 元数据初始化的返回值留在寄存器里，被签名未知的调用带着。
         var leftover = new Variable(Storage.Gpr(0), 7);
         var carried = Graph((0, [If(new Load(flag, 8), 0x20, 0x10)]), (0x10, [Metadata() with { Results = [Storage.Gpr(0)], Defines = [leftover] }, Set(),
-            new Call(0x14, CallKind.Indirect, new Load(Self, 64)) { Arguments = [new Use(leftover, 64)], Sources = [Storage.Gpr(0)] }, new Return(0x16)]), (0x20, [new Return(0x20)]));
+            new Call(0x14, CallKind.Indirect, new Load(Self, 64)) { Arguments = [new Use(leftover, 64)], Sources = [Storage.Gpr(0)] }, new Return(0x16)]),
+            (0x20, [new Call(0x20, CallKind.Indirect, new Load(Self, 64)) { Arguments = [new Use(new Variable(Storage.Gpr(0), 0), 64)], Sources = [Storage.Gpr(0)] }, new Return(0x22)]));
         var carrying = State(carried);
         check.True(carrying.CompleteArms(), "完整臂 初始化的返回值只被签名未知的调用带着");
         carrying.Cleanup();
@@ -209,6 +210,58 @@ internal static class CompleteArmChecks
         // 字段恰好在 MethodInfo.rgctx 的偏移处：普通判空不记拒绝。
         var ordinary = State(Graph((0, [If(new Load(Field(Self, layout.MethodRgctxData), 64), 0x20, 0x10)]), (0x10, [new Call(0x10, CallKind.Direct, Expr.C(0x9000, 64)), new Jump(0x11, 0x20)]), (0x20, [new Return(0x20)])));
         check.True(!ordinary.CompleteArms() && ordinary.Result.Rejections.Count == 0, "普通字段的判空不记完整臂的拒绝");
+
+        // 类构造运行静态构造函数：标志已知为 1 的入边，之前必须做过同一个类的初始化。
+        var (known, chosen, some) = (T(20), T(21), new Use(new Variable(Storage.Gpr(1), 0), 1));
+        Block Block(MachineFunction function, ulong at) => function.Blocks.Single(b => b.Start == at);
+        MachineFunction Entered(ulong constant, params Stmt[] earlier) => Graph((0, [new Branch(0, some, 0x10, 0x18)]), (0x10, [new Define(0x10, T(22), Ready(type)), new Jump(0x11, 0x20)]),
+            (0x18, [.. earlier, new Define(0x19, known, Expr.C(constant, 32)), new Jump(0x1a, 0x20)]), (0x20, [new Phi(0x20, chosen, [T(22), known]), If(new Use(chosen, 32), 0x40, 0x30)]),
+            (0x30, [Construct(type, 0x30), new Jump(0x34, 0x40)]), (0x40, [new Return(0x40)]));
+        Kept("类构造：另一条入边标志已知，之前没有做过初始化", Entered(1), false);
+        Kept("类构造：另一条入边标志已知，之前做过同一个类的初始化", Entered(1, Construct(type, 0x18)), true);
+        Kept("类构造：另一条入边标志已知，之前做的是别的类的初始化", Entered(1, Construct(unrelated, 0x18)), false);
+        Kept("类构造：另一条入边标志已知为 0，本来就要初始化", Entered(0), true);
+        MachineFunction Again(bool thrown)
+        {
+            var graph = Graph((0, [new Define(0, T(22), Ready(type)), new Jump(1, 0x20)]), (0x20, [new Phi(0x20, chosen, [T(22), known]), If(new Use(chosen, 32), 0x40, 0x30)]),
+                (0x30, [Construct(type, 0x30), new Jump(0x34, 0x40)]), (0x40, [new Branch(0x41, some, 0x50, 0x48)]),
+                (0x48, [new Define(0x48, known, Expr.C(1, 32)), new Jump(0x49, 0x20)]), (0x50, [new Return(0x50)]));
+            if (!thrown) return graph;
+            // 只有初始化抛出时才绕回来。
+            var (leaving, pad) = (Block(graph, 0x40), Block(graph, 0x48));
+            pad.IsLandingPad = true;
+            MachineFunction.AttachHandler(Block(graph, 0x30), pad);
+            leaving.Statements[^1] = new Jump(0x41, 0x50);
+            MachineFunction.RemoveEdge(leaving, pad);
+            graph.Renumber();
+            return graph;
+        }
+        Kept("类构造：循环的回边上标志已知，每次都先经过守卫", Again(false), true);
+        Kept("类构造：初始化抛出之后绕回来，标志却当作已知", Again(true), false);
+
+        // 汇合之前的效果只放过认识的无效果语句，对应的调用与返回也要对得上。
+        foreach (var (name, extra) in new (string, Stmt)[]
+        {
+            ("带内存序的写入", new OrderedAccess(0x15, Field(Self, 0x18), 32, MemoryOrder.Release, Expr.C(1, 32), null)), ("屏障", new Fence(0x15, default, "dmb")),
+            ("陷阱", new Trap(0x15, "brk")), ("不认识的指令", new Opaque(0x15, "?")),
+        })
+            Kept($"初始化一臂到汇合处之前多一处{name}", Graph((0, [If(Ready(type), 0x20, 0x10)]), (0x10, [Construct(type), extra, new Jump(0x18, 0x20)]), (0x20, [new Return(0x20)])), false);
+        MachineFunction Twice(Expr fast, Expr complete, bool leaving) => Graph((0, [If(Ready(type), 0x20, 0x10)]),
+            (0x10, [Construct(type), .. leaving ? [] : new Stmt[] { Passing(0x15, complete) }, leaving ? new Return(0x18) { Pieces = [new(0, complete)] } : new Return(0x18)]),
+            (0x20, [.. leaving ? [] : new Stmt[] { Passing(0x20, fast) }, leaving ? new Return(0x28) { Pieces = [new(0, fast)] } : new Return(0x28)]));
+        Call Passing(ulong at, Expr value) => new(at, CallKind.Indirect, new Load(Self, 64)) { Arguments = [value], Sources = [Storage.Gpr(0)] };
+        var (one, other) = (new Use(new Variable(Storage.Gpr(2), 0), 64), new Use(new Variable(Storage.Gpr(3), 0), 64));
+        foreach (var leaving in new[] { false, true })
+        {
+            var name = leaving ? "返回值" : "实参";
+            Kept($"两臂各自走到函数结束，{name}相同", Twice(one, one, leaving), true);
+            Kept($"两臂各自走到函数结束，{name}是不同的入参", Twice(one, other, leaving), false);
+            Kept($"两臂各自走到函数结束，{name}是不同的常量", Twice(Expr.C(1, 64), Expr.C(2, 64), leaving), false);
+            Kept($"两臂各自走到函数结束，{name}是同一个对象的不同字段", Twice(new Load(Field(one, 8), 64), new Load(Field(one, 16), 64), leaving), false);
+            Kept($"两臂各自走到函数结束，初始化一臂的{name}说不准", Twice(one, new Unknown("被调用破坏", 64), leaving), true);
+        }
+
+        Kept("初始化是函数末尾的尾调用，另一臂直接返回", Graph((0, [If(Ready(type), 0x20, 0x10)]), (0x10, [Construct(type) with { Kind = CallKind.Tail }]), (0x20, [new Return(0x20)])), true);
 
         // 初始化抛出时没有完成：标志在正常返回之后已知，在异常处理里仍未知。
         var (seen, caught) = (new Variable(Storage.Gpr(10), 1), new Variable(Storage.Gpr(11), 1));

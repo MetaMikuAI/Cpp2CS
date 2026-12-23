@@ -177,6 +177,7 @@ internal static class ExternCallChecks
         InternalCallDeclarationCases(check, fixture);
         InternalCallWrapperCases(check, fixture);
         InternalCallRejectCases(check, fixture);
+        WholeTable(check, fixture);
         InternalCallNameSpelling(check, fixture);
         PlatformInvokeCases(check, fixture);
         EnumeratedUnbox(check, fixture);
@@ -375,6 +376,52 @@ internal static class ExternCallChecks
             new Call(0x14b, CallKind.Indirect, new Load(Expr.C(CacheSlot, 64), 64)) { Arguments = [Expr.C(7, 64)], Sources = [Storage.Gpr(0)], Results = [Storage.Gpr(0)], Defines = [other] }]);
         check.True(twiceState.Extern() && twiceState.function.Blocks.SelectMany(b => b.Statements).OfType<Call>().All(c => c.Resolved is not null)
             && !twiceState.function.Blocks.SelectMany(b => b.Statements).Any(s => s is Store), "同一个缓存槽填两次时两处调用都折回，解析和写缓存都去掉");
+    }
+
+    /// <summary>
+    /// 走整张规则表：折成直接调用的规则排在删快路径之前，第一轮先折慢臂，快臂还在读缓存槽；快臂删去之后，解析和写回也要去掉。
+    /// </summary>
+    private static void WholeTable(Assertions check, ModelFixture fixture)
+    {
+        var facts = Facts(fixture.Model, fixture.Model.Image, helpers: ResolveHelpers());
+        void Folded(IdiomState state, string name)
+        {
+            var result = state.owner.Run(state.function);
+            var statements = state.function.Blocks.SelectMany(b => b.Statements).ToArray();
+            check.True(result.Errors.Count == 0 && statements.OfType<Call>().ToArray() is [{ Op: null, Resolved: { } resolved }] && resolved.Equals(MethodRef.Open(fixture.Target))
+                && !statements.Any(s => s is Store or Branch) && !statements.SelectMany(ExprMap.Operands).SelectMany(ExprMap.Walk).Any(e => e is Load),
+                $"走整张规则表，{name}：只剩一次直接调用，解析、写回和读缓存槽都去掉 {string.Join("；", result.Errors)}");
+        }
+
+        Folded(BuildWrapper(facts, CacheSlot, StringAddress, fixture.Target, CallKind.Indirect, false, false).State, "合流之后调用一次");
+
+        // 合流之后重新读缓存槽再调用。
+        var (reloading, reloaded) = BuildWrapper(facts, CacheSlot, StringAddress, fixture.Target, CallKind.Indirect, false, false);
+        var (again, called) = (new Variable(Storage.Temp(4), 1), reloaded.Statements.OfType<Call>().Single());
+        reloaded.Statements.RemoveAt(0);
+        reloaded.Statements[0] = called with { Target = new Use(again, 64), Arguments = [Expr.C(7, 64), new Use(again, 64)] };
+        reloaded.Statements.Insert(0, new Define(0x144, again, new Load(Expr.C(CacheSlot, 64), 64)));
+        Folded(reloading, "合流之后重新读缓存槽");
+
+        Folded(Tails(), "两臂各自尾跳");
+        // 守卫到后来才认得出时，折叠先于删快路径：第一轮只能折慢臂，解析和写回留着，快臂删去之后再去掉。
+        var late = Tails();
+        check.True(late.ExternCalls() && late.All.Any(s => s is Store) && late.CompleteArms(), "两臂各自尾跳，快臂还在时只折慢臂，解析和写回留着");
+        late.Cleanup();
+        check.True(late.ExternCalls() && late.All.OfType<Call>().ToArray() is [{ Resolved: not null }] && !late.All.Any(s => s is Store), "快臂删去之后再折一轮，解析和写回都去掉");
+
+        IdiomState Tails()
+        {
+            var (tails, fast) = BuildWrapper(facts, CacheSlot, StringAddress, fixture.Target, CallKind.TailIndirect, false, false);
+            var (tail, head, slow) = (fast.Statements.OfType<Call>().Single(), tails.function.Blocks[0], tails.function.Blocks[1]);
+            Call To(ulong at, Expr pointer) => tail with { Address = at, Target = pointer, Arguments = [Expr.C(7, 64), pointer], Results = [], Defines = [] };
+            fast.Statements.Clear();
+            fast.Statements.Add(To(0x148, new Use(((Define)head.Statements[0]).Target, 64)));
+            slow.Statements[^1] = To(0x11c, new Use(((Call)slow.Statements[0]).Defines[0], 64));
+            MachineFunction.RemoveEdge(slow, fast);
+            tails.function.Renumber();
+            return tails;
+        }
     }
 
     /// <summary>解析名里嵌套类型用“/”分隔，泛型保留参数个数。</summary>

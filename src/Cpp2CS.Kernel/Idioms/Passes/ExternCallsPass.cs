@@ -30,7 +30,7 @@ internal static class ExternCallsPass
         var fills = state.All.OfType<Store>().Where(s => s is { Target: Const, Value.Width: 64 }).ToArray();
         if (fills.Length == 0) return false;
         var resolvers = state.All.OfType<Call>().Where(c => c is { Op: null, Kind: CallKind.Direct, Target: Const, Defines: [{ }, ..] }).ToDictionary(c => c.Defines[0]);
-        var folded = new HashSet<ulong>();
+        var changed = false;
         foreach (var fill in fills)
         {
             var slot = ((Const)fill.Target).Value;
@@ -48,20 +48,22 @@ internal static class ExternCallsPass
                     if (Named(state, resolver, slot, call.Address) is not { } named || Direct(state, call, named.Method, target, resolved) is not { } direct) continue;
                     block.Statements[i] = direct;
                     state.Result.Hit(named.Template);
-                    folded.Add(slot);
+                    state.resolvedSlots.Add(slot);
+                    changed = true;
                 }
         }
-        foreach (var fill in fills.Where(f => folded.Contains(((Const)f.Target).Value)))
+        foreach (var fill in fills.Where(f => state.resolvedSlots.Contains(((Const)f.Target).Value)))
             if (state.defs.Expand(fill.Value) is Use resolved && resolvers.TryGetValue(resolved.Variable, out var resolver)
                 && Resolves(state, resolver, ((Const)fill.Target).Value) && !Remains(resolved, fill))
                 foreach (var block in state.function.Blocks)
                     for (var i = 0; i < block.Statements.Count; i++)
-                        if (ReferenceEquals(block.Statements[i], fill) || ReferenceEquals(block.Statements[i], resolver)) block.Statements[i] = new Nop(block.Statements[i].Address, "函数指针解析");
-        return folded.Count > 0;
+                        if (ReferenceEquals(block.Statements[i], fill) || ReferenceEquals(block.Statements[i], resolver))
+                            (block.Statements[i], changed) = (new Nop(block.Statements[i].Address, "函数指针解析"), true);
+        return changed;
 
-        // 解析的结果或缓存槽还有别的用处。
+        // 解析的结果或缓存槽还有别的用处；折成直接调用之后没有人用的那次读取不算。
         bool Remains(Use resolved, Store fill) => state.All.Any(s => s is Phi phi ? phi.Sources.Contains(resolved.Variable)
-            : !ReferenceEquals(s, fill) && (s is Store ? ExprMap.Operands(s).Where(o => o != fill.Target) : ExprMap.Operands(s)).SelectMany(ExprMap.Walk)
+            : !ReferenceEquals(s, fill) && !(s is Define define && !state.Used(define.Target, passed: true)) && (s is Store ? ExprMap.Operands(s).Where(o => o != fill.Target) : ExprMap.Operands(s)).SelectMany(ExprMap.Walk)
                 .Any(e => e is Use or Load && state.defs.Expand(e) is var value && (value == resolved || value is Load { Address: var from } && from == fill.Target)));
     }
 

@@ -167,6 +167,7 @@ internal static class CheckedClassValues
         return changed;
     }
 
+    // 对象的类不会是接口；与接口比较的是接口表里的一项，不是对象的类。
     private static (Expr? ClassExpr, DefinitionRef? Type) MatchClassCompare(Compare compare, Func<Use, Expr?> definition)
     {
         Symbol? AsClassSymbol(Expr expr) => expr switch
@@ -175,9 +176,9 @@ internal static class CheckedClassValues
             Use u when definition(u) is Symbol { Kind: SymbolKind.Class } sym => sym,
             _ => null,
         };
-        if (AsClassSymbol(compare.Right) is { Value: DefinitionRef rightType })
+        if (AsClassSymbol(compare.Right) is { Value: DefinitionRef { Definition.IsInterface: false } rightType })
             return (compare.Left, rightType);
-        if (AsClassSymbol(compare.Left) is { Value: DefinitionRef leftType })
+        if (AsClassSymbol(compare.Left) is { Value: DefinitionRef { Definition.IsInterface: false } leftType })
             return (compare.Right, leftType);
         return (null, null);
     }

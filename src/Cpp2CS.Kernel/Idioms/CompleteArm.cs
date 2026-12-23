@@ -170,59 +170,102 @@ internal static class CompleteArm
     {
         reason = null;
         if (head.Statements.LastOrDefault() is not Branch branch || head.NormalSuccessors.ToArray() is not [var taken, var fallthrough] || taken == fallthrough) return null;
-        if (Recognize(state, head, branch, equalities) is not var (shape, subject, side)) return null;
+        var known = new List<(Block From, bool Taken)>();
+        if (Recognize(state, head, branch, equalities, known) is not var (shape, subject, side)) return null;
         var (complete, fast) = side == 0 ? (taken, fallthrough) : (fallthrough, taken);
         var arm = Reach(state, shape.Kind, subject, head, complete, fast, equalities, out reason);
         // 类、MethodInfo 与指针的判空只按位置认，普通字段也会落在同一位置：函数里没有对应的准备操作就不是守卫，不记拒绝。
         if (arm is null && shape.Kind != Operation.Metadata && !state.All.OfType<Call>().Any(c => shape.Kind == Operation.NativeResolve
             ? c is { Op: null, Kind: CallKind.Direct } && ExternCallsPass.Resolves(state, c, ((Const)subject).Value) : Prepares(state, shape.Kind, subject, c))) reason = null;
-        if (arm is null || !Contradicts(state, arm.Head, arm.Fast, arm.Block, arm.Block.Statements.IndexOf(arm.Reached) + 1)) return arm;
-        reason = "两臂到汇合处的写入、调用或常量不同";
-        return null;
+        if (arm is null) return null;
+        // 类构造运行静态构造函数：标志已知、直接跳过的入边，之前必须确实做过同一个类的初始化，否则会多触发一次。
+        if (arm.Kind == Operation.ClassConstructor && known.Any(edge => (edge.Taken ? taken : fallthrough) == fast && !Prepared(state, arm, edge.From))) reason = "有一条入边跳过初始化，之前却没有做过";
+        else if (Contradicts(state, arm.Head, arm.Fast, arm.Block, arm.Block.Statements.IndexOf(arm.Reached) + 1)) reason = "两臂到汇合处的写入、调用或常量不同";
+        return reason is null ? arm : null;
+    }
+
+    /// <summary>从入口到这里的每条路都正常做完过同一个初始化；守卫自己删去快路径之后，经过它的路也算。抛出时没有做完。</summary>
+    private static bool Prepared(IdiomState state, Arm arm, Block at)
+    {
+        bool Done(Block block) => block == arm.Block || block.Statements.OfType<Call>().Any(c => Prepares(state, arm.Kind, arm.Subject, c));
+        var without = new HashSet<Block>();
+        for (var pending = new Stack<Block>([state.function.EntryBlock]); pending.TryPop(out var block);)
+            if (without.Add(block))
+                foreach (var next in block.Successors)
+                    if (next == block.Handler || !Done(block) && !(block == arm.Head && next == arm.Fast)) pending.Push(next);
+        return !without.Contains(at) || Done(at);
     }
 
     /// <summary>
-    /// 两臂是同一段其余代码的两份。都直线走到同一处时，这之间的写入和调用一样多，给出的常量也相同；
+    /// 两臂是同一段其余代码的两份。都直线走到同一处或都走到函数结束时，这之间的效果一样多，对应的调用、返回和合流的值也相同；
     /// 对不上说明这不是生成代码的守卫。遇到分支就不再往下比：那里只是还没走到汇合处，不是矛盾。
     /// </summary>
     /// <param name="block">完整臂从这个块的第 index 条语句起是其余代码。</param>
     internal static bool Contradicts(IdiomState state, Block head, Block fast, Block block, int index)
     {
         var (skipped, complete) = (Line(state, head, fast, 0), Line(state, head, block, index));
-        if (skipped.Keys.FirstOrDefault(complete.ContainsKey) is not { } join) return false;
-        var (a, b) = (skipped[join], complete[join]);
-        if (a.Effects != b.Effects) return true;
-        var (left, right) = (join.Predecessors.IndexOf(a.From), join.Predecessors.IndexOf(b.From));
-        return left >= 0 && right >= 0 && join.Statements.OfType<Phi>().Any(p => state.defs.Expand(new Use(p.Sources[left], p.Target.Width)) is Const x
-            && state.defs.Expand(new Use(p.Sources[right], p.Target.Width)) is Const y && x.Value != y.Value && state.Used(p.Target));
+        var join = skipped.Passed.Keys.FirstOrDefault(complete.Passed.ContainsKey);
+        if (join is null && !(skipped.Ends && complete.Ends)) return false;
+        var (a, b) = join is null ? (skipped.Effects, complete.Effects) : (skipped.Effects[..skipped.Passed[join].Effects], complete.Effects[..complete.Passed[join].Effects]);
+        bool Unlike(Expr x, Expr y) => Differs(state.defs.Full(x), state.defs.Full(y));
+        // 初始化本身是尾调用时，那一臂没有单独的返回语句。
+        if (a.Count(s => s is not Return) != b.Count(s => s is not Return) || a.OfType<Call>().Zip(b.OfType<Call>()).Any(p => Unlike(p.First.Target, p.Second.Target) || Passed(p.First).Any(x => Passed(p.Second).Any(y => x.Register == y.Register && Unlike(x.Value, y.Value))))
+            || a.OfType<Return>().Zip(b.OfType<Return>()).Any(p => p.First.Pieces.Zip(p.Second.Pieces).Any(v => v.First.Offset == v.Second.Offset && Unlike(v.First.Value, v.Second.Value)))) return true;
+        if (join is null) return false;
+        var (from, to) = (join.Predecessors.IndexOf(skipped.Passed[join].From), join.Predecessors.IndexOf(complete.Passed[join].From));
+        return from >= 0 && to >= 0 && join.Statements.OfType<Phi>().Any(p => Unlike(new Use(p.Sources[from], p.Target.Width), new Use(p.Sources[to], p.Target.Width)) && state.Used(p.Target));
+
+        // 传实参的整数寄存器；没有写过的只是残值，展开后不会给出确定的值。
+        IEnumerable<(Storage Register, Expr Value)> Passed(Call call) => call.Sources.Zip(call.Arguments.Skip(call.Arguments.Length - call.Sources.Length))
+            .Where(p => state.facts.Abi.Convention.IntegerArguments.Contains(p.First) && !call.Residual.Contains(p.First));
     }
 
-    /// <summary>直线走过的各块：到它之前经过几次写入与调用，从哪一块进入。</summary>
-    private static Dictionary<Block, (int Effects, Block From)> Line(IdiomState state, Block from, Block start, int index)
+    /// <summary>
+    /// 两个展开到底的式子一定不是同一个值：只差一个常量，或者只有一处不同，那里用的是函数的两个入参。说不准的都不算。
+    /// </summary>
+    internal static bool Differs(Expr x, Expr y)
     {
-        var passed = new Dictionary<Block, (int, Block)>();
-        var (effects, current) = (0, start);
-        while (passed.TryAdd(current, (effects, from)))
+        if (x.Width != y.Width) return false;
+        if (x is Load a && y is Load b) return Differs(a.Address, b.Address);
+        if (x is Use u && y is Use v) return u != v && u.Variable is { Version: 0, Storage.Bank: Bank.Gpr or Bank.Vec } && v.Variable is { Version: 0, Storage.Bank: Bank.Gpr or Bank.Vec };
+        var (left, right) = (InterfaceLookups.Linear(x), InterfaceLookups.Linear(y));
+        return (left.Terms.Except(right.Terms).ToArray(), right.Terms.Except(left.Terms).ToArray()) switch
         {
-            effects += current.Statements.Skip(index).Count(s => s is Store { Target: not FrameAddress { Offset: < 0 } }
-                || s is Call call && !(call.Op is null && state.owner.HelperOf(call)?.Kind is HelperKind.InitMetadata));
-            if (current.NormalSuccessors.ToArray() is not [var next]) break;
+            ([], []) => left.Constant != right.Constant,
+            ([var one], [var other]) => one.Value == other.Value && (one.Key, other.Key) is (Load, Load) or (Use, Use) && Differs(one.Key, other.Key),
+            _ => false,
+        };
+    }
+
+    /// <summary>直线走过的各块（到它之前经过几次效果，从哪一块进入）、经过的效果，以及是否一直走到函数结束。</summary>
+    private static (Dictionary<Block, (int Effects, Block From)> Passed, List<Stmt> Effects, bool Ends) Line(IdiomState state, Block from, Block start, int index)
+    {
+        // 只放过认识的无效果语句：带内存序的访问、屏障、陷阱和不认识的指令都算效果。
+        bool Silent(Stmt statement) => statement is Phi or Nop or Jump or Branch or Store { Target: FrameAddress { Offset: < 0 } }
+            || statement is Define define && !ExprMap.Walk(define.Value).Any(e => e is Intrinsic)
+            || statement is Call { Op: null } call && state.owner.HelperOf(call)?.Kind is HelperKind.InitMetadata;
+        var passed = new Dictionary<Block, (int, Block)>();
+        var effects = new List<Stmt>();
+        for (var current = start; passed.TryAdd(current, (effects.Count, from));)
+        {
+            effects.AddRange(current.Statements.Skip(index).Where(s => !Silent(s)));
+            if (current.NormalSuccessors.ToArray() is not [var next]) return (passed, effects, !current.NormalSuccessors.Any());
             (from, current, index) = (current, next, 0);
         }
-        return passed;
+        return (passed, effects, false);
     }
 
     /// <summary>
     /// 条件只由一个标志决定，而且就绪与没就绪走向相反。标志可以在各前驱分别读取：每条入边都要认出同一个标志，
-    /// 或者已经是常量（循环的回边上标志已知为 1）——走哪一侧，完整臂都成立。
+    /// 或者已经是常量（循环的回边上标志已知为 1），记在 known 里——准备操作没有可观察的效果时，走哪一侧完整臂都成立。
     /// </summary>
-    private static (Shape Shape, Expr Subject, int Incomplete)? Recognize(IdiomState state, Block head, Branch branch, Func<DominatingEqualities?> equalities)
+    private static (Shape Shape, Expr Subject, int Incomplete)? Recognize(IdiomState state, Block head, Branch branch, Func<DominatingEqualities?> equalities, List<(Block From, bool Taken)> known)
     {
         var condition = state.defs.Expand(branch.Condition);
         if (Match(state, branch.Condition) is { } direct) return direct;
         // 编译器常用已知为 0 或 1 的寄存器代替立即数：代入支配边上已知的常量再认一次。
         if (TopLoadsPass.TopLoads(condition).Any(flag => Shapes.Any(s => s.Kind != Operation.ClassLayout && s.Subject(state, condition, flag) is not null))
-            && equalities() is { } known && Match(state, known.Substitute(branch.Condition, head)) is { } substituted) return substituted;
+            && equalities() is { } facts && Match(state, facts.Substitute(branch.Condition, head)) is { } substituted) return substituted;
         if (!state.defs.Intact(branch.Condition, condition)) return null;
         var phis = head.Statements.OfType<Phi>().Where(p => p.Sources.Length == head.Predecessors.Count).ToDictionary(p => p.Target);
         if (!ExprMap.Walk(condition).OfType<Use>().Any(u => phis.ContainsKey(u.Variable))) return null;
@@ -230,7 +273,11 @@ internal static class CompleteArm
         for (var edge = 0; edge < head.Predecessors.Count; edge++)
         {
             var arriving = ExprMap.Map(condition, part => part is Use use && phis.TryGetValue(use.Variable, out var phi) ? new Use(phi.Sources[edge], use.Width) : null);
-            if (state.defs.Pure(arriving) is Const) continue;
+            if (state.defs.Pure(arriving) is Const settled)
+            {
+                known.Add((head.Predecessors[edge], settled.Value != 0));
+                continue;
+            }
             var incoming = Match(state, arriving);
             if (incoming is null || common is not null && incoming != common) return null;
             common = incoming;

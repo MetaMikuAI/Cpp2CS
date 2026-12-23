@@ -94,6 +94,10 @@ internal static class InterfaceDispatchChecks
         public ulong HitSlot { get; init; }
         /// <summary>槽号先加到 32 位的接口偏移上，再扩展、乘 16。</summary>
         public bool SlotInOffset { get; init; }
+        /// <summary>命中臂用的是哪个对象的类与接收者。</summary>
+        public Variable HitReceiver { get; init; } = Receiver;
+        /// <summary>命中臂另外给出的类。</summary>
+        public Expr? HitClass { get; init; }
         public Expr HitIndex { get; init; } = new Use(Index, 64);
         public Expr SlowIndex { get; init; } = new Use(Index, 64);
         public DefinitionRef Compared { get; init; } = Wanted;
@@ -119,6 +123,13 @@ internal static class InterfaceDispatchChecks
         public Variable? Restart { get; init; }
         /// <summary>合流处的另一个 φ 不返回，只作之后一次间接调用的实参；Residue 表示那个寄存器只是残值。</summary>
         public bool WrongSide { get; init; }
+        /// <summary>走整张规则表，而不是单独这一条。</summary>
+        public bool WholeTable { get; init; }
+        /// <summary>扫描块与查找之后都用到的值：扫描块里的合流值；开头就是循环头时的下标。</summary>
+        public bool Reused { get; init; }
+        public bool Headless { get; init; }
+        /// <summary>整个分派在一层循环里，回跳块只有一条跳转，直接回到扫描的开头；循环变量在查找之后用到。</summary>
+        public bool Looped { get; init; }
         public bool Unchecked { get; init; }
         /// <summary>合流块除两臂之外的入边；分派之前先有一次无关的调用；命中臂之后另有一条不到合流块的分支。</summary>
         public Entrance Outside { get; init; }
@@ -141,6 +152,9 @@ internal static class InterfaceDispatchChecks
             return merge.Predecessors.FindIndex(b => b.Start == from) is >= 0 and var i && phi.Sources.Length == merge.Predecessors.Count ? phi.Sources[i] : null;
         }
         public bool Changed => changed;
+        /// <summary>接口查找拒绝的原因。</summary>
+        public string Rejected { get; init; } = "";
+        public IReadOnlyList<string> Errors { get; init; } = [];
         /// <summary>合流处另一个 φ 最后返回的值；只剩一条入边时 φ 已由清理并掉。</summary>
         public Expr Returned => live.SelectMany(b => b.Statements).OfType<Return>().Single(r => r.Pieces.Length > 1).Pieces[1].Value;
         /// <summary>从入口沿仍在的边走得到的块；命中一臂只是不再可达，由之后的清理删除。</summary>
@@ -213,14 +227,14 @@ internal static class InterfaceDispatchChecks
         var offset = Fresh();
         Expr raw = new Load(Add(new Use(entryAt, 64), Expr.C(8, 64)), 32);
         if (shape.SlotInOffset) raw = new Binary(BinOp.Add, raw, Expr.C(shape.HitSlot, 32), 32);
-        Expr Data(int extra) => Add(Add(new Use(klass, 64), Times16(shape.Scale, new Use(offset, 64))),
+        Expr Data(int extra) => Add(Add(shape.HitClass ?? (shape.HitReceiver == Receiver ? new Use(klass, 64) : Word(new Use(shape.HitReceiver, 64))), Times16(shape.Scale, new Use(offset, 64))),
             Expr.C((ulong)(shape.SlotInOffset ? layout.ClassVtable : layout.VtableMethodPointer((int)shape.HitSlot)) + (ulong)extra, 64));
         if (shape.BeforeHit is not null) hit.Statements.Add(shape.BeforeHit);
         hit.Statements.Add(new Define(0x42, offset, new Ir.Convert(ConvKind.SignExtend, raw, 64)));
         var fast = new Call(0x44, kind, Word(Data(0)))
         {
             // 第四个寄存器是计算接口偏移留下的残值。
-            Arguments = [new Use(Receiver, 64), shape.HitIndex, Word(Data(layout.VirtualInvokeDataMethod)), new Use(offset, 64)],
+            Arguments = [new Use(shape.HitReceiver, 64), shape.HitIndex, Word(Data(layout.VirtualInvokeDataMethod)), new Use(offset, 64)],
             Sources = sources, Results = results, Defines = results.Select(r => new Variable(r, 31)).ToArray(),
         };
         hit.Statements.Add(fast);
@@ -311,14 +325,43 @@ internal static class InterfaceDispatchChecks
             if (shape.Extra is var (fromHit, fromSlow)) merge.Statements.Add(new Phi(0x70, extra, Incoming(fromSlow, fromHit, ForeignExtra)));
             merge.Statements.Add(new Return(0x74) { Pieces = [new(0, new Use(joined, 64)), .. shape.Extra is null ? Array.Empty<ReturnPiece>() : [new(8, new Use(extra, 64))]] });
         }
+        if (shape.Headless)
+        {
+            // 不先判断接口表是否为空：循环头支配查找，扫描的开头就是它。
+            head.Statements[^1] = new Jump(0x18, scan.Start);
+            MachineFunction.RemoveEdge(head, slow);
+        }
+        if (shape.Reused)
+        {
+            // 命中与没命中时的下标都经合流带到最后。
+            merge.Statements.Insert(0, new Phi(0x70, extra, Incoming(shape.Headless ? i : following, i, ForeignExtra)));
+            if (!shape.Headless)
+            {
+                // 接口表为空时没有下标可用：扫描结束另经过一个合流块再到查找。
+                var (gathered, carried, none) = (Make(0xe0), Fresh(), Fresh());
+                head.Statements.Insert(0, new Define(0x10, none, Expr.C(0, 64)));
+                gathered.Statements.AddRange([new Phi(0xe0, carried, [none, following]), new Jump(0xe8, slow.Start)]);
+                foreach (var from in new[] { head, step })
+                {
+                    var leaving = (Branch)from.Statements[^1];
+                    from.Statements[^1] = leaving with { Target = leaving.Target == slow.Start ? gathered.Start : leaving.Target, Fallthrough = leaving.Fallthrough == slow.Start ? gathered.Start : leaving.Fallthrough };
+                    MachineFunction.RemoveEdge(from, slow);
+                    MachineFunction.AddEdge(from, gathered);
+                }
+                MachineFunction.AddEdge(gathered, slow);
+                blocks.Add(gathered);
+                merge.Statements[0] = new Phi(0x70, extra, Incoming(carried, i, ForeignExtra));
+            }
+            merge.Statements[^1] = (Return)merge.Statements[^1] with { Pieces = [.. ((Return)merge.Statements[^1]).Pieces, new(8, new Use(extra, 64))] };
+        }
         if (shape.Merged)
         {
             // 去掉两臂各自的调用，合流后按虚表项的地址调用一次。
             var (near, pointer) = (Fresh(), Fresh());
             hit.Statements[hit.Statements.IndexOf(fast)] = new Define(0x44, near, Data(0));
             slow.Statements.Remove(fallback);
-            merge.Statements[0] = new Phi(0x70, pointer, Incoming(data, near, ForeignResult));
-            merge.Statements.Insert(shape.Extra is null ? 1 : 2, new Call(0x72, CallKind.Indirect, Word(new Use(pointer, 64)))
+            merge.Statements[merge.Statements.FindIndex(s => s is Phi p && p.Target == joined)] = new Phi(0x70, pointer, Incoming(data, near, ForeignResult));
+            merge.Statements.Insert(shape.Extra is null && !shape.Reused ? 1 : 2, new Call(0x72, CallKind.Indirect, Word(new Use(pointer, 64)))
             {
                 Arguments = [new Use(Receiver, 64), new Use(Index, 64), Word(Add(new Use(pointer, 64), Expr.C((ulong)layout.VirtualInvokeDataMethod, 64)))],
                 Sources = sources[..3], Results = results, Defines = [joined],
@@ -327,6 +370,20 @@ internal static class InterfaceDispatchChecks
         Variable[] Incoming(Variable fromSlow, Variable fromHit, Variable foreign) => [.. merge.Predecessors.Select(b => b == slow ? fromSlow : b == outside ? foreign : fromHit)];
         blocks.Add(slow);
         if (!shape.Tail) blocks.Add(merge);
+        if (shape.Looped)
+        {
+            var (latch, turn, advanced) = (Make(0x80), Fresh(), Fresh());
+            var leaving = (Return)merge.Statements[^1];
+            merge.Statements[^1] = new Define(0x74, advanced, Add(new Use(turn, 64), Expr.C(1, 64)));
+            merge.Statements.Add(new Branch(0x76, new Compare(Cond.Eq, new Use(advanced, 64), Expr.C(9, 64)), away.Start, latch.Start));
+            latch.Statements.Add(new Jump(0x80, head.Start));
+            away.Statements[^1] = leaving with { Pieces = [.. leaving.Pieces, new(8, new Use(turn, 64))] };
+            MachineFunction.AddEdge(merge, away);
+            MachineFunction.AddEdge(merge, latch);
+            MachineFunction.AddEdge(latch, head);
+            head.Statements.Insert(0, new Phi(0x10, turn, [new Variable(Storage.Temp(498), 0), advanced]));
+            blocks.AddRange([latch, away]);
+        }
         if (shape.Outside != Entrance.None) blocks.Add(outside);
         if (shape.Outside is Entrance.Loop or Entrance.Enclosing or Entrance.Handler || shape.Diverted) blocks.Add(away);
         if (shape.Outside is Entrance.Loop or Entrance.Enclosing)
@@ -336,8 +393,13 @@ internal static class InterfaceDispatchChecks
             merge.Statements[^1] = new Branch(0x74, new Compare(Cond.Eq, new Use(joined, 64), Expr.C(0, 64)), shape.Outside == Entrance.Loop ? outside.Start : before.Start, away.Start);
             away.Statements[^1] = returned;
         }
-        var function = new MachineFunction { Entry = 0, Range = new(0, 0xe0, CodeRegion.Managed, default), Blocks = blocks };
+        var function = new MachineFunction { Entry = 0, Range = new(0, 0xf0, CodeRegion.Managed, default), Blocks = blocks };
         function.Renumber();
+        if (shape.WholeTable)
+        {
+            var whole = new IdiomRewriter(facts).Run(function);
+            return new(function, function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Any(c => c.Op?.Kind == OpKind.InterfaceInvokeData), extra) { Rejected = string.Join("；", whole.Rejections.Where(r => r.Rule == "interface.lookup").Select(r => r.Reason).Distinct()), Errors = whole.Errors };
+        }
         var state = new IdiomState(new IdiomRewriter(facts), function);
         var changed = state.InterfaceDispatch();
         return new(function, changed, extra);
@@ -373,6 +435,47 @@ internal static class InterfaceDispatchChecks
             Joined(new() { Tail = true, Scale = "double-by-8" }, "两臂都是尾调用");
             // 展开有深度上限：条件与偏移嵌套的深度不同，仍须认出是同一项。
             for (var copies = 1; copies <= 7; copies++) Joined(new() { Copies = copies }, $"接口表的地址经过 {copies} 次复制");
+
+            // 走整张规则表：命中一臂算出的是别的槽、别的接收者，或传的是别的实参时，不是同一次分派，两次调用都原样留下。
+            foreach (var (form, name) in new[]
+            {
+                (new Shape(), "两臂各自调用"), (new Shape { Tail = true }, "两臂都是尾调用"), (new Shape { Merged = true }, "两臂先合流虚表项地址"), (new Shape { Pointer = true }, "用逐项前移的指针扫描"),
+                (new Shape { Diverted = true }, "命中臂之后还有别的分支"),
+                (new Shape { Pointer = true, Merged = true }, "用逐项前移的指针扫描，两臂先合流虚表项地址"),
+            })
+            {
+                Shape Whole(Shape shape) => shape with { WholeTable = true };
+                foreach (var (same, what) in new[] { (form, "零号槽"), (form with { Slot = 3, HitSlot = 3 }, "三号槽"), (form with { Slot = 3, HitSlot = 3, SlotInOffset = true }, "槽号先加到偏移上") })
+                    check.True(Run(facts, Whole(same)) is { Changed: true, Errors.Count: 0 } folded && folded.Calls.Count(c => c.Kind is CallKind.Indirect or CallKind.TailIndirect) == 1, $"整张规则表，{name}：{what}折成一次分派 {platform}");
+                foreach (var (differing, what, reason) in new[]
+                {
+                    (form with { Slot = 3, HitSlot = 2 }, "槽号不同", "命中一臂取的是 2 号槽，查找的是 3 号槽"), (form with { Slot = 0, HitSlot = 2 }, "查找的是零号槽、命中的是二号槽", "命中一臂取的是 2 号槽，查找的是 0 号槽"),
+                    (form with { Slot = 3, HitSlot = 2, SlotInOffset = true }, "加在偏移上的槽号不同", "命中一臂取的是 2 号槽，查找的是 3 号槽"),
+                    (form with { HitReceiver = Other }, "接收者不同", "命中一臂用的是另一个对象的接口表或虚表"),
+                    (form with { HitIndex = new Use(OtherIndex, 64) }, "实参不同", "命中一臂与查找一臂的写入、调用或常量不同"), (form with { HitIndex = Expr.C(1, 64), SlowIndex = Expr.C(2, 64) }, "常量实参不同", "命中一臂与查找一臂的写入、调用或常量不同"),
+                })
+                {
+                    // 合流之后才调用时，实参只有一份；命中臂之后另有分支时，两臂没有直线走到同一处，不比实参。
+                    if ((form.Merged || form.Diverted) && differing.HitIndex != form.HitIndex) continue;
+                    var kept = Run(facts, Whole(differing));
+                    // 接口表里的一项等于某个接口，不说明哪个对象是什么类：命中一臂不补类型转换。
+                    check.True(!kept.Changed && kept.Rejected == reason && kept.Calls.All(c => c.Op?.Kind != OpKind.IsInst) && kept.Reaches(0x40) && (form.Merged || kept.Calls.Count(c => c.Kind is CallKind.Indirect or CallKind.TailIndirect) == 2),
+                        $"反例：整张规则表，{name}：{what}时不折叠 {platform}：{kept.Rejected}");
+                }
+            }
+            // 命中一臂的对象是合流值或从栈上读回，算不出来：不据此拒绝。
+            foreach (var merged in new[] { false, true })
+                check.True(Run(facts, new() { Merged = merged, Slot = 3, HitSlot = 3, HitClass = Word(Word(new FrameAddress(-0x20))) }).Changed, $"命中一臂的类从栈上读回时照常折叠 {platform}");
+
+            foreach (var merged in new[] { false, true })
+            {
+                var enclosed = Run(facts, new() { Merged = merged, Looped = true });
+                check.True(enclosed.Changed && !enclosed.Reaches(0x40) && enclosed.Phis.Any(p => p.Sources.Contains(new Variable(Storage.Temp(498), 0))), $"外层循环的回跳块直接回到扫描的开头时照常折叠，循环变量不变 {platform}");
+                Kept(new() { Merged = merged, Reused = true }, "扫描块里的合流值在查找之后还要用");
+                check.True(Run(facts, new() { Merged = merged, Headless = true }).Changed, $"扫描的开头就是循环头时照常折叠 {platform}");
+                check.True(Run(facts, new() { Merged = merged, Headless = true, Outside = Entrance.Enclosing }).Changed, $"扫描的开头就是循环头，外面还有一层循环时照常折叠 {platform}");
+                Kept(new() { Merged = merged, Headless = true, Reused = true }, "扫描的开头就是循环头，下标在查找之后还要用");
+            }
 
             Kept(new() { Compared = Unrelated }, "扫描的接口与查找的接口不同");
             foreach (var (form, name) in new[]
