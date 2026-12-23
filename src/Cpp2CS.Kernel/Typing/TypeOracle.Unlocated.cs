@@ -20,7 +20,8 @@ public sealed partial class TypeOracle
             if (root is LocalSym local) return LocalReason(local);
             if (root is EntitySym { Symbol.Kind: SymbolKind.StaticFields or SymbolKind.ThreadStaticFields } statics) return $"静态区 {statics.Symbol.Value} 的 +{offset:x} 不是一个字段";
             if (root is EntitySym entity) return $"运行时结构 {entity.Symbol.Kind}";
-            if (root is ConstSym) return index is null && unchecked((ulong)offset) < 0x1000 ? "空引用加偏移" : "常量地址";
+            if (root is ConstSym && index is not null) return "没有唯一的基址";
+            if (root is ConstSym) return unchecked((ulong)offset) < 0x1000 ? "空引用加偏移" : "常量地址";
             if (TypeOf(root) is not { } type)
                 return root switch { PhiSym => "基址是合流的值，类型不明", ResultSym or OutSym => "基址来自调用，类型不明", ReadSym => "基址读自内存，类型不明", _ => "没有基址" };
             var element = type switch { ArrayRef a => a.Element, PointerRef p => p.Element, ByRefRef r => r.Element, _ => Referent(type) };

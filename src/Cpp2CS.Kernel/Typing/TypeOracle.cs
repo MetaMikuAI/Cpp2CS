@@ -1,3 +1,4 @@
+using System.Numerics;
 using Cpp2CS.Facts;
 using Cpp2CS.Ir;
 using Cpp2CS.Recovery.Calls;
@@ -702,163 +703,47 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         return terms;
     }
 
+    /// <summary>
+    /// 从线性式里选出基址：类型说明它是地址的项，必须恰好一个、系数为 1；有几个时不挑，写成从零起的偏移，
+    /// 谁也定不了位。没有这样的项时，系数为 1 的项当作基址，由使用者决定认不认。
+    /// 其余各项合成一个下标，比例是系数的最大公约数。一个系数为 1 的项也没有时，基址是地址本身，表示没有基址。
+    /// </summary>
     private (Sym Root, long Offset, Sym? Index, int Scale) AddressTerms(Sym address)
     {
         address = SymTable.Resolve(address);
         if (address is LocalSym local) return (local, 0, null, 0);
-        var terms = new List<Sym>();
-        Flatten(address, terms);
-        // 低位是非零常量的拼接（比例下标与元素内偏移按位或成）：拆成常量偏移和低位为零的比例下标，两者不重叠，和与或相同。
-        for (var i = terms.Count - 1; i >= 0; i--)
-            if (terms[i] is ConcatSym { Parts: [ConstSym { Value: not 0 } inside, _, ..] } packed && inside.Width < 8)
-            {
-                terms[i] = values.Syms.Concat(values.Syms.Const(0, inside.Width), values.Syms.Slice(packed, inside.Width, packed.Width - inside.Width));
-                terms.Add(values.Syms.Const(inside.Value, 64));
-            }
-        long offset = 0;
-        Sym? root = null, index = null;
-        var scale = 0;
-        var variable = terms.Where(t => t is not ConstSym).ToArray();
-        foreach (var term in terms)
-        {
-            if (term is ConstSym c) { offset += c.Signed; continue; }
-            if (Scaled(term) is var (scaled, factor) && factor > 1)
-            {
-                if (index is null) { (index, scale) = (scaled, factor); continue; }
-                // 同一下标的两个倍数分开相加（x*8 + x*4）：系数相加。
-                if (SameIndex(index, scaled)) { (index, scale) = (Restored(values.Syms, index), scale + factor); continue; }
-                if (root is not null)
-                {
-                    (index, scale) = Combine(index, scale, scaled, factor);
-                    continue;
-                }
-            }
-            if (variable.Length == 1) { root = term; continue; }
-            if (root is null && IsAddressRoot(term)) { root = term; continue; }
-            if (index is null) { (index, scale) = (term, 1); continue; }
-            if (root is not null)
-            {
-                (index, scale) = Combine(index, scale, term, 1);
-                continue;
-            }
-            root ??= term;
-        }
-        if (root is LocalSym { Space.Kind: LocalKind.Frame } frame && index is null
+        var form = LinearForm.Of(values.Syms, address);
+        var offset = unchecked((long)form.Constant);
+        var bases = form.Terms.Where(t => IsAddressRoot(t.Atom)).ToArray();
+        if (bases.Length > 1 || bases is [(_, not 1)]) return (values.Syms.Zero(64), 0, address, 1);
+        var single = form.Terms.Where(t => t.Factor == 1).Select(t => t.Atom).ToArray();
+        var root = bases is [var (only, _)] ? only : single.Length > 1 ? single[1] : single.FirstOrDefault();
+        var rest = form.Terms.Where(t => t.Factor != 1 || !ReferenceEquals(t.Atom, root)).ToArray();
+        if (root is LocalSym { Space.Kind: LocalKind.Frame } frame && rest.Length == 0
             && values.Environment.Frame(values.Syms, frame.Offset + offset) is LocalSym { Space.Kind: not LocalKind.Frame } mapped)
             return (mapped, 0, null, 0);
-        return (root ?? address, offset, index, scale);
-
-        (Sym Index, int Scale) Combine(Sym left, int leftScale, Sym right, int rightScale)
+        if (rest.Length == 0) return (root ?? address, offset, null, 0);
+        var scale = rest.Aggregate(0UL, (g, t) => (ulong)BigInteger.GreatestCommonDivisor(g, BigInteger.Abs(t.Factor)));
+        if (scale > int.MaxValue) return (root ?? address, offset, address, 1);
+        if (rest is [(var alone, > 0)]) return (root ?? address, offset, alone, (int)scale);
+        Sym? index = null;
+        foreach (var (atom, factor) in rest.OrderByDescending(t => t.Factor > 0))
         {
-            var scale = Gcd(leftScale, rightScale);
-            Sym Scaled(Sym value, int factor)
-            {
-                // 补不回来的按符号扩展：移出的高位在界内时都与符号位相同。
-                var extended = values.Syms.Convert(ConvKind.SignExtend, Restored(values.Syms, value), 64);
-                return factor == 1 ? extended : values.Syms.Binary(BinOp.Mul, extended, values.Syms.Const((ulong)factor, 64), 64);
-            }
-            return (values.Syms.Binary(BinOp.Add, Scaled(left, leftScale / scale), Scaled(right, rightScale / scale), 64), scale);
+            // 比模数窄的项乘上系数之后高位都已溢出，按哪种方式扩展都一样；移出的高位在界内时与符号位相同。
+            var wide = values.Syms.Convert(ConvKind.SignExtend, atom, 64);
+            var times = (ulong)(BigInteger.Abs(factor) / scale);
+            var part = times == 1 ? wide : values.Syms.Binary(BinOp.Mul, wide, values.Syms.Const(times, 64), 64);
+            index = index is null ? factor > 0 ? part : values.Syms.Unary(UnOp.Neg, part, 64) : values.Syms.Binary(factor > 0 ? BinOp.Add : BinOp.Sub, index, part, 64);
         }
-
-        static int Gcd(int a, int b)
-        {
-            while (b != 0) (a, b) = (b, a % b);
-            return Math.Abs(a);
-        }
+        return (root ?? address, offset, index, (int)scale);
     }
 
-    private void Flatten(Sym sym, List<Sym> terms)
+    /// <summary>离第一个元素 offset 字节的地方是第几个元素、元素内第几个字节。有变量下标或基址在中间时，常量部分可以是负的。</summary>
+    private static (long Element, int Inside)? ElementOffset(long offset, int size, bool signed)
     {
-        sym = SymTable.Resolve(sym);
-        if (sym is OpSym { Op.Kind: OperatorKind.Binary } add && add.Op.Binary == BinOp.Add)
-        {
-            Flatten(add.Args[0], terms);
-            Flatten(add.Args[1], terms);
-        }
-        else if (sym is OpSym { Width: 64, Op.Kind: OperatorKind.Binary, Args: [var inner, ConstSym { Value: > 1 and <= 4096 } factor] } mul
-            && mul.Op.Binary == BinOp.Mul
-            && SymTable.Resolve(inner) is OpSym { Width: 64, Op.Kind: OperatorKind.Binary, Args: [var left, ConstSym c] } innerAdd
-            && innerAdd.Op.Binary == BinOp.Add)
-        {
-            Flatten(values.Syms.Binary(BinOp.Mul, left, factor, 64), terms);
-            terms.Add(values.Syms.Const(unchecked(c.Value * factor.Value), 64));
-        }
-        else terms.Add(sym);
-    }
-
-    /// <summary>
-    /// 左移或乘常量的下标：低位补零的拼接、或乘以常量。被移位的部分本身是同一下标几个倍数之和时（x + (x &lt;&lt; 1)，
-    /// 编译器把乘 3、5、9 写成移位加），或本身又乘了常量时（(x * 8) &lt;&lt; 2），系数相乘，元素大小不是 2 的幂的数组也能按下标访问。
-    /// </summary>
-    private (Sym Index, int Factor)? Scaled(Sym term)
-    {
-        (Sym Index, int Factor)? simple = SymTable.Resolve(term) switch
-        {
-            ConcatSym { Parts: [ConstSym { Value: 0 } zero, ..] } concat when zero.Width < 8
-                => (values.Syms.Slice(concat, zero.Width, concat.Width - zero.Width), 1 << zero.Width),
-            OpSym { Op.Kind: OperatorKind.Binary, Args: [var x, ConstSym { Value: > 1 and <= 4096 } factor] } mul when mul.Op.Binary == BinOp.Mul => (x, (int)factor.Value),
-            OpSym { Op: { Kind: OperatorKind.Convert, Conversion: ConvKind.SignExtend }, Args: [var x] } extend when SymTable.Resolve(x) is PhiSym phi => ShiftedPhi(phi, extend.Width),
-            _ => null,
-        };
-        if (simple is var (inner, outer) && (Multiple(inner) ?? Scaled(inner)) is var (index, times) && outer * times <= 4096) return (index, outer * times);
-        return simple;
-    }
-
-    /// <summary>
-    /// 符号扩展的 φ 低位恒为零（强度削减的游标每次加 k &lt;&lt; 32，用时算术右移）：扩展值等于去掉低位零后的标准宽度整数
-    /// 先扩展再左移，即按这个整数下标乘 2 的幂。
-    /// </summary>
-    private (Sym Index, int Factor)? ShiftedPhi(PhiSym phi, int width)
-    {
-        var zeros = LowZeros(phi);
-        foreach (var rest in new[] { 32, 16, 8 })
-            if (phi.Width - rest is var shift and >= 1 and <= 12 && shift <= zeros)
-                return (values.Syms.Convert(ConvKind.SignExtend, values.Syms.Slice(phi, shift, rest), width), 1 << shift);
-        return null;
-    }
-
-    /// <summary>
-    /// φ 在每条入边上低位恒为零的位数：初值与环上的增量都只由低位为零的常量、拼接和加减组成。
-    /// 各值按最小值合并，环上再次到达的 φ 按归纳假设不限制，结果是整个环共同的下界。
-    /// </summary>
-    private static int LowZeros(PhiSym start)
-    {
-        var active = new HashSet<PhiSym>();
-        int Zeros(Sym? sym)
-        {
-            if (sym is null) return 0;
-            switch (SymTable.Resolve(sym))
-            {
-                case ConstSym { Value: 0 } zero: return zero.Width;
-                case ConstSym c: return Math.Min(c.Width, System.Numerics.BitOperations.TrailingZeroCount(c.Value));
-                case ConcatSym { Parts: [ConstSym { Value: 0 } low, ..] }: return low.Width;
-                case OpSym { Op.Kind: OperatorKind.Binary, Args: [var left, var right] } sum when sum.Op.Binary is BinOp.Add or BinOp.Sub:
-                    return Math.Min(Zeros(left), Zeros(right));
-                case PhiSym phi:
-                    if (!active.Add(phi)) return int.MaxValue;
-                    return active.Count > 32 ? 0 : phi.Sources.Select(Zeros).DefaultIfEmpty(0).Min();
-                default: return 0;
-            }
-        }
-        return Math.Min(start.Width, Zeros(start));
-    }
-
-    /// <summary>同一下标几个倍数之和：x + x*k 或 x*j + x*k（含移位写法），返回下标和系数之和。</summary>
-    private (Sym Index, int Factor)? Multiple(Sym sum, int depth = 0)
-    {
-        if (SymTable.Resolve(sum) is not OpSym { Op.Kind: OperatorKind.Binary, Args: [var left, var right] } add || add.Op.Binary != BinOp.Add) return null;
-        // 两项本身也可以是同一下标几个倍数之和：x*7 编成 (x + x*2) + x*4。
-        (Sym Index, int Factor) Term(Sym term) => Scaled(term) ?? (depth < 3 ? Multiple(term, depth + 1) : null) ?? (term, 1);
-        var (leftIndex, leftFactor) = Term(left);
-        var (rightIndex, rightFactor) = Term(right);
-        return SameIndex(leftIndex, rightIndex) && leftFactor + rightFactor is var total and > 1 and <= 4096 ? (Restored(values.Syms, leftIndex), total) : null;
-    }
-
-    /// <summary>两个下标是同一个值的低位截断（移位前先截到不同宽度），按模运算相同。</summary>
-    private static bool SameIndex(Sym left, Sym right)
-    {
-        static Sym Untruncated(Sym sym) => SymTable.Resolve(sym) is SliceSym { Low: 0 } slice ? Untruncated(slice.Base) : SymTable.Resolve(sym);
-        return Untruncated(left).Equals(Untruncated(right));
+        if (size <= 0 || offset < 0 && !signed) return null;
+        var inside = (int)((offset % size + size) % size);
+        return ((offset - inside) / size, inside);
     }
 
     private bool IsAddressRoot(Sym term) => term is EntitySym or LocalSym || TypeOf(term) is { } t && (ManagedTypes.IsReferenceType(t) || t is ByRefRef or PointerRef || Referent(t) is not null);
@@ -876,9 +761,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         var size = ElementSize(element);
         if (size <= 0) return null;
         if (index is not null) (index, scale) = Rescaled(index, scale, size);
-        if (index is not null && scale != size) return null;
-        var inside = (int)((offset % size + size) % size);
-        var constant = (offset - inside) / size;
+        if (index is not null && scale != size || ElementOffset(offset, size, true) is not var (constant, inside)) return null;
         IReadOnlyList<FieldRef> path = [];
         var type = element;
         if (inside != 0 || width != (types.Kind(element) == TypeKind.Struct ? size * 8 : StorageBits(element)))
@@ -955,10 +838,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                         return Through(new(LocationKind.Element, root, scaledIndex, 0, null, [], array.Element));
                     var size = ElementSize(array.Element);
                     if (size > 0 && index is not null) (index, scale) = Rescaled(index, scale, size);
-                    if (size <= 0 || index is null && offset < Layout.ArrayData || index is not null && scale != size) return null;
-                    var within = offset - Layout.ArrayData;
-                    var inside = (int)((within % size + size) % size);
-                    var constant = (within - inside) / size;
+                    if (index is not null && scale != size || ElementOffset(offset - Layout.ArrayData, size, index is not null) is not var (constant, inside)) return null;
                     if (index is not null && constant != 0)
                     {
                         // 比例下标可能已包含数组头或若干元素的常量偏移。
@@ -1116,10 +996,8 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             var size = ElementSize(array.Element);
             if (size <= 0) return null;
             (index, scale) = Rescaled(index, scale, size);
-            if (scale != size || offset < Layout.ArrayData) return null;
-            var within = offset - Layout.ArrayData;
-            var inside = (int)(within % size);
-            linear = within / size == 0 ? index : values.Syms.Binary(BinOp.Add, index, values.Syms.Const(unchecked((ulong)(within / size)), index.Width), index.Width);
+            if (scale != size || ElementOffset(offset - Layout.ArrayData, size, true) is not var (constant, inside)) return null;
+            linear = constant == 0 ? index : values.Syms.Binary(BinOp.Add, index, values.Syms.Const(unchecked((ulong)constant), index.Width), index.Width);
             if (inside != 0 || types.Kind(array.Element) == TypeKind.Struct && width != size * 8)
             {
                 if (FieldAt(array.Element, inside + Layout.ObjectHeaderSize, width, false, false) is not var (fields, fieldType)) return null;
@@ -1147,9 +1025,10 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     /// <summary>linear = i + n·rest，n 是数组第 dimension 维长度的读取：给出 (i, rest)；没有其他加数时 i 为 0。</summary>
     private (Sym Inner, Sym Outer)? OuterIndex(Sym array, Sym linear, int dimension)
     {
-        var terms = new List<Sym>();
-        Flatten(linear, terms);
-        for (var t = 0; t < terms.Count; t++)
+        var form = LinearForm.Of(values.Syms, linear);
+        if (form.Terms.Any(t => t.Factor != 1)) return null;
+        var terms = form.Terms.Select(t => t.Atom).Concat(form.Constant == 0 ? [] : [values.Syms.Const(form.Constant, linear.Width)]).ToArray();
+        for (var t = 0; t < terms.Length; t++)
         {
             if (terms[t] is not OpSym { Op.Kind: OperatorKind.Binary, Args: [var left, var right] } product || product.Op.Binary != BinOp.Mul) continue;
             foreach (var (length, rest) in new[] { (left, right), (right, left) })
@@ -1308,9 +1187,9 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             container = (owner, offset, true, entity.Kind == SymbolKind.ThreadStaticFields);
         else switch (TypeOf(root))
         {
-            case ArrayRef array when types.Kind(array.Element) == TypeKind.Struct && ElementSize(array.Element) is var size and > 0 && offset >= Layout.ArrayData
-                && (index is null || scale % size == 0):
-                container = (array.Element, (offset - Layout.ArrayData) % size + Layout.ObjectHeaderSize, false, false);
+            case ArrayRef array when types.Kind(array.Element) == TypeKind.Struct && ElementSize(array.Element) is var size
+                && (index is null || size > 0 && scale % size == 0) && ElementOffset(offset - Layout.ArrayData, size, index is not null) is var (_, inside):
+                container = (array.Element, inside + Layout.ObjectHeaderSize, false, false);
                 break;
             case DefinitionRef reference when ManagedTypes.IsReferenceType(reference) && index is null:
                 container = (reference, offset, false, false);
@@ -1318,8 +1197,8 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             case ByRefRef { Element: var element } when types.Kind(element) == TypeKind.Struct && index is null:
                 container = (element, offset + Layout.ObjectHeaderSize, false, false);
                 break;
-            case var held when Referent(held) is { } referent && types.Kind(referent) == TypeKind.Struct && ElementSize(referent) is var size and > 0:
-                container = (referent, (offset % size + size) % size + Layout.ObjectHeaderSize, false, false);
+            case var held when Referent(held) is { } referent && types.Kind(referent) == TypeKind.Struct && ElementOffset(offset, ElementSize(referent), true) is var (_, inside):
+                container = (referent, inside + Layout.ObjectHeaderSize, false, false);
                 break;
         }
         return container is var (o, at, statics, thread) && !Covered(o, at, statics, thread);

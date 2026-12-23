@@ -135,14 +135,15 @@ public sealed partial class TypeOracle
             return index is null ? SlotTypes(owner, offset, statics.Kind == SymbolKind.ThreadStaticFields ? SlotKind.ThreadStatic : SlotKind.Static) : null;
         switch (TypeOf(root))
         {
-            case ArrayRef array when ElementSize(array.Element) is var size and > 0 && offset >= Layout.ArrayData && (index is null || scale % size == 0):
-                return ValueTypes(array.Element, (offset - Layout.ArrayData) % size);
+            case ArrayRef array when ElementSize(array.Element) is var size and > 0 && (index is null || scale % size == 0)
+                && ElementOffset(offset - Layout.ArrayData, size, index is not null) is var (_, inside):
+                return ValueTypes(array.Element, inside);
             case DefinitionRef reference when ManagedTypes.IsReferenceType(reference) && index is null:
                 return SlotTypes(reference, offset, SlotKind.Instance);
             case ByRefRef { Element: var element } when index is null:
                 return ValueTypes(element, offset);
-            case var held when Referent(held) is { } referent && ElementSize(referent) is var size and > 0:
-                return ValueTypes(referent, (offset % size + size) % size);
+            case var held when Referent(held) is { } referent && ElementOffset(offset, ElementSize(referent), true) is var (_, inside):
+                return ValueTypes(referent, inside);
         }
         return null;
     }
