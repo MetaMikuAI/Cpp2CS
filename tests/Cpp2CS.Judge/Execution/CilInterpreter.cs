@@ -615,7 +615,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                     if (constrainedTo is { } thisType) callee = Constrained(side, thisType, target, values);
                     else callee = instruction.OpCode.Code == Code.Callvirt && target.Method.IsVirtual ? Dispatch(side, values[0].Bits, target) : target;
                     var initTarget = constrainedTo is not null ? callee : target;
-                    if (ClassInitialization.TriggersOnCall(initTarget, tested, index.Facts.Model.MetadataVersion))
+                    if (ClassInitialization.TriggersOnCall(initTarget, tested, index.Facts.Model.Il2CppVersion))
                         side.RunClassConstructor(initTarget.DeclaringType);
                     if (InvokeAt(side, tested.Method, instruction, target, callee, values) is { } result) stack.Push(result);
                     if (side.Result == "diverge") return null;

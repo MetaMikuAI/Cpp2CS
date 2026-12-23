@@ -226,7 +226,7 @@ public sealed partial class TypeOracle
                 if (!CheckConstructorEligibility(call, named, signature, inputs, out var proofOnly))
                     hiddenBinding = new CallBinding(null, "隐藏 MethodInfo 指名的目标与对象构造状态不符");
                 else if (named.Method.IsReferenceConstructor && (!CheckCandidateArguments(call, named, signature, inputs)
-                    || ClassInitialization.TriggersOnCall(named, method, types.Model.MetadataVersion) && !HasClassInitEvidence(call, named, signature, inputs)))
+                    || ClassInitialization.TriggersOnCall(named, method, types.Model.Il2CppVersion) && !HasClassInitEvidence(call, named, signature, inputs)))
                     hiddenBinding = new CallBinding(null, "隐藏 MethodInfo 指名的构造与调用现场不符");
                 else if (proofOnly)
                     hiddenBinding = ConstructorProof([named]);
@@ -916,7 +916,7 @@ public sealed partial class TypeOracle
             { rejection = "对象构造状态不符"; return false; }
 
         // 5. 触发类初始化时，调用方必须存在严格支配当前调用点的初始化依据，不带保底。
-        if (ClassInitialization.TriggersOnCall(target, method, types.Model.MetadataVersion) && !HasClassInitEvidence(call, target, candSig, inputs))
+        if (ClassInitialization.TriggersOnCall(target, method, types.Model.Il2CppVersion) && !HasClassInitEvidence(call, target, candSig, inputs))
             { rejection = "缺少类初始化依据"; return false; }
 
         // 6. 逐个核对接收者与各实参类型相容性
@@ -1444,7 +1444,7 @@ public sealed partial class TypeOracle
                 && TypeRefs.SameInstantiation(rawType, owner))
                 return true;
             if (other.Resolved is { } resolved
-                && ClassInitialization.TriggersOnCall(resolved, method, types.Model.MetadataVersion)
+                && ClassInitialization.TriggersOnCall(resolved, method, types.Model.Il2CppVersion)
                 && TypeRefs.SameInstantiation(resolved.DeclaringType, owner))
                 return true;
         }

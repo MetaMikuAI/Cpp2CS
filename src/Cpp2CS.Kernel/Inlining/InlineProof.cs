@@ -576,7 +576,7 @@ internal sealed class InlineProof
                 if (!silent && program.FirstEventsImpossible(block, index, op => Matchable(op, calls))) { impossible++; continue; }
                 // 调用会触发声明类型的初始化时，原代码从起点开始就要有这次初始化：起点处已初始化，或第一个有副作用的操作自己触发。
                 if (initializes is not null && facts.At(block, index).Initialized is var already && !already.Contains(initializes)
-                    && !program.InitializesFirst(block, index, initializes, already, types.Model.MetadataVersion)) { uninitialized++; continue; }
+                    && !program.InitializesFirst(block, index, initializes, already, types.Model.Il2CppVersion)) { uninitialized++; continue; }
                 if (Spent) break;
                 if (InlineTrace.For(caller.Method) && traced.Add((body, block, index)))
                 {

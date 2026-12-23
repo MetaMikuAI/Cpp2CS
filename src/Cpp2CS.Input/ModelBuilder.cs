@@ -313,6 +313,7 @@ namespace Cpp2CS.Input
             {
                 Image = image,
                 MetadataVersion = metadata.Version,
+                Il2CppVersion = il2Cpp.Version,
                 Assemblies = assemblies,
                 Types = types,
                 Methods = methods,

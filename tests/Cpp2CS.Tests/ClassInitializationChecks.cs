@@ -311,14 +311,17 @@ internal static class ClassInitializationChecks
             (new Call(0x10, CallKind.Direct, Expr.C(0, 64)) { Op = new RuntimeOp(OpKind.Box, valueInit) }, null));
         Check("值类型实例方法触发类初始化吸收", true, valueInit, caller,
             (ManagedCall(0x10, new MethodRef(fixture.ValueInstanceMethod, [], [])), new MethodRef(fixture.ValueInstanceMethod, [], [])));
-        // 元数据 v29 的生成器不在值类型实例方法的调用之前插检查，静态方法照旧。
-        var earlier = Build(29);
-        foreach (var (name, expected, callee) in new[] { ("值类型实例方法", false, earlier.ValueInstanceMethod), ("引用类型静态方法", true, earlier.RefStaticMethod) })
+        // 2021.3 的生成器不在值类型实例方法的调用之前插检查，静态方法照旧。按 il2cpp 版本区分，不看元数据文件头。
+        foreach (var (metadata, il2Cpp, instance) in new[] { (29.0, 29.0, false), (29.0, 29.1, true), (31.0, 29.0, false), (31.0, 31.0, true) })
         {
-            var call = ManagedCall(0x10, new MethodRef(callee, [], []));
-            var function = new MachineFunction { Entry = 0, Range = new(0, 0x200, CodeRegion.Managed, default), Blocks = [new Block(0) { Statements = [call, new Return(0x100)] }] };
-            check.Equal(expected, Effects(earlier, new MethodRef(earlier.OtherMethod, [], []), function, new(ReferenceEqualityComparer.Instance) { [call] = new MethodRef(callee, [], []) })
-                .Initializes(function.Blocks[0], 0, new DefinitionRef(callee.Owner, [])), $"元数据 v29：{name}是否触发类初始化");
+            var versioned = Build(metadata, il2Cpp);
+            foreach (var (name, expected, callee) in new[] { ("值类型实例方法", instance, versioned.ValueInstanceMethod), ("引用类型静态方法", true, versioned.RefStaticMethod) })
+            {
+                var call = ManagedCall(0x10, new MethodRef(callee, [], []));
+                var function = new MachineFunction { Entry = 0, Range = new(0, 0x200, CodeRegion.Managed, default), Blocks = [new Block(0) { Statements = [call, new Return(0x100)] }] };
+                check.Equal(expected, Effects(versioned, new MethodRef(versioned.OtherMethod, [], []), function, new(ReferenceEqualityComparer.Instance) { [call] = new MethodRef(callee, [], []) })
+                    .Initializes(function.Blocks[0], 0, new DefinitionRef(callee.Owner, [])), $"文件头 {metadata}，il2cpp {il2Cpp}：{name}是否触发类初始化");
+            }
         }
         var derivedCtor = new MethodRef(fixture.DerivedCtor, [], []);
         Check("派生类构造函数调用基类构造函数触发基类初始化吸收", true, baseInit, derivedCtor,
@@ -388,7 +391,7 @@ internal static class ClassInitializationChecks
         return new EffectAnalysis(values, oracle, caller, [], function.Blocks);
     }
 
-    private static Fixture Build(double metadataVersion = 31)
+    private static Fixture Build(double metadataVersion = 31, double? il2CppVersion = null)
     {
         var image = MinimalImage();
         var types = new List<TypeDef>();
@@ -488,7 +491,7 @@ internal static class ClassInitializationChecks
         };
         var model = new ProgramModel
         {
-            Image = image, MetadataVersion = metadataVersion, Assemblies = [mscorlib, tests], Types = types, Methods = methods,
+            Image = image, MetadataVersion = metadataVersion, Il2CppVersion = il2CppVersion ?? metadataVersion, Assemblies = [mscorlib, tests], Types = types, Methods = methods,
             Fields = fields, RuntimeTypes = [], MethodSpecs = [], FieldRefs = [], StringLiterals = [],
             Code = new Dictionary<ulong, IReadOnlyList<CodeOwner>>(),
         };
