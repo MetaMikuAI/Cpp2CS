@@ -281,7 +281,8 @@ public sealed partial class TypeOracle
 
         coverings.Clear();
         slotContents.Clear();
-        var rejected = new Dictionary<string, int>();
+        var rejected = Unreachable(shape);
+        if (forms.Count == 0) return new CallBinding(null, shape.TargetProblem ?? "未取得托管调用目标") { Rejections = rejected };
         MethodRef? indicated = null;
         var hasHidden = TryResolveFoldedHiddenMethodInfo(call, shape, forms, inputs, out var hiddenBinding);
         // 各候选签名不同时，MethodInfo 也可能是刚被当数据用过的残值：别的候选同样说得通就一起比较，不单凭它认定。
@@ -983,7 +984,7 @@ public sealed partial class TypeOracle
 
         // 入口只登记共享实例，实际调用的可能是共用它的另一个实例：类型实参不能由接收者定下时，只有 MethodInfo 说得清。
         // 能取到确定值的在此之前已经指名；被调方不读它时，各实例的行为相同。
-        if (allSameDefinition && candSig.MethodInfo is { } own && (owner is null || entry.Method.GenericParameters.Count > 0)
+        if (allSameDefinition && candSig.MethodInfo is { } own && (owner is null && entry.Method.Owner.GenericParameters.Count > 0 || entry.Method.GenericParameters.Count > 0)
             && !IsRegisterUnused(shape, own.Register))
             { rejection = "MethodInfo 来历不明，分不出是哪个实例"; return false; }
 

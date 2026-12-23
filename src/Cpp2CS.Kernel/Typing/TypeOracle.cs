@@ -227,13 +227,15 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         return callees[call] = ResolveCall(call);
     }
 
+    private static Dictionary<string, int> Unreachable(CallShape shape) => shape.Unreachable > 0 ? new() { [CallShapes.OutOfReach] = shape.Unreachable } : [];
+
     private CallBinding ResolveCall(Call call)
     {
         var shape = shapes(call);
         if (call.Resolved is null && shape.IsFolded)
             return ResolveFoldedCall(call, shape, values.Arguments(call));
         var candidates = shape.Candidates;
-        if (candidates.Count == 0) return new(null, shape.TargetProblem ?? "未取得托管调用目标");
+        if (candidates.Count == 0) return new(null, shape.TargetProblem ?? "未取得托管调用目标") { Rejections = Unreachable(shape) };
         var operands = values.Operands(call);
         Sym? Register(Storage storage) => call.ArgumentIndex(storage) is var k and >= 0 && k + 1 < operands.Count ? operands[1 + k] : null;
         if (shape.Signature?.MethodInfo is { } info && Register(info.Register) is { } infoSym

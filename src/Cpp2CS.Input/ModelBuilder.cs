@@ -304,6 +304,7 @@ namespace Cpp2CS.Input
                     Types = Enumerable.Range(imageDef.typeStart, (int)imageDef.typeCount).Select(k => types[k]).ToArray(),
                 };
             }).ToArray();
+            ReadReferences(assemblies);
             ReadCustomAttributes(assemblies, methods, fields, properties);
             foreach (var field in fields)
                 field.IsThreadStatic = field.CustomAttributes.Any(a => a.Constructor.Owner.FullName == "System.ThreadStaticAttribute"
@@ -422,6 +423,18 @@ namespace Cpp2CS.Input
             result.Constraints = Enumerable.Range(parameter.constraintsStart, parameter.constraintsCount)
                 .Select(c => Convert(il2Cpp.types[metadata.constraintIndices[c]])).ToArray();
             return result;
+        }
+
+        /// <summary>程序集之间的引用：每个程序集在引用表里占一段，表项是程序集编号；没有引用时长度为 0。</summary>
+        private void ReadReferences(AssemblyDef[] assemblies)
+        {
+            var references = metadata.ReadClassArray<int>((ulong)metadata.header.referencedAssembliesOffset, (long)metadata.header.referencedAssembliesSize / sizeof(int));
+            var byAssembly = metadata.imageDefs.Select((image, i) => (image.assemblyIndex, Assembly: assemblies[i])).ToDictionary(p => p.assemblyIndex, p => p.Assembly);
+            for (var i = 0; i < assemblies.Length; i++)
+            {
+                var definition = metadata.assemblyDefs[metadata.imageDefs[i].assemblyIndex];
+                assemblies[i].References = Enumerable.Range(definition.referencedAssemblyStart, definition.referencedAssemblyCount).Select(r => byAssembly[references[r]]).ToArray();
+            }
         }
 
         /// <summary>

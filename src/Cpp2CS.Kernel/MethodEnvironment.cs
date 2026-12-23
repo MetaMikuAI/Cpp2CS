@@ -21,7 +21,7 @@ internal sealed class MethodEnvironment(MethodRef method, MachineSignature signa
 
     public CallShape Shape(Call call)
     {
-        if (!calls.TryGetValue(call, out var shape)) calls[call] = shape = shapes.Of(call);
+        if (!calls.TryGetValue(call, out var shape)) calls[call] = shape = shapes.Of(call, method);
         return shape;
     }
 

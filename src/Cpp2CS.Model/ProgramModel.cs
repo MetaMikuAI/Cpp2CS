@@ -132,7 +132,22 @@ public sealed class AssemblyDef
     public required byte[] PublicKey { get; init; }
     public IReadOnlyList<CustomAttributeDef> CustomAttributes { get; internal set; } = [];
     public IReadOnlyList<TypeDef> Types { get; internal set; } = [];
+    /// <summary>元数据里登记的直接引用；没有这项信息时为 null。</summary>
+    public IReadOnlyList<AssemblyDef>? References { get; internal set; }
     public override string ToString() => Name;
+
+    private HashSet<AssemblyDef>? reachable;
+
+    /// <summary>本程序集里的代码能不能提到 <paramref name="other"/> 里的定义：同一程序集，或沿引用到得了。引用信息不全时不否定。</summary>
+    public bool CanReach(AssemblyDef other) => References is null || LazyInitializer.EnsureInitialized(ref reachable, () =>
+    {
+        var seen = new HashSet<AssemblyDef> { this };
+        var pending = new Queue<AssemblyDef>(seen);
+        while (pending.TryDequeue(out var current))
+            foreach (var next in current.References ?? [])
+                if (seen.Add(next)) pending.Enqueue(next);
+        return seen;
+    }).Contains(other);
 
     private (string Name, string? PublicKey)[]? friends;
 
@@ -382,10 +397,38 @@ public sealed class ProgramModel
     /// <summary>映像名（TypeDef.Assembly）为 <paramref name="owner"/> 的程序集是否向 <paramref name="caller"/> 开放 internal 成员。</summary>
     public bool SharesInternals(string owner, string caller)
     {
-        if (owner == caller) return true;
-        var map = LazyInitializer.EnsureInitialized(ref images, () => Assemblies.ToDictionary(a => a.Name));
-        return map.TryGetValue(owner, out var granting) && map.TryGetValue(caller, out var friend) && granting.SharesInternalsWith(friend);
+        return owner == caller || AssemblyOf(owner) is { } granting && AssemblyOf(caller) is { } friend && granting.SharesInternalsWith(friend);
     }
+
+    private AssemblyDef? AssemblyOf(string image) => LazyInitializer.EnsureInitialized(ref images, () => Assemblies.ToDictionary(a => a.Name)).GetValueOrDefault(image);
+
+    /// <summary>
+    /// 方法的代码从哪些程序集出发提到别的定义：它自己的，和类型实参的——泛型实例的代码会用到实参自己的方法。
+    /// 开放的类型参数看这个入口的布局见证。有实参不知道是什么时为 null。
+    /// </summary>
+    public static string[]? Origins(MethodRef method)
+    {
+        TypeRef[] arguments = [.. method.TypeArguments, .. method.MethodArguments];
+        var images = new SortedSet<string>(StringComparer.Ordinal) { method.Method.Owner.Assembly };
+        return arguments.Length == method.Method.Owner.GenericParameters.Count + method.Method.GenericParameters.Count && arguments.All(Collect) ? [.. images] : null;
+
+        bool Collect(TypeRef type)
+        {
+            switch (type)
+            {
+                case DefinitionRef definition: images.Add(definition.Definition.Assembly); return definition.Arguments.All(Collect);
+                case ArrayRef array: return Collect(array.Element);
+                case ByRefRef reference: return Collect(reference.Element);
+                case PointerRef pointer: return Collect(pointer.Element);
+                case GenericParameterRef parameter: return parameter.Binding?.Layout is { } layout && Collect(layout);
+                default: return true;
+            }
+        }
+    }
+
+    /// <summary>从 <paramref name="origins"/> 出发的代码能不能调用 <paramref name="callee"/>：定义所在的程序集沿引用到得了。被调方法的类型实参由调用方给出，不在此列。</summary>
+    public bool CanCall(string[]? origins, MethodDef callee) => origins is null || AssemblyOf(callee.Owner.Assembly) is not { } target
+        || origins.Any(image => AssemblyOf(image) is not { } from || from.CanReach(target));
 
     /// <summary>
     /// 读取元数据槽位（v27+：全局变量初值为编码令牌 ((kind&lt;&lt;29)|(index&lt;&lt;1))+1）。

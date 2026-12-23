@@ -24,6 +24,8 @@ public sealed record CallShape(Call Call, IReadOnlyList<MethodRef> Candidates, M
     /// <summary>被调方机器码是否读取这个栈实参槽；没有核对过时为 null。</summary>
     internal Func<Storage, bool>? ReadsStack { get; init; }
     internal string? TargetProblem { get; init; }
+    /// <summary>同址登记、因调用方引用不到它的程序集而不算候选的方法数。</summary>
+    internal int Unreachable { get; init; }
 
     internal bool ProvesInstance(MethodRef instance) =>
         DirectInstance is { } prove
@@ -56,14 +58,24 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
         MachineSignature? Common,
         string? Problem,
         bool HasInternalCalls,
-        bool IsFolded);
+        bool IsFolded)
+    {
+        public int Unreachable { get; init; }
+    }
+
+    internal const string OutOfReach = "调用方引用不到它的程序集";
 
     private readonly Dictionary<ulong, DirectEntry> direct = [];
+    /// <summary>按调用方能提到的程序集筛过的入口。</summary>
+    private readonly Dictionary<(ulong Address, string Origins), DirectEntry> reached = [];
     private MethodEntries? entries;
     private ManagedTypes? types;
     internal ManagedTypes Types => types ??= new(facts.Model, facts.Layouts);
 
-    public CallShape Of(Call call)
+    public CallShape Of(Call call) => Of(call, null);
+
+    /// <param name="caller">调用所在的方法：同址登记的方法里，它的程序集引用不到的不是被调方。未知时全部保留。</param>
+    public CallShape Of(Call call, MethodRef? caller)
     {
         if (call.Op is { Kind: OpKind.InvokeGeneric or OpKind.InvokeVirtualGeneric, Operand: MethodRef invoked })
             return new(call, [invoked], abi.Invoker(invoked));
@@ -76,7 +88,7 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
             var sig = IsExtern(resolved) ? ExternMachine(abi, resolved, out _) : abi.Machine(resolved, out _);
             if (call is { Op: null, Kind: CallKind.Direct or CallKind.Tail, Target: Const directTarget })
             {
-                var entry = Direct(directTarget.Value);
+                var entry = Direct(directTarget.Value, caller);
                 var ignored = UnusedRegisters(sig, directTarget.Value);
                 return new(call, [resolved], sig)
                 {
@@ -93,10 +105,11 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
             return new(call, [method], abi.Machine(method, out _));
         if (call is { Op: null, Kind: CallKind.Direct or CallKind.Tail, Target: Const target })
         {
-            var entry = Direct(target.Value);
+            var entry = Direct(target.Value, caller);
             var candidates = entry.Candidates;
             var signature = entry.Common;
-            if (candidates.Length <= 1)
+            // 折叠的入口筛到只剩一个，也还是共享入口，仍按实例核对。
+            if (candidates.Length <= 1 && !entry.IsFolded)
             {
                 // 内部调用的原生实现没有隐藏 MethodInfo 尾参，不能按隐藏实参见证指名实例。
                 var named = signature is null && !entry.HasInternalCalls ? Named(call) : null;
@@ -110,6 +123,7 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
                     IsFolded = entry.IsFolded,
                     UnusedRegister = r => unused(target.Value, r),
                     TargetProblem = named is not null ? null : entry.Problem,
+                    Unreachable = entry.Unreachable,
                 };
             }
 
@@ -144,6 +158,7 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
                 UnusedRegister = r => unused(target.Value, r),
                 ReadsStack = readsStack is null ? null : slot => readsStack(target.Value, slot),
                 TargetProblem = signature is null ? entry.Problem : null,
+                Unreachable = entry.Unreachable,
             };
         }
         return new(call, [], null);
@@ -152,6 +167,22 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
     private HashSet<Storage> UnusedRegisters(MachineSignature? signature, ulong address) =>
         signature?.Arguments.SelectMany(a => a.Pieces).Select(p => p.Register)
             .Where(r => r.Bank is Bank.Gpr or Bank.Vec && unused(address, r)).ToHashSet() ?? [];
+
+    private DirectEntry Direct(ulong address, MethodRef? caller)
+    {
+        var entry = Direct(address);
+        if (caller is null || ProgramModel.Origins(caller) is not { } origins) return entry;
+        var key = (address, string.Join('|', origins));
+        if (reached.TryGetValue(key, out var known)) return known;
+        MethodRef[] kept = [.. entry.Candidates.Where(c => facts.Model.CanCall(origins, c.Method))];
+        if (kept.Length == entry.Candidates.Length) return reached[key] = entry;
+        var formed = Formed(kept, facts.InternalCalls.At(address), entry.IsFolded);
+        return reached[key] = formed with
+        {
+            Unreachable = entry.Candidates.Length - kept.Length,
+            Problem = kept.Length > 0 ? formed.Problem : "同址登记的方法都在调用方引用不到的程序集里",
+        };
+    }
 
     private DirectEntry Direct(ulong address)
     {
@@ -168,6 +199,11 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
         // 内部调用的原生实现地址绑定到对应的 InternalCall 托管方法定义。
         if (candidates.Length == 0 && internalCalls.Length > 0)
             candidates = internalCalls.Select(m => new MethodRef(m, [], [])).ToArray();
+        return direct[address] = Formed(candidates, internalCalls, isFolded);
+    }
+
+    private DirectEntry Formed(MethodRef[] candidates, MethodDef[] internalCalls, bool isFolded)
+    {
         var internalSet = internalCalls.Length > 0 ? internalCalls.ToHashSet() : null;
         var forms = candidates.Select(c =>
         {
@@ -179,7 +215,7 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
         var problem = isFolded && forms.Length > 1 && common is null
             ? forms.FirstOrDefault(f => f.Problem is not null).Problem ?? "目标地址的候选 ABI 不一致"
             : null;
-        return direct[address] = new(candidates, forms, common, problem, internalCalls.Length > 0, isFolded);
+        return new(candidates, forms, common, problem, internalCalls.Length > 0, isFolded);
     }
 
     private static bool IsExtern(MethodRef method) =>

@@ -76,6 +76,17 @@ internal static class OutgoingSlotChecks
         check.True(Kept(shared) && shared.Blocks[0].Statements.OfType<Store>().Any(s => s.Value is FrameAddress { Offset: local }),
             $"调用之后对局部的读取不换成调用之前的值，存进传出槽的地址也不删 {name}");
 
+        // 经方法指针的调用认出了形态、还没有认出方法：不是登记过的运行时操作，同样可能读栈上的实参。
+        MachineFunction Operation(OpKind kind) => Prepared([Local(0, 0), Count(), Known(), Address(), Unknown() with { Op = new(kind, null) }, .. Result()]);
+        bool Observed(OpKind kind)
+        {
+            var function = Operation(kind);
+            FrameForwarding.Run(function, Effects());
+            return Kept(function) && function.Blocks[0].Statements.OfType<Store>().Any(s => s.Value is FrameAddress { Offset: local });
+        }
+        check.True(Observed(OpKind.CallMethodPointer), $"没有认出方法的方法指针调用按目标未定处理 {name}");
+        check.True(!Observed(OpKind.InitClass), $"反例：登记过的运行时操作的输入都在操作数里，不读传出区 {name}");
+
         // 块外的观察同样算上目标未定的调用。
         var outside = Prepared(Count(), Known(), Count(), Unknown(), new Return(24));
         var body = new Block(0x40) { Statements = [] };
