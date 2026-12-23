@@ -2439,6 +2439,10 @@ public sealed partial class TypeOracle
                             var argSym = SymTable.Resolve(values.Syms.Slice(cap, 0, piece.Width));
                             if (Low(argSym) is not null) Typed(argSym, ArgumentType(other, otherCallee, index));
                         }
+                        // 按引用或副本传入时，被调方收到的是单元里的内容，按所指的类型使用，与存进那个类型的位置一样。
+                        foreach (var passed in otherSig.Arguments.Where(p => p.Transfer is Transfer.Reference or Transfer.Copy))
+                            if (values.CellContent(other, passed, values.Arguments(other), write: false) is { } content)
+                                Typed(SymTable.Resolve(content), ArgumentType(other, otherCallee, passed.Index) is var type && type is ByRefRef { Element: var element } ? element : type);
                     }
                     else if (other.Op is { } op && otherShape.IsRuntime)
                     {
