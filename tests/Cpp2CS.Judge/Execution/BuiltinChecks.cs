@@ -39,6 +39,7 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         InnerAllocation();
         BarrierBeforeUse();
         FoldedIntrinsic();
+        FoldedForwarder();
     }
 
     /// <param name="covered">机器码要基本走到，免得样本根本没有用到这个内建；接收者的输入总不为空，检查它的分支走不到。</param>
@@ -673,6 +674,36 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         Expect(ExecutionVerdict.Mismatch, "都直接读字段，少了两次调用", "F0", "F1");
         Expect(ExecutionVerdict.Mismatch, "第二处直接读字段，少了一次调用", "G0", "F1");
         Expect(ExecutionVerdict.Mismatch, "第二处改成对第一个实参再取一次", "G0", "G0F1");
+    }
+
+    /// <summary>
+    /// 只转手调用另一个方法的包装与那个方法折叠在一起，返回类型却不同（枚举与整数）：两侧的调用事件相同，返回的值按类型给出，就不同了。
+    /// 分歧在调用上，进入包装的方法体就能看出是同一次调用；包装没有方法体可以进入时仍是不一致。
+    /// </summary>
+    private void FoldedForwarder()
+    {
+        const string Info = "System.Reflection.MonoMethodInfo";
+        if (Find("System.Reflection.RuntimeMethodInfo", "get_Attributes") is not { } attributes || Find(Info, "GetAttributes") is not { } wrapper) return;
+        var inner = facts.Model.Types.Where(t => t.FullName == Info).SelectMany(t => t.Methods).FirstOrDefault(m => m.Name == "get_method_attributes");
+        checks.True(inner is not null, "映像里有样本方法 get_method_attributes");
+        if (inner is null) return;
+        UnitBody Body(bool published) => new(attributes, (b, il) =>
+        {
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldfld, b.Field(new(attributes.Method.Owner.Fields.Single(f => f.Name == "mhandle"), attributes.DeclaringType)));
+            il.Emit(OpCodes.Call, b.Method(wrapper));
+            il.Emit(OpCodes.Ret);
+            if (!published) return;
+            var forward = b.Publish(b.Method(wrapper));
+            forward.Emit(OpCodes.Ldarg_0);
+            forward.Emit(OpCodes.Call, b.Method(new MethodRef(inner, [], [])));
+            forward.Emit(OpCodes.Ret);
+        });
+        var merged = judge.Merged(wrapper, new(inner, [], []));
+        var right = merged.Run(Body(true));
+        checks.True(right.Verdict == ExecutionVerdict.Verified, $"包装与里面的方法折叠在一起，进入包装的方法体，应当一致：{right.Verdict.Label()} {right.Matches}/{right.TotalCases} {right.Detail}");
+        var wrong = merged.Run(Body(false));
+        checks.True(wrong.Verdict == ExecutionVerdict.Mismatch, $"包装没有方法体可以进入，返回的值不同，应当不一致：{wrong.Verdict.Label()} {wrong.Matches}/{wrong.TotalCases} {wrong.Detail}");
     }
 
     /// <summary>核对身份要把同一组输入的原生再执行几次。方法的泛型上下文没有初始化时，两次都要从没有初始化走起，结果相同。</summary>

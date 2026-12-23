@@ -139,6 +139,13 @@ internal sealed class WorldIndex
     /// <summary>单元用：把一个入口当成没有登记，原生调用它时照机器码走进去。方法到入口的对应不变。</summary>
     internal void Unregister(ulong address) => byAddress.Remove(address);
 
+    /// <summary>单元用：把一个方法的入口换到另一个方法的入口上，原来的入口不再登记。</summary>
+    internal void Merge(MethodRef method, MethodRef into)
+    {
+        Unregister(CodeAddress(method));
+        addresses[method] = CodeAddress(into);
+    }
+
     /// <summary>单元用：再登记一个方法在这个入口上，与链接器把相同的机器码折叠在一起一样。</summary>
     internal void Fold(ulong address, MethodRef method) => byAddress[address] = [.. MethodsAt(address), method];
 

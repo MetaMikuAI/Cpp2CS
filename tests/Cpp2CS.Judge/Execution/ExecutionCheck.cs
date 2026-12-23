@@ -347,6 +347,7 @@ internal static partial class ExecutionCheck
                 machine.Covered.UnionWith(before);
                 throw new Unsupported(ExecutionBudget.DivergingReason);
             }
+            if (difference is not null) eventIndex = Diverged(cil, native, eventIndex);
             // 两侧调用的是同一个方法，进入它的方法体也无从对照。
             if (difference is not null && Trace.OnlyLocalAddresses(native, cil, eventIndex))
             {
@@ -356,6 +357,11 @@ internal static partial class ExecutionCheck
             }
             return (cil, native, difference, eventIndex, reliedOn > 0);
         }
+
+        // 折叠在一起的两个方法，调用事件的地址相同，方法不同时返回的值也可能不同：看出差别的地方在后面，分歧从那次调用就开始了，要进入的也是它。
+        static int Diverged(CilSide cil, NativeSide native, int eventIndex) =>
+            cil.CallSites.Where(c => (eventIndex < 0 || c.Key < eventIndex) && native.Called.TryGetValue(c.Key, out var called) && called.Method != c.Value.Callee.Method)
+                .Select(c => (int?)c.Key).Min() ?? eventIndex;
 
         // 原生走进了没有身份的函数，CIL 写成对某个方法的调用，又没有发布的方法体可以进入，两侧的事件对不上，看不出名字写得对不对。
         // 用机器码核对：同一组输入，把这一次换成那个方法登记的机器码再跑一遍，全部事件、内存和返回时的结果都相同，才当成对它的调用重新比较。

@@ -22,6 +22,8 @@ internal sealed class NativeSide(World world, INativeMemory memory) : Side(world
     public List<(ulong Address, int Event)> Unidentified { get; } = [];
     /// <summary>走进过的运行时 helper：照机器码执行，但它们不是任何托管方法的副本。</summary>
     public HashSet<ulong> Helpers { get; } = [];
+    /// <summary>按事件序号记下的被调方法。</summary>
+    public Dictionary<int, MethodRef> Called { get; } = [];
     /// <summary>核对身份的那一次走入返回时的结果，按要核对的方法的返回类型取；为 null 时没有正常返回。</summary>
     public string? Returned { get; set; }
     /// <summary>被测方法返回时两个结果寄存器的内容，不论它声明返回什么。</summary>
@@ -549,6 +551,7 @@ internal sealed partial class NativeMachine : IDisposable
                 return;
             }
             OnCallObserved?.Invoke(side.CallEvents, callTarget, platform.IsCurrentCallProtected(function));
+            side.Called[side.Events.Count] = callee;
             side.CallEvent(callTarget, world.Index.StructAbi.CallInputs(callee, arguments, argOffsets), instance);
         }
         world.Index.StructAbi.WriteBack(side, callee, ordinal, rawArguments);

@@ -158,6 +158,14 @@ internal sealed class UnitJudge(NativeMachine machine, WorldIndex index)
         return new(machine, folded);
     }
 
+    /// <summary>同一台机器，转手的方法与它调用的方法折叠在一个入口上。原生走进转手的那一个，记下的是里面的调用，地址却相同。</summary>
+    public UnitJudge Merged(MethodRef method, MethodRef into)
+    {
+        var merged = new WorldIndex(index.Facts, index.Types);
+        merged.Merge(method, into);
+        return new(machine, merged);
+    }
+
     /// <summary>在给定的合成内存上只执行一次原生。</summary>
     public NativeSide Native(MethodRef method, World world)
     {
