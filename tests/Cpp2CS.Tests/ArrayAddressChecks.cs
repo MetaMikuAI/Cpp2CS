@@ -26,6 +26,8 @@ internal static class ArrayAddressChecks
             new("b", new ArrayRef(fixture.Types.String, 1), 0, null, false),
             new("i", fixture.Types.Int32, 0, null, false),
             new("c", new ArrayRef(fixture.Types.Byte, 1), 0, null, false),
+            new("grid", new ArrayRef(fixture.Types.Int64, 2), 0, null, false),
+            new("x", fixture.Types.Int32, 0, null, false),
         ];
         var facts = new ProgramFacts { Model = fixture.Model, RuntimeLayout = RuntimeLayoutTable.Get(TargetAbi.Itanium) };
         var function = new MachineFunction { Entry = 0, Range = new(0, 4, CodeRegion.Managed, default), Blocks = [new(0)] };
@@ -90,5 +92,23 @@ internal static class ArrayAddressChecks
             "比例初值含负元素偏移时还原逆向下标");
         check.True(oracle.Locate(Walk(last, -4), 64) is null, "非整元素步长不能还原游标");
         check.True(oracle.Locate(Add(Walk(index, 8), data), 64) is null, "未缩放的可变初值不能丢弃");
+
+        // 每次加 2 的下标、2 * i + 2 这样的下标低位恒为零：下标仍是原来那个 int，不拆成倍数乘一段。
+        var even = syms.Phi(merge, "even", 32);
+        syms.SetSource(even, 0, syms.Zero(32));
+        syms.SetSource(even, 1, syms.Binary(BinOp.Add, even, syms.Const(2, 32), 32));
+        Sym Twice(Sym value) => syms.Binary(BinOp.Add, syms.Binary(BinOp.Shl, value, syms.Const(1, 32), 32), syms.Const(2, 32), 32);
+        Sym Element(Sym from, Sym at) => Add(Add(from, data), syms.Binary(BinOp.Shl, at, syms.Const(3, 64), 64));
+        Sym Wide(Sym narrow) => syms.Convert(ConvKind.SignExtend, narrow, 64);
+        Sym? Whole(Sym at) => oracle.Locate(Element(a, Wide(at)), 64) is { Kind: LocationKind.Element, Index: { } found } ? TypeOracle.ArrayIndex(syms, found) : null;
+        check.True(ReferenceEquals(Whole(even), even), "每次加 2 的下标保持为原来的 int");
+        check.True(ReferenceEquals(Whole(Twice(syms.Arg(2, 32))), SymTable.Resolve(Twice(syms.Arg(2, 32)))), "2 * i + 2 保持为原来的 int");
+        var site = new Nop(0, "维长");
+        var grid = syms.Arg(4, 64);
+        Sym bounds = new ReadSym(site, 0, Add(grid, syms.Const((ulong)oracle.Layout.ArrayBounds, 64)), 64);
+        Sym columns = new ReadSym(site, 1, Add(bounds, syms.Const((ulong)(oracle.Layout.ArrayBoundSize + oracle.Layout.ArrayBoundLength), 64)), 64);
+        var inner = Twice(syms.Arg(5, 32));
+        check.True(oracle.Locate(Element(grid, Add(syms.Binary(BinOp.Mul, index, columns, 64), Wide(inner))), 64) is { Kind: LocationKind.MultiElement, Indices: [var row, var column] }
+            && ReferenceEquals(row, syms.Arg(2, 32)) && ReferenceEquals(column, SymTable.Resolve(inner)), "多维数组某一维是 2 * x + 2 时照常拆出各维下标");
     }
 }

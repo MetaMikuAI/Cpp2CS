@@ -700,6 +700,16 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         return terms;
     }
 
+    private readonly Dictionary<Sym, LinearForm> linear = [];
+
+    /// <summary>同一个地址会问很多次，线性式留着用。合流的值后来化简成别的值时，原来的那一项不再是原子，重新算。</summary>
+    private LinearForm Linear(Sym value)
+    {
+        value = SymTable.Resolve(value);
+        if (linear.TryGetValue(value, out var known) && known.Terms.All(t => ReferenceEquals(SymTable.Resolve(t.Atom), t.Atom))) return known;
+        return linear[value] = LinearForm.Of(values.Syms, value);
+    }
+
     /// <summary>
     /// 从线性式里选出基址：类型说明它是地址的项，必须恰好一个、系数为 1；有几个时不挑，写成从零起的偏移，
     /// 谁也定不了位。没有这样的项时，系数为 1 的项当作基址，由使用者决定认不认。
@@ -709,7 +719,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     {
         address = SymTable.Resolve(address);
         if (address is LocalSym local) return (local, 0, null, 0);
-        var form = LinearForm.Of(values.Syms, address);
+        var form = Linear(address);
         var offset = unchecked((long)form.Constant);
         var bases = form.Terms.Where(t => IsAddressRoot(t.Atom)).ToArray();
         if (bases.Length > 1 || bases is [(_, not 1)]) return (values.Syms.Zero(64), 0, address, 1);
@@ -721,15 +731,13 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             return (mapped, 0, null, 0);
         if (rest.Length == 0) return (root ?? address, offset, null, 0);
         var scale = rest.Aggregate(0UL, (g, t) => (ulong)BigInteger.GreatestCommonDivisor(g, BigInteger.Abs(t.Factor)));
-        if (scale > int.MaxValue) return (root ?? address, offset, address, 1);
+        if (scale > int.MaxValue) return (values.Syms.Zero(64), 0, address, 1);
         if (rest is [(var alone, > 0)]) return (root ?? address, offset, alone, (int)scale);
         Sym? index = null;
         foreach (var (atom, factor) in rest.OrderByDescending(t => t.Factor > 0))
         {
-            // 比模数窄的项乘上系数之后高位都已溢出，按哪种方式扩展都一样；移出的高位在界内时与符号位相同。
-            var wide = values.Syms.Convert(ConvKind.SignExtend, atom, 64);
             var times = (ulong)(BigInteger.Abs(factor) / scale);
-            var part = times == 1 ? wide : values.Syms.Binary(BinOp.Mul, wide, values.Syms.Const(times, 64), 64);
+            var part = times == 1 ? atom : values.Syms.Binary(BinOp.Mul, atom, values.Syms.Const(times, 64), 64);
             index = index is null ? factor > 0 ? part : values.Syms.Unary(UnOp.Neg, part, 64) : values.Syms.Binary(factor > 0 ? BinOp.Add : BinOp.Sub, index, part, 64);
         }
         return (root ?? address, offset, index, (int)scale);
@@ -1022,7 +1030,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     /// <summary>linear = i + n·rest，n 是数组第 dimension 维长度的读取：给出 (i, rest)；没有其他加数时 i 为 0。</summary>
     private (Sym Inner, Sym Outer)? OuterIndex(Sym array, Sym linear, int dimension)
     {
-        var form = LinearForm.Of(values.Syms, linear);
+        var form = Linear(linear);
         if (form.Terms.Any(t => t.Factor != 1)) return null;
         var terms = form.Terms.Select(t => t.Atom).Concat(form.Constant == 0 ? [] : [values.Syms.Const(form.Constant, linear.Width)]).ToArray();
         for (var t = 0; t < terms.Length; t++)

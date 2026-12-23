@@ -202,9 +202,13 @@ public sealed partial class TypeOracle
         front.Sort(CompareStable);
         dominated.Sort(CompareStable);
         var steps = new List<string>(4);
-        FoldCandidate[] ranked = [.. front.Concat(dominated).OrderByDescending(c => c.Indicated).ThenByDescending(c => c.Content).ThenByDescending(c => c.Contents.Explained)];
+        // 同宽的整数与 IntPtr、指针互转比包成结构体直接；没有互转的候选时不比这个。
+        var converts = candidates.Any(c => c.Conversion == Conversion.Native);
+        FoldCandidate[] ranked = [.. front.Concat(dominated).OrderByDescending(c => c.Indicated).ThenByDescending(c => c.Content).ThenByDescending(c => c.Contents.Explained)
+            .ThenBy(c => converts ? c.Conversion : Conversion.None)];
         if (ranked.Any(c => c.Indicated)) steps.Add("MethodInfo");
         if (ranked.Any(c => c.Content != ranked[0].Content || c.Contents.Explained != ranked[0].Contents.Explained)) steps.Add("内容");
+        if (converts && ranked.Any(c => c.Conversion != ranked[0].Conversion)) steps.Add("换类型");
         if (dominated.Count > 0) steps.Add("形参贴合");
         if (front.Count > 1) steps.Add("程序集与token");
         return (ranked, string.Join(">", steps));
@@ -294,8 +298,9 @@ public sealed partial class TypeOracle
         {
             EnsureCallUseIndex();
             var observed = CollectObservedReturnTypes(call, out var live, out var dereferenced);
+            conversion = Conversion.None;
             return TryMatchFoldedCandidate(call, shape, candidate, signature, inputs, live, observed, dereferenced, CollectReturnReadWidths(call, pendingOnly: false), false,
-                out _, out _, out _, out _, out _, out _, out _);
+                out _, out _, out _, out _, out _, out _, out _) && conversion != Conversion.Native;
         }
         if (hasHidden)
         {
@@ -325,6 +330,7 @@ public sealed partial class TypeOracle
         var maxObservedReadBits = CollectReturnReadWidths(call, pendingOnly: false);
 
         var surviving = new List<FoldCandidate>();
+        var dismissed = new List<(MethodRef Method, MachineSignature Signature)>();
         var ancestors = new List<MethodRef>();
         var layer1Eliminated = new Dictionary<string, List<int>>();
         var layer1Fallbacks = new List<string>();
@@ -348,6 +354,7 @@ public sealed partial class TypeOracle
                 out var receiverSym, out var receiverType))
             {
                 Reject(rejected, rejection);
+                if (rejection != "接收者或实参类型不符") dismissed.Add((entry, candSig));
                 if (rejection == "缺少类初始化依据")
                     RecordEliminated(layer1Eliminated, rejection, [index]);
                 if (genericFailure is not null) lastGenericFailure ??= genericFailure;
@@ -368,13 +375,18 @@ public sealed partial class TypeOracle
             }
         }
 
-        // 整数与 IntPtr、指针互转不留下机器码，来源的类型可能只是同一段内存的另一种读法。有原样相符的候选时不考虑；
-        // 没有时它比先包成结构体直接，但仍是推断，不算唯一。
-        if (surviving.Any(c => c.Conversion == Conversion.Native))
+        // 整数与 IntPtr、指针互转不留下机器码，来源的类型可能只是同一段内存的另一种读法。有原样相符的候选时不考虑，它因为别的原因
+        // 出局也一样；没有时都留下来排次序，一个也不算唯一。寄存器里放着自己的 MethodInfo 的不受影响。
+        if (surviving.Any(c => c.Conversion == Conversion.Native && !c.Indicated))
         {
-            var exact = surviving.Any(c => c.Conversion == Conversion.None);
-            Reject(rejected, "实参要换类型", surviving.RemoveAll(c => c.Conversion == (exact ? Conversion.Native : Conversion.Wrapped)));
-            if (!exact) surviving = [.. surviving.Select(c => c with { Unsettled = true })];
+            bool Exact(MethodRef candidate, MachineSignature signature)
+            {
+                conversion = Conversion.None;
+                return CheckCandidateArguments(call, candidate, signature, inputs, observedResultTypes.Any(u => u.Buffered)) && conversion == Conversion.None;
+            }
+            if (surviving.Any(c => c.Conversion == Conversion.None) || dismissed.Any(d => Exact(d.Method, d.Signature)))
+                Reject(rejected, "实参要换类型", surviving.RemoveAll(c => c.Conversion == Conversion.Native && !c.Indicated));
+            else surviving = [.. surviving.Select(c => c with { Unsettled = true })];
         }
 
         // IL2CPP 内联中间构造后可能只剩祖先调用。逐项核对完成后，才知道有无能直接写出的构造。
@@ -2041,8 +2053,8 @@ public sealed partial class TypeOracle
         void Convert(Conversion needed) { if (needed > conversion) conversion = needed; }
     }
 
-    /// <summary>64 位整数、IntPtr 和指针在寄存器里没有区别。</summary>
-    private bool NativeWord(TypeRef type) => type is PointerRef || types.Kind(type) == TypeKind.Pointer || types.Kind(type) == TypeKind.Int && types.Bits(type) == Abi.DataLayout.PointerBits;
+    /// <summary>64 位整数、IntPtr 和指针在寄存器里没有区别。ref 不算：它必须指向所说类型的一个值。</summary>
+    private bool NativeWord(TypeRef type) => type is PointerRef || types.Kind(type) == TypeKind.Pointer && type is not ByRefRef || types.Kind(type) == TypeKind.Int && types.Bits(type) == Abi.DataLayout.PointerBits;
 
     private bool AreValueTypesCompatible(TypeRef actual, TypeRef expected, bool allowStructScalarCoercion)
     {
@@ -2639,8 +2651,13 @@ public sealed partial class TypeOracle
                 return u.Variable == v ? Math.Min(cap, limit) : 0;
             case Ir.Convert { Kind: ConvKind.Truncate or ConvKind.ZeroExtend or ConvKind.SignExtend, Operand: var sub }:
                 return ReadWidthInExpr(sub, v, cap, limit);
-            case Extract { Low: 0, Operand: var sub }:
-                return ReadWidthInExpr(sub, v, cap, limit);
+            case Extract { Low: var from, Operand: var sub }:
+                return ReadWidthInExpr(sub, v, cap, Above(from));
+            // 移位换算用到的位：左移之后只用低 limit 位，移位前就只用低 limit - k 位；右移反过来。
+            case Binary { Op: BinOp.Shl, Left: var l, Right: Const { Value: < 128 and var by } }:
+                return ReadWidthInExpr(l, v, cap, limit == int.MaxValue ? limit : limit - (int)by);
+            case Binary { Op: BinOp.LShr or BinOp.AShr, Left: var l, Right: Const { Value: < 128 and var by } }:
+                return ReadWidthInExpr(l, v, cap, Above((int)by));
             case Binary { Op: BinOp.And, Left: var l, Right: Const { Value: var mask } } when mask != 0:
                 return ReadWidthInExpr(l, v, cap, Math.Min(limit, 64 - BitOperations.LeadingZeroCount(mask)));
             case Binary { Op: BinOp.And, Left: Const { Value: var mask }, Right: var r } when mask != 0:
@@ -2662,6 +2679,7 @@ public sealed partial class TypeOracle
                     max = Math.Max(max, ReadWidthInExpr(child, v, cap));
                 return max;
         }
+        int Above(int low) => limit == int.MaxValue ? limit : limit + low;
     }
 
     private MethodRef? TryKnownCallee(Call other, CallShape otherShape)
