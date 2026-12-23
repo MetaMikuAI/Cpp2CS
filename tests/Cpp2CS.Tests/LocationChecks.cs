@@ -46,7 +46,7 @@ internal static class LocationChecks
     private static (ValueModel Values, TypeOracle Oracle, MachineFunction Function, MethodRef Method) Analyze(FoldedCallChecks.Fixture f, MethodDef caller, params Stmt[] statements) =>
         Analyze(f, caller, [new Block(0) { End = 0x100, Statements = [.. statements, new Return(0xf0)] }]);
 
-    private static (ValueModel Values, TypeOracle Oracle, MachineFunction Function, MethodRef Method) Analyze(FoldedCallChecks.Fixture f, MethodDef caller, Block[] blocks)
+    internal static (ValueModel Values, TypeOracle Oracle, MachineFunction Function, MethodRef Method) Analyze(FoldedCallChecks.Fixture f, MethodDef caller, Block[] blocks)
     {
         var function = new MachineFunction { Entry = 0, Range = new(0, 0x100, CodeRegion.Managed, default), Blocks = [.. blocks] };
         function.Renumber();

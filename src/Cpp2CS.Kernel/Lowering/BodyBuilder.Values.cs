@@ -15,7 +15,7 @@ internal sealed partial class BodyBuilder
     /// <summary>符号值在期望类型下的托管视图。</summary>
     private ManagedValue View(Sym sym, TypeRef? expected, ulong address)
     {
-        sym = SymTable.Resolve(sym);
+        sym = oracle.Distance(sym) ?? SymTable.Resolve(sym);
         // 折叠决胜不能靠跨类型字段复制补出原生没有的调用。迟至下降才暴露的冲突保留缺口。
         if (sym is OutSym { Argument: -1 } output && expected is DefinitionRef target && types.Kind(target) == TypeKind.Struct
             && analysis.FoldedCalls.GetValueOrDefault(output.Site.Site) is { FoldedAmbiguous: true, Method: { } chosen }

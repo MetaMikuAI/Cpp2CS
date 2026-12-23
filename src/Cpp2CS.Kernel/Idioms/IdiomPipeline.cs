@@ -54,8 +54,6 @@ internal static class IdiomPipeline
         new("phi.zero-sources", s => s.ZeroPhiSources()),
         new("phi.equal-addresses", s => s.EqualAddressPhis()),
         new("phi.strings", s => s.StringSlotChoices()),
-        new("loops.affine", s => AffineInduction.Run(s.function, s.RawDefinition)),
-        new("loops.array-pointers", s => s.ArrayPointerLoops()),
         new("exception.stack", s => ExceptionStackValues.Run(s.function) | ExceptionStackValues.SelectedSlots(s.function, s.owner.CallEffects, s.Fresh)),
         Do("readonly.data", s => s.ReadOnlyData()),
         new("phi.address-loads", s => AddressPhiLoads.Run(s.function, s.Fresh, s.facts.RuntimeLayout, s.ReceiverTypes())),

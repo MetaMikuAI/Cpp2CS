@@ -188,9 +188,7 @@ internal sealed class EffectAnalysis(ValueModel values, TypeOracle oracle, Metho
     /// </summary>
     public bool BoundsAbsorbed(Block block, int index, Sym position, Sym length)
     {
-        var wanted = TypeOracle.ArrayIndex(values.Syms, position);
-        // 元素按 64 位下标访问时，检查可以只看它的低 32 位；反过来，检查看了 64 位而元素只用低 32 位，界外的情形不同。
-        bool Checked(Sym at) => TypeOracle.ArrayIndex(values.Syms, at) is var used && (ReferenceEquals(used, wanted) || used.Width == 64 && wanted.Width == 32 && ReferenceEquals(values.Syms.Slice(used, 0, 32), wanted));
+        bool Checked(Sym at) => TypeOracle.SameIndex(values.Syms, at, position);
         Sym array;
         Func<Sym, int, bool> same;
         Func<Stmt, bool> sibling = _ => false;
@@ -206,7 +204,7 @@ internal sealed class EffectAnalysis(ValueModel values, TypeOracle oracle, Metho
         {
             array = vector;
             same = (address, width) => oracle.Enclosing(address, width)?.Whole is { Kind: LocationKind.Element } element && ReferenceEquals(SymTable.Resolve(element.Base!), vector)
-                && (element.Index is { } at ? Checked(at) : wanted is ConstSym c && c.Value == (ulong)element.ConstantIndex);
+                && (element.Index is { } at ? Checked(at) : TypeOracle.ArrayIndex(values.Syms, position) is ConstSym c && c.Value == (ulong)element.ConstantIndex);
         }
         else return false;
         var nonNull = NonNull(block, index);

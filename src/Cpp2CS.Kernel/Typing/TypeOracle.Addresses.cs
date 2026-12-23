@@ -53,6 +53,12 @@ public sealed partial class TypeOracle
             }
             else arms.Add(source);
         }
+        return CommonAddress(arms);
+    }
+
+    /// <summary>几路都是位置的地址时，它们共同指向的类型的引用。</summary>
+    private ByRefRef? CommonAddress(IReadOnlyList<Sym> arms)
+    {
         IReadOnlyList<TypeRef>? common = null;
         foreach (var arm in arms)
         {
@@ -117,7 +123,7 @@ public sealed partial class TypeOracle
         expected is ByRefRef { Element: var element } && SymTable.Resolve(value) is var sym
         && (sym is OpSym { Op: { Kind: OperatorKind.Binary, Binary: BinOp.Add } }
             or EntitySym { Symbol.Kind: SymbolKind.StaticFields or SymbolKind.ThreadStaticFields }
-            || sym is PhiSym phi && Cursor(phi) is not null) ? Addressed(sym, element) : null;
+            || sym is PhiSym phi && !ReferenceEquals(Decompose(phi).Root, phi)) ? Addressed(sym, element) : null;
 
     /// <summary>地址处类型为 element 的位置；表示链上的外层按字段进入。</summary>
     private Location? Addressed(Sym address, TypeRef element)
@@ -173,135 +179,225 @@ public sealed partial class TypeOracle
     }
 
     /// <summary>
-    /// 数组上的指针游标（循环强度削减的逆）：φ 的值恒为 &amp;Array[Index] 再加 Offset - ArrayData 字节。
-    /// Index 是合成的 32 位下标 φ，游标上的访问按它写成元素访问，机器指针本身不再出现。
+    /// 合流的地址或偏移的解：恒等于 Base + Size · Index + Offset（模 2^64）。没有 Base 时它是加在别处基址上的字节偏移。
+    /// Index 与它在同一个块合流；Exact 时是 64 位的，否则可以是 32 位的：数组和字符串没有 2^31 个元素，差别只在界外。Moving：在循环里移动，不只是几条路径合到一起。
+    /// Lowest 是不带变量的初值里最低的一个（没有这样的初值时为 null）：后面的偏移加上去还在第一个元素之前一个以上的，碰到的是数组头，不是元素；恰好前一个是 a[i - 1]。
     /// </summary>
-    private sealed record ElementCursor(Sym? Array, PhiSym Index, long Offset, int Size);
+    private sealed record Walk(Sym? Base, Sym Index, long Offset, int Size, bool Exact, bool Moving, long? Lowest);
 
-    /// <summary>按元素大小（0 表示从数组本身得到）和起点记下的游标。</summary>
-    private readonly Dictionary<(PhiSym Phi, int Size, long Origin), ElementCursor?> cursors = [];
-    /// <summary>正在找的游标与它们的层次，与正在求类型的值排在一起。</summary>
-    private readonly Dictionary<(PhiSym Phi, int Size, long Origin), int> searching = [];
+    /// <summary>一条入边上的下标：另一个成员的下标（From）加 Index 加 Element；有 Condition 时按它在两路里选。</summary>
+    private sealed record Step(PhiSym? From, Sym? Index, long Element, (Sym Condition, Step True, Step False)? Choice = null);
 
-    private ElementCursor? Cursor(PhiSym phi) => Cursor(phi, 0, Layout.ArrayData);
+    private readonly Dictionary<(PhiSym Phi, int Size, long Origin, bool Exact), Walk?> walks = [];
+    /// <summary>正在求解的与它们的层次，与正在求类型的值排在一起。</summary>
+    private readonly Dictionary<(PhiSym Phi, int Size, long Origin, bool Exact), int> searching = [];
 
-    /// <summary>找的途中又问到这个游标时先当作没有；那时得出的“求不出类型”依赖这一层，找完就失效。</summary>
-    private ElementCursor? Cursor(PhiSym phi, int size, long origin)
+    /// <summary>
+    /// 合流的地址；size 不为零时是合流的偏移，按这么大的元素、从 origin 起数。
+    /// 求的途中又问到它时先当作没有；那时得出的“没有解”和“求不出类型”依赖这一层，求完再定去留。
+    /// </summary>
+    private Walk? Walked(PhiSym phi, int size = 0, long origin = 0, bool exact = false)
     {
-        var key = (phi, size, origin);
-        if (cursors.TryGetValue(key, out var known)) return known;
+        var key = (phi, size, origin, exact);
+        if (walks.TryGetValue(key, out var known)) return known;
         if (searching.TryGetValue(key, out var held))
         {
             Rely((held, held));
             return null;
         }
+        if (undetermined.TryGetValue(key, out var needs))
+        {
+            Rely(needs);
+            return null;
+        }
         var (outside, level) = (relied, Level);
         relied = Independent;
         searching.Add(key, level);
-        var found = FindCursor(phi, size, origin);
+        var found = size == 0 ? Based(phi) : SolveWalk(phi, null, size, origin, exact);
         searching.Remove(key);
-        var needs = Leave(level, found is null);
+        needs = Leave(level, found is null);
+        if (found is not null) walks[key] = found;
+        else Retain(key, needs);
         relied = outside;
         Rely(needs);
-        return cursors[key] = found;
+        return found;
+    }
+
+    private Walk? Based(PhiSym phi)
+    {
+        // 往前找到的基址不成立时（fixed 语句在空引用上给出空指针），直接从合流得到的引用或指针起步。
+        var merged = phi.Sources.OfType<Sym>().SelectMany(s => Linear(s).Terms).Where(t => t.Factor == 1 && t.Atom is PhiSym && !ReferenceEquals(t.Atom, phi)).Select(t => t.Atom).Distinct()
+            .Where(a => TypeOf(a) is ByRefRef or PointerRef);
+        foreach (var root in new[] { BaseOf(phi, []) }.Concat(merged))
+            if (root is not null && RegionOf(root) is { } region && SolveWalk(phi, root, ElementSize(region.Element), region.Start, region.Kind == LocationKind.Reference) is { } walk) return walk;
+        return null;
     }
 
     /// <summary>
-    /// 同步遍历两个数组时，循环强度削减将第二个 GetAt/SetAt 的地址写成第一个游标加基址差。
-    /// 只有减去的正是游标所属数组且元素等宽，才可沿用同一下标和元素内偏移。
+    /// 沿入边收集互相引用的合流（环里移动的指针、只在条件成立时才更新的偏移都是），先假设它们共用一个基址和元素内偏移，再逐条入边核对，有一条对不上就没有解。
+    /// 每条入边是另一个成员加整数个元素，或一个初值：基址（只有偏移时没有）加整数个元素，再加同样的元素内偏移；按条件选的两路各自如此。
     /// </summary>
-    private ElementCursor? RebasedCursor(Sym address)
+    private Walk? SolveWalk(PhiSym start, Sym? root, int size, long origin, bool exact)
     {
-        if (SymTable.Resolve(address) is not OpSym { Width: 64, Op: { Kind: OperatorKind.Binary, Binary: BinOp.Add or BinOp.Sub } op,
-            Args: [{ Width: 64 } left, { Width: 64 } right] }) return null;
-        var (_, counts, constant, _, _) = SymTable.SignedTerms(op.Binary, left, right, address.Width);
-        // 游标含原数组基址一次。消去它后只允许剩下系数为一的目标数组与常量偏移。
-        Sym? source = null, first = null, second = null;
-        foreach (var (term, coefficient) in counts)
-        {
-            if (coefficient == 0) continue;
-            if (coefficient == -1 && source is null) source = term;
-            else if (coefficient == 1 && first is null) first = term;
-            else if (coefficient == 1 && second is null) second = term;
-            else return null;
-        }
-        if (source is null || first is null || second is null) return null;
-        ElementCursor? Cancel(Sym value, Sym target)
-        {
-            if (value is not PhiSym phi || Cursor(phi) is not { Array: { } array } cursor
-                || !ReferenceEquals(SymTable.Resolve(array), source) || TypeOf(source) is not ArrayRef { IsVector: true }
-                || TypeOf(target) is not ArrayRef { IsVector: true } other || ElementSize(other.Element) != cursor.Size) return null;
-            return cursor with { Array = target, Offset = unchecked(cursor.Offset + (long)constant) };
-        }
-        return Cancel(first, second) ?? Cancel(second, first);
-    }
-
-    /// <summary>
-    /// 基址之外单独递推的字节偏移（base + φ）：同样按元素大小 size 的下标解释。start 是第一个元素相对基址的偏移：
-    /// 数组为数据区起点，无类型指针缓冲区为 0。
-    /// </summary>
-    private ElementCursor? OffsetCursor(PhiSym phi, int size, long? start = null)
-    {
-        var origin = start ?? Layout.ArrayData;
-        // 元素只有一个字节、又从 0 起：偏移本身就是下标，不另建计数器，否则和检查用的下标对不上。
-        return size > 1 || size == 1 && origin != 0 ? Cursor(phi, size, origin) : null;
-    }
-
-    /// <summary>
-    /// φ 的每条边是自身加步长，或一个初值：数组上（可带比例下标）或外层游标上的地址；elementSize 不为零时初值没有数组，只是字节偏移。
-    /// 步长是元素大小的倍数，各初值落在元素内的同一偏移。
-    /// </summary>
-    private ElementCursor? FindCursor(PhiSym phi, int elementSize, long origin)
-    {
-        if (phi.Width != 64 || phi.Projection is not null || phi.Sources.Any(s => s is null)) return null;
-        var edges = phi.Sources.Select(s => AddressTerms(s!)).ToArray();
-        if (!edges.Any(e => ReferenceEquals(e.Root, phi) && e.Index is null && e.Offset != 0)) return null;
-        Sym? array = null;
-        var size = elementSize;
-        long? inside = null;
-        var seeds = new (Sym? Index, long Element)?[edges.Length];
-        for (var edge = 0; edge < edges.Length; edge++)
-        {
-            var (root, offset, index, scale) = edges[edge];
-            if (ReferenceEquals(root, phi) && index is null) continue;
-            if (elementSize != 0)
-            {
-                // 没有独立基址项，初值只能是常量或比例下标加常量。不能把未经缩放的变量当成零。
-                if (!ReferenceEquals(root, SymTable.Resolve(phi.Sources[edge]!)) || index is null && root is not ConstSym) return null;
-            }
-            else
-            {
-                if (root is PhiSym outer && index is null && Cursor(outer) is { } nested)
-                    (root, offset, index, scale) = (nested.Array!, offset + nested.Offset, nested.Index, nested.Size);
-                if (ArrayView(root) is not { } type || ElementSize(type.Element) is not (var bytes and > 0)
-                    || array is not null && !ReferenceEquals(array, root)) return null;
-                (array, size) = (root, bytes);
-            }
-            // 逆向遍历可从 data + (i - 1) * size 开始。负偏移按向下取整分解，元素内余数始终非负。
-            if (index is not null && scale != size || offset < origin && (elementSize == 0 || index is null)
-                || offset < long.MinValue + origin) return null;
-            var element = Math.DivRem(offset - origin, size, out var remainder);
-            if (remainder < 0) { element--; remainder += size; }
-            if (element is < int.MinValue or > int.MaxValue || inside is { } previous && previous != remainder) return null;
-            inside = remainder;
-            seeds[edge] = (index, element);
-        }
-        if (inside is null || edges.Any(e => ReferenceEquals(e.Root, phi) && e.Index is null && e.Offset % size != 0)) return null;
+        if (start.Width != 64 || size <= 0) return null;
         var syms = values.Syms;
-        var counter = syms.Phi(phi.Block, (phi.Origin, nameof(ElementCursor), size, origin), 32);
-        for (var edge = 0; edge < edges.Length; edge++)
-        {
-            if (seeds[edge] is not { } seed)
+        var members = new List<PhiSym> { start };
+        var edges = new List<(PhiSym Phi, int Edge, Step Step)>();
+        var (inside, lowest) = ((int?)null, (long?)null);
+        for (var m = 0; m < members.Count; m++)
+            for (var edge = 0; edge < members[m].Sources.Length; edge++)
             {
-                syms.SetSource(counter, edge, syms.Binary(BinOp.Add, counter, syms.Const(unchecked((ulong)(edges[edge].Offset / size)) & Expr.Mask(32), 32), 32));
-                continue;
+                if (members.Count > 16 || members[m].Sources[edge] is not { } source || Trace(source, 0) is not { } step) return null;
+                edges.Add((members[m], edge, step));
             }
-            var first = syms.Const(unchecked((ulong)seed.Element) & Expr.Mask(32), 32);
-            if (seed.Index is not { } position) { syms.SetSource(counter, edge, first); continue; }
-            var bits = ArrayIndex(values.Syms, position);
-            if (bits.Width < 32) return null;
-            syms.SetSource(counter, edge, syms.Binary(BinOp.Add, syms.Slice(bits, 0, 32), first, 32));
+        // 绕来绕去始终是同一个地址的，就是那个基址本身，不是在它里面移动。
+        if (inside is null || edges.All(e => e.Step is { Index: null, Choice: null } step && step.Element == (step.From is null ? edges.First(o => o.Step.From is null).Step.Element : 0))) return null;
+
+        // 编译器常常另有一个计数器做越界检查：它与下标每一步都相差同一个常数时就用它，不另建。
+        PhiSym Counter(PhiSym member, int width) => syms.Phi(member.Block, (member.Origin, nameof(Walk), size, origin, width), width);
+        Sym Position(Step step, int width) => step.Choice is var (condition, first, second)
+            ? syms.Select(condition, Position(first, width), Position(second, width), width)
+            : Sum(step.From is null ? null : Counter(step.From, width), Sum(step.Index, step.Element, width), width);
+        (Sym Index, long Shift)? Build(int width, bool keep)
+        {
+            foreach (var (phi, edge, step) in edges) syms.SetSource(Counter(phi, width), edge, Position(step, width));
+            var own = Counter(start, width);
+            var built = members.Select(m => (Sym)Counter(m, width)).ToHashSet();
+            foreach (var phi in start.Block.Statements.OfType<Phi>())
+                if (values.Of(phi.Target) is { } other && other.Width >= width && Uniform(other, []) && syms.Slice(other, 0, width) is PhiSym { Projection: null or { Low: 0 } } counter
+                    && !built.Contains(counter) && Congruence.Shift(syms, own, counter, built) is { } shift) return (counter, shift);
+            return keep ? (own, 0) : null;
         }
-        return new(array, counter, origin + inside.Value, size);
+        var (found, moved) = Build(64, exact) ?? Build(32, true)!.Value;
+        viewDominators ??= Machine.Ssa.Dominators.Compute(values.Function);
+        var moving = members.Any(m => m.Block.Predecessors.Any(p => viewDominators.Dominates(m.Block.Index, p.Index)));
+        return new(root, found, origin + inside.Value + size * moved, size, exact, moving, lowest);
+
+        // 条件值存进寄存器时只有一位，与合流的宽度不一致的不能按片比较。
+        bool Uniform(Sym value, HashSet<Sym> seen) => value is not PhiSym merged || !seen.Add(merged)
+            || merged.Sources.All(s => s is not null && SymTable.Resolve(s) is var source && source.Width == merged.Width && Uniform(source, seen));
+
+        Step? Trace(Sym value, int depth)
+        {
+            // 指针减去它自己的基址，是循环里走过的字节数。
+            var given = Linear(value);
+            value = Unfolded(value, (_, walk) => given.Terms.Any(t => t.Factor == -1 && ReferenceEquals(t.Atom, walk.Base))) ?? value;
+            Sym? Term(Func<Sym, bool> wanted) => Linear(value).Terms.FirstOrDefault(t => t.Factor == 1 && wanted(t.Atom)).Atom;
+            var from = (root is null ? null : Term(a => ReferenceEquals(a, root))) ?? Term(a => a is PhiSym inner && members.Contains(inner)) ?? Term(a => a is PhiSym { Width: 64 });
+            var member = ReferenceEquals(from, root) ? null : from as PhiSym;
+            if ((from is not null || root is null) && Divided(Linear(from is null ? value : syms.Binary(BinOp.Sub, value, from, 64)), size, member is null ? origin : 0, exact) is var (index, element, rest)
+                && (member is not null ? rest == 0 : (inside ?? rest) == rest))
+            {
+                if (member is null) inside = rest;
+                else if (!members.Contains(member)) members.Add(member);
+                if (member is null && index is null) lowest = Math.Min(lowest ?? long.MaxValue, origin + element * size + rest);
+                return new(member, index, element);
+            }
+            return depth < 4 && Chosen(value) is var (condition, first, second) && Trace(first, depth + 1) is { } left && Trace(second, depth + 1) is { } right
+                ? new(null, null, 0, (condition, left, right)) : null;
+        }
+    }
+
+    /// <summary>width 位的下标 index（没有时为零）加常数。</summary>
+    private Sym Sum(Sym? index, long element, int width) => Sum(index, values.Syms.Const(unchecked((ulong)element), width), width);
+
+    private Sym Sum(Sym? index, Sym other, int width) => index is null ? other
+        : values.Syms.Binary(BinOp.Add, values.Syms.Convert(ConvKind.SignExtend, width == 64 ? index : ArrayIndex(values.Syms, index), width), other, width);
+
+    /// <summary>合流的地址从哪个基址来：沿入边找到的第一个后面排着元素的东西。合流的值只有数组和字符串算，合流的引用和指针还要再往前找。</summary>
+    private Sym? BaseOf(Sym value, HashSet<Sym> seen)
+    {
+        var terms = Linear(value).Terms.Where(t => t.Factor == 1).Select(t => t.Atom).ToArray();
+        bool Repeated(Sym atom) => RegionOf(atom) is { Repeats: true } region && ElementSize(region.Element) > 0;
+        if (terms.FirstOrDefault(a => a is not PhiSym && Repeated(a)) is { } direct) return direct;
+        foreach (var phi in terms.OfType<PhiSym>())
+        {
+            if (seen.Contains(phi)) continue;
+            if (seen.Count > 0 && TypeOf(phi) is { } type && ManagedTypes.IsReferenceType(type) && Repeated(phi)) return phi;
+            if (seen.Count < 16 && seen.Add(phi) && phi.Sources.OfType<Sym>().Select(s => BaseOf(s, seen)).FirstOrDefault(b => b is not null) is { } found) return found;
+        }
+        return Chosen(value) is var (_, first, second) ? BaseOf(first, seen) ?? BaseOf(second, seen) : null;
+    }
+
+    /// <summary>式子里有一项按条件选出来时，两路各自的整个式子。</summary>
+    private (Sym Condition, Sym First, Sym Second)? Chosen(Sym value)
+    {
+        var syms = values.Syms;
+        Sym With(Sym atom, Sym arm) => syms.Binary(BinOp.Add, syms.Binary(BinOp.Sub, value, atom, 64), arm, 64);
+        foreach (var (atom, factor) in Linear(value).Terms)
+            if (factor == 1)
+                switch (atom)
+                {
+                    case OpSym { Op.Kind: OperatorKind.Select, Args: [var condition, var first, var second] }:
+                        return (condition, With(atom, first), With(atom, second));
+                    case ConcatSym { Parts: [OpSym { Op.Kind: OperatorKind.Select, Args: [var condition, var first, var second] }, ConstSym { Value: 0 }] }:
+                        return (condition, With(atom, syms.ZeroExtend(first, 64)), With(atom, syms.ZeroExtend(second, 64)));
+                }
+        return null;
+    }
+
+    /// <summary>移动的指针换成它的基址加下标；wanted 决定要不要换，没有换的时为 null。</summary>
+    private Sym? Unfolded(Sym value, Func<PhiSym, Walk, bool> wanted)
+    {
+        var syms = values.Syms;
+        foreach (var (atom, factor) in Linear(value).Terms)
+            if (factor == 1 && atom is PhiSym moving && Walked(moving) is { Base: { } root } walk && wanted(moving, walk))
+                return syms.Binary(BinOp.Add, syms.Binary(BinOp.Sub, value, moving, 64), syms.Binary(BinOp.Add, root,
+                    syms.Binary(BinOp.Add, syms.Binary(BinOp.Mul, syms.Convert(ConvKind.SignExtend, walk.Index, 64), syms.Const((ulong)walk.Size, 64), 64), syms.Const(unchecked((ulong)walk.Offset), 64), 64), 64), 64);
+        return null;
+    }
+
+    /// <summary>两个地址相减写成走过的元素个数乘以大小；不是这样的差时为 null。</summary>
+    public Sym? Distance(Sym value) => SymTable.Resolve(value) is OpSym { Width: 64, Op: { Kind: OperatorKind.Binary, Binary: BinOp.Add or BinOp.Sub } } difference
+        && Linear(difference).Terms.Where(t => t.Factor == -1).Select(t => t.Atom).ToArray() is [_, ..] subtracted
+        ? Unfolded(difference, (_, walk) => subtracted.Any(s => ReferenceEquals(s, walk.Base)) && Linear(difference).Terms.Count(t => IsAddressRoot(t.Atom)) == 2) : null;
+
+    /// <summary>
+    /// 从 origin 起数是第几个元素（Index 加 Element）、元素内第几个字节：系数是 size 的倍数的项直接除，合流的偏移按它自己的解。除不尽时为 null。
+    /// </summary>
+    private (Sym? Index, long Element, int Inside)? Divided(LinearForm form, int size, long origin, bool exact)
+    {
+        var syms = values.Syms;
+        var constant = unchecked((long)form.Constant);
+        // 第一个元素之前的头可能已在循环外加到基址，循环内只递推相对第一个元素的字节数。
+        var before = constant >= origin ? 0 : origin;
+        Sym? index = null;
+        foreach (var (atom, factor) in form.Terms)
+        {
+            Sym part;
+            // 元素只有一个字节、又从 0 起：偏移本身就是下标，不另建计数器，否则和检查用的下标对不上。
+            if (factor % size == 0 && (size > 1 || (before == 0 || atom is not PhiSym) && !IsAddressRoot(atom)))
+                part = factor == size ? atom : syms.Binary(BinOp.Mul, atom, syms.Const(unchecked((ulong)(factor / size)), 64), 64);
+            // 合流的偏移以几个字节为单位时（元素 20 字节，写成 4 乘以每次加 5 的计数器），按同样的单位解。
+            else if (factor > 0 && size % factor == 0 && before % factor == 0 && atom is PhiSym moving && Walked(moving, (int)(size / factor), before / factor, exact) is { } walk)
+            {
+                part = walk.Index;
+                constant += factor * walk.Offset;
+                before = 0;
+            }
+            else return null;
+            index = index is null ? part : Sum(index, syms.Convert(ConvKind.SignExtend, part, 64), 64);
+        }
+        return ElementOffset(constant - origin, size, true) is var (element, inside) ? (index, element, inside) : null;
+    }
+
+    /// <summary>比例不是元素大小的倍数时，把合流的或按条件选出来的字节偏移换成下标；换不了时为 null。</summary>
+    private (Sym Root, long Offset, Sym? Index, int Scale)? Stepped((Sym Root, long Offset, Sym? Index, int Scale) terms, int start, int size, bool exact)
+    {
+        if (terms.Index is null || size <= 0 || terms.Scale % size == 0 && (size > 1 || terms.Offset >= start)) return null;
+        var syms = values.Syms;
+        return Place(syms.Binary(BinOp.Add, syms.Binary(BinOp.Mul, terms.Index, syms.Const((ulong)terms.Scale, 64), 64), syms.Const(unchecked((ulong)terms.Offset), 64), 64), 0) is var (index, element, inside)
+            ? (terms.Root, start + element * size + inside, index, size) : null;
+
+        (Sym? Index, long Element, int Inside)? Place(Sym value, int depth)
+        {
+            var form = Linear(value);
+            if (Divided(form, size, start, exact) is { } direct)
+                // 从头里开始走的，最初几步不是元素。
+                return !exact && (direct is (null, < 0, _) || form.Terms is [(PhiSym only, > 0 and var unit)] && size % unit == 0 && unchecked((long)form.Constant) is var after
+                    && Walked(only, (int)(size / unit), after >= start ? 0 : start / unit) is { } walk && after + unit * walk.Lowest < start - size) ? null : direct;
+            return depth < 4 && Chosen(value) is var (condition, first, second) && Place(first, depth + 1) is var (i, e, r) && Place(second, depth + 1) is var (j, f, s) && r == s
+                ? (syms.Select(condition, Sum(i, e, 64), Sum(j, f, 64), 64), 0, r) : null;
+        }
     }
 }

@@ -31,7 +31,7 @@ internal sealed class TypeUseAnalysis(MethodAnalysis analysis, TypeOracle oracle
 
     private void Use(Sym value, TypeRef? type, Stmt? user)
     {
-        value = SymTable.Resolve(value);
+        value = oracle.Distance(value) ?? SymTable.Resolve(value);
         if (visited.Add((value, type, user))) pending.Enqueue((value, type, user));
     }
 

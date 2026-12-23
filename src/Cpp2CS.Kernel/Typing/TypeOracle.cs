@@ -51,11 +51,11 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     /// <summary>正在求类型的值与它们的层次，最外层是 0。</summary>
     private readonly Dictionary<Sym, int> active = [];
     /// <summary>
-    /// 求不出类型的 φ。求的过程中碰到外层还在求的值时，那个值先当作未知，得出的结果到它求完时才说得准：
+    /// 求不出类型的 φ，以及没有解的移动的指针（<see cref="Walked"/>）。求的过程中碰到外层还在求的值时，那个值先当作未知，得出的结果到它求完时才说得准：
     /// 记下碰到的最外和最里的层次，最里的一层求完时再定去留。没有这份记录，一串求不出的 φ 每问一次都要从头再算，层层相乘。
     /// </summary>
-    private readonly Dictionary<Sym, (int Outermost, int Innermost)> undetermined = [];
-    private readonly List<List<Sym>> expiring = [];
+    private readonly Dictionary<object, (int Outermost, int Innermost)> undetermined = [];
+    private readonly List<List<object>> expiring = [];
     private (int Outermost, int Innermost) relied = Independent;
     private static readonly (int Outermost, int Innermost) Independent = (int.MaxValue, -1);
     private readonly Dictionary<Call, CallBinding> callees = new(ReferenceEqualityComparer.Instance);
@@ -391,24 +391,25 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         var needs = relied.Outermost >= level ? Independent : relied with { Innermost = Math.Min(relied.Innermost, level - 1) };
         if (level >= expiring.Count || expiring[level] is not { Count: > 0 } held) return needs;
         expiring[level] = [];
-        foreach (var sym in held)
+        foreach (var key in held)
         {
-            undetermined.Remove(sym, out var own);
-            if (unknown) Retain(sym, own.Outermost >= level ? needs : (Math.Min(own.Outermost, needs.Outermost), level - 1));
+            undetermined.Remove(key, out var own);
+            if (unknown) Retain(key, own.Outermost >= level ? needs : (Math.Min(own.Outermost, needs.Outermost), level - 1));
         }
         return needs;
     }
 
-    private void Retain(Sym sym, (int Outermost, int Innermost) needs)
+    private void Retain(object key, (int Outermost, int Innermost) needs)
     {
         if (needs == Independent)
         {
-            memo[sym] = null;
+            if (key is Sym sym) memo[sym] = null;
+            else walks[((PhiSym, int, long, bool))key] = null;
             return;
         }
-        undetermined[sym] = needs;
+        undetermined[key] = needs;
         while (expiring.Count <= needs.Innermost) expiring.Add([]);
-        expiring[needs.Innermost].Add(sym);
+        expiring[needs.Innermost].Add(key);
     }
 
     /// <summary>值的类型正在外层求；用到它的结果都依赖那一层。</summary>
@@ -425,6 +426,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     private void ForgetTypes()
     {
         memo.Clear();
+        walks.Clear();
         undetermined.Clear();
         foreach (var level in expiring) level.Clear();
     }
@@ -508,7 +510,6 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         callees.Clear();
         parts.Clear();
         storeGroups.Clear();
-        cursors.Clear();
         cellTypes = null;
         coverings.Clear();
         slotContents.Clear();
@@ -645,6 +646,8 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                     if (op.Op is { Kind: OperatorKind.Binary, Binary: BinOp.Add or BinOp.Sub })
                     {
                         var other = TypeOf(op.Args[1]);
+                        // 两个地址相减是字节数，不是地址。
+                        if ((operand ?? other) is PointerRef or ByRefRef && op.Width == 64 && Linear(op).Terms.Where(t => IsAddressRoot(t.Atom)).ToArray() is [_, _, ..] roots && roots.Sum(t => t.Factor) == 0) return null;
                         if (operand is PointerRef or ByRefRef && other is not (ByRefRef or PointerRef)) return operand;
                         if (op.Op.Binary == BinOp.Add && other is PointerRef or ByRefRef && operand is not (ByRefRef or PointerRef)) return other;
                     }
@@ -682,6 +685,9 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     public TypeRef? Join(TypeRef a, TypeRef b)
     {
         if (a.Equals(b)) return a;
+        // 引用和装着它的 ByReference<T> 是同一个值，合流处按引用看。
+        if (a is ByRefRef { Element: var held } && held.Equals(Referent(b))) return a;
+        if (b is ByRefRef { Element: var other } && other.Equals(Referent(a))) return b;
         // 表示链上的两层是同一段位，合流处保留外层类型。
         if (Inside(a, b) is not null) return a;
         if (Inside(b, a) is not null) return b;
@@ -778,15 +784,8 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     public (Sym Root, long Offset, Sym? Index, int Scale) Decompose(Sym address)
     {
         var terms = AddressTerms(address);
-        if (terms.Root is PhiSym phi && terms.Index is null && Cursor(phi) is { } cursor)
-            return (cursor.Array!, terms.Offset + cursor.Offset, cursor.Index, cursor.Size);
-        if (RebasedCursor(address) is { } rebased)
-            return (rebased.Array!, rebased.Offset, rebased.Index, rebased.Size);
-        // 第一个元素之前的头可能已在循环外加到基址，循环内只递推相对第一个元素的字节数。
-        if (terms.Index is PhiSym bytes && terms.Scale == 1 && RegionOf(terms.Root) is { Repeats: true } region && !ManagedTypes.IsVoid(region.Element)
-            && OffsetCursor(bytes, ElementSize(region.Element), terms.Offset >= region.Start ? 0 : region.Start) is { } walked)
-            return (terms.Root, terms.Offset + walked.Offset, walked.Index, walked.Size);
-        return terms;
+        return terms.Index is not null && RegionOf(terms.Root) is { Repeats: true } region
+            && Stepped(terms, region.Start, ElementSize(region.Element), region.Kind == LocationKind.Reference) is { } stepped ? stepped : terms;
     }
 
     private readonly Dictionary<Sym, LinearForm> linear = [];
@@ -808,10 +807,16 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     {
         address = SymTable.Resolve(address);
         if (address is LocalSym local) return (local, 0, null, 0);
-        var form = Linear(address);
+        // 移动的指针换成它的基址加下标。几个数组共用一个指针时，别的数组写成两个基址之差加这个指针，换过之后原来的基址就消掉了。
+        // 本身就是引用或指针、又没有别的基址时照旧当基址用；几条路径合到一起的数组元素的地址也是。
+        var given = Linear(address);
+        var unfolded = Unfolded(address, (moving, walk) => (walk.Exact || !(unchecked((long)given.Constant) + walk.Lowest < RegionOf(walk.Base!)!.Value.Start - walk.Size))
+            && (walk.Moving && !walk.Exact || !IsAddressRoot(moving) || given.Terms.Count(t => IsAddressRoot(t.Atom)) > 1));
+        var form = unfolded is null ? given : Linear(unfolded);
         var offset = unchecked((long)form.Constant);
         var bases = form.Terms.Where(t => IsAddressRoot(t.Atom)).ToArray();
-        if (bases.Length > 1 || bases is [(_, not 1)]) return (values.Syms.Zero(64), 0, address, 1);
+        // 指针减去它自己的基址只剩下距离，不是地址。
+        if (bases.Length > 1 || bases is [(_, not 1)] || unfolded is not null && bases.Length == 0) return (values.Syms.Zero(64), 0, address, 1);
         var single = form.Terms.Where(t => t.Factor == 1).Select(t => t.Atom).ToArray();
         var root = bases is [var (only, _)] ? only : single.Length > 1 ? single[1] : single.FirstOrDefault();
         var rest = form.Terms.Where(t => t.Factor != 1 || !ReferenceEquals(t.Atom, root)).ToArray();
@@ -821,7 +826,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         if (rest.Length == 0) return (root ?? address, offset, null, 0);
         var scale = rest.Aggregate(0UL, (g, t) => (ulong)BigInteger.GreatestCommonDivisor(g, BigInteger.Abs(t.Factor)));
         if (scale > int.MaxValue) return (values.Syms.Zero(64), 0, address, 1);
-        if (rest is [(var alone, > 0)]) return (root ?? address, offset, alone, (int)scale);
+        if (rest is [(var alone, > 0)]) return (root ?? address, offset, unfolded is not null && ArrayIndex(values.Syms, alone) is PhiSym { Width: 32 } counter ? counter : alone, (int)scale);
         Sym? index = null;
         foreach (var (atom, factor) in rest.OrderByDescending(t => t.Factor > 0))
         {
@@ -899,8 +904,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             || types.Kind(element) is not (TypeKind.Struct or TypeKind.Int or TypeKind.Bool or TypeKind.Float or TypeKind.Double)) return null;
         var (root, offset, index, scale) = Decompose(address);
         // 缓冲区上单独递推的字节偏移（ptr + φ，φ 从 0 起按元素大小步进）按元素下标解释。
-        if (index is PhiSym bytes && scale == 1 && OffsetCursor(bytes, size, 0) is { } walked)
-            (offset, index, scale) = (offset + walked.Offset, walked.Index, walked.Size);
+        if (Stepped((root, offset, index, scale), 0, size, true) is { } stepped) (_, offset, index, scale) = stepped;
         if (RegionOf(root) is not { Kind: LocationKind.Reference } region || !ManagedTypes.IsVoid(region.Element) || index is null || offset != 0
             || Place(region with { Element = element }, root, 0, index, scale, StorageBits(element)) is not { } location) return null;
         return pointerElements[(SymTable.Resolve(address), size * 8)] = location;
@@ -1017,7 +1021,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
 
     private (Sym Index, int Scale) Rescaled(Sym index, int scale, int size) =>
         scale > size && scale % size == 0
-            ? (values.Syms.Binary(BinOp.Mul, index, values.Syms.Const((ulong)(scale / size), index.Width), index.Width), size)
+            ? (values.Syms.Binary(BinOp.Mul, values.Syms.Convert(ConvKind.SignExtend, index, 64), values.Syms.Const((ulong)(scale / size), 64), 64), size)
             : (index, scale);
 
     /// <summary>下标乘以数组对象类的 element_size（[[array] + 0x104]）时的下标。</summary>

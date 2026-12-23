@@ -70,7 +70,8 @@ internal static class ArrayAddressChecks
         check.True(oracle.Locate(Difference(Add(cursor, a), b), 64) is null && oracle.Locate(Add(cursor, Difference(a, b)), 64) is null,
             "反向作差有几个地址项、没有唯一的基址，不管加减怎样结合都不定位");
         check.True(oracle.Locate(Add(cursor, Difference(a, b)), 64) is null, "减去其他数组的基址不抵消");
-        check.True(oracle.Locate(Add(cursor, Difference(syms.Arg(3, 64), a)), 8) is null, "元素宽度不同不能沿用游标");
+        check.True(oracle.Locate(Add(cursor, Difference(syms.Arg(3, 64), a)), 8) is { Kind: LocationKind.Element, Index: { } eighth } && eighth != first?.Index
+            && eighth == syms.Binary(BinOp.Mul, syms.Convert(ConvKind.SignExtend, first!.Index!, 64), syms.Const(8, 64), 64), "元素宽度不同不能沿用同一个下标，要乘上宽度之比");
 
         Sym Walk(Sym seed, long stride)
         {

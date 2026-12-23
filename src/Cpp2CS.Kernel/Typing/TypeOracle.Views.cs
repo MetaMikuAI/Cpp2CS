@@ -119,11 +119,13 @@ public sealed partial class TypeOracle
 
     /// <summary>
     /// 访问用的下标就是检查过的那个。元素按 64 位下标访问时，检查可以只看它的低 32 位；反过来，检查看了 64 位而元素只用低 32 位，界外的情形不同。
+    /// 检查和寻址各用一个计数器时，要证明它们每一步都相等。
     /// </summary>
     public static bool SameIndex(SymTable syms, Sym used, Sym tested)
     {
         (used, tested) = (ArrayIndex(syms, used), ArrayIndex(syms, tested));
-        return ReferenceEquals(used, tested) || used.Width == 64 && tested.Width == 32 && ReferenceEquals(syms.Slice(used, 0, 32), tested);
+        return ReferenceEquals(used, tested) || used.Width is 32 or 64 && tested.Width == 32 && syms.Slice(used, 0, 32) is var low
+            && (ReferenceEquals(low, tested) || low is PhiSym counter && tested is PhiSym other && Congruence.Shift(syms, counter, other) == 0);
     }
 
     /// <summary>
