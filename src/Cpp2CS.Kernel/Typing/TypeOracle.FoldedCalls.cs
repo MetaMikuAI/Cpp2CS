@@ -354,7 +354,8 @@ public sealed partial class TypeOracle
                 out var receiverSym, out var receiverType))
             {
                 Reject(rejected, rejection);
-                if (rejection != "接收者或实参类型不符") dismissed.Add((entry, candSig));
+                // 缺一个输入、MethodInfo 是空的或指着别的方法：现场已经说明不是它。
+                if (rejection is not ("接收者或实参类型不符" or "MethodInfo 不符" or "缺少输入" or "寄存器实参无定义")) dismissed.Add((entry, candSig));
                 if (rejection == "缺少类初始化依据")
                     RecordEliminated(layer1Eliminated, rejection, [index]);
                 if (genericFailure is not null) lastGenericFailure ??= genericFailure;
@@ -375,8 +376,8 @@ public sealed partial class TypeOracle
             }
         }
 
-        // 整数与 IntPtr、指针互转不留下机器码，来源的类型可能只是同一段内存的另一种读法。有原样相符的候选时不考虑，它因为别的原因
-        // 出局也一样；没有时都留下来排次序，一个也不算唯一。寄存器里放着自己的 MethodInfo 的不受影响。
+        // 整数与 IntPtr、指针互转不留下机器码，来源的类型可能只是同一段内存的另一种读法。有原样相符的候选时不考虑，它因为依据不足
+        // 出局也一样；寄存器里放着自己的 MethodInfo 的不因此出局。没有原样相符的留下来时，剩下的只排次序，一个也不算唯一。
         if (surviving.Any(c => c.Conversion == Conversion.Native && !c.Indicated))
         {
             bool Exact(MethodRef candidate, MachineSignature signature)
@@ -384,9 +385,10 @@ public sealed partial class TypeOracle
                 conversion = Conversion.None;
                 return CheckCandidateArguments(call, candidate, signature, inputs, observedResultTypes.Any(u => u.Buffered)) && conversion == Conversion.None;
             }
-            if (surviving.Any(c => c.Conversion == Conversion.None) || dismissed.Any(d => Exact(d.Method, d.Signature)))
+            var exact = surviving.Any(c => c.Conversion == Conversion.None);
+            if (exact || dismissed.Any(d => Exact(d.Method, d.Signature)))
                 Reject(rejected, "实参要换类型", surviving.RemoveAll(c => c.Conversion == Conversion.Native && !c.Indicated));
-            else surviving = [.. surviving.Select(c => c with { Unsettled = true })];
+            if (!exact) surviving = [.. surviving.Select(c => c with { Unsettled = true })];
         }
 
         // IL2CPP 内联中间构造后可能只剩祖先调用。逐项核对完成后，才知道有无能直接写出的构造。
@@ -2044,7 +2046,7 @@ public sealed partial class TypeOracle
 
         if (!AreValueTypesCompatible(actual, expected, allowStructScalarCoercion: !isReceiver))
         {
-            if (isReceiver || !NativeWord(actual) || !NativeWord(expected)) return false;
+            if (isReceiver || !(NativeWord(actual) && NativeWord(expected)) && !Fixed(actual, expected)) return false;
             Convert(Conversion.Native);
         }
         else if ((types.Kind(actual) == TypeKind.Struct) != (expKind == TypeKind.Struct)) Convert(Conversion.Wrapped);
@@ -2055,6 +2057,10 @@ public sealed partial class TypeOracle
 
     /// <summary>64 位整数、IntPtr 和指针在寄存器里没有区别。ref 不算：它必须指向所说类型的一个值。</summary>
     private bool NativeWord(TypeRef type) => type is PointerRef || types.Kind(type) == TypeKind.Pointer && type is not ByRefRef || types.Kind(type) == TypeKind.Int && types.Bits(type) == Abi.DataLayout.PointerBits;
+
+    /// <summary>fixed 语句把 ref T 当作 T* 或 void* 用，不留下机器码。只认这一个方向、同一种元素。</summary>
+    private bool Fixed(TypeRef from, TypeRef to) =>
+        from is ByRefRef { Element: var referenced } && to is PointerRef { Element: var pointed } && (ManagedTypes.IsVoid(pointed) || TypeRefs.SameInstantiation(referenced, pointed));
 
     private bool AreValueTypesCompatible(TypeRef actual, TypeRef expected, bool allowStructScalarCoercion)
     {

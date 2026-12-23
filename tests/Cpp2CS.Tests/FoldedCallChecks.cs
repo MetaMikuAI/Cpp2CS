@@ -522,8 +522,13 @@ internal static class FoldedCallChecks
         var lazy = f.AddType("A.dll", "Lazy", TypeAttributes.Public);
         f.AddMethod(lazy, ".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, f.Void, token++);
         var guarded = f.AddMethod(lazy, "Guarded", shared, f.Void, token++, f.Param("value", f.Int64));
-        check.True(Pick(0, guarded, handle, wrapped).Kept is [var kept] && kept == wrapped, "原样相符的候选因为别的原因出局时，也不考虑互转");
-        check.True(Pick(2, number, item) is { Only: null, Kept: [] }, "反例：ref 不当作整数");
+        check.True(Pick(0, guarded, handle, wrapped) is { Only: null, Kept: [var kept] } && kept == wrapped, "原样相符的候选因为依据不足出局时，也不考虑互转；剩下的只有一个也不算唯一");
+        check.True(Pick(2, number, handle, item) is { Only: null, Kept: [] }, "反例：ref 不当作整数或 IntPtr");
+        var (pinned, narrower) = (Take("Pinned", new PointerRef(f.Int64)), Take("Narrower", new PointerRef(f.Int32)));
+        check.True(Pick(2, pinned, item) is { Only: null, Kept: [var same] } && same == pinned && Pick(2, pointer, item) is { Only: null, Kept: [var untyped] } && untyped == pointer,
+            "ref T 经 fixed 当作 T* 或 void*，留下但不算唯一");
+        check.True(Pick(2, narrower, item) is { Only: null, Kept: [] }, "反例：ref T 不当作别的元素的指针");
+        check.True(Pick(2, pinned, Take("Reference", new ByRefRef(f.Int64))).Only is { Name: "Reference" }, "有 ref T 的候选时，不考虑 T* 的");
         check.True(Pick(0, wrapped, item).Only == wrapped, "只能包成结构体时照旧");
         check.True(Pick(1, item, Take("Other", new DefinitionRef(host, []))) is { Only: null, Kept: [] }, "反例：IntPtr 不当作对象引用");
     }
@@ -2169,6 +2174,8 @@ internal static class FoldedCallChecks
         var plain = new MethodRef(f.AddMethod(owner, "Plain", shared, f.Void, token++, f.Param("a", f.Int64), f.Param("b", f.Object)), [], []);
         check.True(Resolve([prior, plain], [Argument(0), Argument(1), Info(plain)], out var direct) is { Method: null, SurvivingCandidates: [var unnamed, _] } && unnamed.Method == prior.Method && direct.Signature is null, "反例：直接调用不是泛型实例的方法时不传它的 MethodInfo，寄存器里的只能是残值");
         ignores = null;
+        check.True(Resolve([named, converted], [Argument(0), Argument(1), Expr.C(0, 64)], out _) is { Method: null, SurvivingCandidates: [var remaining] } && remaining.Method == converted.Method,
+            "实参原样相符、但寄存器里没有它要的 MethodInfo 的候选不是目标，不妨碍考虑互转");
 
         // 同一定义的几个实例只差参数宽度，MethodInfo 又在栈上：逐个候选核对，不整体放弃。
         var wide = Generic("Wide", f.Int64, f.Int64, f.Int64).Method;
