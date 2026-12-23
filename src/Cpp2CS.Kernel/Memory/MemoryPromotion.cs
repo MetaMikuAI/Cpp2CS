@@ -10,6 +10,8 @@ namespace Cpp2CS.Recovery.Memory;
 public sealed record Cell(int Id, LocalSpace Space, long Start, int Size, string? Escape)
 {
     public bool Promoted => Escape is null;
+    /// <summary>只写过一次，写的是不传实参的寄存器的入口值：寄存器保存区的一格（或补齐栈的一次压栈），不是局部变量，也不会是缓冲区的一部分。</summary>
+    public bool Saves { get; init; }
     public long End => Start + Size;
     public Storage Storage => Storage.Local(Id, Size * 8);
     public override string ToString() => $"cell{Id} {Space}[{Start:x},{End:x}){(Escape is null ? "" : " 逃逸：" + Escape)}";
@@ -208,7 +210,16 @@ internal sealed class MemoryPromotion
             }
             cells.Add(Make(cells.Count, group.Key, start, end, escape));
         }
-        return new MemoryLayout(cells);
+        return new MemoryLayout([.. cells.Select(c => c with { Saves = c.Promoted && Saves(c) })]);
+    }
+
+    private bool Saves(Cell cell)
+    {
+        var stores = function.Blocks.SelectMany(b => b.Statements).OfType<Store>()
+            .Where(s => Resolve(s.Target) is var (space, offset) && space == cell.Space && offset < cell.End && cell.Start < offset + s.Value.Width / 8).ToArray();
+        return stores is [{ Value: var saved }] && saved is Use { Variable: { Version: 0 } entry }
+            && entry.Storage.Bank is Bank.Gpr or Bank.Vec && entry.Storage != signature.MethodInfo?.Register
+            && !signature.Arguments.Append(signature.Return).OfType<MachineValue>().Any(v => v.Pieces.Any(p => p.Register == entry.Storage));
     }
 
     /// <summary>空间所代表对象的字节数；范围不由访问决定的空间（实参副本、私有栈传值参数、结果缓冲区）才有。</summary>
