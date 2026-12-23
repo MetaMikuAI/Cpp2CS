@@ -607,6 +607,9 @@ internal sealed partial class BodyBuilder
                 return Composite(concat, target, address);
             case ConstSym c:
                 return new ConstantValue(c.Value & Expr.Mask(targetWidth), target, targetWidth);
+            // 几位宽的两个常量按条件取一个（一段标志位）：没有这么窄的整数类型，直接在目标类型里选。
+            case OpSym { Op.Kind: OperatorKind.Select, Width: not (1 or 8 or 16 or 32 or 64), Args: [var condition, ConstSym first, ConstSym second] }:
+                return new ChoiceValue(View(condition, types.Boolean, address), IntegerBits(first, target, address)!, IntegerBits(second, target, address)!, target, targetWidth);
             // 已落成局部的读取（位置可能来自类型判断之后的视图，与位置无关的类型推断看不到）：按局部的类型取整数位。
             case ReadSym read when locals.TryGetValue(read, out var known) && types.Kind(known.Type) is TypeKind.Int or TypeKind.Bool or TypeKind.Pointer:
                 return Resize(known, target);
