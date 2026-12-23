@@ -585,8 +585,10 @@ internal sealed partial class World
             var d = definition!;
             var layout = Layouts.Of(d) ?? throw new Unsupported($"类型 {d} 没有布局");
             var underlying = ManagedTypes.Underlying(d);
-            Put64(klass + RuntimeLayout.ClassElementClass, klass);
-            Put64(klass + RuntimeLayout.ClassCastClass, underlying.Equals(d) ? klass : Klass(underlying));
+            // 枚举的 element_class 与 castClass 都是底层类型，拆箱比较的就是 element_class（GlobalMetadata 按 elementTypeIndex 填这两项）。
+            var element = underlying.Equals(d) ? klass : Klass(underlying);
+            Put64(klass + RuntimeLayout.ClassElementClass, element);
+            Put64(klass + RuntimeLayout.ClassCastClass, element);
             if (d.Definition.DeclaringType is { } outer)
                 Put64(klass + RuntimeLayout.ClassDeclaringType, Klass(new DefinitionRef(outer, d.Arguments.Take(outer.GenericParameters.Count).ToArray())));
             if (d.Definition.BaseType?.Substitute(d.Arguments, []) is { } baseType) Put64(klass + RuntimeLayout.ClassParent, Klass(baseType));
@@ -974,7 +976,7 @@ internal sealed partial class World
         var type = declared;
         // 提示类型可作为 declared 的值时直接取用；是接口或抽象类时，取 declared 的具体子类中同时满足它的
         var hinted = Hints.Types.Select(t => Index.HintCandidates(declared, t)).Where(c => c.Length > 0)
-            .Concat(Hints.Boxed.Where(t => !SharedTypes.IsVariableSized(t) && (declared.Equals(Types.Object) || Types.IsAssignable(t, declared))).Select(t => new[] { t })).ToArray();
+            .Concat(Hints.Boxed.Where(t => !SharedTypes.IsVariableSized(t) && Types.IsBoxAssignable(t, declared) && t is DefinitionRef boxed && Index.IsBuildable(boxed)).Select(t => new[] { t })).ToArray();
         if (hinted.Length > 0 && rng.Next(2) == 0)
         {
             var group = hinted[rng.Next(hinted.Length)];

@@ -19,7 +19,9 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         FirstElement("System.String", "GetRawStringData");
         ByReference();
         Unbox();
+        BoxedInputs();
         Offsets();
+        LocalStorage();
     }
 
     /// <param name="covered">机器码要基本走到，免得样本根本没有用到这个内建；接收者的输入总不为空，检查它的分支走不到。</param>
@@ -66,6 +68,10 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
             // 取 ulong 的重载在库里有真正的方法体，经 IntPtr 转一次，多一个调用事件；调用它的地方仍然换成内建，与取 IntPtr 的相同。
             && !m.Method.Parameters.Any(p => p.Type.Equals(Types.Corlib("System.UInt64")))).DistinctBy(e => e.Method).ToArray();
         checks.True(entries.Length > 0, $"映像里有 Unsafe.{shape} 的实例");
+        // 元素个数可以是 int，也可以是 IntPtr：前者有符号扩展，后者直接是 64 位。
+        if (shape == "Add(&i)")
+            foreach (var count in new[] { Types.Int32, Types.Corlib("System.IntPtr") })
+                checks.True(entries.Any(e => e.Method!.Method.Parameters[1].Type.Equals(count)), $"映像里有元素个数是 {count} 的 Unsafe.Add");
         foreach (var entry in entries)
         {
             Right(Forward(entry.Method!), $"{entry.Method}", entry.Address, contracts: true);
@@ -193,6 +199,7 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
             Wrong(Equals(checks: false), "unbox.any 值类型：空引用和别的类型要抛异常");
             Wrong(Equals(checks: true, other: Types.Corlib("System.Int64")), "unbox.any 值类型：装箱的类型不同要抛异常");
         }
+        UnboxEnum();
         if (Find("Corpus.Construction", "TaggedFrom") is { } tagged && Find("Corpus.Tagged", ".ctor") is { } create)
         {
             var box = new DefinitionRef(facts.Model.Types.Single(t => t.FullName == "Corpus.Box"), []);
@@ -206,6 +213,131 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
             });
             Right(From(OpCodes.Unbox_Any), "unbox.any 引用类型");
             Wrong(From(OpCodes.Isinst), "unbox.any 引用类型：转换失败要抛异常");
+        }
+    }
+
+    /// <summary>枚举与底层类型可以互拆：装箱的是枚举，拆成 int 也取出它的值。</summary>
+    private void UnboxEnum()
+    {
+        if (Find("System.Runtime.Serialization.SerializationInfo", "GetInt32") is not { } get || Find("System.Runtime.Serialization.SerializationInfo", "GetElement") is not { } element
+            || Find("System.Type", "GetTypeFromHandle") is not { } handle || facts.Model.Types.FirstOrDefault(t => t.FullName == "System.Runtime.Serialization.IFormatterConverter")?.Methods.FirstOrDefault(m => m.Name == "ToInt32") is not { } convert) return;
+        var enumeration = new DefinitionRef(facts.Model.Types.Single(t => t.FullName == "System.Runtime.Serialization.Formatters.Binary.InternalPrimitiveTypeE"), []);
+        checks.Equal(Types.Int32, ManagedTypes.Underlying(enumeration), "样本枚举的底层类型是 int");
+        // strict：装箱的必须正好是 int。最后两条执行不到，只为让输入里有装箱的枚举和 long。
+        UnitBody Get(bool strict) => new(get, (b, il) =>
+        {
+            var (type, value) = (b.Local(Types.Corlib("System.Type")), b.Local(Types.Object));
+            var (other, unbox) = (il.Create(OpCodes.Ldarg_0), il.Create(OpCodes.Ldloc, value));
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Ldloca, type);
+            il.Emit(OpCodes.Call, b.Method(element));
+            il.Emit(OpCodes.Stloc, value);
+            il.Emit(OpCodes.Ldloc, type);
+            il.Emit(OpCodes.Ldtoken, b.Type(Types.Int32));
+            il.Emit(OpCodes.Call, b.Method(handle));
+            il.Emit(OpCodes.Bne_Un, other);
+            if (strict)
+            {
+                il.Emit(OpCodes.Ldloc, value);
+                il.Emit(OpCodes.Brfalse, unbox);
+                il.Emit(OpCodes.Ldloc, value);
+                il.Emit(OpCodes.Isinst, b.Type(Types.Int32));
+                il.Emit(OpCodes.Brtrue, unbox);
+                il.Emit(OpCodes.Newobj, b.Method(new(Types.Corlib("System.InvalidCastException").Definition.Methods.First(m => m is { Name: ".ctor", Parameters.Count: 0 }), [], [])));
+                il.Emit(OpCodes.Throw);
+            }
+            il.Append(unbox);
+            il.Emit(OpCodes.Unbox_Any, b.Type(Types.Int32));
+            il.Emit(OpCodes.Ret);
+            il.Append(other);
+            il.Emit(OpCodes.Ldfld, b.Field(new(get.Method.Owner.Fields.Single(f => f.Name == "m_converter"), get.DeclaringType)));
+            il.Emit(OpCodes.Ldloc, value);
+            il.Emit(OpCodes.Callvirt, b.Method(new(convert, [], [])));
+            il.Emit(OpCodes.Ret);
+            il.Emit(OpCodes.Unbox_Any, b.Type(enumeration));
+            il.Emit(OpCodes.Unbox_Any, b.Type(Types.Corlib("System.Int64")));
+        });
+        // 要同时碰上“类型是 int”和“装的是枚举”，多跑几组。
+        foreach (var strict in new[] { false, true })
+        {
+            var outcome = judge.Run(Get(strict), cases: 512);
+            checks.True(outcome.Verdict == (strict ? ExecutionVerdict.Mismatch : ExecutionVerdict.Verified), $"unbox.any 把装箱的枚举拆成底层类型{(strict ? "，只认类型正好相同的，应当不一致" : "，写对时应当一致")}：{outcome.Verdict.Label()} {outcome.Matches}/{outcome.TotalCases} {outcome.Detail}");
+        }
+    }
+
+    /// <summary>装箱输入：凡是装箱值放得进去的声明类型都要有，不只是 object。</summary>
+    private void BoxedInputs()
+    {
+        var vehicle = Types.CorlibMethod("System.String", "get_Length")!;
+        CilInterpreter Interpreter(int added, out Mono.Cecil.MethodDefinition definition)
+        {
+            var body = new UnitBody(vehicle, (b, il) =>
+            {
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Unbox_Any, b.Type(Types.Int32));
+                il.Emit(OpCodes.Ldc_I4, added);
+                il.Emit(OpCodes.Add);
+                il.Emit(OpCodes.Ret);
+            });
+            definition = body.Definition;
+            return new(body.Model(), index);
+        }
+        foreach (var declared in new[] { "System.Object", "System.ValueType", "System.IComparable" })
+        {
+            var differs = 0;
+            for (var seed = 0; seed < 32; seed++)
+            {
+                string? Run(int added)
+                {
+                    var world = new World(index, seed, new Hints([], []) { Boxed = [Types.Int32] }, null);
+                    return Interpreter(added, out var definition).Run(world, definition, vehicle, [StackValue.O(world.Value(Types.Corlib(declared), "arg0", 0))]).Result;
+                }
+                if (Run(1) != Run(2)) differs++;
+            }
+            checks.True(differs >= 8, $"形参是 {declared}，拆箱后加一与加二应当看得出不同：{differs}/32");
+        }
+        var nullable = new DefinitionRef(Types.Corlib("System.Nullable").Definition, [Types.Int32]);
+        var both = new UnitBody(vehicle, (b, il) =>
+        {
+            il.Emit(OpCodes.Unbox_Any, b.Type(nullable));
+            il.Emit(OpCodes.Unbox_Any, b.Type(Types.Int32));
+        });
+        checks.True(ExecutionCheck.HintsOf(both.Definition, both.Model()).Boxed is [var only] && only.Equals(Types.Int32), "没有装箱的 Nullable，装的是里面的值");
+    }
+
+    /// <summary>引用加偏移不能越出 CIL 自己的局部变量：写到外面再读回来，两侧看上去相同，也不能算一致。</summary>
+    private void LocalStorage()
+    {
+        var length = Types.CorlibMethod("System.String", "get_Length")!;
+        UnitBody Through(int offset, bool unsafely) => new(length, (b, il) =>
+        {
+            var (value, next) = (b.Local(Types.Corlib("System.UInt64")), b.Local(Types.Corlib("System.UInt64")));
+            void At()
+            {
+                il.Emit(OpCodes.Ldloca, value);
+                il.Emit(OpCodes.Ldc_I4, offset);
+                if (unsafely) il.Emit(OpCodes.Call, b.Method(new(Types.Corlib("System.Runtime.CompilerServices.Unsafe").Definition.Methods.First(m => UnsafeMembers.Shape(m) == "AddByteOffset(&i)" && m.Parameters[1].Type.Equals(Types.Corlib("System.IntPtr"))), [], [Types.Corlib("System.UInt64")])));
+                else il.Emit(OpCodes.Add);
+            }
+            il.Emit(OpCodes.Ldloca, next);
+            il.Emit(OpCodes.Pop);
+            At();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldfld, b.Field(new(Types.String.Definition.Fields.Single(f => !f.IsStatic && f.Type.Equals(Types.Int32)), Types.String)));
+            il.Emit(OpCodes.Stind_I4);
+            At();
+            il.Emit(OpCodes.Ldind_I4);
+            il.Emit(OpCodes.Ret);
+        });
+        foreach (var unsafely in new[] { false, true })
+        {
+            Right(Through(4, unsafely), "写到局部变量里面再读回");
+            foreach (var offset in new[] { 6, 8, 16, 32, -4, -16 })
+            {
+                var outcome = judge.Run(Through(offset, unsafely));
+                checks.True(outcome.Verdict == ExecutionVerdict.NotCheckable, $"写到局部变量之外（偏移 {offset}）再读回，应当不下结论：{outcome.Verdict.Label()} {outcome.Matches}/{outcome.TotalCases} {outcome.Detail}");
+            }
         }
     }
 
