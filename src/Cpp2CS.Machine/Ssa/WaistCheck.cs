@@ -54,6 +54,7 @@ public static class WaistCheck
         Binary { Op: BinOp.Rol } => "循环左移",
         Binary { Op: BinOp.SDiv or BinOp.UDiv or BinOp.SRem or BinOp.URem, Width: < 32 } => "8、16 位除法",
         Compare { Left: Const } => "比较的常量在左",
+        Compare { Cond: Cond.Sle or Cond.Sge, Right: Const { Width: <= 64 } bound } compare when bound.Signed != 0 && bound.Signed != (compare.Cond == Cond.Sge ? -1L << (bound.Width - 1) : ~(-1L << (bound.Width - 1))) => "有符号的界带等号",
         Ir.Convert { Kind: ConvKind.ZeroExtend or ConvKind.SignExtend or ConvKind.Truncate, Operand: Const, Width: <= 64 } => "常量没有折到底",
         { Width: 128 } when e is not Ir.Convert { Kind: ConvKind.ZeroExtend, Operand: Const { Width: 64 } } && IsZero(e) => "宽零的另一种写法",
         _ => null,
