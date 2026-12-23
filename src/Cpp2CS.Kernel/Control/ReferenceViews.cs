@@ -61,8 +61,9 @@ internal static class ReferenceViews
                             flagGuardCandidates.Add(copy.Target.Variable);
                     }
             }
+            var addressed = body.Blocks.SelectMany(b => b.Statements).SelectMany(Lent).ToHashSet();
             foreach (var (variable, list) in definitions)
-                if (list.Count == 1 && list[0] is IsInstValue cast && KeyOf(cast.Operand) is { } source)
+                if (list.Count == 1 && list[0] is IsInstValue cast && KeyOf(cast.Operand) is { } source && !addressed.Contains(source))
                     aliases[variable] = (source, cast.Target);
         }
 
@@ -99,6 +100,19 @@ internal static class ReferenceViews
                 }
             }
             return Rewrite();
+        }
+
+        /// <summary>语句按引用交出去或整个改写的局部与实参：之后里面放的可能是别的对象，检查过的类型不再说明它。</summary>
+        private static IEnumerable<RefKey> Lent(ManagedStatement statement) => ManagedValues.Of(statement).Concat(ManagedValues.CopiedValues(statement)).SelectMany(ManagedValues.Walk)
+            .OfType<AddressValue>().Select(a => a.Target).Concat(statement is ManagedStore store ? [store.Target] : []).Select(KeyOf).OfType<RefKey>();
+
+        private static void Forget(ManagedStatement statement, BlockState state)
+        {
+            foreach (var key in Lent(statement))
+            {
+                state.Refs.Remove(key);
+                InvalidateGuards(key, state.Guards);
+            }
         }
 
         private static BlockState CloneState(BlockState source) =>
@@ -192,6 +206,7 @@ internal static class ReferenceViews
         /// <summary>按语句更新块内状态；遇到终结语句时把出边状态并入目标块并返回 true。</summary>
         private bool Propagate(ManagedStatement statement, BlockState state, Queue<int> work, HashSet<int> queued)
         {
+            Forget(statement, state);
             switch (statement)
             {
                 case ManagedCheck check:
@@ -493,6 +508,7 @@ internal static class ReferenceViews
                     }
                     var current = RewriteStatement(statement, state);
                     statements.Add(current);
+                    Forget(statement, state);
                     if (statement is ManagedCheck check) RefineCondition(check.Condition, false, state);
                     else if (statement is ManagedAssignment assignment) TransferAssignment(assignment.Target, assignment.Value, state);
                     else if (statement is ManagedCall { Result: { } result } && KeyOf(result) is { } resultKey)

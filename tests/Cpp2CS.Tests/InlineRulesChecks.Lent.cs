@@ -274,5 +274,21 @@ internal static partial class InlineRulesChecks
                     (same, f.One(same, new ManagedReturn(1, identity ? f.Equal(new AddressValue(Part(0)), new AddressValue(Part(1))) : f.Equal(Part(0), Part(1))))),
                     (m, f.One(m, f.Let(1, c, f.Arg(0, type)), f.Let(2, d, f.Arg(0, type)), f.Call(3, same, Flag(8), null, new AddressValue(c), new AddressValue(d)), f.Call(4, core, null, null, Flag(8)), new ManagedReturn(5, null)))), m);
             });
+
+        // 类型检查之后，局部经 ref 传给别的方法换掉了：同一块里和后面的块里，已知的类型都不再成立。
+        {
+            var f = new Lab();
+            var leaf = Env.Ref(f.Class("Leaf", f.Object));
+            var swap = f.Method(f.Pool, "Swap", f.E.Void, ("x", Ref(f.Object)));
+            var caller = f.Caller(f.E.Void, ("n", f.Object));
+            var x = f.Local(1, f.Object);
+            var body = f.Blocks(caller,
+                (0x10, [f.Let(0x10, x, f.Arg(0, f.Object)), new ManagedBranch(0x11, f.Equal(new IsInstValue(x, leaf), f.Null(leaf)), Lab.To(0x30), Lab.To(0x20))]),
+                (0x20, [f.Call(0x20, swap, null, null, new AddressValue(x)), f.Call(0x21, f.Use, null, null, x), new ManagedJump(0x22, Lab.To(0x24))]),
+                (0x24, [f.Call(0x24, f.Use, null, null, x), new ManagedReturn(0x25, null)]), (0x30, [new ManagedReturn(0x30, null)]));
+            var viewed = Recovery.Control.ReferenceViews.Run(body, f.E.Types);
+            var casts = viewed.Blocks.SelectMany(b => b.Statements).SelectMany(ManagedValues.Of).SelectMany(ManagedValues.Walk).OfType<CheckedCastValue>().ToArray();
+            check.Equal(0, casts.Length, "交出的地址：类型检查之后局部经 ref 换掉了，原来的类型不再成立");
+        }
     }
 }
