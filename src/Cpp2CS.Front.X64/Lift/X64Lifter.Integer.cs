@@ -609,9 +609,11 @@ internal sealed partial class X64LiftEmitter
         {
             if (!TryReadReg(Register.AX, out var ax)) return false;
             var dividend = SaveTemp(ax);
-            var extDivisor = SaveTemp(Resize(divisor, 16, isSigned));
-            var q = SaveTemp(Slice(new Binary(divOp, dividend, extDivisor, 16), 0, 8));
-            var r = SaveTemp(Slice(new Binary(remOp, dividend, extDivisor, 16), 0, 8));
+            // 32 位除法算出的商和余数相同，C 里也没有更窄的除法。
+            var extDividend = SaveTemp(Resize(dividend, 32, isSigned));
+            var extDivisor = SaveTemp(Resize(divisor, 32, isSigned));
+            var q = SaveTemp(Slice(new Binary(divOp, extDividend, extDivisor, 32), 0, 8));
+            var r = SaveTemp(Slice(new Binary(remOp, extDividend, extDivisor, 32), 0, 8));
             TryWriteReg(Register.AL, q);
             TryWriteReg(Register.AH, r);
             return true;

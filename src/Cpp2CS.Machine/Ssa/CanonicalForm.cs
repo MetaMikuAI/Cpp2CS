@@ -13,6 +13,7 @@ namespace Cpp2CS.Machine.Ssa;
 /// <item>同一个值的倍数只写一次：x &lt;&lt; 3 而不是 x * 8，x * 24 而不是 (x + (x &lt;&lt; 1)) &lt;&lt; 3。倍数是 2 的幂时写左移，其余写乘法。</item>
 /// <item>算完再截断写成在窄的宽度上算。</item>
 /// <item>比较的常量在右，有符号的界不带等号。</item>
+/// <item>没有循环左移；移位量不带多余的掩码与扩展。</item>
 /// <item>寄存器的部分写不带着没有人读的旧值。有的指令集里 8、16 位写与标量浮点写保留寄存器其余的位，有的总是扩展到整个寄存器；
 /// 其余的位没有人读时两者相同，写成零扩展。帧单元的部分写各平台相同，不动。</item>
 /// <item>帧地址只写成入口 SP 加偏移。编译器按对齐把加法写成按位或，把向下对齐写成按位与，低四位由偏移和入口 SP 的余数算出。</item>
@@ -143,6 +144,12 @@ public static class CanonicalForm
                 return Fold.Convert(constant.Kind, constant.Operand, constant.Width);
             case Ir.Convert { Kind: ConvKind.Truncate, Operand: Binary { Width: <= 64 } } narrowed:
                 return Narrow(narrowed.Operand, narrowed.Width);
+            case Binary { Op: BinOp.Rol } left:
+                return new Binary(BinOp.Ror, left.Left, Fold.Binary(BinOp.Sub, Expr.C(0, left.Right.Width), left.Right, left.Right.Width), left.Width);
+            case Binary { Op: BinOp.Ror, Right: Const by } right when by.Value >= (ulong)right.Width:
+                return new Binary(BinOp.Ror, right.Left, Expr.C(by.Value % (ulong)right.Width, by.Width), right.Width);
+            case Binary { Op: BinOp.AShr or BinOp.LShr or BinOp.Shl or BinOp.Ror, Width: 32 or 64, Right: not Const } shift when Amount(shift.Right, shift.Width) is var amount && amount != shift.Right:
+                return new Binary(shift.Op, shift.Left, amount, shift.Width);
             case Compare compare:
                 return Comparison(compare);
             case Binary { Op: BinOp.Mul or BinOp.Shl, Width: <= 64 } product when Multiple(product) is var (value, factor):
@@ -171,6 +178,19 @@ public static class CanonicalForm
         Binary { Op: BinOp.Add or BinOp.Sub or BinOp.Mul or BinOp.And or BinOp.Or or BinOp.Xor } both => Narrow(both.Left, width) is { } left && Narrow(both.Right, width) is { } right ? Fold.Binary(both.Op, left, right, width) : null,
         _ => null,
     };
+
+    /// <summary>移位量只看低 5 或 6 位，机器自己会截断：不带多余的掩码与扩展，宽度与被移的值相同。</summary>
+    private static Expr Amount(Expr value, int width)
+    {
+        var bits = BitOperations.Log2((uint)width);
+        while (true)
+            if (value is Binary { Op: BinOp.And, Right: Const mask } masked && (mask.Value & Expr.Mask(bits)) == Expr.Mask(bits)) value = masked.Left;
+            else if (value is Ir.Convert { Kind: ConvKind.ZeroExtend or ConvKind.SignExtend or ConvKind.Truncate } resized && resized.Operand.Width >= bits && resized.Operand.Width <= 64) value = resized.Operand;
+            else break;
+        if (value is Binary { Op: BinOp.Sub, Left: Const { Value: 0 } } negated) return new Binary(BinOp.Sub, Expr.C(0, width), Amount(negated.Right, width), width);
+        if (value is Use use && use.Width < width && use.Variable.Width >= width) return use with { Width = width };
+        return Fold.Convert(value.Width > width ? ConvKind.Truncate : ConvKind.ZeroExtend, value, width);
+    }
 
     /// <summary>比较：常量在右；有符号的界写成不带等号的一侧（x &gt; 4 而不是 x &gt;= 5），界在 0 上时写 0。</summary>
     private static Expr? Comparison(Compare e)
