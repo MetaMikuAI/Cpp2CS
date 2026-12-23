@@ -1,5 +1,6 @@
 using System.Reflection;
 using Cpp2CS.Ir;
+using Cpp2CS.Machine.Flow;
 using Cpp2CS.Output;
 using Cpp2CS.Pipeline;
 
@@ -143,6 +144,39 @@ internal static class UncheckedArrayChecks
         }
         check.Equal("0：[#1]；[#1]", Twice(true), "同一个字段读了两次、各自检查过：都写 ref a[i]");
         check.Equal("1：", Twice(false), "反例：第二次读到的数组没有检查过，对前一次的检查不算数");
+
+        // 数组是两个里选出来的一个，只检查过其中一个的别的下标。
+        string Chosen(bool covered)
+        {
+            var taking = f.AddMethod(taker, $"Take{token}", shared, f.Void, token++, f.Param("place", new ByRefRef(f.Int64)));
+            var choosing = f.AddMethod(inside.Owner, $"Choose{token}", shared, f.Void, token++, f.Param("items", new ArrayRef(f.Int64, 1)), f.Param("i", f.Int32), f.Param("n", f.Int32), f.Param("others", new ArrayRef(f.Int64, 1)));
+            var others = Argument(3, 64);
+            Stmt Inside(Expr from, Expr index) => new Call(0x14, CallKind.Direct, Expr.C(0, 64)) { Op = new RuntimeOp(OpKind.BoundsCheck, null), Sources = [Storage.Gpr(1), Storage.Gpr(2)], Arguments = [index, new Load(Plus(from, Expr.C(0x18, 64)), 32)] };
+            var chosen = new Select(new Compare(Cond.Eq, n, Expr.C(0, 32)), items, others, 64);
+            var at = Plus(Plus(chosen, Expr.C(0x20, 64)), new Binary(BinOp.Shl, Wide(i), Expr.C(3, 64), 64));
+            var (statements, holes) = LocationChecks.Lowered(f, choosing, [Inside(items, covered ? i : n), new Call(0x20, CallKind.Direct, Expr.C(0x5000, 64)) { Resolved = new(taking, [], []), Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [at, Expr.C(0, 64)] }]);
+            return $"{holes}：" + string.Join("；", statements.OfType<ManagedCall>().Select(s => Place(s.Invocation.Arguments[0])));
+        }
+        check.Equal("0：数据区+#1", Chosen(false), "数组是选出来的，只检查过别的下标：不写 ref a[i]");
+        check.Equal("0：数据区+#1", Chosen(true), "数组是选出来的，只检查过其中一个：另一个可能更短，不写 ref a[i]");
+
+        // 检查在 try 里，抛出之后处理块取同一个元素的地址。
+        string Handled(bool handler, Stmt? guard = null, bool branches = false)
+        {
+            var taking = f.AddMethod(taker, $"Take{token}", shared, f.Void, token++, f.Param("place", new ByRefRef(f.Int64)));
+            var take = new Call(0x40, CallKind.Direct, Expr.C(0x5000, 64)) { Resolved = new(taking, [], []), Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [Element(Wide(i)), Expr.C(0, 64)] };
+            Block[] blocks = [new(0) { End = 0x20, Statements = [guard ?? Bounds(i), .. branches ? [new Branch(0x18, new Compare(Cond.Uge, i, length), 0x20, 0x60)] : Array.Empty<Stmt>()] }, new(0x20) { End = 0x40, Statements = [new Return(0x20)] }, new(0x40) { End = 0x60, IsLandingPad = handler, Statements = [take, new Return(0x44)] }, .. branches ? [new(0x60) { End = 0x70, Statements = [new Return(0x60)] }] : Array.Empty<Block>()];
+            MachineFunction.AddEdge(blocks[0], blocks[handler ? 1 : 2]);
+            if (branches) MachineFunction.AddEdge(blocks[0], blocks[3]);
+            if (handler) MachineFunction.AttachHandler(blocks[0], blocks[2]);
+            var (lowered, holes) = LocationChecks.Lowered(f, inside, handler ? blocks : [blocks[0], blocks[2]]);
+            return $"{holes}：" + string.Join("；", lowered.SelectMany(b => b.Statements).OfType<ManagedCall>().Select(s => Place(s.Invocation.Arguments[0])));
+        }
+        check.Equal("0：[#1]", Handled(false), "检查做完了才走到：写 ref a[i]");
+        check.Equal("0：数据区+#1", Handled(true), "反例：检查抛出之后经处理块走到，下标正是在界外的那个");
+        check.Equal("0：[#1]", Handled(false, Unless(new Compare(Cond.Uge, i, length))), "别的条件说明在界内，做完了才走到：写 ref a[i]");
+        check.Equal("0：数据区+#1", Handled(true, Unless(new Compare(Cond.Uge, i, length))), "反例：说明在界内的条件抛出之后经处理块走到");
+        check.Equal("0：数据区+#1", Handled(true, new Call(0x10, CallKind.Direct, Expr.C(0, 64)) { Op = new RuntimeOp(OpKind.ThrowIf, "System.NullReferenceException"), Sources = [Storage.Gpr(1)], Arguments = [new Compare(Cond.Eq, n, Expr.C(0, 32))] }, branches: true), "反例：处理块不是前一块末尾分支的哪一侧");
 
         // 写出：过得了检查和 ILVerify。
         var array = new ArgumentValue(0, new ArrayRef(f.Int64, 1), 64);

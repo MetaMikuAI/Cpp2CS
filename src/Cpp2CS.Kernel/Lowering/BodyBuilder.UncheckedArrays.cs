@@ -34,7 +34,7 @@ internal sealed partial class BodyBuilder
         var syms = values.Syms;
         var index = location.Index is { } variable ? syms.Convert(ConvKind.SignExtend, SymTable.Resolve(variable), 64) : syms.Const((ulong)location.ConstantIndex, 64);
         if (currentBlock is not { } here) return null;
-        bool Reached(Block block, int at) => block == here ? at < currentIndex : uses.Order.Dominates(block.Index, here.Index);
+        bool Reached(Block block, int at) => block == here ? at < currentIndex : uses.Order.Dominates(block.Index, here.Index) && Completed(block, here);
         var checks = uses.Checks.GetValueOrDefault(array) ?? [];
         if (reference)
         {
@@ -48,8 +48,8 @@ internal sealed partial class BodyBuilder
         }
         // 下标由这个数组自己的长度算出来（a[a.Length - 1]、a[h % a.Length]）时，检查已经化简成别的条件，或者根本不用检查。
         else if (uses.Compared.Contains(array) || Measures(index, array, []) || checks.Any(c => Covers(c.Index, index, array))) return null;
-        // 数组本身是合流的值：检查可能在合流之前，对着各个来源做过。
-        if (Sources(location.Base!, []).Any(s => uses.Compared.Contains(s) || uses.Checks.ContainsKey(s))) return null;
+        // 数组本身是合流的值：检查可能在合流之前，对着各个来源做过。只取地址时说不清就按没有检查过写。
+        if (!reference && Sources(location.Base!, []).Any(s => uses.Compared.Contains(s) || uses.Checks.ContainsKey(s))) return null;
         (Sym Base, Sym Distance)? nearest = null;
         foreach (var (known, block, at, _) in checks)
         {
@@ -67,6 +67,20 @@ internal sealed partial class BodyBuilder
         }
         // 取数组元素的引用时核对元素类型（ldelema，III.4.9）：object[] 里装的是 string[] 就抛异常，原生没有这个核对。
         return nearest is { } from && Exact(element) ? (from.Base, from.Distance) : (null, index);
+    }
+
+    /// <summary>block 支配 here 时，走到 here 之前 block 一定做完了：里面的检查抛出之后，经处理块也走得到 here 的不算。</summary>
+    private static bool Completed(Block block, Block here)
+    {
+        if (block.Handler is not { } handler) return true;
+        var pending = new Stack<Block>([handler]);
+        var seen = new HashSet<Block> { block };
+        while (pending.TryPop(out var at))
+        {
+            if (at == here) return false;
+            if (seen.Add(at)) foreach (var next in at.Successors) pending.Push(next);
+        }
+        return true;
     }
 
     /// <summary>能不能经核心库的内部方法按引用取这种元素；指针不能作泛型实参。</summary>
@@ -102,9 +116,9 @@ internal sealed partial class BodyBuilder
     {
         for (var block = here; ;)
         {
-            for (var i = 0; i < (block == here ? Math.Min(currentIndex, block.Statements.Count) : block.Statements.Count); i++)
+            for (var i = 0; i < (block == here ? Math.Min(currentIndex, block.Statements.Count) : Completed(block, here) ? block.Statements.Count : 0); i++)
                 if (block.Statements[i] is Call { Op.Kind: OpKind.ThrowIf } guard && values.Operands(guard) is [_, var thrown, ..] && Below(thrown, false) is var (tested, measured) && measured == array) yield return tested;
-            if (block.Predecessors is [var before] && before.Statements.LastOrDefault() is Ir.Branch branch && branch.Target != branch.Fallthrough
+            if (block.Predecessors is [var before] && !block.IsLandingPad && before.Statements.LastOrDefault() is Ir.Branch branch && branch.Target != branch.Fallthrough
                 && Below(values.Operands(branch)[0], branch.Target == block.Start) is var (passed, length) && length == array) yield return passed;
             var parent = order.Idom[block.Index];
             if (parent < 0 || parent == block.Index) yield break;
