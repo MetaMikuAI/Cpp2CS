@@ -491,13 +491,11 @@ internal sealed partial class CilBodyWriter
         _ => false,
     };
 
+    /// <summary>地址是对只读存储取的。从只读字段里读出来的引用或指针不算：只读的是装着它的字段，不是它所指的内存。</summary>
     private bool IsReadonlyAddress(ManagedValue value) => value switch
     {
         UnboxAddressValue => true,
         AddressValue a => IsReadonlyTarget(a.Target),
-        FieldValue f => IsReadonlyFieldChain(f),
-        StaticFieldValue s => IsReadonlyField(s.Field.Field),
-        IndirectValue i => IsReadonlyAddress(i.Address),
         _ => false,
     };
 
@@ -511,10 +509,10 @@ internal sealed partial class CilBodyWriter
         _ => false,
     };
 
+    /// <summary>只读沿内嵌的值类型往里传；字段里装的是对象引用时，所指对象的字段另算。</summary>
     private bool IsReadonlyFieldChain(FieldValue field) =>
         IsReadonlyField(field.Field.Field)
-        || (field.Receiver is FieldValue or StaticFieldValue or AddressValue or IndirectValue or UnboxAddressValue
-            && IsReadonlyTarget(field.Receiver));
+        || (field.Receiver is AddressValue or UnboxAddressValue || types.Kind(field.Receiver.Type) == TypeKind.Struct) && IsReadonlyTarget(field.Receiver);
 
     private bool IsReadonlyField(FieldDef field) =>
         (field.Attributes & System.Reflection.FieldAttributes.InitOnly) != 0 && !InOwnerInitializer(field);

@@ -403,7 +403,8 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
     private EmissionProblem? ReadonlyWriteProblem(ManagedValue value, bool member = false)
     {
         if (value is AddressValue a) return ReadonlyWriteProblem(a.Target, member);
-        if (value is IndirectValue indirect) return ReadonlyWriteProblem(indirect.Address, member);
+        // 经只读字段里的引用或指针写入时，写的不是这个字段。
+        if (value is IndirectValue indirect) return indirect.Address is AddressValue taken ? ReadonlyWriteProblem(taken.Target, member) : null;
         if (value is not FieldValue field) return null;
         if (WritesReadonly(field.Field, member) && (field.Field.Field.Attributes & System.Reflection.FieldAttributes.InitOnly) != 0
             && !(methodContext.Method.Name == ".ctor" && methodContext.Method.Owner == field.Field.Field.Owner))

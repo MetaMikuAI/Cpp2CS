@@ -72,6 +72,10 @@ internal static class AddressEmissionChecks
         public required FieldDef HolderLeaf { get; init; }
         public required FieldDef HolderNestedField { get; init; }
         public required FieldDef HolderNestedLeaf { get; init; }
+        public required FieldDef HolderPointer { get; init; }
+        public required FieldDef HolderOwned { get; init; }
+        public required DefinitionRef Owned { get; init; }
+        public required FieldDef OwnedLeaf { get; init; }
         public required FieldDef TargetValueField { get; init; }
         public required Dictionary<string, MethodDef> Callers { get; init; }
     }
@@ -209,6 +213,22 @@ internal static class AddressEmissionChecks
         check.True(fieldStoreInstructions.Any(i => i.OpCode == OpCodes.Ldflda) && fieldStoreInstructions.Any(i => i.OpCode == OpCodes.Stfld)
             && fieldStoreInstructions.All(i => i.OpCode != OpCodes.Ldloca), "stfld 写入只读字段地址时不复制");
 
+        // 只读字段里装着引用或指针：只读的是字段，所指的内存可以写，也要把原来的地址交出去。
+        var pointerRun = fixture.Callers["ReadonlyPointer"];
+        foreach (TypeRef held in new TypeRef[] { new PointerRef(fixture.Target), new ByRefRef(fixture.Target) })
+        {
+            var pointed = new IndirectValue(new FieldValue(new ArgumentValue(0, new ByRefRef(fixture.Holder), 64), new FieldRef(fixture.HolderPointer, fixture.Holder), held, 64), fixture.Target, 0);
+            var passed = Emit(Body(pointerRun, Call(0, fixture.ReadMethod, new AddressValue(pointed)), new ManagedReturn(4, null)));
+            check.True(passed.Any(i => i.OpCode == OpCodes.Ldfld) && passed.All(i => i.OpCode != OpCodes.Ldloca && i.OpCode != OpCodes.Ldobj), $"只读字段里的 {held} 所指的内存直接交出地址，不复制");
+            var written = Body(pointerRun, new ManagedStore(0, pointed, new ArgumentValue(1, fixture.Target, 0)), new ManagedReturn(4, null));
+            check.True(new BodyValidation(fixture.Types, EmissionPolicy.Checked, new MethodRef(pointerRun, [], [])).Check(written, true)?.Kind != EmissionProblemKind.ReadonlyInstanceField, $"经只读字段里的 {held} 写入时，写的不是这个字段");
+        }
+        // 只读字段里装着对象：对象自己的字段不是只读的。
+        var ownedCount = new AddressValue(new FieldValue(new FieldValue(new ArgumentValue(0, new ByRefRef(fixture.Holder), 64), new FieldRef(fixture.HolderOwned, fixture.Holder), fixture.Owned, 64),
+            new FieldRef(fixture.OwnedLeaf, fixture.Owned), fixture.Target, 0));
+        var owned = Emit(Body(pointerRun, Call(0, fixture.ReadMethod, ownedCount), new ManagedReturn(4, null)));
+        check.True(owned.Any(i => i.OpCode == OpCodes.Ldflda) && owned.All(i => i.OpCode != OpCodes.Ldloca), "只读字段里的对象，它的字段直接取地址，不复制");
+
         var directory = Path.Combine(Path.GetTempPath(), "cpp2cs-address-" + Guid.NewGuid().ToString("N"));
         try
         {
@@ -302,7 +322,9 @@ internal static class AddressEmissionChecks
         var caller = AddType("Tests.dll", "Tests", "Caller", false, TypeAttributes.Public | TypeAttributes.Sealed);
         foreach (var type in new[] { target, outer, mid, multiOuter, holder, holderNested, offsetOuter, privateOuter, pathOuter, union }) type.BaseType = Ref(valueType);
         caller.BaseType = Ref(objectType);
-        var testsTypes = new List<TypeDef> { target, outer, mid, multiOuter, holder, holderNested, offsetOuter, privateOuter, pathOuter, union, caller };
+        var owned = AddType("Tests.dll", "Tests", "Owned", false, TypeAttributes.Public | TypeAttributes.Sealed);
+        owned.BaseType = Ref(objectType);
+        var testsTypes = new List<TypeDef> { target, outer, mid, multiOuter, holder, holderNested, offsetOuter, privateOuter, pathOuter, union, caller, owned };
 
         FieldDef AddField(TypeDef owner, string name, TypeRef type, int offset, FieldAttributes attributes)
         {
@@ -321,6 +343,9 @@ internal static class AddressEmissionChecks
         var holderLeaf = AddField(holder, "Leaf", Ref(target), 0, FieldAttributes.Public | FieldAttributes.InitOnly);
         var holderNestedField = AddField(holder, "R", Ref(holderNested), 0, FieldAttributes.Public | FieldAttributes.InitOnly);
         var holderNestedLeaf = AddField(holderNested, "Leaf", Ref(target), 0, FieldAttributes.Public);
+        var holderPointer = AddField(holder, "Pointer", new PointerRef(Ref(target)), 8, FieldAttributes.Public | FieldAttributes.InitOnly);
+        var holderOwned = AddField(holder, "Owned", Ref(owned), 16, FieldAttributes.Public | FieldAttributes.InitOnly);
+        var ownedLeaf = AddField(owned, "Leaf", Ref(target), 0, FieldAttributes.Public);
         var offsetPad = AddField(offsetOuter, "Pad", Ref(primitives["Int32"].Type), 0, FieldAttributes.Public);
         var offsetLeaf = AddField(offsetOuter, "Leaf", Ref(target), 4, FieldAttributes.Public);
         var privateLeaf = AddField(privateOuter, "Leaf", Ref(target), 0, FieldAttributes.Private);
@@ -358,6 +383,7 @@ internal static class AddressEmissionChecks
             ("AmbiguousUnion", [new ByRefRef(Ref(union))]),
             ("StoreReadonly", [new ByRefRef(Ref(holder)), Ref(target)]),
             ("StoreFieldReadonly", [new ByRefRef(Ref(holder)), Ref(target)]),
+            ("ReadonlyPointer", [new ByRefRef(Ref(holder)), Ref(target)]),
         };
         var callers = names.ToDictionary(n => n.Name, n => AddMethod(caller, n.Name,
             MethodAttributes.Public | MethodAttributes.Static, Ref(allPrimitives["Void"]), n.Parameters));
@@ -366,7 +392,8 @@ internal static class AddressEmissionChecks
         layouts.Struct(outer, Ref(outer), (outerLeaf, Ref(target), 4, 0));
         layouts.Struct(mid, Ref(mid), (midLeaf, Ref(target), 4, 0));
         layouts.Struct(multiOuter, Ref(multiOuter), (multiFirst, Ref(mid), 4, 0));
-        layouts.Struct(holder, Ref(holder), (holderLeaf, Ref(target), 4, 0), (holderNestedField, Ref(holderNested), 4, 0));
+        layouts.Struct(holder, Ref(holder), (holderLeaf, Ref(target), 4, 0), (holderNestedField, Ref(holderNested), 4, 0),
+            (holderPointer, new PointerRef(Ref(target)), 8, 8), (holderOwned, Ref(owned), 8, 16));
         layouts.Struct(holderNested, Ref(holderNested), (holderNestedLeaf, Ref(target), 4, 0));
         layouts.Struct(offsetOuter, Ref(offsetOuter), (offsetPad, Ref(primitives["Int32"].Type), 4, 0), (offsetLeaf, Ref(target), 4, 4));
         layouts.Struct(privateOuter, Ref(privateOuter), (privateLeaf, Ref(target), 4, 0));
@@ -399,6 +426,7 @@ internal static class AddressEmissionChecks
             PathOuter = new DefinitionRef(pathOuter, []),
             Union = new DefinitionRef(union, []), HolderLeaf = holderLeaf, HolderNestedField = holderNestedField,
             HolderNestedLeaf = holderNestedLeaf, TargetValueField = targetValue, Callers = callers,
+            HolderPointer = holderPointer, HolderOwned = holderOwned, Owned = new DefinitionRef(owned, []), OwnedLeaf = ownedLeaf,
         };
     }
 
