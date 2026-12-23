@@ -3,7 +3,7 @@ namespace Cpp2CS.Judge.Execution;
 internal enum ContractIntrinsic
 {
     None, RunClassConstructor, StringLength, UnsafeAs, CompareExchangeReference,
-    SingleToInt32Bits, DoubleToInt64Bits, Int32BitsToSingle, Int64BitsToDouble,
+    ReferenceOrContainsReferences, SingleToInt32Bits, DoubleToInt64Bits, Int32BitsToSingle, Int64BitsToDouble,
     AbsSingle, Abs, Sqrt, Floor, Ceiling, Truncate, Round,
 }
 
@@ -13,6 +13,9 @@ internal static class ContractIntrinsics
     public static ContractIntrinsic Classify(MethodRef callee, ManagedTypes types) => callee.Method switch
     {
         { Owner.FullName: "System.Runtime.CompilerServices.RuntimeHelpers", Name: "RunClassConstructor" } => ContractIntrinsic.RunClassConstructor,
+        // 随类型实参在编译期确定：原生代码里没有这次调用。
+        { Owner.FullName: "System.Runtime.CompilerServices.RuntimeHelpers", IsStatic: true, Name: "IsReferenceOrContainsReferences", GenericParameters.Count: 1, Parameters.Count: 0 }
+            => ContractIntrinsic.ReferenceOrContainsReferences,
         { Owner.FullName: "System.String", IsStatic: false, Name: "get_Length", Parameters.Count: 0 } => ContractIntrinsic.StringLength,
         { Owner.FullName: "System.Runtime.CompilerServices.Unsafe", IsStatic: true, Name: "As", Parameters.Count: 1 } => ContractIntrinsic.UnsafeAs,
         { Owner.FullName: "System.Threading.Interlocked", IsStatic: true, Name: "CompareExchange", GenericParameters.Count: 1, Parameters.Count: 3 }

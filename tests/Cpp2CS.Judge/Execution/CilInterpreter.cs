@@ -943,6 +943,14 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         return implementation with { MethodArguments = target.MethodArguments };
     }
 
+    private bool ContainsReferences(TypeRef type) => Types.Kind(type) switch
+    {
+        TypeKind.Reference => true,
+        TypeKind.Struct when type is DefinitionRef structure => Types.Layouts.Of(structure) is { } layout ? layout.HasReferences : throw new Unsupported($"{type} 的布局未知"),
+        null => throw new Unsupported($"{type} 是否含引用未知"),
+        _ => false,
+    };
+
     /// <summary>
     /// 记录调用并给出返回值（被调方法不执行）。RuntimeHelpers.RunClassConstructor 按运行时语义处理（不是调用，不占调用序号）：
     /// 类尚未初始化时运行静态构造，与原生侧的类初始化守卫调用 helper 相对应。
@@ -964,6 +972,8 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
             case ContractIntrinsic.RunClassConstructor:
                 side.RunClassConstructor(side.World.TypeOfHandle(values[0].Bits));
                 return null;
+            case ContractIntrinsic.ReferenceOrContainsReferences:
+                return StackValue.I4(ContainsReferences(callee.MethodArguments[0]) ? 1 : 0);
             case ContractIntrinsic.StringLength:
                 return ReadValue(side, Types.Int32, NotNull(values[0]) + RuntimeLayout.StringLength);
             case ContractIntrinsic.UnsafeAs:

@@ -84,6 +84,7 @@ internal static class ContractChecks
         FlowEntryChecks.Run(check);
         ReinterpretChecks.Run(check);
         CallFactsChecks.Run(check);
+        ConditionalDefinitionChecks.Run(check);
         LoweringChecks.Run(check);
         ReadonlyAccessChecks.Run(check);
         InlineCandidateChecks.Run(check);

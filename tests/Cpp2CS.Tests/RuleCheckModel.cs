@@ -30,7 +30,7 @@ internal static class RuleCheckModel
         public required Dictionary<string, MethodDef> Callers { get; init; }
     }
 
-    internal static Fixture Build(bool includeUnsafe, bool dispatch = false)
+    internal static Fixture Build(bool includeUnsafe, bool dispatch = false, bool runtimeHelpers = false, MethodAttributes predicate = MethodAttributes.Public)
     {
         var image = MinimalImage();
         var types = new List<TypeDef>();
@@ -61,6 +61,8 @@ internal static class RuleCheckModel
         corlib.Add(nre);
         var unsafeType = includeUnsafe ? AddType("mscorlib.dll", "System.Runtime.CompilerServices", "Unsafe", false, TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed) : null;
         if (unsafeType is not null) corlib.Add(unsafeType);
+        var helpers = runtimeHelpers ? AddType("mscorlib.dll", "System.Runtime.CompilerServices", "RuntimeHelpers", false, TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed) : null;
+        if (helpers is not null) corlib.Add(helpers);
         var targetType = AddType("Tests.dll", "Tests", "Target", true, TypeAttributes.Public | TypeAttributes.SequentialLayout | TypeAttributes.Sealed);
         var holderClass = AddType("Tests.dll", "Tests", "HolderClass", false, TypeAttributes.Public);
         var holderStruct = AddType("Tests.dll", "Tests", "HolderStruct", true, TypeAttributes.Public | TypeAttributes.SequentialLayout | TypeAttributes.Sealed);
@@ -107,6 +109,12 @@ internal static class RuleCheckModel
                 new ParameterDef("source", new ByRefRef(new GenericParameterRef("TFrom", true, 0) { Parameter = from }), 0, null, false));
             asMethod.GenericParameters = [from, to];
             unsafeType.Methods = [asMethod];
+        }
+        if (helpers is not null)
+        {
+            var condition = AddMethod(helpers, "IsReferenceOrContainsReferences", predicate | MethodAttributes.Static, Ref(types.First(t => t.Name == "Boolean")));
+            condition.GenericParameters = [new() { Name = "T", Position = 0, Attributes = 0 }];
+            helpers.Methods = [condition];
         }
         FieldDef AddField(TypeDef owner, string name, TypeRef type, int offset, FieldAttributes attributes)
         {

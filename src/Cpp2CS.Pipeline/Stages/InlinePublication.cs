@@ -4,13 +4,15 @@ using Cpp2CS.Recovery.Inlining;
 namespace Cpp2CS.Pipeline;
 
 /// <summary>
-/// 发布前核对证明：折回的调用执行的是发布的定义，它须与证明所用的模板相同。不同时先以发布的定义按实参代入后的方法体为模板重证，
+/// 发布前核对证明：折回的调用执行的是发布的定义，它须与证明所用的模板相同。不同时先看定义能否合成带类型条件的方法体
+/// （<see cref="ConditionalDefinitions"/>）；不能就以发布的定义按实参代入后的方法体为模板重证，
 /// 仍不成立才撤回。每次重证至少使一个模板前进一步（原模板、发布体、不再使用），新的调用和依赖仍须核对。
 /// </summary>
 /// <param name="sourceForm">模板整理成写出用的源码形态。</param>
 /// <param name="reprove">按换用后的模板重新恢复一个调用方。</param>
+/// <param name="conditional">先试着把定义合成带类型条件的方法体。</param>
 internal sealed class InlinePublication(ManagedTypes types, Func<ManagedBody, ManagedBody> sourceForm,
-    Func<MethodRecoveryResult, IReadOnlyDictionary<MethodRef, ReplacedTemplate>, MethodRecoveryResult> reprove)
+    Func<MethodRecoveryResult, IReadOnlyDictionary<MethodRef, ReplacedTemplate>, MethodRecoveryResult> reprove, ConditionalDefinitions? conditional = null)
 {
     private readonly Dictionary<ManagedBody, ManagedBody> normalized = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<MethodDef, Dictionary<MethodRef, ReplacedTemplate>> replaced = [];
@@ -22,7 +24,12 @@ internal sealed class InlinePublication(ManagedTypes types, Func<ManagedBody, Ma
         var worker = recovery;
         return new(recovery.Types, proof => worker.SourceForm(new(proof.Method, proof.Blocks[0].Address, proof, [])).Body!,
             (result, templates) => guard is null ? worker.Reprove(result, templates)
-                : guard.Run(result.Method, result.Entry, ref worker, w => w.Reprove(result, templates)));
+                : guard.Run(result.Method, result.Entry, ref worker, w => w.Reprove(result, templates)),
+            new(recovery.Types, recovery.Instances, (entry, open) =>
+            {
+                MethodRecoveryResult Recover(MethodDecompiler w) => open ? new RecoveryTarget(entry.Instance, entry.Address).Recover(w) : w.SourceForm(w.Recover(entry.Instance, entry.Address));
+                return (guard is null ? Recover(worker) : guard.Run(entry.Instance, entry.Address, ref worker, Recover)).Body;
+            }));
     }
 
     private ManagedBody SourceForm(ManagedBody proof)
@@ -43,6 +50,7 @@ internal sealed class InlinePublication(ManagedTypes types, Func<ManagedBody, Ma
             if (result.Body is not { } caller) continue;
             var method = result.Method.Method;
             var failures = emitter.RejectedTemplates(caller, definitions, SourceForm).ToArray();
+            if (failures.Select(p => p.Method.Method).Distinct().Count(Conditional) > 0) failures = emitter.RejectedTemplates(caller, definitions, SourceForm).ToArray();
             if (failures.Length == 0) continue;
             if (!replaced.TryGetValue(method, out var templates)) replaced[method] = templates = [];
             var advanced = false;
@@ -59,6 +67,14 @@ internal sealed class InlinePublication(ManagedTypes types, Func<ManagedBody, Ma
             changed = true;
         }
         return changed;
+
+        bool Conditional(MethodDef method)
+        {
+            if (!definitions.TryGetValue(method, out var definition) || conditional?.Of(definition, emitter) is not { } merged) return false;
+            recovered[method] = results.First(r => ReferenceEquals(r.Body, definition)) with { Body = merged };
+            definitions[method] = merged;
+            return changed = true;
+        }
 
         bool Advance(Dictionary<MethodRef, ReplacedTemplate> templates, ManagedBody proof)
         {
@@ -83,7 +99,7 @@ internal sealed class InlinePublication(ManagedTypes types, Func<ManagedBody, Ma
     internal static ManagedBody? Template(ManagedBody definition, MethodRef method, ManagedTypes types)
     {
         if (DependencyClosure.Instances(definition).Any()) return null;
-        var body = ManagedTypeMap.Instantiate(definition, method, types);
+        var body = TypeConditions.Specialize(ManagedTypeMap.Instantiate(definition, method, types), types);
         return DependencyClosure.Values(body).Any(v => v is IsInstValue { BoxedType: null, Target: var tested } && !ManagedTypes.IsReferenceType(tested)
             || v is CheckedCastValue { Target: var cast } && !ManagedTypes.IsReferenceType(cast)) ? null : body;
     }

@@ -141,6 +141,8 @@ public sealed class MethodDecompiler
         return facts.Options.Diagnostics.PassHits ? result with { Passes = idioms.Passes } : result;
     }
 
+    internal IReadOnlyList<NativeMethodEntry> Instances(MethodDef method) => (entries ??= new MethodEntries(facts, types)).Instances(method);
+
     // 发布约束只对本次输出有效，重证结果不能进入按原生入口复用的模板缓存。
     internal MethodRecoveryResult Reprove(MethodRecoveryResult original, IReadOnlyDictionary<MethodRef, ReplacedTemplate> replaced) =>
         SourceForm(Run(original.Method, original.Entry, replaced, allowReferrers: summaryDepth == 0));

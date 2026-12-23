@@ -9,12 +9,14 @@ public sealed record NativeMethodEntry(MethodRef Instance, ulong Address);
 public sealed class MethodEntries
 {
     private readonly ManagedTypes types;
+    private readonly Registrations registrations;
     private readonly Dictionary<(MethodRef Method, string Binding), ulong> addresses = [];
     private readonly Dictionary<MethodDef, NativeMethodEntry> definitions;
 
     public MethodEntries(ProgramFacts facts, ManagedTypes types)
     {
         this.types = types;
+        registrations = facts.Registrations;
         foreach (var method in facts.Model.Methods.Where(m => m.Address != 0)) Add(new MethodRef(method, [], []), method.Address);
         // 调整桩、调用器和反向包装具有不同 ABI，不能用作方法本体的恢复入口。
         var implementations = facts.Registrations.Entries.Where(e => e.Kind is EntryKind.Method or EntryKind.GenericMethod
@@ -41,6 +43,12 @@ public sealed class MethodEntries
         .OrderBy(e => e.Instance.TypeArguments.Concat(e.Instance.MethodArguments)
             .Any(a => !ManagedTypes.IsReferenceType(a) || FieldLayouts.IsFullyShared(a)))
         .ThenBy(e => e.Address).ThenBy(e => NativeBindings.Key(e.Instance), StringComparer.Ordinal).First();
+
+    /// <summary>泛型定义登记的全部实例，按入口排列。完全共享的入口不是哪个实例的代码，不在其中。</summary>
+    public IReadOnlyList<NativeMethodEntry> Instances(MethodDef method) => registrations.Entries
+        .Where(e => e.Kind == EntryKind.GenericMethod && e.Address != 0 && e.Method is { } instance && instance.Method == method
+            && !instance.TypeArguments.Concat(instance.MethodArguments).Any(FieldLayouts.IsFullyShared))
+        .Select(e => new NativeMethodEntry(e.Method!, e.Address)).Distinct().OrderBy(e => e.Address).ThenBy(e => NativeBindings.Key(e.Instance), StringComparer.Ordinal).ToArray();
 
     /// <summary>方法实例的原生入口；没有时为 0。</summary>
     public ulong Of(MethodRef method) => Lookup(method) is var address and not 0 ? address : Witnessed(method) is { } witnessed ? Lookup(witnessed) : 0;
