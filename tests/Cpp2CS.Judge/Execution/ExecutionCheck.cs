@@ -16,6 +16,7 @@ internal static partial class ExecutionCheck
 {
     private const int Cases = 32;
     private const int DefaultMaxExtraCases = 96;
+    private const double DefaultHangSeconds = 1800;
 
     internal sealed record ExecutionSummary(
         int Tested,
@@ -53,10 +54,14 @@ internal static partial class ExecutionCheck
         if (Option(options, "--symbols") is { } symbols)
             runOptions = runOptions with { SymbolsFile = Path.GetFullPath(symbols) };
         var verbose = options.Contains("--verbose");
-        // 每个方法的墙钟上限（秒）；超时的用例记为不可检查，不计入一致。
-        TimeSpan? timeLimit = Option(options, "--time-limit") is { } seconds
-            ? TimeSpan.FromSeconds(double.Parse(seconds, CultureInfo.InvariantCulture)) : null;
+        var methodSteps = Option(options, "--method-steps") is { } steps ? long.Parse(steps, CultureInfo.InvariantCulture) : ExecutionBudget.MethodSteps;
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(methodSteps);
+        // 只防卡死：到了就中止整次运行，不影响任何一个方法的结论。
+        var hang = TimeSpan.FromSeconds(Option(options, "--hang-limit") is { } seconds ? double.Parse(seconds, CultureInfo.InvariantCulture) : DefaultHangSeconds);
+        if (options.Contains("--time-limit") && !quiet) Console.Error.WriteLine("--time-limit 不再使用：对照按执行步数限额，结论与机器快慢无关");
         var output = Option(options, "--output");
+        // 中止的运行不留结果，先前的结果也不能被当成这一次的。
+        if (output is not null) File.Delete(output);
 
         var facts = FactsBuilder.Build(binary, metadata, options: runOptions, derived: null);
         var types = new ManagedTypes(facts.Model, facts.Layouts);
@@ -75,6 +80,7 @@ internal static partial class ExecutionCheck
 
         var results = new OutputRow[cases.Count];
         var chunkCount = Math.Min(jobs, Math.Max(1, cases.Count));
+        var hung = -1;
         Parallel.For(0, chunkCount, new ParallelOptions { MaxDegreeOfParallelism = jobs }, worker =>
         {
             var cecil = new CecilModel(product);
@@ -82,7 +88,7 @@ internal static partial class ExecutionCheck
             using var machine = new NativeMachine(facts);
             var interpreter = new CilInterpreter(cecil, index);
             interpreter.SetNoReturn(machine.NoReturn);
-            for (var i = worker; i < cases.Count; i += chunkCount)
+            for (var i = worker; i < cases.Count && Volatile.Read(ref hung) < 0; i += chunkCount)
             {
                 interpreter.ResetCalls();
                 var item = cases[i];
@@ -90,11 +96,21 @@ internal static partial class ExecutionCheck
                 if (item.Definition is null || item.Instance is null)
                     outcome = new Outcome(ExecutionVerdict.NotWritten, 0, caseCount, 0, $"；{item.NotWrittenDetail ?? "没有方法体"}");
                 else
-                    outcome = Guarded(item.Instance, item.Definition, cecil, interpreter, machine, index, verbose, caseCount, maxExtraCases, item.Address, timeLimit);
-                var text = $"0x{item.Address:x}\t{item.Name}\t{outcome.Verdict.Label()}\t{outcome.Matches}/{outcome.TotalCases}\t{outcome.Coverage:F2}\t{outcome.Detail.TrimStart('；')}\t{interpreter.EnteredCount}\t{outcome.ExtraCases}\t{outcome.CoveredBy}\t{outcome.BaseSummary}\t{outcome.OutsideFrozenRuntimeFunctions}";
+                {
+                    try { outcome = Guarded(item.Instance, item.Definition, cecil, interpreter, machine, index, verbose, caseCount, maxExtraCases, item.Address, new(methodSteps, hang: hang)); }
+                    catch (HangException) { Volatile.Write(ref hung, i); return; }
+                }
+                var text = $"0x{item.Address:x}\t{item.Name}\t{outcome.Verdict.Label()}\t{outcome.Matches}/{outcome.TotalCases}\t{outcome.Coverage:F2}\t{outcome.Detail.TrimStart('；')}\t{interpreter.EnteredCount}\t{outcome.ExtraCases}\t{outcome.CoveredBy}\t{outcome.BaseSummary}\t{outcome.OutsideFrozenRuntimeFunctions}\t{outcome.Steps}";
                 results[i] = new OutputRow(item.Address, item.Name, text, outcome.Verdict, outcome.Detail, i);
             }
         });
+
+        if (hung >= 0)
+        {
+            var problem = $"0x{cases[hung].Address:x} {cases[hung].Name} 的对照超过 {hang.TotalSeconds:F0} 秒的防卡死时限，整次运行作废，没有写出结果";
+            if (!quiet) Console.Error.WriteLine(problem);
+            return new ExecutionSummary(cases.Count, 0, 0, 0, 0, 0, 0, 0, problem, 4);
+        }
 
         var ordered = results.OrderBy(r => r.Address).ThenBy(r => r.Name, StringComparer.Ordinal).ThenBy(r => r.Order).ToArray();
         using (var table = output is null ? null : new StreamWriter(output) { AutoFlush = true })
@@ -253,21 +269,23 @@ internal static partial class ExecutionCheck
         string BaseSummary = "-")
     {
         public int OutsideFrozenRuntimeFunctions { get; init; }
+        /// <summary>用掉的执行步数。</summary>
+        public long Steps { get; init; }
     }
 
     /// <summary>对照器自身出错时这个方法没有结论，记为 checker-failed 并继续；一个方法不能让整轮对照中断。</summary>
-    private static Outcome Guarded(MethodRef tested, MethodDefinition definition, CecilModel cecil, CilInterpreter interpreter, NativeMachine machine, WorldIndex index, bool verbose, int caseCount = Cases, int maxExtraCases = DefaultMaxExtraCases, ulong? nativeEntry = null, TimeSpan? timeLimit = null)
+    private static Outcome Guarded(MethodRef tested, MethodDefinition definition, CecilModel cecil, CilInterpreter interpreter, NativeMachine machine, WorldIndex index, bool verbose, int caseCount = Cases, int maxExtraCases = DefaultMaxExtraCases, ulong? nativeEntry = null, ExecutionBudget? budget = null)
     {
-        try { return Check(tested, definition, cecil, interpreter, machine, index, verbose, caseCount, maxExtraCases, nativeEntry, timeLimit); }
-        catch (Exception e) when (e is not OutOfMemoryException)
+        try { return Check(tested, definition, cecil, interpreter, machine, index, verbose, caseCount, maxExtraCases, nativeEntry, budget); }
+        catch (Exception e) when (e is not (OutOfMemoryException or HangException))
         {
             return new Outcome(ExecutionVerdict.CheckerFailed, 0, caseCount, 0, $"；{e.GetType().Name}：{e.Message}（{e.StackTrace?.Split('\n').FirstOrDefault()?.Trim()}）");
         }
     }
 
-    private static Outcome Check(MethodRef tested, MethodDefinition definition, CecilModel cecil, CilInterpreter interpreter, NativeMachine machine, WorldIndex index, bool verbose, int caseCount = Cases, int maxExtraCases = DefaultMaxExtraCases, ulong? nativeEntry = null, TimeSpan? timeLimit = null)
+    private static Outcome Check(MethodRef tested, MethodDefinition definition, CecilModel cecil, CilInterpreter interpreter, NativeMachine machine, WorldIndex index, bool verbose, int caseCount = Cases, int maxExtraCases = DefaultMaxExtraCases, ulong? nativeEntry = null, ExecutionBudget? budget = null)
     {
-        var deadline = timeLimit is { } limit ? DateTime.UtcNow + limit : (DateTime?)null;
+        budget ??= new();
         cecil.Context = tested;
         machine.OutsideFrozenRuntimeFunctions.Clear();
         var entry = nativeEntry ?? tested.Method.Address;
@@ -285,16 +303,25 @@ internal static partial class ExecutionCheck
         NativeMethodAnalysis? nativeAnalysis = null;
         Outcome? outcome;
         do { outcome = Pass(); } while (outcome is null);
-        return outcome with { OutsideFrozenRuntimeFunctions = machine.OutsideFrozenRuntimeFunctions.Count };
+        return outcome with { OutsideFrozenRuntimeFunctions = machine.OutsideFrozenRuntimeFunctions.Count, Steps = budget.Used };
 
-        // 一次重跑重建所有用例和覆盖统计，方法的总时限不重置。
+        // 同一组输入先解释 CIL，再执行原生码。CIL 用尽步数时原生照跑，据此区分发散与单纯太长。
+        (CilSide Cil, NativeSide Native) Both(World world, IReadOnlyList<byte[]> bits, IReadOnlyList<StackValue> values)
+        {
+            var cil = interpreter.Run(world, executed, tested, values);
+            budget.Spend(world.SynthesisSteps);
+            if (cil.Exhausted && budget.MethodExhausted) throw new Unsupported(budget.Reason);
+            var native = machine.Run(world, tested, signature, bits, cil.Callees, entry);
+            return cil.Exhausted ? throw new Unsupported(ExecutionBudget.DivergingReason) : (cil, native);
+        }
+
+        // 一次重跑重建所有用例和覆盖统计，方法的预算不重置。
         Outcome? Pass()
         {
             FieldRef[] statics;
-            ThrowPlan?[] throwPlans;
             machine.Covered.Clear();
             statics = interpreter.StaticFields(executed, tested).Distinct().ToArray();
-            throwPlans = ThrowPlans(tested, executed, cecil, interpreter, index, caseCount: caseCount);
+            var throwPlan = ThrowPlans(tested, executed, cecil, interpreter, index, budget);
             var throwCases = 0;
             var matches = 0;
             var mismatches = new List<string>();
@@ -307,18 +334,17 @@ internal static partial class ExecutionCheck
             var returns = 0;
             for (var seed = 0; seed < caseCount; seed++)
             {
-                if (deadline is { } end && DateTime.UtcNow > end)
+                if (budget.MethodExhausted)
                 {
-                    unsupported[World.TimeLimitReason] = unsupported.GetValueOrDefault(World.TimeLimitReason) + caseCount - seed;
+                    unsupported[budget.Reason] = unsupported.GetValueOrDefault(budget.Reason) + caseCount - seed;
                     break;
                 }
-                var world = new World(index, seed, hints, InitializedOwner(tested)) { ThrowPlan = throwPlans[seed], Deadline = deadline };
+                var world = new World(index, seed, hints, InitializedOwner(tested)) { ThrowPlan = throwPlan(seed), Budget = budget };
                 try
                 {
                     foreach (var field in statics) world.PrepareStatic(field);
                     var (bits, values) = Arguments(world, interpreter, tested, signature);
-                    var cil = interpreter.Run(world, executed, tested, values);
-                    var native = machine.Run(world, tested, signature, bits, cil.Callees, entry);
+                    var (cil, native) = Both(world, bits, values);
                     if (arrayAccesses is not null)
                     {
                         var completed = cil.ArrayAccesses!.Where(arrayInstructions.Contains).ToArray();
@@ -359,25 +385,24 @@ internal static partial class ExecutionCheck
             var extraCases = 0;
             var improvedCategories = new List<string>();
             var currentStats = baseStats;
-            if (maxExtraCases > 0 && mismatches.Count == 0 && !currentStats.IsFull && (deadline is null || DateTime.UtcNow <= deadline))
+            if (maxExtraCases > 0 && mismatches.Count == 0 && !currentStats.IsFull && !budget.MethodExhausted)
             {
                 nativeAnalysis ??= TargetedInputs.AnalyzeNative(machine, index.Facts, entry);
                 var targetedPlan = TargetedInputs.Plan(nativeAnalysis, index, tested, signature, machine.Covered, maxExtraCases);
                 for (var extraIndex = 0; extraIndex < targetedPlan.Cases.Count && extraCases < maxExtraCases; extraIndex++)
                 {
-                    if (deadline is { } end && DateTime.UtcNow > end) break;
+                    if (budget.MethodExhausted) break;
                     var spec = targetedPlan.Cases[extraIndex];
                     if (spec.Category == TargetedInputs.ClassInitCategory && !targetedPlan.HasUncoveredClassInit(machine.Covered))
                         continue;
                     var seed = caseCount + extraIndex;
                     var coveredSnapshot = new HashSet<(ulong Address, uint Size)>(machine.Covered);
-                    var world = new World(index, seed, targetedPlan.NativeHints, InitializedOwner(tested), spec.Overrides) { Deadline = deadline };
+                    var world = new World(index, seed, targetedPlan.NativeHints, InitializedOwner(tested), spec.Overrides) { Budget = budget };
                     try
                     {
                         foreach (var field in statics) world.PrepareStatic(field);
                         var (bits, values) = Arguments(world, interpreter, tested, signature);
-                        var cil = interpreter.Run(world, executed, tested, values);
-                        var native = machine.Run(world, tested, signature, bits, cil.Callees, entry);
+                        var (cil, native) = Both(world, bits, values);
                         var difference = Trace.Compare(world, native, cil, out var eventIndex);
                         if (difference is not null)
                         {
@@ -404,7 +429,7 @@ internal static partial class ExecutionCheck
                         }
                         if (currentStats.IsFull) break;
                     }
-                    catch (Unsupported e) when (e.Message == World.TimeLimitReason)
+                    catch (Unsupported) when (budget.MethodExhausted)
                     {
                         machine.Covered.Clear();
                         machine.Covered.UnionWith(coveredSnapshot);

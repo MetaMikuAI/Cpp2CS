@@ -82,7 +82,6 @@ internal sealed partial class ClassConstructorProof : IDisposable
 
     private void Execute(MethodDef constructor)
     {
-        var deadline = DateTime.UtcNow.AddSeconds(60);
         if (constructor.Owner.GenericParameters.Count != 0 || constructor.GenericParameters.Count != 0)
             throw new Unsupported("开放泛型定义没有唯一的封闭布局和入口");
         if (pc == 0 || Facts.Code.At(pc) is not { Region: CodeRegion.Managed } entry || entry.Start != pc)
@@ -103,14 +102,8 @@ internal sealed partial class ClassConstructorProof : IDisposable
         cpu.ResetEntryState(World.Sentinel);
         cpu.SetRegisterPiece(index.StructAbi.Signature(method).MethodInfo.Pieces.Single(), info);
         frames.Push((entry, World.Sentinel));
-        var timeout = (ulong)Math.Max(1, (deadline - DateTime.UtcNow).TotalMicroseconds);
-        var error = cpu.Start(entry.Start, NativeMachine.InstructionLimit + 1, timeout);
-        if (DateTime.UtcNow >= deadline)
-        {
-            status = ProofStatus.Limit;
-            detail = "超过时间上限";
-        }
-        else if (coldCheck != null && status != ProofStatus.ClassInit)
+        var error = cpu.Start(entry.Start, NativeMachine.InstructionLimit + 1);
+        if (coldCheck != null && status != ProofStatus.ClassInit)
         {
             status = ProofStatus.ExternalRead;
             detail = $"读取其他类的初始化状态 {coldCheck}，未确认初始化调用";
@@ -120,7 +113,7 @@ internal sealed partial class ClassConstructorProof : IDisposable
             status = ProofStatus.Unsupported;
             detail = cpu.FormatError(error);
         }
-        else if (status == null) Reject(ProofStatus.Limit, "未在指令或时间上限内返回");
+        else if (status == null) Reject(ProofStatus.Limit, "未在指令上限内返回");
     }
 
     private void Reject(ProofStatus reason, string message)

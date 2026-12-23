@@ -10,15 +10,44 @@ internal static class ExecutionUnit
         var facts = FactsBuilder.Build(binary, metadata, derived: null);
         var index = new WorldIndex(facts, new ManagedTypes(facts.Model, facts.Layouts));
         var checks = new Assertions();
+        CheckBudget(checks);
         CheckMethodRgctx(index, checks);
         CheckIntrinsics(index, checks);
         CheckMemoryImports(index, checks);
         return checks.Finish("执行对照");
     }
 
+    /// <summary>预算只看步数：单组输入用尽只停这一组，整个方法用尽就不再开始新的，时间不影响结论。</summary>
+    private static void CheckBudget(Assertions checks)
+    {
+        var budget = new ExecutionBudget(methodSteps: 100, caseSteps: 40);
+        budget.Begin();
+        checks.True(budget.Spend(40), "用到单组上限为止都可以");
+        checks.True(!budget.Spend(1) && !budget.MethodExhausted, "超过单组上限");
+        checks.Equal(ExecutionBudget.CaseReason, budget.Reason, "单组用尽的原因");
+        budget.Begin();
+        checks.True(budget.Spend(40), "下一组重新计单组的步数");
+        budget.Begin();
+        checks.True(!budget.Spend(19) && budget.MethodExhausted, "整个方法的步数累计，不随新的一组重置");
+        checks.Equal(ExecutionBudget.MethodReason, budget.Reason, "方法用尽优先于单组用尽");
+        checks.Equal(100L, budget.Used, "记下用掉的步数");
+        try
+        {
+            budget.Charge(1);
+            checks.True(false, "用尽后继续执行应当停下");
+        }
+        catch (Unsupported e) { checks.Equal(ExecutionBudget.MethodReason, e.Message, "用尽记为不可检查"); }
+        try
+        {
+            new ExecutionBudget(hang: TimeSpan.Zero).Begin();
+            checks.True(false, "超过防卡死时限应当中止");
+        }
+        catch (HangException) { checks.True(true, "防卡死时限不是不可检查，不会记成方法的结论"); }
+    }
+
     private static void CheckMemoryImports(WorldIndex index, Assertions checks)
     {
-        var memory = new CilSide(new World(index, 0, new Hints([], []), null));
+        var memory = new CilSide(new World(index, 0, new Hints([], []), null) { Budget = new(long.MaxValue, long.MaxValue) });
         void Reject(string name, ulong destination, ulong sourceOrValue, string direction)
         {
             var writes = memory.WriteLog.Count;
