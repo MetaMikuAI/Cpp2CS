@@ -489,7 +489,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         // 返回的新对象交给了调用方，模板写进它字段的内容在调用方有对应：接收者与实参往往只出现在这里。只为这次试探标记，路径的状态不变。
         var saved = (path.A.Fresh, path.A.Exposed, path.A.LeakedCells);
         if (returned is not null) interpreter.Escape(path.A, returned);
-        SameHeap(path, false);
+        BindWrites(path);
         (path.A.Fresh, path.A.Exposed, path.A.LeakedCells) = saved;
         if (returned is not null) returned = MapCells(Terms, path.CellMap, returned);
         if (returned is null || !Solver.Apply(returned).HasFormal) return;
@@ -507,6 +507,33 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
                 foreach (var candidate in candidates)
                     if (Solver.Unify(part.Args[0], candidate)) break;
         }
+    }
+
+    /// <summary>
+    /// 用模板的公共写入绑定形参。模板返回之后调用方还推进到了下一个观察点，途中可能又改了模板写过的位置（后面紧跟着另一次内联的调用），
+    /// 调用方最后的内容因此对不上。这时沿它的轨迹取最早的一个时刻：两侧完成的事件一样多，模板的公共写入都已由调用方写过，内容在同一组绑定下全部相同。
+    /// 没有这样的时刻时，仍按最后的内容绑定对得上的部分。
+    /// </summary>
+    private void BindWrites(JointPath path)
+    {
+        var mark = Solver.Mark;
+        if (SameHeap(path, false) is null) return;
+        Solver.Undo(mark);
+        var writes = PublicWrites(path.A).ToArray();
+        ImmutableList<(Term Location, Term Value)>? seen = null;
+        foreach (var point in path.B.Trace)
+        {
+            if (point.Events != path.A.Events || ReferenceEquals(point.Writes, seen)) continue;
+            seen = point.Writes;
+            var then = new JointPath { A = path.A, B = RegionProver.Snapshot(point), Phi = path.Phi, CellMap = path.CellMap, CellMapInverse = path.CellMapInverse };
+            // 没写过的位置也能读出内容（新对象的零值），那不是模板的写入；与路径条件矛盾的绑定只说明选错了时刻。
+            if (SameHeap(then, false) is null && writes.All(w => Written(point, MapCells(Terms, path.CellMap, Solver.Fold(path.Phi, w.Location))))
+                && !Solver.Infeasible(path.Phi)) return;
+            Solver.Undo(mark);
+        }
+        SameHeap(path, false);
+
+        static bool Written(TracePoint point, Term location) => point.Writes.Any(w => ReferenceEquals(w.Location, location));
     }
 
     /// <summary>

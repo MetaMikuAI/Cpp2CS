@@ -28,6 +28,7 @@ internal static partial class InlineRulesChecks
         Region_OutParameterKeptInRegister(check);
         Region_StartsBeforeTheTests(check);
         Region_ReceiverIsACopy(check);
+        ReturnBinding(check);
     }
 
     private static TemplateResult Fold(Env e, MethodDef caller, ManagedBody body, params (MethodRef Method, ManagedBody Body)[] templates)
