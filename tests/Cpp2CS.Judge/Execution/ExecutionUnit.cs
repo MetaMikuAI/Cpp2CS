@@ -13,6 +13,7 @@ internal static class ExecutionUnit
         CheckBudget(checks);
         CheckStopped(index, checks);
         CheckMethodRgctx(index, checks);
+        CheckGenericVirtual(index, checks);
         CheckIntrinsics(index, checks);
         CheckMemoryImports(index, checks);
         using var machine = new NativeMachine(facts);
@@ -84,6 +85,34 @@ internal static class ExecutionUnit
         index.CodeAddress(new MethodRef(index.Types.Object.Definition.Methods[0], [index.Types.String], []));
         index.BeginMethod();
         checks.Equal(first, index.CodeAddress(new MethodRef(index.Types.Object.Definition.Methods[0], [index.Types.String], [])), "伪入口每个方法重新编号，与先前判过什么无关");
+    }
+
+    /// <summary>接口的泛型虚方法：虚表里取到的实现要对得上请求的接口方法，换成同一个类里别的泛型方法就不下结论。</summary>
+    private static void CheckGenericVirtual(WorldIndex index, Assertions checks)
+    {
+        var world = new World(index, 0, new Hints([], []), null);
+        var samples = 0;
+        foreach (var type in index.Facts.Model.Types.Where(t => t is { IsInterface: false, GenericParameters.Count: 0 }).Select(t => new DefinitionRef(t, [])))
+            foreach (var (contract, offset) in type.Definition.InterfaceOffsets)
+            {
+                if (contract is not DefinitionRef { Arguments.Count: 0 } itf) continue;
+                foreach (var requested in itf.Definition.Methods.Where(m => m.GenericParameters.Count > 0))
+                {
+                    if (WorldIndex.VTableEntry(type, offset + requested.Slot) is not { } implementation || !implementation.DeclaringType.Equals(type)) continue;
+                    var arguments = requested.GenericParameters.Select(_ => (TypeRef)index.Types.Object).ToArray();
+                    var asked = world.MethodInfo(new(requested, [], arguments));
+                    checks.Equal(new MethodRef(implementation.Method, [], arguments), world.MethodOfInfo(GenericVirtualDispatch.Resolve(world, world.MethodInfo(new(implementation.Method, [], [])), asked)), $"{type} 对 {requested} 的实现");
+                    // 同一个类里的另一个虚方法，槽号与接口方法的相同也不算。
+                    var other = new MethodDef
+                    {
+                        Index = -1, Owner = type.Definition, Name = "Other", Token = 0, Attributes = implementation.Method.Attributes, ImplAttributes = implementation.Method.ImplAttributes,
+                        Slot = requested.Slot,
+                    };
+                    checks.True(!GenericVirtualDispatch.Implements(new(other, [], []), new(requested, [], arguments)), $"{type} 里别的方法不是 {requested} 的实现");
+                    samples++;
+                }
+            }
+        checks.True(samples > 0, "映像里有接口的泛型虚方法");
     }
 
     private static void CheckMemoryImports(WorldIndex index, Assertions checks)

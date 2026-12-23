@@ -42,8 +42,17 @@ internal static class GenericVirtualDispatch
         var slot = world.MethodOfInfo(slotInfo) ?? throw new Unsupported("泛型虚方法的虚表 MethodInfo 未合成");
         var requested = world.MethodOfInfo(requestedInfo) ?? throw new Unsupported("泛型虚方法的请求 MethodInfo 未合成");
         if (!slot.Method.IsVirtual || requested.MethodArguments.Count == 0
-            || slot.Method.GenericParameters.Count != requested.MethodArguments.Count || slot.Method.Slot != requested.Method.Slot)
+            || slot.Method.GenericParameters.Count != requested.MethodArguments.Count || !Implements(slot, requested))
             throw new Unsupported("泛型虚方法的槽位或实参数量不匹配");
         return world.MethodInfo(slot with { MethodArguments = requested.MethodArguments });
+    }
+
+    /// <summary>虚方法的覆盖沿用同一个槽号。接口方法的槽号从接口自己数起，要经实现类型的接口偏移换到虚表里，那一项正好是这个实现。</summary>
+    internal static bool Implements(MethodRef slot, MethodRef requested)
+    {
+        if (!requested.Method.Owner.IsInterface) return slot.Method.Slot == requested.Method.Slot;
+        if (slot.DeclaringType is not DefinitionRef type) return false;
+        var pair = type.Definition.InterfaceOffsets.FirstOrDefault(p => p.Interface.Substitute(type.Arguments, []).Equals(requested.DeclaringType));
+        return pair.Interface is not null && WorldIndex.VTableEntry(type, pair.Offset + requested.Method.Slot)?.Method == slot.Method;
     }
 }
