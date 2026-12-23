@@ -58,6 +58,16 @@ internal sealed class InlineEvidence(ManagedTypes types, MethodRef caller, Func<
             && !ClassInitialization.ConstructedAtStartup(method.Method.Owner) ? method.DeclaringType as DefinitionRef : null;
 
     /// <summary>
+    /// 在 (block, index) 写成对 method 的调用时，它触发的类初始化原来就在这里：不触发，或到这里已经初始化，或接着的第一个有副作用的操作自己触发。
+    /// </summary>
+    public bool Settled(MethodRef method, Program program, EntryFacts facts, ulong block, int index)
+    {
+        if (Initializes(method) is not { } owner) return true;
+        var already = facts.At(block, index).Initialized;
+        return already.Contains(owner) || program.InitializesFirst(block, index, owner, already, types.Model.Il2CppVersion);
+    }
+
+    /// <summary>
     /// 访问 field 的候选方法（已代入类型实参），依次来自：字段所在类型及其嵌套类型；接收者到所在类型的基类链上的类型及其嵌套类型
     /// （派生类可公开受保护成员）；同程序集中以所在引用类型为唯一参数的静态方法；调用点引用的方法元数据（保留内联时的泛型实参）。
     /// 构造与类构造不是候选；是否真的访问该字段由各证明以完整方法体判定。

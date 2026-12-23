@@ -497,6 +497,36 @@ internal static partial class InlineRulesChecks
         Case("没有静态构造函数", true, "读", constructor: false);
         Case("元数据 v29 的生成器不插检查", true, "读", version: 29);
         Case("启动时就构造的类型", true, "读", startup: true);
+        Argument_InitializesItsClass(check);
+    }
+
+    /// <summary>折回的调用要把字段读取写成实参：值类型的访问器在区域起点触发类初始化，原来那里没有这次初始化时写不成。</summary>
+    private static void Argument_InitializesItsClass(Assertions check)
+    {
+        void Case(string name, bool expected, bool initialized = false, bool constructor = true)
+        {
+            var e = CreateEnv();
+            var token = e.AddType(e.Core, "Core", "Token", TypeAttributes.Public | TypeAttributes.BeforeFieldInit | TypeAttributes.Sealed, isValue: true);
+            var (tokenRef, id) = (Env.Ref(token), e.AddField(token, "id", FieldAttributes.Private, e.Int32));
+            e.Layouts.Struct(token, tokenRef, (id, e.Int32, 4, 0));
+            if (constructor) e.AddMethod(token, ".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.RTSpecialName, e.Void);
+            var get = e.AddMethod(token, "get_Id", MethodAttributes.Public, e.Int32);
+            var helper = e.AddType(e.Core, "Core", "Helper", TypeAttributes.Public | TypeAttributes.Class);
+            var secret = e.AddMethod(helper, "Secret", MethodAttributes.Private | MethodAttributes.Static, e.Void, ("value", e.Int32));
+            var use = e.AddMethod(helper, "Use", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("value", e.Int32));
+            var self = new ByRefRef(tokenRef);
+            var caller = e.AddMethod(e.AddType(e.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class), "Run", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("t", self));
+            FieldValue Id(int argument, PendingAccess? pending) => new(new IndirectValue(new ArgumentValue(argument, self, 64), tokenRef), Env.Ref(id), e.Int32, 32) { Pending = pending };
+            ManagedCall Secret(ulong at, ManagedValue value, bool pending) => new(at, new ManagedInvocation(Env.Ref(secret), null, [value], false), null) { Pending = pending ? Denied(at) : null };
+            List<ManagedStatement> body = [Secret(0x10, Id(0, Denied(0x10)), true), new ManagedReturn(0x11, null)];
+            if (initialized) body.Insert(0, new ManagedCall(8, new ManagedInvocation(Env.Ref(e.RunCctor), null, [new TypeHandleValue(tokenRef, e.Types.RuntimeTypeHandle, 64)], false), null));
+            var folded = Fold(e, caller, Body(Env.Ref(caller), [.. body]), (Env.Ref(get), Body(Env.Ref(get), new ManagedReturn(1, Id(-1, null)))),
+                (Env.Ref(use), Body(Env.Ref(use), Secret(1, new ArgumentValue(0, e.Int32, 32), false), new ManagedReturn(2, null))));
+            check.Equal(expected, CallTo(folded, use) is { Invocation.Arguments: [FieldValue { Accessor.Method: { } accessor }] } && accessor.Method == get, "折回时写成实参的访问器触发类初始化：" + name);
+        }
+        Case("区域起点没有初始化", false);
+        Case("区域起点已经初始化", true, initialized: true);
+        Case("没有静态构造函数", true, constructor: false);
     }
 
     /// <summary>每条路径上第一个有副作用的操作是否自己触发某个类型的初始化。</summary>

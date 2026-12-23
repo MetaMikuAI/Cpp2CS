@@ -584,8 +584,7 @@ internal sealed class InlineProof
                 // 模板一定发出事件时，调用方从起点出发的第一个事件要能对应模板的事件。
                 if (!silent && program.FirstEventsImpossible(block, index, op => Matchable(op, calls))) { impossible++; continue; }
                 // 调用会触发声明类型的初始化时，原代码从起点开始就要有这次初始化：起点处已初始化，或第一个有副作用的操作自己触发。
-                if (initializes is not null && facts.At(block, index).Initialized is var already && !already.Contains(initializes)
-                    && !program.InitializesFirst(block, index, initializes, already, types.Model.Il2CppVersion)) { uninitialized++; continue; }
+                if (!evidence.Settled(method, program, facts, block, index)) { uninitialized++; continue; }
                 if (Spent) break;
                 if (InlineTrace.For(caller.Method) && traced.Add((body, block, index)))
                 {
@@ -988,16 +987,14 @@ internal sealed class InlineProof
     /// <summary>待证访问中有访问器的换成对访问器的调用（表达式级替换）；其余保持待证，并记下访问器失败的原因。</summary>
     private ManagedBody ResolveAccessors(ManagedBody body)
     {
-        // 值类型的访问器在调用点触发声明类型的初始化，原生代码内联之后只剩字段读写：到这里已经初始化，或接着的操作自己触发，才是原来的写法。
-        // 否则原来的调用不在这里（读出的值先存着，检查和使用都在后面），照样写成访问器会让静态构造提前运行。
+        // 值类型的访问器在调用点触发声明类型的初始化，原生代码内联之后只剩字段读写。这次初始化原来不在这里时，原来的调用也不在这里
+        // （读出的值先存着，检查和使用都在后面），照样写成访问器会让静态构造提前运行。
         var original = body;
         var (block, index) = (0UL, 0);
         bool Settled(FieldAccessor accessor)
         {
-            if (evidence.Initializes(accessor.Method) is not { } owner) return true;
             var (program, facts) = Analysis(original);
-            var already = facts.At(block, index).Initialized;
-            return already.Contains(owner) || program.InitializesFirst(block, index, owner, already, types.Model.Il2CppVersion);
+            return evidence.Settled(accessor.Method, program, facts, block, index);
         }
         ManagedBody Each(ManagedBody source, Func<ManagedStatement, ManagedStatement> rewrite) => source with
         {

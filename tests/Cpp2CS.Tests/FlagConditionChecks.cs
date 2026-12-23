@@ -49,6 +49,8 @@ internal static class FlagConditionChecks
         // 操作数会出现不止一次：里面有内存读取时不能展开。
         var load = new Load(Register(0, 64), 32);
         check.True(Residual(Fold.TestFlags(new Flags(FlagKind.Add, load, Register(1, 32), 32), FlagCondition.Vs)), "标志位展开：操作数读内存时不把一次读取写成几次");
+        var computed = new Intrinsic("clz", [Register(0, 32)], 32);
+        check.True(Residual(Fold.TestFlags(new Flags(FlagKind.Add, computed, Register(1, 32), 32), FlagCondition.Vs)), "标志位展开：操作数是内建运算时也不重复");
         check.True(!Residual(Fold.TestFlags(new Flags(FlagKind.Sub, load, Expr.C(1, 32), 32), FlagCondition.Lt)), "标志位展开：操作数只出现一次的比较照样展开");
     }
 

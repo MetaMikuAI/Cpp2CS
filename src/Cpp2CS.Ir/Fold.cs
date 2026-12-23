@@ -533,14 +533,14 @@ public static class Fold
     /// <summary>
     /// 加减法的进位、溢出和要用到它们的条件，按定义写成算术。窄整数在 64 位里算出没有截断的和差，溢出就是它不等于结果的符号扩展，
     /// 有符号大小看它与零的关系；64 位没有更宽的整数，看符号位。加法的进位就是和小于加数。
-    /// 操作数里有内存读取时不展开：操作数会出现不止一次，一次读取不能变成几次。
+    /// 操作数里有内存读取或内建运算时不展开：操作数会出现不止一次，一次读取或运算不能变成几次，与能不能搬到使用处的判断一致。
     /// </summary>
     private static Expr? ArithmeticCondition(Flags flags, Expr right, FlagCondition code)
     {
         var (left, width) = (flags.Left, flags.OperandWidth);
         if (flags.Kind is not (FlagKind.Add or FlagKind.Sub or FlagKind.AddInvertedCarry) || width is not (8 or 16 or 32 or 64)
             || left.Width != width || right.Width != width) return null;
-        if (ExprMap.Walk(left).Concat(ExprMap.Walk(right)).Any(e => e is Load)) return null;
+        if (ExprMap.Walk(left).Concat(ExprMap.Walk(right)).Any(e => e is Load or Intrinsic)) return null;
         var subtract = flags.Kind == FlagKind.Sub;
         var op = subtract ? BinOp.Sub : BinOp.Add;
         var result = Binary(op, left, right, width);

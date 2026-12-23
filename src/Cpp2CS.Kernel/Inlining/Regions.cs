@@ -64,6 +64,9 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
     /// <summary>值类型构造的证明：给定各叶子的值，解出构造函数与实参（9.2）。</summary>
     public Func<DefinitionRef, IReadOnlyList<(IReadOnlyList<FieldRef> Path, ManagedValue Value)>, ValueConstruction?>? ValueConstruction { get; init; }
 
+    /// <summary>在当前区域的起点调用一个方法，它触发的类初始化是不是原来就有（<see cref="InlineEvidence.Settled"/>）。</summary>
+    private Func<MethodRef, bool> settled = _ => true;
+
     /// <summary>一次尝试的总步数上限。</summary>
     public const long AttemptSteps = 200_000;
 
@@ -859,7 +862,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
 
     /// <summary>
     /// 访问一层字段。不可访问的字段经已证明的访问器：读取时每一层都可以经 getter（结构体值按复制取下去）；
-    /// 写入只有最后一层可以经 setter；取地址不能经过访问器。
+    /// 写入只有最后一层可以经 setter；取地址不能经过访问器。写回的实参在区域起点求值，访问器触发的类初始化也要原来就在那里。
     /// </summary>
     private ManagedValue? Step(ManagedValue? receiver, FieldRef field, bool last, Use use)
     {
@@ -872,7 +875,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         ManagedValue access = receiver is null ? new StaticFieldValue(field, type, width) : new FieldValue(receiver, field, type, width);
         if (evidence.Accessible(field, receiver?.Type)) return access;
         var write = use == Use.Write && last;
-        if (use == Use.Address || use == Use.Write && !last || accessor(field, type, write, receiver?.Type) is not { } proven) return null;
+        if (use == Use.Address || use == Use.Write && !last || accessor(field, type, write, receiver?.Type) is not { } proven || !settled(proven.Method)) return null;
         return access switch
         {
             FieldValue f => f with { Accessor = proven },
@@ -889,6 +892,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
     /// <param name="useful">替换是否有进展（覆盖了要证的内容）；没有进展的替换不算成立，继续试其他出口与方案。</param>
     public Outcome Prove(Program caller, EntryFacts facts, ulong block, int index, Candidate candidate, Func<TracePoint, bool> anchor, Func<ManagedBody, bool>? useful = null)
     {
+        settled = method => evidence.Settled(method, caller, facts, block, index);
         var outcome = Prove(caller, facts, block, index, candidate, anchor, useful, new Dictionary<int, LocalValue>(), out var missing);
         if (missing.Count == 0) return outcome;
         var retried = Prove(caller, facts, block, index, candidate, anchor, useful, missing.ToDictionary(p => p.Key, p => newLocal(p.Value)), out _);
