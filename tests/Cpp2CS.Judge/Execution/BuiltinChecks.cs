@@ -38,6 +38,7 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         CleanHeap();
         InnerAllocation();
         BarrierBeforeUse();
+        FoldedIntrinsic();
     }
 
     /// <param name="covered">机器码要基本走到，免得样本根本没有用到这个内建；接收者的输入总不为空，检查它的分支走不到。</param>
@@ -614,6 +615,64 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         Wrong(Body(2), "屏障挪到写入之后");
         Wrong(Body(3), "屏障挪到构造之后");
         Wrong(Body(4), "没有屏障");
+    }
+
+    /// <summary>
+    /// 取 Span 首元素的引用与普通方法折叠在一个入口上，原生调用了它。CIL 在同一处按契约取出同一个引用，说的是同一件事；
+    /// 直接读字段得到同一个引用，就是少写了一次调用，结果相同也不一致。
+    /// </summary>
+    private void FoldedIntrinsic()
+    {
+        var compare = facts.Model.Types.Where(t => t.FullName == "System.String").SelectMany(t => t.Methods).FirstOrDefault(m => m is { Name: "CompareOrdinal", Parameters: [{ Type: DefinitionRef { Definition.Name: "ReadOnlySpan`1" or "ReadOnlySpan" } }, _], Address: not 0 });
+        var sequence = facts.Model.Types.Where(t => t.FullName == "System.SpanHelpers").SelectMany(t => t.Methods).FirstOrDefault(m => m is { Name: "SequenceCompareTo", GenericParameters.Count: 0 } && m.Parameters is [{ Type: ByRefRef { Element: var element } }, ..] && element.Equals(Types.Char));
+        checks.True(compare is not null && sequence is not null, "映像里有样本方法 String.CompareOrdinal");
+        if (compare is null || sequence is null || Find("System.Threading.Tasks.Task", "get_Options") is not { } ordinary) return;
+        var span = (DefinitionRef)compare.Parameters[0].Type;
+        var get = facts.Registrations.Entries.FirstOrDefault(e => e.Address != 0 && e.Method is { Method: { Name: "GetReference", Owner.FullName: "System.Runtime.InteropServices.MemoryMarshal" } m } method && method.Concrete(m.Parameters[0].Type).Equals(span))?.Method;
+        checks.True(get is not null, "映像里有取字符 Span 首元素引用的实例");
+        if (get is null) return;
+        FieldRef Part(string name) => new(span.Definition.Fields.Single(f => f.Name == name), span);
+        var reference = (DefinitionRef)Part("_pointer").Field.Type.Substitute(span.Arguments, []);
+        var value = new MethodRef(reference.Definition.Methods.Single(m => m.Name == "get_Value"), reference.Arguments, []);
+        var held = new FieldRef(reference.Definition.Fields.Single(f => !f.IsStatic), reference);
+        // 每一路依次取几次引用：G 是 GetReference，V 是 ByReference.Value，F 是直接读里面的字段，后面的数字是第几个实参。
+        UnitBody Compare(params string[] ways) => new(new(compare, [], []), (b, il) =>
+        {
+            for (var i = 0; i < 2; i++)
+            {
+                for (var at = 0; at < ways[i].Length; at += 2)
+                {
+                    if (at > 0) il.Emit(OpCodes.Pop);
+                    var span = b.Definition.Parameters[ways[i][at + 1] - '0'];
+                    if (ways[i][at] == 'G')
+                    {
+                        il.Emit(OpCodes.Ldarg, span);
+                        il.Emit(OpCodes.Call, b.Method(get));
+                        continue;
+                    }
+                    il.Emit(OpCodes.Ldarga, span);
+                    il.Emit(OpCodes.Ldflda, b.Field(Part("_pointer")));
+                    if (ways[i][at] == 'V') il.Emit(OpCodes.Call, b.Method(value));
+                    else il.Emit(OpCodes.Ldfld, b.Field(held));
+                }
+                il.Emit(OpCodes.Ldarga, b.Definition.Parameters[i]);
+                il.Emit(OpCodes.Ldfld, b.Field(Part("_length")));
+            }
+            il.Emit(OpCodes.Call, b.Method(new MethodRef(sequence, [], [])));
+            il.Emit(OpCodes.Ret);
+        });
+        Right(Compare("G0", "G1"), "入口上只有内建时照机器码走");
+        var folded = judge.Folded(get, ordinary);
+        void Expect(ExecutionVerdict verdict, string what, params string[] ways)
+        {
+            var outcome = folded.Run(Compare(ways), extra: 96);
+            checks.True(outcome.Verdict == verdict, $"折叠的入口上还有普通方法，{what}，应当{(verdict == ExecutionVerdict.Verified ? "一致" : "不一致")}：{outcome.Verdict.Label()} {outcome.Matches}/{outcome.TotalCases} {outcome.Detail}");
+        }
+        Expect(ExecutionVerdict.Verified, "两处都写成取首元素的引用", "G0", "G1");
+        Expect(ExecutionVerdict.Verified, "写成取里面 ByReference 的值，算的是同一个引用", "V0", "V1");
+        Expect(ExecutionVerdict.Mismatch, "都直接读字段，少了两次调用", "F0", "F1");
+        Expect(ExecutionVerdict.Mismatch, "第二处直接读字段，少了一次调用", "G0", "F1");
+        Expect(ExecutionVerdict.Mismatch, "第二处改成对第一个实参再取一次", "G0", "G0F1");
     }
 
     /// <summary>核对身份要把同一组输入的原生再执行几次。方法的泛型上下文没有初始化时，两次都要从没有初始化走起，结果相同。</summary>

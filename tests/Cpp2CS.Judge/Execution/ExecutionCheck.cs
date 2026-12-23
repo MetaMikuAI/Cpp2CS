@@ -338,7 +338,7 @@ internal static partial class ExecutionCheck
             budget.Spend(world.SynthesisSteps);
             if (cil.Exhausted && budget.MethodExhausted) throw new Unsupported(budget.Reason);
             var before = machine.Covered.ToArray();
-            var native = machine.Run(world, tested, signature, bits, cil.Callees, entry);
+            var native = machine.Run(world, tested, signature, bits, cil.Callees, entry, computed: cil.Computed);
             var difference = Trace.Compare(world, native, cil, out var eventIndex);
             var reliedOn = difference is null ? 0 : Identify(world, bits, cil, before, ref native, ref difference, ref eventIndex);
             if (cil.Exhausted && Trace.StoppedBefore(cil, difference, eventIndex))
@@ -367,7 +367,7 @@ internal static partial class ExecutionCheck
             {
                 machine.Covered.Clear();
                 machine.Covered.UnionWith(before);
-                return machine.Run(world, tested, signature, bits, cil.Callees, entry, [.. known, next]);
+                return machine.Run(world, tested, signature, bits, cil.Callees, entry, [.. known, next], cil.Computed);
             }
             // 跑不完、对照器分类不了的都不算核对出来。
             NativeSide? Probe(int visit, MethodRef method, SubstitutionKind kind)

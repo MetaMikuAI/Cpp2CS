@@ -59,6 +59,8 @@ internal sealed partial class NativeMachine : IDisposable
     private CodeFunction function = null!;
     private MethodDef testedMethod = null!;
     private IReadOnlyList<MethodRef> callees = [];
+    /// <summary>CIL 侧按契约计算过的内建，还没有对上原生调用的那些。</summary>
+    private List<(int Event, string Computation)> computed = [];
     private NativeAbiSignature tested = null!;
     private TypeRef testedReturnType = null!;
     private bool lastBlockEndedWithIndirectJump;
@@ -172,7 +174,7 @@ internal sealed partial class NativeMachine : IDisposable
     /// 环境不足时抛出 <see cref="Unsupported"/>。
     /// </summary>
     public NativeSide Run(World world, MethodRef method, NativeAbiSignature signature, IReadOnlyList<byte[]> arguments, IReadOnlyList<MethodRef> calleesFromCil, ulong? entry = null,
-        IReadOnlyList<Substitution>? substitutions = null)
+        IReadOnlyList<Substitution>? substitutions = null, IReadOnlyList<(int Event, string Computation)>? computed = null)
     {
         var start = entry ?? method.Method.Address;
         function = facts.Code.At(start) ?? throw new Unsupported("入口不在代码地图中");
@@ -184,6 +186,7 @@ internal sealed partial class NativeMachine : IDisposable
         testedMethod = method.Method;
         testedReturnType = method.Method.ReturnType.Substitute(method.TypeArguments, method.MethodArguments);
         callees = calleesFromCil;
+        this.computed = [.. computed ?? []];
         entered.Clear();
         ResetSubstitutions(substitutions);
         pendingWrites.Clear();
@@ -271,7 +274,7 @@ internal sealed partial class NativeMachine : IDisposable
             lastBlockEndedWithIndirectJump = false;
             // 递归调用自身入口也是调用（上一条执行的指令为间接跳转时按尾调用自身记事件；首次进入与直接跳转回入口维持原样）
             var recursive = address == function.Start && (platform.ReturnAddress != World.Sentinel || fromIndirectJump);
-            if (!recursive && !(entered.Any(f => f.Start == address) && CallsInternal(address)) && (function.Contains(address) || platform.IsErratumStub(address) || platform.IsInActiveHandler(address) || entered.Any(f => f.Contains(address)) || InSubstitute(address)))
+            if (!recursive && !(entered.Any(f => f.Start == address) && (CallsInternal(address) || CallsFolded(address))) && (function.Contains(address) || platform.IsErratumStub(address) || platform.IsInActiveHandler(address) || entered.Any(f => f.Contains(address)) || InSubstitute(address)))
             {
                 if (function.Contains(address)) platform.ClearHelperFrame();
                 // entered 缓存代码范围，不缓存调用帧；同一 helper 的后续调用也必须保存本次入口上下文。
@@ -314,12 +317,12 @@ internal sealed partial class NativeMachine : IDisposable
             }
             if (side.World.DelegateAtTrap(address) is { } binding) { CallDelegate(binding); return; }
             var registered = side.World.Index.MethodsAt(address);
-            if (!recursive && address - World.CodeBase >= World.CodeSize
-                && ContractIntrinsics.CanEnter(registered, testedMethod, side.World.Types))
+            var enters = !recursive && address - World.CodeBase >= World.CodeSize && ContractIntrinsics.CanEnter(registered, testedMethod, side.World.Types);
+            if (enters || !recursive && Folded(address) && ComputedHere(address))
             {
                 if (facts.Code.At(address) is not { } intrinsic || intrinsic.Start != address)
                     throw new Unsupported($"内建入口 0x{address:x} 缺少函数区间");
-                CheckIntrinsicInstance(registered);
+                if (enters) CheckIntrinsicInstance(registered);
                 entered.Add(intrinsic);
                 platform.EnterHelperFrame();
                 lastBlockEndedWithIndirectJump = platform.EndsWithIndirectJump(address, size);
@@ -448,6 +451,35 @@ internal sealed partial class NativeMachine : IDisposable
         && (!ContractIntrinsics.ComputesOnly(implemented, side.World.Types)
             || side.CallOrdinal < callees.Count && callees[side.CallOrdinal] is { } expected && implemented.Contains(expected.Method));
 
+    private bool Folded(ulong address) => address != function.Start && ContractIntrinsics.Mixed(side.World.Index.MethodsAt(address), side.World.Types);
+
+    /// <summary>走进过的折叠入口又到了起点：这一次对不上 CIL 按契约计算的内建，要另记一次调用。</summary>
+    private bool CallsFolded(ulong address) => Folded(address) && !ComputedHere(address);
+
+    /// <summary>
+    /// 折叠的入口上既有按契约计算的内建、又有普通方法，这一次调用的是哪一个，机器码里看不出来，与别的折叠入口一样看 CIL 说的是哪一个：
+    /// 在同一处（此前的事件一样多）按契约算过这个内建对这组实参要算的东西，两侧说的就是同一件事，走进去照机器码执行、不记事件。
+    /// 一次计算只对一次调用。对不上时照普通调用记，CIL 少写了一次调用仍看得出来。
+    /// </summary>
+    private bool ComputedHere(ulong address)
+    {
+        FlushWrites();
+        if (!computed.Any(c => c.Event == side.Events.Count)) return false;
+        var world = side.World;
+        foreach (var method in world.Index.MethodsAt(address))
+        {
+            if (ContractIntrinsics.Classify(method, world.Types) is var operation && operation == ContractIntrinsic.None) continue;
+            string computation;
+            try { computation = side.Computation(method, operation, StructAbi.Arguments(world.Index.StructAbi.Signature(method)).Select(a => ReadLocation(a)).ToArray()); }
+            // 寄存器里不是这个内建的实参，按它去读可能读不到。
+            catch (Exception e) when (e is Unsupported or InvalidOperationException) { continue; }
+            if (computed.FindIndex(c => c.Event == side.Events.Count && c.Computation == computation) is not (>= 0 and var found)) continue;
+            computed.RemoveAt(found);
+            return true;
+        }
+        return false;
+    }
+
     /// <param name="identified">address 处的函数没有登记，已经另外证明它就是这个方法。</param>
     private void Call(ulong address, MethodRef? identified = null)
     {
@@ -511,7 +543,7 @@ internal sealed partial class NativeMachine : IDisposable
             // 不返回的被调方法照常记调用事件与实参，随后原生侧到此结束（不模拟返回、不进入 try/catch）。
             if (noReturn.IsNoReturn(callTarget))
             {
-                side.Event($"call 0x{callTarget:x}({string.Join(", ", world.Index.StructAbi.CallInputs(callee, arguments, argOffsets).Select(a => $"0x{a:x}"))}){(instance is null ? "" : $" <{instance}>")}");
+                side.Event(Side.CallText(callTarget, world.Index.StructAbi.CallInputs(callee, arguments, argOffsets), instance));
                 side.StopNoReturn();
                 platform.Stop();
                 return;

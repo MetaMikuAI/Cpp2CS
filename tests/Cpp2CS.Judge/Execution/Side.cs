@@ -140,8 +140,23 @@ internal abstract partial class Side(World world)
     public bool PlannedThrowReached { get; private set; }
     public void CallEvent(ulong target, IEnumerable<ulong> arguments, MethodRef? instance)
     {
-        Event($"call 0x{target:x}({string.Join(", ", arguments.Select(a => $"0x{a:x}"))}){(instance is null ? "" : $" <{instance}>")}");
+        Event(CallText(target, arguments, instance));
         PlannedCall();
+    }
+
+    public static string CallText(ulong target, IEnumerable<ulong> arguments, MethodRef? instance) =>
+        $"call 0x{target:x}({string.Join(", ", arguments.Select(a => $"0x{a:x}"))}){(instance is null ? "" : $" <{instance}>")}";
+
+    /// <summary>
+    /// 按契约计算的内建算的是什么。取 Span 首元素的引用就是取它里面 ByReference 的值，一处写成哪一个都行，说的是取到的引用；
+    /// 其余的说的是哪个入口、什么实参，与调用事件相同。折叠在一起的机器码不看泛型实例，不在其中。
+    /// </summary>
+    public string Computation(MethodRef callee, ContractIntrinsic operation, byte[][] rawArguments)
+    {
+        if (operation == ContractIntrinsic.SpanData) return $"引用 0x{World.SpanReference(callee, rawArguments[0]):x}";
+        if (operation == ContractIntrinsic.ReferenceValue) return $"引用 0x{Read64(StructAbi.Bits(rawArguments[0])):x}";
+        var observable = World.Index.StructAbi.ObservableArguments(this, callee, StructAbi.ArgumentTypes(callee), rawArguments, out var offsets);
+        return CallText(World.Index.CodeAddress(callee), World.Index.StructAbi.CallInputs(callee, observable, offsets), null);
     }
 
     public void PlannedCall()

@@ -84,15 +84,17 @@ internal sealed class WorldIndex
     /// </summary>
     public ulong CodeAddress(MethodRef method)
     {
-        if (addresses.TryGetValue(method, out var address)) return address;
-        if (Shared(method) is { } shared && addresses.TryGetValue(shared, out address)) return address;
-        if (fake.TryGetValue(method, out address)) return address;
+        if (Registered(method) is { } registered) return registered;
+        if (fake.TryGetValue(method, out var address)) return address;
         address = World.CodeBase + 0x100 + (ulong)fake.Count * 4;
         if (address >= World.CodeBase + World.DelegateTraps) throw new Unsupported("伪入口区已满");
         fake.Add(method, address);
         fakeMethods.Add(address, method);
         return address;
     }
+
+    /// <summary>登记过的代码地址，自身的或共享实现的；没有时为 null。</summary>
+    public ulong? Registered(MethodRef method) => addresses.TryGetValue(method, out var address) || Shared(method) is { } shared && addresses.TryGetValue(shared, out address) ? address : null;
 
     /// <summary>
     /// 共享形式：引用类型的实参换成 System.Object，枚举换成同底层类型的 System.Int32Enum 等（IL2CPP 合成的共享枚举），
@@ -136,6 +138,9 @@ internal sealed class WorldIndex
 
     /// <summary>单元用：把一个入口当成没有登记，原生调用它时照机器码走进去。方法到入口的对应不变。</summary>
     internal void Unregister(ulong address) => byAddress.Remove(address);
+
+    /// <summary>单元用：再登记一个方法在这个入口上，与链接器把相同的机器码折叠在一起一样。</summary>
+    internal void Fold(ulong address, MethodRef method) => byAddress[address] = [.. MethodsAt(address), method];
 
     /// <summary>地址上的方法（ICF 合并的全部所有者，或伪入口对应的方法）。</summary>
     public IReadOnlyList<MethodRef> MethodsAt(ulong address) =>
@@ -807,6 +812,13 @@ internal sealed partial class World
     // —— 字段与取值 ——
 
     /// <summary>字段相对对象起始（引用类型含对象头）或静态字段块的偏移。</summary>
+    /// <summary>GetReference 的实参（一个 Span）里首元素的引用。</summary>
+    public ulong SpanReference(MethodRef getReference, byte[] span)
+    {
+        var type = (DefinitionRef)getReference.Concrete(getReference.Method.Parameters[0].Type);
+        return BitConverter.ToUInt64(span, FieldOffset(new(ContractIntrinsics.SpanPointer(type.Definition)!, type)) - RuntimeLayout.ObjectHeaderSize);
+    }
+
     public int FieldOffset(FieldRef field)
     {
         if (field.DeclaringType is not DefinitionRef owner || Layouts.Of(owner)?.Field(field.Field) is not { } slot)

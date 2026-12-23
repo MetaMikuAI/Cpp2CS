@@ -157,6 +157,8 @@ internal sealed class CilSide(World world) : Side(world)
     public List<MethodRef> Callees { get; } = [];
     /// <summary>按事件序号记下的调用点。Eligible：被调方发布了方法体，可以进入。</summary>
     public Dictionary<int, (CallSite Site, bool Eligible, MethodRef Callee)> CallSites { get; } = [];
+    /// <summary>按契约计算过的内建：当时已经有几个事件，算的是什么（<see cref="Side.Computation"/>）。原生调用折叠的入口时靠它认出说的是同一件事。</summary>
+    public List<(int Event, string Computation)> Computed { get; } = [];
     public int Steps { get; set; }
     /// <summary>步数用尽，执行停在半途；已经记下的事件照样比较，没有跑到的部分不能当作一致。</summary>
     public bool Exhausted { get; set; }
@@ -1051,6 +1053,9 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         if (DelegateModel.IsInvoke(callee))
             return InvokeDelegate(side, site, callee, values);
         var operation = ContractIntrinsics.Classify(callee, Types);
+        if (operation is ContractIntrinsic.SpanData or ContractIntrinsic.ReferenceValue
+            || operation is not (ContractIntrinsic.None or ContractIntrinsic.RunClassConstructor) && index.Registered(callee) is { } entry && ContractIntrinsics.Mixed(index.MethodsAt(entry), Types))
+            side.Computed.Add((side.Events.Count, side.Computation(callee, operation, StructAbi.ArgumentTypes(callee).Select((type, i) => ToBytes(type, values[i])).ToArray())));
         switch (operation)
         {
             case ContractIntrinsic.RunClassConstructor:
@@ -1065,9 +1070,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
             case ContractIntrinsic.StringData:
                 return StackValue.O(NotNull(values[0]) + RuntimeLayout.StringChars);
             case ContractIntrinsic.SpanData:
-                var span = (DefinitionRef)callee.Concrete(callee.Method.Parameters[0].Type);
-                var pointer = new FieldRef(span.Definition.Fields.Single(f => f is { IsStatic: false, Name: "_pointer" }), span);
-                return StackValue.O(BitConverter.ToUInt64(values[0].Data!, side.World.FieldOffset(pointer) - RuntimeLayout.ObjectHeaderSize));
+                return StackValue.O(side.World.SpanReference(callee, values[0].Data!));
             case ContractIntrinsic.ReferenceValue:
                 return ReadValue(side, callee.Concrete(callee.Method.ReturnType), values[0].Bits);
             case ContractIntrinsic.ReferenceCreate:
@@ -1119,7 +1122,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         // 调用到不返回的原生入口时，记事件后本组输入到此结束（不触发 PlannedThrow、不走外围 try/catch）。
         if (noReturn?.IsNoReturn(targetAddress) == true)
         {
-            side.Event($"call 0x{targetAddress:x}({string.Join(", ", index.StructAbi.CallInputs(callee, bits, argOffsets).Select(a => $"0x{a:x}"))}){(Side.IsGenericInstance(callee) ? $" <{callee}>" : "")}");
+            side.Event(Side.CallText(targetAddress, index.StructAbi.CallInputs(callee, bits, argOffsets), Side.IsGenericInstance(callee) ? callee : null));
             throw NoReturnExit.Instance;
         }
         try { side.CallEvent(targetAddress, index.StructAbi.CallInputs(callee, bits, argOffsets), Side.IsGenericInstance(callee) ? callee : null); }
