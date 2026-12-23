@@ -165,7 +165,7 @@ internal static class ExecutionUnit
         checks.True(rounding.Length > 0 && others.Length > 1, "映像里有取整与三角、指数函数");
         foreach (var method in rounding) checks.True(ContractIntrinsics.ComputesOnly([method], types), $"{method.Name} 的实现体只做数值计算");
         foreach (var method in others) checks.True(!ContractIntrinsics.ComputesOnly([method], types), $"{method.Name} 按调用比较");
-        checks.True(ContractIntrinsics.ComputesOnly(others, types), "Math 的几个函数共用的一段不是某一个函数的实现体");
+        checks.True(!ContractIntrinsics.ComputesOnly([rounding[0], others[0]], types), "混有按调用比较的函数时不算");
         checks.True(!ContractIntrinsics.ComputesOnly([rounding[0], length.Method], types), "混有别的内部调用时不算");
         checks.True(!ContractIntrinsics.ComputesOnly([length.Method], types), "Math 之外的内建不算");
         checks.True(!ContractIntrinsics.ComputesOnly([], types), "没有对应的内部调用");
