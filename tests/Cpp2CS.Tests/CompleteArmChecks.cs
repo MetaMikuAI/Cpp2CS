@@ -107,6 +107,39 @@ internal static class CompleteArmChecks
             (0x20, [new Phi(0x20, Joined, [Early, Late]), Give(Joined)])), false);
         Kept("没有准备操作的普通判断", Graph((0, [If(Ready(type), 0x20, 0x10)]), (0x10, [Read(Late, 0x10), new Jump(0x18, 0x20)]), (0x20, [new Return(0x20)])), false);
 
+        // 同一字段隔着调用读两次，不是同一个值：相减、异或之后的判断两侧都走得到。
+        foreach (var (name, joined) in new (string, Func<Expr, Expr, Expr>)[]
+        {
+            ("相减", (a, b) => new Compare(Cond.Sgt, new Binary(BinOp.Sub, a, b, 32), Expr.C(0, 32))),
+            ("异或后取位", (a, b) => new Compare(Cond.Ne, new Binary(BinOp.And, new Binary(BinOp.Xor, a, b, 32), Expr.C(8, 32), 32), Expr.C(0, 32))),
+            ("先存进变量再相减", (a, b) => new Compare(Cond.Ne, new Use(Joined, 32), Expr.C(0, 32))),
+        })
+        {
+            Load Position() => new(Field(Self, 0x18), 32);
+            var twice = Graph((0, [new Define(0, Early, new Ir.Convert(ConvKind.ZeroExtend, Position(), 64)), new Call(1, CallKind.Direct, Expr.C(0x9000, 64)) { Arguments = [Self], Sources = [Storage.Gpr(0)] },
+                new Define(2, Late, new Ir.Convert(ConvKind.ZeroExtend, Position(), 64)), new Define(3, Joined, new Ir.Convert(ConvKind.ZeroExtend, new Binary(BinOp.Sub, new Use(Late, 32), new Use(Early, 32), 32), 64)),
+                new Branch(4, joined(new Use(Late, 32), new Use(Early, 32)), 0x10, 0x20)]), (0x10, [new Return(0x10)]), (0x20, [new Return(0x20)]));
+            Kept($"同一字段隔着调用读两次，{name}", twice, false);
+            check.True(twice.Blocks[0].NormalSuccessors.Count() == 2, $"同一字段隔着调用读两次，{name}后的分支保留");
+        }
+        // 只写 1 的普通字节：没有元数据初始化。
+        Kept("只写 1 的普通字节", Graph((0, [If(new Load(flag, 8), 0x20, 0x10)]), (0x10, [Set(), new Return(0x13) { Value = Expr.C(2, 64) }]), (0x20, [new Return(0x20) { Value = Expr.C(1, 64) }])), false);
+        // 两个守卫条件里混进别的读取。
+        Kept("条件里还有别的读取", Graph((0, [new Define(0, Early, new Load(Field(Self, 0x18), 8)), new Define(1, Late, new Load(Field(Self, 0x18), 8)),
+            new Branch(2, new Compare(Cond.Ne, new Binary(BinOp.Or, new Load(flag, 8), new Binary(BinOp.Sub, new Use(Late, 8), new Use(Early, 8), 8), 8), Expr.C(0, 8)), 0x20, 0x10)]),
+            (0x10, [Metadata(), Set(), new Jump(0x16, 0x20)]), (0x20, [new Return(0x20)])), false);
+        // 元数据初始化的返回值留在寄存器里，被签名未知的调用带着。
+        var leftover = new Variable(Storage.Gpr(0), 7);
+        var carried = Graph((0, [If(new Load(flag, 8), 0x20, 0x10)]), (0x10, [Metadata() with { Results = [Storage.Gpr(0)], Defines = [leftover] }, Set(),
+            new Call(0x14, CallKind.Indirect, new Load(Self, 64)) { Arguments = [new Use(leftover, 64)], Sources = [Storage.Gpr(0)] }, new Return(0x16)]), (0x20, [new Return(0x20)]));
+        var carrying = State(carried);
+        check.True(carrying.CompleteArms(), "完整臂 初始化的返回值只被签名未知的调用带着");
+        carrying.Cleanup();
+        check.Equal("", string.Join("；", carrying.Result.Errors), "删去初始化之后引用它的地方仍有定义");
+        // 字段恰好在 MethodInfo.rgctx 的偏移处：普通判空不记拒绝。
+        var ordinary = State(Graph((0, [If(new Load(Field(Self, layout.MethodRgctxData), 64), 0x20, 0x10)]), (0x10, [new Call(0x10, CallKind.Direct, Expr.C(0x9000, 64)), new Jump(0x11, 0x20)]), (0x20, [new Return(0x20)])));
+        check.True(!ordinary.CompleteArms() && ordinary.Result.Rejections.Count == 0, "普通字段的判空不记完整臂的拒绝");
+
         // 初始化抛出时没有完成：标志在正常返回之后已知，在异常处理里仍未知。
         var (seen, caught) = (new Variable(Storage.Gpr(10), 1), new Variable(Storage.Gpr(11), 1));
         var body = new Block(0) { End = 0x10, Statements = [Construct(type, 0), new Jump(1, 0x10)] };

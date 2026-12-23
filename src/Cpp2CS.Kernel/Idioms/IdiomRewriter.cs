@@ -186,13 +186,14 @@ public sealed class IdiomRewriter(ProgramFacts facts)
     internal sealed class Defs
     {
         private readonly Dictionary<Variable, Expr> values = new();
+        private readonly Dictionary<Variable, Expr> defined = new();
         private readonly Expansion full;
 
         public Defs(MachineFunction function, RuntimeStructLayout layout)
         {
             full = new(values.GetValueOrDefault);
             foreach (var stmt in function.Blocks.SelectMany(b => b.Statements))
-                if (stmt is Define define) values[define.Target] = define.Value;
+                if (stmt is Define define) values[define.Target] = defined[define.Target] = define.Value;
                 else if (stmt is Call { Op.Kind: OpKind.InitClass, Arguments: [var subject], Defines: [{ } result] })
                     values[result] = subject;
             foreach (var (_, define) in function.Dead) values.TryAdd(define.Target, define.Value);
@@ -233,6 +234,47 @@ public sealed class IdiomRewriter(ProgramFacts facts)
 
         /// <summary>变量的定义表达式（不展开）；不是 Define 定义的为 null。</summary>
         public Expr? Raw(Variable variable) => values.GetValueOrDefault(variable);
+
+        /// <summary>
+        /// 只代入不读内存的定义，用来判断一个式子是不是常量。<see cref="Expand"/> 会穿过读取：同一字段隔着写入读两次代成同一个式子，
+        /// 相减、异或就成了 0，而两次读到的可以不同。
+        /// </summary>
+        public Expr Pure(Expr expr, int depth = 8) => depth == 0 ? expr : Fold.Simplify(ExprMap.Map(expr, e =>
+        {
+            if (Low(e) is not { } use || !defined.TryGetValue(use.Variable, out var value)) return null;
+            value = Used(value, use.Width);
+            return ExprMap.Walk(value).Any(x => x is Load or Intrinsic or Unknown) ? null : Fold.Convert(ConvKind.Truncate, Pure(value, depth - 1), use.Width);
+        }));
+
+        /// <summary>读取一个变量的低位：直接按窄宽度读，或读出之后截断。</summary>
+        private static Use? Low(Expr expr) => expr switch
+        {
+            Use use => use,
+            Ir.Convert { Kind: ConvKind.Truncate, Operand: Use whole } narrow => whole with { Width = narrow.Width },
+            _ => null,
+        };
+
+        /// <summary>只用到写入的低位时，不必知道其余的位。</summary>
+        private static Expr Used(Expr value, int width) => value is Insert { Low: 0, Value: var low } && width <= low.Width ? low : value;
+
+        /// <summary>式子经各级定义读到的内存，不化简；与 <see cref="Expand"/> 之后剩下的读取相比，可以看出有没有读取互相抵消。</summary>
+        public HashSet<Load> Reads(Expr expr)
+        {
+            var reads = new HashSet<Load>();
+            var seen = new HashSet<(Variable, int)>();
+            void Collect(Expr part)
+            {
+                if (part is Load load) { reads.Add((Load)Expand(load)); return; }
+                if (Low(part) is { } use)
+                {
+                    if (seen.Add((use.Variable, use.Width)) && values.TryGetValue(use.Variable, out var value)) Collect(Used(value, use.Width));
+                    return;
+                }
+                foreach (var child in ExprMap.Children(part)) Collect(child);
+            }
+            Collect(expr);
+            return reads;
+        }
 
         /// <summary>
         /// 展开到底。同一个值嵌在不同深度的式子里，按 <see cref="Expand"/> 的深度上限展开会停在不同的地方，互相比较时认不出来。
