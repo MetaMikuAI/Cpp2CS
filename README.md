@@ -48,6 +48,7 @@ dotnet run --project src/Cpp2CS.Cli -c Release -- recover <binary> <metadata> <o
 其他常用命令：
 
 - `grade <产物目录> <对照结果.tsv>`：把独立对照器的结论并入 `grades.tsv`，更新 `verified` / `mismatch` / `unverified` 等级。
+- `platforms <输出目录> --run <平台名>=<产物目录> ... [--original <平台名>=<原版程序集目录> ...]`：同一份源码在几个平台上的恢复结果并列，写出三种口径的占比、平台之间的差，别的平台写得出而它写不出的方法，结论不一致或内容不同的方法；给了原版程序集时再与原版 IL 比较调用、字段、常量和异常区。
 - `helper-diff <binary> <metadata> --symbols <符号文件>`：在同一组托管调用的非托管目标上对照符号提供者与指纹提供者的识别结果，列出漏认与错认。
 - `facts <binary> <metadata> <输出目录>`：建立基础事实，写出 `summary.json` 与各类 `*.tsv`。
 - `refs <binary> <metadata> <十六进制地址>`：查询所在函数的所有者、引用与引用目标身份。
