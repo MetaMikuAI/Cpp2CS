@@ -368,7 +368,7 @@ public sealed class MethodDecompiler
         var diagnostics = facts.Options.Diagnostics;
         var trace = diagnostics.EdgeTrace.Contains(entry) ? new EdgeTrace(diagnostics, entry) : null;
         trace?.Machine("lift", function);
-        var idioms = rewriter.Run(function);
+        var idioms = rewriter.Run(function, method);
         // 失败前的改写和跳转表补全引起的重新分析都属于这个目标。
         passes?.AddRange(idioms.Passes);
         trace?.Machine("idioms", function);
@@ -409,7 +409,7 @@ public sealed class MethodDecompiler
             if (!MemoryPromotion.Run(function, signature, constructorSignatures.Count == 0 ? environment.Shape : PromotionShape,
                 abi, lifter.Calls, lifter.Machine.Convention.StackPointer).TryGet(out layout, out var memoryFailure))
                 return memoryFailure;
-            if (rewriter.ResolvePromotedMetadata(function) && Cpp2CS.Machine.Ssa.Lowering.Cleanup(function) is [var promotedError, ..])
+            if (rewriter.ResolvePromotedMetadata(function, method) && Cpp2CS.Machine.Ssa.Lowering.Cleanup(function) is [var promotedError, ..])
                 return RecoveryDiagnostics.Fail(entry, $"L2 {promotedError}", rule: "PromotedMetadata");
             environment.Layout = layout;
             var promoted = ValueModel.Build(function, environment);

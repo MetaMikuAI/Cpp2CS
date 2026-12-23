@@ -119,9 +119,12 @@ public sealed class IdiomRewriter(ProgramFacts facts)
     /// <summary>不做要靠登记签名给接收者定类型的改写。求函数形状时用：副本的入口没有登记签名，同一份代码两边会改写得不一样。</summary>
     public bool WithoutSignatures { get; init; }
 
-    public IdiomResult Run(MachineFunction function)
+    /// <param name="subject">
+    /// 正在反编译的方法。同一个入口登记了几个方法时，共用的机器码按各自的 MethodInfo 取类和泛型实参，不能用别的方法的。
+    /// </param>
+    public IdiomResult Run(MachineFunction function, MethodRef? subject = null)
     {
-        IdiomState context = new IdiomState(this, function);
+        IdiomState context = new IdiomState(this, function) { subject = subject };
         context.Run();
         return context.Result;
     }
@@ -130,9 +133,9 @@ public sealed class IdiomRewriter(ProgramFacts facts)
     /// 隐藏 MethodInfo 溢出到栈上时，内存提升之后才是入口值；经它读出的类、RGCTX 与条目按同样的规则识别。
     /// 只改写语句，调用方负责清理。
     /// </summary>
-    internal bool ResolvePromotedMetadata(MachineFunction function)
+    internal bool ResolvePromotedMetadata(MachineFunction function, MethodRef? subject = null)
     {
-        var state = new IdiomState(this, function);
+        var state = new IdiomState(this, function) { subject = subject };
         IdiomPipeline.IdentifySelf(state);
         return state.selfMethodInfo is not null && state.Symbols(rgctx: true);
     }
