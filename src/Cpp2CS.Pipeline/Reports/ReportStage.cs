@@ -26,6 +26,17 @@ internal static class ReportStage
         }, Json)));
     }
 
+    /// <summary>腰上不变量的违例，按写法汇总：第几条、写法、处数、方法数，与一个例子。没有违例的写法不列。</summary>
+    public static IReadOnlyList<(int Invariant, string Shape, int Count, int Methods)> WriteWaist(string output, MethodRecoveryResult[] results)
+    {
+        var rows = results.SelectMany(r => r.Waist.Select(v => (r.Entry, Violation: v))).GroupBy(v => (v.Violation.Invariant, v.Violation.Shape))
+            .OrderBy(g => g.Key.Invariant).ThenByDescending(g => g.Count())
+            .Select(g => (g.Key.Invariant, g.Key.Shape, Count: g.Count(), Methods: g.Select(v => v.Entry).Distinct().Count(), Example: g.First())).ToArray();
+        File.WriteAllLines(Path.Combine(output, "waist.tsv"), rows.Select(r =>
+            $"{r.Invariant}\t{r.Shape}\t{r.Count}\t{r.Methods}\t0x{r.Example.Entry:x}\t0x{r.Example.Violation.Address:x}\t{r.Example.Violation.Text}"));
+        return rows.Select(r => (r.Invariant, r.Shape, r.Count, r.Methods)).ToArray();
+    }
+
     public static void WritePublications(string output, MethodRecoveryResult[] results, Skeleton skeleton)
     {
         File.WriteAllLines(Path.Combine(output, "publication.jsonl"), results.Select(result =>

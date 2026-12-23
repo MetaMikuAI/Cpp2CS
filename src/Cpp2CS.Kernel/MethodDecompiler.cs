@@ -150,9 +150,11 @@ public sealed class MethodDecompiler
     private MethodRecoveryResult Run(MethodRef method, ulong entry, IReadOnlyDictionary<MethodRef, ReplacedTemplate>? replaced = null, bool allowReferrers = false)
     {
         List<PassStep>? passes = facts.Options.Diagnostics.PassHits ? [] : null;
-        MethodRecoveryResult result = Analyze(method, entry, null, passes).TryGet(out var analysis, out var failure)
+        var waist = new List<Cpp2CS.Diagnostics.WaistViolation>();
+        MethodRecoveryResult result = Analyze(method, entry, null, passes, waist: waist).TryGet(out var analysis, out var failure)
             ? Lower(analysis, types, facts, Summary, Template, replaced, allowReferrers: allowReferrers) with { Rejections = Attribution(analysis.Idioms) }
             : new(method, entry, null, [new(failure.Address, failure.Reason)]);
+        result = result with { Waist = waist };
         return passes is null ? result : result with { Passes = passes };
     }
 
@@ -355,7 +357,7 @@ public sealed class MethodDecompiler
 
     /// <param name="tableCounts">前几遍在 SSA 上证明了上界、而提升时没能解析的跳转表：跳转地址到表项个数。</param>
     private RecoveryResult<MethodAnalysis> Analyze(MethodRef method, ulong entry, IReadOnlyDictionary<ulong, int>? tableCounts,
-        List<PassStep>? passes = null, int tableRound = 0)
+        List<PassStep>? passes = null, int tableRound = 0, List<Cpp2CS.Diagnostics.WaistViolation>? waist = null)
     {
         if (abi.Machine(method, out var problem) is not { } signature)
             return RecoveryDiagnostics.Fail(entry, $"签名 {problem}", rule: "Prepare");
@@ -367,6 +369,9 @@ public sealed class MethodDecompiler
         if (!lifted.Succeeded)
             return RecoveryDiagnostics.Fail(entry, $"提升 {lifted.Errors[0]}", rule: "Prepare");
         var function = lifted.Function;
+        // 补全跳转表之后重新分析，以最后一遍为准。
+        waist?.Clear();
+        waist?.AddRange(Machine.Ssa.WaistCheck.Run(function));
         var diagnostics = facts.Options.Diagnostics;
         var trace = diagnostics.EdgeTrace.Contains(entry) ? new EdgeTrace(diagnostics, entry) : null;
         trace?.Machine("lift", function);
@@ -504,7 +509,7 @@ public sealed class MethodDecompiler
         if (tableRound < MaxTableRounds && JumpTableCounts(function, values) is var counts && counts.Keys.Any(k => tableCounts?.ContainsKey(k) != true))
         {
             foreach (var (address, count) in tableCounts ?? new Dictionary<ulong, int>()) counts.TryAdd(address, count);
-            return Analyze(method, entry, counts, passes, tableRound + 1);
+            return Analyze(method, entry, counts, passes, tableRound + 1, waist);
         }
         return new MethodAnalysis(method, entry, signature, function, idioms, layout, values)
         {
