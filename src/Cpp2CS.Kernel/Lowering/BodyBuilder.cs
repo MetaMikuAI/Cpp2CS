@@ -193,8 +193,8 @@ internal sealed partial class BodyBuilder
             if (block.Handler is { } pad && pad.Predecessors.IndexOf(block) is var padIndex and >= 0
                 && copies.TryGetValue((block, pad, padIndex), out var exceptional) && exceptional.Count > 0)
             {
-                var at = ExceptionEntries.ArrivalIndex(block, statements);
-                statements.InsertRange(at < 0 ? statements.Count : at, exceptional.Select(c => (ManagedStatement)new ManagedAssignment(block.End, c.Target, c.Value) { ExceptionArrival = true }));
+                var at = ExceptionEntries.ArrivalIndex(block, statements, exceptional);
+                statements.InsertRange(at, exceptional.Select(c => (ManagedStatement)new ManagedAssignment(block.End, c.Target, c.Value) { ExceptionArrival = true }));
             }
             switch (exit)
             {

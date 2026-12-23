@@ -156,6 +156,15 @@ internal static class ControlFlowChecks
         check.True(LocalDefinitions.Check(ExceptionEntries.TrimPrefix(entry, native, unknown)) is not null, "没有原生前缀依据时不能移动边界");
         check.True(ExceptionEntries.ArrivalIndex(first, [read, read with { Address = 2 }]) == 1, "调用降成可抛出的赋值后仍在它之前传递异常边局部");
         check.True(ExceptionEntries.ArrivalIndex(first, [read]) < 0, "无关读取不充当受保护的调用");
+        // 受保护的调用在地址 2；它之前的语句里，除法在托管写法里也可能抛出。
+        int Arrival(ManagedValue value, params ManagedStatement[] before) => ExceptionEntries.ArrivalIndex(first, [.. before, call with { Address = 2 }], [new(Local(7), value)]);
+        var harmless = new ManagedAssignment(1, Local(8), zero);
+        check.Equal((1, 0), (Arrival(Local(6), harmless, read), Arrival(zero, read)), "调用之前的语句也可能抛出时，处理块用的值在它之前就绪");
+        check.Equal(1, Arrival(Local(6), harmless), "调用之前的语句不会抛出时，位置不变");
+        check.Equal((0, 1), (ExceptionEntries.ArrivalIndex(first, [read], [new(Local(7), Local(6))]), ExceptionEntries.ArrivalIndex(first, [harmless], [new(Local(7), Local(6))])), "受保护的操作已并入后面的访问时，从块末往前找");
+        check.Equal((1, 1), (Arrival(result, read), Arrival(div, read)), "反例：值由前面的语句算出，或要重新求值时不提前");
+        check.Equal((1, 1), (Arrival(Local(6), new ManagedAssignment(1, result, new BinaryValue(BinOp.SDiv, zero, Local(7), types.Int32, 32))), Arrival(Local(6), call with { Address = 1, Result = null })), "反例：不越过用到目标的语句和前面的调用");
+        check.Equal((1, 2), (Arrival(Local(6), new ManagedAssignment(1, Local(8), new StaticCallValue(method, types.Int32, 32, false))), Arrival(Local(6), read, new ManagedAssignment(1, Local(9), new AddressValue(Local(6))))), "反例：不越过值里的调用，也不越过取址");
 
         var owner = types.Corlib("System.Text.StringBuilder");
         var field = new FieldRef(owner.Definition.Fields.First(f => !f.IsStatic), owner);

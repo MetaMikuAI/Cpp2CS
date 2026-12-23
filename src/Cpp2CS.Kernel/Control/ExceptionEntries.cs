@@ -1,4 +1,5 @@
 using Cpp2CS.Ir;
+using Cpp2CS.Managed.Analysis;
 using Cpp2CS.Recovery.Effects;
 
 namespace Cpp2CS.Recovery.Control;
@@ -26,6 +27,29 @@ internal static class ExceptionEntries
             if (at >= 0) return at;
         }
         return statements.FindLastIndex(s => s is ManagedCall or ManagedCheck or ManagedThrow);
+    }
+
+    /// <summary>
+    /// 同一块里、受保护的操作之前，托管写法也可能抛出（读静态字段触发类初始化），原生代码却不会：异常边的值要在这些语句之前就绪。
+    /// 赋的是现成的局部或常量时提前到第一条这样的语句之前；不越过改写来源、用到目标、或可能经地址改写它们的语句。
+    /// </summary>
+    internal static int ArrivalIndex(Block block, List<ManagedStatement> statements, IReadOnlyList<ManagedCopy> copies)
+    {
+        // 受保护的操作可能已并入后面的访问，块里没有对应的语句：放在块末。
+        var at = ArrivalIndex(block, statements) is >= 0 and var guarded ? guarded : statements.Count;
+        if (copies.Any(c => c.Value is not (LocalValue or ConstantValue))) return at;
+        var involved = copies.SelectMany(c => new[] { c.Target, c.Value }).OfType<LocalValue>().Select(l => l.Variable).ToHashSet();
+        var targets = copies.Select(c => c.Target.Variable).ToHashSet();
+        var first = at;
+        for (var i = at - 1; i >= 0; i--)
+        {
+            var statement = statements[i];
+            if (statement is not (ManagedAssignment or ManagedCheck) || LocalDefinitions.Definition(statement) is { } defined && involved.Contains(defined.Variable)) break;
+            var values = (statement is ManagedAssignment a ? [a.Value] : ManagedValues.Of(statement)).SelectMany(ManagedValues.Walk).ToArray();
+            if (values.Any(v => v is LocalValue l && targets.Contains(l.Variable) || v is AddressValue or StaticCallValue or NewObjectValue)) break;
+            if (ManagedEffects.Statement(statement).MayThrow) first = i;
+        }
+        return first;
     }
 
     /// <summary>
