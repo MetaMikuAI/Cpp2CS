@@ -49,6 +49,7 @@ internal static class MergedPathChecks
         ChosenSlots(check, facts);
         ReusedArguments(check);
         PassedThroughAllocation(check, fixture);
+        Receivers(check, fixture);
     }
 
     /// <summary>拆箱之前的类型检查各在自己的入边上。</summary>
@@ -189,5 +190,51 @@ internal static class MergedPathChecks
         public Sym? Entry(SymTable syms, Storage storage) => syms.Arg((int)storage.Index, 64);
         public Sym? CallResult(SymTable syms, Call call, int index, IReadOnlyList<Sym> arguments) => null;
         public Sym? MetadataRead(SymTable syms, Sym address, int width) => null;
+    }
+
+    /// <summary>经虚表槽的调用：接收者在哪个位置由方法的签名定，而且一定是对象。</summary>
+    private static void Receivers(Assertions check, RuleCheckModel.Fixture fixture)
+    {
+        MethodRef? Resolved(IManagedAbi abi, int position, TypeRef type)
+        {
+            var register = abi.Convention.IntegerArguments[position];
+            var facts = new ProgramFacts(new BaseFacts { Model = fixture.Model, Abi = abi, RuntimeLayout = RuntimeLayoutTable.Get(TargetAbi.Msvc) });
+            var call = new Call(0, CallKind.Indirect, Expr.C(0x4000, 64)) { Op = new(OpKind.CallVirtual, 0), Arguments = [new Use(new Variable(register, 0), 64)], Sources = [register] };
+            var function = Graph((0, [call, new Return(4)]));
+            var values = ValueModel.Build(function, new Arguments());
+            var host = new TypeDef { Index = 912, Assembly = "Tests.dll", Namespace = "Tests", Name = "Host", Token = 0, Attributes = TypeAttributes.Public, IsValueType = false, IsEnum = false };
+            var caller = new MethodDef
+            {
+                Index = 0, Owner = host, Name = "Call", Token = 0, Attributes = MethodAttributes.Public | MethodAttributes.Static, ImplAttributes = 0, Slot = -1, ReturnType = new PrimitiveRef("void"),
+                Parameters = [.. Enumerable.Range(0, 8).Select(i => new ParameterDef($"p{i}", type, 0, null, false))],
+            };
+            var oracle = new TypeOracle(fixture.Types, facts, new(caller, [], []), c => new(c, [], null), values);
+            return DispatchResolution.Find(function, values, oracle).TryGetValue(call.Site, out var found) ? found.Method : null;
+        }
+        // 经缓冲区返回大结构体的方法：缓冲区占去第一个整数实参，接收者在第二个。
+        MethodRef? Buffered(int position)
+        {
+            var f = new FoldedCallChecks.Fixture();
+            var large = f.AddType("Tests.dll", "Large", TypeAttributes.Public | TypeAttributes.SequentialLayout, valueType: true);
+            large.Size = 24;
+            large.Fields = [.. Enumerable.Range(0, 3).Select(i => new FieldDef { Index = i, Owner = large, Name = $"F{i}", Type = f.Int64, Attributes = FieldAttributes.Public, Offset = i * 8 })];
+            var owner = f.AddType("Tests.dll", "Producer", TypeAttributes.Public);
+            owner.Methods = [new() { Index = 0, Owner = owner, Name = "Produce", Token = 0, Attributes = MethodAttributes.Public | MethodAttributes.Virtual, ImplAttributes = 0, Slot = 4, ReturnType = new DefinitionRef(large, []), Parameters = [] }];
+            var abi = new Win64ManagedAbi(new FoldedCallChecks.TestLayouts());
+            var caller = f.AddMethod(f.AddType("Tests.dll", "Host", TypeAttributes.Public), "Call", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000950, [.. Enumerable.Range(0, 8).Select(i => f.Param($"p{i}", new DefinitionRef(owner, [])))]);
+            var register = abi.Convention.IntegerArguments[position];
+            var call = new Call(0, CallKind.Indirect, Expr.C(0x4000, 64)) { Op = new(OpKind.CallVirtual, 4), Arguments = [new Use(new Variable(register, 0), 64)], Sources = [register] };
+            var function = Graph((0, [call, new Return(4)]));
+            var values = ValueModel.Build(function, new Arguments());
+            var oracle = new TypeOracle(f.Types, f.BuildFacts([], abi), new(caller, [], []), c => new(c, [], null), values);
+            return DispatchResolution.Find(function, values, oracle).TryGetValue(call.Site, out var found) ? found.Method : null;
+        }
+        check.True(Buffered(1)?.Method.Name == "Produce", "结果缓冲区占去第一个整数实参时，接收者在第二个");
+        check.True(Buffered(0) is null, "反例：结果缓冲区的位置上不是接收者");
+        var win64 = new Win64ManagedAbi(fixture.Types.Layouts);
+        var holder = (DefinitionRef)fixture.HolderClass;
+        check.True(Resolved(win64, 0, holder)?.Method == holder.Definition.Methods.Single(m => m.Name == "Virtual"), "接收者在第一个整数实参");
+        check.True(Resolved(win64, 1, holder) is null, "反例：方法不经缓冲区返回，第二个整数实参不是它的接收者");
+        check.True(Resolved(win64, 0, fixture.Types.Int32) is null, "反例：还没有定下类型的字先被当成整数，不按整数的虚表分派");
     }
 }

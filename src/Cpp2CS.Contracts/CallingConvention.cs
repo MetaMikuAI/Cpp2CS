@@ -66,6 +66,8 @@ public sealed class CallingConvention
     public AbiPiece? UnboundReceiver { get; init; }
     /// <summary>大结构返回值的专用地址寄存器（无专用寄存器而走首个整数参数时为 null）。</summary>
     public Storage? IndirectResult { get; init; }
+    /// <summary>实例方法的接收者可能在的位置：结果缓冲区没有专用寄存器时占去第一个整数实参，接收者顺延到第二个。</summary>
+    public IReadOnlyList<Storage> ReceiverPositions => IntegerArguments[..(IndirectResult is null ? 2 : 1)];
     public required Storage[] IntegerResults { get; init; }
     public required Storage[] FloatResults { get; init; }
     /// <summary>调用后整体失效的存储单元。</summary>

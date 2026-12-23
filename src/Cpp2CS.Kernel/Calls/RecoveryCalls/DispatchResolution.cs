@@ -47,13 +47,19 @@ internal static class DispatchResolution
                 null when pointer => SplitDispatch(call, values, oracle),
                 { Kind: OpKind.CallDelegate, Operand: MethodRef invoke } => invoke,
                 { Kind: OpKind.CallInterface, Operand: ValueTuple<object?, int> { Item1: DefinitionRef itf } pair } => Slot(itf, pair.Item2, interfaceOnly: true),
-                { Kind: OpKind.CallVirtual, Operand: int slot } when Receiver(call, values, oracle) is { } receiver => VirtualSlot(oracle.TypeOf(receiver), slot, oracle.Types, oracle.Substitute),
+                { Kind: OpKind.CallVirtual, Operand: int slot } => Dispatched(call, values, oracle, receiver => Receives(receiver, oracle.TypeOf(receiver)) is { } type ? VirtualSlot(type, slot, oracle.Types, oracle.Substitute) : null),
                 _ => null,
             };
             if (method is not null) targets.Add(call.Site, new(method, Exact: false));
         }
         return targets;
     }
+
+    /// <summary>
+    /// 经对象头分派的接收者是对象：还没有别的证据的字先被当成整数，那不是它的类型，等别的调用定下来再看。装箱得到的对象按值类型的虚表分派。
+    /// </summary>
+    private static TypeRef? Receives(Sym receiver, TypeRef? type) => type is DefinitionRef { Definition.IsValueType: true }
+        && SymTable.Resolve(receiver) is not ResultSym { Site.Op.Kind: OpKind.Box } ? null : type;
 
     /// <summary>
     /// 符号求值已确定 MethodInfo 时，它的 methodPointer 指向该方法。virtualMethodPointer 供经对象头的分派使用：
@@ -87,14 +93,17 @@ internal static class DispatchResolution
         if (oracle.Decompose(target.Address) is (ResultSym { Site: Call { Op: { Kind: OpKind.ResolveGenericVirtual, Operand: MethodRef generic } } }, var methodPointerOffset, null, _) && methodPointerOffset == oracle.Layout.MethodVirtualPointer)
             return generic;
         return oracle.Decompose(target.Address) is (_, var offset, null, _) && offset >= oracle.Layout.ClassVtable
-            && (offset - oracle.Layout.ClassVtable) % oracle.Layout.VirtualInvokeDataSize == 0 && Receiver(call, values, oracle) is { } receiver
-            ? oracle.VirtualMethod(target, receiver) : null;
+            && (offset - oracle.Layout.ClassVtable) % oracle.Layout.VirtualInvokeDataSize == 0
+            ? Dispatched(call, values, oracle, receiver => oracle.VirtualMethod(target, receiver)) : null;
     }
 
-    private static Sym? Receiver(Call call, ValueModel values, TypeOracle oracle)
+    /// <summary>按接收者解析的方法。接收者在哪个位置由方法自己的签名定：结果缓冲区占去第一个整数实参时在第二个，两者对得上才是它。</summary>
+    private static MethodRef? Dispatched(Call call, ValueModel values, TypeOracle oracle, Func<Sym, MethodRef?> resolve)
     {
-        var position = Array.IndexOf(call.Sources, oracle.Convention.IntegerArguments[0]);
-        return position < 0 ? null : values.Operands(call)[1 + position];
+        foreach (var register in oracle.Convention.ReceiverPositions)
+            if (Array.IndexOf(call.Sources, register) is >= 0 and var position && resolve(values.Operands(call)[1 + position]) is { } method
+                && (oracle.Abi.Machine(method, out _)?.This is not { } self || self.Pieces[0].Register == register)) return method;
+        return null;
     }
 
     /// <summary>类型（沿基类链）中占据虚表槽 slot 的虚方法，类型实参代入声明类型。</summary>
