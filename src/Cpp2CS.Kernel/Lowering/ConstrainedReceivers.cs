@@ -12,8 +12,9 @@ namespace Cpp2CS.Recovery.Lowering;
 /// </summary>
 internal static class ConstrainedReceivers
 {
-    public static ManagedBody Run(ManagedBody body)
+    public static ManagedBody Run(ManagedBody body, ManagedTypes types)
     {
+        var program = new Lazy<Program>(() => Program.Compile(body, types));
         var blocks = body.Blocks.ToDictionary(b => b.Address, b => b.Statements.ToArray());
         var changed = false;
         foreach (var (block, statements) in blocks)
@@ -25,10 +26,10 @@ internal static class ConstrainedReceivers
                     changed = true;
                     continue;
                 }
-                // 受约束调用在调用时才读引用：实参求值不能有事件，否则读取会移到它们之后。
+                // 受约束调用在调用时才读引用：实参求值不能有事件，也不能触发类初始化，否则读取会移到它们之后。
                 if (statements[i] is not ManagedCall { Invocation: { Virtual: true, Receiver.Type: GenericParameterRef parameter } invocation } call
-                    || !invocation.Arguments.All(EntryFacts.Evaluable)) continue;
-                if (Loaded(body, blocks, block, i, invocation, parameter) is not var (address, absorbed)) continue;
+                    || !invocation.Arguments.All(Movable)) continue;
+                if (Loaded(body, program, blocks, block, i, invocation, parameter) is not var (address, absorbed)) continue;
                 foreach (var (at, index) in absorbed) blocks[at][index] = null!;
                 statements[i] = call with { Invocation = invocation with { Receiver = address, Constraint = parameter } };
                 changed = true;
@@ -36,18 +37,22 @@ internal static class ConstrainedReceivers
         return !changed ? body : body with { Blocks = body.Blocks.Select(b => b with { Statements = blocks[b.Address].Where(s => s is not null).ToArray() }).ToArray() };
     }
 
+    /// <summary>接收者的读取可以移到这个求值之后：没有事件，也不读静态字段，它可能触发类初始化，静态构造函数能改写接收者所在的存储。</summary>
+    private static bool Movable(ManagedValue value) => EntryFacts.Evaluable(value)
+        && !ManagedValues.Walk(value).Any(v => v is StaticFieldValue field && ClassInitialization.TriggersOnStaticField(field.Field.DeclaringType));
+
     /// <summary>求值除了空引用不抛别的异常；读静态字段可能触发类初始化，算会抛出。</summary>
     private static bool Quiet(ManagedValue value) => (ManagedEffects.Value(value).Exceptions & ~ExceptionEffect.NullReference) == 0;
 
     /// <summary>
     /// 接收者是经引用读出的 T：直接读出，或读到只为这次调用服务的局部。返回引用，以及并入调用的语句：局部的读取，和从同一个引用读出的值的判空
     /// （受约束调用在引用类型上自己判空，抛出的异常相同；值类型装箱后不是空）。
-    /// 从读取到调用之间不能改变存储：沿唯一前驱往回找，途中只允许跳转、检查与没有事件的赋值（含边上的复制）。
-    /// 判空与调用之间有抛出别的异常的检查、有自带越界检查或触发类初始化的读取、或两者不在同样的异常区里时不并入，否则先抛出的异常、
-    /// 初始化的次序或接住异常的处理块会变。
+    /// 从读取到调用之间不能改变存储：沿唯一前驱往回找，途中只允许跳转、检查与没有事件、不触发类初始化的赋值（含边上的复制）。
+    /// 判空与调用之间有抛出别的异常的检查、有自带越界检查的读取、有处理块还要读的局部被赋值、或两者不在同样的异常区里时不并入，
+    /// 否则先抛出的异常、处理块看到的值或接住异常的处理块会变。
     /// 只读引用（in）上的调用，编译器对类型形参固定先复制到临时局部，方法改动的是副本，不写成对原地址的调用。
     /// </summary>
-    private static (ManagedValue Address, List<(ulong Block, int Index)> Absorbed)? Loaded(ManagedBody body, Dictionary<ulong, ManagedStatement[]> blocks, ulong block, int index, ManagedInvocation invocation, GenericParameterRef parameter)
+    private static (ManagedValue Address, List<(ulong Block, int Index)> Absorbed)? Loaded(ManagedBody body, Lazy<Program> program, Dictionary<ulong, ManagedStatement[]> blocks, ulong block, int index, ManagedInvocation invocation, GenericParameterRef parameter)
     {
         var statements = blocks.Values.SelectMany(s => s).Where(s => s is not null).ToArray();
         bool Fresh(Variable local) => statements.Count(s => Program.Definitions(s).Contains(local)) == 1
@@ -61,6 +66,8 @@ internal static class ConstrainedReceivers
         var tests = new Dictionary<Variable, (ulong, int)>();
         var guarded = !invocation.Arguments.All(Quiet);
         var visited = new HashSet<ulong>();
+        // 异常送到的处理块还要读这个局部：判空移到赋值之后，处理块看到的就是新值。
+        bool Caught(Variable local, ulong at) => body.Regions.Any(r => r.Try.Contains(at) && program.Value.HandlerLiveIn(r).Contains(local));
         while (visited.Add(block))
         {
             for (var i = index - 1; i >= 0; i--)
@@ -75,20 +82,20 @@ internal static class ConstrainedReceivers
                         absorbed.Add((block, i));
                         address ??= from;
                         continue;
-                    case ManagedAssignment { Value: var value } when EntryFacts.Evaluable(value):
-                        guarded |= !Quiet(value);
+                    case ManagedAssignment { Target.Variable: var assigned, Value: var value } when Movable(value):
+                        guarded |= !Quiet(value) || Caught(assigned, block);
                         continue;
                     case ManagedCheck { Condition: ComparisonValue { Condition: Cond.Eq, Left: LocalValue value, Right: ConstantValue { Bits: 0 } }, Exception.Method.Owner.FullName: "System.NullReferenceException" } when !guarded:
                         tests[value.Variable] = (block, i);
                         continue;
-                    case ManagedCheck { Condition: var condition } when EntryFacts.Evaluable(condition):
+                    case ManagedCheck { Condition: var condition } when Movable(condition):
                         guarded = true;
                         continue;
                     default: return Found();
                 }
             var predecessors = blocks.Where(b => b.Value.Where(s => s is not null).SelectMany(ManagedValues.Edges).Any(e => e.Target == block)).Select(b => b.Key).ToArray();
-            if (predecessors is not [var previous] || blocks[previous][^1] is not ManagedJump { Edge.Copies: var copies } || !copies.All(c => EntryFacts.Evaluable(c.Value))) return Found();
-            guarded |= !copies.All(c => Quiet(c.Value)) || body.Regions.Any(r => r.Try.Contains(previous) != r.Try.Contains(block));
+            if (predecessors is not [var previous] || blocks[previous][^1] is not ManagedJump { Edge.Copies: var copies } || !copies.All(c => Movable(c.Value))) return Found();
+            guarded |= !copies.All(c => Quiet(c.Value) && !Caught(c.Target.Variable, previous)) || body.Regions.Any(r => r.Try.Contains(previous) != r.Try.Contains(block));
             (block, index) = (previous, blocks[previous].Length - 1);
         }
         return Found();

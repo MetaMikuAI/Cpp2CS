@@ -30,7 +30,7 @@ internal static class ConstrainedReceiverChecks
 
         void Case(string name, bool expected, ManagedBody body)
         {
-            var result = ConstrainedReceivers.Run(body);
+            var result = ConstrainedReceivers.Run(body, f.Types);
             var call = result.Blocks.SelectMany(b => b.Statements).OfType<ManagedCall>().Last();
             var rewritten = call.Invocation is { Virtual: true, Constraint: { } constraint, Receiver: { Type: ByRefRef } receiver } && constraint.Equals(t) && receiver.Equals(reference);
             check.Equal(expected, rewritten, "类型形参的接收者：" + name);
@@ -79,7 +79,7 @@ internal static class ConstrainedReceiverChecks
         ManagedAssignment Probe(ManagedValue? from = null) => new(1, tested, from ?? load);
         void Absorbs(string name, bool expected, ManagedBody body)
         {
-            var statements = ConstrainedReceivers.Run(body).Blocks.SelectMany(b => b.Statements).ToArray();
+            var statements = ConstrainedReceivers.Run(body, f.Types).Blocks.SelectMany(b => b.Statements).ToArray();
             check.True(statements.OfType<ManagedCall>().Last() is { Invocation: { Constraint: { } constraint, Receiver: { } receiver } } && constraint.Equals(t) && receiver.Equals(reference), "受约束调用的判空：" + name + "，调用照常改写");
             check.Equal(expected, !statements.OfType<ManagedCheck>().Any(c => c.Condition is ComparisonValue { Left: LocalValue { Type: GenericParameterRef } }), "受约束调用的判空：" + name);
         }
@@ -96,6 +96,25 @@ internal static class ConstrainedReceiverChecks
         var initialized = new TypeDef { Index = 0, Assembly = "Tests.dll", Namespace = "Tests", Name = "Settings", Token = 0, Attributes = TypeAttributes.Public, IsValueType = false, IsEnum = false };
         var setting = new StaticFieldValue(new FieldRef(new FieldDef { Index = 0, Owner = initialized, Name = "Current", Attributes = FieldAttributes.Static, Type = f.Types.Object, Offset = 0 }, new DefinitionRef(initialized, [])), f.Types.Object, 64);
         Absorbs("判空之后读静态字段，会触发类初始化", false, Body([Probe(), Empty(tested), new ManagedAssignment(3, flag, setting), Read(), Call(value), End()]));
+        // 静态构造函数能改写接收者所在的存储：读取不能移到会触发它的读取之后。
+        var watched = new TypeDef { Index = 1, Assembly = "Tests.dll", Namespace = "Tests", Name = "Watched", Token = 0, Attributes = TypeAttributes.Public, IsValueType = false, IsEnum = false };
+        watched.Methods = [new MethodDef { Index = 0, Owner = watched, Name = ".cctor", Token = 0, Slot = -1, Attributes = MethodAttributes.Static, ImplAttributes = 0, ReturnType = new PrimitiveRef("void") }];
+        var trigger = new StaticFieldValue(new FieldRef(new FieldDef { Index = 1, Owner = watched, Name = "Current", Attributes = FieldAttributes.Static, Type = f.Types.Object, Offset = 0 }, new DefinitionRef(watched, [])), f.Types.Object, 64);
+        Case("途中读没有静态构造函数的类型的静态字段", true, Body([Read(), new ManagedAssignment(2, flag, setting), Call(value), End()]));
+        Case("途中的赋值触发类初始化", false, Body([Read(), new ManagedAssignment(2, flag, trigger), Call(value), End()]));
+        Case("途中的检查触发类初始化", false, Body([Read(), new ManagedCheck(2, new ComparisonValue(Cond.Eq, trigger, new ConstantValue(0, f.Types.Object, 64), f.Types.Boolean), callee), Call(value), End()]));
+        Case("途中的边上复制触发类初始化", false, Body([Read(), To(1, new ManagedCopy(flag, trigger))], [Call(value), End()]));
+        Case("实参求值触发类初始化", false, Body([Read(), Call(value, true, trigger), End()]));
+        // 判空移到调用处之后，处理块看到的是中间赋过的值。
+        ManagedRegion Caught(params ulong[] blocks) => new(blocks, 0x20, [0x20], Local(5, f.Types.Object), ManagedRegionKind.Catch);
+        var nothing = new ConstantValue(0, f.Types.Object, 64);
+        foreach (var read in new[] { true, false })
+        {
+            ManagedStatement[] handler = [new ManagedReturn(10, read ? flag : null)];
+            var tail = read ? "处理块还要读，不并入" : "处理块不读，照常并入";
+            Absorbs($"途中赋值的局部，{tail}", !read, Body([Probe(), Empty(tested), new ManagedAssignment(3, flag, nothing), Read(), Call(value), End()], [End()], handler) with { Regions = [Caught(0)] });
+            Absorbs($"边上赋值的局部，{tail}", !read, Body([Probe(), Empty(tested), To(1, new ManagedCopy(flag, nothing))], [Read(), Call(value), End()], handler) with { Regions = [Caught(0, 0x10)] });
+        }
         Absorbs("抛出的不是空引用异常", false, Body([Probe(), Empty(tested, callee), Read(), Call(value), End()]));
         Absorbs("判的是不为空", false, Body([Probe(), Empty(tested, condition: Cond.Ne), Read(), Call(value), End()]));
         Absorbs("判的值从别处读出", false, Body([Probe(new IndirectValue(new ArgumentValue(-1, new ByRefRef(t), 64), t, 64)), Empty(tested), Read(), Call(value), End()]));

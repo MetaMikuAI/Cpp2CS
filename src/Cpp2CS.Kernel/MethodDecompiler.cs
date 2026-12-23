@@ -216,7 +216,7 @@ public sealed class MethodDecompiler
         if (lowered.Body is null) return new(analysis.Method, analysis.Entry, null, lowered.Holes);
         var recovered = templates.Run(lowered.Body, lowered.Constructions, lowered.NextLocal, unwritable: lowered.Holes.Count > 0);
         analysis.Trace?.Managed("inline", recovered.Body);
-        var body = ConstrainedReceivers.Run(ReferenceViews.Run(LeafCopies.Run(LocalCoalescing.Run(recovered.Body), types), types));
+        var body = ConstrainedReceivers.Run(ReferenceViews.Run(LeafCopies.Run(LocalCoalescing.Run(recovered.Body), types), types), types);
         analysis.Trace?.Managed("locals", body);
         var holes = lowered.Holes.Concat(recovered.Holes).DistinctBy(h => (h.Address, h.Reason)).ToArray();
         var unfolded = lowered.Unfolded.Concat(recovered.Rules).ToArray();

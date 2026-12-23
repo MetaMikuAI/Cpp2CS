@@ -210,14 +210,27 @@ internal static partial class InlineRulesChecks
         {
             var f = CreateAsync();
             if (constrained) f.Start.GenericParameters[0].Constraints = [Env.Ref(f.InterfaceMoveNext.Owner)];
-            var local = Env.Local(1, f.T);
-            foreach (var (name, receiver) in new (string, ManagedValue)[] { ("引用", new ArgumentValue(0, new ByRefRef(f.T), 64)), ("局部", local) })
+            var witness = f.T with { Binding = new NativeBinding(NativeBindingKind.Aggregate, f.MachineRef) };
+            var local = Env.Local(1, witness);
+            foreach (var (name, receiver) in new (string, ManagedValue)[] { ("引用", new ArgumentValue(0, new ByRefRef(witness), 64)), ("局部", local) })
             {
                 var body = Body(MethodRef.Open(f.Start), new ManagedCall(1, new ManagedInvocation(Env.Ref(f.MoveNext), receiver, [], false), null) { Pending = Denied(1) }, new ManagedReturn(2, null));
-                var call = (ManagedCall)Cpp2CS.Recovery.Lowering.ConstrainedReceivers.Run(body).Blocks[0].Statements[0];
+                var call = (ManagedCall)Cpp2CS.Recovery.Lowering.ConstrainedReceivers.Run(body, f.E.Types).Blocks[0].Statements[0];
                 check.Equal(constrained, call is { Pending: null, Invocation: { Virtual: true, Constraint: GenericParameterRef { Name: "T" }, Receiver.Type: ByRefRef { Element: GenericParameterRef { Name: "T" } } } } && call.Invocation.Method.Method == f.InterfaceMoveNext,
                     $"泛型定义：类型形参的{name}上直接调用实参的方法，{(constrained ? "写成经约束的接口调用" : "没有对应的约束时不变")}");
             }
+            if (!constrained) continue;
+            // 见证实例的第一个字段是另一个状态机：地址相同，调用的是那个字段的方法。
+            var outer = f.E.AddType(f.E.App, "App", "Outer", TypeAttributes.Public | TypeAttributes.Sealed, isValue: true);
+            foreach (var (name, binding) in new (string, NativeBinding?)[] { ("声明类型不是见证实例的类型", new NativeBinding(NativeBindingKind.Aggregate, Env.Ref(outer))), ("不知道见证实例", null) })
+                check.True(new ManagedInvocation(Env.Ref(f.MoveNext), new ArgumentValue(0, new ByRefRef(f.T with { Binding = binding }), 64), [], false).ThroughConstraint() is null, $"泛型定义：{name}时不变");
+            // 泛型的接口方法：方法实参一并带上，个数对不上时不写。
+            var receiverType = new ByRefRef(witness);
+            var named = new GenericParameterDef { Name = "U", Position = 0, Attributes = 0 };
+            (f.InterfaceMoveNext.GenericParameters, f.MoveNext.GenericParameters) = ([named], [named]);
+            check.True(new ManagedInvocation(new MethodRef(f.MoveNext, [], [f.E.Int32]), new ArgumentValue(0, receiverType, 64), [], false).ThroughConstraint() is { Method.MethodArguments: [var passed] } && passed.Equals(f.E.Int32), "泛型定义：受约束调用带上方法的泛型实参");
+            f.InterfaceMoveNext.GenericParameters = [];
+            check.True(new ManagedInvocation(new MethodRef(f.MoveNext, [], [f.E.Int32]), new ArgumentValue(0, receiverType, 64), [], false).ThroughConstraint() is null, "泛型定义：泛型实参的个数与接口方法对不上时不变");
         }
     }
 
