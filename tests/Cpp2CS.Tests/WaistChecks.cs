@@ -117,6 +117,10 @@ internal static class WaistChecks
         void Written(string name, Expr expected, Expr from) => check.Equal(expected, CanonicalForm.Of(from), $"倍数的写法：{name}");
         Written("常量在左边", Op(BinOp.Mul, x, K(16)), Op(BinOp.Mul, K(16), x));
         Written("乘与移位合成一次，写成乘法", Op(BinOp.Mul, x, K(32)), Op(BinOp.Shl, Op(BinOp.Mul, x, K(8)), K(2)));
+        Written("自己加自己，写成乘法", Op(BinOp.Mul, x, K(2)), Op(BinOp.Add, x, x));
+        Expr moved = Op(BinOp.Add, x, K(2));
+        Written("自己加自己再乘八，合成一个倍数", Op(BinOp.Mul, moved, K(16)), Op(BinOp.Mul, Op(BinOp.Add, moved, moved), K(8)));
+        Written("自己加自己再左移，合成一个倍数", Op(BinOp.Mul, moved, K(16)), Op(BinOp.Shl, Op(BinOp.Add, moved, moved), K(3)));
         Written("两次移位合成一次", Op(BinOp.Shl, x, K(5)), Op(BinOp.Shl, Op(BinOp.Shl, x, K(2)), K(3)));
         Written("相减抵消", K(0), Op(BinOp.Sub, Op(BinOp.Mul, x, K(2)), Op(BinOp.Shl, x, K(1))));
         Written("移出全部的位", K(0), Op(BinOp.Mul, Op(BinOp.Shl, x, K(63)), K(2)));
