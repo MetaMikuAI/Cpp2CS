@@ -51,6 +51,33 @@ internal static class MergedAllocationChecks
         check.True(Moved(stored, before: exposed) && !Moved(stored, handled: true, before: exposed), "槽的地址已经逃逸时，没有处理块仍然移动，有处理块仍然不移动");
         check.True(!Moved(new Store(0x34, new Use(argument, 64), Expr.C(0, 64))) && !Moved(new Store(0x34, new FrameAddress(-0x60), new Load(new Use(argument, 64), 64))), "反例：写别处的内存、或写入的值读自内存时，不能越过它移动分配");
 
+        // 处理块读一个寄存器：分配抛出时它还是旧值，构造抛出时已经是途中赋的新值。移到合流块之后两处抛出走同一条异常边，只剩后一个值。
+        bool Seen(bool assigned = false, bool late = false, bool stored = false)
+        {
+            var (old, fresh, joined, last, caught) = (new Variable(Storage.Gpr(5), 0), new Variable(Storage.Gpr(5), 1), new Variable(Storage.Gpr(5), 2), new Variable(Storage.Gpr(5), 3), new Variable(Storage.Gpr(5), 4));
+            Block[] blocks =
+            [
+                new(0) { End = 0x10, Statements = [new Branch(0, new Compare(Cond.Ne, new Use(argument, 64), Expr.C(0, 64)), 0x10, 0x20)] },
+                new(0x10) { End = 0x14, Statements = [Allocate(0x10, left)] },
+                new(0x14) { End = 0x20, Statements = [.. assigned ? [new Define(0x14, fresh, Expr.C(7, 64))] : Array.Empty<Stmt>(), new Jump(0x18, 0x30)] },
+                new(0x20) { End = 0x30, Statements = [Allocate(0x20, right)] },
+                new(0x30) { End = 0x40, Statements = [new Phi(0x30, merged, [left, right]), new Phi(0x30, joined, [assigned ? fresh : old, old]), .. late ? [new Define(0x34, last, Expr.C(9, 64))] : Array.Empty<Stmt>(), .. stored ? [new Store(0x34, new FrameAddress(-0x60), Expr.C(1, 64))] : Array.Empty<Stmt>(),
+                    new Call(0x38, CallKind.Direct, Expr.C(entry, 64)) { Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [new Use(merged, 64), new Use(argument, 64)] }] },
+                new(0x40) { End = 0x44, Statements = [new Return(0x40)] },
+                new(0x44) { End = 0x48, IsLandingPad = true, Statements = [new Phi(0x44, caught, [old, old, late ? last : joined]), new Return(0x44) { Value = new Use(caught, 64) }] },
+            ];
+            foreach (var (from, to) in new[] { (0, 1), (0, 3), (1, 2), (2, 4), (3, 4), (4, 5) }) MachineFunction.AddEdge(blocks[from], blocks[to]);
+            foreach (var block in new[] { blocks[1], blocks[3], blocks[4] }) MachineFunction.AttachHandler(block, blocks[6]);
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x48, CodeRegion.Managed, default), Blocks = [.. blocks] };
+            function.Renumber();
+            check.Equal(0, SsaCheck.Verify(function, Dominators.Compute(function)).Count, "处理块读寄存器的样例本身合法");
+            return MergedAllocationNormalizer.Run(function);
+        }
+        check.True(Seen(), "处理块读到的值两处相同，照常移动");
+        check.True(!Seen(assigned: true), "反例：分配之后、合流之前给处理块要读的寄存器赋了值");
+        check.True(!Seen(late: true), "反例：合流块里构造之前给处理块要读的寄存器赋了值");
+        check.True(!Seen(stored: true), "反例：合流块里构造之前写过本帧的槽，处理块可能读它");
+
         // 几处抛出合用一个尾巴：里层两条路径先合，外层再与第三条合，构造在外层合流之后的另一个块里。
         int Remaining(DefinitionRef third, bool leaked = false)
         {

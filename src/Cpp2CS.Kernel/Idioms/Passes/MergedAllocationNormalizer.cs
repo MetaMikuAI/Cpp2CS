@@ -38,9 +38,9 @@ internal static class MergedAllocationNormalizer
     {
         if (phi.Sources.Length < 2 || phi.Sources.Length != block.Predecessors.Count || phi.Sources.Distinct().Count() != phi.Sources.Length) return null;
         var allocations = new List<(Block Block, Call Call)>();
-        foreach (var (from, source) in block.Predecessors.Zip(phi.Sources))
+        foreach (var (edge, from, source) in block.Predecessors.Zip(phi.Sources).Select((p, i) => (i, p.First, p.Second)))
         {
-            if (Allocation(from, block, source) is not { } found
+            if (Allocation(from, block, source) is not { } found || !SeenByHandler(found.Block, block, edge)
                 || AllocationPairing.MotionProblem(function.Range, found.Block, found.Call, block, found.Middle, source) is not null) return null;
             allocations.Add((found.Block, found.Call));
         }
@@ -48,6 +48,19 @@ internal static class MergedAllocationNormalizer
         var aliases = Aliases(block, phi);
         if (function.Blocks.SelectMany(b => b.Statements).Except(aliases).Any(s => phi.Sources.Any(v => AllocationPairing.Uses(s, v)))) return null;
         return allocations;
+    }
+
+    /// <summary>
+    /// 有处理块时，分配抛出之后处理块读到的值不变。原来的块在调用处结束，边上的值就是抛出那一刻的；移过来之后抛出改走合流块的边，
+    /// 那里的值是这个块末尾的，途中或合流块里刚赋的值会被处理块提前看到。
+    /// </summary>
+    private static bool SeenByHandler(Block source, Block merge, int edge)
+    {
+        if (source.Handler is not { } handler || merge.Handler != handler) return true;
+        if (merge.Statements.TakeWhile(s => s is not Call).Any(s => s is Store or OrderedAccess)) return false;
+        var (before, after) = (handler.Predecessors.IndexOf(source), handler.Predecessors.IndexOf(merge));
+        return handler.Statements.OfType<Phi>().All(p => p.Sources[before] is var seen && (seen.Version < 0
+            || seen == (merge.Statements.OfType<Phi>().FirstOrDefault(m => m.Target == p.Sources[after]) is { } joined ? joined.Sources[edge] : p.Sources[after])));
     }
 
     /// <summary>从合流的入边沿直线往回找分配，连同它之后要越过的语句。</summary>
