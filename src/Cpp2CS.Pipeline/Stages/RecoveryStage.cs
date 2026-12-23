@@ -9,11 +9,12 @@ internal static class RecoveryStage
 {
     internal sealed record RecoveryBatch(MethodDecompiler Recovery, MethodRecoveryResult[] Targets);
 
-    internal static RecoveryBatch RecoverMethods(RecoveryTarget[] selected, ProgramFacts facts, ManagedTypes types, int jobs, Action<string> Log, MethodGuard? guard = null)
+    /// <param name="create">新建一个恢复器；各线程和返回的恢复器经它共用已完成的结果。</param>
+    internal static RecoveryBatch RecoverMethods(RecoveryTarget[] selected, Func<MethodDecompiler> create, int jobs, Action<string> Log, MethodGuard? guard = null)
     {
         var methods = selected;
         var watch = Stopwatch.StartNew();
-        var recovery = new MethodDecompiler(facts, types);
+        var recovery = create();
         var targets = new MethodRecoveryResult[methods.Length];
         var completed = 0;
         var active = new ConcurrentDictionary<int, long>();
@@ -41,9 +42,7 @@ internal static class RecoveryStage
         {
             // 工作线程独享恢复器和分析缓存，已完成的恢复跨线程共用；结果按原清单索引汇总。
             // 逐个分发：默认分块会把清单中相邻的大方法留在同一线程上串行，其他线程却已空闲。
-            var finished = new ConcurrentDictionary<Cpp2CS.Calls.MethodRequest, MethodRecoveryResult>();
-            var summaryFinished = new ConcurrentDictionary<Cpp2CS.Calls.MethodRequest, MethodRecoveryResult>();
-            using var workers = new ThreadLocal<MethodDecompiler>(() => new(facts, types, finished, summaryFinished), trackAllValues: true);
+            using var workers = new ThreadLocal<MethodDecompiler>(create, trackAllValues: true);
             Parallel.ForEach(Partitioner.Create(Enumerable.Range(0, methods.Length), EnumerablePartitionerOptions.NoBuffering), new ParallelOptions { MaxDegreeOfParallelism = jobs }, i =>
             {
                 var worker = workers.Value!;

@@ -181,6 +181,7 @@ internal static class ExternCallChecks
         PartialRegisterMetadataGuardCases(check, fixture);
         DominatingEqualityGuardCases(check, fixture);
         SummaryAndTopLevelCachesIsolated(check, fixture);
+        BatchSharesFinishedResults(check, fixture);
     }
 
     private static void SummaryAndTopLevelCachesIsolated(Assertions check, ModelFixture fixture)
@@ -211,6 +212,23 @@ internal static class ExternCallChecks
             "顶层 Recover 不得读取摘要缓存，且应只写入顶层缓存");
         check.True(ReferenceEquals(sumCache[req], sumSentinel), "顶层 Recover 不得覆盖摘要缓存");
         check.True(ReferenceEquals(d2.Template(targetRef), sumSentinel), "Template 不得返回顶层缓存结果");
+    }
+
+    /// <summary>并行恢复之后补算依赖和重证用的恢复器，接着用各线程已完成的结果，不从头再算。</summary>
+    private static void BatchSharesFinishedResults(Assertions check, ModelFixture fixture)
+    {
+        var facts = Facts(fixture.Model, fixture.Model.Image);
+        var types = new ManagedTypes(facts.Model, facts.Layouts);
+        var target = MethodRef.Open(fixture.Target);
+        foreach (var guarded in new[] { false, true })
+        {
+            var (finished, summaryFinished) = (new ConcurrentDictionary<MethodRequest, MethodRecoveryResult>(), new ConcurrentDictionary<MethodRequest, MethodRecoveryResult>());
+            MethodDecompiler Create() => new(facts, types, finished, summaryFinished);
+            var guard = guarded ? new Cpp2CS.Pipeline.MethodGuard(Create, _ => { }) : null;
+            var batch = Cpp2CS.Pipeline.RecoveryStage.RecoverMethods([new(target, fixture.Target.Address)], Create, 2, _ => { }, guard);
+            check.True(finished.Count == 1 && ReferenceEquals(batch.Recovery.Recover(target, fixture.Target.Address), batch.Targets[0]),
+                $"返回的恢复器接着用并行恢复时已完成的结果{(guarded ? "（逐方法保护）" : "")}");
+        }
     }
 
     private static void InternalCallDeclarationCases(Assertions check, ModelFixture fixture)

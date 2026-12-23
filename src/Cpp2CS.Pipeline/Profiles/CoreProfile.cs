@@ -1,6 +1,9 @@
+using System.Collections.Concurrent;
+using Cpp2CS.Calls;
 using Cpp2CS.Facts;
 using Cpp2CS.Input;
 using Cpp2CS.Kernel.Callees;
+using Cpp2CS.Recovery;
 using static Cpp2CS.Pipeline.RecoveryReport;
 
 namespace Cpp2CS.Pipeline;
@@ -31,8 +34,12 @@ internal static class CoreProfile
         var types = new ManagedTypes(facts.Model, facts.Layouts);
         var selection = manifest.Step("selection", () => SelectionStage.Select(request, facts, Log));
         if (request.StubsOnly) return Stubs(request, manifest, facts, types, selection, Log);
-        var guard = request.KeepGoing ? new MethodGuard(() => new(facts, types), Log) : null;
-        var batch = manifest.Step("recovery", () => RecoveryStage.RecoverMethods(selection.Targets, facts, types, request.Jobs, Log, guard));
+        // 并行恢复、补算依赖和发布前重证的恢复器共用已完成的结果。缓存只收恢复期间没有读到递归截断的结果，内容与线程和先后无关。
+        var finished = new ConcurrentDictionary<MethodRequest, MethodRecoveryResult>();
+        var summaryFinished = new ConcurrentDictionary<MethodRequest, MethodRecoveryResult>();
+        MethodDecompiler Create() => new(facts, types, finished, summaryFinished);
+        var guard = request.KeepGoing ? new MethodGuard(Create, Log) : null;
+        var batch = manifest.Step("recovery", () => RecoveryStage.RecoverMethods(selection.Targets, Create, request.Jobs, Log, guard));
         var targets = batch.Targets;
         var summaries = guard is null ? new MethodSummaryService(batch.Recovery) : new MethodSummaryService(batch.Recovery, guard);
         for (var i = 0; i < targets.Length; i++) summaries.Seed(selection.Targets[i], targets[i]);
