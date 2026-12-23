@@ -12,6 +12,8 @@ public enum RuntimeDeclarationKind { Delegate, PlatformInvoke, InternalCall }
 public sealed record MethodRecoveryResult(MethodRef Method, ulong Entry, ManagedBody? Body, IReadOnlyList<RecoveryHole> Holes)
 {
     public IReadOnlyList<PassStep> Passes { get; init; } = [];
+    /// <summary>提升之后、规则之前，腰上不变量的违例。只计数，不影响恢复。</summary>
+    public IReadOnlyList<Cpp2CS.Diagnostics.WaistViolation> Waist { get; init; } = [];
     public IReadOnlyList<Cpp2CS.Diagnostics.AnalysisStep> Analyses { get; init; } = [];
     public IReadOnlyList<Cpp2CS.Diagnostics.RuleTrace> Rules { get; init; } = [];
     public IReadOnlyList<Cpp2CS.Managed.CallResolution> Calls { get; init; } = [];

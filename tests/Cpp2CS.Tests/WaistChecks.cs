@@ -20,6 +20,62 @@ internal static class WaistChecks
         UndefinedSpills(check);
         AlignedFrames(check);
         EmptyBranches(check);
+        Violations(check);
+    }
+
+    /// <summary>核对器认得每一种不该出现的写法，合规的写法不报。它不调用归一的代码，归一漏掉的才看得见。</summary>
+    private static void Violations(Assertions check)
+    {
+        Expr x = new Use(new(Storage.Gpr(1), 0), 64), w = new Use(new(Storage.Gpr(1), 0), 32);
+        Variable flags = new(Storage.Flags, 1), wide = new(Storage.Vec(1), 1);
+        static string Shapes(params Block[] blocks)
+        {
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x100, CodeRegion.Managed, default), Blocks = [.. blocks] };
+            return string.Join("；", WaistCheck.Run(function).Select(v => $"{v.Invariant} {v.Shape}").Distinct());
+        }
+        static string Value(Expr value) => Shapes(new Block(0) { Statements = [new Return(0) { Value = value }] });
+        foreach (var (expected, bad, good) in new (string, Expr, Expr)[]
+        {
+            ("3 循环左移", new Binary(BinOp.Rol, w, Expr.C(5, 32), 32), new Binary(BinOp.Ror, w, Expr.C(27, 32), 32)),
+            ("3 8、16 位除法", new Binary(BinOp.UDiv, new Use(new(Storage.Gpr(1), 0), 16), new Use(new(Storage.Gpr(2), 0), 16), 16), new Binary(BinOp.UDiv, w, w, 32)),
+            ("3 比较的常量在左", new Compare(Cond.Ult, Expr.C(3, 64), x), new Compare(Cond.Ugt, x, Expr.C(3, 64))),
+            ("3 常量没有折到底", new Ir.Convert(ConvKind.SignExtend, Expr.C(3, 32), 64), Expr.C(3, 64)),
+            ("5 栈地址按位运算", new Binary(BinOp.Or, new FrameAddress(-16), Expr.C(8, 64), 64), new FrameAddress(-8)),
+        })
+        {
+            check.Equal(expected, Value(bad), $"核对腰：{expected}");
+            check.Equal("", Value(good), $"核对腰，合规的不报：{expected}");
+        }
+        Block Calls(Expr target) => new(0) { Statements = [new Call(0, CallKind.Indirect, target), new Return(4)] };
+        check.Equal("3 间接调用的目标不是变量", Shapes(Calls(new Load(new Binary(BinOp.Add, x, Expr.C(8, 64), 64), 64))), "核对腰：间接调用的目标不是变量");
+        check.Equal("", Shapes(Calls(x)), "核对腰，合规的不报：间接调用的目标是变量");
+        Block Partial(Expr use) => new(0) { Statements = [new Define(0, wide, new Insert(new Use(new(Storage.Vec(2), 0), 128), w, 0)), new Return(4) { Value = use }] };
+        check.Equal("2 部分写带着没有人读的位", Shapes(Partial(new Use(wide, 32))), "核对腰：高位没有人读的部分写");
+        check.Equal("", Shapes(Partial(new Use(wide, 128))), "核对腰，合规的不报：高位有人读的部分写");
+
+        (Block, Block, Block) Branches(Expr condition, bool work)
+        {
+            var (head, side, end) = (new Block(0), new Block(4), new Block(8));
+            head.Statements.AddRange([new Define(0, flags, new Flags(FlagKind.Sub, x, Expr.C(0, 64), 64)), new Branch(0, condition, 8, 4)]);
+            if (work) side.Statements.Add(new Store(4, x, x));
+            side.Statements.Add(new Jump(4, 8));
+            end.Statements.Add(new Return(8));
+            MachineFunction.AddEdge(head, end);
+            MachineFunction.AddEdge(head, side);
+            MachineFunction.AddEdge(side, end);
+            return (head, side, end);
+        }
+        string Branched(Expr condition, bool work, bool reads = false)
+        {
+            var (head, side, end) = Branches(condition, work);
+            if (reads) end.Statements[^1] = new Return(8) { Value = new TestFlags(new Use(flags, flags.Width), FlagCondition.Eq) };
+            return Shapes(head, side, end);
+        }
+        Expr test = new Compare(Cond.Eq, x, Expr.C(0, 64));
+        check.Equal("4 常量分支", Branched(Expr.C(1, 1), work: true), "核对腰：常量分支");
+        check.Equal("4 两侧都空的分支", Branched(test, work: false), "核对腰：两侧都空的分支");
+        check.Equal("", Branched(test, work: true), "核对腰，合规的不报：一侧有写入的分支");
+        check.Equal("4 标志位跨块", Branched(test, work: true, reads: true), "核对腰：标志位跨块");
     }
 
     /// <summary>没有作用的条件分支：两侧只经过空块到同一块、φ 取同一个值时，条件不必求值。</summary>

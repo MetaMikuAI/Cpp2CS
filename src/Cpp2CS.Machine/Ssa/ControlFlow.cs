@@ -14,17 +14,25 @@ public static class ControlFlow
         var changed = false;
         foreach (var block in function.Blocks)
         {
-            // 条件里读内存可能抛出，不能省。
-            if (block.Statements.LastOrDefault() is not Branch branch || ExprMap.Walk(branch.Condition).Any(e => e is Load or Intrinsic)) continue;
-            var normal = block.NormalSuccessors.ToArray();
-            if (normal.Length != 2 || normal[0].Start != branch.Target || normal[1].Start != branch.Fallthrough) continue;
-            var kept = Fold.Simplify(branch.Condition) is Const constant ? constant.Value != 0 ? 0 : 1 : Meets(block) ? 0 : -1;
-            if (kept < 0) continue;
-            block.Statements[^1] = new Jump(branch.Address, normal[kept].Start);
+            if (Kept(block) is not { } kept) continue;
+            block.Statements[^1] = new Jump(block.Statements[^1].Address, block.Successors[kept].Start);
             MachineFunction.RemoveEdgeAt(block, 1 - kept);
             changed = true;
         }
         return changed;
+    }
+
+    /// <summary>块末的条件分支没有作用。</summary>
+    internal static bool Idle(Block block) => Kept(block) is not null;
+
+    /// <summary>条件分支没有作用时该留下哪一侧；有作用、或条件的求值不能省时为 null。</summary>
+    private static int? Kept(Block block)
+    {
+        // 条件里读内存可能抛出，不能省。
+        if (block.Statements.LastOrDefault() is not Branch branch || ExprMap.Walk(branch.Condition).Any(e => e is Load or Intrinsic)) return null;
+        var normal = block.NormalSuccessors.ToArray();
+        if (normal.Length != 2 || normal[0].Start != branch.Target || normal[1].Start != branch.Fallthrough) return null;
+        return Fold.Simplify(branch.Condition) is Const constant ? constant.Value != 0 ? 0 : 1 : Meets(block) ? 0 : null;
     }
 
     /// <summary>两侧各自沿空块走下去，到第一个共同的块时 φ 的输入都相同。</summary>
