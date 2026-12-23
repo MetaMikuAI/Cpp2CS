@@ -77,6 +77,7 @@ internal static class ContractChecks
         EscapedBufferChecks.Run(check);
         PlaceholderChecks.Run(check);
         NarrowSelectChecks.Run(check);
+        NarrowAccessChecks.Run(check);
         CheckUnboxGuardAcrossFrameStore(check);
         CheckPromotedConstructorGuard(check);
         FlowChecks.Run(check);

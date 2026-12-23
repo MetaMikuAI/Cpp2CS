@@ -10,7 +10,7 @@ internal sealed class MachineEffects(ValueModel values, TypeOracle oracle)
 {
     public (EffectSummary Effects, Sym? Root) Read(ReadSym read, IReadOnlySet<Sym> nonNull)
     {
-        var location = oracle.Locate(read.Address, read.Width);
+        var location = oracle.Enclosing(read.Address, read.Width)?.Whole;
         var (root, offset, index, _) = oracle.Decompose(read.Address);
         root = SymTable.Resolve(root);
         var metadata = root is ResultSym { Site: Call { Op.Kind: OpKind.InterfaceInvokeData or OpKind.ResolveGenericVirtual } }

@@ -110,5 +110,14 @@ internal static class ArrayAddressChecks
         var inner = Twice(syms.Arg(5, 32));
         check.True(oracle.Locate(Element(grid, Add(syms.Binary(BinOp.Mul, index, columns, 64), Wide(inner))), 64) is { Kind: LocationKind.MultiElement, Indices: [var row, var column] }
             && ReferenceEquals(row, syms.Arg(2, 32)) && ReferenceEquals(column, SymTable.Resolve(inner)), "多维数组某一维是 2 * x + 2 时照常拆出各维下标");
+
+        // 只访问元素的几个字节：不是这个元素的读写，但仍落在它里面。
+        var cell = Element(grid, Add(syms.Binary(BinOp.Mul, index, columns, 64), Wide(inner)));
+        foreach (var (address8, kind) in new[] { (cell, LocationKind.MultiElement), (Element(a, index), LocationKind.Element) })
+        {
+            check.True(oracle.Locate(address8, 32) is null && oracle.Locate(address8, 8) is null, $"{kind}：比元素窄的访问不是整个元素");
+            check.True(oracle.Enclosing(address8, 64) is ({ } entire, 0) && entire.Kind == kind, $"{kind}：整个元素");
+        }
+        check.True(oracle.Enclosing(cell, 32) is ({ Kind: LocationKind.MultiElement }, 0) && oracle.Enclosing(Add(cell, syms.Const(4, 64)), 32) is ({ Kind: LocationKind.MultiElement }, 32), "多维数组的元素：高半从第 32 位开始");
     }
 }

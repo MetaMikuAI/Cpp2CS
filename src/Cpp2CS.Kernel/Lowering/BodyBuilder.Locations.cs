@@ -84,19 +84,17 @@ internal sealed partial class BodyBuilder
         {
             if (oracle.NarrowRead(read) is not { } part) return Hole(address, $"内存 读取位置{oracle.Unlocated(read.Address, read.Width)}{read.Address}", null);
             var value = LocationValue(part.Leaf, address);
+            // 指针先当整数看，移位和截断都在整数上做。
+            if (types.Kind(value.Type) == TypeKind.Pointer) value = new ConversionValue(ConvKind.ZeroExtend, value, types.Integer(64, false), 64);
             if (part.FieldBit != 0)
                 value = new BinaryValue(BinOp.LShr, value, new ConstantValue((ulong)part.FieldBit, types.Int32, 32), value.Type, Width(value.Type));
             return new ConversionValue(ConvKind.Truncate, value, types.Integer(read.Width, true), read.Width);
         }
-        if (location.Kind == LocationKind.Reference && location.Path.Count == 0 && location.ByteOffset is null && !location.Strided
-            && IsScalarAccess(location.Type) && read.Width is 8 or 16 or 32 or 64 && read.Width != StorageBits(location.Type))
-            return read.Width > StorageBits(location.Type)
-                ? LocationValue(location with { Type = types.Integer(read.Width, false) }, address)
-                : new ConversionValue(ConvKind.Truncate, LocationValue(location, address), types.Integer(read.Width, false), read.Width);
+        // 引用所指标量的低位：读出整个标量再截断，不必换掉引用的类型。
+        if (location.Reinterpreted && oracle.TypeOf(location.Base!) switch { ByRefRef r => r.Element, PointerRef p => p.Element, _ => null } is { } held && read.Width < StorageBits(held))
+            return new ConversionValue(ConvKind.Truncate, LocationValue(location with { Type = held }, address), location.Type, read.Width);
         return LocationValue(location, address);
     }
-
-    private bool IsScalarAccess(TypeRef type) => types.Kind(type) is TypeKind.Int or TypeKind.Bool or TypeKind.Float or TypeKind.Double;
 
     private int StorageBits(TypeRef type) => types.StorageBits(type);
 

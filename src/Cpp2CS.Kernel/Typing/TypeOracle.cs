@@ -32,6 +32,8 @@ public sealed record Location(LocationKind Kind, Sym? Base, Sym? Index, long Con
     public IReadOnlyList<Sym>? Indices { get; init; }
     /// <summary>根是只包住一个数组引用的结构体值：按这个数组类型看待根（经表示链进入字段）。</summary>
     public TypeRef? Through { get; init; }
+    /// <summary>引用或指针所指的标量按别的宽度访问：Type 是与访问同宽的整数，不是所指的类型。它说明不了那里的字段布局。</summary>
+    public bool Reinterpreted { get; init; }
 }
 
 /// <summary>
@@ -795,6 +797,11 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         { Through = new ByRefRef(element), Strided = position is not null, Element = position is not null ? element : null };
     }
 
+    /// <summary>
+    /// 地址处正好 width 位的位置：访问的就是这个字段、元素或所指内容的全部，位置的类型也是这么宽。
+    /// 只访问其中几个字节时不是这个位置（见 <see cref="Enclosing"/> 与 <see cref="Split"/>），当成它会多读几位，或者多写几位。
+    /// 引用和指针所指的标量按别的宽度访问时，类型是同宽的整数。
+    /// </summary>
     public Location? Locate(Sym address, int width)
     {
         if (pointerElements.TryGetValue((SymTable.Resolve(address), width), out var viewed)) return viewed;
@@ -866,16 +873,15 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                         index = values.Syms.Binary(BinOp.Add, index, values.Syms.Const(unchecked((ulong)constant), 64), 64);
                         constant = 0;
                     }
-                    // 自动向量化的宽读取跨越多个元素，不是一次元素访问。
-                    if (inside == 0 && types.Kind(array.Element) != TypeKind.Struct && width > StorageBits(array.Element)) return null;
-                    if (inside == 0 && (types.Kind(array.Element) != TypeKind.Struct || width == size * 8))
+                    // 比元素宽的是自动向量化的读取，跨越多个元素；比元素窄的只是它的几个字节。
+                    if (inside == 0 && Whole(array.Element, width))
                         return Through(new(LocationKind.Element, root, index, constant, null, [], array.Element));
                     return FieldAt(array.Element, inside + Layout.ObjectHeaderSize, width, false, false) is var (path, fieldType)
                         ? Through(new(LocationKind.Element, root, index, constant, null, path, fieldType)) : null;
                 }
             case DefinitionRef { Definition.FullName: "System.String" }:
-                if (index is null && offset == Layout.StringLength) return new(LocationKind.StringLength, root, null, 0, null, [], types.Int32);
-                if (offset >= Layout.StringChars && (index is null || scale == 2 && offset == Layout.StringChars))
+                if (index is null && offset == Layout.StringLength && width == 32) return new(LocationKind.StringLength, root, null, 0, null, [], types.Int32);
+                if (offset >= Layout.StringChars && (offset - Layout.StringChars) % 2 == 0 && width == 16 && (index is null || scale == 2 && offset == Layout.StringChars))
                     return new(LocationKind.StringChar, root, index, (offset - Layout.StringChars) / 2, null, [], types.Char);
                 return null;
             case DefinitionRef reference when ManagedTypes.IsReferenceType(reference) && index is null:
@@ -920,7 +926,9 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                     if (offset == 0 && width == 64 && types.Kind(element) == TypeKind.Struct && types.Size(element) == 8
                         && FieldAt(element, Layout.ObjectHeaderSize, 64, false, false) is var (only, onlyType) && ManagedTypes.IsReferenceType(onlyType))
                         return new(LocationKind.Reference, root, null, 0, null, only, onlyType);
-                    if (offset == 0 && (types.Kind(element) != TypeKind.Struct || types.Size(element) * 8 == width)) return new(LocationKind.Reference, root, null, 0, null, [], element);
+                    if (offset == 0 && (Whole(element, width) || types.Kind(element) is null or TypeKind.Void)) return new(LocationKind.Reference, root, null, 0, null, [], element);
+                    if (offset == 0 && types.Kind(element) is TypeKind.Int or TypeKind.Bool or TypeKind.Float or TypeKind.Double && width is 8 or 16 or 32 or 64)
+                        return new(LocationKind.Reference, root, null, 0, null, [], types.Integer(width, false)) { Reinterpreted = true };
                     return types.Kind(element) == TypeKind.Struct && FieldAt(element, (int)offset + Layout.ObjectHeaderSize, width, false, false) is var (inner, innerType)
                         ? new(LocationKind.Reference, root, null, 0, null, inner, innerType) : null;
                 }
@@ -1021,7 +1029,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                 if (FieldAt(array.Element, inside + Layout.ObjectHeaderSize, width, false, false) is not var (fields, fieldType)) return null;
                 (path, type) = (fields, fieldType);
             }
-            else if (width > StorageBits(array.Element)) return null;
+            else if (!Whole(array.Element, width)) return null;
         }
         var indices = new Sym[array.Rank];
         for (var dimension = array.Rank - 1; dimension >= 0; dimension--)
@@ -1133,10 +1141,16 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
 
     private readonly Dictionary<ReadSym, IReadOnlyList<AccessPart>?> parts = [];
 
-    /// <summary>较窄的机器读取完全位于一个整数字段内；按小端位偏移读取后截断。</summary>
+    /// <summary>
+    /// 访问整个落在哪个标量里，从它的第几位开始；不要求是它的全部。落在同一个标量里的访问，效果、判空与越界检查都相同。
+    /// </summary>
+    public (Location Whole, int Bit)? Enclosing(Sym address, int width) => Locate(address, width) is { } exact ? (exact, 0)
+        : width is 8 or 16 or 32 && Split(address, width) is [{ Bit: 0 } part] && part.Width == width ? (part.Leaf, part.FieldBit) : null;
+
+    /// <summary>较窄的机器读取完全位于一个整数或指针之内；按小端位偏移读取后截断。</summary>
     public AccessPart? NarrowRead(ReadSym read) => read.Width is 8 or 16 or 32
         && Split(read.Address, read.Width) is [{ Bit: 0 } part] && part.Width == read.Width
-        && types.Kind(part.Leaf.Type) == TypeKind.Int && read.Width < StorageBits(part.Leaf.Type) ? part : null;
+        && types.Kind(part.Leaf.Type) is TypeKind.Int or TypeKind.Pointer && read.Width < StorageBits(part.Leaf.Type) ? part : null;
 
     /// <summary>不能整体定位的读取（相邻字段合并的读取）按布局拆成的整字段段；含部分段时不拆。</summary>
     public IReadOnlyList<AccessPart>? Parts(ReadSym read)
@@ -1167,7 +1181,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             AccessPart? part = null;
             // 从此处开始的字段：整个落在访问内为整段，超出访问末尾为部分段。
             foreach (var w in new[] { 64, 32, 16, 8 })
-                if (Locate(piece, w) is { } location && types.Kind(location.Type) != TypeKind.Struct && Bits(location) == w)
+                if (Locate(piece, w) is { Reinterpreted: false } location && types.Kind(location.Type) != TypeKind.Struct && Bits(location) == w)
                 {
                     part = new(location, at * 8, 0, Math.Min(w, (bytes - at) * 8));
                     break;
@@ -1175,7 +1189,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             // 此处落在字段中间：从字段内的位置起的部分段。
             for (var k = 1; part is null && k < 8; k++)
                 foreach (var w in new[] { 64, 32, 16 })
-                    if (k < w / 8 && Locate(At(at - k), w) is { } containing && types.Kind(containing.Type) != TypeKind.Struct && Bits(containing) == w)
+                    if (k < w / 8 && Locate(At(at - k), w) is { Reinterpreted: false } containing && types.Kind(containing.Type) != TypeKind.Struct && Bits(containing) == w)
                     {
                         part = new(containing, at * 8, k * 8, Math.Min(w - k * 8, (bytes - at) * 8));
                         break;
@@ -1239,6 +1253,9 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         }
         return false;
     }
+
+    /// <summary>width 位正好是这个类型的全部；bool 也可以只取最低位。不透明值没有固定位宽，只按位置访问（width 为负）。</summary>
+    private bool Whole(TypeRef type, int width) => width == StorageBits(type) || width < 0 && types.Kind(type) != TypeKind.Struct || width == 1 && types.Kind(type) == TypeKind.Bool;
 
     private int ElementSize(TypeRef element) => ManagedTypes.IsReferenceType(element) ? 8 : types.Size(element);
 

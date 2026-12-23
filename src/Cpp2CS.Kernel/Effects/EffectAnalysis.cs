@@ -197,7 +197,7 @@ internal sealed class EffectAnalysis(ValueModel values, TypeOracle oracle, Metho
         if (DimensionOf(length) is var (multi, dimension))
         {
             array = multi;
-            same = (address, width) => oracle.Locate(address, width) is { Kind: LocationKind.MultiElement, Indices: { } indices } element
+            same = (address, width) => oracle.Enclosing(address, width)?.Whole is { Kind: LocationKind.MultiElement, Indices: { } indices } element
                 && ReferenceEquals(SymTable.Resolve(element.Base!), multi) && Checked(indices[dimension]);
             sibling = statement => statement is Call { Op.Kind: OpKind.BoundsCheck } check && values.Operands(check) is [_, _, var other, ..]
                 && DimensionOf(other) is var (owner, _) && ReferenceEquals(owner, multi);
@@ -205,7 +205,7 @@ internal sealed class EffectAnalysis(ValueModel values, TypeOracle oracle, Metho
         else if (LengthOf(length) is { } vector)
         {
             array = vector;
-            same = (address, width) => oracle.Locate(address, width) is { Kind: LocationKind.Element } element && ReferenceEquals(SymTable.Resolve(element.Base!), vector)
+            same = (address, width) => oracle.Enclosing(address, width)?.Whole is { Kind: LocationKind.Element } element && ReferenceEquals(SymTable.Resolve(element.Base!), vector)
                 && (element.Index is { } at ? Checked(at) : wanted is ConstSym c && c.Value == (ulong)element.ConstantIndex);
         }
         else return false;

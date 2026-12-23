@@ -284,9 +284,6 @@ internal sealed partial class BodyBuilder
             return;
         }
         if (StoreThroughProperty(place, bits, address, output)) return;
-        if (place.Kind == LocationKind.Reference && place.Path.Count == 0 && place.ByteOffset is null && !place.Strided
-            && IsScalarAccess(place.Type) && bits.Width is 8 or 16 or 32 or 64 && bits.Width != StorageBits(place.Type))
-            place = place with { Type = types.Integer(bits.Width, false) };
         var destination = LocationValue(place, address, store: true);
         var value = View(bits, place.Type, address);
         output.Add(destination is LocalValue local ? new ManagedAssignment(address, local, value) : new ManagedStore(address, destination, value));
