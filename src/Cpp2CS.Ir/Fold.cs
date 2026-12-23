@@ -135,6 +135,8 @@ public static class Fold
                 case ConvKind.SignExtend: return C((ulong)c.Signed, width);
             }
         }
+        // 常量只存低 64 位，更高的位是零
+        if (operand is Const low && kind == ConvKind.ZeroExtend && width <= 128) return C(low.Value, width);
         if (kind == ConvKind.Truncate)
         {
             switch (operand)
@@ -168,6 +170,7 @@ public static class Fold
     {
         if (low == 0) return Convert(ConvKind.Truncate, operand, width);
         if (operand is Const c && low + width <= 64) return C(c.Value >> low, width);
+        if (operand is Const && low >= 64) return C(0, width);
         if (operand is Insert insert && low == insert.Low && width == insert.Value.Width) return insert.Value;
         if (operand is Convert { Kind: ConvKind.ZeroExtend } z && low >= z.Operand.Width) return C(0, width);
         return new Extract(operand, low, width);
@@ -179,6 +182,7 @@ public static class Fold
         if (target is Const a && value is Const b && target.Width <= 64
             && low >= 0 && value.Width > 0 && low <= target.Width - value.Width)
             return C((a.Value & ~(Mask(value.Width) << low)) | ((b.Value & Mask(value.Width)) << low), target.Width);
+        if (target is Const { Value: 0 } && value is Const { Value: 0 }) return target;
         return new Insert(target, value, low);
     }
 
