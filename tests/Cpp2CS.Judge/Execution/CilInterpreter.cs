@@ -103,7 +103,7 @@ internal sealed class CilSide(World world) : Side(world)
     public List<MethodRef> Callees { get; } = [];
     public Dictionary<int, (CallSite Site, bool Eligible)> CallSites { get; } = [];
     public int Steps { get; set; }
-    /// <summary>步数用尽，执行停在半途；已经记下的事件不能拿来比较。</summary>
+    /// <summary>步数用尽，执行停在半途；已经记下的事件照样比较，没有跑到的部分不能当作一致。</summary>
     public bool Exhausted { get; set; }
     /// <summary>诊断实际完成的数组读写；不参与执行结果或事件比较。</summary>
     public HashSet<Instruction>? ArrayAccesses { get; } = Environment.GetEnvironmentVariable("EXECUTION_ARRAY_COVERAGE") == "1" ? [] : null;
