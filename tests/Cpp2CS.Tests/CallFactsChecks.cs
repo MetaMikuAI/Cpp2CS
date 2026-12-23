@@ -81,6 +81,7 @@ internal static class CallFactsChecks
         definitions[target.Method] = different;
         check.True(Rejected(), "同入口的不同语句不能因返回值相同而折回");
         GenericPublication(check);
+        ConstrainedPublication(check);
         TemplateReplacement(check);
         TemplateSubstitution(check);
     }
@@ -174,6 +175,59 @@ internal static class CallFactsChecks
         var written = new ManagedBody(open, [new(0, [new ManagedStore(0, new ArrayElementValue(new CheckedCastValue(argument, u),
             new ConstantValue(0, f.Types.Int32, 32), f.Types.Int32, 32), new ConstantValue(1, f.Types.Int32, 32)), new ManagedReturn(4, null)])]);
         check.True(!Usable(written, f.Types.Int32), "写入位置里的转换同样检查");
+    }
+
+    /// <summary>定义体里经类型形参约束的调用，与值类型实例的模板里对它自己实现的直接调用是同一次调用；其余写法不同就是不同的调用。</summary>
+    private static void ConstrainedPublication(Assertions check)
+    {
+        var f = RuleCheckModel.Build(false, dispatch: true);
+        var types = f.Types;
+        var method = f.Callers["Store"];
+        method.GenericParameters = [new() { Name = "U", Position = 0, Attributes = 0 }];
+        var open = MethodRef.Open(method);
+        var u = open.MethodArguments[0];
+        method.Parameters = [new("value", new ByRefRef(u), 0, null, false)];
+        var declared = ((DefinitionRef)types.Object).Definition.VTable[0]!;
+        var number = ((DefinitionRef)types.Int32).Definition;
+        // 实现写成显式实现：虚表里是另一个名字的方法，与声明同名的那个只是普通方法。
+        var namesake = number.VTable[0]!;
+        var implemented = new MethodRef(new MethodDef { Index = f.Model.Methods.Count, Owner = number, Name = "Root.Virtual", Token = 0,
+            Attributes = MethodAttributes.Public | MethodAttributes.Virtual, ImplAttributes = 0, Slot = 0, ReturnType = declared.Method.ReturnType }, [], []);
+        number.Methods = [.. number.Methods, implemented.Method];
+        number.VTable = [implemented];
+        ((List<MethodDef>)f.Model.Methods).Add(implemented.Method);
+        // 没有自己重写、槽里是基类实现的值类型。
+        ((DefinitionRef)f.HolderStruct).Definition.VTable = [declared];
+        var skeleton = new Skeleton(f.Model, types);
+        ManagedBody Calls(MethodRef owner, MethodRef target, bool constrained)
+        {
+            var type = owner.MethodArguments[0];
+            var receiver = new ArgumentValue(0, new ByRefRef(type), 64);
+            return new(owner, [new(0, [new ManagedCall(0, new(target, receiver, [], constrained) { Constraint = constrained ? type : null }, null), new ManagedReturn(4, null)])]);
+        }
+        MethodRef Closed(TypeRef type) => new(method, [], [type]);
+        bool Accepted(TypeRef type, ManagedBody template, ManagedBody definition)
+        {
+            var emitter = new BodyEmitter(skeleton, types);
+            var local = new LocalValue(new Variable(Storage.Temp(0), 1), type, types.ValueWidth(type));
+            var caller = new ManagedBody(MethodRef.Open(f.Callers["CallRead"]), [new(0, [new ManagedAssignment(0, local, type.Equals(types.Int32) ? new ConstantValue(0, type, 32) : new ComposedValue(type, [])),
+                new ManagedCall(1, new(Closed(type), null, [new AddressValue(local)], false), null) { Inlined = true, ProofBody = template }, new ManagedReturn(4, null)])]);
+            if (emitter.Check([caller, definition], EmissionPolicy.Recovered).Values.FirstOrDefault() is { } problem) throw new InvalidOperationException("用例的方法体不能写出 " + problem.Message);
+            return !emitter.RejectedTemplates(caller, new Dictionary<MethodDef, ManagedBody> { [method] = definition }, b => b, InlinePublication.Direct).Any();
+        }
+        var published = Calls(open, declared, constrained: true);
+        var integer = Closed(types.Int32);
+        check.True(Accepted(types.Int32, Calls(integer, implemented, constrained: false), published), "值类型自己实现时，受约束调用与直接调用是同一次调用");
+        check.True(!Accepted(types.Int32, Calls(integer, namesake, constrained: false), published), "反例：直接调用的是同名而不是实现的方法");
+        check.True(!Accepted(f.HolderStruct, Calls(Closed(f.HolderStruct), new(f.Read, [], []), constrained: false), published), "反例：值类型没有自己的实现，受约束调用要装箱");
+        foreach (var (kept, name) in new[] { (published, "类型形参"), (Calls(Closed(types.String), declared, constrained: true), "引用类型"), (Calls(Closed(f.HolderStruct), declared, constrained: true), "没有自己实现的值类型") })
+            check.True(ReferenceEquals(InlinePublication.Direct(kept), kept), $"反例：约束是{name}时保持原样");
+        // 泛型方法的实参一并带上：不同的实参是不同的调用。
+        foreach (var target in new[] { declared.Method, implemented.Method }) target.GenericParameters = [new() { Name = "V", Position = 0, Attributes = 0 }];
+        skeleton = new Skeleton(f.Model, types);
+        var generic = Calls(open, new(declared.Method, [], [types.Int64]), constrained: true);
+        check.True(Accepted(types.Int32, Calls(integer, new(implemented.Method, [], [types.Int64]), constrained: false), generic)
+            && !Accepted(types.Int32, Calls(integer, new(implemented.Method, [], [types.Boolean]), constrained: false), generic), "反例：泛型方法的实参不同");
     }
 
     private static void GenericPublication(Assertions check)

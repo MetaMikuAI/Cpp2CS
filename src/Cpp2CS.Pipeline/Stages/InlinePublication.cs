@@ -49,8 +49,8 @@ internal sealed class InlinePublication(ManagedTypes types, Func<ManagedBody, Ma
         {
             if (result.Body is not { } caller) continue;
             var method = result.Method.Method;
-            var failures = emitter.RejectedTemplates(caller, definitions, SourceForm).ToArray();
-            if (failures.Select(p => p.Method.Method).Distinct().Count(Conditional) > 0) failures = emitter.RejectedTemplates(caller, definitions, SourceForm).ToArray();
+            var failures = emitter.RejectedTemplates(caller, definitions, SourceForm, Direct).ToArray();
+            if (failures.Select(p => p.Method.Method).Distinct().Count(Conditional) > 0) failures = emitter.RejectedTemplates(caller, definitions, SourceForm, Direct).ToArray();
             if (failures.Length == 0) continue;
             if (!replaced.TryGetValue(method, out var templates)) replaced[method] = templates = [];
             var advanced = false;
@@ -89,6 +89,19 @@ internal sealed class InlinePublication(ManagedTypes types, Func<ManagedBody, Ma
             templates[proof.Method] = known with { Published = null };
             return true;
         }
+    }
+
+    /// <summary>
+    /// 受约束调用的约束是封闭的值类型、并由它自己实现目标方法时，就是对实现方法的直接调用，不装箱也不判空（ECMA-335 III.2.1）。
+    /// 定义体里写成经类型形参约束的接口调用，实例的模板里是原生的直接调用：核对之前都写成直接调用。
+    /// </summary>
+    internal static ManagedBody Direct(ManagedBody body)
+    {
+        static ManagedStatement Statement(ManagedStatement statement) =>
+            statement is ManagedCall { Invocation: { Constraint: not null } invocation } call && Program.Target(invocation) is var target && target != invocation.Method
+                ? call with { Invocation = invocation with { Method = target, Constraint = null, Virtual = false } } : statement;
+        return body.Blocks.All(b => b.Statements.All(s => ReferenceEquals(Statement(s), s))) ? body
+            : body with { Blocks = body.Blocks.Select(b => b with { Statements = b.Statements.Select(Statement).ToArray() }).ToArray() };
     }
 
     /// <summary>

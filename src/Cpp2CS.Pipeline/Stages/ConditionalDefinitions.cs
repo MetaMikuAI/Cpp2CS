@@ -35,7 +35,7 @@ internal sealed class ConditionalDefinitions(ManagedTypes types, Func<MethodDef,
             if (witness is null || recover(witness, true) is not { } plain || !SingleDifference.Holds(definition, plain, types)
                 || TypeConditions.Merge(definition, plain, parameters[i], types) is not { } merged || emitter.Check([merged], EmissionPolicy.Recovered).Count > 0) continue;
             if (!registered.All(r => recover(r.Entry, false) is { } own
-                && emitter.SameCode(own, TypeConditions.Specialize(ManagedTypeMap.Instantiate(merged, r.Entry.Instance, types), types)))) continue;
+                && emitter.SameCode(InlinePublication.Direct(own), InlinePublication.Direct(TypeConditions.Specialize(ManagedTypeMap.Instantiate(merged, r.Entry.Instance, types), types))))) continue;
             // 换一个形参也解释得通时，不知道源码判断的是哪一个。
             if (found is not null) return null;
             found = merged;
