@@ -1063,6 +1063,9 @@ internal static class ArchitectureChecks
         var integer = new ConstantValue(ulong.MaxValue, types.UInt64, 64);
         check.True(Validate(new BinaryValue(BinOp.MulHighU, integer, integer, types.UInt64, 64)) is null,
             "无符号高位乘法可以展开为半宽分块乘法");
+        var open = new GenericParameterRef("T", true, 0) { Binding = new(NativeBindingKind.Scalar, types.Int32, 0) };
+        check.True(Validate(new ConstantValue(0, open, 32)) is null && Validate(new ConstantValue(1, open, 32)) is { Kind: EmissionProblemKind.Unsupported },
+            "类型是 T 的常量只写得出 default(T)，别的数不能写成它");
         var narrow = new ConstantValue(1, types.UInt16, 16);
         check.True(Validate(new BinaryValue(BinOp.MulHighU, narrow, narrow, types.UInt16, 16)) is
             { Kind: EmissionProblemKind.Unsupported }, "高位乘法不能按 16 位展开");

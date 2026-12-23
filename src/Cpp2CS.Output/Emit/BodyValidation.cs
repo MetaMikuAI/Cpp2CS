@@ -287,6 +287,8 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
                 if (OffsetProblem(pointer) is { } offsetProblem) return offsetProblem;
                 break;
             case ConstantValue c:
+                // 类型是 T 的常量只写得出 default(T)：别的数写成它就变成了零。
+                if (c.Type is GenericParameterRef && c.Bits != 0) return new(EmissionProblemKind.Unsupported, $"常量 类型 {c.Type} 的 {c.Bits:x}");
                 if (!(types.Kind(c.Type) is TypeKind.Int or TypeKind.Bool or TypeKind.Float or TypeKind.Double
                     || c.Bits == 0 && (ManagedTypes.IsReferenceType(c.Type) || ManagedTypes.IsNativePointer(c.Type) || c.Type is ByRefRef)))
                     return new(EmissionProblemKind.Unsupported, $"常量 类型 {c.Type}");
