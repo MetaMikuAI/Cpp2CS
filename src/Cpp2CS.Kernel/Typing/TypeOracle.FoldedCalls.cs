@@ -17,6 +17,22 @@ public sealed partial class TypeOracle
     private Dictionary<Variable, List<Stmt>>? varUsers;
 
     /// <summary>
+    /// 依次定下这一轮仍不唯一的调用。证据多的先定：选定的目标给出栈槽的类型，别的调用再据此排序。
+    /// 靠前面这样选定的调用作证才缩到一个的，把握不比那次选择大，同样标成不唯一。
+    /// </summary>
+    internal IEnumerable<(Call Call, CallBinding Binding)> ResolveFoldedTieBreaks(IReadOnlyList<Call> pending)
+    {
+        var before = pending.Select(c => (Call: c, Binding: Binding(c))).ToArray();
+        foreach (var (call, open) in before.OrderByDescending(b => b.Binding.Leads))
+        {
+            var resolved = ResolveWithFoldedTieBreak(call);
+            if (open.Tier == "封顶" && resolved is { Method: not null, FoldedAmbiguous: false })
+                resolved = resolved with { FoldedAmbiguous = true, Tier = "封顶", Reason = "折叠候选不唯一" };
+            yield return (call, resolved);
+        }
+    }
+
+    /// <summary>
     /// 代码折叠多候选在收敛后按第二层次序消歧（形参贴合、程序集与 token）。
     /// 若返回值（或经定义/运算/合流到达的结果）流向本方法内另一未定折叠调用，按寄存器全宽重新过滤；
     /// 若无候选满足，调用保留缺口。只有纯别名不封顶，其余仍标记为折叠候选不唯一。
@@ -25,7 +41,7 @@ public sealed partial class TypeOracle
     {
         var baseBinding = Binding(call);
         if (baseBinding.Method is not null) return baseBinding;
-        if (baseBinding.SurvivingCandidates is not { Count: > 1 } surviving) return baseBinding;
+        if (baseBinding.SurvivingCandidates is not { Count: > 0 } surviving) return baseBinding;
 
         var pendingReads = CollectReturnReadWidths(call, pendingOnly: true);
         var rejected = new Dictionary<string, int>(baseBinding.Rejections);
@@ -43,7 +59,7 @@ public sealed partial class TypeOracle
             var finalIndices = baseBinding.SurvivingIndices is { } si
                 ? (skipped == 0 ? si : si.Skip(skipped).ToArray())
                 : null;
-            return new CallBinding(candidate, isPureAlias ? "折叠候选为纯别名（行为等价）" : "折叠候选不唯一")
+            var decided = new CallBinding(candidate, isPureAlias ? "折叠候选为纯别名（行为等价）" : "折叠候选不唯一")
             {
                 SurvivingCandidates = surviving,
                 SurvivingIndices = finalIndices,
@@ -54,10 +70,26 @@ public sealed partial class TypeOracle
                 Layer1Fallbacks = baseBinding.Layer1Fallbacks,
                 Layer2Rule = baseBinding.Layer2Rule,
             };
+            // 选定的目标按地址收栈槽时，它给出槽的类型和内容的证据：其余还没定下的调用重新核对、排序。
+            if (Abi.Machine(candidate, out _) is { } form && form.Indirections.Any(v => v.Pieces[0].Register is var register
+                && call.ArgumentIndex(register) is >= 0 and var position && SymTable.Resolve(values.Operands(call)[1 + position]) is LocalSym)) ClearCaches();
+            return tieBreaks[call] = callees[call] = decided;
         }
 
         return callees[call] = baseBinding with { Rejections = rejected, Reason = "折叠候选的返回位宽均不足以供另一未定折叠调用按寄存器全宽读取" };
     }
+
+    /// <summary>候选不唯一、按次序选定的调用。类型重新求解时仍按它，不再改选。</summary>
+    private readonly Dictionary<Call, CallBinding> tieBreaks = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>
+    /// 核对当前候选时收集的内容证据：地址所指的值、经缓冲区取走的结果、构造结果的去向，有几处原样就是候选的类型，有几处是别的类型，逐个字段说得通的有多少位。
+    /// 来源的类型不等于变量的类型，位相同也不等于类型相同，所以只用来排序，不排除候选；排除只看 <see cref="Clashes"/>。
+    /// </summary>
+    private (int Same, int Other, int Explained) contents;
+
+    /// <summary>当前候选缺少类初始化依据，只因单元类型相符才留下。</summary>
+    private bool unsettled;
 
     private sealed record FoldCandidate(
         MethodRef Instance,
@@ -65,7 +97,16 @@ public sealed partial class TypeOracle
         Sym? ReceiverSym,
         TypeRef? ReceiverType,
         bool ReceiverIsExact,
-        bool ReceiverIsThis);
+        bool ReceiverIsThis)
+    {
+        public (int Same, int Other, int Explained) Contents { get; init; }
+        /// <summary>内容证据：原样就是候选的类型为 2，说不清为 1，有别的类型为 0。</summary>
+        public int Content => Contents.Other > 0 ? 0 : Contents.Same > 0 ? 2 : 1;
+        /// <summary>缺少类初始化依据，只因单元类型相符才留下。</summary>
+        public bool Unsettled { get; init; }
+        /// <summary>寄存器里放着它的 MethodInfo。</summary>
+        public bool Indicated { get; init; }
+    }
 
     private static void Reject(Dictionary<string, int> counts, string reason, int count = 1)
     {
@@ -155,10 +196,13 @@ public sealed partial class TypeOracle
         }
         front.Sort(CompareStable);
         dominated.Sort(CompareStable);
-        var steps = new List<string>(2);
+        var steps = new List<string>(4);
+        FoldCandidate[] ranked = [.. front.Concat(dominated).OrderByDescending(c => c.Indicated).ThenByDescending(c => c.Content).ThenByDescending(c => c.Contents.Explained)];
+        if (ranked.Any(c => c.Indicated)) steps.Add("MethodInfo");
+        if (ranked.Any(c => c.Content != ranked[0].Content || c.Contents.Explained != ranked[0].Contents.Explained)) steps.Add("内容");
         if (dominated.Count > 0) steps.Add("形参贴合");
         if (front.Count > 1) steps.Add("程序集与token");
-        return ([.. front, .. dominated], string.Join(">", steps));
+        return (ranked, string.Join(">", steps));
     }
 
     // 纯别名：声明类型（含泛型实例）、静态性、泛型方法实参、形参与返回类型（含 ref/out/in）逐个相同，且都不可重写、对调用方都可访问。
@@ -214,12 +258,41 @@ public sealed partial class TypeOracle
     /// </summary>
     private CallBinding ResolveFoldedCall(Call call, CallShape shape, IReadOnlyList<Sym> inputs)
     {
+        // 核对途中会去求别的调用的目标，那时的内容证据另算。
+        var outer = (contents, unsettled);
+        try { return ResolveFoldedCandidates(call, shape, inputs); }
+        finally { (contents, unsettled) = outer; }
+    }
+
+    private CallBinding ResolveFoldedCandidates(Call call, CallShape shape, IReadOnlyList<Sym> inputs)
+    {
         var forms = shape.CandidateForms.Count > 0
             ? shape.CandidateForms
             : shape.Candidates.Select(c => (Method: c, Signature: shape.Signature, Problem: (string?)null)).ToArray();
 
+        coverings.Clear();
+        slotContents.Clear();
         var rejected = new Dictionary<string, int>();
-        if (TryResolveFoldedHiddenMethodInfo(call, shape, forms, inputs, out var hiddenBinding))
+        MethodRef? indicated = null;
+        var hasHidden = TryResolveFoldedHiddenMethodInfo(call, shape, forms, inputs, out var hiddenBinding);
+        // 各候选签名不同时，MethodInfo 也可能是刚被当数据用过的残值：别的候选同样说得通就一起比较，不单凭它认定。
+        if (hasHidden && shape.FormsDiffer && call.Resolved is null && hiddenBinding.Method is { } own && forms.Any(f => f.Method.Method != own.Method))
+        {
+            if (!CallShapes.PassesOwnMethodInfo(own)) hasHidden = false;
+            else if (forms.Any(f => f.Method.Method != own.Method && f.Signature is { } other && Fits(f.Method, other)))
+            {
+                hasHidden = false;
+                indicated = own;
+            }
+        }
+        bool Fits(MethodRef candidate, MachineSignature signature)
+        {
+            EnsureCallUseIndex();
+            var observed = CollectObservedReturnTypes(call, out var live, out var dereferenced);
+            return TryMatchFoldedCandidate(call, shape, candidate, signature, inputs, live, observed, dereferenced, CollectReturnReadWidths(call, pendingOnly: false), false,
+                out _, out _, out _, out _, out _, out _, out _);
+        }
+        if (hasHidden)
         {
             if (hiddenBinding.Method is { } named && Abi.Machine(named, out _) is { } signature)
             {
@@ -228,14 +301,10 @@ public sealed partial class TypeOracle
                 else if (named.Method.IsReferenceConstructor && (!CheckCandidateArguments(call, named, signature, inputs)
                     || ClassInitialization.TriggersOnCall(named, method, types.Model.Il2CppVersion) && !HasClassInitEvidence(call, named, signature, inputs)))
                     hiddenBinding = new CallBinding(null, "隐藏 MethodInfo 指名的构造与调用现场不符");
+                else if (shape.FormsDiffer && !CheckCandidateArguments(call, named, signature, inputs))
+                    hiddenBinding = new CallBinding(null, "隐藏 MethodInfo 指名的方法与实参类型不符");
                 else if (proofOnly)
                     hiddenBinding = ConstructorProof([named]);
-                else if (ValueConstructor(named))
-                {
-                    EnsureCallUseIndex();
-                    if (FilterConstructors(call, [named], inputs).Length == 0)
-                        hiddenBinding = new(null, "隐藏 MethodInfo 指名的构造与整值用途冲突");
-                }
             }
             var kept = hiddenBinding.Method is not null || hiddenBinding.ConstructorInputs.Count > 0 ? 1 : 0;
             Reject(rejected, kept == 0 ? hiddenBinding.Reason : "隐藏 MethodInfo 指名其他候选", forms.Count - kept);
@@ -261,6 +330,8 @@ public sealed partial class TypeOracle
         for (var index = 0; index < forms.Count; index++)
         {
             var (entry, candSig, _) = forms[index];
+            if (indicated is not null && entry.Method == indicated.Method) (entry, candSig) = (indicated, Abi.Machine(indicated, out _));
+            (contents, unsettled) = (default, false);
             if (candSig is null)
             {
                 Reject(rejected, "无机器签名");
@@ -283,7 +354,11 @@ public sealed partial class TypeOracle
                 var receiverIsExact = receiverSym is not null && SymTable.Resolve(receiverSym) is ResultSym { Site.Op.Kind: OpKind.NewObject };
                 var receiverIsThis = receiverSym is not null && !method.Method.IsStatic && !method.Method.Owner.IsValueType
                     && SymTable.Resolve(receiverSym) is ArgSym { Index: -1 };
-                surviving.Add(new(matched, index, receiverSym, receiverType, receiverIsExact, receiverIsThis));
+                surviving.Add(new(matched, index, receiverSym, receiverType, receiverIsExact, receiverIsThis)
+                {
+                    Contents = contents, Unsettled = unsettled,
+                    Indicated = indicated is not null && entry.Method == indicated.Method,
+                });
                 singleEvidence ??= evidence;
             }
         }
@@ -310,28 +385,22 @@ public sealed partial class TypeOracle
         }
         var ordered = DedupeByOrder(surviving);
         Reject(rejected, "代入后实例重复", surviving.Count - ordered.Length);
-        if (ordered.Any(c => ValueConstructor(c.Instance)))
+        // 构造结果原样流进已知类型的位置：声明类型相符的排前面。逐个字段搬进去的可能是另一种结构体，只在别的都分不出先后时用。
+        if (ordered.Length > 1 && ordered.Any(c => ValueConstructor(c.Instance)))
         {
-            var compatible = FilterConstructors(call, ordered.Select(c => c.Instance).ToArray(), inputs);
-            if (compatible.Length == 0)
-            {
-                RecordEliminated(layer1Eliminated, "构造复制", ordered.Select(c => c.Index));
-                Reject(rejected, "值类型构造与整值用途冲突", ordered.Length);
-                return new(null, "值类型构造与整值用途冲突")
+            var flows = ConstructedCopyTypes(call, [.. ordered.Select(c => c.Instance)], inputs).ToArray();
+            var whole = flows.Any(t => t.Whole);
+            if (flows.Where(t => t.Whole == whole).Select(t => t.Type).ToArray() is [var destination, ..] kinds && kinds.All(t => Interchangeable(t, destination)))
+                ordered = [.. ordered.Select(c => !ValueConstructor(c.Instance) ? c : c with
                 {
-                    Rejections = rejected,
-                    Layer1Eliminated = FreezeEliminated(layer1Eliminated),
-                };
-            }
-            if (compatible.Length != ordered.Length)
-            {
-                var allowed = compatible.ToHashSet(NativeBindings.MethodInstances);
-                var removedCopy = ordered.Where(c => !allowed.Contains(c.Instance)).Select(c => c.Index).ToArray();
-                RecordEliminated(layer1Eliminated, "构造复制", removedCopy);
-                Reject(rejected, "构造结果复制类型不符", removedCopy.Length);
-                ordered = ordered.Where(c => allowed.Contains(c.Instance)).ToArray();
-                singleEvidence = "构造结果原样流入已知类型的位置";
-            }
+                    Contents = (Interchangeable(c.Instance.DeclaringType, destination), whole) switch
+                    {
+                        (true, true) => c.Contents with { Same = c.Contents.Same + 1 },
+                        (false, true) => c.Contents with { Other = c.Contents.Other + 1 },
+                        (true, false) => c.Contents with { Explained = c.Contents.Explained + types.StorageBits(destination) },
+                        _ => c.Contents,
+                    },
+                })];
         }
 
         // 第一层规则 2：访问权限（含受保护成员对接收者类型的约束），全部被排空时保底不生效。
@@ -375,7 +444,8 @@ public sealed partial class TypeOracle
             }
         }
 
-        if (ordered.Length == 1)
+        // 只剩一个但内容是别的类型，或类初始化的依据不足：按它写出，仍算不唯一。
+        if (ordered is [{ Content: not 0, Unsettled: false }])
             return new CallBinding(ordered[0].Instance, singleEvidence ?? "调用现场与入口候选一致")
             {
                 SurvivingCandidates = [ordered[0].Instance],
@@ -385,10 +455,10 @@ public sealed partial class TypeOracle
                 Layer1Fallbacks = layer1Fallbacks.Count > 0 ? layer1Fallbacks : null,
             };
 
-        if (ordered.Length > 1)
+        if (ordered.Length > 0)
         {
             var (ranked, layer2Rule) = OrderLayer2(ordered);
-            var isPureAlias = ArePureAliases(ranked);
+            var isPureAlias = ranked.All(c => c is { Content: not 0, Unsettled: false }) && ArePureAliases(ranked);
             return new CallBinding(null, isPureAlias ? "折叠候选为纯别名（行为等价）" : "多个托管方法共用入口，调用现场未能区分")
             {
                 SurvivingCandidates = ranked.Select(c => c.Instance).ToArray(),
@@ -398,6 +468,7 @@ public sealed partial class TypeOracle
                 Layer1Eliminated = FreezeEliminated(layer1Eliminated),
                 Layer1Fallbacks = layer1Fallbacks.Count > 0 ? layer1Fallbacks : null,
                 Layer2Rule = layer2Rule,
+                Leads = ranked is [{ } first, .., { } last] && (first.Indicated && !last.Indicated || first.Content == 2 && ranked[1].Content < 2),
             };
         }
 
@@ -410,21 +481,11 @@ public sealed partial class TypeOracle
     private static bool ValueConstructor(MethodRef candidate) =>
         candidate.Method is { Name: ".ctor", IsStatic: false, Owner.IsValueType: true };
 
-    private MethodRef[] FilterConstructors(Call call, MethodRef[] candidates, IReadOnlyList<Sym> inputs)
-    {
-        DefinitionRef? required = null;
-        foreach (var expected in ConstructedCopyTypes(call, candidates, inputs))
-        {
-            if (required is not null && !TypeRefs.SameInstantiation(required, expected)) return [];
-            required = expected;
-        }
-        if (required is null) return candidates;
-        return candidates.Where(c => !ValueConstructor(c) || !NonOverlappingLayout(c.DeclaringType)
-            || TypeRefs.SameInstantiation(c.DeclaringType, required)).ToArray();
-    }
+    /// <summary>两个值类型是同一个，或一个只包着另一个（表示链上的两层）。</summary>
+    private bool Interchangeable(TypeRef a, TypeRef b) => SameOrInside(a, b) || Inside(b, a) is not null;
 
     // IL2CPP 对按值传递的结构体可能只复制栈上的位或把栈槽地址传给下一个调用。每条原样流入的路径独立约束构造类型。
-    private IEnumerable<DefinitionRef> ConstructedCopyTypes(Call call, MethodRef[] candidates, IReadOnlyList<Sym> inputs)
+    private IEnumerable<(DefinitionRef Type, bool Whole)> ConstructedCopyTypes(Call call, MethodRef[] candidates, IReadOnlyList<Sym> inputs)
     {
         var writes = call.Memory.Where(m => m.Write && m.Value == -1).ToArray();
         var promoted = writes is [var write] && WholeCell(write)
@@ -440,7 +501,7 @@ public sealed partial class TypeOracle
         if (promoted is not { } p)
         {
             foreach (var expected in UnpromotedFrameConstructedTypes(call, candidates, inputs))
-                yield return expected;
+                yield return (expected, true);
             yield break;
         }
 
@@ -451,7 +512,7 @@ public sealed partial class TypeOracle
             LocalKind.Result => ReturnType,
             _ => promotedCell.Space.Element,
         };
-        if (promotedCell.Start == 0 && Known(storageType, promotedCell.Size) is { } storage) yield return storage;
+        if (promotedCell.Start == 0 && Known(storageType, promotedCell.Size) is { } storage) yield return (storage, true);
 
         // 只沿等宽 SSA 复制与整槽取址传递身份。重解释即使在符号化后仍是同一段位，也不能据此认定类型。
         var pending = new Stack<Variable>();
@@ -484,13 +545,10 @@ public sealed partial class TypeOracle
                         pending.Push(copy.Target);
                         break;
                     case Store store when Whole(store.Value):
-                        if (Locate(values.Operands(store)[0], promotedOutput.Width) is { } place
-                            && Known(place.Type, promotedCell.Size) is { } field && place.Path.All(f =>
-                                !f.Field.Owner.IsValueType || NonOverlappingLayout(f.DeclaringType)))
-                            yield return field;
+                        if (Locate(values.Operands(store)[0], promotedOutput.Width) is { } place && Destination(place) is { } field) yield return (field, true);
                         break;
                     case Return ret when Whole(ret.Value) || ret.Pieces is [{ Offset: 0 } piece] && Whole(piece.Value):
-                        if (Known(ReturnType, promotedCell.Size) is { } returned) yield return returned;
+                        if (Known(ReturnType, promotedCell.Size) is { } returned) yield return (returned, true);
                         break;
                     case Call { Op: { } op } runtime when shapes(runtime).IsRuntime && runtime.Memory.Any(m => !m.Write):
                         // 装箱等操作由运行时合同给出指针所指的完整类型和逻辑值编号。
@@ -498,7 +556,7 @@ public sealed partial class TypeOracle
                         foreach (var input in RuntimeOps.Of(op.Kind)?.Inputs?.Invoke(runtime, runtimeInputs, this) ?? [])
                             if (input.Kind == RuntimeInputKind.Pointee && input.Low == 0
                                 && (input.Width == 0 || input.Width == promotedOutput.Width) && ReadsWhole(runtime, input.Pointee)
-                                && Known(input.Type, promotedCell.Size) is { } pointee) yield return pointee;
+                                && Known(input.Type, promotedCell.Size) is { } pointee) yield return (pointee, true);
                         break;
                     case Call other when !ReferenceEquals(other, call):
                         if (shapes(other) is not { IsFolded: false, Signature: { } signature } shape
@@ -522,19 +580,56 @@ public sealed partial class TypeOracle
                                 || !Whole(other.Arguments[slot])) continue;
                             var rawType = ArgumentType(other, callee, argument.Index);
                             if (argument.Transfer == Transfer.Reference && rawType is ByRefRef byRef) rawType = byRef.Element;
-                            if (Known(rawType, promotedCell.Size) is { } expected) yield return expected;
+                            if (Known(rawType, promotedCell.Size) is { } expected) yield return (expected, true);
                         }
                         break;
                 }
             }
         }
 
+        // 大结构体按段搬进同一个位置：各段恰好铺满它、合起来就是整个值时，与一次整值写入相同。
+        // 每一段都由完整的字段组成时，也可能是逐个字段抄进另一种结构体，不算整值写入。
+        foreach (var store in PartialStores(promotedOutput))
+            if (StoreGroupOf(store) is { } group && ReferenceEquals(group.Members[0], store) && ReferenceEquals(SymTable.Resolve(group.Value), promotedOutput)
+                && Destination(group.Target) is { } moved) yield return (moved, group.Members.Any(m => values.Operands(m)[1] is SliceSym part
+                    && types.Fields(moved).Any(f => Inner(f, part.Low) || Inner(f, part.Low + part.Width))));
+        static bool Inner(ValueProjection field, int bit) => field.Bit < bit && bit < field.Bit + field.Width;
+
+        // 写入位置的类型能作证：由字段、签名或分配点给出，不是从用途推断的栈槽；同一段字节也没有别的解释。
+        DefinitionRef? Destination(Location place) => place.Path.All(Separate) && (place.Kind != LocationKind.Local
+            || place.Base is LocalSym { Space: { Element: not null } or { Kind: LocalKind.Argument } }) ? Known(place.Type, promotedCell.Size) : null;
+        bool Separate(FieldRef field)
+        {
+            if (field.Field.Owner.IsValueType) return NonOverlappingLayout(field.DeclaringType);
+            if (field.DeclaringType is not DefinitionRef owner || types.Layouts.Of(owner)?.Fields is not { } slots || slots.FirstOrDefault(s => s.Field == field.Field) is not { Field: not null } own) return true;
+            int End(TypeRef type, int offset) => offset + types.StorageBits(type) / 8;
+            return !slots.Any(s => s.Field != own.Field && s.Offset < End(own.Type, own.Offset) && own.Offset < End(s.Type, s.Offset));
+        }
         DefinitionRef? Known(TypeRef? type, int expectedSize) => type is DefinitionRef definition && types.Kind(type) == TypeKind.Struct
             && types.Size(type) == expectedSize && NonOverlappingLayout(type) ? definition : null;
 
         static bool WholeCell(CellAccess access) => access.ValueBit == 0 && access.CellBit == 0
             && access.Width == access.ValueWidth && access.Width == access.Cell.Width;
     }
+
+    /// <summary>把 whole 的一段写进内存的各条语句。</summary>
+    private IReadOnlyList<Store> PartialStores(Sym whole)
+    {
+        if (partialStores is null)
+        {
+            partialStores = [];
+            foreach (var store in values.Function.Blocks.SelectMany(b => b.Statements).OfType<Store>())
+                if (values.Operands(store) is [_, SliceSym part, ..])
+                {
+                    var source = SymTable.Resolve(part.Base);
+                    if (!partialStores.TryGetValue(source, out var stores)) partialStores[source] = stores = [];
+                    stores.Add(store);
+                }
+        }
+        return partialStores.GetValueOrDefault(whole) ?? [];
+    }
+
+    private Dictionary<Sym, List<Store>>? partialStores;
 
     // 针对没有提升的局部帧槽：仅在同一基本块内、整槽等宽且无重叠写或重解释时，从后继已知调用的参数类型推断构造类型。
     private IEnumerable<DefinitionRef> UnpromotedFrameConstructedTypes(Call call, MethodRef[] candidates, IReadOnlyList<Sym> inputs)
@@ -880,7 +975,8 @@ public sealed partial class TypeOracle
             if (receiverSym is not null && call.Op?.Kind != OpKind.CallDelegate)
             {
                 receiverType = self.Transfer == Transfer.Reference
-                    ? (TypeOf(receiverSym) ?? (Locate(receiverSym, -1) is { } refPlace ? new ByRefRef(refPlace.Type) : null))
+                    ? (PlaceOf(receiverSym, entry.DeclaringType) is { } inner ? new ByRefRef(inner)
+                        : TypeOf(receiverSym) ?? (Locate(receiverSym, -1) is { } refPlace ? new ByRefRef(refPlace.Type) : null))
                     : Defined(receiverSym);
                 if (receiverType is ByRefRef byRef) receiverType = byRef.Element;
             }
@@ -900,6 +996,12 @@ public sealed partial class TypeOracle
             ? values.CapturedInput(call, a.Pieces[0].Register, a.Pieces[0].Width, inputs) : null).ToArray();
         target = BindPlaceholders(target, candArgs);
 
+        // 入口只登记共享实例，实际调用的可能是共用它的另一个实例：类型实参不能由接收者定下时，只有 MethodInfo 说得清。
+        // 能取到确定值的在此之前已经指名；被调方不读它时，各实例的行为相同。
+        if (allSameDefinition && candSig.MethodInfo is { } own && (owner is null || entry.Method.GenericParameters.Count > 0)
+            && (own.Register.Bank == Bank.Stack || !IsRegisterUnused(shape, own.Register)))
+            { rejection = "MethodInfo 来历不明，分不出是哪个实例"; return false; }
+
         if (owner is not null && !shape.ProvesInstance(target)) { rejection = "接收者实例与入口不符"; return false; }
 
         var validated = ValidateManagedTarget(target, owner is not null ? "接收者与入口共同确定声明类型" : "调用现场与入口候选一致");
@@ -915,12 +1017,21 @@ public sealed partial class TypeOracle
         if (!CheckConstructorEligibility(call, target, candSig, inputs, out proofOnly))
             { rejection = "对象构造状态不符"; return false; }
 
+        var addressed = receiverSym;
         // 5. 触发类初始化时，调用方必须存在严格支配当前调用点的初始化依据，不带保底。
-        if (ClassInitialization.TriggersOnCall(target, method, types.Model.Il2CppVersion) && !HasClassInitEvidence(call, target, candSig, inputs))
-            { rejection = "缺少类初始化依据"; return false; }
+        // 值类型实例方法的调用点插不插检查随生成器版本而变，接收者的类型已经确定时不拿没有检查当反证。
+        // 确定要看落点的字段，或这次调用时槽里整个写入的值；只有整个方法共用的单元类型作证时说不准，留着它但不算唯一。
+        bool Settled(TypeRef declaring) => addressed is not null && (PlaceOf(addressed, declaring) is { } place ? TypeRefs.SameInstantiation(place, declaring)
+            : SymTable.Resolve(addressed) is LocalSym slot && types.Size(declaring) is > 0 and var size && WholeContent(call, slot, size) is { } content && TypeRefs.SameInstantiation(content, declaring));
+        var onValue = target.Method is { IsStatic: false, Owner.IsValueType: true, Name: not ".ctor" };
+        if (ClassInitialization.TriggersOnCall(target, method, types.Model.Il2CppVersion) && !(onValue && Settled(target.DeclaringType)) && !HasClassInitEvidence(call, target, candSig, inputs))
+        {
+            if (!onValue || receiverType is null || !TypeRefs.SameInstantiation(receiverType, target.DeclaringType)) { rejection = "缺少类初始化依据"; return false; }
+            unsettled = true;
+        }
 
         // 6. 逐个核对接收者与各实参类型相容性
-        if (!CheckCandidateArguments(call, target, candSig, inputs))
+        if (!CheckCandidateArguments(call, target, candSig, inputs, observedResultTypes.Any(u => u.Buffered)))
             { rejection = "接收者或实参类型不符"; return false; }
 
         rejection = "";
@@ -1054,7 +1165,8 @@ public sealed partial class TypeOracle
         if (!IsDefinedAtCall(sym, entryResidue: true)) return false;
         sym = SymTable.Resolve(sym);
 
-        if (sym is ConstSym c) return c.Value == 0;
+        // 泛型实例的调用总是传它自己的 MethodInfo，被调方要读它时不会是空；委托的构造由运行时实现，不传。
+        if (sym is ConstSym c) return c.Value == 0 && (unusedByCallee || candidate.TypeArguments.Count + candidate.MethodArguments.Count == 0 || DelegateFacts.IsRuntimeMethod(candidate.Method));
         if (sym is ArgSym or LocalSym or ResultSym { Site.Op.Kind: OpKind.NewObject }) return false;
 
         if (sym is EntitySym e)
@@ -1255,7 +1367,8 @@ public sealed partial class TypeOracle
         return cap is not null && match(SymTable.Resolve(values.Syms.Slice(cap, 0, Abi.DataLayout.PointerBits)));
     }
 
-    private bool CheckCandidateArguments(Call call, MethodRef candidate, MachineSignature candSig, IReadOnlyList<Sym> inputs)
+    /// <param name="resultTaken">结果已经从返回的指针取走：缓冲区只是临时槽。</param>
+    private bool CheckCandidateArguments(Call call, MethodRef candidate, MachineSignature candSig, IReadOnlyList<Sym> inputs, bool resultTaken = false)
     {
         foreach (var arg in candSig.Arguments)
         {
@@ -1270,7 +1383,10 @@ public sealed partial class TypeOracle
                     var captured = values.CapturedInput(call, ptrReg, Abi.DataLayout.PointerBits, inputs);
                     if (captured is null) return false;
                     var addrSym = SymTable.Resolve(values.Syms.Slice(captured, 0, Abi.DataLayout.PointerBits));
-                    if (!IsReferenceArgCompatible(addrSym, element)) return false;
+                    // 构造的 this 与 out 实参由被调方写入，调用前可以没有内容。
+                    var written = arg.Index < 0 ? candidate.Method.Name == ".ctor"
+                        : (candidate.Method.Parameters[arg.Index].Attributes & (ParameterAttributes.Out | ParameterAttributes.In)) == ParameterAttributes.Out;
+                    if (!IsAddressArgCompatible(call, addrSym, element, -1, written)) return false;
                 }
                 continue;
             }
@@ -1282,7 +1398,7 @@ public sealed partial class TypeOracle
                     var captured = values.CapturedInput(call, ptrReg, Abi.DataLayout.PointerBits, inputs);
                     if (captured is null) return false;
                     var addrSym = SymTable.Resolve(values.Syms.Slice(captured, 0, Abi.DataLayout.PointerBits));
-                    if (!IsCopyArgCompatible(addrSym, expected, arg.Size)) return false;
+                    if (!IsAddressArgCompatible(call, addrSym, expected, arg.Size > 0 ? arg.Size * 8 : -1, written: false)) return false;
                 }
                 continue;
             }
@@ -1307,73 +1423,400 @@ public sealed partial class TypeOracle
             if (captured is null) return false;
             var addrSym = SymTable.Resolve(values.Syms.Slice(captured, 0, Abi.DataLayout.PointerBits));
             var retType = candidate.Concrete(candidate.Method.ReturnType);
-            if (!IsCopyArgCompatible(addrSym, retType, retBuf.Size)) return false;
+            // 编译器把同一个栈槽轮流用作多次调用的结果缓冲区。结果经返回的指针取走时，槽在别处放过别的类型不是反证。
+            if (!(resultTaken && addrSym is LocalSym { Space.Kind: LocalKind.Frame }) && !IsAddressArgCompatible(null, addrSym, retType, retBuf.Size > 0 ? retBuf.Size * 8 : -1, written: true)) return false;
         }
 
         return true;
     }
 
-    private bool IsReferenceArgCompatible(Sym addrSym, TypeRef expectedElement)
+    /// <summary>
+    /// 地址 address 能否交给要 expected 的形参。地址本身要说得通；所指的类型不同只记作内容证据，Unsafe.As、固定缓冲区和整块复制都不留下机器码。
+    /// </summary>
+    /// <param name="call">读取这段内存的调用；地址是结果缓冲区时为 null，调用前的内容与它无关。</param>
+    /// <param name="bits">所指内存的位宽，不明时为 -1。</param>
+    /// <param name="written">这段内存由被调方写入，调用前可以没有内容。</param>
+    private bool IsAddressArgCompatible(Call? call, Sym address, TypeRef expected, int bits, bool written)
     {
-        if (addrSym is ConstSym) return false;
-        if (addrSym is EntitySym e && e.Symbol.Kind is not (SymbolKind.StaticFields or SymbolKind.ThreadStaticFields))
+        if (address is ConstSym) return false;
+        if (address is EntitySym e && e.Symbol.Kind is not (SymbolKind.StaticFields or SymbolKind.ThreadStaticFields))
             return false;
+        if (address is LocalSym local) return HoldsAtCall(call, local, expected, written);
 
-        if (addrSym is LocalSym local)
+        if (PlaceOf(address, expected) is { } field) return Holds(field, 0, expected);
+        // 地址是引用加上常量偏移，落在所引用的值中间。
+        if (address is OpSym && Decompose(address) is (var root, not 0 and var offset, null, _)
+            && Defined(root) is ByRefRef { Element: var element } && types.Size(element) is > 0 and var size && offset % size != 0)
+            return Holds(element, (offset % size + size) % size, expected);
+
+        var actual = Defined(address);
+        if (actual is ByRefRef { Element: var referent }) return Holds(referent, 0, expected);
+        if (actual is PointerRef { Element: var pointee }) return ManagedTypes.IsVoid(pointee) || Holds(pointee, 0, expected);
+        if (actual is not null && ManagedTypes.IsReferenceType(actual)) return false;
+        if (Locate(address, bits) is { } located) return Holds(located.Type, 0, expected);
+        return !(actual is not null && address is ArgSym or ReadSym or ResultSym or OutSym
+            && types.Kind(actual) is TypeKind.Int or TypeKind.Bool or TypeKind.Float or TypeKind.Double or TypeKind.Struct);
+    }
+
+    /// <summary>
+    /// 所指的内存放着 held，从它的第 at 字节起按 expected 使用：记下是否相符，只有硬冲突时不成立。
+    /// 类型参数的值只能经约束调用，被调方是哪个类型的方法由实例决定，具体类型的候选都不成立。
+    /// </summary>
+    private bool Holds(TypeRef held, long at, TypeRef expected)
+    {
+        if (Leaves(held).Any(l => l.Bit <= at * 8 && at * 8 < l.Bit + Math.Max(8, l.Width) && l.Type is GenericParameterRef && !TypeRefs.SameInstantiation(l.Type, expected)) && !Nested(held, at, expected) && !TypeRefs.SameInstantiation(held, expected)) return false;
+        Note(held, at, expected);
+        return !Clashes(held, (int)at * 8, expected);
+    }
+
+    /// <summary>
+    /// 对外层结构体的第一个字段调用时地址与外层相同，只包着一个字段的结构体与字段本身也分不开，这两种都说不清是哪一层；
+    /// 枚举就是它的底层整数，同样说得通。
+    /// </summary>
+    private void Note(TypeRef held, long at, TypeRef expected)
+    {
+        if (at == 0 && TypeRefs.SameInstantiation(held, expected)) contents = contents with { Same = contents.Same + 1, Explained = contents.Explained + Math.Max(0, types.StorageBits(expected)) };
+        else if (!(at == 0 && (Interchangeable(held, expected) || SameValue(held, expected)) || Nested(held, at, expected))) contents = contents with { Other = contents.Other + 1 };
+    }
+
+    /// <summary>
+    /// 唯一能排除候选的内容证据：同一段字节一边是对象引用，另一边是整数、浮点数或布尔值。
+    /// 指针、IntPtr 与 ref 之间、它们与引用之间的转换都没有机器码，不算冲突；其余类型不同也不算。
+    /// </summary>
+    private bool Clashes(TypeRef held, int bit, TypeRef expected) =>
+        Leaves(expected).Any(leaf => Leaves(held).Any(part => leaf.Bit + bit < part.Bit + part.Width && part.Bit < leaf.Bit + bit + leaf.Width && Opposed(part.Type, leaf.Type)));
+
+    private bool Opposed(TypeRef a, TypeRef b)
+    {
+        bool Scalar(TypeRef type) => types.Kind(type) is TypeKind.Int or TypeKind.Bool or TypeKind.Float or TypeKind.Double;
+        return ManagedTypes.IsReferenceType(a) && Scalar(b) || Scalar(a) && ManagedTypes.IsReferenceType(b);
+    }
+
+    /// <summary>值里不再细分的一段；Owner 是直接含有它的结构体。</summary>
+    private readonly record struct ValueLeaf(int Bit, int Width, TypeRef Type, DefinitionRef? Owner);
+
+    private IEnumerable<ValueLeaf> Leaves(TypeRef type) => type is DefinitionRef structure && types.Kind(type) == TypeKind.Struct
+        ? types.Projections(structure).Select(p => new ValueLeaf(p.Bit, p.Width, p.Type, p.Path[^1].DeclaringType as DefinitionRef)) : [new(0, types.StorageBits(type), type, null)];
+
+    /// <summary>
+    /// 栈槽在这次调用时放着的值能否是 expected。同一个槽可以先后放不同类型的值，来源的类型也不等于变量的类型，所以只有硬冲突算不能；其余只记作内容证据：
+    /// 调用点处的内容有完整类型时以它为准，否则看整个方法共用的单元类型；单元也没有类型时逐个字段看写入的值像不像这个字段。
+    /// </summary>
+    private bool HoldsAtCall(Call? call, LocalSym slot, TypeRef expected, bool written)
+    {
+        var cell = memory.Find(slot.Space, slot.Offset, 1);
+        var cellType = cell is null ? null : CellType(cell);
+        if (written || call is null || types.StorageBits(expected) is not (> 0 and var width) || width % 8 != 0)
         {
-            var cell = memory.Find(local.Space, local.Offset, 1);
-            if (cell is not null && CellType(cell) is { } cellType)
-                return SameOrInside(cellType, expectedElement);
+            if (cellType is not null) Note(cellType, slot.Offset - cell!.Start, expected);
             return true;
         }
+        var whole = types.Kind(expected) == TypeKind.Struct ? WholeContent(call, slot, width / 8) : null;
+        if (whole is not null) Note(whole, 0, expected);
+        else if (cellType is not null) Note(cellType, slot.Offset - cell!.Start, expected);
 
-        var actual = Defined(addrSym);
-        if (actual is ByRefRef actualByRef)
-            return SameOrInside(actualByRef.Element, expectedElement);
-        if (actual is PointerRef actualPtr)
-            return ManagedTypes.IsVoid(actualPtr.Element) || SameOrInside(actualPtr.Element, expectedElement);
-        if (actual is not null && ManagedTypes.IsReferenceType(actual))
-            return false;
-
-        if (Locate(addrSym, -1) is { } place)
-            return SameOrInside(place.Type, expectedElement);
-
-        if (actual is not null && addrSym is ArgSym or ReadSym or ResultSym or OutSym
-            && types.Kind(actual) is TypeKind.Int or TypeKind.Bool or TypeKind.Float or TypeKind.Double or TypeKind.Struct)
-            return false;
-
+        var parts = SlotContent(call, slot, width / 8);
+        var unlike = new List<ValueLeaf>();
+        var alike = new List<ValueLeaf>();
+        foreach (var leaf in Leaves(expected))
+        {
+            var writes = parts.Where(p => p.Bit < leaf.Bit + leaf.Width && leaf.Bit < p.Bit + p.Width).ToArray();
+            if (writes.Length == 0) unlike.Add(leaf);
+            // 一个字段分几段写入时不逐段比较类型。
+            if (writes is not [var part] || part.Bit > leaf.Bit || part.Bit + part.Width < leaf.Bit + leaf.Width) continue;
+            var low = part.Low + leaf.Bit - part.Bit;
+            if (part.Value is null)
+            {
+                if (part.Type is null) continue;
+                if (Clashes(part.Type, low, leaf.Type)) return false;
+                (MatchesAt(part.Type, low, leaf.Type) ? alike : unlike).Add(leaf);
+                continue;
+            }
+            var stored = SymTable.Resolve(values.Syms.Slice(part.Value, low, leaf.Width));
+            if (Held(stored is SliceSym { Width: < 64 } slice ? slice.Base : stored) is { } held && Opposed(held, leaf.Type)) return false;
+            if (Resembles(stored, leaf) is { } like) (like ? alike : unlike).Add(leaf);
+        }
+        // 联合体里几个字段共用一段字节，有一个说得通就行。
+        var strange = unlike.Any(u => !alike.Any(a => a.Bit < u.Bit + u.Width && u.Bit < a.Bit + a.Width));
+        if (whole is null && cellType is null) contents = contents with { Other = contents.Other + (strange ? 1 : 0), Explained = contents.Explained + alike.Sum(a => a.Width) };
         return true;
     }
 
-    private bool IsCopyArgCompatible(Sym addrSym, TypeRef expectedType, int expectedBytes)
+    /// <summary>写入的值本身是什么类型；只包着一个字段的结构体看里面那个字段。常量与来历不明的值没有类型。</summary>
+    private TypeRef? Held(Sym value) => SymTable.Resolve(value) is var resolved && resolved is EntitySym { Symbol.Kind: SymbolKind.String } ? types.String
+        : resolved is ConstSym or LocalSym or EntitySym ? null : Defined(resolved) is { } type ? types.Kind(type) == TypeKind.Struct ? Innermost(type).Type : type : null;
+
+    /// <summary>写入的值像不像这个字段；说不清时为 null。</summary>
+    private bool? Resembles(Sym stored, ValueLeaf leaf)
     {
-        if (addrSym is ConstSym) return false;
-        if (addrSym is EntitySym e && e.Symbol.Kind is not (SymbolKind.StaticFields or SymbolKind.ThreadStaticFields))
-            return false;
+        if (!IsDefinedAtCall(stored)) return false;
+        // 引用存进 ByReference<T>：字段声明成 IntPtr，放的是 ref T。
+        if (Defined(stored) is ByRefRef { Element: var referent } && leaf.Owner is { Definition: { Namespace: "System" } wrapper, Arguments: [var element] }
+            && wrapper.Name.StartsWith("ByReference", StringComparison.Ordinal)) return SameOrInside(referent, element);
+        // 指针、IntPtr、ref 与同宽整数互转没有机器码；两个引用类型之间，合流之后只剩公共的基类。
+        bool Word(TypeRef type) => type is ByRefRef or PointerRef || types.Kind(type) is TypeKind.Pointer || types.Kind(type) == TypeKind.Int && types.Bits(type) == 64;
+        if (stored is LocalSym) return Word(leaf.Type) ? null : false;
+        if (Held(stored) is not { } held) return stored is ConstSym { Value: not 0 } && ManagedTypes.IsReferenceType(leaf.Type) ? false : null;
+        if (Word(held) && Word(leaf.Type) || ManagedTypes.IsReferenceType(held) && (Word(leaf.Type) || ManagedTypes.IsReferenceType(leaf.Type) && types.IsAssignable(leaf.Type, held)))
+            return TypeRefs.SameInstantiation(held, leaf.Type) ? true : null;
+        return AreValueTypesCompatible(held, leaf.Type, allowStructScalarCoercion: true);
+    }
 
-        if (addrSym is LocalSym local)
+    /// <summary>同一个类型，或枚举与它的底层整数。</summary>
+    internal static bool SameValue(TypeRef a, TypeRef b) => TypeRefs.SameInstantiation(ManagedTypes.Underlying(a), ManagedTypes.Underlying(b));
+
+    /// <summary>outer 的第 at 字节处沿嵌套的结构体字段能走到类型为 inner 的字段。</summary>
+    private bool Nested(TypeRef outer, long at, TypeRef inner)
+    {
+        if (at < 0 || outer is not DefinitionRef structure || types.Kind(outer) != TypeKind.Struct) return false;
+        foreach (var field in types.Fields(structure))
+            if (field.Bit <= at * 8 && at * 8 < field.Bit + Math.Max(8, field.Width))
+                if (field.Bit == at * 8 && SameValue(field.Type, inner) || Nested(field.Type, at - field.Bit / 8, inner)) return true;
+        return false;
+    }
+
+    /// <summary>
+    /// 调用时从 slot 开始的完整结构体值的类型。整个值一次写入时就是那个值的类型；分几段从同一个结构体复制过来时，按来源处的结构体认定。
+    /// 值可以比 bytes 大：槽里放着整个结构体，被调方只按它开头的一部分使用。
+    /// </summary>
+    private DefinitionRef? WholeContent(Call call, LocalSym slot, int bytes)
+    {
+        DefinitionRef? Covering(int size) => coverings.TryGetValue((call, slot, size), out var known) ? known : coverings[(call, slot, size)] = Copied(size);
+        DefinitionRef? Copied(int size)
         {
-            var cell = memory.Find(local.Space, local.Offset, 1);
-            if (cell is not null && CellType(cell) is { } cellType)
-                return SameOrInside(cellType, expectedType);
-            return true;
+            var parts = SlotContent(call, slot, size).OrderBy(p => p.Bit).ToArray();
+            if (parts is [{ Low: 0, Type: DefinitionRef single } only] && only.Width == size * 8 && types.Kind(single) == TypeKind.Struct && types.Size(single) == size) return single;
+            return parts.Length > 1 && parts.All(p => p.Value is not null)
+                && TypeOf(values.Syms.Concat(parts.Select(p => values.Syms.Slice(p.Value!, p.Low, p.Width)))) is DefinitionRef copied
+                && types.Kind(copied) == TypeKind.Struct && types.Size(copied) == size ? copied : null;
         }
+        // 候选里有更大的结构体时，槽里可能是那样一个完整的值，bytes 只是它的开头。
+        foreach (var larger in shapes(call).CandidateForms.SelectMany(f => StructSizes(f.Method)).Where(s => s > bytes).Distinct().OrderDescending())
+            if (Covering(larger) is { } covering) return covering;
+        return Covering(bytes);
+    }
 
-        var actual = Defined(addrSym);
-        if (actual is ByRefRef actualByRef)
-            return SameOrInside(actualByRef.Element, expectedType);
-        if (actual is PointerRef actualPtr)
-            return ManagedTypes.IsVoid(actualPtr.Element) || TypeRefs.SameInstantiation(actualPtr.Element, expectedType);
-        if (actual is not null && ManagedTypes.IsReferenceType(actual))
-            return false;
-        if (actual is not null && addrSym is ArgSym or ReadSym or ResultSym or OutSym
-            && types.Kind(actual) is TypeKind.Int or TypeKind.Bool or TypeKind.Float or TypeKind.Double or TypeKind.Struct)
-            return false;
+    /// <summary>核对一次调用的各候选时共用的结果；类型求解会推进，换一次调用就清空。</summary>
+    private readonly Dictionary<(Call Call, LocalSym Slot, int Size), DefinitionRef?> coverings = [];
+    private readonly Dictionary<(Call Call, LocalSym Slot, int Size), List<SlotPart>> slotContents = [];
 
-        if (Locate(addrSym, expectedBytes > 0 ? expectedBytes * 8 : -1) is { } place)
-            return SameOrInside(place.Type, expectedType);
+    private IEnumerable<int> StructSizes(MethodRef candidate) => candidate.Method.Parameters.Select(p => candidate.Concrete(p.Type)).Append(candidate.DeclaringType)
+        .Where(t => types.Kind(t) == TypeKind.Struct).Select(t => types.Size(t));
 
-        return true;
+    /// <summary>栈槽第 Bit 位起的 Width 位来自 Value（类型为 Type）的第 Low 位起；Value 与 Type 都为 null 时写过但内容不明。</summary>
+    private sealed record SlotPart(int Bit, int Width, Sym? Value, TypeRef? Type, int Low);
+
+    /// <summary>
+    /// 调用时栈槽 [slot, slot + bytes) 的内容，按最后写入的各段给出；到达这里之前都没有写过的部分不在结果里。
+    /// 值只沿唯一前驱往回找：到了合流处或落地块，前面可能写过的部分算内容不明；遇到可能改写它的语句，剩下的部分都算内容不明。
+    /// </summary>
+    private List<SlotPart> SlotContent(Call call, LocalSym slot, int bytes) =>
+        slotContents.TryGetValue((call, slot, bytes), out var known) ? known : slotContents[(call, slot, bytes)] = TraceSlot(call, slot, bytes);
+
+    private List<SlotPart> TraceSlot(Call call, LocalSym slot, int bytes)
+    {
+        var found = new List<SlotPart>();
+        var open = new List<(int From, int To)> { (0, bytes * 8) };
+        void Cover(int bit, int width, Sym? value, TypeRef? type)
+        {
+            var rest = new List<(int, int)>();
+            foreach (var (from, to) in open)
+            {
+                var (low, high) = (Math.Max(from, bit), Math.Min(to, bit + width));
+                if (low >= high) { rest.Add((from, to)); continue; }
+                found.Add(new(low, high - low, value, type, low - bit));
+                if (from < low) rest.Add((from, low));
+                if (high < to) rest.Add((high, to));
+            }
+            open = rest;
+        }
+        void Unknown() => Cover(0, bytes * 8, null, null);
+        // 已提升的单元随调用给出内容；一个结构体可能分在几个单元里。
+        if (memory.Find(slot.Space, slot.Offset, 1) is { Promoted: true })
+        {
+            foreach (var cell in memory.Cells.Where(c => c.Promoted && c.Space == slot.Space && c.Start < slot.Offset + bytes && slot.Offset < c.End))
+                if (call.ArgumentIndex(cell.Storage) is >= 0 and var at && values.Arguments(call)[at] is var held)
+                    Cover((int)(cell.Start - slot.Offset) * 8, held.Width, held, TypeOf(held));
+            Unknown();
+            return found;
+        }
+        int? Bit(Sym address) => Decompose(address) is (LocalSym root, var offset, null, _) && root.Space == slot.Space ? (int)(root.Offset + offset - slot.Offset) * 8 : null;
+        // 槽的后一部分可能单独成了一个已提升的单元，写入它就是给这个单元的新版本赋值。这次调用没有带上它时，赋值可能已经当成死代码删去。
+        Cell? Part(Define define) => memory.Of(define.Target.Storage) is { Promoted: true } part && part.Space == slot.Space ? part : null;
+        void Assign(Define define, Sym? value)
+        {
+            if (Part(define) is { } part) Cover((int)(part.Start - slot.Offset) * 8, define.Target.Width, value, value is null ? null : TypeOf(value));
+        }
+        // 一条语句写入的部分。exact 为 false 时只记下可能写过，不认内容。
+        void Visit(Stmt statement, bool exact)
+        {
+            switch (statement)
+            {
+                case Store store when values.Operands(store) is [var target, var stored, ..]:
+                    if (Bit(target) is { } bit) Cover(bit, stored.Width, exact ? stored : null, exact ? TypeOf(stored) : null);
+                    // 同一帧内下标未知的写入、来历不明的地址都可能落在槽里；写到对象里的不会。
+                    else if (SymTable.Resolve(Decompose(target).Root) is var root
+                        && (root is LocalSym same ? same.Space == slot.Space : TypeOf(root) is not { } owner || !ManagedTypes.IsReferenceType(owner))) Unknown();
+                    break;
+                case Define define:
+                    Assign(define, exact ? values.Of(define.Target) : null);
+                    break;
+                case OrderedAccess:
+                    Unknown();
+                    break;
+                case Call other:
+                    // 地址流到寄存器实参以外的地方之后，任何调用都可能经它写入。
+                    if (Leaked(other, slot, bytes)) { Unknown(); break; }
+                    // 结果缓冲区的内容就是返回值；按 ref T 交给已知的方法之后，那里仍是一个 T。其余拿到槽的地址或它前面地址的调用都可能写入。
+                    var arguments = values.Arguments(other);
+                    var known = new List<Sym>();
+                    if (Callee(other) is { } callee && (shapes(other).Signature ?? Abi.Machine(callee, out _)) is { } signature)
+                        foreach (var place in signature.Indirections)
+                            if (PointerStorage(place) is { } register && values.CapturedInput(other, register, Abi.DataLayout.PointerBits, arguments) is { } pointer && Bit(pointer) is { } start)
+                            {
+                                var type = place.Transfer == Transfer.ResultBuffer ? callee.Concrete(callee.Method.ReturnType) : ArgumentType(other, callee, place.Index);
+                                if (type is ByRefRef { Element: var element }) type = element;
+                                if (place.Size <= 0 || !WritesOnly(callee, place)) continue;
+                                Cover(start, place.Size * 8, null, exact ? type : null);
+                                known.Add(SymTable.Resolve(pointer));
+                            }
+                    if (arguments.Any(a => Bit(a) < bytes * 8 && !known.Contains(SymTable.Resolve(a)))) Unknown();
+                    break;
+            }
+        }
+        var removed = values.Function.Dead.Where(d => Part(d.Define) is not null).ToArray();
+        // 所在的块已经并入别处时，不知道它排在哪里，那个单元的内容不明。
+        foreach (var (from, define) in removed)
+            if (!values.Function.Blocks.Contains(from)) Assign(define, null);
+        var block = values.BlockOf(call);
+        var index = block.Statements.IndexOf(call);
+        var visited = new HashSet<Block>(ReferenceEqualityComparer.Instance);
+        while (visited.Add(block))
+        {
+            // 删去的赋值只记着机器地址。拆分、复制过的块内地址不单调，插不回原来的位置，它写过的单元内容不明。
+            var here = removed.Where(d => d.Block == block).Select(d => d.Define).ToArray();
+            if (here.Length > 0 && block.Statements.Zip(block.Statements.Skip(1)).Any(p => p.First.Address > p.Second.Address))
+            {
+                foreach (var define in here) Assign(define, null);
+                here = [];
+            }
+            var dead = new Stack<Define>(here.Where(d => index == block.Statements.Count || d.Address < block.Statements[index].Address).OrderBy(d => d.Address));
+            for (var i = index - 1; i >= 0 && open.Count > 0; i--)
+            {
+                while (dead.TryPeek(out var later) && later.Address >= block.Statements[i].Address)
+                    // 与另一条可能写槽的语句同一地址时，先后不明。
+                    Assign(dead.Pop(), later.Address == block.Statements[i].Address && block.Statements[i] is Store or Call or OrderedAccess ? null : values.OfRemoved(later.Target));
+                Visit(block.Statements[i], exact: true);
+            }
+            while (dead.TryPop(out var first)) Assign(first, values.OfRemoved(first.Target));
+            if (open.Count == 0 || block.Predecessors.Count == 0 && block == values.Function.EntryBlock) return found;
+            if (block.IsLandingPad || block.Predecessors is not [var previous]) break;
+            block = previous;
+            index = block.Statements.Count;
+        }
+        // 合流处往前的每条路径上都可能写过。异常路径不知道是从哪条语句离开的，不细分。
+        var pending = new Stack<Block>([block]);
+        var earlier = new HashSet<Block>(ReferenceEqualityComparer.Instance);
+        while (pending.TryPop(out var at) && open.Count > 0)
+        {
+            if (at.IsLandingPad) Unknown();
+            foreach (var previous in at.Predecessors.Where(earlier.Add))
+            {
+                foreach (var statement in previous.Statements) Visit(statement, exact: false);
+                foreach (var (from, define) in removed)
+                    if (from == previous) Assign(define, null);
+                pending.Push(previous);
+            }
+        }
+        return found;
+    }
+
+    /// <summary>
+    /// 被调方经这个形参至多写一个该类型的值。ref byte 之类的标量再带一个个数时，它是一段内存的起点；形参是方法自己的 T 时同样可能是一段。
+    /// 返回引用、指针或装着引用的结构体的方法把地址交了回去，之后还会从那里写。
+    /// </summary>
+    private bool WritesOnly(MethodRef callee, MachineValue place)
+    {
+        if (place.Transfer == Transfer.ResultBuffer) return true;
+        if (HandsBack(callee.Concrete(callee.Method.ReturnType))) return false;
+        if (place.Index < 0 || place.Transfer != Transfer.Reference) return true;
+        var declared = callee.Method.Parameters[place.Index].Type is ByRefRef { Element: var element } ? element : callee.Method.Parameters[place.Index].Type;
+        return declared is not GenericParameterRef && types.Kind(declared) == TypeKind.Struct
+            || !callee.Method.Parameters.Where((_, i) => i != place.Index).Any(p => types.Kind(callee.Concrete(p.Type)) is TypeKind.Int or TypeKind.Pointer);
+    }
+
+    private bool HandsBack(TypeRef returned) => returned is ByRefRef or PointerRef || ManagedTypes.IsNativePointer(returned)
+        || returned is DefinitionRef structure && types.Kind(returned) == TypeKind.Struct && types.Projections(structure).Any(l => l.Type is PointerRef or ByRefRef || ManagedTypes.IsNativePointer(l.Type));
+
+    /// <summary>
+    /// 栈槽的地址流到寄存器实参以外的地方：存进内存（含经栈传出的实参）、随别的单元或拼接的值传走、在合流处与别的值并在一起、
+    /// 交给来历不明的调用、由被调方交还。
+    /// </summary>
+    private List<(Block Block, int Index, LocalSpace Space, long Offset)>? leaks;
+    private readonly Dictionary<Block, HashSet<Block>> reachable = new(ReferenceEqualityComparer.Instance);
+
+    private bool Leaked(Call call, LocalSym slot, int bytes)
+    {
+        if (leaks is null)
+        {
+            leaks = [];
+            foreach (var block in values.Function.Blocks)
+                for (var i = 0; i < block.Statements.Count; i++)
+                {
+                    var (at, index) = (block, i);
+                    // direct 为 false 时，值本身就是地址不算（寄存器实参另外按形参判断）。
+                    void Note(Sym value, bool direct)
+                    {
+                        value = SymTable.Resolve(value);
+                        if (direct && Decompose(value).Root is LocalSym local) leaks.Add((at, index, local.Space, local.Offset));
+                        else if (value is ConcatSym concat) foreach (var part in concat.Parts) Note(part, true);
+                    }
+                    switch (block.Statements[i])
+                    {
+                        case Store store when values.Operands(store) is [_, var stored, ..]: Note(stored, true); break;
+                        case OrderedAccess access: foreach (var operand in values.Operands(access).Skip(1)) Note(operand, true); break;
+                        case Phi phi: foreach (var source in values.Of(phi.Target) is PhiSym merged ? merged.Sources : []) if (source is not null) Note(source, true); break;
+                        case Call other:
+                            // 只看入口登记的候选，不在这里核对目标：别的调用的核对还可能依赖正在核对的这一个。
+                            var shape = shapes(other);
+                            var kept = !shape.IsRuntime && (shape.Candidates.Count == 0 || shape.Candidates.Any(c => HandsBack(c.Concrete(c.Method.ReturnType))));
+                            foreach (var argument in values.Arguments(other)) Note(argument, kept);
+                            break;
+                    }
+                }
+        }
+        if (leaks.Count == 0) return false;
+        var target = values.BlockOf(call);
+        var position = -1;
+        foreach (var leak in leaks)
+        {
+            if (leak.Space != slot.Space || leak.Offset >= slot.Offset + bytes) continue;
+            if (ReferenceEquals(leak.Block, target))
+            {
+                if (position < 0) position = target.Statements.IndexOf(call);
+                if (leak.Index < position) return true;
+            }
+            if (!reachable.TryGetValue(leak.Block, out var after))
+            {
+                reachable[leak.Block] = after = new(ReferenceEqualityComparer.Instance);
+                var pending = new Stack<Block>([leak.Block]);
+                while (pending.TryPop(out var from))
+                    foreach (var next in from.Successors.Concat(from.Handler is { } handler ? [handler] : [])) if (after.Add(next)) pending.Push(next);
+            }
+            if (after.Contains(target)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 引用加偏移得到的地址指向的字段，宽度与 expected 相同；表示链上有同一定义的类型时给出那一层。
+    /// 加偏移后的引用仍带着原来的引用类型，不能拿它当所指内容的类型。
+    /// </summary>
+    private TypeRef? PlaceOf(Sym address, TypeRef expected)
+    {
+        if (SymTable.Resolve(address) is not OpSym sum || types.StorageBits(expected) is not (> 0 and var bits) || Locate(sum, bits) is not { } place) return null;
+        return expected is DefinitionRef { Definition: var definition } && Representation(place.Type).FirstOrDefault(l => l.Type is DefinitionRef d && d.Definition == definition) is { Type: { } same }
+            ? same : place.Type;
     }
 
     private bool SameOrInside(TypeRef outer, TypeRef inner) =>
@@ -1603,6 +2046,9 @@ public sealed partial class TypeOracle
             };
         }
 
+        // 数组、对象或指针加偏移是地址，与下标相加的次序不同时按求值规则会得到下标的整数类型。
+        if (expected is PointerRef && valSym is OpSym && Decompose(valSym) is (var root, _, _, _) && IsAddressRoot(root)) return true;
+
         var actual = Defined(valSym);
         if (actual is null)
         {
@@ -1791,7 +2237,10 @@ public sealed partial class TypeOracle
         {
             if (use.Buffered)
             {
-                if (buffered && (use.Bit + use.Width > candSig.Return!.Size * 8 || use.Type is not null && !MatchesAt(candRet, use.Bit, use.Type))) return false;
+                if (!buffered) continue;
+                if (use.Bit + use.Width > candSig.Return!.Size * 8 || use.Type is not null && Clashes(candRet, use.Bit, use.Type)) return false;
+                // 取走的那一段按别的类型用，可能是同宽的重解释。
+                if (use.Type is not null) contents = MatchesAt(candRet, use.Bit, use.Type) ? contents with { Explained = contents.Explained + use.Width } : contents with { Other = contents.Other + 1 };
                 continue;
             }
             if (candIsVoid) return false;

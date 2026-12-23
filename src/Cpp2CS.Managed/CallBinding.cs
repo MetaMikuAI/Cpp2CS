@@ -27,6 +27,9 @@ public sealed record CallBinding(MethodRef? Method, string Reason)
     /// <summary>祖先构造只提供待证事件，不是可绑定的目标，也不参加折叠决胜。</summary>
     internal IReadOnlyList<MethodRef> ConstructorInputs { get; init; } = [];
 
+    /// <summary>排在最前的候选比其余的多一条证据；决胜时先定这样的调用，它们再给别的调用作证。</summary>
+    internal bool Leads { get; init; }
+
     /// <summary>折叠调用需封顶在 unverified（第一层后剩多个且非纯别名）。</summary>
     public bool FoldedAmbiguous { get; init; }
 

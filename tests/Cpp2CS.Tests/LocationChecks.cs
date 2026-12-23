@@ -27,6 +27,7 @@ internal static class LocationChecks
         TruncatedIndex(check);
         SpanningLeader(check);
         ZeroedStructures(check);
+        FirstField(check);
         DeclaredSize(check);
     }
 
@@ -204,6 +205,38 @@ internal static class LocationChecks
         var analysis = new MethodAnalysis(method, 0, signature, function, new(), environment.Layout, ValueModel.Build(function, environment)) { Environment = environment };
         var lowered = MethodDecompiler.Lower(analysis, f.Types, facts, _ => null, _ => null);
         return (lowered.Body?.Blocks.SelectMany(b => b.Statements).ToArray() ?? [], lowered.Holes.Count);
+    }
+
+    /// <summary>对第一个字段调用时地址与外层结构体相同，接收者要写成字段的地址。</summary>
+    private static void FirstField(Assertions check)
+    {
+        var f = new FoldedCallChecks.Fixture();
+        var token = 0x06000520u;
+        TypeDef Structure(string name, TypeRef first)
+        {
+            var type = f.AddType("Tests.dll", name, TypeAttributes.Public, valueType: true);
+            type.Fields = [Member(type, 0, first, 0), Member(type, 1, f.Int64, 8)];
+            type.Size = 16;
+            return type;
+        }
+        var choice = f.AddType("Tests.dll", "Choice", TypeAttributes.Public, isEnum: true);
+        choice.Size = 4;
+        choice.Fields = [Member(choice, 0, f.Int32, 0)];
+        // 经 ref 实参收到外层结构体，对 method 调用；返回写出的各地址指向的字段名。
+        string[] Addressed(TypeDef outer, MethodDef method)
+        {
+            var caller = f.AddMethod(f.AddType("Tests.dll", $"Host{token}", TypeAttributes.Public), "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Void, token++, f.Param("value", new ByRefRef(new DefinitionRef(outer, []))));
+            var call = new Call(0x10, CallKind.Direct, Expr.C(0x5000, 64)) { Resolved = new(method, [], []), Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [Argument(0), Expr.C(0, 64)] };
+            var (statements, holes) = Lowered(f, caller, call);
+            return holes > 0 ? ["洞"] : [.. statements.SelectMany(ManagedValues.Of).SelectMany(ManagedValues.Walk).OfType<AddressValue>().Select(a => a.Target).OfType<FieldValue>().Select(v => v.Field.Field.Name)];
+        }
+        var inner = Structure("Inner", f.Int32);
+        var outer = Structure("Outer", new DefinitionRef(inner, []));
+        var use = f.AddMethod(inner, "Use", MethodAttributes.Public, f.Void, token++);
+        var hash = f.AddMethod(((DefinitionRef)f.Int32).Definition, "Hash", MethodAttributes.Public, f.Void, token++);
+        check.True(Addressed(outer, f.AddMethod(outer, "Whole", MethodAttributes.Public, f.Void, token++)).Length == 0, "对外层结构体的调用直接用原来的引用");
+        check.True(Addressed(Structure("Holder", new DefinitionRef(choice, [])), hash) is ["F0"], "枚举字段上调用整数的方法时写成字段的地址");
+        check.True(Addressed(inner, hash) is ["F0"], "对第一个字段调用时写成字段的地址");
     }
 
     /// <summary>几次清零盖满外层结构体，其中一次属于内层结构体的写入组：外层剩下的字段也要写到。</summary>

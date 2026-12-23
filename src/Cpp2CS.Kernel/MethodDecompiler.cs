@@ -447,9 +447,8 @@ public sealed class MethodDecompiler
                 if (!tieBreakDone && pendingFolded.Length > 0)
                 {
                     tieBreakDone = true;
-                    foreach (var call in pendingFolded)
+                    foreach (var (call, resolved) in promotedOracle.ResolveFoldedTieBreaks(pendingFolded))
                     {
-                        var resolved = promotedOracle.ResolveWithFoldedTieBreak(call);
                         foldedCalls[call.Site] = resolved;
                         if (resolved.Method is { } chosen)
                             discovered.TryAdd(call.Site, new(chosen, Exact: false));

@@ -16,6 +16,8 @@ public sealed record CallShape(Call Call, IReadOnlyList<MethodRef> Candidates, M
     internal bool IsFolded { get; init; }
     /// <summary>入口存在多个折叠候选且彼此机器签名不一致，但至少有一个候选具有有效机器签名。</summary>
     internal bool HasMixedAbi => IsFolded && Signature is null && CandidateForms.Count > 1 && CandidateForms.Any(f => f.Signature is not null);
+    /// <summary>各候选的机器签名不全相同：公共签名若有，来自这次调用指名的那一个。</summary>
+    internal bool FormsDiffer => CandidateForms.Any(f => f.Signature is null || !CallShapes.SameShape(f.Signature, CandidateForms[0].Signature!));
     internal IReadOnlyList<MethodRef> EntryCandidates { get; init; } = Candidates;
     internal Func<MethodRef, MachineSignature?>? DirectInstance { get; init; }
     internal Func<Storage, bool>? UnusedRegister { get; init; }
@@ -120,9 +122,11 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
                 return implementation == target.Value ? instanceSig : null;
             }
 
-            // 同一定义的共享实例可能只有参数宽度不同。先用隐藏参数及注册入口核实实例，帧提升才能取得准确的间接访问范围。
-            if (signature is null && !entry.IsFolded && !entry.HasInternalCalls
-                && Named(call) is var (exact, _) && Prove(exact) is { } proven)
+            // 同一定义的共享实例可能只有参数宽度不同，代码折叠的入口各候选的签名也可能不同。先用隐藏参数及注册入口核实实例，
+            // 帧提升才能取得准确的间接访问范围。寄存器里的 MethodInfo 也可能是刚被当数据用过的残值：
+            // 另一个候选的签名在寄存器上同样说得通时，这里不定，留给类型证据逐个核对。
+            if (signature is null && !entry.HasInternalCalls && Named(call) is var (exact, _)
+                && Prove(exact) is { } proven && !entry.Forms.Any(f => f.Method.Method != exact.Method && FitsRegisters(call, f.Signature, r => unused(target.Value, r))))
                 signature = proven;
 
             return new(call, candidates, signature)
@@ -130,10 +134,12 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
                 Unused = UnusedRegisters(signature, target.Value),
                 CandidateForms = entry.Forms,
                 EntryCandidates = candidates,
-                IsFolded = entry.IsFolded,
+                // 同一定义的几个实例签名不同、又没有在寄存器里指名时，和代码折叠一样逐个候选核对。
+                // 内部调用不这样做：没有实现的都指向同一个桩，无参的那个跟任何现场都相容，核对不出是哪一个。
+                IsFolded = entry.IsFolded || signature is null && !entry.HasInternalCalls,
                 DirectInstance = Prove,
                 UnusedRegister = r => unused(target.Value, r),
-                TargetProblem = entry.Problem,
+                TargetProblem = signature is null ? entry.Problem : null,
             };
         }
         return new(call, [], null);
@@ -199,6 +205,27 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
                 && abi.Machine(method, out _) is { MethodInfo: { } info } signature && info.Register == call.Sources[i])
                 return (method, signature);
         return null;
+    }
+
+    /// <summary>直接调用只给泛型实例传它自己的 MethodInfo，其余方法传空。</summary>
+    internal static bool PassesOwnMethodInfo(MethodRef method) => method.TypeArguments.Count + method.MethodArguments.Count > 0;
+
+    /// <summary>
+    /// 只看寄存器，这次调用能否是签名为 signature 的方法：每个输入都有值；装着某个方法的 MethodInfo 的寄存器，
+    /// 只有原生整数形参和被调方不读的位置才说得通。
+    /// </summary>
+    private static bool FitsRegisters(Call call, MachineSignature? signature, Func<Storage, bool> ignored)
+    {
+        if (signature is null) return false;
+        foreach (var (value, piece) in InputPieces(signature))
+        {
+            if (piece.Register.Bank is not (Bank.Gpr or Bank.Vec)) continue;
+            var position = Array.IndexOf(call.Sources, piece.Register);
+            if (position < 0 || position >= call.Arguments.Length) return false;
+            if (call.Arguments[position] is Symbol { Kind: SymbolKind.Method } && !ignored(piece.Register)
+                && (value is null || !(value.Type is PointerRef || ManagedTypes.IsNativePointer(value.Type)))) return false;
+        }
+        return true;
     }
 
     /// <summary>直接调用目标的各候选及其机器签名（检查用）。</summary>

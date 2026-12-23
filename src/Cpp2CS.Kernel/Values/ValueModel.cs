@@ -39,6 +39,8 @@ public sealed partial class ValueModel
     private readonly Block[] order;
     private readonly HashSet<Block> visited = [];
     private readonly Dictionary<Variable, Sym> values = [];
+    private Dictionary<Variable, Expr>? removed;
+    private Dictionary<Variable, Sym?>? removedValues;
     private readonly Dictionary<Stmt, Sym[]> operands = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<Stmt, Block> blocks = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<Stmt, IReadOnlyList<ReadSym>> readsAt = new(ReferenceEqualityComparer.Instance);
@@ -89,6 +91,19 @@ public sealed partial class ValueModel
     }
 
     public Sym Of(Variable variable) => SymTable.Resolve(values.TryGetValue(variable, out var value) ? value : Missing(variable));
+
+    /// <summary>传播删去的死定义写入的值，供追溯某处内存或寄存器的内容使用。途中读过内存的给出 null：删去之后那次读取不再有对应的语句。</summary>
+    public Sym? OfRemoved(Variable variable)
+    {
+        removed ??= Function.Dead.GroupBy(d => d.Define.Target).Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single().Define.Value);
+        removedValues ??= [];
+        if (removedValues.TryGetValue(variable, out var known)) return known;
+        if (values.ContainsKey(variable) || !removed.TryGetValue(variable, out var expression)) return null;
+        removedValues[variable] = null;
+        foreach (var part in ExprMap.Walk(expression))
+            if (part is Load || part is Use use && !values.ContainsKey(use.Variable) && use.Variable.Version != 0 && OfRemoved(use.Variable) is null) return null;
+        return removedValues[variable] = SymTable.Resolve(Eval(expression));
+    }
 
     /// <summary>语句的操作数，顺序同 <see cref="ExprMap.Operands"/>。</summary>
     public IReadOnlyList<Sym> Operands(Stmt statement) => operands.TryGetValue(statement, out var list) ? list.Select(SymTable.Resolve).ToArray() : [];
@@ -234,7 +249,8 @@ public sealed partial class ValueModel
         }
     }
 
-    private Sym Value(Variable variable) => values.TryGetValue(variable, out var value) ? value : Missing(variable);
+    private Sym Value(Variable variable) => values.TryGetValue(variable, out var value) ? value
+        : removedValues?.GetValueOrDefault(variable) ?? Missing(variable);
 
     private Sym Missing(Variable variable) => variable.Version switch
     {
