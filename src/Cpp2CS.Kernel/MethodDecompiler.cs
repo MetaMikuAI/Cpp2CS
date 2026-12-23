@@ -390,7 +390,7 @@ public sealed class MethodDecompiler
             return RecoveryDiagnostics.Fail(mismatch.Address, mismatch.Reason, rule: "ControlFlow");
         CheckedClassValues.RefineSyntheticCasts(function);
         InvokerCallsPass.AfterSplitting(function, method, rewriter);
-        StackMethodInfo.Attach(function, environment.Shape, abi);
+        StackMethodInfo.Attach(function, environment.Shape, abi, (target, offset) => rewriter.NativeCallees.ConsumesMethodInfo(target, offset, rewriter.CallEffects));
         // 分派在内存提升之前解析，使经指针的调用效果有签名可依。
         var preliminary = ValueModel.Build(function, environment);
         // 路径拆分后才唯一确定的接收者。

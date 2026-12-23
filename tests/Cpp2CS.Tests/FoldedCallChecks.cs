@@ -92,16 +92,17 @@ internal static class FoldedCallChecks
             Sources = [.. abi.Convention.IntegerArguments[..4]], Arguments = [.. Enumerable.Range(0, 4).Select(i => Expr.C((ulong)i, 64))], StackPointer = pointer ?? new FrameAddress(sp),
         };
         // 头块之后分两路，各自执行 left、right，再合流到调用。
-        CallShape? Attached(Stmt[] head, Stmt[]? left, Stmt[]? right, Call call)
+        CallShape? Attached(Stmt[] head, Stmt[]? left, Stmt[]? right, Call call, bool exceptional = false, bool consumed = true)
         {
             Block Make(ulong at, Stmt[] statements) => new(at) { End = at + 16, Statements = [.. statements] };
             var last = Make(0x30, [call, new Return(0x38)]);
             List<Block> blocks = left is null || right is null ? [Make(0, head), last] : [Make(0, head), Make(0x10, left), Make(0x20, right), last];
             for (var i = 0; i + 1 < blocks.Count; i++)
-                if (blocks.Count == 2 || i > 0) MachineFunction.AddEdge(blocks[i], last);
+                if (exceptional) MachineFunction.AttachHandler(blocks[i], last);
+                else if (blocks.Count == 2 || i > 0) MachineFunction.AddEdge(blocks[i], last);
                 else foreach (var arm in blocks.Skip(1).Take(2)) MachineFunction.AddEdge(blocks[0], arm);
             var function = new MachineFunction { Entry = 0, Range = new(0, 0x40, CodeRegion.Managed, default), Blocks = blocks };
-            return StackMethodInfo.Attach(function, shapes.Of, abi) ? shapes.Of(last.Statements.OfType<Call>().Single()) : null;
+            return StackMethodInfo.Attach(function, shapes.Of, abi, (entry, offset) => consumed && entry == 0x5000 && offset == home - sp) ? shapes.Of(last.Statements.OfType<Call>().Last()) : null;
         }
         CallShape? Straight(Call call, params Stmt[] head) => Attached(head, null, null, call);
         bool Names(CallShape? shape, MethodRef method) => shape is { Signature: { } signature } && CallShapes.SameShape(signature, abi.Machine(method, out _)!)
@@ -117,11 +118,49 @@ internal static class FoldedCallChecks
         var inRegister = Of(narrow, f.Int32);
         check.True(new[] { home, sp + abi.Machine(inRegister, out _)!.MethodInfo!.Register.Index }.All(at =>
             Straight(Site(0x4200), new Store(1, new FrameAddress(at), new Symbol(SymbolKind.Method, inRegister))) is null), "反例：这个方法的 MethodInfo 经寄存器传递");
-        var longer = Of(Generic("Longer", 0x06000004, 4), f.Int32);
-        check.True(Names(Straight(Site(0x5000), Keep(small)), small) && Straight(Site(0x5000), Keep(small), Keep(longer, at: 8)) is null, "反例：两个方法都恰好落在各自的 MethodInfo 位置上时不指名");
         check.True(Straight(Site(0x4100), Keep(small)) is null, "签名已知的调用不改动");
         check.True(Straight(Site(pointer: new Use(new Variable(Storage.Gpr(4), 9), 64)), Keep(small)) is null, "反例：调用处的栈指针不明");
         check.True(Names(Straight(Site(0x5000), Keep(small)), small), "入口没有登记方法时，同样由 MethodInfo 指名");
+
+        // 传出实参区由各次调用共用：留在里面的可能是给上一次调用的 MethodInfo。0x4100 的签名已知，不会改写这个槽。
+        foreach (var target in new ulong[] { 0x4000, 0x5000 })
+        {
+            check.True(Straight(Site(target), Keep(small), Site(0x4100)) is null, "反例：写入之后先有一次已解析的调用");
+            check.True(Attached([Keep(small)], [Site(0x4100)], [], Site(target)) is null, "反例：写入之后只在一臂上有别的调用，再合流到这次调用");
+            check.True(Attached([Keep(small)], null, null, Site(target), exceptional: true) is null, "反例：经异常边进入，写入之后是没有正常返回的调用");
+            check.True(Names(Straight(Site(target), Keep(small), Site(0x4100), Keep(small)), small)
+                && Names(Attached([Keep(small), Site(0x4100)], [Keep(small)], [Keep(small)], Site(target)), small), "上一次调用之后重新写入时照常指名");
+        }
+        // 没有候选可核对时，方法实体可能只是普通实参（方法句柄），须由被调方的机器码证明它当作 MethodInfo 使用。
+        check.True(Attached([Keep(small)], null, null, Site(0x5000), consumed: false) is null && Names(Attached([Keep(small)], null, null, Site(), consumed: false), small),
+            "反例：入口没有登记方法，被调方也没有把这个输入当作 MethodInfo 使用");
+        var layout = facts.RuntimeLayout;
+        bool Consumes(params Stmt[] statements)
+        {
+            var body = new Block(0) { End = 0x40, Statements = [.. statements, new Return(0x38)] };
+            return StackMethodInfo.Dereferences(new() { Entry = 0, Range = new(0, 0x40, CodeRegion.Managed, default), Blocks = [body] }, 0x28, layout, new CallMemoryEffects(shapes.Of, abi));
+        }
+        Variable Value(int n) => new(Storage.Temp(60 + n), 1);
+        Define Input(long at = 0x28, int width = 64) => new(1, Value(0), new Load(new Binary(BinOp.Add, new FrameAddress(-0x48), Expr.C((ulong)(at + 0x48), 64), 64), width));
+        Define Field(int offset, int width = 64) => new(2, Value(1), new Load(new Binary(BinOp.Add, new Use(Value(0), 64), Expr.C((ulong)offset, 64), 64), width));
+        check.True(Consumes(Input(), Field(layout.MethodKlass)) && Consumes(Input(), Field(layout.MethodRgctxData)), "被调方从栈上取出 MethodInfo 并读取它的声明类或泛型上下文");
+        check.True(!Consumes(Input()) && !Consumes(Input(), Field(layout.MethodName)) && !Consumes(Input(), Field(layout.MethodKlass, 32)), "反例：只取出不解引用，或读的不是这两个字段");
+        check.True(!Consumes(Input(0x30), Field(layout.MethodKlass)), "反例：取的是另一个栈实参");
+        check.True(!Consumes(new Store(0, new FrameAddress(0x2c), Expr.C(0, 32)), Input(), Field(layout.MethodKlass)), "反例：这个槽在函数里另有写入");
+        // 编译器把实参槽复用成取地址的局部变量：读到的是被调用、内存或带下标的指针写进去的内容，不是入口时的实参。
+        Expr Home() => new FrameAddress(0x28);
+        Call Initialize(Expr address) => new(0, CallKind.Direct, Expr.C(0x4100, 64)) { Sources = [abi.Convention.IntegerArguments[0]], Arguments = [address] };
+        Define Address(Expr value) => new(0, Value(2), value);
+        Expr Shifted() => new Binary(BinOp.Add, Home(), new Use(new Variable(Storage.Gpr(3), 9), 64), 64);
+        foreach (var (reused, how) in new (Stmt[], string)[]
+        {
+            ([Initialize(Home())], "槽的地址直接传给调用"), ([Address(Home()), Initialize(new Use(Value(2), 64))], "槽的地址经变量传给调用"),
+            ([new Store(0, new Use(new Variable(Storage.Gpr(3), 9), 64), Home())], "槽的地址存进内存"), ([new Store(0, Shifted(), Expr.C(1, 64))], "带下标的指针写入"),
+            ([new OrderedAccess(0, Home(), 64, MemoryOrder.Release, Expr.C(1, 64), null)], "有序访问写入"),
+        })
+            check.True(!Consumes([.. reused, Input(), Field(layout.MethodKlass)]), $"反例：{how}之后再读，不是入口时的实参");
+        check.True(Consumes(Input(), Field(layout.MethodKlass), new Store(3, Home(), Expr.C(1, 64))), "先读出实参，之后才改写这个槽，不影响");
+        check.True(!Consumes(Input(), Field(layout.MethodKlass), Initialize(Home())), "反例：槽的地址另有去处，它是取地址的局部变量");
     }
 
     private static void SharedIndirectInput(Assertions check)
