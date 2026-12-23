@@ -569,26 +569,28 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
 
     /// <summary>
     /// 各来源类型的实际取值能否直接用作 candidate：联合下界沿基类链落到 object 时，公共接口仍由来源类型给出；
-    /// 装箱结果是引用，按装箱类型能否赋给引用类型判断；null/未定义不约束。
+    /// 装箱结果是引用，按装箱类型能否赋给引用类型判断；null/未定义不约束。来源又是 φ 时，它的类型同样可能是汇合时丢掉了公共接口的下界，看它自己的来源。
     /// </summary>
     private bool SourceTypesFit(PhiSym phi, TypeRef candidate)
     {
-        var typed = 0;
-        foreach (var source in phi.Sources)
-        {
-            if (source is null) continue;
-            var sym = SymTable.Resolve(source);
-            if (ReferenceEquals(sym, phi) || sym is ConstSym or UndefSym || sym is PhiSym nested && Active(nested)) continue;
-            if (sym is ResultSym { Index: 0 } result && result.Site.Op?.Kind == OpKind.Box && ClassOperand(result.Site) is { } boxed)
+        var (typed, seen, pending) = (0, new HashSet<Sym> { phi }, new Stack<PhiSym>([phi]));
+        while (pending.TryPop(out var at))
+            foreach (var source in at.Sources)
             {
-                if (!boxed.Equals(candidate) && !types.IsBoxAssignable(boxed, candidate)) return false;
-                typed++;
-                continue;
+                if (source is null) continue;
+                var sym = SymTable.Resolve(source);
+                if (sym is ConstSym or UndefSym || sym is PhiSym && seen.Contains(sym) || sym is PhiSym nested && Active(nested)) continue;
+                if (sym is ResultSym { Index: 0 } result && result.Site.Op?.Kind == OpKind.Box && ClassOperand(result.Site) is { } boxed)
+                {
+                    if (!boxed.Equals(candidate) && !types.IsBoxAssignable(boxed, candidate)) return false;
+                    typed++;
+                    continue;
+                }
+                if (TypeOf(sym) is not { } actual) continue;
+                if (Fits(actual, candidate)) typed++;
+                else if (sym is PhiSym merged && ManagedTypes.IsReferenceType(actual) && seen.Add(merged)) pending.Push(merged);
+                else return false;
             }
-            if (TypeOf(sym) is not { } actual) continue;
-            if (!Fits(actual, candidate)) return false;
-            typed++;
-        }
         return typed > 0;
     }
 

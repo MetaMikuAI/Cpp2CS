@@ -1183,6 +1183,13 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
     private bool Fits(Attempt attempt, TypeRef declared, TypeRef from, TypeRef to) => !attempt.Candidate.Exact || !declared.ContainsGenericParameter()
         || TypeRefs.SameInstantiation(from, to) || ManagedTypes.IsReferenceType(from) && ManagedTypes.IsReferenceType(to) && types.IsAssignable(from, to);
 
+    /// <summary>
+    /// 接收者是同一个泛型类型的另一个实例。引用类型实参共享代码，共同执行按共享代码比较，分不出两个实例；接收者的静态类型说明了是哪一个，
+    /// 在它上面调用另一个实例的方法在 IL 上不合法。
+    /// </summary>
+    private static bool OtherInstance(TypeRef held, TypeRef declaring) => held is DefinitionRef x && declaring is DefinitionRef y
+        && ReferenceEquals(x.Definition, y.Definition) && !x.Equals(y);
+
     private ManagedBody? Synthesize(Attempt attempt, Exit[] chosen, Plan plan, IReadOnlyList<(LocalValue Local, Term Content)> handed, out string form, out string? failure)
     {
         form = plan.Form;
@@ -1221,7 +1228,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
                 : arguments is [var machine] ? Cpp2CS.Recovery.Control.AsyncForms.Starter(method, machine, types) : null;
             if (self is null) { failure = "接收者不能写回"; return null; }
             var instance = self.Type is ByRefRef { Element: var element } ? element : self.Type;
-            if (!Fits(attempt, MethodRef.Open(definition).DeclaringType, instance, method.DeclaringType)) { failure = $"接收者的类型 {instance} 与 {method.DeclaringType} 不符"; return null; }
+            if (!Fits(attempt, MethodRef.Open(definition).DeclaringType, instance, method.DeclaringType) || OtherInstance(instance, method.DeclaringType))
+            { failure = $"接收者的类型 {instance} 与 {method.DeclaringType} 不符"; return null; }
             receiver = self;
         }
         // 接收者是取不到地址的结构体值（如枚举器的 Current，字段只能经 getter 读）：源码在这样的值上调用方法时，先复制到临时局部。

@@ -16,12 +16,55 @@ internal static class ReturnedLocals
         var results = statements.OfType<ManagedCall>().Where(c => c is { Inlined: true, Result: not null } && c.Invocation.Method.Equals(method))
             // 折回时合流块的语句可以抄进前驱，同一个结果局部因此出现不止一次，类型相同。
             .GroupBy(c => c.Result!.Variable).ToDictionary(g => g.Key, g => g.First().Result!.Type);
-        var widened = new Dictionary<Variable, TypeRef>();
-        var pending = new Stack<Variable>();
+        var seeds = new Dictionary<Variable, TypeRef>();
         foreach (var (target, value) in statements.SelectMany(Copies))
-            if (value is LocalValue source && results.TryGetValue(source.Variable, out var returned) && Narrower(target.Type, returned, types) && widened.TryAdd(target.Variable, returned))
-                pending.Push(target.Variable);
-        if (pending.Count == 0) return body;
+            if (value is LocalValue source && results.TryGetValue(source.Variable, out var returned) && Narrower(target.Type, returned, types)) seeds.TryAdd(target.Variable, returned);
+        return seeds.Count == 0 ? body : Retype(body, seeds, types);
+    }
+
+    /// <summary>
+    /// 访问器的返回类型也可以比字段的类型宽：公开属性声明返回基类，字段是不公开的派生类。读出的值按声明的返回类型承接，
+    /// 使用处都接受它时不需要转换回字段的类型；字段的类型对调用方往往不可访问，写不出这样的转换。有使用处要求更具体的类型时保持原样。
+    /// </summary>
+    public static ManagedBody WidenAccessors(ManagedBody body, ManagedTypes types)
+    {
+        static FieldAccessor? Read(ManagedValue value) => value switch
+        {
+            FieldValue { Accessor: { Write: false } accessor } => accessor,
+            StaticFieldValue { Accessor: { Write: false } accessor } => accessor,
+            _ => null,
+        };
+        TypeRef? Declared(ManagedValue value) => Read(value) is { } accessor && accessor.Method.Concrete(accessor.Method.Method.ReturnType) is var declared
+            && Narrower(value.Type, declared, types) ? declared : null;
+        foreach (var target in body.Blocks.SelectMany(b => b.Statements).SelectMany(Copies).Where(c => Declared(c.Value) is not null).Select(c => c.Target.Variable).Distinct().ToArray())
+        {
+            // 前一个局部改宽时可能已经带上了这一个。
+            var reads = body.Blocks.SelectMany(b => b.Statements).SelectMany(Copies).Where(c => c.Target.Variable.Equals(target)).ToArray();
+            if (reads.Select(c => Declared(c.Value)).OfType<TypeRef>().FirstOrDefault() is not { } declared) continue;
+            if (Narrower(reads[0].Target.Type, declared, types) && Retype(body, new() { [target] = declared }, types) is { } widened) body = widened;
+        }
+        // 承接处已经接受声明的返回类型：读出的值就按它定型。
+        ManagedValue Typed(TypeRef place, ManagedValue value) => Declared(value) is { } declared && types.IsAssignable(declared, place) ? value switch
+        {
+            FieldValue field => field with { Type = declared, Accessor = field.Accessor! with { ValueType = declared } },
+            StaticFieldValue field => field with { Type = declared, Accessor = field.Accessor! with { ValueType = declared } },
+            _ => value,
+        } : value;
+        return body with
+        {
+            Blocks = body.Blocks.Select(b => b with
+            {
+                Statements = b.Statements.Select(s => ManagedValues.MapEdges(s is ManagedAssignment a ? a with { Value = Typed(a.Target.Type, a.Value) } : s,
+                    e => e with { Copies = e.Copies.Select(c => c with { Value = Typed(c.Target.Type, c.Value) }).ToArray() })).ToArray(),
+            }).ToArray(),
+        };
+    }
+
+    /// <summary>把 widened 里的局部改成给定的更宽的类型，随之要改的局部一起改；有使用处不接受时为 null。</summary>
+    private static ManagedBody? Retype(ManagedBody body, Dictionary<Variable, TypeRef> widened, ManagedTypes types)
+    {
+        var statements = body.Blocks.SelectMany(b => b.Statements).ToArray();
+        var pending = new Stack<Variable>(widened.Keys);
         while (pending.TryPop(out var variable))
             if (body.Regions.Any(r => r.Exception?.Variable.Equals(variable) == true) || !statements.All(s => Accepts(s, variable))) return null;
         LocalValue Typed(LocalValue local) => widened.TryGetValue(local.Variable, out var type) ? local with { Type = type } : local;

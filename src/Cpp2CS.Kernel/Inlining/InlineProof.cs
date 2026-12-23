@@ -168,7 +168,7 @@ internal sealed class InlineProof
         body = DeadPendingReads(OverlaidReads(body));
         body = ClearCallAccess(Seal(body));
         body = SealConstructions(body, constructions, constructionFailures);
-        body = RestoreBaseCalls(body);
+        body = ReturnedLocals.WidenAccessors(RestoreBaseCalls(body), types);
         return new(body, holes.ToArray(), rules.ToArray());
     }
 
