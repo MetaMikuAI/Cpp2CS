@@ -2270,7 +2270,7 @@ internal static class FoldedCallChecks
         MemoryLayout? memory = null) =>
         AnalyzeFoldedMethodRefs(f, entry, candidates.Select(c => new MethodRef(c, [], [])).ToArray(), caller, blocks, call, out binding, out oracle, out shapes, memory);
 
-    private static bool AnalyzeFoldedMethodRefs(
+    internal static bool AnalyzeFoldedMethodRefs(
         Fixture f,
         ulong entry,
         MethodRef[] candidates,

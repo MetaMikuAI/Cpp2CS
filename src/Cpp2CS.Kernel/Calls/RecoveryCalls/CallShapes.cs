@@ -248,7 +248,8 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
             }
             yield break;
         }
-        var inputs = signature.Inputs.Select(p => p.Piece.Register).ToHashSet();
+        // 经指针读取的单元，内容同样是被调方的输入。
+        var inputs = signature.Inputs.Select(p => p.Piece.Register).Concat(call.Memory.Where(m => !m.Write).Select(m => m.Cell)).ToHashSet();
         for (var i = 0; i < call.Arguments.Length; i++)
         {
             if (i >= offset)

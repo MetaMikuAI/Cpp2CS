@@ -108,6 +108,7 @@ internal static class ContractChecks
         MergedAllocationChecks.Run(check);
         FrameEscapeChecks.Run(check);
         ExceptionTopChecks.Run(check);
+        FoldedResultContentChecks.Run(check);
         CopyLoopChecks.Run(check);
         NormalizedShapeChecks.Run(check);
         RuntimeCalleeChecks.Run(check);
