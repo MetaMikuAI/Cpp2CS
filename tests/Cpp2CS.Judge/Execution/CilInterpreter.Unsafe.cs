@@ -9,7 +9,7 @@ namespace Cpp2CS.Judge.Execution;
 internal static class UnsafeMembers
 {
     public static bool Known(MethodDef method) => method.IsStatic && Shape(method) is
-        "As(o)" or "As(&)" or "AsRef(*)" or "AsRef(&)" or "SizeOf()" or "Add(&i)" or "AddByteOffset(&i)";
+        "As(o)" or "As(&)" or "AsRef(*)" or "AsRef(&)" or "AsPointer(&)" or "SizeOf()" or "Add(&i)" or "AddByteOffset(&i)";
 
     public static string Shape(MethodDef method) => $"{method.Name}({string.Concat(method.Parameters.Select(p => p.Type switch
     {
@@ -32,6 +32,7 @@ internal sealed partial class CilInterpreter
         {
             "As" => values[0],
             "AsRef" => StackValue.O(values[0].Bits),
+            "AsPointer" => StackValue.I8(values[0].Bits),
             "SizeOf" => StackValue.I4(side.World.StorageSize(member.MethodArguments[^1])),
             "Add" => Offset(elements: true),
             "AddByteOffset" => Offset(elements: false),

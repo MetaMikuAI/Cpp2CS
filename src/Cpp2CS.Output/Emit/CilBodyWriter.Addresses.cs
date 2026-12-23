@@ -155,6 +155,13 @@ internal sealed partial class CilBodyWriter
         return expected is ByRefRef && types.Kind(actual) == TypeKind.Int && types.ValueWidth(actual) == 64;
     }
 
+    /// <summary>栈顶的引用转成指针。conv.u 过不了 ILVerify；引用得到核心库的 Unsafe.AsPointer 时调用它，做的是同一件事。</summary>
+    private void ReferenceToPointer(TypeRef reference)
+    {
+        if (reference is ByRefRef { Element: var element } && Usable(BitConversions.UnsafeAsPointer(types, element)) is { } pointer) il.Emit(OpCodes.Call, MethodReference(pointer));
+        else il.Emit(OpCodes.Conv_U);
+    }
+
     private void EmitScalarPointerConversion(TypeRef actual, TypeRef expected)
     {
         if (IsNativeInt(expected) && RuntimeHandleValueGetter(actual) is { } getter)
@@ -169,7 +176,8 @@ internal sealed partial class CilBodyWriter
             if (!expected.Equals(returned)) il.Emit(ManagedTypes.IsSigned(expected) ? OpCodes.Conv_I : OpCodes.Conv_U);
             return;
         }
-        if (IsNativeInt(expected)) il.Emit(ManagedTypes.IsSigned(expected) ? OpCodes.Conv_I : OpCodes.Conv_U);
+        if (IsNativeInt(expected) && actual is ByRefRef) ReferenceToPointer(actual);
+        else if (IsNativeInt(expected)) il.Emit(ManagedTypes.IsSigned(expected) ? OpCodes.Conv_I : OpCodes.Conv_U);
         else if (expected is ByRefRef) il.Emit(OpCodes.Conv_U);
         else IntegerWidth(64, ManagedTypes.IsSigned(expected));
     }
@@ -576,7 +584,7 @@ internal sealed partial class CilBodyWriter
 
     private void EmitTemporaryAddress(TypeRef type)
     {
-        var copy = Temp(type);
+        var copy = Temp(type, addressed: true);
         il.Emit(OpCodes.Stloc, copy);
         il.Emit(OpCodes.Ldloca, copy);
     }

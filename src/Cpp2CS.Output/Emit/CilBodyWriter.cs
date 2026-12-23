@@ -11,6 +11,8 @@ internal sealed partial class CilBodyWriter(Skeleton skeleton, ManagedTypes type
     private readonly Dictionary<Variable, TypeRef> boxedLocals = new();
     private readonly Dictionary<Variable, TypeRef> localDeclaredTypes = new();
     private readonly Dictionary<PinnedArrayValue, VariableDefinition> pinnedArrays = new();
+    /// <summary>取过地址的局部。</summary>
+    private readonly HashSet<Variable> addressed = new();
     private readonly Dictionary<ulong, Instruction> labels = new();
     private Dictionary<ModuleDefinition, (MethodReference At, MethodReference Fail, MethodDefinition Value)> unrecovered => symbols.Unrecovered;
     private Dictionary<ModuleDefinition, (MethodDefinition Of, MethodDefinition Do, MethodDefinition Result, MethodDefinition Completed, MethodDefinition CompletedVoid)> awaits => symbols.Awaits;
@@ -37,6 +39,8 @@ internal sealed partial class CilBodyWriter(Skeleton skeleton, ManagedTypes type
         methodContext = recovered.Method;
         regions = recovered.Regions;
         TrackBoxedLocals(recovered);
+        addressed.UnionWith(recovered.Blocks.SelectMany(b => b.Statements).SelectMany(s => ManagedValues.Of(s).Concat(ManagedValues.CopiedValues(s))).SelectMany(ManagedValues.Walk)
+            .OfType<AddressValue>().Select(a => a.Target).OfType<LocalValue>().Select(l => l.Variable));
         var entryDefaults = transforms?.SkippedStatements(recovered, policy) ?? new HashSet<ManagedStatement>();
         foreach (var pinned in recovered.Blocks.SelectMany(b => b.Statements).SelectMany(s => ManagedValues.Of(s).Concat(ManagedValues.CopiedValues(s)))
             .SelectMany(ManagedValues.Walk).OfType<PinnedArrayValue>().Distinct())
@@ -91,12 +95,17 @@ internal sealed partial class CilBodyWriter(Skeleton skeleton, ManagedTypes type
     private VariableDefinition Local(LocalValue value)
     {
         if (!locals.TryGetValue(value.Variable, out var local))
-            locals.Add(value.Variable, local = Temp(localDeclaredTypes.TryGetValue(value.Variable, out var declared) ? declared : value.Type));
+            locals.Add(value.Variable, local = Temp(localDeclaredTypes.TryGetValue(value.Variable, out var declared) ? declared : value.Type, addressed.Contains(value.Variable)));
         return local;
     }
 
-    private VariableDefinition Temp(TypeRef type)
+    /// <summary>
+    /// 指针局部在栈上就是 native int，声明成指针过不了 ILVerify。引用得到 Unsafe 的地方，解引用已经写成 Unsafe.AsRef，局部按 native int 声明；
+    /// 引用不到时换了也过不了，照旧写指针。addressed：取过地址，引用的元素类型要对得上，不换。
+    /// </summary>
+    private VariableDefinition Temp(TypeRef type, bool addressed = false)
     {
+        if (type is PointerRef && !addressed && policy != EmissionPolicy.Source && Usable(BitConversions.UnsafeAsRef(types, types.Int32)) is not null && types.Corlib("System.UIntPtr") is { } native) type = native;
         var local = new VariableDefinition(TypeReference(type));
         body.Variables.Add(local);
         return local;

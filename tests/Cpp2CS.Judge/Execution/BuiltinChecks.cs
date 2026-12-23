@@ -14,7 +14,7 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
 
     public void Run()
     {
-        foreach (var shape in new[] { "As(o)", "As(&)", "AsRef(*)", "AsRef(&)", "SizeOf()", "Add(&i)", "AddByteOffset(&i)" }) Unsafe(shape);
+        foreach (var shape in new[] { "As(o)", "As(&)", "AsRef(*)", "AsRef(&)", "AsPointer(&)", "SizeOf()", "Add(&i)", "AddByteOffset(&i)" }) Unsafe(shape);
         FirstElement("System.Array", "GetRawSzArrayData");
         FirstElement("System.String", "GetRawStringData");
         if (Find("System.Runtime.CompilerServices.RuntimeHelpers", "get_OffsetToStringData") is { } offset)

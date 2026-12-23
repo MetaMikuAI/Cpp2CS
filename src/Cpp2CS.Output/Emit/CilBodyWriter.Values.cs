@@ -140,7 +140,7 @@ internal sealed partial class CilBodyWriter
             case PointerOffsetValue pointer:
                 ValueFor(pointer.Pointer, pointer.Pointer.Type is ByRefRef || ManagedTypes.IsNativePointer(pointer.Pointer.Type) ? pointer.Pointer.Type : pointer.Type, copyReadonly: false);
                 Value(pointer.Offset); il.Emit(OpCodes.Conv_I); il.Emit(OpCodes.Add);
-                if (pointer.Pointer.Type is ByRefRef && ManagedTypes.IsNativePointer(pointer.Type)) il.Emit(OpCodes.Conv_U);
+                if (pointer.Pointer.Type is ByRefRef && ManagedTypes.IsNativePointer(pointer.Type)) ReferenceToPointer(pointer.Pointer.Type);
                 break;
             // 读取存储位置上的整个结构体：直接 ldloc/ldarg/ldfld/ldsfld（不对只读静态字段取址）
             case IndirectValue { Address: AddressValue { Target: LocalValue or FieldValue or StaticFieldValue or ArgumentValue { Index: >= 0 } } location } i
@@ -243,14 +243,19 @@ internal sealed partial class CilBodyWriter
             }
             if (b.Left.Type is ByRefRef && b.Right.Type is not ByRefRef)
             {
-                Value(b.Left); Integer(b.Right, true); il.Emit(OpCodes.Conv_I);
+                // 结果当指针或整数用时，先转成指针再加：引用上的加法过不了 ILVerify。
+                Value(b.Left);
+                if (b.Type is not ByRefRef) ReferenceToPointer(b.Left.Type);
+                Integer(b.Right, true); il.Emit(OpCodes.Conv_I);
                 il.Emit(b.Op == BinOp.Add ? OpCodes.Add : OpCodes.Sub);
                 if (b.Type is not ByRefRef) Normalize(b);
                 return;
             }
             if (b.Op == BinOp.Add && b.Right.Type is ByRefRef && b.Left.Type is not ByRefRef)
             {
-                Integer(b.Left, true); il.Emit(OpCodes.Conv_I); Value(b.Right);
+                Integer(b.Left, true); il.Emit(OpCodes.Conv_I);
+                Value(b.Right);
+                if (b.Type is not ByRefRef) ReferenceToPointer(b.Right.Type);
                 il.Emit(OpCodes.Add);
                 if (b.Type is not ByRefRef) Normalize(b);
                 return;
@@ -285,7 +290,7 @@ internal sealed partial class CilBodyWriter
                 break;
             case ConvKind.ZeroExtend or ConvKind.Truncate:
                 if (c.Operand.Type is ByRefRef && ManagedTypes.IsNativePointer(c.Type))
-                { Value(c.Operand); il.Emit(OpCodes.Conv_U); break; }
+                { Value(c.Operand); ReferenceToPointer(c.Operand.Type); break; }
                 Integer(c.Operand, false);
                 if (ManagedTypes.IsNativePointer(c.Type)) il.Emit(OpCodes.Conv_U); else IntegerWidth(c.Width, false);
                 break;
@@ -314,7 +319,7 @@ internal sealed partial class CilBodyWriter
         il.Emit(OpCodes.Ldloc, local); il.Emit(OpCodes.Ldlen); il.Emit(OpCodes.Conv_I4); il.Emit(OpCodes.Brtrue, address);
         il.Append(empty); il.Emit(OpCodes.Conv_U); il.Emit(OpCodes.Stloc, pointer); il.Emit(OpCodes.Br, done);
         il.Append(address); il.Emit(OpCodes.Ldc_I4_0); il.Emit(OpCodes.Ldelema, TypeReference(pinned.ArrayType.Element));
-        il.Emit(OpCodes.Conv_U); il.Emit(OpCodes.Stloc, pointer);
+        ReferenceToPointer(new ByRefRef(pinned.ArrayType.Element)); il.Emit(OpCodes.Stloc, pointer);
         il.Append(done); il.Emit(OpCodes.Ldloc, pointer);
     }
 
@@ -387,7 +392,7 @@ internal sealed partial class CilBodyWriter
                 var signed = c.Condition is Cond.Slt or Cond.Sle or Cond.Sgt or Cond.Sge;
                 void PtrOperand(ManagedValue v)
                 {
-                    if (v.Type is ByRefRef) { Value(v); il.Emit(OpCodes.Conv_U); }
+                    if (v.Type is ByRefRef) { Value(v); ReferenceToPointer(v.Type); }
                     else { Integer(v, signed); il.Emit(signed ? OpCodes.Conv_I : OpCodes.Conv_U); }
                 }
                 PtrOperand(c.Left); PtrOperand(c.Right);
@@ -429,7 +434,7 @@ internal sealed partial class CilBodyWriter
     private void Integer(ManagedValue value, bool signed)
     {
         Value(value);
-        if (value.Type is ByRefRef) il.Emit(OpCodes.Conv_U);
+        if (value.Type is ByRefRef) ReferenceToPointer(value.Type);
         else if (types.Kind(value.Type) is TypeKind.Float or TypeKind.Double) Reinterpret(value.Type, types.Integer(value.Width, signed));
         IntegerWidth(value.Width, signed);
     }
@@ -471,7 +476,8 @@ internal sealed partial class CilBodyWriter
     {
         if (ManagedTypes.IsNativePointer(to) && (ManagedTypes.IsNativePointer(from) || from is ByRefRef || types.Kind(from) == TypeKind.Int))
         {
-            il.Emit(ManagedTypes.IsSigned(to) ? OpCodes.Conv_I : OpCodes.Conv_U);
+            if (from is ByRefRef) ReferenceToPointer(from);
+            else il.Emit(ManagedTypes.IsSigned(to) ? OpCodes.Conv_I : OpCodes.Conv_U);
             return;
         }
         if (ManagedTypes.IsNativePointer(from) && types.Kind(to) == TypeKind.Int)

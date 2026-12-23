@@ -40,4 +40,9 @@ internal static class BitConversions
     public static MethodRef? UnsafeAsRef(ManagedTypes types, TypeRef element) =>
         types.CorlibDefinition("System.Runtime.CompilerServices.Unsafe")?.Methods.FirstOrDefault(m => m.IsStatic && m.Name == "AsRef"
             && m.GenericParameters.Count == 1 && m.Parameters is [{ Type: PointerRef }]) is { } method ? new MethodRef(method, [], [element]) : null;
+
+    /// <summary>ref T 当作指针：Unsafe.AsPointer&lt;T&gt;(ref T)。指针不能作泛型实参。</summary>
+    public static MethodRef? UnsafeAsPointer(ManagedTypes types, TypeRef element) => element is PointerRef or ByRefRef ? null
+        : types.CorlibDefinition("System.Runtime.CompilerServices.Unsafe")?.Methods.FirstOrDefault(m => m.IsStatic && m.Name == "AsPointer"
+            && m.GenericParameters.Count == 1 && m.Parameters is [{ Type: ByRefRef }] && m.ReturnType is PointerRef) is { } method ? new MethodRef(method, [], [element]) : null;
 }
