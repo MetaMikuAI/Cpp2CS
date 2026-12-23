@@ -24,7 +24,7 @@ internal static class PlaceholderChecks
             return (binding.SurvivingCandidates ?? []).Any(m => m.Method == two);
         }
         check.True(!Reads(UnknownKind.Clobbered, "a") && !Reads(UnknownKind.Undefined, "b") && !Reads(UnknownKind.Entry, "c"), "残值不能当实参：被调用破坏的、没有定义的、入口留下的");
-        check.True(Reads(UnknownKind.Unmodeled, "r1 被调用破坏") && Reads(UnknownKind.Unused, "r1 没有定义"), "没有建模的值和去掉的输入不是残值，说明文字写什么都一样");
+        check.True(Reads(UnknownKind.Unmodeled, "r1 被调用破坏") && Reads(UnknownKind.Unmodeled, "r1 没有定义"), "没有建模的值不是残值，说明文字写什么都一样");
         var syms = new SymTable();
         check.True(syms.Slice(syms.Unknown("a", 64, UnknownKind.Clobbered), 0, 32) is UnknownSym { Kind: UnknownKind.Clobbered, Width: 32 }
             && !ReferenceEquals(syms.Unknown("a", 64, UnknownKind.Clobbered), syms.Unknown("a", 64)), "取一段之后来历不变；来历不同的不是同一个值");

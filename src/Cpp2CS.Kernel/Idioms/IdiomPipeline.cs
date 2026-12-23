@@ -81,18 +81,18 @@ internal static class IdiomPipeline
         state.Cleanup();
         state.Passes.Run("idioms.CountCalls", () => state.CountCalls());
         state.Passes.Run("idioms.TrimResultBuffers", () => state.TrimResultBuffers());
-        ToFixedPoint(state, first: true);
+        ToFixedPoint(state);
         state.Passes.Run("idioms.Residuals", () => state.Residuals());
     }
 
-    private static void ToFixedPoint(IdiomState state, bool first)
+    private static void ToFixedPoint(IdiomState state)
     {
         var changed = new List<string>();
         for (var round = 0; round < Rounds; round++)
         {
             changed.Clear();
             foreach (var rule in Table)
-                if ((first && round == 0 || !rule.Once) && state.owner.Enabled(rule.Name) && state.Passes.Run($"idioms.{rule.Name}", () => Apply(state, rule), static changed => changed))
+                if ((round == 0 || !rule.Once) && state.owner.Enabled(rule.Name) && state.Passes.Run($"idioms.{rule.Name}", () => Apply(state, rule), static changed => changed))
                     changed.Add(rule.Name);
             if (changed.Count == 0) break;
         }

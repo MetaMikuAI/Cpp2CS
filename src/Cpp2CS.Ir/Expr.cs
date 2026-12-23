@@ -289,8 +289,6 @@ public enum UnknownKind : byte
     Clobbered,
     /// <summary>没有定义到达这里。</summary>
     Undefined,
-    /// <summary>原生被调方不读的输入：值已经去掉，位置还占着。</summary>
-    Unused,
 }
 
 public sealed record Unknown(string Reason, int Width, UnknownKind Kind = UnknownKind.Unmodeled) : Expr(Width)
