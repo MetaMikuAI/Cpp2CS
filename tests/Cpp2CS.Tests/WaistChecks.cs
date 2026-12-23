@@ -17,6 +17,22 @@ internal static class WaistChecks
         Multiples(check);
         Constants(check);
         PartialWrites(check);
+        UndefinedSpills(check);
+    }
+
+    /// <summary>压栈只为给局部腾地方：入口时没有定义的寄存器写进自己的帧不算写入，局部的写入与 arm64 移动栈指针之后的相同。</summary>
+    private static void UndefinedSpills(Assertions check)
+    {
+        // push rax；mov byte [rsp+7], 0；读回来。
+        static string Writes(MachineFunction function) => string.Join("；", function.Blocks[0].Statements.OfType<Store>().Select(w => $"{w.Target} {w.Value}"));
+        check.Equal("&frame_m1 0x0", Writes(Lifted("50c644240700488d7c24078a4424070fb6c0")), "入口未定义的寄存器（x64）：压 rax 腾地方，只留局部的写入");
+        check.Equal("&frame_m1 0x0", Writes(Lifted([0xd10043ff, 0x39003fff, 0x91003fe0, 0x39403fe0])), "入口未定义的寄存器（arm64）：移动栈指针，局部的写入相同");
+        check.Equal("", Writes(Lifted([0xf81f0fe9])), "入口未定义的寄存器（arm64）：x9 不传实参，写进帧里不算写入");
+        // 反例：要恢复的寄存器、实参、返回地址、结果缓冲区的地址都有定义；不在自己帧里的写入不动。
+        foreach (var (name, code) in new[] { ("被调方保存的寄存器", "53"), ("实参", "57"), ("写到别处", "488907") })
+            check.True(Lifted(code).Blocks[0].Statements.OfType<Store>().Count() == 1, $"入口未定义的寄存器反例（x64）：{name}");
+        foreach (var (name, word) in new[] { ("被调方保存的寄存器", 0xf81f0ff3u), ("返回地址", 0xf81f0ffeu), ("结果缓冲区的地址", 0xf81f0fe8u), ("写到别处", 0xf9000009u) })
+            check.True(Lifted([word]).Blocks[0].Statements.OfType<Store>().Count() == 1, $"入口未定义的寄存器反例（arm64）：{name}");
     }
 
     /// <summary>部分写：x64 的 8、16 位写与标量浮点写保留寄存器其余的位。其余的位没有人读时，与 arm64 的扩展读取是同一个式子。</summary>

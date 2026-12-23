@@ -13,6 +13,7 @@ namespace Cpp2CS.Machine.Ssa;
 /// <item>同一个值的倍数只写一次：x &lt;&lt; 3 而不是 x * 8，x * 24 而不是 (x + (x &lt;&lt; 1)) &lt;&lt; 3。倍数是 2 的幂时写左移，其余写乘法。</item>
 /// <item>部分写不带着没有人读的旧值。x64 的 8、16 位写与标量浮点写保留寄存器其余的位，arm64 的读取总是扩展到整个寄存器；
 /// 其余的位没有人读时两者相同，写成零扩展。</item>
+/// <item>没有定义的寄存器写进自己的帧不算写入。x64 用一次压栈给局部腾地方，压的是入口时没有意义的寄存器；arm64 直接移动栈指针。</item>
 /// </list>
 /// </summary>
 public static class CanonicalForm
@@ -22,6 +23,18 @@ public static class CanonicalForm
 
     /// <summary>表达式与部分写都改成规范写法，返回是否有改动。</summary>
     internal static bool Run(MachineFunction function) => Expressions(function) | PartialWrites(function);
+
+    /// <summary>
+    /// 入口块里把没有定义的寄存器写进自己的帧：删去。调用会破坏、又不用来传实参的寄存器，入口时没有定义（返回地址除外）。
+    /// 需要调用约定，所以只在提升时做一次，不随传播重复。
+    /// </summary>
+    internal static void DropUndefinedSpills(MachineFunction function, CallingConvention convention)
+    {
+        var undefined = convention.Clobbered.Except([.. convention.IntegerArguments, .. convention.FloatArguments]).ToHashSet();
+        if (convention.IndirectResult is { } buffer) undefined.Remove(buffer);
+        if (convention.ReturnLink is { } link) undefined.Remove(link);
+        function.EntryBlock.Statements.RemoveAll(s => s is Store { Target: FrameAddress { Offset: < 0 }, Value: Use { Variable: { Version: 0, Storage: var source } } } && undefined.Contains(source));
+    }
 
     /// <summary>旧值没有人读的部分写换成零扩展。</summary>
     private static bool PartialWrites(MachineFunction function)

@@ -16,7 +16,8 @@ public static class Lowering
         SsaBuilder.Build(function, dominators, s => s.Bank is Bank.Gpr or Bank.Vec or Bank.Flags or Bank.Temp, calls, convention.StackPointer);
         var errors = SsaCheck.Verify(function, dominators);
         if (errors.Count > 0) return errors.Select(e => "构建: " + e).ToList();
-        Propagate.Run(function, dominators);
+        Propagate.Run(function, dominators, convention.StackPointer);
+        CanonicalForm.DropUndefinedSpills(function, convention);
         return Verify(function, dominators);
     }
 
