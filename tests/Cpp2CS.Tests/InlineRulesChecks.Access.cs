@@ -88,18 +88,24 @@ internal static partial class InlineRulesChecks
         Access_TemplateChecksAfterReturn(check);
         Access_ReturnedTruthDecides(check);
         Access_TypeConstructedAtStartup(check);
+        Access_FoldedConstantArgument(check);
         Access_ReceiverWithoutStorage(check);
         Access_ConstructorWithoutStorage(check);
         Access_WholeStructArgument(check);
         Access_StructUsedByFields(check);
         Access_StructArgumentIsStable(check);
+        Access_NegatedFlag(check);
         Access_BoxedBaseCall(check);
+        Access_Terms(check);
         Access_NestedMergeKeepsInterface(check);
         Access_InternalCallNames(check);
         Access_FieldBehindHiddenHelper(check);
         Access_HelperInlinedOnlyInCaller(check);
         Access_SlowPathStaysCalled(check);
         Access_FlagPassedBefore(check);
+        Access_ReorderedSum(check);
+        Access_ObjectAndNumberPlaces(check);
+        Access_KnownCast(check);
         Access_WrittenBeforeBinding(check);
         Access_StorageAfterBinding(check);
         Access_LoopCondition(check);
@@ -314,6 +320,29 @@ internal static partial class InlineRulesChecks
         }
     }
 
+    /// <summary>常量实参代入之后折叠掉了：由得数解出实参；没有哪个数算得出这个得数时不折回。</summary>
+    private static void Access_FoldedConstantArgument(Assertions check)
+    {
+        var f = new Lab();
+        var single = f.E.Types.Single;
+        var secret = f.Hidden(f.Pool, "Radians", f.E.Void, ("x", single));
+        var turn = f.Method(f.Pool, "Turn", f.E.Void, ("degrees", single));
+        ManagedValue Number(float value) => new ConstantValue(BitConverter.SingleToUInt32Bits(value), single, 32);
+        const float factor = 0.0174532924f;
+        float? Solved(BinOp op, float k, float target)
+        {
+            var caller = f.Caller(f.E.Void);
+            var result = f.Fold(caller, f.One(caller, f.Secret(0x10, secret, null, null, Number(target)), new ManagedReturn(0x11, null)),
+                (turn, f.One(turn, f.Call(1, secret, null, null, new BinaryValue(op, f.Arg(0, single), Number(k), single, 32)), new ManagedReturn(2, null))));
+            return Lab.Found(result, turn)?.Invocation.Arguments is [ConstantValue { Bits: var bits }] ? BitConverter.UInt32BitsToSingle((uint)bits) : null;
+        }
+        check.True(Solved(BinOp.FMul, factor, 90f * factor) is 90f, "访问权限：由乘积解出角度，取写法最短的数");
+        check.True(Solved(BinOp.FMul, factor, 0f) is 0f, "访问权限：由零解出零");
+        check.True(Solved(BinOp.FAdd, 1.5f, -0.25f) is -1.75f, "访问权限：由和解出加数");
+        check.True(Solved(BinOp.FMul, 3f, BitConverter.UInt32BitsToSingle(0x3f800001)) is { } third && third * 3f == BitConverter.UInt32BitsToSingle(0x3f800001) || Solved(BinOp.FMul, 3f, BitConverter.UInt32BitsToSingle(0x3f800001)) is null, "访问权限：解出的数代回去必须一位不差");
+        check.True(Solved(BinOp.FMul, 0f, 1f) is null, "访问权限：没有哪个数乘零得一，不折回");
+    }
+
     /// <summary>(a * b).Length()：值类型的接收者整个在寄存器里，没有地址可绑，先存进新局部。</summary>
     private static void Access_ReceiverWithoutStorage(Assertions check)
     {
@@ -436,6 +465,24 @@ internal static partial class InlineRulesChecks
         }
     }
 
+    /// <summary>flag = !value：写进去的是常量时，由取反解出实参。</summary>
+    private static void Access_NegatedFlag(Assertions check)
+    {
+        var f = new Lab();
+        var thread = f.Class("Worker");
+        var type = Env.Ref(thread);
+        var (outer, count) = (f.E.AddField(thread, "outer", FieldAttributes.Private, f.E.Bool), f.E.AddField(thread, "count", FieldAttributes.Private, f.E.Int32));
+        var set = f.Instance(thread, "Set", f.E.Void, ("count", f.E.Int32), ("current", f.E.Bool));
+        var self = new ArgumentValue(-1, type, 64);
+        var template = f.One(set, new ManagedStore(1, f.Field(self, count), f.Arg(0, f.E.Int32)), new ManagedStore(2, f.Field(self, outer), new NegatedValue(f.Arg(1, f.E.Bool), f.E.Bool)), new ManagedReturn(3, null));
+        foreach (var bits in new[] { 0UL, 1UL })
+        {
+            var caller = f.Caller(f.E.Void, ("w", type), ("n", f.E.Int32));
+            var result = f.Fold(caller, f.One(caller, new ManagedStore(0x10, f.Field(f.Arg(0, type), count, 0x10, true), f.Arg(1, f.E.Int32)), new ManagedStore(0x11, f.Field(f.Arg(0, type), outer, 0x11, true), new ConstantValue(bits, f.E.Bool, 8)), new ManagedReturn(0x12, null)), (set, template));
+            check.True(Lab.Found(result, set)?.Invocation.Arguments is [ArgumentValue { Index: 1 }, ConstantValue { Bits: var passed }] && passed == (bits ^ 1), $"访问权限：取反之后写进 {bits}，实参是 {bits ^ 1}");
+        }
+    }
+
     /// <summary>值类型里的 base.M()：装箱值直接作接收者；它还有别的用处、或是分派调用时不动。</summary>
     private static void Access_BoxedBaseCall(Assertions check)
     {
@@ -450,6 +497,19 @@ internal static partial class InlineRulesChecks
         check.True(Direct(Written(false, false)), "访问权限：base 调用的接收者就是刚装箱的值");
         check.True(!Direct(Written(true, false)), "访问权限：分派调用不改");
         check.True(!Direct(Written(false, true)), "访问权限：装箱结果还有别的用处时不改");
+    }
+
+    private static void Access_Terms(Assertions check)
+    {
+        var f = new Lab();
+        var terms = new TermTable(f.E.Types);
+        var reference = terms.Atom(AtomKind.Argument, 0, 64);
+        var (_, fields) = f.Struct("Pair", ("x", f.E.Int32));
+        check.True(ReferenceEquals(terms.Address(terms.ReferenceRoot(reference, FieldPath.Empty)), reference), "访问权限：引用所指整个位置的地址就是这个引用");
+        check.True(!ReferenceEquals(terms.Address(terms.ReferenceRoot(reference, terms.Path([Env.Ref(fields[0])]))), reference), "访问权限：引用所指结构体的字段地址不是这个引用");
+        ulong Bits(float value) => BitConverter.SingleToUInt32Bits(value);
+        check.True(terms.Binary(BinOp.FMul, terms.Constant(Bits(3f), 32), terms.Constant(Bits(0.5f), 32), 32) is { IsConstant: true } product && product.Bits == Bits(1.5f), "访问权限：浮点常量按单精度折叠");
+        check.True(terms.Binary(BinOp.FDiv, terms.Constant(Bits(0f), 32), terms.Constant(Bits(0f), 32), 32) is { IsConstant: false }, "访问权限：得数是 NaN 时不折叠");
     }
 
     private static MethodRecoveryResult Lowered(FoldedCallChecks.Fixture f, MethodDef caller, ProgramFacts facts, params Block[] blocks)
@@ -602,6 +662,69 @@ internal static partial class InlineRulesChecks
         check.True(Read(argument) is null, "存储：形参没有绑定，可能写的是这个对象，内容说不清");
         check.True(solver.Unify(formal, argument) && Read(argument) is { IsConstant: true, Bits: 7 }, "存储：形参绑定之后，写过的就是这个对象的字段");
         check.True(Read(other) is null, "存储：另一个对象可能与它是同一个，内容说不清");
+    }
+
+    /// <summary>连加的次序：编译器按各处的情形重排，单独编译与内联出来的不同。逐项对应，少一项、多一项都不行；减法与浮点不能重排。</summary>
+    private static void Access_ReorderedSum(Assertions check)
+    {
+        foreach (var (name, op, repeated) in new[] { ("连加", BinOp.Add, false), ("异或", BinOp.Xor, false), ("有一项不同", BinOp.Add, true), ("浮点加", BinOp.FAdd, false), ("连减", BinOp.Sub, false) })
+        {
+            var f = new Lab();
+            var number = op == BinOp.FAdd ? f.E.Types.Single : f.E.Int32;
+            var (type, fields) = f.Struct("Colour", ("r", number), ("g", number), ("b", number));
+            var colour = Env.Ref(type);
+            var core = f.Hidden(f.Pool, "Mix", f.E.Void, ("n", number));
+            var blend = f.Method(f.Pool, "Blend", f.E.Void, ("c", colour));
+            ManagedValue Two(ManagedValue left, ManagedValue right) => new BinaryValue(op, left, right, number, 32);
+            ManagedValue Part(int i) => f.Field(f.Arg(0, colour), fields[i]);
+            var caller = f.Caller(f.E.Void, ("c", colour));
+            var result = f.Fold(caller, f.One(caller, f.Secret(0x10, core, null, null, Two(Two(Part(2), Part(repeated ? 2 : 0)), Part(1))), new ManagedReturn(0x11, null)),
+                (blend, f.One(blend, f.Call(1, core, null, null, Two(Two(Part(1), Part(2)), Part(0))), new ManagedReturn(2, null))));
+            check.Equal(!repeated && op is BinOp.Add or BinOp.Xor, Lab.Found(result, blend) is not null, "访问权限：实参里几项的次序不同，" + name);
+        }
+        var terms = new TermTable(new Lab().E.Types);
+        Term Atom(int id) => terms.Atom(AtomKind.Argument, id, 32);
+        var (x, y, z) = (Atom(1), Atom(2), Atom(3));
+        Term Op(BinOp op, Term left, Term right) => terms.Binary(op, left, right, 32);
+        check.True(ReferenceEquals(Op(BinOp.Xor, Op(BinOp.Xor, x, y), z), Op(BinOp.Xor, x, Op(BinOp.Xor, z, y))), "项：连续的异或不看次序");
+        check.True(ReferenceEquals(Op(BinOp.Xor, Op(BinOp.Xor, x, y), x), y) && ReferenceEquals(Op(BinOp.Or, Op(BinOp.Or, x, y), x), Op(BinOp.Or, y, x)), "项：异或里成对的项消去，或里重复的项只留一个");
+        check.True(ReferenceEquals(Op(BinOp.Add, Op(BinOp.Add, x, terms.Constant(3, 32)), Op(BinOp.Add, y, terms.Constant(4, 32))), Op(BinOp.Add, Op(BinOp.Add, y, x), terms.Constant(7, 32))), "项：连加里的常量合成一个");
+        check.True(!ReferenceEquals(Op(BinOp.Add, Op(BinOp.Add, x, y), y), Op(BinOp.Add, x, y)), "反例：连加里重复的项各算一次");
+    }
+
+    /// <summary>object 的位置与 int 的位置不会是同一处：写其中一个不影响另一个，编译器可以把读取提到写入之前。</summary>
+    private static void Access_ObjectAndNumberPlaces(Assertions check)
+    {
+        foreach (var same in new[] { false, true })
+        {
+            var f = new Lab();
+            var written = same ? (TypeRef)f.E.Int32 : f.Object;
+            var core = f.Hidden(f.Pool, "Core", f.E.Void, ("n", f.E.Int32));
+            var set = f.Method(f.Pool, "Set", f.E.Void, ("to", new ByRefRef(written)), ("value", written), ("n", new ByRefRef(f.E.Int32)));
+            ManagedValue Place(int index, TypeRef type) => new IndirectValue(new ArgumentValue(index, new ByRefRef(type), 64), type, f.Width(type));
+            var caller = f.Caller(f.E.Void, ("to", new ByRefRef(written)), ("value", written), ("n", new ByRefRef(f.E.Int32)));
+            var read = f.Local(1, f.E.Int32);
+            var result = f.Fold(caller, f.One(caller, f.Let(0x10, read, Place(2, f.E.Int32)), new ManagedStore(0x11, Place(0, written), f.Arg(1, written)), f.Secret(0x12, core, null, null, read), new ManagedReturn(0x13, null)),
+                (set, f.One(set, new ManagedStore(1, Place(0, written), f.Arg(1, written)), f.Call(2, core, null, null, Place(2, f.E.Int32)), new ManagedReturn(3, null))));
+            check.Equal(!same, Lab.Found(result, set) is not null, same ? "访问权限：两处都是 int，可能是同一处，不能调换" : "访问权限：对象与数的位置不重叠，读写可以调换");
+        }
+    }
+
+    /// <summary>不会失败的转换：已经检查过的、向上的。会失败的转换多一条抛出的路径。</summary>
+    private static void Access_KnownCast(Assertions check)
+    {
+        foreach (var (name, known, up, test) in new[] { ("前面检查过", true, false, false), ("向上转换", false, true, false), ("可能失败", false, false, false), ("判断向上的类型", false, true, true), ("判断更具体的类型", false, false, true) })
+        {
+            var f = new Lab();
+            var (low, high) = (Env.Ref(f.Class("Leaf", f.Object)), f.Object);
+            var (from, to) = up ? ((TypeRef)low, (TypeRef)high) : (high, low);
+            var core = f.Hidden(f.Pool, "Core", f.E.Void, ("x", to));
+            var send = f.Method(f.Pool, "Send", f.E.Void, ("x", from));
+            var caller = f.Caller(f.E.Void, ("x", from));
+            var result = f.Fold(caller, f.One(caller, f.Secret(0x10, core, null, null, f.Arg(0, from)), new ManagedReturn(0x11, null)),
+                (send, f.One(send, f.Call(1, core, null, null, test ? new IsInstValue(f.Arg(0, from), to) : new CheckedCastValue(f.Arg(0, from), to) { Known = known }), new ManagedReturn(2, null))));
+            check.Equal(known || up, Lab.Found(result, send) is not null, "访问权限：模板里的类型转换，" + name);
+        }
     }
 
     /// <summary>减到零为止：模板写过计数再读回来，读写之间才由判断定下是哪个对象。写的与读的是同一处。</summary>

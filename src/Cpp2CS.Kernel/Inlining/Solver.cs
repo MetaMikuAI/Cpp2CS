@@ -150,6 +150,13 @@ internal sealed class Solver(TermTable terms, ManagedTypes? types = null)
         }
         // 含单个未绑定形参的常量运算直接解出形参的常数值（零扩展的乘法、移位、加减），再按结构比较。
         if (c.IsConstant && SolveConstant(t, c, trial)) return true;
+        // 结合的次序不同时，两个运算数各自对得上也可能配错了项：可以重排的运算先逐项对应。
+        if (t.IsOp(OpCode.Binary) && t.Width == c.Width && TermTable.Associative(t.BinOp))
+        {
+            var before = new Dictionary<Term, Term>(trial, ReferenceEqualityComparer.Instance);
+            if (MatchParts(t, c, trial)) return true;
+            Restore(trial, before);
+        }
         // 地址加上形参偏移等于未加偏移的地址：偏移只能为零。
         if (t.IsOp(OpCode.Binary) && t.BinOp == BinOp.Add && TryAddIdentity(t, c, trial)) return true;
         if (t.Kind != c.Kind || t.Code != c.Code || t.Aux != c.Aux || t.Width != c.Width || t.Args.Length != c.Args.Length
@@ -166,9 +173,41 @@ internal sealed class Solver(TermTable terms, ManagedTypes? types = null)
             foreach (var (k, v) in saved) trial[k] = v;
             if (MatchFree(t.Args[0], c.Args[1], trial) && MatchFree(t.Args[1], c.Args[0], trial)) return true;
         }
-        trial.Clear();
-        foreach (var (k, v) in saved) trial[k] = v;
-        return false;
+        return Restore(trial, saved);
+    }
+
+    /// <summary>
+    /// 连加、连异或一类：不看结合的次序，逐项对应。不含形参的项两侧都要有；余下只有一项含形参时，调用方余下的各项合起来就是它，
+    /// 有几项时个数要相同，依次试着对应。
+    /// </summary>
+    private bool MatchParts(Term t, Term c, Dictionary<Term, Term> trial)
+    {
+        var (op, width) = (t.BinOp, t.Width);
+        var rest = TermTable.Parts(c, op, width).ToList();
+        var open = new List<Term>();
+        foreach (var part in TermTable.Parts(t, op, width))
+            if (part.HasFormal) open.Add(part);
+            else if (rest.FindIndex(p => ReferenceEquals(p, part)) is >= 0 and var at) rest.RemoveAt(at);
+            else return false;
+        if (rest.Count == 0) return false;
+        if (open is [var only]) return MatchFree(only, rest is [var single] ? single : terms.Chain(op, rest, width), trial);
+        const int most = 4;
+        return open.Count == rest.Count && open.Count <= most && Assign(0);
+
+        bool Assign(int index)
+        {
+            if (index == open.Count) return true;
+            var saved = new Dictionary<Term, Term>(trial, ReferenceEqualityComparer.Instance);
+            for (var i = 0; i < rest.Count; i++)
+            {
+                var candidate = rest[i];
+                rest.RemoveAt(i);
+                if (MatchFree(open[index], candidate, trial) && Assign(index + 1)) return true;
+                rest.Insert(i, candidate);
+                Restore(trial, saved);
+            }
+            return false;
+        }
     }
 
     private bool TryAddIdentity(Term t, Term c, Dictionary<Term, Term> trial)
@@ -217,6 +256,13 @@ internal sealed class Solver(TermTable terms, ManagedTypes? types = null)
                     else if (t.Conv == ConvKind.Bitcast && arg.Width == c.Width) Ok = Try(arg, c.Bits, arg.Width);
                     break;
                 }
+            // 真假的取反与判断：布尔形参的取值由得数定。
+            case TermKind.Operation when t.Op == OpCode.Not:
+                Ok = Try(t.Args[0], c.Bits ^ 1, 1);
+                break;
+            case TermKind.Operation when t.Op == OpCode.ToBit && t.Args[0].Bit:
+                Ok = Try(t.Args[0], c.Bits, t.Args[0].Width);
+                break;
             case TermKind.Operation when t.Op == OpCode.Binary:
                 {
                     var width = t.Width;
@@ -229,7 +275,9 @@ internal sealed class Solver(TermTable terms, ManagedTypes? types = null)
                     if (left is null || constant is null) break;
                     var k = constant.Bits & mask;
                     var target = c.Bits & mask;
-                    if (t.BinOp == BinOp.Add) Ok = Try(left, (target - k) & mask, width);
+                    if (t.BinOp is BinOp.FAdd or BinOp.FMul || t.BinOp is BinOp.FSub or BinOp.FDiv && t.Args[0] == left)
+                        Ok = TermTable.InvertFloat(t.BinOp, k, target, width) is { } x && Try(left, x, width);
+                    else if (t.BinOp == BinOp.Add) Ok = Try(left, (target - k) & mask, width);
                     else if (t.BinOp == BinOp.Sub && t.Args[0] == left) Ok = Try(left, (target + k) & mask, width);
                     else if (t.BinOp == BinOp.Mul)
                     {

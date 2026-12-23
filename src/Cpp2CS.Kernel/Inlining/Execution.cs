@@ -402,6 +402,8 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
             return false;
         if (x.Root == RootKind.Reference || y.Root == RootKind.Reference)
         {
+            // CLR 不允许对象引用与别的内容占同一处存储，显式布局也不行。
+            if (HoldsObject(x) is { } object1 && HoldsObject(y) is { } object2 && object1 != object2) return false;
             var (reference, other) = x.Root == RootKind.Reference ? (x, y) : (y, x);
             if (other.Root != RootKind.Reference && Private(side, other)) return false;
             if (other.Root is RootKind.Field or RootKind.Element or RootKind.MultiElement && Predates(reference.Args[0], other.Args[0])) return false;
@@ -437,6 +439,20 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
     private static bool Within(FieldPath inner, FieldPath outer) =>
         inner.Count == 0 || inner.Fields.Concat(outer.Fields).Any(Explicit)
         || Enumerable.Range(0, outer.Count).Any(k => Effects.MemoryFootprint.Overlap(inner.Fields, outer.Fields[k..]));
+
+    /// <summary>静态类型已经说明转换不会失败：是它自己，或它的基类与接口。数组元素写入的类型检查按元素类型生成，元素类型是 object 时就是这样。</summary>
+    internal bool Certain(TypeRef from, TypeRef to) => from is not GenericParameterRef && to is not GenericParameterRef
+        && ManagedTypes.IsReferenceType(from) && ManagedTypes.IsReferenceType(to) && types.IsAssignable(from, to);
+
+    /// <summary>标量位置里放的是不是对象引用；类型未知，或是类型形参时为 null。</summary>
+    private static bool? HoldsObject(Term location)
+    {
+        var path = TermTable.PathOf(location);
+        var type = path.Count > 0 ? path.Fields[^1] is { DeclaringType: DefinitionRef owner } field ? field.Field.Type.Substitute(owner.Arguments, []) : path.Fields[^1].Field.Type
+            : location.Root == RootKind.Reference ? (location.Args[0].Hint as ByRefRef)?.Element
+            : location.Root is RootKind.Element or RootKind.MultiElement ? (location.Args[0].Hint as ArrayRef)?.Element : null;
+        return type is null || type.ContainsGenericParameter() ? null : ManagedTypes.IsReferenceType(type);
+    }
 
     private static bool HeapAliasShare(FieldRef a, FieldRef b) => Effects.HeapAlias.MayShare(a, b);
     private static bool Explicit(FieldRef field) => (field.Field.Owner.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.ExplicitLayout;
@@ -942,7 +958,7 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
                             case CheckedCastValue cast:
                                 {
                                     var fails = Terms.Operation(OpCode.CastFails, 0, 1, cast.Target, operand);
-                                    if (!(operand.IsConstant && operand.Bits == 0) && Check(phi, fails, InvalidCast) is { } stop) return stop;
+                                    if (!cast.Known && !Certain(cast.Operand.Type, cast.Target) && !(operand.IsConstant && operand.Bits == 0) && Check(phi, fails, InvalidCast) is { } stop) return stop;
                                     value = operand;
                                     break;
                                 }
@@ -1160,7 +1176,7 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
             case NegatedValue:
                 return Terms.Not(o[0]);
             case IsInstValue isinst:
-                return o[0].IsConstant && o[0].Bits == 0 ? o[0] : Terms.Operation(OpCode.IsInst, 0, 64, isinst.Target, o[0]);
+                return o[0].IsConstant && o[0].Bits == 0 || Certain(isinst.Operand.Type, isinst.Target) ? o[0] : Terms.Operation(OpCode.IsInst, 0, 64, isinst.Target, o[0]);
             case PinnedArrayValue:
                 return Terms.Operation(OpCode.Pin, 0, 64, null, o[0]);
             case PointerOffsetValue:

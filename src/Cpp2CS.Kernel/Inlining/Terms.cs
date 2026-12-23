@@ -341,7 +341,8 @@ internal sealed class TermTable
 
     public static bool Immutable(Term location) => location.Root is RootKind.Length or RootKind.StringLength or RootKind.Bound;
 
-    public Term Address(Term location) => Intern(TermKind.Address, 0, 0, 64, null, [location], false);
+    /// <summary>位置的地址；引用所指的整个位置的地址就是这个引用。</summary>
+    public Term Address(Term location) => location is { Root: RootKind.Reference, Path.Count: 0 } ? location.Args[0] : Intern(TermKind.Address, 0, 0, 64, null, [location], false);
 
     /// <summary>结构体值。显式布局中重叠的叶子（视图）不独立：其分量总由主叶子按字节拼成。</summary>
     public Term Tuple(DefinitionRef type, IReadOnlyList<Term> leaves)
@@ -405,12 +406,72 @@ internal sealed class TermTable
         if (op == BinOp.Sub && ReferenceEquals(a, b)) return Constant(0, width);
         if (op is BinOp.Xor && ReferenceEquals(a, b)) return Constant(0, width);
         if (op is BinOp.And or BinOp.Or && ReferenceEquals(a, b)) return a;
-        var bit = op is BinOp.And && (a.Bit || b.Bit) || op is BinOp.Or or BinOp.Xor && a.Bit && b.Bit;
-        return Intern(TermKind.Operation, (byte)OpCode.Binary, (int)op, width, null, [a, b], bit);
+        if (Associative(op) && !a.HasFormal && !b.HasFormal && (IsChain(a, op, width) || IsChain(b, op, width))) return Chain(op, [.. Parts(a, op, width), .. Parts(b, op, width)], width);
+        return Pair(op, a, b, width);
+    }
+
+    private Term Pair(BinOp op, Term a, Term b, int width) =>
+        Intern(TermKind.Operation, (byte)OpCode.Binary, (int)op, width, null, [a, b], op is BinOp.And && (a.Bit || b.Bit) || op is BinOp.Or or BinOp.Xor && a.Bit && b.Bit);
+
+    /// <summary>可以任意结合的整数运算。编译器按各处的情形重排连加、连异或的次序，单独编译与内联出来的次序不同。</summary>
+    public static bool Associative(BinOp op) => op is BinOp.Add or BinOp.Mul or BinOp.And or BinOp.Or or BinOp.Xor;
+
+    private static bool IsChain(Term term, BinOp op, int width) => term.IsOp(OpCode.Binary) && term.BinOp == op && term.Width == width;
+
+    /// <summary>连续的同一种运算的各项。</summary>
+    public static IEnumerable<Term> Parts(Term term, BinOp op, int width) => IsChain(term, op, width) ? term.Args.SelectMany(a => Parts(a, op, width)) : [term];
+
+    /// <summary>各项按编号排好依次结合，常量放在最后。含未绑定形参的项保持原来的次序，由合一时按项对应。</summary>
+    public Term Chain(BinOp op, IReadOnlyList<Term> parts, int width)
+    {
+        var constants = parts.Where(p => p.IsConstant).ToArray();
+        var ordered = parts.Where(p => !p.IsConstant).OrderBy(p => p.Id).ToList();
+        if (op is BinOp.And or BinOp.Or) ordered = [.. ordered.Distinct(ReferenceEqualityComparer.Instance).Cast<Term>()];
+        else if (op == BinOp.Xor) ordered = [.. ordered.GroupBy(p => p, ReferenceEqualityComparer.Instance).Where(g => g.Count() % 2 == 1).Select(g => (Term)g.Key!)];
+        var constant = constants.Length == 0 ? null : constants.Aggregate((x, y) => Constant(Fold(op, x.Bits, y.Bits, width)!.Value, width));
+        if (ordered.Count == 0) return constant ?? Constant(0, width);
+        var joined = ordered.Aggregate((x, y) => Pair(op, x, y, width));
+        return constant is null ? joined : IsChain(joined, op, width) ? Neutral(op, constant.Bits, width) ? joined : op is BinOp.And or BinOp.Mul && constant.Bits == 0 ? constant : Pair(op, joined, constant, width) : Binary(op, joined, constant, width);
+    }
+
+    private static bool Neutral(BinOp op, ulong constant, int width) => op switch { BinOp.Mul => constant == 1, BinOp.And => (constant & Mask(width)) == Mask(width), _ => constant == 0 };
+
+    /// <summary>
+    /// 浮点四则按同宽的 IEEE 754 运算（就近舍入）求值，与编译器折叠常量的结果相同。得数是 NaN 时不折叠：NaN 的位型不由标准规定。
+    /// </summary>
+    private static ulong? FoldFloat(BinOp op, ulong x, ulong y, int width)
+    {
+        if (width == 32)
+        {
+            var (a, b) = (BitConverter.UInt32BitsToSingle((uint)x), BitConverter.UInt32BitsToSingle((uint)y));
+            var r = op switch { BinOp.FAdd => a + b, BinOp.FSub => a - b, BinOp.FMul => a * b, BinOp.FDiv => a / b, _ => float.NaN };
+            return float.IsNaN(r) ? null : BitConverter.SingleToUInt32Bits(r);
+        }
+        if (width != 64) return null;
+        var (c, d) = (BitConverter.UInt64BitsToDouble(x), BitConverter.UInt64BitsToDouble(y));
+        var s = op switch { BinOp.FAdd => c + d, BinOp.FSub => c - d, BinOp.FMul => c * d, BinOp.FDiv => c / d, _ => double.NaN };
+        return double.IsNaN(s) ? null : BitConverter.DoubleToUInt64Bits(s);
+    }
+
+    /// <summary>
+    /// 使 x op k 恰等于 target 的 x：由逆运算估出，再在相邻的几个浮点数里找。编译器把实参代入之后折叠掉了原来的写法，满足等式的数都等价，
+    /// 取十进制写法最短的（源码里写的多半是它）。没有时为 null。
+    /// </summary>
+    public static ulong? InvertFloat(BinOp op, ulong k, ulong target, int width)
+    {
+        if (width is not (32 or 64) || op is not (BinOp.FAdd or BinOp.FSub or BinOp.FMul or BinOp.FDiv)) return null;
+        var inverse = op switch { BinOp.FAdd => BinOp.FSub, BinOp.FSub => BinOp.FAdd, BinOp.FMul => BinOp.FDiv, _ => BinOp.FMul };
+        if (FoldFloat(inverse, target, k, width) is not { } estimate) return null;
+        string Text(ulong bits) => width == 32 ? BitConverter.UInt32BitsToSingle((uint)bits).ToString("R", System.Globalization.CultureInfo.InvariantCulture)
+            : BitConverter.UInt64BitsToDouble(bits).ToString("R", System.Globalization.CultureInfo.InvariantCulture);
+        const int near = 4;
+        return Enumerable.Range(-near, 2 * near + 1).Select(d => (estimate + (ulong)(long)d) & Mask(width)).Where(x => FoldFloat(op, x, k, width) == (target & Mask(width)))
+            .OrderBy(x => Text(x).Length).ThenBy(x => Math.Abs((long)(x - estimate))).Select(x => (ulong?)x).FirstOrDefault();
     }
 
     private static ulong? Fold(BinOp op, ulong x, ulong y, int width)
     {
+        if (op is BinOp.FAdd or BinOp.FSub or BinOp.FMul or BinOp.FDiv) return FoldFloat(op, x, y, width);
         var m = Mask(width);
         var shift = (int)(y & (ulong)(width - 1));
         return op switch

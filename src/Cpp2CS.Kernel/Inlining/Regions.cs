@@ -183,7 +183,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
                         ? terms.Choice(cc, ct, cf, choice.Width) : null;
                     break;
                 case IsInstValue isinst:
-                    result = Evaluate(isinst.Operand) is { } o ? terms.Operation(OpCode.IsInst, 0, 64, isinst.Target, o) : null;
+                    result = Evaluate(isinst.Operand) is { } o ? interpreter.Certain(isinst.Operand.Type, isinst.Target) ? o : terms.Operation(OpCode.IsInst, 0, 64, isinst.Target, o) : null;
                     break;
                 default:
                     return null;

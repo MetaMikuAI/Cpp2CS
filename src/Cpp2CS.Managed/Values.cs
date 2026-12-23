@@ -42,7 +42,11 @@ public sealed record UnboxValue(ManagedValue Operand, TypeRef Target, int Width)
 /// <summary>isinst：Operand 是 Target 类型（或其子类、实现）时为 Operand，否则为 null。</summary>
 public sealed record IsInstValue(ManagedValue Operand, TypeRef Target, TypeRef? BoxedType = null) : ManagedValue(BoxedType ?? Target, 64);
 /// <summary>引用类型显式转换；null 原样通过，非兼容对象抛 InvalidCastException。</summary>
-public sealed record CheckedCastValue(ManagedValue Operand, TypeRef Target) : ManagedValue(Target, 64);
+public sealed record CheckedCastValue(ManagedValue Operand, TypeRef Target) : ManagedValue(Target, 64)
+{
+    /// <summary>前面的检查已经说明转换不会失败，只是把静态类型写明。</summary>
+    public bool Known { get; init; }
+}
 public sealed record ArrayLengthValue(ManagedValue Array, TypeRef Type, int Width) : ManagedValue(Type, Width);
 public sealed record StringLengthValue(ManagedValue String, TypeRef Type) : ManagedValue(Type, 32);
 public sealed record ArrayElementValue(ManagedValue Array, ManagedValue Index, TypeRef Type, int Width) : ManagedValue(Type, Width)

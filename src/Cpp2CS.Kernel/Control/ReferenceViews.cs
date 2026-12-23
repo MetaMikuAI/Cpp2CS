@@ -546,7 +546,7 @@ internal static class ReferenceViews
                         && !localType.Equals(local.Type) && localType is not GenericParameterRef && types.IsAssignable(localType, local.Type))
                     {
                         var refined = AccessibleRefinement(localType, local.Type);
-                        return refined.Equals(local.Type) ? local : new CheckedCastValue(local, refined);
+                        return refined.Equals(local.Type) ? local : new CheckedCastValue(local, refined) { Known = true };
                     }
                     return local;
                 case ArgumentValue argument:
@@ -554,7 +554,7 @@ internal static class ReferenceViews
                         && !argumentType.Equals(argument.Type) && argumentType is not GenericParameterRef && types.IsAssignable(argumentType, argument.Type))
                     {
                         var refined = AccessibleRefinement(argumentType, argument.Type);
-                        return refined.Equals(argument.Type) ? argument : new CheckedCastValue(argument, refined);
+                        return refined.Equals(argument.Type) ? argument : new CheckedCastValue(argument, refined) { Known = true };
                     }
                     return argument;
                 case ChoiceValue choice:
