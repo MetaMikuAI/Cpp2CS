@@ -101,9 +101,9 @@ internal sealed partial class BodyBuilder
     private int StorageBits(TypeRef type) => types.StorageBits(type);
 
     /// <summary>
-    /// 位置的托管值。写入目标（store）中值类型的根与中间字段以地址给出：stfld 需要对象引用或托管地址。
+    /// 位置的托管值。写入目标（store）中值类型的根与中间字段以地址给出：stfld 需要对象引用或托管地址。reference：只取它的地址。
     /// </summary>
-    private ManagedValue LocationValue(Location location, ulong address, bool store = false)
+    private ManagedValue LocationValue(Location location, ulong address, bool store = false, bool reference = false)
     {
         var path = location.Path;
         switch (location.Kind)
@@ -128,8 +128,7 @@ internal sealed partial class BodyBuilder
                     if (location.ByteOffset is { } offset)
                         pointer = new PointerOffsetValue(pointer, View(offset, types.Int64, address));
                     if (location is { Strided: true, Index: { } stride })
-                        pointer = new PointerOffsetValue(pointer, new BinaryValue(BinOp.Mul, View(stride, types.Int64, address),
-                            new ConversionValue(ConvKind.ZeroExtend, new SizeOfValue(location.Element!, types.Int32), types.Int64, 64), types.Int64, 64));
+                        pointer = new PointerOffsetValue(pointer, Elements(stride, location.Element!, address));
                     // 无类型指针上元素的字段：先按元素类型解引用，再进入字段。
                     if (location is { Strided: true, Element: { } element } && path.Count > 0)
                     {
@@ -140,13 +139,7 @@ internal sealed partial class BodyBuilder
                 }
             case LocationKind.Element:
                 {
-                    var array = View(location.Base!, location.Through ?? oracle.TypeOf(location.Base!), address);
-                    var index = location.Index is { } i ? ElementIndex(i, address) : new ConstantValue((ulong)location.ConstantIndex, types.Int32, 32);
-                    var element = array.Type is ArrayRef a ? a.Element : location.Type;
-                    ManagedValue value = new ArrayElementValue(array, index, element, Width(element))
-                    {
-                        Checked = !store || (location.Base is { } checkedBase && checkedArrays.Contains(SymTable.Resolve(checkedBase))),
-                    };
+                    var value = ElementAccess(location, store, reference, address);
                     return path.Count == 0 ? value : Nest(store ? new AddressValue(value) : value, path, location.Type, store, address);
                 }
             case LocationKind.MultiElement:
@@ -172,6 +165,10 @@ internal sealed partial class BodyBuilder
         }
         return Hole(address, $"内存 位置 {location.Kind} 尚未接入", location.Type);
     }
+
+    /// <summary>count 个元素的字节数，元素大小写成 sizeof。</summary>
+    private BinaryValue Elements(Sym count, TypeRef element, ulong address) => new(BinOp.Mul, View(count, types.Int64, address),
+        new ConversionValue(ConvKind.ZeroExtend, new SizeOfValue(element, types.Int32), types.Int64, 64), types.Int64, 64);
 
     /// <summary>
     /// 元素下标（ECMA-335 III.4.7）：下标是 int32 或 native int，int32 按符号扩展参与寻址，界外访问抛出 IndexOutOfRangeException。

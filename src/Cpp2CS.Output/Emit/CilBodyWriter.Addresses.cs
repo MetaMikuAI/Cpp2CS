@@ -271,6 +271,7 @@ internal sealed partial class CilBodyWriter
                 case FieldValue field: Walk(field.Receiver, null); break;
                 case AddressValue address: Walk(address.Target, null); break;
                 case PinnedArrayValue pinned: Walk(pinned.Array, null); break;
+                case ArrayDataValue data: Walk(data.Array, null); break;
                 case PointerOffsetValue pointer: Walk(pointer.Pointer, null); Walk(pointer.Offset, null); break;
                 case IndirectValue indirect: Walk(indirect.Address, new ByRefRef(indirect.Type)); break;
                 case ComposedValue composed: foreach (var leaf in composed.Leaves) Walk(leaf.Value, null); break;

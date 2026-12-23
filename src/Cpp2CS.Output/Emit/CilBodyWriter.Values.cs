@@ -127,6 +127,15 @@ internal sealed partial class CilBodyWriter
             case AddressValue a: Address(a.Target); break;
             case PinnedArrayValue pinned:
                 PinArray(pinned); break;
+            case ArrayDataValue data when UnsafeMethods.ArrayData(types, data.Element) is var (dataMethod, cast):
+                Value(data.Array); il.Emit(OpCodes.Callvirt, MethodReference(dataMethod));
+                if (cast is not null) il.Emit(OpCodes.Call, MethodReference(cast));
+                break;
+            case PointerOffsetValue pointer when UnsafeMethods.Offset(types, pointer) is var (offsetMethod, amount):
+                ValueFor(pointer.Pointer, pointer.Pointer.Type);
+                Value(amount); if (amount.Width == 64) il.Emit(OpCodes.Conv_I);
+                il.Emit(OpCodes.Call, MethodReference(offsetMethod));
+                break;
             case PointerOffsetValue pointer:
                 ValueFor(pointer.Pointer, pointer.Pointer.Type is ByRefRef || ManagedTypes.IsNativePointer(pointer.Pointer.Type) ? pointer.Pointer.Type : pointer.Type);
                 Value(pointer.Offset); il.Emit(OpCodes.Conv_I); il.Emit(OpCodes.Add);
@@ -171,6 +180,7 @@ internal sealed partial class CilBodyWriter
                 if (f.Accessor is { } getter) AccessorCall(getter); else il.Emit(OpCodes.Ldfld, FieldReference(f.Field)); break;
             case StaticFieldValue f:
                 if (f.Accessor is { } staticGetter) AccessorCall(staticGetter); else il.Emit(OpCodes.Ldsfld, FieldReference(f.Field)); break;
+            case BinaryValue when UnsafeMethods.Sum(value) is { } sum: Value(sum); break;
             case BinaryValue b: Binary(b); break;
             // 浮点的绝对值、平方根与取整写成 System.Math 的调用（float 经 double 计算：这些运算对 float 的值结果精确，转回 float 不再舍入）
             case UnaryValue math when MathFunctions.Name(math.Op) is not null:

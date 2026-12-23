@@ -68,6 +68,8 @@ public sealed record PendingAccess(ulong Address, string Reason, bool Write);
 public sealed record AddressValue(ManagedValue Target) : ManagedValue(new ByRefRef(Target.Type), 64);
 /// <summary>固定数组并取得首元素地址；null 或空数组返回空指针。</summary>
 public sealed record PinnedArrayValue(ManagedValue Array, ArrayRef ArrayType) : ManagedValue(new PointerRef(ArrayType.Element), 64);
+/// <summary>数组第一个元素的引用，不检查长度：空数组也给出数据区的地址。写成核心库的内部方法，见 <see cref="UnsafeMethods.ArrayData"/>。</summary>
+public sealed record ArrayDataValue(ManagedValue Array, TypeRef Element) : ManagedValue(new ByRefRef(Element), 64);
 /// <summary>非托管指针按字节偏移，不增加数组边界检查。</summary>
 public sealed record PointerOffsetValue(ManagedValue Pointer, ManagedValue Offset) : ManagedValue(Pointer.Type, 64);
 /// <summary>叶子均已证明的结构体值；L4 用 initobj 和逐叶子写入构造。</summary>

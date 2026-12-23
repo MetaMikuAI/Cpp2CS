@@ -144,6 +144,8 @@ internal sealed partial class BodyBuilder
         void OnEdge(Block from, Block to)
         {
             currentOutput = from.Handler != to ? outputs.GetValueOrDefault(from) : null;
+            // 求值的位置：异常可能在块里任何一处离开，只有块的开头之前的事实成立。
+            (currentBlock, currentIndex) = (from, from.Handler == to ? 0 : from.Statements.Count);
             sharedEdge = from.NormalSuccessors.Skip(1).Any();
         }
         while (true)

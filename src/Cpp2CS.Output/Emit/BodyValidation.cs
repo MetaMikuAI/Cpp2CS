@@ -12,6 +12,11 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
     private ulong? address;
     /// <summary>方法体从不写 this 也不取它的地址：ldarg.0 读到的始终是调用者传入的对象。</summary>
     private bool thisUnmodified;
+    /// <summary>引用加偏移要靠 Unsafe 的方法写出；这些方法自己的方法体不能写成调用自己。</summary>
+    private EmissionProblem? OffsetProblem(PointerOffsetValue offset) => offset.Pointer.Type is not ByRefRef ? null
+        : UnsafeMethods.Offset(types, offset) is not var (method, _) || method.Method.Owner == methodContext.Method.Owner ? new(EmissionProblemKind.Unsupported, "引用偏移 核心库没有 Unsafe.Add")
+        : CanAccess(method, null) ? null : new(EmissionProblemKind.AccessDenied, $"访问权限 {method}");
+
     private bool CanAccess(MethodRef method, TypeRef? receiver) => IgnoreAccess || ManagedAccess.Method(types, accessContext, method, receiver);
     private bool CanAccess(TypeRef type) => IgnoreAccess || ManagedAccess.Type(types, accessContext, type);
     private bool CanAccess(FieldRef field, TypeRef? receiver) => IgnoreAccess || ManagedAccess.Field(types, methodContext, field, receiver);
@@ -214,7 +219,8 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
                 return handle.Type.Equals(types.RuntimeTypeHandle) ? null : new(EmissionProblemKind.Unsupported, "类型句柄的托管类型不符");
             case SizeOfValue size:
                 if (!CanAccess(size.Target)) return new(EmissionProblemKind.AccessDenied, $"访问权限 类型 {size.Target}");
-                return size.Type.Equals(types.Int32) && !ManagedTypes.IsReferenceType(size.Target) ? null : new(EmissionProblemKind.Unsupported, "sizeof 的类型不符");
+                // 引用类型的 sizeof 是一个引用的大小（ECMA-335 III.4.25）。
+                return size.Type.Equals(types.Int32) ? null : new(EmissionProblemKind.Unsupported, "sizeof 的类型不符");
             case FieldHandleValue handle:
                 return handle.Type.Equals(types.RuntimeFieldHandle) ? null : new(EmissionProblemKind.Unsupported, "字段句柄的托管类型不符");
             case StaticCallValue call:
@@ -271,8 +277,14 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
                 if (!pinned.Array.Type.Equals(pinned.ArrayType) || !pinned.ArrayType.IsVector
                     || !types.Unmanaged(pinned.ArrayType.Element)) return new(EmissionProblemKind.Unsupported, "固定地址 需要非托管元素的一维数组");
                 break;
+            case ArrayDataValue data:
+                if (data.Array.Type is not ArrayRef { IsVector: true } dataArray || !dataArray.Element.Equals(data.Element)) return new(EmissionProblemKind.Unsupported, "数组 元素类型不符");
+                if (UnsafeMethods.ArrayData(types, data.Element) is not var (dataMethod, castMethod)) return new(EmissionProblemKind.Unsupported, "数组 核心库没有 GetRawSzArrayData");
+                if (!CanAccess(dataMethod, null) || castMethod is not null && !CanAccess(castMethod, null)) return new(EmissionProblemKind.AccessDenied, $"访问权限 {dataMethod}");
+                break;
             case PointerOffsetValue pointer:
-                if (pointer.Pointer.Type is not PointerRef || pointer.Offset.Width != 64 || types.Kind(pointer.Offset.Type) != TypeKind.Int) return new(EmissionProblemKind.Unsupported, "指针偏移 类型或位宽不符");
+                if (pointer.Pointer.Type is not (PointerRef or ByRefRef) || pointer.Offset.Width != 64 || types.Kind(pointer.Offset.Type) != TypeKind.Int) return new(EmissionProblemKind.Unsupported, "指针偏移 类型或位宽不符");
+                if (OffsetProblem(pointer) is { } offsetProblem) return offsetProblem;
                 break;
             case ConstantValue c:
                 if (!(types.Kind(c.Type) is TypeKind.Int or TypeKind.Bool or TypeKind.Float or TypeKind.Double
@@ -306,6 +318,9 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
                 if (bitcast.Width != bitcast.Operand.Width || bitcast.Width != types.Bits(bitcast.Type)
                     || BitConversions.Find(types, bitcast.Operand.Type, bitcast.Type) is null)
                     return new(EmissionProblemKind.Unsupported, "转换 浮点位重解释缺少同宽核心库方法");
+                break;
+            case BinaryValue when UnsafeMethods.Sum(value) is { } sum:
+                if (OffsetProblem(sum) is { } sumProblem) return sumProblem;
                 break;
             case BinaryValue b:
                 if (b.Width == 0 || b.Left.Width == 0 || b.Right.Width == 0)

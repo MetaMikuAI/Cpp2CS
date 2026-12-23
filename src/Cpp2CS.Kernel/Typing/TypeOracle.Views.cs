@@ -118,6 +118,15 @@ public sealed partial class TypeOracle
     }
 
     /// <summary>
+    /// 访问用的下标就是检查过的那个。元素按 64 位下标访问时，检查可以只看它的低 32 位；反过来，检查看了 64 位而元素只用低 32 位，界外的情形不同。
+    /// </summary>
+    public static bool SameIndex(SymTable syms, Sym used, Sym tested)
+    {
+        (used, tested) = (ArrayIndex(syms, used), ArrayIndex(syms, tested));
+        return ReferenceEquals(used, tested) || used.Width == 64 && tested.Width == 32 && ReferenceEquals(syms.Slice(used, 0, 32), tested);
+    }
+
+    /// <summary>
     /// 托管数组下标的来源：去掉比例寻址丢弃的高位与 32 位扩展，供元素访问和边界检查共同使用。
     /// 截到 32 位是源码里的转换（a[(int)x]），下标就是截断之后的值，不能换成截断之前的；截自更宽的结构体时取的是它的字段，只补回丢掉的高位。
     /// 这些表示仅在数组的越界语义下等价，不用于非托管指针的字节偏移。
