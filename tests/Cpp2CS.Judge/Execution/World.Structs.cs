@@ -74,6 +74,19 @@ internal sealed partial class World
         return result;
     }
 
+    private ulong? stringDataOffset;
+
+    /// <summary>
+    /// 返回值是运行时常量的调用：RuntimeHelpers.OffsetToStringData 是字符串首字符的偏移，随意给一个数会让两侧都去读字符串之外的内存。
+    /// 按入口地址认：几个方法共用这份机器码时，返回的都是这个数。调用事件照常记。
+    /// </summary>
+    public byte[]? ConstantReturn(MethodRef callee, TypeRef type)
+    {
+        stringDataOffset ??= Types.CorlibDefinition("System.Runtime.CompilerServices.RuntimeHelpers")?.Methods.FirstOrDefault(m => m is { Name: "get_OffsetToStringData", IsStatic: true, Parameters.Count: 0 }) is { } method
+            ? Index.CodeAddress(new(method, [], [])) : 0;
+        return stringDataOffset != 0 && !Aapcs64Classifier.IsStruct(type) && Index.CodeAddress(callee) == stringDataOffset ? StructAbi.Bytes((ulong)RuntimeLayout.StringChars, StorageSize(type)) : null;
+    }
+
     public byte[] ReturnBytes(int ordinal, TypeRef type)
     {
         if (!Aapcs64Classifier.IsStruct(type)) return StructAbi.Bytes(ReturnValue(ordinal, type), StorageSize(type));

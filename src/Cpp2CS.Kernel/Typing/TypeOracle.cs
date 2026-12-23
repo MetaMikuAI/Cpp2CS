@@ -795,7 +795,13 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     {
         value = SymTable.Resolve(value);
         if (linear.TryGetValue(value, out var known) && known.Terms.All(t => ReferenceEquals(SymTable.Resolve(t.Atom), t.Atom))) return known;
-        return linear[value] = LinearForm.Of(values.Syms, value);
+        var form = LinearForm.Of(values.Syms, value);
+        // 字符串首字符的偏移，源码是取运行时常量（fixed 语句），没有内联时是一次调用。几个函数共用这份代码也一样，返回的都是这个数。
+        foreach (var (atom, factor) in form.Terms)
+            if (value.Width == 64 && ArrayIndex(values.Syms, atom) is ResultSym { Index: 0, Site: var call } && shapes(call).Candidates.Any(LibraryContracts.StringDataOffset))
+                return linear[value] = Linear(values.Syms.Binary(BinOp.Add, value, values.Syms.Binary(BinOp.Mul,
+                    values.Syms.Binary(BinOp.Sub, values.Syms.Const((ulong)Layout.StringChars, 64), atom, 64), values.Syms.Const(unchecked((ulong)factor), 64), 64), 64));
+        return linear[value] = form;
     }
 
     /// <summary>

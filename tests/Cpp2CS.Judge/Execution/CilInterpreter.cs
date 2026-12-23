@@ -1118,7 +1118,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         catch (PlannedThrow e) { throw new CilThrow(side.TypeOf(e.Object), e.Object); }
         index.StructAbi.WriteBack(side, callee, ordinal, rawArguments);
         var returnType = callee.Method.ReturnType.Substitute(callee.TypeArguments, callee.MethodArguments);
-        return ManagedTypes.IsVoid(returnType) ? null : FromBytes(returnType, side.EnumArrayReturn(callee, bits) ?? world.ReturnBytes(ordinal, returnType));
+        return ManagedTypes.IsVoid(returnType) ? null : FromBytes(returnType, side.EnumArrayReturn(callee, bits) ?? world.ConstantReturn(callee, returnType) ?? world.ReturnBytes(ordinal, returnType));
     }
 
     // —— 值的表示 ——

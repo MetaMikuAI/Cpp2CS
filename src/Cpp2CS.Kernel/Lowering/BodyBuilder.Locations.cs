@@ -157,10 +157,14 @@ internal sealed partial class BodyBuilder
             // 字符串的第 i 个字符：ref 首字符再加下标，源码的 get_Chars 和 GetRawStringData 就是这样写的。
             case LocationKind.StringChar when oracle.FieldAt(types.String, oracle.Layout.StringChars, 16, false, false) is ([var first], var character):
                 {
-                    var start = FieldAccess(View(location.Base!, types.String, address), first, character, store, address);
+                    // 字段引用不到、GetRawStringData 引用得到时直接调用它：它做的就是判空再取首字符的引用。
+                    var text = View(location.Base!, types.String, address);
+                    var start = !fields.Accessible(first, types.String) && UnsafeMethods.StringData(types, analysis.Method.Method.Owner) is { } data
+                        ? new IndirectValue(new FieldValue(text, first, new ByRefRef(character), 64) { Accessor = new(data, first, new ByRefRef(character), 64, false) }, character, Width(character))
+                        : FieldAccess(text, first, character, store, address);
                     if (location.Index is null && location.ConstantIndex == 0) return start;
                     var at = location.Index ?? values.Syms.Const(unchecked((ulong)location.ConstantIndex), 64);
-                    return new IndirectValue(new PointerOffsetValue(new AddressValue(start), Elements(values.Syms.Convert(ConvKind.SignExtend, at, 64), character, address)), character, Width(character));
+                    return new IndirectValue(new PointerOffsetValue(start is IndirectValue { Address: var held } ? held : new AddressValue(start), Elements(values.Syms.Convert(ConvKind.SignExtend, at, 64), character, address)), character, Width(character));
                 }
             case LocationKind.StringLength:
                 return new StringLengthValue(View(location.Base!, types.String, address), types.Int32);

@@ -17,6 +17,12 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         foreach (var shape in new[] { "As(o)", "As(&)", "AsRef(*)", "AsRef(&)", "SizeOf()", "Add(&i)", "AddByteOffset(&i)" }) Unsafe(shape);
         FirstElement("System.Array", "GetRawSzArrayData");
         FirstElement("System.String", "GetRawStringData");
+        if (Find("System.Runtime.CompilerServices.RuntimeHelpers", "get_OffsetToStringData") is { } offset)
+        {
+            var world = new World(index, 0, new Hints([], []), null);
+            checks.True(world.ConstantReturn(offset, Types.Int32) is { } bytes && BitConverter.ToInt32(bytes) == facts.RuntimeLayout.StringChars, "字符串首字符的偏移按运行时常量返回");
+            checks.True(Types.CorlibMethod("System.String", "get_Length") is { } length && world.ConstantReturn(length, Types.Int32) is null, "别的方法照常按种子合成返回值");
+        }
         ByReference();
         Unbox();
         BoxedInputs();

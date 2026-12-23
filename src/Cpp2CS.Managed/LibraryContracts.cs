@@ -17,6 +17,9 @@ public static class LibraryContracts
     /// <summary>声明成无类型指针的字段实际指向的元素类型；没有登记时为 null。</summary>
     public static TypeRef? Pointee(FieldRef field) => Find(field.DeclaringType, field.Field.Name);
 
+    /// <summary>返回字符串首字符偏移的方法，fixed 语句用它。</summary>
+    public static bool StringDataOffset(MethodRef method) => method.Method is { Name: "get_OffsetToStringData", Owner.FullName: "System.Runtime.CompilerServices.RuntimeHelpers" };
+
     /// <summary>
     /// 往 ByReference&lt;T&gt; 里面的字段写一个引用：源码写的是 new ByReference&lt;T&gt;(ref x)，给出这个构造函数。
     /// 恢复过程里一直保持成写字段，构造和内联的证明按字段比较；只有写出和写出前的检查用它。

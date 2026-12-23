@@ -36,6 +36,36 @@ internal static class LocationChecks
         DenseMerges(check);
         LateResult(check);
         SearchedCursor(check);
+        StringData(check);
+    }
+
+    /// <summary>fixed 语句取字符串首字符的偏移没有内联时是一次调用；首字符的字段引用不到时改用 GetRawStringData。</summary>
+    private static void StringData(Assertions check)
+    {
+        // 返回 *(text + 偏移 + 2 * i) 是从哪里取的。named：偏移来自那个方法，还是同样返回 int 的别的方法。
+        string Read(string assembly, bool named, bool raw)
+        {
+            var f = new FoldedCallChecks.Fixture();
+            var text = ((DefinitionRef)f.Types.String).Definition;
+            var character = new DefinitionRef(f.AddType("mscorlib.dll", "Char", TypeAttributes.Public, valueType: true, ns: "System"), []);
+            text.Size = 8;
+            text.Fields = [Member(text, 0, f.Int32, 0, FieldAttributes.Private), Member(text, 1, character, 4, FieldAttributes.Private)];
+            if (raw) f.AddMethod(text, "GetRawStringData", MethodAttributes.Assembly, new ByRefRef(character), 0x06000930);
+            var helpers = f.AddType("mscorlib.dll", "RuntimeHelpers", TypeAttributes.Public, ns: "System.Runtime.CompilerServices");
+            var offset = f.AddMethod(helpers, named ? "get_OffsetToStringData" : "GetSomething", MethodAttributes.Public | MethodAttributes.Static, f.Int32, 0x06000931);
+            var caller = f.AddMethod(f.AddType(assembly, "Reader", TypeAttributes.Public), "Read", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000932,
+                f.Param("text", f.Types.String), f.Param("x", f.Int64), f.Param("place", new ByRefRef(character)));
+            var result = new Variable(Storage.Gpr(0), 1);
+            var call = new Call(0x10, CallKind.Direct, Expr.C(0x5000, 64)) { Resolved = new(offset, [], []), Sources = [Storage.Gpr(0)], Arguments = [Expr.C(0, 64)], Results = [Storage.Gpr(0)], Defines = [result] };
+            var address = Plus(Plus(Argument(0), new Ir.Convert(ConvKind.SignExtend, new Use(result, 32), 64)), Times(Argument(1), 2));
+            var (statements, holes) = Lowered(f, caller, call, new Store(0x20, Argument(2), new Load(address, 16)));
+            return holes > 0 ? "洞" : string.Join("；", statements.OfType<ManagedStore>().Select(s => s.Value).Select(v => v is IndirectValue { Address: PointerOffsetValue { Pointer: var from } }
+                ? from is FieldValue { Accessor.Method.Method.Name: var name } ? name : from.GetType().Name : v.GetType().Name));
+        }
+        check.Equal("GetRawStringData", Read("mscorlib.dll", true, true), "首字符的偏移来自调用时照样认出是字符串的第几个字符");
+        check.Equal("洞", Read("mscorlib.dll", false, true), "反例：别的方法返回的数不能当作首字符的偏移");
+        check.Equal("AddressValue", Read("mscorlib.dll", true, false), "没有 GetRawStringData 时照旧写首字符的字段");
+        check.Equal("洞", Read("Tests.dll", true, true), "反例：引用不到核心库内部方法的程序集不能调用它");
     }
 
     private static Expr Argument(int index, int width = 64) => new Use(new Variable(Storage.Gpr(index), 0), width);

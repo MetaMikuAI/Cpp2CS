@@ -522,7 +522,7 @@ internal sealed partial class NativeMachine : IDisposable
         var returnType = callee.Method.ReturnType.Substitute(callee.TypeArguments, callee.MethodArguments);
         if (signature.Return is { } returned)
         {
-            var value = side.EnumArrayReturn(callee, arguments) ?? world.ReturnBytes(ordinal, returnType);
+            var value = side.EnumArrayReturn(callee, arguments) ?? world.ConstantReturn(callee, returnType) ?? world.ReturnBytes(ordinal, returnType);
             if (returned.Indirect)
             {
                 var buffer = GetPiece(returned.Pieces[0]);

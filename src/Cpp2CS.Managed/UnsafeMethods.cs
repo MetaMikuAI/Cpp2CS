@@ -51,6 +51,11 @@ public static class UnsafeMethods
             ? (new MethodRef(data, [], []), new MethodRef(cast, [], [raw, element])) : null;
     }
 
+    /// <summary>取字符串首字符的引用的方法；核心库里没有、或 caller 引用不到时为 null。</summary>
+    public static MethodRef? StringData(ManagedTypes types, TypeDef caller) =>
+        types.CorlibDefinition("System.String")?.Methods.FirstOrDefault(m => m is { Name: "GetRawStringData", IsStatic: false, Parameters.Count: 0, ReturnType: ByRefRef }) is { } data
+        && new MethodRef(data, [], []) is var method && Usable(types, caller, method) ? method : null;
+
     /// <summary>
     /// caller 能不能按引用访问元素为 element 的数组：上面几个方法都有、都引用得到，并且不是它自己所在的类（方法体不能写成调用自己）。
     /// </summary>
