@@ -2059,10 +2059,10 @@ internal static class FoldedCallChecks
             && Guarded(settled: false, useHalf, useGuarded) is { Method: null, SurvivingCandidates: [var likely, _] } && likely.Method == useGuarded, "反例：只有整个方法共用的单元类型作证时，既不能算唯一，也不能把它排除、留下错的那个");
 
         // 候选大小不同时没有公共签名，提升只知道槽的第一个字节被取走，后一半单独成了 SSA 值，写入被当作死赋值删去。
-        MethodDef[] Split(MethodDef[] candidates, params Stmt[] writes)
+        MethodDef[] Split(MethodDef[] candidates, Stmt[] writes, params Stmt[] after)
         {
             var call = Invoke(0x30, entry, frame, Expr.C(0, 64)) with { StackPointer = new FrameAddress(-0x80) };
-            var function = new MachineFunction { Entry = 0, Range = new(0, 0x40, CodeRegion.Managed, default), Blocks = [new Block(0) { End = 0x40, Statements = [.. writes, call, new Return(0x34)] }] };
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x40, CodeRegion.Managed, default), Blocks = [new Block(0) { End = 0x40, Statements = [.. writes, call, .. after, new Return(0x3c)] }] };
             function.Renumber();
             var facts = f.BuildFacts(new() { [entry] = [.. candidates.Select(c => new MethodRef(c, [], []))] });
             var shapes = new CallShapes(facts, facts.Abi, (_, _) => false);
@@ -2070,19 +2070,26 @@ internal static class FoldedCallChecks
             var signature = facts.Abi.Machine(method, out _)!;
             if (!MemoryPromotion.Run(function, signature, shapes.Of, facts.Abi, new Cpp2CS.Machine.Ssa.ConservativeCallModel(facts.Abi.Convention), facts.Abi.Convention.StackPointer).TryGet(out var cells, out _)) return [];
             call = function.EntryBlock.Statements.OfType<Call>().Single();
-            check.True(cells.Cells.Any(c => c.Start == slot + 8 && c.Promoted) && function.EntryBlock.Statements.OfType<Store>().Count() == 1, "提升把槽的后一半切成单独的单元，写入成了死赋值");
+            check.True(cells.Cells.Any(c => c.Start == slot + 8 && c.Promoted) && function.EntryBlock.Statements.OfType<Store>().Count(s => s.Address < 0x30) == 1, "提升把槽的后一半切成单独的单元，写入成了死赋值");
             var environment = new MethodEnvironment(method, signature, shapes) { Layout = cells };
             var binding = new TypeOracle(f.Types, facts, method, shapes.Of, ValueModel.Build(function, environment), cells).Binding(call);
             return binding.Method is { } only ? [only.Method] : [.. binding.SurvivingCandidates?.Select(c => c.Method) ?? []];
         }
         Stmt At(ulong address, long offset, Expr value) => new Store(address, new FrameAddress(slot + offset), value);
-        check.True(Split([useHalf, useLongs], At(0x20, 0, Argument(1)), At(0x24, 8, Argument(1))).SequenceEqual([useLongs, useHalf]), "两个字段都写过的结构体排在只有首字段的小结构体前面，小结构体不能成为唯一");
+        check.True(Split([useHalf, useLongs], [At(0x20, 0, Argument(1)), At(0x24, 8, Argument(1))]).SequenceEqual([useLongs, useHalf]), "两个字段都写过的结构体排在只有首字段的小结构体前面，小结构体不能成为唯一");
         // 尾部 16 字节是一个单元：先整个清零，再分两次写入。后两次没有人读，追溯时仍要看到它们写入的值，不能是写入之前的零。
         var (_, useNumbers) = Struct("Numbers", 24, (f.Int64, 0), (f.Int64, 8), (f.Int64, 16));
         var (_, useReferring) = Struct("Named", 24, (f.Int64, 0), (f.Int64, 8), (f.Object, 16));
         Stmt[] cleared = [At(0x14, 8, Fold.Convert(ConvKind.ZeroExtend, Expr.C(0, 64), 128)), At(0x20, 0, Argument(1)), At(0x24, 8, Argument(1)), At(0x28, 16, Argument(2))];
         check.True(Split([useHalf, useNumbers], cleared).SequenceEqual([useHalf]), "尾部单元里 +10h 处写的是引用，那里是整数的结构体出局");
         check.True(Split([useHalf, useReferring], cleared).SequenceEqual([useReferring, useHalf]), "尾部单元里 +10h 处写的是引用，那里是引用的结构体留下");
+        // 调用之后只读尾部单元的低半：单元的最后一次写入是高半，它写入的值调用时在槽里，不能当作没有人读。
+        var (reread, wide, low) = (new Variable(Storage.Temp(40), 1), new Variable(Storage.Vec(1), 1), new Variable(Storage.Vec(2), 0));
+        check.True(Split([useHalf, useNumbers], cleared, new Define(0x34, reread, new Load(new FrameAddress(slot + 8), 64)), new Store(0x38, Argument(0), new Use(reread, 64))).SequenceEqual([useHalf]), "尾部单元的高半只在调用时在槽里：之后只读低半，写入的引用仍看得到");
+        // 尾部由一个 128 位寄存器整个写入，引用在它的高半；寄存器另有一处只读低半的使用。整个写入是死赋值，它读过高半。
+        Stmt[] packed = [new Define(0x10, wide, new Insert(new Use(low, 128), Argument(2), 64)), At(0x20, 0, Argument(1)), At(0x24, 8, new Use(wide, 128))];
+        check.True(Split([useHalf, useNumbers], packed, new Store(0x34, Argument(0), new Use(wide, 64))).SequenceEqual([useHalf]), "寄存器整个存进尾部单元之后只有低半的活使用：存进去的引用仍看得到");
+        check.True(Split([useHalf, useNumbers], packed, new Define(0x34, reread, new Load(new FrameAddress(slot + 8), 64)), new Store(0x38, Argument(0), new Use(reread, 64))).SequenceEqual([useHalf]), "寄存器整个存进尾部单元，之后只读单元的低半：存进去的引用仍看得到");
     }
 
     /// <summary>入口的各候选签名不同时，调用带着的 MethodInfo 指名其中一个，签名随之确定；MethodInfo 在栈上时留给逐候选核对。</summary>

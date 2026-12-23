@@ -7,6 +7,7 @@ namespace Cpp2CS.Machine.Ssa;
 /// <summary>
 /// 每个变量有哪些位被读取，沿正常与异常的全部块反向求出。部分写、移位、掩码与截断只让读到的那些位继续往回要；
 /// 拿不准的表达式按全宽读取。宽度不明（0 或超出 128 位）的变量总是全宽。
+/// 帧单元的赋值总是整个读取它的值，赋值已经删去也一样：程序不一定再读那个单元，但追溯槽里放着什么时要看到当时写进去的整个值。
 /// </summary>
 public sealed class ObservedBits
 {
@@ -23,8 +24,9 @@ public sealed class ObservedBits
         foreach (var statement in function.Blocks.SelectMany(b => b.Statements))
             if (statement is Define define) definitions.Add(define.Target, statement);
             else if (statement is Phi phi) definitions.Add(phi.Target, statement);
-        foreach (var statement in function.Blocks.SelectMany(b => b.Statements))
-            if (statement is not (Define or Phi))
+        foreach (var (_, removed) in function.Dead) definitions.TryAdd(removed.Target, removed);
+        foreach (var statement in function.Blocks.SelectMany(b => b.Statements).Concat(function.Dead.Select(d => d.Define)))
+            if (statement is not (Define { Target.Storage.Bank: not Bank.Local } or Phi))
                 foreach (var operand in ExprMap.Operands(statement)) Read(operand, All(operand.Width));
         while (work.TryPop(out var variable))
         {
