@@ -31,6 +31,8 @@ internal sealed class EntryState
     public required ImmutableList<Term> Phi { get; init; }
     public required ImmutableHashSet<DefinitionRef> Initialized { get; init; }
     public ImmutableHashSet<Variable> Escaped { get; init; } = ImmutableHashSet<Variable>.Empty;
+    /// <summary>见 <see cref="EntryFacts.State.Detached"/>。</summary>
+    public bool Detached { get; init; }
     public ImmutableHashSet<Variable> ReadCells { get; init; } = ImmutableHashSet<Variable>.Empty;
     public required Func<LocalValue, Term> Value { get; init; }
     public required Dictionary<Variable, Term> Evaluated { get; init; }
@@ -216,7 +218,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         return new EntryState
         {
             Arguments = arguments, Phi = phi, Initialized = facts.Initialized.ToImmutableHashSet(InstantiationComparer.Instance),
-            Escaped = facts.Escaped.ToImmutableHashSet(), ReadCells = facts.ReadCells.ToImmutableHashSet(),
+            Escaped = facts.Escaped.ToImmutableHashSet(), Detached = facts.Detached, ReadCells = facts.ReadCells.ToImmutableHashSet(),
             Value = Local, Evaluated = evaluated, Heap = heap, Evaluate = Evaluate,
         };
     }
@@ -919,11 +921,11 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         foreach (var chosen in Choices(exits))
         {
             notes.Add($"出口 {string.Join(" ", chosen.Select(e => $"{e.Point.Block:x}:{e.Point.Statement}/{e.Covered}"))}");
-            foreach (var plan in Plans(attempt, chosen))
+            foreach (var (plan, handed) in from plan in Plans(attempt, chosen) from handed in Prepared(attempt, chosen) select (plan, handed))
             {
                 var before = clock.ElapsedMilliseconds;
                 syntheses++;
-                var replaced = Synthesize(attempt, chosen, plan, out var form, out var why);
+                var replaced = Synthesize(attempt, chosen, plan, handed, out var form, out var why);
                 synthesized += clock.ElapsedMilliseconds - before;
                 if (replaced is null) { last = why; notes.Add($"{plan.Form}：{why}"); continue; }
                 if (useful?.Invoke(replaced) == false) { last = "替换没有覆盖要证的内容"; notes.Add($"{form}：{last}"); continue; }
@@ -1119,7 +1121,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         }
     }
 
-    private ManagedBody? Synthesize(Attempt attempt, Exit[] chosen, Plan plan, out string form, out string? failure)
+    private ManagedBody? Synthesize(Attempt attempt, Exit[] chosen, Plan plan, IReadOnlyList<(LocalValue Local, Term Content)> handed, out string form, out string? failure)
     {
         form = plan.Form;
         failure = null;
@@ -1188,10 +1190,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             foreach (var part in parts) moved.Add(part.Location);
             early.Add(new ManagedStore(at, place, written));
         }
-        foreach (var formal in attempt.Formals)
-            if (attempt.Solver.Apply(formal) is { Kind: TermKind.Address, Location: { Root: RootKind.Cell, Aux: 0 } storage } && caller.LocalOf(TermTable.CellVariable(storage)) is { } local
-                && HandedOver(attempt, chosen, local) is { } content && Reify(attempt, before, content, local.Type) is { } written)
-                early.Add(new ManagedAssignment(at, local, written));
+        foreach (var (local, content) in handed)
+            if (Reify(attempt, before, content, local.Type) is { } written) early.Add(new ManagedAssignment(at, local, written));
         if (early.Count > 0) form += "+early";
         // 异常边赋值（5.6）：处理块入口活跃的局部在区域内第一个事件（可能抛出）处已与入口不同时，在调用之前赋好。
         if (caller.HandlerOf(attempt.Block) is { } region)
@@ -1587,13 +1587,32 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
     }
 
     /// <summary>
+    /// 调用之前要先写好的局部，每项是一种试法。模板自己也写这个局部时，交出时的内容可能就是它写的（先改 r 再把 r 传出去），先试不写；
+    /// 模板也可能在交出之后才写，不写的复核不成立时再试写。
+    /// </summary>
+    private IEnumerable<IReadOnlyList<(LocalValue Local, Term Content)>> Prepared(Attempt attempt, Exit[] chosen)
+    {
+        var handed = attempt.Formals.Select((f, i) => (Index: i - 1, Local: attempt.Solver.Apply(f) is { Kind: TermKind.Address, Location: { Root: RootKind.Cell, Aux: 0 } storage } ? attempt.Caller.LocalOf(TermTable.CellVariable(storage)) : null))
+            .Where(f => f.Local is not null).GroupBy(f => f.Local!.Variable)
+            .Select(g => (Local: g.First().Local!, Written: g.Any(f => Writes(attempt.Candidate.Template.Body, f.Index)), Content: HandedOver(attempt, chosen, g.First().Local!)))
+            .Where(h => h.Content is not null).ToArray();
+        if (handed.Any(h => h.Written)) yield return handed.Where(h => !h.Written).Select(h => (h.Local, h.Content!)).ToArray();
+        yield return handed.Select(h => (h.Local, h.Content!)).ToArray();
+
+        // 模板经这个形参写入，或把它传给自己内联的方法。
+        static bool Writes(ManagedBody template, int index) => template.Blocks.SelectMany(b => b.Statements).Any(s =>
+            (s is ManagedStore store ? [store.Target] : s is ManagedCall { Inlined: true } call ? ManagedValues.Of(call.Invocation) : Enumerable.Empty<ManagedValue>())
+                .SelectMany(ManagedValues.Walk).Any(v => v is ArgumentValue argument && argument.Index == index));
+    }
+
+    /// <summary>
     /// 实参是调用方局部的地址，而这个局部到区域里才写好、然后第一次交出地址：交出时的内容，要在调用之前写好；调用之后它的内容由被调方决定，
     /// 不在多出的写入里。交出之前途中的事件看不到这个局部，提前写不改变行为；异常处理块读到它时除外（复核在事件处不比较局部单元的内容）。
-    /// 地址在区域之前就交出、区域里没有交出、内容与入口相同时为 null；各路径的内容是否一致由复核检查。
+    /// 地址在区域之前就交出（或不能确定没有）、区域里没有交出、内容与入口相同时为 null；各路径的内容是否一致由复核检查。
     /// </summary>
     private Term? HandedOver(Attempt attempt, Exit[] chosen, LocalValue local)
     {
-        if (attempt.Entry.Escaped.Contains(local.Variable)
+        if (attempt.Entry.Detached || attempt.Entry.Escaped.Contains(local.Variable)
             || attempt.Caller.HandlerOf(attempt.Block) is { } region && attempt.Caller.HandlerLiveIn(region).Contains(local.Variable)) return null;
         var cell = attempt.Terms.CellRoot(0, local.Variable, FieldPath.Empty);
         var trace = chosen[0].Path.Path.B.Trace;

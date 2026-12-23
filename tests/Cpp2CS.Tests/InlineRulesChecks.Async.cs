@@ -22,6 +22,7 @@ internal static partial class InlineRulesChecks
         Instantiate_ComparesBoxed(check);
         Address_LeadingField(check);
         Local_WrittenBeforeHandOver(check);
+        Local_WrittenByTemplate(check);
         Call_InitializesItsClass(check);
     }
 
@@ -573,5 +574,65 @@ internal static partial class InlineRulesChecks
             new ManagedCall(0x11, new ManagedInvocation(Env.Ref(show), null, [new FieldValue(own, Env.Ref(held), text, 64)], false), null) { Pending = Denied(0x11) }, new ManagedReturn(0x12, null)),
             (Env.Ref(peek), Body(Env.Ref(peek), new ManagedCall(1, new ManagedInvocation(Env.Ref(show), null, [new FieldValue(new ArgumentValue(0, new ByRefRef(Env.Ref(cell)), 64), Env.Ref(held), text, 64)], false), null), new ManagedReturn(2, null))));
         check.True(CallTo(peeked, peek) is not null, "交出前写好的局部：模板只经引用读内容时照常折回");
+    }
+
+    /// <summary>交出时的内容由谁写：模板自己写的不提前写，模板交出之后才写的照常提前写；两个形参是同一个局部时只写一次；不知道之前有没有交出时不提前写。</summary>
+    private static void Local_WrittenByTemplate(Assertions check)
+    {
+        void Case(string name, int? written, Func<ManagedValue, ManagedStatement[]> middle, Func<ManagedValue, ManagedStatement[]>? last = null, bool twice = false, bool caught = false, bool asks = true, int kept = 1)
+        {
+            var e = CreateEnv();
+            var reference = new ByRefRef(e.Int32);
+            var helper = e.AddType(e.Core, "Core", "Helper", TypeAttributes.Public | TypeAttributes.Class);
+            (string, TypeRef)[] parameters = twice ? [("a", reference), ("b", reference)] : [("a", reference)];
+            var secret = e.AddMethod(helper, "Secret", MethodAttributes.Private | MethodAttributes.Static, e.Void, parameters);
+            var ready = e.AddMethod(helper, "Ready", MethodAttributes.Public | MethodAttributes.Static, e.Void);
+            var save = e.AddMethod(helper, "Save", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("a", reference));
+            var use = e.AddMethod(helper, "Use", MethodAttributes.Public | MethodAttributes.Static, e.Void, parameters);
+            var caller = e.AddMethod(e.AddType(e.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class), "Run", MethodAttributes.Public | MethodAttributes.Static, e.Int32, ("n", e.Int32));
+            var local = Env.Local(1, e.Int32);
+            ManagedCall Call(ulong at, MethodDef method, params ManagedValue[] arguments) => new(at, new ManagedInvocation(Env.Ref(method), null, arguments, false), null);
+            ManagedValue[] Both(ManagedValue one) => twice ? [one, one] : [one];
+            var place = new IndirectValue(new ArgumentValue(0, reference, 64), e.Int32, 32);
+            ManagedStatement[] region = [.. asks ? [Call(0x10, ready)] : Array.Empty<ManagedStatement>(), .. middle(local), Call(0x12, secret, Both(new AddressValue(local))) with { Pending = Denied(0x12) }, .. last?.Invoke(local) ?? [], new ManagedReturn(0x14, local)];
+            var body = !caught ? Body(Env.Ref(caller), [new ManagedAssignment(8, local, new ArgumentValue(0, e.Int32, 32)), .. region])
+                : new ManagedBody(Env.Ref(caller), [new(0, [new ManagedAssignment(8, local, new ArgumentValue(0, e.Int32, 32)), new ManagedJump(9, new(1, []))]), new(1, [Call(9, save, new AddressValue(local)), new ManagedReturn(10, local)]), new(0x10, region)])
+                    { Regions = [new ManagedRegion([1], 0x10, [0x10], Env.Local(4, Env.Ref(e.Obj)), ManagedRegionKind.Catch)] };
+            ManagedValue second = new ArgumentValue(twice ? 1 : 0, reference, 64);
+            var folded = Fold(e, caller, body, (Env.Ref(use), Body(Env.Ref(use), [.. asks ? [Call(1, ready)] : Array.Empty<ManagedStatement>(), .. written is null ? middle(place) : [], Call(2, secret, twice ? [new ArgumentValue(0, reference, 64), second] : [second]), .. last?.Invoke(place) ?? [], new ManagedReturn(3, null)])));
+            var statements = folded.Body.Blocks.SelectMany(b => b.Statements).ToList();
+            var at = statements.FindIndex(s => s is ManagedCall c && c.Invocation.Method.Method == use);
+            check.Equal(kept > 0, at >= 0, "交出的局部：" + name);
+            if (kept == 0) return;
+            var assigned = statements.Take(at).OfType<ManagedAssignment>().Where(a => a.Target.Equals(local) && a.Value is not ArgumentValue).ToArray();
+            check.True(written is { } bits ? assigned is [{ Value: ConstantValue { Bits: var content } }] && content == (ulong)bits : assigned.Length == 0, "交出的局部：" + name + (written is null ? "，调用之前不写" : "，调用之前写一次"));
+        }
+        static ManagedStatement Put(ManagedValue place, ManagedValue value) => new ManagedStore(0x11, place, value);
+        static ManagedValue Number(ManagedValue place, ulong bits) => new ConstantValue(bits, place.Type, 32);
+        static ManagedStatement[] Five(ManagedValue place) => [Put(place, Number(place, 5))];
+        Case("调用方写的内容", 5, Five);
+        Case("模板自己加一再交出", null, place => [Put(place, new BinaryValue(BinOp.Add, place, Number(place, 1), place.Type, 32))], asks: false);
+        Case("模板自己写成常量再交出", null, Five);
+        Case("模板在交出之后才写", 5, Five, place => [Put(place, Number(place, 0))]);
+        Case("两个形参是同一个局部", 5, Five, twice: true);
+        Case("处理块里不知道之前有没有交出过", 5, Five, caught: true, kept: 0);
+
+        // 处理块可达的每个程序点都不知道，包括块中间和与正常路径合流之后。
+        var env = CreateEnv();
+        var run = env.AddMethod(env.AddType(env.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class), "Run", MethodAttributes.Public | MethodAttributes.Static, env.Void);
+        ManagedStatement Set(ulong at) => new ManagedAssignment(at, Env.Local(1, env.Int32), new ConstantValue(at, env.Int32, 32));
+        ManagedStatement To(ulong target) => new ManagedJump(target, new(target, []));
+        foreach (var (handler, merge) in new (ulong, ulong)[] { (0x20, 0x30), (0x30, 0x20) })
+        {
+            var merged = new ManagedBody(Env.Ref(run), [new(0, [Set(1), To(0x10)]), new(0x10, [Set(2), To(merge)]), new(handler, [Set(3), To(merge)]), new(merge, [Set(4), new ManagedReturn(5, null)])])
+                { Regions = [new ManagedRegion([0x10], handler, [handler], Env.Local(4, Env.Ref(env.Obj)), ManagedRegionKind.Catch)] };
+            var facts = new EntryFacts(Cpp2CS.Recovery.Inlining.Program.Compile(merged, env.Types));
+            check.True((facts.At(0, 0).Detached, facts.At(0x10, 1).Detached, facts.At(handler, 0).Detached, facts.At(handler, 1).Detached, facts.At(merge, 0).Detached, facts.At(merge, 1).Detached)
+                == (false, false, true, true, true, true), $"入口事实：处理块可达之后不知道之前交出过哪些地址（合流块在{(merge > handler ? "后" : "前")}）");
+        }
+        // 合流不依赖先处理哪一边。
+        var (known, unknown) = (new EntryFacts.State(), new EntryFacts.State { Detached = true });
+        check.True(known.Narrow(unknown) && known.Detached && !known.Narrow(unknown), "入口事实：与处理块可达的一侧合流后也不知道");
+        check.True(!unknown.Narrow(new EntryFacts.State()) && unknown.Detached, "入口事实：处理块可达的一侧与正常路径合流后仍不知道");
     }
 }

@@ -20,6 +20,8 @@ internal sealed class EntryFacts
         public HashSet<Variable> NonNull { get; init; } = [];
         public HashSet<int> NonNullArgs { get; init; } = [];
         public HashSet<Variable> Escaped { get; init; } = [];
+        /// <summary>从处理块入口可达，或事实已作废：之前交出过哪些局部的地址不全在 Escaped 里。</summary>
+        public bool Detached { get; set; }
         public HashSet<int> EscapedArgs { get; init; } = [];
         public HashSet<Variable> ReadCells { get; init; } = [];
         public HashSet<DefinitionRef> Initialized { get; init; } = new(InstantiationComparer.Instance);
@@ -27,7 +29,7 @@ internal sealed class EntryFacts
         {
             Vars = new(Vars), Known = new(Known), Literals = new(Literals),
             NonNull = [.. NonNull], NonNullArgs = [.. NonNullArgs],
-            Escaped = [.. Escaped], EscapedArgs = [.. EscapedArgs],
+            Detached = Detached, Escaped = [.. Escaped], EscapedArgs = [.. EscapedArgs],
             ReadCells = [.. ReadCells], Initialized = new(Initialized, InstantiationComparer.Instance),
         };
 
@@ -59,7 +61,8 @@ internal sealed class EntryFacts
             changed |= NonNullArgs.RemoveWhere(i => !other.NonNullArgs.Contains(i)) > 0;
             var escapedBefore = Escaped.Count;
             Escaped.UnionWith(other.Escaped);
-            changed |= Escaped.Count != escapedBefore;
+            changed |= Escaped.Count != escapedBefore || other.Detached && !Detached;
+            Detached |= other.Detached;
             var escapedArgsBefore = EscapedArgs.Count;
             EscapedArgs.UnionWith(other.EscapedArgs);
             changed |= EscapedArgs.Count != escapedArgsBefore;
@@ -96,7 +99,7 @@ internal sealed class EntryFacts
         if (body.Method.DeclaringType is DefinitionRef owner && (!owner.Definition.IsValueType || body.Method.Method.IsStatic))
             start.Initialized.Add(owner);
         entries[body.Blocks[0].Address] = start;
-        foreach (var handler in roots.Skip(1)) entries[handler] = new State();
+        foreach (var handler in roots.Skip(1)) entries[handler] = new State { Detached = true };
         foreach (var root in roots) Enqueue(root);
         var limit = 64 * program.Blocks.Count + 1000;
         var visits = 0;
@@ -130,7 +133,7 @@ internal sealed class EntryFacts
         // 没有到达不动点时，已有的事实不一定在所有路径上成立：全部作废。
         Visits = visits;
         if (pending.Count > 0)
-            foreach (var address in entries.Keys.ToArray()) entries[address] = new State();
+            foreach (var address in entries.Keys.ToArray()) entries[address] = new State { Detached = true };
     }
 
     /// <summary>从各根出发的逆后序编号。</summary>
@@ -175,7 +178,7 @@ internal sealed class EntryFacts
     /// </summary>
     public State At(ulong block, int index)
     {
-        if (!entries.TryGetValue(block, out var entry)) return new State();
+        if (!entries.TryGetValue(block, out var entry)) return new State { Detached = true };
         if (index == 0) return entry;
         if (points.TryGetValue((block, index), out var known)) return known;
         var statements = program.Blocks[block].Statements;
