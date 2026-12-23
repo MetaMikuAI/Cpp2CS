@@ -9,7 +9,7 @@ namespace Cpp2CS.Machine.Ssa;
 /// 之后的规则只认这一种，不再分别认各平台的写法。每一步只换写法，不改语义，也不看目标平台。
 /// 随传播一起运行，所以每次清理之后仍然成立；<see cref="Violations"/> 列出还不合规的地方。
 /// <list type="bullet">
-/// <item>只由常量算出的整数就是常量，不留扩展与截断。</item>
+/// <item>只由常量算出的整数就是常量，不留扩展与截断；128 位的零也是一个常量，写进零里的值是零扩展。</item>
 /// <item>同一个值的倍数只写一次：x &lt;&lt; 3 而不是 x * 8，x * 24 而不是 (x + (x &lt;&lt; 1)) &lt;&lt; 3。倍数是 2 的幂时写左移，其余写乘法。</item>
 /// <item>算完再截断写成在窄的宽度上算。</item>
 /// <item>比较的常量在右，有符号的界不带等号。</item>
@@ -140,8 +140,12 @@ public static class CanonicalForm
                 return new FrameAddress(frame.Offset + (low & (int)(kept.Value & 15)) - low);
             case Binary { Op: BinOp.And, Width: 64, Left: FrameAddress frame, Right: Const { Value: < 16 } tested } when Low(frame) is { } low:
                 return Expr.C((ulong)low & tested.Value, 64);
-            case Ir.Convert { Kind: ConvKind.ZeroExtend or ConvKind.SignExtend or ConvKind.Truncate, Operand: Const, Width: <= 64 } constant:
-                return Fold.Convert(constant.Kind, constant.Operand, constant.Width);
+            case Ir.Convert { Kind: ConvKind.ZeroExtend, Operand: Const, Width: <= 128 } or Ir.Convert { Kind: ConvKind.SignExtend or ConvKind.Truncate, Operand: Const, Width: <= 64 }:
+                return Fold.Convert(((Ir.Convert)e).Kind, ((Ir.Convert)e).Operand, e.Width);
+            case Insert { Base: Const { Value: 0 }, Value: Const { Value: 0 } } zeros:
+                return zeros.Base;
+            case Insert { Base: Const { Value: 0 }, Low: 0 } widened when widened.Value.Width < widened.Width:
+                return Fold.Convert(ConvKind.ZeroExtend, widened.Value, widened.Width);
             case Ir.Convert { Kind: ConvKind.Truncate, Operand: Binary { Width: <= 64 } } narrowed:
                 return Narrow(narrowed.Operand, narrowed.Width);
             case Binary { Op: BinOp.Rol } left:

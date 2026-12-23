@@ -43,6 +43,7 @@ internal static class WaistChecks
             ("3 比较的常量在左", new Compare(Cond.Ult, Expr.C(3, 64), x), new Compare(Cond.Ugt, x, Expr.C(3, 64))),
             ("3 有符号的界带等号", new Compare(Cond.Sge, x, Expr.C(5, 64)), new Compare(Cond.Sgt, x, Expr.C(4, 64))),
             ("3 常量没有折到底", new Ir.Convert(ConvKind.SignExtend, Expr.C(3, 32), 64), Expr.C(3, 64)),
+            ("3 宽零的另一种写法", new Ir.Convert(ConvKind.ZeroExtend, Expr.C(0, 64), 128), Expr.C(0, 128)),
             ("5 栈地址按位运算", new Binary(BinOp.Or, new FrameAddress(-16), Expr.C(8, 64), 64), new FrameAddress(-8)),
         })
         {
