@@ -2247,7 +2247,8 @@ internal static class ArchitectureChecks
                 var read = function.EntryBlock.Statements.OfType<Define>().Any(d => d.Target == target && d.Value is Load);
                 // 列出的栈上输入各占 8 字节：九个实参时第九个在 SP，MethodInfo 在它上面；签名未知时，从 SP 往上有多长不知道。
                 var reached = variant switch { "registers" => false, "stack-methodinfo" => place == frame, _ => true };
-                check.True(layout!.Find(LocalSpace.Frame, place.Offset, 8) is { Promoted: true } != reached && stored == reached && read == reached,
+                // 够不着时，写入可以已经转发给读取并删去，那里就不再有单元。
+                check.True(layout!.Find(LocalSpace.Frame, place.Offset, 8) is { Promoted: false } == reached && stored == reached && read == reached,
                     $"被调方可能从栈上取走的写入留着，之后的读取不换成写入的值 {variant} {where}");
             }
             // 签名已知时栈上的输入列成操作数，SP 不再留在调用上；签名未知时 SP 留着。

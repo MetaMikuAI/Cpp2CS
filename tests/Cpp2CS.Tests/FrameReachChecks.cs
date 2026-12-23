@@ -69,6 +69,11 @@ internal static class FrameReachChecks
         check.True(Straight([-56, -24, -16], new Store(4, Plus(new Select(condition, At(-64), At(-32), 64), Expr.C(8, 64)), Expr.C(1, 64))) is [false, false, true], "条件选择的地址与合流相同");
         check.True(Joined([-72, -56, -24], null, At(-64), new Entry(pointer), new Store(0xc4, Plus(V(3), Scaled(index)), Expr.C(1, 64))) is [true, false, false], "合流之后再加下标：从局部的那个来源起整段登记");
 
+        // SP 由帧地址减变量得到：签名未知的调用可能从任何地方取实参；签名已知、只用寄存器的调用碰不到栈。
+        bool[] Stacked(MachineSignature? callee) => Promoted([-56, -24], c => new(c, [], callee), null, [new Define(2, T(8), Minus(At(-32), index)), new Call(4, CallKind.Direct, Expr.C(0x1000, 64)) { StackPointer = V(8) }]);
+        check.True(Stacked(new([], null, null, 0)) is [true, true], "只用寄存器的被调方碰不到栈：不能转发的写入照常提升");
+        check.True(Stacked(null) is [false, false], "反例：签名未知的调用可能从栈上取走它们");
+
         // 回路里移动的指针。
         bool[] Loop(long step) => Promoted([-72, -40, -24], null, b =>
         {
