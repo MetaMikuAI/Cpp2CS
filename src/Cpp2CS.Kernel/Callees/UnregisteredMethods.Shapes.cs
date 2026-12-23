@@ -53,48 +53,68 @@ public static partial class UnregisteredInference
             return registered;
         }
 
+        private readonly RuntimeCallees callees = new(facts);
         private Dictionary<string, List<ulong>>? registeredByReferences;
+        private Dictionary<string, List<(ulong Entry, HashSet<ulong> Expandable)>>? registeredByReach;
         private NormalizedShapes? normalizedShapes;
 
         /// <summary>函数的直接调用目标与引用的元数据槽。它们都出现在归一后的形状里，形状相同的函数这个集合必然相同；都没有时为空。</summary>
-        private string References(int function)
+        private string References(ulong entry)
         {
-            var self = facts.Code.Functions[function].Start;
-            var calls = new SortedSet<ulong>();
-            var slots = new SortedSet<ulong>();
-            foreach (var reference in facts.Scan.Of(function))
-                if (reference.Kind is RefKind.Call or RefKind.TailCall) { if (reference.Target != self) calls.Add(reference.Target); }
-                else if (facts.Usages.At(reference.Target) is not null) slots.Add(reference.Target);
-                else if (reference.Kind == RefKind.Load && facts.Model.Image.RelocatedPointer(reference.Target) is { } pointee && facts.Usages.At(pointee) is not null) slots.Add(pointee);
+            var (calls, slots) = callees.Direct(entry);
             return calls.Count + slots.Count == 0 ? "" : $"{string.Join(',', calls)};{string.Join(',', slots)}";
         }
 
+        private void IndexRegistered()
+        {
+            normalizedShapes = new(facts, new FunctionLifter(facts));
+            registeredByReferences = [];
+            registeredByReach = [];
+            foreach (var candidate in facts.Code.Functions)
+            {
+                if (candidate.Region != CodeRegion.Managed || !facts.EntriesAt(candidate.Start).Any(e => e.Kind is EntryKind.Method or EntryKind.GenericMethod)) continue;
+                Add(registeredByReferences, References(candidate.Start), candidate.Start);
+                var (expandable, references) = callees.Reach(candidate.Start);
+                Add(registeredByReach, references, (candidate.Start, expandable));
+            }
+
+            static void Add<T>(Dictionary<string, List<T>> index, string key, T entry)
+            {
+                if (key.Length == 0) return;
+                if (!index.TryGetValue(key, out var bucket)) index[key] = bucket = [];
+                bucket.Add(entry);
+            }
+        }
+
         /// <summary>
-        /// 归一后与函数形状相同的唯一登记方法及其入口，只需与引用集合相同的登记方法比较。
+        /// 归一后与函数形状相同的唯一登记方法及其入口，只需与引用集合相同的登记方法比较；没有形状相同的，再看展开后相同的。
         /// 没有任何调用与元数据引用的小函数同形者太多，不作判断。同形的有两个以上定义时不认。
         /// </summary>
         private (MethodRef Method, ulong Entry)? NormalizedCopy(CodeFunction function)
         {
-            if (registeredByReferences is null)
-            {
-                registeredByReferences = [];
-                for (var i = 0; i < facts.Code.Functions.Count; i++)
-                {
-                    var candidate = facts.Code.Functions[i];
-                    if (candidate.Region != CodeRegion.Managed || !facts.EntriesAt(candidate.Start).Any(e => e.Kind is EntryKind.Method or EntryKind.GenericMethod)
-                        || References(i) is not { Length: > 0 } references) continue;
-                    if (!registeredByReferences.TryGetValue(references, out var bucket)) registeredByReferences[references] = bucket = [];
-                    bucket.Add(candidate.Start);
-                }
-                normalizedShapes = new(facts, new FunctionLifter(facts));
-            }
-            if (References(facts.Code.EntryIndex(function.Start)) is not { Length: > 0 } key || !registeredByReferences.TryGetValue(key, out var candidates)) return null;
+            if (normalizedShapes is null) IndexRegistered();
             // 返回位置按候选的签名取：两边都按它求形状。
-            var same = candidates.Where(entry => Returned(entry) is { } returned
+            var same = (registeredByReferences!.GetValueOrDefault(References(function.Start)) ?? []).Where(entry => Returned(entry) is { } returned
                 && normalizedShapes!.Of(function.Start, returned) is { } shape && normalizedShapes.Of(entry, returned) == shape).ToArray();
+            if (same.Length == 0) same = ExpandedCopies(function.Start);
             var methods = same.SelectMany(facts.EntriesAt).Where(e => e.Kind is EntryKind.Method or EntryKind.GenericMethod).Select(e => e.Method).OfType<MethodRef>().Distinct().ToArray();
             return methods is [var only] && only.TypeArguments.Count + only.MethodArguments.Count == 0 && IsComplete(only) && Signature(only) is { MethodInfo: not null }
                 ? (only, same[0]) : null;
+        }
+
+        /// <summary>
+        /// 把没有身份的运行时小函数展开之后，与函数逐路径做同样事情的登记入口。小函数定义在头文件里时，编译器可以在一个翻译单元里展开它、
+        /// 在另一个翻译单元里留作调用。两边都能到达的函数留作同一个调用，只有一边到达的才展开。没有要展开的也比较：尾部复制也会让形状不同，
+        /// 而且真正的原方法若不参与，只差返回宽度的另一个方法会成为唯一的一个。整数返回值按整个寄存器比较，
+        /// 签名只说明低位有定义，高位不同说明返回类型可能更宽。
+        /// </summary>
+        private ulong[] ExpandedCopies(ulong copy)
+        {
+            var (reached, references) = callees.Reach(copy);
+            return (registeredByReach!.GetValueOrDefault(references) ?? []).Where(candidate => Returned(candidate.Entry) is { } returned
+                && normalizedShapes!.SamePaths((copy, [.. reached.Except(candidate.Expandable)]), (candidate.Entry, [.. candidate.Expandable.Except(reached)]),
+                    [.. returned.Select(r => r.Register.Bank == Bank.Gpr ? r with { Width = r.Register.Width } : r)]))
+                .Select(candidate => candidate.Entry).ToArray();
         }
 
         /// <summary>登记入口的返回值所在的寄存器；没有返回值或写入结果缓冲区时为空集合，签名未知或同一入口的方法返回位置不同时为 null。</summary>
