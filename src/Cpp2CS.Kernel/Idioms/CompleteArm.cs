@@ -207,7 +207,7 @@ internal static class CompleteArm
         var join = skipped.Passed.Keys.FirstOrDefault(complete.Passed.ContainsKey);
         if (join is null && !(skipped.Ends && complete.Ends)) return false;
         var (a, b) = join is null ? (skipped.Effects, complete.Effects) : (skipped.Effects[..skipped.Passed[join].Effects], complete.Effects[..complete.Passed[join].Effects]);
-        bool Unlike(Expr x, Expr y) => Differs(state.defs.Full(x), state.defs.Full(y));
+        bool Unlike(Expr x, Expr y) => Differs(state, state.defs.Full(x), state.defs.Full(y));
         // 初始化本身是尾调用时，那一臂没有单独的返回语句。
         if (a.Count(s => s is not Return) != b.Count(s => s is not Return) || a.OfType<Call>().Zip(b.OfType<Call>()).Any(p => Unlike(p.First.Target, p.Second.Target) || Passed(p.First).Any(x => Passed(p.Second).Any(y => x.Register == y.Register && Unlike(x.Value, y.Value))))
             || a.OfType<Return>().Zip(b.OfType<Return>()).Any(p => p.First.Pieces.Zip(p.Second.Pieces).Any(v => v.First.Offset == v.Second.Offset && Unlike(v.First.Value, v.Second.Value)))) return true;
@@ -221,18 +221,19 @@ internal static class CompleteArm
     }
 
     /// <summary>
-    /// 两个展开到底的式子一定不是同一个值：只差一个常量，或者只有一处不同，那里用的是函数的两个入参。说不准的都不算。
+    /// 两个展开到底的式子一定不是同一个值：只差一个常量，或者只有一处不同，那里用的是函数的两个入参。
+    /// 函数往其中一个读取的地址写过时说不准：this.b = this.a 之后，一边直接用写入的值，另一边重新读 this.b，是同一个值。
     /// </summary>
-    internal static bool Differs(Expr x, Expr y)
+    internal static bool Differs(IdiomState state, Expr x, Expr y)
     {
         if (x.Width != y.Width) return false;
-        if (x is Load a && y is Load b) return Differs(a.Address, b.Address);
+        if (x is Load a && y is Load b) return Differs(state, a.Address, b.Address) && !state.All.OfType<Store>().Any(s => state.defs.Full(s.Target) is var written && (written == a.Address || written == b.Address));
         if (x is Use u && y is Use v) return u != v && u.Variable is { Version: 0, Storage.Bank: Bank.Gpr or Bank.Vec } && v.Variable is { Version: 0, Storage.Bank: Bank.Gpr or Bank.Vec };
         var (left, right) = (InterfaceLookups.Linear(x), InterfaceLookups.Linear(y));
         return (left.Terms.Except(right.Terms).ToArray(), right.Terms.Except(left.Terms).ToArray()) switch
         {
             ([], []) => left.Constant != right.Constant,
-            ([var one], [var other]) => one.Value == other.Value && (one.Key, other.Key) is (Load, Load) or (Use, Use) && Differs(one.Key, other.Key),
+            ([var one], [var other]) => one.Value == other.Value && (one.Key, other.Key) is (Load, Load) or (Use, Use) && Differs(state, one.Key, other.Key),
             _ => false,
         };
     }

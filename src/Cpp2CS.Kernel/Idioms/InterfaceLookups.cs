@@ -36,7 +36,9 @@ internal static class InterfaceLookups
             var (receiver, iface) = (state.defs.Full(call.Arguments[0]), state.defs.Full(call.Arguments[1]));
             if (Skip(state, lookup, call, receiver, iface, result, (int)slot.Value, dominators ??= Dominators.Compute(state.function), ref unsettled) is { } reason)
             {
-                refused.Add((call.Address, reason));
+                // 已成定论的当场记下：同一函数里另一处折叠之后会重新来过，这一处不再看。
+                if (state.strayLookups.Contains(result)) state.Reject("interface.lookup", call.Address, reason);
+                else refused.Add((call.Address, reason));
                 continue;
             }
             var operand = (iface is Symbol { Kind: SymbolKind.Class } type ? type.Value : null, (int)slot.Value);
@@ -95,7 +97,7 @@ internal static class InterfaceLookups
         scan = between;
         if (hits.Keys.Any(b => b != head && !scan.Contains(b))) return "扫描的中途有别的效果";
         if (unsettled?.Concerns([.. scan.SelectMany(b => b.Statements), branch], hits.Values, lookup) == true) return "牵涉到这一轮别处的折叠，清理之后再判";
-        if (hits.Select(h => Strays(state, h.Key, h.Value, lookup, receiver, result, slot)).FirstOrDefault(r => r is not null) is { } stray)
+        if (hits.Select(h => Strays(state, h.Key, h.Value, receiver, result, slot)).FirstOrDefault(r => r is not null) is { } stray)
         {
             state.strayLookups.Add(result);
             return stray;
@@ -105,11 +107,12 @@ internal static class InterfaceLookups
         var after = new HashSet<Block>();
         for (var pending = new Stack<Block>([lookup]); pending.TryPop(out var block);)
             if (block != head && !scan.Contains(block) && after.Add(block)) foreach (var next in block.Successors) pending.Push(next);
+        // 开头的合流值经外层回边把这一次的值带到下一次，也是使用。
         var used = new HashSet<Variable>();
-        foreach (var block in after)
+        foreach (var block in after.Append(head))
             foreach (var statement in block.Statements)
                 if (statement is Phi phi) used.UnionWith(phi.Sources.Where((_, edge) => after.Contains(block.Predecessors[edge])));
-                else used.UnionWith((ReferenceEquals(statement, call) ? call.Arguments.Take(2) : ExprMap.Operands(statement)).SelectMany(ExprMap.Walk).OfType<Use>().Select(u => u.Variable));
+                else if (block != head) used.UnionWith((ReferenceEquals(statement, call) ? call.Arguments.Take(2) : ExprMap.Operands(statement)).SelectMany(ExprMap.Walk).OfType<Use>().Select(u => u.Variable));
         bool Needed(Variable variable) => used.Contains(variable);
 
         // 扫描里算出、之后还用到的值搬到开头：这一段没有写入，读取得到同一个值。
@@ -158,41 +161,32 @@ internal static class InterfaceLookups
     }
 
     /// <summary>
-    /// 命中一臂取虚表项用的对象和槽号，算得出来的就与查找的比，不同时给出原因：那不是同一次分派。
-    /// 对象是合流值、存在栈上或展开不到底时算不出来，不据此拒绝。
+    /// 命中一臂取的一定是别的槽或别的对象的虚表项时给出原因：那不是同一次分派。扫描的表已证明属于接收者，
+    /// 所以只看取到的虚表项用在哪里：两臂合流它的地址，或命中一臂自己的那次调用。算不出来的不据此拒绝。
     /// </summary>
-    private static string? Strays(IdiomState state, Block from, Block hit, Block lookup, Expr receiver, Variable result, int slot)
+    private static string? Strays(IdiomState state, Block from, Block hit, Expr receiver, Variable result, int slot)
     {
         var layout = state.facts.RuntimeLayout;
-        var klass = new Load(receiver, 64);
-        var phis = state.All.OfType<Phi>().Select(p => p.Target).ToHashSet();
-        bool Known(Expr value) => !ExprMap.Walk(value).Any(e => e is FrameAddress or Unknown or Intrinsic || e is Use use && (phis.Contains(use.Variable) || state.defs.Raw(use.Variable) is not null));
-        // 类 + 接口偏移·16 + 常量，其中偏移从某个类的接口表里读出；槽号可以先加到 32 位的偏移上。moved 是常量里不属于虚表项开头的部分。
-        string? Entry(Expr address, params ulong[] moved)
+        // 类 + 接口偏移·16 + 常量；槽号可以先加到 32 位的偏移上。
+        string? Entry(Expr address, ulong added)
         {
-            var (constant, terms) = Linear(address);
-            if (terms.Count != 2 || terms.FirstOrDefault(t => t.Value == 16).Key is not Ir.Convert { Kind: ConvKind.SignExtend, Operand: var offset } || terms.FirstOrDefault(t => t.Value == 1).Key is not { } used) return null;
-            if (offset is Binary { Op: BinOp.Add, Right: Const within } sum) (offset, constant) = (sum.Left, constant + within.Value * 16);
-            if (offset is not Load { Width: 32 } listed || TableClass(state, Linear(listed.Address).Terms) is not { } scanned) return null;
-            if (new[] { used, scanned }.Any(k => k != klass && Known(k)) && Known(klass)) return "命中一臂用的是另一个对象的接口表或虚表";
-            return moved.Any(m => constant - m == (ulong)layout.VtableMethodPointer(slot)) ? null
-                : $"命中一臂取的是 {(long)(constant - moved[0] - (ulong)layout.VtableMethodPointer(0)) / layout.VirtualInvokeDataSize} 号槽，查找的是 {slot} 号槽";
+            var (constant, terms) = Linear(state.defs.Full(address));
+            if (terms.Count != 2 || terms.FirstOrDefault(t => t.Value == 16).Key is not Ir.Convert { Kind: ConvKind.SignExtend, Operand: var offset } || terms.FirstOrDefault(t => t.Value == 1).Key is not { } klass) return null;
+            if (offset is Binary { Op: BinOp.Add, Right: Const within }) constant += within.Value * 16;
+            if (CompleteArm.Differs(state, klass, new Load(receiver, 64))) return "命中一臂用的是另一个对象的虚表";
+            var taken = (long)(constant - added - (ulong)layout.VtableMethodPointer(0)) / layout.VirtualInvokeDataSize;
+            return constant - added == (ulong)layout.VtableMethodPointer(slot) ? null : $"命中一臂取的是 {taken} 号槽，查找的是 {slot} 号槽";
         }
 
-        var joined = new HashSet<Block>();
-        for (var block = lookup; block is not null && joined.Add(block);) block = block.NormalSuccessors.ToArray() is [var next] ? next : null;
         var seen = new HashSet<Block>();
         for (var (previous, block) = (from, hit); seen.Add(block);)
         {
-            // 两臂先合流虚表项的地址：另一边是查找的结果。
             var edge = block.Predecessors.IndexOf(previous);
             foreach (var phi in block.Statements.OfType<Phi>().Where(p => p.Target.Width == 64))
                 foreach (var source in phi.Sources)
-                    if (Linear(state.defs.Full(new Use(source, 64))) is { Terms: var other, Constant: var added } && other.Count == 1 && other.GetValueOrDefault(new Use(result, 64)) == 1
-                        && Entry(state.defs.Full(new Use(phi.Sources[edge], 64)), added) is { } merged) return merged;
-            if (joined.Contains(block)) return null;
-            foreach (var load in block.Statements.Where(s => s is not (Phi or Define)).SelectMany(ExprMap.Operands).SelectMany(o => ExprMap.Walk(state.defs.Full(o))).OfType<Load>())
-                if (load.Width == 64 && Entry(load.Address, 0, (ulong)layout.VirtualInvokeDataMethod) is { } read) return read;
+                    if (Linear(state.defs.Full(new Use(source, 64))) is { Terms: { Count: 1 } other, Constant: var added } && other.GetValueOrDefault(new Use(result, 64)) == 1
+                        && Entry(new Use(phi.Sources[edge], 64), added) is { } merged) return merged;
+            if (block.Statements.OfType<Call>().FirstOrDefault() is { } call) return state.defs.Full(call.Target) is Load { Width: 64 } target ? Entry(target.Address, 0) : null;
             if (block.NormalSuccessors.ToArray() is not [var next]) return null;
             (previous, block) = (block, next);
         }
@@ -283,26 +277,26 @@ internal static class InterfaceLookups
         if (block.Statements.LastOrDefault() is not Branch branch || branch.Target == branch.Fallthrough
             || state.defs.Full(branch.Condition) is not Compare { Cond: Cond.Eq or Cond.Ne } compare
             || (compare.Right == iface ? compare.Left : compare.Left == iface ? compare.Right : null) is not Load { Width: 64 } listed
-            || TableClass(state, Linear(listed.Address).Terms) != new Load(receiver, 64)
+            || !OwnTable(state, new Load(receiver, 64), Linear(listed.Address).Terms)
             // 展开后没有读取互相抵消：条件只比较这两项。
             || !state.defs.Intact(branch.Condition, compare)) return null;
         return block.NormalSuccessors.FirstOrDefault(b => b.Start == (compare.Cond == Cond.Eq ? branch.Target : branch.Fallthrough));
     }
 
-    /// <summary>地址里恰有一项是接口表时，给出它是哪个类的：表的地址本身，或从它出发、在循环里只加常量的指针。</summary>
-    private static Expr? TableClass(IdiomState state, Dictionary<Expr, ulong> terms)
+    /// <summary>地址里恰有一项是这个类的接口表：表的地址本身，或从它出发、在循环里只加常量的指针。</summary>
+    private static bool OwnTable(IdiomState state, Expr klass, Dictionary<Expr, ulong> terms)
     {
-        Expr[] Roots(Expr term, HashSet<Variable> seen)
+        var table = new Load(Fold.Simplify(new Binary(BinOp.Add, klass, Expr.C((ulong)state.facts.RuntimeLayout.ClassInterfaceOffsets, 64), 64)), 64);
+        bool Rooted(Expr term, HashSet<Variable> seen)
         {
-            if (term is Load { Width: 64, Address: var field } && Linear(field) is var (offset, owner) && offset == (ulong)state.facts.RuntimeLayout.ClassInterfaceOffsets && owner.ToArray() is [{ Value: 1, Key: var klass }]) return [klass];
+            if (term == table) return true;
             if (term is not Use { Width: 64, Variable: var pointer }
-                || state.function.Blocks.SelectMany(b => b.Statements).OfType<Phi>().FirstOrDefault(p => p.Target == pointer) is not { } phi) return [Nowhere];
-            return !seen.Add(pointer) ? [] : [.. phi.Sources.SelectMany(source => Linear(state.defs.Full(new Use(source, 64))).Terms.ToArray() is [{ Value: 1, Key: var from }] ? Roots(from, seen) : [Nowhere]).Distinct()];
+                || state.function.Blocks.SelectMany(b => b.Statements).OfType<Phi>().FirstOrDefault(p => p.Target == pointer) is not { } phi) return false;
+            return !seen.Add(pointer) || phi.Sources.All(source =>
+                Linear(state.defs.Full(new Use(source, 64))).Terms.ToArray() is [{ Value: 1, Key: var from }] && Rooted(from, seen));
         }
-        return terms.Where(t => t.Value == 1).Select(t => Roots(t.Key, []) is [var only] && only != Nowhere ? only : null).Where(k => k is not null).ToArray() is [var one] ? one : null;
+        return terms.Count(t => t.Value == 1 && Rooted(t.Key, [])) == 1;
     }
-
-    private static readonly Expr Nowhere = new Unknown("不是接口表", 64);
 
     /// <summary>
     /// 64 位地址写成 常量 + Σ 系数·原子（模 2^64）。左移、乘常量、与自身相加只是同一个系数的不同写法；
