@@ -158,7 +158,18 @@ internal static class ExecutionUnit
         checks.True(!ContractIntrinsics.CanEnter([length, ordinary], types.Object.Definition.Methods.First(), types), "混合折叠入口保留普通候选");
         checks.True(!ContractIntrinsics.CanEnter([], ordinary.Method, types), "没有登记入口");
         checks.Equal(ContractIntrinsic.None, ContractIntrinsics.Classify(ordinary, types), "普通方法不走内建");
-        foreach (var method in types.Corlib("System.Math").Definition.Methods.Where(m => m.Name == "Truncate"))
+        var math = types.Corlib("System.Math").Definition.Methods;
+        // 裁剪过的映像里不一定每个函数都在，取在的那些。
+        MethodDef[] Of(params string[] names) => [.. math.Where(m => names.Contains(m.Name) && m.Parameters.Count > 0 && m.Parameters[0].Type.Equals(types.Double)).DistinctBy(m => m.Name)];
+        var (rounding, others) = (Of("Round", "Floor", "Ceiling", "Truncate", "Sqrt", "Abs", "ModF"), Of("Sin", "Cos", "Pow", "Exp", "Log", "Acos", "Atan", "Tan"));
+        checks.True(rounding.Length > 0 && others.Length > 1, "映像里有取整与三角、指数函数");
+        foreach (var method in rounding) checks.True(ContractIntrinsics.ComputesOnly([method], types), $"{method.Name} 的实现体只做数值计算");
+        foreach (var method in others) checks.True(!ContractIntrinsics.ComputesOnly([method], types), $"{method.Name} 按调用比较");
+        checks.True(ContractIntrinsics.ComputesOnly(others, types), "Math 的几个函数共用的一段不是某一个函数的实现体");
+        checks.True(!ContractIntrinsics.ComputesOnly([rounding[0], length.Method], types), "混有别的内部调用时不算");
+        checks.True(!ContractIntrinsics.ComputesOnly([length.Method], types), "Math 之外的内建不算");
+        checks.True(!ContractIntrinsics.ComputesOnly([], types), "没有对应的内部调用");
+        foreach (var method in math.Where(m => m.Name == "Truncate"))
         {
             var expected = method.Parameters is [var p] && p.Type.Equals(types.Double) ? ContractIntrinsic.Truncate : ContractIntrinsic.None;
             checks.Equal(expected, ContractIntrinsics.Classify(MethodRef.Open(method), types), "区分截断重载");

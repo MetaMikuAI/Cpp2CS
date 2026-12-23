@@ -254,7 +254,7 @@ internal sealed partial class NativeMachine : IDisposable
             lastBlockEndedWithIndirectJump = false;
             // 递归调用自身入口也是调用（上一条执行的指令为间接跳转时按尾调用自身记事件；首次进入与直接跳转回入口维持原样）
             var recursive = address == function.Start && (platform.ReturnAddress != World.Sentinel || fromIndirectJump);
-            if (!recursive && (function.Contains(address) || platform.IsErratumStub(address) || platform.IsInActiveHandler(address) || entered.Any(f => f.Contains(address))))
+            if (!recursive && !(entered.Any(f => f.Start == address) && CallsInternal(address)) && (function.Contains(address) || platform.IsErratumStub(address) || platform.IsInActiveHandler(address) || entered.Any(f => f.Contains(address))))
             {
                 if (function.Contains(address)) platform.ClearHelperFrame();
                 // entered 缓存代码范围，不缓存调用帧；同一 helper 的后续调用也必须保存本次入口上下文。
@@ -309,8 +309,7 @@ internal sealed partial class NativeMachine : IDisposable
             }
             // 执行到内部调用实现体或到实现体的纯跳转跳板时，不进入非托管实现体，
             // 按对应的 InternalCall 托管方法记录调用事件；被测入口、已登记托管入口与冻结 helper 保持原有身份。
-            if (address != function.Start && !RecognizedHelper(address)
-                && side.World.Index.MethodsAt(address).Count == 0 && facts.InternalCalls.At(address) is { Length: > 0 })
+            if (CallsInternal(address))
             {
                 Call(address);
                 return;
@@ -426,6 +425,15 @@ internal sealed partial class NativeMachine : IDisposable
             ?? candidates.FirstOrDefault(c => c.Method.IsStatic == expected.Method.IsStatic && !Side.IsGenericInstance(c))
             ?? candidates.FirstOrDefault();
     }
+
+    /// <summary>
+    /// 到了内部调用的实现体（或到它的纯跳转跳板），要记成一次调用。实现体只做数值计算、而 CIL 侧这一次不期望调用它时除外：
+    /// CIL 侧按契约计算取整等函数，不记事件；原生的取整内联在别处时也直接调用 C 的 modf，它同时是 ModF 的实现体。这时照机器码执行，结果仍由真实指令算出。
+    /// </summary>
+    private bool CallsInternal(ulong address) => address != function.Start && !RecognizedHelper(address) && side.World.Index.MethodsAt(address).Count == 0
+        && facts.InternalCalls.At(address) is { Length: > 0 } implemented
+        && (!ContractIntrinsics.ComputesOnly(implemented, side.World.Types)
+            || side.CallOrdinal < callees.Count && callees[side.CallOrdinal] is { } expected && implemented.Contains(expected.Method));
 
     private void Call(ulong address)
     {
