@@ -54,6 +54,7 @@ public static class WaistCheck
         Binary { Op: BinOp.Mul or BinOp.Shl, Width: <= 64, Left: Binary { Op: BinOp.Add, Right: Const }, Right: Const by } inner when inner.Op == BinOp.Mul || by.Value < (ulong)inner.Width => "倍数里面有常量",
         Binary { Op: BinOp.Sub, Right: Const, Width: <= 64 } => "减常量没有写成加",
         Unary { Op: UnOp.Neg, Width: <= 64 } => "取负没有写成零减",
+        Select { True: Const yes, False: Const no, Width: > 1 and <= 64 } when (yes.Value, no.Value) is (1, 0) or (0, 1) => "条件写成了选择",
         Binary { Op: BinOp.Rol } => "循环左移",
         Binary { Op: BinOp.Shl or BinOp.LShr or BinOp.AShr or BinOp.Ror, Width: 32 or 64, Right: Binary { Op: BinOp.And, Right: Const kept } } shift when (kept.Value & (ulong)(shift.Width - 1)) == (ulong)(shift.Width - 1) => "移位量带着多余的掩码",
         Binary { Op: BinOp.SDiv or BinOp.UDiv or BinOp.SRem or BinOp.URem, Width: < 32 } => "8、16 位除法",
