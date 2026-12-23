@@ -9,23 +9,26 @@ namespace Cpp2CS.Judge.Execution;
 /// <summary>Cecil 引用 → 程序模型的引用（把产物程序集里的定义直接映射到程序模型）。</summary>
 internal sealed class CecilModel
 {
-    private readonly ProductReader product;
+    private readonly Func<MethodDefinition, bool> published;
     private readonly Dictionary<TypeDefinition, TypeDef> types;
     private readonly Dictionary<MethodDefinition, MethodDef> methods;
     private readonly Dictionary<FieldDefinition, FieldDef> fields;
     public MethodRef? Context { get; set; }
 
-    public CecilModel(ProductReader product)
+    public CecilModel(ProductReader product) : this(product.Types, product.Methods, product.Fields, product.IsPublished) { }
+
+    public CecilModel(IReadOnlyDictionary<TypeDefinition, TypeDef> types, IReadOnlyDictionary<MethodDefinition, MethodDef> methods,
+        IReadOnlyDictionary<FieldDefinition, FieldDef> fields, Func<MethodDefinition, bool> published)
     {
-        this.product = product;
-        types = product.Types.ToDictionary(p => p.Key, p => p.Value);
-        methods = product.Methods.ToDictionary(p => p.Key, p => p.Value);
-        fields = product.Fields.ToDictionary(p => p.Key, p => p.Value);
+        this.types = types.ToDictionary(p => p.Key, p => p.Value);
+        this.methods = methods.ToDictionary(p => p.Key, p => p.Value);
+        this.fields = fields.ToDictionary(p => p.Key, p => p.Value);
+        this.published = published;
     }
 
     private CecilModel(CecilModel source, MethodRef context)
     {
-        product = source.product;
+        published = source.published;
         types = source.types;
         methods = source.methods;
         fields = source.fields;
@@ -65,7 +68,7 @@ internal sealed class CecilModel
     public FieldRef Field(FieldReference field) =>
         new(field.Resolve() is { } d && fields.TryGetValue(d, out var found) ? found : throw new Unsupported($"无法解析字段 {field}"), Type(field.DeclaringType));
 
-    public bool IsPublished(MethodDefinition method) => product.IsPublished(method);
+    public bool IsPublished(MethodDefinition method) => published(method);
 }
 
 internal enum StackKind { I4, I8, F, O, Struct }
@@ -160,6 +163,9 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
 
     // 根方法的身份在进入其他方法体时不变。共用机器码的不同定义仍各自遵循调用契约。
     private bool IsTested(MethodRef target) => target.Method == model.Context?.Method;
+
+    /// <summary>被测方法自己也按契约计算。只有单元打开：拿内建成员的机器码核对契约算得对不对。</summary>
+    public bool ChecksContracts { get; init; }
 
     /// <summary>绑定与原生侧共用的不返回判定器。</summary>
     public void SetNoReturn(NoReturnOracle oracle) => noReturn = oracle;
@@ -508,6 +514,17 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                     stack.Push(StackValue.I8(instance + RuntimeLayout.ObjectHeaderSize));
                     break;
                 }
+                case Code.Unbox_Any:
+                {
+                    // ECMA-335 III.4.33：对值类型等于 unbox 之后 ldobj。空引用装进 Nullable 不抛异常，规则不同，不支持。
+                    var target = context.Type((TypeReference)operand);
+                    if (target is DefinitionRef { Definition.FullName: "System.Nullable" } || SharedTypes.IsVariableSized(target)) throw new Unsupported($"unbox.any {target}");
+                    var instance = NotNull(Pop());
+                    if (!ManagedTypes.Underlying(side.TypeOf(instance)).Equals(ManagedTypes.Underlying(target)))
+                        throw new CilThrow(Types.Corlib("System.InvalidCastException"));
+                    stack.Push(ReadValue(side, target, instance + RuntimeLayout.ObjectHeaderSize));
+                    break;
+                }
                 case Code.Ldftn:
                     // 原生委托 ctor 第三个参数为 Method<M>，与 ldftn 的方法身份一一对应。
                     stack.Push(StackValue.I8(world.MethodInfo(context.Method((MethodReference)operand))));
@@ -632,8 +649,8 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                 }
                 case Code.Constrained: constraint = context.Type((TypeReference)operand); break;
 
-                case Code.Add: stack.Push(Arithmetic(Pop(), Pop(), (a, b) => a + b, (a, b) => a + b)); break;
-                case Code.Sub: stack.Push(Arithmetic(Pop(), Pop(), (a, b) => a - b, (a, b) => a - b)); break;
+                case Code.Add: stack.Push(AddressArithmetic(Pop(), Pop(), subtract: false)); break;
+                case Code.Sub: stack.Push(AddressArithmetic(Pop(), Pop(), subtract: true)); break;
                 case Code.Mul: stack.Push(Arithmetic(Pop(), Pop(), (a, b) => a * b, (a, b) => a * b)); break;
                 case Code.Div or Code.Div_Un: stack.Push(Divide(Pop(), Pop(), instruction.OpCode.Code == Code.Div_Un)); break;
                 case Code.Rem or Code.Rem_Un: stack.Push(Divide(Pop(), Pop(), instruction.OpCode.Code == Code.Rem_Un, remainder: true)); break;
@@ -969,7 +986,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
     private StackValue? InvokeAt(CilSide side, MethodDef caller, Instruction instruction, MethodRef target, MethodRef callee, StackValue[] values)
     {
         var site = new CallSite(caller, instruction.Offset);
-        if (IsTested(callee)) return AtOrdinaryCall(side, site, instruction, target, callee, values);
+        if (IsTested(callee) && !ChecksContracts) return AtOrdinaryCall(side, site, instruction, target, callee, values);
         if (DelegateModel.IsInvoke(callee))
         {
             side.CallSites[side.Events.Count] = (site, false);
@@ -985,10 +1002,17 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                 return StackValue.I4(ContainsReferences(callee.MethodArguments[0]) ? 1 : 0);
             case ContractIntrinsic.StringLength:
                 return ReadValue(side, Types.Int32, NotNull(values[0]) + RuntimeLayout.StringLength);
-            case ContractIntrinsic.UnsafeAs:
-                return values[0];
+            case ContractIntrinsic.ArrayData:
+                return StackValue.O(NotNull(values[0]) + RuntimeLayout.ArrayData);
+            case ContractIntrinsic.StringData:
+                return StackValue.O(NotNull(values[0]) + RuntimeLayout.StringChars);
             case ContractIntrinsic.ReferenceValue:
                 return ReadValue(side, callee.Concrete(callee.Method.ReturnType), values[0].Bits);
+            case ContractIntrinsic.ReferenceCreate:
+                side.WriteValue(values[0].Bits, values[1].Bits, 8);
+                return null;
+            case ContractIntrinsic.UnsafeMember:
+                return UnsafeMember(side, callee, values);
             case ContractIntrinsic.SingleToInt32Bits:
                 return StackValue.I4(BitConverter.SingleToInt32Bits(values[0].Float));
             case ContractIntrinsic.DoubleToInt64Bits:
@@ -1080,6 +1104,24 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
     }
 
     private StackValue Coerce(TypeRef type, StackValue value) => FromBytes(type, ToBytes(type, value));
+
+    /// <summary>
+    /// ECMA-335 III.1.5 表 2：加减还允许托管指针，指针加减整数得到指针，两个指针相减得到整数；native int 与 int32 运算时，后者先符号扩展。
+    /// 解释器里 native int 与 int64 是同一种，int64 与 int32 混用由 ILVerify 挡住。
+    /// </summary>
+    private static StackValue AddressArithmetic(StackValue right, StackValue left, bool subtract)
+    {
+        static bool Address(StackValue v) => v.Kind is StackKind.I8 or StackKind.O;
+        if (left.Kind == StackKind.I4 && Address(right)) left = StackValue.I8(unchecked((ulong)left.Integer));
+        else if (right.Kind == StackKind.I4 && Address(left)) right = StackValue.I8(unchecked((ulong)right.Integer));
+        if ((left.Kind == StackKind.O || right.Kind == StackKind.O) && Address(left) && Address(right))
+        {
+            if (!subtract && left.Kind == right.Kind || subtract && left.Kind != StackKind.O) throw new Unsupported($"运算数类别不同：{left.Kind} 与 {right.Kind}");
+            var bits = subtract ? left.Bits - right.Bits : left.Bits + right.Bits;
+            return subtract && right.Kind == StackKind.O ? StackValue.I8(bits) : StackValue.O(bits);
+        }
+        return subtract ? Arithmetic(right, left, (a, b) => a - b, (a, b) => a - b) : Arithmetic(right, left, (a, b) => a + b, (a, b) => a + b);
+    }
 
     private static StackValue Arithmetic(StackValue right, StackValue left, Func<ulong, ulong, ulong> integer, Func<double, double, double>? floating)
     {

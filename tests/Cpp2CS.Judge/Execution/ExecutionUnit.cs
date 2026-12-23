@@ -15,6 +15,8 @@ internal static class ExecutionUnit
         CheckMethodRgctx(index, checks);
         CheckIntrinsics(index, checks);
         CheckMemoryImports(index, checks);
+        using var machine = new NativeMachine(facts);
+        new BuiltinChecks(new UnitJudge(machine, index), facts, index, checks).Run();
         return checks.Finish("执行对照");
     }
 

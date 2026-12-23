@@ -1,0 +1,144 @@
+using Cpp2CS.Facts;
+using Cpp2CS.Model;
+using Mono.Cecil;
+using Mono.Cecil.Cil;
+
+namespace Cpp2CS.Judge.Execution;
+
+/// <summary>单元用例里手写的 CIL 方法体。用到的类型、方法、字段按程序模型在内存里的程序集中现建，不读产物。</summary>
+internal sealed class UnitBody
+{
+    private readonly ModuleDefinition module = ModuleDefinition.CreateModule("Unit", new ModuleParameters { Kind = ModuleKind.Dll });
+    private readonly Dictionary<TypeDefinition, TypeDef> types = [];
+    private readonly Dictionary<MethodDefinition, MethodDef> methods = [];
+    private readonly Dictionary<FieldDefinition, FieldDef> fields = [];
+    private readonly Dictionary<TypeDef, TypeDefinition> typeOf = [];
+    private readonly Dictionary<MethodDef, MethodDefinition> methodOf = [];
+    private readonly Dictionary<FieldDef, FieldDefinition> fieldOf = [];
+    private readonly HashSet<MethodDefinition> published = [];
+
+    public MethodRef Tested { get; }
+    public MethodDefinition Definition { get; }
+
+    public UnitBody(MethodRef tested, Action<UnitBody, ILProcessor> write)
+    {
+        Tested = tested;
+        Definition = Method(tested.Method);
+        write(this, Definition.Body.GetILProcessor());
+        // 没有写进文件的方法体没有偏移，调用点靠它区分。
+        foreach (var method in published.Prepend(Definition))
+            for (var i = 0; i < method.Body.Instructions.Count; i++) method.Body.Instructions[i].Offset = i;
+    }
+
+    public CecilModel Model() => new(types, methods, fields, published.Contains);
+
+    /// <summary>给被调方法也写一个方法体，对照时可以进入。</summary>
+    public ILProcessor Publish(MethodReference method)
+    {
+        var definition = method.Resolve();
+        published.Add(definition);
+        return definition.Body.GetILProcessor();
+    }
+
+    public VariableDefinition Local(TypeRef type)
+    {
+        var local = new VariableDefinition(Type(type));
+        Definition.Body.Variables.Add(local);
+        return local;
+    }
+
+    public TypeReference Type(TypeRef type) => type switch
+    {
+        DefinitionRef { Arguments.Count: > 0 } d => Generic(Type(d.Definition), d.Arguments),
+        DefinitionRef d => Type(d.Definition),
+        ArrayRef a => new ArrayType(Type(a.Element)),
+        PointerRef p => new PointerType(Type(p.Element)),
+        ByRefRef r => new ByReferenceType(Type(r.Element)),
+        GenericParameterRef g => g.IsMethod ? module.TypeSystem.Object : throw new NotSupportedException(g.ToString()),
+        _ => throw new NotSupportedException(type.ToString()),
+    };
+
+    public MethodReference Method(MethodRef method)
+    {
+        MethodReference reference = Method(method.Method);
+        if (method.TypeArguments.Count > 0)
+        {
+            var host = new MethodReference(reference.Name, reference.ReturnType, Type(method.DeclaringType)) { HasThis = reference.HasThis };
+            foreach (var parameter in reference.Parameters) host.Parameters.Add(new(parameter.ParameterType));
+            reference = host;
+        }
+        if (method.MethodArguments.Count == 0) return reference;
+        var instance = new GenericInstanceMethod(reference);
+        foreach (var argument in method.MethodArguments) instance.GenericArguments.Add(Type(argument));
+        return instance;
+    }
+
+    public FieldReference Field(FieldRef field)
+    {
+        var owner = Type(field.DeclaringType);
+        if (!fieldOf.TryGetValue(field.Field, out var definition))
+        {
+            definition = new(field.Field.Name, (Mono.Cecil.FieldAttributes)field.Field.Attributes, module.TypeSystem.Object);
+            Type(field.Field.Owner).Fields.Add(definition);
+            fieldOf.Add(field.Field, definition);
+            fields.Add(definition, field.Field);
+        }
+        return owner is GenericInstanceType ? new FieldReference(definition.Name, definition.FieldType, owner) : definition;
+    }
+
+    private static GenericInstanceType Generic(TypeReference element, IEnumerable<TypeReference> arguments)
+    {
+        var instance = new GenericInstanceType(element);
+        foreach (var argument in arguments) instance.GenericArguments.Add(argument);
+        return instance;
+    }
+
+    private GenericInstanceType Generic(TypeReference element, IEnumerable<TypeRef> arguments) => Generic(element, arguments.Select(Type));
+
+    private TypeDefinition Type(TypeDef type)
+    {
+        if (typeOf.TryGetValue(type, out var definition)) return definition;
+        definition = new(type.DeclaringType is null ? type.Namespace : type.Namespace + ".Nested", type.Name, (Mono.Cecil.TypeAttributes)type.Attributes & Mono.Cecil.TypeAttributes.ClassSemanticMask);
+        typeOf.Add(type, definition);
+        types.Add(definition, type);
+        foreach (var parameter in type.GenericParameters) definition.GenericParameters.Add(new GenericParameter(parameter.Name, definition));
+        module.Types.Add(definition);
+        return definition;
+    }
+
+    private MethodDefinition Method(MethodDef method)
+    {
+        if (methodOf.TryGetValue(method, out var definition)) return definition;
+        var owner = Type(method.Owner);
+        definition = new(method.Name, (Mono.Cecil.MethodAttributes)method.Attributes, module.TypeSystem.Object) { HasThis = !method.IsStatic };
+        // 同名重载靠形参类型区分；泛型参数用位置表示，足够解析到同一个定义。
+        foreach (var parameter in method.GenericParameters) definition.GenericParameters.Add(new GenericParameter(parameter.Name, definition));
+        TypeReference Open(TypeRef type) => type switch
+        {
+            GenericParameterRef g => g.IsMethod ? definition.GenericParameters[g.Position] : owner.GenericParameters[g.Position],
+            ByRefRef r => new ByReferenceType(Open(r.Element)),
+            PointerRef p => new PointerType(Open(p.Element)),
+            ArrayRef a => new ArrayType(Open(a.Element)),
+            DefinitionRef { Arguments.Count: > 0 } d => Generic(Type(d.Definition), d.Arguments.Select(Open)),
+            _ => Type(type),
+        };
+        methodOf.Add(method, definition);
+        methods.Add(definition, method);
+        definition.ReturnType = Open(method.ReturnType);
+        foreach (var parameter in method.Parameters) definition.Parameters.Add(new(Open(parameter.Type)));
+        owner.Methods.Add(definition);
+        return definition;
+    }
+}
+
+/// <summary>拿手写的方法体与映像里的机器码走一遍完整的判定。</summary>
+internal sealed class UnitJudge(NativeMachine machine, WorldIndex index)
+{
+    public ExecutionCheck.Outcome Run(UnitBody body, int cases = 32, int extra = 0, ExecutionBudget? budget = null, ulong? entry = null, bool contracts = false)
+    {
+        var model = body.Model();
+        var interpreter = new CilInterpreter(model, index) { ChecksContracts = contracts };
+        interpreter.SetNoReturn(machine.NoReturn);
+        return ExecutionCheck.Check(body.Tested, body.Definition, model, interpreter, machine, index, false, cases, extra, entry, budget);
+    }
+}
