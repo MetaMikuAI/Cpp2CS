@@ -21,6 +21,8 @@ public sealed record CallShape(Call Call, IReadOnlyList<MethodRef> Candidates, M
     internal IReadOnlyList<MethodRef> EntryCandidates { get; init; } = Candidates;
     internal Func<MethodRef, MachineSignature?>? DirectInstance { get; init; }
     internal Func<Storage, bool>? UnusedRegister { get; init; }
+    /// <summary>被调方机器码是否读取这个栈实参槽；没有核对过时为 null。</summary>
+    internal Func<Storage, bool>? ReadsStack { get; init; }
     internal string? TargetProblem { get; init; }
 
     internal bool ProvesInstance(MethodRef instance) =>
@@ -41,7 +43,8 @@ public sealed record CallShape(Call Call, IReadOnlyList<MethodRef> Candidates, M
 /// 按事实解析调用目标。直接调用的地址可能被多个方法共用（相同代码折叠），候选与各自机器签名全部保留，由类型约束逐候选核对；
 /// 候选的机器签名不一致时公共签名为 null，但保留 <see cref="CallShape.CandidateForms"/> 供逐候选筛选。
 /// </summary>
-public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, Storage, bool> unused, Func<MethodRef, ulong>? registeredEntry = null)
+public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, Storage, bool> unused, Func<MethodRef, ulong>? registeredEntry = null,
+    Func<ulong, Storage, bool>? readsStack = null)
 {
     public ProgramFacts Facts => facts;
     public IManagedAbi Abi => abi;
@@ -139,6 +142,7 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
                 IsFolded = entry.IsFolded || signature is null && !entry.HasInternalCalls,
                 DirectInstance = Prove,
                 UnusedRegister = r => unused(target.Value, r),
+                ReadsStack = readsStack is null ? null : slot => readsStack(target.Value, slot),
                 TargetProblem = signature is null ? entry.Problem : null,
             };
         }
@@ -217,7 +221,7 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
     private static bool FitsRegisters(Call call, MachineSignature? signature, Func<Storage, bool> ignored)
     {
         if (signature is null) return false;
-        foreach (var (value, piece) in InputPieces(signature))
+        foreach (var (value, piece) in signature.Inputs)
         {
             if (piece.Register.Bank is not (Bank.Gpr or Bank.Vec)) continue;
             var position = Array.IndexOf(call.Sources, piece.Register);
@@ -232,18 +236,6 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
     public IEnumerable<(MethodRef Method, MachineSignature? Signature, string? Problem)> Candidates(ulong address) =>
         Direct(address).Forms;
 
-    internal static IEnumerable<(MachineValue? Value, AbiPiece Piece)> InputPieces(MachineSignature signature)
-    {
-        foreach (var arg in signature.Arguments)
-            foreach (var piece in arg.Pieces)
-                yield return (arg, piece);
-        if (signature.Return is { Transfer: Transfer.ResultBuffer } ret)
-            foreach (var piece in ret.Pieces)
-                yield return (ret, piece);
-        if (signature.MethodInfo is { } info)
-            yield return (null, info);
-    }
-
     internal static IEnumerable<Expr> ObservedInputs(Call call, MachineSignature? signature, Func<Storage, Expr, bool>? unusedRegister = null)
     {
         var offset = call.Arguments.Length - call.Sources.Length;
@@ -256,7 +248,7 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
             }
             yield break;
         }
-        var inputs = InputPieces(signature).Select(p => p.Piece.Register).ToHashSet();
+        var inputs = signature.Inputs.Select(p => p.Piece.Register).ToHashSet();
         for (var i = 0; i < call.Arguments.Length; i++)
         {
             if (i >= offset)

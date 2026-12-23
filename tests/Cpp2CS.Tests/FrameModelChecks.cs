@@ -315,7 +315,7 @@ internal static class FrameModelChecks
         {
             var block = new Block(0) { Statements = [.. statements, new Return(60)] };
             return new FrameModel(new() { Entry = 0, Range = new(0, 64, CodeRegion.Managed, default), Blocks = [block] }, Exposed())
-                .UnobservedAfter(block, block.Statements.FindIndex(s => s.Address == 2), -64, 8, _ => false);
+                .UnobservedAfter(block, block.Statements.FindIndex(s => s.Address == 2), -64, 8);
         }
         Store Clear() => new(3, new FrameAddress(-64), Expr.C(0, 64));
         check.True(Hidden(Keep(), Clear(), Passing(4, -64)), "写入的内容在槽逃逸之前已被覆盖：没有观察者");
@@ -400,14 +400,17 @@ internal static class FrameModelChecks
     private static void Signatures(Assertions check)
     {
         var (a, b, c, f) = (Storage.Gpr(0), Storage.Gpr(1), Storage.Gpr(2), Storage.Vec(0));
-        CallSignature Form(Storage[] reads, Storage[] results, Storage? hidden) =>
+        CallSignature Form(CallInput[] reads, Storage[] results, Storage? hidden) =>
             new(reads, results, "metadata") { MethodInfo = hidden, MethodInfos = hidden is { } register ? [register] : [] };
         var empty = Form([a, b], [], b);
         var returning = Form([a, b, c], [a], c);
         check.True(FactCallSignatures.Merge([]) is null && ReferenceEquals(FactCallSignatures.Merge([empty]), empty), "没有登记的方法时没有签名，只有一种签名时原样使用");
         var merged = FactCallSignatures.Merge([empty, returning, Form([a, b], [f], b)])!;
         check.True(merged.Reads.SequenceEqual([a, b, c]) && merged.Results.SequenceEqual([a, f]), "无返回值的方法与有返回值的方法共用地址时保留返回位置与全部实参");
-        check.True(merged.MethodInfo is null && merged.MethodInfos.SequenceEqual([b, c]), "隐藏 MethodInfo 的位置不一致时不指定，只列出可能的寄存器");
+        check.True(merged.MethodInfo is null && merged.MethodInfos.SequenceEqual([b, c]), "隐藏 MethodInfo 的位置不一致时不指定，只列出可能的位置");
         check.True(FactCallSignatures.Merge([empty, Form([a, b], [a], b)])!.MethodInfo == b, "位置一致时仍然指定");
+        var (fifth, sixth) = (Storage.Slot(32), Storage.Slot(40));
+        var longer = FactCallSignatures.Merge([Form([a, b, fifth], [], null), Form([a, b, c, fifth, sixth], [], null)])!;
+        check.True(longer.Reads.SequenceEqual([a, b, fifth, c]) && !longer.Complete && merged.Complete, "栈上只列各方法共有的实参，其余的等目标确定；寄存器仍取并集");
     }
 }

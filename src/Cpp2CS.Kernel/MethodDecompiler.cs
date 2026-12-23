@@ -67,7 +67,7 @@ public sealed class MethodDecompiler
         lifter = new FunctionLifter(facts) { InlinesClosures = true };
         rewriter = new IdiomRewriter(facts) { RecoverUnusedInputs = true, Without = facts.Options.WithoutRules ?? new HashSet<string>() };
         abi = facts.Abi;
-        shapes = new CallShapes(facts, abi, rewriter.UnusedInput);
+        shapes = new CallShapes(facts, abi, rewriter.UnusedInput, readsStack: rewriter.NativeCallees.ReadsStack);
         native = new NativeMethodFacts(facts, lifter, rewriter);
     }
 

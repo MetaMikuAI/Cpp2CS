@@ -218,7 +218,7 @@ internal static class FoldedCallChecks
 
         var site = bindingOk.At(callWithTwoSlots.Address, entry, shapeOk.EntryCandidates);
         check.True(site.EntryCandidates.Count == 2 && site.Remaining == 1 && site.SurvivingIndices is null
-            && site.Rejections.GetValueOrDefault("缺少输入寄存器") == 1,
+            && site.Rejections.GetValueOrDefault("缺少输入") == 1,
             "入口保留所有候选，调用点统计缺失输入");
 
         // 只传入 0 个实参：两个候选都因缺少必需实参而被淘汰。
@@ -2083,7 +2083,7 @@ internal static class FoldedCallChecks
     {
         const MethodAttributes shared = MethodAttributes.Public | MethodAttributes.Static;
         const ulong entry = 0x5e00;
-        const long bottom = -0x40;
+
         var f = BuildFixture();
         var abi = new Win64ManagedAbi(new TestLayouts(), TargetDataLayout.PeX64, X64Machine.CreateWin64Convention());
         var registers = abi.Convention.IntegerArguments;
@@ -2106,7 +2106,7 @@ internal static class FoldedCallChecks
         Func<ulong, Storage, bool>? ignores = null;
         CallBinding Resolve(MethodRef[] candidates, Expr[] arguments, out CallShape shape, params Stmt[] before)
         {
-            var call = new Call(0x20, CallKind.Direct, Expr.C(entry, 64)) { Sources = [.. arguments.Select((_, i) => registers[i])], Arguments = arguments, StackPointer = new FrameAddress(bottom) };
+            var call = new Call(0x20, CallKind.Direct, Expr.C(entry, 64)) { Sources = [.. arguments.Select((_, i) => abi.Convention.IntegerArgument(i))], Arguments = arguments };
             AnalyzeFoldedMethodRefs(f, entry, candidates, caller, [new Block(0) { End = 0x40, Statements = [.. before, call, new Return(0x24)] }], call, out var binding, out _, out var shapes, abi: abi, unused: ignores);
             shape = shapes.Of(call);
             return binding;
@@ -2135,14 +2135,12 @@ internal static class FoldedCallChecks
         // 同一定义的几个实例只差参数宽度，MethodInfo 又在栈上：逐个候选核对，不整体放弃。
         var wide = Generic("Wide", f.Int64, f.Int64, f.Int64).Method;
         MethodRef[] instances = [new(wide, [], [f.Byte]), new(wide, [], [f.Object])];
-        var slot = abi.Machine(instances[1], out _)!.MethodInfo!.Register.Index + abi.Convention.CallStackArgumentOffset(abi.DataLayout, false);
         Expr[] four = [Argument(0), Argument(0), Argument(0), Argument(1)];
-        check.True(Resolve(instances, four, out var mixed, new Store(0x10, new FrameAddress(bottom + slot), Info(instances[1]))).Method is { MethodArguments: [var argument] } && argument == f.Object
-            && mixed is { HasMixedAbi: true }, "同一定义的几个实例签名不同时，由栈上的 MethodInfo 指名");
-        check.True(Resolve(instances, four, out _, new Store(0x10, new FrameAddress(bottom + slot), Info(instances[0]))).Method is null, "反例：栈上指名的实例与实参类型不符时留洞");
+        check.True(Resolve(instances, [.. four, Info(instances[1])], out var mixed).Method is { MethodArguments: [var argument] } && argument == f.Object
+            && mixed is { HasMixedAbi: false, Signature.MethodInfo.Register.Bank: Bank.Stack }, "同一定义的几个实例签名不同时，由 MethodInfo 指名并得到签名，它在栈上也一样");
         // 登记的只有共享实例，实际调用的可能是共用它的另一个实例。
         check.True(Resolve(instances, four, out _) is { Method: null, SurvivingCandidates: null }
-            && Resolve(instances, four, out _, new Store(0x10, new FrameAddress(bottom + slot), new Load(Argument(2), 64))) is { Method: null, SurvivingCandidates: null }, "反例：栈上的 MethodInfo 取不到确定值时，分不出是哪个实例");
+            && Resolve(instances, [.. four, new Load(Argument(2), 64)], out _) is { Method: null, SurvivingCandidates: null }, "反例：栈上的 MethodInfo 取不到确定值时，分不出是哪个实例");
         // MethodInfo 在寄存器里也一样。
         var pair = Generic("Pair").Method;
         MethodRef[] pairs = [new(pair, [], [f.Byte]), new(pair, [], [f.Object])];

@@ -5,24 +5,16 @@ namespace Cpp2CS.Recovery.Values;
 
 public sealed partial class ValueModel
 {
-    /// <summary>调用实参的完整位来源；经指针传递时返回指针，按值传递时合并寄存器与栈单元。</summary>
+    /// <summary>调用实参的完整位来源；经指针传递时返回指针，按值传递时合并各片。</summary>
     public Sym ArgumentContent(Call call, MachineValue value, IReadOnlyList<Sym> arguments)
     {
-        var width = value.Transfer == Transfer.Value ? MethodEnvironment.ValueWidth(value) : 64;
+        if (value.Transfer != Transfer.Value)
+            return call.ArgumentIndex(value.Pieces[0].Register) is >= 0 and var pointer ? arguments[pointer] : Syms.Unknown("实参缺失", 64);
+        var width = MethodEnvironment.ValueWidth(value);
         var pieces = new List<(int Bit, Sym Value)>();
-        if (value.Transfer == Transfer.Value)
-        {
-            foreach (var piece in value.Pieces)
-                if (call.ArgumentIndex(piece.Register) is var position and >= 0)
-                    pieces.Add((piece.Offset * 8, Syms.Slice(arguments[position], 0, Math.Min(piece.Width, arguments[position].Width))));
-            foreach (var access in call.Memory.Where(m => !m.Write && m.Value == value.Index))
-                if (call.ArgumentIndex(access.Cell) is var cell and >= 0)
-                    pieces.Add((access.ValueBit, Syms.Slice(arguments[cell], access.CellBit, access.Width)));
-        }
-        else if (call.ArgumentIndex(value.Pieces[0].Register) is var pointer and >= 0) return arguments[pointer];
-        else if (value.Pieces.Length > 0 && value.Pieces[0].Register.Bank == Bank.Stack
-            && CellContent(call, MachineSignature.StackPointerSlotValue(value.Index), arguments, write: false) is { } stackPointer)
-            return stackPointer;
+        foreach (var piece in value.Pieces)
+            if (call.ArgumentIndex(piece.Register) is var position and >= 0)
+                pieces.Add((piece.Offset * 8, Syms.Slice(arguments[position], 0, Math.Min(piece.Width, arguments[position].Width))));
         return pieces.Count == 0 ? Syms.Unknown("实参缺失", width) : Syms.Assemble(width, pieces);
     }
 
@@ -58,23 +50,10 @@ public sealed partial class ValueModel
         return result;
     }
 
-    public Sym? CapturedInput(Call call, Storage register, int width, IReadOnlyList<Sym> inputs)
+    /// <summary>调用在某个合同位置上收到的内容；没有列出时为 null。</summary>
+    public Sym? CapturedInput(Call call, Storage register, IReadOnlyList<Sym> inputs)
     {
         var index = call.ArgumentIndex(register);
         return index >= 0 && index < inputs.Count ? inputs[index] : null;
-    }
-
-    public (Sym Value, ulong? Store)? BoundInput(Call call, AbiPiece piece, int valueIndex)
-    {
-        var args = Arguments(call);
-        if (piece.Register.Bank != Bank.Stack)
-        {
-            var index = call.ArgumentIndex(piece.Register);
-            if (index < 0 || index >= args.Count) return null;
-            return (Syms.Slice(args[index], 0, Math.Min(piece.Width, args[index].Width)), null);
-        }
-        if (CellContent(call, valueIndex, args, write: false) is { } cellVal)
-            return (Syms.Slice(cellVal, 0, Math.Min(piece.Width, cellVal.Width)), null);
-        return null;
     }
 }

@@ -65,12 +65,20 @@ public sealed record MachineValue(int Index, TypeRef Type, Transfer Transfer, Ab
 public sealed record MachineSignature(MachineValue[] Arguments, MachineValue? Return, AbiPiece? MethodInfo, int StackSize)
 {
     public const int ReturnIndex = int.MaxValue;
-    /// <summary>隐藏的 MethodInfo 实参在内存效果中的值编号。</summary>
-    public const int MethodInfoIndex = int.MinValue;
-    /// <summary>经栈槽传入的间接实参（ref/copy/sret）指针本身在内存效果中的值编号，与普通实参及 MethodInfo 编号互斥。</summary>
-    public static int StackPointerSlotValue(int index) => index == ReturnIndex ? MethodInfoIndex + 1 : MethodInfoIndex + 3 + index;
 
     public MachineValue? This => Arguments.FirstOrDefault(a => a.Index == -1);
+
+    /// <summary>被调方读取的全部位置与它们所属的值；隐藏的 MethodInfo 不属于任何 IL 值。</summary>
+    public IEnumerable<(MachineValue? Value, AbiPiece Piece)> Inputs
+    {
+        get
+        {
+            foreach (var argument in Arguments)
+                foreach (var piece in argument.Pieces) yield return (argument, piece);
+            if (Return is { Transfer: Transfer.ResultBuffer } result) yield return (result, result.Pieces[0]);
+            if (MethodInfo is { } info) yield return (null, info);
+        }
+    }
 
     /// <summary>调用读取或写出被指内存的全部值（含结果缓冲区）。</summary>
     public IEnumerable<MachineValue> Indirections => Return is { Transfer: Transfer.ResultBuffer } ret
@@ -80,6 +88,25 @@ public sealed record MachineSignature(MachineValue[] Arguments, MachineValue? Re
 /// <summary>栈参数相对调用时 SP 的位置；Indirect 为大值类型副本的指针，而非值本身。</summary>
 public sealed record StackAbiValue(int Index, TypeRef Type, int Offset, int Size, bool Indirect);
 public sealed record StackAbiSignature(StackAbiValue[] Parameters, int? MethodInfoOffset, int Size);
+
+/// <summary>托管签名的全部输入，按实参、隐藏的 MethodInfo、结果缓冲区的次序；寄存器与栈上的位置取自同一份合同。</summary>
+public static class ManagedInputs
+{
+    public static CallInput[] Inputs(this IManagedAbi abi, AbiSignature signature, bool withMethodInfo = true)
+    {
+        var inputs = signature.Arguments.SelectMany(a => a.Pieces).Select(p => p.Register).Distinct().Select(r => (CallInput)r).ToList();
+        foreach (var value in abi.StackArguments(signature).Parameters)
+            if (!value.Indirect && abi.StackPieces(value) is { Length: > 0 } pieces) inputs.AddRange(pieces.Select(p => new CallInput(p.Register, p.Width)));
+            else inputs.Add(new(Storage.Slot(value.Offset), value.Size * 8));
+        if (withMethodInfo && abi.MethodInfo(signature) is { } hidden) inputs.Add(new(hidden.Register, hidden.Width));
+        if (signature.Return is { Passing: Passing.Indirect } result) inputs.Add(result.Pieces[0].Register);
+        return inputs.DistinctBy(i => i.Location).ToArray();
+    }
+
+    /// <summary>隐藏的 MethodInfo 所在的位置；寄存器放不下时在栈上。</summary>
+    public static AbiPiece? MethodInfo(this IManagedAbi abi, AbiSignature signature) =>
+        signature.MethodInfo ?? (abi.StackArguments(signature).MethodInfoOffset is { } offset ? new AbiPiece(Storage.Slot(offset), 64, 0) : null);
+}
 
 /// <summary>托管方法的 ABI 分类与机器签名合同：目标布局、调用约定、类型类别与大小、寄存器/栈签名及 invoker 布局。</summary>
 public interface IManagedAbi

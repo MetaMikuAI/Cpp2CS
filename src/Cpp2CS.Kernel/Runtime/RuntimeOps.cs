@@ -580,22 +580,15 @@ public static class RuntimeOps
         {
             ResultWidths = call => MathImportSignature.Find(call.Op?.Operand as string) is { } signature ? [signature.Single ? 32 : 64] : [],
             Inputs = (call, a, t) => call.Op?.Operand is string symbol && MathImportSignature.Find(symbol) is { } signature
-                && t.Types.MathImport(symbol) is { } method ? signature.Parameters.Select((_, i) => (Index: call.ArgumentIndex(signature.Register(i)), Type: method.Method.Parameters[i].Type))
-                    .Where(p => p.Index >= 0 && p.Index < a.Count).Select(p => new RuntimeInput(a[p.Index], p.Type)).ToArray() : [],
+                && t.Types.MathImport(symbol) is { } method ? method.Method.Parameters.Zip(a, (p, value) => new RuntimeInput(value, p.Type)).ToArray() : [],
             ResultType = (call, typing) => typing.Types.MathImport(call.Op?.Operand as string)?.Method.ReturnType,
             Lower = (IRuntimeLowering c, out ManagedStatement? terminal) =>
             {
                 terminal = null;
                 if (c.Op.Operand is not string symbol || MathImportSignature.Find(symbol) is not { } signature
                     || c.Types.MathImport(symbol) is not { } method) return false;
-                if (c.IsCurrent(method)) return false;
-                var arguments = new List<ManagedValue>();
-                for (var i = 0; i < signature.Parameters.Length; i++)
-                {
-                    var position = c.Call.ArgumentIndex(signature.Register(i));
-                    if (position < 0 || position >= c.Arguments.Count) return false;
-                    arguments.Add(c.Input(i));
-                }
+                if (c.IsCurrent(method) || c.Arguments.Count < signature.Parameters.Length) return false;
+                var arguments = signature.Parameters.Select((_, i) => c.Input(i)).ToArray();
                 c.Emit(new ManagedCall(c.Call.Address, new(method, null, arguments, false), c.Local(c.Result, method.Method.ReturnType)));
                 return true;
             },

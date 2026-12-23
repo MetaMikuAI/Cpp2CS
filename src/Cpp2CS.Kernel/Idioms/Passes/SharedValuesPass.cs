@@ -219,23 +219,22 @@ internal static class SharedValuesPass
             {
                 if (block.Statements[i] is not Call { Op: null, Target: Const target, Kind: CallKind.Direct or CallKind.Tail } call
                     || state.facts.Patterns.SharedFieldTemplateWidth(target.Value) is not (var width and not 0)) continue;
-                Expr? Argument(int register) => call.ArgumentIndex(convention.IntegerArguments[register]) is >= 0 and var at ? call.Arguments[at] : null;
-                if (Argument(0) is not { } receiver || Argument(1) is not { } field || Argument(2) is not { } value) continue;
+                if (call.Integer(0, convention) is not { } receiver || call.Integer(1, convention) is not { } field || call.Integer(2, convention) is not { } value) continue;
                 var address = state.Fresh();
                 var writes = new List<Stmt>
                 {
                     new Call(call.Address, CallKind.Direct, Expr.C(0, 64))
                     {
-                        Op = new(OpKind.FieldAddress, null), Arguments = [receiver, field], Sources = [convention.IntegerArguments[0], convention.IntegerArguments[1]],
+                        Op = new(OpKind.FieldAddress, null), Arguments = [receiver, field], Sources = [convention.IntegerArgument(0), convention.IntegerArgument(1)],
                         Results = [address.Storage], Defines = [address],
                     },
                 };
                 if (width > 0) writes.Add(new Store(call.Address, new Use(address, 64), Fold.Simplify(new Extract(value, 0, width))));
-                else if (Argument(3) is { } size)
+                else if (call.Integer(3, convention) is { } size)
                     writes.Add(new Call(call.Address, CallKind.Direct, Expr.C(0, 64))
                     {
                         Op = new(OpKind.Import, "memcpy"), Arguments = [new Use(address, 64), value, size],
-                        Sources = [convention.IntegerArguments[0], convention.IntegerArguments[1], convention.IntegerArguments[2]],
+                        Sources = [convention.IntegerArgument(0), convention.IntegerArgument(1), convention.IntegerArgument(2)],
                     });
                 else continue;
                 // 模板返回 void，原调用保守定义的寄存器只是被破坏，后续调用仍按寄存器状态引用它们。

@@ -543,7 +543,7 @@ public sealed partial class TypeOracle
             bool ReferencesWhole(Call other, MachineValue argument, IReadOnlyList<Sym> otherArgs)
             {
                 if (PointerStorage(argument) is not { } ptrReg) return false;
-                if (values.CapturedInput(other, ptrReg, Abi.DataLayout.PointerBits, otherArgs) is not { } ptrSym) return false;
+                if (values.CapturedInput(other, ptrReg, otherArgs) is not { } ptrSym) return false;
                 var resolvedPtr = SymTable.Resolve(values.Syms.Slice(ptrSym, 0, Abi.DataLayout.PointerBits));
                 if (resolvedPtr is not LocalSym loc || loc.Space != promotedCell.Space || loc.Offset != promotedCell.Start) return false;
                 var accesses = other.Memory.Where(m => m.Cell == promotedCell.Storage && m.Value == argument.Index).ToArray();
@@ -661,7 +661,7 @@ public sealed partial class TypeOracle
             else if (commonThisReg != reg || commonSize != size) yield break;
         }
         if (commonThisReg is not { } thisReg) yield break;
-        if (values.CapturedInput(call, thisReg, Abi.DataLayout.PointerBits, inputs) is not { } rawThis) yield break;
+        if (values.CapturedInput(call, thisReg, inputs) is not { } rawThis) yield break;
         if (SymTable.Resolve(values.Syms.Slice(rawThis, 0, Abi.DataLayout.PointerBits)) is not LocalSym { Space.Kind: LocalKind.Frame, Offset: var slotOffset })
             yield break;
 
@@ -723,7 +723,7 @@ public sealed partial class TypeOracle
                     {
                         if (argument.Pieces.All(piece => otherShape.Unused.Contains(piece.Register))) continue;
                         if (PointerStorage(argument) is not { } argReg) continue;
-                        if (values.CapturedInput(other, argReg, Abi.DataLayout.PointerBits, otherArgs) is not { } argSym) continue;
+                        if (values.CapturedInput(other, argReg, otherArgs) is not { } argSym) continue;
                         var sliced = SymTable.Resolve(values.Syms.Slice(argSym, 0, Abi.DataLayout.PointerBits));
                         if (!TryFrameOffset(sliced, out var argOff)) continue;
                         if (argument.Transfer is Transfer.Reference or Transfer.Copy)
@@ -744,7 +744,7 @@ public sealed partial class TypeOracle
                         }
                     }
                     if (otherSig.Return is { Transfer: Transfer.ResultBuffer } rb && PointerStorage(rb) is { } rbReg
-                        && values.CapturedInput(other, rbReg, Abi.DataLayout.PointerBits, otherArgs) is { } rbSym
+                        && values.CapturedInput(other, rbReg, otherArgs) is { } rbSym
                         && TryFrameOffset(rbSym, out var rbOff) && Overlaps(rbOff, Math.Max(1, rb.Size)))
                         yield break;
                     if (mayWrite) yield break;
@@ -791,10 +791,7 @@ public sealed partial class TypeOracle
         foreach (var hidden in distinctMethodInfoPieces)
         {
             var ignored = IsRegisterUnused(shape, hidden.Register);
-            var bound = BoundInputOrStackStore(call, hidden, MachineSignature.MethodInfoIndex);
-            if (bound is null) continue;
-            var meta = MetadataOperand(bound.Value.Value);
-            if (meta is null) continue;
+            if (values.CapturedInput(call, hidden.Register, inputs) is not { } bound || MetadataOperand(bound) is not { } meta) continue;
 
             if (meta is { Kind: SymbolKind.Method, Value: MethodRef exact })
             {
@@ -803,9 +800,7 @@ public sealed partial class TypeOracle
                 var target = InContext(exact);
                 if (shape.ProvesInstance(target) && Abi.Machine(target, out _) is { MethodInfo: { } actualHidden } && actualHidden == hidden)
                 {
-                    var checkedTarget = ValidateManagedTarget(target, bound.Value.Store is { } store
-                        ? $"隐藏 MethodInfo 指名入口候选，SP+0x{hidden.Register.Index:x} 的唯一写入 0x{store:x}"
-                        : "隐藏 MethodInfo 指名入口候选");
+                    var checkedTarget = ValidateManagedTarget(target, "隐藏 MethodInfo 指名入口候选");
                     if (checkedTarget.Method is null)
                     {
                         if (singleCommonMethodInfoSlot && !ignored) { binding = checkedTarget; return true; }
@@ -866,33 +861,6 @@ public sealed partial class TypeOracle
         return false;
     }
 
-    private (Sym Value, ulong? Store)? BoundInputOrStackStore(Call call, AbiPiece piece, int valueIndex)
-    {
-        if (values.BoundInput(call, piece, valueIndex) is { } direct)
-            return direct;
-        if (piece.Register.Bank != Bank.Stack || call.StackPointer is null)
-            return null;
-        var ops = values.Operands(call);
-        if (ops.Count == 0 || SymTable.Resolve(ops[^1]) is not LocalSym { Space.Kind: LocalKind.Frame } spLocal)
-            return null;
-        var argBase = Abi.Convention.CallStackArgumentOffset(Abi.DataLayout, call.Kind is CallKind.Tail or CallKind.TailIndirect);
-        var targetOffset = spLocal.Offset + argBase + piece.Register.Index;
-        var block = values.BlockOf(call);
-        var idx = block.Statements.IndexOf(call);
-        for (var i = idx - 1; i >= 0; i--)
-        {
-            if (block.Statements[i] is Call) break;
-            if (block.Statements[i] is Store store)
-            {
-                var storeOps = values.Operands(store);
-                if (storeOps.Count >= 2 && Decompose(storeOps[0]) is (LocalSym { Space.Kind: LocalKind.Frame } sl, var off, null, _)
-                    && sl.Offset + off == targetOffset)
-                    return (values.Syms.Slice(storeOps[1], 0, Math.Min(piece.Width, store.Value.Width)), store.Address);
-            }
-        }
-        return null;
-    }
-
     private static Symbol? MetadataOperand(Sym sym) =>
         SymTable.Resolve(sym) is EntitySym e ? e.Symbol : null;
 
@@ -911,7 +879,6 @@ public sealed partial class TypeOracle
 
     private static bool IsUntouchedEntryInput(Call call, AbiPiece piece)
     {
-        if (piece.Register.Bank == Bank.Stack) return false;
         var idx = call.ArgumentIndex(piece.Register);
         return idx >= 0 && call.Arguments[idx] is Use { Variable.Version: 0 };
     }
@@ -942,22 +909,12 @@ public sealed partial class TypeOracle
         receiverSym = null;
         receiverType = null;
 
-        // 1. 核对所有输入寄存器与栈槽位在调用点有定义、MethodInfo 槽合法
-        foreach (var (argValue, piece) in CallShapes.InputPieces(candSig))
+        // 1. 核对所有输入在调用点有定义、MethodInfo 合法
+        foreach (var (argValue, piece) in candSig.Inputs)
         {
-            if (piece.Register.Bank == Bank.Stack)
-            {
-                if (call.StackPointer is null) { rejection = "缺少栈指针"; return false; }
-                if (argValue is { Transfer: Transfer.Value }
-                    && BoundInputOrStackStore(call, piece, argValue.Index) is { Value: var stackVal }
-                    && !IsDefinedAtCall(values.Syms.Slice(stackVal, 0, Math.Min(piece.Width, stackVal.Width))))
-                    { rejection = "栈实参无定义"; return false; }
-                continue;
-            }
-            if (piece.Register.Bank is not (Bank.Gpr or Bank.Vec)) continue;
-
-            var captured = values.CapturedInput(call, piece.Register, piece.Width, inputs);
-            if (captured is null) { rejection = "缺少输入寄存器"; return false; }
+            if (Unlisted(call, shape, piece.Register)) continue;
+            var captured = values.CapturedInput(call, piece.Register, inputs);
+            if (captured is null) { rejection = "缺少输入"; return false; }
             var sliced = values.Syms.Slice(captured, 0, piece.Width);
             var unusedReg = IsRegisterUnused(shape, piece.Register);
 
@@ -983,7 +940,7 @@ public sealed partial class TypeOracle
         {
             if (PointerStorage(self) is { } selfReg)
             {
-                receiverSym = values.CapturedInput(call, selfReg, Abi.DataLayout.PointerBits, inputs);
+                receiverSym = values.CapturedInput(call, selfReg, inputs);
                 if (receiverSym is not null) receiverSym = values.Syms.Slice(receiverSym, 0, Abi.DataLayout.PointerBits);
             }
             if (receiverSym is not null && call.Op?.Kind != OpKind.CallDelegate)
@@ -1006,14 +963,14 @@ public sealed partial class TypeOracle
             target = target with { TypeArguments = method.TypeArguments };
         target = target.OnReceiverInstance(receiverType);
 
-        var candArgs = candSig.Arguments.Select(a => a.Transfer == Transfer.Value && a.Pieces.Length == 1 && a.Pieces[0].Register.Bank != Bank.Stack
-            ? values.CapturedInput(call, a.Pieces[0].Register, a.Pieces[0].Width, inputs) : null).ToArray();
+        var candArgs = candSig.Arguments.Select(a => a.Transfer == Transfer.Value && a.Pieces.Length == 1
+            ? values.CapturedInput(call, a.Pieces[0].Register, inputs) : null).ToArray();
         target = BindPlaceholders(target, candArgs);
 
         // 入口只登记共享实例，实际调用的可能是共用它的另一个实例：类型实参不能由接收者定下时，只有 MethodInfo 说得清。
         // 能取到确定值的在此之前已经指名；被调方不读它时，各实例的行为相同。
         if (allSameDefinition && candSig.MethodInfo is { } own && (owner is null || entry.Method.GenericParameters.Count > 0)
-            && (own.Register.Bank == Bank.Stack || !IsRegisterUnused(shape, own.Register)))
+            && !IsRegisterUnused(shape, own.Register))
             { rejection = "MethodInfo 来历不明，分不出是哪个实例"; return false; }
 
         if (owner is not null && !shape.ProvesInstance(target)) { rejection = "接收者实例与入口不符"; return false; }
@@ -1093,7 +1050,7 @@ public sealed partial class TypeOracle
     }
 
     private static Storage? PointerStorage(MachineValue value) =>
-        value.Pieces.Length > 0 && value.Pieces[0].Register.Bank is Bank.Gpr or Bank.Vec ? value.Pieces[0].Register : null;
+        value.Pieces.Length > 0 ? value.Pieces[0].Register : null;
 
     // 先还原捕获值的身份，不能让候选自身的窄参数掩盖引用或地址。
     private static Sym Unsliced(Sym value)
@@ -1104,8 +1061,8 @@ public sealed partial class TypeOracle
     }
 
     private Sym? ReceiverIdentity(Call call, MachineSignature signature, IReadOnlyList<Sym> inputs) =>
-        signature.This is { Transfer: Transfer.Value, Pieces: [var piece] } && piece.Register.Bank != Bank.Stack
-            && values.CapturedInput(call, piece.Register, piece.Width, inputs) is { } captured
+        signature.This is { Transfer: Transfer.Value, Pieces: [var piece] }
+            && values.CapturedInput(call, piece.Register, inputs) is { } captured
             ? Unsliced(captured) : null;
 
     /// <param name="entryResidue">是否接受不属于调用方形参的入口寄存器：实参不接受；被调方不读的 MethodInfo 可以不设置，留着入口值。</param>
@@ -1222,8 +1179,7 @@ public sealed partial class TypeOracle
             if (arg.Transfer == Transfer.ResultBuffer) continue;
             foreach (var piece in arg.Pieces)
             {
-                if (piece.Register.Bank == Bank.Stack
-                    || values.CapturedInput(call, piece.Register, piece.Width, inputs) is not { } captured) continue;
+                if (values.CapturedInput(call, piece.Register, inputs) is not { } captured) continue;
                 var identity = Unsliced(captured);
                 if (arg.Index == -1 && ReferenceEquals(identity, selfSym)) continue;
                 if (callerIsRefCtor && identity is ArgSym { Index: -1 } && CanReachWithoutThisInit(call))
@@ -1356,7 +1312,7 @@ public sealed partial class TypeOracle
         if (!candidate.Method.IsReferenceConstructor) return false;
         if (allocated is null) return true;
         if (DeclaringInstance(allocated, candidate.Method.Owner) is not { } owner) return false;
-        if (signature?.MethodInfo is { } info && BoundInputOrStackStore(call, info, MachineSignature.MethodInfoIndex) is { Value: var hidden }
+        if (signature?.MethodInfo is { } info && values.CapturedInput(call, info.Register, values.Arguments(call)) is { } hidden
             && MetadataOperand(hidden) is { Kind: SymbolKind.Method, Value: MethodRef named } && named.Method == candidate.Method)
             return TypeRefs.SameInstantiation(InContext(named).DeclaringType, owner);
         return owner.Arguments.Zip(candidate.TypeArguments).All(p => TypeRefs.SameInstantiation(p.First, p.Second)
@@ -1377,16 +1333,21 @@ public sealed partial class TypeOracle
         if (sig?.This is not { Transfer: Transfer.Value } selfVal) return false;
         if (PointerStorage(selfVal) is not { } reg) return false;
         var args = values.Arguments(other);
-        var cap = values.CapturedInput(other, reg, Abi.DataLayout.PointerBits, args);
+        var cap = values.CapturedInput(other, reg, args);
         return cap is not null && match(SymTable.Resolve(values.Syms.Slice(cap, 0, Abi.DataLayout.PointerBits)));
     }
+
+    /// <summary>被调方不读的栈实参没有列在目标未定的调用上，既不支持也不否定候选。</summary>
+    private static bool Unlisted(Call call, CallShape shape, Storage location) =>
+        location.Bank == Bank.Stack && call.ArgumentIndex(location) < 0 && shape.ReadsStack?.Invoke(location) == false;
 
     /// <param name="resultTaken">结果已经从返回的指针取走：缓冲区只是临时槽。</param>
     private bool CheckCandidateArguments(Call call, MethodRef candidate, MachineSignature candSig, IReadOnlyList<Sym> inputs, bool resultTaken = false)
     {
+        var shape = shapes(call);
         foreach (var arg in candSig.Arguments)
         {
-            if (arg.Transfer == Transfer.ResultBuffer) continue;
+            if (arg.Transfer == Transfer.ResultBuffer || arg.Pieces.Any(p => Unlisted(call, shape, p.Register))) continue;
             var expected = ArgumentType(call, candidate, arg.Index);
 
             if (arg.Transfer == Transfer.Reference)
@@ -1394,7 +1355,7 @@ public sealed partial class TypeOracle
                 var element = expected is ByRefRef byRef ? byRef.Element : expected;
                 if (PointerStorage(arg) is { } ptrReg)
                 {
-                    var captured = values.CapturedInput(call, ptrReg, Abi.DataLayout.PointerBits, inputs);
+                    var captured = values.CapturedInput(call, ptrReg, inputs);
                     if (captured is null) return false;
                     var addrSym = SymTable.Resolve(values.Syms.Slice(captured, 0, Abi.DataLayout.PointerBits));
                     // 构造的 this 与 out 实参由被调方写入，调用前可以没有内容。
@@ -1409,7 +1370,7 @@ public sealed partial class TypeOracle
             {
                 if (PointerStorage(arg) is { } ptrReg)
                 {
-                    var captured = values.CapturedInput(call, ptrReg, Abi.DataLayout.PointerBits, inputs);
+                    var captured = values.CapturedInput(call, ptrReg, inputs);
                     if (captured is null) return false;
                     var addrSym = SymTable.Resolve(values.Syms.Slice(captured, 0, Abi.DataLayout.PointerBits));
                     if (!IsAddressArgCompatible(call, addrSym, expected, arg.Size > 0 ? arg.Size * 8 : -1, written: false)) return false;
@@ -1419,8 +1380,7 @@ public sealed partial class TypeOracle
 
             foreach (var piece in arg.Pieces)
             {
-                if (piece.Register.Bank == Bank.Stack) continue;
-                var captured = values.CapturedInput(call, piece.Register, piece.Width, inputs);
+                var captured = values.CapturedInput(call, piece.Register, inputs);
                 if (captured is null) return false;
                 if (piece.Width < Abi.DataLayout.PointerBits && HasManagedIdentity(captured)) return false;
                 if (arg.Pieces.Length != 1) continue;
@@ -1433,7 +1393,7 @@ public sealed partial class TypeOracle
 
         if (candSig.Return is { Transfer: Transfer.ResultBuffer } retBuf && PointerStorage(retBuf) is { } retPtrReg)
         {
-            var captured = values.CapturedInput(call, retPtrReg, Abi.DataLayout.PointerBits, inputs);
+            var captured = values.CapturedInput(call, retPtrReg, inputs);
             if (captured is null) return false;
             var addrSym = SymTable.Resolve(values.Syms.Slice(captured, 0, Abi.DataLayout.PointerBits));
             var retType = candidate.Concrete(candidate.Method.ReturnType);
@@ -1685,7 +1645,7 @@ public sealed partial class TypeOracle
                     var known = new List<Sym>();
                     if (Callee(other) is { } callee && (shapes(other).Signature ?? Abi.Machine(callee, out _)) is { } signature)
                         foreach (var place in signature.Indirections)
-                            if (PointerStorage(place) is { } register && values.CapturedInput(other, register, Abi.DataLayout.PointerBits, arguments) is { } pointer && Bit(pointer) is { } start)
+                            if (PointerStorage(place) is { } register && values.CapturedInput(other, register, arguments) is { } pointer && Bit(pointer) is { } start)
                             {
                                 var type = place.Transfer == Transfer.ResultBuffer ? callee.Concrete(callee.Method.ReturnType) : ArgumentType(other, callee, place.Index);
                                 if (type is ByRefRef { Element: var element }) type = element;
@@ -2509,9 +2469,8 @@ public sealed partial class TypeOracle
         var args = values.Arguments(call);
         foreach (var param in signature.Arguments)
         {
-            if (param.Transfer != Transfer.Value || param.Pieces is not [var piece] || piece.Register.Bank == Bank.Stack)
-                continue;
-            if (values.CapturedInput(call, piece.Register, piece.Width, args) is { } value)
+            if (param.Transfer != Transfer.Value || param.Pieces is not [var piece]) continue;
+            if (values.CapturedInput(call, piece.Register, args) is { } value)
                 yield return (param.Index, piece, value);
         }
     }

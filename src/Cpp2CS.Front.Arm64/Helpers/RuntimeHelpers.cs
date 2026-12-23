@@ -364,7 +364,7 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
         var closure = Closure(target);
         if (function is { Size: <= ExceptionWrapperLimit * 4 } && closure.Any(HasTokenDecode) && slotCalls * 2 > calls)
             return new(target, HelperKind.InitMetadata, null,
-                $"闭包内有令牌解码（UBFX/LSR #29），{slotCalls}/{calls} 个调用点前紧邻构造已解码的元数据槽位地址", calls);
+                $"闭包内有令牌解码（UBFX/LSR #29），{slotCalls}/{calls} 个调用点前紧邻构造已解码的元数据槽位地址", calls) { ReturnsInitializedMetadata = true };
 
         // 异常规则只用于小的包装函数：大函数的闭包会经由其中的抛出调用碰到异常名，那不代表它本身是抛出 helper。
         var exceptions = function is { Size: <= ExceptionWrapperLimit * 4 } ? closure.Select(ExceptionName).Where(n => n is not null).Distinct().ToArray() : [];

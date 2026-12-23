@@ -1,10 +1,8 @@
 namespace Cpp2CS.Model;
 
-/// <summary>C 数学库标量函数的签名；带指针出参的函数另行处理。</summary>
+/// <summary>C 数学库标量函数的签名；带指针出参的函数另行处理。实参放在哪里由调用约定给出。</summary>
 public sealed record MathImportSignature(bool Single, string[] Parameters, bool IntegerExponent = false)
 {
-    public Cpp2CS.Ir.Storage Register(int parameter) => IntegerExponent && parameter == 1
-        ? Cpp2CS.Ir.Storage.Gpr(0) : Cpp2CS.Ir.Storage.Vec(parameter);
     public bool IsInteger(int parameter) => IntegerExponent && parameter == 1;
     public static MathImportSignature? Find(string? symbol)
     {
