@@ -1463,7 +1463,7 @@ internal static class FoldedCallChecks
         public ProgramModel Model { get; private set; }
         public ManagedTypes Types { get; private set; }
 
-        public TypeDef AddType(string assembly, string name, TypeAttributes attributes, bool isEnum = false, bool valueType = false, string ns = "Tests")
+        public TypeDef AddType(string assembly, string name, TypeAttributes attributes, bool isEnum = false, bool valueType = false, string ns = "Tests", bool sized = false)
         {
             if (!assemblies.TryGetValue(assembly, out var asm))
             {
@@ -1478,7 +1478,7 @@ internal static class FoldedCallChecks
             {
                 Index = types.Count, Assembly = assembly, Namespace = ns, Name = name, Token = 0x02000001u + (uint)types.Count,
                 Attributes = attributes, IsValueType = isEnum || valueType, IsEnum = isEnum,
-                BaseType = Object,
+                BaseType = Object, ClassSizeIsDefault = sized ? false : null,
             };
             types.Add(type);
             asm.Types = [.. asm.Types, type];
