@@ -2221,8 +2221,9 @@ internal static class ArchitectureChecks
             caller.Parameters = [new("size", types.Int64, 0, null, false)];
             caller.ReturnType = types.Int64;
             var method = new MethodRef(caller, [], []);
-            var frame = new FrameAddress(-16);
-            var (dynamicSp, kept) = (new Variable(Storage.Temp(880), 1), new Variable(Storage.Temp(881), 1));
+            // SP 是 frame 减变量；above 在它的基址以上，减得不多时同样落在传出实参区里。
+            var (frame, above) = (new FrameAddress(-16), new FrameAddress(-8));
+            var (dynamicSp, kept, keptAbove) = (new Variable(Storage.Temp(880), 1), new Variable(Storage.Temp(881), 1), new Variable(Storage.Temp(882), 1));
             var entry = new Use(new Variable(registers[0], 0), 64);
             var used = registers.Take(count).ToArray();
             var call = new Call(8, CallKind.Direct, Expr.C(1, 64))
@@ -2231,17 +2232,24 @@ internal static class ArchitectureChecks
                 Sources = used, Arguments = [.. used.Select(_ => Expr.C(7, 64))],
             };
             var function = new MachineFunction { Entry = 0, Range = new(0, 20, CodeRegion.Managed, default), Blocks = [new(0)
-                { Statements = [new Define(0, dynamicSp, new Binary(BinOp.Sub, frame, entry, 64)), new Store(4, frame, entry), call,
-                    new Define(12, kept, new Load(frame, 64)), new Return(16) { Pieces = [new(0, new Use(kept, 64))] }] }] };
+                { Statements = [new Define(0, dynamicSp, new Binary(BinOp.Sub, frame, entry, 64)), new Store(4, frame, entry), new Store(5, above, entry), call,
+                    new Define(12, kept, new Load(frame, 64)), new Define(13, keptAbove, new Load(above, 64)),
+                    new Return(16) { Pieces = [new(0, new Binary(BinOp.Add, new Use(kept, 64), new Use(keptAbove, 64), 64))] }] }] };
             function.Renumber();
             var signature = abi.Machine(method, out _)!;
             var environment = new MethodEnvironment(method, signature, shapes);
             var result = Cpp2CS.Recovery.Memory.MemoryPromotion.Run(function, signature, environment.Shape, abi, lifter.Calls, lifter.Machine.Convention.StackPointer);
             var after = function.EntryBlock.Statements.OfType<Call>().Single();
-            var stored = function.EntryBlock.Statements.OfType<Store>().Any(s => s.Target is FrameAddress { Offset: -16 });
-            var read = function.EntryBlock.Statements.OfType<Define>().Any(d => d.Target == kept && d.Value is Load);
-            check.True(result.TryGet(out var layout, out _) && layout.Cells.All(c => c.Promoted) == (variant == "registers") && stored == (variant != "registers") && read == stored,
-                $"被调方可能从栈上取走的写入留着，之后的读取不换成写入的值 {variant}");
+            check.True(result.TryGet(out var layout, out _), $"内存提升成功 {variant}");
+            foreach (var (place, target, where) in new[] { (frame, kept, "基址上"), (above, keptAbove, "基址以上") })
+            {
+                var stored = function.EntryBlock.Statements.OfType<Store>().Any(s => s.Target == place);
+                var read = function.EntryBlock.Statements.OfType<Define>().Any(d => d.Target == target && d.Value is Load);
+                // 列出的栈上输入各占 8 字节：九个实参时第九个在 SP，MethodInfo 在它上面；签名未知时，从 SP 往上有多长不知道。
+                var reached = variant switch { "registers" => false, "stack-methodinfo" => place == frame, _ => true };
+                check.True(layout!.Find(LocalSpace.Frame, place.Offset, 8) is { Promoted: true } != reached && stored == reached && read == reached,
+                    $"被调方可能从栈上取走的写入留着，之后的读取不换成写入的值 {variant} {where}");
+            }
             // 签名已知时栈上的输入列成操作数，SP 不再留在调用上；签名未知时 SP 留着。
             check.True((after.StackPointer is not null) == (variant == "unknown")
                 && after.Arguments.Skip(used.Length).All(a => a is Load { Address: not FrameAddress }) && after.Arguments.Length - used.Length == variant switch { "stack-argument" => 2, "stack-methodinfo" => 1, _ => 0 },
@@ -2256,12 +2264,13 @@ internal static class ArchitectureChecks
             var invocation = statements.OfType<ManagedCall>().SingleOrDefault()?.Invocation;
             check.True(variant switch
             {
-                "registers" => lowered.Holes.Count == 0 && statements.OfType<ManagedReturn>().Single().Value is ArgumentValue { Index: 0 },
+                "registers" => lowered.Holes.Count == 0 && ManagedValues.Walk(statements.OfType<ManagedReturn>().Single().Value!).OfType<ArgumentValue>().Any(),
                 "stack-argument" => invocation!.Arguments[^1] is HoleValue && lowered.Holes.Any(h => h.Address == call.Address),
                 "unknown" => invocation is null && lowered.Holes.Any(h => h.Address == call.Address),
                 // 不是泛型的方法不靠 MethodInfo 指名，调用照常写出；不定的只是那次写入有没有被取走。
                 _ => invocation!.Arguments.All(a => a is ConstantValue) && lowered.Holes.All(h => h.Address != call.Address),
-            } && (variant == "registers" || lowered.Holes.Any(h => h.Address == 4) && lowered.Holes.Any(h => h.Address == 12)), $"取不到的实参、认不出的调用、不定的写入和读取都留洞 {variant}");
+            } && (variant == "registers" || lowered.Holes.Any(h => h.Address == 4) && lowered.Holes.Any(h => h.Address == 12))
+                && (variant is not ("unknown" or "stack-argument") || lowered.Holes.Any(h => h.Address == 5) && lowered.Holes.Any(h => h.Address == 13)), $"取不到的实参、认不出的调用、不定的写入和读取都留洞 {variant}");
         }
     }
 
