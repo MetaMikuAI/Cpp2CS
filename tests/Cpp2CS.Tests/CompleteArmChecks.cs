@@ -72,6 +72,19 @@ internal static class CompleteArmChecks
         again.Normalize();
         check.True(!second.Blocks.SelectMany(b => b.Statements).Any(s => s is Store or Call or Branch), "同一标志的后一个守卫条件成了常量时一并去掉");
 
+        // 尾递归变成的循环：回边上标志已知为 1。
+        var (entered, back, looped) = (new Variable(Storage.Gpr(12), 1), new Variable(Storage.Gpr(12), 2), new Variable(Storage.Gpr(12), 3));
+        Kept("循环回边上标志已知", Graph((0, [new Define(0, entered, new Ir.Convert(ConvKind.ZeroExtend, new Load(flag, 8), 64)), new Jump(1, 0x20)]),
+            (0x20, [new Phi(0x20, looped, [entered, back]), If(new Use(looped, 8), 0x40, 0x30)]), (0x30, [Metadata(0x30), Set(), new Jump(0x36, 0x40)]),
+            (0x40, [new Define(0x40, back, Expr.C(1, 64)), new Branch(0x41, new Compare(Cond.Eq, Self, Expr.C(0, 64)), 0x50, 0x20)]), (0x50, [new Return(0x50)])), true);
+
+        // 另一条入边上是两次读取之差，不是已知的标志。
+        Load Counter() => new(Field(Self, 0x18), 64);
+        Kept("另一条入边上是两次读取之差", Graph((0, [new Branch(0, new Use(new Variable(Storage.Gpr(1), 0), 1), 0x10, 0x18)]),
+            (0x10, [new Define(0x10, entered, new Ir.Convert(ConvKind.ZeroExtend, new Load(flag, 8), 64)), new Jump(0x11, 0x20)]),
+            (0x18, [new Define(0x18, Early, Counter()), new Define(0x19, Late, Counter()), new Define(0x1a, back, new Binary(BinOp.Sub, new Use(Late, 64), new Use(Early, 64), 64)), new Jump(0x1b, 0x20)]),
+            (0x20, [new Phi(0x20, looped, [entered, back]), If(new Use(looped, 8), 0x40, 0x30)]), (0x30, [Metadata(0x30), Set(), new Jump(0x36, 0x40)]), (0x40, [new Return(0x40)])), false);
+
         // il2cpp_rgctx_is_initialized 的守卫里先初始化元数据。
         var method = new Use(new Variable(Storage.Gpr(1), 0), 64);
         Kept("方法 RGCTX 的守卫里带元数据初始化", Graph((0, [If(new Load(Field(method, layout.MethodRgctxData), 64), 0x20, 0x10)]),

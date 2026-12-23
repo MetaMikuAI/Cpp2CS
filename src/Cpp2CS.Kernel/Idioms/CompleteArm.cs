@@ -12,7 +12,7 @@ namespace Cpp2CS.Idioms;
 /// </summary>
 internal static class CompleteArm
 {
-    internal enum Operation { Metadata, ClassConstructor, ClassLayout, MethodRgctx }
+    internal enum Operation { Metadata, ClassConstructor, ClassLayout, MethodRgctx, NativeResolve }
 
     /// <summary>标志的写法：位宽、就绪时的取值、标志属于谁（元数据是标志字节的地址，其余是类或方法的表达式）。</summary>
     private sealed record Shape(Operation Kind, ulong Ready, Func<IdiomState, Expr, Load, Expr?> Subject);
@@ -27,6 +27,8 @@ internal static class CompleteArm
         new(Operation.ClassLayout, 1, (state, condition, flag) => IsBitTest(condition, flag) ? Owner(flag, state.facts.RuntimeLayout.ClassBitflags1) : null),
         // il2cpp_rgctx_is_initialized：指针不为空
         new(Operation.MethodRgctx, 0x1000, (state, _, flag) => flag.Width == 64 ? Owner(flag, state.facts.RuntimeLayout.MethodRgctxData) : null),
+        // 内部调用与 P/Invoke 的函数指针缓存槽：指针不为空
+        new(Operation.NativeResolve, 0x1000, (state, _, flag) => flag is { Width: 64, Address: Const at } && state.owner.guardSections.Any(s => s.Contains(at.Value)) ? at : null),
     ];
 
     private static Expr? Owner(Load flag, int field) => SplitPass.Split(flag.Address) is var (root, offset) && offset == (ulong)field && root is not Const ? root : null;
@@ -115,7 +117,7 @@ internal static class CompleteArm
                 if (prepare.Defines is [{ } result, ..]) arm.Block.Statements.Insert(at + 1, new Define(prepare.Address, result, prepare.Arguments[0]));
             }
         }
-        else
+        else if (arm.Kind == Operation.Metadata)
         {
             var flag = ((Const)arm.Subject).Value;
             arm.Block.Statements[at] = new Nop(arm.Reached.Address, "MetadataInitGuard") { Guard = flag };
@@ -123,7 +125,8 @@ internal static class CompleteArm
             state.Result.MetadataGuardBranches.Add(branch.Address);
         }
         Straighten(state, arm.Head, arm.Fast);
-        state.Result.Hit(arm.Kind switch
+        // 解析缓存留给 ExternCalls 折成对方法的直接调用时再算命中。
+        if (arm.Kind != Operation.NativeResolve) state.Result.Hit(arm.Kind switch
         {
             Operation.Metadata => Template.MetadataInitGuard,
             Operation.ClassConstructor => Template.ClassConstructorGuard,
@@ -198,7 +201,10 @@ internal static class CompleteArm
         return false;
     }
 
-    /// <summary>条件只由一个标志决定，而且就绪与没就绪走向相反。标志可以在各前驱分别读取：每条入边都要认出同一个标志。</summary>
+    /// <summary>
+    /// 条件只由一个标志决定，而且就绪与没就绪走向相反。标志可以在各前驱分别读取：每条入边都要认出同一个标志，
+    /// 或者已经是常量（循环的回边上标志已知为 1）——走哪一侧，完整臂都成立。
+    /// </summary>
     private static (Shape Shape, Expr Subject, int Incomplete)? Recognize(IdiomState state, Block head, Branch branch, Func<DominatingEqualities?> equalities)
     {
         var condition = state.defs.Expand(branch.Condition);
@@ -206,12 +212,15 @@ internal static class CompleteArm
         // 编译器常用已知为 0 或 1 的寄存器代替立即数：代入支配边上已知的常量再认一次。
         if (TopLoadsPass.TopLoads(condition).Any(flag => Shapes.Any(s => s.Kind != Operation.ClassLayout && s.Subject(state, condition, flag) is not null))
             && equalities() is { } known && Match(state, known.Substitute(branch.Condition, head)) is { } substituted) return substituted;
+        if (!state.defs.Reads(branch.Condition).SetEquals(TopLoadsPass.TopLoads(condition))) return null;
         var phis = head.Statements.OfType<Phi>().Where(p => p.Sources.Length == head.Predecessors.Count).ToDictionary(p => p.Target);
         if (!ExprMap.Walk(condition).OfType<Use>().Any(u => phis.ContainsKey(u.Variable))) return null;
         (Shape, Expr, int)? common = null;
         for (var edge = 0; edge < head.Predecessors.Count; edge++)
         {
-            var incoming = Match(state, ExprMap.Map(condition, part => part is Use use && phis.TryGetValue(use.Variable, out var phi) ? new Use(phi.Sources[edge], use.Width) : null));
+            var arriving = ExprMap.Map(condition, part => part is Use use && phis.TryGetValue(use.Variable, out var phi) ? new Use(phi.Sources[edge], use.Width) : null);
+            if (state.defs.Pure(arriving) is Const) continue;
+            var incoming = Match(state, arriving);
             if (incoming is null || common is not null && incoming != common) return null;
             common = incoming;
         }
@@ -237,6 +246,7 @@ internal static class CompleteArm
         if (kind == Operation.Metadata && !OnlySetToOne(state, ((Const)subject).Value, equalities)) { reason = "标志还写过 1 以外的值"; return null; }
         var metadata = new List<(Block, Call, ulong)>();
         var assigned = new Dictionary<Variable, Expr>();
+        Call? resolver = null;
         var visited = new HashSet<Block> { head };
         for (var block = complete; ;)
         {
@@ -258,6 +268,12 @@ internal static class CompleteArm
                         continue;
                     case Store { Target: FrameAddress { Offset: < 0 } }:
                         continue;
+                    case Call { Op: null, Kind: CallKind.Direct, Defines: [{ }, ..] } resolve when kind == Operation.NativeResolve && resolver is null
+                        && ExternCallsPass.Resolves(state, resolve, ((Const)subject).Value):
+                        resolver = resolve;
+                        continue;
+                    case Store { Target: Const target, Value.Width: 64 } fill when resolver is not null && target == subject && state.defs.Expand(fill.Value) == new Use(resolver.Defines[0], 64):
+                        return new(kind, subject, head, complete, fast, block, fill, metadata);
                     case Store { Target: Const target } set when kind == Operation.Metadata && target == subject && IsOne(state, set, block, assigned, equalities):
                         // 同一标志的前一个守卫已经处理过时，这里的初始化调用可能已被清理；两者都没有就只是一个普通字节。
                         if (metadata.Count == 0 && !state.Result.GuardSlots.ContainsKey(((Const)subject).Value)) { reason = "写标志之前没有元数据初始化"; return null; }
@@ -279,7 +295,7 @@ internal static class CompleteArm
     }
 
     /// <summary>对标志所属的那个类或方法做准备；已经认出类型的操作按类型比。</summary>
-    private static bool Prepares(IdiomState state, Operation kind, Expr subject, Call call) => kind != Operation.Metadata
+    private static bool Prepares(IdiomState state, Operation kind, Expr subject, Call call) => kind is not (Operation.Metadata or Operation.NativeResolve)
         && (call.Op is { } known ? known.Kind == Preparation(kind).Op : state.owner.HelperOf(call)?.Kind == Preparation(kind).Helper)
         && (call.Op?.Operand is TypeRef type && subject is Symbol { Kind: SymbolKind.Class, Value: TypeRef owner } ? type.Equals(owner)
             : call.Arguments.FirstOrDefault() is { } argument && state.defs.Expand(argument) == subject);
