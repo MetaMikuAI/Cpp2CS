@@ -681,16 +681,19 @@ internal static partial class InlineRulesChecks
         var other = Of(user, "Floor", number);
         var caller = Env.Ref(e.AddMethod(user, "Run", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("box", boxRef), ("damage", number)));
         var (self, damage, flag, rounded) = (new ArgumentValue(0, boxRef, 64), new ArgumentValue(1, number, 64), Env.Local(0, e.Bool), Env.Local(1, number) with { Width = 64 });
-        ManagedBlock Test(ManagedValue receiver, ulong next, ulong end) => new(0, [new ManagedAssignment(1, flag, new FieldValue(receiver, Env.Ref(dead), e.Bool, 8)),
+        ManagedBlock Test(ManagedValue receiver, ulong next, ulong end, params ManagedStatement[] before) => new(0, [.. before, new ManagedAssignment(1, flag, new FieldValue(receiver, Env.Ref(dead), e.Bool, 8)),
             new ManagedBranch(2, new ComparisonValue(Cond.Ne, flag, new ConstantValue(0, e.Bool, 8), e.Bool), new(end, []), new(next, []))]);
         var template = new ManagedBody(Env.Ref(hurt), [Test(self, 0x10, 0x20), new ManagedBlock(0x10, [new ManagedCall(0x10, new ManagedInvocation(apply, null, [self, damage], false), null), new ManagedReturn(0x11, null)]), new ManagedBlock(0x20, [new ManagedReturn(0x20, null)])]);
-        TemplateResult Folded(MethodDef computed) => Inline(e, new ManagedBody(caller, [Test(self, 0x110, 0x120),
+        var own = new ManagedAssignment(0, Env.Local(5, e.Int32), new ConstantValue(3, e.Int32, 32));
+        TemplateResult Folded(MethodDef computed, params ManagedStatement[] before) => Inline(e, new ManagedBody(caller, [Test(self, 0x110, 0x120, before),
             new ManagedBlock(0x110, [new ManagedCall(0x110, new ManagedInvocation(Env.Ref(computed), null, [damage], false), rounded),
                 new ManagedCall(0x111, new ManagedInvocation(apply, null, [self, rounded], false), null) { Pending = Denied(0x111) }, new ManagedJump(0x112, new(0x120, []))]),
             new ManagedBlock(0x120, [new ManagedReturn(0x120, null)])]), (hurt, template));
         var result = Folded(floor);
         check.True(CallTo(result, hurt) is { Invocation.Arguments: [_, UnaryValue { Op: UnOp.FFloor }] }, "实参里的取整移到了判断之后：照样折回");
         check.True(!result.Body.Blocks.SelectMany(b => b.Statements).Any(s => s is ManagedBranch || ManagedValues.Of(s).SelectMany(ManagedValues.Walk).Any(v => v is FieldValue)), "区域从判断开始：调用之外不再判断一遍，读判断用的字段也不留下");
+        var kept = Folded(floor, own);
+        check.True(CallTo(kept, hurt) is not null && kept.Body.Blocks[0].Statements is [ManagedAssignment first, ManagedCall, ..] && first == own, "判断之前是调用方自己的语句：到它为止，不吞进来");
         check.True(CallTo(Folded(other), hurt) is null, "反例：判断之后有别的调用，不能移到折回的调用之前");
         check.True(MathFunctions.Operation(Env.Ref(floor)) == UnOp.FFloor && MathFunctions.Operation(Env.Ref(other)) is null && MathFunctions.Operation(Env.Ref(Of(math, "Sin", number))) is null
             && MathFunctions.Operation(Env.Ref(Of(math, "Floor", e.Types.String))) is null && MathFunctions.Operation(Env.Ref(Of(math, "Round", number, e.Int32))) is null, "写成运算的数学方法：按所在类型、名字与形参认");
