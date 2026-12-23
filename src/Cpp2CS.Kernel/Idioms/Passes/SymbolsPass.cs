@@ -55,7 +55,6 @@ internal static class SymbolsPass
                     state.Result.Hit(Template.MetadataSlot);
                     changed = true;
                     var symbol = new Symbol(SymbolOfPass.SymbolOf(slot.Usage.Kind), slot.Usage.Value);
-                    state.symbolSlots.TryAdd(symbol, address.Value);
                     return symbol;
                 }
 

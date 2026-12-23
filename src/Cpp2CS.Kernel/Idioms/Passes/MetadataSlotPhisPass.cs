@@ -96,9 +96,6 @@ internal static class MetadataSlotPhisPass
         }
         if (materialized.Count == 0) return false;
 
-        foreach (var target in replacements.Values)
-            foreach (var slot in state.slotValuePhis[target])
-                state.symbolSlots.TryAdd(new Symbol(SymbolOfPass.SymbolOf(slot.Usage.Kind), slot.Usage.Value), slot.Address);
         var loads = state.All.SelectMany(statement => ExprMap.Operands(statement)).SelectMany(ExprMap.Walk).OfType<Load>()
             .Where(l => l is { Width: 64, Address: Use use } && replacements.ContainsKey(use.Variable)).ToHashSet();
 

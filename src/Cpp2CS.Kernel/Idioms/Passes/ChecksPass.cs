@@ -34,18 +34,6 @@ internal static class ChecksPass
                     Arguments = arguments,
                     NativeExceptionSite = normal[side].Statements[^1].Address,
                 };
-                var at = state.recording ? state.Start(head) : default;
-                var throwHelper = ((Const)((Call)normal[side].Statements[^1]).Target).Value;
-                var exits = new Dictionary<string, ulong>
-                {
-                    ["throw"] = normal[side].Start,
-                    ["pass"] = normal[1 - side].Start
-                };
-                if (state.recording && kind == OpKind.NullCheck && state.Placement(state.defs.Expand(arguments[0]), head, at) is { } where)
-                    state.Record(template, head, at, exits, new() { ["value"] = where, ["helper"] = throwHelper });
-                // 越界：idx ≥u len 时抛出（比较宽度为 width）
-                if (state.recording && kind == OpKind.BoundsCheck && arguments.Length == 2 && state.Placement(state.defs.Expand(arguments[0]), head, at) is { } indexAt && state.Placement(state.defs.Expand(arguments[1]), head, at) is { } lengthAt)
-                    state.Record(template, head, at, exits, new() { ["index"] = indexAt, ["length"] = lengthAt, ["width"] = arguments[0].Width, ["helper"] = throwHelper });
                 head.Statements[^1] = op;
                 head.Statements.Add(new Jump(branch.Address, normal[1 - side].Start));
                 MachineFunction.RemoveEdgeAt(head, side);

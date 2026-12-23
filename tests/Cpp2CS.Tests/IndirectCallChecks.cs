@@ -86,7 +86,7 @@ internal static class IndirectCallChecks
 
     private static void HoistCastBeforeNullTest(Assertions check)
     {
-        foreach (var rightObject in new[] { true, false })
+        foreach (var (rightObject, usedBefore) in new[] { (true, false), (false, false), (true, true) })
         {
             var type = new DefinitionRef(new TypeDef
             {
@@ -106,6 +106,8 @@ internal static class IndirectCallChecks
             Variable Fresh() => new(Storage.Gpr(20 + next++), 1);
             head.Statements.Add(new Branch(0, new Compare(Cond.Eq, new Use(rightObject ? arg : other, 64), Expr.C(0, 64)), nullBlock.Start, checkBlock.Start));
             checkBlock.Statements.Add(new Define(0x10, klass, new Load(new Use(arg, 64), 64)));
+            var before = new Call(0x12, CallKind.Direct, Expr.C(0x9000, 64)) { Arguments = [new Use(arg, 64)], Sources = [Storage.Gpr(0)] };
+            if (usedBefore) checkBlock.Statements.Add(before);
             checkBlock.Statements.Add(new Call(0x14, CallKind.Direct, Expr.C(0, 64))
             {
                 Op = new(OpKind.TypeCheck, type), Arguments = [new Use(klass, 64)], Results = [Storage.Gpr(2)], Defines = [flag],
@@ -129,11 +131,14 @@ internal static class IndirectCallChecks
             Expr? Definition(Use value) => definitions.GetValueOrDefault(value.Variable);
             var changed = SuccessfulTypeCheckValuesPass.Run(function, Definition, Fresh);
             var hoisted = head.Statements.OfType<Call>().SingleOrDefault(c => c.Op?.Kind == OpKind.IsInst);
-            if (rightObject)
+            if (usedBefore)
+                check.True(hoisted is null && checkBlock.Statements.OfType<Call>().Single(c => c.Address == 0x12).Arguments is [Use { Variable: var passed }] && passed == arg,
+                    "类型检查之前已用到原对象时不提到判空之前：类型不符的对象仍原样传给前面的调用");
+            else if (rightObject)
             {
                 var cast = hoisted;
                 check.True(changed
-                    && cast is { Arguments: [Use { Variable: var source }], Defines: [var castVariable] }
+                    && cast is { Arguments: [Use { Variable: var source }], Defines: [var castVariable], SameObject: CastEquality.AfterBlock }
                     && source == arg
                     && head.Statements.Last() is Branch { Condition: Compare { Left: Use { Variable: var tested } } } && tested == arg
                     && merge.Statements.OfType<Define>().Single().Value is Binary { Left: Use { Variable: var used } } && used == castVariable,
@@ -302,20 +307,24 @@ internal static class IndirectCallChecks
         var obj = new Variable(Storage.Gpr(0), 0);
         var cast = new Variable(Storage.Gpr(1), 1);
         var use = new Variable(Storage.Gpr(2), 1);
-        Call IsInst(ulong address) => new(address, CallKind.Direct, Expr.C(0, 64))
+        Call IsInst(ulong address, CastEquality same = CastEquality.None) => new(address, CallKind.Direct, Expr.C(0, 64))
         {
-            Op = new(OpKind.IsInst, type), Arguments = [new Use(obj, 64)], Results = [Storage.Gpr(1)], Defines = [cast],
+            Op = new(OpKind.IsInst, type), Arguments = [new Use(obj, 64)], Results = [Storage.Gpr(1)], Defines = [cast], SameObject = same,
         };
-        var guarded = new Block(0) { End = 0x20, Statements = [
-            new Call(0, CallKind.Direct, Expr.C(0, 64)) { Op = new(OpKind.ThrowIf, "System.InvalidCastException"), Arguments = [new Compare(Cond.Ne, Expr.C(1, 64), Expr.C(0, 64))] },
-            IsInst(4),
-            new Define(8, use, new Binary(BinOp.Add, new Use(obj, 64), Expr.C(1, 64), 64)),
-            new Return(0x10),
-        ] };
-        var guardedFunction = new MachineFunction { Entry = 0, Range = new(0, 0x20, CodeRegion.Managed, default), Blocks = [guarded] };
-        CheckedClassValues.RefineSyntheticCasts(guardedFunction);
-        check.True(guarded.Statements.OfType<Define>().Single(d => d.Target == use).Value is Binary { Left: Use { Variable: var guardedUsed } } && guardedUsed == cast,
-            "抛异常检查之后的 isinst 结果支配后续使用");
+        // 前一句查的是别的对象或别的类型时，原生代码里的 isinst 仍可能得到 null；只有规则补出并标明的才等于原对象。
+        foreach (var marked in new[] { true, false })
+        {
+            var guarded = new Block(0) { End = 0x20, Statements = [
+                new Call(0, CallKind.Direct, Expr.C(0, 64)) { Op = new(OpKind.ThrowIf, "System.InvalidCastException"), Arguments = [new Compare(Cond.Ne, new Load(new Use(new Variable(Storage.Gpr(3), 0), 64), 64), new Symbol(SymbolKind.Class, type))] },
+                IsInst(4, marked ? CastEquality.AfterCall : CastEquality.None),
+                new Define(8, use, new Binary(BinOp.Add, new Use(obj, 64), Expr.C(1, 64), 64)),
+                new Return(0x10),
+            ] };
+            var guardedFunction = new MachineFunction { Entry = 0, Range = new(0, 0x20, CodeRegion.Managed, default), Blocks = [guarded] };
+            CheckedClassValues.RefineSyntheticCasts(guardedFunction);
+            check.True(guarded.Statements.OfType<Define>().Single(d => d.Target == use).Value is Binary { Left: Use { Variable: var guardedUsed } } && guardedUsed == (marked ? cast : obj),
+                marked ? "标明等于原对象的 isinst 结果支配后续使用" : "紧跟在别的检查之后的原生 isinst 不替换原对象");
+        }
 
         var unsafeBlock = new Block(0) { End = 0x30, Statements = [
             IsInst(0),
@@ -334,23 +343,26 @@ internal static class IndirectCallChecks
         check.True(left.Statements.OfType<Define>().Single().Value is Binary { Left: Use { Variable: var unsafeUsed } } && unsafeUsed == obj,
             "普通 isinst 结果判空分支失败一侧不改写原对象使用");
 
-        var hoistBlock = new Block(0) { End = 0x30, Statements = [
-            IsInst(0),
-            new Branch(4, new Compare(Cond.Eq, new Use(obj, 64), Expr.C(0, 64)), 0x10, 0x20),
-        ] };
-        var hoistLeft = new Block(0x10) { End = 0x20, Statements = [new Define(0x10, use, new Binary(BinOp.Add, new Use(obj, 64), Expr.C(1, 64), 64)), new Jump(0x14, 0x30)] };
-        var hoistRight = new Block(0x20) { End = 0x30, Statements = [new Jump(0x24, 0x30)] };
-        var hoistEnd = new Block(0x30) { End = 0x34, Statements = [new Return(0x30)] };
-        MachineFunction.AddEdge(hoistBlock, hoistLeft);
-        MachineFunction.AddEdge(hoistBlock, hoistRight);
-        MachineFunction.AddEdge(hoistLeft, hoistEnd);
-        MachineFunction.AddEdge(hoistRight, hoistEnd);
-        var hoistFunction = new MachineFunction { Entry = 0, Range = new(0, 0x34, CodeRegion.Managed, default), Blocks = [hoistBlock, hoistLeft, hoistRight, hoistEnd] };
-        hoistFunction.Renumber();
-        CheckedClassValues.RefineSyntheticCasts(hoistFunction);
-        check.True(hoistLeft.Statements.OfType<Define>().Single().Value is Binary { Left: Use { Variable: var hoistUsed } } && hoistUsed == cast
-            && hoistBlock.Statements.OfType<Branch>().Single().Condition is Compare { Left: Use { Variable: var branchUsed } } && branchUsed == obj,
-            "提到判空分支之前的 isinst 只细化判空之后的后继块");
+        foreach (var marked in new[] { true, false })
+        {
+            var hoistBlock = new Block(0) { End = 0x30, Statements = [
+                IsInst(0, marked ? CastEquality.AfterBlock : CastEquality.None),
+                new Branch(4, new Compare(Cond.Eq, new Use(obj, 64), Expr.C(0, 64)), 0x10, 0x20),
+            ] };
+            var hoistLeft = new Block(0x10) { End = 0x20, Statements = [new Define(0x10, use, new Binary(BinOp.Add, new Use(obj, 64), Expr.C(1, 64), 64)), new Jump(0x14, 0x30)] };
+            var hoistRight = new Block(0x20) { End = 0x30, Statements = [new Jump(0x24, 0x30)] };
+            var hoistEnd = new Block(0x30) { End = 0x34, Statements = [new Return(0x30)] };
+            MachineFunction.AddEdge(hoistBlock, hoistLeft);
+            MachineFunction.AddEdge(hoistBlock, hoistRight);
+            MachineFunction.AddEdge(hoistLeft, hoistEnd);
+            MachineFunction.AddEdge(hoistRight, hoistEnd);
+            var hoistFunction = new MachineFunction { Entry = 0, Range = new(0, 0x34, CodeRegion.Managed, default), Blocks = [hoistBlock, hoistLeft, hoistRight, hoistEnd] };
+            hoistFunction.Renumber();
+            CheckedClassValues.RefineSyntheticCasts(hoistFunction);
+            check.True(hoistLeft.Statements.OfType<Define>().Single().Value is Binary { Left: Use { Variable: var hoistUsed } } && hoistUsed == (marked ? cast : obj)
+                && hoistBlock.Statements.OfType<Branch>().Single().Condition is Compare { Left: Use { Variable: var branchUsed } } && branchUsed == obj,
+                marked ? "提到判空分支之前的 isinst 只细化判空之后的后继块" : "判空分支之前的原生 isinst 不替换原对象");
+        }
     }
 
     private static void SharedLookupFlatten(Assertions check)

@@ -155,6 +155,16 @@ public sealed record RuntimeOp(OpKind Kind, object? Operand)
     public override string ToString() => Operand is null ? Kind.ToString() : $"{Kind}<{Operand}>";
 }
 
+/// <summary>补出的 isinst 的结果从哪里起等于原对象。</summary>
+public enum CastEquality : byte
+{
+    None,
+    /// <summary>检查已经通过，从这条语句之后起。</summary>
+    AfterCall,
+    /// <summary>补在判空分支之前，类型检查在非空一侧，从所在块结束之后起。</summary>
+    AfterBlock,
+}
+
 /// <summary>调用点的逻辑身份；路径复制产生新身份，保留原身份作为来源。</summary>
 public sealed class CallSite(CallSite? origin = null)
 {
@@ -191,6 +201,8 @@ public sealed record Call(ulong Address, CallKind Kind, Expr Target) : Stmt(Addr
     public bool ExactEntry { get; init; }
     /// <summary>原生辅助函数与托管方法体等价；写出后按方法体透明执行。</summary>
     public bool Inlined { get; init; }
+    /// <summary>规则在类型检查之后补的 isinst：从哪里起结果就是实参那个对象。原生代码里的 isinst 不带标记，类型不符时结果是 null。</summary>
+    public CastEquality SameObject { get; init; }
     /// <summary>原生控制流证明此调用没有正常返回路径。</summary>
     public bool DoesNotReturn { get; init; }
     /// <summary>CallDelegate 的委托对象根；原生 x0 是 method_code，不能用作托管接收者。</summary>

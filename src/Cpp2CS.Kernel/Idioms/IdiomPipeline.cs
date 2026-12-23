@@ -73,6 +73,16 @@ internal static class IdiomPipeline
         new("phi.flags", s => s.FlagPhiConditions()),
     ];
 
+    /// <summary>表中某一条之内的各步，以及规则在表外重跑的位置；都能用 --without 单独断开。</summary>
+    private static readonly string[] Nested =
+    [
+        "metadata.symbols", "metadata.slot-phis", "inputs.unused", "guards.flag-values", "guards.known-metadata", "guards", "types.hierarchy", "checks", "types.chains", "class.nocctor",
+        "types.hierarchy@split", "types.chains@split", "checked.types@split", "checked.references@split", "unbox.guards@split", "checked.classes@split", "checked.synthetic", "invoker@split", "stack.boxing@split",
+        "metadata.symbols@promoted", "once.guards@promoted", "exception.stack@promoted", "stack.guard", "delegates@promoted",
+    ];
+
+    internal static readonly IReadOnlySet<string> Names = Table.Select(r => r.Name).Concat(Nested).ToHashSet();
+
     internal static void Run(this IdiomState state)
     {
         Identify(state);
@@ -81,7 +91,7 @@ internal static class IdiomPipeline
         state.Passes.Run("idioms.TrimResultBuffers", () => state.TrimResultBuffers());
         ToFixedPoint(state, first: true);
         // 先做完不动点：类初始化的标志位判断要靠支配它的初始化才能折叠。
-        if (state.Passes.Run("idioms.class.nocctor", () => ClassInitializationFacts.DropWithoutConstructor(state.function)))
+        if (state.Rule("class.nocctor", () => ClassInitializationFacts.DropWithoutConstructor(state.function)))
         {
             state.Cleanup();
             ToFixedPoint(state, first: false);
@@ -96,7 +106,7 @@ internal static class IdiomPipeline
         {
             changed.Clear();
             foreach (var rule in Table)
-                if ((first && round == 0 || !rule.Once) && state.Passes.Run($"idioms.{rule.Name}", () => Apply(state, rule), static changed => changed))
+                if ((first && round == 0 || !rule.Once) && state.owner.Enabled(rule.Name) && state.Passes.Run($"idioms.{rule.Name}", () => Apply(state, rule), static changed => changed))
                     changed.Add(rule.Name);
             if (changed.Count == 0) break;
         }
@@ -153,12 +163,12 @@ internal static class IdiomPipeline
         if (!state.rgctxReady)
         {
             state.rgctxReady = true;
-            state.Symbols(rgctx: false);
-            if (state.MetadataSlotPhis()) state.Cleanup();
-            if (state.StringSlotChoices()) state.Cleanup();
+            state.Rule("metadata.symbols", () => state.Symbols(rgctx: false));
+            if (state.Rule("metadata.slot-phis", () => state.MetadataSlotPhis())) state.Cleanup();
+            if (state.Rule("phi.strings", () => state.StringSlotChoices())) state.Cleanup();
             state.Normalize();
         }
-        state.Symbols(rgctx: true);
+        state.Rule("metadata.symbols", () => state.Symbols(rgctx: true));
         state.Normalize();
         return false;
     }

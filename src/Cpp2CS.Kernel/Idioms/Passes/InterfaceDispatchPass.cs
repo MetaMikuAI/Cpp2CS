@@ -77,9 +77,6 @@ internal static class InterfaceDispatchPass
                 Results = [data.Storage],
                 Defines = [data],
             };
-            var at = state.recording ? state.Start(head, call.Arguments[0], call.Arguments[1]) : default;
-            if (state.recording && state.Location(target, head, at) is { } objectAt && state.Location(iface, head, at) is { } ifaceAt && selected[0].Target.Storage.Bank == Bank.Gpr)
-                state.Record(Template.InterfaceDispatch, head, at, new() { ["merge"] = merge.Start }, new() { ["object"] = objectAt, ["interface"] = ifaceAt, ["slot"] = slot.Value, ["result"] = $"x{selected[0].Target.Storage.Index}", ["helper"] = ((Const)call.Target).Value, });
             overrides[selected[0].Target] = data;
             CollapsePass.Collapse(head, merge, hit, [.. hoisted, op], overrides, call.Address);
             state.Remove(region);

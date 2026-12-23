@@ -157,7 +157,7 @@ internal static class ConditionalAddressChecks
                 new Return(entry + 12) { Pieces = [new(0, new Use(result, 64))] }] };
             var function = new MachineFunction { Entry = entry, Range = new(entry, entry + 0x20, CodeRegion.Managed, default), Blocks = [block] };
             function.Renumber();
-            var rewriter = typed ? new IdiomRewriter(f.Facts) { RecordFilter = _ => false } : NormalizedShapes.Rewriter(f.Facts.Base);
+            var rewriter = typed ? new IdiomRewriter(f.Facts) : NormalizedShapes.Rewriter(f.Facts.Base);
             check.Equal("", string.Join("；", rewriter.Run(function).Errors), $"{platform} 求形状的改写没有错误");
             return NormalizedShapes.Render(function, [f.Self, f.Axis], _ => null);
         }

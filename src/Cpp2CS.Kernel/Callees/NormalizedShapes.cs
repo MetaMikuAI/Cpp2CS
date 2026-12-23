@@ -18,7 +18,7 @@ internal sealed class NormalizedShapes(BaseFacts facts, FunctionLifter lifter)
     private readonly IdiomRewriter rewriter = Rewriter(facts);
 
     /// <summary>求形状用的改写器：副本的入口没有登记签名，两边都不做要靠签名的改写。</summary>
-    internal static IdiomRewriter Rewriter(BaseFacts facts) => new(facts) { RecordFilter = _ => false, WithoutSignatures = true };
+    internal static IdiomRewriter Rewriter(BaseFacts facts) => new(facts) { WithoutSignatures = true };
 
     private readonly Dictionary<(ulong Entry, string Returned), string?> known = [];
     private readonly Dictionary<(ulong Entry, string Expanded, string Returned), MachineFunction?> expansions = [];

@@ -139,7 +139,7 @@ public static partial class UnregisteredInference
             if (!registered.TryGetValue(key.Hash, out var bucket)) return "B/无同形";
             if (bucket.Any(m => m.Method.Method != definition)) return "B/其他定义或歧义";
             var lifter = new FunctionLifter(facts);
-            var rewriter = new IdiomRewriter(facts) { RecordFilter = _ => false };
+            var rewriter = new IdiomRewriter(facts);
             if (!ValidateGuards(function.Start, key, lifter, rewriter)) return "B/守卫未证明";
             var guarded = bucket.Where(m => ValidateGuards(m.Address, m.Key, lifter, rewriter)).ToArray();
             if (guarded.Length == 0) return "B/守卫未证明";
