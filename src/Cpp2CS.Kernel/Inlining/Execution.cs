@@ -21,7 +21,15 @@ internal sealed record EventInfo(EventKind Kind, object Identity, Term? Receiver
     public TypeRef? ResultType { get; init; }
     public bool Barrier => Kind is EventKind.Call or EventKind.Construct or EventKind.ClassInit;
     public bool Allocates => Kind is EventKind.Construct or EventKind.NewArray or EventKind.NewMultiArray or EventKind.Box or EventKind.Delegate or EventKind.Allocate;
+    /// <summary>结果一定是新对象；Nullable 与类型形参装箱可能得到空引用，不算。</summary>
+    public bool Creates => Allocates && !(Kind == EventKind.Box && !ManagedTypes.BoxesToObject((TypeRef)Identity));
     public IEnumerable<Term> Operands => Receiver is null ? Arguments : Arguments.Prepend(Receiver);
+}
+
+/// <summary>新对象的结果项的键，按事件序号编号。各路径上同一序号的事件可以一个是分配、一个是调用，它们的结果不是同一个项。</summary>
+internal readonly record struct CreatedObject(int Serial)
+{
+    public override string ToString() => $"new{Serial}";
 }
 
 /// <summary>抛出：隐式异常与 ManagedCheck 按异常类型的全名，显式 throw 按异常对象。</summary>
@@ -380,8 +388,9 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
             return false;
         if (x.Root == RootKind.Reference || y.Root == RootKind.Reference)
         {
-            var other = x.Root == RootKind.Reference ? y : x;
+            var (reference, other) = x.Root == RootKind.Reference ? (x, y) : (y, x);
             if (other.Root != RootKind.Reference && Private(side, other)) return false;
+            if (other.Root is RootKind.Field or RootKind.Element or RootKind.MultiElement && Predates(reference.Args[0], other.Args[0])) return false;
             if (x.Root == RootKind.Reference && y.Root == RootKind.Reference && ReferenceEquals(x.Args[0], y.Args[0]))
                 return FieldsOverlap(px, py);
             return x.Root == RootKind.Reference && Within(px, py) || y.Root == RootKind.Reference && Within(py, px);
@@ -418,9 +427,12 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
     private static bool HeapAliasShare(FieldRef a, FieldRef b) => Effects.HeapAlias.MayShare(a, b);
     private static bool Explicit(FieldRef field) => (field.Field.Owner.Attributes & TypeAttributes.LayoutMask) == TypeAttributes.ExplicitLayout;
 
-    /// <summary>两个对象项必然不同：两次分配，或一侧是未逃逸的新对象。</summary>
+    /// <summary>两个对象项必然不同：两次分配、一侧早于另一侧的分配，或一侧是未逃逸的新对象。</summary>
     public bool Distinct(SideState side, Term a, Term b) => !ReferenceEquals(a, b)
-        && (solver.Allocations.Contains(a) && solver.Allocations.Contains(b) || side.Fresh.Contains(a) || side.Fresh.Contains(b));
+        && (solver.Allocations.Contains(a) && solver.Allocations.Contains(b) || Predates(a, b) || Predates(b, a) || side.Fresh.Contains(a) || side.Fresh.Contains(b));
+
+    /// <summary>created 在区域里才分配，而 value（引用或指针）在区域入口就有了：实参与入口的局部。它不可能指向后来的对象，对象逃逸之后也一样。</summary>
+    private bool Predates(Term value, Term created) => solver.Allocations.Contains(created) && (value.IsAtom(AtomKind.Argument) || value.IsAtom(AtomKind.Entry));
 
     /// <summary>
     /// 读取标量。写入表从新到旧找：同一位置取其值；可能重叠的写入若只差对象（同一字段路径），Φ 判定两对象相等时取其值、
@@ -1137,7 +1149,7 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
     public Term? Result(EventInfo evt, int serial)
     {
         if (evt.ResultType is not { } type || ManagedTypes.IsVoid(type)) return null;
-        return Shape(type, l => Terms.Atom(AtomKind.Result, l.Path.Count == 0 ? serial : (serial, l.Path.Id), l.Width, l.Bit));
+        return Shape(type, l => Terms.Atom(AtomKind.Result, l.Path.Count > 0 ? (serial, l.Path.Id) : evt.Creates ? new CreatedObject(serial) : serial, l.Width, l.Bit));
     }
 
     /// <summary>
@@ -1151,7 +1163,7 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
         if (evt.Barrier) Barrier(side);
         side.Events++;
         if (evt.Kind == EventKind.ClassInit) side.Initialized = side.Initialized.Add((DefinitionRef)evt.Identity);
-        if (evt.Allocates && result is not null && !(evt.Kind == EventKind.Box && !ManagedTypes.BoxesToObject((TypeRef)evt.Identity)))
+        if (evt.Creates && result is not null)
         {
             solver.Allocations.Add(result);
             side.Fresh = side.Fresh.Add(result);

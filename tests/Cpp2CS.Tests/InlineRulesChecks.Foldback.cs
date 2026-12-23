@@ -5,6 +5,7 @@ using Cpp2CS.Ir;
 using Cpp2CS.Model;
 using Cpp2CS.Recovery;
 using Cpp2CS.Recovery.Inlining;
+using EventInfo = Cpp2CS.Recovery.Inlining.EventInfo;
 
 namespace Cpp2CS.Tests;
 
@@ -22,6 +23,8 @@ internal static partial class InlineRulesChecks
         Evidence_OnlyOutermost(check);
         Factory_StartsStateMachine(check);
         Factory_LocalTakesDeclaredType(check);
+        Created_ApartFromEarlierPointers(check);
+        Created_ClosureBeforeOutParameter(check);
     }
 
     private static TemplateResult Fold(Env e, MethodDef caller, ManagedBody body, params (MethodRef Method, ManagedBody Body)[] templates)
@@ -536,5 +539,71 @@ internal static partial class InlineRulesChecks
         var spanConstructor = f.E.AddMethod(span, ".ctor", MethodAttributes.Public | MethodAttributes.RTSpecialName, f.E.Void, ("length", f.E.Int32));
         check.True(!ReturnedLocals.Creates(Body(Env.Ref(make), new ManagedReturn(2, new NewObjectValue(Env.Ref(spanConstructor), [f.Int(0)]))))
             && ReturnedLocals.Creates(Body(Env.Ref(make), new ManagedReturn(2, new NewObjectValue(Env.Ref(f.Constructor), [f.Int(0)])))), "返回结构体值的不算工厂，直接返回新对象的算");
+    }
+
+    /// <summary>区域里分配的对象不在入口时就有的引用和指针能到的地方，逃逸之后也一样；事件的结果可能就是它，分不开。</summary>
+    private static void Created_ApartFromEarlierPointers(Assertions check)
+    {
+        var e = CreateEnv();
+        var box = e.AddType(e.Core, "Core", "Box", TypeAttributes.Public | TypeAttributes.Class);
+        var (boxRef, field) = (Env.Ref(box), e.AddField(box, "value", FieldAttributes.Public, e.Int32));
+        var caller = e.AddMethod(e.AddType(e.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class), "Run", MethodAttributes.Public | MethodAttributes.Static, e.Void);
+        var terms = new TermTable(e.Types);
+        var interpreter = new Interpreter(e.Types, new Solver(terms, e.Types), new InlineEvidence(e.Types, Env.Ref(caller), _ => null));
+        var side = new SideState { Frames = [new Frame { Program = Cpp2CS.Recovery.Inlining.Program.Compile(Body(Env.Ref(caller), new ManagedReturn(1, null)), e.Types), Id = 0, Arguments = [], Temps = [terms.Zero64] }] };
+        Term Finished(EventKind kind, TypeRef type, int serial)
+        {
+            var happened = new EventInfo(kind, kind == EventKind.Call ? Env.Ref(caller) : type, null, [], false) { ResultType = type };
+            var result = interpreter.Result(happened, serial)!;
+            side.Stop = null;
+            interpreter.Complete(side, happened, result);
+            return result;
+        }
+        var array = new ArrayRef(e.Int32, 1);
+        var (created, items, returned) = (Finished(EventKind.Allocate, boxRef, 1), Finished(EventKind.Allocate, array, 2), interpreter.Result(new EventInfo(EventKind.Call, Env.Ref(caller), null, [], false) { ResultType = boxRef }, 3)!);
+        interpreter.Escape(side, created);
+        interpreter.Escape(side, items);
+        Term Value(Term target) => terms.FieldRoot(target, terms.Path([Env.Ref(field)]));
+        Term Through(Term address) => terms.ReferenceRoot(address, FieldPath.Empty);
+        foreach (var (name, earlier, value) in new[]
+        {
+            ("实参", true, interpreter.Atom(AtomKind.Argument, 0, boxRef)), ("入口的局部", true, interpreter.Atom(AtomKind.Entry, Env.Local(0, boxRef).Variable, boxRef)),
+            ("模板的形参", false, interpreter.Atom(AtomKind.Formal, 0, boxRef)), ("调用的结果", false, returned),
+        })
+        {
+            check.Equal(!earlier, interpreter.MayOverlap(side, Value(created), Value(value)), $"新对象与{name}：字段");
+            check.Equal(!earlier, interpreter.MayOverlap(side, Value(value), Value(created)), $"新对象与{name}：字段，次序相反");
+            check.Equal(!earlier, interpreter.MayOverlap(side, Through(value), Value(created)), $"新对象与{name}：经指针的写入");
+            check.Equal(!earlier, interpreter.MayOverlap(side, terms.ElementRoot(items, terms.Constant(0, 32), FieldPath.Empty), Through(value)), $"新数组与{name}：经指针的写入");
+        }
+        check.True(interpreter.MayOverlap(side, Value(interpreter.Atom(AtomKind.Argument, 0, boxRef)), Value(returned)), "调用的结果可能就是实参");
+        // 各路径各自编号：一条路径上第一个事件是分配，另一条路径上是调用。
+        check.True(!ReferenceEquals(created, interpreter.Result(new EventInfo(EventKind.Call, Env.Ref(caller), null, [], false) { ResultType = boxRef }, 1)), "同一序号的分配与调用，结果不是同一个项");
+        var nullable = new DefinitionRef(e.AddType(e.Core, "System", "Nullable", TypeAttributes.Public | TypeAttributes.Sealed, isValue: true), []);
+        EventInfo Boxed(TypeRef type) => new(EventKind.Box, type, null, [], false) { ResultType = Env.Ref(e.Obj) };
+        check.True(Boxed(e.Int32).Creates && !Boxed(nullable).Creates, "可空类型装箱可能得到空引用，不算新对象");
+    }
+
+    /// <summary>闭包的构造函数内联成基类构造，之后先清零 out 参数再读闭包的字段：清零写不到刚分配的闭包上，构造成立。</summary>
+    private static void Created_ClosureBeforeOutParameter(Assertions check)
+    {
+        var e = CreateEnv();
+        var parent = Env.Ref(e.AddMethod(e.Obj, ".ctor", MethodAttributes.Public | MethodAttributes.RTSpecialName, e.Void));
+        var closure = e.AddType(e.App, "App", "Closure", TypeAttributes.Public | TypeAttributes.Class);
+        var (closureRef, field) = (Env.Ref(closure), e.AddField(closure, "kind", FieldAttributes.Public, e.Int32));
+        var constructor = Env.Ref(e.AddMethod(closure, ".ctor", MethodAttributes.Public | MethodAttributes.RTSpecialName, e.Void));
+        var user = e.AddType(e.App, "App", "User", TypeAttributes.Public | TypeAttributes.Class);
+        var use = Env.Ref(e.AddMethod(user, "Use", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("kind", e.Int32)));
+        var caller = Env.Ref(e.AddMethod(user, "Run", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("kind", e.Int32), ("result", new ByRefRef(e.Int32))));
+        var (local, read) = (Env.Local(0, closureRef), Env.Local(2, e.Int32));
+        ManagedValue Kind() => new FieldValue(local, Env.Ref(field), e.Int32, 32);
+        var body = new ManagedBody(caller, [
+            new ManagedBlock(0, [new ManagedCall(0x10, new ManagedInvocation(parent, local, [], false), null), new ManagedStore(0x11, Kind(), new ArgumentValue(0, e.Int32, 32)),
+                new ManagedStore(0x13, new IndirectValue(new ArgumentValue(1, new ByRefRef(e.Int32), 64), e.Int32, 32), new ConstantValue(0, e.Int32, 32)), new ManagedJump(0x14, new(0x20, []))]),
+            new ManagedBlock(0x20, [new ManagedAssignment(0x20, read, Kind()), new ManagedCall(0x21, new ManagedInvocation(use, null, [read], false), null), new ManagedReturn(0x22, null)])]);
+        MethodRecoveryResult? Summary(MethodRef m) => m.Equals(constructor)
+            ? new(m, 0x100, Body(constructor, new ManagedCall(1, new ManagedInvocation(parent, new ArgumentValue(-1, closureRef, 64), [], false), null), new ManagedReturn(2, null)), []) : null;
+        var result = new InlineProof(e.Types, caller, Summary, new InlineEvidence(e.Types, caller, Summary)).Run(body, new Dictionary<Variable, PendingConstruction> { [local.Variable] = new(0x10, closureRef, parent) }, 20);
+        check.True(result.Holes.Count == 0 && result.Body.Blocks[0].Statements[0] is ManagedAssignment { Value: NewObjectValue { Transparent: true } }, "闭包构造：之后清零 out 参数不妨碍证明");
     }
 }
