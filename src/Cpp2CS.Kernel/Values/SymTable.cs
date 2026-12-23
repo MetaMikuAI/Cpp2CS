@@ -24,6 +24,9 @@ public sealed partial class SymTable
     private readonly Dictionary<PhiSym, List<ConcatSym>> joinsOf = [];
     private int next;
 
+    /// <summary>width 位浮点数的绝对值能不能写出来：核心库没有对应的方法时，清掉或置上最高位不改写成绝对值。</summary>
+    public Func<int, bool> HasAbsolute { get; init; } = static _ => true;
+
     public IEnumerable<PhiSym> Phis => phis.Values.Concat(projections.Values);
 
     private T Intern<T>(T candidate) where T : Sym
@@ -504,9 +507,9 @@ public sealed partial class SymTable
         if (value.Width != width || width is not (32 or 64)) return value;
         return value switch
         {
-            ConcatSym { Parts: [var magnitude, ConstSym { Width: 1, Value: 0 }] } when Piece(magnitude) is var (whole, low, _) && low + width <= whole.Width
+            ConcatSym { Parts: [var magnitude, ConstSym { Width: 1, Value: 0 }] } when HasAbsolute(width) && Piece(magnitude) is var (whole, low, _) && low + width <= whole.Width
                 => Unary(UnOp.FAbs, Slice(whole, low, width), width),
-            OpSym { Op: { Kind: OperatorKind.Binary, Binary: BinOp.Or }, Args: [var operand, ConstSym mask] } when mask.Value == 1UL << (width - 1)
+            OpSym { Op: { Kind: OperatorKind.Binary, Binary: BinOp.Or }, Args: [var operand, ConstSym mask] } when HasAbsolute(width) && mask.Value == 1UL << (width - 1)
                 => Unary(UnOp.FNeg, Unary(UnOp.FAbs, operand, width), width),
             OpSym { Op: { Kind: OperatorKind.Binary, Binary: BinOp.Xor }, Args: [var operand, ConstSym mask] } when mask.Value == 1UL << (width - 1)
                 => Unary(UnOp.FNeg, operand, width),

@@ -173,7 +173,7 @@ internal sealed partial class CilBodyWriter
                 if (f.Accessor is { } staticGetter) AccessorCall(staticGetter); else il.Emit(OpCodes.Ldsfld, FieldReference(f.Field)); break;
             case BinaryValue b: Binary(b); break;
             // 浮点的绝对值、平方根与取整写成 System.Math 的调用（float 经 double 计算：这些运算对 float 的值结果精确，转回 float 不再舍入）
-            case UnaryValue math when CilOperators.Math(math.Op) is not null:
+            case UnaryValue math when MathFunctions.Name(math.Op) is not null:
                 MathCall(math); break;
             case UnaryValue { Op: UnOp.Bswap } u:
                 Integer(u.Operand, false);

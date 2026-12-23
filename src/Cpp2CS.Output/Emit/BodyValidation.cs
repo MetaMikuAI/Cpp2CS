@@ -325,8 +325,8 @@ internal sealed class BodyValidation(ManagedTypes types, EmissionPolicy policy, 
                         return new(EmissionProblemKind.Unsupported, $"运算 {u.Op} 需要同宽 16/32/64 位标量");
                     break;
                 }
-                if (CilOperators.Unary(u.Op) is null && CilOperators.Math(u.Op) is null)
-                    return new(EmissionProblemKind.Unsupported, $"运算 {u.Op} 尚未支持 CIL 写出");
+                if (CilOperators.Unary(u.Op) is null && MathFunctions.Target(types, u.Op, u.Width) is null)
+                    return new(EmissionProblemKind.Unsupported, MathFunctions.Name(u.Op) is { } function ? $"运算 核心库没有 Math.{function} 的对应重载" : $"运算 {u.Op} 尚未支持 CIL 写出");
                 break;
             case ConversionValue { Kind: ConvKind.FloatToUInt, FloatOverflow: FloatOverflowMode.Indefinite }:
                 return new(EmissionProblemKind.Unsupported, "无符号浮点转整数不定值模式尚未支持 CIL 写出");

@@ -55,6 +55,8 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
 
     private readonly Dictionary<ulong, DirectEntry> direct = [];
     private MethodEntries? entries;
+    private ManagedTypes? types;
+    internal ManagedTypes Types => types ??= new(facts.Model, facts.Layouts);
 
     public CallShape Of(Call call)
     {
@@ -114,7 +116,7 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
                 if (instanceSig is null || !forms.Any(f => SameShape(f.Signature!, instanceSig))) return null;
                 if (forms.Any(f => NativeBindings.MethodInstances.Equals(f.Method, instance))) return instanceSig;
                 var implementation = registeredEntry is not null ? registeredEntry(instance)
-                    : (entries ??= new MethodEntries(facts, new ManagedTypes(facts.Model, facts.Layouts))).Of(instance);
+                    : (entries ??= new MethodEntries(facts, Types)).Of(instance);
                 return implementation == target.Value ? instanceSig : null;
             }
 

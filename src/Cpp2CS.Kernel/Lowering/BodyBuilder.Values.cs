@@ -247,6 +247,8 @@ internal sealed partial class BodyBuilder
                 {
                     var type = typing.Result;
                     if (type is null) return Hole(address, $"类型 运算 {op.Op}", expected);
+                    if (MathFunctions.Name(op.Op.Unary) is { } function && MathFunctions.Target(types, op.Op.Unary, op.Width) is null)
+                        return Hole(address, $"运算 核心库没有 Math.{function} 的对应重载", expected);
                     return new UnaryValue(op.Op.Unary, View(op.Args[0], type, address), type, op.Width);
                 }
             case OperatorKind.Convert:
