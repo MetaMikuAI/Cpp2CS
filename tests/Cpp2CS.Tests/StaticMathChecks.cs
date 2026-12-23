@@ -12,7 +12,8 @@ namespace Cpp2CS.Tests;
 /// <summary>按报错出口里的函数名认静态链接的 C 数学函数：名字只能落到自己算得出函数值、并直接转到那个出口的函数身上。</summary>
 internal static class StaticMathChecks
 {
-    private const ulong Handler = 0x5000, Other = 0x5100, Sine = 0x1000, Cosine = 0x1100, SineExit = 0x2000, CosineExit = 0x2100, TangentExit = 0x2200, Extra = 0x3000, ExtraExit = 0x3100, Strings = 0x400;
+    private const ulong Handler = 0x5000, Other = 0x5100, Sine = 0x1000, Cosine = 0x1100, SineExit = 0x2000, CosineExit = 0x2100, TangentExit = 0x2200, Extra = 0x3000, ExtraExit = 0x3100;
+    internal const ulong Strings = 0x400;
     private static readonly CallingConvention Convention = X64Machine.CreateWin64Convention();
     private static readonly Storage First = Convention.IntegerArguments[0], Second = Convention.IntegerArguments[1], Value = Storage.Vec(0);
     private static readonly string[] Names = ["sinf", "cosf", "tanf", "floor", "pow", "unknown"];
@@ -172,7 +173,7 @@ internal static class StaticMathChecks
     }
 
     /// <summary>只有一个只读数据节的映像，节里依次是 Names。</summary>
-    private static ImageDocument TextImage()
+    internal static ImageDocument TextImage()
     {
         const int Headers = 0x100, SectionNames = 0x200;
         var text = Encoding.ASCII.GetBytes(string.Concat(Names.Select(n => n + "\0")));

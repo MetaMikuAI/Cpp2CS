@@ -78,6 +78,22 @@ internal static class CanonicalFormChecks
             Cpp2CS.Idioms.ConstantDivisionNormalizer.Run(function);
             return function.Blocks[0].Statements[0] is Return { Pieces: [{ Value: Binary { Op: BinOp.SDiv, Left: var left, Right: Const { Value: 60 } } }] } && left == dividend;
         }
+        // 按下标查只读表：检查的是下标零扩展之后的值，取表时按有符号扩展，用的是同一组位。
+        bool Looked(Expr tested)
+        {
+            var (head, inside, rest) = (new Block(0) { End = 0x10 }, new Block(0x10) { End = 0x20 }, new Block(0x20) { End = 0x30 });
+            var found = new Variable(Storage.Gpr(2), 1);
+            head.Statements.Add(new Branch(0x8, new Compare(Cond.Ugt, new Ir.Convert(ConvKind.ZeroExtend, tested, 32), Expr.C(3, 32)), rest.Start, inside.Start));
+            inside.Statements.AddRange([new Define(0x10, found, new Ir.Convert(ConvKind.ZeroExtend, new Load(new Binary(BinOp.Add, new Ir.Convert(ConvKind.SignExtend, Register(0, 16), 64), Expr.C(StaticMathChecks.Strings, 64), 64), 8), 64)), new Jump(0x18, rest.Start)]);
+            rest.Statements.Add(new Return(0x20));
+            MachineFunction.AddEdge(head, rest);
+            MachineFunction.AddEdge(head, inside);
+            MachineFunction.AddEdge(inside, rest);
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x30, CodeRegion.Managed, default), Blocks = [head, inside, rest] };
+            function.Renumber();
+            return Cpp2CS.Idioms.ReadOnlyDataNormalizer.Run(function, StaticMathChecks.TextImage()) && function.Blocks.SelectMany(b => b.Statements).OfType<Define>().Single(d => d.Target == found).Value is { } value && ExprMap.Walk(value).OfType<Select>().Count() == 3;
+        }
+        check.True(Looked(Register(0, 16)) && !Looked(Register(1, 16)), "零扩展后检查过上界的窄下标可以查只读表，检查的是别的值时不行");
         check.True(Divides(y) && !Divides(x), "常量除法加回的被除数是和时照样认得，加回的不是被除数时不认");
     }
 

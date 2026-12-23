@@ -96,11 +96,8 @@ internal static class ReadOnlyDataNormalizer
                 var checkedValue = IndexValue(compared, definitions);
                 var loadedValue = IndexValue(index, definitions);
                 if (checkedValue == loadedValue) return true;
-                // 无符号检查显式屏蔽高位时，与窄索引观察同一组位；不合并任意不同宽度快照。
-                if (checkedValue is Binary { Op: BinOp.And, Right: Const mask } masked && index.Width is 8 or 16
-                    && mask.Value == Expr.Mask(index.Width))
-                    return IndexValue(Fold.Convert(ConvKind.Truncate, masked.Left, index.Width), definitions) == loadedValue;
-                return false;
+                // 检查的是窄索引零扩展之后的值：观察的是同一组位；不合并任意不同宽度快照。
+                return checkedValue is Ir.Convert { Kind: ConvKind.ZeroExtend } widened && widened.Operand.Width == index.Width && IndexValue(widened.Operand, definitions) == loadedValue;
             }
             foreach (var guard in guards)
                 if (guard is Compare { Cond: Cond.Ult or Cond.Ule, Left: var compared, Right: Const { Value: <= 256 } limit } test
