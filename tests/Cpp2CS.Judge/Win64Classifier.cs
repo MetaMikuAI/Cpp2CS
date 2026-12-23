@@ -171,9 +171,9 @@ internal sealed class Win64Classifier(FieldLayouts layouts) : INativeAbiClassifi
             "多候选 ICF 入口匹配同性质实例无参构造函数而非无关静态函数");
         a.Equal(invalidFormat, NativeMachine.SelectFoldedCallee([folded[0]], expectedCtor)?.Method,
             "反例：折叠入口中不存在实例无参构造函数时不得伪造期待被调方");
-        a.True(NativeMachine.MatchesPendingRange(0x710000000000, 0x710000000000, 16)
-            && NativeMachine.MatchesPendingRange(0x710000000008, 0x710000000000, 16)
-            && !NativeMachine.MatchesPendingRange(0x700000000100, 0x710000000000, 16),
+        a.True(Side.Within(0x710000000000, 0x710000000000, 16)
+            && Side.Within(0x710000000008, 0x710000000000, 16)
+            && !Side.Within(0x700000000100, 0x710000000000, 16),
             "间接实参指针触发预分配提交，反例：对象头值不误命中预分配区间");
         var sharedMarker = new TypeDef
         {

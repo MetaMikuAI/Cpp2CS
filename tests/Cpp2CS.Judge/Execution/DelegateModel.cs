@@ -85,7 +85,9 @@ internal sealed partial class NativeMachine
         // Invoke 仍是单播边界；按平台 ABI 读取寄存器或间接副本，按 ECMA 值字段记录，不比较填充。
         // ref 实参与普通调用同样比较内容和别名关系，不比较两台执行器的物理栈地址；第一项是接收者。
         var inputs = new[] { BitConverter.GetBytes(binding.Receiver) }.Concat(signature.Parameters.Select(a => (byte[])ReadLocation(a))).ToArray();
-        DelegateModel.Event(side, binding.Receiver, world.Index.StructAbi.ObservableArguments(side, binding.Invoke, StructAbi.ArgumentTypes(binding.Invoke), inputs).Skip(1));
+        var observable = world.Index.StructAbi.ObservableArguments(side, binding.Invoke, StructAbi.ArgumentTypes(binding.Invoke), inputs);
+        side.CommitForCall(inputs, observable);
+        DelegateModel.Event(side, binding.Receiver, observable.Skip(1));
         if (signature.Return is { } result)
         {
             var returnType = binding.Invoke.Method.ReturnType.Substitute(binding.Invoke.TypeArguments, binding.Invoke.MethodArguments);
@@ -98,7 +100,7 @@ internal sealed partial class NativeMachine
 
 internal sealed partial class CilInterpreter
 {
-    private StackValue? InvokeDelegate(CilSide side, MethodRef invoke, StackValue[] values)
+    private StackValue? InvokeDelegate(CilSide side, CallSite site, MethodRef invoke, StackValue[] values)
     {
         var signature = index.StructAbi.Signature(invoke);
         if (signature.Parameters.Any(a => a.StackOffset is not null)
@@ -108,8 +110,11 @@ internal sealed partial class CilInterpreter
         var ordinal = side.NextCall();
         side.Callees.Add(invoke);
         var types = StructAbi.ArgumentTypes(invoke);
-        DelegateModel.Event(side, values[0].Bits, index.StructAbi.ObservableArguments(side, invoke, types,
-            types.Select((type, i) => ToBytes(type, values[i])).ToArray()).Skip(1));
+        var inputs = types.Select((type, i) => ToBytes(type, values[i])).ToArray();
+        var observable = index.StructAbi.ObservableArguments(side, invoke, types, inputs);
+        side.CommitForCall(inputs, observable);
+        side.CallSites[side.Events.Count] = (site, false, invoke);
+        DelegateModel.Event(side, values[0].Bits, observable.Skip(1));
         var returnType = invoke.Method.ReturnType.Substitute(invoke.TypeArguments, invoke.MethodArguments);
         return signature.Return is not null ? Load(returnType, side.World.ReturnValue(ordinal, returnType)) : null;
     }

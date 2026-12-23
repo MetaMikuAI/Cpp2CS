@@ -36,6 +36,7 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         LocalAddress();
         Repeated();
         CleanHeap();
+        InnerAllocation();
     }
 
     /// <param name="covered">机器码要基本走到，免得样本根本没有用到这个内建；接收者的输入总不为空，检查它的分支走不到。</param>
@@ -531,6 +532,52 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         byte[] Heap(NativeSide side) { var bytes = new byte[0x100]; side.Read(World.HeapBase, bytes); return bytes; }
         checks.True(Heap(judge.Native(create, new World(index, 0, new Hints([], []), null))).Any(b => b != 0), "构造函数在堆上分配了数组");
         checks.True(Heap(judge.Native(length, new World(index, 0, new Hints([], []), null))).All(b => b == 0), "再执行别的方法时，堆上没有上一次的内容");
+    }
+
+    /// <summary>
+    /// 构造函数里又分配了一个对象，外层对象到存进字段时才第一次用到：原生先记里面的、后记外面的。CIL 进入构造函数时也要这样记，没进入时照旧。
+    /// 样本里的构造函数没有内联，把它当成没有登记，原生就照机器码走进去，与内联的一样。
+    /// </summary>
+    private void InnerAllocation()
+    {
+        const string Lifetime = "System.Runtime.Remoting.Lifetime.";
+        if (Find(Lifetime + "LifetimeServices", ".cctor") is not { } services || Find(Lifetime + "LeaseManager", ".ctor") is not { } manager
+            || Find("System.Collections.ArrayList", ".ctor", m => m.Parameters.Count == 0) is not { } list || Find("System.TimeSpan", "FromSeconds") is not { } seconds || Find("System.TimeSpan", "FromMinutes") is not { } minutes) return;
+        var initialize = Types.CorlibMethod("System.Runtime.CompilerServices.RuntimeHelpers", "RunClassConstructor", Types.RuntimeTypeHandle)!;
+        static FieldRef Field(MethodRef method, string name) => new(method.Method.Owner.Fields.Single(f => f.Name == name), method.DeclaringType);
+        UnitBody Body(bool baseFirst) => new(services, (b, il) =>
+        {
+            il.Emit(OpCodes.Newobj, b.Method(manager));
+            il.Emit(OpCodes.Stsfld, b.Field(Field(services, "_leaseManager")));
+            // 值类型的静态方法不触发静态构造，机器码里另有一次显式的初始化。
+            il.Emit(OpCodes.Ldtoken, b.Type(seconds.DeclaringType));
+            il.Emit(OpCodes.Call, b.Method(initialize));
+            foreach (var (method, value, field) in new[] { (seconds, 10.0, "_leaseManagerPollTime"), (minutes, 5.0, "_leaseTime"), (minutes, 2.0, "_renewOnCallTime"), (minutes, 2.0, "_sponsorshipTimeout") })
+            {
+                il.Emit(OpCodes.Ldc_R8, value);
+                il.Emit(OpCodes.Call, b.Method(method));
+                il.Emit(OpCodes.Stsfld, b.Field(Field(services, field)));
+            }
+            il.Emit(OpCodes.Ret);
+            var inner = b.Publish(b.Method(manager));
+            void Base()
+            {
+                inner.Emit(OpCodes.Ldarg_0);
+                inner.Emit(OpCodes.Call, b.Method(Types.CorlibMethod("System.Object", ".ctor")!));
+            }
+            if (baseFirst) Base();
+            inner.Emit(OpCodes.Ldarg_0);
+            inner.Emit(OpCodes.Newobj, b.Method(list));
+            inner.Emit(OpCodes.Stfld, b.Field(Field(manager, "_objects")));
+            if (!baseFirst) Base();
+            inner.Emit(OpCodes.Ret);
+        });
+        Right(Body(false), "没有进入构造函数时，分配照旧记在调用它之前");
+        var walked = judge.Unregistered(manager);
+        var right = walked.Run(Body(false));
+        checks.True(right.Verdict == ExecutionVerdict.Verified, $"原生走进构造函数，里面的分配记在外层对象之前，应当一致：{right.Verdict.Label()} {right.Matches}/{right.TotalCases} {right.Detail}");
+        var wrong = walked.Run(Body(true));
+        checks.True(wrong.Verdict == ExecutionVerdict.Mismatch && wrong.Matches == 0, $"先把外层对象交给基类构造函数，再分配里面的，次序变了，应当不一致：{wrong.Verdict.Label()} {wrong.Matches}/{wrong.TotalCases} {wrong.Detail}");
     }
 
     /// <summary>核对身份要把同一组输入的原生再执行几次。方法的泛型上下文没有初始化时，两次都要从没有初始化走起，结果相同。</summary>

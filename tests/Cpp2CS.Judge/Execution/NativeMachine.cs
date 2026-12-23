@@ -11,7 +11,12 @@ internal sealed class NativeSide(World world, INativeMemory memory) : Side(world
 {
     public override void Read(ulong address, Span<byte> bytes) => memory.Read(address, bytes);
     protected override void Store(ulong address, ReadOnlySpan<byte> bytes) => memory.Write(address, bytes);
-    public void Logged(ulong address, ReadOnlySpan<byte> bytes) => Log(address, bytes);
+    /// <summary>机器码自己写进去的内容。</summary>
+    public void Logged(ulong address, ReadOnlySpan<byte> bytes)
+    {
+        CommitForWrite(address, bytes);
+        Log(address, bytes);
+    }
     public void StopNoReturn() => Result = "noreturn";
     /// <summary>依次走进的没有身份的托管函数，各记下当时已经有几个事件。</summary>
     public List<(ulong Address, int Event)> Unidentified { get; } = [];
@@ -175,9 +180,6 @@ internal sealed partial class NativeMachine : IDisposable
         if (side is not null) platform.Write(World.HeapBase, new byte[Math.Min(side.HeapTop - World.HeapBase, World.HeapSize)]);
         world.ForgetHeapPadding();
         side = new NativeSide(world, platform);
-        side.BeforeWrite = CommitForWrite;
-        side.BeforeThrow = OnThrowObject;
-        pendingNews.Clear();
         tested = signature;
         testedMethod = method.Method;
         testedReturnType = method.Method.ReturnType.Substitute(method.TypeArguments, method.MethodArguments);
@@ -390,7 +392,6 @@ internal sealed partial class NativeMachine : IDisposable
     private void Finish()
     {
         CloseWindow(World.Sentinel, finished: true);
-        CommitAllPendingNew();
         side.ResultRegisters = (GetPiece(new(Storage.Gpr(0), 64, 0)), GetPiece(new(Storage.Vec(0), 64, 0)));
         var returned = tested.Return;
         if (returned is null) side.Return("void");
@@ -468,10 +469,10 @@ internal sealed partial class NativeMachine : IDisposable
         var types = StructAbi.ArgumentTypes(callee);
         var locations = StructAbi.Arguments(signature);
         var indirectPointers = locations.Where(a => a.Indirect).Select(IndirectAddress).ToArray();
-        CommitForCall([], [], indirectPointers);
+        side.CommitForCall([], indirectPointers);
         var rawArguments = locations.Select(a => ReadLocation(a)).ToArray();
         var arguments = world.Index.StructAbi.ObservableArguments(side, callee, types, rawArguments, out var argOffsets);
-        CommitForCall(rawArguments, arguments);
+        side.CommitForCall(rawArguments, arguments);
         if (side.RuntimeTypeReturn(callee, arguments) is { } reflected)
         {
             var reflectionResult = signature.Return ?? throw new Unsupported("反射方法没有返回位置");
@@ -589,22 +590,7 @@ internal sealed partial class NativeMachine : IDisposable
             case HelperKind.ObjectNew:
             {
                 // Object::New → NewAllocSpecific：分配后、返回前对该类调用 Runtime::ClassInit（il2cpp_runtime_class_init）。
-                // 非异常对象的事件与初始写入暂挂，到首次可观察使用时再提交，对齐 IL2CPP 先分配后求值构造实参的顺序。
-                var type = TypeOfKlass(Arg(0));
-                var size = (int)side.ReadValue(Arg(0) + RuntimeLayout.ClassInstanceSize, 4);
-                if (side.IsException(type))
-                {
-                    Result(side.New(type, size));
-                    side.RunClassConstructor(type);
-                }
-                else
-                {
-                    var initial = new List<(ulong Address, byte Value)>();
-                    var address = side.NewPending(type, size, initial);
-                    var (cctorEvent, cctorWrites) = side.TriggerPendingClassConstructor(type);
-                    pendingNews.Add(new PendingNew(address, size, type, $"new {type}", initial, cctorEvent, cctorWrites));
-                    Result(address);
-                }
+                Result(side.NewObject(TypeOfKlass(Arg(0)), (int)side.ReadValue(Arg(0) + RuntimeLayout.ClassInstanceSize, 4), initializes: true));
                 break;
             }
             case HelperKind.NewArray:

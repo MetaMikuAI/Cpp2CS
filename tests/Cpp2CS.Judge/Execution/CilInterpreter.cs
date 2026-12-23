@@ -623,8 +623,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                         break;
                     }
                     var layout = index.Facts.Layouts.Of(type) ?? throw new Unsupported($"对象 {type} 的布局");
-                    var created = side.New(type, layout.InstanceSize);
-                    if (ClassInitialization.TriggersOnNewObject(type)) side.RunClassConstructor(type);
+                    var created = side.NewObject(type, layout.InstanceSize, ClassInitialization.TriggersOnNewObject(type));
                     InvokeAt(side, tested.Method, instruction, constructor, constructor, [StackValue.O(created), .. values]);
                     stack.Push(StackValue.O(created));
                     break;
@@ -693,6 +692,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                     }
                     if (!IsTested(target) && side.RuntimeTypeReturn(target, values.Select(v => v.Bits).ToArray()) is { } reflected)
                     {
+                        side.CommitForCall([], values.Select(v => v.Bits).ToArray());
                         stack.Push(Load(target.Method.ReturnType, reflected));
                         break;
                     }
@@ -1047,10 +1047,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         var site = new CallSite(caller, instruction.Offset);
         if (IsTested(callee) && !ChecksContracts) return AtOrdinaryCall(side, site, instruction, target, callee, values);
         if (DelegateModel.IsInvoke(callee))
-        {
-            side.CallSites[side.Events.Count] = (site, false, callee);
-            return InvokeDelegate(side, callee, values);
-        }
+            return InvokeDelegate(side, site, callee, values);
         var operation = ContractIntrinsics.Classify(callee, Types);
         switch (operation)
         {
@@ -1097,9 +1094,11 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         return AtOrdinaryCall(side, site, instruction, target, callee, values);
     }
 
-    private StackValue? OrdinaryCall(CilSide side, MethodRef callee, StackValue[] values)
+    /// <param name="call">这个调用点。因为把对象交给这次调用才提交的分配，也算在它上面：两侧从那里分歧时，同样是进入被调方去看。</param>
+    private StackValue? OrdinaryCall(CilSide side, (CallSite Site, bool Eligible, MethodRef Callee) call, StackValue[] values)
     {
         var world = side.World;
+        var callee = call.Callee;
         var ordinal = side.NextCall();
         side.Callees.Add(callee);
         index.StructAbi.Signature(callee);
@@ -1107,6 +1106,9 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         if (arguments.Length != values.Length) throw new Unsupported($"被调方法 {callee} 的实参个数");
         var rawArguments = arguments.Select((type, i) => ToBytes(type, values[i])).ToArray();
         var bits = index.StructAbi.ObservableArguments(side, callee, arguments, rawArguments, out var argOffsets);
+        var first = side.Events.Count;
+        side.CommitForCall(rawArguments, bits);
+        for (var at = first; at <= side.Events.Count; at++) side.CallSites[at] = call;
         var targetAddress = index.CodeAddress(callee);
         // 调用到不返回的原生入口时，记事件后本组输入到此结束（不触发 PlannedThrow、不走外围 try/catch）。
         if (noReturn?.IsNoReturn(targetAddress) == true)
