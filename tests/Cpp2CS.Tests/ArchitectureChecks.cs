@@ -2302,14 +2302,15 @@ internal static class ArchitectureChecks
         var abi = new ManagedAbi(facts.Layouts, facts.RuntimeLayout);
         var shapes = new CallShapes(facts, abi, (_, _) => false);
         var owner = Type("CellTypes", 830);
-        (TypeOracle Oracle, ValueModel Values) Analyze(Cell cell, MethodRef method, params Stmt[] statements)
+        (TypeOracle Oracle, ValueModel Values) Analyze(Cell cell, MethodRef method, params Stmt[] statements) => Among([cell], method, statements);
+        (TypeOracle Oracle, ValueModel Values) Among(Cell[] cells, MethodRef method, params Stmt[] statements)
         {
             var function = new MachineFunction { Entry = 0, Range = new(0, 32, CodeRegion.Managed, default),
                 Blocks = [new Block(0) { End = 32, Statements = [.. statements, new Return(28)] }] };
             function.Renumber();
             var environment = new MethodEnvironment(method, abi.Machine(method, out _)!, shapes);
             var values = ValueModel.Build(function, environment);
-            return (new(types, facts, method, environment.Shape, values, new([cell])), values);
+            return (new(types, facts, method, environment.Shape, values, new(cells)), values);
         }
 
         // 方法自身的 RGCTX 项写的是元数据里的 T；当前入口把它绑定为引用。
@@ -2347,6 +2348,14 @@ internal static class ArchitectureChecks
             new Call(12, CallKind.Direct, Expr.C(1, 64)) { Resolved = new MethodRef(Method(holder, "Advance", 832), [], []), Arguments = [slot], Sources = [Storage.Gpr(0)] });
         check.True(viaCell.CellType(wide) == new DefinitionRef(holder, []) && viaCell.TypeOf(values.Of(read)) == types.String,
             "收集证据时经单元读取的类型不留用");
+
+        // 单元只有前半段，类型却盖到后面：后面另有单元时，那里的写入归别的局部，不能写成一个局部。
+        var head = new Cell(0, LocalSpace.Frame, -16, 8, "异常路径观察 ref 调用写入的内容");
+        TypeRef? Typed(params Cell[] others) => Among([head, .. others], new MethodRef(Method(owner, "Run", 835, MethodAttributes.Public | MethodAttributes.Static), [], []),
+            new Call(12, CallKind.Direct, Expr.C(1, 64)) { Resolved = new MethodRef(Method(holder, "Advance", 832), [], []), Arguments = [slot], Sources = [Storage.Gpr(0)] }).Oracle.CellType(head);
+        check.True(Typed() == new DefinitionRef(holder, []) && Typed(new Cell(1, LocalSpace.Frame, 0, 8, null), new Cell(2, LocalSpace.Frame, -24, 8, null), new Cell(3, LocalSpace.Result, -8, 8, null)) is not null,
+            "类型比单元大而范围内没有别的单元时照常定型");
+        check.True(Typed(new Cell(1, LocalSpace.Frame, -8, 8, null)) is null && Typed(new Cell(1, LocalSpace.Frame, -4, 4, "未知调用的实参")) is null, "反例：类型的范围里还有别的单元时不定型");
     }
 
     private static void ConstantMemoryCopies(Assertions check, ProgramFacts facts, ManagedTypes types)
