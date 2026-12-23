@@ -261,6 +261,15 @@ internal static class CompleteArmChecks
             Kept($"两臂各自走到函数结束，初始化一臂的{name}说不准", Twice(one, new Unknown("被调用破坏", 64), leaving), true);
         }
 
+        // this.b = this.a 之后接守卫，再用 this.b：快路径用刚写入的值，完整臂重新读。
+        foreach (var added in new ulong[] { 0, 8 })
+        {
+            Expr Written() => added == 0 ? new Load(Field(one, 8), 64) : new Binary(BinOp.Add, new Load(Field(one, 8), 64), Expr.C(added, 64), 64);
+            var stored = Twice(Written(), new Load(Field(one, 16), 64), false);
+            stored.EntryBlock.Statements.Insert(0, new Store(0, Field(one, 16), Written()));
+            Kept($"写入之后一臂用写入的值、另一臂重新读{(added == 0 ? "" : "，写入的值另加了常量")}", stored, true);
+        }
+
         Kept("初始化是函数末尾的尾调用，另一臂直接返回", Graph((0, [If(Ready(type), 0x20, 0x10)]), (0x10, [Construct(type) with { Kind = CallKind.Tail }]), (0x20, [new Return(0x20)])), true);
 
         // 初始化抛出时没有完成：标志在正常返回之后已知，在异常处理里仍未知。
