@@ -103,9 +103,11 @@ public class BodyEmitter(Skeleton skeleton, ManagedTypes types, IEmissionTransfo
         new CilBodyWriter(skeleton, types, EmissionPolicy.Recovered, symbols, transforms).MarkIllegal(skeleton.Method(method));
 
     /// <summary>只核对最终指令仍使用的内联证明。被调定义按实际调用的类型和方法实参代入后，与模板采用相同的编码选择。</summary>
+    /// <param name="compared">比较之前把同一含义的几种写法归一，两份都做；只影响比较。</param>
     public IEnumerable<ManagedBody> RejectedTemplates(ManagedBody caller, IReadOnlyDictionary<MethodDef, ManagedBody> definitions,
-        Func<ManagedBody, ManagedBody> sourceForm)
+        Func<ManagedBody, ManagedBody> sourceForm, Func<ManagedBody, ManagedBody>? compared = null)
     {
+        compared ??= body => body;
         if (!passed.Contains((caller, EmissionPolicy.Recovered))) yield break;
         var context = skeleton.Method(caller.Method.Method);
         foreach (var instruction in built[(caller, EmissionPolicy.Recovered)].Instructions)
@@ -120,7 +122,7 @@ public class BodyEmitter(Skeleton skeleton, ManagedTypes types, IEmissionTransfo
             }
 
             var instance = TypeConditions.Specialize(ManagedTypeMap.Instantiate(definition, call, types), types);
-            if (!SameCode(sourceForm(proof), instance, context)) yield return proof;
+            if (!SameCode(compared(sourceForm(proof)), compared(instance), context)) yield return proof;
         }
     }
 
