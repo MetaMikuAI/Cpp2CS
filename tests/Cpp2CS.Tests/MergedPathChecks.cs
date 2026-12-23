@@ -47,6 +47,8 @@ internal static class MergedPathChecks
         var facts = ContractChecks.GuardFacts(fixture);
         UnboxChecks(check, facts);
         ChosenSlots(check, facts);
+        ReusedArguments(check);
+        PassedThroughAllocation(check, fixture);
     }
 
     /// <summary>拆箱之前的类型检查各在自己的入边上。</summary>
@@ -115,6 +117,71 @@ internal static class MergedPathChecks
         }
         check.True(Separated(InterfaceLookups.ChosenSlot) == 1, "槽号待定的查找所在的合流块按路径分开");
         check.True(Separated(0) == 0, "反例：槽号已定的不为它拆分");
+    }
+
+    /// <summary>实参槽用完之后存别的局部：写入之前读到的仍是入口时的内容。</summary>
+    private static void ReusedArguments(Assertions check)
+    {
+        var fixture = new FoldedCallChecks.Fixture();
+        var large = fixture.AddType("Tests.dll", "Large", TypeAttributes.Public | TypeAttributes.SequentialLayout, valueType: true);
+        large.Size = 24;
+        large.Fields = [.. Enumerable.Range(0, 3).Select(i => new FieldDef { Index = i, Owner = large, Name = $"F{i}", Type = fixture.Int64, Attributes = FieldAttributes.Public, Offset = i * 8 })];
+        var abi = new Win64ManagedAbi(new FoldedCallChecks.TestLayouts());
+        var method = fixture.AddMethod(fixture.AddType("Tests.dll", "Host", TypeAttributes.Public), "Many", MethodAttributes.Public | MethodAttributes.Static, fixture.Void, 0x06000901,
+            [.. Enumerable.Range(0, 5).Select(i => fixture.Param($"p{i}", fixture.Int64)), fixture.Param("large", new DefinitionRef(large, []))]);
+        var reference = new MethodRef(method, [], []);
+        var signature = abi.Classify(reference, out _)!;
+        var machine = abi.Machine(reference, out _)!;
+        var (fifth, sixth) = (machine.Arguments[4].Pieces[0].Register, machine.Arguments[5].Pieces[0].Register);
+        var incoming = abi.Convention.IncomingStackArgumentOffset(abi.DataLayout);
+        var (first, second, address) = (new Variable(Storage.Gpr(8), 1), new Variable(Storage.Gpr(8), 2), new Variable(Storage.Gpr(9), 1));
+        var slot = new FrameAddress(incoming + fifth.Index);
+        Define[] Read(params Stmt[] between)
+        {
+            var function = Graph((0, [new Define(0, first, new Load(slot, 64)), .. between, new Define(8, second, new Load(slot, 64)), new Define(9, address, new Load(new FrameAddress(incoming + sixth.Index), 64)), new Return(12)]));
+            StackInputNormalizer.Run(function, abi, [signature], out _);
+            return [.. function.Blocks[0].Statements.OfType<Define>()];
+        }
+        bool Incoming(Define define, Storage storage) => define.Value is Use { Variable: { Version: 0, Storage: var s } } && s == storage;
+
+        check.Equal(Bank.Stack, sixth.Bank, "副本的地址在栈上传入");
+        check.True(Read() is [var a, var b, var c] && Incoming(a, fifth) && Incoming(b, fifth) && Incoming(c, sixth), "没有写过的实参槽读到的都是入口值，按引用传入的副本读到的是它的地址");
+        check.True(Read(new Store(4, slot, Expr.C(7, 64))) is [var before, { Value: Load }, _] && Incoming(before, fifth), "写入之前的读取仍是入口值，之后的读到的是新值");
+        check.True(Read(new Call(4, CallKind.Direct, Expr.C(0x4000, 64)) { Arguments = [slot], Sources = [Storage.Gpr(1)] }) is [var early, { Value: Load }, _] && Incoming(early, fifth), "地址交出去之前的读取仍是入口值，之后可能已被改写");
+
+        // 栈上传入的副本地址指着那份副本：经它的读取落在副本里。
+        var copied = Graph((0, [new Define(0, address, new Load(new Use(new Variable(sixth, 0), 64), 64)), new Return(4) { Value = new Use(address, 64) }]));
+        var facts = fixture.BuildFacts([], abi);
+        var layout = MemoryPromotion.Run(copied, machine, new CallShapes(facts, abi, (_, _) => false).Of, abi, new ConservativeCallModel(abi.Convention), abi.Convention.StackPointer);
+        check.True(layout.TryGet(out var cells, out _) && cells.Find(LocalSpace.Copy(5), 0, 8) is { Promoted: true }, "经栈上传入的地址读副本，副本的那一段是可提升的单元");
+    }
+
+    /// <summary>动态分配之后，局部的地址经写在新分到那一段里的槽交给调用。</summary>
+    private static void PassedThroughAllocation(Assertions check, RuleCheckModel.Fixture fixture)
+    {
+        var abi = new Win64ManagedAbi(fixture.Types.Layouts);
+        var method = new MethodRef(fixture.Callers["Convert"], [], []);
+        var signature = abi.Machine(method, out _)!;
+        var allocated = new Variable(Storage.Gpr(12), 1);
+        var passed = new Variable(Storage.Gpr(1), 1);
+        bool Promoted(bool leaked)
+        {
+            var slot = Add(new Use(allocated, 64), 0x20);
+            var function = Graph((0,
+            [
+                new Store(0, new FrameAddress(-0x20), Expr.C(5, 64)),
+                new Define(2, allocated, new StackAllocation(2, fixture.Target)),
+                new Store(4, slot, new FrameAddress(-0x20)),
+                .. leaked ? new Stmt[] { new Call(5, CallKind.Direct, Expr.C(0x4000, 64)) { Arguments = [slot], Sources = [abi.Convention.IntegerArguments[0]] } } : [],
+                new Define(6, passed, new Load(slot, 64)),
+                new Define(8, new Variable(Storage.Gpr(3), 1), new Load(new Use(passed, 64), 64)),
+                new Return(10) { Value = new Use(new Variable(Storage.Gpr(3), 1), 64) },
+            ]));
+            var layout = MemoryPromotion.Run(function, signature, c => new(c, [], null), abi, new ConservativeCallModel(abi.Convention), abi.Convention.StackPointer);
+            return layout.TryGet(out _, out _) && !function.Blocks[0].Statements.SelectMany(ExprMap.Operands).SelectMany(ExprMap.Walk).Any(e => e is Load);
+        }
+        check.True(Promoted(false), "局部的地址只经分配出来的私有槽转手，局部照旧提升");
+        check.True(!Promoted(true), "反例：那个槽的地址也交了出去，别人拿得到局部的地址");
     }
 
     private sealed class Arguments : IValueEnvironment

@@ -4,7 +4,10 @@ using Cpp2CS.Ir;
 
 namespace Cpp2CS.Idioms;
 
-/// <summary>AAPCS64 栈上传入的标量、聚合分片及隐藏 MethodInfo：只读且不传址时改写成入口 SSA 值。</summary>
+/// <summary>
+/// 栈上传入的标量、聚合分片、副本的地址及隐藏 MethodInfo：读到的一定还是入口时的内容，就改写成入口 SSA 值。
+/// 编译器会拿用完的实参槽存别的局部，所以逐次读取判断：在它之前可能执行到的写入和交出地址才有影响。
+/// </summary>
 internal static class StackInputNormalizer
 {
     public static bool Run(MachineFunction function, IManagedAbi abi, AbiSignature[] signatures, out int? methodInfoOffset)
@@ -19,6 +22,8 @@ internal static class StackInputNormalizer
                 .ToDictionary(p => p.Offset, p => p.Size * 8);
             foreach (var parameter in layout.Parameters.Where(p => !p.Indirect && abi.Kind(p.Type) == ValueKind.Struct))
                 foreach (var piece in abi.StackPieces(parameter)) slots.Add(parameter.Offset + piece.Offset, piece.Width);
+            // 按引用传入的副本，槽里是它的地址。
+            foreach (var parameter in layout.Parameters.Where(p => p.Indirect)) slots.Add(parameter.Offset, 64);
             if (layout.MethodInfoOffset is { } hidden) slots.Add(hidden, 64);
             return slots;
         }
@@ -47,25 +52,29 @@ internal static class StackInputNormalizer
             foreach (var define in definitions)
                 if (!aliases.ContainsKey(define.Target) && Offset(define.Value) is { } at) { aliases.Add(define.Target, at); changed = true; }
         }
-        var escaped = new List<long>();
-        var writes = new Dictionary<int, List<Stmt>>();
+        // 写入候选槽的语句，与把它或更低处的地址交出去的语句。
+        var disturbed = new Dictionary<int, List<(Block Block, int Index)>>();
+        (Block Block, int Index) site = default;
+        void Disturb(int offset)
+        {
+            if (!disturbed.TryGetValue(offset, out var list)) disturbed.Add(offset, list = []);
+            list.Add(site);
+        }
         void Visit(Expr expression)
         {
             if (expression is Load load && Offset(load.Address) is not null) return;
-            if (Offset(expression) is { } at) { if (at >= incomingBase) escaped.Add(at - incomingBase); return; }
+            if (Offset(expression) is { } at) { if (at >= incomingBase) foreach (var offset in candidates.Keys.Where(o => at - incomingBase <= o)) Disturb(offset); return; }
             foreach (var child in ExprMap.Children(expression)) Visit(child);
         }
-        foreach (var statement in statements)
+        foreach (var (statement, place) in function.Blocks.SelectMany(b => b.Statements.Select((s, i) => (s, (b, i)))))
         {
+            site = place;
             if (statement is Define define && aliases.ContainsKey(define.Target)) continue;
             if (statement is Store store && Offset(store.Target) is { } at)
             {
                 var argAt = at - incomingBase;
                 foreach (var offset in candidates.Keys.Where(o => argAt < o + candidates[o] / 8 && o < argAt + store.Value.Width / 8).ToArray())
-                {
-                    if (!writes.TryGetValue(offset, out var list)) writes.Add(offset, list = []);
-                    list.Add(store);
-                }
+                    Disturb(offset);
                 Visit(store.Value);
             }
             else if (statement is Phi phi)
@@ -74,15 +83,21 @@ internal static class StackInputNormalizer
             }
             else foreach (var operand in ExprMap.Operands(statement)) Visit(operand);
         }
-        foreach (var offset in candidates.Keys.Where(o => escaped.Any(at => at <= o)).ToArray()) candidates.Remove(offset);
-        if (candidates.Count == 0) return false;
         var promoted = new HashSet<int>();
-        var entryIndices = function.EntryBlock.Statements.Select((s, i) => (s, i)).ToDictionary(p => p.s, p => p.i);
-        Block? current = null;
+        Block current = function.EntryBlock;
         var statementIndex = 0;
-        bool Available(int offset) => !writes.TryGetValue(offset, out var stores)
-            || current == function.EntryBlock && current.Predecessors.Count == 0
-                && stores.All(s => !entryIndices.TryGetValue(s, out var index) || index > statementIndex);
+        var following = new Dictionary<Block, HashSet<Block>>();
+        // 从一个块出去之后还可能执行到的块；它自己在循环里时也算。
+        HashSet<Block> Following(Block block)
+        {
+            if (following.TryGetValue(block, out var reached)) return reached;
+            reached = [];
+            for (var pending = new Stack<Block>(block.Successors); pending.TryPop(out var next);)
+                if (reached.Add(next)) foreach (var further in next.Successors) pending.Push(further);
+            return following[block] = reached;
+        }
+        bool Available(int offset) => !disturbed.TryGetValue(offset, out var sites)
+            || !sites.Any(s => s.Block == current && s.Index < statementIndex || Following(s.Block).Contains(current));
         Expr? Map(Expr expression)
         {
             if (expression is not Load load || Offset(load.Address) is not { } at)

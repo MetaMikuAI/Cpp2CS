@@ -69,7 +69,7 @@ internal sealed class MemoryPromotion
         this.signature = signature;
         this.shapes = shapes;
         this.abi = abi;
-        foreach (var value in signature.Arguments.Where(a => a.Transfer == Transfer.Copy && a.Pieces[0].Register.Bank == Bank.Gpr))
+        foreach (var value in signature.Arguments.Where(a => a.Transfer == Transfer.Copy && a.Pieces[0].Register.Bank is Bank.Gpr or Bank.Stack))
             pointers[value.Pieces[0].Register] = LocalSpace.Copy(value.Index);
         if (signature.Return is { Transfer: Transfer.ResultBuffer } result && result.Pieces[0].Register.Bank == Bank.Gpr)
             pointers[result.Pieces[0].Register] = LocalSpace.Result;
@@ -84,6 +84,7 @@ internal sealed class MemoryPromotion
     {
         var promotion = new MemoryPromotion(function, signature, shapes, abi);
         CallInputs.Complete(function, shapes, abi);
+        if (promotion.ForwardPassedAddresses(calls, stackPointer) is { } unforwarded) return RecoveryDiagnostics.Fail(function.Entry, $"内存 单元 SSA：{unforwarded}", rule: "Memory");
         var effects = new CallMemoryEffects(shapes, abi, settled: true);
         if (Machine.Storage.FrameForwarding.Run(function, effects, abi.Convention.PrivateHomeRange(abi.DataLayout), lifetimes: true)) Propagate.Run(function, Dominators.Compute(function));
         // 转发之后栈深成为 SSA 值，活动异常栈的栈顶就求得出；留着带下标的读取，它够得着的局部都提升不了。
@@ -101,6 +102,45 @@ internal sealed class MemoryPromotion
             return RecoveryDiagnostics.Fail(function.Entry, $"内存 单元 SSA：{error}", rule: "Memory");
         Propagate.Run(function, dominators);
         return layout;
+    }
+
+    /// <summary>
+    /// 动态分配之后 SP 落在新分到的那一段里，栈上的实参也就写在那里。局部的地址经这样的槽传给调用时并没有存进别处：槽是私有的，
+    /// 先把它变成 SSA 值，调用的操作数里就是那个地址，之后按这次调用的访问范围算，不当作逃逸。帧模型只看固定帧，这一步在它之前。
+    /// </summary>
+    /// <returns>SSA 不成立时的说明。</returns>
+    private string? ForwardPassedAddresses(ICallModel calls, Storage stackPointer)
+    {
+        if (!function.Blocks.SelectMany(b => b.Statements).Any(s => s is Define { Value: StackAllocation })) return null;
+        // 槽里的地址又可能存在另一个槽里，一层层来。
+        for (var round = 0; round < 4; round++)
+        {
+            var layout = Partition();
+            var statements = function.Blocks.SelectMany(b => b.Statements).ToArray();
+            var touched = statements.OfType<Call>().SelectMany(Effects).ToArray();
+            Cell? Slot(Expr address) => Resolve(address) is var (space, offset) && space.Kind == LocalKind.Dynamic ? layout.Find(space, offset, 1) : null;
+            var stores = statements.OfType<Store>().Where(s => Slot(s.Target) is not null).ToLookup(s => Slot(s.Target)!);
+            var loads = statements.SelectMany(ExprMap.Operands).SelectMany(ExprMap.Walk).OfType<Load>().Where(l => Slot(l.Address) is not null).ToLookup(l => Slot(l.Address)!);
+            var slots = layout.Cells.Where(c => c is { Promoted: true, Size: 8 } && stores[c].Any(s => Resolve(s.Value) is not null)
+                && stores[c].All(s => s.Value.Width == 64) && loads[c].All(l => l.Width == 64)
+                && !touched.Any(e => e.Space == c.Space && e.Offset < c.End && c.Start < e.Offset + e.Size)).ToArray();
+            if (slots.Length == 0) return null;
+            var fresh = MethodDecompiler.FreshTemporaries(function);
+            var values = slots.ToDictionary(c => c, _ => fresh().Storage);
+            Storage? Value(Expr address) => Slot(address) is { } cell && values.TryGetValue(cell, out var storage) ? storage : null;
+            foreach (var block in function.Blocks)
+                for (var i = 0; i < block.Statements.Count; i++)
+                {
+                    var statement = ExprMap.MapOperands(block.Statements[i], operand => ExprMap.Map(operand, e => e is Load load && Value(load.Address) is { } held ? new Read(held, 64) : null));
+                    block.Statements[i] = statement is Store store && Value(store.Target) is { } slot ? new Assign(store.Address, slot, store.Value) : statement;
+                }
+            var dominators = Dominators.Compute(function);
+            var kept = values.Values.ToHashSet();
+            SsaBuilder.Build(function, dominators, kept.Contains, calls, stackPointer);
+            if (SsaCheck.Verify(function, dominators) is [var error, ..]) return error;
+            Propagate.Run(function, dominators);
+        }
+        return null;
     }
 
     // ---- 地址 ----
