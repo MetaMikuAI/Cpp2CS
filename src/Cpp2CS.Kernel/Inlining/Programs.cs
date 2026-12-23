@@ -46,7 +46,10 @@ internal sealed class Program
     public required IReadOnlyDictionary<ulong, int> BlockUnits { get; init; }
 
     /// <summary>块中第 index 条语句产生的事件数（调用、分配、装箱、委托）。</summary>
-    public int EventsAt(ulong block, int index) => Units[BlockUnits[block]].Ops.Count(o => o.Statement == index && o is CallOp or ValueEventOp);
+    public int EventsAt(ulong block, int index) => Units[BlockUnits[block]].Ops.Count(o => o.Statement == index && o is CallOp or ValueEventOp && !(o is CallOp call && InitializesClass(call.Call.Invocation)));
+
+    /// <summary>触发类初始化的显式调用。已经初始化过时它什么也不做；被调方法入口的初始化也常常正是它。</summary>
+    public static bool InitializesClass(ManagedInvocation invocation) => invocation is { Receiver: null, Arguments.Count: 1, Method.Method: { Name: "RunClassConstructor", Owner.FullName: "System.Runtime.CompilerServices.RuntimeHelpers" } };
 
     /// <summary>方法体中可能产生事件的微指令数，展开的调用按被调方法的算：无环方法体每条路径上的事件数不超过它。</summary>
     /// <param name="opened">模板里对它的真实调用也能展开的方法（<see cref="Joint.Opened"/>）。只增不减，缓存以个数为版本。</param>
@@ -617,7 +620,7 @@ internal sealed class Program
             AddressOp address => Static(address.Place),
             StoreOp { Place.Root: RootKind.Cell } => null,
             StoreOp store => Static(store.Place) ?? false,
-            CallOp { Call.Invocation: { Receiver: null, Method.Method: { Name: "RunClassConstructor", Owner.FullName: "System.Runtime.CompilerServices.RuntimeHelpers" }, Arguments: [TypeHandleValue { Target: var target }] } } => Owns(target),
+            CallOp { Call.Invocation: { Arguments: [TypeHandleValue { Target: var target }] } initialization } when InitializesClass(initialization) => Owns(target),
             CallOp call => Calls(Target(call.Call.Invocation)),
             ValueEventOp { Node: StaticCallValue call } => Calls(call.Method),
             ValueEventOp { Node: BoxValue box } => Owns(box.Boxed) && ClassInitialization.TriggersOnBox(owner),

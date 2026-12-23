@@ -999,10 +999,7 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
                 case CallOp call:
                     {
                         var invocation = call.Call.Invocation;
-                        if (invocation.Receiver is null
-                            && invocation.Method.Method.Owner.FullName == "System.Runtime.CompilerServices.RuntimeHelpers"
-                            && invocation.Method.Method.Name == "RunClassConstructor"
-                            && call.Arguments.Length == 1
+                        if (Program.InitializesClass(invocation)
                             && Temp(frame, call.Arguments[0]) is { Kind: TermKind.Atom, Atom: AtomKind.Token, Key: TypeHandleValue { Target: DefinitionRef targetType } })
                         {
                             if (!targetType.Definition.Methods.Any(m => m.Name == ".cctor") || side.Initialized.Contains(targetType))

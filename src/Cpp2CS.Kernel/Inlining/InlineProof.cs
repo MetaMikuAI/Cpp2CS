@@ -141,7 +141,7 @@ internal sealed class InlineProof
     /// 每项待证内容（访问与构造）分得同样的步数，方法至少有 MethodSteps。用尽后不再尝试，剩下的待证内容记为预算用尽。
     /// 按步数而非时间计，结果可复现。
     /// </summary>
-    private const long MethodSteps = 1_000_000;
+    private const long MethodSteps = 1_500_000;
     private const long ItemSteps = 30_000;
     private const string Exhausted = "内联证明的步数预算用尽";
     private long spent;
@@ -161,16 +161,20 @@ internal sealed class InlineProof
         Func<ManagedBody, bool>? useful = null, (ulong Block, int Index)? site = null)
     {
         var key = (candidate.Method, candidate.Kind, candidate.Constructed?.Variable, block, index, candidate.Exact, site);
-        if (!ReferenceEquals(memoBody, program.Body)) { memo.Clear(); memoBody = program.Body; }
-        if (memo.TryGetValue(key, out var known)) return known with { Steps = 0 };
+        var at = facts.At(block, index);
+        if (memo.TryGetValue(key, out var known) && (ReferenceEquals(known.Body, program.Body) || Holds(known))) return known.Outcome with { Steps = 0 };
         var outcome = prover.Prove(program, facts, block, index, candidate, anchor, useful);
         spent += outcome.Steps;
-        return memo[key] = outcome;
+        memo[key] = new(program.Body, outcome, at, outcome.Visited?.Select(v => (v, program.Blocks[v])).ToArray());
+        return outcome;
+
+        // 方法体改过之后：两侧还没有走到模板返回就对不上的尝试，只看起点的事实和走过的块，这些没有变时结局也不变。
+        bool Holds(Attempted earlier) => earlier.Visited is { } visited && earlier.Facts.Same(at) && visited.All(v => program.Blocks.TryGetValue(v.Address, out var now) && ReferenceEquals(now, v.Block));
     }
 
     private IReadOnlyList<MethodRef> witnesses = [];
-    private ManagedBody? memoBody;
-    private readonly Dictionary<(MethodRef, ReplacementKind, Variable?, ulong, int, bool, (ulong, int)?), RegionProver.Outcome> memo = [];
+    private sealed record Attempted(ManagedBody Body, RegionProver.Outcome Outcome, EntryFacts.State Facts, (ulong Address, ManagedBlock Block)[]? Visited);
+    private readonly Dictionary<(MethodRef, ReplacementKind, Variable?, ulong, int, bool, (ulong, int)?), Attempted> memo = [];
 
     // ---- 入口 ----
 
@@ -553,6 +557,11 @@ internal sealed class InlineProof
         return (program, facts);
     }
 
+    /// <summary>方法体里有没有写这个字段的地方：对它的写入，或按叶子拼出的值。</summary>
+    private static bool Writes(ManagedBody body, FieldRef field) => body.Blocks.SelectMany(b => b.Statements).Any(s =>
+        s is ManagedStore { Target: var target } && ManagedValues.Walk(target).Any(v => FieldAccessor.FieldOf(v) is { } f && f.Field == field.Field)
+        || ManagedValues.Of(s).Concat(ManagedValues.CopiedValues(s)).SelectMany(ManagedValues.Walk).Any(v => v is ComposedValue composed && composed.Leaves.Any(l => l.Path.Any(f => f.Field == field.Field))));
+
     /// <summary>锚点上覆盖最多的替换；没有待证访问减少的替换时记下失败原因（次级替换仍返回，由调用者决定是否采纳）。</summary>
     private Replacement? Inline(ManagedBody body, Anchor anchor)
     {
@@ -587,10 +596,15 @@ internal sealed class InlineProof
             ? CallCandidates(pendingCall.Invocation.Method, pendingCall.Invocation.Receiver?.Type)
             : createdAccess is not null ? CreatedCandidates(createdAccess).ToArray()
             : composedAccess is not null ? ComposedCandidates(composedAccess) : Candidates(field!, receiver!);
+        // 值类型的构造函数写它的全部字段：方法体里没有写这个字段的地方时，读取不会来自它。
+        if (field is { Field.IsStatic: false } && !anchor.Pending.Write && candidates.Any(c => c.Method.Method.Name == ".ctor") && !Writes(body, field))
+            candidates = candidates.Where(c => c.Method.Method.Name != ".ctor").ToArray();
         var label = anchor.Call is { } labelled ? $"调用 {labelled.Invocation.Method.Method.Name}"
             : createdAccess is not null ? $"构造 {createdAccess.Constructor.DeclaringType}"
             : composedAccess is not null ? $"构造 {composedAccess.StructType}" : field!.Field.Name;
         if (InlineTrace.For(caller.Method)) InlineTrace.Write($"  锚点 {label}@0x{anchor.Block:x}:{anchor.Index} 候选 {candidates.Count}：{string.Join("，", candidates.Take(12).Select(c => $"{c.Method.Method.Owner.Name}.{c.Method.Method.Name}"))}");
+        // 一处最多用掉剩下步数的四分之一：候选多、模板大的类型里，前几处用光之后，后面连最小的包装也没有步数去试。
+        var share = spent + Math.Max(ItemSteps, (budget - spent) / 4);
         // 只由元数据槽见证的候选放在最后，其他来源已有减少待证访问的替换时不再试。它们要全部试完：同一处有几个都成立时分不出是哪一个。
         var plain = best;
         var proven = new List<(MethodRef Method, (int, int, int) Key)>();
@@ -609,7 +623,7 @@ internal sealed class InlineProof
         }
         foreach (var (method, template, exact) in candidates.Select(c => (c.Method, c.Template, false)).Concat(Witnessed().Select(c => (c.Method, c.Template, true))))
         {
-            if (Spent) { reasons.Add((Exhausted, int.MaxValue)); break; }
+            if (Spent || !exact && spent >= share) { reasons.Add((Exhausted, int.MaxValue)); if (Spent) break; continue; }
             var used = spent;
             var candidateReceiver = anchor.Call is null ? (composedAccess is not null ? null : createdAccess is not null ? method.Method.IsStatic || method.Method.Owner.IsValueType && method.Method.Name == ".ctor" ? null : method.DeclaringType : receiver)
                 : method.Method.IsStatic ? null : AnchorReceiverType(anchor.Call, method);
@@ -657,7 +671,7 @@ internal sealed class InlineProof
                 if (!silent && program.FirstEventsImpossible(block, index, op => Matchable(op, calls))) { impossible++; continue; }
                 // 调用会触发声明类型的初始化时，原代码从起点开始就要有这次初始化：起点处已初始化，或第一个有副作用的操作自己触发。
                 if (!evidence.Settled(method, program, facts, block, index)) { uninitialized++; continue; }
-                if (Spent) break;
+                if (Spent || !exact && spent >= share) break;
                 if (InlineTrace.For(caller.Method) && traced.Add((body, block, index)))
                 {
                     var at = facts.At(block, index);
@@ -739,7 +753,7 @@ internal sealed class InlineProof
         bool In(MethodRef method) => calls.Any(m => m.Equals(method) || Joint.SharedCode(m, method));
         return op switch
         {
-            CallOp call => call.Call.Inlined || call.Call.Invocation.Virtual && call.Call.Invocation.Method.Method.IsOverridable || In(call.Call.Invocation.Method),
+            CallOp call => call.Call.Inlined || Program.InitializesClass(call.Call.Invocation) || call.Call.Invocation.Virtual && call.Call.Invocation.Method.Method.IsOverridable || In(call.Call.Invocation.Method),
             ValueEventOp { Node: StaticCallValue value } => value.Inlined || In(value.Method),
             ValueEventOp { Node: NewObjectValue created } => created.Transparent || In(created.Constructor),
             _ => true,
@@ -747,7 +761,7 @@ internal sealed class InlineProof
     }
 
     private static bool Possible(ManagedStatement statement, HashSet<MethodRef> calls) =>
-        statement is not ManagedCall { Inlined: false } call || call.Invocation.Virtual && call.Invocation.Method.Method.IsOverridable
+        statement is not ManagedCall { Inlined: false } call || Program.InitializesClass(call.Invocation) || call.Invocation.Virtual && call.Invocation.Method.Method.IsOverridable
         || calls.Any(m => m.Equals(call.Invocation.Method) || Joint.SharedCode(m, call.Invocation.Method)) || MathFunctions.Operation(call.Invocation.Method) is not null;
 
     private readonly Dictionary<(FieldRef, TypeRef?), IReadOnlyList<(MethodRef, Program)>> candidates = [];

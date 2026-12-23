@@ -43,6 +43,14 @@ internal sealed class EntryFacts
             return copy;
         }
 
+        public bool Same(State other)
+        {
+            static bool Equal<K, V>(Dictionary<K, V> x, Dictionary<K, V> y) where K : notnull => x.Count == y.Count && x.All(p => y.TryGetValue(p.Key, out var v) && Equals(p.Value, v));
+            return ReferenceEquals(this, other) || Detached == other.Detached && NonNull.SetEquals(other.NonNull) && NonNullArgs.SetEquals(other.NonNullArgs)
+                && Escaped.SetEquals(other.Escaped) && EscapedArgs.SetEquals(other.EscapedArgs) && Initialized.SetEquals(other.Initialized)
+                && Equal(Vars, other.Vars) && Equal(Literals, other.Literals) && Equal(Known, other.Known);
+        }
+
         /// <summary>v 等于位置 e 此刻的内容：v 的定义就是 e，或 e 已知存着与 v 相同的值。</summary>
         private bool Holds(Variable variable, ManagedValue location) =>
             Vars.TryGetValue(variable, out var defined) && (defined.Equals(location) || Known.TryGetValue(location, out var content) && content.Equals(defined));
@@ -424,9 +432,7 @@ internal sealed class EntryFacts
         if (statement is ManagedCall { Invocation: { Receiver: null, Method: var method, Arguments: var args } })
         {
             if (method.DeclaringType is DefinitionRef type && PreciseInit(type.Definition)) facts.Initialized.Add(type);
-            if (method.Method.Owner.FullName == "System.Runtime.CompilerServices.RuntimeHelpers"
-                && method.Method.Name == "RunClassConstructor"
-                && args.Count == 1)
+            if (Program.InitializesClass(((ManagedCall)statement).Invocation))
             {
                 var arg = args[0] is LocalValue lv && facts.Vars.TryGetValue(lv.Variable, out var def) ? def : args[0];
                 if (arg is TypeHandleValue { Target: DefinitionRef initializedType }) facts.Initialized.Add(initializedType);

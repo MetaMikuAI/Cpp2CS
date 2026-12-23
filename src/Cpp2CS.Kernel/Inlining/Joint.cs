@@ -85,13 +85,15 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     /// <summary>入口的路径条件个数：入口事实不参与对齐，只有共同执行中两侧加入的文字参与。</summary>
     private int entryLiterals;
 
+    private const int MaxFailures = 12;
+
     public List<PathOutcome> Run(JointPath start, bool stopAtFailure)
     {
         entryLiterals = start.Phi.Count;
         var outcomes = new List<PathOutcome>();
         var stack = new Stack<JointPath>();
         stack.Push(start);
-        var explored = 0;
+        var (explored, failures) = (0, 0);
         while (stack.TryPop(out var path))
         {
             if (++explored > PathBudget)
@@ -114,8 +116,9 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
             }
             if (outcome is null) continue;
             outcomes.Add(outcome);
+            // 发现：条件里还有形参的路径，绑定确定之后可能并不存在，先走别的；对不上的路径已经很多时，不会是同一段代码。
             if (stopAtFailure && !outcome.Success
-                && !(mode == JointMode.Discovery && outcome.Path.Phi.Skip(entryLiterals).Any(l => l.HasFormal)))
+                && (mode != JointMode.Discovery || ++failures >= MaxFailures || !outcome.Path.Phi.Skip(entryLiterals).Any(l => l.HasFormal)))
                 break;
         }
         if (mode == JointMode.Discovery)

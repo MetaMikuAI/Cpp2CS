@@ -108,6 +108,8 @@ internal static partial class InlineRulesChecks
         Access_KnownCast(check);
         Access_WrittenBeforeBinding(check);
         Access_StorageAfterBinding(check);
+        Access_InitializedBetweenEvents(check);
+        Access_SameFacts(check);
         Access_LoopCondition(check);
         Access_SmallerPieceFoldedFirst(check);
         Access_FactsFromFoldedCall(check);
@@ -662,6 +664,47 @@ internal static partial class InlineRulesChecks
         check.True(Read(argument) is null, "存储：形参没有绑定，可能写的是这个对象，内容说不清");
         check.True(solver.Unify(formal, argument) && Read(argument) is { IsConstant: true, Bits: 7 }, "存储：形参绑定之后，写过的就是这个对象的字段");
         check.True(Read(other) is null, "存储：另一个对象可能与它是同一个，内容说不清");
+    }
+
+    /// <summary>
+    /// 被调方法的两次调用之间，调用方多一次类初始化：类型在前面已经初始化过，它什么也不做，起点要能越过它往回找。还没有初始化过的类型不行。
+    /// </summary>
+    private static void Access_InitializedBetweenEvents(Assertions check)
+    {
+        foreach (var before in new[] { true, false })
+        {
+            var f = new Lab();
+            var target = f.Class("Target");
+            f.E.AddMethod(target, ".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.RTSpecialName, f.E.Void);
+            var core = f.Hidden(f.Pool, "Core", f.E.Void);
+            var leave = f.Method(f.Pool, "Leave", f.E.Void);
+            ManagedStatement Initialize(ulong at) => new ManagedCall(at, new ManagedInvocation(Env.Ref(f.E.RunCctor), null, [new TypeHandleValue(Env.Ref(target), f.E.Types.RuntimeTypeHandle, 64)], false), null);
+            var caller = f.Caller(f.E.Void);
+            var result = f.Fold(caller, f.One(caller, [.. before ? new[] { Initialize(0x10) } : [], f.Call(0x11, f.Look, null, null), Initialize(0x12), f.Secret(0x13, core, null, null), new ManagedReturn(0x14, null)]),
+                (leave, f.One(leave, f.Call(1, f.Look, null, null), f.Call(2, core, null, null), new ManagedReturn(3, null))));
+            check.Equal(before, Lab.Found(result, leave) is not null, before ? "访问权限：已经做过的类初始化不妨碍折回" : "访问权限：中间真的初始化了一个类型");
+        }
+    }
+
+    /// <summary>对不上的尝试在起点的事实相同时不必重试：哪一种事实不同都要重试。</summary>
+    private static void Access_SameFacts(Assertions check)
+    {
+        var f = new Lab();
+        var (one, two) = (f.Local(1, f.E.Int32), f.Local(2, f.E.Int32));
+        var changes = new (string Name, Action<EntryFacts.State> Change)[]
+        {
+            ("局部的定义", s => s.Vars[one.Variable] = f.Int(1)), ("位置的内容", s => s.Known[one] = two), ("判断过的条件", s => s.Literals[one] = true), ("非空的局部", s => s.NonNull.Add(one.Variable)),
+            ("非空的实参", s => s.NonNullArgs.Add(0)), ("交出过的局部", s => s.Escaped.Add(one.Variable)), ("交出过的实参", s => s.EscapedArgs.Add(0)), ("初始化过的类型", s => s.Initialized.Add(f.Object)), ("事实作废", s => s.Detached = true),
+        };
+        foreach (var (name, change) in changes)
+        {
+            var (x, y) = (new EntryFacts.State(), new EntryFacts.State());
+            change(x);
+            check.True(!x.Same(y) && !y.Same(x) && x.Copy().Same(x), $"事实比较：{name}");
+        }
+        var (left, right) = (new EntryFacts.State(), new EntryFacts.State());
+        (left.Vars[one.Variable], right.Vars[one.Variable]) = (f.Int(1), f.Int(2));
+        check.True(!left.Same(right), "事实比较：同一个局部的定义不同");
     }
 
     /// <summary>连加的次序：编译器按各处的情形重排，单独编译与内联出来的不同。逐项对应，少一项、多一项都不行；减法与浮点不能重排。</summary>

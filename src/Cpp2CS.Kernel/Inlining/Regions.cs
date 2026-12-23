@@ -54,6 +54,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         public string Profile { get; init; } = "";
         /// <summary>各方案的结果（诊断）。</summary>
         public ImmutableList<string> Plans { get; init; } = [];
+        /// <summary>发现阶段就失败时走过的调用方的块：失败只由它们与起点的事实决定。走到了出口的为 null，那时还看后面用到什么。</summary>
+        public IReadOnlySet<ulong>? Visited { get; init; }
         /// <summary>区域里走到的返回路径比模板的少：模板的一些判断在起点之前已经做过，更早的起点可以把那些判断也包括进来。</summary>
         public bool Decided { get; init; }
         /// <summary>按方法入口到这里已知的事实，这里根本走不到。</summary>
@@ -272,6 +274,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         /// 内联之后内存里没有这个值，形参找不到对应的位置；它的各叶子作为未知量由共同执行解出。
         /// </summary>
         public IReadOnlyDictionary<int, LocalValue> Inputs { get; init; } = new Dictionary<int, LocalValue>();
+        /// <summary>发现时走过的调用方的块。</summary>
+        public HashSet<ulong> Visited { get; } = [];
         /// <summary>见 <see cref="Joint.Strict"/>。</summary>
         public bool Strict { get; init; }
         /// <summary>各个 Inputs 局部交出时的内容，用形参的叶子表示。</summary>
@@ -399,6 +403,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             // 第一条失败路径就足以推出缩窄；其余路径在重试中再走。
             outcomes = joint.Run(path, true);
             guessed |= joint.Guessed;
+            attempt.Visited.UnionWith(outcomes.SelectMany(o => o.Path.B.Trace).Select(p => p.Block));
             if (unsettled is not null)
                 outcomes = outcomes.Select(o => o.Failure is { } f && f.StartsWith("联合路径超过预算", StringComparison.Ordinal) ? o with { Failure = $"{f}（模板返回时没有出口：{unsettled}）" } : o).ToList();
             var unproved = outcomes.Where(o => !o.Success).ToArray();
@@ -986,7 +991,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
 
     /// <summary>换一种假设再试过：成立的、走得更远的那次作为结果，步数算在一起；另一次的结局留作诊断。</summary>
     private static Outcome Better(Outcome first, Outcome second, string how) => second.Body is not null || second.Progress > first.Progress
-        ? second with { Steps = first.Steps + second.Steps } : first with { Steps = first.Steps + second.Steps, Plans = first.Plans.Add($"{how}再试：{second.Failure}") };
+        ? second with { Steps = first.Steps + second.Steps } : first with { Steps = first.Steps + second.Steps, Visited = first.Visited is { } one && second.Visited is { } two ? one.Union(two).ToHashSet() : null, Plans = first.Plans.Add($"{how}再试：{second.Failure}") };
 
     /// <summary>
     /// 没有绑定到调用方位置的引用形参与值类型的接收者：序号（接收者为 -1）、被引用的类型，以及调用之前要不要先写好内容。
@@ -1041,7 +1046,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         var outcomes = Discover(attempt, out var failure, out var failed, out guessed);
         discovered = exited = clock.ElapsedMilliseconds;
         if (outcomes is null && outputs.Count + inputs.Count == 0) missing = MissingStorage(attempt, failed);
-        if (outcomes is null) return Done(new(null, failure ?? "比对失败", 0, ""));
+        if (outcomes is null) return Done(new(null, failure ?? "比对失败", 0, "") { Visited = attempt.Visited });
         notes.Add($"绑定 {string.Join("，", attempt.Formals.Select((f, i) => $"{(i == 0 ? "this" : (i - 1).ToString())}={solver.Apply(f)}"))}");
         var progress = outcomes.Count == 0 ? 0 : outcomes.Max(o => o.Path.B.Trace.Count);
         var returning = outcomes.Where(o => o.Path.A.Stop?.Kind == StopKind.Return).ToArray();
