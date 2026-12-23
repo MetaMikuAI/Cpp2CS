@@ -245,7 +245,8 @@ internal sealed class MemoryPromotion
             }
             // 数组后面紧跟着自己的计数时，下标取自那个计数槽，数组止于它。读与写各有各的判据，由帧模型给出。
             var end = place is { Open: true, Space.Kind: LocalKind.Frame } ? bound?.Invoke(frame ??= new(function, new CallMemoryEffects(shapes, abi, settled: true)), place.Offset) : null;
-            openAccesses.Add((place.Open ? place : place with { Above = true }, end, Math.Max(1, size), reason));
+            // 范围未知的访问总是向上延伸，下标是减去的也一样。
+            openAccesses.Add((size > 0 ? place : place with { Above = true }, end, Math.Max(1, size), reason));
         }
     }
 
