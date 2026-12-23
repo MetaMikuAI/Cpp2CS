@@ -405,6 +405,58 @@ internal static class InterfaceDispatchChecks
         return new(function, changed, extra);
     }
 
+    /// <summary>
+    /// 接连两次分派，返回折叠了几次。前一次之后合流一个寄存器：命中一臂是读出来的值，查找一臂是入参 <see cref="Index"/>；
+    /// 后一次的命中一臂把它当实参，查找一臂传 second。
+    /// </summary>
+    private static int Twice(ProgramFacts facts, Variable second)
+    {
+        var (layout, registers, result) = (facts.RuntimeLayout, facts.Abi.Convention.IntegerArguments, facts.Abi.Convention.IntegerResults[0]);
+        var next = 0;
+        var blocks = new List<Block>();
+        Variable Fresh() => new(Storage.Temp(500 + next++), 1);
+        Block Make(ulong start)
+        {
+            var block = new Block(start) { End = start + 0x10 };
+            blocks.Add(block);
+            return block;
+        }
+        // 从 head 起分派一次，两臂合流到返回的块。
+        Block Dispatch(Block head, ulong at, Variable fastIndex, Variable slowIndex, Variable? merged)
+        {
+            var (scan, step, hit, slow, merge) = (Make(at + 0x10), Make(at + 0x20), Make(at + 0x30), Make(at + 0x40), Make(at + 0x50));
+            var (klass, count, table, i, following, entry, offset, near) = (Fresh(), Fresh(), Fresh(), Fresh(), Fresh(), Fresh(), Fresh(), Fresh());
+            head.Statements.AddRange([new Define(at, klass, Word(new Use(Receiver, 64))), new Define(at, count, new Ir.Convert(ConvKind.ZeroExtend, new Load(Add(new Use(klass, 64), Expr.C(0x12a, 64)), 16), 64)),
+                new Define(at, table, Word(Add(new Use(klass, 64), Expr.C((ulong)layout.ClassInterfaceOffsets, 64)))), new Branch(at + 8, new Compare(Cond.Eq, new Use(count, 64), Expr.C(0, 64)), slow.Start, scan.Start)]);
+            scan.Statements.AddRange([new Phi(scan.Start, i, [new Variable(Storage.Temp(499), 0), following]), new Define(scan.Start, entry, Add(new Use(table, 64), Times16("shift", new Use(i, 64)))),
+                new Branch(scan.Start + 8, new Compare(Cond.Eq, Word(new Use(entry, 64)), new Symbol(SymbolKind.Class, Wanted)), hit.Start, step.Start)]);
+            step.Statements.AddRange([new Define(step.Start, following, Add(new Use(i, 64), Expr.C(1, 64))), new Branch(step.Start + 8, new Compare(Cond.Ult, new Use(following, 64), new Use(count, 64)), scan.Start, slow.Start)]);
+            Expr Data(int extra) => Add(Add(new Use(klass, 64), Times16("shift", new Use(offset, 64))), Expr.C((ulong)(layout.VtableMethodPointer(0) + extra), 64));
+            Call Through(ulong address, Expr target, Variable index, Expr info, int version) => new(address, CallKind.Indirect, target)
+            {
+                Arguments = [new Use(Receiver, 64), new Use(index, 64), info], Sources = [registers[0], registers[1], registers[2]], Results = [result], Defines = [new Variable(result, version)],
+            };
+            hit.Statements.AddRange([new Define(hit.Start, offset, new Ir.Convert(ConvKind.SignExtend, new Load(Add(new Use(entry, 64), Expr.C(8, 64)), 32), 64)),
+                Through(hit.Start + 4, Word(Data(0)), fastIndex, Word(Data(layout.VirtualInvokeDataMethod)), next + 100), new Define(hit.Start + 6, near, Word(Add(new Use(Other, 64), Expr.C(8, 64)))), new Jump(hit.Start + 8, merge.Start)]);
+            var data = new Variable(result, next + 200);
+            slow.Statements.AddRange([new Call(slow.Start, CallKind.Direct, Expr.C(Lookup, 64))
+            {
+                Arguments = [new Use(Receiver, 64), new Symbol(SymbolKind.Class, Wanted), Expr.C(0, 32)], Sources = [registers[0], registers[1], registers[2]], Results = [result], Defines = [data],
+            }, Through(slow.Start + 4, Word(new Use(data, 64)), slowIndex, Word(Add(new Use(data, 64), Expr.C((ulong)layout.VirtualInvokeDataMethod, 64))), next + 300), new Jump(slow.Start + 8, merge.Start)]);
+            foreach (var (from, to) in new[] { (head, slow), (head, scan), (scan, hit), (scan, step), (step, scan), (step, slow), (slow, merge), (hit, merge) }) MachineFunction.AddEdge(from, to);
+            if (merged is not null) merge.Statements.Add(new Phi(merge.Start, merged, [Index, near]));
+            return merge;
+        }
+        var carried = new Variable(Storage.Gpr(24), 41);
+        var first = Make(0);
+        var last = Dispatch(Dispatch(first, 0, Index, Index, carried), 0x100, carried, second, null);
+        last.Statements.Add(new Return(last.Start));
+        var function = new MachineFunction { Entry = 0, Range = new(0, 0x200, CodeRegion.Managed, default), Blocks = blocks };
+        function.Renumber();
+        new IdiomState(new IdiomRewriter(facts), function).InterfaceDispatch();
+        return function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Count(c => c.Op?.Kind == OpKind.InterfaceInvokeData);
+    }
+
     public static void Run(Assertions check)
     {
         foreach (var win64 in new[] { false, true })
@@ -428,6 +480,9 @@ internal static class InterfaceDispatchChecks
 
             foreach (var scale in new[] { "shift", "double-by-8", "double-shift-3", "by-8-twice", "by-16" })
                 Joined(new() { Scale = scale }, $"偏移乘 16 的写法 {scale}");
+            // 前一次分派折掉之后，合流值只剩一个来源；后一次的实参对不对得上，要按化简之后的值判断。
+            check.True(Twice(facts, second: Index) == 2, $"接连两次分派都折叠 {platform}");
+            check.True(Twice(facts, second: OtherIndex) == 1, $"反例：后一次分派的实参经前一次的合流值传来，化简后与查找一臂不同 {platform}");
             Joined(new() { HitJump = false }, "命中臂的跳转另成一块");
             Joined(new() { SlowJump = true }, "慢臂的调用之后跟着跳转");
             Joined(new() { Slot = 3, HitSlot = 3 }, "非零槽号加在常量里");

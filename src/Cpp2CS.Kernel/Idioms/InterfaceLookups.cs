@@ -24,8 +24,8 @@ internal static class InterfaceLookups
     private static bool Round(IdiomState state)
     {
         var refused = new List<(ulong Address, string Reason)>();
-        var changed = false;
         Dominators? dominators = null;
+        Unsettled? unsettled = null;
         foreach (var lookup in state.function.Blocks.ToArray())
         {
             // 前面折掉的扫描里的块已经走不到。
@@ -34,7 +34,7 @@ internal static class InterfaceLookups
                 || state.owner.HelperOf(call)?.Kind != HelperKind.InterfaceLookup || state.strayLookups.Contains(result) || state.defs.Full(call.Arguments[2]) is not Const slot || state.defs.Reads(call.Arguments[2]).Count > 0
                 || !lookup.Statements.TakeWhile(s => !ReferenceEquals(s, call)).All(Silent)) continue;
             var (receiver, iface) = (state.defs.Full(call.Arguments[0]), state.defs.Full(call.Arguments[1]));
-            if (Skip(state, lookup, call, receiver, iface, result, (int)slot.Value, dominators ??= Dominators.Compute(state.function), settled: !changed) is { } reason)
+            if (Skip(state, lookup, call, receiver, iface, result, (int)slot.Value, dominators ??= Dominators.Compute(state.function), ref unsettled) is { } reason)
             {
                 refused.Add((call.Address, reason));
                 continue;
@@ -48,9 +48,10 @@ internal static class InterfaceLookups
             state.Result.Hit(Template.InterfaceDispatch);
             // 走不到的块要先去掉，支配关系才能重新计算。
             state.function.Renumber();
-            (dominators, changed) = (null, true);
+            unsettled!.Folded(lookup);
+            dominators = null;
         }
-        if (changed)
+        if (unsettled is not null)
         {
             state.Cleanup();
             return true;
@@ -59,8 +60,8 @@ internal static class InterfaceLookups
         return false;
     }
 
-    /// <summary>跳过查找之前的扫描；不成立时给出原因。settled 表示这一轮还没有折过别的，展开用的定义都是最新的。</summary>
-    private static string? Skip(IdiomState state, Block lookup, Call call, Expr receiver, Expr iface, Variable result, int slot, Dominators dominators, bool settled)
+    /// <summary>跳过查找之前的扫描；不成立时给出原因。unsettled 不为 null 表示这一轮折过别的，还没有清理。</summary>
+    private static string? Skip(IdiomState state, Block lookup, Call call, Expr receiver, Expr iface, Variable result, int slot, Dominators dominators, ref Unsettled? unsettled)
     {
         // 不走命中的边时一定到达查找的块：从查找往回收集没有效果的块，再去掉另有出口的。扫描的开头可以在做完别的事的块里。
         var hits = new Dictionary<Block, Block>();
@@ -93,9 +94,10 @@ internal static class InterfaceLookups
             if (block != head && scan.Contains(block) && dominators.Dominates(head.Index, block.Index) && between.Add(block)) foreach (var next in block.NormalSuccessors) pending.Push(next);
         scan = between;
         if (hits.Keys.Any(b => b != head && !scan.Contains(b))) return "扫描的中途有别的效果";
+        if (unsettled?.Concerns([.. scan.SelectMany(b => b.Statements), branch], hits.Values, lookup) == true) return "牵涉到这一轮别处的折叠，清理之后再判";
         if (hits.Select(h => Strays(state, h.Key, h.Value, lookup, receiver, result, slot)).FirstOrDefault(r => r is not null) is { } stray)
         {
-            if (settled) state.strayLookups.Add(result);
+            state.strayLookups.Add(result);
             return stray;
         }
         if (hits.Any(h => CompleteArm.Contradicts(state, h.Key, h.Value, lookup, lookup.Statements.IndexOf(call) + 1))) return "命中一臂与查找一臂的写入、调用或常量不同";
@@ -145,6 +147,7 @@ internal static class InterfaceLookups
             else return "扫描的几个出口带来不同的值";
         }
 
+        unsettled ??= new(state.function);
         for (var edge = head.NormalSuccessors.Count() - 1; edge >= 0; edge--) MachineFunction.RemoveEdgeAt(head, edge);
         head.Statements.RemoveAt(head.Statements.Count - 1);
         head.Statements.AddRange(moved);
@@ -194,6 +197,82 @@ internal static class InterfaceLookups
             (previous, block) = (block, next);
         }
         return null;
+    }
+
+    /// <summary>
+    /// 折过一处、还没有清理时，清理之后会变的变量：少了入边的合流值，读函数自己帧的值（之前的存入可能因此能转发过来），以及由它们算出来的。
+    /// 命中一臂与查找一臂对不对得上，是算得出来才拒绝；牵涉到这些变量时现在算不出来，不等于没有矛盾。
+    /// </summary>
+    private sealed class Unsettled
+    {
+        private readonly MachineFunction function;
+        private readonly Dictionary<Variable, int> edges = [];
+        private readonly Dictionary<Variable, List<Variable>> users = [];
+        private readonly HashSet<Variable> changing = [];
+
+        /// <summary>在这一轮第一次改动之前建立。</summary>
+        public Unsettled(MachineFunction function)
+        {
+            this.function = function;
+            var fromFrame = new List<Variable>();
+            void Add(Variable target, Expr value)
+            {
+                foreach (var use in ExprMap.Walk(value).OfType<Use>()) Users(use.Variable).Add(target);
+                if (ReadsFrame(value)) fromFrame.Add(target);
+            }
+            foreach (var (_, define) in function.Dead) Add(define.Target, define.Value);
+            foreach (var statement in function.Blocks.SelectMany(b => b.Statements))
+                if (statement is Define define) Add(define.Target, define.Value);
+                else if (statement is Call { Op.Kind: OpKind.InitClass, Arguments: [var subject], Defines: [{ } initialized] }) Add(initialized, subject);
+                else if (statement is Phi phi)
+                {
+                    edges[phi.Target] = phi.Sources.Length;
+                    foreach (var source in phi.Sources) Users(source).Add(phi.Target);
+                }
+            fromFrame.ForEach(Mark);
+        }
+
+        /// <summary>lookup 之前的扫描已经折掉，走不到的块也去掉了。</summary>
+        public void Folded(Block lookup)
+        {
+            foreach (var block in function.Blocks)
+                foreach (var phi in block.Statements.OfType<Phi>())
+                    if (block == lookup || edges.GetValueOrDefault(phi.Target) != phi.Sources.Length) Mark(phi.Target);
+        }
+
+        /// <summary>扫描、两臂直到汇合为止，有没有用到会变的变量；没有走到汇合的，清理掉没有作用的分支之后可能走得更远。</summary>
+        public bool Concerns(IEnumerable<Stmt> scan, IEnumerable<Block> hits, Block lookup)
+        {
+            var complete = Line(lookup);
+            return Touched(scan) || hits.Any(hit =>
+            {
+                var skipped = Line(hit);
+                var join = skipped.FirstOrDefault(complete.Contains);
+                if (join is null && !(Ends(skipped) && Ends(complete))) return true;
+                return new[] { skipped, complete }.Any(line => line.TakeWhile(b => b != join).Any(b => Touched(b.Statements))) || join is not null && Touched(join.Statements.OfType<Phi>());
+            });
+            static bool Ends(List<Block> line) => !line[^1].NormalSuccessors.Any();
+        }
+
+        private static List<Block> Line(Block from)
+        {
+            var line = new List<Block>();
+            for (var block = from; block is not null && !line.Contains(block); block = block.NormalSuccessors.ToArray() is [var next] ? next : null) line.Add(block);
+            return line;
+        }
+
+        private bool Touched(IEnumerable<Stmt> statements) => statements.Any(s => s is Phi phi ? changing.Contains(phi.Target) || phi.Sources.Any(changing.Contains)
+            : ExprMap.Operands(s).Any(o => ReadsFrame(o) || ExprMap.Walk(o).Any(e => e is Use use && changing.Contains(use.Variable))));
+
+        private static bool ReadsFrame(Expr value) => ExprMap.Walk(value).Any(e => e is Load load && ExprMap.Walk(load.Address).Any(a => a is FrameAddress));
+
+        private List<Variable> Users(Variable variable) => users.TryGetValue(variable, out var known) ? known : users[variable] = [];
+
+        private void Mark(Variable variable)
+        {
+            for (var pending = new Stack<Variable>([variable]); pending.TryPop(out var next);)
+                if (changing.Add(next)) foreach (var user in Users(next)) pending.Push(user);
+        }
     }
 
     private static bool Silent(Stmt statement) => statement is Phi or Nop or Jump or Branch || statement is Define define && !ExprMap.Walk(define.Value).Any(e => e is Intrinsic);
