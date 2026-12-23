@@ -111,6 +111,7 @@ internal static class ContractChecks
         ConditionalAddressChecks.Run(check);
         FloatSignBitChecks.Run(check);
         ScalarJoinChecks.Run(check);
+        SharedEntryChecks.Run(check);
         return check.Finish("平台合同");
     }
 

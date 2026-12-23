@@ -133,7 +133,8 @@ internal static class IdiomPipeline
     /// <summary>函数自身的托管身份与隐藏 MethodInfo 所在的寄存器。</summary>
     internal static void IdentifySelf(IdiomState state)
     {
-        if (state.facts.EntriesAt(state.function.Entry).FirstOrDefault(e => e.Method is not null && e.Kind is EntryKind.Method or EntryKind.GenericMethod) is { Method: { } method })
+        var registered = state.facts.EntriesAt(state.function.Entry).Where(e => e.Method is not null && e.Kind is EntryKind.Method or EntryKind.GenericMethod).Select(e => e.Method!);
+        if ((registered.FirstOrDefault(m => m.Method == state.subject?.Method) ?? registered.FirstOrDefault()) is { } method)
         {
             state.self = method;
             state.selfMethodInfo = state.owner.abi.Classify(method, out _)?.MethodInfo?.Register;
