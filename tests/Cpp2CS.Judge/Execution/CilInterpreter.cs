@@ -703,7 +703,8 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                     MethodRef callee;
                     if (constrainedTo is { } thisType) callee = Constrained(side, thisType, target, values);
                     else callee = instruction.OpCode.Code == Code.Callvirt && target.Method.IsVirtual ? Dispatch(side, values[0].Bits, target) : target;
-                    var initTarget = constrainedTo is not null ? callee : target;
+                    // 约束到值类型时直接调用它的实现；约束到引用类型只是先解引用，仍是虚调用，对象可能是装箱的值，分派不触发它的类初始化。
+                    var initTarget = constrainedTo is { } direct && !ManagedTypes.IsReferenceType(direct) ? callee : target;
                     if (ClassInitialization.TriggersOnCall(initTarget, tested, index.Facts.Model.Il2CppVersion))
                         side.RunClassConstructor(initTarget.DeclaringType);
                     if (InvokeAt(side, tested.Method, instruction, target, callee, values) is { } result) stack.Push(result);

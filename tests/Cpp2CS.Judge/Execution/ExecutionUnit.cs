@@ -12,6 +12,7 @@ internal static class ExecutionUnit
         var checks = new Assertions();
         CheckBudget(checks);
         CheckStopped(index, checks);
+        CheckAllocations(index, checks);
         CheckMethodRgctx(index, checks);
         CheckGenericVirtual(index, checks);
         CheckIntrinsics(index, checks);
@@ -85,6 +86,38 @@ internal static class ExecutionUnit
         index.CodeAddress(new MethodRef(index.Types.Object.Definition.Methods[0], [index.Types.String], []));
         index.BeginMethod();
         checks.Equal(first, index.CodeAddress(new MethodRef(index.Types.Object.Definition.Methods[0], [index.Types.String], [])), "伪入口每个方法重新编号，与先前判过什么无关");
+    }
+
+    /// <summary>分配事件推迟到对象第一次可观察地使用。两侧共用这套判据，互相比较看不出它自己错了，要直接核对。</summary>
+    private static void CheckAllocations(WorldIndex index, Assertions checks)
+    {
+        var type = index.Types.Object;
+        const string Created = "new object";
+        void Check(string what, string expected, Action<CilSide, ulong, ulong> use)
+        {
+            var side = new CilSide(new World(index, 0, new Hints([], []), null));
+            // 两个对象：只有用到的那个提交。
+            var (first, second) = (side.NewObject(type, 0x20, initializes: true), side.NewObject(type, 0x20, initializes: true));
+            checks.Equal(0, side.Events.Count, "刚分配时没有事件");
+            use(side, first, second);
+            side.Event("之后");
+            checks.Equal(expected, string.Join("，", side.Events.Select(e => e.Text)), what);
+        }
+        var field = World.HeapBase + 0x100000;
+        Check("一直没有用到", "之后", (_, _, _) => { });
+        Check("只读它的内存", "之后", (side, first, _) => side.Read64(first + 8));
+        Check("写进它的内存", Created + "，之后", (side, first, _) => side.WriteValue(first + 0x18, 1, 4));
+        Check("地址写进堆", Created + "，之后", (side, first, _) => side.WriteValue(field, first, 8));
+        Check("里面的地址写进堆", Created + "，之后", (side, first, _) => side.WriteValue(field, first + 0x10, 8));
+        Check("刚好越过它的地址写进堆，是后一个对象的", Created + "，之后", (side, first, _) => side.WriteValue(field, first + 0x20, 8));
+        Check("无关的值写进堆", "之后", (side, first, _) => side.WriteValue(field, first - 1, 8));
+        Check("地址写进自己的栈", "之后", (side, first, _) => side.WriteValue(side.Temporary(8), first, 8));
+        Check("作为实参", Created + "，之后", (side, first, _) => side.CommitForCall([BitConverter.GetBytes(first)], []));
+        Check("实参指着的内容里有它", Created + "，之后", (side, first, _) => side.CommitForCall([], [first + 8]));
+        Check("别的实参", "之后", (side, _, _) => side.CommitForCall([BitConverter.GetBytes(5UL)], [7]));
+        Check("后分配的先用到", Created + "，" + Created + "，之后", (side, first, second) => { side.WriteValue(second + 0x18, 1, 4); side.WriteValue(first + 0x18, 1, 4); });
+        Check("正常返回", Created + "，" + Created + "，return void，之后", (side, _, _) => side.Return("void"));
+        Check("抛出别的异常", "throw System.NullReferenceException，之后", (side, _, _) => side.ThrowObject(side.ExceptionObject(index.Types.Corlib("System.NullReferenceException"))));
     }
 
     /// <summary>接口的泛型虚方法：虚表里取到的实现要对得上请求的接口方法，换成同一个类里别的泛型方法就不下结论。</summary>

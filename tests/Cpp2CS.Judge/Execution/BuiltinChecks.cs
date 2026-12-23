@@ -40,6 +40,7 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         BarrierBeforeUse();
         FoldedIntrinsic();
         FoldedForwarder();
+        ConstrainedDispatch();
     }
 
     /// <param name="covered">机器码要基本走到，免得样本根本没有用到这个内建；接收者的输入总不为空，检查它的分支走不到。</param>
@@ -667,7 +668,8 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         void Expect(ExecutionVerdict verdict, string what, params string[] ways)
         {
             var outcome = folded.Run(Compare(ways), extra: 96);
-            checks.True(outcome.Verdict == verdict, $"折叠的入口上还有普通方法，{what}，应当{(verdict == ExecutionVerdict.Verified ? "一致" : "不一致")}：{outcome.Verdict.Label()} {outcome.Matches}/{outcome.TotalCases} {outcome.Detail}");
+            // 少算一次的，每一组输入都要看出来：两个 Span 指着同一处时，算过一次也不能抵两次调用。
+            checks.True(outcome.Verdict == verdict && (ways.Sum(w => w.Count(c => c is 'G' or 'V')) == 2 || outcome.Matches == 0), $"折叠的入口上还有普通方法，{what}，应当{(verdict == ExecutionVerdict.Verified ? "一致" : "不一致")}：{outcome.Verdict.Label()} {outcome.Matches}/{outcome.TotalCases} {outcome.Detail}");
         }
         Expect(ExecutionVerdict.Verified, "两处都写成取首元素的引用", "G0", "G1");
         Expect(ExecutionVerdict.Verified, "写成取里面 ByReference 的值，算的是同一个引用", "V0", "V1");
@@ -704,6 +706,46 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         checks.True(right.Verdict == ExecutionVerdict.Verified, $"包装与里面的方法折叠在一起，进入包装的方法体，应当一致：{right.Verdict.Label()} {right.Matches}/{right.TotalCases} {right.Detail}");
         var wrong = merged.Run(Body(false));
         checks.True(wrong.Verdict == ExecutionVerdict.Mismatch, $"包装没有方法体可以进入，返回的值不同，应当不一致：{wrong.Verdict.Label()} {wrong.Matches}/{wrong.TotalCases} {wrong.Detail}");
+    }
+
+    /// <summary>约束到引用类型的虚调用，对象是装箱的值：按运行时类型分派，不触发它的类初始化。约束到这个值类型时是直接调用，照规则触发。</summary>
+    private void ConstrainedDispatch()
+    {
+        var hash = Types.CorlibMethod("System.Object", "GetHashCode")!;
+        var vehicle = Types.CorlibMethod("System.String", "get_Length")!;
+        var sample = Types.CorlibDefinition("System.HashCode")?.Methods.FirstOrDefault(m => m is { Name: "GetHashCode", Parameters.Count: 0 });
+        checks.True(sample is not null, "映像里有样本方法 System.HashCode.GetHashCode");
+        if (sample is null) return;
+        var type = new DefinitionRef(sample.Owner, []);
+        CilSide Call(World world, TypeRef constraint, ulong argument)
+        {
+            var body = new UnitBody(vehicle, (b, il) =>
+            {
+                il.Emit(OpCodes.Ldarg_0);
+                if (ManagedTypes.IsReferenceType(constraint))
+                {
+                    var held = b.Local(constraint);
+                    il.Emit(OpCodes.Stloc, held);
+                    il.Emit(OpCodes.Ldloca, held);
+                }
+                il.Emit(OpCodes.Constrained, b.Type(constraint));
+                il.Emit(OpCodes.Callvirt, b.Method(hash));
+                il.Emit(OpCodes.Ret);
+            });
+            return new CilInterpreter(body.Model(), index).Run(world, body.Definition, vehicle, [StackValue.O(argument)]);
+        }
+        var cold = 0;
+        for (var seed = 0; seed < 64; seed++)
+        {
+            var world = new World(index, seed, new Hints([], []) { Boxed = [type] }, null);
+            var argument = world.Value(Types.Object, "arg0", 0);
+            if (argument == 0 || !type.Equals(new CilSide(world).TypeOf(argument)) || !world.Uninitialized(type)) continue;
+            cold++;
+            checks.True(Call(world, Types.Object, argument).Events.All(e => !e.Text.StartsWith("cctor", StringComparison.Ordinal)), $"种子 {seed}：装箱的值经虚分派调用，不触发类初始化");
+            checks.Equal(ClassInitialization.TriggersOnCall(new MethodRef(sample, [], []), vehicle, facts.Model.Il2CppVersion),
+                Call(world, type, argument + RuntimeLayout.ObjectHeaderSize).Events.Any(e => e.Text.StartsWith("cctor", StringComparison.Ordinal)), $"种子 {seed}：直接调用值类型的实现，照规则触发");
+        }
+        checks.True(cold > 0, "有装着还没初始化的值类型的输入");
     }
 
     /// <summary>核对身份要把同一组输入的原生再执行几次。方法的泛型上下文没有初始化时，两次都要从没有初始化走起，结果相同。</summary>
