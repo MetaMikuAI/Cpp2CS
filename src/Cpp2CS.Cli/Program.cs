@@ -72,7 +72,7 @@ internal static class Program
                 ("recover", "--all" or "--no-source" or "--stubs-only" or "--keep-going" or "--pass-hits") => 0,
                 ("facts" or "refs" or "layout" or "ssa" or "inspect" or "idioms" or "recover", "--fact-cache-file" or "--symbols") => 1,
                 ("recover", "--profile" or "--namespaces" or "--assemblies" or "--methods" or "--types"
-                    or "--limit" or "--jobs" or "--source-layout" or "--known-mismatch") => 1,
+                    or "--limit" or "--jobs" or "--source-layout" or "--known-mismatch" or "--without") => 1,
                 ("idioms", "--owner" or "--limit") or ("helper-diff", "--symbols") or ("holes", "--top") or ("platforms", "--run" or "--original") => 1,
                 _ => -1,
             };
@@ -95,7 +95,7 @@ internal static class Program
                                                                       对托管函数做 L2 模板普查，写出 idioms.txt 与 idiom-residuals.tsv
                   cpp2cs helper-diff <libil2cpp.so> <global-metadata.dat> --symbols 符号文件
                                                                       在同一组托管调用目标上对照符号与指纹的 helper 识别结果
-                  cpp2cs recover <libil2cpp.so> <global-metadata.dat> <输出目录> [--all | --assemblies A.dll,B.dll | --namespaces A,B] [--no-source] [--stubs-only] [--keep-going] [--limit N] [--jobs N] [--methods 清单 | --types 类型清单] [--source-layout flat|project] [--known-mismatch 文件] [--symbols 文件]
+                  cpp2cs recover <libil2cpp.so> <global-metadata.dat> <输出目录> [--all | --assemblies A.dll,B.dll | --namespaces A,B] [--no-source] [--stubs-only] [--keep-going] [--limit N] [--jobs N] [--methods 清单 | --types 类型清单] [--without 规则,…] [--source-layout flat|project] [--known-mismatch 文件] [--symbols 文件]
                                                                       恢复范围必须显式指定，写出 CIL 与 C#；
                                                                       --methods：从外部方法清单选择目标；
                                                                       --types：按顶层类型全名清单选择这些类型（含嵌套类型）的全部方法；
