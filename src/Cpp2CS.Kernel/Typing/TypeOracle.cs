@@ -600,7 +600,9 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                 if (types.IsAssignable(b, current)) return current;
             return types.Object;
         }
-        if (types.Kind(a) is TypeKind.Int or TypeKind.Bool && types.Kind(b) is TypeKind.Int or TypeKind.Bool && types.Bits(a) == types.Bits(b)) return a;
+        if (types.Kind(a) is TypeKind.Int or TypeKind.Bool && types.Kind(b) is TypeKind.Int or TypeKind.Bool && types.Bits(a) == types.Bits(b))
+            // 布尔与同宽的整数：合并后的值可以是 0 和 1 以外的数，按整数看待。
+            return types.Kind(a) == TypeKind.Bool ? b : a;
         return null;
     }
 
