@@ -97,11 +97,17 @@ internal static partial class InlineRulesChecks
         var copy = Of(e.AddMethod(f.Node, ".ctor", Constructor, e.Void, ("from", Env.Ref(owner))), f.Set(0, f.This, held, new ArgumentValue(0, Env.Ref(owner), 64)), f.Set(1, f.This, f.Kind, new FieldValue(new ArgumentValue(0, Env.Ref(owner), 64), Env.Ref(seen), e.Int32, 32)), new ManagedReturn(2, null));
         ManagedBody reread = new(Env.Ref(keeper), [new(0, [f.Set(0x10, self, seen, x), f.Set(0x11, f.Made, held, self), f.Set(0x12, f.Made, f.Kind, new FieldValue(self, Env.Ref(seen), e.Int32, 32)), new ManagedReturn(0x14, f.Made)])]);
         check.Equal((0ul, 1), Place(reread, copy), "没有静态构造时，分配放在写自己的字段之后也一样");
+        // 途中读了自己的字段。
+        ManagedBody fetched = new(Env.Ref(keeper), [new(0, [new ManagedAssignment(0x10, tmp, new FieldValue(self, Env.Ref(seen), e.Int32, 32)), f.Set(0x12, f.Made, f.Kind, tmp), new ManagedReturn(0x14, f.Made)])]);
+        var reads = (copy.Item1, Body(copy.Item1, f.Set(1, f.This, f.Kind, new FieldValue(new ArgumentValue(0, Env.Ref(owner), 64), Env.Ref(seen), e.Int32, 32)), new ManagedReturn(2, null)));
+        check.True(Place(fetched, takes) is not null, "没有静态构造时，实参在分配前后读都一样");
         e.AddMethod(f.Node, ".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, e.Void);
         check.Equal((0ul, 0), Place(called, empty), "有静态构造：分配之后的调用仍在 newobj 之后");
         check.True(Place(computed, takes) is null, "反例：有静态构造，实参在分配之后才由调用算出");
         check.True(Place(noted, takes) is not (0, 1), "反例：有静态构造，分配之后先写了自己的字段");
         check.True(Place(reread, copy) is null, "反例：有静态构造，构造函数读的是分配之后才写的字段");
+        check.True(Place(fetched, takes) is null, "反例：有静态构造，分配之后才读的字段不能当作实参，实参在 newobj 之前求值");
+        check.Equal((0ul, 0), Place(fetched, reads), "有静态构造：构造函数自己读这个字段");
         check.True(Place(One(Compute(0x4), f.Set(0x12, f.Made, f.Kind, tmp), new ManagedReturn(0x14, f.Made)), Of(plain, Compute(1), f.Set(2, f.This, f.Kind, tmp), new ManagedReturn(3, null))) is null, "反例：有静态构造，分配之前的调用不能当作构造函数里的");
         check.Equal((0ul, 1), Place(One(Compute(0x4), f.Set(0x12, f.Made, f.Kind, tmp), Work(0x13), new ManagedReturn(0x14, f.Made)), takes), "有静态构造，分配与使用之间什么也没有");
         var cast = e.AddMethod(e.AddType(e.Core, "System", "InvalidCastException", TypeAttributes.Public | TypeAttributes.Class), ".ctor", Constructor, e.Void);
@@ -109,5 +115,6 @@ internal static partial class InlineRulesChecks
         check.True(Place(One(new ManagedCheck(0x10, new ComparisonValue(Cond.Eq, x, zero, e.Bool), Env.Ref(e.NreCtor)), f.Set(0x12, f.Made, f.Kind, x), new ManagedReturn(0x14, f.Made)), takes) is null, "反例：别的检查抛出之前，静态构造已经做过");
         var started = new ManagedCall(0x3, new ManagedInvocation(Env.Ref(e.RunCctor), null, [new TypeHandleValue(f.Type, e.Types.RuntimeTypeHandle, 64)], false), null);
         check.True(Place(One([started, .. computed.Blocks[0].Statements]), takes) is (0, 2), "分配之前静态构造已经做过，放在哪里都一样");
+        check.True(Place(fetched with { Blocks = [new(0, [started, .. fetched.Blocks[0].Statements])] }, takes) is not null, "分配之前静态构造已经做过，之后读的字段照样当作实参");
     }
 }

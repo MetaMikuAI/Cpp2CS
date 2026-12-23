@@ -1165,7 +1165,8 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
         foreach (var operand in evt.Operands)
             if (evt.Kind == EventKind.Call) EscapeForCall(side, operand);
             else Escape(side, operand);
-        if (evt.Barrier) Barrier(side);
+        // 分配触发静态构造时，它执行的代码可能改写内存：之后读到的不是分配之前的内容，不能写成 newobj 的实参。
+        if (evt.Barrier || evt.Kind == EventKind.Allocate && evt.Identity is DefinitionRef allocated && Initializes(allocated) && !side.Initialized.Contains(allocated)) Barrier(side);
         side.Events++;
         if (evt.Kind == EventKind.ClassInit) side.Initialized = side.Initialized.Add((DefinitionRef)evt.Identity);
         if (evt.Creates && result is not null)
@@ -1197,6 +1198,8 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
         }
         Finish(side, side.Top, result);
     }
+
+    private static bool Initializes(DefinitionRef type) => ClassInitialization.TriggersOnNewObject(type) && !ClassInitialization.ConstructedAtStartup(type.Definition);
 
     /// <summary>展开构造：引用类型先停在分配事件上，分配完成后压入构造函数的帧；值类型直接压帧。</summary>
     public void BeginConstruct(SideState side, Program template, EventInfo evt)
