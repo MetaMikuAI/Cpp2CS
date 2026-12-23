@@ -330,7 +330,7 @@ public sealed class MethodDecompiler
         return summaryFinished.GetValueOrDefault(request);
     }
 
-    private static Func<Variable> FreshTemporaries(MachineFunction function)
+    internal static Func<Variable> FreshTemporaries(MachineFunction function)
     {
         var next = function.Blocks.SelectMany(b => b.Statements).SelectMany(s => s switch
             { Define d => new[] { d.Target }, Phi p => [p.Target], Call c => c.Defines.OfType<Variable>(), _ => [] })
