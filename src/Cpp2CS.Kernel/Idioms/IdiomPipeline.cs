@@ -46,9 +46,9 @@ internal static class IdiomPipeline
         new("delegates", s => !s.owner.AuditLegacyDelegateCalls && DelegateCallNormalizer.Run(s.facts, s.function, s.Result)),
         new("managed.throws", s => !s.owner.AuditRawManagedThrows && ManagedThrowNormalizer.Run(s.facts, s.function, s.Result)),
         new("catch.exception", s => CaughtExceptionChecks.Run(s.function, e => s.defs.Expand(e))),
-        new("runtime.guards", RuntimeGuards),
-        new("class.initialized", ClassInitialized),
-        new("once.guards", s => s.OnceGuards()),
+        // 被先前初始化支配的标志位读取折叠为常量，分支由下一条清除。
+        new("class.initialized", s => s.InitializedClassLoads()),
+        new("arms", s => s.CompleteArms()),
         new("conditions.finite", s => FiniteConditions.Simplify(s.function)),
         new("conditions.zero-union", s => s.ZeroUnionConditions()),
         new("branches.empty-arms", s => EmptyArmBranches.Run(s.function)),
@@ -76,9 +76,9 @@ internal static class IdiomPipeline
     /// <summary>表中某一条之内的各步，以及规则在表外重跑的位置；都能用 --without 单独断开。</summary>
     private static readonly string[] Nested =
     [
-        "metadata.symbols", "metadata.slot-phis", "inputs.unused", "guards.flag-values", "guards.known-metadata", "guards", "types.hierarchy", "checks", "types.chains", "class.nocctor",
+        "metadata.symbols", "metadata.slot-phis", "inputs.unused", "types.hierarchy", "checks", "types.chains", "class.nocctor",
         "types.hierarchy@split", "types.chains@split", "checked.types@split", "checked.references@split", "unbox.guards@split", "checked.classes@split", "checked.synthetic", "invoker@split", "stack.boxing@split",
-        "metadata.symbols@promoted", "once.guards@promoted", "exception.stack@promoted", "stack.guard", "delegates@promoted",
+        "metadata.symbols@promoted", "exception.stack@promoted", "stack.guard", "delegates@promoted", "delegates@discover",
     ];
 
     internal static readonly IReadOnlySet<string> Names = Table.Select(r => r.Name).Concat(Nested).ToHashSet();
@@ -187,22 +187,6 @@ internal static class IdiomPipeline
         if (state.facts.Options.PromoteFrameSlots
             && FrameSlotPromotion.Run(state.function, privateHome: state.facts.Abi.Convention.PrivateHomeRange(state.facts.Abi.DataLayout)) > 0)
             SsaBuilder.Build(state.function, Dominators.Compute(state.function), s => s.Bank == Bank.Stack, state.owner.calls, state.owner.NativeCallees.Convention.StackPointer);
-        return true;
-    }
-
-    /// <summary>被先前初始化支配的标志位读取折叠为常量，分支由下一轮清除。</summary>
-    private static bool ClassInitialized(IdiomState state)
-    {
-        if (!state.InitializedClassLoads()) return false;
-        state.foldedRuntimeGuards = true;
-        return true;
-    }
-
-    private static bool RuntimeGuards(IdiomState state)
-    {
-        if (!state.foldedRuntimeGuards) return false;
-        state.foldedRuntimeGuards = false;
-        state.PruneRuntimeGuards();
         return true;
     }
 }

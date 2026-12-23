@@ -10,18 +10,18 @@ internal static class RuleSwitchChecks
     public static void Run(Assertions check, ProgramFacts facts)
     {
         RecoveryRequest Request(string rules) => RecoveryRequest.Parse("b", "m", "o", ["--all", "--without", rules]);
-        var request = Request("once.guards, guards");
+        var request = Request("invoker, arms");
         request.Validate();
-        check.True(request.Options.WithoutRules!.SetEquals(["once.guards", "guards"]), "--without 接受逗号分隔的规则名");
+        check.True(request.Options.WithoutRules!.SetEquals(["invoker", "arms"]), "--without 接受逗号分隔的规则名");
         check.True(RecoveryRequest.Parse("b", "m", "o", ["--all"]).Options.WithoutRules is null, "没有 --without 时选项为空，运行清单不多一栏");
         var refused = false;
-        try { Request("once.guard").Validate(); }
-        catch (ArgumentException error) { refused = error.Message.Contains("once.guards"); }
+        try { Request("arm").Validate(); }
+        catch (ArgumentException error) { refused = error.Message.Contains("arms"); }
         check.True(refused, "规则名写错时报错并列出可用的名字");
 
         IdiomRewriter Without(params string[] rules) => new(facts) { Without = rules.ToHashSet() };
-        check.True(!Without("once.guards").Enabled("once.guards@promoted"), "断开规则时表外的重跑也断开");
-        check.True(Without("once.guards@promoted").Enabled("once.guards") && !Without("once.guards@promoted").Enabled("once.guards@promoted"), "只断开重跑时表内照常运行");
-        check.True(IdiomRewriter.Rules.All(Without("guards").Enabled) == false && IdiomRewriter.Rules.Count(rule => !Without("guards").Enabled(rule)) == 1, "断开一条不影响名字相近的规则");
+        check.True(!Without("invoker").Enabled("invoker@split"), "断开规则时表外的重跑也断开");
+        check.True(Without("invoker@split").Enabled("invoker") && !Without("invoker@split").Enabled("invoker@split"), "只断开重跑时表内照常运行");
+        check.True(IdiomRewriter.Rules.All(Without("checks").Enabled) == false && IdiomRewriter.Rules.Count(rule => !Without("checks").Enabled(rule)) == 1, "断开一条不影响名字相近的规则");
     }
 }

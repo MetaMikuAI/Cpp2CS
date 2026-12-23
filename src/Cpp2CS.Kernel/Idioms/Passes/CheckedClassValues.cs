@@ -93,13 +93,15 @@ internal static class CheckedClassValues
     /// 把仍读原对象的位置改为读 isinst 结果。只处理规则自己补出并标明等于原对象的 isinst；
     /// 原生代码里的 isinst 即使紧跟在某个检查之后，查的也可能是别的对象或类型。
     /// </summary>
-    internal static void RefineSyntheticCasts(MachineFunction function)
+    internal static bool RefineSyntheticCasts(MachineFunction function)
     {
+        var changed = false;
         var dominators = Dominators.Compute(function);
         foreach (var block in function.Blocks.ToArray())
             for (var index = 0; index < block.Statements.Count; index++)
                 if (block.Statements[index] is Call { Op.Operand: TypeRef, SameObject: not CastEquality.None and var from, Arguments: [Use obj], Defines: [var cast] })
-                    Refine(function, block, from == CastEquality.AfterCall ? index + 1 : int.MaxValue, obj, cast, dominators);
+                    changed |= Refine(function, block, from == CastEquality.AfterCall ? index + 1 : int.MaxValue, obj, cast, dominators);
+        return changed;
     }
 
     // 成功边直接进入合流时，转换只作用于该入边，不能覆盖其他来源。
@@ -128,20 +130,30 @@ internal static class CheckedClassValues
         return edge;
     }
 
+    /// <summary>
+    /// 从 start 的 position 处起把原对象换成转换的结果。position 之前的语句可能抛出（类型不符就是这样抛的），那时转换还没有赋值，
+    /// 所以经 start 的处理块到得了的地方不换。
+    /// </summary>
     internal static bool Refine(MachineFunction function, Block start, int position, Use value, Variable cast, Dominators dominators)
     {
         var changed = false;
+        var caught = new HashSet<Block>();
+        if (start.Handler is { } handler && start.Statements.Take(position).Any(s => s is Call))
+            for (var pending = new Stack<Block>([handler]); pending.TryPop(out var block);)
+                if (block != start && caught.Add(block))
+                    foreach (var next in block.Successors) pending.Push(next);
+        bool Assigned(Block block) => dominators.Dominates(start.Index, block.Index) && !caught.Contains(block);
         foreach (var block in function.Blocks)
             for (var index = 0; index < block.Statements.Count; index++)
             {
                 if (block.Statements[index] is Phi phi)
                 {
                     var sources = phi.Sources.Select((source, edge) => source == value.Variable
-                        && dominators.Dominates(start.Index, block.Predecessors[edge].Index) ? cast : source).ToArray();
+                        && Assigned(block.Predecessors[edge]) && !(caught.Contains(block) && block.Predecessors[edge] == start && block == start.Handler) ? cast : source).ToArray();
                     changed |= !sources.SequenceEqual(phi.Sources);
                     block.Statements[index] = phi with { Sources = sources };
                 }
-                else if (dominators.Dominates(start.Index, block.Index) && (block != start || index >= position))
+                else if (Assigned(block) && (block != start || index >= position))
                     block.Statements[index] = ExprMap.MapOperands(block.Statements[index], expression => ExprMap.Map(expression,
                         part =>
                         {

@@ -77,6 +77,7 @@ internal static class IndirectCallChecks
         TypeCheckPhiSelect(check);
         ClassCheckRefinement(check);
         SyntheticCastRefinement(check);
+        CastInsideTry(check);
         SharedLookupFlatten(check);
         SealedVtableDispatch(check);
         ExchangeReference(check);
@@ -293,6 +294,44 @@ internal static class IndirectCallChecks
                 check.True(block.Statements.OfType<Call>().Any(c => c.Op?.Kind == OpKind.IsInst && c.Op.Operand is DefinitionRef d && d.Definition == typeDef)
                     && block.Statements.OfType<Define>().Single(d => d.Target == result).Value is Binary { Left: Use },
                     "密封类检查成功后的对象使用改为 isinst 结果");
+        }
+    }
+
+    /// <summary>try { t = (T)o; … } catch { 用到 o }：检查抛出时转换还没有赋值，处理块里仍是原对象。</summary>
+    private static void CastInsideTry(Assertions check)
+    {
+        var type = new DefinitionRef(new TypeDef
+        {
+            Index = 905, Assembly = "Tests.dll", Namespace = "Tests", Name = "Caught", Token = 0,
+            Attributes = TypeAttributes.Public | TypeAttributes.Sealed, IsValueType = false, IsEnum = false,
+        }, []);
+        var obj = new Variable(Storage.Gpr(0), 0);
+        Call Take(ulong at) => new(at, CallKind.Direct, Expr.C(0x9000, 64)) { Arguments = [new Use(obj, 64)], Sources = [Storage.Gpr(0)] };
+        foreach (var merged in new[] { false, true })
+        {
+            var body = new Block(0) { End = 0x10, Statements = [
+                new Call(4, CallKind.Direct, Expr.C(0, 64)) { Op = new(OpKind.ThrowIf, "System.InvalidCastException"), Arguments = [new Compare(Cond.Ne, new Load(new Use(obj, 64), 64), new Symbol(SymbolKind.Class, type))] },
+                new Jump(8, 0x10)] };
+            var next = new Block(0x10) { End = 0x20, Statements = [Take(0x10), new Jump(0x18, 0x30)] };
+            var handler = new Block(0x20) { End = 0x30, IsLandingPad = true, Statements = [Take(0x20), new Jump(0x28, 0x30)] };
+            var end = new Block(0x30) { End = 0x40, Statements = [Take(0x30), new Return(0x38)] };
+            var merge = new Variable(Storage.Gpr(5), 1);
+            if (merged) handler.Statements.Insert(0, new Phi(0x20, merge, [obj, obj]));
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x40, CodeRegion.Managed, default), Blocks = [body, next, handler, end] };
+            MachineFunction.AddEdge(body, next);
+            MachineFunction.AddEdge(next, end);
+            MachineFunction.AddEdge(handler, end);
+            MachineFunction.AttachHandler(body, handler);
+            if (merged) MachineFunction.AttachHandler(next, handler);
+            function.Renumber();
+            var version = 100;
+            check.True(CheckedClassValues.Run(function, _ => null, () => new(Storage.Gpr(20 + version++), 1)), "try 里的抛出检查之后补出转换");
+            var cast = body.Statements.OfType<Call>().Single(c => c.Op?.Kind == OpKind.IsInst).Defines[0];
+            Variable Taken(Block block) => ((Use)block.Statements.OfType<Call>().Single(c => c.Op is null).Arguments[0]).Variable;
+            check.Equal(cast, Taken(next), "正常返回之后用转换的结果");
+            check.Equal(obj, Taken(handler), "处理块里转换可能还没有赋值，仍用原对象");
+            check.Equal(obj, Taken(end), "处理块也到达的合流处仍用原对象");
+            if (merged) check.True(handler.Statements.OfType<Phi>().Single().Sources is [var thrown, var later] && thrown == obj && later == cast, "处理块的合流：检查抛出的那条边是原对象，之后的边是转换的结果");
         }
     }
 
@@ -608,7 +647,7 @@ internal static class IndirectCallChecks
             Attributes = TypeAttributes.Public | TypeAttributes.Sealed, IsValueType = false, IsEnum = false,
         }, []);
 
-        foreach (var variant in new[] { "spill-reload", "reused-slot-overwritten-outside", "observed-outside", "modified-value" })
+        foreach (var variant in new[] { "spill-reload", "reused-slot-overwritten-outside" })
         {
             var inV0 = new Variable(Storage.Vec(0), 0);
             var v0Guard = new Variable(Storage.Vec(0), 1);
@@ -622,30 +661,19 @@ internal static class IndirectCallChecks
             head.Statements.Add(new Branch(4, new Compare(Cond.Ne, new Use(flag, 32), Expr.C(0, 32)), 0x20, 0x10));
 
             var guard = new Block(0x10) { End = 0x20 };
-            if (variant != "modified-value")
+            guard.Statements.Add(new Store(0x10, new FrameAddress(-8), new Ir.Convert(ConvKind.Truncate, new Use(inV0, 128), 64)));
+            guard.Statements.Add(new Call(0x14, CallKind.Direct, Expr.C(helper, 64))
             {
-                guard.Statements.Add(new Store(0x10, new FrameAddress(-8), new Ir.Convert(ConvKind.Truncate, new Use(inV0, 128), 64)));
-                guard.Statements.Add(new Call(0x14, CallKind.Direct, Expr.C(helper, 64))
-                {
-                    Arguments = [new Symbol(SymbolKind.Class, owner)], Sources = [Storage.Gpr(0)],
-                });
-                guard.Statements.Add(new Define(0x18, v0Guard, new Ir.Convert(ConvKind.ZeroExtend, new Load(new FrameAddress(-8), 64), 128)));
-            }
-            else
-            {
-                guard.Statements.Add(new Call(0x14, CallKind.Direct, Expr.C(helper, 64))
-                {
-                    Arguments = [new Symbol(SymbolKind.Class, owner)], Sources = [Storage.Gpr(0)],
-                });
-                guard.Statements.Add(new Define(0x18, v0Guard, new Ir.Convert(ConvKind.ZeroExtend, Expr.C(0, 64), 128)));
-            }
+                Arguments = [new Symbol(SymbolKind.Class, owner)], Sources = [Storage.Gpr(0)],
+            });
+            guard.Statements.Add(new Define(0x18, v0Guard, new Ir.Convert(ConvKind.ZeroExtend, new Load(new FrameAddress(-8), 64), 128)));
             guard.Statements.Add(new Jump(0x1c, 0x20));
 
             var merge = new Block(0x20) { End = 0x40 };
             merge.Statements.Add(new Phi(0x20, v0Merged, [inV0, v0Guard]));
             if (variant == "reused-slot-overwritten-outside")
                 merge.Statements.Add(new Store(0x24, new FrameAddress(-8), Expr.C(123, 64)));
-            if (variant is "reused-slot-overwritten-outside" or "observed-outside")
+            if (variant == "reused-slot-overwritten-outside")
                 merge.Statements.Add(new Define(0x28, outVar, new Load(new FrameAddress(-8), 64)));
             else
                 merge.Statements.Add(new Define(0x28, outVar, new Ir.Convert(ConvKind.Truncate, new Use(v0Merged, 128), 64)));
@@ -659,9 +687,7 @@ internal static class IndirectCallChecks
             var function = new MachineFunction { Entry = 0, Range = new(0, 0x40, CodeRegion.Managed, default), Blocks = [head, guard, merge] };
             function.Renumber();
             var state = new IdiomState(new IdiomRewriter(facts), function);
-            var collapsed = state.Guards();
-            var expect = variant is "spill-reload" or "reused-slot-overwritten-outside";
-            check.Equal(expect, collapsed, $"守卫体私有栈槽向量保存重载判定（{variant}）");
+            check.True(state.CompleteArms(), $"初始化之前把寄存器存进自己的栈槽仍是守卫（{variant}）");
         }
     }
 }

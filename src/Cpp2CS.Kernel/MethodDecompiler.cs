@@ -370,9 +370,9 @@ public sealed class MethodDecompiler
         var diagnostics = facts.Options.Diagnostics;
         var trace = diagnostics.EdgeTrace.Contains(entry) ? new EdgeTrace(diagnostics, entry) : null;
         trace?.Machine("lift", function);
-        var idioms = rewriter.Run(function, method);
         // 失败前的改写和跳转表补全引起的重新分析都属于这个目标。
-        passes?.AddRange(idioms.Passes);
+        var idioms = rewriter.Run(function, method, passes);
+        bool Rule(string name, Func<bool> apply) => rewriter.Rule(name, function, idioms.Passes, apply);
         trace?.Machine("idioms", function);
         if (idioms.Errors.Count > 0)
             return RecoveryDiagnostics.Fail(entry, $"L2 {idioms.Errors[0]}", rule: "Prepare");
@@ -384,17 +384,17 @@ public sealed class MethodDecompiler
         trace?.Machine("normalize", function);
         var successors = new NativeSuccessors(function);
         var splits = PathSplitting.Run(function, f => ValueModel.Build(f, environment),
-            v => new TypeOracle(types, facts, method, environment.Shape, v), lifter.Calls, lifter.Machine.Convention.StackPointer, successors.Labels, rewriter.RecognizeSplitTypeChecks, trace);
+            v => new TypeOracle(types, facts, method, environment.Shape, v), lifter.Calls, lifter.Machine.Convention.StackPointer, successors.Labels, f => rewriter.RecognizeSplitTypeChecks(f, idioms.Passes), trace);
         trace?.Machine("split", function);
         if (successors.CheckSplit(function) is { } mismatch)
             return RecoveryDiagnostics.Fail(mismatch.Address, mismatch.Reason, rule: "ControlFlow");
-        if (rewriter.Enabled("checked.synthetic")) CheckedClassValues.RefineSyntheticCasts(function);
-        if (rewriter.Enabled("invoker@split")) InvokerCallsPass.AfterSplitting(function, method, rewriter);
+        Rule("checked.synthetic", () => CheckedClassValues.RefineSyntheticCasts(function));
+        Rule("invoker@split", () => InvokerCallsPass.AfterSplitting(function, method, rewriter));
         StackMethodInfo.Attach(function, environment.Shape, abi, (target, offset) => rewriter.NativeCallees.ConsumesMethodInfo(target, offset, rewriter.CallEffects));
         // 分派在内存提升之前解析，使经指针的调用效果有签名可依。
         var preliminary = ValueModel.Build(function, environment);
         // 路径拆分后才唯一确定的接收者。
-        if (rewriter.Enabled("stack.boxing@split") && StackBoxingPass.Run(function, new CallMemoryEffects(environment.Shape, abi), environment.Shape, abi.Size, FreshTemporaries(function), facts.RuntimeLayout, abi.Convention))
+        if (Rule("stack.boxing@split", () => StackBoxingPass.Run(function, new CallMemoryEffects(environment.Shape, abi), environment.Shape, abi.Size, FreshTemporaries(function), facts.RuntimeLayout, abi.Convention)))
             preliminary = ValueModel.Build(function, environment);
         DispatchResolution.Run(function, preliminary, new TypeOracle(types, facts, method, environment.Shape, preliminary));
         // 每轮从稳定输入构建分析图，只累积已证明的调用目标，不回滚生产语句和 SSA。
@@ -412,14 +412,18 @@ public sealed class MethodDecompiler
             if (!MemoryPromotion.Run(function, signature, constructorSignatures.Count == 0 ? environment.Shape : PromotionShape,
                 abi, lifter.Calls, lifter.Machine.Convention.StackPointer).TryGet(out layout, out var memoryFailure))
                 return memoryFailure;
-            if (rewriter.ResolvePromotedMetadata(function, method) && Cpp2CS.Machine.Ssa.Lowering.Cleanup(function) is [var promotedError, ..])
+            if (rewriter.ResolvePromotedMetadata(function, idioms.Passes, method) && Cpp2CS.Machine.Ssa.Lowering.Cleanup(function) is [var promotedError, ..])
                 return RecoveryDiagnostics.Fail(entry, $"L2 {promotedError}", rule: "PromotedMetadata");
             environment.Layout = layout;
             var promoted = ValueModel.Build(function, environment);
             var promotedOracle = new TypeOracle(types, facts, method, environment.Shape, promoted, layout);
             var discovered = DispatchResolution.Find(function, promoted, promotedOracle).ToDictionary();
-            foreach (var (site, invoke) in DelegateCallNormalizer.Discover(facts, function, RootType(promotedOracle, promoted)))
-                discovered.TryAdd(site, new(invoke, Exact: false));
+            Rule("delegates@discover", () =>
+            {
+                var found = DelegateCallNormalizer.Discover(facts, function, RootType(promotedOracle, promoted)).ToArray();
+                foreach (var (site, invoke) in found) discovered.TryAdd(site, new(invoke, Exact: false));
+                return found.Length > 0;
+            });
             var pendingFolded = function.Blocks.SelectMany(b => b.Statements).OfType<Call>()
                 .Where(c => c is { Op: null, Resolved: null, Kind: CallKind.Direct or CallKind.Tail, Target: Const } && environment.Shape(c).IsFolded)
                 .ToArray();
@@ -467,27 +471,22 @@ public sealed class MethodDecompiler
             foreach (var (site, target) in discovered) targets.Add(site, target);
         }
         trace?.Machine("promote", function);
-        while (rewriter.Enabled("once.guards@promoted") && OnceGuardsPass.AfterPromotion(function, method, rewriter))
-        {
-            var errors = Cpp2CS.Machine.Ssa.Lowering.Cleanup(function);
-            if (errors.Count > 0) return RecoveryDiagnostics.Fail(entry, $"L2 {errors[0]}", rule: "ClassConstructorGuard");
-        }
         // 活动异常栈的长度字段提升之后才是 SSA 值：栈顶可以按路径求出，读完之后 push 不再被观察。
         // 读取换掉之后，下标地址的定义要清理掉，下一轮才能确认 push 没人读。
-        for (var round = 0; round < 3 && rewriter.Enabled("exception.stack@promoted") && (ExceptionStackValues.TopValues(function, new CallMemoryEffects(environment.Shape, abi, settled: true), FreshTemporaries(function), layout) | ExceptionStackValues.Run(function, layout)); round++)
+        for (var round = 0; round < 3 && Rule("exception.stack@promoted", () => ExceptionStackValues.TopValues(function, new CallMemoryEffects(environment.Shape, abi, settled: true), FreshTemporaries(function), layout) | ExceptionStackValues.Run(function, layout)); round++)
         {
             var errors = Cpp2CS.Machine.Ssa.Lowering.Cleanup(function);
             if (errors.Count > 0) return RecoveryDiagnostics.Fail(entry, $"L2 {errors[0]}", rule: "ExceptionStack");
         }
         // 栈深是常量的路径上，push 与 top() 的下标在提升之后才折叠，读写落在提升时没有单元的固定帧槽上。
-        if (rewriter.Enabled("exception.stack@promoted") && ExceptionStackValues.FixedSlots(function, layout, new CallMemoryEffects(environment.Shape, abi, settled: true), abi.Convention.PrivateHomeRange(abi.DataLayout),
-            offset => MethodEnvironment.ResolveFrame(signature, abi, offset)))
+        if (Rule("exception.stack@promoted", () => ExceptionStackValues.FixedSlots(function, layout, new CallMemoryEffects(environment.Shape, abi, settled: true), abi.Convention.PrivateHomeRange(abi.DataLayout),
+            offset => MethodEnvironment.ResolveFrame(signature, abi, offset))))
         {
             var errors = Cpp2CS.Machine.Ssa.Lowering.Cleanup(function);
             if (errors.Count > 0) return RecoveryDiagnostics.Fail(entry, $"L2 {errors[0]}", rule: "ExceptionStack");
         }
         // 帧提升消去异常值的栈副本后，落地跳板可能才成为纯传值链。
-        if (rewriter.Enabled("stack.guard") && StackGuardNormalizer.Run(function, facts.RuntimeLayout, facts.Machine.StackGuard))
+        if (Rule("stack.guard", () => StackGuardNormalizer.Run(function, facts.RuntimeLayout, facts.Machine.StackGuard)))
         {
             var errors = Cpp2CS.Machine.Ssa.Lowering.Cleanup(function);
             if (errors.Count > 0) return RecoveryDiagnostics.Fail(entry, $"L2 {errors[0]}", rule: "StackGuard");
@@ -498,7 +497,7 @@ public sealed class MethodDecompiler
         environment.Layout = layout;
         var values = ValueModel.Build(function, environment);
         var oracle = new TypeOracle(types, facts, method, environment.Shape, values, layout);
-        if (rewriter.Enabled("delegates@promoted") && DelegateCallNormalizer.Run(facts, function, idioms, RootType(oracle, values)))
+        if (Rule("delegates@promoted", () => DelegateCallNormalizer.Run(facts, function, idioms, RootType(oracle, values))))
             values = ValueModel.Build(function, environment);
         // 提升时看不出上界的跳转表被当成了尾调用；SSA 上证明了上界时带着表项数重新提升，表的目标成为本函数的块。
         // 新块里可能还有这样的表，直到没有新表为止。

@@ -34,7 +34,6 @@ internal static class SymbolsPass
                 if (e is Compare { Cond: Cond.Eq or Cond.Ne, Left: Symbol { Kind: SymbolKind.Rgctx, Value: RgctxTable guardTable }, Right: Const { Value: 0 } } guard && state.facts.Registrations.Rgctx.TryGetValue((guardTable.Image, guardTable.Token), out var entries) && entries.Length > 0)
                 {
                     changed = true;
-                    state.foldedRuntimeGuards = true;
                     state.Result.Hit(Template.MethodRgctxGuard);
                     return Expr.C(guard.Cond == Cond.Ne ? 1UL : 0UL, 1);
                 }

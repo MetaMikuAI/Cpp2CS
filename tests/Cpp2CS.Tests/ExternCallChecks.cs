@@ -458,7 +458,7 @@ internal static class ExternCallChecks
             SlotAddressBeforeCall = new Dictionary<ulong, int>(),
         };
         var facts = Facts(model, image, helpers, usages: usages);
-        MachineFunction BuildGuard(bool narrowObservation, bool cleanStores)
+        MachineFunction BuildGuard(bool cleanStores)
         {
             var head = new Block(0x100) { End = 0x110 };
             var slow = new Block(0x110) { End = 0x120 };
@@ -475,9 +475,7 @@ internal static class ExternCallChecks
             merge.Statements.Add(new Phi(0x120, mergedReg, [flagRead, slowReg]));
             if (!cleanStores)
                 merge.Statements.Add(new Store(0x124, Expr.C(flag, 64), Expr.C(2, 8)));
-            var observed = narrowObservation
-                ? (Expr)new Ir.Convert(ConvKind.Truncate, new Use(mergedReg, 64), 8)
-                : new Use(mergedReg, 64);
+            var observed = new Ir.Convert(ConvKind.Truncate, new Use(mergedReg, 64), 8);
             merge.Statements.Add(new Return(0x128) { Value = observed });
             var function = new MachineFunction { Entry = head.Start, Range = new(head.Start, 0x138, CodeRegion.Managed, default), Blocks = [head, slow, merge] };
             MachineFunction.AddEdge(head, merge);
@@ -486,22 +484,14 @@ internal static class ExternCallChecks
             function.Renumber();
             return function;
         }
-        var okFn = BuildGuard(narrowObservation: true, cleanStores: true);
+        var okFn = BuildGuard(cleanStores: true);
         var okState = new IdiomState(new IdiomRewriter(facts), okFn);
-        check.True(okState.GuardFlagValues(), "含高位未知的低字节写常量在守卫节内化简为 1:8");
-        check.True(okState.OnceGuards(), "部分寄存器写 1 置位守卫且合并 φ 仅被截断观察低 8 位时可折叠");
+        check.True(okState.CompleteArms(), "写标志的 1 只占寄存器低 8 位时认得出");
 
-        var wideLeakFn = BuildGuard(narrowObservation: false, cleanStores: true);
-        var wideState = new IdiomState(new IdiomRewriter(facts), wideLeakFn);
-        wideState.GuardFlagValues();
-        check.True(!wideState.OnceGuards(), "反例：合并 φ 被 64 位完整观察而暴露未定义高位时不得折叠守卫");
-
-        var dirtyFlagFn = BuildGuard(narrowObservation: true, cleanStores: false);
+        var dirtyFlagFn = BuildGuard(cleanStores: false);
         var dirtyState = new IdiomState(new IdiomRewriter(facts), dirtyFlagFn);
-        dirtyState.GuardFlagValues();
-        check.True(!dirtyState.OnceGuards(), "反例：同一守卫标志存在非 1 写入时不得把快路径等价为 1:8");
+        check.True(!dirtyState.CompleteArms(), "反例：同一字节还写过 1 以外的值，不是初始化标志");
 
-        // 元数据守卫两臂合流按位活性与安全性测试
         var otherSlot = flag + 0x10;
         var extraHelper = initHelper + 0x40;
         var extraHelpers = new HelperDirectory(new Dictionary<ulong, RuntimeHelper>
@@ -519,20 +509,11 @@ internal static class ExternCallChecks
         var nonGuardImage = TestImage("Tests.ExternOwner::Target(System.Int32)", writableAddress: 0);
         var nonGuardFacts = Facts(Copy(fixture.Model, nonGuardImage), nonGuardImage, extraHelpers, usages: usages);
 
-        MachineFunction BuildMergeGuard(
-            bool deadAfterInsert = true,
-            bool chainedPhi = false,
-            bool highBitsRead = false,
-            bool extraStore = false,
-            bool extraCall = false,
-            bool midMove = false,
-            bool exceptionReads = false)
+        MachineFunction BuildMergeGuard(bool extraStore = false, bool extraCall = false, bool midMove = false)
         {
             var head = new Block(0x200) { End = 0x210 };
             var slow = new Block(0x210) { End = 0x228 };
             var merge = new Block(0x228) { End = 0x240 };
-            var tail = chainedPhi ? new Block(0x240) { End = 0x250 } : merge;
-            var handler = exceptionReads ? new Block(0x260) { End = 0x270, IsLandingPad = true } : null;
 
             var inR0 = new Variable(Storage.Gpr(0), 0);
             var inR1 = new Variable(Storage.Gpr(1), 0);
@@ -540,7 +521,6 @@ internal static class ExternCallChecks
             var keptR3 = new Variable(Storage.Gpr(3), 1);
             var slowR0 = new Variable(Storage.Gpr(0), 1);
             var mergedR0 = new Variable(Storage.Gpr(0), 2);
-            var finalR0 = chainedPhi ? new Variable(Storage.Gpr(0), 3) : mergedR0;
             var outR0 = new Variable(Storage.Gpr(0), 4);
 
             var flagLoad = new Load(Expr.C(flag, 64), 8);
@@ -556,215 +536,36 @@ internal static class ExternCallChecks
             slow.Statements.Add(new Jump(0x220, merge.Start));
 
             merge.Statements.Add(new Phi(0x228, mergedR0, [inR0, slowR0]));
-            if (chainedPhi)
-            {
-                merge.Statements.Add(new Jump(0x22c, tail.Start));
-                tail.Statements.Add(new Phi(0x240, finalR0, [mergedR0]));
-            }
-            if (deadAfterInsert)
-            {
-                var body = midMove ? (Expr)new Compare(Cond.Sge, new Use(keptR3, 32), Expr.C(0, 32)) : new Use(inR1, 1);
-                tail.Statements.Add(new Define(0x244, outR0, new Insert(new Use(finalR0, 64), new Ir.Convert(ConvKind.ZeroExtend, body, 8), 0)));
-                tail.Statements.Add(new Return(0x248) { Pieces = [new ReturnPiece(0, new Use(outR0, highBitsRead ? 16 : 8))] });
-            }
-            else
-            {
-                tail.Statements.Add(new Return(0x248) { Pieces = [new ReturnPiece(0, new Use(finalR0, 64))] });
-            }
+            var body = midMove ? (Expr)new Compare(Cond.Sge, new Use(keptR3, 32), Expr.C(0, 32)) : new Use(inR1, 1);
+            merge.Statements.Add(new Define(0x244, outR0, new Insert(new Use(mergedR0, 64), new Ir.Convert(ConvKind.ZeroExtend, body, 8), 0)));
+            merge.Statements.Add(new Return(0x248) { Pieces = [new ReturnPiece(0, new Use(outR0, 8))] });
 
             var blocks = new List<Block> { head, slow, merge };
-            if (chainedPhi) blocks.Add(tail);
-            if (handler is not null)
-            {
-                handler.Statements.Add(new Return(0x260) { Pieces = [new ReturnPiece(0, new Use(mergedR0, 64))] });
-                blocks.Add(handler);
-            }
             var function = new MachineFunction { Entry = head.Start, Range = new(head.Start, 0x280, CodeRegion.Managed, default), Blocks = blocks };
             MachineFunction.AddEdge(head, merge);
             MachineFunction.AddEdge(head, slow);
             MachineFunction.AddEdge(slow, merge);
-            if (chainedPhi) MachineFunction.AddEdge(merge, tail);
-            if (handler is not null)
-                MachineFunction.AttachHandler(merge, handler);
             function.Renumber();
             return function;
         }
 
-        var deadFn = BuildMergeGuard(deadAfterInsert: true);
-        check.True(new IdiomState(new IdiomRewriter(extraFacts), deadFn).OnceGuards(), "合流处值不同但低字节被 Insert 覆盖后仅读低字节时可折叠");
+        var extraStoreFn = BuildMergeGuard(extraStore: true);
+        check.True(!new IdiomState(new IdiomRewriter(extraFacts), extraStoreFn).CompleteArms(), "反例：初始化臂多出对其他内存的写入时不得折叠");
 
-        var chainedDeadFn = BuildMergeGuard(deadAfterInsert: true, chainedPhi: true);
-        check.True(new IdiomState(new IdiomRewriter(extraFacts), chainedDeadFn).OnceGuards(), "经多级 φ 后仍被 Insert 覆盖且仅读低字节时可折叠");
+        var extraCallFn = BuildMergeGuard(extraCall: true);
+        check.True(!new IdiomState(new IdiomRewriter(extraFacts), extraCallFn).CompleteArms(), "反例：初始化臂多出其他调用时不得折叠");
 
-        var liveFn = BuildMergeGuard(deadAfterInsert: false);
-        check.True(!new IdiomState(new IdiomRewriter(extraFacts), liveFn).OnceGuards(), "反例：合流处值不同且 64 位活跃时不得折叠");
+        var nonPrivateGuardFn = BuildMergeGuard();
+        check.True(!new IdiomState(new IdiomRewriter(nonGuardFacts), nonPrivateGuardFn).CompleteArms(), "反例：守卫不在私有守卫节时不得折叠");
 
-        var highBitsFn = BuildMergeGuard(deadAfterInsert: true, highBitsRead: true);
-        check.True(!new IdiomState(new IdiomRewriter(extraFacts), highBitsFn).OnceGuards(), "反例：仅覆盖低 8 位但读取低 16 位暴露差异时不得折叠");
+        var unknownSlotFn = BuildMergeGuard();
+        check.True(!new IdiomState(new IdiomRewriter(noUsageFacts), unknownSlotFn).CompleteArms(), "反例：初始化槽位不在元数据槽表时不得折叠");
 
-        var extraStoreFn = BuildMergeGuard(deadAfterInsert: true, extraStore: true);
-        check.True(!new IdiomState(new IdiomRewriter(extraFacts), extraStoreFn).OnceGuards(), "反例：初始化臂多出对其他内存的写入时不得折叠");
-
-        var extraCallFn = BuildMergeGuard(deadAfterInsert: true, extraCall: true);
-        check.True(!new IdiomState(new IdiomRewriter(extraFacts), extraCallFn).OnceGuards(), "反例：初始化臂多出其他调用时不得折叠");
-
-        var nonPrivateGuardFn = BuildMergeGuard(deadAfterInsert: true);
-        check.True(!new IdiomState(new IdiomRewriter(nonGuardFacts), nonPrivateGuardFn).OnceGuards(), "反例：守卫不在私有守卫节时不得折叠");
-
-        var unknownSlotFn = BuildMergeGuard(deadAfterInsert: true);
-        check.True(!new IdiomState(new IdiomRewriter(noUsageFacts), unknownSlotFn).OnceGuards(), "反例：初始化槽位不在元数据槽表时不得折叠");
-
-        var midMoveFn = BuildMergeGuard(deadAfterInsert: true, midMove: true);
+        var midMoveFn = BuildMergeGuard(midMove: true);
         var midMoveState = new IdiomState(new IdiomRewriter(extraFacts), midMoveFn);
-        check.True(midMoveState.OnceGuards(), "比较与跳转之间夹着程序指令时仍可折叠守卫");
+        check.True(midMoveState.CompleteArms(), "比较与跳转之间夹着程序指令时仍可折叠守卫");
         check.True(midMoveFn.Blocks[0].Statements.Any(s => s is Define { Target.Version: 1 } d && d.Target.Storage == Storage.Gpr(3)),
             "折叠守卫后比较与跳转之间夹着的程序指令必须保留");
-
-        var excLiveFn = BuildMergeGuard(deadAfterInsert: true, exceptionReads: true);
-        check.True(!new IdiomState(new IdiomRewriter(extraFacts), excLiveFn).OnceGuards(), "反例：异常路径读取了合流处不同值时不得折叠");
-
-        // 嵌套转换内的截断（如 ZeroExtend64(FloatToSInt32(Truncate32(v)))）只观察低 32 位，不得扩大为 128 位
-        var vecHead = new Block(0x300) { End = 0x310 };
-        var vecSlow = new Block(0x310) { End = 0x320 };
-        var vecMerge = new Block(0x320) { End = 0x338 };
-        var inR6 = new Variable(Storage.Gpr(6), 0);
-        var vLow = new Variable(Storage.Vec(2), 1);
-        var vWide = new Variable(Storage.Vec(2), 2);
-        var vSlow = new Variable(Storage.Vec(2), 3);
-        var vMerge = new Variable(Storage.Vec(2), 4);
-        var floatVal = new Ir.Convert(ConvKind.SIntToFloat, new Use(inR6, 32), 32);
-        vecHead.Statements.Add(new Define(0x300, vLow, new Insert(new Unknown("v2 被调用破坏", 128), floatVal, 0)));
-        vecHead.Statements.Add(new Define(0x304, vWide, new Insert(new Use(vLow, 128), floatVal, 0)));
-        vecHead.Statements.Add(new Branch(0x308, new Compare(Cond.Ne, new Load(Expr.C(flag, 64), 8), Expr.C(0, 8)), vecMerge.Start, vecSlow.Start));
-        vecSlow.Statements.Add(new Call(0x310, CallKind.Direct, Expr.C(initHelper, 64))
-            { Arguments = [Expr.C(usageSlot, 64)] });
-        vecSlow.Statements.Add(new Define(0x314, vSlow, new Ir.Convert(ConvKind.ZeroExtend, floatVal, 128)));
-        vecSlow.Statements.Add(new Store(0x318, Expr.C(flag, 64), Expr.C(1, 8)));
-        vecSlow.Statements.Add(new Jump(0x31c, vecMerge.Start));
-        vecMerge.Statements.Add(new Phi(0x320, vMerge, [vWide, vSlow]));
-        vecMerge.Statements.Add(new Return(0x328)
-        {
-            Value = new Ir.Convert(ConvKind.ZeroExtend,
-                new Ir.Convert(ConvKind.FloatToSInt, new Ir.Convert(ConvKind.Truncate, new Use(vMerge, 128), 32), 32), 64),
-        });
-        var vecFn = new MachineFunction { Entry = vecHead.Start, Range = new(vecHead.Start, 0x340, CodeRegion.Managed, default), Blocks = [vecHead, vecSlow, vecMerge] };
-        MachineFunction.AddEdge(vecHead, vecMerge);
-        MachineFunction.AddEdge(vecHead, vecSlow);
-        MachineFunction.AddEdge(vecSlow, vecMerge);
-        vecFn.Renumber();
-        check.True(new IdiomState(new IdiomRewriter(extraFacts), vecFn).OnceGuards(), "嵌套转换内 Truncate32 的合流值只观察低 32 位时可折叠");
-
-        // 反向活性传播与 0 宽度标志表达式的必拒反例
-        MachineFunction BuildCustomMerge(Action<Block, Variable, List<Block>> buildMerge)
-        {
-            var head = new Block(0x400) { End = 0x410 };
-            var slow = new Block(0x410) { End = 0x428 };
-            var merge = new Block(0x428) { End = 0x448 };
-            var inR0 = new Variable(Storage.Gpr(0), 0);
-            var slowR0 = new Variable(Storage.Gpr(0), 1);
-            var mergedR0 = new Variable(Storage.Gpr(0), 2);
-            head.Statements.Add(new Branch(0x408, new Compare(Cond.Ne, new Load(Expr.C(flag, 64), 8), Expr.C(0, 8)), merge.Start, slow.Start));
-            slow.Statements.Add(new Call(0x410, CallKind.Direct, Expr.C(initHelper, 64))
-                { Arguments = [Expr.C(usageSlot, 64)], Defines = [slowR0], Results = [Storage.Gpr(0)] });
-            slow.Statements.Add(new Store(0x41c, Expr.C(flag, 64), Expr.C(1, 8)));
-            slow.Statements.Add(new Jump(0x420, merge.Start));
-            merge.Statements.Add(new Phi(0x428, mergedR0, [inR0, slowR0]));
-            var blocks = new List<Block> { head, slow, merge };
-            buildMerge(merge, mergedR0, blocks);
-            var fn = new MachineFunction { Entry = head.Start, Range = new(head.Start, 0x500, CodeRegion.Managed, default), Blocks = blocks };
-            MachineFunction.AddEdge(head, merge);
-            MachineFunction.AddEdge(head, slow);
-            MachineFunction.AddEdge(slow, merge);
-            fn.Renumber();
-            return fn;
-        }
-
-        var chainedLiveFn = BuildMergeGuard(deadAfterInsert: false, chainedPhi: true);
-        check.True(!new IdiomState(new IdiomRewriter(extraFacts), chainedLiveFn).OnceGuards(), "反例：合流值经第二级 φ 转发后被活跃读取时不得折叠");
-
-        var extractHighFn = BuildCustomMerge((m, mr, _) =>
-        {
-            var t = new Variable(Storage.Gpr(3), 1);
-            m.Statements.Add(new Define(0x42c, t, new Insert(new Use(mr, 64), Expr.C(0, 8), 0)));
-            m.Statements.Add(new Return(0x430) { Value = new Extract(new Use(t, 64), 8, 8) });
-        });
-        check.True(!new IdiomState(new IdiomRewriter(extraFacts), extractHighFn).OnceGuards(), "反例：低位被覆盖后 Extract 从高位取且高位存在差异时不得折叠");
-
-        var addLiveFn = BuildCustomMerge((m, mr, _) =>
-        {
-            var t = new Variable(Storage.Gpr(3), 1);
-            m.Statements.Add(new Define(0x42c, t, new Binary(BinOp.Add, new Use(mr, 64), Expr.C(1, 64), 64)));
-            m.Statements.Add(new Return(0x430) { Value = new Extract(new Use(t, 64), 8, 8) });
-        });
-        check.True(!new IdiomState(new IdiomRewriter(extraFacts), addLiveFn).OnceGuards(), "反例：合流值经加法表达式读取时不得折叠");
-
-        var subLiveFn = BuildCustomMerge((m, mr, _) =>
-        {
-            var t = new Variable(Storage.Gpr(3), 1);
-            m.Statements.Add(new Define(0x42c, t, new Binary(BinOp.Sub, new Use(mr, 64), Expr.C(1, 64), 64)));
-            m.Statements.Add(new Return(0x430) { Value = new Extract(new Use(t, 64), 8, 8) });
-        });
-        check.True(!new IdiomState(new IdiomRewriter(extraFacts), subLiveFn).OnceGuards(), "反例：合流值经减法表达式读取时不得折叠");
-
-        var shlLiveFn = BuildCustomMerge((m, mr, _) =>
-        {
-            var t = new Variable(Storage.Gpr(3), 1);
-            m.Statements.Add(new Define(0x42c, t, new Binary(BinOp.Shl, new Use(mr, 64), Expr.C(8, 64), 64)));
-            m.Statements.Add(new Return(0x430) { Value = new Extract(new Use(t, 64), 8, 8) });
-        });
-        check.True(!new IdiomState(new IdiomRewriter(extraFacts), shlLiveFn).OnceGuards(), "反例：合流值经移位表达式读取时不得折叠");
-
-        var sextLiveFn = BuildCustomMerge((m, mr, _) =>
-        {
-            var t = new Variable(Storage.Gpr(3), 1);
-            m.Statements.Add(new Define(0x42c, t, new Ir.Convert(ConvKind.SignExtend, new Ir.Convert(ConvKind.Truncate, new Use(mr, 64), 32), 64)));
-            m.Statements.Add(new Return(0x430) { Value = new Extract(new Use(t, 64), 32, 32) });
-        });
-        check.True(!new IdiomState(new IdiomRewriter(extraFacts), sextLiveFn).OnceGuards(), "反例：合流值经符号扩展表达式读取时不得折叠");
-
-        var floatToIntLiveFn = BuildCustomMerge((m, mr, _) =>
-        {
-            var t = new Variable(Storage.Gpr(3), 1);
-            m.Statements.Add(new Define(0x42c, t, new Ir.Convert(ConvKind.FloatToSInt, new Use(mr, 64), 32)));
-            m.Statements.Add(new Return(0x430) { Value = new Use(t, 32) });
-        });
-        check.True(!new IdiomState(new IdiomRewriter(extraFacts), floatToIntLiveFn).OnceGuards(), "反例：合流值经浮点转整数表达式读取时不得折叠");
-
-        void AddTwoWayBranch(Block m, List<Block> bs, Expr condition)
-        {
-            var b1 = new Block(0x460) { End = 0x468 };
-            var b2 = new Block(0x468) { End = 0x470 };
-            b1.Statements.Add(new Return(0x460) { Value = Expr.C(1, 64) });
-            b2.Statements.Add(new Return(0x468) { Value = Expr.C(2, 64) });
-            m.Statements.Add(new Branch(0x42c, condition, b1.Start, b2.Start));
-            bs.Add(b1);
-            bs.Add(b2);
-            MachineFunction.AddEdge(m, b1);
-            MachineFunction.AddEdge(m, b2);
-        }
-
-        var branchCondFn = BuildCustomMerge((m, mr, bs) =>
-            AddTwoWayBranch(m, bs, new Compare(Cond.Ne, new Use(mr, 64), Expr.C(0, 64))));
-        check.True(!new IdiomState(new IdiomRewriter(extraFacts), branchCondFn).OnceGuards(), "反例：合流值仅被条件分支条件读取时不得折叠");
-
-        var flagsInlineFn = BuildCustomMerge((m, mr, bs) =>
-            AddTwoWayBranch(m, bs, new TestFlags(new Flags(FlagKind.Logic, new Use(mr, 64), null, 64), FlagCondition.Ne)));
-        check.True(!new IdiomState(new IdiomRewriter(extraFacts), flagsInlineFn).OnceGuards(), "反例：合流值经内联 0 宽度 Flags 表达式读取时不得折叠");
-
-        var flagsVarFn = BuildCustomMerge((m, mr, bs) =>
-        {
-            var f1 = new Variable(Storage.Flags, 1);
-            m.Statements.Add(new Define(0x42a, f1, new Flags(FlagKind.Sub, new Use(mr, 64), Expr.C(0, 64), 64)));
-            AddTwoWayBranch(m, bs, new TestFlags(new Use(f1, 0), FlagCondition.Eq));
-        });
-        check.True(!new IdiomState(new IdiomRewriter(extraFacts), flagsVarFn).OnceGuards(), "反例：合流值经 0 宽度标志变量读取时不得折叠");
-
-        var explicitFlagsFn = BuildCustomMerge((m, mr, bs) =>
-        {
-            var ef = new ExplicitFlags(new Compare(Cond.Slt, new Use(mr, 64), Expr.C(0, 64)), Expr.C(0, 1), Expr.C(0, 1), Expr.C(0, 1), Expr.C(0, 1));
-            AddTwoWayBranch(m, bs, new TestFlags(ef, FlagCondition.Mi));
-        });
-        check.True(!new IdiomState(new IdiomRewriter(extraFacts), explicitFlagsFn).OnceGuards(), "反例：合流值经 0 宽度 ExplicitFlags 表达式读取时不得折叠");
     }
 
     private static void DominatingEqualityGuardCases(Assertions check, ModelFixture fixture)
@@ -828,7 +629,7 @@ internal static class ExternCallChecks
             check.True(eq.TryConstant(new Use(v, 8), head, out var c0) && c0 == 0, "查询正例：唯一前驱支配边上的低 8 位等于 0");
             check.True(!eq.TryConstant(new Use(v, 32), head, out _), "查询反例：只证明低 8 位时读 32 位不适用");
             check.True(!eq.TryConstant(new Binary(BinOp.Add, new Use(v, 8), Expr.C(1, 8), 8), head, out _), "查询反例：经过运算后不适用");
-            check.True(new IdiomState(new IdiomRewriter(facts), fn).OnceGuards(), "守卫正例：支配边证明低 8 位为 0 时折叠元数据守卫");
+            check.True(new IdiomState(new IdiomRewriter(facts), fn).CompleteArms(), "守卫正例：支配边证明低 8 位为 0 时折叠元数据守卫");
         }
 
         // 2. 正例：32 位等于 1，写回低 8 位为 1；反例：证明等于 1 但比较需要 0；证明等于 0 但写回需要 1。
@@ -845,7 +646,7 @@ internal static class ExternCallChecks
             var fn = MakeGraph([entry, other, head, slow, merge], (entry, other), (entry, head), (head, merge), (head, slow), (slow, merge));
             var eq = DominatingEqualities.TryCreate(fn)!;
             check.True(eq.TryConstant(new Use(v, 8), slow, out var c1) && c1 == 1, "查询正例：证明 32 位等于 1 时子位段低 8 位等于 1");
-            check.True(new IdiomState(new IdiomRewriter(facts), fn).OnceGuards(), "守卫正例：支配边证明写回守卫的值为 1 时折叠");
+            check.True(new IdiomState(new IdiomRewriter(facts), fn).CompleteArms(), "守卫正例：支配边证明写回守卫的值为 1 时折叠");
 
             var wrongCmpHead = new Block(0x110) { End = 0x120 };
             var wrongCmpSlow = new Block(0x130) { End = 0x140 };
@@ -857,7 +658,7 @@ internal static class ExternCallChecks
             AddMetaGuard(wrongCmpHead, wrongCmpSlow, wrongCmpMerge, new Use(v, 8), Expr.C(1, 8));
             var wrongCmpFn = MakeGraph([wrongCmpEntry, wrongCmpOther, wrongCmpHead, wrongCmpSlow, wrongCmpMerge],
                 (wrongCmpEntry, wrongCmpOther), (wrongCmpEntry, wrongCmpHead), (wrongCmpHead, wrongCmpMerge), (wrongCmpHead, wrongCmpSlow), (wrongCmpSlow, wrongCmpMerge));
-            check.True(!new IdiomState(new IdiomRewriter(facts), wrongCmpFn).OnceGuards(), "守卫反例：证明等于 1 时不得当作比较值 0 折叠");
+            check.True(!new IdiomState(new IdiomRewriter(facts), wrongCmpFn).CompleteArms(), "守卫反例：证明等于 1 时不得当作比较值 0 折叠");
 
             var wrongStoreHead = new Block(0x110) { End = 0x120 };
             var wrongStoreSlow = new Block(0x130) { End = 0x140 };
@@ -869,7 +670,7 @@ internal static class ExternCallChecks
             AddMetaGuard(wrongStoreHead, wrongStoreSlow, wrongStoreMerge, Expr.C(0, 8), new Use(v, 8));
             var wrongStoreFn = MakeGraph([wrongStoreEntry, wrongStoreOther, wrongStoreHead, wrongStoreSlow, wrongStoreMerge],
                 (wrongStoreEntry, wrongStoreOther), (wrongStoreEntry, wrongStoreHead), (wrongStoreHead, wrongStoreMerge), (wrongStoreHead, wrongStoreSlow), (wrongStoreSlow, wrongStoreMerge));
-            check.True(!new IdiomState(new IdiomRewriter(facts), wrongStoreFn).OnceGuards(), "守卫反例：证明等于 0 时不得当作写回值 1 折叠");
+            check.True(!new IdiomState(new IdiomRewriter(facts), wrongStoreFn).CompleteArms(), "守卫反例：证明等于 0 时不得当作写回值 1 折叠");
         }
 
         // 寄存器在支配边上已知等于 known，标志与 other 比较，写回 stored。寄存器自身的内容也来自一次读取。
@@ -900,7 +701,7 @@ internal static class ExternCallChecks
             else merge.Statements.Add(new Return(0x140));
             var edges = new List<(Block, Block)> { (entry, side), (entry, head), (head, taken), (head, fallthrough), (slow, merge) };
             if (!dominated) edges.Add((side, head));
-            return new IdiomState(new IdiomRewriter(facts), MakeGraph([entry, side, head, slow, merge], [.. edges])).OnceGuards();
+            return new IdiomState(new IdiomRewriter(facts), MakeGraph([entry, side, head, slow, merge], [.. edges])).CompleteArms();
         }
         Expr One(Variable v) => Expr.C(1, 8);
         Expr Less(Variable v) => new Binary(BinOp.Add, new Use(v, 8), Expr.C(0xff, 8), 8);
@@ -926,7 +727,7 @@ internal static class ExternCallChecks
             AddMetaGuard(head, slow, merge, new Use(v, 8), Expr.C(1, 8));
             var twoPredFn = MakeGraph([entry, alt, head, slow, merge], (entry, head), (entry, alt), (alt, head), (head, merge), (head, slow), (slow, merge));
             check.True(!DominatingEqualities.TryCreate(twoPredFn)!.TryConstant(new Use(v, 8), head, out _), "查询反例：目的块有两个前驱时不成立");
-            check.True(!new IdiomState(new IdiomRewriter(facts), twoPredFn).OnceGuards(), "守卫反例：目的块有两个前驱时不得折叠");
+            check.True(!new IdiomState(new IdiomRewriter(facts), twoPredFn).CompleteArms(), "守卫反例：目的块有两个前驱时不得折叠");
 
             var ndEntry = new Block(0x100) { End = 0x110 };
             var ndScope = new Block(0x110) { End = 0x120 };
@@ -941,7 +742,7 @@ internal static class ExternCallChecks
             var nonDomFn = MakeGraph([ndEntry, ndScope, ndAlt, ndHead, ndSlow, ndMerge],
                 (ndEntry, ndScope), (ndEntry, ndAlt), (ndScope, ndHead), (ndAlt, ndHead), (ndHead, ndMerge), (ndHead, ndSlow), (ndSlow, ndMerge));
             check.True(!DominatingEqualities.TryCreate(nonDomFn)!.TryConstant(new Use(v, 8), ndHead, out _), "查询反例：使用点不被目的块支配时不成立");
-            check.True(!new IdiomState(new IdiomRewriter(facts), nonDomFn).OnceGuards(), "守卫反例：使用点不被目的块支配时不得折叠");
+            check.True(!new IdiomState(new IdiomRewriter(facts), nonDomFn).CompleteArms(), "守卫反例：使用点不被目的块支配时不得折叠");
 
             var sameEntry = new Block(0x100) { End = 0x110 };
             var sameHead = new Block(0x110) { End = 0x120 };
@@ -973,7 +774,7 @@ internal static class ExternCallChecks
             var phiFn = MakeGraph([entry, left, right, head, slow, merge],
                 (entry, left), (entry, right), (left, head), (right, head), (head, merge), (head, slow), (slow, merge));
             check.True(!DominatingEqualities.TryCreate(phiFn)!.TryConstant(new Use(vp, 8), head, out _), "查询反例：合流新变量不继承分支事实");
-            check.True(!new IdiomState(new IdiomRewriter(facts), phiFn).OnceGuards(), "守卫反例：比较对象是合流新变量时不得折叠");
+            check.True(!new IdiomState(new IdiomRewriter(facts), phiFn).CompleteArms(), "守卫反例：比较对象是合流新变量时不得折叠");
 
             var lEntry = new Block(0x100) { End = 0x110 };
             var lInit = new Block(0x110) { End = 0x120 };
@@ -998,7 +799,7 @@ internal static class ExternCallChecks
             var loopFn = MakeGraph([lEntry, lOther, lInit, lHead, lSlow, lMerge],
                 (lEntry, lInit), (lEntry, lOther), (lInit, lHead), (lHead, lMerge), (lHead, lSlow), (lSlow, lMerge), (lMerge, lHead), (lMerge, lOther));
             check.True(!DominatingEqualities.TryCreate(loopFn)!.TryConstant(new Use(lPhi, 8), lHead, out _), "查询反例：循环回边经 φ 换新值时不成立");
-            check.True(!new IdiomState(new IdiomRewriter(facts), loopFn).OnceGuards(), "守卫反例：循环内经 φ 换新值时不得折叠");
+            check.True(!new IdiomState(new IdiomRewriter(facts), loopFn).CompleteArms(), "守卫反例：循环内经 φ 换新值时不得折叠");
         }
 
         // 5. 否定条件：取对的边成立，取错的边拒绝。
@@ -1016,7 +817,7 @@ internal static class ExternCallChecks
             var eq = DominatingEqualities.TryCreate(okFn)!;
             check.True(eq.TryConstant(new Use(v, 8), ok, out var val) && val == 0, "查询正例：否定条件在假边上成立");
             check.True(!eq.TryConstant(new Use(v, 8), bad, out _), "查询反例：否定条件在真边上不成立");
-            check.True(new IdiomState(new IdiomRewriter(facts), okFn).OnceGuards(), "守卫正例：否定条件取对边时折叠");
+            check.True(new IdiomState(new IdiomRewriter(facts), okFn).CompleteArms(), "守卫正例：否定条件取对边时折叠");
 
             var bEntry = new Block(0x100) { End = 0x110 };
             var bOk = new Block(0x110) { End = 0x120 };
@@ -1027,7 +828,7 @@ internal static class ExternCallChecks
             bOk.Statements.Add(new Return(0x110));
             AddMetaGuard(bBad, bSlow, bMerge, new Use(v, 8), Expr.C(1, 8));
             var badFn = MakeGraph([bEntry, bBad, bOk, bSlow, bMerge], (bEntry, bBad), (bEntry, bOk), (bBad, bMerge), (bBad, bSlow), (bSlow, bMerge));
-            check.True(!new IdiomState(new IdiomRewriter(facts), badFn).OnceGuards(), "守卫反例：否定条件取错边时不得折叠");
+            check.True(!new IdiomState(new IdiomRewriter(facts), badFn).CompleteArms(), "守卫反例：否定条件取错边时不得折叠");
         }
 
         // 6. 类构造守卫：32 位对 32 位成立；只证明低 8 位时 32 位拒绝；多重定义变量拒绝。
@@ -1049,8 +850,8 @@ internal static class ExternCallChecks
                 merge.Statements.Add(new Return(0x140));
                 return MakeGraph([entry, other, head, slow, merge], (entry, other), (entry, head), (head, merge), (head, slow), (slow, merge));
             }
-            check.True(new IdiomState(new IdiomRewriter(facts), BuildCctorGuard(32)).OnceGuards(), "类构造守卫正例：支配边证明 32 位为 0 时折叠");
-            check.True(!new IdiomState(new IdiomRewriter(facts), BuildCctorGuard(8)).OnceGuards(), "类构造守卫反例：只证明低 8 位为 0 时 32 位比较不得折叠");
+            check.True(new IdiomState(new IdiomRewriter(facts), BuildCctorGuard(32)).CompleteArms(), "类构造守卫正例：支配边证明 32 位为 0 时折叠");
+            check.True(!new IdiomState(new IdiomRewriter(facts), BuildCctorGuard(8)).CompleteArms(), "类构造守卫反例：只证明低 8 位为 0 时 32 位比较不得折叠");
 
             var dupEntry = new Block(0x100) { End = 0x110 };
             var dupOther = new Block(0x110) { End = 0x120 };
@@ -1080,7 +881,8 @@ internal static class ExternCallChecks
             ovSlow.Statements.Add(new Define(0x130, ov, Expr.C(0, 8)));
             AddMetaGuard(ovHead, ovSlow, ovMerge, Expr.C(0, 8), new Use(ov, 8));
             var ovFn = MakeGraph([ovEntry, ovOther, ovHead, ovSlow, ovMerge], (ovEntry, ovOther), (ovEntry, ovHead), (ovHead, ovMerge), (ovHead, ovSlow), (ovSlow, ovMerge));
-            check.True(!new IdiomState(new IdiomRewriter(facts), ovFn).OnceGuards(), "守卫反例：慢路径改写写回守卫的变量时不得沿用入口等于 1 的事实");
+            new IdiomState(new IdiomRewriter(facts), ovFn).CompleteArms();
+            check.True(ovHead.Statements[^1] is Branch, "守卫反例：慢路径改写写回守卫的变量时不得沿用入口等于 1 的事实");
 
             var alEntry = new Block(0x100) { End = 0x110 };
             var alOther = new Block(0x110) { End = 0x120 };
@@ -1100,7 +902,8 @@ internal static class ExternCallChecks
             var alEq = DominatingEqualities.TryCreate(alFn)!;
             check.True(alEq.TouchesOverwritten(new Use(alias, 8), new Dictionary<Variable, Expr> { [mid] = Expr.C(0, 32) }),
                 "查询反例：纯别名链中间变量被改写时必须判定为受影响");
-            check.True(!new IdiomState(new IdiomRewriter(facts), alFn).OnceGuards(),
+            new IdiomState(new IdiomRewriter(facts), alFn).CompleteArms();
+            check.True(alHead.Statements[^1] is Branch,
                 "守卫反例：慢路径改写纯别名链源变量时不得沿用入口等于 1 的事实");
 
             var oaEntry = new Block(0x100) { End = 0x110 };

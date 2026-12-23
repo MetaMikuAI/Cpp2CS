@@ -40,6 +40,13 @@ internal static class CheckedReferenceValuesPass
 
                 if (target is null)
                     continue;
+                // 每轮拆分都会再来一次：已经补过时只把新露出来的使用换过去，不再补一条接在前一条后面。
+                var done = join.Statements.FindIndex(s => s is Call { Op.Operand: TypeRef same, SameObject: not CastEquality.None, Arguments: [Use subject] } && subject.Variable == obj.Variable && same.Equals(target));
+                if (done >= 0)
+                {
+                    changed |= CheckedClassValues.Refine(state.function, join, done + 1, obj, ((Call)join.Statements[done]).Defines[0], dominators);
+                    continue;
+                }
                 var cast = state.Fresh();
                 state.RefineReferenceUses(join, 0, obj, cast, dominators);
                 join.Statements.Insert(join.Statements.TakeWhile(s => s is Phi).Count(), new Call(join.Start, CallKind.Direct, Expr.C(0, 64)) { Op = new RuntimeOp(OpKind.IsInst, target), SameObject = CastEquality.AfterCall, Arguments = [obj], Results = [cast.Storage], Defines = [cast], });

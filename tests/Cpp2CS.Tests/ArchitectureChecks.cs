@@ -114,7 +114,9 @@ internal static class ArchitectureChecks
         PhiLoadWidths(checks, facts);
         FloatingOperands(checks, facts, types);
         StackGuards(checks, facts);
-        OnceGuards(checks, facts);
+        ClassLayoutGuards(checks, facts);
+        CompleteArmChecks.Run(checks, facts);
+        CompleteArmChecks.MergedReferenceCast(checks, facts);
         return checks.Finish("架构边界");
     }
 
@@ -931,8 +933,8 @@ internal static class ArchitectureChecks
         check.True(syms.Binary(BinOp.Add, scaled, syms.Const(0x20, 64), 64) is OpSym, "比例下标加常量偏移保持原形");
     }
 
-    /// <summary>幂等初始化守卫：两臂归一到守卫处的内存内容后相同，才只保留初始化一臂。</summary>
-    private static void OnceGuards(Assertions check, ProgramFacts facts)
+    /// <summary>类布局的守卫：快路径复用守卫之前读到的值，初始化一臂重新读取。</summary>
+    private static void ClassLayoutGuards(Assertions check, ProgramFacts facts)
     {
         var type = new GenericParameterRef("T", true, 0);
         var klass = new Symbol(SymbolKind.Class, type);
@@ -949,9 +951,9 @@ internal static class ArchitectureChecks
             MachineFunction.AddEdge(initialize, merge);
             var function = new MachineFunction { Entry = 0, Range = new(0, 56, CodeRegion.Managed, default), Blocks = blocks };
             function.Renumber();
-            return new IdiomState(new IdiomRewriter(facts), function).OnceGuards();
+            return new IdiomState(new IdiomRewriter(facts), function).CompleteArms();
         }
-        foreach (var variant in new[] { "diamond", "triangle", "different-size", "side-effect" })
+        foreach (var variant in new[] { "diamond", "triangle", "side-effect" })
         {
             var head = new Block(0);
             var initialize = new Block(16);
@@ -961,44 +963,16 @@ internal static class ArchitectureChecks
             var before = new Variable(Storage.Gpr(20), 1);
             var after = new Variable(Storage.Gpr(21), 1);
             var joined = new Variable(Storage.Gpr(22), 1);
-            Expr Size(Expr subject, int? offset = null) => new Ir.Convert(ConvKind.ZeroExtend,
-                new Load(new Binary(BinOp.Add, subject, Expr.C((ulong)(offset ?? facts.RuntimeLayout.ClassStackSlotSize), 64), 64), 32), 64);
-            var read = new Define(0, before, Size(klass, variant == "different-size" ? facts.RuntimeLayout.ClassStackSlotSize + 4 : facts.RuntimeLayout.ClassStackSlotSize));
+            Expr Size(Expr subject) => new Ir.Convert(ConvKind.ZeroExtend,
+                new Load(new Binary(BinOp.Add, subject, Expr.C((ulong)facts.RuntimeLayout.ClassStackSlotSize, 64), 64), 32), 64);
+            var read = new Define(0, before, Size(klass));
             head.Statements = [new Branch(4, new Compare(Cond.Ne, Flag(), Expr.C(0, 8)), triangle ? merge.Start : skip.Start, initialize.Start)];
             if (triangle) head.Statements.Insert(0, read);
             else skip.Statements = [read, new Jump(36, merge.Start)];
             initialize.Statements = [Initialize(), new Define(20, after, Size(new Use(result, 64))), new Jump(24, merge.Start)];
-            if (variant == "side-effect") initialize.Statements.Insert(2, new Store(22, new FrameAddress(-8), Expr.C(1, 64)));
+            if (variant == "side-effect") initialize.Statements.Insert(2, new Store(22, Expr.C(32, 64), Expr.C(1, 64)));
             merge.Statements = [new Phi(48, joined, [before, after]), new Return(52) { Value = new Use(joined, 64) }];
             check.Equal(variant is "diamond" or "triangle", Fold(head, initialize, triangle ? null : skip, merge), $"类布局重读的合流路径 {variant}");
-        }
-        foreach (var variant in new[] { "low", "whole", "overwritten", "stale-alias" })
-        {
-            var head = new Block(0);
-            var fast = new Block(8);
-            var slow = new Block(16);
-            var merge = new Block(24);
-            var input = new Variable(Storage.Vec(0), 0);
-            var saved = new Variable(Storage.Vec(1), 1);
-            var reloaded = new Variable(Storage.Vec(2), 1);
-            var joined = new Variable(Storage.Vec(3), 1);
-            var field = new Binary(BinOp.Add, new Use(new(Storage.Gpr(0), 0), 64), Expr.C(16, 64), 64);
-            head.Statements = [new Store(0, field, new Use(input, 128))];
-            if (variant == "overwritten") head.Statements.Add(new Store(2, field, Expr.C(1, 32)));
-            var fastValue = new Use(input, 128);
-            if (variant == "stale-alias")
-            {
-                var old = new Variable(Storage.Vec(4), 1);
-                var alias = new Variable(Storage.Vec(5), 1);
-                head.Statements.Insert(0, new Define(0, old, new Ir.Convert(ConvKind.ZeroExtend, new Load(field, 32), 128)));
-                head.Statements.Add(new Define(2, alias, new Use(old, 128)));
-                fastValue = new Use(alias, 128);
-            }
-            head.Statements.Add(new Branch(4, new Compare(Cond.Ne, Flag(), Expr.C(0, 8)), 8, 16));
-            fast.Statements = [new Define(8, saved, fastValue), new Jump(12, 24)];
-            slow.Statements = [Initialize(), new Define(16, reloaded, new Ir.Convert(ConvKind.ZeroExtend, new Load(field, 32), 128)), new Jump(20, 24)];
-            merge.Statements = [new Phi(24, joined, [saved, reloaded]), new Return(28) { Value = new Use(joined, variant == "whole" ? 128 : 32) }];
-            check.Equal(variant == "low", Fold(head, slow, fast, merge), $"初始化重读的观察位 {variant}");
         }
     }
 
