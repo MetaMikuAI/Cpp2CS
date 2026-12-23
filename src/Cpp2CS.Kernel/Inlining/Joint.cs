@@ -170,7 +170,8 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
                 var produced = a.Value ?? Produced?.Invoke(path.A);
                 if (next.Kind == StopKind.Fork)
                 {
-                    var settled = Settled?.Invoke(path) == true;
+                    // 构造出来的值里还有没绑定的形参，这处判断又可能就是模板自己做过的那一次时，走过去才看得到调用方的那一份值。
+                    var settled = Settled?.Invoke(path) == true && !(a.Value is null && produced is not null && Solver.Apply(produced).HasFormal && Resembles(path, next.Alternatives!));
                     if (settled) BindAtReturn(path, produced);
                     // 分叉的条件是模板自己做过的检查时不算分叉：它已经在 Φ 里，只是写在还没有绑定的形参上。
                     if (Repeats(path, next.Alternatives!) is { } known)
@@ -353,6 +354,10 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         Align(path, alternatives);
         return Decided();
     }
+
+    /// <summary>分叉的条件与模板做过的某个检查只差形参还没有绑定。</summary>
+    private bool Resembles(JointPath path, Term[] alternatives) => path.Phi.Skip(entryLiterals).Select(Solver.Apply)
+        .Any(known => known.HasFormal && alternatives.Any(l => Solver.Match(known, Solver.Apply(l), new(ReferenceEqualityComparer.Instance))));
 
     /// <summary>分叉的条件就是返回值的真假。</summary>
     private bool Tests(Term? returned, Term[] alternatives)

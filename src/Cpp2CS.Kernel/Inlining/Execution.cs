@@ -955,6 +955,13 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
                         Term value;
                         switch (check.Node)
                         {
+                            // 第一个元素的地址，不看长度。
+                            case ArrayDataValue:
+                                {
+                                    if (Check(phi, NullTest(operand), NullReference) is { } stop) return stop;
+                                    value = Terms.Address(Terms.ElementRoot(operand, Terms.Constant(0, 32), FieldPath.Empty));
+                                    break;
+                                }
                             case CheckedCastValue cast:
                                 {
                                     var fails = Terms.Operation(OpCode.CastFails, 0, 1, cast.Target, operand);

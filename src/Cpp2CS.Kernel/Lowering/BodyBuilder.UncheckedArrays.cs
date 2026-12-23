@@ -254,9 +254,11 @@ internal sealed partial class BodyBuilder
         var element = array.Type is ArrayRef a ? a.Element : location.Type;
         if (Unchecked(location, element, store, reference) is var (from, distance))
         {
-            // 只取地址时空数组也合法，写成 ref a[0] 会多抛异常。
-            if (!Unsafely(element)) return Hole(address, "内存 取没有检查过下标的元素的地址要用核心库的内部方法，这里引用不到", element);
-            ManagedValue start = from is null ? new ArrayDataValue(array, element) : new AddressValue(new ArrayElementValue(array, ElementIndex(from, address), element, Width(element)));
+            // 只取地址时空数组也合法，写成 ref a[0] 会多抛异常。从数据区开头取的多半是内联进来的库方法（由数组构造 Span），等内联的逆来认。
+            const string internals = "内存 取没有检查过下标的元素的地址要用核心库的内部方法，这里引用不到";
+            var reached = Unsafely(element);
+            if (!reached && from is not null) return Hole(address, internals, element);
+            ManagedValue start = from is null ? new ArrayDataValue(array, element) { Pending = reached ? null : new PendingAccess(address, internals, false) } : new AddressValue(new ArrayElementValue(array, ElementIndex(from, address), element, Width(element)));
             return new IndirectValue(SymTable.IsZero(distance) ? start : new PointerOffsetValue(start, Elements(distance, element, address)), element, Width(element));
         }
         var index = location.Index is { } i ? ElementIndex(i, address) : new ConstantValue((ulong)location.ConstantIndex, types.Int32, 32);

@@ -966,7 +966,7 @@ internal sealed class Program
                         ops.Add(new ValueEventOp(statement, t, value, operands));
                         return t;
                     }
-                case CheckedCastValue or UnboxValue or UnboxAddressValue:
+                case CheckedCastValue or UnboxValue or UnboxAddressValue or ArrayDataValue:
                     {
                         var operand = Value(ManagedValues.Children(value).Single());
                         var t = Temp();

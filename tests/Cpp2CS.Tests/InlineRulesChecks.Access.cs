@@ -86,6 +86,7 @@ internal static partial class InlineRulesChecks
         Access_ValueFromFactory(check);
         Access_ObjectFromFactory(check);
         Access_TemplateChecksAfterReturn(check);
+        Access_NullCheckBelongsToCall(check);
         Access_ReturnedTruthDecides(check);
         Access_TypeConstructedAtStartup(check);
         Access_FoldedConstantArgument(check);
@@ -125,6 +126,8 @@ internal static partial class InlineRulesChecks
         Access_ComparedStorage(check);
         Access_ConstructorBehindHiddenOne(check);
         Access_ConstructorIntoStaticField(check);
+        Access_ViewOfArray(check);
+        Access_ArrayDataOfNull(check);
     }
 
     /// <summary>引用类型实参共享代码：在 Slot&lt;string&gt; 上折回时不能选 Slot&lt;Item&gt; 的方法。</summary>
@@ -263,6 +266,30 @@ internal static partial class InlineRulesChecks
                 (0x40, [new ManagedReturn(0x40, f.Int(0))])), (empty, template));
             check.Equal(!reused, Lab.Found(result, empty) is not null, reused ? "访问权限：长度之后还要用，属性只给出真假，不折回" : "访问权限：调用方对数组的判空就是模板做过的那一次");
         }
+    }
+
+    /// <summary>if (events.HasAny) Use(true)，HasAny =&gt; first != null || second != null：调用之前的判空也是模板自己的，要一起收进去，不能剩在 callvirt 前面。</summary>
+    private static void Access_NullCheckBelongsToCall(Assertions check)
+    {
+        var f = new Lab();
+        var events = f.Class("Events");
+        var type = Env.Ref(events);
+        var fields = new[] { "first", "second" }.Select(n => f.E.AddField(events, n, FieldAttributes.Private, f.Object)).ToArray();
+        var any = f.Instance(events, "get_HasAny", f.E.Bool);
+        var self = new ArgumentValue(-1, type, 64);
+        var (first, second, held, boxed) = (f.Local(1, f.Object), f.Local(2, f.Object), f.Local(3, type), f.Local(4, f.Object));
+        var template = f.Blocks(any,
+            (1, [f.Let(1, first, f.Field(self, fields[0])), new ManagedBranch(2, f.Equal(first, f.Null(f.Object)), Lab.To(4), Lab.To(8))]),
+            (4, [f.Let(4, second, f.Field(self, fields[1])), new ManagedReturn(5, f.Equal(second, f.Null(f.Object), Cond.Ne))]),
+            (8, [new ManagedReturn(8, new ConstantValue(1, f.E.Bool, 8))]));
+        var caller = f.Caller(f.E.Void);
+        var result = f.Fold(caller, f.Blocks(caller,
+            (0x10, [f.Call(0x10, f.Method(f.Pool, "Find", type), held, null), new ManagedJump(0x11, Lab.To(0x12))]),
+            (0x12, [f.Let(0x12, first, f.Field(held, fields[0], 0x12)), new ManagedBranch(0x13, f.Equal(first, f.Null(f.Object)), Lab.To(0x18), Lab.To(0x20))]),
+            (0x18, [f.Let(0x18, second, f.Field(held, fields[1], 0x18)), new ManagedBranch(0x19, f.Equal(second, f.Null(f.Object)), Lab.To(0x30), Lab.To(0x20))]),
+            (0x20, [f.Let(0x20, boxed, new BoxValue(new ConstantValue(1, f.E.Bool, 8), f.E.Bool, f.Object)), f.Call(0x21, f.Use, null, null, boxed), new ManagedJump(0x22, Lab.To(0x30))]),
+            (0x30, [new ManagedReturn(0x30, null)])), (any, template));
+        check.True(Lab.Found(result, any) is not null && !result.Body.Blocks.SelectMany(b => b.Statements).OfType<ManagedCheck>().Any(), "访问权限：接收者的判空归到折回的调用里");
     }
 
     /// <summary>IsDone =&gt; done || Result != null：两条返回路径去同一个地方，要走过对返回值的判断才对得上。</summary>
@@ -1193,6 +1220,78 @@ internal static partial class InlineRulesChecks
                 (raw, f.One(raw, Write(1, f.Arg(0, f.E.Int32)), new ManagedReturn(2, null))), (open, f.One(open, f.Call(1, f.Look, null, null), Write(2, Data(f.Arg(0, f.E.Int32), f.Arg(1, f.E.Int32))), new ManagedReturn(3, null))));
             var made = result.Body.Blocks.SelectMany(b => b.Statements).SelectMany(ManagedValues.Of).SelectMany(ManagedValues.Walk).OfType<NewObjectValue>().Select(n => n.Constructor.Method).Distinct().ToArray();
             check.Equal(same, result.Holes.Count == 0 && made is [var only] && only == open, same ? "访问权限：私有构造函数的值写成公开的构造" : "访问权限：值不是公开构造函数写成的样子时不折回");
+        }
+    }
+
+    /// <summary>
+    /// Show(new View(items))：构造函数内联之后只剩判空，和由数据区的地址与长度拼出的值。取数据区的内部方法、收引用的构造函数调用方都引用不到，
+    /// 要折回成收数组的那个构造函数。空数组不抛异常：调用方取第 0 个元素的地址时多一次界检，不是它。
+    /// </summary>
+    private static void Access_ViewOfArray(Assertions check)
+    {
+        foreach (var (name, expected, length, checks) in new[] { ("地址与长度取自同一个数组", true, false, false), ("长度是别的数", false, true, false), ("取的是检查过界的元素", false, false, true) })
+        {
+            var f = new Lab();
+            var (array, reference) = (new ArrayRef(f.E.Int32, 1), new ByRefRef(f.E.Int32));
+            var (view, fields) = f.Struct("View", ("first", reference), ("count", f.E.Int32));
+            var type = Env.Ref(view);
+            const MethodAttributes special = MethodAttributes.RTSpecialName;
+            var raw = f.E.AddMethod(view, ".ctor", MethodAttributes.Assembly | special, f.E.Void, ("first", reference), ("count", f.E.Int32));
+            var whole = f.E.AddMethod(view, ".ctor", MethodAttributes.Public | special, f.E.Void, ("items", array));
+            var show = f.Method(f.Pool, "Show", f.E.Void, ("v", type));
+            var self = new ArgumentValue(-1, new ByRefRef(type), 64);
+            ManagedValue Length(ManagedValue items) => new ArrayLengthValue(items, f.E.Int32, 32);
+            var rawBody = f.One(raw, new ManagedStore(1, f.Field(self, fields[0]), new ArgumentValue(0, reference, 64)), new ManagedStore(2, f.Field(self, fields[1]), f.Arg(1, f.E.Int32)), new ManagedReturn(3, null));
+            var items = new ArgumentValue(0, array, 64);
+            var count = f.Local(5, f.E.Int32);
+            var wholeBody = f.Blocks(whole,
+                (1, [new ManagedBranch(1, f.Equal(items, f.Null(array)), Lab.To(8), Lab.To(2))]),
+                (2, [new ManagedStore(2, f.Field(self, fields[0]), new ArrayDataValue(items, f.E.Int32)), f.Let(3, count, Length(items)), new ManagedStore(4, f.Field(self, fields[1]), count), new ManagedReturn(5, null)]),
+                (8, [new ManagedStore(8, new IndirectValue(self, type), new ComposedValue(type, [])), new ManagedReturn(9, null)]));
+            // 转换运算符只是包着构造函数，两者都对得上时取构造函数。
+            var convert = f.Method(view, "op_Implicit", type, ("items", array));
+            var convertBody = f.Blocks(convert,
+                (1, [new ManagedBranch(1, f.Equal(items, f.Null(array)), Lab.To(8), Lab.To(2))]),
+                (2, [f.Let(2, count, Length(items)), new ManagedReturn(3, new NewObjectValue(Env.Ref(raw), [new ArrayDataValue(items, f.E.Int32), count]) { Transparent = true, ProofBody = rawBody })]),
+                (8, [new ManagedReturn(8, new ComposedValue(type, []))]));
+            var caller = f.Caller(f.E.Void, ("items", array));
+            var (held, size) = (f.Local(1, type), f.Local(2, f.E.Int32));
+            ManagedValue start = checks ? new AddressValue(new ArrayElementValue(items, f.Int(0), f.E.Int32, 32)) : new ArrayDataValue(items, f.E.Int32) { Pending = new PendingAccess(0x21, "内存 引用不到取数据区的内部方法", false) };
+            var made = new NewObjectValue(Env.Ref(raw), [start, length ? f.Int(3) : size]) { Transparent = true, ProofBody = rawBody, Pending = new PendingAccess(0x22, "内存 构造函数对调用方不可访问", false) };
+            var result = f.Fold(caller, f.Blocks(caller,
+                (0x10, [new ManagedBranch(0x10, f.Equal(items, f.Null(array)), Lab.To(0x30), Lab.To(0x20))]),
+                (0x20, [f.Let(0x20, size, Length(items)), new ManagedJump(0x21, Lab.To(0x40, (held, made)))]),
+                (0x30, [new ManagedJump(0x30, Lab.To(0x40, (held, new ComposedValue(type, []))))]),
+                (0x40, [f.Call(0x40, show, null, null, held), new ManagedReturn(0x41, null)])), (raw, rawBody), (whole, wholeBody), (convert, convertBody));
+            var written = result.Body.Blocks.SelectMany(b => b.Statements).SelectMany(s => ManagedValues.Of(s).Concat(ManagedValues.CopiedValues(s))).SelectMany(ManagedValues.Walk).OfType<NewObjectValue>().ToArray();
+            check.Equal(expected, result.Holes.Count == 0 && written is [{ Constructor.Method: var chosen, Arguments: [ArgumentValue { Index: 0 }] }] && chosen == whole, $"访问权限：由数组构造的值，{name}");
+        }
+    }
+
+    /// <summary>Show(new View(items))，构造函数先判空再取数据区。数组为空时取数据区本身就抛出，原来那次判空不必另写；抛出的是别的异常时不同。</summary>
+    private static void Access_ArrayDataOfNull(Assertions check)
+    {
+        foreach (var same in new[] { true, false })
+        {
+            var f = new Lab();
+            var (array, reference) = (new ArrayRef(f.E.Int32, 1), new ByRefRef(f.E.Int32));
+            var (view, fields) = f.Struct("View", ("first", reference), ("count", f.E.Int32));
+            var type = Env.Ref(view);
+            const MethodAttributes special = MethodAttributes.RTSpecialName;
+            var raw = f.E.AddMethod(view, ".ctor", MethodAttributes.Assembly | special, f.E.Void, ("first", reference), ("count", f.E.Int32));
+            var whole = f.E.AddMethod(view, ".ctor", MethodAttributes.Public | special, f.E.Void, ("items", array));
+            var other = f.E.AddMethod(f.E.AddType(f.E.Core, "System", "ArgumentNullException", TypeAttributes.Public | TypeAttributes.Class), ".ctor", MethodAttributes.Public | special, f.E.Void);
+            var self = new ArgumentValue(-1, new ByRefRef(type), 64);
+            var items = new ArgumentValue(0, array, 64);
+            var rawBody = f.One(raw, new ManagedStore(1, f.Field(self, fields[0]), new ArgumentValue(0, reference, 64)), new ManagedStore(2, f.Field(self, fields[1]), f.Arg(1, f.E.Int32)), new ManagedReturn(3, null));
+            var wholeBody = f.One(whole, f.NotNull(1, items) with { Exception = Env.Ref(same ? f.E.NreCtor : other) }, new ManagedStore(2, f.Field(self, fields[0]), new ArrayDataValue(items, f.E.Int32)),
+                new ManagedStore(3, f.Field(self, fields[1]), f.Int(3)), new ManagedReturn(4, null));
+            var caller = f.Caller(f.E.Void, ("items", array));
+            var held = f.Local(1, type);
+            var made = new NewObjectValue(Env.Ref(raw), [new ArrayDataValue(items, f.E.Int32) { Pending = Denied(0x20) }, f.Int(3)]) { Transparent = true, ProofBody = rawBody, Pending = Denied(0x20) };
+            var result = f.Fold(caller, f.One(caller, f.Let(0x20, held, made), f.Call(0x21, f.Method(f.Pool, "Show", f.E.Void, ("v", type)), null, null, held), new ManagedReturn(0x22, null)), (raw, rawBody), (whole, wholeBody));
+            check.Equal(same, result.Holes.Count == 0 && result.Body.Blocks.SelectMany(b => b.Statements).SelectMany(ManagedValues.Of).SelectMany(ManagedValues.Walk).OfType<NewObjectValue>().SingleOrDefault()?.Constructor.Method == whole,
+                same ? "访问权限：取数据区时的判空就是构造函数里的那一次" : "访问权限：构造函数对空数组抛的是别的异常");
         }
     }
 

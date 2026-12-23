@@ -336,6 +336,7 @@ internal sealed class InlineProof
         StaticFieldValue field => field.Pending,
         ComposedValue composed => composed.Pending,
         NewObjectValue created => created.Pending,
+        ArrayDataValue data => data.Pending,
         _ => null,
     };
 
@@ -565,6 +566,8 @@ internal sealed class InlineProof
     /// <summary>锚点上覆盖最多的替换；没有待证访问减少的替换时记下失败原因（次级替换仍返回，由调用者决定是否采纳）。</summary>
     private Replacement? Inline(ManagedBody body, Anchor anchor)
     {
+        // 数组的数据区没有自己的候选：取它的方法由包着它的构造或调用找出来。
+        if (anchor.Access is ArrayDataValue) return null;
         var composedAccess = anchor.Access as ComposedValue;
         var createdAccess = anchor.Access as NewObjectValue;
         var (field, receiver) = anchor.Access switch
@@ -816,7 +819,9 @@ internal sealed class InlineProof
     {
         var wrapping = CallCandidates(created.Constructor, null);
         if (created.Type is not DefinitionRef { Definition.IsValueType: true } structure) return wrapping;
-        return wrapping.Concat(ComposedCandidates(structure, structure.Definition.Fields.Where(f => !f.IsStatic).ToHashSet())).DistinctBy(c => c.Method);
+        // 类型转换运算符与工厂方法常常只是包着构造函数，两者都成立时取构造函数。
+        return wrapping.Concat(ComposedCandidates(structure, structure.Definition.Fields.Where(f => !f.IsStatic).ToHashSet())).DistinctBy(c => c.Method)
+            .OrderBy(c => c.Method.Method.Name == ".ctor" ? 0 : 1);
     }
 
     private IReadOnlyList<(MethodRef Method, Program Template)> ComposedCandidates(TypeRef type, HashSet<FieldDef> fields)
@@ -883,13 +888,16 @@ internal sealed class InlineProof
     /// <summary>证明未成立的待证调用与构造去掉待证标记，保留原调用并按普通权限检查写出。</summary>
     private static ManagedBody ClearCallAccess(ManagedBody body)
     {
-        static ManagedValue Cleared(ManagedValue value) => ManagedValues.Map(value, Cleared) is NewObjectValue { Pending: not null } created ? created with { Pending = null } : ManagedValues.Map(value, Cleared);
+        static ManagedValue Cleared(ManagedValue value)
+        {
+            var mapped = ManagedValues.Map(value, Cleared);
+            return mapped is NewObjectValue { Pending: not null } created ? created with { Pending = null } : mapped;
+        }
         return body with
         {
             Blocks = body.Blocks.Select(b => b with
             {
-                Statements = b.Statements.Select(s => s is ManagedCall { Pending: not null } call ? call with { Pending = null }
-                    : s is ManagedAssignment { Value: NewObjectValue { Pending: not null } } ? ManagedValues.Map(s, Cleared) : s).ToArray(),
+                Statements = b.Statements.Select(s => ManagedValues.Map(s is ManagedCall { Pending: not null } call ? call with { Pending = null } : s, Cleared)).ToArray(),
             }).ToArray(),
         };
     }

@@ -542,7 +542,10 @@ internal sealed partial class BodyBuilder
         {
             var arguments = construction.Arguments.Select((value, i) => value is AddressValue ? value
                 : Coerce(value, construction.Constructor.Concrete(construction.Constructor.Method.Parameters[i].Type), address)).ToArray();
-            if (!construction.Factory) return new NewObjectValue(construction.Constructor, arguments) { Transparent = true, ProofBody = construction.Body };
+            if (!construction.Factory) return new NewObjectValue(construction.Constructor, arguments)
+            {
+                Transparent = true, ProofBody = construction.Body, Pending = Inaccessible(construction.Constructor, address),
+            };
             if (CanEmitBefore(arguments))
             {
                 var made = NewLocal(structure);
@@ -616,6 +619,10 @@ internal sealed partial class BodyBuilder
             currentOutput.Add(new ManagedStore(address, FieldAccess(new AddressValue(copy), field, value.Type, true, address), value));
         return copy;
     }
+
+    /// <summary>构造函数对调用方不可访问：源码写的是别的构造函数或工厂方法，等内联的逆来认。</summary>
+    private PendingAccess? Inaccessible(MethodRef constructor, ulong address) =>
+        ManagedAccess.Method(types, analysis.Method.Method.Owner, constructor, null) ? null : new PendingAccess(address, $"内存 构造 {constructor.DeclaringType} 对调用方不可访问", false);
 
     /// <summary>
     /// 能否在求值这个值之前写出语句。入边上的值在前驱末尾写出；前驱还有其他出边时，语句在那些路径上也会执行，
