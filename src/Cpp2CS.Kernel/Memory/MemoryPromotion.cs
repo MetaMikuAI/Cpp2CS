@@ -400,7 +400,7 @@ internal sealed class MemoryPromotion
                     break;
                 case Binary { Op: BinOp.Add or BinOp.Sub } indexed when Points(indexed):
                     foreach (var (root, index) in new[] { (indexed.Left, indexed.Right), (indexed.Right, indexed.Left) })
-                        if (Points(root)) Visit(root, shift, above || indexed.Op == BinOp.Add, below || indexed.Op == BinOp.Sub || Descends(index));
+                        if (Points(root)) Visit(root, shift, above || indexed.Op == BinOp.Add, below || indexed.Op == BinOp.Sub || FrameModel.Descends(index, definitions, phis));
                     break;
                 case Select select when Points(select):
                     Visit(select.True, shift, above, below);
@@ -422,20 +422,6 @@ internal sealed class MemoryPromotion
             }
         }
     }
-
-    /// <summary>下标会取负值：是某个值的相反数，或从负常量数起。看不出符号的下标按非负计，编译器把偏置并进了基址。</summary>
-    private bool Descends(Expr index, int depth = 0) => depth <= 8 && index switch
-    {
-        Const c => c.Signed < 0,
-        Binary { Op: BinOp.Sub, Left: Const } => true,
-        Binary { Op: BinOp.Shl or BinOp.AShr, Right: Const } scaled => Descends(scaled.Left, depth + 1),
-        Binary { Op: BinOp.Mul, Right: Const c } scaled => c.Signed < 0 || Descends(scaled.Left, depth + 1),
-        Ir.Convert { Kind: ConvKind.SignExtend } extended => Descends(extended.Operand, depth + 1),
-        Use use when definitions.TryGetValue(use.Variable, out var value) => Descends(value, depth + 1),
-        Use use when phis.TryGetValue(use.Variable, out var phi) => phi.Sources.Any(v => v is not null
-            && definitions.TryGetValue(v, out var start) && start is Const { Signed: < 0 }),
-        _ => false,
-    };
 
     /// <summary>调用经哪几个指针实参访问内存，各访问多少字节；范围未知时为 0。</summary>
     private IEnumerable<(int Argument, int Size)> PointerArguments(Call call)

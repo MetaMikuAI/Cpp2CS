@@ -48,6 +48,7 @@ public sealed class FrameModel
     private readonly MachineFunction function;
     private readonly IFrameCallEffects calls;
     private readonly Dictionary<Variable, Expr> definitions = [];
+    private readonly Dictionary<Variable, Phi> merges = [];
     private readonly Dictionary<Variable, HashSet<long>> pointsTo = [];
     private readonly Dictionary<long, HashSet<long>> held = [];
     /// <summary>128 位变量两个 64 位分道中的帧地址：成对搬运的闭包与结构体经它复制，地址不能在途中丢失。</summary>
@@ -88,6 +89,7 @@ public sealed class FrameModel
             {
                 positions[block.Statements[i]] = (block, i);
                 if (block.Statements[i] is Define define) definitions[define.Target] = define.Value;
+                else if (block.Statements[i] is Phi phi) merges[phi.Target] = phi;
             }
         SolvePointers();
         SolveMixed();
@@ -756,7 +758,7 @@ public sealed class FrameModel
 
     /// <summary>
     /// 帧地址加变量下标（之后可以再加常量位移或变量）的基址；下标范围未知，访问按基址以上的任意位置计。
-    /// 减去变量时往下走，可能落在基址的任何一侧，按任意位置计；动态栈分配在固定帧之下，不算。两个帧地址相减是距离，不是地址。
+    /// 减去变量、或加上会取负值的下标时往下走，可能落在基址的任何一侧，按任意位置计；动态栈分配在固定帧之下，不算。两个帧地址相减是距离，不是地址。
     /// </summary>
     private IEnumerable<long> IndexedRoots(Expr expression) => expression switch
     {
@@ -765,12 +767,29 @@ public sealed class FrameModel
         Binary { Op: BinOp.Sub, Right: Const c } sub => Shift(IndexedRoots(sub.Left), -c.Signed),
         Select { Width: 64 } select => IndexedRoots(select.True).Concat(IndexedRoots(select.False)),
         Use { Width: 64 } use => indexed.TryGetValue(use.Variable, out var set) ? set : [],
+        Binary { Op: BinOp.Add, Left: not Const, Right: not Const } add when Based(add.Left) && Descends(add.Right) || Based(add.Right) && Descends(add.Left) => [UnknownOffset],
         Binary { Op: BinOp.Add, Right: not Const } add when Points(add.Left).Any() && !Points(add.Right).Any() => Points(add.Left),
         Binary { Op: BinOp.Add, Left: not Const } add when Points(add.Right).Any() && !Points(add.Left).Any() => Points(add.Right),
         Binary { Op: BinOp.Add, Left: not Const, Right: not Const } add => IndexedRoots(add.Left).Concat(IndexedRoots(add.Right)),
         Binary { Op: BinOp.Sub, Right: not Const } sub when !Based(sub.Right) && Based(sub.Left) && !DynamicAllocation(sub, out _) => [UnknownOffset],
         _ => [],
     };
+
+    /// <summary>下标会取负值：是某个值的相反数，或从负常量数起。看不出符号的下标按非负计，编译器把偏置并进了基址。</summary>
+    public static bool Descends(Expr index, IReadOnlyDictionary<Variable, Expr> definitions, IReadOnlyDictionary<Variable, Phi> phis, int depth = 0) => depth <= 8 && index switch
+    {
+        Const c => c.Signed < 0,
+        Binary { Op: BinOp.Sub, Left: Const } => true,
+        Binary { Op: BinOp.Shl or BinOp.AShr, Right: Const } scaled => Descends(scaled.Left, definitions, phis, depth + 1),
+        Binary { Op: BinOp.Mul, Right: Const c } scaled => c.Signed < 0 || Descends(scaled.Left, definitions, phis, depth + 1),
+        Ir.Convert { Kind: ConvKind.SignExtend } extended => Descends(extended.Operand, definitions, phis, depth + 1),
+        Use use when definitions.TryGetValue(use.Variable, out var value) => Descends(value, definitions, phis, depth + 1),
+        Use use when phis.TryGetValue(use.Variable, out var phi) => phi.Sources.Any(v => v is not null
+            && definitions.TryGetValue(v, out var start) && start is Const { Signed: < 0 }),
+        _ => false,
+    };
+
+    private bool Descends(Expr index) => Descends(index, definitions, merges);
 
     /// <summary>值以帧地址为基址，下标可以有也可以没有。</summary>
     private bool Based(Expr expression) => Points(expression).Any() || IndexedRoots(expression).Any();
@@ -909,6 +928,8 @@ public sealed class FrameModel
             case Call call:
                 Walk(call.Target, true);
                 if (call.DelegateReceiver is { } receiver) Walk(receiver, true);
+                // SP 以帧地址为基址而位置不定：实参区可能就是任何一个固定槽，被调方取走也可以改写，等于把整个帧交给它。输入已经列全的调用不再带着 SP。
+                if (call.StackPointer is { } unplaced && Unknown(unplaced)) escapedAll = true;
                 for (var i = 0; i < call.Arguments.Length; i++)
                 {
                     var targets = Unknown(call.Arguments[i]) ? [] : Targets(call.Arguments[i], call);
@@ -946,6 +967,8 @@ public sealed class FrameModel
             case Load load:
                 if (Unknown(load.Address))
                 {
+                    // 位置不定的读取可能取走任何一个槽里存着的帧地址。
+                    opaqueReads.Add((UnknownOffset, null, site!));
                     if (consumed) escapedAll = true;
                     break;
                 }
