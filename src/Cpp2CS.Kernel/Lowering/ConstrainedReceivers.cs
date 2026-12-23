@@ -36,6 +36,9 @@ internal static class ConstrainedReceivers
         return !changed ? body : body with { Blocks = body.Blocks.Select(b => b with { Statements = blocks[b.Address].Where(s => s is not null).ToArray() }).ToArray() };
     }
 
+    /// <summary>求值除了空引用不抛别的异常；读静态字段可能触发类初始化，算会抛出。</summary>
+    private static bool Quiet(ManagedValue value) => (ManagedEffects.Value(value).Exceptions & ~ExceptionEffect.NullReference) == 0;
+
     /// <summary>
     /// 接收者是经引用读出的 T：直接读出，或读到只为这次调用服务的局部。返回引用，以及并入调用的语句：局部的读取，和从同一个引用读出的值的判空
     /// （受约束调用在引用类型上自己判空，抛出的异常相同；值类型装箱后不是空）。
@@ -44,9 +47,6 @@ internal static class ConstrainedReceivers
     /// 初始化的次序或接住异常的处理块会变。
     /// 只读引用（in）上的调用，编译器对类型形参固定先复制到临时局部，方法改动的是副本，不写成对原地址的调用。
     /// </summary>
-    /// <summary>求值除了空引用不抛别的异常；读静态字段可能触发类初始化，算会抛出。</summary>
-    private static bool Quiet(ManagedValue value) => (ManagedEffects.Value(value).Exceptions & ~ExceptionEffect.NullReference) == 0;
-
     private static (ManagedValue Address, List<(ulong Block, int Index)> Absorbed)? Loaded(ManagedBody body, Dictionary<ulong, ManagedStatement[]> blocks, ulong block, int index, ManagedInvocation invocation, GenericParameterRef parameter)
     {
         var statements = blocks.Values.SelectMany(s => s).Where(s => s is not null).ToArray();
