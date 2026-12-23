@@ -1,4 +1,6 @@
 using Cpp2CS.Ir;
+using Cpp2CS.Image;
+using Cpp2CS.Machine.Flow;
 using Cpp2CS.Machine.Ssa;
 
 namespace Cpp2CS.Tests;
@@ -30,6 +32,53 @@ internal static class CanonicalFormChecks
         check.Equal("", string.Join("；", wrong), "规范写法：改写前后的值相同");
         check.Equal("", string.Join("；", unsettled), "规范写法：一次改到底");
         check.True(rewritten > 20000, $"规范写法：随机式子确实有改写（{rewritten} 个）");
+        Corners(check);
+    }
+
+    /// <summary>随机式子碰不到的边角。</summary>
+    private static void Corners(Assertions check)
+    {
+        static Use Register(int number, int width = 64) => new(new(Storage.Gpr(number), 0), width);
+        var (x, y) = (Register(0), Register(1));
+        var vector = new Use(new(Storage.Vec(0), 0), 128);
+        check.True(Fold.Simplify(new Binary(BinOp.And, vector, new Ir.Convert(ConvKind.ZeroExtend, Expr.C(ulong.MaxValue, 64), 128), 128)) != vector, "128 位的值与 64 个一：高 64 位要清零，掩码不能去掉");
+        foreach (var amount in new[] { ulong.MaxValue, ulong.MaxValue - 31, 64UL })
+        {
+            var shifted = new Ir.Convert(ConvKind.Truncate, new Binary(BinOp.LShr, x, Expr.C(amount, 64), 64), 8);
+            check.Equal(Evaluated(shifted, [0x8000000000000001, 0]), Evaluated(CanonicalForm.Of(shifted), [0x8000000000000001, 0]), $"移位量超出宽度（0x{amount:x}）时只看低 6 位，不当作取位段的起点");
+        }
+        var flag = new Ir.Convert(ConvKind.ZeroExtend, new Compare(Cond.Ne, x, Expr.C(0, 64)), 32);
+        check.True(Fold.Simplify(new Compare(Cond.Eq, new Binary(BinOp.Add, flag, Expr.C(3, 32), 32), Expr.C(5, 32))) is Const { Value: 0 }
+            && Fold.Simplify(new Compare(Cond.Ne, flag, Expr.C(2, 32))) is Const { Value: 1 }, "0 或 1 不会等于 2");
+
+        // 只有内存屏障的一侧不是空的。
+        MachineFunction Around(string text)
+        {
+            var (head, side, rest) = (new Block(0) { End = 0x10 }, new Block(0x10) { End = 0x20 }, new Block(0x20) { End = 0x30 });
+            head.Statements.Add(new Branch(0x8, new Compare(Cond.Eq, x, Expr.C(0, 64)), rest.Start, side.Start));
+            side.Statements.AddRange([new Nop(0x10, text), new Jump(0x18, rest.Start)]);
+            rest.Statements.Add(new Return(0x20));
+            MachineFunction.AddEdge(head, rest);
+            MachineFunction.AddEdge(head, side);
+            MachineFunction.AddEdge(side, rest);
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x30, CodeRegion.Managed, default), Blocks = [head, side, rest] };
+            function.Renumber();
+            return function;
+        }
+        check.True(ControlFlow.Simplify(Around("nop")) && !ControlFlow.Simplify(Around("barrier")), "一侧只有内存屏障的分支不能当作没有作用");
+
+        // 除以 60 要加回被除数；被除数自己是和时，加回的各项散在加法链里。
+        bool Divides(Expr added)
+        {
+            var dividend = new Binary(BinOp.Add, y, Expr.C(5, 64), 64);
+            var high = new Binary(BinOp.Add, new Binary(BinOp.Add, new Binary(BinOp.MulHighS, dividend, Expr.C(0x8888888888888889, 64), 64), added, 64), Expr.C(5, 64), 64);
+            var quotient = new Binary(BinOp.Add, new Binary(BinOp.AShr, high, Expr.C(5, 64), 64), new Binary(BinOp.LShr, high, Expr.C(63, 64), 64), 64);
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x10, CodeRegion.Managed, default), Blocks = [new Block(0) { End = 0x10, Statements = [new Return(0) { Pieces = [new(0, quotient)] }] }] };
+            function.Renumber();
+            Cpp2CS.Idioms.ConstantDivisionNormalizer.Run(function);
+            return function.Blocks[0].Statements[0] is Return { Pieces: [{ Value: Binary { Op: BinOp.SDiv, Left: var left, Right: Const { Value: 60 } } }] } && left == dividend;
+        }
+        check.True(Divides(y) && !Divides(x), "常量除法加回的被除数是和时照样认得，加回的不是被除数时不认");
     }
 
     private static UInt128? Evaluated(Expr expression, ulong[] registers)

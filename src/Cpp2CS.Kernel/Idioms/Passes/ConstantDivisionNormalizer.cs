@@ -53,16 +53,15 @@ internal static class ConstantDivisionNormalizer
             || resolve(sign.Left) != quotient) return null;
 
         var product = quotient;
-        Expr? added = null;
-        if (quotient is Binary { Op: BinOp.Add, Width: 64 } add)
+        (ulong Constant, Dictionary<Expr, ulong> Terms)? added = null;
+        if (quotient is Binary { Op: BinOp.Add, Width: 64 })
         {
-            product = resolve(add.Left);
-            added = add.Right;
-            if (product is not Binary { Op: BinOp.MulHighS })
-            {
-                product = resolve(add.Right);
-                added = add.Left;
-            }
+            // 被除数自己是和时，加回的各项散在整条加法链里。
+            var (constant, terms) = InterfaceLookups.Linear(quotient);
+            if (terms.Where(t => t.Value == 1 && resolve(t.Key) is Binary { Op: BinOp.MulHighS }).ToArray() is not [var high]) return null;
+            product = resolve(high.Key);
+            terms.Remove(high.Key);
+            added = (constant, terms);
         }
         if (product is not Binary
             {
@@ -70,7 +69,7 @@ internal static class ConstantDivisionNormalizer
                 Right: Const { Width: 64, Value: > 0 } magic
             }
             || !ExprMap.Walk(input).All(e => e is Use or Const or Binary or Unary or Ir.Convert or Compare or Select or Extract or Insert)
-            || (magic.Value <= long.MaxValue ? added is not null : added != input)) return null;
+            || (magic.Value <= long.MaxValue ? added is not null : added is not var (offset, parts) || InterfaceLookups.Linear(input) is var (start, inputs) && (offset != start || parts.Count != inputs.Count || parts.Except(inputs).Any()))) return null;
 
         // 负乘数 m 的高位积加 n 等于 floor(n*(m+2^64)/2^64)，结果仍在有符号范围内。
         // 必须加回同一输入，并使用加回之后的符号位；此时 magic.Value 即有效的正乘数。
