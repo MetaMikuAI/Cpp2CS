@@ -10,7 +10,8 @@ namespace Cpp2CS.Machine.Ssa;
 /// 随传播一起运行，所以每次清理之后仍然成立；<see cref="Violations"/> 列出还不合规的地方。
 /// <list type="bullet">
 /// <item>只由常量算出的整数就是常量，不留扩展与截断；128 位的零也是一个常量，写进零里的值是零扩展。</item>
-/// <item>同一个值的倍数只写一次：x &lt;&lt; 3 而不是 x * 8，x * 24 而不是 (x + (x &lt;&lt; 1)) &lt;&lt; 3。倍数是 2 的幂时写左移，其余写乘法。</item>
+/// <item>同一个值的倍数只写一次：x &lt;&lt; 3 而不是 x * 8，x * 24 而不是 (x + (x &lt;&lt; 1)) &lt;&lt; 3。倍数是 2 的幂时写左移，其余写乘法。
+/// 减常量写成加，取负写成零减；常量不留在倍数里面，加法里的常量放在最外层：(x &lt;&lt; 3) + 32 而不是 (x + 4) &lt;&lt; 3。</item>
 /// <item>算完再截断写成在窄的宽度上算。</item>
 /// <item>比较的常量在右，有符号的界不带等号。</item>
 /// <item>没有循环左移；移位量不带多余的掩码与扩展。</item>
@@ -124,8 +125,7 @@ public static class CanonicalForm
     public static Expr Of(Expr expr, int? entry = null)
     {
         var result = ExprMap.Map(expr, e => ReferenceEquals(e, expr) ? null : Of(e, entry));
-        while (Rewrite(result, entry) is { } next) result = next;
-        return result;
+        return Rewrite(result, entry) is { } next ? Of(next, entry) : result;
     }
 
     /// <summary>这一层还不是规范写法时给出改写，子表达式不看。</summary>
@@ -156,6 +156,21 @@ public static class CanonicalForm
                 return new Binary(shift.Op, shift.Left, amount, shift.Width);
             case Compare compare:
                 return Comparison(compare);
+            case Unary { Op: UnOp.Neg, Width: <= 64 } negated:
+                return Fold.Binary(BinOp.Sub, Expr.C(0, negated.Width), negated.Operand, negated.Width);
+            case Binary { Op: BinOp.Sub, Left: not Const, Right: Const by, Width: <= 64 } lowered:
+                return Fold.Binary(BinOp.Add, lowered.Left, Expr.C(0 - by.Value, lowered.Width), lowered.Width);
+            // 常量提到倍数之外，放在一串加法的最外层：(x + 4) << 3 就是 (x << 3) + 32。
+            case Binary { Op: BinOp.Mul or BinOp.Shl, Width: <= 64 } scaled when Multiple(scaled) is (Binary { Op: BinOp.Add, Right: Const inner } sum, var times) && times != 1:
+                return Fold.Binary(BinOp.Add, Times(sum.Left, times, scaled.Width), Expr.C(inner.Value * times, scaled.Width), scaled.Width);
+            case Binary { Op: BinOp.Add, Width: <= 64, Left: Binary { Op: BinOp.Add, Right: Const near } first, Right: Const far } outer:
+                return Fold.Binary(BinOp.Add, first.Left, Expr.C(near.Value + far.Value, outer.Width), outer.Width);
+            case Binary { Op: BinOp.Add, Width: <= 64, Left: Binary { Op: BinOp.Add, Right: Const near } first, Right: not Const } outer:
+                return Fold.Binary(BinOp.Add, Fold.Binary(BinOp.Add, first.Left, outer.Right, outer.Width), near, outer.Width);
+            case Binary { Op: BinOp.Add, Width: <= 64, Left: not Const, Right: Binary { Op: BinOp.Add, Right: Const far } second } outer:
+                return Fold.Binary(BinOp.Add, Fold.Binary(BinOp.Add, outer.Left, second.Left, outer.Width), far, outer.Width);
+            case Binary { Op: BinOp.AShr, Right: Const, Left: Binary { Op: BinOp.Add } } extended when Fold.Binary(extended.Op, extended.Left, extended.Right, extended.Width) is var index && index != extended:
+                return index;
             case Binary { Op: BinOp.Mul or BinOp.Shl, Width: <= 64 } product when Multiple(product) is var (value, factor):
                 return Times(value, factor, product.Width) is var written && written != product ? written : null;
             case Binary { Op: BinOp.Add or BinOp.Sub, Width: <= 64 } sum:

@@ -37,6 +37,9 @@ internal static class WaistChecks
         foreach (var (expected, bad, good) in new (string, Expr, Expr)[]
         {
             ("3 乘 2 的幂没有写成左移", new Binary(BinOp.Mul, x, Expr.C(8, 64), 64), new Binary(BinOp.Mul, x, Expr.C(24, 64), 64)),
+            ("3 倍数里面有常量", new Binary(BinOp.Shl, new Binary(BinOp.Add, x, Expr.C(4, 64), 64), Expr.C(3, 64), 64), new Binary(BinOp.Add, new Binary(BinOp.Shl, x, Expr.C(3, 64), 64), Expr.C(32, 64), 64)),
+            ("3 减常量没有写成加", new Binary(BinOp.Sub, x, Expr.C(1, 64), 64), new Binary(BinOp.Add, x, Expr.C(ulong.MaxValue, 64), 64)),
+            ("3 取负没有写成零减", new Unary(UnOp.Neg, x, 64), new Binary(BinOp.Sub, Expr.C(0, 64), x, 64)),
             ("3 循环左移", new Binary(BinOp.Rol, w, Expr.C(5, 32), 32), new Binary(BinOp.Ror, w, Expr.C(27, 32), 32)),
             ("3 移位量带着多余的掩码", new Binary(BinOp.Shl, w, new Binary(BinOp.And, w, Expr.C(31, 32), 32), 32), new Binary(BinOp.Shl, w, new Binary(BinOp.And, w, Expr.C(15, 32), 32), 32)),
             ("3 8、16 位除法", new Binary(BinOp.UDiv, new Use(new(Storage.Gpr(1), 0), 16), new Use(new(Storage.Gpr(2), 0), 16), 16), new Binary(BinOp.UDiv, w, w, 32)),
@@ -225,8 +228,10 @@ internal static class WaistChecks
         Written("乘与移位合成一次", Op(BinOp.Shl, x, K(5)), Op(BinOp.Shl, Op(BinOp.Mul, x, K(8)), K(2)));
         Written("自己加自己", Op(BinOp.Shl, x, K(1)), Op(BinOp.Add, x, x));
         Expr moved = Op(BinOp.Add, x, K(2));
-        Written("自己加自己再乘八，合成一个倍数", Op(BinOp.Shl, moved, K(4)), Op(BinOp.Mul, Op(BinOp.Add, moved, moved), K(8)));
-        Written("自己加自己再左移，合成一个倍数", Op(BinOp.Shl, moved, K(4)), Op(BinOp.Shl, Op(BinOp.Add, moved, moved), K(3)));
+        Written("自己加自己再乘八，合成一个倍数", Op(BinOp.Add, Op(BinOp.Shl, x, K(4)), K(32)), Op(BinOp.Mul, Op(BinOp.Add, moved, moved), K(8)));
+        Written("自己加自己再左移，合成一个倍数", Op(BinOp.Add, Op(BinOp.Shl, x, K(4)), K(32)), Op(BinOp.Shl, Op(BinOp.Add, moved, moved), K(3)));
+        Written("常量提到倍数之外", Op(BinOp.Add, Op(BinOp.Shl, x, K(3)), K(32)), Op(BinOp.Shl, Op(BinOp.Add, x, K(4)), K(3)));
+        Written("常量放在最外层", Op(BinOp.Add, Op(BinOp.Add, x, y), K(24)), Op(BinOp.Add, Op(BinOp.Add, x, K(8)), Op(BinOp.Add, y, K(16))));
         Written("两次移位合成一次", Op(BinOp.Shl, x, K(5)), Op(BinOp.Shl, Op(BinOp.Shl, x, K(2)), K(3)));
         Written("相减抵消", K(0), Op(BinOp.Sub, Op(BinOp.Mul, x, K(2)), Op(BinOp.Shl, x, K(1))));
         Written("移出全部的位", K(0), Op(BinOp.Mul, Op(BinOp.Shl, x, K(63)), K(2)));
