@@ -17,7 +17,15 @@ public static class Lowering
         var errors = SsaCheck.Verify(function, dominators);
         if (errors.Count > 0) return errors.Select(e => "构建: " + e).ToList();
         Propagate.Run(function, dominators);
-        return SsaCheck.Verify(function, dominators);
+        return Verify(function, dominators);
+    }
+
+    /// <summary>SSA 不变量；打开核对时还有规范写法。</summary>
+    internal static List<string> Verify(MachineFunction function, Dominators dominators)
+    {
+        var errors = SsaCheck.Verify(function, dominators);
+        if (CanonicalForm.Checking) errors.AddRange(CanonicalForm.Violations(function).Select(v => "写法: " + v));
+        return errors;
     }
 
     /// <summary>改动控制流之后：删除不可达块、重算支配树、再传播一次，返回 SSA 不变量错误。</summary>
@@ -26,6 +34,6 @@ public static class Lowering
         function.Renumber();
         var dominators = Dominators.Compute(function);
         Propagate.Run(function, dominators);
-        return SsaCheck.Verify(function, dominators);
+        return Verify(function, dominators);
     }
 }

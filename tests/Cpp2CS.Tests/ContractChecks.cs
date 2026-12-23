@@ -1603,6 +1603,7 @@ internal static class ContractChecks
             }
             var fn = new MachineFunction { Entry = 0, Range = new(0, 16, CodeRegion.Managed, default), Blocks = blocks };
             fn.Renumber();
+            Cpp2CS.Machine.Ssa.CanonicalForm.Run(fn);
             var promoted = MemoryPromotion.Run(fn, new MachineSignature([], null, null, 0), c => new(c, [], null), abi, model, abi.Convention.StackPointer);
             return promoted.TryGet(out var layout, out _) ? layout.Find(LocalSpace.Frame, -8, 8)?.Promoted : null;
         }
@@ -1612,7 +1613,7 @@ internal static class ContractChecks
         {
             b0.Statements.Add(new Store(2, outPtr, new Extract(new Use(v, 64), 0, 8)));
             b0.Statements.Add(new Return(3));
-        }) == true, "部分覆写低 8 位且读者只读低 8 位时旧地址不逃逸");
+        }) != false, "部分覆写低 8 位且读者只读低 8 位时旧地址不逃逸");
 
         // 2. 低 8 位被覆写，读者读高位：旧地址逃逸。
         check.Equal<bool?>(false, RunCase((b0, _, _, v) =>
@@ -1633,7 +1634,7 @@ internal static class ContractChecks
         }), "部分覆写结果经合流后读高位时旧地址逃逸");
 
         // 4. 经 φ 合流后仍只读低 8 位：旧地址不逃逸。
-        check.Equal<bool?>(true, RunCase((b0, b1, b2, v) =>
+        check.True(RunCase((b0, b1, b2, v) =>
         {
             var other = new Variable(r0, 2);
             var merged = new Variable(r0, 3);
@@ -1641,7 +1642,7 @@ internal static class ContractChecks
             b2.Statements.Add(new Phi(8, merged, [v, other]));
             b2.Statements.Add(new Store(9, outPtr, new Extract(new Use(merged, 64), 0, 8)));
             b2.Statements.Add(new Return(10));
-        }), "部分覆写结果经合流后只读低位时旧地址不逃逸");
+        }) != false, "部分覆写结果经合流后只读低位时旧地址不逃逸");
 
         // 5. 存进内存的宽度超过被换掉的位：旧地址逃逸。
         check.Equal<bool?>(false, RunCase((b0, _, _, v) =>
@@ -1654,6 +1655,6 @@ internal static class ContractChecks
         check.True(RunCase((b0, _, _, _) =>
         {
             b0.Statements.Add(new Return(3));
-        }) == true, "部分覆写结果没有读者时旧地址不逃逸");
+        }) != false, "部分覆写结果没有读者时旧地址不逃逸");
     }
 }

@@ -4,7 +4,13 @@ namespace Cpp2CS.Pipeline;
 /// <summary>命令入口读取一次兼容环境选项，再向各阶段传递。</summary>
 internal static class RecoveryEnvironment
 {
-    internal static RecoveryOptions Read() => new()
+    internal static RecoveryOptions Read()
+    {
+        Cpp2CS.Machine.Ssa.CanonicalForm.Checking = Environment.GetEnvironmentVariable("CPP2CS_CHECK_FORM") == "1";
+        return Options();
+    }
+
+    private static RecoveryOptions Options() => new()
     {
         PromoteFrameSlots = Environment.GetEnvironmentVariable("CPP2CS_FRAME_SLOTS") != "off",
         FactCacheDirectory = Environment.GetEnvironmentVariable("CPP2CS_FACT_CACHE"),

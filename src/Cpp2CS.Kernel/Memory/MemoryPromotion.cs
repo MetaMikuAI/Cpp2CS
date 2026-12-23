@@ -43,7 +43,6 @@ internal sealed class MemoryPromotion
     private readonly IManagedAbi abi;
     private readonly Dictionary<Variable, Expr> definitions = [];
     private readonly Dictionary<Variable, Expr> callResults = [];
-    private readonly Dictionary<Variable, List<Stmt>> variableUses = [];
     private readonly Dictionary<Storage, LocalSpace> pointers = [];
     private readonly Dictionary<long, LocalSpace> stackPointers = [];
     private readonly Dictionary<(Call, int ValueIndex), (LocalSpace Space, long Offset, int Size)> resolvedStackPointers = [];
@@ -144,7 +143,6 @@ internal sealed class MemoryPromotion
     {
         definitions.Clear();
         callResults.Clear();
-        variableUses.Clear();
         foreach (var block in function.Blocks)
             foreach (var statement in block.Statements)
             {
@@ -157,22 +155,7 @@ internal sealed class MemoryPromotion
                     && resIdx < call.Defines.Length
                     && call.ArgumentIndex(retBuffer.Pieces[0].Register) is >= 0 and var argIdx)
                     callResults[call.Defines[resIdx]] = call.Arguments[argIdx];
-                if (statement is Phi phi)
-                {
-                    foreach (var source in phi.Sources)
-                        if (source is not null) AddUse(source, phi);
-                    continue;
-                }
-                foreach (var operand in ExprMap.Operands(statement))
-                    foreach (var node in ExprMap.Walk(operand))
-                        if (node is Use use) AddUse(use.Variable, statement);
             }
-
-        void AddUse(Variable variable, Stmt statement)
-        {
-            if (!variableUses.TryGetValue(variable, out var list)) variableUses[variable] = list = [];
-            if (!list.Contains(statement)) list.Add(statement);
-        }
     }
 
     private bool PrivateSlot(long offset, int size) => offset <= -size
@@ -383,15 +366,7 @@ internal sealed class MemoryPromotion
         switch (statement)
         {
             case Define define:
-                if (Resolve(define.Value) is null)
-                {
-                    if (define.Value is Insert insert
-                        && insert.Low >= 0 && insert.Value.Width > 0 && insert.Low + insert.Value.Width <= insert.Base.Width
-                        && OnlyReadsReplacedBits(define.Target, insert.Low, insert.Low + insert.Value.Width))
-                        Walk(insert.Value, "参与运算");
-                    else
-                        Walk(define.Value, "参与运算");
-                }
+                if (Resolve(define.Value) is null) Walk(define.Value, "参与运算");
                 break;
             case Phi phi:
                 foreach (var source in phi.Sources)
@@ -445,58 +420,6 @@ internal sealed class MemoryPromotion
         if (signature.Return is { Transfer: Transfer.ResultBuffer } result) registers.Add(result.Pieces[0].Register);
         return registers;
     }
-
-    /// <summary>检查新值的全部直接与经合流传递的读者是否只读取 [repLow, repHigh) 位；无读者或拿不准时分别返回 true/false。</summary>
-    private bool OnlyReadsReplacedBits(Variable root, int repLow, int repHigh)
-    {
-        var pending = new Stack<Variable>();
-        var visited = new HashSet<Variable> { root };
-        pending.Push(root);
-        while (pending.TryPop(out var current))
-        {
-            if (!variableUses.TryGetValue(current, out var readers)) continue;
-            foreach (var reader in readers)
-                switch (reader)
-                {
-                    case Phi phi:
-                        if (phi.Target.Width != current.Width) return false;
-                        if (phi.Sources.Contains(current) && visited.Add(phi.Target)) pending.Push(phi.Target);
-                        break;
-                    case Define define:
-                        if (define.Value is Use { Variable: var uv, Width: var uw } && uv == current)
-                        {
-                            if (uw > 0 && repLow == 0 && uw <= repHigh) break;
-                            if (uw == current.Width && uw == define.Target.Width)
-                            {
-                                if (visited.Add(define.Target)) pending.Push(define.Target);
-                                break;
-                            }
-                            return false;
-                        }
-                        if (!OnlyReplacedOccurrences(define.Value, current, repLow, repHigh)) return false;
-                        break;
-                    case Store store:
-                        if (ExprMap.Walk(store.Target).Any(e => e is Use u && u.Variable == current)) return false;
-                        if (!OnlyReplacedOccurrences(store.Value, current, repLow, repHigh)) return false;
-                        break;
-                    default:
-                        if (!ExprMap.Operands(reader).All(op => OnlyReplacedOccurrences(op, current, repLow, repHigh))) return false;
-                        break;
-                }
-        }
-        return true;
-    }
-
-    private static bool OnlyReplacedOccurrences(Expr expression, Variable variable, int repLow, int repHigh) => expression switch
-    {
-        Extract { Operand: Use { Variable: var uv } } extract when uv == variable =>
-            extract.Width > 0 && extract.Low >= repLow && extract.Low + extract.Width <= repHigh,
-        Ir.Convert { Kind: ConvKind.Truncate, Operand: Use { Variable: var uv } } truncate when uv == variable =>
-            truncate.Width > 0 && repLow == 0 && truncate.Width <= repHigh,
-        Use { Variable: var uv } use when uv == variable =>
-            use.Width > 0 && repLow == 0 && use.Width <= repHigh,
-        _ => ExprMap.Children(expression).All(child => OnlyReplacedOccurrences(child, variable, repLow, repHigh)),
-    };
 
     /// <summary>表达式中的读取是访问；其余位置出现的局部地址是逃逸。</summary>
     private void Walk(Expr expression, string reason)

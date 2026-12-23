@@ -11,12 +11,49 @@ namespace Cpp2CS.Machine.Ssa;
 /// <list type="bullet">
 /// <item>只由常量算出的整数就是常量，不留扩展与截断。</item>
 /// <item>同一个值的倍数只写一次：x &lt;&lt; 3 而不是 x * 8，x * 24 而不是 (x + (x &lt;&lt; 1)) &lt;&lt; 3。倍数是 2 的幂时写左移，其余写乘法。</item>
+/// <item>部分写不带着没有人读的旧值。x64 的 8、16 位写与标量浮点写保留寄存器其余的位，arm64 的读取总是扩展到整个寄存器；
+/// 其余的位没有人读时两者相同，写成零扩展。</item>
 /// </list>
 /// </summary>
 public static class CanonicalForm
 {
+    /// <summary>提升之后和每次清理之后是否核对规范写法（诊断开关，由命令入口设一次）。打开时不合规的地方按 SSA 错误报出来。</summary>
+    public static bool Checking { get; set; }
+
+    /// <summary>表达式与部分写都改成规范写法，返回是否有改动。</summary>
+    internal static bool Run(MachineFunction function) => Expressions(function) | PartialWrites(function);
+
+    /// <summary>旧值没有人读的部分写换成零扩展。</summary>
+    private static bool PartialWrites(MachineFunction function)
+    {
+        if (!function.Blocks.Any(b => b.Statements.Any(s => s is Define { Value: Insert }))) return false;
+        var observed = ObservedBits.Of(function);
+        var changed = false;
+        foreach (var block in function.Blocks)
+            for (var i = 0; i < block.Statements.Count; i++)
+                if (block.Statements[i] is Define { Value: Insert part } define && Trimmed(part, observed.Mask(define.Target)) is { } value)
+                {
+                    block.Statements[i] = define with { Value = value };
+                    changed = true;
+                }
+        return changed;
+    }
+
+    /// <summary>只要 mask 这些位时，部分写的更简单写法；旧值与新值都有人读时为 null。</summary>
+    private static Expr? Trimmed(Insert part, UInt128 mask)
+    {
+        if (part.Width > 128 || part.Low < 0 || part.Value.Width <= 0 || part.Low + part.Value.Width > part.Width) return null;
+        var replaced = ObservedBits.All(part.Value.Width) << part.Low;
+        if ((mask & replaced) == 0) return part.Base;
+        var rest = mask & ~replaced;
+        if (rest != 0) return part.Base is Insert inner && Trimmed(inner, rest) is { } kept ? new Insert(kept, part.Value, part.Low) : null;
+        if (part.Low == 0) return Fold.Convert(ConvKind.ZeroExtend, part.Value, part.Width);
+        var zero = Fold.Convert(ConvKind.ZeroExtend, Expr.C(0, 64), part.Width);
+        return part.Base == zero ? null : new Insert(zero, part.Value, part.Low);
+    }
+
     /// <summary>各语句的表达式改成规范写法，返回是否有改动。</summary>
-    internal static bool Expressions(MachineFunction function)
+    private static bool Expressions(MachineFunction function)
     {
         var changed = false;
         foreach (var block in function.Blocks)
@@ -90,6 +127,10 @@ public static class CanonicalForm
         foreach (var statement in function.Blocks.SelectMany(b => b.Statements))
             foreach (var e in ExprMap.Operands(statement).SelectMany(ExprMap.Walk))
                 if (Rewrite(e) is { } expected) found.Add($"0x{statement.Address:x} {e} 应写成 {expected}");
+        var observed = ObservedBits.Of(function);
+        foreach (var define in function.Blocks.SelectMany(b => b.Statements).OfType<Define>())
+            if (define.Value is Insert part && Trimmed(part, observed.Mask(define.Target)) is { } trimmed)
+                found.Add($"0x{define.Address:x} {part} 带着没有人读的位，应写成 {trimmed}");
         return found;
     }
 }

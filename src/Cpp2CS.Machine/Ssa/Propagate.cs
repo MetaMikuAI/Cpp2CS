@@ -20,7 +20,7 @@ public static class Propagate
         {
             var changed = Substitute(function, dominators, stackPointer);
             changed |= EdgeConstants.Run(function) > 0;
-            changed |= CanonicalForm.Expressions(function);
+            changed |= CanonicalForm.Run(function);
             if (!changed) break;
             RemoveDead(function);
         }

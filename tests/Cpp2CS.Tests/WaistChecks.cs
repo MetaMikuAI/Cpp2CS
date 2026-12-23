@@ -16,6 +16,41 @@ internal static class WaistChecks
         Imports(check);
         Multiples(check);
         Constants(check);
+        PartialWrites(check);
+    }
+
+    /// <summary>部分写：x64 的 8、16 位写与标量浮点写保留寄存器其余的位。其余的位没有人读时，与 arm64 的扩展读取是同一个式子。</summary>
+    private static void PartialWrites(Assertions check)
+    {
+        Same(check, "读一个字节", "8a87300100000fb6c0", [0x3944c000], "ZeroExtend64([(arg0 Add 0x130)]:8)");
+        Same(check, "读两个字节", "668b47020fb7c0", [0x79400400], "ZeroExtend64([(arg0 Add 0x2)]:16)");
+        Same(check, "写进 ah 再取出", "8a270fb6c4", [0x39400000], "ZeroExtend64([arg0]:8)");
+        Same(check, "只用读到的最低位", "8a0783e001", [0x39400008, 0x12000100], "ZeroExtend64((ZeroExtend32([arg0]:8) And 0x1))");
+        Same(check, "装入一个字节的常量", "b0010fb6c0", [0x52800020], "0x1");
+        Same(check, "整数转浮点", "f20f2ac766480f7ec0", [0x1e620000, 0x9e660000], "SIntToFloat64(arg0.32)");
+        // 反例：其余的位有人读时，旧值必须留着，而且这不算不合规。
+        var kept = Lifted("8a07");
+        check.True(kept.Blocks[0].Statements.OfType<Define>().Single().Value is Insert { Low: 0, Value.Width: 8, Base: Use { Variable.Version: 0 } }, "部分写反例：整个寄存器都被读取时保留旧值");
+        check.Equal("", string.Join("；", CanonicalForm.Violations(kept)), "部分写反例：保留旧值是合规的");
+
+        // 哪些位被读取。
+        var (whole, part) = (new Variable(Storage.Gpr(9), 1), new Variable(Storage.Gpr(9), 2));
+        UInt128 Read(Expr reader)
+        {
+            var block = new Block(0) { Statements = [new Define(0, whole, new Load(new Use(new(Storage.Gpr(1), 0), 64), 64)), new Define(4, part, reader), new Return(8) { Value = new Use(part, 64) }] };
+            return ObservedBits.Of(new MachineFunction { Entry = 0, Range = new(0, 12, CodeRegion.Managed, default), Blocks = [block] }).Mask(whole);
+        }
+        Expr W = new Use(whole, 64);
+        Expr K(ulong v) => Expr.C(v, 64);
+        foreach (var (name, reader, expected) in new (string, Expr, ulong)[]
+        {
+            ("整个读取", W, ulong.MaxValue), ("掩码", new Binary(BinOp.And, W, K(0xf0), 64), 0xf0), ("左移", new Binary(BinOp.Shl, W, K(48), 64), 0xffff),
+            ("右移", new Binary(BinOp.LShr, W, K(56), 64), 0xff00000000000000), ("截断后扩展", new Ir.Convert(ConvKind.ZeroExtend, new Use(whole, 16), 64), 0xffff),
+            ("被换掉的位", new Insert(W, Expr.C(0, 32), 0), 0xffffffff00000000), ("进位只往高位传", new Binary(BinOp.And, new Binary(BinOp.Add, W, K(3), 64), K(0x10), 64), 0x1f),
+            ("比较读取全部", new Ir.Convert(ConvKind.ZeroExtend, new Compare(Cond.Eq, W, K(0)), 64), ulong.MaxValue), ("右移的位数不明", new Binary(BinOp.LShr, W, new Use(new(Storage.Gpr(2), 0), 64), 64), ulong.MaxValue),
+            ("符号扩展由最高位决定", new Ir.Convert(ConvKind.SignExtend, new Use(whole, 8), 64), 0xff),
+        })
+            check.Equal((UInt128)expected, Read(reader), $"被读取的位：{name}");
     }
 
     /// <summary>同一个值的倍数只写一次：比例寻址、移位、移位加、乘法与乘加，写成同一个式子。</summary>
@@ -99,8 +134,8 @@ internal static class WaistChecks
     {
         var statements = function.Blocks[0].Statements;
         var definitions = statements.OfType<Define>().ToDictionary(d => d.Target);
-        Expr Expand(Expr e) => ExprMap.Map(e, x => x is Use use && definitions.TryGetValue(use.Variable, out var d) && use.Width == d.Target.Width ? Expand(d.Value) : null);
-        var text = CanonicalForm.Of(Expand(statements.OfType<Return>().Single().Value!)).ToString()!;
+        Expr Expand(Expr e) => ExprMap.Map(e, x => x is Use use && definitions.TryGetValue(use.Variable, out var d) ? Fold.Convert(ConvKind.Truncate, Expand(d.Value), use.Width) : null);
+        var text = CanonicalForm.Of(Fold.Simplify(Expand(statements.OfType<Return>().Single().Value!))).ToString()!;
         for (var i = 0; i < convention.IntegerArguments.Length; i++) text = text.Replace($"in_{convention.IntegerArguments[i]}", $"arg{i}");
         return text;
     }

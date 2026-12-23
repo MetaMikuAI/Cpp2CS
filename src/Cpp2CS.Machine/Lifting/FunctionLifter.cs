@@ -346,7 +346,7 @@ public sealed class FunctionLifter
             do Propagate.Run(function, dominators, Machine.Convention.StackPointer);
             while (FoldConstantMemory(function));
         }
-        return new(function, SsaCheck.Verify(function, dominators));
+        return new(function, Lowering.Verify(function, dominators));
     }
 
     private ClosureInlining Inlining(Func<ulong, bool> isClosure, Func<ulong, bool> isOutlined) => new(cfg, isClosure, isOutlined,
