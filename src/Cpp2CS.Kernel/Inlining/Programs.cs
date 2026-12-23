@@ -51,6 +51,28 @@ internal sealed class Program
     /// <summary>方法体中可能产生事件的微指令数：无环方法体每条路径上的事件数不超过它。</summary>
     public int EventBound => Units.Sum(u => u.Ops.Count(o => o is CallOp or ValueEventOp));
     public required IReadOnlyDictionary<ulong, ManagedBlock> Blocks { get; init; }
+
+    private const int MaxReturnPaths = 1024;
+    private int? returnPaths;
+
+    /// <summary>无环方法体里从入口到返回的路径数，很多时取上限；不展开它内联的调用。</summary>
+    public int ReturnPaths => returnPaths ??= CountReturnPaths();
+
+    private int CountReturnPaths()
+    {
+        var counts = new Dictionary<ulong, int>();
+        var stack = new Stack<ulong>([Entry]);
+        while (stack.TryPeek(out var block))
+        {
+            var statements = Blocks[block].Statements;
+            var next = statements.SelectMany(ManagedValues.Edges).Select(e => e.Target).ToArray();
+            var waiting = next.Where(n => !counts.ContainsKey(n)).ToArray();
+            if (waiting.Length > 0) { foreach (var n in waiting) stack.Push(n); continue; }
+            stack.Pop();
+            counts[block] = Math.Min(MaxReturnPaths, next.Sum(n => counts[n]) + (statements[^1] is ManagedReturn ? 1 : 0));
+        }
+        return counts[Entry];
+    }
     /// <summary>以存储单元建模的局部：取址的局部与结构体局部。</summary>
     public required IReadOnlySet<Variable> Cells { get; init; }
     /// <summary>取过地址的局部：可能经地址被调用改写，不能按定义推断它的值。</summary>
@@ -701,6 +723,10 @@ internal sealed class Program
                         ops.Add(new StoreOp(statement, place, Value(store.Value)));
                         break;
                     }
+                // 取整、平方根等只是计算，不是事件：原生编译器会把它们移过判断和写入。
+                case ManagedCall { Result: { } computed, Invocation: { Arguments: [var operand] } invocation } when MathFunctions.Operation(invocation.Method) is { } operation:
+                    ops.Add(new AssignOp(statement, computed, Value(new UnaryValue(operation, operand, computed.Type, computed.Width))));
+                    break;
                 case ManagedCall call:
                     {
                         var receiver = call.Invocation.Receiver is { } r ? Value(r) : -1;

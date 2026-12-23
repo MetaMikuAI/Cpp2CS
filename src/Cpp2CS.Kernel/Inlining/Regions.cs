@@ -57,6 +57,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         public ImmutableList<string> Plans { get; init; } = [];
         /// <summary>失败与锚点无关：发现在模板返回前就失败，或从未按出口决定是否分叉。同一方法体上换锚点结果相同。</summary>
         public bool AnchorFree { get; init; }
+        /// <summary>区域里走到的返回路径比模板的少：模板的一些判断在起点之前已经做过，更早的起点可以把那些判断也包括进来。</summary>
+        public bool Decided { get; init; }
     }
 
     /// <summary>值类型构造的证明：给定各叶子的值，解出构造函数与实参（9.2）。</summary>
@@ -246,6 +248,11 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         public required Candidate Candidate { get; init; }
         /// <summary>模板的形参（下标 0 为 this）。</summary>
         public Term[] Formals { get; set; } = [];
+        /// <summary>
+        /// 传新局部地址的 out 形参（按形参序号）。调用方只用取回的值、不把它放在内存里时，内联后 out 的写入就没有了，在调用方找不到对应的位置。
+        /// </summary>
+        public IReadOnlyDictionary<int, LocalValue> Outputs { get; init; } = new Dictionary<int, LocalValue>();
+        public Term OutputCell(LocalValue output) => Terms.CellRoot(0, output.Variable, FieldPath.Empty);
         /// <summary>区域必须覆盖的语句（待证访问、待证构造的基类构造调用）；出口语句满足时须改写。</summary>
         public required Func<TracePoint, bool> Anchor { get; init; }
         /// <summary>已求出的出口时刻，按求解器的绑定版本区分。</summary>
@@ -306,7 +313,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             formals[0] = interpreter.Atom(AtomKind.Formal, -1, definition.Owner.IsValueType ? new ByRefRef(method.DeclaringType) : method.DeclaringType);
         if (attempt.Candidate.Kind == ReplacementKind.BaseConstructor) formals[0] = attempt.Entry.Arguments[0];
         for (var i = 0; i < definition.Parameters.Count; i++)
-            formals[i + 1] = interpreter.Atom(AtomKind.Formal, i, method.Concrete(definition.Parameters[i].Type));
+            formals[i + 1] = attempt.Outputs.TryGetValue(i, out var output) ? attempt.Terms.Address(attempt.OutputCell(output))
+                : interpreter.Atom(AtomKind.Formal, i, method.Concrete(definition.Parameters[i].Type));
         attempt.Formals = formals;
         var program = attempt.Candidate.Template;
         // 调用点的异常上下文：模板中的抛出都从调用处传出。
@@ -333,11 +341,10 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
     }
 
     /// <summary>发现：模板与调用方共同执行；有路径因绑定太晚或形参被常量折叠而失败时，带着绑定与缩窄重试。</summary>
-    private List<PathOutcome>? Discover(Attempt attempt, out string? failure) => Discover(attempt, out failure, out _);
-
-    private List<PathOutcome>? Discover(Attempt attempt, out string? failure, out bool anchored)
+    private List<PathOutcome>? Discover(Attempt attempt, out string? failure, out bool anchored, out IReadOnlyList<PathOutcome> failed)
     {
         anchored = false;
+        failed = [];
         var seed = new Dictionary<Term, Term>(ReferenceEqualityComparer.Instance);
         // 模板中在调用方被内联的调用点：路径因等待而失败、模板停在可展开的事件上时，下一轮在那里立即展开。
         var eager = new HashSet<(Program, int, int)>();
@@ -360,14 +367,15 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             if (unsettled is not null)
                 outcomes = outcomes.Select(o => o.Failure is { } f && f.StartsWith("联合路径超过预算", StringComparison.Ordinal) ? o with { Failure = $"{f}（模板返回时没有出口：{unsettled}）" } : o).ToList();
             anchored |= joint.ConsultedSettled;
-            var failed = outcomes.Where(o => !o.Success).ToArray();
+            var unproved = outcomes.Where(o => !o.Success).ToArray();
+            failed = unproved;
             // 发现后的绑定下不可行的路径不存在（较早的路径在绑定确定之前走过），不参与出口。
-            if (failed.Length == 0) return outcomes.Where(o => !o.Vacuous && !attempt.Solver.Infeasible(o.Path.Phi)).ToList();
-            failure = failed[0].Failure;
+            if (unproved.Length == 0) return outcomes.Where(o => !o.Vacuous && !attempt.Solver.Infeasible(o.Path.Phi)).ToList();
+            failure = unproved[0].Failure;
             // 换成展开的假设后重来：这一轮的绑定建立在另一种假设上，不沿用。
-            if (failed.Where(o => o.Path.Stalled).Select(o => o.Path.Waiting).OfType<(Program, int, int)>().Count(eager.Add) > 0) continue;
+            if (unproved.Where(o => o.Path.Stalled).Select(o => o.Path.Waiting).OfType<(Program, int, int)>().Count(eager.Add) > 0) continue;
             var next = attempt.Solver.Snapshot();
-            foreach (var (formal, value) in Narrowing(attempt, failed)) next.TryAdd(formal, value);
+            foreach (var (formal, value) in Narrowing(attempt, unproved)) next.TryAdd(formal, value);
             if (next.Count == seed.Count) return null;
             seed = next;
         }
@@ -881,6 +889,31 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
     /// <param name="useful">替换是否有进展（覆盖了要证的内容）；没有进展的替换不算成立，继续试其他出口与方案。</param>
     public Outcome Prove(Program caller, EntryFacts facts, ulong block, int index, Candidate candidate, Func<TracePoint, bool> anchor, Func<ManagedBody, bool>? useful = null)
     {
+        var outcome = Prove(caller, facts, block, index, candidate, anchor, useful, new Dictionary<int, LocalValue>(), out var missing);
+        if (missing.Count == 0) return outcome;
+        var retried = Prove(caller, facts, block, index, candidate, anchor, useful, missing.ToDictionary(p => p.Key, p => newLocal(p.Value)), out _);
+        return (retried.Body is not null || retried.Progress >= outcome.Progress ? retried : outcome) with
+        {
+            Steps = outcome.Steps + retried.Steps, AnchorFree = outcome.AnchorFree && retried.AnchorFree,
+        };
+    }
+
+    /// <summary>失败的路径上，模板写了还没有绑定的 out 形参：形参序号与被引用的类型。</summary>
+    private static Dictionary<int, TypeRef> MissingOutputs(Attempt attempt, IEnumerable<PathOutcome> failed)
+    {
+        var (method, missing) = (attempt.Candidate.Method, new Dictionary<int, TypeRef>());
+        var written = failed.SelectMany(o => o.Path.A.Writes).Where(w => w.Location.Root == RootKind.Reference).Select(w => attempt.Solver.Apply(w.Location.Args[0])).ToHashSet<Term>(ReferenceEqualityComparer.Instance);
+        for (var i = 0; i < method.Method.Parameters.Count; i++)
+            if ((method.Method.Parameters[i].Attributes & (System.Reflection.ParameterAttributes.In | System.Reflection.ParameterAttributes.Out)) == System.Reflection.ParameterAttributes.Out
+                && method.Concrete(method.Method.Parameters[i].Type) is ByRefRef { Element: var element } && written.Contains(attempt.Formals[i + 1]))
+                missing.Add(i, element);
+        return missing;
+    }
+
+    private Outcome Prove(Program caller, EntryFacts facts, ulong block, int index, Candidate candidate, Func<TracePoint, bool> anchor, Func<ManagedBody, bool>? useful,
+        IReadOnlyDictionary<int, LocalValue> outputs, out Dictionary<int, TypeRef> missing)
+    {
+        missing = [];
         var terms = new TermTable(types) { Exact = candidate.Exact };
         var solver = new Solver(terms, types);
         var meter = new Meter(AttemptSteps);
@@ -889,7 +922,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         var attempt = new Attempt
         {
             Terms = terms, Solver = solver, Interpreter = interpreter, Entry = entry, Caller = caller, Block = block, Index = index, Candidate = candidate,
-            Anchor = anchor,
+            Anchor = anchor, Outputs = outputs,
         };
         var clock = System.Diagnostics.Stopwatch.StartNew();
         var (discovered, exited, synthesized, validated) = (0L, 0L, 0L, 0L);
@@ -901,8 +934,9 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             Plans = notes.ToImmutableList(),
             Profile = $"发现 {discovered} 出口 {exited - discovered} 合成 {syntheses}/{synthesized} 复核 {validations}/{validated} ms",
         };
-        var outcomes = Discover(attempt, out var failure, out var anchored);
+        var outcomes = Discover(attempt, out var failure, out var anchored, out var failed);
         discovered = exited = clock.ElapsedMilliseconds;
+        if (outcomes is null && outputs.Count == 0) missing = MissingOutputs(attempt, failed);
         if (outcomes is null) return Done(new(null, failure ?? "比对失败", 0, "") { AnchorFree = !anchored });
         notes.Add($"绑定 {string.Join("，", attempt.Formals.Select((f, i) => $"{(i == 0 ? "this" : (i - 1).ToString())}={solver.Apply(f)}"))}");
         var progress = outcomes.Count == 0 ? 0 : outcomes.Max(o => o.Path.B.Trace.Count);
@@ -946,7 +980,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
                             notes.Add($"  替换为 {line}");
                     continue;
                 }
-                return Done(new(replaced, null, progress, form));
+                return Done(new(replaced, null, progress, form) { Decided = returning.Length < candidate.Template.ReturnPaths });
             }
         }
         return Done(new(null, last ?? "没有可合成的替换", progress, ""));
@@ -1147,6 +1181,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         for (var i = 0; i < definition.Parameters.Count; i++)
         {
             var type = method.Concrete(definition.Parameters[i].Type);
+            if (attempt.Outputs.TryGetValue(i, out var output)) { arguments[i] = new AddressValue(output); continue; }
             var formal = attempt.Formals[i + 1];
             var bound = attempt.Solver.Apply(formal);
             if (!bound.HasFormal)
@@ -1164,12 +1199,21 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         {
             var bound = attempt.Solver.Apply(attempt.Formals[0]);
             // 模板不读接收者时，行为上看不出它是谁；async 的 Start 由编译器固定写成对状态机自己的构建器字段调用，选定之后同样要通过复核。
-            var self = !bound.HasFormal ? Reify(attempt, before, bound, null)
+            var self = !bound.HasFormal ? Reify(attempt, before, bound, null) ?? Copied(bound)
                 : arguments is [var machine] ? Cpp2CS.Recovery.Control.AsyncForms.Starter(method, machine, types) : null;
             if (self is null) { failure = "接收者不能写回"; return null; }
             var instance = self.Type is ByRefRef { Element: var element } ? element : self.Type;
             if (!Fits(attempt, MethodRef.Open(definition).DeclaringType, instance, method.DeclaringType)) { failure = $"接收者的类型 {instance} 与 {method.DeclaringType} 不符"; return null; }
             receiver = self;
+        }
+        // 接收者是取不到地址的结构体值（如枚举器的 Current，字段只能经 getter 读）：源码在这样的值上调用方法时，先复制到临时局部。
+        // 方法写了自己的字段时写到的是副本，与原代码不同，由复核否定。
+        ManagedValue? Copied(Term address)
+        {
+            if (!definition.Owner.IsValueType || address.Kind != TermKind.Address || Location(attempt, before, address.Location) is not { } value) return null;
+            var copy = newLocal(value.Type);
+            before.Prelude!.Add(new ManagedAssignment(at, copy, value));
+            return new AddressValue(copy);
         }
         if (candidate.Kind == ReplacementKind.BaseConstructor) receiver = new ArgumentValue(-1, caller.Method.DeclaringType, 64);
         // 调用。
@@ -1228,6 +1272,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         var statements = new List<ManagedStatement>();
         var edges = new List<ManagedEdge>();
         IReadOnlyList<ManagedStatement>? tail = null;
+        // 分派时接在出口后面的块，与它取代的出口块（同在一个异常处理上下文中）。
+        var added = new Dictionary<ulong, (ulong Exit, ManagedBlock Block)>();
         List<ManagedCopy>? prior = null;
         for (var t = 0; t < plan.Targets.Count; t++)
         {
@@ -1249,18 +1295,23 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             var needsTail = target.Index > 0 || target.Block == attempt.Block || rewritten is not null || stores.Count > 0;
             if (needsTail)
             {
-                if (plan.Targets.Count > 1) { failure = "分派的出口在块中间"; return null; }
                 // 出口块余下的语句并入起点块，须在同一个异常处理上下文中：不把语句搬进或搬出 try。
                 if (caller.HandlerOf(target.Block)?.HandlerEntry != caller.HandlerOf(attempt.Block)?.HandlerEntry)
                 { failure = "出口块与起点块的异常处理上下文不同，余下的语句不能并入起点块"; return null; }
-                // 出口在块中间（或在起点块、出口语句要改写）：调用后依次赋值，接上出口块余下的语句。
-                var sequential = Sequential(copies, at);
-                statements.AddRange(sequential);
-                statements.AddRange(stores);
+                // 出口在块中间（或在起点块、出口语句要改写）：调用后依次赋值，接上出口块余下的语句；分派的出口把它们放进新的块。
                 var rest = caller.Blocks[target.Block].Statements.Skip(target.Index).ToList();
                 if (rewritten is not null) rest[0] = rewritten;
-                tail = rest;
-                edges.Add(null!);
+                rest.InsertRange(0, [.. Sequential(copies, at), .. stores]);
+                if (plan.Targets.Count == 1)
+                {
+                    tail = rest;
+                    edges.Add(null!);
+                    continue;
+                }
+                var address = caller.Blocks[target.Block].Statements[target.Index].Address;
+                while (caller.Blocks.ContainsKey(address) || added.ContainsKey(address)) address++;
+                added.Add(address, (target.Block, new ManagedBlock(address, rest)));
+                edges.Add(new ManagedEdge(address, []));
             }
             else edges.Add(new ManagedEdge(target.Block, copies));
         }
@@ -1316,8 +1367,9 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         // 见证的候选返回类型形参的值，而这个值没有相容的承接处：原代码可能把它读到了别处，看不出是哪个实例。
         if (candidate.Exact && result is { } unused && definition.ReturnType.ContainsGenericParameter() && !statements.SelectMany(Program.Uses).Contains(unused.Variable))
         { failure = $"返回值没有用到，看不出是不是 {method}"; return null; }
-        var blocks = caller.Body.Blocks.Select(b => b.Address == attempt.Block ? new ManagedBlock(b.Address, statements) : b).ToList();
-        return Prune(caller.Body with { Blocks = blocks });
+        var blocks = caller.Body.Blocks.SelectMany(b => b.Address == attempt.Block ? added.Values.Select(a => a.Block).Prepend(new ManagedBlock(b.Address, statements)) : [b]).ToList();
+        IReadOnlyList<ulong> With(IReadOnlyList<ulong> region) => added.Count == 0 ? region : [.. region, .. added.Where(a => region.Contains(a.Value.Exit)).Select(a => a.Key)];
+        return Prune(caller.Body with { Blocks = blocks, Regions = caller.Body.Regions.Select(r => r with { Try = With(r.Try), Handler = With(r.Handler) }).ToArray() });
     }
 
     /// <summary>轨迹中第一个事件语句处局部的值；没有事件时为 null。</summary>
@@ -1350,6 +1402,9 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
                 Hold(attempt, locals, term, local);
         if (attempt.Candidate is { Kind: ReplacementKind.Construct, Constructed: { } constructed } && exit.Point.Env.TryGetValue(constructed.Variable, out var created))
             locals[created] = constructed;
+        foreach (var output in attempt.Outputs.Values)
+            if (attempt.Interpreter.ReadValue(Applied(attempt.Solver, exit.Path.Path.A), attempt.OutputCell(output), output.Type, false) is { IsConstant: false } content)
+                Hold(attempt, locals, Joint.MapCells(attempt.Terms, exit.Path.Path.CellMap, attempt.Solver.Apply(content)), output);
         return new Moment
         {
             Heap = Applied(attempt.Solver, exit.Path.Path.A),
@@ -1450,7 +1505,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
 
     /// <summary>
     /// 局部在各出口处的值写成调用后的表达式；在区域内没有改变时 Changed 为假。各路径须是同一个写法；
-    /// 写法不同时取唯一依赖返回值的那个（返回常量的路径上它就等于那个常量，例如 res != 0 在返回 1 的路径上为真），由复核确认。
+    /// 写法不同时取唯一依赖返回值或 out 结果的那个（返回常量的路径上它就等于那个常量，例如 res != 0 在返回 1 的路径上为真），由复核确认。
     /// </summary>
     private (bool Changed, ManagedValue? Value, bool Prior) Expression(Attempt attempt, Exit[] group, LocalValue local, LocalValue? result, out string? failure)
     {
@@ -1488,7 +1543,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             if (!written.Any(w => Cpp2CS.Managed.ManagedStructure.Value(w, value))) written.Add(value);
         }
         if (written.Count <= 1) return (changed, written.FirstOrDefault(), false);
-        var general = written.Where(w => result is not null && ManagedValues.Walk(w).OfType<LocalValue>().Any(l => l.Variable.Equals(result.Variable))).ToArray();
+        var results = attempt.Outputs.Values.Concat(result is null ? [] : [result]).Select(l => l.Variable).ToHashSet();
+        var general = written.Where(w => ManagedValues.Walk(w).OfType<LocalValue>().Any(l => results.Contains(l.Variable))).ToArray();
         if (general.Length != 1) { failure = $"出口处活跃的 {variable} 在各路径上不同"; return default; }
         return (changed, general[0], false);
     }

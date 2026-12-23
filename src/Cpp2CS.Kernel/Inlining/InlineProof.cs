@@ -564,6 +564,8 @@ internal sealed class InlineProof
             if (evidence.CallFailure(method, candidateReceiver, initialized, initializedTypes) is { } illegal) { reasons.Add((illegal, -1)); continue; }
             var (nearest, distance) = ((string?)null, -1);
             var reached = -1;
+            // 模板的一些判断在起点之前已经做过：继续往前，直到包括全部判断和给出它们的读取。(decided：还有判断在外面；finishing：最早的判断所在的块。)
+            var (decided, finishing, size) = (false, (ulong?)null, 0);
             var (starts, impossible, uninitialized) = (0, 0, 0);
             var initializes = evidence.Initializes(method);
             var calls = template.Reach(Template);
@@ -571,8 +573,9 @@ internal sealed class InlineProof
             foreach (var (block, index, covered) in Starts(program, anchor.Block, anchor.Index, template.EventBound, s => Possible(s, calls)))
             {
                 starts++;
-                // 已有成立的区域时，更远的起点只有多含待证访问才可能更优。
-                if (covered <= reached) continue;
+                // 已有成立的区域时，更远的起点只有多含待证访问、或能包括模板在起点之前做过的判断，才可能更优。
+                var extends = covered <= reached;
+                if (extends && !decided && block != finishing) continue;
                 // 模板一定发出事件时，调用方从起点出发的第一个事件要能对应模板的事件。
                 if (!silent && program.FirstEventsImpossible(block, index, op => Matchable(op, calls))) { impossible++; continue; }
                 // 调用会触发声明类型的初始化时，原代码从起点开始就要有这次初始化：起点处已初始化，或第一个有副作用的操作自己触发。
@@ -603,6 +606,9 @@ internal sealed class InlineProof
                 if (InlineTrace.For(caller.Method))
                     InlineTrace.Write($"  内联 {label}@0x{anchor.Block:x}:{anchor.Index} {method.Method.Owner.Name}.{method.Method.Name} 起点 0x{block:x}:{index} 进度 {outcome.Progress} 步 {outcome.Steps} {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} ms（{outcome.Profile}）：{outcome.Failure ?? outcome.Form}");
                 foreach (var note in InlineTrace.For(caller.Method) ? outcome.Plans : []) InlineTrace.Write($"    方案 {note}");
+                var statements = gained?.Body.Blocks.Sum(b => b.Statements.Count) ?? 0;
+                // 往前延伸要让调用方少写语句，否则吞进来的是调用方自己的代码。
+                if (extends && statements >= size) continue;
                 if (gained is { } g)
                 {
                     if (best is null || g.Key.CompareTo(best.Value.Key) < 0)
@@ -610,6 +616,8 @@ internal sealed class InlineProof
                     if (exact) proven.Add((method, g.Key));
                     if (ReturnedLocals.Creates(template.Body)) creating.Add((method, g.Key));
                     reached = Math.Max(reached, covered);
+                    if (decided && !outcome.Decided) finishing = block;
+                    (decided, size) = (outcome.Decided, statements);
                     continue;
                 }
                 if (outcome.Progress > distance) (nearest, distance) = (outcome.Failure, outcome.Progress);
@@ -663,7 +671,7 @@ internal sealed class InlineProof
 
     private static bool Possible(ManagedStatement statement, HashSet<MethodRef> calls) =>
         statement is not ManagedCall { Inlined: false } call || call.Invocation.Virtual && call.Invocation.Method.Method.IsOverridable
-        || calls.Any(m => m.Equals(call.Invocation.Method) || Joint.SharedCode(m, call.Invocation.Method));
+        || calls.Any(m => m.Equals(call.Invocation.Method) || Joint.SharedCode(m, call.Invocation.Method)) || MathFunctions.Operation(call.Invocation.Method) is not null;
 
     private readonly Dictionary<(FieldRef, TypeRef?), IReadOnlyList<(MethodRef, Program)>> candidates = [];
 

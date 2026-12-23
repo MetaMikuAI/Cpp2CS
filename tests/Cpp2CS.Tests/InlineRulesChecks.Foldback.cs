@@ -25,6 +25,9 @@ internal static partial class InlineRulesChecks
         Factory_LocalTakesDeclaredType(check);
         Created_ApartFromEarlierPointers(check);
         Created_ClosureBeforeOutParameter(check);
+        Region_OutParameterKeptInRegister(check);
+        Region_StartsBeforeTheTests(check);
+        Region_ReceiverIsACopy(check);
     }
 
     private static TemplateResult Fold(Env e, MethodDef caller, ManagedBody body, params (MethodRef Method, ManagedBody Body)[] templates)
@@ -605,5 +608,124 @@ internal static partial class InlineRulesChecks
             ? new(m, 0x100, Body(constructor, new ManagedCall(1, new ManagedInvocation(parent, new ArgumentValue(-1, closureRef, 64), [], false), null), new ManagedReturn(2, null)), []) : null;
         var result = new InlineProof(e.Types, caller, Summary, new InlineEvidence(e.Types, caller, Summary)).Run(body, new Dictionary<Variable, PendingConstruction> { [local.Variable] = new(0x10, closureRef, parent) }, 20);
         check.True(result.Holes.Count == 0 && result.Body.Blocks[0].Statements[0] is ManagedAssignment { Value: NewObjectValue { Transparent: true } }, "闭包构造：之后清零 out 参数不妨碍证明");
+    }
+
+    private static TemplateResult Inline(Env e, ManagedBody caller, params (MethodDef Method, ManagedBody Body)[] templates)
+    {
+        MethodRecoveryResult? Summary(MethodRef m) => templates.FirstOrDefault(t => Env.Ref(t.Method).Equals(m)) is { Body: { } found } ? new(m, 0x100, found, []) : null;
+        var evidence = new InlineEvidence(e.Types, caller.Method, Summary, referenced: [.. templates.Select(t => Env.Ref(t.Method))]);
+        return new InlineProof(e.Types, caller.Method, Summary, evidence).Run(caller, new Dictionary<Variable, PendingConstruction>(), 40);
+    }
+
+    private static ManagedValue Private(ManagedValue receiver, FieldDef field, int width, bool pending) =>
+        new FieldValue(receiver, Env.Ref(field), field.Type, width) { Pending = pending ? new PendingAccess(0x11, "内存 字段对调用方不可访问", false) : null };
+
+    /// <summary>bool TryRead(box, out value)：内联后 out 的写入没有了，调用方直接用取到的值。折回时给它一个新局部，之后从局部取值。</summary>
+    private static void Region_OutParameterKeptInRegister(Assertions check)
+    {
+        foreach (var (name, attributes, scaled, inside, expected) in new[]
+        {
+            ("out 参数传新局部的地址", ParameterAttributes.Out, false, false, true), ("分派的出口在块中间", ParameterAttributes.Out, false, true, true),
+            ("ref 参数的原值不知道", ParameterAttributes.None, false, false, false), ("用的值取不回来", ParameterAttributes.Out, true, false, false),
+        })
+        {
+            var e = CreateEnv();
+            var box = e.AddType(e.Core, "Core", "Box", TypeAttributes.Public | TypeAttributes.Class);
+            var boxRef = Env.Ref(box);
+            var load = Env.Ref(e.AddMethod(box, "Load", MethodAttributes.Private | MethodAttributes.Static, e.Int32, ("box", boxRef)));
+            var touch = Env.Ref(e.AddMethod(box, "Touch", MethodAttributes.Private | MethodAttributes.Static, e.Void, ("box", boxRef)));
+            var read = e.AddMethodWithAttrs(box, "TryRead", MethodAttributes.Public | MethodAttributes.Static, e.Bool, ("box", boxRef, ParameterAttributes.None), ("value", new ByRefRef(e.Int32), attributes));
+            var user = e.AddType(e.App, "App", "User", TypeAttributes.Public | TypeAttributes.Class);
+            var use = Env.Ref(e.AddMethod(user, "Use", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("value", e.Int32)));
+            var caller = Env.Ref(e.AddMethod(user, "Run", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("box", boxRef)));
+            var (self, zero, target, held) = (new ArgumentValue(0, boxRef, 64), new ConstantValue(0, e.Int32, 32), new IndirectValue(new ArgumentValue(1, new ByRefRef(e.Int32), 64), e.Int32, 32), Env.Local(0, e.Int32));
+            ManagedStatement Use(ulong at, ManagedValue value) => new ManagedCall(at, new ManagedInvocation(use, null, [value], false), null);
+            ManagedStatement Load(ulong at, bool pending) => new ManagedCall(at, new ManagedInvocation(load, null, [self], false), held) { Pending = pending ? Denied(at) : null };
+            ManagedStatement[] Touch(ulong at, bool pending) => inside ? [new ManagedCall(at, new ManagedInvocation(touch, null, [self], false), null) { Pending = pending ? Denied(at) : null }] : [];
+            ManagedStatement Test(ulong at, ulong yes, ulong no) => new ManagedBranch(at, new ComparisonValue(Cond.Eq, held, zero, e.Bool), new(yes, []), new(no, []));
+            // scaled：模板给出的是取到的值的平方，调用方用的是取到的值本身，从 out 反解不回来。
+            ManagedValue given = scaled ? new BinaryValue(BinOp.Mul, held, held, e.Int32, 32) : held;
+            var template = new ManagedBody(Env.Ref(read), [
+                new ManagedBlock(0, [new ManagedStore(0, target, zero), Load(1, false), Test(2, 0x10, 0x20)]),
+                new ManagedBlock(0x10, [new ManagedReturn(0x10, new ConstantValue(0, e.Bool, 8))]),
+                new ManagedBlock(0x20, [.. Touch(0x20, false), new ManagedStore(0x21, target, given), new ManagedReturn(0x22, new ConstantValue(1, e.Bool, 8))])]);
+            var body = new ManagedBody(caller, [
+                new ManagedBlock(0, [Load(0x101, true), Test(0x102, 0x110, 0x120)]),
+                new ManagedBlock(0x110, [Use(0x110, new ConstantValue(9, e.Int32, 32)), new ManagedReturn(0x111, null)]),
+                new ManagedBlock(0x120, [.. Touch(0x120, true), Use(0x121, held), new ManagedReturn(0x122, null)])]);
+            var result = Inline(e, body, (read, template));
+            check.Equal(expected, CallTo(result, read) is { Invocation.Arguments: [ArgumentValue { Index: 0 }, AddressValue { Target: LocalValue output }] } && CallTo(result, load.Method) is null && CallTo(result, touch.Method) is null
+                && result.Body.Blocks.SelectMany(b => b.Statements).OfType<ManagedCall>().Any(c => c.Invocation is { Method: var called, Arguments: [LocalValue passed] } && called.Equals(use) && passed.Variable.Equals(output.Variable)
+                    || result.Body.Blocks.SelectMany(b => b.Statements).OfType<ManagedAssignment>().Any(a => a.Target.Variable.Equals(held.Variable) && a.Value is LocalValue from && from.Variable.Equals(output.Variable))
+                    || result.Body.Blocks.SelectMany(b => b.Statements).SelectMany(ManagedValues.Edges).SelectMany(x => x.Copies).Any(x => x.Value is LocalValue from && from.Variable.Equals(output.Variable))), $"折回 out 参数：{name}");
+            check.Equal(result.Body.Blocks.Count, result.Body.Blocks.Select(b => b.Address).Distinct().Count(), $"折回 out 参数：块的地址不重复（{name}）");
+        }
+    }
+
+    /// <summary>
+    /// Hurt(box, damage) 先看 box.dead，再调用私有的 Apply。调用方内联后，实参里的取整被移到判断之后：取整只是计算，不挡住区域；
+    /// 区域要从判断开始，否则会写成先判断一遍、再调用自己又判断一遍的方法。
+    /// </summary>
+    private static void Region_StartsBeforeTheTests(Assertions check)
+    {
+        var e = CreateEnv();
+        var number = e.Types.Double;
+        var math = e.AddType(e.Core, "System", "Math", TypeAttributes.Public | TypeAttributes.Class);
+        MethodDef Of(TypeDef owner, string name, params TypeRef[] parameters) => e.AddMethod(owner, name, MethodAttributes.Public | MethodAttributes.Static, number, [.. parameters.Select((p, i) => ($"p{i}", p))]);
+        var floor = Of(math, "Floor", number);
+        var box = e.AddType(e.Core, "Core", "Box", TypeAttributes.Public | TypeAttributes.Class);
+        var (boxRef, dead) = (Env.Ref(box), e.AddField(box, "dead", FieldAttributes.Public, e.Bool));
+        var apply = Env.Ref(e.AddMethod(box, "Apply", MethodAttributes.Private | MethodAttributes.Static, e.Void, ("box", boxRef), ("damage", number)));
+        var hurt = e.AddMethod(box, "Hurt", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("box", boxRef), ("damage", number));
+        var user = e.AddType(e.App, "App", "User", TypeAttributes.Public | TypeAttributes.Class);
+        var other = Of(user, "Floor", number);
+        var caller = Env.Ref(e.AddMethod(user, "Run", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("box", boxRef), ("damage", number)));
+        var (self, damage, flag, rounded) = (new ArgumentValue(0, boxRef, 64), new ArgumentValue(1, number, 64), Env.Local(0, e.Bool), Env.Local(1, number) with { Width = 64 });
+        ManagedBlock Test(ManagedValue receiver, ulong next, ulong end) => new(0, [new ManagedAssignment(1, flag, new FieldValue(receiver, Env.Ref(dead), e.Bool, 8)),
+            new ManagedBranch(2, new ComparisonValue(Cond.Ne, flag, new ConstantValue(0, e.Bool, 8), e.Bool), new(end, []), new(next, []))]);
+        var template = new ManagedBody(Env.Ref(hurt), [Test(self, 0x10, 0x20), new ManagedBlock(0x10, [new ManagedCall(0x10, new ManagedInvocation(apply, null, [self, damage], false), null), new ManagedReturn(0x11, null)]), new ManagedBlock(0x20, [new ManagedReturn(0x20, null)])]);
+        TemplateResult Folded(MethodDef computed) => Inline(e, new ManagedBody(caller, [Test(self, 0x110, 0x120),
+            new ManagedBlock(0x110, [new ManagedCall(0x110, new ManagedInvocation(Env.Ref(computed), null, [damage], false), rounded),
+                new ManagedCall(0x111, new ManagedInvocation(apply, null, [self, rounded], false), null) { Pending = Denied(0x111) }, new ManagedJump(0x112, new(0x120, []))]),
+            new ManagedBlock(0x120, [new ManagedReturn(0x120, null)])]), (hurt, template));
+        var result = Folded(floor);
+        check.True(CallTo(result, hurt) is { Invocation.Arguments: [_, UnaryValue { Op: UnOp.FFloor }] }, "实参里的取整移到了判断之后：照样折回");
+        check.True(!result.Body.Blocks.SelectMany(b => b.Statements).Any(s => s is ManagedBranch || ManagedValues.Of(s).SelectMany(ManagedValues.Walk).Any(v => v is FieldValue)), "区域从判断开始：调用之外不再判断一遍，读判断用的字段也不留下");
+        check.True(CallTo(Folded(other), hurt) is null, "反例：判断之后有别的调用，不能移到折回的调用之前");
+        check.True(MathFunctions.Operation(Env.Ref(floor)) == UnOp.FFloor && MathFunctions.Operation(Env.Ref(other)) is null && MathFunctions.Operation(Env.Ref(Of(math, "Sin", number))) is null
+            && MathFunctions.Operation(Env.Ref(Of(math, "Floor", e.Types.String))) is null && MathFunctions.Operation(Env.Ref(Of(math, "Round", number, e.Int32))) is null, "写成运算的数学方法：按所在类型、名字与形参认");
+    }
+
+    /// <summary>接收者是经访问器取出的结构体（枚举器的 Current）：先复制到临时局部再调用；方法改写自己的字段时不成立。</summary>
+    private static void Region_ReceiverIsACopy(Assertions check)
+    {
+        foreach (var writes in new[] { false, true })
+        {
+            var e = CreateEnv();
+            var key = e.AddType(e.Core, "Core", "Key", TypeAttributes.Public | TypeAttributes.Sealed, isValue: true);
+            var (keyRef, items) = (Env.Ref(key), e.AddField(key, "items", FieldAttributes.Private, e.Int32));
+            e.Layouts.Struct(key, keyRef, (items, e.Int32, 4, 0));
+            var walker = e.AddType(e.Core, "Core", "Walker", TypeAttributes.Public | TypeAttributes.Sealed, isValue: true);
+            var (walkerRef, current) = (Env.Ref(walker), e.AddField(walker, "current", FieldAttributes.Private, keyRef));
+            e.Layouts.Struct(walker, walkerRef, (current, keyRef, 4, 0));
+            var getCurrent = e.AddMethod(walker, "get_Current", MethodAttributes.Public, keyRef);
+            var next = e.AddMethod(key, "Next", MethodAttributes.Public, e.Int32);
+            var user = e.AddType(e.App, "App", "User", TypeAttributes.Public | TypeAttributes.Class);
+            var make = Env.Ref(e.AddMethod(user, "Make", MethodAttributes.Public | MethodAttributes.Static, walkerRef));
+            var use = Env.Ref(e.AddMethod(user, "Use", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("value", e.Int32)));
+            var look = Env.Ref(e.AddMethod(user, "Look", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("walker", walkerRef)));
+            var caller = Env.Ref(e.AddMethod(user, "Run", MethodAttributes.Public | MethodAttributes.Static, e.Void));
+            ManagedValue More(ManagedValue value) => new BinaryValue(BinOp.Add, value, new ConstantValue(1, e.Int32, 32), e.Int32, 32);
+            var (local, read, self) = (Env.Local(0, walkerRef), Env.Local(1, e.Int32), new ArgumentValue(-1, new ByRefRef(keyRef), 64));
+            ManagedStatement[] write = writes ? [new ManagedStore(2, Private(self, items, 32, false), new ConstantValue(0, e.Int32, 32))] : [];
+            ManagedValue Inner(bool pending) => new FieldValue(local, Env.Ref(current), keyRef, 0) { Pending = pending ? new PendingAccess(0x11, "内存 字段对调用方不可访问", false) : null };
+            var result = Inline(e, Body(caller, [new ManagedCall(0x10, new ManagedInvocation(make, null, [], false), local), new ManagedAssignment(0x11, read, More(Private(Inner(true), items, 32, true))),
+                    .. writes ? [new ManagedStore(0x12, Private(Inner(true), items, 32, true), new ConstantValue(0, e.Int32, 32))] : Array.Empty<ManagedStatement>(),
+                    new ManagedCall(0x13, new ManagedInvocation(use, null, [read], false), null), new ManagedCall(0x14, new ManagedInvocation(look, null, [local], false), null), new ManagedReturn(0x15, null)]),
+                (getCurrent, Body(Env.Ref(getCurrent), new ManagedReturn(1, new FieldValue(new ArgumentValue(-1, new ByRefRef(walkerRef), 64), Env.Ref(current), keyRef, 0)))),
+                (next, Body(Env.Ref(next), [new ManagedAssignment(1, read, More(Private(self, items, 32, false))), .. write, new ManagedReturn(3, read)])));
+            check.Equal(!writes, CallTo(result, next) is { Invocation.Receiver: AddressValue { Target: LocalValue copy } } && !copy.Variable.Equals(local.Variable),
+                writes ? "接收者是副本反例：方法改写了自己的字段" : "接收者是经访问器取出的结构体：复制到临时局部再调用");
+        }
     }
 }
