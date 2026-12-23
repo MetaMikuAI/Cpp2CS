@@ -5,17 +5,22 @@ namespace Cpp2CS.Machine.Ssa;
 
 
 
-/// <summary>SSA 不变量检查：每个变量恰好定义一次；定义支配全部使用（φ 的操作数按对应前驱的末尾计）。</summary>
+/// <summary>
+/// SSA 不变量检查：每个变量恰好定义一次；定义支配全部使用（φ 的操作数按对应前驱的末尾计）。
+/// 同一个语句对象在函数里只出现一次：帧模型、改写器都按语句的身份记位置，两处共用一个对象时只记得住一处，先后会判错。
+/// </summary>
 public static class SsaCheck
 {
     public static List<string> Verify(MachineFunction function, Dominators dominators)
     {
         var errors = new List<string>();
         var definedAt = new Dictionary<Variable, (int Block, int Position)>();
+        var seen = new HashSet<Stmt>(ReferenceEqualityComparer.Instance);
         foreach (var block in function.Blocks)
         {
             for (var i = 0; i < block.Statements.Count; i++)
             {
+                if (!seen.Add(block.Statements[i])) errors.Add($"同一条语句出现两次 @0x{block.Statements[i].Address:x}：{block.Statements[i]}");
                 IEnumerable<Variable> defs = block.Statements[i] switch
                 {
                     Define d => [d.Target],

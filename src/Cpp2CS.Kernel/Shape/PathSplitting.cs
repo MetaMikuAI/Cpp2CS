@@ -82,7 +82,8 @@ internal static class PathSplitting
                 from.Statements.Add(new Define(phi.Address, phi.Target, phi.Sources[j] is { } source ? new Use(source, phi.Target.Width) : new Unknown("φ 来源缺失", phi.Target.Width)));
             foreach (var statement in body)
             {
-                if (statement is not Call call) { from.Statements.Add(statement); continue; }
+                // 每条路径各有自己的语句：帧模型和改写器都按语句的身份记位置。
+                if (statement is not Call call) { from.Statements.Add(statement with { }); continue; }
                 var fresh = call.Defines.Select(d => d is null ? null! : d with { Version = versions[d.Storage]++ }).ToArray();
                 var copy = call.Duplicate() with { Defines = fresh };
                 from.Statements.Add(copy);
