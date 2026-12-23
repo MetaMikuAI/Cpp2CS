@@ -106,6 +106,7 @@ internal static class ContractChecks
         CallOperandChecks.Run(check);
         OutgoingSlotChecks.Run(check);
         MergedAllocationChecks.Run(check);
+        FrameEscapeChecks.Run(check);
         ExceptionTopChecks.Run(check);
         FoldedResultContentChecks.Run(check);
         CopyLoopChecks.Run(check);
