@@ -654,9 +654,8 @@ internal sealed partial class NativeMachine : IDisposable
                 side.Write(platform.GetCIntArg(2, 1), BitConverter.GetBytes(NativeMathLibrary.Cosf(value)));
                 break;
             }
-            case HelperKind.Import when helper.Detail is "sinf" or "tanf":
+            case HelperKind.Import when NativeMathLibrary.Single(helper.Detail) is { } operation:
             {
-                var operation = helper.Detail == "sinf" ? NativeMathLibrary.Sinf : NativeMathLibrary.Tanf;
                 var result = operation(BitConverter.UInt32BitsToSingle((uint)platform.GetCFloatArgBits(0, 0, 32)));
                 platform.SetFloatResultBits(BitConverter.SingleToUInt32Bits(result), 32);
                 break;

@@ -607,7 +607,7 @@ internal static class Win64ExceptionChecks
     }
 
     /// <summary>生成最小有效 PE32+（.text/.rdata/.data/.pdata）映像字节，供白盒测试构建合成用例。</summary>
-    private sealed class SyntheticPeBuilder
+    internal sealed class SyntheticPeBuilder
     {
         private readonly byte[] text = new byte[SectionFileStride];
         private readonly byte[] rdata = new byte[SectionFileStride];

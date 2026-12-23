@@ -561,16 +561,15 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                     }
                     if (instruction.OpCode.Code == Code.Call && ((MethodReference)operand).Resolve() is
                         { IsStatic: true, IsPInvokeImpl: true, ReturnType.FullName: "System.Single", Parameters: [{ ParameterType.FullName: "System.Single" }],
-                            PInvokeInfo: { EntryPoint: "sinf" or "tanf", IsCallConvCdecl: true, Module.Name: "libm.so" or "libm.so.6" } } unaryImport)
+                            PInvokeInfo: { EntryPoint: var single, IsCallConvCdecl: true, Module.Name: "libm.so" or "libm.so.6" or "ucrtbase.dll" } } && NativeMathLibrary.Single(single) is { } unary)
                     {
-                        var operation = unaryImport.PInvokeInfo.EntryPoint == "sinf" ? NativeMathLibrary.Sinf : NativeMathLibrary.Tanf;
-                        stack.Push(StackValue.F32(operation((float)Pop().Double)));
+                        stack.Push(StackValue.F32(unary((float)Pop().Double)));
                         break;
                     }
                     if (instruction.OpCode.Code == Code.Call && ((MethodReference)operand).Resolve() is
                         { IsStatic: true, IsPInvokeImpl: true, ReturnType.FullName: "System.Single",
                             Parameters: [{ ParameterType.FullName: "System.Single" }, { ParameterType.FullName: "System.Single" }],
-                            PInvokeInfo: { EntryPoint: "fmodf" or "powf" or "atan2f", IsCallConvCdecl: true, Module.Name: "libm.so" or "libm.so.6" } } binaryImport)
+                            PInvokeInfo: { EntryPoint: "fmodf" or "powf" or "atan2f", IsCallConvCdecl: true, Module.Name: "libm.so" or "libm.so.6" or "ucrtbase.dll" } } binaryImport)
                     {
                         var divisor = (float)Pop().Double;
                         var value = (float)Pop().Double;
@@ -581,7 +580,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                     }
                     if (instruction.OpCode.Code == Code.Call && ((MethodReference)operand).Resolve() is
                         { IsStatic: true, IsPInvokeImpl: true, ReturnType.FullName: "System.Double", Parameters: [{ ParameterType.FullName: "System.Double" }],
-                            PInvokeInfo: { EntryPoint: "acos", IsCallConvCdecl: true, Module.Name: "libm.so" or "libm.so.6" } })
+                            PInvokeInfo: { EntryPoint: "acos", IsCallConvCdecl: true, Module.Name: "libm.so" or "libm.so.6" or "ucrtbase.dll" } })
                     {
                         stack.Push(StackValue.F(NativeMathLibrary.Acos(Pop().Double)));
                         break;
@@ -589,7 +588,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                     if (instruction.OpCode.Code == Code.Call && ((MethodReference)operand).Resolve() is
                         { IsStatic: true, IsPInvokeImpl: true, ReturnType.FullName: "System.Double",
                             Parameters: [{ ParameterType.FullName: "System.Double" }, { ParameterType.FullName: "System.Double" }],
-                            PInvokeInfo: { EntryPoint: "atan2", IsCallConvCdecl: true, Module.Name: "libm.so" or "libm.so.6" } })
+                            PInvokeInfo: { EntryPoint: "atan2", IsCallConvCdecl: true, Module.Name: "libm.so" or "libm.so.6" or "ucrtbase.dll" } })
                     {
                         var x = Pop().Double;
                         stack.Push(StackValue.F(NativeMathLibrary.Atan2(Pop().Double, x)));
