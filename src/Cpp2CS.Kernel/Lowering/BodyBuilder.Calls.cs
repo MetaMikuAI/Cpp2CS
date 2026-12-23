@@ -287,7 +287,7 @@ internal sealed partial class BodyBuilder
                             return AddressOf(inner, call.Address);
                         return View(content, type, call.Address);
                     }
-                    return oracle.Locate(content, value.Size < 0 ? -1 : Math.Max(8, value.Size * 8)) is { } target
+                    return (oracle.Locate(content, value.Size < 0 ? -1 : Math.Max(8, value.Size * 8)) ?? oracle.Pointed(content, element)) is { } target
                         ? AddressOf(target, call.Address) : Hole(call.Address, $"调用 ref 实参的位置 {content}", type);
                 }
             default:

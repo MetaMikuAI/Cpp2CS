@@ -24,6 +24,12 @@ internal sealed partial class BodyBuilder
             return Hole(address, $"构造 折叠决胜后的 {chosen.DeclaringType} 不能原样用作 {target}", target);
         // 取址须能写入该位置，不接受只读的访问器证明。
         if (oracle.AddressArm(sym, expected) is { } addressed) return AddressOf(addressed, address, store: true);
+        // 那里放的是别的类型：先取它的地址，元素类型由写出换（Unsafe.As）。
+        if (expected is ByRefRef { Element: var wanted } && sym is OpSym { Op: { Kind: OperatorKind.Binary, Binary: BinOp.Add or BinOp.Sub } } && !locals.ContainsKey(sym)
+            && oracle.Pointed(sym, wanted) is { } pointed) return AddressOf(pointed, address, store: true);
+        if (TypeOracle.Referent(expected) is { } referent && SymTable.Resolve(sym) is not ConstSym && !expected!.Equals(oracle.TypeOf(sym)) && types.Fields((DefinitionRef)expected).FirstOrDefault() is { } inner
+            && View(sym, new ByRefRef(referent), address) is { Type: ByRefRef or PointerRef } reference and not HoleValue)
+            return Composed((DefinitionRef)expected, [(inner.Path, reference)], address);
         if (expected is DefinitionRef structure && types.Kind(expected) == TypeKind.Struct && sym is not ConcatSym && oracle.BitRepresentation(sym))
             return StructBits(sym, structure, address);
         if (expected is GenericParameterRef { IsReferenceConstrained: false } parameter && NullStandsForDefault(sym) is { } typed
@@ -101,9 +107,20 @@ internal sealed partial class BodyBuilder
         return Hole(address, $"值 {sym}", expected);
     }
 
+    /// <summary>
+    /// 结构体的一个叶子写在哪、写什么。ByReference&lt;T&gt; 里的字段声明成 IntPtr，放的是引用：按 ref T 取值。
+    /// </summary>
+    private (IReadOnlyList<FieldRef> Path, ManagedValue Value) Leaf(ProjectedSym field, ulong address) =>
+        (field.Projection.Path, View(field.Value, Stored(field.Projection.Path, field.Projection.Type, field.Value), address));
+
+    private TypeRef Stored(IReadOnlyList<FieldRef> path, TypeRef type, Sym value) =>
+        path.Count > 0 && TypeOracle.Referent(path[^1].DeclaringType) is { } referent && SymTable.Resolve(value) is not ConstSym ? new ByRefRef(referent) : type;
+
     private ManagedValue Coerce(ManagedValue value, TypeRef? expected, ulong address = 0)
     {
         if (expected is null || value.Type.Equals(expected) || value is HoleValue) return value;
+        if (expected is ByRefRef && value is FieldValue { Accessor: null } inside && TypeOracle.Referent(inside.Field.DeclaringType) is not null)
+            return Coerce(inside.Receiver, expected, address);
         // ByReference<T> 里的引用经它的 Value 取出：字段本身声明成 IntPtr，不能直接当引用用。
         if (expected is ByRefRef && TypeOracle.Referent(value.Type) is { } referent && value.Type is DefinitionRef holder
             && types.Fields(holder).FirstOrDefault() is { Path: [var held] } && holder.Definition.Methods.FirstOrDefault(m => m is { Name: "get_Value", IsStatic: false, Parameters.Count: 0 }) is { } getter)
@@ -245,7 +262,12 @@ internal sealed partial class BodyBuilder
                     }
                     var type = typing.Result;
                     if (type is null) return Hole(address, $"类型 运算 {op.Op}", expected);
-                    // 指针加减常量：偏移按字节，写成指针偏移。
+                    // 引用加减偏移；指针加减常量也写成偏移，按字节。
+                    if (type is ByRefRef && op.Op.Binary is BinOp.Add or BinOp.Sub && op.Width == 64)
+                    {
+                        var (from, by) = op.Op.Binary == BinOp.Add && oracle.TypeOf(op.Args[0]) is not ByRefRef ? (op.Args[1], op.Args[0]) : (op.Args[0], op.Args[1]);
+                        return new PointerOffsetValue(View(from, type, address), View(op.Op.Binary == BinOp.Add ? by : values.Syms.Unary(UnOp.Neg, by, 64), types.Int64, address));
+                    }
                     if (type is PointerRef && op.Op.Binary is BinOp.Add or BinOp.Sub && SymTable.Resolve(op.Args[1]) is ConstSym step)
                         return new PointerOffsetValue(View(op.Args[0], type, address), new ConstantValue(op.Op.Binary == BinOp.Add ? step.Value : unchecked(0 - step.Value), types.Int64, 64));
                     return new BinaryValue(op.Op.Binary, View(op.Args[0], type, address), View(op.Args[1], typing.Inputs[1], address), type, op.Width);
@@ -384,7 +406,7 @@ internal sealed partial class BodyBuilder
         if (oracle.Aggregate(bits, structure) is not { } plan) return Hole(address, $"值 {structure} 超出位宽 {bits.Width}", structure);
         if (plan.Whole is { } whole) return View(whole, structure, address);
         if (plan.Snapshot is { } snapshot) return SnapshotUpdate(structure, snapshot, plan.Fields, address);
-        return StructPhi(structure, plan) ?? Composed(structure, plan.Fields.Select(f => (f.Projection.Path, View(f.Value, f.Projection.Type, address))).ToList(), address);
+        return StructPhi(structure, plan) ?? Composed(structure, plan.Fields.Select(f => Leaf(f, address)).ToList(), address);
     }
 
     /// <summary>快照改写（<see cref="TypeOracle.UpdatedRead"/>）：复制快照，再写改动的直接字段。</summary>
@@ -431,7 +453,7 @@ internal sealed partial class BodyBuilder
         }
         // 来源还是一层 φ 时接着还原，不在这里展开成字段。
         return StructPhi(plan.Structure, new AggregatePlan(null, fields))
-            ?? Composed(plan.Structure, fields.Select(f => (f.Projection.Path, View(f.Value, f.Projection.Type, address))).ToList(), address);
+            ?? Composed(plan.Structure, fields.Select(f => Leaf(f, address)).ToList(), address);
     }
 
     /// <summary>

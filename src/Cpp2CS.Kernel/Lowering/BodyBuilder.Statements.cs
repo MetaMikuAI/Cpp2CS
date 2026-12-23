@@ -285,7 +285,7 @@ internal sealed partial class BodyBuilder
         }
         if (StoreThroughProperty(place, bits, address, output)) return;
         var destination = LocationValue(place, address, store: true);
-        var value = View(bits, place.Type, address);
+        var value = View(bits, Stored(place.Path, place.Type, bits), address);
         output.Add(destination is LocalValue local ? new ManagedAssignment(address, local, value) : new ManagedStore(address, destination, value));
     }
 
@@ -293,7 +293,7 @@ internal sealed partial class BodyBuilder
     {
         var method = analysis.Method.Method;
         return method is { Name: ".ctor", IsStatic: false, Owner.IsValueType: true }
-            && place is { Kind: LocationKind.Reference, Base: ArgSym { Index: -1 }, Path.Count: 0, ByteOffset: null, Strided: false }
+            && place is { Kind: LocationKind.Reference, Base: ArgSym { Index: -1 }, Path.Count: 0, Strided: false }
             && place.Type is DefinitionRef type && type.Definition == method.Owner && type.Arguments.Count == 0;
     }
 
