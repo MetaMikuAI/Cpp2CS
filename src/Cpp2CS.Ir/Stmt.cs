@@ -294,5 +294,7 @@ public sealed record Nop(ulong Address, string Text) : Stmt(Address)
 {
     /// <summary>这里原是写元数据初始化标志；标志属于哪个方法，这个位置就是那个方法的函数体开头。不参与文本比较。</summary>
     public ulong? Guard { get; init; }
+    /// <summary>这里原是初始化这些元数据槽的调用。</summary>
+    public ulong[] Slots { get; init; } = [];
     public override string ToString() => $"nop {Text}";
 }

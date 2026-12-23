@@ -34,8 +34,8 @@ internal static class CompleteArm
     private static Expr? Owner(Load flag, int field) => SplitPass.Split(flag.Address) is var (root, offset) && offset == (ulong)field && root is not Const ? root : null;
 
     /// <param name="Reached">准备操作：初始化调用，元数据守卫是最后写标志的语句。</param>
-    /// <param name="Metadata">到达之前经过的元数据初始化调用；方法 RGCTX 的守卫里也会有。</param>
-    internal sealed record Arm(Operation Kind, Expr Subject, Block Head, Block Complete, Block Fast, Block Block, Stmt Reached, IReadOnlyList<(Block Block, Call Call, ulong Slot)> Metadata);
+    /// <param name="Metadata">到达之前经过的元数据初始化；方法 RGCTX 的守卫里也会有。调用已换成标记时为 null。</param>
+    internal sealed record Arm(Operation Kind, Expr Subject, Block Head, Block Complete, Block Fast, Block Block, Stmt Reached, IReadOnlyList<(Block Block, Call? Call, ulong Slot)> Metadata);
 
     /// <summary>条件只测 8 或 16 位读取的最低位；其他位仍属于原生布局。</summary>
     private static bool IsBitTest(Expr condition, Load load)
@@ -98,11 +98,12 @@ internal static class CompleteArm
         foreach (var (block, call, slot) in arm.Metadata)
         {
             state.Result.InitializedSlots.Add(slot);
+            if (call is null) continue;
             // 返回值就是槽的内容，有人用时留给 Calls 换成槽符号；只是残留在寄存器里时换成未定义值，带着它的调用仍有定义可引用。
             if (call.Defines.Any(result => state.Used(result))) continue;
             var position = block.Statements.IndexOf(call);
-            block.Statements[position] = new Nop(call.Address, "InitMetadata");
-            block.Statements.InsertRange(position + 1, call.Defines.Where(result => result is not null).Select(result => new Define(call.Address, result, new Unknown("初始化的返回值", result.Width))));
+            block.Statements[position] = new Nop(call.Address, "InitMetadata") { Slots = [slot] };
+            block.Statements.InsertRange(position + 1, call.Defines.Where(result => result is not null).Select(result => new Define(call.Address, result, new Unknown("初始化的返回值没有定义", result.Width))));
         }
         var at = arm.Block.Statements.IndexOf(arm.Reached);
         if (arm.Reached is Call prepare)
@@ -222,7 +223,7 @@ internal static class CompleteArm
         // 编译器常用已知为 0 或 1 的寄存器代替立即数：代入支配边上已知的常量再认一次。
         if (TopLoadsPass.TopLoads(condition).Any(flag => Shapes.Any(s => s.Kind != Operation.ClassLayout && s.Subject(state, condition, flag) is not null))
             && equalities() is { } known && Match(state, known.Substitute(branch.Condition, head)) is { } substituted) return substituted;
-        if (!state.defs.Reads(branch.Condition).SetEquals(TopLoadsPass.TopLoads(condition))) return null;
+        if (!state.defs.Intact(branch.Condition, condition)) return null;
         var phis = head.Statements.OfType<Phi>().Where(p => p.Sources.Length == head.Predecessors.Count).ToDictionary(p => p.Target);
         if (!ExprMap.Walk(condition).OfType<Use>().Any(u => phis.ContainsKey(u.Variable))) return null;
         (Shape, Expr, int)? common = null;
@@ -241,7 +242,7 @@ internal static class CompleteArm
     {
         var condition = state.defs.Expand(tested);
         // 除标志之外还读了别的内存，展开后互相抵消，条件就不只由标志决定。
-        if (TopLoadsPass.TopLoads(condition).Distinct().ToArray() is not [var flag] || !state.defs.Reads(tested).SetEquals([flag])) return null;
+        if (TopLoadsPass.TopLoads(condition).Distinct().ToArray() is not [var flag] || !state.defs.Intact(tested, condition)) return null;
         foreach (var shape in Shapes)
             if (shape.Subject(state, condition, flag) is { } subject
                 && DirectionPass.Direction(condition, ReplacePass.Replace(flag, 0)) is { } incomplete
@@ -254,7 +255,7 @@ internal static class CompleteArm
     {
         reason = null;
         if (kind == Operation.Metadata && !OnlySetToOne(state, ((Const)subject).Value, equalities)) { reason = "标志还写过 1 以外的值"; return null; }
-        var metadata = new List<(Block, Call, ulong)>();
+        var metadata = new List<(Block, Call?, ulong)>();
         var assigned = new Dictionary<Variable, Expr>();
         Call? resolver = null;
         var visited = new HashSet<Block> { head };
@@ -271,6 +272,10 @@ internal static class CompleteArm
                     // 几个守卫共用一段初始化时，前一个已经把写标志换成了标记。
                     case Nop { Guard: { } marked } when kind == Operation.Metadata && marked == ((Const)subject).Value:
                         return new(kind, subject, head, complete, fast, block, statement, metadata);
+                    // 守卫认出来之前，初始化调用已按槽符号处理过。
+                    case Nop { Slots: [_, ..] slots }:
+                        metadata.AddRange(slots.Select(slot => (block, (Call?)null, slot)));
+                        continue;
                     case Phi or Nop or Jump:
                         continue;
                     case Define define when !ExprMap.Walk(define.Value).Any(e => e is Intrinsic):

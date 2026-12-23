@@ -133,7 +133,7 @@ internal static class InterfaceLookups
             || (compare.Right == iface ? compare.Left : compare.Left == iface ? compare.Right : null) is not Load { Width: 64 } listed
             || !OwnTable(state, new Load(receiver, 64), Linear(listed.Address).Terms)
             // 展开后没有读取互相抵消：条件只比较这两项。
-            || state.defs.Reads(branch.Condition).Count != TopLoadsPass.TopLoads(compare).Distinct().Count()) return null;
+            || !state.defs.Intact(branch.Condition, compare)) return null;
         return block.NormalSuccessors.FirstOrDefault(b => b.Start == (compare.Cond == Cond.Eq ? branch.Target : branch.Fallthrough));
     }
 

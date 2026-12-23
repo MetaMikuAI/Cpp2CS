@@ -29,7 +29,7 @@ internal static class DirectPass
         {
             state.Result.InitializedSlots.UnionWith(initializedSlots.Select(s => s.Address));
             state.Result.Hit(Template.LazyMetadataInit);
-            state.lazyValues.Add((call, initializedValue));
+            state.lazyValues.Add((call, initializedValue, [.. initializedSlots.Select(s => s.Address)]));
             return null;
         }
 

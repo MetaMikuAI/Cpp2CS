@@ -216,7 +216,8 @@ public sealed class IdiomRewriter(ProgramFacts facts)
             foreach (var phi in function.Blocks.SelectMany(b => b.Statements).OfType<Phi>())
             {
                 var sources = phi.Sources.Select(v => Expand(new Use(v, 64))).Distinct().ToArray();
-                if (sources is not [var source]) continue;
+                // 一条入边上几次读取互相抵消时，剩下的式子不代表那里的值。
+                if (sources is not [var source] || !phi.Sources.All(v => Intact(new Use(v, 64), source))) continue;
                 if (ExprMap.Walk(source).All(e => e is Const or Use or Symbol or FrameAddress or Binary or Unary or Compare or Ir.Convert or Select or Logical or Not or Extract or Insert)
                     && !ExprMap.Walk(source).OfType<Use>().Any(u => u.Variable == phi.Target))
                 {
@@ -257,14 +258,23 @@ public sealed class IdiomRewriter(ProgramFacts facts)
         /// <summary>只用到写入的低位时，不必知道其余的位。</summary>
         private static Expr Used(Expr value, int width) => value is Insert { Low: 0, Value: var low } && width <= low.Width ? low : value;
 
-        /// <summary>式子经各级定义读到的内存，不化简；与 <see cref="Expand"/> 之后剩下的读取相比，可以看出有没有读取互相抵消。</summary>
-        public HashSet<Load> Reads(Expr expr)
+        /// <summary>
+        /// 展开化简之后，原来读到的东西一样不少。同一字段的两次读取、两个来历相同的未知值代成同一个式子后会互相抵消，
+        /// 那时剩下的式子不再说明原来的值。
+        /// </summary>
+        public bool Intact(Expr expr, Expr expanded) => Reads(expr).Count == Tops(expanded).Distinct().Count();
+
+        /// <summary>式子里不在另一个读取地址之内的读取和未知值。</summary>
+        private static IEnumerable<Expr> Tops(Expr expr) => expr is Load or Intrinsic or Unknown ? [expr] : ExprMap.Children(expr).SelectMany(Tops);
+
+        /// <summary>式子经各级定义读到的内存和未知值，不化简。</summary>
+        public HashSet<Expr> Reads(Expr expr)
         {
-            var reads = new HashSet<Load>();
+            var reads = new HashSet<Expr>();
             var seen = new HashSet<(Variable, int)>();
             void Collect(Expr part)
             {
-                if (part is Load load) { reads.Add((Load)Expand(load)); return; }
+                if (part is Load or Intrinsic or Unknown) { reads.Add(Expand(part)); return; }
                 if (Low(part) is { } use)
                 {
                     if (seen.Add((use.Variable, use.Width)) && values.TryGetValue(use.Variable, out var value)) Collect(Used(value, use.Width));

@@ -136,9 +136,8 @@ internal static class MetadataSlotPhisPass
                 var mappedArgument = Replace(expanded, usedTargets);
                 if (usedTargets.Count == 0 || ReferenceEquals(mappedArgument, expanded)) continue;
                 if (state.SlotValue(mappedArgument, out var slots) is not { } value || slots.Length == 0) continue;
-                block.Statements[i] = call.Defines is [var result]
-                    ? new Define(call.Address, result, value)
-                    : new Nop(call.Address, "InitMetadata");
+                block.Statements[i] = new Nop(call.Address, "InitMetadata") { Slots = [.. slots.Select(s => s.Address)] };
+                if (call.Defines is [var result]) block.Statements.Insert(++i, new Define(call.Address, result, value));
                 foreach (var slot in slots)
                 {
                     state.Result.ReadSlots.Add(slot.Address);
