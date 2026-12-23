@@ -259,6 +259,7 @@ internal static class CompleteArm
     /// <summary>
     /// 条件只由一个标志决定，而且就绪与没就绪走向相反。标志可以在各前驱分别读取：每条入边都要认出同一个标志，
     /// 或者已经是常量（循环的回边上标志已知为 1），记在 known 里——准备操作没有可观察的效果时，走哪一侧完整臂都成立。
+    /// 合流与分支之间可以隔着只有一条路进来的块（中间有判空之类的检查时会切开）：合流的值到分支处没有变。
     /// </summary>
     private static (Shape Shape, Expr Subject, int Incomplete)? Recognize(IdiomState state, Block head, Branch branch, Func<DominatingEqualities?> equalities, List<(Block From, bool Taken)> known)
     {
@@ -268,15 +269,19 @@ internal static class CompleteArm
         if (TopLoadsPass.TopLoads(condition).Any(flag => Shapes.Any(s => s.Kind != Operation.ClassLayout && s.Subject(state, condition, flag) is not null))
             && equalities() is { } facts && Match(state, facts.Substitute(branch.Condition, head)) is { } substituted) return substituted;
         if (!state.defs.Intact(branch.Condition, condition)) return null;
-        var phis = head.Statements.OfType<Phi>().Where(p => p.Sources.Length == head.Predecessors.Count).ToDictionary(p => p.Target);
-        if (!ExprMap.Walk(condition).OfType<Use>().Any(u => phis.ContainsKey(u.Variable))) return null;
+        var used = ExprMap.Walk(condition).OfType<Use>().Select(u => u.Variable).ToHashSet();
+        var merge = head;
+        for (var passed = new HashSet<Block>(); !merge.Statements.OfType<Phi>().Any(p => used.Contains(p.Target)); merge = merge.Predecessors[0])
+            if (!passed.Add(merge) || merge.Predecessors.Count != 1 || merge.IsLandingPad) return null;
+        var phis = merge.Statements.OfType<Phi>().Where(p => p.Sources.Length == merge.Predecessors.Count).ToDictionary(p => p.Target);
+        if (!used.Any(phis.ContainsKey)) return null;
         (Shape, Expr, int)? common = null;
-        for (var edge = 0; edge < head.Predecessors.Count; edge++)
+        for (var edge = 0; edge < merge.Predecessors.Count; edge++)
         {
             var arriving = ExprMap.Map(condition, part => part is Use use && phis.TryGetValue(use.Variable, out var phi) ? new Use(phi.Sources[edge], use.Width) : null);
             if (state.defs.Pure(arriving) is Const settled)
             {
-                known.Add((head.Predecessors[edge], settled.Value != 0));
+                known.Add((merge.Predecessors[edge], settled.Value != 0));
                 continue;
             }
             var incoming = Match(state, arriving);

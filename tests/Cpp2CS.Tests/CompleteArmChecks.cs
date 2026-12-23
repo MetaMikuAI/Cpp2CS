@@ -78,6 +78,12 @@ internal static class CompleteArmChecks
         Kept("循环回边上标志已知", Graph((0, [new Define(0, entered, new Ir.Convert(ConvKind.ZeroExtend, new Load(flag, 8), 64)), new Jump(1, 0x20)]),
             (0x20, [new Phi(0x20, looped, [entered, back]), If(new Use(looped, 8), 0x40, 0x30)]), (0x30, [Metadata(0x30), Set(), new Jump(0x36, 0x40)]),
             (0x40, [new Define(0x40, back, Expr.C(1, 64)), new Branch(0x41, new Compare(Cond.Eq, Self, Expr.C(0, 64)), 0x50, 0x20)]), (0x50, [new Return(0x50)])), true);
+        // 合流和分支之间隔着一个直通的块；中间那块还能从别处进来时，合流的值就不一定是标志了。
+        MachineFunction Apart(bool aside) => Graph((0, [new Define(0, entered, new Ir.Convert(ConvKind.ZeroExtend, new Load(flag, 8), 64)), new Branch(1, new Compare(Cond.Eq, Self, Expr.C(0, 64)), 0x10, 0x18)]),
+            (0x10, [new Define(0x10, back, Expr.C(1, 64)), new Jump(0x11, 0x20)]), (0x18, [aside ? new Branch(0x18, new Use(new Variable(Storage.Gpr(1), 0), 1), 0x28, 0x20) : new Jump(0x18, 0x20)]),
+            (0x20, [new Phi(0x20, looped, [back, entered]), new Jump(0x21, 0x28)]), (0x28, [If(new Use(looped, 8), 0x40, 0x30)]), (0x30, [Metadata(0x30), Set(), new Jump(0x36, 0x40)]), (0x40, [new Return(0x40)]));
+        Kept("合流与分支之间隔着直通的块", Apart(false), true);
+        Kept("反例：中间的块还有别的入口", Apart(true), false);
 
         // 另一条入边上是两次读取之差，不是已知的标志。
         Load Counter() => new(Field(Self, 0x18), 64);
