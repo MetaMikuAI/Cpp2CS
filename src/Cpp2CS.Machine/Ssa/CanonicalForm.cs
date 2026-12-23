@@ -15,6 +15,7 @@ namespace Cpp2CS.Machine.Ssa;
 /// <item>算完再截断写成在窄的宽度上算。</item>
 /// <item>比较的常量在右，有符号的界不带等号。</item>
 /// <item>条件写成数值时是零扩展的一位，不写成 1 与 0 的选择；选择的条件在一对相反的写法里固定取一个。</item>
+/// <item>低 8、16、32 位的掩码写成截断再扩展；整字节的位段写成取位段再扩展，到最高位为止的写成右移，其余的先移位再掩码。</item>
 /// <item>没有循环左移；移位量不带多余的掩码与扩展。</item>
 /// <item>寄存器的部分写不带着没有人读的旧值。有的指令集里 8、16 位写与标量浮点写保留寄存器其余的位，有的总是扩展到整个寄存器；
 /// 其余的位没有人读时两者相同，写成零扩展。帧单元的部分写各平台相同，不动。</item>
@@ -147,10 +148,12 @@ public static class CanonicalForm
                 return zeros.Base;
             case Insert { Base: Const { Value: 0 }, Low: 0 } widened when widened.Value.Width < widened.Width:
                 return Fold.Convert(ConvKind.ZeroExtend, widened.Value, widened.Width);
-            case Ir.Convert { Kind: ConvKind.ZeroExtend, Operand: Ir.Convert { Kind: ConvKind.ZeroExtend } inner } twice:
-                return Fold.Convert(ConvKind.ZeroExtend, inner.Operand, twice.Width);
-            case Ir.Convert { Kind: ConvKind.Truncate, Operand: Binary { Width: <= 64 } } narrowed:
-                return Narrow(narrowed.Operand, narrowed.Width);
+            case Ir.Convert conversion:
+                return Conversion(conversion);
+            case Binary { Op: BinOp.And, Width: <= 64 } masked when Masked(masked) is { } narrow:
+                return narrow;
+            case Binary { Op: BinOp.AShr or BinOp.LShr, Width: 32 or 64, Right: Const } moved when Moved(moved) is { } field:
+                return field;
             case Binary { Op: BinOp.Rol } left:
                 return new Binary(BinOp.Ror, left.Left, Fold.Binary(BinOp.Sub, Expr.C(0, left.Right.Width), left.Right, left.Right.Width), left.Width);
             case Binary { Op: BinOp.Ror, Right: Const by } right when by.Value >= (ulong)right.Width:
@@ -194,6 +197,48 @@ public static class CanonicalForm
     }
 
     /// <summary>
+    /// 位段的写法：整字节的写成取位段再扩展，到最高位为止的写成右移，其余的先移位再掩码。浮点转换从无符号数出发时不经更宽的有符号数。
+    /// </summary>
+    private static Expr? Conversion(Ir.Convert e) => e switch
+    {
+        { Kind: ConvKind.ZeroExtend, Operand: Ir.Convert { Kind: ConvKind.ZeroExtend } inner } => Fold.Convert(ConvKind.ZeroExtend, inner.Operand, e.Width),
+        { Kind: ConvKind.ZeroExtend or ConvKind.SignExtend, Operand: Extract { Low: > 0 } field, Width: 32 or 64 } when field.Operand.Width == e.Width && field.Low + field.Width == e.Width =>
+            new Binary(e.Kind == ConvKind.ZeroExtend ? BinOp.LShr : BinOp.AShr, field.Operand, Expr.C((ulong)field.Low, e.Width), e.Width),
+        { Kind: ConvKind.ZeroExtend, Operand: Extract { Low: > 0, Width: not (8 or 16 or 32) } field, Width: <= 64 } => Fold.ScalarExtract(field, e.Width),
+        { Kind: ConvKind.SignExtend, Operand: Extract { Low: > 0, Width: not (8 or 16 or 32) } field, Width: 32 or 64 } when field.Operand.Width == e.Width =>
+            new Binary(BinOp.AShr, new Binary(BinOp.Shl, field.Operand, Expr.C((ulong)(e.Width - field.Low - field.Width), e.Width), e.Width), Expr.C((ulong)(e.Width - field.Width), e.Width), e.Width),
+        { Kind: ConvKind.Truncate, Operand: Binary { Op: BinOp.LShr, Width: <= 64, Right: Const { Value: > 0 } by } shifted, Width: 8 or 16 or 32 } when by.Value + (ulong)e.Width <= (ulong)shifted.Width =>
+            Fold.Extract(shifted.Left, (int)by.Value, e.Width),
+        { Kind: ConvKind.Truncate, Operand: Binary { Width: <= 64 } or Unary { Op: UnOp.Not, Width: <= 64 } } => Narrow(e.Operand, e.Width),
+        { Kind: ConvKind.SIntToFloat, Operand: Ir.Convert { Kind: ConvKind.ZeroExtend, Operand.Width: 32 } positive } => e with { Kind = ConvKind.UIntToFloat, Operand = positive.Operand },
+        _ => null,
+    };
+
+    /// <summary>只留低 8、16、32 位的掩码写成截断再零扩展；掩码盖住全部有效位时没有作用。</summary>
+    private static Expr? Masked(Binary e)
+    {
+        if (e.Right is not Const mask) return null;
+        if (e.Left is Ir.Convert { Kind: ConvKind.ZeroExtend } known && known.Operand.Width < 64 && (mask.Value & Expr.Mask(known.Operand.Width)) == Expr.Mask(known.Operand.Width)) return known;
+        if (e.Left is Binary { Op: BinOp.LShr, Right: Const { Value: > 0 } by } top && by.Value < (ulong)e.Width && (mask.Value & (Expr.Mask(e.Width) >> (int)by.Value)) == Expr.Mask(e.Width) >> (int)by.Value) return top;
+        foreach (var width in (int[])[8, 16, 32])
+            if (width < e.Width && mask.Value == Expr.Mask(width)) return Fold.Convert(ConvKind.ZeroExtend, Fold.Convert(ConvKind.Truncate, e.Left, width), e.Width);
+        return e is { Left: Unary { Op: UnOp.Not } inverted, Right: Const { Value: 1 } }
+            ? new Ir.Convert(ConvKind.ZeroExtend, new Compare(Cond.Eq, new Binary(BinOp.And, inverted.Operand, mask, e.Width), Expr.C(0, e.Width)), e.Width) : null;
+    }
+
+    /// <summary>先左移再右移是取一段再扩展。</summary>
+    private static Expr? Moved(Binary e)
+    {
+        if (e.Right is not Const right || right.Value >= (ulong)e.Width || e.Left is not Binary { Op: BinOp.Shl, Right: Const left } raised || left.Value >= (ulong)e.Width) return null;
+        var kind = e.Op == BinOp.AShr ? ConvKind.SignExtend : ConvKind.ZeroExtend;
+        if (right.Value > left.Value)
+            return e.Op == BinOp.AShr && e.Width - (int)right.Value is not (8 or 16 or 32) ? null
+                : new Ir.Convert(kind, Fold.Extract(raised.Left, (int)(right.Value - left.Value), e.Width - (int)right.Value), e.Width);
+        var kept = e.Width - (int)left.Value;
+        return kept is 8 or 16 or 32 ? Fold.Binary(BinOp.Shl, Fold.Convert(kind, Fold.Convert(ConvKind.Truncate, raised.Left, kept), e.Width), Expr.C(left.Value - right.Value, e.Width), e.Width) : null;
+    }
+
+    /// <summary>
     /// 算完再截断写成在窄的宽度上算：加减乘、按位运算和左移的低位只取决于操作数的低位。
     /// 有的编译器用 64 位的取址指令算 32 位的式子，有的直接在 32 位上算。有一处不是这几种就不改。
     /// </summary>
@@ -202,6 +247,7 @@ public static class CanonicalForm
         Const or Use or Ir.Convert { Kind: ConvKind.ZeroExtend or ConvKind.SignExtend or ConvKind.Truncate } => Fold.Convert(ConvKind.Truncate, e, width),
         Binary { Op: BinOp.Shl, Right: Const by } shift when by.Value < (ulong)width => Narrow(shift.Left, width) is { } raised ? Fold.Binary(BinOp.Shl, raised, Expr.C(by.Value, width), width) : null,
         Binary { Op: BinOp.Add or BinOp.Sub or BinOp.Mul or BinOp.And or BinOp.Or or BinOp.Xor } both => Narrow(both.Left, width) is { } left && Narrow(both.Right, width) is { } right ? Fold.Binary(both.Op, left, right, width) : null,
+        Unary { Op: UnOp.Not } one => Narrow(one.Operand, width) is { } operand ? Fold.Unary(one.Op, operand, width) : null,
         _ => null,
     };
 
@@ -236,7 +282,6 @@ public static class CanonicalForm
     private static Expr? Combined(Binary e) => e switch
     {
         { Op: BinOp.And, Left: Select { True: Const yes, False: Const no } choice, Right: Const mask } => new Select(choice.Condition, Expr.C(yes.Value & mask.Value, e.Width), Expr.C(no.Value & mask.Value, e.Width), e.Width),
-        { Op: BinOp.And, Right: Const { Value: var mask } } when Boolean(e.Left) && (mask & 1) != 0 => e.Left,
         { Op: BinOp.And or BinOp.Or } when Boolean(e.Left) && Boolean(e.Right) && Pure(e.Right) =>
             new Ir.Convert(ConvKind.ZeroExtend, Fold.Logical(e.Op == BinOp.And, ((Ir.Convert)e.Left).Operand, ((Ir.Convert)e.Right).Operand), e.Width),
         { Op: BinOp.Xor, Right: Const { Value: 1 } } when Boolean(e.Left) => new Ir.Convert(ConvKind.ZeroExtend, Fold.Not(((Ir.Convert)e.Left).Operand), e.Width),
@@ -249,7 +294,7 @@ public static class CanonicalForm
 
     /// <summary>
     /// 比较：常量在右；有符号的界写成不带等号的一侧（x &gt; 4 而不是 x &gt;= 5），界在 0 上时写 0；
-    /// 数值形式的条件与常量比较就是那个条件。
+    /// 数值形式的条件与常量比较就是那个条件，单独一位的测试写成与掩码比较。
     /// </summary>
     private static Expr? Comparison(Compare e)
     {
@@ -271,6 +316,10 @@ public static class CanonicalForm
             Ir.Convert { Kind: ConvKind.ZeroExtend, Operand.Width: 1 } condition when bound.Value <= 1 => bound.Value == 1 == equal ? condition.Operand : Fold.Not(condition.Operand),
             Select { True: Const yes, False: Const no } choice when yes != no && (bound.Value == yes.Value || bound.Value == no.Value) =>
                 bound.Value == yes.Value == equal ? choice.Condition : Fold.Not(choice.Condition),
+            Binary { Op: BinOp.And, Left: Use { Width: < 32, Variable.Width: >= 32 } part, Right: Const mask } =>
+                new Compare(e.Cond, new Binary(BinOp.And, part with { Width = 32 }, Expr.C(mask.Value, 32), 32), Expr.C(bound.Value, 32)),
+            Binary { Op: BinOp.And, Left: Binary { Op: BinOp.LShr, Right: Const by } bit, Right: Const { Value: 1 } } when bound.Value <= 1 && by.Value < (ulong)bit.Width =>
+                new Compare(bound.Value == 0 == equal ? Cond.Eq : Cond.Ne, new Binary(BinOp.And, bit.Left, Expr.C(1UL << (int)by.Value, bit.Width), bit.Width), Expr.C(0, bit.Width)),
             _ => null,
         };
     }
