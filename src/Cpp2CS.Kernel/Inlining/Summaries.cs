@@ -95,6 +95,47 @@ internal sealed class TemplateSummaries(ManagedTypes types, InlineEvidence evide
                 && p.State.Writes.All(w => TermTable.Immutable(w.Location) || run.Interpreter.Private(p.State, w.Location)));
     }
 
+    /// <summary>方法返回时某个形参（-1 为接收者）所指对象的字段里是什么：一个常量，或正是返回值（Constant 为 null）。</summary>
+    internal readonly record struct Post(int Parameter, FieldRef Field, TypeRef Type, int Width, ulong? Constant);
+
+    private readonly Dictionary<MethodRef, Post[]> posts = [];
+
+    /// <summary>
+    /// 每条返回路径上都写过、内容又能这样说清的字段。原生代码里内联的方法体让后面的代码知道刚写了什么（MoveNext 置了标志，Current 就不再检查它），
+    /// 折回成调用之后要由被调方法得知。
+    /// </summary>
+    public IReadOnlyList<Post> Posts(Program program, Func<MethodRef, Program?> templates)
+    {
+        if (posts.TryGetValue(program.Method, out var known)) return known;
+        posts[program.Method] = [];
+        if (program.Body.Regions.Count > 0 || Execute(program, false, templates) is not { } run) return [];
+        var returning = run.Paths.Where(p => p.End.Kind == StopKind.Return).ToArray();
+        if (returning.Length == 0) return [];
+        var found = new List<Post>();
+        foreach (var (location, _) in returning[0].State.Writes)
+        {
+            if (location.Root != RootKind.Field || TermTable.PathOf(location) is not { Count: 1 } path || Array.FindIndex(run.Formals, f => ReferenceEquals(f, location.Args[0])) is not (>= 0 and var parameter)) continue;
+            var field = path.Fields[0];
+            var type = field.DeclaringType is DefinitionRef owner ? field.Field.Type.Substitute(owner.Arguments, []) : field.Field.Type;
+            // 从返回时的状态读：写过之后又有事件，或又写了可能是同一个对象的字段，读出来就不是写进去的值。
+            var values = returning.Select(p => (Held: run.Interpreter.ReadValue(p.State, location, type, false), Returned: p.End.Value)).ToArray();
+            if (values.All(v => v.Held is { IsConstant: true } held && held.Bits == values[0].Held!.Bits)) found.Add(new(parameter - 1, field, type, types.ValueWidth(type), values[0].Held!.Bits));
+            else if (values.All(v => v.Held is not null && ReferenceEquals(v.Held, v.Returned))) found.Add(new(parameter - 1, field, type, types.ValueWidth(type), null));
+        }
+        return posts[program.Method] = [.. found];
+    }
+
+    private readonly Dictionary<MethodRef, bool> neverNull = [];
+
+    /// <summary>方法返回对象引用，而且每条返回路径上都不是空：新建的对象，或这条路径上判过非空的值。</summary>
+    public bool NeverNull(Program program, Func<MethodRef, Program?> templates)
+    {
+        if (neverNull.TryGetValue(program.Method, out var known)) return known;
+        return neverNull[program.Method] = program.Body.Regions.Count == 0 && Execute(program, false, templates) is { } run
+            && run.Paths.Where(p => p.End.Kind == StopKind.Return).ToArray() is { Length: > 0 } returning
+            && returning.All(p => p.End.Value is { Width: 64 } value && run.Interpreter.Solver.Decide(p.Phi, run.Terms.Compare(Cond.Eq, value, run.Terms.Zero64)) == false);
+    }
+
     // ---- 访问器 ----
 
     internal enum AccessorKind { None, Exact, Widened, BoolTest }

@@ -546,7 +546,9 @@ internal sealed class InlineProof
     {
         if (analysis is { } known && ReferenceEquals(known.Body, body)) return (known.Program, known.Facts);
         var program = Program.Compile(body, types);
-        var facts = new EntryFacts(program, call => Template(call.Invocation.Method) is { } template && semantic.IsReadOnly(template));
+        var facts = new EntryFacts(program, call => Template(call.Invocation.Method) is { } template && semantic.IsReadOnly(template),
+            call => !(call.Invocation is { Virtual: true, Method.Method.IsOverridable: true }) && Template(call.Invocation.Method) is { } template && semantic.NeverNull(template, Template),
+            call => !(call.Invocation is { Virtual: true, Method.Method.IsOverridable: true }) && Template(call.Invocation.Method) is { } template ? semantic.Posts(template, Template) : []);
         analysis = (body, program, facts);
         return (program, facts);
     }

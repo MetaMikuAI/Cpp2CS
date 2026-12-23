@@ -104,11 +104,14 @@ internal static partial class InlineRulesChecks
         Access_StorageAfterBinding(check);
         Access_LoopCondition(check);
         Access_SmallerPieceFoldedFirst(check);
+        Access_FactsFromFoldedCall(check);
+        Access_FactsAboutReplacedHolder(check);
         Access_CallThatNeverReturns(check);
         Access_RangeTest(check);
         Access_FoldedFlagArgument(check);
         Access_ReceiverNeverMentioned(check);
         Access_StructInsideArgument(check);
+        Access_FactsFromChecks(check);
         Access_ReferenceToExistingLocal(check);
         Access_ReferenceOnlyRead(check);
         Access_ComparedStorage(check);
@@ -716,6 +719,61 @@ internal static partial class InlineRulesChecks
         check.Equal(1, result.Holes.Count > 0 ? -1 : result.Body.Blocks.SelectMany(b => b.Statements).OfType<ManagedCall>().Count(c => c.Invocation.Method.Method == w.Next), "访问权限：已经折回的一小块并进完整的调用");
     }
 
+    /// <summary>while (w.MoveNext()) Use(w.Current)：MoveNext 已经折回，Current 的检查在原生代码里因为刚置过标志而省掉了。中间隔着别的调用时省不掉。</summary>
+    private static void Access_FactsFromFoldedCall(Assertions check)
+    {
+        foreach (var (between, twice, lying) in new[] { (false, false, false), (true, false, false), (false, true, false), (false, false, true) })
+        {
+            var w = new WalkerFixture(lying);
+            var f = w.F;
+            var walker = w.Type.Definition;
+            var current = f.Instance(walker, "get_Current", f.E.Int32);
+            var show = f.Method(f.Pool, "Show", f.E.Void, ("n", f.E.Int32));
+            var (self, flag, held) = (new ArgumentValue(-1, w.Type, 64), f.Local(5, f.E.Bool), f.Local(6, f.E.Int32));
+            var getter = f.Blocks(current,
+                (1, [f.Let(1, flag, f.Field(self, w.Valid)), new ManagedBranch(2, f.Equal(flag, w.Flag(0)), Lab.To(8), Lab.To(4))]),
+                (4, [f.Let(4, held, f.Field(self, w.Index)), new ManagedReturn(5, held)]),
+                (8, [f.Call(8, f.Look, null, null), new ManagedReturn(9, f.Int(0))]));
+            var caller = f.Caller(f.E.Void, ("w", w.Type));
+            var (more, read, again) = (f.Local(1, f.E.Bool), f.Local(2, f.E.Int32), f.Local(3, f.E.Bool));
+            ManagedStatement[] gap = between ? [f.Call(0x30, f.Look, null, null)] : [];
+            ManagedStatement[] Step(ulong at, LocalValue got) => [Inlined(f.Call(at, w.Next, got, f.Arg(0, w.Type))), new ManagedBranch(at + 1, f.Equal(got, w.Flag(0)), Lab.To(0x40), Lab.To(0x30))];
+            // 循环常编译成进入之前判断一次、末尾再判断一次：两处各有各的返回值局部，在循环体的开头合流。
+            var result = f.Fold(caller, f.Blocks(caller,
+                (0x20, Step(0x20, more)),
+                (0x30, [.. gap, f.Let(0x31, read, f.Field(f.Arg(0, w.Type), w.Index, 0x31)), f.Call(0x32, show, null, null, read), new ManagedJump(0x33, Lab.To(twice ? 0x38ul : 0x20ul))]),
+                (0x38, Step(0x38, again)),
+                (0x40, [new ManagedReturn(0x41, null)])), (w.Next, w.Template), (current, getter));
+            check.Equal(!between && !lying, Lab.Found(result, current) is not null, lying ? "访问权限：返回值与写过的标志不同，判断过返回值不说明标志是什么" : twice ? "访问权限：两处折回的调用在这里合流，写过的字段相同" : between ? "访问权限：隔着别的调用，标志可能变了，检查不能省" : "访问权限：折回的调用刚写过的字段是什么，之后的证明用得上");
+        }
+    }
+
+    /// <summary>x = x.Next()：被调方写的是原来那个对象的字段，返回值换成了另一个对象，对它什么也不知道。</summary>
+    private static void Access_FactsAboutReplacedHolder(Assertions check)
+    {
+        foreach (var replaced in new[] { false, true })
+        {
+            var w = new WalkerFixture();
+            var f = w.F;
+            var walker = w.Type.Definition;
+            var link = f.E.AddField(walker, "link", FieldAttributes.Public, w.Type);
+            var (advance, current) = (f.Instance(walker, "Advance", w.Type), f.Instance(walker, "get_Current", f.E.Int32));
+            var show = f.Method(f.Pool, "Show", f.E.Void, ("n", f.E.Int32));
+            var (self, flag, held, next) = (new ArgumentValue(-1, w.Type, 64), f.Local(5, f.E.Bool), f.Local(6, f.E.Int32), f.Local(7, w.Type));
+            var caller = f.Caller(f.E.Void, ("w", w.Type));
+            var (walking, other, read) = (f.Local(1, w.Type), f.Local(2, w.Type), f.Local(3, f.E.Int32));
+            var result = f.Fold(caller, f.Blocks(caller,
+                (0x20, [f.Let(0x1f, walking, f.Arg(0, w.Type)), Inlined(f.Call(0x20, advance, replaced ? walking : other, walking)), new ManagedJump(0x21, Lab.To(0x30))]),
+                (0x30, [f.Let(0x31, read, f.Field(walking, w.Index, 0x31)), f.Call(0x32, show, null, null, read), new ManagedReturn(0x33, null)])),
+                (advance, f.One(advance, new ManagedStore(1, f.Field(self, w.Valid), w.Flag(1)), f.Let(2, next, f.Field(self, link)), new ManagedReturn(3, next))),
+                (current, f.Blocks(current,
+                    (1, [f.Let(1, flag, f.Field(self, w.Valid)), new ManagedBranch(2, f.Equal(flag, w.Flag(0)), Lab.To(8), Lab.To(4))]),
+                    (4, [f.Let(4, held, f.Field(self, w.Index)), new ManagedReturn(5, held)]),
+                    (8, [f.Call(8, f.Look, null, null), new ManagedReturn(9, f.Int(0))]))));
+            check.Equal(!replaced, Lab.Found(result, current) is not null, replaced ? "访问权限：局部已经换成了返回值" : "访问权限：局部还是原来那个对象");
+        }
+    }
+
     /// <summary>if (bad) Fail(); 编译器知道 Fail 不返回时后面没有代码，恢复成抛出空对象；包装它的方法自己编译时照常返回。</summary>
     private static void Access_CallThatNeverReturns(Assertions check)
     {
@@ -833,6 +891,35 @@ internal static partial class InlineRulesChecks
             var result = f.Fold(caller, f.One(caller, new ManagedReturn(0x10, Hour(f.Field(f.Arg(0, Env.Ref(transition)), parts[0], hidden ? 0x10UL : 0), 0x10))),
                 (hour, f.One(hour, new ManagedReturn(1, Hour(new ArgumentValue(-1, new ByRefRef(Env.Ref(time)), 64), 0)))));
             check.Equal(!hidden, Lab.Found(result, hour) is not null, hidden ? "访问权限：内层结构体的字段也不可访问时不折回" : "访问权限：接收者取按值实参里的内层结构体");
+        }
+    }
+
+    /// <summary>检查没有抛出，条件此后成立；折回的调用从不返回空时，结果不必再判空。</summary>
+    private static void Access_FactsFromChecks(Assertions check)
+    {
+        foreach (var (name, kind, expected) in new[] { ("转换前检查过类型", 0, true), ("折回的调用返回新建的对象", 1, true), ("折回的调用可能返回空", 2, false), ("没有检查", 3, false) })
+        {
+            var f = new Lab();
+            var item = f.Class("Item");
+            var type = Env.Ref(item);
+            var constructor = f.E.AddMethod(item, ".ctor", MethodAttributes.Public | MethodAttributes.RTSpecialName, f.E.Void);
+            var core = f.E.AddMethod(item, "Core", MethodAttributes.Private, f.E.Void, ("n", f.E.Int32));
+            var show = f.Instance(item, "Show", f.E.Void);
+            var make = f.Method(item, "Make", type);
+            var caller = f.Caller(f.E.Void, ("o", f.Object));
+            var (cast, ok) = (f.Local(1, type), f.Local(2, f.E.Bool));
+            ManagedValue Cast() => new IsInstValue(f.Arg(0, f.Object), type);
+            ManagedStatement[] before = kind switch
+            {
+                0 => [f.Let(0xc, ok, f.Equal(Cast(), f.Null(f.Object), Cond.Ne)), new ManagedCheck(0xd, f.Equal(ok, new ConstantValue(0, f.E.Bool, 8)), Env.Ref(f.E.NreCtor)), f.Let(0xe, cast, Cast())],
+                3 => [f.Let(0xe, cast, Cast())],
+                _ => [Inlined(f.Call(0xe, make, cast, null))],
+            };
+            var held = f.Local(5, type);
+            var made = f.One(make, kind == 2 ? f.Let(1, held, f.Null(type)) : f.Let(1, held, new NewObjectValue(Env.Ref(constructor), [])), new ManagedReturn(2, held));
+            var result = f.Fold(caller, f.Blocks(caller, (0xc, [.. before, f.Call(0xf, f.Look, null, null), new ManagedJump(0xf, Lab.To(0x10))]), (0x10, [f.Secret(0x10, core, null, cast, f.Int(1)), new ManagedReturn(0x11, null)])),
+                (make, made), (show, f.One(show, f.Call(1, core, null, new ArgumentValue(-1, type, 64), f.Int(1)), new ManagedReturn(2, null))));
+            check.Equal(expected, Lab.Found(result, show) is not null, $"访问权限：接收者非空的依据，{name}");
         }
     }
 

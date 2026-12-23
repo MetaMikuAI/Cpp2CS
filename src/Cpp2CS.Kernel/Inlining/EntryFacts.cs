@@ -85,6 +85,8 @@ internal sealed class EntryFacts
 
     private readonly Program program;
     private readonly Func<ManagedCall, bool>? readOnly;
+    private readonly Func<ManagedCall, bool>? nonNull;
+    private readonly Func<ManagedCall, IReadOnlyList<TemplateSummaries.Post>>? posts;
     private readonly Dictionary<ulong, State> entries = [];
     /// <summary>取过地址或被改写过的实参：它们的内容会变，其余按值传递的结构体实参在整个方法中不变。</summary>
     private readonly HashSet<int> changing = [];
@@ -93,10 +95,14 @@ internal sealed class EntryFacts
     public int Visits { get; }
 
     /// <param name="readOnly">折回的调用只读，不改变内存。</param>
-    public EntryFacts(Program program, Func<ManagedCall, bool>? readOnly = null)
+    /// <param name="nonNull">折回的调用从不返回空。原生代码里内联的方法体说明了这一点，后面不再判空；折回之后要由被调方法得知。</param>
+    /// <param name="posts">折回的调用返回时，它写过的字段里是什么。</param>
+    public EntryFacts(Program program, Func<ManagedCall, bool>? readOnly = null, Func<ManagedCall, bool>? nonNull = null, Func<ManagedCall, IReadOnlyList<TemplateSummaries.Post>>? posts = null)
     {
         this.program = program;
         this.readOnly = readOnly;
+        this.nonNull = nonNull;
+        this.posts = posts;
         var body = program.Body;
         foreach (var statement in body.Blocks.SelectMany(b => b.Statements))
         {
@@ -134,7 +140,7 @@ internal sealed class EntryFacts
                     {
                         if (handlers.Contains(edge.Target)) continue;
                         var arriving = facts.Copy();
-                        if (literal is var (condition, value) && Evaluable(condition)) arriving.Literals[condition] = value;
+                        if (literal is var (condition, value)) Learn(condition, value, arriving);
                         Copies(edge, arriving);
                         if (!entries.TryGetValue(edge.Target, out var known))
                         {
@@ -343,6 +349,25 @@ internal sealed class EntryFacts
         }
     }
 
+    /// <summary>判断过的条件此后成立：分支的一边，或检查没有抛出。</summary>
+    private void Learn(ManagedValue condition, bool truth, State facts)
+    {
+        if (Evaluable(condition)) facts.Literals[condition] = truth;
+        // 条件先存进局部再判断时，局部定义里的比较同样成立。
+        var known = Propagate(condition, facts);
+        while (known is ComparisonValue { Condition: Cond.Eq or Cond.Ne, Left: var tested, Right: ConstantValue { Bits: 0 } } outer && tested is ComparisonValue or NegatedValue or BooleanValue)
+            (known, truth) = (tested, truth == (outer.Condition == Cond.Ne));
+        if (Evaluable(known)) facts.Literals[known] = truth;
+        // 判断的正是某个位置刚写过的内容：对这个位置同样成立。合流之后各侧写进去的局部不同，判断的结果仍然相同。
+        var (content, holds) = known is ComparisonValue { Condition: Cond.Eq or Cond.Ne, Left: LocalValue compared, Right: ConstantValue { Bits: 0 } } zero ? (compared, truth == (zero.Condition == Cond.Ne)) : (known, truth);
+        if (content is LocalValue)
+            foreach (var (location, _) in facts.Known.Where(k => k.Value.Equals(content) && Evaluable(k.Key)).ToArray()) facts.Literals[location] = holds;
+        if (known is not ComparisonValue { Condition: Cond.Eq or Cond.Ne, Right: ConstantValue { Bits: 0 } } test || truth != (test.Condition == Cond.Ne) || !ManagedTypes.IsReferenceType(test.Left.Type)) return;
+        foreach (var held in new[] { test.Left, (condition as ComparisonValue)?.Left })
+            if (held is LocalValue local && ManagedTypes.IsReferenceType(local.Type)) AddNonNull(facts, local.Variable);
+            else if (held is ArgumentValue argument && ManagedTypes.IsReferenceType(argument.Type)) AddNonNullArg(facts, argument.Index);
+    }
+
     /// <summary>
     /// 交给调用的地址：局部可能被改写。按 ref 传给留不下引用的方法时，调用返回之后就没有别处能碰到它，此后的赋值与判断照常成立；其余的地址算逃逸。
     /// </summary>
@@ -485,8 +510,22 @@ internal sealed class EntryFacts
                     Dereferenced(statement, facts);
                     if (call.Result is { } result) Redefine(facts, result.Variable);
                     HandOver(call.Invocation, facts);
+                    if (call is { Inlined: true, Result: { } made } && ManagedTypes.IsReferenceType(made.Type) && nonNull?.Invoke(call) == true) AddNonNull(facts, made.Variable);
+                    foreach (var post in call.Inlined && posts is not null ? posts(call) : [])
+                    {
+                        var holder = post.Parameter < 0 ? call.Invocation.Receiver : call.Invocation.Arguments[post.Parameter];
+                        // 持有它的局部又被这次调用改写时，说的就不是同一个对象了。
+                        if (holder is not (LocalValue or ArgumentValue) || holder is LocalValue local && (local.Variable.Equals(call.Result?.Variable) || program.AddressTaken.Contains(local.Variable))) continue;
+                        ManagedValue? content = post.Constant is { } bits ? new ConstantValue(bits, post.Type, post.Width) : call.Result is { } returned && !program.AddressTaken.Contains(returned.Variable) && returned.Type.Equals(post.Type) ? returned : null;
+                        if (content is not null) facts.Known[new FieldValue(holder, post.Field, post.Type, post.Width)] = content;
+                    }
                     break;
                 }
+            case ManagedCheck check:
+                Dereferenced(statement, facts);
+                EscapeAddresses(check.Condition, facts);
+                Learn(check.Condition, false, facts);
+                break;
             default:
                 Dereferenced(statement, facts);
                 foreach (var value in ManagedValues.Of(statement)) EscapeAddresses(value, facts);
