@@ -58,6 +58,7 @@ internal static class Win64ExceptionChecks
 
     public static void Run(Assertions check)
     {
+        CheckMethodInfoConsumer(check);
         CheckPeTableDecodeAndClassification(check);
         CheckUnwindPrologAllocContracts(check);
         CheckThrowInfoWrapperProof(check);
@@ -340,6 +341,35 @@ internal static class Win64ExceptionChecks
             "反例：FH4 catch funclet 根入口被拒绝");
         check.True(contract.UnsupportedReason(new(ImageBase + fh3Fn, ImageBase + fh3Fn + 0x20, CodeRegion.Managed, BoundaryEvidence.Reference)) is not null,
             "反例：FH3 函数被拒绝");
+    }
+
+    /// <summary>被调方把栈实参当作 MethodInfo 使用：只在目标是函数入口时提升它来看；跳到别的函数中间时没有自己的实参，也不能因此整个方法失败。</summary>
+    private static void CheckMethodInfoConsumer(Assertions check)
+    {
+        var layout = RuntimeLayoutTable.Get(TargetAbi.Msvc);
+        var pe = new SyntheticPeBuilder();
+        // mov rax, [rsp+28h]；mov rax, [rax+klass]；mov [rcx], rax；ret
+        var fn = pe.AllocText(16);
+        pe.WriteText(fn, 0x48, 0x8B, 0x44, 0x24, 0x28, 0x48, 0x8B, 0x40, (byte)layout.MethodKlass, 0x48, 0x89, 0x01, 0xC3);
+        var map = new StubCodeMap(pe.Build(), new CodeFunction(ImageBase + fn, ImageBase + fn + 13, CodeRegion.Managed, BoundaryEvidence.Reference));
+        var model = new Cpp2CS.Model.ProgramModel
+        {
+            Image = map.Image, MetadataVersion = 31, Assemblies = [], Types = [], Methods = [], Fields = [], RuntimeTypes = [], MethodSpecs = [], FieldRefs = [], StringLiterals = [],
+            Code = new Dictionary<ulong, IReadOnlyList<Cpp2CS.Model.CodeOwner>>(),
+        };
+        var facts = new Cpp2CS.Facts.ProgramFacts(new Cpp2CS.Facts.BaseFacts
+        {
+            Model = model, Code = map, Machine = new X64Machine(map), RuntimeLayout = layout, Abi = new Win64ManagedAbi(new FieldLayouts(model)), Helpers = HelperDirectory.Empty,
+            Registrations = new Registrations
+            {
+                CodeRegistration = 0, MetadataRegistration = 0, Entries = [], ByAddress = new Dictionary<ulong, CodeEntry[]>(), Rgctx = new Dictionary<(string, uint), RgctxEntry[]>(),
+                MetadataUsageSlots = [], TypePointers = new Dictionary<ulong, int>(), InvokerOf = new Dictionary<MethodDef, int>(),
+            },
+        });
+        var effects = new Cpp2CS.Recovery.Calls.CallMemoryEffects(_ => throw new InvalidOperationException("没有调用"), facts.Abi);
+        bool Consumes(ulong entry, int offset) => new Cpp2CS.Kernel.Callees.NativeCalleeFacts(facts, false).ConsumesMethodInfo(entry, offset, effects);
+        check.True(Consumes(ImageBase + fn, 0x20) && !Consumes(ImageBase + fn, 0x28), "函数入口：第五个实参的位置被当作 MethodInfo 使用");
+        check.True(!Consumes(ImageBase + fn + 5, 0x20) && !Consumes(ImageBase + fn + 0x100, 0x20), "反例：目标在别的函数中间，或不在任何函数里");
     }
 
     /// <summary>catch 返回后的接续路径走进父图已有的代码：只有指令边界对齐时才接到父图原块，同一段代码不恢复成两份。</summary>

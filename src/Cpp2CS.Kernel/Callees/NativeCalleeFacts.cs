@@ -33,6 +33,16 @@ internal sealed class NativeCalleeFacts(ProgramFacts facts, bool recoverUnusedIn
         return unused;
     }
 
+    private readonly Dictionary<(ulong Entry, int Offset), bool> methodInfoInputs = new();
+
+    /// <summary>函数把栈实参区中偏移 offset 处的输入当作 MethodInfo 使用。目标须是函数的入口，跳到别的函数中间时没有自己的实参。</summary>
+    internal bool ConsumesMethodInfo(ulong entry, int offset, Cpp2CS.Machine.Storage.IFrameCallEffects effects)
+    {
+        if (methodInfoInputs.TryGetValue((entry, offset), out var consumed)) return consumed;
+        return methodInfoInputs[(entry, offset)] = facts.Code.At(entry) is { } range && range.Start == entry && inputLifter.Lift(entry) is { Succeeded: true } lifted
+            && Recovery.Calls.StackMethodInfo.Dereferences(lifted.Function, abi.Convention.IncomingStackArgumentOffset(abi.DataLayout) + offset, facts.RuntimeLayout, effects);
+    }
+
     internal bool UnusedInput(ulong entry, Storage register)
     {
         var top = activeInputs.Count == 0;
