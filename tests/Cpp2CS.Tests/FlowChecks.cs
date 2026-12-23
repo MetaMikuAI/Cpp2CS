@@ -247,6 +247,31 @@ internal static class FlowChecks
         check.True(cfg3.JumpTables == 1 && cfg3.UnresolvedIndirectJumps == 0
             && cfg3.Blocks.SelectMany(b => b.Statements).OfType<IndirectJump>().Single().Targets.SequenceEqual([0x200UL, 0x204UL, 0x208UL]),
             "位掩码索引的跳转表不受同块无关内存写入阻断");
+        check.True(cfg1.Blocks.SelectMany(b => b.Statements).OfType<IndirectJump>().Single().Table == new JumpTable(rvaTable, 4, TwoLevel: false)
+            && cfg2.Blocks.SelectMany(b => b.Statements).OfType<IndirectJump>().Single().Table == new JumpTable(indexTable, 1, TwoLevel: true),
+            "记下选择值直接索引的那张表：一级表的地址与步长，二级时是内层索引表的");
+        // 相邻两个下标的表项重叠时不是这张表的下标；步长大于表项宽度时按步长取。
+        MachineFunction Stepped(ulong factor, int? known = null) => new CfgBuilder(new StubMachine(new Dictionary<ulong, Stmt[]>
+        {
+            [0x1a0] =
+            [
+                new Assign(0x1a0, r1, new Load(new Binary(BinOp.Add, new Binary(BinOp.Mul, new Ir.Convert(ConvKind.ZeroExtend, new Binary(BinOp.And, new Read(r0, 32), Expr.C(1, 32), 32), 64), Expr.C(factor, 64), 64), Expr.C(rvaTable, 64), 64), 32)),
+                new IndirectJump(0x1a0, new Binary(BinOp.Add, new Ir.Convert(ConvKind.ZeroExtend, new Read(r1, 32), 64), Expr.C(0x200, 64), 64)),
+            ],
+            [0x200] = [new Return(0x200)], [0x204] = [new Return(0x204)], [0x208] = [new Return(0x208)],
+        }, OverlappingImage()), new StubCodeMap(new CodeFunction(0x1a0, 0x300, CodeRegion.Managed, BoundaryEvidence.EhFrame))).Build(0x1a0, known is { } count ? new Dictionary<ulong, int> { [0x1a0] = count } : null);
+        // 偏移相对 0x200：按 2 字节的步长读，第二项由前后两项各一半拼成 0，恰好也落在函数内。
+        ImageDocument OverlappingImage()
+        {
+            var bytes = new byte[0x80];
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(0x00), 4);
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(0x08), 8);
+            return TableImage(rvaTable, bytes);
+        }
+        check.True(Stepped(8) is { JumpTables: 1 } wide && wide.Blocks.SelectMany(b => b.Statements).OfType<IndirectJump>().Single() is { Table.Stride: 8 } jump8
+            && jump8.Targets.SequenceEqual([0x204UL, 0x208UL]), "步长是表项宽度的两倍时隔项取目标");
+        check.True(Stepped(2) is { JumpTables: 0, UnresolvedIndirectJumps: 1 }, "反例：步长小于表项宽度，相邻表项重叠");
+        check.True(Stepped(4, known: 2).JumpTables == 1 && Stepped(8, known: 2).JumpTables == 0, "另行证明的项数按表项宽度计，步长不同时不能用");
 
         // 4. 反例：内存索引在比较后被写入污染，不误认作有界跳转表
         var fn4 = new CodeFunction(0x1b0, 0x300, CodeRegion.Managed, BoundaryEvidence.EhFrame);

@@ -268,7 +268,7 @@ public sealed class CfgBuilder
     {
         private readonly Dictionary<ulong, Insn> insns = new();
         private readonly HashSet<ulong> leaders = [];
-        private readonly Dictionary<ulong, ulong[]> tables = new();
+        private readonly Dictionary<ulong, (ulong[] Targets, JumpTable Table)> tables = new();
         private readonly HashSet<ulong> failedTables = [];
         private readonly List<string> problems = [];
         private int resolvedTables;
@@ -301,12 +301,12 @@ public sealed class CfgBuilder
                 foreach (var block in blocks)
                 {
                     if (block.Statements.LastOrDefault() is not IndirectJump jump || tables.ContainsKey(jump.Address) || failedTables.Contains(jump.Address)) continue;
-                    var targets = JumpTables.Resolve(owner.machine, block, blockAt, InRange,
+                    var resolved = JumpTables.Resolve(owner.machine, block, blockAt, InRange,
                         knownCounts is not null && knownCounts.TryGetValue(jump.Address, out var known) ? known : null);
-                    if (targets is null) { failedTables.Add(jump.Address); continue; }
-                    tables[jump.Address] = targets;
+                    if (resolved is not { } table) { failedTables.Add(jump.Address); continue; }
+                    tables[jump.Address] = table;
                     resolvedTables++;
-                    foreach (var target in targets)
+                    foreach (var target in table.Targets)
                     {
                         leaders.Add(target);
                         Explore(target);
@@ -456,7 +456,7 @@ public sealed class CfgBuilder
                 foreach (var target in insn.Targets) Link(block, blockAt[target]);
                 if (insn.FallsThrough) Link(block, blockAt[insn.Next]);
                 if (insn.Statements.LastOrDefault() is IndirectJump jump && tables.TryGetValue(jump.Address, out var table))
-                    foreach (var target in table.Distinct()) Link(block, blockAt[target]);
+                    foreach (var target in table.Targets.Distinct()) Link(block, blockAt[target]);
                 if (insn.IsCall && RegionAt(insn.Address) is { LandingPad: not 0 } region && blockAt.TryGetValue(region.LandingPad, out var pad))
                 {
                     block.Handler = pad;
@@ -480,7 +480,7 @@ public sealed class CfgBuilder
             {
                 if (block.Statements.LastOrDefault() is IndirectJump jump)
                 {
-                    if (tables.TryGetValue(jump.Address, out var table)) block.Statements[^1] = jump with { Targets = table };
+                    if (tables.TryGetValue(jump.Address, out var table)) block.Statements[^1] = jump with { Targets = table.Targets, Table = table.Table };
                     else
                     {
                         // 无法解析的寄存器跳转按间接尾调用处理（推测：托管代码里常见于尾位置的虚调用）

@@ -63,7 +63,7 @@ internal sealed class TypeUseAnalysis(MethodAnalysis analysis, TypeOracle oracle
                 Use(values.ReturnContent(ret, operands, analysis.Signature.Return is { } r
                     ? MethodEnvironment.ValueWidth(r) : Types.ValueWidth(oracle.ReturnType)), oracle.ReturnType, ret);
                 break;
-            case IndirectJump { Targets.Length: > 0 } when oracle.TableIndex(operands[0]) is { } index:
+            case IndirectJump { Targets.Length: > 0 } jump when oracle.TableIndex(operands[0], jump.Table) is { } index:
                 Use(index, Types.Int32, statement);
                 break;
             case Call call:
