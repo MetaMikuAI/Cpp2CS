@@ -179,6 +179,9 @@ public sealed partial class ManagedTypes
         return DefinitionAssignable(from, to);
     }
 
+    /// <summary>装箱一定得到新对象：Nullable 没有值时、类型形参代入引用类型且为空时，装箱的结果是空引用。</summary>
+    public static bool BoxesToObject(TypeRef boxed) => boxed is DefinitionRef { Definition: { IsValueType: true, FullName: not "System.Nullable" } };
+
     /// <summary>已有装箱对象的引用兼容性；值类型本身仍不允许隐式作为引用赋值。</summary>
     public bool IsBoxAssignable(TypeRef boxed, TypeRef target)
     {

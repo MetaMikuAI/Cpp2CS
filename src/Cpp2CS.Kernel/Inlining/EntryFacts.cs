@@ -309,13 +309,10 @@ internal sealed class EntryFacts
             if (program.Cells.Contains(local.Variable)) facts.ReadCells.Add(local.Variable);
     }
 
-    /// <summary>装箱一定得到新对象：Nullable 没有值时、类型形参代入引用类型且为空时，装箱的结果是空引用。</summary>
-    public static bool BoxesToObject(TypeRef boxed) => boxed is DefinitionRef { Definition: { IsValueType: true, FullName: not "System.Nullable" } };
-
     private static bool IsKnownNonNull(ManagedValue value, State facts) => value switch
     {
         NewObjectValue or NewArrayValue or DelegateValue or StringValue => true,
-        BoxValue box => BoxesToObject(box.Boxed),
+        BoxValue box => ManagedTypes.BoxesToObject(box.Boxed),
         LocalValue local => facts.NonNull.Contains(local.Variable),
         ArgumentValue arg => facts.NonNullArgs.Contains(arg.Index),
         CheckedCastValue cast => IsKnownNonNull(cast.Operand, facts),

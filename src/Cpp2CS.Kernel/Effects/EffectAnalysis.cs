@@ -75,7 +75,8 @@ internal sealed class EffectAnalysis(ValueModel values, TypeOracle oracle, Metho
         void Executed(Stmt statement)
         {
             if (statement is Call { Op.Kind: OpKind.NullCheck } check && values.Operands(check) is [_, var checkedValue, ..]) known.Add(SymTable.Resolve(checkedValue));
-            if (statement is Call { Op.Kind: OpKind.NewObject or OpKind.NewArray or OpKind.Box } allocation) known.Add(values.Syms.Result(allocation, 0, 64));
+            if (statement is Call { Op.Kind: OpKind.NewObject or OpKind.NewArray } allocation) known.Add(values.Syms.Result(allocation, 0, 64));
+            if (statement is Call { Op.Kind: OpKind.Box } boxing && oracle.ClassOperand(boxing) is { } boxed && ManagedTypes.BoxesToObject(boxed)) known.Add(values.Syms.Result(boxing, 0, 64));
             foreach (var read in values.ReadsAt(statement)) known.Add(oracle.Decompose(read.Address).Root);
             if (statement is Store store) known.Add(oracle.Decompose(values.Operands(store)[0]).Root);
         }

@@ -802,7 +802,7 @@ internal sealed class Program
                 // 装箱一定得到对象时，与空比较的结果已定，装箱的对象没有别的用处，不算一次分配。
                 case ComparisonValue { Condition: Cond.Eq or Cond.Ne } comparison
                     when (comparison.Left, comparison.Right) is (BoxValue, ConstantValue { Bits: 0 }) or (ConstantValue { Bits: 0 }, BoxValue)
-                        && (comparison.Left as BoxValue ?? (BoxValue)comparison.Right) is var box && EntryFacts.BoxesToObject(box.Boxed):
+                        && (comparison.Left as BoxValue ?? (BoxValue)comparison.Right) is var box && ManagedTypes.BoxesToObject(box.Boxed):
                     Value(box.Operand);
                     return Value(new ConstantValue(comparison.Condition == Cond.Ne ? 1UL : 0UL, types.Boolean, 1));
                 case StaticCallValue or NewObjectValue or NewArrayValue or NewMultiArrayValue or BoxValue or DelegateValue:

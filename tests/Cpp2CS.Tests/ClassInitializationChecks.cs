@@ -108,6 +108,7 @@ internal static class ClassInitializationChecks
         SupplementCases(check);
         SuppressionCases(check);
         TriggerCases(check);
+        BoxedCases(check);
     }
 
     private static void SupplementCases(Assertions check)
@@ -346,6 +347,23 @@ internal static class ClassInitializationChecks
             Entry = 0, Range = new(0, 0x200, CodeRegion.Managed, default),
             Blocks = [new Block(0) { Statements = [.. statements, new Return(0x100)] }],
         };
+
+    /// <summary>装箱的结果是否已知非空：值类型一定得到新对象，Nullable 与类型形参可能得到空引用。</summary>
+    private static void BoxedCases(Assertions check)
+    {
+        var fixture = Build();
+        var caller = new MethodRef(fixture.OtherMethod, [], []);
+        var nullable = new TypeDef { Index = 9000, Assembly = "mscorlib.dll", Namespace = "System", Name = "Nullable`1", Token = 0, Attributes = TypeAttributes.Public, IsValueType = true, IsEnum = false };
+        foreach (var (type, expected) in new (TypeRef, bool)[] { (new DefinitionRef(fixture.ValueInit, []), true), (new DefinitionRef(nullable, [fixture.Types.Int32]), false), (new GenericParameterRef("T", true, 0), false) })
+        {
+            var result = new Variable(Storage.Gpr(0), 1);
+            var box = new Call(0, CallKind.Direct, Expr.C(0, 64)) { Op = new(OpKind.Box, type), Arguments = [new Symbol(SymbolKind.Class, type), new FrameAddress(-32)], Defines = [result], Results = [Storage.Gpr(0)] };
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x200, CodeRegion.Managed, default), Blocks = [new Block(0) { Statements = [box, new Return(0x100)] }] };
+            var values = ValueModel.Build(function, new EmptyEnvironment());
+            TypeOracle oracle = new(fixture.Types, new ProgramFacts(new BaseFacts { Model = fixture.Model, RuntimeLayout = RuntimeLayoutTable.Get(TargetAbi.Itanium) }), caller, call => new CallShape(call, [], null), values);
+            check.Equal(expected, new EffectAnalysis(values, oracle, caller, [], function.Blocks).KnownNonNull(function.Blocks[0], 1, values.Syms.Result(box, 0, 64)), $"装箱的结果已知非空：{type}");
+        }
+    }
 
     private static EffectAnalysis Effects(Fixture fixture, MethodRef caller, MachineFunction function, Dictionary<Call, MethodRef>? callees)
     {

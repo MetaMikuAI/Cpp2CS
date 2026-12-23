@@ -1151,7 +1151,7 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
         if (evt.Barrier) Barrier(side);
         side.Events++;
         if (evt.Kind == EventKind.ClassInit) side.Initialized = side.Initialized.Add((DefinitionRef)evt.Identity);
-        if (evt.Allocates && result is not null && !(evt.Kind == EventKind.Box && !EntryFacts.BoxesToObject((TypeRef)evt.Identity)))
+        if (evt.Allocates && result is not null && !(evt.Kind == EventKind.Box && !ManagedTypes.BoxesToObject((TypeRef)evt.Identity)))
         {
             solver.Allocations.Add(result);
             side.Fresh = side.Fresh.Add(result);
