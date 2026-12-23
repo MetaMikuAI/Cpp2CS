@@ -804,13 +804,7 @@ public sealed class FrameModel
         if (Followed(sum.Left) is Const l) return Counted(sum.Right) is var (at, slot) ? (at + l.Signed, slot) : null;
         var (place, scaled) = Points(sum.Left).Any() ? (sum.Left, sum.Right) : (sum.Right, sum.Left);
         if (Slot(place) is not { } start || Points(scaled).Any()) return null;
-        var index = Followed(scaled) switch
-        {
-            Binary { Op: BinOp.Mul, Right: Const { Value: 8 } } times => times.Left,
-            Binary { Op: BinOp.Shl, Right: Const { Value: 3 } } shifted => shifted.Left,
-            _ => null,
-        };
-        return index is not null && Stepped(index) is var (count, bias) && Slot(count.Address) is { } counter ? (start + bias * 8, counter) : null;
+        return Followed(scaled) is Binary { Op: BinOp.Shl, Left: var index, Right: Const { Value: 3 } } && Stepped(index) is var (count, bias) && Slot(count.Address) is { } counter ? (start + bias * 8, counter) : null;
     }
 
     /// <summary>值是一次 32 位读取加常量；途中的扩展与截断不改变 32 位的计数。</summary>

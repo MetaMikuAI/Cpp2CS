@@ -1576,9 +1576,6 @@ public sealed class SemanticHelperProvider : IHelperIdentityProvider, IHelperDir
             case Binary { Op: BinOp.Shl, Left: var l, Right: Const { Value: 3 } }:
                 index = l;
                 return true;
-            case Binary { Op: BinOp.Mul, Left: var l, Right: Const { Value: 8 } }:
-                index = l;
-                return true;
             default:
                 return false;
         }

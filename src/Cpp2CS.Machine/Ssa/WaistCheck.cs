@@ -50,6 +50,7 @@ public static class WaistCheck
     /// <summary>第 3 条：算式不该出现的写法。</summary>
     private static string? Arithmetic(Expr e) => e switch
     {
+        Binary { Op: BinOp.Mul, Width: <= 64 } product when (product.Left as Const ?? product.Right as Const) is { } factor && System.Numerics.BitOperations.IsPow2(factor.Value) => "乘 2 的幂没有写成左移",
         Binary { Op: BinOp.Rol } => "循环左移",
         Binary { Op: BinOp.SDiv or BinOp.UDiv or BinOp.SRem or BinOp.URem, Width: < 32 } => "8、16 位除法",
         Compare { Left: Const } => "比较的常量在左",
