@@ -172,33 +172,43 @@ internal static class CompleteArm
         if (Recognize(state, head, branch, equalities) is not var (shape, subject, side)) return null;
         var (complete, fast) = side == 0 ? (taken, fallthrough) : (fallthrough, taken);
         var arm = Reach(state, shape.Kind, subject, head, complete, fast, equalities, out reason);
-        // 类与 MethodInfo 的标志只按偏移认，普通字段的判空也会落在同一偏移：函数里没有对应的准备操作就不是守卫，不记拒绝。
-        if (arm is null && shape.Kind != Operation.Metadata && !state.All.OfType<Call>().Any(c => Prepares(state, shape.Kind, subject, c))) reason = null;
-        if (arm is null || !Contradicts(state, arm)) return arm;
-        reason = "快路径直接到汇合处，初始化一臂却另有写入、调用或不同的常量";
+        // 类、MethodInfo 与指针的判空只按位置认，普通字段也会落在同一位置：函数里没有对应的准备操作就不是守卫，不记拒绝。
+        if (arm is null && shape.Kind != Operation.Metadata && !state.All.OfType<Call>().Any(c => shape.Kind == Operation.NativeResolve
+            ? c is { Op: null, Kind: CallKind.Direct } && ExternCallsPass.Resolves(state, c, ((Const)subject).Value) : Prepares(state, shape.Kind, subject, c))) reason = null;
+        if (arm is null || !Contradicts(state, arm.Head, arm.Fast, arm.Block, arm.Block.Statements.IndexOf(arm.Reached) + 1)) return arm;
+        reason = "两臂到汇合处的写入、调用或常量不同";
         return null;
     }
 
     /// <summary>
-    /// 初始化一臂直接回到快路径所在的块时，快路径在这之间什么都没做，“其余”还没有开始：准备操作之后只能是重新读取。
-    /// 出现别的效果或两边给出不同的常量，说明这不是生成代码的守卫。
+    /// 两臂是同一段其余代码的两份。都直线走到同一处时，这之间的写入和调用一样多，给出的常量也相同；
+    /// 对不上说明这不是生成代码的守卫。遇到分支就不再往下比：那里只是还没走到汇合处，不是矛盾。
     /// </summary>
-    private static bool Contradicts(IdiomState state, Arm arm)
+    /// <param name="block">完整臂从这个块的第 index 条语句起是其余代码。</param>
+    internal static bool Contradicts(IdiomState state, Block head, Block fast, Block block, int index)
     {
-        var effects = false;
-        var visited = new HashSet<Block>();
-        var (block, index) = (arm.Block, arm.Block.Statements.IndexOf(arm.Reached) + 1);
-        while (visited.Add(block))
+        var (skipped, complete) = (Line(state, head, fast, 0), Line(state, head, block, index));
+        if (skipped.Keys.FirstOrDefault(complete.ContainsKey) is not { } join) return false;
+        var (a, b) = (skipped[join], complete[join]);
+        if (a.Effects != b.Effects) return true;
+        var (left, right) = (join.Predecessors.IndexOf(a.From), join.Predecessors.IndexOf(b.From));
+        return left >= 0 && right >= 0 && join.Statements.OfType<Phi>().Any(p => state.defs.Expand(new Use(p.Sources[left], p.Target.Width)) is Const x
+            && state.defs.Expand(new Use(p.Sources[right], p.Target.Width)) is Const y && x.Value != y.Value && state.Used(p.Target));
+    }
+
+    /// <summary>直线走过的各块：到它之前经过几次写入与调用，从哪一块进入。</summary>
+    private static Dictionary<Block, (int Effects, Block From)> Line(IdiomState state, Block from, Block start, int index)
+    {
+        var passed = new Dictionary<Block, (int, Block)>();
+        var (effects, current) = (0, start);
+        while (passed.TryAdd(current, (effects, from)))
         {
-            effects |= block.Statements.Skip(index).Any(s => s is not (Phi or Nop or Jump or Define or Store { Target: FrameAddress { Offset: < 0 } })
-                && !(s is Call { Op: null } call && state.owner.HelperOf(call)?.Kind == HelperKind.InitMetadata));
-            if (block.NormalSuccessors.ToArray() is not [var next]) return false;
-            if (next != arm.Fast) { (block, index) = (next, 0); continue; }
-            var (skipped, initialized) = (next.Predecessors.IndexOf(arm.Head), next.Predecessors.IndexOf(block));
-            return effects || next.Statements.OfType<Phi>().Any(p => state.defs.Expand(new Use(p.Sources[skipped], p.Target.Width)) is Const a
-                && state.defs.Expand(new Use(p.Sources[initialized], p.Target.Width)) is Const b && a.Value != b.Value && state.Used(p.Target));
+            effects += current.Statements.Skip(index).Count(s => s is Store { Target: not FrameAddress { Offset: < 0 } }
+                || s is Call call && !(call.Op is null && state.owner.HelperOf(call)?.Kind is HelperKind.InitMetadata));
+            if (current.NormalSuccessors.ToArray() is not [var next]) break;
+            (from, current, index) = (current, next, 0);
         }
-        return false;
+        return passed;
     }
 
     /// <summary>

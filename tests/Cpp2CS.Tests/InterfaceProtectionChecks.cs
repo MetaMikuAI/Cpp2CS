@@ -7,7 +7,7 @@ using Cpp2CS.Machine.Flow;
 
 namespace Cpp2CS.Tests;
 
-/// <summary>保护区内的接口分派：快慢两臂折成一次之后，调用仍在原来的保护区里，落地块看到的值不变。</summary>
+/// <summary>保护区内的接口分派：删去命中一臂之后，查找与调用仍在各自原来的保护区里，落地块看到的值不变。</summary>
 internal static class InterfaceProtectionChecks
 {
     private const ulong Lookup = 0x44a6d4;
@@ -42,7 +42,6 @@ internal static class InterfaceProtectionChecks
     private sealed record Shape(bool Find = true, bool Slow = true, bool Fast = true)
     {
         public (int Find, int Slow, int Fast) Sources { get; init; } = (1, 1, 1);
-        public bool PadReads { get; init; } = true;
         /// <summary>快臂调用另有一个落地块。</summary>
         public bool OtherPad { get; init; }
         /// <summary>头块自身在保护区内。</summary>
@@ -55,12 +54,14 @@ internal static class InterfaceProtectionChecks
         public bool Exit { get; init; }
     }
 
-    private sealed record Folded(bool Changed, MachineFunction Function, Block Head, Block Merge, Block Pad)
+    private sealed record Folded(bool Changed, MachineFunction Function, Block Head, Block Pad)
     {
         public Block? Dispatch => Function.Blocks.SingleOrDefault(b => b.Statements.OfType<Call>().Any(c => c is { Op: null, Kind: CallKind.Indirect or CallKind.TailIndirect }));
         public int Lookups => Function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Count(c => c.Op?.Kind == OpKind.InterfaceInvokeData);
-        public Phi Caught => Pad.Statements.OfType<Phi>().Single();
-        public Phi Joined => Merge.Statements.OfType<Phi>().Single();
+        /// <summary>落地块在每条异常边上看到的值；各边相同时 φ 已由清理并掉。</summary>
+        public IEnumerable<(ulong From, Variable Value)> Caught => Pad.Statements.OfType<Phi>().SingleOrDefault() is { } phi
+            ? phi.Sources.Zip(Pad.Predecessors, (source, block) => (block.Start, source))
+            : Pad.Predecessors.Select(b => (b.Start, ((Use)((Return)Pad.Statements[^1]).Pieces[0].Value).Variable));
     }
 
     private static Folded Run(ProgramFacts facts, Shape shape)
@@ -94,7 +95,7 @@ internal static class InterfaceProtectionChecks
         hitExit.Statements.Add(new Jump(0x50, merge.Start));
         merge.Statements.AddRange([new Phi(0x60, joined, [fromSlow, fromFast]), new Return(0x64) { Pieces = [new(0, new Use(joined, 64))] }]);
         var caught = new Variable(Kept, 9);
-        pad.Statements.Add(new Return(0x74) { Pieces = shape.PadReads ? [new(0, new Use(caught, 64))] : [] });
+        pad.Statements.Add(new Return(0x74) { Pieces = [new(0, new Use(caught, 64))] });
         other.Statements.Add(new Return(0x84));
 
         MachineFunction.AddEdge(head, find);
@@ -127,7 +128,7 @@ internal static class InterfaceProtectionChecks
         function.Renumber();
         var changed = new IdiomState(new IdiomRewriter(facts), function).InterfaceDispatch();
         function.Renumber();
-        return new(changed, function, head, merge, pad);
+        return new(changed, function, head, pad);
     }
 
     public static void Run(Assertions check)
@@ -155,32 +156,24 @@ internal static class InterfaceProtectionChecks
             var open = Fold(new(false, false, false));
             check.True(open is { Changed: true, Lookups: 1, Dispatch: { Handler: null } }, $"不在保护区内的两臂照常折叠 {platform}");
             check.True(Fold(new(false, false, false) { Tail = true }) is { Changed: true, Lookups: 1, Dispatch: { Handler: null } }, $"不在保护区内的尾调用照常折叠 {platform}");
-            var inside = Fold(new());
-            check.True(inside is { Changed: true, Lookups: 1 } && inside.Dispatch is { } block && block.Handler == inside.Pad
-                && inside.Pad.Predecessors.SequenceEqual([block]) && inside.Caught.Sources.SequenceEqual([new Variable(Kept, 1)]),
-                $"保护区内的两臂折叠后仍由同一个落地块保护 {platform}");
-            check.True(inside.Head.Handler is null && inside.Joined.Sources is [var only] && inside.Dispatch!.Statements.OfType<Call>().Last().Defines.Contains(only),
-                $"调用不进入保护区外的头块，返回值照常送到合流处 {platform}");
             foreach (var (shape, name) in new[]
             {
-                (new Shape(Find: false), "慢臂的查找不在保护区内"), (new Shape(Slow: false), "慢臂的调用不在保护区内"), (new Shape(Fast: false), "快臂的调用不在保护区内"),
+                (new Shape(), "两臂都在保护区内"), (new Shape(Find: false), "慢臂的查找不在保护区内"), (new Shape(Slow: false), "慢臂的调用不在保护区内"), (new Shape(Fast: false), "快臂的调用不在保护区内"),
                 (new Shape { OtherPad = true }, "两臂的落地块不同"), (new Shape(false, false, false) { Exit = true }, "臂上另有异常边"),
                 (new Shape { Tail = true }, "尾调用在保护区内"), (new Shape(false, false, false) { Tail = true, Head = true }, "尾调用而头块在保护区内"),
                 (new Shape { Sources = (1, 1, 2) }, "快臂到落地块的来源不同"), (new Shape { Sources = (2, 1, 1) }, "查找到落地块的来源不同"),
-                (new Shape { Inner = true, Sources = (-1, -1, 1) }, "落地块读取臂内算出的值"),
+                (new Shape { Inner = true, Sources = (3, 4, 1) }, "快臂到落地块的来源是臂内算出的值"), (new Shape { Sources = (1, -1, 1) }, "查找破坏过的寄存器到落地块"),
+                (new Shape { Head = true }, "头块也在保护区内"), (new Shape(false, false, false) { Head = true }, "头块在保护区内而两臂不在"),
             })
-                check.True(!Fold(shape).Changed, $"反例：{name}时不折叠 {platform}");
-            var clobbered = Fold(new() { Sources = (1, -1, 1) });
-            check.True(clobbered.Changed && clobbered.Caught.Sources.SequenceEqual([new Variable(Kept, 1)]), $"查找破坏过的寄存器没有含义，取另一臂的来源 {platform}");
-            var unread = Fold(new() { Sources = (1, 1, 2), PadReads = false });
-            check.True(unread.Changed && unread.Dispatch!.Handler == unread.Pad, $"落地块不使用的值不影响折叠 {platform}");
-            var both = Fold(new() { Head = true });
-            check.True(both.Changed && both.Dispatch is { } kept && kept != both.Head && kept.Handler == both.Pad && both.Head.Handler == both.Pad
-                && both.Caught.Sources.Zip(both.Pad.Predecessors).All(e => e.First.Version == (e.Second == both.Head ? 7 : 1)),
-                $"落地块另有来自区域之外的异常边时，各边保留自己的来源 {platform}");
-            var outside = Fold(new(false, false, false) { Head = true });
-            check.True(outside.Changed && outside.Dispatch is { Handler: null } moved && moved != outside.Head && outside.Head.Handler == outside.Pad,
-                $"头块在保护区内而两臂不在时，调用不进入保护区 {platform}");
+            {
+                var folded = Fold(shape);
+                check.True(folded is { Changed: true, Lookups: 1, Dispatch: { } dispatch } && dispatch != folded.Head
+                    && dispatch.Handler == (shape.Slow ? folded.Pad : null) && folded.Head.Handler == (shape.Head ? folded.Pad : null)
+                    && folded.Function.Blocks.Single(b => b.Start == 0x10).Handler == (shape.Find ? folded.Pad : null), $"{name}时各块仍在原来的保护区里 {platform}");
+                if (shape is { Find: false, Slow: false, Head: false }) continue;
+                check.True(folded.Caught.All(e => (e.From switch { 0 => 7, 0x10 => shape.Sources.Find, _ => shape.Sources.Slow }) is var version && (version < 0 || e.Value == new Variable(Kept, version))),
+                    $"{name}时落地块每条边保留自己的来源 {platform}");
+            }
         }
     }
 }

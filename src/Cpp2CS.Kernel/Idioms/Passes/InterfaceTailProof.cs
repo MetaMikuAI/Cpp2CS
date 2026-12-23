@@ -32,7 +32,7 @@ internal static class InterfaceTailProof
                 if (Expand(new Use(phi.Sources[side], 64)) is not Use slow || !lookups.TryGetValue(slow.Variable, out var lookup)
                     || Expand(lookup.Arguments[0]) != receiver || Expand(lookup.Arguments[2]) is not Const { Value: <= ushort.MaxValue } slot) continue;
                 var fast = Expand(new Use(phi.Sources[1 - side], 64));
-                var (constant, terms) = InterfaceDispatchPass.Linear(fast);
+                var (constant, terms) = InterfaceLookups.Linear(fast);
                 var klass = new Load(receiver, 64);
                 if (terms.Count != 2 || terms.GetValueOrDefault(klass) != 1
                     || terms.Single(t => t.Key != klass) is not { Key: Ir.Convert { Kind: ConvKind.SignExtend, Operand: var index, Width: 64 }, Value: var scale }
