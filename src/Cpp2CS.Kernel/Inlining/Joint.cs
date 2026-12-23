@@ -22,6 +22,10 @@ internal sealed class JointPath
     /// <summary>发现：模板上一次推进时所在的停点，与当时调用方轨迹的长度。</summary>
     public (int Depth, Program? Program, int Unit, int Op) Mark { get; set; }
     public int Since { get; set; }
+    /// <summary>发现：模板的返回路径的标识，模板返回时给出；返回之后调用方再分叉出来的路径与它相同。</summary>
+    public object? Returned { get; set; }
+    /// <summary>最近一对对应的事件（调用方一侧）。</summary>
+    public EventInfo? Last { get; set; }
     /// <summary>发现：路径因等待而失败（模板停着时调用方绕回，或路径预算用尽），不是因为两侧不对应。</summary>
     public bool Stalled { get; set; }
     /// <summary>新鲜局部单元的一一对应（A 侧单元根 → B 侧单元根，及其逆映射）。</summary>
@@ -30,7 +34,7 @@ internal sealed class JointPath
     public JointPath Clone() => new()
     {
         A = A.Clone(), B = B.Clone(), Phi = Phi, Serial = Serial, Divergence = Divergence, SeenA = SeenA, SeenB = SeenB,
-        Waiting = Waiting, Mark = Mark, Since = Since, CellMap = CellMap, CellMapInverse = CellMapInverse,
+        Waiting = Waiting, Mark = Mark, Since = Since, Returned = Returned, Last = Last, CellMap = CellMap, CellMapInverse = CellMapInverse,
     };
 }
 
@@ -55,6 +59,16 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     public bool Exact { get; init; }
     /// <summary>发现：模板返回后，调用方的轨迹里是否已有出口。</summary>
     public Func<JointPath, bool>? Settled { get; init; }
+    /// <summary>
+    /// 发现：对单独一个真假形参的判断不与调用方的条件对齐。调用方传的可能是常量，这次判断在内联时折叠掉了，对齐会绑到不相干的条件上。
+    /// </summary>
+    public bool Strict { get; init; }
+    /// <summary>发现：做过上述对齐；失败时可以不对齐再试。</summary>
+    public bool Guessed { get; private set; }
+    /// <summary>复核：两侧停在同一个可展开的调用上时也展开，不当作同一个事件。整体比较时返回值是未知量，展开后才知道每条路径上是什么。</summary>
+    public bool Expand { get; init; }
+    /// <summary>复核：有可展开的调用被当作同一个事件比较过；失败时可以展开再试。</summary>
+    public bool Whole { get; private set; }
     /// <summary>方法体没有事件，也没有对外可见的写入。</summary>
     public Func<Program, bool>? ReadOnly { get; init; }
     /// <summary>发现：模板的形参（下标 0 为 this，i + 1 为第 i 个形参）。</summary>
@@ -147,8 +161,23 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
                 var next = interpreter.Advance(path.B, path.Phi);
                 // 原生代码内联的事件（已证成的内联调用、透明构造）不是观察点：展开后继续推进。
                 while (next.Kind == StopKind.Event && Unfold(path, false, next.Event!)) next = interpreter.Advance(path.B, path.Phi);
+                path.Returned ??= new object();
                 var produced = a.Value ?? Produced?.Invoke(path.A);
-                if (next.Kind == StopKind.Fork && Settled?.Invoke(path) != true && Looped(path) is null) { Fork(path, next.Alternatives!, stack, false); return null; }
+                if (next.Kind == StopKind.Fork)
+                {
+                    var settled = Settled?.Invoke(path) == true;
+                    if (settled) BindAtReturn(path, produced);
+                    // 分叉的条件是模板自己做过的检查时不算分叉：它已经在 Φ 里，只是写在还没有绑定的形参上。
+                    if (Repeats(path, next.Alternatives!) is { } known)
+                    {
+                        path.Phi = path.Phi.Add(known);
+                        path.B.Stop = null;
+                        continue;
+                    }
+                    // 分叉问的正是返回值的真假时照常分叉：模板的另一条返回路径可能直接返回常量，调用方那边没有这次判断，
+                    // 各路径要走过它才到得了共同的两个去向。
+                    if ((!settled || Tests(a.Value, next.Alternatives!)) && Looped(path) is null) { Fork(path, next.Alternatives!, stack, false); return null; }
+                }
                 BindAtReturn(path, produced);
                 return new(path, null);
             }
@@ -165,6 +194,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
                 Fork(path, b.Alternatives!, stack, false);
                 return null;
             }
+            if (Unreachable(path, a) || Unreachable(path, b)) return new(path, null, true);
             if (mode == JointMode.Validation)
             {
                 if (a.Kind == StopKind.Soft && Met(path, a.Block, true) || b.Kind == StopKind.Soft && Met(path, b.Block, false)) return new(path, null);
@@ -192,6 +222,8 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
             switch (a.Kind, b.Kind)
             {
                 case (StopKind.Event, StopKind.Event):
+                    if (Expand && (Unfold(path, true, a.Event!) | Unfold(path, false, b.Event!))) continue;
+                    Whole |= Unfoldable(path, true, a.Event!) is not null && Unfoldable(path, false, b.Event!) is not null;
                     if (Match(path, a.Event!, b.Event!) is { } mismatch)
                     {
                         if (TryUnfold(path, a.Event!, b.Event!)) continue;
@@ -275,7 +307,13 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     /// </summary>
     private void Align(JointPath path, Term[] alternatives)
     {
-        if (mode != JointMode.Discovery) return;
+        if (mode != JointMode.Discovery || Align(path, alternatives, false) || Strict) return;
+        Guessed |= Align(path, alternatives, true);
+    }
+
+    /// <param name="flags">只看单独一个真假形参的文字；它与任何条件都能对上，别的文字都对不上时才用。</param>
+    private bool Align(JointPath path, Term[] alternatives, bool flags)
+    {
         for (var i = path.Phi.Count - 1; i >= entryLiterals; i--)
         {
             var known = Solver.Apply(path.Phi[i]);
@@ -284,24 +322,48 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
                 var candidate = Solver.Apply(alternative);
                 if (known.HasFormal == candidate.HasFormal) continue;
                 var (pattern, target) = known.HasFormal ? (known, candidate) : (candidate, known);
-                // 形参整体与常量比较（判空、判零）的文字与任何同形的文字都能匹配，不说明两侧是同一个检查。
+                // 形参整体判空、判零的文字与任何这样的检查都能匹配，不说明两侧是同一个检查；与别的常量比较时，常量本身就说明了。
                 if (Bare(pattern)) continue;
+                if (((pattern.IsOp(OpCode.Not) ? pattern.Args[0] : pattern) is var asked && asked.IsOp(OpCode.ToBit) && asked.Args[0].IsAtom(AtomKind.Formal)) != flags) continue;
                 var trial = new Dictionary<Term, Term>(ReferenceEqualityComparer.Instance);
                 if (Solver.Match(pattern, target, trial) && trial.Count > 0)
                 {
                     Solver.Bind(trial);
-                    return;
+                    return true;
                 }
             }
         }
+        return false;
+    }
+
+    /// <summary>
+    /// 发现：模板返回后，调用方的分叉由模板自己的检查判定。模板的条件写在形参上，形参往往到返回时才能绑定；
+    /// 按返回值与写入绑定之后还判定不出时，与 Φ 中只差形参的文字对齐。绑定只是发现的选择，复核再确认。
+    /// </summary>
+    private Term? Repeats(JointPath path, Term[] alternatives)
+    {
+        Term? Decided() => alternatives.FirstOrDefault(l => Solver.Decide(path.Phi, l) == true);
+        if (Decided() is { } known) return known;
+        if (!path.Phi.Skip(entryLiterals).Any(l => Solver.Apply(l).HasFormal)) return null;
+        Align(path, alternatives);
+        return Decided();
+    }
+
+    /// <summary>分叉的条件就是返回值的真假。</summary>
+    private bool Tests(Term? returned, Term[] alternatives)
+    {
+        if (returned is null or { Kind: TermKind.Tuple } or { IsConstant: true }) return false;
+        var truth = Terms.ToBit(Solver.Apply(returned));
+        return alternatives.Any(l => ReferenceEquals(Terms.ToBit(Solver.Apply(l)), truth));
     }
 
     private static bool Bare(Term literal)
     {
+        static bool Zero(Term term) => term.IsConstant && term.Bits == 0;
         if (literal.IsOp(OpCode.Not)) literal = literal.Args[0];
         if (literal.IsAtom(AtomKind.Formal)) return true;
         return literal.IsOp(OpCode.Compare) && literal.Args.Length == 2
-            && (literal.Args[0].IsAtom(AtomKind.Formal) && literal.Args[1].IsConstant || literal.Args[1].IsAtom(AtomKind.Formal) && literal.Args[0].IsConstant);
+            && (literal.Args[0].IsAtom(AtomKind.Formal) && Zero(literal.Args[1]) || literal.Args[1].IsAtom(AtomKind.Formal) && Zero(literal.Args[0]));
     }
 
     // ---- 事件 ----
@@ -457,6 +519,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
             return different;
         }
         string? Contents() => mode != JointMode.Validation ? null : cellTrial.Where(p => !outs.Contains(p.Key)).Select(p => SameContent(path, p.Key, p.Value)).FirstOrDefault(d => d is not null);
+        path.Last = b;
         var serial = ++path.Serial;
         var result = interpreter.Result(b.ResultType is not null ? b : a, serial);
         interpreter.Complete(path.A, a, result);
@@ -510,6 +573,15 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         && templates(method) is { } template && template.Total;
 
     /// <summary>
+    /// 走到了不返回的调用后面。编译器知道被调方只会抛出时，不在调用后面生成代码，恢复出来是抛出空对象；不知道时照常往下走。
+    /// 两侧在这里的写法可以不同，但这条路径都不存在。
+    /// </summary>
+    private bool Unreachable(JointPath path, Stop stop) =>
+        stop is { Kind: StopKind.Throw, Thrown: { ExceptionType: null, Exception: { IsConstant: true, Bits: 0 } } }
+        && path.Last is { Kind: EventKind.Call, Identity: MethodRef method } last && !(last.Virtual && method.Method.IsOverridable) && !method.Method.IsAbstract
+        && templates(method) is { ReturnPaths: 0 };
+
+    /// <summary>
     /// 模板返回时试探绑定仍未确定的形参：模板写过的位置与调用方的写入对应，返回值与调用方求过的值对应。
     /// 结构体返回值整体对应不上时逐个字段对应：调用方可以只取返回值的部分字段。
     /// 绑定只是一种选择，出口与复核再确认；其他路径（如判空分叉出的路径）因此可以判定。
@@ -534,6 +606,8 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
             Siblings(path);
             if (!Solver.Apply(part).HasFormal) continue;
             if (candidates.Any(c => Solver.Unify(part, c))) continue;
+            // 真假值：调用方判断的可能是它的反面。
+            if (part.Bit && Terms.Not(part) is var negated && candidates.Where(c => c.Bit).Any(c => Solver.Unify(negated, Terms.ToBit(c)))) continue;
             // 窄值：返回值是扩展，调用方可能只持有它的低位（扩展在之后的使用处）。
             if (part.IsOp(OpCode.Convert) && part.Conv is ConvKind.ZeroExtend or ConvKind.SignExtend)
                 foreach (var candidate in candidates)

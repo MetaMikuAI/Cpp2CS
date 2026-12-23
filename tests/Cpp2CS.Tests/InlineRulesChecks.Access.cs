@@ -85,11 +85,14 @@ internal static partial class InlineRulesChecks
         Access_ReferenceEndsWithTheCall(check);
         Access_ValueFromFactory(check);
         Access_ObjectFromFactory(check);
+        Access_TemplateChecksAfterReturn(check);
+        Access_ReturnedTruthDecides(check);
         Access_TypeConstructedAtStartup(check);
         Access_ReceiverWithoutStorage(check);
         Access_ConstructorWithoutStorage(check);
         Access_WholeStructArgument(check);
         Access_StructUsedByFields(check);
+        Access_StructArgumentIsStable(check);
         Access_BoxedBaseCall(check);
         Access_NestedMergeKeepsInterface(check);
         Access_InternalCallNames(check);
@@ -97,6 +100,10 @@ internal static partial class InlineRulesChecks
         Access_WrittenBeforeBinding(check);
         Access_StorageAfterBinding(check);
         Access_LoopCondition(check);
+        Access_SmallerPieceFoldedFirst(check);
+        Access_CallThatNeverReturns(check);
+        Access_RangeTest(check);
+        Access_FoldedFlagArgument(check);
         Access_ReceiverNeverMentioned(check);
         Access_StructInsideArgument(check);
         Access_ReferenceToExistingLocal(check);
@@ -221,6 +228,59 @@ internal static partial class InlineRulesChecks
         check.True(!Folded(f.Null(f.E.Int32)), "访问权限：工厂方法传给构造函数的实参不同时不折回");
     }
 
+    /// <summary>if (cert.IsEmpty)：数组的判空是模板自己的检查，形参到返回时才绑定，出口要越过它。</summary>
+    private static void Access_TemplateChecksAfterReturn(Assertions check)
+    {
+        foreach (var reused in new[] { false, true })
+        {
+            var f = new Lab();
+            var cert = f.Class("Cert");
+            var type = Env.Ref(cert);
+            var entries = f.E.AddField(cert, "entries", FieldAttributes.Private, new ArrayRef(f.Object, 1));
+            var empty = f.Instance(cert, "get_IsEmpty", f.E.Bool);
+            var caller = f.Caller(f.E.Int32, ("c", type));
+            (LocalValue list, LocalValue count) = (f.Local(1, entries.Type), f.Local(2, f.E.Int32));
+            var template = f.One(empty, f.Let(1, list, f.Field(new ArgumentValue(-1, type, 64), entries)), f.Let(2, count, new ArrayLengthValue(list, f.E.Int32, 32)), new ManagedReturn(3, f.Equal(count, f.Int(0))));
+            var result = f.Fold(caller, f.Blocks(caller,
+                (0x10, [new ManagedBranch(0x10, f.Equal(f.Arg(0, type), f.Null(type)), Lab.To(0x40), Lab.To(0x20))]),
+                (0x20, [f.Let(0x20, list, f.Field(f.Arg(0, type), entries, 0x20)), new ManagedJump(0x21, Lab.To(0x28))]),
+                (0x28, [f.Let(0x28, count, new ArrayLengthValue(list, f.E.Int32, 32)), new ManagedBranch(0x29, f.Equal(count, f.Int(0)), Lab.To(0x40), Lab.To(0x30))]),
+                (0x30, [new ManagedReturn(0x30, reused ? count : f.Int(1))]),
+                (0x40, [new ManagedReturn(0x40, f.Int(0))])), (empty, template));
+            check.Equal(!reused, Lab.Found(result, empty) is not null, reused ? "访问权限：长度之后还要用，属性只给出真假，不折回" : "访问权限：调用方对数组的判空就是模板做过的那一次");
+        }
+    }
+
+    /// <summary>IsDone =&gt; done || Result != null：两条返回路径去同一个地方，要走过对返回值的判断才对得上。</summary>
+    private static void Access_ReturnedTruthDecides(Assertions check)
+    {
+        foreach (var agree in new[] { true, false })
+        {
+            var f = new Lab();
+            var operation = f.Class("Operation");
+            var type = Env.Ref(operation);
+            var done = f.E.AddField(operation, "done", FieldAttributes.Private, f.E.Bool);
+            var outcome = f.E.AddField(operation, "Result", FieldAttributes.Public, f.Object);
+            var isDone = f.Instance(operation, "get_IsDone", f.E.Bool);
+            var self = new ArgumentValue(-1, type, 64);
+            var template = f.Blocks(isDone,
+                (1, [f.Let(1, f.Local(1, f.E.Bool), f.Field(self, done)), new ManagedBranch(2, f.Local(1, f.E.Bool), Lab.To(8), Lab.To(4))]),
+                (4, [f.Let(4, f.Local(2, f.Object), f.Field(self, outcome)), new ManagedReturn(5, f.Equal(f.Local(2, f.Object), f.Null(f.Object), Cond.Ne))]),
+                (8, [new ManagedReturn(8, new ConstantValue(1, f.E.Bool, 8))]));
+            var caller = f.Caller(f.E.Void, ("o", type));
+            var (flag, first, second, merged) = (f.Local(1, f.E.Bool), f.Local(2, f.Object), f.Local(3, f.Object), f.Local(4, f.Object));
+            var o = f.Arg(0, type);
+            var result = f.Fold(caller, f.Blocks(caller,
+                (0x10, [f.Let(0x10, flag, f.Field(o, done, 0x10)), new ManagedBranch(0x11, flag, Lab.To(0x20), Lab.To(0x30))]),
+                // 反例：done 为真时去的是另一个地方。
+                (0x20, [f.Let(0x20, first, f.Field(o, outcome)), agree ? new ManagedJump(0x21, Lab.To(0x40, (merged, first))) : new ManagedJump(0x21, Lab.To(0x50))]),
+                (0x30, [f.Let(0x30, second, f.Field(o, outcome)), new ManagedBranch(0x31, f.Equal(second, f.Null(f.Object)), Lab.To(0x50), Lab.To(0x40, (merged, second)))]),
+                (0x40, [f.Call(0x40, f.Use, null, null, merged), new ManagedReturn(0x41, null)]),
+                (0x50, [f.Call(0x50, f.Look, null, null), new ManagedReturn(0x51, null)])), (isDone, template));
+            check.Equal(agree, Lab.Found(result, isDone) is not null, agree ? "访问权限：短路的判断按返回值分到两个去向" : "访问权限：两条返回真的路径去向不同时不折回");
+        }
+    }
+
     /// <summary>启动时提前构造的类型没有初始化检查：折回它的实例方法不要求调用方有这次初始化。</summary>
     private static void Access_TypeConstructedAtStartup(Assertions check)
     {
@@ -337,6 +397,36 @@ internal static partial class InlineRulesChecks
             var result = f.Fold(caller, f.One(caller, f.Let(0x10, p, f.Field(f.Arg(0, Env.Ref(enemy)), pivot, 0x10)), f.Call(0x11, position, v, null, p), f.Call(0x12, f.Look, null, null),
                 f.Call(0x13, take, null, null, f.Field(v, from[0]), f.Field(v, from[third ? 2 : 1])), new ManagedReturn(0x14, null)), (current, template));
             check.Equal(!third, Lab.Found(result, current) is not null, third ? "访问权限：还要用返回值里没有的分量时不折回" : "访问权限：结构体局部只要求用到的分量");
+        }
+    }
+
+    /// <summary>按值传递的结构体实参在方法里不变：前面判过它的字段非空，隔着别的调用仍然成立。取过地址、可能被改写时不成立。</summary>
+    private static void Access_StructArgumentIsStable(Assertions check)
+    {
+        foreach (var changed in new[] { false, true })
+        {
+            var f = new Lab();
+            var source = f.Class("Source");
+            var state = f.E.AddField(source, "state", FieldAttributes.Private, f.E.Int32);
+            var (token, fields) = f.Open("Token", ("source", Env.Ref(source)), ("tag", f.E.Int32));
+            var type = Env.Ref(token);
+            var canceled = f.Instance(source, "get_Canceled", f.E.Bool);
+            var self = new ArgumentValue(-1, Env.Ref(source), 64);
+            var alter = f.Method(f.Pool, "Alter", f.E.Void, ("t", new ByRefRef(type)));
+            var caller = f.Caller(f.E.Int32, ("t", type));
+            var (read, own) = (f.Local(1, f.E.Int32), f.Local(5, f.E.Int32));
+            ManagedValue Source() => f.Field(f.Arg(0, type), fields[0]);
+            var result = f.Fold(caller, f.Blocks(caller,
+                (0x10, [new ManagedBranch(0x10, f.Equal(Source(), f.Null(Env.Ref(source))), Lab.To(0x40), Lab.To(0x20))]),
+                (0x20, [changed ? f.Call(0x20, alter, null, null, new AddressValue(f.Arg(0, type))) : f.Call(0x20, f.Look, null, null), new ManagedJump(0x21, Lab.To(0x28))]),
+                (0x28, [f.Let(0x28, read, f.Field(Source(), state, 0x28)), f.Call(0x29, f.Look, null, null), new ManagedBranch(0x2a, f.Equal(read, f.Int(2), Cond.Slt), Lab.To(0x40), Lab.To(0x30))]),
+                (0x30, [new ManagedReturn(0x30, f.Int(1))]), (0x40, [new ManagedReturn(0x40, f.Int(0))])),
+                (canceled, f.One(canceled, f.Let(1, own, f.Field(self, state)), f.Call(2, f.Look, null, null), new ManagedReturn(3, f.Equal(own, f.Int(2), Cond.Sge)))));
+            var facts = new EntryFacts(Recovery.Inlining.Program.Compile(f.Blocks(caller,
+                (0x10, [new ManagedBranch(0x10, f.Equal(Source(), f.Null(Env.Ref(source))), Lab.To(0x40), Lab.To(0x20))]),
+                (0x20, [changed ? f.Call(0x20, alter, null, null, new AddressValue(f.Arg(0, type))) : f.Call(0x20, f.Look, null, null), new ManagedReturn(0x21, f.Int(1))]), (0x40, [new ManagedReturn(0x40, f.Int(0))])), f.E.Types)).At(0x20, 1);
+            check.Equal(changed ? 0 : 1, facts.Literals.Count, changed ? "访问权限：结构体实参取过地址之后，判过的条件不再成立" : "访问权限：结构体实参判过的条件隔着调用仍成立");
+            if (!changed) check.True(Lab.Found(result, canceled)?.Invocation.Receiver is FieldValue, "访问权限：经结构体实参的字段折回实例属性");
         }
     }
 
@@ -544,6 +634,97 @@ internal static partial class InlineRulesChecks
             var result = w.F.Fold(caller, body, (w.Next, w.Template));
             check.Equal(step == 1, Lab.Found(result, w.Next) is not null, step == 1 ? "访问权限：循环条件里的调用折回" : "访问权限：循环里每次前进的格数不同时不折回");
         }
+    }
+
+    /// <summary>退出的一边先折回成了单独的调用：复核时两侧遇到同一个可展开的调用，整体比较只知道返回值相同，要展开才知道是真是假。</summary>
+    private static void Access_SmallerPieceFoldedFirst(Assertions check)
+    {
+        var w = new WalkerFixture();
+        var (caller, body) = w.Loop(true);
+        var result = w.F.Fold(caller, body, (w.Next, w.Template));
+        check.Equal(1, result.Holes.Count > 0 ? -1 : result.Body.Blocks.SelectMany(b => b.Statements).OfType<ManagedCall>().Count(c => c.Invocation.Method.Method == w.Next), "访问权限：已经折回的一小块并进完整的调用");
+    }
+
+    /// <summary>if (bad) Fail(); 编译器知道 Fail 不返回时后面没有代码，恢复成抛出空对象；包装它的方法自己编译时照常返回。</summary>
+    private static void Access_CallThatNeverReturns(Assertions check)
+    {
+        foreach (var returns in new[] { false, true })
+        {
+            var f = new Lab();
+            var fail = f.Hidden(f.Pool, "Fail", f.E.Void);
+            var guard = f.Method(f.Pool, "Guard", f.E.Void, ("n", f.E.Int32));
+            var thrown = f.Class("Broken", Env.Ref(f.E.NreCtor.Owner));
+            var constructor = f.E.AddMethod(thrown, ".ctor", MethodAttributes.Public | MethodAttributes.RTSpecialName, f.E.Void);
+            var caller = f.Caller(f.E.Void, ("n", f.E.Int32));
+            ManagedValue Bad(int argument) => f.Equal(f.Arg(argument, f.E.Int32), f.Int(3), Cond.Slt);
+            var result = f.Fold(caller, f.Blocks(caller,
+                    (0x10, [new ManagedBranch(0x10, Bad(0), Lab.To(0x20), Lab.To(0x30))]),
+                    (0x20, [f.Secret(0x20, fail, null, null), new ManagedThrow(0x21, f.Null(f.Object))]),
+                    (0x30, [f.Call(0x30, f.Look, null, null), new ManagedReturn(0x31, null)])),
+                (guard, f.Blocks(guard, (1, [new ManagedBranch(1, Bad(0), Lab.To(2), Lab.To(4))]), (2, [f.Call(2, fail, null, null), new ManagedReturn(3, null)]), (4, [new ManagedReturn(4, null)]))),
+                (fail, f.One(fail, returns ? new ManagedReturn(1, null) : new ManagedThrow(1, new NewObjectValue(Env.Ref(constructor), [])))));
+            check.Equal(!returns, Lab.Found(result, guard) is not null, returns ? "访问权限：调用可能返回时，后面抛出空对象不能不管" : "访问权限：不返回的调用后面写法不同仍能折回");
+        }
+    }
+
+    /// <summary>checked((byte)n)：形参与非零常量比较，模板先判断，调用方后判断；常量说明了是同一个检查。</summary>
+    private static void Access_RangeTest(Assertions check)
+    {
+        foreach (var limit in new[] { 255, 127 })
+        {
+            var f = new Lab();
+            var overflow = f.Hidden(f.Pool, "Overflow", f.E.Void);
+            var narrow = f.Method(f.Pool, "Narrow", f.E.Int32, ("n", f.E.Int32));
+            ManagedBody Checked(MethodDef method, ulong at, int top, bool pending) => f.Blocks(method,
+                (at, [new ManagedBranch(at, f.Equal(f.Arg(0, f.E.Int32), f.Int(top), Cond.Ugt), Lab.To(at + 4), Lab.To(at + 8))]),
+                (at + 4, [pending ? f.Secret(at + 4, overflow, null, null) : f.Call(at + 4, overflow, null, null), new ManagedThrow(at + 5, f.Null(f.Object))]),
+                (at + 8, [new ManagedReturn(at + 8, new BinaryValue(BinOp.And, f.Arg(0, f.E.Int32), f.Int(255), f.E.Int32, 32))]));
+            var caller = f.Caller(f.E.Int32, ("n", f.E.Int32));
+            var result = f.Fold(caller, Checked(caller, 0x10, limit, true), (narrow, Checked(narrow, 1, 255, false)));
+            check.Equal(limit == 255, Lab.Found(result, narrow) is not null, limit == 255 ? "访问权限：与同一个常量比较的检查对得上" : "访问权限：界限不同的检查不是同一个");
+        }
+    }
+
+    /// <summary>Mark(false)：对形参的判断在内联时折叠掉了，不能拿调用方先前判过的条件去对。</summary>
+    private static void Access_FoldedFlagArgument(Assertions check)
+    {
+        var f = new Lab();
+        var holder = f.Class("Holder");
+        var type = Env.Ref(holder);
+        var handled = f.E.AddField(holder, "handled", FieldAttributes.Private, f.E.Bool);
+        var mark = f.Instance(holder, "Mark", f.E.Void, ("final", f.E.Bool));
+        var self = new ArgumentValue(-1, type, 64);
+        ManagedValue Flag(ulong bit) => new ConstantValue(bit, f.E.Bool, 8);
+        ManagedValue Is(ManagedValue value) => f.Equal(value, Flag(0), Cond.Ne);
+        var (own, read) = (f.Local(5, f.E.Bool), f.Local(1, f.E.Bool));
+        var template = f.Blocks(mark,
+            (1, [f.Let(1, own, f.Field(self, handled)), new ManagedBranch(2, Is(own), Lab.To(10), Lab.To(4))]),
+            (4, [new ManagedBranch(4, Is(f.Arg(0, f.E.Bool)), Lab.To(8), Lab.To(6))]),
+            (6, [f.Call(6, f.Look, null, null), new ManagedJump(7, Lab.To(8))]),
+            (8, [new ManagedStore(8, f.Field(self, handled), Flag(1)), new ManagedJump(9, Lab.To(10))]),
+            (10, [new ManagedReturn(10, null)]));
+        var caller = f.Caller(f.E.Void, ("h", type));
+        var h = f.Arg(0, type);
+        var result = f.Fold(caller, f.Blocks(caller,
+            (0x10, [f.NotNull(0xf, h), f.Let(0x10, read, f.Field(h, handled, 0x10)), new ManagedBranch(0x11, Is(read), Lab.To(0x30), Lab.To(0x20))]),
+            (0x20, [f.Call(0x20, f.Look, null, null), new ManagedStore(0x21, f.Field(h, handled, 0x21, true), Flag(1)), new ManagedJump(0x22, Lab.To(0x30))]),
+            (0x30, [new ManagedReturn(0x30, null)])), (mark, template));
+        check.True(Lab.Found(result, mark)?.Invocation.Arguments is [ConstantValue { Bits: 0 }], "访问权限：折叠掉的真假实参由走过的一边得出");
+
+        // 模板一开始就判断这个形参：调用方那边最先遇到的判断问的是别的事，不能把它当作形参的内容。
+        var leave = f.Instance(holder, "Leave", f.E.Void, ("quiet", f.E.Bool));
+        var early = f.Blocks(leave,
+            (1, [new ManagedBranch(1, Is(f.Arg(0, f.E.Bool)), Lab.To(2), Lab.To(4))]),
+            (2, [f.Call(2, f.Look, null, null), new ManagedJump(3, Lab.To(10))]),
+            (4, [f.Let(4, own, f.Field(self, handled)), new ManagedBranch(5, Is(own), Lab.To(10), Lab.To(6))]),
+            (6, [new ManagedStore(6, f.Field(self, handled), Flag(1)), new ManagedJump(7, Lab.To(10))]),
+            (10, [new ManagedReturn(10, null)]));
+        var second = f.Caller(f.E.Void, ("h", type));
+        result = f.Fold(second, f.Blocks(second,
+            (0x10, [f.NotNull(0xf, h), f.Let(0x10, read, f.Field(h, handled, 0x10)), new ManagedBranch(0x11, Is(read), Lab.To(0x30), Lab.To(0x20))]),
+            (0x20, [new ManagedStore(0x21, f.Field(h, handled, 0x21, true), Flag(1)), new ManagedJump(0x22, Lab.To(0x30))]),
+            (0x30, [new ManagedReturn(0x30, null)])), (leave, early));
+        check.True(Lab.Found(result, leave)?.Invocation.Arguments is [ConstantValue { Bits: 0 }], "访问权限：调用方的判断与真假形参无关");
     }
 
     /// <summary>方法体从不提到接收者：调用方是实例方法、能在 this 上调用时就写 this；没有 this 时看不出是谁。</summary>

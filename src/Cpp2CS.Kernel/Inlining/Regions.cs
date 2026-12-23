@@ -270,6 +270,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         /// 内联之后内存里没有这个值，形参找不到对应的位置；它的各叶子作为未知量由共同执行解出。
         /// </summary>
         public IReadOnlyDictionary<int, LocalValue> Inputs { get; init; } = new Dictionary<int, LocalValue>();
+        /// <summary>见 <see cref="Joint.Strict"/>。</summary>
+        public bool Strict { get; init; }
         /// <summary>各个 Inputs 局部交出时的内容，用形参的叶子表示。</summary>
         public Dictionary<int, Term> Contents0 { get; } = [];
         public IEnumerable<LocalValue> Supplied => Outputs.Values.Concat(Inputs.Values);
@@ -367,8 +369,9 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
     }
 
     /// <summary>发现：模板与调用方共同执行；有路径因绑定太晚或形参被常量折叠而失败时，带着绑定与缩窄重试。</summary>
-    private List<PathOutcome>? Discover(Attempt attempt, out string? failure, out IReadOnlyList<PathOutcome> failed)
+    private List<PathOutcome>? Discover(Attempt attempt, out string? failure, out IReadOnlyList<PathOutcome> failed, out bool guessed)
     {
+        guessed = false;
         failed = [];
         var seed = new Dictionary<Term, Term>(ReferenceEqualityComparer.Instance);
         // 模板中在调用方被内联的调用点：路径因等待而失败、模板停在可展开的事件上时，下一轮在那里立即展开。
@@ -385,19 +388,27 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             {
                 Settled = p => Exits(attempt, new PathOutcome(p, null), out unsettled, true).Count > 0,
                 Eager = new HashSet<(Program, int, int)>(eager),
+                Strict = attempt.Strict,
                 ReadOnly = ReadOnly,
                 Formals = [.. attempt.Formals, .. attempt.Contents0.Values],
                 Produced = attempt.Outputs.TryGetValue(-1, out var made) ? a => attempt.Interpreter.ReadValue(a, attempt.OutputCell(made), made.Type, false) : null,
             };
             // 第一条失败路径就足以推出缩窄；其余路径在重试中再走。
             outcomes = joint.Run(path, true);
+            guessed |= joint.Guessed;
             if (unsettled is not null)
                 outcomes = outcomes.Select(o => o.Failure is { } f && f.StartsWith("联合路径超过预算", StringComparison.Ordinal) ? o with { Failure = $"{f}（模板返回时没有出口：{unsettled}）" } : o).ToList();
             var unproved = outcomes.Where(o => !o.Success).ToArray();
             failed = unproved;
             // 发现后的绑定下不可行的路径不存在（较早的路径在绑定确定之前走过），不参与出口。
-            if (unproved.Length == 0) return outcomes.Where(o => !o.Vacuous && !attempt.Solver.Infeasible(o.Path.Phi)).ToList();
-            failure = unproved[0].Failure;
+            if (unproved.Length == 0)
+            {
+                var proved = outcomes.Where(o => !o.Vacuous && !attempt.Solver.Infeasible(o.Path.Phi)).ToList();
+                // 模板的写入在调用方找不到的路径，多半是调用方不会走的一边：判断的形参是常量，内联时折叠掉了。
+                unproved = proved.Where(o => o.Path.A.Stop?.Kind == StopKind.Return && o.Path.B.Stop?.Kind != StopKind.Throw && Exits(attempt, o, out _, true).Count == 0).ToArray();
+                if (unproved.Length == 0 || unproved.Length == proved.Count || !Narrowing(attempt, unproved).Any()) return proved;
+            }
+            failure = unproved[0].Failure ?? "有路径没有出口";
             // 换成展开的假设后重来：这一轮的绑定建立在另一种假设上，不沿用。
             if (unproved.Where(o => o.Path.Stalled).Select(o => o.Path.Waiting).OfType<(Program, int, int)>().Count(eager.Add) > 0) continue;
             var next = attempt.Solver.Snapshot();
@@ -947,17 +958,26 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
     {
         settled = method => evidence.Settled(method, caller, facts, block, index);
         conditioned = true;
-        var none = new Dictionary<int, LocalValue>();
-        var outcome = Prove(caller, facts, block, index, candidate, anchor, useful, none, none, out var missing);
+        var outcome = Prove(caller, facts, block, index, candidate, anchor, useful, false, out var guessed);
         // 原来的代码在这里又判了一次已经判过的条件，编译器没有去掉走不到的一侧。写法照样要还原：不用条件带来的事实再证一次。
         if (outcome.Unreachable)
         {
             conditioned = false;
-            outcome = Prove(caller, facts, block, index, candidate, anchor, useful, none, none, out missing);
+            outcome = Prove(caller, facts, block, index, candidate, anchor, useful, false, out guessed);
         }
+        if (outcome.Body is not null || !guessed) return outcome;
+        var strict = Prove(caller, facts, block, index, candidate, anchor, useful, true, out _);
+        return Better(outcome, strict, "不对齐真假形参");
+    }
+
+    private Outcome Prove(Program caller, EntryFacts facts, ulong block, int index, Candidate candidate, Func<TracePoint, bool> anchor, Func<ManagedBody, bool>? useful, bool strict, out bool guessed)
+    {
+        var none = new Dictionary<int, LocalValue>();
+        var outcome = Prove(caller, facts, block, index, candidate, anchor, useful, none, none, strict, out var missing, out guessed);
         if (missing.Count == 0) return outcome;
         Dictionary<int, LocalValue> Supply(bool filled) => missing.Where(p => p.Value.Filled == filled).ToDictionary(p => p.Key, p => newLocal(p.Value.Type));
-        var retried = Prove(caller, facts, block, index, candidate, anchor, useful, Supply(false), Supply(true), out _);
+        var retried = Prove(caller, facts, block, index, candidate, anchor, useful, Supply(false), Supply(true), strict, out _, out var again);
+        guessed |= again;
         return Better(outcome, retried, "补上存储");
     }
 
@@ -992,7 +1012,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
     private bool conditioned = true;
 
     private Outcome Prove(Program caller, EntryFacts facts, ulong block, int index, Candidate candidate, Func<TracePoint, bool> anchor, Func<ManagedBody, bool>? useful,
-        IReadOnlyDictionary<int, LocalValue> outputs, IReadOnlyDictionary<int, LocalValue> inputs, out Dictionary<int, (TypeRef Type, bool Filled)> missing)
+        IReadOnlyDictionary<int, LocalValue> outputs, IReadOnlyDictionary<int, LocalValue> inputs, bool strict, out Dictionary<int, (TypeRef Type, bool Filled)> missing, out bool guessed)
     {
         missing = [];
         var terms = new TermTable(types) { Exact = candidate.Exact };
@@ -1003,7 +1023,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         var attempt = new Attempt
         {
             Terms = terms, Solver = solver, Interpreter = interpreter, Entry = entry, Caller = caller, Block = block, Index = index, Candidate = candidate,
-            Anchor = anchor, Outputs = outputs, Inputs = inputs,
+            Anchor = anchor, Outputs = outputs, Inputs = inputs, Strict = strict,
         };
         var clock = System.Diagnostics.Stopwatch.StartNew();
         var (discovered, exited, synthesized, validated) = (0L, 0L, 0L, 0L);
@@ -1015,7 +1035,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             Plans = notes.ToImmutableList(),
             Profile = $"发现 {discovered} 出口 {exited - discovered} 合成 {syntheses}/{synthesized} 复核 {validations}/{validated} ms",
         };
-        var outcomes = Discover(attempt, out var failure, out var failed);
+        var outcomes = Discover(attempt, out var failure, out var failed, out guessed);
         discovered = exited = clock.ElapsedMilliseconds;
         if (outcomes is null && outputs.Count + inputs.Count == 0) missing = MissingStorage(attempt, failed);
         if (outcomes is null) return Done(new(null, failure ?? "比对失败", 0, ""));
@@ -1066,7 +1086,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
                             notes.Add($"  替换为 {line}");
                     continue;
                 }
-                return Done(new(replaced, null, progress, form) { Decided = returning.Length < candidate.Template.ReturnPaths });
+                return Done(new(replaced, null, progress, form) { Decided = returning.Select(o => o.Path.Returned).Distinct().Count() < candidate.Template.ReturnPaths });
             }
         }
         if (outputs.Count + inputs.Count == 0) missing = MissingStorage(attempt, outcomes);
@@ -1874,29 +1894,36 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         var unchanged = new HashSet<ulong>(replaced.Blocks.Where(b => b.Address != attempt.Block && oldProgram.Blocks.TryGetValue(b.Address, out var old) && ReferenceEquals(old, b))
             .Select(b => b.Address));
         if (Introduced(oldProgram, newProgram, unchanged) is { } unfaithful) return unfaithful;
-        var solver = new Solver(attempt.Terms, types);
-        var interpreter = new Interpreter(types, solver, evidence) { Meter = attempt.Interpreter.Meter };
-        var validation = new Attempt
+        var failure = Compare(false, out var whole);
+        return failure is not null && whole && Compare(true, out _) is null ? null : failure;
+
+        string? Compare(bool expand, out bool whole)
         {
-            Terms = attempt.Terms, Solver = solver, Interpreter = interpreter, Entry = attempt.Entry, Caller = oldProgram, Block = attempt.Block,
-            Index = attempt.Index, Candidate = attempt.Candidate, Anchor = attempt.Anchor,
-        };
-        var oldSide = CallerSide(validation, oldProgram, false);
-        var newSide = CallerSide(validation, newProgram, false);
-        // 新方法体中构造由 newobj 完成，不需要合成的分配。
-        newSide.AllocationTarget = null;
-        newSide.Stop = null;
-        // 区域之前的语句没有改时，回到起点所在块的入口也是汇合点：两侧状态相同，就又从同一个起点走进区域，正是这里要证的。
-        // 否则循环里没有别的未改动的块时，两侧会一直绕下去。
-        var (before, after) = (oldProgram.Blocks[attempt.Block].Statements, newProgram.Blocks[attempt.Block].Statements);
-        var shared = after.Count >= attempt.Index && Enumerable.Range(0, attempt.Index).All(i => ReferenceEquals(before[i], after[i])) ? [.. unchanged, attempt.Block] : unchanged;
-        var path = new JointPath
-        {
-            A = WithUnchanged(oldSide, shared), B = WithUnchanged(newSide, shared), Phi = attempt.Entry.Phi,
-        };
-        var joint = new Joint(interpreter, templates, JointMode.Validation) { PathBudget = 512, Exact = attempt.Candidate.Exact, ReadOnly = ReadOnly };
-        var outcomes = joint.Run(path, true);
-        return outcomes.FirstOrDefault(o => !o.Success)?.Failure;
+            var solver = new Solver(attempt.Terms, types);
+            var interpreter = new Interpreter(types, solver, evidence) { Meter = attempt.Interpreter.Meter };
+            var validation = new Attempt
+            {
+                Terms = attempt.Terms, Solver = solver, Interpreter = interpreter, Entry = attempt.Entry, Caller = oldProgram, Block = attempt.Block,
+                Index = attempt.Index, Candidate = attempt.Candidate, Anchor = attempt.Anchor,
+            };
+            var oldSide = CallerSide(validation, oldProgram, false);
+            var newSide = CallerSide(validation, newProgram, false);
+            // 新方法体中构造由 newobj 完成，不需要合成的分配。
+            newSide.AllocationTarget = null;
+            newSide.Stop = null;
+            // 区域之前的语句没有改时，回到起点所在块的入口也是汇合点：两侧状态相同，就又从同一个起点走进区域，正是这里要证的。
+            // 否则循环里没有别的未改动的块时，两侧会一直绕下去。
+            var (before, after) = (oldProgram.Blocks[attempt.Block].Statements, newProgram.Blocks[attempt.Block].Statements);
+            var shared = after.Count >= attempt.Index && Enumerable.Range(0, attempt.Index).All(i => ReferenceEquals(before[i], after[i])) ? [.. unchanged, attempt.Block] : unchanged;
+            var path = new JointPath
+            {
+                A = WithUnchanged(oldSide, shared), B = WithUnchanged(newSide, shared), Phi = attempt.Entry.Phi,
+            };
+            var joint = new Joint(interpreter, templates, JointMode.Validation) { PathBudget = 512, Exact = attempt.Candidate.Exact, Expand = expand, ReadOnly = ReadOnly };
+            var outcomes = joint.Run(path, true);
+            whole = joint.Whole;
+            return outcomes.FirstOrDefault(o => !o.Success)?.Failure;
+        }
     }
 
     /// <summary>
