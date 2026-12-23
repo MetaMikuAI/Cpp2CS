@@ -221,6 +221,16 @@ internal static class FrameModelChecks
         check.True(!Read(Below(16)).Unobserved(8, 8), "帧地址减变量：可能读到基址下方的槽");
         check.True(Model(new Effects(_ => ArgumentUse.None, 0), new Store(0, new Use(Temp(11), 64), Below(-8))).Escaped(-32, 8), "帧地址减变量存进内存：基址下方的槽也逃逸");
         check.True(!Rewritten(new Store(4, other, new Binary(BinOp.Sub, new FrameAddress(-8), new FrameAddress(-16), 64))), "反例：两个帧地址相减是距离，不是地址");
+        Expr Backwards(long root) => new Binary(BinOp.Add, new FrameAddress(root), new Binary(BinOp.Shl, new Binary(BinOp.Sub, Expr.C(0, 64), index, 64), Expr.C(3, 64), 64), 64);
+        check.True(Rewritten(Byte(Backwards(-8))), "帧地址加负下标：可能改写基址下方的槽");
+        // 从位置不定的地址读出 64 位：可能取走槽里存着的帧地址，之后经它写入看不到。
+        FrameModel Fetched(Expr address) => Model(new Effects(_ => ArgumentUse.None, 0), new Store(0, new FrameAddress(-32), new FrameAddress(-64)), new Define(4, Temp(16), new Load(address, 64)));
+        check.True(Fetched(Below(-8)).Escaped(-64, 8), "帧地址减变量：读出的值可能是槽里存着的帧地址，那里从此逃逸");
+        check.True(!Fetched(new FrameAddress(-16)).Escaped(-64, 8), "反例：从别的固定槽读出，存着的帧地址不逃逸");
+        // SP 以帧地址为基址而位置不定：调用要取的栈实参可能就在固定槽里。输入已经列全的调用不再带着 SP。
+        FrameModel Called(Expr? pointer) => Model(new Effects(_ => ArgumentUse.None, 0), new Define(0, Temp(17), Below(-32)), new Store(4, new FrameAddress(-32), other), new Call(8, CallKind.Direct, Expr.C(0x1000, 64)) { StackPointer = pointer });
+        check.True(!Called(new Use(Temp(17), 64)).Unobserved(-32, 8), "位置不定的 SP：调用可能从固定槽里取走实参");
+        check.True(Called(null).Unobserved(-32, 8), "反例：输入已经列全的调用不再从栈上取实参");
         // 带下标或窄的读取会把槽里的地址读走，之后不再追踪。
         FrameModel Taken(Expr address, int width) => Model(new Effects(_ => ArgumentUse.None, 0), new Store(0, new FrameAddress(-32), new FrameAddress(8)), new Define(4, Temp(13, width), new Load(address, width)));
         check.True(Taken(new Binary(BinOp.Add, new FrameAddress(-48), index, 64), 64).Escaped(8, 8) && Taken(new FrameAddress(-32), 32).Escaped(8, 8), "带下标的读取、窄读取读到存有地址的槽：地址逃逸");

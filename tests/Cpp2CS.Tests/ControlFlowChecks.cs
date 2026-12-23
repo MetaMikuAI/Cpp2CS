@@ -277,6 +277,8 @@ internal static class ControlFlowChecks
         var r0 = new Variable(Storage.Gpr(0), 0);
         var r1 = new Variable(Storage.Gpr(1), 0);
         var r2 = new Variable(Storage.Gpr(2), 0);
+        // 前驱里的分支另用一个条件：与入口相同的话，它在前驱里本来就恒真，会被折掉。
+        var r3 = new Variable(Storage.Gpr(3), 0);
 
         var entry = new Block(0) { End = 0x10 };
         entry.Statements.Add(new Branch(0, new Compare(Cond.Eq, new Use(r2, 64), Expr.C(0, 64)), 0x10, 0x20));
@@ -284,13 +286,13 @@ internal static class ControlFlowChecks
         p0.Statements.AddRange([
             new Define(0x10, t1, new Use(r0, 64)),
             new Define(0x14, t3, new Use(r0, 64)),
-            new Branch(0x18, new Compare(Cond.Eq, new Use(r2, 64), Expr.C(0, 64)), 0x40, 0x50),
+            new Branch(0x18, new Compare(Cond.Eq, new Use(r3, 64), Expr.C(0, 64)), 0x40, 0x50),
         ]);
         var p1 = new Block(0x20) { End = 0x30 };
         p1.Statements.AddRange([
             new Define(0x20, t2, new Use(r1, 64)),
             new Define(0x24, t4, new Use(r1, 64)),
-            new Branch(0x28, new Compare(Cond.Eq, new Use(r2, 64), Expr.C(0, 64)), 0x40, 0x50),
+            new Branch(0x28, new Compare(Cond.Eq, new Use(r3, 64), Expr.C(0, 64)), 0x40, 0x50),
         ]);
         var mergeA = new Block(0x40) { End = 0x50 };
         mergeA.Statements.AddRange([
