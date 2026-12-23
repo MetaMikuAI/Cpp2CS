@@ -84,6 +84,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             cellTypes = [];
             var evidence = new Dictionary<Cell, HashSet<TypeRef>>();
             var pointerCells = new HashSet<Cell>();
+            var partial = new HashSet<Cell>();
             void Note(Sym pointer, TypeRef? type)
             {
                 if (type is null) return;
@@ -125,11 +126,15 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                     var position = call.ArgumentIndex(value.Pieces[0].Register);
                     if (position >= 0 && SymTable.Resolve(operands[1 + position]) is LocalSym local
                         && memory.Find(local.Space, local.Offset, 1) is { Promoted: false } target && target.Start == local.Offset)
+                    {
                         pointerCells.Add(target);
+                        // 指针的元素比这个单元大：单元只是它的开头一段。
+                        if (((PointerRef)value.Type).Element is DefinitionRef { Definition.IsValueType: true } pointee && types.Size(pointee) > target.Size) partial.Add(target);
+                    }
                 }
             }
             foreach (var (noted, set) in evidence)
-                cellTypes[noted] = set.Count == 1 && set.First() is var t && (ManagedTypes.IsReferenceType(t) ? 8 : types.Size(t)) is var size && size >= noted.Size
+                cellTypes[noted] = (!pointerCells.Contains(noted) || Whole(noted)) && set.Count == 1 && set.First() is var t && (ManagedTypes.IsReferenceType(t) ? 8 : types.Size(t)) is var size && size >= noted.Size
                     && !memory.Cells.Any(c => c != noted && c.Space == noted.Space && c.Start < noted.Start + size && noted.Start < c.End) ? t : null;
             bool ScalarBits(Sym value) => value is ConstSym || TypeOf(value) is { } type
                 && types.Kind(type) is TypeKind.Int or TypeKind.Bool or TypeKind.Float or TypeKind.Double
@@ -137,8 +142,9 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                 || value is ConcatSym concat && concat.Parts.All(ScalarBits);
             var dominators = Cpp2CS.Machine.Ssa.Dominators.Compute(values.Function);
             // 指针不带大小：被调方访问多宽，这边看不见，指针的元素多大也说明不了（int* 可以指着两个 int）。紧挨着还有别的单元时，它可能是
-            // 同一块缓冲区里的下一个元素，分开成两个局部就丢了写入。只有紧挨着的是寄存器保存区，或者什么也没有时才说得清。
-            bool Whole(Cell target) => !memory.Cells.Any(c => c.Space == target.Space && c.Start == target.End && !c.Saves);
+            // 同一块缓冲区里的下一个元素，分开成两个局部就丢了写入；中间隔着对齐留出的空隙也一样。只有后面是寄存器保存区，或者什么也没有时才说得清。
+            bool Whole(Cell target) => !partial.Contains(target)
+                && !memory.Cells.Any(c => c.Space == target.Space && c.Start >= target.End && c.Start <= ((target.End + 7) & ~7L) && !c.Saves);
             // 原生指针传递的标量栈槽保留共同存储；完整初始化后的部分访问按位处理。
             foreach (var target in pointerCells.Where(c => !evidence.ContainsKey(c) && c.Size is 1 or 2 or 4 or 8 && Whole(c)))
             {

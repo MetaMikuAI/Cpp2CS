@@ -132,12 +132,13 @@ internal sealed partial class CilBodyWriter
                 if (cast is not null) il.Emit(OpCodes.Call, MethodReference(cast));
                 break;
             case PointerOffsetValue pointer when UnsafeMethods.Offset(types, pointer) is var (offsetMethod, amount):
-                ValueFor(pointer.Pointer, pointer.Pointer.Type);
+                // 偏移要加在原来的位置上：只读字段复制到临时局部再加，指到的是局部旁边的内存。
+                ValueFor(pointer.Pointer, pointer.Pointer.Type, copyReadonly: false);
                 Value(amount); if (amount.Width == 64) il.Emit(OpCodes.Conv_I);
                 il.Emit(OpCodes.Call, MethodReference(offsetMethod));
                 break;
             case PointerOffsetValue pointer:
-                ValueFor(pointer.Pointer, pointer.Pointer.Type is ByRefRef || ManagedTypes.IsNativePointer(pointer.Pointer.Type) ? pointer.Pointer.Type : pointer.Type);
+                ValueFor(pointer.Pointer, pointer.Pointer.Type is ByRefRef || ManagedTypes.IsNativePointer(pointer.Pointer.Type) ? pointer.Pointer.Type : pointer.Type, copyReadonly: false);
                 Value(pointer.Offset); il.Emit(OpCodes.Conv_I); il.Emit(OpCodes.Add);
                 if (pointer.Pointer.Type is ByRefRef && ManagedTypes.IsNativePointer(pointer.Type)) il.Emit(OpCodes.Conv_U);
                 break;

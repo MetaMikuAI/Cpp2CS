@@ -13,9 +13,9 @@ internal sealed partial class BodyBuilder
 {
     /// <summary>
     /// 函数里对各数组长度的使用。Checks：对哪些下标做过越界检查（检查所在的块与次序）；Compared：长度还参与别的比较的数组，
-    /// 循环里省去的检查就由那些比较保证。数组按从哪里读出来的认：同一个字段读两次，比较和访问可以各用一次。
+    /// 循环里省去的检查就由那些比较保证。数组按从哪里读出来的认：同一个字段读两次，比较和访问可以各用一次。Arrays：取过长度的各次读取。
     /// </summary>
-    private sealed record LengthUses(IReadOnlyDictionary<string, List<(Sym Index, Block Block, int At)>> Checks, IReadOnlySet<string> Compared, Dominators Order);
+    private sealed record LengthUses(IReadOnlyDictionary<string, List<(Sym Index, Block Block, int At)>> Checks, IReadOnlySet<string> Compared, IReadOnlyDictionary<string, HashSet<Sym>> Arrays, Dominators Order);
 
     private LengthUses? lengthUses;
 
@@ -39,7 +39,11 @@ internal sealed partial class BodyBuilder
         var checks = uses.Checks.GetValueOrDefault(array) ?? [];
         if (reference)
         {
-            if (Divided(index, array) || checks.Where(c => Reached(c.Block, c.At)).Select(c => c.Index).Concat(Passed(array, here, uses.Order)).Any(known => Covers(known, index, array))) return null;
+            // 只看地址分不出隔着调用读了两次同一个字段：两次可以是不同的数组，对前一个的检查说明不了后一个。
+            if (uses.Arrays.TryGetValue(array, out var read) && read.Any(a => a != SymTable.Resolve(location.Base!))) return (null, index);
+            // 源码里写的就是 ref a[i] 时，原生和它一样检查；由别的条件推出在界内的，不能多出元素类型的核对。
+            if (checks.Where(c => Reached(c.Block, c.At)).Any(c => Covers(c.Index, index, array))
+                || Exact(element) && (Divided(index, array) || Passed(array, here, uses.Order).Any(known => Covers(known, index, array)))) return null;
         }
         // 下标由这个数组自己的长度算出来（a[a.Length - 1]、a[h % a.Length]）时，检查已经化简成别的条件，或者根本不用检查。
         else if (uses.Compared.Contains(array) || Measures(index, array, []) || checks.Any(c => Covers(c.Index, index, array))) return null;
@@ -79,10 +83,10 @@ internal sealed partial class BodyBuilder
         return LinearForm.Of(values.Syms, index) is { Terms: [(var length, 1)], Constant: var back } && Measured(length) == array && (long)back < 0 && (ulong)-(long)back <= upper.Value + 1;
     }
 
-    /// <summary>除以这个数组的长度得到的余数总在界内；长度为零时除法先抛异常。</summary>
+    /// <summary>按无符号除以这个数组的长度，余数总在界内；长度为零时除法先抛异常。有符号的余数可以是负数。</summary>
     private bool Divided(Sym index, string array) => TypeOracle.ArrayIndex(values.Syms, index) switch
     {
-        OpSym { Op: { Kind: OperatorKind.Binary, Binary: BinOp.URem or BinOp.SRem }, Args: [_, var divisor] } => Measured(divisor) == array,
+        OpSym { Op: { Kind: OperatorKind.Binary, Binary: BinOp.URem }, Args: [_, var divisor] } => Measured(divisor) == array,
         _ => false,
     };
 
@@ -176,12 +180,14 @@ internal sealed partial class BodyBuilder
         var checks = new Dictionary<string, List<(Sym, Block, int)>>();
         var compared = new HashSet<string>();
         var visited = new HashSet<(Sym, bool)>();
+        var (arrays, collected) = (new Dictionary<string, HashSet<Sym>>(), new HashSet<Sym>());
         foreach (var block in analysis.Function.Blocks)
             for (var i = 0; i < block.Statements.Count; i++)
             {
                 var statement = block.Statements[i];
                 if (statement is Define or Phi) continue;
                 var operands = values.Operands(statement);
+                foreach (var operand in operands) Collect(operand);
                 if (statement is Call call && Tested(call, operands) is var (position, array))
                 {
                     if (!checks.TryGetValue(array, out var known)) checks[array] = known = [];
@@ -190,7 +196,19 @@ internal sealed partial class BodyBuilder
                 // 说不清检查的是哪个数组的长度时，里面出现的各个长度都按参与过比较算。
                 else foreach (var operand in operands) Visit(operand, statement is Call { Op.Kind: OpKind.BoundsCheck });
             }
-        return new(checks, compared, Dominators.Compute(analysis.Function));
+        return new(checks, compared, arrays, Dominators.Compute(analysis.Function));
+
+        void Collect(Sym value)
+        {
+            value = SymTable.Resolve(value);
+            if (!collected.Add(value)) return;
+            if (value is ReadSym length && oracle.Locate(length.Address, length.Width) is { Kind: LocationKind.Length, Base: { } measured })
+            {
+                if (!arrays.TryGetValue(Origin(measured), out var known)) arrays[Origin(measured)] = known = [];
+                known.Add(SymTable.Resolve(measured));
+            }
+            foreach (var part in value is ReadSym read ? [read.Address] : Parts(value)) Collect(part);
+        }
 
         (Sym Index, string Array)? Tested(Call call, IReadOnlyList<Sym> operands) => call.Op switch
         {

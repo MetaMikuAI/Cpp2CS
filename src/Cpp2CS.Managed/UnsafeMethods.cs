@@ -12,7 +12,7 @@ public static class UnsafeMethods
 
     /// <summary>引用加整数（内联还原出来的式子是普通加法）与引用偏移是同一件事；不是这样的加法时为 null。</summary>
     public static PointerOffsetValue? Sum(ManagedValue value) =>
-        value is BinaryValue { Op: BinOp.Add, Left.Type: ByRefRef, Right: { Type: not ByRefRef, Width: 64 } } sum ? new PointerOffsetValue(sum.Left, sum.Right) : null;
+        value is BinaryValue { Op: BinOp.Add, Type: ByRefRef, Left.Type: ByRefRef, Right: { Type: not ByRefRef, Width: 64 } } sum ? new PointerOffsetValue(sum.Left, sum.Right) : null;
 
     /// <summary>引用加偏移要调用的方法与它的第二个实参；不是引用、或核心库里没有这样的方法时为 null。</summary>
     public static (MethodRef Method, ManagedValue Amount)? Offset(ManagedTypes types, PointerOffsetValue value)
@@ -56,7 +56,8 @@ public static class UnsafeMethods
     /// </summary>
     public static bool Reaches(ManagedTypes types, TypeDef caller, TypeRef element) =>
         ArrayData(types, element) is var (data, cast) && Find(types, "Add", types.Int32, element) is { } add
-        && new[] { data, cast, add }.All(m => m is null || Usable(types, caller, m));
+        && types.Corlib("System.IntPtr") is { } native && Find(types, "AddByteOffset", native, element) is { } bytes
+        && new[] { data, cast, add, bytes }.All(m => m is null || Usable(types, caller, m));
 
     public static bool Usable(ManagedTypes types, TypeDef caller, MethodRef method) => method.Method.Owner != caller && ManagedAccess.Method(types, caller, method, null);
 }
