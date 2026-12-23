@@ -474,6 +474,9 @@ internal sealed partial class World
     public static bool Compared(ulong address) =>
         address - RuntimeBase < RuntimeSize || address - HeapBase < HeapSize;
 
+    /// <summary>落在运行时区、又还没有分配出去的地址。</summary>
+    public bool Unsynthesized(ulong address, int size) => address - RuntimeBase < RuntimeSize && address + (ulong)size > top;
+
     /// <summary>比较时的初始值：Runtime 区取合成内容，Heap 区为 0。</summary>
     public byte Initial(ulong address) => address - RuntimeBase < (ulong)runtime.Length ? runtime[address - RuntimeBase] : (byte)0;
 

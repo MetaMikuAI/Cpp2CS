@@ -5,7 +5,7 @@ internal enum ContractIntrinsic
     None, RunClassConstructor, StringLength, UnsafeMember, CompareExchangeReference,
     ReferenceOrContainsReferences, SingleToInt32Bits, DoubleToInt64Bits, Int32BitsToSingle, Int64BitsToDouble,
     AbsSingle, Abs, Sqrt, Floor, Ceiling, Truncate, Round,
-    ReferenceValue, ReferenceCreate, ArrayData, StringData,
+    ReferenceValue, ReferenceCreate, ArrayData, StringData, SpanData,
 }
 
 /// <summary>两侧只共享契约的适用范围，计算分别由 CIL 解释器和原生机器码完成。</summary>
@@ -22,6 +22,7 @@ internal static class ContractIntrinsics
         // 首元素的引用。接收者为空时抛空引用，数组没有元素时仍给出它后面的地址。
         { Owner.FullName: "System.Array", IsStatic: false, Name: "GetRawSzArrayData", Parameters.Count: 0 } => ContractIntrinsic.ArrayData,
         { Owner.FullName: "System.String", IsStatic: false, Name: "GetRawStringData", Parameters.Count: 0 } => ContractIntrinsic.StringData,
+        { Owner.FullName: "System.Runtime.InteropServices.MemoryMarshal", IsStatic: true, Name: "GetReference", Parameters: [{ Type: DefinitionRef { Definition: { Namespace: "System", Name: "Span`1" or "ReadOnlySpan`1" or "Span" or "ReadOnlySpan" } } }] } => ContractIntrinsic.SpanData,
         { Owner.FullName: "System.Threading.Interlocked", IsStatic: true, Name: "CompareExchange", GenericParameters.Count: 1, Parameters.Count: 3 }
             when callee.MethodArguments is [var type] && types.Kind(type) == TypeKind.Reference => ContractIntrinsic.CompareExchangeReference,
         // 编译器内建：库里的方法体只抛 NotSupportedException，编译时直接换成取出里面的引用。

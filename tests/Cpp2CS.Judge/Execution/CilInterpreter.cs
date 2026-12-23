@@ -168,6 +168,8 @@ internal sealed class CilSide(World world) : Side(world)
     public override void Read(ulong address, Span<byte> bytes)
     {
         CheckBlock(address, bytes.Length);
+        // 类型、方法名等运行时数据用到才合成：这里还没有内容的地方，后执行的机器码可能已经读到别的东西。
+        if (World.Unsynthesized(address, bytes.Length)) throw new Unsupported("CIL 侧读取了运行时区里还没有内容的地址");
         for (var i = 0; i < bytes.Length; i++)
         {
             var a = address + (ulong)i;
@@ -1062,6 +1064,10 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                 return StackValue.O(NotNull(values[0]) + RuntimeLayout.ArrayData);
             case ContractIntrinsic.StringData:
                 return StackValue.O(NotNull(values[0]) + RuntimeLayout.StringChars);
+            case ContractIntrinsic.SpanData:
+                var span = (DefinitionRef)callee.Concrete(callee.Method.Parameters[0].Type);
+                var pointer = new FieldRef(span.Definition.Fields.Single(f => f is { IsStatic: false, Name: "_pointer" }), span);
+                return StackValue.O(BitConverter.ToUInt64(values[0].Data!, side.World.FieldOffset(pointer) - RuntimeLayout.ObjectHeaderSize));
             case ContractIntrinsic.ReferenceValue:
                 return ReadValue(side, callee.Concrete(callee.Method.ReturnType), values[0].Bits);
             case ContractIntrinsic.ReferenceCreate:

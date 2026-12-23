@@ -154,6 +154,8 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
                 il.Emit(OpCodes.Ret);
             });
             var entry = facts.Registrations.Entries.First(e => e.Method == get && e.Address != 0).Address;
+            Right(Forward(get), "取 Span 首元素的引用", entry, contracts: true);
+            Wrong(Forward(get, PlusOne), "取 Span 首元素的引用写错地址", entry, contracts: true);
             Right(Get(false), "ByReference.Value", entry);
             Wrong(Get(true), "ByReference.Value 的结果写错", entry);
         }
@@ -808,6 +810,20 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
             il.Emit(operation);
             il.Emit(OpCodes.Ret);
         });
+        // 越过合成内容去读：另一侧那里可能已经合成了类型名、方法名，读到零也不能当真。
+        var beyond = judge.Run(new UnitBody(add, (_, il) =>
+        {
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldc_I4, 0x100000);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Ldind_U1);
+            il.Emit(OpCodes.Pop);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Ret);
+        }), entry: entry.Address);
+        checks.True(beyond.Verdict == ExecutionVerdict.NotCheckable, $"读还没有合成的运行时区，应当不下结论：{beyond.Verdict.Label()} {beyond.Matches}/{beyond.TotalCases}");
         Right(Offset(null, OpCodes.Add), "引用加 int32", entry.Address);
         Right(Offset(OpCodes.Conv_I, OpCodes.Add), "引用加 native int", entry.Address);
         Wrong(Offset(OpCodes.Conv_U, OpCodes.Add), "偏移按无符号扩展", entry.Address);
