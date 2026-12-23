@@ -57,7 +57,7 @@ internal static class IdiomPipeline
         new("exception.stack", s => ExceptionStackValues.Run(s.function) | ExceptionStackValues.SelectedSlots(s.function, s.owner.CallEffects, s.Fresh)),
         Do("readonly.data", s => s.ReadOnlyData()),
         new("phi.address-loads", s => AddressPhiLoads.Run(s.function, s.Fresh, s.facts.RuntimeLayout, s.ReceiverTypes())),
-        new("allocations.merged", s => MergedAllocationNormalizer.Run(s.function, s.facts)),
+        new("allocations.merged", s => MergedAllocationNormalizer.Run(s.function)),
         new("select.address-loads", s => SelectedAddressLoads.Run(s.function, s.ReceiverTypes())),
         new("division.constant", s => ConstantDivisionNormalizer.Run(s.function)),
         new("phi.flags", s => s.FlagPhiConditions()),
