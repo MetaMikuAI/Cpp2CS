@@ -246,17 +246,38 @@ internal static class InternalCallAndHelperChecks
             Attributes = MethodAttributes.Public | MethodAttributes.Static,
             ImplAttributes = MethodImplAttributes.InternalCall, Slot = -1, Address = 0x130,
         };
-        owner.Methods = [first, indirect, known, twoTargets];
+        // 第二个内部调用的实现体先做别的事，再尾跳到第三个的实现体。
+        var working = new MethodDef
+        {
+            Index = 4, Owner = owner, Name = "Working", Token = 0x06000005,
+            Attributes = MethodAttributes.Public | MethodAttributes.Static,
+            ImplAttributes = MethodImplAttributes.InternalCall, Slot = -1, Address = 0x140,
+        };
+        var shared = new MethodDef
+        {
+            Index = 5, Owner = owner, Name = "Shared", Token = 0x06000006,
+            Attributes = MethodAttributes.Public | MethodAttributes.Static,
+            ImplAttributes = MethodImplAttributes.InternalCall, Slot = -1, Address = 0x150,
+        };
+        // 实现是一条跳到别的函数中间的跳板。
+        var inside = new MethodDef
+        {
+            Index = 6, Owner = owner, Name = "Inside", Token = 0x06000007,
+            Attributes = MethodAttributes.Public | MethodAttributes.Static,
+            ImplAttributes = MethodImplAttributes.InternalCall, Slot = -1, Address = 0x160,
+        };
+        owner.Methods = [first, indirect, known, twoTargets, working, shared, inside];
         var model = new ProgramModel
         {
-            Image = MinimalImage(), MetadataVersion = 31, Assemblies = [], Types = [owner], Methods = [first, indirect, known, twoTargets],
+            Image = MinimalImage(), MetadataVersion = 31, Assemblies = [], Types = [owner], Methods = [first, indirect, known, twoTargets, working, shared, inside],
             Fields = [], RuntimeTypes = [], MethodSpecs = [], FieldRefs = [], StringLiterals = [],
             Code = new Dictionary<ulong, IReadOnlyList<CodeOwner>>(),
         };
         CodeFunction Function(ulong start, ulong size) => new(start, start + size, CodeRegion.Managed, BoundaryEvidence.EhFrame);
         var map = new StubCodeMap(null, null,
             Function(0x100, 0x10), Function(0x110, 0x10), Function(0x120, 0x10), Function(0x130, 0x10),
-            Function(0x200, 0x10), Function(0x300, 0x10), Function(0x400, 0x04),
+            Function(0x140, 0x10), Function(0x150, 0x10), Function(0x160, 0x10), Function(0x840, 0x04),
+            Function(0x200, 0x04), Function(0x300, 0x10), Function(0x400, 0x04), Function(0x800, 0x08), Function(0x820, 0x08),
             Function(0x600, 0x08), Function(0x700, 0x08), Function(0x710, 0x08),
             Function(0x900, 0x04), Function(0x910, 0x08));
         var scan = new StubScan(map,
@@ -266,7 +287,11 @@ internal static class InternalCallAndHelperChecks
                 [0x110] = [new CodeRef(0x114, 0x500, RefKind.Call, 0)],
                 [0x120] = [new CodeRef(0x124, 0x600, RefKind.Call, 0)],
                 [0x130] = [new CodeRef(0x134, 0x700, RefKind.Call, 0), new CodeRef(0x138, 0x710, RefKind.Call, 0)],
-                [0x200] = [new CodeRef(0x204, 0x300, RefKind.TailCall, 0)],
+                [0x140] = [new CodeRef(0x144, 0x800, RefKind.Call, 0)],
+                [0x150] = [new CodeRef(0x154, 0x820, RefKind.Call, 0)],
+                [0x160] = [new CodeRef(0x164, 0x840, RefKind.Call, 0)],
+                [0x200] = [new CodeRef(0x200, 0x300, RefKind.TailCall, 0)],
+                [0x800] = [new CodeRef(0x804, 0x820, RefKind.TailCall, 0)],
                 [0x400] = [new CodeRef(0x400, 0x200, RefKind.TailCall, 0)],
                 [0x900] = [new CodeRef(0x900, 0x910, RefKind.TailCall, 0)],
             },
@@ -276,7 +301,10 @@ internal static class InternalCallAndHelperChecks
             });
         var machine = new StubMachine(new Dictionary<ulong, Stmt[]>
         {
-            [0x204] = [new Jump(0x204, 0x300)],
+            [0x200] = [new Jump(0x200, 0x300)],
+            [0x800] = [new Assign(0x800, Storage.Gpr(0), new Binary(BinOp.Add, new Read(Storage.Gpr(0), 64), Expr.C(1, 64), 64))],
+            [0x804] = [new Jump(0x804, 0x820)],
+            [0x840] = [new Jump(0x840, 0x824)],
             [0x400] = [new Jump(0x400, 0x200)],
             [0x900] = [new Jump(0x900, 0x910)],
         });
@@ -299,6 +327,9 @@ internal static class InternalCallAndHelperChecks
             "InternalCall 包装的直接目标与跳转链都映射到对应方法");
         check.True(built.At(0x400).SequenceEqual([first]) && built.Contains(0x400),
             "纯跳转跳板把目标方法映射传播到 Methods 并进入 Blocked");
+        check.True(built.At(0x800).SequenceEqual([working]) && built.At(0x820).SequenceEqual([shared]),
+            "实现体做过别的事再尾跳到的函数只是它自己那个内部调用的实现");
+        check.True(built.At(0x840).SequenceEqual([inside]) && built.At(0x824).Length == 0, "跳板跳到函数中间时不再往下传");
         check.True(!built.Contains(0x110) && built.At(0x110).Length == 0, "惰性解析的间接调用包装不算内部调用实现");
         check.True(!built.Contains(0x120) && !built.Contains(0x600), "目标已有登记身份时不映射为内部调用实现");
         check.True(!built.Contains(0x130) && !built.Contains(0x700) && !built.Contains(0x710), "包装调用多个未知目标时不映射");

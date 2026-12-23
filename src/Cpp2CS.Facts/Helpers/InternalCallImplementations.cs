@@ -4,7 +4,8 @@ namespace Cpp2CS.Facts;
 
 /// <summary>
 /// 内部调用实现地址表：元数据标记 InternalCall 的方法，其入口包装直接调用或跳转到的、
-/// 不是已知调用身份的目标，连同从目标起只经跳转到达的函数；以及沿只有一条跳转的跳板能走到这些地址的入口。
+/// 不是已知调用身份的目标，连同从目标起沿只有一条跳转的跳板到达的函数；以及沿这样的跳板能走到这些地址的入口。
+/// 实现体做过别的事再尾跳到的函数不算：它们是另一个函数，常常正是另一个内部调用的实现（取偶舍入的实现先加减一半，再跳到向下取整的实现）。
 /// 在恢复开始前建好并冻结。
 /// </summary>
 public sealed class InternalCallImplementations
@@ -65,8 +66,8 @@ public sealed class InternalCallImplementations
                 if (KnownIdentity(address)) continue;
                 if (!implementationMethods.TryGetValue(address, out var set)) implementationMethods[address] = set = [];
                 foreach (var method in methods) set.Add(method);
-                foreach (var next in JumpTargets(address, code, scan, machine))
-                    pending.Enqueue(next);
+                if (code.At(address) is { } function && function.Start == address && TrySingleJump(function, machine, out var next)
+                    && code.At(next)?.Start == next) pending.Enqueue(next);
             }
         }
 
@@ -101,21 +102,6 @@ public sealed class InternalCallImplementations
         var frozenMethods = methodsByAddress.ToDictionary(
             p => p.Key, p => p.Value.OrderBy(m => m.Index).ToArray());
         return new(frozenMethods, blocked);
-    }
-
-    private static IEnumerable<ulong> JumpTargets(ulong address, ICodeMap code, ICodeScan scan, IMachine machine)
-    {
-        var index = code.EntryIndex(address);
-        if (index < 0) yield break;
-        foreach (var reference in scan.Of(index).ToArray())
-        {
-            if (reference.Kind != RefKind.TailCall) continue;
-            var statements = new List<Stmt>();
-            if (machine.Lift(reference.Site, statements) == 0) continue;
-            if (statements.Any(s => s is Jump jump && jump.Address == reference.Site && jump.Target == reference.Target)
-                && code.At(reference.Target) is { } target && target.Start == reference.Target)
-                yield return reference.Target;
-        }
     }
 
     internal static bool TrySingleJump(CodeFunction function, IMachine machine, out ulong target)
