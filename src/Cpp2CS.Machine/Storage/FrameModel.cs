@@ -774,13 +774,13 @@ public sealed class FrameModel
     };
 
     /// <summary>从 root 起按下标写入的数组止于哪里；上界未知时为 null。</summary>
-    private long? IndexEnd(Expr address, long root) => IndexCeiling(address, 0) is { } end && end > root ? end : null;
+    internal long? IndexEnd(Expr address, long root) => IndexCeiling(address, 0) is { } end && end > root ? end : null;
 
     /// <summary>
     /// 从 root 起按下标读取的数组止于哪里。漏看一次读取会删掉还有用的写入，所以只认“数组后面紧跟着自己的计数”这一种形状：
     /// 元素和步长都是 8 字节，读的是最后压进去的那一个，计数槽之前正好是整数个元素，并且 <see cref="IsCounter"/> 成立。
     /// </summary>
-    private long? ReadEnd(Load load, long root)
+    internal long? ReadEnd(Load load, long root)
     {
         if (Counted(load.Address) is not var (at, end)) return null;
         // 数组从计数为 0 时压栈写入的地方开始，读取的下标是计数减一；压栈之后没有重读计数时，下标就是压栈前的计数。

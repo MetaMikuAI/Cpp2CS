@@ -34,6 +34,12 @@ internal sealed class MemoryPromotion
 {
     private sealed record Access(LocalSpace Space, long Offset, int Size, string? Escape);
 
+    /// <summary>地址可能指向的一处局部内存。Above、Below 表示还加了变量下标或在回路里移动：从 Offset 起向上、向下到所在空间的尽头都可能被访问。</summary>
+    private readonly record struct Place(LocalSpace Space, long Offset, bool Above, bool Below)
+    {
+        public bool Open => Above || Below;
+    }
+
     /// <summary>调用经指针的一次效果：Argument 为指针在 Arguments 中的位置（栈实参为 -1）。</summary>
     private sealed record Effect(int Argument, int Value, int ValueWidth, int ValueBit, LocalSpace Space, long Offset, int Size, MemoryAccess Access);
 
@@ -48,6 +54,11 @@ internal sealed class MemoryPromotion
     private readonly Dictionary<(Call, int ValueIndex), (LocalSpace Space, long Offset, int Size)> resolvedStackPointers = [];
     private readonly HashSet<Store> coveredPointerStores = new(ReferenceEqualityComparer.Instance);
     private readonly List<Access> accesses = [];
+    private readonly List<(Place Place, long? End, int Size, string Reason)> openAccesses = [];
+    private Machine.Storage.FrameModel? frame;
+    private readonly Dictionary<Variable, Phi> phis = [];
+    /// <summary>可能持有局部地址的变量；展开地址时只沿着它们走。</summary>
+    private readonly HashSet<Variable> pointing = [];
 
     private MemoryPromotion(MachineFunction function, MachineSignature signature, Func<Call, CallShape> shapes, IManagedAbi abi)
     {
@@ -143,6 +154,7 @@ internal sealed class MemoryPromotion
     {
         definitions.Clear();
         callResults.Clear();
+        phis.Clear();
         foreach (var block in function.Blocks)
             foreach (var statement in block.Statements)
             {
@@ -155,7 +167,20 @@ internal sealed class MemoryPromotion
                     && resIdx < call.Defines.Length
                     && call.ArgumentIndex(retBuffer.Pieces[0].Register) is >= 0 and var argIdx)
                     callResults[call.Defines[resIdx]] = call.Arguments[argIdx];
+                if (statement is Phi phi) phis[phi.Target] = phi;
             }
+
+        pointing.Clear();
+        for (var changed = true; changed;)
+        {
+            changed = false;
+            foreach (var (variable, value) in definitions)
+                if (!pointing.Contains(variable) && Points(value)) changed |= pointing.Add(variable);
+            foreach (var (variable, value) in callResults)
+                if (!pointing.Contains(variable) && Points(value)) changed |= pointing.Add(variable);
+            foreach (var phi in phis.Values)
+                if (!pointing.Contains(phi.Target) && phi.Sources.Any(v => v is not null && Points(new Use(v, v.Width)))) changed |= pointing.Add(phi.Target);
+        }
     }
 
     private bool PrivateSlot(long offset, int size) => offset <= -size
@@ -315,10 +340,17 @@ internal sealed class MemoryPromotion
     private MemoryLayout Partition()
     {
         accesses.Clear();
+        openAccesses.Clear();
+        frame = null;
         CollectDefinitions();
         foreach (var block in function.Blocks)
             foreach (var statement in block.Statements)
                 Collect(statement);
+        foreach (var (place, end, size, reason) in openAccesses.ToArray())
+        {
+            var (from, to) = (place.Below ? Lowest(place) : place.Offset, place.Above ? end ?? Highest(place) : place.Offset + size);
+            accesses.Add(new(place.Space, from, checked((int)(Math.Max(to, place.Offset + size) - from)), reason));
+        }
         var cells = new List<Cell>();
         foreach (var group in accesses.GroupBy(a => a.Space))
         {
@@ -355,18 +387,50 @@ internal sealed class MemoryPromotion
             && (a.Transfer == Transfer.Copy || abi.Convention.IncomingStackParametersPrivate && MethodEnvironment.IsPrivateStackValueParameter(a, abi)))?.Size ?? 0
         : space == LocalSpace.Result ? signature.Return?.Size ?? 0 : 0;
 
+    /// <summary>从 place 向上最远能访问到哪里：对象的末尾；帧上不知道对象有多大，到入口 SP 为止，入口 SP 以上到传入的实参区为止。</summary>
+    private long Highest(Place place)
+    {
+        if (ObjectSize(place.Space) is > 0 and var size) return size;
+        if (place.Space == LocalSpace.Frame)
+            return place.Offset < 0 ? 0 : abi.Convention.IncomingStackArgumentOffset(abi.DataLayout) + Math.Max(abi.Convention.ShadowSpaceSize, signature.StackSize);
+        return accesses.Where(a => a.Space == place.Space).Select(a => a.Offset + Math.Max(1, a.Size)).Append(place.Offset + 1).Max();
+    }
+
+    /// <summary>从 place 向下最远能访问到哪里：对象的开头；帧上到最低的一处访问为止。</summary>
+    private long Lowest(Place place) => ObjectSize(place.Space) > 0 ? 0
+        : accesses.Where(a => a.Space == place.Space).Select(a => a.Offset).Concat(openAccesses.Where(o => o.Place.Space == place.Space).Select(o => o.Place.Offset)).Min();
+
     private static Cell Make(int id, LocalSpace space, long start, long end, string? escape) =>
         new(id, space, start, checked((int)(end - start)), escape ?? (end - start > 4096 ? "单元超过 4096 字节" : null));
 
     private void Add(LocalSpace space, long offset, int size) => accesses.Add(new(space, offset, size, null));
     private void Escape(LocalSpace space, long offset, string reason) => accesses.Add(new(space, offset, 1, reason));
 
+    /// <summary>经合流、选择或下标得到的地址被访问 size 字节：它可能指向的每一处都登记同样大小，单元不提升。size 不为正时范围未知。</summary>
+    private void Reach(Expr address, int size, string reason, Func<Machine.Storage.FrameModel, long, long?>? bound = null)
+    {
+        foreach (var place in Places(address))
+        {
+            if (!place.Open && size > 0)
+            {
+                accesses.Add(new(place.Space, place.Offset, size, reason));
+                continue;
+            }
+            // 数组后面紧跟着自己的计数时，下标取自那个计数槽，数组止于它。读与写各有各的判据，由帧模型给出。
+            var end = place is { Open: true, Space.Kind: LocalKind.Frame } ? bound?.Invoke(frame ??= new(function, new CallMemoryEffects(shapes, abi, settled: true)), place.Offset) : null;
+            openAccesses.Add((place.Open ? place : place with { Above = true }, end, Math.Max(1, size), reason));
+        }
+    }
+
     private void Collect(Stmt statement)
     {
         switch (statement)
         {
             case Define define:
-                if (Resolve(define.Value) is null) Walk(define.Value, "参与运算");
+                // 算出地址不是访问；它的每一处使用都会展开到来源。
+                if (Resolve(define.Value) is null)
+                    if (Points(define.Value)) WalkIndices(define.Value, "参与运算");
+                    else Walk(define.Value, "参与运算");
                 break;
             case Phi phi:
                 foreach (var source in phi.Sources)
@@ -374,7 +438,11 @@ internal sealed class MemoryPromotion
                 break;
             case Store store:
                 if (Resolve(store.Target) is var (targetSpace, targetOffset)) Add(targetSpace, targetOffset, store.Value.Width / 8);
-                else Walk(store.Target, "地址运算");
+                else
+                {
+                    Reach(store.Target, store.Value.Width / 8, "经合流或下标的地址写入", (model, root) => model.IndexEnd(store.Target, root));
+                    WalkIndices(store.Target, "地址运算");
+                }
                 if (!coveredPointerStores.Contains(store)) Walk(store.Value, "存入内存");
                 break;
             case Call { Op.Kind: OpKind.WriteBarrier or OpKind.MemoryBarrier }:
@@ -401,6 +469,9 @@ internal sealed class MemoryPromotion
                     if (shapes(call).Signature?.MethodInfo is { } hidden && call.ArgumentIndex(hidden.Register) is >= 0 and var slot) covered.Add(slot);
                     // 签名已知时，输入只有签名占用的寄存器；其余寄存器里是调用前残留的值，被调方不读取，不是实参。
                     var live = shapes(call).Signature is { } known ? InputRegisters(known) : null;
+                    // 指针实参经合流或下标得到时，它可能指向的每一处都被访问同样大小。
+                    foreach (var (argument, size) in PointerArguments(call))
+                        if (Resolve(call.Arguments[argument]) is null) Reach(call.Arguments[argument], size, "经合流或下标的地址传给调用");
                     for (var i = 0; i < call.Arguments.Length; i++)
                         if (!covered.Contains(i) && (live is null || i >= call.Sources.Length || live.Contains(call.Sources[i]))) Walk(call.Arguments[i], shapes(call) is { Signature: null, IsRuntime: false } ? "未知调用的实参" : "调用实参");
                     if (call.DelegateReceiver is { } receiver) Walk(receiver, "委托接收者");
@@ -427,7 +498,11 @@ internal sealed class MemoryPromotion
         if (expression is Load load)
         {
             if (Resolve(load.Address) is var (space, offset)) Add(space, offset, load.Width / 8);
-            else Walk(load.Address, "地址运算");
+            else
+            {
+                Reach(load.Address, load.Width / 8, "经合流或下标的地址读取", (model, root) => model.ReadEnd(load, root));
+                WalkIndices(load.Address, "地址运算");
+            }
             return;
         }
         if (expression is not Const && Resolve(expression) is var (local, at))
@@ -435,49 +510,119 @@ internal sealed class MemoryPromotion
             Escape(local, at, reason);
             return;
         }
-        if (Indexed(expression) is var (array, root, index))
+        if (Points(expression))
         {
-            Escape(array, root, reason);
-            Walk(index, reason);
+            Reach(expression, 1, reason);
+            WalkIndices(expression, reason);
             return;
         }
         foreach (var child in ExprMap.Children(expression)) Walk(child, reason);
     }
 
-    /// <summary>
-    /// 局部地址加变量下标、之后又加减常量位移的地址：位移属于基址，被访问的是移动后的位置，不是最内层的那个地址。
-    /// 没有位移的形态由 Walk 按子式处理。
-    /// </summary>
-    private (LocalSpace Space, long Offset, Expr Index)? Indexed(Expr expression)
+    /// <summary>地址算式里不是地址的部分（下标、选择的条件）各自检查；最内层的地址只是算式的一部分，没有被访问。</summary>
+    private void WalkIndices(Expr address, string reason)
     {
-        long shift = 0;
-        var moved = false;
-        for (var depth = 0; depth < 16; depth++)
+        switch (address)
+        {
+            case Use or FrameAddress or StackAllocation or Entry:
+                break;
+            case Binary { Op: BinOp.Add or BinOp.Sub } sum when Points(sum):
+                WalkIndices(sum.Left, reason);
+                WalkIndices(sum.Right, reason);
+                break;
+            case Select select when Points(select):
+                Walk(select.Condition, reason);
+                WalkIndices(select.True, reason);
+                WalkIndices(select.False, reason);
+                break;
+            default:
+                Walk(address, reason);
+                break;
+        }
+    }
+
+    /// <summary>表达式的值可能是局部地址。两个地址之差不是地址。</summary>
+    private bool Points(Expr expression) => expression switch
+    {
+        Use { Width: 64 } use when pointing.Contains(use.Variable) => true,
+        Binary { Op: BinOp.Add } sum => Points(sum.Left) || Points(sum.Right),
+        Binary { Op: BinOp.Sub } difference => Points(difference.Left) && !Points(difference.Right),
+        Select { Width: 64 } select => Points(select.True) || Points(select.False),
+        Const => false,
+        _ => ResolveRaw(expression) is not null,
+    };
+
+    /// <summary>地址可能指向的各处局部内存：经定义、合流与选择追到每个来源，常量位移随之累加，变量下标与回路里的移动使那一侧没有边界。</summary>
+    private IReadOnlyCollection<Place> Places(Expr address)
+    {
+        var places = new HashSet<Place>();
+        var visited = new Dictionary<(Variable Variable, bool Above, bool Below), long>();
+        Visit(address, 0, false, false);
+        return places;
+
+        void Visit(Expr expression, long shift, bool above, bool below)
+        {
+            if (ResolveRaw(expression) is var (space, offset))
+            {
+                // 帧上的位置位移之后可能落进另一个空间（如实参回存区）。
+                var (at, start) = space == LocalSpace.Frame ? MethodEnvironment.ResolveFrame(signature, abi, offset + shift) : (space, offset + shift);
+                places.Add(new(at, start, above, below));
+                return;
+            }
             switch (expression)
             {
-                case Binary { Op: BinOp.Add or BinOp.Sub, Right: Const c } offset:
-                    shift += offset.Op == BinOp.Add ? c.Signed : -c.Signed;
-                    moved = true;
-                    expression = offset.Left;
+                case Binary { Op: BinOp.Add or BinOp.Sub, Right: Const c } moved:
+                    Visit(moved.Left, shift + (moved.Op == BinOp.Add ? c.Signed : -c.Signed), above, below);
                     break;
-                case Use { Width: 64 } use when moved && definitions.TryGetValue(use.Variable, out var value):
-                    expression = value;
+                case Binary { Op: BinOp.Add, Left: Const c } moved:
+                    Visit(moved.Right, shift + c.Signed, above, below);
                     break;
-                case Binary { Op: BinOp.Add } sum when moved:
-                    // 帧上的位置先换成它所属的空间，位移之后可能落进另一个空间（如实参回存区）。
-                    if (ResolveRaw(sum.Left) is var (left, leftOffset) && Resolve(sum.Right) is null) return Shifted(left, leftOffset, sum.Right);
-                    if (ResolveRaw(sum.Right) is var (right, rightOffset) && Resolve(sum.Left) is null) return Shifted(right, rightOffset, sum.Left);
-                    return null;
-                default:
-                    return null;
+                case Binary { Op: BinOp.Add or BinOp.Sub } indexed when Points(indexed):
+                    foreach (var (root, index) in new[] { (indexed.Left, indexed.Right), (indexed.Right, indexed.Left) })
+                        if (Points(root)) Visit(root, shift, above || indexed.Op == BinOp.Add, below || indexed.Op == BinOp.Sub || Descends(index));
+                    break;
+                case Select select when Points(select):
+                    Visit(select.True, shift, above, below);
+                    Visit(select.False, shift, above, below);
+                    break;
+                case Use { Variable: var variable } when pointing.Contains(variable):
+                    if (visited.TryGetValue((variable, above, below), out var first))
+                    {
+                        // 沿回路转了一圈又回到这里，位移变了：每转一圈都再移动一次。
+                        if (first != shift && !(shift > first ? above : below)) Visit(expression, shift, above || shift > first, below || shift < first);
+                        return;
+                    }
+                    visited.Add((variable, above, below), shift);
+                    if (definitions.TryGetValue(variable, out var value) || callResults.TryGetValue(variable, out value)) Visit(value, shift, above, below);
+                    else if (phis.TryGetValue(variable, out var phi))
+                        foreach (var source in phi.Sources)
+                            if (source is not null) Visit(new Use(source, source.Width), shift, above, below);
+                    break;
             }
-        return null;
-
-        (LocalSpace, long, Expr) Shifted(LocalSpace space, long offset, Expr index)
-        {
-            var (at, start) = space == LocalSpace.Frame ? MethodEnvironment.ResolveFrame(signature, abi, offset + shift) : (space, offset + shift);
-            return (at, start, index);
         }
+    }
+
+    /// <summary>下标会取负值：是某个值的相反数，或从负常量数起。看不出符号的下标按非负计，编译器把偏置并进了基址。</summary>
+    private bool Descends(Expr index, int depth = 0) => depth <= 8 && index switch
+    {
+        Const c => c.Signed < 0,
+        Binary { Op: BinOp.Sub, Left: Const } => true,
+        Binary { Op: BinOp.Shl or BinOp.AShr, Right: Const } scaled => Descends(scaled.Left, depth + 1),
+        Binary { Op: BinOp.Mul, Right: Const c } scaled => c.Signed < 0 || Descends(scaled.Left, depth + 1),
+        Ir.Convert { Kind: ConvKind.SignExtend } extended => Descends(extended.Operand, depth + 1),
+        Use use when definitions.TryGetValue(use.Variable, out var value) => Descends(value, depth + 1),
+        Use use when phis.TryGetValue(use.Variable, out var phi) => phi.Sources.Any(v => v is not null
+            && definitions.TryGetValue(v, out var start) && start is Const { Signed: < 0 }),
+        _ => false,
+    };
+
+    /// <summary>调用经哪几个指针实参访问内存，各访问多少字节；范围未知时为 0。</summary>
+    private IEnumerable<(int Argument, int Size)> PointerArguments(Call call)
+    {
+        var shape = shapes(call);
+        if (call.Op is { } op && shape.IsRuntime)
+            return (Runtime.RuntimeOps.Of(op.Kind)?.PointerEffects?.Invoke(call, abi) ?? []).Where(e => e.Argument < call.Arguments.Length).Select(e => (e.Argument, e.Size));
+        return (shape.Signature?.Indirections ?? []).Select(v => (call.ArgumentIndex(v.Pieces[0].Register), v.Size)).Where(a => a.Item1 >= 0);
     }
 
     /// <summary>调用经指针实参与栈实参访问的局部内存。</summary>
