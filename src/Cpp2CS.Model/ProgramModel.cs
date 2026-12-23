@@ -133,21 +133,33 @@ public sealed class AssemblyDef
     public IReadOnlyList<CustomAttributeDef> CustomAttributes { get; internal set; } = [];
     public IReadOnlyList<TypeDef> Types { get; internal set; } = [];
     /// <summary>元数据里登记的直接引用；没有这项信息时为 null。</summary>
-    public IReadOnlyList<AssemblyDef>? References { get; internal set; }
+    public IReadOnlyList<AssemblyDef>? References
+    {
+        get => references;
+        internal set => (references, reachable) = (value, null);
+    }
     public override string ToString() => Name;
 
-    private HashSet<AssemblyDef>? reachable;
+    private IReadOnlyList<AssemblyDef>? references;
+    private Reach? reachable;
+
+    /// <param name="Complete">沿途每个程序集都有引用信息；有一个没有，到不到得了就说不准。</param>
+    private sealed record Reach(HashSet<AssemblyDef> Assemblies, bool Complete);
 
     /// <summary>本程序集里的代码能不能提到 <paramref name="other"/> 里的定义：同一程序集，或沿引用到得了。引用信息不全时不否定。</summary>
-    public bool CanReach(AssemblyDef other) => References is null || LazyInitializer.EnsureInitialized(ref reachable, () =>
+    public bool CanReach(AssemblyDef other)
     {
-        var seen = new HashSet<AssemblyDef> { this };
-        var pending = new Queue<AssemblyDef>(seen);
-        while (pending.TryDequeue(out var current))
-            foreach (var next in current.References ?? [])
-                if (seen.Add(next)) pending.Enqueue(next);
-        return seen;
-    }).Contains(other);
+        var reach = LazyInitializer.EnsureInitialized(ref reachable, () =>
+        {
+            var seen = new HashSet<AssemblyDef> { this };
+            var pending = new Queue<AssemblyDef>(seen);
+            while (pending.TryDequeue(out var current))
+                foreach (var next in current.References ?? [])
+                    if (seen.Add(next)) pending.Enqueue(next);
+            return new(seen, seen.All(a => a.References is not null));
+        });
+        return !reach.Complete || reach.Assemblies.Contains(other);
+    }
 
     private (string Name, string? PublicKey)[]? friends;
 
