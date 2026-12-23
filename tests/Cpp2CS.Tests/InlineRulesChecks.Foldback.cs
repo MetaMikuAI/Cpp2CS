@@ -20,6 +20,8 @@ internal static partial class InlineRulesChecks
         Witness_TypesFit(check);
         Witness_StepLimit(check);
         Evidence_OnlyOutermost(check);
+        Factory_StartsStateMachine(check);
+        Factory_LocalTakesDeclaredType(check);
     }
 
     private static TemplateResult Fold(Env e, MethodDef caller, ManagedBody body, params (MethodRef Method, ManagedBody Body)[] templates)
@@ -386,5 +388,153 @@ internal static partial class InlineRulesChecks
         check.True(For(true) is { Referrers: not null, Witnessed: [var witness] } && witness.Equals(closed), "内联依据：最外层的方法用反向引用与槽见证");
         check.True(For(false) is { Referrers: null, Witnessed.Count: 0 }, "内联依据：恢复模板时不用反向引用与槽见证");
         check.Equal(0, For(true, closed).Witnessed.Count, "内联依据：语句里已经引用的方法不再作槽见证");
+    }
+
+    /// <summary>协程的启动方法：新建私有的状态机，写好接收者与实参，按 IEnumerator 返回。调用方内联了它，按 IEnumerator 使用。</summary>
+    private sealed class StarterFixture
+    {
+        public readonly Env E = CreateEnv();
+        public readonly TypeDef Owner, Machine;
+        public readonly DefinitionRef Enumerator, OwnerRef, MachineRef;
+        public readonly FieldDef Self, Delay, Current;
+        public readonly MethodDef Constructor, OwnerConstructor, Start, Run, Caller, Move;
+        public readonly LocalValue Receiver, Held;
+
+        public StarterFixture()
+        {
+            Enumerator = Env.Ref(E.AddType(E.Core, "System.Collections", "IEnumerator", TypeAttributes.Public | TypeAttributes.Interface | TypeAttributes.Abstract));
+            Owner = E.AddType(E.App, "App", "Owner", TypeAttributes.Public | TypeAttributes.Class);
+            Machine = E.AddType(E.App, "", "<Wait>d__1", TypeAttributes.NestedPrivate | TypeAttributes.Class);
+            Machine.DeclaringType = Owner;
+            Machine.Interfaces = [Enumerator];
+            Owner.NestedTypes = [Machine];
+            (OwnerRef, MachineRef) = (Env.Ref(Owner), Env.Ref(Machine));
+            Self = E.AddField(Machine, "<>4__this", FieldAttributes.Public, OwnerRef);
+            Delay = E.AddField(Machine, "delay", FieldAttributes.Public, E.Int32);
+            Current = E.AddField(Machine, "current", FieldAttributes.Public, Env.Ref(E.Obj));
+            Constructor = E.AddMethod(Machine, ".ctor", MethodAttributes.Public | MethodAttributes.RTSpecialName, E.Void, ("state", E.Int32));
+            Move = E.AddMethod(Machine, "Move", MethodAttributes.Public, E.Void);
+            OwnerConstructor = E.AddMethod(Owner, ".ctor", MethodAttributes.Public | MethodAttributes.RTSpecialName, E.Void);
+            Start = E.AddMethod(Owner, "Wait", MethodAttributes.Public, Enumerator, ("delay", E.Int32));
+            var user = E.AddType(E.App, "App", "User", TypeAttributes.Public | TypeAttributes.Class);
+            Run = E.AddMethod(user, "StartCoroutine", MethodAttributes.Public | MethodAttributes.Static, E.Void, ("routine", Enumerator));
+            Caller = E.AddMethod(user, "Run", MethodAttributes.Public | MethodAttributes.Static, E.Void, ("seconds", E.Int32));
+            (Receiver, Held) = (Env.Local(0, OwnerRef), Env.Local(1, MachineRef));
+        }
+
+        public ManagedValue Int(long value) => new ConstantValue((uint)value, E.Int32, 32);
+        public ManagedStatement New(ulong at, LocalValue target, ManagedValue state) => new ManagedAssignment(at, target, new NewObjectValue(Env.Ref(Constructor), [state]));
+        public ManagedStore Set(ulong at, LocalValue target, FieldDef field, ManagedValue value, bool pending = false) =>
+            new(at, new FieldValue(target, Env.Ref(field), field.Type, value.Width) { Pending = pending ? new PendingAccess(at, "内存 字段对调用方不可访问", true) : null }, value);
+        public ManagedStatement Use(ulong at, ManagedValue value) => new ManagedCall(at, new ManagedInvocation(Env.Ref(Run), null, [value], false), null);
+
+        /// <summary>启动方法的方法体；state 是状态机的初始状态，more 是它另外做的事。</summary>
+        public (MethodRef, ManagedBody) Starter(MethodDef? method = null, long state = 0, params ManagedStatement[] more)
+        {
+            var machine = Env.Local(2, MachineRef);
+            return (Env.Ref(method ?? Start), Body(Env.Ref(method ?? Start), [New(1, machine, Int(state)), Set(2, machine, Self, new ArgumentValue(-1, OwnerRef, 64)),
+                Set(3, machine, Delay, new ArgumentValue(0, E.Int32, 32)), .. more, new ManagedReturn(5, machine)]));
+        }
+
+        public TemplateResult Fold(ManagedStatement[] inlined, params (MethodRef Method, ManagedBody Body)[] templates)
+        {
+            MethodRecoveryResult? Summary(MethodRef m) => templates.FirstOrDefault(t => t.Method.Equals(m)) is { Body: { } found } ? new(m, 0x100, found, []) : null;
+            var body = Body(Env.Ref(Caller), [new ManagedAssignment(0x10, Receiver, new NewObjectValue(Env.Ref(OwnerConstructor), [])), .. inlined, new ManagedReturn(0x30, null)]);
+            var evidence = new InlineEvidence(E.Types, Env.Ref(Caller), Summary, referenced: [.. templates.Select(t => t.Method)]);
+            return new InlineProof(E.Types, Env.Ref(Caller), Summary, evidence).Run(body, new Dictionary<Variable, PendingConstruction>(), 20);
+        }
+
+        /// <summary>调用方内联的启动方法：各处写入都是待证访问。</summary>
+        public ManagedStatement[] Inlined(long state = 0, ManagedValue? self = null, ManagedValue? delay = null) =>
+            [New(0x11, Held, Int(state)), Set(0x12, Held, Self, self ?? Receiver, true), Set(0x13, Held, Delay, delay ?? new ArgumentValue(0, E.Int32, 32), true)];
+    }
+
+    private static void Factory_StartsStateMachine(Assertions check)
+    {
+        var f = new StarterFixture();
+        var seconds = new ArgumentValue(0, f.E.Int32, 32);
+        ManagedStatement use = f.Use(0x20, f.Held);
+        var folded = CallTo(f.Fold([.. f.Inlined(), use], f.Starter()), f.Start);
+        check.True(folded is { Invocation: { Receiver: LocalValue receiver, Arguments: [ArgumentValue { Index: 0 }] } } && receiver.Variable.Equals(f.Receiver.Variable), "启动方法：新建状态机、写好接收者与实参，折回成对它的调用");
+        check.True(CallTo(f.Fold([.. f.Inlined(delay: f.Int(7)), use], f.Starter()), f.Start) is { Invocation.Arguments: [ConstantValue { Bits: 7 }] }, "启动方法：实参从状态机的字段反解");
+
+        void Different(string name, ManagedStatement[] inlined, params (MethodRef, ManagedBody)[] templates) =>
+            check.True(CallTo(f.Fold([.. inlined, use], templates), f.Start) is null, $"启动方法反例：{name}");
+        Different("启动方法里还写了别的字段", f.Inlined(), f.Starter(more: f.Set(4, Env.Local(2, f.MachineRef), f.Current, new ArgumentValue(-1, f.OwnerRef, 64))));
+        Different("启动方法里还调用了别的方法", f.Inlined(), f.Starter(more: new ManagedCall(4, new ManagedInvocation(Env.Ref(f.Move), Env.Local(2, f.MachineRef), [], false), null)));
+        Different("调用方少写了实参的字段", f.Inlined()[..2], f.Starter());
+        Different("调用方多写了启动方法不写的字段", [.. f.Inlined(), f.Set(0x14, f.Held, f.Current, f.Receiver, true)], f.Starter());
+        Different("初始状态不同（返回 IEnumerable 的是 -2）", f.Inlined(state: -2), f.Starter());
+        Different("接收者可能为空，原代码没有判空", f.Inlined(self: new ConstantValue(0, f.OwnerRef, 64)), f.Starter());
+        var other = f.E.AddMethod(f.Owner, "WaitAgain", MethodAttributes.Public, f.Enumerator, ("delay", f.E.Int32));
+        Different("两个方法启动同一个状态机", f.Inlined(), f.Starter(), f.Starter(other));
+        check.True(CallTo(f.Fold([.. f.Inlined(), use], f.Starter(), f.Starter(other, state: -2)), f.Start) is not null, "启动方法：另一个方法的初始状态不同时分得清");
+        check.True(CallTo(f.Fold([.. f.Inlined(), use], f.Starter(), f.Starter(other, more: f.Use(4, Env.Local(2, f.MachineRef)))), other) is not null, "启动方法：另一个方法覆盖了更多语句时取它，不算分不出");
+        // 不新建对象的两个相同方法照旧取第一个：行为相同，不丢掉原来能折回的。
+        var secret = f.E.AddField(f.Owner, "secret", FieldAttributes.Private, f.OwnerRef);
+        MethodDef Setter(string name) => f.E.AddMethod(f.Owner, name, MethodAttributes.Public | MethodAttributes.Static, f.E.Void, ("owner", f.OwnerRef));
+        ManagedStore Write(ulong at, ManagedValue owner, bool pending) => new(at, new FieldValue(owner, Env.Ref(secret), f.OwnerRef, 64) { Pending = pending ? new PendingAccess(at, "内存 字段对调用方不可访问", true) : null }, owner);
+        var (first, second) = (Setter("First"), Setter("Second"));
+        (MethodRef, ManagedBody) Twin(MethodDef method) => (Env.Ref(method), Body(Env.Ref(method), Write(1, new ArgumentValue(0, f.OwnerRef, 64), false), new ManagedReturn(2, null)));
+        check.True(CallTo(f.Fold([Write(0x11, f.Receiver, true)], Twin(second), Twin(first)), first) is not null, "两个不新建对象的方法相同时，仍取第一个");
+    }
+
+    /// <summary>承接的局部改成声明的返回类型；使用处要求状态机本身的类型时，原代码不可能是这次调用。</summary>
+    private static void Factory_LocalTakesDeclaredType(Assertions check)
+    {
+        var f = new StarterFixture();
+        var copy = Env.Local(3, f.MachineRef);
+        TypeRef[] Types(TemplateResult result, params LocalValue[] locals) => [.. result.Body.Blocks.SelectMany(b => b.Statements)
+            .SelectMany(s => ManagedValues.Of(s)).SelectMany(ManagedValues.Walk).OfType<LocalValue>().Where(l => locals.Any(x => x.Variable.Equals(l.Variable))).Select(l => l.Type).Distinct()];
+        var used = f.Fold([.. f.Inlined(), new ManagedAssignment(0x18, copy, f.Held), f.Use(0x20, copy)], f.Starter());
+        check.True(CallTo(used, f.Start) is not null && Types(used, f.Held, copy) is [var type] && type.Equals(f.Enumerator), "承接的局部：它和它的复制都改成声明的返回类型");
+        var test = f.Fold([.. f.Inlined(), new ManagedCheck(0x18, new ComparisonValue(Cond.Eq, f.Held, new ConstantValue(0, f.MachineRef, 64), f.E.Bool), Env.Ref(f.E.NreCtor)), f.Use(0x20, f.Held)], f.Starter());
+        check.True(CallTo(test, f.Start) is not null, "承接的局部：与空比较不要求类型");
+        foreach (var (name, statement) in new (string, ManagedStatement)[]
+        {
+            ("读状态机的字段", new ManagedAssignment(0x18, Env.Local(4, f.E.Int32), new FieldValue(f.Held, Env.Ref(f.Delay), f.E.Int32, 32))),
+            ("调用状态机自己的方法", new ManagedCall(0x18, new ManagedInvocation(Env.Ref(f.Move), f.Held, [], false), null)),
+            ("取局部的地址", new ManagedAssignment(0x18, Env.Local(4, new ByRefRef(f.MachineRef)), new AddressValue(f.Held))),
+        })
+            check.True(CallTo(f.Fold([.. f.Inlined(), statement, f.Use(0x20, f.Held)], f.Starter()), f.Start) is null, $"承接的局部反例：{name}");
+
+        // 以下直接给出折回后的方法体，逐条看承接的局部能不能改类型。
+        var result = Env.Local(5, f.Enumerator);
+        var call = new ManagedCall(0x11, new ManagedInvocation(Env.Ref(f.Start), f.Receiver, [f.Int(1)], false), result) { Inlined = true };
+        var make = f.E.AddMethod(f.Owner, "Make", MethodAttributes.Public | MethodAttributes.Static, f.MachineRef);
+        var keep = f.E.AddMethod(f.Owner, "Keep", MethodAttributes.Public | MethodAttributes.Static, f.MachineRef);
+        var box = f.E.AddMethod(f.E.AddType(f.E.App, "App", "Box", TypeAttributes.Public | TypeAttributes.Class), ".ctor", MethodAttributes.Public | MethodAttributes.RTSpecialName, f.E.Void, ("machine", f.MachineRef));
+        var field = f.E.AddField(f.Owner, "machine", FieldAttributes.Public, f.MachineRef);
+        TypeRef? Widened(MethodDef method, IReadOnlyList<ManagedStatement> statements, params ManagedRegion[] regions)
+        {
+            var body = Body(Env.Ref(method), [call, new ManagedAssignment(0x12, f.Held, result), .. statements]) with { Regions = regions };
+            return ReturnedLocals.Widen(body, Env.Ref(f.Start), f.E.Types) is { } widened ? widened.Blocks[0].Statements.OfType<ManagedAssignment>().First().Target.Type : null;
+        }
+        ManagedStatement end = new ManagedReturn(0x30, null);
+        ManagedValue condition = new ComparisonValue(Cond.Eq, f.Int(1), f.Int(2), f.E.Bool);
+        ChoiceValue Choose(DefinitionRef type) => new(condition, f.Held, new ConstantValue(0, type, 64), type, 64);
+        Same(true, "按 IEnumerator 选择", Widened(f.Caller, [f.Use(0x20, Choose(f.Enumerator)), end]));
+        Same(false, "按状态机的类型选择", Widened(f.Caller, [f.Use(0x20, Choose(f.MachineRef)), end]));
+        void Same(bool expected, string name, TypeRef? type) => check.True(expected ? type?.Equals(f.Enumerator) == true : type is null, $"承接的局部{(expected ? "" : "反例")}：{name}");
+        Same(true, "另一处赋值是空引用", Widened(f.Caller, [new ManagedAssignment(0x20, f.Held, new ConstantValue(0, f.Enumerator, 64)), end]));
+        Same(false, "另一处赋值不是 IEnumerator", Widened(f.Caller, [new ManagedAssignment(0x20, f.Held, f.Receiver), end]));
+        Same(true, "另一处是返回状态机的调用的结果", Widened(f.Caller, [new ManagedCall(0x20, new ManagedInvocation(Env.Ref(make), null, [], false), f.Held), end]));
+        Same(false, "另一处是返回别的类型的调用的结果", Widened(f.Caller, [new ManagedCall(0x20, new ManagedInvocation(Env.Ref(make), null, [], false), f.Held with { Type = f.OwnerRef }), end]));
+        Same(false, "在受约束的调用里作接收者", Widened(f.Caller, [new ManagedCall(0x20, new ManagedInvocation(Env.Ref(f.Move), f.Held, [], true) { Constraint = f.MachineRef }, null), end]));
+        Same(true, "返回类型就是 IEnumerator 的方法返回它", Widened(f.Start, [new ManagedReturn(0x20, f.Held)]));
+        Same(false, "返回类型是状态机的方法返回它", Widened(keep, [new ManagedReturn(0x20, f.Held)]));
+        Same(false, "存进状态机类型的字段", Widened(f.Caller, [new ManagedStore(0x20, new FieldValue(f.Receiver, Env.Ref(field), f.MachineRef, 64), f.Held), end]));
+        Same(false, "作要求状态机类型的构造实参", Widened(f.Caller, [new ManagedAssignment(0x20, Env.Local(6, Env.Ref(box.Owner)), new NewObjectValue(Env.Ref(box), [f.Held])), end]));
+        Same(false, "抛出它", Widened(f.Caller, [new ManagedThrow(0x20, f.Held)]));
+        Same(false, "它是异常处理块的异常变量", Widened(f.Caller, [end], new ManagedRegion([0], 0, [0], f.Held, ManagedRegionKind.Catch)));
+        var unrelated = Env.Local(7, f.OwnerRef);
+        var kept = ReturnedLocals.Widen(Body(Env.Ref(f.Caller), call, new ManagedAssignment(0x12, unrelated, result), end), Env.Ref(f.Start), f.E.Types);
+        check.True(kept?.Blocks[0].Statements.OfType<ManagedAssignment>().Single().Target.Type.Equals(f.OwnerRef) == true, "承接的局部：两个类型没有继承关系时不归这里管，原样保留");
+        check.True(ReturnedLocals.Creates(f.Starter().Item2) && !ReturnedLocals.Creates(Body(Env.Ref(make), new ManagedAssignment(1, f.Held, new NewObjectValue(Env.Ref(f.Constructor), [f.Int(0)])), new ManagedReturn(2, f.Receiver))),
+            "返回自己新建的对象才算工厂");
+        var span = f.E.AddType(f.E.Core, "Core", "Span", TypeAttributes.Public | TypeAttributes.Sealed, isValue: true);
+        var spanConstructor = f.E.AddMethod(span, ".ctor", MethodAttributes.Public | MethodAttributes.RTSpecialName, f.E.Void, ("length", f.E.Int32));
+        check.True(!ReturnedLocals.Creates(Body(Env.Ref(make), new ManagedReturn(2, new NewObjectValue(Env.Ref(spanConstructor), [f.Int(0)]))))
+            && ReturnedLocals.Creates(Body(Env.Ref(make), new ManagedReturn(2, new NewObjectValue(Env.Ref(f.Constructor), [f.Int(0)])))), "返回结构体值的不算工厂，直接返回新对象的算");
     }
 }
