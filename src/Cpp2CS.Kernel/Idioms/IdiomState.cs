@@ -16,7 +16,7 @@ internal sealed class IdiomState(IdiomRewriter owner, MachineFunction function, 
     /// <summary>泛型虚方法解析结果（MethodInfo*）→ 方法。</summary>
     internal readonly Dictionary<Variable, MethodRef> genericVirtual = new();
     /// <summary>守卫之外的 InitMetadata 调用及其结果代表的槽符号或选择；Calls 之后替换为定义（或删除）。</summary>
-    internal readonly List<(Call Call, Expr Value)> lazyValues = [];
+    internal readonly List<(Call Call, Expr Value, ulong[] Slots)> lazyValues = [];
     /// <summary>元数据槽地址 φ 改写出的槽符号 φ 变量 → 合并的槽位。</summary>
     internal readonly Dictionary<Variable, UsageSlot[]> slotValuePhis = new();
     internal NameSupply? Names;

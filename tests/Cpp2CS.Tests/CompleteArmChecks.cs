@@ -25,6 +25,7 @@ internal static class CompleteArmChecks
         return function;
     }
 
+    private static Variable T(int index) => new(Storage.Temp(700 + index), 1);
     private static Expr Field(Expr root, int offset) => new Binary(BinOp.Add, root, Expr.C((ulong)offset, 64), 64);
     private static Branch If(Expr flag, ulong ready, ulong otherwise) => new(1, new Compare(Cond.Ne, flag, Expr.C(0, flag.Width)), ready, otherwise);
     private static Return Give(Variable value) => new(0x30) { Value = new Use(value, 64) };
@@ -135,6 +136,62 @@ internal static class CompleteArmChecks
             Kept($"同一字段隔着调用读两次，{name}", twice, false);
             check.True(twice.Blocks[0].NormalSuccessors.Count() == 2, $"同一字段隔着调用读两次，{name}后的分支保留");
         }
+        // 两条入边上都是两次读取之差：每条边单独看也不是 0，合流之后更不是。
+        var (a1, b1, a2, b2, d1, d2, both0) = (T(1), T(2), T(3), T(4), T(5), T(6), T(7));
+        Stmt[] Difference(ulong at, Variable a, Variable b, Variable d) => [new Define(at, a, new Load(Field(Self, 0x18), 64)), new Call(at + 1, CallKind.Direct, Expr.C(0x9000, 64)),
+            new Define(at + 2, b, new Load(Field(Self, 0x18), 64)), new Define(at + 3, d, new Binary(BinOp.Sub, new Use(b, 64), new Use(a, 64), 64)), new Jump(at + 4, 0x30)];
+        var merged = Graph((0, [new Branch(0, new Use(new Variable(Storage.Gpr(1), 0), 1), 0x10, 0x20)]), (0x10, Difference(0x10, a1, b1, d1)), (0x20, Difference(0x20, a2, b2, d2)),
+            (0x30, [new Phi(0x30, both0, [d1, d2]), new Branch(0x31, new Compare(Cond.Sgt, new Use(both0, 64), Expr.C(0, 64)), 0x40, 0x50)]), (0x40, [new Return(0x40)]), (0x50, [new Return(0x50)]));
+        Kept("两条入边都是两次读取之差的合流", merged, false);
+        var probe = State(merged);
+        check.True(probe.defs.Raw(both0) is null && probe.defs.Expand(new Use(both0, 64)) is Use, "各入边的读取互相抵消时，合流不记成常量");
+        // 同一个合流值本来就是同一个纯表达式时照常合并。
+        var (p1, p2, same) = (T(8), T(9), T(10));
+        var plain = State(Graph((0, [new Branch(0, new Use(new Variable(Storage.Gpr(1), 0), 1), 0x10, 0x20)]), (0x10, [new Define(0x10, p1, new Binary(BinOp.Add, Self, Expr.C(8, 64), 64)), new Jump(0x11, 0x30)]),
+            (0x20, [new Define(0x20, p2, new Binary(BinOp.Add, Self, Expr.C(8, 64), 64)), new Jump(0x21, 0x30)]), (0x30, [new Phi(0x30, same, [p1, p2]), Give(same)])));
+        check.Equal((Expr)new Binary(BinOp.Add, Self, Expr.C(8, 64), 64), plain.defs.Expand(new Use(same, 64)), "各入边是同一个纯表达式时照常合并");
+
+        // 标志的合流里混进别的读取之差。
+        var (f1, f2, joinedFlag, w1, w2) = (T(11), T(12), T(13), T(14), T(15));
+        MachineFunction Mixed(bool extra) => Graph((0, [new Define(0, w1, new Load(Field(Self, 0x18), 8)), new Define(1, w2, new Load(Field(Self, 0x18), 8)), new Branch(2, new Use(new Variable(Storage.Gpr(1), 0), 1), 0x10, 0x18)]),
+            (0x10, [new Define(0x10, f1, new Load(flag, 8)), new Jump(0x11, 0x20)]), (0x18, [new Define(0x18, f2, new Load(flag, 8)), new Jump(0x19, 0x20)]),
+            (0x20, [new Phi(0x20, joinedFlag, [f1, f2]), If(extra ? new Binary(BinOp.Or, new Use(joinedFlag, 8), new Binary(BinOp.Sub, new Use(w2, 8), new Use(w1, 8), 8), 8) : new Use(joinedFlag, 8), 0x40, 0x30)]),
+            (0x30, [Metadata(0x30), Set(), new Jump(0x36, 0x40)]), (0x40, [new Return(0x40)]));
+        Kept("各入边分别读标志", Mixed(false), true);
+        Kept("标志的合流或上两次读取之差", Mixed(true), false);
+
+        // 未知值与内建值来历相同也不是同一个值。
+        foreach (var (name, unknown) in new (string, Func<int, Expr>)[] { ("未知值", _ => new Unknown("r1 被调用破坏", 64)), ("内建值", _ => new Intrinsic("eh_selector", [], 64)) })
+        {
+            var (u1, u2) = (T(16), T(17));
+            Stmt[] Two(Expr condition) => [new Define(0, u1, unknown(0)), new Define(1, u2, unknown(1)), new Branch(2, condition, 0x20, 0x10)];
+            var difference = new Binary(BinOp.Sub, new Use(u2, 64), new Use(u1, 64), 64);
+            Kept($"两个来历相同的{name}之差", Graph((0, Two(new Compare(Cond.Ne, difference, Expr.C(0, 64)))), (0x10, [new Return(0x10)]), (0x20, [new Return(0x20)])), false);
+            Kept($"标志或上两个{name}之差", Graph((0, Two(new Compare(Cond.Ne, new Binary(BinOp.Or, new Load(flag, 8), new Ir.Convert(ConvKind.Truncate, difference, 8), 8), Expr.C(0, 8)))),
+                (0x10, [Metadata(), Set(), new Jump(0x16, 0x20)]), (0x20, [new Return(0x20)])), false);
+        }
+
+        // 只读写入的低位时是常量；读到其余的位就不是。
+        foreach (var width in new[] { 8, 16 })
+        {
+            var partial = T(18);
+            Kept($"读部分写的低 {width} 位", Graph((0, [new Define(0, partial, new Insert(new Unknown("r1 被调用破坏", 64), Expr.C(1, 8), 0)), new Branch(1, new Compare(Cond.Ne, new Use(partial, width), Expr.C(0, width)), 0x20, 0x10)]),
+                (0x10, [new Return(0x10)]), (0x20, [new Return(0x20)])), width == 8);
+        }
+
+        // 定义链超过展开上限时停在变量上，不当成常量，也不当成标志。
+        foreach (var steps in new[] { 4, 20 })
+        {
+            Stmt[] Chain(Expr seed, int width) => [new Define(0, T(30), seed), .. Enumerable.Range(1, steps).Select(k => new Define(0, T(30 + k), new Binary(BinOp.Xor, new Use(T(29 + k), width), Expr.C((ulong)(k == steps ? 0 : 0x40), width), width)))];
+            Kept($"{steps} 步定义链算出的常量", Graph((0, [.. Chain(Expr.C(0, 64), 64), new Branch(1, new Compare(Cond.Ne, new Use(T(30 + steps), 64), Expr.C(0, 64)), 0x20, 0x10)]), (0x10, [new Return(0x10)]), (0x20, [new Return(0x20)])), steps == 4);
+            Kept($"{steps} 步定义链之后的标志", Graph((0, [new Define(0, T(30), new Load(flag, 8)), .. Enumerable.Range(1, steps).Select(k => new Define(0, T(30 + k), new Ir.Convert(ConvKind.ZeroExtend, new Use(T(29 + k), 8), 64))),
+                If(new Use(T(30 + steps), 8), 0x20, 0x10)]), (0x10, [Metadata(), Set(), new Jump(0x16, 0x20)]), (0x20, [new Return(0x20)])), steps == 4);
+        }
+
+        // 守卫认出来之前，初始化调用已按槽符号处理成标记。
+        var noted = State(Graph((0, [If(new Load(flag, 8), 0x20, 0x10)]), (0x10, [new Nop(0x10, "InitMetadata") { Slots = [slot] }, Set(), new Jump(0x16, 0x20)]), (0x20, [new Return(0x20)])));
+        check.True(noted.CompleteArms() && noted.Result.GuardSlots[flag.Value].SequenceEqual([slot]), "初始化调用已换成标记时仍是守卫，槽照常登记");
+
         // 只写 1 的普通字节：没有元数据初始化。
         Kept("只写 1 的普通字节", Graph((0, [If(new Load(flag, 8), 0x20, 0x10)]), (0x10, [Set(), new Return(0x13) { Value = Expr.C(2, 64) }]), (0x20, [new Return(0x20) { Value = Expr.C(1, 64) }])), false);
         // 两个守卫条件里混进别的读取。
