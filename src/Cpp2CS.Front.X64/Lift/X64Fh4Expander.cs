@@ -150,7 +150,8 @@ internal sealed class X64Fh4Expander
         firstArg = convention.IntegerArguments[0];
         secondArg = convention.IntegerArguments[1];
         returnReg = convention.IntegerResults[0];
-        nextPrivateStackOffset = -(prologAlloc + 0x100000L);
+        // 落地函数也是调用进来的，它的入口 SP 与本函数的入口 SP 除以 16 余数相同，相距 16 的倍数。
+        nextPrivateStackOffset = -((prologAlloc + 0x10000fL) & ~15L);
     }
 
     public static void Expand(

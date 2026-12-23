@@ -26,7 +26,7 @@ public static class Lowering
     internal static List<string> Verify(MachineFunction function, Dominators dominators)
     {
         var errors = SsaCheck.Verify(function, dominators);
-        if (CanonicalForm.Checking) errors.AddRange(CanonicalForm.Violations(function).Select(v => "写法: " + v));
+        if (function.CheckForm) errors.AddRange(CanonicalForm.Violations(function).Select(v => "写法: " + v));
         return errors;
     }
 

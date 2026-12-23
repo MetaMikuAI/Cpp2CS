@@ -329,6 +329,7 @@ public sealed class FunctionLifter
             Inlining(IsClosure, IsOutlinedHelper).Run(function);
         }
         if (expanded is not null) Inlining(_ => false, expanded).Run(function);
+        function.CheckForm = facts.CheckForm;
         function.EntryStackRemainder = Machine.Convention.ReturnAddressOnStack ? Machine.Convention.StackPointer.Width / 8 : 0;
         var dominators = Dominators.Compute(function);
         SsaBuilder.PrepareCalls(function, calls, returnValue, Machine.Convention.StackPointer, returnPieces);

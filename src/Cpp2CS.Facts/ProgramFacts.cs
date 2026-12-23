@@ -36,6 +36,7 @@ public sealed class ProgramFacts : IFunctionFacts
 
     ImageDocument IFunctionFacts.Image => Base.Model.Image;
     bool IFunctionFacts.PromoteFrameSlots => Base.Options.PromoteFrameSlots;
+    bool IFunctionFacts.CheckForm => Base.Options.Diagnostics.CheckForm;
     HelperKind IFunctionFacts.HelperKindAt(ulong address) => Base.Helpers.At(address)?.Kind ?? HelperKind.Unknown;
     int IFunctionFacts.SharedFieldTemplateWidth(ulong address) => Base.Patterns.SharedFieldTemplateWidth(address);
     public MethodDef[] InternalCallImplementationsAt(ulong address) => Base.InternalCalls.At(address);

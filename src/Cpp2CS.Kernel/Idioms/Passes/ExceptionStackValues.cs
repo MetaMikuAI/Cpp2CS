@@ -11,8 +11,9 @@ namespace Cpp2CS.Idioms;
 /// <summary>异常暂存栈的 push 后立即 peek：下标相同的栈数组写入与读取之间没有其他写入时，读取即写入的 SSA 值。</summary>
 internal static class ExceptionStackValues
 {
-    /// <summary>栈数组的字节偏移对应的下标，元素大小为 8。不是这种形式时为 null。</summary>
-    private static Expr? Element(Expr offset) => offset is Binary { Op: BinOp.Shl, Left: var index, Right: Const { Value: 3 } } ? index : null;
+    /// <summary>栈数组的字节偏移对应的下标：元素大小为 8，左移三位与乘八是同一种寻址。不是这种形式时为 null。</summary>
+    private static Expr? Element(Expr offset) => offset is Binary { Op: BinOp.Shl, Left: var shifted, Right: Const { Value: 3 } } ? shifted
+        : offset is Binary { Op: BinOp.Mul, Left: var scaled, Right: Const { Value: 8 } } ? scaled : null;
 
     /// <summary>
     /// 栈深是常量的路径：下标在帧提升之后才折叠成常量，读写都落在提升时没有划出单元的固定帧槽上，留着就没有托管表达。

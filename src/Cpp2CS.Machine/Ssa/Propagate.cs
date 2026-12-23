@@ -20,11 +20,11 @@ public static class Propagate
         {
             var changed = Substitute(function, dominators, stackPointer);
             changed |= EdgeConstants.Run(function) > 0;
+            // 先删死定义再改写法：删去的记录里是原来写入的值，不是改写之后的。
+            RemoveDead(function);
             changed |= CanonicalForm.Run(function);
             if (!changed) break;
-            RemoveDead(function);
         }
-        RemoveDead(function);
     }
 
     /// <summary>可无条件复制到使用处的定义值：叶子、叶子的扩展/截断、叶子加常量、无 Load 的标志位。</summary>

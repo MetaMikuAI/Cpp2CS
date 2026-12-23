@@ -805,7 +805,6 @@ public sealed class FrameModel
         var index = Followed(scaled) switch
         {
             Binary { Op: BinOp.Mul, Right: Const { Value: 8 } } times => times.Left,
-            Binary { Op: BinOp.Mul, Left: Const { Value: 8 } } times => times.Right,
             Binary { Op: BinOp.Shl, Right: Const { Value: 3 } } shifted => shifted.Left,
             _ => null,
         };

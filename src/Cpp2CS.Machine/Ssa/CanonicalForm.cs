@@ -10,18 +10,16 @@ namespace Cpp2CS.Machine.Ssa;
 /// 随传播一起运行，所以每次清理之后仍然成立；<see cref="Violations"/> 列出还不合规的地方。
 /// <list type="bullet">
 /// <item>只由常量算出的整数就是常量，不留扩展与截断。</item>
-/// <item>同一个值的倍数只写一次：x &lt;&lt; 3 而不是 x * 8，x * 24 而不是 (x + (x &lt;&lt; 1)) &lt;&lt; 3。倍数是 2 的幂时写左移，其余写乘法。</item>
-/// <item>部分写不带着没有人读的旧值。x64 的 8、16 位写与标量浮点写保留寄存器其余的位，arm64 的读取总是扩展到整个寄存器；
-/// 其余的位没有人读时两者相同，写成零扩展。</item>
+/// <item>同一个值的倍数只写一次：x * 24 而不是 (x + (x &lt;&lt; 1)) &lt;&lt; 3。2 的幂写成乘法还是左移暂不统一，两种都合规。</item>
+/// <item>算完再截断写成在窄的宽度上算。</item>
+/// <item>寄存器的部分写不带着没有人读的旧值。有的指令集里 8、16 位写与标量浮点写保留寄存器其余的位，有的总是扩展到整个寄存器；
+/// 其余的位没有人读时两者相同，写成零扩展。帧单元的部分写各平台相同，不动。</item>
 /// <item>帧地址只写成入口 SP 加偏移。编译器按对齐把加法写成按位或，把向下对齐写成按位与，低四位由偏移和入口 SP 的余数算出。</item>
-/// <item>没有定义的寄存器写进自己的帧不算写入。x64 用一次压栈给局部腾地方，压的是入口时没有意义的寄存器；arm64 直接移动栈指针。</item>
+/// <item>没有定义的寄存器写进自己的帧不算写入。有的平台用一次压栈给局部腾地方，压的是入口时没有意义的寄存器；有的直接移动栈指针。</item>
 /// </list>
 /// </summary>
 public static class CanonicalForm
 {
-    /// <summary>提升之后和每次清理之后是否核对规范写法（诊断开关，由命令入口设一次）。打开时不合规的地方按 SSA 错误报出来。</summary>
-    public static bool Checking { get; set; }
-
     /// <summary>表达式与部分写都改成规范写法，返回是否有改动。</summary>
     internal static bool Run(MachineFunction function) => Expressions(function) | PartialWrites(function);
 
@@ -37,7 +35,10 @@ public static class CanonicalForm
         function.EntryBlock.Statements.RemoveAll(s => s is Store { Target: FrameAddress { Offset: < 0 }, Value: Use { Variable: { Version: 0, Storage: var source } } } && undefined.Contains(source));
     }
 
-    /// <summary>旧值没有人读的部分写换成零扩展。</summary>
+    /// <summary>
+    /// 旧值没有人读的部分写换成零扩展。只看寄存器：帧单元里的旧值是另一次写入的内容，追溯槽里放着什么时要看到它。
+    /// 整个没有人读的定义不改，它随后被删去，删去的记录里是原来写入的值。
+    /// </summary>
     private static bool PartialWrites(MachineFunction function)
     {
         if (!function.Blocks.Any(b => b.Statements.Any(s => s is Define { Value: Insert }))) return false;
@@ -45,13 +46,15 @@ public static class CanonicalForm
         var changed = false;
         foreach (var block in function.Blocks)
             for (var i = 0; i < block.Statements.Count; i++)
-                if (block.Statements[i] is Define { Value: Insert part } define && Trimmed(part, observed.Mask(define.Target)) is { } value)
+                if (block.Statements[i] is Define { Value: Insert part } define && Register(define) && observed.Mask(define.Target) is var mask && mask != 0 && Trimmed(part, mask) is { } value)
                 {
                     block.Statements[i] = define with { Value = value };
                     changed = true;
                 }
         return changed;
     }
+
+    private static bool Register(Define define) => define.Target.Storage.Bank != Bank.Local;
 
     /// <summary>只要 mask 这些位时，部分写的更简单写法；旧值与新值都有人读时为 null。</summary>
     private static Expr? Trimmed(Insert part, UInt128 mask)
@@ -104,13 +107,15 @@ public static class CanonicalForm
                 return Expr.C((ulong)low & tested.Value, 64);
             case Ir.Convert { Kind: ConvKind.ZeroExtend or ConvKind.SignExtend or ConvKind.Truncate, Operand: Const, Width: <= 64 } constant:
                 return Fold.Convert(constant.Kind, constant.Operand, constant.Width);
-            case Binary { Op: BinOp.Mul or BinOp.Shl, Width: <= 64 } product when Multiple(product) is var (value, factor):
-                return Times(value, factor, product.Width) is var written && written != product ? written : null;
+            case Ir.Convert { Kind: ConvKind.Truncate, Operand: Binary { Width: <= 64 } } narrowed:
+                return Narrow(narrowed.Operand, narrowed.Width);
+            case Binary { Op: BinOp.Mul or BinOp.Shl, Width: <= 64 } product when Multiple(product) is var (value, factor, multiplied):
+                return Times(value, factor, product.Width, multiplied) is var written && written != product ? written : null;
             case Binary { Op: BinOp.Add or BinOp.Sub, Width: <= 64 } sum:
                 {
-                    var ((left, first), (right, second)) = (Multiple(sum.Left), Multiple(sum.Right));
+                    var ((left, first, multiplied), (right, second, scaled)) = (Multiple(sum.Left), Multiple(sum.Right));
                     if (left is Const || left != right || ExprMap.Walk(left).Any(x => x is Load or Intrinsic or Unknown)) return null;
-                    return Times(left, sum.Op == BinOp.Add ? first + second : first - second, sum.Width);
+                    return Times(left, sum.Op == BinOp.Add ? first + second : first - second, sum.Width, multiplied || scaled);
                 }
             default:
                 return null;
@@ -119,25 +124,38 @@ public static class CanonicalForm
         int? Low(FrameAddress frame) => entry is { } remainder ? (int)((frame.Offset + remainder) & 15) : null;
     }
 
-    /// <summary>值写成某个值的常数倍；层层相乘、相移的合在一起。</summary>
-    private static (Expr Value, ulong Factor) Multiple(Expr e)
+    /// <summary>
+    /// 算完再截断写成在窄的宽度上算：加减乘、按位运算和左移的低位只取决于操作数的低位。
+    /// 有的编译器用 64 位的取址指令算 32 位的式子，有的直接在 32 位上算。有一处不是这几种就不改。
+    /// </summary>
+    private static Expr? Narrow(Expr e, int width) => e switch
     {
-        var factor = 1UL;
+        Const or Use or Ir.Convert { Kind: ConvKind.ZeroExtend or ConvKind.SignExtend or ConvKind.Truncate } => Fold.Convert(ConvKind.Truncate, e, width),
+        Binary { Op: BinOp.Shl, Right: Const by } shift when by.Value < (ulong)width => Narrow(shift.Left, width) is { } raised ? Fold.Binary(BinOp.Shl, raised, Expr.C(by.Value, width), width) : null,
+        Binary { Op: BinOp.Add or BinOp.Sub or BinOp.Mul or BinOp.And or BinOp.Or or BinOp.Xor } both => Narrow(both.Left, width) is { } left && Narrow(both.Right, width) is { } right ? Fold.Binary(both.Op, left, right, width) : null,
+        _ => null,
+    };
+
+    /// <summary>值写成某个值的常数倍；层层相乘、相移的合在一起。Multiplied 表示其中有乘法。</summary>
+    private static (Expr Value, ulong Factor, bool Multiplied) Multiple(Expr e)
+    {
+        var (factor, multiplied) = (1UL, false);
         while (true)
             switch (e)
             {
-                case Binary { Op: BinOp.Mul, Left: not Const, Right: Const by }: (e, factor) = (((Binary)e).Left, factor * by.Value); break;
-                case Binary { Op: BinOp.Mul, Left: Const by, Right: not Const }: (e, factor) = (((Binary)e).Right, factor * by.Value); break;
+                case Binary { Op: BinOp.Mul, Left: not Const, Right: Const by }: (e, factor, multiplied) = (((Binary)e).Left, factor * by.Value, true); break;
+                case Binary { Op: BinOp.Mul, Left: Const by, Right: not Const }: (e, factor, multiplied) = (((Binary)e).Right, factor * by.Value, true); break;
                 case Binary { Op: BinOp.Shl, Left: not Const, Right: Const by } when by.Value < (ulong)e.Width: (e, factor) = (((Binary)e).Left, factor << (int)by.Value); break;
-                default: return (e, factor);
+                default: return (e, factor, multiplied);
             }
     }
 
-    private static Expr Times(Expr value, ulong factor, int width) => (factor & Expr.Mask(width)) switch
+    /// <summary>倍数是 2 的幂时，原来带着乘法的仍写乘法，只有移位的写左移：值层还没有把左移读成倍数，两种写法暂时并存。</summary>
+    private static Expr Times(Expr value, ulong factor, int width, bool multiplied) => (factor & Expr.Mask(width)) switch
     {
         0 => Expr.C(0, width),
         1 => value,
-        var power when BitOperations.IsPow2(power) => new Binary(BinOp.Shl, value, Expr.C((ulong)BitOperations.Log2(power), width), width),
+        var power when !multiplied && BitOperations.IsPow2(power) => new Binary(BinOp.Shl, value, Expr.C((ulong)BitOperations.Log2(power), width), width),
         var other => new Binary(BinOp.Mul, value, Expr.C(other, width), width),
     };
 
@@ -150,7 +168,7 @@ public static class CanonicalForm
                 if (Rewrite(e, function.EntryStackRemainder) is { } expected) found.Add($"0x{statement.Address:x} {e} 应写成 {expected}");
         var observed = ObservedBits.Of(function);
         foreach (var define in function.Blocks.SelectMany(b => b.Statements).OfType<Define>())
-            if (define.Value is Insert part && Trimmed(part, observed.Mask(define.Target)) is { } trimmed)
+            if (define.Value is Insert part && Register(define) && observed.Mask(define.Target) is var mask && mask != 0 && Trimmed(part, mask) is { } trimmed)
                 found.Add($"0x{define.Address:x} {part} 带着没有人读的位，应写成 {trimmed}");
         return found;
     }
