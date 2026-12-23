@@ -20,8 +20,23 @@ namespace Cpp2CS.Machine.Ssa;
 /// </summary>
 public static class CanonicalForm
 {
-    /// <summary>表达式与部分写都改成规范写法，返回是否有改动。</summary>
-    internal static bool Run(MachineFunction function) => Expressions(function) | PartialWrites(function);
+    /// <summary>
+    /// 表达式与部分写都改成规范写法，返回是否有改动。传播和每次清理都会调用，多数时候函数没有变：看过的语句按身份记下，
+    /// 整个函数没有变过就不再看，有变化时只看新的语句。部分写要对整个函数求被读取的位，只在 first 与表达式都不再变时做：
+    /// 头一轮写入的值还是单个变量，改成零扩展之后搬得到使用处，留到最后就搬不动了。
+    /// </summary>
+    internal static bool Run(MachineFunction function, bool first)
+    {
+        var known = function.Settled?.Statements;
+        var count = function.Blocks.Sum(b => b.Statements.Count);
+        if (known is not null && known.Count == count && function.Settled!.Value.Removed == function.Dead.Count
+            && function.Blocks.All(b => b.Statements.All(known.Contains))) return false;
+        var changed = Expressions(function, known);
+        if (first || !changed) changed |= PartialWrites(function);
+        if (changed) return true;
+        function.Settled = (new(function.Blocks.SelectMany(b => b.Statements), ReferenceEqualityComparer.Instance), function.Dead.Count);
+        return false;
+    }
 
     /// <summary>
     /// 入口块里把没有定义的寄存器写进自己的帧：删去。调用会破坏、又不用来传实参的寄存器，入口时没有定义（返回地址除外）。
@@ -70,19 +85,37 @@ public static class CanonicalForm
     }
 
     /// <summary>各语句的表达式改成规范写法，返回是否有改动。</summary>
-    private static bool Expressions(MachineFunction function)
+    private static bool Expressions(MachineFunction function, HashSet<Stmt>? known)
     {
         var changed = false;
         foreach (var block in function.Blocks)
             for (var i = 0; i < block.Statements.Count; i++)
             {
                 var statement = block.Statements[i];
-                var rewritten = ExprMap.MapOperands(statement, e => ExprMap.Walk(e).Any(x => Rewrite(x, function.EntryStackRemainder) is not null) ? Of(e, function.EntryStackRemainder) : e);
+                if (known is not null && known.Contains(statement)) continue;
+                var rewritten = ExprMap.MapOperands(statement, e => Regular(e, function.EntryStackRemainder) ? e : Of(e, function.EntryStackRemainder));
                 if (ReferenceEquals(rewritten, statement)) continue;
                 block.Statements[i] = rewritten;
                 changed = true;
             }
         return changed;
+    }
+
+    /// <summary>整个表达式已经是规范写法。</summary>
+    private static bool Regular(Expr e, int? entry)
+    {
+        if (Rewrite(e, entry) is not null) return false;
+        switch (e)
+        {
+            case Use or Const or FrameAddress or Symbol: return true;
+            case Binary b: return Regular(b.Left, entry) && Regular(b.Right, entry);
+            case Ir.Convert c: return Regular(c.Operand, entry);
+            case Load l: return Regular(l.Address, entry);
+            default:
+                foreach (var child in ExprMap.Children(e))
+                    if (!Regular(child, entry)) return false;
+                return true;
+        }
     }
 
     /// <summary>表达式的规范写法，自下而上。entry 是入口 SP 除以 16 的余数，不知道时为 null。</summary>
