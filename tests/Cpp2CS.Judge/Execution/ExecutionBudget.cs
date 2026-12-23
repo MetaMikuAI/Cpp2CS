@@ -7,8 +7,8 @@ namespace Cpp2CS.Judge.Execution;
 /// </summary>
 internal sealed class ExecutionBudget(long methodSteps = ExecutionBudget.MethodSteps, long caseSteps = ExecutionBudget.CaseSteps, TimeSpan? hang = null)
 {
-    /// <summary>一组输入在一侧最多执行的步数。</summary>
-    public const long CaseSteps = 1_000_000;
+    /// <summary>一组输入在一侧最多执行的步数。同一段循环写成 CIL 的条数是机器码的好几倍，要留足余量，不能让原生跑得完的在这里停下。</summary>
+    public const long CaseSteps = 4_000_000;
     /// <summary>一个方法全部输入、两侧合计最多执行的步数。</summary>
     public const long MethodSteps = 40_000_000;
 

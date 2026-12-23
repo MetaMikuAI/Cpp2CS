@@ -56,6 +56,8 @@ internal static partial class ExecutionCheck
         var verbose = options.Contains("--verbose");
         var methodSteps = Option(options, "--method-steps") is { } steps ? long.Parse(steps, CultureInfo.InvariantCulture) : ExecutionBudget.MethodSteps;
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(methodSteps);
+        var caseSteps = Option(options, "--case-steps") is { } perCase ? long.Parse(perCase, CultureInfo.InvariantCulture) : ExecutionBudget.CaseSteps;
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(caseSteps);
         // 只防卡死：到了就中止整次运行，不影响任何一个方法的结论。
         var hang = TimeSpan.FromSeconds(Option(options, "--hang-limit") is { } seconds ? double.Parse(seconds, CultureInfo.InvariantCulture) : DefaultHangSeconds);
         if (options.Contains("--time-limit") && !quiet) Console.Error.WriteLine("--time-limit 不再使用：对照按执行步数限额，结论与机器快慢无关");
@@ -97,7 +99,7 @@ internal static partial class ExecutionCheck
                     outcome = new Outcome(ExecutionVerdict.NotWritten, 0, caseCount, 0, $"；{item.NotWrittenDetail ?? "没有方法体"}");
                 else
                 {
-                    try { outcome = Guarded(item.Instance, item.Definition, cecil, interpreter, machine, index, verbose, caseCount, maxExtraCases, item.Address, new(methodSteps, hang: hang)); }
+                    try { outcome = Guarded(item.Instance, item.Definition, cecil, interpreter, machine, index, verbose, caseCount, maxExtraCases, item.Address, new(methodSteps, caseSteps, hang)); }
                     catch (HangException) { Volatile.Write(ref hung, i); return; }
                 }
                 var text = $"0x{item.Address:x}\t{item.Name}\t{outcome.Verdict.Label()}\t{outcome.Matches}/{outcome.TotalCases}\t{outcome.Coverage:F2}\t{outcome.Detail.TrimStart('；')}\t{interpreter.EnteredCount}\t{outcome.ExtraCases}\t{outcome.CoveredBy}\t{outcome.BaseSummary}\t{outcome.OutsideFrozenRuntimeFunctions}\t{outcome.Steps}";
@@ -287,6 +289,7 @@ internal static partial class ExecutionCheck
     {
         budget ??= new();
         cecil.Context = tested;
+        index.BeginMethod();
         machine.OutsideFrozenRuntimeFunctions.Clear();
         var entry = nativeEntry ?? tested.Method.Address;
         if (index.Facts.Code.At(entry) is not { } function)
@@ -305,14 +308,23 @@ internal static partial class ExecutionCheck
         do { outcome = Pass(); } while (outcome is null);
         return outcome with { OutsideFrozenRuntimeFunctions = machine.OutsideFrozenRuntimeFunctions.Count, Steps = budget.Used };
 
-        // 同一组输入先解释 CIL，再执行原生码。CIL 用尽步数时原生照跑，据此区分发散与单纯太长。
-        (CilSide Cil, NativeSide Native) Both(World world, IReadOnlyList<byte[]> bits, IReadOnlyList<StackValue> values)
+        // 同一组输入先解释 CIL，再执行原生码，然后比较。CIL 用尽步数时原生照跑，已经记下的事件照样比较：
+        // 半途的执行也可能已经走错了。只有还看不出差别时才不下结论，这一次执行也不算覆盖。
+        (CilSide Cil, NativeSide Native, string? Difference, int EventIndex) Both(World world, IReadOnlyList<byte[]> bits, IReadOnlyList<StackValue> values)
         {
             var cil = interpreter.Run(world, executed, tested, values);
             budget.Spend(world.SynthesisSteps);
             if (cil.Exhausted && budget.MethodExhausted) throw new Unsupported(budget.Reason);
+            var covered = cil.Exhausted ? machine.Covered.ToArray() : null;
             var native = machine.Run(world, tested, signature, bits, cil.Callees, entry);
-            return cil.Exhausted ? throw new Unsupported(ExecutionBudget.DivergingReason) : (cil, native);
+            var difference = Trace.Compare(world, native, cil, out var eventIndex);
+            if (covered is not null && Trace.StoppedBefore(cil, difference, eventIndex))
+            {
+                machine.Covered.Clear();
+                machine.Covered.UnionWith(covered);
+                throw new Unsupported(ExecutionBudget.DivergingReason);
+            }
+            return (cil, native, difference, eventIndex);
         }
 
         // 一次重跑重建所有用例和覆盖统计，方法的预算不重置。
@@ -344,7 +356,7 @@ internal static partial class ExecutionCheck
                 {
                     foreach (var field in statics) world.PrepareStatic(field);
                     var (bits, values) = Arguments(world, interpreter, tested, signature);
-                    var (cil, native) = Both(world, bits, values);
+                    var (cil, native, difference, eventIndex) = Both(world, bits, values);
                     if (arrayAccesses is not null)
                     {
                         var completed = cil.ArrayAccesses!.Where(arrayInstructions.Contains).ToArray();
@@ -355,7 +367,6 @@ internal static partial class ExecutionCheck
                     if (native.PlannedThrowReached && cil.PlannedThrowReached) throwCases++;
                     if (Environment.GetEnvironmentVariable("EXECUTION_TRACE") == $"0x{tested.Method.Address:x}")
                         Console.WriteLine($"    种子 {seed}：{string.Join(" | ", cil.Events.Select(e => e.Text))}");
-                    var difference = Trace.Compare(world, native, cil, out var eventIndex);
                     if (difference is not null)
                     {
                         if (interpreter.Retry(cil, eventIndex, out var exhausted)) return null;
@@ -402,8 +413,7 @@ internal static partial class ExecutionCheck
                     {
                         foreach (var field in statics) world.PrepareStatic(field);
                         var (bits, values) = Arguments(world, interpreter, tested, signature);
-                        var (cil, native) = Both(world, bits, values);
-                        var difference = Trace.Compare(world, native, cil, out var eventIndex);
+                        var (cil, native, difference, eventIndex) = Both(world, bits, values);
                         if (difference is not null)
                         {
                             if (interpreter.Retry(cil, eventIndex, out var exhausted)) return null;
@@ -429,14 +439,9 @@ internal static partial class ExecutionCheck
                         }
                         if (currentStats.IsFull) break;
                     }
-                    catch (Unsupported) when (budget.MethodExhausted)
-                    {
-                        machine.Covered.Clear();
-                        machine.Covered.UnionWith(coveredSnapshot);
-                        break;
-                    }
                     catch (Unsupported e)
                     {
+                        // 方法的步数在这一组中途用尽也要记上：已经开始的输入没有结论，方法就不能算全部一致。
                         machine.Covered.Clear();
                         machine.Covered.UnionWith(coveredSnapshot);
                         extraCases++;

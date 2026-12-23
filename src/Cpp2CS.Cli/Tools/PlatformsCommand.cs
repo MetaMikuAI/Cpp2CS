@@ -38,7 +38,7 @@ internal static class PlatformsCommand
         var comparison = PlatformComparison.Of(runs);
         Directory.CreateDirectory(output);
         var originalDifferences = runs.ToDictionary(r => r.Name, OriginalDifference.Of);
-        var summary = Summary([.. runs.Select(PlatformShare.Of)], comparison) + Verdicts(comparison, runs) + Shapes(comparison, runs) + Originals(originalDifferences);
+        var summary = Summary([.. runs.Select(PlatformShare.Of)], comparison) + Verdicts(comparison, runs) + Shapes(comparison, runs) + Originals(originalDifferences, runs);
         File.WriteAllText(Path.Combine(output, "summary.txt"), summary);
         foreach (var (name, behind) in comparison.Behind)
             File.WriteAllLines(Path.Combine(output, $"behind-{name}.tsv"), behind.Select(Row)
@@ -128,22 +128,23 @@ internal static class PlatformsCommand
     }
 
     /// <summary>写出的方法与原版 IL 的差别。</summary>
-    private static string Originals(Dictionary<string, IReadOnlyList<OriginalDifference>> platforms)
+    private static string Originals(Dictionary<string, IReadOnlyList<OriginalDifference>> platforms, PlatformRun[] runs)
     {
         if (platforms.Values.All(d => d.Count == 0)) return "";
         var text = new StringBuilder().AppendLine().AppendLine("## 写出的方法与原版 IL 的差别（内联没折回、编译器删去的代码也算在内；内容不同的方法数/占字节，括号内为只是次序不同）");
-        text.AppendLine($"平台\t比较的方法\t{string.Join('\t', Aspects.Select(a => AspectNames[a]))}\t四项都相同\t疑似换名（调用/方法）\t其中同一地址");
-        foreach (var (name, differences) in platforms.Where(p => p.Value.Count > 0))
+        text.AppendLine($"平台\t比较的方法\t{string.Join('\t', Aspects.Select(a => AspectNames[a]))}\t四项都相同\t写成同一地址的另一个方法（调用/方法）\t只差类型实参\t形状相同的其他换名");
+        foreach (var run in runs.Where(r => platforms[r.Name].Count > 0))
         {
+            var (name, differences) = (run.Name, platforms[run.Name]);
             var total = Amount.Of(differences.Select(d => d.Method));
-            var renamed = differences.Where(d => d.Renamed.Count > 0).ToArray();
+            string Renamed(RenameKind kind) => run.FoldedEntries is null && kind == RenameKind.SameEntry ? "产物没有同址清单"
+                : $"{differences.Sum(d => d.Renamed.Count(r => r.Kind == kind))}/{differences.Count(d => d.Renamed.Any(r => r.Kind == kind))}";
             text.AppendLine($"{name}\t{total.Methods}\t" + string.Join('\t', Aspects.Select(a =>
                 {
                     var content = Amount.Of(differences.Where(d => d[a] == ShapeDifference.Content).Select(d => d.Method));
                     return $"{content.Methods}/{Percent(content.Percent(total))}（{differences.Count(d => d[a] == ShapeDifference.Order)}）";
                 }))
-                + $"\t{differences.Count(d => Aspects.All(a => d[a] == ShapeDifference.Same))}\t{renamed.Sum(d => d.Renamed.Count)}/{renamed.Length}"
-                + $"\t{renamed.Sum(d => d.Renamed.Count(r => r.SameEntry))}/{renamed.Count(d => d.Renamed.Any(r => r.SameEntry))}");
+                + $"\t{differences.Count(d => Aspects.All(a => d[a] == ShapeDifference.Same))}\t{Renamed(RenameKind.SameEntry)}\t{Renamed(RenameKind.TypeArguments)}\t{Renamed(RenameKind.Other)}");
         }
         return text.ToString();
     }
@@ -170,7 +171,7 @@ internal static class PlatformsCommand
 
     private static string OriginalRow(OriginalDifference row) => string.Join('\t', [row.Method.Address, row.Method.Bytes, row.Method.Identity,
         .. Aspects.Select(a => row[a].ToString().ToLowerInvariant()),
-        string.Join(" ; ", row.Renamed.Select(r => $"{r.Original} => {r.Recovered}{(r.SameEntry ? "（同一地址）" : "")}")),
+        string.Join(" ; ", row.Renamed.Select(r => $"{r.Original} => {r.Recovered}{r.Kind switch { RenameKind.SameEntry => "（同一地址）", RenameKind.TypeArguments => "（类型实参）", _ => "" }}")),
         string.Join(" ; ", Aspects.SelectMany(a => Items(a, row.Missing(a)))), string.Join(" ; ", Aspects.SelectMany(a => Items(a, row.Extra(a))))]);
 
     /// <summary>同样的项合成一条并写次数，按首次出现的次序。</summary>
