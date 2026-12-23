@@ -22,7 +22,7 @@ internal sealed partial class BodyBuilder
         // 条件读取的快照：只在分支会执行的那一路求值；未被选中的一路给类型默认值。
         foreach (var read in Reads(statement).Where(r => materialized.Contains(r) && conditional.TryGetValue(r, out _)))
         {
-            if (Read(read, statement.Address) is not { } readValue) continue;
+            if (Kept(Read(read, statement.Address)) is not { } readValue) continue;
             ManagedValue? guard = null;
             foreach (var path in conditional[read])
             {
@@ -52,7 +52,7 @@ internal sealed partial class BodyBuilder
                     output.Add(new ManagedAssignment(statement.Address, Local(values.Syms.Slice(read, part.Bit, part.Width), part.Leaf.Type), LocationValue(part.Leaf, statement.Address)));
                 continue;
             }
-            if (Read(read, statement.Address) is { } value)
+            if (Kept(Read(read, statement.Address)) is { } value)
             {
                 var assignment = new ManagedAssignment(statement.Address, Local(read, value.Type), value);
                 output.Add(assignment);
@@ -259,6 +259,9 @@ internal sealed partial class BodyBuilder
         output.Add(hole.Value);
         return null;
     }
+
+    /// <summary>落成局部的读取：长度的局部是 int，按 64 位使用时再扩展。</summary>
+    private static ManagedValue? Kept(ManagedValue? read) => read is ConversionValue { Kind: ConvKind.SignExtend, Operand: ArrayLengthValue or ArrayBoundValue } wide ? wide.Operand : read;
 
     private IReadOnlyList<ReadSym> Reads(Stmt statement) => values.ReadsAt(statement);
 

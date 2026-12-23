@@ -76,7 +76,7 @@ internal sealed partial class BodyBuilder
                     var type = oracle.TypeOf(phi) ?? expected ?? oracle.Unconstrained(phi.Width);
                     if (type is null) return Hole(address, "类型 φ 没有类型", expected);
                     phis.Add(phi);
-                    return Coerce(Local(phi, type), expected, address);
+                    return Coerce(Local(phi, type.Equals(types.Int64) && MergesLengths(phi, []) ? types.Int32 : type), expected, address);
                 }
             // 条件选择的一路是类型测试的结果时，各路分别转成 T：合成对象引用之后就分不出哪一路该取默认值。
             case OpSym { Op.Kind: OperatorKind.Select, Args: [var condition, var first, var second] }
@@ -136,6 +136,9 @@ internal sealed partial class BodyBuilder
             if (to == TypeKind.Bool && value.Width == 1) return value;
             // 1 位的真值（比较、逻辑运算）作为整数使用时须显式零扩展，即使布尔与目标整数的存储宽度相同。
             if (a == b && !(from == TypeKind.Bool && to == TypeKind.Int && value.Width < b)) return value;
+            // 扩展之后又截回来：取的是扩展之前的低位。
+            if (a > b && value is ConversionValue { Kind: ConvKind.SignExtend or ConvKind.ZeroExtend, Operand: var narrow } && types.Kind(narrow.Type) == TypeKind.Int && Width(narrow.Type) >= b)
+                return Coerce(narrow, expected, address);
             return new ConversionValue(a < b ? (ManagedTypes.IsSigned(value.Type) ? ConvKind.SignExtend : ConvKind.ZeroExtend) : ConvKind.Truncate, value, expected, b);
         }
         return value;
@@ -173,6 +176,32 @@ internal sealed partial class BodyBuilder
         IndirectValue indirect => Repeatable(indirect.Address),
         AddressValue address => Repeatable(address.Target),
         _ => false,
+    };
+
+    /// <summary>各来源都是数组的长度，或放得进 int 的常量：局部与长度的局部一样是 int，按 64 位使用时再扩展。</summary>
+    private bool MergesLengths(PhiSym phi, HashSet<PhiSym> seen)
+    {
+        if (!seen.Add(phi)) return true;
+        var measured = false;
+        foreach (var source in phi.Sources)
+            switch (source is null ? null : TypeOracle.LengthSource(source))
+            {
+                case ReadSym read when oracle.Locate(read.Address, read.Width) is { Kind: LocationKind.Length or LocationKind.Dimension }: measured = true; break;
+                case ConstSym { Signed: >= int.MinValue and <= int.MaxValue }: break;
+                case PhiSym inner when seen.Contains(inner): break;
+                case PhiSym inner when MergesLengths(inner, seen): measured = true; break;
+                default: return false;
+            }
+        return measured;
+    }
+
+    /// <summary>值是 int 的符号扩展，或放得进 int 的常量时，扩展之前的 int。符号扩展保持有符号和无符号两种次序，两边都这样时在 32 位上比，结果相同。</summary>
+    private ManagedValue? Unextended(ManagedValue value) => value switch
+    {
+        ConversionValue { Kind: ConvKind.SignExtend, Width: 64, Operand: { Width: 32 } narrow } when narrow.Type.Equals(types.Int32) => narrow,
+        ConstantValue { Width: 64 } constant when types.Kind(constant.Type) == TypeKind.Int && (long)constant.Bits is >= int.MinValue and <= int.MaxValue =>
+            new ConstantValue(constant.Bits & uint.MaxValue, types.Int32, 32),
+        _ => null,
     };
 
     private ManagedValue Constant(ConstSym constant, TypeRef? expected)
@@ -220,6 +249,7 @@ internal sealed partial class BodyBuilder
                         var wide = types.Integer(op.Args[0].Width, ManagedTypes.IsSigned(hint ?? left.Type));
                         (left, right) = (Coerce(left, wide, address), Coerce(right, wide, address));
                     }
+                    if (Unextended(left) is { } low && Unextended(right) is { } other) (left, right) = (low, other);
                     return new ComparisonValue(op.Op.Cond, left, right, types.Boolean);
                 }
             case OperatorKind.And or OperatorKind.Or:
@@ -664,6 +694,9 @@ internal sealed partial class BodyBuilder
 
     private ManagedValue IntegerSlice(ManagedValue source, int low, int width, TypeRef target, ulong address)
     {
+        // 只取扩展之前就有的那几位。
+        if (source is ConversionValue { Kind: ConvKind.SignExtend or ConvKind.ZeroExtend, Operand: var narrow } && types.Kind(narrow.Type) == TypeKind.Int && Width(narrow.Type) >= low + width)
+            return IntegerSlice(narrow, low, width, target, address);
         var sourceWidth = Width(source.Type);
         var integer = types.Kind(source.Type) is TypeKind.Float or TypeKind.Double ? types.Integer(sourceWidth, false) : source.Type;
         var value = Coerce(source, integer, address);

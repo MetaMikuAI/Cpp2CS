@@ -88,7 +88,7 @@ internal sealed partial class BodyBuilder
             if (types.Kind(value.Type) == TypeKind.Pointer) value = new ConversionValue(ConvKind.ZeroExtend, value, types.Integer(64, false), 64);
             if (part.FieldBit != 0)
                 value = new BinaryValue(BinOp.LShr, value, new ConstantValue((ulong)part.FieldBit, types.Int32, 32), value.Type, Width(value.Type));
-            return new ConversionValue(ConvKind.Truncate, value, types.Integer(read.Width, true), read.Width);
+            return Coerce(value, types.Integer(read.Width, true), address);
         }
         // 引用所指标量的低位：读出整个标量再截断，不必换掉引用的类型。
         if (location.Reinterpreted && oracle.TypeOf(location.Base!) switch { ByRefRef r => r.Element, PointerRef p => p.Element, _ => null } is { } held && read.Width < StorageBits(held))
@@ -148,11 +148,12 @@ internal sealed partial class BodyBuilder
                     ManagedValue value = new MultiArrayElementValue(array, indices, element, Width(element));
                     return path.Count == 0 ? value : Nest(store ? new AddressValue(value) : value, path, location.Type, store, address);
                 }
+            // 长度取出来是 int；按 64 位读的扩展到 64 位，两边的运算和比较才一样宽。
             case LocationKind.Dimension or LocationKind.LowerBound:
-                return new ArrayBoundValue(View(location.Base!, location.Through ?? oracle.TypeOf(location.Base!), address), (int)location.ConstantIndex,
-                    location.Kind == LocationKind.LowerBound, types.Int32);
+                return Coerce(new ArrayBoundValue(View(location.Base!, location.Through ?? oracle.TypeOf(location.Base!), address), (int)location.ConstantIndex,
+                    location.Kind == LocationKind.LowerBound, types.Int32), location.Type, address);
             case LocationKind.Length:
-                return new ArrayLengthValue(View(location.Base!, location.Through ?? oracle.TypeOf(location.Base!), address), types.Int32, 32);
+                return Coerce(new ArrayLengthValue(View(location.Base!, location.Through ?? oracle.TypeOf(location.Base!), address), types.Int32, 32), location.Type, address);
             case LocationKind.StringLength:
                 return new StringLengthValue(View(location.Base!, types.String, address), types.Int32);
             case LocationKind.Local:

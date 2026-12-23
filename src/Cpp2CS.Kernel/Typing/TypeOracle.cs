@@ -840,7 +840,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             var dimension = offset / Layout.ArrayBoundSize;
             var boundOffset = offset % Layout.ArrayBoundSize;
             if (boundOffset == Layout.ArrayBoundLength && width is 32 or 64)
-                return new(LocationKind.Dimension, multiArray, null, dimension, null, [], types.Int32);
+                return new(LocationKind.Dimension, multiArray, null, dimension, null, [], types.Integer(width, true));
             if (boundOffset == Layout.ArrayBoundLowerBound && width == 32)
                 return new(LocationKind.LowerBound, multiArray, null, dimension, null, [], types.Int32);
             return null;
@@ -855,7 +855,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         {
             case ArrayRef array:
                 {
-                    if (index is null && offset == Layout.ArrayMaxLength && width is 32 or 64) return Through(new(LocationKind.Length, root, null, 0, null, [], types.Int32));
+                    if (index is null && offset == Layout.ArrayMaxLength && width is 32 or 64) return Through(new(LocationKind.Length, root, null, 0, null, [], types.Integer(width, true)));
                     if (!array.IsVector) return Through(MultiElement(root, array, offset, index, scale, width));
                     // 可变大小的元素：codegen 按数组类的 element_size 计算下标，只按位置访问。
                     if (width < 0 && SharedTypes.IsVariableSized(array.Element) && offset == Layout.ArrayData && scale == 1

@@ -200,9 +200,12 @@ internal static class LocationChecks
         new() { Index = index, Owner = owner, Name = $"F{index}", Type = type, Attributes = access, Offset = offset };
 
     /// <summary>按完整流程写出方法体，返回各语句与洞的个数。</summary>
-    internal static (ManagedStatement[] Statements, int Holes) Lowered(FoldedCallChecks.Fixture f, MethodDef caller, params Stmt[] statements)
+    internal static (ManagedStatement[] Statements, int Holes) Lowered(FoldedCallChecks.Fixture f, MethodDef caller, params Stmt[] statements) =>
+        Lowered(f, caller, [new Block(0) { End = 0x100, Statements = [.. statements, new Return(0xf0)] }]) is var (blocks, holes) ? ([.. blocks.SelectMany(b => b.Statements)], holes) : default;
+
+    internal static (IReadOnlyList<ManagedBlock> Blocks, int Holes) Lowered(FoldedCallChecks.Fixture f, MethodDef caller, Block[] blocks)
     {
-        var function = new MachineFunction { Entry = 0, Range = new(0, 0x100, CodeRegion.Managed, default), Blocks = [new Block(0) { End = 0x100, Statements = [.. statements, new Return(0xf0)] }] };
+        var function = new MachineFunction { Entry = 0, Range = new(0, 0x100, CodeRegion.Managed, default), Blocks = [.. blocks] };
         function.Renumber();
         var facts = f.BuildFacts([]);
         var method = new MethodRef(caller, [], []);
@@ -210,7 +213,7 @@ internal static class LocationChecks
         var environment = new MethodEnvironment(method, signature, new CallShapes(facts, facts.Abi, (_, _) => false)) { Layout = new([]) };
         var analysis = new MethodAnalysis(method, 0, signature, function, new(), environment.Layout, ValueModel.Build(function, environment)) { Environment = environment };
         var lowered = MethodDecompiler.Lower(analysis, f.Types, facts, _ => null, _ => null);
-        return (lowered.Body?.Blocks.SelectMany(b => b.Statements).ToArray() ?? [], lowered.Holes.Count);
+        return (lowered.Body?.Blocks ?? [], lowered.Holes.Count);
     }
 
     /// <summary>对第一个字段调用时地址与外层结构体相同，接收者要写成字段的地址。</summary>
