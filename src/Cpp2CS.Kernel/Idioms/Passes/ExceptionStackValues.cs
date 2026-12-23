@@ -16,8 +16,8 @@ internal static class ExceptionStackValues
         : offset is Binary { Op: BinOp.Mul, Left: var scaled, Right: Const { Value: 8 } } ? scaled : null;
 
     /// <summary>
-    /// 栈深是常量的路径：下标在帧提升之后才折叠成常量，读写都落在提升时没有划出单元的固定帧槽上，留着就没有托管表达。
-    /// 这时按帧模型再转发一次。所有写入都属于某个单元时不做，单元内的读写由提升决定；残留的读写碰到已提升的单元时也不做：
+    /// 栈深是常量的路径：下标在帧提升之后才折叠成常量，读写都落在当时按整段登记、没有提升的固定帧槽上，留着就没有托管表达。
+    /// 这时按帧模型再转发一次。没有这样的写入时不做；残留的读写碰到已提升的单元时也不做：
     /// 那个单元的写入已经变成 SSA 值，帧模型看不见，会转发到过期的写入。
     /// </summary>
     public static bool FixedSlots(MachineFunction function, MemoryLayout layout, IFrameCallEffects effects, (long Start, long End)? privateHome,
@@ -28,7 +28,7 @@ internal static class ExceptionStackValues
         bool Promoted(long offset, int bytes) => At(offset) is var (space, start)
             && layout.Cells.Any(c => c.Promoted && c.Space == space && c.Start < start + bytes && start < c.Start + c.Size);
         if (!statements.Any(s => s is Store { Target: FrameAddress target } store
-            && At(target.Offset) is var (space, start) && layout.Find(space, start, store.Value.Width / 8) is null)) return false;
+            && At(target.Offset) is var (space, start) && layout.Find(space, start, store.Value.Width / 8) is not { Promoted: true })) return false;
         if (statements.OfType<Store>().Any(s => s.Target is FrameAddress target && Promoted(target.Offset, s.Value.Width / 8))
             || statements.SelectMany(ExprMap.Operands).SelectMany(ExprMap.Walk).Any(e => e is Load { Address: FrameAddress from } load && Promoted(from.Offset, load.Width / 8))) return false;
         return FrameForwarding.Run(function, effects, privateHome);

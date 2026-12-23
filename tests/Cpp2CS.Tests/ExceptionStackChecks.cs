@@ -159,13 +159,14 @@ internal static class ExceptionStackChecks
         }
     }
 
-    /// <summary>栈深已是常量：push 写固定槽，合流后 top() 读同一槽。单元覆盖这个槽、地址传给会保留它的调用时都不动。</summary>
+    /// <summary>栈深已是常量：push 写固定槽，合流后 top() 读同一槽。已提升的单元覆盖这个槽、地址传给会保留它的调用时都不动。</summary>
     private static void Fixed(Assertions check)
     {
         Cell[] none = [], other = [new(0, LocalSpace.Frame, -64, 8, null)], covered = [new(0, LocalSpace.Frame, -32, 8, "地址运算")];
         check.Equal((true, 0), FixedSlots(none, null), "常量栈深：读取换成写入的值，写入随之删除");
         check.Equal((true, 0), FixedSlots(other, null), "常量栈深：单元在别处，仍然转发");
-        check.Equal((false, 1), FixedSlots(covered, null), "常量栈深：写入属于已有单元，由提升决定，不在这里转发");
+        check.Equal((true, 0), FixedSlots(covered, null), "常量栈深：按整段登记、没有提升的单元还在内存里，照样转发");
+        check.Equal((false, 1), FixedSlots([covered[0] with { Escape = null }], null), "反例：写入属于已提升的单元，由提升决定，不在这里转发");
         check.Equal((false, 1), FixedSlots(none, -32), "常量栈深：槽的地址被调用保留，读写都留下");
         check.Equal((true, 0), FixedSlots(none, -8), "常量栈深：调用保留的是更高处的地址，不妨碍转发");
         check.Equal((false, 1), FixedSlots([new(0, LocalSpace.Frame, -28, 8, null)], null), "常量栈深：槽与已提升的单元重叠，那里的写入已是 SSA 值，不转发");
