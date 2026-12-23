@@ -111,6 +111,62 @@ internal sealed class Program
         return predecessors.GetValueOrDefault(block) ?? [];
     }
 
+    /// <summary>块之后可能到的块：正常的边，块里有语句可能抛出时加上处理块。</summary>
+    public IEnumerable<ulong> Onward(ulong block)
+    {
+        var next = Blocks[block].Statements.SelectMany(ManagedValues.Edges).Select(e => e.Target);
+        if (HandlerOf(block) is { } region && Enumerable.Range(0, Blocks[block].Statements.Count).Any(i => MayThrow(block, i))) next = next.Append(region.HandlerEntry);
+        return next.Where(Blocks.ContainsKey).Distinct();
+    }
+
+    /// <summary>从 from 出发，不经过 at 也不重新赋值，就能走到 variable 的某次使用；途中抛出、经处理块走到的也算。</summary>
+    public bool UsedWithout(Variable variable, (ulong Block, int Index) from, (ulong Block, int Index) at)
+    {
+        var pending = new Stack<(ulong Block, int Index)>([from]);
+        var seen = new HashSet<ulong> { from.Block };
+        while (pending.TryPop(out var now))
+        {
+            var statements = Blocks[now.Block].Statements;
+            var (thrown, passed) = (false, true);
+            for (var i = now.Index; i < statements.Count; i++)
+            {
+                if (now.Block == at.Block && i == at.Index) { passed = false; break; }
+                if (Uses(statements[i]).Contains(variable)) return true;
+                thrown |= MayThrow(now.Block, i);
+                if (Definitions(statements[i]).Contains(variable)) { passed = false; break; }
+            }
+            var next = passed ? ManagedValues.Edges(statements[^1]).Select(e => e.Target) : [];
+            if (thrown && HandlerOf(now.Block) is { } region) next = next.Append(region.HandlerEntry);
+            foreach (var target in next)
+                if (Blocks.ContainsKey(target) && seen.Add(target)) pending.Push((target, 0));
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 从 from 走到 to 之前不调用、不抛出，也不读写局部以外的存储：静态构造放在两处中的哪一处都一样。
+    /// 实参里的强制转换除外：IL 先转换再 newobj，生成的代码先分配，转换写在传实参的地方。
+    /// </summary>
+    public bool Quiet((ulong Block, int Index) from, (ulong Block, int Index) to)
+    {
+        var pending = new Stack<(ulong Block, int Index)>([from]);
+        var seen = new HashSet<ulong> { from.Block };
+        while (pending.TryPop(out var now))
+        {
+            var (statements, ops) = (Blocks[now.Block].Statements, Units[BlockUnits[now.Block]].Ops);
+            var arrives = now.Block == to.Block && to.Index >= now.Index;
+            for (var i = now.Index; i < (arrives ? to.Index : statements.Count); i++)
+            {
+                if (statements[i] is ManagedCheck { Exception.DeclaringType: DefinitionRef { Definition.FullName: "System.InvalidCastException" } }) continue;
+                if (MayThrow(now.Block, i) || ops.Any(o => o.Statement == i && o is LoadOp { Place.Root: not RootKind.Cell } or StoreOp { Place.Root: not RootKind.Cell })) return false;
+            }
+            if (!arrives)
+                foreach (var target in ManagedValues.Edges(statements[^1]).Select(e => e.Target))
+                    if (seen.Add(target)) pending.Push((target, 0));
+        }
+        return true;
+    }
+
     private Dictionary<ulong, ulong>? dominators;
 
     /// <summary>块的直接支配者：沿正常的边从方法入口出发；入口与只经异常进入的块没有。</summary>

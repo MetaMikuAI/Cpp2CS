@@ -3,13 +3,14 @@ using Cpp2CS.Ir;
 
 namespace Cpp2CS.Recovery.Inlining;
 
-/// <summary>新对象的基类构造已下降，分配类型的构造仍待模板证明。</summary>
 /// <summary>新对象上还没有证出来的构造。Base 是看得见的基类构造调用；它也内联没了时为 null，Address 是分配处。</summary>
 internal sealed record PendingConstruction(ulong Address, DefinitionRef Allocated, MethodRef? Base)
 {
     /// <summary>分配所在的块与分配的地址。</summary>
     public ulong? Block { get; init; }
-    public ulong? Allocation { get; init; }
+    public ulong Allocation { get; init; }
+    /// <summary>这个块里在分配之前执行的语句的地址：分配自己不在方法体里，由它们定出原来的位置。</summary>
+    public IReadOnlySet<ulong> Earlier { get; init; } = new HashSet<ulong>();
 }
 
 /// <summary>内联逆的结果；Rules 是按原生代码直接写出的访问（inline.unfolded）与成立的内联证明（inline.proof）。</summary>
@@ -857,19 +858,46 @@ internal sealed class InlineProof
         }
     }
 
-    /// <summary>分配一次之后这个块可能执行好几次：分配在循环外、使用在循环里，不能在这里写 newobj。</summary>
+    /// <summary>分配一次之后这个块可能执行好几次：分配在循环外、使用在循环里，不能在这里写 newobj。经处理块绕回来也算。</summary>
     private static bool Repeats(Program program, ulong block, ulong allocation)
     {
         if (block == allocation) return false;
         var pending = new Stack<ulong>([block]);
         var seen = new HashSet<ulong>();
         while (pending.TryPop(out var at))
-            foreach (var next in program.Blocks[at].Statements.SelectMany(ManagedValues.Edges).Select(e => e.Target).Where(program.Blocks.ContainsKey))
+            foreach (var next in program.Onward(at))
             {
                 if (next == block) return true;
                 if (next != allocation && seen.Add(next)) pending.Push(next);
             }
         return false;
+    }
+
+    /// <summary>原生的分配在方法体里的位置：分配所在的块里第一条不在它之前的语句。写回了的 newobj 按各自分配的先后算。</summary>
+    private static (ulong Block, int Index) Allocated(Program program, PendingConstruction pending, IReadOnlyDictionary<Variable, PendingConstruction> all)
+    {
+        bool Before(ManagedStatement statement) => pending.Earlier.Contains(statement is ManagedAssignment { Target.Variable: var target, Value: NewObjectValue } && all.GetValueOrDefault(target) is { } other && other.Block == pending.Block
+            ? other.Allocation : statement.Address);
+        var block = pending.Block is { } at && program.Blocks.ContainsKey(at) ? at : program.Entry;
+        var statements = program.Blocks[block].Statements;
+        return (block, Math.Min(statements.Count - 1, statements.TakeWhile(Before).Count()));
+    }
+
+    /// <summary>
+    /// 在 start 写 newobj 与在原来的位置分配有什么不同；没有时为 null。替换的证明从 start 开始，看不到分配与 start 之间，也看不到不经过 start 的路径：
+    /// 异常去向相同；对象的每次使用之前必经 start，途中抛出的也算；分配一次只构造一次；
+    /// 分配会触发静态构造时，两处之间没有能看出先后的操作。
+    /// </summary>
+    private static string? Misplaced(Program program, EntryFacts facts, Variable variable, PendingConstruction pending, (ulong Block, int Index) allocation, (ulong Block, int Index) start)
+    {
+        if (program.HandlerOf(allocation.Block)?.HandlerEntry != program.HandlerOf(start.Block)?.HandlerEntry) return "分配与构造的异常去向不同";
+        if (Repeats(program, start.Block, allocation.Block)) return "分配一次而构造会做好几次";
+        var ahead = start.Block == allocation.Block && start.Index <= allocation.Index;
+        if (!ahead && program.UsedWithout(variable, allocation, start)) return "有的路径不经过构造就用到对象";
+        if (ClassInitialization.TriggersOnNewObject(pending.Allocated) && !ClassInitialization.ConstructedAtStartup(pending.Allocated.Definition)
+            && !facts.At(allocation.Block, allocation.Index).Initialized.Contains(pending.Allocated)
+            && !(ahead ? program.Quiet(start, allocation) : program.Quiet(allocation, start))) return $"{pending.Allocated} 的静态构造与途中的操作换了先后";
+        return null;
     }
 
     /// <summary>构造函数里什么也没有，最多调用同样是空的 object 构造函数：内联之后不留痕迹。</summary>
@@ -879,39 +907,39 @@ internal sealed class InlineProof
     /// <summary>
     /// 待证构造：分配与分配类型的构造函数内联后剩下的区域，等于某个构造函数的 newobj 时，写成 newobj（透明）。
     /// 区域从分配处开始：新对象在第一次使用之前分配。基类的构造调用看得见时区域必须盖住它；看不见时必须盖住第一次使用。
-    /// 都证不出、又有什么也不做的无参构造函数时，内联了它本来就不留痕迹，直接在第一次使用之前写 newobj。
+    /// 都证不出、又有什么也不做的无参构造函数时，内联了它本来就不留痕迹，直接在第一次使用之前或原来分配的地方写 newobj。
     /// </summary>
     private ManagedBody Constructions(ManagedBody body, IReadOnlyDictionary<Variable, PendingConstruction> constructions, Dictionary<Variable, string> failed)
     {
         // 构造函数里又分配别的对象时，里面那个后分配；它先写回 newobj，外面的模板才对得上。所以从后往前认，有一个认出来就把剩下的再试一遍。
         for (var before = body; ; before = body)
         {
-            body = Construct(body, constructions.Reverse(), failed);
+            body = Construct(body, constructions, failed);
             if (ReferenceEquals(before, body) || Spent) return body;
         }
     }
 
-    private ManagedBody Construct(ManagedBody body, IEnumerable<KeyValuePair<Variable, PendingConstruction>> constructions, Dictionary<Variable, string> failed)
+    private ManagedBody Construct(ManagedBody body, IReadOnlyDictionary<Variable, PendingConstruction> constructions, Dictionary<Variable, string> failed)
     {
-        foreach (var (variable, pending) in constructions)
+        foreach (var (variable, pending) in constructions.Reverse())
         {
             if (constructed.Contains(variable) || pending.Base is { } parent && PendingCall(body, variable, parent) is null) continue;
             var (program, facts) = Analysis(body);
-            var allocated = pending.Block is { } at && program.Blocks.ContainsKey(at) ? at : program.Entry;
-            // 第一次用到对象的地方：基类构造所在的块里的，和更早的块里的。分配在循环外、第一次使用在循环里时，构造在分配所在的块里就做完了。
+            var allocation = Allocated(program, pending, constructions);
+            var allocated = allocation.Block;
+            // 起点：基类构造所在的块里第一次用到对象的地方；更早的块里已经用到时，再从那里试。
+            var starts = new List<(ulong Block, int Index)>();
             var called = pending.Base is { } own ? PendingCall(body, variable, own) : null;
-            var used = new List<(ulong Block, int Index)>();
-            if (called is var (calledBlock, calledIndex)) used.Add((calledBlock, program.Blocks[calledBlock].Statements.Take(calledIndex + 1).ToList().FindIndex(s => Program.Uses(s).Contains(variable))));
-            if (FirstUse(program, variable, allocated) is { } use) used.Add(use);
-            if (used.Count == 0) { failed[variable] = "说不清对象从哪里开始使用"; continue; }
-            used = used.Select(s => Repeats(program, s.Block, allocated) ? (allocated, program.Blocks[allocated].Statements.Count - 1) : s).Distinct().ToList();
-            var anchor = called ?? used[0];
-            // 起点：内联的构造函数紧接着分配开始，先从那里试；中间夹着别的语句时不成立，再从第一次用到的地方往前试。
-            // 只从后面起步，构造函数开头的内存屏障会留在 newobj 之前。
-            var starts = used.SelectMany(s => Before(program, s, allocated));
-            if (pending.Allocation is { } made && program.Blocks[allocated].Statements.ToList().FindIndex(s => s.Address > made) is >= 0 and var next) starts = starts.Prepend((allocated, next));
+            if (called is var (calledBlock, calledIndex)) starts.Add((calledBlock, program.Blocks[calledBlock].Statements.Take(calledIndex + 1).ToList().FindIndex(s => Program.Uses(s).Contains(variable))));
+            if (FirstUse(program, variable, allocated) is { } use && !starts.Contains(use)) starts.Add(use);
+            // 分配在循环外、第一次使用在循环里：构造在分配所在的块里就做完了，区域从那里算起。
+            starts = starts.Select(s => Repeats(program, s.Block, allocated) ? (allocated, program.Blocks[allocated].Statements.Count - 1) : s).Distinct().ToList();
+            var anchor = called ?? starts.FirstOrDefault();
             var local = program.LocalOf(variable)!;
             var prover = Prover();
+            // 对象上再没有别的构造调用：几条路径各有一次基类构造时，只收进一次不算写回。
+            bool Whole(ManagedBody replaced) => !replaced.Blocks.SelectMany(b => b.Statements)
+                .Any(s => s is ManagedCall { Invocation: { Method.Method.Name: ".ctor", Receiver: LocalValue receiver } } && receiver.Variable.Equals(variable));
             var reasons = new List<string>();
             var done = false;
             MethodRef? empty = null;
@@ -919,13 +947,15 @@ internal sealed class InlineProof
             {
                 var method = new MethodRef(definition, pending.Allocated.Arguments, []);
                 if (Template(method) is not { } template) { reasons.Add(definition.Address == 0 ? "构造函数没有原生代码" : "构造函数不能作模板"); continue; }
-                if (pending.Base is null && definition.Parameters.Count == 0 && LeavesNothing(template) && evidence.CallFailure(method, pending.Allocated, null) is null) { empty = method; continue; }
-                string? nearest = null;
-                foreach (var (block, start) in starts.Distinct())
+                if (pending.Base is null && definition.Parameters.Count == 0 && LeavesNothing(template) && Whole(body) && evidence.CallFailure(method, pending.Allocated, null) is null) { empty = method; continue; }
+                string? nearest = starts.Count == 0 ? "说不清对象从哪里开始使用" : null;
+                // 内联的构造函数紧接着分配开始，先从那里试；只从第一次用到的地方往前试，构造函数开头的内存屏障会留在 newobj 之前。
+                foreach (var (block, start) in starts.SelectMany(s => Before(program, s, allocated)).Prepend(allocation).Take(starts.Count == 0 ? 0 : int.MaxValue).Distinct())
                 {
                     if (Spent) { reasons.Add(Exhausted); break; }
+                    if (Misplaced(program, facts, variable, pending, allocation, (block, start)) is { } misplaced) { nearest ??= misplaced; continue; }
                     var outcome = Prove(prover, program, facts, block, start, new Candidate(method, template, ReplacementKind.Construct, local),
-                        point => point.Block == anchor.Block && point.Statement == anchor.Index);
+                        point => point.Block == anchor.Block && point.Statement == anchor.Index, Whole);
                     if (InlineTrace.For(caller.Method))
                     {
                         InlineTrace.Template(caller.Method, template.Body);
@@ -945,10 +975,11 @@ internal sealed class InlineProof
             }
             if (!done && empty is not null)
             {
-                var (block, first) = used[0];
-                var written = new ManagedAssignment(program.Blocks[block].Statements[first].Address, local, new NewObjectValue(empty, []) { Transparent = true, ProofBody = Template(empty)!.Body });
-                body = Adopt(body with { Blocks = body.Blocks.Select(b => b.Address != block ? b : b with { Statements = [.. b.Statements.Take(first), written, .. b.Statements.Skip(first)] }).ToArray() },
-                    written.Address, "construct+empty", empty);
+                // 写在第一次使用之前；那里与原来的分配不一样时，原来在哪里分配就写在哪里。
+                var (block, first) = starts.Where(s => Misplaced(program, facts, variable, pending, allocation, s) is null).Append(allocation).First();
+                var made = new ManagedAssignment(program.Blocks[block].Statements[first].Address, local, new NewObjectValue(empty, []) { Transparent = true, ProofBody = Template(empty)!.Body });
+                body = Adopt(body with { Blocks = body.Blocks.Select(b => b.Address != block ? b : b with { Statements = [.. b.Statements.Take(first), made, .. b.Statements.Skip(first)] }).ToArray() },
+                    made.Address, "construct+empty", empty);
                 done = true;
             }
             if (done) constructed.Add(variable);

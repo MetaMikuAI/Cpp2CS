@@ -2,6 +2,7 @@ using Cpp2CS.Facts;
 using Cpp2CS.Ir;
 using Cpp2CS.Machine.Flow;
 using Cpp2CS.Recovery.Control;
+using Cpp2CS.Recovery.Inlining;
 using Cpp2CS.Recovery.Memory;
 using Cpp2CS.Recovery.Runtime;
 using Cpp2CS.Recovery.Calls;
@@ -65,7 +66,7 @@ internal sealed partial class BodyBuilder
             && allocatedType.Definition != declaring.Definition)
         {
             pendingReceiver = Local(construction, allocatedType);
-            pendingConstructions.TryAdd(pendingReceiver.Variable, new(call.Address, allocatedType, callee));
+            pendingConstructions.TryAdd(pendingReceiver.Variable, Awaited(construction.Site, call.Address, allocatedType, callee));
             construction = null;
         }
         if (ancestor is not null && pendingReceiver is null && (construction is not null
@@ -200,6 +201,14 @@ internal sealed partial class BodyBuilder
             && m.GenericParameters.Count == 0 && m.Parameters.Count == method.Parameters.Count
             && m.Parameters.Zip(method.Parameters).All(p => TypeRefs.SameInstantiation(p.First.Type, p.Second.Type)));
         return constructor is null ? null : new MethodRef(constructor, [], []);
+    }
+
+    /// <summary>待证的构造。分配自己不写进方法体，留下它在哪个块、之前有哪些语句，供证明时定出原来的位置。</summary>
+    private PendingConstruction Awaited(Call allocation, ulong address, DefinitionRef type, MethodRef? parent)
+    {
+        var block = values.BlockOf(allocation);
+        var index = block.Statements.IndexOf(allocation);
+        return new(address, type, parent) { Block = block.Start, Allocation = allocation.Address, Earlier = block.Statements.Take(index).Select(s => s.Address).Except(block.Statements.Skip(index).Select(s => s.Address)).ToHashSet() };
     }
 
     /// <summary>构造函数没有返回值；以尾调用进入时，构造之后就是返回。</summary>
@@ -357,7 +366,7 @@ internal sealed partial class BodyBuilder
             owner.constructions[(ResultSym)Result] = call;
             if (owner.inlinedConstructions.Find(call) is not { } inlined) return;
             var local = owner.Local(Result, inlined.Type);
-            owner.pendingConstructions[local.Variable] = new(inlined.Address, inlined.Type, inlined.Base) { Block = block.Start, Allocation = call.Address };
+            owner.pendingConstructions[local.Variable] = owner.Awaited(call, inlined.Address, inlined.Type, inlined.Base);
         }
         public MethodRef? ExceptionConstructor(string fullName) => owner.Constructor(fullName);
         public bool IsCurrent(MethodRef target) => target.Method == owner.analysis.Method.Method;

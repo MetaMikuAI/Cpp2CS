@@ -38,6 +38,7 @@ internal static partial class InlineRulesChecks
         Referrers_FilterBeforeCap(check);
         Foldback(check);
         Constructions(check);
+        ConstructionPlaces(check);
         Async(check);
     }
 
