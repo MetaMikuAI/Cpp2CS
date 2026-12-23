@@ -87,7 +87,7 @@ internal static class StackMethodInfo
         foreach (var block in function.Blocks)
             for (var i = 0; i < block.Statements.Count; i++)
                 foreach (var load in ExprMap.Operands(block.Statements[i]).SelectMany(ExprMap.Walk).OfType<Load>())
-                    if (load.Width == 64 && Idioms.InterfaceDispatchPass.Linear(full.Of(load.Address)) is var (field, terms)
+                    if (load.Width == 64 && Idioms.InterfaceLookups.Linear(full.Of(load.Address)) is var (field, terms)
                         && (field == (ulong)layout.MethodKlass || field == (ulong)layout.MethodRgctxData) && terms.ToArray() is [{ Key: var root, Value: 1 }]
                         && (root is Use { Width: 64, Variable: var held } ? inputs.Contains(held) : Input(root, block, i))) return true;
         return false;

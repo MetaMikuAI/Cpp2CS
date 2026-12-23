@@ -990,45 +990,11 @@ internal static class InternalCallAndHelperChecks
         var wrapped = new ProgramFacts(facts);
         var state = new IdiomState(new IdiomRewriter(wrapped), fn);
         check.True(state.InterfaceDispatch(), "双臂尾派发支持零号槽位与调用后纯跳转续接块桥接");
-        var calls = fn.Blocks.Where(b => !state.removed.Contains(b)).SelectMany(b => b.Statements).OfType<Call>().ToArray();
+        state.Cleanup();
+        var calls = fn.Blocks.SelectMany(b => b.Statements).OfType<Call>().ToArray();
         check.True(calls.Any(c => c.Op is { Kind: OpKind.InterfaceInvokeData, Operand: System.Runtime.CompilerServices.ITuple { Length: 2 } pair } && pair[1] is 0)
             && calls.Count(c => c.Kind == CallKind.Indirect) == 1,
             "零号槽位双臂派发折叠为一次 InterfaceInvokeData 与一次间接调用");
-
-        // 反例：槽位为 1 但快路径缺少槽位偏移项时不误折叠
-        var negEntry = new Block(0) { End = 4 };
-        var negHead = new Block(4) { End = 0x10 };
-        var negSlow = new Block(0x10) { End = 0x20 };
-        var negHit = new Block(0x20) { End = 0x30 };
-        var negMerge = new Block(0x30) { End = 0x38 };
-        var negRet = new Variable(Storage.Gpr(0), 10);
-        negEntry.Statements.Add(new Jump(0, 4));
-        negHead.Statements.Add(new Branch(8, found, 0x10, 0x20));
-        negHit.Statements.Add(listedOffset);
-        negSlow.Statements.Add(new Call(0x10, CallKind.Direct, Expr.C(lookup, 64))
-        {
-            Arguments = [new Use(obj, 64), new Use(iface, 64), Expr.C(1, 32)],
-            Sources = [Storage.Gpr(0), Storage.Gpr(1), Storage.Gpr(2)],
-            Results = [Storage.Gpr(0)],
-            Defines = [negRet],
-        });
-        negSlow.Statements.Add(new Call(0x18, CallKind.Indirect, new Load(new Use(negRet, 64), 64)) { Arguments = [new Use(obj, 64)] });
-        negHit.Statements.Add(new Call(0x20, CallKind.Indirect, new Load(slotPtr, 64)) { Arguments = [new Use(obj, 64)] });
-        negMerge.Statements.Add(new Return(0x34));
-        MachineFunction.AddEdge(negEntry, negHead);
-        MachineFunction.AddEdge(negHead, negSlow);
-        MachineFunction.AddEdge(negHead, negHit);
-        MachineFunction.AddEdge(negSlow, negMerge);
-        MachineFunction.AddEdge(negHit, negMerge);
-        var negFn = new MachineFunction
-        {
-            Entry = 0,
-            Range = new CodeFunction(0, 0x38, CodeRegion.Managed, BoundaryEvidence.EhFrame),
-            Blocks = [negEntry, negHead, negSlow, negHit, negMerge],
-        };
-        negFn.Renumber();
-        var negState = new IdiomState(new IdiomRewriter(wrapped), negFn);
-        check.True(!negState.InterfaceDispatch(), "反例：非零槽位快路径缺少槽位偏移项时不误折叠双臂接口派发");
     }
 
     private static void StaticCrtImportAndExceptionHelperSymbolCases(Assertions check)
