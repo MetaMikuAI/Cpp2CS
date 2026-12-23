@@ -226,7 +226,7 @@ public sealed class SsaBuilder
         {
             if (e is not Read read || !include(read.Storage)) return null;
             var version = Top(read.Storage);
-            if (version < 0) return new Unknown($"{read.Storage} 被调用破坏", read.Width);
+            if (version < 0) return new Unknown($"{read.Storage} 被调用破坏", read.Width, UnknownKind.Clobbered);
             if (version == 0 && read.Storage == stackPointer) return Fold.Convert(ConvKind.Truncate, new FrameAddress(0), read.Width);
             return new Use(new Variable(read.Storage, version), read.Width);
         });

@@ -179,7 +179,7 @@ internal sealed class PathEquivalence
         {
             foreach (var target in call.Defines)
                 if (target is not null)
-                    values[target] = Fold.Insert(new Unknown("高位未定义", target.Width), new Use(new(target.Storage, effects), Math.Min(target.Width, owner.returned(call, target.Storage))), 0);
+                    values[target] = Fold.Insert(new Unknown("高位未定义", target.Width, UnknownKind.Undefined), new Use(new(target.Storage, effects), Math.Min(target.Width, owner.returned(call, target.Storage))), 0);
         }
 
         /// <summary>目标与实参求出值之后的调用。</summary>
@@ -190,7 +190,7 @@ internal sealed class PathEquivalence
         };
 
         private Expr Read(Use use) => use.Variable.Version == 0 ? use
-            : values.TryGetValue(use.Variable, out var value) ? Fold.Convert(ConvKind.Truncate, value, use.Width) : new Unknown("未定义", use.Width);
+            : values.TryGetValue(use.Variable, out var value) ? Fold.Convert(ConvKind.Truncate, value, use.Width) : new Unknown("未定义", use.Width, UnknownKind.Undefined);
 
         /// <summary>展开后的值。读取按此前的调用与写入数命名：期间没有别的写入，同一地址读出的内容相同。</summary>
         public Expr Value(Expr expr, int effects)

@@ -146,7 +146,7 @@ public sealed class IdiomCensus
                     if (e is Use { Variable: { Version: 0 } r } && Array.IndexOf(argumentRegisters, r.Storage) is var bit and >= 0) reads |= 1 << bit;
                     if (own is not null && e is Use { Variable: { Version: 0 } v } && argumentRegisters.Contains(v.Storage) && !own.Reads.Contains(v.Storage))
                         Add(residuals, methodInfo ? "abi:methodinfo-passthrough" : $"abi:entry-read-beyond-signature:{v.Storage}", $"{name} @0x{stmt.Address:x}: {Clip(stmt)}");
-                    else if (e is Unknown { Reason: var reason } && reason.EndsWith("被调用破坏"))
+                    else if (e is Unknown { Kind: UnknownKind.Clobbered, Reason: var reason })
                     {
                         if (methodInfo) Add(residuals, "abi:methodinfo-unset", $"{name} @0x{stmt.Address:x}: {Clip(stmt)}");
                         else if (stmt is Call { Target: Const target } unsetCall && k > 0 && k - 1 < unsetCall.Sources.Length && Array.IndexOf(argumentRegisters, unsetCall.Sources[k - 1]) is var argBit and >= 0)

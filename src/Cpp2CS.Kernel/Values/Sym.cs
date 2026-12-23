@@ -48,11 +48,12 @@ public sealed class UndefSym(int width) : Sym(width)
 }
 
 /// <summary>模型表达不了的值，带原因；下降时成为洞。</summary>
-public sealed class UnknownSym(string reason, int width) : Sym(width)
+public sealed class UnknownSym(string reason, int width, UnknownKind kind) : Sym(width)
 {
     public string Reason { get; } = reason;
-    public override bool Equals(object? obj) => obj is UnknownSym o && o.Reason == Reason && o.Width == Width;
-    public override int GetHashCode() => HashCode.Combine(4, Reason, Width);
+    public UnknownKind Kind { get; } = kind;
+    public override bool Equals(object? obj) => obj is UnknownSym o && o.Reason == Reason && o.Width == Width && o.Kind == Kind;
+    public override int GetHashCode() => HashCode.Combine(4, Reason, Width, Kind);
     public override string ToString() => $"unknown<{Reason}>";
 }
 

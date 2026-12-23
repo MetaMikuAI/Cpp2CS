@@ -98,7 +98,7 @@ internal static class InvokerCallsPass
                 if (replacement is null) continue;
                 var statements = new List<Stmt> { replacement };
                 // invoker 自身返回 void，原保守 clobber 不能冒充目标方法的返回寄存器。
-                statements.AddRange(call.Defines.OfType<Variable>().Select(v => new Define(call.Address, v, new Unknown("invoker 未定义返回寄存器", v.Width))));
+                statements.AddRange(call.Defines.OfType<Variable>().Select(v => new Define(call.Address, v, new Unknown("invoker 未定义返回寄存器", v.Width, UnknownKind.Clobbered))));
                 block.Statements.RemoveAt(i);
                 block.Statements.InsertRange(i, statements);
                 return true;

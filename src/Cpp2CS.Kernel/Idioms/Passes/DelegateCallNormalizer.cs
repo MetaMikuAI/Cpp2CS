@@ -133,7 +133,7 @@ internal sealed class DelegateCallNormalizer
                 block.Statements.RemoveAll(s => s is Phi p && invalidResults.Contains(p.Target));
                 for (var i = 0; i < block.Statements.Count; i++)
                     block.Statements[i] = ExprMap.MapOperands(block.Statements[i], e => ExprMap.Map(e,
-                        v => v is Use u && invalidResults.Contains(u.Variable) ? new Unknown("非Invoke返回寄存器", u.Width) : null));
+                        v => v is Use u && invalidResults.Contains(u.Variable) ? new Unknown("非Invoke返回寄存器", u.Width, UnknownKind.Clobbered) : null));
             }
         }
         return true;

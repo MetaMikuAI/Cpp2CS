@@ -79,7 +79,7 @@ internal static class PathSplitting
             labels.CopyExit(from.Start, merge.Start);
             from.Statements.RemoveAt(from.Statements.Count - 1);
             foreach (var phi in phis)
-                from.Statements.Add(new Define(phi.Address, phi.Target, phi.Sources[j] is { } source ? new Use(source, phi.Target.Width) : new Unknown("φ 来源缺失", phi.Target.Width)));
+                from.Statements.Add(new Define(phi.Address, phi.Target, phi.Sources[j] is { } source ? new Use(source, phi.Target.Width) : new Unknown("φ 来源缺失", phi.Target.Width, UnknownKind.Undefined)));
             foreach (var statement in body)
             {
                 // 每条路径各有自己的语句：帧模型和改写器都按语句的身份记位置。

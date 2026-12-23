@@ -2248,7 +2248,7 @@ internal static class FoldedCallChecks
     /// <summary>有内容但认不出是什么的 MethodInfo 实参。</summary>
     private static readonly Expr UnknownInfo = new Load(new FrameAddress(-0x200), 64);
 
-    private static bool AnalyzeFolded(
+    internal static bool AnalyzeFolded(
         Fixture f,
         ulong entry,
         MethodDef[] candidates,

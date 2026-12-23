@@ -278,7 +278,22 @@ public sealed record StackAllocation(ulong Site, Model.TypeRef Element) : Expr(6
     public override string ToString() => $"alloca<{Element}>@{Site:x}";
 }
 
-public sealed record Unknown(string Reason, int Width) : Expr(Width)
+/// <summary>占位值为什么没有内容。判断按它，不按说明文字；说明只用来打印。</summary>
+public enum UnknownKind : byte
+{
+    /// <summary>运算或状态没有建模：原来有确定的值，只是表达不出来。</summary>
+    Unmodeled,
+    /// <summary>入口寄存器，不属于形参：里面是调用方留下的残值。</summary>
+    Entry,
+    /// <summary>被调用破坏的寄存器，包括改写之后去掉的那次调用原来写进的返回寄存器。</summary>
+    Clobbered,
+    /// <summary>没有定义到达这里。</summary>
+    Undefined,
+    /// <summary>原生被调方不读的输入：值已经去掉，位置还占着。</summary>
+    Unused,
+}
+
+public sealed record Unknown(string Reason, int Width, UnknownKind Kind = UnknownKind.Unmodeled) : Expr(Width)
 {
     public override string ToString() => $"unknown<{Reason}>";
 }

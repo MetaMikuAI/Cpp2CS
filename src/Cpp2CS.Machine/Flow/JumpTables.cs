@@ -30,7 +30,7 @@ internal sealed class SymbolicState(CallingConvention convention)
                 MemoryVersion++;
                 break;
             case Call:
-                foreach (var storage in convention.Clobbered) values[storage] = new Unknown("clobbered", storage.Width);
+                foreach (var storage in convention.Clobbered) values[storage] = new Unknown("clobbered", storage.Width, UnknownKind.Clobbered);
                 MemoryVersion++;
                 break;
             case Opaque:

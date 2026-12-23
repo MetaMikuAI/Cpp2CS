@@ -25,7 +25,7 @@ internal static class ThreadStaticBlocksPass
                             Sources = phi.Sources.Select(v => clobbered.Contains(v) ? new Variable(v.Storage, -1) : v).ToArray()
                         }
 
-                        : ExprMap.MapOperands(affected.Statements[j], e => ExprMap.Map(e, p => p is Use use && clobbered.Contains(use.Variable) ? new Unknown($"{use.Variable.Storage} 被调用破坏", use.Width) : null));
+                        : ExprMap.MapOperands(affected.Statements[j], e => ExprMap.Map(e, p => p is Use use && clobbered.Contains(use.Variable) ? new Unknown($"{use.Variable.Storage} 被调用破坏", use.Width, UnknownKind.Clobbered) : null));
                 changed = true;
             }
 

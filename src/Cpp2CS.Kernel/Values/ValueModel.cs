@@ -214,7 +214,7 @@ public sealed partial class ValueModel
             var sym = Syms.Phi(block, phi.Target, phi.Target.Width);
             for (var i = 0; i < phi.Sources.Length; i++)
                 if (visited.Contains(block.Predecessors[i]))
-                    Syms.SetSource(sym, i, phi.Sources[i] is { } source ? Value(source) : Syms.Unknown("φ 来源缺失", phi.Target.Width));
+                    Syms.SetSource(sym, i, phi.Sources[i] is { } source ? Value(source) : Syms.Unknown("φ 来源缺失", phi.Target.Width, UnknownKind.Undefined));
         }
     }
 
@@ -254,9 +254,9 @@ public sealed partial class ValueModel
 
     private Sym Missing(Variable variable) => variable.Version switch
     {
-        0 => environment.Entry(Syms, variable.Storage) is { } entry ? Syms.Widen(entry, variable.Width) : Syms.Unknown($"入口 {variable.Storage}", variable.Width),
-        < 0 => Syms.Unknown($"{variable.Storage} 被调用破坏", variable.Width),
-        _ => Syms.Unknown($"{variable} 没有定义", variable.Width),
+        0 => environment.Entry(Syms, variable.Storage) is { } entry ? Syms.Widen(entry, variable.Width) : Syms.Unknown($"入口 {variable.Storage}", variable.Width, UnknownKind.Entry),
+        < 0 => Syms.Unknown($"{variable.Storage} 被调用破坏", variable.Width, UnknownKind.Clobbered),
+        _ => Syms.Unknown($"{variable} 没有定义", variable.Width, UnknownKind.Undefined),
     };
 
     private Sym Eval(Expr expression)
@@ -324,11 +324,11 @@ public sealed partial class ValueModel
             case ClassProperty p:
                 return Syms.Unknown($"运行时 类属性 {p}", p.Width);
             case Entry e:
-                return environment.Entry(Syms, e.Storage) is { } entry ? Syms.Widen(entry, e.Width) : Syms.Unknown($"入口 {e.Storage}", e.Width);
+                return environment.Entry(Syms, e.Storage) is { } entry ? Syms.Widen(entry, e.Width) : Syms.Unknown($"入口 {e.Storage}", e.Width, UnknownKind.Entry);
             case Symbol s:
                 return Syms.Entity(s);
             case Unknown u:
-                return Syms.Unknown(u.Reason, u.Width);
+                return Syms.Unknown(u.Reason, u.Width, u.Kind);
             case Intrinsic i:
                 return Syms.Intrinsic(i.Name, i.Arguments.Select(Eval).ToArray(), i.Width);
             case Flags or TestFlags or ConditionalFlags or MergeFlags or ExplicitFlags:

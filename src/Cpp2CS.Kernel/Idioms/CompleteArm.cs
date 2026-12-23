@@ -103,7 +103,7 @@ internal static class CompleteArm
             if (call.Defines.Any(result => state.Used(result))) continue;
             var position = block.Statements.IndexOf(call);
             block.Statements[position] = new Nop(call.Address, "InitMetadata") { Slots = [slot] };
-            block.Statements.InsertRange(position + 1, call.Defines.Where(result => result is not null).Select(result => new Define(call.Address, result, new Unknown("初始化的返回值没有定义", result.Width))));
+            block.Statements.InsertRange(position + 1, call.Defines.Where(result => result is not null).Select(result => new Define(call.Address, result, new Unknown("初始化的返回值没有定义", result.Width, UnknownKind.Clobbered))));
         }
         var at = arm.Block.Statements.IndexOf(arm.Reached);
         if (arm.Reached is Call prepare)

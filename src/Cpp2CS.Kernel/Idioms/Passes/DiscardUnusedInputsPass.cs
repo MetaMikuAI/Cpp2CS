@@ -43,7 +43,7 @@ internal static class DiscardUnusedInputsPass
                         continue;
                     if (call.Sources[k] != signature.MethodInfo && !state.owner.UnusedInput(target.Value, call.Sources[k]))
                         continue;
-                    args[k] = new Unknown("原生被调方未用的输入", args[k].Width);
+                    args[k] = new Unknown("原生被调方未用的输入", args[k].Width, UnknownKind.Unused);
                     changed = true;
                 }
 

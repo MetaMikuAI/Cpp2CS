@@ -66,7 +66,7 @@ public static class Propagate
                     var defined = sources.Where(v => v.Version >= 0).ToList();
                     if (defined.Count == 0)
                     {
-                        if (sources.Count > 0) replace[phi.Target] = new Unknown($"{phi.Target.Storage} 被调用破坏", phi.Target.Width);
+                        if (sources.Count > 0) replace[phi.Target] = new Unknown($"{phi.Target.Storage} 被调用破坏", phi.Target.Width, UnknownKind.Clobbered);
                     }
                     else if (defined.Count == 1 && (sources.Count == 1 || Reaches(defined[0], block.Index)))
                     {

@@ -1095,11 +1095,7 @@ public sealed partial class TypeOracle
                     return false;
                 case UnknownSym u:
                     // 不属于调用方形参的入口寄存器、被调用破坏或没有定义的寄存器都是残值，不可作为有效实参
-                    if (!entryResidue && u.Reason.StartsWith("入口 ", StringComparison.Ordinal)
-                        || u.Reason.Contains("被调用破坏", StringComparison.Ordinal)
-                        || u.Reason.Contains("没有定义", StringComparison.Ordinal))
-                        return false;
-                    return true;
+                    return u.Kind switch { UnknownKind.Entry => entryResidue, UnknownKind.Clobbered or UnknownKind.Undefined => false, _ => true };
                 case SliceSym slice:
                     return Check(slice.Base, depth + 1);
                 case ConcatSym concat:

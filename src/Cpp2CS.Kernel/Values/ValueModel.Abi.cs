@@ -9,13 +9,13 @@ public sealed partial class ValueModel
     public Sym ArgumentContent(Call call, MachineValue value, IReadOnlyList<Sym> arguments)
     {
         if (value.Transfer != Transfer.Value)
-            return call.ArgumentIndex(value.Pieces[0].Register) is >= 0 and var pointer ? arguments[pointer] : Syms.Unknown("实参缺失", 64);
+            return call.ArgumentIndex(value.Pieces[0].Register) is >= 0 and var pointer ? arguments[pointer] : Syms.Unknown("实参缺失", 64, UnknownKind.Undefined);
         var width = MethodEnvironment.ValueWidth(value);
         var pieces = new List<(int Bit, Sym Value)>();
         foreach (var piece in value.Pieces)
             if (call.ArgumentIndex(piece.Register) is var position and >= 0)
                 pieces.Add((piece.Offset * 8, Syms.Slice(arguments[position], 0, Math.Min(piece.Width, arguments[position].Width))));
-        return pieces.Count == 0 ? Syms.Unknown("实参缺失", width) : Syms.Assemble(width, pieces);
+        return pieces.Count == 0 ? Syms.Unknown("实参缺失", width, UnknownKind.Undefined) : Syms.Assemble(width, pieces);
     }
 
     /// <summary>调用读取的单元中属于一个逻辑值的内容；缺失单元不提供来源。</summary>
