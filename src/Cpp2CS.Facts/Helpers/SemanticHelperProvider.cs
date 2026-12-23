@@ -1435,9 +1435,6 @@ public sealed class SemanticHelperProvider : IHelperIdentityProvider, IHelperDir
             case Compare { Cond: Cond.Eq or Cond.Ne, Left: var l, Right: Const { Value: 0 } }:
                 lhs = l;
                 break;
-            case Compare { Cond: Cond.Eq or Cond.Ne, Left: Const { Value: 0 }, Right: var r }:
-                lhs = r;
-                break;
             case TestFlags { Code: FlagCondition.Eq or FlagCondition.Ne, FlagsValue: var fl }
                 when UnwrapDefines(fl, defs, 6) is Flags { Kind: FlagKind.Logic, Left: var flL, Right: var flR }
                     && (flR is null || Equals(UnwrapDefines(flL, defs, 6), UnwrapDefines(flR, defs, 6))):
@@ -1597,8 +1594,7 @@ public sealed class SemanticHelperProvider : IHelperIdentityProvider, IHelperDir
         var e = UnwrapDefines(expr, defs, 8);
         return e switch
         {
-            Binary { Op: BinOp.And, Left: var l, Right: Const { Value: 0xFFFF } } => ArgIndex(StripIntWrapAndDefines(l, defs)) == 0,
-            Extract { Low: 0, Width: 16, Operand: var inner } => ArgIndex(StripIntWrapAndDefines(inner, defs)) == 0,
+            Use { Width: 16 } low => ArgIndex(low) == 0,
             Ir.Convert { Kind: ConvKind.ZeroExtend, Operand: var z } => IsLowWord16OfArg0(z, defs),
             Ir.Convert { Kind: ConvKind.Truncate, Width: 16, Operand: var inner } => ArgIndex(StripIntWrapAndDefines(inner, defs)) == 0,
             _ => false,

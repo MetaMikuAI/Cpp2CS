@@ -41,6 +41,7 @@ internal static class WaistChecks
             ("3 减常量没有写成加", new Binary(BinOp.Sub, x, Expr.C(1, 64), 64), new Binary(BinOp.Add, x, Expr.C(ulong.MaxValue, 64), 64)),
             ("3 取负没有写成零减", new Unary(UnOp.Neg, x, 64), new Binary(BinOp.Sub, Expr.C(0, 64), x, 64)),
             ("3 条件写成了选择", new Select(new Compare(Cond.Eq, x, Expr.C(5, 64)), Expr.C(1, 32), Expr.C(0, 32), 32), new Select(new Compare(Cond.Eq, x, Expr.C(5, 64)), Expr.C(3, 32), Expr.C(0, 32), 32)),
+            ("3 低位掩码没有写成扩展", new Binary(BinOp.And, x, Expr.C(0xff, 64), 64), new Binary(BinOp.And, x, Expr.C(0x7f, 64), 64)),
             ("3 循环左移", new Binary(BinOp.Rol, w, Expr.C(5, 32), 32), new Binary(BinOp.Ror, w, Expr.C(27, 32), 32)),
             ("3 移位量带着多余的掩码", new Binary(BinOp.Shl, w, new Binary(BinOp.And, w, Expr.C(31, 32), 32), 32), new Binary(BinOp.Shl, w, new Binary(BinOp.And, w, Expr.C(15, 32), 32), 32)),
             ("3 8、16 位除法", new Binary(BinOp.UDiv, new Use(new(Storage.Gpr(1), 0), 16), new Use(new(Storage.Gpr(2), 0), 16), 16), new Binary(BinOp.UDiv, w, w, 32)),

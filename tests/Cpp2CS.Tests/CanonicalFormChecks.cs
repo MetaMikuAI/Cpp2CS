@@ -29,7 +29,7 @@ internal static class CanonicalFormChecks
         }
         check.Equal("", string.Join("；", wrong), "规范写法：改写前后的值相同");
         check.Equal("", string.Join("；", unsettled), "规范写法：一次改到底");
-        check.True(rewritten > 5000, $"规范写法：随机式子确实有改写（{rewritten} 个）");
+        check.True(rewritten > 20000, $"规范写法：随机式子确实有改写（{rewritten} 个）");
     }
 
     private static UInt128? Evaluated(Expr expression, ulong[] registers)
