@@ -200,11 +200,18 @@ internal sealed class TermTable
 
     /// <summary>
     /// 字段所在类型的存储身份：IL2CPP 对引用类型实参共享代码与布局，共享实例的方法体以 object 代替引用类型实参，
-    /// 同一对象上 C&lt;object&gt;.f 与 C&lt;Foo&gt;.f 是同一存储。值类型实参按实际类型区分。
+    /// 同一对象上 C&lt;object&gt;.f 与 C&lt;Foo&gt;.f 是同一存储。值类型实参按实际类型区分。要求完全相同时按类型定义的序号区分：不同程序集里可以有同名的类型。
     /// </summary>
-    private string StorageKey(TypeRef type) => !Exact && type is DefinitionRef { Arguments.Count: > 0 } d
+    private string StorageKey(TypeRef type) => Exact ? Identity(type) : type is DefinitionRef { Arguments.Count: > 0 } d
         ? $"{d.Definition.FullName}<{string.Join(",", d.Arguments.Select(a => ManagedTypes.IsReferenceType(a) ? "ref" : StorageKey(a)))}>"
         : type.ToString();
+
+    private static string Identity(TypeRef type) => type switch
+    {
+        DefinitionRef d => $"{d.Definition.Index}<{string.Join(",", d.Arguments.Select(Identity))}>",
+        ArrayRef a => $"{Identity(a.Element)}[{a.Rank}{(a.IsVector ? "" : "*")}]",
+        _ => type.ToString(),
+    };
 
     public FieldPath Path(IReadOnlyList<FieldRef> fields)
     {

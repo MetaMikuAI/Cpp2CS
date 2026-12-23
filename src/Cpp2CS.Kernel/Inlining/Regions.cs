@@ -535,13 +535,13 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         // 常量写成常量本身：返回常量的路径上同值的常量不一定是返回值（各路径的写法由 Expression 合并）。
         if (moment.Result is { } result && moment.ResultLocal is { } resultLocal && !term.IsConstant)
         {
-            if (ReferenceEquals(term, result)) return resultLocal;
+            if (ReferenceEquals(term, result)) return Returned(want);
             // 0/1 值：等于返回值或其取反（规范形下取反是同一个项的否定）。
             if (term.Bit && result.Bit && result.Kind != TermKind.Tuple)
             {
                 var bit = terms.ToBit(result);
-                if (ReferenceEquals(term, bit)) return resultLocal;
-                if (ReferenceEquals(terms.Not(term), bit)) return new NegatedValue(resultLocal, types.Boolean);
+                if (ReferenceEquals(term, bit)) return Returned(want);
+                if (ReferenceEquals(terms.Not(term), bit)) return Returned(types.Boolean) is { } positive ? new NegatedValue(positive, types.Boolean) : null;
             }
             // 窄值：返回值的低位（返回值是它的扩展，截断后就是它）。
             if (result.Kind != TermKind.Tuple && term.Width is 8 or 16 or 32 && term.Width < result.Width && ReferenceEquals(terms.Convert(ConvKind.Truncate, result, term.Width), term))
@@ -558,6 +558,9 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
                         return new ConversionValue(ConvKind.Truncate, field, want ?? term.Hint ?? types.Integer(term.Width, false), term.Width);
             }
         }
+        // 返回值原样用在承接处，声明的返回类型含类型形参时，承接处的类型说明它是哪个实例；类型不符时不写成返回值。
+        ManagedValue? Returned(TypeRef? place) =>
+            place is null || Fits(attempt, attempt.Candidate.Method.Method.ReturnType, moment.ResultLocal!.Type, place) ? moment.ResultLocal : null;
         // 实参在整个方法中不变，直接写成实参（结构体实参是它的叶子元组）。
         if (term.IsAtom(AtomKind.Argument) && Argument(attempt, term) is { } argument) return argument;
         if (term.Kind == TermKind.Tuple)
@@ -1121,6 +1124,13 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         }
     }
 
+    /// <summary>
+    /// 只由元数据槽见证的候选：声明里含类型形参的位置上，值的类型要能不经转换放进去。模板的行为可能只体现出类型实参的宽度，
+    /// 几个实例都能通过复核（读一个 bool 与读一个 byte），两侧的类型才说明是哪一个。
+    /// </summary>
+    private bool Fits(Attempt attempt, TypeRef declared, TypeRef from, TypeRef to) => !attempt.Candidate.Exact || !declared.ContainsGenericParameter()
+        || TypeRefs.SameInstantiation(from, to) || ManagedTypes.IsReferenceType(from) && ManagedTypes.IsReferenceType(to) && types.IsAssignable(from, to);
+
     private ManagedBody? Synthesize(Attempt attempt, Exit[] chosen, Plan plan, IReadOnlyList<(LocalValue Local, Term Content)> handed, out string form, out string? failure)
     {
         form = plan.Form;
@@ -1142,6 +1152,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             if (!bound.HasFormal)
             {
                 if (Reify(attempt, before, bound, type) is not { } value) { failure = $"实参 {i} 不能写回调用之前（{bound}）"; return null; }
+                if (!Fits(attempt, definition.Parameters[i].Type, value.Type, type)) { failure = $"实参 {i} 的类型 {value.Type} 与形参的 {type} 不符"; return null; }
                 arguments[i] = value;
             }
             else if (!Mentioned(candidate.Template.Body, i) && type is not ByRefRef)
@@ -1156,6 +1167,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             var self = !bound.HasFormal ? Reify(attempt, before, bound, null)
                 : arguments is [var machine] ? Cpp2CS.Recovery.Control.AsyncForms.Starter(method, machine, types) : null;
             if (self is null) { failure = "接收者不能写回"; return null; }
+            var instance = self.Type is ByRefRef { Element: var element } ? element : self.Type;
+            if (!Fits(attempt, MethodRef.Open(definition).DeclaringType, instance, method.DeclaringType)) { failure = $"接收者的类型 {instance} 与 {method.DeclaringType} 不符"; return null; }
             receiver = self;
         }
         if (candidate.Kind == ReplacementKind.BaseConstructor) receiver = new ArgumentValue(-1, caller.Method.DeclaringType, 64);
@@ -1300,6 +1313,9 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             statements.Add(new ManagedBranch(at, written, edges[0], edges[1]));
         }
         else statements.Add(new ManagedJump(at, edges[0]));
+        // 见证的候选返回类型形参的值，而这个值没有相容的承接处：原代码可能把它读到了别处，看不出是哪个实例。
+        if (candidate.Exact && result is { } unused && definition.ReturnType.ContainsGenericParameter() && !statements.SelectMany(Program.Uses).Contains(unused.Variable))
+        { failure = $"返回值没有用到，看不出是不是 {method}"; return null; }
         var blocks = caller.Body.Blocks.Select(b => b.Address == attempt.Block ? new ManagedBlock(b.Address, statements) : b).ToList();
         return Prune(caller.Body with { Blocks = blocks });
     }

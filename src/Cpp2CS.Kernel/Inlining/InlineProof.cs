@@ -105,6 +105,8 @@ internal sealed class InlineProof
     private long spent;
     /// <summary>试只由槽见证的候选用去的步数，单独限额：其他候选能用的步数不因它们减少。</summary>
     private long witnessed;
+    /// <summary>试这些候选的步数上限。</summary>
+    internal long WitnessSteps { get; init; } = MethodSteps;
     private long budget = MethodSteps;
 
     private bool Spent => spent >= budget;
@@ -140,7 +142,7 @@ internal sealed class InlineProof
                     replacement.Published is null ? "publication" : "publication.template",
                     $"内联模板 {method} 没有相同的发布体{(replacement.Published is null ? "" : "，换用发布体重证")}", null));
         failures.Clear();
-        spent = 0;
+        (spent, witnessed) = (0, 0);
         budget = Math.Max(MethodSteps, ItemSteps * (Pending(body).Count() + constructions.Count + DirectCalls(body).Count()));
         nextLocal = firstLocal;
         if (InlineTrace.For(caller.Method)) InlineTrace.Before?.Invoke(body);
@@ -524,13 +526,19 @@ internal sealed class InlineProof
             : composedAccess is not null ? ComposedCandidates(composedAccess) : Candidates(field!, receiver!);
         var label = anchor.Call is { } labelled ? $"调用 {labelled.Invocation.Method.Method.Name}"
             : composedAccess is not null ? $"构造 {composedAccess.StructType}" : field!.Field.Name;
-        // 只由元数据槽见证的候选放在最后，已有减少待证访问的替换时不再试。
+        // 只由元数据槽见证的候选放在最后，其他来源已有减少待证访问的替换时不再试。它们要全部试完：同一处有几个都成立时分不出是哪一个。
+        var plain = best;
+        var proven = new List<(MethodRef Method, (int, int, int) Key)>();
         IEnumerable<(MethodRef Method, Program Template)> Witnessed()
         {
-            if (best is { } found && found.Key.Item1 < before.Pending || witnessed >= MethodSteps) yield break;
+            plain = best;
+            if (best is { } found && found.Key.Item1 < before.Pending) yield break;
             foreach (var witness in anchor.Call is { } call ? Wrapping(witnesses, call.Invocation.Method, call.Invocation.Receiver?.Type)
                 : field is not null ? Touching(witnesses, field, receiver) : [])
+            {
+                if (witnessed >= WitnessSteps) yield break;
                 if (!candidates.Any(c => c.Method.Equals(witness.Method))) yield return witness;
+            }
         }
         foreach (var (method, template, exact) in candidates.Select(c => (c.Method, c.Template, false)).Concat(Witnessed().Select(c => (c.Method, c.Template, true))))
         {
@@ -595,6 +603,7 @@ internal sealed class InlineProof
                 {
                     if (best is null || g.Key.CompareTo(best.Value.Key) < 0)
                         best = (g.Body, g.Key, outcome.Form, method, program.Blocks[block].Statements[index].Address);
+                    if (exact) proven.Add((method, g.Key));
                     reached = Math.Max(reached, covered);
                     continue;
                 }
@@ -604,6 +613,13 @@ internal sealed class InlineProof
                 : impossible > 0 ? $"{impossible} 个起点的第一个事件都不能对应模板的事件" : null;
             reasons.Add(($"{method.Method.Owner.Name}.{method.Method.Name}：{nearest}", distance));
             if (exact) (witnessed, spent) = (witnessed + spent - used, used);
+        }
+        // 见证只说明函数里引用过这个实例：同一处还有别的见证覆盖得一样多，就不采用。
+        if (best is { } top && proven.Any(p => p.Method.Equals(top.Method))
+            && proven.FirstOrDefault(p => !p.Method.Equals(top.Method) && p.Key == top.Key).Method is { } rival)
+        {
+            reasons.Add(($"{top.Method} 与 {rival} 都成立，分不出是哪一个", int.MaxValue));
+            best = plain;
         }
         var result = best is { } chosen ? new Replacement(chosen.Body, chosen.Key, chosen.Form, chosen.Method, chosen.At, chosen.Key.Item1 < before.Pending) : null;
         if (result is not { Primary: true })
