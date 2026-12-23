@@ -32,7 +32,11 @@ public sealed class FactsCallModel : ICallModel
     private CallSignature? Of(Call call) =>
         call is { Kind: CallKind.Direct or CallKind.Tail, Target: Const target } ? Signature(target.Value) : null;
 
-    public IReadOnlyList<Storage> Reads(Call call) => Of(call)?.Reads ?? conservative.Reads(call);
+    public IReadOnlyList<CallInput> Inputs(Call call) => Of(call)?.Inputs ?? conservative.Inputs(call);
+
+    public bool Known(Call call) => Of(call) is { Complete: true };
+
+    public CallingConvention Convention => convention;
 
     public IReadOnlyList<Storage> Results(Call call) =>
         call.Kind is CallKind.Tail or CallKind.TailIndirect ? [] : Of(call)?.Results ?? conservative.Results(call);

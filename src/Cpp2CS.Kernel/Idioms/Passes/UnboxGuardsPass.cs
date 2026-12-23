@@ -15,23 +15,20 @@ internal static class UnboxGuardsPass
             {
                 if (block.Statements[i] is not Call { Op.Kind: OpKind.ThrowIf, Op.Operand: "System.InvalidCastException", Arguments: [Compare { Cond: Cond.Ne } compare] } check)
                     continue;
-                if (!MatchOperands(e => state.defs.Expand(e), compare.Left, compare.Right, elementOffset, out var obj, out var type)
-                    && !MatchOperands(e => state.defs.Expand(e), compare.Right, compare.Left, elementOffset, out obj, out type))
+                if (!MatchOperands(e => state.defs.Expand(e), compare.Left, compare.Right, elementOffset, out var obj, out var klass)
+                    && !MatchOperands(e => state.defs.Expand(e), compare.Right, compare.Left, elementOffset, out obj, out klass))
                     continue;
                 var (unboxBlock, unboxIndex, unbox) = FindFollowingUnbox(block, i);
                 if (unbox is null || unbox.Arguments.Length == 0 || !Equals(state.defs.Expand(unbox.Arguments[0]), state.defs.Expand(obj!)))
                     continue;
-                if (unbox.Arguments.Length > 1 && state.defs.Expand(unbox.Arguments[1]) is Symbol { Kind: SymbolKind.Class } expected
-                    && !Equals(expected.Value, type)) continue;
+                if (unbox.Arguments.Length > 1 && state.defs.Expand(unbox.Arguments[1]) is Symbol { Kind: SymbolKind.Class } bound && bound != klass) continue;
+                var type = (klass as Symbol)?.Value;
                 if (unbox.Op?.Operand is { } existing)
                 {
                     if (!Equals(existing, type)) continue;
                 }
-                else if (unbox.Op is not null)
-                {
-                    // 单参 unbox 缺失显式类型实参时，由前置类型等式检查唯一补全拆箱目标类型。
-                    unboxBlock!.Statements[unboxIndex] = unbox with { Op = unbox.Op with { Operand = type } };
-                }
+                // 运行时的拆箱只接收对象，要拆成的类型由前面的检查给出；几种类型共用一段尾部时它是合流值，由路径拆分分开。
+                else unboxBlock!.Statements[unboxIndex] = unbox with { Op = unbox.Op! with { Operand = type }, Arguments = [unbox.Arguments[0], klass!] };
                 // unbox 在同一位置执行类型与 null 检查，原生 element_class 检查不另造托管字段访问。
                 block.Statements[i] = new Nop(check.Address, "拆箱类型检查");
                 changed = true;
@@ -46,21 +43,20 @@ internal static class UnboxGuardsPass
         Expr typeSide,
         ulong elementOffset,
         out Expr? obj,
-        out TypeRef? type)
+        out Expr? klass)
     {
         obj = null;
-        type = null;
+        klass = null;
         if (expand(objectSide) is not Load { Width: 64, Address: Binary { Op: BinOp.Add } leftAdd }
             || !MatchAddOffset(leftAdd, elementOffset, out var klassExpr)
             || expand(klassExpr!) is not Load { Width: 64, Address: var targetObj })
             return false;
         if (expand(typeSide) is not Load { Width: 64, Address: Binary { Op: BinOp.Add } rightAdd }
-            || !MatchAddOffset(rightAdd, elementOffset, out var symbolExpr)
-            || expand(symbolExpr!) is not Symbol { Kind: SymbolKind.Class, Value: TypeRef targetType })
+            || !MatchAddOffset(rightAdd, elementOffset, out var expected))
             return false;
         obj = targetObj;
-        type = targetType;
-        return true;
+        klass = expand(expected!);
+        return klass is Symbol { Kind: SymbolKind.Class } or Use;
     }
 
     private static bool MatchAddOffset(Binary add, ulong expectedOffset, out Expr? baseExpr)

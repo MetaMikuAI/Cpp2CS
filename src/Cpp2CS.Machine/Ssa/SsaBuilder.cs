@@ -8,10 +8,12 @@ using Storage = Cpp2CS.Ir.Storage;
 /// <summary>不知道被调用者签名时的保守约定：读全部参数寄存器，写全部结果寄存器。</summary>
 public sealed class ConservativeCallModel(CallingConvention convention) : ICallModel
 {
-    private readonly Storage[] reads = [.. convention.IntegerArguments, .. convention.IndirectResult is { } x8 ? [x8] : Array.Empty<Storage>(), .. convention.FloatArguments];
+    private readonly CallInput[] inputs = [.. convention.IntegerArguments, .. convention.IndirectResult is { } x8 ? [x8] : Array.Empty<Storage>(), .. convention.FloatArguments];
     private readonly Storage[] results = [.. convention.IntegerResults, .. convention.FloatResults];
 
-    public IReadOnlyList<Storage> Reads(Call call) => reads;
+    public IReadOnlyList<CallInput> Inputs(Call call) => inputs;
+    public bool Known(Call call) => false;
+    public CallingConvention Convention => convention;
     public IReadOnlyList<Storage> Results(Call call) => call.Kind is CallKind.Tail or CallKind.TailIndirect ? [] : results;
     public IReadOnlyList<Storage> Clobbers(Call call) => convention.Clobbered;
 }
@@ -51,22 +53,28 @@ public sealed class SsaBuilder
         new SsaBuilder(function, dominators, include, calls, stackPointer).Run();
     }
 
-    /// <summary>按调用模型填写调用读取的参数与结果存储，按签名填写返回值。只处理尚未填写的调用。</summary>
+    /// <summary>按调用模型填写调用读取的实参与结果存储，按签名填写返回值。只处理尚未填写的调用。</summary>
     public static void PrepareCalls(MachineFunction function, ICallModel calls, Expr? returnValue, Storage? stackPointer = null, ReturnPiece[]? returnPieces = null)
     {
+        Call Prepared(Call call)
+        {
+            var (inputs, convention) = (calls.Inputs(call), calls.Convention);
+            var top = call.StackPointer ?? new Read(convention.StackPointer, convention.StackPointer.Width);
+            return call with
+            {
+                Arguments = inputs.Select(i => i.Location.Bank == Bank.Stack ? CallOperands.OnStack(top, call.Kind, i, convention) : new Read(i.Location, i.Width)).ToArray(),
+                Sources = inputs.Select(i => i.Location).ToArray(),
+                Results = calls.Results(call).ToArray(),
+                StackPointer = calls.Known(call) ? null : stackPointer is null ? call.StackPointer : top,
+            };
+        }
         foreach (var block in function.Blocks)
         {
             for (var i = 0; i < block.Statements.Count; i++)
             {
                 block.Statements[i] = block.Statements[i] switch
                 {
-                    Call { Arguments.Length: 0, Results.Length: 0 } call => call with
-                    {
-                        Arguments = calls.Reads(call).Select(s => (Expr)new Read(s, s.Width)).ToArray(),
-                        Sources = calls.Reads(call).ToArray(),
-                        Results = calls.Results(call).ToArray(),
-                        StackPointer = call.StackPointer ?? (stackPointer is { } sp ? new Read(sp, sp.Width) : null),
-                    },
+                    Call { Arguments.Length: 0, Results.Length: 0 } call => Prepared(call),
                     Return { Value: null, Pieces.Length: 0, Buffer: null } ret when returnPieces is { Length: > 0 } => ret with { Pieces = returnPieces },
                     Return { Value: null, Pieces.Length: 0, Buffer: null } ret when returnValue is not null => ret with { Value = returnValue },
                     var other => other,

@@ -43,8 +43,51 @@ internal sealed class NativeCalleeFacts(ProgramFacts facts, bool recoverUnusedIn
             && Recovery.Calls.StackMethodInfo.Dereferences(lifted.Function, abi.Convention.IncomingStackArgumentOffset(abi.DataLayout) + offset, facts.RuntimeLayout, effects);
     }
 
+    private readonly Dictionary<ulong, IReadOnlyList<(long Start, long End)>> stackReads = new();
+
+    /// <summary>
+    /// 入口处的机器码（含它尾调用时转交的实参）是否读取栈实参槽 slot。只看机器码，与这个地址登记了哪些方法无关；
+    /// 槽的地址另作他用时，从那里往上都按读过，提升不成时一律按读过。
+    /// </summary>
+    internal bool ReadsStack(ulong entry, Storage slot)
+    {
+        if (!stackReads.TryGetValue(entry, out var reads)) stackReads[entry] = reads = StackReads(entry);
+        var at = abi.Convention.IncomingStackArgumentOffset(abi.DataLayout) + (long)slot.Index;
+        return reads.Any(r => r.Start < at + 8 && at < r.End);
+    }
+
+    private IReadOnlyList<(long Start, long End)> StackReads(ulong entry)
+    {
+        if (inputLifter.Lift(entry) is not { Succeeded: true, Function: { Problems.Count: 0 } function }) return [(0, long.MaxValue)];
+        // 归位区不是实参，从第一个栈实参槽算起。
+        var first = (long)abi.Convention.IncomingStackArgumentOffset(abi.DataLayout) + abi.Convention.ShadowSpaceSize;
+        var reads = new List<(long, long)>();
+        void Visit(Expr expression)
+        {
+            if (expression is Load { Address: FrameAddress direct } load)
+            {
+                if (direct.Offset + load.Width / 8 > first) reads.Add((direct.Offset, direct.Offset + load.Width / 8));
+            }
+            else if (expression is FrameAddress taken)
+            {
+                if (taken.Offset >= first) reads.Add((taken.Offset, long.MaxValue));
+            }
+            else foreach (var child in ExprMap.Children(expression)) Visit(child);
+        }
+        foreach (var statement in function.Blocks.SelectMany(b => b.Statements))
+        {
+            foreach (var operand in ExprMap.Operands(statement))
+                if (statement is not Store { Target: FrameAddress target } || !ReferenceEquals(operand, target)) Visit(operand);
+            // 目标未知的尾调用可能把全部实参转交出去；SP 已列在操作数里，加上归位区才到第一个实参。
+            if (statement is Call { Kind: CallKind.Tail or CallKind.TailIndirect, StackPointer: not null }) reads.Add((first, long.MaxValue));
+        }
+        return reads;
+    }
+
     internal bool UnusedInput(ulong entry, Storage register)
     {
+        // 入口读取只按寄存器跟踪，栈上的输入一律按读过处理。
+        if (register.Bank == Bank.Stack) return false;
         var top = activeInputs.Count == 0;
         if (nativeInputs.TryGetValue(entry, out var reads)) return reads is not null && !reads.Contains(register);
         if (top && cyclicInputs.TryGetValue(entry, out reads)) return reads is not null && !reads.Contains(register);

@@ -30,7 +30,7 @@ internal static class ContractChecks
         public CodeRegion RegionOf(ulong address) => CodeRegion.Other;
     }
 
-    private sealed class ConventionMachine(Architecture architecture, CallingConvention convention) : IMachine
+    internal sealed class ConventionMachine(Architecture architecture, CallingConvention convention) : IMachine
     {
         public Architecture Architecture => architecture;
         public ImageDocument Image => null!;
@@ -103,6 +103,7 @@ internal static class ContractChecks
         ExceptionStackChecks.Run(check);
         FrameModelChecks.Run(check);
         FrameReachChecks.Run(check);
+        CallOperandChecks.Run(check);
         CopyLoopChecks.Run(check);
         NormalizedShapeChecks.Run(check);
         RuntimeCalleeChecks.Run(check);
@@ -223,13 +224,13 @@ internal static class ContractChecks
             [CArgKind.Integer, CArgKind.Integer, CArgKind.Integer, CArgKind.Integer, CArgKind.Integer,
              CArgKind.Integer, CArgKind.Integer, CArgKind.Integer, CArgKind.Integer, CArgKind.Float],
             CArgKind.Void, "overflow");
-        check.True(overflow.Reads.SequenceEqual([.. Enumerable.Range(0, 8).Select(Storage.Gpr), Storage.Vec(0)]),
+        check.True(overflow.Reads.SequenceEqual([.. Enumerable.Range(0, 8).Select(Storage.Gpr), Storage.Slot(0), Storage.Vec(0)]),
             "分槽超出整数寄存器槽的实参走栈，浮点计数不受影响");
         var floatOverflow = arm64.CCallSignature(
             [CArgKind.Float, CArgKind.Float, CArgKind.Float, CArgKind.Float, CArgKind.Float, CArgKind.Float,
              CArgKind.Float, CArgKind.Float, CArgKind.Float, CArgKind.Integer],
             CArgKind.Void, "float-overflow");
-        check.True(floatOverflow.Reads.SequenceEqual([.. Enumerable.Range(0, 8).Select(Storage.Vec), Storage.Gpr(0)]),
+        check.True(floatOverflow.Reads.SequenceEqual([.. Enumerable.Range(0, 8).Select(Storage.Vec), Storage.Slot(0), Storage.Gpr(0)]),
             "分槽超出浮点寄存器槽的实参走栈，整数计数不受影响");
 
         var positional = PositionalConvention();
@@ -240,7 +241,7 @@ internal static class ContractChecks
         var truncated = positional.CCallSignature(
             [CArgKind.Float, CArgKind.Integer, CArgKind.Float, CArgKind.Integer, CArgKind.Integer],
             CArgKind.Float, "positional-overflow");
-        check.True(truncated.Reads.SequenceEqual([Storage.Vec(0), Storage.Gpr(1), Storage.Vec(2), Storage.Gpr(3)]),
+        check.True(truncated.Reads.SequenceEqual([Storage.Vec(0), Storage.Gpr(1), Storage.Vec(2), Storage.Gpr(3), Storage.Slot(positional.ShadowSpaceSize)]),
             "按位置共享槽时超出槽位的实参走栈");
         check.True(truncated.Results.SequenceEqual([Storage.Vec(0)]), "按位置共享槽的浮点返回值");
 
@@ -564,6 +565,14 @@ internal static class ContractChecks
             DefinitionRef d when layouts.TryGetValue(d.Definition, out var l) => (l.ActualSize - TypeLayout.ObjectHeaderSize, l.MinimumAlignment),
             _ => null,
         };
+    }
+
+    /// <summary>每个指针实参都是只写的缓冲区。</summary>
+    private sealed class BufferCallEffects(int size) : IFrameCallEffects
+    {
+        public ArgumentUse Argument(Call call, int index) => new(size, MemoryAccess.Write, false);
+        public bool WritesEscaped(Call call) => true;
+        public int? StackRead(Call call) => 0;
     }
 
     private sealed class TailStackCallEffects(int offset, int? size) : IFrameCallEffects
@@ -1018,10 +1027,10 @@ internal static class ContractChecks
         var stackRefArg = shapes.Of(callAfter).Signature!.Arguments.Single(a => a.Index == 4);
         var content = values.ArgumentContent(callAfter, stackRefArg, values.Arguments(callAfter));
         check.True(targetCell is { Promoted: true }
-            && callAfter.Memory.Any(m => m.Value == MachineSignature.StackPointerSlotValue(4) && !m.Write)
+            && callAfter.ArgumentIndex(stackRefArg.Pieces[0].Register) == 4 && callAfter.StackPointer is null
             && callAfter.Memory.Any(m => m.Value == 4 && m.Write)
             && SymTable.Resolve(content) is LocalSym { Space.Kind: LocalKind.Frame, Offset: -16 },
-            "栈传递的 ref 实参槽追踪所指局部单元并由 ArgumentContent 还原其地址");
+            "栈传递的 ref 实参与寄存器实参一样列为操作数，内容是所指局部单元的地址");
 
         bool PrivateArgument(long slot)
         {
@@ -1059,7 +1068,7 @@ internal static class ContractChecks
             return result.TryGet(out var cells, out _) && cells.Find(LocalSpace.Frame, -16, 4) is { Promoted: true };
         }
         check.True(Reused(64), "指针栈实参槽在另一次调用前被完整覆盖，原指针不逃逸");
-        check.True(!Reused(32) && !Reused(0), "反例：栈实参未覆盖或只覆盖低半时保留逃逸");
+        check.True(Reused(0) && !Reused(32), "没有重新写入的 MethodInfo 位置留着旧指针，它不是实参，与寄存器里的残值相同；反例：只覆盖低半时保留逃逸");
         check.True(!Reused(64, readViaRegister: true), "经寄存器间接读到栈槽中的旧指针时保留逃逸");
         check.True(Reused(64, readViaRegister: true, after: true), "完整覆盖后的间接读不能观察旧指针");
 
@@ -1122,7 +1131,7 @@ internal static class ContractChecks
     }
 
     /// <summary>
-    /// 影子空间属于被调方：它可以写入，但不会读取调用方留在那里的内容。外提的小函数把寄存器存进调用方预留的影子空间，展开后就是对 [sp] 的写入。
+    /// 影子空间属于被调方：它不会读取调用方留在那里的内容。外提的小函数把寄存器存进调用方预留的影子空间，展开后就是对 [sp] 的写入。
     /// </summary>
     private static void CheckShadowSpace(Assertions check)
     {
@@ -1134,24 +1143,21 @@ internal static class ContractChecks
         (FrameModel Frame, Block Block) Model(long slot, Expr stored, Cpp2CS.Recovery.Calls.CallShape? shape = null, CallKind kind = CallKind.Direct, long sp = -64)
         {
             var call = new Call(4, kind, Expr.C(1, 64)) { StackPointer = new FrameAddress(sp) };
-            var effects = new Cpp2CS.Recovery.Calls.CallMemoryEffects(c => shape ?? new(c, [], five), abi);
             var block = new Block(0) { Statements = [new Store(0, new FrameAddress(slot), stored), call, new Return(8)] };
-            return (new(new() { Entry = 0, Range = new(0, 16, CodeRegion.Managed, default), Blocks = [block] }, effects), block);
+            var function = new MachineFunction { Entry = 0, Range = new(0, 16, CodeRegion.Managed, default), Blocks = [block] };
+            Cpp2CS.Recovery.Calls.CallShape Shape(Call c) => shape ?? new(c, [], five);
+            Cpp2CS.Recovery.Calls.CallInputs.Complete(function, Shape, abi);
+            return (new(function, new Cpp2CS.Recovery.Calls.CallMemoryEffects(Shape, abi, settled: true)), block);
         }
         bool Leaks(long slot, Cpp2CS.Recovery.Calls.CallShape? shape = null, CallKind kind = CallKind.Direct, long sp = -64) => Model(slot, new FrameAddress(-8), shape, kind, sp).Frame.Escaped(-8, 8);
         check.True(!Leaks(-64) && !Leaks(-40), "存进影子空间的帧地址不因带栈实参的调用而逃逸");
         check.True(Leaks(-32), "反例：影子空间之后的第一个栈实参仍被读取");
-        check.True(!Leaks(-24), "栈实参的长度已扣除影子空间：实参之后的槽不被读取");
+        check.True(!Leaks(-24), "实参之后的槽不被读取");
         check.True(!Leaks(8, null, CallKind.Tail, 0) && !Leaks(32, null, CallKind.Tail, 0) && Leaks(40, null, CallKind.Tail, 0), "尾调用的栈实参在返回地址与影子空间之后");
         var pending = new Cpp2CS.Recovery.Calls.CallShape(new Call(4, CallKind.Direct, Expr.C(1, 64)), [], null) { IsFolded = true, CandidateForms = [(null!, five, null), (null!, new MachineSignature([], null, null, 0), null)] };
-        check.True(!Leaks(-64, pending) && Leaks(-32, pending) && !Leaks(-24, pending), "候选未定的调用按各候选中最长的栈实参区读取，同样不含影子空间");
-        FrameReach After(long slot)
-        {
-            var (frame, block) = Model(slot, Expr.C(7, 64));
-            return frame.Reach(block, 2, slot, 8);
-        }
-        check.True(!After(-64).Complete && !After(-40).Complete, "被调方可以改写影子空间：调用之后不能取调用之前的写入");
-        check.True(After(-32).Complete && After(-72).Complete, "反例：影子空间以外的私有槽不受影响");
+        check.True(!Leaks(-64, pending) && Leaks(-32, pending) && !Leaks(-24, pending), "候选未定的调用读取各候选列出的栈实参，同样不含影子空间");
+        check.True(!Leaks(-32, pending with { ReadsStack = _ => false }) && Leaks(-32, pending with { ReadsStack = slot => slot == Storage.Slot(32) }),
+            "被调方机器码不读的槽不是候选未定的调用的输入，里面可能是给上一次调用的实参");
         // 只用寄存器传参的调用没有栈实参区：跨在区域起点上的宽写入不算被读取。
         var registers = new Cpp2CS.Recovery.Calls.CallShape(new Call(4, CallKind.Direct, Expr.C(1, 64)), [], new MachineSignature([], null, null, 0));
         check.True(Model(-40, new Use(new(Storage.Vec(1), 1), 128), registers).Frame.Unobserved(-40, 16), "没有栈实参的调用不读取任何栈槽");
@@ -1166,24 +1172,23 @@ internal static class ContractChecks
         MachineSignature Callee(Transfer transfer, MemoryAccess access, TypeRef? type = null, int index = 32) =>
             new([new(4, type ?? word, transfer, [new(Storage.Slot(index), 64, 0)], 4, access)], null, null, index + 8);
         // [sp+32] 存放 frame-24 的地址，作第五个实参。
-        FrameModel Model(MachineSignature? callee, CallKind kind = CallKind.Direct, long sp = -96, long slot = -64) => Passing(callee, kind, sp, slot).Frame;
-        (FrameModel Frame, Call Call) Passing(MachineSignature? callee, CallKind kind = CallKind.Direct, long sp = -96, long slot = -64)
+        FrameModel Model(MachineSignature? callee, CallKind kind = CallKind.Direct, long sp = -96, long slot = -64)
         {
             var call = new Call(4, kind, Expr.C(1, 64)) { StackPointer = new FrameAddress(sp) };
-            var effects = new Cpp2CS.Recovery.Calls.CallMemoryEffects(c => new(c, [], callee), abi);
-            return (new(new() { Entry = 0, Range = new(0, 16, CodeRegion.Managed, default), Blocks = [new(0) { Statements =
-                [new Store(0, new FrameAddress(-24), Expr.C(1, 32)), new Store(1, new FrameAddress(slot), new FrameAddress(-24)), call, new Return(8)] }] }, effects), call);
+            var function = new MachineFunction { Entry = 0, Range = new(0, 16, CodeRegion.Managed, default), Blocks = [new(0) { Statements =
+                [new Store(0, new FrameAddress(-24), Expr.C(1, 32)), new Store(1, new FrameAddress(slot), new FrameAddress(-24)), call, new Return(8)] }] };
+            Cpp2CS.Recovery.Calls.CallShape Shape(Call c) => new(c, [], callee);
+            Cpp2CS.Recovery.Calls.CallInputs.Complete(function, Shape, abi);
+            return new(function, new Cpp2CS.Recovery.Calls.CallMemoryEffects(Shape, abi));
         }
         var reference = Callee(Transfer.Reference, MemoryAccess.ReadWrite);
         check.True(!Model(reference).Escaped(-24, 4) && !Model(reference).Escaped(-16, 8), "经栈传递的 ref 指针不逃逸，也不触及所指对象之外的帧");
         check.True(!Model(reference).Unobserved(-24, 4) && Model(reference).Unobserved(-20, 4), "调用在所指范围内的访问仍被看到，范围之外不受影响");
         check.True(Model(Callee(Transfer.Value, MemoryAccess.None)).Escaped(-24, 4), "反例：按值传递的整数里的帧地址去向不明，仍然逃逸");
-        check.True(Model(Callee(Transfer.Reference, MemoryAccess.ReadWrite, index: 40)).Escaped(-24, 4) , "反例：签名没有说明的栈实参槽仍按逃逸处理");
+        check.True(!Model(Callee(Transfer.Reference, MemoryAccess.ReadWrite, index: 40)).Escaped(-24, 4), "签名没有列出的槽不是这次调用的实参，留在里面的旧地址不逃逸");
         check.True(Model(null).Escaped(-24, 4), "反例：签名未知的调用仍使栈上的地址逃逸");
         check.True(!Model(Callee(Transfer.Value, MemoryAccess.None, text)).Escaped(-24, 4) && !Model(Callee(Transfer.Value, MemoryAccess.None, text)).Unobserved(-16, 8), "引用类型的实参只供这次调用读取，范围未知");
         check.True(!Model(reference, CallKind.Tail, 0, 40).Escaped(-24, 4) && Model(reference, CallKind.Tail, 0, 32).Unobserved(-24, 4), "尾调用的栈实参在返回地址与影子空间之后");
-        IEnumerable<(long, long)> Reads(MemoryAccess access) => Passing(Callee(Transfer.Reference, access)) is var (frame, call) ? frame.IndirectReads(call) : [];
-        check.True(!Reads(MemoryAccess.Write).Any() && Reads(MemoryAccess.Read).SequenceEqual([(-24, -20)]), "只写的 out 指针不算读取，只读的 in 指针读取所指的范围");
     }
 
     private static void CheckPrivateSpills(Assertions check)
@@ -1223,13 +1228,13 @@ internal static class ContractChecks
             "反例：槽地址或读回的指针传入未知调用时仍逃逸");
 
         var slot = new FrameAddress(-8);
-        var start = new Block(0) { Statements = [new Store(0, slot, new FrameAddress(home.Start)), new Call(1, CallKind.Direct, Expr.C(1, 64))] };
+        var start = new Block(0) { Statements = [new Store(0, slot, new FrameAddress(home.Start)), new Call(1, CallKind.Direct, Expr.C(1, 64)) { Sources = [pointer], Arguments = [slot] }] };
         var handler = new Block(2) { IsLandingPad = true, Statements = [new Return(2) { Value = new Load(slot, 64) }] };
         var graph = new MachineFunction { Entry = 0, Range = new(0, 3, CodeRegion.Managed, default), Blocks = [start, handler] };
         MachineFunction.AddEdge(start, handler);
         start.Handler = handler;
-        var frame = new FrameModel(graph, new TailStackCallEffects(0, 0));
-        check.True(!frame.UnobservedAfter(start, 0, -8, 8, _ => true), "反例：正常返回覆盖旧值时仍检查异常边上的读取");
+        var frame = new FrameModel(graph, new BufferCallEffects(8));
+        check.True(!frame.UnobservedAfter(start, 0, -8, 8), "反例：正常返回覆盖旧值时仍检查异常边上的读取");
 
         // 同一返回缓冲区覆盖原指针槽，正常路径随后宽读。异常路径在返回值尚未写入时读取。
         bool? ResultOverwrites(bool gap, bool exceptional)
@@ -1264,10 +1269,10 @@ internal static class ContractChecks
                 Blocks = exceptional ? [entry, normal, landing] : [entry, normal] };
             fn.Renumber();
             var promotion = MemoryPromotion.Run(fn, new([], null, null, 0), c => new(c, [callee], signature), win, model, abi.Convention.StackPointer);
-            return promotion.TryGet(out var layout, out _) ? layout.Find(LocalSpace.Frame, -16, 4)?.Promoted : null;
+            return promotion.TryGet(out var layout, out _) ? layout.Cells.All(c => c.Promoted) : null;
         }
         check.True(ResultOverwrites(false, false) == true, "正常返回时连续字段写满旧指针槽");
-        check.True(ResultOverwrites(true, false) == false, "返回缓冲区包含字段空隙时宽读仍可能观察旧指针");
+        check.True(ResultOverwrites(true, false) == true, "返回缓冲区里的字段空隙不属于托管值，读到的旧内容没有意义，不算观察旧指针");
         check.True(ResultOverwrites(false, true) == false, "正常返回写满旧槽也不能截断异常边的读取");
     }
 
@@ -1518,6 +1523,24 @@ internal static class ContractChecks
         check.True(SplitGuard(objVar, structType, true), "路径拆分后按唯一目标类恢复拆箱检查");
         check.True(SplitGuard(savedVar, structType, false), "拆箱对象不同保留检查");
         check.True(SplitGuard(objVar, fixture.Target, false), "拆箱目标类与检查不同保留检查");
+        // 几种类型共用一段尾部：检查比较的类是合流值，照样成为拆箱的类型实参，拆开之后各得各的类型。
+        var merged = new Use(new Variable(Storage.Temp(101), 3), 64);
+        var shared = new Block(0)
+        {
+            Statements =
+            [
+                new Call(0, CallKind.Direct, Expr.C(0, 64))
+                {
+                    Op = new(OpKind.ThrowIf, "System.InvalidCastException"),
+                    Arguments = [new Compare(Cond.Ne, objElem, new Load(new Binary(BinOp.Add, merged, Expr.C(elemOff, 64), 64), 64))],
+                },
+                new Call(4, CallKind.Direct, Expr.C(0, 64)) { Op = new(OpKind.Unbox, null), Arguments = [new Use(objVar, 64), Expr.C(0, 64)] },
+                new Return(8),
+            ],
+        };
+        var sharedState = new IdiomState(new IdiomRewriter(facts), new() { Entry = 0, Range = new(0, 12, CodeRegion.Managed, default), Blocks = [shared] });
+        check.True(sharedState.UnboxGuards() && shared.Statements.OfType<Call>().Single() is { Op: { Kind: OpKind.Unbox, Operand: null }, Arguments: [_, var bound] } && bound == merged,
+            "检查比较的类是合流值时作为拆箱的类型实参");
 
         var negB0 = new Block(0x2000)
         {

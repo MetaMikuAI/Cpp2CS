@@ -14,16 +14,12 @@ public readonly record struct ArgumentUse(int Size, MemoryAccess Access, bool Re
 public interface IFrameCallEffects
 {
     ArgumentUse Argument(Call call, int index);
-    /// <summary>调用如何使用经栈实参传入的指针，offset 是指针所在槽相对于 call.StackPointer 的偏移；签名没有说明这个位置时为 null。</summary>
-    ArgumentUse? StackPointerUse(Call call, long offset) => null;
     /// <summary>调用可能经已逃逸的地址写入。</summary>
     bool WritesEscaped(Call call);
-    /// <summary>调用从栈上读取的实参字节数；未知时为 null。</summary>
+    /// <summary>调用从栈上读取、又没有列为操作数的实参字节数；未知时为 null。</summary>
     int? StackRead(Call call);
     /// <summary>调用栈实参区相对于 call.StackPointer 的起始字节偏移（普通调用为 0，返回地址在栈上的尾调用跳过返回地址，有影子空间时再跳过它）。</summary>
     int StackReadOffset(Call call) => 0;
-    /// <summary>紧接在栈实参区之下、被调方可以改写而不会读取其原有内容的字节数（影子空间）。</summary>
-    int StackScratch(Call call) => 0;
 }
 
 /// <summary>程序点上某段帧内存的来源。Complete 时每条路径都到达 Stores 中的完整写入。</summary>
@@ -101,7 +97,10 @@ public sealed class FrameModel
     }
 
     /// <summary>地址可能指向的帧偏移；不指向固定帧时为空。</summary>
-    public IReadOnlyCollection<long> Targets(Expr address) => Points(address).Where(o => o != UnknownOffset).Distinct().ToArray();
+    public IReadOnlyCollection<long> Targets(Expr address) => Targets(address, null);
+
+    /// <summary>经帧槽取出的地址，给出读取所在的语句时只算能到达它的写入。</summary>
+    private IReadOnlyCollection<long> Targets(Expr address, Stmt? site) => Points(address, site).Where(o => o != UnknownOffset).Distinct().ToArray();
 
     /// <summary>地址可能指向帧内任意偏移（指向集合溢出或经未知地址读取）。</summary>
     private bool Unknown(Expr address) => Points(address).Any(o => o == UnknownOffset) || IndexedRoots(address).Any(o => o == UnknownOffset);
@@ -151,15 +150,6 @@ public sealed class FrameModel
     internal bool ReadsDirectly(long offset, int bytes) =>
         function.Blocks.SelectMany(b => b.Statements).Any(s => ReadsDirectly(s, offset, bytes));
 
-    /// <summary>经寄存器或栈上的指针实参间接读取的帧区间。大小未知时没有已知上界。</summary>
-    internal IEnumerable<(long Start, long End)> IndirectReads(Call call)
-    {
-        if (!ranges.TryGetValue(call.Site, out var used)) yield break;
-        foreach (var range in used)
-            if ((range.Access & MemoryAccess.Read) != 0)
-                yield return (range.Offset, range.Size < 0 ? Ceiling(range.Offset) : range.Offset + range.Size);
-    }
-
     private bool ReadsDirectly(Stmt statement, long offset, int bytes)
     {
         foreach (var load in ExprMap.Operands(statement).SelectMany(ExprMap.Walk).OfType<Load>())
@@ -172,7 +162,7 @@ public sealed class FrameModel
         || IndexedRoots(load.Address).Any(root => IndexedOverlaps(root, ReadEnd(load, root), offset, bytes));
 
     /// <summary>从指定写入之后检查旧值的所有观察路径。调用正常返回时才可用完整写出截断路径。</summary>
-    internal bool UnobservedAfter(Block block, int index, long offset, int bytes, Func<Call, bool> overwrites)
+    internal bool UnobservedAfter(Block block, int index, long offset, int bytes)
     {
         var written = block.Statements[index];
         if (escapedAll || escaped.Any(e => Overlaps(e.Offset, e.Size, offset, bytes) && Follows(e.Site, written))) return false;
@@ -203,7 +193,7 @@ public sealed class FrameModel
                 if (ReadsOnStack(call, offset, bytes)
                     || ranges.TryGetValue(call.Site, out var used) && used.Any(r => (r.Access & MemoryAccess.Read) != 0
                         && Overlaps(r.Offset, r.Size < 0 ? null : r.Size, offset, bytes))) return false;
-                if (overwrites(call))
+                if (Overwritten(call).Any(w => w.Start <= offset && w.End >= offset + bytes))
                 {
                     killed = true;
                     break;
@@ -319,8 +309,6 @@ public sealed class FrameModel
             case Call call:
                 if (ranges.TryGetValue(call.Site, out var used)
                     && used.Any(r => (r.Access & MemoryAccess.Write) != 0 && Overlaps(r.Offset, r.Size < 0 ? null : r.Size, offset, bytes))) return true;
-                if (calls.StackScratch(call) is > 0 and var scratch && StackArguments(call).Range is var (argumentsStart, _)
-                    && offset < argumentsStart && argumentsStart - scratch < offset + bytes) return true;
                 return calls.WritesEscaped(call) && Escaped(offset, bytes);
             case OrderedAccess or Fence or Opaque:
                 return true;
@@ -704,11 +692,17 @@ public sealed class FrameModel
                         yield return (Graph.IndexOf(block), i, target.Offset, target.Offset + store.Value.Width / 8);
                         break;
                     case Call call:
-                        for (var k = 0; k < call.Arguments.Length; k++)
-                            if (call.Arguments[k] is FrameAddress result && calls.Argument(call, k) is { Access: MemoryAccess.Write, Retained: false, Size: var size })
-                                yield return (Graph.IndexOf(block), i, result.Offset, result.Offset + size);
+                        foreach (var (start, end) in Overwritten(call)) yield return (Graph.IndexOf(block), i, start, end);
                         break;
                 }
+    }
+
+    /// <summary>调用正常返回时已完整写过的固定帧内存：结果缓冲区与 out 实参。</summary>
+    private IEnumerable<(long Start, long End)> Overwritten(Call call)
+    {
+        for (var k = 0; k < call.Arguments.Length; k++)
+            if (call.Arguments[k] is FrameAddress result && calls.Argument(call, k) is { Access: MemoryAccess.Write, Retained: false, Size: var size })
+                yield return (result.Offset, result.Offset + size);
     }
 
     /// <summary>128 位值第 lane 字节起的 64 位分道中可能的帧地址。</summary>
@@ -915,15 +909,12 @@ public sealed class FrameModel
                 if (call.DelegateReceiver is { } receiver) Walk(receiver, true);
                 for (var i = 0; i < call.Arguments.Length; i++)
                 {
-                    var targets = Unknown(call.Arguments[i]) ? [] : Targets(call.Arguments[i]);
+                    var targets = Unknown(call.Arguments[i]) ? [] : Targets(call.Arguments[i], call);
                     if (targets.Count == 0) { Walk(call.Arguments[i], true); continue; }
                     var use = calls.Argument(call, i);
                     foreach (var target in targets) Pass(call, target, use);
                     Walk(call.Arguments[i], false);
                 }
-                foreach (var slot in held.Keys)
-                    if (StackPointerUse(call, slot) is { } passed)
-                        foreach (var target in Held(slot, call).Distinct()) Pass(call, target, passed);
                 break;
             default:
                 foreach (var operand in ExprMap.Operands(statement)) Walk(operand, true);
@@ -942,10 +933,6 @@ public sealed class FrameModel
             used.Add(new(target, use.Size, use.Access));
         }
     }
-
-    /// <summary>调用经帧槽 slot 收到的指针实参；槽不在它的栈实参区，或签名没有说明时为 null。</summary>
-    private ArgumentUse? StackPointerUse(Call call, long slot) =>
-        slot != UnknownOffset && ReadsOnStack(call, slot, 8) && OnlyTarget(call.StackPointer!) is { } sp ? calls.StackPointerUse(call, slot - sp) : null;
 
     /// <summary>consumed 表示这个值不再只是地址的搬运：其中的帧地址就此逃逸。partial 表示它只是更大算式的一部分，不是完整地址。</summary>
     private void Walk(Expr expression, bool consumed, bool partial = false)
@@ -1103,18 +1090,21 @@ public sealed class FrameModel
         Stmt[] Observers(long slot) =>
         [
             .. opaqueReads.Where(r => IndexedOverlaps(r.Start, r.End, slot, 8)).Select(r => r.Site),
-            .. statements.Where(c => ReadsOnStack(c, slot, 8) && (StackArguments(c).Known || !loaded.Contains(slot)) && StackPointerUse(c, slot) is null
+            .. statements.Where(c => ReadsOnStack(c, slot, 8) && (StackArguments(c).Known || !loaded.Contains(slot))
                 || ranges.TryGetValue(c.Site, out var used) && used.Any(r => (r.Access & MemoryAccess.Read) != 0 && Overlaps(r.Offset, r.Size < 0 ? null : r.Size, slot, 8))),
         ];
     }
 }
 
-/// <summary>私有帧内存的转发：读取在每条路径上都来自同值的完整写入时，改写为该值；不再被观察的写入随之删除。</summary>
+/// <summary>
+/// 私有帧内存的转发：读取在每条路径上都来自同值的完整写入时，改写为该值；不再被观察的写入随之删除。
+/// 传出实参区和暂存槽在不同的生存期里先后放不同的内容。lifetimes 时写入按自己的生存期判断有没有观察者，不因为别的生存期还在用这个槽就留下。
+/// </summary>
 internal static class FrameForwarding
 {
     private const int Rounds = 8;
 
-    public static bool Run(MachineFunction function, IFrameCallEffects calls, (long Start, long End)? privateHome = null)
+    public static bool Run(MachineFunction function, IFrameCallEffects calls, (long Start, long End)? privateHome = null, bool lifetimes = false)
     {
         var any = false;
         for (var round = 0; round < Rounds; round++)
@@ -1142,14 +1132,17 @@ internal static class FrameForwarding
                 }
             var readers = new FrameModel.Readers(model);
             foreach (var block in function.Blocks)
-                changed |= block.Statements.RemoveAll(s =>
+                for (var i = block.Statements.Count - 1; i >= 0; i--)
                 {
-                    if (s is not Store { Value.Width: > 0 } store || model.Slot(store.Target) is not { } slot
-                        || slot >= 0 && !(privateHome is var (homeStart, homeEnd) && slot >= homeStart && slot + store.Value.Width / 8 <= homeEnd)
-                        || !readers.Unobserved(slot, store.Value.Width / 8, forwardedStores.Contains(store))) return false;
+                    if (block.Statements[i] is not Store { Value.Width: > 0 } store || model.Slot(store.Target) is not { } slot
+                        || slot >= 0 && !(privateHome is var (homeStart, homeEnd) && slot >= homeStart && slot + store.Value.Width / 8 <= homeEnd)) continue;
+                    var bytes = store.Value.Width / 8;
+                    if (!readers.Unobserved(slot, bytes, forwardedStores.Contains(store))
+                        && !(lifetimes && store.Value is { Width: 64 } and not Const && model.UnobservedAfter(block, i, slot, bytes))) continue;
                     readers.Remove(store);
-                    return true;
-                }) > 0;
+                    block.Statements.RemoveAt(i);
+                    changed = true;
+                }
             if (!changed) break;
             any = true;
         }

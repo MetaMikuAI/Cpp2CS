@@ -42,7 +42,7 @@ internal static class StackBoxingPass
                 block.Statements.Insert(i++, new Call(call.Address, CallKind.Direct, Expr.C(0, 64))
                 {
                     Op = new(OpKind.Box, type), Arguments = [header, new FrameAddress(frame + layout.ObjectHeaderSize)],
-                    Sources = [convention.IntegerArguments[0], convention.IntegerArguments[1]], Results = [result.Storage], Defines = [result],
+                    Sources = [convention.IntegerArgument(0), convention.IntegerArgument(1)], Results = [result.Storage], Defines = [result],
                 });
                 var arguments = call.Arguments.ToArray();
                 arguments[receiver] = new Use(result, 64);

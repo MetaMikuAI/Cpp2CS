@@ -95,42 +95,25 @@ public sealed class CallingConvention
         return indices.Select(Storage.Gpr).ToArray();
     }
 
-    /// <summary>按 C 原型将纯整数/指针 helper 原型换算为寄存器签名（超出寄存器槽的参数经栈传递，不在寄存器读集中）。</summary>
-    public CallSignature PrototypeSignature(HelperPrototype prototype)
-    {
-        var count = Math.Min(prototype.ParameterCount, IntegerArguments.Length);
-        var reads = new Storage[count];
-        for (var i = 0; i < count; i++) reads[i] = IntegerArguments[i];
-        Storage[] results = prototype.ReturnsValue ? [IntegerResults[0]] : [];
-        return new(reads, results, prototype.Evidence) { HelperPrototype = prototype };
-    }
+    /// <summary>纯整数/指针 helper 原型的签名。</summary>
+    public CallSignature PrototypeSignature(HelperPrototype prototype) => CCallSignature(Enumerable.Repeat(CArgKind.Integer, prototype.ParameterCount).ToArray(),
+        prototype.ReturnsValue ? CArgKind.Integer : CArgKind.Void, prototype.Evidence) with { HelperPrototype = prototype };
 
-    /// <summary>按 C 原型的实参与返回类别换算寄存器签名（支持分槽与按位置共享槽两种 ABI；超出寄存器槽的参数经栈传递）。</summary>
+    /// <summary>各实参都是整数或指针的 C 原型里，第 ordinal 个实参的位置。寄存器用完之后每个实参占一个指针宽的栈槽。</summary>
+    public Storage IntegerArgument(int ordinal) => ordinal < IntegerArguments.Length ? IntegerArguments[ordinal] : StackArgument(ordinal - IntegerArguments.Length);
+
+    private Storage StackArgument(int index) => Storage.Slot(ShadowSpaceSize + index * StackPointer.Width / 8);
+
+    /// <summary>按 C 原型的实参与返回类别换算签名（支持分槽与按位置共享槽两种 ABI）。</summary>
     public CallSignature CCallSignature(ReadOnlySpan<CArgKind> parameters, CArgKind returnKind, string source)
     {
-        var reads = new List<Storage>(parameters.Length);
-        int gpr = 0, vec = 0;
-        for (var i = 0; i < parameters.Length; i++)
+        var inputs = new CallInput[parameters.Length];
+        int gpr = 0, vec = 0, stack = 0;
+        for (var i = 0; i < inputs.Length; i++)
         {
-            if (PositionalSlots)
-            {
-                if (parameters[i] == CArgKind.Float)
-                {
-                    if (i < FloatArguments.Length) reads.Add(FloatArguments[i]);
-                }
-                else if (i < IntegerArguments.Length)
-                {
-                    reads.Add(IntegerArguments[i]);
-                }
-            }
-            else if (parameters[i] == CArgKind.Float)
-            {
-                if (vec < FloatArguments.Length) reads.Add(FloatArguments[vec++]);
-            }
-            else if (gpr < IntegerArguments.Length)
-            {
-                reads.Add(IntegerArguments[gpr++]);
-            }
+            var registers = parameters[i] == CArgKind.Float ? FloatArguments : IntegerArguments;
+            var next = PositionalSlots ? i : parameters[i] == CArgKind.Float ? vec++ : gpr++;
+            inputs[i] = next < registers.Length ? registers[next] : StackArgument(stack++);
         }
         Storage[] results = returnKind switch
         {
@@ -138,7 +121,7 @@ public sealed class CallingConvention
             CArgKind.Float => [FloatResults[0]],
             _ => [],
         };
-        return new(reads.ToArray(), results, source);
+        return new(inputs, results, source);
     }
 
     /// <summary>按 C 原型换算 libm 数学导入函数的寄存器签名。</summary>

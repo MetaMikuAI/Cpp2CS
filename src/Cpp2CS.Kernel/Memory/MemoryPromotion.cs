@@ -25,8 +25,8 @@ public sealed class MemoryLayout(IReadOnlyList<Cell> cells)
 }
 
 /// <summary>
-/// 局部内存的提升：收集栈帧、结果缓冲区和实参副本上的全部访问——直接读写、按机器签名经指针实参的调用效果、
-/// 栈传递的实参——把重叠的访问区间合并为单元。地址流向其他用途（存入内存、进入 φ、未知调用、动态下标）的单元保留为内存；
+/// 局部内存的提升：收集栈帧、结果缓冲区和实参副本上的全部访问——直接读写、按机器签名经指针实参的调用效果——
+/// 把重叠的访问区间合并为单元。经栈传递的实参已是调用的操作数，按普通读取处理。地址流向其他用途（存入内存、进入 φ、未知调用、动态下标）的单元保留为内存；
 /// 其余单元的读写改为单元的部分读写，调用按效果读取或写出单元，然后对单元构建 SSA。
 /// 栈槽复用时完整写入开始新的版本；溢出读回经 SSA 得到原值。
 /// </summary>
@@ -40,7 +40,7 @@ internal sealed class MemoryPromotion
         public bool Open => Above || Below;
     }
 
-    /// <summary>调用经指针的一次效果：Argument 为指针在 Arguments 中的位置（栈实参为 -1）。</summary>
+    /// <summary>调用经指针的一次效果：Argument 为指针在 Arguments 中的位置。</summary>
     private sealed record Effect(int Argument, int Value, int ValueWidth, int ValueBit, LocalSpace Space, long Offset, int Size, MemoryAccess Access);
 
     private readonly MachineFunction function;
@@ -51,8 +51,6 @@ internal sealed class MemoryPromotion
     private readonly Dictionary<Variable, Expr> callResults = [];
     private readonly Dictionary<Storage, LocalSpace> pointers = [];
     private readonly Dictionary<long, LocalSpace> stackPointers = [];
-    private readonly Dictionary<(Call, int ValueIndex), (LocalSpace Space, long Offset, int Size)> resolvedStackPointers = [];
-    private readonly HashSet<Store> coveredPointerStores = new(ReferenceEqualityComparer.Instance);
     private readonly List<Access> accesses = [];
     private readonly List<(Place Place, long? End, int Size, string Reason)> openAccesses = [];
     private Machine.Storage.FrameModel? frame;
@@ -87,9 +85,8 @@ internal sealed class MemoryPromotion
         IManagedAbi abi, ICallModel calls, Storage stackPointer)
     {
         var promotion = new MemoryPromotion(function, signature, shapes, abi);
-        promotion.TrimUnusedCallStacks();
-        if (Machine.Storage.FrameForwarding.Run(function, new CallMemoryEffects(shapes, abi, settled: true), abi.Convention.PrivateHomeRange(abi.DataLayout))) Propagate.Run(function, Dominators.Compute(function));
-        promotion.ResolveStackPointerArguments();
+        CallInputs.Complete(function, shapes, abi);
+        if (Machine.Storage.FrameForwarding.Run(function, new CallMemoryEffects(shapes, abi, settled: true), abi.Convention.PrivateHomeRange(abi.DataLayout), lifetimes: true)) Propagate.Run(function, Dominators.Compute(function));
         var layout = promotion.Partition();
         if (layout.Cells.Count == 0) return layout;
         if (signature.Return is { Transfer: Transfer.ResultBuffer, Size: > 0 } && layout.Cells.Any(c => c.Space == LocalSpace.Result && !c.Promoted))
@@ -103,22 +100,6 @@ internal sealed class MemoryPromotion
             return RecoveryDiagnostics.Fail(function.Entry, $"内存 单元 SSA：{error}", rule: "Memory");
         Propagate.Run(function, dominators);
         return layout;
-    }
-
-    /// <summary>完整签名只读取寄存器时，调用不依赖保存的 SP；移除记录后清理失去用途的地址计算。</summary>
-    private void TrimUnusedCallStacks()
-    {
-        var changed = false;
-        foreach (var block in function.Blocks)
-            for (var i = 0; i < block.Statements.Count; i++)
-                if (block.Statements[i] is Call { StackPointer: not null } call && shapes(call).Signature is { } callee
-                    && callee.MethodInfo?.Register.Bank != Bank.Stack
-                    && callee.Arguments.Concat(callee.Indirections).SelectMany(a => a.Pieces).All(p => p.Register.Bank != Bank.Stack))
-                {
-                    block.Statements[i] = call with { StackPointer = null };
-                    changed = true;
-                }
-        if (changed) Propagate.RemoveDead(function);
     }
 
     // ---- 地址 ----
@@ -181,160 +162,6 @@ internal sealed class MemoryPromotion
             foreach (var phi in phis.Values)
                 if (!pointing.Contains(phi.Target) && phi.Sources.Any(v => v is not null && Points(new Use(v, v.Width)))) changed |= pointing.Add(phi.Target);
         }
-    }
-
-    private bool PrivateSlot(long offset, int size) => offset <= -size
-        || abi.Convention.PrivateHomeRange(abi.DataLayout) is var (start, end) && offset >= start && offset <= end - size;
-
-    private void ResolveStackPointerArguments()
-    {
-        resolvedStackPointers.Clear();
-        coveredPointerStores.Clear();
-        CollectDefinitions();
-
-        var frameModel = new FrameModel(function, new CallMemoryEffects(shapes, abi, settled: true));
-        var hasUnknownCallStack = false;
-        var observations = new List<(Block Block, int Index, long Start, long End)>();
-        var callEffects = new CallMemoryEffects(shapes, abi, settled: true);
-
-        foreach (var block in function.Blocks)
-            for (var index = 0; index < block.Statements.Count; index++)
-            {
-                if (block.Statements[index] is Call call)
-                {
-                    // 寄存器传入的地址即使不逃逸，调用也能读到该位置上尚未覆盖的旧指针。
-                    foreach (var range in frameModel.IndirectReads(call))
-                        observations.Add((block, index, range.Start, range.End));
-                    if (call.StackPointer is not { } sp || ResolveRaw(sp) is not (LocalSpace { Kind: LocalKind.Frame }, var spOff))
-                    {
-                        if (callEffects.StackRead(call) is null or > 0) hasUnknownCallStack = true;
-                        continue;
-                    }
-                    if (shapes(call).Signature is { } callee)
-                    {
-                        var argBase = abi.Convention.CallStackArgumentOffset(abi.DataLayout, call.Kind is CallKind.Tail or CallKind.TailIndirect);
-                        foreach (var value in callee.Arguments.Where(a => a.Transfer == Transfer.Value))
-                            foreach (var piece in value.Pieces.Where(p => p.Register.Bank == Bank.Stack))
-                                observations.Add((block, index, spOff + argBase + piece.Register.Index, spOff + argBase + piece.Register.Index + Math.Max(1, piece.Width / 8)));
-                        if (callee.MethodInfo is { Register.Bank: Bank.Stack } info)
-                            observations.Add((block, index, spOff + argBase + info.Register.Index, spOff + argBase + info.Register.Index + 8));
-                    }
-                    else
-                    {
-                        var read = callEffects.StackRead(call);
-                        var argOff = spOff + callEffects.StackReadOffset(call);
-                        if (read is null) observations.Add((block, index, argOff, long.MaxValue));
-                        else if (read > 0) observations.Add((block, index, argOff, argOff + read.Value));
-                    }
-                }
-            }
-
-        var failedSlots = new HashSet<long>();
-        var candidates = new List<(long SlotOffset, IReadOnlyList<Store> Stores)>();
-        foreach (var block in function.Blocks)
-            for (var i = 0; i < block.Statements.Count; i++)
-            {
-                if (block.Statements[i] is not Call call) continue;
-                if (call.StackPointer is not { } sp || ResolveRaw(sp) is not (LocalSpace { Kind: LocalKind.Frame }, var spOff)) continue;
-                if (shapes(call).Signature is not { } callee) continue;
-                var argBase = abi.Convention.CallStackArgumentOffset(abi.DataLayout, call.Kind is CallKind.Tail or CallKind.TailIndirect);
-                foreach (var value in callee.Indirections)
-                {
-                    if (value.Pointer is not { Register.Bank: Bank.Stack } pointer) continue;
-                    var slotOffset = spOff + argBase + pointer.Register.Index;
-                    var reach = frameModel.Reach(block, i, slotOffset, 8);
-                    if (!reach.Complete || reach.Stores.Any(s => s.Value.Width != 64 || Resolve(s.Value) is null))
-                    {
-                        failedSlots.Add(slotOffset);
-                        continue;
-                    }
-                    var targets = reach.Stores.Select(s => Resolve(s.Value)!.Value).Distinct().ToArray();
-                    if (targets.Length != 1)
-                    {
-                        failedSlots.Add(slotOffset);
-                        continue;
-                    }
-                    resolvedStackPointers[(call, value.Index)] = (targets[0].Space, targets[0].Offset, value.Size);
-                    candidates.Add((slotOffset, reach.Stores));
-                }
-            }
-
-        if (hasUnknownCallStack) return;
-        foreach (var (slotOffset, stores) in candidates)
-        {
-            if (!PrivateSlot(slotOffset, 8) || failedSlots.Contains(slotOffset) || frameModel.Escaped(slotOffset, 8)) continue;
-            if (frameModel.ReadsDirectly(slotOffset, 8)) continue;
-            // 同一栈槽可先后传递指针和值。只排除能到达其他观察点的写入，部分覆盖或来源不明时保留逃逸。
-            foreach (var store in stores)
-            {
-                if (ResolveRaw(store.Target) != (LocalSpace.Frame, slotOffset)) continue;
-                if (observations.Any(r => r.Start < slotOffset + 8 && slotOffset < r.End
-                    && MayObserve(r.Block, r.Index, Math.Max(r.Start, slotOffset), Math.Min(r.End, slotOffset + 8), store))) continue;
-                coveredPointerStores.Add(store);
-            }
-        }
-
-        CoverPrivateSpills(frameModel);
-
-        // 只问观察点实际读到的字节：同一栈槽在别处只传一字节的值时，那里的写入也只有一字节，按整槽问会当成部分覆盖。
-        bool MayObserve(Block block, int index, long start, long end, Store store)
-        {
-            var reach = frameModel.Reach(block, index, start, (int)(end - start));
-            return reach.Exhausted || reach.Clobber is not null || reach.Stores.Contains(store) || reach.Stores.Any(s => ResolveRaw(s.Target) is null);
-        }
-    }
-
-    /// <summary>转发后仍可能留下地址暂存，同槽在别的生存期有读取或调用效果。只忽略本次写入已无观察者的地址用途。</summary>
-    private void CoverPrivateSpills(FrameModel model)
-    {
-        var size = abi.DataLayout.PointerSize;
-        var effects = new CallMemoryEffects(shapes, abi);
-        if (function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Any(c => c.StackPointer is not null && effects.StackRead(c) is null)) return;
-        foreach (var block in function.Blocks)
-            for (var i = 0; i < block.Statements.Count; i++)
-            {
-                if (block.Statements[i] is not Store store || store.Value.Width != size * 8 || coveredPointerStores.Contains(store)
-                    || ResolveRaw(store.Target) is not ({ Kind: LocalKind.Frame }, var slot) || !PrivateSlot(slot, size)
-                    || Resolve(store.Value) is not (var space, var offset)) continue;
-                if (space.Kind == LocalKind.Frame && !PrivateSlot(offset, 1)
-                    || space.Kind == LocalKind.Argument && !abi.Convention.ByValueCopyPrivate || space.Kind == LocalKind.Dynamic) continue;
-                // 帧模型只记录寄存器实参的间接访问，另行排除经栈传指针可见的槽。
-                if (resolvedStackPointers.Values.Any(r => r.Space == LocalSpace.Frame && r.Offset < slot + size
-                    && (r.Size <= 0 || slot < r.Offset + r.Size))) continue;
-                if (model.UnobservedAfter(block, i, slot, size, call =>
-                    shapes(call).Signature?.Return is { Transfer: Transfer.ResultBuffer, Size: > 0, Pieces.Length: > 0 } result
-                    && call.ArgumentIndex(result.Pieces[0].Register) is >= 0 and var arg
-                    && ResolveRaw(call.Arguments[arg]) is ({ Kind: LocalKind.Frame }, var start)
-                    && start <= slot && start + result.Size >= slot + size
-                    && ResultDefines(result, (int)(slot - start), size)))
-                    coveredPointerStores.Add(store);
-            }
-    }
-
-    // ResultBuffer 的正常返回写入托管值。Size 还包含对齐填充，只有标量字段的字节能截断旧值的生存期。
-    private bool ResultDefines(MachineValue result, int offset, int size)
-    {
-        if ((result.Access & MemoryAccess.Write) == 0 || abi.Size(result.Type) != result.Size) return false;
-        bool Defined(TypeRef type, int at, int width)
-        {
-            if (at < 0 || at >= width) return false;
-            var kind = abi.Kind(type);
-            if (kind != ValueKind.Struct) return kind is ValueKind.Integer or ValueKind.Reference or ValueKind.Float or ValueKind.Double;
-            if (type is not DefinitionRef definition || abi.Fields(definition) is not { } fields) return false;
-            (TypeRef Type, int Offset, int Size)? owner = null;
-            foreach (var field in fields)
-            {
-                var bytes = abi.Size(field.Type);
-                if (bytes <= 0 || field.Offset < 0 || field.Offset > width - bytes) return false;
-                if (at < field.Offset || at >= field.Offset + bytes) continue;
-                if (owner is not null) return false;
-                owner = (field.Type, field.Offset, bytes);
-            }
-            return owner is { } leaf && Defined(leaf.Type, at - leaf.Offset, leaf.Size);
-        }
-        for (var i = 0; i < size; i++)
-            if (!Defined(result.Type, offset + i, result.Size)) return false;
-        return true;
     }
 
     private MemoryLayout Partition()
@@ -443,7 +270,7 @@ internal sealed class MemoryPromotion
                     Reach(store.Target, store.Value.Width / 8, "经合流或下标的地址写入", (model, root) => model.IndexEnd(store.Target, root));
                     WalkIndices(store.Target, "地址运算");
                 }
-                if (!coveredPointerStores.Contains(store)) Walk(store.Value, "存入内存");
+                Walk(store.Value, "存入内存");
                 break;
             case Call { Op.Kind: OpKind.WriteBarrier or OpKind.MemoryBarrier }:
                 // 写屏障只通知 GC，对应的写入是紧邻其前的 Store。
@@ -467,8 +294,8 @@ internal sealed class MemoryPromotion
                     var covered = effects.Select(e => e.Argument).ToHashSet();
                     // 隐藏 MethodInfo 的寄存器只传方法指针，里面残留的旧值不是实参。
                     if (shapes(call).Signature?.MethodInfo is { } hidden && call.ArgumentIndex(hidden.Register) is >= 0 and var slot) covered.Add(slot);
-                    // 签名已知时，输入只有签名占用的寄存器；其余寄存器里是调用前残留的值，被调方不读取，不是实参。
-                    var live = shapes(call).Signature is { } known ? InputRegisters(known) : null;
+                    // 签名已知时，输入只有签名占用的位置；其余寄存器里是调用前残留的值，被调方不读取，不是实参。
+                    var live = shapes(call).Signature?.Inputs.Select(i => i.Piece.Register).ToHashSet();
                     // 指针实参经合流或下标得到时，它可能指向的每一处都被访问同样大小。
                     foreach (var (argument, size) in PointerArguments(call))
                         if (Resolve(call.Arguments[argument]) is null) Reach(call.Arguments[argument], size, "经合流或下标的地址传给调用");
@@ -481,15 +308,6 @@ internal sealed class MemoryPromotion
                 foreach (var operand in ExprMap.Operands(statement)) Walk(operand, "语句操作数");
                 break;
         }
-    }
-
-    /// <summary>机器签名读取的输入寄存器：实参、隐藏的 MethodInfo 与结果缓冲区指针。</summary>
-    private static HashSet<Storage> InputRegisters(MachineSignature signature)
-    {
-        var registers = signature.Arguments.SelectMany(a => a.Pieces).Select(p => p.Register).ToHashSet();
-        if (signature.MethodInfo is { } info) registers.Add(info.Register);
-        if (signature.Return is { Transfer: Transfer.ResultBuffer } result) registers.Add(result.Pieces[0].Register);
-        return registers;
     }
 
     /// <summary>表达式中的读取是访问；其余位置出现的局部地址是逃逸。</summary>
@@ -625,7 +443,7 @@ internal sealed class MemoryPromotion
         return (shape.Signature?.Indirections ?? []).Select(v => (call.ArgumentIndex(v.Pieces[0].Register), v.Size)).Where(a => a.Item1 >= 0);
     }
 
-    /// <summary>调用经指针实参与栈实参访问的局部内存。</summary>
+    /// <summary>调用经指针实参访问的局部内存。</summary>
     private List<Effect> Effects(Call call)
     {
         var effects = new List<Effect>();
@@ -636,56 +454,11 @@ internal sealed class MemoryPromotion
                     effects.Add(new(effect.Argument, effect.Value, effect.Size * 8, 0, space, offset, effect.Size, effect.Access));
             return effects;
         }
-        var shape = shapes(call);
-        if (shape.Signature is not { } callee)
+        foreach (var value in shapes(call).Signature?.Indirections ?? [])
         {
-            if (shape.HasMixedAbi && call.StackPointer is { } pendingSp && ResolveRaw(pendingSp) is (LocalSpace { Kind: LocalKind.Frame }, var pendingSpOffset))
-            {
-                var argBase = abi.Convention.CallStackArgumentOffset(abi.DataLayout, call.Kind is CallKind.Tail or CallKind.TailIndirect);
-                foreach (var (_, candSig, _) in shape.CandidateForms)
-                {
-                    if (candSig is null) continue;
-                    foreach (var (_, piece) in CallShapes.InputPieces(candSig))
-                    {
-                        if (piece.Register.Bank != Bank.Stack) continue;
-                        var (slotSpace, slotOffset) = MethodEnvironment.ResolveFrame(signature, abi, pendingSpOffset + argBase + piece.Register.Index);
-                        effects.Add(new(-1, 0, 0, 0, slotSpace, slotOffset, 0, MemoryAccess.Read));
-                    }
-                }
-            }
-            return effects;
-        }
-        foreach (var value in callee.Indirections)
-        {
-            var pointer = value.Pieces[0].Register;
-            var position = call.ArgumentIndex(pointer);
+            var position = call.ArgumentIndex(value.Pieces[0].Register);
             if (position < 0 || Resolve(call.Arguments[position]) is not var (space, offset)) continue;
             effects.Add(new(position, value.Index, value.Size * 8, 0, space, offset, value.Size, value.Access));
-        }
-        if (call.StackPointer is { } sp && ResolveRaw(sp) is (LocalSpace { Kind: LocalKind.Frame }, var spOffset))
-        {
-            var argBase = abi.Convention.CallStackArgumentOffset(abi.DataLayout, call.Kind is CallKind.Tail or CallKind.TailIndirect);
-            foreach (var value in callee.Arguments.Where(a => a.Transfer == Transfer.Value))
-                foreach (var piece in value.Pieces.Where(p => p.Register.Bank == Bank.Stack))
-                {
-                    var (slotSpace, slotOffset) = MethodEnvironment.ResolveFrame(signature, abi, spOffset + argBase + piece.Register.Index);
-                    effects.Add(new(-1, value.Index, MethodEnvironment.ValueWidth(value), piece.Offset * 8, slotSpace,
-                        slotOffset, piece.Width / 8, MemoryAccess.Read));
-                }
-            foreach (var value in callee.Indirections)
-            {
-                if (value.Pointer is not { Register: { Bank: Bank.Stack } pointer }) continue;
-                var (slotSpace, slotOffset) = MethodEnvironment.ResolveFrame(signature, abi, spOffset + argBase + pointer.Index);
-                effects.Add(new(-1, MachineSignature.StackPointerSlotValue(value.Index), 64, 0, slotSpace, slotOffset, 8, MemoryAccess.Read));
-                if (resolvedStackPointers.TryGetValue((call, value.Index), out var resolved))
-                    effects.Add(new(-1, value.Index, resolved.Size * 8, 0, resolved.Space, resolved.Offset, resolved.Size, value.Access));
-            }
-            // 栈上传递的隐藏 MethodInfo：共享泛型代码的调用由它指名确切实例。
-            if (callee.MethodInfo is { Register.Bank: Bank.Stack } info)
-            {
-                var (slotSpace, slotOffset) = MethodEnvironment.ResolveFrame(signature, abi, spOffset + argBase + info.Register.Index);
-                effects.Add(new(-1, MachineSignature.MethodInfoIndex, 64, 0, slotSpace, slotOffset, 8, MemoryAccess.Read));
-            }
         }
         return effects;
     }

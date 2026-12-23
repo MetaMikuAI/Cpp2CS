@@ -6,9 +6,14 @@ namespace Cpp2CS.Contracts;
 /// <summary>运行时 helper 的平台无关 C 原型（按整数/指针实参位置计数）。</summary>
 public sealed record HelperPrototype(OpKind? Operation, int ParameterCount, bool ReturnsValue, string Evidence = "helper");
 
-/// <summary>各 <see cref="HelperKind"/> 的标准 C 原型表。提供者可为具体入口给出更精确的原型。</summary>
+/// <summary>各 <see cref="HelperKind"/> 的标准 C 原型表（libil2cpp codegen/il2cpp-codegen.h 与 vm 导出）。提供者可为具体入口给出更精确的原型。</summary>
 public static class HelperPrototypes
 {
+    /// <summary>il2cpp_gc_wbarrier_set_field 的写屏障(ptr, value)；实参位置另有核实的入口见 <see cref="WriteBarrierContract"/>。</summary>
+    public static readonly HelperPrototype WriteBarrier = new(OpKind.WriteBarrier, 2, false);
+    /// <summary>void (*InvokerMethod)(Il2CppMethodPointer, const MethodInfo*, void* obj, void** args, void* returnValue)</summary>
+    public static readonly HelperPrototype Invoker = new(null, 5, false, "invoker");
+
     public static HelperPrototype? Fixed(HelperKind kind, string? detail = null, bool returnsInitializedMetadata = false) => kind switch
     {
         HelperKind.InitMetadata => new(OpKind.InitializeRuntimeMetadata, 1, returnsInitializedMetadata),
@@ -21,7 +26,8 @@ public static class HelperPrototypes
         HelperKind.IsAssignableFrom => new(OpKind.IsAssignableFrom, 2, true),
         HelperKind.Rethrow => new(OpKind.Rethrow, 1, false),
         HelperKind.Throw => new(OpKind.ThrowNew, 0, false),
-        HelperKind.GetException when detail is not ("System.ArgumentException" or "System.ArgumentNullException") => new(OpKind.NewException, 0, true),
+        // il2cpp_codegen_get_argument_exception(param, message)、get_argument_null_exception(param)，其余没有参数。
+        HelperKind.GetException => new(OpKind.NewException, detail switch { "System.ArgumentException" => 2, "System.ArgumentNullException" => 1, _ => 0 }, true),
         HelperKind.MemoryBarrier => new(OpKind.MemoryBarrier, 0, false),
         HelperKind.CompareExchangeReference => new(OpKind.CompareExchangeReference, 3, true),
         HelperKind.ExchangeReference => new(OpKind.ExchangeReference, 2, true),
@@ -36,6 +42,15 @@ public static class HelperPrototypes
         HelperKind.InitMethodRgctx => new(OpKind.InitMethodRgctx, 1, true),
         HelperKind.ResolveIcall => new(null, 1, true),
         HelperKind.ThreadStaticData => new(null, 1, true),
+        HelperKind.NewArray or HelperKind.NewArrayFull => new(OpKind.NewArray, 2, true),
+        HelperKind.Unbox => new(OpKind.Unbox, 1, true),
+        HelperKind.Raise => new(OpKind.Throw, 2, false),
+        // il2cpp_codegen_runtime_constrained_call(klass, 约束项, boxBuffer, objBuffer, args, ret)
+        HelperKind.ConstrainedCall => new(null, 6, false, "constrained-call"),
+        HelperKind.GenericVirtualResolver => new(null, 2, true),
+        HelperKind.ReferenceOrContainsReferences => new(null, 1, true),
+        HelperKind.VirtualMethodLookup => new(null, 2, true),
+        HelperKind.StringNew => new(null, 2, true),
         _ => null,
     };
 
@@ -57,7 +72,7 @@ public sealed record WriteBarrierContract(int Destination, int? StoredValue)
         .OfType<int>().Distinct().Order().ToArray();
 
     public Storage[] Arguments(CallingConvention convention) =>
-        ArgumentPositions.Select(p => convention.IntegerArguments[p]).ToArray();
+        ArgumentPositions.Select(convention.IntegerArgument).ToArray();
 }
 
 /// <summary>一个被托管代码调用的运行时辅助函数。Evidence 说明依据；CallSites 为托管调用点数。</summary>

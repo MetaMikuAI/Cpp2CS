@@ -227,24 +227,21 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         if (candidates.Count == 0) return new(null, shape.TargetProblem ?? "未取得托管调用目标");
         var operands = values.Operands(call);
         Sym? Register(Storage storage) => call.ArgumentIndex(storage) is var k and >= 0 && k + 1 < operands.Count ? operands[1 + k] : null;
-        Sym? StackInfo() => call.Memory.FirstOrDefault(m => !m.Write && m.Value == MachineSignature.MethodInfoIndex) is { } access
-            && call.ArgumentIndex(access.Cell) is var cell and >= 0 && cell + 1 < operands.Count
-            ? values.Syms.Slice(operands[1 + cell], access.CellBit, access.Width) : null;
-        if (shape.Signature?.MethodInfo is { } info && (info.Register.Bank == Bank.Stack ? StackInfo() : Register(info.Register)) is { } infoSym
+        if (shape.Signature?.MethodInfo is { } info && Register(info.Register) is { } infoSym
             && SymTable.Resolve(infoSym) is EntitySym { Symbol: { Kind: SymbolKind.Method, Value: MethodRef exact } }
             && candidates.Any(c => c.Method == exact.Method))
             return new(InContext(exact), "隐藏 MethodInfo 指名入口候选");
         // 约束调用的 RGCTX 项指名接收者的确切类型，折叠的候选里取声明在该类型上的方法。
-        if (shape.Signature?.MethodInfo is { Register.Bank: not Bank.Stack } constrainedInfo && Register(constrainedInfo.Register) is { } constrainedSym
+        if (shape.Signature?.MethodInfo is { } constrainedInfo && Register(constrainedInfo.Register) is { } constrainedSym
             && SymTable.Resolve(constrainedSym) is EntitySym { Symbol: { Kind: SymbolKind.Constrained, Value: ValueTuple<TypeRef, MethodRef> { Item1: DefinitionRef constrained } } }
             && candidates.FirstOrDefault(c => c.Method.Owner == constrained.Definition) is { } implementation)
             return new(InContext(implementation with { TypeArguments = constrained.Arguments }), "约束 RGCTX 指名入口候选");
-        var receiver = shape.Signature?.This is { } self && self.Pieces[0].Register.Bank == Bank.Gpr ? Register(self.Pieces[0].Register) : null;
+        var receiver = shape.Signature?.This is { } self ? Register(self.Pieces[0].Register) : null;
         if (call is { Op.Kind: OpKind.CallDelegate, DelegateReceiver: not null } && 1 + call.Arguments.Length < operands.Count)
             receiver = operands[1 + call.Arguments.Length];
         var receiverType = receiver is not null ? TypeOf(receiver) : null;
         if (receiverType is ByRefRef byRef) receiverType = byRef.Element;
-        var arguments = shape.Signature?.Arguments.Select(a => a.Transfer == Transfer.Value && a.Pieces.Length == 1 && a.Pieces[0].Register.Bank != Bank.Stack
+        var arguments = shape.Signature?.Arguments.Select(a => a.Transfer == Transfer.Value && a.Pieces.Length == 1
             ? Register(a.Pieces[0].Register) : null).ToArray() ?? [];
         var chosen = candidates.Count == 1 ? candidates[0]
             : candidates.Where(c => Compatible(c, receiverType, arguments)).OrderBy(c => Distance(receiverType, c.DeclaringType)).FirstOrDefault() ?? candidates[0];
