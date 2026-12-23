@@ -24,12 +24,13 @@ internal static class InvokerCallsPass
     private static Func<Call, bool> IsConstrainedCall(IdiomRewriter owner) => call => owner.HelperOf(call)?.Kind == HelperKind.ConstrainedCall;
 
     /// <summary>
-    /// 直接调用的目标没有名字：既不是登记的托管方法，也没有认出是哪个运行时 helper（目录里只记下地址的 Unknown 不是名字）。
+    /// 直接调用的目标没有名字：既不是登记的托管方法，也没有认出是哪个运行时 helper（目录里只记下地址的 Unknown 不是名字），也不是导入函数的跳转桩。
     /// 有名字时为 null，否则给出目标在 helper 目录里有没有记录。
     /// </summary>
     private static Func<Call, bool?> Unnamed(IdiomRewriter owner) => call => call is { Kind: CallKind.Direct or CallKind.Tail, Target: Const target }
         && owner.HelperOf(call) is var helper && helper is null or { Kind: HelperKind.Unknown } && !owner.facts.EntriesAt(target.Value).Any(e => e.Method is not null)
-        && owner.facts.AdjustorTargets.At(target.Value) is null && owner.facts.Unregistered.At(target.Value) is null ? helper is not null : null;
+        && owner.facts.AdjustorTargets.At(target.Value) is null && owner.facts.Unregistered.At(target.Value) is null
+        && owner.facts.Code.RegionOf(target.Value) != CodeRegion.Plt ? helper is not null : null;
 
     private static bool Run(MachineFunction function, IdiomRewriter.Defs defs, MethodRef? self, IManagedAbi abi, RuntimeStructLayout layout, Func<Call, bool> isConstrained, Func<Call, bool?> unnamed,
         Action<string, ulong, string>? reject)
@@ -106,23 +107,23 @@ internal static class InvokerCallsPass
 
     /// <summary>
     /// 某个实参是约束解析项，且该方法签名的 MethodInfo 正落在这个实参的寄存器上：调用的就是这一项指名的方法。
+    /// 接收者的位置传的是类型时，目标是在运行时分派受约束调用的包装函数，后面还跟着它自己的参数；签名要读的寄存器刚被别的调用破坏时，它们也不是这次的实参。
     /// listed 指目标在运行时函数目录里有记录、只是没认出是哪个：它更可能真是一个运行时函数，要求接收者是约束类型的地址，
     /// 签名要读的实参寄存器在调用处都有值；否则这一项只是留在寄存器里，不说明目标。
     /// </summary>
     private static (TypeRef, MethodRef)? Constrained(Call call, IdiomRewriter.Defs defs, MethodRef? self, IManagedAbi abi, bool listed)
     {
-        for (var i = 0; i < call.Arguments.Length && i < call.Sources.Length; i++)
+        foreach (var source in call.Sources)
         {
-            if (defs.Expand(call.Arguments[i]) is not Symbol { Kind: SymbolKind.Constrained, Value: ValueTuple<TypeRef, MethodRef> constrained }) continue;
+            Expr? Passed(Storage register) => call.ArgumentIndex(register) is >= 0 and var at ? defs.Expand(call.Arguments[at]) : null;
+            if (Passed(source) is not Symbol { Kind: SymbolKind.Constrained, Value: ValueTuple<TypeRef, MethodRef> constrained }) continue;
             var constraint = self is not null ? (TypeRef)GenericContext.Instantiate(constrained.Item1, self)! : constrained.Item1;
             if (abi.ConstrainedMachine(constraint, self is not null ? (MethodRef)GenericContext.Instantiate(constrained.Item2, self)! : constrained.Item2) is not { MethodInfo: { } info } signature
-                || info.Register != call.Sources[i] || Unsized(signature)) continue;
-            if (!listed) return constrained;
-            Expr? Passed(Storage register) => Array.IndexOf(call.Sources, register) is var at && at >= 0 && at < call.Arguments.Length ? defs.Expand(call.Arguments[at]) : null;
-            var registers = signature.Arguments.SelectMany(a => a.Pieces).Select(p => p.Register).Where(r => r.Bank is Bank.Gpr or Bank.Vec);
-            if (registers.All(r => Passed(r) is not (null or Unknown))
-                && signature.Arguments.FirstOrDefault(a => a.Index == -1) is { Pieces: [var receiver] } && Passed(receiver.Register) is { } address && Addresses(address, constraint, self, abi))
-                return constrained;
+                || info.Register != source || Unsized(signature)) continue;
+            var registers = signature.Arguments.SelectMany(a => a.Pieces).Select(p => p.Register).Where(r => r.Bank is Bank.Gpr or Bank.Vec).ToArray();
+            var address = signature.Arguments.FirstOrDefault(a => a.Index == -1) is { Pieces: [var receiver] } ? Passed(receiver.Register) : null;
+            if (address is Symbol { Kind: SymbolKind.Class } || registers.Append(source).Any(call.Residual.Contains)) continue;
+            if (!listed || registers.All(r => Passed(r) is not (null or Unknown)) && address is not null && Addresses(address, constraint, self, abi)) return constrained;
         }
         return null;
     }

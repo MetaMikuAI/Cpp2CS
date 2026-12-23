@@ -11,7 +11,7 @@ namespace Cpp2CS.Tests;
 /// <summary>约束解析项指名的直接调用：目标没有名字、约束项恰在 MethodInfo 的位置、接收者是约束类型的地址时才认。</summary>
 internal static class ConstrainedCallChecks
 {
-    private const ulong Unknown = 0x5000, Named = 0x5100, Registered = 0x5200, Unlisted = 0x5300;
+    private const ulong Unknown = 0x5000, Named = 0x5100, Registered = 0x5200, Unlisted = 0x5300, Stub = 0x5400;
 
     private sealed class Layouts : ITypeLayouts
     {
@@ -34,7 +34,7 @@ internal static class ConstrainedCallChecks
         public bool IsEntry(ulong address) => false;
         public int EntryIndex(ulong address) => -1;
         public uint? Word(ulong pc) => null;
-        public CodeRegion RegionOf(ulong address) => CodeRegion.Runtime;
+        public CodeRegion RegionOf(ulong address) => address == Stub ? CodeRegion.Plt : CodeRegion.Runtime;
     }
 
     private sealed class Scan(ICodeMap map) : ICodeScan
@@ -67,6 +67,10 @@ internal static class ConstrainedCallChecks
         public int Entity { get; init; } = 2;
         /// <summary>调用方唯一的形参类型是 ref 约束类型，否则是 ref 另一个结构体。</summary>
         public bool RefParameter { get; init; } = true;
+        /// <summary>接收者的位置传的是约束类型本身。</summary>
+        public bool PassesType { get; init; }
+        /// <summary>刚被别的调用破坏、没有重新写入的寄存器。</summary>
+        public int? Residual { get; init; }
     }
 
     public static void Run(Assertions check)
@@ -85,6 +89,12 @@ internal static class ConstrainedCallChecks
             new("接收者是 ref 另一个类型的形参", false) { Receiver = parameter, RefParameter = false },
             // 目录里没有记录的目标不会是运行时函数，约束项足以指名：接收者可以是首字段的地址，和包着它的形参是同一个值。
             new("目标不在 helper 目录里，接收者是形参开头的字段", true) { Target = Unlisted, Receiver = parameter, RefParameter = false },
+            new("目标不在 helper 目录里，接收者的位置传的是类型", false) { Target = Unlisted, PassesType = true },
+            new("接收者的位置传的是类型", false) { PassesType = true },
+            new("目标不在 helper 目录里，约束项是残值", false) { Target = Unlisted, Residual = 2 },
+            new("目标不在 helper 目录里，签名要读的寄存器是残值", false) { Target = Unlisted, Residual = 1 },
+            new("签名不读的寄存器是残值", true) { Residual = 3 },
+            new("目标是导入函数的跳转桩", false) { Target = Stub },
             new("签名要读的实参寄存器没有值", false) { Argument = new Cpp2CS.Ir.Unknown("被调用破坏", 64) },
         ];
         foreach (var site in sites) check.Equal(site.Recognized, Recognized(site), $"约束项指名的直接调用：{site.Name}");
@@ -134,7 +144,7 @@ internal static class ConstrainedCallChecks
             Abi = new ManagedAbi(new Layouts(), layout), RuntimeLayout = layout, Checks = new FactChecks(), Timings = new Dictionary<string, double>(),
         });
         var entity = new Variable(Storage.Gpr(site.Entity), 1);
-        Expr[] arguments = [site.Receiver, site.Argument, Expr.C(0, 64)];
+        Expr[] arguments = [site.PassesType ? new Symbol(SymbolKind.Class, constraint) : site.Receiver, site.Argument, Expr.C(0, 64)];
         arguments[site.Entity] = new Use(entity, 64);
         var block = new Block(0)
         {
@@ -142,7 +152,7 @@ internal static class ConstrainedCallChecks
             Statements =
             [
                 new Define(0, entity, new Symbol(SymbolKind.Constrained, ((TypeRef)constraint, new MethodRef(run, [], [])))),
-                new Call(4, CallKind.Direct, Expr.C(site.Target, 64)) { Arguments = arguments, Sources = [Storage.Gpr(0), Storage.Gpr(1), Storage.Gpr(2)] },
+                new Call(4, CallKind.Direct, Expr.C(site.Target, 64)) { Arguments = arguments, Sources = [Storage.Gpr(0), Storage.Gpr(1), Storage.Gpr(2)], Residual = site.Residual is { } residual ? [Storage.Gpr(residual)] : [] },
                 new Return(8),
             ],
         };
