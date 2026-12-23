@@ -102,8 +102,7 @@ internal sealed partial class CilBodyWriter
         if (value.Type is GenericParameterRef actual)
         {
             Value(value);
-            il.Emit(OpCodes.Box, TypeReference(actual));
-            if (!expected.Equals(types.Object)) il.Emit(OpCodes.Castclass, TypeReference(expected));
+            BoxParameter(actual, expected);
             return true;
         }
         if (expected.Equals(types.Object)) return false;
@@ -197,11 +196,20 @@ internal sealed partial class CilBodyWriter
                 il.Emit(OpCodes.Unbox_Any, TypeReference(expected));
             return;
         }
-        if (actual is GenericParameterRef && ManagedTypes.IsReferenceType(expected))
+        if (actual is GenericParameterRef parameter && ManagedTypes.IsReferenceType(expected))
         {
-            il.Emit(OpCodes.Box, TypeReference(actual));
-            if (!expected.Equals(types.Object)) il.Emit(OpCodes.Castclass, TypeReference(expected));
+            BoxParameter(parameter, expected);
         }
+    }
+
+    /// <summary>
+    /// 栈顶的 T 当作引用类型 expected 用：装箱。T 的约束说明它就是 expected 时（基类或接口），装箱的结果可以直接用（ECMA-335 III.1.8.1.2.3），
+    /// 不写 castclass：源码没有这次检查，原生也没有。约束说明不了时才转换。
+    /// </summary>
+    private void BoxParameter(GenericParameterRef parameter, TypeRef expected)
+    {
+        il.Emit(OpCodes.Box, TypeReference(parameter));
+        if (!types.IsBoxAssignable(parameter, expected)) il.Emit(OpCodes.Castclass, TypeReference(expected));
     }
 
     /// <summary>记录只有装箱赋值（或同类型装箱值的复制）的局部，供引用位置恢复装箱类型。</summary>

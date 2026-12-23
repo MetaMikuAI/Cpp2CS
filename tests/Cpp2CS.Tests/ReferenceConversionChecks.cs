@@ -257,6 +257,16 @@ internal static class ReferenceConversionChecks
         check.True(boxClassIl.Any(i => i.OpCode == OpCodes.Box && i.Operand is Mono.Cecil.GenericParameter), "class 约束泛型参数到 object 也写出 box T");
         positive.Add(boxClassToObject);
 
+        // 约束说明 T 就是要的类型：装箱后直接用，不写转换；没有约束、约束说明不了时照写。
+        foreach (var (name, converts) in new[] { ("BaseFromDerived", false), ("InterfaceFromInterface", false), ("BaseFromAny", true), ("BaseFromInterface", true) })
+        {
+            var used = fixture.Methods[name];
+            var usedIl = Emit(used, Body(used, new ManagedReturn(0, new ArgumentValue(0, used.Parameters[0].Type, 64))));
+            check.True(usedIl.Any(i => i.OpCode == OpCodes.Box && i.Operand is Mono.Cecil.GenericParameter) && usedIl.Any(i => i.OpCode == OpCodes.Castclass) == converts,
+                $"{name}：{(converts ? "约束说明不了，装箱后转换" : "约束说明它就是，装箱后直接用")}");
+            positive.Add(used);
+        }
+
         var noBox = fixture.Methods["NoBox"];
         var noBoxIl = Emit(noBox, Body(noBox, new ManagedReturn(0, new ArgumentValue(0, tUnconstrained, 64))));
         check.True(noBoxIl.All(i => i.OpCode != OpCodes.Box), "泛型参数返回 T 位置不写 box");
@@ -440,6 +450,16 @@ internal static class ReferenceConversionChecks
         boxToObject.GenericParameters = [unconstrained];
         var boxClassToObject = AddMethod(callerType, "BoxClassToObject", Ref(objectType), new GenericParameterRef("T", true, 0) { Parameter = classConstrained });
         boxClassToObject.GenericParameters = [classConstrained];
+        // 返回类型、T 的约束。
+        MethodDef Constrained(string name, TypeRef returned, params TypeRef[] constraints)
+        {
+            var parameter = new GenericParameterDef { Name = "T", Position = 0, Attributes = GenericParameterAttributes.None, Constraints = constraints };
+            var method = AddMethod(callerType, name, returned, new GenericParameterRef("T", true, 0) { Parameter = parameter });
+            method.GenericParameters = [parameter];
+            return method;
+        }
+        var constrained = new[] { Constrained("BaseFromDerived", Ref(baseType), Ref(derivedType)), Constrained("InterfaceFromInterface", Ref(interfaceType), Ref(interfaceType)),
+            Constrained("BaseFromAny", Ref(baseType)), Constrained("BaseFromInterface", Ref(baseType), Ref(interfaceType)) };
         var noBox = AddMethod(callerType, "NoBox", new GenericParameterRef("T", true, 0) { Parameter = unconstrained }, new GenericParameterRef("T", true, 0) { Parameter = unconstrained });
         noBox.GenericParameters = [unconstrained];
         var defaultT = AddMethod(callerType, "DefaultT", new GenericParameterRef("T", true, 0) { Parameter = unconstrained });
@@ -472,6 +492,7 @@ internal static class ReferenceConversionChecks
             ["DefaultT"] = defaultT, ["IsDefault"] = isDefault, ["NullObject"] = nullObject, ["ConcreteValueDefault"] = concreteValueDefault,
             ["OpenPairUnbox"] = openPairUnbox,
         };
+        foreach (var method in constrained) map.Add(method.Name, method);
         var mscorlib = new AssemblyDef
         {
             Name = "mscorlib.dll", AssemblyName = "mscorlib", Version = new Version(4, 0, 0, 0),
