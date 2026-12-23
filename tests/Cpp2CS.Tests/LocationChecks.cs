@@ -37,6 +37,28 @@ internal static class LocationChecks
         LateResult(check);
         SearchedCursor(check);
         StringData(check);
+        ChosenPlace(check);
+    }
+
+    /// <summary>按条件选出两个位置之一再写入：选的是引用，只写一次。</summary>
+    private static void ChosenPlace(Assertions check)
+    {
+        string Written(ulong first, ulong second)
+        {
+            var f = new FoldedCallChecks.Fixture();
+            var node = f.AddType("Tests.dll", "Node", TypeAttributes.Public);
+            node.Size = 24;
+            node.Fields = [Member(node, 0, f.Int64, 0), Member(node, 1, f.Int64, 8), Member(node, 2, f.Object, 16)];
+            var type = new DefinitionRef(node, []);
+            var caller = f.AddMethod(f.AddType("Tests.dll", "Host", TypeAttributes.Public), "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000940, f.Param("a", type), f.Param("b", type), f.Param("x", f.Int64));
+            var address = new Select(new Compare(Cond.Eq, Argument(1), Expr.C(0, 64)), Plus(Argument(0), (long)first), Plus(Argument(1), (long)second), 64);
+            var (statements, holes) = Lowered(f, caller, new Store(0x10, address, Argument(2)));
+            return holes > 0 ? "洞" : string.Join("；", statements.OfType<ManagedStore>().Select(s => s.Target is IndirectValue { Address: ChoiceValue { True: var one, False: var other } } ? $"{Field(one)}/{Field(other)}" : s.Target.GetType().Name));
+        }
+        static string Field(ManagedValue value) => value is AddressValue { Target: FieldValue field } ? field.Field.Field.Name : value.GetType().Name;
+        check.Equal("F0/F1", Written(0x10, 0x18), "两个对象的字段按条件选一个写入");
+        check.Equal("洞", Written(0x10, 0x20), "反例：两边类型不同时没有共同的引用类型");
+        check.Equal("洞", Written(0x10, 0), "反例：有一边不是字段");
     }
 
     /// <summary>fixed 语句取字符串首字符的偏移没有内联时是一次调用；首字符的字段引用不到时改用 GetRawStringData。</summary>

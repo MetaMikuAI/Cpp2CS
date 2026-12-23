@@ -630,7 +630,11 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             case OperatorKind.Select when PinnedArray(op) is var (_, pinned):
                 return new PointerRef(pinned.Element);
             case OperatorKind.Select:
-                return Defined(op.Args[1]) is { } a ? (Defined(op.Args[2]) is { } b ? Join(a, b) : a) : Defined(op.Args[2]);
+                {
+                    var joined = Defined(op.Args[1]) is { } a ? (Defined(op.Args[2]) is { } b ? Join(a, b) : a) : Defined(op.Args[2]);
+                    // 按条件选出来的两个位置：和 φ 一样，结果是引用，读写都只有一次。
+                    return joined is null && MergedAddresses && op.Width == 64 && !SymTable.IsZero(op.Args[1]) && !SymTable.IsZero(op.Args[2]) ? CommonAddress([op.Args[1], op.Args[2]]) : joined;
+                }
             case OperatorKind.Binary when op.Op.Binary is BinOp.FAdd or BinOp.FSub or BinOp.FMul or BinOp.FDiv or BinOp.FMin or BinOp.FMax or BinOp.FMinNumber or BinOp.FMaxNumber:
                 return op.Width == 32 ? types.Single : types.Double;
             case OperatorKind.Unary when op.Op.Unary >= UnOp.FNeg:
