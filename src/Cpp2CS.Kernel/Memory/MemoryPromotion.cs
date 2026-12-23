@@ -57,6 +57,7 @@ internal sealed class MemoryPromotion
     private readonly List<(Place Place, long? End, int Size, string Reason)> openAccesses = [];
     private Machine.Storage.FrameModel? frame;
     private readonly Dictionary<Variable, Phi> phis = [];
+    private Machine.Storage.IndexSign signs = null!;
     /// <summary>可能持有局部地址的变量；展开地址时只沿着它们走。</summary>
     private readonly HashSet<Variable> pointing = [];
 
@@ -155,6 +156,7 @@ internal sealed class MemoryPromotion
                     callResults[call.Defines[resIdx]] = call.Arguments[argIdx];
                 if (statement is Phi phi) phis[phi.Target] = phi;
             }
+        signs = new(definitions, phis);
 
         pointing.Clear();
         for (var changed = true; changed;)
@@ -257,10 +259,17 @@ internal sealed class MemoryPromotion
                 accesses.Add(new(place.Space, place.Offset, size, reason));
                 continue;
             }
-            // 数组后面紧跟着自己的计数时，下标取自那个计数槽，数组止于它。读与写各有各的判据，由帧模型给出。
-            var end = place is { Open: true, Space.Kind: LocalKind.Frame } ? bound?.Invoke(frame ??= new(function, new CallMemoryEffects(shapes, abi, settled: true)), place.Offset) : null;
+            var (open, end) = (place, (long?)null);
+            if (place is { Open: true, Space.Kind: LocalKind.Frame })
+            {
+                frame ??= new(function, new CallMemoryEffects(shapes, abi, settled: true));
+                // 数组后面紧跟着自己的计数时，下标取自那个计数槽，数组止于它。读与写各有各的判据，由帧模型给出。
+                end = bound?.Invoke(frame, place.Offset);
+                // 计数不会是负数：从计数为 0 的地方算起。
+                if (place.Below && frame.IndexStart(address) is { } start) open = place with { Offset = Math.Min(start, place.Offset), Below = false };
+            }
             // 范围未知的访问总是向上延伸，下标是减去的也一样。
-            openAccesses.Add((size > 0 ? place : place with { Above = true }, end, Math.Max(1, size), reason));
+            openAccesses.Add((size > 0 ? open : open with { Above = true }, end, Math.Max(1, size), reason));
         }
     }
 
@@ -389,7 +398,7 @@ internal sealed class MemoryPromotion
         _ => ResolveRaw(expression) is not null,
     };
 
-    /// <summary>地址可能指向的各处局部内存：经定义、合流与选择追到每个来源，常量位移随之累加，变量下标与回路里的移动使那一侧没有边界。</summary>
+    /// <summary>地址可能指向的各处局部内存：经定义、合流与选择追到每个来源，常量位移随之累加，变量下标与回路里的移动使那一侧没有边界；下标说不清正负时两侧都没有。</summary>
     private IReadOnlyCollection<Place> Places(Expr address)
     {
         var places = new HashSet<Place>();
@@ -416,7 +425,7 @@ internal sealed class MemoryPromotion
                     break;
                 case Binary { Op: BinOp.Add or BinOp.Sub } indexed when Points(indexed):
                     foreach (var (root, index) in new[] { (indexed.Left, indexed.Right), (indexed.Right, indexed.Left) })
-                        if (Points(root)) Visit(root, shift, above || indexed.Op == BinOp.Add, below || indexed.Op == BinOp.Sub || FrameModel.Descends(index, definitions, phis));
+                        if (Points(root)) Visit(root, shift, above || indexed.Op == BinOp.Add || !signs.NonNegative(index), below || indexed.Op == BinOp.Sub || !signs.NonNegative(index));
                     break;
                 case Select select when Points(select):
                     Visit(select.True, shift, above, below);

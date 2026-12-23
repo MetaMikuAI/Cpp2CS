@@ -44,6 +44,8 @@ public sealed class FrameModel
     private const int ReachBudget = 8192;
     /// <summary>指向集合中的特殊值：变量可能指向帧内任意偏移，无法逐一枚举。</summary>
     private const long UnknownOffset = long.MinValue;
+    /// <summary>下标可能是负数时，访问从帧底算起。它比任何帧都低，再加减位移也还是帧底。</summary>
+    private const long Bottom = -(1L << 30);
     /// <summary>单个变量可枚举的帧偏移上限；循环携带的指针算术会不断产生新偏移，超过后归为未知。</summary>
     private const int MaxOffsets = 64;
     private bool escapedAll;
@@ -68,8 +70,11 @@ public sealed class FrameModel
     private readonly Dictionary<long, SlotFlow> flows = [];
     private readonly Dictionary<Stmt, (Block Block, int Index)> positions = new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<Call, ((long Start, long End)? Range, bool Known)> stackArguments = new(ReferenceEqualityComparer.Instance);
-    /// <summary>以帧地址为基址、加变量下标得到的地址：只在作为读写地址时不算逃逸。</summary>
+    /// <summary>以帧地址为基址、加变量下标得到的地址最低指到哪里：只在作为读写地址时不算逃逸。</summary>
     private readonly Dictionary<Variable, HashSet<long>> indexed = [];
+    private readonly IndexSign signs;
+    /// <summary>下标是帧上计数的地址（见 <see cref="IsCounter"/>）：计数不会是负数，最低指到计数为 0 的地方。</summary>
+    private readonly Dictionary<Expr, long> countedFrom = [];
     private readonly HashSet<long> loaded = [];
     private readonly Dictionary<(long First, long Counter), bool> counters = [];
     /// <summary>由各计数槽给出位置的写入，在计数为 0 时写到哪里。</summary>
@@ -96,8 +101,12 @@ public sealed class FrameModel
                 if (block.Statements[i] is Define define) definitions[define.Target] = define.Value;
                 else if (block.Statements[i] is Phi phi) merges[phi.Target] = phi;
             }
+        signs = new(definitions, merges);
         SolvePointers();
+        SolveIndexed();
         SolveMixed();
+        // 认出一个计数，别的下标地址就可能不再够得着另一个计数。
+        while (SolveCounted()) SolveIndexed();
         foreach (var statement in function.Blocks.SelectMany(b => b.Statements)) Collect(site = statement);
         SolveEscapes();
         while (ResolveLoads()) SolveMixed();
@@ -333,7 +342,7 @@ public sealed class FrameModel
         start < offset + bytes && (size is { } known ? offset < start + known : offset < Ceiling(start));
 
     /// <summary>
-    /// 帧地址加变量下标的访问。编译器会把下标的偏置并进基址，基址不一定是对象的起点，因此不能按基址所在的一侧限定上界；
+    /// 帧地址加变量下标的访问，root 是它最低指到的地方。编译器会把下标的偏置并进基址，基址不一定是对象的起点，因此不能按基址所在的一侧限定上界；
     /// 只有下标取自数组之后的计数槽时，数组止于该槽（end）。
     /// </summary>
     private static bool IndexedOverlaps(long root, long? end, long offset, int bytes) =>
@@ -358,14 +367,10 @@ public sealed class FrameModel
                 {
                     case Define { Target.Width: 64 } define:
                         changed |= Add(pointsTo, define.Target, Points(define.Value, define).ToArray());
-                        changed |= Add(indexed, define.Target, IndexedRoots(define.Value));
                         break;
                     case Phi { Target.Width: 64 } phi:
                         foreach (var source in phi.Sources)
-                        {
                             if (pointsTo.TryGetValue(source, out var incoming)) changed |= Add(pointsTo, phi.Target, incoming.ToArray());
-                            if (indexed.TryGetValue(source, out var roots)) changed |= Add(indexed, phi.Target, roots.ToArray());
-                        }
                         break;
                     case Store { Value.Width: 64 } store:
                         changed |= Hold(store, 0, Points(store.Value).ToArray());
@@ -383,6 +388,40 @@ public sealed class FrameModel
                         break;
                 }
         }
+    }
+
+    /// <summary>指向关系求完之后，沿定义与合流传递带下标的帧地址。</summary>
+    private void SolveIndexed()
+    {
+        indexed.Clear();
+        for (var changed = true; changed;)
+        {
+            changed = false;
+            foreach (var (target, value) in definitions)
+                if (target.Width == 64) changed |= Add(indexed, target, IndexedRoots(value).ToArray());
+            foreach (var (target, phi) in merges)
+                if (target.Width == 64)
+                    foreach (var source in phi.Sources)
+                        if (indexed.TryGetValue(source, out var roots)) changed |= Add(indexed, target, roots.ToArray());
+        }
+    }
+
+    /// <summary>
+    /// 说不清正负的下标先都从帧底算起，在此之上认出帧上的计数，以它为下标的地址就从计数为 0 的地方算起。有新认出的就返回真。
+    /// </summary>
+    private bool SolveCounted()
+    {
+        var addresses = function.Blocks.SelectMany(b => b.Statements).SelectMany(ExprMap.Operands).SelectMany(ExprMap.Walk)
+            .Where(e => e is Binary { Op: BinOp.Add, Left: not Const, Right: not Const, Width: 64 } && !countedFrom.ContainsKey(e) && IndexedRoots(e).Contains(Bottom)).Distinct().ToArray();
+        if (addresses.Length == 0) return false;
+        counters.Clear();
+        pushes.Clear();
+        var known = countedFrom.Count;
+        var proven = function.Blocks.SelectMany(b => b.Statements).SelectMany(s => ExprMap.Operands(s).SelectMany(ExprMap.Walk).OfType<Load>().Select(l => l.Address).Concat(s is Store store ? [store.Target] : []))
+            .Select(Stack).OfType<(long, long Counter)>().Select(s => s.Counter).ToHashSet();
+        foreach (var address in addresses)
+            if (Counted(address) is var (start, counter) && proven.Contains(counter)) countedFrom[address] = start;
+        return countedFrom.Count > known;
     }
 
     /// <summary>指向关系求完之后，沿定义与合流找出可能不是帧地址的变量。没有帧地址流入的变量不必记。</summary>
@@ -767,60 +806,58 @@ public sealed class FrameModel
     };
 
     /// <summary>
-    /// 帧地址加变量下标（之后可以再加常量位移或变量）的基址；下标范围未知，访问按基址以上的任意位置计。
-    /// 减去变量、或加上会取负值的下标时往下走，可能落在基址的任何一侧，按任意位置计；动态栈分配在固定帧之下，不算。两个帧地址相减是距离，不是地址。
+    /// 帧地址加变量下标（之后可以再加常量位移或变量）最低指到哪里。下标不会是负数时就是基址，否则可能落在基址的任何一侧，从帧底算起：
+    /// 编译器把下标里的常量并进基址之后，基址可以在数组中间（见 <see cref="IndexSign"/>）。减去变量也一样；动态栈分配在固定帧之下，不算。
+    /// 两个帧地址相减是距离，不是地址。
     /// </summary>
     private IEnumerable<long> IndexedRoots(Expr expression) => expression switch
     {
-        Binary { Op: BinOp.Add, Right: Const c } add => Shift(IndexedRoots(add.Left), c.Signed),
-        Binary { Op: BinOp.Add, Left: Const c } add => Shift(IndexedRoots(add.Right), c.Signed),
-        Binary { Op: BinOp.Sub, Right: Const c } sub => Shift(IndexedRoots(sub.Left), -c.Signed),
+        Binary { Op: BinOp.Add, Right: Const c } add => Raise(IndexedRoots(add.Left), c.Signed),
+        Binary { Op: BinOp.Add, Left: Const c } add => Raise(IndexedRoots(add.Right), c.Signed),
+        Binary { Op: BinOp.Sub, Right: Const c } sub => Raise(IndexedRoots(sub.Left), -c.Signed),
         Select { Width: 64 } select => IndexedRoots(select.True).Concat(IndexedRoots(select.False)),
         Use { Width: 64 } use => indexed.TryGetValue(use.Variable, out var set) ? set : [],
-        Binary { Op: BinOp.Add, Left: not Const, Right: not Const } add when Based(add.Left) && Descends(add.Right) || Based(add.Right) && Descends(add.Left) => [UnknownOffset],
-        Binary { Op: BinOp.Add, Right: not Const } add when Points(add.Left).Any() && !Points(add.Right).Any() => Points(add.Left),
-        Binary { Op: BinOp.Add, Left: not Const } add when Points(add.Right).Any() && !Points(add.Left).Any() => Points(add.Right),
-        Binary { Op: BinOp.Add, Left: not Const, Right: not Const } add => IndexedRoots(add.Left).Concat(IndexedRoots(add.Right)),
-        Binary { Op: BinOp.Sub, Right: not Const } sub when !Based(sub.Right) && Based(sub.Left) && !DynamicAllocation(sub, out _) => [UnknownOffset],
+        Binary { Op: BinOp.Add, Left: not Const, Right: not Const } add => (Based(add.Left), Based(add.Right)) switch
+        {
+            (false, false) => [],
+            (true, true) => [Bottom],
+            (var left, _) => signs.NonNegative(left ? add.Right : add.Left) ? Roots(left ? add.Left : add.Right) : countedFrom.TryGetValue(add, out var start) ? [start] : [Bottom],
+        },
+        Binary { Op: BinOp.Sub, Right: not Const } sub when !Based(sub.Right) && Based(sub.Left) && !DynamicAllocation(sub, out _) => [Bottom],
         _ => [],
     };
 
-    /// <summary>下标会取负值：是某个值的相反数，或从负常量数起。看不出符号的下标按非负计，编译器把偏置并进了基址。</summary>
-    public static bool Descends(Expr index, IReadOnlyDictionary<Variable, Expr> definitions, IReadOnlyDictionary<Variable, Phi> phis, int depth = 0) => depth <= 8 && index switch
-    {
-        Const c => c.Signed < 0,
-        Binary { Op: BinOp.Sub, Left: Const } => true,
-        Binary { Op: BinOp.Shl or BinOp.AShr, Right: Const } scaled => Descends(scaled.Left, definitions, phis, depth + 1),
-        Binary { Op: BinOp.Mul, Right: Const c } scaled => c.Signed < 0 || Descends(scaled.Left, definitions, phis, depth + 1),
-        Ir.Convert { Kind: ConvKind.SignExtend } extended => Descends(extended.Operand, definitions, phis, depth + 1),
-        Use use when definitions.TryGetValue(use.Variable, out var value) => Descends(value, definitions, phis, depth + 1),
-        Use use when phis.TryGetValue(use.Variable, out var phi) => phi.Sources.Any(v => v is not null
-            && definitions.TryGetValue(v, out var start) && start is Const { Signed: < 0 }),
-        _ => false,
-    };
+    /// <summary>值是帧地址时最低指到哪里，下标可以有也可以没有。</summary>
+    private IEnumerable<long> Roots(Expr expression) => Points(expression).Concat(IndexedRoots(expression));
 
-    private bool Descends(Expr index) => Descends(index, definitions, merges);
+    private static IEnumerable<long> Raise(IEnumerable<long> roots, long delta) => roots.Select(r => r is UnknownOffset or Bottom ? r : Math.Max(r + delta, Bottom + 1));
+
+    /// <summary>带下标的地址最低指到哪里；从帧底算起，或也可能是没有下标的帧地址时为 null。</summary>
+    internal long? IndexStart(Expr address) => Points(address).Any() ? null : IndexedRoots(address).DefaultIfEmpty(Bottom).Min() is > Bottom and var start ? start : null;
 
     /// <summary>值以帧地址为基址，下标可以有也可以没有。</summary>
-    private bool Based(Expr expression) => Points(expression).Any() || IndexedRoots(expression).Any();
+    private bool Based(Expr expression) => Roots(expression).Any();
 
-    /// <summary>从 root 起按下标写入的数组止于哪里；上界未知时为 null。</summary>
-    internal long? IndexEnd(Expr address, long root) => IndexCeiling(address, 0) is { } end && end > root ? end : null;
+    /// <summary>从 root 起按下标写入的数组止于哪里；上界未知时为 null。从帧底算起时说不出数组在哪里，计数槽可能在它下面。</summary>
+    internal long? IndexEnd(Expr address, long root) => root > Bottom && IndexCeiling(address, 0) is { } end && end > root ? end : null;
 
     /// <summary>
     /// 从 root 起按下标读取的数组止于哪里。漏看一次读取会删掉还有用的写入，所以只认“数组后面紧跟着自己的计数”这一种形状：
     /// 元素和步长都是 8 字节，读的是最后压进去的那一个，计数槽之前正好是整数个元素，并且 <see cref="IsCounter"/> 成立。
     /// </summary>
-    internal long? ReadEnd(Load load, long root)
+    internal long? ReadEnd(Load load, long root) => Stack(load.Address) is var (_, end) && end > root ? end : null;
+
+    /// <summary>地址的下标取自紧跟在数组后面的计数：数组的第一个元素与计数槽。</summary>
+    private (long First, long Counter)? Stack(Expr address)
     {
-        if (Counted(load.Address) is not var (at, end)) return null;
+        if (Counted(address) is not var (at, end)) return null;
         // 数组从计数为 0 时压栈写入的地方开始，读取的下标是计数减一；压栈之后没有重读计数时，下标就是压栈前的计数。
         // 压栈都化简成直接写入时，由计数为 1 时读的地方给出，<see cref="IsCounter"/> 核对那里确实写过。
         if (!pushes.TryGetValue(end, out var starts))
             pushes[end] = starts = [.. function.Blocks.SelectMany(b => b.Statements).OfType<Store>().Select(s => Counted(s.Target)).Where(c => c?.Counter == end).Select(c => c!.Value.First).Distinct()];
         if (starts.Length > 1 || starts is [var pushed] && at != pushed && at != pushed - 8) return null;
         var first = starts is [var start] ? start : at + 8;
-        return end > Math.Max(first, root) && (end - first) % 8 == 0 && IsCounter(first, end) ? end : null;
+        return end > first && (end - first) % 8 == 0 && IsCounter(first, end) ? (first, end) : null;
     }
 
     /// <summary>地址是帧上某处加 8 乘以（计数加常量），计数是直接从帧槽读出的 32 位数：返回计数为 0 时的地址与计数槽。</summary>
@@ -948,7 +985,7 @@ public sealed class FrameModel
                         var use = calls.Argument(call, i);
                         foreach (var target in targets) Pass(call, target, use);
                         // 一边是固定槽、一边是带下标的地址：下标落在哪里不知道，从基址往上都可能被访问。
-                        foreach (var root in IndexedRoots(call.Arguments[i]).Distinct()) Pass(call, root, use with { Size = -1 });
+                        foreach (var root in IndexedRoots(call.Arguments[i]).Distinct()) Pass(call, root, use with { Size = int.MaxValue });
                     }
                     Walk(call.Arguments[i], consumed: targets.Count == 0);
                 }
@@ -1001,6 +1038,8 @@ public sealed class FrameModel
                 if (IndexedRoots(load.Address).Any())
                 {
                     foreach (var root in IndexedRoots(load.Address)) opaqueReads.Add((root, ReadEnd(load, root), site!));
+                    // 位置不定的栈实参：那里从此是被调方的实参区，它取走之后也可以改写。
+                    if (Outgoing(load) && IndexedRoots(load.Address).Contains(Bottom)) Escape(load.Address);
                     WalkIndex(load.Address);
                 }
                 else if (!Points(load.Address).Any()) Walk(load.Address, true);
@@ -1034,7 +1073,7 @@ public sealed class FrameModel
                 foreach (var child in ExprMap.Children(expression)) Walk(child, false);
                 break;
             default:
-                if (IndexedRoots(expression!).Contains(UnknownOffset)) escapedAll = true;
+                if (IndexedRoots(expression!).Any(root => root is UnknownOffset or Bottom)) Escape(expression!);
                 // 在更大的算式里被消费的帧地址不是完整地址：编译器可能把其他位移并进了基址，不能限定它能到多远。
                 foreach (var child in ExprMap.Children(expression!)) Walk(child, true, partial: true);
                 break;

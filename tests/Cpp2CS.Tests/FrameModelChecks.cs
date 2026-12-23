@@ -23,6 +23,8 @@ internal static class FrameModelChecks
         Ceilings(check);
         WideCopies(check);
         Indexed(check);
+        Shifted(check);
+        Signs(check);
         Counted(check);
         Lifetimes(check);
         MergedWithOutside(check);
@@ -184,7 +186,10 @@ internal static class FrameModelChecks
         Expr At(long root, long moved) => new Binary(BinOp.Add, new Binary(BinOp.Add, new FrameAddress(root), index, 64), Expr.C((ulong)moved, 64), 64);
         FrameModel Read(Expr address) => Model(new Effects(_ => ArgumentUse.None, 0), new Store(0, new FrameAddress(8), new Use(Temp(4), 64)), new Define(4, Temp(5, 8), new Load(address, 8)));
         check.True(!Read(At(-40, 48)).Unobserved(8, 8), "[rsp+下标+位移] 读到回存区：那里的保存仍被观察");
-        check.True(Read(At(-40, 64)).Unobserved(8, 8), "反例：移动后的起点在它上方时不读它");
+        // 不会是负数的下标，从移动后的起点往上；说不清正负的，起点以下也可能碰到。
+        var count = new Ir.Convert(ConvKind.ZeroExtend, new Use(Temp(3, 32), 32), 64);
+        Expr Up(long root, long moved) => new Binary(BinOp.Add, new Binary(BinOp.Add, new FrameAddress(root), count, 64), Expr.C((ulong)moved, 64), 64);
+        check.True(!Read(At(-40, 64)).Unobserved(8, 8) && Read(Up(-40, 64)).Unobserved(8, 8), "移动后的起点在它上方：说不清正负的下标仍可能读到它，不会是负数的读不到");
         check.True(!Read(At(-40, 32)).Unobserved(8, 8), "起点在入口 SP 以下的下标访问也可能到达回存区：下标的偏置会并进基址");
         // 写入同理：循环逐字节写入之后整体读取，不能取循环之前的值。
         var write = new Block(0) { Statements = [new Store(0, new FrameAddress(8), Expr.C(0, 64)), new Store(4, At(-40, 48), new Use(Temp(6, 8), 8)), new Return(60)] };
@@ -197,8 +202,9 @@ internal static class FrameModelChecks
             new Phi(8, merged, [first, second]), new Define(12, Temp(10), new Load(new Use(merged, 64), 64)));
         check.True(!phi.Unobserved(-24, 8), "带下标的帧地址经 φ 之后的读取仍被看到");
         // 带下标的帧地址存进内存、参与更大的算式后不再追踪；它不一定是对象的起点，可以落在入口 SP 以上。
-        var stored = Model(new Effects(_ => ArgumentUse.None, 0), new Store(0, new Use(Temp(11), 64), new Binary(BinOp.Add, new FrameAddress(-32), index, 64)));
+        var stored = Model(new Effects(_ => ArgumentUse.None, 0), new Store(0, new Use(Temp(11), 64), new Binary(BinOp.Add, new FrameAddress(-32), count, 64)));
         check.True(stored.Escaped(-24, 8) && stored.Escaped(8, 8) && !stored.Escaped(-40, 8), "带下标的帧地址存入内存：基址以上都可能被访问");
+        check.True(Model(new Effects(_ => ArgumentUse.None, 0), new Store(0, new Use(Temp(11), 64), new Binary(BinOp.Add, new FrameAddress(-32), index, 64))) is var spread && spread.Escaped(-40, 8) && spread.Escaped(8, 8), "说不清正负的下标：基址以下也可能被访问");
         var kept = Model(new Effects(_ => ArgumentUse.None, 0), new Store(0, new FrameAddress(-64), new Binary(BinOp.Add, new FrameAddress(-32), index, 64)));
         check.True(kept.Escaped(-24, 8), "带下标的帧地址存进私有槽后，从槽里读回时不知道它的基址：同样按逃逸处理");
         var masked = Model(new Effects(_ => ArgumentUse.None, 0), new Define(0, Temp(12), new Binary(BinOp.And, new FrameAddress(-32), index, 64)));
@@ -217,7 +223,9 @@ internal static class FrameModelChecks
         check.True(Rewritten(new Define(4, Temp(15), Below(-8)), new Store(8, new Binary(BinOp.Add, new Use(Temp(15), 64), Expr.C(4, 64), 64), new Use(Temp(6, 8), 8))), "帧地址减变量：经变量传递、再加常量");
         check.True(Rewritten(Byte(new Binary(BinOp.Sub, new Binary(BinOp.Add, new FrameAddress(-8), index, 64), other, 64))), "帧地址加变量再减变量：可能在基址的任何一侧");
         check.True(Rewritten(Byte(new Binary(BinOp.Add, new Binary(BinOp.Add, new FrameAddress(-64), index, 64), other, 64))), "帧地址加两个变量：仍从基址往上");
-        check.True(!Rewritten(Byte(new Binary(BinOp.Add, new Binary(BinOp.Add, new FrameAddress(-16), index, 64), other, 64))), "反例：帧地址加两个变量，基址以下的槽碰不到");
+        check.True(!Rewritten(Byte(new Binary(BinOp.Add, new Binary(BinOp.Add, new FrameAddress(-16), count, 64), count, 64))), "反例：帧地址加两个不会是负数的变量，基址以下的槽碰不到");
+        check.True(Rewritten(Byte(new Binary(BinOp.Add, new Binary(BinOp.Add, new FrameAddress(-16), count, 64), other, 64))), "其中一个说不清正负：基址以下的槽也可能碰到");
+        check.True(Rewritten(Byte(new Binary(BinOp.Add, new FrameAddress(-64), new Load(new FrameAddress(-72), 64), 64))), "下标取自数组下方的槽：那个槽说明不了数组止于哪里，上方的槽照样可能碰到");
         check.True(!Read(Below(16)).Unobserved(8, 8), "帧地址减变量：可能读到基址下方的槽");
         check.True(Model(new Effects(_ => ArgumentUse.None, 0), new Store(0, new Use(Temp(11), 64), Below(-8))).Escaped(-32, 8), "帧地址减变量存进内存：基址下方的槽也逃逸");
         check.True(!Rewritten(new Store(4, other, new Binary(BinOp.Sub, new FrameAddress(-8), new FrameAddress(-16), 64))), "反例：两个帧地址相减是距离，不是地址");
@@ -272,6 +280,76 @@ internal static class FrameModelChecks
         check.True(!Taken(new FrameAddress(-32), 64).Escaped(8, 8), "反例：按 64 位取出的地址仍可追踪");
     }
 
+    /// <summary>
+    /// 插入排序的收尾：int i = 起点; while (…) i--; a[i + 1] = x。编译器把 + 1 并进基址，写成 [a + 8 + i * 8]，i 是 -1 时写的是 a[0]，在这个基址之下。
+    /// </summary>
+    private static void Shifted(Assertions check)
+    {
+        // a 在 -32；先写 a[0]，循环里每次给下标加 step，最后写 [-24 + 下标 * 8]，再读 a[0]。wide 时下标是 64 位的，否则是 32 位的、用时再扩展。
+        Expr? First(long start, long step, bool wide)
+        {
+            var width = wide ? 64 : 32;
+            var (initial, current, next) = (Temp(40, width), Temp(41, width), Temp(42, width));
+            Expr position = wide ? new Use(current, 64) : new Ir.Convert(ConvKind.SignExtend, new Use(current, 32), 64);
+            var (entry, body, exit) = (new Block(0), new Block(0x10), new Block(0x20));
+            entry.Statements.AddRange([new Store(0, new FrameAddress(-32), Expr.C(7, 64)), new Define(4, initial, Expr.C(unchecked((ulong)start) & Expr.Mask(width), width)), new Jump(8, 0x10)]);
+            body.Statements.AddRange([new Phi(0x10, current, [initial, next]), new Define(0x14, next, new Binary(BinOp.Add, new Use(current, width), Expr.C(unchecked((ulong)step) & Expr.Mask(width), width), width)),
+                new Branch(0x18, new Compare(Cond.Eq, new Use(Temp(43), 64), Expr.C(0, 64)), 0x10, 0x20)]);
+            exit.Statements.AddRange([new Store(0x20, new Binary(BinOp.Add, new FrameAddress(-24), new Binary(BinOp.Shl, position, Expr.C(3, 64), 64), 64), new Use(Temp(44), 64)),
+                new Define(0x24, Temp(45), new Load(new FrameAddress(-32), 64)), new Store(0x28, new Use(Temp(46), 64), new Use(Temp(45), 64)), new Return(0x2c)]);
+            MachineFunction.AddEdge(entry, body);
+            MachineFunction.AddEdge(body, body);
+            MachineFunction.AddEdge(body, exit);
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x30, CodeRegion.Managed, default), Blocks = [entry, body, exit] };
+            function.Renumber();
+            FrameForwarding.Run(function, new Effects(_ => ArgumentUse.None, 0));
+            // 写入还在时给出 a[0] 读到的值；写入被删去就是错的。
+            return entry.Statements.OfType<Store>().Any() ? exit.Statements.OfType<Define>().Single().Value : null;
+        }
+        foreach (var wide in new[] { true, false })
+        {
+            check.True(First(3, -1, wide) is Load, "a[i + 1] = x 可能写到 a[0]：a[0] 的旧值不能往后用，先前的写入也要留着");
+            check.True(First(0, 1, wide) is null, "反例：从 0 起往上数的下标碰不到 a[0]，旧值照常转发");
+        }
+    }
+
+    /// <summary>下标会不会是负数。</summary>
+    private static void Signs(Assertions check)
+    {
+        var (entry, narrow) = (Temp(50), new Use(Temp(51, 32), 32));
+        Expr C(long value, int width = 64) => Expr.C(unchecked((ulong)value) & Expr.Mask(width), width);
+        Expr Of(BinOp op, Expr left, Expr right) => new Binary(op, left, right, left.Width);
+        Expr Wide(Expr value, ConvKind kind = ConvKind.SignExtend) => new Ir.Convert(kind, value, 64);
+        // 回路里的变量：从 start 起，每圈换成 step(它自己)。
+        bool Loops(Expr start, Func<Expr, Expr> step, Func<Expr, Expr>? used = null)
+        {
+            var (first, current, next) = (Temp(52, start.Width), Temp(53, start.Width), Temp(54, start.Width));
+            var self = new Use(current, start.Width);
+            return new IndexSign(new Dictionary<Variable, Expr> { [first] = start, [next] = step(self) }, new Dictionary<Variable, Phi> { [current] = new(0, current, [first, next]) }).NonNegative((used ?? (e => e.Width == 32 ? Wide(e) : e))(self));
+        }
+        bool Sign(Expr index) => new IndexSign(new Dictionary<Variable, Expr>(), new Dictionary<Variable, Phi>()).NonNegative(index);
+        check.True(Sign(Wide(narrow, ConvKind.ZeroExtend)) && Sign(Of(BinOp.Shl, Wide(narrow, ConvKind.ZeroExtend), C(3))) && Sign(Wide(Of(BinOp.And, narrow, C(15, 32)))) && Sign(Wide(Of(BinOp.LShr, narrow, C(1, 32))))
+            && Sign(Wide(Of(BinOp.URem, narrow, C(10, 32)))) && Sign(new Select(new Compare(Cond.Eq, narrow, C(0, 32)), C(1), C(2), 64)), "零扩展、取低几位、右移、无符号取余：不会是负数");
+        check.True(!Sign(new Use(entry, 64)) && !Sign(Wide(narrow)) && !Sign(Of(BinOp.Shl, Wide(narrow), C(3))) && !Sign(Of(BinOp.Sub, C(0), Wide(narrow, ConvKind.ZeroExtend))) && !Sign(C(-1))
+            && !Sign(Wide(Of(BinOp.SRem, narrow, C(10, 32)))) && !Sign(Wide(Of(BinOp.Add, narrow, C(1, 32)))) && !Sign(new Select(new Compare(Cond.Eq, narrow, C(0, 32)), C(1), C(-1), 64)), "反例：来历不明的值、符号扩展、相减、有符号取余：可能是负数");
+        check.True(!Sign(Wide(new Ir.Convert(ConvKind.Truncate, Wide(narrow, ConvKind.ZeroExtend), 32))), "反例：零扩展之后又截回 32 位再符号扩展，等于直接符号扩展");
+        foreach (var width in new[] { 32, 64 })
+        {
+            check.True(Loops(C(0, width), e => Of(BinOp.Add, e, C(1, width))) && Loops(C(3, width), e => Of(BinOp.Add, e, C(2, width))), "从非负数起往上数：不会是负数");
+            check.True(!Loops(C(3, width), e => Of(BinOp.Add, e, C(-1, width))) && !Loops(C(-4, width), e => Of(BinOp.Add, e, C(1, width))), "反例：往下数，或从负数起");
+            check.True(!Loops(C(1, width), e => Of(BinOp.Mul, e, C(31, width))) && !Loops(C(1, width), e => Of(BinOp.Shl, e, C(1, width))), "反例：每圈乘一个数，迟早占满符号位");
+        }
+        // 32 位的计数放在 64 位寄存器里，每圈零扩展；用时取低 32 位再符号扩展。
+        Expr Low(Expr e) => new Use(((Use)e).Variable, 32);
+        check.True(Loops(C(0), e => Wide(Of(BinOp.Add, Low(e), C(1, 32)), ConvKind.ZeroExtend), e => Wide(Low(e))), "按 32 位往上数、存在 64 位寄存器里：不会是负数");
+        check.True(!Loops(C(0), e => Of(BinOp.Add, e, C(1)), e => Wide(Low(e))), "反例：按 64 位数、只取低 32 位再符号扩展时可能是负数");
+        // 归结到的变量互相引用时，先问哪一个不影响结果。
+        var (a, b) = (Temp(55), Temp(56));
+        var pair = new Dictionary<Variable, Phi> { [a] = new(0, a, [b, Temp(57)]), [b] = new(0, b, [a, Temp(58)]) };
+        var seeds = new Dictionary<Variable, Expr> { [Temp(57)] = C(1), [Temp(58)] = C(-1) };
+        check.True(new[] { a, b }.All(v => !new IndexSign(seeds, pair).NonNegative(new Use(v, 64))), "两个合流互相引用，其中一个的来源是负数：两个都可能是负数");
+    }
+
     /// <summary>异常栈之类的小数组紧跟着自己的计数：按“计数减一”读栈顶时读不到计数之后的槽，那里存着的帧地址不会被它取走。</summary>
     private static void Counted(Assertions check)
     {
@@ -287,6 +365,7 @@ internal static class FrameModelChecks
         }
         check.True(!Top().Escaped(8, 8) && Top().Unobserved(-48, 8), "下标取自紧跟在数组之后的计数时，读取止于计数，读不到上方的闭包");
         check.True(Top().UnobservedOutside([], -48, 8) && !Top(own: false).UnobservedOutside([], -48, 8), "按区域判断有没有别处读取时用同一个上界");
+        check.True(Top().Unobserved(-80, 8) && !Top(own: false).Unobserved(-80, 8), "计数不会是负数，数组下方的槽读不到；不是计数时说不清正负，也可能读到");
         check.True(!Top(others: new Store(0, new FrameAddress(-64), Expr.C(0, 128))).Escaped(8, 8), "把数组和计数一起清零不妨碍认出计数");
         check.True(Top(pointer: -64).Escaped(8, 8), "反例：地址存在数组里时会被取走");
         check.True(Top(own: false).Escaped(8, 8), "反例：下标不是取自计数时，数组到哪里为止不知道");

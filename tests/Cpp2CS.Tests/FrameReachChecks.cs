@@ -17,7 +17,8 @@ internal static class FrameReachChecks
         var abi = facts.Abi;
         var model = new Cpp2CS.Machine.Lifting.FactsCallModel(facts, abi.Convention);
         var pointer = abi.Convention.IntegerArguments[0];
-        Expr index = new Entry(abi.Convention.IntegerArguments[1]), condition = new Compare(Cond.Ne, new Entry(abi.Convention.IntegerArguments[2]), Expr.C(0, 64));
+        Expr given = new Ir.Convert(ConvKind.Truncate, new Entry(abi.Convention.IntegerArguments[1]), 32);
+        Expr index = new Ir.Convert(ConvKind.ZeroExtend, given, 64), signed = new Ir.Convert(ConvKind.SignExtend, given, 64), condition = new Compare(Cond.Ne, new Entry(abi.Convention.IntegerArguments[2]), Expr.C(0, 64));
         FrameAddress At(long offset) => new(offset);
         Expr Plus(Expr left, Expr right) => new Binary(BinOp.Add, left, right, 64);
         Expr Minus(Expr left, Expr right) => new Binary(BinOp.Sub, left, right, 64);
@@ -48,12 +49,15 @@ internal static class FrameReachChecks
             MachineFunction.AddEdge(b[2], b[3]);
         }, [new Branch(4, condition, 0x40, 0x80)], [new Define(0x40, T(1), left)], [new Define(0x80, T(2), right)], [new Phi(0xc0, T(3), [T(1), T(2)]), .. use]);
 
-        // 带下标：从移动后的位置起，上面的各处都可能被访问；下面的不受影响。
+        // 带下标：从移动后的位置起，上面的各处都可能被访问；下标不会是负数时，下面的不受影响。
         check.True(Straight([-72, -56, -24], new Store(4, Plus(At(-64), Scaled(index)), Expr.C(1, 64))) is [true, false, false], "带下标的写入上方的单元不提升，下方的照常提升");
         check.True(Straight([-64, -24], new Store(4, Plus(Plus(At(-64), Scaled(index)), Expr.C(40, 64)), Expr.C(1, 64))) is [true, false]
             && Straight([-64, -32, -24], new Define(2, T(1), Plus(At(-64), Scaled(index))), new Store(4, Plus(V(1), Expr.C(40, 64)), Expr.C(1, 64))) is [true, true, false],
             "被访问的是加上位移之后的位置，最内层的地址只是算式的一部分");
         check.True(Straight([-72, -56], new Store(4, new Entry(pointer), new Load(Plus(At(-64), Scaled(index)), 64))) is [true, false], "带下标的读取同样");
+        check.True(Straight([-72, -56, -24], new Store(4, Plus(At(-64), Scaled(signed)), Expr.C(1, 64))) is [false, false, false]
+            && Straight([-72, -56], new Store(4, new Entry(pointer), new Load(Plus(At(-64), Scaled(signed)), 64))) is [false, false]
+            && Straight([-56, -40, -24], new Store(4, Minus(At(-32), Scaled(signed)), Expr.C(1, 64))) is [false, false, false], "说不清正负的下标：位移并进了基址，基址可能在数组中间，两侧都登记；减去它也一样");
         check.True(Straight([-56, -40, -24], new Store(4, Minus(At(-32), Scaled(index)), Expr.C(1, 64))) is [false, false, true]
             && Straight([-56, -40, -24], new Store(4, Plus(At(-32), Scaled(Minus(Expr.C(0, 64), index))), Expr.C(1, 64))) is [false, false, false], "下标取负值时，下方的各处也可能被访问");
 
@@ -61,6 +65,17 @@ internal static class FrameReachChecks
         Stmt Counter(long slot) => new Store(2, At(slot), new Ir.Convert(ConvKind.Truncate, index, 32));
         check.True(Straight([-56, -40, -24], Counter(-48), new Store(4, Plus(At(-64), Scaled(new Load(At(-48), 64))), Expr.C(1, 64))) is [false, true, true], "下标取自数组之后的计数槽时，登记到计数槽为止");
         check.True(Straight([-56, -40, -24], Counter(-72), new Store(4, Plus(At(-64), Scaled(new Load(At(-72), 64))), Expr.C(1, 64))) is [false, false, false], "反例：计数槽在数组下方时不能说明数组止于哪里");
+
+        // 循环里按计数压栈，计数在 -48，按 32 位读出再符号扩展。
+        bool[] Pushing(Expr start) => Promoted([-72, -40], null, b =>
+        {
+            MachineFunction.AddEdge(b[0], b[1]);
+            MachineFunction.AddEdge(b[1], b[1]);
+            MachineFunction.AddEdge(b[1], b[2]);
+        }, [new Store(2, At(-48), start)], [new Define(0x40, T(10), new Ir.Convert(ConvKind.SignExtend, new Load(At(-48), 32), 64)), new Store(0x44, Plus(At(-64), Scaled(V(10))), new Entry(pointer)),
+            new Store(0x48, At(-48), new Binary(BinOp.Add, new Use(T(10), 32), Expr.C(1, 32), 32)), new Branch(0x4c, condition, 0x40, 0x80)], []);
+        check.True(Pushing(Expr.C(0, 32)) is [true, true], "下标是帧上的计数：从零加起，数组下方的照常提升");
+        check.True(Pushing(given) is [false, true], "反例：计数的起点来历不明，可能是负数，数组下方的也登记");
 
         // 合流与选择：每个来源登记同样大小。
         check.True(Joined([-64, -56, -48, -32, -24, -16], null, At(-64), At(-32), new Store(0xc4, V(3), Expr.C(1, 64)), new Store(0xc8, Plus(V(3), Expr.C(8, 64)), Expr.C(1, 64)))

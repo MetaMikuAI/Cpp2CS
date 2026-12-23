@@ -2225,6 +2225,8 @@ internal static class ArchitectureChecks
             var (frame, above) = (new FrameAddress(-16), new FrameAddress(-8));
             var (dynamicSp, kept, keptAbove) = (new Variable(Storage.Temp(880), 1), new Variable(Storage.Temp(881), 1), new Variable(Storage.Temp(882), 1));
             var entry = new Use(new Variable(registers[0], 0), 64);
+            // 减去的是一段内存的大小，不会是负数。
+            var size = new Cpp2CS.Ir.Convert(ConvKind.ZeroExtend, new Use(entry.Variable, 32), 64);
             var used = registers.Take(count).ToArray();
             var call = new Call(8, CallKind.Direct, Expr.C(1, 64))
             {
@@ -2232,7 +2234,7 @@ internal static class ArchitectureChecks
                 Sources = used, Arguments = [.. used.Select(_ => Expr.C(7, 64))],
             };
             var function = new MachineFunction { Entry = 0, Range = new(0, 20, CodeRegion.Managed, default), Blocks = [new(0)
-                { Statements = [new Define(0, dynamicSp, new Binary(BinOp.Sub, frame, entry, 64)), new Store(4, frame, entry), new Store(5, above, entry), call,
+                { Statements = [new Define(0, dynamicSp, new Binary(BinOp.Sub, frame, size, 64)), new Store(4, frame, entry), new Store(5, above, entry), call,
                     new Define(12, kept, new Load(frame, 64)), new Define(13, keptAbove, new Load(above, 64)),
                     new Return(16) { Pieces = [new(0, new Binary(BinOp.Add, new Use(kept, 64), new Use(keptAbove, 64), 64))] }] }] };
             function.Renumber();
