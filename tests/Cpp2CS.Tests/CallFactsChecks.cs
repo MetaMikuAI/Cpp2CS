@@ -155,24 +155,31 @@ internal static class CallFactsChecks
     }
 
     /// <summary>
-    /// 发布的定义里还有折回的调用：没有类型实参时可以作模板，里面那个方法也换用它发布的定义；那个方法没有发布，或正是调用方自己时不行。
+    /// 发布的定义里还有折回的调用：里面那个方法也换用它发布的定义（泛型的按同一组实参代入）时可以作模板；那个方法没有发布，或正是调用方自己时不行。
     /// </summary>
     private static void NestedReplacement(Assertions check)
     {
-        foreach (var (name, inner, recursive) in new[] { ("里面的方法也发布了", true, false), ("里面的方法没有发布", false, false), ("里面调用的是调用方自己", true, true) })
+        foreach (var (name, inner, recursive, generic) in new[] { ("里面的方法也发布了", true, false, false), ("里面的方法没有发布", false, false, false), ("里面调用的是调用方自己", true, true, false),
+            ("都是泛型方法", true, false, true), ("都是泛型方法，里面的没有发布", false, false, true) })
         {
             var f = RuleCheckModel.Build(false);
-            var (caller, middle, leaf) = (MethodRef.Open(f.Callers["CallRead"]), MethodRef.Open(f.Callers["Convert"]), MethodRef.Open(f.Callers["Store"]));
+            if (generic) foreach (var method in new[] { "Convert", "Store" }) f.Callers[method].GenericParameters = [new() { Name = "U", Position = 0, Attributes = 0 }];
+            // 定义写在类型形参上，折回的调用与模板都带实参。
+            MethodRef Closed(string method) => new(f.Callers[method], [], generic ? [f.Types.Int32] : []);
+            var (caller, middle, leaf) = (MethodRef.Open(f.Callers["CallRead"]), Closed("Convert"), Closed("Store"));
+            var (middleDefinition, leafDefinition) = (MethodRef.Open(middle.Method), MethodRef.Open(leaf.Method));
+            var called = generic ? new MethodRef(leaf.Method, [], middleDefinition.MethodArguments) : leaf;
+            var skeleton = new Skeleton(f.Model, f.Types);
             ManagedValue[] Zeros(MethodRef method) => method.Method.Parameters.Select(p => (ManagedValue)new ConstantValue(0, p.Type, p.Name == "index" ? 32 : 64)).ToArray();
             ManagedCall Folds(MethodRef method, ManagedBody template) => new(0, new(method, null, Zeros(method), false), null) { Inlined = true, ProofBody = template };
-            ManagedBody Leaf(int extra) => new(leaf, [new(0, [.. Enumerable.Range(0, extra).Select(i => new ManagedAssignment(1, new LocalValue(new Variable(Storage.Temp(i), 1), f.Types.Int32, 32), new ConstantValue(1, f.Types.Int32, 32))), new ManagedReturn(4, null)])]);
-            ManagedBody Middle(ulong bits, MethodRef? called, ManagedBody? template) => new(middle, [new(0, [.. called is { } target ? new[] { Folds(target, template!) } : [], new ManagedReturn(4, new ConstantValue(bits, middle.Method.ReturnType, 64))])]);
+            ManagedBody Leaf(int extra, MethodRef? owner = null) => new(owner ?? leaf, [new(0, [.. Enumerable.Range(0, extra).Select(i => new ManagedAssignment(1, new LocalValue(new Variable(Storage.Temp(i), 1), f.Types.Int32, 32), new ConstantValue(1, f.Types.Int32, 32))), new ManagedReturn(4, null)])]);
+            ManagedBody Middle(ulong bits, MethodRef? inside, ManagedBody? template) => new(inside is null ? middle : middleDefinition, [new(0, [.. inside is { } target ? new[] { Folds(target, template!) } : [], new ManagedReturn(4, new ConstantValue(bits, middle.Method.ReturnType, 64))])]);
             ManagedBody Caller(ManagedBody template) => new(caller, [new(0, [Folds(middle, template), new ManagedReturn(4, null)])]);
 
-            var emitter = new BodyEmitter(f.Skeleton, f.Types);
-            var published = Middle(2, recursive ? caller : leaf, recursive ? new(caller, [new(0, [new ManagedReturn(0, null)])]) : Leaf(1));
-            var results = new List<MethodRecoveryResult> { new(caller, 0, Caller(Middle(1, null, null)), []), new(middle, 0, published, []) };
-            if (inner) results.Add(new(leaf, 0, Leaf(1), []));
+            var emitter = new BodyEmitter(skeleton, f.Types);
+            var published = Middle(2, recursive ? caller : called, recursive ? new(caller, [new(0, [new ManagedReturn(0, null)])]) : Leaf(1, called));
+            var results = new List<MethodRecoveryResult> { new(caller, 0, Caller(Middle(1, null, null)), []), new(middleDefinition, 0, published, []) };
+            if (inner) results.Add(new(leafDefinition, 0, Leaf(1, leafDefinition), []));
             Dictionary<MethodRef, ReplacedTemplate>? given = null;
             var publication = new InlinePublication(f.Types, b => b, (result, templates) =>
             {
@@ -193,7 +200,7 @@ internal static class CallFactsChecks
                     return result;
                 });
                 results[0] = results[0] with { Body = new(caller, [new(0, [Folds(middle, Middle(1, null, null)), Folds(leaf, Leaf(0)), new ManagedReturn(4, null)])]) };
-                var fresh = new BodyEmitter(f.Skeleton, f.Types);
+                var fresh = new BodyEmitter(skeleton, f.Types);
                 if (fresh.Check(results.Select(r => r.Body!), EmissionPolicy.Recovered).Count > 0) throw new InvalidOperationException("用例的方法体不能写出");
                 pair.Retry([.. results], fresh, [], []);
                 check.True(both![middle].Published is not null && both[leaf].Published is not null, "里外两个模板同一轮换用发布体，都还没有证过");

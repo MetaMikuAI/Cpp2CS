@@ -131,12 +131,11 @@ internal sealed class InlinePublication(ManagedTypes types, Func<ManagedBody, Ma
 
     /// <summary>
     /// 发布的定义按 method 的实参代入，作重证的模板。代入后的方法体须完整表示写出的代码，否则为 null：
-    /// 有类型实参时，体内折回的调用执行的是另一个发布的定义，没有在这组实参上核对过；对类型形参的类型测试与转换写出时带一次拆箱，
-    /// 代入值类型后拆箱会抛出或把零值当成不匹配，方法体里看不到。
+    /// 对类型形参的类型测试与转换写出时带一次拆箱，代入值类型后拆箱会抛出或把零值当成不匹配，方法体里看不到。
+    /// 体内折回的调用执行的是另一个发布的定义，由使用者按同一组实参一并换用。
     /// </summary>
     internal static ManagedBody? Template(ManagedBody definition, MethodRef method, ManagedTypes types)
     {
-        if (method.TypeArguments.Count + method.MethodArguments.Count > 0 && DependencyClosure.Instances(definition).Any()) return null;
         var body = TypeConditions.Specialize(ManagedTypeMap.Instantiate(definition, method, types), types);
         return DependencyClosure.Values(body).Any(v => v is IsInstValue { BoxedType: null, Target: var tested } && !ManagedTypes.IsReferenceType(tested)
             || v is CheckedCastValue { Target: var cast } && !ManagedTypes.IsReferenceType(cast)) ? null : body;
