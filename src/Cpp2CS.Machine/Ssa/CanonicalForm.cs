@@ -14,6 +14,7 @@ namespace Cpp2CS.Machine.Ssa;
 /// 减常量写成加，取负写成零减；常量不留在倍数里面，加法里的常量放在最外层：(x &lt;&lt; 3) + 32 而不是 (x + 4) &lt;&lt; 3。</item>
 /// <item>算完再截断写成在窄的宽度上算。</item>
 /// <item>比较的常量在右，有符号的界不带等号。</item>
+/// <item>条件写成数值时是零扩展的一位，不写成 1 与 0 的选择；选择的条件在一对相反的写法里固定取一个。</item>
 /// <item>没有循环左移；移位量不带多余的掩码与扩展。</item>
 /// <item>寄存器的部分写不带着没有人读的旧值。有的指令集里 8、16 位写与标量浮点写保留寄存器其余的位，有的总是扩展到整个寄存器；
 /// 其余的位没有人读时两者相同，写成零扩展。帧单元的部分写各平台相同，不动。</item>
@@ -146,6 +147,8 @@ public static class CanonicalForm
                 return zeros.Base;
             case Insert { Base: Const { Value: 0 }, Low: 0 } widened when widened.Value.Width < widened.Width:
                 return Fold.Convert(ConvKind.ZeroExtend, widened.Value, widened.Width);
+            case Ir.Convert { Kind: ConvKind.ZeroExtend, Operand: Ir.Convert { Kind: ConvKind.ZeroExtend } inner } twice:
+                return Fold.Convert(ConvKind.ZeroExtend, inner.Operand, twice.Width);
             case Ir.Convert { Kind: ConvKind.Truncate, Operand: Binary { Width: <= 64 } } narrowed:
                 return Narrow(narrowed.Operand, narrowed.Width);
             case Binary { Op: BinOp.Rol } left:
@@ -154,6 +157,10 @@ public static class CanonicalForm
                 return new Binary(BinOp.Ror, right.Left, Expr.C(by.Value % (ulong)right.Width, by.Width), right.Width);
             case Binary { Op: BinOp.AShr or BinOp.LShr or BinOp.Shl or BinOp.Ror, Width: 32 or 64, Right: not Const } shift when Amount(shift.Right, shift.Width) is var amount && amount != shift.Right:
                 return new Binary(shift.Op, shift.Left, amount, shift.Width);
+            case Select choice:
+                return Choice(choice);
+            case Binary { Op: BinOp.Or or BinOp.And or BinOp.Xor or BinOp.Add or BinOp.Sub, Width: <= 64 } combined when Combined(combined) is { } decided:
+                return decided;
             case Compare compare:
                 return Comparison(compare);
             case Unary { Op: UnOp.Neg, Width: <= 64 } negated:
@@ -211,19 +218,59 @@ public static class CanonicalForm
         return Fold.Convert(value.Width > width ? ConvKind.Truncate : ConvKind.ZeroExtend, value, width);
     }
 
-    /// <summary>比较：常量在右；有符号的界写成不带等号的一侧（x &gt; 4 而不是 x &gt;= 5），界在 0 上时写 0。</summary>
+    private static bool Pure(Expr e) => !ExprMap.Walk(e).Any(x => x is Load or Intrinsic or Unknown);
+
+    /// <summary>零扩展的 1 位条件：比较写成数值时只有这一种写法。</summary>
+    private static bool Boolean(Expr e) => e is Ir.Convert { Kind: ConvKind.ZeroExtend, Operand.Width: 1 };
+
+    /// <summary>选择：两侧是 1 和 0 时就是条件本身；其余的，条件取一对相反写法里固定的那一个。</summary>
+    private static Expr? Choice(Select e)
+    {
+        if (e.Width is > 1 and <= 64 && e is { True: Const yes, False: Const no } && (yes.Value, no.Value) is (1, 0) or (0, 1))
+            return new Ir.Convert(ConvKind.ZeroExtend, yes.Value == 1 ? e.Condition : Fold.Not(e.Condition), e.Width);
+        return e.Condition is Not or Compare { Cond: Cond.Ne or Cond.Sge or Cond.Sle or Cond.Uge or Cond.Ule or Cond.FNe or Cond.FUne or Cond.FUge or Cond.FUgt or Cond.FUle or Cond.FUlt or Cond.FOrdered }
+            ? new Select(Fold.Not(e.Condition), e.False, e.True, e.Width) : null;
+    }
+
+    /// <summary>数值形式的条件之间、条件与常量之间的运算。</summary>
+    private static Expr? Combined(Binary e) => e switch
+    {
+        { Op: BinOp.And, Left: Select { True: Const yes, False: Const no } choice, Right: Const mask } => new Select(choice.Condition, Expr.C(yes.Value & mask.Value, e.Width), Expr.C(no.Value & mask.Value, e.Width), e.Width),
+        { Op: BinOp.And, Right: Const { Value: var mask } } when Boolean(e.Left) && (mask & 1) != 0 => e.Left,
+        { Op: BinOp.And or BinOp.Or } when Boolean(e.Left) && Boolean(e.Right) && Pure(e.Right) =>
+            new Ir.Convert(ConvKind.ZeroExtend, Fold.Logical(e.Op == BinOp.And, ((Ir.Convert)e.Left).Operand, ((Ir.Convert)e.Right).Operand), e.Width),
+        { Op: BinOp.Xor, Right: Const { Value: 1 } } when Boolean(e.Left) => new Ir.Convert(ConvKind.ZeroExtend, Fold.Not(((Ir.Convert)e.Left).Operand), e.Width),
+        { Op: BinOp.Sub, Left: Const { Value: 0 } } when Boolean(e.Right) => new Select(((Ir.Convert)e.Right).Operand, Expr.C(ulong.MaxValue, e.Width), Expr.C(0, e.Width), e.Width),
+        // 只在 32 位上：64 位的多半是常量表的地址加下标，留给认表的规则。
+        { Op: BinOp.Add or BinOp.Sub, Width: 32, Right: Const by } when Multiple(e.Left) is var (value, factor) && Boolean(value) && ((Ir.Convert)value).Operand is var condition =>
+            new Select(condition, Expr.C(e.Op == BinOp.Add ? factor + by.Value : factor - by.Value, 32), Expr.C(e.Op == BinOp.Add ? by.Value : 0 - by.Value, 32), 32),
+        _ => null,
+    };
+
+    /// <summary>
+    /// 比较：常量在右；有符号的界写成不带等号的一侧（x &gt; 4 而不是 x &gt;= 5），界在 0 上时写 0；
+    /// 数值形式的条件与常量比较就是那个条件。
+    /// </summary>
     private static Expr? Comparison(Compare e)
     {
         if (e.Left is Const && e.Right is not Const) return Fold.Mirror(e.Cond) is { } mirrored ? new Compare(mirrored, e.Right, e.Left) : null;
         if (e.Right is not Const bound || e.Left is Const || e.Left.Width > 64) return null;
         Expr With(Cond cond, long value) => new Compare(cond, e.Left, Expr.C((ulong)value, bound.Width));
         var smallest = -1L << (bound.Width - 1);
-        return e.Cond switch
+        switch (e.Cond)
         {
-            Cond.Sle when bound.Signed != 0 && bound.Signed != ~smallest => With(Cond.Slt, bound.Signed + 1),
-            Cond.Slt when bound.Signed == 1 => With(Cond.Sle, 0),
-            Cond.Sge when bound.Signed != 0 && bound.Signed != smallest => With(Cond.Sgt, bound.Signed - 1),
-            Cond.Sgt when bound.Signed == -1 => With(Cond.Sge, 0),
+            case Cond.Sle when bound.Signed != 0 && bound.Signed != ~smallest: return With(Cond.Slt, bound.Signed + 1);
+            case Cond.Slt when bound.Signed == 1: return With(Cond.Sle, 0);
+            case Cond.Sge when bound.Signed != 0 && bound.Signed != smallest: return With(Cond.Sgt, bound.Signed - 1);
+            case Cond.Sgt when bound.Signed == -1: return With(Cond.Sge, 0);
+        }
+        if (e.Cond is not (Cond.Eq or Cond.Ne)) return null;
+        var equal = e.Cond == Cond.Eq;
+        return e.Left switch
+        {
+            Ir.Convert { Kind: ConvKind.ZeroExtend, Operand.Width: 1 } condition when bound.Value <= 1 => bound.Value == 1 == equal ? condition.Operand : Fold.Not(condition.Operand),
+            Select { True: Const yes, False: Const no } choice when yes != no && (bound.Value == yes.Value || bound.Value == no.Value) =>
+                bound.Value == yes.Value == equal ? choice.Condition : Fold.Not(choice.Condition),
             _ => null,
         };
     }
