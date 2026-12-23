@@ -37,6 +37,7 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         Repeated();
         CleanHeap();
         InnerAllocation();
+        BarrierBeforeUse();
     }
 
     /// <param name="covered">机器码要基本走到，免得样本根本没有用到这个内建；接收者的输入总不为空，检查它的分支走不到。</param>
@@ -578,6 +579,39 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         checks.True(right.Verdict == ExecutionVerdict.Verified, $"原生走进构造函数，里面的分配记在外层对象之前，应当一致：{right.Verdict.Label()} {right.Matches}/{right.TotalCases} {right.Detail}");
         var wrong = walked.Run(Body(true));
         checks.True(wrong.Verdict == ExecutionVerdict.Mismatch && wrong.Matches == 0, $"先把外层对象交给基类构造函数，再分配里面的，次序变了，应当不一致：{wrong.Verdict.Label()} {wrong.Matches}/{wrong.TotalCases} {wrong.Detail}");
+    }
+
+    /// <summary>
+    /// 分配到第一次用到之间的屏障，与这次分配没有可观察的先后：写在构造函数里还是写在 newobj 前面都一致。
+    /// 屏障与对象里的写入仍有先后，挪到写入之后就是不一致。
+    /// </summary>
+    private void BarrierBeforeUse()
+    {
+        const string Task = "System.Threading.Tasks.Task";
+        if (Find(Task + ".<>c", "<.cctor>b__271_0") is not { } create || Find(Task + ".ContingentProperties", ".ctor") is not { } constructor || Find("System.Threading.Thread", "MemoryBarrier") is not { } barrier) return;
+        var countdown = new FieldRef(constructor.Method.Owner.Fields.Single(f => f.Name == "m_completionCountdown"), constructor.DeclaringType);
+        UnitBody Body(int place) => new(create, (b, il) =>
+        {
+            void Barrier(ILProcessor at, int here) { if (place == here) at.Emit(OpCodes.Call, b.Method(barrier)); }
+            Barrier(il, 0);
+            il.Emit(OpCodes.Newobj, b.Method(constructor));
+            Barrier(il, 3);
+            il.Emit(OpCodes.Ret);
+            var inner = b.Publish(b.Method(constructor));
+            Barrier(inner, 1);
+            inner.Emit(OpCodes.Ldarg_0);
+            inner.Emit(OpCodes.Ldc_I4_1);
+            inner.Emit(OpCodes.Stfld, b.Field(countdown));
+            Barrier(inner, 2);
+            inner.Emit(OpCodes.Ldarg_0);
+            inner.Emit(OpCodes.Call, b.Method(Types.CorlibMethod("System.Object", ".ctor")!));
+            inner.Emit(OpCodes.Ret);
+        });
+        Right(Body(1), "屏障在构造函数里、写入之前");
+        Right(Body(0), "屏障在分配之前");
+        Wrong(Body(2), "屏障挪到写入之后");
+        Wrong(Body(3), "屏障挪到构造之后");
+        Wrong(Body(4), "没有屏障");
     }
 
     /// <summary>核对身份要把同一组输入的原生再执行几次。方法的泛型上下文没有初始化时，两次都要从没有初始化走起，结果相同。</summary>
