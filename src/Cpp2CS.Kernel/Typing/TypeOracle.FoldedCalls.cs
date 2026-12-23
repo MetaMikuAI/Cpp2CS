@@ -91,6 +91,10 @@ public sealed partial class TypeOracle
     /// <summary>当前候选缺少类初始化依据，只因单元类型相符才留下。</summary>
     private bool unsettled;
 
+    /// <summary>实参要怎样换类型才交得给当前候选：原样、同宽的整数与 IntPtr 或指针互转、包成结构体或从里面取出。取各实参里最远的一种。</summary>
+    private enum Conversion { None, Native, Wrapped }
+    private Conversion conversion;
+
     private sealed record FoldCandidate(
         MethodRef Instance,
         int Index,
@@ -106,6 +110,7 @@ public sealed partial class TypeOracle
         public bool Unsettled { get; init; }
         /// <summary>寄存器里放着它的 MethodInfo。</summary>
         public bool Indicated { get; init; }
+        public Conversion Conversion { get; init; }
     }
 
     private static void Reject(Dictionary<string, int> counts, string reason, int count = 1)
@@ -259,9 +264,9 @@ public sealed partial class TypeOracle
     private CallBinding ResolveFoldedCall(Call call, CallShape shape, IReadOnlyList<Sym> inputs)
     {
         // 核对途中会去求别的调用的目标，那时的内容证据另算。
-        var outer = (contents, unsettled);
+        var outer = (contents, unsettled, conversion);
         try { return ResolveFoldedCandidates(call, shape, inputs); }
-        finally { (contents, unsettled) = outer; }
+        finally { (contents, unsettled, conversion) = outer; }
     }
 
     private CallBinding ResolveFoldedCandidates(Call call, CallShape shape, IReadOnlyList<Sym> inputs)
@@ -331,7 +336,7 @@ public sealed partial class TypeOracle
         {
             var (entry, candSig, _) = forms[index];
             if (indicated is not null && entry.Method == indicated.Method) (entry, candSig) = (indicated, Abi.Machine(indicated, out _));
-            (contents, unsettled) = (default, false);
+            (contents, unsettled, conversion) = (default, false, Conversion.None);
             if (candSig is null)
             {
                 Reject(rejected, "无机器签名");
@@ -356,11 +361,20 @@ public sealed partial class TypeOracle
                     && SymTable.Resolve(receiverSym) is ArgSym { Index: -1 };
                 surviving.Add(new(matched, index, receiverSym, receiverType, receiverIsExact, receiverIsThis)
                 {
-                    Contents = contents, Unsettled = unsettled,
+                    Contents = contents, Unsettled = unsettled, Conversion = conversion,
                     Indicated = indicated is not null && entry.Method == indicated.Method,
                 });
                 singleEvidence ??= evidence;
             }
+        }
+
+        // 整数与 IntPtr、指针互转不留下机器码，来源的类型可能只是同一段内存的另一种读法。有原样相符的候选时不考虑；
+        // 没有时它比先包成结构体直接，但仍是推断，不算唯一。
+        if (surviving.Any(c => c.Conversion == Conversion.Native))
+        {
+            var exact = surviving.Any(c => c.Conversion == Conversion.None);
+            Reject(rejected, "实参要换类型", surviving.RemoveAll(c => c.Conversion == (exact ? Conversion.Native : Conversion.Wrapped)));
+            if (!exact) surviving = [.. surviving.Select(c => c with { Unsettled = true })];
         }
 
         // IL2CPP 内联中间构造后可能只剩祖先调用。逐项核对完成后，才知道有无能直接写出的构造。
@@ -2056,8 +2070,19 @@ public sealed partial class TypeOracle
             return true;
         }
 
-        return AreValueTypesCompatible(actual, expected, allowStructScalarCoercion: !isReceiver);
+        if (!AreValueTypesCompatible(actual, expected, allowStructScalarCoercion: !isReceiver))
+        {
+            if (isReceiver || !NativeWord(actual) || !NativeWord(expected)) return false;
+            Convert(Conversion.Native);
+        }
+        else if ((types.Kind(actual) == TypeKind.Struct) != (expKind == TypeKind.Struct)) Convert(Conversion.Wrapped);
+        return true;
+
+        void Convert(Conversion needed) { if (needed > conversion) conversion = needed; }
     }
+
+    /// <summary>64 位整数、IntPtr 和指针在寄存器里没有区别。</summary>
+    private bool NativeWord(TypeRef type) => type is PointerRef || types.Kind(type) == TypeKind.Pointer || types.Kind(type) == TypeKind.Int && types.Bits(type) == Abi.DataLayout.PointerBits;
 
     private bool AreValueTypesCompatible(TypeRef actual, TypeRef expected, bool allowStructScalarCoercion)
     {

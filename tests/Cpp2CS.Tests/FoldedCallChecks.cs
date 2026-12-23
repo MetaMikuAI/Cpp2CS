@@ -22,6 +22,7 @@ internal static class FoldedCallChecks
         StackMethodInfos(check);
         MixedAbiFiltering(check);
         NarrowArgumentIdentity(check);
+        NativeWordArguments(check);
         ConstructedCopy(check);
         ClassInitStrictDominance(check);
         NarrowReturnAndPointerDereference(check);
@@ -491,6 +492,34 @@ internal static class FoldedCallChecks
         // 只剩一个构造时，去向的类型不否决它。
         candidates = [first, f.AddMethod(host, "Unrelated", shared, f.Void, 0x0600000b, f.Param("item", f.Object), f.Param("n", f.Int32))];
         check.True(Resolve(Consume(takeSecond)) is { FoldedAmbiguous: false, Method.Method: var only } && only == first, "去向的类型不否决唯一的构造");
+    }
+
+    /// <summary>整数、IntPtr 和指针互转不留下机器码：没有原样相符的候选时才考虑，排在包成结构体的前面，但不算唯一。</summary>
+    private static void NativeWordArguments(Assertions check)
+    {
+        const MethodAttributes shared = MethodAttributes.Public | MethodAttributes.Static;
+        const ulong entry = 0x4c00;
+        var f = BuildFixture();
+        TypeRef native = new DefinitionRef(f.Model.Types.First(t => t.Name == "IntPtr"), []);
+        var host = f.AddType("A.dll", "Host", TypeAttributes.Public);
+        var span = f.AddType("A.dll", "Span", TypeAttributes.Public | TypeAttributes.BeforeFieldInit, valueType: true);
+        span.Size = 8;
+        span.Fields = [new FieldDef { Index = 0, Owner = span, Name = "ticks", Type = f.Int64, Attributes = FieldAttributes.Public, Offset = 0 }];
+        uint token = 0x06000001;
+        MethodDef Take(string name, TypeRef type) => f.AddMethod(host, name, shared, f.Void, token++, f.Param("value", type));
+        var (wrapped, handle, pointer, number, item) = (Take("Wrapped", new DefinitionRef(span, [])), Take("Handle", native), Take("Pointer", new PointerRef(f.Void)), Take("Number", f.Int64), Take("Item", f.Object));
+        var caller = f.AddMethod(host, "Caller", shared, f.Void, token++, f.Param("number", f.Int64), f.Param("handle", native));
+        (MethodDef? Only, MethodDef[] Kept) Pick(int argument, params MethodDef[] candidates)
+        {
+            var call = new Call(0x20, CallKind.Direct, Expr.C(entry, 64)) { Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [new Use(new Variable(Storage.Gpr(argument), 0), 64), Expr.C(0, 64)] };
+            AnalyzeFolded(f, entry, candidates, caller, [call, new Return(0x24)], out var binding, out _);
+            return (binding.Method?.Method, [.. (binding.SurvivingCandidates ?? []).Select(c => c.Method)]);
+        }
+        check.True(Pick(0, wrapped, number, handle, pointer) is { Only: null, Kept: [var a, var b] } && a == wrapped && b == number, "有原样相符的候选时，不考虑要与 IntPtr 或指针互转的");
+        check.True(Pick(0, wrapped, handle) is { Only: null, Kept: [var direct] } && direct == handle && Pick(1, number, item) is { Only: null, Kept: [var back] } && back == number,
+            "没有原样相符的候选时，同宽整数与 IntPtr 互转，排在包成结构体的前面，不算唯一");
+        check.True(Pick(0, wrapped, item).Only == wrapped, "只能包成结构体时照旧");
+        check.True(Pick(1, item, Take("Other", new DefinitionRef(host, []))) is { Only: null, Kept: [] }, "反例：IntPtr 不当作对象引用");
     }
 
     private static void NarrowArgumentIdentity(Assertions check)
