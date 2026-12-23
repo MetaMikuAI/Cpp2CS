@@ -20,4 +20,12 @@ public static class MathFunctions
     /// </summary>
     public static MethodRef? Target(ManagedTypes types, UnOp op, int width) => Name(op) is { } name
         ? types.CorlibMethod("System.Math", name, op == UnOp.FAbs && width == 32 ? types.Single : types.Double) : null;
+
+    /// <summary>
+    /// 反过来：调用这个方法做的就是哪种运算。这些方法只由实参算出结果，不读写内存、不抛异常，写成运算与写成调用是同一段代码。
+    /// </summary>
+    public static UnOp? Operation(MethodRef method) => method.Method is { Owner.FullName: "System.Math", IsStatic: true, Parameters: [var parameter] } math
+        && ManagedTypes.PrimitiveName(parameter.Type) is "Double" or "Single" && Operations.FirstOrDefault(o => Name(o) == math.Name) is not UnOp.Neg and var operation ? operation : null;
+
+    private static readonly UnOp[] Operations = [UnOp.FAbs, UnOp.FSqrt, UnOp.FFloor, UnOp.FCeil, UnOp.FTrunc, UnOp.FRoundEven];
 }
