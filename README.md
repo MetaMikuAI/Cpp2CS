@@ -70,6 +70,7 @@ dotnet run --project src/Cpp2CS.Cli -c Release -- recover <binary> <metadata> <o
 | `publication.jsonl` | 每个已发布方法体的地址、程序集、令牌与 CIL 指纹 |
 | `recovery.jsonl` | 逐方法恢复结果、洞的原因、分级与写出诊断 |
 | `call-resolution.jsonl` | 调用目标解析记录；存在多个候选时记录候选与选择结果 |
+| `folded-entries.tsv` | 机器码相同而合并到同一地址的方法实例（地址、程序集、定义的签名、类型实参）；没有合并时为空 |
 | `holes.txt` | 未恢复原因与写出统计汇总 |
 
 同目录还会写出 `run.json`（运行请求、输入哈希、实现哈希、阶段耗时与产物清单）、`analysis.jsonl`、`rules.jsonl`、`source-diagnostics.jsonl`、`unselected-methods.tsv` 等辅助诊断文件。部分方法可以输出可读片段，并以 `Cpp2CS.Unrecovered` 和原生地址标记缺口；完整原因见 `recovery.jsonl`，不嵌入程序集字符串堆。这些方法不计入完整写出清单。
@@ -95,7 +96,7 @@ dotnet run --project src/Cpp2CS.Cli -c Release -- recover <binary> <metadata> <o
 `tests/Cpp2CS.Judge` 是独立的执行对照器，只读二进制、元数据与产物目录（`assemblies/`、`emitted.tsv`、`publication.jsonl`），不在进程内重新恢复方法。它解释产物中的 CIL，同时模拟执行原始原生码，比较两侧的调用事件、写入与返回值，输出逐方法的结论与覆盖率：
 
 ```bash
-dotnet run --project tests/Cpp2CS.Judge -c Release -- judge <binary> <metadata> <产物目录> [方法清单] [--symbols 文件] [--cases N] [--extra-cases N] [--method-steps 步数] [--hang-limit 秒] [--jobs N] [--output 结果.tsv] [--verbose]
+dotnet run --project tests/Cpp2CS.Judge -c Release -- judge <binary> <metadata> <产物目录> [方法清单] [--symbols 文件] [--cases N] [--extra-cases N] [--case-steps 步数] [--method-steps 步数] [--hang-limit 秒] [--jobs N] [--output 结果.tsv] [--verbose]
 ```
 
 结论取值为 `verified`、`partial`、`mismatch`、`not-checkable`、`not-written`、`checker-failed`。对照器不引用 `Kernel`、`Output`、`Pipeline`、`Cli` 工程，异常表、异常展开与调用约定分类使用独立实现；与恢复侧共用的 `Image`、`Model`、`Facts`/`Host`、前端解码等部分属于共同盲区，见 [架构](docs/架构.md)。

@@ -121,6 +121,7 @@ internal static class CoreProfile
             _ => null,
         };
         ReportStage.WritePublications(output, results, skeleton);
+        ReportStage.WriteFoldedEntries(output, facts.Registrations, skeleton);
         var bytes = results.Select(r => r.Entry).Distinct().ToDictionary(e => e, e => e == 0 ? 0 : checked((long)facts.Code.At(e)!.Size));
         ReportStage.WriteRecovery(output, results, bytes, dependencyMethods, emitProblems.Concat(published.PartialFlowProblems).ToDictionary(), partialEmitted,
             _ => "native-recovery", _ => null, GradeOf, ReasonOf);

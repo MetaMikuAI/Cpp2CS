@@ -43,7 +43,7 @@ internal sealed partial class World
         // 不要求程序中恰好存在同签名的用户回调，否则未调用的委托字段也会使整个输入图不可合成。
         var method = invoke;
         var target = address;
-        var trap = CodeBase + 0x80000 + (ulong)delegateTraps.Count * 4;
+        var trap = CodeBase + DelegateTraps + (ulong)delegateTraps.Count * 4;
         if (trap >= CodeBase + CodeSize) throw new Unsupported("委托陷阱区已满");
         var binding = new DelegateInput(address, trap, invoke, method, target);
         delegateTraps.Add(trap, binding);

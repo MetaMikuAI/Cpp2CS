@@ -29,7 +29,15 @@ public sealed record PlatformMethod(string Identity, string Address, string Name
     public MethodShape? OriginalShape { get; init; }
 }
 
-public sealed record PlatformRun(string Name, IReadOnlyDictionary<string, PlatformMethod> Methods);
+public sealed record PlatformRun(string Name, IReadOnlyDictionary<string, PlatformMethod> Methods)
+{
+    /// <summary>合并到同一个地址的方法实例，键是定义的身份与类型实参。产物没有这份清单时为 null。</summary>
+    public IReadOnlyDictionary<(string Definition, string Arguments), string>? FoldedEntries { get; init; }
+
+    /// <summary>调用目标所在的地址；没有与别的方法合并时为 null。</summary>
+    public string? FoldedEntry(CallTarget target) => target.Definition is not { } definition || FoldedEntries is null ? null
+        : FoldedEntries.GetValueOrDefault((definition, target.Arguments)) ?? FoldedEntries.GetValueOrDefault((definition, target.SharedArguments));
+}
 
 /// <summary>字节与方法数。</summary>
 public readonly record struct Amount(long Bytes, int Methods)
@@ -118,9 +126,18 @@ public sealed record PlatformComparison(IReadOnlyList<SharedMethod> Shared, IRea
     }
 }
 
+public enum RenameKind
+{
+    /// <summary>同一个方法定义，只是类型实参不同。</summary>
+    TypeArguments,
+    /// <summary>两个不同的方法合并在同一个地址上：选错了候选。</summary>
+    SameEntry,
+    /// <summary>形状相同，地址不同或不知道：可能写错，也可能碰巧各少一次、各多一次。</summary>
+    Other,
+}
+
 /// <summary>恢复里多出来的一次调用，与原版里少掉的一次调用形状相同而名字不同。</summary>
-/// <param name="SameEntry">两个方法在二进制里是同一个地址：机器码相同被合并，或者选错了候选。</param>
-public sealed record RenamedCall(string Original, string Recovered, bool SameEntry);
+public sealed record RenamedCall(string Original, string Recovered, RenameKind Kind);
 
 /// <summary>
 /// 写出的方法与原版 IL 的内容差别。内联没有折回、编译器删去的代码也会造成差别，不能单凭它断定写错；
@@ -137,23 +154,30 @@ public sealed record OriginalDifference(PlatformMethod Method, IReadOnlyList<Ren
         [.. run.Methods.Values.Where(m => m is { Written: true, Shape: not null, OriginalShape: not null })
             .OrderBy(m => Convert.ToUInt64(m.Address, 16)).ThenBy(m => m.Identity, StringComparer.Ordinal).Select(m => new OriginalDifference(m, Renames(run, m)))];
 
+    /// <summary>把多出来的与少掉的调用配对。把握大的先配：先是同一个定义，再是同一个地址，剩下的才只看形状。</summary>
     private static IReadOnlyList<RenamedCall> Renames(PlatformRun run, PlatformMethod method)
     {
-        var missing = MethodShape.Except(method.OriginalShape!.Targets.Select(t => t.Name), method.Shape!.Targets.Select(t => t.Name)).ToList();
-        if (missing.Count == 0) return [];
-        CallTarget Target(MethodShape shape, string name) => shape.Targets.First(t => t.Name == name);
-        string? Entry(CallTarget target) => target.Definition is { } id ? run.Methods.GetValueOrDefault(id)?.Address : null;
-        var renamed = new List<RenamedCall>();
-        foreach (var name in MethodShape.Except(method.Shape.Targets.Select(t => t.Name), method.OriginalShape.Targets.Select(t => t.Name)))
+        static List<CallTarget> Rest(MethodShape shape, MethodShape other)
         {
-            var recovered = Target(method.Shape, name);
-            var candidates = missing.Select(m => Target(method.OriginalShape, m)).Where(t => t.Signature == recovered.Signature)
-                .Select(t => (t.Name, Same: Entry(recovered) is { } at && at == Entry(t))).ToArray();
-            if (candidates.Length == 0) continue;
-            var (original, same) = candidates.FirstOrDefault(c => c.Same, candidates[0]);
-            missing.Remove(original);
-            renamed.Add(new(original, name, same));
+            var targets = shape.Targets.GroupBy(t => t.Name).ToDictionary(g => g.Key, g => g.First());
+            return [.. MethodShape.Except(shape.Targets.Select(t => t.Name), other.Targets.Select(t => t.Name)).Select(name => targets[name])];
         }
+        var (missing, extra) = (Rest(method.OriginalShape!, method.Shape!), Rest(method.Shape!, method.OriginalShape!));
+        var renamed = new List<RenamedCall>();
+        foreach (var kind in Enum.GetValues<RenameKind>())
+            for (var i = 0; i < extra.Count; i++)
+            {
+                var at = missing.FindIndex(m => m.Signature == extra[i].Signature && kind switch
+                {
+                    RenameKind.TypeArguments => m.Definition is not null && m.Definition == extra[i].Definition,
+                    RenameKind.SameEntry => run.FoldedEntry(m) is { } entry && entry == run.FoldedEntry(extra[i]),
+                    _ => true,
+                });
+                if (at < 0) continue;
+                renamed.Add(new(missing[at].Name, extra[i].Name, kind));
+                missing.RemoveAt(at);
+                extra.RemoveAt(i--);
+            }
         return renamed;
     }
 }
@@ -199,9 +223,22 @@ public static class PlatformRunReader
             if (!methods.TryAdd(method.Identity, method with { Original = status, OriginalShape = shape }))
                 throw new InvalidDataException($"{name}：两个方法的身份相同，{method.Identity}");
         }
-        return new(name, methods);
+        var folded = Path.Combine(product, "folded-entries.tsv");
+        return new(name, methods) { FoldedEntries = File.Exists(folded) ? ReadFolded(folded) : null };
 
         InvalidDataException Inconsistent() => new($"{name}：grades.tsv 与 recovery.jsonl 行序或数量不一致");
+    }
+
+    private static Dictionary<(string Definition, string Arguments), string> ReadFolded(string path)
+    {
+        var entries = new Dictionary<(string Definition, string Arguments), string>();
+        foreach (var line in File.ReadLines(path))
+        {
+            var columns = line.Split('\t');
+            if (columns.Length != 4) throw new InvalidDataException($"{path}：应有 4 列，{line}");
+            entries.TryAdd(($"{columns[1]}|{columns[2]}", columns[3]), columns[0]);
+        }
+        return entries;
     }
 
     /// <summary>按身份找到原版方法，校验并读出内容。原版里没有的不在结果里；缺依赖而无法校验的为 Unknown。</summary>

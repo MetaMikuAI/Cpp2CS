@@ -312,4 +312,10 @@ internal static class Trace
         }
         return cIndex < cil.Events.Count ? $"原生事件已结束，CIL 事件 {cIndex} {cil.Events[cIndex].Text}" : null;
     }
+
+    /// <summary>
+    /// CIL 停在半途时，比较的结果只说明它后面的事件还没有执行到：已有的事件与此前的内存都一致，差的只是原生多出来的部分。
+    /// 分歧落在已有的事件上、内存已经不同，或 CIL 比原生多出事件，都是真的不一致。
+    /// </summary>
+    public static bool StoppedBefore(Side cil, string? difference, int cIndex) => difference is null || cIndex >= cil.Events.Count;
 }

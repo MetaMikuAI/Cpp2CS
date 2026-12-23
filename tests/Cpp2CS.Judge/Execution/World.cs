@@ -68,6 +68,13 @@ internal sealed class WorldIndex
     public StructAbi StructAbi { get; }
     public IReadOnlySet<TypeDef> EagerTypes { get; }
 
+    /// <summary>开始对照一个方法：伪入口重新编号。编号出现在诊断里，不能随本线程先前判过哪些方法而变。</summary>
+    public void BeginMethod()
+    {
+        fake.Clear();
+        fakeMethods.Clear();
+    }
+
     /// <summary>
     /// 方法的代码地址。泛型实例先找自身，再找共享实现（引用类型的实参换成 System.Object，IL2CPP 的共享规则）；
     /// 都没有（抽象、未生成的实例）时分配伪入口。
@@ -78,6 +85,7 @@ internal sealed class WorldIndex
         if (Shared(method) is { } shared && addresses.TryGetValue(shared, out address)) return address;
         if (fake.TryGetValue(method, out address)) return address;
         address = World.CodeBase + 0x100 + (ulong)fake.Count * 4;
+        if (address >= World.CodeBase + World.DelegateTraps) throw new Unsupported("伪入口区已满");
         fake.Add(method, address);
         fakeMethods.Add(address, method);
         return address;
@@ -389,6 +397,8 @@ internal sealed partial class World
     public const ulong StackBase = 0x7200_0000_0000, StackSize = 0x10_0000;
     /// <summary>伪代码区：返回哨兵与无实现方法的伪入口（执行到这里即被钩子截获）。</summary>
     public const ulong CodeBase = 0x7300_0000_0000, CodeSize = 0x10_0000;
+    /// <summary>代码区里委托陷阱的起点，之前放没有机器码的方法的伪入口。</summary>
+    public const ulong DelegateTraps = 0x80000;
     public const ulong Sentinel = CodeBase;
     public const int MaxDepth = 3;
 

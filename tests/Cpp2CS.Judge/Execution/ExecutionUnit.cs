@@ -11,6 +11,7 @@ internal static class ExecutionUnit
         var index = new WorldIndex(facts, new ManagedTypes(facts.Model, facts.Layouts));
         var checks = new Assertions();
         CheckBudget(checks);
+        CheckStopped(index, checks);
         CheckMethodRgctx(index, checks);
         CheckIntrinsics(index, checks);
         CheckMemoryImports(index, checks);
@@ -43,6 +44,32 @@ internal static class ExecutionUnit
             checks.True(false, "超过防卡死时限应当中止");
         }
         catch (HangException) { checks.True(true, "防卡死时限不是不可检查，不会记成方法的结论"); }
+    }
+
+    /// <summary>CIL 停在半途时照样比较：已有事件或内存不同就是不一致，只有真前缀才不下结论。</summary>
+    private static void CheckStopped(WorldIndex index, Assertions checks)
+    {
+        var world = new World(index, 0, new Hints([], []), null);
+        CilSide Side(ulong written, params string[] events)
+        {
+            var side = new CilSide(world);
+            if (written != 0) side.WriteValue(World.HeapBase + 0x100, written, 4);
+            foreach (var text in events) side.Event(text);
+            return side;
+        }
+        // 原生依次调用 Foo(e0)、Foo(e1) 后返回；CIL 写错了循环，一直调用 Foo(e0)。
+        var native = Side(7, "call Foo(e0)", "call Foo(e1)", "return");
+        bool Stopped(CilSide cil) => Trace.StoppedBefore(cil, Trace.Compare(world, native, cil, out var at), at);
+        checks.True(!Stopped(Side(7, "call Foo(e0)", "call Foo(e0)", "call Foo(e0)")), "前缀里已经不同：不一致，不能算没跑完");
+        checks.True(!Stopped(Side(7, "call Foo(e0)", "call Foo(e1)", "return", "call Foo(e2)")), "CIL 比原生多出事件：不一致");
+        checks.True(!Stopped(Side(8, "call Foo(e0)")), "事件相同而内存已经不同：不一致");
+        checks.True(Stopped(Side(7, "call Foo(e0)")), "已有的事件与内存都一致：只是还没跑到，不下结论");
+        checks.True(Stopped(Side(0)), "一个事件都没有记下：不下结论");
+        index.BeginMethod();
+        var first = index.CodeAddress(new MethodRef(index.Types.Object.Definition.Methods[0], [index.Types.Object], []));
+        index.CodeAddress(new MethodRef(index.Types.Object.Definition.Methods[0], [index.Types.String], []));
+        index.BeginMethod();
+        checks.Equal(first, index.CodeAddress(new MethodRef(index.Types.Object.Definition.Methods[0], [index.Types.String], [])), "伪入口每个方法重新编号，与先前判过什么无关");
     }
 
     private static void CheckMemoryImports(WorldIndex index, Assertions checks)

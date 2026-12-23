@@ -131,18 +131,36 @@ internal static class PlatformReportChecks
 
     private static void Renames(Assertions check)
     {
-        PlatformMethod Body(string id, string address, MethodShape shape, MethodShape? original) =>
-            Method(id, 10, "unverified") with { Address = address, Shape = shape, OriginalShape = original };
-        IReadOnlyList<RenamedCall> Renamed(MethodShape recovered, MethodShape original, string otherAddress = "0x10") => OriginalDifference.Of(Platform("p",
-            Body("Lib.dll|X(int)", "0x10", Shape([]), null), Body("Lib.dll|Y(int)", otherAddress, Shape([]), null), Body("Lib.dll|Z(string)", "0x10", Shape([]), null),
-            Body("Lib.dll|Caller()", "0x20", recovered, original))).Single().Renamed;
-        check.True(Renamed(Shape(["Y(int)"]), Shape(["X(int)"])).SequenceEqual([new("X(int)", "Y(int)", true)]), "同一个地址上形状相同、名字不同的两个方法选错了");
-        check.True(Renamed(Shape(["Y(int)"]), Shape(["X(int)"]), "0x18").SequenceEqual([new("X(int)", "Y(int)", false)]), "地址不同时仍列出，但不标同一地址");
-        check.Equal(0, Renamed(Shape(["Z(string)"]), Shape(["X(int)"])).Count, "形状不同的不算换名");
-        check.Equal(0, Renamed(Shape(["X(int)"]), Shape(["X(int)", "Y(int)"])).Count, "只是少了一次调用不算换名");
-        check.Equal(1, Renamed(Shape(["Y(int)", "Y(int)"]), Shape(["X(int)"])).Count, "原版少掉的一次调用只配一次");
-        var folded = OriginalDifference.Of(Platform("p", Body("Lib.dll|Caller()", "0x20", Shape(["B()"]), Shape(["A(int)", "B()"])))).Single();
-        check.True(folded.Missing(ShapeAspect.Calls).SequenceEqual(["A(int)"]) && folded.Extra(ShapeAspect.Calls).Count == 0, "少掉与多出的调用分开列");
+        static CallTarget Target(string name, string definition, string signature, string arguments = "|", string? shared = null) =>
+            new(name, $"Lib.dll|{definition}", signature, arguments, shared ?? arguments);
+        static MethodShape Calls(params CallTarget[] targets) => new(targets, [], [], []);
+        PlatformMethod Body(MethodShape shape, MethodShape? original) => Method("Lib.dll|Caller()", 10, "unverified") with { Shape = shape, OriginalShape = original };
+        var folded = new Dictionary<(string, string), string>
+        {
+            [("Lib.dll|X(int)", "|")] = "0x10", [("Lib.dll|Y(int)", "|")] = "0x10", [("Lib.dll|Far(int)", "|")] = "0x18",
+            [("Lib.dll|List::Add(T)", "System.Int32|")] = "0x20", [("Lib.dll|List::Add(T)", "System.Object|")] = "0x28", [("Lib.dll|Z(T)", "|")] = "0x28",
+        };
+        IReadOnlyList<RenamedCall> Renamed(MethodShape recovered, MethodShape original, bool known = true) =>
+            OriginalDifference.Of(Platform("p", Body(recovered, original)) with { FoldedEntries = known ? folded : null }).Single().Renamed;
+        var (x, y, far) = (Target("X", "X(int)", "int"), Target("Y", "Y(int)", "int"), Target("Far", "Far(int)", "int"));
+        check.True(Renamed(Calls(y), Calls(x)).SequenceEqual([new("X", "Y", RenameKind.SameEntry)]), "同一个地址上形状相同的另一个方法");
+        check.True(Renamed(Calls(far), Calls(x)).SequenceEqual([new("X", "Far", RenameKind.Other)]), "地址不同的不标同一地址");
+        check.True(Renamed(Calls(y), Calls(x), known: false).SequenceEqual([new("X", "Y", RenameKind.Other)]), "没有同址清单时不猜");
+        // 只差类型实参的调用共用一段机器码，地址当然相同，但不是写成了另一个方法。
+        var (a, b) = (Target("Get<A>", "Get`1", "T", "|A", "|System.Object"), Target("Get<B>", "Get`1", "T", "|B", "|System.Object"));
+        check.True(Renamed(Calls(b), Calls(a)).SequenceEqual([new("Get<A>", "Get<B>", RenameKind.TypeArguments)]), "同一个定义只差类型实参，单独分开");
+        // 按具体实例合并：List<int>.Add 与 List<string>.Add 在不同的地址，后者走引用类型共享的那一份。
+        var (ints, strings, z) = (Target("List<int>.Add", "List::Add(T)", "T", "System.Int32|"), Target("List<string>.Add", "List::Add(T)", "T", "System.String|", "System.Object|"), Target("Z", "Z(T)", "T"));
+        check.True(Renamed(Calls(z), Calls(strings)).SequenceEqual([new("List<string>.Add", "Z", RenameKind.SameEntry)]), "没有登记的实例按共享代码查地址");
+        check.True(Renamed(Calls(z), Calls(ints)).SequenceEqual([new("List<int>.Add", "Z", RenameKind.Other)]), "另一个实例在别的地址，不能用定义代表");
+        // 先配有把握的：Far 与 X 形状相同，不能抢走与 X 同址的 Y。
+        var other = Target("Other", "Other(int)", "int");
+        check.True(Renamed(Calls(far, y), Calls(x, other)).ToHashSet().SetEquals([new("X", "Y", RenameKind.SameEntry), new("Other", "Far", RenameKind.Other)]), "同址的先配，与出现的次序无关");
+        check.Equal(0, Renamed(Calls(Target("S", "S(string)", "string")), Calls(x)).Count, "形状不同的不算换名");
+        check.Equal(0, Renamed(Calls(x), Calls(x, y)).Count, "只是少了一次调用不算换名");
+        check.Equal(1, Renamed(Calls(y, y), Calls(x)).Count, "原版少掉的一次调用只配一次");
+        var inlined = OriginalDifference.Of(Platform("p", Body(Shape(["B()"]), Shape(["A(int)", "B()"])))).Single();
+        check.True(inlined.Missing(ShapeAspect.Calls).SequenceEqual(["A(int)"]) && inlined.Extra(ShapeAspect.Calls).Count == 0, "少掉与多出的调用分开列");
         check.Equal(0, OriginalDifference.Of(Platform("p", Method("h", 1, "hole"), Method("n", 1, "verified") with { Shape = Shape([]) })).Count, "没写出的和原版里找不到的不比");
     }
 
@@ -163,7 +181,10 @@ internal static class PlatformReportChecks
             File.WriteAllLines(Path.Combine(product, "recovery.jsonl"), rows.Select((r, i) =>
                 $$"""{"address":"0x{{i + 1:x}}","holes":[{{(r.Item3.Length == 0 ? "" : $$"""{"reason":"值 连带","derived":true},{"reason":"{{r.Item3}}","derived":false}""")}}],"emitProblem":null}"""));
 
+            check.True(PlatformRunReader.Read("p", product, original).FoldedEntries is null, "产物没有同址清单时留空，不当成没有合并");
+            File.WriteAllLines(Path.Combine(product, "folded-entries.tsv"), ["0x10\tLib.dll\tSystem.Void T::Plain()\t|", "0x10\tLib.dll\tSystem.Void T::Generic()`1\t|System.Object"]);
             var run = PlatformRunReader.Read("p", product, original);
+            check.Equal("0x10", run.FoldedEntry(new("", "Lib.dll|System.Void T::Generic()`1", "", "|System.String", "|System.Object")), "读入同址清单，按共享实例查到地址");
             check.Equal(3, run.Methods.Count, "读入全部方法");
             PlatformMethod Find(string name) => run.Methods.Values.Single(m => m.Name == "T." + name);
             check.Equal("V-UND", Find("Generic").Code, "跳过连带的洞，取第一个独立洞");
@@ -177,8 +198,11 @@ internal static class PlatformReportChecks
                 var shape = assemblies.Shape(assemblies.Method("Lib.dll", "Lib.dll|System.Void T::Pointer()")!)!;
                 check.True(shape.Constants.SequenceEqual(["0", "0"]) && shape.Targets.Count == 0, "短形式的整数常量按值记");
                 var caller = assemblies.Shape(assemblies.Method("Lib.dll", "Lib.dll|System.Void T::Caller()")!)!;
-                check.True(caller.Targets.Select(t => t.Definition).SequenceEqual(["Lib.dll|System.Void T::Plain()", null]), "调用目标解析到定义；目录里没有的程序集解析不到");
+                check.True(caller.Targets.Select(t => t.Definition).Take(2).SequenceEqual(["Lib.dll|System.Void T::Plain()", null]), "调用目标解析到定义；目录里没有的程序集解析不到");
                 check.True(caller.Constants.SequenceEqual(["\"a\"", "300", "300"]), "字符串加引号；整数常量不分宽度");
+                check.Equal("False|System.Int32&|System.Void", caller.Targets[1].Signature, "形状不计 in 参数带的修饰符");
+                check.True(caller.Targets[2] is { Definition: "Lib.dll|System.Void T::Generic()`1", Arguments: "|System.String", SharedArguments: "|System.Object" }, "引用类型的实参按共享代码换成 Object");
+                check.True(caller.Targets[3] is { Arguments: "|System.Int32", SharedArguments: "|System.Int32" }, "值类型的实参不换");
             }
             check.True(PlatformRunReader.Read("p", product, null).Methods.Values.All(m => m.Original == OriginalStatus.Unknown), "没有原版时都不知道");
             File.Delete(Path.Combine(original, "mscorlib.dll"));
@@ -221,7 +245,16 @@ internal static class PlatformReportChecks
         }
         var caller = Add("Caller").Body.GetILProcessor();
         caller.Emit(OpCodes.Call, methods["Plain"]);
-        caller.Emit(OpCodes.Call, new MethodReference("Away", voidType, new("", "Other", module, new AssemblyNameReference("Absent", new(1, 0)))));
+        var intType = new TypeReference("System", "Int32", module, core, valueType: true);
+        var away = new MethodReference("Away", voidType, new("", "Other", module, new AssemblyNameReference("Absent", new(1, 0))));
+        away.Parameters.Add(new(new RequiredModifierType(new("System.Runtime.InteropServices", "InAttribute", module, core), new ByReferenceType(intType))));
+        caller.Emit(OpCodes.Call, away);
+        foreach (var argument in new[] { new TypeReference("System", "String", module, core), intType })
+        {
+            var instance = new GenericInstanceMethod(methods["Generic"]);
+            instance.GenericArguments.Add(argument);
+            caller.Emit(OpCodes.Call, instance);
+        }
         caller.Emit(OpCodes.Ldstr, "a");
         caller.Emit(OpCodes.Ldc_I4, 300);
         caller.Emit(OpCodes.Ldc_I8, 300L);

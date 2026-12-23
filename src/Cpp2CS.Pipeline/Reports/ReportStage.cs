@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Security.Cryptography;
+using Cpp2CS.Facts;
 using static Cpp2CS.Pipeline.RecoveryReport;
 
 namespace Cpp2CS.Pipeline;
@@ -36,10 +37,25 @@ internal static class ReportStage
                 method = result.Method.ToString(),
                 assembly = method.Module.Name,
                 token = method.MetadataToken.ToUInt32(),
-                signature = MemberIdentity.Of(method),
                 cil = method.HasBody ? Convert.ToHexString(SHA256.HashData(CilBodyFingerprint.Describe(method))) : null,
             }, Json);
         }));
+    }
+
+    /// <summary>
+    /// 同一个地址上有不止一个方法定义的入口，按具体实例列出：链接器把机器码相同的方法合并到一处。
+    /// 列为地址、程序集、定义的签名、类型实参（类的在前，方法的在后，以“|”隔开）。
+    /// </summary>
+    public static void WriteFoldedEntries(string output, Registrations registrations, Skeleton skeleton)
+    {
+        var folded = registrations.Entries.Where(e => e.Address != 0 && e.Kind is EntryKind.Method or EntryKind.GenericMethod && e.Method is not null)
+            .GroupBy(e => e.Address, e => e.Method!).Where(g => g.Select(m => m.Method).Distinct().Skip(1).Any()).OrderBy(g => g.Key);
+        File.WriteAllLines(Path.Combine(output, "folded-entries.tsv"), folded.SelectMany(g => g.Distinct().Select(m =>
+        {
+            var definition = skeleton.Method(m.Method);
+            string Arguments(IEnumerable<TypeRef> types) => string.Join(',', types.Select(t => skeleton.Reference(definition.Module, t, null, null).FullName));
+            return $"0x{g.Key:x}\t{definition.Module.Name}\t{MemberIdentity.Of(definition)}\t{Arguments(m.TypeArguments)}|{Arguments(m.MethodArguments)}";
+        }).Order(StringComparer.Ordinal)));
     }
 
     public static void WriteTraces(string output, MethodRecoveryResult[] targets)

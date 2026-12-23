@@ -35,7 +35,9 @@ public enum ShapeDifference
 /// <param name="Name">带类型实参的全名。</param>
 /// <param name="Definition">定义的身份，形如“程序集|<see cref="MemberIdentity.Of"/>”；解析不到时为 null。</param>
 /// <param name="Signature">去掉名字之后的形状：有没有接收者、参数与返回类型。</param>
-public sealed record CallTarget(string Name, string? Definition, string Signature);
+/// <param name="Arguments">类型实参，类的在前、方法的在后，以“|”隔开。</param>
+/// <param name="SharedArguments">按共享代码的规则换过的类型实参：引用类型与类型参数换成 System.Object，枚举换成同底层类型的占位枚举。</param>
+public sealed record CallTarget(string Name, string? Definition, string Signature, string Arguments = "|", string SharedArguments = "|");
 
 /// <summary>
 /// 方法体用到的调用、字段、常量和异常区，按指令次序排列。不记指令的写法：call 与 callvirt、短形式与长形式、
@@ -78,7 +80,9 @@ public sealed record MethodShape(IReadOnlyList<CallTarget> Targets, IReadOnlyLis
             switch (instruction.Operand)
             {
                 case MethodReference target:
-                    calls.Add(new(MemberIdentity.Name(target), definition(target), $"{target.HasThis}|{string.Join(',', target.Parameters.Select(p => p.ParameterType.FullName))}|{target.ReturnType.FullName}"));
+                    calls.Add(new(MemberIdentity.Name(target), definition(target),
+                        $"{target.HasThis}|{string.Join(',', target.Parameters.Select(p => MemberIdentity.Name(p.ParameterType)))}|{MemberIdentity.Name(target.ReturnType)}",
+                        Arguments(target, t => t.FullName), Arguments(target, Shared)));
                     break;
                 case FieldReference field: fields.Add(MemberIdentity.Name(field)); break;
                 case string text: constants.Add("\"" + text + "\""); break;
@@ -89,6 +93,21 @@ public sealed record MethodShape(IReadOnlyList<CallTarget> Targets, IReadOnlyLis
                     break;
             }
         return new(calls, fields, constants, [.. method.Body.ExceptionHandlers.Select(h => h.HandlerType == ExceptionHandlerType.Catch ? $"catch {h.CatchType.FullName}" : h.HandlerType.ToString().ToLowerInvariant())]);
+    }
+
+    private static string Arguments(MethodReference method, Func<TypeReference, string> name)
+    {
+        string Join(IGenericInstance? instance) => instance is null ? "" : string.Join(',', instance.GenericArguments.Select(name));
+        return $"{Join(method.DeclaringType as GenericInstanceType)}|{Join(method as GenericInstanceMethod)}";
+    }
+
+    private static string Shared(TypeReference type)
+    {
+        if (type.IsGenericParameter || !type.IsValueType) return "System.Object";
+        if (type is GenericInstanceType instance) return $"{instance.ElementType.FullName}<{string.Join(',', instance.GenericArguments.Select(Shared))}>";
+        // 元数据里共享枚举的占位类型叫 System.Int32Enum 等，按底层类型取名。
+        return !type.IsPrimitive && type.Resolve() is { IsEnum: true } definition
+            ? $"System.{definition.Fields.First(f => !f.IsStatic).FieldType.Name}Enum" : type.FullName;
     }
 
     private static long? Integer(Instruction instruction) => instruction.OpCode.Code switch
