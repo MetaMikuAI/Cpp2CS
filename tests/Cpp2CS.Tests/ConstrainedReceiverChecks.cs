@@ -65,6 +65,9 @@ internal static class ConstrainedReceiverChecks
         Case("读取只在两个前驱之一里", false, Body(
             [new ManagedBranch(8, new ComparisonValue(Cond.Eq, flag, new ConstantValue(0, f.Types.Object, 64), f.Types.Boolean), new(0x10, []), new(0x20, []))],
             [Read(), To(2)], [Call(value), End()]));
+        Case("两个前驱都跳到调用处，只有先出现的那个读过", false, Body(
+            [new ManagedBranch(8, new ComparisonValue(Cond.Eq, flag, new ConstantValue(0, f.Types.Object, 64), f.Types.Boolean), new(0x10, []), new(0x20, []))],
+            [Read(), To(3)], [To(3)], [Call(value), End()]));
         Case("前驱以分支结束", false, Body(
             [Read(), new ManagedBranch(8, new ComparisonValue(Cond.Eq, impure, new ConstantValue(0, f.Types.Object, 64), f.Types.Boolean), new(0x10, []), new(0x20, []))],
             [Call(value), End()], [End()]));

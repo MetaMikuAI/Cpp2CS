@@ -82,6 +82,7 @@ internal static partial class InlineRulesChecks
             var folded = CallTo(result, f.Start);
             check.Equal(expected, folded is { Invocation: { Receiver: AddressValue { Target: FieldValue { Receiver: AddressValue { Target: LocalValue at }, Field.Field: var by } }, Arguments: [AddressValue { Target: LocalValue passed }] } }
                 && at.Equals(machine) && passed.Equals(machine) && by == f.BuilderField, "async 启动：" + name);
+            if (!expected) check.True(folded is null, "async 启动：" + name + "，也不写成别的形式");
         }
         Case("内联的 Start 写成对状态机自己的构建器字段调用", true, CreateAsync());
         Case("方法不叫 Start 时不猜接收者", false, CreateAsync("Launch"));
