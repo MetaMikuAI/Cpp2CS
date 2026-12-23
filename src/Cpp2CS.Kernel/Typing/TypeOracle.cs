@@ -48,7 +48,16 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     private readonly MethodRef method;
     private readonly Func<Call, CallShape> shapes;
     private readonly Dictionary<Sym, TypeRef?> memo = [];
-    private readonly HashSet<Sym> active = [];
+    /// <summary>正在求类型的值与它们的层次，最外层是 0。</summary>
+    private readonly Dictionary<Sym, int> active = [];
+    /// <summary>
+    /// 求不出类型的 φ。求的过程中碰到外层还在求的值时，那个值先当作未知，得出的结果到它求完时才说得准：
+    /// 记下碰到的最外和最里的层次，最里的一层求完时再定去留。没有这份记录，一串求不出的 φ 每问一次都要从头再算，层层相乘。
+    /// </summary>
+    private readonly Dictionary<Sym, (int Outermost, int Innermost)> undetermined = [];
+    private readonly List<List<Sym>> expiring = [];
+    private (int Outermost, int Innermost) relied = Independent;
+    private static readonly (int Outermost, int Innermost) Independent = (int.MaxValue, -1);
     private readonly Dictionary<Call, CallBinding> callees = new(ReferenceEqualityComparer.Instance);
     private readonly ValueModel values;
     private readonly MemoryLayout memory;
@@ -170,7 +179,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                 cellTypes[target] = types.Integer(target.Size * 8, false);
             }
             // 收集证据时单元类型还不可用，这期间依赖单元类型得到的结果（按接收者选出的调用目标、经单元读取的类型）不能留用。
-            memo.Clear();
+            ForgetTypes();
             callees.Clear();
             parts.Clear();
             storeGroups.Clear();
@@ -351,11 +360,73 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     {
         sym = SymTable.Resolve(sym);
         if (memo.TryGetValue(sym, out var known)) return known;
-        if (!active.Add(sym)) return null;
+        if (Active(sym)) return null;
+        if (undetermined.TryGetValue(sym, out var needs))
+        {
+            Rely(needs);
+            return null;
+        }
+        var (outside, level) = (relied, Level);
+        relied = Independent;
+        active.Add(sym, level);
         var type = Natural(sym);
         active.Remove(sym);
+        needs = Leave(level, type is null);
         if (sym is not PhiSym || type is not null) memo[sym] = type;
+        else Retain(sym, needs);
+        relied = outside;
+        Rely(needs);
         return type;
+    }
+
+    /// <summary>正在求的值与正在找的游标合在一起的层数。</summary>
+    private int Level => active.Count + searching.Count;
+
+    /// <summary>
+    /// 一层结束，给出这一层的结果对外层的依赖；碰到自己不算依赖外层。碰到的最里一层就是自己时，外面那几层里哪个最靠里没有记，按紧挨着的一层算，只会早失效。
+    /// 依赖这一层的“求不出”是把它当作未知得出的：这一层果然也求不出，它们就改为依赖这一层所依赖的，都不依赖外层时就是最终结果；这一层有了结果，它们失效。
+    /// </summary>
+    private (int Outermost, int Innermost) Leave(int level, bool unknown)
+    {
+        var needs = relied.Outermost >= level ? Independent : relied with { Innermost = Math.Min(relied.Innermost, level - 1) };
+        if (level >= expiring.Count || expiring[level] is not { Count: > 0 } held) return needs;
+        expiring[level] = [];
+        foreach (var sym in held)
+        {
+            undetermined.Remove(sym, out var own);
+            if (unknown) Retain(sym, own.Outermost >= level ? needs : (Math.Min(own.Outermost, needs.Outermost), level - 1));
+        }
+        return needs;
+    }
+
+    private void Retain(Sym sym, (int Outermost, int Innermost) needs)
+    {
+        if (needs == Independent)
+        {
+            memo[sym] = null;
+            return;
+        }
+        undetermined[sym] = needs;
+        while (expiring.Count <= needs.Innermost) expiring.Add([]);
+        expiring[needs.Innermost].Add(sym);
+    }
+
+    /// <summary>值的类型正在外层求；用到它的结果都依赖那一层。</summary>
+    private bool Active(Sym sym)
+    {
+        if (!active.TryGetValue(sym, out var depth)) return false;
+        Rely((depth, depth));
+        return true;
+    }
+
+    private void Rely((int Outermost, int Innermost) needs) =>
+        relied = (Math.Min(relied.Outermost, needs.Outermost), Math.Max(relied.Innermost, needs.Innermost));
+
+    private void ForgetTypes()
+    {
+        memo.Clear();
+        undetermined.Clear();
+        foreach (var level in expiring) level.Clear();
     }
 
     private TypeRef? Natural(Sym sym)
@@ -433,12 +504,11 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
 
     private void ClearCaches()
     {
-        memo.Clear();
+        ForgetTypes();
         callees.Clear();
         parts.Clear();
         storeGroups.Clear();
         cursors.Clear();
-        offsetCursors.Clear();
         cellTypes = null;
         coverings.Clear();
         slotContents.Clear();
@@ -461,7 +531,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         foreach (var source in phi.Sources)
         {
             if (source is null || SymTable.Resolve(source) is var s && (ReferenceEquals(s, phi) || s is ConstSym or UndefSym)) continue;
-            if (s is PhiSym && active.Contains(s)) continue;
+            if (s is PhiSym && Active(s)) continue;
             if (s is OpSym { Op: { Kind: OperatorKind.Binary, Binary: BinOp.Add or BinOp.Sub } } step && ReferenceEquals(SymTable.Resolve(step.Args[0]), phi) && SymTable.Resolve(step.Args[1]) is ConstSym)
             {
                 steps.Add(source);
@@ -507,7 +577,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         {
             if (source is null) continue;
             var sym = SymTable.Resolve(source);
-            if (ReferenceEquals(sym, phi) || sym is ConstSym or UndefSym || sym is PhiSym nested && active.Contains(nested)) continue;
+            if (ReferenceEquals(sym, phi) || sym is ConstSym or UndefSym || sym is PhiSym nested && Active(nested)) continue;
             if (sym is ResultSym { Index: 0 } result && result.Site.Op?.Kind == OpKind.Box && ClassOperand(result.Site) is { } boxed)
             {
                 if (!boxed.Equals(candidate) && !types.IsBoxAssignable(boxed, candidate)) return false;

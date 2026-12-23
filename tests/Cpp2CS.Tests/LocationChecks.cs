@@ -32,6 +32,10 @@ internal static class LocationChecks
         FirstField(check);
         ReferentElements(check);
         DeclaredSize(check);
+        ChainedMerges(check);
+        DenseMerges(check);
+        LateResult(check);
+        SearchedCursor(check);
     }
 
     private static Expr Argument(int index, int width = 64) => new Use(new Variable(Storage.Gpr(index), 0), width);
@@ -50,6 +54,138 @@ internal static class LocationChecks
         var values = ValueModel.Build(function, new ArgumentEnvironment());
         var method = new MethodRef(caller, [], []);
         return (values, new TypeOracle(f.Types, facts, method, c => new(c, [], null), values), function, method);
+    }
+
+    /// <summary>
+    /// 一个标志接连经过几十个合流：每一层的来源只有常量和上一层，都求不出类型。问一次最多把整串算一遍；每问一次都从头再算，层数一多就算不完。
+    /// 循环里的一串绕回开头那一个，途中得到的“求不出”只是暂时的，在开头那个求完之前也要能留用。
+    /// </summary>
+    private static void ChainedMerges(Assertions check)
+    {
+        const int count = 48;
+        foreach (var looped in new[] { false, true })
+        {
+            var f = new FoldedCallChecks.Fixture();
+            var caller = f.AddMethod(f.AddType("Tests.dll", "Chained", TypeAttributes.Public), "Run", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000940, f.Param("place", new ByRefRef(f.Int64)), f.Param("x", f.Int64));
+            Variable Flag(int level) => new(Storage.Gpr(20), level + 2);
+            Variable One(int level) => new(Storage.Gpr(21), level + 2);
+            var last = Flag(count);
+            var blocks = new List<Block> { new(0) { Statements = [new Define(0, Flag(-1), Expr.C(0, 64)), new Jump(0, 8)] } };
+            blocks.Add(new(8) { Statements = [new Phi(8, Flag(0), looped ? [Flag(-1), last] : [Flag(-1)]), new Jump(8, 16)] });
+            for (var level = 1; level <= count; level++)
+            {
+                var at = (ulong)level * 16;
+                blocks.Add(new(at) { Statements = [new Branch(at, new Compare(Cond.Eq, Argument(1), Expr.C((ulong)level, 64)), at + 4, at + 8)] });
+                blocks.Add(new(at + 4) { Statements = [new Define(at + 4, One(level), Expr.C(1, 64)), new Jump(at + 4, at + 8)] });
+                blocks.Add(new(at + 8) { Statements = [new Phi(at + 8, Flag(level), [Flag(level - 1), One(level)]), new Jump(at + 8, at + 16)] });
+            }
+            var end = (ulong)(count + 1) * 16;
+            var store = new Store(end, Argument(0), new Use(last, 64));
+            blocks.Add(new(end) { Statements = [store, looped ? new Branch(end, new Compare(Cond.Eq, Argument(1), Expr.C(0, 64)), 8, end + 4) : new Jump(end, end + 4)] });
+            blocks.Add(new(end + 4) { Statements = [new Return(end + 4)] });
+            Link(blocks);
+            var (values, oracle, _, _) = Analyze(f, caller, [.. blocks]);
+            var flag = values.Operands(store)[1];
+            var chain = 0;
+            for (var at = SymTable.Resolve(flag); at is PhiSym { Sources: [{ } previous, ..] } && chain < count; at = SymTable.Resolve(previous)) chain++;
+            check.Equal(count, chain, "用例里的一串合流没有被化简掉");
+            var solved = Task.Run(() => oracle.TypeOf(flag));
+            check.True(solved.Wait(TimeSpan.FromSeconds(20)) && solved.Result is null, looped ? "循环里一串求不出类型的合流值，每个只算一遍" : "一串求不出类型的合流值，每个只算一遍");
+        }
+    }
+
+    private static void Link(IReadOnlyList<Block> blocks)
+    {
+        var starts = blocks.ToDictionary(b => b.Start);
+        foreach (var block in blocks)
+            foreach (var target in block.Statements[^1] switch { Jump jump => [jump.Target], Branch branch => new[] { branch.Target, branch.Fallthrough }, _ => [] })
+                MachineFunction.AddEdge(block, starts[target]);
+    }
+
+    /// <summary>
+    /// 许多循环互相嵌套、交错，一个标志经过每个循环头：合流互相引用成一张网，都求不出类型。
+    /// 网里的“求不出”依赖外面好几层，里面一层求完就丢掉的话，换一条路走到时又要重算，仍然层层相乘。
+    /// </summary>
+    private static void DenseMerges(Assertions check)
+    {
+        const int count = 200;
+        var f = new FoldedCallChecks.Fixture();
+        var caller = f.AddMethod(f.AddType("Tests.dll", "Dense", TypeAttributes.Public), "Run", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000942, f.Param("place", new ByRefRef(f.Int64)), f.Param("x", f.Int64));
+        static ulong At(int level) => (ulong)level * 16;
+        Variable Flag(int level) => new(Storage.Gpr(20), level + 2);
+        Variable Seed(int level) => new(Storage.Gpr(21), level + 2);
+        // 第 i 块跳回前面第 i*7%41 块：来源是两条入边上的标志，常量只从开头进来。
+        var blocks = new List<Block> { new(0) { Statements = [new Define(0, Seed(0), Expr.C(0, 64)), new Define(1, Seed(1), Expr.C(1, 64)), new Branch(2, new Compare(Cond.Eq, Argument(1), Expr.C(0, 64)), At(1), At(2))] } };
+        for (var level = 1; level < count; level++)
+            blocks.Add(new(At(level)) { Statements = [new Branch(At(level) + 2, new Compare(Cond.Eq, Argument(1), Expr.C((ulong)level, 64)), At(Math.Max(1, level - 1 - level * 7 % 41)), At(level + 1))] });
+        var store = new Store(At(count), Argument(0), new Use(Flag(count), 64));
+        blocks.Add(new(At(count)) { Statements = [store, new Return(At(count) + 2)] });
+        Link(blocks);
+        for (var level = 1; level <= count; level++)
+            blocks[level].Statements.Insert(0, new Phi(At(level), Flag(level), [.. blocks[level].Predecessors.Select(p => p.Start == 0 ? Seed(level - 1) : Flag((int)(p.Start / 16)))]));
+        var (values, oracle, _, _) = Analyze(f, caller, [.. blocks]);
+        var merges = values.Syms.Phis.Where(p => p.Forward is null).ToArray();
+        check.True(merges.Length > count / 2, "用例里的合流网没有被化简掉");
+        var solved = Task.Run(() => merges.All(p => oracle.TypeOf(p) is null));
+        check.True(solved.Wait(TimeSpan.FromSeconds(20)) && solved.Result, "互相引用成网的合流值求不出类型时，每个只算有限几遍");
+    }
+
+    /// <summary>循环头的来源先是循环里的合流、后是实参：求循环头的途中问到的里面那个合流还求不出，循环头有了类型以后就不能再这么回答。</summary>
+    private static void LateResult(Assertions check)
+    {
+        var f = new FoldedCallChecks.Fixture();
+        var type = new DefinitionRef(f.AddType("Tests.dll", "Late", TypeAttributes.Public), []);
+        var caller = f.AddMethod(f.AddType("Tests.dll", "Loop", TypeAttributes.Public), "Run", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000943, f.Param("item", type), f.Param("x", f.Int64));
+        static Variable In(int register) => new(Storage.Gpr(register), 2);
+        var (given, head, none, inner) = (In(19), In(20), In(21), In(22));
+        Block[] blocks =
+        [
+            new(0) { Statements = [new Define(0, none, Expr.C(0, 64)), new Branch(1, new Compare(Cond.Eq, Argument(1), Expr.C(0, 64)), 0x20, 0x8)] },
+            new(0x8) { Statements = [new Define(0x8, given, Argument(0)), new Jump(0x9, 0x10)] },
+            new(0x20) { Statements = [new Phi(0x20, inner, [none, head]), new Branch(0x21, new Compare(Cond.Eq, Argument(1), Expr.C(1, 64)), 0x10, 0x30)] },
+            new(0x10) { Statements = [new Phi(0x10, head, [inner, given]), new Jump(0x11, 0x20)] },
+            new(0x30) { Statements = [new Return(0x30)] },
+        ];
+        Link(blocks.OrderBy(b => b.Start == 0x8).ToArray());
+        var (values, oracle, _, _) = Analyze(f, caller, blocks);
+        PhiSym At(ulong start) => values.Syms.Phis.Single(p => p.Forward is null && p.Block.Start == start);
+        check.True(SymTable.Resolve(At(0x10).Sources[0]!) == At(0x20), "循环头先看循环里的合流");
+        check.True(type.Equals(oracle.TypeOf(At(0x10))) && type.Equals(oracle.TypeOf(At(0x20))), "外层有了类型以后，依赖它的“求不出”不再留用");
+    }
+
+    /// <summary>
+    /// 找游标的途中问到用这个游标的合流：游标还没找出来，合流的一路先当作没有位置。这个“求不出”不能留到游标找出来以后，
+    /// 那时两路都是数组元素的地址。
+    /// </summary>
+    private static void SearchedCursor(Assertions check)
+    {
+        var f = new FoldedCallChecks.Fixture();
+        var caller = f.AddMethod(f.AddType("Tests.dll", "Walk", TypeAttributes.Public), "Run", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000941,
+            f.Param("items", new ArrayRef(f.Int64, 1) { IsVector = true }), f.Param("other", new ByRefRef(f.Int64)), f.Param("n", f.Int64));
+        static Variable In(int register) => new(Storage.Gpr(register), 2);
+        static Expr Of(Variable variable) => new Use(variable, 64);
+        static Compare When(ulong value) => new(Cond.Eq, Argument(2), Expr.C(value, 64));
+        var (first, items, next, start, cursor, stepped, taken, second, place) = (In(19), In(20), In(21), In(22), In(23), In(24), In(25), In(26), In(27));
+        var store = new Store(0x51, Of(place), Expr.C(1, 64));
+        Block[] blocks =
+        [
+            new(0) { Statements = [new Define(0, first, Argument(0)), new Jump(1, 0x10)] },
+            new(0x10) { Statements = [new Phi(0x10, items, [first, next]), new Define(0x11, start, Plus(Of(items), 0x24)), new Jump(0x12, 0x20)] },
+            new(0x20) { Statements = [new Phi(0x20, cursor, [start, stepped]), new Define(0x21, stepped, Plus(Of(cursor), 8)), new Branch(0x22, When(0), 0x20, 0x30)] },
+            new(0x30) { Statements = [new Define(0x30, taken, Plus(Of(cursor), 4)), new Define(0x31, second, Argument(1)), new Branch(0x32, When(1), 0x40, 0x48)] },
+            new(0x40) { Statements = [new Jump(0x40, 0x50)] },
+            new(0x48) { Statements = [new Jump(0x48, 0x50)] },
+            new(0x50) { Statements = [new Phi(0x50, place, [taken, second]), store, new Define(0x52, next, new Load(Of(place), 64)), new Branch(0x53, When(2), 0x10, 0x60)] },
+            new(0x60) { Statements = [new Return(0x60)] },
+        ];
+        Link(blocks);
+        var (values, oracle, _, _) = Analyze(f, caller, blocks);
+        var merged = (PhiSym)SymTable.Resolve(values.Operands(store)[0]);
+        // 游标本身已由使用定为整数，问它的类型不会先去看来源；找游标要问数组，数组又经合流的读取问到这个合流。
+        oracle.Use(values.Syms.Phis.Single(p => p.Forward is null && p.Block.Start == 0x20), f.Int64);
+        oracle.Solve();
+        check.True(oracle.Decompose(merged.Sources[0]!) is { Index: not null, Offset: 0x28, Scale: 8 }, "用例里的游标找得出来");
+        check.True(oracle.TypeOf(merged) is ByRefRef { Element: var element } && element.Equals(f.Int64), "找游标途中问到的合流，游标找出来之后重新求");
     }
 
     /// <summary>元素大小不是 2 的幂时，下标的倍数由几次相加凑成：x*7 编成 (x + x*2) + x*4，再乘 8 是 56 字节的元素。</summary>

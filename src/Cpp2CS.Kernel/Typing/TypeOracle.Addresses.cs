@@ -178,14 +178,32 @@ public sealed partial class TypeOracle
     /// </summary>
     private sealed record ElementCursor(Sym? Array, PhiSym Index, long Offset, int Size);
 
-    private readonly Dictionary<PhiSym, ElementCursor?> cursors = [];
-    private readonly Dictionary<(PhiSym, int, long), ElementCursor?> offsetCursors = [];
+    /// <summary>按元素大小（0 表示从数组本身得到）和起点记下的游标。</summary>
+    private readonly Dictionary<(PhiSym Phi, int Size, long Origin), ElementCursor?> cursors = [];
+    /// <summary>正在找的游标与它们的层次，与正在求类型的值排在一起。</summary>
+    private readonly Dictionary<(PhiSym Phi, int Size, long Origin), int> searching = [];
 
-    private ElementCursor? Cursor(PhiSym phi)
+    private ElementCursor? Cursor(PhiSym phi) => Cursor(phi, 0, Layout.ArrayData);
+
+    /// <summary>找的途中又问到这个游标时先当作没有；那时得出的“求不出类型”依赖这一层，找完就失效。</summary>
+    private ElementCursor? Cursor(PhiSym phi, int size, long origin)
     {
-        if (cursors.TryGetValue(phi, out var known)) return known;
-        cursors[phi] = null;
-        return cursors[phi] = FindCursor(phi, 0);
+        var key = (phi, size, origin);
+        if (cursors.TryGetValue(key, out var known)) return known;
+        if (searching.TryGetValue(key, out var held))
+        {
+            Rely((held, held));
+            return null;
+        }
+        var (outside, level) = (relied, Level);
+        relied = Independent;
+        searching.Add(key, level);
+        var found = FindCursor(phi, size, origin);
+        searching.Remove(key);
+        var needs = Leave(level, found is null);
+        relied = outside;
+        Rely(needs);
+        return cursors[key] = found;
     }
 
     /// <summary>
@@ -225,19 +243,16 @@ public sealed partial class TypeOracle
     private ElementCursor? OffsetCursor(PhiSym phi, int size, long? start = null)
     {
         var origin = start ?? Layout.ArrayData;
-        if (offsetCursors.TryGetValue((phi, size, origin), out var known)) return known;
-        offsetCursors[(phi, size, origin)] = null;
         // 元素只有一个字节、又从 0 起：偏移本身就是下标，不另建计数器，否则和检查用的下标对不上。
-        return offsetCursors[(phi, size, origin)] = size > 1 || size == 1 && origin != 0 ? FindCursor(phi, size, origin) : null;
+        return size > 1 || size == 1 && origin != 0 ? Cursor(phi, size, origin) : null;
     }
 
     /// <summary>
     /// φ 的每条边是自身加步长，或一个初值：数组上（可带比例下标）或外层游标上的地址；elementSize 不为零时初值没有数组，只是字节偏移。
     /// 步长是元素大小的倍数，各初值落在元素内的同一偏移。
     /// </summary>
-    private ElementCursor? FindCursor(PhiSym phi, int elementSize, long? start = null)
+    private ElementCursor? FindCursor(PhiSym phi, int elementSize, long origin)
     {
-        var origin = start ?? Layout.ArrayData;
         if (phi.Width != 64 || phi.Projection is not null || phi.Sources.Any(s => s is null)) return null;
         var edges = phi.Sources.Select(s => AddressTerms(s!)).ToArray();
         if (!edges.Any(e => ReferenceEquals(e.Root, phi) && e.Index is null && e.Offset != 0)) return null;
