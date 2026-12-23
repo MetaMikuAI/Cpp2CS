@@ -513,7 +513,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
 
     /// <summary>语句里有可以改写成调用后的值的待证内容：待证读取，或按叶子组成的结构体值。</summary>
     private static bool PendingRead(ManagedStatement statement) => ManagedValues.Of(statement).Concat(ManagedValues.CopiedValues(statement)).SelectMany(ManagedValues.Walk)
-        .Any(v => v is FieldValue { Pending.Write: false } or StaticFieldValue { Pending.Write: false } or ComposedValue { Pending: not null });
+        .Any(v => v is FieldValue { Pending.Write: false } or StaticFieldValue { Pending.Write: false } or ComposedValue { Pending: not null } or NewObjectValue { Pending: not null, Transparent: true });
 
     // ---- 写回 ----
 
@@ -755,7 +755,16 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
     {
         if (parts.All(p => p.Path.All(f => evidence.Accessible(f, f.DeclaringType)
             && (f.Field.Attributes & System.Reflection.FieldAttributes.InitOnly) == 0))) return new ComposedValue(structure, parts);
-        if (ValueConstruction?.Invoke(structure, parts) is { } construction && construction.Arguments.All(Writable)) return new NewObjectValue(construction.Constructor, construction.Arguments) { Transparent = true, ProofBody = construction.Body };
+        if (ValueConstruction?.Invoke(structure, parts) is { } construction && construction.Arguments.All(Writable))
+        {
+            if (!construction.Factory) return new NewObjectValue(construction.Constructor, construction.Arguments) { Transparent = true, ProofBody = construction.Body };
+            if (moment.Prelude is { } before)
+            {
+                var made = newLocal(structure);
+                before.Add(construction.Call(moment.At, construction.Arguments, made));
+                return made;
+            }
+        }
         if (parts.All(p => p.Path.Count == 1)) return Initializer(structure, parts, moment);
         var direct = new List<(IReadOnlyList<FieldRef> Path, ManagedValue Value)>();
         foreach (var group in parts.GroupBy(p => p.Path[0]))
@@ -1328,7 +1337,12 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         switch (candidate.Kind)
         {
             case ReplacementKind.Construct:
-                call = new ManagedAssignment(at, candidate.Constructed!, new NewObjectValue(method, arguments) { Transparent = true, ProofBody = candidate.Template.Body });
+                // 证出的构造函数不可访问时，它又在别的方法里：再找包着它的工厂方法。
+                call = new ManagedAssignment(at, candidate.Constructed!, new NewObjectValue(method, arguments)
+                {
+                    Transparent = true, ProofBody = candidate.Template.Body,
+                    Pending = evidence.CallFailure(method, method.DeclaringType, null) is { } denied ? new PendingAccess(at, $"内存 构造 {method.DeclaringType}：{denied}", false) : null,
+                });
                 break;
             case ReplacementKind.BaseConstructor:
                 call = new ManagedCall(at, new ManagedInvocation(method, receiver, arguments, false), null) { Inlined = true, ProofBody = candidate.Template.Body };
@@ -1677,7 +1691,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         var moment = After(attempt, exit, result);
         string? why = null;
         bool Blocked(ManagedValue value) => ManagedValues.Walk(value).Any(v => v is LocalValue local && blocked.Contains(local.Variable));
-        bool Needs(ManagedValue value) => Blocked(value) || ManagedValues.Walk(value).Any(v => v is FieldValue { Pending: not null } or StaticFieldValue { Pending: not null } or ComposedValue { Pending: not null });
+        bool Needs(ManagedValue value) => Blocked(value) || ManagedValues.Walk(value).Any(v => v is FieldValue { Pending: not null } or StaticFieldValue { Pending: not null } or ComposedValue { Pending: not null } or NewObjectValue { Pending: not null, Transparent: true });
         // 写不出的局部必须消去；待证访问能写成调用后的值就写（用处替换），写不出时原样留给之后的证明。
         ManagedValue Rewrite(ManagedValue value)
         {

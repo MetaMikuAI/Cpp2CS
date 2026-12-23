@@ -172,7 +172,7 @@ internal sealed class InlineProof
         }
         body = Accesses(body);
         body = DeadPendingReads(OverlaidReads(body));
-        body = ClearCallAccess(Seal(body));
+        body = Seal(ClearCallAccess(body));
         body = SealConstructions(body, constructions, constructionFailures);
         body = ReturnedLocals.WidenAccessors(RestoreBaseCalls(body), types);
         return new(body, holes.ToArray(), rules.ToArray());
@@ -300,6 +300,7 @@ internal sealed class InlineProof
         FieldValue field => field.Pending,
         StaticFieldValue field => field.Pending,
         ComposedValue composed => composed.Pending,
+        NewObjectValue created => created.Pending,
         _ => null,
     };
 
@@ -344,6 +345,19 @@ internal sealed class InlineProof
     /// 只覆盖使用的区域可能是更大内联体的一部分，过早换成调用会把那个内联体切碎。
     /// </summary>
     private ManagedBody Accesses(ManagedBody body)
+    {
+        body = Settle(body);
+        if (Spent || !Pending(body).Any() || LeafLocals.Split(body, types, NewLocal) is not var (split, leaves)) return body;
+        // 还有没证出的访问：结构体局部按用到的字段拆开再试一遍，证出更多才采用。
+        var kept = rules.ToArray();
+        var again = Settle(split);
+        if (Pending(again).Count() < Pending(body).Count()) return LeafLocals.Join(again, leaves);
+        rules.Clear();
+        rules.AddRange(kept);
+        return body;
+    }
+
+    private ManagedBody Settle(ManagedBody body)
     {
         // 失败按（语句，待证内容）记：同一语句里的另一个待证访问可能有别的候选。
         var failed = new HashSet<(ManagedStatement, object)>(Identity.Instance);
@@ -510,11 +524,12 @@ internal sealed class InlineProof
     private Replacement? Inline(ManagedBody body, Anchor anchor)
     {
         var composedAccess = anchor.Access as ComposedValue;
+        var createdAccess = anchor.Access as NewObjectValue;
         var (field, receiver) = anchor.Access switch
         {
             FieldValue access => (access.Field, access.Receiver.Type),
             StaticFieldValue access => (access.Field, (TypeRef?)null),
-            _ when anchor.Call is not null || anchor.Access is ComposedValue => ((FieldRef?)null, (TypeRef?)null),
+            _ when anchor.Call is not null || anchor.Access is ComposedValue or NewObjectValue => ((FieldRef?)null, (TypeRef?)null),
             _ => throw new InvalidOperationException(anchor.Access?.ToString() ?? "null"),
         };
         if (Spent)
@@ -537,8 +552,10 @@ internal sealed class InlineProof
         (ManagedBody Body, (int, int, int) Key, string Form, MethodRef Method, ulong At)? best = null;
         var candidates = anchor.Call is { } pendingCall
             ? CallCandidates(pendingCall.Invocation.Method, pendingCall.Invocation.Receiver?.Type)
+            : createdAccess is not null ? CreatedCandidates(createdAccess).ToArray()
             : composedAccess is not null ? ComposedCandidates(composedAccess) : Candidates(field!, receiver!);
         var label = anchor.Call is { } labelled ? $"调用 {labelled.Invocation.Method.Method.Name}"
+            : createdAccess is not null ? $"构造 {createdAccess.Constructor.DeclaringType}"
             : composedAccess is not null ? $"构造 {composedAccess.StructType}" : field!.Field.Name;
         if (InlineTrace.For(caller.Method)) InlineTrace.Write($"  锚点 {label}@0x{anchor.Block:x}:{anchor.Index} 候选 {candidates.Count}：{string.Join("，", candidates.Take(12).Select(c => $"{c.Method.Method.Owner.Name}.{c.Method.Method.Name}"))}");
         // 只由元数据槽见证的候选放在最后，其他来源已有减少待证访问的替换时不再试。它们要全部试完：同一处有几个都成立时分不出是哪一个。
@@ -550,6 +567,7 @@ internal sealed class InlineProof
             plain = best;
             if (best is { } found && found.Key.Item1 < before.Pending) yield break;
             foreach (var witness in anchor.Call is { } call ? Wrapping(witnesses, call.Invocation.Method, call.Invocation.Receiver?.Type)
+                : createdAccess is not null ? Wrapping(witnesses, createdAccess.Constructor, null)
                 : field is not null ? Touching(witnesses, field, receiver) : [])
             {
                 if (witnessed >= WitnessSteps) yield break;
@@ -560,7 +578,7 @@ internal sealed class InlineProof
         {
             if (Spent) { reasons.Add((Exhausted, int.MaxValue)); break; }
             var used = spent;
-            var candidateReceiver = anchor.Call is null ? (composedAccess is not null ? null : receiver)
+            var candidateReceiver = anchor.Call is null ? (composedAccess is not null ? null : createdAccess is not null ? method.Method.IsStatic || method.Method.Owner.IsValueType && method.Method.Name == ".ctor" ? null : method.DeclaringType : receiver)
                 : method.Method.IsStatic ? null : AnchorReceiverType(anchor.Call, method);
             // 引用类型的实例构造只能作为构造函数自身的 this/base 初始化调用；普通方法体里不能写成 call Foo..ctor。
             if (method.Method.IsReferenceConstructor
@@ -572,6 +590,7 @@ internal sealed class InlineProof
                 continue;
             }
             var initialized = composedAccess is not null ? method.DeclaringType
+                : createdAccess is not null ? createdAccess.Constructor.DeclaringType
                 : anchor.Call is null
                 ? (receiver is null ? field!.DeclaringType : null)
                 : (method.Method.IsStatic && method.DeclaringType.Equals(anchor.Call.Invocation.Method.DeclaringType) ? method.DeclaringType : null);
@@ -738,21 +757,35 @@ internal sealed class InlineProof
 
     private readonly Dictionary<(TypeRef, string), IReadOnlyList<(MethodRef Method, Program Template)>> composedCandidates = [];
 
-    /// <summary>结构体值的候选工厂：声明类型上返回同一结构体的静态方法，模板访问该值的某个叶子字段。</summary>
-    private IReadOnlyList<(MethodRef Method, Program Template)> ComposedCandidates(ComposedValue composed)
+    /// <summary>结构体值的候选：声明类型上返回同一结构体的静态方法与带参数的构造函数，模板访问该值的某个叶子字段。</summary>
+    private IReadOnlyList<(MethodRef Method, Program Template)> ComposedCandidates(ComposedValue composed) =>
+        ComposedCandidates(composed.StructType, composed.Leaves.SelectMany(l => l.Path).Select(f => f.Field).ToHashSet());
+
+    /// <summary>
+    /// 不可访问的构造：包装它的方法；构造的是值类型时，还有别的构造函数与工厂方法。只写字段的构造在原生代码里只剩拼出来的值，
+    /// 写成哪个构造函数是由值反推的，源码调用的往往是带检查的那一个。
+    /// </summary>
+    private IEnumerable<(MethodRef Method, Program Template)> CreatedCandidates(NewObjectValue created)
     {
-        if (composed.StructType is not DefinitionRef structure) return [];
-        // 结构体自己的工厂方法构造本类型时不再寻回同类工厂，避免工厂之间互相以对方的模板作证明。
-        if (structure.Definition == caller.Method.Owner) return [];
-        var fields = composed.Leaves.SelectMany(l => l.Path).Select(f => f.Field).ToHashSet();
-        var key = (composed.StructType, string.Join(",", fields.Select(f => f.Index).OrderBy(i => i)));
+        var wrapping = CallCandidates(created.Constructor, null);
+        if (created.Type is not DefinitionRef { Definition.IsValueType: true } structure) return wrapping;
+        return wrapping.Concat(ComposedCandidates(structure, structure.Definition.Fields.Where(f => !f.IsStatic).ToHashSet())).DistinctBy(c => c.Method);
+    }
+
+    private IReadOnlyList<(MethodRef Method, Program Template)> ComposedCandidates(TypeRef type, HashSet<FieldDef> fields)
+    {
+        if (type is not DefinitionRef structure) return [];
+        var key = (type, string.Join(",", fields.Select(f => f.Index).OrderBy(i => i)));
         if (composedCandidates.TryGetValue(key, out var known)) return known;
         var found = new List<(MethodRef, Program)>();
         foreach (var definition in structure.Definition.Methods)
         {
-            if (!definition.IsStatic || definition.GenericParameters.Count != 0 || definition.Name is ".ctor" or ".cctor") continue;
+            if (definition.GenericParameters.Count != 0 || definition.Name == ".cctor") continue;
             var method = new MethodRef(definition, structure.Arguments, []);
-            if (method.Method == caller.Method || !method.Concrete(definition.ReturnType).Equals(structure)) continue;
+            // 结构体自己的工厂方法构造本类型时不再寻回同类工厂，避免工厂之间互相以对方的模板作证明；构造函数不受限制。
+            var produces = definition.Name == ".ctor" ? definition.Parameters.Count > 0
+                : definition.IsStatic && structure.Definition != caller.Method.Owner && method.Concrete(definition.ReturnType).Equals(structure);
+            if (!produces || method.Method == caller.Method) continue;
             if (Template(method) is not { } template) continue;
             var touches = template.Body.Blocks.SelectMany(b => b.Statements)
                 .SelectMany(s => ManagedValues.Of(s).Concat(ManagedValues.CopiedValues(s)).SelectMany(ManagedValues.Walk))
@@ -800,20 +833,25 @@ internal sealed class InlineProof
     private static bool CallsTarget(ManagedBody body, MethodRef target) =>
         body.Blocks.SelectMany(b => b.Statements).Any(statement =>
             statement is ManagedCall call && SameMethod(Program.Target(call.Invocation), target)
-            || ManagedValues.Of(statement).Concat(ManagedValues.CopiedValues(statement)).SelectMany(ManagedValues.Walk)
-                .Any(v => v is StaticCallValue staticCall && SameMethod(staticCall.Method, target)));
+            || ManagedValues.Of(statement).Concat(ManagedValues.CopiedValues(statement)).SelectMany(ManagedValues.Walk).Any(value =>
+                value is StaticCallValue staticCall && SameMethod(staticCall.Method, target) || value is NewObjectValue created && SameMethod(created.Constructor, target)));
 
     private static bool SameMethod(MethodRef a, MethodRef b) =>
         a.Equals(b) || Joint.SharedCode(a, b) || Joint.SameSlot(a.Method, b.Method);
 
-    /// <summary>证明未成立的待证调用去掉待证标记，保留原调用并按普通权限检查写出。</summary>
-    private static ManagedBody ClearCallAccess(ManagedBody body) => body with
+    /// <summary>证明未成立的待证调用与构造去掉待证标记，保留原调用并按普通权限检查写出。</summary>
+    private static ManagedBody ClearCallAccess(ManagedBody body)
     {
-        Blocks = body.Blocks.Select(b => b with
+        static ManagedValue Cleared(ManagedValue value) => ManagedValues.Map(value, Cleared) is NewObjectValue { Pending: not null } created ? created with { Pending = null } : ManagedValues.Map(value, Cleared);
+        return body with
         {
-            Statements = b.Statements.Select(s => s is ManagedCall { Pending: not null } call ? call with { Pending = null } : s).ToArray(),
-        }).ToArray(),
-    };
+            Blocks = body.Blocks.Select(b => b with
+            {
+                Statements = b.Statements.Select(s => s is ManagedCall { Pending: not null } call ? call with { Pending = null }
+                    : s is ManagedAssignment { Value: NewObjectValue { Pending: not null } } ? ManagedValues.Map(s, Cleared) : s).ToArray(),
+            }).ToArray(),
+        };
+    }
 
     // ---- 构造 ----
 

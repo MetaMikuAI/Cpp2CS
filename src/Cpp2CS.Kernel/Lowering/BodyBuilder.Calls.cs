@@ -121,7 +121,10 @@ internal sealed partial class BodyBuilder
         }
         if (construction is not null)
         {
-            output.Add(new ManagedAssignment(call.Address, Local(construction, callee.DeclaringType), new NewObjectValue(callee, managed)));
+            output.Add(new ManagedAssignment(call.Address, Local(construction, callee.DeclaringType), new NewObjectValue(callee, managed)
+            {
+                Pending = ManagedAccess.Method(types, analysis.Method.Method.Owner, callee, null) ? null : new PendingAccess(call.Address, $"内存 构造 {callee.DeclaringType} 对调用方不可访问", false),
+            }));
             return AfterConstruction(call);
         }
         var dispatched = Dispatches(shape);

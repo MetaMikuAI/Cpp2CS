@@ -83,10 +83,13 @@ internal static partial class InlineRulesChecks
         Access_AnotherInstanceOfTheReceiver(check);
         Access_GetterDeclaresBaseType(check);
         Access_ReferenceEndsWithTheCall(check);
+        Access_ValueFromFactory(check);
+        Access_ObjectFromFactory(check);
         Access_TypeConstructedAtStartup(check);
         Access_ReceiverWithoutStorage(check);
         Access_ConstructorWithoutStorage(check);
         Access_WholeStructArgument(check);
+        Access_StructUsedByFields(check);
         Access_BoxedBaseCall(check);
         Access_NestedMergeKeepsInterface(check);
         Access_InternalCallNames(check);
@@ -99,6 +102,7 @@ internal static partial class InlineRulesChecks
         Access_ReferenceToExistingLocal(check);
         Access_ReferenceOnlyRead(check);
         Access_ComparedStorage(check);
+        Access_ConstructorBehindHiddenOne(check);
         Access_ConstructorIntoStaticField(check);
     }
 
@@ -169,6 +173,52 @@ internal static partial class InlineRulesChecks
                 (create, f.One(create, f.Let(0, own, new ComposedValue(type, [])), f.Call(1, fill, Dropped(6), null, new AddressValue(own), f.Arg(0, value)), new ManagedReturn(2, own))));
             check.Equal(expected, Lab.Found(folded, create) is not null, $"访问权限：经 ref 写成的局部隔着别的调用才用，{name}");
         }
+    }
+
+    /// <summary>结构体的构造函数不公开时，同一个值来自公开的工厂方法。</summary>
+    private static void Access_ValueFromFactory(Assertions check)
+    {
+        var f = new Lab();
+        var (icon, fields) = f.Struct("Icon", ("id", f.E.Int32), ("size", f.E.Int32));
+        var type = Env.Ref(icon);
+        var constructor = f.E.AddMethod(icon, ".ctor", MethodAttributes.Private | MethodAttributes.RTSpecialName, f.E.Void, ("id", f.E.Int32), ("size", f.E.Int32));
+        ManagedValue Self() => new ArgumentValue(-1, new ByRefRef(type), 64);
+        var written = f.One(constructor, new ManagedStore(1, f.Field(Self(), fields[0]), f.Arg(0, f.E.Int32)), new ManagedStore(2, f.Field(Self(), fields[1]), f.Arg(1, f.E.Int32)), new ManagedReturn(3, null));
+        var caller = f.Caller(type, ("a", f.E.Int32), ("b", f.E.Int32));
+        MethodRef? Proved(MethodAttributes access, bool swapped = false)
+        {
+            var create = f.E.AddMethod(icon, "Create", access | MethodAttributes.Static, type, ("size", f.E.Int32), ("id", f.E.Int32));
+            var wrapper = f.One(create, new ManagedReturn(1, new NewObjectValue(Env.Ref(constructor), [f.Arg(1, f.E.Int32), swapped ? f.Int(7) : f.Arg(0, f.E.Int32)]) { Transparent = true }));
+            MethodRecoveryResult? Summary(MethodRef m) => m.Method == constructor ? new(m, 0x100, written, []) : m.Method == create ? new(m, 0x100, wrapper, []) : null;
+            Recovery.Inlining.Program? Template(MethodRef m) => Summary(m)?.Body is { } body ? Recovery.Inlining.Program.Compile(body, f.E.Types) : null;
+            var summaries = new TemplateSummaries(f.E.Types, new InlineEvidence(f.E.Types, Env.Ref(caller), Summary));
+            var proved = summaries.Prove(type, [([Env.Ref(fields[0])], f.Arg(0, f.E.Int32)), ([Env.Ref(fields[1])], f.Arg(1, f.E.Int32))], Template);
+            return proved is { Factory: true } made && !(made.Arguments is [ArgumentValue { Index: 1 }, ArgumentValue { Index: 0 }]) ? null : proved?.Constructor;
+        }
+        check.True(Proved(MethodAttributes.Public) is { Method.Name: "Create" }, "访问权限：构造函数不公开时写成工厂方法的调用，实参按工厂方法的次序");
+        icon.Methods = [constructor];
+        check.True(Proved(MethodAttributes.Private) is { Method.Name: ".ctor" }, "访问权限：工厂方法也不公开时不用它");
+        icon.Methods = [constructor];
+        check.True(Proved(MethodAttributes.Public, swapped: true) is { Method.Name: ".ctor" }, "访问权限：工厂方法写的值不同时不用它");
+    }
+
+    /// <summary>引用类型的构造函数不公开时，调用方里的 newobj 是内联进来的工厂方法。</summary>
+    private static void Access_ObjectFromFactory(Assertions check)
+    {
+        var f = new Lab();
+        var style = f.Class("Style");
+        var type = Env.Ref(style);
+        var constructor = f.E.AddMethod(style, ".ctor", MethodAttributes.Private | MethodAttributes.RTSpecialName, f.E.Void, ("id", f.E.Int32));
+        var get = f.Method(style, "Get", type, ("id", f.E.Int32));
+        var caller = f.Caller(type, ("id", f.E.Int32));
+        bool Folded(ManagedValue passed)
+        {
+            var made = f.Local(1, type);
+            return Lab.Found(f.Fold(caller, f.One(caller, f.Let(0x10, made, new NewObjectValue(Env.Ref(constructor), [f.Arg(0, f.E.Int32)]) { Pending = Denied(0x10) }), new ManagedReturn(0x11, made)),
+                (get, f.One(get, f.Let(1, f.Local(5, type), new NewObjectValue(Env.Ref(constructor), [passed])), new ManagedReturn(2, f.Local(5, type))))), get) is not null;
+        }
+        check.True(Folded(f.Arg(0, f.E.Int32)), "访问权限：不公开的构造写成工厂方法的调用");
+        check.True(!Folded(f.Null(f.E.Int32)), "访问权限：工厂方法传给构造函数的实参不同时不折回");
     }
 
     /// <summary>启动时提前构造的类型没有初始化检查：折回它的实例方法不要求调用方有这次初始化。</summary>
@@ -263,6 +313,30 @@ internal static partial class InlineRulesChecks
                 (move, f.One(move, f.Let(1, f.Local(5, f.Object), f.Field(self, rect)), f.Call(2, place, null, null, f.Local(5, f.Object), f.Field(f.Arg(0, type), fields[0])), new ManagedReturn(3, null))));
             if (twins > 0) check.Equal(twins == 1, Lab.Found(result, move)?.Invocation.Arguments is [LocalValue or ComposedValue], twins == 1 ? "访问权限：结构体实参取调用方拼好的值" : "访问权限：两个结构体值都对得上，分不出传的是哪一个");
             else check.Equal(held, Lab.Found(result, move)?.Invocation.Arguments is [ArgumentValue { Index: 1 }], held ? "访问权限：结构体实参取调用方的整个值" : "访问权限：调用方只有一个字段的值时不折回");
+        }
+    }
+
+    /// <summary>属性把三个分量的值转成两个分量返回：调用方只用到这两个时才折回。</summary>
+    private static void Access_StructUsedByFields(Assertions check)
+    {
+        foreach (var third in new[] { false, true })
+        {
+            var f = new Lab();
+            var (space, from) = f.Open("Space", ("x", f.E.Int32), ("y", f.E.Int32), ("z", f.E.Int32));
+            var (plane, to) = f.Open("Plane", ("x", f.E.Int32), ("y", f.E.Int32));
+            var (enemy, pivot) = (f.Class("Enemy"), (FieldDef?)null);
+            pivot = f.E.AddField(enemy, "pivot", FieldAttributes.Private, f.Object);
+            var position = f.Method(f.Pool, "Position", Env.Ref(space), ("p", f.Object));
+            var take = f.Method(f.Pool, "Take", f.E.Void, ("a", f.E.Int32), ("b", f.E.Int32));
+            var current = f.Instance(enemy, "get_Current", Env.Ref(plane));
+            var self = new ArgumentValue(-1, Env.Ref(enemy), 64);
+            var (p, v) = (f.Local(1, f.Object), f.Local(2, Env.Ref(space)));
+            var template = f.One(current, f.Let(1, p, f.Field(self, pivot)), f.Call(2, position, v, null, p),
+                new ManagedReturn(3, new ComposedValue(Env.Ref(plane), [([Env.Ref(to[0])], f.Field(v, from[0])), ([Env.Ref(to[1])], f.Field(v, from[1]))])));
+            var caller = f.Caller(f.E.Void, ("e", Env.Ref(enemy)));
+            var result = f.Fold(caller, f.One(caller, f.Let(0x10, p, f.Field(f.Arg(0, Env.Ref(enemy)), pivot, 0x10)), f.Call(0x11, position, v, null, p), f.Call(0x12, f.Look, null, null),
+                f.Call(0x13, take, null, null, f.Field(v, from[0]), f.Field(v, from[third ? 2 : 1])), new ManagedReturn(0x14, null)), (current, template));
+            check.Equal(!third, Lab.Found(result, current) is not null, third ? "访问权限：还要用返回值里没有的分量时不折回" : "访问权限：结构体局部只要求用到的分量");
         }
     }
 
@@ -593,6 +667,27 @@ internal static partial class InlineRulesChecks
                 (hash, f.One(hash, [f.Let(1, own, f.Field(Self(numberRef), inside[0])), .. write, new ManagedReturn(3, own)])),
                 (whole, f.One(whole, f.Call(1, hash, own, new AddressValue(f.Field(Self(type), parts[0]))), new ManagedReturn(2, own))));
             check.Equal(!writes, Lab.Found(result, whole) is not null, writes ? "访问权限：被调方改写接收者时，改的是哪一份有区别" : "访问权限：被调方只读接收者时，字段与它的副本一样");
+        }
+    }
+
+    /// <summary>拼出来的值对上的是私有的那个构造函数，源码调用的是带检查的公开构造函数。</summary>
+    private static void Access_ConstructorBehindHiddenOne(Assertions check)
+    {
+        foreach (var same in new[] { true, false })
+        {
+            var f = new Lab();
+            var (stamp, fields) = f.Struct("Stamp", ("data", f.E.Int32));
+            var type = Env.Ref(stamp);
+            var raw = f.E.AddMethod(stamp, ".ctor", MethodAttributes.Private | MethodAttributes.RTSpecialName, f.E.Void, ("data", f.E.Int32));
+            var open = f.E.AddMethod(stamp, ".ctor", MethodAttributes.Public | MethodAttributes.RTSpecialName, f.E.Void, ("ticks", f.E.Int32), ("kind", f.E.Int32));
+            ManagedValue Data(ManagedValue ticks, ManagedValue kind) => new BinaryValue(BinOp.Or, ticks, new BinaryValue(BinOp.Shl, kind, f.Int(30), f.E.Int32, 32), f.E.Int32, 32);
+            ManagedStore Write(ulong at, ManagedValue value) => new(at, f.Field(new ArgumentValue(-1, new ByRefRef(type), 64), fields[0]), value);
+            var caller = f.Caller(type, ("t", f.E.Int32), ("k", f.E.Int32));
+            ManagedValue Passed(ManagedValue value) => new NewObjectValue(Env.Ref(raw), [value]) { Transparent = true, Pending = Denied(0x10) };
+            var result = f.Fold(caller, f.One(caller, f.Call(0x10, f.Look, null, null), new ManagedReturn(0x11, Passed(same ? Data(f.Arg(0, f.E.Int32), f.Arg(1, f.E.Int32)) : f.Arg(0, f.E.Int32)))),
+                (raw, f.One(raw, Write(1, f.Arg(0, f.E.Int32)), new ManagedReturn(2, null))), (open, f.One(open, f.Call(1, f.Look, null, null), Write(2, Data(f.Arg(0, f.E.Int32), f.Arg(1, f.E.Int32))), new ManagedReturn(3, null))));
+            var made = result.Body.Blocks.SelectMany(b => b.Statements).SelectMany(ManagedValues.Of).SelectMany(ManagedValues.Walk).OfType<NewObjectValue>().Select(n => n.Constructor.Method).Distinct().ToArray();
+            check.Equal(same, result.Holes.Count == 0 && made is [var only] && only == open, same ? "访问权限：私有构造函数的值写成公开的构造" : "访问权限：值不是公开构造函数写成的样子时不折回");
         }
     }
 

@@ -542,7 +542,13 @@ internal sealed partial class BodyBuilder
         {
             var arguments = construction.Arguments.Select((value, i) => value is AddressValue ? value
                 : Coerce(value, construction.Constructor.Concrete(construction.Constructor.Method.Parameters[i].Type), address)).ToArray();
-            return new NewObjectValue(construction.Constructor, arguments) { Transparent = true, ProofBody = construction.Body };
+            if (!construction.Factory) return new NewObjectValue(construction.Constructor, arguments) { Transparent = true, ProofBody = construction.Body };
+            if (CanEmitBefore(arguments))
+            {
+                var made = NewLocal(structure);
+                currentOutput!.Add(construction.Call(address, arguments, made));
+                return made;
+            }
         }
         if (StructUpdate(structure, leaves, address) is { } updated) return updated;
         if (leaves.All(l => l.Path.Count == 1)) return StructInitializer(structure, leaves, address);

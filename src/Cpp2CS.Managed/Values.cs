@@ -27,6 +27,8 @@ public sealed record NewObjectValue(MethodRef Constructor, IReadOnlyList<Managed
     public bool Transparent { get; init; }
     /// <summary>联合执行或语义摘要实际采用的方法体。原生调用的本地副本和源码重组没有这份证明。</summary>
     internal ManagedBody? ProofBody { get; init; }
+    /// <summary>构造函数对调用方不可访问、等待内联的逆找出包着它的工厂方法；只在恢复过程中出现。</summary>
+    public PendingAccess? Pending { get; init; }
 }
 public enum DelegateBinding { Static, ClosedInstance, VirtualInstance }
 /// <summary>方法身份只来自直接 Method 符号；不表示虚表选择、开放绑定或方法身份的 φ。</summary>

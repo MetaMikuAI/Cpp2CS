@@ -4,8 +4,14 @@ using Cpp2CS.Ir;
 
 namespace Cpp2CS.Recovery.Inlining;
 
-/// <summary>已证明的值类型构造；实参的 IL 类型转换由下降完成。</summary>
-internal sealed record ValueConstruction(MethodRef Constructor, IReadOnlyList<ManagedValue> Arguments, ManagedBody Body);
+/// <summary>已证明的值类型构造；实参的 IL 类型转换由下降完成。Constructor 也可以是返回这个值的静态工厂方法（<see cref="Factory"/>），写成一次调用。</summary>
+internal sealed record ValueConstruction(MethodRef Constructor, IReadOnlyList<ManagedValue> Arguments, ManagedBody Body)
+{
+    public bool Factory => Constructor.Method.IsStatic;
+    /// <summary>工厂方法的调用；result 是承接返回值的局部。</summary>
+    public ManagedCall Call(ulong address, IReadOnlyList<ManagedValue> arguments, LocalValue result) =>
+        new(address, new ManagedInvocation(Constructor, null, arguments, false), result) { Inlined = true, ProofBody = Body };
+}
 
 /// <summary>
 /// 模板的语义摘要：模板从入口单独执行到底（形参为未知量）得到的各条路径：路径条件、事件、写入、返回值。
@@ -17,7 +23,8 @@ internal sealed class TemplateSummaries(ManagedTypes types, InlineEvidence evide
 
     private sealed record Run(TermTable Terms, Interpreter Interpreter, Term[] Formals, List<PathSummary> Paths, Term? Constructed);
 
-    private Run? Execute(Program program, bool construct)
+    /// <param name="templates">给出时，从内联代码证明出的调用与构造按模板展开，不算事件。</param>
+    private Run? Execute(Program program, bool construct, Func<MethodRef, Program?>? templates = null)
     {
         var method = program.Method;
         var definition = method.Method;
@@ -54,6 +61,13 @@ internal sealed class TemplateSummaries(ManagedTypes types, InlineEvidence evide
                         stack.Push((child, phi.Add(literal), [.. events]));
                     }
                     break;
+                }
+                if (stop is { Kind: StopKind.Event, Event: { Inlined: true, Virtual: false, Identity: MethodRef inlined } nested } && state.Frames.Count < Program.UnfoldDepth
+                    && templates?.Invoke(inlined) is { Body.Regions.Count: 0 } template)
+                {
+                    if (nested.Kind == EventKind.Construct) interpreter.BeginConstruct(state, template, nested);
+                    else interpreter.Unfold(state, template, nested, null);
+                    continue;
                 }
                 if (stop.Kind == StopKind.Event)
                 {
@@ -154,7 +168,7 @@ internal sealed class TemplateSummaries(ManagedTypes types, InlineEvidence evide
     /// <summary>值类型构造的摘要：新值各叶子的内容（常量、形参或其叶子、经 ref 形参的读取）。</summary>
     private sealed record ValueConstructor(MethodRef Method, ManagedBody Body, Term[] Leaves, Leaf[] Shape, Interpreter Interpreter);
 
-    private readonly Dictionary<DefinitionRef, ValueConstructor[]> valueConstructors = [];
+    private readonly Dictionary<(DefinitionRef, bool Factories), ValueConstructor[]> valueConstructors = [];
 
     private static int? FormalIndex(Term atom) => atom.IsAtom(AtomKind.Formal) ? atom.Key switch
     {
@@ -163,19 +177,22 @@ internal sealed class TemplateSummaries(ManagedTypes types, InlineEvidence evide
         _ => null,
     } : null;
 
-    /// <summary>构造函数只写新值、没有事件也不抛出，且新值每片叶子都是常量、形参（的叶子）或经 ref 形参的读取。</summary>
-    private ValueConstructor[] ValueConstructors(DefinitionRef structure, Func<MethodRef, Program?> templates)
+    /// <summary>
+    /// 构造函数（factories 时为声明类型上返回本类型的静态方法）只写新值、没有事件也不抛出，且新值每片叶子都是常量、形参（的叶子）或经 ref 形参的读取。
+    /// </summary>
+    private ValueConstructor[] ValueConstructors(DefinitionRef structure, Func<MethodRef, Program?> templates, bool factories = false)
     {
-        if (valueConstructors.TryGetValue(structure, out var known)) return known;
+        if (valueConstructors.TryGetValue((structure, factories), out var known)) return known;
         var found = new List<ValueConstructor>();
-        foreach (var definition in structure.Definition.Methods.Where(m => m.Name == ".ctor" && !m.IsStatic && m.GenericParameters.Count == 0))
+        foreach (var definition in structure.Definition.Methods.Where(m => m.GenericParameters.Count == 0
+            && (factories ? m.IsStatic && m.Name != ".cctor" && m.ReturnType.Substitute(structure.Arguments, []).Equals(structure) : m.Name == ".ctor" && !m.IsStatic)))
         {
             var method = new MethodRef(definition, structure.Arguments, []);
-            if (templates(method) is not { } program || program.Body.Regions.Count > 0 || Execute(program, true) is not { } run) continue;
-            if (run.Paths is not [{ End.Kind: StopKind.Return, Events.Count: 0 } only] || run.Constructed is not { } cell) continue;
+            if (templates(method) is not { } program || program.Body.Regions.Count > 0 || Execute(program, !factories, factories ? templates : null) is not { } run) continue;
+            if (run.Paths is not [{ End.Kind: StopKind.Return, Events.Count: 0 } only]) continue;
             var interpreter = run.Interpreter;
             if (only.State.Writes.Any(w => !TermTable.Immutable(w.Location) && !interpreter.Private(only.State, w.Location))) continue;
-            if (interpreter.ReadValue(only.State, cell.Location, structure, true) is not { } content) continue;
+            if ((factories ? only.End.Value : run.Constructed is { } cell ? interpreter.ReadValue(only.State, cell.Location, structure, true) : null) is not { } content) continue;
             var leaves = content.Kind == TermKind.Tuple ? content.Args : [content];
             bool Simple(Term leaf) => leaf.IsConstant || FormalIndex(leaf) is not null
                 || leaf.Kind == TermKind.Read && leaf.Location.Root == RootKind.Reference && leaf.Location.Args[0].Key is int k && k >= 0
@@ -183,22 +200,37 @@ internal sealed class TemplateSummaries(ManagedTypes types, InlineEvidence evide
             if (!leaves.Where((_, i) => !run.Terms.IsView(structure, i)).All(Simple)) continue;
             found.Add(new ValueConstructor(method, program.Body, leaves.ToArray(), interpreter.Leaves(structure), interpreter));
         }
-        return valueConstructors[structure] = found.ToArray();
+        return valueConstructors[(structure, factories)] = found.ToArray();
     }
 
     public bool CanConstructValue(DefinitionRef structure, Func<MethodRef, Program?> templates) => ValueConstructors(structure, templates).Length > 0;
+
+    /// <summary>
+    /// 给定的值对应的构造。调用方能调用的构造函数优先；对得上的构造函数都不可访问时，源码只能经可访问的静态工厂方法得到这个值；
+    /// 两者都没有时仍给出不可访问的构造函数，由写出后的校验判定。
+    /// </summary>
+    public ValueConstruction? Prove(DefinitionRef structure, IReadOnlyList<(IReadOnlyList<FieldRef> Path, ManagedValue Value)> leaves, Func<MethodRef, Program?> templates)
+    {
+        bool Callable(ValueConstruction construction) => evidence.CallFailure(construction.Constructor, null, null) is null;
+        ValueConstruction? hidden = null;
+        foreach (var constructed in Matching(structure, leaves, ValueConstructors(structure, templates)))
+            if (Callable(constructed)) return constructed;
+            else hidden ??= constructed;
+        return hidden is null ? null : Matching(structure, leaves, ValueConstructors(structure, templates, factories: true)).FirstOrDefault(Callable) ?? hidden;
+    }
 
     /// <summary>
     /// 以构造函数的摘要证明给定的值：给定的（路径，值）展开到新值的每片叶子（结构体值按字段取下去，缺的叶子为零），
     /// 常量叶子相等；形参叶子绑定为对应的值，结构体形参的各叶子须取自同一个值；经 ref 形参读取的叶子须取自同一个位置，形参绑定为它的地址。
     /// 每个形参都要绑定，各处一致。
     /// </summary>
-    public ValueConstruction? Prove(DefinitionRef structure, IReadOnlyList<(IReadOnlyList<FieldRef> Path, ManagedValue Value)> leaves, Func<MethodRef, Program?> templates)
+    private IEnumerable<ValueConstruction> Matching(DefinitionRef structure, IReadOnlyList<(IReadOnlyList<FieldRef> Path, ManagedValue Value)> leaves, ValueConstructor[] candidates)
     {
-        foreach (var candidate in ValueConstructors(structure, templates))
+        // 各候选都是同一个类型的，叶子的划分相同。
+        if (candidates.Length == 0 || leaves.Any(l => !candidates[0].Shape.Any(s => Prefix(l.Path, s.Path.Fields)))) yield break;
+        foreach (var candidate in candidates)
         {
             var parameters = candidate.Method.Method.Parameters;
-            if (leaves.Any(l => !candidate.Shape.Any(s => Prefix(l.Path, s.Path.Fields)))) continue;
             var binding = new ManagedValue?[parameters.Count];
             var valid = true;
             for (var i = 0; i < candidate.Leaves.Length && valid; i++)
@@ -225,10 +257,8 @@ internal sealed class TemplateSummaries(ManagedTypes types, InlineEvidence evide
                 }
                 else valid = false;
             }
-            if (!valid || binding.Any(b => b is null)) continue;
-            return new ValueConstruction(candidate.Method, binding!, candidate.Body);
+            if (valid && binding.All(b => b is not null)) yield return new ValueConstruction(candidate.Method, binding!, candidate.Body);
         }
-        return null;
     }
 
     private static ulong Mask(int width) => width >= 64 ? ulong.MaxValue : (1UL << width) - 1;
