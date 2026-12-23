@@ -124,8 +124,37 @@ public static class ExprMap
         _ => [],
     };
 
-    /// <summary>先序枚举所有子节点（含自身）。</summary>
+    [ThreadStatic] private static List<Expr>? walked;
+    [ThreadStatic] private static Stack<Expr>? walking;
+
+    /// <summary>先序枚举所有子节点（含自身）。式子不可变，多数只有几个节点，一次取全；太大的才边走边给。</summary>
     public static IEnumerable<Expr> Walk(Expr expr)
+    {
+        if (expr is Use or Const or Symbol or FrameAddress or Unknown) return [expr];
+        var (nodes, stack) = (walked ??= [], walking ??= new());
+        nodes.Clear();
+        stack.Clear();
+        stack.Push(expr);
+        while (stack.TryPop(out var e))
+        {
+            if (nodes.Count == 512) return WalkLazily(expr);
+            nodes.Add(e);
+            switch (e)
+            {
+                case Use or Const or Symbol or FrameAddress or Unknown: break;
+                case Binary b: stack.Push(b.Left); stack.Push(b.Right); break;
+                case Load l: stack.Push(l.Address); break;
+                case Convert c: stack.Push(c.Operand); break;
+                case Compare c: stack.Push(c.Left); stack.Push(c.Right); break;
+                case Insert i: stack.Push(i.Base); stack.Push(i.Value); break;
+                case Extract x: stack.Push(x.Operand); break;
+                default: foreach (var child in Children(e)) stack.Push(child); break;
+            }
+        }
+        return nodes.ToArray();
+    }
+
+    private static IEnumerable<Expr> WalkLazily(Expr expr)
     {
         var stack = new Stack<Expr>();
         stack.Push(expr);

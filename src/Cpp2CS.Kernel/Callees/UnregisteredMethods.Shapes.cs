@@ -67,7 +67,7 @@ public static partial class UnregisteredInference
 
         private void IndexRegistered()
         {
-            normalizedShapes = new(facts, new FunctionLifter(facts));
+            normalizedShapes = new(facts);
             registeredByReferences = [];
             registeredByReach = [];
             foreach (var candidate in facts.Code.Functions)
@@ -92,7 +92,6 @@ public static partial class UnregisteredInference
         /// </summary>
         private (MethodRef Method, ulong Entry)? NormalizedCopy(CodeFunction function)
         {
-            if (normalizedShapes is null) IndexRegistered();
             // 返回位置按候选的签名取：两边都按它求形状。
             var same = (registeredByReferences!.GetValueOrDefault(References(function.Start)) ?? []).Where(entry => Returned(entry) is { } returned
                 && normalizedShapes!.Of(function.Start, returned) is { } shape && normalizedShapes.Of(entry, returned) == shape).ToArray();

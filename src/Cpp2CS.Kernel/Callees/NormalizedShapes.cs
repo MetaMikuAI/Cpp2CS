@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Cpp2CS.Contracts;
 using Cpp2CS.Facts;
 using Cpp2CS.Idioms;
@@ -13,21 +14,23 @@ namespace Cpp2CS.Kernel.Callees;
 /// 不计没有人读的寄存器保存，以及不带信息的隐藏 MethodInfo 实参。其余的常量、偏移、类型、字段、调用目标、泛型实例与返回值都保留。
 /// 返回值写在哪些寄存器里由签名给出，机器码本身看不出来，因此按给定的返回位置求形状：漏掉它时，只差返回值的两个方法（如相等与不等）会同形。
 /// </summary>
-internal sealed class NormalizedShapes(BaseFacts facts, FunctionLifter lifter)
+/// <remarks>可以几个线程一起用：提升器与改写器每个线程一套，求得的形状共用。</remarks>
+internal sealed class NormalizedShapes(BaseFacts facts)
 {
-    private readonly IdiomRewriter rewriter = Rewriter(facts);
+    private readonly ThreadLocal<(FunctionLifter Lifter, IdiomRewriter Rewriter)> workers = new(() => (new(facts), Rewriter(facts)));
+    private FunctionLifter Lifter => workers.Value.Lifter;
 
     /// <summary>求形状用的改写器：副本的入口没有登记签名，两边都不做要靠签名的改写。</summary>
     internal static IdiomRewriter Rewriter(BaseFacts facts) => new(facts) { WithoutSignatures = true };
 
-    private readonly Dictionary<(ulong Entry, string Returned), string?> known = [];
-    private readonly Dictionary<(ulong Entry, string Expanded, string Returned), MachineFunction?> expansions = [];
+    private readonly ConcurrentDictionary<(ulong Entry, string Returned), string?> known = [];
+    private readonly ConcurrentDictionary<(ulong Entry, string Expanded, string Returned), MachineFunction?> expansions = [];
 
     public string? Of(ulong entry, IReadOnlyList<(Storage Register, int Width, int Offset)> returned)
     {
         var key = (entry, string.Join(',', returned));
         if (known.TryGetValue(key, out var shape)) return shape;
-        if (Normalized(entry, returned) is { } function) shape = Render(function, Arguments(), Hidden(lifter));
+        if (Normalized(entry, returned) is { } function) shape = Render(function, Arguments(), Hidden(Lifter));
         return known[key] = shape;
     }
 
@@ -53,13 +56,13 @@ internal sealed class NormalizedShapes(BaseFacts facts, FunctionLifter lifter)
     {
         if (call.Target is not Const target) return null;
         if (Callees(target.Value) is { Length: > 0 } methods ? methods.Any(m => m is null || facts.Abi.Machine(m, out _) is not { StackSize: 0 })
-            : call.Op is null && (lifter.Calls as FactsCallModel)?.Signature(target.Value) is null) return null;
+            : call.Op is null && (Lifter.Calls as FactsCallModel)?.Signature(target.Value) is null) return null;
         var widths = FloatWidths(call, results: false);
         var first = call.Arguments.Length - call.Sources.Length;
         return WithoutMethodInfo(call with
         {
             Arguments = [.. call.Arguments.Select((a, i) => i >= first && widths.TryGetValue(call.Sources[i - first], out var width) ? Fold.Convert(ConvKind.Truncate, a, width) : a)],
-        }, Hidden(lifter), implied: true);
+        }, Hidden(Lifter), implied: true);
     }
 
     /// <summary>目标地址上的托管方法，或以它为原生实现的内部调用；不是方法的登记入口为 null。</summary>
@@ -85,8 +88,8 @@ internal sealed class NormalizedShapes(BaseFacts facts, FunctionLifter lifter)
 
     private MachineFunction? Normalized(ulong entry, IReadOnlyList<(Storage Register, int Width, int Offset)> returned, Func<ulong, bool>? expanded = null)
     {
-        var lifted = lifter.Lift(entry, null, [.. returned.Select(r => new ReturnPiece(r.Offset, new Read(r.Register, r.Width)))], simplify: true, lifter.PromoteFrameSlots, expanded: expanded);
-        return lifted.Succeeded && rewriter.Run(lifted.Function) is { Errors.Count: 0 } ? lifted.Function : null;
+        var lifted = Lifter.Lift(entry, null, [.. returned.Select(r => new ReturnPiece(r.Offset, new Read(r.Register, r.Width)))], simplify: true, Lifter.PromoteFrameSlots, expanded: expanded);
+        return lifted.Succeeded && workers.Value.Rewriter.Run(lifted.Function) is { Errors.Count: 0 } ? lifted.Function : null;
     }
 
     private Storage[] Arguments()

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Cpp2CS.Idioms;
 using Cpp2CS.Ir;
 using Cpp2CS.Machine.Lifting;
@@ -26,7 +27,7 @@ public static partial class UnregisteredInference
     private sealed partial class Builder(BaseFacts facts, Action<string>? log)
     {
         private readonly IManagedAbi abi = facts.Abi;
-        private readonly Dictionary<MethodRef, AbiSignature?> signatures = [];
+        private readonly ConcurrentDictionary<MethodRef, AbiSignature?> signatures = [];
         private readonly Dictionary<ulong, HashSet<ulong>> guards = [];
         private readonly Dictionary<ulong, HashSet<ulong>> guardBranches = [];
         private readonly Dictionary<ulong, bool> addressProofs = [];
@@ -34,9 +35,7 @@ public static partial class UnregisteredInference
         private AbiSignature? Signature(MethodRef method)
         {
             // 开放参数的相等性只包含名称和槽位，不包含调用者的约束；不能跨调用者复用分类。
-            if (!IsClosed(method)) return ClassifyInstance(method, abi);
-            if (!signatures.TryGetValue(method, out var result)) signatures[method] = result = ClassifyInstance(method, abi);
-            return result;
+            return IsClosed(method) ? signatures.GetOrAdd(method, m => ClassifyInstance(m, abi)) : ClassifyInstance(method, abi);
         }
 
         public UnregisteredMethods Run()
@@ -52,7 +51,9 @@ public static partial class UnregisteredInference
             var conflicts = new List<string>();
             var abiProblems = new List<string>();
             var contradictions = new List<string>();
-            foreach (var group in sites.GroupBy(s => s.Reference.Target).OrderBy(g => g.Key))
+            var groups = sites.GroupBy(s => s.Reference.Target).OrderBy(g => g.Key).ToArray();
+            var copies = Copies(groups, functions, shapes);
+            foreach (var (group, copy) in groups.Zip(copies))
             {
                 var observations = group.ToArray();
                 var positive = observations.SelectMany(s => s.Positive).Distinct().ToArray();
@@ -66,9 +67,9 @@ public static partial class UnregisteredInference
                 // IL2CPP 在调用方的翻译单元生成的 inline 副本：非泛型方法不传 MethodInfo，没有见证。
                 // 机器码（含引用的数据）与唯一一个注册的非泛型定义同形时，它就是这个方法的副本。
                 // 它的身份只由方法体决定，个别调用方分析不完整不影响结论。
-                var copied = definitions.Length == 0 ? UniqueCopy(functions[group.Key], shapes) : null;
+                var copied = copy.Unique;
                 // 机器码不同时再比归一后的形状：副本不转传 MethodInfo，寄存器分配与初始化守卫也可以不同。
-                var normalized = definitions.Length == 0 && copied is null ? NormalizedCopy(functions[group.Key]) : null;
+                var normalized = copy.Normalized;
                 copied ??= normalized?.Method;
                 if (copied is not null)
                 {
@@ -116,6 +117,21 @@ public static partial class UnregisteredInference
             return result;
         }
 
+        /// <summary>没有见证的函数各是哪个登记方法的副本。求归一形状很慢，而各个函数互不相干，一起算。</summary>
+        private (MethodRef? Unique, (MethodRef Method, ulong Entry)? Normalized)[] Copies(IGrouping<ulong, Observation>[] groups, Dictionary<ulong, CodeFunction> functions,
+            Dictionary<string, List<RegisteredShape>> shapes)
+        {
+            var copies = new (MethodRef? Unique, (MethodRef Method, ulong Entry)? Normalized)[groups.Length];
+            var remaining = new List<int>();
+            for (var i = 0; i < groups.Length; i++)
+                if (groups[i].Any(s => s.Positive.Count > 0)) continue;
+                else if ((copies[i].Unique = UniqueCopy(functions[groups[i].Key], shapes)) is null) remaining.Add(i);
+            if (remaining.Count == 0) return copies;
+            IndexRegistered();
+            Parallel.ForEach(Partitioner.Create(remaining, EnumerablePartitionerOptions.NoBuffering), i => copies[i].Normalized = NormalizedCopy(functions[groups[i].Key]));
+            return copies;
+        }
+
         private MethodRef? UniqueCopy(CodeFunction function, Dictionary<string, List<RegisteredShape>> shapes) =>
             facts.ShapeEvidence.TryBuildKey(function, out _) is { } key
             && shapes.TryGetValue(key.Hash, out var bucket) && bucket.Select(m => m.Method).Distinct().ToArray() is [var only]
@@ -127,20 +143,23 @@ public static partial class UnregisteredInference
 
         private void Observe(Observation[] sites)
         {
-            var lifter = new FunctionLifter(facts);
-            var rewriter = new IdiomRewriter(facts);
-            foreach (var group in sites.GroupBy(s => s.Caller))
+            // 每个调用者各自提升、改写，互不相干；每个线程用自己的一套，结果按原来的次序合并。
+            var groups = sites.GroupBy(s => s.Caller).ToArray();
+            var results = new (HashSet<ulong> Guards, HashSet<ulong> Branches, string? Error)[groups.Length];
+            using var workers = new ThreadLocal<(FunctionLifter Lifter, IdiomRewriter Rewriter)>(() => (new(facts), new(facts)));
+            Parallel.ForEach(Partitioner.Create(Enumerable.Range(0, groups.Length), EnumerablePartitionerOptions.NoBuffering), index =>
             {
+                var group = groups[index];
+                var (lifter, rewriter) = workers.Value;
                 var lifted = lifter.Lift(group.Key);
                 var rewritten = lifted.Succeeded ? rewriter.Run(lifted.Function) : null;
                 if (!lifted.Succeeded || rewritten!.Errors.Count > 0)
                 {
                     foreach (var site in group) site.Failed = true;
-                    analysisErrors.Add($"0x{group.Key:x}: {string.Join(';', lifted.Errors.Concat(rewritten?.Errors ?? []))}");
-                    continue;
+                    results[index].Error = $"0x{group.Key:x}: {string.Join(';', lifted.Errors.Concat(rewritten?.Errors ?? []))}";
+                    return;
                 }
-                guards[group.Key] = rewritten.Guards;
-                guardBranches[group.Key] = rewritten.MetadataGuardBranches;
+                results[index] = (rewritten.Guards, rewritten.MetadataGuardBranches, null);
                 var statements = lifted.Function.Blocks.SelectMany(b => b.Statements).ToArray();
                 var definitions = statements.OfType<Define>().Concat(lifted.Function.Dead.Select(d => d.Define))
                     .GroupBy(d => d.Target).ToDictionary(g => g.Key, g => g.First().Value);
@@ -154,8 +173,11 @@ public static partial class UnregisteredInference
                     if (matches.Length == 0) continue;
                     ObserveSite(matches, definitions, phis, method => Signature(method)?.MethodInfo?.Register, site.Symbols, site.Positive);
                 }
-            }
-            log?.Invoke($"未注册定义 A 普查完成：{sites.Select(s => s.Caller).Distinct().Count()} 调用者");
+            });
+            foreach (var (group, result) in groups.Zip(results))
+                if (result.Error is { } error) analysisErrors.Add(error);
+                else (guards[group.Key], guardBranches[group.Key]) = (result.Guards, result.Branches);
+            log?.Invoke($"未注册定义 A 普查完成：{groups.Length} 调用者");
         }
     }
 

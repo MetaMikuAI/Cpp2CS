@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Reflection;
 
 namespace Cpp2CS.Facts;
@@ -15,8 +16,8 @@ public sealed class FieldLayouts : ITypeLayouts
     private readonly ProgramModel model;
     private readonly RuntimeStructLayout runtimeLayout;
     private readonly object gate = new();
-    private readonly Dictionary<(DefinitionRef Type, string Binding), TypeLayout> cache = new();
-    private readonly Dictionary<(DefinitionRef Type, string Binding), TypeLayout> computed = new();
+    private readonly ConcurrentDictionary<(DefinitionRef Type, string Binding), TypeLayout> cache = new();
+    private readonly ConcurrentDictionary<(DefinitionRef Type, string Binding), TypeLayout> computed = new();
     private readonly HashSet<(DefinitionRef Type, string Binding)> active = new();
     /// <summary>实例部分已排好、静态部分尚在计算的布局：类型以自身值类型作静态字段时（如 Vector2.zeroVector）由此取大小。</summary>
     private readonly Dictionary<((DefinitionRef Type, string Binding), bool), TypeLayout> provisional = new();
@@ -35,7 +36,8 @@ public sealed class FieldLayouts : ITypeLayouts
 
     private TypeLayout? Layout(DefinitionRef type, bool preferMetadata)
     {
-        // 递归构建中的临时布局只对持锁线程可见，完成后共享缓存。
+        // 缓存里都是完成的布局，查到就用；递归构建中的临时布局只对持锁线程可见。
+        if ((preferMetadata ? cache : computed).TryGetValue((type, NativeBindings.Key(type)), out var known)) return known;
         lock (gate) return LayoutCore(type, preferMetadata);
     }
 

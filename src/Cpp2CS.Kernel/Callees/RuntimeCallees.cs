@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Cpp2CS.Facts;
 
 namespace Cpp2CS.Kernel.Callees;
@@ -11,7 +12,7 @@ internal sealed class RuntimeCallees(BaseFacts facts)
     /// <summary>展开的函数大小上限，字节。</summary>
     internal const int MaxSize = 1024;
 
-    private readonly Dictionary<ulong, bool> expandable = [];
+    private readonly ConcurrentDictionary<ulong, bool> expandable = [];
 
     public bool Expandable(ulong target)
     {
