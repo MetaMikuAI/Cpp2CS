@@ -581,10 +581,10 @@ internal static partial class InlineRulesChecks
         check.True(CallTo(peeked, peek) is not null, "交出前写好的局部：模板只经引用读内容时照常折回");
     }
 
-    /// <summary>交出时的内容由谁写：模板自己写的不提前写，模板交出之后才写的照常提前写；两个形参是同一个局部时只写一次；不知道之前有没有交出时不提前写。</summary>
+    /// <summary>交出时的内容由谁写：模板自己写的不提前写，模板交出之后才写的照常提前写；两个形参是同一个局部时只写一次；之前可能交出过时不提前写。</summary>
     private static void Local_WrittenByTemplate(Assertions check)
     {
-        void Case(string name, int? written, Func<ManagedValue, ManagedStatement[]> middle, Func<ManagedValue, ManagedStatement[]>? last = null, bool twice = false, bool caught = false, bool asks = true, int kept = 1)
+        void Case(string name, int? written, Func<ManagedValue, ManagedStatement[]> middle, Func<ManagedValue, ManagedStatement[]>? last = null, bool twice = false, ulong saved = 0, bool asks = true, int kept = 1)
         {
             var e = CreateEnv();
             var reference = new ByRefRef(e.Int32);
@@ -600,8 +600,11 @@ internal static partial class InlineRulesChecks
             ManagedValue[] Both(ManagedValue one) => twice ? [one, one] : [one];
             var place = new IndirectValue(new ArgumentValue(0, reference, 64), e.Int32, 32);
             ManagedStatement[] region = [.. asks ? [Call(0x10, ready)] : Array.Empty<ManagedStatement>(), .. middle(local), Call(0x12, secret, Both(new AddressValue(local))) with { Pending = Denied(0x12) }, .. last?.Invoke(local) ?? [], new ManagedReturn(0x14, local)];
-            var body = !caught ? Body(Env.Ref(caller), [new ManagedAssignment(8, local, new ArgumentValue(0, e.Int32, 32)), .. region])
-                : new ManagedBody(Env.Ref(caller), [new(0, [new ManagedAssignment(8, local, new ArgumentValue(0, e.Int32, 32)), new ManagedJump(9, new(1, []))]), new(1, [Call(9, save, new AddressValue(local)), new ManagedReturn(10, local)]), new(0x10, region)])
+            // saved 指出地址在哪个块里交出过；0x30 是到不了处理块的块。
+            ManagedStatement[] Saved(ulong block) => saved == block + 1 ? [Call(9, save, new AddressValue(local))] : [];
+            var body = saved == 0 ? Body(Env.Ref(caller), [new ManagedAssignment(8, local, new ArgumentValue(0, e.Int32, 32)), .. region])
+                : new ManagedBody(Env.Ref(caller), [new(0, [new ManagedAssignment(8, local, new ArgumentValue(0, e.Int32, 32)), .. Saved(0), new ManagedJump(9, new(1, []))]), new(1, [Call(9, ready), .. Saved(1), new ManagedReturn(10, local)]), new(0x10, region),
+                    new(0x30, [.. Saved(0x30), new ManagedReturn(0x31, local)])])
                     { Regions = [new ManagedRegion([1], 0x10, [0x10], Env.Local(4, Env.Ref(e.Obj)), ManagedRegionKind.Catch)] };
             ManagedValue second = new ArgumentValue(twice ? 1 : 0, reference, 64);
             var folded = Fold(e, caller, body, (Env.Ref(use), Body(Env.Ref(use), [.. asks ? [Call(1, ready)] : Array.Empty<ManagedStatement>(), .. written is null ? middle(place) : [], Call(2, secret, twice ? [new ArgumentValue(0, reference, 64), second] : [second]), .. last?.Invoke(place) ?? [], new ManagedReturn(3, null)])));
@@ -620,24 +623,33 @@ internal static partial class InlineRulesChecks
         Case("模板自己写成常量再交出", null, Five);
         Case("模板在交出之后才写", 5, Five, place => [Put(place, Number(place, 0))]);
         Case("两个形参是同一个局部", 5, Five, twice: true);
-        Case("处理块里不知道之前有没有交出过", 5, Five, caught: true, kept: 0);
+        Case("到达处理块之前在 try 里交出过", 5, Five, saved: 1 + 1, kept: 0);
+        Case("进入 try 之前交出过", 5, Five, saved: 0 + 1, kept: 0);
+        Case("只在到不了处理块的地方交出", 5, Five, saved: 0x30 + 1);
 
-        // 处理块可达的每个程序点都不知道，包括块中间和与正常路径合流之后。
+        // 处理块可达的每个程序点都知道 try 里可能交出过哪些地址，包括块中间和与正常路径合流之后；之后才交出的不算。
         var env = CreateEnv();
         var run = env.AddMethod(env.AddType(env.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class), "Run", MethodAttributes.Public | MethodAttributes.Static, env.Void);
-        ManagedStatement Set(ulong at) => new ManagedAssignment(at, Env.Local(1, env.Int32), new ConstantValue(at, env.Int32, 32));
+        var keep = env.AddMethod(run.Owner, "Keep", MethodAttributes.Public | MethodAttributes.Static, env.Void, ("a", new ByRefRef(env.Int32)));
+        ManagedStatement Hand(ulong at, int local) => new ManagedCall(at, new ManagedInvocation(Env.Ref(keep), null, [new AddressValue(Env.Local(local, env.Int32))], false), null);
         ManagedStatement To(ulong target) => new ManagedJump(target, new(target, []));
         foreach (var (handler, merge) in new (ulong, ulong)[] { (0x20, 0x30), (0x30, 0x20) })
         {
-            var merged = new ManagedBody(Env.Ref(run), [new(0, [Set(1), To(0x10)]), new(0x10, [Set(2), To(merge)]), new(handler, [Set(3), To(merge)]), new(merge, [Set(4), new ManagedReturn(5, null)])])
+            var merged = new ManagedBody(Env.Ref(run), [new(0, [Hand(1, 1), To(0x10)]), new(0x10, [Hand(2, 2), To(merge)]), new(handler, [Hand(3, 3), To(merge)]), new(merge, [Hand(4, 5), new ManagedReturn(5, null)])])
                 { Regions = [new ManagedRegion([0x10], handler, [handler], Env.Local(4, Env.Ref(env.Obj)), ManagedRegionKind.Catch)] };
             var facts = new EntryFacts(Cpp2CS.Recovery.Inlining.Program.Compile(merged, env.Types));
-            check.True((facts.At(0, 0).Detached, facts.At(0x10, 1).Detached, facts.At(handler, 0).Detached, facts.At(handler, 1).Detached, facts.At(merge, 0).Detached, facts.At(merge, 1).Detached)
-                == (false, false, true, true, true, true), $"入口事实：处理块可达之后不知道之前交出过哪些地址（合流块在{(merge > handler ? "后" : "前")}）");
+            string At(ulong block, int index) => facts.At(block, index) is var state && state.Detached ? "?" : string.Join(",", new[] { 1, 2, 3, 5 }.Where(v => state.Escaped.Contains(Env.Local(v, env.Int32).Variable)));
+            check.Equal("|1|1,2|1,2|1,2,3|1,2,3|1,2,3,5", string.Join("|", At(0, 0), At(0x10, 0), At(0x10, 1), At(handler, 0), At(handler, 1), At(merge, 0), At(merge, 1)), $"入口事实：处理块入口知道之前可能交出过哪些地址（合流块在{(merge > handler ? "后" : "前")}）");
         }
+        // 外层处理块往回找时要经过内层处理块和它的 try；边上的复制也会交出地址。
+        var alias = Env.Local(6, new ByRefRef(env.Int32));
+        var nested = new ManagedBody(Env.Ref(run), [new(0, [To(0x10)]), new(0x10, [Hand(1, 1), new ManagedJump(2, new(0x40, [new(alias, new AddressValue(Env.Local(2, env.Int32)))]))]), new(0x20, [Hand(3, 3), To(0x40)]), new(0x30, [Hand(4, 5), To(0x40)]), new(0x40, [new ManagedReturn(5, null)])])
+            { Regions = [new ManagedRegion([0x10], 0x20, [0x20], Env.Local(4, Env.Ref(env.Obj)), ManagedRegionKind.Catch), new ManagedRegion([0x20], 0x30, [0x30], Env.Local(7, Env.Ref(env.Obj)), ManagedRegionKind.Catch)] };
+        var outer = new EntryFacts(Cpp2CS.Recovery.Inlining.Program.Compile(nested, env.Types)).At(0x30, 0);
+        check.Equal("1,2,3", string.Join(",", new[] { 1, 2, 3, 5 }.Where(v => outer.Escaped.Contains(Env.Local(v, env.Int32).Variable))), "入口事实：外层处理块入口算上内层处理块和它的 try 里交出的地址，包括边上的复制");
         // 合流不依赖先处理哪一边。
         var (known, unknown) = (new EntryFacts.State(), new EntryFacts.State { Detached = true });
-        check.True(known.Narrow(unknown) && known.Detached && !known.Narrow(unknown), "入口事实：与处理块可达的一侧合流后也不知道");
-        check.True(!unknown.Narrow(new EntryFacts.State()) && unknown.Detached, "入口事实：处理块可达的一侧与正常路径合流后仍不知道");
+        check.True(known.Narrow(unknown) && known.Detached && !known.Narrow(unknown), "入口事实：与事实作废的一侧合流后也不知道");
+        check.True(!unknown.Narrow(new EntryFacts.State()) && unknown.Detached, "入口事实：事实作废的一侧与正常路径合流后仍不知道");
     }
 }
