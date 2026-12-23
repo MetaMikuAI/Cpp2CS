@@ -1036,7 +1036,10 @@ internal sealed class InlineProof
 
     // ---- 收尾 ----
 
-    /// <summary>结果不再使用的待证读取只剩接收者为空时的异常：写成原位置的判空（或保留接收者的求值）。</summary>
+    /// <summary>
+    /// 结果不再使用的待证读取只剩接收者为空时的异常：写成原位置的判空（或保留接收者的求值）。
+    /// 读的可以是待证字段里内嵌的结构体的一个字段；中间隔着对象引用时还要对它判空，不在此列。
+    /// </summary>
     private ManagedBody DeadPendingReads(ManagedBody body)
     {
         var used = body.Blocks.SelectMany(b => b.Statements).SelectMany(Program.Uses).ToHashSet();
@@ -1044,7 +1047,9 @@ internal sealed class InlineProof
             .Single(m => m.Name == ".ctor" && m.Parameters.Count == 0), [], []);
         ManagedStatement Rewrite(ManagedStatement statement)
         {
-            if (statement is not ManagedAssignment { Target: var target, Value: FieldValue { Pending: not null } field } || used.Contains(target.Variable)) return statement;
+            if (statement is not ManagedAssignment { Target: var target, Value: FieldValue field } || used.Contains(target.Variable)) return statement;
+            while (field is { Pending: null, Accessor: null, Receiver: FieldValue outer } && types.Kind(outer.Type) == TypeKind.Struct) field = outer;
+            if (field.Pending is null) return statement;
             var receiver = field.Receiver;
             if (ManagedTypes.IsReferenceType(receiver.Type))
                 return new ManagedCheck(statement.Address, new ComparisonValue(Cond.Eq, receiver, new ConstantValue(0, receiver.Type, 64), types.Boolean), nullConstructor);
