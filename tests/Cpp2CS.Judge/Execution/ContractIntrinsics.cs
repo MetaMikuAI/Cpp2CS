@@ -44,11 +44,10 @@ internal static class ContractIntrinsics
     };
 
     /// <summary>
-    /// 实现体只做数值计算、走到它不说明调用了哪个方法：Math 上按契约计算的函数，取整用到的 ModF（把小数部分与整数部分分开，写进调用方给的位置），
-    /// 以及 Math 的几个函数共用的一段。
+    /// 实现体只做数值计算、走到它不说明调用了哪个方法：Math 上按契约计算的函数，以及取整用到的 ModF（把小数部分与整数部分分开，写进调用方给的位置）。
     /// </summary>
     public static bool ComputesOnly(IReadOnlyList<MethodDef> implemented, ManagedTypes types) => implemented.Count > 0
-        && implemented.All(m => m.Owner.FullName == "System.Math" && (implemented.Count > 1 || m.Name == "ModF" || Classify(MethodRef.Open(m), types) != ContractIntrinsic.None));
+        && implemented.All(m => m.Owner.FullName == "System.Math" && (m.Name == "ModF" || Classify(MethodRef.Open(m), types) != ContractIntrinsic.None));
 
     // 折叠入口不能仅凭其中一个候选就取消普通调用事件。
     public static bool CanEnter(IReadOnlyList<MethodRef> methods, MethodDef tested, ManagedTypes types)
