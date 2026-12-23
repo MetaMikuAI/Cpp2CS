@@ -448,6 +448,55 @@ internal static partial class InlineRulesChecks
         Absorbed("静态字段在中间初始化，待证的调用在它后面", false, (e, type, self, local, pending) =>
             [Do(1, Named(Helper(e), "Log")), new ManagedAssignment(2, (LocalValue)local!, Static(e, type, "shared", false) with { Pending = null }), Do(3, Named(Helper(e), "Secret"), null, pending), Touch(e, 4, self, type), new ManagedStore(5, Static(e, Helper(e), "Count", false), local!), new ManagedReturn(6, null)]);
         First_EffectInitializes(check);
+        Accessor_InitializesItsClass(check);
+    }
+
+    /// <summary>
+    /// 值类型的访问器也在调用点触发声明类型的初始化。读出的值先存着、检查和使用都在后面时，读取处不是原来的调用，写成访问器会让静态构造提前运行。
+    /// </summary>
+    private static void Accessor_InitializesItsClass(Assertions check)
+    {
+        void Case(string name, bool expected, string order, bool constructor = true, double version = 31, bool startup = false)
+        {
+            var e = CreateEnv(version);
+            var token = e.AddType(e.Core, "Core", "Token", TypeAttributes.Public | TypeAttributes.BeforeFieldInit | TypeAttributes.Sealed, isValue: true);
+            var (tokenRef, id) = (Env.Ref(token), e.AddField(token, "id", FieldAttributes.Private, e.Int32));
+            e.Layouts.Struct(token, tokenRef, (id, e.Int32, 4, 0));
+            var shared = e.AddField(token, "Shared", FieldAttributes.Public | FieldAttributes.Static, e.Int32);
+            if (constructor) e.AddMethod(token, ".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.RTSpecialName, e.Void);
+            if (startup)
+                token.CustomAttributes = [new CustomAttributeDef(e.AddMethod(e.AddType(e.Core, "Unity.IL2CPP.CompilerServices", "Il2CppEagerStaticClassConstructionAttribute", TypeAttributes.Class), ".ctor", MethodAttributes.Public, e.Void), [], [], [])];
+            var log = e.AddMethod(e.AddType(e.Core, "Core", "Helper", TypeAttributes.Public | TypeAttributes.Class), "Log", MethodAttributes.Public | MethodAttributes.Static, e.Void);
+            var get = e.AddMethod(token, "get_Id", MethodAttributes.Public, e.Int32);
+            var self = new ByRefRef(tokenRef);
+            var caller = e.AddMethod(e.AddType(e.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class), "Run", MethodAttributes.Public | MethodAttributes.Static, e.Int32, ("t", self));
+            FieldValue Id(int argument, PendingAccess? pending) => new(new IndirectValue(new ArgumentValue(argument, self, 64), tokenRef), Env.Ref(id), e.Int32, 32) { Pending = pending };
+            var (value, other) = (Env.Local(1, e.Int32), Env.Local(2, e.Int32));
+            // 读：读字段；查：初始化检查；调：别的调用；静：读声明类型的静态字段。
+            var statements = order.Select((step, i) => (ManagedStatement)(step switch
+            {
+                '读' => new ManagedAssignment((ulong)i, value, Id(0, Denied((ulong)i))),
+                '查' => new ManagedCall((ulong)i, new ManagedInvocation(Env.Ref(e.RunCctor), null, [new TypeHandleValue(tokenRef, e.Types.RuntimeTypeHandle, 64)], false), null),
+                '调' => new ManagedCall((ulong)i, new ManagedInvocation(Env.Ref(log), null, [], false), null),
+                '静' => new ManagedAssignment((ulong)i, other, new StaticFieldValue(Env.Ref(shared), e.Int32, 32)),
+                _ => throw new ArgumentOutOfRangeException(nameof(order)),
+            })).Append(new ManagedReturn(9, value)).ToArray();
+            var folded = Fold(e, caller, Body(Env.Ref(caller), statements), (Env.Ref(get), Body(Env.Ref(get), new ManagedReturn(1, Id(-1, null)))));
+            var used = folded.Body.Blocks.SelectMany(b => b.Statements).SelectMany(ManagedValues.Of).SelectMany(ManagedValues.Walk).Any(v => v is FieldValue { Accessor: not null, Pending: null } or StaticCallValue { Method.Method.Name: "get_Id" })
+                || CallTo(folded, get) is not null;
+            check.Equal(expected, used, "值类型的访问器触发类初始化：" + name);
+            check.Equal(expected, folded.Holes.Count == 0, "值类型的访问器触发类初始化，写不成时留洞：" + name);
+        }
+        Case("读取之前没有初始化", false, "读");
+        Case("先读出来存着，检查在后面", false, "读调查");
+        Case("读取排到了检查前面，中间没有别的", true, "读查调");
+        Case("读取之前检查过", true, "查读");
+        Case("检查过，中间隔着别的调用", true, "查调读");
+        Case("紧接着读声明类型的静态字段，自己触发", true, "读静");
+        Case("先有别的调用，才读静态字段", false, "读调静");
+        Case("没有静态构造函数", true, "读", constructor: false);
+        Case("元数据 v29 的生成器不插检查", true, "读", version: 29);
+        Case("启动时就构造的类型", true, "读", startup: true);
     }
 
     /// <summary>每条路径上第一个有副作用的操作是否自己触发某个类型的初始化。</summary>

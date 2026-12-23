@@ -988,6 +988,21 @@ internal sealed class InlineProof
     /// <summary>待证访问中有访问器的换成对访问器的调用（表达式级替换）；其余保持待证，并记下访问器失败的原因。</summary>
     private ManagedBody ResolveAccessors(ManagedBody body)
     {
+        // 值类型的访问器在调用点触发声明类型的初始化，原生代码内联之后只剩字段读写：到这里已经初始化，或接着的操作自己触发，才是原来的写法。
+        // 否则原来的调用不在这里（读出的值先存着，检查和使用都在后面），照样写成访问器会让静态构造提前运行。
+        var original = body;
+        var (block, index) = (0UL, 0);
+        bool Settled(FieldAccessor accessor)
+        {
+            if (evidence.Initializes(accessor.Method) is not { } owner) return true;
+            var (program, facts) = Analysis(original);
+            var already = facts.At(block, index).Initialized;
+            return already.Contains(owner) || program.InitializesFirst(block, index, owner, already, types.Model.Il2CppVersion);
+        }
+        ManagedBody Each(ManagedBody source, Func<ManagedStatement, ManagedStatement> rewrite) => source with
+        {
+            Blocks = source.Blocks.Select(b => b with { Statements = b.Statements.Select((s, i) => { (block, index) = (b.Address, i); return rewrite(s); }).ToArray() }).ToArray(),
+        };
         // 布尔测试访问器只在与零比较的位置替换：对整数字段 x，(x != 0) 的布尔值与 0 比较和 x 与 0 比较同义。
         ManagedValue BooleanOperand(ManagedValue operand)
         {
@@ -998,7 +1013,7 @@ internal sealed class InlineProof
                 _ => ((FieldRef?)null, (TypeRef?)null, (TypeRef?)null),
             };
             if (field is null || type is null) return operand;
-            return Accessor(field, type, false, receiver) is { BoolTest: true } accessor
+            return Accessor(field, type, false, receiver) is { BoolTest: true } accessor && Settled(accessor)
                 ? operand switch
                 {
                     FieldValue f => f with { Accessor = accessor, Pending = null },
@@ -1019,7 +1034,7 @@ internal sealed class InlineProof
             }
             return value;
         }
-        body = ManagedValues.Map(body, RewriteComparisons);
+        body = Each(body, s => ManagedValues.Map(s, RewriteComparisons));
         ManagedValue Resolve(ManagedValue value, bool target)
         {
             value = ManagedValues.Map(value, child => Resolve(child, false));
@@ -1027,7 +1042,8 @@ internal sealed class InlineProof
             {
                 FieldValue { Pending: { } pending } field when pending.Write == target =>
                     Accessor(field.Field, field.Type, pending.Write, field.Receiver.Type) is { } accessor && !(accessor.BoolTest && !target)
-                        ? field with { Accessor = accessor, Pending = null }
+                        ? Settled(accessor) ? field with { Accessor = accessor, Pending = null }
+                            : field with { Pending = pending with { Reason = $"{pending.Reason}，{accessor.Method.Method.Name} 会在这里多触发一次类初始化" } }
                         : field with { Pending = WithAccessorFailure(pending, field.Field, field.Type, field.Receiver.Type) },
                 StaticFieldValue { Pending: { } pending } field when pending.Write == target =>
                     Accessor(field.Field, field.Type, pending.Write, null) is { } accessor && !(accessor.BoolTest && !target)
@@ -1036,7 +1052,7 @@ internal sealed class InlineProof
                 _ => value,
             };
         }
-        return ManagedValues.Map(body, v => Resolve(v, false), t => Resolve(t, true));
+        return Each(body, s => ManagedValues.Map(s, v => Resolve(v, false), t => Resolve(t, true)));
     }
 
     private PendingAccess WithAccessorFailure(PendingAccess pending, FieldRef field, TypeRef type, TypeRef? receiver) =>

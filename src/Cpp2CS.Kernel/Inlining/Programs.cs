@@ -528,7 +528,7 @@ internal sealed class Program
 
     /// <summary>
     /// 从 (block, index) 出发的每条路径上，第一个有副作用的操作自己触发 owner 的类初始化（<see cref="ClassInitialization"/>）：
-    /// 下降时这样的操作吸收了原代码在它之前的初始化检查。读取没有副作用；可能抛出的检查算副作用，初始化不能移到它之前。initialized 是起点处已初始化的类型。
+    /// 下降时这样的操作吸收了原代码在它之前的初始化检查；写成显式初始化的检查也算，编译器常把读取排到检查前面。读取没有副作用；可能抛出的检查算副作用，初始化不能移到它之前。initialized 是起点处已初始化的类型。
     /// </summary>
     public bool InitializesFirst(ulong block, int index, DefinitionRef owner, IReadOnlySet<DefinitionRef> initialized, double il2CppVersion)
     {
@@ -542,6 +542,7 @@ internal sealed class Program
             AddressOp address => Static(address.Place),
             StoreOp { Place.Root: RootKind.Cell } => null,
             StoreOp store => Static(store.Place) ?? false,
+            CallOp { Call.Invocation: { Receiver: null, Method.Method: { Name: "RunClassConstructor", Owner.FullName: "System.Runtime.CompilerServices.RuntimeHelpers" }, Arguments: [TypeHandleValue { Target: var target }] } } => Owns(target),
             CallOp call => Calls(Target(call.Call.Invocation)),
             ValueEventOp { Node: StaticCallValue call } => Calls(call.Method),
             ValueEventOp { Node: BoxValue box } => Owns(box.Boxed) && ClassInitialization.TriggersOnBox(owner),

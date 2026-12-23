@@ -13,6 +13,12 @@ public static class ClassInitialization
 
     public static bool HasClassConstructor(TypeRef type) => type is DefinitionRef d && HasClassConstructor(d.Definition);
 
+    /// <summary>
+    /// 带 Il2CppEagerStaticClassConstruction 特性的类型在运行时启动时就构造，生成器在任何访问处都不插检查。
+    /// </summary>
+    public static bool ConstructedAtStartup(TypeDef type) =>
+        type.CustomAttributes.Any(a => a.Constructor.Owner.FullName == "Unity.IL2CPP.CompilerServices.Il2CppEagerStaticClassConstructionAttribute");
+
     /// <summary>ECMA-335 II.10.5.3.1 精确初始化：无 beforefieldinit 且定义 .cctor。</summary>
     public static bool HasPreciseInitializer(TypeDef type) =>
         (type.Attributes & TypeAttributes.BeforeFieldInit) == 0 && HasClassConstructor(type);
