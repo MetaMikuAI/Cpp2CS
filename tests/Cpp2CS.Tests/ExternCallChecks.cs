@@ -101,7 +101,7 @@ internal static class ExternCallChecks
 
     private static ModelFixture BuildModel()
     {
-        var image = TestImage("Tests.ExternOwner::Target(System.Int32)");
+        var image = TestImage("Tests.ExternOwner::Target(System.Int32)", writableAddress: CacheSlot);
         var types = new List<TypeDef>();
         TypeDef AddType(string assembly, string @namespace, string name, bool valueType, TypeAttributes attributes)
         {
@@ -303,7 +303,7 @@ internal static class ExternCallChecks
     {
         var facts = Facts(fixture.Model, fixture.Model.Image, helpers: ResolveHelpers());
         var (state, merge) = BuildWrapper(facts, CacheSlot, StringAddress, fixture.Target, CallKind.Indirect, instance: false, twoBlock: false);
-        check.True(state.ExternCalls(), "静态 InternalCall 包装折回");
+        check.True(state.Extern(), "静态 InternalCall 包装折回");
         check.True(state.Result.Errors.Count == 0, $"静态 InternalCall 折回后 SSA 有效：{string.Join("；", state.Result.Errors)}");
         var call = merge.Statements.OfType<Call>().Single();
         check.True(call is { Kind: CallKind.Direct, Resolved: not null, Op: null }
@@ -317,10 +317,10 @@ internal static class ExternCallChecks
             "InternalCall 外部调用签名不含隐藏 MethodInfo 尾参");
         check.True(!BodyBuilder.VirtualCall(call.Resolved!, null, false, false, null), "静态 InternalCall 调用不写成 callvirt");
 
-        var instanceImage = TestImage("Tests.ExternOwner::InstanceTarget(System.Int32)");
+        var instanceImage = TestImage("Tests.ExternOwner::InstanceTarget(System.Int32)", writableAddress: CacheSlot);
         var instanceFacts = Facts(Copy(fixture.Model, image: instanceImage), instanceImage, helpers: ResolveHelpers());
         var (instanceState, instanceMerge) = BuildWrapper(instanceFacts, CacheSlot, StringAddress, fixture.InstanceTarget, CallKind.TailIndirect, instance: true, twoBlock: true);
-        check.True(instanceState.ExternCalls(), "实例 InternalCall 尾包装折回");
+        check.True(instanceState.Extern(), "实例 InternalCall 尾包装折回");
         check.True(instanceState.Result.Errors.Count == 0, $"实例 InternalCall 折回后 SSA 有效：{string.Join("；", instanceState.Result.Errors)}");
         var tail = instanceMerge.Statements.OfType<Call>().Single();
         check.True(tail is { Kind: CallKind.Tail, Resolved: not null } && tail.Resolved.Equals(MethodRef.Open(fixture.InstanceTarget)),
@@ -337,27 +337,44 @@ internal static class ExternCallChecks
     {
         var facts = Facts(fixture.Model, fixture.Model.Image, helpers: ResolveHelpers());
         // 名字匹配 0 个。
-        var missingImage = TestImage("Tests.ExternOwner::Missing(System.Int32)");
+        var missingImage = TestImage("Tests.ExternOwner::Missing(System.Int32)", writableAddress: CacheSlot);
         var missingFacts = Facts(Copy(fixture.Model, image: missingImage), missingImage, helpers: ResolveHelpers());
         var (missingState, missingMerge) = BuildWrapper(missingFacts, CacheSlot, StringAddress, fixture.Target, CallKind.Indirect, false, false);
-        check.True(!missingState.ExternCalls()
+        check.True(!missingState.Extern()
             && missingMerge.Statements.OfType<Call>().Single() is { Kind: CallKind.Indirect, Resolved: null },
             "内部调用名匹配不到方法时不折回");
 
         // 名字匹配多个（无参数列表时按类型与方法名匹配到两个重载）。
-        var dupImage = TestImage("Tests.ExternOwner::Dup");
+        var dupImage = TestImage("Tests.ExternOwner::Dup", writableAddress: CacheSlot);
         var dupFacts = Facts(Copy(fixture.Model, image: dupImage), dupImage, helpers: ResolveHelpers());
         var (dupState, dupMerge) = BuildWrapper(dupFacts, CacheSlot, StringAddress, fixture.Target, CallKind.Indirect, false, false);
-        check.True(!dupState.ExternCalls()
+        check.True(!dupState.Extern()
             && dupMerge.Statements.OfType<Call>().Single() is { Kind: CallKind.Indirect, Resolved: null },
             "内部调用名匹配多个方法时不折回");
 
         // 慢路径分支多一个写入其他全局地址的副作用。
         var (sideState, sideMerge) = BuildWrapper(facts, CacheSlot, StringAddress, fixture.Target, CallKind.Indirect, false, false,
             extra: new Store(0x130, Expr.C(0x700, 64), Expr.C(1, 64)));
-        check.True(!sideState.ExternCalls()
+        check.True(!sideState.Extern()
             && sideMerge.Statements.OfType<Call>().Single() is { Kind: CallKind.Indirect, Resolved: null },
             "解析分支里有其他副作用时不折回");
+
+        // 函数指针本身是签名里的实参：不是对解析结果的调用。
+        var (passedState, passedMerge) = BuildWrapper(facts, CacheSlot, StringAddress, fixture.Target, CallKind.Indirect, false, false);
+        var passing = passedMerge.Statements.OfType<Call>().Single();
+        passedMerge.Statements[passedMerge.Statements.IndexOf(passing)] = passing with { Arguments = [passing.Target, passing.Target] };
+        check.True(!passedState.Extern() && passedMerge.Statements.OfType<Call>().Any(c => c is { Kind: CallKind.Indirect, Resolved: null }),
+            "函数指针同时是签名里的实参时不折回");
+
+        // 同一个缓存槽在展开的循环里填两次。
+        var (twiceState, twiceMerge) = BuildWrapper(facts, CacheSlot, StringAddress, fixture.Target, CallKind.Indirect, false, false);
+        var (again, other) = (new Variable(Storage.Gpr(0), 9), new Variable(Storage.Temp(9), 9));
+        twiceMerge.Statements.InsertRange(twiceMerge.Statements.Count - 1, [
+            new Call(0x149, CallKind.Direct, Expr.C(ResolveIcall, 64)) { Arguments = [Expr.C(StringAddress, 64)], Sources = [Storage.Gpr(0)], Results = [Storage.Gpr(0)], Defines = [again] },
+            new Store(0x14a, Expr.C(CacheSlot, 64), new Use(again, 64)),
+            new Call(0x14b, CallKind.Indirect, new Load(Expr.C(CacheSlot, 64), 64)) { Arguments = [Expr.C(7, 64)], Sources = [Storage.Gpr(0)], Results = [Storage.Gpr(0)], Defines = [other] }]);
+        check.True(twiceState.Extern() && twiceState.function.Blocks.SelectMany(b => b.Statements).OfType<Call>().All(c => c.Resolved is not null)
+            && !twiceState.function.Blocks.SelectMany(b => b.Statements).Any(s => s is Store), "同一个缓存槽填两次时两处调用都折回，解析和写缓存都去掉");
     }
 
     /// <summary>解析名里嵌套类型用“/”分隔，泛型保留参数个数。</summary>
@@ -390,10 +407,10 @@ internal static class ExternCallChecks
         ];
         foreach (var (name, text, target, folded) in cases)
         {
-            var image = TestImage(text);
+            var image = TestImage(text, writableAddress: CacheSlot);
             var facts = Facts(Copy(fixture.Model, image: image, methods: [.. fixture.Model.Methods, target]), image, helpers: ResolveHelpers());
             var (state, merge) = BuildWrapper(facts, CacheSlot, StringAddress, target, CallKind.Indirect, false, false);
-            check.Equal(folded, state.ExternCalls(), $"内部调用解析名的写法：{name}");
+            check.Equal(folded, state.Extern(), $"内部调用解析名的写法：{name}");
             check.Equal(folded ? MethodRef.Open(target) : null, merge.Statements.OfType<Call>().Single().Resolved, $"内部调用解析名指向的方法：{name}");
         }
     }
@@ -432,12 +449,12 @@ internal static class ExternCallChecks
 
     private static void PlatformInvokeCases(Assertions check, ModelFixture fixture)
     {
-        var image = TestImage("Tests.ExternOwner::PInvokeTarget(System.Int32)", writableAddress: PInvokeSlot);
+        var image = TestImage("Tests.ExternOwner::PInvokeTarget(System.Int32)", writableAddress: CacheSlot);
         var model = Copy(fixture.Model, image: image);
         var owners = new PInvokeCacheSlots(new Dictionary<ulong, MethodDef> { [CacheSlot] = fixture.PInvokeTarget });
         var facts = Facts(model, image, pInvokes: owners);
         var (state, merge) = BuildWrapper(facts, CacheSlot, StringAddress, fixture.PInvokeTarget, CallKind.Indirect, false, false, pingvoke: true);
-        check.True(state.ExternCalls(), "P/Invoke 独占缓存槽包装折回");
+        check.True(state.Extern(), "P/Invoke 独占缓存槽包装折回");
         var call = merge.Statements.OfType<Call>().Single();
         check.True(call is { Kind: CallKind.Direct, Resolved: not null } && call.Resolved.Equals(MethodRef.Open(fixture.PInvokeTarget)),
             "P/Invoke 包装折回为指向元数据方法的直接调用");
@@ -446,14 +463,14 @@ internal static class ExternCallChecks
 
         // 无归属。
         var (noneState, noneMerge) = BuildWrapper(Facts(model, image), CacheSlot, StringAddress, fixture.PInvokeTarget, CallKind.Indirect, false, false, pingvoke: true);
-        check.True(!noneState.ExternCalls()
+        check.True(!noneState.Extern()
             && noneMerge.Statements.OfType<Call>().Single() is { Kind: CallKind.Indirect, Resolved: null },
             "P/Invoke 缓存槽没有归属时不折回");
 
         // 有符号参数的 P/Invoke 需要封送转换。
         var stringOwners = new PInvokeCacheSlots(new Dictionary<ulong, MethodDef> { [CacheSlot] = fixture.PInvokeStringTarget });
         var (stringState, stringMerge) = BuildWrapper(Facts(model, image, pInvokes: stringOwners), CacheSlot, StringAddress, fixture.PInvokeStringTarget, CallKind.Indirect, false, false, pingvoke: true);
-        check.True(!stringState.ExternCalls()
+        check.True(!stringState.Extern()
             && stringMerge.Statements.OfType<Call>().Single() is { Kind: CallKind.Indirect, Resolved: null },
             "P/Invoke 签名含需要封送的类型时不折回");
 
@@ -487,6 +504,14 @@ internal static class ExternCallChecks
         });
         check.True(PInvokeCacheSlots.Build(buildModel, singleMap, singleScan).OwnerOf(PInvokeSlot) == pinvokeA,
             "P/Invoke 入口桩独占写入的缓存槽归属该入口方法");
+    }
+
+    /// <summary>惰性解析先由完整臂留下解析的一臂，再折成对方法的直接调用。</summary>
+    private static bool Extern(this IdiomState state)
+    {
+        state.CompleteArms();
+        state.Cleanup();
+        return state.ExternCalls();
     }
 
     private static HelperDirectory ResolveHelpers() => new(new Dictionary<ulong, RuntimeHelper>
@@ -1105,7 +1130,7 @@ internal static class ExternCallChecks
             (Intern(".rodata"), 1, 2, StringAddress, StringAddress, (ulong)rodata.Length + 1),
         };
         if (writableAddress is { } writable)
-            sections.Add((Intern(writableType == 8 ? ".bss" : ".data"), writableType, 3, writable, 0, 8));
+            sections.Add((Intern(writableType == 8 ? ".bss" : ".data"), writableType, 3, writable, 0, 16));
         sections.Add((Intern(".shstrtab"), 3, 0, 0, shstrtabOffset, 0));
         var table = new List<byte>();
         var offsets = new Dictionary<string, uint>();
