@@ -254,6 +254,9 @@ internal sealed class DelegateCallNormalizer
             else if (results.TryGetValue(u.Variable, out var call))
             {
                 if (call.Op is { Kind: OpKind.NewObject or OpKind.NewArray or OpKind.IsInst, Operand: TypeRef t }) type = t;
+                // 经确定的 MethodInfo 取指针调用，返回类型就是它的。
+                else if (call.Op is { Kind: OpKind.CallMethodPointer, Operand: MethodRef named }
+                    && abi.Classify(named, out _)?.Return is { Passing: Passing.Registers, Pieces: [var piece] } made && piece.Register == u.Variable.Storage) type = made.Type;
                 else if (call.Op is null && call.Target is Const target)
                 {
                     var methods = facts.EntriesAt(target.Value).Select(e => e.Method).OfType<MethodRef>().Distinct().ToArray();

@@ -587,6 +587,35 @@ internal static class ArchitectureChecks
                 new Return(24)] };
             return (block, new MachineFunction { Entry = 0, Range = new(0, 28, CodeRegion.Managed, default), Blocks = [block] });
         }
+        // 大小先存在栈上、提升之后才认得出的复制。
+        foreach (var variant in new[] { "copy", "wrong-size" })
+        {
+            var (block, function) = Build("wrong-size");
+            var saved = new Variable(Storage.Temp(904), 1);
+            var copy = block.Statements.FindIndex(s => s is Call);
+            var import = (Call)block.Statements[copy];
+            block.Statements[copy] = import with { Arguments = [import.Arguments[0], import.Arguments[1], new Use(saved, 64)] };
+            block.Statements.Insert(copy, new Define(18, saved, new Load(new FrameAddress(-8), 64)));
+            new IdiomState(new IdiomRewriter(facts), function).SharedValues();
+            var before = block.Statements.OfType<Call>().Single().Op?.Kind;
+            block.Statements[block.Statements.FindIndex(s => s is Define d && d.Target == saved)] = new Define(18, saved, variant == "copy" ? new Use(size, 64) : Expr.C(8, 64));
+            var recognized = new IdiomRewriter(facts).RecognizePromotedCopies(function, []);
+            check.True(before == OpKind.Import && recognized == (variant == "copy") && block.Statements.OfType<Call>().Single().Op?.Kind == (variant == "copy" ? OpKind.CopyGenericValue : OpKind.Import),
+                $"大小从栈上读回来，提升之后才认得出是按 sizeof(T) 复制 {variant}");
+        }
+        // 核对字段大小的调用在发布版里是空函数；同一个地址上登记着别的空方法，它们不会收到 FieldInfo。
+        var nothing = facts.Code.Functions.First(f => f.Size == 4 && facts.Code.Word(f.Start) == 0xd65f03c0).Start;
+        var something = facts.Code.Functions.First(f => f.Size > 0x40).Start;
+        var checkedField = types.CorlibDefinition("System.String")!.Fields.First(f => !f.IsStatic);
+        bool Removed(ulong target, Expr first)
+        {
+            var block = new Block(0) { Statements = [new Call(0, CallKind.Direct, Expr.C(target, 64)) { Arguments = [first, Expr.C(8, 64)], Sources = [Storage.Gpr(0), Storage.Gpr(1)] }, new Return(4)] };
+            new IdiomState(new IdiomRewriter(facts), new() { Entry = 0, Range = new(0, 8, CodeRegion.Managed, default), Blocks = [block] }).Calls();
+            return block.Statements[0] is Nop;
+        }
+        var fieldInfo = new Symbol(SymbolKind.Field, new FieldRef(checkedField, types.String));
+        check.True(Removed(nothing, fieldInfo) && !Removed(nothing, new Use(new Variable(Storage.Gpr(9), 1), 64)) && !Removed(something, fieldInfo),
+            "收到 FieldInfo 的空函数是字段大小核对，去掉；反例：收到的不是 FieldInfo，或函数体不空");
         foreach (var variant in new[] { "copy", "other-saved", "wrong-size" })
         {
             var (block, function) = Build(variant);

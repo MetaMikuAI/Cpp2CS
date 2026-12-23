@@ -94,5 +94,30 @@ internal static class CallOperandChecks
         }
         check.True(Recognized(new Load(entity, 64)), $"经调用器的泛型调用按原型的序号认出方法与返回存储 {name}");
         check.True(!Recognized(Expr.C(16, 64)), $"反例：第一个实参不是这个 MethodInfo 的方法指针 {name}");
+
+        // MethodInfo 从接收者的虚表里取：槽上是哪个方法由接收者的类型定。
+        var dispatching = RuleCheckModel.Build(false, dispatch: true);
+        var virtuals = new ProgramFacts(facts.Base with { Model = dispatching.Model });
+        var owner = (DefinitionRef)dispatching.HolderClass;
+        var expected = owner.Definition.Methods.Single(m => m.Name == "Virtual");
+        MethodRef? Dispatched(bool foreign)
+        {
+            var (receiver, stranger) = (new Variable(Storage.Gpr(12), 1), new Variable(Storage.Gpr(13), 1));
+            Call Allocate(Variable into, DefinitionRef type) => new(0, CallKind.Direct, Expr.C(0, 64)) { Op = new(OpKind.NewObject, type), Arguments = [new Symbol(SymbolKind.Class, type)], Results = [into.Storage], Defines = [into] };
+            var layout = virtuals.RuntimeLayout;
+            Expr Word(Expr root, int offset) => new Load(new Binary(BinOp.Add, root, Expr.C((ulong)offset, 64), 64), 64);
+            var info = Word(new Load(new Use(foreign ? stranger : receiver, 64), 64), layout.ClassVtable + layout.VirtualInvokeDataMethod);
+            Expr[] actual = [Word(info, layout.MethodVirtualPointer), info, new Use(receiver, 64), new FrameAddress(-0x20), new FrameAddress(-0x8)];
+            var call = new Call(8, CallKind.Indirect, Word(info, layout.MethodInvoker)) { StackPointer = new FrameAddress(-0x80) };
+            var statements = new List<Stmt> { Allocate(receiver, owner), Allocate(stranger, owner) };
+            for (var k = 0; k < actual.Length; k++)
+                if (abi.Convention.IntegerArgument(k) is { Bank: Bank.Stack } slot) statements.Add(new Store(4, new FrameAddress(-0x80 + slot.Index), actual[k]));
+                else call = call with { Arguments = [.. call.Arguments, actual[k]], Sources = [.. call.Sources, abi.Convention.IntegerArgument(k)] };
+            var block = new Block(0) { End = 12, Statements = [.. statements, call, new Return(12)] };
+            new IdiomState(new IdiomRewriter(virtuals), new() { Entry = 0, Range = new(0, 16, CodeRegion.Managed, default), Blocks = [block] }).InvokerCalls();
+            return block.Statements.OfType<Call>().Select(c => c.Op).FirstOrDefault(o => o?.Kind == OpKind.InvokeVirtualGeneric)?.Operand as MethodRef;
+        }
+        check.True(Dispatched(false)?.Method == expected, $"经调用器调用虚表槽上的方法：按接收者的类型认出 {name}");
+        check.True(Dispatched(true) is null, $"反例：MethodInfo 取自另一个对象的虚表 {name}");
     }
 }

@@ -33,6 +33,12 @@ internal sealed class NativeCalleeFacts(ProgramFacts facts, bool recoverUnusedIn
         return unused;
     }
 
+    private readonly Dictionary<ulong, bool> empty = new();
+
+    /// <summary>函数体里除了返回什么也没有。</summary>
+    internal bool DoesNothing(ulong entry) => empty.TryGetValue(entry, out var known) ? known : empty[entry] = facts.Code.At(entry) is { } range && range.Start == entry
+        && inputLifter.Lift(entry) is { Succeeded: true, Function: { Problems.Count: 0 } function } && function.Blocks.SelectMany(b => b.Statements).All(s => s is Nop or Jump or Return);
+
     private readonly Dictionary<(ulong Entry, int Offset), bool> methodInfoInputs = new();
 
     /// <summary>函数把栈实参区中偏移 offset 处的输入当作 MethodInfo 使用。目标须是函数的入口，跳到别的函数中间时没有自己的实参。</summary>

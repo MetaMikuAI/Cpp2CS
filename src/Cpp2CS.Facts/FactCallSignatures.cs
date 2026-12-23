@@ -63,6 +63,8 @@ internal static class FactCallSignatures
         else if (facts.InternalCalls.At(target) is { Length: > 0 } internalCalls && InternalCall(abi, internalCalls) is { } internalSignature)
             signature = internalSignature;
         else if (facts.Helpers.At(target) is { } helper) signature = Helper(facts, helper);
+        else if (facts.EntriesAt(target).Length == 0 && facts.Code?.RegionOf(target) == CodeRegion.Runtime && facts.Helpers.InternalCall(target) is { Kind: not HelperKind.Unknown } inner)
+            signature = Helper(facts, inner);
         else
         {
             var forms = new List<CallSignature>();

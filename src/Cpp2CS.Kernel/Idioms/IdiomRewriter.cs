@@ -148,6 +148,13 @@ public sealed class IdiomRewriter(ProgramFacts facts)
         return state.selfMethodInfo is not null && state.Rule("metadata.symbols@promoted", () => state.Symbols(rgctx: true));
     }
 
+    /// <summary>T 的大小先存在栈上、用到时再读回来的，内存提升之后才认得出按它复制与清零的是 T 的值。只改写语句，调用方负责清理。</summary>
+    internal bool RecognizePromotedCopies(MachineFunction function, List<PassStep> passes)
+    {
+        var state = new IdiomState(this, function, passes);
+        return state.Rule("shared.values@promoted", () => SharedValuesPass.CopyOperations(state));
+    }
+
     /// <summary>
     /// 路径拆分把类元数据的合流分开之后，内联类型检查才有单一类型，这里按同样的证明识别。
     /// 只改写语句，清理和 SSA 校验由拆分统一负责。
@@ -181,8 +188,8 @@ public sealed class IdiomRewriter(ProgramFacts facts)
 
     /// <summary>调用目标是运行时 helper（不含托管区域中没有注册表所有者的生成函数，它们按托管调用处理）。</summary>
     internal RuntimeHelper? HelperOf(Call call) =>
-        call is { Kind: CallKind.Direct or CallKind.Tail, Target: Const target } && facts.Helpers.At(target.Value) is { } helper
-            && facts.Code.RegionOf(target.Value) != CodeRegion.Managed ? helper : null;
+        call is { Kind: CallKind.Direct or CallKind.Tail, Target: Const target } && facts.Code.RegionOf(target.Value) is var region and not CodeRegion.Managed
+            ? region == CodeRegion.Runtime ? facts.Helpers.Named(target.Value) : facts.Helpers.At(target.Value) : null;
 
     /// <summary>定义表：把 SSA 变量展开为定义它的表达式（深度有限），用于比较与形状匹配。</summary>
     internal sealed class Defs

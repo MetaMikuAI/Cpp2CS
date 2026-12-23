@@ -435,7 +435,7 @@ public sealed class MethodDecompiler
             if (!MemoryPromotion.Run(function, signature, constructorSignatures.Count == 0 ? environment.Shape : PromotionShape,
                 abi, lifter.Calls, lifter.Machine.Convention.StackPointer).TryGet(out layout, out var memoryFailure))
                 return memoryFailure;
-            if (rewriter.ResolvePromotedMetadata(function, idioms.Passes, method) && Cpp2CS.Machine.Ssa.Lowering.Cleanup(function) is [var promotedError, ..])
+            if ((rewriter.ResolvePromotedMetadata(function, idioms.Passes, method) | rewriter.RecognizePromotedCopies(function, idioms.Passes)) && Cpp2CS.Machine.Ssa.Lowering.Cleanup(function) is [var promotedError, ..])
                 return RecoveryDiagnostics.Fail(entry, $"L2 {promotedError}", rule: "PromotedMetadata");
             environment.Layout = layout;
             var promoted = ValueModel.Build(function, environment);

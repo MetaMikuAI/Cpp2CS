@@ -134,8 +134,14 @@ public sealed class SemanticHelperProvider : IHelperIdentityProvider, IHelperDir
 
     public RuntimeHelper? FrozenAt(ulong address) => frozenHelpers?.GetValueOrDefault(address);
 
-    public RuntimeHelper? InternalCall(ulong address) =>
-        internalCalls.GetOrAdd(address, a => Classify(a, 0, slotAddressesBeforeCall.GetValueOrDefault(a)));
+    private readonly Lock classifying = new();
+
+    public RuntimeHelper? InternalCall(ulong address)
+    {
+        if (internalCalls.TryGetValue(address, out var known)) return known;
+        // 识别用到的提升缓存与“不返回”判定是各次识别共用的，恢复又在多个线程上同时进行。
+        lock (classifying) return internalCalls.GetOrAdd(address, a => Classify(a, 0, slotAddressesBeforeCall.GetValueOrDefault(a)));
+    }
 
     public bool IsNotificationOnlyBarrier(ulong address) =>
         (FrozenAt(address) ?? At(address) ?? InternalCall(address)) is { Kind: HelperKind.WriteBarrier, Barrier.StoredValue: null };

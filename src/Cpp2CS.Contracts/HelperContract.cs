@@ -103,6 +103,8 @@ public interface IHelperDirectory
     RuntimeHelper? FrozenAt(ulong address);
     /// <summary>按需识别运行时模板内部调用的目标；结果只进入实现私有的并发缓存。</summary>
     RuntimeHelper? InternalCall(ulong address);
+    /// <summary>目标的身份：托管代码直接调用的在目录里；模板展开之后才露出来的内层目标不在，按需识别。</summary>
+    RuntimeHelper? Named(ulong address) => At(address) ?? InternalCall(address);
     /// <summary>该地址的写屏障是否只标记 GC 卡页而不写入引用。</summary>
     bool IsNotificationOnlyBarrier(ulong address) => false;
 }

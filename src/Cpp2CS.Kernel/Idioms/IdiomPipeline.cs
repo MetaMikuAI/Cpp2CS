@@ -68,7 +68,7 @@ internal static class IdiomPipeline
     [
         "metadata.symbols", "metadata.slot-phis", "types.hierarchy", "checks", "types.chains",
         "types.hierarchy@split", "types.chains@split", "checked.types@split", "checked.references@split", "unbox.guards@split", "interface.operands@split", "checked.classes@split", "checked.synthetic",
-        "metadata.symbols@promoted", "exception.stack@promoted", "stack.guard", "delegates@promoted", "delegates@discover",
+        "metadata.symbols@promoted", "shared.values@promoted", "exception.stack@promoted", "stack.guard", "delegates@promoted", "delegates@discover",
     ];
 
     internal static readonly IReadOnlySet<string> Names = Table.Select(r => r.Name).Concat(Nested).ToHashSet();

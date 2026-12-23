@@ -50,6 +50,7 @@ internal static class MergedPathChecks
         ReusedArguments(check);
         PassedThroughAllocation(check, fixture);
         Receivers(check, fixture);
+        PointerResults(check, facts, fixture);
     }
 
     /// <summary>拆箱之前的类型检查各在自己的入边上。</summary>
@@ -236,5 +237,20 @@ internal static class MergedPathChecks
         check.True(Resolved(win64, 0, holder)?.Method == holder.Definition.Methods.Single(m => m.Name == "Virtual"), "接收者在第一个整数实参");
         check.True(Resolved(win64, 1, holder) is null, "反例：方法不经缓冲区返回，第二个整数实参不是它的接收者");
         check.True(Resolved(win64, 0, fixture.Types.Int32) is null, "反例：还没有定下类型的字先被当成整数，不按整数的虚表分派");
+    }
+
+    /// <summary>经确定的 MethodInfo 取指针调用，返回寄存器里就是它声明的返回类型。</summary>
+    private static void PointerResults(Assertions check, ProgramFacts facts, RuleCheckModel.Fixture fixture)
+    {
+        var convert = new MethodRef(fixture.Callers["Convert"], [], []);
+        var (own, foreign) = (new Variable(facts.Abi.Convention.IntegerResults[0], 1), new Variable(facts.Abi.Convention.FloatResults[0], 1));
+        var function = Graph((0,
+        [
+            new Call(0, CallKind.Indirect, Word(new Symbol(SymbolKind.Method, convert))) { Op = new(OpKind.CallMethodPointer, convert), Results = [own.Storage, foreign.Storage], Defines = [own, foreign] },
+            new Return(4),
+        ]));
+        var query = DelegateCallNormalizer.TypeQuery(facts, function);
+        check.True(Equals(query(new Use(own, 64)), convert.Method.ReturnType), "经方法指针调用的结果取方法声明的返回类型");
+        check.True(query(new Use(foreign, 64)) is null, "反例：不放返回值的寄存器没有类型");
     }
 }

@@ -208,7 +208,6 @@ internal static class SharedValuesPass
         return changed;
     }
 
-    /// <summary>按 stackslot_size(T) 的复制与清零是对 T 位置的操作。</summary>
     /// <summary>经 FieldInfo 写字段的模板展开成字段地址加写入，之后与内联的形式相同。</summary>
     private static bool FieldWrites(IdiomState state)
     {
@@ -248,7 +247,8 @@ internal static class SharedValuesPass
         return changed;
     }
 
-    private static bool CopyOperations(IdiomState state)
+    /// <summary>按 stackslot_size(T) 的复制与清零是对 T 位置的操作。</summary>
+    internal static bool CopyOperations(IdiomState state)
     {
         var changed = false;
         foreach (var block in state.function.Blocks)

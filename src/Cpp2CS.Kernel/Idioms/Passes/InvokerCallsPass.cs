@@ -13,7 +13,8 @@ namespace Cpp2CS.Idioms;
 /// </summary>
 internal static class InvokerCallsPass
 {
-    internal static bool InvokerCalls(this IdiomState state) => Run(state.function, state.defs, state.self, state.owner.abi, state.facts.RuntimeLayout, IsConstrainedCall(state.owner), Unnamed(state.owner), state.Reject);
+    internal static bool InvokerCalls(this IdiomState state) => Run(state.function, state.defs, state.self, state.owner.abi, state.facts.RuntimeLayout, IsConstrainedCall(state.owner), Unnamed(state.owner), state.Reject,
+        (receiver, slot) => state.ReceiverTypes()?.Value(receiver) is { } type ? DispatchResolution.VirtualSlot(type, slot, state.owner.Shapes.Types) : null);
 
     private static Func<Call, bool> IsConstrainedCall(IdiomRewriter owner) => call => owner.HelperOf(call)?.Kind == HelperKind.ConstrainedCall;
 
@@ -27,7 +28,7 @@ internal static class InvokerCallsPass
         && owner.facts.Code.RegionOf(target.Value) != CodeRegion.Plt ? helper is not null : null;
 
     private static bool Run(MachineFunction function, IdiomRewriter.Defs defs, MethodRef? self, IManagedAbi abi, RuntimeStructLayout layout, Func<Call, bool> isConstrained, Func<Call, bool?> unnamed,
-        Action<string, ulong, string>? reject)
+        Action<string, ulong, string>? reject, Func<Expr, int, MethodRef?> virtualSlot)
     {
         Dictionary<Variable, Call>? lookups = null;
         foreach (var block in function.Blocks)
@@ -76,7 +77,7 @@ internal static class InvokerCallsPass
                         lookups ??= function.Blocks.SelectMany(b => b.Statements).OfType<Call>()
                             .Where(c => c.Op?.Kind is OpKind.InterfaceInvokeData or OpKind.ResolveGenericVirtual && c.Defines.Length > 0 && c.Defines[0] is not null)
                             .ToDictionary(c => c.Defines[0]);
-                        method = Dispatched(info, receiver, defs, lookups, layout);
+                        method = Dispatched(info, receiver, defs, lookups, layout, virtualSlot);
                         dispatched = true;
                         if (method is null) continue;
                     }
@@ -156,15 +157,20 @@ internal static class InvokerCallsPass
     }
 
     /// <summary>
-    /// 分派查找得到的方法：接口槽 VirtualInvokeData.method，或泛型虚方法的解析结果（其声明槽来自接口查找或接收者类的虚表）。
+    /// 分派查找得到的方法：接口槽 VirtualInvokeData.method，接收者类的虚表槽（按接收者的静态类型解析），或泛型虚方法的解析结果
+    /// （其声明槽来自接口查找或接收者类的虚表）。
     /// 查找的对象必须就是接收者：invoker 不重新分派，接收者换了对象就不是这次查找的方法。
     /// </summary>
-    private static MethodRef? Dispatched(Expr info, Expr receiver, IdiomRewriter.Defs defs, Dictionary<Variable, Call> lookups, RuntimeStructLayout layout)
+    private static MethodRef? Dispatched(Expr info, Expr receiver, IdiomRewriter.Defs defs, Dictionary<Variable, Call> lookups, RuntimeStructLayout layout, Func<Expr, int, MethodRef?> virtualSlot)
     {
         Call? InterfaceLookup(Expr slot) => slot is Load { Width: 64 } load && SplitPass.Split(load.Address) is (Use data, var methodOffset) && methodOffset == (ulong)layout.VirtualInvokeDataMethod
             && lookups.TryGetValue(data.Variable, out var lookup) && lookup.Op!.Kind == OpKind.InterfaceInvokeData && defs.Expand(lookup.Arguments[0]) == receiver ? lookup : null;
         if (InterfaceLookup(info) is { Op.Operand: ValueTuple<object?, int> { Item1: DefinitionRef owner } operand })
             return DispatchResolution.Slot(owner, operand.Item2, interfaceOnly: true);
+        // 虚表就是接收者的类里的那一张，槽里取的是 method。
+        if (info is Load { Width: 64 } slotted && SplitPass.Split(slotted.Address) is (Load { Width: 64, Address: var dispatched }, var at) && dispatched == receiver
+            && at >= (ulong)(layout.ClassVtable + layout.VirtualInvokeDataMethod) && (at - (ulong)(layout.ClassVtable + layout.VirtualInvokeDataMethod)) % (ulong)layout.VirtualInvokeDataSize == 0)
+            return virtualSlot(receiver, (int)((at - (ulong)(layout.ClassVtable + layout.VirtualInvokeDataMethod)) / (ulong)layout.VirtualInvokeDataSize));
         if (info is not Use resolved || !lookups.TryGetValue(resolved.Variable, out var generic)
             || generic.Op is not { Kind: OpKind.ResolveGenericVirtual, Operand: MethodRef method }) return null;
         var declared = defs.Expand(generic.Arguments[0]);

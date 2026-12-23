@@ -128,9 +128,11 @@ public sealed class FunctionLifter
 
     private bool CheckSmallHelper(ulong target, int depth, HashSet<ulong> active, ref bool sawCycle)
     {
+        // 公开导出里也有这样的小函数（如取一个标志位的 il2cpp_class_is_valuetype），生成代码在别处把它写在体内；它自己不调用别的函数时才算。
+        var exported = facts.HelperKindAt(target) is HelperKind.Export;
         if (facts.Code.RegionOf(target) is not CodeRegion.Runtime
             || facts.IsInternalCallImplementation(target)
-            || facts.HelperKindAt(target) is not HelperKind.Unknown
+            || facts.HelperKindAt(target) is not (HelperKind.Unknown or HelperKind.Export)
             || knownCalls.Signature(target) is not null
             || facts.Code.At(target) is not { Size: <= SmallHelperBytes } range || range.Start != target
             || facts.Exceptions.HasExceptions(range)
@@ -155,7 +157,7 @@ public sealed class FunctionLifter
                 if (stmt is Assign assign && preservedVectors.Contains(assign.Target)) return false;
                 if (stmt is Call call)
                 {
-                    if (call.Kind is not (CallKind.Direct or CallKind.Tail) || call.Target is not Const callee)
+                    if (exported || call.Kind is not (CallKind.Direct or CallKind.Tail) || call.Target is not Const callee)
                         return false;
                     if (block.Start >= syntheticMask && !facts.Code.IsEntry(callee.Value))
                         return false;
@@ -194,7 +196,8 @@ public sealed class FunctionLifter
 
     /// <summary>
     /// 语义识别未注册的虚方法/接口/泛型虚调用器桩（不依赖符号名）：
-    /// 无递归、无异常区、无全局数据引用，仅读虚表/接口偏移表或调用 InterfaceLookup/GenericVirtualResolver 后经间接调用/尾跳派发。
+    /// 无递归、无异常区、无全局数据引用，仅读虚表/接口偏移表或调用 InterfaceLookup/GenericVirtualResolver 后经间接调用/尾跳派发，
+    /// 或把实参收进数组之后经实参里的 MethodInfo 的 invoker_method 调用（InvokerFuncInvoker 一族）。
     /// </summary>
     private bool IsDispatchInvoker(ulong target, MachineFunction inner, Call[] called)
     {
@@ -214,8 +217,14 @@ public sealed class FunctionLifter
             return HasClassTableAccess(lifted.Function, definitions, layout);
         var liftedIndirect = lifted.Function.Blocks.SelectMany(b => b.Statements).OfType<Call>()
             .Where(c => c.Kind is CallKind.Indirect or CallKind.TailIndirect).ToArray();
-        return liftedIndirect.Length > 0 && liftedIndirect.All(c => IsVtableDispatchTarget(c.Target, definitions, layout));
+        return liftedIndirect.Length > 0 && liftedIndirect.All(c => IsVtableDispatchTarget(c.Target, definitions, layout) || IsInvokerTarget(c.Target, definitions, layout));
     }
+
+    /// <summary>目标是入口实参所指结构里 invoker_method 处的指针。</summary>
+    private bool IsInvokerTarget(Expr target, IReadOnlyDictionary<Variable, Expr> definitions, Runtime.RuntimeStructLayout layout) =>
+        ExpandDefinitions(target, definitions) is Load { Width: 64, Address: Binary { Op: BinOp.Add, Left: var method, Right: Const offset } } && offset.Value == (ulong)layout.MethodInvoker
+            && (method switch { Use { Variable: { Version: 0, Storage: var entry } } => entry, Entry { Storage: var entry } => entry, _ => (Storage?)null }) is { } passed
+            && Machine.Convention.IntegerArguments.Contains(passed);
 
     private static Expr ExpandDefinitions(Expr expr, IReadOnlyDictionary<Variable, Expr> definitions, int depth = 0) =>
         depth >= 8 ? expr : ExprMap.Map(expr, node => node is Use use && definitions.TryGetValue(use.Variable, out var value)

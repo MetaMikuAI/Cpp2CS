@@ -96,6 +96,7 @@ internal static class InternalCallAndHelperChecks
         OutlinedInvokerInliningCases(check);
         SmallHelperExpansionCases(check);
         SplitArmInterfaceSlotZeroAndBridgeCases(check);
+        TemplateExpansionCases(check);
         StaticCrtImportAndExceptionHelperSymbolCases(check);
         ReadOnlyStringSectionCases(check);
     }
@@ -905,6 +906,65 @@ internal static class InternalCallAndHelperChecks
             && regReturn?.Value is { } rv
             && UnwrapDef(rv) is Const { Value: 20 },
             "两层展开时内层改名的保留寄存器初值取外层改名后的当前值而非最外层调用方值");
+    }
+
+    /// <summary>托管代码不直接调用的 helper 不在目录里，要到问起时才认得出。</summary>
+    private sealed class OnDemandDirectory(IReadOnlyDictionary<ulong, RuntimeHelper> listed, RuntimeHelper inner) : IHelperDirectory
+    {
+        public IReadOnlyDictionary<ulong, RuntimeHelper> Helpers => listed;
+        public RuntimeHelper? At(ulong address) => listed.GetValueOrDefault(address);
+        public RuntimeHelper? FrozenAt(ulong address) => At(address);
+        public RuntimeHelper? InternalCall(ulong address) => At(address) ?? (address == inner.Address ? inner : null);
+    }
+
+    /// <summary>运行时里的小函数：公开导出、模板内部调用的 helper、经 MethodInfo 的 invoker_method 转调的包装。</summary>
+    private static void TemplateExpansionCases(Assertions check)
+    {
+        var layout = RuntimeLayoutTable.Get(TargetAbi.Itanium);
+        var (x0, x1) = (Storage.Gpr(0), Storage.Gpr(1));
+        const ulong caller = 0x1000, exportLeaf = 0x2000, exportCaller = 0x2100, invoker = 0x2200, stranger = 0x2300, template = 0x2400, unknown = 0x2500, inner = 0x3000, nameless = 0x3100;
+        (ulong Start, ulong Size)[] runtime = [(exportLeaf, 8), (exportCaller, 8), (invoker, 8), (stranger, 8), (template, 8), (unknown, 8), (inner, 200), (nameless, 200)];
+        var map = new StubCodeMap(MinimalImage(), [], [new CodeFunction(caller, caller + 28, CodeRegion.Managed, BoundaryEvidence.EhFrame),
+            .. runtime.Select(r => new CodeFunction(r.Start, r.Start + r.Size, CodeRegion.Runtime, BoundaryEvidence.Reference))]);
+        Stmt[] Through(ulong at, int offset) => [new Call(at, CallKind.Indirect, new Load(new Binary(BinOp.Add, new Read(x1, 64), Expr.C((ulong)offset, 64), 64), 64))];
+        ulong[] called = [exportLeaf, exportCaller, invoker, stranger, template, unknown];
+        var program = new Dictionary<ulong, Stmt[]>
+        {
+            [caller + 24] = [new Return(caller + 24)],
+            [exportLeaf] = [new Assign(exportLeaf, x0, Expr.C(0, 64))], [exportLeaf + 4] = [new Return(exportLeaf + 4)],
+            [exportCaller] = [new Call(exportCaller, CallKind.Direct, Expr.C(exportLeaf, 64))], [exportCaller + 4] = [new Return(exportCaller + 4)],
+            [invoker] = Through(invoker, layout.MethodInvoker), [invoker + 4] = [new Return(invoker + 4)],
+            [stranger] = Through(stranger, layout.MethodInvoker + 8), [stranger + 4] = [new Return(stranger + 4)],
+            [template] = [new Call(template, CallKind.Direct, Expr.C(inner, 64))], [template + 4] = [new Return(template + 4)],
+            [unknown] = [new Call(unknown, CallKind.Direct, Expr.C(nameless, 64))], [unknown + 4] = [new Return(unknown + 4)],
+            [inner] = [new Return(inner)], [nameless] = [new Return(nameless)],
+        };
+        for (var k = 0; k < called.Length; k++) program[caller + (ulong)k * 4] = [new Call(caller + (ulong)k * 4, CallKind.Direct, Expr.C(called[k], 64))];
+        var facts = new BaseFacts
+        {
+            Model = new ProgramModel
+            {
+                Image = map.Image, MetadataVersion = 31, Assemblies = [], Types = [], Methods = [], Fields = [], RuntimeTypes = [], MethodSpecs = [], FieldRefs = [], StringLiterals = [],
+                Code = new Dictionary<ulong, IReadOnlyList<CodeOwner>>(),
+            },
+            Code = map, Machine = new StubMachine(program), RuntimeLayout = layout, Abi = new ManagedAbi(new StubLayouts(), layout),
+            Helpers = new OnDemandDirectory(new[] { exportLeaf, exportCaller }.ToDictionary(a => a, a => new RuntimeHelper(a, HelperKind.Export, "test", "test", 1)), new(inner, HelperKind.ClassInit, null, "test", 0)),
+            Registrations = new Registrations
+            {
+                CodeRegistration = 0, MetadataRegistration = 0, Entries = [], ByAddress = new Dictionary<ulong, CodeEntry[]>(), Rgctx = new Dictionary<(string, uint), RgctxEntry[]>(), MetadataUsageSlots = [],
+                TypePointers = new Dictionary<ulong, int>(), InvokerOf = new Dictionary<MethodDef, int>(),
+            },
+        };
+        var lifted = new FunctionLifter(facts) { InlinesClosures = true }.Lift(caller, null, null, simplify: true, promoteFrameSlots: false);
+        var kept = lifted.Function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Select(c => (c.Target as Const)?.Value ?? 0).ToHashSet();
+        check.True(lifted.Succeeded && !kept.Contains(exportLeaf) && kept.Contains(exportCaller), "自己不调用别的函数的公开导出展开在调用处；反例：还调用别的函数的不展开");
+        check.True(!kept.Contains(invoker) && kept.Contains(stranger), "经 MethodInfo 的 invoker_method 转调的包装展开；反例：转调的是别的字段");
+        check.True(!kept.Contains(template) && kept.Contains(inner) && kept.Contains(unknown), "模板里调用的 helper 到问起时才认得出，模板照样展开；反例：认不出的不展开");
+        // 模板展开之后，对内层 helper 的调用同样要认得出身份和签名。
+        var program31 = new ProgramFacts(facts);
+        Call Direct(ulong target) => new(0, CallKind.Direct, Expr.C(target, 64));
+        check.True(new IdiomRewriter(program31).HelperOf(Direct(inner))?.Kind == HelperKind.ClassInit && new IdiomRewriter(program31).HelperOf(Direct(nameless)) is null, "展开之后露出来的 helper 按需取得身份；反例：认不出的没有身份");
+        check.True(((ICallFacts)program31).ResolveSignature(inner) is not null && ((ICallFacts)program31).ResolveSignature(nameless) is null, "展开之后露出来的 helper 按需取得签名；反例：认不出的没有签名");
     }
 
     private static void SplitArmInterfaceSlotZeroAndBridgeCases(Assertions check)
