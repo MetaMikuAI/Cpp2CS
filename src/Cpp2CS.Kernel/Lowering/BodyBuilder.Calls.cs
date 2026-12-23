@@ -357,7 +357,7 @@ internal sealed partial class BodyBuilder
             owner.constructions[(ResultSym)Result] = call;
             if (owner.inlinedConstructions.Find(call) is not { } inlined) return;
             var local = owner.Local(Result, inlined.Type);
-            owner.pendingConstructions[local.Variable] = new(inlined.Address, inlined.Type, inlined.Base) { Block = block.Start };
+            owner.pendingConstructions[local.Variable] = new(inlined.Address, inlined.Type, inlined.Base) { Block = block.Start, Allocation = call.Address };
         }
         public MethodRef? ExceptionConstructor(string fullName) => owner.Constructor(fullName);
         public bool IsCurrent(MethodRef target) => target.Method == owner.analysis.Method.Method;

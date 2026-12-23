@@ -42,7 +42,7 @@ internal static partial class InlineRulesChecks
         (MethodRef Method, ManagedBody Body)[] templates = [(Env.Ref(f.Root), Body(Env.Ref(f.Root), new ManagedReturn(1, null))), (Env.Ref(f.Create), Body(Env.Ref(f.Create), template)), .. more ?? []];
         MethodRecoveryResult? Summary(MethodRef m) => templates.FirstOrDefault(t => t.Method.Equals(m)) is { Body: { } found } ? new(m, 0x100, found, []) : null;
         var result = new InlineProof(f.E.Types, body.Method, Summary, new InlineEvidence(f.E.Types, Env.Ref(f.Caller), Summary, witnessed: [])).Run(body,
-            new Dictionary<Variable, PendingConstruction> { [f.Made.Variable] = new(0x10, f.Type, visible ? Env.Ref(f.Root) : null) { Block = allocation ?? 0 } }, 20);
+            new Dictionary<Variable, PendingConstruction> { [f.Made.Variable] = new(0x10, f.Type, visible ? Env.Ref(f.Root) : null) { Block = allocation ?? 0, Allocation = 0x10 } }, 20);
         written = result.Body;
         var made = result.Body.Blocks.SelectMany(b => b.Statements).OfType<ManagedAssignment>().Where(a => a.Value is NewObjectValue).ToArray();
         return result.Holes.Count == 0 && made is [{ Value: NewObjectValue { Transparent: true } value }] ? value : null;
@@ -60,6 +60,13 @@ internal static partial class InlineRulesChecks
             check.True(Built(f, Caller(visible, 9), visible, Template(visible)) is { Arguments: [ArgumentValue { Index: 0 }] } made && made.Constructor.Method == f.Create, $"{what}：两个字段的写入收进构造函数，实参由字段写入定出");
             check.True(Built(f, Caller(visible, 8), visible, Template(visible)) is null, $"反例，{what}：写进字段的内容与构造函数不同，写不成");
         }
+
+        // 构造函数开头是一次内存屏障，它在第一次用到对象之前：区域从分配处算起，屏障收进构造函数，构造之后的那次留在外面。
+        var fence = f.E.AddMethod(f.E.AddType(f.E.Core, "System.Threading", "Interlocked", TypeAttributes.Public | TypeAttributes.Class), "MemoryBarrier", MethodAttributes.Public | MethodAttributes.Static, f.E.Void);
+        ManagedCall Fence(ulong at) => new(at, new ManagedInvocation(Env.Ref(fence), null, [], false), null);
+        check.True(Built(f, Body(Env.Ref(f.Caller), Fence(0x11), f.Set(0x12, f.Made, f.Next, nine), Fence(0x13), f.Set(0x14, f.Made, f.Kind, x), Fence(0x15), f.Set(0x16, f.Made, f.Next, x), new ManagedReturn(0x17, f.Made)), false,
+            [Fence(1), f.Set(2, f.This, f.Next, nine), Fence(3), f.Set(4, f.This, f.Kind, x), new ManagedReturn(5, null)])?.Constructor.Method == f.Create
+            && written!.Blocks[0].Statements is [ManagedAssignment { Value: NewObjectValue }, ManagedCall, ManagedStore, ManagedReturn], "构造函数开头的屏障收进构造函数，不留在 newobj 之前");
 
         // 什么也不做的构造函数：内联之后不留痕迹，后面的字段写入照旧留在外面。
         var plain = f.E.AddMethod(f.Node, ".ctor", Constructor, f.E.Void);

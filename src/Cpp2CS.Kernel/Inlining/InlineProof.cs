@@ -7,8 +7,9 @@ namespace Cpp2CS.Recovery.Inlining;
 /// <summary>新对象上还没有证出来的构造。Base 是看得见的基类构造调用；它也内联没了时为 null，Address 是分配处。</summary>
 internal sealed record PendingConstruction(ulong Address, DefinitionRef Allocated, MethodRef? Base)
 {
-    /// <summary>分配所在的块。</summary>
+    /// <summary>分配所在的块与分配的地址。</summary>
     public ulong? Block { get; init; }
+    public ulong? Allocation { get; init; }
 }
 
 /// <summary>内联逆的结果；Rules 是按原生代码直接写出的访问（inline.unfolded）与成立的内联证明（inline.proof）。</summary>
@@ -897,15 +898,18 @@ internal sealed class InlineProof
             if (constructed.Contains(variable) || pending.Base is { } parent && PendingCall(body, variable, parent) is null) continue;
             var (program, facts) = Analysis(body);
             var allocated = pending.Block is { } at && program.Blocks.ContainsKey(at) ? at : program.Entry;
-            // 起点：基类构造所在的块里第一次用到对象的地方；更早的块里已经用到时，再从那里试。
-            var starts = new List<(ulong Block, int Index)>();
+            // 第一次用到对象的地方：基类构造所在的块里的，和更早的块里的。分配在循环外、第一次使用在循环里时，构造在分配所在的块里就做完了。
             var called = pending.Base is { } own ? PendingCall(body, variable, own) : null;
-            if (called is var (calledBlock, calledIndex)) starts.Add((calledBlock, program.Blocks[calledBlock].Statements.Take(calledIndex + 1).ToList().FindIndex(s => Program.Uses(s).Contains(variable))));
-            if (FirstUse(program, variable, allocated) is { } use && !starts.Contains(use)) starts.Add(use);
-            if (starts.Count == 0) { failed[variable] = "说不清对象从哪里开始使用"; continue; }
-            // 分配在循环外、第一次使用在循环里：构造在分配所在的块里就做完了，区域从那里算起。
-            starts = starts.Select(s => Repeats(program, s.Block, allocated) ? (allocated, program.Blocks[allocated].Statements.Count - 1) : s).Distinct().ToList();
-            var anchor = called ?? starts[0];
+            var used = new List<(ulong Block, int Index)>();
+            if (called is var (calledBlock, calledIndex)) used.Add((calledBlock, program.Blocks[calledBlock].Statements.Take(calledIndex + 1).ToList().FindIndex(s => Program.Uses(s).Contains(variable))));
+            if (FirstUse(program, variable, allocated) is { } use) used.Add(use);
+            if (used.Count == 0) { failed[variable] = "说不清对象从哪里开始使用"; continue; }
+            used = used.Select(s => Repeats(program, s.Block, allocated) ? (allocated, program.Blocks[allocated].Statements.Count - 1) : s).Distinct().ToList();
+            var anchor = called ?? used[0];
+            // 起点：内联的构造函数紧接着分配开始，先从那里试；中间夹着别的语句时不成立，再从第一次用到的地方往前试。
+            // 只从后面起步，构造函数开头的内存屏障会留在 newobj 之前。
+            var starts = used.SelectMany(s => Before(program, s, allocated));
+            if (pending.Allocation is { } made && program.Blocks[allocated].Statements.ToList().FindIndex(s => s.Address > made) is >= 0 and var next) starts = starts.Prepend((allocated, next));
             var local = program.LocalOf(variable)!;
             var prover = Prover();
             var reasons = new List<string>();
@@ -917,7 +921,7 @@ internal sealed class InlineProof
                 if (Template(method) is not { } template) { reasons.Add(definition.Address == 0 ? "构造函数没有原生代码" : "构造函数不能作模板"); continue; }
                 if (pending.Base is null && definition.Parameters.Count == 0 && LeavesNothing(template) && evidence.CallFailure(method, pending.Allocated, null) is null) { empty = method; continue; }
                 string? nearest = null;
-                foreach (var (block, start) in starts.SelectMany(s => Before(program, s, allocated)).Distinct())
+                foreach (var (block, start) in starts.Distinct())
                 {
                     if (Spent) { reasons.Add(Exhausted); break; }
                     var outcome = Prove(prover, program, facts, block, start, new Candidate(method, template, ReplacementKind.Construct, local),
@@ -941,10 +945,10 @@ internal sealed class InlineProof
             }
             if (!done && empty is not null)
             {
-                var (block, first) = starts[0];
-                var made = new ManagedAssignment(program.Blocks[block].Statements[first].Address, local, new NewObjectValue(empty, []) { Transparent = true, ProofBody = Template(empty)!.Body });
-                body = Adopt(body with { Blocks = body.Blocks.Select(b => b.Address != block ? b : b with { Statements = [.. b.Statements.Take(first), made, .. b.Statements.Skip(first)] }).ToArray() },
-                    made.Address, "construct+empty", empty);
+                var (block, first) = used[0];
+                var written = new ManagedAssignment(program.Blocks[block].Statements[first].Address, local, new NewObjectValue(empty, []) { Transparent = true, ProofBody = Template(empty)!.Body });
+                body = Adopt(body with { Blocks = body.Blocks.Select(b => b.Address != block ? b : b with { Statements = [.. b.Statements.Take(first), written, .. b.Statements.Skip(first)] }).ToArray() },
+                    written.Address, "construct+empty", empty);
                 done = true;
             }
             if (done) constructed.Add(variable);
