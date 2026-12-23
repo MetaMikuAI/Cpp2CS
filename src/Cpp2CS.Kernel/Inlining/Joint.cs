@@ -69,6 +69,8 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     public bool Expand { get; init; }
     /// <summary>复核：有可展开的调用被当作同一个事件比较过；失败时可以展开再试。</summary>
     public bool Whole { get; private set; }
+    /// <summary>模板里真实调用、不可访问的成员又正在其中的方法：它单独编译时没有内联，在调用方里却一起内联了。</summary>
+    public IReadOnlySet<MethodRef> Opened { get; init; } = new HashSet<MethodRef>();
     /// <summary>方法体没有事件，也没有对外可见的写入。</summary>
     public Func<Program, bool>? ReadOnly { get; init; }
     /// <summary>发现：模板的形参（下标 0 为 this，i + 1 为第 i 个形参）。</summary>
@@ -531,7 +533,10 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     private Program? Unfoldable(JointPath path, bool a, EventInfo evt)
     {
         var side = a ? path.A : path.B;
-        if (side.Frames.Count > UnfoldDepth || !evt.Inlined) return null;
+        if (side.Frames.Count > UnfoldDepth) return null;
+        // 模板里的真实调用：单独编译时没有内联，在调用方里却可能一起内联了，各处的取舍不同。只展开调用方访问不到、要证的成员又在其中的；
+        // 访问得到的那种，调用方里内联的部分会先折回成对它的调用，两侧直接对得上。
+        if (!evt.Inlined && !((mode == JointMode.Discovery ? a : !a && side.Frames.Count > 1) && evt.Identity is MethodRef target && Opened.Contains(target))) return null;
         if (evt.Kind == EventKind.Call && evt.Identity is MethodRef method)
         {
             if (method.Method.IsAbstract || evt.Virtual && method.Method.IsOverridable && !ExactReceiver(side, evt.Receiver)) return null;

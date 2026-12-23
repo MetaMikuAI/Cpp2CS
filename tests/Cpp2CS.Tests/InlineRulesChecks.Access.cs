@@ -96,6 +96,9 @@ internal static partial class InlineRulesChecks
         Access_BoxedBaseCall(check);
         Access_NestedMergeKeepsInterface(check);
         Access_InternalCallNames(check);
+        Access_FieldBehindHiddenHelper(check);
+        Access_HelperInlinedOnlyInCaller(check);
+        Access_SlowPathStaysCalled(check);
         Access_FlagPassedBefore(check);
         Access_WrittenBeforeBinding(check);
         Access_StorageAfterBinding(check);
@@ -511,6 +514,74 @@ internal static partial class InlineRulesChecks
     }
 
     private static ManagedCall Inlined(ManagedCall call) => call with { Inlined = true };
+
+    /// <summary>公开方法自己又内联了私有方法：它的方法体里那次调用已经折回，字段要到私有方法里才看得到。</summary>
+    private static void Access_FieldBehindHiddenHelper(Assertions check)
+    {
+        foreach (var same in new[] { true, false })
+        {
+            var f = new Lab();
+            var box = f.Class("Box");
+            var type = Env.Ref(box);
+            var secret = f.E.AddField(box, "secret", FieldAttributes.Private, f.E.Int32);
+            var core = f.E.AddMethod(box, "GetCore", MethodAttributes.Private, f.E.Int32);
+            var get = f.Instance(box, "Get", f.E.Int32);
+            var self = new ArgumentValue(-1, type, 64);
+            ManagedValue Twice(ManagedValue value) => new BinaryValue(BinOp.Add, value, value, f.E.Int32, 32);
+            var (held, own) = (f.Local(1, f.E.Int32), f.Local(5, f.E.Int32));
+            var caller = f.Caller(f.E.Int32, ("b", type));
+            var result = f.Fold(caller, f.One(caller, f.NotNull(0xf, f.Arg(0, type)), f.Let(0x10, held, f.Field(f.Arg(0, type), secret, 0x10)), new ManagedReturn(0x11, same ? Twice(held) : held)),
+                (core, f.One(core, f.Let(1, own, f.Field(self, secret)), new ManagedReturn(2, Twice(own)))),
+                (get, f.One(get, Inlined(f.Call(1, core, own, self)), new ManagedReturn(2, own))));
+            check.Equal(same, Lab.Found(result, get) is not null, same ? "访问权限：经私有方法读字段的公开方法也是候选" : "访问权限：算出来的不是那个值时不折回");
+        }
+    }
+
+    /// <summary>包装方法单独编译时真的调用了私有方法，内联进调用方时却连它一起内联了：模板里的这次调用要展开。被调的方法访问得到时，先折回的是它自己。</summary>
+    private static void Access_HelperInlinedOnlyInCaller(Assertions check)
+    {
+        foreach (var (name, access, extra) in new[] { ("私有方法", MethodAttributes.Private, false), ("私有方法里还有别的事件", MethodAttributes.Private, true), ("公开方法", MethodAttributes.Public, false) })
+        {
+            var f = new Lab();
+            var native = f.Hidden(f.Pool, "Native", f.E.Void, ("x", f.E.Int32), ("kind", f.E.Int32));
+            var core = f.E.AddMethod(f.Pool, "Core", access | MethodAttributes.Static, f.E.Void, ("x", f.E.Int32));
+            var wrapper = f.Method(f.Pool, "Wrapper", f.E.Void, ("x", f.E.Int32));
+            var caller = f.Caller(f.E.Void, ("n", f.E.Int32));
+            ManagedStatement[] more = extra ? [f.Call(1, f.Look, null, null)] : [];
+            var result = f.Fold(caller, f.One(caller, f.Secret(0x10, native, null, null, f.Arg(0, f.E.Int32), f.Int(2)), new ManagedReturn(0x11, null)),
+                (core, f.One(core, [.. more, f.Call(2, native, null, null, f.Arg(0, f.E.Int32), f.Int(2)), new ManagedReturn(3, null)])),
+                (wrapper, f.One(wrapper, f.Call(1, core, null, null, f.Arg(0, f.E.Int32)), new ManagedReturn(2, null))));
+            check.Equal(access == MethodAttributes.Private && !extra, Lab.Found(result, wrapper) is not null, $"访问权限：包装里真实调用的方法在调用方里也内联了，{name}");
+            if (access == MethodAttributes.Public) check.True(Lab.Found(result, core) is not null, "访问权限：包装里真实调用的方法访问得到时折回成它自己");
+        }
+    }
+
+    /// <summary>快路径内联、慢路径仍是真实调用（列表的 Add）：调用方自己也调用了那个私有方法，两次调用要对应，不能把模板里的展开。</summary>
+    private static void Access_SlowPathStaysCalled(Assertions check)
+    {
+        var f = new Lab();
+        var list = f.Class("Bag");
+        var type = Env.Ref(list);
+        var (size, room) = (f.E.AddField(list, "size", FieldAttributes.Private, f.E.Int32), f.E.AddField(list, "room", FieldAttributes.Private, f.E.Int32));
+        var slow = f.E.AddMethod(list, "AddWithResize", MethodAttributes.Private, f.E.Void);
+        var add = f.Instance(list, "Add", f.E.Void);
+        var self = new ArgumentValue(-1, type, 64);
+        ManagedValue More(ManagedValue value) => new BinaryValue(BinOp.Add, value, f.Int(1), f.E.Int32, 32);
+        ManagedBody Added(MethodDef method, ulong at, ManagedValue bag, bool pending)
+        {
+            var (n, m) = (f.Local(1, f.E.Int32), f.Local(2, f.E.Int32));
+            ulong P(ulong address) => pending ? address : 0;
+            return f.Blocks(method,
+                (at, [.. pending ? new ManagedStatement[] { f.NotNull(at, bag) } : [], f.Let(at + 1, n, f.Field(bag, size, P(at + 1))), f.Let(at + 2, m, f.Field(bag, room, P(at + 2))), new ManagedBranch(at + 3, f.Equal(n, m, Cond.Ult), Lab.To(at + 8), Lab.To(at + 4))]),
+                (at + 4, [f.Call(at + 4, slow, null, bag) with { Pending = pending ? Denied(at + 4) : null }, new ManagedJump(at + 5, Lab.To(at + 10))]),
+                (at + 8, [new ManagedStore(at + 8, f.Field(bag, size, P(at + 8), pending), More(n)), new ManagedJump(at + 9, Lab.To(at + 10))]),
+                (at + 10, [new ManagedReturn(at + 10, null)]));
+        }
+        var caller = f.Caller(f.E.Void, ("b", type));
+        var result = f.Fold(caller, Added(caller, 0x10, f.Arg(0, type), true), (add, Added(add, 1, self, false)),
+            (slow, f.One(slow, f.Call(1, f.Look, null, null), new ManagedStore(2, f.Field(self, room), f.Int(8)), new ManagedReturn(3, null))));
+        check.True(Lab.Found(result, add) is not null, "访问权限：慢路径在两边都是真实调用时照常对应");
+    }
 
     /// <summary>写入时位置还用形参表示，之后形参绑定到调用方的对象：读这个对象的字段读到的就是写进去的内容。</summary>
     private static void Access_StorageAfterBinding(Assertions check)

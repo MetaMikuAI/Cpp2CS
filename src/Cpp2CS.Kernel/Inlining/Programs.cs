@@ -48,8 +48,20 @@ internal sealed class Program
     /// <summary>块中第 index 条语句产生的事件数（调用、分配、装箱、委托）。</summary>
     public int EventsAt(ulong block, int index) => Units[BlockUnits[block]].Ops.Count(o => o.Statement == index && o is CallOp or ValueEventOp);
 
-    /// <summary>方法体中可能产生事件的微指令数：无环方法体每条路径上的事件数不超过它。</summary>
-    public int EventBound => Units.Sum(u => u.Ops.Count(o => o is CallOp or ValueEventOp));
+    /// <summary>方法体中可能产生事件的微指令数，展开的调用按被调方法的算：无环方法体每条路径上的事件数不超过它。</summary>
+    /// <param name="opened">模板里对它的真实调用也能展开的方法（<see cref="Joint.Opened"/>）。只增不减，缓存以个数为版本。</param>
+    public int EventBound(Func<MethodRef, Program?> templates, IReadOnlySet<MethodRef> opened)
+    {
+        if (events is var (version, known) && version == opened.Count) return known;
+        // 递归中按一个事件算。
+        events = (opened.Count, 1);
+        var bound = Units.SelectMany(u => u.Ops).Where(o => o is CallOp or ValueEventOp)
+            .Sum(o => Callee(o) is var (method, inlined) && (inlined || opened.Contains(method)) && templates(method) is { } inner ? Math.Max(1, inner.EventBound(templates, opened)) : 1);
+        events = (opened.Count, bound);
+        return bound;
+    }
+
+    private (int Version, int Bound)? events;
     public required IReadOnlyDictionary<ulong, ManagedBlock> Blocks { get; init; }
 
     private const int MaxReturnPaths = 1024;
@@ -463,8 +475,8 @@ internal sealed class Program
 
     // ---- 事件的静态概况（展开与起点的必要条件） ----
 
-    private HashSet<MethodRef>? reach;
-    private bool? silent;
+    private (int Version, HashSet<MethodRef> Methods)? reach;
+    private (int Version, bool Value)? silent;
 
     /// <summary>共同执行展开调用的最大深度。</summary>
     public const int UnfoldDepth = 5;
@@ -478,12 +490,16 @@ internal sealed class Program
         _ => null,
     };
 
+    /// <summary>方法体里的调用与构造，以及是不是从内联代码折回来的。</summary>
+    public IEnumerable<(MethodRef Method, bool Inlined)> Callees => Units.SelectMany(u => u.Ops).Select(Callee).OfType<(MethodRef, bool)>();
+
     /// <summary>
     /// 方法体可能发出的调用与构造：方法体中的，以及展开深度之内内联调用的模板中的（共同执行中它们可以展开）。按层计算，是上近似。
     /// </summary>
-    public HashSet<MethodRef> Reach(Func<MethodRef, Program?> templates)
+    /// <param name="opened">见 <see cref="EventBound"/>。</param>
+    public HashSet<MethodRef> Reach(Func<MethodRef, Program?> templates, IReadOnlySet<MethodRef> opened)
     {
-        if (reach is not null) return reach;
+        if (reach is var (version, known) && version == opened.Count) return known;
         var result = new HashSet<MethodRef>();
         var seen = new HashSet<Program>(ReferenceEqualityComparer.Instance) { this };
         var level = new List<Program> { this };
@@ -491,33 +507,35 @@ internal sealed class Program
         {
             var next = new List<Program>();
             foreach (var program in level)
-                foreach (var (method, inlined) in program.Units.SelectMany(u => u.Ops).Select(Callee).OfType<(MethodRef, bool)>())
+                foreach (var (method, inlined) in program.Callees)
                 {
                     result.Add(method);
-                    if (inlined && depth < UnfoldDepth && templates(method) is { } inner && seen.Add(inner)) next.Add(inner);
+                    if ((inlined || opened.Contains(method)) && depth < UnfoldDepth && templates(method) is { } inner && seen.Add(inner)) next.Add(inner);
                 }
             level = next;
         }
-        return reach = result;
+        reach = (opened.Count, result);
+        return result;
     }
 
     /// <summary>
     /// 可能不发出事件就返回：存在一条到达返回的路径，途中的事件都是可展开的内联调用、且被调方法本身可能不发出事件就返回。
     /// 递归中的方法按可能处理（上近似）。
     /// </summary>
-    public bool Silent(Func<MethodRef, Program?> templates)
+    public bool Silent(Func<MethodRef, Program?> templates, IReadOnlySet<MethodRef> opened)
     {
-        if (silent is { } known) return known;
+        if (silent is var (version, known) && version == opened.Count) return known;
         if (silencing) return true;
         silencing = true;
-        var result = SilentPath(templates);
+        var result = SilentPath(templates, opened);
         silencing = false;
-        return (silent = result).Value;
+        silent = (opened.Count, result);
+        return result;
     }
 
     private bool silencing;
 
-    private bool SilentPath(Func<MethodRef, Program?> templates)
+    private bool SilentPath(Func<MethodRef, Program?> templates, IReadOnlySet<MethodRef> opened)
     {
         var visited = new HashSet<int>();
         var queue = new Queue<int>([BlockUnits[Entry]]);
@@ -526,7 +544,7 @@ internal sealed class Program
             if (!visited.Add(index)) continue;
             foreach (var op in Units[index].Ops)
             {
-                if (op is CallOp or ValueEventOp && (Callee(op) is not (var callee, true) || templates(callee) is not { } inner || !inner.Silent(templates))) goto blocked;
+                if (op is CallOp or ValueEventOp && (Callee(op) is not var (callee, inlined) || !inlined && !opened.Contains(callee) || templates(callee) is not { } inner || !inner.Silent(templates, opened))) goto blocked;
                 switch (op)
                 {
                     case ReturnOp: return true;

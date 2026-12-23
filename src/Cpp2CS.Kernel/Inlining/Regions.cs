@@ -62,6 +62,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
 
     /// <summary>见 <see cref="Joint.ReadOnly"/>。</summary>
     public Func<Program, bool>? ReadOnly { get; init; }
+    /// <summary>见 <see cref="Joint.Opened"/>。</summary>
+    public IReadOnlySet<MethodRef> Opened { get; init; } = new HashSet<MethodRef>();
     /// <summary>值类型构造的证明：给定各叶子的值，解出构造函数与实参（9.2）。</summary>
     public Func<DefinitionRef, IReadOnlyList<(IReadOnlyList<FieldRef> Path, ManagedValue Value)>, ValueConstruction?>? ValueConstruction { get; init; }
 
@@ -390,6 +392,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
                 Eager = new HashSet<(Program, int, int)>(eager),
                 Strict = attempt.Strict,
                 ReadOnly = ReadOnly,
+                Opened = Opened,
                 Formals = [.. attempt.Formals, .. attempt.Contents0.Values],
                 Produced = attempt.Outputs.TryGetValue(-1, out var made) ? a => attempt.Interpreter.ReadValue(a, attempt.OutputCell(made), made.Type, false) : null,
             };
@@ -1919,7 +1922,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             {
                 A = WithUnchanged(oldSide, shared), B = WithUnchanged(newSide, shared), Phi = attempt.Entry.Phi,
             };
-            var joint = new Joint(interpreter, templates, JointMode.Validation) { PathBudget = 512, Exact = attempt.Candidate.Exact, Expand = expand, ReadOnly = ReadOnly };
+            var joint = new Joint(interpreter, templates, JointMode.Validation) { PathBudget = 512, Exact = attempt.Candidate.Exact, Expand = expand, ReadOnly = ReadOnly, Opened = Opened };
             var outcomes = joint.Run(path, true);
             whole = joint.Whole;
             return outcomes.FirstOrDefault(o => !o.Success)?.Failure;

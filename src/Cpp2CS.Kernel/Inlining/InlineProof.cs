@@ -99,9 +99,40 @@ internal sealed class InlineProof
         return true;
     }
 
+    /// <summary>
+    /// 模板里有没有要找的成员：看模板自己，以及它调用的、调用方访问不到的方法——那次调用在模板里已经折回，或者单独编译时没有内联，
+    /// 不可访问的成员要到被调的方法里看。被调的方法访问得到时不再往里看：它自己就是候选，不需要更外层的。
+    /// 没有内联的调用只看一层，并且被调的方法要访问得到这个成员：每看一个方法都要先恢复它，沿着真实调用一直看下去会牵出大半个程序。
+    /// </summary>
+    private bool Within(Program template, Func<MethodRef, bool> reaches, Func<Program, bool> found)
+    {
+        var seen = new HashSet<Program>(ReferenceEqualityComparer.Instance) { template };
+        var pending = new Queue<(Program, MethodRef?)>([(template, null)]);
+        while (pending.TryDequeue(out var next))
+        {
+            var (program, through) = next;
+            if (found(program))
+            {
+                if (through is not null) opened.Add(through);
+                return true;
+            }
+            foreach (var (method, inlined) in program.Callees)
+                if (Hidden(method) && (inlined || through is null && evidence.Opens(method) && reaches(method)) && Template(method) is { } inner && seen.Add(inner)) pending.Enqueue((inner, inlined ? through : method));
+        }
+        return false;
+    }
+
+    /// <summary>见 <see cref="Joint.Opened"/>。</summary>
+    private readonly HashSet<MethodRef> opened = [];
+
+    private readonly Dictionary<MethodRef, bool> hidden = [];
+    /// <summary>调用方访问不到的方法。</summary>
+    private bool Hidden(MethodRef method) => hidden.TryGetValue(method, out var known) ? known
+        : hidden[method] = !ManagedAccess.Method(types, caller.Method.Owner, method, null);
+
     private LocalValue NewLocal(TypeRef type) => new(new Variable(Storage.Temp(1000 + nextLocal++), 1), type, types.ValueWidth(type));
 
-    private RegionProver Prover() => new(types, evidence, Template, NewLocal, Accessor) { ValueConstruction = ProveValueConstruction, ReadOnly = semantic.IsReadOnly };
+    private RegionProver Prover() => new(types, evidence, Template, NewLocal, Accessor) { ValueConstruction = ProveValueConstruction, ReadOnly = semantic.IsReadOnly, Opened = opened };
 
     // ---- 预算 ----
 
@@ -217,11 +248,11 @@ internal sealed class InlineProof
             foreach (var method in evidence.Forwarders(receiver, target))
             {
                 if (Spent) break;
-                if (Template(method) is not { } template || !template.Reach(Template).Contains(target)
+                if (Template(method) is not { } template || !template.Reach(Template, opened).Contains(target)
                     || !PreservesInvocation(template, target)) continue;
                 var (program, facts) = Analysis(body);
-                var calls = template.Reach(Template);
-                foreach (var (block, index, _) in Starts(program, site.Block, site.Index, template.EventBound, s => Possible(s, calls)))
+                var calls = template.Reach(Template, opened);
+                foreach (var (block, index, _) in Starts(program, site.Block, site.Index, template.EventBound(Template, opened), s => Possible(s, calls)))
                 {
                     if (Spent) break;
                     var outcome = Prove(prover, program, facts, block, index, new Candidate(method, template, ReplacementKind.Call),
@@ -608,9 +639,9 @@ internal sealed class InlineProof
             var needed = new HashSet<Variable>();
             var (starts, impossible, uninitialized) = (0, 0, 0);
             var initializes = evidence.Initializes(method);
-            var calls = template.Reach(Template);
-            var silent = template.Silent(Template);
-            foreach (var (block, index, covered) in Starts(program, anchor.Block, anchor.Index, template.EventBound, s => Possible(s, calls)))
+            var calls = template.Reach(Template, opened);
+            var silent = template.Silent(Template, opened);
+            foreach (var (block, index, covered) in Starts(program, anchor.Block, anchor.Index, template.EventBound(Template, opened), s => Possible(s, calls)))
             {
                 starts++;
                 // 已有成立的区域时，更远的起点只有多含待证访问、或能包括模板在起点之前做过的判断，才可能更优。
@@ -745,8 +776,8 @@ internal sealed class InlineProof
         {
             if (method.Method.Name != ".ctor" && !ManagedAccess.Method(types, caller.Method.Owner, method, method.Method.IsStatic ? null : receiver)) continue;
             if (Template(method) is not { } template) continue;
-            var touches = template.Body.Blocks.SelectMany(b => b.Statements).SelectMany(s => ManagedValues.Of(s).Concat(ManagedValues.CopiedValues(s)))
-                .SelectMany(ManagedValues.Walk).Any(v => FieldAccessor.FieldOf(v) is { } f && f.Field == field.Field);
+            var touches = Within(template, m => ManagedAccess.Field(types, m, field, null), p => p.Body.Blocks.SelectMany(b => b.Statements).SelectMany(s => ManagedValues.Of(s).Concat(ManagedValues.CopiedValues(s)))
+                .SelectMany(ManagedValues.Walk).Any(v => FieldAccessor.FieldOf(v) is { } f && f.Field == field.Field));
             if (touches) found.Add((method, template));
         }
         return found
@@ -812,7 +843,7 @@ internal sealed class InlineProof
         return callCandidates[(target, receiver)] = Wrapping(list, target, receiver);
     }
 
-    /// <summary>可访问、方法体里调用目标方法的方法，按方法体从小到大。</summary>
+    /// <summary>可访问、方法体里调用目标方法（直接，或经它自己内联的方法）的方法，按方法体从小到大。</summary>
     private IReadOnlyList<(MethodRef Method, Program Template)> Wrapping(IEnumerable<MethodRef> methods, MethodRef target, TypeRef? receiver)
     {
         var found = new List<(MethodRef, Program)>();
@@ -822,19 +853,13 @@ internal sealed class InlineProof
             var accessReceiver = method.Method.IsStatic ? null : (receiver ?? method.DeclaringType);
             if (!ManagedAccess.Method(types, caller.Method.Owner, method, accessReceiver)) continue;
             if (Template(method) is not { } template) continue;
-            if (!CallsTarget(template.Body, target)) continue;
+            if (!Within(template, m => ManagedAccess.Method(types, m.Method.Owner, target, null), p => p.Callees.Any(c => SameMethod(c.Method, target)))) continue;
             found.Add((method, template));
         }
         return found
             .OrderBy(f => f.Item2.Body.Blocks.Sum(b => b.Statements.Count))
             .ThenBy(f => $"{f.Item1.Method.Owner.FullName}.{f.Item1.Method.Name}", StringComparer.Ordinal).ToArray();
     }
-
-    private static bool CallsTarget(ManagedBody body, MethodRef target) =>
-        body.Blocks.SelectMany(b => b.Statements).Any(statement =>
-            statement is ManagedCall call && SameMethod(Program.Target(call.Invocation), target)
-            || ManagedValues.Of(statement).Concat(ManagedValues.CopiedValues(statement)).SelectMany(ManagedValues.Walk).Any(value =>
-                value is StaticCallValue staticCall && SameMethod(staticCall.Method, target) || value is NewObjectValue created && SameMethod(created.Constructor, target)));
 
     private static bool SameMethod(MethodRef a, MethodRef b) =>
         a.Equals(b) || Joint.SharedCode(a, b) || Joint.SameSlot(a.Method, b.Method);

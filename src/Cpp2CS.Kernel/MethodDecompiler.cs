@@ -152,7 +152,7 @@ public sealed class MethodDecompiler
         List<PassStep>? passes = facts.Options.Diagnostics.PassHits ? [] : null;
         var waist = new List<Cpp2CS.Diagnostics.WaistViolation>();
         MethodRecoveryResult result = Analyze(method, entry, null, passes, waist: waist).TryGet(out var analysis, out var failure)
-            ? Lower(analysis, types, facts, Summary, Template, replaced, allowReferrers: allowReferrers) with { Rejections = Attribution(analysis.Idioms) }
+            ? Lower(analysis, types, facts, Summary, m => Template(m, entry), replaced, allowReferrers: allowReferrers) with { Rejections = Attribution(analysis.Idioms) }
             : new(method, entry, null, [new(failure.Address, failure.Reason)]);
         result = result with { Waist = waist };
         return passes is null ? result : result with { Passes = passes };
@@ -163,7 +163,7 @@ public sealed class MethodDecompiler
         .Concat(idioms.Residuals.Select(r => new Cpp2CS.Diagnostics.RuleRejection("residual", r.Address, r.Category))).ToArray();
 
     /// <summary>类型与下降。</summary>
-    public MethodRecoveryResult Lower(MethodAnalysis analysis) => Lower(analysis, types, facts, Summary, Template, allowReferrers: summaryDepth == 0);
+    public MethodRecoveryResult Lower(MethodAnalysis analysis) => Lower(analysis, types, facts, Summary, m => Template(m, analysis.Entry), allowReferrers: summaryDepth == 0);
 
     internal static MethodRecoveryResult Lower(MethodAnalysis analysis, ManagedTypes types, ProgramFacts facts,
         Func<MethodRef, MethodRecoveryResult?> summary, Func<MethodRef, MethodRecoveryResult?> template,
@@ -333,6 +333,26 @@ public sealed class MethodDecompiler
         var request = new MethodRequest(method, entries!.Of(method), RecoveryMode.Instance);
         return summaryFinished.GetValueOrDefault(request);
     }
+
+    /// <summary>
+    /// 恢复 caller 时用的模板。候选之间互相引用的类型里，方法的摘要大多读到递归截断，没有完成的结果；这时用它自己的原生代码下降出来的方法体，
+    /// 里面没有折回的调用，语义与完成的结果相同，也不依赖从哪里进入递归。
+    /// 只用原生代码比 caller 短的：caller 内联了它，还有自己的代码。这样用出来的关系按长度递减，
+    /// 与完成的结果合在一起仍然无环；这里已经记了截断，用过它的 caller 不会成为别人的完成结果。
+    /// </summary>
+    private MethodRecoveryResult? Template(MethodRef method, ulong caller)
+    {
+        if (Template(method) is { } finished) return finished;
+        var entry = entries!.Of(method);
+        if (entry == 0 || Length(entry) >= Length(caller)) return null;
+        var request = new MethodRequest(method, entry, RecoveryMode.Instance);
+        if (!unproved.TryGetValue(request, out var body))
+            unproved[request] = body = Analyze(method, entry, null, null).TryGet(out var analysis, out _) ? Lower(analysis, types, facts, _ => null, _ => null) : null;
+        return body;
+        ulong Length(ulong at) => facts.Code.At(at)?.Size ?? 0;
+    }
+
+    private readonly Dictionary<MethodRequest, MethodRecoveryResult?> unproved = [];
 
     internal static Func<Variable> FreshTemporaries(MachineFunction function)
     {

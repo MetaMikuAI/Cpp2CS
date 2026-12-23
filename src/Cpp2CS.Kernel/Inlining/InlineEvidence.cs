@@ -18,7 +18,14 @@ internal sealed class InlineEvidence(ManagedTypes types, MethodRef caller, Func<
     /// </summary>
     public static InlineEvidence For(ProgramFacts facts, ManagedTypes types, MethodRef method, ulong entry, Func<MethodRef, MethodRecoveryResult?> summaries,
         IReadOnlyList<MethodRef> referenced, bool outermost) =>
-        new(types, method, summaries, referenced, outermost ? MemberReferrers.For(facts) : null, outermost ? MemberReferrers.Witnesses(facts, entry).Except(referenced).ToArray() : null);
+        new(types, method, summaries, referenced, outermost ? MemberReferrers.For(facts) : null, outermost ? MemberReferrers.Witnesses(facts, entry).Except(referenced).ToArray() : null)
+        {
+            // 编译器只内联短的方法。
+            Opens = m => outermost && facts.Code.At(m.Method.Address) is { Size: <= 512 },
+        };
+
+    /// <summary>候选里真实调用的这个方法，会不会在调用方里一起内联了：值得为它再看一层。和反向引用一样，恢复模板时不看。</summary>
+    public Func<MethodRef, bool> Opens { get; init; } = _ => true;
 
     public ManagedTypes Types => types;
     public MethodRef Caller => caller;
