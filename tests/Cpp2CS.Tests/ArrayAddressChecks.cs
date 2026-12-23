@@ -65,10 +65,8 @@ internal static class ArrayAddressChecks
             && grouped.Base == b && grouped.Index == first?.Index, "游标加两基址之差沿用原下标");
         check.True(oracle.Locate(Difference(Add(cursor, b), a), 64) is { Kind: LocationKind.Element } reassociated
             && reassociated.Base == b && reassociated.Index == first?.Index, "游标先加目标基址再减原基址沿用原下标");
-        var reverseDifference = Difference(Add(cursor, a), b);
-        var reverseLocation = oracle.Locate(reverseDifference, 64);
-        check.True(reverseLocation is { Kind: LocationKind.Reference, Index: null } && reverseLocation.Base == reverseDifference,
-            $"反向作差保留原间接地址，不得换成数组下标（{reverseLocation}）");
+        check.True(oracle.Locate(Difference(Add(cursor, a), b), 64) is null && oracle.Locate(Add(cursor, Difference(a, b)), 64) is null,
+            "反向作差有几个地址项、没有唯一的基址，不管加减怎样结合都不定位");
         check.True(oracle.Locate(Add(cursor, Difference(a, b)), 64) is null, "减去其他数组的基址不抵消");
         check.True(oracle.Locate(Add(cursor, Difference(syms.Arg(3, 64), a)), 8) is null, "元素宽度不同不能沿用游标");
 
@@ -83,6 +81,9 @@ internal static class ArrayAddressChecks
         check.True(oracle.Locate(Add(forward, data), 64) is { Kind: LocationKind.Element, Index: PhiSym count }
             && count.Sources[0] is ConstSym { Value: 0 }, "数组头在游标外时从零开始递推");
         check.True(oracle.Locate(forward, 64) is null, "初值落在数组头内不能直接当作元素");
+        check.True(oracle.Locate(Add(Add(a, scaled), syms.Const((ulong)oracle.Layout.ArrayData - 24, 64)), 64) is { Kind: LocationKind.Element, Index: { } back }
+            && back == syms.Binary(BinOp.Add, index, syms.Const(unchecked((ulong)-3), 64), 64), "有变量下标时，常量部分落在数组头之前就是下标减几");
+        check.True(oracle.Locate(Add(a, syms.Const((ulong)oracle.Layout.ArrayData - 24, 64)), 64) is not { Kind: LocationKind.Element }, "反例：没有变量下标时，数组头里不是元素");
         var last = Add(scaled, syms.Const((ulong)oracle.Layout.ArrayData - 8, 64));
         check.True(oracle.Locate(Walk(last, -8), 64) is { Kind: LocationKind.Element, Index: PhiSym reverse }
             && reverse.Sources[0] == syms.Binary(BinOp.Add, syms.Arg(2, 32), syms.Const(uint.MaxValue, 32), 32),
