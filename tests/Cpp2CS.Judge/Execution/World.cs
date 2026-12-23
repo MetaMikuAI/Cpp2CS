@@ -784,7 +784,9 @@ internal sealed partial class World
 
     public ulong StaticAddress(FieldRef field)
     {
-        var block = BinaryPrimitives.ReadUInt64LittleEndian(runtime.AsSpan((int)(Klass(field.DeclaringType) + RuntimeLayout.ClassStaticFields - RuntimeBase), 8));
+        // 合成类型时存储区可能换成更大的数组，要在取它之前做完。
+        var slot = Klass(field.DeclaringType) + RuntimeLayout.ClassStaticFields - RuntimeBase;
+        var block = BinaryPrimitives.ReadUInt64LittleEndian(runtime.AsSpan((int)slot, 8));
         return block + (ulong)FieldOffset(field);
     }
 

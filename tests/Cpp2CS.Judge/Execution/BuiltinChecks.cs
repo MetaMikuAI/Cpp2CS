@@ -23,6 +23,8 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         TestedThenUnboxed();
         Offsets();
         LocalStorage();
+        ComputedNaN();
+        Unidentified();
     }
 
     /// <param name="covered">机器码要基本走到，免得样本根本没有用到这个内建；接收者的输入总不为空，检查它的分支走不到。</param>
@@ -381,6 +383,91 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
                 var outcome = judge.Run(Through(offset, unsafely));
                 checks.True(outcome.Verdict == ExecutionVerdict.NotCheckable, $"写到局部变量之外（偏移 {offset}）再读回，应当不下结论：{outcome.Verdict.Label()} {outcome.Matches}/{outcome.TotalCases} {outcome.Detail}");
             }
+        }
+    }
+
+    /// <summary>
+    /// 0/0 和负数开平方得到的 NaN 用目标机器的默认 NaN：写进内存后要与原生逐字节相同，两种机器差一个符号位。输入里的 NaN 原样传播。
+    /// </summary>
+    private void ComputedNaN()
+    {
+        var vehicle = Types.CorlibMethod("System.String", "get_Length")!;
+        var squareRoot = new MethodRef(Types.Corlib("System.Math").Definition.Methods.Single(m => m.Name == "Sqrt"), [], []);
+        string? Stored(Architecture architecture, Action<UnitBody, ILProcessor> compute)
+        {
+            var body = new UnitBody(vehicle, (b, il) =>
+            {
+                var value = b.Local(Types.Corlib("System.Single"));
+                compute(b, il);
+                il.Emit(OpCodes.Conv_R4);
+                il.Emit(OpCodes.Stloc, value);
+                il.Emit(OpCodes.Ldloca, value);
+                il.Emit(OpCodes.Ldind_I4);
+                il.Emit(OpCodes.Ret);
+            });
+            var world = new World(index, 0, new Hints([], []), null);
+            var interpreter = new CilInterpreter(body.Model(), index) { DefaultNaN = NativePlatformFactory.DefaultNaN(architecture) };
+            return interpreter.Run(world, body.Definition, vehicle, [StackValue.O(world.String("abc"))]).Result;
+        }
+        void Divide(ILProcessor il, float left, float right)
+        {
+            il.Emit(OpCodes.Ldc_R4, left);
+            il.Emit(OpCodes.Ldc_R4, right);
+            il.Emit(OpCodes.Div);
+        }
+        foreach (var (architecture, expected) in new[] { (Architecture.Arm64, "return 0x7fc00000"), (Architecture.X64, "return 0xffc00000") })
+        {
+            checks.Equal(expected, Stored(architecture, (_, il) => Divide(il, 0, 0)), $"{architecture} 上的 0/0");
+            checks.Equal(expected, Stored(architecture, (b, il) =>
+            {
+                il.Emit(OpCodes.Ldc_R8, -1.0);
+                il.Emit(OpCodes.Call, b.Method(squareRoot));
+            }), $"{architecture} 上的负数开平方");
+            checks.Equal("return 0xffc00123", Stored(architecture, (_, il) => Divide(il, BitConverter.UInt32BitsToSingle(0xffc00123), 1)), $"{architecture} 上输入的 NaN 原样传播");
+        }
+    }
+
+    /// <summary>
+    /// 原生调用的是没有登记的副本，CIL 写成登记的方法，又没有它的方法体可以进入：拿登记的机器码核对身份。
+    /// 写成别的方法、实参写错，都仍要看得出来。样本的副本里有内存屏障或别的调用，漏了核对就一定对不上。
+    /// </summary>
+    private void Unidentified()
+    {
+        var comparer = new DefinitionRef(Types.Corlib("System.Collections.Generic.EqualityComparer").Definition, [Types.Object]);
+        var entry = facts.Registrations.Entries.FirstOrDefault(e => e.Address != 0 && e.Method is { Method: { Name: "IndexOfImpl", Owner.FullName: "System.Array" }, MethodArguments: [var element] } && element.Equals(Types.Object));
+        checks.True(entry is not null, "映像里有样本方法 Array.IndexOfImpl<object>");
+        if (entry?.Method is { } indexOf)
+        {
+            MethodRef Member(string name) => new(comparer.Definition.Methods.Single(m => m.Name == name), comparer.Arguments, []);
+            UnitBody IndexOf(string source) => new(indexOf, (b, il) =>
+            {
+                il.Emit(OpCodes.Call, b.Method(Member(source)));
+                foreach (var parameter in b.Definition.Parameters) il.Emit(OpCodes.Ldarg, parameter);
+                il.Emit(OpCodes.Callvirt, b.Method(Member("IndexOf")));
+                il.Emit(OpCodes.Ret);
+            });
+            Right(IndexOf("get_Default"), "调用没有登记的副本", entry.Address, covered: false);
+            Wrong(IndexOf("CreateComparer"), "副本写成了另一个方法", entry.Address);
+        }
+        if (Find("System.IO.StreamWriter", "Write", m => m.Parameters is [{ Type: ArrayRef }]) is { } write && Find("System.IO.StreamWriter", "WriteSpan") is { } span)
+        {
+            var text = (DefinitionRef)span.Method.Parameters[0].Type;
+            var convert = new MethodRef(text.Definition.Methods.Single(m => m.Name == "op_Implicit" && m.Parameters is [{ Type: ArrayRef }]), text.Arguments, []);
+            UnitBody Write(MethodRef target, int newLine) => new(write, (b, il) =>
+            {
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Call, b.Method(convert));
+                if (target == span) il.Emit(OpCodes.Ldc_I4, newLine);
+                else il.Emit(OpCodes.Pop);
+                il.Emit(OpCodes.Call, b.Method(target));
+                if (target != span) il.Emit(OpCodes.Pop);
+                il.Emit(OpCodes.Ret);
+            });
+            Right(Write(span, 0), "调用没有登记的副本，带实参");
+            Wrong(Write(span, 1), "副本认对了，实参写错");
+            // 只有接收者一个实参，与副本收到的相同：只有执行两份机器码才看得出不是同一个方法。
+            if (Find("System.IO.StreamWriter", "get_LeaveOpen") is { } other) Wrong(Write(other, 0), "副本写成了实参看不出差别的另一个方法");
         }
     }
 

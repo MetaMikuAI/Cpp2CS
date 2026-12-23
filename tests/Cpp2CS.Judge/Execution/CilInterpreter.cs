@@ -155,7 +155,8 @@ internal sealed class CilSide(World world) : Side(world)
 
     /// <summary>依次调用的方法（已按运行时类型分派）。</summary>
     public List<MethodRef> Callees { get; } = [];
-    public Dictionary<int, (CallSite Site, bool Eligible)> CallSites { get; } = [];
+    /// <summary>按事件序号记下的调用点。Eligible：被调方发布了方法体，可以进入。</summary>
+    public Dictionary<int, (CallSite Site, bool Eligible, MethodRef Callee)> CallSites { get; } = [];
     public int Steps { get; set; }
     /// <summary>步数用尽，执行停在半途；已经记下的事件照样比较，没有跑到的部分不能当作一致。</summary>
     public bool Exhausted { get; set; }
@@ -219,6 +220,9 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
 
     /// <summary>被测方法自己也按契约计算。只有单元打开：拿内建成员的机器码核对契约算得对不对。</summary>
     public bool ChecksContracts { get; init; }
+
+    /// <summary>目标机器由非 NaN 输入算出的 NaN，见 <see cref="Computed"/>。</summary>
+    public ulong DefaultNaN { get; init; } = NativePlatformFactory.DefaultNaN(index.Facts.Model.Image.Architecture);
 
     /// <summary>绑定与原生侧共用的不返回判定器。</summary>
     public void SetNoReturn(NoReturnOracle oracle) => noReturn = oracle;
@@ -927,7 +931,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         return result.Value ?? throw new CilThrow(Types.Corlib(result.Exception!));
     }
 
-    private static StackValue MathIntrinsic(ContractIntrinsic operation, StackValue value)
+    private StackValue MathIntrinsic(ContractIntrinsic operation, StackValue value)
     {
         var x = value.Double;
         var result = operation switch
@@ -941,8 +945,8 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
             ContractIntrinsic.Round => Math.Round(x, MidpointRounding.ToEven),
             _ => throw new ArgumentOutOfRangeException(nameof(operation)),
         };
-        // 负数开平方产生的 NaN 按 ARM64 的默认 NaN（ArmNaN），不用宿主 x86 的负号 NaN。
-        return operation == ContractIntrinsic.AbsSingle ? StackValue.F32((float)ArmNaN(result, x, x)) : StackValue.F(ArmNaN(result, x, x));
+        // 负数开平方产生的 NaN 按目标机器的默认 NaN，不用宿主的。
+        return operation == ContractIntrinsic.AbsSingle ? StackValue.F32((float)Computed(result, x, x)) : StackValue.F(Computed(result, x, x));
     }
 
     private ulong NotNull(StackValue value) =>
@@ -1043,7 +1047,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         if (IsTested(callee) && !ChecksContracts) return AtOrdinaryCall(side, site, instruction, target, callee, values);
         if (DelegateModel.IsInvoke(callee))
         {
-            side.CallSites[side.Events.Count] = (site, false);
+            side.CallSites[side.Events.Count] = (site, false, callee);
             return InvokeDelegate(side, callee, values);
         }
         var operation = ContractIntrinsics.Classify(callee, Types);
@@ -1163,7 +1167,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
     /// ECMA-335 III.1.5 表 2：加减还允许托管指针，指针加减整数得到指针，两个指针相减得到整数；native int 与 int32 运算时，后者先符号扩展。
     /// 解释器里 native int 与 int64 是同一种，int64 与 int32 混用由 ILVerify 挡住。
     /// </summary>
-    private static StackValue AddressArithmetic(CilSide side, StackValue right, StackValue left, bool subtract)
+    private StackValue AddressArithmetic(CilSide side, StackValue right, StackValue left, bool subtract)
     {
         static bool Address(StackValue v) => v.Kind is StackKind.I8 or StackKind.O;
         if (left.Kind == StackKind.I4 && Address(right)) left = StackValue.I8(unchecked((ulong)left.Integer));
@@ -1183,7 +1187,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         return subtract ? Arithmetic(right, left, (a, b) => a - b, (a, b) => a - b) : Arithmetic(right, left, (a, b) => a + b, (a, b) => a + b);
     }
 
-    private static StackValue Arithmetic(StackValue right, StackValue left, Func<ulong, ulong, ulong> integer, Func<double, double, double>? floating)
+    private StackValue Arithmetic(StackValue right, StackValue left, Func<ulong, ulong, ulong> integer, Func<double, double, double>? floating)
     {
         if (left.Kind != right.Kind) throw new Unsupported($"运算数类别不同：{left.Kind} 与 {right.Kind}");
         return left.Kind switch
@@ -1191,20 +1195,18 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
             StackKind.I4 => StackValue.I4((uint)integer(left.Bits, right.Bits)),
             StackKind.I8 => StackValue.I8(integer(left.Bits, right.Bits)),
             // float32 的操作数在 double 里运算再舍入一次，加减乘除的结果和直接按 float32 运算相同（double 的精度超过 2p+2）。
-            StackKind.F when floating is not null && left.Single && right.Single => StackValue.F32((float)ArmNaN(floating(left.Double, right.Double), left.Double, right.Double)),
-            StackKind.F when floating is not null => StackValue.F(ArmNaN(floating(left.Double, right.Double), left.Double, right.Double)),
+            StackKind.F when floating is not null && left.Single && right.Single => StackValue.F32((float)Computed(floating(left.Double, right.Double), left.Double, right.Double)),
+            StackKind.F when floating is not null => StackValue.F(Computed(floating(left.Double, right.Double), left.Double, right.Double)),
             _ => throw new Unsupported($"{left.Kind} 上的运算"),
         };
     }
 
     /// <summary>
-    /// 被测 CIL 的语义按目标机器 ARM64 解释，不能带入宿主 x86 的浮点细节。ARM ARM 的 FPProcessNaNs 与 FPDefaultNaN（FPCR.DN = 0，
-    /// Unicorn 与 Android 的默认值）：输入有 NaN 时传播该 NaN，静默 NaN 的选择与 x86 SSE 相同（先左操作数）；由非 NaN 输入产生的 NaN
-    /// （0/0、∞−∞、0×∞）是默认 NaN，即正号、只有静默位，float 为 0x7fc00000。x86 产生的是负号的 "real indefinite"（0xffc00000）。
-    /// 宿主浮点运算可能保留不同的 NaN 载荷，统一归一化以免比较依赖宿主实现。
+    /// 被测 CIL 的浮点按目标机器解释，不带入宿主的细节。输入有 NaN 时传播该 NaN，静默 NaN 先取左操作数，ARM 的 FPProcessNaNs 与 x86 的 SSE 相同；
+    /// 由非 NaN 输入产生的 NaN（0/0、∞−∞、0×∞、负数开平方）用目标机器的默认 NaN。宿主运算可能给出不同的符号和载荷，统一换掉。
     /// </summary>
-    private static double ArmNaN(double result, double left, double right) =>
-        double.IsNaN(result) && !double.IsNaN(left) && !double.IsNaN(right) ? BitConverter.UInt64BitsToDouble(0x7ff8000000000000) : result;
+    private double Computed(double result, double left, double right) =>
+        double.IsNaN(result) && !double.IsNaN(left) && !double.IsNaN(right) ? BitConverter.UInt64BitsToDouble(DefaultNaN) : result;
 
     /// <summary>ECMA-335 III.3.5–3.15：条件分支等于比较加 brtrue 或 brfalse；浮点的 bge、ble 和无序比较配对，整数的是带符号比较。</summary>
     private static bool Branches(Code code, StackValue left, StackValue right)

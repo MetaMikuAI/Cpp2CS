@@ -17,6 +17,8 @@ internal static partial class ExecutionCheck
     private const int Cases = 32;
     private const int DefaultMaxExtraCases = 96;
     private const double DefaultHangSeconds = 1800;
+    /// <summary>一组输入里最多核对出多少个没有身份的函数。</summary>
+    private const int MaxIdentified = 32;
 
     internal sealed record ExecutionSummary(
         int Tested,
@@ -315,16 +317,57 @@ internal static partial class ExecutionCheck
             var cil = interpreter.Run(world, executed, tested, values);
             budget.Spend(world.SynthesisSteps);
             if (cil.Exhausted && budget.MethodExhausted) throw new Unsupported(budget.Reason);
-            var covered = cil.Exhausted ? machine.Covered.ToArray() : null;
+            var before = machine.Covered.ToArray();
             var native = machine.Run(world, tested, signature, bits, cil.Callees, entry);
             var difference = Trace.Compare(world, native, cil, out var eventIndex);
-            if (covered is not null && Trace.StoppedBefore(cil, difference, eventIndex))
+            if (difference is not null) Identify(world, bits, cil, before, ref native, ref difference, ref eventIndex);
+            if (cil.Exhausted && Trace.StoppedBefore(cil, difference, eventIndex))
             {
                 machine.Covered.Clear();
-                machine.Covered.UnionWith(covered);
+                machine.Covered.UnionWith(before);
                 throw new Unsupported(ExecutionBudget.DivergingReason);
             }
+            if (difference is not null && Trace.OnlyLocalAddresses(native, cil, eventIndex) && !(cil.CallSites.TryGetValue(eventIndex, out var site) && site.Eligible))
+            {
+                machine.Covered.Clear();
+                machine.Covered.UnionWith(before);
+                throw new Unsupported("两侧只差存进整数或指针的局部变量地址");
+            }
             return (cil, native, difference, eventIndex);
+        }
+
+        // 原生走进了没有身份的函数，CIL 写成对某个方法的调用，又没有发布的方法体可以进入，两侧的事件对不上，看不出名字写得对不对。
+        // 身份由机器码核对：同一组输入，把这一次换成那个方法登记的机器码再跑一遍，全部事件、内存和结果都相同，才把它当成对那个方法的调用重新比较。
+        // 核对不出来就维持原来的差别。
+        void Identify(World world, IReadOnlyList<byte[]> bits, CilSide cil, IReadOnlyList<(ulong Address, uint Size)> before, ref NativeSide native, ref string? difference, ref int eventIndex)
+        {
+            var known = new List<Substitution>();
+            NativeSide Run(Substitution next)
+            {
+                machine.Covered.Clear();
+                machine.Covered.UnionWith(before);
+                return machine.Run(world, tested, signature, bits, cil.Callees, entry, [.. known, next]);
+            }
+            while (difference is not null && known.Count < MaxIdentified && cil.CallSites.TryGetValue(eventIndex, out var call) && !call.Eligible)
+            {
+                var walked = machine.Covered.ToArray();
+                Substitution? identified = null;
+                for (var visit = 0; visit < native.Unidentified.Count && identified is null; visit++)
+                {
+                    if (native.Unidentified[visit].Event != eventIndex) continue;
+                    try
+                    {
+                        if (Trace.Compare(world, native, Run(new(visit, call.Callee, AsCall: false)), out _) is null) identified = new(visit, call.Callee, AsCall: true);
+                    }
+                    catch (Unsupported) { } // 那个方法的机器码跑不完，核对不成：已经看到的差别照样算
+                }
+                machine.Covered.Clear();
+                machine.Covered.UnionWith(walked);
+                if (identified is not { } substitution) return;
+                native = Run(substitution);
+                known.Add(substitution);
+                difference = Trace.Compare(world, native, cil, out eventIndex);
+            }
         }
 
         // 一次重跑重建所有用例和覆盖统计，方法的预算不重置。

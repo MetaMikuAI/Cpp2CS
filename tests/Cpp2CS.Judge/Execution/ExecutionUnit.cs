@@ -67,6 +67,18 @@ internal static class ExecutionUnit
         checks.True(!Stopped(Side(8, "call Foo(e0)")), "事件相同而内存已经不同：不一致");
         checks.True(Stopped(Side(7, "call Foo(e0)")), "已有的事件与内存都一致：只是还没跑到，不下结论");
         checks.True(Stopped(Side(0)), "一个事件都没有记下：不下结论");
+        bool Locals(string left, string right) => Trace.OnlyLocalAddresses(Side(0, "call Foo(e0)", left), Side(0, "call Foo(e0)", right), 1);
+        checks.True(Locals("call Bar(0x7200000ffe90, 0x1)", "call Bar(0x720000000030, 0x1)"), "两侧只差局部变量的地址：不下结论");
+        checks.True(!Locals("call Bar(0x7200000ffe90, 0x1)", "call Bar(0x720000000030, 0x2)"), "别的实参也不同：不一致");
+        checks.True(!Locals("call Bar(0x700000000100)", "call Bar(0x720000000030)"), "一侧是堆上的地址：不一致");
+        checks.True(!Locals("call Bar(0x720000100000)", "call Bar(0x720000000030)"), "一侧刚好越过栈区：不一致");
+        checks.True(!Locals("call Bar(0x1)", "call Bar(0x1)") && !Trace.OnlyLocalAddresses(Side(0), Side(0), -1), "事件相同，差在内存：不一致");
+        // 合成类型时存储区可能换成更大的数组，静态字段的地址要从换过之后的里面取：先合成别的类型到快要换的地方，让取地址时换。
+        var large = new World(index, 0, new Hints([], []), null);
+        var types = index.Facts.Model.Types.Where(t => t.GenericParameters.Count == 0).Select(t => new DefinitionRef(t, [])).ToLookup(t => t.Definition.Fields.FirstOrDefault(f => f.IsStatic && index.Of(t)?.Field(f) is not null));
+        foreach (var type in types[null].TakeWhile(_ => large.RuntimeTop - World.RuntimeBase < 0x3f000)) large.Klass(type);
+        var addresses = types.Where(g => g.Key is not null).Select(g => large.StaticAddress(new(g.Key!, g.Single()))).ToArray();
+        checks.True(large.RuntimeTop - World.RuntimeBase > 0x41000 && addresses.All(World.Compared), $"合成类型时换了更大的存储区，静态字段照样取得到地址：用了 0x{large.RuntimeTop - World.RuntimeBase:x}");
         index.BeginMethod();
         var first = index.CodeAddress(new MethodRef(index.Types.Object.Definition.Methods[0], [index.Types.Object], []));
         index.CodeAddress(new MethodRef(index.Types.Object.Definition.Methods[0], [index.Types.String], []));

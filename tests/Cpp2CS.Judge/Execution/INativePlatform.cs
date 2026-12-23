@@ -97,6 +97,13 @@ internal interface INativePlatform : INativeMemory, IDisposable
 /// <summary>按映像架构与格式装配原生执行平台层、独立 ABI 分类器与未读输入提升器。</summary>
 internal static class NativePlatformFactory
 {
+    /// <summary>
+    /// 默认 NaN 的双精度位型；转成单精度时符号和静默位不变。ARM ARM 的 FPDefaultNaN（FPCR.DN = 0，Unicorn 与 Android 的默认值）是正号，
+    /// x86 SSE 的 QNaN floating-point indefinite 是负号（Intel SDM 卷 1，4.8.3.7）。
+    /// </summary>
+    public static ulong DefaultNaN(Cpp2CS.Model.Architecture architecture) =>
+        architecture == Cpp2CS.Model.Architecture.X64 ? 0xfff8000000000000 : 0x7ff8000000000000;
+
     public static INativePlatform CreatePlatform(ProgramFacts facts) => (facts.Model.Image.Architecture, facts.Model.Image.Format) switch
     {
         (Cpp2CS.Model.Architecture.Arm64, BinaryFormat.Elf64) => new Arm64NativePlatform(facts),

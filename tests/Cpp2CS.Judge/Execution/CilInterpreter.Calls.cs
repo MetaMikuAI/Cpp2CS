@@ -60,7 +60,7 @@ internal sealed partial class CilInterpreter
         var body = eligible ? Published(instruction, callee) : null;
         if (body is null || !entered.Contains(site))
         {
-            side.CallSites[side.Events.Count] = (site, body is not null);
+            side.CallSites[side.Events.Count] = (site, body is not null, callee);
             return OrdinaryCall(side, callee, values);
         }
         active.Add(callee.Method);

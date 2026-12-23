@@ -314,6 +314,20 @@ internal static class Trace
     }
 
     /// <summary>
+    /// 分歧的两个事件只差局部变量的地址。它由实现选择（ECMA-335 I.12.1.6.1），两侧本来就不会相同；按引用传的能换成内容比较，
+    /// 存进整数或指针再传的不知道指向多大的一块，换不成，既不能算不一致，也不能算一致。
+    /// </summary>
+    public static bool OnlyLocalAddresses(Side native, Side cil, int cIndex)
+    {
+        if (cIndex < 0 || cIndex >= Math.Min(native.Events.Count, cil.Events.Count)) return false;
+        var (n, c) = (native.Events[cIndex].Text, cil.Events[cIndex].Text);
+        return n != c && Masked(n) == Masked(c);
+
+        static string Masked(string text) => System.Text.RegularExpressions.Regex.Replace(text, @"\b0x([0-9a-f]{12})\b",
+            m => Convert.ToUInt64(m.Groups[1].Value, 16) - World.StackBase < World.StackSize ? "局部" : m.Value);
+    }
+
+    /// <summary>
     /// CIL 停在半途时，比较的结果只说明它后面的事件还没有执行到：已有的事件与此前的内存都一致，差的只是原生多出来的部分。
     /// 分歧落在已有的事件上、内存已经不同，或 CIL 比原生多出事件，都是真的不一致。
     /// </summary>

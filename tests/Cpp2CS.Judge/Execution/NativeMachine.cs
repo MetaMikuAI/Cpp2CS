@@ -12,6 +12,8 @@ internal sealed class NativeSide(World world, INativeMemory memory) : Side(world
     protected override void Store(ulong address, ReadOnlySpan<byte> bytes) => memory.Write(address, bytes);
     public void Logged(ulong address, ReadOnlySpan<byte> bytes) => Log(address, bytes);
     public void StopNoReturn() => Result = "noreturn";
+    /// <summary>依次走进的没有身份的函数，各记下当时已经有几个事件。</summary>
+    public List<(ulong Address, int Event)> Unidentified { get; } = [];
 }
 
 /// <summary>
@@ -157,7 +159,8 @@ internal sealed partial class NativeMachine : IDisposable
     /// 执行 method（入口 entry）。arguments 为按 ABI 各部分排列的实参位型；calleesFromCil 为 CIL 侧依次调用的方法。
     /// 环境不足时抛出 <see cref="Unsupported"/>。
     /// </summary>
-    public NativeSide Run(World world, MethodRef method, NativeAbiSignature signature, IReadOnlyList<byte[]> arguments, IReadOnlyList<MethodRef> calleesFromCil, ulong? entry = null)
+    public NativeSide Run(World world, MethodRef method, NativeAbiSignature signature, IReadOnlyList<byte[]> arguments, IReadOnlyList<MethodRef> calleesFromCil, ulong? entry = null,
+        IReadOnlyList<Substitution>? substitutions = null)
     {
         var start = entry ?? method.Method.Address;
         function = facts.Code.At(start) ?? throw new Unsupported("入口不在代码地图中");
@@ -170,6 +173,7 @@ internal sealed partial class NativeMachine : IDisposable
         testedReturnType = method.Method.ReturnType.Substitute(method.TypeArguments, method.MethodArguments);
         callees = calleesFromCil;
         entered.Clear();
+        ResetSubstitutions(substitutions);
         pendingWrites.Clear();
         lastBlockEndedWithIndirectJump = false;
         failure = null;
@@ -253,12 +257,13 @@ internal sealed partial class NativeMachine : IDisposable
             lastBlockEndedWithIndirectJump = false;
             // 递归调用自身入口也是调用（上一条执行的指令为间接跳转时按尾调用自身记事件；首次进入与直接跳转回入口维持原样）
             var recursive = address == function.Start && (platform.ReturnAddress != World.Sentinel || fromIndirectJump);
-            if (!recursive && !(entered.Any(f => f.Start == address) && CallsInternal(address)) && (function.Contains(address) || platform.IsErratumStub(address) || platform.IsInActiveHandler(address) || entered.Any(f => f.Contains(address))))
+            if (!recursive && !(entered.Any(f => f.Start == address) && CallsInternal(address)) && (function.Contains(address) || platform.IsErratumStub(address) || platform.IsInActiveHandler(address) || entered.Any(f => f.Contains(address)) || InSubstitute(address)))
             {
                 if (function.Contains(address)) platform.ClearHelperFrame();
                 // entered 缓存代码范围，不缓存调用帧；同一 helper 的后续调用也必须保存本次入口上下文。
                 else if (entered.Any(f => f.Start == address))
                 {
+                    if (unidentified.Contains(address) && Substituted(address)) return;
                     var methods = side.World.Index.MethodsAt(address);
                     if (ContractIntrinsics.CanEnter(methods, testedMethod, side.World.Types))
                         CheckIntrinsicInstance(methods);
@@ -325,9 +330,7 @@ internal sealed partial class NativeMachine : IDisposable
                 // 免得两侧共用提升器的同一个分类结论而看不出它的错误
                 if (helper.Kind is HelperKind.NullCheck or HelperKind.Unknown or HelperKind.CompareExchangeReference or HelperKind.FieldAddress or HelperKind.ReadByteArray or HelperKind.GenericHasValue && facts.Code.At(address) is { } body && body.Start == address)
                 {
-                    entered.Add(body);
-                    platform.EnterHelperFrame();
-                    lastBlockEndedWithIndirectJump = platform.EndsWithIndirectJump(address, size);
+                    WalkInto(body, size);
                     return;
                 }
                 Helper(helper);
@@ -337,9 +340,7 @@ internal sealed partial class NativeMachine : IDisposable
             else if (side.World.Index.MethodsAt(address).FirstOrDefault() is null && facts.Code.At(address) is { } local && local.Start == address
                 && facts.Code.RegionOf(address) == CodeRegion.Managed)
             {
-                entered.Add(local);
-                platform.EnterHelperFrame();
-                lastBlockEndedWithIndirectJump = platform.EndsWithIndirectJump(address, size);
+                WalkInto(local, size);
                 return;
             }
             // 委托的 Invoke 由运行时实现（ECMA-335 II.14.6），原生入口只转发到 invoke_impl：照常执行这段机器码，事件由陷阱记录，与内联的委托调用相同。
@@ -357,9 +358,7 @@ internal sealed partial class NativeMachine : IDisposable
                 && facts.Code.RegionOf(address) == CodeRegion.Runtime)
             {
                 OutsideFrozenRuntimeFunctions.Add(address);
-                entered.Add(runtime);
-                platform.EnterHelperFrame();
-                lastBlockEndedWithIndirectJump = platform.EndsWithIndirectJump(address, size);
+                WalkInto(runtime, size);
                 return;
             }
             else Call(address);
@@ -434,22 +433,23 @@ internal sealed partial class NativeMachine : IDisposable
         && (!ContractIntrinsics.ComputesOnly(implemented, side.World.Types)
             || side.CallOrdinal < callees.Count && callees[side.CallOrdinal] is { } expected && implemented.Contains(expected.Method));
 
-    private void Call(ulong address)
+    /// <param name="identified">address 处的函数没有登记，已经另外证明它就是这个方法。</param>
+    private void Call(ulong address, MethodRef? identified = null)
     {
         var world = side.World;
         var ordinal = side.CallOrdinal;
         var expected = ordinal < callees.Count ? callees[ordinal] : null;
         // 内部调用实现地址没有已登记托管入口；CIL 侧期望的方法属于该地址候选时采用期望，否则只在候选唯一时绑定。
-        var internalCalls = address != function.Start && !RecognizedHelper(address)
+        var internalCalls = identified is null && address != function.Start && !RecognizedHelper(address)
             && world.Index.MethodsAt(address).Count == 0 ? facts.InternalCalls.At(address) : [];
         var callee = internalCalls.Length > 0
             ? expected is not null && internalCalls.Contains(expected.Method) ? expected
                 : internalCalls is [var single] ? new MethodRef(single, [], [])
                 : throw new Unsupported($"内部调用实现 0x{address:x} 对应多个方法，无法确定被调方法")
-            : expected is not null && world.Index.CodeAddress(expected) == address ? expected
-                : SelectFoldedCallee(world.Index.MethodsAt(address), expected) ?? throw new Unsupported($"调用未知目标 0x{address:x}");
+            : identified ?? (expected is not null && world.Index.CodeAddress(expected) == address ? expected
+                : SelectFoldedCallee(world.Index.MethodsAt(address), expected) ?? throw new Unsupported($"调用未知目标 0x{address:x}"));
         // 内部调用事件目标是托管方法注册地址，与 CIL 侧的调用目标一致；直接实现体的实参按该托管方法签名读取（无隐藏 MethodInfo* 尾参）。
-        var callTarget = internalCalls.Length > 0 ? world.Index.CodeAddress(callee) : address;
+        var callTarget = internalCalls.Length > 0 || identified is not null ? world.Index.CodeAddress(callee) : address;
         var signature = world.Index.StructAbi.Signature(callee);
         var types = StructAbi.ArgumentTypes(callee);
         var locations = StructAbi.Arguments(signature);
