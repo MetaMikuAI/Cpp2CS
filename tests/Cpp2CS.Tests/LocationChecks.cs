@@ -40,7 +40,34 @@ internal static class LocationChecks
         StringData(check);
         ChosenPlace(check);
         WrappedReference(check);
+        StringPointers(check);
+        SameSizeStructures(check);
         StackParameters(check);
+        KnownNull(check);
+    }
+
+    /// <summary>编译器用路上已知为空的寄存器代替立即数 0：整数和它比较，就是和 0 比较。</summary>
+    private static void KnownNull(Assertions check)
+    {
+        // a 为空走 0x20，否则走 0x40；两边都把 n 和 a 比较。返回那次比较的右边。
+        string Compared(bool empty)
+        {
+            var f = new FoldedCallChecks.Fixture();
+            var caller = f.AddMethod(f.AddType("Tests.dll", "Host", TypeAttributes.Public), "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000990, f.Param("a", f.Object), f.Param("n", f.Int64));
+            Block[] blocks =
+            [
+                new(0) { End = 0x20, Statements = [new Branch(0x10, new Compare(Cond.Eq, Argument(0), Expr.C(0, 64)), 0x20, 0x40)] },
+                new(0x20) { End = 0x40, Statements = [empty ? new Branch(0x30, new Compare(Cond.Ne, Argument(1), Argument(0)), 0x60, 0x80) : new Jump(0x30, 0x60)] },
+                new(0x40) { End = 0x60, Statements = [empty ? new Jump(0x50, 0x60) : new Branch(0x50, new Compare(Cond.Ne, Argument(1), Argument(0)), 0x60, 0x80)] },
+                new(0x60) { End = 0x80, Statements = [new Return(0x70)] },
+                new(0x80) { End = 0xa0, Statements = [new Return(0x90)] },
+            ];
+            foreach (var (from, to) in empty ? new[] { (0, 1), (0, 2), (1, 3), (1, 4), (2, 3) } : [(0, 1), (0, 2), (1, 3), (2, 3), (2, 4)]) MachineFunction.AddEdge(blocks[from], blocks[to]);
+            var (lowered, _) = Lowered(f, caller, blocks);
+            return lowered.Single(b => b.Address == (empty ? 0x20u : 0x40u)).Statements.OfType<ManagedBranch>().Single().Condition is ComparisonValue { Right: var right } ? right is ConstantValue { Bits: 0 } ? "0" : right.GetType().Name : "?";
+        }
+        check.Equal("0", Compared(true), "判过为空的一侧：整数和它比较写成和 0 比较");
+        check.True(Compared(false) != "0", "反例：不为空的一侧不能换成 0");
     }
 
     /// <summary>写入经过不可访问的字段：字段是引用时取出来直接写它指的对象；是结构体时读出副本、改完再写回去。</summary>
@@ -78,6 +105,63 @@ internal static class LocationChecks
         check.Equal("0：held.F1=；返回", Written(true, true), "引用取出来直接写它的字段，不必写回去");
         check.Equal("0：held.F1=；返回", Written(true, false), "只要取得到引用就行，不要求能写回去");
         check.Equal("0：副本=held；副本.F1=；held=；返回", Written(false, true), "反例：结构体改的是副本，要写回去");
+    }
+
+    /// <summary>字符串里的字符当指针传：取那个字符的引用，不写成对象加整数。</summary>
+    private static void StringPointers(Assertions check)
+    {
+        string Passed(long offset, bool indexed)
+        {
+            var f = new FoldedCallChecks.Fixture();
+            var text = ((DefinitionRef)f.Types.String).Definition;
+            var character = new DefinitionRef(f.AddType("mscorlib.dll", "Char", TypeAttributes.Public, valueType: true, ns: "System"), []);
+            text.Size = 8;
+            text.Fields = [Member(text, 0, f.Int32, 0, FieldAttributes.Private), Member(text, 1, character, 4, FieldAttributes.Private)];
+            var host = f.AddType("mscorlib.dll", "Host", TypeAttributes.Public);
+            var callee = f.AddMethod(host, "Take", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000960, f.Param("place", new PointerRef(character)));
+            var caller = f.AddMethod(host, "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000961, f.Param("text", f.Types.String), f.Param("x", f.Int64));
+            var address = Plus(indexed ? Plus(Argument(0), Times(Argument(1), 2)) : Argument(0), offset);
+            var (statements, holes) = Lowered(f, caller, new Call(0x10, CallKind.Direct, Expr.C(0x5000, 64)) { Resolved = new(callee, [], []), Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [address, Expr.C(0, 64)] });
+            return holes > 0 ? "洞" : statements.OfType<ManagedCall>().Single().Invocation.Arguments[0] switch
+            {
+                AddressValue { Target: FieldValue { Field.Field.Name: var name } } => name,
+                AddressValue { Target: IndirectValue { Address: PointerOffsetValue { Pointer: AddressValue { Target: FieldValue { Field.Field.Name: var name } } } } } => $"{name}+",
+                var other => other.GetType().Name,
+            };
+        }
+        check.Equal("F1", Passed(0x14, false), "首字符的地址");
+        check.Equal("F1+", Passed(0x14, true), "第 x 个字符的地址");
+        check.True(Passed(0x13, false) is not ("F1" or "F1+"), "反例：不在字符的开头");
+    }
+
+    /// <summary>大小相同、不含引用的两个结构体：按另一个类型读同一处内存，要引用得到 Unsafe.As。</summary>
+    private static void SameSizeStructures(Assertions check)
+    {
+        string Stored(string assembly, bool reference = false)
+        {
+            var f = new FoldedCallChecks.Fixture();
+            var helpers = f.AddType("mscorlib.dll", "Unsafe", TypeAttributes.NotPublic | TypeAttributes.Abstract | TypeAttributes.Sealed, ns: "System.Runtime.CompilerServices");
+            GenericParameterRef Own(int position) => new($"T{position}", true, position) { Parameter = new GenericParameterDef { Name = $"T{position}", Position = position, Attributes = 0 } };
+            var cast = f.AddMethod(helpers, "As", MethodAttributes.Public | MethodAttributes.Static, new ByRefRef(Own(1)), 0x06000970, f.Param("source", new ByRefRef(Own(0))));
+            cast.GenericParameters = [Own(0).Parameter!, Own(1).Parameter!];
+            TypeDef Structure(string name, params (TypeRef Type, int Offset)[] fields)
+            {
+                var type = f.AddType(assembly, name, TypeAttributes.Public, valueType: true);
+                type.Size = fields.Max(x => x.Offset) + (reference && name == "From" ? 8 : 4);
+                type.Fields = [.. fields.Select((x, i) => Member(type, i, x.Type, x.Offset))];
+                return type;
+            }
+            var (from, to) = (new DefinitionRef(Structure("From", reference ? [(f.Object, 0)] : [(f.Int32, 0), (f.Int32, 4)]), []), new DefinitionRef(Structure("To", (f.Byte, 0), (f.Int32, 4)), []));
+            var node = f.AddType(assembly, "Node", TypeAttributes.Public);
+            node.Size = 8;
+            node.Fields = [Member(node, 0, to, 0)];
+            var caller = f.AddMethod(f.AddType(assembly, "Host", TypeAttributes.Public), "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000971, f.Param("node", new DefinitionRef(node, [])), f.Param("value", from));
+            var (statements, holes) = Lowered(f, caller, new Store(0x10, Plus(Argument(0), 0x10), Argument(1)));
+            return $"{holes}：" + string.Join("；", statements.OfType<ManagedStore>().Select(s => s.Value is IndirectValue { Address: AddressValue { Target: ArgumentValue { Index: 1 } }, Type: var read } && read.Equals(to) ? "重读" : s.Value.GetType().Name));
+        }
+        check.Equal("0：重读", Stored("mscorlib.dll"), "大小相同的结构体换一个类型读");
+        check.Equal("0：ArgumentValue", Stored("Tests.dll"), "反例：引用不到 Unsafe.As 时不换，写出时报类型不符");
+        check.True(!Stored("mscorlib.dll", reference: true).Contains("重读"), "反例：里面有引用的不能换");
     }
 
     /// <summary>经栈传进来的形参取过地址：它的槽写成局部，进入时就有实参的内容。</summary>

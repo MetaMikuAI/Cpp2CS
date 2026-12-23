@@ -130,6 +130,16 @@ internal static class UncheckedArrayChecks
         check.Equal("洞", From(outside, Expr.C(0, 64), f.Int64), "引用不到核心库的内部方法、又没有检查过：写成 ref a[0] 在空数组上会多抛异常，留洞");
         check.Equal("[0]", From(outside, Expr.C(0, 64), f.Int64, Unless(new Compare(Cond.Eq, length, Expr.C(0, 32)))), "反例：引用不到内部方法，但路上已经知道长度不为零时写 ref a[0]");
 
+        // 元素的地址当指针传（fixed）：写成元素的引用，不写成数组加整数。
+        string Pointing(params Stmt[] before)
+        {
+            var taking = f.AddMethod(taker, $"Take{token}", shared, f.Void, token++, f.Param("place", new PointerRef(f.Int64)));
+            var (statements, holes) = LocationChecks.Lowered(f, inside, [.. before, new Call(0x20, CallKind.Direct, Expr.C(0x5000, 64)) { Resolved = new(taking, [], []), Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [Element(Wide(i)), Expr.C(0, 64)] }]);
+            return $"{holes}：" + string.Join("；", statements.OfType<ManagedCall>().Select(s => Place(s.Invocation.Arguments[0])));
+        }
+        check.Equal("0：[#1]", Pointing(Bounds(i)), "检查过下标：指针取自 ref a[i]");
+        check.Equal("0：数据区+#1", Pointing(), "没有检查过：指针取自数据区加下标");
+
         // 同一个字段隔着调用读了两次：各自检查过的各自算数，对前一次的检查管不着后一次。
         string Twice(bool again)
         {

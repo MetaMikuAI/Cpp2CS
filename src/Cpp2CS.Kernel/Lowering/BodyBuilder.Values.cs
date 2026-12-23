@@ -1,6 +1,7 @@
 using Cpp2CS.Facts;
 using Cpp2CS.Ir;
 using Cpp2CS.Machine.Flow;
+using Cpp2CS.Machine.Ssa;
 using Cpp2CS.Recovery.Control;
 using Cpp2CS.Recovery.Memory;
 using Cpp2CS.Recovery.Runtime;
@@ -27,6 +28,10 @@ internal sealed partial class BodyBuilder
         // 那里放的是别的类型：先取它的地址，元素类型由写出换（Unsafe.As）。
         if (expected is ByRefRef { Element: var wanted } && sym is OpSym { Op: { Kind: OperatorKind.Binary, Binary: BinOp.Add or BinOp.Sub } } && !locals.ContainsKey(sym)
             && oracle.Pointed(sym, wanted) is { } pointed) return AddressOf(pointed, address, store: true);
+        // 字符串里的字符、数组里的元素当指针用（fixed）：取它的引用再转成指针。对象加整数在 IL 里没有意义。
+        if (expected is PointerRef && sym is OpSym { Op: { Kind: OperatorKind.Binary, Binary: BinOp.Add or BinOp.Sub } } && !locals.ContainsKey(sym)
+            && oracle.Decompose(sym).Root is { } root && Item(oracle.TypeOf(root)) is { } item && oracle.Pointed(sym, item) is { Kind: LocationKind.StringChar or LocationKind.Element, Path.Count: 0 } slot)
+            return AddressOf(slot, address);
         if (TypeOracle.Referent(expected) is { } referent && SymTable.Resolve(sym) is not ConstSym && !expected!.Equals(oracle.TypeOf(sym)) && types.Fields((DefinitionRef)expected).FirstOrDefault() is { } inner
             && View(sym, new ByRefRef(referent), address) is { Type: ByRefRef or PointerRef } reference and not HoleValue)
             return Composed((DefinitionRef)expected, [(inner.Path, reference)], address);
@@ -158,6 +163,10 @@ internal sealed partial class BodyBuilder
                 return Coerce(narrow, expected, address);
             return new ConversionValue(a < b ? (ManagedTypes.IsSigned(value.Type) ? ConvKind.SignExtend : ConvKind.ZeroExtend) : ConvKind.Truncate, value, expected, b);
         }
+        // 同样大小、不含引用的两个结构体：同一处内存按另一个类型读。
+        if (from == TypeKind.Struct && to == TypeKind.Struct && types.Unmanaged(value.Type) && types.Unmanaged(expected) && types.Size(value.Type) == types.Size(expected)
+            && value is LocalValue or ArgumentValue { Index: >= 0 } && UnsafeMethods.Casts(types, analysis.Method.Method.Owner))
+            return new IndirectValue(new AddressValue(value), expected, Width(expected));
         return value;
     }
 
@@ -184,6 +193,9 @@ internal sealed partial class BodyBuilder
             _ => false,
         };
     }
+
+    /// <summary>字符串里装的是字符，一维数组里装的是元素；别的类型为 null。</summary>
+    private TypeRef? Item(TypeRef? type) => type is ArrayRef { IsVector: true } array ? array.Element : types.String.Equals(type) ? types.Corlib("System.Char") : null;
 
     /// <summary>重复求值不改变结果也没有副作用的值：局部、参数以及它们的字段或解引用。</summary>
     private static bool Repeatable(ManagedValue value) => value switch
@@ -242,6 +254,26 @@ internal sealed partial class BodyBuilder
         };
     }
 
+    /// <summary>走到这里时，路上的判空说明这个值是空引用。</summary>
+    private bool KnownNull(Sym value)
+    {
+        value = SymTable.Resolve(value);
+        if (currentBlock is not { } block) return false;
+        dominance ??= Dominators.Compute(analysis.Function);
+        while (true)
+        {
+            if (block.Predecessors is [var before] && !block.IsLandingPad && before.Statements.LastOrDefault() is Ir.Branch branch && branch.Target != branch.Fallthrough
+                && SymTable.Resolve(values.Operands(branch)[0]) is OpSym { Op: { Kind: OperatorKind.Compare, Cond: Cond.Eq or Cond.Ne } compare, Args: [var left, var right] }
+                && (SymTable.IsZero(right) && ReferenceEquals(SymTable.Resolve(left), value) || SymTable.IsZero(left) && ReferenceEquals(SymTable.Resolve(right), value))
+                && compare.Cond == Cond.Eq == (branch.Target == block.Start)) return true;
+            var parent = dominance.Idom[block.Index];
+            if (parent < 0 || parent == block.Index) return false;
+            block = values.Function.Blocks[parent];
+        }
+    }
+
+    private Dominators? dominance;
+
     private ManagedValue Operation(OpSym op, TypeRef? expected, ulong address)
     {
         if (oracle.ModularArithmetic(op) is { } carrier)
@@ -266,6 +298,9 @@ internal sealed partial class BodyBuilder
                         var wide = types.Integer(op.Args[0].Width, ManagedTypes.IsSigned(hint ?? left.Type));
                         (left, right) = (Coerce(left, wide, address), Coerce(right, wide, address));
                     }
+                    // 编译器常用路上已经知道为空的寄存器代替立即数 0：和整数比较的那个引用就是 0。
+                    if (types.Kind(left.Type) == TypeKind.Int && ManagedTypes.IsReferenceType(right.Type) && KnownNull(op.Args[1])) right = new ConstantValue(0, left.Type, left.Width);
+                    else if (types.Kind(right.Type) == TypeKind.Int && ManagedTypes.IsReferenceType(left.Type) && KnownNull(op.Args[0])) left = new ConstantValue(0, right.Type, right.Width);
                     if (Unextended(left) is { } low && Unextended(right) is { } other) (left, right) = (low, other);
                     return new ComparisonValue(op.Op.Cond, left, right, types.Boolean);
                 }
