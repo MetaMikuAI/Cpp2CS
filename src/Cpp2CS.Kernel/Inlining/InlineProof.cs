@@ -4,7 +4,12 @@ using Cpp2CS.Ir;
 namespace Cpp2CS.Recovery.Inlining;
 
 /// <summary>新对象的基类构造已下降，分配类型的构造仍待模板证明。</summary>
-internal sealed record PendingConstruction(ulong Address, DefinitionRef Allocated, MethodRef Base);
+/// <summary>新对象上还没有证出来的构造。Base 是看得见的基类构造调用；它也内联没了时为 null，Address 是分配处。</summary>
+internal sealed record PendingConstruction(ulong Address, DefinitionRef Allocated, MethodRef? Base)
+{
+    /// <summary>分配所在的块。</summary>
+    public ulong? Block { get; init; }
+}
 
 /// <summary>内联逆的结果；Rules 是按原生代码直接写出的访问（inline.unfolded）与成立的内联证明（inline.proof）。</summary>
 internal sealed record TemplateResult(ManagedBody Body, IReadOnlyList<RecoveryHole> Holes, IReadOnlyList<Cpp2CS.Diagnostics.RuleTrace> Rules);
@@ -142,6 +147,7 @@ internal sealed class InlineProof
                     replacement.Published is null ? "publication" : "publication.template",
                     $"内联模板 {method} 没有相同的发布体{(replacement.Published is null ? "" : "，换用发布体重证")}", null));
         failures.Clear();
+        constructed.Clear();
         (spent, witnessed) = (0, 0);
         budget = Math.Max(MethodSteps, ItemSteps * (Pending(body).Count() + constructions.Count + DirectCalls(body).Count()));
         nextLocal = firstLocal;
@@ -796,42 +802,126 @@ internal sealed class InlineProof
 
     // ---- 构造 ----
 
-    private static (ulong Block, int Index)? PendingCall(ManagedBody body, Variable variable, PendingConstruction pending)
+    private static (ulong Block, int Index)? PendingCall(ManagedBody body, Variable variable, MethodRef parent)
     {
         foreach (var block in body.Blocks)
             for (var i = 0; i < block.Statements.Count; i++)
                 if (block.Statements[i] is ManagedCall { Inlined: false, Invocation: { Receiver: LocalValue local } invocation }
-                    && local.Variable.Equals(variable) && invocation.Method.Equals(pending.Base))
+                    && local.Variable.Equals(variable) && invocation.Method.Equals(parent))
                     return (block.Address, i);
         return null;
     }
 
+    /// <summary>已经写回 newobj 的对象。写回之后它可能又随外层对象的构造一起收走，方法体里不一定还看得见。</summary>
+    private readonly HashSet<Variable> constructed = [];
+
     /// <summary>
-    /// 待证构造：分配与新对象上的基类构造调用起的区域，等于分配类型某个构造函数的 newobj 时，写成 newobj（透明）。
-    /// 区域从分配处开始：新对象在第一次使用之前分配。
+    /// 新对象的全部使用之前必经的、最靠后的一处：对象最晚在这里已经分配。从分配所在的块沿正常的边算，在处理块里分配的也一样；
+    /// 没有使用，或者有使用只经异常到达时为 null。
+    /// </summary>
+    private static (ulong Block, int Index)? FirstUse(Program program, Variable variable, ulong allocation)
+    {
+        var uses = new Dictionary<ulong, int>();
+        foreach (var block in program.Body.Blocks)
+            for (var i = 0; i < block.Statements.Count && !uses.ContainsKey(block.Address); i++)
+                if (Program.Uses(block.Statements[i]).Contains(variable)) uses.Add(block.Address, i);
+        if (uses.Count == 0) return null;
+        var dominators = program.Dominators(allocation);
+        List<ulong>? shared = null;
+        foreach (var block in uses.Keys)
+        {
+            if (!dominators.ContainsKey(block)) return null;
+            var above = new List<ulong> { block };
+            while (above[^1] != allocation) above.Add(dominators[above[^1]]);
+            shared = shared is null ? above : shared.Where(above.Contains).ToList();
+        }
+        var nearest = shared![0];
+        return (nearest, uses.TryGetValue(nearest, out var index) ? index : program.Blocks[nearest].Statements.Count - 1);
+    }
+
+    /// <summary>区域可能的起点：从 at 往前，经支配它的块一直到分配所在的块。构造函数开头先求值的部分（另一个 new、静态字段）在第一次用到对象之前。</summary>
+    private static IEnumerable<(ulong Block, int Index)> Before(Program program, (ulong Block, int Index) at, ulong allocation)
+    {
+        const int limit = 64;
+        var dominators = program.Dominators(allocation);
+        var count = 0;
+        for (var (block, index) = at; ; (block, index) = (dominators[block], program.Blocks[dominators[block]].Statements.Count - 1))
+        {
+            for (var i = index; i >= 0; i--)
+            {
+                if (count++ == limit) yield break;
+                yield return (block, i);
+            }
+            if (block == allocation || !dominators.ContainsKey(block)) yield break;
+        }
+    }
+
+    /// <summary>分配一次之后这个块可能执行好几次：分配在循环外、使用在循环里，不能在这里写 newobj。</summary>
+    private static bool Repeats(Program program, ulong block, ulong allocation)
+    {
+        if (block == allocation) return false;
+        var pending = new Stack<ulong>([block]);
+        var seen = new HashSet<ulong>();
+        while (pending.TryPop(out var at))
+            foreach (var next in program.Blocks[at].Statements.SelectMany(ManagedValues.Edges).Select(e => e.Target).Where(program.Blocks.ContainsKey))
+            {
+                if (next == block) return true;
+                if (next != allocation && seen.Add(next)) pending.Push(next);
+            }
+        return false;
+    }
+
+    /// <summary>构造函数里什么也没有，最多调用同样是空的 object 构造函数：内联之后不留痕迹。</summary>
+    private static bool LeavesNothing(Program template) => template.Body.Blocks.SelectMany(b => b.Statements)
+        .All(s => s is ManagedReturn or ManagedJump || s is ManagedCall { Invocation.Method: { Method.Name: ".ctor", DeclaringType: DefinitionRef { Definition.FullName: "System.Object" } } });
+
+    /// <summary>
+    /// 待证构造：分配与分配类型的构造函数内联后剩下的区域，等于某个构造函数的 newobj 时，写成 newobj（透明）。
+    /// 区域从分配处开始：新对象在第一次使用之前分配。基类的构造调用看得见时区域必须盖住它；看不见时必须盖住第一次使用。
+    /// 都证不出、又有什么也不做的无参构造函数时，内联了它本来就不留痕迹，直接在第一次使用之前写 newobj。
     /// </summary>
     private ManagedBody Constructions(ManagedBody body, IReadOnlyDictionary<Variable, PendingConstruction> constructions, Dictionary<Variable, string> failed)
     {
+        // 构造函数里又分配别的对象时，里面那个后分配；它先写回 newobj，外面的模板才对得上。所以从后往前认，有一个认出来就把剩下的再试一遍。
+        for (var before = body; ; before = body)
+        {
+            body = Construct(body, constructions.Reverse(), failed);
+            if (ReferenceEquals(before, body) || Spent) return body;
+        }
+    }
+
+    private ManagedBody Construct(ManagedBody body, IEnumerable<KeyValuePair<Variable, PendingConstruction>> constructions, Dictionary<Variable, string> failed)
+    {
         foreach (var (variable, pending) in constructions)
         {
-            if (PendingCall(body, variable, pending) is not var (block, index)) continue;
+            if (constructed.Contains(variable) || pending.Base is { } parent && PendingCall(body, variable, parent) is null) continue;
             var (program, facts) = Analysis(body);
-            var statements = program.Blocks[block].Statements;
-            var first = Enumerable.Range(0, index + 1).First(i => i == index || Program.Uses(statements[i]).Contains(variable));
+            var allocated = pending.Block is { } at && program.Blocks.ContainsKey(at) ? at : program.Entry;
+            // 起点：基类构造所在的块里第一次用到对象的地方；更早的块里已经用到时，再从那里试。
+            var starts = new List<(ulong Block, int Index)>();
+            var called = pending.Base is { } own ? PendingCall(body, variable, own) : null;
+            if (called is var (calledBlock, calledIndex)) starts.Add((calledBlock, program.Blocks[calledBlock].Statements.Take(calledIndex + 1).ToList().FindIndex(s => Program.Uses(s).Contains(variable))));
+            if (FirstUse(program, variable, allocated) is { } use && !starts.Contains(use)) starts.Add(use);
+            if (starts.Count == 0) { failed[variable] = "说不清对象从哪里开始使用"; continue; }
+            // 分配在循环外、第一次使用在循环里：构造在分配所在的块里就做完了，区域从那里算起。
+            starts = starts.Select(s => Repeats(program, s.Block, allocated) ? (allocated, program.Blocks[allocated].Statements.Count - 1) : s).Distinct().ToList();
+            var anchor = called ?? starts[0];
             var local = program.LocalOf(variable)!;
             var prover = Prover();
             var reasons = new List<string>();
             var done = false;
+            MethodRef? empty = null;
             foreach (var definition in pending.Allocated.Definition.Methods.Where(m => m.Name == ".ctor" && !m.IsStatic))
             {
                 var method = new MethodRef(definition, pending.Allocated.Arguments, []);
                 if (Template(method) is not { } template) { reasons.Add(definition.Address == 0 ? "构造函数没有原生代码" : "构造函数不能作模板"); continue; }
+                if (pending.Base is null && definition.Parameters.Count == 0 && LeavesNothing(template) && evidence.CallFailure(method, pending.Allocated, null) is null) { empty = method; continue; }
                 string? nearest = null;
-                for (var start = first; start >= 0 && !done; start--)
+                foreach (var (block, start) in starts.SelectMany(s => Before(program, s, allocated)).Distinct())
                 {
                     if (Spent) { reasons.Add(Exhausted); break; }
                     var outcome = Prove(prover, program, facts, block, start, new Candidate(method, template, ReplacementKind.Construct, local),
-                        point => point.Block == block && point.Statement == index);
+                        point => point.Block == anchor.Block && point.Statement == anchor.Index);
                     if (InlineTrace.For(caller.Method))
                     {
                         InlineTrace.Template(caller.Method, template.Body);
@@ -840,7 +930,7 @@ internal sealed class InlineProof
                     }
                     if (outcome.Body is { } replaced)
                     {
-                        body = Adopt(replaced, statements[start].Address, $"construct+{outcome.Form}", method);
+                        body = Adopt(replaced, program.Blocks[block].Statements[start].Address, $"construct+{outcome.Form}", method);
                         done = true;
                         break;
                     }
@@ -849,7 +939,16 @@ internal sealed class InlineProof
                 if (done) break;
                 reasons.Add($"{definition.Name}({definition.Parameters.Count})：{nearest}");
             }
-            if (!done) failed[variable] = reasons.Count == 0 ? "没有构造函数" : string.Join("；", reasons.Distinct().Take(3));
+            if (!done && empty is not null)
+            {
+                var (block, first) = starts[0];
+                var made = new ManagedAssignment(program.Blocks[block].Statements[first].Address, local, new NewObjectValue(empty, []) { Transparent = true, ProofBody = Template(empty)!.Body });
+                body = Adopt(body with { Blocks = body.Blocks.Select(b => b.Address != block ? b : b with { Statements = [.. b.Statements.Take(first), made, .. b.Statements.Skip(first)] }).ToArray() },
+                    made.Address, "construct+empty", empty);
+                done = true;
+            }
+            if (done) constructed.Add(variable);
+            else failed[variable] = reasons.Count == 0 ? "没有构造函数" : string.Join("；", reasons.Distinct().Take(3));
         }
         return body;
     }
@@ -859,10 +958,12 @@ internal sealed class InlineProof
     {
         foreach (var (variable, pending) in constructions)
         {
-            if (PendingCall(body, variable, pending) is not var (block, index)) continue;
-            var reason = $"构造 {pending.Allocated} 的构造函数被内联为 {pending.Base}：{failed.GetValueOrDefault(variable) ?? "没有构造函数"}";
+            if (constructed.Contains(variable) || holes.Any(h => h.Address == pending.Address && h.Reason.StartsWith($"构造 {pending.Allocated} 的构造函数", StringComparison.Ordinal))) continue;
+            var call = pending.Base is { } parent ? PendingCall(body, variable, parent) : null;
+            if (pending.Base is not null && call is null) continue;
+            var reason = $"构造 {pending.Allocated} 的构造函数{(pending.Base is null ? "整个内联了" : $"被内联为 {pending.Base}")}：{failed.GetValueOrDefault(variable) ?? "没有构造函数"}";
             holes.Add(new RecoveryHole(pending.Address, reason));
-            body = body with
+            if (call is var (block, index)) body = body with
             {
                 Blocks = body.Blocks.Select(b => b.Address != block ? b : b with
                 {
@@ -895,10 +996,10 @@ internal sealed class InlineProof
     {
         if (body.Method.Method is not { Name: ".ctor", IsStatic: false, Owner.IsValueType: false }
             || body.Method.DeclaringType is not DefinitionRef owner
-            || owner.Definition.BaseType?.Substitute(owner.Arguments, []) is not DefinitionRef parent
-            || parent.Definition.FullName == "System.Object") return body;
+            || owner.Definition.BaseType?.Substitute(owner.Arguments, []) is not DefinitionRef parent) return body;
         if (body.Blocks.SelectMany(b => b.Statements).OfType<ManagedCall>().Any(c => c.Invocation is { Method.Method.Name: ".ctor", Receiver: ArgumentValue { Index: -1 } }
             && (c.Invocation.Method.DeclaringType.Equals(parent) || c.Invocation.Method.DeclaringType.Equals(owner)))) return body;
+        if (parent.Definition.FullName == "System.Object") return EmptyBaseConstructor(body, parent);
         var (program, facts) = Analysis(body);
         var prover = Prover();
         var starts = new List<(ulong, int)>();
@@ -928,6 +1029,18 @@ internal sealed class InlineProof
             }
         }
         return body;
+    }
+
+    /// <summary>object 的构造函数什么也不做，内联之后不留痕迹：在入口补上对它的调用。入口还会再走到时补在那里就不止一次。</summary>
+    private ManagedBody EmptyBaseConstructor(ManagedBody body, DefinitionRef parent)
+    {
+        if (parent.Definition.Methods.FirstOrDefault(m => m.Name == ".ctor" && !m.IsStatic && m.Parameters.Count == 0) is not { } definition) return body;
+        var method = new MethodRef(definition, [], []);
+        var entry = body.Blocks[0];
+        if (Template(method) is not { } template || !LeavesNothing(template)
+            || body.Blocks.SelectMany(b => b.Statements).SelectMany(ManagedValues.Edges).Any(e => e.Target == entry.Address)) return body;
+        var call = new ManagedCall(entry.Address, new ManagedInvocation(method, new ArgumentValue(-1, body.Method.DeclaringType, 64), [], false), null) { Inlined = true, ProofBody = template.Body };
+        return Adopt(body with { Blocks = [entry with { Statements = [call, .. entry.Statements] }, .. body.Blocks.Skip(1)] }, entry.Address, "base+empty", method);
     }
 
     // ---- 访问器与值类型构造 ----

@@ -65,7 +65,7 @@ internal sealed partial class BodyBuilder
             && allocatedType.Definition != declaring.Definition)
         {
             pendingReceiver = Local(construction, allocatedType);
-            pendingConstructions[pendingReceiver.Variable] = new(call.Address, allocatedType, callee);
+            pendingConstructions.TryAdd(pendingReceiver.Variable, new(call.Address, allocatedType, callee));
             construction = null;
         }
         if (ancestor is not null && pendingReceiver is null && (construction is not null
@@ -355,11 +355,9 @@ internal sealed partial class BodyBuilder
         public void AwaitConstruction()
         {
             owner.constructions[(ResultSym)Result] = call;
-            if (Cpp2CS.Recovery.Effects.ConstructionPrelude.Find(owner.analysis, owner.oracle, owner.effects, call) is { } prelude)
-            {
-                var local = owner.Local(Result, prelude.Type);
-                owner.pendingConstructions[local.Variable] = new(prelude.Address, prelude.Type, prelude.Base);
-            }
+            if (owner.inlinedConstructions.Find(call) is not { } inlined) return;
+            var local = owner.Local(Result, inlined.Type);
+            owner.pendingConstructions[local.Variable] = new(inlined.Address, inlined.Type, inlined.Base) { Block = block.Start };
         }
         public MethodRef? ExceptionConstructor(string fullName) => owner.Constructor(fullName);
         public bool IsCurrent(MethodRef target) => target.Method == owner.analysis.Method.Method;

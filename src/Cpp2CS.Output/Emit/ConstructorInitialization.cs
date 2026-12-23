@@ -13,7 +13,8 @@ internal static class ConstructorInitialization
         var values = new ConstructorValues(body);
         var blocks = body.Blocks.ToDictionary(b => b.Address);
         var queue = new Queue<(ulong Address, bool Initialized)>();
-        queue.Enqueue((body.Blocks[0].Address, false));
+        // object 没有基类，它的构造函数一开始就不欠初始化。
+        queue.Enqueue((body.Blocks[0].Address, owner.BaseType is null));
         var visited = new HashSet<(ulong, bool)>();
         var targets = new HashSet<MethodRef>();
         var initializerStores = false;

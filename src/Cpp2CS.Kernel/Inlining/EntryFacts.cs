@@ -33,6 +33,17 @@ internal sealed class EntryFacts
             ReadCells = [.. ReadCells], Initialized = new(Initialized, InstantiationComparer.Instance),
         };
 
+        /// <summary>去掉由分支条件和检查得来的事实；交出过的地址、已做过的类初始化不是推测，照旧。</summary>
+        public State Unconditioned()
+        {
+            var copy = Copy();
+            copy.Known.Clear();
+            copy.Literals.Clear();
+            copy.NonNull.Clear();
+            copy.NonNullArgs.Clear();
+            return copy;
+        }
+
         /// <summary>v 等于位置 e 此刻的内容：v 的定义就是 e，或 e 已知存着与 v 相同的值。</summary>
         private bool Holds(Variable variable, ManagedValue location) =>
             Vars.TryGetValue(variable, out var defined) && (defined.Equals(location) || Known.TryGetValue(location, out var content) && content.Equals(defined));

@@ -296,9 +296,9 @@ internal static class ClassInitializationChecks
             var values = ValueModel.Build(function, environment);
             TypeOracle oracle = new(f.Types, facts, method, environment.Shape, values);
             var analysis = new Cpp2CS.Recovery.MethodAnalysis(method, 0, signature, function, new(), environment.Layout, values) { Environment = environment };
-            return ConstructionPrelude.Find(analysis, oracle, new EffectAnalysis(values, oracle, method, [], function.Blocks), allocation) is { Base.Method: var found } && found == constructor;
+            return new InlinedConstructions(analysis, oracle).Find(allocation) is { Base.Method: var found } && found == constructor;
         }
-        check.True(Found(node) && !Found(initialized), "分配与基类构造之间：没有 .cctor 的类型的显式初始化不挡，有 .cctor 的挡住");
+        check.True(Found(node) && Found(initialized), "分配与基类构造之间隔着显式初始化也认得出来：能不能写成构造由模板证明决定");
     }
 
     private static void TriggerCases(Assertions check)

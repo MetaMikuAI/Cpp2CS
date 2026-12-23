@@ -1053,7 +1053,12 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
                     {
                         var value = ret.Value >= 0 ? Temp(frame, ret.Value) : null;
                         if (value is not null && frame.ConstructedType is null) value = Stored(value, frame.Program.Method.Concrete(frame.Program.Method.Method.ReturnType));
-                        if (side.Frames.Count == 1) return new Stop(StopKind.Return) { Value = value };
+                        if (side.Frames.Count == 1)
+                        {
+                            // 最外层就是构造函数：它返回时新对象交给了调用方，写在对象上的内容要参与比较，也由它们定出实参。
+                            if (frame.Constructed is { } made && ManagedTypes.IsReferenceType(frame.ConstructedType!)) Escape(side, made);
+                            return new Stop(StopKind.Return) { Value = value };
+                        }
                         if (frame.ConstructedType is { } constructed)
                             value = ManagedTypes.IsReferenceType(constructed) ? frame.Constructed
                                 : ReadValue(side, frame.Constructed!.Location, constructed, true);

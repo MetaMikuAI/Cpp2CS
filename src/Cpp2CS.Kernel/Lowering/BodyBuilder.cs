@@ -50,6 +50,7 @@ internal sealed partial class BodyBuilder
     private readonly InlineEvidence fields;
     private readonly InlineProof templates;
     private readonly Dictionary<Variable, PendingConstruction> pendingConstructions = [];
+    private readonly InlinedConstructions inlinedConstructions;
 
     private BodyBuilder(MethodAnalysis analysis, TypeOracle oracle, TypeUsePlan uses, InlineEvidence fields, InlineProof templates)
     {
@@ -59,6 +60,7 @@ internal sealed partial class BodyBuilder
         this.templates = templates;
         types = oracle.Types;
         values = analysis.Values;
+        inlinedConstructions = new(analysis, oracle);
         materialized.UnionWith(uses.Materialized);
     }
 

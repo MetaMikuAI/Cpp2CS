@@ -59,6 +59,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         public bool AnchorFree { get; init; }
         /// <summary>区域里走到的返回路径比模板的少：模板的一些判断在起点之前已经做过，更早的起点可以把那些判断也包括进来。</summary>
         public bool Decided { get; init; }
+        /// <summary>按方法入口到这里已知的事实，这里根本走不到。</summary>
+        public bool Unreachable { get; init; }
     }
 
     /// <summary>值类型构造的证明：给定各叶子的值，解出构造函数与实参（9.2）。</summary>
@@ -455,6 +457,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
                     var location = Joint.MapCells(attempt.Terms, outcome.Path.CellMap, attempt.Solver.Fold(phi, w.Location));
                     if (strict && location.HasFormal) return true;
                     var mappedValue = Joint.MapCells(attempt.Terms, outcome.Path.CellMap, w.Value);
+                    // 新对象没写过的字段读出来是零，那不是构造函数写进去的实参。
+                    if (attempt.Candidate.Kind == ReplacementKind.Construct && mappedValue.HasFormal && !snapshot.Writes.Any(o => ReferenceEquals(o.Location, location))) return true;
                     var actual = interpreter.ReadScalar(snapshot, location, new Leaf(FieldPath.Empty, HintOf(mappedValue), mappedValue.Width, mappedValue.Bit), false);
                     var trial = new Dictionary<Term, Term>(ReferenceEqualityComparer.Instance);
                     return actual is null || !attempt.Solver.MatchUnder(phi, mappedValue, actual, trial) || strict && trial.Count > 0;
@@ -893,7 +897,14 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
     public Outcome Prove(Program caller, EntryFacts facts, ulong block, int index, Candidate candidate, Func<TracePoint, bool> anchor, Func<ManagedBody, bool>? useful = null)
     {
         settled = method => evidence.Settled(method, caller, facts, block, index);
+        conditioned = true;
         var outcome = Prove(caller, facts, block, index, candidate, anchor, useful, new Dictionary<int, LocalValue>(), out var missing);
+        // 原来的代码在这里又判了一次已经判过的条件，编译器没有去掉走不到的一侧。写法照样要还原：不用条件带来的事实再证一次。
+        if (outcome.Unreachable)
+        {
+            conditioned = false;
+            outcome = Prove(caller, facts, block, index, candidate, anchor, useful, new Dictionary<int, LocalValue>(), out missing) with { AnchorFree = false };
+        }
         if (missing.Count == 0) return outcome;
         var retried = Prove(caller, facts, block, index, candidate, anchor, useful, missing.ToDictionary(p => p.Key, p => newLocal(p.Value)), out _);
         return (retried.Body is not null || retried.Progress >= outcome.Progress ? retried : outcome) with
@@ -914,6 +925,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         return missing;
     }
 
+    private bool conditioned = true;
+
     private Outcome Prove(Program caller, EntryFacts facts, ulong block, int index, Candidate candidate, Func<TracePoint, bool> anchor, Func<ManagedBody, bool>? useful,
         IReadOnlyDictionary<int, LocalValue> outputs, out Dictionary<int, TypeRef> missing)
     {
@@ -922,7 +935,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         var solver = new Solver(terms, types);
         var meter = new Meter(AttemptSteps);
         var interpreter = new Interpreter(types, solver, evidence) { Meter = meter };
-        var entry = BuildEntry(interpreter, caller, facts.At(block, index));
+        var entry = BuildEntry(interpreter, caller, conditioned ? facts.At(block, index) : facts.At(block, index).Unconditioned());
         var attempt = new Attempt
         {
             Terms = terms, Solver = solver, Interpreter = interpreter, Entry = entry, Caller = caller, Block = block, Index = index, Candidate = candidate,
@@ -945,6 +958,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         notes.Add($"绑定 {string.Join("，", attempt.Formals.Select((f, i) => $"{(i == 0 ? "this" : (i - 1).ToString())}={solver.Apply(f)}"))}");
         var progress = outcomes.Count == 0 ? 0 : outcomes.Max(o => o.Path.B.Trace.Count);
         var returning = outcomes.Where(o => o.Path.A.Stop?.Kind == StopKind.Return).ToArray();
+        if (outcomes.Count == 0) return Done(new(null, "按已知的事实走不到这里", 0, "") { Unreachable = true, AnchorFree = !anchored });
         if (returning.Length == 0) return Done(new(null, "模板在每条路径上都抛出", progress, "") { AnchorFree = !anchored });
         // 模板返回后调用方抛出的路径不需要出口：替换后它在调用处（求接收者与实参时）或续接里同样抛出，由复核确认。
         // 出口只从继续执行的路径中选，否则这些路径会把区域截在抛出之前。

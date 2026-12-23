@@ -116,24 +116,25 @@ internal sealed class Program
     /// <summary>块的直接支配者：沿正常的边从方法入口出发；入口与只经异常进入的块没有。</summary>
     public ulong? Dominator(ulong block)
     {
-        dominators ??= ComputeDominators();
+        dominators ??= Dominators(Entry);
         return dominators.TryGetValue(block, out var dominator) && block != Entry ? dominator : null;
     }
 
-    private Dictionary<ulong, ulong> ComputeDominators()
+    /// <summary>从 root 出发沿正常的边走得到的各块的直接支配者；root 的是它自己。</summary>
+    public Dictionary<ulong, ulong> Dominators(ulong root)
     {
         IEnumerable<ulong> Next(ulong block) => Blocks[block].Statements.SelectMany(ManagedValues.Edges).Select(e => e.Target).Where(Blocks.ContainsKey).Distinct();
         var post = new List<ulong>();
-        var seen = new HashSet<ulong> { Entry };
+        var seen = new HashSet<ulong> { root };
         var stack = new Stack<(ulong Block, IEnumerator<ulong> Next)>();
-        stack.Push((Entry, Next(Entry).GetEnumerator()));
+        stack.Push((root, Next(root).GetEnumerator()));
         while (stack.TryPeek(out var top))
         {
             if (!top.Next.MoveNext()) { stack.Pop(); post.Add(top.Block); }
             else if (seen.Add(top.Next.Current)) stack.Push((top.Next.Current, Next(top.Next.Current).GetEnumerator()));
         }
         var order = post.Select((b, i) => (b, i)).ToDictionary(p => p.b, p => p.i);
-        var idom = new Dictionary<ulong, ulong> { [Entry] = Entry };
+        var idom = new Dictionary<ulong, ulong> { [root] = root };
         ulong Meet(ulong a, ulong b)
         {
             while (a != b)

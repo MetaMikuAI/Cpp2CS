@@ -37,6 +37,7 @@ internal static partial class InlineRulesChecks
         RuleD_RollbackRestoresCellMapInverse(check);
         Referrers_FilterBeforeCap(check);
         Foldback(check);
+        Constructions(check);
         Async(check);
     }
 
