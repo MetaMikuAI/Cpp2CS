@@ -27,13 +27,14 @@ internal sealed partial class CilInterpreter
     {
         // int 是有符号的元素个数；IntPtr 与 ulong 都是 64 位，按模相加。
         ulong Bytes(bool elements) => unchecked((ulong)values[1].Integer * (elements ? (ulong)side.World.StorageSize(member.MethodArguments[^1]) : 1));
+        StackValue Offset(bool elements) => StackValue.O(side.Derived(values[0].Bits, unchecked(values[0].Bits + Bytes(elements))));
         return member.Method.Name switch
         {
             "As" => values[0],
             "AsRef" => StackValue.O(values[0].Bits),
             "SizeOf" => StackValue.I4(side.World.StorageSize(member.MethodArguments[^1])),
-            "Add" => StackValue.O(unchecked(values[0].Bits + Bytes(elements: true))),
-            "AddByteOffset" => StackValue.O(unchecked(values[0].Bits + Bytes(elements: false))),
+            "Add" => Offset(elements: true),
+            "AddByteOffset" => Offset(elements: false),
             _ => throw new InvalidOperationException($"没有实现 {member}"),
         };
     }

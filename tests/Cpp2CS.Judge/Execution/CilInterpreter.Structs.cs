@@ -25,5 +25,9 @@ internal sealed partial class CilInterpreter
         return FromBytes(type, bytes);
     }
 
-    private void WriteValue(CilSide side, TypeRef type, ulong address, StackValue value) => side.Write(address, ToBytes(type, value));
+    private void WriteValue(CilSide side, TypeRef type, ulong address, StackValue value)
+    {
+        var bytes = ToBytes(type, value);
+        side.Write(side.Writable(address, bytes.Length), bytes);
+    }
 }

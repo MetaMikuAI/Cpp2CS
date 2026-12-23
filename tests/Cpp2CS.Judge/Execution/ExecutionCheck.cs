@@ -503,11 +503,12 @@ internal static partial class ExecutionCheck
                     _ => null,
                 };
                 if (type is not null && !types.Contains(type)) types.Add(type);
-                if (instruction is { OpCode.Code: Code.Unbox_Any, Operand: Mono.Cecil.TypeReference target } && cecil.Type(target) is DefinitionRef { Definition: { IsValueType: true, FullName: not "System.Nullable" } } value && !boxed.Contains(value)) boxed.Add(value);
+                // 普通的 (int)obj 写成 unbox 加 ldobj，obj is int 写成 isinst：三种写法都要有装着这个类型的对象才走得到成功的那条路。
+                if (instruction is { OpCode.Code: Code.Unbox or Code.Unbox_Any or Code.Isinst, Operand: Mono.Cecil.TypeReference target }) boxed.Add(cecil.Type(target));
             }
             catch (Unsupported) { }
         }
-        return new Hints(constants.ToArray(), types) { Boxed = boxed };
+        return new Hints(constants.ToArray(), types) { Boxed = Hints.Boxable(boxed) };
     }
 
     /// <summary>按 ABI 合成实参：this 为声明类型（或其具体子类）的对象，值类型的 this 为指向数据的指针；其余参数按类型取值。</summary>
