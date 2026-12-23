@@ -374,7 +374,7 @@ internal static class LocationChecks
             var (location, _, _, syms) = At(caller, address, width);
             return location is { Kind: LocationKind.Reference, Through: ByRefRef { Element: var through } } && through == itemType
                 && (field is null ? location.Path.Count == 0 && location.Type == itemType : location.Path is [{ Field.Name: var name }] && name == field)
-                && ReferenceEquals(location.Index, index(syms)) && location.Strided == (location.Index is not null) && Equals(location.Element, location.Index is not null && field is not null ? itemType : null);
+                && ReferenceEquals(location.Index, index(syms)) && location.Strided == (location.Index is not null) && Equals(location.Element, location.Index is not null ? itemType : null);
         }
         Sym? None(SymTable syms) => null;
         Sym? X(SymTable syms) => syms.Arg(1, 64);
@@ -406,18 +406,33 @@ internal static class LocationChecks
         check.True(Merged(32) is ByRefRef { Element: var labelled } && labelled == f.Object && Merged(8) is not ByRefRef, "两路元素地址合流之后是同一个字段的引用，步长不符时不是");
 
         // 写出：引用经 Value 取得，再按下标步进；字段本身声明成 IntPtr，不能当引用用。
+        ManagedStatement[] Lower(MethodDef caller, params Stmt[] statements)
+        {
+            var (_, _, body, method) = Analyze(f, caller, [new Define(0x10, pointer, new Load(Argument(0), 64)), .. statements]);
+            var facts = f.BuildFacts([]);
+            var environment = new MethodEnvironment(method, facts.Abi.Machine(method, out _)!, new CallShapes(facts, facts.Abi, (_, _) => false));
+            var built = ValueModel.Build(body, environment);
+            var builtOracle = new TypeOracle(f.Types, facts, method, environment.Shape, built);
+            var analysis = new MethodAnalysis(method, 0, environment.Signature, body, new(), new([]), built) { Environment = environment };
+            var evidence = new InlineEvidence(f.Types, method, _ => null);
+            var lowered = BodyBuilder.Build(analysis, builtOracle, new TypeUseAnalysis(analysis, builtOracle).Run(), evidence, new InlineProof(f.Types, method, _ => null, evidence));
+            return [.. (lowered.Body?.Blocks ?? []).SelectMany(b => b.Statements)];
+        }
         var loaded = new Variable(Storage.Gpr(10), 1);
-        var (built, builtOracle, body, method) = Analyze(f, items, new Define(0x10, pointer, new Load(Argument(0), 64)), new Define(0x14, loaded, new Load(Plus(start, Plus(Times(x, 32), 16)), 64)));
-        body.EntryBlock.Statements[^1] = new Return(0xf0) { Pieces = [new(0, new Use(loaded, 64))] };
-        var facts = f.BuildFacts([]);
-        var environment = new MethodEnvironment(method, facts.Abi.Machine(method, out _)!, new CallShapes(facts, facts.Abi, (_, _) => false));
-        built = ValueModel.Build(body, environment);
-        builtOracle = new TypeOracle(f.Types, facts, method, environment.Shape, built);
-        var analysis = new MethodAnalysis(method, 0, environment.Signature, body, new(), new([]), built) { Environment = environment };
-        var evidence = new InlineEvidence(f.Types, method, _ => null);
-        var lowered = BodyBuilder.Build(analysis, builtOracle, new TypeUseAnalysis(analysis, builtOracle).Run(), evidence, new InlineProof(f.Types, method, _ => null, evidence));
-        var read = lowered.Body?.Blocks.SelectMany(b => b.Statements).SelectMany(ManagedValues.Of).SelectMany(ManagedValues.Walk).OfType<FieldValue>().FirstOrDefault(v => v.Field.Field.Name == "Low");
+        var read = Lower(items, new Define(0x14, loaded, new Load(Plus(start, Plus(Times(x, 32), 16)), 64)), new Store(0x18, new Load(Argument(0), 64), new Use(loaded, 64)))
+            .SelectMany(ManagedValues.Of).SelectMany(ManagedValues.Walk).OfType<FieldValue>().FirstOrDefault(v => v.Field.Field.Name == "Low");
         check.True(read is { Receiver: IndirectValue { Type: var target, Address: PointerOffsetValue { Pointer: FieldValue { Type: ByRefRef { Element: var held }, Accessor.Method.Method.Name: "get_Value" }, Offset: BinaryValue { Op: BinOp.Mul } } } }
             && target == itemType && held == itemType, "读取元素的字段写成经 Value 取得的引用加下标步长");
+
+        // 整个元素的写入拆成逐个字段（字段不可访问，又没有构造函数能证明）：每一处的步长都是元素的大小，不是字段的大小。
+        var pair = f.AddType("Tests.dll", "Pair", TypeAttributes.Public, valueType: true);
+        pair.Size = 16;
+        FieldDef Hidden(int index, string name, int offset) => new() { Index = index, Owner = pair, Name = name, Type = f.Int64, Attributes = FieldAttributes.Private, Offset = offset };
+        pair.Fields = [Hidden(0, "first", 0), Hidden(1, "second", 8)];
+        var pairType = new DefinitionRef(pair, []);
+        var pairs = Caller("Pairs", View("Pairs", reference, pairType), f.Int64);
+        var steps = Lower(pairs, new Store(0x14, Plus(start, Times(x, 16)), x), new Store(0x18, Plus(start, Plus(Times(x, 16), 8)), Expr.C(5, 64)))
+            .OfType<ManagedStore>().Where(s => s.Target is FieldValue).Select(s => ManagedValues.Walk(s.Target).OfType<SizeOfValue>().Select(v => v.Target).ToArray()).ToArray();
+        check.True(steps.Length == 2 && steps.All(s => s is [var stride] && stride.Equals(pairType)), "整个元素拆成逐个字段写入时，每一处都按元素的大小步进");
     }
 }

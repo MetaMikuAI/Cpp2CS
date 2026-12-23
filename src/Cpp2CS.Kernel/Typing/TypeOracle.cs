@@ -20,9 +20,11 @@ public sealed record AccessPart(Location Leaf, int Bit, int FieldBit, int Width)
 public sealed record Location(LocationKind Kind, Sym? Base, Sym? Index, long ConstantIndex, TypeRef? Owner, IReadOnlyList<FieldRef> Path, TypeRef Type)
 {
     public Sym? ByteOffset { get; init; }
-    /// <summary>无类型指针上的元素：字节偏移是 Index 乘以 sizeof(Type)（Kind 为 Reference）；访问元素的字段时按 sizeof(Element)，Path 从元素进入字段。</summary>
+    /// <summary>引用或指针之后的第 Index 个元素（Kind 为 Reference）：字节偏移是 Index 乘以 sizeof(Element)，Path 从元素进入字段。</summary>
     public bool Strided { get; init; }
-    /// <summary>Strided 访问元素中的字段时元素的类型（Type 是字段的类型）。</summary>
+    /// <summary>
+    /// Strided 时元素的类型，整个元素也写明：整个元素的写入会拆成逐个字段（只换 Path 与 Type），步长仍是元素的大小。
+    /// </summary>
     public TypeRef? Element { get; init; }
     /// <summary>实例位置的根按这个类型看待（类型判断成立之后的对象，写出为 castclass）。</summary>
     public TypeRef? View { get; init; }
@@ -779,7 +781,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         var position = index is null ? constant == 0 ? null : syms.Const(unchecked((ulong)constant), 64)
             : constant == 0 ? syms.ZeroExtend(index, 64) : syms.Binary(BinOp.Add, syms.ZeroExtend(index, 64), syms.Const(unchecked((ulong)constant), 64), 64);
         return new Location(LocationKind.Reference, root, position, 0, null, path, type)
-        { Through = new ByRefRef(element), Strided = position is not null, Element = position is not null && path.Count > 0 ? element : null };
+        { Through = new ByRefRef(element), Strided = position is not null, Element = position is not null ? element : null };
     }
 
     public Location? Locate(Sym address, int width)
@@ -934,7 +936,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         if (TypeOf(root) is not PointerRef { Element: var pointee } || !ManagedTypes.IsVoid(pointee) || index is null || offset != 0) return null;
         (index, scale) = Rescaled(index, scale, size);
         if (scale != size) return null;
-        var location = new Location(LocationKind.Reference, root, index, 0, null, [], element) { Strided = true };
+        var location = new Location(LocationKind.Reference, root, index, 0, null, [], element) { Strided = true, Element = element };
         pointerElements[(SymTable.Resolve(address), size * 8)] = location;
         return location;
     }
