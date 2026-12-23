@@ -153,7 +153,7 @@ internal sealed class TypeUseAnalysis(MethodAnalysis analysis, TypeOracle oracle
         }
         if (location.Index is { } index)
         {
-            index = TypeOracle.ArrayIndex(index);
+            index = TypeOracle.ArrayIndex(values.Syms, index);
             Use(index, index.Width == 32 ? Types.Int32 : Types.Int64, user);
         }
         foreach (var at in location.Indices ?? []) Use(at, Types.Int32, user);

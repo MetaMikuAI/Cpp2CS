@@ -188,7 +188,9 @@ internal sealed class EffectAnalysis(ValueModel values, TypeOracle oracle, Metho
     /// </summary>
     public bool BoundsAbsorbed(Block block, int index, Sym position, Sym length)
     {
-        var wanted = TypeOracle.ArrayIndex(position);
+        var wanted = TypeOracle.ArrayIndex(values.Syms, position);
+        // 元素按 64 位下标访问时，检查可以只看它的低 32 位；反过来，检查看了 64 位而元素只用低 32 位，界外的情形不同。
+        bool Checked(Sym at) => TypeOracle.ArrayIndex(values.Syms, at) is var used && (ReferenceEquals(used, wanted) || used.Width == 64 && wanted.Width == 32 && ReferenceEquals(values.Syms.Slice(used, 0, 32), wanted));
         Sym array;
         Func<Sym, int, bool> same;
         Func<Stmt, bool> sibling = _ => false;
@@ -196,7 +198,7 @@ internal sealed class EffectAnalysis(ValueModel values, TypeOracle oracle, Metho
         {
             array = multi;
             same = (address, width) => oracle.Locate(address, width) is { Kind: LocationKind.MultiElement, Indices: { } indices } element
-                && ReferenceEquals(SymTable.Resolve(element.Base!), multi) && ReferenceEquals(SymTable.Resolve(indices[dimension]), wanted);
+                && ReferenceEquals(SymTable.Resolve(element.Base!), multi) && Checked(indices[dimension]);
             sibling = statement => statement is Call { Op.Kind: OpKind.BoundsCheck } check && values.Operands(check) is [_, _, var other, ..]
                 && DimensionOf(other) is var (owner, _) && ReferenceEquals(owner, multi);
         }
@@ -204,7 +206,7 @@ internal sealed class EffectAnalysis(ValueModel values, TypeOracle oracle, Metho
         {
             array = vector;
             same = (address, width) => oracle.Locate(address, width) is { Kind: LocationKind.Element } element && ReferenceEquals(SymTable.Resolve(element.Base!), vector)
-                && (element.Index is { } at ? ReferenceEquals(TypeOracle.ArrayIndex(at), wanted) : wanted is ConstSym c && c.Value == (ulong)element.ConstantIndex);
+                && (element.Index is { } at ? Checked(at) : wanted is ConstSym c && c.Value == (ulong)element.ConstantIndex);
         }
         else return false;
         var nonNull = NonNull(block, index);
@@ -233,7 +235,7 @@ internal sealed class EffectAnalysis(ValueModel values, TypeOracle oracle, Metho
 
     /// <summary>值是哪个多维数组哪一维的长度（bounds 中长度的读取）。</summary>
     private (Sym Array, int Dimension)? DimensionOf(Sym length) =>
-        TypeOracle.ArrayIndex(length) is ReadSym read && oracle.Locate(read.Address, read.Width) is { Kind: LocationKind.Dimension, Base: { } array } bound
+        TypeOracle.LengthSource(length) is ReadSym read && oracle.Locate(read.Address, read.Width) is { Kind: LocationKind.Dimension, Base: { } array } bound
             ? (SymTable.Resolve(array), (int)bound.ConstantIndex) : null;
 
     private bool BoundsCheckAbsorbed(Block block, int index, Call call)
@@ -253,7 +255,7 @@ internal sealed class EffectAnalysis(ValueModel values, TypeOracle oracle, Metho
     /// </summary>
     private Sym? LengthOf(Sym length, HashSet<PhiSym>? visiting = null)
     {
-        switch (TypeOracle.ArrayIndex(length))
+        switch (TypeOracle.LengthSource(length))
         {
             case ReadSym read when oracle.Locate(read.Address, read.Width) is { Kind: LocationKind.Length, Base: { } array }:
                 return SymTable.Resolve(array);

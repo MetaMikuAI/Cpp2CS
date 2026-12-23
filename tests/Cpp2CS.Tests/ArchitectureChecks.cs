@@ -2743,13 +2743,20 @@ internal static class ArchitectureChecks
     {
         var syms = new SymTable();
         var index = syms.Arg(0, 32);
-        check.True(ReferenceEquals(index, TypeOracle.ArrayIndex(syms.ZeroExtend(index, 64))), "数组访问与边界检查共用零扩展下标");
-        check.True(ReferenceEquals(index, TypeOracle.ArrayIndex(syms.Convert(ConvKind.SignExtend, index, 64))), "数组下标保留 32 位来源");
+        check.True(ReferenceEquals(index, TypeOracle.ArrayIndex(syms, syms.ZeroExtend(index, 64))), "数组访问与边界检查共用零扩展下标");
+        check.True(ReferenceEquals(index, TypeOracle.ArrayIndex(syms, syms.Convert(ConvKind.SignExtend, index, 64))), "数组下标保留 32 位来源");
         var whole = new PhiSym(new Block(0), new object(), 64);
         var low = new PhiSym(whole.Block, new object(), 32) { Projection = (whole, 0) };
-        check.True(ReferenceEquals(whole, TypeOracle.ArrayIndex(low)), "数组下标的低位合流投影统一回到整体");
+        check.True(ReferenceEquals(low, TypeOracle.ArrayIndex(syms, low)), "截到 32 位的下标是源码里的转换，不能换成截断之前的值");
+        var wide = syms.Arg(1, 64);
+        var cast = syms.Slice(wide, 0, 32);
+        check.True(ReferenceEquals(cast, TypeOracle.ArrayIndex(syms, syms.Convert(ConvKind.SignExtend, cast, 64))), "a[(int)x] 保留截断");
+        check.True(ReferenceEquals(wide, TypeOracle.ArrayIndex(syms, syms.Slice(wide, 0, 61))), "比例寻址丢掉的高位不影响下标");
+        var fields = syms.Arg(2, 128);
+        check.True(TypeOracle.ArrayIndex(syms, syms.Slice(fields, 0, 61)) is { Width: 64 } field && ReferenceEquals(field, syms.Slice(fields, 0, 64)), "下标取自结构体的字段时只补回字段的高位");
+        check.True(ReferenceEquals(whole, TypeOracle.LengthSource(low)) && ReferenceEquals(wide, TypeOracle.LengthSource(cast)), "长度读成 64 位再截断仍是同一个长度");
         var narrow = syms.Slice(index, 0, 16);
-        check.True(ReferenceEquals(narrow, TypeOracle.ArrayIndex(narrow)), "不能丢弃 16 位下标的截断");
+        check.True(ReferenceEquals(narrow, TypeOracle.ArrayIndex(syms, narrow)), "不能丢弃 16 位下标的截断");
     }
 
     private static void AffineInductions(Assertions check)

@@ -119,9 +119,33 @@ public sealed partial class TypeOracle
 
     /// <summary>
     /// 托管数组下标的来源：去掉比例寻址丢弃的高位与 32 位扩展，供元素访问和边界检查共同使用。
+    /// 截到 32 位是源码里的转换（a[(int)x]），下标就是截断之后的值，不能换成截断之前的；截自更宽的结构体时取的是它的字段，只补回丢掉的高位。
     /// 这些表示仅在数组的越界语义下等价，不用于非托管指针的字节偏移。
     /// </summary>
-    public static Sym ArrayIndex(Sym index)
+    public static Sym ArrayIndex(SymTable syms, Sym index)
+    {
+        while (true)
+        {
+            index = Restored(syms, index);
+            if (index is OpSym { Op: { Kind: OperatorKind.Convert } op, Args: [{ Width: 32 } narrow] } && op.Conversion == ConvKind.SignExtend) index = narrow;
+            else if (index is ConcatSym { Parts: [{ Width: 32 } low, ConstSym { Value: 0 }] }) index = low;
+            else return index;
+        }
+    }
+
+    /// <summary>
+    /// 比例寻址把下标左移，移出 64 位的高位不在下标里：补回原来的 64 位值，乘上倍数之后按 2^64 取模不变。
+    /// 几个倍数归并、几个下标相加之后倍数变小，不补回来就丢掉了负数的高位。
+    /// </summary>
+    private static Sym Restored(SymTable syms, Sym index) => SymTable.Resolve(index) switch
+    {
+        SliceSym { Low: 0, Width: > 32 and < 64, Base.Width: >= 64 } slice => SymTable.Resolve(syms.Slice(slice.Base, 0, 64)),
+        PhiSym { Projection: { Low: 0, Whole.Width: >= 64 } projection, Width: > 32 and < 64 } => SymTable.Resolve(syms.Slice(projection.Whole, 0, 64)),
+        var other => other,
+    };
+
+    /// <summary>数组长度的来源：长度是 32 位的，读成 64 位再截断、或者扩展到 64 位都是同一个值。</summary>
+    public static Sym LengthSource(Sym index)
     {
         while (true)
         {

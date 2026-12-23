@@ -286,7 +286,7 @@ public sealed partial class TypeOracle
             }
             var first = syms.Const(unchecked((ulong)seed.Element) & Expr.Mask(32), 32);
             if (seed.Index is not { } position) { syms.SetSource(counter, edge, first); continue; }
-            var bits = ArrayIndex(position);
+            var bits = ArrayIndex(values.Syms, position);
             if (bits.Width < 32) return null;
             syms.SetSource(counter, edge, syms.Binary(BinOp.Add, syms.Slice(bits, 0, 32), first, 32));
         }

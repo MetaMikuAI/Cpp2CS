@@ -1,0 +1,162 @@
+using System.Reflection;
+using Cpp2CS.Facts;
+using Cpp2CS.Ir;
+using Cpp2CS.Machine.Flow;
+using Cpp2CS.Model;
+using Cpp2CS.Recovery;
+using Cpp2CS.Recovery.Calls;
+using Cpp2CS.Recovery.Effects;
+using Cpp2CS.Recovery.Typing;
+using Cpp2CS.Recovery.Values;
+
+namespace Cpp2CS.Tests;
+
+/// <summary>元素下标的倍数与截断怎样定位。</summary>
+internal static class LocationChecks
+{
+    private sealed class ArgumentEnvironment : IValueEnvironment
+    {
+        public Sym? Entry(SymTable syms, Storage storage) => storage.Bank == Bank.Gpr ? syms.Arg(storage.Index, 64) : null;
+        public Sym? CallResult(SymTable syms, Call call, int index, IReadOnlyList<Sym> arguments) => null;
+        public Sym? MetadataRead(SymTable syms, Sym address, int width) => null;
+    }
+
+    internal static void Run(Assertions check)
+    {
+        Multiples(check);
+        TruncatedIndex(check);
+    }
+
+    private static Expr Argument(int index, int width = 64) => new Use(new Variable(Storage.Gpr(index), 0), width);
+    private static Expr Plus(Expr a, Expr b) => new Binary(BinOp.Add, a, b, 64);
+    private static Expr Plus(Expr a, long b) => Plus(a, Expr.C((ulong)b, 64));
+    private static Expr Times(Expr a, ulong b) => new Binary(BinOp.Mul, a, Expr.C(b, 64), 64);
+
+    private static (ValueModel Values, TypeOracle Oracle, MachineFunction Function, MethodRef Method) Analyze(FoldedCallChecks.Fixture f, MethodDef caller, params Stmt[] statements)
+    {
+        var function = new MachineFunction { Entry = 0, Range = new(0, 0x100, CodeRegion.Managed, default), Blocks = [new Block(0) { End = 0x100, Statements = [.. statements, new Return(0xf0)] }] };
+        function.Renumber();
+        var facts = f.BuildFacts([]);
+        var values = ValueModel.Build(function, new ArgumentEnvironment());
+        var method = new MethodRef(caller, [], []);
+        return (values, new TypeOracle(f.Types, facts, method, c => new(c, [], null), values), function, method);
+    }
+
+    /// <summary>元素大小不是 2 的幂时，下标的倍数由几次相加凑成：x*7 编成 (x + x*2) + x*4，再乘 8 是 56 字节的元素。</summary>
+    private static void Multiples(Assertions check)
+    {
+        var f = new FoldedCallChecks.Fixture();
+        var element = f.AddType("Tests.dll", "Wide", TypeAttributes.Public, valueType: true);
+        element.Size = 56;
+        element.Fields = [.. Enumerable.Range(0, 7).Select(i => new FieldDef { Index = i, Owner = element, Name = $"F{i}", Type = f.Int64, Attributes = FieldAttributes.Public, Offset = i * 8 })];
+        var host = f.AddType("Tests.dll", "Host", TypeAttributes.Public);
+        var caller = f.AddMethod(host, "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000500,
+            f.Param("items", new ArrayRef(new DefinitionRef(element, []), 1) { IsVector = true }), f.Param("x", f.Int64), f.Param("y", f.Int64));
+        var (x, y) = (Argument(1), Argument(2));
+        Location? At(Expr multiple)
+        {
+            var (values, oracle, _, _) = Analyze(f, caller, new Store(0x10, Plus(Argument(0), Plus(Times(multiple, 8), 0x20 + 8)), Expr.C(0, 64)));
+            var location = oracle.Locate(values.Operands(values.Function.EntryBlock.Statements[0])[0], 64);
+            return location is { Kind: LocationKind.Element } && ReferenceEquals(location.Index, values.Syms.Arg(1, 64)) ? location : null;
+        }
+        check.True(At(Plus(Plus(x, Times(x, 2)), Times(x, 4))) is { Path: [{ Field.Name: "F1" }] }, "下标的倍数由几次相加凑成时逐层归并");
+        check.True(At(Plus(Times(x, 4), Plus(Times(x, 2), x))) is not null, "几个倍数相加的次序不影响归并");
+        check.True(At(Plus(Plus(y, Times(x, 2)), Times(x, 4))) is null && At(Plus(Plus(x, Times(y, 2)), Times(x, 4))) is null, "反例：混入另一个下标时不能归并");
+        check.True(At(Plus(Plus(x, Times(x, 2)), Times(x, 2))) is null, "反例：倍数之和与元素大小不符时不是整元素的下标");
+
+        // 移位时高位已经移出，归并之后要补回来：下标是负数时，截掉高位的值不是原来的下标。
+        static Expr Shifted(Expr a, int bits) => new Binary(BinOp.Shl, a, Expr.C((ulong)bits, 64), 64);
+        var pointed = f.AddMethod(host, "Pointed", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000510, f.Param("items", new PointerRef(f.Int64)), f.Param("x", f.Int64), f.Param("y", f.Int64));
+        // 写入 p + multiple * 8，下标取 -1 与另一个负数时算出的字节偏移。
+        (long, long)? Offsets(Expr multiple)
+        {
+            var (values, oracle, _, _) = Analyze(f, pointed, new Store(0x10, Plus(Argument(0), Shifted(multiple, 3)), Expr.C(0, 64)));
+            if (oracle.Locate(values.Operands(values.Function.EntryBlock.Statements[0])[0], 64) is not { Kind: LocationKind.Reference, ByteOffset: { } bytes }) return null;
+            return (Of(bytes, -1), Of(bytes, -12345));
+        }
+        // 第 1、2 个形参取 x、y 时的值。
+        static long Of(Sym sym, long x, long y = 0)
+        {
+            ulong Bits(Sym part) => SymTable.Resolve(part) is var resolved ? Expr.Mask(resolved.Width) & resolved switch
+            {
+                ArgSym { Index: 1 } => (ulong)x, ArgSym { Index: 2 } => (ulong)y, ConstSym c => c.Value,
+                SliceSym slice => Bits(slice.Base) >> slice.Low,
+                ConcatSym concat => concat.Parts.Aggregate((Value: 0UL, Bit: 0), (sum, piece) => (sum.Value | Bits(piece) << sum.Bit, sum.Bit + piece.Width)).Value,
+                OpSym { Op: { Kind: OperatorKind.Convert, Conversion: ConvKind.SignExtend }, Args: [var narrow] } => (ulong)((long)(Bits(narrow) << 64 - narrow.Width) >> 64 - narrow.Width),
+                OpSym { Op: { Kind: OperatorKind.Binary, Binary: var op }, Args: [var a, var b] } => op switch { BinOp.Add => Bits(a) + Bits(b), BinOp.Sub => Bits(a) - Bits(b), BinOp.Mul => Bits(a) * Bits(b), _ => throw new NotSupportedException(op.ToString()) },
+                _ => throw new NotSupportedException(resolved.ToString()),
+            } : 0;
+            return unchecked((long)Bits(sym));
+        }
+        check.Equal((-168L, -12345L * 168), Offsets(Plus(Plus(Shifted(x, 4), x), Times(x, 4))), "x*21 编成 ((x<<4)+x)+x*4、移位在最左时，负的下标不能丢掉高位");
+        check.Equal((-168L, -12345L * 168), Offsets(Plus(Plus(x, Shifted(x, 4)), Shifted(x, 2))), "移位不在最左时也一样");
+        check.Equal((-24L, -12345L * 24), Offsets(Plus(x, Shifted(x, 1))), "两项的倍数同样");
+        // 两个倍数分开加在地址上：x*8 + x*4 的步长是 12，两项各自移位。
+        var (halves, spaced) = (new PointerRef(f.Int32), f.AddMethod(host, "Spaced", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000511, f.Param("items", new PointerRef(f.Int32)), f.Param("x", f.Int64)));
+        var (parts, spacing, _, _) = Analyze(f, spaced, new Store(0x10, Plus(Plus(Argument(0), Shifted(x, 3)), Shifted(x, 2)), Expr.C(0, 32)));
+        check.True(parts.Operands(parts.Function.EntryBlock.Statements[0])[0] is var spread && spacing.Decompose(spread) is { Scale: 12, Index: { } full } && ReferenceEquals(full, parts.Syms.Arg(1, 64)), "同一下标的两个倍数分开相加时，下标是没有截断的那个值");
+
+        // 两个下标合成一个和：a[i + j]，i 为负时和仍可能在界内。
+        var summed = f.AddMethod(host, "Summed", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000512, f.Param("items", new ArrayRef(f.Int64, 1) { IsVector = true }), f.Param("x", f.Int64), f.Param("y", f.Int64));
+        var (sums, adding, _, _) = Analyze(f, summed, new Store(0x10, Plus(Plus(Plus(Argument(0), 0x20), Shifted(x, 3)), Shifted(y, 3)), Expr.C(0, 64)));
+        check.True(adding.Locate(sums.Operands(sums.Function.EntryBlock.Statements[0])[0], 64) is { Kind: LocationKind.Element, Index: { } sum }
+            && ReferenceEquals(sum, sums.Syms.Binary(BinOp.Add, sums.Syms.Arg(1, 64), sums.Syms.Arg(2, 64), 64)), "两个下标相加时用没有截断的值，一项为负时和不变");
+        // 移位之前本身是一次相减，移出的高位补不回来：在界内时它们都与符号位相同。
+        var (differences, subtracting, _, _) = Analyze(f, summed, new Store(0x10, Plus(Plus(Plus(Argument(0), 0x20), Shifted(new Binary(BinOp.Sub, x, y, 64), 3)), Shifted(y, 3)), Expr.C(0, 64)));
+        check.True(subtracting.Locate(differences.Operands(differences.Function.EntryBlock.Statements[0])[0], 64) is { Kind: LocationKind.Element, Index: { } difference } && Of(difference, 2, 5) == 2, "移位前是一次相减、差为负时，与另一个下标相加的和不变");
+    }
+
+    /// <summary>a[(int)x] 用截断之后的值作下标，a[x] 用完整的 64 位；边界检查都只比较低 32 位。</summary>
+    private static void TruncatedIndex(Assertions check)
+    {
+        var f = new FoldedCallChecks.Fixture();
+        var host = f.AddType("Tests.dll", "Host", TypeAttributes.Public);
+        var caller = f.AddMethod(host, "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000501,
+            f.Param("items", new ArrayRef(f.Int64, 1) { IsVector = true }), f.Param("x", f.Int64), f.Param("other", f.Int64));
+        var x = Argument(1);
+        Expr Low(Expr e) => new Cpp2CS.Ir.Convert(ConvKind.Truncate, e, 32);
+        Expr Signed(Expr e) => new Cpp2CS.Ir.Convert(ConvKind.SignExtend, e, 64);
+        var length = new Variable(Storage.Gpr(8), 1);
+        // 元素访问用 used，越界检查用 position。
+        bool Absorbed(Expr used, Expr position)
+        {
+            var (values, oracle, function, method) = Analyze(f, caller,
+                new Define(0x10, length, new Load(Plus(Argument(0), 0x18), 32)),
+                new Call(0x14, CallKind.Direct, Expr.C(0, 64)) { Op = new RuntimeOp(OpKind.BoundsCheck, null), Sources = [Storage.Gpr(1), Storage.Gpr(2)], Arguments = [position, new Use(length, 32)] },
+                new Store(0x18, Plus(Plus(Argument(0), 0x20), Times(used, 8)), Expr.C(0, 64)));
+            var operands = values.Operands(function.EntryBlock.Statements[1]);
+            return new EffectAnalysis(values, oracle, method, [], function.Blocks).BoundsAbsorbed(function.EntryBlock, 2, operands[1], operands[2]);
+        }
+        check.True(Absorbed(Signed(Low(x)), Low(x)), "按截断后的下标访问元素时，同一截断值的越界检查由访问自带");
+        check.True(Absorbed(x, Low(x)), "按 64 位下标访问元素时，只看低 32 位的检查仍由访问自带");
+        check.True(!Absorbed(Signed(Low(x)), x), "反例：检查看完整的 64 位而元素只用低 32 位时，越界的情形不同");
+        check.True(!Absorbed(Signed(Low(Argument(2))), Low(x)) && !Absorbed(Argument(2), Low(x)), "反例：检查的是另一个下标");
+
+        // 单独写出的检查按机器比较的宽度写。
+        f.AddMethod(f.AddType("mscorlib.dll", "IndexOutOfRangeException", TypeAttributes.Public, ns: "System"), ".ctor", MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, f.Void, 0x06000506);
+        (ManagedValue? Condition, int Holes) Written(Expr position, Expr limit)
+        {
+            var (statements, holes) = Lowered(f, caller, new Define(0x10, length, new Load(Plus(Argument(0), 0x18), 32)),
+                new Call(0x14, CallKind.Direct, Expr.C(0, 64)) { Op = new RuntimeOp(OpKind.BoundsCheck, null), Sources = [Storage.Gpr(1), Storage.Gpr(2)], Arguments = [position, limit] },
+                new Store(0x18, Plus(Plus(Argument(0), 0x20), Times(Signed(Low(x)), 8)), Expr.C(0, 64)));
+            return (statements.OfType<ManagedCheck>().SingleOrDefault()?.Condition, holes);
+        }
+        var narrow = new Use(length, 32);
+        check.True(Written(x, new Cpp2CS.Ir.Convert(ConvKind.ZeroExtend, narrow, 64)) is (ComparisonValue { Condition: Cond.Uge, Left: ArgumentValue { Index: 1, Width: 64 }, Right.Width: 64 }, 0), "检查看完整的 64 位时，写出的比较也是 64 位");
+        check.True(Written(x, narrow) is (null, 1), "反例：两边宽度不同时留洞，不截断");
+    }
+
+    /// <summary>按完整流程写出方法体，返回各语句与洞的个数。</summary>
+    private static (ManagedStatement[] Statements, int Holes) Lowered(FoldedCallChecks.Fixture f, MethodDef caller, params Stmt[] statements)
+    {
+        var function = new MachineFunction { Entry = 0, Range = new(0, 0x100, CodeRegion.Managed, default), Blocks = [new Block(0) { End = 0x100, Statements = [.. statements, new Return(0xf0)] }] };
+        function.Renumber();
+        var facts = f.BuildFacts([]);
+        var method = new MethodRef(caller, [], []);
+        var signature = facts.Abi.Machine(method, out _)!;
+        var environment = new MethodEnvironment(method, signature, new CallShapes(facts, facts.Abi, (_, _) => false)) { Layout = new([]) };
+        var analysis = new MethodAnalysis(method, 0, signature, function, new(), environment.Layout, ValueModel.Build(function, environment)) { Environment = environment };
+        var lowered = MethodDecompiler.Lower(analysis, f.Types, facts, _ => null, _ => null);
+        return (lowered.Body?.Blocks.SelectMany(b => b.Statements).ToArray() ?? [], lowered.Holes.Count);
+    }
+}
