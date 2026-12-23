@@ -1295,6 +1295,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             var needsTail = target.Index > 0 || target.Block == attempt.Block || rewritten is not null || stores.Count > 0;
             if (needsTail)
             {
+                // 按路径条件分派时条件要在调用之后再算一遍，不为它拆块：之后还有不重复计算的方案。
+                if (plan.Targets.Count > 1 && plan.Branch is null) { failure = "按条件分派的出口在块中间"; return null; }
                 // 出口块余下的语句并入起点块，须在同一个异常处理上下文中：不把语句搬进或搬出 try。
                 if (caller.HandlerOf(target.Block)?.HandlerEntry != caller.HandlerOf(attempt.Block)?.HandlerEntry)
                 { failure = "出口块与起点块的异常处理上下文不同，余下的语句不能并入起点块"; return null; }

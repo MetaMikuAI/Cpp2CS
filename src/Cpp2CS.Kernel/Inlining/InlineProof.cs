@@ -566,6 +566,7 @@ internal sealed class InlineProof
             var reached = -1;
             // 模板的一些判断在起点之前已经做过：继续往前，直到包括全部判断和给出它们的读取。(decided：还有判断在外面；finishing：最早的判断所在的块。)
             var (decided, finishing, size) = (false, (ulong?)null, 0);
+            var needed = new HashSet<Variable>();
             var (starts, impossible, uninitialized) = (0, 0, 0);
             var initializes = evidence.Initializes(method);
             var calls = template.Reach(Template);
@@ -575,6 +576,10 @@ internal sealed class InlineProof
                 starts++;
                 // 已有成立的区域时，更远的起点只有多含待证访问、或能包括模板在起点之前做过的判断，才可能更优。
                 var extends = covered <= reached;
+                var statement = program.Blocks[block].Statements[index];
+                // 往前只包括区域里用得到的语句；给别处用的局部赋值是调用方自己的代码，到它为止。
+                if (extends && Program.Definitions(statement).Any(v => !needed.Contains(v))) (decided, finishing) = (false, null);
+                needed.UnionWith(Program.Uses(statement));
                 if (extends && !decided && block != finishing) continue;
                 // 模板一定发出事件时，调用方从起点出发的第一个事件要能对应模板的事件。
                 if (!silent && program.FirstEventsImpossible(block, index, op => Matchable(op, calls))) { impossible++; continue; }
