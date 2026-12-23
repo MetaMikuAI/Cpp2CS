@@ -40,7 +40,6 @@ internal static class IdiomPipeline
         new("math.imports", MathImports),
         new("array.fresh-elements", s => s.FreshArrayElementClasses()),
         new("array.element-checks", s => s.DynamicArrayElementChecks()),
-        new("enum.element-classes", s => s.EnumElementClasses()),
         new("unbox.guards", s => s.UnboxGuards()),
         Do("interface.operands", s => s.RefreshInterfaceOperands()),
         new("delegates", s => !s.owner.AuditLegacyDelegateCalls && DelegateCallNormalizer.Run(s.facts, s.function, s.Result)),
