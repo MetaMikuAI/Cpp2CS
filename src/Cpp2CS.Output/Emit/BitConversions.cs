@@ -35,4 +35,9 @@ internal static class BitConversions
             && m.ReturnType is ByRefRef { Element: GenericParameterRef { IsMethod: true, Position: 1 } });
         return method is null ? null : new MethodRef(method, [], [from, to]);
     }
+
+    /// <summary>指针当作 ref T：Unsafe.AsRef&lt;T&gt;(void*)。</summary>
+    public static MethodRef? UnsafeAsRef(ManagedTypes types, TypeRef element) =>
+        types.CorlibDefinition("System.Runtime.CompilerServices.Unsafe")?.Methods.FirstOrDefault(m => m.IsStatic && m.Name == "AsRef"
+            && m.GenericParameters.Count == 1 && m.Parameters is [{ Type: PointerRef }]) is { } method ? new MethodRef(method, [], [element]) : null;
 }

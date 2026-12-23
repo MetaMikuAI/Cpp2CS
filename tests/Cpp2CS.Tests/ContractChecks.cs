@@ -107,6 +107,7 @@ internal static class ContractChecks
         Arm64ExceptionChecks.Run(check);
         WaistChecks.Run(check);
         CanonicalFormChecks.Run(check);
+        RegionChecks.Run(check);
         FlagConditionChecks.Run(check);
         PairedCodeChecks.Run(check);
         ExceptionStackChecks.Run(check);

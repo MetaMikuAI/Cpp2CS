@@ -11,6 +11,13 @@ internal sealed partial class CilBodyWriter
 {
     private void ValueFor(ManagedValue value, TypeRef? expected, bool copyReadonly = true)
     {
+        // 指针、空引用当作 ref：Unsafe.AsRef。
+        if (expected is ByRefRef { Element: var pointee } && (value.Type is PointerRef || value is ConstantValue { Type: ByRefRef }) && Usable(BitConversions.UnsafeAsRef(types, pointee)) is { } reference)
+        {
+            Value(value);
+            il.Emit(OpCodes.Call, MethodReference(reference));
+            return;
+        }
         if (expected is ByRefRef target && value.Type is ByRefRef actual && value is not HoleValue)
         {
             var path = actual.Element.Equals(target.Element)
@@ -31,6 +38,14 @@ internal sealed partial class CilBodyWriter
                 foreach (var field in path) il.Emit(OpCodes.Ldflda, FieldReference(field));
                 return;
             }
+            // 指向别的类型：换元素类型写成 Unsafe.As，源码也只能这样写。同宽的整数之间 IL 不区分。
+            if (!(types.Kind(actual.Element) is TypeKind.Int or TypeKind.Bool && types.Kind(target.Element) is TypeKind.Int or TypeKind.Bool && types.Bits(actual.Element) == types.Bits(target.Element))
+                && Usable(BitConversions.UnsafeAs(types, actual.Element, target.Element)) is { } reinterpreted)
+            {
+                Value(value);
+                il.Emit(OpCodes.Call, MethodReference(reinterpreted));
+                return;
+            }
         }
         // 精化读出的具体类型只在 IL 需要更具体的栈类型时才写 castclass；目标类型已经满足接收位置时不重复转换。
         if (expected is not null && value is CheckedCastValue cast && ElidesCheckedCast(cast, expected))
@@ -41,6 +56,10 @@ internal sealed partial class CilBodyWriter
         if (expected is not null && value is not HoleValue && TryConvertValue(value, expected)) return;
         Value(value);
     }
+
+    /// <summary>核心库里的帮助方法：当前方法用得到，而且不是它自己所在的类。</summary>
+    private MethodRef? Usable(MethodRef? helper) =>
+        helper is not null && helper.Method.Owner != methodContext.Method.Owner && ManagedAccess.Method(types, methodContext.Method.Owner, helper, null) ? helper : null;
 
     private bool ElidesCheckedCast(CheckedCastValue cast, TypeRef expected)
     {

@@ -13,11 +13,25 @@ internal sealed partial class CilBodyWriter
         foreach (var (path, leaf) in value.Leaves)
         {
             il.Emit(OpCodes.Ldloca, local);
+            if (LibraryContracts.Wrapping(path[^1], leaf) is { } wrapping)
+            {
+                foreach (var field in path.SkipLast(1)) il.Emit(OpCodes.Ldflda, FieldReference(field));
+                Wrap(wrapping, leaf);
+                continue;
+            }
             for (var i = 0; i + 1 < path.Count; i++) il.Emit(OpCodes.Ldflda, FieldReference(path[i]));
             Value(leaf);
             il.Emit(OpCodes.Stfld, FieldReference(path[^1]));
         }
         il.Emit(OpCodes.Ldloc, local);
+    }
+
+    /// <summary>栈上是 ByReference&lt;T&gt; 的地址：把引用装进去。</summary>
+    private void Wrap(MethodRef constructor, ManagedValue reference)
+    {
+        ValueFor(reference, constructor.Concrete(constructor.Method.Parameters[0].Type));
+        il.Emit(OpCodes.Newobj, MethodReference(constructor));
+        il.Emit(OpCodes.Stobj, TypeReference(constructor.DeclaringType));
     }
 
     private void MathCall(UnaryValue value)

@@ -81,8 +81,8 @@ internal static class LocationChecks
         (long, long)? Offsets(Expr multiple)
         {
             var (values, oracle, _, _) = Analyze(f, pointed, new Store(0x10, Plus(Argument(0), Shifted(multiple, 3)), Expr.C(0, 64)));
-            if (oracle.Locate(values.Operands(values.Function.EntryBlock.Statements[0])[0], 64) is not { Kind: LocationKind.Reference, ByteOffset: { } bytes }) return null;
-            return (Of(bytes, -1), Of(bytes, -12345));
+            if (oracle.Locate(values.Operands(values.Function.EntryBlock.Statements[0])[0], 64) is not { Kind: LocationKind.Reference, Index: { } element }) return null;
+            return unchecked((Of(element, -1) * 8, Of(element, -12345) * 8));
         }
         // 第 1、2 个形参取 x、y 时的值。
         static long Of(Sym sym, long x, long y = 0)

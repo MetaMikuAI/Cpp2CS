@@ -19,9 +19,10 @@ public sealed record AccessPart(Location Leaf, int Bit, int FieldBit, int Width)
 
 public sealed record Location(LocationKind Kind, Sym? Base, Sym? Index, long ConstantIndex, TypeRef? Owner, IReadOnlyList<FieldRef> Path, TypeRef Type)
 {
-    public Sym? ByteOffset { get; init; }
     /// <summary>引用或指针之后的第 Index 个元素（Kind 为 Reference）：字节偏移是 Index 乘以 sizeof(Element)，Path 从元素进入字段。</summary>
     public bool Strided { get; init; }
+    /// <summary>Strided 的元素类型是声明里写明的，每个元素这么多字节；为 null 时元素类型由泛型参数或使用处给出，写成 sizeof。</summary>
+    public int? ElementBytes { get; init; }
     /// <summary>
     /// Strided 时元素的类型，整个元素也写明：整个元素的写入会拆成逐个字段（只换 Path 与 Type），步长仍是元素的大小。
     /// </summary>
@@ -381,7 +382,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             case ReadSym read when Decompose(read.Address) is (ResultSym { Site.Op.Kind: OpKind.BeginCatch }, 0, null, _):
                 return types.Corlib("System.Exception");
             case ReadSym read:
-                return Locate(read.Address, read.Width)?.Type ?? (NarrowRead(read) is not null ? types.Integer(read.Width, true) : null);
+                return (Locate(read.Address, read.Width) is { } place ? Carried(place.Path, place.Type) : null) ?? (NarrowRead(read) is not null ? types.Integer(read.Width, true) : null);
             case ConcatSym concat when CompositeRead(concat) is { } whole:
                 return TypeOf(whole);
             case PhiSym phi:
@@ -392,11 +393,14 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             case SliceSym { Base: ReadSym read } slice when Part(read, slice.Low, slice.Width) is { } part:
                 return part.Type;
             case SliceSym slice when TypeOf(slice.Base) is { } baseType:
-                return types.Kind(baseType) == TypeKind.Struct && FieldAt(baseType, slice.Low / 8 + Layout.ObjectHeaderSize, slice.Width, false, false) is var (_, fieldType) ? fieldType
+                return types.Kind(baseType) == TypeKind.Struct && FieldAt(baseType, slice.Low / 8 + Layout.ObjectHeaderSize, slice.Width, false, false) is var (fields, fieldType) ? Carried(fields, fieldType)
                     : slice.Width == 1 ? types.Boolean : slice.Width is 8 or 16 or 32 or 64 ? types.Integer(slice.Width, false) : null;
         }
         return null;
     }
+
+    /// <summary>位置里的值的类型：ByReference&lt;T&gt; 里的字段声明成 IntPtr，放的是引用。</summary>
+    private static TypeRef Carried(IReadOnlyList<FieldRef> path, TypeRef type) => path.Count > 0 && Referent(path[^1].DeclaringType) is { } referent ? new ByRefRef(referent) : type;
 
     // ---- φ 的类型约束 ----
 
@@ -708,9 +712,9 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             return (cursor.Array!, terms.Offset + cursor.Offset, cursor.Index, cursor.Size);
         if (RebasedCursor(address) is { } rebased)
             return (rebased.Array!, rebased.Offset, rebased.Index, rebased.Size);
-        // GetAt/SetAt 的数组头偏移可能已在循环外加到基址，循环内只递推相对数据区的字节数。
-        if (terms.Index is PhiSym bytes && terms.Scale == 1 && ArrayView(terms.Root) is { } array
-            && OffsetCursor(bytes, ElementSize(array.Element), array.IsVector && terms.Offset >= Layout.ArrayData ? 0 : Layout.ArrayData) is { } walked)
+        // 第一个元素之前的头可能已在循环外加到基址，循环内只递推相对第一个元素的字节数。
+        if (terms.Index is PhiSym bytes && terms.Scale == 1 && RegionOf(terms.Root) is { Repeats: true } region && !ManagedTypes.IsVoid(region.Element)
+            && OffsetCursor(bytes, ElementSize(region.Element), terms.Offset >= region.Start ? 0 : region.Start) is { } walked)
             return (terms.Root, terms.Offset + walked.Offset, walked.Index, walked.Size);
         return terms;
     }
@@ -758,44 +762,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         return (root ?? address, offset, index, (int)scale);
     }
 
-    /// <summary>离第一个元素 offset 字节的地方是第几个元素、元素内第几个字节。有变量下标或基址在中间时，常量部分可以是负的。</summary>
-    private static (long Element, int Inside)? ElementOffset(long offset, int size, bool signed)
-    {
-        if (size <= 0 || offset < 0 && !signed) return null;
-        var inside = (int)((offset % size + size) % size);
-        return ((offset - inside) / size, inside);
-    }
-
     private bool IsAddressRoot(Sym term) => term is EntitySym or LocalSym || TypeOf(term) is { } t && (ManagedTypes.IsReferenceType(t) || t is ByRefRef or PointerRef || Referent(t) is not null);
-
-    /// <summary>System.ByReference&lt;T&gt; 只放着一个 ref T（字段声明成 IntPtr）：所指的类型；其他类型为 null。</summary>
-    public static TypeRef? Referent(TypeRef? type) => type is DefinitionRef { Definition: { Namespace: "System" } wrapper, Arguments: [var element] }
-        && wrapper.Name is "ByReference" or "ByReference`1" ? element : null;
-
-    /// <summary>
-    /// 从 ByReference&lt;T&gt; 里的引用起、按 T 的大小步进的访问：Span 的索引器内联之后的形态。偏移可以含整数个元素和元素内的字段；
-    /// 步长不是 T 的整倍数、或访问跨出一个字段时不是这样的位置。
-    /// </summary>
-    private Location? ReferentElement(Sym root, TypeRef element, long offset, Sym? index, int scale, int width)
-    {
-        var size = ElementSize(element);
-        if (size <= 0) return null;
-        if (index is not null) (index, scale) = Rescaled(index, scale, size);
-        if (index is not null && scale != size || ElementOffset(offset, size, true) is not var (constant, inside)) return null;
-        IReadOnlyList<FieldRef> path = [];
-        var type = element;
-        if (inside != 0 || width != (types.Kind(element) == TypeKind.Struct ? size * 8 : StorageBits(element)))
-        {
-            if (types.Kind(element) != TypeKind.Struct || FieldAt(element, inside + Layout.ObjectHeaderSize, width, false, false) is not var (inner, innerType)) return null;
-            (path, type) = (inner, innerType);
-        }
-        var syms = values.Syms;
-        // 比例下标可能只保留低位，丢掉的高位乘比例后都溢出：零扩展保留模 2^64 的地址。
-        var position = index is null ? constant == 0 ? null : syms.Const(unchecked((ulong)constant), 64)
-            : constant == 0 ? syms.ZeroExtend(index, 64) : syms.Binary(BinOp.Add, syms.ZeroExtend(index, 64), syms.Const(unchecked((ulong)constant), 64), 64);
-        return new Location(LocationKind.Reference, root, position, 0, null, path, type)
-        { Through = new ByRefRef(element), Strided = position is not null, Element = position is not null ? element : null };
-    }
 
     /// <summary>
     /// 地址处正好 width 位的位置：访问的就是这个字段、元素或所指内容的全部，位置的类型也是这么宽。
@@ -845,95 +812,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                 return new(LocationKind.LowerBound, multiArray, null, dimension, null, [], types.Int32);
             return null;
         }
-        var rootType = TypeOf(root);
-        if (Referent(rootType) is { } referent) return ReferentElement(root, referent, offset, index, scale, width);
-        // 只包住一个数组引用的结构体值：它的位就是这个引用，内联的取值化简后直接按数组访问。
-        TypeRef? through = null;
-        if (rootType is not ArrayRef && ArrayView(root) is { } wrappedArray) rootType = through = wrappedArray;
-        Location? Through(Location? located) => located is null || through is null ? located : located with { Through = through };
-        switch (rootType)
-        {
-            case ArrayRef array:
-                {
-                    if (index is null && offset == Layout.ArrayMaxLength && width is 32 or 64) return Through(new(LocationKind.Length, root, null, 0, null, [], types.Integer(width, true)));
-                    if (!array.IsVector) return Through(MultiElement(root, array, offset, index, scale, width));
-                    // 可变大小的元素：codegen 按数组类的 element_size 计算下标，只按位置访问。
-                    if (width < 0 && SharedTypes.IsVariableSized(array.Element) && offset == Layout.ArrayData && scale == 1
-                        && RuntimeScaledIndex(root, index) is { } scaledIndex)
-                        return Through(new(LocationKind.Element, root, scaledIndex, 0, null, [], array.Element));
-                    var size = ElementSize(array.Element);
-                    if (size > 0 && index is not null) (index, scale) = Rescaled(index, scale, size);
-                    if (index is not null && scale != size || ElementOffset(offset - Layout.ArrayData, size, index is not null) is not var (constant, inside)) return null;
-                    if (index is not null && constant != 0)
-                    {
-                        // 比例下标可能已包含数组头或若干元素的常量偏移。
-                        while (index is SliceSym { Low: 0, Width: >= 32 } slice) index = SymTable.Resolve(slice.Base);
-                        if (index is PhiSym { Projection: { Low: 0 } projection, Width: >= 32 }) index = projection.Whole;
-                        index = values.Syms.Convert(ConvKind.SignExtend, index, 64);
-                        index = values.Syms.Binary(BinOp.Add, index, values.Syms.Const(unchecked((ulong)constant), 64), 64);
-                        constant = 0;
-                    }
-                    // 比元素宽的是自动向量化的读取，跨越多个元素；比元素窄的只是它的几个字节。
-                    if (inside == 0 && Whole(array.Element, width))
-                        return Through(new(LocationKind.Element, root, index, constant, null, [], array.Element));
-                    return FieldAt(array.Element, inside + Layout.ObjectHeaderSize, width, false, false) is var (path, fieldType)
-                        ? Through(new(LocationKind.Element, root, index, constant, null, path, fieldType)) : null;
-                }
-            case DefinitionRef { Definition.FullName: "System.String" }:
-                if (index is null && offset == Layout.StringLength && width == 32) return new(LocationKind.StringLength, root, null, 0, null, [], types.Int32);
-                if (offset >= Layout.StringChars && (offset - Layout.StringChars) % 2 == 0 && width == 16 && (index is null || scale == 2 && offset == Layout.StringChars))
-                    return new(LocationKind.StringChar, root, index, (offset - Layout.StringChars) / 2, null, [], types.Char);
-                return null;
-            case DefinitionRef reference when ManagedTypes.IsReferenceType(reference) && index is null:
-                return FieldAt(reference, (int)offset, width, false, false) is var (fields, fieldType2) ? new(LocationKind.Instance, root, null, 0, null, fields, fieldType2) : null;
-            // 只有一个引用字段的结构体值：它的位就是这个引用，内联的取值方法化简后直接从它解引用。
-            case DefinitionRef wrapper when index is null && types.Kind(wrapper) == TypeKind.Struct && types.Size(wrapper) == 8
-                && FieldAt(wrapper, Layout.ObjectHeaderSize, 64, false, false) is var (only, onlyType) && ManagedTypes.IsReferenceType(onlyType)
-                && onlyType is DefinitionRef { Definition.FullName: not "System.String" } wrapped
-                && FieldAt(wrapped, (int)offset, width, false, false) is var (wrappedPath, wrappedType):
-                return new(LocationKind.Instance, root, null, 0, null, [.. only, .. wrappedPath], wrappedType);
-            // 约束到基类的类型参数：实例字段按基类的布局。
-            case GenericParameterRef { ReferenceBase: { } constraint } when index is null:
-                return FieldAt(Substitute(constraint), (int)offset, width, false, false) is var (bounded, boundedType) ? new(LocationKind.Instance, root, null, 0, null, bounded, boundedType) : null;
-            case PointerRef pointer when index is not null || offset != 0:
-                {
-                    var size = ElementSize(pointer.Element);
-                    if (size > 0 && offset % size == 0 && width == StorageBits(pointer.Element)
-                        && (index is null || scale >= size && scale % size == 0))
-                    {
-                        // 比例下标可能只保留低位；先零扩展再乘原比例，保留模 2^64 的字节地址。
-                        // 截掉的高位乘比例后都会溢出时，直接用未截断的值。
-                        var displacement = values.Syms.Const(unchecked((ulong)offset), 64);
-                        if (index is not null)
-                        {
-                            var bits = SymTable.Resolve(index) is SliceSym { Low: 0, Base.Width: 64 } kept
-                                && System.Numerics.BitOperations.TrailingZeroCount((uint)scale) >= 64 - kept.Width ? kept.Base : index;
-                            displacement = values.Syms.Binary(BinOp.Add,
-                                values.Syms.Binary(BinOp.Mul, values.Syms.ZeroExtend(bits, 64), values.Syms.Const((ulong)scale, 64), 64), displacement, 64);
-                        }
-                        return new Location(LocationKind.Reference, root, null, 0, null, [], pointer.Element) { ByteOffset = displacement };
-                    }
-                    return index is null && types.Kind(pointer.Element) == TypeKind.Struct
-                        && FieldAt(pointer.Element, (int)offset + Layout.ObjectHeaderSize, width, false, false) is var (pointerFields, pointerFieldType)
-                        ? new(LocationKind.Reference, root, null, 0, null, pointerFields, pointerFieldType) : null;
-                }
-            case ByRefRef or PointerRef when index is null:
-                {
-                    var element = rootType is ByRefRef r ? r.Element : ((PointerRef)rootType).Element;
-                    // 合流的托管指针只按被指类型的宽度访问，其他宽度不是这个位置。
-                    if (root is PhiSym && offset == 0 && types.Kind(element) != TypeKind.Struct && width > 1 && width != StorageBits(element)) return null;
-                    // 只有一个引用字段的结构体：机器读取得到的引用就是这个字段，它随后被当作对象指针使用。
-                    if (offset == 0 && width == 64 && types.Kind(element) == TypeKind.Struct && types.Size(element) == 8
-                        && FieldAt(element, Layout.ObjectHeaderSize, 64, false, false) is var (only, onlyType) && ManagedTypes.IsReferenceType(onlyType))
-                        return new(LocationKind.Reference, root, null, 0, null, only, onlyType);
-                    if (offset == 0 && (Whole(element, width) || types.Kind(element) is null or TypeKind.Void)) return new(LocationKind.Reference, root, null, 0, null, [], element);
-                    if (offset == 0 && types.Kind(element) is TypeKind.Int or TypeKind.Bool or TypeKind.Float or TypeKind.Double && width is 8 or 16 or 32 or 64)
-                        return new(LocationKind.Reference, root, null, 0, null, [], types.Integer(width, false)) { Reinterpreted = true };
-                    return types.Kind(element) == TypeKind.Struct && FieldAt(element, (int)offset + Layout.ObjectHeaderSize, width, false, false) is var (inner, innerType)
-                        ? new(LocationKind.Reference, root, null, 0, null, inner, innerType) : null;
-                }
-        }
-        return null;
+        return RegionOf(root) is { } region ? Place(region, root, offset, index, scale, width) : null;
     }
 
     private readonly Dictionary<(Sym Address, int Width), Location> pointerElements = [];
@@ -952,46 +831,9 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         // 缓冲区上单独递推的字节偏移（ptr + φ，φ 从 0 起按元素大小步进）按元素下标解释。
         if (index is PhiSym bytes && scale == 1 && OffsetCursor(bytes, size, 0) is { } walked)
             (offset, index, scale) = (offset + walked.Offset, walked.Index, walked.Size);
-        if (TypeOf(root) is not PointerRef { Element: var pointee } || !ManagedTypes.IsVoid(pointee) || index is null || offset != 0) return null;
-        (index, scale) = Rescaled(index, scale, size);
-        if (scale != size) return null;
-        var location = new Location(LocationKind.Reference, root, index, 0, null, [], element) { Strided = true, Element = element };
-        pointerElements[(SymTable.Resolve(address), size * 8)] = location;
-        return location;
-    }
-
-    /// <summary>
-    /// 按约定元素类型（<see cref="BufferElement"/>）为结构体 T 的缓冲区上，按 T 的大小步进、只读写 T 的一个字段的访问：
-    /// clang 把元素的整体读写拆成各字段的读写，位置是第 i 个元素的这个字段。成立后同一地址与宽度的访问都按它定位。
-    /// </summary>
-    public Location? PointerElementField(Sym address, TypeRef element, int width)
-    {
-        var size = ElementSize(element);
-        if (size <= 0 || types.Kind(element) != TypeKind.Struct || width >= size * 8) return null;
-        var (root, offset, index, scale) = Decompose(address);
-        if (TypeOf(root) is not PointerRef { Element: var pointee } || !ManagedTypes.IsVoid(pointee) || index is null || offset < 0 || offset >= size) return null;
-        (index, scale) = Rescaled(index, scale, size);
-        if (scale != size || FieldAt(element, (int)offset + Layout.ObjectHeaderSize, width, false, false) is not var (path, type)) return null;
-        var location = new Location(LocationKind.Reference, root, index, 0, null, path, type) { Strided = true, Element = element };
-        pointerElements[(SymTable.Resolve(address), width)] = location;
-        return location;
-    }
-
-    /// <summary>
-    /// 无类型指针按库的约定确定的元素类型：Unity.Collections.NativeArray&lt;T&gt; 的 m_Buffer 只经 UnsafeUtility.ReadArrayElement/WriteArrayElement&lt;T&gt;
-    /// 按 T 步进访问。指针是这个字段的读取或结构体值里这个字段的片时为 T。
-    /// </summary>
-    public TypeRef? BufferElement(Sym address)
-    {
-        var (field, holder) = SymTable.Resolve(Decompose(address).Root) switch
-        {
-            ReadSym read when Locate(read.Address, read.Width) is { Path: [.., var last] } => (last, last.DeclaringType),
-            SliceSym { Low: var low, Width: var width } slice when TypeOf(slice.Base) is DefinitionRef owner && types.Kind(owner) == TypeKind.Struct
-                && types.Project(owner, low, width) is { Path: [var only] } => (only, owner),
-            _ => ((FieldRef?)null, (TypeRef?)null),
-        };
-        return field is { Field.Name: "m_Buffer" } && holder is DefinitionRef { Definition.FullName: "Unity.Collections.NativeArray", Arguments: [var element] }
-            && element is not GenericParameterRef ? element : null;
+        if (RegionOf(root) is not { Kind: LocationKind.Reference } region || !ManagedTypes.IsVoid(region.Element) || index is null || offset != 0
+            || Place(region with { Element = element }, root, 0, index, scale, StorageBits(element)) is not { } location) return null;
+        return pointerElements[(SymTable.Resolve(address), size * 8)] = location;
     }
 
     /// <summary>步进访问的比例恰等于元素大小（不经比例换算）。</summary>
@@ -1005,34 +847,13 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             && TypeOf(array) is ArrayRef { IsVector: false } type ? (SymTable.Resolve(array), type.Rank) : null;
 
     /// <summary>
-    /// 多维数组的元素：元素按行优先存放，codegen 的 GetAt/SetAt 不减下界，线性下标为 ((i0·n1 + i1)·n2 + i2)…，
+    /// 多维数组元素各维的下标：元素按行优先存放，codegen 的 GetAt/SetAt 不减下界，线性下标为 ((i0·n1 + i1)·n2 + i2)…，
     /// 每层的乘数是同一数组下一维长度的读取。逐层拆出各维下标，都要是 int32（或其扩展）。
     /// </summary>
-    private Location? MultiElement(Sym root, ArrayRef array, long offset, Sym? index, int scale, int width)
+    private Sym[]? MultiIndices(Sym root, int rank, Sym linear)
     {
-        if (index is null) return null;
-        Sym linear;
-        IReadOnlyList<FieldRef> path = [];
-        var type = array.Element;
-        if (width < 0 && SharedTypes.IsVariableSized(array.Element) && offset == Layout.ArrayData && scale == 1
-            && (RuntimeScaledIndex(root, index) ?? RuntimeScaledIndex(root, Commuted(index))) is { } scaled)
-            linear = scaled;
-        else
-        {
-            var size = ElementSize(array.Element);
-            if (size <= 0) return null;
-            (index, scale) = Rescaled(index, scale, size);
-            if (scale != size || ElementOffset(offset - Layout.ArrayData, size, true) is not var (constant, inside)) return null;
-            linear = constant == 0 ? index : values.Syms.Binary(BinOp.Add, index, values.Syms.Const(unchecked((ulong)constant), index.Width), index.Width);
-            if (inside != 0 || types.Kind(array.Element) == TypeKind.Struct && width != size * 8)
-            {
-                if (FieldAt(array.Element, inside + Layout.ObjectHeaderSize, width, false, false) is not var (fields, fieldType)) return null;
-                (path, type) = (fields, fieldType);
-            }
-            else if (!Whole(array.Element, width)) return null;
-        }
-        var indices = new Sym[array.Rank];
-        for (var dimension = array.Rank - 1; dimension >= 0; dimension--)
+        var indices = new Sym[rank];
+        for (var dimension = rank - 1; dimension >= 0; dimension--)
         {
             Sym at;
             if (dimension == 0) at = linear;
@@ -1041,7 +862,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             if (Index32(at) is not { } narrow) return null;
             indices[dimension] = narrow;
         }
-        return new Location(LocationKind.MultiElement, root, null, 0, null, path, type) { Indices = indices };
+        return indices;
     }
 
     /// <summary>乘积交换两个因子（运行时元素大小可能在任一侧）。</summary>
@@ -1217,22 +1038,9 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             container = (cellType, local.Offset + offset - cell.Start + Layout.ObjectHeaderSize, false, false);
         else if (root is EntitySym { Symbol: { Kind: SymbolKind.StaticFields or SymbolKind.ThreadStaticFields, Value: TypeRef owner } entity } && index is null)
             container = (owner, offset, true, entity.Kind == SymbolKind.ThreadStaticFields);
-        else switch (TypeOf(root))
-        {
-            case ArrayRef array when types.Kind(array.Element) == TypeKind.Struct && ElementSize(array.Element) is var size
-                && (index is null || size > 0 && scale % size == 0) && ElementOffset(offset - Layout.ArrayData, size, index is not null) is var (_, inside):
-                container = (array.Element, inside + Layout.ObjectHeaderSize, false, false);
-                break;
-            case DefinitionRef reference when ManagedTypes.IsReferenceType(reference) && index is null:
-                container = (reference, offset, false, false);
-                break;
-            case ByRefRef { Element: var element } when types.Kind(element) == TypeKind.Struct && index is null:
-                container = (element, offset + Layout.ObjectHeaderSize, false, false);
-                break;
-            case var held when Referent(held) is { } referent && types.Kind(referent) == TypeKind.Struct && ElementOffset(offset, ElementSize(referent), true) is var (_, inside):
-                container = (referent, inside + Layout.ObjectHeaderSize, false, false);
-                break;
-        }
+        else if (RegionOf(root) is { } region && (region.Kind == LocationKind.Instance || types.Kind(region.Element) == TypeKind.Struct)
+            && Within(region, root, offset, index, scale, 0) is var (_, _, inside))
+            container = (region.Element, inside + Layout.ObjectHeaderSize, false, false);
         return container is var (o, at, statics, thread) && !Covered(o, at, statics, thread);
     }
 

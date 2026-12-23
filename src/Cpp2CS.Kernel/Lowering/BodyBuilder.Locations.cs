@@ -123,10 +123,10 @@ internal sealed partial class BodyBuilder
             case LocationKind.Reference:
                 {
                     var pointer = View(location.Base!, location.Through ?? oracle.TypeOf(location.Base!), address);
-                    if (location.ByteOffset is { } offset)
-                        pointer = new PointerOffsetValue(pointer, View(offset, types.Int64, address));
                     if (location is { Strided: true, Index: { } stride })
-                        pointer = new PointerOffsetValue(pointer, Elements(stride, location.Element!, address));
+                        pointer = new PointerOffsetValue(pointer, location.ElementBytes is { } bytes
+                            ? View(values.Syms.Binary(BinOp.Mul, stride, values.Syms.Const((ulong)bytes, 64), 64), types.Int64, address)
+                            : Elements(stride, location.Element!, address));
                     // 无类型指针上元素的字段：先按元素类型解引用，再进入字段。
                     if (location is { Strided: true, Element: { } element } && path.Count > 0)
                     {
@@ -154,6 +154,14 @@ internal sealed partial class BodyBuilder
                     location.Kind == LocationKind.LowerBound, types.Int32), location.Type, address);
             case LocationKind.Length:
                 return Coerce(new ArrayLengthValue(View(location.Base!, location.Through ?? oracle.TypeOf(location.Base!), address), types.Int32, 32), location.Type, address);
+            // 字符串的第 i 个字符：ref 首字符再加下标，源码的 get_Chars 和 GetRawStringData 就是这样写的。
+            case LocationKind.StringChar when oracle.FieldAt(types.String, oracle.Layout.StringChars, 16, false, false) is ([var first], var character):
+                {
+                    var start = FieldAccess(View(location.Base!, types.String, address), first, character, store, address);
+                    if (location.Index is null && location.ConstantIndex == 0) return start;
+                    var at = location.Index ?? values.Syms.Const(unchecked((ulong)location.ConstantIndex), 64);
+                    return new IndirectValue(new PointerOffsetValue(new AddressValue(start), Elements(values.Syms.Convert(ConvKind.SignExtend, at, 64), character, address)), character, Width(character));
+                }
             case LocationKind.StringLength:
                 return new StringLengthValue(View(location.Base!, types.String, address), types.Int32);
             case LocationKind.Local:

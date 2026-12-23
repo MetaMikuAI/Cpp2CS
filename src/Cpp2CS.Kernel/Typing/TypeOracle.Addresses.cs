@@ -122,10 +122,14 @@ public sealed partial class TypeOracle
     /// <summary>地址处类型为 element 的位置；表示链上的外层按字段进入。</summary>
     private Location? Addressed(Sym address, TypeRef element)
     {
-        if (Locate(address, StorageBits(element)) is not { Kind: not (LocationKind.Length or LocationKind.StringLength or LocationKind.StringChar) } place) return null;
+        if (Locate(address, StorageBits(element)) is not { Kind: not (LocationKind.Length or LocationKind.StringLength) } place) return null;
         if (place.Type.Equals(element)) return place;
         return Inside(place.Type, element) is var (path, inner) ? place with { Path = [.. place.Path, .. path], Type = inner } : null;
     }
+
+    /// <summary>地址是哪个位置的开头：先找 element 类型的，没有时取由外到内第一个说得出的。落在位置中间时为 null。</summary>
+    public Location? Pointed(Sym address, TypeRef element) =>
+        Addressed(address, element) ?? AddressedTypes(address)?.Select(t => Addressed(address, t)).FirstOrDefault(l => l is not null);
 
     /// <summary>从地址开始的位置类型，由外到内；地址不是位置的起点时为 null。</summary>
     private IReadOnlyList<TypeRef>? AddressedTypes(Sym address)
@@ -133,19 +137,8 @@ public sealed partial class TypeOracle
         var (root, offset, index, scale) = Decompose(address);
         if (root is EntitySym { Symbol: { Kind: SymbolKind.StaticFields or SymbolKind.ThreadStaticFields, Value: TypeRef owner } statics })
             return index is null ? SlotTypes(owner, offset, statics.Kind == SymbolKind.ThreadStaticFields ? SlotKind.ThreadStatic : SlotKind.Static) : null;
-        switch (TypeOf(root))
-        {
-            case ArrayRef array when ElementSize(array.Element) is var size and > 0 && (index is null || scale % size == 0)
-                && ElementOffset(offset - Layout.ArrayData, size, index is not null) is var (_, inside):
-                return ValueTypes(array.Element, inside);
-            case DefinitionRef reference when ManagedTypes.IsReferenceType(reference) && index is null:
-                return SlotTypes(reference, offset, SlotKind.Instance);
-            case ByRefRef { Element: var element } when index is null:
-                return ValueTypes(element, offset);
-            case var held when Referent(held) is { } referent && ElementOffset(offset, ElementSize(referent), true) is var (_, inside):
-                return ValueTypes(referent, inside);
-        }
-        return null;
+        if (RegionOf(root) is not { } region || Within(region, root, offset, index, scale, 0) is not var (_, _, inside)) return null;
+        return region.Kind == LocationKind.Instance ? SlotTypes(region.Element, inside + region.Start, SlotKind.Instance) : ValueTypes(region.Element, inside);
     }
 
     private enum SlotKind : byte { Instance, Static, ThreadStatic }
