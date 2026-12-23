@@ -85,6 +85,18 @@ internal static class CompleteArmChecks
         Kept("合流与分支之间隔着直通的块", Apart(false), true);
         Kept("反例：中间的块还有别的入口", Apart(true), false);
 
+        // 中间的块里有效果时照样留在原处；类构造的标志在一条入边上已知为 1 时，隔着块也要求之前做过。
+        var between = Apart(false);
+        var effect = new Store(0x20, Field(Self, 0x10), Expr.C(5, 32));
+        between.Blocks.Single(b => b.Start == 0x20).Statements.Insert(1, effect);
+        Kept("合流与分支之间的块里有写入", between, true);
+        check.True(between.Blocks.SelectMany(b => b.Statements).Contains(effect) && between.Blocks.Single(b => b.Start == 0x20).Predecessors.Count == 2, "只删去快路径，中间那块的写入还在");
+        MachineFunction Split(params Stmt[] earlier) => Graph((0, [new Branch(0, new Use(new Variable(Storage.Gpr(1), 0), 1), 0x10, 0x18)]), (0x10, [new Define(0x10, T(24), Ready(type)), new Jump(0x11, 0x20)]),
+            (0x18, [.. earlier, new Define(0x19, T(25), Expr.C(1, 32)), new Jump(0x1a, 0x20)]), (0x20, [new Phi(0x20, T(26), [T(24), T(25)]), new Jump(0x21, 0x28)]), (0x28, [If(new Use(T(26), 32), 0x40, 0x30)]),
+            (0x30, [Construct(type, 0x30), new Jump(0x34, 0x40)]), (0x40, [new Return(0x40)]));
+        Kept("类构造隔着直通的块：标志已知的入边之前没有做过初始化", Split(), false);
+        Kept("类构造隔着直通的块：标志已知的入边之前做过初始化", Split(Construct(type, 0x18)), true);
+
         // 另一条入边上是两次读取之差，不是已知的标志。
         Load Counter() => new(Field(Self, 0x18), 64);
         Kept("另一条入边上是两次读取之差", Graph((0, [new Branch(0, new Use(new Variable(Storage.Gpr(1), 0), 1), 0x10, 0x18)]),
