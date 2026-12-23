@@ -119,17 +119,22 @@ public class BodyEmitter(Skeleton skeleton, ManagedTypes types, IEmissionTransfo
                 continue;
             }
 
-            var method = skeleton.Method(call.Method);
-            byte[] Encode(ManagedBody body)
-            {
-                var writer = new CilBodyWriter(skeleton, types, EmissionPolicy.Recovered, new(), transforms) { TypeContext = context };
-                var cil = writer.Build(transforms?.Rewrite(body, types) ?? body, method);
-                return CilBodyFingerprint.Describe(method, cil);
-            }
-
-            var instance = ManagedTypeMap.Instantiate(definition, call, types);
-            if (!Encode(sourceForm(proof)).AsSpan().SequenceEqual(Encode(instance))) yield return proof;
+            var instance = TypeConditions.Specialize(ManagedTypeMap.Instantiate(definition, call, types), types);
+            if (!SameCode(sourceForm(proof), instance, context)) yield return proof;
         }
+    }
+
+    /// <summary>同一方法的两份方法体是否写出相同的指令。context 是其中的类型形参所属的方法，默认是这个方法自己。</summary>
+    public bool SameCode(ManagedBody left, ManagedBody right, Mono.Cecil.MethodDefinition? context = null)
+    {
+        var method = skeleton.Method(left.Method.Method);
+        byte[] Encode(ManagedBody body)
+        {
+            var writer = new CilBodyWriter(skeleton, types, EmissionPolicy.Recovered, new(), transforms) { TypeContext = context ?? method };
+            var cil = writer.Build(transforms?.Rewrite(body, types) ?? body, method);
+            return CilBodyFingerprint.Describe(method, cil);
+        }
+        return Encode(left).AsSpan().SequenceEqual(Encode(right));
     }
 
     public MethodBody BuildInstance(ManagedBody recovered) =>
