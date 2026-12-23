@@ -204,11 +204,9 @@ internal sealed partial class NativeMachine : IDisposable
                 platform.Write(ReturnBuffer, new byte[world.StorageSize(testedReturnType)]);
                 PutLocation(signature.Return, StructAbi.Bytes(ReturnBuffer, 8), pointer: true);
             }
-            world.CheckDeadline();
-            var timeout = world.Deadline is { } deadline ? (ulong)Math.Max(1, (deadline - DateTime.UtcNow).TotalMicroseconds) : 0;
-            var error = platform.Start(start, InstructionLimit, timeout);
-            if (failure is not null) throw failure is Unsupported or InvalidDataException ? failure : new Unsupported($"原生侧出错：{failure.Message}");
-            if (side.Result is null) world.CheckDeadline();
+            world.Budget.Begin();
+            var error = platform.Start(start, InstructionLimit);
+            if (failure is not null) throw failure is Unsupported or InvalidDataException or HangException ? failure : new Unsupported($"原生侧出错：{failure.Message}");
             if (side.Result is null) throw new Unsupported(error != 0 ? $"原生执行出错：{platform.FormatError(error)} @0x{platform.Pc:x}" : "原生执行超过指令数上限");
             return side;
         }
@@ -250,6 +248,7 @@ internal sealed partial class NativeMachine : IDisposable
     {
         try
         {
+            side.World.Budget.Charge(size / 4 + 1);
             var fromIndirectJump = lastBlockEndedWithIndirectJump;
             lastBlockEndedWithIndirectJump = false;
             // 递归调用自身入口也是调用（上一条执行的指令为间接跳转时按尾调用自身记事件；首次进入与直接跳转回入口维持原样）
@@ -696,6 +695,7 @@ internal sealed partial class NativeMachine : IDisposable
         if (destination < 0x1000) throw new Unsupported($"{name} 目的地址在零页 0x{destination:x}");
         if (name != "memset" && sourceOrValue < 0x1000) throw new Unsupported($"{name} 源地址在零页 0x{sourceOrValue:x}");
         if (count > World.HeapSize) throw new Unsupported($"{name} 请求长度超出验证堆容量：0x{count:x}");
+        memory.World.Budget.Charge(ExecutionBudget.Bytes(count));
         var data = new byte[count];
         if (name == "memset") Array.Fill(data, (byte)sourceOrValue);
         else memory.Read(sourceOrValue, data);

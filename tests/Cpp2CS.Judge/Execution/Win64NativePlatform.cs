@@ -229,7 +229,7 @@ internal sealed class Win64NativePlatform(ProgramFacts facts) : INativePlatform
         uc.Write(EntryRsp, StructAbi.Bytes(returnSentinel, 8));
     }
 
-    public int Start(ulong start, ulong instructionLimit, ulong timeoutMicros) => uc.Start(start, instructionLimit, timeoutMicros);
+    public int Start(ulong start, ulong instructionLimit) => uc.Start(start, instructionLimit);
     public void Stop() => uc.Stop();
     public string FormatError(int errorCode) => UnicornX64.Error(errorCode);
 

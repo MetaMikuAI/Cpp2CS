@@ -103,6 +103,8 @@ internal sealed class CilSide(World world) : Side(world)
     public List<MethodRef> Callees { get; } = [];
     public Dictionary<int, (CallSite Site, bool Eligible)> CallSites { get; } = [];
     public int Steps { get; set; }
+    /// <summary>步数用尽，执行停在半途；已经记下的事件不能拿来比较。</summary>
+    public bool Exhausted { get; set; }
     /// <summary>诊断实际完成的数组读写；不参与执行结果或事件比较。</summary>
     public HashSet<Instruction>? ArrayAccesses { get; } = Environment.GetEnvironmentVariable("EXECUTION_ARRAY_COVERAGE") == "1" ? [] : null;
     /// <summary>仅供输入计划枚举：实际发生且位于 try 内的调用事件序号，不参与事件比较。</summary>
@@ -117,6 +119,14 @@ internal sealed class CilSide(World world) : Side(world)
             else if (World.Compared(a) || InExceptionRegion(a)) bytes[i] = World.Initial(a);
             else throw new Unsupported($"CIL 侧读取了合成区域之外的地址 0x{a:x}");
         }
+    }
+
+    /// <summary>没有写过的字节本来就从合成内容读取，只更新写过的。</summary>
+    public override void Synthesized(ulong address, ReadOnlySpan<byte> bytes)
+    {
+        if (overlay.Count == 0) return;
+        for (var i = 0; i < bytes.Length; i++)
+            if (overlay.ContainsKey(address + (ulong)i)) overlay[address + (ulong)i] = bytes[i];
     }
 
     protected override void Store(ulong address, ReadOnlySpan<byte> bytes)
@@ -145,8 +155,6 @@ internal sealed class NoReturnExit : Exception
 [ShapeModel("CIL 基本语义", Basis = "ECMA-335 第 III 部分的指令语义，由解释器逐条实现；托管对象、数组与静态字段按运行时布局放在两侧共用的合成内存里")]
 internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
 {
-    // CIL 侧步数上限取原生指令数上限的 64 倍；超过仍记 diverge、判 mismatch。
-    private const int StepLimit = (int)(NativeMachine.InstructionLimit * 64);
     private NoReturnOracle? noReturn;
     private ManagedTypes Types => index.Types;
 
@@ -160,6 +168,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
     {
         var side = new CilSide(world);
         world.Active = side;
+        world.Budget.Begin();
         try
         {
             Execute(side, method, tested, arguments);
@@ -229,12 +238,12 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         TypeRef? constraint = null;
         for (; ; side.Steps++)
         {
-            if (side.Steps > StepLimit)
+            if (!world.Budget.Spend(1))
             {
-                side.Diverge();
+                side.Exhausted = true;
                 return null;
             }
-            if ((side.Steps & 0xFFF) == 0) world.CheckDeadline();
+            if ((side.Steps & 0xFFF) == 0) world.Budget.CheckHang();
             var at = pc;
             var instruction = instructions[pc++];
             var operand = instruction.Operand;
@@ -618,7 +627,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                     if (ClassInitialization.TriggersOnCall(initTarget, tested, index.Facts.Model.Il2CppVersion))
                         side.RunClassConstructor(initTarget.DeclaringType);
                     if (InvokeAt(side, tested.Method, instruction, target, callee, values) is { } result) stack.Push(result);
-                    if (side.Result == "diverge") return null;
+                    if (side.Exhausted) return null;
                     break;
                 }
                 case Code.Constrained: constraint = context.Type((TypeReference)operand); break;

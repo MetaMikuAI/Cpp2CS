@@ -166,7 +166,7 @@ internal sealed class Arm64NativePlatform : INativePlatform
         uc.SetReg(Unicorn.RegNzcv, 0);
     }
 
-    public int Start(ulong start, ulong instructionLimit, ulong timeoutMicros) => uc.Start(start, instructionLimit, timeoutMicros);
+    public int Start(ulong start, ulong instructionLimit) => uc.Start(start, instructionLimit);
     public void Stop() => uc.Stop();
     public string FormatError(int errorCode) => Unicorn.Error(errorCode);
 

@@ -43,7 +43,7 @@ internal abstract partial class Side(World world)
     protected abstract void Store(ulong address, ReadOnlySpan<byte> bytes);
 
     /// <summary>World 合成的初始字节：写入本侧内存，不记日志。</summary>
-    public void Synthesized(ulong address, ReadOnlySpan<byte> bytes) => Store(address, bytes);
+    public virtual void Synthesized(ulong address, ReadOnlySpan<byte> bytes) => Store(address, bytes);
 
     /// <summary>写内存前的观察回调（原生侧用于提交挂起的构造预分配）。</summary>
     public Action<ulong, ReadOnlySpan<byte>>? BeforeWrite { get; set; }
@@ -259,13 +259,6 @@ internal abstract partial class Side(World world)
         Event($"cctor {type}");
         WriteValue(klass + RuntimeLayout.ClassCctorStarted, 1, 4);
         WriteValue(klass + RuntimeLayout.ClassCctorFinishedOrNoCctor, 1, 4);
-    }
-
-    /// <summary>执行未在步数或指令数上限内结束。</summary>
-    public void Diverge()
-    {
-        Event("diverge");
-        Result = "diverge";
     }
 
     public void Return(string value)

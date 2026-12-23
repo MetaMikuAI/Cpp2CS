@@ -46,6 +46,16 @@ internal sealed class WorldIndex
             if (entry.Method is { } method && entry.Address != 0) Add(entry.Address, method);
     }
 
+    private readonly Dictionary<TypeDef, TypeLayout?> layouts = new();
+
+    /// <summary>类型的布局。每组输入都要重新合成类型，非泛型的布局在本线程留一份，不必每次去取共用缓存的锁。</summary>
+    public TypeLayout? Of(DefinitionRef type)
+    {
+        if (type.Arguments.Count > 0) return Facts.Layouts.Of(type);
+        if (!layouts.TryGetValue(type.Definition, out var layout)) layouts.Add(type.Definition, layout = Facts.Layouts.Of(type));
+        return layout;
+    }
+
     // 同一托管入口的折叠方法共享栅栏语义。未登记的零地址不代表同一入口。
     private readonly MethodDef? memoryBarrier;
     public bool IsMemoryBarrier(ulong address) => address != 0 && address == memoryBarrier?.Address;
@@ -417,19 +427,14 @@ internal sealed partial class World
 
     public WorldIndex Index { get; }
     public ManagedTypes Types => Index.Types;
-    private FieldLayouts Layouts => Index.Facts.Layouts;
+    private WorldIndex Layouts => Index;
     /// <summary>当前执行侧：合成的字节同时写入它的内存。</summary>
     public Side? Active { get; set; }
-    /// <summary>本方法对照的墙钟截止时刻；超过时两侧都停止，本例记为不可检查。</summary>
-    public DateTime? Deadline { get; init; }
+    /// <summary>被测方法的执行预算，同一个方法的各组输入共用。</summary>
+    public ExecutionBudget Budget { get; init; } = new();
+    /// <summary>为这组输入合成运行时类型、方法表等花掉的步数。同一组输入的两侧共用一份，只算一次。</summary>
+    public long SynthesisSteps => (long)(top - RuntimeBase) / 128;
 
-    public const string TimeLimitReason = "执行超过方法时间上限";
-
-    /// <summary>超过截止时刻时抛出不可检查；不改变比较结果，只减少可检查的用例。</summary>
-    public void CheckDeadline()
-    {
-        if (Deadline is { } deadline && DateTime.UtcNow > deadline) throw new Unsupported(TimeLimitReason);
-    }
     public ulong RuntimeTop => top;
     public ReadOnlySpan<byte> RuntimeBytes => runtime.AsSpan(0, (int)(top - RuntimeBase));
 

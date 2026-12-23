@@ -212,7 +212,7 @@ internal sealed class SysVX64NativePlatform(ProgramFacts facts) : INativePlatfor
         uc.Write(EntryRsp, StructAbi.Bytes(returnSentinel, 8));
     }
 
-    public int Start(ulong start, ulong instructionLimit, ulong timeoutMicros) => uc.Start(start, instructionLimit, timeoutMicros);
+    public int Start(ulong start, ulong instructionLimit) => uc.Start(start, instructionLimit);
     public void Stop() => uc.Stop();
     public string FormatError(int errorCode) => UnicornX64.Error(errorCode);
 

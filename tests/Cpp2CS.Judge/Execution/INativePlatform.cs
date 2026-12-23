@@ -40,7 +40,8 @@ internal interface INativePlatform : INativeMemory, IDisposable
     void InitializeThread();
     void ResetEntryState(ulong returnSentinel);
 
-    int Start(ulong start, ulong instructionLimit, ulong timeoutMicros);
+    /// <summary>从 start 执行到返回哨兵、被停止或执行满 instructionLimit 条指令。不按时间中断。</summary>
+    int Start(ulong start, ulong instructionLimit);
     void Stop();
     string FormatError(int errorCode);
 

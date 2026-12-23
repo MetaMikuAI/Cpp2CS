@@ -141,8 +141,8 @@ internal sealed class UnicornX64 : IDisposable
 
     public int StepOne(ulong begin, ulong end) => uc_emu_start(handle, begin, end, 0, 1);
 
-    /// <summary>从 begin 执行，最多 count 条指令、timeout 微秒（0 为不限）；返回错误码（0 为正常结束、被 Stop 或超时）。</summary>
-    public int Start(ulong begin, ulong count, ulong timeout = 0) => uc_emu_start(handle, begin, 0, timeout, (nuint)count);
+    /// <summary>从 begin 执行，最多 count 条指令；返回错误码（0 为正常结束、被 Stop 或执行满条数）。</summary>
+    public int Start(ulong begin, ulong count) => uc_emu_start(handle, begin, 0, 0, (nuint)count);
 
     public void Stop() => uc_emu_stop(handle);
 
