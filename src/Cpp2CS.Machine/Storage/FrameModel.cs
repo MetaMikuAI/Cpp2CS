@@ -115,6 +115,10 @@ public sealed class FrameModel
 
     public bool Escaped(long offset, int bytes) => escapedAll || escaped.Any(e => Overlaps(e.Offset, e.Size, offset, bytes));
 
+    /// <summary>执行到这条语句时可能已经逃逸：有逃逸的地方能先到达它，或者就是它自己。</summary>
+    private bool EscapedBy(Stmt statement, long offset, int bytes) =>
+        escapedAll || escaped.Any(e => Overlaps(e.Offset, e.Size, offset, bytes) && (ReferenceEquals(e.Site, statement) || Follows(e.Site, statement)));
+
     /// <summary>
     /// 区间不再被读取，地址未逃逸，调用也不经指针观察它。没有被直接读取过的槽可能是未解析调用的栈实参，因此要求调用不读这段栈；
     /// 被读取过的槽是私有保存，不在实参区。
@@ -306,12 +310,12 @@ public sealed class FrameModel
                     }
                     return Targets(store.Target).Any(t => Overlaps(t, width, offset, bytes))
                         || IndexedRoots(store.Target).Any(root => IndexedOverlaps(root, IndexEnd(store.Target, root), offset, bytes))
-                        || MayPointOutside(store.Target) && Escaped(offset, bytes);
+                        || MayPointOutside(store.Target) && EscapedBy(statement, offset, bytes);
                 }
             case Call call:
                 if (ranges.TryGetValue(call.Site, out var used)
                     && used.Any(r => (r.Access & MemoryAccess.Write) != 0 && Overlaps(r.Offset, r.Size < 0 ? null : r.Size, offset, bytes))) return true;
-                return calls.WritesEscaped(call) && Escaped(offset, bytes);
+                return calls.WritesEscaped(call) && EscapedBy(statement, offset, bytes);
             case OrderedAccess or Fence or Opaque:
                 return true;
             default:
