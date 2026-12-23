@@ -225,6 +225,7 @@ internal static class ControlFlowChecks
         check.True(validation.Check(Chain(4096), true) is { Kind: EmissionProblemKind.ControlFlow } budget
             && budget.Message.Contains("局部条件分析超过预算"), "附加状态超过预算时拒绝写出");
 
+        SplitCopiesOwnStatements(check);
         SplitCriticalEdgesKeepUniqueLabels(check);
     }
 
@@ -252,6 +253,64 @@ internal static class ControlFlowChecks
             : null;
         public Sym? CallResult(SymTable syms, Call call, int index, IReadOnlyList<Sym> arguments) => null;
         public Sym? MetadataRead(SymTable syms, Sym address, int width) => null;
+    }
+
+    /// <summary>调用读写它收到的结构体，并可能经里面的指针写入。</summary>
+    private sealed class ThroughStructure : Cpp2CS.Machine.Storage.IFrameCallEffects
+    {
+        public Cpp2CS.Machine.Storage.ArgumentUse Argument(Call call, int index) => new(8, MemoryAccess.ReadWrite, false);
+        public bool WritesEscaped(Call call) => true;
+        public int? StackRead(Call call) => 0;
+    }
+
+    /// <summary>
+    /// 拆开合流块之后，每个副本有自己的语句：局部的地址存进结构体、再把结构体传给调用，两条路径上的调用都可能改写那个局部。
+    /// 两个副本共用语句时，按语句记的位置只剩后一个，前一个副本里就看不出“先存地址、后调用”。
+    /// </summary>
+    private static void SplitCopiesOwnStatements(Assertions check)
+    {
+        var convention = Arm64Machine.CreateConvention();
+        var fixture = RuleCheckModel.Build(false);
+        var method = fixture.Callers["Store"];
+        method.Parameters = [new("a", fixture.Types.Object, 0, null, false), new("b", fixture.Types.Object, 0, null, false)];
+        var facts = new ProgramFacts { Model = fixture.Model, RuntimeLayout = RuntimeLayoutTable.Get(TargetAbi.Itanium) };
+        var types = new ManagedTypes(fixture.Model, new FieldLayouts(fixture.Model));
+        Variable T(int index) => new(Storage.Temp(index), 1);
+        Expr Entry(int index) => new Use(new(Storage.Gpr(index), 0), 64);
+        const long local = -8, structure = -32;
+        var (entry, left, right, merge) = (new Block(0) { End = 0x10 }, new Block(0x10) { End = 0x20 }, new Block(0x20) { End = 0x30 }, new Block(0x40) { End = 0x60 });
+        entry.Statements.AddRange([new Store(0, new FrameAddress(local), Expr.C(0, 64)), new Branch(4, new Compare(Cond.Eq, Entry(2), Expr.C(0, 64)), 0x10, 0x20)]);
+        left.Statements.AddRange([new Define(0x10, T(1), Entry(0)), new Jump(0x14, 0x40)]);
+        right.Statements.AddRange([new Define(0x20, T(2), Entry(1)), new Jump(0x24, 0x40)]);
+        merge.Statements.AddRange([new Phi(0x40, T(3), [T(1), T(2)]), new Store(0x40, new Use(T(3), 64), Expr.C(0, 32)), new Store(0x44, new FrameAddress(structure), new FrameAddress(local)),
+            new Call(0x48, CallKind.Direct, Expr.C(0x1000, 64)) { Arguments = [new FrameAddress(structure)], Sources = [Storage.Gpr(0)] },
+            new Define(0x4c, T(4), new Load(new FrameAddress(local), 64)), new Store(0x50, Entry(3), new Use(T(4), 64)), new Return(0x54)]);
+        MachineFunction.AddEdge(entry, left);
+        MachineFunction.AddEdge(entry, right);
+        MachineFunction.AddEdge(left, merge);
+        MachineFunction.AddEdge(right, merge);
+        var function = new MachineFunction { Entry = 0, Range = new(0, 0x70, CodeRegion.Managed, default), Blocks = [entry, left, right, merge] };
+        function.Renumber();
+        var count = PathSplitting.Run(function, f => ValueModel.Build(f, new SplitEnvironment()), values => new TypeOracle(types, facts, new MethodRef(method, [], []), c => new(c, [], null), values),
+            new ConservativeCallModel(convention), convention.StackPointer, new PathSplitting.SplitLabels());
+        var statements = function.Blocks.SelectMany(b => b.Statements).ToArray();
+        check.True(count == 1 && statements.OfType<Call>().Count() == 2, "合流块拆成两份，每条路径各有一次调用");
+        check.Equal(statements.Length, statements.Distinct<Stmt>(ReferenceEqualityComparer.Instance).Count(), "拆开之后每条语句只在函数里出现一次");
+        var model = new Cpp2CS.Machine.Storage.FrameModel(function, new ThroughStructure());
+        foreach (var block in function.Blocks.Where(b => b.Statements.OfType<Call>().Any()))
+        {
+            var read = block.Statements.ToList().FindIndex(s => s is Define { Value: Load { Address: FrameAddress { Offset: local } } });
+            check.True(read > 0 && !model.Reach(block, read, local, 8).Complete, $"局部的地址先存进结构体：之后的调用可能改写局部（副本 {(block == left ? "一" : "二")}）");
+            var stored = block.Statements.ToList().FindIndex(s => s is Store { Target: FrameAddress { Offset: structure } });
+            check.True(!model.UnobservedAfter(block, stored, structure, 8), $"存进结构体的地址由调用读走，那次写入不能删（副本 {(block == left ? "一" : "二")}）");
+        }
+        // 两块共用一条语句：校验要报出来。
+        var shared = new Store(0x10, Entry(0), Expr.C(1, 64));
+        var (head, tail) = (new Block(0) { Statements = [shared, new Jump(0x14, 0x20)] }, new Block(0x20) { Statements = [shared, new Return(0x24)] });
+        MachineFunction.AddEdge(head, tail);
+        var twice = new MachineFunction { Entry = 0, Range = new(0, 0x30, CodeRegion.Managed, default), Blocks = [head, tail] };
+        twice.Renumber();
+        check.True(SsaCheck.Verify(twice, Dominators.Compute(twice)) is [var error] && error.Contains("出现两次"), "同一条语句出现两次时校验报错");
     }
 
     private static void SplitCriticalEdgesKeepUniqueLabels(Assertions check)

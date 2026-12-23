@@ -73,7 +73,7 @@ dotnet run --project src/Cpp2CS.Cli -c Release -- recover <binary> <metadata> <o
 | `folded-entries.tsv` | 机器码相同而合并到同一地址的方法实例（地址、程序集、定义的签名、类型实参）；没有合并时为空 |
 | `holes.txt` | 未恢复原因与写出统计汇总 |
 
-同目录还会写出 `run.json`（运行请求、输入哈希、实现哈希、阶段耗时与产物清单）、`analysis.jsonl`、`rules.jsonl`、`source-diagnostics.jsonl`、`unselected-methods.tsv` 等辅助诊断文件。部分方法可以输出可读片段，并以 `Cpp2CS.Unrecovered` 和原生地址标记缺口；完整原因见 `recovery.jsonl`，不嵌入程序集字符串堆。这些方法不计入完整写出清单。
+同目录还会写出 `run.json`（运行请求、输入哈希、实现哈希、阶段耗时与产物清单）、`analysis.jsonl`、`rules.jsonl`、`waist.tsv`（腰上不变量的违例计数）、`source-diagnostics.jsonl`、`unselected-methods.tsv` 等辅助诊断文件。部分方法可以输出可读片段，并以 `Cpp2CS.Unrecovered` 和原生地址标记缺口；完整原因见 `recovery.jsonl`，不嵌入程序集字符串堆。这些方法不计入完整写出清单。
 
 ### 分级口径
 
