@@ -25,8 +25,7 @@ internal static class InterfaceDispatchPass
                 slowExit = only;
             if (slowExit.NormalSuccessors.ToArray() is not [var merge])
                 continue;
-            var head = state.function.Blocks[dominators.Idom[merge.Index]];
-            if (head == merge || state.removed.Contains(head) || head.Statements.LastOrDefault() is not Branch)
+            if (Head(state, dominators, slowExit, merge) is not { } head)
                 continue;
             var region = new HashSet<Block>();
             var work = new Stack<Block>(head.NormalSuccessors);
@@ -91,6 +90,22 @@ internal static class InterfaceDispatchPass
 
         if (SplitArmInterfaceDispatch(state, dominators)) changed = true;
         return changed;
+    }
+
+    /// <summary>
+    /// 分派头：两臂的共同支配者，即从慢臂的出口沿支配链往上，第一个支配合流块两个前驱的块。合流块可以另有入边（别的返回路径共用收尾代码），
+    /// 那时它的直接支配者远在分派之前，不是分派头；折叠只换掉两臂的入边，其余入边上的 φ 操作数不变。
+    /// 合流块也由异常边进入时不折叠。
+    /// </summary>
+    private static Block? Head(IdiomState state, Dominators dominators, Block slowExit, Block merge)
+    {
+        if (merge.Predecessors.Any(p => p.Handler == merge)) return null;
+        for (var at = slowExit; ; at = state.function.Blocks[dominators.Idom[at.Index]])
+        {
+            if (merge.Predecessors.Distinct().Count(p => dominators.Dominates(at.Index, p.Index)) > 1)
+                return !state.removed.Contains(at) && at.Statements.LastOrDefault() is Branch ? at : null;
+            if (at == state.function.EntryBlock) return null;
+        }
     }
 
     private static bool MatchesFastPath(IdiomState state, Expr fastData, Expr target, ulong slotValue)
@@ -230,8 +245,8 @@ internal static class InterfaceDispatchPass
             Block? head = null;
             if (merge is not null)
             {
-                head = state.function.Blocks[dominators.Idom[merge.Index]];
-                if (head == merge || state.removed.Contains(head) || head.Statements.LastOrDefault() is not Branch) continue;
+                head = Head(state, dominators, slowExit, merge);
+                if (head is null) continue;
             }
             else
             {
