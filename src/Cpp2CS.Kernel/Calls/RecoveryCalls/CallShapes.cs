@@ -108,6 +108,9 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
             var entry = Direct(target.Value, caller);
             var candidates = entry.Candidates;
             var signature = entry.Common;
+            // 几个内部调用登记了同一份实现时行为没有差别，名字按调用方访问得到的取：不可访问的那个在源码里写不出来。
+            if (entry.HasInternalCalls && candidates.Length > 1 && caller is not null
+                && candidates.Where(c => ManagedAccess.Method(Types, caller.Method.Owner, c, null)).ToArray() is { Length: > 0 } reachable) candidates = reachable;
             // 折叠的入口筛到只剩一个，也还是共享入口，仍按实例核对。
             if (candidates.Length <= 1 && !entry.IsFolded)
             {

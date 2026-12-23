@@ -82,7 +82,9 @@ internal static partial class InlineRulesChecks
     {
         Access_AnotherInstanceOfTheReceiver(check);
         Access_GetterDeclaresBaseType(check);
+        Access_BoxedBaseCall(check);
         Access_NestedMergeKeepsInterface(check);
+        Access_InternalCallNames(check);
     }
 
     /// <summary>引用类型实参共享代码：在 Slot&lt;string&gt; 上折回时不能选 Slot&lt;Item&gt; 的方法。</summary>
@@ -127,6 +129,22 @@ internal static partial class InlineRulesChecks
         check.True(Folded(narrow) is { } kept && kept.Target.Type.Equals(Env.Ref(hidden)), "访问权限：使用处要求派生类时保持原样");
     }
 
+    /// <summary>值类型里的 base.M()：装箱值直接作接收者；它还有别的用处、或是分派调用时不动。</summary>
+    private static void Access_BoxedBaseCall(Assertions check)
+    {
+        var f = new Lab();
+        var (pair, _) = f.Struct("Pair", ("x", f.E.Int32));
+        var hash = f.E.AddSlotted(f.E.Val, "GetHashCode", MethodAttributes.Public | MethodAttributes.Virtual, 2, f.E.Int32);
+        var caller = f.Instance(pair, "GetHashCode", f.E.Int32);
+        var (boxed, result) = (f.Local(1, f.Object), f.Local(2, f.E.Int32));
+        ManagedBody Written(bool dispatched, bool again) => BoxedReceivers.Run(f.One(caller, f.Let(1, boxed, new BoxValue(new IndirectValue(new ArgumentValue(-1, new ByRefRef(Env.Ref(pair)), 64), Env.Ref(pair), 0), Env.Ref(pair), f.Object)),
+            f.Call(2, hash, result, boxed) with { Invocation = new ManagedInvocation(Env.Ref(hash), boxed, [], dispatched) }, again ? f.Call(3, f.Use, null, null, boxed) : f.Call(3, f.Look, null, null), new ManagedReturn(4, result)));
+        bool Direct(ManagedBody body) => body.Blocks[0].Statements[0] is ManagedCall { Invocation.Receiver: BoxValue };
+        check.True(Direct(Written(false, false)), "访问权限：base 调用的接收者就是刚装箱的值");
+        check.True(!Direct(Written(true, false)), "访问权限：分派调用不改");
+        check.True(!Direct(Written(false, true)), "访问权限：装箱结果还有别的用处时不改");
+    }
+
     private static MethodRecoveryResult Lowered(FoldedCallChecks.Fixture f, MethodDef caller, ProgramFacts facts, params Block[] blocks)
     {
         var method = new MethodRef(caller, [], []);
@@ -167,6 +185,27 @@ internal static partial class InlineRulesChecks
             foreach (var (from, to) in new[] { (head, inner), (head, third), (inner, first), (inner, second), (first, nested), (second, nested), (nested, outer), (third, outer) }) MachineFunction.AddEdge(from, to);
             var passed = Lowered(f, caller, facts, head, inner, first, second, nested, third, outer).Body?.Blocks.SelectMany(b => b.Statements).OfType<ManagedCall>().SingleOrDefault(c => c.Invocation.Method.Method == take)?.Invocation.Arguments[0];
             check.Equal(missing < 0, passed?.Type.Equals(signer) == true, $"访问权限：两层汇合的类型，{name}");
+        }
+    }
+
+    /// <summary>几个内部调用登记了同一份实现：写调用方访问得到的那个。</summary>
+    private static void Access_InternalCallNames(Assertions check)
+    {
+        foreach (var (name, access, expected) in new[] { ("有一个可访问", MethodAttributes.Public, true), ("都不可访问", MethodAttributes.Private, false) })
+        {
+            var f = new FoldedCallChecks.Fixture();
+            var owner = f.AddType("Core.dll", "Numbers", TypeAttributes.Public);
+            MethodDef Internal(string label, MethodAttributes attributes, uint token) => f.AddMethod(owner, label, attributes | MethodAttributes.Static, f.Int32, token, MethodImplAttributes.InternalCall, f.Param("x", f.Int32));
+            MethodDef[] shared = [Internal("Hidden", MethodAttributes.Private, 0x06000400), Internal("Shown", access, 0x06000401)];
+            var caller = f.AddMethod(f.AddType("Tests.dll", "Host", TypeAttributes.Public), "Run", MethodAttributes.Public | MethodAttributes.Static, f.Int32, 0x06000402, f.Param("x", f.Int32));
+            const ulong entry = 0x4000;
+            var facts = f.BuildFacts([], internalCalls: new InternalCallImplementations(new Dictionary<ulong, MethodDef[]> { [entry] = shared }, new HashSet<ulong> { entry }));
+            var result = new Variable(Storage.Gpr(0), 1);
+            var lowered = Lowered(f, caller, facts, new Block(0) { End = 0x10, Statements = [
+                new Call(4, CallKind.Direct, Expr.C(entry, 64)) { Sources = [Storage.Gpr(0)], Arguments = [new Use(new Variable(Storage.Gpr(0), 0), 32)], Results = [Storage.Gpr(0)], Defines = [result] },
+                new Return(8) { Pieces = [new(0, new Use(result, 32))] }] });
+            var called = lowered.Body?.Blocks.SelectMany(b => b.Statements).OfType<ManagedCall>().Where(c => c.Pending is null).Select(c => c.Invocation.Method.Method).ToArray() ?? [];
+            check.Equal(expected, called is [var only] && only == shared[1], $"访问权限：同一实现的几个内部调用，{name}");
         }
     }
 
