@@ -36,6 +36,7 @@ internal static class ReportStage
                 method = result.Method.ToString(),
                 assembly = method.Module.Name,
                 token = method.MetadataToken.ToUInt32(),
+                signature = MemberIdentity.Of(method),
                 cil = method.HasBody ? Convert.ToHexString(SHA256.HashData(CilBodyFingerprint.Describe(method))) : null,
             }, Json);
         }));

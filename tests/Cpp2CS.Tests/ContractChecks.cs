@@ -110,6 +110,7 @@ internal static class ContractChecks
         SourceProjectLegalityChecks.Run(check);
         UnregisteredObservationChecks.Run(check);
         MethodGuardChecks.Run(check);
+        PlatformReportChecks.Run(check);
         ConditionalAddressChecks.Run(check);
         FloatSignBitChecks.Run(check);
         ScalarJoinChecks.Run(check);
