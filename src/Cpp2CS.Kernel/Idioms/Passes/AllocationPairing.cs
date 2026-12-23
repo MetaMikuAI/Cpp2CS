@@ -14,11 +14,6 @@ internal static class AllocationPairing
         statement is Phi phi && phi.Sources.Contains(created)
         || ExprMap.Operands(statement).SelectMany(ExprMap.Walk).Any(e => e is Use u && u.Variable == created);
 
-    internal static bool PrivateArgumentStore(Store store, Call constructor, IEnumerable<Stmt> statements) =>
-        !ExprMap.Walk(store.Value).Any(e => e is Load or Intrinsic or Unknown)
-        && statements.Where(s => ExprMap.Operands(s).SelectMany(ExprMap.Walk).Contains(store.Target))
-            .All(s => ReferenceEquals(s, store) || ReferenceEquals(s, constructor));
-
     internal static string? MotionProblem(CodeFunction range, Block source, Call allocation, Block destination,
         Call constructor, IEnumerable<Stmt> middle, Variable created)
     {
@@ -26,6 +21,9 @@ internal static class AllocationPairing
         {
             if (Uses(statement, created)) return "构造之前分配结果已被使用";
             if (statement is Nop || statement is Define d && !ExprMap.Walk(d.Value).Any(e => e is Load or Intrinsic or Unknown)) continue;
+            // 只写本帧的传出实参或暂存，分配看不到它；没有处理块时，分配抛出异常之后也没有人读它。
+            if (statement is Store { Target: FrameAddress } store && source.Handler is null && destination.Handler is null
+                && !ExprMap.Walk(store.Value).Any(e => e is Load or Intrinsic or Unknown)) continue;
             // NewObject 已完成相同类型的布局初始化；重复 Class::Init 不运行静态构造。
             if (statement is Call { Op.Kind: OpKind.InitClass } init && allocation.Op is { Kind: OpKind.NewObject, Operand: { } type }
                 && Equals(init.Op.Operand, type)) continue;

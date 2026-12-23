@@ -910,10 +910,12 @@ public sealed class FrameModel
                 for (var i = 0; i < call.Arguments.Length; i++)
                 {
                     var targets = Unknown(call.Arguments[i]) ? [] : Targets(call.Arguments[i], call);
-                    if (targets.Count == 0) { Walk(call.Arguments[i], true); continue; }
-                    var use = calls.Argument(call, i);
-                    foreach (var target in targets) Pass(call, target, use);
-                    Walk(call.Arguments[i], false);
+                    if (targets.Count > 0)
+                    {
+                        var use = calls.Argument(call, i);
+                        foreach (var target in targets) Pass(call, target, use);
+                    }
+                    Walk(call.Arguments[i], consumed: targets.Count == 0);
                 }
                 break;
             default:
@@ -949,9 +951,12 @@ public sealed class FrameModel
                 {
                     foreach (var at in Points(load.Address))
                     {
-                        loaded.Add(at);
-                        if (load.Width == 128 && at != UnknownOffset) loaded.Add(at + 8);
-                        else if (load.Width != 64) opaqueReads.Add((at, at + load.Width / 8, site!));
+                        if (!Outgoing(load))
+                        {
+                            loaded.Add(at);
+                            if (load.Width == 128 && at != UnknownOffset) loaded.Add(at + 8);
+                        }
+                        if (load.Width is not (64 or 128)) opaqueReads.Add((at, at + load.Width / 8, site!));
                     }
                     if (consumed) Escape(load, partial);
                 }
@@ -996,6 +1001,9 @@ public sealed class FrameModel
                 break;
         }
     }
+
+    /// <summary>调用的操作数里列出的读取是经栈传出的实参：槽在传出实参区，别的调用也用它，不是本函数取回的私有保存。</summary>
+    private bool Outgoing(Load load) => site is Call call && call.Arguments.Any(a => ExprMap.Walk(a).Any(e => ReferenceEquals(e, load)));
 
     /// <summary>下标地址只检查下标本身。</summary>
     private void WalkIndex(Expr address)

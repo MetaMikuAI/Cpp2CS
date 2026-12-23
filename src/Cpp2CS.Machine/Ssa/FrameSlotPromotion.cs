@@ -10,7 +10,8 @@ using Storage = Cpp2CS.Ir.Storage;
 /// 随后由 <see cref="SsaBuilder"/> 只对栈槽再构建一次 SSA。只提升满足下列全部条件的槽：
 /// 1. 槽在本帧内（相对入口 SP 的偏移为负）；正偏移是调用者的帧（栈传入的参数）。
 /// 2. 每次访问都是直接读或写（地址是 FrameAddress、它与常量的加减，或定义为这两者的变量），重叠范围合并后不超过 128 位。
-/// 3. 至少读一次、写一次。只写不读的槽可能是出参或隐藏的栈参数（被调用者隐式读取，调用模型不登记这种读取），保持原样。
+/// 3. 至少读一次、写一次。只写不读的槽可能是出参或隐藏的栈参数（目标未定的调用隐式读取，操作数里不列出），保持原样；
+///    只由调用的操作数读取的槽也在传出实参区，别的调用可能隐式读取它，同样保持原样。
 /// 4. 部分写入保留同一区域未覆盖的位；读写均由同一存储单元表示。
 /// 5. 没有地址逃逸到它的下方或它本身：逃逸的地址（作为实参、被存储、进入 φ、参与其他运算）可能被用来访问它之上的整块区域，
 ///    例如按指针传出的结构体局部。调用签名给出长度时，只阻止提升与该区间重叠的槽。
@@ -18,7 +19,7 @@ using Storage = Cpp2CS.Ir.Storage;
 /// </summary>
 public static class FrameSlotPromotion
 {
-    private sealed record Access(long Offset, int Width, bool IsStore);
+    private sealed record Access(long Offset, int Width, bool IsStore, bool Outgoing = false);
 
     /// <summary>改写可提升的槽，返回提升的个数（为 0 时函数不变）。privateHome 可额外指定入口 SP 上方归本函数私有的影子/归位空间字节区间。</summary>
     public static int Run(MachineFunction function, Func<Call, int, int?>? argumentSize = null,
@@ -45,15 +46,15 @@ public static class FrameSlotPromotion
 
         var accesses = new List<Access>();
         var escapes = new List<(long Offset, int? Size)>();
-        void Visit(Expr e, int? size = null)
+        void Visit(Expr e, int? size = null, bool outgoing = false)
         {
             if (e is Load load && Resolve(load.Address) is { } loaded)
             {
-                accesses.Add(new(loaded, load.Width, false));
+                accesses.Add(new(loaded, load.Width, false, outgoing));
                 return;
             }
             if (Resolve(e) is { } escaped) { escapes.Add((escaped, size)); return; }
-            foreach (var child in ExprMap.Children(e)) Visit(child);
+            foreach (var child in ExprMap.Children(e)) Visit(child, outgoing: outgoing);
         }
         foreach (var statement in statements)
             switch (statement)
@@ -72,7 +73,7 @@ public static class FrameSlotPromotion
                     Visit(call.Target);
                     if (call.DelegateReceiver is { } receiver) Visit(receiver);
                     for (var i = 0; i < call.Arguments.Length; i++)
-                        Visit(call.Arguments[i], Resolve(call.Arguments[i]) is not null ? argumentSize?.Invoke(call, i) : null);
+                        Visit(call.Arguments[i], Resolve(call.Arguments[i]) is not null ? argumentSize?.Invoke(call, i) : null, outgoing: true);
                     break;
                 default:
                     foreach (var operand in ExprMap.Operands(statement)) Visit(operand);
@@ -121,7 +122,7 @@ public static class FrameSlotPromotion
             // 向量聚合及部分浮点写入仍交给有类型的字段路径，避免把引用或浮点局部变成整数位段。
             if (mixed && (width == 128 || statements.OfType<Store>().Any(s => s.Value is Use { Variable.Storage.Bank: Bank.Vec }
                 && s.Value.Width < width && Resolve(s.Target) is { } at && at >= offset && at < offset + width / 8))) continue;
-            if (!group.Any(a => a.IsStore) || !group.Any(a => !a.IsStore)) continue;
+            if (!group.Any(a => a.IsStore) || !group.Any(a => a is { IsStore: false, Outgoing: false })) continue;
             promoted[offset] = width;
         }
         if (splitZeros.Count > 0)
