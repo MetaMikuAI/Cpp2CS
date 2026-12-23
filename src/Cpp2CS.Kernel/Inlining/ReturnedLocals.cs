@@ -14,7 +14,8 @@ internal static class ReturnedLocals
     {
         var statements = body.Blocks.SelectMany(b => b.Statements).ToArray();
         var results = statements.OfType<ManagedCall>().Where(c => c is { Inlined: true, Result: not null } && c.Invocation.Method.Equals(method))
-            .ToDictionary(c => c.Result!.Variable, c => c.Result!.Type);
+            // 折回时合流块的语句可以抄进前驱，同一个结果局部因此出现不止一次，类型相同。
+            .GroupBy(c => c.Result!.Variable).ToDictionary(g => g.Key, g => g.First().Result!.Type);
         var widened = new Dictionary<Variable, TypeRef>();
         var pending = new Stack<Variable>();
         foreach (var (target, value) in statements.SelectMany(Copies))
