@@ -24,7 +24,93 @@ internal static class FrameModelChecks
         Indexed(check);
         Counted(check);
         Lifetimes(check);
+        MergedWithOutside(check);
         Signatures(check);
+    }
+
+    /// <summary>
+    /// 合流的指针一边指向栈上的结构体、另一边指向别处（对象的字段）：只有一个可能的帧偏移，不等于一定指向它。
+    /// 读取不能换成栈上那一份的值；写入既不能当作覆盖了栈槽，也不能当作只写栈而删去；存进去的帧地址可能就此留在别处。
+    /// </summary>
+    private static void MergedWithOutside(Assertions check)
+    {
+        var self = new Variable(Storage.Gpr(19), 0);
+        var (left, right, merged) = (new Variable(Storage.Gpr(8), 1), new Variable(Storage.Gpr(8), 2), new Variable(Storage.Gpr(8), 3));
+        var (value, wide) = (new Variable(Storage.Gpr(9), 1), new Variable(Storage.Vec(0), 1));
+        var outside = new Binary(BinOp.Add, new Use(self, 64), Expr.C(0x38, 64), 64);
+        Expr At(Variable pointer, long offset) => new Binary(BinOp.Add, new Use(pointer, 64), Expr.C((ulong)offset, 64), 64);
+        // 入口清零栈上的结构体，两条路径各取一个地址，合流后执行 body。onlyFirst 只在第一条路径上执行。
+        MachineFunction Merge(Expr first, Expr second, params Stmt[] body) => Join(first, second, null, body);
+        MachineFunction Join(Expr first, Expr second, Stmt? onlyFirst, params Stmt[] body)
+        {
+            var entry = new Block(0) { Statements = [new Store(0, new FrameAddress(-64), Expr.C(0, 64)), new Store(1, new FrameAddress(-56), Expr.C(0, 64)), new Branch(2, new Use(new(Storage.Gpr(1), 0), 64), 8, 16)] };
+            var one = new Block(8) { Statements = [new Define(8, left, first), .. onlyFirst is null ? Array.Empty<Stmt>() : [onlyFirst], new Jump(9, 24)] };
+            var two = new Block(16) { Statements = [new Define(16, right, second), new Jump(17, 24)] };
+            var join = new Block(24) { Statements = [new Phi(24, merged, [left, right]), .. body, new Return(60)] };
+            foreach (var (from, to) in new[] { (entry, one), (entry, two), (one, join), (two, join) }) { from.Successors.Add(to); to.Predecessors.Add(from); }
+            return new() { Entry = 0, Range = new(0, 64, CodeRegion.Managed, default), Blocks = [entry, one, two, join] };
+        }
+        var effects = new Effects(_ => ArgumentUse.None, 0);
+        Expr Forwarded(Expr first, Expr second)
+        {
+            var function = Merge(first, second, new Define(28, value, new Load(At(merged, 8), 64)), new Return(32) { Pieces = [new(0, new Use(value, 64))] });
+            FrameForwarding.Run(function, effects);
+            return function.Blocks[3].Statements.OfType<Define>().Single().Value;
+        }
+        var frame = new FrameAddress(-64);
+        check.True(Forwarded(frame, outside) is Load, "指针的另一边不在帧上：读取保留");
+        check.True(Forwarded(outside, frame) is Load, "与两边的次序无关");
+        check.True(Forwarded(frame, new Load(new Use(self, 64), 64)) is Load, "另一边是内存里取出的指针：读取保留");
+        check.True(Forwarded(frame, new FrameAddress(-64)) is Const { Value: 0 }, "反例：两边是同一个帧地址，读取换成写入的值");
+        check.True(Forwarded(frame, new Binary(BinOp.Add, new FrameAddress(-80), Expr.C(16, 64), 64)) is Const { Value: 0 }, "反例：两边写法不同而偏移相同");
+        check.True(new FrameModel(Merge(frame, outside), effects).Slot(new Use(merged, 64)) is null, "可能的偏移只有一个，仍不是确定的槽");
+        check.True(new FrameModel(Merge(frame, new Binary(BinOp.Add, frame, new Use(self, 64), 64)), effects).Slot(new Use(merged, 64)) is null, "另一边带变量下标，也不是确定的槽");
+        check.Equal(-64L, new FrameModel(Merge(frame, new FrameAddress(-64)), effects).Slot(new Use(merged, 64)), "反例：两边相同时是确定的槽");
+        // 选择与合流同理。
+        var select = new Select(new Compare(Cond.Ne, new Use(self, 64), Expr.C(0, 64)), frame, outside, 64);
+        check.True(new FrameModel(Merge(frame, frame), effects).Slot(select) is null, "按条件选出的地址有一边不在帧上");
+
+        // 经这个指针的写入：之后读栈槽，可能读到旧值，也可能读到新值。
+        var written = Merge(frame, outside, new Store(28, new Use(merged, 64), Expr.C(7, 64)), new Define(32, value, new Load(frame, 64)), new Return(36) { Pieces = [new(0, new Use(value, 64))] });
+        FrameForwarding.Run(written, effects);
+        check.True(written.Blocks[3].Statements.OfType<Define>().Single().Value is Load, "写入不一定落在栈槽上，不能用它的值代替读取");
+        check.True(written.Blocks[3].Statements.OfType<Store>().Any(), "写入可能落在别处，不能因为栈槽没人读就删去");
+        var unread = Merge(frame, outside, new Store(28, new Use(merged, 64), Expr.C(7, 64)));
+        FrameForwarding.Run(unread, effects);
+        check.True(unread.Blocks[3].Statements.OfType<Store>().Any(), "栈槽之后没有读取时，写入仍保留");
+        var dead = Merge(frame, new FrameAddress(-64), new Store(28, new Use(merged, 64), Expr.C(7, 64)));
+        FrameForwarding.Run(dead, effects);
+        check.True(!dead.Blocks[3].Statements.OfType<Store>().Any(), "反例：只写栈槽而没人读的写入删去");
+
+        // 存进去的帧地址随指针可能落在堆上。
+        bool Escapes(Expr second) => new FrameModel(Merge(frame, second, new Store(28, new Use(merged, 64), new FrameAddress(-128))), effects).Escaped(-128, 8);
+        check.True(Escapes(outside), "帧地址存进可能不在帧上的位置：地址逃逸");
+        check.True(!Escapes(new FrameAddress(-64)), "反例：只存进帧槽时不逃逸");
+
+        // 别处的指针可能就是先前交出去的帧地址：写入之后，已经逃逸的槽不再是原来的值。
+        Expr AfterWrite(Expr second)
+        {
+            var function = Merge(frame, second, Passing(28, -128), new Store(32, new FrameAddress(-128), Expr.C(5, 64)), new Store(36, new Use(merged, 64), Expr.C(7, 64)),
+                new Define(40, value, new Load(new FrameAddress(-128), 64)), new Return(44) { Pieces = [new(0, new Use(value, 64))] });
+            FrameForwarding.Run(function, new Effects(_ => new(8, MemoryAccess.ReadWrite, true), 0));
+            return function.Blocks[3].Statements.OfType<Define>().Single().Value;
+        }
+        check.True(AfterWrite(outside) is Load, "经可能在别处的指针写入：已逃逸的槽可能被改写");
+        check.True(AfterWrite(new FrameAddress(-64)) is Const { Value: 5 }, "反例：确定写在另一个槽上时不影响它");
+
+        // 指针先存进栈槽再读回来：每条路径都存过帧地址才确定。
+        long? Reloaded(Expr second, Stmt? onlyFirst, params Stmt[] before) => new FrameModel(Join(frame, second, onlyFirst, [.. before, new Define(40, value, new Load(new FrameAddress(-96), 64))]), effects)
+            .Slot(new Use(value, 64));
+        var saved = new Store(28, new FrameAddress(-96), new Use(merged, 64));
+        check.True(Reloaded(outside, null, saved) is null, "存进去的指针可能在别处，读回来仍然不确定");
+        check.True(Reloaded(frame, new Store(8, new FrameAddress(-96), frame)) is null, "只有一条路径存过帧地址，另一条路径上的内容不知道");
+        check.Equal(-64L, Reloaded(frame, null, saved), "反例：存进去的是确定的帧地址，读回来也是");
+
+        // 地址经 128 位成对搬运时按分道区分。
+        FrameModel Paired(Expr high) => new(Merge(frame, frame, new Define(28, wide, new Insert(new Insert(Expr.C(0, 128), frame, 0), high, 64))), effects);
+        Expr Lane(int low) => new Extract(new Use(wide, 128), low, 64);
+        check.Equal(-64L, Paired(outside).Slot(Lane(0)), "帧地址所在的分道仍是确定的槽");
+        check.True(Paired(outside).Slot(Lane(64)) is null, "另一个分道不是帧地址");
     }
 
     private static Call Passing(ulong address, long offset, long? stack = null) => new(address, CallKind.Direct, Expr.C(0x40, 64))

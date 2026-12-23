@@ -56,6 +56,11 @@ public sealed class FrameModel
     private readonly Dictionary<long, HashSet<long>> held = [];
     /// <summary>128 位变量两个 64 位分道中的帧地址：成对搬运的闭包与结构体经它复制，地址不能在途中丢失。</summary>
     private readonly Dictionary<(Variable Variable, int Lane), HashSet<long>> lanes = [];
+    /// <summary>有帧地址可能流入、但也可能是别的值的变量。指向集合只记流入的帧地址，只有一个偏移不说明一定指向它。</summary>
+    private readonly HashSet<Variable> mixed = [];
+    private readonly HashSet<(Variable Variable, int Lane)> mixedLanes = [];
+    /// <summary>定义里从帧槽读出的 64 位分道，与每条路径上最后写入它的语句。没有列出的读取，内容不确定。</summary>
+    private readonly Dictionary<(Stmt Site, Load Load, int Lane), (Store Store, long Start)[]> contents = [];
     /// <summary>把帧地址存进各槽的写入，以及地址在写入值中的 64 位分道。路径复制出的写入与原来的内容相同而位置不同，按身份区分。</summary>
     private readonly Dictionary<long, HashSet<(Store Store, int Lane)>> writers = [];
     private readonly Dictionary<long, SlotFlow> flows = [];
@@ -89,8 +94,10 @@ public sealed class FrameModel
                 if (block.Statements[i] is Define define) definitions[define.Target] = define.Value;
             }
         SolvePointers();
+        SolveMixed();
         foreach (var statement in function.Blocks.SelectMany(b => b.Statements)) Collect(site = statement);
         SolveEscapes();
+        while (ResolveLoads()) SolveMixed();
     }
 
     /// <summary>地址可能指向的帧偏移；不指向固定帧时为空。</summary>
@@ -99,8 +106,11 @@ public sealed class FrameModel
     /// <summary>地址可能指向帧内任意偏移（指向集合溢出或经未知地址读取）。</summary>
     private bool Unknown(Expr address) => Points(address).Any(o => o == UnknownOffset) || IndexedRoots(address).Any(o => o == UnknownOffset);
 
-    /// <summary>地址唯一指向的帧偏移。</summary>
-    public long? Slot(Expr address) => !Unknown(address) && Targets(address) is { Count: 1 } targets ? targets.First() : null;
+    /// <summary>地址在每条路径上都指向的同一个帧偏移；可能指向别处时为 null。</summary>
+    public long? Slot(Expr address) => MayPointOutside(address) ? null : OnlyTarget(address);
+
+    /// <summary>地址如果指向固定帧，只会是这个偏移。它也可能指向别处，只能用来划定可能的访问范围。</summary>
+    private long? OnlyTarget(Expr address) => !Unknown(address) && Targets(address) is { Count: 1 } targets ? targets.First() : null;
 
     public bool Escaped(long offset, int bytes) => escapedAll || escaped.Any(e => Overlaps(e.Offset, e.Size, offset, bytes));
 
@@ -296,19 +306,15 @@ public sealed class FrameModel
             case Store store:
                 {
                     if (Unknown(store.Target)) return true;
-                    var targets = Targets(store.Target);
                     var width = store.Value.Width / 8;
-                    if (targets.Count == 0)
-                    {
-                        return IndexedRoots(store.Target).Any(root => root == UnknownOffset || IndexedOverlaps(root, IndexEnd(store.Target, root), offset, bytes))
-                            || Escaped(offset, bytes);
-                    }
-                    if (targets.Count == 1 && targets.First() <= offset && targets.First() + width >= offset + bytes)
+                    if (Slot(store.Target) is { } slot && slot <= offset && slot + width >= offset + bytes)
                     {
                         definite = store;
                         return true;
                     }
-                    return targets.Any(t => Overlaps(t, width, offset, bytes));
+                    return Targets(store.Target).Any(t => Overlaps(t, width, offset, bytes))
+                        || IndexedRoots(store.Target).Any(root => IndexedOverlaps(root, IndexEnd(store.Target, root), offset, bytes))
+                        || MayPointOutside(store.Target) && Escaped(offset, bytes);
                 }
             case Call call:
                 if (ranges.TryGetValue(call.Site, out var used)
@@ -378,6 +384,95 @@ public sealed class FrameModel
                 }
         }
     }
+
+    /// <summary>指向关系求完之后，沿定义与合流找出可能不是帧地址的变量。没有帧地址流入的变量不必记。</summary>
+    private void SolveMixed()
+    {
+        mixed.Clear();
+        mixedLanes.Clear();
+        var statements = function.Blocks.SelectMany(b => b.Statements).Where(s => s is Define or Phi).ToArray();
+        for (var changed = true; changed;)
+        {
+            changed = false;
+            foreach (var statement in statements)
+                switch (statement)
+                {
+                    case Define { Target.Width: 64 } define when pointsTo.ContainsKey(define.Target):
+                        changed |= MayPointOutside(define.Value, define) && mixed.Add(define.Target);
+                        break;
+                    case Phi { Target.Width: 64 } phi when pointsTo.ContainsKey(phi.Target):
+                        changed |= phi.Sources.Any(Mixed) && mixed.Add(phi.Target);
+                        break;
+                    case Define { Target.Width: 128 } wide:
+                        for (var lane = 0; lane < 16; lane += 8)
+                            changed |= lanes.ContainsKey((wide.Target, lane)) && LaneMayPointOutside(wide.Value, lane, wide) && mixedLanes.Add((wide.Target, lane));
+                        break;
+                    case Phi { Target.Width: 128 } wide:
+                        for (var lane = 0; lane < 16; lane += 8)
+                            changed |= lanes.ContainsKey((wide.Target, lane)) && wide.Sources.Any(s => Mixed(s, lane)) && mixedLanes.Add((wide.Target, lane));
+                        break;
+                }
+        }
+    }
+
+    /// <summary>
+    /// 从帧槽读出的指针先都按可能是别的值处理，在此之上求出的访问范围与逃逸只多不少；再用它们查这些读取的来源。
+    /// 查明的来源又能确定更多的地址，有新查明的就返回真。
+    /// </summary>
+    private bool ResolveLoads()
+    {
+        var known = contents.Count;
+        foreach (var block in function.Blocks)
+            for (var i = 0; i < block.Statements.Count; i++)
+                if (block.Statements[i] is Define define && (mixed.Contains(define.Target) || mixedLanes.Contains((define.Target, 0)) || mixedLanes.Contains((define.Target, 8))))
+                    foreach (var load in ExprMap.Walk(define.Value).OfType<Load>().Where(l => l.Width is 64 or 128))
+                        for (var lane = 0; lane < load.Width / 8; lane += 8)
+                            if (!contents.ContainsKey((define, load, lane)) && Slot(load.Address) is { } slot
+                                && Reach(block, i, slot + lane, 8) is { Complete: true } reach)
+                                contents[(define, load, lane)] = [.. reach.Stores.Select(s => (s, slot + lane - Slot(s.Target)!.Value))];
+        return contents.Count > known;
+    }
+
+    private bool Mixed(Variable variable) => !pointsTo.ContainsKey(variable) || mixed.Contains(variable);
+
+    private bool Mixed(Variable variable, int lane) => !lanes.ContainsKey((variable, lane)) || mixedLanes.Contains((variable, lane));
+
+    /// <summary>值可能不是固定偏移的帧地址。site 是求值所在的语句；没有给出时，从内存读出的值都算。</summary>
+    private bool MayPointOutside(Expr expression, Stmt? site = null) => expression switch
+    {
+        FrameAddress => false,
+        Use { Width: 64, Variable.Width: 128 } low => Mixed(low.Variable, 0),
+        Use { Width: 64 } use => Mixed(use.Variable),
+        Binary { Op: BinOp.Add, Right: Const } add => MayPointOutside(add.Left, site),
+        Binary { Op: BinOp.Add, Left: Const } add => MayPointOutside(add.Right, site),
+        Binary { Op: BinOp.Sub, Right: Const } sub => MayPointOutside(sub.Left, site),
+        Select select => MayPointOutside(select.True, site) || MayPointOutside(select.False, site),
+        Load { Width: 64 } load => LoadMayPointOutside(load, 0, site),
+        Extract { Width: 64, Operand.Width: 128 } extract when extract.Low % 64 == 0 => LaneMayPointOutside(extract.Operand, extract.Low / 8, site),
+        Ir.Convert { Kind: ConvKind.Truncate, Width: 64, Operand.Width: 128 } low => LaneMayPointOutside(low.Operand, 0, site),
+        Ir.Convert { Kind: ConvKind.Bitcast, Width: 64, Operand.Width: 64 } same => MayPointOutside(same.Operand, site),
+        _ => true,
+    };
+
+    private bool LaneMayPointOutside(Expr expression, int lane, Stmt? site) => expression switch
+    {
+        Use { Width: 128 } use => Mixed(use.Variable, lane),
+        Load { Width: 128 } load => LoadMayPointOutside(load, lane, site),
+        Select { Width: 128 } select => LaneMayPointOutside(select.True, lane, site) || LaneMayPointOutside(select.False, lane, site),
+        Insert { Base.Width: 128, Value.Width: 64 } insert when insert.Low % 64 == 0 =>
+            insert.Low / 8 == lane ? MayPointOutside(insert.Value, site) : LaneMayPointOutside(insert.Base, lane, site),
+        Ir.Convert { Width: 128, Operand.Width: 64 } widened => lane != 0 || MayPointOutside(widened.Operand, site),
+        _ => true,
+    };
+
+    /// <summary>写入的值里又有读取时不再往下追：那次读取与写入在同一条语句，来源没有列出。</summary>
+    private bool LoadMayPointOutside(Load load, int lane, Stmt? site) =>
+        site is null || !contents.TryGetValue((site, load, lane), out var stores) || stores.Any(s => s switch
+        {
+            { Store.Value: { Width: 64 } value, Start: 0 } => MayPointOutside(value),
+            { Store.Value: { Width: 128 } value, Start: 0 or 8 } => LaneMayPointOutside(value, (int)s.Start, null),
+            _ => true,
+        });
 
     private bool Hold(Store store, int lane, long[] values)
     {
@@ -812,8 +907,8 @@ public sealed class FrameModel
                     var direct = Points(store.Target).Any();
                     if (IndexedRoots(store.Target).Any()) WalkIndex(store.Target);
                     else if (!direct) Walk(store.Target, true);
-                    // 经下标写入帧的地址按存入不可追踪的位置处理；带下标的帧地址存入内存后不再追踪。
-                    Walk(store.Value, !direct || IndexedRoots(store.Value).Any());
+                    // 经下标写入帧的地址、可能落在帧外的写入，都按存入不可追踪的位置处理；带下标的帧地址存入内存后不再追踪。
+                    Walk(store.Value, !direct || MayPointOutside(store.Target) || IndexedRoots(store.Value).Any());
                     break;
                 }
             case Call call:
@@ -851,7 +946,7 @@ public sealed class FrameModel
 
     /// <summary>调用经帧槽 slot 收到的指针实参；槽不在它的栈实参区，或签名没有说明时为 null。</summary>
     private ArgumentUse? StackPointerUse(Call call, long slot) =>
-        slot != UnknownOffset && ReadsOnStack(call, slot, 8) && Slot(call.StackPointer!) is { } sp ? calls.StackPointerUse(call, slot - sp) : null;
+        slot != UnknownOffset && ReadsOnStack(call, slot, 8) && OnlyTarget(call.StackPointer!) is { } sp ? calls.StackPointerUse(call, slot - sp) : null;
 
     /// <summary>consumed 表示这个值不再只是地址的搬运：其中的帧地址就此逃逸。partial 表示它只是更大算式的一部分，不是完整地址。</summary>
     private void Walk(Expr expression, bool consumed, bool partial = false)
@@ -950,7 +1045,7 @@ public sealed class FrameModel
         if (stackArguments.TryGetValue(call, out var known)) return known;
         var read = calls.StackRead(call);
         (long, long)? range = null;
-        if (call.StackPointer is { } pointer && Slot(pointer) is { } sp)
+        if (call.StackPointer is { } pointer && OnlyTarget(pointer) is { } sp)
         {
             var start = sp + calls.StackReadOffset(call);
             range = (start, read is { } bytes ? start + bytes : Ceiling(start));
