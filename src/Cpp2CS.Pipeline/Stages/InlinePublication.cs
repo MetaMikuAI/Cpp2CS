@@ -54,7 +54,9 @@ internal sealed class InlinePublication(ManagedTypes types, Func<ManagedBody, Ma
             if (failures.Length == 0) continue;
             if (!replaced.TryGetValue(method, out var templates)) replaced[method] = templates = [];
             var advanced = false;
-            foreach (var proof in failures.DistinctBy(p => p.Method)) advanced |= Advance(templates, proof);
+            // 这一轮才换用发布体的模板：还没有用它证过。
+            var fresh = new HashSet<MethodRef>();
+            foreach (var proof in failures.DistinctBy(p => p.Method)) advanced |= Advance(templates, fresh, proof);
             if (!advanced) throw new InvalidOperationException($"重证仍然使用已撤回的模板：{result.Method}");
             var next = reprove(result, templates);
             // 换用发布体之后的恢复崩溃或超时：退到撤回，不因此丢掉方法体。
@@ -76,20 +78,43 @@ internal sealed class InlinePublication(ManagedTypes types, Func<ManagedBody, Ma
             return changed = true;
         }
 
-        bool Advance(Dictionary<MethodRef, ReplacedTemplate> templates, ManagedBody proof)
+        bool Advance(Dictionary<MethodRef, ReplacedTemplate> templates, HashSet<MethodRef> fresh, ManagedBody proof)
         {
+            if (fresh.Contains(proof.Method)) return true;
             if (!templates.TryGetValue(proof.Method, out var known))
             {
-                var body = definitions.TryGetValue(proof.Method.Method, out var definition) ? Template(definition, proof.Method, types) : null;
-                if (body is not null) published.Add(body);
-                templates.Add(proof.Method, new(proof, body));
+                var body = Published(templates, fresh, proof.Method, []);
+                templates[proof.Method] = new(proof, body);
                 return true;
             }
             if (known.Published is null) return false;
             templates[proof.Method] = known with { Published = null };
             return true;
         }
+
+        // 发布的定义里折回的调用执行的也是发布的定义：展开它时要用那一份，都能作模板才行。绕回正在展开的方法时不行：调用方自己的定义里一定折回了这个模板，也在其中。
+        ManagedBody? Published(Dictionary<MethodRef, ReplacedTemplate> templates, HashSet<MethodRef> fresh, MethodRef method, HashSet<MethodDef> open)
+        {
+            if (!open.Add(method.Method) || !definitions.TryGetValue(method.Method, out var definition) || Template(definition, method, types) is not { } body) return null;
+            foreach (var inner in Folded(body).Distinct())
+            {
+                if (templates.TryGetValue(inner, out var known))
+                {
+                    if (known.Published is null) return null;
+                    continue;
+                }
+                if (Published(templates, fresh, inner, open) is not { } nested) return null;
+                templates.Add(inner, new(nested, nested));
+                fresh.Add(inner);
+            }
+            published.Add(body);
+            return body;
+        }
     }
+
+    /// <summary>方法体里折回的调用与构造；访问器的读写就是字段的读写，不展开。</summary>
+    private static IEnumerable<MethodRef> Folded(ManagedBody body) => body.Blocks.SelectMany(b => b.Statements).OfType<ManagedCall>().Where(c => c.Inlined).Select(c => c.Invocation.Method)
+        .Concat(DependencyClosure.Values(body).Select(v => v switch { NewObjectValue { Transparent: true } created => created.Constructor, StaticCallValue { Inlined: true } call => call.Method, _ => null }).OfType<MethodRef>());
 
     /// <summary>
     /// 受约束调用的约束是封闭的值类型、并由它自己实现目标方法时，就是对实现方法的直接调用，不装箱也不判空（ECMA-335 III.2.1）。
@@ -106,12 +131,12 @@ internal sealed class InlinePublication(ManagedTypes types, Func<ManagedBody, Ma
 
     /// <summary>
     /// 发布的定义按 method 的实参代入，作重证的模板。代入后的方法体须完整表示写出的代码，否则为 null：
-    /// 体内折回的调用执行的是另一个发布的定义，没有在这组实参上核对过；对类型形参的类型测试与转换写出时带一次拆箱，
+    /// 有类型实参时，体内折回的调用执行的是另一个发布的定义，没有在这组实参上核对过；对类型形参的类型测试与转换写出时带一次拆箱，
     /// 代入值类型后拆箱会抛出或把零值当成不匹配，方法体里看不到。
     /// </summary>
     internal static ManagedBody? Template(ManagedBody definition, MethodRef method, ManagedTypes types)
     {
-        if (DependencyClosure.Instances(definition).Any()) return null;
+        if (method.TypeArguments.Count + method.MethodArguments.Count > 0 && DependencyClosure.Instances(definition).Any()) return null;
         var body = TypeConditions.Specialize(ManagedTypeMap.Instantiate(definition, method, types), types);
         return DependencyClosure.Values(body).Any(v => v is IsInstValue { BoxedType: null, Target: var tested } && !ManagedTypes.IsReferenceType(tested)
             || v is CheckedCastValue { Target: var cast } && !ManagedTypes.IsReferenceType(cast)) ? null : body;

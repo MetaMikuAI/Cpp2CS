@@ -83,6 +83,7 @@ internal static class CallFactsChecks
         GenericPublication(check);
         ConstrainedPublication(check);
         TemplateReplacement(check);
+        NestedReplacement(check);
         TemplateSubstitution(check);
     }
 
@@ -151,6 +152,54 @@ internal static class CallFactsChecks
         // 换用之后恢复中断：退到撤回，仍有方法体。
         var interrupted = Run(_ => published, _ => false, breaks: true);
         check.True(interrupted.Given is [{ Published: not null }, { Published: null }] && !Folded(interrupted.Final), "换用发布体后恢复中断时退到撤回，保留方法体");
+    }
+
+    /// <summary>
+    /// 发布的定义里还有折回的调用：没有类型实参时可以作模板，里面那个方法也换用它发布的定义；那个方法没有发布，或正是调用方自己时不行。
+    /// </summary>
+    private static void NestedReplacement(Assertions check)
+    {
+        foreach (var (name, inner, recursive) in new[] { ("里面的方法也发布了", true, false), ("里面的方法没有发布", false, false), ("里面调用的是调用方自己", true, true) })
+        {
+            var f = RuleCheckModel.Build(false);
+            var (caller, middle, leaf) = (MethodRef.Open(f.Callers["CallRead"]), MethodRef.Open(f.Callers["Convert"]), MethodRef.Open(f.Callers["Store"]));
+            ManagedValue[] Zeros(MethodRef method) => method.Method.Parameters.Select(p => (ManagedValue)new ConstantValue(0, p.Type, p.Name == "index" ? 32 : 64)).ToArray();
+            ManagedCall Folds(MethodRef method, ManagedBody template) => new(0, new(method, null, Zeros(method), false), null) { Inlined = true, ProofBody = template };
+            ManagedBody Leaf(int extra) => new(leaf, [new(0, [.. Enumerable.Range(0, extra).Select(i => new ManagedAssignment(1, new LocalValue(new Variable(Storage.Temp(i), 1), f.Types.Int32, 32), new ConstantValue(1, f.Types.Int32, 32))), new ManagedReturn(4, null)])]);
+            ManagedBody Middle(ulong bits, MethodRef? called, ManagedBody? template) => new(middle, [new(0, [.. called is { } target ? new[] { Folds(target, template!) } : [], new ManagedReturn(4, new ConstantValue(bits, middle.Method.ReturnType, 64))])]);
+            ManagedBody Caller(ManagedBody template) => new(caller, [new(0, [Folds(middle, template), new ManagedReturn(4, null)])]);
+
+            var emitter = new BodyEmitter(f.Skeleton, f.Types);
+            var published = Middle(2, recursive ? caller : leaf, recursive ? new(caller, [new(0, [new ManagedReturn(0, null)])]) : Leaf(1));
+            var results = new List<MethodRecoveryResult> { new(caller, 0, Caller(Middle(1, null, null)), []), new(middle, 0, published, []) };
+            if (inner) results.Add(new(leaf, 0, Leaf(1), []));
+            Dictionary<MethodRef, ReplacedTemplate>? given = null;
+            var publication = new InlinePublication(f.Types, b => b, (result, templates) =>
+            {
+                if (result.Method == caller) given = new(templates);
+                return result;
+            });
+            if (emitter.Check(results.Select(r => r.Body!), EmissionPolicy.Recovered) is { Count: > 0 } problems) throw new InvalidOperationException("用例的方法体不能写出：" + string.Join("；", problems.Values));
+            publication.Retry([.. results], emitter, [], []);
+            var usable = inner && !recursive;
+            check.Equal(usable, given?[middle].Published is not null, $"发布的定义里折回了别的方法，{name}");
+            // 两个模板同时对不上：换用外层的发布体时已经换好了里面那个，不能当成用它证过又不成立而撤回。
+            if (usable)
+            {
+                Dictionary<MethodRef, ReplacedTemplate>? both = null;
+                var pair = new InlinePublication(f.Types, b => b, (result, templates) =>
+                {
+                    if (result.Method == caller) both = new(templates);
+                    return result;
+                });
+                results[0] = results[0] with { Body = new(caller, [new(0, [Folds(middle, Middle(1, null, null)), Folds(leaf, Leaf(0)), new ManagedReturn(4, null)])]) };
+                var fresh = new BodyEmitter(f.Skeleton, f.Types);
+                if (fresh.Check(results.Select(r => r.Body!), EmissionPolicy.Recovered).Count > 0) throw new InvalidOperationException("用例的方法体不能写出");
+                pair.Retry([.. results], fresh, [], []);
+                check.True(both![middle].Published is not null && both[leaf].Published is not null, "里外两个模板同一轮换用发布体，都还没有证过");
+            }
+            if (usable) check.True(given!.TryGetValue(leaf, out var nested) && nested.Published is { Blocks: [{ Statements.Count: 2 }] }, "展开里面的调用时用它发布的定义");
+        }
     }
 
     /// <summary>对类型形参的类型测试与转换写出时带拆箱：代入值类型后方法体看不到这一步，不作模板；代入引用类型时没有差别。</summary>
