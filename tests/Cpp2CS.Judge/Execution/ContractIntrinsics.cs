@@ -2,10 +2,10 @@ namespace Cpp2CS.Judge.Execution;
 
 internal enum ContractIntrinsic
 {
-    None, RunClassConstructor, StringLength, UnsafeAs, CompareExchangeReference,
+    None, RunClassConstructor, StringLength, UnsafeMember, CompareExchangeReference,
     ReferenceOrContainsReferences, SingleToInt32Bits, DoubleToInt64Bits, Int32BitsToSingle, Int64BitsToDouble,
     AbsSingle, Abs, Sqrt, Floor, Ceiling, Truncate, Round,
-    ReferenceValue,
+    ReferenceValue, ReferenceCreate, ArrayData, StringData,
 }
 
 /// <summary>两侧只共享契约的适用范围，计算分别由 CIL 解释器和原生机器码完成。</summary>
@@ -18,11 +18,15 @@ internal static class ContractIntrinsics
         { Owner.FullName: "System.Runtime.CompilerServices.RuntimeHelpers", IsStatic: true, Name: "IsReferenceOrContainsReferences", GenericParameters.Count: 1, Parameters.Count: 0 }
             => ContractIntrinsic.ReferenceOrContainsReferences,
         { Owner.FullName: "System.String", IsStatic: false, Name: "get_Length", Parameters.Count: 0 } => ContractIntrinsic.StringLength,
-        { Owner.FullName: "System.Runtime.CompilerServices.Unsafe", IsStatic: true, Name: "As", Parameters.Count: 1 } => ContractIntrinsic.UnsafeAs,
+        { Owner.FullName: "System.Runtime.CompilerServices.Unsafe" } member when UnsafeMembers.Known(member) => ContractIntrinsic.UnsafeMember,
+        // 首元素的引用。接收者为空时抛空引用，数组没有元素时仍给出它后面的地址。
+        { Owner.FullName: "System.Array", IsStatic: false, Name: "GetRawSzArrayData", Parameters.Count: 0 } => ContractIntrinsic.ArrayData,
+        { Owner.FullName: "System.String", IsStatic: false, Name: "GetRawStringData", Parameters.Count: 0 } => ContractIntrinsic.StringData,
         { Owner.FullName: "System.Threading.Interlocked", IsStatic: true, Name: "CompareExchange", GenericParameters.Count: 1, Parameters.Count: 3 }
             when callee.MethodArguments is [var type] && types.Kind(type) == TypeKind.Reference => ContractIntrinsic.CompareExchangeReference,
         // 编译器内建：库里的方法体只抛 NotSupportedException，编译时直接换成取出里面的引用。
         { Owner: { Namespace: "System", Name: "ByReference`1" or "ByReference" }, IsStatic: false, Name: "get_Value", Parameters.Count: 0 } => ContractIntrinsic.ReferenceValue,
+        { Owner: { Namespace: "System", Name: "ByReference`1" or "ByReference" }, IsStatic: false, Name: ".ctor", Parameters: [{ Type: ByRefRef }] } => ContractIntrinsic.ReferenceCreate,
         { Owner.FullName: "System.BitConverter", IsStatic: true, Parameters.Count: 1 } conversion => conversion.Name switch
         {
             "SingleToInt32Bits" => ContractIntrinsic.SingleToInt32Bits,

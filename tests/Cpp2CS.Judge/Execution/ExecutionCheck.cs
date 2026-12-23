@@ -258,7 +258,7 @@ internal static partial class ExecutionCheck
         options.SkipWhile(o => o != name).Skip(1).FirstOrDefault();
 
     /// <summary>Reason：不可检查时的主要原因（用例最多的一类，去掉具体类型与方法名以便汇总）。</summary>
-    private sealed record Outcome(
+    internal sealed record Outcome(
         ExecutionVerdict Verdict,
         int Matches,
         int TotalCases,
@@ -285,7 +285,7 @@ internal static partial class ExecutionCheck
         }
     }
 
-    private static Outcome Check(MethodRef tested, MethodDefinition definition, CecilModel cecil, CilInterpreter interpreter, NativeMachine machine, WorldIndex index, bool verbose, int caseCount = Cases, int maxExtraCases = DefaultMaxExtraCases, ulong? nativeEntry = null, ExecutionBudget? budget = null)
+    internal static Outcome Check(MethodRef tested, MethodDefinition definition, CecilModel cecil, CilInterpreter interpreter, NativeMachine machine, WorldIndex index, bool verbose, int caseCount = Cases, int maxExtraCases = DefaultMaxExtraCases, ulong? nativeEntry = null, ExecutionBudget? budget = null)
     {
         budget ??= new();
         cecil.Context = tested;
@@ -481,6 +481,7 @@ internal static partial class ExecutionCheck
     {
         var constants = new SortedSet<ulong>();
         var types = new List<TypeRef>();
+        var boxed = new List<TypeRef>();
         foreach (var instruction in method.Body.Instructions)
         {
             long? constant = instruction.OpCode.Code switch
@@ -502,10 +503,11 @@ internal static partial class ExecutionCheck
                     _ => null,
                 };
                 if (type is not null && !types.Contains(type)) types.Add(type);
+                if (instruction is { OpCode.Code: Code.Unbox_Any, Operand: Mono.Cecil.TypeReference target } && cecil.Type(target) is DefinitionRef { Definition.IsValueType: true } value && !boxed.Contains(value)) boxed.Add(value);
             }
             catch (Unsupported) { }
         }
-        return new Hints(constants.ToArray(), types);
+        return new Hints(constants.ToArray(), types) { Boxed = boxed };
     }
 
     /// <summary>按 ABI 合成实参：this 为声明类型（或其具体子类）的对象，值类型的 this 为指向数据的指针；其余参数按类型取值。</summary>
