@@ -978,6 +978,8 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                 return ReadValue(side, Types.Int32, NotNull(values[0]) + RuntimeLayout.StringLength);
             case ContractIntrinsic.UnsafeAs:
                 return values[0];
+            case ContractIntrinsic.ReferenceValue:
+                return ReadValue(side, callee.Concrete(callee.Method.ReturnType), values[0].Bits);
             case ContractIntrinsic.SingleToInt32Bits:
                 return StackValue.I4(BitConverter.SingleToInt32Bits(values[0].Float));
             case ContractIntrinsic.DoubleToInt64Bits:

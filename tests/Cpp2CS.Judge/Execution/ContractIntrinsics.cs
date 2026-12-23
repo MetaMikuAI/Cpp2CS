@@ -5,6 +5,7 @@ internal enum ContractIntrinsic
     None, RunClassConstructor, StringLength, UnsafeAs, CompareExchangeReference,
     ReferenceOrContainsReferences, SingleToInt32Bits, DoubleToInt64Bits, Int32BitsToSingle, Int64BitsToDouble,
     AbsSingle, Abs, Sqrt, Floor, Ceiling, Truncate, Round,
+    ReferenceValue,
 }
 
 /// <summary>两侧只共享契约的适用范围，计算分别由 CIL 解释器和原生机器码完成。</summary>
@@ -20,6 +21,8 @@ internal static class ContractIntrinsics
         { Owner.FullName: "System.Runtime.CompilerServices.Unsafe", IsStatic: true, Name: "As", Parameters.Count: 1 } => ContractIntrinsic.UnsafeAs,
         { Owner.FullName: "System.Threading.Interlocked", IsStatic: true, Name: "CompareExchange", GenericParameters.Count: 1, Parameters.Count: 3 }
             when callee.MethodArguments is [var type] && types.Kind(type) == TypeKind.Reference => ContractIntrinsic.CompareExchangeReference,
+        // 编译器内建：库里的方法体只抛 NotSupportedException，编译时直接换成取出里面的引用。
+        { Owner: { Namespace: "System", Name: "ByReference`1" or "ByReference" }, IsStatic: false, Name: "get_Value", Parameters.Count: 0 } => ContractIntrinsic.ReferenceValue,
         { Owner.FullName: "System.BitConverter", IsStatic: true, Parameters.Count: 1 } conversion => conversion.Name switch
         {
             "SingleToInt32Bits" => ContractIntrinsic.SingleToInt32Bits,
