@@ -1,0 +1,44 @@
+using System.Reflection;
+using Cpp2CS.Idioms;
+using Cpp2CS.Ir;
+using Cpp2CS.Machine.Flow;
+using Cpp2CS.Model;
+
+namespace Cpp2CS.Tests;
+
+/// <summary>两条路径各分配一个对象、合流后共用一次构造：分配移到构造处，条件是途中没有分配看得到的操作。</summary>
+internal static class MergedAllocationChecks
+{
+    public static void Run(Assertions check)
+    {
+        const ulong entry = 0x5000;
+        var f = new FoldedCallChecks.Fixture();
+        var owner = f.AddType("Types.dll", "Node", TypeAttributes.Public);
+        var constructor = f.AddMethod(owner, ".ctor", MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, f.Void, 0x06000001, f.Param("kind", f.Int32));
+        var facts = f.BuildFacts(new() { [entry] = [new(constructor, [], [])] });
+        var type = new DefinitionRef(owner, []);
+        var (left, right, merged) = (new Variable(Storage.Gpr(0), 1), new Variable(Storage.Gpr(0), 2), new Variable(Storage.Gpr(0), 3));
+        var argument = new Variable(Storage.Gpr(1), 0);
+
+        bool Moved(Stmt between, bool handled = false)
+        {
+            Call Allocate(ulong address, Variable into) => new(address, CallKind.Direct, Expr.C(0, 64)) { Op = new(OpKind.NewObject, type), Arguments = [new Symbol(SymbolKind.Class, type)], Results = [into.Storage], Defines = [into] };
+            Block[] blocks =
+            [
+                new(0) { End = 0x10, Statements = [new Branch(0, new Compare(Cond.Ne, new Use(argument, 64), Expr.C(0, 64)), 0x10, 0x20)] },
+                new(0x10) { End = 0x20, Statements = [Allocate(0x10, left), new Jump(0x14, 0x30)] },
+                new(0x20) { End = 0x30, Statements = [Allocate(0x20, right)] },
+                new(0x30) { End = 0x40, Statements = [new Phi(0x30, merged, [left, right]), between, new Call(0x38, CallKind.Direct, Expr.C(entry, 64)) { Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [new Use(merged, 64), new Use(argument, 64)] }, new Return(0x3c)] },
+                new(0x40) { End = 0x44, IsLandingPad = true, Statements = [new Return(0x40)] },
+            ];
+            foreach (var (from, to) in new[] { (0, 1), (0, 2), (1, 3), (2, 3) }) MachineFunction.AddEdge(blocks[from], blocks[to]);
+            if (handled) foreach (var block in blocks[1..4]) MachineFunction.AttachHandler(block, blocks[4]);
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x44, CodeRegion.Managed, default), Blocks = [.. blocks] };
+            return MergedAllocationNormalizer.Run(function, facts) && blocks[3].Statements.OfType<Call>().Select(c => c.Op?.Kind).SequenceEqual([OpKind.NewObject, null]);
+        }
+        var stored = new Store(0x34, new FrameAddress(-0x60), Expr.C(0, 64));
+        check.True(Moved(stored), "构造之前写传出实参槽，分配看不到它，照常移到构造处");
+        check.True(!Moved(stored, handled: true), "反例：有处理块时，分配抛出异常之后处理块可能读到那个槽");
+        check.True(!Moved(new Store(0x34, new Use(argument, 64), Expr.C(0, 64))) && !Moved(new Store(0x34, new FrameAddress(-0x60), new Load(new Use(argument, 64), 64))), "反例：写别处的内存、或写入的值读自内存时，不能越过它移动分配");
+    }
+}
