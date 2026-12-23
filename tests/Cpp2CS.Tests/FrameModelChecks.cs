@@ -2,6 +2,7 @@ using Cpp2CS.Contracts;
 using Cpp2CS.Facts;
 using Cpp2CS.Ir;
 using Cpp2CS.Machine.Flow;
+using Cpp2CS.Machine.Ssa;
 using Cpp2CS.Machine.Storage;
 
 namespace Cpp2CS.Tests;
@@ -219,7 +220,7 @@ internal static class FrameModelChecks
             return Model(new Effects(_ => ArgumentUse.None, 0),
                 [.. others, .. pushed ? [new Store(1, new FrameAddress(-64), new Use(Temp(24), 64))] : Array.Empty<Stmt>(), step ?? new Store(2, new FrameAddress(count), Expr.C(1, 32)), new Store(4, new FrameAddress(pointer), new FrameAddress(8)),
                  new Define(8, depth, new Load(new FrameAddress(count), counter)),
-                 new Define(12, taken, new Load(new Binary(BinOp.Add, new FrameAddress(-64 + shift), new Binary(BinOp.Mul, index, Expr.C((ulong)(stride == 0 ? element / 8 : stride), 64), 64), 64), element))]);
+                 new Define(12, taken, new Load(new Binary(BinOp.Add, new FrameAddress(-64 + shift), CanonicalForm.Of(new Binary(BinOp.Mul, index, Expr.C((ulong)(stride == 0 ? element / 8 : stride), 64), 64)), 64), element))]);
         }
         check.True(!Top().Escaped(8, 8) && Top().Unobserved(-48, 8), "下标取自紧跟在数组之后的计数时，读取止于计数，读不到上方的闭包");
         check.True(Top().UnobservedOutside([], -48, 8) && !Top(own: false).UnobservedOutside([], -48, 8), "按区域判断有没有别处读取时用同一个上界");

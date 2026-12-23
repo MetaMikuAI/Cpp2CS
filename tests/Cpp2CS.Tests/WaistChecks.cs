@@ -1,6 +1,9 @@
 using Cpp2CS.Contracts;
 using Cpp2CS.Front.X64;
 using Cpp2CS.Ir;
+using Cpp2CS.Machine.Arm64;
+using Cpp2CS.Machine.Flow;
+using Cpp2CS.Machine.Ssa;
 using Cpp2CS.Model;
 
 namespace Cpp2CS.Tests;
@@ -11,6 +14,95 @@ internal static class WaistChecks
     public static void Run(Assertions check)
     {
         Imports(check);
+        Multiples(check);
+        Constants(check);
+    }
+
+    /// <summary>同一个值的倍数只写一次：比例寻址、移位、移位加、乘法与乘加，写成同一个式子。</summary>
+    private static void Multiples(Assertions check)
+    {
+        Same(check, "八倍下标", "488b44f710", [0x8b010c08, 0xf9400900], "[((arg0 Add (arg1 Shl 0x3)) Add 0x10)]:64");
+        // 元素大小 24：x64 先乘三再乘八，arm64 用乘加，也可以先移位加再移位加。
+        Same(check, "二十四倍下标", "488d0476488b44c720", [0x52800308, 0x9b080028, 0xf9401100], "[((arg0 Add (arg1 Mul 0x18)) Add 0x20)]:64");
+        Same(check, "二十四倍下标，两次移位加", "488d0476488b44c720", [0x8b010428, 0x8b080c08, 0xf9401100], "[((arg0 Add (arg1 Mul 0x18)) Add 0x20)]:64");
+        Same(check, "乘五", "488d04bf", [0x8b000800], "(arg0 Mul 0x5)");
+        Same(check, "乘七写成移位减", "4889f848c1e0034829f8", [0xd37df008, 0xcb000100], "(arg0 Mul 0x7)");
+        Same(check, "乘八", "486bc708", [0xd37df000], "(arg0 Shl 0x3)");
+        Same(check, "乘二十四", "486bc718", [0x8b000408, 0xd37df100], "(arg0 Mul 0x18)");
+
+        var (x, y) = (new Use(new(Storage.Gpr(1), 0), 64), new Use(new(Storage.Gpr(2), 0), 64));
+        Expr Op(BinOp op, Expr left, Expr right) => new Binary(op, left, right, 64);
+        Expr K(ulong value) => Expr.C(value, 64);
+        void Written(string name, Expr expected, Expr from) => check.Equal(expected, CanonicalForm.Of(from), $"倍数的写法：{name}");
+        Written("常量在左边", Op(BinOp.Shl, x, K(4)), Op(BinOp.Mul, K(16), x));
+        Written("两次移位合成一次", Op(BinOp.Shl, x, K(5)), Op(BinOp.Shl, Op(BinOp.Shl, x, K(2)), K(3)));
+        Written("相减抵消", K(0), Op(BinOp.Sub, Op(BinOp.Mul, x, K(2)), Op(BinOp.Shl, x, K(1))));
+        Written("移出全部的位", K(0), Op(BinOp.Mul, Op(BinOp.Shl, x, K(63)), K(2)));
+        var different = Op(BinOp.Add, x, Op(BinOp.Shl, y, K(1)));
+        Written("反例：两个不同的值不合并", different, different);
+        var load = new Load(x, 64);
+        Written("反例：两次读取内存不当成同一个值", Op(BinOp.Add, load, Op(BinOp.Shl, load, K(1))), Op(BinOp.Add, load, Op(BinOp.Mul, load, K(2))));
+        var narrow = Op(BinOp.Shl, new Ir.Convert(ConvKind.ZeroExtend, new Binary(BinOp.Mul, new Use(new(Storage.Gpr(1), 0), 32), Expr.C(3, 32), 32), 64), K(3));
+        Written("反例：扩展前后的倍数不合并，窄的一边会溢出", narrow, narrow);
+        Written("反例：移位的位数不是常量", Op(BinOp.Shl, x, y), Op(BinOp.Shl, x, y));
+        var wide = new Binary(BinOp.Mul, new Use(new(Storage.Vec(1), 0), 128), Expr.C(2, 128), 128);
+        Written("反例：向量不当作整数", wide, wide);
+    }
+
+    /// <summary>装入常量：写 32 位寄存器会清零高位，这个扩展当场算完。</summary>
+    private static void Constants(Assertions check)
+    {
+        Same(check, "装入常量", "b806000000", [0x528000c0], "0x6");
+        check.Equal(Expr.C(ulong.MaxValue, 64), CanonicalForm.Of(new Ir.Convert(ConvKind.SignExtend, Expr.C(0xffffffff, 32), 64)), "装入常量：符号扩展");
+        var bits = new Ir.Convert(ConvKind.UIntToFloat, Expr.C(6, 32), 64);
+        check.Equal<Expr>(bits, CanonicalForm.Of(bits), "装入常量反例：整数转浮点不是换写法");
+    }
+
+    // ---- 两个前端 ----
+
+    /// <summary>同一件事的 x64 与 arm64 机器码，提升之后返回值的式子相同，并且都合规。</summary>
+    private static void Same(Assertions check, string name, string x64, uint[] arm64, string expected)
+    {
+        var (left, right) = (Lifted(x64), Lifted(arm64));
+        check.Equal(expected, Shape(left, X64Machine.CreateSysVConvention()), $"腰上的写法（x64）：{name}");
+        check.Equal(expected, Shape(right, Arm64Machine.CreateConvention()), $"腰上的写法（arm64）：{name}");
+        foreach (var (platform, function) in new[] { ("x64", left), ("arm64", right) })
+            check.Equal("", string.Join("；", CanonicalForm.Violations(function)), $"腰上不变量（{platform}）：{name}");
+    }
+
+    private static MachineFunction Lifted(string code)
+    {
+        var bytes = System.Convert.FromHexString(code);
+        var statements = new List<Stmt>();
+        for (var at = 0; at < bytes.Length;) at += X64Lifter.Lift((ulong)at, bytes.AsSpan(at), statements);
+        return Lowered(statements, X64Machine.CreateSysVConvention());
+    }
+
+    private static MachineFunction Lifted(uint[] words)
+    {
+        var statements = new List<Stmt>();
+        for (var i = 0; i < words.Length; i++) Arm64Lifter.Lift((ulong)i * 4, words[i], statements);
+        return Lowered(statements, Arm64Machine.CreateConvention());
+    }
+
+    /// <summary>直线代码：接上返回，建成 SSA 并清理。返回值是整数结果寄存器。</summary>
+    private static MachineFunction Lowered(List<Stmt> statements, CallingConvention convention)
+    {
+        var block = new Block(0) { Statements = [.. statements, new Return(0x100)] };
+        var function = new MachineFunction { Entry = 0, Range = new(0, 0x104, CodeRegion.Managed, default), Blocks = [block] };
+        var errors = Lowering.Registers(function, convention, new ConservativeCallModel(convention), new Read(convention.IntegerResults[0], 64));
+        return errors.Count == 0 ? function : throw new InvalidOperationException(string.Join("；", errors));
+    }
+
+    /// <summary>返回值的式子：代入各处定义，入口寄存器写成第几个实参。</summary>
+    private static string Shape(MachineFunction function, CallingConvention convention)
+    {
+        var statements = function.Blocks[0].Statements;
+        var definitions = statements.OfType<Define>().ToDictionary(d => d.Target);
+        Expr Expand(Expr e) => ExprMap.Map(e, x => x is Use use && definitions.TryGetValue(use.Variable, out var d) && use.Width == d.Target.Width ? Expand(d.Value) : null);
+        var text = CanonicalForm.Of(Expand(statements.OfType<Return>().Single().Value!)).ToString()!;
+        for (var i = 0; i < convention.IntegerArguments.Length; i++) text = text.Replace($"in_{convention.IntegerArguments[i]}", $"arg{i}");
+        return text;
     }
 
     /// <summary>有 C 原型的导入都有寄存器签名：结束 catch 不读也不写寄存器，否则它看起来有结果，清理时删不掉。</summary>

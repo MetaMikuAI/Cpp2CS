@@ -105,14 +105,11 @@ internal static class ConstantDivisionNormalizer
     /// <summary>n*c-(n/d)*(c*d) 按模 2^64 等于 (n%d)*c：截断除法下 n-(n/d)*d 即余数，有符号与无符号相同。</summary>
     private static Expr? Remainder(Binary sub, Func<Expr, Expr> resolve)
     {
-        if (resolve(sub.Right) is not Binary { Op: BinOp.Mul, Width: 64 } product) return null;
-        var (quotient, scaled) = resolve(product.Right) is Const right ? (resolve(product.Left), right)
-            : resolve(product.Left) is Const left ? (resolve(product.Right), left) : (null, null);
-        if (quotient is not Binary { Op: BinOp.UDiv or BinOp.SDiv, Width: 64, Right: Const divisor } division || scaled is null) return null;
+        if (resolve(sub.Right) is not Binary { Op: BinOp.Mul, Width: 64, Right: var by } product || resolve(by) is not Const scaled
+            || resolve(product.Left) is not Binary { Op: BinOp.UDiv or BinOp.SDiv, Width: 64, Right: Const divisor } division) return null;
         var (dividend, factor) = resolve(sub.Left) switch
         {
             Binary { Op: BinOp.Mul, Right: Const c } m => (m.Left, c.Value),
-            Binary { Op: BinOp.Mul, Left: Const c } m => (m.Right, c.Value),
             Binary { Op: BinOp.Shl, Right: Const { Value: < 64 } c } m => (m.Left, 1UL << (int)c.Value),
             var plain => (plain, 1UL),
         };
