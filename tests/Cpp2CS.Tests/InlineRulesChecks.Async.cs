@@ -403,6 +403,94 @@ internal static partial class InlineRulesChecks
         Case("静态方法，原代码没有初始化", false, isValue: false, isStatic: true);
         Case("静态方法，原代码先初始化过", true, isValue: false, isStatic: true, initialized: true);
         Case("有返回值的静态方法，原代码没有初始化", false, isValue: false, isStatic: true, result: true);
+
+        // 下降时，紧随其后、自己会触发的操作吸收了原代码的初始化检查：按区域里第一个有副作用的操作判断。
+        void Absorbed(string name, bool expected, Func<Env, DefinitionRef, ManagedValue, ManagedValue?, bool, ManagedStatement[]> statements)
+        {
+            var e = CreateEnv();
+            var token = e.AddType(e.Core, "Core", "Token", TypeAttributes.Public | TypeAttributes.BeforeFieldInit | TypeAttributes.Sealed, isValue: true);
+            var tokenRef = Env.Ref(token);
+            e.Layouts.Struct(token, tokenRef, (e.AddField(token, "id", FieldAttributes.Private, e.Int32), e.Int32, 4, 0));
+            e.AddField(token, "shared", FieldAttributes.Private | FieldAttributes.Static, e.Int32);
+            e.AddMethod(token, ".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.RTSpecialName, e.Void);
+            e.AddMethod(token, "Hidden", MethodAttributes.Private, e.Void);
+            var other = e.AddType(e.Core, "Core", "Helper", TypeAttributes.Public | TypeAttributes.Class);
+            e.AddMethod(other, "Log", MethodAttributes.Public | MethodAttributes.Static, e.Void);
+            e.AddMethod(other, "Secret", MethodAttributes.Private | MethodAttributes.Static, e.Void);
+            e.AddField(other, "Count", FieldAttributes.Public | FieldAttributes.Static, e.Int32);
+            var use = e.AddMethod(token, "Use", MethodAttributes.Public, e.Void);
+            var caller = e.AddMethod(e.AddType(e.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class), "Run", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("t", new ByRefRef(tokenRef)));
+            var folded = Fold(e, caller, Body(Env.Ref(caller), statements(e, tokenRef, new ArgumentValue(0, new ByRefRef(tokenRef), 64), Env.Local(1, e.Int32), true)),
+                (Env.Ref(use), Body(Env.Ref(use), statements(e, tokenRef, new ArgumentValue(-1, new ByRefRef(tokenRef), 64), Env.Local(1, e.Int32), false))));
+            check.Equal(expected, CallTo(folded, use) is not null, "折回的调用触发类初始化：" + name);
+        }
+        static MethodRef Named(DefinitionRef type, string name) => Env.Ref(type.Definition.Methods.Single(m => m.Name == name));
+        static DefinitionRef Helper(Env e) => Env.Ref(e.AllTypes.Single(t => t.Name == "Helper"));
+        static StaticFieldValue Static(Env e, DefinitionRef type, string name, bool pending) =>
+            new(Env.Ref(type.Definition.Fields.Single(f => f.Name == name)), e.Int32, 32) { Pending = pending ? Denied(0) : null };
+        static ManagedCall Do(ulong at, MethodRef method, ManagedValue? self = null, bool pending = false) => new(at, new ManagedInvocation(method, self, [], false), null) { Pending = pending ? Denied(at) : null };
+        // 方法体都提到接收者，写回时才取得到它。
+        static ManagedStatement Touch(Env e, ulong at, ManagedValue self, DefinitionRef type) => new ManagedStore(at, new IndirectValue(self, type), new ComposedValue(type, []));
+        Absorbed("第一个操作读声明类型自己的静态字段", true, (e, type, self, local, pending) =>
+            [new ManagedAssignment(1, (LocalValue)local!, Static(e, type, "shared", pending)), Touch(e, 2, self, type), new ManagedStore(3, Static(e, Helper(e), "Count", false), local!), new ManagedReturn(4, null)]);
+        Absorbed("第一个操作写声明类型自己的静态字段", true, (e, type, self, _, pending) =>
+            [new ManagedStore(1, Static(e, type, "shared", pending), new ConstantValue(1, e.Int32, 32)), Touch(e, 2, self, type), new ManagedReturn(4, null)]);
+        Absorbed("第一个操作调用声明类型的私有实例方法", true, (e, type, self, _, pending) =>
+            [Do(1, Named(type, "Hidden"), self, pending), Touch(e, 2, self, type), new ManagedReturn(4, null)]);
+        Absorbed("先有别的调用，之后才读静态字段", false, (e, type, self, local, pending) =>
+            [Do(1, Named(Helper(e), "Log")), new ManagedAssignment(2, (LocalValue)local!, Static(e, type, "shared", pending)), Touch(e, 3, self, type), new ManagedStore(4, Static(e, Helper(e), "Count", false), local!), new ManagedReturn(5, null)]);
+        Absorbed("先写过别的存储，之后才读静态字段", false, (e, type, self, local, pending) =>
+            [Touch(e, 1, self, type), new ManagedAssignment(2, (LocalValue)local!, Static(e, type, "shared", pending)), new ManagedStore(4, Static(e, Helper(e), "Count", false), local!), new ManagedReturn(5, null)]);
+        Absorbed("静态字段在中间初始化，待证的调用在它后面", false, (e, type, self, local, pending) =>
+            [Do(1, Named(Helper(e), "Log")), new ManagedAssignment(2, (LocalValue)local!, Static(e, type, "shared", false) with { Pending = null }), Do(3, Named(Helper(e), "Secret"), null, pending), Touch(e, 4, self, type), new ManagedStore(5, Static(e, Helper(e), "Count", false), local!), new ManagedReturn(6, null)]);
+        First_EffectInitializes(check);
+    }
+
+    /// <summary>每条路径上第一个有副作用的操作是否自己触发某个类型的初始化。</summary>
+    private static void First_EffectInitializes(Assertions check)
+    {
+        var e = CreateEnv();
+        var token = e.AddType(e.Core, "Core", "Token", TypeAttributes.Public | TypeAttributes.BeforeFieldInit | TypeAttributes.Sealed, isValue: true);
+        var other = e.AddType(e.Core, "Core", "Other", TypeAttributes.Public | TypeAttributes.BeforeFieldInit | TypeAttributes.Class);
+        var twin = e.AddType(e.Core, "Core", "Twin", TypeAttributes.Public | TypeAttributes.BeforeFieldInit | TypeAttributes.Sealed, isValue: true);
+        e.Layouts.Struct(twin, Env.Ref(twin), (e.AddField(twin, "id", FieldAttributes.Private, e.Int32), e.Int32, 4, 0));
+        foreach (var type in new[] { token, other, twin }) e.AddMethod(type, ".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.RTSpecialName, e.Void);
+        e.Layouts.Struct(token, Env.Ref(token), (e.AddField(token, "id", FieldAttributes.Private, e.Int32), e.Int32, 4, 0));
+        StaticFieldValue Static(TypeDef owner) => new(Env.Ref(owner.Fields.FirstOrDefault(f => f.IsStatic) ?? e.AddField(owner, "shared", FieldAttributes.Public | FieldAttributes.Static, e.Int32)), e.Int32, 32);
+        var ask = e.AddMethod(other, "Ask", MethodAttributes.Public, e.Int32);
+        var asked = e.AddMethod(token, "Ask", MethodAttributes.Public, e.Int32);
+        var (local, flag) = (Env.Local(1, e.Int32), Env.Local(2, e.Bool));
+        var obj = Env.Ref(e.Obj);
+        var place = new ArgumentValue(0, new ByRefRef(e.Int32), 64);
+        var caller = e.AddMethod(e.AddType(e.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class), "Run", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("p", new ByRefRef(e.Int32)));
+        void Case(string name, bool expected, ManagedStatement[][] blocks, params TypeDef[] initialized)
+        {
+            var body = new ManagedBody(Env.Ref(caller), [.. blocks.Select((b, i) => new ManagedBlock((ulong)i * 0x10, b))]);
+            check.Equal(expected, Cpp2CS.Recovery.Inlining.Program.Compile(body, e.Types).InitializesFirst(0, 0, Env.Ref(token), initialized.Select(Env.Ref).ToHashSet()), "第一个有副作用的操作：" + name);
+        }
+        ManagedAssignment Set(ManagedValue value) => new(1, local, value);
+        ManagedStatement To(int block) => new ManagedJump(8, new((ulong)block * 0x10, []));
+        var end = new ManagedReturn(9, null);
+        Case("读静态字段", true, [[Set(Static(token)), end]]);
+        Case("取静态字段的地址", true, [[new ManagedAssignment(1, Env.Local(3, new ByRefRef(e.Int32)), new AddressValue(Static(token))), end]]);
+        Case("读别的内存、改局部之后", true, [[Set(new IndirectValue(place, e.Int32, 32)), Set(Static(token)), end]]);
+        Case("改局部结构体的字段之后", true, [[new ManagedStore(1, new FieldValue(Env.Local(5, Env.Ref(token)), Env.Ref(token.Fields.First(f => !f.IsStatic)), e.Int32, 32), new ConstantValue(1, e.Int32, 32)), Set(Static(token)), end]]);
+        Case("调用另一个值类型的实例方法", false, [[new ManagedCall(1, new ManagedInvocation(Env.Ref(e.AddMethod(twin, "Ask", MethodAttributes.Public, e.Int32)), new AddressValue(Env.Local(6, Env.Ref(twin))), [], false), local), Set(Static(token)), end]]);
+        Case("装箱", true, [[new ManagedAssignment(1, Env.Local(4, obj), new BoxValue(new ComposedValue(Env.Ref(token), []), Env.Ref(token), obj)), end]]);
+        Case("装箱别的类型", false, [[new ManagedAssignment(1, Env.Local(4, obj), new BoxValue(local, e.Int32, obj)), Set(Static(token)), end]]);
+        Case("表达式里调用它的实例方法", true, [[new ManagedCall(1, new ManagedInvocation(Env.Ref(asked), new AddressValue(Env.Local(5, Env.Ref(token))), [], false), local), end]]);
+        Case("调用别的类型的方法", false, [[new ManagedCall(1, new ManagedInvocation(Env.Ref(ask), new ConstantValue(0, Env.Ref(other), 64), [], false), local), Set(Static(token)), end]]);
+        Case("先读别的类型的静态字段", false, [[Set(Static(other)), Set(Static(token)), end]]);
+        Case("别的类型已经初始化过", true, [[Set(Static(other)), Set(Static(token)), end]], other);
+        Case("之前有可能抛出的检查", false, [[new ManagedCheck(0, new ComparisonValue(Cond.Eq, local, new ConstantValue(0, e.Int32, 32), e.Bool), Env.Ref(e.NreCtor)), Set(Static(token)), end]]);
+        Case("之前写过内存", false, [[new ManagedStore(0, new IndirectValue(place, e.Int32, 32), new ConstantValue(1, e.Int32, 32)), Set(Static(token)), end]]);
+        Case("没有触发就返回", false, [[Set(new ConstantValue(1, e.Int32, 32)), end]]);
+        var branch = new ManagedBranch(2, flag, new(0x10, []), new(0x20, []));
+        Case("两条分支都触发", true, [[branch], [Set(Static(token)), end], [Set(Static(token)), end]]);
+        Case("只有一条分支触发", false, [[branch], [Set(Static(token)), end], [end]]);
+        Case("只有另一条分支触发", false, [[branch], [end], [Set(Static(token)), end]]);
+        Case("跳转之后触发", true, [[To(1)], [Set(Static(token)), end]]);
+        Case("循环之后触发", true, [[branch], [To(0)], [Set(Static(token)), end]]);
     }
 
     /// <summary>局部在区域里写好后第一次把地址交出：调用之前先写好它。</summary>

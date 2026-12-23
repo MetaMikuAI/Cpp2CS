@@ -552,10 +552,11 @@ internal sealed class InlineProof
                 ? (receiver is null ? field!.DeclaringType : null)
                 : (method.Method.IsStatic && method.DeclaringType.Equals(anchor.Call.Invocation.Method.DeclaringType) ? method.DeclaringType : null);
             var initializedTypes = facts.At(anchor.Block, anchor.Index).Initialized;
-            if ((evidence.CallFailure(method, candidateReceiver, initialized, initializedTypes) ?? evidence.InitializationFailure(method, initializedTypes)) is { } illegal) { reasons.Add((illegal, -1)); continue; }
+            if (evidence.CallFailure(method, candidateReceiver, initialized, initializedTypes) is { } illegal) { reasons.Add((illegal, -1)); continue; }
             var (nearest, distance) = ((string?)null, -1);
             var reached = -1;
-            var (starts, impossible) = (0, 0);
+            var (starts, impossible, uninitialized) = (0, 0, 0);
+            var initializes = evidence.Initializes(method);
             var calls = template.Reach(Template);
             var silent = template.Silent(Template);
             foreach (var (block, index, covered) in Starts(program, anchor.Block, anchor.Index, template.EventBound, s => Possible(s, calls)))
@@ -565,6 +566,9 @@ internal sealed class InlineProof
                 if (covered <= reached) continue;
                 // 模板一定发出事件时，调用方从起点出发的第一个事件要能对应模板的事件。
                 if (!silent && program.FirstEventsImpossible(block, index, op => Matchable(op, calls))) { impossible++; continue; }
+                // 调用会触发声明类型的初始化时，原代码从起点开始就要有这次初始化：起点处已初始化，或第一个有副作用的操作自己触发。
+                if (initializes is not null && facts.At(block, index).Initialized is var already && !already.Contains(initializes)
+                    && !program.InitializesFirst(block, index, initializes, already)) { uninitialized++; continue; }
                 if (Spent) break;
                 if (InlineTrace.For(caller.Method) && traced.Add((body, block, index)))
                 {
@@ -596,7 +600,7 @@ internal sealed class InlineProof
                 }
                 if (outcome.Progress > distance) (nearest, distance) = (outcome.Failure, outcome.Progress);
             }
-            nearest ??= starts == 0 ? "没有起点（锚点语句含模板不可能发出的调用）"
+            nearest ??= uninitialized > 0 ? $"会额外触发 {initializes} 的静态初始化" : starts == 0 ? "没有起点（锚点语句含模板不可能发出的调用）"
                 : impossible > 0 ? $"{impossible} 个起点的第一个事件都不能对应模板的事件" : null;
             reasons.Add(($"{method.Method.Owner.Name}.{method.Method.Name}：{nearest}", distance));
             if (exact) (witnessed, spent) = (witnessed + spent - used, used);

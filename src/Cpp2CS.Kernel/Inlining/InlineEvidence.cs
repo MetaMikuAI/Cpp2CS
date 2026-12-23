@@ -50,12 +50,11 @@ internal sealed class InlineEvidence(ManagedTypes types, MethodRef caller, Func<
     }
 
     /// <summary>
-    /// 值类型的实例方法在调用点触发声明类型的类初始化，不看 beforefieldinit。原生代码内联的若是这个调用，之前应当有这次初始化；
-    /// 没有时内联的是别的方法（如嵌套的包装类型直接读字段的那一个），写成这个调用会多出一次。不成立时为原因。
+    /// 值类型的实例方法在调用点触发初始化的类型；不触发时为 null。原生代码内联的若是这个调用，区域开始时应当有这次初始化；
+    /// 没有时内联的是别的方法（如嵌套的包装类型直接读字段的那一个），写成这个调用会多出一次。
     /// </summary>
-    public string? InitializationFailure(MethodRef method, IReadOnlySet<DefinitionRef> initializedTypes) =>
-        method.Method is { IsStatic: false, Owner.IsValueType: true } && ClassInitialization.TriggersOnCall(method, caller)
-        && !(method.DeclaringType is DefinitionRef owner && initializedTypes.Contains(owner)) ? $"{method.Method.Name} 会额外触发 {method.DeclaringType} 的静态初始化" : null;
+    public DefinitionRef? Initializes(MethodRef method) =>
+        method.Method is { IsStatic: false, Owner.IsValueType: true } && ClassInitialization.TriggersOnCall(method, caller) ? method.DeclaringType as DefinitionRef : null;
 
     /// <summary>
     /// 访问 field 的候选方法（已代入类型实参），依次来自：字段所在类型及其嵌套类型；接收者到所在类型的基类链上的类型及其嵌套类型

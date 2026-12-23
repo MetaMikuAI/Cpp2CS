@@ -504,6 +504,55 @@ internal sealed class Program
         return true;
     }
 
+    /// <summary>
+    /// 从 (block, index) 出发的每条路径上，第一个有副作用的操作自己触发 owner 的类初始化（<see cref="ClassInitialization"/>）：
+    /// 下降时这样的操作吸收了原代码在它之前的初始化检查。读取没有副作用；可能抛出的检查算副作用，初始化不能移到它之前。initialized 是起点处已初始化的类型。
+    /// </summary>
+    public bool InitializesFirst(ulong block, int index, DefinitionRef owner, IReadOnlySet<DefinitionRef> initialized)
+    {
+        bool Owns(TypeRef type) => TypeRefs.SameInstantiation(type, owner);
+        // 触发 owner 的初始化为真，有别的副作用为假，没有副作用为 null。
+        bool? Static(Place place) => place.Root != RootKind.Static || place.Path[0].DeclaringType is not DefinitionRef type || !ClassInitialization.TriggersOnStaticField(type) || initialized.Contains(type) ? null : Owns(type);
+        bool Calls(MethodRef method) => Owns(method.DeclaringType) && ClassInitialization.TriggersOnCall(method, Method);
+        bool? Effect(MicroOp op) => op switch
+        {
+            LoadOp load => Static(load.Place),
+            AddressOp address => Static(address.Place),
+            StoreOp { Place.Root: RootKind.Cell } => null,
+            StoreOp store => Static(store.Place) ?? false,
+            CallOp call => Calls(Target(call.Call.Invocation)),
+            ValueEventOp { Node: StaticCallValue call } => Calls(call.Method),
+            ValueEventOp { Node: BoxValue box } => Owns(box.Boxed) && ClassInitialization.TriggersOnBox(owner),
+            ValueEventOp or CheckedOp or CheckOp or ReturnOp or ThrowOp or UnsupportedOp => false,
+            _ => null,
+        };
+        var visited = new HashSet<int>();
+        var stack = new Stack<(int Unit, int Statement)>();
+        stack.Push((BlockUnits[block], index));
+        while (stack.TryPop(out var at))
+        {
+            if (at.Statement == 0 && !visited.Add(at.Unit)) continue;
+            foreach (var op in Units[at.Unit].Ops.Where(o => o.Statement >= at.Statement))
+            {
+                if (Effect(op) is { } effect)
+                {
+                    if (!effect) return false;
+                    goto next;
+                }
+                switch (op)
+                {
+                    case BranchOp branch: stack.Push((branch.Taken, 0)); stack.Push((branch.Fallthrough, 0)); goto next;
+                    case SwitchOp cases: foreach (var target in cases.Cases) stack.Push((target, 0)); goto next;
+                    case JumpOp jump: stack.Push((jump.Unit, 0)); goto next;
+                    case GotoOp go: stack.Push((BlockUnits[go.Block], 0)); goto next;
+                }
+            }
+            return false;
+        next:;
+        }
+        return true;
+    }
+
     // ---- 编译 ----
 
     public static Program Compile(ManagedBody body, ManagedTypes types)
