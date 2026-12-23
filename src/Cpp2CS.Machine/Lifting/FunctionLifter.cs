@@ -341,6 +341,12 @@ public sealed class FunctionLifter
         ResidualInputs.Mark(function);
         do Propagate.Run(function, dominators, Machine.Convention.StackPointer);
         while (FoldConstantMemory(function));
+        while (ControlFlow.Simplify(function))
+        {
+            function.Renumber();
+            dominators = Dominators.Compute(function);
+            Propagate.Run(function, dominators, Machine.Convention.StackPointer);
+        }
         CanonicalForm.DropUndefinedSpills(function, Machine.Convention);
         // 帧槽提升：不逃逸的标量栈槽成为存储单元，只对栈槽再构建一次 SSA（FrameSlotPromotion 的条件）。
         if (promoteFrameSlots && FrameSlotPromotion.Run(function, privateHome: Machine.Convention.PrivateHomeRange(Machine.Convention.StackPointer.Width / 8)) > 0)
