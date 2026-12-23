@@ -135,7 +135,7 @@ internal sealed partial class BodyBuilder
                         }
                         return null;
                     }
-                    if (location is null) { output.Add(new ManagedHole(store.Address, $"内存 写入位置 {operands[0]}", false)); holes.Add(new(store.Address, $"内存 写入位置 {operands[0]}")); return null; }
+                    if (location is null) { var reason = $"内存 写入位置{oracle.Unlocated(operands[0], store.Value.Width)}{operands[0]}"; output.Add(new ManagedHole(store.Address, reason, false)); holes.Add(new(store.Address, reason)); return null; }
                     StoreTo(location, operands[1], store.Address, output);
                     return null;
                 }
