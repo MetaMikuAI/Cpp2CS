@@ -23,9 +23,10 @@ public sealed partial class TypeOracle
     internal IEnumerable<(Call Call, CallBinding Binding)> ResolveFoldedTieBreaks(IReadOnlyList<Call> pending)
     {
         var before = pending.Select(c => (Call: c, Binding: Binding(c))).ToArray();
+        var shared = SharedSlotTypes(before);
         foreach (var (call, open) in before.OrderByDescending(b => b.Binding.Leads))
         {
-            var resolved = ResolveWithFoldedTieBreak(call);
+            var resolved = ResolveWithFoldedTieBreak(call, shared);
             if (open.Tier == "封顶" && resolved is { Method: not null, FoldedAmbiguous: false })
                 resolved = resolved with { FoldedAmbiguous = true, Tier = "封顶", Reason = "折叠候选不唯一" };
             yield return (call, resolved);
@@ -33,15 +34,54 @@ public sealed partial class TypeOracle
     }
 
     /// <summary>
+    /// 几个还没定下的调用收同一个局部的地址：各自的候选里都有的那种类型。逐个按次序选会选出互相矛盾的类型，局部就没有类型可写；
+    /// 共有几种时机器码完全相同，取次序最前的一种。
+    /// </summary>
+    private Dictionary<(LocalSpace Space, long Offset), TypeRef> SharedSlotTypes(IReadOnlyList<(Call Call, CallBinding Binding)> pending)
+    {
+        var accepted = new Dictionary<(LocalSpace, long), List<TypeRef>>();
+        var conflicting = new HashSet<(LocalSpace, long)>();
+        var uses = new Dictionary<(LocalSpace, long), int>();
+        foreach (var (call, binding) in pending)
+        {
+            if (binding is not { Method: null, SurvivingCandidates: { Count: > 0 } candidates }) continue;
+            foreach (var group in candidates.SelectMany(c => LentSlots(call, c)).GroupBy(s => s.Slot))
+            {
+                var offered = group.Select(s => s.Type).Distinct().ToArray();
+                uses[group.Key] = uses.GetValueOrDefault(group.Key) + 1;
+                if (!accepted.TryGetValue(group.Key, out var kept)) accepted.Add(group.Key, [.. offered]);
+                else if (kept.RemoveAll(t => !offered.Any(o => TypeRefs.SameInstantiation(o, t))) >= 0 && kept.Count == 0) conflicting.Add(group.Key);
+            }
+        }
+        return accepted.Where(p => uses[p.Key] > 1 && !conflicting.Contains(p.Key)).ToDictionary(p => p.Key, p => p.Value
+            .OrderBy(t => (t as DefinitionRef)?.Definition.Assembly, StringComparer.Ordinal).ThenBy(t => (t as DefinitionRef)?.Definition.Token ?? 0).First());
+    }
+
+    /// <summary>候选按地址收的各个局部，与它要求的类型。</summary>
+    private IEnumerable<((LocalSpace Space, long Offset) Slot, TypeRef Type)> LentSlots(Call call, MethodRef candidate)
+    {
+        if (Abi.Machine(candidate, out _) is not { } form) yield break;
+        foreach (var value in form.Arguments.Where(v => v.Transfer == Transfer.Reference))
+            if (call.ArgumentIndex(value.Pieces[0].Register) is >= 0 and var position && SymTable.Resolve(values.Operands(call)[1 + position]) is LocalSym local
+                && (value.Type is ByRefRef byRef ? byRef.Element : value.Index < 0 ? candidate.DeclaringType : null) is { } type) yield return ((local.Space, local.Offset), type);
+    }
+
+    /// <summary>
     /// 代码折叠多候选在收敛后按第二层次序消歧（形参贴合、程序集与 token）。
     /// 若返回值（或经定义/运算/合流到达的结果）流向本方法内另一未定折叠调用，按寄存器全宽重新过滤；
     /// 若无候选满足，调用保留缺口。只有纯别名不封顶，其余仍标记为折叠候选不唯一。
     /// </summary>
-    internal CallBinding ResolveWithFoldedTieBreak(Call call)
+    internal CallBinding ResolveWithFoldedTieBreak(Call call, IReadOnlyDictionary<(LocalSpace Space, long Offset), TypeRef>? shared = null)
     {
         var baseBinding = Binding(call);
         if (baseBinding.Method is not null) return baseBinding;
         if (baseBinding.SurvivingCandidates is not { Count: > 0 } surviving) return baseBinding;
+        // 除了程序集与 token 没有别的分先后时，先选与收同一个局部的其他调用说得到一起的。
+        if (shared is { Count: > 0 } && baseBinding.Layer2Rule == ByName && baseBinding.SurvivingIndices is { } known && known.Count == surviving.Count)
+        {
+            var order = Enumerable.Range(0, surviving.Count).OrderBy(i => LentSlots(call, surviving[i]).All(s => !shared.TryGetValue(s.Slot, out var type) || TypeRefs.SameInstantiation(type, s.Type)) ? 0 : 1).ToArray();
+            baseBinding = baseBinding with { SurvivingCandidates = surviving = order.Select(i => surviving[i]).ToArray(), SurvivingIndices = order.Select(i => known[i]).ToArray() };
+        }
 
         var pendingReads = CollectReturnReadWidths(call, pendingOnly: true);
         var rejected = new Dictionary<string, int>(baseBinding.Rejections);
@@ -179,6 +219,8 @@ public sealed partial class TypeOracle
         return anyNarrower;
     }
 
+    private const string ByName = "程序集与token";
+
     // 第二层只排序不排除：先按形参贴合（取未被支配前沿），最后按（程序集名，token，实例键）稳定排序。
     private (FoldCandidate[] Ordered, string Rule) OrderLayer2(FoldCandidate[] candidates)
     {
@@ -210,7 +252,7 @@ public sealed partial class TypeOracle
         if (ranked.Any(c => c.Content != ranked[0].Content || c.Contents.Explained != ranked[0].Contents.Explained)) steps.Add("内容");
         if (converts && ranked.Any(c => c.Conversion != ranked[0].Conversion)) steps.Add("换类型");
         if (dominated.Count > 0) steps.Add("形参贴合");
-        if (front.Count > 1) steps.Add("程序集与token");
+        if (front.Count > 1) steps.Add(ByName);
         return (ranked, string.Join(">", steps));
     }
 
@@ -627,13 +669,6 @@ public sealed partial class TypeOracle
         // 写入位置的类型能作证：由字段、签名或分配点给出，不是从用途推断的栈槽；同一段字节也没有别的解释。
         DefinitionRef? Destination(Location place) => place.Path.All(Separate) && (place.Kind != LocationKind.Local
             || place.Base is LocalSym { Space: { Element: not null } or { Kind: LocalKind.Argument } }) ? Known(place.Type, promotedCell.Size) : null;
-        bool Separate(FieldRef field)
-        {
-            if (field.Field.Owner.IsValueType) return NonOverlappingLayout(field.DeclaringType);
-            if (field.DeclaringType is not DefinitionRef owner || types.Layouts.Of(owner)?.Fields is not { } slots || slots.FirstOrDefault(s => s.Field == field.Field) is not { Field: not null } own) return true;
-            int End(TypeRef type, int offset) => offset + types.StorageBits(type) / 8;
-            return !slots.Any(s => s.Field != own.Field && s.Offset < End(own.Type, own.Offset) && own.Offset < End(s.Type, s.Offset));
-        }
         DefinitionRef? Known(TypeRef? type, int expectedSize) => type is DefinitionRef definition && types.Kind(type) == TypeKind.Struct
             && types.Size(type) == expectedSize && NonOverlappingLayout(type) ? definition : null;
 
@@ -768,6 +803,15 @@ public sealed partial class TypeOracle
                     continue;
             }
         }
+    }
+
+    /// <summary>这个字段占的字节没有别的字段共用。</summary>
+    private bool Separate(FieldRef field)
+    {
+        if (field.Field.Owner.IsValueType) return NonOverlappingLayout(field.DeclaringType);
+        if (field.DeclaringType is not DefinitionRef owner || types.Layouts.Of(owner)?.Fields is not { } slots || slots.FirstOrDefault(s => s.Field == field.Field) is not { Field: not null } own) return true;
+        int End(TypeRef type, int offset) => offset + types.StorageBits(type) / 8;
+        return !slots.Any(s => s.Field != own.Field && s.Offset < End(own.Type, own.Offset) && own.Offset < End(s.Type, s.Offset));
     }
 
     private bool NonOverlappingLayout(TypeRef type)
@@ -2427,7 +2471,9 @@ public sealed partial class TypeOracle
                     if (storeOps.Count >= 2)
                     {
                         if (Accessed(SymTable.Resolve(storeOps[0]), store.Value.Width) && !origin.Buffered) dereferenced = true;
-                        if (Low(SymTable.Resolve(storeOps[1])) is not null && Locate(storeOps[0], store.Value.Width) is { } place) Typed(SymTable.Resolve(storeOps[1]), place.Type);
+                        // 几个字段共用这些字节时，写进去的是哪一个的类型说不准。
+                        if (Low(SymTable.Resolve(storeOps[1])) is not null && Locate(storeOps[0], store.Value.Width) is { } place && place.Path.All(Separate)
+                            && (types.Kind(place.Type) != TypeKind.Struct || NonOverlappingLayout(place.Type))) Typed(SymTable.Resolve(storeOps[1]), place.Type);
                     }
                     break;
                 case Call other when !ReferenceEquals(other, originCall):
