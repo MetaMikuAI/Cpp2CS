@@ -1319,7 +1319,7 @@ internal static class ContractChecks
                     syms.Const(4, 64), 64),
                 syms.Const(0x180001000, 64), 64), 32), 64),
             syms.Const(0x180000000, 64), 64);
-        var twoLevelIdx = oracle.TableIndex(twoLevelTable);
+        var twoLevelIdx = oracle.TableIndex(twoLevelTable, new(0x180002000, 1, TwoLevel: true));
         check.True(twoLevelIdx is ConcatSym { Parts: [var innerIdx, ConstSym { Value: 0 }] }
             && ReferenceEquals(innerIdx, idxArg), "两级常量跳转表下标解包还原原始整数索引");
 
@@ -1329,9 +1329,51 @@ internal static class ContractChecks
                 syms.Binary(BinOp.Mul, syms.Convert(ConvKind.SignExtend, fieldRead, 64), syms.Const(4, 64), 64),
                 syms.Const(0x180001000, 64), 64), 32), 64),
             syms.Const(0x180000000, 64), 64);
-        var fieldIdx = oracle.TableIndex(fieldSwitch);
+        var fieldIdx = oracle.TableIndex(fieldSwitch, new(0x180001000, 4, TwoLevel: false));
         check.True(fieldIdx is OpSym { Op: { Kind: OperatorKind.Convert, Conversion: ConvKind.SignExtend }, Args: [var innerField] }
             && ReferenceEquals(innerField, fieldRead), "对象字段作跳转表索引时不误剥离为对象引用");
+
+        // 选择值按识别时的表地址与步长换算：下标的倍数并进比例、偏置并进常量偏移之后，仍是表里的第几项。
+        Sym Wide(Sym value) => syms.Convert(ConvKind.ZeroExtend, value, 64);
+        Sym Entry(Sym scaled, ulong table, int width) => syms.Read(site, 4, syms.Binary(BinOp.Add, scaled, syms.Const(table, 64), 64), width);
+        Sym Times(Sym value, ulong factor) => syms.Binary(BinOp.Mul, value, syms.Const(factor, 64), 64);
+        ulong? Chosen(Sym? selector, ulong argument) => selector is null ? null : Evaluate(selector, idxArg, argument) & 0xffffffff;
+        var even = Wide(syms.Binary(BinOp.And, idxArg, syms.Const(6, 32), 32));
+        foreach (var (width, stride) in new[] { (32, 4), (64, 8) })
+        {
+            var masked = oracle.TableIndex(Entry(Times(even, (ulong)stride), 0x180001000, width), new(0x180001000, stride, TwoLevel: false));
+            check.True(new ulong[] { 0, 2, 4, 6, 7 }.All(x => Chosen(masked, x) == (x & 6)), $"选择值恒为偶数时仍是表里的第几项（表项 {stride} 字节）");
+            var biased = oracle.TableIndex(Entry(Times(syms.Binary(BinOp.Add, Wide(idxArg), syms.Const(ulong.MaxValue, 64), 64), (ulong)stride), 0x180001000, width), new(0x180001000, stride, TwoLevel: false));
+            check.True(new ulong[] { 1, 2, 9 }.All(x => Chosen(biased, x) == x - 1), $"选择值带偏置时从第一项算起（表项 {stride} 字节）");
+            check.True(oracle.TableIndex(Entry(Times(Wide(idxArg), (ulong)stride / 2), 0x180001000, width), new(0x180001000, stride, TwoLevel: false)) is null
+                && oracle.TableIndex(Entry(Times(Wide(idxArg), (ulong)stride), 0x180001002, width), new(0x180001000, stride, TwoLevel: false)) is null, $"反例：下标的比例或表的偏移不是步长的整数倍（表项 {stride} 字节）");
+        }
+        check.True(oracle.TableIndex(Entry(syms.Binary(BinOp.Add, Times(Wide(idxArg), 4), objArg, 64), 0, 32), new(0x180001000, 4, TwoLevel: false)) is null, "反例：表的地址不是常量");
+        var pairs = oracle.TableIndex(Entry(Times(Wide(Entry(Times(even, 2), 0x180002000, 16)), 4), 0x180001000, 32), new(0x180002000, 2, TwoLevel: true));
+        check.True(new ulong[] { 0, 2, 6 }.All(x => Chosen(pairs, x) == x), "二级索引表的选择值按内层表的步长换算");
+    }
+
+    /// <summary>选择值在实参取给定值时的结果。</summary>
+    private static ulong Evaluate(Sym sym, Sym argument, ulong value)
+    {
+        sym = SymTable.Resolve(sym);
+        if (ReferenceEquals(sym, argument)) return value & Expr.Mask(argument.Width);
+        ulong Sub(Sym s) => Evaluate(s, argument, value);
+        switch (sym)
+        {
+            case ConstSym c: return c.Value;
+            case SliceSym slice: return Sub(slice.Base) >> slice.Low & Expr.Mask(slice.Width);
+            case ConcatSym concat:
+                var (total, at) = (0UL, 0);
+                foreach (var part in concat.Parts) { total |= Sub(part) << at; at += part.Width; }
+                return total;
+            case OpSym { Op: { Kind: OperatorKind.Convert, Conversion: var kind }, Args: [var inner] }:
+                return kind == ConvKind.SignExtend && (Sub(inner) >> (inner.Width - 1) & 1) != 0 ? (Sub(inner) | ~Expr.Mask(inner.Width)) & Expr.Mask(sym.Width) : Sub(inner) & Expr.Mask(sym.Width);
+            case OpSym { Op: { Kind: OperatorKind.Binary, Binary: var op }, Args: [var left, var right] }:
+                return op switch { BinOp.Add => Sub(left) + Sub(right), BinOp.Sub => Sub(left) - Sub(right), BinOp.Mul => Sub(left) * Sub(right), BinOp.And => Sub(left) & Sub(right),
+                    BinOp.Shl => Sub(left) << (int)Sub(right), BinOp.LShr => Sub(left) >> (int)Sub(right), _ => throw new NotSupportedException(op.ToString()) } & Expr.Mask(sym.Width);
+            default: throw new NotSupportedException(sym.ToString());
+        }
     }
 
     private static ProgramFacts GuardFacts(RuleCheckModel.Fixture fixture)

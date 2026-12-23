@@ -48,9 +48,10 @@ internal static class JumpTables
     /// <summary>
     /// 解析以寄存器跳转结尾的块：目标形如 base + ext(table[index]) &lt;&lt; k（或 table[index] 本身），
     /// 以及二级索引跳转表 base + ext(table2[table1[index]])；
-    /// 表项个数取自某个前驱块末尾对同一索引的无符号上界检查、索引位掩码，或由调用方给出（<paramref name="knownCount"/>，已在别处证明）。任何一步不符合即放弃。
+    /// 表项个数取自某个前驱块末尾对同一索引的无符号上界检查、索引位掩码，或由调用方给出（<paramref name="knownCount"/>，已在别处按表项宽度证明）。
+    /// 相邻两个下标的表项不能重叠。任何一步不符合即放弃。
     /// </summary>
-    public static ulong[]? Resolve(IMachine machine, Block block, Dictionary<ulong, Block> blockAt, Func<ulong, bool> inRange, int? knownCount = null)
+    public static (ulong[] Targets, JumpTable Table)? Resolve(IMachine machine, Block block, Dictionary<ulong, Block> blockAt, Func<ulong, bool> inRange, int? knownCount = null)
     {
         var state = new SymbolicState(machine.Convention);
         foreach (var stmt in block.Statements.Take(block.Statements.Count - 1)) state.Step(stmt);
@@ -63,18 +64,18 @@ internal static class JumpTables
         var outer = loads.Where(l => !loads.Any(o => !ReferenceEquals(o, l) && ExprMap.Walk(o.Address).Any(e => ReferenceEquals(e, l)))).ToList();
         if (outer.Count != 1) return null;
         var load = outer[0];
-        if (!Decompose(load.Address, out var tableBase, out var index, out var scale)) return null;
+        if (!Decompose(load.Address, out var tableBase, out var index, out var scale) || !Steps(load, scale)) return null;
         var root = StripExtensions(index);
 
         if (root is Load { Width: 8 or 16 or 32 } innerLoad
             && !ExprMap.Walk(ExprMap.Map(target, e => ReferenceEquals(e, load) ? Expr.C(0, load.Width) : null)).Any(e => ReferenceEquals(e, innerLoad))
-            && Decompose(innerLoad.Address, out var innerBase, out var innerIndex, out var innerScale)
+            && Decompose(innerLoad.Address, out var innerBase, out var innerIndex, out var innerScale) && Steps(innerLoad, innerScale)
             && machine.Image.SectionAt(innerBase) is not null)
         {
             var innerRoot = StripExtensions(innerIndex);
             if (ResolveIndexCounts(machine, block, innerRoot, knownCount, state.MemoryVersion == 0) is { } innerCounts
                 && TryReadTwoLevel(machine, target, load, tableBase, scale, innerLoad, innerBase, innerScale, innerCounts, inRange) is { } twoLevelTargets)
-                return twoLevelTargets;
+                return (twoLevelTargets, new(innerBase, (int)innerScale, TwoLevel: true));
         }
 
         if (ResolveIndexCounts(machine, block, root, knownCount, state.MemoryVersion == 0) is not { } counts) return null;
@@ -94,9 +95,12 @@ internal static class JumpTables
                 }
                 targets[i] = c.Value;
             }
-            if (ok) return targets;
+            if (ok) return (targets, new(tableBase, (int)scale, TwoLevel: false));
         }
         return null;
+
+        // 给出的项数按表项宽度计，下标的步长也须如此。
+        bool Steps(Load read, ulong step) => step is > 0 and <= 4096 && (knownCount is null ? step >= (ulong)read.Width / 8 : step == (ulong)read.Width / 8);
     }
 
     private static ulong[]? TryReadTwoLevel(

@@ -229,10 +229,17 @@ public sealed record Branch(ulong Address, Expr Condition, ulong Target, ulong F
     public override string ToString() => $"if {Condition} goto 0x{Target:x} else 0x{Fallthrough:x}";
 }
 
+/// <summary>
+/// 选择值直接索引的那张表：第 i 个目标由 Address + i * Stride 处的表项决定。TwoLevel 表示表项不是目标，而是另一张地址表的下标。
+/// </summary>
+public readonly record struct JumpTable(ulong Address, int Stride, bool TwoLevel);
+
 /// <summary>寄存器间接跳转（跳转表等），目标集合由后续分析恢复。</summary>
 public sealed record IndirectJump(ulong Address, Expr Target) : Stmt(Address)
 {
     public ulong[] Targets { get; init; } = [];
+    /// <summary>Targets 按哪张表的次序排列；选择值按它的地址与步长换算。</summary>
+    public JumpTable Table { get; init; }
     public override string ToString() => $"goto *{Target}";
 }
 

@@ -149,7 +149,7 @@ internal sealed partial class BodyBuilder
                 return new Statement(new ManagedReturn(ret.Address, ReturnValue(ret, operands)));
             case Trap trap:
                 return Fail(trap.Address, $"控制 陷入 {trap.Kind}", terminal: true);
-            case IndirectJump { Targets.Length: > 0 } jump when oracle.TableIndex(operands[0]) is { } tableIndex:
+            case IndirectJump { Targets.Length: > 0 } jump when oracle.TableIndex(operands[0], jump.Table) is { } tableIndex:
                 return new Switch(jump.Address, View(tableIndex, types.Int32, jump.Address), jump.Targets);
             case IndirectJump jump:
                 return Fail(jump.Address, "控制 间接跳转的目标集合或下标未知", terminal: true);

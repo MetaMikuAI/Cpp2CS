@@ -114,41 +114,49 @@ public sealed partial class TypeOracle
         return null;
     }
 
-    /// <summary>跳转表目标中唯一一次读取的比例下标；二级索引跳转表进一步剥出外层下标。</summary>
-    public Sym? TableIndex(Sym target)
+    /// <summary>
+    /// 跳转表的选择值：目标中唯一一次读取的下标，二级索引表时是内层读取的下标。地址归一时，下标的倍数会并进比例、偏置会并进常量偏移，
+    /// 因此按识别时的表地址与步长换算回第几项；不能整除或表的地址不是常量时为 null。
+    /// </summary>
+    public Sym? TableIndex(Sym target, JumpTable table)
     {
         var stack = new Stack<Sym>();
         stack.Push(target);
-        Sym? found = null;
+        ReadSym? found = null;
         while (stack.TryPop(out var next))
         {
             switch (SymTable.Resolve(next))
             {
                 case ReadSym read:
                     if (found is not null) return null;
-                    var index = TableReadIndex(read);
-                    if (index is null) return null;
-                    if (StripTableExtension(index) is ReadSym { Width: 8 or 16 or 32 } inner
-                        && Decompose(inner.Address) is (var innerRoot, var innerOffset, var innerIndex, _)
-                        && innerRoot is not LocalSym
-                        && (innerRoot is ConstSym && innerIndex is not null and not ConstSym
-                            || innerIndex is null && innerRoot is not ConstSym && (ulong)innerOffset >= 0x10000
-                                && (TypeOf(innerRoot) is not { } rootType || !ManagedTypes.IsReferenceType(rootType) && rootType is not (PointerRef or ByRefRef)))
-                        && TableReadIndex(inner) is { } outerIndex)
-                        index = outerIndex;
-                    found = index;
+                    found = read;
                     break;
                 case SliceSym slice: stack.Push(slice.Base); break;
                 case ConcatSym concat: foreach (var part in concat.Parts) stack.Push(part); break;
                 case OpSym op: foreach (var arg in op.Args) stack.Push(arg); break;
             }
         }
-        return found;
+        if (found is null || !table.TwoLevel) return found is null ? null : Selector(found);
+        return Terms(found) is var (outer, _, _) && StripTableExtension(outer) is ReadSym inner ? Selector(inner) : null;
 
-        Sym? TableReadIndex(ReadSym read)
+        // 地址写成 常量 + 下标 * 比例。
+        (Sym Index, int Scale, ulong Constant)? Terms(ReadSym read)
         {
-            var (root, _, index, _) = Decompose(read.Address);
-            return index ?? (root is ConstSym || ReferenceEquals(root, SymTable.Resolve(read.Address)) ? null : root);
+            var address = SymTable.Resolve(read.Address);
+            var (root, offset, index, scale) = Decompose(address);
+            if (index is null) return root is ConstSym || ReferenceEquals(root, address) ? null : (root, 1, (ulong)offset);
+            return root is ConstSym constant ? (index, scale, constant.Value + (ulong)offset) : ReferenceEquals(root, address) ? (index, scale, (ulong)offset) : null;
+        }
+
+        Sym? Selector(ReadSym read)
+        {
+            if (table.Stride <= 0 || Terms(read) is not var (index, scale, constant)) return null;
+            var bias = (long)(constant - table.Address);
+            if (scale % table.Stride != 0 || bias % table.Stride != 0) return null;
+            var (times, first) = (scale / table.Stride, bias / table.Stride);
+            if (times == 1 && first == 0) return index;
+            var scaled = values.Syms.Binary(BinOp.Mul, values.Syms.ZeroExtend(index, 64), values.Syms.Const((ulong)times, 64), 64);
+            return values.Syms.Slice(values.Syms.Binary(BinOp.Add, scaled, values.Syms.Const((ulong)first, 64), 64), 0, 32);
         }
 
         static Sym StripTableExtension(Sym value)
