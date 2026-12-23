@@ -102,8 +102,9 @@ internal static class LocalDefinitions
         }
     }
 
+    /// <summary>语句可能抛出。读写自己的字段不会：this 不为空。</summary>
     internal static bool Transfers(ManagedStatement statement) =>
-        ManagedEffects.Statement(statement).MayThrow;
+        ManagedEffects.Statement(statement, value => value is FieldValue { Accessor: null, Receiver: ArgumentValue { Index: -1 } } ? new(EffectKind.Read) : null).MayThrow;
 
     internal static LocalValue? Definition(ManagedStatement statement) => statement switch
     {

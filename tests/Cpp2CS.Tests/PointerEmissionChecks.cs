@@ -60,6 +60,31 @@ internal static class PointerEmissionChecks
         check.Equal("Int64*", Declared("mscorlib.dll", true), "反例：取过地址的指针局部保持指针类型");
         check.Equal("Int64*", Declared("Tests.dll", false), "反例：引用不到 Unsafe 时照旧声明成指针");
 
+        // 两条路径各存一个对象，之后当接口用：合流的类型只求到 object，局部按用处声明成接口。
+        TypeDef Implementing(string name, params TypeRef[] interfaces)
+        {
+            var type = f.AddType("Tests.dll", name, TypeAttributes.Public);
+            type.Interfaces = interfaces;
+            f.AddMethod(type, ".ctor", MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, f.Void, token++);
+            return type;
+        }
+        var contract = new DefinitionRef(f.AddType("Tests.dll", "IContract", TypeAttributes.Public | TypeAttributes.Interface | TypeAttributes.Abstract), []);
+        var (first, second, other) = (Implementing("First", contract), Implementing("Second", contract), Implementing("Other"));
+        string Merged(TypeDef one, TypeDef two, TypeRef merged)
+        {
+            var local = new LocalValue(new Variable(Storage.Temp(1), 1), merged, 64);
+            ManagedValue Made(TypeDef type) => new NewObjectValue(new MethodRef(type.Methods[0], [], []), []);
+            var use = new ManagedCall(5, new ManagedInvocation(new MethodRef(f.AddMethod(f.AddType("Tests.dll", $"Taker{token}", TypeAttributes.Public), "Take", shared, f.Void, token++, f.Param("at", contract)), [], []), null, [local], false), null);
+            var made = Written("Tests.dll", _ => new(0, [new ManagedBranch(0, new ComparisonValue(Cond.Eq, value, new ConstantValue(0, f.Int64, 64), f.Types.Boolean), new ManagedEdge(1, []), new ManagedEdge(2, []))]), f.Param("x", f.Int64));
+            var body = made.Body with { Blocks = [.. made.Body.Blocks, new(1, [new ManagedAssignment(1, local, Made(one)), new ManagedJump(1, new ManagedEdge(3, []))]), new(2, [new ManagedAssignment(2, local, Made(two)), new ManagedJump(2, new ManagedEdge(3, []))]), new(3, [use, new ManagedReturn(6, null)])] };
+            if (two == second) bodies.Add((made.Method, body));
+            emitter = new BodyEmitter(new Skeleton(f.Model), f.Types);
+            return string.Join(",", emitter.BuildInstance(body).Variables.Select(v => v.VariableType.Name));
+        }
+        check.Equal("IContract", Merged(first, second, f.Object), "各来源都实现的接口：局部声明成它");
+        check.Equal("Object", Merged(first, other, f.Object), "反例：有一个来源没有实现时照旧");
+        check.Equal("First", Merged(first, first, new DefinitionRef(first, [])), "反例：原来的类型够用时不改声明");
+
         // 这些写法都过得了 ILVerify。
         var skeleton = new Skeleton(f.Model);
         emitter = new BodyEmitter(skeleton, f.Types);
@@ -76,5 +101,24 @@ internal static class PointerEmissionChecks
         {
             if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
         }
+
+        // 读自己的字段不会抛出：try 里赋值之前只有它时，处理块读到的局部算有定义。
+        bool Defined(bool own)
+        {
+            var node = f.AddType("Tests.dll", $"Node{token}", TypeAttributes.Public);
+            node.Fields = [new() { Index = 0, Owner = node, Name = "at", Type = f.Int64, Attributes = FieldAttributes.Public, Offset = 0x10 }];
+            var self = new DefinitionRef(node, []);
+            var method = f.AddMethod(node, "Run", MethodAttributes.Public, f.Int64, token++, f.Param("other", self));
+            var (read, kept) = (new LocalValue(new Variable(Storage.Temp(1), 1), f.Int64, 64), new LocalValue(new Variable(Storage.Temp(2), 1), f.Int64, 64));
+            var use = new ManagedCall(3, new ManagedInvocation(new MethodRef(f.AddMethod(node, "Use", shared, f.Void, token++), [], []), null, [], false), null);
+            return Cpp2CS.Managed.Analysis.LocalDefinitions.Check(new(new MethodRef(method, [], []),
+            [
+                new(0, [new ManagedJump(0, new ManagedEdge(1, []))]),
+                new(1, [new ManagedAssignment(1, read, new FieldValue(new ArgumentValue(own ? -1 : 0, self, 64), new FieldRef(node.Fields[0], self), f.Int64, 64)), new ManagedAssignment(2, kept, new ConstantValue(0, f.Int64, 64)), use, new ManagedReturn(4, read)]),
+                new(5, [new ManagedReturn(5, kept)]),
+            ]) { Regions = [new([1], 5, [5], new LocalValue(new Variable(Storage.Temp(3), 1), f.Object, 64), ManagedRegionKind.Catch)] }) is null;
+        }
+        check.True(Defined(true), "try 里赋值之前只读了自己的字段：处理块里的局部有定义");
+        check.True(!Defined(false), "反例：读别的对象的字段可能抛出，那时局部还没有赋值");
     }
 }

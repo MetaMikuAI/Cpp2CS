@@ -259,6 +259,7 @@ internal sealed partial class CilBodyWriter
     /// <summary>
     /// 装箱结果只流向引用类型位置时，把局部直接声明为该位置需要的静态类型：
     /// 具体值类型的装箱结果可以不经转换存入其基类或接口，写出体不用补只在运行时才有意义的 castclass。
+    /// 几条路径各存一个对象的局部也一样：合流的类型只求到共同的基类，用处要的是各来源都实现的接口时，按用处声明。
     /// </summary>
     private void PlanDeclaredLocalTypes(ManagedBody recovered, Dictionary<Variable, List<ManagedValue>?> definitions,
         Dictionary<Variable, TypeRef> localTypes)
@@ -267,7 +268,7 @@ internal sealed partial class CilBodyWriter
         foreach (var (variable, list) in definitions)
             if (list is { Count: > 0 } && localTypes.TryGetValue(variable, out var declared)
                 && ManagedTypes.IsReferenceType(declared) && declared is not GenericParameterRef
-                && list.Any(value => value is BoxValue box && IsConcreteBoxable(box.Boxed)))
+                && (list.Count > 1 || list.Any(value => value is BoxValue box && IsConcreteBoxable(box.Boxed))))
                 candidates.Add(variable);
         if (candidates.Count == 0) return;
         var expected = new Dictionary<Variable, List<TypeRef>>();
@@ -417,6 +418,8 @@ internal sealed partial class CilBodyWriter
                 }
             if (chosen is null || chosen is GenericParameterRef || !ManagedTypes.IsReferenceType(chosen)) continue;
             if (!localTypes.TryGetValue(variable, out var original) || original.Equals(chosen)) continue;
+            // 没有装箱时，原来的类型满足得了各处就不动它。
+            if (!definitions[variable]!.Any(v => v is BoxValue) && distinct.All(type => original.Equals(type) || types.IsAssignable(original, type))) continue;
             if (definitions[variable] is not { Count: > 0 } values || values.Any(value => value is null || !CanStore(value, chosen))) continue;
             localDeclaredTypes[variable] = chosen;
         }
