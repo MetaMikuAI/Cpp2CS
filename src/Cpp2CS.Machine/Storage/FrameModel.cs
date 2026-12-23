@@ -64,6 +64,9 @@ public sealed class FrameModel
     /// <summary>以帧地址为基址、加变量下标得到的地址：只在作为读写地址时不算逃逸。</summary>
     private readonly Dictionary<Variable, HashSet<long>> indexed = [];
     private readonly HashSet<long> loaded = [];
+    private readonly Dictionary<(long First, long Counter), bool> counters = [];
+    /// <summary>由各计数槽给出位置的写入，在计数为 0 时写到哪里。</summary>
+    private readonly Dictionary<long, long[]> pushes = [];
     /// <summary>不按 64 位分道取出内容的读取（窄读、带下标的读取）：读到的槽里若有地址，之后不再追踪。End 为空表示上界未知。</summary>
     private readonly List<(long Start, long? End, Stmt Site)> opaqueReads = [];
     /// <summary>按调用身份记录：转发改写实参后仍是同一次调用，访问范围不变。</summary>
@@ -156,7 +159,7 @@ public sealed class FrameModel
 
     private bool Reads(Load load, long offset, int bytes) =>
         Unknown(load.Address) || Points(load.Address).Any(at => at < offset + bytes && offset < at + load.Width / 8)
-        || IndexedRoots(load.Address).Any(root => IndexedOverlaps(root, null, offset, bytes));
+        || IndexedRoots(load.Address).Any(root => IndexedOverlaps(root, ReadEnd(load, root), offset, bytes));
 
     /// <summary>从指定写入之后检查旧值的所有观察路径。调用正常返回时才可用完整写出截断路径。</summary>
     internal bool UnobservedAfter(Block block, int index, long offset, int bytes, Func<Call, bool> overwrites)
@@ -224,7 +227,7 @@ public sealed class FrameModel
                 }
                 foreach (var load in ExprMap.Operands(statement).SelectMany(ExprMap.Walk).OfType<Load>())
                 {
-                    if (Unknown(load.Address) || IndexedRoots(load.Address).Any(root => IndexedOverlaps(root, null, offset, bytes))) return false;
+                    if (Unknown(load.Address) || IndexedRoots(load.Address).Any(root => IndexedOverlaps(root, ReadEnd(load, root), offset, bytes))) return false;
                     if (!Points(load.Address).Any(at => at < offset + bytes && offset < at + load.Width / 8)) continue;
                     var reach = Reach(block, i, offset, bytes);
                     if (!reach.Complete || reach.Stores.Any(insideStores.Contains)) return false;
@@ -297,8 +300,7 @@ public sealed class FrameModel
                     var width = store.Value.Width / 8;
                     if (targets.Count == 0)
                     {
-                        var ceiling = IndexCeiling(store.Target, 0);
-                        return IndexedRoots(store.Target).Any(root => root == UnknownOffset || IndexedOverlaps(root, ceiling is { } end && end > root ? end : null, offset, bytes))
+                        return IndexedRoots(store.Target).Any(root => root == UnknownOffset || IndexedOverlaps(root, IndexEnd(store.Target, root), offset, bytes))
                             || Escaped(offset, bytes);
                     }
                     if (targets.Count == 1 && targets.First() <= offset && targets.First() + width >= offset + bytes)
@@ -676,6 +678,97 @@ public sealed class FrameModel
         _ => [],
     };
 
+    /// <summary>从 root 起按下标写入的数组止于哪里；上界未知时为 null。</summary>
+    private long? IndexEnd(Expr address, long root) => IndexCeiling(address, 0) is { } end && end > root ? end : null;
+
+    /// <summary>
+    /// 从 root 起按下标读取的数组止于哪里。漏看一次读取会删掉还有用的写入，所以只认“数组后面紧跟着自己的计数”这一种形状：
+    /// 元素和步长都是 8 字节，读的是最后压进去的那一个，计数槽之前正好是整数个元素，并且 <see cref="IsCounter"/> 成立。
+    /// </summary>
+    private long? ReadEnd(Load load, long root)
+    {
+        if (Counted(load.Address) is not var (at, end)) return null;
+        // 数组从计数为 0 时压栈写入的地方开始，读取的下标是计数减一；压栈之后没有重读计数时，下标就是压栈前的计数。
+        // 压栈都化简成直接写入时，由计数为 1 时读的地方给出，<see cref="IsCounter"/> 核对那里确实写过。
+        if (!pushes.TryGetValue(end, out var starts))
+            pushes[end] = starts = [.. function.Blocks.SelectMany(b => b.Statements).OfType<Store>().Select(s => Counted(s.Target)).Where(c => c?.Counter == end).Select(c => c!.Value.First).Distinct()];
+        if (starts.Length > 1 || starts is [var pushed] && at != pushed && at != pushed - 8) return null;
+        var first = starts is [var start] ? start : at + 8;
+        return end > Math.Max(first, root) && (end - first) % 8 == 0 && IsCounter(first, end) ? end : null;
+    }
+
+    /// <summary>地址是帧上某处加 8 乘以（计数加常量），计数是直接从帧槽读出的 32 位数：返回计数为 0 时的地址与计数槽。</summary>
+    private (long First, long Counter)? Counted(Expr address)
+    {
+        address = Followed(address);
+        if (address is not Binary { Op: BinOp.Add or BinOp.Sub } sum) return null;
+        if (Followed(sum.Right) is Const c) return Counted(sum.Left) is var (at, slot) ? (at + (sum.Op == BinOp.Add ? c.Signed : -c.Signed), slot) : null;
+        if (sum.Op != BinOp.Add) return null;
+        if (Followed(sum.Left) is Const l) return Counted(sum.Right) is var (at, slot) ? (at + l.Signed, slot) : null;
+        var (place, scaled) = Points(sum.Left).Any() ? (sum.Left, sum.Right) : (sum.Right, sum.Left);
+        if (Slot(place) is not { } start || Points(scaled).Any()) return null;
+        var index = Followed(scaled) switch
+        {
+            Binary { Op: BinOp.Mul, Right: Const { Value: 8 } } times => times.Left,
+            Binary { Op: BinOp.Mul, Left: Const { Value: 8 } } times => times.Right,
+            Binary { Op: BinOp.Shl, Right: Const { Value: 3 } } shifted => shifted.Left,
+            _ => null,
+        };
+        return index is not null && Stepped(index) is var (count, bias) && Slot(count.Address) is { } counter ? (start + bias * 8, counter) : null;
+    }
+
+    /// <summary>值是一次 32 位读取加常量；途中的扩展与截断不改变 32 位的计数。</summary>
+    private (Load Source, long Bias)? Stepped(Expr value)
+    {
+        long bias = 0;
+        for (var depth = 0; depth < 16; depth++)
+            switch (Followed(value))
+            {
+                case Ir.Convert { Kind: ConvKind.SignExtend or ConvKind.ZeroExtend or ConvKind.Truncate, Width: 32 or 64, Operand: { Width: 32 or 64 } same }: value = same; break;
+                case Binary { Op: BinOp.Add, Right: Const k } add: (value, bias) = (add.Left, bias + k.Signed); break;
+                case Binary { Op: BinOp.Sub, Right: Const k } sub: (value, bias) = (sub.Left, bias - k.Signed); break;
+                case Load { Width: 32 } source: return (source, bias);
+                default: return null;
+            }
+        return null;
+    }
+
+    private Expr Followed(Expr expression)
+    {
+        for (var i = 0; i < 8 && expression is Use use && definitions.TryGetValue(use.Variable, out var value); i++) expression = value;
+        return expression;
+    }
+
+    /// <summary>
+    /// counter 处是数组 [first, counter) 的计数，而不是数组里的一个元素（a[a[1]] 的下标就取自数组自身，元素也可以是两个 32 位整数）：
+    /// 对它的直接读写都正好是 32 位，写入的只有不超过容量的常量或它自己加减常量；数组的第一个元素写过，数组里没有更窄的读写；
+    /// 别的带下标的写入都够不着它。清零可以更宽。
+    /// </summary>
+    private bool IsCounter(long first, long counter)
+    {
+        if (counters.TryGetValue((first, counter), out var known)) return known;
+        var capacity = (counter - first) / 8;
+        var started = false;
+        bool Steps(Expr value) => Followed(value) is Const c ? c.Signed >= 0 && c.Signed <= capacity : Stepped(value) is var (self, _) && Slot(self.Address) == counter;
+        // 直接访问：计数槽上正好 32 位，数组里是对齐的整个元素。
+        bool Aligned(Expr address, int width) => !Unknown(address) && Points(address).All(at => at == counter && width == 32
+            || !Overlaps(at, width / 8, first, (int)(counter + 4 - first)) || width == 64 && at >= first && at < counter && (at - first) % 8 == 0);
+        // 带下标的访问：由同一个计数给出位置，或整个在数组和计数之上。
+        bool Clear(Expr address, int width) => !IndexedRoots(address).Any() || width == 64 && Counted(address) is var (_, slot) && slot == counter || IndexedRoots(address).All(root => root >= counter + 4);
+        bool Valid(Stmt statement)
+        {
+            if (statement is Store store)
+            {
+                var zero = store.Value is Const { Value: 0 };
+                if (!zero && !Aligned(store.Target, store.Value.Width) || !Clear(store.Target, store.Value.Width)) return false;
+                if (Points(store.Target).Contains(counter) && !zero && !Steps(store.Value)) return false;
+                started |= store.Value.Width == 64 && (Slot(store.Target) == first || Counted(store.Target)?.Counter == counter);
+            }
+            return ExprMap.Operands(statement).SelectMany(ExprMap.Walk).OfType<Load>().All(l => Aligned(l.Address, l.Width) && Clear(l.Address, l.Width));
+        }
+        return counters[(first, counter)] = function.Blocks.SelectMany(b => b.Statements).All(Valid) && started;
+    }
+
     /// <summary>下标取自帧上的计数槽时，数组止于该槽：计数不会是数组自身的元素。</summary>
     private long? IndexCeiling(Expr expression, int depth)
     {
@@ -783,7 +876,7 @@ public sealed class FrameModel
                 }
                 else if (IndexedRoots(load.Address).Any())
                 {
-                    foreach (var root in IndexedRoots(load.Address)) opaqueReads.Add((root, null, site!));
+                    foreach (var root in IndexedRoots(load.Address)) opaqueReads.Add((root, ReadEnd(load, root), site!));
                     WalkIndex(load.Address);
                 }
                 else Walk(load.Address, true);

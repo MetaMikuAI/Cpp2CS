@@ -22,6 +22,7 @@ internal static class FrameModelChecks
         Ceilings(check);
         WideCopies(check);
         Indexed(check);
+        Counted(check);
         Lifetimes(check);
         Signatures(check);
     }
@@ -119,6 +120,59 @@ internal static class FrameModelChecks
         FrameModel Taken(Expr address, int width) => Model(new Effects(_ => ArgumentUse.None, 0), new Store(0, new FrameAddress(-32), new FrameAddress(8)), new Define(4, Temp(13, width), new Load(address, width)));
         check.True(Taken(new Binary(BinOp.Add, new FrameAddress(-48), index, 64), 64).Escaped(8, 8) && Taken(new FrameAddress(-32), 32).Escaped(8, 8), "带下标的读取、窄读取读到存有地址的槽：地址逃逸");
         check.True(!Taken(new FrameAddress(-32), 64).Escaped(8, 8), "反例：按 64 位取出的地址仍可追踪");
+    }
+
+    /// <summary>异常栈之类的小数组紧跟着自己的计数：按“计数减一”读栈顶时读不到计数之后的槽，那里存着的帧地址不会被它取走。</summary>
+    private static void Counted(Assertions check)
+    {
+        // 数组在 -64，计数在 count，-48 处的闭包里存着回存区的地址。
+        FrameModel Top(long count = -56, int element = 64, int counter = 32, long pointer = -48, bool own = true, int stride = 0, long shift = 0, int bias = -1, bool pushed = true, Stmt? step = null, Expr? held = null, params Stmt[] others)
+        {
+            var (depth, taken) = (Temp(20, counter), Temp(21, element));
+            Expr index = new Ir.Convert(ConvKind.SignExtend, new Binary(BinOp.Add, held ?? (own ? new Use(depth, 32) : new Use(Temp(22, 32), 32)), Expr.C(unchecked((uint)bias), 32), 32), 64);
+            return Model(new Effects(_ => ArgumentUse.None, 0),
+                [.. others, .. pushed ? [new Store(1, new FrameAddress(-64), new Use(Temp(24), 64))] : Array.Empty<Stmt>(), step ?? new Store(2, new FrameAddress(count), Expr.C(1, 32)), new Store(4, new FrameAddress(pointer), new FrameAddress(8)),
+                 new Define(8, depth, new Load(new FrameAddress(count), counter)),
+                 new Define(12, taken, new Load(new Binary(BinOp.Add, new FrameAddress(-64 + shift), new Binary(BinOp.Mul, index, Expr.C((ulong)(stride == 0 ? element / 8 : stride), 64), 64), 64), element))]);
+        }
+        check.True(!Top().Escaped(8, 8) && Top().Unobserved(-48, 8), "下标取自紧跟在数组之后的计数时，读取止于计数，读不到上方的闭包");
+        check.True(Top().UnobservedOutside([], -48, 8) && !Top(own: false).UnobservedOutside([], -48, 8), "按区域判断有没有别处读取时用同一个上界");
+        check.True(!Top(others: new Store(0, new FrameAddress(-64), Expr.C(0, 128))).Escaped(8, 8), "把数组和计数一起清零不妨碍认出计数");
+        check.True(Top(pointer: -64).Escaped(8, 8), "反例：地址存在数组里时会被取走");
+        check.True(Top(own: false).Escaped(8, 8), "反例：下标不是取自计数时，数组到哪里为止不知道");
+        check.True(Top(others: new Store(0, new FrameAddress(-56), new Use(Temp(23), 64))).Escaped(8, 8), "反例：那个槽按 64 位写过，它可能是数组的元素，下标取自数组自身");
+        check.True(Top(counter: 64).Escaped(8, 8) && Top(element: 32).Escaped(8, 8) && Top(element: 32, stride: 8).Escaped(8, 8), "反例：计数与元素一样宽时，它可能就是数组的元素");
+        check.True(Top(count: -60).Escaped(8, 8) && Top(count: -52, pointer: -40).Escaped(8, 8), "反例：计数不在整元素的边界上时不是数组的结尾");
+        check.True(Top(count: -72).Escaped(8, 8), "反例：计数在数组之下时不说明上界");
+
+        // 压栈是计数加一，写入的位置由计数给出。
+        var before = Temp(25, 32);
+        Expr Counted(long at, int width = 32) => new Load(new FrameAddress(at), width);
+        Stmt Step(Expr value) => new Store(2, new FrameAddress(-56), value);
+        Expr Slot(Expr depth, long start = -64) => new Binary(BinOp.Add, new FrameAddress(start), new Binary(BinOp.Shl, new Ir.Convert(ConvKind.ZeroExtend, depth, 64), Expr.C(3, 64), 64), 64);
+        Stmt[] pushes = [new Store(0, new FrameAddress(-56), Expr.C(0, 32)), new Define(0, before, Counted(-56)), new Store(1, Slot(new Use(before, 32)), new Use(Temp(24), 64))];
+        check.True(!Top(pushed: false, step: Step(new Binary(BinOp.Add, new Use(before, 32), Expr.C(1, 32), 32)), others: pushes).Escaped(8, 8), "按计数压栈、计数加一时同样认得");
+        check.True(!Top(shift: -8, bias: 0).Escaped(8, 8), "减一并进基址时同样认得");
+        Stmt[] twice = [.. pushes, new Store(1, Slot(new Binary(BinOp.Add, new Use(before, 32), Expr.C(3, 32), 32)), new Use(Temp(24), 64))];
+        Expr raised = new Binary(BinOp.Add, new Use(before, 32), Expr.C(1, 32), 32);
+        bool Unreloaded(params Stmt[] extra) => Top(count: -48, pointer: -40, pushed: false, step: new Store(2, new FrameAddress(-48), new Binary(BinOp.Add, new Use(Temp(30, 32), 32), Expr.C(1, 32), 32)), held: new Binary(BinOp.Add, new Use(Temp(30, 32), 32), Expr.C(1, 32), 32),
+            others: [.. extra, new Define(0, Temp(30, 32), Counted(-48)), new Store(1, Slot(new Use(Temp(30, 32), 32)), new Use(Temp(24), 64))]).Escaped(8, 8);
+        check.True(!Unreloaded(), "压栈之后没有重读计数时，读的是压栈前的计数那一格");
+        check.True(Unreloaded(new Store(0, new FrameAddress(-60), new Use(Temp(27, 32), 32))), "反例：数组从压栈写入的地方开始，第一个元素里按 32 位写过时那个计数可能是元素的一个字段");
+        check.True(Top(pushed: false, step: Step(raised), others: twice).Escaped(8, 8), "反例：几处压栈给出的数组起点不一致");
+        check.True(Top(bias: 1, pushed: false, step: Step(raised), others: pushes).Escaped(8, 8), "反例：读的不是最后压进去的那一个");
+        // 出栈与重新写回：计数原样写回、加一再减一、经 64 位寄存器减一。
+        Expr less = new Binary(BinOp.Add, new Ir.Convert(ConvKind.ZeroExtend, new Use(before, 32), 64), Expr.C(ulong.MaxValue, 64), 64);
+        Expr[] rewritten = [new Use(before, 32), new Binary(BinOp.Add, new Binary(BinOp.Add, new Use(before, 32), Expr.C(1, 32), 32), Expr.C(uint.MaxValue, 32), 32), new Ir.Convert(ConvKind.Truncate, less, 32)];
+        foreach (var popped in rewritten) check.True(!Top(step: Step(popped), others: pushes).Escaped(8, 8), "计数由自己加减常量得到时，途中的扩展与截断不影响");
+        check.True(Top(step: Step(new Use(Temp(26, 32), 32))).Escaped(8, 8) && Top(step: Step(Expr.C(2, 32))).Escaped(8, 8), "反例：计数写过来历不明的值，或超过数组容量的常量");
+        // 元素是两个 32 位整数的结构体、下标取自其中一个元素的字段。
+        check.True(Top(others: new Store(0, new FrameAddress(-60), new Use(Temp(27, 32), 32))).Escaped(8, 8) && Top(others: new Define(0, Temp(27, 32), Counted(-64))).Escaped(8, 8), "反例：数组里按 32 位读写过，那个计数可能是元素的一个字段");
+        check.True(Top(count: -48, pointer: -40, stride: 16).Escaped(8, 8), "反例：步长不是元素的宽度时，计数可能在元素中间");
+        // 用别的下标把数组填满时，写入的范围说不准，可能盖过那个槽。
+        check.True(Top(others: new Store(0, Slot(new Use(Temp(28, 32), 32)), new Use(Temp(29), 64))).Escaped(8, 8), "反例：别的下标写入可能盖过那个槽时，它可能是数组的元素");
+        // 负偏置并进基址，计数槽落在基址与数组之间：数组从 -48 开始，计数在 -56，读的是 a[计数 - 3]。
+        check.True(Top(pushed: false, shift: -8, bias: 0, step: Step(new Binary(BinOp.Add, Counted(-56), Expr.C(1, 32), 32)), others: new Store(1, new FrameAddress(-48), new Use(Temp(24), 64))).Escaped(8, 8), "反例：算出的数组起点没有写过，计数槽可能在基址与真正的数组之间");
     }
 
     /// <summary>同一个槽在不同生存期先后存放不同的内容：每个观察点只看得到能到达它的写入。</summary>
