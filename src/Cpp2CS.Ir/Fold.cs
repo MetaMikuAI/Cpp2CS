@@ -526,7 +526,63 @@ public static class Fold
             case ConditionalFlags { Condition: Const c } ccmp:
                 return c.Value != 0 ? TestFlags(ccmp.Taken, code) : C(Cpp2CS.Ir.Evaluator.Holds(code, ccmp.Nzcv) ? 1UL : 0, 1);
         }
-        return new TestFlags(flags, code);
+        return flags is Flags { Right: { } operand } arithmetic && ArithmeticCondition(arithmetic, operand, code) is { } expanded
+            ? expanded : new TestFlags(flags, code);
+    }
+
+    /// <summary>
+    /// 加减法的进位、溢出和要用到它们的条件，按定义写成算术。窄整数在 64 位里算出没有截断的和差，溢出就是它不等于结果的符号扩展，
+    /// 有符号大小看它与零的关系；64 位没有更宽的整数，看符号位。加法的进位就是和小于加数。
+    /// 操作数里有内存读取时不展开：操作数会出现不止一次，一次读取不能变成几次。
+    /// </summary>
+    private static Expr? ArithmeticCondition(Flags flags, Expr right, FlagCondition code)
+    {
+        var (left, width) = (flags.Left, flags.OperandWidth);
+        if (flags.Kind is not (FlagKind.Add or FlagKind.Sub or FlagKind.AddInvertedCarry) || width is not (8 or 16 or 32 or 64)
+            || left.Width != width || right.Width != width) return null;
+        if (ExprMap.Walk(left).Concat(ExprMap.Walk(right)).Any(e => e is Load)) return null;
+        var subtract = flags.Kind == FlagKind.Sub;
+        var op = subtract ? BinOp.Sub : BinOp.Add;
+        var result = Binary(op, left, right, width);
+        Expr Zero() => Compare(Cond.Eq, result, C(0, width));
+        // 减法的进位已经展开成无符号比较，这里只有加法。
+        Expr Carry(bool set) => Compare(set == (flags.Kind == FlagKind.Add) ? Cond.Ult : Cond.Uge, result, left);
+        Expr Exact() => Binary(op, Convert(ConvKind.SignExtend, left, 64), Convert(ConvKind.SignExtend, right, 64), 64);
+        // 溢出时为负。加法是两个加数都与和异号，减法是被减数与减数、差都异号。
+        Expr OverflowSign() => Binary(BinOp.And, Binary(BinOp.Xor, left, subtract ? right : result, width),
+            Binary(BinOp.Xor, subtract ? left : right, result, width), width);
+        Expr Overflow(bool set)
+        {
+            if (right is Const { Signed: var amount })
+            {
+                if (amount == 0) return C(set ? 0UL : 1, 1);
+                // 结果往上走时比较上界，往下走时比较下界：界限本身减去位移不会溢出。
+                var up = amount > 0 != subtract;
+                var bound = SignExtend(up ? Mask(width) >> 1 : 1UL << (width - 1), width);
+                var limit = C(unchecked((ulong)(subtract ? bound + amount : bound - amount)), width);
+                return Compare(up ? set ? Cond.Sgt : Cond.Sle : set ? Cond.Slt : Cond.Sge, left, limit);
+            }
+            return width < 64
+                ? Compare(set ? Cond.Ne : Cond.Eq, Exact(), Convert(ConvKind.SignExtend, result, 64))
+                : Compare(set ? Cond.Slt : Cond.Sge, OverflowSign(), C(0, width));
+        }
+        Expr Negative(bool set) => width < 64
+            ? Compare(set ? Cond.Slt : Cond.Sge, Exact(), C(0, 64))
+            : Compare(set ? Cond.Slt : Cond.Sge, Binary(BinOp.Xor, result, OverflowSign(), width), C(0, width));
+        return code switch
+        {
+            FlagCondition.Vs => Overflow(true),
+            FlagCondition.Vc => Overflow(false),
+            FlagCondition.Hs when !subtract => Carry(true),
+            FlagCondition.Lo when !subtract => Carry(false),
+            FlagCondition.Hi when !subtract => Logical(true, Carry(true), Not(Zero())),
+            FlagCondition.Ls when !subtract => Logical(false, Carry(false), Zero()),
+            FlagCondition.Lt when !subtract => Negative(true),
+            FlagCondition.Ge when !subtract => Negative(false),
+            FlagCondition.Gt when !subtract => Logical(true, Negative(false), Not(Zero())),
+            FlagCondition.Le when !subtract => Logical(false, Negative(true), Zero()),
+            _ => null,
+        };
     }
 
     private static byte NeededFlagBits(FlagCondition code) => code switch
