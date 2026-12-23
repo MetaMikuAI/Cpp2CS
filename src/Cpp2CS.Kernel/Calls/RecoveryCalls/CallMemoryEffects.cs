@@ -37,7 +37,7 @@ internal sealed class CallMemoryEffects(Func<Call, CallShape> shapes, IManagedAb
     /// <summary>
     /// 被调方可以把收到的 ref 带出去，之后经它访问所指的内存：返回值是 ref、指针或含有它们的结构体；
     /// 或者写进另一个按 ref 传入的这种结构体，如构造函数的 this，其余的要求那里的地址指向这个实参里有的类型。
-    /// 引用存不进堆上的对象，别的去处只在调用期间有效。
+    /// 引用存不进堆上的对象，别的去处只在调用期间有效。直接按 ref、out 传的原生整数是大小或句柄，不算装着别的实参的地址。
     /// </summary>
     public static bool CarriesOut(MachineSignature signature, int reference)
     {
@@ -45,7 +45,7 @@ internal sealed class CallMemoryEffects(Func<Call, CallShape> shapes, IManagedAb
         if (signature.Return is { } result && ManagedTypes.Addresses(result.Type).Any()) return true;
         var lent = signature.Arguments.Where(a => a.Index == reference).Select(Target).FirstOrDefault();
         return signature.Arguments.Any(a => a.Transfer == Transfer.Reference && a.Index != reference && (a.Access & MemoryAccess.Write) != 0
-            && ManagedTypes.Addresses(Target(a)).Any(target => a.Index == -1 || target is null || lent is null || ManagedTypes.Contains(lent, target)));
+            && (a.Index == -1 || Target(a) is PointerRef || !ManagedTypes.IsNativePointer(Target(a))) && ManagedTypes.Addresses(Target(a)).Any(target => a.Index == -1 || target is null || lent is null || ManagedTypes.Contains(lent, target)));
     }
 
     public bool WritesEscaped(Call call) => call.Op is not { } op || !shapes(call).IsRuntime

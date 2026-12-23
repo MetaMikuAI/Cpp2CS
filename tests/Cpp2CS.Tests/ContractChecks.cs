@@ -1209,6 +1209,7 @@ internal static class ContractChecks
         check.True(Written(Structure(new ByRefRef(word)), index: 0) && Written(Structure(new PointerRef(new PrimitiveRef("void"))), index: 0), "写进另一个 ref 或 out 参数：那里的地址指向同样的类型，或指向什么不知道");
         check.True(!Written(Structure(new ByRefRef(fixture.Types.Int64)), index: 0), "反例：那里的地址指向的类型，这个实参里没有");
         check.True(!Written(Structure(word)) && !Written(Structure(new ByRefRef(word)), MemoryAccess.Read), "反例：那个结构体里没有地址，或被调方只读它");
+        check.True(!Written(fixture.Types.IntPtr, index: 0) && Written(new PointerRef(word), index: 0), "反例：out IntPtr 装的是大小或句柄，不会指回别的实参；out 指针仍算");
         check.True(Model(null).Escaped(-24, 4), "反例：签名未知的调用仍使栈上的地址逃逸");
         check.True(!Model(Callee(Transfer.Value, MemoryAccess.None, text)).Escaped(-24, 4) && !Model(Callee(Transfer.Value, MemoryAccess.None, text)).Unobserved(-16, 8), "引用类型的实参只供这次调用读取，范围未知");
         check.True(!Model(reference, CallKind.Tail, 0, 40).Escaped(-24, 4) && Model(reference, CallKind.Tail, 0, 32).Unobserved(-24, 4), "尾调用的栈实参在返回地址与影子空间之后");
