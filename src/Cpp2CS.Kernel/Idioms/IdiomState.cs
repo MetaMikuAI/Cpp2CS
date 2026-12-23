@@ -5,7 +5,8 @@ using static Cpp2CS.Idioms.IdiomRewriter;
 
 namespace Cpp2CS.Idioms;
 
-internal sealed class IdiomState(IdiomRewriter owner, MachineFunction function)
+/// <param name="passes">命中记到哪里；规则表之外的重跑与规则表记在一起。</param>
+internal sealed class IdiomState(IdiomRewriter owner, MachineFunction function, List<PassStep>? passes = null)
 {
     internal readonly IdiomRewriter owner = owner;
     internal readonly MachineFunction function = function;
@@ -30,14 +31,12 @@ internal sealed class IdiomState(IdiomRewriter owner, MachineFunction function)
     internal Storage? selfMethodInfo;
     /// <summary>函数自身结果缓冲区指针的入口寄存器；不经缓冲区返回，或同址各方法的位置不同时为 null。</summary>
     internal Storage? selfResultBuffer;
-    internal bool foldedRuntimeGuards;
     internal bool rgctxReady;
-    internal readonly List<(Block End, ulong Guard)> initializedGuards = [];
-    public IdiomResult Result { get; } = new();
-    private Cpp2CS.Machine.Algebra.PassList? passes;
-    internal Cpp2CS.Machine.Algebra.PassList Passes => passes ??= new(function, Result.Passes);
+    public IdiomResult Result { get; } = new() { Passes = passes ?? [] };
+    private Cpp2CS.Machine.Algebra.PassList? steps;
+    internal Cpp2CS.Machine.Algebra.PassList Passes => steps ??= new(function, Result.Passes);
     /// <summary>运行规则表里某一条之内的一步，单独记录命中，也能单独断开。</summary>
-    internal bool Rule(string name, Func<bool> apply) => owner.Enabled(name) && Passes.Run($"idioms.{name}", apply, static hit => hit);
+    internal bool Rule(string name, Func<bool> apply) => owner.Rule(name, function, Result.Passes, apply);
     /// <summary>记录形态已命中、证明未成立的规则；不改变恢复结果。</summary>
     internal void Reject(string rule, ulong address, string reason) => Result.Rejections.Add(new(rule, address, reason));
     internal IEnumerable<Stmt> All => this.function.Blocks.Where(b => !this.removed.Contains(b)).SelectMany(b => b.Statements);

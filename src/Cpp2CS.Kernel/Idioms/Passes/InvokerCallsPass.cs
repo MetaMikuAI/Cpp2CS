@@ -16,9 +16,11 @@ internal static class InvokerCallsPass
     internal static bool InvokerCalls(this IdiomState state) => Run(state.function, state.defs, state.self, state.owner.abi, state.facts.RuntimeLayout, IsConstrainedCall(state.owner), Unnamed(state.owner), state.Reject);
 
     /// <summary>路径拆分之后 MethodInfo 才成为单一实体的调用；规则与 L2 相同，实体已代入当前实例。</summary>
-    internal static void AfterSplitting(MachineFunction function, MethodRef self, IdiomRewriter rewriter)
+    internal static bool AfterSplitting(MachineFunction function, MethodRef self, IdiomRewriter rewriter)
     {
-        while (Run(function, new IdiomRewriter.Defs(function, rewriter.facts.RuntimeLayout), self, rewriter.abi, rewriter.facts.RuntimeLayout, IsConstrainedCall(rewriter), Unnamed(rewriter), null)) { }
+        var changed = false;
+        while (Run(function, new IdiomRewriter.Defs(function, rewriter.facts.RuntimeLayout), self, rewriter.abi, rewriter.facts.RuntimeLayout, IsConstrainedCall(rewriter), Unnamed(rewriter), null)) changed = true;
+        return changed;
     }
 
     private static Func<Call, bool> IsConstrainedCall(IdiomRewriter owner) => call => owner.HelperOf(call)?.Kind == HelperKind.ConstrainedCall;

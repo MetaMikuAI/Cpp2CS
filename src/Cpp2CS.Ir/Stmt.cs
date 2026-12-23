@@ -292,5 +292,7 @@ public sealed record Fence(ulong Address, FenceKind Kind, string Instruction) : 
 /// <summary>对语义无影响但值得保留的指令（屏障、预取、hint）。</summary>
 public sealed record Nop(ulong Address, string Text) : Stmt(Address)
 {
+    /// <summary>这里原是写元数据初始化标志；标志属于哪个方法，这个位置就是那个方法的函数体开头。不参与文本比较。</summary>
+    public ulong? Guard { get; init; }
     public override string ToString() => $"nop {Text}";
 }

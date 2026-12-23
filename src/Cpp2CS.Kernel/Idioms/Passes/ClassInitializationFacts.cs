@@ -37,9 +37,14 @@ internal static class ClassInitializationFacts
         if (initializers.Length == 0) return false;
         var definitions = points.Where(p => p.Statement is Define).ToDictionary(p => ((Define)p.Statement).Target);
         var dominators = Dominators.Compute(function);
-        bool Initialized(TypeRef type, OpKind kind, Point at) => initializers.Any(p => ((Call)p.Statement).Op is { } op
-            && (constructorFacts || kind == OpKind.InitClass) && op.Kind == kind && Equals(op.Operand, type) && dominators.Dominates(p.Block.Index, at.Block.Index)
-            && (p.Block != at.Block || p.Index < at.Index));
+        // 抛出时初始化没有完成：在 try 里的初始化只对它正常返回之后的块成立。
+        bool Reaches(Point from, Point at) => from.Block == at.Block ? from.Index < at.Index
+            : dominators.Dominates(from.Block.Index, at.Block.Index)
+                && (from.Block.Handler is null || from.Block.NormalSuccessors.Any(n => n.Predecessors.Count == 1 && dominators.Dominates(n.Index, at.Block.Index)));
+        // 类自己的静态构造函数里，操作返回时标志仍可能是 0。
+        // 重复的类构造操作不在这里去掉：同一个方法内联两次时各带一次，去掉后第二份与方法体对不上，折不回去。
+        bool Initialized(TypeRef type, OpKind kind, Point at) => (constructorFacts || kind == OpKind.InitClass)
+            && initializers.Any(p => ((Call)p.Statement).Op is { } op && op.Kind == kind && Equals(op.Operand, type) && Reaches(p, at));
         bool InitializationBit(Expr value, Point at, HashSet<Variable> seen) => value switch
         {
             Use u when seen.Add(u.Variable) && definitions.TryGetValue(u.Variable, out var definition)

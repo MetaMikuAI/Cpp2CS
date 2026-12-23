@@ -63,7 +63,7 @@ public sealed class IdiomResult
     /// <summary>形态已命中、但证明没有成立的规则，用于把下游的洞归因到第一处拒绝。</summary>
     public List<Cpp2CS.Diagnostics.RuleRejection> Rejections { get; } = [];
     public List<string> Errors { get; } = [];
-    public List<PassStep> Passes { get; } = [];
+    public List<PassStep> Passes { get; init; } = [];
     /// <summary>本函数守卫中初始化的槽位、读取的槽位、守卫字节地址。</summary>
     public HashSet<ulong> InitializedSlots { get; } = [];
     public HashSet<ulong> ReadSlots { get; } = [];
@@ -122,12 +122,17 @@ public sealed class IdiomRewriter(ProgramFacts facts)
         return !Without.Contains(rule) && !Without.Contains(rule.Split('@')[0]);
     }
 
+    /// <summary>运行一条有名字的规则：断开时不运行，命中记进 passes。</summary>
+    internal bool Rule(string name, MachineFunction function, List<PassStep> passes, Func<bool> apply) =>
+        Enabled(name) && new Cpp2CS.Machine.Algebra.PassList(function, passes).Run($"idioms.{name}", apply, static hit => hit);
+
+    /// <param name="passes">每一步的命中记到这里；没给时记在结果里。</param>
     /// <param name="subject">
     /// 正在反编译的方法。同一个入口登记了几个方法时，共用的机器码按各自的 MethodInfo 取类和泛型实参，不能用别的方法的。
     /// </param>
-    public IdiomResult Run(MachineFunction function, MethodRef? subject = null)
+    public IdiomResult Run(MachineFunction function, MethodRef? subject = null, List<PassStep>? passes = null)
     {
-        IdiomState context = new IdiomState(this, function) { subject = subject };
+        IdiomState context = new IdiomState(this, function, passes) { subject = subject };
         context.Run();
         return context.Result;
     }
@@ -136,9 +141,9 @@ public sealed class IdiomRewriter(ProgramFacts facts)
     /// 隐藏 MethodInfo 溢出到栈上时，内存提升之后才是入口值；经它读出的类、RGCTX 与条目按同样的规则识别。
     /// 只改写语句，调用方负责清理。
     /// </summary>
-    internal bool ResolvePromotedMetadata(MachineFunction function, MethodRef? subject = null)
+    internal bool ResolvePromotedMetadata(MachineFunction function, List<PassStep> passes, MethodRef? subject = null)
     {
-        var state = new IdiomState(this, function) { subject = subject };
+        var state = new IdiomState(this, function, passes) { subject = subject };
         IdiomPipeline.IdentifySelf(state);
         return state.selfMethodInfo is not null && state.Rule("metadata.symbols@promoted", () => state.Symbols(rgctx: true));
     }
@@ -147,9 +152,9 @@ public sealed class IdiomRewriter(ProgramFacts facts)
     /// 路径拆分把类元数据的合流分开之后，内联类型检查才有单一类型，这里按同样的证明识别。
     /// 只改写语句，清理和 SSA 校验由拆分统一负责。
     /// </summary>
-    internal bool RecognizeSplitTypeChecks(MachineFunction function)
+    internal bool RecognizeSplitTypeChecks(MachineFunction function, List<PassStep> passes)
     {
-        var state = new IdiomState(this, function);
+        var state = new IdiomState(this, function, passes);
         var known = function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Where(c => c.Op?.Kind == OpKind.TypeCheck).Select(c => c.Site).ToHashSet();
         // 按位或而不是短路：分支形态与抛出形态可以同时存在。
         var changed = state.Rule("types.hierarchy@split", () => state.TypeChecks()) | state.Rule("types.chains@split", () => state.CheckedTypeChains());

@@ -5,7 +5,7 @@ namespace Cpp2CS.Idioms;
 
 internal static class DiscardUnusedInputsPass
 {
-    internal static void DiscardUnusedInputs(this IdiomState state)
+    internal static bool DiscardUnusedInputs(this IdiomState state)
     {
         var phis = state.All.OfType<Phi>().ToDictionary(p => p.Target);
         var metadataResults = state.All.OfType<Call>().Where(c => state.owner.HelperOf(c)?.Kind == HelperKind.InitMetadata).SelectMany(c => c.Defines).ToHashSet();
@@ -55,5 +55,6 @@ internal static class DiscardUnusedInputsPass
 
         if (changed)
             state.Cleanup();
+        return changed;
     }
 }

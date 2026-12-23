@@ -81,7 +81,7 @@ internal sealed class PathEquivalence
     private static Call Bare(Call call) => call with
     {
         Address = 0, Site = Anywhere, NativeExceptionSite = null, StackPointer = null,
-        Target = Expr.C(0, 64), DelegateReceiver = call.DelegateReceiver is null ? null : Expr.C(0, 64), Arguments = [], Sources = [], Residual = [], Results = [], Defines = [],
+        Target = Expr.C(0, 64), DelegateReceiver = call.DelegateReceiver is null ? null : Expr.C(0, 64), Arguments = [], Sources = [], Residual = [], Results = [], Defines = [], SameObject = CastEquality.None,
     };
 
     private bool Equal(Expr[] left, Expr[] right, ref long? shift)

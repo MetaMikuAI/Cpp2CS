@@ -1433,8 +1433,8 @@ internal static class ContractChecks
             if (split) MachineFunction.AddEdge(slow, init);
             MachineFunction.AddEdge(init, exit);
             fn.Renumber();
-            return OnceGuardsPass.AfterPromotion(fn, self, new IdiomRewriter(facts))
-                && head.Statements[^1] is Jump { Target: 16 } && head.NormalSuccessors.SequenceEqual([slow]);
+            return new IdiomState(new IdiomRewriter(facts), fn) { self = self }.CompleteArms()
+                && head.Statements.OfType<Call>().Any(c => c.Op?.Kind == OpKind.RunClassConstructor) && head.NormalSuccessors.SequenceEqual([exit]);
         }
 
         check.True(FoldGuard(owner), "各入边检查同一类时保留初始化路径");
@@ -1517,7 +1517,9 @@ internal static class ContractChecks
             };
             var split = new MachineFunction { Entry = 0, Range = new(0, 12, CodeRegion.Managed, default), Blocks = [block] };
             split.Renumber();
-            new IdiomRewriter(facts).RecognizeSplitTypeChecks(split);
+            var passes = new List<PassStep>();
+            new IdiomRewriter(facts).RecognizeSplitTypeChecks(split, passes);
+            check.Equal(fold, passes.Any(p => p is { Name: "idioms.unbox.guards@split", RuleHit: true }), "规则在拆分之后重跑的命中记到方法的命中里");
             if (!fold) return block.Statements.Any(s => s is Call { Op.Kind: OpKind.ThrowIf });
             return block.Statements.All(s => s is not Call { Op.Kind: OpKind.ThrowIf })
                 && block.Statements.OfType<Call>().Any(c => c.Op?.Kind == OpKind.Unbox && Equals(c.Op.Operand, structType));
