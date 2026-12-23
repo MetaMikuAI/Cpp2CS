@@ -73,6 +73,7 @@ internal static class ContractChecks
         ArrayAddressChecks.Run(check);
         LinearFormChecks.Run(check);
         LocationChecks.Run(check);
+        EscapedBufferChecks.Run(check);
         CheckUnboxGuardAcrossFrameStore(check);
         CheckPromotedConstructorGuard(check);
         FlowChecks.Run(check);

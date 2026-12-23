@@ -83,7 +83,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         {
             cellTypes = [];
             var evidence = new Dictionary<Cell, HashSet<TypeRef>>();
-            var pointerCells = new HashSet<Cell>();
+            var pointerCells = new Dictionary<Cell, HashSet<TypeRef>>();
             void Note(Sym pointer, TypeRef? type)
             {
                 if (type is null) return;
@@ -125,7 +125,10 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                     var position = call.ArgumentIndex(value.Pieces[0].Register);
                     if (position >= 0 && SymTable.Resolve(operands[1 + position]) is LocalSym local
                         && memory.Find(local.Space, local.Offset, 1) is { Promoted: false } target && target.Start == local.Offset)
-                        pointerCells.Add(target);
+                    {
+                        if (!pointerCells.TryGetValue(target, out var pointed)) pointerCells[target] = pointed = [];
+                        pointed.Add(((PointerRef)value.Type!).Element);
+                    }
                 }
             }
             foreach (var (noted, set) in evidence)
@@ -136,8 +139,12 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                 || value is SliceSym slice && ScalarBits(slice.Base)
                 || value is ConcatSym concat && concat.Parts.All(ScalarBits);
             var dominators = Cpp2CS.Machine.Ssa.Dominators.Compute(values.Function);
+            // 指针不带大小：被调方访问多宽，这边看不见。紧挨着还有别的单元时，它们可能是同一块缓冲区里只写不读的其余部分。
+            // 只有指针的元素恰好占满单元时才说得清。
+            bool Whole(Cell target, HashSet<TypeRef> pointed) => pointed.All(p => ElementSize(p) == target.Size)
+                || !memory.Cells.Any(c => c.Space == target.Space && c.Start == target.End);
             // 原生指针传递的标量栈槽保留共同存储；完整初始化后的部分访问按位处理。
-            foreach (var target in pointerCells.Where(c => !evidence.ContainsKey(c) && c.Size is 1 or 2 or 4 or 8))
+            foreach (var target in pointerCells.Where(p => !evidence.ContainsKey(p.Key) && p.Key.Size is 1 or 2 or 4 or 8 && Whole(p.Key, p.Value)).Select(p => p.Key))
             {
                 bool InCell(Sym address) => Decompose(address) is (LocalSym l, var offset, null, _)
                     && l.Space == target.Space && l.Offset + offset >= target.Start && l.Offset + offset < target.End;
