@@ -999,7 +999,7 @@ internal static class ArchitectureChecks
 
     private static void PhiLoadWidths(Assertions check, ProgramFacts facts)
     {
-        foreach (var pass in new[] { "static", "address", "guarded" })
+        foreach (var pass in new[] { "address", "guarded" })
         {
             var first = new Block(0);
             var second = new Block(4);
@@ -1018,7 +1018,7 @@ internal static class ArchitectureChecks
             MachineFunction.AddEdge(first, merge);
             MachineFunction.AddEdge(second, merge);
             var state = new IdiomState(new IdiomRewriter(facts), function);
-            var changed = pass == "static" ? state.StaticFieldPhiLoads() : AddressPhiLoads.Run(function, state.Fresh, state.facts.RuntimeLayout);
+            var changed = AddressPhiLoads.Run(function, state.Fresh, state.facts.RuntimeLayout);
             check.True(changed, $"{pass} 拆分向量读取");
             var reads = function.Blocks.SelectMany(b => b.Statements).OfType<Define>().Where(d => d.Value is Load).ToArray();
             check.True(reads.Length == 2 && reads.All(d => d.Target.Width == 128 && d.Value.Width == 128), $"{pass} 入边保留完整向量");

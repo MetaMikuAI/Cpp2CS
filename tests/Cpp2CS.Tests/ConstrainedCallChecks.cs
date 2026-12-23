@@ -157,7 +157,7 @@ internal static class ConstrainedCallChecks
             ],
         };
         var function = new MachineFunction { Entry = 0, Range = new(0, 12, CodeRegion.Managed, default), Blocks = [block] };
-        InvokerCallsPass.AfterSplitting(function, new MethodRef(caller, [], []), new IdiomRewriter(facts));
+        new IdiomState(new IdiomRewriter(facts), function) { self = new MethodRef(caller, [], []) }.InvokerCalls();
         return block.Statements.OfType<Call>().Single().Op?.Kind == OpKind.CallConstrained;
     }
 }

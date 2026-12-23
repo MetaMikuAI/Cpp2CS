@@ -45,27 +45,20 @@ internal static class IdiomPipeline
         new("delegates", s => !s.owner.AuditLegacyDelegateCalls && DelegateCallNormalizer.Run(s.facts, s.function, s.Result)),
         new("managed.throws", s => !s.owner.AuditRawManagedThrows && ManagedThrowNormalizer.Run(s.facts, s.function, s.Result)),
         new("catch.exception", s => CaughtExceptionChecks.Run(s.function, e => s.defs.Expand(e))),
-        // 被先前初始化支配的标志位读取折叠为常量，分支由下一条清除。
-        new("class.initialized", s => s.InitializedClassLoads()),
         new("arms", s => s.CompleteArms()),
         new("conditions.finite", s => FiniteConditions.Simplify(s.function)),
         new("conditions.zero-union", s => s.ZeroUnionConditions()),
-        new("branches.empty-arms", s => EmptyArmBranches.Run(s.function)),
         new("checked.references", s => s.CheckedReferenceValues(), Once: true),
         new("checked.types", s => s.SuccessfulTypeCheckValues(), Once: true),
         new("checked.classes", s => CheckedClassValues.Run(s.function, s.RawDefinition, s.Fresh), Once: true),
         new("phi.zero-sources", s => s.ZeroPhiSources()),
         new("phi.equal-addresses", s => s.EqualAddressPhis()),
-        new("phi.static-fields", s => s.StaticFieldPhiLoads()),
         new("phi.strings", s => s.StringSlotChoices()),
-        new("phi.array-addresses", s => s.ArrayAddressPhis()),
         new("loops.affine", s => AffineInduction.Run(s.function, s.RawDefinition)),
         new("loops.array-pointers", s => s.ArrayPointerLoops()),
         new("exception.stack", s => ExceptionStackValues.Run(s.function) | ExceptionStackValues.SelectedSlots(s.function, s.owner.CallEffects, s.Fresh)),
         Do("readonly.data", s => s.ReadOnlyData()),
         new("phi.address-loads", s => AddressPhiLoads.Run(s.function, s.Fresh, s.facts.RuntimeLayout, s.ReceiverTypes())),
-        new("phi.class-allocations", s => ClassPhiAllocations.Run(s.function,
-            address => s.facts.EntriesAt(address).Any(e => e.Method is { Method: { Name: ".ctor", IsStatic: false, Parameters.Count: 0 } }), s.Fresh)),
         new("allocations.merged", s => MergedAllocationNormalizer.Run(s.function, s.facts)),
         new("select.address-loads", s => SelectedAddressLoads.Run(s.function, s.ReceiverTypes())),
         new("division.constant", s => ConstantDivisionNormalizer.Run(s.function)),
@@ -75,8 +68,8 @@ internal static class IdiomPipeline
     /// <summary>表中某一条之内的各步，以及规则在表外重跑的位置；都能用 --without 单独断开。</summary>
     private static readonly string[] Nested =
     [
-        "metadata.symbols", "metadata.slot-phis", "inputs.unused", "types.hierarchy", "checks", "types.chains", "class.nocctor",
-        "types.hierarchy@split", "types.chains@split", "checked.types@split", "checked.references@split", "unbox.guards@split", "checked.classes@split", "checked.synthetic", "invoker@split", "stack.boxing@split",
+        "metadata.symbols", "metadata.slot-phis", "types.hierarchy", "checks", "types.chains",
+        "types.hierarchy@split", "types.chains@split", "checked.types@split", "checked.references@split", "unbox.guards@split", "checked.classes@split", "checked.synthetic",
         "metadata.symbols@promoted", "exception.stack@promoted", "stack.guard", "delegates@promoted", "delegates@discover",
     ];
 
@@ -89,12 +82,6 @@ internal static class IdiomPipeline
         state.Passes.Run("idioms.CountCalls", () => state.CountCalls());
         state.Passes.Run("idioms.TrimResultBuffers", () => state.TrimResultBuffers());
         ToFixedPoint(state, first: true);
-        // 先做完不动点：类初始化的标志位判断要靠支配它的初始化才能折叠。
-        if (state.Rule("class.nocctor", () => ClassInitializationFacts.DropWithoutConstructor(state.function)))
-        {
-            state.Cleanup();
-            ToFixedPoint(state, first: false);
-        }
         state.Passes.Run("idioms.Residuals", () => state.Residuals());
     }
 

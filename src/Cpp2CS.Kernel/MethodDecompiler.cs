@@ -394,13 +394,9 @@ public sealed class MethodDecompiler
         if (successors.CheckSplit(function) is { } mismatch)
             return RecoveryDiagnostics.Fail(mismatch.Address, mismatch.Reason, rule: "ControlFlow");
         Rule("checked.synthetic", () => CheckedClassValues.RefineSyntheticCasts(function));
-        Rule("invoker@split", () => InvokerCallsPass.AfterSplitting(function, method, rewriter));
         StackMethodInfo.Attach(function, environment.Shape, abi, (target, offset) => rewriter.NativeCallees.ConsumesMethodInfo(target, offset, rewriter.CallEffects));
         // 分派在内存提升之前解析，使经指针的调用效果有签名可依。
         var preliminary = ValueModel.Build(function, environment);
-        // 路径拆分后才唯一确定的接收者。
-        if (Rule("stack.boxing@split", () => StackBoxingPass.Run(function, new CallMemoryEffects(environment.Shape, abi), environment.Shape, abi.Size, FreshTemporaries(function), facts.RuntimeLayout, abi.Convention)))
-            preliminary = ValueModel.Build(function, environment);
         DispatchResolution.Run(function, preliminary, new TypeOracle(types, facts, method, environment.Shape, preliminary));
         // 每轮从稳定输入构建分析图，只累积已证明的调用目标，不回滚生产语句和 SSA。
         var prepared = function;

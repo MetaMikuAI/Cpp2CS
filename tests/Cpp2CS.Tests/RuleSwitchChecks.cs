@@ -20,8 +20,8 @@ internal static class RuleSwitchChecks
         check.True(refused, "规则名写错时报错并列出可用的名字");
 
         IdiomRewriter Without(params string[] rules) => new(facts) { Without = rules.ToHashSet() };
-        check.True(!Without("invoker").Enabled("invoker@split"), "断开规则时表外的重跑也断开");
-        check.True(Without("invoker@split").Enabled("invoker") && !Without("invoker@split").Enabled("invoker@split"), "只断开重跑时表内照常运行");
+        check.True(!Without("unbox.guards").Enabled("unbox.guards@split"), "断开规则时表外的重跑也断开");
+        check.True(Without("unbox.guards@split").Enabled("unbox.guards") && !Without("unbox.guards@split").Enabled("unbox.guards@split"), "只断开重跑时表内照常运行");
         check.True(IdiomRewriter.Rules.All(Without("checks").Enabled) == false && IdiomRewriter.Rules.Count(rule => !Without("checks").Enabled(rule)) == 1, "断开一条不影响名字相近的规则");
     }
 }

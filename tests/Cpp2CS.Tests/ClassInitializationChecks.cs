@@ -245,32 +245,6 @@ internal static class ClassInitializationChecks
     private static void SuppressionCases(Assertions check)
     {
         var fixture = Build();
-        var refInit = new DefinitionRef(fixture.RefInit, []);
-        var beforeFieldInit = new MachineFunction
-        {
-            Entry = 0, Range = new(0, 8, CodeRegion.Managed, default),
-            Blocks = [new Block(0) { Statements = [RunClassConstructorCall(0, refInit), new Return(4)] }],
-        };
-        check.True(!ClassInitializationFacts.DropWithoutConstructor(beforeFieldInit)
-            && beforeFieldInit.Blocks[0].Statements[0] is Call { Op.Kind: OpKind.RunClassConstructor },
-            "beforefieldinit 带 .cctor 类型的显式初始化保留");
-        var noCtor = new MachineFunction
-        {
-            Entry = 0, Range = new(0, 8, CodeRegion.Managed, default),
-            Blocks = [new Block(0) { Statements = [RunClassConstructorCall(0, new DefinitionRef(fixture.NoCtor, [])), new Return(4)] }],
-        };
-        check.True(ClassInitializationFacts.DropWithoutConstructor(noCtor)
-            && noCtor.Blocks[0].Statements[0] is Nop,
-            "无 .cctor 的封闭具体类型显式初始化消去");
-        var open = new MachineFunction
-        {
-            Entry = 0, Range = new(0, 8, CodeRegion.Managed, default),
-            Blocks = [new Block(0) { Statements = [RunClassConstructorCall(0, new GenericParameterRef("T", false, 0)), new Return(4)] }],
-        };
-        check.True(!ClassInitializationFacts.DropWithoutConstructor(open)
-            && open.Blocks[0].Statements[0] is Call { Op.Kind: OpKind.RunClassConstructor },
-            "开放泛型参数的显式初始化保留");
-
         var caller = new MethodRef(fixture.RefCtor, [], []);
         var noCtorFunction = Function(new Call(0, CallKind.Direct, Expr.C(0, 64)) { Arguments = [], Sources = [] });
         check.True(Effects(fixture, caller, noCtorFunction, null).Initializes(noCtorFunction.Blocks[0], 0, new DefinitionRef(fixture.NoCtor, [])),

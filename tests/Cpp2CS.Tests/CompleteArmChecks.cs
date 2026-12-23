@@ -271,18 +271,6 @@ internal static class CompleteArmChecks
         }
 
         Kept("初始化是函数末尾的尾调用，另一臂直接返回", Graph((0, [If(Ready(type), 0x20, 0x10)]), (0x10, [Construct(type) with { Kind = CallKind.Tail }]), (0x20, [new Return(0x20)])), true);
-
-        // 初始化抛出时没有完成：标志在正常返回之后已知，在异常处理里仍未知。
-        var (seen, caught) = (new Variable(Storage.Gpr(10), 1), new Variable(Storage.Gpr(11), 1));
-        var body = new Block(0) { End = 0x10, Statements = [Construct(type, 0), new Jump(1, 0x10)] };
-        var after = new Block(0x10) { End = 0x20, Statements = [new Define(0x10, seen, Ready(type)), new Return(0x11) { Value = new Use(seen, 32) }] };
-        var handler = new Block(0x20) { End = 0x30, IsLandingPad = true, Statements = [new Define(0x20, caught, Ready(type)), new Return(0x21) { Value = new Use(caught, 32) }] };
-        var guarded = new MachineFunction { Entry = 0, Range = new(0, 0x30, CodeRegion.Managed, default), Blocks = [body, after, handler] };
-        MachineFunction.AddEdge(body, after);
-        MachineFunction.AttachHandler(body, handler);
-        guarded.Renumber();
-        ClassInitializationFacts.Run(guarded, layout);
-        check.True(after.Statements[0] is Define { Value: Const { Value: 1 } } && handler.Statements[0] is Define { Value: Load }, "try 里的类构造只对正常返回之后成立");
     }
 
     /// <summary>if (o != null) 检查 o 的类型; 用到 o：合流处补一条转换。拆分每轮都会再来一次，不能一条接一条地补。</summary>
