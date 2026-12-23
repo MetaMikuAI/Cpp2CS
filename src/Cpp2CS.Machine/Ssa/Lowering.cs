@@ -30,12 +30,15 @@ public static class Lowering
         return errors;
     }
 
-    /// <summary>改动控制流之后：删除不可达块、重算支配树、再传播一次，返回 SSA 不变量错误。</summary>
+    /// <summary>改动控制流之后：删除不可达块、重算支配树、再传播一次，并去掉没有作用的条件分支，返回 SSA 不变量错误。</summary>
     public static List<string> Cleanup(MachineFunction function)
     {
-        function.Renumber();
-        var dominators = Dominators.Compute(function);
-        Propagate.Run(function, dominators);
-        return Verify(function, dominators);
+        while (true)
+        {
+            function.Renumber();
+            var dominators = Dominators.Compute(function);
+            Propagate.Run(function, dominators);
+            if (!ControlFlow.Simplify(function)) return Verify(function, dominators);
+        }
     }
 }

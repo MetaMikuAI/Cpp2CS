@@ -19,6 +19,48 @@ internal static class WaistChecks
         PartialWrites(check);
         UndefinedSpills(check);
         AlignedFrames(check);
+        EmptyBranches(check);
+    }
+
+    /// <summary>没有作用的条件分支：两侧只经过空块到同一块、φ 取同一个值时，条件不必求值。</summary>
+    private static void EmptyBranches(Assertions check)
+    {
+        var (x, y, merged, passed) = (new Variable(Storage.Gpr(1), 0), new Variable(Storage.Gpr(2), 0), new Variable(Storage.Gpr(9), 1), new Variable(Storage.Gpr(9), 2));
+        Expr condition = new Compare(Cond.Eq, new Use(new(Storage.Gpr(3), 0), 64), Expr.C(0, 64));
+        Stmt work = new Store(0x11, new Use(new(Storage.Gpr(4), 0), 64), Expr.C(1, 64));
+        // 0x0 分支到 0x10 与 0x20，都到 0x30；other 时 0x0 之前的另一条路直接进入 0x20。
+        string Left(Expr? test = null, Variable? left = null, Variable? right = null, Stmt? inside = null, bool direct = false, bool other = false, bool guarded = false, bool inner = false)
+        {
+            var (entry, head, first, second, join) = (new Block(0), new Block(4), new Block(0x10), new Block(0x20), new Block(0x30));
+            var end = new Block(0x40) { IsLandingPad = true, Statements = [new Return(0x40)] };
+            entry.Statements.Add(other ? new Branch(0, new Compare(Cond.Eq, new Use(new(Storage.Gpr(5), 0), 64), Expr.C(0, 64)), 0x20, 4) : new Jump(0, 4));
+            head.Statements.Add(new Branch(4, test ?? condition, 0x10, direct ? 0x30u : 0x20u));
+            if (inside is not null) first.Statements.Add(inside);
+            if (inner) first.Statements.Add(new Phi(0x10, passed, [left ?? x]));
+            first.Statements.Add(new Jump(0x12, 0x30));
+            second.Statements.Add(new Jump(0x20, 0x30));
+            if (other) MachineFunction.AddEdge(entry, second);
+            MachineFunction.AddEdge(entry, head);
+            MachineFunction.AddEdge(head, first);
+            MachineFunction.AddEdge(head, direct ? join : second);
+            MachineFunction.AddEdge(first, join);
+            if (!direct) MachineFunction.AddEdge(second, join);
+            if (guarded) { first.Successors.Add(end); end.Predecessors.Add(first); first.Handler = end; }
+            join.Statements.Add(new Phi(0x30, merged, [inner ? passed : left ?? x, right ?? x]));
+            join.Statements.Add(new Return(0x34) { Value = new Use(merged, 64) });
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x44, CodeRegion.Managed, default), Blocks = [entry, head, first, second, join, .. guarded ? [end] : Array.Empty<Block>()] };
+            var errors = Lowering.Cleanup(function);
+            return errors.Count > 0 ? string.Join("；", errors) : head.Statements[^1] is Branch ? "分支" : $"到 0x{((Jump)head.Statements[^1]).Target:x}";
+        }
+        Expr Truth(ulong value) => Expr.C(value, 1);
+        foreach (var (name, expected, actual) in new[]
+        {
+            ("两侧都空", "到 0x10", Left()), ("一侧直接到汇合", "到 0x10", Left(direct: true)), ("空块另有别的路进来", "到 0x10", Left(other: true)),
+            ("空块里的 φ 传的是同一个值", "到 0x10", Left(inner: true)), ("条件恒真", "到 0x10", Left(test: Truth(1), right: y)), ("条件恒假", "到 0x20", Left(test: Truth(0), right: y)),
+            ("反例：φ 从两侧取不同的值", "分支", Left(right: y)), ("反例：空块里的 φ 传的是另一个值", "分支", Left(inner: true, left: y)), ("反例：一侧有写入", "分支", Left(inside: work)),
+            ("反例：条件读内存，可能抛出", "分支", Left(test: new Compare(Cond.Eq, new Load(new Use(x, 64), 64), Expr.C(0, 64)))), ("反例：一侧在保护区里", "分支", Left(guarded: true)),
+        })
+            check.Equal(expected, actual, $"没有作用的分支：{name}");
     }
 
     /// <summary>
