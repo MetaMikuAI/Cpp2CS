@@ -16,6 +16,7 @@ public sealed record StoreGroup(IReadOnlyList<Store> Members, Location Target, S
 /// 合成一次对该位置的写入，在第一个成员处写出。
 /// 读取：结构体的全部叶子来自同一块中同段内存的读取，之间只有不读其他内存的定义时，在第一次读取处读取整体。
 /// 常量写入可越过同一实例内不相交字段的读取；第一次写入已验证接收者，读取不产生新的异常。
+/// 逐段搬运时读一段写一段：后面几段的读取与目的不相交，而且整个值就是对源位置的一次整体读取时，同样合成一次写入。
 /// 其余情况不跨越调用、其他写入或无关读取，原有的异常与副作用次序不变。
 /// </summary>
 public sealed partial class TypeOracle
@@ -44,6 +45,7 @@ public sealed partial class TypeOracle
             var origin = AccessAddress(values.Operands(leader)[0]);
             var members = new List<(Store Store, Sym Address, Sym Value, long Offset)>();
             var crossedReads = new List<ReadSym>();
+            var moved = new List<ReadSym>();
             StoreGroup? found = null;
             static bool Constant(Sym value) => value is ConstSym || value is ConcatSym concat && concat.Parts.All(Constant);
             // 成员是语句次序上的前缀；取能铺满结构体位置的最长前缀。
@@ -53,10 +55,11 @@ public sealed partial class TypeOracle
                 var reads = values.ReadsAt(statement);
                 if (reads.Count > 0)
                 {
-                    if (origin.Index is not null || members.Any(m => !Constant(m.Value))
-                        || reads.Any(r => AccessAddress(r.Address) with { Offset = origin.Offset } != origin
-                            || Locate(r.Address, r.Width) is not { Kind: LocationKind.Instance or LocationKind.Reference })) break;
-                    crossedReads.AddRange(reads);
+                    if (origin.Index is null && members.All(m => Constant(m.Value))
+                        && reads.All(r => AccessAddress(r.Address) with { Offset = origin.Offset } == origin
+                            && Locate(r.Address, r.Width) is { Kind: LocationKind.Instance or LocationKind.Reference })) crossedReads.AddRange(reads);
+                    else if (statement is Define && reads.All(r => Disjoint(r.Address, r.Width, values.Operands(leader)[0], leader.Value.Width))) moved.AddRange(reads);
+                    else break;
                 }
                 if (statement is Define or Nop or Call { Op.Kind: OpKind.WriteBarrier }) continue;
                 if (statement is not Store store || result.ContainsKey(store)) break;
@@ -82,6 +85,8 @@ public sealed partial class TypeOracle
                 if (crossedReads.Count > 0 && (location.Kind is not (LocationKind.Instance or LocationKind.Reference)
                     || crossedReads.Any(r => AccessAddress(r.Address).Offset < start + width / 8
                         && start < AccessAddress(r.Address).Offset + r.Width / 8))) continue;
+                if (moved.Count > 0 && (crossedReads.Count > 0 || WholeRead(value, type) is null
+                    || moved.Any(r => !pieces.Any(p => ReferenceEquals(p, r) || p is SliceSym slice && ReferenceEquals(SymTable.Resolve(slice.Base), r))))) continue;
                 found = new StoreGroup(members.Select(m => m.Store).ToArray(), location, value);
             }
             found ??= RegionGroup(statements, i, result);
@@ -390,7 +395,7 @@ public sealed partial class TypeOracle
 
     /// <summary>
     /// 两段内存证明不相交。根与下标相同时比较偏移；一边在本方法的帧内、另一边在堆对象里时不相交；
-    /// 两边都是对象内的固定偏移时，不论是不是同一个对象，偏移区间不重叠就不相交。经 ref 或指针的访问来历不明，不作判断。
+    /// 两边都是对象内的固定偏移时，不论是不是同一个对象，偏移区间不重叠就不相交；装箱的值和类的实例是两个对象。经 ref 或指针的访问来历不明，不作判断。
     /// </summary>
     private bool Disjoint(Sym first, int firstBits, Sym second, int secondBits)
     {
@@ -400,6 +405,10 @@ public sealed partial class TypeOracle
         bool Frame(Sym root) => root is LocalSym { Space.Kind: LocalKind.Frame };
         bool Object(Sym root) => TypeOf(root) is { } type && ManagedTypes.IsReferenceType(type);
         if (Frame(a.Root) && Object(b.Root) || Object(a.Root) && Frame(b.Root)) return true;
+        static bool Boxed(Sym root) => root is ResultSym { Site.Op.Kind: OpKind.Unbox };
+        // 声明成 ValueType 或 Enum 的引用指着的正是装箱的值。
+        bool Instance(Sym root) => TypeOf(root) is DefinitionRef { Definition: { IsValueType: false, IsInterface: false, BaseType: not null, FullName: not ("System.ValueType" or "System.Enum") } };
+        if (Boxed(a.Root) && Instance(b.Root) || Instance(a.Root) && Boxed(b.Root)) return true;
         return apart && a.Index is null && b.Index is null && Object(a.Root) && Object(b.Root);
     }
 

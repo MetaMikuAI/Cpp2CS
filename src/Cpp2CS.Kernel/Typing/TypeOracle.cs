@@ -1087,13 +1087,17 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         var parts = new List<AccessPart>();
         Sym At(long offset) => offset == 0 ? address : values.Syms.Binary(BinOp.Add, address, values.Syms.Const(unchecked((ulong)offset), 64), 64);
         int Bits(Location location) => ManagedTypes.IsReferenceType(location.Type) ? 64 : types.Size(location.Type) * 8;
+        // 只有一个标量的结构体按同样的宽度定位时停在结构体上：里面的那个标量就是这一段。
+        Location Innermost(Location location) => location.Type is DefinitionRef structure && types.Kind(structure) == TypeKind.Struct
+            && types.Projections(structure).ToArray() is [{ Bit: 0 } only] && only.Width == types.Size(structure) * 8
+            ? location with { Path = [.. location.Path, .. only.Path], Type = only.Type } : location;
         for (var at = 0; at < bytes;)
         {
             var piece = At(at);
             AccessPart? part = null;
             // 从此处开始的字段：整个落在访问内为整段，超出访问末尾为部分段。
             foreach (var w in new[] { 64, 32, 16, 8 })
-                if (Locate(piece, w) is { Reinterpreted: false } location && types.Kind(location.Type) != TypeKind.Struct && Bits(location) == w)
+                if (Locate(piece, w) is { Reinterpreted: false } found && Innermost(found) is var location && types.Kind(location.Type) != TypeKind.Struct && Bits(location) == w)
                 {
                     part = new(location, at * 8, 0, Math.Min(w, (bytes - at) * 8));
                     break;

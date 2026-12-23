@@ -210,6 +210,8 @@ internal sealed partial class BodyBuilder
                         var suffix = path.Skip(i).ToArray();
                         if (inner.Length == 0 || inner.FirstOrDefault(p => p.Path.SequenceEqual(suffix)) is not { } leaf) break;
                         if (!inner.Any(p => p.Path.Any(f => !fields.Accessible(f, f.DeclaringType)))) break;
+                        // 这个字段自己就写不到时留给原来的写入：它按整个局部或外层的字段写。
+                        if (!path.Take(i).All(f => fields.Accessible(f, f.DeclaringType))) break;
                         var bit = part.Bit - part.FieldBit - leaf.Bit;
                         if (bit % 8 != 0) break;
                         var start = offset + bit / 8;
