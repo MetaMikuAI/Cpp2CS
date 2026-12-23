@@ -134,16 +134,33 @@ internal sealed class UnitBody
 /// <summary>拿手写的方法体与映像里的机器码走一遍完整的判定。</summary>
 internal sealed class UnitJudge(NativeMachine machine, WorldIndex index)
 {
-    public ExecutionCheck.Outcome Run(UnitBody body, int cases = 32, int extra = 0, ExecutionBudget? budget = null, ulong? entry = null, bool contracts = false)
+    public ExecutionCheck.Outcome Run(UnitBody body, int cases = 32, int extra = 0, ExecutionBudget? budget = null, ulong? entry = null, bool contracts = false, int identified = 32)
     {
         var model = body.Model();
         var interpreter = new CilInterpreter(model, index) { ChecksContracts = contracts };
         interpreter.SetNoReturn(machine.NoReturn);
-        return ExecutionCheck.Check(body.Tested, body.Definition, model, interpreter, machine, index, false, cases, extra, entry, budget);
+        return ExecutionCheck.Check(body.Tested, body.Definition, model, interpreter, machine, index, false, cases, extra, entry, budget, identified);
+    }
+
+    /// <summary>同一台机器，把一个方法的入口当成没有登记：原生调用它时照机器码走进去，与调用没有登记的副本一样。</summary>
+    public UnitJudge Unregistered(MethodRef method)
+    {
+        var other = new WorldIndex(index.Facts, index.Types);
+        other.Unregister(index.CodeAddress(method));
+        return new(machine, other);
+    }
+
+    /// <summary>在给定的合成内存上只执行一次原生。</summary>
+    public NativeSide Native(MethodRef method, World world)
+    {
+        var signature = index.StructAbi.Signature(method);
+        return machine.Run(world, method, signature, ExecutionCheck.ArgumentBytes(world, method, signature), []);
     }
 
     /// <summary>同一组输入在同一份合成内存上连着执行两次原生。头一次就没有结论时 Ran 为假；两次不同时 Difference 是差别。</summary>
-    public (bool Ran, string? Difference) Twice(UnitBody body, ulong entry, int seed)
+    /// <param name="walked">走进过的没有身份的函数都加到这里。</param>
+    /// <param name="helpers">走进过的运行时 helper 都加到这里。</param>
+    public (bool Ran, string? Difference) Twice(UnitBody body, ulong entry, int seed, HashSet<ulong> walked, HashSet<ulong> helpers)
     {
         index.BeginMethod();
         var world = new World(index, seed, new Hints([], []), null);
@@ -152,6 +169,8 @@ internal sealed class UnitJudge(NativeMachine machine, WorldIndex index)
             var signature = index.StructAbi.Signature(body.Tested);
             var (bits, _) = ExecutionCheck.Arguments(world, new CilInterpreter(body.Model(), index), body.Tested, signature);
             var first = machine.Run(world, body.Tested, signature, bits, [], entry);
+            helpers.UnionWith(first.Helpers);
+            walked.UnionWith(first.Unidentified.Select(u => u.Address));
             try { return (true, Trace.Compare(world, first, machine.Run(world, body.Tested, signature, bits, [], entry), out _)); }
             catch (Unsupported e) { return (true, e.Message); }
         }

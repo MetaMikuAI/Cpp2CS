@@ -9,7 +9,7 @@ namespace Cpp2CS.Judge.Execution;
 /// <summary>
 /// 执行对照（方法级差分）：从产物目录读取已发布的方法体，按若干种子合成输入与环境，在同一份合成内存上分别解释 CIL、
 /// 在 Unicorn 中执行原机器码，比较事件序列（分配、调用及实参、抛出、返回值）与事件发生时两侧写过的内存。
-/// verified：全部请求用例一致；partial：部分用例一致，其余不支持；mismatch：任一用例不一致。
+/// verified：全部请求用例一致；partial：没有不一致，但有用例不支持，或者靠核对机器码的身份才一致又没有证明；mismatch：任一用例不一致。
 /// 没有可比较用例或方法未写出均为验证不完整；对照器内部异常直接暴露。
 /// </summary>
 internal static partial class ExecutionCheck
@@ -287,7 +287,8 @@ internal static partial class ExecutionCheck
         }
     }
 
-    internal static Outcome Check(MethodRef tested, MethodDefinition definition, CecilModel cecil, CilInterpreter interpreter, NativeMachine machine, WorldIndex index, bool verbose, int caseCount = Cases, int maxExtraCases = DefaultMaxExtraCases, ulong? nativeEntry = null, ExecutionBudget? budget = null)
+    internal static Outcome Check(MethodRef tested, MethodDefinition definition, CecilModel cecil, CilInterpreter interpreter, NativeMachine machine, WorldIndex index, bool verbose, int caseCount = Cases, int maxExtraCases = DefaultMaxExtraCases, ulong? nativeEntry = null, ExecutionBudget? budget = null,
+        int maxIdentified = MaxIdentified)
     {
         budget ??= new();
         cecil.Context = tested;
@@ -307,12 +308,31 @@ internal static partial class ExecutionCheck
         var hints = HintsOf(executed, cecil);
         NativeMethodAnalysis? nativeAnalysis = null;
         Outcome? outcome;
+        // 把没有登记的函数当成了哪个方法；reliedCases 是靠这样核对才一致的输入有几组。
+        var identities = new Dictionary<ulong, MethodRef>();
+        var relied = new HashSet<(ulong Address, MethodRef Method)>();
+        var reliedCases = 0;
         do { outcome = Pass(); } while (outcome is null);
-        return outcome with { OutsideFrozenRuntimeFunctions = machine.OutsideFrozenRuntimeFunctions.Count, Steps = budget.Used };
+        outcome = outcome with { OutsideFrozenRuntimeFunctions = machine.OutsideFrozenRuntimeFunctions.Count, Steps = budget.Used };
+        return reliedCases == 0 ? outcome : Relied(outcome);
+
+        // 一组输入上走法相同不能说明是同一个方法：要另外证明两份机器码是同一个，才能算全部一致，否则最高是部分一致。
+        Outcome Relied(Outcome found)
+        {
+            var missing = found.Verdict != ExecutionVerdict.Verified ? []
+                : relied.OrderBy(r => r.Address).Select(r => (r.Address, r.Method, Reason: machine.Identity(index).Missing(r.Address, r.Method))).Where(r => r.Reason is not null).ToArray();
+            var named = string.Join("，", relied.OrderBy(r => r.Address).ThenBy(r => r.Method.ToString(), StringComparer.Ordinal).Select(r => $"0x{r.Address:x} 当成 {r.Method}"));
+            return found with
+            {
+                Verdict = missing.Length > 0 ? ExecutionVerdict.Partial : found.Verdict,
+                Reason = missing.Length > 0 ? "没有登记的函数没有证明是同一个方法" : found.Reason,
+                Detail = $"{found.Detail}；靠核对机器码才一致 {reliedCases} 组（{named}{(missing.Length == 0 ? "" : $"；没有证明是同一个方法：{string.Join("，", missing.Select(m => $"0x{m.Address:x} {m.Reason}"))}")}）",
+            };
+        }
 
         // 同一组输入先解释 CIL，再执行原生码，然后比较。CIL 用尽步数时原生照跑，已经记下的事件照样比较：
         // 半途的执行也可能已经走错了。只有还看不出差别时才不下结论，这一次执行也不算覆盖。
-        (CilSide Cil, NativeSide Native, string? Difference, int EventIndex) Both(World world, IReadOnlyList<byte[]> bits, IReadOnlyList<StackValue> values)
+        (CilSide Cil, NativeSide Native, string? Difference, int EventIndex, bool Relied) Both(World world, IReadOnlyList<byte[]> bits, IReadOnlyList<StackValue> values)
         {
             var cil = interpreter.Run(world, executed, tested, values);
             budget.Spend(world.SynthesisSteps);
@@ -320,7 +340,7 @@ internal static partial class ExecutionCheck
             var before = machine.Covered.ToArray();
             var native = machine.Run(world, tested, signature, bits, cil.Callees, entry);
             var difference = Trace.Compare(world, native, cil, out var eventIndex);
-            if (difference is not null) Identify(world, bits, cil, before, ref native, ref difference, ref eventIndex);
+            var reliedOn = difference is null ? 0 : Identify(world, bits, cil, before, ref native, ref difference, ref eventIndex);
             if (cil.Exhausted && Trace.StoppedBefore(cil, difference, eventIndex))
             {
                 machine.Covered.Clear();
@@ -334,13 +354,13 @@ internal static partial class ExecutionCheck
                 machine.Covered.UnionWith(before);
                 throw new Unsupported("两侧只差存进整数或指针的局部变量地址");
             }
-            return (cil, native, difference, eventIndex);
+            return (cil, native, difference, eventIndex, reliedOn > 0);
         }
 
         // 原生走进了没有身份的函数，CIL 写成对某个方法的调用，又没有发布的方法体可以进入，两侧的事件对不上，看不出名字写得对不对。
-        // 身份由机器码核对：同一组输入，把这一次换成那个方法登记的机器码再跑一遍，全部事件、内存和结果都相同，才把它当成对那个方法的调用重新比较。
-        // 核对不出来就维持原来的差别。
-        void Identify(World world, IReadOnlyList<byte[]> bits, CilSide cil, IReadOnlyList<(ulong Address, uint Size)> before, ref NativeSide native, ref string? difference, ref int eventIndex)
+        // 用机器码核对：同一组输入，把这一次换成那个方法登记的机器码再跑一遍，全部事件、内存和返回时的结果都相同，才当成对它的调用重新比较。
+        // 核对不出来就维持原来的差别。返回这一组输入靠几次核对。
+        int Identify(World world, IReadOnlyList<byte[]> bits, CilSide cil, IReadOnlyList<(ulong Address, uint Size)> before, ref NativeSide native, ref string? difference, ref int eventIndex)
         {
             var known = new List<Substitution>();
             NativeSide Run(Substitution next)
@@ -349,26 +369,38 @@ internal static partial class ExecutionCheck
                 machine.Covered.UnionWith(before);
                 return machine.Run(world, tested, signature, bits, cil.Callees, entry, [.. known, next]);
             }
-            while (difference is not null && known.Count < MaxIdentified && cil.CallSites.TryGetValue(eventIndex, out var call) && !call.Eligible)
+            // 跑不完、对照器分类不了的都不算核对出来。
+            NativeSide? Probe(int visit, MethodRef method, SubstitutionKind kind)
             {
-                var walked = machine.Covered.ToArray();
+                try { return Run(new(visit, method, kind)); }
+                catch (Exception e) when (e is Unsupported or InvalidDataException) { return null; }
+            }
+            var walked = machine.Covered.ToArray();
+            while (difference is not null && !budget.MethodExhausted && cil.CallSites.TryGetValue(eventIndex, out var call) && !call.Eligible)
+            {
                 Substitution? identified = null;
                 for (var visit = 0; visit < native.Unidentified.Count && identified is null; visit++)
                 {
-                    if (native.Unidentified[visit].Event != eventIndex) continue;
-                    try
-                    {
-                        if (Trace.Compare(world, native, Run(new(visit, call.Callee, AsCall: false)), out _) is null) identified = new(visit, call.Callee, AsCall: true);
-                    }
-                    catch (Unsupported) { } // 那个方法的机器码跑不完，核对不成：已经看到的差别照样算
+                    var (address, at) = native.Unidentified[visit];
+                    // 这一次走入已经认过：剩下的差别在实参上，不是身份的事。同一个函数在一个方法里也只能是一个方法。
+                    if (at != eventIndex || known.Any(k => k.Visit == visit) || identities.TryGetValue(address, out var other) && other.Method != call.Callee.Method) continue;
+                    if (Probe(visit, call.Callee, SubstitutionKind.Walk) is { } copy && Probe(visit, call.Callee, SubstitutionKind.Registered) is { } own
+                        && copy.Returned == own.Returned && Trace.Compare(world, copy, own, out _) is null) identified = new(visit, call.Callee, SubstitutionKind.Call);
                 }
-                machine.Covered.Clear();
-                machine.Covered.UnionWith(walked);
-                if (identified is not { } substitution) return;
-                native = Run(substitution);
+                if (identified is not { } substitution) break;
+                if (known.Count >= maxIdentified) throw new Unsupported("一组输入里核对身份的次数超过上限");
+                try { native = Run(substitution); }
+                // 隐藏实参说明它是另一个方法：没有核对出来，原来的差别照样算。
+                catch (Exception e) when (e is AnotherMethod or InvalidDataException) { break; }
+                identities.TryAdd(native.Unidentified[substitution.Visit].Address, substitution.Method);
+                relied.Add((native.Unidentified[substitution.Visit].Address, substitution.Method));
                 known.Add(substitution);
+                walked = machine.Covered.ToArray();
                 difference = Trace.Compare(world, native, cil, out eventIndex);
             }
+            machine.Covered.Clear();
+            machine.Covered.UnionWith(walked);
+            return known.Count;
         }
 
         // 一次重跑重建所有用例和覆盖统计，方法的预算不重置。
@@ -376,6 +408,9 @@ internal static partial class ExecutionCheck
         {
             FieldRef[] statics;
             machine.Covered.Clear();
+            identities.Clear();
+            relied.Clear();
+            reliedCases = 0;
             statics = interpreter.StaticFields(executed, tested).Distinct().ToArray();
             var throwPlan = ThrowPlans(tested, executed, cecil, interpreter, index, budget);
             var throwCases = 0;
@@ -400,7 +435,7 @@ internal static partial class ExecutionCheck
                 {
                     foreach (var field in statics) world.PrepareStatic(field);
                     var (bits, values) = Arguments(world, interpreter, tested, signature);
-                    var (cil, native, difference, eventIndex) = Both(world, bits, values);
+                    var (cil, native, difference, eventIndex, reliedOn) = Both(world, bits, values);
                     if (arrayAccesses is not null)
                     {
                         var completed = cil.ArrayAccesses!.Where(arrayInstructions.Contains).ToArray();
@@ -419,6 +454,7 @@ internal static partial class ExecutionCheck
                     if (difference is not null)
                         mismatches.Add($"种子 {seed}：{difference}");
                     else matches++;
+                    if (difference is null && reliedOn) reliedCases++;
                     if (verbose && difference is not null)
                     {
                         Console.WriteLine($"    种子 {seed} 原生：{string.Join(" | ", native.Events.Select(e => e.Text))}");
@@ -457,7 +493,7 @@ internal static partial class ExecutionCheck
                     {
                         foreach (var field in statics) world.PrepareStatic(field);
                         var (bits, values) = Arguments(world, interpreter, tested, signature);
-                        var (cil, native, difference, eventIndex) = Both(world, bits, values);
+                        var (cil, native, difference, eventIndex, reliedOn) = Both(world, bits, values);
                         if (difference is not null)
                         {
                             if (interpreter.Retry(cil, eventIndex, out var exhausted)) return null;
@@ -475,6 +511,7 @@ internal static partial class ExecutionCheck
                             break;
                         }
                         matches++;
+                        if (reliedOn) reliedCases++;
                         var afterStats = machine.ComputeCoverageStats(function);
                         if (afterStats.MissingBytes < currentStats.MissingBytes)
                         {
@@ -558,8 +595,13 @@ internal static partial class ExecutionCheck
     /// <summary>按 ABI 合成实参：this 为声明类型（或其具体子类）的对象，值类型的 this 为指向数据的指针；其余参数按类型取值。</summary>
     internal static (List<byte[]> Bits, List<StackValue> Values) Arguments(World world, CilInterpreter interpreter, MethodRef method, NativeAbiSignature signature)
     {
+        var bits = ArgumentBytes(world, method, signature);
+        return (bits, StructAbi.ArgumentTypes(method).Zip(bits, interpreter.FromBytes).ToList());
+    }
+
+    internal static List<byte[]> ArgumentBytes(World world, MethodRef method, NativeAbiSignature signature)
+    {
         var bits = new List<byte[]>();
-        var values = new List<StackValue>();
         var types = StructAbi.ArgumentTypes(method);
         for (var position = 0; position < types.Length; position++)
         {
@@ -575,8 +617,7 @@ internal static partial class ExecutionCheck
             }
             else bytes = world.ValueBytes(type, $"arg{position}");
             bits.Add(bytes);
-            values.Add(interpreter.FromBytes(type, bytes));
         }
-        return (bits, values);
+        return bits;
     }
 }

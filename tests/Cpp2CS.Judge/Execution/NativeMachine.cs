@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using Cpp2CS.Facts;
+using Cpp2CS.Ir;
 using Cpp2CS.Machine.Flow;
 using Cpp2CS.Model;
 
@@ -12,8 +13,14 @@ internal sealed class NativeSide(World world, INativeMemory memory) : Side(world
     protected override void Store(ulong address, ReadOnlySpan<byte> bytes) => memory.Write(address, bytes);
     public void Logged(ulong address, ReadOnlySpan<byte> bytes) => Log(address, bytes);
     public void StopNoReturn() => Result = "noreturn";
-    /// <summary>依次走进的没有身份的函数，各记下当时已经有几个事件。</summary>
+    /// <summary>依次走进的没有身份的托管函数，各记下当时已经有几个事件。</summary>
     public List<(ulong Address, int Event)> Unidentified { get; } = [];
+    /// <summary>走进过的运行时 helper：照机器码执行，但它们不是任何托管方法的副本。</summary>
+    public HashSet<ulong> Helpers { get; } = [];
+    /// <summary>核对身份的那一次走入返回时的结果，按要核对的方法的返回类型取；为 null 时没有正常返回。</summary>
+    public string? Returned { get; set; }
+    /// <summary>被测方法返回时两个结果寄存器的内容，不论它声明返回什么。</summary>
+    public (ulong Integer, ulong Vector) ResultRegisters { get; set; }
 }
 
 /// <summary>
@@ -164,6 +171,9 @@ internal sealed partial class NativeMachine : IDisposable
     {
         var start = entry ?? method.Method.Address;
         function = facts.Code.At(start) ?? throw new Unsupported("入口不在代码地图中");
+        // 堆在每次执行开始时都是空的：上一次用过的地方清零，登记的填充去掉。
+        if (side is not null) platform.Write(World.HeapBase, new byte[Math.Min(side.HeapTop - World.HeapBase, World.HeapSize)]);
+        world.ForgetHeapPadding();
         side = new NativeSide(world, platform);
         side.BeforeWrite = CommitForWrite;
         side.BeforeThrow = OnThrowObject;
@@ -254,6 +264,7 @@ internal sealed partial class NativeMachine : IDisposable
         try
         {
             side.World.Budget.Charge(size / 4 + 1);
+            CloseWindow(address);
             var fromIndirectJump = lastBlockEndedWithIndirectJump;
             lastBlockEndedWithIndirectJump = false;
             // 递归调用自身入口也是调用（上一条执行的指令为间接跳转时按尾调用自身记事件；首次进入与直接跳转回入口维持原样）
@@ -331,7 +342,7 @@ internal sealed partial class NativeMachine : IDisposable
                 // 免得两侧共用提升器的同一个分类结论而看不出它的错误
                 if (helper.Kind is HelperKind.NullCheck or HelperKind.Unknown or HelperKind.CompareExchangeReference or HelperKind.FieldAddress or HelperKind.ReadByteArray or HelperKind.GenericHasValue && facts.Code.At(address) is { } body && body.Start == address)
                 {
-                    WalkInto(body, size);
+                    WalkInto(body, size, helper.Kind == HelperKind.Unknown && facts.Code.RegionOf(address) == CodeRegion.Managed);
                     return;
                 }
                 Helper(helper);
@@ -341,7 +352,7 @@ internal sealed partial class NativeMachine : IDisposable
             else if (side.World.Index.MethodsAt(address).FirstOrDefault() is null && facts.Code.At(address) is { } local && local.Start == address
                 && facts.Code.RegionOf(address) == CodeRegion.Managed)
             {
-                WalkInto(local, size);
+                WalkInto(local, size, identifiable: true);
                 return;
             }
             // 委托的 Invoke 由运行时实现（ECMA-335 II.14.6），原生入口只转发到 invoke_impl：照常执行这段机器码，事件由陷阱记录，与内联的委托调用相同。
@@ -359,7 +370,7 @@ internal sealed partial class NativeMachine : IDisposable
                 && facts.Code.RegionOf(address) == CodeRegion.Runtime)
             {
                 OutsideFrozenRuntimeFunctions.Add(address);
-                WalkInto(runtime, size);
+                WalkInto(runtime, size, identifiable: false);
                 return;
             }
             else Call(address);
@@ -378,7 +389,9 @@ internal sealed partial class NativeMachine : IDisposable
 
     private void Finish()
     {
+        CloseWindow(World.Sentinel, finished: true);
         CommitAllPendingNew();
+        side.ResultRegisters = (GetPiece(new(Storage.Gpr(0), 64, 0)), GetPiece(new(Storage.Vec(0), 64, 0)));
         var returned = tested.Return;
         if (returned is null) side.Return("void");
         else side.Return(string.Join(", ", side.World.Index.StructAbi.Observable(testedReturnType,
@@ -409,7 +422,7 @@ internal sealed partial class NativeMachine : IDisposable
         var instance = side.World.MethodOfInfo(hidden) ?? throw new Unsupported($"调用 {callee} 时隐藏实参 0x{hidden:x} 不是合成的 MethodInfo");
         // 被调方不读隐藏实参时，寄存器里可能仍是调用方的 MethodInfo。
         if (instance.Method != callee.Method)
-            throw new Unsupported($"调用 {callee} 时隐藏实参 MethodInfo 属于另一方法 {instance}");
+            throw new AnotherMethod($"调用 {callee} 时隐藏实参 MethodInfo 属于另一方法 {instance}");
         return instance;
     }
 

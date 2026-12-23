@@ -230,6 +230,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
     public CilSide Run(World world, MethodDefinition method, MethodRef tested, IReadOnlyList<StackValue> arguments)
     {
         var side = new CilSide(world);
+        world.ForgetHeapPadding();
         world.Active = side;
         world.Budget.Begin();
         try

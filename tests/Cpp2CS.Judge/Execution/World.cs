@@ -7,7 +7,10 @@ using Cpp2CS.Model;
 namespace Cpp2CS.Judge.Execution;
 
 /// <summary>合成环境不足以执行（缺类型、不支持的 helper 等）：该用例判为不可检查。</summary>
-internal sealed class Unsupported(string reason) : Exception(reason);
+internal class Unsupported(string reason) : Exception(reason);
+
+/// <summary>隐藏的 MethodInfo 实参属于另一个方法：被调方不是想的那个。</summary>
+internal sealed class AnotherMethod(string reason) : Unsupported(reason);
 
 /// <summary>
 /// 跨用例共用的索引：地址 ↔ 方法、无代码方法的伪入口、抽象类型的具体实现候选。伪入口按首次使用的顺序分配，同一次运行内确定。
@@ -123,9 +126,16 @@ internal sealed class WorldIndex
         return method with { TypeArguments = method.TypeArguments.Select(a => a.Substitute(within.Arguments, [])).ToArray() };
     }
 
-    /// <summary>运行时类型是 type 的对象能不能当成 target 用。对象头里是值类型时它是装箱的值，也是 object、ValueType 和它实现的接口的实例。</summary>
+    /// <summary>
+    /// 运行时类型是 type 的对象能不能当成 target 用。对象头里是值类型时它是装箱的值，也是 object、ValueType 和它实现的接口的实例；
+    /// 装箱的 T 又是 Nullable&lt;T&gt; 的实例（ECMA-335 III.4.6）。
+    /// </summary>
     public bool IsInstance(TypeRef type, TypeRef target) =>
-        Types.IsAssignable(type, target) || !ManagedTypes.IsReferenceType(type) && Types.IsBoxAssignable(type, target);
+        Types.IsAssignable(type, target) || !ManagedTypes.IsReferenceType(type) && (Types.IsBoxAssignable(type, target)
+            || target is DefinitionRef { Definition.FullName: "System.Nullable", Arguments: [var inner] } && inner.Equals(type));
+
+    /// <summary>单元用：把一个入口当成没有登记，原生调用它时照机器码走进去。方法到入口的对应不变。</summary>
+    internal void Unregister(ulong address) => byAddress.Remove(address);
 
     /// <summary>地址上的方法（ICF 合并的全部所有者，或伪入口对应的方法）。</summary>
     public IReadOnlyList<MethodRef> MethodsAt(ulong address) =>

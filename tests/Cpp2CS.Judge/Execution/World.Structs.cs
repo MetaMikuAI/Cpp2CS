@@ -18,6 +18,9 @@ internal sealed partial class World
         return value;
     }
 
+    /// <summary>堆在每一侧开始执行时都是空的：上一次执行在堆上登记的填充要去掉，否则同一地址换成别的对象后，它的真实字节会被当成填充。</summary>
+    public void ForgetHeapPadding() => padding.RemoveWhere(address => address - HeapBase < HeapSize);
+
     public bool Observable(ulong address) => Compared(address) && !padding.Contains(address);
 
     /// <summary>仅排除已由字段布局证明的结构体填充；普通对象/运行时数据的比较规则不变。</summary>

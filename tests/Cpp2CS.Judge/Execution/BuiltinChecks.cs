@@ -26,8 +26,10 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         LocalStorage();
         ComputedNaN();
         Unidentified();
+        Misnamed();
         LocalAddress();
         Repeated();
+        CleanHeap();
     }
 
     /// <param name="covered">机器码要基本走到，免得样本根本没有用到这个内建；接收者的输入总不为空，检查它的分支走不到。</param>
@@ -45,7 +47,7 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
 
     private MethodRef? Find(string type, string name, Func<MethodDef, bool>? matches = null)
     {
-        var method = facts.Model.Types.FirstOrDefault(t => t.FullName == type)?.Methods.FirstOrDefault(m => m.Name == name && m.Address != 0 && matches?.Invoke(m) != false);
+        var method = facts.Model.Types.Where(t => t.FullName == type).SelectMany(t => t.Methods).FirstOrDefault(m => m.Name == name && m.Address != 0 && matches?.Invoke(m) != false);
         checks.True(method is not null, $"映像里有样本方法 {type}.{name}");
         return method is null ? null : new(method, [], []);
     }
@@ -292,6 +294,9 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
             checks.Equal($"return 0x{(expected ? 1 : 0)}", new CilInterpreter(body.Model(), index).Run(world, body.Definition, vehicle, [StackValue.O(world.String("abc"))]).Result, $"装箱的 int 是不是 {target}");
         }
         checks.True(index.IsInstance(Types.String, Types.Object) && !index.IsInstance(Types.Object, Types.String), "引用类型照旧");
+        DefinitionRef Nullable(TypeRef of) => new(Types.Corlib("System.Nullable").Definition, [of]);
+        checks.True(index.IsInstance(Types.Int32, Nullable(Types.Int32)) && !index.IsInstance(Types.Int32, Nullable(Types.Corlib("System.Int64"))) && !index.IsInstance(Types.String, Nullable(Types.Int32)),
+            "装箱的 int 是 Nullable<int> 的实例，不是 Nullable<long> 的");
     }
 
     /// <summary>装箱输入：凡是装箱值放得进去的声明类型都要有，不只是 object。</summary>
@@ -489,26 +494,193 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
                 if (target != span) il.Emit(OpCodes.Pop);
                 il.Emit(OpCodes.Ret);
             });
-            Right(Write(span, 0), "调用没有登记的副本，带实参");
+            // 事件、内存、返回都相同，但有的基本块没有走到：不能算全部一致。
+            var limited = judge.Run(Write(span, 0), extra: 96);
+            checks.True(limited.Verdict == ExecutionVerdict.Partial && limited.Matches == limited.TotalCases && limited.Detail.Contains("没有证明是同一个方法"), $"副本认对了，没有走全，应当是部分一致：{limited.Verdict.Label()} {limited.Detail}");
             Wrong(Write(span, 1), "副本认对了，实参写错");
             // 只有接收者一个实参，与副本收到的相同：只有执行两份机器码才看得出不是同一个方法。
             if (Find("System.IO.StreamWriter", "get_LeaveOpen") is { } other) Wrong(Write(other, 0), "副本写成了实参看不出差别的另一个方法");
         }
     }
 
+    /// <summary>
+    /// 每次执行开始时堆是空的。前一次在堆上登记的填充要是留着，后一次同一地址上别的对象的真实字节会被当成填充，写错了也看不出来；
+    /// 前一次写过的内容留着，读到没有分配的地方就会读出东西。
+    /// </summary>
+    private void CleanHeap()
+    {
+        var world = new World(index, 0, new Hints([], []), null);
+        int Hidden() => Enumerable.Range(0, 64).Count(i => !world.Observable(World.HeapBase + (ulong)i));
+        void Fill() => world.RegisterObject(World.HeapBase, new DefinitionRef(Types.Corlib("System.Nullable").Definition, [Types.Int32]));
+        var length = Types.CorlibMethod("System.String", "get_Length")!;
+        Fill();
+        checks.True(Hidden() > 0, "可空的 int 有填充字节");
+        judge.Native(length, world);
+        checks.Equal(0, Hidden(), "再执行一次原生之前，堆上登记的填充要去掉");
+        Fill();
+        var body = new UnitBody(length, (_, il) => { il.Emit(OpCodes.Ldc_I4_0); il.Emit(OpCodes.Ret); });
+        new CilInterpreter(body.Model(), index).Run(world, body.Definition, length, [StackValue.O(world.String("abc"))]);
+        checks.Equal(0, Hidden(), "解释 CIL 之前也一样");
+        if (Find("System.Text.StringBuilder", ".ctor", m => m.Parameters.Count == 0) is not { } create) return;
+        byte[] Heap(NativeSide side) { var bytes = new byte[0x100]; side.Read(World.HeapBase, bytes); return bytes; }
+        checks.True(Heap(judge.Native(create, new World(index, 0, new Hints([], []), null))).Any(b => b != 0), "构造函数在堆上分配了数组");
+        checks.True(Heap(judge.Native(length, new World(index, 0, new Hints([], []), null))).All(b => b == 0), "再执行别的方法时，堆上没有上一次的内容");
+    }
+
     /// <summary>核对身份要把同一组输入的原生再执行几次。方法的泛型上下文没有初始化时，两次都要从没有初始化走起，结果相同。</summary>
     private void Repeated()
     {
-        var (ran, differences) = (0, new List<string>());
-        foreach (var entry in facts.Registrations.Entries.Where(e => e.Address != 0 && e.Method is { IsClosed: true, MethodArguments.Count: > 0 } m && !m.MethodArguments.Any(SharedTypes.IsFullyShared)
-            && facts.Registrations.Rgctx.ContainsKey((m.Method.Owner.Assembly, m.Method.Token))).DistinctBy(e => e.Address).Take(400))
+        var (ran, differences, helpers, walked) = (0, new List<string>(), new HashSet<ulong>(), new HashSet<ulong>());
+        var generic = facts.Registrations.Entries.Where(e => e.Address != 0 && e.Method is { IsClosed: true, MethodArguments.Count: > 0 } m && !m.MethodArguments.Any(SharedTypes.IsFullyShared)
+            && facts.Registrations.Rgctx.ContainsKey((m.Method.Owner.Assembly, m.Method.Token))).DistinctBy(e => e.Address).Take(400).Select(e => (Method: e.Method!, e.Address));
+        // 这个类里有方法调用没有内联的判空。
+        var plain = facts.Model.Types.Where(t => t.FullName == "System.Runtime.Serialization.Formatters.Binary.__BinaryParser").SelectMany(t => t.Methods).Where(m => m.Address != 0).Select(m => (Method: new MethodRef(m, [], []), m.Address));
+        foreach (var (method, address) in generic.Concat(plain))
         {
-            var (first, difference) = judge.Twice(new(entry.Method!, (_, il) => il.Emit(OpCodes.Ret)), entry.Address, seed: 1);
+            var (first, difference) = judge.Twice(new(method, (_, il) => il.Emit(OpCodes.Ret)), address, seed: 1, walked, helpers);
             if (first) ran++;
-            if (difference is not null) differences.Add($"{entry.Method}：{difference}");
+            if (difference is not null) differences.Add($"{method}：{difference}");
         }
-        checks.True(ran > 50, $"泛型方法的原生执行得出结果的有 {ran} 个");
+        checks.True(ran > 50, $"原生执行得出结果的有 {ran} 个");
         checks.Equal("", string.Join("；", differences.Take(3)), $"同一组输入再执行一次原生，结果相同（{differences.Count} 个不同）");
+        // 运行时的 helper 不是任何托管方法的副本：走进去照机器码执行，但不拿来核对身份。
+        checks.True(helpers.Count > 0 && walked.Count > 0 && !walked.Overlaps(helpers) && walked.All(a => facts.Code.RegionOf(a) == CodeRegion.Managed && facts.Helpers.FrozenAt(a) is null or { Kind: HelperKind.Unknown }),
+            $"走进的运行时 helper {helpers.Count} 个，都不算没有身份的函数；没有登记的托管函数 {walked.Count} 个");
+    }
+
+    /// <summary>
+    /// 原生调用的函数没有登记，CIL 写成了另一个方法，抽到的输入上两份机器码走法又都相同：只能是部分一致，不能算全部一致。
+    /// 返回的值不同时，哪怕后面走的是同一条路也是不一致。
+    /// </summary>
+    private void Misnamed()
+    {
+        // 样本方法只有一次调用，实参就是它自己的形参。
+        void Forwarding(string owner, string name, string target, string right, string wrong, string reason)
+        {
+            if (Find(owner, name) is not { } tested || Find(target, right) is not { } original || Find(target, wrong) is not { } other) return;
+            UnitBody Body(MethodRef called) => new(tested, (b, il) =>
+            {
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Call, b.Method(called));
+                il.Emit(OpCodes.Ret);
+            });
+            var hidden = judge.Unregistered(original);
+            var (correct, mistaken) = (hidden.Run(Body(original), extra: 96), hidden.Run(Body(other), extra: 96));
+            checks.True(correct.Verdict == ExecutionVerdict.Verified, $"{name}：入口没有登记，写成原来的方法，两份机器码是同一份，应当一致：{correct.Verdict.Label()} {correct.Matches}/{correct.TotalCases} {correct.Detail}");
+            checks.True(mistaken.Verdict == ExecutionVerdict.Partial && mistaken.Matches == mistaken.TotalCases && mistaken.Detail.Contains(reason),
+                $"{name}：写成 {wrong}，每一组都走得相同，也只能是部分一致：{mistaken.Verdict.Label()} {mistaken.Matches}/{mistaken.TotalCases} {mistaken.Detail}");
+        }
+        Forwarding("System.RuntimeType", "IsByRefImpl", "System.RuntimeTypeHandle", "IsByRef", "IsArray", "单独执行就不同");
+        Forwarding("UnityEngine.MonoBehaviour", "print", "UnityEngine.Debug", "Log", "LogError", "没有走全");
+
+        // 每一次都在里面抛空引用，两份机器码看不出差别。
+        const string Task = "System.Threading.Tasks.Task", Debugger = "System.Threading.Tasks.DebuggerSupport";
+        if (Find(Task, "FinishStageThree") is { DeclaringType: DefinitionRef task } && Find(Debugger, "AddToActiveTasks") is { } add && Find(Debugger, "AddToActiveTasksNonInlined") is { } adding && Find(Debugger, "RemoveFromActiveTasksNonInlined") is { } removing)
+        {
+            UnitBody Add(MethodRef called) => new(add, (b, il) =>
+            {
+                var end = il.Create(OpCodes.Ret);
+                il.Emit(OpCodes.Ldsfld, b.Field(new(task.Definition.Fields.Single(f => f.Name == "s_asyncDebuggingEnabled"), task)));
+                il.Emit(OpCodes.Brfalse, end);
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Call, b.Method(called));
+                il.Append(end);
+            });
+            var hidden = judge.Unregistered(adding);
+            // 到了次数上限：没有核对完，不是不一致。
+            var stopped = hidden.Run(Add(adding), identified: 0);
+            checks.True(stopped.Verdict is ExecutionVerdict.Partial && stopped.Detail.Contains("次数超过上限") && !stopped.Detail.Contains("不一致"), $"AddToActiveTasks：核对次数到了上限，应当不下结论：{stopped.Verdict.Label()} {stopped.Detail}");
+            var (correct, mistaken) = (hidden.Run(Add(adding), extra: 96), hidden.Run(Add(removing), extra: 96));
+            checks.True(correct.Verdict == ExecutionVerdict.Verified, $"AddToActiveTasks：写成原来的方法，应当一致：{correct.Verdict.Label()} {correct.Detail}");
+            checks.True(mistaken.Verdict == ExecutionVerdict.Partial && mistaken.Detail.Contains("没有走全"), $"AddToActiveTasks：写成 Remove，每次都抛空引用，不能算全部一致：{mistaken.Verdict.Label()} {mistaken.Matches}/{mistaken.TotalCases} {mistaken.Detail}");
+        }
+
+        // 两个泛型方法在这组输入上走法相同，隐藏的 MethodInfo 却是另一个的：已经看到的差别照样算，不能变成没有结论。
+        var find = facts.Registrations.Entries.FirstOrDefault(e => e.Address != 0 && e.Method is { Method: { Name: "IndexOf", Owner.FullName: "System.Collections.Generic.List", Parameters.Count: 1 }, TypeArguments: [var t] } && t.Equals(Types.Object));
+        checks.True(find is not null, "映像里有样本方法 List<object>.IndexOf");
+        if (find?.Method is { } search)
+        {
+            MethodRef Range(string name) => new(Types.Corlib("System.Array").Definition.Methods.Single(m => m.Name == name && m.GenericParameters.Count == 1 && m.Parameters.Count == 4), [], [Types.Object]);
+            FieldRef ListField(string name) => new(search.Method.Owner.Fields.Single(f => f.Name == name), search.DeclaringType);
+            UnitBody Search(string name) => new(search, (b, il) =>
+            {
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldfld, b.Field(ListField("_items")));
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Ldc_I4_0);
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldfld, b.Field(ListField("_size")));
+                il.Emit(OpCodes.Call, b.Method(Range(name)));
+                il.Emit(OpCodes.Ret);
+            });
+            var hidden = judge.Unregistered(Range("IndexOf"));
+            var (correct, mistaken) = (hidden.Run(Search("IndexOf"), entry: find.Address), hidden.Run(Search("LastIndexOf"), entry: find.Address));
+            checks.True(correct.Verdict == ExecutionVerdict.Verified, $"List.IndexOf：写成原来的方法，应当一致：{correct.Verdict.Label()} {correct.Matches}/{correct.TotalCases} {correct.Detail}");
+            checks.True(mistaken.Verdict == ExecutionVerdict.Mismatch && mistaken.Matches == 0 && !mistaken.Detail.Contains("不可检查"), $"List.IndexOf：写成 LastIndexOf，每一组都应当不一致：{mistaken.Verdict.Label()} {mistaken.Matches}/{mistaken.TotalCases} {mistaken.Detail}");
+        }
+
+        // 同一个没有登记的函数，一处写成一个方法，另一处写成另一个。
+        const string Table = "Mono.Globalization.Unicode.MSCompatUnicodeTable";
+        if (Find("Mono.Globalization.Unicode.SimpleCollator", "Level1") is { } level && Find(Table, "Level1") is { } one && Find(Table, "Level2") is { } two)
+        {
+            UnitBody Level(MethodRef low, MethodRef high) => new(level, (b, il) =>
+            {
+                var above = il.Create(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Ldc_I4, 0x3000);
+                il.Emit(OpCodes.Bge, above);
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Call, b.Method(low));
+                il.Emit(OpCodes.Ret);
+                il.Append(above);
+                il.Emit(OpCodes.Call, b.Method(high));
+                il.Emit(OpCodes.Ret);
+            });
+            var hidden = judge.Unregistered(one);
+            var (correct, mistaken) = (hidden.Run(Level(one, one), extra: 96), hidden.Run(Level(one, two), extra: 96));
+            checks.True(correct.Verdict == ExecutionVerdict.Verified, $"SimpleCollator.Level1：两处都写成原来的方法，应当一致：{correct.Verdict.Label()} {correct.Matches}/{correct.TotalCases} {correct.Detail}");
+            checks.True(mistaken.Verdict == ExecutionVerdict.Mismatch, $"SimpleCollator.Level1：同一个函数写成两个方法，应当不一致：{mistaken.Verdict.Label()} {mistaken.Matches}/{mistaken.TotalCases} {mistaken.Detail}");
+        }
+
+        // 读出来只用来判断一位，另一个属性把别的位去掉了：走同一条路，返回的值不同。
+        if (Find(Task, "FinishStageThree") is not { } finish || Find(Task, "get_Options") is not { } options || Find(Task, "get_CreationOptions") is not { } creation
+            || Find(Task, "FinishContinuations") is not { } continuations || Find(Task, "ProcessChildCompletion") is not { } completion || Find("System.Threading.Thread", "MemoryBarrier") is not { } barrier) return;
+        FieldRef Field(string name) => new(finish.Method.Owner.Fields.Single(f => f.Name == name), finish.DeclaringType);
+        UnitBody Finish(MethodRef read) => new(finish, (b, il) =>
+        {
+            var rest = il.Create(OpCodes.Ldarg_0);
+            void Load(string field)
+            {
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldfld, b.Field(Field(field)));
+            }
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldnull);
+            il.Emit(OpCodes.Stfld, b.Field(Field("m_action")));
+            Load("m_parent");
+            il.Emit(OpCodes.Brfalse, rest);
+            Load("m_parent");
+            il.Emit(OpCodes.Call, b.Method(read));
+            il.Emit(OpCodes.Ldc_I4_8);
+            il.Emit(OpCodes.And);
+            il.Emit(OpCodes.Brtrue, rest);
+            Load("m_stateFlags");
+            il.Emit(OpCodes.Call, b.Method(barrier));
+            il.Emit(OpCodes.Ldc_I4_4);
+            il.Emit(OpCodes.And);
+            il.Emit(OpCodes.Brfalse, rest);
+            Load("m_parent");
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Callvirt, b.Method(completion));
+            il.Append(rest);
+            il.Emit(OpCodes.Call, b.Method(continuations));
+            il.Emit(OpCodes.Ret);
+        });
+        var unregistered = judge.Unregistered(options);
+        var same = unregistered.Run(Finish(options), extra: 96);
+        checks.True(same.Verdict == ExecutionVerdict.Verified, $"FinishStageThree：写成原来的属性，应当一致：{same.Verdict.Label()} {same.Matches}/{same.TotalCases} {same.Detail}");
+        var different = unregistered.Run(Finish(creation), extra: 96);
+        checks.True(different.Verdict == ExecutionVerdict.Mismatch, $"FinishStageThree：写成返回值不同的另一个属性，应当不一致：{different.Verdict.Label()} {different.Matches}/{different.TotalCases} {different.Detail}");
     }
 
     /// <summary>

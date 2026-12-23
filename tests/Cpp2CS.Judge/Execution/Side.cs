@@ -17,6 +17,8 @@ internal abstract partial class Side(World world)
     private readonly Dictionary<ulong, byte> written = new();
     private readonly List<(ulong Address, byte Value)> log = [];
     private ulong heapTop = World.HeapBase;
+    /// <summary>堆用到哪里。</summary>
+    public ulong HeapTop => heapTop;
     private ulong exceptionTop = World.ExceptionBase;
     private int calls;
     private readonly List<(ulong Address, int Size, int Argument)> argumentCopies = [];
