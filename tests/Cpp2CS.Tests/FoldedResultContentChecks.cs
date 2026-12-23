@@ -1,4 +1,5 @@
 using System.Reflection;
+using Cpp2CS.Contracts;
 using Cpp2CS.Ir;
 using Cpp2CS.Machine.Flow;
 using Cpp2CS.Model;
@@ -56,6 +57,39 @@ internal static class FoldedResultContentChecks
         check.True(Resolve(replace, 0, reads: true).Method?.Method == second.Getter, "作为 ref 实参的内容传入时，按所指的类型选定");
         check.True(Resolve(replace, 0, reads: false).Method is null, "反例：被调方只写入那个单元时，原来的内容没有被使用");
         check.True(Resolve(second.Apply, -1, reads: true, named: false).Method is null, "反例：不知道传给哪个方法时没有依据");
+
+        // 结果写在单元里：经缓冲区返回，或由 out 实参带出，之后只按 ref this 使用。有人用这个单元，不说明调用要有返回寄存器。
+        var large = f.AddType("Types.dll", "Large", TypeAttributes.Public | TypeAttributes.SequentialLayout, valueType: true);
+        large.Size = 24;
+        large.Fields = [.. Enumerable.Range(0, 3).Select(i => new FieldDef { Index = i, Owner = large, Name = $"field{i}", Type = f.Int64, Attributes = FieldAttributes.Public, Offset = i * 8 })];
+        var largeType = new DefinitionRef(large, []);
+        var use = f.AddMethod(large, "Use", instance, f.Void, token++);
+        MethodDef[] Pair(bool output) => [.. new[] { "First", "Second" }.Select(n => output
+            ? f.AddMethod(host!, "Fill" + n, shared, f.Void, token++, new ParameterDef("item", new ByRefRef(largeType), ParameterAttributes.Out, null, false))
+            : f.AddMethod(host!, "Make" + n, shared, largeType, token++, f.Param("system", f.Object)))];
+        CallBinding Written(bool output)
+        {
+            var pair = Pair(output);
+            var slot = new Cell(0, LocalSpace.Frame, -24, 24, null);
+            var (made, used) = (new Variable(slot.Storage, 1), new Variable(slot.Storage, 2));
+            Storage buffer = output ? Storage.Gpr(0) : Storage.Gpr(8);
+            var make = new Call(0x10, CallKind.Direct, Expr.C(entry, 64))
+            {
+                Sources = output ? [buffer, Storage.Gpr(1)] : [Storage.Gpr(0), Storage.Gpr(1), buffer],
+                Arguments = output ? [new FrameAddress(-24), Expr.C(0, 64)] : [new Use(new Variable(Storage.Gpr(0), 0), 64), Expr.C(0, 64), new FrameAddress(-24)],
+                Results = [slot.Storage], Defines = [made], Memory = [new(slot.Storage, output ? 0 : MachineSignature.ReturnIndex, 192, 0, 0, 192, true)],
+            };
+            var consume = new Call(0x20, CallKind.Direct, Expr.C(others, 64))
+            {
+                Resolved = new(use, [], []), Sources = [Storage.Gpr(0), Storage.Gpr(1), slot.Storage], Arguments = [new FrameAddress(-24), Expr.C(0, 64), new Use(made, 192)],
+                Results = [slot.Storage], Defines = [used], Memory = [new(slot.Storage, -1, 192, 0, 0, 192, false), new(slot.Storage, -1, 192, 0, 0, 192, true)],
+            };
+            FoldedCallChecks.AnalyzeFoldedMethodRefs(f, entry, [.. pair.Select(m => new MethodRef(m, [], []))], caller,
+                [new Block(0) { End = 0x30, Statements = [make, consume, new Return(0x24)] }], make, out var binding, out _, out _, new([slot]));
+            return binding;
+        }
+        check.True(Written(output: false) is { SurvivingCandidates.Count: 2 }, "经缓冲区返回、结果只按 ref this 使用时，候选不因为没有返回寄存器出局");
+        check.True(Written(output: true) is { SurvivingCandidates.Count: 2 }, "out 实参带出的内容只按 ref this 使用时同样");
     }
 
     private static TypeDef? host;

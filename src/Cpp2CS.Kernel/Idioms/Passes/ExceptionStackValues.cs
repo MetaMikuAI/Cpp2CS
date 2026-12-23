@@ -327,16 +327,18 @@ internal static class ExceptionStackValues
                                 return store.Value is Use { Width: 64 } value ? value.Variable : null;
                     return null;
                 }
-                // 数组止于上方的 32 位长度槽；没有找到时按最多九格算。
-                lengths ??= Lengths(function, Pushes, layout);
-                var above = stores.Where(s => s is { Value.Width: 32, Target: FrameAddress held } && held.Offset > buffer && lengths.Contains(held.Offset))
-                    .Select(s => ((FrameAddress)s.Target).Offset).Append(buffer + 72).Min();
                 // 数组内容的写入。长度和下标按整数运算或常量写入，异常对象不是。
-                bool WritesData(Stmt statement) => statement is Store store
-                    && (Pushes(store.Target)?.Buffer == buffer || store.Target is FrameAddress field && field.Offset >= buffer && field.Offset < above)
+                bool WritesWithin(Stmt statement, long limit) => statement is Store store
+                    && (Pushes(store.Target)?.Buffer == buffer || store.Target is FrameAddress field && field.Offset >= buffer && field.Offset < limit)
                     && Strip(Expand(store.Value)) is not (Const or Binary { Op: BinOp.Add or BinOp.Sub });
-                // 空栈的内容取 0、把 -1 折叠进基址，都只对异常栈成立：它的内容只在 catch 路径上写入。普通数组从第一个元素读起。
+                // 数组止于上方的 32 位长度槽，条件是长度之前确实在异常路径上压过栈：普通数组的元素里也可以存着下标。其余按最多九格算。
                 normal ??= NormalPaths(function);
+                lengths ??= Lengths(function, Pushes, layout);
+                var length = stores.Where(s => s is { Value.Width: 32, Target: FrameAddress held } && held.Offset > buffer && held.Offset < buffer + 72 && lengths.Contains(held.Offset))
+                    .Select(s => ((FrameAddress)s.Target).Offset).DefaultIfEmpty(buffer).Min();
+                var above = function.Blocks.Where(b => !normal.Contains(b)).SelectMany(b => b.Statements).Any(s => WritesWithin(s, length)) && length > buffer ? length : buffer + 72;
+                bool WritesData(Stmt statement) => WritesWithin(statement, above);
+                // 空栈的内容取 0、把 -1 折叠进基址，都只对异常栈成立：它的内容只在 catch 路径上写入。普通数组从第一个元素读起。
                 if (function.Blocks.Where(normal.Contains).SelectMany(b => b.Statements).Any(WritesData)) continue;
                 // 从 from 的 φ 之后到 to 的第 end 条语句之前，某条路径上写了数组内容。
                 bool WrittenBetween(Block from, Block to, int end)

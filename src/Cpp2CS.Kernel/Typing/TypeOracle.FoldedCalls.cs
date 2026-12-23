@@ -2355,10 +2355,6 @@ public sealed partial class TypeOracle
         }
     }
 
-    // 内存提升把 this 的写回也放进 Results。观察这个单元不能推断调用必须有返回寄存器。
-    private static bool IsReceiverWriteBack(Call call, Storage result) =>
-        result.Bank == Bank.Local && call.Memory.Any(m => m.Write && m.Value == -1 && m.Cell == result);
-
     private List<ResultUse> CollectObservedReturnTypes(Call call, out HashSet<Storage> liveRegs, out bool dereferenced)
     {
         liveRegs = [];
@@ -2369,7 +2365,8 @@ public sealed partial class TypeOracle
         for (var r = 0; r < call.Defines.Length && r < call.Results.Length; r++)
         {
             if (call.Defines[r] is not { } defVar) continue;
-            if (!observedVars!.Contains(defVar) || IsReceiverWriteBack(call, call.Results[r])) continue;
+            // 内存提升把调用写出的单元（this、out 实参、结果缓冲区）也放进 Results：有人用它们，不说明调用必须有返回寄存器。
+            if (!observedVars!.Contains(defVar) || call.Results[r].Bank == Bank.Local) continue;
             liveRegs.Add(call.Results[r]);
             var sym = values.Of(defVar);
             CollectReturnTypeUses(call, defVar, sym, new(call.Results[r], 0, 0, null), expectedTypes, ref dereferenced, []);
@@ -2526,7 +2523,7 @@ public sealed partial class TypeOracle
         {
             if (call.Defines[r] is not { } defVar || !pendingOnly && !observedVars!.Contains(defVar)) continue;
             var reg = call.Results[r];
-            if (IsReceiverWriteBack(call, reg)) continue;
+            if (reg.Bank == Bank.Local) continue;
             var maxRead = ReadWidthOfVar(call, defVar, 0, defVar.Width, pendingOnly, []);
             if (maxRead > 0)
                 maxObservedReadBits[reg] = maxObservedReadBits.TryGetValue(reg, out var prev) ? Math.Max(prev, maxRead) : maxRead;
