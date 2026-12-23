@@ -477,7 +477,7 @@ internal static partial class ExecutionCheck
         ClassInitialization.OwnerInitializedOnEntry(tested.Method) ? tested.DeclaringType : null;
 
     /// <summary>方法 IL 中的整数常量（及其 ±1、相反数 ±1）与类型操作数（isinst、newobj、box、newarr、ldtoken）。</summary>
-    private static Hints HintsOf(Mono.Cecil.MethodDefinition method, CecilModel cecil)
+    internal static Hints HintsOf(Mono.Cecil.MethodDefinition method, CecilModel cecil)
     {
         var constants = new SortedSet<ulong>();
         var types = new List<TypeRef>();
@@ -503,7 +503,7 @@ internal static partial class ExecutionCheck
                     _ => null,
                 };
                 if (type is not null && !types.Contains(type)) types.Add(type);
-                if (instruction is { OpCode.Code: Code.Unbox_Any, Operand: Mono.Cecil.TypeReference target } && cecil.Type(target) is DefinitionRef { Definition.IsValueType: true } value && !boxed.Contains(value)) boxed.Add(value);
+                if (instruction is { OpCode.Code: Code.Unbox_Any, Operand: Mono.Cecil.TypeReference target } && cecil.Type(target) is DefinitionRef { Definition: { IsValueType: true, FullName: not "System.Nullable" } } value && !boxed.Contains(value)) boxed.Add(value);
             }
             catch (Unsupported) { }
         }

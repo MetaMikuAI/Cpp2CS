@@ -93,13 +93,37 @@ internal sealed class CilSide(World world) : Side(world)
 {
     private readonly Dictionary<ulong, byte> overlay = new();
     private ulong temporaryTop = World.StackBase;
+    private readonly List<(ulong Address, int Size)> blocks = [];
+
     public ulong Temporary(int size)
     {
         var address = temporaryTop;
-        temporaryTop = (temporaryTop + (ulong)Math.Max(size, 1) + 15) & ~15UL;
+        blocks.Add((address, size));
+        // 每块之间至少空出 16 个没有分配的字节，越过末尾的读写不会碰巧落到下一块。
+        temporaryTop = (temporaryTop + (ulong)Math.Max(size, 1) + 31) & ~15UL;
         if (temporaryTop >= World.StackBase + World.StackSize / 2) throw new Unsupported("CIL 临时存储已满");
         Store(address, new byte[size]);
         return address;
+    }
+
+    /// <summary>
+    /// 栈区里的读写必须整段落在一个局部变量或分配块里。机器码的那一块可能更大，CIL 写到自己的块外再读回来，两侧看上去相同，
+    /// 其实已经踩了别的变量，所以不下结论。各块按地址递增。
+    /// </summary>
+    private void CheckBlock(ulong address, int size)
+    {
+        if (size == 0 || address + (ulong)size <= World.StackBase || address >= World.StackBase + World.StackSize) return;
+        var (low, high) = (0, blocks.Count - 1);
+        while (low <= high)
+        {
+            var middle = (low + high) / 2;
+            var block = blocks[middle];
+            if (address < block.Address) high = middle - 1;
+            else if (address >= block.Address + (ulong)block.Size) low = middle + 1;
+            else if (address + (ulong)size <= block.Address + (ulong)block.Size) return;
+            else break;
+        }
+        throw new Unsupported($"CIL 侧访问了局部变量与分配块之外的栈内存 0x{address:x}，长 {size}");
     }
 
     /// <summary>依次调用的方法（已按运行时类型分派）。</summary>
@@ -115,6 +139,7 @@ internal sealed class CilSide(World world) : Side(world)
 
     public override void Read(ulong address, Span<byte> bytes)
     {
+        CheckBlock(address, bytes.Length);
         for (var i = 0; i < bytes.Length; i++)
         {
             var a = address + (ulong)i;
@@ -134,6 +159,7 @@ internal sealed class CilSide(World world) : Side(world)
 
     protected override void Store(ulong address, ReadOnlySpan<byte> bytes)
     {
+        CheckBlock(address, bytes.Length);
         for (var i = 0; i < bytes.Length; i++) overlay[address + (ulong)i] = bytes[i];
     }
 }
