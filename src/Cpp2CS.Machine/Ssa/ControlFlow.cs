@@ -59,7 +59,7 @@ public static class ControlFlow
             var next = from.Successors[successor];
             if (!seen.Add(next)) return path;
             path.Add((next, MachineFunction.PredecessorIndex(from, successor)));
-            if (next.Handler is not null || next.IsLandingPad || next.Successors.Count != 1 || !next.Statements.All(s => s is Phi or Nop or Jump)) return path;
+            if (next.Handler is not null || next.IsLandingPad || next.Successors.Count != 1 || !next.Statements.All(s => s is Phi or Nop { Text: not "barrier" } or Jump)) return path;
         }
     }
 

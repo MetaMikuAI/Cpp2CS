@@ -65,7 +65,7 @@ public static class Fold
                 case BinOp.And when r.Value == 0:
                 case BinOp.Mul when r.Value == 0:
                     return C(0, width);
-                case BinOp.And when r.Value == Mask(width):
+                case BinOp.And when width <= 64 && r.Value == Mask(width):
                 case BinOp.Mul when r.Value == 1:
                 case BinOp.SDiv or BinOp.UDiv when r.Value == 1:
                     return left;
@@ -242,7 +242,7 @@ public static class Fold
         if (cond is Cond.Eq or Cond.Ne && left is Convert { Kind: ConvKind.ZeroExtend } z && right is Const k && (k.Value & ~Mask(z.Operand.Width)) == 0)
             return Compare(cond, z.Operand, C(k.Value, z.Operand.Width));
         if (cond is Cond.Eq or Cond.Ne && left is Convert { Kind: ConvKind.ZeroExtend } z1 && z1.Operand.Width == 1 && right is Const k1)
-            return k1.Value == 0 == (cond == Cond.Ne) ? z1.Operand : Not(z1.Operand);
+            return C(cond == Cond.Ne ? 1UL : 0, 1); // 能在 1 位里比的上一条已经处理，这里的常量大于 1
         // 模 2^n 下 x + k == c 等价于 x == c - k（cmn、add 后 cbz 都是这个形式）。64 位多半是地址，基址和偏移留给类型恢复。
         if (cond is Cond.Eq or Cond.Ne && left is Binary { Op: BinOp.Add, Right: Const amount, Width: <= 32 } shifted && right is Const target)
             return Compare(cond, shifted.Left, C(target.Value - amount.Value, shifted.Width));

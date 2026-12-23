@@ -207,7 +207,7 @@ public static class CanonicalForm
         { Kind: ConvKind.ZeroExtend, Operand: Extract { Low: > 0, Width: not (8 or 16 or 32) } field, Width: <= 64 } => Fold.ScalarExtract(field, e.Width),
         { Kind: ConvKind.SignExtend, Operand: Extract { Low: > 0, Width: not (8 or 16 or 32) } field, Width: 32 or 64 } when field.Operand.Width == e.Width =>
             new Binary(BinOp.AShr, new Binary(BinOp.Shl, field.Operand, Expr.C((ulong)(e.Width - field.Low - field.Width), e.Width), e.Width), Expr.C((ulong)(e.Width - field.Width), e.Width), e.Width),
-        { Kind: ConvKind.Truncate, Operand: Binary { Op: BinOp.LShr, Width: <= 64, Right: Const { Value: > 0 } by } shifted, Width: 8 or 16 or 32 } when by.Value + (ulong)e.Width <= (ulong)shifted.Width =>
+        { Kind: ConvKind.Truncate, Operand: Binary { Op: BinOp.LShr, Width: <= 64, Right: Const { Value: > 0 } by } shifted, Width: 8 or 16 or 32 } when by.Value < (ulong)shifted.Width && by.Value + (ulong)e.Width <= (ulong)shifted.Width =>
             Fold.Extract(shifted.Left, (int)by.Value, e.Width),
         { Kind: ConvKind.Truncate, Operand: Binary { Width: <= 64 } or Unary { Op: UnOp.Not, Width: <= 64 } } => Narrow(e.Operand, e.Width),
         { Kind: ConvKind.SIntToFloat, Operand: Ir.Convert { Kind: ConvKind.ZeroExtend, Operand.Width: 32 } positive } => e with { Kind = ConvKind.UIntToFloat, Operand = positive.Operand },
@@ -259,7 +259,7 @@ public static class CanonicalForm
             if (value is Binary { Op: BinOp.And, Right: Const mask } masked && (mask.Value & Expr.Mask(bits)) == Expr.Mask(bits)) value = masked.Left;
             else if (value is Ir.Convert { Kind: ConvKind.ZeroExtend or ConvKind.SignExtend or ConvKind.Truncate } resized && resized.Operand.Width >= bits && resized.Operand.Width <= 64) value = resized.Operand;
             else break;
-        if (value is Binary { Op: BinOp.Sub, Left: Const { Value: 0 } } negated) return new Binary(BinOp.Sub, Expr.C(0, width), Amount(negated.Right, width), width);
+        if (value is Binary { Op: BinOp.Sub, Left: Const { Value: 0 } } negated && negated.Width >= bits) return new Binary(BinOp.Sub, Expr.C(0, width), Amount(negated.Right, width), width);
         if (value is Use use && use.Width < width && use.Variable.Width >= width) return use with { Width = width };
         return Fold.Convert(value.Width > width ? ConvKind.Truncate : ConvKind.ZeroExtend, value, width);
     }
