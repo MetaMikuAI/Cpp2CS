@@ -41,6 +41,7 @@ internal static class WaistChecks
             ("3 减常量没有写成加", new Binary(BinOp.Sub, x, Expr.C(1, 64), 64), new Binary(BinOp.Add, x, Expr.C(ulong.MaxValue, 64), 64)),
             ("3 取负没有写成零减", new Unary(UnOp.Neg, x, 64), new Binary(BinOp.Sub, Expr.C(0, 64), x, 64)),
             ("3 条件写成了选择", new Select(new Compare(Cond.Eq, x, Expr.C(5, 64)), Expr.C(1, 32), Expr.C(0, 32), 32), new Select(new Compare(Cond.Eq, x, Expr.C(5, 64)), Expr.C(3, 32), Expr.C(0, 32), 32)),
+            ("3 符号位的测试没有写成与零比较", new Compare(Cond.Ne, new Binary(BinOp.And, w, Expr.C(0x80000000, 32), 32), Expr.C(0, 32)), new Compare(Cond.Slt, w, Expr.C(0, 32))),
             ("3 低位掩码没有写成扩展", new Binary(BinOp.And, x, Expr.C(0xff, 64), 64), new Binary(BinOp.And, x, Expr.C(0x7f, 64), 64)),
             ("3 循环左移", new Binary(BinOp.Rol, w, Expr.C(5, 32), 32), new Binary(BinOp.Ror, w, Expr.C(27, 32), 32)),
             ("3 移位量带着多余的掩码", new Binary(BinOp.Shl, w, new Binary(BinOp.And, w, Expr.C(31, 32), 32), 32), new Binary(BinOp.Shl, w, new Binary(BinOp.And, w, Expr.C(15, 32), 32), 32)),
@@ -59,6 +60,9 @@ internal static class WaistChecks
         // 移位、循环移位与窄除法，两个前端给出同一个式子。
         Same(check, "相等写成数值", "31c083ff050f94c0", [0x7100141f, 0x1a9f17e0], "ZeroExtend64((arg0.32 Eq 0x5))");
         Same(check, "按条件选常量", "31c085ff0f95c08d048503000000", [0x7100001f, 0x528000e8, 0x52800069, 0x1a880120], "ZeroExtend64(((arg0.32 Eq 0x0) ? 0x3 : 0x7))");
+        Expr sign = new Binary(BinOp.And, w, Expr.C(0x80000000, 32), 32);
+        check.Equal<Expr>(new Compare(Cond.Slt, w, Expr.C(0, 32)), CanonicalForm.Of(new Compare(Cond.Ne, sign, Expr.C(0, 32))), "测试最高位（arm64 按位分支）：就是小于零");
+        check.Equal<Expr>(new Compare(Cond.Sge, w, Expr.C(0, 32)), CanonicalForm.Of(new Compare(Cond.Eq, sign, Expr.C(0, 32))), "最高位为零：就是不小于零");
         Same(check, "按变量左移", "89f189f8d3e0", [0x1ac12000], "ZeroExtend64((arg0.32 Shl arg1.32))");
         Same(check, "循环左移五位", "89f8c1c005", [0x13806c00], "ZeroExtend64((arg0.32 Ror 0x1b))");
         check.Equal("3 间接调用的目标不是变量", Shapes(Calls(new Load(new Binary(BinOp.Add, x, Expr.C(8, 64), 64), 64))), "核对腰：间接调用的目标不是变量");

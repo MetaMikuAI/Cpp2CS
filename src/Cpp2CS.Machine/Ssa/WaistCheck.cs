@@ -55,6 +55,7 @@ public static class WaistCheck
         Binary { Op: BinOp.Sub, Right: Const, Width: <= 64 } => "减常量没有写成加",
         Unary { Op: UnOp.Neg, Width: <= 64 } => "取负没有写成零减",
         Select { True: Const yes, False: Const no, Width: > 1 and <= 64 } when (yes.Value, no.Value) is (1, 0) or (0, 1) => "条件写成了选择",
+        Compare { Cond: Cond.Eq or Cond.Ne, Left: Binary { Op: BinOp.And, Width: <= 64, Right: Const sign } tested, Right: Const { Value: 0 } } when sign.Value == 1UL << (tested.Width - 1) => "符号位的测试没有写成与零比较",
         Binary { Op: BinOp.And, Right: Const { Value: 0xff or 0xffff or 0xffffffff } mask, Width: <= 64 } low when mask.Value != Expr.Mask(low.Width) => "低位掩码没有写成扩展",
         Binary { Op: BinOp.Rol } => "循环左移",
         Binary { Op: BinOp.Shl or BinOp.LShr or BinOp.AShr or BinOp.Ror, Width: 32 or 64, Right: Binary { Op: BinOp.And, Right: Const kept } } shift when (kept.Value & (ulong)(shift.Width - 1)) == (ulong)(shift.Width - 1) => "移位量带着多余的掩码",

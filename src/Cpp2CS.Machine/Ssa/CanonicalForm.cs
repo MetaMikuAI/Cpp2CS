@@ -294,7 +294,7 @@ public static class CanonicalForm
 
     /// <summary>
     /// 比较：常量在右；有符号的界写成不带等号的一侧（x &gt; 4 而不是 x &gt;= 5），界在 0 上时写 0；
-    /// 数值形式的条件与常量比较就是那个条件，单独一位的测试写成与掩码比较。
+    /// 数值形式的条件与常量比较就是那个条件，单独一位的测试写成与掩码比较，最高位的测试就是与 0 比大小。
     /// </summary>
     private static Expr? Comparison(Compare e)
     {
@@ -316,6 +316,8 @@ public static class CanonicalForm
             Ir.Convert { Kind: ConvKind.ZeroExtend, Operand.Width: 1 } condition when bound.Value <= 1 => bound.Value == 1 == equal ? condition.Operand : Fold.Not(condition.Operand),
             Select { True: Const yes, False: Const no } choice when yes != no && (bound.Value == yes.Value || bound.Value == no.Value) =>
                 bound.Value == yes.Value == equal ? choice.Condition : Fold.Not(choice.Condition),
+            Binary { Op: BinOp.And, Right: Const sign } tested when bound.Value == 0 && sign.Value == 1UL << (tested.Width - 1) =>
+                new Compare(equal ? Cond.Sge : Cond.Slt, tested.Left, Expr.C(0, tested.Width)),
             Binary { Op: BinOp.And, Left: Use { Width: < 32, Variable.Width: >= 32 } part, Right: Const mask } =>
                 new Compare(e.Cond, new Binary(BinOp.And, part with { Width = 32 }, Expr.C(mask.Value, 32), 32), Expr.C(bound.Value, 32)),
             Binary { Op: BinOp.And, Left: Binary { Op: BinOp.LShr, Right: Const by } bit, Right: Const { Value: 1 } } when bound.Value <= 1 && by.Value < (ulong)bit.Width =>
