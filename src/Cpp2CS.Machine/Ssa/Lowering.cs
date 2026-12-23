@@ -11,6 +11,7 @@ public static class Lowering
     /// <summary>返回 SSA 不变量错误（构建阶段的错误带“构建: ”前缀）；空表示成功。</summary>
     public static List<string> Registers(MachineFunction function, CallingConvention convention, ICallModel calls, Expr? returnValue)
     {
+        function.EntryStackRemainder = convention.ReturnAddressOnStack ? convention.StackPointer.Width / 8 : 0;
         var dominators = Dominators.Compute(function);
         SsaBuilder.PrepareCalls(function, calls, returnValue, convention.StackPointer);
         SsaBuilder.Build(function, dominators, s => s.Bank is Bank.Gpr or Bank.Vec or Bank.Flags or Bank.Temp, calls, convention.StackPointer);

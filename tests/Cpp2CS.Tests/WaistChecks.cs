@@ -18,6 +18,31 @@ internal static class WaistChecks
         Constants(check);
         PartialWrites(check);
         UndefinedSpills(check);
+        AlignedFrames(check);
+    }
+
+    /// <summary>
+    /// 编译器按对齐把栈地址的加法写成按位或，把向下对齐写成按位与。结果取决于入口 SP 除以 16 的余数：
+    /// arm64 是 0，x64 的返回地址压在栈上，是 8。拿 arm64 的余数去算 x64 的地址会差 8 个字节。
+    /// </summary>
+    private static void AlignedFrames(Assertions check)
+    {
+        static string Written(MachineFunction function) => string.Join("；", function.Blocks[0].Statements.OfType<Store>().Select(w => w.Target));
+        check.Equal("&frame_m10", Written(Lifted("4883ec184889e04883c80848c7c701000000488938")), "栈地址按位或（x64）：rsp 对齐到 16，或 8 就是加 8");
+        check.Equal("&frame_m9", Written(Lifted("4883ec28488d4424184883c807c60000")), "栈地址按位或（x64）：低三位置一");
+        check.Equal("&frame_m18", Written(Lifted("4883ec28488d4424174883e0f0c60000")), "栈地址按位与（x64）：向下对齐到 16");
+        check.Equal("&frame_m8", Written(Lifted([0xd10083ff, 0x910043e8, 0xb27d0108, 0xf9000100])), "栈地址按位或（arm64）");
+        check.Equal("&frame_m10", Written(Lifted([0xd10083ff, 0x91005fe8, 0x927ced08, 0x3900011f])), "栈地址按位与（arm64）");
+
+        Expr Bits(BinOp op, long offset, ulong value) => new Binary(op, new FrameAddress(offset), Expr.C(value, 64), 64);
+        check.Equal<Expr>(Expr.C(4, 64), CanonicalForm.Of(Bits(BinOp.And, -12, 7), 0), "栈地址只取低位：得到常量");
+        var unknown = Bits(BinOp.Or, -16, 8);
+        check.Equal(unknown, CanonicalForm.Of(unknown), "栈地址反例：不知道入口 SP 的余数时不算");
+        check.Equal(unknown, Fold.Simplify(unknown), "栈地址反例：折叠不假设平台");
+        var high = Bits(BinOp.Or, -64, 32);
+        check.Equal(high, CanonicalForm.Of(high, 0), "栈地址反例：只知道 16 字节对齐，更高的位不算");
+        var wider = Bits(BinOp.And, -64, unchecked((ulong)-32L));
+        check.Equal(wider, CanonicalForm.Of(wider, 0), "栈地址反例：对齐到 32 字节不算");
     }
 
     /// <summary>压栈只为给局部腾地方：入口时没有定义的寄存器写进自己的帧不算写入，局部的写入与 arm64 移动栈指针之后的相同。</summary>

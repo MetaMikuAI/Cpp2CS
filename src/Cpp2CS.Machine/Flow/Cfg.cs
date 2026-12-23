@@ -41,6 +41,8 @@ public sealed class MachineFunction
     public int UnresolvedIndirectJumps { get; internal set; }
     public int JumpTables { get; internal set; }
     public Block EntryBlock => Blocks[0];
+    /// <summary>入口 SP 除以 16 的余数：调用时栈按 16 字节对齐，返回地址压在栈上的平台再减去它。不知道时为 null。</summary>
+    public int? EntryStackRemainder { get; set; }
 
     /// <summary>只记录解码成功的指令，后续拆块、复制和合成标签不改变原始边界。</summary>
     internal IReadOnlyDictionary<ulong, (ulong End, bool FallsThrough)>? Instructions { get; init; }
@@ -77,7 +79,7 @@ public sealed class MachineFunction
             copy.Predecessors.AddRange(block.Predecessors.Select(b => blocks[b]));
             copy.Handler = block.Handler is { } handler ? blocks[handler] : null;
         }
-        var result = new MachineFunction { Entry = Entry, Range = Range, Blocks = Blocks.Select(b => blocks[b]).ToList(),
+        var result = new MachineFunction { Entry = Entry, Range = Range, EntryStackRemainder = EntryStackRemainder, Blocks = Blocks.Select(b => blocks[b]).ToList(),
             JumpTables = JumpTables, UnresolvedIndirectJumps = UnresolvedIndirectJumps,
             Instructions = Instructions, ProtectionByState = ProtectionByState };
         result.Dead.AddRange(Dead.Select(d => (blocks[d.Block], d.Define)));

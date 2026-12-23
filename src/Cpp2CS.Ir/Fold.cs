@@ -45,8 +45,6 @@ public static class Fold
         {
             if (op == BinOp.Add) return new FrameAddress(frame.Offset + (long)offset.Value);
             if (op == BinOp.Sub) return new FrameAddress(frame.Offset - (long)offset.Value);
-            // AAPCS64：入口 SP 的低四位为零，栈地址低四位完全由帧偏移决定。
-            if (op == BinOp.Or && offset.Value < 16) return new FrameAddress(frame.Offset | (long)offset.Value);
         }
         if (right is Const r)
         {

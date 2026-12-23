@@ -13,6 +13,7 @@ namespace Cpp2CS.Machine.Ssa;
 /// <item>同一个值的倍数只写一次：x &lt;&lt; 3 而不是 x * 8，x * 24 而不是 (x + (x &lt;&lt; 1)) &lt;&lt; 3。倍数是 2 的幂时写左移，其余写乘法。</item>
 /// <item>部分写不带着没有人读的旧值。x64 的 8、16 位写与标量浮点写保留寄存器其余的位，arm64 的读取总是扩展到整个寄存器；
 /// 其余的位没有人读时两者相同，写成零扩展。</item>
+/// <item>帧地址只写成入口 SP 加偏移。编译器按对齐把加法写成按位或，把向下对齐写成按位与，低四位由偏移和入口 SP 的余数算出。</item>
 /// <item>没有定义的寄存器写进自己的帧不算写入。x64 用一次压栈给局部腾地方，压的是入口时没有意义的寄存器；arm64 直接移动栈指针。</item>
 /// </list>
 /// </summary>
@@ -73,7 +74,7 @@ public static class CanonicalForm
             for (var i = 0; i < block.Statements.Count; i++)
             {
                 var statement = block.Statements[i];
-                var rewritten = ExprMap.MapOperands(statement, e => ExprMap.Walk(e).Any(Irregular) ? Of(e) : e);
+                var rewritten = ExprMap.MapOperands(statement, e => ExprMap.Walk(e).Any(x => Rewrite(x, function.EntryStackRemainder) is not null) ? Of(e, function.EntryStackRemainder) : e);
                 if (ReferenceEquals(rewritten, statement)) continue;
                 block.Statements[i] = rewritten;
                 changed = true;
@@ -81,21 +82,26 @@ public static class CanonicalForm
         return changed;
     }
 
-    /// <summary>表达式的规范写法，自下而上。</summary>
-    public static Expr Of(Expr expr)
+    /// <summary>表达式的规范写法，自下而上。entry 是入口 SP 除以 16 的余数，不知道时为 null。</summary>
+    public static Expr Of(Expr expr, int? entry = null)
     {
-        var result = ExprMap.Map(expr, e => ReferenceEquals(e, expr) ? null : Of(e));
-        while (Rewrite(result) is { } next) result = next;
+        var result = ExprMap.Map(expr, e => ReferenceEquals(e, expr) ? null : Of(e, entry));
+        while (Rewrite(result, entry) is { } next) result = next;
         return result;
     }
 
-    private static bool Irregular(Expr e) => Rewrite(e) is not null;
-
     /// <summary>这一层还不是规范写法时给出改写，子表达式不看。</summary>
-    private static Expr? Rewrite(Expr e)
+    private static Expr? Rewrite(Expr e, int? entry)
     {
         switch (e)
         {
+            // 只动低四位的按位运算：地址的低四位是 (入口 SP 的余数 + 偏移) 除以 16 的余数。
+            case Binary { Op: BinOp.Or, Width: 64, Left: FrameAddress frame, Right: Const { Value: < 16 } set } when Low(frame) is { } low:
+                return new FrameAddress(frame.Offset + (low | (int)set.Value) - low);
+            case Binary { Op: BinOp.And, Width: 64, Left: FrameAddress frame, Right: Const { Value: >= unchecked((ulong)-16L) } kept } when Low(frame) is { } low:
+                return new FrameAddress(frame.Offset + (low & (int)(kept.Value & 15)) - low);
+            case Binary { Op: BinOp.And, Width: 64, Left: FrameAddress frame, Right: Const { Value: < 16 } tested } when Low(frame) is { } low:
+                return Expr.C((ulong)low & tested.Value, 64);
             case Ir.Convert { Kind: ConvKind.ZeroExtend or ConvKind.SignExtend or ConvKind.Truncate, Operand: Const, Width: <= 64 } constant:
                 return Fold.Convert(constant.Kind, constant.Operand, constant.Width);
             case Binary { Op: BinOp.Mul or BinOp.Shl, Width: <= 64 } product when Multiple(product) is var (value, factor):
@@ -109,6 +115,8 @@ public static class CanonicalForm
             default:
                 return null;
         }
+
+        int? Low(FrameAddress frame) => entry is { } remainder ? (int)((frame.Offset + remainder) & 15) : null;
     }
 
     /// <summary>值写成某个值的常数倍；层层相乘、相移的合在一起。</summary>
@@ -139,7 +147,7 @@ public static class CanonicalForm
         var found = new List<string>();
         foreach (var statement in function.Blocks.SelectMany(b => b.Statements))
             foreach (var e in ExprMap.Operands(statement).SelectMany(ExprMap.Walk))
-                if (Rewrite(e) is { } expected) found.Add($"0x{statement.Address:x} {e} 应写成 {expected}");
+                if (Rewrite(e, function.EntryStackRemainder) is { } expected) found.Add($"0x{statement.Address:x} {e} 应写成 {expected}");
         var observed = ObservedBits.Of(function);
         foreach (var define in function.Blocks.SelectMany(b => b.Statements).OfType<Define>())
             if (define.Value is Insert part && Trimmed(part, observed.Mask(define.Target)) is { } trimmed)
