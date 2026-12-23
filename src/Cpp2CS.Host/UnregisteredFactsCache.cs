@@ -38,7 +38,7 @@ internal static class UnregisteredFactsCache
             ? source + (facts.Options.SymbolsFile is { } symbolsFile && File.Exists(symbolsFile) ? " sha256=" + HashFile(symbolsFile) : "")
             : null;
         var implementation = BaseImplementation.Value + HashFile(derived.GetType().Assembly.Location);
-        var key = Key(facts.Model.Image.Sha256, HashFile(metadata), fixedFile is null ? implementation : "fixed-facts-v23",
+        var key = Key(facts.Model.Image.Sha256, HashFile(metadata), fixedFile is null ? implementation : "fixed-facts-v24",
             RuntimeInformation.FrameworkDescription + "/" + RuntimeInformation.ProcessArchitecture + "/frame-slots=" + facts.Options.PromoteFrameSlots, symbols);
         var path = fixedFile ?? PathFor(directory, key);
         var snapshot = File.Exists(path) ? Read(path, key, log) : null;
