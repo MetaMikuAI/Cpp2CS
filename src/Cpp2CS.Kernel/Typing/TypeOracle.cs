@@ -105,7 +105,9 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             {
                 var operands = values.Operands(call);
                 if (call.Op is { Kind: OpKind.Box, Operand: TypeRef boxed } && operands.Count > 2) Note(operands[2], boxed);
-                if (shapes(call).Signature is not { } signature || Callee(call) is not { } callee) continue;
+                // 按次序选定的折叠调用，签名取自选定的候选。
+                if ((shapes(call).Signature ?? (tieBreaks.TryGetValue(call, out var decided) && decided.Method is { } picked ? Abi.Machine(picked, out _) : null)) is not { } signature
+                    || Callee(call) is not { } callee) continue;
                 foreach (var value in signature.Indirections)
                 {
                     var position = call.ArgumentIndex(value.Pieces[0].Register);
@@ -208,7 +210,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
 
     internal CallBinding Binding(Call call)
     {
-        if (callees.TryGetValue(call, out var known)) return known;
+        if (callees.TryGetValue(call, out var known) || tieBreaks.TryGetValue(call, out known)) return known;
         callees[call] = new(null, "调用目标依赖正在求解的类型");
         return callees[call] = ResolveCall(call);
     }
@@ -419,6 +421,8 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         cursors.Clear();
         offsetCursors.Clear();
         cellTypes = null;
+        coverings.Clear();
+        slotContents.Clear();
         observedVars = null;
         varUsers = null;
     }

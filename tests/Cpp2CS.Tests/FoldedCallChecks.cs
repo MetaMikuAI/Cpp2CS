@@ -32,6 +32,11 @@ internal static class FoldedCallChecks
         ParameterTightnessAndTiers(check);
         SharedConstructorInitializes(check);
         ReturnedPieces(check);
+        AddressedArguments(check);
+        SlotValues(check);
+        ContentOnlyRanks(check);
+        NamedEntries(check);
+        InstanceMethodInfo(check);
     }
 
     private static void Win64SecurityCookie(Assertions check)
@@ -239,21 +244,80 @@ internal static class FoldedCallChecks
             return oracle.ResolveWithFoldedTieBreak(create);
         }
         bool Ambiguous(params Stmt[] users) => Resolve(users) is { FoldedAmbiguous: true, SurvivingCandidates.Count: 2 };
-        check.True(Resolve(Consume(takeSecond)) is { FoldedAmbiguous: false, Method.Method: var match } && match == second,
-            "整值复制的形参类型排除不相容的值类型构造");
-        check.True(Resolve(Consume(takeSecond), Consume(takeSecond)).Method?.Method == second,
-            "多次整值复制的形参类型一致时仍可排除不相容候选");
+        // 布局相同的两种结构体互转就是整块复制：去向的类型只用来排序，另一个构造仍然说得通。
+        bool Second(params Stmt[] users) => Resolve(users) is { FoldedAmbiguous: true, SurvivingCandidates: [var chosen, _] } && chosen.Method == second;
+        check.True(Second(Consume(takeSecond)), "整值复制的形参类型相符的构造排在前面，不排除另一个");
+        check.True(Second(Consume(takeSecond), Consume(takeSecond)), "多次整值复制的形参类型一致时照旧排序");
         check.True(Ambiguous(Consume(takeSecond, 128)), "部分复制不能确定构造类型");
-        check.True(Resolve(Consume(takeSecond), Consume(takeFirst)) is { Method: null, SurvivingCandidates: null, FoldedAmbiguous: false },
-            "同一整值流向相互矛盾的形参时没有可绑定的候选");
-        bool Second(params Stmt[] users) => Resolve(users) is { FoldedAmbiguous: false, Method.Method: var m } && m == second;
+        check.True(Resolve(Consume(takeSecond), Consume(takeFirst)) is { FoldedAmbiguous: true, SurvivingCandidates: [var undecided, _] } && undecided.Method == first,
+            "同一整值流向相互矛盾的形参时，去向不作证");
         check.True(Second(Consume(takeSecond), Consume(takeFirst, 128)), "部分读不影响已确认的整值复制");
         var unknown = new Store(0x40, Expr.C(256, 64), new Use(output, 192));
-        check.True(Second(unknown, Consume(takeSecond)), "未知存储不影响整值形参的排除证据");
+        check.True(Second(unknown, Consume(takeSecond)), "未知存储不影响整值形参的证据");
         var copy = Consume(takeSecond);
-        check.True(Second(copy, Consume(takeFirst) with { Resolved = null }), "未知签名不影响已知形参的排除证据");
+        check.True(Second(copy, Consume(takeFirst) with { Resolved = null }), "未知签名不影响已知形参的证据");
         check.True(Second(copy with { Memory = [.. copy.Memory, new(cell.Storage, 1, 64, 0, 0, 64, false)] }),
             "同一调用的额外读取不影响整值形参");
+
+        // 整值按 16 + 8 字节两段搬进同一个字段。
+        FieldDef[] Members(TypeDef owner, params (TypeRef Type, int Offset)[] members) => [.. members.Select((m, i) => new FieldDef { Index = i, Owner = owner, Name = $"Member{i}", Type = m.Type, Attributes = FieldAttributes.Public, Offset = m.Offset })];
+        var overlaid = f.AddType("Types.dll", "Union", TypeAttributes.Public | TypeAttributes.ExplicitLayout, valueType: true);
+        overlaid.Size = 32;
+        overlaid.Fields = Members(overlaid, (new DefinitionRef(second.Owner, []), 0), (f.Int64, 8), (f.Int64, 24));
+        // 两半各 12 字节，按 16 + 8 字节搬时第二半被切开。
+        var half = f.AddType("Types.dll", "Half", TypeAttributes.Public | TypeAttributes.SequentialLayout, valueType: true);
+        half.Size = 12;
+        half.Fields = Members(half, (f.Int32, 0), (f.Int32, 4), (f.Int32, 8));
+        void Halves(MethodDef constructor) => constructor.Owner.Fields = Members(constructor.Owner, (new DefinitionRef(half, []), 0), (new DefinitionRef(half, []), 12));
+        void Thirds(MethodDef constructor) => constructor.Owner.Fields = Members(constructor.Owner, (f.Int64, 0), (f.Int64, 8), (f.Int64, 16));
+        Halves(first);
+        Halves(second);
+        host.Size = 136;
+        host.Fields = Members(host, (new DefinitionRef(first.Owner, []), 0), (new DefinitionRef(second.Owner, []), 24), (f.Int64, 48), (new DefinitionRef(overlaid, []), 56), (new DefinitionRef(second.Owner, []), 88), (f.Int64, 96));
+        var mover = f.AddMethod(host, "Move", shared, f.Void, 0x06000006, f.Param("target", new DefinitionRef(host, [])), f.Param("other", new DefinitionRef(host, [])));
+        const int header = TypeLayout.ObjectHeaderSize;
+        static Expr At(int argument, long offset) => new Binary(BinOp.Add, new Use(new Variable(Storage.Gpr(argument), 0), 64), Expr.C((ulong)offset, 64), 64);
+        Stmt Part(Expr target, int width, int source) => new Store(0x40, target, new Extract(new Use(output, 192), source, width));
+        CallBinding Moved(params Stmt[] users)
+        {
+            var create = Create();
+            AnalyzeFoldedBlocks(f, entry, candidates, mover, [new Block(0) { End = 0x80, Statements = [create, .. users, new Return(0x78)] }], create, out _, out var oracle, out _, new([cell]));
+            return oracle.ResolveWithFoldedTieBreak(create);
+        }
+        bool Undecided(params Stmt[] users) => Moved(users) is { FoldedAmbiguous: true, SurvivingCandidates: [var chosen, _] } && chosen.Method == first;
+        bool Favoured(params Stmt[] users) => Moved(users) is { FoldedAmbiguous: true, SurvivingCandidates: [var chosen, _] } && chosen.Method == second;
+        check.True(Favoured(Part(At(0, header + 24), 128, 0), Part(At(0, header + 40), 64, 128)), "整值分两段搬进同一个字段时，声明类型是字段类型的构造排在前面");
+        check.True(Undecided(Part(At(0, header + 88), 128, 0), Part(At(0, header + 104), 64, 128)), "反例：对象里有别的字段与它重叠时不提供类型证据");
+        Thirds(second);
+        // 每一段都由完整的字段组成时，也可能是逐个字段抄进另一种结构体：别的都分不出先后时才看它。
+        Stmt[] whole = [Part(At(0, header + 24), 128, 0), Part(At(0, header + 40), 64, 128)], fields = [Part(At(0, header + 24), 64, 0), Part(At(0, header + 32), 64, 64), Part(At(0, header + 40), 64, 128)];
+        check.True(Favoured(whole) && Favoured(fields), "逐个字段搬进去时，声明类型是字段类型的构造仍排在前面");
+        Thirds(first);
+        check.True(Resolve(Consume(takeFirst)) is { SurvivingCandidates: [var strong, _] } && strong.Method == first
+            && Moved(Part(At(0, header), 64, 0), Part(At(0, header + 8), 64, 64), Part(At(0, header + 16), 64, 128), Consume(takeSecond)) is { SurvivingCandidates: [var passed, _] } && passed.Method == second, "反例：整值传给了形参时以形参的类型为准，逐个字段搬去的地方不算矛盾");
+        Halves(first);
+        Halves(second);
+        check.True(Undecided(Part(At(0, header + 24), 128, 0)), "反例：只搬走一段时不提供类型证据");
+        check.True(Undecided(Part(At(0, header + 24), 128, 0), Part(At(1, header + 40), 64, 128)), "反例：两段写进不同的对象时不是一次整值写入");
+        check.True(Undecided(Part(At(0, header + 24), 64, 64), Part(At(0, header + 32), 64, 0), Part(At(0, header + 40), 64, 128)), "反例：各段换了次序时写入的不是原来的值");
+        check.True(Undecided(Part(At(0, header + 56), 128, 0), Part(At(0, header + 72), 64, 128)), "反例：字段所在的结构体布局重叠时，同一段位另有解释，不提供类型证据");
+        check.True(Undecided(Part(At(0, header + 32), 128, 0), Part(At(0, header + 48), 64, 128)), "反例：各段合起来不是一个字段时不提供类型证据");
+
+        // 只包着一个字段的结构体，构造哪一层都是同样的位。
+        var wrapper = f.AddType("Types.dll", "Wrapped", TypeAttributes.Public | TypeAttributes.SequentialLayout, valueType: true);
+        wrapper.Size = 24;
+        wrapper.Fields = Members(wrapper, (new DefinitionRef(second.Owner, []), 0));
+        candidates = [first, f.AddMethod(wrapper, ".ctor", ctor, f.Void, 0x0600000c, f.Param("n", f.Int32))];
+        check.True(Resolve(Consume(takeSecond)) is { SurvivingCandidates: [var wrapped, _] } && wrapped.Method == candidates[1], "去向的类型只被一个字段包着时算相符");
+        candidates = [first, second];
+        // 栈槽的类型是从用途推断的，写进去不说明构造的类型。
+        var spare = new Cell(1, LocalSpace.Frame, -96, 24, "测试");
+        var takeReference = f.AddMethod(host, "TakeReference", shared, f.Void, 0x0600000d, f.Param("item", new ByRefRef(new DefinitionRef(second.Owner, []))));
+        var stored = Create();
+        AnalyzeFoldedBlocks(f, entry, candidates, caller, [new Block(0) { End = 0x80, Statements = [stored, new Store(0x40, new FrameAddress(-96), new Use(output, 192)),
+            new Call(0x44, CallKind.Direct, Expr.C(0x5000, 64)) { Resolved = new(takeReference, [], []), Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [new FrameAddress(-96), Expr.C(0, 64)] }, new Return(0x78)] }], stored, out _, out var spared, out _, new([cell, spare]));
+        check.True(spared.ResolveWithFoldedTieBreak(stored) is { SurvivingCandidates: [var unproven, _] } && unproven.Method == first, "反例：写进类型由用途推断的栈槽时不提供证据");
+
         var otherCell = Storage.Local(1, 192);
         var boxedType = new DefinitionRef(second.Owner, []);
         var box = new Call(0x28, CallKind.Direct, Expr.C(0, 64))
@@ -263,11 +327,11 @@ internal static class FoldedCallChecks
             Arguments = [new Symbol(SymbolKind.Class, boxedType), new FrameAddress(-48), new Use(output, 192)],
             Memory = [new(otherCell, 1, 192, 0, 0, 192, false)],
         };
-        check.True(Second(box, unknown), "跨槽整值装箱按运行时指针输入的类型排除其他候选");
+        check.True(Second(box, unknown), "跨槽整值装箱时，运行时指针输入的类型相符的排在前面");
         check.True(Ambiguous(box with { Memory = [new(otherCell, 1, 192, 0, 0, 128, false)] }),
             "装箱只读到值的一部分时不提供类型证据");
-        check.True(Resolve(box, Consume(takeFirst)) is { Method: null, SurvivingCandidates: null },
-            "整值装箱和已知形参冲突时留洞");
+        check.True(Resolve(box, Consume(takeFirst)) is { FoldedAmbiguous: true, SurvivingCandidates: [var split, _] } && split.Method == first,
+            "整值装箱和已知形参冲突时，去向不作证");
         check.True(Second(copy with
         {
             Sources = [Storage.Gpr(0), Storage.Gpr(1), otherCell],
@@ -277,17 +341,17 @@ internal static class FoldedCallChecks
         var pass = copy with { Arguments = [copy.Arguments[0], copy.Arguments[1], new Use(alias, 192)] };
         check.True(Second(new Define(0x18, alias, new Use(output, 192)), pass), "整值经 SSA 复制传给已知形参");
         check.True(Ambiguous(new Define(0x18, alias, new Ir.Convert(ConvKind.Bitcast, new Use(output, 192), 192)), pass),
-            "SSA 复制中间有重解释时不能排除");
+            "SSA 复制中间有重解释时不作证");
         var returned = new Return(0x74) { Pieces = [new ReturnPiece(0, new Use(output, 192))] };
         caller.ReturnType = new DefinitionRef(second.Owner, []);
-        check.True(Second(returned), "原样返回的完整值排除与返回类型冲突的构造");
+        check.True(Second(returned), "原样返回的完整值，返回类型相符的构造排在前面");
         caller.ReturnType = f.Void;
         var target = new FieldDef { Index = 0, Owner = host, Name = "Target", Attributes = FieldAttributes.Public | FieldAttributes.Static,
             Type = new DefinitionRef(second.Owner, []), Offset = 0 };
         host.Size = TypeLayout.ObjectHeaderSize;
         host.Fields = [target];
         var store = new Store(0x30, new Symbol(SymbolKind.StaticFields, new DefinitionRef(host, [])), new Use(output, 192));
-        check.True(Second(store), "整值流向有声明类型的字段时排除冲突构造");
+        check.True(Second(store), "整值流向有声明类型的字段时，类型相符的构造排在前面");
         check.True(Ambiguous(copy with { Arguments = [copy.Arguments[0], copy.Arguments[1],
             new Ir.Convert(ConvKind.Bitcast, new Use(output, 192), 192)] }), "同宽重解释不能提供构造类型证据");
         // 下游签名到决胜后才可知，不能靠跨类型逐字段复制消除差异。
@@ -315,16 +379,18 @@ internal static class FoldedCallChecks
         candidates = [first, union];
         var takeUnion = f.AddMethod(host, "TakeUnion", shared, f.Void, 0x06000007, f.Param("value", new DefinitionRef(union.Owner, [])));
         check.True(Ambiguous(Consume(takeUnion)), "整值复制涉及重叠布局时保留构造歧义");
-        check.True(Resolve(Consume(takeFirst), Consume(takeSecond)) is { Method: null, SurvivingCandidates: null },
-            "已知用途矛盾时不能单独留下布局不明的候选");
+        check.True(Ambiguous(Consume(takeFirst), Consume(takeSecond)), "已知用途矛盾时不能单独留下布局不明的候选");
         var alternate = f.AddMethod(second.Owner, ".ctor", ctor, f.Void, 0x06000008, f.Param("n", f.Types.UInt32));
         candidates = [first, second, alternate];
-        check.True(Resolve(Consume(takeSecond)) is { FoldedAmbiguous: true, SurvivingCandidates: [var a, var b] }
-            && a.Method == second && b.Method == alternate, "按整值用途排除后同类仍有多个候选时按歧义决胜");
+        check.True(Resolve(Consume(takeSecond)) is { FoldedAmbiguous: true, SurvivingCandidates: [var a, var b, var c] }
+            && a.Method == second && b.Method == alternate && c.Method == first, "整值用途相符的有几个时按固定次序选");
         var third = Constructor("Third", 0x06000009);
         var takeThird = f.AddMethod(host, "TakeThird", shared, f.Void, 0x0600000a, f.Param("item", new DefinitionRef(third.Owner, [])));
-        check.True(Resolve(Consume(takeThird)) is { Method: null, SurvivingCandidates: null },
-            "整值用途与所有候选冲突时保留缺口");
+        check.True(Resolve(Consume(takeThird)) is { FoldedAmbiguous: true, SurvivingCandidates.Count: 3 },
+            "整值用途与所有候选都不同时，说明中间转换过类型，仍按固定次序选");
+        // 只剩一个构造时，去向的类型不否决它。
+        candidates = [first, f.AddMethod(host, "Unrelated", shared, f.Void, 0x0600000b, f.Param("item", f.Object), f.Param("n", f.Int32))];
+        check.True(Resolve(Consume(takeSecond)) is { FoldedAmbiguous: false, Method.Method: var only } && only == first, "去向的类型不否决唯一的构造");
     }
 
     private static void NarrowArgumentIdentity(Assertions check)
@@ -977,8 +1043,8 @@ internal static class FoldedCallChecks
         AnalyzeFoldedBlocks(f, entry, [first, second], caller,
             [new Block(0) { End = 0x30, Statements = [createPromoted, readPromoted, new Return(0x28)] }],
             createPromoted, out var promOut, out _, out _, new([cell]));
-        check.True(promOut.Method?.Method == second && promOut.Tier == "唯一",
-            "已提升的值类型构造通过按引用传参追到下一个已知调用并排除冲突候选");
+        check.True(promOut is { Method: null, SurvivingCandidates: [var promoted, _] } && promoted.Method == second,
+            "已提升的值类型构造通过按引用传参追到下一个已知调用，类型相符的排在前面");
 
         // 2) 未提升帧槽：同块无重叠写与重解释时，按后续已知调用参数类型排除冲突候选。
         var createUnprom = new Call(0x10, CallKind.Direct, Expr.C(entry, 64))
@@ -995,8 +1061,8 @@ internal static class FoldedCallChecks
         AnalyzeFoldedBlocks(f, entry, [first, second], caller,
             [new Block(0) { End = 0x30, Statements = [createUnprom, readUnprom, new Return(0x28)] }],
             createUnprom, out var unpromOk, out _, out _);
-        check.True(unpromOk.Method?.Method == second && unpromOk.Tier == "唯一",
-            "未提升整槽等宽且无重解释时可从后继已知调用确定值类型构造");
+        check.True(unpromOk is { Method: null, SurvivingCandidates: [var unpromoted, _] } && unpromoted.Method == second,
+            "未提升整槽等宽且无重解释时，后继已知调用的形参类型相符的排在前面");
 
         // 3) 反例：中间存在重叠写入时不得推断未提升帧槽类型。
         var clobber = new Store(0x18, new FrameAddress(-16), Expr.C(0, 32));
@@ -1099,8 +1165,9 @@ internal static class FoldedCallChecks
         genMethodA.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = GenericParameterAttributes.None }];
         var genMethodB = f.AddMethod(otherClass, "GenB", shared, f.Void, 0x06000017, f.Param("p", new DefinitionRef(midType, [])));
         genMethodB.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = GenericParameterAttributes.None }];
+        var genericCall = new Call(0x10, CallKind.Direct, Expr.C(entry, 64)) { Arguments = [call1.Arguments[0], UnknownInfo], Sources = call1.Sources };
         AnalyzeFoldedMethodRefs(f, entry, [new(genMethodA, [], [f.Int32]), new(genMethodB, [], [f.Int64])], caller,
-            [new Block(0) { End = 0x20, Statements = [call1, new Return(0x14)] }], call1, out var genAliasBase, out _, out _);
+            [new Block(0) { End = 0x20, Statements = [genericCall, new Return(0x14)] }], genericCall, out var genAliasBase, out _, out _);
         check.True(genAliasBase.Tier == "封顶",
             "泛型方法实参不同时不得视为纯别名");
 
@@ -1235,7 +1302,7 @@ internal static class FoldedCallChecks
                 Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [new Use(result, 64), info],
             };
             var allocate = new Call(0x10, CallKind.Direct, Expr.C(0, 64)) { Op = new RuntimeOp(OpKind.NewObject, allocated), Results = [Storage.Gpr(0)], Defines = [result] };
-            var use = Invoke(0x28, entry, Expr.C(0, 64));
+            var use = Invoke(0x28, entry, UnknownInfo);
             var block = new Block(0) { End = 0x40, Statements = [allocate,
                 .. construct ? new Stmt[] { Invoke(0x20, constructor, named is null ? Expr.C(0, 64) : new Symbol(SymbolKind.Method, named)) } : [], use, new Return(0x2c)] };
             AnalyzeFoldedMethodRefs(f, entry, [new(clear, [used ?? f.Object], []), new(reset, [], [])], caller, [block], use, out var binding, out _, out _,
@@ -1333,6 +1400,682 @@ internal static class FoldedCallChecks
         check.True(Chosen([small, large], win64, 0, 64, longs, offset: 16, extra: NullCheck) is null, "反例：返回的指针被当作对象引用使用时，经缓冲区返回的方法不相容");
     }
 
+    /// <summary>实参是地址时，按这次调用时地址处放着的内容核对：引用加偏移指向字段，栈槽看最后写入的值，结果缓冲区不看调用前的内容。</summary>
+    private static void AddressedArguments(Assertions check)
+    {
+        const MethodAttributes shared = MethodAttributes.Public | MethodAttributes.Static, instance = MethodAttributes.Public;
+        const MethodAttributes ctor = MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName;
+        const ulong entry = 0x5800, known = 0x5900, make = 0x5a00, unknown = 0x5b00, takeObject = 0x5c00;
+        const long slot = -64;
+        var f = BuildFixture();
+        uint token = 0x06000200;
+        TypeDef Struct(string name, params (TypeRef Type, int Size)[] fields)
+        {
+            var type = f.AddType("Tests.dll", name, TypeAttributes.Public | TypeAttributes.BeforeFieldInit, valueType: true);
+            var at = 0;
+            var list = new List<FieldDef>();
+            foreach (var (field, size) in fields) { list.Add(new FieldDef { Index = list.Count, Owner = type, Name = $"F{list.Count}", Type = field, Attributes = FieldAttributes.Public, Offset = at }); at += size; }
+            type.Size = at;
+            type.Fields = [.. list];
+            return type;
+        }
+        static TypeRef Ref(TypeDef type) => new DefinitionRef(type, []);
+        MethodDef Method(TypeDef owner, string name, TypeRef? returned = null, MethodAttributes attributes = instance, params ParameterDef[] parameters) =>
+            f.AddMethod(owner, name, attributes, returned ?? f.Void, token++, parameters);
+        var longs = Struct("Longs", (f.Int64, 8), (f.Int64, 8));
+        var objects = Struct("Objects", (f.Object, 8), (f.Object, 8));
+        var half = Struct("Half", (f.Int64, 8));
+        var outer = Struct("Outer", (f.Int64, 8), (Ref(longs), 16));
+        var checkedType = Struct("Checked", (f.Int64, 8), (f.Int64, 8));
+        var checkedOuter = Struct("CheckedOuter", (f.Int64, 8), (Ref(checkedType), 16), (Ref(Struct("CheckedWrapper", (Ref(checkedType), 16))), 16));
+        var (useLongs, useObjects, useHalf, useOuter) = (Method(longs, "Use"), Method(objects, "Use"), Method(half, "Use"), Method(outer, "Use"));
+        var host = f.AddType("Tests.dll", "Host", TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
+        var caller = Method(host, "Caller", null, shared, f.Param("outer", new ByRefRef(Ref(outer))), f.Param("number", f.Int64), f.Param("item", f.Object),
+            f.Param("longs", new ByRefRef(Ref(longs))), f.Param("pointer", new PointerRef(f.Void)), f.Param("holder", Ref(host)), f.Param("checked", new ByRefRef(Ref(checkedOuter))));
+        var takeLongsRef = Method(host, "TakeLongs", null, shared, f.Param("value", new ByRefRef(Ref(longs))));
+        var takeObjectsRef = Method(host, "TakeObjects", null, shared, f.Param("value", new ByRefRef(Ref(objects))));
+        var outLongs = Method(host, "OutLongs", null, shared, new ParameterDef("value", new ByRefRef(Ref(longs)), ParameterAttributes.Out, null, false));
+        var others = new Dictionary<ulong, MethodRef[]> { [known] = [new(takeObjectsRef, [], [])], [takeObject] = [new(Method(host, "TakeObject", null, shared, f.Param("value", f.Object)), [], [])] };
+        static Expr Argument(int index) => new Use(new Variable(Storage.Gpr(index), 0), 64);
+        static Expr Plus(Expr e, long offset) => new Binary(BinOp.Add, e, Expr.C(unchecked((ulong)offset), 64), 64);
+        static Call Invoke(ulong at, ulong target, params Expr[] arguments) => new(at, CallKind.Direct, Expr.C(target, 64)) { Sources = [.. arguments.Select((_, i) => Storage.Gpr(i))], Arguments = arguments };
+        static Stmt Write(long offset, Expr value) => new Store(0x20, new FrameAddress(offset), value);
+        var layout = new MemoryLayout([new Cell(0, LocalSpace.Frame, slot, 16, "测试")]);
+        MethodDef? Pick(MethodDef[] candidates, Block[] blocks, Call call, MemoryLayout? memory = null)
+        {
+            AnalyzeFoldedMethodRefs(f, entry, [.. candidates.Select(c => new MethodRef(c, [], []))], caller, blocks, call, out var binding, out _, out _, memory ?? layout, others);
+            return binding.Method?.Method;
+        }
+        MethodDef? Straight(MethodDef[] candidates, Expr address, params Stmt[] before)
+        {
+            var call = Invoke(0x30, entry, address, Expr.C(0, 64));
+            return Pick(candidates, [new Block(0) { End = 0x40, Statements = [.. before, call, new Return(0x34)] }], call);
+        }
+        var frame = new FrameAddress(slot);
+        // 分不出唯一的目标时，说得通的候选按把握大小排列。
+        MethodDef[] Ranked(MethodDef[] candidates, Expr address, params Stmt[] before)
+        {
+            var call = Invoke(0x30, entry, address, Expr.C(0, 64));
+            AnalyzeFoldedMethodRefs(f, entry, [.. candidates.Select(c => new MethodRef(c, [], []))], caller, [new Block(0) { End = 0x40, Statements = [.. before, call, new Return(0x34)] }], call, out var binding, out _, out _, layout, others);
+            return binding is { Method: null, Tier: "封顶", SurvivingCandidates: { } kept } ? [.. kept.Select(c => c.Method)] : [];
+        }
+
+        check.True(Straight([useLongs, useObjects], Plus(Argument(0), 8)) == useLongs, "引用加偏移指向结构体的字段时按字段的类型核对");
+        check.True(Straight([useOuter, useObjects], Plus(Argument(0), 8)) is null, "反例：偏移不为零的地址不是原来引用的那个结构体");
+        check.True(Straight([takeLongsRef, takeObjectsRef], Plus(Argument(0), 8)) == takeLongsRef, "传给 ref 形参的字段地址同样按字段的类型核对");
+
+        check.True(Straight([useLongs, useObjects], frame, Write(slot, Argument(1)), Write(slot + 8, Argument(1))) == useLongs, "栈槽没有统一类型时按最后写入的各段核对字段");
+        check.True(Ranked([useLongs, useHalf], frame, Write(slot, Argument(1))).SequenceEqual([useHalf, useLongs]), "有字段还没有写过的结构体排在后面");
+        // 只有一个候选的入口不经过筛选，配一个按值接收整数、不可能接受地址的候选。
+        var never = Method(host, "TakeNumber", null, shared, f.Param("value", f.Int64));
+        check.True(Straight([takeLongsRef, never], frame, Write(slot, Argument(1))) is null && Straight([outLongs, never], frame) == outLongs, "ref 实参要有内容，out 实参不用");
+        var construct = Method(longs, ".ctor", null, ctor);
+        check.True(Straight([construct, never], frame) == construct, "构造写入 this，调用前可以没有内容");
+        check.True(Straight([useLongs, useObjects], frame, Write(slot, Argument(1)), Write(slot + 8, Argument(1)), Write(slot, Expr.C(0, 64)), Write(slot + 8, Argument(2))) == useObjects, "反例：以最后写入的值为准，先前写入的不算");
+        check.True(Straight([useLongs, useObjects], frame, Write(slot, Argument(1)), Write(slot + 8, Argument(1)), Invoke(0x28, unknown, frame)) is null, "反例：地址交给来历不明的调用之后内容不明");
+        check.True(Straight([useLongs, useObjects], frame, Write(slot, Argument(1)), Write(slot + 8, Argument(1)), new Store(0x28, Argument(4), Expr.C(0, 64))) is null, "反例：经指针的写入可能落在槽里，内容不明");
+        check.True(Straight([useLongs, useObjects], frame, Write(slot, Argument(1)), Write(slot + 8, Argument(1)), new Store(0x28, Plus(Argument(5), 16), Expr.C(0, 64))) == useLongs, "写到对象里不改动栈槽");
+        var indexed = new Binary(BinOp.Add, frame, new Binary(BinOp.Mul, Argument(1), Expr.C(8, 64), 64), 64);
+        check.True(Straight([useLongs, useObjects], frame, Write(slot, Argument(1)), Write(slot + 8, Argument(1)), new Store(0x28, indexed, Expr.C(0, 64))) is null, "反例：同一帧内下标未知的写入之后内容不明");
+
+        var value = new Variable(Storage.Vec(0), 1);
+        Stmt[] copied = [new Define(0x18, value, new Load(Argument(3), 128)), new Store(0x1c, frame, new Use(value, 128))];
+        check.True(Straight([useLongs, never], frame, [Invoke(0x10, known, frame), .. copied]) == useLongs, "同一个槽先后放过不同类型的值：以调用时整个写入的值的类型为准");
+        check.True(Straight([useObjects, never], frame, [Invoke(0x10, known, frame), .. copied]) is null, "反例：别处按另一种类型用过这个槽，不说明现在放着那种值");
+        check.True(Straight([useLongs, never], frame, Invoke(0x10, known, frame), Write(slot, Argument(1)), Write(slot + 8, Argument(1))) is null, "反例：没有整个写入的类型时沿用单元的类型");
+        var early = Invoke(0x30, entry, frame, Expr.C(0, 64));
+        others[known + 0x30] = [new(takeLongsRef, [], [])];
+        check.True(Pick([useLongs, never], [new Block(0) { End = 0x40, Statements = [Write(slot, Argument(1)), early, Invoke(0x34, known + 0x30, frame), new Return(0x38)] }], early) == useLongs, "单元的类型相符而看不全内容时，以单元的类型为准");
+
+        // 唯一前驱里的写入继续有效；合流处与落地块之前的内容不明。
+        MethodDef? Flow(bool merge = false, bool landing = false)
+        {
+            var call = Invoke(0x30, entry, frame, Expr.C(0, 64));
+            var first = new Block(0) { End = 0x20, Statements = [Write(slot, Argument(1)), Write(slot + 8, Argument(1)), landing ? Invoke(0x1c, unknown) : merge ? new Branch(0x1c, new Compare(Cond.Eq, Argument(1), Expr.C(0, 64)), 0x24, 0x28) : new Jump(0x1c, 0x28)] };
+            var middle = new Block(0x24) { End = 0x28, Statements = [new Jump(0x24, 0x28)] };
+            var last = new Block(0x28) { End = 0x40, IsLandingPad = landing, Statements = [call, new Return(0x34)] };
+            var after = new Block(0x20) { End = 0x24, Statements = [new Return(0x20)] };
+            if (landing) { MachineFunction.AddEdge(first, after); MachineFunction.AttachHandler(first, last); }
+            else { if (merge) { MachineFunction.AddEdge(first, middle); MachineFunction.AddEdge(middle, last); } MachineFunction.AddEdge(first, last); }
+            return Pick([useLongs, useObjects], merge ? [first, middle, last] : landing ? [first, after, last] : [first, last], call);
+        }
+        check.True(Flow() == useLongs, "唯一前驱里的写入在后继中仍有效");
+        check.True(Flow(merge: true) is null && Flow(landing: true) is null, "反例：合流处与落地块之前的内容不明");
+
+        check.True(Straight([useLongs, useObjects], frame, Write(slot, Expr.C(0, 32)), Write(slot + 4, Expr.C(0, 32)), Write(slot + 8, Argument(1))) == useLongs, "一个字段分两段写入时算写过，不逐段比较类型");
+        check.True(Ranked([useLongs, useHalf], frame, Write(slot, Argument(1)), Write(slot + 8, Argument(9))).SequenceEqual([useHalf, useLongs]), "反例：写入的是没有定义的寄存器残值，不算有内容");
+        check.True(Straight([useLongs, useObjects], frame, Write(slot, Argument(1)), Write(slot + 8, Argument(1)), new OrderedAccess(0x28, Argument(4), 64, MemoryOrder.Release, Expr.C(0, 64), null)) is null, "反例：原子访问之后内容不明");
+
+        // 指针实参可以是数组元素的地址：下标乘宽度写在前面时也是地址，不是整数。
+        var arrayCaller = Method(host, "ArrayCaller", null, shared, f.Param("items", new ArrayRef(f.Int64, 1) { IsVector = true }), f.Param("index", f.Int64));
+        var (takePointer, takeItem) = (Method(host, "TakePointer", null, shared, f.Param("value", new PointerRef(f.Int64))), Method(host, "TakeItem", null, shared, f.Param("value", f.Object)));
+        MethodDef? Pointer(Expr address)
+        {
+            var call = Invoke(0x30, entry, address, Expr.C(0, 64));
+            AnalyzeFoldedMethodRefs(f, entry, [new(takePointer, [], []), new(takeItem, [], [])], arrayCaller, [new Block(0) { End = 0x40, Statements = [call, new Return(0x34)] }], call, out var binding, out _, out _, others: others);
+            return binding.Method?.Method;
+        }
+        var scaled = new Binary(BinOp.Mul, Argument(1), Expr.C(8, 64), 64);
+        check.True(Pointer(new Binary(BinOp.Add, scaled, Plus(Argument(0), 32), 64)) == takePointer, "数组元素的地址可以作指针实参，与下标相加的次序无关");
+        check.True(Pointer(new Binary(BinOp.Add, scaled, Expr.C(32, 64), 64)) is null, "反例：没有地址参与的整数运算结果不能作指针实参");
+
+        // 大结构体按值传递时传副本的地址，核对方法相同。
+        var big = Struct("Big", (f.Int64, 8), (f.Int64, 8), (f.Int64, 8));
+        var bigObjects = Struct("BigObjects", (f.Object, 8), (f.Object, 8), (f.Object, 8));
+        var bigOuter = Struct("BigOuter", (f.Int64, 8), (Ref(big), 24), (f.Int64, 8));
+        var (takeBig, takeBigObjects, takeBigOuter) = (Method(host, "TakeBig", null, shared, f.Param("value", Ref(big))), Method(host, "TakeBigObjects", null, shared, f.Param("value", Ref(bigObjects))),
+            Method(host, "TakeBigOuter", null, shared, f.Param("value", Ref(bigOuter))));
+        var bigCaller = Method(host, "BigCaller", null, shared, f.Param("outer", new ByRefRef(Ref(bigOuter))), f.Param("number", f.Int64), f.Param("big", new ByRefRef(Ref(big))));
+        var bigLayout = new MemoryLayout([new Cell(0, LocalSpace.Frame, slot, 24, "测试")]);
+        MethodDef? Copied(MethodDef[] candidates, Expr address, params Stmt[] before)
+        {
+            var call = Invoke(0x30, entry, address, Expr.C(0, 64));
+            AnalyzeFoldedMethodRefs(f, entry, [.. candidates.Select(c => new MethodRef(c, [], []))], bigCaller, [new Block(0) { End = 0x40, Statements = [.. before, call, new Return(0x34)] }], call, out var binding, out _, out _, bigLayout, others);
+            return binding.Method?.Method;
+        }
+        Stmt[] numbers = [Write(slot, Argument(1)), Write(slot + 8, Argument(1)), Write(slot + 16, Argument(1))];
+        check.True(Copied([takeBig, takeBigObjects], Plus(Argument(0), 8)) == takeBig, "按值传递的结构体取自字段时按字段的类型核对");
+        check.True(Copied([takeBigOuter, takeBigObjects], Plus(Argument(0), 8)) is null, "反例：副本地址落在所引用的值中间时不是整个值");
+        check.True(Copied([takeBig, never], Plus(Argument(2), 24)) == takeBig, "偏移是值大小的整数倍时可能是相邻的元素");
+        check.True(Copied([takeBig, takeBigObjects], frame, numbers) == takeBig && Copied([takeBig, never], frame, numbers[..2]) is null, "按值传递的栈槽同样核对每个字段的内容");
+
+        // 经缓冲区返回：Win64 上结果指针在 rax 里返回。
+        var abi = new Win64ManagedAbi(new TestLayouts(), TargetDataLayout.PeX64, X64Machine.CreateWin64Convention());
+        var (rcx, rdx, rax) = (abi.Convention.IntegerArguments[0], abi.Convention.IntegerArguments[1], abi.Convention.IntegerResults[0]);
+        var (makeBig, makeBigObjects) = (Method(host, "MakeBig", Ref(big), shared), Method(host, "MakeBigObjects", Ref(bigObjects), shared));
+        var makeLongs = Method(host, "MakeLongs", Ref(longs), shared);
+        others[known + 0x10] = [new(makeBig, [], [])];
+        others[known + 0x20] = [new(makeLongs, [], [])];
+        var windows = Method(host, "WindowsCaller", null, shared, f.Param("big", new ByRefRef(Ref(big))));
+        Call Native(ulong at, ulong target, Expr first, int version) => new(at, CallKind.Direct, Expr.C(target, 64)) { Sources = [rcx, rdx], Arguments = [first, Expr.C(0, 64)], Results = [rax], Defines = [new Variable(rax, version)] };
+        MethodDef? Windows(MethodDef[] candidates, Call call, MemoryLayout memory, params Stmt[] statements)
+        {
+            AnalyzeFoldedMethodRefs(f, entry, [.. candidates.Select(c => new MethodRef(c, [], []))], windows, [new Block(0) { End = 0x60, Statements = [.. statements, new Return(0x50)] }], call, out var binding, out _, out _, memory, others, abi);
+            return binding.Method?.Method;
+        }
+        MethodDef? Returned(MethodDef[] candidates, Expr buffer, bool taken)
+        {
+            var call = Native(0x20, entry, buffer, 2);
+            var item = new Variable(Storage.Temp(5), 1);
+            Stmt[] use = taken ? [new Define(0x24, item, new Load(Plus(new Use(new Variable(rax, 2), 64), 8), 64)), Native(0x28, takeObject, new Use(item, 64), 3)] : [];
+            return Windows(candidates, call, bigLayout, [Native(0x10, known + 0x10, frame, 1), call, .. use]);
+        }
+        check.True(Returned([makeBigObjects, makeBig], frame, taken: true) == makeBigObjects, "结果从返回的指针取走时，缓冲区在别处放过别的类型不排除候选");
+        check.True(Returned([makeBigObjects, never], frame, taken: false) is null, "反例：结果留在槽里时仍按单元的类型核对");
+        check.True(Returned([makeBigObjects, never], new Use(new Variable(rcx, 0), 64), taken: true) is null, "反例：缓冲区不是栈上的临时槽时，所指的类型仍要相符");
+        var afterReturn = Native(0x30, entry, frame, 3);
+        check.True(Windows([useLongs, useObjects], afterReturn, layout, Native(0x10, known, frame, 1), Native(0x20, known + 0x20, frame, 2), afterReturn) == useLongs, "结果缓冲区的内容就是返回值，按返回类型核对");
+
+        // 已提升的槽由调用带着内容。
+        var cell = new Cell(0, LocalSpace.Frame, slot, 16, null);
+        MethodDef? Promoted(Expr content)
+        {
+            var held = new Variable(cell.Storage, 1);
+            var call = Invoke(0x30, entry, frame, Expr.C(0, 64)) with
+            {
+                Sources = [Storage.Gpr(0), Storage.Gpr(1), cell.Storage], Arguments = [frame, Expr.C(0, 64), new Use(held, 128)], Memory = [new(cell.Storage, -1, 128, 0, 0, 128, false)],
+            };
+            return Pick([useLongs, useObjects], [new Block(0) { End = 0x40, Statements = [new Define(0x20, held, content), call, new Return(0x34)] }], call, new([cell]));
+        }
+        check.True(Promoted(new Load(Argument(3), 128)) == useLongs, "已提升的槽按调用带着的内容核对");
+
+        // 类初始化：接收者的类型确定时，不插检查的生成器版本也能选中值类型的实例方法。
+        Method(checkedType, ".cctor", null, MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName);
+        var useChecked = Method(checkedType, "Use");
+        var makeChecked = Method(host, "TakeChecked", null, shared, f.Param("value", new ByRefRef(Ref(checkedType))));
+        others[make] = [new(makeChecked, [], [])];
+        check.True(Straight([useChecked, useObjects], frame, Invoke(0x10, make, frame)) == useChecked, "接收者的类型已经确定时，调用前没有类初始化检查不排除值类型的实例方法");
+        check.True(Straight([useChecked, useObjects], Plus(Argument(6), 8)) == useChecked, "接收者是字段的地址时，按字段的类型认定接收者");
+        check.True(Straight([useChecked, useObjects], Plus(Argument(6), 24)) == useChecked, "字段只包着一个值类型时，接收者可以是里面的那个值");
+        var precise = f.AddType("Tests.dll", "Precise", TypeAttributes.Public, valueType: true);
+        precise.Size = 16;
+        precise.Fields = [new FieldDef { Index = 0, Owner = precise, Name = "F0", Type = Ref(longs), Attributes = FieldAttributes.Public, Offset = 0 }];
+        Method(precise, ".cctor", null, MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName);
+        var (constructPrecise, takePrecise) = (Method(precise, ".ctor", null, ctor), Method(host, "TakePrecise", null, shared, f.Param("value", new ByRefRef(Ref(precise)))));
+        check.True(Straight([constructPrecise, never], frame, new Call(0x10, CallKind.Indirect, Argument(4)) { Resolved = new(takePrecise, [], []), Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [frame, Expr.C(0, 64)] }) is null, "反例：精确初始化的值类型构造仍要有类初始化依据");
+        check.True(Straight([useChecked, never], frame, new Call(0x10, CallKind.Indirect, Argument(4)) { Sources = [Storage.Gpr(0)], Arguments = [frame] }) is null, "反例：接收者类型不明时仍要有类初始化依据");
+    }
+
+    /// <summary>栈槽里的值分几段搬进来、只有开头被用到、或在合流之前写过时，按真正放着的那个结构体选择候选。</summary>
+    private static void SlotValues(Assertions check)
+    {
+        const MethodAttributes shared = MethodAttributes.Public | MethodAttributes.Static;
+        const ulong entry = 0x5800, passLongs = 0x5900, passHalf = 0x5a00, unknown = 0x5b00, passObjects = 0x5c00;
+        const long slot = -64;
+        var f = BuildFixture();
+        uint token = 0x06000400;
+        var host = f.AddType("Tests.dll", "Host", TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
+        (TypeRef Type, MethodDef Use) Struct(string name, params TypeRef[] fields)
+        {
+            var type = f.AddType("Tests.dll", name, TypeAttributes.Public | TypeAttributes.BeforeFieldInit, valueType: true);
+            type.Size = fields.Length * 8;
+            type.Fields = [.. fields.Select((t, i) => new FieldDef { Index = i, Owner = type, Name = $"F{i}", Type = t, Attributes = FieldAttributes.Public, Offset = i * 8 })];
+            return (new DefinitionRef(type, []), f.AddMethod(type, "Use", MethodAttributes.Public, f.Void, token++));
+        }
+        MethodRef Pass(TypeRef type) => new(f.AddMethod(host, "Pass", shared, f.Void, token++, f.Param("value", new ByRefRef(type))), [], []);
+        var (_, useEarly) = Struct("Early", f.Int64);
+        var (longsType, useLongs) = Struct("Longs", f.Int64, f.Int64);
+        var (twinType, useTwin) = Struct("Twin", f.Int64, f.Int64);
+        var (objectsType, useObjects) = Struct("Objects", f.Object, f.Object);
+        var (halfType, useHalf) = Struct("Half", f.Int64);
+        var (_, useMixed) = Struct("Mixed", f.Int64, f.Object);
+        var caller = f.AddMethod(host, "Caller", shared, f.Void, token++, f.Param("longs", new ByRefRef(longsType)), f.Param("number", f.Int64), f.Param("item", f.Object), f.Param("pointer", new PointerRef(f.Void)), f.Param("twins", new ByRefRef(twinType)));
+        var never = f.AddMethod(host, "TakeNumber", shared, f.Void, token++, f.Param("value", f.Int64));
+        var others = new Dictionary<ulong, MethodRef[]> { [passLongs] = [Pass(longsType)], [passHalf] = [Pass(halfType)], [passObjects] = [Pass(objectsType)] };
+        var frame = new FrameAddress(slot);
+        static Expr Argument(int index) => new Use(new Variable(Storage.Gpr(index), 0), 64);
+        static Call Invoke(ulong at, ulong target, params Expr[] arguments) => new(at, CallKind.Direct, Expr.C(target, 64)) { Sources = [.. arguments.Select((_, i) => Storage.Gpr(i))], Arguments = arguments };
+        static Stmt Write(ulong at, long offset, Expr value) => new Store(at, new FrameAddress(offset), value);
+        var layout = new MemoryLayout([new Cell(0, LocalSpace.Frame, slot, 16, "测试")]);
+        MethodDef? Pick(MethodDef[] candidates, Block[] blocks, Call call, MemoryLayout? memory = null, (Block, Define)[]? dead = null)
+        {
+            AnalyzeFoldedMethodRefs(f, entry, [.. candidates.Select(c => new MethodRef(c, [], []))], caller, blocks, call, out var binding, out _, out _, memory ?? layout, others, dead: dead);
+            return binding.Method?.Method;
+        }
+        MethodDef? Straight(MethodDef[] candidates, params Stmt[] before)
+        {
+            var call = Invoke(0x30, entry, frame, Expr.C(0, 64));
+            return Pick(candidates, [new Block(0) { End = 0x40, Statements = [.. before, call, new Return(0x34)] }], call);
+        }
+        // 分不出唯一的目标时，相容的候选按把握大小排列。
+        MethodDef[] Ranked(MethodDef[] candidates, params Stmt[] before)
+        {
+            var call = Invoke(0x30, entry, frame, Expr.C(0, 64));
+            AnalyzeFoldedMethodRefs(f, entry, [.. candidates.Select(c => new MethodRef(c, [], []))], caller, [new Block(0) { End = 0x40, Statements = [.. before, call, new Return(0x34)] }], call, out var binding, out _, out _, layout, others);
+            return binding is { Method: null, Tier: "封顶", SurvivingCandidates: { } kept } ? [.. kept.Select(c => c.Method)] : [];
+        }
+
+        // 编译器用一个寄存器搬前半段，另一个寄存器搬后半段。
+        var value = new Variable(Storage.Vec(0), 1);
+        var load = new Define(0x10, value, new Load(Argument(0), 128));
+        Expr Half(int low) => new Extract(new Use(value, 128), low, 64);
+        Stmt[] pieces = [load, Write(0x20, slot, Half(0)), Write(0x24, slot + 8, Half(64))];
+        check.True(Ranked([useTwin, useLongs], pieces).SequenceEqual([useLongs, useTwin]) && Ranked([useLongs, useTwin], pieces).SequenceEqual([useLongs, useTwin]), "分两段搬进来的完整结构体按来源的类型认定，来源类型的候选排在字段相同的另一个前面");
+        check.True(Straight([useTwin, useLongs], pieces) is null, "反例：布局相同的结构体互转就是整块复制，来源类型不同不能把候选排除成唯一");
+        check.True(Ranked([useTwin, never], pieces).SequenceEqual([useTwin]) && Ranked([useObjects, never], pieces).Length == 0, "内容来自另一种布局相同的结构体时，只剩一个候选也不算唯一；对象引用与整数冲突的不留");
+        check.True(Straight([useTwin, useLongs], load, Write(0x20, slot, Half(64)), Write(0x24, slot + 8, Half(0))) is null, "反例：两段的次序与来源不同时不是那个结构体");
+        check.True(Straight([useTwin, useLongs], load, Write(0x20, slot, Half(0)), Write(0x24, slot + 8, Argument(1))) is null, "反例：后一段来自别处时不是那个结构体");
+        check.True(Ranked([useHalf, useLongs], pieces).SequenceEqual([useLongs, useHalf]), "槽里放着更大的完整结构体时，它的候选排在只用到开头一段的前面");
+        // 对第一个字段调用时地址与整个结构体相同。
+        var (outerType, useOuter) = Struct("Outer", halfType, f.Int64);
+        var (wrapperType, useWrapper) = Struct("Wrapper", halfType);
+        TypeRef[] sources = [outerType, wrapperType, halfType];
+        var fill = sources.ToDictionary(t => t, t => new MethodRef(f.AddMethod(host, "Fill", shared, f.Void, token++, f.Param("value", new ByRefRef(t))), [], []));
+        foreach (var (type, at) in sources.Select((t, i) => (t, 0x6000UL + (ulong)i * 0x10))) others[at] = [fill[type]];
+        MethodDef[] After(int source, params MethodDef[] candidates) => Ranked(candidates, Write(0x10, slot, Argument(1)), Write(0x14, slot + 8, Argument(1)), Invoke(0x20, 0x6000UL + (ulong)source * 0x10, frame));
+        check.True(After(0, useHalf, useOuter).SequenceEqual([useOuter, useHalf]), "槽里是外层结构体时，对它第一个字段的调用同样说得通");
+        check.True(After(1, useHalf, useWrapper).SequenceEqual([useWrapper, useHalf]) && After(2, useWrapper, useHalf).SequenceEqual([useHalf, useWrapper]), "只包着一个字段的结构体，内外两层都不能凭来源类型排除");
+
+        // 前一次选定之后，槽里的内容与另一个候选硬冲突：后一次只剩一个，把握仍不比前一次大。
+        var (guess, follow) = (Invoke(0x30, entry, frame, Expr.C(0, 64)), Invoke(0x38, entry, frame, Expr.C(0, 64)));
+        AnalyzeFoldedMethodRefs(f, entry, [new(useLongs, [], []), new(useObjects, [], [])], caller, [new Block(0) { End = 0x40, Statements = [new Store(0x20, Argument(3), Expr.C(0, 64)), guess, follow, new Return(0x3c)] }], guess, out _, out var guessing, out _, layout, others);
+        check.True(guessing.ResolveFoldedTieBreaks([guess, follow]).All(b => b.Binding is { FoldedAmbiguous: true, Method.Method: var guessed } && guessed == useLongs) && guessing.Binding(follow) is { SurvivingCandidates: [_] }, "靠猜测作证才缩到一个的调用同样标成不唯一");
+        Stmt[] Filled(int source) => [Write(0x10, slot, Argument(1)), Write(0x14, slot + 8, Argument(1)), Invoke(0x20, 0x6000UL + (ulong)source * 0x10, frame)];
+        check.True(Straight([useHalf, never], Filled(0)) == useHalf && Straight([useWrapper, never], Filled(2)) == useWrapper && Straight([useHalf, never], Filled(1)) == useHalf, "分不出是外层还是它的第一个字段时，不算内容不同");
+        // 声明在同一类型上、签名相同的两个方法是纯别名，内容却是别的类型时不能这么说。
+        var again = f.AddMethod(useTwin.Owner, "Again", MethodAttributes.Public, f.Void, token++);
+        var alias = Invoke(0x30, entry, frame, Expr.C(0, 64));
+        AnalyzeFoldedMethodRefs(f, entry, [new(useTwin, [], []), new(again, [], [])], caller, [new Block(0) { End = 0x40, Statements = [.. pieces, alias, new Return(0x34)] }], alias, out var foreign, out _, out _, layout, others);
+        check.True(foreign.Tier == "封顶", "反例：内容是别的类型时，同名同签名的候选也不算确定");
+
+        // 静态方法按地址收结构体时同样按内容排。
+        var (takeTwin, takeLongs) = (f.AddMethod(host, "TakeTwin", shared, f.Void, token++, f.Param("value", new ByRefRef(Struct("OtherTwin", f.Int64, f.Int64).Type))), f.AddMethod(host, "TakeLongs", shared, f.Void, token++, f.Param("value", new ByRefRef(longsType))));
+        check.True(Ranked([takeTwin, takeLongs], pieces).SequenceEqual([takeLongs, takeTwin]), "按地址传的实参同样把内容相符的候选排前面");
+        // 同一个槽上有几次分不清的调用：前一次选定之后，后一次按它给出的类型核对。
+        CallBinding[] Settle(MethodDef other, bool swapped)
+        {
+            Stmt[] twins = [new Define(0x10, value, new Load(Argument(4), 128)), new Store(0x20, frame, new Use(value, 128))];
+            var (one, two) = (Invoke(0x30, entry, frame, Expr.C(0, 64)), Invoke(0x48, entry, frame, Expr.C(0, 64)));
+            // 合流之后看不出槽里是什么，写在前面的那次调用看得出。
+            var head = new Block(0) { End = 0x40, Statements = [.. twins, one, new Branch(0x38, new Compare(Cond.Eq, Argument(1), Expr.C(0, 64)), 0x40, 0x44)] };
+            var (side, tail) = (new Block(0x40) { End = 0x44, Statements = [new Jump(0x40, 0x44)] }, new Block(0x44) { End = 0x50, Statements = [two, new Return(0x4c)] });
+            MachineFunction.AddEdge(head, side); MachineFunction.AddEdge(side, tail); MachineFunction.AddEdge(head, tail);
+            AnalyzeFoldedMethodRefs(f, entry, [new(other, [], []), new(useTwin, [], [])], caller, [head, side, tail], two, out _, out var oracle, out _, layout, others);
+            var settled = oracle.ResolveFoldedTieBreaks(swapped ? [two, one] : [one, two]).ToDictionary(b => b.Call, b => b.Binding);
+            return [settled[one], settled[two]];
+        }
+        // 大小不同的候选没有公共签名，选定之后的签名取自选定的那一个。
+        foreach (var (other, swapped) in new[] { (useLongs, false), (useLongs, true), (useEarly, false), (useEarly, true) })
+            check.True(Settle(other, swapped) is [{ Method.Method: var early, FoldedAmbiguous: true }, { Method.Method: var late, FoldedAmbiguous: true }] && early == useTwin && late == useTwin,
+                "同一个槽上几次分不清的调用：看得出内容的先定，其余按它给出的类型核对，都标成不唯一");
+
+        // 已知的方法按 ref 拿走地址，那里仍是一个该类型的值。
+        check.True(Ranked([useTwin, useLongs], Write(0x10, slot, Argument(1)), Write(0x14, slot + 8, Argument(1)), Invoke(0x18, passObjects, frame), Invoke(0x20, passLongs, frame)).SequenceEqual([useLongs, useTwin]), "交给 ref 形参之后，槽里的值就是形参的类型");
+        check.True(Straight([useMixed, useLongs], Write(0x10, slot + 8, Argument(2)), Write(0x14, slot, Argument(1)), Invoke(0x20, passHalf, frame)) == useMixed, "形参只管得到自己那么大的一段，后面仍看最后写入的值");
+        check.True(Straight([useMixed, useLongs], Write(0x10, slot + 8, Argument(2)), Write(0x14, slot, Argument(1)), Invoke(0x20, unknown, frame)) is null, "反例：交给来历不明的调用之后，整个槽的内容都不明");
+
+        // Span 之类的结构体用 ByReference<T> 存引用，字段本身声明成 IntPtr。
+        var reference = f.AddType("mscorlib.dll", "ByReference`1", TypeAttributes.Public, valueType: true, ns: "System");
+        reference.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = 0 }];
+        reference.Size = 8;
+        reference.Fields = [new FieldDef { Index = 0, Owner = reference, Name = "_value", Type = new DefinitionRef(f.Model.Types.First(t => t.Name == "IntPtr"), []), Attributes = FieldAttributes.Private, Offset = 0 }];
+        MethodDef View(string name, TypeRef element) => Struct(name, new DefinitionRef(reference, [element]), f.Int64).Use;
+        var (viewLongs, viewObjects) = (View("ViewLongs", longsType), View("ViewObjects", objectsType));
+        Stmt[] viewed = [Write(0x10, slot, Argument(0)), Write(0x14, slot + 8, Argument(1))];
+        check.True(Ranked([viewObjects, viewLongs], viewed).SequenceEqual([viewLongs, viewObjects]) && Straight([viewLongs, never], viewed) == viewLongs, "ref T 存进 ByReference<T> 时，所指类型相符的排前面");
+        check.True(Ranked([viewObjects, never], viewed).SequenceEqual([viewObjects]), "反例：所指类型不符时可能经过 Unsafe.As，只剩它也不算唯一");
+
+        // 有字段没有写过的候选排在后面，内容不明时按固定次序。
+        MethodDef[] unwritten = [useHalf, useLongs], unclear = [useLongs, useHalf];
+        // 标量的引用带着个数时指向一段内存；地址经栈传出、由被调方交还之后，后面的调用也可能写入。
+        MethodRef Taking(TypeRef returned, params TypeRef[] parameters) => new(f.AddMethod(host, "Taking", shared, returned, token++, [.. parameters.Select((t, i) => f.Param($"p{i}", t))]), [], []);
+        others[0x6100] = [Taking(f.Void, new ByRefRef(f.Int64), f.Int64)];
+        others[0x6110] = [Taking(f.Void, new ByRefRef(f.Int64), f.Object)];
+        others[0x6120] = [Taking(new ByRefRef(f.Int64), new ByRefRef(halfType))];
+        others[0x6130] = [Taking(f.Void, f.Object)];
+        Stmt[] mixed = [Write(0x10, slot + 8, Argument(2)), Write(0x14, slot, Argument(1))];
+        check.True(Straight([useMixed, useLongs], [.. mixed, Invoke(0x20, 0x6110, frame, Argument(2))]) == useMixed, "标量的 ref 形参只写那么大");
+        check.True(Straight([useMixed, useLongs], [.. mixed, Invoke(0x20, 0x6100, frame, Argument(1))]) is null, "反例：标量的引用再带个数时可能写一整段");
+        check.True(Straight([useMixed, useLongs], [.. mixed, Invoke(0x20, 0x6130, Argument(2))]) == useMixed, "没有拿到地址的调用不影响槽");
+        check.True(Straight([useMixed, useLongs], [new Store(0x0c, new FrameAddress(-0x100), frame), .. mixed, Invoke(0x20, 0x6130, Argument(2))]) is null, "反例：地址存进内存（经栈传出的实参）之后，后面的调用可能写入");
+        check.True(Straight([useMixed, useLongs], [.. mixed, Invoke(0x20, 0x6130, Argument(2)), new Store(0x24, new FrameAddress(-0x100), frame)]) == useMixed, "地址在那次调用之后才存进内存，不影响它");
+        MethodRef Moving(params TypeRef[] rest)
+        {
+            var parameter = new GenericParameterDef { Name = "T", Position = 0, Attributes = 0 };
+            var method = f.AddMethod(host, "Moving", shared, f.Void, token++, [f.Param("value", new ByRefRef(new GenericParameterRef("T", true, 0) { Parameter = parameter })), .. rest.Select((t, i) => f.Param($"p{i}", t))]);
+            method.GenericParameters = [parameter];
+            return new(method, [], [halfType]);
+        }
+        others[0x6140] = [Moving(f.Int64)];
+        others[0x6150] = [Moving()];
+        check.True(Straight([useMixed, useLongs], [.. mixed, Invoke(0x20, 0x6140, frame, Argument(1))]) is null && Straight([useMixed, useLongs], [.. mixed, Invoke(0x20, 0x6150, frame)]) == useMixed, "反例：形参是方法自己的类型参数又带个数时可能写一整段");
+        // 前面的块里地址已经存进内存。
+        var (stash, resumed) = (new Block(0) { End = 0x10, Statements = [new Store(0x04, new FrameAddress(-0x100), frame), new Jump(0x08, 0x10)] }, Invoke(0x30, entry, frame, Expr.C(0, 64)));
+        var rest = new Block(0x10) { End = 0x40, Statements = [Write(0x14, slot + 8, Argument(2)), Write(0x18, slot, Argument(1)), Invoke(0x20, 0x6130, Argument(2)), resumed, new Return(0x34)] };
+        MachineFunction.AddEdge(stash, rest);
+        check.True(Pick([useMixed, useLongs], [stash, rest], resumed) is null, "反例：地址在前面的块里存进内存之后，后面的调用可能写入");
+        check.True(Straight([useMixed, useLongs], [Invoke(0x0c, 0x6120, frame), .. mixed, Invoke(0x20, 0x6130, Argument(2))]) is null, "反例：被调方交还地址之后，后面的调用可能写入");
+        check.True(Ranked([useLongs, useHalf], new Store(0x0c, new FrameAddress(-0x100), frame), Invoke(0x10, 0x6130, Argument(2)), Write(0x14, slot, Argument(1))).SequenceEqual(unclear), "反例：地址经栈传出之后，没有直接写入的部分也可能写过");
+
+        // 合流处之前：哪条路径上都没写过的部分照旧算没有写过。
+        MethodDef[] Merge(Stmt? early, bool landing = false, Func<Block, (Block, Define)[]>? dead = null, MemoryLayout? cells = null)
+        {
+            var call = Invoke(0x34, entry, frame, Expr.C(0, 64));
+            var first = new Block(0) { End = 0x20, Statements = [.. early is null ? Array.Empty<Stmt>() : [early], landing ? Invoke(0x1c, unknown) : new Branch(0x1c, new Compare(Cond.Eq, Argument(1), Expr.C(0, 64)), 0x24, 0x28)] };
+            var middle = new Block(0x24) { End = 0x28, Statements = [new Jump(0x24, 0x28)] };
+            var last = new Block(0x28) { End = 0x40, IsLandingPad = landing, Statements = [Write(0x30, slot, Argument(1)), call, new Return(0x38)] };
+            if (landing) { MachineFunction.AddEdge(first, middle); MachineFunction.AttachHandler(first, last); middle.Statements = [new Return(0x24)]; }
+            else { MachineFunction.AddEdge(first, middle); MachineFunction.AddEdge(middle, last); MachineFunction.AddEdge(first, last); }
+            AnalyzeFoldedMethodRefs(f, entry, [new(useLongs, [], []), new(useHalf, [], [])], caller, [first, middle, last], call, out var binding, out _, out _, cells ?? layout, others, dead: dead?.Invoke(first));
+            return binding is { Method: null, SurvivingCandidates: { } kept } ? [.. kept.Select(c => c.Method)] : [];
+        }
+        check.True(Merge(null).SequenceEqual(unwritten), "合流之前哪条路径上都没有写过的部分，不能当成内容不明的字段");
+        check.True(Merge(Write(0x10, slot + 8, Argument(1))).SequenceEqual(unclear), "反例：合流之前可能写过时，内容不明");
+        check.True(Merge(Invoke(0x10, unknown, frame)).SequenceEqual(unclear) && Merge(new Store(0x10, Argument(3), Expr.C(0, 64))).SequenceEqual(unclear), "反例：合流之前地址交给过来历不明的调用、或有指向不明的写入时，内容不明");
+        check.True(Merge(null, landing: true).SequenceEqual(unclear), "反例：落地块之前的内容不明");
+
+        // 槽的后一部分单独提升成了 SSA 值，写入只剩一条没有人用的赋值。
+        var split = new MemoryLayout([new Cell(0, LocalSpace.Frame, slot, 8, "测试"), new Cell(1, LocalSpace.Frame, slot + 8, 8, null)]);
+        var (tail, older) = (new Variable(split.Cells[1].Storage, 2), new Variable(split.Cells[1].Storage, 1));
+        MethodDef[] Removed(MethodDef[] candidates, Define[] dead, bool merged = false, bool earlier = false, params Stmt[] between)
+        {
+            var call = Invoke(0x30, entry, frame, Expr.C(0, 64));
+            var block = new Block(0) { End = 0x40, Statements = [load, .. earlier ? [new Define(0x14, older, Argument(2))] : Array.Empty<Stmt>(), Write(0x20, slot, Half(0)), .. between, call, new Return(0x34)] };
+            AnalyzeFoldedMethodRefs(f, entry, [.. candidates.Select(c => new MethodRef(c, [], []))], caller, [block], call, out var binding, out _, out _, split, others, dead: [.. dead.Select(d => (merged ? new Block(0x80) : block, d))]);
+            return binding.Method is { } only ? [only.Method] : [.. binding.SurvivingCandidates?.Select(c => c.Method) ?? []];
+        }
+        check.True(Removed([useTwin, useLongs], [new(0x24, tail, Half(64))]).SequenceEqual([useLongs, useTwin]), "删去的赋值仍说明后一部分写过什么");
+        var through = new Variable(Storage.Gpr(6), 1);
+        check.True(Removed([useTwin, useLongs], [new(0x1c, through, Half(64)), new(0x24, tail, new Use(through, 64))]).SequenceEqual([useLongs, useTwin]), "删去的赋值取自另一条删去的赋值时一并追溯");
+        check.True(Removed([useLongs, useHalf], [new(0x38, tail, Half(64))]).SequenceEqual(unwritten), "反例：调用之后的赋值不算");
+        check.True(Removed([useMixed, useLongs], [new(0x24, tail, Half(64))], earlier: true).SequenceEqual([useLongs]) && Removed([useMixed, useLongs], [new(0x12, tail, Half(64))], earlier: true).SequenceEqual([useMixed]), "删去的赋值按地址排在其余写入之间");
+        check.True(Removed([useMixed, useLongs], [new(0x24, tail, Half(64))], earlier: true, between: [new Nop(0x08, ""), new Nop(0x28, "")]).Length == 2, "反例：块内地址不单调时，不知道删去的赋值排在哪里");
+        check.True(Removed([useMixed, useLongs], [new(0x28, tail, Half(64))], earlier: true, between: Invoke(0x28, 0x6130, Argument(2))).Length == 2, "反例：与可能写槽的语句同一地址时先后不明");
+        check.True(Removed([useHalf, useLongs], [new(0x24, tail, Half(64))], merged: true).Length == 2, "反例：赋值所在的块已经并入别处时，内容不明");
+        check.True(Removed([useMixed, useLongs], [new(0x24, tail, new Load(Argument(3), 64))]).Length == 2, "反例：删去的赋值读过内存时，内容不明");
+        check.True(Merge(null, cells: split).SequenceEqual(unwritten) && Merge(null, dead: first => [(first, new(0x10, tail, Argument(1)))], cells: split).SequenceEqual(unclear), "反例：删去的赋值在合流之前时，内容不明");
+    }
+
+    /// <summary>槽里放着什么、地址指向什么只用来排序：来源的类型不等于变量的类型，对的候选不能因此出局，让错的那个成为唯一。</summary>
+    private static void ContentOnlyRanks(Assertions check)
+    {
+        const MethodAttributes shared = MethodAttributes.Public | MethodAttributes.Static;
+        const ulong entry = 0x5800, make = 0x5900, pending = 0x5a00, later = 0x5b00;
+        const long slot = -64;
+        var f = BuildFixture();
+        uint token = 0x06000500;
+        var host = f.AddType("Tests.dll", "Host", TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
+        MethodDef Static(string name, TypeRef returned, params TypeRef[] parameters) => f.AddMethod(host, name, shared, returned, token++, [.. parameters.Select((t, i) => f.Param($"p{i}", t))]);
+        (TypeRef Type, MethodDef Use) Struct(string name, int width, params (TypeRef Type, int Offset)[] fields)
+        {
+            var type = f.AddType("Tests.dll", name, TypeAttributes.Public | TypeAttributes.BeforeFieldInit | (fields.Skip(1).Any(x => x.Offset == 0) ? TypeAttributes.ExplicitLayout : 0), valueType: true);
+            type.Size = width;
+            type.Fields = [.. fields.Select((x, i) => new FieldDef { Index = i, Owner = type, Name = $"F{i}", Type = x.Type, Attributes = FieldAttributes.Public, Offset = x.Offset })];
+            return (new DefinitionRef(type, []), f.AddMethod(type, "Use", MethodAttributes.Public, f.Void, token++));
+        }
+        (TypeRef, int)[] Four(TypeRef type) => [.. Enumerable.Range(0, 4).Select(i => (type, i * 4))];
+        TypeRef native = new DefinitionRef(f.Model.Types.First(t => t.Name == "IntPtr"), []);
+        var color = f.AddType("Tests.dll", "Color", TypeAttributes.Public, isEnum: true);
+        color.Size = 4;
+        color.Fields = [new FieldDef { Index = 0, Owner = color, Name = "value__", Type = f.Int32, Attributes = FieldAttributes.Public, Offset = 0 }];
+        var (longs, useLongs) = Struct("Longs", 16, (f.Int64, 0), (f.Int64, 8));
+        var (_, useHalf) = Struct("Half", 8, (f.Int64, 0));
+        var (floats, useFloats) = Struct("Floats", 16, Four(f.Types.Single));
+        var (_, useUints) = Struct("Uints", 16, Four(f.Types.UInt32));
+        var (objects, _) = Struct("Objects", 16, (f.Object, 0), (f.Object, 8));
+        var never = Static("TakeNumber", f.Void, f.Int64);
+        var caller = Static("Caller", f.Void, new ByRefRef(floats), f.Int64, f.Object, new ByRefRef(longs), new PointerRef(f.Void), f.Types.Double, native, f.Types.String);
+        var frame = new FrameAddress(slot);
+        static Expr Argument(int index) => new Use(new Variable(Storage.Gpr(index), 0), 64);
+        static Expr Plus(Expr e, long offset) => new Binary(BinOp.Add, e, Expr.C((ulong)offset, 64), 64);
+        static Call Invoke(ulong at, ulong target, params Expr[] arguments) => new(at, CallKind.Direct, Expr.C(target, 64)) { Sources = [.. arguments.Select((_, i) => Storage.Gpr(i))], Arguments = arguments };
+        static Stmt Write(long offset, Expr value) => new Store(0x20, new FrameAddress(slot + offset), value);
+        var others = new Dictionary<ulong, MethodRef[]>();
+        var layout = new MemoryLayout([new Cell(0, LocalSpace.Frame, slot, 16, "测试")]);
+        // 说得通的候选按把握大小排列；unique 为 true 时没有别的可能。
+        (bool Unique, MethodDef[] Kept) Resolve(MethodDef[] candidates, Expr address, params Stmt[] before)
+        {
+            var call = Invoke(0x30, entry, address, Expr.C(0, 64));
+            AnalyzeFoldedMethodRefs(f, entry, [.. candidates.Select(c => new MethodRef(c, [], []))], caller, [new Block(0) { End = 0x40, Statements = [.. before, call, new Return(0x34)] }], call, out var binding, out _, out _, layout, others);
+            return binding.Method is { } only ? (true, [only.Method]) : (false, [.. binding.SurvivingCandidates?.Select(c => c.Method) ?? []]);
+        }
+        void Kept(string name, MethodDef[] expected, MethodDef[] candidates, params Stmt[] before) => check.True(Resolve(candidates, frame, before) is (false, var kept) && kept.SequenceEqual(expected), name);
+        void Alone(string name, MethodDef expected, params Stmt[] before) => check.True(Resolve([expected, never], frame, before) is (true, [var only]) && only == expected, name);
+
+        // 同宽重解释。
+        var value = new Variable(Storage.Vec(0), 1);
+        Stmt[] copied = [new Define(0x10, value, new Load(Argument(0), 128)), Write(0, new Use(value, 128))];
+        Kept("四个浮点数整块复制之后按四个整数用：来源类型的候选排前面，整数的那个不出局", [useFloats, useUints], [useUints, useFloats], copied);
+        Kept("反例：只剩类型不同的那个候选时不算唯一", [useUints], [useUints, never], copied);
+
+        // 指针、IntPtr、ref 与 64 位整数互转没有机器码；枚举就是整数。
+        var words = new (string Name, TypeRef Type, int Argument)[] { ("void*", new PointerRef(f.Void), 4), ("ref", new ByRefRef(longs), 3), ("IntPtr", native, 5), ("long", f.Int64, 1) };
+        foreach (var (name, type, _) in words.Where(w => w.Name != "ref"))
+        {
+            var use = Struct($"Of{name}", 16, (type, 0), (f.Int64, 8)).Use;
+            foreach (var source in words) Alone($"{source.Name} 的值写进 {name} 字段不是反证", use, Write(0, Argument(source.Argument)), Write(8, Argument(1)));
+        }
+        var useColors = Struct("Colors", 8, (new DefinitionRef(color, []), 0), (f.Int32, 4)).Use;
+        // 对象引用可以当 IntPtr、指针用。
+        foreach (var (name, type, _) in words.Where(w => w.Name is "void*" or "IntPtr")) Alone($"对象引用写进 {name} 字段不是硬冲突", Struct($"Hold{name}", 16, (type, 0), (f.Int64, 8)).Use, Write(0, Argument(2)), Write(8, Argument(1)));
+        Alone("枚举字段里写的是同宽的整数", useColors, Write(0, new Ir.Convert(ConvKind.Truncate, Argument(1), 32)), Write(4, new Ir.Convert(ConvKind.Truncate, Argument(1), 32)));
+        // 硬冲突：对象引用与整数、浮点数。
+        var useNamed = Struct("Named", 16, (f.Types.String, 0), (f.Int64, 8)).Use;
+        check.True(Resolve([useNamed, never], frame, Write(0, Argument(1)), Write(8, Argument(1))) is (false, []) && Resolve([useLongs, never], frame, Write(0, Argument(2)), Write(8, Argument(1))) is (false, []), "整数写进引用字段、对象引用写进整数字段是硬冲突");
+        check.True(Resolve([useFloats, never], frame, Write(0, Argument(2)), Write(8, Argument(1))) is (false, []), "对象引用的一半当浮点数用也是硬冲突");
+        others[make + 0x10] = [new(Static("FillLongs", f.Void, new ByRefRef(longs)), [], [])];
+        check.True(Resolve([useNamed, never], frame, copied) is (false, []) && Resolve([useNamed, never], frame, Write(0, Argument(1)), Write(8, Argument(1)), Invoke(0x28, make + 0x10, frame)) is (false, []), "整块写入的值、已知方法写过的值与引用字段同样是硬冲突");
+
+        // 联合体：同一段字节有几个字段，写入的值只像其中一个。
+        var useUnion = Struct("Union", 16, (f.Int64, 0), (f.Types.Double, 0), (f.Int64, 8)).Use;
+        Alone("联合体里共用一段字节的字段有一个相符就说得通", useUnion, Write(0, new Use(new Variable(Storage.Vec(0), 0), 64)), Write(8, Argument(1)));
+
+        // 两条路径上不同的引用类型合流之后只剩 object。
+        var useBoxes = Struct("Boxes", 16, (f.Object, 0), (f.Int64, 8)).Use;
+        (bool Unique, MethodDef[] Kept) Merged(params MethodDef[] candidates)
+        {
+            var (left, right, merged) = (new Variable(Storage.Gpr(8), 1), new Variable(Storage.Gpr(8), 2), new Variable(Storage.Gpr(8), 3));
+            var call = Invoke(0x40, entry, frame, Expr.C(0, 64));
+            var head = new Block(0) { End = 0x10, Statements = [new Branch(0xc, new Compare(Cond.Eq, Argument(1), Expr.C(0, 64)), 0x10, 0x20)] };
+            var (yes, no) = (new Block(0x10) { End = 0x20, Statements = [new Define(0x10, left, Argument(6)), new Jump(0x14, 0x30)] }, new Block(0x20) { End = 0x30, Statements = [new Define(0x20, right, Argument(2)), new Jump(0x24, 0x30)] });
+            var join = new Block(0x30) { End = 0x50, Statements = [new Phi(0x30, merged, [left, right]), new Store(0x34, frame, new Use(merged, 64)), new Store(0x38, Plus(frame, 8), Argument(1)), call, new Return(0x44)] };
+            MachineFunction.AddEdge(head, yes); MachineFunction.AddEdge(head, no); MachineFunction.AddEdge(yes, join); MachineFunction.AddEdge(no, join);
+            AnalyzeFoldedMethodRefs(f, entry, [.. candidates.Select(c => new MethodRef(c, [], []))], caller, [head, yes, no, join], call, out var binding, out _, out _, layout, others);
+            return binding.Method is { } only ? (true, [only.Method]) : (false, [.. binding.SurvivingCandidates?.Select(c => c.Method) ?? []]);
+        }
+        check.True(Merged(useNamed, useBoxes) is (false, [_, _]) && Merged(useNamed, never) is (true, [var typed]) && typed == useNamed, "合流后的类型退成 object 时，声明成更具体类型的字段仍说得通");
+
+        // 同一轮里还没定下来的调用，结果的类型不明。
+        others[pending] = [new(Static("Number", f.Int64), [], []), new(Static("Item", f.Object), [], [])];
+        var produced = new Variable(Storage.Gpr(0), 1);
+        var undecided = new Call(0x10, CallKind.Direct, Expr.C(pending, 64)) { Results = [Storage.Gpr(0)], Defines = [produced] };
+        check.True(Resolve([useNamed, useLongs], frame, undecided, Write(0, new Use(produced, 64)), Write(8, Argument(1))) is (false, [_, _]), "还没定下来的调用给出的结果不作反证");
+
+        // 引用加偏移落在值中间：固定缓冲区、Unsafe.As 之后都会这样。
+        var (takeLongs, takePointer) = (Static("TakeLongs", f.Void, new ByRefRef(longs)), Static("TakePointer", f.Void, new PointerRef(f.Void)));
+        check.True(Resolve([takePointer, takeLongs], Plus(Argument(0), 4)) is (false, [_, _]), "引用加偏移落在所引用的值中间时，不能只留下指针形参的候选");
+
+        // 类型参数的值只能经约束调用；枚举字段上可以调用整数的方法。
+        var parameter = new GenericParameterDef { Name = "T", Position = 0, Attributes = 0 };
+        var generic = f.AddMethod(host, "Generic", shared, f.Void, token++, f.Param("value", new ByRefRef(new GenericParameterRef("T", true, 0) { Parameter = parameter })), f.Param("tagged", new ByRefRef(Struct("Tagged", 16, (new DefinitionRef(color, []), 0), (f.Int32, 4), (f.Int64, 8)).Type)), f.Param("identity", new ByRefRef(Struct("Identity", 4, (f.Types.UInt32, 0)).Type)));
+        generic.GenericParameters = [parameter];
+        var hash = f.AddMethod(((DefinitionRef)f.Int32).Definition, "GetHashCode", MethodAttributes.Public, f.Int32, token++);
+        var unsignedHash = f.AddMethod(((DefinitionRef)f.Types.UInt32).Definition, "GetHashCode", MethodAttributes.Public, f.Int32, token++);
+        MethodDef[] Referred(Expr address, params MethodDef[] candidates)
+        {
+            var call = Invoke(0x30, entry, address, Expr.C(0, 64));
+            AnalyzeFoldedMethodRefs(f, entry, [.. candidates.Select(c => new MethodRef(c, [], []))], generic, [new Block(0) { End = 0x40, Statements = [call, new Return(0x34)] }], call, out var binding, out _, out _, layout, others);
+            return [.. binding.SurvivingCandidates?.Select(c => c.Method) ?? []];
+        }
+        check.True(Referred(Argument(0), useHalf, hash).Length == 0, "反例：值的类型是类型参数时，具体类型的方法都不成立，留洞");
+        check.True(Referred(Argument(1), useHalf, hash).SequenceEqual([hash, useHalf]) && Referred(Plus(Argument(1), 4), useHalf, hash) is [var second, ..] && second == hash
+            && Referred(Argument(2), hash, unsignedHash).SequenceEqual([unsignedHash, hash]), "枚举字段的地址可以交给整数的方法，排在不相干的结构体前面");
+
+        // 返回引用的方法：返回的指针不一定指向结果缓冲区。
+        var abi = new Win64ManagedAbi(new TestLayouts(), TargetDataLayout.PeX64, X64Machine.CreateWin64Convention());
+        var (rcx, rdx, rax) = (abi.Convention.IntegerArguments[0], abi.Convention.IntegerArguments[1], abi.Convention.IntegerResults[0]);
+        var (pick, build) = (Static("Pick", new ByRefRef(f.Object), new ByRefRef(longs)), Static("Build", objects));
+        others[later] = [new(Static("TakeObject", f.Void, f.Object), [], [])];
+        var windows = Static("WindowsCaller", f.Void, new ByRefRef(floats));
+        var (result, item) = (new Variable(rax, 2), new Variable(Storage.Temp(5), 1));
+        var returning = new Call(0x20, CallKind.Direct, Expr.C(entry, 64)) { Sources = [rcx, rdx], Arguments = [frame, Expr.C(0, 64)], Results = [rax], Defines = [result] };
+        Stmt[] through = [new Define(0x10, value, new Load(new Use(new Variable(rcx, 0), 64), 128)), Write(0, new Use(value, 128)), returning, new Define(0x24, item, new Load(Plus(new Use(result, 64), 8), 64)),
+            new Call(0x28, CallKind.Direct, Expr.C(later, 64)) { Sources = [rcx, rdx], Arguments = [new Use(item, 64), Expr.C(0, 64)] }, new Return(0x34)];
+        AnalyzeFoldedMethodRefs(f, entry, [new(build, [], []), new(pick, [], [])], windows, [new Block(0) { End = 0x40, Statements = [.. through] }], returning, out var referenced, out _, out _, layout, others, abi);
+        check.True(referenced is { Method: null, SurvivingCandidates: [_, _] }, "返回引用的方法不能因为实参的内容不像就出局，让经缓冲区返回的那个成为唯一");
+
+        // 类初始化依据：整个方法共用的单元类型说不准这次调用时槽里是什么。
+        var (guarded, useGuarded) = Struct("Guarded", 16, (f.Int64, 0), (f.Int64, 8));
+        f.AddMethod(((DefinitionRef)guarded).Definition, ".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, f.Void, token++);
+        others[make] = [new(Static("TakeGuarded", f.Void, new ByRefRef(guarded)), [], [])];
+        CallBinding Guarded(bool settled, params MethodDef[] candidates)
+        {
+            var call = Invoke(0x30, entry, frame, Expr.C(0, 64));
+            Stmt[] body = settled ? [Invoke(0x28, make, frame), call] : [Write(0, Argument(1)), Write(8, Argument(1)), call, Invoke(0x34, make, frame)];
+            AnalyzeFoldedMethodRefs(f, entry, [.. candidates.Select(c => new MethodRef(c, [], []))], caller, [new Block(0) { End = 0x40, Statements = [.. body, new Return(0x38)] }], call, out var binding, out _, out _, layout, others);
+            return binding;
+        }
+        check.True(Guarded(settled: true, useGuarded, never).Method?.Method == useGuarded, "这次调用时槽里整个写入的就是接收者的类型时，免去类初始化依据");
+        check.True(Guarded(settled: false, useGuarded, never) is { Method: null, SurvivingCandidates: [var waived] } && waived.Method == useGuarded
+            && Guarded(settled: false, useHalf, useGuarded) is { Method: null, SurvivingCandidates: [var likely, _] } && likely.Method == useGuarded, "反例：只有整个方法共用的单元类型作证时，既不能算唯一，也不能把它排除、留下错的那个");
+
+        // 候选大小不同时没有公共签名，提升只知道槽的第一个字节被取走，后一半单独成了 SSA 值，写入被当作死赋值删去。
+        MethodDef[] Split(MethodDef[] candidates)
+        {
+            var call = Invoke(0x30, entry, frame, Expr.C(0, 64)) with { StackPointer = new FrameAddress(-0x80) };
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x40, CodeRegion.Managed, default), Blocks = [new Block(0) { End = 0x40, Statements = [new Store(0x20, frame, Argument(1)), new Store(0x24, new FrameAddress(slot + 8), Argument(1)), call, new Return(0x34)] }] };
+            function.Renumber();
+            var facts = f.BuildFacts(new() { [entry] = [.. candidates.Select(c => new MethodRef(c, [], []))] });
+            var shapes = new CallShapes(facts, facts.Abi, (_, _) => false);
+            var method = new MethodRef(caller, [], []);
+            var signature = facts.Abi.Machine(method, out _)!;
+            if (!MemoryPromotion.Run(function, signature, shapes.Of, facts.Abi, new Cpp2CS.Machine.Ssa.ConservativeCallModel(facts.Abi.Convention), facts.Abi.Convention.StackPointer).TryGet(out var cells, out _)) return [];
+            call = function.EntryBlock.Statements.OfType<Call>().Single();
+            check.True(cells.Cells.Any(c => c.Start == slot + 8 && c.Promoted) && function.EntryBlock.Statements.OfType<Store>().Count() == 1, "提升把槽的后一半切成单独的单元，写入成了死赋值");
+            var environment = new MethodEnvironment(method, signature, shapes) { Layout = cells };
+            var binding = new TypeOracle(f.Types, facts, method, shapes.Of, ValueModel.Build(function, environment), cells).Binding(call);
+            return binding.Method is { } only ? [only.Method] : [.. binding.SurvivingCandidates?.Select(c => c.Method) ?? []];
+        }
+        check.True(Split([useHalf, useLongs]).SequenceEqual([useLongs, useHalf]), "两个字段都写过的结构体排在只有首字段的小结构体前面，小结构体不能成为唯一");
+    }
+
+    /// <summary>入口的各候选签名不同时，调用带着的 MethodInfo 指名其中一个，签名随之确定；MethodInfo 在栈上时留给逐候选核对。</summary>
+    private static void NamedEntries(Assertions check)
+    {
+        const MethodAttributes shared = MethodAttributes.Public | MethodAttributes.Static;
+        const ulong entry = 0x5e00;
+        const long bottom = -0x40;
+        var f = BuildFixture();
+        var abi = new Win64ManagedAbi(new TestLayouts(), TargetDataLayout.PeX64, X64Machine.CreateWin64Convention());
+        var registers = abi.Convention.IntegerArguments;
+        var owner = f.AddType("Tests.dll", "Owner", TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
+        var token = 0x06000600u;
+        (MethodDef Method, TypeRef Parameter) Generic(string name, params TypeRef[] before)
+        {
+            var parameter = new GenericParameterDef { Name = "T", Position = 0, Attributes = 0 };
+            var type = new GenericParameterRef("T", true, 0) { Parameter = parameter };
+            var method = f.AddMethod(owner, name, shared, f.Void, token++, [.. before.Select((t, i) => f.Param($"a{i}", t)), f.Param("value", type)]);
+            method.GenericParameters = [parameter];
+            return (method, type);
+        }
+        var prior = new MethodRef(f.AddMethod(owner, "Prior", shared, f.Int64, token++, f.Param("a", f.Int64), f.Param("b", f.Object)), [], []);
+        var generic = Generic("Take", f.Int64).Method;
+        var (named, foreign) = (new MethodRef(generic, [], [f.Object]), new MethodRef(Generic("Foreign", f.Int64).Method, [], [f.Object]));
+        var longer = new MethodRef(f.AddMethod(owner, "Longer", shared, f.Void, token++, f.Param("a", f.Int64), f.Param("b", f.Object), f.Param("c", f.Object), f.Param("d", f.Object)), [], []);
+        var caller = f.AddMethod(owner, "Caller", shared, f.Void, token++, f.Param("number", f.Int64), f.Param("item", f.Object), f.Param("rest", f.Object));
+        Expr Argument(int index) => new Use(new Variable(registers[index], 0), 64);
+        Func<ulong, Storage, bool>? ignores = null;
+        CallBinding Resolve(MethodRef[] candidates, Expr[] arguments, out CallShape shape, params Stmt[] before)
+        {
+            var call = new Call(0x20, CallKind.Direct, Expr.C(entry, 64)) { Sources = [.. arguments.Select((_, i) => registers[i])], Arguments = arguments, StackPointer = new FrameAddress(bottom) };
+            AnalyzeFoldedMethodRefs(f, entry, candidates, caller, [new Block(0) { End = 0x40, Statements = [.. before, call, new Return(0x24)] }], call, out var binding, out _, out var shapes, abi: abi, unused: ignores);
+            shape = shapes.Of(call);
+            return binding;
+        }
+        static Expr Info(MethodRef method) => new Symbol(SymbolKind.Method, method);
+        MethodRef[] folded = [longer, named];
+        check.True(Resolve(folded, [Argument(0), Argument(1), Info(named)], out var known).Method?.Method == generic
+            && known is { IsFolded: true, HasMixedAbi: false, Signature.MethodInfo: { } info } && info.Register == registers[2], "MethodInfo 指名折叠入口的一个候选时，签名随之确定");
+        // 只有返回值不同时，各候选的 MethodInfo 在同一个寄存器里。
+        var returning = new MethodRef(f.AddMethod(owner, "Returning", shared, f.Int64, token++, f.Param("a", f.Int64), f.Param("b", f.Object)), [], []);
+        check.True(Resolve([returning, named], [Argument(0), Argument(1), Info(named)], out _).Method?.Method == generic, "候选只差返回值时，指名之后不再因签名不一致而放弃");
+        check.True(Resolve(folded, [Argument(0), Info(named), Argument(1)], out var misplaced).Method is null && misplaced.Signature is null, "反例：MethodInfo 不在被指名方法接收它的寄存器里");
+        Resolve(folded, [Argument(0), Argument(1), Info(foreign)], out var elsewhere);
+        check.True(elsewhere.Signature is null, "反例：被指名的方法不在这个入口上");
+        check.True(Resolve(folded, [Argument(1), Argument(1), Info(named)], out _).Method is null, "反例：指名之后实参的类型仍要相符");
+
+        // 内联的委托构造把 MethodInfo 当数据写进对象，寄存器里留着它；被调方不读这个寄存器时，紧跟的调用可能是折叠在一起的另一个方法。
+        ignores = (_, register) => register == registers[2];
+        var residue = Resolve([prior, named], [Argument(0), Argument(1), Info(named)], out var leftover);
+        check.True(residue is { Method: null, Tier: "封顶", SurvivingCandidates: [var likely, _] } && likely.Method == generic && leftover.Signature is null, "反例：被调方不读这个寄存器、另一个候选同样说得通时，寄存器里的 MethodInfo 不能指名");
+        check.True(Resolve(folded, [Argument(0), Argument(1), Info(named)], out var alone).Method?.Method == generic && alone.Signature is not null, "另一个候选缺少实参时，被调方不读的 MethodInfo 仍然指名");
+        var plain = new MethodRef(f.AddMethod(owner, "Plain", shared, f.Void, token++, f.Param("a", f.Int64), f.Param("b", f.Object)), [], []);
+        check.True(Resolve([prior, plain], [Argument(0), Argument(1), Info(plain)], out var direct) is { Method: null, SurvivingCandidates: [var unnamed, _] } && unnamed.Method == prior.Method && direct.Signature is null, "反例：直接调用不是泛型实例的方法时不传它的 MethodInfo，寄存器里的只能是残值");
+        ignores = null;
+
+        // 同一定义的几个实例只差参数宽度，MethodInfo 又在栈上：逐个候选核对，不整体放弃。
+        var wide = Generic("Wide", f.Int64, f.Int64, f.Int64).Method;
+        MethodRef[] instances = [new(wide, [], [f.Byte]), new(wide, [], [f.Object])];
+        var slot = abi.Machine(instances[1], out _)!.MethodInfo!.Register.Index + abi.Convention.CallStackArgumentOffset(abi.DataLayout, false);
+        Expr[] four = [Argument(0), Argument(0), Argument(0), Argument(1)];
+        check.True(Resolve(instances, four, out var mixed, new Store(0x10, new FrameAddress(bottom + slot), Info(instances[1]))).Method is { MethodArguments: [var argument] } && argument == f.Object
+            && mixed is { HasMixedAbi: true }, "同一定义的几个实例签名不同时，由栈上的 MethodInfo 指名");
+        check.True(Resolve(instances, four, out _, new Store(0x10, new FrameAddress(bottom + slot), Info(instances[0]))).Method is null, "反例：栈上指名的实例与实参类型不符时留洞");
+        // 登记的只有共享实例，实际调用的可能是共用它的另一个实例。
+        check.True(Resolve(instances, four, out _) is { Method: null, SurvivingCandidates: null }
+            && Resolve(instances, four, out _, new Store(0x10, new FrameAddress(bottom + slot), new Load(Argument(2), 64))) is { Method: null, SurvivingCandidates: null }, "反例：栈上的 MethodInfo 取不到确定值时，分不出是哪个实例");
+        // MethodInfo 在寄存器里也一样。
+        var pair = Generic("Pair").Method;
+        MethodRef[] pairs = [new(pair, [], [f.Byte]), new(pair, [], [f.Object])];
+        check.True(Resolve(pairs, [Argument(1), Info(pairs[1])], out _).Method is { MethodArguments: [var one] } && one == f.Object
+            && Resolve(pairs, [Argument(1), new Load(Argument(2), 64)], out _) is { Method: null, SurvivingCandidates: null }, "反例：寄存器里的 MethodInfo 取不到确定值时，分不出是哪个实例");
+        ignores = (_, register) => register == registers[1];
+        check.True(Resolve(pairs, [Argument(1), new Load(Argument(2), 64)], out _).Method is { MethodArguments: [var shareable] } && shareable == f.Object, "被调方不读 MethodInfo 时，共用它的各实例行为相同，按共享实例写");
+        ignores = null;
+
+        // 没有实现的内部调用都指向同一个桩，签名各不相同。无参的那个跟任何现场都相容，只剩它也不说明就是它。
+        MethodDef Internal(string name, params TypeRef[] parameters) => f.AddMethod(owner, name, shared, f.Void, token++, MethodImplAttributes.InternalCall, [.. parameters.Select((t, i) => f.Param($"a{i}", t))]);
+        var (notify, close) = (Internal("Notify"), Internal("Close", f.Object));
+        var native = new Call(0x20, CallKind.Direct, Expr.C(entry, 64)) { Sources = [registers[0]], Arguments = [Argument(0)] };
+        AnalyzeFoldedMethodRefs(f, entry, [new(notify, [], []), new(close, [], [])], caller, [new Block(0) { End = 0x40, Statements = [native, new Return(0x24)] }], native, out _, out _, out var stubs, abi: abi, native: true);
+        check.True(stubs.Of(native) is { IsFolded: false, Signature: null }, "反例：几个内部调用共用一个桩时不逐个候选猜测，没有签名就留洞");
+    }
+
+    /// <summary>泛型实例的调用传自己的 MethodInfo，空的 MethodInfo 说明目标不是泛型实例；委托的构造例外。</summary>
+    private static void InstanceMethodInfo(Assertions check)
+    {
+        const MethodAttributes shared = MethodAttributes.Public | MethodAttributes.Static;
+        const ulong entry = 0x5d00;
+        var f = BuildFixture();
+        var owner = f.AddType("Tests.dll", "Owner", TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
+        var caller = f.AddMethod(owner, "Caller", shared, f.Void, 0x06000300, f.Param("item", f.Object));
+        var generic = f.AddMethod(owner, "Generic", shared, f.Void, 0x06000301, f.Param("item", f.Object));
+        generic.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = 0 }];
+        var plain = f.AddMethod(owner, "Plain", shared, f.Void, 0x06000302, f.Param("item", f.Object));
+        MethodDef? Pick(Expr info, bool unused = false)
+        {
+            var call = new Call(0x10, CallKind.Direct, Expr.C(entry, 64)) { Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [new Use(new Variable(Storage.Gpr(0), 0), 64), info] };
+            AnalyzeFoldedMethodRefs(f, entry, [new(generic, [], [f.Object]), new(plain, [], [])], caller, [new Block(0) { End = 0x20, Statements = [call, new Return(0x14)] }], call, out var binding, out _, out _, unused: (_, register) => unused && register == Storage.Gpr(1));
+            return binding.Method?.Method;
+        }
+        check.True(Pick(Expr.C(0, 64), unused: true) is null, "反例：目标不读 MethodInfo 时，空的 MethodInfo 不排除泛型实例");
+        check.True(Pick(Expr.C(0, 64)) == plain, "MethodInfo 为空时排除泛型实例");
+        check.True(Pick(UnknownInfo) is null, "反例：MethodInfo 来历不明时两者都可能");
+
+        // 委托的构造由运行时实现：泛型委托也不传 MethodInfo。
+        var multicast = f.AddType("mscorlib.dll", "MulticastDelegate", TypeAttributes.Public, ns: "System");
+        var handler = f.AddType("Tests.dll", "Handler", TypeAttributes.Public | TypeAttributes.Sealed);
+        handler.BaseType = new DefinitionRef(multicast, []);
+        handler.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = 0 }];
+        const MethodImplAttributes runtime = MethodImplAttributes.Runtime;
+        var nothing = new DefinitionRef(f.Model.Types.FirstOrDefault(t => t is { Name: "Void", Namespace: "System" }) ?? f.AddType("mscorlib.dll", "Void", TypeAttributes.Public, valueType: true, ns: "System"), []);
+        f.AddMethod(handler, "Invoke", MethodAttributes.Public | MethodAttributes.Virtual, nothing, 0x06000303, runtime);
+        var construct = f.AddMethod(handler, ".ctor", MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, nothing, 0x06000304, runtime,
+            f.Param("object", f.Object), f.Param("method", new DefinitionRef(f.Model.Types.First(t => t.Name == "IntPtr"), [])));
+        var created = new Variable(Storage.Gpr(0), 1);
+        var allocate = new Call(0x10, CallKind.Direct, Expr.C(0, 64)) { Op = new RuntimeOp(OpKind.NewObject, new DefinitionRef(handler, [f.Object])), Results = [Storage.Gpr(0)], Defines = [created] };
+        var call = new Call(0x18, CallKind.Direct, Expr.C(entry, 64))
+        {
+            Sources = [Storage.Gpr(0), Storage.Gpr(1), Storage.Gpr(2), Storage.Gpr(3)],
+            Arguments = [new Use(created, 64), new Use(new Variable(Storage.Gpr(0), 0), 64), new Symbol(SymbolKind.Method, new MethodRef(plain, [], [])), Expr.C(0, 64)],
+        };
+        AnalyzeFoldedMethodRefs(f, entry, [new(construct, [f.Object], []), new(plain, [], [])], caller, [new Block(0) { End = 0x20, Statements = [allocate, call, new Return(0x1c)] }], call, out var made, out _, out _);
+        check.True(made.Method?.Method == construct, "泛型委托的构造不传 MethodInfo，为空时仍可选中");
+    }
+
+    /// <summary>有内容但认不出是什么的 MethodInfo 实参。</summary>
+    private static readonly Expr UnknownInfo = new Load(new FrameAddress(-0x200), 64);
+
     private static bool AnalyzeFolded(
         Fixture f,
         ulong entry,
@@ -1374,15 +2117,17 @@ internal static class FoldedCallChecks
         out CallShapes shapes,
         MemoryLayout? memory = null,
         Dictionary<ulong, MethodRef[]>? others = null,
-        IManagedAbi? abi = null)
+        IManagedAbi? abi = null,
+        Func<ulong, Storage, bool>? unused = null,
+        (Block Block, Define Define)[]? dead = null,
+        bool native = false)
     {
         var function = new MachineFunction { Entry = 0, Range = new(0, 0x100, CodeRegion.Managed, default), Blocks = [.. blocks] };
+        function.Dead.AddRange(dead ?? []);
         function.Renumber();
-        var facts = f.BuildFacts(new Dictionary<ulong, MethodRef[]>(others ?? [])
-        {
-            [entry] = candidates,
-        }, abi);
-        shapes = new CallShapes(facts, facts.Abi, (_, _) => false);
+        var facts = native ? f.BuildFacts(others ?? [], abi, new InternalCallImplementations(new Dictionary<ulong, MethodDef[]> { [entry] = [.. candidates.Select(c => c.Method)] }, new HashSet<ulong> { entry }))
+            : f.BuildFacts(new Dictionary<ulong, MethodRef[]>(others ?? []) { [entry] = candidates }, abi);
+        shapes = new CallShapes(facts, facts.Abi, unused ?? ((_, _) => false));
         var callerRef = new MethodRef(caller, [], []);
         var env = new MethodEnvironment(callerRef, facts.Abi.Machine(callerRef, out _)!, shapes);
         if (memory is not null) env.Layout = memory;
@@ -1486,12 +2231,15 @@ internal static class FoldedCallChecks
             return type;
         }
 
-        public MethodDef AddMethod(TypeDef owner, string name, MethodAttributes attributes, TypeRef returnType, uint token, params ParameterDef[] parameters)
+        public MethodDef AddMethod(TypeDef owner, string name, MethodAttributes attributes, TypeRef returnType, uint token, params ParameterDef[] parameters) =>
+            AddMethod(owner, name, attributes, returnType, token, 0, parameters);
+
+        public MethodDef AddMethod(TypeDef owner, string name, MethodAttributes attributes, TypeRef returnType, uint token, MethodImplAttributes implementation, params ParameterDef[] parameters)
         {
             var method = new MethodDef
             {
                 Index = methods.Count, Owner = owner, Name = name, Token = token,
-                Attributes = attributes, ImplAttributes = 0, Slot = -1, ReturnType = returnType, Parameters = parameters,
+                Attributes = attributes, ImplAttributes = implementation, Slot = -1, ReturnType = returnType, Parameters = parameters,
             };
             methods.Add(method);
             owner.Methods = [.. owner.Methods, method];
@@ -1501,7 +2249,7 @@ internal static class FoldedCallChecks
 
         public ParameterDef Param(string name, TypeRef type) => new(name, type, 0, null, false);
 
-        public ProgramFacts BuildFacts(Dictionary<ulong, MethodRef[]> entriesByAddress, IManagedAbi? abi = null)
+        public ProgramFacts BuildFacts(Dictionary<ulong, MethodRef[]> entriesByAddress, IManagedAbi? abi = null, InternalCallImplementations? internalCalls = null)
         {
             var layout = RuntimeLayoutTable.Get(TargetAbi.Itanium);
             var byAddress = entriesByAddress.ToDictionary(
@@ -1513,6 +2261,7 @@ internal static class FoldedCallChecks
                 Model = Model,
                 RuntimeLayout = layout,
                 Abi = abi ?? new ManagedAbi(new TestLayouts(), layout),
+                InternalCalls = internalCalls ?? InternalCallImplementations.Empty,
                 Registrations = new Registrations
                 {
                     CodeRegistration = 0, MetadataRegistration = 0,
