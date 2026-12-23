@@ -39,12 +39,12 @@ public static class ClassInitialization
 
     /// <summary>
     /// 方法调用（call，及 constrained. callvirt 解析到的值类型实现）是否触发声明类型的类初始化：
-    /// 引用类型静态方法、值类型实例方法（非 .ctor）与引用类型构造函数（call .ctor，同类构造链 this(..) 由带调用方重载排除）
-    /// 定义 .cctor 即触发（不看 beforefieldinit）；
+    /// 引用类型静态方法与引用类型构造函数（call .ctor，同类构造链 this(..) 由带调用方重载排除）定义 .cctor 即触发（不看 beforefieldinit）；
+    /// 值类型实例方法（非 .ctor）随生成器的版本而定，见 <see cref="ValueInstanceCallsInitialize"/>；
     /// 值类型静态方法（存在 System.UIntPtr 例外）与值类型构造函数（与 newobj 共用 call .ctor 形式，beforefieldinit 不插检查）
     /// 维持 ECMA 精确初始化规则；引用类型普通实例方法不触发。
     /// </summary>
-    public static bool TriggersOnCall(MethodDef callee)
+    private static bool TriggersOnCall(MethodDef callee, double metadataVersion)
     {
         var owner = callee.Owner;
         if (!HasClassConstructor(owner)) return false;
@@ -52,13 +52,21 @@ public static class ClassInitialization
             return owner.IsValueType ? HasPreciseInitializer(owner) : true;
         if (callee.Name == ".ctor")
             return owner.IsValueType ? HasPreciseInitializer(owner) : true;
-        return owner.IsValueType;
+        return owner.IsValueType && (HasPreciseInitializer(owner) || ValueInstanceCallsInitialize(metadataVersion));
     }
 
+    /// <summary>
+    /// 生成器在值类型实例方法的调用点前是否插初始化检查（声明类型是 beforefieldinit）。
+    /// 依据是直接调用点的统计（目标唯一，调用方不是同一类型，不计启动时提前构造的类型）。元数据 v31：调用之前查过或取过这个类型的 8,574 处，
+    /// 没有的 4 处，全是 System.UIntPtr。v29：没有的 1,176 处；紧邻调用有检查的 40 处，其中 38 处检查之后接着读静态存储，是为静态字段插的，另 2 处的检查一处在别的路径上，一处属于内联的静态方法。
+    /// 没有 beforefieldinit 的类型在 v29 上只有 2 处调用，仍按 ECMA 精确规则。
+    /// </summary>
+    private static bool ValueInstanceCallsInitialize(double metadataVersion) => metadataVersion > 29;
+
     /// <summary>本类 .cctor 内部调用与引用类型的同类构造函数互调不触发本类初始化。</summary>
-    public static bool TriggersOnCall(MethodRef callee, MethodRef caller)
+    public static bool TriggersOnCall(MethodRef callee, MethodRef caller, double metadataVersion)
     {
-        if (!TriggersOnCall(callee.Method)) return false;
+        if (!TriggersOnCall(callee.Method, metadataVersion)) return false;
         var sameOwner = TypeRefs.SameInstantiation(callee.DeclaringType, caller.DeclaringType);
         if (sameOwner && caller.Method.Name == ".cctor") return false;
         if (sameOwner && callee.Method.IsReferenceConstructor) return false;

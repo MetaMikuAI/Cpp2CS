@@ -129,7 +129,7 @@ internal static partial class InlineRulesChecks
         public static LocalValue Local(int id, TypeRef type) => new(new Variable(Storage.Temp(id), 1), type, type is DefinitionRef { Definition.IsValueType: true } d && d.Definition.Name is not ("Int32" or "Boolean") ? 0 : (ManagedTypes.PrimitiveName(type) == "Boolean" ? 8 : (ManagedTypes.PrimitiveName(type) == "Int32" ? 32 : 64)));
     }
 
-    private static Env CreateEnv()
+    private static Env CreateEnv(double metadataVersion = 31)
     {
         var core = new AssemblyDef { Name = "mscorlib.dll", AssemblyName = "mscorlib", Version = new Version(1, 0, 0, 0), Culture = "", PublicKey = [] };
         var app = new AssemblyDef { Name = "App.dll", AssemblyName = "App", Version = new Version(1, 0, 0, 0), Culture = "", PublicKey = [] };
@@ -169,7 +169,7 @@ internal static partial class InlineRulesChecks
         var rh = MakeType(core, "System.Runtime.CompilerServices", "RuntimeHelpers", TypeAttributes.Public | TypeAttributes.Class, new DefinitionRef(obj, []));
         var model = new ProgramModel
         {
-            Image = null!, MetadataVersion = 29, Assemblies = [core, app], Types = allTypes,
+            Image = null!, MetadataVersion = metadataVersion, Assemblies = [core, app], Types = allTypes,
             Methods = allMethods, Fields = allFields, RuntimeTypes = [], MethodSpecs = [], FieldRefs = [],
             StringLiterals = [], Code = new Dictionary<ulong, IReadOnlyList<CodeOwner>>(),
         };

@@ -375,10 +375,10 @@ internal static partial class InlineRulesChecks
     /// <summary>写出的调用自己会触发声明类型的类初始化，原代码没有这次初始化时不能折回。</summary>
     private static void Call_InitializesItsClass(Assertions check)
     {
-        void Case(string name, bool expected, bool constructor = true, bool initialized = false, bool isValue = true, bool isStatic = false, bool result = false)
+        void Case(string name, bool expected, bool constructor = true, bool initialized = false, bool isValue = true, bool isStatic = false, bool result = false, double version = 31, bool precise = false)
         {
-            var e = CreateEnv();
-            var token = e.AddType(e.Core, "Core", "Token", TypeAttributes.Public | TypeAttributes.BeforeFieldInit | (isValue ? TypeAttributes.Sealed : TypeAttributes.Class), isValue: isValue);
+            var e = CreateEnv(version);
+            var token = e.AddType(e.Core, "Core", "Token", TypeAttributes.Public | (precise ? 0 : TypeAttributes.BeforeFieldInit) | (isValue ? TypeAttributes.Sealed : TypeAttributes.Class), isValue: isValue);
             var tokenRef = Env.Ref(token);
             if (isValue) e.Layouts.Struct(token, tokenRef, (e.AddField(token, "id", FieldAttributes.Private, e.Int32), e.Int32, 4, 0));
             if (constructor) e.AddMethod(token, ".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.RTSpecialName, e.Void);
@@ -401,6 +401,9 @@ internal static partial class InlineRulesChecks
         Case("值类型的实例方法，原代码没有初始化", false);
         Case("值类型的实例方法，原代码先初始化过", true, initialized: true);
         Case("没有静态构造函数时没有初始化", true, constructor: false);
+        Case("值类型的实例方法，元数据 v29 的生成器不插检查", true, version: 29);
+        Case("没有 beforefieldinit 的值类型，元数据 v29 上仍要求初始化", false, version: 29, precise: true);
+        Case("静态方法，与版本无关", false, isValue: false, isStatic: true, version: 29);
         Case("静态方法，原代码没有初始化", false, isValue: false, isStatic: true);
         Case("静态方法，原代码先初始化过", true, isValue: false, isStatic: true, initialized: true);
         Case("有返回值的静态方法，原代码没有初始化", false, isValue: false, isStatic: true, result: true);
@@ -464,10 +467,11 @@ internal static partial class InlineRulesChecks
         var obj = Env.Ref(e.Obj);
         var place = new ArgumentValue(0, new ByRefRef(e.Int32), 64);
         var caller = e.AddMethod(e.AddType(e.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class), "Run", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("p", new ByRefRef(e.Int32)));
-        void Case(string name, bool expected, ManagedStatement[][] blocks, params TypeDef[] initialized)
+        void Case(string name, bool expected, ManagedStatement[][] blocks, params TypeDef[] initialized) => CaseIn(31, name, expected, blocks, initialized);
+        void CaseIn(double version, string name, bool expected, ManagedStatement[][] blocks, params TypeDef[] initialized)
         {
             var body = new ManagedBody(Env.Ref(caller), [.. blocks.Select((b, i) => new ManagedBlock((ulong)i * 0x10, b))]);
-            check.Equal(expected, Cpp2CS.Recovery.Inlining.Program.Compile(body, e.Types).InitializesFirst(0, 0, Env.Ref(token), initialized.Select(Env.Ref).ToHashSet()), "第一个有副作用的操作：" + name);
+            check.Equal(expected, Cpp2CS.Recovery.Inlining.Program.Compile(body, e.Types).InitializesFirst(0, 0, Env.Ref(token), initialized.Select(Env.Ref).ToHashSet(), version), "第一个有副作用的操作：" + name);
         }
         ManagedAssignment Set(ManagedValue value) => new(1, local, value);
         ManagedStatement To(int block) => new ManagedJump(8, new((ulong)block * 0x10, []));
@@ -480,6 +484,7 @@ internal static partial class InlineRulesChecks
         Case("装箱", true, [[new ManagedAssignment(1, Env.Local(4, obj), new BoxValue(new ComposedValue(Env.Ref(token), []), Env.Ref(token), obj)), end]]);
         Case("装箱别的类型", false, [[new ManagedAssignment(1, Env.Local(4, obj), new BoxValue(local, e.Int32, obj)), Set(Static(token)), end]]);
         Case("表达式里调用它的实例方法", true, [[new ManagedCall(1, new ManagedInvocation(Env.Ref(asked), new AddressValue(Env.Local(5, Env.Ref(token))), [], false), local), end]]);
+        CaseIn(29, "表达式里调用它的实例方法，这个版本的生成器不为它插检查", false, [[new ManagedCall(1, new ManagedInvocation(Env.Ref(asked), new AddressValue(Env.Local(5, Env.Ref(token))), [], false), local), end]]);
         Case("调用别的类型的方法", false, [[new ManagedCall(1, new ManagedInvocation(Env.Ref(ask), new ConstantValue(0, Env.Ref(other), 64), [], false), local), Set(Static(token)), end]]);
         Case("先读别的类型的静态字段", false, [[Set(Static(other)), Set(Static(token)), end]]);
         Case("别的类型已经初始化过", true, [[Set(Static(other)), Set(Static(token)), end]], other);

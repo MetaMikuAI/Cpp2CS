@@ -314,7 +314,7 @@ internal sealed class EffectAnalysis(ValueModel values, TypeOracle oracle, Metho
                     return SameOwner(boxed) && ClassInitialization.TriggersOnBox(owner);
                 // 临时下降中的祖先调用同样触发声明类型的初始化。只有构造证明吸收该事件后才能写出。
                 case Call { Op: null } call when (constructorInputs?.GetValueOrDefault(call.Site) ?? oracle.Callee(call)) is { } callee:
-                    return SameOwner(callee.DeclaringType) && ClassInitialization.TriggersOnCall(callee, caller);
+                    return SameOwner(callee.DeclaringType) && ClassInitialization.TriggersOnCall(callee, caller, oracle.Types.Model.MetadataVersion);
                 default: return false;
             }
         }

@@ -508,12 +508,12 @@ internal sealed class Program
     /// 从 (block, index) 出发的每条路径上，第一个有副作用的操作自己触发 owner 的类初始化（<see cref="ClassInitialization"/>）：
     /// 下降时这样的操作吸收了原代码在它之前的初始化检查。读取没有副作用；可能抛出的检查算副作用，初始化不能移到它之前。initialized 是起点处已初始化的类型。
     /// </summary>
-    public bool InitializesFirst(ulong block, int index, DefinitionRef owner, IReadOnlySet<DefinitionRef> initialized)
+    public bool InitializesFirst(ulong block, int index, DefinitionRef owner, IReadOnlySet<DefinitionRef> initialized, double metadataVersion)
     {
         bool Owns(TypeRef type) => TypeRefs.SameInstantiation(type, owner);
         // 触发 owner 的初始化为真，有别的副作用为假，没有副作用为 null。
         bool? Static(Place place) => place.Root != RootKind.Static || place.Path[0].DeclaringType is not DefinitionRef type || !ClassInitialization.TriggersOnStaticField(type) || initialized.Contains(type) ? null : Owns(type);
-        bool Calls(MethodRef method) => Owns(method.DeclaringType) && ClassInitialization.TriggersOnCall(method, Method);
+        bool Calls(MethodRef method) => Owns(method.DeclaringType) && ClassInitialization.TriggersOnCall(method, Method, metadataVersion);
         bool? Effect(MicroOp op) => op switch
         {
             LoadOp load => Static(load.Place),
