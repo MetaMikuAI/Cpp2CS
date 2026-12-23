@@ -48,21 +48,34 @@ internal static class ExceptionTopChecks
         check.True(Promoted(counted: false) is (false, false, _), "反例：找不到长度时，上方在正常路径上写过的位置可能就是数组的元素，读取保留，那里不提升");
         check.True(Promoted(counted: true, handler: false) is (false, _, _), "反例：内容不是在异常路径上写入的，是普通数组，读取保留");
 
-        // 普通数组 p[4]，元素是两个 32 位整数：下标 i 存进 p[1] 的一半，看上去像紧跟着 p[0] 的长度。两次读 p[i] 之间 p[2] 换过内容。
-        Block[] plain = [.. Enumerable.Range(0, 4).Select(i => new Block((ulong)i * 0x40) { End = (ulong)i * 0x40 + 0x40 })];
-        Store Element(ulong at, int k, Expr value) => new(at, new FrameAddress(array + 8 * k), value);
-        Define Indexed(ulong at, int into) => new(at, T(into), new Load(new Binary(BinOp.Add, new FrameAddress(array), new Binary(BinOp.Shl, V(3), Expr.C(3, 64), 64), 64), 64));
-        plain[0].Statements.AddRange([new Define(0, T(5), new Load(pointer, 64)), new Define(1, T(6), new Load(pointer, 64)), new Define(2, T(7), new Load(pointer, 64)),
-            Element(3, 0, Expr.C(0, 64)), Element(4, 2, V(5)), Element(5, 3, V(6)), new Branch(8, new Compare(Cond.Ne, condition, Expr.C(0, 64)), 0x40, 0x80)]);
-        plain[1].Statements.AddRange([new Define(0x40, T(1), Expr.C(2, 64)), new Jump(0x44, 0xc0)]);
-        plain[2].Statements.AddRange([new Define(0x80, T(2), Expr.C(3, 64)), new Jump(0x84, 0xc0)]);
-        plain[3].Statements.AddRange([new Phi(0xc0, T(3), [T(1), T(2)]), new Store(0xc4, new FrameAddress(length), V(3, 32)), Indexed(0xc8, 8), Element(0xcc, 2, V(7)), Indexed(0xd0, 9),
-            new Store(0xd4, pointer, V(8)), new Store(0xd8, pointer, V(9)), new Return(0xdc)]);
-        foreach (var (from, to) in new[] { (0, 1), (0, 2), (1, 3), (2, 3) }) MachineFunction.AddEdge(plain[from], plain[to]);
-        var ordinary = new MachineFunction { Entry = 0, Range = new(0, 0xe0, CodeRegion.Managed, default), Blocks = [.. plain] };
-        ordinary.Renumber();
-        var next = 950;
-        ExceptionStackValues.TopValues(ordinary, new CallMemoryEffects(c => new(c, [], null), abi, settled: true), () => new(Storage.Temp(next++), 1));
-        check.True(plain[3].Statements.OfType<Define>().Count(d => d.Value is Load) == 2, "反例：没有在异常路径上压过栈的是普通数组，它的元素里存着下标也不当作长度，两次读取都保留");
+        // 普通数组 p[4]，元素是两个 32 位整数：下标 i 存进 p[1] 的一半，看上去像紧跟着 p[0] 的长度。两次读 p[i] 之间 p[2] 换过内容，i 是 2 或 3。
+        // 三个写入的值由 stored 给出；caught 时在此之前还有一个处理块写过 p[0]；pushed 时内容都在处理块里写入。返回第二次读取是否保留。
+        bool Kept(Func<Expr, Expr> stored, bool half = true, bool caught = false, bool pushed = false, Expr? replaced = null)
+        {
+            Block[] blocks = [.. Enumerable.Range(0, 6).Select(i => new Block((ulong)i * 0x40) { End = (ulong)i * 0x40 + 0x40 })];
+            Store Element(ulong at, int k, Expr value) => new(at, new FrameAddress(array + 8 * k), value);
+            Define Indexed(ulong at, int into) => new(at, T(into), new Load(new Binary(BinOp.Add, new FrameAddress(array), new Binary(BinOp.Shl, V(3), Expr.C(3, 64), 64), 64), 64));
+            blocks[0].Statements.AddRange([.. Enumerable.Range(0, 4).Select(k => new Define(0, T(10 + k), new Load(new Binary(BinOp.Add, pointer, Expr.C((ulong)k * 8, 64), 64), 64))),
+                new Define(1, T(5), stored(V(11))), new Define(2, T(6), stored(V(12))), new Define(3, T(7), stored(V(13))), Element(4, 0, Expr.C(0, 64)), new Branch(8, new Compare(Cond.Ne, condition, Expr.C(1, 64)), 0x140, 0x40)]);
+            blocks[1].Statements.AddRange([Element(0x40, 2, V(5)), Element(0x41, 3, V(6)), new Branch(0x44, new Compare(Cond.Ne, condition, Expr.C(0, 64)), 0x80, 0xc0)]);
+            blocks[2].Statements.AddRange([new Define(0x80, T(1), Expr.C(2, 64)), new Jump(0x84, 0x100)]);
+            blocks[3].Statements.AddRange([new Define(0xc0, T(2), Expr.C(3, 64)), new Jump(0xc4, 0x100)]);
+            blocks[4].Statements.AddRange([new Phi(0x100, T(3), [T(1), T(2)]), Indexed(0x108, 8), Element(0x10c, 2, replaced ?? V(7)), Indexed(0x110, 9),
+                new Store(0x114, pointer, V(8)), new Store(0x118, pointer, V(9)), new Return(0x11c)]);
+            if (half) blocks[4].Statements.Insert(1, new Store(0x104, new FrameAddress(length), V(3, 32)));
+            if (caught) blocks[5].Statements.Add(Element(0x140, 0, V(10)));
+            blocks[5].Statements.Add(new Jump(0x144, 0x40));
+            (blocks[5].IsLandingPad, blocks[1].IsLandingPad) = (caught, pushed);
+            foreach (var (from, to) in new[] { (0, 1), (0, 5), (5, 1), (1, 2), (1, 3), (2, 4), (3, 4) }) MachineFunction.AddEdge(blocks[from], blocks[to]);
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x180, CodeRegion.Managed, default), Blocks = [.. blocks] };
+            function.Renumber();
+            var next = 950;
+            ExceptionStackValues.TopValues(function, new CallMemoryEffects(c => new(c, [], null), abi, settled: true), () => new(Storage.Temp(next++), 1));
+            return blocks[4].Statements.OfType<Define>().Single(d => d.Target == T(9)).Value is Load;
+        }
+        check.True(Kept(v => v), "反例：没有在异常路径上压过栈的是普通数组，它的元素里存着下标也不当作长度，两次读取都保留");
+        check.True(Kept(v => v, caught: true), "反例：处理块里也写过第一个元素时，下标越过了那个槽，它不是长度");
+        check.True(Kept(v => new Binary(BinOp.Add, v, Expr.C(1, 64), 64), half: false), "反例：元素是 64 位的和时同样是数组的内容，不当作长度略过");
+        check.True(Kept(v => v, half: false, pushed: true, replaced: Expr.C(7, 64)), "反例：两次读取之间写入的是常量，内容同样换过");
     }
 }

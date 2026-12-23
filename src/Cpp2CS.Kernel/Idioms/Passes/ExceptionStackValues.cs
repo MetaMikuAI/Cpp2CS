@@ -328,19 +328,20 @@ internal static class ExceptionStackValues
                                 return store.Value is Use { Width: 64 } value ? value.Variable : null;
                     return null;
                 }
-                // 数组内容的写入。长度和下标按整数运算或常量写入，异常对象不是。
+                // 数组内容的写入。长度和下标是 32 位的，按整数运算或常量写入；元素都是 64 位。
                 bool WritesWithin(Stmt statement, long limit) => statement is Store store
                     && (Pushes(store.Target)?.Buffer == buffer || store.Target is FrameAddress field && field.Offset >= buffer && field.Offset < limit)
-                    && Strip(Expand(store.Value)) is not (Const or Binary { Op: BinOp.Add or BinOp.Sub });
+                    && !(store.Value.Width == 32 && Strip(Expand(store.Value)) is Const or Binary { Op: BinOp.Add or BinOp.Sub });
+                bool Constant(Stmt statement) => statement is Store store && Strip(Expand(store.Value)) is Const;
                 // 数组止于上方的 32 位长度槽，条件是长度之前确实在异常路径上压过栈：普通数组的元素里也可以存着下标。其余按最多九格算。
                 normal ??= NormalPaths(function);
                 lengths ??= Lengths(function, Pushes, layout);
                 var length = stores.Where(s => s is { Value.Width: 32, Target: FrameAddress held } && held.Offset > buffer && held.Offset < buffer + 72 && lengths.Contains(held.Offset))
                     .Select(s => ((FrameAddress)s.Target).Offset).DefaultIfEmpty(buffer).Min();
-                var above = function.Blocks.Where(b => !normal.Contains(b)).SelectMany(b => b.Statements).Any(s => WritesWithin(s, length)) && length > buffer ? length : buffer + 72;
+                var above = function.Blocks.Where(b => !normal.Contains(b)).SelectMany(b => b.Statements).Any(s => !Constant(s) && WritesWithin(s, length)) && length > buffer ? length : buffer + 72;
                 bool WritesData(Stmt statement) => WritesWithin(statement, above);
-                // 空栈的内容取 0、把 -1 折叠进基址，都只对异常栈成立：它的内容只在 catch 路径上写入。普通数组从第一个元素读起。
-                if (function.Blocks.Where(normal.Contains).SelectMany(b => b.Statements).Any(WritesData)) continue;
+                // 空栈的内容取 0、把 -1 折叠进基址，都只对异常栈成立：它的内容只在 catch 路径上写入，正常路径上只写常量。普通数组从第一个元素读起。
+                if (function.Blocks.Where(normal.Contains).SelectMany(b => b.Statements).Any(s => !Constant(s) && WritesData(s))) continue;
                 // 从 from 的 φ 之后到 to 的第 end 条语句之前，某条路径上写了数组内容。
                 bool WrittenBetween(Block from, Block to, int end)
                 {
@@ -369,7 +370,8 @@ internal static class ExceptionStackValues
                         case Const constant:
                             {
                                 var slot = unchecked((int)constant.Signed) + delta;
-                                if (slot is < -1 or > 8) return null;
+                                // 下标越过了长度槽，说明那不是长度。
+                                if (slot < -1 || slot >= 0 && buffer + slot * 8L + 8 > above) return null;
                                 if (slot == -1)
                                 {
                                     var undefined = fresh();
