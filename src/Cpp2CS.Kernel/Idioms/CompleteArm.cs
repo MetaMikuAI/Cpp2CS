@@ -52,7 +52,7 @@ internal static class CompleteArm
     private static bool Settled(IdiomState state, Block head)
     {
         if (head.Statements.LastOrDefault() is not Branch branch || head.NormalSuccessors.ToArray() is not [var taken, var fallthrough] || taken == fallthrough
-            || state.defs.Expand(branch.Condition) is not Const condition) return false;
+            || state.defs.Pure(branch.Condition) is not Const condition) return false;
         var (kept, unreachable) = condition.Value != 0 ? (taken, fallthrough) : (fallthrough, taken);
         head.Statements[^1] = new Jump(branch.Address, kept.Start);
         MachineFunction.RemoveEdge(head, unreachable);
@@ -96,8 +96,11 @@ internal static class CompleteArm
         foreach (var (block, call, slot) in arm.Metadata)
         {
             state.Result.InitializedSlots.Add(slot);
-            // 返回值就是槽的内容，有人用时留给 Calls 换成槽符号。
-            if (!call.Defines.Any(result => state.Used(result))) block.Statements[block.Statements.IndexOf(call)] = new Nop(call.Address, "InitMetadata");
+            // 返回值就是槽的内容，有人用时留给 Calls 换成槽符号；只是残留在寄存器里时换成未定义值，带着它的调用仍有定义可引用。
+            if (call.Defines.Any(result => state.Used(result))) continue;
+            var position = block.Statements.IndexOf(call);
+            block.Statements[position] = new Nop(call.Address, "InitMetadata");
+            block.Statements.InsertRange(position + 1, call.Defines.Where(result => result is not null).Select(result => new Define(call.Address, result, new Unknown("初始化的返回值", result.Width))));
         }
         var at = arm.Block.Statements.IndexOf(arm.Reached);
         if (arm.Reached is Call prepare)
@@ -150,6 +153,7 @@ internal static class CompleteArm
                 onward.Predecessors[onward.Predecessors.IndexOf(next)] = head;
                 head.Successors.Add(onward);
             }
+            head.End = next.End;
             next.Statements.Clear();
             next.Predecessors.Clear();
             next.Successors.Clear();
@@ -165,6 +169,8 @@ internal static class CompleteArm
         if (Recognize(state, head, branch, equalities) is not var (shape, subject, side)) return null;
         var (complete, fast) = side == 0 ? (taken, fallthrough) : (fallthrough, taken);
         var arm = Reach(state, shape.Kind, subject, head, complete, fast, equalities, out reason);
+        // 类与 MethodInfo 的标志只按偏移认，普通字段的判空也会落在同一偏移：函数里没有对应的准备操作就不是守卫，不记拒绝。
+        if (arm is null && shape.Kind != Operation.Metadata && !state.All.OfType<Call>().Any(c => Prepares(state, shape.Kind, subject, c))) reason = null;
         if (arm is null || !Contradicts(state, arm)) return arm;
         reason = "快路径直接到汇合处，初始化一臂却另有写入、调用或不同的常量";
         return null;
@@ -196,25 +202,27 @@ internal static class CompleteArm
     private static (Shape Shape, Expr Subject, int Incomplete)? Recognize(IdiomState state, Block head, Branch branch, Func<DominatingEqualities?> equalities)
     {
         var condition = state.defs.Expand(branch.Condition);
-        if (Match(state, condition) is { } direct) return direct;
+        if (Match(state, branch.Condition) is { } direct) return direct;
         // 编译器常用已知为 0 或 1 的寄存器代替立即数：代入支配边上已知的常量再认一次。
         if (TopLoadsPass.TopLoads(condition).Any(flag => Shapes.Any(s => s.Kind != Operation.ClassLayout && s.Subject(state, condition, flag) is not null))
-            && equalities() is { } known && Match(state, state.defs.Expand(known.Substitute(branch.Condition, head))) is { } substituted) return substituted;
+            && equalities() is { } known && Match(state, known.Substitute(branch.Condition, head)) is { } substituted) return substituted;
         var phis = head.Statements.OfType<Phi>().Where(p => p.Sources.Length == head.Predecessors.Count).ToDictionary(p => p.Target);
         if (!ExprMap.Walk(condition).OfType<Use>().Any(u => phis.ContainsKey(u.Variable))) return null;
         (Shape, Expr, int)? common = null;
         for (var edge = 0; edge < head.Predecessors.Count; edge++)
         {
-            var incoming = Match(state, state.defs.Expand(ExprMap.Map(condition, part => part is Use use && phis.TryGetValue(use.Variable, out var phi) ? new Use(phi.Sources[edge], use.Width) : null)));
+            var incoming = Match(state, ExprMap.Map(condition, part => part is Use use && phis.TryGetValue(use.Variable, out var phi) ? new Use(phi.Sources[edge], use.Width) : null));
             if (incoming is null || common is not null && incoming != common) return null;
             common = incoming;
         }
         return common;
     }
 
-    private static (Shape Shape, Expr Subject, int Incomplete)? Match(IdiomState state, Expr condition)
+    private static (Shape Shape, Expr Subject, int Incomplete)? Match(IdiomState state, Expr tested)
     {
-        if (TopLoadsPass.TopLoads(condition).Distinct().ToArray() is not [var flag]) return null;
+        var condition = state.defs.Expand(tested);
+        // 除标志之外还读了别的内存，展开后互相抵消，条件就不只由标志决定。
+        if (TopLoadsPass.TopLoads(condition).Distinct().ToArray() is not [var flag] || !state.defs.Reads(tested).SetEquals([flag])) return null;
         foreach (var shape in Shapes)
             if (shape.Subject(state, condition, flag) is { } subject
                 && DirectionPass.Direction(condition, ReplacePass.Replace(flag, 0)) is { } incomplete
@@ -251,6 +259,8 @@ internal static class CompleteArm
                     case Store { Target: FrameAddress { Offset: < 0 } }:
                         continue;
                     case Store { Target: Const target } set when kind == Operation.Metadata && target == subject && IsOne(state, set, block, assigned, equalities):
+                        // 同一标志的前一个守卫已经处理过时，这里的初始化调用可能已被清理；两者都没有就只是一个普通字节。
+                        if (metadata.Count == 0 && !state.Result.GuardSlots.ContainsKey(((Const)subject).Value)) { reason = "写标志之前没有元数据初始化"; return null; }
                         return new(kind, subject, head, complete, fast, block, set, metadata);
                     case Call call when state.owner.HelperOf(call)?.Kind == HelperKind.InitMetadata && call.Arguments.FirstOrDefault() is { } slot
                         && state.defs.Expand(slot) is Const address && state.facts.Usages.At(address.Value) is not null:
@@ -283,7 +293,7 @@ internal static class CompleteArm
 
     /// <summary>写入标志的是 1；寄存器分配可能复用路径条件下已知为 1 的寄存器，它在这一臂上没有另外赋值才算。</summary>
     private static bool IsOne(IdiomState state, Store set, Block block, Dictionary<Variable, Expr> assigned, Func<DominatingEqualities?> equalities) => set.Value.Width == 8
-        && (state.defs.Expand(set.Value) is Const { Value: 1 }
+        && (state.defs.Pure(set.Value) is Const { Value: 1 }
             || equalities() is { } known && !known.TouchesOverwritten(set.Value, assigned) && known.Substitute(set.Value, block) is Const { Value: 1 });
 
     /// <summary>生成代码只把初始化标志写成 1。写过别的值的是普通字节。</summary>
