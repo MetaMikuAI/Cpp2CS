@@ -13,7 +13,8 @@ internal static class LocalDefinitions
         var blocks = body.Blocks.ToDictionary(b => b.Address);
         foreach (var region in body.Regions)
             if (!blocks.ContainsKey(region.HandlerEntry)) return $"控制流一致性 缺少异常入口 0x{region.HandlerEntry:x}";
-        var handlers = body.Regions.SelectMany(r => r.Try.Select(b => (Block: b, Region: r))).ToLookup(p => p.Block, p => p.Region);
+        // 嵌套的保护区由内到外排列。
+        var handlers = body.Regions.OrderBy(r => r.Try.Count).SelectMany(r => r.Try.Select(b => (Block: b, Region: r))).ToLookup(p => p.Block, p => p.Region);
         var problem = Solve(LocalConditions.Unknown);
         if (problem is null) return null;
         // 多入口 try 和状态机的分派可能连续测试同一个局部，先合流会把不同入口的状态串在一起。
@@ -65,6 +66,8 @@ internal static class LocalDefinitions
                             var exceptional = new HashSet<Variable>(defined);
                             if (region.Exception is { } caught) exceptional.Add(caught.Variable);
                             Enter(region.HandlerEntry, exceptional, conditions);
+                            // 不带类型的 catch 接住一切，异常到不了更外层的处理块。
+                            if (region is { Kind: ManagedRegionKind.Catch, CatchType: null }) break;
                         }
                     if (Definition(statement) is { } local)
                     {

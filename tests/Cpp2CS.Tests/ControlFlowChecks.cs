@@ -81,6 +81,23 @@ internal static class ControlFlowChecks
         check.True(LocalDefinitions.Check(Protected(exception)) is null, "正常边定义调用结果，异常边定义捕获对象");
         check.True(LocalDefinitions.Check(Protected(result)) is not null, "异常边不能读取尚未返回的调用结果");
 
+        // 内层处理块先给局部赋值，再抛到外层；外层读到的定义取决于内层是不是接住了一切。
+        var inner = new LocalValue(new Variable(Storage.Temp(5), 1), types.Object, 64);
+        ManagedBody Nested(ManagedRegionKind kind, TypeRef? type = null, bool written = true, bool outerFirst = false)
+        {
+            ManagedRegion[] regions = [new([1], 3, [3], kind == ManagedRegionKind.Catch ? inner : null, kind) { CatchType = type }, new([1, 3], 4, [4], exception, ManagedRegionKind.Catch)];
+            return new(method,
+            [
+                new(1, [call with { Result = null }, new ManagedJump(1, new(2, []))]),
+                new(2, [new ManagedReturn(2, zero)]),
+                new(3, [.. written ? [new ManagedAssignment(3, result, zero)] : Array.Empty<ManagedStatement>(), call with { Address = 3, Result = null }, new ManagedJump(3, new(2, []))]),
+                new(4, [new ManagedReturn(4, result)]),
+            ]) { Regions = outerFirst ? [regions[1], regions[0]] : regions };
+        }
+        check.True(LocalDefinitions.Check(Nested(ManagedRegionKind.Catch)) is null && LocalDefinitions.Check(Nested(ManagedRegionKind.Catch, outerFirst: true)) is null, "内层接住一切时，外层处理块只从内层处理块到达");
+        check.True(LocalDefinitions.Check(Nested(ManagedRegionKind.Catch, written: false)) is not null, "反例：内层处理块也没有定义");
+        check.True(LocalDefinitions.Check(Nested(ManagedRegionKind.Catch, types.Object)) is not null && LocalDefinitions.Check(Nested(ManagedRegionKind.Fault)) is not null, "反例：内层只接住一部分，或执行完仍往外抛");
+
         var selector = Local(4);
         var one = new ConstantValue(1, types.Int32, 32);
         var arg = new ArgumentValue(0, types.Int32, 32);
