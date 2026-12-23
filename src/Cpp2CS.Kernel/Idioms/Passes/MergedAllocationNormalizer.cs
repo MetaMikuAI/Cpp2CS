@@ -24,8 +24,8 @@ internal static class MergedAllocationNormalizer
                 if (allocations.Count != phi.Sources.Length || allocations.Select(a => a.Call.Op!.Operand).Distinct().ToArray() is not [DefinitionRef type]) continue;
                 var aliases = block.Statements.OfType<Phi>().Where(p => p.Sources.SequenceEqual(phi.Sources)).ToArray();
                 var aliasTargets = aliases.Select(p => p.Target).ToHashSet();
-                var constructor = block.Statements.OfType<Call>().FirstOrDefault();
-                if (constructor is not { Op: null, Target: Const target, Arguments: [Use receiver, ..] }
+                var constructor = block.Statements.OfType<Call>().FirstOrDefault(c => c.Op is null);
+                if (constructor is not { Target: Const target, Arguments: [Use receiver, ..] }
                     || !aliasTargets.Contains(receiver.Variable)
                     || !facts.EntriesAt(target.Value).Any(e => e.Method is { Method.Name: ".ctor" } m && m.Method.Owner == type.Definition)) continue;
                 if (function.Blocks.SelectMany(b => b.Statements).Except(aliases).Any(s => phi.Sources.Any(v => AllocationPairing.Uses(s, v)))) continue;

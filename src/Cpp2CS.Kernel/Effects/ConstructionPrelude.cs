@@ -31,6 +31,7 @@ internal static class ConstructionPrelude
             if (statement is Store && oracle.Decompose(operands[0]).Root == result && !Contains(operands[1])) continue;
             if (statement is Call { Op.Kind: OpKind.WriteBarrier } && oracle.Decompose(operands[1]).Root == result && !Contains(operands[2])) continue;
             if (statement is not Call call) return null;
+            if (call.Op is not null && MachineEffects.Operation(call) == EffectSummary.None && !operands.Any(Contains)) continue;
             var ancestor = analysis.ConstructorInput(call);
             var signature = ancestor is null ? analysis.Environment.Shape(call).Signature : oracle.Abi.Machine(ancestor, out _);
             if (signature?.This is not { } receiver

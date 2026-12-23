@@ -100,6 +100,11 @@ public static class RuntimeOps
 
     public static RuntimeOpRule? Of(OpKind kind) => rules.GetValueOrDefault(kind);
 
+    /// <summary>操作的效果。没有静态构造的类型，显式初始化什么也不做；是不是这样的类型，开放的泛型参数说不清。</summary>
+    public static EffectSummary Effects(RuntimeOp op) =>
+        op is { Kind: OpKind.RunClassConstructor, Operand: DefinitionRef { Definition: var owner } } && !ClassInitialization.HasClassConstructor(owner)
+            ? EffectSummary.None : Of(op.Kind)?.Behavior ?? EffectSummary.Unknown;
+
     /// <summary>
     /// isinst 的结果总是对象引用或 null：对值类型和类型形参保留为 object，在需要该类型的位置再显式拆箱。
     /// 定义由引用类型的实例恢复时，类型形参带引用绑定，但写出的定义同样由值类型的实例执行，不能把结果直接当作 T；

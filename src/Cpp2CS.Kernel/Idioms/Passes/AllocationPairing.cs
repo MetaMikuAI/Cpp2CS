@@ -1,6 +1,8 @@
 using Cpp2CS.Facts;
 using Cpp2CS.Machine.Flow;
 using Cpp2CS.Ir;
+using Cpp2CS.Recovery.Effects;
+using Cpp2CS.Recovery.Runtime;
 
 namespace Cpp2CS.Idioms;
 
@@ -27,6 +29,7 @@ internal static class AllocationPairing
             // NewObject 已完成相同类型的布局初始化；重复 Class::Init 不运行静态构造。
             if (statement is Call { Op.Kind: OpKind.InitClass } init && allocation.Op is { Kind: OpKind.NewObject, Operand: { } type }
                 && Equals(init.Op.Operand, type)) continue;
+            if (statement is Call { Op: { } op } && RuntimeOps.Effects(op) == EffectSummary.None) continue;
             return "分配与构造之间有可观察操作，不能移动分配";
         }
         var first = range.ExceptionRegions.FirstOrDefault(r => r.Start <= allocation.Address && allocation.Address < r.End);

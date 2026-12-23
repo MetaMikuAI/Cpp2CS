@@ -42,7 +42,7 @@ internal sealed class MachineEffects(ValueModel values, TypeOracle oracle)
     {
         Define or Phi or Nop or Jump or Branch or Return or IndirectJump => EffectSummary.None,
         Store => new(EffectKind.Write, ExceptionEffect.Any),
-        Call { Op: { } op } => RuntimeOps.Of(op.Kind)?.Behavior ?? EffectSummary.Unknown,
+        Call { Op: { } op } => RuntimeOps.Effects(op),
         _ => EffectSummary.Unknown,
     };
 

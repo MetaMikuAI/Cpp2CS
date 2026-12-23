@@ -249,6 +249,56 @@ internal static class ClassInitializationChecks
         var noCtorFunction = Function(new Call(0, CallKind.Direct, Expr.C(0, 64)) { Arguments = [], Sources = [] });
         check.True(Effects(fixture, caller, noCtorFunction, null).Initializes(noCtorFunction.Blocks[0], 0, new DefinitionRef(fixture.NoCtor, [])),
             "无 .cctor 的封闭具体类型直接吸收显式初始化");
+        // 实例有没有 .cctor 要到运行时才知道。
+        foreach (var isMethod in new[] { false, true })
+            check.True(!Effects(fixture, caller, noCtorFunction, null).Initializes(noCtorFunction.Blocks[0], 0, new GenericParameterRef("T", isMethod, 0)), "开放泛型参数的显式初始化保留");
+
+        // 判空与随后的访问之间隔着显式初始化：没有 .cctor 时什么也不做，判空照样并入访问；有的话静态构造先执行，次序不能变。
+        bool Absorbed(TypeRef owner)
+        {
+            var target = new Variable(Storage.Gpr(19), 0);
+            var check = new Call(0, CallKind.Direct, Expr.C(0, 64)) { Op = new(OpKind.NullCheck, null), Arguments = [new Use(target, 64)], Sources = [Storage.Gpr(0)] };
+            var function = Function(check, RunClassConstructorCall(4, owner), new Define(8, new Variable(Storage.Temp(1), 1), new Load(new Binary(BinOp.Add, new Use(target, 64), Expr.C(0x18, 64), 64), 32)));
+            var values = ValueModel.Build(function, new EmptyEnvironment());
+            TypeOracle oracle = new(fixture.Types, new ProgramFacts(new BaseFacts { Model = fixture.Model, RuntimeLayout = RuntimeLayoutTable.Get(TargetAbi.Itanium) }), caller, call => new CallShape(call, [], null), values);
+            return new EffectAnalysis(values, oracle, caller, [], function.Blocks).Absorbed(function.Blocks[0], 1, SymTable.Resolve(values.Operands(check)[1]), null);
+        }
+        check.True(Absorbed(new DefinitionRef(fixture.NoCtor, [])), "判空越过没有 .cctor 的类型的显式初始化");
+        check.True(!Absorbed(new DefinitionRef(fixture.RefInit, [])) && !Absorbed(new GenericParameterRef("T", false, 0)), "反例：有 .cctor 的类型、开放泛型参数的显式初始化可能执行别的代码");
+        // 帧的模型里它也不会经已逃逸的地址写入。
+        CallMemoryEffects memory = new(call => new(call, [], null), null!);
+        check.True(!memory.WritesEscaped(RunClassConstructorCall(0, new DefinitionRef(fixture.NoCtor, []))) && memory.WritesEscaped(RunClassConstructorCall(0, new DefinitionRef(fixture.RefInit, []))), "没有 .cctor 的类型的显式初始化不写内存");
+        Prelude(check);
+    }
+
+    /// <summary>派生类的构造函数内联之后只剩基类构造：分配与基类构造之间可以隔着什么也不做的显式初始化。</summary>
+    private static void Prelude(Assertions check)
+    {
+        var f = new FoldedCallChecks.Fixture();
+        const MethodAttributes special = MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName;
+        var (ancestor, node, initialized) = (f.AddType("Tests.dll", "Base", TypeAttributes.Public), f.AddType("Tests.dll", "Node", TypeAttributes.Public), f.AddType("Tests.dll", "Initialized", TypeAttributes.Public));
+        node.BaseType = new DefinitionRef(ancestor, []);
+        var constructor = f.AddMethod(ancestor, ".ctor", special, f.Void, 0x06000011);
+        f.AddMethod(initialized, ".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, f.Void, 0x06000012);
+        var caller = f.AddMethod(f.AddType("Tests.dll", "Host", TypeAttributes.Public), "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000013);
+        bool Found(TypeDef owner)
+        {
+            var created = new Variable(Storage.Gpr(0), 1);
+            var type = new DefinitionRef(node, []);
+            var allocation = new Call(0, CallKind.Direct, Expr.C(0, 64)) { Op = new(OpKind.NewObject, type), Arguments = [new Symbol(SymbolKind.Class, type)], Sources = [Storage.Gpr(0)], Results = [Storage.Gpr(0)], Defines = [created] };
+            var function = Function(allocation, RunClassConstructorCall(4, new DefinitionRef(owner, [])),
+                new Call(8, CallKind.Direct, Expr.C(0x5000, 64)) { Resolved = new(constructor, [], []), Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [new Use(created, 64), Expr.C(0, 64)] });
+            function.Renumber();
+            var facts = f.BuildFacts([]);
+            var method = new MethodRef(caller, [], []);
+            var signature = facts.Abi.Machine(method, out _)!;
+            var environment = new Cpp2CS.Recovery.MethodEnvironment(method, signature, new CallShapes(facts, facts.Abi, (_, _) => false)) { Layout = new([]) };
+            var values = ValueModel.Build(function, environment);
+            TypeOracle oracle = new(f.Types, facts, method, environment.Shape, values);
+            var analysis = new Cpp2CS.Recovery.MethodAnalysis(method, 0, signature, function, new(), environment.Layout, values) { Environment = environment };
+            return ConstructionPrelude.Find(analysis, oracle, new EffectAnalysis(values, oracle, method, [], function.Blocks), allocation) is { Base.Method: var found } && found == constructor;
+        }
+        check.True(Found(node) && !Found(initialized), "分配与基类构造之间：没有 .cctor 的类型的显式初始化不挡，有 .cctor 的挡住");
     }
 
     private static void TriggerCases(Assertions check)

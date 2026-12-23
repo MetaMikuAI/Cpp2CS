@@ -35,8 +35,13 @@ internal static class MergedAllocationChecks
             foreach (var (from, to) in new[] { (0, 1), (0, 2), (1, 3), (2, 3) }) MachineFunction.AddEdge(blocks[from], blocks[to]);
             if (handled) foreach (var block in blocks[1..4]) MachineFunction.AttachHandler(block, blocks[4]);
             var function = new MachineFunction { Entry = 0, Range = new(0, 0x44, CodeRegion.Managed, default), Blocks = [.. blocks] };
-            return MergedAllocationNormalizer.Run(function, facts) && blocks[3].Statements.OfType<Call>().Select(c => c.Op?.Kind).SequenceEqual([OpKind.NewObject, null]);
+            return MergedAllocationNormalizer.Run(function, facts) && blocks[3].Statements.OfType<Call>().Select(c => c.Op?.Kind).Where(k => k is not OpKind.RunClassConstructor).SequenceEqual([OpKind.NewObject, null]);
         }
+        // 途中显式初始化一个类型：没有静态构造时什么也不做。
+        Stmt Initialize(TypeRef target) => new Call(0x34, CallKind.Direct, Expr.C(0, 64)) { Op = new(OpKind.RunClassConstructor, target), Arguments = [new Symbol(SymbolKind.Class, target)], Sources = [Storage.Gpr(0)] };
+        var (plain, initialized) = (f.AddType("Types.dll", "Plain", TypeAttributes.Public), f.AddType("Types.dll", "Initialized", TypeAttributes.Public));
+        f.AddMethod(initialized, ".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, f.Void, 0x06000002);
+        check.True(Moved(Initialize(new DefinitionRef(plain, []))) && !Moved(Initialize(new DefinitionRef(initialized, []))) && !Moved(Initialize(new GenericParameterRef("T", false, 0))), "越过没有静态构造的类型的显式初始化；有静态构造的、开放泛型参数的越不过");
         var stored = new Store(0x34, new FrameAddress(-0x60), Expr.C(0, 64));
         check.True(Moved(stored), "构造之前写传出实参槽，分配看不到它，照常移到构造处");
         check.True(!Moved(stored, handled: true), "反例：有处理块时，分配抛出异常之后处理块可能读到那个槽");

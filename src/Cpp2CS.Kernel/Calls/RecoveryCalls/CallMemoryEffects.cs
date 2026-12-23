@@ -19,8 +19,8 @@ internal sealed class CallMemoryEffects(Func<Call, CallShape> shapes, IManagedAb
             foreach (var effect in rule.PointerEffects?.Invoke(call, abi) ?? [])
                 if (effect.Argument == index) return new(effect.Size, effect.Access, false);
             // 操作会读内存但这里给不出范围（类操作数尚未确定）时，实参可能被读取，不能当作不访问。
-            if (rule.Behavior.InvalidatesMemory) return ArgumentUse.Unknown;
-            return (rule.Behavior.Kinds & EffectKind.Read) != 0 ? new(-1, MemoryAccess.Read, false) : ArgumentUse.None;
+            if (RuntimeOps.Effects(op).InvalidatesMemory) return ArgumentUse.Unknown;
+            return (RuntimeOps.Effects(op).Kinds & EffectKind.Read) != 0 ? new(-1, MemoryAccess.Read, false) : ArgumentUse.None;
         }
         // 调用解析结束后，完整签名以外的寄存器只保留先前的值，不会把其中的帧地址传出。
         if (settled && call is { Op: null, Kind: CallKind.Direct or CallKind.Tail } && shape.Signature is { } known
@@ -49,7 +49,7 @@ internal sealed class CallMemoryEffects(Func<Call, CallShape> shapes, IManagedAb
     }
 
     public bool WritesEscaped(Call call) => call.Op is not { } op || !shapes(call).IsRuntime
-        || RuntimeOps.Of(op.Kind)?.Behavior.InvalidatesMemory != false;
+        || RuntimeOps.Effects(op).InvalidatesMemory;
 
     /// <summary>输入已经列全的调用和登记过的运行时操作不再经 SP 读取实参；其余的目标还没有定下。</summary>
     public int? StackRead(Call call) => settled || !TakesStack(call) ? 0 : null;
