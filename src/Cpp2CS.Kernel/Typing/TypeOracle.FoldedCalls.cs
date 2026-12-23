@@ -1551,8 +1551,7 @@ public sealed partial class TypeOracle
     {
         if (!IsDefinedAtCall(stored)) return false;
         // 引用存进 ByReference<T>：字段声明成 IntPtr，放的是 ref T。
-        if (Defined(stored) is ByRefRef { Element: var referent } && leaf.Owner is { Definition: { Namespace: "System" } wrapper, Arguments: [var element] }
-            && wrapper.Name.StartsWith("ByReference", StringComparison.Ordinal)) return SameOrInside(referent, element);
+        if (Defined(stored) is ByRefRef { Element: var referent } && leaf.Owner is { } holder && Referent(holder) is { } element) return SameOrInside(referent, element);
         // 指针、IntPtr、ref 与同宽整数互转没有机器码；两个引用类型之间，合流之后只剩公共的基类。
         bool Word(TypeRef type) => type is ByRefRef or PointerRef || types.Kind(type) is TypeKind.Pointer || types.Kind(type) == TypeKind.Int && types.Bits(type) == 64;
         if (stored is LocalSym) return Word(leaf.Type) ? null : false;

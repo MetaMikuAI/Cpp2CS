@@ -104,6 +104,13 @@ internal sealed partial class BodyBuilder
     private ManagedValue Coerce(ManagedValue value, TypeRef? expected, ulong address = 0)
     {
         if (expected is null || value.Type.Equals(expected) || value is HoleValue) return value;
+        // ByReference<T> 里的引用经它的 Value 取出：字段本身声明成 IntPtr，不能直接当引用用。
+        if (expected is ByRefRef && TypeOracle.Referent(value.Type) is { } referent && value.Type is DefinitionRef holder
+            && types.Fields(holder).FirstOrDefault() is { Path: [var held] } && holder.Definition.Methods.FirstOrDefault(m => m is { Name: "get_Value", IsStatic: false, Parameters.Count: 0 }) is { } getter)
+        {
+            var reference = new ByRefRef(referent);
+            return new FieldValue(value, held, reference, 64) { Accessor = new(new MethodRef(getter, holder.Arguments, []), held, reference, 64, false) };
+        }
         // 表示链上的同一段位：进入单字段结构体的字段；最内层为整数时按整数宽度一致的期望取值；外层按字段组成。
         if (oracle.Inside(value.Type, expected) is var (contained, _))
             return Nest(value, contained, expected, false, address);
