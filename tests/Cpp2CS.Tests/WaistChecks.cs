@@ -38,6 +38,7 @@ internal static class WaistChecks
         {
             ("3 乘 2 的幂没有写成左移", new Binary(BinOp.Mul, x, Expr.C(8, 64), 64), new Binary(BinOp.Mul, x, Expr.C(24, 64), 64)),
             ("3 循环左移", new Binary(BinOp.Rol, w, Expr.C(5, 32), 32), new Binary(BinOp.Ror, w, Expr.C(27, 32), 32)),
+            ("3 移位量带着多余的掩码", new Binary(BinOp.Shl, w, new Binary(BinOp.And, w, Expr.C(31, 32), 32), 32), new Binary(BinOp.Shl, w, new Binary(BinOp.And, w, Expr.C(15, 32), 32), 32)),
             ("3 8、16 位除法", new Binary(BinOp.UDiv, new Use(new(Storage.Gpr(1), 0), 16), new Use(new(Storage.Gpr(2), 0), 16), 16), new Binary(BinOp.UDiv, w, w, 32)),
             ("3 比较的常量在左", new Compare(Cond.Ult, Expr.C(3, 64), x), new Compare(Cond.Ugt, x, Expr.C(3, 64))),
             ("3 有符号的界带等号", new Compare(Cond.Sge, x, Expr.C(5, 64)), new Compare(Cond.Sgt, x, Expr.C(4, 64))),
@@ -49,6 +50,9 @@ internal static class WaistChecks
             check.Equal("", Value(good), $"核对腰，合规的不报：{expected}");
         }
         Block Calls(Expr target) => new(0) { Statements = [new Call(0, CallKind.Indirect, target), new Return(4)] };
+        // 移位、循环移位与窄除法，两个前端给出同一个式子。
+        Same(check, "按变量左移", "89f189f8d3e0", [0x1ac12000], "ZeroExtend64((arg0.32 Shl arg1.32))");
+        Same(check, "循环左移五位", "89f8c1c005", [0x13806c00], "ZeroExtend64((arg0.32 Ror 0x1b))");
         check.Equal("3 间接调用的目标不是变量", Shapes(Calls(new Load(new Binary(BinOp.Add, x, Expr.C(8, 64), 64), 64))), "核对腰：间接调用的目标不是变量");
         check.Equal("", Shapes(Calls(x)), "核对腰，合规的不报：间接调用的目标是变量");
         Block Partial(Expr use) => new(0) { Statements = [new Define(0, wide, new Insert(new Use(new(Storage.Vec(2), 0), 128), w, 0)), new Return(4) { Value = use }] };

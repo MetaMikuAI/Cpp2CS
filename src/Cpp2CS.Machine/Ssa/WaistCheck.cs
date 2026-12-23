@@ -52,6 +52,7 @@ public static class WaistCheck
     {
         Binary { Op: BinOp.Mul, Width: <= 64 } product when (product.Left as Const ?? product.Right as Const) is { } factor && System.Numerics.BitOperations.IsPow2(factor.Value) => "乘 2 的幂没有写成左移",
         Binary { Op: BinOp.Rol } => "循环左移",
+        Binary { Op: BinOp.Shl or BinOp.LShr or BinOp.AShr or BinOp.Ror, Width: 32 or 64, Right: Binary { Op: BinOp.And, Right: Const kept } } shift when (kept.Value & (ulong)(shift.Width - 1)) == (ulong)(shift.Width - 1) => "移位量带着多余的掩码",
         Binary { Op: BinOp.SDiv or BinOp.UDiv or BinOp.SRem or BinOp.URem, Width: < 32 } => "8、16 位除法",
         Compare { Left: Const } => "比较的常量在左",
         Compare { Cond: Cond.Sle or Cond.Sge, Right: Const { Width: <= 64 } bound } compare when bound.Signed != 0 && bound.Signed != (compare.Cond == Cond.Sge ? -1L << (bound.Width - 1) : ~(-1L << (bound.Width - 1))) => "有符号的界带等号",
