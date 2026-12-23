@@ -173,6 +173,8 @@ public sealed class IdiomRewriter(ProgramFacts facts)
         state.defs = new Defs(function, facts.RuntimeLayout);
         // il2cpp-codegen-il2cpp.h 的 UnBox 按 element_class 检查类型。共享尾部拆开后才可能得到唯一的目标类。
         changed |= state.Rule("unbox.guards@split", () => state.UnboxGuards());
+        // 只差槽号的几次接口调用合用一段尾部，拆开之后槽号才是常量。
+        changed |= state.Rule("interface.operands@split", () => state.RefreshInterfaceOperands());
         changed |= state.Rule("checked.classes@split", () => CheckedClassValues.Run(function, state.RawDefinition, state.Fresh));
         return changed;
     }
@@ -187,6 +189,7 @@ public sealed class IdiomRewriter(ProgramFacts facts)
     {
         private readonly Dictionary<Variable, Expr> values = new();
         private readonly Dictionary<Variable, Expr> defined = new();
+        private readonly Dictionary<Variable, Block> joins = new();
         private readonly Expansion full;
 
         public Defs(MachineFunction function, RuntimeStructLayout layout)
@@ -196,6 +199,8 @@ public sealed class IdiomRewriter(ProgramFacts facts)
                 if (stmt is Define define) values[define.Target] = defined[define.Target] = define.Value;
                 else if (stmt is Call { Op.Kind: OpKind.InitClass, Arguments: [var subject], Defines: [{ } result] })
                     values[result] = subject;
+            foreach (var block in function.Blocks)
+                foreach (var phi in block.Statements.TakeWhile(s => s is Phi).Cast<Phi>()) joins[phi.Target] = block;
             foreach (var (_, define) in function.Dead) values.TryAdd(define.Target, define.Value);
             // 对象与其不可变类指针同时汇合；每条边必须逐一对应同一对象，不能只比较静态类型。
             foreach (var block in function.Blocks)
@@ -232,6 +237,9 @@ public sealed class IdiomRewriter(ProgramFacts facts)
                         || metadata.Width == 64 && offset.Value == (ulong)layout.ClassTypeHierarchy)) values[phi.Target] = source;
             }
         }
+
+        /// <summary>变量是哪个块的合流值；不是合流值，或那个块已经并走时为 null。</summary>
+        public Block? Join(Variable variable) => joins.TryGetValue(variable, out var block) && block.Statements.OfType<Phi>().Any(p => p.Target == variable) ? block : null;
 
         /// <summary>变量的定义表达式（不展开）；不是 Define 定义的为 null。</summary>
         public Expr? Raw(Variable variable) => values.GetValueOrDefault(variable);

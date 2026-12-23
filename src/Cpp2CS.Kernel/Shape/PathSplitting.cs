@@ -142,6 +142,7 @@ internal static class PathSplitting
                 if (current.Statements.Any(statement => phis && (guarded
                         ? FieldAccesses(model, oracle, statement).Any(access => LocatedPerSource(access.Address, access.Width, block, oracle))
                         : Singletons(model, oracle, statement).Any(sym => Distinct(sym, block, oracle)))
+                    || phis && Slotted(model, statement, block)
                     || Viewed(model, oracle, statement, block)))
                 {
                     yield return block;
@@ -154,6 +155,15 @@ internal static class PathSplitting
                     if (next.Predecessors.Count == 1 && next != block) pending.Enqueue((next, guarded || tested));
             }
         }
+    }
+
+    /// <summary>接口查找的槽号由本块的 φ 选出：各路径各是一次调用。槽号可以是零，不能按地址的身份比较。</summary>
+    private static bool Slotted(ValueModel model, Stmt statement, Block merge)
+    {
+        if (statement is not Call { Op: { Kind: OpKind.InterfaceInvokeData, Operand: ValueTuple<object?, int> { Item2: Idioms.InterfaceLookups.ChosenSlot } }, Arguments.Length: > 2 } lookup) return false;
+        var number = SymTable.Resolve(model.Operands(lookup)[3]);
+        if (number is ConcatSym concat) number = SymTable.Resolve(concat.Parts[0]);
+        return (number is PhiSym { Projection: { } part } ? part.Whole : number) is PhiSym phi && ReferenceEquals(phi.Block, merge);
     }
 
     /// <summary>语句中要求单一实体的符号值：尚不能表示为托管位置的地址、调用目标与经指针访问的实参。</summary>

@@ -67,7 +67,7 @@ internal static class IdiomPipeline
     private static readonly string[] Nested =
     [
         "metadata.symbols", "metadata.slot-phis", "types.hierarchy", "checks", "types.chains",
-        "types.hierarchy@split", "types.chains@split", "checked.types@split", "checked.references@split", "unbox.guards@split", "checked.classes@split", "checked.synthetic",
+        "types.hierarchy@split", "types.chains@split", "checked.types@split", "checked.references@split", "unbox.guards@split", "interface.operands@split", "checked.classes@split", "checked.synthetic",
         "metadata.symbols@promoted", "exception.stack@promoted", "stack.guard", "delegates@promoted", "delegates@discover",
     ];
 

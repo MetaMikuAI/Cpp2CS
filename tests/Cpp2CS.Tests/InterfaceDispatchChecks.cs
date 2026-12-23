@@ -92,6 +92,11 @@ internal static class InterfaceDispatchChecks
         public bool SlowJump { get; init; }
         public ulong Slot { get; init; }
         public ulong HitSlot { get; init; }
+        /// <summary>槽号不是常量时放在哪个变量里，命中臂加的又是哪个；Chosen 是两条路径各自带来的槽号，Equal 是进入扫描之前比较过相等的常量。</summary>
+        public Variable? SlotIn { get; init; }
+        public Variable? HitSlotIn { get; init; }
+        public (Expr First, Expr Second)? Chosen { get; init; }
+        public ulong? Equal { get; init; }
         /// <summary>槽号先加到 32 位的接口偏移上，再扩展、乘 16。</summary>
         public bool SlotInOffset { get; init; }
         /// <summary>命中臂用的是哪个对象的类与接收者。</summary>
@@ -195,7 +200,18 @@ internal static class InterfaceDispatchChecks
         var far = shape.Outside is Entrance.Before or Entrance.Handler;
         entry.Statements.Add(shape.Outside == Entrance.Enclosing ? new Jump(0xc, outside.Start) : far ? new Branch(0xc, new Compare(Cond.Eq, new Use(Other, 64), Expr.C(0, 64)), outside.Start, before.Start) : new Jump(0xc, before.Start));
         if (shape.CalledBefore) before.Statements.Add(new Call(0xb0, CallKind.Direct, Expr.C(0x7000, 64)));
-        before.Statements.Add(new Jump(0xb8, head.Start));
+        // 只差槽号的两次调用：各自带着槽号走到同一段扫描。
+        var (one, two) = (Make(0xe0), Make(0xf0));
+        if (shape.Chosen is var (firstSlot, secondSlot))
+        {
+            var (own, another) = (Fresh(), Fresh());
+            before.Statements.Add(new Branch(0xb8, new Compare(Cond.Eq, new Use(Other, 64), Expr.C(0, 64)), one.Start, two.Start));
+            one.Statements.AddRange([new Define(0xe0, own, firstSlot), new Jump(0xe4, head.Start)]);
+            two.Statements.AddRange([new Define(0xf0, another, secondSlot), new Jump(0xf4, head.Start)]);
+            head.Statements.Add(new Phi(0x10, shape.SlotIn!, [own, another]));
+        }
+        else if (shape.Equal is { } equal) before.Statements.Add(new Branch(0xb8, new Compare(Cond.Eq, new Use(shape.SlotIn!, 32), Expr.C(equal, 32)), head.Start, away.Start));
+        else before.Statements.Add(new Jump(0xb8, head.Start));
         away.Statements.Add(new Return(0xc0));
         var (klass, count, table) = (Fresh(), Fresh(), Fresh());
         head.Statements.AddRange([new Define(0x10, klass, Word(new Use(Receiver, 64))), new Define(0x12, count, new Ir.Convert(ConvKind.ZeroExtend, new Load(Add(new Use(klass, 64), Expr.C(0x12a, 64)), 16), 64)),
@@ -230,7 +246,7 @@ internal static class InterfaceDispatchChecks
 
         var offset = Fresh();
         Expr raw = new Load(Add(new Use(entryAt, 64), Expr.C(8, 64)), 32);
-        if (shape.SlotInOffset) raw = new Binary(BinOp.Add, raw, Expr.C(shape.HitSlot, 32), 32);
+        if (shape.SlotInOffset) raw = new Binary(BinOp.Add, raw, (shape.HitSlotIn ?? shape.SlotIn) is { } added ? new Use(added, 32) : Expr.C(shape.HitSlot, 32), 32);
         Expr Data(int extra) => Add(Add(shape.HitClass ?? (shape.HitReceiver == Receiver ? new Use(klass, 64) : Word(new Use(shape.HitReceiver, 64))), Times16(shape.Scale, new Use(offset, 64))),
             Expr.C((ulong)(shape.SlotInOffset ? layout.ClassVtable : layout.VtableMethodPointer((int)shape.HitSlot)) + (ulong)extra, 64));
         if (shape.BeforeHit is not null) hit.Statements.Add(shape.BeforeHit);
@@ -247,7 +263,7 @@ internal static class InterfaceDispatchChecks
         var data = new Variable(result, 21);
         slow.Statements.Add(new Call(0x60, CallKind.Direct, Expr.C(Lookup, 64))
         {
-            Arguments = [new Use(Receiver, 64), iface, Expr.C(shape.Slot, 32)], Sources = sources[..3], Results = [result], Defines = [data],
+            Arguments = [new Use(Receiver, 64), iface, shape.SlotIn is { } held ? new Use(held, 32) : Expr.C(shape.Slot, 32)], Sources = sources[..3], Results = [result], Defines = [data],
         });
         var fallback = new Call(0x64, kind, Word(new Use(data, 64)))
         {
@@ -261,7 +277,16 @@ internal static class InterfaceDispatchChecks
         var blocks = new List<Block> { entry, before, head, scan, step, hit };
         if (far || shape.Outside == Entrance.Enclosing) MachineFunction.AddEdge(entry, outside);
         if (shape.Outside != Entrance.Enclosing) MachineFunction.AddEdge(entry, before);
-        MachineFunction.AddEdge(before, head);
+        if (shape.Chosen is null) MachineFunction.AddEdge(before, head);
+        else
+        {
+            blocks.AddRange([one, two]);
+            MachineFunction.AddEdge(before, one);
+            MachineFunction.AddEdge(before, two);
+            MachineFunction.AddEdge(one, head);
+            MachineFunction.AddEdge(two, head);
+        }
+        if (shape.Equal is not null) MachineFunction.AddEdge(before, away);
         MachineFunction.AddEdge(head, shape.Unchecked ? hit : slow);
         MachineFunction.AddEdge(head, scan);
         MachineFunction.AddEdge(step, scan);
@@ -528,6 +553,18 @@ internal static class InterfaceDispatchChecks
             Joined(new() { Slot = 3, HitSlot = 3 }, "非零槽号加在常量里");
             Joined(new() { Slot = 3, HitSlot = 3, SlotInOffset = true, Scale = "double-by-8" }, "非零槽号先加到接口偏移上");
             Joined(new() { Tail = true, Scale = "double-by-8" }, "两臂都是尾调用");
+            // 槽号不是常量：几次调用的尾部合在一起时由各条路径带来；刚比较过相等的寄存器也可以拿来传。
+            var (slot, stranger) = (new Variable(Storage.Gpr(25), 1), new Variable(Storage.Gpr(26), 1));
+            object? Number(Folded folded) => folded.Calls.SingleOrDefault(c => c.Op?.Kind == OpKind.InterfaceInvokeData)?.Op!.Operand is ValueTuple<object?, int> { Item2: var number } ? number : null;
+            var gathered = new Shape { SlotIn = slot, SlotInOffset = true, Chosen = (Expr.C(2, 32), Expr.C(5, 32)) };
+            Joined(gathered, "槽号由两条路径带来");
+            check.True(Number(Run(facts, gathered)) is InterfaceLookups.ChosenSlot, $"槽号由两条路径带来时先记成待定 {platform}");
+            Kept(gathered with { Chosen = (Expr.C(2, 32), new Load(new Use(Other, 64), 32)) }, "有一条路径带来的槽号不是常量");
+            Kept(gathered with { HitSlotIn = stranger }, "命中臂加的是另一个变量");
+            var tested = new Shape { SlotIn = slot, SlotInOffset = true, Equal = 3 };
+            Joined(tested, "传的是刚比较过相等的寄存器");
+            check.True(Number(Run(facts, tested)) is 3, $"刚比较过相等的寄存器按那个常量取槽号 {platform}");
+            Kept(tested with { Equal = null }, "槽号没有比较过");
             // 展开有深度上限：条件与偏移嵌套的深度不同，仍须认出是同一项。
             for (var copies = 1; copies <= 7; copies++) Joined(new() { Copies = copies }, $"接口表的地址经过 {copies} 次复制");
 

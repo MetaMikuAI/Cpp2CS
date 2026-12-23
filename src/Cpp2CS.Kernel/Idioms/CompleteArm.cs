@@ -259,7 +259,7 @@ internal static class CompleteArm
     /// <summary>
     /// 条件只由一个标志决定，而且就绪与没就绪走向相反。标志可以在各前驱分别读取：每条入边都要认出同一个标志，
     /// 或者已经是常量（循环的回边上标志已知为 1），记在 known 里——准备操作没有可观察的效果时，走哪一侧完整臂都成立。
-    /// 合流与分支之间可以隔着只有一条路进来的块（中间有判空之类的检查时会切开）：合流的值到分支处没有变。
+    /// 合流与分支之间可以隔着别的块，也可以隔着别的合流：合流的值到分支处没有变。
     /// </summary>
     private static (Shape Shape, Expr Subject, int Incomplete)? Recognize(IdiomState state, Block head, Branch branch, Func<DominatingEqualities?> equalities, List<(Block From, bool Taken)> known)
     {
@@ -270,8 +270,11 @@ internal static class CompleteArm
             && equalities() is { } facts && Match(state, facts.Substitute(branch.Condition, head)) is { } substituted) return substituted;
         if (!state.defs.Intact(branch.Condition, condition)) return null;
         var used = ExprMap.Walk(condition).OfType<Use>().Select(u => u.Variable).ToHashSet();
-        var merge = head;
-        for (var passed = new HashSet<Block>(); !merge.Statements.OfType<Phi>().Any(p => used.Contains(p.Target)); merge = merge.Predecessors[0])
+        // 只用到一处合流的值时直接去那里，到分支的每条路都要经过它；用到几处时，沿唯一的来路往回找最近的一处，其余的在它之前。
+        var joins = used.Select(state.defs.Join).OfType<Block>().Distinct().ToArray();
+        if (joins.Length == 0) return null;
+        var merge = joins is [var only] && Through(only, head) ? only : head;
+        for (var passed = new HashSet<Block>(); !joins.Contains(merge); merge = merge.Predecessors[0])
             if (!passed.Add(merge) || merge.Predecessors.Count != 1 || merge.IsLandingPad) return null;
         var phis = merge.Statements.OfType<Phi>().Where(p => p.Sources.Length == merge.Predecessors.Count).ToDictionary(p => p.Target);
         if (!used.Any(phis.ContainsKey)) return null;
@@ -289,6 +292,19 @@ internal static class CompleteArm
             common = incoming;
         }
         return common;
+    }
+
+    /// <summary>从入口到 to 的每条路都经过 by。</summary>
+    private static bool Through(Block by, Block to)
+    {
+        var seen = new HashSet<Block> { by };
+        for (var pending = new Stack<Block>([to]); pending.TryPop(out var block);)
+            if (seen.Add(block))
+            {
+                if (block.Predecessors.Count == 0) return false;
+                foreach (var previous in block.Predecessors) pending.Push(previous);
+            }
+        return true;
     }
 
     private static (Shape Shape, Expr Subject, int Incomplete)? Match(IdiomState state, Expr tested)

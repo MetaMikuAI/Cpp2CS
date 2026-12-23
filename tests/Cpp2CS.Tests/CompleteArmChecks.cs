@@ -84,6 +84,13 @@ internal static class CompleteArmChecks
             (0x20, [new Phi(0x20, looped, [back, entered]), new Jump(0x21, 0x28)]), (0x28, [If(new Use(looped, 8), 0x40, 0x30)]), (0x30, [Metadata(0x30), Set(), new Jump(0x36, 0x40)]), (0x40, [new Return(0x40)]));
         Kept("合流与分支之间隔着直通的块", Apart(false), true);
         Kept("反例：中间的块还有别的入口", Apart(true), false);
+        // 标志早早读进寄存器，用它的守卫在别的分支与合流之后：值没有变，照旧是那个标志。
+        MachineFunction Beyond(Expr read) => Graph((0, [new Define(0, entered, new Ir.Convert(ConvKind.ZeroExtend, read, 64)), new Branch(1, new Compare(Cond.Eq, Self, Expr.C(0, 64)), 0x10, 0x18)]),
+            (0x10, [new Define(0x10, back, Expr.C(1, 64)), new Jump(0x11, 0x20)]), (0x18, [new Jump(0x18, 0x20)]),
+            (0x20, [new Phi(0x20, looped, [back, entered]), new Branch(0x21, new Use(new Variable(Storage.Gpr(1), 0), 1), 0x24, 0x26)]), (0x24, [new Jump(0x24, 0x28)]), (0x26, [new Jump(0x26, 0x28)]),
+            (0x28, [If(new Use(looped, 8), 0x40, 0x30)]), (0x30, [Metadata(0x30), Set(), new Jump(0x36, 0x40)]), (0x40, [new Return(0x40)]));
+        Kept("合流与分支之间隔着别的分支与合流", Beyond(new Load(flag, 8)), true);
+        Kept("反例：隔着别的合流，读的不是标志", Beyond(new Load(Field(Self, 0x18), 8)), false);
 
         // 中间的块里有效果时照样留在原处；类构造的标志在一条入边上已知为 1 时，隔着块也要求之前做过。
         var between = Apart(false);

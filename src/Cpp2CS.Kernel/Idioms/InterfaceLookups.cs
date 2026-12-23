@@ -13,6 +13,9 @@ namespace Cpp2CS.Idioms;
 /// </summary>
 internal static class InterfaceLookups
 {
+    /// <summary>槽号是几条路径合流出来的常量，各路径是各自的一次调用，尾部被合在一起；路径拆分把它们分开之后再定。</summary>
+    internal const int ChosenSlot = -1;
+
     internal static bool InterfaceDispatch(this IdiomState state)
     {
         var changed = false;
@@ -26,22 +29,24 @@ internal static class InterfaceLookups
         var refused = new List<(ulong Address, string Reason)>();
         Dominators? dominators = null;
         Unsettled? unsettled = null;
+        DominatingEqualities? equalities = null;
         foreach (var lookup in state.function.Blocks.ToArray())
         {
             // 前面折掉的扫描里的块已经走不到。
             if (lookup.Index >= state.function.Blocks.Count || state.function.Blocks[lookup.Index] != lookup) continue;
             if (lookup.Statements.OfType<Call>().FirstOrDefault() is not { Op: null, Arguments.Length: >= 3, Defines: [{ } result, ..] } call
-                || state.owner.HelperOf(call)?.Kind != HelperKind.InterfaceLookup || state.strayLookups.Contains(result) || state.defs.Full(call.Arguments[2]) is not Const slot || state.defs.Reads(call.Arguments[2]).Count > 0
+                || state.owner.HelperOf(call)?.Kind != HelperKind.InterfaceLookup || state.strayLookups.Contains(result)
+                || Slot(state, lookup, call.Arguments[2], ref equalities) is not var (number, slot)
                 || !lookup.Statements.TakeWhile(s => !ReferenceEquals(s, call)).All(Silent)) continue;
             var (receiver, iface) = (state.defs.Full(call.Arguments[0]), state.defs.Full(call.Arguments[1]));
-            if (Skip(state, lookup, call, receiver, iface, result, (int)slot.Value, dominators ??= Dominators.Compute(state.function), ref unsettled) is { } reason)
+            if (Skip(state, lookup, call, receiver, iface, result, number, dominators ??= Dominators.Compute(state.function), ref unsettled) is { } reason)
             {
                 // 已成定论的当场记下：同一函数里另一处折叠之后会重新来过，这一处不再看。
                 if (state.strayLookups.Contains(result)) state.Reject("interface.lookup", call.Address, reason);
                 else refused.Add((call.Address, reason));
                 continue;
             }
-            var operand = (iface is Symbol { Kind: SymbolKind.Class } type ? type.Value : null, (int)slot.Value);
+            var operand = (iface is Symbol { Kind: SymbolKind.Class } type ? type.Value : null, number);
             lookup.Statements[lookup.Statements.IndexOf(call)] = new Call(call.Address, CallKind.Direct, call.Target)
             {
                 Op = new RuntimeOp(OpKind.InterfaceInvokeData, operand), Arguments = [call.Arguments[0], call.Arguments[1], slot], Results = [result.Storage], Defines = [result],
@@ -51,7 +56,7 @@ internal static class InterfaceLookups
             // 走不到的块要先去掉，支配关系才能重新计算。
             state.function.Renumber();
             unsettled!.Folded(lookup);
-            dominators = null;
+            (dominators, equalities) = (null, null);
         }
         if (unsettled is not null)
         {
@@ -60,6 +65,34 @@ internal static class InterfaceLookups
         }
         foreach (var (address, reason) in refused) state.Reject("interface.lookup", address, reason);
         return false;
+    }
+
+    /// <summary>
+    /// 查找的槽号。生成代码里是常量，编译器可能拿一个已知等于它的寄存器来传（刚比较过相等），也可能把只差槽号的几次调用合成一次，槽号从入边上来。
+    /// </summary>
+    private static (int Number, Expr Argument)? Slot(IdiomState state, Block lookup, Expr argument, ref DominatingEqualities? equalities)
+    {
+        if (state.defs.Full(argument) is Const constant && state.defs.Reads(argument).Count == 0) return ((int)constant.Value, constant);
+        // 槽号是 16 位的，扩展与截断都不影响它。
+        for (var (value, steps) = (argument, 0); steps < 8; steps++)
+        {
+            if ((equalities ??= DominatingEqualities.TryCreate(state.function)) is { } known && known.TryConstant(Fold.Convert(ConvKind.Truncate, value, 16), lookup, out var equal))
+                return ((int)equal, Expr.C(equal, argument.Width));
+            if (value is Use { Width: >= 16 } use && Chosen(use.Variable, [])) return (ChosenSlot, argument);
+            if (Carried(value) is not { } inner) return null;
+            value = inner;
+        }
+        return null;
+
+        Expr? Carried(Expr value) => value switch
+        {
+            Ir.Convert { Kind: ConvKind.ZeroExtend or ConvKind.SignExtend or ConvKind.Truncate, Width: >= 16, Operand: { Width: >= 16 } operand } => operand,
+            Use { Width: >= 16 } use => state.defs.Raw(use.Variable) is Use or Ir.Convert ? state.defs.Raw(use.Variable) : null,
+            _ => null,
+        };
+        bool Chosen(Variable variable, HashSet<Variable> seen) => seen.Add(variable)
+            && state.function.Blocks.SelectMany(b => b.Statements).OfType<Phi>().FirstOrDefault(p => p.Target == variable) is { } phi
+            && phi.Sources.All(source => state.defs.Pure(new Use(source, source.Width)) is Const || Chosen(source, seen));
     }
 
     /// <summary>跳过查找之前的扫描；不成立时给出原因。unsettled 不为 null 表示这一轮折过别的，还没有清理。</summary>
@@ -97,7 +130,7 @@ internal static class InterfaceLookups
         scan = between;
         if (hits.Keys.Any(b => b != head && !scan.Contains(b))) return "扫描的中途有别的效果";
         if (unsettled?.Concerns([.. scan.SelectMany(b => b.Statements), branch], hits.Values, lookup) == true) return "牵涉到这一轮别处的折叠，清理之后再判";
-        if (hits.Select(h => Strays(state, h.Key, h.Value, receiver, result, slot)).FirstOrDefault(r => r is not null) is { } stray)
+        if (hits.Select(h => Strays(state, h.Key, h.Value, receiver, result, slot, call.Arguments[2])).FirstOrDefault(r => r is not null) is { } stray)
         {
             state.strayLookups.Add(result);
             return stray;
@@ -112,7 +145,7 @@ internal static class InterfaceLookups
         foreach (var block in after.Append(head))
             foreach (var statement in block.Statements)
                 if (statement is Phi phi) used.UnionWith(phi.Sources.Where((_, edge) => after.Contains(block.Predecessors[edge])));
-                else if (block != head) used.UnionWith((ReferenceEquals(statement, call) ? call.Arguments.Take(2) : ExprMap.Operands(statement)).SelectMany(ExprMap.Walk).OfType<Use>().Select(u => u.Variable));
+                else if (block != head) used.UnionWith((ReferenceEquals(statement, call) ? call.Arguments.Take(slot == ChosenSlot ? 3 : 2) : ExprMap.Operands(statement)).SelectMany(ExprMap.Walk).OfType<Use>().Select(u => u.Variable));
         bool Needed(Variable variable) => used.Contains(variable);
 
         // 扫描里算出、之后还用到的值搬到开头：这一段没有写入，读取得到同一个值。
@@ -164,7 +197,7 @@ internal static class InterfaceLookups
     /// 命中一臂取的一定是别的槽或别的对象的虚表项时给出原因：那不是同一次分派。扫描的表已证明属于接收者，
     /// 所以只看取到的虚表项用在哪里：两臂合流它的地址，或命中一臂自己的那次调用。算不出来的不据此拒绝。
     /// </summary>
-    private static string? Strays(IdiomState state, Block from, Block hit, Expr receiver, Variable result, int slot)
+    private static string? Strays(IdiomState state, Block from, Block hit, Expr receiver, Variable result, int slot, Expr number)
     {
         var layout = state.facts.RuntimeLayout;
         // 类 + 接口偏移·16 + 常量；槽号可以先加到 32 位的偏移上。
@@ -172,9 +205,14 @@ internal static class InterfaceLookups
         {
             var (constant, terms) = Linear(state.defs.Full(address));
             if (terms.Count != 2 || terms.FirstOrDefault(t => t.Value == 16).Key is not Ir.Convert { Kind: ConvKind.SignExtend, Operand: var offset } || terms.FirstOrDefault(t => t.Value == 1).Key is not { } klass) return null;
-            if (offset is Binary { Op: BinOp.Add, Right: Const within }) constant += within.Value * 16;
             if (CompleteArm.Differs(state, klass, new Load(receiver, 64))) return "命中一臂用的是另一个对象的虚表";
-            var taken = (long)(constant - added - (ulong)layout.VtableMethodPointer(0)) / layout.VirtualInvokeDataSize;
+            var first = (ulong)layout.VtableMethodPointer(0) + added;
+            // 槽号可以是同一个寄存器里的值，不必算出它是多少。
+            Expr Low(Expr value) => Fold.Convert(ConvKind.Truncate, state.defs.Full(value), 16);
+            if (constant == first && offset is Binary { Op: BinOp.Add } sum && (Low(sum.Left) == Low(number) || Low(sum.Right) == Low(number))) return null;
+            if (slot == ChosenSlot) return "命中一臂的槽号不是查找的那一个";
+            if (offset is Binary { Op: BinOp.Add, Right: Const within }) constant += within.Value * 16;
+            var taken = (long)(constant - first) / layout.VirtualInvokeDataSize;
             return constant - added == (ulong)layout.VtableMethodPointer(slot) ? null : $"命中一臂取的是 {taken} 号槽，查找的是 {slot} 号槽";
         }
 
