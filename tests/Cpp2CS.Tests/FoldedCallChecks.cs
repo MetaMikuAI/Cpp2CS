@@ -508,7 +508,7 @@ internal static class FoldedCallChecks
         uint token = 0x06000001;
         MethodDef Take(string name, TypeRef type) => f.AddMethod(host, name, shared, f.Void, token++, f.Param("value", type));
         var (wrapped, handle, pointer, number, item) = (Take("Wrapped", new DefinitionRef(span, [])), Take("Handle", native), Take("Pointer", new PointerRef(f.Void)), Take("Number", f.Int64), Take("Item", f.Object));
-        var caller = f.AddMethod(host, "Caller", shared, f.Void, token++, f.Param("number", f.Int64), f.Param("handle", native));
+        var caller = f.AddMethod(host, "Caller", shared, f.Void, token++, f.Param("number", f.Int64), f.Param("handle", native), f.Param("place", new ByRefRef(f.Int64)));
         (MethodDef? Only, MethodDef[] Kept) Pick(int argument, params MethodDef[] candidates)
         {
             var call = new Call(0x20, CallKind.Direct, Expr.C(entry, 64)) { Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [new Use(new Variable(Storage.Gpr(argument), 0), 64), Expr.C(0, 64)] };
@@ -516,8 +516,14 @@ internal static class FoldedCallChecks
             return (binding.Method?.Method, [.. (binding.SurvivingCandidates ?? []).Select(c => c.Method)]);
         }
         check.True(Pick(0, wrapped, number, handle, pointer) is { Only: null, Kept: [var a, var b] } && a == wrapped && b == number, "有原样相符的候选时，不考虑要与 IntPtr 或指针互转的");
-        check.True(Pick(0, wrapped, handle) is { Only: null, Kept: [var direct] } && direct == handle && Pick(1, number, item) is { Only: null, Kept: [var back] } && back == number,
-            "没有原样相符的候选时，同宽整数与 IntPtr 互转，排在包成结构体的前面，不算唯一");
+        check.True(Pick(0, wrapped, handle) is { Only: null, Kept: [var direct, var boxed] } && direct == handle && boxed == wrapped && Pick(1, number, item) is { Only: null, Kept: [var back] } && back == number,
+            "没有原样相符的候选时，同宽整数与 IntPtr 互转，排在包成结构体的前面；两种都留下，都不算唯一");
+        // 原样相符的候选因为缺少类初始化依据出局：说明目标可能就是它，不能改认互转的。
+        var lazy = f.AddType("A.dll", "Lazy", TypeAttributes.Public);
+        f.AddMethod(lazy, ".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, f.Void, token++);
+        var guarded = f.AddMethod(lazy, "Guarded", shared, f.Void, token++, f.Param("value", f.Int64));
+        check.True(Pick(0, guarded, handle, wrapped).Kept is [var kept] && kept == wrapped, "原样相符的候选因为别的原因出局时，也不考虑互转");
+        check.True(Pick(2, number, item) is { Only: null, Kept: [] }, "反例：ref 不当作整数");
         check.True(Pick(0, wrapped, item).Only == wrapped, "只能包成结构体时照旧");
         check.True(Pick(1, item, Take("Other", new DefinitionRef(host, []))) is { Only: null, Kept: [] }, "反例：IntPtr 不当作对象引用");
     }
@@ -903,6 +909,17 @@ internal static class FoldedCallChecks
             out var maskedBinding, out _);
         check.True(maskedBinding.Method is null && maskedBinding.SurvivingCandidates?.Count == 2,
             "仅按 8 位掩码读取折叠返回值时窄返回候选 Byte 保留存活");
+
+        // 乘 8 写成左移：移位后只用低 32 位时，移位前只用低 29 位。
+        (int Kept, bool Wide) Shifted(BinOp op, ulong by, int used)
+        {
+            var shiftedCall = MakeRetCall();
+            var shiftedOut = new Variable(Storage.Gpr(1), 1);
+            AnalyzeFolded(f, retEntry, [retByte, retInt], caller, [shiftedCall, new Define(0x14, shiftedOut, new Ir.Convert(ConvKind.ZeroExtend, new Ir.Convert(ConvKind.Truncate, new Binary(op, new Use(r0, 64), Expr.C(by, 64), 64), used), 64)),
+                new Return(0x18) { Value = new Use(shiftedOut, 64) }], out var shiftedBinding, out _);
+            return (shiftedBinding.SurvivingCandidates?.Count ?? 0, (shiftedBinding.SurvivingCandidates ?? []).Any(c => c.Method == retInt));
+        }
+        check.Equal(((1, true), (1, true), (0, false)), (Shifted(BinOp.Shl, 3, 32), Shifted(BinOp.Shl, 32, 64), Shifted(BinOp.LShr, 3, 32)), "移位前后用到的位数相应换算：左移少用高位，右移多用高位");
 
         // B) 返回值被指针解引用：Int32 候选被淘汰，Object 候选唯一存活。
         const ulong ptrEntry = 0x4300;
@@ -2142,6 +2159,13 @@ internal static class FoldedCallChecks
         var residue = Resolve([prior, named], [Argument(0), Argument(1), Info(named)], out var leftover);
         check.True(residue is { Method: null, Tier: "封顶", SurvivingCandidates: [var likely, _] } && likely.Method == generic && leftover.Signature is null, "反例：被调方不读这个寄存器、另一个候选同样说得通时，寄存器里的 MethodInfo 不能指名");
         check.True(Resolve(folded, [Argument(0), Argument(1), Info(named)], out var alone).Method?.Method == generic && alone.Signature is not null, "另一个候选缺少实参时，被调方不读的 MethodInfo 仍然指名");
+        // 另一个候选要把整数当 IntPtr 才说得通时，不足以怀疑 MethodInfo；被指名的那个要互转时，不因为别的候选原样相符就出局。
+        TypeRef handle = new DefinitionRef(f.Model.Types.First(t => t.Name == "IntPtr"), []);
+        var converted = new MethodRef(f.AddMethod(owner, "Converted", shared, f.Int64, token++, f.Param("a", handle), f.Param("b", f.Object)), [], []);
+        var taking = new MethodRef(Generic("Taking", handle).Method, [], [f.Object]);
+        check.True(Resolve([converted, taking], [Argument(0), Argument(1), Info(taking)], out _).Method?.Method == taking.Method, "另一个候选只有靠互转才说得通时，MethodInfo 仍然指名");
+        check.True(Resolve([prior, converted, taking], [Argument(0), Argument(1), Info(taking)], out _) is { Method: null, SurvivingCandidates: [var pointed, var exact] } && pointed.Method == taking.Method && exact.Method == prior.Method,
+            "有原样相符的候选时，寄存器里放着自己的 MethodInfo 的候选要互转也留下");
         var plain = new MethodRef(f.AddMethod(owner, "Plain", shared, f.Void, token++, f.Param("a", f.Int64), f.Param("b", f.Object)), [], []);
         check.True(Resolve([prior, plain], [Argument(0), Argument(1), Info(plain)], out var direct) is { Method: null, SurvivingCandidates: [var unnamed, _] } && unnamed.Method == prior.Method && direct.Signature is null, "反例：直接调用不是泛型实例的方法时不传它的 MethodInfo，寄存器里的只能是残值");
         ignores = null;
