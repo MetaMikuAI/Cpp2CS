@@ -2356,6 +2356,16 @@ internal static class ArchitectureChecks
         check.True(Typed() == new DefinitionRef(holder, []) && Typed(new Cell(1, LocalSpace.Frame, 0, 8, null), new Cell(2, LocalSpace.Frame, -24, 8, null), new Cell(3, LocalSpace.Result, -8, 8, null)) is not null,
             "类型比单元大而范围内没有别的单元时照常定型");
         check.True(Typed(new Cell(1, LocalSpace.Frame, -8, 8, null)) is null && Typed(new Cell(1, LocalSpace.Frame, -4, 4, "未知调用的实参")) is null, "反例：类型的范围里还有别的单元时不定型");
+
+        // 定不了位时，说明要指出基址、宽度和帧单元没提升的原因。
+        var look = Method(owner, "Look", 836, MethodAttributes.Public | MethodAttributes.Static);
+        look.Parameters = [new("items", new ArrayRef(types.Int64, 1), 0, null, false), new("at", types.Int64, 0, null, false)];
+        var (vague, inputs) = Among([new Cell(0, LocalSpace.Frame, -16, 8, "地址运算"), new Cell(1, LocalSpace.Frame, -32, 8, null)],
+            new MethodRef(look, [], []),
+            new Define(4, read, new Load(new Binary(BinOp.Add, new Use(new Variable(Storage.Gpr(0), 0), 64), new Binary(BinOp.Mul, new Use(new Variable(Storage.Gpr(1), 0), 64), Expr.C(4, 64), 64), 64), 64)));
+        var strange = ((ReadSym)SymTable.Resolve(inputs.Of(read))).Address;
+        string[] reasons = [vague.Unlocated(new LocalSym(LocalSpace.Frame, -16), 64), vague.Unlocated(new LocalSym(LocalSpace.Frame, -32), 32), vague.Unlocated(new LocalSym(LocalSpace.Frame, -64), 64), vague.Unlocated(new ConstSym(0x18, 64), 32), vague.Unlocated(strange, 64)];
+        check.Equal("（帧单元没有提升（地址运算），类型不明，64 位）|（帧单元已提升，这处访问没有改写，32 位）|（帧里这个范围没有登记，64 位）|（空引用加偏移，32 位）|（基址 long[]，步长 4 不是元素大小 8 的倍数，64 位）", string.Join("|", reasons), "洞的说明写出基址、宽度和帧单元没提升的原因");
     }
 
     private static void ConstantMemoryCopies(Assertions check, ProgramFacts facts, ManagedTypes types)

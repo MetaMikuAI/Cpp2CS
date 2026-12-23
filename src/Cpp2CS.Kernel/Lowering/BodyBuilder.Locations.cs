@@ -82,7 +82,7 @@ internal sealed partial class BodyBuilder
         if (CaughtFieldRead(read, address) is { } caught) return caught;
         if ((oracle.Locate(read.Address, read.Width) ?? oracle.ViewLocate(read.Address, read.Width, read.Site)) is not { } location)
         {
-            if (oracle.NarrowRead(read) is not { } part) return Hole(address, $"内存 读取位置 {read.Address}", null);
+            if (oracle.NarrowRead(read) is not { } part) return Hole(address, $"内存 读取位置{oracle.Unlocated(read.Address, read.Width)}{read.Address}", null);
             var value = LocationValue(part.Leaf, address);
             if (part.FieldBit != 0)
                 value = new BinaryValue(BinOp.LShr, value, new ConstantValue((ulong)part.FieldBit, types.Int32, 32), value.Type, Width(value.Type));
