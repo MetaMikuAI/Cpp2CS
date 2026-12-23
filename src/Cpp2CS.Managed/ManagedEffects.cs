@@ -17,7 +17,7 @@ public static class ManagedEffects
             FieldValue f => Read(f.Receiver.Type is DefinitionRef { Definition.IsValueType: true }
                 or ByRefRef { Element: DefinitionRef { Definition.IsValueType: true } } ? MemoryKind.Local : MemoryKind.Instance),
             StaticFieldValue => Read(MemoryKind.Static),
-            ArrayLengthValue or StringLengthValue => Read(MemoryKind.Instance),
+            ArrayLengthValue or StringLengthValue or ArrayDataValue => Read(MemoryKind.Instance),
             ArrayElementValue or MultiArrayElementValue => Read(MemoryKind.Element),
             ArrayBoundValue => Read(MemoryKind.Instance),
             IndirectValue { Address: AddressValue { Target: LocalValue } } => Read(MemoryKind.Local),

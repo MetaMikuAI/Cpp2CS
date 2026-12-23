@@ -284,11 +284,11 @@ internal sealed partial class BodyBuilder
                     {
                         // 地址同时是外层结构体和它第一个字段的：要的是字段时写成字段的地址。枚举字段就是它的底层整数。
                         if (oracle.TypeOf(content) is ByRefRef && oracle.Locate(content, elementBits) is { Path.Count: > 0 } inner && TypeOracle.SameValue(inner.Type, element))
-                            return new AddressValue(LocationValue(inner, call.Address));
+                            return AddressOf(inner, call.Address);
                         return View(content, type, call.Address);
                     }
                     return oracle.Locate(content, value.Size < 0 ? -1 : Math.Max(8, value.Size * 8)) is { } target
-                        ? new AddressValue(LocationValue(target, call.Address)) : Hole(call.Address, $"调用 ref 实参的位置 {content}", type);
+                        ? AddressOf(target, call.Address) : Hole(call.Address, $"调用 ref 实参的位置 {content}", type);
                 }
             default:
                 return Hole(call.Address, $"调用 实参传递方式 {value.Transfer}", type);

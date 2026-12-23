@@ -77,6 +77,7 @@ public static class ManagedTypeMap
             ArrayBoundValue v => v with { Array = Value(v.Array), Type = map(v.Type) },
             FieldValue v => v with { Receiver = Value(v.Receiver), Field = Field(v.Field), Type = map(v.Type), Width = W(v.Type, map(v.Type), v.Width), Accessor = Accessor(v.Accessor) },
             AddressValue v => new AddressValue(Value(v.Target)),
+            ArrayDataValue v => new ArrayDataValue(Value(v.Array), map(v.Element)),
             PinnedArrayValue v => new PinnedArrayValue(Value(v.Array), (ArrayRef)map(v.ArrayType)),
             PointerOffsetValue v => new PointerOffsetValue(Value(v.Pointer), Value(v.Offset)) { Type = map(v.Type) },
             ComposedValue v => v with { StructType = map(v.StructType), Type = map(v.StructType), Leaves = v.Leaves.Select(l => ((IReadOnlyList<FieldRef>)l.Path.Select(Field).ToArray(), Value(l.Value))).ToArray() },

@@ -234,7 +234,8 @@ public sealed partial class TypeOracle
         var origin = start ?? Layout.ArrayData;
         if (offsetCursors.TryGetValue((phi, size, origin), out var known)) return known;
         offsetCursors[(phi, size, origin)] = null;
-        return offsetCursors[(phi, size, origin)] = size > 0 ? FindCursor(phi, size, origin) : null;
+        // 元素只有一个字节、又从 0 起：偏移本身就是下标，不另建计数器，否则和检查用的下标对不上。
+        return offsetCursors[(phi, size, origin)] = size > 1 || size == 1 && origin != 0 ? FindCursor(phi, size, origin) : null;
     }
 
     /// <summary>

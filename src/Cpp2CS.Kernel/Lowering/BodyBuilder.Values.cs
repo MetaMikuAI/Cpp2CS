@@ -23,7 +23,7 @@ internal sealed partial class BodyBuilder
             && !TypeRefs.SameInstantiation(chosen.DeclaringType, target))
             return Hole(address, $"构造 折叠决胜后的 {chosen.DeclaringType} 不能原样用作 {target}", target);
         // 取址须能写入该位置，不接受只读的访问器证明。
-        if (oracle.AddressArm(sym, expected) is { } addressed) return new AddressValue(LocationValue(addressed, address, store: true));
+        if (oracle.AddressArm(sym, expected) is { } addressed) return AddressOf(addressed, address, store: true);
         if (expected is DefinitionRef structure && types.Kind(expected) == TypeKind.Struct && sym is not ConcatSym && oracle.BitRepresentation(sym))
             return StructBits(sym, structure, address);
         if (expected is GenericParameterRef { IsReferenceConstrained: false } parameter && NullStandsForDefault(sym) is { } typed

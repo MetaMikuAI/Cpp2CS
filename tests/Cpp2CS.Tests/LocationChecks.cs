@@ -200,7 +200,7 @@ internal static class LocationChecks
         new() { Index = index, Owner = owner, Name = $"F{index}", Type = type, Attributes = access, Offset = offset };
 
     /// <summary>按完整流程写出方法体，返回各语句与洞的个数。</summary>
-    private static (ManagedStatement[] Statements, int Holes) Lowered(FoldedCallChecks.Fixture f, MethodDef caller, params Stmt[] statements)
+    internal static (ManagedStatement[] Statements, int Holes) Lowered(FoldedCallChecks.Fixture f, MethodDef caller, params Stmt[] statements)
     {
         var function = new MachineFunction { Entry = 0, Range = new(0, 0x100, CodeRegion.Managed, default), Blocks = [new Block(0) { End = 0x100, Statements = [.. statements, new Return(0xf0)] }] };
         function.Renumber();
