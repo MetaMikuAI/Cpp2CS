@@ -18,6 +18,7 @@ internal static class ReadonlyAccessChecks
         InitOnlyEmission(check);
         SolverInverse(check);
         PendingCallProof(check);
+        UnusedPendingRead(check);
         AccessorProofAndEmission(check);
         ComposedProof(check);
     }
@@ -452,6 +453,29 @@ internal static class ReadonlyAccessChecks
         var otherVirtual = Virtual(otherType, 0);
         check.True(Joint.SameSlot(baseVirtual, derivedVirtual) && !Joint.SameSlot(baseVirtual, otherVirtual),
             "虚表槽相同且类型有继承关系才是同一槽");
+    }
+
+    /// <summary>读出的值没有人用时，不可访问的字段不用读，只留下接收者的判空。</summary>
+    private static void UnusedPendingRead(Assertions check)
+    {
+        var fixture = Build();
+        var types = fixture.Types;
+        var worker = new ArgumentValue(0, fixture.Worker, 64);
+        FieldValue Hidden(TypeRef type) => new(worker, new FieldRef(fixture.WorkerSecret, fixture.Worker), type, 64) { Pending = new PendingAccess(0, "内存 字段 Worker.secret 对调用方不可访问", false) };
+        // 返回没有证明、原样留下的读取个数，以及有没有对接收者判空。
+        (int Left, bool Checked) Read(ManagedValue value, bool used)
+        {
+            var local = new LocalValue(new Variable(Storage.Temp(0), 1), types.Int32, 32);
+            var result = Prove(fixture, fixture.CallerProvenCall, Body(fixture.CallerProvenCall, new ManagedAssignment(0, local, value), new ManagedReturn(4, used ? local : null)), _ => null);
+            var remaining = result.Body.Blocks.SelectMany(b => b.Statements).SelectMany(s => ManagedValues.Of(s).Concat(ManagedValues.CopiedValues(s))).SelectMany(ManagedValues.Walk).Count(v => v is FieldValue { Unfolded: true });
+            return (remaining, result.Body.Blocks.SelectMany(b => b.Statements).OfType<ManagedCheck>().Any(c => c.Condition is ComparisonValue { Condition: Cond.Eq, Left: ArgumentValue { Index: 0 } }));
+        }
+        var embedded = new FieldValue(Hidden(fixture.Pair), new FieldRef(fixture.PairFirst, fixture.Pair), types.Int32, 32);
+        check.Equal((0, true), Read(Hidden(types.Int32), used: false), "没有人用的不可访问字段只留下判空");
+        check.Equal((0, true), Read(embedded, used: false), "读的是不可访问字段里内嵌结构体的一个字段时同样");
+        check.True(Read(embedded, used: true) is { Left: > 0 }, "反例：读出的值有人用时留洞");
+        var behind = new FieldValue(Hidden(fixture.Box), new FieldRef(fixture.BoxReadonly, fixture.Box), types.Int32, 32);
+        check.True(Read(behind, used: false) is { Left: > 0 }, "反例：中间隔着对象引用时，它为空也会抛出，不能省掉这次读取");
     }
 
     private static void AccessorProofAndEmission(Assertions check)
