@@ -203,6 +203,24 @@ internal static class FrameModelChecks
         check.True(kept.Escaped(-24, 8), "带下标的帧地址存进私有槽后，从槽里读回时不知道它的基址：同样按逃逸处理");
         var masked = Model(new Effects(_ => ArgumentUse.None, 0), new Define(0, Temp(12), new Binary(BinOp.And, new FrameAddress(-32), index, 64)));
         check.True(masked.Escaped(8, 8), "参与算式的帧地址不是完整地址，不按入口 SP 限定");
+        // 帧地址减去变量：往下走，基址以下的槽都可能碰到；带下标的地址再加减变量同理。
+        var other = new Use(Temp(14), 64);
+        Expr Below(long root) => new Binary(BinOp.Sub, new FrameAddress(root), index, 64);
+        bool Rewritten(params Stmt[] writes)
+        {
+            var block = new Block(0) { Statements = [new Store(0, new FrameAddress(-32), new Use(Temp(4), 64)), .. writes, new Return(60)] };
+            FrameModel model = new(new() { Entry = 0, Range = new(0, 64, CodeRegion.Managed, default), Blocks = [block] }, new Effects(_ => ArgumentUse.None, 0));
+            return !model.Reach(block, 1 + writes.Length, -32, 8).Complete;
+        }
+        Stmt Byte(Expr address) => new Store(4, address, new Use(Temp(6, 8), 8));
+        check.True(Rewritten(Byte(Below(-8))), "帧地址减变量：可能改写基址下方的槽");
+        check.True(Rewritten(new Define(4, Temp(15), Below(-8)), new Store(8, new Binary(BinOp.Add, new Use(Temp(15), 64), Expr.C(4, 64), 64), new Use(Temp(6, 8), 8))), "帧地址减变量：经变量传递、再加常量");
+        check.True(Rewritten(Byte(new Binary(BinOp.Sub, new Binary(BinOp.Add, new FrameAddress(-8), index, 64), other, 64))), "帧地址加变量再减变量：可能在基址的任何一侧");
+        check.True(Rewritten(Byte(new Binary(BinOp.Add, new Binary(BinOp.Add, new FrameAddress(-64), index, 64), other, 64))), "帧地址加两个变量：仍从基址往上");
+        check.True(!Rewritten(Byte(new Binary(BinOp.Add, new Binary(BinOp.Add, new FrameAddress(-16), index, 64), other, 64))), "反例：帧地址加两个变量，基址以下的槽碰不到");
+        check.True(!Read(Below(16)).Unobserved(8, 8), "帧地址减变量：可能读到基址下方的槽");
+        check.True(Model(new Effects(_ => ArgumentUse.None, 0), new Store(0, new Use(Temp(11), 64), Below(-8))).Escaped(-32, 8), "帧地址减变量存进内存：基址下方的槽也逃逸");
+        check.True(!Rewritten(new Store(4, other, new Binary(BinOp.Sub, new FrameAddress(-8), new FrameAddress(-16), 64))), "反例：两个帧地址相减是距离，不是地址");
         // 带下标或窄的读取会把槽里的地址读走，之后不再追踪。
         FrameModel Taken(Expr address, int width) => Model(new Effects(_ => ArgumentUse.None, 0), new Store(0, new FrameAddress(-32), new FrameAddress(8)), new Define(4, Temp(13, width), new Load(address, width)));
         check.True(Taken(new Binary(BinOp.Add, new FrameAddress(-48), index, 64), 64).Escaped(8, 8) && Taken(new FrameAddress(-32), 32).Escaped(8, 8), "带下标的读取、窄读取读到存有地址的槽：地址逃逸");

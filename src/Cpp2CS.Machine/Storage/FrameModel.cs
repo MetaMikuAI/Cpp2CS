@@ -754,7 +754,10 @@ public sealed class FrameModel
         _ => [],
     };
 
-    /// <summary>帧地址加变量下标（之后可以再加常量位移）的基址；下标范围未知，访问按基址以上的任意位置计。</summary>
+    /// <summary>
+    /// 帧地址加变量下标（之后可以再加常量位移或变量）的基址；下标范围未知，访问按基址以上的任意位置计。
+    /// 减去变量时往下走，可能落在基址的任何一侧，按任意位置计；动态栈分配在固定帧之下，不算。两个帧地址相减是距离，不是地址。
+    /// </summary>
     private IEnumerable<long> IndexedRoots(Expr expression) => expression switch
     {
         Binary { Op: BinOp.Add, Right: Const c } add => Shift(IndexedRoots(add.Left), c.Signed),
@@ -764,8 +767,13 @@ public sealed class FrameModel
         Use { Width: 64 } use => indexed.TryGetValue(use.Variable, out var set) ? set : [],
         Binary { Op: BinOp.Add, Right: not Const } add when Points(add.Left).Any() && !Points(add.Right).Any() => Points(add.Left),
         Binary { Op: BinOp.Add, Left: not Const } add when Points(add.Right).Any() && !Points(add.Left).Any() => Points(add.Right),
+        Binary { Op: BinOp.Add, Left: not Const, Right: not Const } add => IndexedRoots(add.Left).Concat(IndexedRoots(add.Right)),
+        Binary { Op: BinOp.Sub, Right: not Const } sub when !Based(sub.Right) && Based(sub.Left) && !DynamicAllocation(sub, out _) => [UnknownOffset],
         _ => [],
     };
+
+    /// <summary>值以帧地址为基址，下标可以有也可以没有。</summary>
+    private bool Based(Expr expression) => Points(expression).Any() || IndexedRoots(expression).Any();
 
     /// <summary>从 root 起按下标写入的数组止于哪里；上界未知时为 null。</summary>
     internal long? IndexEnd(Expr address, long root) => IndexCeiling(address, 0) is { } end && end > root ? end : null;
@@ -996,6 +1004,7 @@ public sealed class FrameModel
                 foreach (var child in ExprMap.Children(expression)) Walk(child, false);
                 break;
             default:
+                if (IndexedRoots(expression!).Contains(UnknownOffset)) escapedAll = true;
                 // 在更大的算式里被消费的帧地址不是完整地址：编译器可能把其他位移并进了基址，不能限定它能到多远。
                 foreach (var child in ExprMap.Children(expression!)) Walk(child, true, partial: true);
                 break;
