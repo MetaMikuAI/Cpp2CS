@@ -113,9 +113,9 @@ public static class CanonicalForm
                 return Times(value, factor, product.Width, multiplied) is var written && written != product ? written : null;
             case Binary { Op: BinOp.Add or BinOp.Sub, Width: <= 64 } sum:
                 {
-                    var ((left, first, multiplied), (right, second, scaled)) = (Multiple(sum.Left), Multiple(sum.Right));
+                    var ((left, first, _), (right, second, _)) = (Multiple(sum.Left), Multiple(sum.Right));
                     if (left is Const || left != right || ExprMap.Walk(left).Any(x => x is Load or Intrinsic or Unknown)) return null;
-                    return Times(left, sum.Op == BinOp.Add ? first + second : first - second, sum.Width, multiplied || scaled);
+                    return Times(left, sum.Op == BinOp.Add ? first + second : first - second, sum.Width, multiplied: true);
                 }
             default:
                 return null;
@@ -150,7 +150,7 @@ public static class CanonicalForm
             }
     }
 
-    /// <summary>倍数是 2 的幂时，原来带着乘法的仍写乘法，只有移位的写左移：值层还没有把左移读成倍数，两种写法暂时并存。</summary>
+    /// <summary>倍数是 2 的幂时，只有原来全是左移的才写左移，加减合出来的和带着乘法的都写乘法：值层还没有把左移读成倍数，两种写法暂时并存。</summary>
     private static Expr Times(Expr value, ulong factor, int width, bool multiplied) => (factor & Expr.Mask(width)) switch
     {
         0 => Expr.C(0, width),
