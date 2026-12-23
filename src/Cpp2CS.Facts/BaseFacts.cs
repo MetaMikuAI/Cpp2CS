@@ -31,6 +31,7 @@ public sealed record BaseFacts : IFunctionFacts
 
     ImageDocument IFunctionFacts.Image => Model.Image;
     bool IFunctionFacts.PromoteFrameSlots => Options.PromoteFrameSlots;
+    bool IFunctionFacts.CheckForm => Options.Diagnostics.CheckForm;
     HelperKind IFunctionFacts.HelperKindAt(ulong address) => Helpers.At(address)?.Kind ?? HelperKind.Unknown;
     int IFunctionFacts.SharedFieldTemplateWidth(ulong address) => Patterns.SharedFieldTemplateWidth(address);
     public MethodDef[] InternalCallImplementationsAt(ulong address) => InternalCalls.At(address);

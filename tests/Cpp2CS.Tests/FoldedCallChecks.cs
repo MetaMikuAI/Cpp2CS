@@ -2059,10 +2059,10 @@ internal static class FoldedCallChecks
             && Guarded(settled: false, useHalf, useGuarded) is { Method: null, SurvivingCandidates: [var likely, _] } && likely.Method == useGuarded, "反例：只有整个方法共用的单元类型作证时，既不能算唯一，也不能把它排除、留下错的那个");
 
         // 候选大小不同时没有公共签名，提升只知道槽的第一个字节被取走，后一半单独成了 SSA 值，写入被当作死赋值删去。
-        MethodDef[] Split(MethodDef[] candidates)
+        MethodDef[] Split(MethodDef[] candidates, params Stmt[] writes)
         {
             var call = Invoke(0x30, entry, frame, Expr.C(0, 64)) with { StackPointer = new FrameAddress(-0x80) };
-            var function = new MachineFunction { Entry = 0, Range = new(0, 0x40, CodeRegion.Managed, default), Blocks = [new Block(0) { End = 0x40, Statements = [new Store(0x20, frame, Argument(1)), new Store(0x24, new FrameAddress(slot + 8), Argument(1)), call, new Return(0x34)] }] };
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x40, CodeRegion.Managed, default), Blocks = [new Block(0) { End = 0x40, Statements = [.. writes, call, new Return(0x34)] }] };
             function.Renumber();
             var facts = f.BuildFacts(new() { [entry] = [.. candidates.Select(c => new MethodRef(c, [], []))] });
             var shapes = new CallShapes(facts, facts.Abi, (_, _) => false);
@@ -2075,7 +2075,14 @@ internal static class FoldedCallChecks
             var binding = new TypeOracle(f.Types, facts, method, shapes.Of, ValueModel.Build(function, environment), cells).Binding(call);
             return binding.Method is { } only ? [only.Method] : [.. binding.SurvivingCandidates?.Select(c => c.Method) ?? []];
         }
-        check.True(Split([useHalf, useLongs]).SequenceEqual([useLongs, useHalf]), "两个字段都写过的结构体排在只有首字段的小结构体前面，小结构体不能成为唯一");
+        Stmt At(ulong address, long offset, Expr value) => new Store(address, new FrameAddress(slot + offset), value);
+        check.True(Split([useHalf, useLongs], At(0x20, 0, Argument(1)), At(0x24, 8, Argument(1))).SequenceEqual([useLongs, useHalf]), "两个字段都写过的结构体排在只有首字段的小结构体前面，小结构体不能成为唯一");
+        // 尾部 16 字节是一个单元：先整个清零，再分两次写入。后两次没有人读，追溯时仍要看到它们写入的值，不能是写入之前的零。
+        var (_, useNumbers) = Struct("Numbers", 24, (f.Int64, 0), (f.Int64, 8), (f.Int64, 16));
+        var (_, useReferring) = Struct("Named", 24, (f.Int64, 0), (f.Int64, 8), (f.Object, 16));
+        Stmt[] cleared = [At(0x14, 8, Fold.Convert(ConvKind.ZeroExtend, Expr.C(0, 64), 128)), At(0x20, 0, Argument(1)), At(0x24, 8, Argument(1)), At(0x28, 16, Argument(2))];
+        check.True(Split([useHalf, useNumbers], cleared).SequenceEqual([useHalf]), "尾部单元里 +10h 处写的是引用，那里是整数的结构体出局");
+        check.True(Split([useHalf, useReferring], cleared).SequenceEqual([useReferring, useHalf]), "尾部单元里 +10h 处写的是引用，那里是引用的结构体留下");
     }
 
     /// <summary>入口的各候选签名不同时，调用带着的 MethodInfo 指名其中一个，签名随之确定；MethodInfo 在栈上时留给逐候选核对。</summary>

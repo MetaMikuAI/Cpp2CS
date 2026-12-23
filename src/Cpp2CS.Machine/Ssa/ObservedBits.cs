@@ -38,9 +38,6 @@ public sealed class ObservedBits
     /// <summary>被读取的位；没有人读时为 0。</summary>
     public UInt128 Mask(Variable variable) => wide.Contains(variable) ? UInt128.MaxValue : masks.GetValueOrDefault(variable);
 
-    /// <summary>被读取的最高位之下（含）共有几位。</summary>
-    public int Width(Variable variable) => Math.Min(variable.Width, 128 - (int)UInt128.LeadingZeroCount(Mask(variable)));
-
     /// <summary>低 width 位；宽度不明时为全部。</summary>
     public static UInt128 All(int width) => width is <= 0 or >= 128 ? UInt128.MaxValue : (UInt128.One << width) - 1;
 

@@ -1,13 +1,12 @@
 using Cpp2CS.Idioms;
 using Cpp2CS.Ir;
 using Cpp2CS.Machine.Flow;
-using Cpp2CS.Machine.Ssa;
 using Cpp2CS.Recovery.Calls;
 using Cpp2CS.Recovery.Memory;
 
 namespace Cpp2CS.Tests;
 
-/// <summary>活动异常栈的下标寻址：左移三位与乘八经规范写法成为一种，其他元素大小不是异常栈。</summary>
+/// <summary>活动异常栈的下标寻址：左移三位与乘八在三处识别中等价，其他元素大小不是异常栈。</summary>
 internal static class ExceptionStackChecks
 {
     private sealed class NoEffects : IFrameCallEffects
@@ -22,9 +21,9 @@ internal static class ExceptionStackChecks
         (string Name, bool Element, Func<Expr, Expr> Scale)[] forms =
         [
             ("左移三位", true, i => new Binary(BinOp.Shl, i, Expr.C(3, 64), 64)),
-            ("乘八", true, i => CanonicalForm.Of(new Binary(BinOp.Mul, i, Expr.C(8, 64), 64))),
+            ("乘八", true, i => new Binary(BinOp.Mul, i, Expr.C(8, 64), 64)),
             ("左移两位", false, i => new Binary(BinOp.Shl, i, Expr.C(2, 64), 64)),
-            ("乘四", false, i => CanonicalForm.Of(new Binary(BinOp.Mul, i, Expr.C(4, 64), 64))),
+            ("乘四", false, i => new Binary(BinOp.Mul, i, Expr.C(4, 64), 64)),
         ];
         foreach (var (name, element, scale) in forms)
         {

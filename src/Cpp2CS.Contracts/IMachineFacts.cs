@@ -18,6 +18,8 @@ public interface IFunctionFacts : ICallFacts
     RuntimeStructLayout RuntimeLayout { get; }
     IExceptionContract Exceptions { get; }
     bool PromoteFrameSlots { get; }
+    /// <summary>提升与清理之后核对规范写法（诊断选项）。</summary>
+    bool CheckForm { get; }
     HelperKind HelperKindAt(ulong address);
     /// <summary>共享字段写入模板的位宽（64 或 32）；按指针复制为 -1；不是模板为 0。</summary>
     int SharedFieldTemplateWidth(ulong address);

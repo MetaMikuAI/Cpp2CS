@@ -49,6 +49,7 @@ internal static partial class Win64ExceptionChecks
         public RuntimeStructLayout RuntimeLayout => RuntimeLayoutTable.Get(TargetAbi.Msvc);
         public IExceptionContract Exceptions => machine.Exceptions;
         public bool PromoteFrameSlots => false;
+        public bool CheckForm => false;
         public CallSignature? ResolveSignature(ulong target) => null;
         public HelperKind HelperKindAt(ulong address) => HelperKind.Unknown;
         public int SharedFieldTemplateWidth(ulong address) => 0;

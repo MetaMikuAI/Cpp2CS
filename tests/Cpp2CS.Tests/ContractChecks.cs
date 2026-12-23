@@ -1615,7 +1615,7 @@ internal static class ContractChecks
             }
             var fn = new MachineFunction { Entry = 0, Range = new(0, 16, CodeRegion.Managed, default), Blocks = blocks };
             fn.Renumber();
-            Cpp2CS.Machine.Ssa.CanonicalForm.Run(fn);
+            Cpp2CS.Machine.Ssa.Propagate.Run(fn, Cpp2CS.Machine.Ssa.Dominators.Compute(fn));
             var promoted = MemoryPromotion.Run(fn, new MachineSignature([], null, null, 0), c => new(c, [], null), abi, model, abi.Convention.StackPointer);
             return promoted.TryGet(out var layout, out _) ? layout.Find(LocalSpace.Frame, -8, 8)?.Promoted : null;
         }
