@@ -58,7 +58,13 @@ internal sealed partial class CilInterpreter
         var eligible = (code == Code.Call || code == Code.Callvirt && !target.Method.IsOverridable || newobjConstructor)
             && callee.Method == target.Method && !IsTested(callee) && !active.Contains(callee.Method) && active.Count < MaxDepth;
         var body = eligible ? Published(instruction, callee) : null;
-        if (body is null || !entered.Contains(site)) return OrdinaryCall(side, (site, body is not null, callee), values);
+        var construction = eligible && newobjConstructor ? RuntimeConstruction(callee) : null;
+        if (construction is { } machineCode && entered.Contains(site))
+        {
+            EnterConstruction(side, callee, machineCode, values);
+            return null;
+        }
+        if (body is null || !entered.Contains(site)) return OrdinaryCall(side, (site, body is not null || construction is not null, callee), values);
         active.Add(callee.Method);
         try { return Execute(side, body, callee, values, transparent: true); }
         finally { active.Remove(callee.Method); }

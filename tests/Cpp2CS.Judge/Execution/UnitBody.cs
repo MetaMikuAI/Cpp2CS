@@ -139,6 +139,7 @@ internal sealed class UnitJudge(NativeMachine machine, WorldIndex index)
         var model = body.Model();
         var interpreter = new CilInterpreter(model, index) { ChecksContracts = contracts };
         interpreter.SetNoReturn(machine.NoReturn);
+        interpreter.SetConstructorCode(machine);
         return ExecutionCheck.Check(body.Tested, body.Definition, model, interpreter, machine, index, false, cases, extra, entry, budget, identified);
     }
 

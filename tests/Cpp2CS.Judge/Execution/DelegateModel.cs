@@ -58,8 +58,52 @@ internal sealed partial class World
     }
 }
 
+internal sealed partial class CilInterpreter
+{
+    private NativeMachine? constructors;
+    /// <summary>委托的构造函数由运行时实现，没有 CIL 方法体；要进入它时执行登记的机器码。</summary>
+    public void SetConstructorCode(NativeMachine machine) => constructors = machine;
+
+    /// <summary>这次 newobj 的构造函数由运行时实现，它的机器码在哪里；不是或没有时为 null。</summary>
+    private ulong? RuntimeConstruction(MethodRef constructor) => constructors is null || constructor.Method.Name != ".ctor" || DelegateModel.Invoke(constructor.DeclaringType) is null ? null
+        : index.Registered(constructor) ?? (constructor.Method.Address != 0 ? constructor.Method.Address : null);
+
+    /// <summary>
+    /// 原生把委托的构造函数展开在调用方里时，那里没有调用事件。首差落在这次构造上才进入：拿登记的机器码在同样的接收者、目标与方法上跑一遍，
+    /// 照原样写下它写过的字节，抛出时照样抛出。字段的值取自机器码，不取产品的识别结果，展开的那份写得不同仍会看出差别。
+    /// </summary>
+    private void EnterConstruction(CilSide side, MethodRef constructor, ulong code, StackValue[] values)
+    {
+        var native = constructors!.Construct(side.World, constructor, code, [.. values.Select(v => v.Bits)]);
+        foreach (var (address, value) in native.WriteLog) side.Write(address, [value]);
+        if (native.Result == "return void") return;
+        if (native.Result?.StartsWith("throw ", StringComparison.Ordinal) != true) throw new Unsupported($"委托构造的结果 {native.Result}");
+        throw new CilThrow(Types.Corlib(native.Result["throw ".Length..]));
+    }
+}
+
 internal sealed partial class NativeMachine
 {
+    /// <summary>单独执行一次构造函数登记的机器码。不算被测方法的覆盖；接收者处写过的内存清掉，这次执行不留下痕迹。</summary>
+    public NativeSide Construct(World world, MethodRef constructor, ulong code, ulong[] arguments)
+    {
+        var (covered, outside, active) = (Covered.ToArray(), OutsideFrozenRuntimeFunctions.ToArray(), world.Active);
+        try
+        {
+            var native = Run(world, constructor, world.Index.StructAbi.Signature(constructor), [.. arguments.Select(a => StructAbi.Bytes(a, 8))], [], code);
+            foreach (var (address, _) in native.WriteLog) platform.Write(address, [0]);
+            return native;
+        }
+        finally
+        {
+            Covered.Clear();
+            Covered.UnionWith(covered);
+            OutsideFrozenRuntimeFunctions.Clear();
+            OutsideFrozenRuntimeFunctions.UnionWith(outside);
+            world.Active = active;
+        }
+    }
+
     private MethodRef? DelegateConstructorInstance(MethodRef callee, ulong receiver)
     {
         if (callee.Method.Name != ".ctor" || DelegateModel.Invoke(callee.DeclaringType) is null) return null;

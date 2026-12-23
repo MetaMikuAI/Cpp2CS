@@ -347,7 +347,9 @@ internal sealed partial class NativeMachine : IDisposable
                 }
                 // 不属于运行时服务的 helper（未内联的判空、条件抛出等普通代码）照常执行，不按分类结论打桩，
                 // 免得两侧共用提升器的同一个分类结论而看不出它的错误
-                if (helper.Kind is HelperKind.NullCheck or HelperKind.Unknown or HelperKind.CompareExchangeReference or HelperKind.FieldAddress or HelperKind.ReadByteArray or HelperKind.GenericHasValue && facts.Code.At(address) is { } body && body.Start == address)
+                if ((helper.Kind is HelperKind.NullCheck or HelperKind.Unknown or HelperKind.CompareExchangeReference or HelperKind.FieldAddress or HelperKind.ReadByteArray or HelperKind.GenericHasValue
+                        || helper.Kind == HelperKind.Export && SelfContained(address))
+                    && facts.Code.At(address) is { } body && body.Start == address)
                 {
                     WalkInto(body, size, helper.Kind == HelperKind.Unknown && facts.Code.RegionOf(address) == CodeRegion.Managed);
                     return;
@@ -392,6 +394,15 @@ internal sealed partial class NativeMachine : IDisposable
             failure ??= e;
             platform.Stop();
         }
+    }
+
+    /// <summary>公开导出里不碰全局数据、没有间接跳转的函数也是普通代码：它做什么全在自己的指令里，调用别的函数时到了那里再按那个函数处理。</summary>
+    private bool SelfContained(ulong address)
+    {
+        if (facts.Code.EntryIndex(address) is not (>= 0 and var index) || facts.Scan.ShapeOf(index) is not { IndirectCalls: 0, IndirectJumps: 0 }) return false;
+        foreach (var reference in facts.Scan.Of(index))
+            if (reference.Kind is not (RefKind.Call or RefKind.TailCall)) return false;
+        return true;
     }
 
     private void Finish()

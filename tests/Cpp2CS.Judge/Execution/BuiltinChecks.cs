@@ -37,6 +37,7 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         Repeated();
         CleanHeap();
         InnerAllocation();
+        DelegateConstruction();
         BarrierBeforeUse();
         FoldedIntrinsic();
         FoldedForwarder();
@@ -584,6 +585,34 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         checks.True(right.Verdict == ExecutionVerdict.Verified, $"原生走进构造函数，里面的分配记在外层对象之前，应当一致：{right.Verdict.Label()} {right.Matches}/{right.TotalCases} {right.Detail}");
         var wrong = walked.Run(Body(true));
         checks.True(wrong.Verdict == ExecutionVerdict.Mismatch && wrong.Matches == 0, $"先把外层对象交给基类构造函数，再分配里面的，次序变了，应当不一致：{wrong.Verdict.Label()} {wrong.Matches}/{wrong.TotalCases} {wrong.Detail}");
+    }
+
+    /// <summary>
+    /// 委托的构造函数没有 CIL 方法体，原生又可能把它展开在调用方里：首差落在这次构造上时执行它登记的机器码，字段逐个比较。
+    /// 样本里的构造函数没有内联，把它当成没有登记，原生就照机器码走进去。
+    /// </summary>
+    private void DelegateConstruction()
+    {
+        const string Console = "System.Console.WindowsConsole";
+        if (Find(Console, ".cctor") is not { } create || Find(Console + ".WindowsCancelHandler", ".ctor") is not { } constructor || Find(Console, "DoWindowsConsoleCancelEvent") is not { } handler
+            || create.Method.Owner.Methods.FirstOrDefault(m => m.IsStatic && m != handler.Method && m != create.Method && m.Address != 0) is not { } another) return;
+        FieldRef Field(string name) => new(create.Method.Owner.Fields.Single(f => f.Name == name), create.DeclaringType);
+        UnitBody Body(MethodRef bound) => new(create, (b, il) =>
+        {
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Stsfld, b.Field(Field("ctrlHandlerAdded")));
+            il.Emit(OpCodes.Ldnull);
+            il.Emit(OpCodes.Ldftn, b.Method(bound));
+            il.Emit(OpCodes.Newobj, b.Method(constructor));
+            il.Emit(OpCodes.Stsfld, b.Field(Field("cancelHandler")));
+            il.Emit(OpCodes.Ret);
+        });
+        Right(Body(handler), "委托的构造函数是一次调用");
+        var walked = judge.Unregistered(constructor);
+        var right = walked.Run(Body(handler));
+        checks.True(right.Verdict == ExecutionVerdict.Verified, $"原生走进委托的构造函数，各字段写得一样，应当一致：{right.Verdict.Label()} {right.Matches}/{right.TotalCases} {right.Detail}");
+        var wrong = walked.Run(Body(new(another, [], [])));
+        checks.True(wrong.Verdict == ExecutionVerdict.Mismatch && wrong.Matches == 0, $"绑定的是另一个方法，应当不一致：{wrong.Verdict.Label()} {wrong.Matches}/{wrong.TotalCases} {wrong.Detail}");
     }
 
     /// <summary>

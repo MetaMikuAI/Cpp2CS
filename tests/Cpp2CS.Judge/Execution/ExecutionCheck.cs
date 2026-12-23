@@ -92,6 +92,7 @@ internal static partial class ExecutionCheck
             using var machine = new NativeMachine(facts);
             var interpreter = new CilInterpreter(cecil, index);
             interpreter.SetNoReturn(machine.NoReturn);
+            interpreter.SetConstructorCode(machine);
             for (var i = worker; i < cases.Count && Volatile.Read(ref hung) < 0; i += chunkCount)
             {
                 interpreter.ResetCalls();
