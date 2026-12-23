@@ -98,6 +98,12 @@ internal sealed class InstantiationComparer : IEqualityComparer<DefinitionRef>
 internal sealed class TracePoint(ulong block, int statement, ImmutableDictionary<Variable, Term> env, ImmutableList<(Term Location, Term Value)> writes,
     int version, int serial, ImmutableHashSet<Term> exposed, ImmutableHashSet<Term> fresh)
 {
+    /// <summary>见 <see cref="SideState.Settled"/>。</summary>
+    public ImmutableDictionary<Term, int> Settled { get; init; } = SideState.NoCells;
+    public ImmutableHashSet<Term> CallCells { get; init; } = [];
+    public ImmutableHashSet<Term> LeakedCells { get; init; } = [];
+    /// <summary>此前交出过这个单元的地址。</summary>
+    public bool Handed(Term cell) => CallCells.Contains(cell) || LeakedCells.Contains(cell);
     public ulong Block => block;
     public int Statement => statement;
     public ImmutableDictionary<Variable, Term> Env => env;
@@ -150,7 +156,12 @@ internal sealed class SideState
     public ImmutableList<(Term Location, Term Value)> Writes { get; set; } = [];
     public ImmutableHashSet<Term> Exposed { get; set; } = ImmutableHashSet.Create<Term>(ReferenceEqualityComparer.Instance);
     public ImmutableHashSet<Term> CallCells { get; set; } = ImmutableHashSet.Create<Term>(ReferenceEqualityComparer.Instance);
-    public ImmutableHashSet<Term> ReadCells { get; set; } = ImmutableHashSet.Create<Term>(ReferenceEqualityComparer.Instance);
+    internal static readonly ImmutableDictionary<Term, int> NoCells = ImmutableDictionary.Create<Term, int>(ReferenceEqualityComparer.Instance);
+    /// <summary>
+    /// 地址只在调用期间交出过的单元：调用返回后被调方不再持有它（ref 不能存进堆或普通的值），重新归本方法私有，
+    /// 内容是被调方留下的，之后别的调用改不到。值是那次调用之后的堆版本。
+    /// </summary>
+    public ImmutableDictionary<Term, int> Settled { get; set; } = NoCells;
     public ImmutableHashSet<Term> WrittenCells { get; set; } = ImmutableHashSet.Create<Term>(ReferenceEqualityComparer.Instance);
     public ImmutableHashSet<Term> LeakedCells { get; set; } = ImmutableHashSet.Create<Term>(ReferenceEqualityComparer.Instance);
     public ImmutableHashSet<Term> Fresh { get; set; } = ImmutableHashSet.Create<Term>(ReferenceEqualityComparer.Instance);
@@ -186,7 +197,7 @@ internal sealed class SideState
     public SideState Clone() => new()
     {
         Frames = Frames.Select(f => f.Clone()).ToList(), Version = Version, Writes = Writes, Exposed = Exposed,
-        CallCells = CallCells, ReadCells = ReadCells, WrittenCells = WrittenCells, LeakedCells = LeakedCells, Fresh = Fresh,
+        CallCells = CallCells, Settled = Settled, WrittenCells = WrittenCells, LeakedCells = LeakedCells, Fresh = Fresh,
         Initialized = Initialized, ActiveCctors = ActiveCctors, Stop = Stop, Steps = Steps, Entry = Entry, Unchanged = Unchanged, Resumed = Resumed,
         Tracing = Tracing, Trace = Trace, last = last, PendingAt = PendingAt, PendingConstruct = PendingConstruct,
         AllocationTarget = AllocationTarget, OuterContext = OuterContext, Events = Events, EntryCheck = EntryCheck,
@@ -202,6 +213,9 @@ internal sealed class SideState
         {
             Initialized = Initialized,
             ActiveCctors = ActiveCctors,
+            Settled = Settled,
+            CallCells = CallCells,
+            LeakedCells = LeakedCells,
             Pending = PendingAt?.Invoke(unit.Block, op.Statement) ?? false,
         };
         Trace = Trace.Add(point);
@@ -460,9 +474,12 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
                 }
             return overlay.Compose(Terms, view, p => parts[p]);
         }
+        // 形参在写入之后才绑定时，写入表里还是用形参写的位置：代入之后比较，否则同一位置会被当成两处。
+        location = solver.Apply(location);
         for (var i = side.Writes.Count - 1; i >= 0; i--)
         {
             var (written, value) = side.Writes[i];
+            written = solver.Apply(written);
             if (ReferenceEquals(written, location)) return value;
             if (!MayOverlap(side, written, location)) continue;
             if (phi is null || SameObject(written, location) is not { } same) return null;
@@ -478,10 +495,10 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
     {
         if (location.Root is RootKind.Field or RootKind.Element or RootKind.MultiElement && side.Fresh.Contains(location.Args[0]))
             return Terms.Constant(0, leaf.Width);
-        if (location.Root == RootKind.Cell && freshFrame && location.Aux != 0 && !side.Exposed.Contains(CellOf(location)))
-            return Terms.Constant(0, leaf.Width);
-        var version = location.Root == RootKind.Cell && !side.Exposed.Contains(CellOf(location)) ? 0
-            : IsInitializedReadonlyStatic(side, location) ? 0 : side.Version;
+        var held = location.Root == RootKind.Cell && CellOf(location) is var cell && !side.Exposed.Contains(cell);
+        var settled = held ? side.Settled.GetValueOrDefault(CellOf(location)) : 0;
+        if (held && freshFrame && location.Aux != 0 && settled == 0) return Terms.Constant(0, leaf.Width);
+        var version = held ? settled : IsInitializedReadonlyStatic(side, location) ? 0 : side.Version;
         var read = Terms.Read(version, location, leaf.Width, leaf.Bit);
         read.Hint ??= leaf.Type;
         return read;
@@ -589,12 +606,6 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
             && !side.ActiveCctors.Contains(owner);
     }
 
-    private void NoteCellRead(SideState side, Term cell)
-    {
-        if (!side.WrittenCells.Contains(cell) && !side.CallCells.Contains(cell))
-            side.ReadCells = side.ReadCells.Add(cell);
-    }
-
     private void WriteScalar(SideState side, Term location, Term value)
     {
         // 显式布局的视图：写到主叶子上。部分相交的主叶子原来的内容不可判定时，按视图位置写入（之后读取重叠的叶子不可判定）。
@@ -607,7 +618,8 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
         if (location.Root == RootKind.Cell)
             side.WrittenCells = side.WrittenCells.Add(CellOf(location));
         // 覆盖同一位置的旧写入不再需要。
-        var writes = side.Writes.RemoveAll(w => ReferenceEquals(w.Location, location));
+        location = solver.Apply(location);
+        var writes = side.Writes.RemoveAll(w => ReferenceEquals(solver.Apply(w.Location), location));
         side.Writes = writes.Add((location, value));
         if (!Private(side, location)) Escape(side, value);
     }
@@ -639,6 +651,42 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
             return;
         }
         Escape(side, applied);
+    }
+
+    /// <summary>事件的操作数交给被调方：调用与构造的实参里直接传入的单元地址只在它们执行期间有效；其他事件把操作数存进新对象。</summary>
+    /// <param name="kept">不算交出的操作数（按 <see cref="EventInfo.Operands"/> 的次序）：被调方只读它们所指的内容。</param>
+    public void HandOver(SideState side, EventInfo evt, IReadOnlySet<int>? kept = null)
+    {
+        foreach (var operand in evt.Operands.Where((_, i) => kept?.Contains(i) != true))
+            if (evt.Kind == EventKind.Call || evt.Kind == EventKind.Construct && !Retains(evt)) EscapeForCall(side, operand);
+            else Escape(side, operand);
+    }
+
+    /// <summary>
+    /// 调用能不能把收到的引用留到返回之后：引用只能放在 ref 或 ref struct 里，所以要有这样的返回值、新值，或能写入它们的形参与接收者。
+    /// 返回指针的也算，取地址的方法就是这样把它转成指针的。
+    /// </summary>
+    private static bool Retains(EventInfo evt) => evt.Identity is not MethodRef method || evt.ResultType is { } result && ManagedTypes.HoldsReference(result) || Retains(method);
+
+    internal static bool Retains(MethodRef method)
+    {
+        if (ManagedTypes.Addresses(method.Concrete(method.Method.ReturnType)).Any()) return true;
+        return !method.Method.IsStatic && ManagedTypes.HoldsReference(method.DeclaringType)
+            || method.Method.Parameters.Any(p => ManagedTypes.HoldsReference(method.Concrete(p.Type) is ByRefRef { Element: var element } ? element : method.Concrete(p.Type)));
+    }
+
+    /// <summary>调用返回：只在这次调用里交出过地址的单元重新归本方法私有，内容定在此刻。按指针传入的不算，指针可以留下。</summary>
+    private void Settle(SideState side, EventInfo evt)
+    {
+        if (evt.Kind is not (EventKind.Call or EventKind.Construct) || Retains(evt)) return;
+        var method = (MethodRef)evt.Identity;
+        for (var i = 0; i < evt.Arguments.Length + 1; i++)
+        {
+            if ((i == 0 ? evt.Receiver : evt.Arguments[i - 1]) is not { } operand || i > 0 && i <= method.Method.Parameters.Count && method.Concrete(method.Method.Parameters[i - 1].Type) is not ByRefRef) continue;
+            if (solver.Apply(operand) is not { Kind: TermKind.Address, Location: { Root: RootKind.Cell } location } || CellOf(location) is var cell && side.LeakedCells.Contains(cell)) continue;
+            side.Exposed = side.Exposed.Remove(CellOf(location));
+            side.Settled = side.Settled.SetItem(CellOf(location), side.Version);
+        }
     }
 
     /// <summary>屏障：开始新的堆版本；不可变位置与私有存储的写入保留。</summary>
@@ -776,7 +824,6 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
         if (frame.Program.Cells.Contains(local.Variable))
         {
             var cell = Terms.CellRoot(frame.Id, local.Variable, FieldPath.Empty);
-            NoteCellRead(side, cell);
             return ReadValue(side, cell, local.Type, frame.Fresh);
         }
         if (frame.Env.TryGetValue(local.Variable, out var value)) return value;
@@ -858,7 +905,6 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
                         }
                         else
                         {
-                            if (load.Place.Root == RootKind.Cell) NoteCellRead(side, Terms.CellRoot(frame.Id, load.Place.Local!.Variable, FieldPath.Empty));
                             if ((value = ReadValue(side, location!, load.Place.Type, frame.Fresh, phi)) is null)
                                 return Fail($"读取 {location} 的别名不可判定");
                         }
@@ -1162,11 +1208,10 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
     /// </summary>
     public void Complete(SideState side, EventInfo evt, Term? result)
     {
-        foreach (var operand in evt.Operands)
-            if (evt.Kind == EventKind.Call) EscapeForCall(side, operand);
-            else Escape(side, operand);
+        HandOver(side, evt);
         // 分配触发静态构造时，它执行的代码可能改写内存：之后读到的不是分配之前的内容，不能写成 newobj 的实参。
         if (evt.Barrier || evt.Kind == EventKind.Allocate && evt.Identity is DefinitionRef allocated && Initializes(allocated) && !side.Initialized.Contains(allocated)) Barrier(side);
+        Settle(side, evt);
         side.Events++;
         if (evt.Kind == EventKind.ClassInit) side.Initialized = side.Initialized.Add((DefinitionRef)evt.Identity);
         if (evt.Creates && result is not null)

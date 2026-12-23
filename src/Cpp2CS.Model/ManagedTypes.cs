@@ -107,6 +107,13 @@ public sealed partial class ManagedTypes
         _ => InstanceFields(type).SelectMany(Addresses),
     };
 
+    /// <summary>
+    /// 值里能放托管引用（ref）：它自己是 ref，或是 ref struct（实例字段沿值类型递归里有 ref 或 ByReference&lt;T&gt;）。
+    /// CLR 不允许其他类型的值、也不允许堆上的对象存放 ref。
+    /// </summary>
+    public static bool HoldsReference(TypeRef type) =>
+        type is ByRefRef or DefinitionRef { Definition.FullName: "System.ByReference" or "System.TypedReference" } || InstanceFields(type).Any(HoldsReference);
+
     private static TypeRef? Pointee(TypeRef type) => IsVoid(type) || type is GenericParameterRef || SharedTypes.IsVariableSized(type) ? null : type;
 
     /// <summary>outer 的值里有一部分是 inner：就是它，或实例字段（沿值类型递归）里有。</summary>

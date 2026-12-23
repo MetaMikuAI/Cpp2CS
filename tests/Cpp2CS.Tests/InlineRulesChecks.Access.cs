@@ -82,10 +82,24 @@ internal static partial class InlineRulesChecks
     {
         Access_AnotherInstanceOfTheReceiver(check);
         Access_GetterDeclaresBaseType(check);
+        Access_ReferenceEndsWithTheCall(check);
         Access_TypeConstructedAtStartup(check);
+        Access_ReceiverWithoutStorage(check);
+        Access_ConstructorWithoutStorage(check);
+        Access_WholeStructArgument(check);
         Access_BoxedBaseCall(check);
         Access_NestedMergeKeepsInterface(check);
         Access_InternalCallNames(check);
+        Access_FlagPassedBefore(check);
+        Access_WrittenBeforeBinding(check);
+        Access_StorageAfterBinding(check);
+        Access_LoopCondition(check);
+        Access_ReceiverNeverMentioned(check);
+        Access_StructInsideArgument(check);
+        Access_ReferenceToExistingLocal(check);
+        Access_ReferenceOnlyRead(check);
+        Access_ComparedStorage(check);
+        Access_ConstructorIntoStaticField(check);
     }
 
     /// <summary>引用类型实参共享代码：在 Slot&lt;string&gt; 上折回时不能选 Slot&lt;Item&gt; 的方法。</summary>
@@ -130,6 +144,33 @@ internal static partial class InlineRulesChecks
         check.True(Folded(narrow) is { } kept && kept.Target.Type.Equals(Env.Ref(hidden)), "访问权限：使用处要求派生类时保持原样");
     }
 
+    /// <summary>ref 实参只在调用期间有效：返回之后别的调用改不到这个局部。被调方能留下引用时除外。</summary>
+    private static void Access_ReferenceEndsWithTheCall(Assertions check)
+    {
+        foreach (var (name, result, passed, second, expected) in new (string, Func<Lab, TypeRef>, Func<TypeRef, TypeRef>, Func<Lab, TypeRef>, bool)[]
+        {
+            ("被调方返回之后不再持有它", f => f.E.Void, t => new ByRefRef(t), f => f.E.Int32, true),
+            ("被调方返回一个引用，可能就是它", f => new ByRefRef(f.E.Int32), t => new ByRefRef(t), f => f.E.Int32, false),
+            ("传的是指针，被调方可以留下", f => f.E.Void, t => new PointerRef(t), f => f.E.Int32, false),
+            ("被调方可以把它写进另一个实参", f => f.E.Void, t => new ByRefRef(t), f => new ByRefRef(Env.Ref(f.Open("Slice", ("start", new ByRefRef(f.E.Int32))).Type)), false),
+        })
+        {
+            var f = new Lab();
+            var (info, fields) = f.Open("Info", ("status", f.Object), ("percent", f.E.Int32));
+            var type = Env.Ref(info);
+            var value = second(f);
+            var fill = f.Hidden(info, "Fill", result(f), ("s", passed(type)), ("v", value));
+            var create = f.Method(info, "Create", type, ("v", value));
+            var show = f.Method(f.Pool, "Show", f.E.Void, ("s", type));
+            var caller = f.Caller(f.E.Void, ("v", value));
+            var (made, own) = (f.Local(1, type), f.Local(5, type));
+            LocalValue? Dropped(int id) => ManagedTypes.IsVoid(result(f)) ? null : f.Local(id, result(f));
+            var folded = f.Fold(caller, f.One(caller, f.Let(0xf, made, new ComposedValue(type, [])), f.Secret(0x10, fill, Dropped(9), null, new AddressValue(made), f.Arg(0, value)), f.Call(0x11, f.Look, null, null), f.Call(0x12, show, null, null, made), new ManagedReturn(0x13, null)),
+                (create, f.One(create, f.Let(0, own, new ComposedValue(type, [])), f.Call(1, fill, Dropped(6), null, new AddressValue(own), f.Arg(0, value)), new ManagedReturn(2, own))));
+            check.Equal(expected, Lab.Found(folded, create) is not null, $"访问权限：经 ref 写成的局部隔着别的调用才用，{name}");
+        }
+    }
+
     /// <summary>启动时提前构造的类型没有初始化检查：折回它的实例方法不要求调用方有这次初始化。</summary>
     private static void Access_TypeConstructedAtStartup(Assertions check)
     {
@@ -154,6 +195,74 @@ internal static partial class InlineRulesChecks
             check.Equal(eager, Lab.Found(f.Fold(caller, f.One(caller, f.Secret(0x10, secret, null, null, f.Int(3)), new ManagedReturn(0x11, null)),
                 (fixedOne, f.One(fixedOne, f.Call(1, secret, null, null, f.Int(3)), new ManagedReturn(2, null)))), fixedOne) is not null, $"访问权限：静态方法，类型{(eager ? "在启动时构造" : "要先初始化")}");
             check.Equal(!eager, ClassInitialization.TriggersOnStaticField(turn), "访问权限：启动时构造的类型，读静态字段不触发初始化");
+        }
+    }
+
+    /// <summary>(a * b).Length()：值类型的接收者整个在寄存器里，没有地址可绑，先存进新局部。</summary>
+    private static void Access_ReceiverWithoutStorage(Assertions check)
+    {
+        foreach (var whole in new[] { true, false })
+        {
+            var f = new Lab();
+            var (pair, fields) = f.Open("Pair", ("x", f.E.Int32), ("y", f.E.Int32));
+            var type = Env.Ref(pair);
+            var secret = f.Hidden(pair, "Core", f.E.Void, ("x", f.E.Int32), ("y", f.E.Int32));
+            var show = f.Instance(pair, "Show", f.E.Void);
+            ManagedValue Part(int i) => f.Field(new ArgumentValue(-1, new ByRefRef(type), 64), fields[i]);
+            var caller = f.Caller(f.E.Void, ("a", f.E.Int32), ("b", f.E.Int32));
+            ManagedValue Sum(int i) => new BinaryValue(BinOp.Add, f.Arg(i, f.E.Int32), f.Int(5), f.E.Int32, 32);
+            var result = f.Fold(caller, f.One(caller, f.Secret(0x10, secret, null, null, Sum(0), Sum(whole ? 1 : 0)), new ManagedReturn(0x11, null)),
+                (show, f.One(show, f.Call(1, secret, null, null, Part(0), Part(whole ? 1 : 0)), new ManagedReturn(2, null))));
+            var made = result.Body.Blocks.SelectMany(b => b.Statements).OfType<ManagedAssignment>().SingleOrDefault(a => a.Value is ComposedValue);
+            check.Equal(whole, Lab.Found(result, show)?.Invocation.Receiver is AddressValue { Target: LocalValue held } && held.Variable.Equals(made?.Target.Variable),
+                whole ? "访问权限：没有存储的接收者先写进新局部" : "访问权限：接收者有一个字段看不出是什么时不折回");
+        }
+    }
+
+    /// <summary>带检查的结构体构造内联之后只剩检查与拼出来的值：没有接收者的位置，写成 new S(...)。</summary>
+    private static void Access_ConstructorWithoutStorage(Assertions check)
+    {
+        foreach (var same in new[] { true, false })
+        {
+            var f = new Lab();
+            var (rule, fields) = f.Struct("Rule", ("month", f.E.Int32), ("day", f.E.Int32));
+            var type = Env.Ref(rule);
+            var validate = f.Hidden(rule, "Validate", f.E.Void, ("month", f.E.Int32));
+            var constructor = f.E.AddMethod(rule, ".ctor", MethodAttributes.Public | MethodAttributes.RTSpecialName, f.E.Void, ("month", f.E.Int32), ("day", f.E.Int32));
+            ManagedValue Part(int i) => f.Field(new ArgumentValue(-1, new ByRefRef(type), 64), fields[i]);
+            var template = f.One(constructor, f.Call(1, validate, null, null, f.Arg(0, f.E.Int32)), new ManagedStore(2, Part(0), f.Arg(0, f.E.Int32)), new ManagedStore(3, Part(1), f.Arg(1, f.E.Int32)), new ManagedReturn(4, null));
+            var caller = f.Caller(type, ("m", f.E.Int32), ("d", f.E.Int32));
+            // 反例：检查的是另一个值。
+            var composed = new ComposedValue(type, [([Env.Ref(fields[0])], f.Arg(0, f.E.Int32)), ([Env.Ref(fields[1])], f.Arg(1, f.E.Int32))]) { Pending = new PendingAccess(0x11, "内存 字段不可直接写入", true) };
+            var result = f.Fold(caller, f.One(caller, f.Secret(0x10, validate, null, null, f.Arg(same ? 0 : 1, f.E.Int32)), new ManagedReturn(0x11, composed)), (constructor, template));
+            var made = result.Body.Blocks.SelectMany(b => b.Statements).OfType<ManagedAssignment>().Select(a => a.Value).OfType<NewObjectValue>().SingleOrDefault();
+            check.Equal(same, made is { Transparent: true, Arguments: [ArgumentValue { Index: 0 }, ArgumentValue { Index: 1 }] } && result.Holes.Count == 0,
+                same ? "访问权限：检查与拼出来的值合成一次构造" : "访问权限：检查的不是写进去的那个值时不折回");
+        }
+    }
+
+    /// <summary>按值传的结构体只用到一个字段：其余字段取自调用方拿着的同一个整体值。</summary>
+    private static void Access_WholeStructArgument(Assertions check)
+    {
+        foreach (var (held, twins) in new[] { (true, 0), (false, 0), (false, 1), (false, 2) })
+        {
+            var f = new Lab();
+            var (point, fields) = f.Open("Point", ("x", f.E.Int32), ("y", f.E.Int32));
+            var type = Env.Ref(point);
+            var card = f.Class("Card");
+            var rect = f.E.AddField(card, "rect", FieldAttributes.Private, f.Object);
+            var place = f.Method(f.Pool, "Place", f.E.Void, ("r", f.Object), ("x", f.E.Int32));
+            var move = f.Instance(card, "Move", f.E.Void, ("p", type));
+            var self = new ArgumentValue(-1, Env.Ref(card), 64);
+            var caller = f.Caller(f.E.Void, ("c", Env.Ref(card)), ("p", held ? type : f.E.Int32));
+            ManagedValue x = held ? f.Field(f.Arg(1, type), fields[0]) : f.Arg(1, f.E.Int32);
+            // 调用方另外拼过的结构体值，模板用到的字段都对得上。
+            ManagedStatement[] other = [.. Enumerable.Range(2, twins).Select(i => f.Let(0x10, f.Local(i, type), new ComposedValue(type, [([Env.Ref(fields[0])], x), ([Env.Ref(fields[1])], f.Int(i))])))];
+            ManagedStatement[] later = [.. Enumerable.Range(2, twins).Select(i => f.Call(0x12, place, null, null, f.Null(f.Object), f.Field(f.Local(i, type), fields[1])))];
+            var result = f.Fold(caller, f.One(caller, [f.Let(0xf, f.Local(1, f.Object), f.Field(f.Arg(0, Env.Ref(card)), rect, 0xf)), .. other, f.Call(0x11, place, null, null, f.Local(1, f.Object), x), .. later, new ManagedReturn(0x13, null)]),
+                (move, f.One(move, f.Let(1, f.Local(5, f.Object), f.Field(self, rect)), f.Call(2, place, null, null, f.Local(5, f.Object), f.Field(f.Arg(0, type), fields[0])), new ManagedReturn(3, null))));
+            if (twins > 0) check.Equal(twins == 1, Lab.Found(result, move)?.Invocation.Arguments is [LocalValue or ComposedValue], twins == 1 ? "访问权限：结构体实参取调用方拼好的值" : "访问权限：两个结构体值都对得上，分不出传的是哪一个");
+            else check.Equal(held, Lab.Found(result, move)?.Invocation.Arguments is [ArgumentValue { Index: 1 }], held ? "访问权限：结构体实参取调用方的整个值" : "访问权限：调用方只有一个字段的值时不折回");
         }
     }
 
@@ -239,6 +348,78 @@ internal static partial class InlineRulesChecks
 
     private static ManagedCall Inlined(ManagedCall call) => call with { Inlined = true };
 
+    /// <summary>写入时位置还用形参表示，之后形参绑定到调用方的对象：读这个对象的字段读到的就是写进去的内容。</summary>
+    private static void Access_StorageAfterBinding(Assertions check)
+    {
+        var f = new Lab();
+        var depth = f.E.AddField(f.Class("Gate"), "depth", FieldAttributes.Private, f.E.Int32);
+        var terms = new TermTable(f.E.Types);
+        var solver = new Solver(terms, f.E.Types);
+        var interpreter = new Interpreter(f.E.Types, solver, new InlineEvidence(f.E.Types, Env.Ref(f.Caller(f.E.Void)), _ => null));
+        var (formal, argument, other) = (terms.Atom(AtomKind.Formal, 0, 64), terms.Atom(AtomKind.Argument, 0, 64), terms.Atom(AtomKind.Argument, 1, 64));
+        var path = terms.Path([Env.Ref(depth)]);
+        var side = new SideState { Frames = [] };
+        interpreter.Write(side, terms.FieldRoot(formal, path), terms.Constant(7, 32), f.E.Int32);
+        Term? Read(Term owner) => interpreter.ReadValue(side, terms.FieldRoot(owner, path), f.E.Int32, false);
+        check.True(Read(argument) is null, "存储：形参没有绑定，可能写的是这个对象，内容说不清");
+        check.True(solver.Unify(formal, argument) && Read(argument) is { IsConstant: true, Bits: 7 }, "存储：形参绑定之后，写过的就是这个对象的字段");
+        check.True(Read(other) is null, "存储：另一个对象可能与它是同一个，内容说不清");
+    }
+
+    /// <summary>减到零为止：模板写过计数再读回来，读写之间才由判断定下是哪个对象。写的与读的是同一处。</summary>
+    private static void Access_WrittenBeforeBinding(Assertions check)
+    {
+        foreach (var other in new[] { false, true })
+        {
+            var f = new Lab();
+            var gate = f.Class("Gate");
+            var type = Env.Ref(gate);
+            var (depth, armed) = (f.E.AddField(gate, "depth", FieldAttributes.Private, f.E.Int32), f.E.AddField(gate, "armed", FieldAttributes.Public, f.E.Bool));
+            var leave = f.Method(gate, "Leave", f.E.Void, ("g", type));
+            ManagedValue Less(ManagedValue value) => new BinaryValue(BinOp.Add, value, f.Int(-1), f.E.Int32, 32);
+            var owner = f.Arg(0, type);
+            var (before, after) = (f.Local(1, f.E.Int32), f.Local(2, f.E.Int32));
+            var template = f.Blocks(leave,
+                (1, [f.Let(1, before, f.Field(owner, depth)), new ManagedStore(2, f.Field(owner, depth), Less(before)), new ManagedBranch(3, f.Equal(f.Field(owner, armed), new ConstantValue(0, f.E.Bool, 8)), Lab.To(8), Lab.To(4))]),
+                (4, [f.Let(4, after, f.Field(owner, depth)), new ManagedBranch(5, f.Equal(after, f.Int(0), Cond.Slt), Lab.To(6), Lab.To(8))]),
+                (6, [new ManagedStore(6, f.Field(owner, depth), f.Int(0)), new ManagedJump(7, Lab.To(8))]),
+                (8, [new ManagedReturn(8, null)]));
+            var caller = f.Caller(f.E.Void, ("a", type), ("b", type));
+            var (held, second) = (f.Arg(0, type), f.Arg(other ? 1 : 0, type));
+            var result = f.Fold(caller, f.Blocks(caller,
+                (0x10, [f.Let(0x11, before, f.Field(held, depth, 0x11)), new ManagedStore(0x12, f.Field(held, depth, 0x12, true), Less(before)),
+                    new ManagedBranch(0x13, f.Equal(f.Field(held, armed), new ConstantValue(0, f.E.Bool, 8)), Lab.To(0x18), Lab.To(0x14))]),
+                (0x14, [new ManagedBranch(0x14, f.Equal(Less(before), f.Int(0), Cond.Slt), Lab.To(0x16), Lab.To(0x18))]),
+                (0x16, [new ManagedStore(0x16, f.Field(second, depth, 0x16, true), f.Int(0)), new ManagedJump(0x17, Lab.To(0x18))]),
+                (0x18, [new ManagedReturn(0x18, null)])), (leave, template));
+            check.Equal(!other, Lab.Found(result, leave) is not null, other ? "访问权限：清零的是另一个对象" : "访问权限：写过的位置在绑定之后仍认得是同一处");
+        }
+    }
+
+    /// <summary>lock 的标志：前一个 lock 已经把它的地址传出过，这一次清零之后，传出过的地址不影响它。被调方能把地址留下时除外。</summary>
+    private static void Access_FlagPassedBefore(Assertions check)
+    {
+        foreach (var (kept, cleared) in new[] { (false, true), (true, true), (false, false) })
+        {
+            var f = new Lab();
+            var reference = new ByRefRef(f.E.Bool);
+            var core = f.Hidden(f.Pool, "TakeCore", f.E.Void, ("taken", reference));
+            var take = f.Method(f.Pool, "Take", f.E.Void, ("taken", reference));
+            var first = f.Method(f.Pool, "First", kept ? new PointerRef(f.E.Bool) : f.E.Void, ("taken", reference));
+            var flag = new ArgumentValue(0, reference, 64);
+            var template = f.Blocks(take,
+                (1, [new ManagedBranch(1, f.Equal(new IndirectValue(flag, f.E.Bool, 8), new ConstantValue(0, f.E.Bool, 8), Cond.Ne), Lab.To(4), Lab.To(2))]),
+                (2, [f.Call(2, core, null, null, flag), new ManagedReturn(3, null)]),
+                (4, [f.Call(4, f.Look, null, null), new ManagedReturn(5, null)]));
+            var caller = f.Caller(f.E.Void);
+            var taken = f.Local(1, f.E.Bool);
+            var result = f.Fold(caller, f.Blocks(caller,
+                (0x10, [f.Let(0x10, taken, new ConstantValue(0, f.E.Bool, 8)), f.Call(0x11, first, null, null, new AddressValue(taken)), .. cleared ? new ManagedStatement[] { f.Let(0x12, taken, new ConstantValue(0, f.E.Bool, 8)) } : [], f.Call(0x13, f.Look, null, null), new ManagedJump(0x14, Lab.To(0x20))]),
+                (0x20, [f.Secret(0x20, core, null, null, new AddressValue(taken)), new ManagedReturn(0x21, null)])), (take, template));
+            check.Equal(!kept && cleared, Lab.Found(result, take) is not null, !cleared ? "访问权限：前一次调用可能改过标志，没有重新清零" : kept ? "访问权限：标志的地址被留下过，清零之后仍可能被改" : "访问权限：标志的地址只在之前那次调用里有效");
+        }
+    }
+
     /// <summary>集合的 MoveNext：越界时清标志返回假，否则前进一格、置标志返回真。</summary>
     private sealed class WalkerFixture
     {
@@ -279,4 +460,163 @@ internal static partial class InlineRulesChecks
         }
     }
 
+    /// <summary>while (w.MoveNext())：被内联的正是循环头，循环里没有别的未改动的块，两侧要能在循环头汇合。</summary>
+    private static void Access_LoopCondition(Assertions check)
+    {
+        foreach (var step in new[] { 1, 2 })
+        {
+            var w = new WalkerFixture();
+            var (caller, body) = w.Loop(false, step);
+            var result = w.F.Fold(caller, body, (w.Next, w.Template));
+            check.Equal(step == 1, Lab.Found(result, w.Next) is not null, step == 1 ? "访问权限：循环条件里的调用折回" : "访问权限：循环里每次前进的格数不同时不折回");
+        }
+    }
+
+    /// <summary>方法体从不提到接收者：调用方是实例方法、能在 this 上调用时就写 this；没有 this 时看不出是谁。</summary>
+    private static void Access_ReceiverNeverMentioned(Assertions check)
+    {
+        foreach (var instance in new[] { true, false })
+        {
+            var f = new Lab();
+            var parent = f.Class("Logger");
+            var enabled = f.E.AddField(parent, "enabled", FieldAttributes.Private | FieldAttributes.Static, f.E.Bool);
+            var print = f.Instance(parent, "Print", f.E.Void, ("text", f.Object));
+            ManagedValue Enabled(ulong pending) => new StaticFieldValue(Env.Ref(enabled), f.E.Bool, 8) { Pending = pending == 0 ? null : new PendingAccess(pending, "内存 静态字段对调用方不可访问", false) };
+            ManagedBody Printed(MethodDef method, ulong at, ulong pending) => f.Blocks(method,
+                (at, [f.Let(at, f.Local(5, f.E.Bool), Enabled(pending)), new ManagedBranch(at + 1, f.Equal(f.Local(5, f.E.Bool), new ConstantValue(0, f.E.Bool, 8)), Lab.To(at + 6), Lab.To(at + 4))]),
+                (at + 4, [f.Call(at + 4, f.Use, null, null, f.Arg(0, f.Object)), new ManagedJump(at + 5, Lab.To(at + 6))]),
+                (at + 6, [new ManagedReturn(at + 6, null)]));
+            var host = f.E.AddType(f.E.App, "App", "Child", TypeAttributes.Public | TypeAttributes.Class, Env.Ref(parent));
+            var caller = instance ? f.Instance(host, "Run", f.E.Void, ("text", f.Object)) : f.Caller(f.E.Void, ("text", f.Object));
+            var found = Lab.Found(f.Fold(caller, Printed(caller, 0x10, 0x10), (print, Printed(print, 1, 0))), print);
+            check.Equal(instance, found?.Invocation.Receiver is ArgumentValue { Index: -1 }, instance ? "访问权限：不提到接收者的方法在 this 上调用" : "访问权限：没有 this 可用时不折回");
+        }
+    }
+
+    /// <summary>transition.Time.Hour：只用到按值传入的结构体里的内层结构体，接收者写成那个字段。</summary>
+    private static void Access_StructInsideArgument(Assertions check)
+    {
+        foreach (var hidden in new[] { false, true })
+        {
+            var f = new Lab();
+            var (time, data) = f.Struct("Time", ("data", f.E.Int32));
+            var (transition, parts) = hidden ? f.Struct("Transition", ("time", Env.Ref(time)), ("day", f.E.Int32)) : f.Open("Transition", ("time", Env.Ref(time)), ("day", f.E.Int32));
+            var hour = f.Instance(time, "get_Hour", f.E.Int32);
+            ManagedValue Hour(ManagedValue owner, ulong pending) => new BinaryValue(BinOp.And, f.Field(owner, data[0], pending), f.Int(31), f.E.Int32, 32);
+            var caller = f.Caller(f.E.Int32, ("t", Env.Ref(transition)));
+            var result = f.Fold(caller, f.One(caller, new ManagedReturn(0x10, Hour(f.Field(f.Arg(0, Env.Ref(transition)), parts[0], hidden ? 0x10UL : 0), 0x10))),
+                (hour, f.One(hour, new ManagedReturn(1, Hour(new ArgumentValue(-1, new ByRefRef(Env.Ref(time)), 64), 0)))));
+            check.Equal(!hidden, Lab.Found(result, hour) is not null, hidden ? "访问权限：内层结构体的字段也不可访问时不折回" : "访问权限：接收者取按值实参里的内层结构体");
+        }
+    }
+
+    /// <summary>值传递的副本被省掉，直接传调用方自己的局部的地址：这个局部此后不再用时才成立，否则被调方的改写会丢。</summary>
+    private static void Access_ReferenceToExistingLocal(Assertions check)
+    {
+        foreach (var used in new[] { false, true })
+        {
+            var f = new Lab();
+            var (ray, fields) = f.Open("Ray", ("x", f.E.Int32), ("y", f.E.Int32));
+            var type = Env.Ref(ray);
+            var core = f.Hidden(f.Pool, "CastCore", f.E.Int32, ("r", new ByRefRef(type)));
+            var cast = f.Method(f.Pool, "Cast", f.E.Int32, ("r", type));
+            var make = f.Method(f.Pool, "Make", type);
+            var show = f.Method(f.Pool, "Show", f.E.Void, ("n", f.E.Int32));
+            var caller = f.Caller(f.E.Void);
+            var (held, hit, copy) = (f.Local(1, type), f.Local(2, f.E.Int32), f.Local(5, type));
+            var result = f.Fold(caller, f.One(caller, f.Call(0x10, make, held, null), f.Call(0x11, show, null, null, f.Field(held, fields[0])), f.Secret(0x12, core, hit, null, new AddressValue(held)),
+                    f.Call(0x13, show, null, null, hit), f.Call(0x14, show, null, null, used ? f.Field(held, fields[1]) : f.Int(0)), new ManagedReturn(0x15, null)),
+                (cast, f.One(cast, f.Let(1, copy, f.Arg(0, type)), f.Call(2, core, f.Local(6, f.E.Int32), null, new AddressValue(copy)), new ManagedReturn(3, f.Local(6, f.E.Int32)))));
+            check.Equal(!used, Lab.Found(result, cast) is not null, used ? "访问权限：传过地址的局部之后还要用时不折回" : "访问权限：直接传自己局部的地址，等同于按值传递");
+        }
+    }
+
+    /// <summary>
+    /// 复核直接比较两份方法体：传给被调方的单元内容要相同，被调方写过的单元、改写过的区域还要读的局部，在汇合处也要相同。
+    /// </summary>
+    private static void Access_ComparedStorage(Assertions check)
+    {
+        var f = new Lab();
+        var (fill, show) = (f.Method(f.Pool, "Fill", f.E.Void, ("n", new ByRefRef(f.E.Int32))), f.Method(f.Pool, "Show", f.E.Void, ("n", f.E.Int32)));
+        var caller = f.Caller(f.E.Void);
+        var (x, y, w) = (f.Local(1, f.E.Int32), f.Local(2, f.E.Int32), f.Local(3, f.E.Int32));
+        // 0x10 是改写过的块；0x20 两边是同一个块对象，在这里汇合。
+        bool Same(ManagedStatement[] before, ManagedStatement[] after, params ManagedStatement[] rest)
+        {
+            var shared = new ManagedBlock(0x20, rest is [.., ManagedJump] ? rest : [.. rest, new ManagedReturn(0x2f, null)]);
+            var terms = new TermTable(f.E.Types);
+            var interpreter = new Interpreter(f.E.Types, new Solver(terms, f.E.Types), new InlineEvidence(f.E.Types, Env.Ref(caller), _ => null));
+            // 局部在入口的内容两边相同，不论它在哪一份里取过地址。
+            SideState Side(ManagedStatement[] statements)
+            {
+                var program = Cpp2CS.Recovery.Inlining.Program.Compile(new(Env.Ref(caller), [new ManagedBlock(0x10, statements), shared]), f.E.Types);
+                return new SideState
+                {
+                    Frames = [new Frame { Program = program, Id = 0, Unit = program.BlockUnits[program.Entry], Op = 0, Arguments = [terms.Zero64], Temps = new Term[Math.Max(1, program.Temps)] }],
+                    Entry = local => terms.Read(0, terms.CellRoot(0, local.Variable, FieldPath.Empty), 32, false), Unchanged = new HashSet<ulong> { 0x20 },
+                };
+            }
+            var path = new JointPath { A = Side(before), B = Side(after) };
+            return new Joint(interpreter, _ => null, JointMode.Validation).Run(path, true) is { Count: > 0 } outcomes && outcomes.All(o => o.Success);
+        }
+        ManagedCall Fill(LocalValue local) => f.Call(0x11, fill, null, null, new AddressValue(local));
+        var next = new ManagedJump(0x1f, Lab.To(0x20));
+        check.True(Same([Fill(x), next], [f.Let(0x10, y, x), Fill(y), next]), "复核：换一个局部传出去，先抄好内容");
+        check.True(!Same([Fill(x), next], [Fill(y), next]), "复核：换一个局部传出去，里面的内容不同");
+        var later = f.Call(0x21, show, null, null, x);
+        check.True(Same([Fill(x), next], [f.Let(0x10, y, x), Fill(y), f.Let(0x12, x, y), next], later), "复核：被调方写过的内容写回了之后要用的局部");
+        check.True(!Same([Fill(x), next], [f.Let(0x10, y, x), Fill(y), next], later), "复核：被调方写过的内容没有写回之后要用的局部");
+        // 汇合之后又走回改写过的块：原来不再读 w，改写之后还要读它。
+        var back = new ManagedJump(0x22, Lab.To(0x10));
+        ManagedStatement[] Turn(int content, bool reads) => [.. reads ? new ManagedStatement[] { f.Let(0x10, y, w) } : [], f.Let(0x11, w, f.Int(content)), next];
+        check.True(Same(Turn(1, false), Turn(1, true), back), "复核：改写过的块还要读的局部内容相同");
+        check.True(!Same(Turn(1, false), Turn(2, true), back), "复核：改写过的块还要读的局部内容不同");
+    }
+
+    /// <summary>被调方只读接收者时，传字段的地址和传读进局部的副本一样；会改写它时不一样。</summary>
+    private static void Access_ReferenceOnlyRead(Assertions check)
+    {
+        foreach (var writes in new[] { false, true })
+        {
+            var f = new Lab();
+            var (number, inside) = f.Struct("Number", ("n", f.E.Int32));
+            var numberRef = Env.Ref(number);
+            var (id, parts) = f.Struct("Id", ("first", numberRef));
+            var type = Env.Ref(id);
+            var hash = f.Instance(number, "Hash", f.E.Int32);
+            var whole = f.Instance(id, "Hash", f.E.Int32);
+            ManagedValue Self(DefinitionRef owner) => new ArgumentValue(-1, new ByRefRef(owner), 64);
+            var caller = f.Caller(f.E.Int32, ("i", new ByRefRef(type)));
+            var (copy, own) = (f.Local(1, numberRef), f.Local(5, f.E.Int32));
+            ManagedStatement[] write = writes ? [new ManagedStore(2, f.Field(Self(numberRef), inside[0]), f.Int(7))] : [];
+            var result = f.Fold(caller, f.One(caller, f.Let(0x10, copy, f.Field(f.Arg(0, new ByRefRef(type)), parts[0], 0x10)), f.Call(0x11, hash, f.Local(2, f.E.Int32), new AddressValue(copy)), new ManagedReturn(0x12, f.Local(2, f.E.Int32))),
+                (hash, f.One(hash, [f.Let(1, own, f.Field(Self(numberRef), inside[0])), .. write, new ManagedReturn(3, own)])),
+                (whole, f.One(whole, f.Call(1, hash, own, new AddressValue(f.Field(Self(type), parts[0]))), new ManagedReturn(2, own))));
+            check.Equal(!writes, Lab.Found(result, whole) is not null, writes ? "访问权限：被调方改写接收者时，改的是哪一份有区别" : "访问权限：被调方只读接收者时，字段与它的副本一样");
+        }
+    }
+
+    /// <summary>Pool.Last = new S(4)：构造的值经属性存进私有的静态字段，接收者看起来就是那个字段，而它的地址对调用方不可访问。</summary>
+    private static void Access_ConstructorIntoStaticField(Assertions check)
+    {
+        foreach (var same in new[] { true, false })
+        {
+            var f = new Lab();
+            var (date, fields) = f.Struct("Date", ("ticks", f.E.Int32));
+            var type = Env.Ref(date);
+            var count = f.Hidden(date, "Count", f.E.Int32, ("y", f.E.Int32));
+            var constructor = f.E.AddMethod(date, ".ctor", MethodAttributes.Public | MethodAttributes.RTSpecialName, f.E.Void, ("y", f.E.Int32));
+            var own = f.Local(5, f.E.Int32);
+            var template = f.One(constructor, f.Call(1, count, own, null, f.Arg(0, f.E.Int32)), new ManagedStore(2, f.Field(new ArgumentValue(-1, new ByRefRef(type), 64), fields[0]), own), new ManagedReturn(3, null));
+            var place = f.E.AddField(f.Pool, "last", FieldAttributes.Private | FieldAttributes.Static, type);
+            var setter = f.Method(f.Pool, "set_Last", f.E.Void, ("value", type));
+            var caller = f.Caller(f.E.Void);
+            var held = f.Local(1, f.E.Int32);
+            var value = new ComposedValue(type, [([Env.Ref(fields[0])], same ? held : f.Int(9))]) { Pending = new PendingAccess(0x11, "内存 字段不可直接写入", true) };
+            var result = f.Fold(caller, f.One(caller, f.Secret(0x10, count, held, null, f.Int(4)), new ManagedStore(0x11, new StaticFieldValue(Env.Ref(place), type, 0) { Pending = new PendingAccess(0x11, "内存 静态字段对调用方不可访问", true) }, value), new ManagedReturn(0x12, null)),
+                (constructor, template), (setter, f.One(setter, new ManagedStore(1, new StaticFieldValue(Env.Ref(place), type, 0), f.Arg(0, type)), new ManagedReturn(2, null))));
+            var made = result.Body.Blocks.SelectMany(b => b.Statements).OfType<ManagedAssignment>().Select(a => a.Value).OfType<NewObjectValue>().SingleOrDefault();
+            check.Equal(same, result.Holes.Count == 0 && made is { Arguments: [ConstantValue { Bits: 4 }] }, same ? "访问权限：构造的值存进静态字段，先构造再赋值" : "访问权限：存进去的不是构造出来的值时不折回");
+        }
+    }
 }

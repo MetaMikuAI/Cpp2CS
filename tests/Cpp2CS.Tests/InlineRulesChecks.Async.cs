@@ -600,7 +600,7 @@ internal static partial class InlineRulesChecks
             var helper = e.AddType(e.Core, "Core", "Helper", TypeAttributes.Public | TypeAttributes.Class);
             var secret = e.AddMethod(helper, "Secret", MethodAttributes.Private | MethodAttributes.Static, e.Void, ("t", new ByRefRef(tokenRef)));
             var ready = e.AddMethod(helper, "Ready", MethodAttributes.Public | MethodAttributes.Static, e.Bool);
-            var save = e.AddMethod(helper, "Save", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("t", new ByRefRef(tokenRef)));
+            var save = e.AddMethod(helper, "Save", MethodAttributes.Public | MethodAttributes.Static, new PointerRef(tokenRef), ("t", new ByRefRef(tokenRef)));
             var use = e.AddMethod(helper, "Use", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("t", new ByRefRef(tokenRef)));
             var caller = e.AddMethod(e.AddType(e.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class), "Run", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("a", innerRef), ("b", innerRef));
             var (local, flag, seen) = (Env.Local(1, tokenRef), Env.Local(2, e.Bool), Env.Local(3, tokenRef));
@@ -671,7 +671,7 @@ internal static partial class InlineRulesChecks
             (string, TypeRef)[] parameters = twice ? [("a", reference), ("b", reference)] : [("a", reference)];
             var secret = e.AddMethod(helper, "Secret", MethodAttributes.Private | MethodAttributes.Static, e.Void, parameters);
             var ready = e.AddMethod(helper, "Ready", MethodAttributes.Public | MethodAttributes.Static, e.Void);
-            var save = e.AddMethod(helper, "Save", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("a", reference));
+            var save = e.AddMethod(helper, "Save", MethodAttributes.Public | MethodAttributes.Static, new PointerRef(e.Void), ("a", reference));
             var use = e.AddMethod(helper, "Use", MethodAttributes.Public | MethodAttributes.Static, e.Void, parameters);
             var caller = e.AddMethod(e.AddType(e.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class), "Run", MethodAttributes.Public | MethodAttributes.Static, e.Int32, ("n", e.Int32));
             var local = Env.Local(1, e.Int32);
@@ -709,7 +709,7 @@ internal static partial class InlineRulesChecks
         // 处理块可达的每个程序点都知道 try 里可能交出过哪些地址，包括块中间和与正常路径合流之后；之后才交出的不算。
         var env = CreateEnv();
         var run = env.AddMethod(env.AddType(env.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class), "Run", MethodAttributes.Public | MethodAttributes.Static, env.Void);
-        var keep = env.AddMethod(run.Owner, "Keep", MethodAttributes.Public | MethodAttributes.Static, env.Void, ("a", new ByRefRef(env.Int32)));
+        var keep = env.AddMethod(run.Owner, "Keep", MethodAttributes.Public | MethodAttributes.Static, new PointerRef(env.Int32), ("a", new ByRefRef(env.Int32)));
         ManagedStatement Hand(ulong at, int local) => new ManagedCall(at, new ManagedInvocation(Env.Ref(keep), null, [new AddressValue(Env.Local(local, env.Int32))], false), null);
         ManagedStatement To(ulong target) => new ManagedJump(target, new(target, []));
         foreach (var (handler, merge) in new (ulong, ulong)[] { (0x20, 0x30), (0x30, 0x20) })

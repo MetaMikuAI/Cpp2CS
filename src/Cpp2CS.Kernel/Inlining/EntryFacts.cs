@@ -23,14 +23,13 @@ internal sealed class EntryFacts
         /// <summary>事实已作废，或程序点不可达：之前交出过哪些局部的地址不全在 Escaped 里。</summary>
         public bool Detached { get; set; }
         public HashSet<int> EscapedArgs { get; init; } = [];
-        public HashSet<Variable> ReadCells { get; init; } = [];
         public HashSet<DefinitionRef> Initialized { get; init; } = new(InstantiationComparer.Instance);
         public State Copy() => new()
         {
             Vars = new(Vars), Known = new(Known), Literals = new(Literals),
             NonNull = [.. NonNull], NonNullArgs = [.. NonNullArgs],
             Detached = Detached, Escaped = [.. Escaped], EscapedArgs = [.. EscapedArgs],
-            ReadCells = [.. ReadCells], Initialized = new(Initialized, InstantiationComparer.Instance),
+            Initialized = new(Initialized, InstantiationComparer.Instance),
         };
 
         /// <summary>去掉由分支条件和检查得来的事实；交出过的地址、已做过的类初始化不是推测，照旧。</summary>
@@ -79,9 +78,6 @@ internal sealed class EntryFacts
             changed |= EscapedArgs.Count != escapedArgsBefore;
             changed |= NonNull.RemoveWhere(Escaped.Contains) > 0;
             changed |= NonNullArgs.RemoveWhere(EscapedArgs.Contains) > 0;
-            var readBefore = ReadCells.Count;
-            ReadCells.UnionWith(other.ReadCells);
-            changed |= ReadCells.Count != readBefore;
             changed |= Initialized.RemoveWhere(t => !other.Initialized.Contains(t)) > 0;
             return changed;
         }
@@ -90,15 +86,24 @@ internal sealed class EntryFacts
     private readonly Program program;
     private readonly Func<ManagedCall, bool>? readOnly;
     private readonly Dictionary<ulong, State> entries = [];
+    /// <summary>取过地址或被改写过的实参：它们的内容会变，其余按值传递的结构体实参在整个方法中不变。</summary>
+    private readonly HashSet<int> changing = [];
 
     /// <summary>不动点迭代处理的块数（诊断）。</summary>
     public int Visits { get; }
 
+    /// <param name="readOnly">折回的调用只读，不改变内存。</param>
     public EntryFacts(Program program, Func<ManagedCall, bool>? readOnly = null)
     {
         this.program = program;
         this.readOnly = readOnly;
         var body = program.Body;
+        foreach (var statement in body.Blocks.SelectMany(b => b.Statements))
+        {
+            var values = ManagedValues.Of(statement).Concat(ManagedValues.CopiedValues(statement)).SelectMany(ManagedValues.Walk).OfType<AddressValue>().Select(a => a.Target);
+            foreach (var target in statement is ManagedStore store ? values.Append(store.Target) : values)
+                if (RootArg(target) is { } argument) changing.Add(argument.Index);
+        }
         var handlers = body.Regions.Select(r => r.HandlerEntry).Where(program.Blocks.ContainsKey).ToHashSet();
         var roots = new List<ulong> { body.Blocks[0].Address };
         roots.AddRange(handlers.Where(h => h != body.Blocks[0].Address));
@@ -266,6 +271,7 @@ internal sealed class EntryFacts
     private bool LocalRooted(ManagedValue value) => value switch
     {
         LocalValue local => !program.AddressTaken.Contains(local.Variable) && local.Type is not (ByRefRef or PointerRef) && !ManagedTypes.IsReferenceType(local.Type),
+        ArgumentValue argument => !changing.Contains(argument.Index) && argument.Type is not (ByRefRef or PointerRef) && !ManagedTypes.IsReferenceType(argument.Type),
         FieldValue f => !ManagedTypes.IsReferenceType(f.Receiver.Type) && f.Receiver.Type is not (ByRefRef or PointerRef) && LocalRooted(f.Receiver),
         _ => false,
     };
@@ -337,10 +343,22 @@ internal sealed class EntryFacts
         }
     }
 
-    private void NoteReadCells(ManagedValue value, State facts)
+    /// <summary>
+    /// 交给调用的地址：局部可能被改写。按 ref 传给留不下引用的方法时，调用返回之后就没有别处能碰到它，此后的赋值与判断照常成立；其余的地址算逃逸。
+    /// </summary>
+    private void HandOver(ManagedInvocation invocation, State facts)
     {
-        foreach (var local in ManagedValues.Walk(value).OfType<LocalValue>())
-            if (program.Cells.Contains(local.Variable)) facts.ReadCells.Add(local.Variable);
+        var (method, kept) = (invocation.Method, Interpreter.Retains(invocation.Method));
+        void Pass(ManagedValue operand, TypeRef? declared)
+        {
+            if (kept || declared is not ByRefRef || operand is not AddressValue { Target: var target }) EscapeAddresses(operand, facts);
+            else if (RootLocal(target) is { } local) Redefine(facts, local.Variable);
+            else if (RootArg(target) is { } argument) facts.NonNullArgs.Remove(argument.Index);
+            else EscapeAddresses(target, facts);
+        }
+        if (invocation.Receiver is { } receiver) Pass(receiver, method.Method.Owner.IsValueType ? new ByRefRef(method.DeclaringType) : null);
+        for (var i = 0; i < invocation.Arguments.Count; i++)
+            Pass(invocation.Arguments[i], i < method.Method.Parameters.Count ? method.Concrete(method.Method.Parameters[i].Type) : null);
     }
 
     private static bool IsKnownNonNull(ManagedValue value, State facts) => value switch
@@ -401,7 +419,6 @@ internal sealed class EntryFacts
             case ManagedAssignment a:
                 {
                     if (HasEvent(a.Value)) Barrier(facts);
-                    NoteReadCells(a.Value, facts);
                     Dereferenced(statement, facts);
                     var variable = a.Target.Variable;
                     var value = Propagate(a.Value, facts);
@@ -425,8 +442,6 @@ internal sealed class EntryFacts
             case ManagedStore s:
                 {
                     if (HasEvent(s.Value)) Barrier(facts);
-                    NoteReadCells(s.Value, facts);
-                    if (s.Target is not LocalValue) NoteReadCells(s.Target, facts);
                     Dereferenced(statement, facts);
                     if (s.Target is ArgumentValue argTarget)
                     {
@@ -449,7 +464,7 @@ internal sealed class EntryFacts
                         }
                         break;
                     }
-                    if (s.Target is FieldValue f0 && LocalRooted(f0))
+                    if (s.Target is FieldValue f0 && RootLocal(f0) is not null && LocalRooted(f0))
                     {
                         // 结构体局部的字段：局部被改写。
                         EscapeAddresses(s.Value, facts);
@@ -467,15 +482,12 @@ internal sealed class EntryFacts
             case ManagedCall call:
                 {
                     if (!(call.Inlined && readOnly?.Invoke(call) == true)) Barrier(facts);
-                    foreach (var value in ManagedValues.Of(call.Invocation)) NoteReadCells(value, facts);
                     Dereferenced(statement, facts);
                     if (call.Result is { } result) Redefine(facts, result.Variable);
-                    // 取址交出的局部可能被改写且地址已逃逸。
-                    foreach (var value in ManagedValues.Of(call.Invocation)) EscapeAddresses(value, facts);
+                    HandOver(call.Invocation, facts);
                     break;
                 }
             default:
-                foreach (var value in ManagedValues.Of(statement)) NoteReadCells(value, facts);
                 Dereferenced(statement, facts);
                 foreach (var value in ManagedValues.Of(statement)) EscapeAddresses(value, facts);
                 break;
@@ -488,7 +500,6 @@ internal sealed class EntryFacts
         var nonNull = edge.Copies.Select(c => IsKnownNonNull(c.Value, facts)).ToArray();
         foreach (var copy in edge.Copies)
         {
-            NoteReadCells(copy.Value, facts);
             EscapeAddresses(copy.Value, facts);
             Redefine(facts, copy.Target.Variable);
         }

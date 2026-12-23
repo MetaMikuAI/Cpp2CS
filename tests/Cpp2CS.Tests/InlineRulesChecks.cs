@@ -27,7 +27,7 @@ internal static partial class InlineRulesChecks
         RuleC_InaccessibleRecomputeDoesNotFold(check);
 
         RuleD_FreshCellsBijectionFolds(check);
-        RuleD_CellReadBeforeRegionDoesNotFold(check);
+        RuleD_CellReadBeforeRegionFolds(check);
         RuleD_CellAddressLeakedElsewhereDoesNotFold(check);
 
         RuleA_EscapedLocalAndArgNeverReAddedToNonNull(check);
@@ -276,7 +276,8 @@ internal static partial class InlineRulesChecks
         var box = e.AddType(e.Core, "Core", "Box", TypeAttributes.Public | TypeAttributes.Class);
         var secret = e.AddMethod(box, "Secret", MethodAttributes.Private | MethodAttributes.Static, e.Void, ("flag", new ByRefRef(e.Bool)));
         var pub = e.AddMethod(box, "Use", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("flag", new ByRefRef(e.Bool)));
-        var mut = e.AddMethod(box, "Touch", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("flag", new ByRefRef(e.Bool)));
+        // 返回指针的方法能把收到的地址带出去；只收引用的，调用返回之后地址就没有了。
+        var mut = e.AddMethod(box, "Touch", MethodAttributes.Public | MethodAttributes.Static, new PointerRef(e.Bool), ("flag", new ByRefRef(e.Bool)));
         var callerType = e.AddType(e.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class);
         var caller = e.AddMethod(callerType, "Run", MethodAttributes.Public | MethodAttributes.Static, e.Void);
 
@@ -556,7 +557,7 @@ internal static partial class InlineRulesChecks
         check.True(FoldedTo(res, pub), "规矩丁正例：两侧新鲜未泄漏局部单元应能一一对应并折回调用");
     }
 
-    private static void RuleD_CellReadBeforeRegionDoesNotFold(Assertions check)
+    private static void RuleD_CellReadBeforeRegionFolds(Assertions check)
     {
         var (e, infoRef, valField, secret, pub, pubBody) = BuildRuleDFixture();
         var callerType = e.AddType(e.App, "App", "Caller", TypeAttributes.Public | TypeAttributes.Class);
@@ -578,14 +579,15 @@ internal static partial class InlineRulesChecks
         MethodRecoveryResult? Summary(MethodRef m) => m.Method == pub ? new(m, 0x100, pubBody, []) : null;
         var ev = new InlineEvidence(e.Types, Env.Ref(caller), Summary);
         var res = new InlineProof(e.Types, Env.Ref(caller), Summary, ev).Run(callerBody, new Dictionary<Variable, PendingConstruction>(), 10);
-        check.True(!FoldedTo(res, pub), "规矩丁反例：在这一段之前已经被读过的局部单元不得按新鲜单元改名折回");
+        check.True(FoldedTo(res, pub) && res.Body.Blocks.SelectMany(b => b.Statements).Take(3).OfType<ManagedAssignment>().Any(a => a.Target.Variable.Equals(prev.Variable)),
+            "规矩丁：局部在这一段之前读过、写过都不要紧，这一段里两侧的内容相同就能改名；之前读出的值保留");
     }
 
     private static void RuleD_CellAddressLeakedElsewhereDoesNotFold(Assertions check)
     {
         var (e, infoRef, valField, secret, pub, pubBody) = BuildRuleDFixture();
         var sinkType = e.AddType(e.App, "App", "Sink", TypeAttributes.Public | TypeAttributes.Class);
-        var sink = e.AddMethod(sinkType, "Save", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("p", new ByRefRef(infoRef)));
+        var sink = e.AddMethod(sinkType, "Save", MethodAttributes.Public | MethodAttributes.Static, new PointerRef(infoRef), ("p", new ByRefRef(infoRef)));
         var caller = e.AddMethod(sinkType, "Run", MethodAttributes.Public | MethodAttributes.Static, e.Int32, ("h", e.Int32));
         var cCell = Env.Local(1, infoRef);
         var callerBody = new ManagedBody(Env.Ref(caller), [
@@ -611,7 +613,7 @@ internal static partial class InlineRulesChecks
         var box = e.AddType(e.Core, "Core", "Box", TypeAttributes.Public | TypeAttributes.Class);
         var boxRef = Env.Ref(box);
         var field = e.AddField(box, "Val", FieldAttributes.Public, e.Int32);
-        var save = e.AddMethod(box, "Save", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("x", new ByRefRef(boxRef)));
+        var save = e.AddMethod(box, "Save", MethodAttributes.Public | MethodAttributes.Static, new PointerRef(boxRef), ("x", new ByRefRef(boxRef)));
         var barrier = e.AddMethod(box, "Barrier", MethodAttributes.Public | MethodAttributes.Static, e.Void);
         var secret = e.AddMethod(box, "Secret", MethodAttributes.Private | MethodAttributes.Static, e.Void, ("x", boxRef));
         var pub = e.AddMethod(box, "Use", MethodAttributes.Public | MethodAttributes.Static, e.Void, ("x", boxRef));

@@ -71,9 +71,13 @@ internal sealed class InlineProof
         if (programs.TryGetValue(method, out var known)) return known;
         programs[method] = null;
         if (method.Method == caller.Method) return null;
-        var source = replaced?.TryGetValue(method, out var replacement) == true ? replacement.Published : summaries(method)?.Body;
-        if (source is not { } body || body.Regions.Count > 0 || !Acyclic(body)) return null;
-        return programs[method] = Program.Compile(body, types);
+        var replacement = replaced?.GetValueOrDefault(method);
+        var summary = replacement is null ? summaries(method) : null;
+        var source = replacement is null ? summary?.Body : replacement.Published;
+        if (source is { Regions.Count: 0 } body && Acyclic(body)) return programs[method] = Program.Compile(body, types);
+        if (InlineTrace.For(caller.Method))
+            InlineTrace.Write($"  不作模板 {method}：{(source is not null ? source.Regions.Count > 0 ? "有异常处理" : "有循环" : summary?.Holes is [var hole, ..] ? hole.Reason : "没有方法体")}");
+        return null;
     }
 
     private static bool Acyclic(ManagedBody body)
@@ -97,7 +101,7 @@ internal sealed class InlineProof
 
     private LocalValue NewLocal(TypeRef type) => new(new Variable(Storage.Temp(1000 + nextLocal++), 1), type, types.ValueWidth(type));
 
-    private RegionProver Prover() => new(types, evidence, Template, NewLocal, Accessor) { ValueConstruction = ProveValueConstruction };
+    private RegionProver Prover() => new(types, evidence, Template, NewLocal, Accessor) { ValueConstruction = ProveValueConstruction, ReadOnly = semantic.IsReadOnly };
 
     // ---- 预算 ----
 
@@ -118,22 +122,24 @@ internal sealed class InlineProof
 
     private bool Spent => spent >= budget;
 
+    /// <summary>
+    /// 从一个起点试一个候选。区域要覆盖什么（anchor）和替换有没有用（useful）只由方法体决定，只针对某条语句时由 site 指明；
+    /// 所以同一方法体上换一个待证访问来试，结果相同，直接复用。
+    /// </summary>
     private RegionProver.Outcome Prove(RegionProver prover, Program program, EntryFacts facts, ulong block, int index, Candidate candidate, Func<TracePoint, bool> anchor,
-        Func<ManagedBody, bool>? useful = null)
+        Func<ManagedBody, bool>? useful = null, (ulong Block, int Index)? site = null)
     {
-        // 与锚点无关的失败在同一方法体上换锚点时复用（只省计算，不改变结果）。
+        var key = (candidate.Method, candidate.Kind, candidate.Constructed?.Variable, block, index, candidate.Exact, site);
         if (!ReferenceEquals(memoBody, program.Body)) { memo.Clear(); memoBody = program.Body; }
-        var key = (candidate.Method, candidate.Kind, candidate.Constructed?.Variable, block, index, candidate.Exact);
         if (memo.TryGetValue(key, out var known)) return known with { Steps = 0 };
         var outcome = prover.Prove(program, facts, block, index, candidate, anchor, useful);
         spent += outcome.Steps;
-        if (outcome.AnchorFree) memo[key] = outcome;
-        return outcome;
+        return memo[key] = outcome;
     }
 
     private IReadOnlyList<MethodRef> witnesses = [];
     private ManagedBody? memoBody;
-    private readonly Dictionary<(MethodRef, ReplacementKind, Variable?, ulong, int, bool), RegionProver.Outcome> memo = [];
+    private readonly Dictionary<(MethodRef, ReplacementKind, Variable?, ulong, int, bool, (ulong, int)?), RegionProver.Outcome> memo = [];
 
     // ---- 入口 ----
 
@@ -220,7 +226,7 @@ internal sealed class InlineProof
                     if (Spent) break;
                     var outcome = Prove(prover, program, facts, block, index, new Candidate(method, template, ReplacementKind.Call),
                         p => p.Block == site.Block && p.Statement == site.Index,
-                        replaced => DirectCalls(replaced).Count() < count);
+                        replaced => DirectCalls(replaced).Count() < count, (site.Block, site.Index));
                     if (outcome.Body is not { } replaced) continue;
                     if (found is { } first)
                     {
@@ -289,7 +295,7 @@ internal sealed class InlineProof
 
     // ---- 待证访问 ----
 
-    private static PendingAccess? PendingOf(ManagedValue value) => value switch
+    internal static PendingAccess? PendingOf(ManagedValue value) => value switch
     {
         FieldValue field => field.Pending,
         StaticFieldValue field => field.Pending,
@@ -483,7 +489,7 @@ internal sealed class InlineProof
     private static HashSet<Variable> Holding(ManagedBody body) => body.Blocks.SelectMany(b => b.Statements).OfType<ManagedAssignment>()
         .Where(a => PendingOf(a.Value) is not null).Select(a => a.Target.Variable).ToHashSet();
 
-    private static bool HasPending(ManagedStatement statement) =>
+    internal static bool HasPending(ManagedStatement statement) =>
         statement is ManagedCall { Pending: not null }
         || ManagedValues.Of(statement).Concat(ManagedValues.CopiedValues(statement)).SelectMany(ManagedValues.Walk).Any(v => PendingOf(v) is not null);
 
@@ -534,6 +540,7 @@ internal sealed class InlineProof
             : composedAccess is not null ? ComposedCandidates(composedAccess) : Candidates(field!, receiver!);
         var label = anchor.Call is { } labelled ? $"调用 {labelled.Invocation.Method.Method.Name}"
             : composedAccess is not null ? $"构造 {composedAccess.StructType}" : field!.Field.Name;
+        if (InlineTrace.For(caller.Method)) InlineTrace.Write($"  锚点 {label}@0x{anchor.Block:x}:{anchor.Index} 候选 {candidates.Count}：{string.Join("，", candidates.Take(12).Select(c => $"{c.Method.Method.Owner.Name}.{c.Method.Method.Name}"))}");
         // 只由元数据槽见证的候选放在最后，其他来源已有减少待证访问的替换时不再试。它们要全部试完：同一处有几个都成立时分不出是哪一个。
         var plain = best;
         var proven = new List<(MethodRef Method, (int, int, int) Key)>();
@@ -569,7 +576,12 @@ internal sealed class InlineProof
                 ? (receiver is null ? field!.DeclaringType : null)
                 : (method.Method.IsStatic && method.DeclaringType.Equals(anchor.Call.Invocation.Method.DeclaringType) ? method.DeclaringType : null);
             var initializedTypes = facts.At(anchor.Block, anchor.Index).Initialized;
-            if (evidence.CallFailure(method, candidateReceiver, initialized, initializedTypes) is { } illegal) { reasons.Add((illegal, -1)); continue; }
+            if (evidence.CallFailure(method, candidateReceiver, initialized, initializedTypes) is { } illegal)
+            {
+                if (InlineTrace.For(caller.Method)) InlineTrace.Write($"  不试 {method}：{illegal}");
+                reasons.Add((illegal, -1));
+                continue;
+            }
             var (nearest, distance) = ((string?)null, -1);
             var reached = -1;
             // 模板的一些判断在起点之前已经做过：继续往前，直到包括全部判断和给出它们的读取。(decided：还有判断在外面；finishing：最早的判断所在的块。)
@@ -636,6 +648,7 @@ internal sealed class InlineProof
             }
             nearest ??= uninitialized > 0 ? $"会额外触发 {initializes} 的静态初始化" : starts == 0 ? "没有起点（锚点语句含模板不可能发出的调用）"
                 : impossible > 0 ? $"{impossible} 个起点的第一个事件都不能对应模板的事件" : null;
+            if (reached < 0 && distance < 0 && InlineTrace.For(caller.Method)) InlineTrace.Write($"  没有证明 {label}@0x{anchor.Block:x}:{anchor.Index} {method}：{nearest}");
             reasons.Add(($"{method.Method.Owner.Name}.{method.Method.Name}：{nearest}", distance));
             if (exact) (witnessed, spent) = (witnessed + spent - used, used);
         }
@@ -955,7 +968,7 @@ internal sealed class InlineProof
                     if (Spent) { reasons.Add(Exhausted); break; }
                     if (Misplaced(program, facts, variable, pending, allocation, (block, start)) is { } misplaced) { nearest ??= misplaced; continue; }
                     var outcome = Prove(prover, program, facts, block, start, new Candidate(method, template, ReplacementKind.Construct, local),
-                        point => point.Block == anchor.Block && point.Statement == anchor.Index, Whole);
+                        point => point.Block == anchor.Block && point.Statement == anchor.Index, Whole, anchor);
                     if (InlineTrace.For(caller.Method))
                     {
                         InlineTrace.Template(caller.Method, template.Body);

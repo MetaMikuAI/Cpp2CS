@@ -55,10 +55,12 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     public bool Exact { get; init; }
     /// <summary>发现：模板返回后，调用方的轨迹里是否已有出口。</summary>
     public Func<JointPath, bool>? Settled { get; init; }
-    /// <summary>发现：是否在模板返回后用过 Settled（用过时结果与锚点有关）。</summary>
-    public bool ConsultedSettled { get; private set; }
+    /// <summary>方法体没有事件，也没有对外可见的写入。</summary>
+    public Func<Program, bool>? ReadOnly { get; init; }
     /// <summary>发现：模板的形参（下标 0 为 this，i + 1 为第 i 个形参）。</summary>
     public Term[]? Formals { get; init; }
+    /// <summary>发现：模板没有返回值时，它做出的值（构造函数写成的新值）。</summary>
+    public Func<SideState, Term?>? Produced { get; init; }
     /// <summary>发现：模板中按“调用方内联了它”立即展开的调用点（前几轮失败在这些调用点上等待）。</summary>
     public IReadOnlySet<(Program, int, int)> Eager { get; init; } = new HashSet<(Program, int, int)>();
     private Solver Solver => interpreter.Solver;
@@ -130,12 +132,12 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         {
             var a = interpreter.Advance(path.A, path.Phi);
             if (a.Kind == StopKind.Fail) return Failed(path, $"{Side(true)}：{a.Reason}");
-            if (a.Kind == StopKind.Fork) { Fork(path, a.Alternatives!, stack); return null; }
+            if (a.Kind == StopKind.Fork) { Fork(path, a.Alternatives!, stack, true); return null; }
             if (mode == JointMode.Discovery)
             {
                 var mark = path.A.Frames.Count == 0 ? (0, null, 0, 0) : (path.A.Frames.Count, path.A.Top.Program, path.A.Top.Unit, path.A.Top.Op);
                 if (!Equals(mark, path.Mark)) { path.Mark = mark; path.Since = path.B.Trace.Count; }
-                path.Waiting = a.Kind == StopKind.Event && Unfoldable(path.A, a.Event!) is not null ? (path.A.Top.Program, path.A.Top.Unit, path.A.Top.Op) : null;
+                path.Waiting = a.Kind == StopKind.Event && Unfoldable(path, true, a.Event!) is not null ? (path.A.Top.Program, path.A.Top.Unit, path.A.Top.Op) : null;
                 if (path.Waiting is { } site && Eager.Contains(site) && Unfold(path, true, a.Event!)) continue;
             }
             if (mode == JointMode.Discovery && a.Kind == StopKind.Return)
@@ -145,9 +147,9 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
                 var next = interpreter.Advance(path.B, path.Phi);
                 // 原生代码内联的事件（已证成的内联调用、透明构造）不是观察点：展开后继续推进。
                 while (next.Kind == StopKind.Event && Unfold(path, false, next.Event!)) next = interpreter.Advance(path.B, path.Phi);
-                if (next.Kind == StopKind.Fork && Settled is not null) ConsultedSettled = true;
-                if (next.Kind == StopKind.Fork && Settled?.Invoke(path) != true && Looped(path) is null) { Fork(path, next.Alternatives!, stack); return null; }
-                BindAtReturn(path, a.Value);
+                var produced = a.Value ?? Produced?.Invoke(path.A);
+                if (next.Kind == StopKind.Fork && Settled?.Invoke(path) != true && Looped(path) is null) { Fork(path, next.Alternatives!, stack, false); return null; }
+                BindAtReturn(path, produced);
                 return new(path, null);
             }
             var b = interpreter.Advance(path.B, path.Phi);
@@ -160,7 +162,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
                     path.Stalled = true;
                     return Failed(path, $"模板停在{Describe(a)}时调用方绕回 {again.Block:x}:{again.Statement}");
                 }
-                Fork(path, b.Alternatives!, stack);
+                Fork(path, b.Alternatives!, stack, false);
                 return null;
             }
             if (mode == JointMode.Validation)
@@ -249,7 +251,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         side.Stop = null;
     }
 
-    private void Fork(JointPath path, Term[] alternatives, Stack<JointPath> stack)
+    private void Fork(JointPath path, Term[] alternatives, Stack<JointPath> stack, bool a)
     {
         Align(path, alternatives);
         var children = new List<JointPath>();
@@ -258,6 +260,8 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
             if (Solver.Decide(path.Phi, literal) == false) continue;
             var child = path.Clone();
             child.Phi = child.Phi.Add(literal);
+            // 两侧对应的单元各有各的名字：一侧对它的内容做过的检查，另一侧也要认得。
+            if (MapCells(Terms, a ? path.CellMap : path.CellMapInverse, literal) is var mirrored && !ReferenceEquals(mirrored, literal)) child.Phi = child.Phi.Add(mirrored);
             if (child.A.Stop?.Kind == StopKind.Fork) child.A.Stop = null;
             if (child.B.Stop?.Kind == StopKind.Fork) child.B.Stop = null;
             children.Add(child);
@@ -342,12 +346,17 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     {
         if (map.Count == 0) return term;
         return terms.Replace(term, t =>
+            // 方法自己的局部在区域入口的内容两侧相同，不随之后的对应关系改名。
+            t is { Kind: TermKind.Read, Aux: 0, Location: { Root: RootKind.Cell, Aux: 0 } } ? t :
             t.Kind == TermKind.Location && t.Root == RootKind.Cell
             && map.TryGetValue(terms.CellRoot(t.Aux, TermTable.CellVariable(t), FieldPath.Empty), out var mapped)
                 ? terms.CellRoot(mapped.Aux, TermTable.CellVariable(mapped), t.Path)
                 : null,
             new(ReferenceEqualityComparer.Instance));
     }
+
+    private static bool IsOut(EventInfo evt, int index) => evt.Identity is MethodRef method && index >= 0 && index < method.Method.Parameters.Count
+        && (method.Method.Parameters[index].Attributes & System.Reflection.ParameterAttributes.Out) != 0;
 
     private bool TryPairFreshCell(JointPath path, EventInfo a, EventInfo b, int argIndex, Term x, Term y,
         Dictionary<Term, Term> cellTrial, Dictionary<Term, Term> cellInverseTrial)
@@ -359,13 +368,15 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         if (!ReferenceEquals(xa.Location.Path, y.Location.Path)) return false;
         var aCell = interpreter.CellOf(xa.Location);
         var bCell = interpreter.CellOf(y.Location);
-        if (aCell.Aux == bCell.Aux) return false;
-        if (path.A.ReadCells.Contains(aCell) || path.A.LeakedCells.Contains(aCell)) return false;
-        if (path.B.ReadCells.Contains(bCell) || path.B.LeakedCells.Contains(bCell)) return false;
-        var isOutParam = a.Identity is MethodRef mr && argIndex >= 0 && argIndex < mr.Method.Parameters.Count
-            && (mr.Method.Parameters[argIndex].Attributes & System.Reflection.ParameterAttributes.Out) != 0;
-        if (aCell.Aux == 0 && !path.A.WrittenCells.Contains(aCell) && !isOutParam) return false;
-        if (bCell.Aux == 0 && !path.B.WrittenCells.Contains(bCell) && !isOutParam) return false;
+        var (aLocal, bLocal) = (TermTable.CellVariable(aCell), TermTable.CellVariable(bCell));
+        var (own, other) = (path.A.Frames[0].Program, path.B.Frames[0].Program);
+        // 编号相同的帧里是同一个方法的局部。替换新引入的局部只在一侧有，和另一侧的局部对应没有歧义。
+        if (aCell.Aux == bCell.Aux && other.LocalOf(aLocal) is not null && (mode == JointMode.Discovery || own.LocalOf(bLocal) is not null)) return false;
+        if (path.A.LeakedCells.Contains(aCell) || path.B.LeakedCells.Contains(bCell)) return false;
+        var isOutParam = IsOut(a, argIndex);
+        // 进区域之前就有内容的局部也可以对应，内容由写入的比较核对；它的地址不能在这之前就留在别处，否则调用还能从那里碰到它。
+        if (aCell.Aux == 0 && mode == JointMode.Validation && !path.A.WrittenCells.Contains(aCell) && !isOutParam && own.Escaped.Contains(aLocal)) return false;
+        if (bCell.Aux == 0 && !path.B.WrittenCells.Contains(bCell) && !isOutParam && other.Escaped.Contains(bLocal)) return false;
         if (path.CellMap.TryGetValue(aCell, out var existingB)) return ReferenceEquals(existingB, bCell);
         if (path.CellMapInverse.TryGetValue(bCell, out var existingA)) return ReferenceEquals(existingA, aCell);
         if (cellTrial.TryGetValue(aCell, out var pendingB)) return ReferenceEquals(pendingB, bCell);
@@ -373,6 +384,30 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         cellTrial[aCell] = bCell;
         cellInverseTrial[bCell] = aCell;
         return true;
+    }
+
+    /// <summary>
+    /// 被调方只读实参所指的内容时，传哪个地址都一样，内容相同就对应：编译器会先把内联方法的 ref 实参读进局部，再传这个局部的地址。
+    /// 传了指针、或返回引用的不算，它们能带出地址本身。
+    /// </summary>
+    private bool OnlyRead(JointPath path, EventInfo a, int operand, Term x, Term y, Dictionary<Term, Term> trial)
+    {
+        if (a is not { Kind: EventKind.Call, Identity: MethodRef method } || a.Virtual && method.Method.IsOverridable || method.Method.IsAbstract || ManagedTypes.HoldsReference(method.Concrete(method.Method.ReturnType))) return false;
+        var index = a.Receiver is null ? operand : operand - 1;
+        var type = index < 0 ? method.Method.Owner.IsValueType ? method.DeclaringType : null : index < method.Method.Parameters.Count && method.Concrete(method.Method.Parameters[index].Type) is ByRefRef { Element: var element } ? element : null;
+        if (type is null || Solver.Apply(x) is not { Kind: TermKind.Address, Location: var from } || y is not { Kind: TermKind.Address, Location: var to }) return false;
+        if (ReadOnly is null || templates(method) is not { } template || !ReadOnly(template)) return false;
+        var (left, right) = (interpreter.ReadValue(path.A, from, type, false), interpreter.ReadValue(path.B, to, type, false));
+        return left is not null && right is not null && Solver.MatchUnder(path.Phi, MapCells(Terms, path.CellMap, left), right, trial);
+    }
+
+    /// <summary>复核：一对新对应的单元在调用时内容相同。没有在区域里写过的部分不在写入表里，要读出来比。</summary>
+    private string? SameContent(JointPath path, Term a, Term b)
+    {
+        static TypeRef? Type(SideState side, Term cell) => side.Frames.FirstOrDefault(f => f.Id == cell.Aux)?.Program.LocalOf(TermTable.CellVariable(cell))?.Type;
+        if ((Type(path.A, a) ?? Type(path.B, b)) is not { } type) return $"{a} 的类型未知";
+        var (x, y) = (interpreter.ReadValue(path.A, a, type, false), interpreter.ReadValue(path.B, b, type, false));
+        return x is not null && y is not null && ReferenceEquals(Solver.Fold(path.Phi, MapCells(Terms, path.CellMap, x)), Solver.Fold(path.Phi, y)) ? null : $"传出的内容不同（{x} 与 {y}）";
     }
 
     /// <summary>两侧事件对应时完成它们；不对应时返回原因（不改变状态）。</summary>
@@ -384,6 +419,10 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         var trial = new Dictionary<Term, Term>(ReferenceEqualityComparer.Instance);
         var cellTrial = new Dictionary<Term, Term>(ReferenceEqualityComparer.Instance);
         var cellInverseTrial = new Dictionary<Term, Term>(ReferenceEqualityComparer.Instance);
+        // 只读的实参：两侧传的地址不必对应，也不会因为这次调用而能被别处碰到。
+        var glanced = new HashSet<int>();
+        // out 实参：传出时的内容没有用。
+        var outs = new HashSet<Term>(ReferenceEqualityComparer.Instance);
         var pairs = a.Operands.Zip(b.Operands).ToArray();
         for (var i = 0; i < pairs.Length; i++)
         {
@@ -392,12 +431,13 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
             if (!Solver.MatchUnder(path.Phi, mappedX, y, trial))
             {
                 var argIndex = a.Receiver is null ? i : i - 1;
-                if (!TryPairFreshCell(path, a, b, argIndex, x, y, cellTrial, cellInverseTrial))
+                if (!TryPairFreshCell(path, a, b, argIndex, x, y, cellTrial, cellInverseTrial) && !(OnlyRead(path, a, i, x, y, trial) && glanced.Add(i)))
                     return $"事件的操作数不同（{Solver.Apply(x)} 与 {y}）";
+                if (IsOut(a, argIndex) && Solver.Apply(x) is { Kind: TermKind.Address, Location: { Root: RootKind.Cell } location }) outs.Add(interpreter.CellOf(location));
             }
         }
         // 比较失败时撤回绑定、单元映射与逃逸：之后还可能改为展开调用。
-        var binding = Solver.Snapshot();
+        var binding = Solver.Mark;
         var saved = (path.A.Fresh, path.A.Exposed, path.A.CallCells, path.A.LeakedCells, path.B.Fresh, path.B.Exposed, path.B.CallCells, path.B.LeakedCells);
         var savedCells = (path.CellMap, path.CellMapInverse);
         if (trial.Count > 0) Solver.Bind(trial);
@@ -406,24 +446,17 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
             path.CellMap = path.CellMap.AddRange(cellTrial);
             path.CellMapInverse = path.CellMapInverse.AddRange(cellInverseTrial);
         }
-        if (a.Kind == EventKind.Call)
-        {
-            foreach (var operand in a.Operands) interpreter.EscapeForCall(path.A, operand);
-            foreach (var operand in b.Operands) interpreter.EscapeForCall(path.B, operand);
-        }
-        else
-        {
-            foreach (var operand in a.Operands) interpreter.Escape(path.A, operand);
-            foreach (var operand in b.Operands) interpreter.Escape(path.B, operand);
-        }
+        interpreter.HandOver(path.A, a, glanced);
+        interpreter.HandOver(path.B, b, glanced);
         // 处理上下文只在可能抛出的点上要求相同（5.6）：不可能抛出的调用不是异常点。会不会抛出要恢复被调方法才知道，上下文不同时才问。
-        if ((SameHeap(path, false) ?? (SameContext(path) is { } context && !CannotThrow(a) ? $"在{Describe(new Stop(StopKind.Event) { Event = a })}处{context}" : null)) is { } different)
+        if ((Contents() ?? SameHeap(path, false) ?? (SameContext(path) is { } context && !CannotThrow(a) ? $"在{Describe(new Stop(StopKind.Event) { Event = a })}处{context}" : null)) is { } different)
         {
-            Solver.Reset(binding);
+            Solver.Undo(binding);
             (path.A.Fresh, path.A.Exposed, path.A.CallCells, path.A.LeakedCells, path.B.Fresh, path.B.Exposed, path.B.CallCells, path.B.LeakedCells) = saved;
             (path.CellMap, path.CellMapInverse) = savedCells;
             return different;
         }
+        string? Contents() => mode != JointMode.Validation ? null : cellTrial.Where(p => !outs.Contains(p.Key)).Select(p => SameContent(path, p.Key, p.Value)).FirstOrDefault(d => d is not null);
         var serial = ++path.Serial;
         var result = interpreter.Result(b.ResultType is not null ? b : a, serial);
         interpreter.Complete(path.A, a, result);
@@ -431,13 +464,10 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         return null;
     }
 
-    /// <summary>
-    /// 可以展开的事件：从内联代码证明出的调用或构造（原生代码里本来就是被调方法的方法体），目标在静态上唯一且有模板。
-    /// 原生代码里是调用指令的调用，在内联了外层方法的调用方中仍是调用，不展开。
-    /// </summary>
-    /// <summary>可展开的事件：原生代码在此处内联了被调方法（已证成的内联调用、透明构造），分派静态唯一且有模板，展开深度未超限。</summary>
-    private Program? Unfoldable(SideState side, EventInfo evt)
+    /// <summary>可以展开的事件：原生代码在此处内联了被调方法（已证成的内联调用、透明构造），分派静态唯一且有模板，展开深度未超限。</summary>
+    private Program? Unfoldable(JointPath path, bool a, EventInfo evt)
     {
+        var side = a ? path.A : path.B;
         if (side.Frames.Count > UnfoldDepth || !evt.Inlined) return null;
         if (evt.Kind == EventKind.Call && evt.Identity is MethodRef method)
         {
@@ -454,7 +484,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     private bool Unfold(JointPath path, bool a, EventInfo evt)
     {
         var side = a ? path.A : path.B;
-        if (Unfoldable(side, evt) is not { } template) return false;
+        if (Unfoldable(path, a, evt) is not { } template) return false;
         if (evt.Kind == EventKind.Construct) interpreter.BeginConstruct(side, template, evt);
         else interpreter.Unfold(side, template, evt, null);
         return true;
@@ -491,6 +521,8 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         if (returned is not null) interpreter.Escape(path.A, returned);
         BindWrites(path);
         (path.A.Fresh, path.A.Exposed, path.A.LeakedCells) = saved;
+        // 没有返回值、或返回值里的形参都已绑定时，按值传递的结构体仍可能只绑定了模板用到的叶子。
+        Siblings(path);
         if (returned is not null) returned = MapCells(Terms, path.CellMap, returned);
         if (returned is null || !Solver.Apply(returned).HasFormal) return;
         var candidates = path.B.Trace.SelectMany(p => p.Nodes.Values).Concat(path.B.Frames[0].Env.Values)
@@ -516,6 +548,9 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     /// </summary>
     private void BindWrites(JointPath path)
     {
+        // 模板自己的局部在返回之后不再存在，不参加绑定。
+        path = new JointPath { A = path.A.Clone(), B = path.B, Phi = path.Phi, CellMap = path.CellMap, CellMapInverse = path.CellMapInverse };
+        path.A.Writes = path.A.Writes.RemoveAll(w => Own(w.Location));
         var mark = Solver.Mark;
         if (SameHeap(path, false) is null) return;
         Solver.Undo(mark);
@@ -537,6 +572,25 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     }
 
     /// <summary>
+    /// 调用方拿着的某个同类型的整体值（实参、局部、求过的值），各叶子与形参已绑定的叶子都相同：其余叶子就是它的。
+    /// 有几个不同的整体值都对得上时分不出是哪一个。
+    /// </summary>
+    private Dictionary<Term, Term>? Held(JointPath path, DefinitionRef structure, Term formal, Leaf[] leaves)
+    {
+        var bound = formal.Args.Select(Solver.Apply).ToArray();
+        var open = Enumerable.Range(0, leaves.Length).Where(i => !Terms.IsView(structure, i) && bound[i].HasFormal).ToArray();
+        if (open.Length == 0 || open.Any(i => !bound[i].IsAtom(AtomKind.Formal)) || !bound.Any(b => !b.HasFormal && !b.IsConstant)) return null;
+        var values = path.B.Frames[0].Arguments.Concat(path.B.Frames[0].Env.Values).Concat(path.B.Trace.SelectMany(p => p.Nodes.Values))
+            .Where(v => v.Kind == TermKind.Tuple && v.Args.Length == leaves.Length && structure.Equals(v.Key))
+            .Where(v => Enumerable.Range(0, leaves.Length).All(i => open.Contains(i) || Terms.IsView(structure, i) || ReferenceEquals(Solver.Fold(path.Phi, v.Args[i]), Solver.Fold(path.Phi, bound[i]))))
+            .Distinct(ReferenceEqualityComparer.Instance).Cast<Term>().ToArray();
+        if (values is not [var only]) return null;
+        var found = new Dictionary<Term, Term>(ReferenceEqualityComparer.Instance);
+        foreach (var i in open) found[bound[i]] = only.Args[i];
+        return found;
+    }
+
+    /// <summary>
     /// 按值传递的结构体形参是一个整体值：已绑定的叶子都是同一位置在同一时刻各字段的读取时，其余叶子绑定为这个位置其余字段在那一刻的内容。
     /// </summary>
     private void Siblings(JointPath path)
@@ -547,6 +601,11 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
             if (formal.Kind != TermKind.Tuple || formal.Key is not DefinitionRef structure) continue;
             var leaves = interpreter.Leaves(structure);
             if (leaves.Length != formal.Args.Length || leaves.Any(l => l.Path.Count == 0)) continue;
+            if (Held(path, structure, formal, leaves) is { } same)
+            {
+                Solver.Bind(same);
+                continue;
+            }
             Term? root = null;
             var version = -1;
             var consistent = true;
@@ -569,7 +628,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
             var heap = new SideState
             {
                 Frames = [], Writes = point.Writes, Version = point.Version, Exposed = point.Exposed, Fresh = point.Fresh,
-                Initialized = point.Initialized, ActiveCctors = point.ActiveCctors,
+                Initialized = point.Initialized, ActiveCctors = point.ActiveCctors, Settled = point.Settled,
             };
             var trial = new Dictionary<Term, Term>(ReferenceEqualityComparer.Instance);
             foreach (var i in open)
@@ -582,6 +641,9 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     }
 
     // ---- 堆与上下文 ----
+
+    /// <summary>发现：位置在模板一侧展开出来的帧里（调用方的局部编号为 0）。</summary>
+    internal static bool Own(Term location) => location.Root == RootKind.Cell && location.Aux != 0;
 
     private IEnumerable<(Term Location, Term Value)> PublicWrites(SideState side) =>
         side.Writes.Where(w => !TermTable.Immutable(w.Location) && !interpreter.Private(side, w.Location));
@@ -623,8 +685,9 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
                 }
                 if (ReadAs(path.B, applied, mappedValue) is not { } actual) return $"调用方 {applied} 的内容不可判定";
                 // 调用方没写过这个位置时，不用它的原内容去绑定未确定的形参：那只是一次空洞的猜测，θ 又在各路径间共享。
+                // 事件正把它交给被调方时不同：被调方要读的就是这个内容。
                 if (Solver.Apply(mappedValue).HasFormal && actual.Kind == TermKind.Read && ReferenceEquals(actual.Location, applied)
-                    && !path.B.Writes.Any(w => ReferenceEquals(w.Location, applied)))
+                    && !(applied.Root == RootKind.Cell && path.B.Exposed.Contains(interpreter.CellOf(applied))) && !path.B.Writes.Any(w => ReferenceEquals(w.Location, applied)))
                     return $"模板写入 {applied} 在调用方没有出现";
                 if (!Solver.UnifyUnder(path.Phi, mappedValue, actual)) return $"写入不同（{applied}：{Solver.Apply(mappedValue)} 与 {actual}）";
             }
@@ -638,7 +701,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
             var x = ReadAs(path.A, locA, valA);
             var y = ReadAs(path.B, locB, valA);
             if (x is null || y is null) return $"{locA} 的内容不可判定";
-            if (!ReferenceEquals(Solver.Fold(path.Phi, all ? x : MapCells(Terms, path.CellMap, x)), Solver.Fold(path.Phi, y)))
+            if (!ReferenceEquals(Solver.Fold(path.Phi, MapCells(Terms, path.CellMap, x)), Solver.Fold(path.Phi, y)))
                 return $"写入不同（{locA}：{x} 与 {y}）";
         }
         foreach (var (locB, valB) in b)
@@ -649,7 +712,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
             var x = ReadAs(path.A, locA, valB);
             var y = ReadAs(path.B, locB, valB);
             if (x is null || y is null) return $"{locB} 的内容不可判定";
-            if (!ReferenceEquals(Solver.Fold(path.Phi, all ? x : MapCells(Terms, path.CellMap, x)), Solver.Fold(path.Phi, y)))
+            if (!ReferenceEquals(Solver.Fold(path.Phi, MapCells(Terms, path.CellMap, x)), Solver.Fold(path.Phi, y)))
                 return $"写入不同（{locB}：{x} 与 {y}）";
         }
         return null;
@@ -691,6 +754,26 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
             if (!a.Live.TryGetValue(variable, out var x) || !b.Live.TryGetValue(variable, out var y)
                 || !ReferenceEquals(Solver.Fold(path.Phi, MapCells(Terms, path.CellMap, x)), Solver.Fold(path.Phi, y)))
                 return $"处理块入口活跃的 {variable} 不同（{a.Live.GetValueOrDefault(variable)} 与 {b.Live.GetValueOrDefault(variable)}）";
+        return HandlerCells(path);
+    }
+
+    /// <summary>
+    /// 复核：处理块还要读的、以存储单元建模的局部。抛出时两侧的内容要相同；一侧正把它传给被调方、另一侧传的是别的单元时，被调方抛出之前可能改过它，也算不同。
+    /// </summary>
+    private string? HandlerCells(JointPath path)
+    {
+        if (path.A.Frames.Count == 0 || path.B.Frames.Count == 0) return null;
+        var (old, now) = (path.A.Frames[0].Program, path.B.Frames[0].Program);
+        IEnumerable<Variable> Read(Program program, Frame bottom) => program.HandlerOf(program.Units[bottom.Unit].Source) is { } region ? program.HandlerLiveIn(region) : [];
+        foreach (var variable in Read(old, path.A.Frames[0]).Union(Read(now, path.B.Frames[0])))
+        {
+            if (!old.Cells.Contains(variable) && !now.Cells.Contains(variable) || Local(old, variable) is not { } local) continue;
+            var cell = Terms.CellRoot(0, variable, FieldPath.Empty);
+            if (path.CellMap.TryGetValue(cell, out var other) && !ReferenceEquals(other, cell) || path.CellMapInverse.TryGetValue(cell, out other) && !ReferenceEquals(other, cell))
+                return $"处理块要读的 {variable} 只在一侧传给了被调方";
+            var (x, y) = (interpreter.ReadValue(path.A, cell, local.Type, false), interpreter.ReadValue(path.B, cell, local.Type, false));
+            if (x is null || y is null || !ReferenceEquals(Solver.Fold(path.Phi, MapCells(Terms, path.CellMap, x)), Solver.Fold(path.Phi, y))) return $"处理块要读的 {variable} 不同（{x} 与 {y}）";
+        }
         return null;
     }
 
@@ -733,14 +816,35 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         return false;
     }
 
+    /// <summary>
+    /// 被调方经地址写过的单元不在写入表里：两侧都要读出来比较。一侧把局部传给了调用、另一侧传的是别的单元时，后者要另外写回这个局部。
+    /// </summary>
+    private string? CalledContent(JointPath path, Program program, Variable variable)
+    {
+        var cell = Terms.CellRoot(0, variable, FieldPath.Empty);
+        if (!path.A.CallCells.Contains(cell) && !path.B.CallCells.Contains(cell)) return null;
+        if (Local(program, variable) is not { } local) return null;
+        var x = interpreter.ReadValue(path.A, cell, local.Type, false);
+        var y = interpreter.ReadValue(path.B, cell, local.Type, false);
+        if (x is null || y is null) return $"{variable} 的内容不可判定";
+        return ReferenceEquals(Solver.Fold(path.Phi, MapCells(Terms, path.CellMap, x)), Solver.Fold(path.Phi, y)) ? null : $"调用写过的 {variable} 不同（{x} 与 {y}）";
+    }
+
     private string? Divergence(JointPath path, ulong block)
     {
         if (path.A.Frames.Count != 1 || path.B.Frames.Count != 1) return "仍在展开的调用中";
         var program = path.A.Frames[0].Program;
-        if (SameHeap(path, true, program.LiveIn(block)) is { } heap) return heap;
-        foreach (var variable in program.LiveIn(block))
+        // 汇合之后还会再次走进改写过的区域，那里读的可能是原方法体此刻已经不用的局部：两侧的活跃局部都要相同。
+        // 替换新引入的局部除外，区域的证明对它们的入口内容没有假设。
+        var live = program.LiveIn(block).Union(path.B.Frames[0].Program.LiveIn(block).Where(v => program.LocalOf(v) is not null)).ToHashSet();
+        if (SameHeap(path, true, live) is { } heap) return heap;
+        foreach (var variable in live)
         {
-            if (program.Cells.Contains(variable)) continue;
+            if (program.Cells.Contains(variable))
+            {
+                if (CalledContent(path, program, variable) is { } content) return content;
+                continue;
+            }
             var x = path.A.Frames[0].Env.GetValueOrDefault(variable);
             var y = path.B.Frames[0].Env.GetValueOrDefault(variable);
             if (x is null && y is null) continue;

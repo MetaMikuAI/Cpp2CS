@@ -721,10 +721,11 @@ internal static partial class InlineRulesChecks
             var caller = Env.Ref(e.AddMethod(user, "Run", MethodAttributes.Public | MethodAttributes.Static, e.Void));
             ManagedValue More(ManagedValue value) => new BinaryValue(BinOp.Add, value, new ConstantValue(1, e.Int32, 32), e.Int32, 32);
             var (local, read, self) = (Env.Local(0, walkerRef), Env.Local(1, e.Int32), new ArgumentValue(-1, new ByRefRef(keyRef), 64));
-            ManagedStatement[] write = writes ? [new ManagedStore(2, Private(self, items, 32, false), new ConstantValue(0, e.Int32, 32))] : [];
+            // 写进去的不是零：写成零时整个 walker 都是零，写回来就是 default，不丢内容。
+            ManagedStatement[] write = writes ? [new ManagedStore(2, Private(self, items, 32, false), new ConstantValue(7, e.Int32, 32))] : [];
             ManagedValue Inner(bool pending) => new FieldValue(local, Env.Ref(current), keyRef, 0) { Pending = pending ? new PendingAccess(0x11, "内存 字段对调用方不可访问", false) : null };
             var result = Inline(e, Body(caller, [new ManagedCall(0x10, new ManagedInvocation(make, null, [], false), local), new ManagedAssignment(0x11, read, More(Private(Inner(true), items, 32, true))),
-                    .. writes ? [new ManagedStore(0x12, Private(Inner(true), items, 32, true), new ConstantValue(0, e.Int32, 32))] : Array.Empty<ManagedStatement>(),
+                    .. writes ? [new ManagedStore(0x12, Private(Inner(true), items, 32, true), new ConstantValue(7, e.Int32, 32))] : Array.Empty<ManagedStatement>(),
                     new ManagedCall(0x13, new ManagedInvocation(use, null, [read], false), null), new ManagedCall(0x14, new ManagedInvocation(look, null, [local], false), null), new ManagedReturn(0x15, null)]),
                 (getCurrent, Body(Env.Ref(getCurrent), new ManagedReturn(1, new FieldValue(new ArgumentValue(-1, new ByRefRef(walkerRef), 64), Env.Ref(current), keyRef, 0)))),
                 (next, Body(Env.Ref(next), [new ManagedAssignment(1, read, More(Private(self, items, 32, false))), .. write, new ManagedReturn(3, read)])));
