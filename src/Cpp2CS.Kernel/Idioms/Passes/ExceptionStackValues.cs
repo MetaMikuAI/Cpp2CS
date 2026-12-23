@@ -277,6 +277,7 @@ internal static class ExceptionStackValues
     /// <summary>
     /// 活动异常栈的 top()：读取 data[i]，i 沿路径由常量、加减常量和 φ 给出（不同路径上栈深不同）。沿这个网络求出每条到达路径上栈顶的值，读取换成这些值的 φ。
     /// 地址要么直接以数组为基址，要么把 size - 1 的 -1 折叠进基址，两者由 push 写入的基址区分。下标为 -1 的路径上栈是空的，读到的是未定义内容，取 0。
+    /// 栈深是常量的路径上下标折叠进地址，读取只剩固定偏移，也按这个下标求。
     /// 长度字段可能在栈槽里，所以放在内存提升之后运行。
     /// </summary>
     public static bool TopValues(MachineFunction function, IFrameCallEffects effects, Func<Variable> fresh, MemoryLayout? layout = null)
@@ -298,6 +299,11 @@ internal static class ExceptionStackValues
         (long Buffer, Expr Index)? Pushes(Expr address) => Scaled(address) is var (root, index) ? (root, index) : null;
         var stores = function.Blocks.SelectMany(b => b.Statements).OfType<Store>().ToArray();
         var pushRoots = stores.Select(store => Pushes(store.Target)?.Buffer ?? (store.Target is FrameAddress field ? field.Offset : null)).OfType<long>().ToHashSet();
+        var arrays = stores.Select(store => Pushes(store.Target)?.Buffer).OfType<long>().ToHashSet();
+        // 栈深在这条路径上是常量时，top() 的下标折叠进了地址，读取是固定偏移的。别处有带下标的 push 时，按它落在数组里的位置还原成下标。
+        (long Base, Expr Index)? Folded(Expr address) => Expand(address) is FrameAddress at
+            && arrays.Where(a => a <= at.Offset).Max(a => (long?)a) is { } array && (at.Offset - array) % 8 == 0
+                ? (array, Expr.C((ulong)(at.Offset - array) / 8, 64)) : null;
         FrameModel? model = null;
         var changed = false;
         var buffers = new HashSet<long>();
@@ -305,7 +311,7 @@ internal static class ExceptionStackValues
         foreach (var block in function.Blocks.ToArray())
             for (var i = 0; i < block.Statements.Count; i++)
             {
-                if (block.Statements[i] is not Define { Value: Load { Width: 64, Address: var address } } load || Scaled(address) is not var (root, index)) continue;
+                if (block.Statements[i] is not Define { Value: Load { Width: 64, Address: var address } } load || (Scaled(address) ?? Folded(address)) is not var (root, index)) continue;
                 // 直接以数组为基址时变量就是下标；基址低一格时变量是 size，下标是它减一。
                 long buffer;
                 int initial;

@@ -32,6 +32,7 @@ internal static class ExceptionStackChecks
             check.Equal(element, Top(scale), $"{name}：栈深是合流，栈顶按入边取到达的写入");
         }
         Fixed(check);
+        FoldedTop(check);
         Arrays(check, forms.Where(f => f.Element).Select(f => (f.Name, f.Scale)));
     }
 
@@ -181,6 +182,48 @@ internal static class ExceptionStackChecks
         var function = new MachineFunction { Entry = 0, Range = new(0, 16, CodeRegion.Managed, default), Blocks = [push, top] };
         ExceptionStackValues.FixedSlots(function, new(cells), new Retaining(), null);
         return (top.Statements.OfType<Define>().Single().Value is Use value && value.Variable == V(1), push.Statements.OfType<Store>().Count());
+    }
+
+    /// <summary>
+    /// 两个处理块共用一个异常栈：第一个里栈深是常量，push 与 top() 都折叠成固定偏移；第二个里栈深是合流，push 带下标。
+    /// 带下标的 push 说明这里是数组，固定偏移的读取按栈顶取值，读完之后两处 push 都没有人读。
+    /// </summary>
+    private static void FoldedTop(Assertions check)
+    {
+        check.Equal((true, 0), Folded(), "折叠的栈顶：固定偏移的读取换成写入的值，两处 push 随之删除");
+        check.Equal((false, 1), Folded(indexed: false), "折叠的栈顶反例：没有带下标的 push，不当作异常栈");
+        check.Equal((false, 2), Folded(read: -28), "折叠的栈顶反例：读取不在元素的边界上");
+        check.Equal((false, 2), Folded(read: -40), "折叠的栈顶反例：读的是数组之下的位置");
+        check.Equal((false, 3), Folded(between: new Store(6, Element(new Use(V(6), 64)), new Use(V(7), 64))), "折叠的栈顶反例：push 与读取之间另有带下标的写入，可能改写同一元素");
+        check.Equal((false, 2), Folded(between: new Call(6, CallKind.Direct, Expr.C(0x40, 64)) { Arguments = [new FrameAddress(-32)] }), "折叠的栈顶反例：数组的地址传给了调用");
+        check.Equal((false, 3), Folded(normal: new Store(1, new FrameAddress(-24), new Use(V(7), 64))), "折叠的栈顶反例：正常路径上写过内容，是普通数组");
+        check.Equal((false, 2), Folded(bypass: true), "折叠的栈顶反例：有一条路径没有 push 就到达读取");
+        check.Equal((true, 2), Folded(other: new Define(21, V(9), new Load(Element(new Use(V(6), 64)), 64))), "折叠的栈顶：别处还按另一个下标读数组，读取仍可转发，push 保留");
+
+        static Expr Element(Expr index) => new Binary(BinOp.Add, new Binary(BinOp.Add, new FrameAddress(-48), new Binary(BinOp.Mul, index, Expr.C(8, 64), 64), 64), Expr.C(16, 64), 64);
+
+        // 返回固定偏移的读取是否换成第一个处理块写入的值，以及剩下的写入个数。
+        static (bool Forwarded, int Stores) Folded(bool indexed = true, long read = -32, Stmt? between = null, Stmt? normal = null, Stmt? other = null, bool bypass = false)
+        {
+            var entry = new Block(0) { Statements = [new Define(0, V(6), new Load(new Use(V(8), 64), 64)), new Branch(1, Expr.C(1, 1), 8, 12)] };
+            if (normal is not null) entry.Statements.Insert(1, normal);
+            var first = new Block(4) { IsLandingPad = true, Statements = [new Define(4, V(1), new Load(new Use(V(7), 64), 64)), new Store(5, new FrameAddress(-32), new Use(V(1), 64)), new Jump(7, 8)] };
+            if (between is not null) first.Statements.Insert(2, between);
+            var top = new Block(8) { Statements = [new Define(8, V(2), new Load(new FrameAddress(read), 64)), new Return(9)] };
+            var second = new Block(12) { IsLandingPad = true, Statements = [new Define(20, V(5), new Load(new Use(V(7), 64), 64)), new Return(24)] };
+            if (indexed) second.Statements.Insert(1, new Store(22, Element(new Use(V(6), 64)), new Use(V(5), 64)));
+            if (other is not null) second.Statements.Insert(1, other);
+            var end = new Block(28) { Statements = [new Return(28)] };
+            MachineFunction.AddEdge(entry, bypass ? top : end);
+            MachineFunction.AddEdge(entry, first);
+            MachineFunction.AddEdge(entry, second);
+            MachineFunction.AddEdge(first, top);
+            var function = new MachineFunction { Entry = 0, Range = new(0, 32, CodeRegion.Managed, default), Blocks = [entry, first, top, second, end] };
+            function.Renumber();
+            var fresh = 950;
+            ExceptionStackValues.TopValues(function, new NoEffects(), () => new(Storage.Temp(fresh++), 1));
+            return (top.Statements.OfType<Define>().Single(d => d.Target == V(2)).Value is Use value && value.Variable == V(1), function.Blocks.SelectMany(b => b.Statements).OfType<Store>().Count());
+        }
     }
 
     /// <summary>目标未知的调用：保留每个实参的地址，并可能经已逃逸的地址写入。</summary>
