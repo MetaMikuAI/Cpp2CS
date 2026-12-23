@@ -40,6 +40,7 @@ internal static class WaistChecks
             ("3 循环左移", new Binary(BinOp.Rol, w, Expr.C(5, 32), 32), new Binary(BinOp.Ror, w, Expr.C(27, 32), 32)),
             ("3 8、16 位除法", new Binary(BinOp.UDiv, new Use(new(Storage.Gpr(1), 0), 16), new Use(new(Storage.Gpr(2), 0), 16), 16), new Binary(BinOp.UDiv, w, w, 32)),
             ("3 比较的常量在左", new Compare(Cond.Ult, Expr.C(3, 64), x), new Compare(Cond.Ugt, x, Expr.C(3, 64))),
+            ("3 有符号的界带等号", new Compare(Cond.Sge, x, Expr.C(5, 64)), new Compare(Cond.Sgt, x, Expr.C(4, 64))),
             ("3 常量没有折到底", new Ir.Convert(ConvKind.SignExtend, Expr.C(3, 32), 64), Expr.C(3, 64)),
             ("5 栈地址按位运算", new Binary(BinOp.Or, new FrameAddress(-16), Expr.C(8, 64), 64), new FrameAddress(-8)),
         })

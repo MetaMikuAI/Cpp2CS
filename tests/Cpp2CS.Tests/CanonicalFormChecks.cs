@@ -1,0 +1,80 @@
+using Cpp2CS.Ir;
+using Cpp2CS.Machine.Ssa;
+
+namespace Cpp2CS.Tests;
+
+/// <summary>规范写法只换写法、不改值：随机式子改写前后在同一组寄存器值上求值相同，改写之后没有还能改写的地方。</summary>
+internal static class CanonicalFormChecks
+{
+    private static readonly ulong[] Edges = [0, 1, 2, 3, 7, 8, 24, 31, 32, 63, 64, 0x7f, 0x80, 0xff, 0x100, 0xffff, 0x7fffffff, 0x80000000, 0xffffffff, 0x100000000, long.MaxValue, 0x8000000000000000, ulong.MaxValue, ulong.MaxValue - 4];
+
+    public static void Run(Assertions check)
+    {
+        var random = new Random(20260719);
+        var (wrong, unsettled, rewritten) = (new List<string>(), new List<string>(), 0);
+        for (var n = 0; n < 60000 && wrong.Count < 5 && unsettled.Count < 5; n++)
+        {
+            var before = Value(random, new[] { 8, 16, 32, 32, 32, 64, 64 }[random.Next(7)], random.Next(1, 5));
+            var after = CanonicalForm.Of(before);
+            if (after != before) rewritten++;
+            if (CanonicalForm.Of(after) != after) unsettled.Add($"{before} → {after} → {CanonicalForm.Of(after)}");
+            for (var round = 0; round < 6; round++)
+            {
+                var registers = Enumerable.Range(0, 3).Select(_ => random.Next(2) == 0 ? Edges[random.Next(Edges.Length)] : (ulong)random.NextInt64(long.MinValue, long.MaxValue)).ToArray();
+                if (Evaluated(before, registers) is not { } expected) break;
+                if (Evaluated(after, registers) is { } actual && actual == expected) continue;
+                wrong.Add($"{before} → {after}（{string.Join("，", registers.Select(r => $"0x{r:x}"))}）");
+                break;
+            }
+        }
+        check.Equal("", string.Join("；", wrong), "规范写法：改写前后的值相同");
+        check.Equal("", string.Join("；", unsettled), "规范写法：一次改到底");
+        check.True(rewritten > 5000, $"规范写法：随机式子确实有改写（{rewritten} 个）");
+    }
+
+    private static UInt128? Evaluated(Expr expression, ulong[] registers)
+    {
+        var evaluator = new Evaluator();
+        for (var i = 0; i < registers.Length; i++) evaluator.Registers[Storage.Gpr(i)] = registers[i];
+        var value = evaluator.Eval(ExprMap.Map(expression, e => e is Use use ? new Read(use.Variable.Storage, use.Width) : null));
+        return evaluator.Failure is null ? value & ((UInt128.One << expression.Width) - 1) : null;
+    }
+
+    private static Expr Constant(Random random, int width) => Expr.C(random.Next(3) switch
+    {
+        0 => (ulong)random.Next(0, 5), 1 => Edges[random.Next(Edges.Length)], _ => (ulong)width - (ulong)random.Next(0, 9),
+    }, width);
+
+    private static Expr Value(Random random, int width, int depth)
+    {
+        if (depth == 0) return random.Next(4) == 0 ? Constant(random, width) : new Use(new(Storage.Gpr(random.Next(3)), 0), width);
+        Expr Next(int w) => Value(random, w, depth - 1);
+        int Narrower() => new[] { 8, 16, 32 }.Where(w => w < width).DefaultIfEmpty(0).ElementAt(random.Next(Math.Max(1, new[] { 8, 16, 32 }.Count(w => w < width))));
+        switch (random.Next(12))
+        {
+            case 0 or 1 or 2:
+                BinOp[] plain = [BinOp.Add, BinOp.Sub, BinOp.Mul, BinOp.And, BinOp.Or, BinOp.Xor];
+                return new Binary(plain[random.Next(plain.Length)], Next(width), random.Next(2) == 0 ? Constant(random, width) : Next(width), width);
+            case 3 or 4:
+                BinOp[] shifts = [BinOp.Shl, BinOp.LShr, BinOp.AShr, BinOp.Ror, BinOp.Rol];
+                return new Binary(shifts[random.Next(shifts.Length)], Next(width), random.Next(3) > 0 ? Expr.C((ulong)random.Next(width), width) : Next(width), width);
+            case 5: return new Unary(random.Next(2) == 0 ? UnOp.Neg : UnOp.Not, Next(width), width);
+            case 6 when Narrower() is > 0 and var narrow: return new Ir.Convert(random.Next(2) == 0 ? ConvKind.ZeroExtend : ConvKind.SignExtend, Next(narrow), width);
+            case 7 when width < 64: return new Ir.Convert(ConvKind.Truncate, Next(width == 32 ? 64 : width * 2), width);
+            case 8 when width >= 32:
+                var bits = random.Next(1, width - 1);
+                return new Ir.Convert(random.Next(2) == 0 ? ConvKind.ZeroExtend : ConvKind.SignExtend, new Extract(Next(width), random.Next(1, width - bits), bits), width);
+            case 9 when Narrower() is > 0 and var part: return new Insert(random.Next(2) == 0 ? Expr.C(0, width) : Next(width), Next(part), random.Next(2) == 0 ? 0 : width - part);
+            case 10: return new Select(Condition(random, depth - 1), Next(width), Next(width), width);
+            default: return new Ir.Convert(ConvKind.ZeroExtend, Condition(random, depth - 1), width);
+        }
+    }
+
+    private static Expr Condition(Random random, int depth)
+    {
+        if (depth > 0 && random.Next(5) == 0) return random.Next(2) == 0 ? new Not(Condition(random, depth - 1)) : new Logical(random.Next(2) == 0, Condition(random, depth - 1), Condition(random, depth - 1));
+        var width = new[] { 8, 16, 32, 64 }[random.Next(4)];
+        var (left, right) = (Value(random, width, depth), random.Next(3) > 0 ? Constant(random, width) : Value(random, width, depth));
+        return random.Next(4) == 0 ? new Compare((Cond)random.Next((int)Cond.Uge + 1), right, left) : new Compare((Cond)random.Next((int)Cond.Uge + 1), left, right);
+    }
+}

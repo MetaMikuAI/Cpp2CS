@@ -206,6 +206,8 @@ public static class Fold
 
     public static Expr Compare(Cond cond, Expr left, Expr right)
     {
+        // 常量放右边，便于后续匹配
+        if (left is Const && right is not Const && Mirror(cond) is { } mirrored) (cond, left, right) = (mirrored, right, left);
         if (left is Const a && right is Const b && left.Width <= 64)
         {
             var sa = a.Signed;
@@ -271,6 +273,17 @@ public static class Fold
         Compare c => new Compare(Invert(c.Cond), c.Left, c.Right),
         Logical l => Logical(!l.IsAnd, Not(l.Left), Not(l.Right)),
         _ => new Not(operand),
+    };
+
+    /// <summary>交换两个操作数之后的条件；不是两个操作数的比较时为 null。</summary>
+    public static Cond? Mirror(Cond cond) => cond switch
+    {
+        Cond.Eq or Cond.Ne or Cond.FEq or Cond.FNe or Cond.FUeq or Cond.FUne or Cond.FOrdered or Cond.FUnordered => cond,
+        Cond.Slt => Cond.Sgt, Cond.Sgt => Cond.Slt, Cond.Sle => Cond.Sge, Cond.Sge => Cond.Sle,
+        Cond.Ult => Cond.Ugt, Cond.Ugt => Cond.Ult, Cond.Ule => Cond.Uge, Cond.Uge => Cond.Ule,
+        Cond.FLt => Cond.FGt, Cond.FGt => Cond.FLt, Cond.FLe => Cond.FGe, Cond.FGe => Cond.FLe,
+        Cond.FUlt => Cond.FUgt, Cond.FUgt => Cond.FUlt, Cond.FUle => Cond.FUge, Cond.FUge => Cond.FUle,
+        _ => null,
     };
 
     public static Cond Invert(Cond cond) => cond switch

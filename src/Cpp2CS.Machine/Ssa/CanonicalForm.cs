@@ -12,6 +12,7 @@ namespace Cpp2CS.Machine.Ssa;
 /// <item>只由常量算出的整数就是常量，不留扩展与截断。</item>
 /// <item>同一个值的倍数只写一次：x &lt;&lt; 3 而不是 x * 8，x * 24 而不是 (x + (x &lt;&lt; 1)) &lt;&lt; 3。倍数是 2 的幂时写左移，其余写乘法。</item>
 /// <item>算完再截断写成在窄的宽度上算。</item>
+/// <item>比较的常量在右，有符号的界不带等号。</item>
 /// <item>寄存器的部分写不带着没有人读的旧值。有的指令集里 8、16 位写与标量浮点写保留寄存器其余的位，有的总是扩展到整个寄存器；
 /// 其余的位没有人读时两者相同，写成零扩展。帧单元的部分写各平台相同，不动。</item>
 /// <item>帧地址只写成入口 SP 加偏移。编译器按对齐把加法写成按位或，把向下对齐写成按位与，低四位由偏移和入口 SP 的余数算出。</item>
@@ -142,6 +143,8 @@ public static class CanonicalForm
                 return Fold.Convert(constant.Kind, constant.Operand, constant.Width);
             case Ir.Convert { Kind: ConvKind.Truncate, Operand: Binary { Width: <= 64 } } narrowed:
                 return Narrow(narrowed.Operand, narrowed.Width);
+            case Compare compare:
+                return Comparison(compare);
             case Binary { Op: BinOp.Mul or BinOp.Shl, Width: <= 64 } product when Multiple(product) is var (value, factor):
                 return Times(value, factor, product.Width) is var written && written != product ? written : null;
             case Binary { Op: BinOp.Add or BinOp.Sub, Width: <= 64 } sum:
@@ -168,6 +171,23 @@ public static class CanonicalForm
         Binary { Op: BinOp.Add or BinOp.Sub or BinOp.Mul or BinOp.And or BinOp.Or or BinOp.Xor } both => Narrow(both.Left, width) is { } left && Narrow(both.Right, width) is { } right ? Fold.Binary(both.Op, left, right, width) : null,
         _ => null,
     };
+
+    /// <summary>比较：常量在右；有符号的界写成不带等号的一侧（x &gt; 4 而不是 x &gt;= 5），界在 0 上时写 0。</summary>
+    private static Expr? Comparison(Compare e)
+    {
+        if (e.Left is Const && e.Right is not Const) return Fold.Mirror(e.Cond) is { } mirrored ? new Compare(mirrored, e.Right, e.Left) : null;
+        if (e.Right is not Const bound || e.Left is Const || e.Left.Width > 64) return null;
+        Expr With(Cond cond, long value) => new Compare(cond, e.Left, Expr.C((ulong)value, bound.Width));
+        var smallest = -1L << (bound.Width - 1);
+        return e.Cond switch
+        {
+            Cond.Sle when bound.Signed != 0 && bound.Signed != ~smallest => With(Cond.Slt, bound.Signed + 1),
+            Cond.Slt when bound.Signed == 1 => With(Cond.Sle, 0),
+            Cond.Sge when bound.Signed != 0 && bound.Signed != smallest => With(Cond.Sgt, bound.Signed - 1),
+            Cond.Sgt when bound.Signed == -1 => With(Cond.Sge, 0),
+            _ => null,
+        };
+    }
 
     /// <summary>值写成某个值的常数倍；层层相乘、相移的合在一起。</summary>
     private static (Expr Value, ulong Factor) Multiple(Expr e)
