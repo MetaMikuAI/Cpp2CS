@@ -10,7 +10,7 @@ namespace Cpp2CS.Machine.Ssa;
 /// 随传播一起运行，所以每次清理之后仍然成立；<see cref="Violations"/> 列出还不合规的地方。
 /// <list type="bullet">
 /// <item>只由常量算出的整数就是常量，不留扩展与截断。</item>
-/// <item>同一个值的倍数只写一次：x * 24 而不是 (x + (x &lt;&lt; 1)) &lt;&lt; 3。2 的幂写成乘法还是左移暂不统一，两种都合规。</item>
+/// <item>同一个值的倍数只写一次：x &lt;&lt; 3 而不是 x * 8，x * 24 而不是 (x + (x &lt;&lt; 1)) &lt;&lt; 3。倍数是 2 的幂时写左移，其余写乘法。</item>
 /// <item>算完再截断写成在窄的宽度上算。</item>
 /// <item>寄存器的部分写不带着没有人读的旧值。有的指令集里 8、16 位写与标量浮点写保留寄存器其余的位，有的总是扩展到整个寄存器；
 /// 其余的位没有人读时两者相同，写成零扩展。帧单元的部分写各平台相同，不动。</item>
@@ -142,13 +142,13 @@ public static class CanonicalForm
                 return Fold.Convert(constant.Kind, constant.Operand, constant.Width);
             case Ir.Convert { Kind: ConvKind.Truncate, Operand: Binary { Width: <= 64 } } narrowed:
                 return Narrow(narrowed.Operand, narrowed.Width);
-            case Binary { Op: BinOp.Mul or BinOp.Shl, Width: <= 64 } product when Multiple(product) is var (value, factor, multiplied):
-                return Times(value, factor, product.Width, multiplied) is var written && written != product ? written : null;
+            case Binary { Op: BinOp.Mul or BinOp.Shl, Width: <= 64 } product when Multiple(product) is var (value, factor):
+                return Times(value, factor, product.Width) is var written && written != product ? written : null;
             case Binary { Op: BinOp.Add or BinOp.Sub, Width: <= 64 } sum:
                 {
-                    var ((left, first, _), (right, second, _)) = (Multiple(sum.Left), Multiple(sum.Right));
+                    var ((left, first), (right, second)) = (Multiple(sum.Left), Multiple(sum.Right));
                     if (left is Const || left != right || ExprMap.Walk(left).Any(x => x is Load or Intrinsic or Unknown)) return null;
-                    return Times(left, sum.Op == BinOp.Add ? first + second : first - second, sum.Width, multiplied: true);
+                    return Times(left, sum.Op == BinOp.Add ? first + second : first - second, sum.Width);
                 }
             default:
                 return null;
@@ -169,26 +169,25 @@ public static class CanonicalForm
         _ => null,
     };
 
-    /// <summary>值写成某个值的常数倍；层层相乘、相移的合在一起。Multiplied 表示其中有乘法。</summary>
-    private static (Expr Value, ulong Factor, bool Multiplied) Multiple(Expr e)
+    /// <summary>值写成某个值的常数倍；层层相乘、相移的合在一起。</summary>
+    private static (Expr Value, ulong Factor) Multiple(Expr e)
     {
-        var (factor, multiplied) = (1UL, false);
+        var factor = 1UL;
         while (true)
             switch (e)
             {
-                case Binary { Op: BinOp.Mul, Left: not Const, Right: Const by }: (e, factor, multiplied) = (((Binary)e).Left, factor * by.Value, true); break;
-                case Binary { Op: BinOp.Mul, Left: Const by, Right: not Const }: (e, factor, multiplied) = (((Binary)e).Right, factor * by.Value, true); break;
+                case Binary { Op: BinOp.Mul, Left: not Const, Right: Const by }: (e, factor) = (((Binary)e).Left, factor * by.Value); break;
+                case Binary { Op: BinOp.Mul, Left: Const by, Right: not Const }: (e, factor) = (((Binary)e).Right, factor * by.Value); break;
                 case Binary { Op: BinOp.Shl, Left: not Const, Right: Const by } when by.Value < (ulong)e.Width: (e, factor) = (((Binary)e).Left, factor << (int)by.Value); break;
-                default: return (e, factor, multiplied);
+                default: return (e, factor);
             }
     }
 
-    /// <summary>倍数是 2 的幂时，只有原来全是左移的才写左移，加减合出来的和带着乘法的都写乘法：值层还没有把左移读成倍数，两种写法暂时并存。</summary>
-    private static Expr Times(Expr value, ulong factor, int width, bool multiplied) => (factor & Expr.Mask(width)) switch
+    private static Expr Times(Expr value, ulong factor, int width) => (factor & Expr.Mask(width)) switch
     {
         0 => Expr.C(0, width),
         1 => value,
-        var power when !multiplied && BitOperations.IsPow2(power) => new Binary(BinOp.Shl, value, Expr.C((ulong)BitOperations.Log2(power), width), width),
+        var power when BitOperations.IsPow2(power) => new Binary(BinOp.Shl, value, Expr.C((ulong)BitOperations.Log2(power), width), width),
         var other => new Binary(BinOp.Mul, value, Expr.C(other, width), width),
     };
 

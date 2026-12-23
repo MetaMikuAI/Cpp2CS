@@ -36,6 +36,7 @@ internal static class WaistChecks
         static string Value(Expr value) => Shapes(new Block(0) { Statements = [new Return(0) { Value = value }] });
         foreach (var (expected, bad, good) in new (string, Expr, Expr)[]
         {
+            ("3 乘 2 的幂没有写成左移", new Binary(BinOp.Mul, x, Expr.C(8, 64), 64), new Binary(BinOp.Mul, x, Expr.C(24, 64), 64)),
             ("3 循环左移", new Binary(BinOp.Rol, w, Expr.C(5, 32), 32), new Binary(BinOp.Ror, w, Expr.C(27, 32), 32)),
             ("3 8、16 位除法", new Binary(BinOp.UDiv, new Use(new(Storage.Gpr(1), 0), 16), new Use(new(Storage.Gpr(2), 0), 16), 16), new Binary(BinOp.UDiv, w, w, 32)),
             ("3 比较的常量在左", new Compare(Cond.Ult, Expr.C(3, 64), x), new Compare(Cond.Ugt, x, Expr.C(3, 64))),
@@ -195,9 +196,8 @@ internal static class WaistChecks
     /// <summary>同一个值的倍数只写一次：比例寻址、移位、移位加、乘法与乘加，写成同一个式子。</summary>
     private static void Multiples(Assertions check)
     {
-        // 2 的幂暂不统一：各自保留原来的写法。
-        check.Equal("[((arg0 Add (arg1 Mul 0x8)) Add 0x10)]:64", Shape(Lifted("488b44f710"), X64Machine.CreateSysVConvention()), "八倍下标（x64）：比例寻址写成乘法");
-        check.Equal("[((arg0 Add (arg1 Shl 0x3)) Add 0x10)]:64", Shape(Lifted([0x8b010c08, 0xf9400900]), Arm64Machine.CreateConvention()), "八倍下标（arm64）：移位加写成左移");
+        Same(check, "八倍下标", "488b44f710", [0x8b010c08, 0xf9400900], "[((arg0 Add (arg1 Shl 0x3)) Add 0x10)]:64");
+        Same(check, "乘八", "486bc708", [0xd37df000], "(arg0 Shl 0x3)");
         // 元素大小 24：x64 先乘三再乘八，arm64 用乘加，也可以先移位加再移位加。
         Same(check, "二十四倍下标", "488d0476488b44c720", [0x52800308, 0x9b080028, 0xf9401100], "[((arg0 Add (arg1 Mul 0x18)) Add 0x20)]:64");
         Same(check, "二十四倍下标，两次移位加", "488d0476488b44c720", [0x8b010428, 0x8b080c08, 0xf9401100], "[((arg0 Add (arg1 Mul 0x18)) Add 0x20)]:64");
@@ -213,19 +213,19 @@ internal static class WaistChecks
         Expr Op(BinOp op, Expr left, Expr right) => new Binary(op, left, right, 64);
         Expr K(ulong value) => Expr.C(value, 64);
         void Written(string name, Expr expected, Expr from) => check.Equal(expected, CanonicalForm.Of(from), $"倍数的写法：{name}");
-        Written("常量在左边", Op(BinOp.Mul, x, K(16)), Op(BinOp.Mul, K(16), x));
-        Written("乘与移位合成一次，写成乘法", Op(BinOp.Mul, x, K(32)), Op(BinOp.Shl, Op(BinOp.Mul, x, K(8)), K(2)));
-        Written("自己加自己，写成乘法", Op(BinOp.Mul, x, K(2)), Op(BinOp.Add, x, x));
+        Written("常量在左边", Op(BinOp.Shl, x, K(4)), Op(BinOp.Mul, K(16), x));
+        Written("乘与移位合成一次", Op(BinOp.Shl, x, K(5)), Op(BinOp.Shl, Op(BinOp.Mul, x, K(8)), K(2)));
+        Written("自己加自己", Op(BinOp.Shl, x, K(1)), Op(BinOp.Add, x, x));
         Expr moved = Op(BinOp.Add, x, K(2));
-        Written("自己加自己再乘八，合成一个倍数", Op(BinOp.Mul, moved, K(16)), Op(BinOp.Mul, Op(BinOp.Add, moved, moved), K(8)));
-        Written("自己加自己再左移，合成一个倍数", Op(BinOp.Mul, moved, K(16)), Op(BinOp.Shl, Op(BinOp.Add, moved, moved), K(3)));
+        Written("自己加自己再乘八，合成一个倍数", Op(BinOp.Shl, moved, K(4)), Op(BinOp.Mul, Op(BinOp.Add, moved, moved), K(8)));
+        Written("自己加自己再左移，合成一个倍数", Op(BinOp.Shl, moved, K(4)), Op(BinOp.Shl, Op(BinOp.Add, moved, moved), K(3)));
         Written("两次移位合成一次", Op(BinOp.Shl, x, K(5)), Op(BinOp.Shl, Op(BinOp.Shl, x, K(2)), K(3)));
         Written("相减抵消", K(0), Op(BinOp.Sub, Op(BinOp.Mul, x, K(2)), Op(BinOp.Shl, x, K(1))));
         Written("移出全部的位", K(0), Op(BinOp.Mul, Op(BinOp.Shl, x, K(63)), K(2)));
         var different = Op(BinOp.Add, x, Op(BinOp.Shl, y, K(1)));
         Written("反例：两个不同的值不合并", different, different);
         var load = new Load(x, 64);
-        Written("反例：两次读取内存不当成同一个值", Op(BinOp.Add, load, Op(BinOp.Mul, load, K(2))), Op(BinOp.Add, load, Op(BinOp.Mul, load, K(2))));
+        Written("反例：两次读取内存不当成同一个值", Op(BinOp.Add, load, Op(BinOp.Shl, load, K(1))), Op(BinOp.Add, load, Op(BinOp.Mul, load, K(2))));
         var narrow = Op(BinOp.Shl, new Ir.Convert(ConvKind.ZeroExtend, new Binary(BinOp.Mul, new Use(new(Storage.Gpr(1), 0), 32), Expr.C(3, 32), 32), 64), K(3));
         Written("反例：扩展前后的倍数不合并，窄的一边会溢出", narrow, narrow);
         Written("反例：移位的位数不是常量", Op(BinOp.Shl, x, y), Op(BinOp.Shl, x, y));
