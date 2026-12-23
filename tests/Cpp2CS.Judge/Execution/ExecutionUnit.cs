@@ -13,6 +13,7 @@ internal static class ExecutionUnit
         CheckBudget(checks);
         CheckStopped(index, checks);
         CheckAllocations(index, checks);
+        CheckBeyondContents(index, checks);
         CheckMethodRgctx(index, checks);
         CheckGenericVirtual(index, checks);
         CheckIntrinsics(index, checks);
@@ -118,6 +119,30 @@ internal static class ExecutionUnit
         Check("后分配的先用到", Created + "，" + Created + "，之后", (side, first, second) => { side.WriteValue(second + 0x18, 1, 4); side.WriteValue(first + 0x18, 1, 4); });
         Check("正常返回", Created + "，" + Created + "，return void，之后", (side, _, _) => side.Return("void"));
         Check("抛出别的异常", "throw System.NullReferenceException，之后", (side, _, _) => side.ThrowObject(side.ExceptionObject(index.Types.Corlib("System.NullReferenceException"))));
+    }
+
+    /// <summary>
+    /// 先执行的一侧越过运行时区已有内容一点去读，后合成的内容不能落到那里，另一侧在同一地址读到的才相同；离得太远的不下结论。
+    /// </summary>
+    private static void CheckBeyondContents(WorldIndex index, Assertions checks)
+    {
+        var world = new World(index, 0, new Hints([], []), null);
+        var side = new CilSide(world);
+        world.String("占到末尾");
+        var end = world.RuntimeTop;
+        checks.Equal(0UL, side.Read64(end), "末尾之外读到零");
+        checks.True(world.RuntimeTop >= end + 8, "读到的那一段算作已有内容");
+        var later = world.String("后来的");
+        checks.True(later >= end + 8 && Enumerable.Range(0, 8).All(i => world.Initial(end + (ulong)i) == 0), "以后合成的内容往后放，那里仍是零");
+        var top = world.RuntimeTop;
+        side.Read64(top - 8);
+        checks.Equal(top, world.RuntimeTop, "读已有的内容不占地方");
+        try
+        {
+            side.Read64(top + 0x1000);
+            checks.True(false, "离已有内容很远的地方应当不下结论");
+        }
+        catch (Unsupported) { checks.Equal(top, world.RuntimeTop, "离得太远的不占地方"); }
     }
 
     /// <summary>接口的泛型虚方法：虚表里取到的实现要对得上请求的接口方法，换成同一个类里别的泛型方法就不下结论。</summary>

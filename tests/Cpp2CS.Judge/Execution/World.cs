@@ -486,8 +486,20 @@ internal sealed partial class World
     public static bool Compared(ulong address) =>
         address - RuntimeBase < RuntimeSize || address - HeapBase < HeapSize;
 
-    /// <summary>落在运行时区、又还没有分配出去的地址。</summary>
-    public bool Unsynthesized(ulong address, int size) => address - RuntimeBase < RuntimeSize && address + (ulong)size > top;
+    /// <summary>一次读取最多越过已有内容多远。</summary>
+    private const ulong Beyond = 0x100;
+
+    /// <summary>
+    /// 先执行的一侧读到了运行时区已有内容的末尾之外。离末尾不远时把那一段也算作已有内容，是零：以后合成的东西往后放，
+    /// 另一侧在同一地址读到的还是零。离得太远的给出假，那里以后会放什么说不准。
+    /// </summary>
+    public bool Claim(ulong address, int size)
+    {
+        if (address - RuntimeBase >= RuntimeSize || address + (ulong)size <= top) return true;
+        if (address + (ulong)size - top > Beyond) return false;
+        Reserve((int)(address + (ulong)size - top), 1);
+        return true;
+    }
 
     /// <summary>比较时的初始值：Runtime 区取合成内容，Heap 区为 0。</summary>
     public byte Initial(ulong address) => address - RuntimeBase < (ulong)runtime.Length ? runtime[address - RuntimeBase] : (byte)0;
