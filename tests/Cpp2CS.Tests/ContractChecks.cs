@@ -1223,6 +1223,27 @@ internal static class ContractChecks
         check.True(Model(null).Escaped(-24, 4), "反例：签名未知的调用仍使栈上的地址逃逸");
         check.True(!Model(Callee(Transfer.Value, MemoryAccess.None, text)).Escaped(-24, 4) && !Model(Callee(Transfer.Value, MemoryAccess.None, text)).Unobserved(-16, 8), "引用类型的实参只供这次调用读取，范围未知");
         check.True(!Model(reference, CallKind.Tail, 0, 40).Escaped(-24, 4) && Model(reference, CallKind.Tail, 0, 32).Unobserved(-24, 4), "尾调用的栈实参在返回地址与影子空间之后");
+
+        // 经栈传入的副本指针：读到入口值时是副本的地址，槽在这之后改存别的局部也一样。地址可以由入口 SP 加偏移算出。
+        var incoming = abi.Convention.IncomingStackArgumentOffset(abi.DataLayout) + 32;
+        var callModel = new Cpp2CS.Machine.Lifting.FactsCallModel(GuardFacts(fixture), abi.Convention);
+        (bool Copy, bool Slot) Incoming(bool before, bool after, bool sum = false)
+        {
+            var slot = new FrameAddress(incoming);
+            Expr address = sum ? new Binary(BinOp.Add, new FrameAddress(0), Expr.C((ulong)incoming, 64), 64) : slot;
+            var (pointer, content) = (new Variable(Storage.Gpr(0), 1), new Variable(Storage.Gpr(3), 1));
+            var statements = new List<Stmt> { new Define(1, pointer, new Load(address, 64)), new Define(3, content, new Load(new Use(pointer, 64), 32)), new Return(5) { Value = new Use(content, 32) } };
+            if (after) statements.Insert(1, new Store(2, slot, Expr.C(7, 64)));
+            if (before) statements.Insert(0, new Store(0, slot, Expr.C(7, 32)));
+            var function = new MachineFunction { Entry = 0, Range = new(0, 6, CodeRegion.Managed, default), Blocks = [new(0) { Statements = statements }] };
+            var signature = new MachineSignature([new(0, word, Transfer.Copy, [new(Storage.Slot(32), 64, 0)], 4, MemoryAccess.Read)], null, null, 40);
+            return MemoryPromotion.Run(function, signature, c => new(c, [], null), abi, callModel, abi.Convention.StackPointer).TryGet(out var layout, out _)
+                ? (layout.Find(LocalSpace.Copy(0), 0, 4) is { Promoted: true }, layout.Find(LocalSpace.Frame, incoming, 8) is { Promoted: true }) : default;
+        }
+        check.Equal((true, true), Incoming(false, false), "栈上的副本指针：读出来就是副本的地址，槽自己也登记，把指针原样传走时要用它");
+        check.Equal((true, true), Incoming(false, true), "栈上的副本指针：读过之后槽里改存别的局部");
+        check.Equal((true, true), Incoming(false, false, sum: true), "栈上的副本指针：槽的地址写成帧地址加偏移");
+        check.True(!Incoming(true, false).Copy, "反例：读之前槽已经改写过一半，读出来的不是副本的地址");
     }
 
     private static void CheckPrivateSpills(Assertions check)

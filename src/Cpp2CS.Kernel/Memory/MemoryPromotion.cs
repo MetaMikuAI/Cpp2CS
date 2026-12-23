@@ -52,7 +52,9 @@ internal sealed class MemoryPromotion
     private readonly Dictionary<Variable, Expr> definitions = [];
     private readonly Dictionary<Variable, Expr> callResults = [];
     private readonly Dictionary<Storage, LocalSpace> pointers = [];
+    /// <summary>实参副本的指针经栈传入的槽，与读到指针入口值的那些读取。</summary>
     private readonly Dictionary<long, LocalSpace> stackPointers = [];
+    private readonly Dictionary<Load, LocalSpace> incoming = new(ReferenceEqualityComparer.Instance);
     private readonly List<Access> accesses = [];
     private readonly List<(Place Place, long? End, int Size, string Reason)> openAccesses = [];
     private Machine.Storage.FrameModel? frame;
@@ -71,18 +73,11 @@ internal sealed class MemoryPromotion
             pointers[value.Pieces[0].Register] = LocalSpace.Copy(value.Index);
         if (signature.Return is { Transfer: Transfer.ResultBuffer } result && result.Pieces[0].Register.Bank == Bank.Gpr)
             pointers[result.Pieces[0].Register] = LocalSpace.Result;
-        // 实参副本的指针经栈槽传入：槽里的 64 位值就是副本地址，只要函数不改写这个槽。
+        // 实参副本的指针经栈槽传入：槽里的 64 位值就是副本地址，直到函数改写这个槽（编译器会拿用完的实参槽存别的局部）。
         var incomingBase = abi.Convention.IncomingStackArgumentOffset(abi.DataLayout);
         foreach (var value in signature.Arguments.Where(a => a.Transfer == Transfer.Copy && a.Pieces[0].Register.Bank == Bank.Stack))
-        {
-            var slot = incomingBase + (long)value.Pieces[0].Register.Index;
-            if (!WritesFrame(slot, 8)) stackPointers[slot] = LocalSpace.Copy(value.Index);
-        }
+            stackPointers[incomingBase + (long)value.Pieces[0].Register.Index] = LocalSpace.Copy(value.Index);
     }
-
-    /// <summary>入口栈槽 [slot, slot+size) 是否被函数自己写入过。</summary>
-    private bool WritesFrame(long slot, int size) => function.Blocks.SelectMany(b => b.Statements).OfType<Store>()
-        .Any(s => s.Target is FrameAddress f && f.Offset < slot + size && slot < f.Offset + s.Value.Width / 8);
 
     public static RecoveryResult<MemoryLayout> Run(MachineFunction function, MachineSignature signature, Func<Call, CallShape> shapes,
         IManagedAbi abi, ICallModel calls, Storage stackPointer)
@@ -125,7 +120,7 @@ internal sealed class MemoryPromotion
             FrameAddress f => (LocalSpace.Frame, f.Offset),
             StackAllocation a => (LocalSpace.Dynamic(a.Site, a.Element), 0),
             Entry { Storage: var s } when pointers.TryGetValue(s, out var space) => (space, 0),
-            Load { Address: FrameAddress slot, Width: 64 } when stackPointers.TryGetValue(slot.Offset, out var space) => (space, 0),
+            Load load when incoming.TryGetValue(load, out var space) => (space, 0),
             Use { Variable: { Version: 0 } v } when pointers.TryGetValue(v.Storage, out var space) => (space, 0),
             Use { Variable: var v, Width: 64 } when definitions.TryGetValue(v, out var value) => ResolveRaw(value, depth + 1),
             Use { Variable: var v, Width: 64 } when callResults.TryGetValue(v, out var value) => ResolveRaw(value, depth + 1),
@@ -142,6 +137,7 @@ internal sealed class MemoryPromotion
         definitions.Clear();
         callResults.Clear();
         phis.Clear();
+        incoming.Clear();
         foreach (var block in function.Blocks)
             foreach (var statement in block.Statements)
             {
@@ -157,6 +153,13 @@ internal sealed class MemoryPromotion
                 if (statement is Phi phi) phis[phi.Target] = phi;
             }
         signs = new(definitions, phis);
+        if (stackPointers.Count > 0)
+            foreach (var block in function.Blocks)
+                for (var i = 0; i < block.Statements.Count; i++)
+                    foreach (var load in ExprMap.Operands(block.Statements[i]).SelectMany(ExprMap.Walk).OfType<Load>())
+                        if (load.Width == 64 && ResolveRaw(load.Address) is var (space, slot) && space == LocalSpace.Frame && stackPointers.TryGetValue(slot, out var copy)
+                            && (frame ??= new(function, new CallMemoryEffects(shapes, abi, settled: true))).Reach(block, i, slot, 8) is { Stores.Count: 0, FromEntry: true, Clobber: null, Exhausted: false })
+                            incoming[load] = copy;
 
         pointing.Clear();
         for (var changed = true; changed;)
@@ -278,7 +281,8 @@ internal sealed class MemoryPromotion
         switch (statement)
         {
             case Define define:
-                // 算出地址不是访问；它的每一处使用都会展开到来源。
+                // 算出地址不是访问；它的每一处使用都会展开到来源。地址从栈槽取来时，取的那一下是访问。
+                foreach (var load in ExprMap.Walk(define.Value).OfType<Load>().Where(incoming.ContainsKey)) Walk(load, "参与运算");
                 if (Resolve(define.Value) is null)
                     if (Points(define.Value)) WalkIndices(define.Value, "参与运算");
                     else Walk(define.Value, "参与运算");
