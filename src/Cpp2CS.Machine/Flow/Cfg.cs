@@ -45,6 +45,8 @@ public sealed class MachineFunction
     public int? EntryStackRemainder { get; set; }
     /// <summary>提升之后和每次清理之后核对规范写法，不合规的地方按 SSA 错误报出来（诊断选项）。</summary>
     public bool CheckForm { get; set; }
+    /// <summary>已经是规范写法的语句（按身份），与当时删去的定义个数；由 <see cref="Ssa.CanonicalForm"/> 维护，没有变过的不再看。</summary>
+    internal (HashSet<Stmt> Statements, int Removed)? Settled { get; set; }
 
     /// <summary>只记录解码成功的指令，后续拆块、复制和合成标签不改变原始边界。</summary>
     internal IReadOnlyDictionary<ulong, (ulong End, bool FallsThrough)>? Instructions { get; init; }

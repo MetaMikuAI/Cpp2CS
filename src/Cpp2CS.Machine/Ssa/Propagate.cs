@@ -16,13 +16,13 @@ public static class Propagate
 {
     public static void Run(MachineFunction function, Dominators dominators, IrStorage? stackPointer = null)
     {
-        while (true)
+        for (var first = true; ; first = false)
         {
             var changed = Substitute(function, dominators, stackPointer);
             changed |= EdgeConstants.Run(function) > 0;
             // 先删死定义再改写法：删去的记录里是原来写入的值，不是改写之后的。
             RemoveDead(function);
-            changed |= CanonicalForm.Run(function);
+            changed |= CanonicalForm.Run(function, first);
             if (!changed) break;
         }
     }
