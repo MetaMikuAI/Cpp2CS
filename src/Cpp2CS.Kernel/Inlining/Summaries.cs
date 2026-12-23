@@ -95,6 +95,29 @@ internal sealed class TemplateSummaries(ManagedTypes types, InlineEvidence evide
                 && p.State.Writes.All(w => TermTable.Immutable(w.Location) || run.Interpreter.Private(p.State, w.Location)));
     }
 
+    private readonly Dictionary<(MethodRef, int), bool> onlyContents = [];
+
+    /// <summary>
+    /// 方法只用引用形参 parameter（-1 为接收者）所指的内容：判断、返回值与抛出的对象里，这个地址只出现在按声明的类型读它的一个叶子的地方。
+    /// 比较两个引用是不是同一处、把地址带出来、换一种更宽的类型读到后面去的都不算：内容相同的两处，结果也可以不同。
+    /// </summary>
+    public bool UsesOnlyContents(Program program, int parameter)
+    {
+        if (onlyContents.TryGetValue((program.Method, parameter), out var known)) return known;
+        return onlyContents[(program.Method, parameter)] = Contents();
+
+        bool Contents()
+        {
+            var type = parameter < 0 ? program.Method.DeclaringType : (program.Method.Concrete(program.Method.Method.Parameters[parameter].Type) as ByRefRef)?.Element;
+            if (type is null || program.Body.Regions.Count > 0 || Execute(program, false) is not { } run) return false;
+            var (formal, leaves) = (run.Formals[parameter + 1], run.Interpreter.Leaves(type).Select(l => (l.Path, l.Width)).ToHashSet());
+            // 声明的叶子之一：地址就在它自己的位置上，没有别的用处。
+            bool Declared(Term term) => term is { Kind: TermKind.Read, Args: [{ Root: RootKind.Reference } place] } && ReferenceEquals(place.Args[0], formal) && leaves.Contains((TermTable.PathOf(place), term.Width));
+            bool Only(Term term) => Declared(term) || !ReferenceEquals(term, formal) && term.Args.All(Only);
+            return run.Paths.All(p => p.Phi.Concat(new[] { p.End.Value, p.End.Thrown?.Exception }.OfType<Term>()).All(Only));
+        }
+    }
+
     /// <summary>方法返回时某个形参（-1 为接收者）所指对象的字段里是什么：一个常量，或正是返回值（Constant 为 null）。</summary>
     internal readonly record struct Post(int Parameter, FieldRef Field, TypeRef Type, int Width, ulong? Constant);
 

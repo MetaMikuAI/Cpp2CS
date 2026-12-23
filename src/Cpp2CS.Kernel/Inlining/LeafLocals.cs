@@ -27,6 +27,8 @@ internal static class LeafLocals
                 return;
             }
             if (value is LocalValue local) whole.Remove(local.Variable);
+            // 取了某个字段的地址：经它改过之后，外面一层的读取也要看得到，拆开的各个局部却互不相干。
+            if (value is AddressValue taken) foreach (var held in ManagedValues.Walk(taken).OfType<LocalValue>()) whole.Remove(held.Variable);
             foreach (var child in ManagedValues.Children(value)) Visit(child);
         }
         foreach (var statement in statements)

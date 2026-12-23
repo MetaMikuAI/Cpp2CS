@@ -328,11 +328,27 @@ internal sealed class EntryFacts
         if (!facts.EscapedArgs.Contains(argIndex)) facts.NonNullArgs.Add(argIndex);
     }
 
-    private static void EscapeArg(State facts, int argIndex)
+    private void EscapeArg(State facts, int argIndex)
     {
         facts.EscapedArgs.Add(argIndex);
-        facts.NonNullArgs.Remove(argIndex);
+        Reassign(facts, argIndex);
     }
+
+    /// <summary>实参的内容可能变了：提到它的事实都作废。</summary>
+    private void Reassign(State facts, int argIndex)
+    {
+        facts.NonNullArgs.Remove(argIndex);
+        Kill(facts, v => ManagedValues.Walk(v).Any(w => w is ArgumentValue argument && argument.Index == argIndex));
+    }
+
+    /// <summary>值里读到的局部与实参没有别处拿着地址：拿着的话，中间的调用、经引用的写入都可能改到它，说过的事实随时不成立。只取地址的不算，地址本身不变。</summary>
+    private static bool Settled(ManagedValue value, State facts) => (facts.Escaped.Count == 0 && facts.EscapedArgs.Count == 0) || value switch
+    {
+        LocalValue local => !facts.Escaped.Contains(local.Variable),
+        ArgumentValue argument => !facts.EscapedArgs.Contains(argument.Index),
+        AddressValue address when RootLocal(address.Target) is not null || RootArg(address.Target) is not null => true,
+        _ => ManagedValues.Children(value).All(v => Settled(v, facts)),
+    };
 
     private static ArgumentValue? RootArg(ManagedValue value) => value switch
     {
@@ -341,31 +357,51 @@ internal sealed class EntryFacts
         _ => null,
     };
 
+    /// <summary>值里取的地址流到了别处：存进局部、位置，或参与运算。只在语句内用掉的不算：经它读一个字段，或按 ref 传给留不下引用的构造函数。</summary>
     private void EscapeAddresses(ManagedValue value, State facts)
     {
-        foreach (var address in ManagedValues.Walk(value).OfType<AddressValue>())
+        switch (value)
         {
-            if (RootLocal(address.Target) is { } local)
-            {
-                facts.Escaped.Add(local.Variable);
-                Redefine(facts, local.Variable);
-            }
-            else if (RootArg(address.Target) is { } arg)
-            {
-                EscapeArg(facts, arg.Index);
-            }
+            case FieldValue { Receiver: AddressValue used }:
+                EscapeAddresses(used.Target, facts);
+                return;
+            case IndirectValue { Address: AddressValue used }:
+                EscapeAddresses(used.Target, facts);
+                return;
+            case NewObjectValue created when !Interpreter.Retains(created.Constructor):
+                for (var i = 0; i < created.Arguments.Count; i++)
+                    if (created.Arguments[i] is AddressValue { Target: var lent } && i < created.Constructor.Method.Parameters.Count && created.Constructor.Concrete(created.Constructor.Method.Parameters[i].Type) is ByRefRef) Lend(lent, facts);
+                    else EscapeAddresses(created.Arguments[i], facts);
+                return;
+            case AddressValue address:
+                if (RootLocal(address.Target) is { } local)
+                {
+                    facts.Escaped.Add(local.Variable);
+                    Redefine(facts, local.Variable);
+                }
+                else if (RootArg(address.Target) is { } arg) EscapeArg(facts, arg.Index);
+                break;
         }
+        foreach (var child in ManagedValues.Children(value)) EscapeAddresses(child, facts);
+    }
+
+    /// <summary>地址只在调用期间交出去：里面的内容可能变了，返回之后没有别处拿着它。</summary>
+    private void Lend(ManagedValue target, State facts)
+    {
+        if (RootLocal(target) is { } local) Redefine(facts, local.Variable);
+        else if (RootArg(target) is { } argument) Reassign(facts, argument.Index);
+        else EscapeAddresses(target, facts);
     }
 
     /// <summary>判断过的条件此后成立：分支的一边，或检查没有抛出。</summary>
     private void Learn(ManagedValue condition, bool truth, State facts)
     {
-        if (Evaluable(condition)) facts.Literals[condition] = truth;
+        if (Evaluable(condition) && Settled(condition, facts)) facts.Literals[condition] = truth;
         // 条件先存进局部再判断时，局部定义里的比较同样成立。
         var known = Propagate(condition, facts);
         while (known is ComparisonValue { Condition: Cond.Eq or Cond.Ne, Left: var tested, Right: ConstantValue { Bits: 0 } } outer && tested is ComparisonValue or NegatedValue or BooleanValue)
             (known, truth) = (tested, truth == (outer.Condition == Cond.Ne));
-        if (Evaluable(known)) facts.Literals[known] = truth;
+        if (Evaluable(known) && Settled(known, facts)) facts.Literals[known] = truth;
         // 判断的正是某个位置刚写过的内容：对这个位置同样成立。合流之后各侧写进去的局部不同，判断的结果仍然相同。
         var (content, holds) = known is ComparisonValue { Condition: Cond.Eq or Cond.Ne, Left: LocalValue compared, Right: ConstantValue { Bits: 0 } } zero ? (compared, truth == (zero.Condition == Cond.Ne)) : (known, truth);
         if (content is LocalValue)
@@ -385,9 +421,7 @@ internal sealed class EntryFacts
         void Pass(ManagedValue operand, TypeRef? declared)
         {
             if (kept || declared is not ByRefRef || operand is not AddressValue { Target: var target }) EscapeAddresses(operand, facts);
-            else if (RootLocal(target) is { } local) Redefine(facts, local.Variable);
-            else if (RootArg(target) is { } argument) facts.NonNullArgs.Remove(argument.Index);
-            else EscapeAddresses(target, facts);
+            else Lend(target, facts);
         }
         if (invocation.Receiver is { } receiver) Pass(receiver, method.Method.Owner.IsValueType ? new ByRefRef(method.DeclaringType) : null);
         for (var i = 0; i < invocation.Arguments.Count; i++)
@@ -466,7 +500,7 @@ internal sealed class EntryFacts
                         }
                         break;
                     }
-                    if (Evaluable(value) && !Mentions(value, variable)) facts.Vars[variable] = value;
+                    if (Evaluable(value) && !Mentions(value, variable) && Settled(value, facts)) facts.Vars[variable] = value;
                     if (nonNull) AddNonNull(facts, variable);
                     break;
                 }
@@ -477,7 +511,7 @@ internal sealed class EntryFacts
                     if (s.Target is ArgumentValue argTarget)
                     {
                         EscapeAddresses(s.Value, facts);
-                        facts.NonNullArgs.Remove(argTarget.Index);
+                        Reassign(facts, argTarget.Index);
                         Kill(facts, v => MemoryReads(v).Any(read => Clobbers(s.Target, read)));
                         break;
                     }
@@ -507,7 +541,8 @@ internal sealed class EntryFacts
                     EscapeAddresses(s.Target, facts);
                     Kill(facts, v => MemoryReads(v).Any(read => Clobbers(s.Target, read)));
                     foreach (var key in facts.Known.Keys.Where(k => Clobbers(s.Target, k)).ToArray()) facts.Known.Remove(key);
-                    if (Evaluable(s.Target) && Evaluable(s.Value) && s.Target is not IndirectValue) facts.Known[s.Target] = s.Value;
+                    if (RootArg(s.Target) is { } holding) Reassign(facts, holding.Index);
+                    if (Evaluable(s.Target) && Evaluable(s.Value) && s.Target is not IndirectValue && Settled(s.Target, facts) && Settled(s.Value, facts)) facts.Known[s.Target] = s.Value;
                     break;
                 }
             case ManagedCall call:
@@ -521,7 +556,7 @@ internal sealed class EntryFacts
                     {
                         var holder = post.Parameter < 0 ? call.Invocation.Receiver : call.Invocation.Arguments[post.Parameter];
                         // 持有它的局部又被这次调用改写时，说的就不是同一个对象了。
-                        if (holder is not (LocalValue or ArgumentValue) || holder is LocalValue local && (local.Variable.Equals(call.Result?.Variable) || program.AddressTaken.Contains(local.Variable))) continue;
+                        if (holder is not (LocalValue or ArgumentValue) || holder is ArgumentValue given && changing.Contains(given.Index) || holder is LocalValue local && (local.Variable.Equals(call.Result?.Variable) || program.AddressTaken.Contains(local.Variable))) continue;
                         ManagedValue? content = post.Constant is { } bits ? new ConstantValue(bits, post.Type, post.Width) : call.Result is { } returned && !program.AddressTaken.Contains(returned.Variable) && returned.Type.Equals(post.Type) ? returned : null;
                         if (content is not null) facts.Known[new FieldValue(holder, post.Field, post.Type, post.Width)] = content;
                     }
@@ -551,7 +586,7 @@ internal sealed class EntryFacts
         for (var i = 0; i < values.Length; i++)
         {
             var target = edge.Copies[i].Target.Variable;
-            if (!program.AddressTaken.Contains(target) && Evaluable(values[i]) && edge.Copies.All(c => !Mentions(values[i], c.Target.Variable)))
+            if (!program.AddressTaken.Contains(target) && Evaluable(values[i]) && Settled(values[i], facts) && edge.Copies.All(c => !Mentions(values[i], c.Target.Variable)))
                 facts.Vars[target] = values[i];
             if (nonNull[i]) AddNonNull(facts, target);
         }

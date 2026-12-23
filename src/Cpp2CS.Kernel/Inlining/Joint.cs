@@ -73,6 +73,8 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     public IReadOnlySet<MethodRef> Opened { get; init; } = new HashSet<MethodRef>();
     /// <summary>方法体没有事件，也没有对外可见的写入。</summary>
     public Func<Program, bool>? ReadOnly { get; init; }
+    /// <summary>方法只用这个引用形参（-1 为接收者）所指的内容，不拿地址本身去比较或返回。</summary>
+    public Func<Program, int, bool>? OnlyContents { get; init; }
     /// <summary>发现：模板的形参（下标 0 为 this，i + 1 为第 i 个形参）。</summary>
     public Term[]? Formals { get; init; }
     /// <summary>发现：模板没有返回值时，它做出的值（构造函数写成的新值）。</summary>
@@ -464,11 +466,11 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     /// </summary>
     private bool OnlyRead(JointPath path, EventInfo a, int operand, Term x, Term y, Dictionary<Term, Term> trial)
     {
-        if (a is not { Kind: EventKind.Call, Identity: MethodRef method } || a.Virtual && method.Method.IsOverridable || method.Method.IsAbstract || ManagedTypes.HoldsReference(method.Concrete(method.Method.ReturnType))) return false;
+        if (a is not { Kind: EventKind.Call, Identity: MethodRef method } || a.Virtual && method.Method.IsOverridable || method.Method.IsAbstract || Interpreter.Retains(method)) return false;
         var index = a.Receiver is null ? operand : operand - 1;
         var type = index < 0 ? method.Method.Owner.IsValueType ? method.DeclaringType : null : index < method.Method.Parameters.Count && method.Concrete(method.Method.Parameters[index].Type) is ByRefRef { Element: var element } ? element : null;
         if (type is null || Solver.Apply(x) is not { Kind: TermKind.Address, Location: var from } || y is not { Kind: TermKind.Address, Location: var to }) return false;
-        if (ReadOnly is null || templates(method) is not { } template || !ReadOnly(template)) return false;
+        if (ReadOnly is null || templates(method) is not { } template || !ReadOnly(template) || OnlyContents?.Invoke(template, index) != true) return false;
         var (left, right) = (interpreter.ReadValue(path.A, from, type, false), interpreter.ReadValue(path.B, to, type, false));
         return left is not null && right is not null && Solver.MatchUnder(path.Phi, MapCells(Terms, path.CellMap, left), right, trial);
     }

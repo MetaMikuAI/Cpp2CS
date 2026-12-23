@@ -41,6 +41,7 @@ internal static partial class InlineRulesChecks
         ConstructionPlaces(check);
         Async(check);
         Access(check);
+        Lent(check);
     }
 
     private sealed class EmptyLayouts : ITypeLayouts

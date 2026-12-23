@@ -64,6 +64,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
 
     /// <summary>见 <see cref="Joint.ReadOnly"/>。</summary>
     public Func<Program, bool>? ReadOnly { get; init; }
+    /// <summary>见 <see cref="Joint.OnlyContents"/>。</summary>
+    public Func<Program, int, bool>? OnlyContents { get; init; }
     /// <summary>见 <see cref="Joint.Opened"/>。</summary>
     public IReadOnlySet<MethodRef> Opened { get; init; } = new HashSet<MethodRef>();
     /// <summary>值类型构造的证明：给定各叶子的值，解出构造函数与实参（9.2）。</summary>
@@ -313,10 +315,12 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         var activeCctors = program.Method.Method.Name == ".cctor" && program.Method.DeclaringType is DefinitionRef cctorOwner
             ? ImmutableHashSet.Create(InstantiationComparer.Instance, cctorOwner)
             : ImmutableHashSet.Create<DefinitionRef>(InstantiationComparer.Instance);
+        // 起点之前就交出过、别处还拿着的地址：中间的调用和经引用的写入都可能改到它。说不清交出过哪些时，取过地址的都算。
+        var leaked = attempt.Entry.Escaped.Concat(attempt.Entry.Detached ? program.AddressTaken : []).Select(v => attempt.Terms.CellRoot(0, v, FieldPath.Empty)).ToImmutableHashSet<Term>(ReferenceEqualityComparer.Instance);
         var side = new SideState
         {
             Frames = [frame], Initialized = attempt.Entry.Initialized, ActiveCctors = activeCctors, Entry = attempt.Entry.Value,
-            LeakedCells = attempt.Entry.Escaped.Select(v => attempt.Terms.CellRoot(0, v, FieldPath.Empty)).ToImmutableHashSet<Term>(ReferenceEqualityComparer.Instance),
+            LeakedCells = leaked, Exposed = leaked,
             Tracing = tracing, PendingAt = tracing ? (b, i) => HasPending(program.Blocks[b].Statements[i]) : null,
         };
         if (attempt.Candidate is { Kind: ReplacementKind.Construct, Constructed: { } local })
@@ -395,7 +399,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
                 Settled = p => Exits(attempt, new PathOutcome(p, null), out unsettled, true).Count > 0,
                 Eager = new HashSet<(Program, int, int)>(eager),
                 Strict = attempt.Strict,
-                ReadOnly = ReadOnly,
+                ReadOnly = ReadOnly, OnlyContents = OnlyContents,
                 Opened = Opened,
                 Formals = [.. attempt.Formals, .. attempt.Contents0.Values],
                 Produced = attempt.Outputs.TryGetValue(-1, out var made) ? a => attempt.Interpreter.ReadValue(a, attempt.OutputCell(made), made.Type, false) : null,
@@ -1639,6 +1643,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             foreach (var (location, value) in Whole(attempt, OwnWrites(attempt, exit).ToList()))
             {
                 if (moved.Contains(location)) continue;
+                // 出口处活跃的局部已经整个赋值（或没有变），地址在别处的也一样，不重复写。
+                if (location.Root == RootKind.Cell && location.Aux == 0 && TermTable.CellVariable(location) is var held && (expressions.ContainsKey(held) || prior.ContainsKey(held))) continue;
                 if (location.Root == RootKind.Cell && location.Aux == 0
                     && exit.Path.Path.CellMapInverse.ContainsKey(attempt.Interpreter.CellOf(location))
                     && !caller.LiveBefore(target.Block, target.Index).Contains(TermTable.CellVariable(location)))
@@ -1667,6 +1673,9 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         var entryValue = attempt.Entry.Value(local);
         var written = new List<ManagedValue>();
         var changed = false;
+        // 地址早就在别处、哪条路径上区域都没有写过它：内容就在原处，由各次调用留下，不用写回。
+        if (caller.Cells.Contains(variable) && attempt.Terms.CellRoot(0, variable, FieldPath.Empty) is var place
+            && group.All(e => e.Point.Exposed.Contains(place) && !e.Point.Writes.Any(w => w.Location.Root == RootKind.Cell && ReferenceEquals(attempt.Interpreter.CellOf(w.Location), place)))) return (false, null, false);
         foreach (var exit in group)
         {
             Term now;
@@ -1927,7 +1936,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             {
                 A = WithUnchanged(oldSide, shared), B = WithUnchanged(newSide, shared), Phi = attempt.Entry.Phi,
             };
-            var joint = new Joint(interpreter, templates, JointMode.Validation) { PathBudget = 512, Exact = attempt.Candidate.Exact, Expand = expand, ReadOnly = ReadOnly, Opened = Opened };
+            var joint = new Joint(interpreter, templates, JointMode.Validation) { PathBudget = 512, Exact = attempt.Candidate.Exact, Expand = expand, ReadOnly = ReadOnly, OnlyContents = OnlyContents, Opened = Opened };
             var outcomes = joint.Run(path, true);
             whole = joint.Whole;
             return outcomes.FirstOrDefault(o => !o.Success)?.Failure;
@@ -1971,7 +1980,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
     internal static SideState WithUnchanged(SideState side, IReadOnlySet<ulong> unchanged) => new()
     {
         Frames = side.Frames, Version = side.Version, Writes = side.Writes, Initialized = side.Initialized, ActiveCctors = side.ActiveCctors, Entry = side.Entry, Unchanged = unchanged,
-        AllocationTarget = side.AllocationTarget, Stop = side.Stop,
+        AllocationTarget = side.AllocationTarget, Stop = side.Stop, Exposed = side.Exposed, LeakedCells = side.LeakedCells,
     };
 }
 

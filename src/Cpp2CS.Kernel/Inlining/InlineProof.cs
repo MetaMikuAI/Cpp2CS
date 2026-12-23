@@ -132,7 +132,7 @@ internal sealed class InlineProof
 
     private LocalValue NewLocal(TypeRef type) => new(new Variable(Storage.Temp(1000 + nextLocal++), 1), type, types.ValueWidth(type));
 
-    private RegionProver Prover() => new(types, evidence, Template, NewLocal, Accessor) { ValueConstruction = ProveValueConstruction, ReadOnly = semantic.IsReadOnly, Opened = opened };
+    private RegionProver Prover() => new(types, evidence, Template, NewLocal, Accessor) { ValueConstruction = ProveValueConstruction, ReadOnly = semantic.IsReadOnly, OnlyContents = semantic.UsesOnlyContents, Opened = opened };
 
     // ---- 预算 ----
 

@@ -451,6 +451,8 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
         var type = path.Count > 0 ? path.Fields[^1] is { DeclaringType: DefinitionRef owner } field ? field.Field.Type.Substitute(owner.Arguments, []) : path.Fields[^1].Field.Type
             : location.Root == RootKind.Reference ? (location.Args[0].Hint as ByRefRef)?.Element
             : location.Root is RootKind.Element or RootKind.MultiElement ? (location.Args[0].Hint as ArrayRef)?.Element : null;
+        // ref IntPtr、ref byte 常是经 Unsafe.As 从别的类型转过来的（清空、复制一段引用就这样写），声明的类型说明不了那里放的是什么。
+        if (path.Count == 0 && type is not null && (ManagedTypes.IsNativePointer(type) || ManagedTypes.PrimitiveName(type) == "Byte" || ManagedTypes.IsVoid(type))) return null;
         return type is null || type.ContainsGenericParameter() ? null : ManagedTypes.IsReferenceType(type);
     }
 
@@ -673,20 +675,28 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
     /// <param name="kept">不算交出的操作数（按 <see cref="EventInfo.Operands"/> 的次序）：被调方只读它们所指的内容。</param>
     public void HandOver(SideState side, EventInfo evt, IReadOnlySet<int>? kept = null)
     {
+        var retains = Retains(evt);
         foreach (var operand in evt.Operands.Where((_, i) => kept?.Contains(i) != true))
-            if (evt.Kind == EventKind.Call || evt.Kind == EventKind.Construct && !Retains(evt)) EscapeForCall(side, operand);
+        {
+            if (evt.Kind == EventKind.Call || evt.Kind == EventKind.Construct && !retains) EscapeForCall(side, operand);
             else Escape(side, operand);
+            // 留得下引用的调用返回之后，别处仍拿着这个地址：以后再按 ref 传一次，也不会因此重新归本方法私有。
+            if (retains && solver.Apply(operand) is { Kind: TermKind.Address, Location: { Root: RootKind.Cell } lent }) side.LeakedCells = side.LeakedCells.Add(CellOf(lent));
+        }
     }
 
     /// <summary>
     /// 调用能不能把收到的引用留到返回之后：引用只能放在 ref 或 ref struct 里，所以要有这样的返回值、新值，或能写入它们的形参与接收者。
-    /// 返回指针的也算，取地址的方法就是这样把它转成指针的。
+    /// 带出指针的也算，取地址的方法就是这样把它转成指针的：返回值，或另一个按引用传的实参里有指针或原生整数。
     /// </summary>
     private static bool Retains(EventInfo evt) => evt.Identity is not MethodRef method || evt.ResultType is { } result && ManagedTypes.HoldsReference(result) || Retains(method);
 
     internal static bool Retains(MethodRef method)
     {
         if (ManagedTypes.Addresses(method.Concrete(method.Method.ReturnType)).Any()) return true;
+        var places = method.Method.Parameters.Select(p => (method.Concrete(p.Type) as ByRefRef)?.Element).OfType<TypeRef>()
+            .Concat(!method.Method.IsStatic && method.Method.Owner.IsValueType ? [method.DeclaringType] : []).ToArray();
+        if (places.Length > 1 && places.Any(p => ManagedTypes.Addresses(p).Any())) return true;
         return !method.Method.IsStatic && ManagedTypes.HoldsReference(method.DeclaringType)
             || method.Method.Parameters.Any(p => ManagedTypes.HoldsReference(method.Concrete(p.Type) is ByRefRef { Element: var element } ? element : method.Concrete(p.Type)));
     }

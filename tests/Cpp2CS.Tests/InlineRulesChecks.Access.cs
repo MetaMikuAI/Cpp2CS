@@ -492,6 +492,18 @@ internal static partial class InlineRulesChecks
             check.Equal(changed ? 0 : 1, facts.Literals.Count, changed ? "访问权限：结构体实参取过地址之后，判过的条件不再成立" : "访问权限：结构体实参判过的条件隔着调用仍成立");
             if (!changed) check.True(Lab.Found(result, canceled)?.Invocation.Receiver is FieldValue, "访问权限：经结构体实参的字段折回实例属性");
         }
+        // 先整个抄一份，再改实参的一个字段：抄下来的还是原来的内容。
+        foreach (var written in new[] { false, true })
+        {
+            var f = new Lab();
+            var (token, fields) = f.Open("Token", ("source", f.Object), ("tag", f.E.Int32));
+            var type = Env.Ref(token);
+            var caller = f.Caller(f.E.Int32, ("t", type), ("n", type));
+            var copy = f.Local(1, type);
+            var facts = new EntryFacts(Recovery.Inlining.Program.Compile(f.One(caller, f.Let(0x10, copy, f.Arg(0, type)),
+                new ManagedStore(0x11, f.Field(f.Arg(written ? 0 : 1, type), fields[1]), f.Int(5)), new ManagedReturn(0x12, f.Int(1))), f.E.Types)).At(0, 2);
+            check.Equal(!written, facts.Vars.ContainsKey(copy.Variable), written ? "事实：结构体实参改过字段之后，与先前抄下的那一份不同" : "事实：改的是另一个实参");
+        }
     }
 
     /// <summary>flag = !value：写进去的是常量时，由取反解出实参。</summary>
