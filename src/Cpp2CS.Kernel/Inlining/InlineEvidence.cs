@@ -44,18 +44,17 @@ internal sealed class InlineEvidence(ManagedTypes types, MethodRef caller, Func<
             return $"{definition.Name} 对调用方不可访问";
         if (definition.IsStatic && !method.DeclaringType.Equals(initialized)
             && !(method.DeclaringType is DefinitionRef owner && initializedTypes?.Contains(owner) == true)
-            && definition.Owner.Methods.Any(m => m.Name == ".cctor"))
+            && ClassInitialization.HasClassConstructor(definition.Owner) && !ClassInitialization.ConstructedAtStartup(definition.Owner))
             return $"{definition.Name} 会额外触发访问器所属类型的静态初始化";
         return null;
     }
 
     /// <summary>
     /// 值类型的实例方法在调用点触发初始化的类型；不触发时为 null。原生代码内联的若是这个调用，区域开始时应当有这次初始化；
-    /// 没有时内联的是别的方法（如嵌套的包装类型直接读字段的那一个），写成这个调用会多出一次。启动时就构造的类型没有这次初始化。
+    /// 没有时内联的是别的方法（如嵌套的包装类型直接读字段的那一个），写成这个调用会多出一次。
     /// </summary>
     public DefinitionRef? Initializes(MethodRef method) =>
-        method.Method is { IsStatic: false, Owner.IsValueType: true } && ClassInitialization.TriggersOnCall(method, caller, types.Model.Il2CppVersion)
-            && !ClassInitialization.ConstructedAtStartup(method.Method.Owner) ? method.DeclaringType as DefinitionRef : null;
+        method.Method is { IsStatic: false, Owner.IsValueType: true } && ClassInitialization.TriggersOnCall(method, caller, types.Model.Il2CppVersion) ? method.DeclaringType as DefinitionRef : null;
 
     /// <summary>
     /// 在 (block, index) 写成对 method 的调用时，它触发的类初始化原来就在这里：不触发，或到这里已经初始化，或接着的第一个有副作用的操作自己触发。

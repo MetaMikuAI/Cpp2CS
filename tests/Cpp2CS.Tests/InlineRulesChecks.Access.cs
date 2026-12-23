@@ -82,6 +82,7 @@ internal static partial class InlineRulesChecks
     {
         Access_AnotherInstanceOfTheReceiver(check);
         Access_GetterDeclaresBaseType(check);
+        Access_TypeConstructedAtStartup(check);
         Access_BoxedBaseCall(check);
         Access_NestedMergeKeepsInterface(check);
         Access_InternalCallNames(check);
@@ -127,6 +128,33 @@ internal static partial class InlineRulesChecks
         check.True(Folded(wide) is { } based && based.Target.Type.Equals(Env.Ref(parent)) && based.Value.Type.Equals(Env.Ref(parent)) && based.Value is StaticFieldValue { Accessor: { } accessor } && accessor.ValueType.Equals(Env.Ref(parent)),
             "访问权限：使用处接受基类时，局部与读出的值都按属性声明的类型");
         check.True(Folded(narrow) is { } kept && kept.Target.Type.Equals(Env.Ref(hidden)), "访问权限：使用处要求派生类时保持原样");
+    }
+
+    /// <summary>启动时提前构造的类型没有初始化检查：折回它的实例方法不要求调用方有这次初始化。</summary>
+    private static void Access_TypeConstructedAtStartup(Assertions check)
+    {
+        foreach (var eager in new[] { true, false })
+        {
+            var f = new Lab();
+            var (turn, fields) = f.Open("Turn", ("x", f.E.Int32));
+            var type = Env.Ref(turn);
+            f.E.AddMethod(turn, ".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.RTSpecialName, f.E.Void);
+            if (eager)
+            {
+                var attribute = f.E.AddType(f.E.Core, "Unity.IL2CPP.CompilerServices", "Il2CppEagerStaticClassConstructionAttribute", TypeAttributes.NotPublic | TypeAttributes.Class);
+                turn.CustomAttributes = [new CustomAttributeDef(f.E.AddMethod(attribute, ".ctor", MethodAttributes.Public | MethodAttributes.RTSpecialName, f.E.Void), [], [], [])];
+            }
+            var secret = f.Hidden(f.Pool, "Angles", f.E.Void, ("x", f.E.Int32));
+            var instance = f.Instance(turn, "Show", f.E.Void);
+            var fixedOne = f.Method(turn, "Reset", f.E.Void);
+            ManagedValue X(int owner) => f.Field(new ArgumentValue(owner, new ByRefRef(type), 64), fields[0]);
+            var caller = f.Caller(f.E.Void, ("t", new ByRefRef(type)));
+            check.Equal(eager, Lab.Found(f.Fold(caller, f.One(caller, f.Secret(0x10, secret, null, null, X(0)), new ManagedReturn(0x11, null)),
+                (instance, f.One(instance, f.Call(1, secret, null, null, X(-1)), new ManagedReturn(2, null)))), instance) is not null, $"访问权限：值类型的实例方法，类型{(eager ? "在启动时构造" : "要先初始化")}");
+            check.Equal(eager, Lab.Found(f.Fold(caller, f.One(caller, f.Secret(0x10, secret, null, null, f.Int(3)), new ManagedReturn(0x11, null)),
+                (fixedOne, f.One(fixedOne, f.Call(1, secret, null, null, f.Int(3)), new ManagedReturn(2, null)))), fixedOne) is not null, $"访问权限：静态方法，类型{(eager ? "在启动时构造" : "要先初始化")}");
+            check.Equal(!eager, ClassInitialization.TriggersOnStaticField(turn), "访问权限：启动时构造的类型，读静态字段不触发初始化");
+        }
     }
 
     /// <summary>值类型里的 base.M()：装箱值直接作接收者；它还有别的用处、或是分派调用时不动。</summary>

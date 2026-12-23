@@ -14,10 +14,14 @@ public static class ClassInitialization
     public static bool HasClassConstructor(TypeRef type) => type is DefinitionRef d && HasClassConstructor(d.Definition);
 
     /// <summary>
-    /// 带 Il2CppEagerStaticClassConstruction 特性的类型在运行时启动时就构造，生成器在任何访问处都不插检查。
+    /// 启动时提前构造的类型（<c>Il2CppEagerStaticClassConstruction</c>）：运行时在任何托管方法之前构造它，生成器在哪里都不为它插初始化检查，
+    /// 因此没有哪个操作触发它的初始化。
     /// </summary>
     public static bool ConstructedAtStartup(TypeDef type) =>
-        type.CustomAttributes.Any(a => a.Constructor.Owner.FullName == "Unity.IL2CPP.CompilerServices.Il2CppEagerStaticClassConstructionAttribute");
+        type.CustomAttributes.Any(a => a.Constructor.Owner is { Name: "Il2CppEagerStaticClassConstructionAttribute", Namespace: "Unity.IL2CPP.CompilerServices" });
+
+    /// <summary>类型是否由触发它的操作来初始化：有静态构造函数，且不在启动时提前构造。</summary>
+    private static bool InitializesOnUse(TypeDef type) => HasClassConstructor(type) && !ConstructedAtStartup(type);
 
     /// <summary>ECMA-335 II.10.5.3.1 精确初始化：无 beforefieldinit 且定义 .cctor。</summary>
     public static bool HasPreciseInitializer(TypeDef type) =>
@@ -26,12 +30,12 @@ public static class ClassInitialization
     public static bool HasPreciseInitializer(TypeRef type) => type is DefinitionRef d && HasPreciseInitializer(d.Definition);
 
     /// <summary>静态字段读写或取址（ldsfld / stsfld / ldsflda，含线程静态字段）：定义 .cctor 即触发，不看 beforefieldinit。</summary>
-    public static bool TriggersOnStaticField(TypeDef owner) => HasClassConstructor(owner);
+    public static bool TriggersOnStaticField(TypeDef owner) => InitializesOnUse(owner);
 
-    public static bool TriggersOnStaticField(TypeRef owner) => HasClassConstructor(owner);
+    public static bool TriggersOnStaticField(TypeRef owner) => owner is DefinitionRef d && InitializesOnUse(d.Definition);
 
     /// <summary>值类型装箱（box）：运行时 Object::Box 经 NewAllocSpecific 调用 Runtime::ClassInit，定义 .cctor 即触发。</summary>
-    public static bool TriggersOnBox(TypeRef type) => HasClassConstructor(type);
+    public static bool TriggersOnBox(TypeRef type) => type is DefinitionRef d && InitializesOnUse(d.Definition);
 
     /// <summary>
     /// 对象创建（newobj）：
@@ -39,7 +43,7 @@ public static class ClassInitialization
     /// 值类型在 IL2CPP 下展开为清零与构造调用，beforefieldinit 值类型不插初始化检查，无 beforefieldinit 维持 ECMA 精确规则。
     /// </summary>
     public static bool TriggersOnNewObject(TypeDef type) =>
-        type.IsValueType ? HasPreciseInitializer(type) : HasClassConstructor(type);
+        InitializesOnUse(type) && (!type.IsValueType || HasPreciseInitializer(type));
 
     public static bool TriggersOnNewObject(TypeRef type) => type is DefinitionRef d && TriggersOnNewObject(d.Definition);
 
@@ -53,7 +57,7 @@ public static class ClassInitialization
     private static bool TriggersOnCall(MethodDef callee, double il2CppVersion)
     {
         var owner = callee.Owner;
-        if (!HasClassConstructor(owner)) return false;
+        if (!InitializesOnUse(owner)) return false;
         if (callee.IsStatic)
             return owner.IsValueType ? HasPreciseInitializer(owner) : true;
         if (callee.Name == ".ctor")
@@ -80,7 +84,7 @@ public static class ClassInitialization
         return true;
     }
 
-    /// <summary>进入方法时声明类型是否已保证初始化完成：本类 .cctor 正在运行，或声明类型为精确初始化（非 beforefieldinit）。</summary>
+    /// <summary>进入方法时声明类型是否已保证初始化完成：本类 .cctor 正在运行，声明类型为精确初始化（非 beforefieldinit），或在启动时提前构造。</summary>
     public static bool OwnerInitializedOnEntry(MethodDef method) =>
-        method.Name == ".cctor" || HasPreciseInitializer(method.Owner);
+        method.Name == ".cctor" || HasPreciseInitializer(method.Owner) || ConstructedAtStartup(method.Owner);
 }
