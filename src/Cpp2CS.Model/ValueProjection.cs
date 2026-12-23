@@ -29,6 +29,16 @@ public sealed partial class ManagedTypes
     }
 
     /// <summary>
+    /// 第 offset 字节是对齐留下的填充，不属于任何字段。声明了大小的类型（固定缓冲区只有首元素一个字段）在最后一个字段之后的字节也是内容。
+    /// </summary>
+    public bool IsPadding(DefinitionRef structure, int offset)
+    {
+        var fields = Fields(structure).ToArray();
+        if (fields.Any(f => f.Bit / 8 <= offset && offset < (f.Bit + f.Width + 7) / 8 && !(f.Type is DefinitionRef inner && Kind(inner) == TypeKind.Struct && IsPadding(inner, offset - f.Bit / 8)))) return false;
+        return structure.Definition.ClassSizeIsDefault != false || fields.Any(f => f.Bit / 8 > offset);
+    }
+
+    /// <summary>
     /// 位范围恰好对应一个字段；不跨字段、不解释填充。布尔最低位可代表整个布尔字段。
     /// 显式布局中同一段位可能既是直接字段又在重叠的结构体字段之内，取直接字段；布局不重叠时两者不会同时成立。
     /// </summary>

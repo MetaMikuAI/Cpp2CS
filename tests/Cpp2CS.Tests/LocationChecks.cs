@@ -11,7 +11,7 @@ using Cpp2CS.Recovery.Values;
 
 namespace Cpp2CS.Tests;
 
-/// <summary>元素下标的倍数与截断怎样定位。</summary>
+/// <summary>元素下标的倍数与截断、跨几个字段的写入怎样定位。</summary>
 internal static class LocationChecks
 {
     private sealed class ArgumentEnvironment : IValueEnvironment
@@ -25,6 +25,9 @@ internal static class LocationChecks
     {
         Multiples(check);
         TruncatedIndex(check);
+        SpanningLeader(check);
+        ZeroedStructures(check);
+        DeclaredSize(check);
     }
 
     private static Expr Argument(int index, int width = 64) => new Use(new Variable(Storage.Gpr(index), 0), width);
@@ -146,6 +149,49 @@ internal static class LocationChecks
         check.True(Written(x, narrow) is (null, 1), "反例：两边宽度不同时留洞，不截断");
     }
 
+    /// <summary>复制结构体字段时，第一次写入可以一次搬过几个成员。</summary>
+    private static void SpanningLeader(Assertions check)
+    {
+        var f = new FoldedCallChecks.Fixture();
+        const int header = TypeLayout.ObjectHeaderSize;
+        FieldDef Field(TypeDef owner, int index, TypeRef type, int offset, FieldAttributes access) => new() { Index = index, Owner = owner, Name = $"F{index}", Type = type, Attributes = access, Offset = offset };
+        TypeDef Package(string name, FieldAttributes access)
+        {
+            var type = f.AddType("Tests.dll", name, TypeAttributes.Public, valueType: true);
+            type.Size = 24;
+            type.Fields = [Field(type, 0, f.Object, 0, access), Field(type, 1, f.Object, 8, access), Field(type, 2, f.Int64, 16, access)];
+            return type;
+        }
+        int Whole(FieldAttributes access, int first = 128, long at = 0, bool rest = true)
+        {
+            var package = Package($"Package{access}{first}{at}{rest}", access);
+            var host = f.AddType("Tests.dll", $"Host{access}{first}{at}{rest}", TypeAttributes.Public);
+            host.Size = 48;
+            host.Fields = [Field(host, 0, f.Int64, 0, FieldAttributes.Public), Field(host, 1, new DefinitionRef(package, []), 8, FieldAttributes.Public), Field(host, 2, f.Int64, 32, FieldAttributes.Public), Field(host, 3, f.Int64, 40, FieldAttributes.Public)];
+            var caller = f.AddMethod(f.AddType("Tests.dll", $"Other{access}{first}{at}{rest}", TypeAttributes.Public), "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000502,
+                f.Param("target", new DefinitionRef(host, [])), f.Param("source", new ByRefRef(new DefinitionRef(package, []))));
+            var (low, high) = (new Variable(Storage.Vec(0), 1), new Variable(Storage.Vec(1), 1));
+            var leader = new Store(0x18, Plus(Argument(0), header + 8 + at), new Use(low, first));
+            // 中间夹着同一对象另一个字段的写入，只能按区域合并。
+            Stmt[] writes = [leader, new Store(0x1c, Plus(Argument(0), header + 32), Expr.C(1, 64)), .. rest ? [new Store(0x20, Plus(Argument(0), header + 8 + first / 8), new Use(high, 192 - first))] : Array.Empty<Stmt>()];
+            var (_, oracle, _, _) = Analyze(f, caller, [new Define(0x10, low, new Load(Argument(1), first)), new Define(0x14, high, new Load(Plus(Argument(1), first / 8), 192 - first)), .. writes]);
+            return oracle.StoreGroupOf(leader) switch
+            {
+                null => 0,
+                { Target: { Path: [{ Field.Name: "F1" }], Type: DefinitionRef { Definition: var type } } } group when type == package => group.Members.Count,
+                _ => -1,
+            };
+        }
+        check.True(Whole(FieldAttributes.Private) == 2, "第一次写入跨过几个成员时，仍合成整个结构体字段的赋值");
+        check.True(Whole(FieldAttributes.Private, first: 64) == 2, "第一次写入正好是一个成员时照旧合并");
+        check.True(Whole(FieldAttributes.Private, rest: false) == 0, "反例：没有写满整个结构体时不合并");
+        check.True(Whole(FieldAttributes.Public) == 0, "反例：成员都能直接访问时逐个字段写出");
+        check.True(Whole(FieldAttributes.Private, at: -8) == 0, "反例：第一次写入从结构体之前开始时不合并");
+    }
+
+    private static FieldDef Member(TypeDef owner, int index, TypeRef type, int offset, FieldAttributes access = FieldAttributes.Public) =>
+        new() { Index = index, Owner = owner, Name = $"F{index}", Type = type, Attributes = access, Offset = offset };
+
     /// <summary>按完整流程写出方法体，返回各语句与洞的个数。</summary>
     private static (ManagedStatement[] Statements, int Holes) Lowered(FoldedCallChecks.Fixture f, MethodDef caller, params Stmt[] statements)
     {
@@ -158,5 +204,83 @@ internal static class LocationChecks
         var analysis = new MethodAnalysis(method, 0, signature, function, new(), environment.Layout, ValueModel.Build(function, environment)) { Environment = environment };
         var lowered = MethodDecompiler.Lower(analysis, f.Types, facts, _ => null, _ => null);
         return (lowered.Body?.Blocks.SelectMany(b => b.Statements).ToArray() ?? [], lowered.Holes.Count);
+    }
+
+    /// <summary>几次清零盖满外层结构体，其中一次属于内层结构体的写入组：外层剩下的字段也要写到。</summary>
+    private static void ZeroedStructures(Assertions check)
+    {
+        const int header = TypeLayout.ObjectHeaderSize;
+        // 对象依次是一个整数、外层结构体（内层 count 个整数，再加一个整数）、三个整数。
+        // 返回每个字段最后一次写入的是不是零；没有写过的不在里面。
+        Dictionary<string, bool> Written(int count, params (int At, int Width, bool Zero)[] writes)
+        {
+            var f = new FoldedCallChecks.Fixture();
+            TypeDef Structure(string name, FieldAttributes access, params TypeRef[] fields)
+            {
+                var type = f.AddType("Tests.dll", name, TypeAttributes.Public, valueType: true);
+                var at = 0;
+                type.Fields = [.. fields.Select((t, i) => { var member = Member(type, i, t, at, access); at += f.Types.Size(t); return member; })];
+                type.Size = at;
+                return type;
+            }
+            var inner = new DefinitionRef(Structure("Inner", FieldAttributes.Private, [.. Enumerable.Repeat(f.Int64, count)]), []);
+            var outer = new DefinitionRef(Structure("Outer", FieldAttributes.Public, inner, f.Int64), []);
+            var host = f.AddType("Tests.dll", "Host", TypeAttributes.Public);
+            var end = 16 + count * 8;
+            host.Size = end + 24;
+            host.Fields = [Member(host, 0, f.Int64, 0), Member(host, 1, outer, 8), .. Enumerable.Range(0, 3).Select(i => Member(host, 2 + i, f.Int64, end + i * 8))];
+            var caller = f.AddMethod(f.AddType("Tests.dll", "Other", TypeAttributes.Public), "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000503, f.Param("target", new DefinitionRef(host, [])), f.Param("value", f.Int64));
+            var (lowered, holes) = Lowered(f, caller, [.. writes.Select((w, i) => new Store(0x10 + (ulong)i * 4, Plus(Argument(0), header + w.At), w.Zero ? Expr.C(0, w.Width) : Argument(1)))]);
+            var known = new Dictionary<string, bool>();
+            string? Path(ManagedValue value) => value is AddressValue { Target: var target } ? Path(target) : value is not FieldValue { Field: var field, Receiver: var receiver } ? null
+                : receiver is ArgumentValue ? field.Field.Name : Path(receiver) is { } outside ? $"{outside}.{field.Field.Name}" : null;
+            foreach (var store in lowered.OfType<ManagedStore>())
+            {
+                if (Path(store.Target) is not { } path) continue;
+                static bool Zero(ManagedValue value) => value is ConstantValue { Bits: 0 };
+                // 组合出的结构体没有列出的叶子是零。
+                if (store.Target.Type is DefinitionRef structure && f.Types.Kind(structure) == TypeKind.Struct)
+                    foreach (var leaf in f.Types.Projections(structure))
+                        known[path + string.Concat(leaf.Path.Select(p => "." + p.Field.Name))] = store.Value is ComposedValue composed && composed.Leaves.All(l => !l.Path.SequenceEqual(leaf.Path) || Zero(l.Value));
+                else known[path] = Zero(store.Value);
+            }
+            if (holes > 0) known["洞"] = true;
+            return known;
+        }
+        bool Zeroed(int count, params (int, int, bool)[] writes) => Written(count, writes) is var known
+            && (known.ContainsKey("洞") || known.GetValueOrDefault("F1.F1") && Enumerable.Range(0, count).All(i => known.GetValueOrDefault($"F1.F0.F{i}")));
+        check.True(Zeroed(3, (8, 128, true), (48, 64, true), (24, 64, true), (32, 128, true)), "内层由隔开的两次写入合成时，外层剩下的字段不能漏写");
+        check.True(Zeroed(2, (8, 64, true), (16, 64, true), (40, 64, true), (24, 128, true)), "内层由相邻两次写入合成时也一样");
+        check.True(Written(2, (8, 128, true), (24, 128, true)) is var direct && !direct.ContainsKey("洞") && Zeroed(2, (8, 128, true), (24, 128, true)), "外层由两次写入盖满、第二次跨出末尾时整体清零");
+        // 内层的一个字段随后写了别的值：外层的清零不能盖掉它。
+        var mixed = Written(2, (8, 64, true), (40, 64, true), (24, 128, true), (16, 64, false));
+        check.True(mixed.ContainsKey("洞") || !mixed.GetValueOrDefault("F1.F0.F1", true) && mixed.GetValueOrDefault("F1.F0.F0") && mixed.GetValueOrDefault("F1.F1"), "反例：写入组里有不是零的值时，外层的清零不能盖掉它");
+    }
+
+    /// <summary>声明了大小的值类型（固定缓冲区只有首元素一个字段）：字段之后的字节也是内容，不是填充。</summary>
+    private static void DeclaredSize(Assertions check)
+    {
+        const int header = TypeLayout.ObjectHeaderSize;
+        int Members(bool declared, bool whole)
+        {
+            var f = new FoldedCallChecks.Fixture();
+            var buffer = f.AddType("Tests.dll", "Buffer", TypeAttributes.Public, valueType: true, sized: declared);
+            buffer.Size = 16;
+            buffer.Fields = [Member(buffer, 0, f.Int64, 0)];
+            var holder = f.AddType("Tests.dll", "Holder", TypeAttributes.Public, valueType: true);
+            holder.Size = 24;
+            holder.Fields = [Member(holder, 0, new DefinitionRef(buffer, []), 0, FieldAttributes.Private), Member(holder, 1, f.Int64, 16, FieldAttributes.Private)];
+            var host = f.AddType("Tests.dll", "Host", TypeAttributes.Public);
+            host.Size = 40;
+            host.Fields = [Member(host, 0, new DefinitionRef(holder, []), 0), Member(host, 1, f.Int64, 24)];
+            var caller = f.AddMethod(f.AddType("Tests.dll", "Other", TypeAttributes.Public), "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000504, f.Param("target", new DefinitionRef(host, [])), f.Param("value", f.Int64));
+            var leader = new Store(0x10, Plus(Argument(0), header), Argument(1));
+            var (_, oracle, _, _) = Analyze(f, caller, [leader, new Store(0x14, Plus(Argument(0), header + 24), Expr.C(1, 64)),
+                .. whole ? [new Store(0x18, Plus(Argument(0), header + 8), Argument(1))] : Array.Empty<Stmt>(), new Store(0x1c, Plus(Argument(0), header + 16), Argument(1))]);
+            return oracle.StoreGroupOf(leader)?.Members.Count ?? 0;
+        }
+        check.True(Members(declared: false, whole: false) == 2, "没有写的字节是对齐留下的填充时合成整体赋值");
+        check.True(Members(declared: true, whole: false) == 0, "反例：只写固定缓冲区的首元素时，不能合成整体赋值把其余元素清零");
+        check.True(Members(declared: true, whole: true) == 3, "固定缓冲区全部写到时照旧合成整体赋值");
     }
 }

@@ -103,7 +103,7 @@ public sealed partial class TypeOracle
         var leader = (Store)statements[i];
         var operands = values.Operands(leader);
         var origin = AccessAddress(operands[0]);
-        if (origin.Index is not null || operands[1].Width % 8 != 0 || Locate(operands[0], operands[1].Width) is not { Path.Count: > 1 } leaf) return null;
+        if (origin.Index is not null || operands[1].Width % 8 != 0 || Leading(operands[0], operands[1].Width) is not { Path.Count: > 1 } leaf) return null;
         for (var k = 1; k < leaf.Path.Count; k++)
         {
             var field = leaf.Path[k - 1];
@@ -130,7 +130,7 @@ public sealed partial class TypeOracle
                     || members.Any(m => m.Offset < to && target.Offset < m.Offset + m.Value.Width / 8 && !SameBytes(m.Value, m.Offset, storeOperands[1], target.Offset))) break;
                 members.Add((store, storeOperands[0], storeOperands[1], target.Offset));
             }
-            bool Padding(long at) => !leaves.Any(l => l.Bit / 8 <= at - start && at - start < (l.Bit + l.Width + 7) / 8);
+            bool Padding(long at) => types.IsPadding(structure, (int)(at - start));
             if (members.Count == 0 || members.FirstOrDefault(m => m.Offset == start) is not { Store: not null } first
                 || Covering(members, start, size * 8, Padding) is not { } pieces
                 || Locate(first.Address, size * 8) is not { } location || !location.Type.Equals(structure)) continue;
@@ -138,6 +138,10 @@ public sealed partial class TypeOracle
         }
         return null;
     }
+
+    /// <summary>写入起点处的字段。写入可以比一个字段宽（一次搬两个引用），这时按起点处最宽的那个字段定位。</summary>
+    private Location? Leading(Sym address, int width) =>
+        Locate(address, width) ?? new[] { 64, 32, 16, 8 }.Where(w => w < width).Select(w => Locate(address, w)).FirstOrDefault(l => l is not null);
 
     /// <summary>
     /// store 所在的清零序列：同一块中相邻、与它同根且无下标、值为零的写入，之间只有不读内存的定义、空语句与写屏障。
