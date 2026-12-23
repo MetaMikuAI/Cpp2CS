@@ -301,6 +301,7 @@ internal static class ExceptionStackValues
         var changed = false;
         var buffers = new HashSet<long>();
         HashSet<Block>? normal = null;
+        HashSet<long>? lengths = null;
         foreach (var block in function.Blocks.ToArray())
             for (var i = 0; i < block.Statements.Count; i++)
             {
@@ -326,9 +327,13 @@ internal static class ExceptionStackValues
                                 return store.Value is Use { Width: 64 } value ? value.Variable : null;
                     return null;
                 }
+                // 数组止于上方的 32 位长度槽；没有找到时按最多九格算。
+                lengths ??= Lengths(function, Pushes, layout);
+                var above = stores.Where(s => s is { Value.Width: 32, Target: FrameAddress held } && held.Offset > buffer && lengths.Contains(held.Offset))
+                    .Select(s => ((FrameAddress)s.Target).Offset).Append(buffer + 72).Min();
                 // 数组内容的写入。长度和下标按整数运算或常量写入，异常对象不是。
                 bool WritesData(Stmt statement) => statement is Store store
-                    && (Pushes(store.Target)?.Buffer == buffer || store.Target is FrameAddress field && field.Offset >= buffer && field.Offset < buffer + 72)
+                    && (Pushes(store.Target)?.Buffer == buffer || store.Target is FrameAddress field && field.Offset >= buffer && field.Offset < above)
                     && Strip(Expand(store.Value)) is not (Const or Binary { Op: BinOp.Add or BinOp.Sub });
                 // 空栈的内容取 0、把 -1 折叠进基址，都只对异常栈成立：它的内容只在 catch 路径上写入。普通数组从第一个元素读起。
                 normal ??= NormalPaths(function);

@@ -86,7 +86,10 @@ internal sealed class MemoryPromotion
     {
         var promotion = new MemoryPromotion(function, signature, shapes, abi);
         CallInputs.Complete(function, shapes, abi);
-        if (Machine.Storage.FrameForwarding.Run(function, new CallMemoryEffects(shapes, abi, settled: true), abi.Convention.PrivateHomeRange(abi.DataLayout), lifetimes: true)) Propagate.Run(function, Dominators.Compute(function));
+        var effects = new CallMemoryEffects(shapes, abi, settled: true);
+        if (Machine.Storage.FrameForwarding.Run(function, effects, abi.Convention.PrivateHomeRange(abi.DataLayout), lifetimes: true)) Propagate.Run(function, Dominators.Compute(function));
+        // 转发之后栈深成为 SSA 值，活动异常栈的栈顶就求得出；留着带下标的读取，它够得着的局部都提升不了。
+        for (var round = 0; round < 3 && Idioms.ExceptionStackValues.TopValues(function, effects, MethodDecompiler.FreshTemporaries(function)); round++) Propagate.Run(function, Dominators.Compute(function));
         var layout = promotion.Partition();
         if (layout.Cells.Count == 0) return layout;
         if (signature.Return is { Transfer: Transfer.ResultBuffer, Size: > 0 } && layout.Cells.Any(c => c.Space == LocalSpace.Result && !c.Promoted))
