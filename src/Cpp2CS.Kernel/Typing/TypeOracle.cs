@@ -65,7 +65,8 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
 
     /// <summary>
     /// 地址逃逸的单元作为可寻址的 IL 局部时的类型：取自把单元起点作为 ref、副本实参或结果缓冲区的调用签名，
-    /// 或以单元为装箱来源的类型；各处一致且大小覆盖单元时成立。
+    /// 或以单元为装箱来源的类型；各处一致且大小覆盖单元时成立。类型比单元大时，多出来的范围里不能有别的单元：
+    /// 那里的读写归别的局部，写成一个局部会丢掉对后半段的写入。
     /// </summary>
     public TypeRef? CellType(Cell cell)
     {
@@ -125,7 +126,8 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                 }
             }
             foreach (var (noted, set) in evidence)
-                cellTypes[noted] = set.Count == 1 && set.First() is var t && (ManagedTypes.IsReferenceType(t) ? 8 : types.Size(t)) >= noted.Size ? t : null;
+                cellTypes[noted] = set.Count == 1 && set.First() is var t && (ManagedTypes.IsReferenceType(t) ? 8 : types.Size(t)) is var size && size >= noted.Size
+                    && !memory.Cells.Any(c => c != noted && c.Space == noted.Space && c.Start < noted.Start + size && noted.Start < c.End) ? t : null;
             bool ScalarBits(Sym value) => value is ConstSym || TypeOf(value) is { } type
                 && types.Kind(type) is TypeKind.Int or TypeKind.Bool or TypeKind.Float or TypeKind.Double
                 || value is SliceSym slice && ScalarBits(slice.Base)
