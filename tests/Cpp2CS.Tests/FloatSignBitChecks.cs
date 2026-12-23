@@ -16,6 +16,7 @@ internal static class FloatSignBitChecks
     {
         Operands(check);
         Values(check);
+        MissingLibrary(check);
     }
 
     private static void Operands(Assertions check)
@@ -88,48 +89,80 @@ internal static class FloatSignBitChecks
             && syms.Floating(syms.Slice(mixed, 96, 32), 32) is ConcatSym, "各道掩码不同时只有清掉最高位的那一道是绝对值");
     }
 
+    /// <summary>方法体只有一条返回语句时，按完整流程写出的返回值；<paramref name="math"/> 是核心库的 System.Math 里有的重载。</summary>
+    private static (ManagedValue? Value, IReadOnlyList<string> Holes) Returned(string input, string output, Func<Expr, Expr> value, params (string Name, string Type)[] math)
+    {
+        var f = new FoldedCallChecks.Fixture();
+        TypeRef Named(string name) => name switch { "float" => f.Types.Single, "double" => f.Types.Double, "int" => f.Types.Int32, _ => f.Types.Int64 };
+        var library = f.AddType("mscorlib.dll", "Math", TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed, ns: "System");
+        foreach (var (name, type) in math) f.AddMethod(library, name, MethodAttributes.Public | MethodAttributes.Static, Named(type), 0x06000500u + (uint)f.Model.Methods.Count, f.Param("value", Named(type)));
+        var method = new MethodRef(f.AddMethod(f.AddType("Tests.dll", "Host", TypeAttributes.Public), "Sign", MethodAttributes.Public | MethodAttributes.Static, Named(output), 0x06000400, f.Param("value", Named(input))), [], []);
+        var facts = f.BuildFacts([]);
+        var signature = facts.Abi.Machine(method, out _)!;
+        var argument = new Use(new Variable(facts.Abi.Classify(method, out _)!.Arguments.First().Pieces[0].Register, 0), f.Types.Bits(Named(input)));
+        var function = new MachineFunction { Entry = 0, Range = new(0, 8, CodeRegion.Managed, default), Blocks = [new Block(0) { End = 8, Statements = [new Return(4) { Pieces = [new(0, value(argument))] }] }] };
+        var environment = new MethodEnvironment(method, signature, new Cpp2CS.Recovery.Calls.CallShapes(facts, facts.Abi, (_, _) => false)) { Layout = new([]) };
+        var analysis = new MethodAnalysis(method, 0, signature, function, new(), environment.Layout, ValueModel.Build(function, environment)) { Environment = environment };
+        var lowered = MethodDecompiler.Lower(analysis, f.Types, facts, _ => null, _ => null);
+        return (lowered.Body?.Blocks.SelectMany(b => b.Statements).OfType<ManagedReturn>().Single().Value, [.. lowered.Holes.Select(h => h.Reason)]);
+    }
+
     /// <summary>作为返回值：返回类型是浮点时写成绝对值、相反数，是整数时仍是位运算。</summary>
     private static void Values(Assertions check)
     {
-        var fixture = RuleCheckModel.Build(false);
-        var layouts = new FieldLayouts(fixture.Model);
-        var types = new ManagedTypes(fixture.Model, layouts);
-        foreach (var (name, input, output, op, mask, expected) in new (string, TypeRef, TypeRef, BinOp, ulong, UnOp?)[]
+        (string, string)[] all = [("Abs", "float"), ("Abs", "double"), ("Sqrt", "double")];
+        foreach (var (name, input, output, op, mask, expected) in new (string, string, string, BinOp, ulong, UnOp?)[]
         {
-            ("float 的绝对值", types.Single, types.Single, BinOp.And, 0x7fffffff, UnOp.FAbs),
-            ("float 的相反数", types.Single, types.Single, BinOp.Xor, 0x80000000, UnOp.FNeg),
-            ("double 的绝对值", types.Double, types.Double, BinOp.And, long.MaxValue, UnOp.FAbs),
-            ("float 去掉符号位后的整数", types.Single, types.Int32, BinOp.And, 0x7fffffff, null),
-            ("double 翻转符号位后的整数", types.Double, types.Int64, BinOp.Xor, 1UL << 63, null),
+            ("float 的绝对值", "float", "float", BinOp.And, 0x7fffffff, UnOp.FAbs),
+            ("float 的相反数", "float", "float", BinOp.Xor, 0x80000000, UnOp.FNeg),
+            ("double 的绝对值", "double", "double", BinOp.And, long.MaxValue, UnOp.FAbs),
+            ("float 去掉符号位后的整数", "float", "int", BinOp.And, 0x7fffffff, null),
+            ("double 翻转符号位后的整数", "double", "long", BinOp.Xor, 1UL << 63, null),
         })
         {
-            var abi = new Win64ManagedAbi(layouts);
-            var method = new MethodRef(new MethodDef
-            {
-                Index = 0, Owner = fixture.Callers["Store"].Owner, Name = "Sign", Token = 0, Attributes = MethodAttributes.Public | MethodAttributes.Static, ImplAttributes = 0, Slot = -1,
-                ReturnType = output, Parameters = [new ParameterDef("value", input, 0, null, false)],
-            }, [], []);
-            var signature = abi.Machine(method, out _)!;
-            var width = types.Bits(input);
-            var value = new Binary(op, new Use(new Variable(abi.Classify(method, out _)!.Arguments.First().Pieces[0].Register, 0), width), Expr.C(mask, width), width);
-            var function = new MachineFunction { Entry = 0, Range = new(0, 8, CodeRegion.Managed, default), Blocks = [new Block(0) { End = 8, Statements = [new Return(4) { Pieces = [new(0, value)] }] }] };
-            var facts = new ProgramFacts(new BaseFacts
-            {
-                Model = fixture.Model, Layouts = layouts, Abi = abi, RuntimeLayout = RuntimeLayoutTable.Get(TargetAbi.Msvc), Helpers = HelperDirectory.Empty,
-                Registrations = new Registrations
-                {
-                    CodeRegistration = 0, MetadataRegistration = 0, Entries = [], ByAddress = new Dictionary<ulong, CodeEntry[]>(), Rgctx = new Dictionary<(string, uint), RgctxEntry[]>(),
-                    MetadataUsageSlots = [], TypePointers = new Dictionary<ulong, int>(), InvokerOf = new Dictionary<MethodDef, int>(),
-                },
-            });
-            var environment = new MethodEnvironment(method, signature, new Cpp2CS.Recovery.Calls.CallShapes(facts, abi, (_, _) => false)) { Layout = new([]) };
-            var analysis = new MethodAnalysis(method, 0, signature, function, new(), environment.Layout, ValueModel.Build(function, environment)) { Environment = environment };
-            var lowered = MethodDecompiler.Lower(analysis, types, facts, _ => null, _ => null);
-            var returned = lowered.Body?.Blocks.SelectMany(b => b.Statements).OfType<ManagedReturn>().Single().Value;
+            var width = input == "float" ? 32 : 64;
+            var (returned, holes) = Returned(input, output, x => new Binary(op, x, Expr.C(mask, width), width), all);
             check.True(expected is { } unary
-                    ? returned is UnaryValue { Operand: ArgumentValue { Index: 0 } } result && result.Op == unary && result.Type.Equals(output)
+                    ? returned is UnaryValue { Operand: ArgumentValue { Index: 0 } } result && result.Op == unary && result.Width == width
                     : returned is BinaryValue { Left: ConversionValue { Kind: ConvKind.Bitcast, Operand: ArgumentValue { Index: 0 } }, Right: ConstantValue constant } bits && bits.Op == op && constant.Bits == mask,
-                $"返回{name}：{returned}{string.Join("；", lowered.Holes.Select(h => h.Reason))}");
+                $"返回{name}：{returned}{string.Join("；", holes)}");
+        }
+    }
+
+    /// <summary>核心库按需剪裁，没人用到的数学方法不在里面。</summary>
+    private static void MissingLibrary(Assertions check)
+    {
+        Expr Clear(Expr x) => new Binary(BinOp.And, x, Expr.C(Expr.Mask(x.Width) >> 1, x.Width), x.Width);
+        Expr Set(Expr x) => new Binary(BinOp.Or, x, Expr.C(1UL << (x.Width - 1), x.Width), x.Width);
+        static bool Rewritten(ManagedValue? value) => value is not null && ManagedValues.Walk(value).Any(v => v is UnaryValue);
+        foreach (var (type, other) in new[] { ("float", "double"), ("double", "float") })
+        {
+            foreach (var (name, write) in new (string, Func<Expr, Expr>)[] { ("清", Clear), ("置", Set) })
+            {
+                check.True(Rewritten(Returned(type, type, write, ("Abs", type)).Value), $"有 Math.Abs({type}) 时{name}最高位写成绝对值");
+                // 不改写时置最高位仍写成位运算；清最高位本来就写不出来，留洞的原因不是缺方法。
+                var (plain, holes) = Returned(type, type, write, ("Abs", other));
+                check.True(!Rewritten(plain) && (name == "置" ? holes.Count == 0 : !holes.Any(h => h.Contains("核心库"))), $"反例：只有另一个重载时{name} {type} 的最高位不改写：{plain}{string.Join("；", holes)}");
+            }
+            check.True(Rewritten(Returned(type, type, x => new Binary(BinOp.Xor, x, Expr.C(1UL << (x.Width - 1), x.Width), x.Width)).Value), "相反数有对应的 IL 指令，不需要核心库");
+            var absolute = Returned(type, type, x => new Unary(UnOp.FAbs, x, x.Width), ("Abs", other));
+            check.True(absolute.Holes.Count == 1 && !Rewritten(absolute.Value), $"反例：指令就是取绝对值、核心库没有 Math.Abs({type}) 时留洞：{absolute.Value}{string.Join("；", absolute.Holes)}");
+            check.True(Returned(type, type, x => new Unary(UnOp.FSqrt, x, x.Width), ("Sqrt", "double")) is { Holes.Count: 0, Value: UnaryValue { Op: UnOp.FSqrt } }, $"{type} 的平方根用双精度的重载");
+            var root = Returned(type, type, x => new Unary(UnOp.FSqrt, x, x.Width), ("Sqrt", "float"));
+            check.True(root.Holes.Count == 1 && !Rewritten(root.Value), $"反例：核心库没有 Math.Sqrt(double) 时留洞：{root.Value}{string.Join("；", root.Holes)}");
+            // 折回的模板带来的运算在写出前再查一次。
+            bool Writable(string overload)
+            {
+                var f = new FoldedCallChecks.Fixture();
+                var library = f.AddType("mscorlib.dll", "Math", TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed, ns: "System");
+                TypeRef named = type == "float" ? f.Types.Single : f.Types.Double;
+                f.AddMethod(library, "Abs", MethodAttributes.Public | MethodAttributes.Static, named, 0x06000500, f.Param("value", overload == "float" ? f.Types.Single : f.Types.Double));
+                var caller = new MethodRef(f.AddMethod(f.AddType("Tests.dll", "Host", TypeAttributes.Public), "Sign", MethodAttributes.Public | MethodAttributes.Static, named, 0x06000400, f.Param("value", named)), [], []);
+                var width = f.Types.Bits(named);
+                var body = new ManagedBody(caller, [new ManagedBlock(0, [new ManagedReturn(0, new UnaryValue(UnOp.FAbs, new ArgumentValue(0, named, width), named, width))])]);
+                return new Cpp2CS.Output.BodyValidation(f.Types, Cpp2CS.Output.EmissionPolicy.Recovered, caller).Check(body, true) is null;
+            }
+            check.True(Writable(type) && !Writable(other), $"反例：写出前发现核心库没有 Math.Abs({type})");
         }
     }
 }

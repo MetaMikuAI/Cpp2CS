@@ -33,15 +33,4 @@ internal static class CilOperators
         UnOp.Neg or UnOp.FNeg => OpCodes.Neg,
         _ => null,
     };
-
-    public static string? Math(UnOp op) => op switch
-    {
-        UnOp.FAbs => "Abs",
-        UnOp.FSqrt => "Sqrt",
-        UnOp.FFloor => "Floor",
-        UnOp.FCeil => "Ceiling",
-        UnOp.FTrunc => "Truncate",
-        UnOp.FRoundEven => "Round",
-        _ => null,
-    };
 }

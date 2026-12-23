@@ -19,6 +19,9 @@ public interface IValueEnvironment
 
     /// <summary>固定帧偏移对应的局部地址符号（默认为帧空间）。</summary>
     Sym Frame(SymTable syms, long offset) => syms.Local(LocalSpace.Frame, offset);
+
+    /// <summary>核心库里有没有 width 位浮点数的绝对值。</summary>
+    bool HasAbsolute(int width) => true;
 }
 
 /// <summary>
@@ -42,7 +45,7 @@ public sealed partial class ValueModel
     private Stmt? site;
     private int ordinal;
 
-    public SymTable Syms { get; } = new();
+    public SymTable Syms { get; }
     public MachineFunction Function => function;
     internal IValueEnvironment Environment => environment;
     public int Passes { get; private set; }
@@ -51,6 +54,7 @@ public sealed partial class ValueModel
     {
         this.function = function;
         this.environment = environment;
+        Syms = new() { HasAbsolute = environment.HasAbsolute };
         order = ReversePostorder(function);
     }
 

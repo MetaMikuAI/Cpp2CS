@@ -17,6 +17,8 @@ internal sealed class MethodEnvironment(MethodRef method, MachineSignature signa
     public MachineSignature Signature => signature;
     public MemoryLayout Layout { get; set; } = new([]);
 
+    public bool HasAbsolute(int width) => MathFunctions.Target(shapes.Types, UnOp.FAbs, width) is not null;
+
     public CallShape Shape(Call call)
     {
         if (!calls.TryGetValue(call, out var shape)) calls[call] = shape = shapes.Of(call);

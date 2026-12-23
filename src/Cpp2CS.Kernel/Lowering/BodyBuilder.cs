@@ -313,17 +313,8 @@ internal sealed partial class BodyBuilder
                         return $"BitConverter.{bit.Name}";
                     break;
                 }
-            case UnaryValue { Op: var unary } math:
-                {
-                    var name = unary switch { UnOp.FAbs => "Abs", UnOp.FSqrt => "Sqrt", UnOp.FFloor => "Floor",
-                        UnOp.FCeil => "Ceiling", UnOp.FTrunc => "Truncate", UnOp.FRoundEven => "Round", _ => null };
-                    if (name is not null)
-                    {
-                        var parameter = unary == UnOp.FAbs && math.Width == 32 ? types.Single : types.Double;
-                        if (Is(types.CorlibMethod("System.Math", name, parameter)?.Method)) return $"Math.{name}";
-                    }
-                    break;
-                }
+            case UnaryValue math when Is(MathFunctions.Target(types, math.Op, math.Width)?.Method):
+                return $"Math.{MathFunctions.Name(math.Op)}";
         }
         return null;
     }

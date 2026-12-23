@@ -23,18 +23,13 @@ internal sealed partial class CilBodyWriter
     private void MathCall(UnaryValue value)
     {
         var single = value.Width == 32;
+        // 写出前的检查已经确认核心库有这个重载。
+        var function = MathFunctions.Target(types, value.Op, value.Width) ?? throw new NotSupportedException($"核心库缺少 {value.Op} 对应的方法");
+        var widened = single && !function.Method.Parameters[0].Type.Equals(types.Single);
         Floating(value.Operand);
-        if (value.Op == UnOp.FAbs)
-        {
-            var abs = types.CorlibMethod("System.Math", "Abs", single ? types.Single : types.Double) ?? throw new NotSupportedException("核心库缺少 Math.Abs");
-            il.Emit(OpCodes.Call, MethodReference(abs));
-            return;
-        }
-        if (single) il.Emit(OpCodes.Conv_R8);
-        var name = CilOperators.Math(value.Op) ?? throw new NotSupportedException(value.Op.ToString());
-        var function = types.CorlibMethod("System.Math", name, types.Double) ?? throw new NotSupportedException($"核心库缺少 Math.{name}(double)");
+        if (widened) il.Emit(OpCodes.Conv_R8);
         il.Emit(OpCodes.Call, MethodReference(function));
-        if (single) il.Emit(OpCodes.Conv_R4);
+        if (widened) il.Emit(OpCodes.Conv_R4);
     }
 
     private void Address(ManagedValue value)
