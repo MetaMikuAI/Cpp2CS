@@ -16,21 +16,25 @@ internal static class InterfaceLookups
     internal static bool InterfaceDispatch(this IdiomState state)
     {
         var changed = false;
-        // 跳过一处扫描之后，走不到的块要先清掉，支配关系才能重新计算。
-        while (Next(state)) changed = true;
+        // 一轮里能折的都折掉再清理：每折一处就清理整个函数，接口调用多的大函数会慢成平方级。清理之后可能又有新的能折。
+        while (Round(state)) changed = true;
         return changed;
     }
 
-    private static bool Next(IdiomState state)
+    private static bool Round(IdiomState state)
     {
         var refused = new List<(ulong Address, string Reason)>();
-        foreach (var lookup in state.function.Blocks)
+        var changed = false;
+        Dominators? dominators = null;
+        foreach (var lookup in state.function.Blocks.ToArray())
         {
+            // 前面折掉的扫描里的块已经走不到。
+            if (lookup.Index >= state.function.Blocks.Count || state.function.Blocks[lookup.Index] != lookup) continue;
             if (lookup.Statements.OfType<Call>().FirstOrDefault() is not { Op: null, Arguments.Length: >= 3, Defines: [{ } result, ..] } call
                 || state.owner.HelperOf(call)?.Kind != HelperKind.InterfaceLookup || state.strayLookups.Contains(result) || state.defs.Full(call.Arguments[2]) is not Const slot || state.defs.Reads(call.Arguments[2]).Count > 0
                 || !lookup.Statements.TakeWhile(s => !ReferenceEquals(s, call)).All(Silent)) continue;
             var (receiver, iface) = (state.defs.Full(call.Arguments[0]), state.defs.Full(call.Arguments[1]));
-            if (Skip(state, lookup, call, receiver, iface, result, (int)slot.Value) is { } reason)
+            if (Skip(state, lookup, call, receiver, iface, result, (int)slot.Value, dominators ??= Dominators.Compute(state.function), settled: !changed) is { } reason)
             {
                 refused.Add((call.Address, reason));
                 continue;
@@ -42,6 +46,12 @@ internal static class InterfaceLookups
             };
             state.interfaceData[result] = operand;
             state.Result.Hit(Template.InterfaceDispatch);
+            // 走不到的块要先去掉，支配关系才能重新计算。
+            state.function.Renumber();
+            (dominators, changed) = (null, true);
+        }
+        if (changed)
+        {
             state.Cleanup();
             return true;
         }
@@ -49,8 +59,8 @@ internal static class InterfaceLookups
         return false;
     }
 
-    /// <summary>跳过查找之前的扫描；不成立时给出原因。</summary>
-    private static string? Skip(IdiomState state, Block lookup, Call call, Expr receiver, Expr iface, Variable result, int slot)
+    /// <summary>跳过查找之前的扫描；不成立时给出原因。settled 表示这一轮还没有折过别的，展开用的定义都是最新的。</summary>
+    private static string? Skip(IdiomState state, Block lookup, Call call, Expr receiver, Expr iface, Variable result, int slot, Dominators dominators, bool settled)
     {
         // 不走命中的边时一定到达查找的块：从查找往回收集没有效果的块，再去掉另有出口的。扫描的开头可以在做完别的事的块里。
         var hits = new Dictionary<Block, Block>();
@@ -69,7 +79,6 @@ internal static class InterfaceLookups
         foreach (var block in hits.Keys.Where(b => !Arrives(b)).ToArray()) hits.Remove(block);
         if (hits.Count == 0) return "扫描另有出口";
 
-        var dominators = Dominators.Compute(state.function);
         var head = lookup;
         do
         {
@@ -86,7 +95,7 @@ internal static class InterfaceLookups
         if (hits.Keys.Any(b => b != head && !scan.Contains(b))) return "扫描的中途有别的效果";
         if (hits.Select(h => Strays(state, h.Key, h.Value, lookup, receiver, result, slot)).FirstOrDefault(r => r is not null) is { } stray)
         {
-            state.strayLookups.Add(result);
+            if (settled) state.strayLookups.Add(result);
             return stray;
         }
         if (hits.Any(h => CompleteArm.Contradicts(state, h.Key, h.Value, lookup, lookup.Statements.IndexOf(call) + 1))) return "命中一臂与查找一臂的写入、调用或常量不同";
@@ -94,9 +103,12 @@ internal static class InterfaceLookups
         var after = new HashSet<Block>();
         for (var pending = new Stack<Block>([lookup]); pending.TryPop(out var block);)
             if (block != head && !scan.Contains(block) && after.Add(block)) foreach (var next in block.Successors) pending.Push(next);
-        bool Needed(Variable variable) => after.Any(b => b.Statements.Any(s => s is Phi phi
-            ? phi.Sources.Where((source, edge) => source == variable && after.Contains(b.Predecessors[edge])).Any()
-            : (ReferenceEquals(s, call) ? call.Arguments.Take(2) : ExprMap.Operands(s)).SelectMany(ExprMap.Walk).OfType<Use>().Any(u => u.Variable == variable)));
+        var used = new HashSet<Variable>();
+        foreach (var block in after)
+            foreach (var statement in block.Statements)
+                if (statement is Phi phi) used.UnionWith(phi.Sources.Where((_, edge) => after.Contains(block.Predecessors[edge])));
+                else used.UnionWith((ReferenceEquals(statement, call) ? call.Arguments.Take(2) : ExprMap.Operands(statement)).SelectMany(ExprMap.Walk).OfType<Use>().Select(u => u.Variable));
+        bool Needed(Variable variable) => used.Contains(variable);
 
         // 扫描里算出、之后还用到的值搬到开头：这一段没有写入，读取得到同一个值。
         var defined = DefinedPass.Defined(scan);
