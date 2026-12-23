@@ -20,11 +20,14 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         ByReference();
         Unbox();
         BoxedInputs();
+        BoxedInstances();
         TestedThenUnboxed();
         Offsets();
         LocalStorage();
         ComputedNaN();
         Unidentified();
+        LocalAddress();
+        Repeated();
     }
 
     /// <param name="covered">机器码要基本走到，免得样本根本没有用到这个内建；接收者的输入总不为空，检查它的分支走不到。</param>
@@ -269,6 +272,28 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         }
     }
 
+    /// <summary>装箱的值是 object、ValueType 和它实现的接口的实例，不是别的类型的；isinst 与原生的类型检查 helper 用同一个判断，不能把它当成什么都不是。</summary>
+    private void BoxedInstances()
+    {
+        var vehicle = Types.CorlibMethod("System.String", "get_Length")!;
+        foreach (var (target, expected) in new[] { ("System.Object", true), ("System.ValueType", true), ("System.IComparable", true), ("System.Int32", true), ("System.String", false), ("System.Int64", false), ("System.Enum", false) })
+        {
+            var type = Types.Corlib(target);
+            var body = new UnitBody(vehicle, (b, il) =>
+            {
+                il.Emit(OpCodes.Ldc_I4_1);
+                il.Emit(OpCodes.Box, b.Type(Types.Int32));
+                il.Emit(OpCodes.Isinst, b.Type(type));
+                il.Emit(OpCodes.Ldnull);
+                il.Emit(OpCodes.Cgt_Un);
+                il.Emit(OpCodes.Ret);
+            });
+            var world = new World(index, 0, new Hints([], []), null);
+            checks.Equal($"return 0x{(expected ? 1 : 0)}", new CilInterpreter(body.Model(), index).Run(world, body.Definition, vehicle, [StackValue.O(world.String("abc"))]).Result, $"装箱的 int 是不是 {target}");
+        }
+        checks.True(index.IsInstance(Types.String, Types.Object) && !index.IsInstance(Types.Object, Types.String), "引用类型照旧");
+    }
+
     /// <summary>装箱输入：凡是装箱值放得进去的声明类型都要有，不只是 object。</summary>
     private void BoxedInputs()
     {
@@ -469,6 +494,44 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
             // 只有接收者一个实参，与副本收到的相同：只有执行两份机器码才看得出不是同一个方法。
             if (Find("System.IO.StreamWriter", "get_LeaveOpen") is { } other) Wrong(Write(other, 0), "副本写成了实参看不出差别的另一个方法");
         }
+    }
+
+    /// <summary>核对身份要把同一组输入的原生再执行几次。方法的泛型上下文没有初始化时，两次都要从没有初始化走起，结果相同。</summary>
+    private void Repeated()
+    {
+        var (ran, differences) = (0, new List<string>());
+        foreach (var entry in facts.Registrations.Entries.Where(e => e.Address != 0 && e.Method is { IsClosed: true, MethodArguments.Count: > 0 } m && !m.MethodArguments.Any(SharedTypes.IsFullyShared)
+            && facts.Registrations.Rgctx.ContainsKey((m.Method.Owner.Assembly, m.Method.Token))).DistinctBy(e => e.Address).Take(400))
+        {
+            var (first, difference) = judge.Twice(new(entry.Method!, (_, il) => il.Emit(OpCodes.Ret)), entry.Address, seed: 1);
+            if (first) ran++;
+            if (difference is not null) differences.Add($"{entry.Method}：{difference}");
+        }
+        checks.True(ran > 50, $"泛型方法的原生执行得出结果的有 {ran} 个");
+        checks.Equal("", string.Join("；", differences.Take(3)), $"同一组输入再执行一次原生，结果相同（{differences.Count} 个不同）");
+    }
+
+    /// <summary>
+    /// 两侧把各自局部变量的地址当指针传给同一个方法：地址本来就不同，不下结论。被调方发布了方法体也不能进去，原生没有走进去，进去之后必然对不上。
+    /// 传的不是同一个方法仍是不一致。
+    /// </summary>
+    private void LocalAddress()
+    {
+        if (Find("Mono.Security.BitConverterLE", "GetBytes", m => m.Parameters is [{ Type: var p }] && Types.Size(p) == 4) is not { } get
+            || Find("Mono.Security.BitConverterLE", "GetUIntBytes") is not { } four || Find("Mono.Security.BitConverterLE", "GetULongBytes") is not { } eight) return;
+        UnitBody Bytes(MethodRef target) => new(get, (b, il) =>
+        {
+            il.Emit(OpCodes.Ldarga, b.Definition.Parameters[0]);
+            il.Emit(OpCodes.Conv_U);
+            il.Emit(OpCodes.Call, b.Method(target));
+            il.Emit(OpCodes.Ret);
+            var inner = b.Publish(b.Method(target));
+            inner.Emit(OpCodes.Ldnull);
+            inner.Emit(OpCodes.Ret);
+        });
+        var outcome = judge.Run(Bytes(four));
+        checks.True(outcome.Verdict == ExecutionVerdict.NotCheckable, $"局部变量的地址当指针传，应当不下结论：{outcome.Verdict.Label()} {outcome.Matches}/{outcome.TotalCases} {outcome.Detail}");
+        Wrong(Bytes(eight), "局部变量的地址传给了另一个方法");
     }
 
     /// <summary>引用加减整数：int32 先符号扩展，native int 直接加。拿 Unsafe.Add 与 AddByteOffset 的机器码核对。</summary>

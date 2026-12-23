@@ -123,6 +123,10 @@ internal sealed class WorldIndex
         return method with { TypeArguments = method.TypeArguments.Select(a => a.Substitute(within.Arguments, [])).ToArray() };
     }
 
+    /// <summary>运行时类型是 type 的对象能不能当成 target 用。对象头里是值类型时它是装箱的值，也是 object、ValueType 和它实现的接口的实例。</summary>
+    public bool IsInstance(TypeRef type, TypeRef target) =>
+        Types.IsAssignable(type, target) || !ManagedTypes.IsReferenceType(type) && Types.IsBoxAssignable(type, target);
+
     /// <summary>地址上的方法（ICF 合并的全部所有者，或伪入口对应的方法）。</summary>
     public IReadOnlyList<MethodRef> MethodsAt(ulong address) =>
         fakeMethods.TryGetValue(address, out var method) ? [method] : byAddress.TryGetValue(address, out var list) ? list : [];
@@ -684,6 +688,26 @@ internal sealed partial class World
         // 热态发布已登记的表。冷态保留空指针，使原生调用方实际执行慢臂。
         if ((seed & 1) == 0 && method.MethodArguments.Count > 0) TryInitMethodRgctx(info);
         return info;
+    }
+
+    /// <summary>原生执行到初始化代码时才发布的 RGCTX 槽，与合成时就已经是热态的分开记。</summary>
+    private readonly Dictionary<ulong, ulong> initializedRgctx = new();
+
+    /// <summary>同一组输入再执行一次原生之前，把上一次执行中发布的 RGCTX 撤掉：映像里的元数据槽已经复原，两者的冷热要一致。</summary>
+    public void ForgetInitializedRgctx()
+    {
+        foreach (var slot in initializedRgctx.Keys) Put64(slot, 0);
+    }
+
+    /// <summary>执行中初始化方法的 RGCTX；再执行一次时得到同一张表。</summary>
+    public bool InitMethodRgctx(ulong info)
+    {
+        var slot = info + RuntimeLayout.MethodRgctxData;
+        if (initializedRgctx.TryGetValue(slot, out var known)) { Put64(slot, known); return true; }
+        var cold = MethodOfInfo(info) is not null && BinaryPrimitives.ReadUInt64LittleEndian(runtime.AsSpan((int)(slot - RuntimeBase))) == 0;
+        if (!TryInitMethodRgctx(info)) return false;
+        if (cold) initializedRgctx.Add(slot, BinaryPrimitives.ReadUInt64LittleEndian(runtime.AsSpan((int)(slot - RuntimeBase))));
+        return true;
     }
 
     public bool TryInitMethodRgctx(ulong info)

@@ -180,6 +180,7 @@ internal sealed partial class NativeMachine : IDisposable
         platform.ResetUnwind();
         // 映像恢复原状；每组输入开始前复位栈区为固定全零内容，消除跨用例/清单次序残留；Heap 区每次分配先清零
         Restore();
+        world.ForgetInitializedRgctx();
         platform.InitializeRuntime(world.RuntimeBytes);
         platform.Write(World.StackBase, emptyStack);
         platform.InitializeThread();
@@ -532,7 +533,7 @@ internal sealed partial class NativeMachine : IDisposable
             case HelperKind.InitMethodRgctx:
             {
                 var info = Arg(0);
-                if (!world.TryInitMethodRgctx(info))
+                if (!world.InitMethodRgctx(info))
                     throw new Unsupported($"InitMethodRgctx 未识别泛型方法上下文 0x{info:x}");
                 Result(info);
                 break;
@@ -613,7 +614,7 @@ internal sealed partial class NativeMachine : IDisposable
             case HelperKind.IsInst:
             {
                 var instance = Arg(0);
-                Result(instance != 0 && world.Types.IsAssignable(side.TypeOf(instance), TypeOfKlass(Arg(1))) ? instance : 0);
+                Result(instance != 0 && world.Index.IsInstance(side.TypeOf(instance), TypeOfKlass(Arg(1))) ? instance : 0);
                 break;
             }
             case HelperKind.Unbox:
@@ -621,7 +622,7 @@ internal sealed partial class NativeMachine : IDisposable
                 Result(Arg(0) + RuntimeLayout.ObjectHeaderSize);
                 break;
             case HelperKind.IsAssignableFrom:
-                Result(world.Types.IsAssignable(TypeOfKlass(Arg(1)), TypeOfKlass(Arg(0))) ? 1UL : 0);
+                Result(world.Index.IsInstance(TypeOfKlass(Arg(1)), TypeOfKlass(Arg(0))) ? 1UL : 0);
                 break;
             case HelperKind.InterfaceLookup:
             {

@@ -141,4 +141,20 @@ internal sealed class UnitJudge(NativeMachine machine, WorldIndex index)
         interpreter.SetNoReturn(machine.NoReturn);
         return ExecutionCheck.Check(body.Tested, body.Definition, model, interpreter, machine, index, false, cases, extra, entry, budget);
     }
+
+    /// <summary>同一组输入在同一份合成内存上连着执行两次原生。头一次就没有结论时 Ran 为假；两次不同时 Difference 是差别。</summary>
+    public (bool Ran, string? Difference) Twice(UnitBody body, ulong entry, int seed)
+    {
+        index.BeginMethod();
+        var world = new World(index, seed, new Hints([], []), null);
+        try
+        {
+            var signature = index.StructAbi.Signature(body.Tested);
+            var (bits, _) = ExecutionCheck.Arguments(world, new CilInterpreter(body.Model(), index), body.Tested, signature);
+            var first = machine.Run(world, body.Tested, signature, bits, [], entry);
+            try { return (true, Trace.Compare(world, first, machine.Run(world, body.Tested, signature, bits, [], entry), out _)); }
+            catch (Unsupported e) { return (true, e.Message); }
+        }
+        catch (Unsupported) { return (false, null); }
+    }
 }

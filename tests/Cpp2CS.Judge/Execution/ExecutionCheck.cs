@@ -327,7 +327,8 @@ internal static partial class ExecutionCheck
                 machine.Covered.UnionWith(before);
                 throw new Unsupported(ExecutionBudget.DivergingReason);
             }
-            if (difference is not null && Trace.OnlyLocalAddresses(native, cil, eventIndex) && !(cil.CallSites.TryGetValue(eventIndex, out var site) && site.Eligible))
+            // 两侧调用的是同一个方法，进入它的方法体也无从对照。
+            if (difference is not null && Trace.OnlyLocalAddresses(native, cil, eventIndex))
             {
                 machine.Covered.Clear();
                 machine.Covered.UnionWith(before);
@@ -555,7 +556,7 @@ internal static partial class ExecutionCheck
     }
 
     /// <summary>按 ABI 合成实参：this 为声明类型（或其具体子类）的对象，值类型的 this 为指向数据的指针；其余参数按类型取值。</summary>
-    private static (List<byte[]> Bits, List<StackValue> Values) Arguments(World world, CilInterpreter interpreter, MethodRef method, NativeAbiSignature signature)
+    internal static (List<byte[]> Bits, List<StackValue> Values) Arguments(World world, CilInterpreter interpreter, MethodRef method, NativeAbiSignature signature)
     {
         var bits = new List<byte[]>();
         var values = new List<StackValue>();

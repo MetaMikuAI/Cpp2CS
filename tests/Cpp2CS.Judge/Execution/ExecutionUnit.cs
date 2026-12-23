@@ -306,6 +306,15 @@ internal static class ExecutionUnit
             checks.True(array != 0 && sample.Type.Equals(world.TypeOfKlass(side.Read64(array + (ulong)sample.Slot * 8))), "类槽指向实参对应的类");
             checks.True(world.TryInitMethodRgctx(info) && side.Read64(slot) == array, "重复初始化保留数组");
             checks.True(side.Events.Count == 0 && side.Written.Count == 0, "初始化不记可观察事件或写入");
+
+            var again = new World(index, seed, new Hints([], []), null);
+            var (method, rgctx) = (again.MethodInfo(sample.Method), 0UL);
+            ulong Published() => BitConverter.ToUInt64(again.RuntimeBytes[(int)(method + RuntimeLayout.MethodRgctxData - World.RuntimeBase)..]);
+            var hot = Published();
+            checks.True(again.InitMethodRgctx(method) && (rgctx = Published()) != 0, "执行中初始化");
+            again.ForgetInitializedRgctx();
+            checks.Equal(hot, Published(), "再执行一次之前回到原来的冷热");
+            checks.True(again.InitMethodRgctx(method) && Published() == rgctx, "再初始化得到同一张表");
         }
     }
 }

@@ -255,12 +255,12 @@ internal sealed partial class ClassConstructorProof
         TypeRef Type(ulong pointer) => WorldState.TypeOfKlass(pointer)
             ?? throw new Unsupported($"类型检查的类指针未登记 0x{pointer:x}");
         if (kind == HelperKind.IsAssignableFrom)
-            return WorldState.Types.IsAssignable(Type(second), Type(first)) ? 1UL : 0;
+            return WorldState.Index.IsInstance(Type(second), Type(first)) ? 1UL : 0;
         if (first == 0) return 0;
         if (!objects.Any(o => o.Address == first)
             && !slots.Any(s => s.Value == first && Facts.Usages.At(s.Key)?.Usage.Kind == UsageKind.StringLiteral))
             throw new Unsupported("类型检查对象的来源不明");
-        return WorldState.Types.IsAssignable(side.TypeOf(first), Type(second)) ? first : 0;
+        return WorldState.Index.IsInstance(side.TypeOf(first), Type(second)) ? first : 0;
     }
 
     private void Helper(RuntimeHelper helper)

@@ -41,7 +41,7 @@ internal abstract partial class Side
                 PointerRef p => World.RuntimeTypeObject(p.Element), _ => 0 };
         if (method.Method is { Name: "IsInstanceOfType", Parameters.Count: 1 } && arguments is [_, var instance]
             && Cpp2CS.Model.ManagedTypes.IsReferenceType(type))
-            return instance != 0 && World.Types.IsAssignable(TypeOf(instance), type) ? 1UL : 0;
+            return instance != 0 && World.Index.IsInstance(TypeOf(instance), type) ? 1UL : 0;
         return null;
     }
 }

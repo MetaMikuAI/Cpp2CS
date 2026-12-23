@@ -500,7 +500,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                     var position = Pop();
                     var array = Pop();
                     var arrayRef = NotNull(array);
-                    if (value.Bits != 0 && side.TypeOf(arrayRef) is ArrayRef { Element: var element } && !Types.IsAssignable(side.TypeOf(value.Bits), element))
+                    if (value.Bits != 0 && side.TypeOf(arrayRef) is ArrayRef { Element: var element } && !index.IsInstance(side.TypeOf(value.Bits), element))
                         throw new CilThrow(Types.Corlib("System.ArrayTypeMismatchException"));
                     var address = Element(side, type, position, array);
                     WriteValue(side, type, address, value);
@@ -520,7 +520,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                         // 指令操作数（代入泛型实参之前）为泛型参数（!T / !!T）时，il2cpp 不生成
                         // ArrayElementTypeCheck，仅经 Element 判空与查越界。
                         var arrayRef = NotNull(array);
-                        if (value.Bits != 0 && side.TypeOf(arrayRef) is ArrayRef { Element: var element } && !Types.IsAssignable(side.TypeOf(value.Bits), element))
+                        if (value.Bits != 0 && side.TypeOf(arrayRef) is ArrayRef { Element: var element } && !index.IsInstance(side.TypeOf(value.Bits), element))
                             throw new CilThrow(Types.Corlib("System.ArrayTypeMismatchException"));
                     }
                     var address = Element(side, type, position, array);
@@ -556,7 +556,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                 {
                     var value = Pop();
                     var type = context.Type((TypeReference)operand);
-                    var compatible = value.Bits == 0 || Types.IsAssignable(side.TypeOf(value.Bits), type);
+                    var compatible = value.Bits == 0 || index.IsInstance(side.TypeOf(value.Bits), type);
                     if (!compatible && instruction.OpCode.Code != Code.Isinst)
                         throw new CilThrow(Types.Corlib("System.InvalidCastException"));
                     stack.Push(StackValue.O(compatible ? value.Bits : 0));
