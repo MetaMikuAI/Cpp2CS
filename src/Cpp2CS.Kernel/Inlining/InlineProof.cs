@@ -529,6 +529,7 @@ internal sealed class InlineProof
         // 只由元数据槽见证的候选放在最后，其他来源已有减少待证访问的替换时不再试。它们要全部试完：同一处有几个都成立时分不出是哪一个。
         var plain = best;
         var proven = new List<(MethodRef Method, (int, int, int) Key)>();
+        var creating = new List<(MethodRef Method, (int, int, int) Key)>();
         IEnumerable<(MethodRef Method, Program Template)> Witnessed()
         {
             plain = best;
@@ -586,9 +587,12 @@ internal sealed class InlineProof
                 var started = System.Diagnostics.Stopwatch.GetTimestamp();
                 var outcome = Prove(prover, program, facts, block, index, new Candidate(method, template, ReplacementKind.Call) { Exact = exact }, Covers, Gains);
                 (ManagedBody Body, (int, int, int) Key)? gained = null;
-                if (outcome.Body is { } replaced)
+                var typed = outcome.Body is { } replaced ? ReturnedLocals.Widen(replaced, method, types) : null;
+                if (outcome.Body is not null && typed is null)
+                    outcome = outcome with { Body = null, Failure = $"承接返回值的局部有使用处要求比 {method.Concrete(method.Method.ReturnType)} 更具体的类型" };
+                if (typed is not null)
                 {
-                    var next = DeadPendingReads(replaced);
+                    var next = DeadPendingReads(typed);
                     var after = Progress(next);
                     // 取覆盖最多的区域：剩下的待证访问最少，其次读入的使用最少，再次区域最长。较小的区域会把同一个调用切成片段。
                     if (after.Pending < before.Pending || after.Pending == before.Pending && after.Uses < before.Uses)
@@ -604,6 +608,7 @@ internal sealed class InlineProof
                     if (best is null || g.Key.CompareTo(best.Value.Key) < 0)
                         best = (g.Body, g.Key, outcome.Form, method, program.Blocks[block].Statements[index].Address);
                     if (exact) proven.Add((method, g.Key));
+                    if (ReturnedLocals.Creates(template.Body)) creating.Add((method, g.Key));
                     reached = Math.Max(reached, covered);
                     continue;
                 }
@@ -620,6 +625,13 @@ internal sealed class InlineProof
         {
             reasons.Add(($"{top.Method} 与 {rival} 都成立，分不出是哪一个", int.MaxValue));
             best = plain;
+        }
+        // 新建同一种对象、写同样字段再返回的方法有两个时（两个方法启动同一个状态机），行为上分不出原来调用的是哪一个。
+        if (best is { } made && creating.Any(c => c.Method.Equals(made.Method))
+            && creating.FirstOrDefault(c => !c.Method.Equals(made.Method) && c.Key == made.Key).Method is { } twin)
+        {
+            reasons.Add(($"{made.Method} 与 {twin} 都新建并返回这个对象，分不出是哪一个", int.MaxValue));
+            best = null;
         }
         var result = best is { } chosen ? new Replacement(chosen.Body, chosen.Key, chosen.Form, chosen.Method, chosen.At, chosen.Key.Item1 < before.Pending) : null;
         if (result is not { Primary: true })

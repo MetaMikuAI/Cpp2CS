@@ -486,7 +486,11 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     /// </summary>
     private void BindAtReturn(JointPath path, Term? returned)
     {
+        // 返回的新对象交给了调用方，模板写进它字段的内容在调用方有对应：接收者与实参往往只出现在这里。只为这次试探标记，路径的状态不变。
+        var saved = (path.A.Fresh, path.A.Exposed, path.A.LeakedCells);
+        if (returned is not null) interpreter.Escape(path.A, returned);
         SameHeap(path, false);
+        (path.A.Fresh, path.A.Exposed, path.A.LeakedCells) = saved;
         if (returned is not null) returned = MapCells(Terms, path.CellMap, returned);
         if (returned is null || !Solver.Apply(returned).HasFormal) return;
         var candidates = path.B.Trace.SelectMany(p => p.Nodes.Values).Concat(path.B.Frames[0].Env.Values)
