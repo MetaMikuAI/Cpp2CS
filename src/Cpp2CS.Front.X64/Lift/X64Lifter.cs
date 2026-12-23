@@ -187,7 +187,7 @@ internal sealed partial class X64LiftEmitter(Instruction ins, List<Stmt> output)
             }
             var scaled = Resize(idxExpr, addrBits);
             if (ins.MemoryIndexScale != 1)
-                scaled = new Binary(BinOp.Mul, scaled, C((ulong)ins.MemoryIndexScale, addrBits), addrBits);
+                scaled = new Binary(BinOp.Shl, scaled, C((ulong)System.Numerics.BitOperations.Log2((uint)ins.MemoryIndexScale), addrBits), addrBits);
             result = result is null ? scaled : new Binary(BinOp.Add, result, scaled, addrBits);
         }
 

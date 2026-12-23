@@ -192,7 +192,7 @@ internal static class FlowChecks
             [
                 new Assign(0x184, r2, Expr.C(baseAddress, 64)),
                 new Assign(0x184, r1, new Binary(BinOp.Sub, new Ir.Convert(ConvKind.Truncate, new Read(r0, 64), 32), Expr.C(4, 32), 32)),
-                new Assign(0x184, r1, new Load(new Binary(BinOp.Add, new Binary(BinOp.Mul, new Ir.Convert(ConvKind.SignExtend, new Read(r1, 32), 64), Expr.C(4, 64), 64), new Binary(BinOp.Add, new Read(r2, 64), Expr.C(rvaTable - baseAddress, 64), 64), 64), 32)),
+                new Assign(0x184, r1, new Load(new Binary(BinOp.Add, new Binary(BinOp.Shl, new Ir.Convert(ConvKind.SignExtend, new Read(r1, 32), 64), Expr.C(2, 64), 64), new Binary(BinOp.Add, new Read(r2, 64), Expr.C(rvaTable - baseAddress, 64), 64), 64), 32)),
                 new IndirectJump(0x184, new Binary(BinOp.Add, new Ir.Convert(ConvKind.ZeroExtend, new Read(r1, 32), 64), new Read(r2, 64), 64)),
             ],
             [0x200] = [new Return(0x200)],
@@ -217,7 +217,7 @@ internal static class FlowChecks
             [
                 new Assign(0x194, r2, Expr.C(baseAddress, 64)),
                 new Assign(0x194, r1, new Load(new Binary(BinOp.Add, new Ir.Convert(ConvKind.ZeroExtend, new Ir.Convert(ConvKind.Truncate, new Read(r0, 64), 32), 64), Expr.C(indexTable, 64), 64), 8)),
-                new Assign(0x194, r1, new Load(new Binary(BinOp.Add, new Binary(BinOp.Mul, new Ir.Convert(ConvKind.ZeroExtend, new Read(r1, 8), 64), Expr.C(4, 64), 64), Expr.C(twoLevelRvaTable, 64), 64), 32)),
+                new Assign(0x194, r1, new Load(new Binary(BinOp.Add, new Binary(BinOp.Shl, new Ir.Convert(ConvKind.ZeroExtend, new Read(r1, 8), 64), Expr.C(2, 64), 64), Expr.C(twoLevelRvaTable, 64), 64), 32)),
                 new IndirectJump(0x194, new Binary(BinOp.Add, new Ir.Convert(ConvKind.ZeroExtend, new Read(r1, 32), 64), new Read(r2, 64), 64)),
             ],
             [0x220] = [new Return(0x220)],
@@ -236,7 +236,7 @@ internal static class FlowChecks
             [
                 new Store(0x1a0, new Binary(BinOp.Add, new Read(sp, 64), Expr.C(16, 64), 64), Expr.C(1, 32)),
                 new Assign(0x1a0, r1, new Binary(BinOp.And, new Load(new Binary(BinOp.Add, new Read(sp, 64), Expr.C(8, 64), 64), 32), Expr.C(2, 32), 32)),
-                new Assign(0x1a0, r1, new Load(new Binary(BinOp.Add, new Binary(BinOp.Mul, new Ir.Convert(ConvKind.ZeroExtend, new Read(r1, 32), 64), Expr.C(4, 64), 64), Expr.C(rvaTable, 64), 64), 32)),
+                new Assign(0x1a0, r1, new Load(new Binary(BinOp.Add, new Binary(BinOp.Shl, new Ir.Convert(ConvKind.ZeroExtend, new Read(r1, 32), 64), Expr.C(2, 64), 64), Expr.C(rvaTable, 64), 64), 32)),
                 new IndirectJump(0x1a0, new Binary(BinOp.Add, new Ir.Convert(ConvKind.ZeroExtend, new Read(r1, 32), 64), Expr.C(baseAddress, 64), 64)),
             ],
             [0x200] = [new Return(0x200)],
@@ -255,7 +255,7 @@ internal static class FlowChecks
         {
             [0x1a0] =
             [
-                new Assign(0x1a0, r1, new Load(new Binary(BinOp.Add, new Binary(BinOp.Mul, new Ir.Convert(ConvKind.ZeroExtend, new Binary(BinOp.And, new Read(r0, 32), Expr.C(1, 32), 32), 64), Expr.C(factor, 64), 64), Expr.C(rvaTable, 64), 64), 32)),
+                new Assign(0x1a0, r1, new Load(new Binary(BinOp.Add, new Binary(BinOp.Shl, new Ir.Convert(ConvKind.ZeroExtend, new Binary(BinOp.And, new Read(r0, 32), Expr.C(1, 32), 32), 64), Expr.C((ulong)System.Numerics.BitOperations.Log2(factor), 64), 64), Expr.C(rvaTable, 64), 64), 32)),
                 new IndirectJump(0x1a0, new Binary(BinOp.Add, new Ir.Convert(ConvKind.ZeroExtend, new Read(r1, 32), 64), Expr.C(0x200, 64), 64)),
             ],
             [0x200] = [new Return(0x200)], [0x204] = [new Return(0x204)], [0x208] = [new Return(0x208)],
@@ -286,7 +286,7 @@ internal static class FlowChecks
             [0x1b4] =
             [
                 new Assign(0x1b4, r1, new Load(new Binary(BinOp.Add, new Read(sp, 64), Expr.C(8, 64), 64), 32)),
-                new Assign(0x1b4, r1, new Load(new Binary(BinOp.Add, new Binary(BinOp.Mul, new Ir.Convert(ConvKind.ZeroExtend, new Read(r1, 32), 64), Expr.C(4, 64), 64), Expr.C(rvaTable, 64), 64), 32)),
+                new Assign(0x1b4, r1, new Load(new Binary(BinOp.Add, new Binary(BinOp.Shl, new Ir.Convert(ConvKind.ZeroExtend, new Read(r1, 32), 64), Expr.C(2, 64), 64), Expr.C(rvaTable, 64), 64), 32)),
                 new IndirectJump(0x1b4, new Binary(BinOp.Add, new Ir.Convert(ConvKind.ZeroExtend, new Read(r1, 32), 64), Expr.C(baseAddress, 64), 64)),
             ],
             [0x200] = [new Return(0x200)],
@@ -306,7 +306,7 @@ internal static class FlowChecks
             ],
             [0x1c4] =
             [
-                new Assign(0x1c4, r1, new Load(new Binary(BinOp.Add, new Binary(BinOp.Mul, new Ir.Convert(ConvKind.ZeroExtend, new Ir.Convert(ConvKind.Truncate, new Read(r0, 64), 32), 64), Expr.C(4, 64), 64), Expr.C(badRvaTable, 64), 64), 32)),
+                new Assign(0x1c4, r1, new Load(new Binary(BinOp.Add, new Binary(BinOp.Shl, new Ir.Convert(ConvKind.ZeroExtend, new Ir.Convert(ConvKind.Truncate, new Read(r0, 64), 32), 64), Expr.C(2, 64), 64), Expr.C(badRvaTable, 64), 64), 32)),
                 new IndirectJump(0x1c4, new Binary(BinOp.Add, new Ir.Convert(ConvKind.ZeroExtend, new Read(r1, 32), 64), Expr.C(baseAddress, 64), 64)),
             ],
             [0x200] = [new Return(0x200)],

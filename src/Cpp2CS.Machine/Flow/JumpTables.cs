@@ -172,10 +172,6 @@ internal static class JumpTables
                 index = shl.Left;
                 scale = 1UL << (int)shift.Value;
                 break;
-            case Binary { Op: BinOp.Mul, Right: Const factor } mul:
-                index = mul.Left;
-                scale = factor.Value;
-                break;
             default:
                 index = add.Left;
                 break;

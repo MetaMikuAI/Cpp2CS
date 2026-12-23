@@ -27,12 +27,17 @@ public static class Propagate
         }
     }
 
-    /// <summary>可无条件复制到使用处的定义值：叶子、叶子的扩展/截断、叶子加常量、无 Load 的标志位。</summary>
+    /// <summary>
+    /// 可无条件复制到使用处的定义值：叶子、叶子的扩展/截断、叶子的常数倍、叶子或它的常数倍加常量、无 Load 的标志位。
+    /// 编译器把一次下标计算拆成几条取址指令，搬到使用处才合得成一个倍数。
+    /// </summary>
     private static bool Movable(Expr value) => value switch
     {
         Const or Use or FrameAddress or Symbol => true,
         Ir.Convert { Operand: Const or Use or FrameAddress } => true,
         Binary { Op: BinOp.Add or BinOp.Sub, Left: Use or FrameAddress, Right: Const } => true,
+        Binary { Op: BinOp.Shl or BinOp.Mul, Left: Use, Right: Const, Width: 64 } => true,
+        Binary { Op: BinOp.Add, Left: Binary { Op: BinOp.Shl or BinOp.Mul, Left: Use, Right: Const }, Right: Const, Width: 64 } => true,
         Flags or ConditionalFlags or MergeFlags or ExplicitFlags => !ExprMap.Walk(value).Any(e => e is Load or Intrinsic),
         _ => false,
     };
