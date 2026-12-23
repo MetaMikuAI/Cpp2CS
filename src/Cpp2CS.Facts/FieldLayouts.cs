@@ -302,6 +302,8 @@ public sealed class FieldLayouts : ITypeLayouts
             var type = new DefinitionRef(definition, []);
             var layout = Compute(type);
             if (layout is null) { failed.Add($"{definition}: 没有可用布局"); continue; }
+            // 静态字段互相以对方为类型时，先问哪一个有区别；在这里按固定的次序问完，之后各线程查到的都是现成的。
+            Of(type);
             types++;
             if (RuntimeDefinedTypes.Contains(definition.FullName)) { runtimeDefined++; continue; }
             var known = InvolvesExplicitStruct(definition);

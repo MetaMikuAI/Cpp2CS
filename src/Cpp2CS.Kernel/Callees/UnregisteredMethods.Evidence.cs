@@ -128,7 +128,7 @@ public static partial class UnregisteredInference
                 else if ((copies[i].Unique = UniqueCopy(functions[groups[i].Key], shapes)) is null) remaining.Add(i);
             if (remaining.Count == 0) return copies;
             IndexRegistered();
-            Parallel.ForEach(Partitioner.Create(remaining, EnumerablePartitionerOptions.NoBuffering), i => copies[i].Normalized = NormalizedCopy(functions[groups[i].Key]));
+            Workers.Run(remaining.Count, at => copies[remaining[at]].Normalized = NormalizedCopy(functions[groups[remaining[at]].Key]));
             return copies;
         }
 
@@ -147,7 +147,7 @@ public static partial class UnregisteredInference
             var groups = sites.GroupBy(s => s.Caller).ToArray();
             var results = new (HashSet<ulong> Guards, HashSet<ulong> Branches, string? Error)[groups.Length];
             using var workers = new ThreadLocal<(FunctionLifter Lifter, IdiomRewriter Rewriter)>(() => (new(facts), new(facts)));
-            Parallel.ForEach(Partitioner.Create(Enumerable.Range(0, groups.Length), EnumerablePartitionerOptions.NoBuffering), index =>
+            Workers.Run(groups.Length, index =>
             {
                 var group = groups[index];
                 var (lifter, rewriter) = workers.Value;
