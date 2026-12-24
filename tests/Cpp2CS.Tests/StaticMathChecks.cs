@@ -74,6 +74,11 @@ internal static class StaticMathChecks
         check.Equal("sinf", Named(Sine, b => b[Sine] = (CodeRegion.Runtime, [new Opaque(0, "vfmadd"), Invoke(SineExit, tail: true)])), "静态数学函数：只有不认识的指令的版本也可能算出函数值");
         check.Equal("pow", Named(Extra, b => { b[ExtraExit] = (CodeRegion.Runtime, Exit("pow")); b[Extra] = (CodeRegion.Runtime, [Square(), Invoke(ExtraExit), Back()]); }), "静态数学函数：双精度的名字");
 
+        // 报错代码留在函数自己里面，没有另设出口。
+        check.Equal("pow", Named(Extra, b => b[Extra] = (CodeRegion.Runtime, [Square(), .. Exit("pow")])), "静态数学函数：自己报错的函数取它报的名字");
+        Unnamed("自己报两个名字", b => b[Extra] = (CodeRegion.Runtime, [Square(), Name("pow"), Invoke(Handler), .. Exit("sinf")]), Extra);
+        Unnamed("自己报错又转到别的名字的出口", b => b[Extra] = (CodeRegion.Runtime, [Square(), Invoke(CosineExit), .. Exit("pow")]), Extra);
+        Unnamed("报错交给不共用的函数", b => b[Extra] = (CodeRegion.Runtime, [Square(), .. Exit("pow", Other)]), Extra);
         Unnamed("取整函数没有浮点运算，名字会落到先加一半再取整的调用者身上", b =>
         {
             b[ExtraExit] = (CodeRegion.Runtime, Exit("floor"));

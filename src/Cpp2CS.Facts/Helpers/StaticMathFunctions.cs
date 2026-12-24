@@ -9,7 +9,8 @@ namespace Cpp2CS.Facts;
 /// 静态链接进映像的 C 数学函数，按运行库自己写下的函数名认。UCRT 的数学函数遇到无穷、NaN 或结果溢出时转到各自的报错出口，
 /// 出口把函数名（_exception.name）交给全库共用的报错函数。算法、系数表和 CPU 分派因版本而异，不参与判断。
 /// 不会认错的依据：只看必须做浮点运算才能算出的函数。它们的出口自己不做浮点运算，算不出函数值，只能是某个函数的附属部分，
-/// 它报的名字就是直接转到它的那个函数的名字；自己带着报错代码的函数有浮点运算，不算出口，调用它的函数不会得到它的名字。
+/// 它报的名字就是直接转到它的那个函数的名字。自己带着报错代码的函数有浮点运算，不算出口，调用它的函数不会得到它的名字；
+/// 它自己只报一个名字时，那就是它自己：报错函数只有数学库调用，每个函数都报自己的名字。
 /// 取整、取绝对值、拆合指数只靠位运算就能算完，整个函数可以像出口一样没有浮点运算，这时名字会落到调用者身上，因此不认。
 /// </summary>
 internal sealed class StaticMathFunctions
@@ -33,23 +34,24 @@ internal sealed class StaticMathFunctions
     public static IHelperDirectory Name(IMachine machine, ICodeMap map, ICodeScan scan, IHelperDirectory helpers, InternalCallImplementations internalCalls)
     {
         var functions = new StaticMathFunctions(machine, map, scan);
-        var exits = functions.Exits();
+        var (exits, reporting) = functions.Exits();
         var named = helpers.Helpers.Values.Where(h => h.Kind == HelperKind.Unknown && !internalCalls.Contains(h.Address))
-            .Select(h => (Helper: h, Name: functions.NameOf(h.Address, exits))).Where(p => p.Name is not null)
-            .Select(p => p.Helper with { Kind = HelperKind.Import, Detail = p.Name, Evidence = $"直接转到以 {p.Name} 为名报错的出口" }).ToArray();
+            .Select(h => (Helper: h, Name: functions.NameOf(h.Address, exits, reporting))).Where(p => p.Name is not null)
+            .Select(p => p.Helper with { Kind = HelperKind.Import, Detail = p.Name, Evidence = $"以 {p.Name} 为名报错" }).ToArray();
         return HelperDirectory.Named(helpers, named);
     }
 
-    /// <summary>报错出口的入口及其报出的函数名。</summary>
-    private Dictionary<ulong, string> Exits()
+    /// <summary>只报一个名字的函数及它报出的名字：自己没有浮点运算的是出口，有的是数学函数本身。</summary>
+    private (Dictionary<ulong, string> Exits, Dictionary<ulong, string> Reporting) Exits()
     {
         var reports = new List<(ulong Entry, string Name, ulong Handler)>();
         for (var i = 0; i < map.Functions.Count; i++)
             if (map.Functions[i] is { Region: CodeRegion.Runtime } function && scan.Of(i).ToArray().Any(r => r.Kind == RefKind.Address && MathName(r.Target) is not null))
                 reports.AddRange(Reports(function.Start).Select(r => (function.Start, r.Name, r.Handler)));
         var shared = reports.GroupBy(r => r.Handler).Where(g => g.Select(r => r.Name).Distinct().Count() >= SharedNames).Select(g => g.Key).ToHashSet();
-        return reports.Where(r => shared.Contains(r.Handler)).GroupBy(r => r.Entry)
-            .Where(g => g.Select(r => r.Name).Distinct().Count() == 1 && !Computes(g.Key)).ToDictionary(g => g.Key, g => g.First().Name);
+        var named = reports.Where(r => shared.Contains(r.Handler)).GroupBy(r => r.Entry)
+            .Where(g => g.Select(r => r.Name).Distinct().Count() == 1).ToLookup(g => Computes(g.Key), g => (Entry: g.Key, g.First().Name));
+        return (named[false].ToDictionary(g => g.Entry, g => g.Name), named[true].ToDictionary(g => g.Entry, g => g.Name));
     }
 
     private string? MathName(ulong address) => ImageStrings.CString(map.Image, address) is { } name && NeedsFloat(name) ? name : null;
@@ -77,12 +79,13 @@ internal sealed class StaticMathFunctions
     private bool Computes(ulong entry) => cfg.Build(entry).Blocks.SelectMany(b => b.Statements).Any(s => s is Opaque
         || ExprMap.Operands(s).SelectMany(ExprMap.Walk).Any(e => e is Intrinsic or Binary { Op: >= BinOp.FAdd } or Unary { Op: >= UnOp.FSqrt }));
 
-    /// <summary>函数直接转到的报错出口报出的唯一名字，函数自己可能有浮点运算才算（出口没有）。目标不是函数入口时为 null。</summary>
-    private string? NameOf(ulong entry, Dictionary<ulong, string> exits)
+    /// <summary>函数自己报出的、与直接转到的报错出口报出的唯一名字，函数自己可能有浮点运算才算（出口没有）。目标不是函数入口时为 null。</summary>
+    private string? NameOf(ulong entry, Dictionary<ulong, string> exits, Dictionary<ulong, string> reporting)
     {
         var index = map.EntryIndex(entry);
         if (index < 0 || map.Functions[index].Region != CodeRegion.Runtime) return null;
         var names = new HashSet<string>();
+        if (reporting.TryGetValue(entry, out var own)) names.Add(own);
         foreach (var reference in scan.Of(index))
             if (reference.Kind is RefKind.Call or RefKind.TailCall && exits.TryGetValue(reference.Target, out var name)) names.Add(name);
         return names.Count == 1 && Computes(entry) ? names.Single() : null;
