@@ -12,6 +12,7 @@ internal static partial class InlineRulesChecks
     private static void Residue(Assertions check)
     {
         Residue_RebuiltConstruction(check);
+        Residue_OverwrittenByDerived(check);
     }
 
     /// <summary>
@@ -37,5 +38,39 @@ internal static partial class InlineRulesChecks
             (create, createBody), (digits, f.One(digits, f.Call(1, f.Look, null, null), f.Let(2, r, f.Field(self, fields[0])), new ManagedReturn(3, r))),
             (trim, f.One(trim, new ManagedReturn(1, new NewObjectValue(Env.Ref(create), [Trimmed(self, 0)]) { Transparent = true, ProofBody = createBody }))));
         check.True(Lab.Found(result, trim) is not null && Lab.Found(result, digits) is null, "残差：换出来的方法体里还有写不出的构造时，不算证完");
+    }
+
+    /// <summary>
+    /// class Fatal : Error，构造函数 base(m) 之后改写 code：基类写进 code 的内容没有人看到，编译器去掉了。
+    /// 有构造函数正好写的就是这个内容时用它；基类写了之后还调用过别的方法时，那次写入看得到。
+    /// </summary>
+    private static void Residue_OverwrittenByDerived(Assertions check)
+    {
+        foreach (var kind in new[] { 0, 1, 2 })
+        {
+            var f = new Lab();
+            var error = f.Class("Error");
+            var fatal = f.E.AddType(f.E.App, "App", "Fatal", TypeAttributes.Public | TypeAttributes.Class, Env.Ref(error));
+            var (message, code) = (f.E.AddField(error, "message", FieldAttributes.Family, f.Object), f.E.AddField(error, "code", FieldAttributes.Family, f.E.Int32));
+            var root = f.E.AddMethod(f.E.Obj, ".ctor", Constructor, f.E.Void);
+            var plain = f.E.AddMethod(error, ".ctor", Constructor, f.E.Void, ("m", f.Object));
+            var exact = f.E.AddMethod(error, ".ctor", Constructor, f.E.Void, ("m", f.Object), ("code", f.E.Int32));
+            var derived = f.E.AddMethod(fatal, ".ctor", Constructor, f.E.Void, ("m", f.Object));
+            ManagedBody Body(MethodDef method, ManagedValue? written, bool late)
+            {
+                var self = new ArgumentValue(-1, Env.Ref(method.Owner), 64);
+                ManagedStatement[] store = written is null ? [] : [new ManagedStore(4, f.Field(self, code), written)];
+                ManagedStatement[] look = kind == 1 ? [f.Call(3, f.Look, null, null)] : [];
+                return f.One(method, [f.Call(1, root, null, self), new ManagedStore(2, f.Field(self, message), f.Arg(0, f.Object)), .. late ? [.. look, .. store] : new List<ManagedStatement>([.. store, .. look]), new ManagedReturn(5, null)]);
+            }
+            var templates = new List<(MethodDef, ManagedBody)> { (root, f.One(root, new ManagedReturn(1, null))), (plain, Body(plain, f.Int(1), false)) };
+            if (kind == 2) templates.Add((exact, Body(exact, f.Arg(1, f.E.Int32), false)));
+            var result = f.Fold(derived, Body(derived, f.Int(2), true), [.. templates]);
+            var called = result.Body.Blocks.SelectMany(b => b.Statements).OfType<ManagedCall>().FirstOrDefault(c => c.Invocation.Method.Method.Name == ".ctor")?.Invocation.Method.Method;
+            check.True(called == (kind switch { 0 => plain, 1 => root, _ => exact }), kind switch
+            {
+                0 => "残差：基类构造函数写的内容随即被改写", 1 => "残差：改写之前调用过别的方法", _ => "残差：有逐处都对得上的构造函数时不用写入被盖掉的",
+            });
+        }
     }
 }
