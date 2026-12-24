@@ -2,14 +2,25 @@
 
 Cpp2CS 从 Unity IL2CPP 生成的原生程序与配套元数据恢复托管方法，输出 CIL 程序集、C# 源码和未恢复部分的诊断。
 
-**`main` 分支只有这份说明，不含代码。** 每一轮尝试是一个从空树开始的独立分支，分支之间没有共同的提交，也不互相合并。
+**`main` 分支只有这份说明，不含代码。** 每一轮尝试是一个独立分支，互不合并。多数从空树开始；`attempt-20` 例外，它从 `attempt-12` 的末端接着做。
 
-- **当前开发**：暂无。目前没有更好的思路。
-- **最后一个完整可用的实现**：[`attempt-12`](../../tree/attempt-12)。面向 Android ARM64、Unity 2022.3.62f2、元数据 v31。剩余的长尾仍要逐类处理，迁移到其他游戏有成本。用法、架构与经验见该分支的 README 和 `docs/`。
+- **当前开发，也是推荐使用的分支**：[`attempt-20`](../../tree/attempt-20)。支持 Android ARM64、Android x86_64 和 Windows x64，运行时按 Unity 2022.3（元数据 v31）与 2021.3（元数据 v29）建模。用法、架构与现状见该分支的 README 和 `docs/`。
+- **上一个完整可用的实现**：[`attempt-12`](../../tree/attempt-12)。只面向 Android ARM64、Unity 2022.3.62f2、元数据 v31，已由 `attempt-20` 取代。
 
 ## 现在就要用
 
-建议切到 `attempt-12`，针对具体游戏做特化，较短时间内就能得到较好的结果。再与 [Cpp2IL](https://github.com/SamboyCoding/Cpp2IL) 的输出互相补充，剩下的长尾交给手动或 LLM 辅助逆向，并核对实际运行结果。
+切到 `attempt-20`，需要 .NET 10 SDK：
+
+```bash
+git -c url."https://github.com/".insteadOf=git@github.com: clone --recurse-submodules -b attempt-20 https://github.com/MetaMikuAI/Cpp2CS.git
+cd Cpp2CS
+dotnet build Cpp2CS.slnx -c Release
+dotnet run --project src/Cpp2CS.Cli -c Release -- recover <二进制> <global-metadata.dat> <输出目录> --all --keep-going --jobs 8 --source-layout project
+```
+
+从没有参与过修补的方法里各抽 1,000 个，按原生字节算，写出方法体并通过 ILVerify 的比例是：Android ARM64 样本 96.3%，Windows x64 样本 91.1%。换一个游戏会有出入。通过 ILVerify 只说明 CIL 合法，不说明与原程序行为一致；没有恢复的位置标为 `Unrecovered`。
+
+剩下的长尾可以与 [Cpp2IL](https://github.com/SamboyCoding/Cpp2IL) 的输出互相补充，再交给手动或 LLM 辅助逆向，并核对实际运行结果。其他 Unity 版本、加密或改过格式的元数据目前不支持。
 
 ## 各轮尝试
 
@@ -25,9 +36,11 @@ Cpp2CS 从 Unity IL2CPP 生成的原生程序与配套元数据恢复托管方�
 | [`attempt-12`](../../tree/attempt-12) | 2026-11-01 至 11-10 | 位来源代数、帧内存、按需路径拆分；内联用原片段与候选的共同执行复核。开发样本上完整写出 112,722 / 113,568 个方法。 | 合流规则仍按托管操作分类；共同执行暴露出活跃性、可执行边和异常入口的事实不精确。执行对照只做抽样。 |
 | [`attempt-13`](../../tree/attempt-13) | 2026-11-10 至 11-18 | 统一内核：值、内存状态与路径查询；运行时规格改为数据（`spec/`）；内联逆与检查归位进入设计。 | “能否替换”仍由构造、访问器、数组存入各自判断，规则随控制流形态和操作种类组合增长。 |
 | [`attempt-14`](../../tree/attempt-14) | 2026-11-25 | 从空树重建方法图：块参数、边身份和读取时点，保留跨边实参的对应关系。 | 只完成了表示层，由下一轮接替。 |
-| [`attempt-15`](../../tree/attempt-15) | 2026-11-26 起 | 操作目录（每个托管操作展开成的效果模板）、效果之间的独立关系表、唯一的等价引擎和唯一的选择步骤。发现器只负责猜测，采纳必须经过证明。 | 进行中。 |
+| [`attempt-15`](../../tree/attempt-15) | 2026-11-26 起 | 操作目录（每个托管操作展开成的效果模板）、效果之间的独立关系表、唯一的等价引擎和唯一的选择步骤。发现器只负责猜测，采纳必须经过证明。 | 停在设计阶段，没有可用的实现。 |
+| [`attempt-19`](../../tree/attempt-19) | 2026-12-09 至 12-14 | 从空树重写，ARM64 与 Windows x64 并行；独立的执行对照器同时运行原生码与写出的 CIL，逐方法给出结论。 | 同一口径下写出的比例低于 `attempt-12`，下一轮因此回到 `attempt-12` 继续。 |
+| [`attempt-20`](../../tree/attempt-20) | 2026-12-16 起 | 沿用 `attempt-12` 的内核，重做帧与内存的位置模型；平台差异收进合同层，支持三个平台、两个 Unity 版本系列；写出的方法按执行对照的结论分级。 | 进行中。 |
 
-`attempt-07` 之前的尝试没有保留在本仓库。
+`attempt-07` 之前以及 `attempt-16` 至 `attempt-18` 没有保留在本仓库。
 
 ## 许可证
 
