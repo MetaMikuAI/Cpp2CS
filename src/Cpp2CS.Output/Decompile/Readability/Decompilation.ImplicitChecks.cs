@@ -1,5 +1,6 @@
 using ICSharpCode.Decompiler.IL;
 using ICSharpCode.Decompiler.IL.Transforms;
+using ICSharpCode.Decompiler.TypeSystem;
 
 namespace Cpp2CS.Output;
 
@@ -43,6 +44,8 @@ public static partial class Decompilation
                     foreach (var block in container.Blocks.ToArray())
                         if (block.Parent is not null) action(block);
             }
+            // 字面量的判断结果是定的，先化掉，后面的检查才连得上。
+            Each(Literal);
             // 类型检查在前：它们隔开了数组的判空和存入。
             Each(StoreCheck);
             Each(Collapse);
@@ -145,6 +148,43 @@ public static partial class Decompilation
             ClosureValues.RemoveIfOrphan(second);
         }
 
+        /// <summary>块尾的判断只看字符串字面量是否为空、是不是 string：结果是定的，只留会走的一边。数组存入的检查对字面量也照样生成。</summary>
+        private static void Literal(Block block)
+        {
+            var count = block.Instructions.Count;
+            if (count < 2 || block.Instructions[count - 2] is not IfInstruction { TrueInst: Branch taken } test || !test.FalseInst.MatchNop() || block.Instructions[count - 1] is not Branch other) return;
+            // isinst 的结果先存进局部，紧接着判断一次：放回判断里。
+            if (count > 2 && block.Instructions[count - 3] is StLoc { Value: IsInst { Argument: LdStr } check, Variable: { IsSingleDefinition: true, LoadCount: 1, AddressCount: 0 } saved }
+                && saved.LoadInstructions[0].IsDescendantOf(test.Condition))
+            {
+                saved.LoadInstructions[0].ReplaceWith(check);
+                block.Instructions.RemoveAt(count - 3);
+                count--;
+            }
+            if (Decided(test.Condition) is not { } holds) return;
+            var (target, dropped) = holds ? (taken.TargetBlock, other.TargetBlock) : (other.TargetBlock, taken.TargetBlock);
+            var jump = new Branch(target);
+            jump.AddILRange(other);
+            block.Instructions.RemoveAt(count - 2);
+            block.Instructions[count - 2] = jump;
+            ClosureValues.RemoveIfOrphan(dropped);
+        }
+
+        /// <summary>条件只取决于字符串字面量时的结果：字面量不为空，类型是 string。</summary>
+        private static bool? Decided(ILInstruction condition)
+        {
+            var (test, when) = Unnegated(condition);
+            // 控制结构还原之后，类型检查已经写成模式匹配；匹配出的局部没人用时，结果同样是定的。
+            if (test is MatchInstruction { TestedOperand: LdStr, CheckType: true, IsDeconstructCall: false, IsDeconstructTuple: false, SubPatterns.Count: 0, Variable: { LoadCount: 0, AddressCount: 0, Type: var matched } })
+                return Text(matched) ? when : null;
+            if (test.MatchCompNotEqualsNull(out var value)) when = !when;
+            else if (!test.MatchCompEqualsNull(out value)) return null;
+            if (value is IsInst { Argument: LdStr, Type: var type }) return Text(type) ? !when : null;
+            return value is LdStr ? !when : null;
+
+            static bool Text(IType type) => type.IsKnownType(KnownTypeCode.String) || type.IsKnownType(KnownTypeCode.Object);
+        }
+
         private static Block Forwarded(Block block)
         {
             for (var budget = WalkBudget; budget > 0 && block.Instructions is [Branch next]; budget--) block = next.TargetBlock;
@@ -217,6 +257,14 @@ public static partial class Decompilation
                     return guard.NullOf is null ? First.Blocked : Effect(length.Array, guard);
                 case IfInstruction branch:
                     return Effect(branch.Condition, guard) == First.Covered ? First.Covered : First.Blocked;
+                case Leave { Value: var returned }:
+                    return Effect(returned, guard) == First.Covered ? First.Covered : First.Blocked;
+                case YieldReturn { Value: var yielded }:
+                    return Effect(yielded, guard) == First.Covered ? First.Covered : First.Blocked;
+                case NewObj created:
+                    return Sequence(created.Arguments, guard) is var arguments and not First.Pure ? arguments : First.Blocked;
+                case Block { Kind: BlockKind.ObjectInitializer } initializer:
+                    return Sequence(initializer.Children, guard);
                 case Conv { CheckForOverflow: false } or Comp or IsInst or Box:
                     return Sequence(instruction.Children, guard);
                 case BinaryNumericInstruction { CheckForOverflow: false, Operator: not (BinaryNumericOperator.Div or BinaryNumericOperator.Rem) }:
@@ -249,7 +297,8 @@ public static partial class Decompilation
                     if (guard.NullOf is { } value && owner.MatchLdLoc(value)) return Through(written, guard);
                     if (owner is LdFlda) return Access(owner, guard, written);
                     if (Effect(owner, guard) is var through and not First.Pure) return through;
-                    if (written is not null) return First.Blocked;
+                    // 写结构体局部的字段不会抛出。
+                    if (written is not null) return owner is LdLoca { Variable: var structure } && !guard.Uses(structure) ? Effect(written, guard) : First.Blocked;
                     // 读别的对象的字段最多抛空引用，只有判空才能隔着它。
                     return guard.NullOf is not null || owner.MatchLdThis() || owner is LdLoca ? First.Pure : First.Blocked;
                 case LdElema { Array: var array, Indices: [var index] }:
@@ -335,6 +384,118 @@ public static partial class Decompilation
                 return left.Operator == right.Operator && Same(left.Left, right.Left) && Same(left.Right, right.Right);
             return a is LdObj { Target: LdFlda { Field: var field, Target: var owner } } && b is LdObj { Target: LdFlda { Field: var other, Target: var otherOwner } }
                 && field.MemberDefinition.Equals(other.MemberDefinition) && Same(owner, otherOwner);
+        }
+
+        /// <summary>
+        /// 同一件事在控制结构还原之后再做一遍。反编译器处理 lambda 和局部函数时只运行它自带的变换，前面那一遍到不了；它们并入外层之后才一起处理。
+        /// 这时检查写成 if (条件) { throw }，后面的访问在同一个块里。另外去掉按静态类型恒不成立的类型检查。
+        /// </summary>
+        public sealed class Structured : IILTransform
+        {
+            public void Run(ILFunction function, ILTransformContext context)
+            {
+                foreach (var block in function.Descendants.OfType<Block>().Where(b => b.Kind == BlockKind.ControlFlow).ToArray())
+                {
+                    var changed = false;
+                    for (var i = block.Instructions.Count - 1; i >= 0; i--)
+                    {
+                        if (block.Instructions[i] is not IfInstruction check) continue;
+                        if (Decided(check.Condition) is { } holds)
+                        {
+                            changed |= Keep(block, i, holds ? check.TrueInst : check.FalseInst);
+                            continue;
+                        }
+                        if (Thrown(check) is not { } exception || Redundant(block, i, check, exception) is not { } alongside) continue;
+                        // 一起删的判空在后面，从后往前删。
+                        foreach (var at in alongside.OrderDescending()) block.Instructions.RemoveAt(at);
+                        block.Instructions.RemoveAt(i);
+                        changed = true;
+                    }
+                    // 检查用过的局部可能只剩一处读取。
+                    if (changed) ILInlining.InlineAllInBlock(block.Ancestors.OfType<ILFunction>().First(), block, InliningOptions.None, context);
+                }
+            }
+
+            /// <summary>判断换成会走的那一边。那一边到不了后面的语句时，只有它本来就在最后才换。</summary>
+            private static bool Keep(Block block, int index, ILInstruction chosen)
+            {
+                if (chosen.HasFlag(InstructionFlags.EndPointUnreachable) && index != block.Instructions.Count - 1) return false;
+                var moved = chosen switch { Nop => [], Block { Kind: BlockKind.ControlFlow } inner => inner.Instructions.ToArray(), _ => new[] { chosen } };
+                block.Instructions.RemoveAt(index);
+                for (var i = 0; i < moved.Length; i++) block.Instructions.Insert(index + i, moved[i]);
+                return true;
+            }
+
+            /// <summary>没有 else、只抛出一个无参异常的 if。</summary>
+            private static string? Thrown(IfInstruction check) =>
+                check.FalseInst.MatchNop() && Block.Unwrap(check.TrueInst) is Throw { Argument: NewObj { Arguments.Count: 0 } created } ? created.Method.DeclaringType.FullName : null;
+
+            /// <summary>检查多余时，给出要和它一起删的判空的位置；不多余时为 null。</summary>
+            private static List<int>? Redundant(Block block, int index, IfInstruction check, string exception)
+            {
+                if (exception is not (NullReference or IndexOutOfRange or ArrayTypeMismatch)) return null;
+                if (Never(check.Condition, [])) return [];
+                var test = Tested(check, block);
+                Guard? guard = exception switch
+                {
+                    NullReference when NullTested(test) is { } value => new Guard(NullOf: value),
+                    IndexOutOfRange when OutOfBounds(test) is { } element => new Guard(Bounds: element),
+                    _ => null,
+                };
+                return guard is null ? null : Covered(block, index + 1, guard);
+            }
+
+            private static Test Tested(IfInstruction check, Block block)
+            {
+                var (condition, when) = Unnegated(check.Condition);
+                return new Test(condition, when, block, block);
+            }
+
+            /// <summary>同一个块里，第一个可观察的动作是 guard 要的访问时，给出隔在中间、要一起删的判空。</summary>
+            private static List<int>? Covered(Block block, int index, Guard guard)
+            {
+                var alongside = new List<int>();
+                for (var i = index; i < block.Instructions.Count; i++)
+                {
+                    if (block.Instructions[i] is IfInstruction check && Thrown(check) is NullReference)
+                    {
+                        if (NullTested(Tested(check, block)) is not { } value) return null;
+                        // 两处判空都失败时抛的是同一异常。越界检查隔着判空时，判空要能一起删去，抛出的次序才和原来相同。
+                        if (guard.NullOf is null)
+                        {
+                            if (guard.Bounds is not { } bounds || Covered(block, i + 1, new Guard(NullOf: value, Proven: bounds)) is null) return null;
+                            alongside.Add(i);
+                        }
+                        continue;
+                    }
+                    switch (Effect(block.Instructions[i], guard))
+                    {
+                        case First.Covered: return alongside;
+                        case First.Blocked: return null;
+                    }
+                }
+                return null;
+            }
+
+            /// <summary>条件恒不成立：空和非空同时要求，或要求静态类型已经符合的非空值不是那个类型。</summary>
+            private static bool Never(ILInstruction condition, HashSet<ILVariable> notNull)
+            {
+                if (condition.MatchLogicAnd(out var left, out var right))
+                {
+                    if (Never(left, notNull)) return true;
+                    var known = new HashSet<ILVariable>(notNull);
+                    if (left.MatchCompNotEqualsNull(out var tested) && tested.MatchLdLoc(out var variable)) known.Add(variable);
+                    return Never(right, known);
+                }
+                if (!condition.MatchCompEqualsNull(out var value) && !(condition.MatchLogicNot(out var positive) && positive.MatchCompNotEqualsNull(out value))) return false;
+                if (value is IsInst { Argument: var argument, Type: var type })
+                {
+                    if (type.Kind == ICSharpCode.Decompiler.TypeSystem.TypeKind.TypeParameter || !argument.MatchLdLoc(out var source) || source.Kind == VariableKind.StackSlot
+                        || source.Type.IsReferenceType != true || !source.Type.GetAllBaseTypes().Any(b => b.Equals(type))) return false;
+                    value = argument;
+                }
+                return value.MatchLdLoc(out var local) && notNull.Contains(local);
+            }
         }
     }
 }

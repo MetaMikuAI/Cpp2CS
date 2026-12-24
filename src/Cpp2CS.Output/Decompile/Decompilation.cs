@@ -40,6 +40,9 @@ public static partial class Decompilation
         decompiler.ILTransforms.Insert(decompiler.ILTransforms.ToList().FindIndex(t => t is ClosureValues) + 1, new ImplicitChecks());
         decompiler.ILTransforms.Insert(decompiler.ILTransforms.ToList().FindIndex(t => t is AsyncAwaitDecompiler) + 1, new ClosureValues());
         decompiler.ILTransforms.Insert(decompiler.ILTransforms.ToList().FindIndex(t => t is AsyncAwaitDecompiler) + 2, new ImplicitChecks());
+        // lambda 和局部函数到这里已经并入外层。
+        decompiler.ILTransforms.Insert(decompiler.ILTransforms.ToList().FindIndex(t => t is TransformDisplayClassUsage) + 1, new ImplicitChecks.Structured());
+        decompiler.ILTransforms.Insert(decompiler.ILTransforms.ToList().FindIndex(t => t is ImplicitChecks.Structured) + 1, new NullCoalescing());
         decompiler.AstTransforms.Insert(decompiler.AstTransforms.ToList().FindIndex(t => t is DeclareVariables), new GotoCleanup());
         decompiler.AstTransforms.Insert(decompiler.AstTransforms.ToList().FindIndex(t => t is DeclareVariables), new DistinctLocalNames());
         transforms?.Register(decompiler, DecompilePosition.BeforeLegality);

@@ -130,6 +130,7 @@ internal static class ContractChecks
         Win64ExceptionChecks.Run(check);
         SemanticHelperProviderChecks.Run(check);
         SourceProjectLegalityChecks.Run(check);
+        ReadabilityChecks.Run(check);
         UnregisteredObservationChecks.Run(check);
         MethodGuardChecks.Run(check);
         SharedSubtermChecks.Run(check);

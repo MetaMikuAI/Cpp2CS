@@ -186,7 +186,7 @@ internal static class SourceProjectLegalityChecks
             "非只读结构体中 (StructB)this 改写为 Unsafe.As<From, To>(ref this)，只读成员内保持不改写");
     }
 
-    private static string BuildCorlib(string path, bool includeAwaiter, bool includeSpecialNames, bool makeUnsafePublic, bool includeAddByteOffset, string? externalRefName)
+    internal static string BuildCorlib(string path, bool includeAwaiter, bool includeSpecialNames, bool makeUnsafePublic, bool includeAddByteOffset, string? externalRefName)
     {
         using var assembly = AssemblyDefinition.CreateAssembly(new AssemblyNameDefinition("mscorlib", new Version(4, 0, 0, 0)), "mscorlib.dll", ModuleKind.Dll);
         var module = assembly.MainModule;
@@ -222,11 +222,14 @@ internal static class SourceProjectLegalityChecks
         attr.Methods.Add(DefaultCtor(voidType, obj));
         var exception = AddType("System", "Exception", TypeAttributes.Public | TypeAttributes.Class, obj);
         exception.Methods.Add(DefaultCtor(voidType, obj));
-        foreach (var exName in new[] { "ArgumentNullException", "ArgumentOutOfRangeException", "InvalidOperationException" })
+        foreach (var exName in new[] { "ArgumentNullException", "ArgumentOutOfRangeException", "InvalidOperationException",
+            "NullReferenceException", "IndexOutOfRangeException", "ArrayTypeMismatchException" })
         {
             var ex = AddType("System", exName, TypeAttributes.Public | TypeAttributes.Class, exception);
             ex.Methods.Add(DefaultCtor(voidType, obj));
         }
+
+        AddType("System", "MulticastDelegate", TypeAttributes.Public | TypeAttributes.Abstract, AddType("System", "Delegate", TypeAttributes.Public | TypeAttributes.Abstract, obj));
 
         // System.ValueTuple`2
         var vt2 = AddType("System", "ValueTuple`2", TypeAttributes.Public | TypeAttributes.Sealed, valueType);
