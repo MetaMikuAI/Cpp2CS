@@ -73,6 +73,17 @@ internal static class LoweringChecks
         check.True(structIl.Any(i => i.OpCode == OpCodes.Ldfld) && structIl.Any(i => i.OpCode == OpCodes.Ldloca)
             && structIl.All(i => i.OpCode != OpCodes.Ldflda),
             "值类型只读字段作值类型方法接收者保留防御性副本");
+        // 结构体或方法声明成 readonly：方法不改动接收者，直接传原处的地址。
+        var marker = new TypeDef { Index = 0, Assembly = "mscorlib.dll", Namespace = "System.Runtime.CompilerServices", Name = "IsReadOnlyAttribute", Token = 0, Attributes = System.Reflection.TypeAttributes.Public, IsValueType = false, IsEnum = false };
+        var constructor = new MethodDef { Index = 0, Owner = marker, Name = ".ctor", Token = 0, Slot = -1, Attributes = System.Reflection.MethodAttributes.Public, ImplAttributes = 0, ReturnType = new PrimitiveRef("void") };
+        CustomAttributeDef[] declared = [new CustomAttributeDef(constructor, [], [], [])];
+        bool Direct() => Emit(structReceiver) is var il && il.Any(i => i.OpCode == OpCodes.Ldflda) && il.All(i => i.OpCode != OpCodes.Ldloca);
+        fixture.Read.CustomAttributes = declared;
+        check.True(Direct(), "readonly 方法在只读字段上直接传字段地址");
+        (fixture.Read.CustomAttributes, fixture.Read.Owner.CustomAttributes) = ([], declared);
+        check.True(Direct(), "readonly 结构体的方法在只读字段上直接传字段地址");
+        fixture.Read.Owner.CustomAttributes = [];
+        check.True(!Direct(), "反例：两者都没有声明，仍先复制");
     }
 
     private static void AsReceiverRegionPrefix(Assertions check)

@@ -267,7 +267,8 @@ public sealed record ParameterDef(string Name, TypeRef Type, ParameterAttributes
     public uint Token { get; init; }
     public IReadOnlyList<CustomAttributeDef> CustomAttributes { get; internal set; } = [];
     /// <summary>只读引用（C# 的 in、ref readonly）。</summary>
-    public bool IsReadOnlyReference => CustomAttributes.Any(a => a.Constructor.Owner is { Namespace: "System.Runtime.CompilerServices", Name: "IsReadOnlyAttribute" });
+    public bool IsReadOnlyReference => CustomAttributes.Any(IsReadOnlyMarker);
+    internal static bool IsReadOnlyMarker(CustomAttributeDef attribute) => attribute.Constructor.Owner is { Namespace: "System.Runtime.CompilerServices", Name: "IsReadOnlyAttribute" };
 }
 
 /// <summary>已知 C ABI 导入的库名和精确入口；签名由所属方法描述。</summary>
@@ -308,6 +309,8 @@ public sealed class MethodDef
     /// <summary>是否为引用类型实例构造函数。</summary>
     public bool IsReferenceConstructor => Name == ".ctor" && !IsStatic && !Owner.IsValueType;
     public bool IsAbstract => (Attributes & MethodAttributes.Abstract) != 0;
+    /// <summary>不改动接收者：声明成 readonly 的结构体的实例方法，或自己声明成 readonly 的方法。编译器在只读存储上调用它时直接传地址，调用别的方法才先复制。</summary>
+    public bool IsReadOnlyMember => Owner.IsValueType && !IsStatic && (Owner.CustomAttributes.Any(ParameterDef.IsReadOnlyMarker) || CustomAttributes.Any(ParameterDef.IsReadOnlyMarker));
     /// <summary>派生类可以覆盖：虚方法，不是 final，所在类型也没有封闭。对其他方法 call 与 callvirt 进入同一方法体，callvirt 只多一次判空。</summary>
     public bool IsOverridable => IsVirtual && (Attributes & MethodAttributes.Final) == 0 && (Owner.Attributes & System.Reflection.TypeAttributes.Sealed) == 0;
     public override string ToString() => $"{Owner.FullName}.{Name}";

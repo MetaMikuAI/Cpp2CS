@@ -304,10 +304,10 @@ internal sealed partial class CilBodyWriter
                     expected = new ByRefRef(invocation.Method.DeclaringType);
                 else if (receiver.Type is not ByRefRef) expected = target.DeclaringType;
             }
-            // 引用类型上的只读实例字段作值类型方法接收者时，原生代码直接传字段地址，不建防御性副本。
+            // 引用类型上的只读实例字段作值类型方法接收者时，原生代码直接传字段地址，不建防御性副本；不改动接收者的方法在哪里都直接传。
             // 直接调用基类的方法时，栈上要是刚装箱的值本身；转换过的引用不再被看作装箱值。
             if (receiver is BoxValue boxed && !invocation.Virtual && expected is not null && types.IsBoxAssignable(boxed.Boxed, expected)) Value(boxed);
-            else ValueFor(receiver, expected, copyReadonly: ReadonlyReceiverNeedsCopy(receiver));
+            else ValueFor(receiver, expected, copyReadonly: !target.Method.IsReadOnlyMember && ReadonlyReceiverNeedsCopy(receiver));
         }
         var formalRef = through is null ? target : invocation.Method;
         for (var i = 0; i < invocation.Arguments.Count; i++)
