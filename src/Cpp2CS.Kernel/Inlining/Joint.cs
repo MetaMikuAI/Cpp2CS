@@ -50,12 +50,22 @@ internal sealed class JointPath
 internal readonly record struct LoopPair(Program A, ulong HeaderA, Program B, ulong HeaderB);
 
 /// <summary>
-/// 进入环时一侧的情形：环里没有改写的局部、已初始化的类型，和（环里不动公共存储时）存储的内容。走回来时与它相同，才是同一次进入的下一圈；
+/// 进入环时一侧的情形：环里没有改写的局部、已初始化的类型、私有的存储单元，和（环里不动公共存储时）存储的内容。走回来时与它相同，才是同一次进入的下一圈；
 /// 离开过这个环、改了别的局部再进来的不是。
 /// </summary>
 internal sealed record Turn(ImmutableDictionary<Variable, Term> Env, Term[] Arguments, ImmutableHashSet<DefinitionRef> Initialized, int Version, ImmutableList<(Term Location, Term Value)> Writes)
 {
+    private static readonly ImmutableHashSet<Term> None = ImmutableHashSet.Create<Term>(ReferenceEqualityComparer.Instance);
+    /// <summary>
+    /// 本方法自己的存储单元里是什么（写入的值，或哪一次调用留下的）。环里可以经引用改写它们，语句里看不出改的是哪一个；
+    /// 只比较公共存储时，第一圈开始时的内容会被当成每一圈的。
+    /// </summary>
+    public ImmutableDictionary<Term, object> Cells { get; init; } = ImmutableDictionary.Create<Term, object>(ReferenceEqualityComparer.Instance);
+    /// <summary>地址在别处还留着的单元：圈里交出去的，下一圈里别的调用就能改它。</summary>
+    public ImmutableHashSet<Term> Open { get; init; } = None;
+
     public bool Same(Turn other, IEnumerable<Variable> kept, bool effects) => Initialized.SetEquals(other.Initialized)
+        && Open.SetEquals(other.Open) && Cells.Count == other.Cells.Count && Cells.All(c => other.Cells.TryGetValue(c.Key, out var held) && Equals(c.Value, held))
         && Arguments.Length == other.Arguments.Length && Arguments.Zip(other.Arguments).All(p => ReferenceEquals(p.First, p.Second))
         && kept.All(v => ReferenceEquals(Env.GetValueOrDefault(v), other.Env.GetValueOrDefault(v)))
         && (effects || Version == other.Version && Writes.Count == other.Writes.Count && Writes.Zip(other.Writes).All(p => ReferenceEquals(p.First.Location, p.Second.Location) && ReferenceEquals(p.First.Value, p.Second.Value)));
@@ -396,7 +406,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         }
         // 类初始化只做一次：这一圈里新做过时，之后各圈的情形不同，再走一遍。
         var effects = loopA.Effects || loopB.Effects;
-        var (turn, key) = ((A: State(path.A), B: State(path.B)), (frameA.Id, frameB.Id, pair));
+        var (turn, key) = ((A: State(path.A, loopA), B: State(path.B, loopB)), (frameA.Id, frameB.Id, pair));
         if (path.Turns.TryGetValue(key, out var turned) && turned.A.Same(turn.A, Steady(frameA, loopA), effects) && turned.B.Same(turn.B, Steady(frameB, loopB), effects)) return new(path, null, true);
         path.Turns = path.Turns.SetItem(key, turn);
         var serial = ++path.Serial;
@@ -422,7 +432,17 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
 
     private static bool Carried(Program program, Program.Loop loop) => loop.Arguments || loop.Cells.Overlaps(program.LiveIn(loop.Header));
 
-    private static Turn State(SideState side) => new(side.Top.Env, side.Top.Arguments, side.Initialized, side.Version, side.Writes);
+    /// <summary>环里直接改写的单元不计内容：在头处它们已经不用（见 <see cref="Carried"/>）。返回了的帧的单元也不计。</summary>
+    private Turn State(SideState side, Program.Loop loop)
+    {
+        var frames = side.Frames.Select(f => f.Id).ToHashSet();
+        bool Alive(Term cell) => cell.Root == RootKind.Cell && frames.Contains(cell.Aux);
+        bool Held(Term cell) => Alive(cell) && !(cell.Aux == side.Top.Id && loop.Cells.Contains(TermTable.CellVariable(cell)));
+        var cells = ImmutableDictionary.CreateBuilder<Term, object>(ReferenceEqualityComparer.Instance);
+        foreach (var (location, value) in side.Writes) if (Held(location)) cells[location] = value;
+        foreach (var (cell, version) in side.Settled) if (Held(cell)) cells[Terms.Address(cell)] = version;
+        return new(side.Top.Env, side.Top.Arguments, side.Initialized, side.Version, side.Writes) { Cells = cells.ToImmutable(), Open = side.Exposed.Union(side.LeakedCells).Where(Alive).ToImmutableHashSet<Term>(ReferenceEqualityComparer.Instance) };
+    }
 
     private static IEnumerable<Variable> Steady(Frame frame, Program.Loop loop) => frame.Program.LiveIn(loop.Header).Where(v => !loop.Modified.Contains(v));
 

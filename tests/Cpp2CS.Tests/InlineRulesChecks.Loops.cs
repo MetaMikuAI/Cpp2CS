@@ -16,6 +16,8 @@ internal static partial class InlineRulesChecks
         Loops_Effects(check);
         Loops_Counters(check);
         Loops_StructCarriedOver(check);
+        Loops_StorageCarriedOver(check);
+        Loops_AddressKept(check);
         Loops_ObjectMadeInside(check);
         Loops_SameTurn(check);
         Loops_Found(check);
@@ -148,6 +150,57 @@ internal static partial class InlineRulesChecks
         check.True(Lab.Found(f.Fold(caller, Body(caller, 5, true), (run, Body(run, 3, false))), run) is null, "环：结构体局部里的计数带到下一圈，上限不同");
     }
 
+    /// <summary>环外的局部在环里经引用改写：第一圈开始时的内容是已知的，第二圈开始时已经不是它。</summary>
+    private static void Loops_StorageCarriedOver(Assertions check)
+    {
+        foreach (var written in new[] { 0, 1 })
+        {
+            var f = new Lab();
+            var hidden = f.Hidden(f.Pool, "Done", f.E.Void);
+            var run = f.Method(f.Pool, "Run", f.E.Void, ("n", f.E.Int32));
+            // 内容不是零时调用一次。
+            ManagedBody Body(MethodDef method, bool ask, bool pending)
+            {
+                var (i, c, p, x) = (f.Local(1, f.E.Int32), f.Local(2, f.E.Int32), f.Local(3, new ByRefRef(f.E.Int32)), f.Local(4, f.E.Int32));
+                var at = new IndirectValue(p, f.E.Int32, 32);
+                return f.Blocks(method,
+                    (1, [f.Let(1, c, f.Int(0)), f.Let(2, p, new AddressValue(c)), new ManagedJump(3, Lab.To(3, (i, f.Int(0))))]),
+                    (3, [new ManagedBranch(3, f.Equal(i, f.Arg(0, f.E.Int32), Cond.Slt), Lab.To(5), Lab.To(9))]),
+                    (5, [f.Let(5, x, at), new ManagedBranch(5, f.Equal(x, f.Int(0)), Lab.To(7), Lab.To(6))]),
+                    (6, [.. ask ? new ManagedStatement[] { f.Call(6, f.Look, null, null) } : [], new ManagedJump(6, Lab.To(7))]),
+                    (7, [new ManagedStore(7, at, f.Int(written)), new ManagedJump(8, Lab.To(3, (i, new BinaryValue(BinOp.Add, i, f.Int(1), f.E.Int32, 32))))]),
+                    (9, [pending ? f.Secret(9, hidden, null, null) : f.Call(9, hidden, null, null), new ManagedReturn(10, null)]));
+            }
+            var caller = f.Caller(f.E.Void, ("n", f.E.Int32));
+            check.Equal(written == 0, Lab.Found(f.Fold(caller, Body(caller, false, true), (run, Body(run, true, false))), run) is not null, written == 0 ? "环：经引用写回环外的局部，内容不变，不调用" : "环：经引用改写环外的局部，从第二圈起才调用");
+        }
+    }
+
+    /// <summary>环里把局部的地址按指针交出去，下一圈里别的调用就能改它。</summary>
+    private static void Loops_AddressKept(Assertions check)
+    {
+        foreach (var read in new[] { true, false })
+        {
+            var f = new Lab();
+            var hidden = f.Hidden(f.Pool, "Done", f.E.Void);
+            var put = f.Method(f.Pool, "Put", f.E.Void, ("a", f.E.Int32));
+            var keep = f.Method(f.Pool, "Keep", f.E.Void, ("p", new PointerRef(f.E.Int32)));
+            var run = f.Method(f.Pool, "Run", f.E.Void, ("n", f.E.Int32));
+            ManagedBody Body(MethodDef method, bool again, bool pending)
+            {
+                var (i, c, x) = (f.Local(1, f.E.Int32), f.Local(2, f.E.Int32), f.Local(4, f.E.Int32));
+                return f.Blocks(method,
+                    (1, [new ManagedJump(1, Lab.To(3, (i, f.Int(0))))]),
+                    (3, [new ManagedBranch(3, f.Equal(i, f.Arg(0, f.E.Int32), Cond.Slt), Lab.To(5), Lab.To(9))]),
+                    (5, [f.Let(5, c, f.Int(5)), f.Call(6, f.Look, null, null), f.Let(7, x, again ? c : f.Int(5)), f.Call(8, put, null, null, x), f.Call(9, keep, null, null, new AddressValue(c)),
+                        new ManagedJump(10, Lab.To(3, (i, new BinaryValue(BinOp.Add, i, f.Int(1), f.E.Int32, 32))))]),
+                    (9, [pending ? f.Secret(9, hidden, null, null) : f.Call(9, hidden, null, null), new ManagedReturn(10, null)]));
+            }
+            var caller = f.Caller(f.E.Void, ("n", f.E.Int32));
+            check.Equal(read, Lab.Found(f.Fold(caller, Body(caller, read, true), (run, Body(run, true, false))), run) is not null, read ? "环：每一圈把局部的地址按指针交出去" : "环：地址交出去之后，下一圈里读的已经不是写进去的");
+        }
+    }
+
     /// <summary>每一圈新建一个对象，环外用最后一个：对象里写了什么也要一圈对一圈地相同。</summary>
     private static void Loops_ObjectMadeInside(Assertions check)
     {
@@ -183,6 +236,7 @@ internal static partial class InlineRulesChecks
         var none = ImmutableHashSet.Create<DefinitionRef>(InstantiationComparer.Instance);
         var (one, two) = (terms.Constant(1, 32), terms.Constant(2, 32));
         var turn = new Turn(ImmutableDictionary<Variable, Term>.Empty.Add(kept, one).Add(changed, one), [one], none, 3, []);
+        var cell = terms.CellRoot(0, kept, FieldPath.Empty);
         bool Same(Turn other, bool effects = false) => turn.Same(other, [kept], effects);
         check.True(Same(turn with { Env = turn.Env.SetItem(changed, two) }), "环：环里改写的局部可以不同");
         check.True(!Same(turn with { Env = turn.Env.SetItem(kept, two) }), "环：环里不改写的局部不同");
@@ -190,6 +244,7 @@ internal static partial class InlineRulesChecks
         check.True(!Same(turn with { Initialized = none.Add(Env.Ref(f.Pool)) }), "环：又初始化了一个类型");
         check.True(!Same(turn with { Version = 4 }) && Same(turn with { Version = 4 }, true), "环：不动存储的环里存储不变，动存储的已经另算");
         check.True(!Same(turn with { Writes = [(terms.StaticRoot(FieldPath.Empty), one)] }), "环：存储里多写了一处");
+        check.True(!Same(turn with { Cells = turn.Cells.Add(cell, one) }, true) && !Same(turn with { Open = turn.Open.Add(cell) }, true), "环：自己的单元内容变了，或地址留在了别处");
     }
 
     /// <summary>环从哪里进、包括哪些块、改写哪些局部；能从两处进入的不算。</summary>
