@@ -236,6 +236,7 @@ public static partial class Decompilation
         // 反编译器有时折叠不了某个方法的闭包，留下对隐藏类型的引用。只把这些成员换成不折叠的写法，再补上它们用到的闭包，其余成员保持折叠。
         // 不折叠后匿名类型也会按名字出现；局部函数同样是闭包折叠的结果，要一起关掉。
         // 迭代器同理：带 try 的 MoveNext 没有还原成 Roslyn 的形态，提升出来的 yield 丢了语义，这些成员保留状态机。
+        // 两件事分两遍做：只是闭包没折叠的成员，它的 yield 和 await 仍然正确，不跟着展开。
         void Expose((TypeDefinitionHandle[] Handles, string Namespace, string Name) type, bool closures, bool iterators)
         {
             var folded = CreateDecompiler(typeSystem, settings, transforms, externalNamespaces).DecompileTypes(type.Handles);
@@ -243,14 +244,15 @@ public static partial class Decompilation
             visible.AnonymousMethods = false;
             visible.AnonymousTypes = false;
             visible.LocalFunctions = false;
+            if (closures) Merge(text => ClosureReference.IsMatch(text) || ClosureThis.IsMatch(text) || LambdaMethod.IsMatch(text) || LocalMethod.IsMatch(text));
             if (iterators)
             {
                 visible.YieldReturn = false;
                 visible.AsyncAwait = false;
+                Merge(text => BrokenIterator.IsMatch(text) || StateMachineReference.IsMatch(text));
             }
-            MergeHidden(folded, CreateDecompiler(typeSystem, visible, transforms, externalNamespaces).DecompileTypes(type.Handles),
-                text => (closures && (ClosureReference.IsMatch(text) || ClosureThis.IsMatch(text) || LambdaMethod.IsMatch(text) || LocalMethod.IsMatch(text)))
-                    || (iterators && (BrokenIterator.IsMatch(text) || StateMachineReference.IsMatch(text))));
+            void Merge(Func<string, bool> broken) =>
+                MergeHidden(folded, CreateDecompiler(typeSystem, visible, transforms, externalNamespaces).DecompileTypes(type.Handles), broken);
             AmbiguousSimpleTypes.Qualify(folded, typeSystem, externalNamespaces);
             files[files.FindIndex(f => f.TypeName == type.Name && f.Namespace == type.Namespace)] = new SourceFile(type.Name, type.Namespace, Print(folded, settings));
         }
@@ -359,7 +361,13 @@ public static partial class Decompilation
         foreach (var (shared, live) in sharedLive)
         {
             if (shared.Parent is not TypeDeclaration scope || !targets.TryGetValue(Token(scope), out var target)) continue;
-            if (target.Members.OfType<TypeDeclaration>().Any(t => t.Name == Shared)) continue;
+            if (target.Members.OfType<TypeDeclaration>().FirstOrDefault(t => t.Name == Shared) is { } present)
+            {
+                // 前一遍已经写出一部分，只补缺的。
+                var names = present.Members.OfType<EntityDeclaration>().Select(Declared).ToHashSet();
+                foreach (var missing in live.Where(m => !names.Contains(Declared(m)))) present.Members.Add((EntityDeclaration)missing.Clone());
+                continue;
+            }
             var partial = (TypeDeclaration)shared.Clone();
             foreach (var (original, copy) in shared.Members.OfType<EntityDeclaration>().Zip(partial.Members.OfType<EntityDeclaration>()).ToArray())
                 if (!live.Contains(original) && original is MethodDeclaration or FieldDeclaration && Declared(original) != "_003C_003E9") copy.Remove();
