@@ -21,6 +21,7 @@ internal static partial class InlineRulesChecks
         Residue_ReceiverNotGuessed(check);
         Residue_MergedCopy(check);
         Residue_HelperAfterMatch(check);
+        Residue_Terms(check);
     }
 
     /// <summary>
@@ -155,6 +156,34 @@ internal static partial class InlineRulesChecks
                 (wrap, f.One(wrap, f.Call(1, native, null, null, n), f.Call(2, core, null, null, n), new ManagedReturn(3, null))));
             check.Equal(same, Lab.Found(result, wrap) is not null, same ? "残差：前面都对得上，后面调用的私有方法也内联了" : "残差：内联的私有方法里传的不同");
         }
+    }
+
+    private static void Residue_Terms(Assertions check)
+    {
+        var f = new Lab();
+        var terms = new TermTable(f.E.Types);
+        Solver Fresh() => new(terms, f.E.Types);
+        Term K(ulong bits, int width = 32) => terms.Constant(bits, width);
+        var (x, flag) = (terms.Atom(AtomKind.Argument, 0, 32), terms.Atom(AtomKind.Argument, 1, 8, true));
+        Term? Solve(Term template, Term caller, Term formal) => Fresh() is var solver && solver.Unify(template, caller) ? solver.Apply(formal) : null;
+        var formal = terms.Atom(AtomKind.Formal, 0, 32);
+        // 标志位。
+        check.True(Solve(terms.Binary(BinOp.Or, formal, K(0x1000), 32), K(0x1004), formal) is { IsConstant: true, Bits: 4 }, "残差：标志位合进常量，解出另外几位");
+        check.True(Solve(terms.Binary(BinOp.Or, formal, K(0x1000), 32), K(4), formal) is null, "残差：常量里没有固定要有的那一位");
+        check.True(Solve(terms.Binary(BinOp.And, formal, K(0xff), 32), K(0x100), formal) is null, "残差：屏蔽掉的位不可能是一");
+        // 真假选出两个常量。
+        var choice = terms.Choice(terms.ToBit(flag), K(3), K(2), 32);
+        check.True(ReferenceEquals(terms.Binary(BinOp.Add, choice, K(1), 32), terms.Choice(terms.ToBit(flag), K(4), K(3), 32)) && ReferenceEquals(terms.Binary(BinOp.Add, terms.Convert(ConvKind.ZeroExtend, flag, 32), K(2), 32), choice), "残差：真假选出的常量再加常量");
+        check.True(ReferenceEquals(terms.Convert(ConvKind.ZeroExtend, choice, 64), terms.Choice(terms.ToBit(flag), K(3, 64), K(2, 64), 64)), "残差：真假选出的常量扩展");
+        var asked = terms.Atom(AtomKind.Formal, 1, 8, true);
+        var pattern = terms.Binary(BinOp.Shl, terms.Binary(BinOp.And, terms.Binary(BinOp.Add, terms.Convert(ConvKind.ZeroExtend, asked, 32), K(2), 32), K(3), 32), K(4), 32);
+        check.True(Solve(pattern, terms.Choice(terms.ToBit(flag), K(0x30), K(0x20), 32), asked) is { } solved && ReferenceEquals(terms.ToBit(solved), terms.ToBit(flag)), "残差：bool 形参算进常量，调用方按它分成两个常量");
+        check.True(Solve(pattern, terms.Choice(terms.ToBit(flag), K(0x30), K(0x50), 32), asked) is null, "残差：两个常量里有一个得不出来");
+        check.True(Solve(pattern, K(0x30), asked) is { IsConstant: true, Bits: 1 } && Solve(pattern, K(0x40), asked) is null, "残差：由得数定出选了哪一个");
+        // x + 1 == 5 就是 x == 4。
+        var (shifted, plain) = (terms.Compare(Cond.Eq, terms.Binary(BinOp.Add, x, K(1), 32), K(5)), terms.Compare(Cond.Eq, x, K(4)));
+        check.True(Fresh().Decide([shifted], plain) == true && Fresh().Decide([plain], shifted) == true && Fresh().Decide([terms.Not(shifted)], plain) == false && Fresh().Decide([terms.Not(plain)], shifted) == false, "残差：加法常与比较合在一起");
+        check.True(Fresh().Decide([shifted], terms.Compare(Cond.Eq, x, K(5))) is null or false && Fresh().Decide([terms.Not(shifted)], terms.Compare(Cond.Eq, x, K(5))) is null, "残差：差一个常量就不是同一个条件");
     }
 
     /// <summary>Wrap(x) { Native(); if (x == null) Look(); else Put(x); }：x 要走到后面的调用才绑定，前面失败的路径不说明它是 null。</summary>

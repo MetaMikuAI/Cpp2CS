@@ -264,6 +264,10 @@ internal sealed class Solver(TermTable terms, ManagedTypes? types = null)
             case TermKind.Operation when t.Op == OpCode.ToBit && t.Args[0].Bit:
                 Ok = Try(t.Args[0], c.Bits, t.Args[0].Width);
                 break;
+            // 真假选出的两个常量里只有一个是得数。
+            case TermKind.Operation when t.Op == OpCode.Choice && t.Args[1].IsConstant && t.Args[2].IsConstant && t.Args[1].Bits != t.Args[2].Bits && (c.Bits == t.Args[1].Bits || c.Bits == t.Args[2].Bits):
+                Ok = Try(t.Args[0], c.Bits == t.Args[1].Bits ? 1UL : 0UL, 1);
+                break;
             case TermKind.Operation when t.Op == OpCode.Binary:
                 {
                     var width = t.Width;
@@ -280,6 +284,9 @@ internal sealed class Solver(TermTable terms, ManagedTypes? types = null)
                         Ok = TermTable.InvertFloat(t.BinOp, k, target, width) is { } x && Try(left, x, width);
                     else if (t.BinOp == BinOp.Add) Ok = Try(left, (target - k) & mask, width);
                     else if (t.BinOp == BinOp.Sub && t.Args[0] == left) Ok = Try(left, (target + k) & mask, width);
+                    else if (t.BinOp == BinOp.And && (target & ~k) == 0) Ok = Try(left, target, width);
+                    // 标志位合进常量：取不含常量那几位的，源码不会重复写已经有的标志。
+                    else if (t.BinOp == BinOp.Or && (target & k) == k) Ok = Try(left, target & ~k, width);
                     else if (t.BinOp == BinOp.Mul)
                     {
                         if (k != 0 && target % k == 0)
@@ -425,6 +432,9 @@ internal sealed class Solver(TermTable terms, ManagedTypes? types = null)
                 if (!ReferenceEquals(f, literal) && literals.Add(f)) folded.Add(f);
             }
         }
+        // 只用来认出同一个条件；不代进别处，读写的位置还按原来的写法对应。
+        foreach (var literal in literals.ToArray())
+            if (Plain(literal) is { } plain) literals.Add(plain);
         var view = new View(known, literals, ImmutableList.CreateRange(folded));
         viewed = (phi, Version, view);
         return view;
@@ -442,6 +452,14 @@ internal sealed class Solver(TermTable terms, ManagedTypes? types = null)
         return known.Count == 0 ? applied : terms.Replace(applied, t => known.GetValueOrDefault(t), new(ReferenceEqualityComparer.Instance));
     }
 
+    /// <summary>x + c == k 就是 x == k − c（按位宽回绕也成立）：内联时加法常与比较合在一起。不是这样的条件时为 null。</summary>
+    private Term? Plain(Term literal)
+    {
+        if (literal.IsOp(OpCode.Not)) return Plain(literal.Args[0]) is { } inner ? terms.Not(inner) : null;
+        return literal.IsOp(OpCode.Compare) && literal.Cond is Cond.Eq or Cond.Ne && literal.Args[1].IsConstant && literal.Args[0] is var sum && sum.IsOp(OpCode.Binary) && sum.BinOp == BinOp.Add && sum.Args[1].IsConstant
+            ? terms.Compare(literal.Cond, sum.Args[0], terms.Constant(literal.Args[1].Bits - sum.Args[1].Bits, sum.Width)) : null;
+    }
+
     /// <summary>Φ 下 c 的真值；判定不出为 null。c 与按已知值代入后的 c 都同 Φ 的文字（含折叠出的文字）比较，再看非空与区间。</summary>
     public bool? Decide(ImmutableList<Term> phi, Term condition)
     {
@@ -451,6 +469,7 @@ internal sealed class Solver(TermTable terms, ManagedTypes? types = null)
         var view = ViewOf(phi);
         if (view.Literals.Contains(c)) return true;
         if (view.Literals.Contains(terms.Not(c))) return false;
+        if (Plain(c) is { } plain && (view.Literals.Contains(plain) ? true : view.Literals.Contains(terms.Not(plain)) ? false : (bool?)null) is { } same) return same;
         if (NonNull(phi, c) is { } nonNull) return nonNull;
         var substituted = c;
         if (view.Known.Count > 0)

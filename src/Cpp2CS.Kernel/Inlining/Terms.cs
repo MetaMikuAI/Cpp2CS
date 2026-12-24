@@ -384,6 +384,9 @@ internal sealed class TermTable
         if (Commutative(op) && a.Id > b.Id) (a, b) = (b, a);
         if (a.IsConstant && b.IsConstant && Fold(op, a.Bits, b.Bits, width) is { } folded) return Constant(folded, width);
         if (Commutative(op) && a.IsConstant) (a, b) = (b, a);
+        // 真假选出的两个常量再与常量运算，仍是选出两个常量；真假直接加进常量里（setcc 之后 add）也是。
+        if (b.IsConstant && Selected(a) is var (chosen, yes, no) && (a.IsOp(OpCode.Choice) || op == BinOp.Add && b.Bits != 0)
+            && Fold(op, yes, b.Bits, width) is { } first && Fold(op, no, b.Bits, width) is { } second) return Choice(chosen, Constant(first, width), Constant(second, width), width);
         if (b.IsConstant)
         {
             var k = b.Bits;
@@ -416,6 +419,11 @@ internal sealed class TermTable
         if (Associative(op) && !a.HasFormal && !b.HasFormal && (IsChain(a, op, width) || IsChain(b, op, width))) return Chain(op, [.. Parts(a, op, width), .. Parts(b, op, width)], width);
         return Pair(op, a, b, width);
     }
+
+    /// <summary>条件选出的两个常量；0/1 值就是由它自己选出一与零。</summary>
+    internal (Term Condition, ulong Yes, ulong No)? Selected(Term term) =>
+        term.IsOp(OpCode.Choice) && term.Args[1].IsConstant && term.Args[2].IsConstant ? (term.Args[0], term.Args[1].Bits, term.Args[2].Bits)
+            : term.Bit && !term.IsConstant && term.Width > 1 ? (ToBit(term), 1, 0) : null;
 
     private Term Pair(BinOp op, Term a, Term b, int width) =>
         Intern(TermKind.Operation, (byte)OpCode.Binary, (int)op, width, null, [a, b], op is BinOp.And && (a.Bit || b.Bit) || op is BinOp.Or or BinOp.Xor && a.Bit && b.Bit);
@@ -521,6 +529,8 @@ internal sealed class TermTable
                 case ConvKind.ZeroExtend: case ConvKind.Truncate: return Constant(a.Bits, width);
                 case ConvKind.SignExtend: return Constant((ulong)Signed(a.Bits, a.Width), width);
             }
+        if (kind is ConvKind.ZeroExtend or ConvKind.SignExtend or ConvKind.Truncate && a.IsOp(OpCode.Choice) && Selected(a) is var (condition, yes, no))
+            return Choice(condition, Convert(kind, Constant(yes, a.Width), width), Convert(kind, Constant(no, a.Width), width), width);
         if (kind == ConvKind.Truncate && a.IsOp(OpCode.Convert) && a.Conv is ConvKind.ZeroExtend or ConvKind.SignExtend)
         {
             var inner = a.Args[0];
