@@ -89,6 +89,7 @@ internal sealed class MemoryPromotion
         if (Machine.Storage.FrameForwarding.Run(function, effects, abi.Convention.PrivateHomeRange(abi.DataLayout), lifetimes: true)) Propagate.Run(function, Dominators.Compute(function));
         // 转发之后栈深成为 SSA 值，活动异常栈的栈顶就求得出；留着带下标的读取，它够得着的局部都提升不了。
         for (var round = 0; round < 3 && Idioms.ExceptionStackValues.TopValues(function, effects, MethodDecompiler.FreshTemporaries(function)); round++) Propagate.Run(function, Dominators.Compute(function));
+        promotion.SeparateClears();
         var layout = promotion.Partition();
         if (layout.Cells.Count == 0) return layout;
         if (signature.Return is { Transfer: Transfer.ResultBuffer, Size: > 0 } && layout.Cells.Any(c => c.Space == LocalSpace.Result && !c.Promoted))
@@ -141,6 +142,50 @@ internal sealed class MemoryPromotion
             Propagate.Run(function, dominators);
         }
         return null;
+    }
+
+    /// <summary>
+    /// 编译器把相邻几个局部的初值合成一次较宽的常量写入。其余的访问各自只落在一个局部里、其中有局部的地址交了出去时，按局部的边界拆回几次写入：
+    /// 不拆的话它们成了一个单元，交出去的几个地址指着它的不同位置，没有一个类型说得通。
+    /// </summary>
+    private void SeparateClears()
+    {
+        accesses.Clear();
+        openAccesses.Clear();
+        frame = null;
+        CollectDefinitions();
+        var clears = new List<(Block Block, Store Store, LocalSpace Space, long Offset)>();
+        foreach (var block in function.Blocks)
+            foreach (var store in block.Statements.OfType<Store>())
+                if (store.Value is Const { Width: > 8 } && Resolve(store.Target) is var (space, offset)) clears.Add((block, store, space, offset));
+        if (clears.Count == 0) return;
+        var stores = clears.Select(c => (Stmt)c.Store).ToHashSet<Stmt>(ReferenceEqualityComparer.Instance);
+        foreach (var statement in function.Blocks.SelectMany(b => b.Statements))
+            if (!stores.Contains(statement)) Collect(statement);
+        foreach (var (block, store, space, offset) in clears)
+        {
+            var size = store.Value.Width / 8;
+            if (openAccesses.Any(o => o.Place.Space == space)) continue;
+            var others = accesses.Where(a => a.Space == space && a.Offset < offset + size && offset < a.Offset + Math.Max(1, a.Size)).ToArray();
+            if (!others.Any(a => a.Escape is not null)) continue;
+            // 局部的边界：别的访问从这里开始，又没有哪个访问跨过它。
+            var cuts = others.Select(a => a.Offset).Where(at => at > offset && !others.Any(a => a.Offset < at && at < a.Offset + Math.Max(1, a.Size))).Distinct().Order().ToArray();
+            if (cuts.Length == 0) continue;
+            var pieces = new List<Stmt>();
+            for (var (at, next) = (offset, 0); at < offset + size;)
+            {
+                while (next < cuts.Length && cuts[next] <= at) next++;
+                var width = 16;
+                while (at + width > (next < cuts.Length ? cuts[next] : offset + size) || (at & (width - 1)) != 0) width /= 2;
+                var bit = (int)(at - offset) * 8;
+                pieces.Add(new Store(store.Address, at == offset ? store.Target : new Binary(BinOp.Add, store.Target, Expr.C((ulong)(at - offset), 64), 64),
+                    new Const(bit < 64 ? ((Const)store.Value).Value >> bit & Expr.Mask(Math.Min(64, width * 8)) : 0, width * 8)));
+                at += width;
+            }
+            var place = block.Statements.FindIndex(s => ReferenceEquals(s, store));
+            block.Statements.RemoveAt(place);
+            block.Statements.InsertRange(place, pieces);
+        }
     }
 
     // ---- 地址 ----

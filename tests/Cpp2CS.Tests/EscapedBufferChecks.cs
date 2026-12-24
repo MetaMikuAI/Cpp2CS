@@ -48,6 +48,9 @@ internal static class EscapedBufferChecks
         check.True(Sized(8, f.Int64, true) is not null && Sized(8, f.Int64, true, next) is null, "以 ref 传过、又以指针传过：同样要看后面紧挨着的单元");
         check.True(Typed(f.Byte, next with { Saves = true }) is not null, "紧挨着的是寄存器保存区时不会是同一块缓冲区，照旧");
 
+        Views(check, f, host, caller);
+        Clears(check, f, caller);
+
         // 保存区：只写过一次，写的是不传实参的寄存器的入口值。
         // 每次写入之后都把同一帧里的一个地址传给别人，写入才不会当作没人读或被覆盖而删去。
         bool[] Saved(params Expr[] values)
@@ -66,5 +69,71 @@ internal static class EscapedBufferChecks
         check.True(Saved(Entry(preserved)) is [true], "被调方保存寄存器的入口值写进的那一格是保存区");
         check.True(Saved(Entry(Storage.Gpr(30))) is [true], "返回地址也存在保存区里");
         check.True(Saved(Entry(Storage.Gpr(0))) is [false] && Saved(Entry(preserved), Expr.C(0, 64)) is [false], "反例：写的是形参，或者还写过别的值，不是保存区");
+    }
+
+    /// <summary>局部的地址装在 Span 里传出去：只有一个元素时，那个局部就是一个 T。</summary>
+    private static void Views(Assertions check, FoldedCallChecks.Fixture f, TypeDef host, MethodDef caller)
+    {
+        FieldDef Field(TypeDef owner, int index, string name, TypeRef type, int offset) => new() { Index = index, Owner = owner, Name = name, Type = type, Attributes = FieldAttributes.Public, Offset = offset };
+        TypeDef Generic(string space, string name, int size, Func<TypeDef, TypeRef, FieldDef[]> fields)
+        {
+            var type = f.AddType("mscorlib.dll", name, TypeAttributes.Public, valueType: true, ns: space);
+            type.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = 0 }];
+            type.Size = size;
+            type.BaseType = null;
+            type.Fields = fields(type, new GenericParameterRef("T", false, 0) { Parameter = type.GenericParameters[0] });
+            return type;
+        }
+        var reference = Generic("System", "ByReference`1", 8, (t, _) => [Field(t, 0, "_value", new DefinitionRef(f.Model.Types.First(x => x.Name == "IntPtr"), []), 0)]);
+        TypeDef View(string space, string name) => Generic(space, name, 16, (t, item) => [Field(t, 0, "_pointer", new DefinitionRef(reference, [item]), 0), Field(t, 1, "_length", f.Int32, 8)]);
+        var token = 0x06000740u;
+        TypeRef? Typed(TypeDef view, Expr count, params Cell[] others)
+        {
+            var callee = f.AddMethod(host, $"Take{token}", MethodAttributes.Public | MethodAttributes.Static, f.Void, token++, f.Param("items", new DefinitionRef(view, [f.Int32])));
+            var cell = new Cell(0, LocalSpace.Frame, -0x40, 4, "调用实参");
+            var call = new Call(0x14, CallKind.Direct, Expr.C(0x5000, 64)) { Resolved = new(callee, [], []), Sources = [Storage.Gpr(0), Storage.Gpr(1), Storage.Gpr(2)], Arguments = [new FrameAddress(-0x40), count, Expr.C(0, 64)] };
+            return Oracle(f, f.BuildFacts([]), caller, new([cell, .. others]), out _, new Store(0x10, new FrameAddress(-0x40), Expr.C(0, 32)), call).CellType(cell);
+        }
+        var (span, readable, foreign) = (View("System", "Span`1"), View("System", "ReadOnlySpan`1"), View("Tests", "Span`1"));
+        var next = new Cell(1, LocalSpace.Frame, -0x3c, 4, null);
+        check.True(Typed(span, Expr.C(1, 64)) == f.Int32 && Typed(readable, Expr.C(1, 64), next) == f.Int32, "只有一个元素的 Span：所指的局部就是那个元素，紧挨着别的局部也一样");
+        check.True(Typed(span, Expr.C(2, 64)) is null && Typed(span, Expr.C(2, 64), next) is null, "反例：两个元素，这个单元只是缓冲区的开头");
+        check.True(Typed(span, new Use(new Variable(Storage.Gpr(5), 0), 64)) is null, "反例：元素个数说不清");
+        check.True(Typed(foreign, Expr.C(1, 64)) is null, "反例：别的类型里那个整数不一定是元素个数");
+    }
+
+    private static TypeOracle Oracle(FoldedCallChecks.Fixture f, ProgramFacts facts, MethodDef caller, MemoryLayout layout, out ValueModel values, params Stmt[] statements)
+    {
+        var function = new MachineFunction { Entry = 0, Range = new(0, 0x100, CodeRegion.Managed, default), Blocks = [new Block(0) { End = 0x100, Statements = [.. statements, new Return(0xf0)] }] };
+        function.Renumber();
+        var method = new MethodRef(caller, [], []);
+        var environment = new MethodEnvironment(method, facts.Abi.Machine(method, out _)!, new CallShapes(facts, facts.Abi, (_, _) => false)) { Layout = layout };
+        values = ValueModel.Build(function, environment);
+        return new TypeOracle(f.Types, facts, method, environment.Shape, values, layout);
+    }
+
+    /// <summary>相邻几个局部的初值合成一次较宽的清零，之后各自的地址交了出去。</summary>
+    private static void Clears(Assertions check, FoldedCallChecks.Fixture f, MethodDef caller)
+    {
+        // 帧上 -0x40 起清零 64 位，把 lent 里的地址传给来历不明的调用，再按 reads 读；返回单元划分，写入分成几次记在 stores。
+        var stores = 0;
+        (long Start, int Size)[] Cells(long[] lent, params (long At, int Width)[] reads)
+        {
+            var integers = f.BuildFacts([]).Abi.Convention.IntegerArguments;
+            var call = new Call(0x14, CallKind.Direct, Expr.C(0x5000, 64)) { Sources = [.. integers.Take(lent.Length)], Arguments = [.. lent.Select(a => new FrameAddress(a))] };
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x100, CodeRegion.Managed, default),
+                Blocks = [new Block(0) { End = 0x100, Statements = [new Store(0x10, new FrameAddress(-0x40), Expr.C(0, 64)), call,
+                    .. reads.Select((r, i) => new Store(0x20 + (ulong)i * 4, new Use(new Variable(Storage.Gpr(9), 0), 64), new Load(new FrameAddress(r.At), r.Width))), new Return(0xf0)] }] };
+            function.Renumber();
+            var facts = f.BuildFacts([]);
+            var method = new MethodRef(caller, [], []);
+            var layout = MemoryPromotion.Run(function, facts.Abi.Machine(method, out _)!, new CallShapes(facts, facts.Abi, (_, _) => false).Of, facts.Abi, new Cpp2CS.Machine.Ssa.ConservativeCallModel(facts.Abi.Convention), facts.Abi.Convention.StackPointer);
+            stores = function.Blocks[0].Statements.OfType<Store>().Count(s => s.Target is not Use);
+            return layout.TryGet(out var cells, out _) ? [.. cells.Cells.OrderBy(c => c.Start).Select(c => (c.Start, c.Size))] : [];
+        }
+        check.True(Cells([-0x40, -0x3c], (-0x40, 32), (-0x3c, 32)) is [(-0x40, 4), (-0x3c, 4)], "一次清零跨过两个各自交出地址的局部：拆成两个单元");
+        check.True(Cells([-0x3c], (-0x3c, 32)) is [(-0x40, 4), (-0x3c, 4)], "只有后一个的地址交了出去：同样从它的起点拆开");
+        check.True(Cells([-0x40, -0x3c], (-0x40, 64)) is [(-0x40, 8)] && stores == 1, "反例：有一次读取跨过两者，它们是同一个局部");
+        check.True(Cells([-0x40], (-0x40, 32)) is [(-0x40, 8)], "反例：没有别的局部从中间开始，不拆");
     }
 }

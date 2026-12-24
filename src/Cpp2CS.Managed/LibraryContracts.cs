@@ -17,6 +17,14 @@ public static class LibraryContracts
     /// <summary>声明成无类型指针的字段实际指向的元素类型；没有登记时为 null。</summary>
     public static TypeRef? Pointee(FieldRef field) => Find(field.DeclaringType, field.Field.Name);
 
+    /// <summary>
+    /// Span&lt;T&gt; 与 ReadOnlySpan&lt;T&gt; 是一个引用加上从它起的元素个数。reference 是从外到内、停在引用里那个字段的路径时，给出个数字段的路径；
+    /// 引用不装在这样的类型里时为 null。
+    /// </summary>
+    public static IReadOnlyList<FieldRef>? Counter(IReadOnlyList<FieldRef> reference) =>
+        reference.Count > 1 && reference[^2] is { DeclaringType: DefinitionRef { Definition: { Namespace: "System", Name: "Span`1" or "ReadOnlySpan`1" } span } } pointer
+        && span.Fields.FirstOrDefault(f => !f.IsStatic && f.Name == "_length") is { } length ? [.. reference.Take(reference.Count - 2), new FieldRef(length, pointer.DeclaringType)] : null;
+
     /// <summary>返回字符串首字符偏移的方法，fixed 语句用它。</summary>
     public static bool StringDataOffset(MethodRef method) => method.Method is { Name: "get_OffsetToStringData", Owner.FullName: "System.Runtime.CompilerServices.RuntimeHelpers" };
 

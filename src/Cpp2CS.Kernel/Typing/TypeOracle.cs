@@ -133,6 +133,8 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                         : value.Index < 0 ? callee.DeclaringType : callee.Concrete(callee.Method.Parameters[value.Index].Type);
                     Note(operands[1 + position], type is ByRefRef byRef ? byRef.Element : type);
                 }
+                foreach (var value in signature.Arguments.Where(a => a.Transfer is Transfer.Value or Transfer.Copy))
+                    Held(call, value.Index < 0 ? callee.DeclaringType : callee.Concrete(callee.Method.Parameters[value.Index].Type), value);
                 foreach (var value in signature.Arguments.Where(a => a.Type is PointerRef))
                 {
                     var position = call.ArgumentIndex(value.Pieces[0].Register);
@@ -143,6 +145,23 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                         // 指针的元素比这个单元大：单元只是它的开头一段。
                         if (((PointerRef)value.Type).Element is DefinitionRef { Definition.IsValueType: true } pointee && types.Size(pointee) > target.Size) partial.Add(target);
                     }
+                }
+            }
+            // 引用装在结构体里传出去（Span<T> 是一个 ref T 加上元素个数）：只有一个元素时，所指的单元就是那个 T。
+            void Held(Call call, TypeRef type, MachineValue value)
+            {
+                if (type is not DefinitionRef structure || types.Kind(type) != TypeKind.Struct
+                    || (value.Transfer == Transfer.Copy ? values.CellContent(call, value, values.Arguments(call), write: false) : values.ArgumentContent(call, value, values.Arguments(call))) is not { } content) return;
+                foreach (var (path, _, offset) in types.Leaves(structure))
+                {
+                    if (Referent(path[^1].DeclaringType) is not { } referent || offset * 8 + 64 > content.Width
+                        || SymTable.Resolve(values.Syms.Slice(content, offset * 8, 64)) is not LocalSym local || memory.Find(local.Space, local.Offset, 1) is not { Promoted: false } target || target.Start != local.Offset) continue;
+                    Note(local, referent);
+                    if (LibraryContracts.Counter(path) is { } counter && types.Leaves(structure).FirstOrDefault(l => l.Path.SequenceEqual(counter)) is { Path: not null } count
+                        && SymTable.Resolve(values.Syms.Slice(content, count.Offset * 8, 32)) is ConstSym { Value: 1 }) continue;
+                    // 不止一个元素，或说不清有几个：单元可能只是一块缓冲区的开头。
+                    pointerCells.Add(target);
+                    partial.Add(target);
                 }
             }
             foreach (var (noted, set) in evidence)
