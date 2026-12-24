@@ -77,6 +77,7 @@ internal static class ContractChecks
         LocationChecks.Run(check);
         UncheckedArrayChecks.Run(check);
         PointerEmissionChecks.Run(check);
+        InstanceDefinitionChecks.Run(check);
         EscapedBufferChecks.Run(check);
         PlaceholderChecks.Run(check);
         NarrowSelectChecks.Run(check);

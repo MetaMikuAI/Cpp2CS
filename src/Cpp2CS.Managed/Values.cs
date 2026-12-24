@@ -139,6 +139,8 @@ public sealed record ManagedInvocation(MethodRef Method, ManagedValue? Receiver,
         for (var slot = 0; slot < owner.VTable.Count; slot++)
         {
             if (owner.VTable[slot]?.Method != method) continue;
+            // ToString、Equals、GetHashCode 在 object 上声明，不需要约束就能对 T 调用。
+            if (Root(owner)?.Methods.FirstOrDefault(m => m.IsVirtual && m.Slot == slot) is { } general) return (parameter, new MethodRef(general, [], []));
             foreach (var (implemented, offset) in owner.InterfaceOffsets)
             {
                 if (implemented is not DefinitionRef itf || slot < offset) continue;
@@ -148,6 +150,12 @@ public sealed record ManagedInvocation(MethodRef Method, ManagedValue? Receiver,
             }
         }
         return null;
+    }
+
+    private static TypeDef? Root(TypeDef type)
+    {
+        while (type.BaseType is DefinitionRef { Definition: var parent }) type = parent;
+        return type is { IsInterface: false, IsValueType: false, FullName: "System.Object" } ? type : null;
     }
 
     /// <summary>按接收者静态类型查槽，判断基类直调是否会因改用虚分派而改变目标。</summary>

@@ -328,6 +328,13 @@ internal sealed partial class CilBodyWriter
         foreach (var local in pinnedArrays.Values) { il.Emit(OpCodes.Ldnull); il.Emit(OpCodes.Stloc, local); }
     }
 
+    /// <summary>T 装箱后的引用；零就是 null。写成装箱的 default(T) 时，值类型的实例每判一次空就多分配两个对象。</summary>
+    private void Held(ManagedValue value)
+    {
+        if (value is ConstantValue { Bits: 0, Type: GenericParameterRef }) il.Emit(OpCodes.Ldnull);
+        else ValueFor(value, types.Object);
+    }
+
     private void Comparison(ComparisonValue c)
     {
         if (c.Condition is Cond.FOrdered or Cond.FUnordered or Cond.FNe or Cond.FUeq)
@@ -365,8 +372,8 @@ internal sealed partial class CilBodyWriter
             }
             else
             {
-                ValueFor(c.Left, types.Object);
-                ValueFor(c.Right, types.Object);
+                Held(c.Left);
+                Held(c.Right);
             }
             il.Emit(OpCodes.Ceq);
             if (c.Condition == Cond.Ne) Invert();

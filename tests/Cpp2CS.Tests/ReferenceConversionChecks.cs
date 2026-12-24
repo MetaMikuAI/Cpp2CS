@@ -291,6 +291,10 @@ internal static class ReferenceConversionChecks
         check.True(isDefaultIl.Any(i => i.OpCode == OpCodes.Box && i.Operand is Mono.Cecil.GenericParameter) && isDefaultIl.Any(i => i.OpCode == OpCodes.Ldnull)
             && isDefaultIl.All(i => i.OpCode != OpCodes.Initobj), "泛型参数与 null 比较：装箱后与 null 比较，不与 default(T) 比较");
         positive.Add(isDefault);
+        // 零写成 T 的常量时也一样：不能写成装箱的 default(T)，值类型的实例会多分配两个对象。
+        var isDefaultT = Emit(isDefault, Body(isDefault, new ManagedReturn(0,
+            new ComparisonValue(Cond.Eq, new ArgumentValue(0, tUnconstrained, 64), new ConstantValue(0, tUnconstrained, 64), booleanType))));
+        check.True(isDefaultT.Count(i => i.OpCode == OpCodes.Box) == 1 && isDefaultT.Any(i => i.OpCode == OpCodes.Ldnull) && isDefaultT.All(i => i.OpCode != OpCodes.Initobj), "泛型参数与 T 类型的零比较：装箱一次，与 null 比较");
         var scalarT = tUnconstrained with { Binding = new(NativeBindingKind.Scalar, intType) };
         var scalarIl = Emit(isDefault, Body(isDefault, new ManagedReturn(0,
             new ComparisonValue(Cond.Eq, new ArgumentValue(0, scalarT, 32), new ConstantValue(0, intType, 32), booleanType))));

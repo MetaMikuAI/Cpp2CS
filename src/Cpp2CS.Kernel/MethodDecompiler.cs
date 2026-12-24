@@ -247,7 +247,7 @@ public sealed class MethodDecompiler
         if (formed.Body is not { } body) return formed;
         if (result.Body is { } original && !ReferenceEquals(body, original))
             formed = formed with { CallsBeforeSourceForm = ManagedValues.BoundCalls(original).ToArray() };
-        body = BoxedReceivers.Run(body);
+        body = ParameterCasts.Run(BoxedReceivers.Run(body), types);
         if (!ReferenceEquals(body, formed.Body)) formed = formed with { Body = body };
         var shared = SharedValues.Run(body, types, out var extracted);
         body.Trace?.Managed("shared", shared);
