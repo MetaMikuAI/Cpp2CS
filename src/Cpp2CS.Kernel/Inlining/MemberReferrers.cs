@@ -38,7 +38,7 @@ internal sealed class MemberReferrers
     }
 
     public static MemberReferrers For(ProgramFacts facts) =>
-        Cache.GetValue(facts, static f => new Lazy<MemberReferrers>(() => Build(f))).Value;
+        RecoveryBudget.Shared(() => Cache.GetValue(facts, static f => new Lazy<MemberReferrers>(() => Build(f))).Value);
 
     /// <summary>供单元测试构造确定性反向引用索引。</summary>
     internal static MemberReferrers FromMaps(

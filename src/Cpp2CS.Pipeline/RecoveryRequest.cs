@@ -22,6 +22,11 @@ public sealed record RecoveryRequest(string Binary, string Metadata, string Outp
     /// 用来得到结构完整的工程；排查问题时不要开，崩溃的堆栈只留下第一行。
     /// </summary>
     public bool KeepGoing { get; init; }
+    /// <summary>
+    /// 托管堆的水位（GB），只能和 <see cref="KeepGoing"/> 一起用；没有给出时不看堆。
+    /// 超过后放弃已经运行较久的方法，结果因此取决于机器和并行度，不要用来做前后对比。
+    /// </summary>
+    public int? HeapLimit { get; init; }
     /// <summary>已知与原生不一致的方法清单（每行首列为十六进制地址）；这些方法按洞发布，原因“对照不一致”。</summary>
     public string? KnownMismatch { get; init; }
     public string SourceLayout { get; init; } = "flat";
@@ -35,6 +40,8 @@ public sealed record RecoveryRequest(string Binary, string Metadata, string Outp
         if (!HasScope) throw new ArgumentException("必须且只能指定一种恢复范围");
         if (Jobs < 1) throw new ArgumentException("--jobs 必须大于零");
         if (Limit < 1) throw new ArgumentException("--limit 必须大于零");
+        if (HeapLimit < 1) throw new ArgumentException("--heap-limit 必须大于零");
+        if (!KeepGoing && HeapLimit is not null) throw new ArgumentException("--heap-limit 只能和 --keep-going 一起用");
         if (Options.WithoutRules?.Except(Cpp2CS.Idioms.IdiomRewriter.Rules).ToArray() is { Length: > 0 } unknown)
             throw new ArgumentException($"--without 没有规则 {string.Join("、", unknown)}；可用：{string.Join(" ", Cpp2CS.Idioms.IdiomRewriter.Rules.Order(StringComparer.Ordinal))}");
         if (SourceLayout is not ("flat" or "project")) throw new ArgumentException("--source-layout 必须是 flat 或 project");
@@ -71,6 +78,7 @@ public sealed record RecoveryRequest(string Binary, string Metadata, string Outp
                 "--types" => request with { Types = value },
                 "--limit" => request with { Limit = int.Parse(value) },
                 "--jobs" => request with { Jobs = int.Parse(value) },
+                "--heap-limit" => request with { HeapLimit = int.Parse(value) },
                 "--source-layout" => request with { SourceLayout = value },
                 "--without" => request with { Options = request.Options with { WithoutRules = Split(value).ToHashSet(StringComparer.Ordinal) } },
                 "--known-mismatch" => request with { KnownMismatch = value },

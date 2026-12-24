@@ -72,7 +72,7 @@ internal static class Program
                 ("recover", "--all" or "--no-source" or "--stubs-only" or "--keep-going" or "--pass-hits") => 0,
                 ("facts" or "refs" or "layout" or "ssa" or "inspect" or "idioms" or "recover", "--fact-cache-file" or "--symbols") => 1,
                 ("recover", "--profile" or "--namespaces" or "--assemblies" or "--methods" or "--types"
-                    or "--limit" or "--jobs" or "--source-layout" or "--known-mismatch" or "--without") => 1,
+                    or "--limit" or "--jobs" or "--heap-limit" or "--source-layout" or "--known-mismatch" or "--without") => 1,
                 ("idioms", "--owner" or "--limit") or ("helper-diff", "--symbols") or ("holes", "--top") or ("platforms", "--run" or "--original") => 1,
                 _ => -1,
             };
@@ -95,12 +95,14 @@ internal static class Program
                                                                       对托管函数做 L2 模板普查，写出 idioms.txt 与 idiom-residuals.tsv
                   cpp2cs helper-diff <libil2cpp.so> <global-metadata.dat> --symbols 符号文件
                                                                       在同一组托管调用目标上对照符号与指纹的 helper 识别结果
-                  cpp2cs recover <libil2cpp.so> <global-metadata.dat> <输出目录> [--all | --assemblies A.dll,B.dll | --namespaces A,B] [--no-source] [--stubs-only] [--keep-going] [--limit N] [--jobs N] [--methods 清单 | --types 类型清单] [--without 规则,…] [--source-layout flat|project] [--known-mismatch 文件] [--symbols 文件]
+                  cpp2cs recover <libil2cpp.so> <global-metadata.dat> <输出目录> [--all | --assemblies A.dll,B.dll | --namespaces A,B] [--no-source] [--stubs-only] [--keep-going [--heap-limit GB]] [--limit N] [--jobs N] [--methods 清单 | --types 类型清单] [--without 规则,…] [--source-layout flat|project] [--known-mismatch 文件] [--symbols 文件]
                                                                       恢复范围必须显式指定，写出 CIL 与 C#；
                                                                       --methods：从外部方法清单选择目标；
                                                                       --types：按顶层类型全名清单选择这些类型（含嵌套类型）的全部方法；
                                                                       --source-layout project：按程序集/命名空间/类型导出，含范围内全部类型声明与 csproj。
                                                                       --jobs N：方法恢复的最大并行度，默认 1；程序集写出按顺序执行。
+                                                                      --keep-going：单个方法崩溃或卡死只记成洞；
+                                                                      --heap-limit GB：托管堆超过这个水位时放弃久跑的方法，默认不限。
                                                                       --pass-hits：在 analysis.jsonl 中统计规则表各趟实际改写的次数。
                                                                       --fact-cache-file 文件：显式固定事实快照，输入变化仍会失效；用于重构前后对比。
                                                                       --symbols 文件：显式加载旁侧符号表作为 helper 身份来源。

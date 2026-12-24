@@ -1,3 +1,4 @@
+using Cpp2CS.Recovery;
 
 namespace Cpp2CS.Managed;
 
@@ -102,6 +103,7 @@ public static class ManagedValues
         pending.Push(value);
         while (pending.TryPop(out var current))
         {
+            RecoveryBudget.Check();
             yield return current;
             foreach (var child in Children(current).Reverse()) pending.Push(child);
         }
@@ -122,6 +124,7 @@ public static class ManagedValues
         pending.Push(value);
         while (pending.TryPop(out var current))
         {
+            RecoveryBudget.Check();
             yield return current;
             foreach (var child in EvaluatedChildren(current).Reverse()) pending.Push(child);
         }

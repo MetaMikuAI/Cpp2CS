@@ -175,6 +175,7 @@ internal sealed class TermTable
             args.Length > 0 ? args[0].Id : -1, args.Length > 1 ? args[1].Id : -1, args.Length > 2 ? args[2].Id : -1,
             args.Length > 3 ? args.Select(a => a.Id).ToArray() : null);
         if (terms.TryGetValue(key, out var known)) return known;
+        RecoveryBudget.Check();
         var term = new Term(next++, kind, code, aux, width, extra, args, bit);
         terms[key] = term;
         return term;

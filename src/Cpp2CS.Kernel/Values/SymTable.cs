@@ -31,6 +31,7 @@ public sealed partial class SymTable
 
     private T Intern<T>(T candidate) where T : Sym
     {
+        RecoveryBudget.Check();
         if (interned.TryGetValue(candidate, out var known)) return (T)known;
         candidate.Id = ++next;
         interned.Add(candidate, candidate);
@@ -39,6 +40,7 @@ public sealed partial class SymTable
 
     private T Fresh<T>(T sym) where T : Sym
     {
+        RecoveryBudget.Check();
         sym.Id = ++next;
         return sym;
     }

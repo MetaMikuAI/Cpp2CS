@@ -38,7 +38,7 @@ internal static class CoreProfile
         var finished = new ConcurrentDictionary<MethodRequest, MethodRecoveryResult>();
         var summaryFinished = new ConcurrentDictionary<MethodRequest, MethodRecoveryResult>();
         MethodDecompiler Create() => new(facts, types, finished, summaryFinished);
-        var guard = request.KeepGoing ? new MethodGuard(Create, Log) : null;
+        var guard = request.KeepGoing ? new MethodGuard(Create, Log, heapBytes: (long)(request.HeapLimit ?? 0) << 30) : null;
         var batch = manifest.Step("recovery", () => RecoveryStage.RecoverMethods(selection.Targets, Create, request.Jobs, Log, guard));
         var targets = batch.Targets;
         var summaries = guard is null ? new MethodSummaryService(batch.Recovery) : new MethodSummaryService(batch.Recovery, guard);
