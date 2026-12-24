@@ -75,6 +75,7 @@ internal static partial class ExecutionCheck
         try
         {
             cases = ReadCases(facts, product, manifest, caseCount);
+            if (Option(options, "--instances") is { } limit) cases = OtherInstances(facts, types, cases, int.Parse(limit, CultureInfo.InvariantCulture));
         }
         catch (InvalidDataException e)
         {
@@ -207,6 +208,24 @@ internal static partial class ExecutionCheck
                 cases.Add(new JudgeCase(address, name, null, null, "没有方法体", assembly, token));
         }
         return cases;
+    }
+
+    /// <summary>
+    /// 清单里的泛型定义换成它登记的别的实例：同一份写出的方法体代入那些实参，与各自的机器码对照。写出时用的那个入口不重复。
+    /// 每个定义最多 limit 个入口；实参按种类（引用、标量的大小、结构体是否含引用）轮流取，先看到每一种，再看同种的第二个。
+    /// </summary>
+    private static List<JudgeCase> OtherInstances(ProgramFacts facts, ManagedTypes types, List<JudgeCase> cases, int limit)
+    {
+        var registered = facts.Registrations.Entries.Where(e => e.Kind == EntryKind.GenericMethod && e.Address != 0 && e.Method is { } m
+                && !m.TypeArguments.Concat(m.MethodArguments).Any(FieldLayouts.IsFullyShared))
+            .Select(e => new NativeMethodEntry(e.Method!, e.Address)).Distinct().ToLookup(e => e.Instance.Method);
+        var others = new List<JudgeCase>();
+        foreach (var item in cases)
+        {
+            if (item.Definition is null || item.Instance is not { } written) continue;
+            foreach (var entry in InstanceKinds.Representatives(registered[written.Method].Where(e => e.Address != item.Address), types, limit)) others.Add(item with { Address = entry.Address, Name = entry.Instance.ToString(), Instance = entry.Instance });
+        }
+        return others;
     }
 
     private static MethodDef? FindDefinition(ProgramFacts facts, ProductReader product, ProductReader.EmittedRow row)

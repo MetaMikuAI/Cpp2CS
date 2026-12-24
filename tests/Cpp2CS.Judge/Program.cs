@@ -36,7 +36,7 @@ internal static class Program
     private static int Usage()
     {
         Console.Error.WriteLine("用法:");
-        Console.Error.WriteLine("  Cpp2CS.Judge judge <binary> <global-metadata.dat> <产物目录> [清单] [--symbols 文件] [--cases N] [--extra-cases N] [--case-steps 步数] [--method-steps 步数] [--hang-limit 秒] [--jobs N] [--output 结果.tsv] [--verbose]");
+        Console.Error.WriteLine("  Cpp2CS.Judge judge <binary> <global-metadata.dat> <产物目录> [清单] [--symbols 文件] [--cases N] [--extra-cases N] [--case-steps 步数] [--method-steps 步数] [--hang-limit 秒] [--jobs N] [--instances N] [--output 结果.tsv] [--verbose]");
         Console.Error.WriteLine("  Cpp2CS.Judge x64-diff <binary> <global-metadata.dat> [--truth 文件] [--assemblies 列表] [--symbols 文件] [--output 文件] [--all-section] [--trials N] [--seed 整数]");
         Console.Error.WriteLine("  Cpp2CS.Judge cctor-census <binary> <global-metadata.dat> <输出前缀> [--symbols 文件]");
         Console.Error.WriteLine("  Cpp2CS.Judge sysv-abi-unit");
