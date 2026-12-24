@@ -547,6 +547,14 @@ internal static partial class InlineRulesChecks
                 f.Call(4, f.Look, null, null), f.Call(5, use, null, null, copy), new ManagedReturn(6, null)));
             check.Equal(merged, !body.Blocks[0].Statements.Any(s => s.Address == 3), $"残差：局部的地址交出去之后抄一份，{name}");
         }
+        var (window, moved, count) = (f.Local(4, view), f.Local(5, view), f.Local(6, f.E.Int32));
+        foreach (var returned in new[] { false, true })
+        {
+            var ask = f.Method(f.Pool, returned ? "Self" : "Count", returned ? new ByRefRef(view) : f.E.Int32, ("v", new ByRefRef(view)));
+            var body = Cpp2CS.Recovery.Lowering.LocalCoalescing.Run(f.One(f.Caller(f.E.Void), f.Let(1, window, new ComposedValue(view, [])), f.Call(2, ask, returned ? f.Local(6, new ByRefRef(view)) : count, null, new AddressValue(window)),
+                f.Let(3, moved, window), f.Call(4, f.Look, null, null), f.Call(5, f.Method(f.Pool, "Show", f.E.Void, ("v", view)), null, null, moved), new ManagedReturn(6, null)));
+            check.Equal(returned, body.Blocks[0].Statements.Any(s => s.Address == 3), returned ? "残差：ref struct 的引用直接返回" : "残差：ref struct 的引用放不进别的值");
+        }
         // 同一次调用收到两份的地址：合并之后写一份就改了另一份。按值传的在调用之前已经读出，可以合并。
         foreach (var both in new[] { true, false })
         {

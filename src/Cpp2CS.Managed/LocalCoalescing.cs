@@ -213,12 +213,12 @@ internal static class LocalCoalescing
 
     /// <summary>
     /// 值是这个调用的接收者或按引用传的实参里某个局部的地址，并且调用留不下它（<see cref="ManagedTypes.Retains"/>）：地址在调用返回后不再存在。
-    /// 按指针传的不算，指针可以留在任何地方。
+    /// 按指针传的不算，指针可以留在任何地方。局部自己就是 ref struct 时，CLR 不允许别的值里存放它的引用，只有直接返回这个引用才留得下。
     /// </summary>
     private static bool CallAddressed(ManagedStatement statement, ManagedValue value) =>
-        value is AddressValue { Target: LocalValue } && statement is ManagedCall { Invocation: { Method: var method } invocation }
+        value is AddressValue { Target: LocalValue local } && statement is ManagedCall { Invocation: { Method: var method } invocation }
         && (ReferenceEquals(invocation.Receiver, value) || invocation.Arguments.Zip(method.Method.Parameters).Any(p => ReferenceEquals(p.First, value) && method.Concrete(p.Second.Type) is ByRefRef))
-        && !ManagedTypes.Retains(method);
+        && !(ManagedTypes.HoldsReference(local.Type) ? method.Concrete(method.Method.ReturnType) is var type && (type is ByRefRef || ManagedTypes.IsNativePointer(type)) : ManagedTypes.Retains(method));
 
     /// <summary>调用经地址读写的局部。</summary>
     private static IEnumerable<Variable> Clobbered(ManagedStatement statement) =>
