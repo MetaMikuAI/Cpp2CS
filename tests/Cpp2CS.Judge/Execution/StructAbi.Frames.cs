@@ -31,13 +31,24 @@ internal sealed partial class StructAbi
     /// 方法级桩不保留 ref；比较输入叶子与别名关系，不能比较两台执行器的物理栈地址。
     /// 显式 Out 且非 In 的参数不消费初值，保留位置身份并由 WriteBack 提供后值。
     /// 按值参数副本同属私有栈存储，可被提升为新的局部；堆/静态地址保持精确比较。规则只依赖签名、实际地址和独立布局。
+    /// 被调原生代码不读的 ref 实参记成 0，给的是什么另外记在 Side.Unread 里。
     /// </summary>
     public ulong[] ObservableArguments(Side side, MethodRef method, IReadOnlyList<TypeRef> types, IReadOnlyList<byte[]> bytes) =>
         ObservableArguments(side, method, types, bytes, out _);
 
     public ulong[] ObservableArguments(Side side, MethodRef method, IReadOnlyList<TypeRef> types, IReadOnlyList<byte[]> bytes, out int[] argOffsets)
     {
-        var ranges = types.Select((t, i) => (Type: t, Index: i)).Where(v => v.Type is ByRefRef)
+        var unread = UnreadReferences(method);
+        side.Unread.AddRange(unread.Select(i => Given(((ByRefRef)types[i]).Element, Bits(bytes[i]))));
+        // 局部的地址由实现选择，比的是里面的内容。
+        string Given(TypeRef element, ulong address)
+        {
+            if (address - World.StackBase >= World.StackSize) return $"0x{address:x}";
+            var content = new byte[side.World.StorageSize(element)];
+            side.Read(address, content);
+            return $"局部 {System.Convert.ToHexString(content)}";
+        }
+        var ranges = types.Select((t, i) => (Type: t, Index: i)).Where(v => v.Type is ByRefRef && !unread.Contains(v.Index))
             .Select(v => (v.Type, v.Index, Address: Bits(bytes[v.Index])))
             .Where(v => v.Address - World.StackBase < World.StackSize)
             .Select(v => (v.Index, v.Address, Size: side.World.StorageSize(((ByRefRef)v.Type).Element))).ToArray();
@@ -52,6 +63,11 @@ internal sealed partial class StructAbi
         for (var i = 0; i < types.Count; i++)
         {
             argOffsets[i] = result.Count;
+            if (unread.Contains(i))
+            {
+                result.Add(0);
+                continue;
+            }
             var parameter = i - (method.Method.IsStatic ? 0 : 1);
             var outputOnly = parameter >= 0 && types[i] is ByRefRef
                 && (method.Method.Parameters[parameter].Attributes & (System.Reflection.ParameterAttributes.In | System.Reflection.ParameterAttributes.Out))

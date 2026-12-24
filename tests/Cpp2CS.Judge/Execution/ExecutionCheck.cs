@@ -332,8 +332,17 @@ internal static partial class ExecutionCheck
         var identities = new Dictionary<ulong, MethodRef>();
         var relied = new HashSet<(ulong Address, MethodRef Method)>();
         var reliedCases = 0;
+        // 两侧给被调方不读的 ref 实参的东西不同，除此之外一致的输入有几组。
+        var unreadCases = 0;
         do { outcome = Pass(); } while (outcome is null);
         outcome = outcome with { OutsideFrozenRuntimeFunctions = machine.OutsideFrozenRuntimeFunctions.Count, Steps = budget.Used };
+        if (unreadCases > 0)
+            outcome = outcome with
+            {
+                Verdict = outcome.Verdict == ExecutionVerdict.Verified ? ExecutionVerdict.Partial : outcome.Verdict,
+                Reason = outcome.Verdict == ExecutionVerdict.Verified ? "被调方不读的 ref 实参两侧不同" : outcome.Reason,
+                Detail = $"{outcome.Detail}；{unreadCases} 组里被调方不读的 ref 实参两侧不同，没有比较它",
+            };
         return reliedCases == 0 ? outcome : Relied(outcome);
 
         // 一组输入上走法相同不能说明是同一个方法：要另外证明两份机器码是同一个，才能算全部一致，否则最高是部分一致。
@@ -436,7 +445,7 @@ internal static partial class ExecutionCheck
             machine.Covered.Clear();
             identities.Clear();
             relied.Clear();
-            reliedCases = 0;
+            (reliedCases, unreadCases) = (0, 0);
             statics = interpreter.StaticFields(executed, tested).Distinct().ToArray();
             var throwPlan = ThrowPlans(tested, executed, cecil, interpreter, index, budget);
             var throwCases = 0;
@@ -481,6 +490,7 @@ internal static partial class ExecutionCheck
                         mismatches.Add($"种子 {seed}：{difference}");
                     else matches++;
                     if (difference is null && reliedOn) reliedCases++;
+                    if (difference is null && Trace.UnreadDiffers(native, cil)) unreadCases++;
                     if (verbose && difference is not null)
                     {
                         Console.WriteLine($"    种子 {seed} 原生：{string.Join(" | ", native.Events.Select(e => e.Text))}");
@@ -538,6 +548,7 @@ internal static partial class ExecutionCheck
                         }
                         matches++;
                         if (reliedOn) reliedCases++;
+                        if (Trace.UnreadDiffers(native, cil)) unreadCases++;
                         var afterStats = machine.ComputeCoverageStats(function);
                         if (afterStats.MissingBytes < currentStats.MissingBytes)
                         {

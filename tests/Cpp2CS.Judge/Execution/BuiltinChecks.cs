@@ -42,6 +42,7 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         FoldedIntrinsic();
         FoldedForwarder();
         ForwardingChain();
+        UnreadReference();
         ConstrainedDispatch();
     }
 
@@ -777,6 +778,29 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         checks.Equal(ExecutionVerdict.Verified.Label(), Verdict(CilInterpreter.MaxDepth, false), "正好到上限，应当一致");
         checks.Equal(ExecutionVerdict.NotCheckable.Label(), Verdict(CilInterpreter.MaxDepth + 1, false), "超过上限，不下结论");
         checks.Equal(ExecutionVerdict.Mismatch.Label(), Verdict(6, true), "最里面多调用了一次，应当不一致");
+    }
+
+    /// <summary>被调方完全不读的 ref 实参：原生代码不在那里放地址，寄存器里是残值。其余都一致时最高是部分一致；别的实参不同仍是不一致。</summary>
+    private void UnreadReference()
+    {
+        const string Owner = "System.Reflection.RuntimeAssembly";
+        MethodRef? Named(string first) => Find(Owner, "LoadWithPartialNameInternal", m => m.Parameters is [{ Type: var type }, _, { Type: ByRefRef }] && type.ToString().EndsWith(first, StringComparison.Ordinal));
+        if (Named("AssemblyName") is not { } outer || Named("tring") is not { } inner || Find("System.Object", "ToString") is not { } text) return;
+        var mark = ((ByRefRef)inner.Method.Parameters[2].Type).Element;
+        ExecutionCheck.Outcome Outcome(bool evidence) => judge.Run(new(outer, (b, il) =>
+        {
+            var unread = b.Local(mark);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Callvirt, b.Method(text));
+            il.Emit(evidence ? OpCodes.Ldarg_1 : OpCodes.Ldnull);
+            il.Emit(OpCodes.Ldloca, unread);
+            il.Emit(OpCodes.Call, b.Method(inner));
+            il.Emit(OpCodes.Ret);
+        }));
+        var loose = Outcome(true);
+        checks.True(loose.Verdict == ExecutionVerdict.Partial && loose.Matches == loose.TotalCases && loose.Detail.Contains("被调方不读的 ref 实参两侧不同"),
+            $"只有不读的 ref 实参不同，应当部分一致：{loose.Verdict.Label()} {loose.Matches}/{loose.TotalCases} {loose.Detail}");
+        checks.Equal(ExecutionVerdict.Mismatch.Label(), Outcome(false).Verdict.Label(), "另一个实参也不同，应当不一致");
     }
 
     /// <summary>约束到引用类型的虚调用，对象是装箱的值：按运行时类型分派，不触发它的类初始化。约束到这个值类型时是直接调用，照规则触发。</summary>

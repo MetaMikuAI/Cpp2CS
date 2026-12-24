@@ -111,7 +111,7 @@ internal sealed partial class BodyBuilder
                 ? View(operands[1 + call.Arguments.Length], type, call.Address)
                 // 被吸收的判空要求接收者就是判过的值：换成默认值后 callvirt 必然抛出。
                 : value.Index < 0 && absorbedChecks.Contains(contents[i]) && oracle.ReceiverUsed(call) ? Argument(call, value, type, contents[i], arguments, output)
-                : Unconstrained(shape, value, type, contents[i]) ?? Argument(call, value, type, contents[i], arguments, output);
+                : Unconstrained(shape, value, type, contents[i], output) ?? Argument(call, value, type, contents[i], arguments, output);
             if (value.Index < 0)
             {
                 receiver = argument;
@@ -247,16 +247,26 @@ internal sealed partial class BodyBuilder
     }
 
     /// <summary>
-    /// 被调方不读取的按值实参：原生代码不维护这些寄存器，内容与参数类型不兼容时，接收者取类型兼容的 this，其他取默认值。
+    /// 被调方不读取的实参：原生代码不维护这些寄存器，内容与参数类型不兼容时，接收者取类型兼容的 this，ref 取一个新局部的地址，其他取默认值。
     /// 这是推断：被调方的行为与该实参无关，任何类型正确的值都等价。
     /// </summary>
-    private ManagedValue? Unconstrained(Calls.CallShape shape, MachineValue value, TypeRef type, Sym content)
-        => oracle.Supply(shape, value, type, content) switch
+    private ManagedValue? Unconstrained(Calls.CallShape shape, MachineValue value, TypeRef type, Sym content, List<ManagedStatement> output)
+    {
+        ManagedValue Default(TypeRef type) => types.Kind(type) == TypeKind.Struct ? new ComposedValue(type, []) : new ConstantValue(0, type, Width(type));
+        switch (oracle.Supply(shape, value, type, content))
         {
-            ArgumentSupply.This => new ArgumentValue(-1, oracle.Parameter(-1)!, Width(oracle.Parameter(-1)!)),
-            ArgumentSupply.Default => types.Kind(type) == TypeKind.Struct ? new ComposedValue(type, []) : new ConstantValue(0, type, Width(type)),
-            _ => null,
-        };
+            case ArgumentSupply.This:
+                return new ArgumentValue(-1, oracle.Parameter(-1)!, Width(oracle.Parameter(-1)!));
+            case ArgumentSupply.Default when type is ByRefRef { Element: var element }:
+                var unread = NewLocal(element);
+                output.Add(new ManagedAssignment(shape.Call.Address, unread, Default(element)));
+                return new AddressValue(unread);
+            case ArgumentSupply.Default:
+                return Default(type);
+            default:
+                return null;
+        }
+    }
 
     /// <summary>
     /// 一个 IL 实参。按值传递时为内容的视图；按副本传递时为被指单元在调用前的内容；

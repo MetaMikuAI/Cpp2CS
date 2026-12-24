@@ -36,6 +36,8 @@ internal abstract partial class Side(World world)
 
     public World World { get; } = world;
     public List<TraceEvent> Events { get; } = [];
+    /// <summary>依次各次调用里，给被调方不读的 ref 实参的是什么。</summary>
+    public List<string> Unread { get; } = [];
     /// <summary>结果：return 值、throw 类型；null 表示尚未结束。</summary>
     public string? Result { get; protected set; }
     public IReadOnlyDictionary<ulong, byte> Written => written;
@@ -257,6 +259,9 @@ internal static class Trace
         }
         return cIndex < cil.Events.Count ? $"原生事件已结束，CIL 事件 {cIndex} {cil.Events[cIndex].Text}" : null;
     }
+
+    /// <summary>有一次调用，两侧给被调方不读的 ref 实参的东西不同。</summary>
+    public static bool UnreadDiffers(Side native, Side cil) => !native.Unread.SequenceEqual(cil.Unread);
 
     /// <summary>
     /// 分歧的两个事件只差局部变量的地址。它由实现选择（ECMA-335 I.12.1.6.1），两侧本来就不会相同；按引用传的能换成内容比较，

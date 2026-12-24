@@ -79,10 +79,15 @@ public sealed partial class TypeOracle
         ? callee.Method.Owner.IsValueType ? new ByRefRef(callee.DeclaringType) : callee.DeclaringType
         : callee.Concrete(callee.Method.Parameters[index].Type);
 
-    /// <summary>原生被调方不读取的按值槽，只有无法按签名解释时才用类型正确的无关值。</summary>
+    /// <summary>原生被调方不读取的位置，只有无法按签名解释时才用类型正确的无关值。</summary>
     public ArgumentSupply Supply(CallShape shape, MachineValue value, TypeRef type, Sym content)
     {
-        if (value.Transfer != Transfer.Value || value.Pieces.Length == 0 || !value.Pieces.All(p => shape.Unused.Contains(p.Register))) return ArgumentSupply.Content;
+        if (value.Transfer is not (Transfer.Value or Transfer.Reference) || value.Pieces.Length == 0 || !value.Pieces.All(p => shape.Unused.Contains(p.Register))) return ArgumentSupply.Content;
+        // ref 实参：寄存器里不是哪个变量的地址时，随便哪个那种类型的变量都一样。
+        if (value.Transfer == Transfer.Reference)
+            return value.Index >= 0 && value.Size > 0 && type is ByRefRef { Element: var element } && !SharedTypes.IsVariableSized(element)
+                && SymTable.Resolve(content) is not LocalSym && TypeOf(content) is not (ByRefRef or PointerRef)
+                && Locate(content, Math.Max(8, value.Size * 8)) is null && Pointed(content, element) is null ? ArgumentSupply.Default : ArgumentSupply.Content;
         if (Interpretable(content, type, [])) return ArgumentSupply.Content;
         if (value.Index < 0 && !method.Method.IsStatic && Parameter(-1) is { } self && (self.Equals(type) || types.IsAssignable(self, type))) return ArgumentSupply.This;
         return ManagedTypes.IsReferenceType(type) || types.Kind(type) is TypeKind.Int or TypeKind.Bool or TypeKind.Float or TypeKind.Double or TypeKind.Pointer or TypeKind.Struct

@@ -50,6 +50,7 @@ internal static class EscapedBufferChecks
 
         Views(check, f, host, caller);
         Clears(check, f, caller);
+        Unread(check, f, host, caller);
 
         // 保存区：只写过一次，写的是不传实参的寄存器的入口值。
         // 每次写入之后都把同一帧里的一个地址传给别人，写入才不会当作没人读或被覆盖而删去。
@@ -135,5 +136,25 @@ internal static class EscapedBufferChecks
         check.True(Cells([-0x3c], (-0x3c, 32)) is [(-0x40, 4), (-0x3c, 4)], "只有后一个的地址交了出去：同样从它的起点拆开");
         check.True(Cells([-0x40, -0x3c], (-0x40, 64)) is [(-0x40, 8)] && stores == 1, "反例：有一次读取跨过两者，它们是同一个局部");
         check.True(Cells([-0x40], (-0x40, 32)) is [(-0x40, 8)], "反例：没有别的局部从中间开始，不拆");
+    }
+
+    /// <summary>被调方不读取的 ref 实参：寄存器里的残值不是地址时，给什么都一样。</summary>
+    private static void Unread(Assertions check, FoldedCallChecks.Fixture f, TypeDef host, MethodDef caller)
+    {
+        const ulong entry = 0x5e00;
+        var callee = f.AddMethod(host, "Lookup", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000760, f.Param("place", new ByRefRef(f.Int32)));
+        ArgumentSupply Supplied(Expr content, bool unread = true)
+        {
+            var facts = f.BuildFacts(new Dictionary<ulong, MethodRef[]> { [entry] = [new(callee, [], [])] });
+            var register = facts.Abi.Convention.IntegerArguments[0];
+            var call = new Call(0x14, CallKind.Direct, Expr.C(entry, 64)) { Sources = [register], Arguments = [content] };
+            var oracle = Oracle(f, facts, caller, new([new Cell(0, LocalSpace.Frame, -0x40, 4, "调用实参")]), out var values, call);
+            var shape = new CallShapes(facts, facts.Abi, (_, r) => unread && r == register).Of(call);
+            return oracle.Supply(shape, shape.Signature!.Arguments[0], new ByRefRef(f.Int32), values.Operands(call)[1]);
+        }
+        var stale = new Unknown("被调用破坏", 64, UnknownKind.Clobbered);
+        check.True(Supplied(stale) == ArgumentSupply.Default && Supplied(new Symbol(SymbolKind.Class, new DefinitionRef(host, []))) == ArgumentSupply.Default, "被调方不读取的 ref 实参：寄存器里不是地址时给一个新局部");
+        check.True(Supplied(stale, unread: false) == ArgumentSupply.Content, "反例：被调方读取它，来历不明就是洞");
+        check.True(Supplied(new FrameAddress(-0x40)) == ArgumentSupply.Content, "反例：寄存器里是局部的地址，照样传它");
     }
 }
