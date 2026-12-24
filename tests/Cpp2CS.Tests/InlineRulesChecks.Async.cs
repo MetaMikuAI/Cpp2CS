@@ -24,6 +24,49 @@ internal static partial class InlineRulesChecks
         Local_WrittenBeforeHandOver(check);
         Local_WrittenByTemplate(check);
         Call_InitializesItsClass(check);
+        Suspension_Simplified(check);
+    }
+
+    /// <summary>挂起段的化简：没人读的构建器副本去掉；判断为 0 之后直接用那个局部写状态，换成常量 0。</summary>
+    private static void Suspension_Simplified(Assertions check)
+    {
+        var f = CreateAsync();
+        var state = f.E.AddField(f.Machine, "<>1__state", FieldAttributes.Public, f.E.Int32);
+        var self = new ArgumentValue(-1, new ByRefRef(f.MachineRef), 64);
+        ManagedValue Field(FieldDef field, int width) => new FieldValue(self, Env.Ref(field), field.Type, width);
+        ManagedValue Int(long value) => new ConstantValue((uint)value, f.E.Int32, 32);
+        var (status, copy, other) = (Env.Local(1, f.E.Int32), Env.Local(2, Env.Ref(f.Builder)), Env.Local(3, f.E.Int32));
+        ManagedEdge To(ulong block, params ManagedCopy[] copies) => new(block, copies);
+        // 0：status = 参数；判断；1：写状态；2：返回。
+        ManagedBody Body(Cond condition, bool stateOnTaken, ManagedValue written, ManagedStatement[]? before = null, ManagedStatement[]? after = null, ManagedEdge? into = null, ManagedValue? tested = null)
+        {
+            var (hit, miss) = (into ?? To(1), To(2));
+            return new(Env.Ref(f.MoveNext),
+            [
+                new(0, [new ManagedAssignment(1, status, new ArgumentValue(0, f.E.Int32, 32)),
+                    new ManagedBranch(2, new ComparisonValue(condition, tested ?? status, Int(0), f.E.Bool), stateOnTaken ? hit : miss, stateOnTaken ? miss : hit)]),
+                new(1, [.. before ?? [], new ManagedStore(3, Field(state, 32), written), .. after ?? [], new ManagedJump(4, To(2))]),
+                new(2, [new ManagedReturn(5, null)]),
+            ]);
+        }
+        ManagedStatement[] Run(ManagedBody body) => [.. Cpp2CS.Recovery.Control.StateMachineForm.Suspensions(body, "<>t__builder").Blocks[1].Statements];
+        bool Zero(ManagedBody body) => Run(body).OfType<ManagedStore>().Single().Value is ConstantValue { Bits: 0 };
+
+        check.True(Zero(Body(Cond.Eq, true, status)), "挂起段：判断等于 0 之后写入的局部就是 0");
+        check.True(Zero(Body(Cond.Ne, false, status)), "挂起段：不等于 0 的另一边同样");
+        check.True(!Zero(Body(Cond.Eq, false, status)), "反例：判断不成立的一边，值不是 0");
+        check.True(!Zero(Body(Cond.Eq, true, other)), "反例：写入的不是被判断的局部");
+        check.True(!Zero(Body(Cond.Eq, true, status, before: [new ManagedAssignment(6, status, Int(5))])), "反例：判断之后又给局部赋值");
+        check.True(!Zero(Body(Cond.Eq, true, status, into: To(1, new ManagedCopy(status, other)))), "反例：进入挂起段的边上改了局部");
+        check.True(!Zero(Body(Cond.Eq, true, status, before: [new ManagedAssignment(6, Env.Local(4, new ByRefRef(f.E.Int32)), new AddressValue(status))])), "反例：局部被取过地址");
+
+        check.True(!Zero(Body(Cond.Eq, true, status, tested: status with { Width = 8 })), "反例：判断只看了低 8 位");
+
+        var copied = new ManagedAssignment(7, copy, Field(f.BuilderField, 64));
+        check.True(!Run(Body(Cond.Eq, true, Int(0), after: [copied])).Contains(copied), "挂起段：没人读的构建器副本去掉");
+        check.True(Run(Body(Cond.Eq, true, Int(0), after: [copied, new ManagedAssignment(8, Env.Local(5, Env.Ref(f.Builder)), copy)])).Contains(copied), "反例：副本后面还要读");
+        var plain = new ManagedAssignment(7, other, Field(state, 32));
+        check.True(Run(Body(Cond.Eq, true, Int(0), after: [plain])).Contains(plain), "反例：只去掉构建器的副本");
     }
 
     /// <summary>

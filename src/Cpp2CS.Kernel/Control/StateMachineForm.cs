@@ -271,6 +271,60 @@ internal abstract class StateMachineForm
         return null;
     }
 
+    /// <summary>
+    /// 挂起段里两种写法不是 Roslyn 的形态，去掉或换掉都不改变语义，识别之前先做：
+    /// 编译器把构建器整个复制到局部，这个局部没人读；
+    /// 判断“未完成”（与 0 比较）成立之后，写状态 0 直接用被判断的局部，它的值已由判断定下。
+    /// </summary>
+    internal static ManagedBody Suspensions(ManagedBody body, string builder)
+    {
+        var read = body.Blocks.SelectMany(b => b.Statements)
+            .SelectMany(s => (s is ManagedAssignment assignment ? [assignment.Value] : ManagedValues.Of(s)).Concat(ManagedValues.CopiedValues(s)))
+            .SelectMany(ManagedValues.Walk).OfType<LocalValue>().Select(l => l.Variable).ToHashSet();
+        var addressed = body.Blocks.SelectMany(b => b.Statements).SelectMany(s => ManagedValues.Of(s).Concat(ManagedValues.CopiedValues(s))).SelectMany(ManagedValues.Walk)
+            .OfType<AddressValue>().Select(a => a.Target).OfType<LocalValue>().Select(l => l.Variable).ToHashSet();
+        var incoming = body.Blocks.SelectMany(b => b.Statements.SelectMany(ManagedValues.Edges).Select(e => (From: b, Edge: e))).ToLookup(e => e.Edge.Target);
+        ManagedStatement? Rewrite(ManagedBlock block, int index) => block.Statements[index] switch
+        {
+            ManagedAssignment { Target.Variable: var copy, Value: var value } when IsField(value, builder) && !read.Contains(copy) => null,
+            ManagedStore { Target: var target, Value: LocalValue or ConversionValue { Operand: LocalValue } } store when IsField(target, StateName) && IsZero(block, index, store.Value)
+                => store with { Value = new ConstantValue(0, target.Type, target.Width) },
+            var other => other,
+        };
+        return body with
+        {
+            Blocks = body.Blocks.Select(b => b with { Statements = Enumerable.Range(0, b.Statements.Count).Select(i => Rewrite(b, i)).OfType<ManagedStatement>().ToArray() }).ToArray(),
+        };
+
+        // 沿唯一的来路往回，找到判断这个局部是否为 0 的分支；中间不能再给它赋值。
+        bool IsZero(ManagedBlock block, int index, ManagedValue value)
+        {
+            if (value is ConversionValue { Kind: not (ConvKind.ZeroExtend or ConvKind.SignExtend or ConvKind.Truncate) }) return false;
+            var written = (LocalValue)(value is ConversionValue conversion ? conversion.Operand : value);
+            var variable = written.Variable;
+            if (addressed.Contains(variable)) return false;
+            for (var steps = 0; steps < Budget; steps++)
+            {
+                if (block.Statements.Take(index).Any(s => s is ManagedAssignment a && a.Target.Variable.Equals(variable) || s is ManagedCall { Result: { } result } && result.Variable.Equals(variable))) return false;
+                if (block.Address == body.Blocks[0].Address || incoming[block.Address].ToArray() is not [var (from, edge)] || edge.Copies.Any(c => c.Target.Variable.Equals(variable))) return false;
+                if (from.Statements[^1] is ManagedBranch branch)
+                {
+                    var (tested, zeroOnTaken) = branch.Condition switch
+                    {
+                        ComparisonValue { Condition: Cond.Eq, Left: var left, Right: ConstantValue { Bits: 0 } } => (left, true),
+                        ComparisonValue { Condition: Cond.Ne, Left: var left, Right: ConstantValue { Bits: 0 } } => (left, false),
+                        NegatedValue { Operand: var operand } => (operand, true),
+                        var condition => (condition, false),
+                    };
+                    // 判断只看了低位时，高位不一定是 0。
+                    if (IsLocal(tested, variable)) return tested.Width >= written.Width && ReferenceEquals(edge, zeroOnTaken ? branch.Taken : branch.Fallthrough);
+                }
+                (block, index) = (from, from.Statements.Count - 1);
+            }
+            return false;
+        }
+    }
+
     protected bool ReadElsewhere(Variable variable, ManagedStatement except) =>
         code.Values.SelectMany(s => s).Where(s => !ReferenceEquals(s, except))
             .SelectMany(s => (s is ManagedAssignment assignment ? [assignment.Value] : ManagedValues.Of(s)).Concat(ManagedValues.CopiedValues(s))).SelectMany(ManagedValues.Walk).Any(v => IsLocal(v, variable));

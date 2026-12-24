@@ -31,7 +31,7 @@ public static class AsyncForms
 
     private static ManagedBody? MoveNext(ManagedBody body, ManagedTypes types, Func<MethodRef, MethodRecoveryResult?> summary, out string? rejected)
     {
-        var scope = new MoveNextForm(body, types, summary);
+        var scope = new MoveNextForm(StateMachineForm.Suspensions(body, BuilderName), types, summary);
         var scoped = scope.Prepare();
         if (scoped is null)
         {
