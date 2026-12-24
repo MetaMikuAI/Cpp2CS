@@ -117,7 +117,7 @@ public sealed class ConcatSym(Sym[] parts) : Sym(parts.Sum(p => p.Width))
 {
     public Sym[] Parts { get; } = parts;
     public override bool IsAtom => false;
-    public override bool Equals(object? obj) => obj is ConcatSym o && o.Parts.AsSpan().SequenceEqual(Parts);
+    public override bool Equals(object? obj) => ReferenceEquals(this, obj) || obj is ConcatSym o && o.Parts.AsSpan().SequenceEqual(Parts);
     public override int GetHashCode()
     {
         var hash = new HashCode();
@@ -159,7 +159,7 @@ public sealed class OpSym(Operator op, Sym[] args, int width) : Sym(width)
 {
     public Operator Op { get; } = op;
     public Sym[] Args { get; } = args;
-    public override bool Equals(object? obj) => obj is OpSym o && o.Op == Op && o.Width == Width && o.Args.AsSpan().SequenceEqual(Args);
+    public override bool Equals(object? obj) => ReferenceEquals(this, obj) || obj is OpSym o && o.Op == Op && o.Width == Width && o.Args.AsSpan().SequenceEqual(Args);
     public override int GetHashCode()
     {
         var hash = new HashCode();

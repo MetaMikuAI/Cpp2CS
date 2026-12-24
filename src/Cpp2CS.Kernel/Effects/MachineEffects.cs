@@ -50,17 +50,24 @@ internal sealed class MachineEffects(ValueModel values, TypeOracle oracle)
     {
         var effect = Operation(statement);
         foreach (var read in values.ReadsAt(statement)) effect |= Read(read, nonNull).Effects;
-        foreach (var value in values.Operands(statement)) effect |= Computation(value);
+        var seen = new HashSet<Sym>(ReferenceEqualityComparer.Instance);
+        foreach (var value in values.Operands(statement)) effect |= Computation(value, seen);
         return effect;
     }
 
-    private static EffectSummary Computation(Sym value) => SymTable.Resolve(value) switch
+    /// <summary>求值本身的作用。值是共享子项很多的有向无环图，作用又是取并集，每个节点只算一次；逐路径展开会按深度指数增长。</summary>
+    internal static EffectSummary Computation(Sym value, HashSet<Sym> seen)
     {
-        UnknownSym or UndefSym => EffectSummary.Unknown,
-        OpSym op => op.Args.Aggregate(op.Op.Kind == OperatorKind.Binary && op.Op.Binary is BinOp.SDiv or BinOp.UDiv or BinOp.SRem or BinOp.URem
-            ? new EffectSummary(EffectKind.None, ExceptionEffect.Other) : EffectSummary.None, (effect, arg) => effect | Computation(arg)),
-        SliceSym slice => Computation(slice.Base),
-        ConcatSym concat => concat.Parts.Aggregate(EffectSummary.None, (effect, part) => effect | Computation(part)),
-        _ => EffectSummary.None,
-    };
+        var resolved = SymTable.Resolve(value);
+        if (!seen.Add(resolved)) return EffectSummary.None;
+        return resolved switch
+        {
+            UnknownSym or UndefSym => EffectSummary.Unknown,
+            OpSym op => op.Args.Aggregate(op.Op.Kind == OperatorKind.Binary && op.Op.Binary is BinOp.SDiv or BinOp.UDiv or BinOp.SRem or BinOp.URem
+                ? new EffectSummary(EffectKind.None, ExceptionEffect.Other) : EffectSummary.None, (effect, arg) => effect | Computation(arg, seen)),
+            SliceSym slice => Computation(slice.Base, seen),
+            ConcatSym concat => concat.Parts.Aggregate(EffectSummary.None, (effect, part) => effect | Computation(part, seen)),
+            _ => EffectSummary.None,
+        };
+    }
 }
