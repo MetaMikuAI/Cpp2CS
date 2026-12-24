@@ -13,6 +13,7 @@ internal static partial class InlineRulesChecks
     {
         Residue_RebuiltConstruction(check);
         Residue_OverwrittenByDerived(check);
+        Residue_MergedCopy(check);
     }
 
     /// <summary>
@@ -71,6 +72,27 @@ internal static partial class InlineRulesChecks
             {
                 0 => "残差：基类构造函数写的内容随即被改写", 1 => "残差：改写之前调用过别的方法", _ => "残差：有逐处都对得上的构造函数时不用写入被盖掉的",
             });
+        }
+    }
+
+    /// <summary>b.Fill(n); copy = b; copy.Sum()：调用方多抄了一次结构体，抄完再不用原来那一份。</summary>
+    private static void Residue_MergedCopy(Assertions check)
+    {
+        foreach (var again in new[] { false, true })
+        {
+            var f = new Lab();
+            var (buffer, _) = f.Struct("Buffer", ("sum", f.E.Int32));
+            var type = Env.Ref(buffer);
+            var fill = f.E.AddMethod(buffer, "Fill", MethodAttributes.Private, f.E.Void, ("n", f.E.Int32));
+            var sum = f.E.AddMethod(buffer, "Sum", MethodAttributes.Private, f.E.Int32);
+            var total = f.Method(buffer, "Total", f.E.Int32, ("n", f.E.Int32));
+            var caller = f.Caller(f.E.Int32, ("n", f.E.Int32));
+            var (first, copy, r) = (f.Local(1, type), f.Local(2, type), f.Local(3, f.E.Int32));
+            ManagedStatement[] more = again ? [f.Secret(0x13, fill, null, new AddressValue(first), f.Int(1))] : [];
+            var result = f.Fold(caller, f.One(caller, [f.Let(0x10, first, new ComposedValue(type, [])), f.Secret(0x11, fill, null, new AddressValue(first), f.Arg(0, f.E.Int32)), f.Let(0x12, copy, first), .. more,
+                    f.Secret(0x14, sum, r, new AddressValue(copy)), new ManagedReturn(0x15, r)]),
+                (total, f.One(total, f.Let(1, first, new ComposedValue(type, [])), f.Call(2, fill, null, new AddressValue(first), f.Arg(0, f.E.Int32)), f.Call(3, sum, r, new AddressValue(first)), new ManagedReturn(4, r))));
+            check.Equal(!again, Lab.Found(result, total) is not null, again ? "残差：抄完之后又改了原来那一份" : "残差：结构体抄进另一个局部再用");
         }
     }
 }

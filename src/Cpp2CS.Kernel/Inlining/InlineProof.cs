@@ -1,6 +1,7 @@
 using System.Reflection;
 using Cpp2CS.Ir;
 using Cpp2CS.Recovery.Effects;
+using Cpp2CS.Recovery.Lowering;
 
 namespace Cpp2CS.Recovery.Inlining;
 
@@ -418,14 +419,31 @@ internal sealed class InlineProof
     private ManagedBody Accesses(ManagedBody body)
     {
         body = Settle(body);
+        // 结构体先构造好再整个抄进另一个局部：模板已经合并过这样的副本，两侧各经一次引用交出时对不上。合并之后证出更多才采用。
+        if (!Spent && Pending(body).Any() && Copied(body) && LocalCoalescing.Run(body) is var merged && !ReferenceEquals(merged, body)) body = Better(merged, again => again);
         if (Spent || !Pending(body).Any() || LeafLocals.Split(body, types, NewLocal) is not var (split, leaves)) return body;
         // 还有没证出的访问：结构体局部按用到的字段拆开再试一遍，证出更多才采用。
-        var kept = rules.ToArray();
-        var again = Settle(split);
-        if (Pending(again).Count() < Pending(body).Count()) return LeafLocals.Join(again, leaves);
-        rules.Clear();
-        rules.AddRange(kept);
-        return body;
+        return Better(split, again => LeafLocals.Join(again, leaves));
+
+        // 有结构体抄进另一个局部，两份的地址都交出过，还没有证出的访问用到其中一份。
+        static bool Copied(ManagedBody body)
+        {
+            var statements = body.Blocks.SelectMany(b => b.Statements).ToArray();
+            var lent = statements.SelectMany(ManagedValues.Of).SelectMany(ManagedValues.Walk).OfType<AddressValue>().Select(a => a.Target).OfType<LocalValue>().Select(l => l.Variable).ToHashSet();
+            var waiting = statements.Where(HasPending).SelectMany(Program.Uses).ToHashSet();
+            return statements.Any(s => s is ManagedAssignment { Target: { Width: 0 } copy, Value: LocalValue source } && lent.Contains(copy.Variable) && lent.Contains(source.Variable)
+                && (waiting.Contains(copy.Variable) || waiting.Contains(source.Variable)));
+        }
+
+        ManagedBody Better(ManagedBody other, Func<ManagedBody, ManagedBody> back)
+        {
+            var kept = rules.ToArray();
+            var again = Settle(other);
+            if (Pending(again).Count() < Pending(body).Count()) return back(again);
+            rules.Clear();
+            rules.AddRange(kept);
+            return body;
+        }
     }
 
     private ManagedBody Settle(ManagedBody body)
