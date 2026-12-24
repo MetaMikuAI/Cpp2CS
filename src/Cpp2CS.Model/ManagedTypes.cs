@@ -114,6 +114,20 @@ public sealed partial class ManagedTypes
     public static bool HoldsReference(TypeRef type) =>
         type is ByRefRef or DefinitionRef { Definition.FullName: "System.ByReference" or "System.TypedReference" } || InstanceFields(type).Any(HoldsReference);
 
+    /// <summary>
+    /// 方法能不能把收到的引用留到返回之后：引用只能放在 ref 或 ref struct 里，所以要有这样的返回值、新值，或能写入它们的形参与接收者。
+    /// 带出指针的也算，取地址的方法就是这样把它转成指针的：返回值，或另一个按引用传的实参里有指针或原生整数。
+    /// </summary>
+    public static bool Retains(MethodRef method)
+    {
+        if (Addresses(method.Concrete(method.Method.ReturnType)).Any()) return true;
+        var places = method.Method.Parameters.Select(p => (method.Concrete(p.Type) as ByRefRef)?.Element).OfType<TypeRef>()
+            .Concat(!method.Method.IsStatic && method.Method.Owner.IsValueType ? [method.DeclaringType] : []).ToArray();
+        if (places.Length > 1 && places.Any(p => Addresses(p).Any())) return true;
+        return !method.Method.IsStatic && HoldsReference(method.DeclaringType)
+            || method.Method.Parameters.Any(p => HoldsReference(method.Concrete(p.Type) is ByRefRef { Element: var element } ? element : method.Concrete(p.Type)));
+    }
+
     private static TypeRef? Pointee(TypeRef type) => IsVoid(type) || type is GenericParameterRef || SharedTypes.IsVariableSized(type) ? null : type;
 
     /// <summary>outer 的值里有一部分是 inner：就是它，或实例字段（沿值类型递归）里有。</summary>

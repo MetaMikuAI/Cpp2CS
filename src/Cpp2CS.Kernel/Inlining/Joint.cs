@@ -658,7 +658,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     /// </summary>
     private bool OnlyRead(JointPath path, EventInfo a, int operand, Term x, Term y, Dictionary<Term, Term> trial)
     {
-        if (a is not { Kind: EventKind.Call, Identity: MethodRef method } || a.Virtual && method.Method.IsOverridable || method.Method.IsAbstract || Interpreter.Retains(method)) return false;
+        if (a is not { Kind: EventKind.Call, Identity: MethodRef method } || a.Virtual && method.Method.IsOverridable || method.Method.IsAbstract || ManagedTypes.Retains(method)) return false;
         var index = a.Receiver is null ? operand : operand - 1;
         var type = index < 0 ? method.Method.Owner.IsValueType ? method.DeclaringType : null : index < method.Method.Parameters.Count && method.Concrete(method.Method.Parameters[index].Type) is ByRefRef { Element: var element } ? element : null;
         if (type is null || Solver.Apply(x) is not { Kind: TermKind.Address, Location: var from } || y is not { Kind: TermKind.Address, Location: var to }) return false;

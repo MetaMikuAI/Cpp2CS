@@ -688,21 +688,8 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
         }
     }
 
-    /// <summary>
-    /// 调用能不能把收到的引用留到返回之后：引用只能放在 ref 或 ref struct 里，所以要有这样的返回值、新值，或能写入它们的形参与接收者。
-    /// 带出指针的也算，取地址的方法就是这样把它转成指针的：返回值，或另一个按引用传的实参里有指针或原生整数。
-    /// </summary>
-    private static bool Retains(EventInfo evt) => evt.Identity is not MethodRef method || evt.ResultType is { } result && ManagedTypes.HoldsReference(result) || Retains(method);
-
-    internal static bool Retains(MethodRef method)
-    {
-        if (ManagedTypes.Addresses(method.Concrete(method.Method.ReturnType)).Any()) return true;
-        var places = method.Method.Parameters.Select(p => (method.Concrete(p.Type) as ByRefRef)?.Element).OfType<TypeRef>()
-            .Concat(!method.Method.IsStatic && method.Method.Owner.IsValueType ? [method.DeclaringType] : []).ToArray();
-        if (places.Length > 1 && places.Any(p => ManagedTypes.Addresses(p).Any())) return true;
-        return !method.Method.IsStatic && ManagedTypes.HoldsReference(method.DeclaringType)
-            || method.Method.Parameters.Any(p => ManagedTypes.HoldsReference(method.Concrete(p.Type) is ByRefRef { Element: var element } ? element : method.Concrete(p.Type)));
-    }
+    /// <summary>事件能不能把收到的引用留到之后；分配、装箱等按能留下算。</summary>
+    private static bool Retains(EventInfo evt) => evt.Identity is not MethodRef method || evt.ResultType is { } result && ManagedTypes.HoldsReference(result) || ManagedTypes.Retains(method);
 
     /// <summary>调用返回：只在这次调用里交出过地址的单元重新归本方法私有，内容定在此刻。按指针传入的不算，指针可以留下。</summary>
     private void Settle(SideState side, EventInfo evt)

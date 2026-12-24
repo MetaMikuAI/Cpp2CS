@@ -8,7 +8,7 @@ namespace Cpp2CS.Recovery.Lowering;
 /// 冲突按活跃性判定：一个局部在另一个的定义点之后仍活跃即冲突。复制 t := s 本身不使两者冲突，
 /// 但在并行复制中 s 同时也是被写的目标时，复制之后 s 已不是原值，仍算冲突。
 /// 异常只在可能抛出的语句处发生，处理入口活跃的局部在这些语句之前活跃。
-/// 地址只交给调用的局部（结构体枚举器的 MoveNext）在调用时读写，调用返回后地址不再存在，可以合并；地址有其他去处的局部、
+/// 地址只交给调用、调用又留不下它的局部（结构体枚举器的 MoveNext）在调用时读写，可以合并；地址有其他去处的局部、
 /// 在入口处活跃的局部（读取依赖 IL 的零初始化）不参与合并。
 /// finally 的处理体在 leave 和目标之间运行：它读的局部在 leave 时活跃，它定义的局部与各目标活跃的局部冲突。
 /// </summary>
@@ -140,8 +140,9 @@ internal static class LocalCoalescing
                     foreach (var other in live)
                         if (!(statement is ManagedAssignment { Value: LocalValue source } && source.Variable.Equals(other)))
                             Interfere(defined.Variable, other);
+                // 同一次调用收到的几个地址各是各的存储：写一份不能改到另一份。
                 foreach (var clobbered in Clobbered(statement))
-                    foreach (var other in live)
+                    foreach (var other in live.Concat(Clobbered(statement)))
                         Interfere(clobbered, other);
                 foreach (var defined in Definitions(statement)) live.Remove(defined.Variable);
                 live.UnionWith(StatementUses(statement));
@@ -210,10 +211,14 @@ internal static class LocalCoalescing
         };
     }
 
-    /// <summary>值是这个调用的接收者或实参里某个局部的地址，并且调用不返回地址：地址在调用返回后不再存在。</summary>
+    /// <summary>
+    /// 值是这个调用的接收者或按引用传的实参里某个局部的地址，并且调用留不下它（<see cref="ManagedTypes.Retains"/>）：地址在调用返回后不再存在。
+    /// 按指针传的不算，指针可以留在任何地方。
+    /// </summary>
     private static bool CallAddressed(ManagedStatement statement, ManagedValue value) =>
-        value is AddressValue { Target: LocalValue } && statement is ManagedCall { Result: not { Type: ByRefRef or PointerRef } } call
-        && (ReferenceEquals(call.Invocation.Receiver, value) || call.Invocation.Arguments.Any(a => ReferenceEquals(a, value)));
+        value is AddressValue { Target: LocalValue } && statement is ManagedCall { Invocation: { Method: var method } invocation }
+        && (ReferenceEquals(invocation.Receiver, value) || invocation.Arguments.Zip(method.Method.Parameters).Any(p => ReferenceEquals(p.First, value) && method.Concrete(p.Second.Type) is ByRefRef))
+        && !ManagedTypes.Retains(method);
 
     /// <summary>调用经地址读写的局部。</summary>
     private static IEnumerable<Variable> Clobbered(ManagedStatement statement) =>

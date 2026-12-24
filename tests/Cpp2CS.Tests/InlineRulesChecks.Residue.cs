@@ -20,6 +20,7 @@ internal static partial class InlineRulesChecks
         Residue_WrongGuess(check);
         Residue_ReceiverNotGuessed(check);
         Residue_MergedCopy(check);
+        Residue_CopyOfLentLocal(check);
         Residue_HelperAfterMatch(check);
         Residue_TermsAgree(check);
         Residue_BoundsLearned(check);
@@ -522,6 +523,37 @@ internal static partial class InlineRulesChecks
             var result = f.Fold(caller, Whole(caller, [f.Secret(0x10, native, null, null, f.Arg(0, f.E.Int32))], same ? 1 : 2, true, 0x10),
                 (core, Whole(core, [], 1, false, 1)), (wrap, f.One(wrap, f.Call(1, native, null, null, f.Arg(0, f.E.Int32)), f.Call(2, core, null, null, f.Arg(0, f.E.Int32)), new ManagedReturn(3, null))));
             check.Equal(same, Lab.Found(result, wrap) is not null, same ? "残差：展开的方法调用自己" : "残差：展开的方法调用自己，传的不同");
+        }
+    }
+
+    /// <summary>first 的地址交出去，抄出 copy，再有别的调用，然后读 copy。地址在调用之后还留着时，那次调用能改 first，两份不能合并。</summary>
+    private static void Residue_CopyOfLentLocal(Assertions check)
+    {
+        var f = new Lab();
+        var type = Env.Ref(f.Struct("Buffer", ("sum", f.E.Int32)).Item1);
+        var view = Env.Ref(f.Struct("View", ("at", new ByRefRef(type))).Item1);
+        var use = f.Method(f.Pool, "Take", f.E.Void, ("b", type));
+        var (first, copy, held) = (f.Local(1, type), f.Local(2, type), f.Local(3, view));
+        foreach (var (name, method, result, merged) in new (string, MethodDef, LocalValue?, bool)[]
+        {
+            ("按引用传给普通方法", f.Method(f.Pool, "Fill", f.E.Void, ("b", new ByRefRef(type))), null, true),
+            ("返回值里留着引用", f.Method(f.Pool, "Open", view, ("b", new ByRefRef(type))), held, false),
+            ("写进按引用传的另一个实参", f.Method(f.Pool, "Bind", f.E.Void, ("b", new ByRefRef(type)), ("v", new ByRefRef(view))), null, false),
+            ("按指针传", f.Method(f.Pool, "Keep", f.E.Void, ("b", new PointerRef(type))), null, false),
+        })
+        {
+            ManagedValue[] arguments = method.Name == "Bind" ? [new AddressValue(first), new AddressValue(held)] : [new AddressValue(first)];
+            var body = Cpp2CS.Recovery.Lowering.LocalCoalescing.Run(f.One(f.Caller(f.E.Void), f.Let(1, first, new ComposedValue(type, [])), f.Call(2, method, result, null, arguments), f.Let(3, copy, first),
+                f.Call(4, f.Look, null, null), f.Call(5, use, null, null, copy), new ManagedReturn(6, null)));
+            check.Equal(merged, !body.Blocks[0].Statements.Any(s => s.Address == 3), $"残差：局部的地址交出去之后抄一份，{name}");
+        }
+        // 同一次调用收到两份的地址：合并之后写一份就改了另一份。按值传的在调用之前已经读出，可以合并。
+        foreach (var both in new[] { true, false })
+        {
+            var add = f.Method(f.Pool, both ? "AddBoth" : "AddOne", f.E.Int32, ("a", new ByRefRef(type)), ("b", both ? new ByRefRef(type) : type));
+            var body = Cpp2CS.Recovery.Lowering.LocalCoalescing.Run(f.One(f.Caller(f.E.Void), f.Let(1, first, new ComposedValue(type, [])), f.Let(3, copy, first),
+                f.Call(4, add, null, null, new AddressValue(first), both ? new AddressValue(copy) : copy), new ManagedReturn(6, null)));
+            check.Equal(both, body.Blocks[0].Statements.Any(s => s.Address == 3), both ? "残差：两份的地址交给同一次调用" : "残差：一份交出地址，另一份按值传");
         }
     }
 }

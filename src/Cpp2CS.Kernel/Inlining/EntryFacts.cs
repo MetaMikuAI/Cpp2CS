@@ -378,7 +378,7 @@ internal sealed class EntryFacts
             case IndirectValue { Address: AddressValue used }:
                 EscapeAddresses(used.Target, facts);
                 return;
-            case NewObjectValue created when !Interpreter.Retains(created.Constructor):
+            case NewObjectValue created when !ManagedTypes.Retains(created.Constructor):
                 for (var i = 0; i < created.Arguments.Count; i++)
                     if (created.Arguments[i] is AddressValue { Target: var lent } && i < created.Constructor.Method.Parameters.Count && created.Constructor.Concrete(created.Constructor.Method.Parameters[i].Type) is ByRefRef)
                     {
@@ -430,7 +430,7 @@ internal sealed class EntryFacts
     /// </summary>
     private void HandOver(ManagedInvocation invocation, State facts)
     {
-        var (method, kept) = (invocation.Method, Interpreter.Retains(invocation.Method));
+        var (method, kept) = (invocation.Method, ManagedTypes.Retains(invocation.Method));
         void Pass(ManagedValue operand, TypeRef? declared)
         {
             if (kept || declared is not ByRefRef || operand is not AddressValue { Target: var target }) EscapeAddresses(operand, facts);
