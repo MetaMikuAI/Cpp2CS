@@ -32,7 +32,24 @@ internal static class CallsPass
                 if (rewritten is null)
                     continue;
                 block.Statements[i] = rewritten;
+                if (rewritten.Op?.Kind == OpKind.ResolveGenericVirtual) block.Statements.InsertRange(i + 1, state.InvokeData(call, rewritten.Defines[0]));
             }
         }
+    }
+
+    /// <summary>
+    /// 较新的运行时把泛型虚方法的解析结果写进第三个实参所指的 VirtualInvokeData（方法指针在前，MethodInfo 在后），不再返回 MethodInfo。
+    /// 没有人用返回值、第三个实参是帧上的缓冲区，而且从缓冲区里读过东西时就是这一种：补上这两次写入。
+    /// </summary>
+    private static IEnumerable<Stmt> InvokeData(this IdiomState state, Call resolver, Variable resolved)
+    {
+        if (resolver.Integer(2, state.facts.Abi.Convention) is not { } place || state.defs.Full(place) is not FrameAddress buffer || state.Used(resolved)
+            || !state.All.SelectMany(ExprMap.Operands).SelectMany(ExprMap.Walk).Any(e => e is Load { Width: 64 } load && state.defs.Full(load.Address) == buffer)) return [];
+        var layout = state.facts.RuntimeLayout;
+        return
+        [
+            new Store(resolver.Address, buffer, new Load(new Binary(BinOp.Add, new Use(resolved, 64), Expr.C((ulong)layout.MethodVirtualPointer, 64), 64), 64)),
+            new Store(resolver.Address, buffer with { Offset = buffer.Offset + layout.VirtualInvokeDataMethod }, new Use(resolved, 64)),
+        ];
     }
 }

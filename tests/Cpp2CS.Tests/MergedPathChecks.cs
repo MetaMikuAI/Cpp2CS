@@ -51,6 +51,45 @@ internal static class MergedPathChecks
         PassedThroughAllocation(check, fixture);
         Receivers(check, fixture);
         PointerResults(check, facts, fixture);
+        ResolvedIntoBuffer(check, fixture);
+    }
+
+    /// <summary>泛型虚方法的解析：结果从返回值来，或由运行时写进第三个实参所指的缓冲区。</summary>
+    private static void ResolvedIntoBuffer(Assertions check, RuleCheckModel.Fixture fixture)
+    {
+        const ulong resolver = 0x9000;
+        var guard = ContractChecks.GuardFacts(fixture);
+        var facts = new ProgramFacts(guard.Base with { Helpers = new HelperDirectory(new Dictionary<ulong, RuntimeHelper> { [resolver] = new(resolver, HelperKind.GenericVirtualResolver, null, "test", 1) }) });
+        var layout = facts.RuntimeLayout;
+        var owner = (DefinitionRef)fixture.HolderClass;
+        var generic = new MethodRef(new MethodDef
+        {
+            Index = 0, Owner = owner.Definition, Name = "Load", Token = 0, Attributes = MethodAttributes.Public | MethodAttributes.Virtual, ImplAttributes = 0, Slot = 3, ReturnType = new PrimitiveRef("void"),
+            GenericParameters = [new() { Name = "T", Position = 0, Attributes = 0 }],
+        }, [], [fixture.Types.Object]);
+        var registers = facts.Abi.Convention.IntegerArguments;
+        var buffer = new FrameAddress(-0x20);
+        (Store[] Written, Call Resolver) Resolved(Expr third, bool returned = false, bool read = true)
+        {
+            var (result, target) = (new Variable(Storage.Gpr(0), 5), new Variable(Storage.Gpr(0), 6));
+            var function = Graph((0,
+            [
+                new Call(0, CallKind.Direct, Expr.C(resolver, 64))
+                {
+                    Arguments = [Word(Add(Word(new Use(Object, 64)), layout.VtableMethodInfo(3))), new Symbol(SymbolKind.Method, generic), third], Sources = [.. registers.Take(3)], Results = [result.Storage], Defines = [result],
+                },
+                .. read ? new Stmt[] { new Define(4, target, Word(buffer)), new Call(8, CallKind.Indirect, new Use(target, 64)) { Arguments = [new Use(Object, 64)], Sources = [registers[0]] } } : [],
+                new Return(12) { Value = returned ? new Use(result, 64) : null },
+            ]));
+            new IdiomState(new IdiomRewriter(facts), function).Calls();
+            return ([.. function.Blocks[0].Statements.OfType<Store>()], function.Blocks[0].Statements.OfType<Call>().First());
+        }
+        var found = Resolved(buffer);
+        check.True(found.Resolver is { Op.Kind: OpKind.ResolveGenericVirtual, Defines: [{ } method] } && found.Written is [{ Target: FrameAddress { Offset: -0x20 }, Value: Load { Address: Binary { Left: Use pointer, Right: Const at } } }, { Target: FrameAddress second, Value: Use held }]
+            && pointer.Variable == method && at.Value == (ulong)layout.MethodVirtualPointer && second.Offset == -0x20 + layout.VirtualInvokeDataMethod && held.Variable == method, "解析结果写进缓冲区：补上方法指针与 MethodInfo 的写入");
+        check.True(Resolved(buffer, returned: true) is { Written: [], Resolver.Op.Kind: OpKind.ResolveGenericVirtual }, "反例：用的是返回值，第三个寄存器里的帧地址只是残值");
+        check.True(Resolved(buffer, read: false).Written is [], "反例：没有人从那里读，不补写入");
+        check.True(Resolved(new Use(Other, 64)).Written is [], "反例：第三个实参不是帧上的缓冲区");
     }
 
     /// <summary>拆箱之前的类型检查各在自己的入边上。</summary>
