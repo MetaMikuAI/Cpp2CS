@@ -27,6 +27,7 @@ internal static partial class InlineRulesChecks
         Residue_HelperCallsItself(check);
         Residue_OwnChecksLookAlike(check);
         Residue_FieldGivenToConstructor(check);
+        Residue_NarrowedByConstructor(check);
         Residue_ReadAgainAfterCheck(check);
         Residue_Terms(check);
     }
@@ -204,6 +205,20 @@ internal static partial class InlineRulesChecks
                 (create, createBody), (step, f.One(step, f.Let(1, r, f.Field(self, held)), f.Let(2, s, f.Field(r, size)), new ManagedStore(2, f.Field(self, steps), f.Int(1)), new ManagedReturn(3, s))));
             check.Equal(!between, Lab.Found(result, step) is not null, between ? "残差：构造之后又交给别的方法，字段可能换了" : "残差：字段就是刚传给构造函数的对象");
         }
+    }
+
+    /// <summary>构造函数把形参写进字段：传的实参比字段宽时，字段里是截断之后的，不是它。</summary>
+    private static void Residue_NarrowedByConstructor(Assertions check)
+    {
+        var f = new Lab();
+        var cell = f.Class("Slot");
+        var field = f.E.AddField(cell, "value", FieldAttributes.Private, f.E.Int32);
+        var create = f.E.AddMethod(cell, ".ctor", MethodAttributes.Public | MethodAttributes.RTSpecialName, f.E.Void, ("v", f.E.Int32));
+        var caller = f.Caller(f.E.Void, ("n", f.E.Int32));
+        var made = f.Local(1, Env.Ref(cell));
+        bool Known(int width) => new EntryFacts(Recovery.Inlining.Program.Compile(f.One(caller, f.Let(1, made, new NewObjectValue(Env.Ref(create), [f.Arg(0, f.E.Int32)]) { Transparent = true }), new ManagedReturn(2, null)), f.E.Types),
+            created: _ => [new(-1, Env.Ref(field), f.E.Int32, width, null) { Argument = 0 }]).At(0, 1).Known.Count == 1;
+        check.True(Known(32) && !Known(8), "残差：构造函数写进较窄字段的不是实参原来的值");
     }
 
     /// <summary>判过字段非空、又读了一次，之后有别的调用：读进局部的那一份仍非空。</summary>

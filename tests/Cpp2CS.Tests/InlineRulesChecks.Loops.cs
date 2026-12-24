@@ -21,6 +21,7 @@ internal static partial class InlineRulesChecks
         Loops_FilledByCall(check);
         Loops_Shape(check);
         Loops_Nested(check);
+        Loops_Unrolled(check);
         Loops_ObjectMadeInside(check);
         Loops_SameTurn(check);
         Loops_Found(check);
@@ -276,6 +277,26 @@ internal static partial class InlineRulesChecks
             }
             var caller = f.Caller(f.E.Void, ("n", f.E.Int32));
             check.Equal(same, Lab.Found(f.Fold(caller, Body(caller, same, true), (run, Body(run, true, false))), run) is not null, same ? "环：里外两层" : "环：里外两层，里层从外层的计数开始");
+        }
+    }
+
+    /// <summary>圈数固定的环在调用方里展开成一串调用：次数要相同；圈数多得走不完时不算相符。</summary>
+    private static void Loops_Unrolled(Assertions check)
+    {
+        foreach (var (turns, calls, expected) in new[] { (3, 3, true), (3, 2, false), (3, 4, true), (20, 17, false), (20, 16, false) })
+        {
+            var f = new Lab();
+            var hidden = f.Hidden(f.Pool, "Done", f.E.Void);
+            var run = f.Method(f.Pool, "Run", f.E.Void);
+            var caller = f.Caller(f.E.Void);
+            var i = f.Local(1, f.E.Int32);
+            var body = f.One(caller, [.. Enumerable.Range(0, calls).Select(k => f.Call((ulong)(0x10 + k), f.Look, null, null)), f.Secret(0x40, hidden, null, null), new ManagedReturn(0x41, null)]);
+            var template = f.Blocks(run, (1, [new ManagedJump(1, Lab.To(3, (i, f.Int(0))))]), (3, [new ManagedBranch(3, f.Equal(i, f.Int(turns), Cond.Slt), Lab.To(5), Lab.To(9))]),
+                (5, [f.Call(5, f.Look, null, null), new ManagedJump(6, Lab.To(3, (i, new BinaryValue(BinOp.Add, i, f.Int(1), f.E.Int32, 32))))]), (9, [f.Call(9, hidden, null, null), new ManagedReturn(10, null)]));
+            var result = f.Fold(caller, body, (run, template));
+            // 多出来的几次留在外面。
+            var left = result.Body.Blocks.SelectMany(b => b.Statements).Count(s => s is ManagedCall { Invocation.Method: var called } && called.Method == f.Look);
+            check.True(expected == (Lab.Found(result, run) is not null) && (!expected || left == calls - turns), $"环：固定 {turns} 圈，调用方展开成 {calls} 次");
         }
     }
 
