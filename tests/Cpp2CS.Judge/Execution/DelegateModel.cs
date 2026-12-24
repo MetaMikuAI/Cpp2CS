@@ -74,7 +74,7 @@ internal sealed partial class CilInterpreter
     /// </summary>
     private void EnterConstruction(CilSide side, MethodRef constructor, ulong code, StackValue[] values)
     {
-        var native = constructors!.Construct(side.World, constructor, code, [.. values.Select(v => v.Bits)]);
+        var native = constructors!.Alone(side.World, constructor, code, [.. values.Select(v => StructAbi.Bytes(v.Bits, 8))]);
         foreach (var (address, value) in native.WriteLog) side.Write(address, [value]);
         if (native.Result == "return void") return;
         if (native.Result?.StartsWith("throw ", StringComparison.Ordinal) != true) throw new Unsupported($"委托构造的结果 {native.Result}");
@@ -84,13 +84,13 @@ internal sealed partial class CilInterpreter
 
 internal sealed partial class NativeMachine
 {
-    /// <summary>单独执行一次构造函数登记的机器码。不算被测方法的覆盖；接收者处写过的内存清掉，这次执行不留下痕迹。</summary>
-    public NativeSide Construct(World world, MethodRef constructor, ulong code, ulong[] arguments)
+    /// <summary>单独执行一次方法登记的机器码。不算被测方法的覆盖；接收者处写过的内存清掉，这次执行不留下痕迹。</summary>
+    public NativeSide Alone(World world, MethodRef method, ulong code, IReadOnlyList<byte[]> arguments)
     {
         var (covered, outside, active) = (Covered.ToArray(), OutsideFrozenRuntimeFunctions.ToArray(), world.Active);
         try
         {
-            var native = Run(world, constructor, world.Index.StructAbi.Signature(constructor), [.. arguments.Select(a => StructAbi.Bytes(a, 8))], [], code);
+            var native = Run(world, method, world.Index.StructAbi.Signature(method), arguments, [], code);
             foreach (var (address, _) in native.WriteLog) platform.Write(address, [0]);
             return native;
         }

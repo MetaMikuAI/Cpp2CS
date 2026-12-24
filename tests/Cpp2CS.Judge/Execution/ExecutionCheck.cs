@@ -33,7 +33,7 @@ internal static partial class ExecutionCheck
         int ExitCode);
 
     private sealed record JudgeCase(ulong Address, string Name, MethodRef? Instance, MethodDefinition? Definition, string? NotWrittenDetail,
-        string? Assembly, uint? Token);
+        string? Assembly, uint? Token, bool Other = false);
 
     private sealed record OutputRow(ulong Address, string Name, string Text, ExecutionVerdict Verdict, string Detail, int Order);
 
@@ -100,6 +100,7 @@ internal static partial class ExecutionCheck
             {
                 interpreter.ResetCalls();
                 var item = cases[i];
+                interpreter.OtherInstance = item.Other;
                 Outcome outcome;
                 if (item.Definition is null || item.Instance is null)
                     outcome = new Outcome(ExecutionVerdict.NotWritten, 0, caseCount, 0, $"；{item.NotWrittenDetail ?? "没有方法体"}");
@@ -225,7 +226,7 @@ internal static partial class ExecutionCheck
         foreach (var item in cases)
         {
             if (item.Definition is null || item.Instance is not { } written) continue;
-            foreach (var entry in InstanceKinds.Representatives(registered[written.Method].Where(e => e.Address != item.Address), types, limit)) others.Add(item with { Address = entry.Address, Name = entry.Instance.ToString(), Instance = entry.Instance });
+            foreach (var entry in InstanceKinds.Representatives(registered[written.Method].Where(e => e.Address != item.Address), types, limit)) others.Add(item with { Address = entry.Address, Name = entry.Instance.ToString(), Instance = entry.Instance, Other = true });
         }
         return others;
     }
@@ -511,7 +512,7 @@ internal static partial class ExecutionCheck
                         Console.WriteLine($"    种子 {seed}：{string.Join(" | ", cil.Events.Select(e => e.Text))}");
                     if (difference is not null)
                     {
-                        if (interpreter.Retry(cil, eventIndex, out var exhausted)) return null;
+                        if (interpreter.Retry(cil, native, eventIndex, out var exhausted)) return null;
                         if (exhausted) return new Outcome(ExecutionVerdict.NotCheckable, 0, caseCount, 0, "；进入调用的次数或层数超过上限", "进入调用的次数或层数超过上限");
                     }
                     if (difference is not null)
@@ -558,7 +559,7 @@ internal static partial class ExecutionCheck
                         var (cil, native, difference, eventIndex, reliedOn) = Both(world, bits, values);
                         if (difference is not null)
                         {
-                            if (interpreter.Retry(cil, eventIndex, out var exhausted)) return null;
+                            if (interpreter.Retry(cil, native, eventIndex, out var exhausted)) return null;
                             if (exhausted) return new Outcome(ExecutionVerdict.NotCheckable, 0, caseCount, 0, "；进入调用的次数或层数超过上限", "进入调用的次数或层数超过上限", BaseSummary: baseSummary);
                         }
                         extraCases++;

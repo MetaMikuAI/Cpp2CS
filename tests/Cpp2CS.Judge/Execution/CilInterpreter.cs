@@ -69,6 +69,11 @@ internal sealed class CecilModel
         new(field.Resolve() is { } d && fields.TryGetValue(d, out var found) ? found : throw new Unsupported($"无法解析字段 {field}"), Type(field.DeclaringType));
 
     public bool IsPublished(MethodDefinition method) => published(method);
+
+    public bool Is(MethodDefinition definition, MethodDef method) => methods.TryGetValue(definition, out var known) && known == method;
+
+    /// <summary>产物里这个方法的定义；没有时为 null。</summary>
+    public MethodDefinition? Definition(MethodDef method) => methods.FirstOrDefault(p => p.Value == method).Key;
 }
 
 internal enum StackKind { I4, I8, F, O, Struct }
@@ -157,6 +162,8 @@ internal sealed class CilSide(World world) : Side(world)
     public List<ExpectedCall> Callees { get; } = [];
     /// <summary>按事件序号记下的调用点。Eligible：被调方发布了方法体，可以进入。</summary>
     public Dictionary<int, (CallSite Site, bool Eligible, MethodRef Callee)> CallSites { get; } = [];
+    /// <summary>其中产物里没有被调方法体的，那一次的实参。</summary>
+    public Dictionary<int, byte[][]> Unpublished { get; } = [];
     /// <summary>按契约计算过的内建：当时已经有几个事件，算的是什么（<see cref="Side.Computation"/>）。原生调用折叠的入口时靠它认出说的是同一件事。</summary>
     public List<(int Event, string Computation)> Computed { get; } = [];
     public int Steps { get; set; }
@@ -572,7 +579,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                     var instance = NotNull(Pop());
                     var target = context.Type((TypeReference)operand);
                     var actual = side.TypeOf(instance);
-                    if (!ManagedTypes.Underlying(actual).Equals(ManagedTypes.Underlying(target)))
+                    if (!Unboxes(actual, target))
                         throw new CilThrow(Types.Corlib("System.InvalidCastException"));
                     stack.Push(StackValue.I8(instance + RuntimeLayout.ObjectHeaderSize));
                     break;
@@ -583,7 +590,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                     var target = context.Type((TypeReference)operand);
                     if (target is DefinitionRef { Definition.FullName: "System.Nullable" } || SharedTypes.IsVariableSized(target)) throw new Unsupported($"unbox.any {target}");
                     var instance = NotNull(Pop());
-                    if (!ManagedTypes.Underlying(side.TypeOf(instance)).Equals(ManagedTypes.Underlying(target)))
+                    if (!Unboxes(side.TypeOf(instance), target))
                         throw new CilThrow(Types.Corlib("System.InvalidCastException"));
                     stack.Push(ReadValue(side, target, instance + RuntimeLayout.ObjectHeaderSize));
                     break;
@@ -707,7 +714,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
                     var initTarget = constrainedTo is { } direct && !ManagedTypes.IsReferenceType(direct) ? callee : target;
                     if (ClassInitialization.TriggersOnCall(initTarget, tested, index.Facts.Model.MetadataVersion))
                         side.RunClassConstructor(initTarget.DeclaringType);
-                    if (InvokeAt(side, tested.Method, instruction, target, callee, values) is { } result) stack.Push(result);
+                    if (InvokeAt(side, tested.Method, instruction, initTarget, callee, values) is { } result) stack.Push(result);
                     if (side.Exhausted) return null;
                     break;
                 }
@@ -1041,6 +1048,9 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         _ => false,
     };
 
+    /// <summary>il2cpp 的 UnBox 比的是两个类型的 element_class：枚举与底层类型相同，数组是它的元素类型，因此 T[] 也能拆成 T。</summary>
+    internal static bool Unboxes(TypeRef actual, TypeRef target) => ManagedTypes.Underlying(actual is ArrayRef array ? array.Element : actual).Equals(ManagedTypes.Underlying(target));
+
     /// <summary>
     /// 记录调用并给出返回值（被调方法不执行）。RuntimeHelpers.RunClassConstructor 按运行时语义处理（不是调用，不占调用序号）：
     /// 类尚未初始化时运行静态构造，与原生侧的类初始化守卫调用 helper 相对应。
@@ -1118,7 +1128,11 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         var bits = index.StructAbi.ObservableArguments(side, callee, arguments, rawArguments, out var argOffsets);
         var first = side.Events.Count;
         side.CommitForCall(rawArguments, bits);
-        for (var at = first; at <= side.Events.Count; at++) side.CallSites[at] = call;
+        for (var at = first; at <= side.Events.Count; at++)
+        {
+            side.CallSites[at] = call;
+            if (unpublished.Contains(call.Site)) side.Unpublished[at] = rawArguments;
+        }
         var targetAddress = index.CodeAddress(callee);
         // 调用到不返回的原生入口时，记事件后本组输入到此结束（不触发 PlannedThrow、不走外围 try/catch）。
         if (noReturn?.IsNoReturn(targetAddress) == true)

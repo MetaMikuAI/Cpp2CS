@@ -20,6 +20,10 @@ internal sealed partial class CilInterpreter
     /// <summary>有方法体可以进入、但层数已到上限的调用点：首差落在这里时说明不了恢复错了。</summary>
     private readonly HashSet<CallSite> tooDeep = [];
     private readonly Dictionary<(Instruction Instruction, MethodDef Target), MethodDefinition?> publishedCache = [];
+    /// <summary>产物里没有方法体可以进入的调用点。</summary>
+    private readonly HashSet<CallSite> unpublished = [];
+    /// <summary>执行的是写出时没有用到的实例：只有它展开的被调方，产物里不一定有方法体。</summary>
+    public bool OtherInstance { get; set; }
     public int EnteredCount => entered.Count;
     public void ResetCalls()
     {
@@ -27,20 +31,32 @@ internal sealed partial class CilInterpreter
         active.Clear();
         within.Clear();
         tooDeep.Clear();
+        unpublished.Clear();
         publishedCache.Clear();
     }
 
     // 每次重跑只加入一个未进入过、实际可进入的调用点。嵌套调用点也按定义和偏移去重。
-    public bool Retry(CilSide side, int eventIndex, out bool exhausted)
+    public bool Retry(CilSide side, NativeSide native, int eventIndex, out bool exhausted)
     {
         exhausted = false;
-        if (!side.CallSites.TryGetValue(eventIndex, out var call) || !call.Eligible || entered.Contains(call.Site) && !tooDeep.Contains(call.Site)) return false;
+        if (!side.CallSites.TryGetValue(eventIndex, out var call)) return false;
+        if (OtherInstance && side.Unpublished.TryGetValue(eventIndex, out var arguments) && Expanded(side.World, native, eventIndex, call.Callee, arguments))
+            throw new Unsupported($"原生展开了 {call.Callee.Method.Owner.FullName}.{call.Callee.Method.Name}，产物里没有它的方法体可以进入");
+        if (!call.Eligible || entered.Contains(call.Site) && !tooDeep.Contains(call.Site)) return false;
         if (entered.Count == MaxRetries || tooDeep.Contains(call.Site))
         {
             exhausted = true;
             return false;
         }
         return entered.Add(call.Site);
+    }
+
+    /// <summary>原生在这里展开了这次调用：被调方登记的机器码在同样的实参上单独执行，头一个事件就是原生在这里的事件。</summary>
+    private bool Expanded(World world, NativeSide native, int eventIndex, MethodRef callee, byte[][] arguments)
+    {
+        if (constructors is null || index.Registered(callee) is not { } code || eventIndex >= native.Events.Count) return false;
+        try { return constructors.Alone(world, callee, code, arguments).Events is [{ Text: var first }, ..] && first == native.Events[eventIndex].Text; }
+        catch (Exception e) when (e is Unsupported or InvalidDataException) { return false; }
     }
 
     // 只执行本次发布的定义体，在该调用的闭合上下文里解释 VAR/MVAR。不能用另一次恢复的实例体替换输出。
@@ -53,6 +69,8 @@ internal sealed partial class CilInterpreter
         MethodDefinition? body;
         try { body = reference.Resolve(); }
         catch (AssemblyResolutionException) { body = null; }
+        // 约束到值类型的调用直接落到它的实现上，操作数写的是接口的方法。
+        if (body is null || !model.Is(body, callee.Method)) body = model.Definition(callee.Method);
         return publishedCache[key] = body is { HasBody: true } && model.IsPublished(body) ? body : null;
     }
 
@@ -78,6 +96,7 @@ internal sealed partial class CilInterpreter
             EnterConstruction(side, callee, machineCode, values);
             return null;
         }
+        if (eligible && body is null && construction is null) unpublished.Add(site);
         if (body is null || !entered.Contains(site)) return OrdinaryCall(side, (site, body is not null || construction is not null, callee), values);
         active.Add(callee.Method);
         within.Push(callee);
@@ -106,6 +125,7 @@ internal sealed partial class CilInterpreter
                 if (next.Depth >= MaxDepth || !entered.Contains(new(next.Method.Method, instruction.Offset))
                     || instruction.Operand is not MethodReference called) continue;
                 var method = context.Method(called);
+                if (instruction.Previous is { OpCode.Code: Code.Constrained, Operand: TypeReference constrained } && method.Method.IsVirtual && context.Type(constrained) is DefinitionRef { Definition.IsValueType: true } direct) method = Slot(direct, method);
                 if (instruction.OpCode.Code == Code.Newobj && IsStringConstructor(method)) continue;
                 if (Published(instruction, method) is { } body) pending.Enqueue((body, method, next.Depth + 1));
             }

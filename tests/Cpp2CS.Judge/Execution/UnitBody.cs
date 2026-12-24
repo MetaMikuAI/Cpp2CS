@@ -134,10 +134,10 @@ internal sealed class UnitBody
 /// <summary>拿手写的方法体与映像里的机器码走一遍完整的判定。</summary>
 internal sealed class UnitJudge(NativeMachine machine, WorldIndex index)
 {
-    public ExecutionCheck.Outcome Run(UnitBody body, int cases = 32, int extra = 0, ExecutionBudget? budget = null, ulong? entry = null, bool contracts = false, int identified = 32)
+    public ExecutionCheck.Outcome Run(UnitBody body, int cases = 32, int extra = 0, ExecutionBudget? budget = null, ulong? entry = null, bool contracts = false, int identified = 32, bool other = false)
     {
         var model = body.Model();
-        var interpreter = new CilInterpreter(model, index) { ChecksContracts = contracts };
+        var interpreter = new CilInterpreter(model, index) { ChecksContracts = contracts, OtherInstance = other };
         interpreter.SetNoReturn(machine.NoReturn);
         interpreter.SetConstructorCode(machine);
         return ExecutionCheck.Check(body.Tested, body.Definition, model, interpreter, machine, index, false, cases, extra, entry, budget, identified);

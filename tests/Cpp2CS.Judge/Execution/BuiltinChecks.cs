@@ -338,6 +338,9 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
             Wrong(Equals(checks: true, other: Types.Corlib("System.Int64")), "unbox.any 值类型：装箱的类型不同要抛异常");
         }
         UnboxEnum();
+        checks.True(CilInterpreter.Unboxes(new ArrayRef(Types.Int32, 1), Types.Int32) && !CilInterpreter.Unboxes(new ArrayRef(Types.Corlib("System.Int64"), 1), Types.Int32) && !CilInterpreter.Unboxes(new ArrayRef(new ArrayRef(Types.Int32, 1), 1), Types.Int32),
+            "拆箱比的是 element_class：int[] 能拆成 int，别的数组不能");
+        ConstrainedEntry();
         if (Find("Corpus.Construction", "TaggedFrom") is { } tagged && Find("Corpus.Tagged", ".ctor") is { } create)
         {
             var box = new DefinitionRef(facts.Model.Types.Single(t => t.FullName == "Corpus.Box"), []);
@@ -352,6 +355,37 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
             Right(From(OpCodes.Unbox_Any), "unbox.any 引用类型");
             Wrong(From(OpCodes.Isinst), "unbox.any 引用类型：转换失败要抛异常");
         }
+    }
+
+    /// <summary>约束到值类型的 callvirt 直接落到它的实现上，写了方法体就能进入。</summary>
+    private void ConstrainedEntry()
+    {
+        if (Find("System.Int32", "Equals", m => m.Parameters is [{ Type: var p }] && p.Equals(Types.Object)) is not { } equals || Find("System.Int32", "Equals", m => m.Parameters is [{ Type: var p }] && p.Equals(Types.Int32)) is not { } own) return;
+        var declared = new MethodRef(facts.Model.Types.Single(t => t.FullName == "System.IEquatable`1" || t.FullName == "System.IEquatable").Methods.Single(m => m.Name == "Equals"), [Types.Int32], []);
+        UnitBody Equals(bool same) => new(equals, (b, il) =>
+        {
+            var different = il.Create(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Isinst, b.Type(Types.Int32));
+            il.Emit(OpCodes.Brfalse, different);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Unbox_Any, b.Type(Types.Int32));
+            il.Emit(OpCodes.Constrained, b.Type(Types.Int32));
+            il.Emit(OpCodes.Callvirt, b.Method(declared));
+            il.Emit(OpCodes.Ret);
+            il.Append(different);
+            il.Emit(OpCodes.Ret);
+            var body = b.Publish(b.Method(own));
+            body.Emit(OpCodes.Ldarg_0);
+            body.Emit(OpCodes.Ldind_I4);
+            body.Emit(OpCodes.Ldarg_1);
+            body.Emit(OpCodes.Ceq);
+            if (!same) { body.Emit(OpCodes.Ldc_I4_0); body.Emit(OpCodes.Ceq); }
+            body.Emit(OpCodes.Ret);
+        });
+        Right(Equals(true), "约束到值类型的调用，进入它的实现");
+        Wrong(Equals(false), "约束到值类型的调用，实现写反了");
     }
 
     /// <summary>枚举与底层类型可以互拆：装箱的是枚举，拆成 int 也取出它的值。</summary>
@@ -867,6 +901,17 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         var merged = judge.Merged(wrapper, new(inner, [], []));
         var right = merged.Run(Body(true));
         checks.True(right.Verdict == ExecutionVerdict.Verified, $"包装与里面的方法折叠在一起，进入包装的方法体，应当一致：{right.Verdict.Label()} {right.Matches}/{right.TotalCases} {right.Detail}");
+        // 按别的实例执行、产物里没有包装的方法体：包装登记的机器码单独执行，头一个事件就是原生在这里的事件，说明是展开了，不下结论。
+        var alone = judge.Run(Body(false), other: true);
+        checks.True(alone.Verdict == ExecutionVerdict.NotCheckable && judge.Run(Body(false)).Verdict == ExecutionVerdict.Mismatch, $"原生展开了没有方法体的包装，按别的实例执行时不下结论，平时不一致：{alone.Verdict.Label()} {alone.Matches}/{alone.TotalCases} {alone.Detail}");
+        var changed = judge.Run(new(attributes, (b, il) =>
+        {
+            il.Emit(OpCodes.Ldc_I4_7);
+            il.Emit(OpCodes.Conv_I);
+            il.Emit(OpCodes.Call, b.Method(wrapper));
+            il.Emit(OpCodes.Ret);
+        }), other: true);
+        checks.True(changed.Verdict == ExecutionVerdict.Mismatch, $"实参写错时头一个事件不同，仍是不一致：{changed.Verdict.Label()} {changed.Matches}/{changed.TotalCases} {changed.Detail}");
         var wrong = merged.Run(Body(false));
         checks.True(wrong.Verdict == ExecutionVerdict.Mismatch, $"包装没有方法体可以进入，返回的值不同，应当不一致：{wrong.Verdict.Label()} {wrong.Matches}/{wrong.TotalCases} {wrong.Detail}");
     }
