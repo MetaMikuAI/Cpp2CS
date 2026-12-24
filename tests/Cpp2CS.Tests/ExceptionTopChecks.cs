@@ -48,6 +48,52 @@ internal static class ExceptionTopChecks
         check.True(Promoted(counted: false) is (false, false, _), "反例：找不到长度时，上方在正常路径上写过的位置可能就是数组的元素，读取保留，那里不提升");
         check.True(Promoted(counted: true, handler: false) is (false, _, _), "反例：内容不是在异常路径上写入的，是普通数组，读取保留");
 
+        // 长度一直留在栈槽里：正常路径写 0，处理块压入异常后写 1，合流之后读出来，栈顶在长度减一的位置。返回读取换成的合流的来源，保留时为空。
+        Variable?[] Stored(bool cleared = true, Action<Block, Define>? change = null)
+        {
+            Block[] blocks = [.. Enumerable.Range(0, 3).Select(i => new Block((ulong)i * 0x40) { End = (ulong)i * 0x40 + 0x40 })];
+            blocks[1].IsLandingPad = true;
+            Store Length(ulong at, ulong value) => new(at, new FrameAddress(length), Expr.C(value, 32));
+            if (cleared) blocks[0].Statements.Add(Length(4, 0));
+            blocks[0].Statements.Add(new Branch(8, new Compare(Cond.Ne, condition, Expr.C(0, 64)), 0x40, 0x80));
+            blocks[1].Statements.AddRange([new Define(0x40, T(6), new Load(pointer, 64)), new Store(0x44, new FrameAddress(array), V(6)), Length(0x46, 1), new Jump(0x48, 0x80)]);
+            var index = new Binary(BinOp.Add, new Use(T(3), 64), Expr.C(ulong.MaxValue, 64), 64);
+            var top = new Define(0x84, T(4), new Load(new Binary(BinOp.Add, new FrameAddress(array), new Binary(BinOp.Shl, index, Expr.C(3, 64), 64), 64), 64));
+            blocks[2].Statements.AddRange([new Define(0x80, T(3), new Ir.Convert(ConvKind.SignExtend, new Load(new FrameAddress(length), 32), 64)), top, new Store(0x90, pointer, V(4)), new Return(0x9c)]);
+            change?.Invoke(blocks[2], top);
+            MachineFunction.AddEdge(blocks[0], blocks[2]);
+            MachineFunction.AddEdge(blocks[0], blocks[1]);
+            MachineFunction.AddEdge(blocks[1], blocks[2]);
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0xa0, CodeRegion.Managed, default), Blocks = [.. blocks] };
+            function.Renumber();
+            var next = 900;
+            ExceptionStackValues.TopValues(function, new CallMemoryEffects(c => new(c, [], null), abi, settled: true), () => new(Storage.Temp(next++), 1));
+            return blocks[2].Statements.OfType<Define>().Single(d => d.Target == T(4)).Value is Use chosen && blocks[2].Statements.OfType<Phi>().SingleOrDefault(p => p.Target == chosen.Variable) is { } phi ? phi.Sources : [];
+        }
+        check.True(Stored() is [{ } empty, { } thrown] && thrown == T(6) && empty != T(6), "长度留在栈槽里、几条路径各写各的：栈顶在它们合流的地方选，空栈那条取 0");
+        check.True(Stored(cleared: false) is [], "反例：有一条路径没有写过长度");
+        Store Pushed(ulong at) => new(at, new FrameAddress(array), Expr.C(7, 64));
+        check.True(Stored(change: (b, top) => b.Statements.Insert(b.Statements.IndexOf(top), Pushed(0x82))) is [], "反例：读出长度之后又写了数组，那时的栈顶不是这里的");
+        check.True(Stored(change: (b, _) => b.Statements.Insert(0, Pushed(0x7f))) is [], "反例：合流之后、读出长度之前又写了数组");
+        // 处理块压入异常，之后只有一条路径写了长度。
+        bool Partly(bool always)
+        {
+            Block[] blocks = [.. Enumerable.Range(0, 4).Select(i => new Block((ulong)i * 0x40) { End = (ulong)i * 0x40 + 0x40, IsLandingPad = i == 1 })];
+            Store Length(ulong at) => new(at, new FrameAddress(length), Expr.C(1, 32));
+            blocks[0].Statements.Add(new Jump(0, 0x40));
+            blocks[1].Statements.AddRange([new Define(0x40, T(6), new Load(pointer, 64)), new Store(0x44, new FrameAddress(array), V(6)), .. always ? new[] { Length(0x46) } : [], new Branch(0x48, new Compare(Cond.Ne, condition, Expr.C(0, 64)), 0x80, 0xc0)]);
+            blocks[2].Statements.AddRange([Length(0x80), new Jump(0x84, 0xc0)]);
+            var top = new Define(0xc4, T(4), new Load(new Binary(BinOp.Add, new FrameAddress(array), new Binary(BinOp.Shl, new Binary(BinOp.Add, V(3), Expr.C(ulong.MaxValue, 64), 64), Expr.C(3, 64), 64), 64), 64));
+            blocks[3].Statements.AddRange([new Define(0xc0, T(3), new Ir.Convert(ConvKind.SignExtend, new Load(new FrameAddress(length), 32), 64)), top, new Store(0xc8, pointer, V(4)), new Return(0xcc)]);
+            foreach (var (from, to) in new[] { (0, 1), (1, 2), (1, 3), (2, 3) }) MachineFunction.AddEdge(blocks[from], blocks[to]);
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x100, CodeRegion.Managed, default), Blocks = [.. blocks] };
+            function.Renumber();
+            var next = 900;
+            ExceptionStackValues.TopValues(function, new CallMemoryEffects(c => new(c, [], null), abi, settled: true), () => new(Storage.Temp(next++), 1));
+            return blocks[3].Statements.OfType<Define>().Single(d => d.Target == T(4)).Value is not Load;
+        }
+        check.True(Partly(always: true) && !Partly(always: false), "处理块之后长度每条路径都写过才用得上；反例：压入之后有一条路径没有写长度，它是多少说不清");
+
         // 普通数组 p[4]，元素是两个 32 位整数：下标 i 存进 p[1] 的一半，看上去像紧跟着 p[0] 的长度。两次读 p[i] 之间 p[2] 换过内容，i 是 2 或 3。
         // 三个写入的值由 stored 给出；caught 时在此之前还有一个处理块写过 p[0]；pushed 时内容都在处理块里写入。返回第二次读取是否保留。
         bool Kept(Func<Expr, Expr> stored, bool half = true, bool caught = false, bool pushed = false, Expr? replaced = null)

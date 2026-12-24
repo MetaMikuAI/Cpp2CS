@@ -317,6 +317,7 @@ internal static class ExceptionStackValues
                 var plannedPhis = new List<(Block Block, Phi Phi)>();
                 var plannedDefines = new List<(Block Block, Define Define)>();
                 var memo = new Dictionary<(Variable, int), Variable?>();
+                var chosen = new Dictionary<(Block, long, int), Variable>();
                 // 在 at 之前最近一次按 index 下标的 push 写入的值。
                 Variable? Pushed(Expr pushedIndex, Block at, int end)
                 {
@@ -403,10 +404,34 @@ internal static class ExceptionStackValues
                                 return top;
                             }
                         case Use use when definitions.TryGetValue(use.Variable, out var definition):
+                            if (Strip(definition.Value) is Load { Width: 32, Address: FrameAddress held })
+                            {
+                                // 长度读自栈槽：读取之后又写了数组时，那时的栈顶不是这里的。
+                                var home = Defining(use.Variable)!;
+                                var at = home.Statements.IndexOf(definition);
+                                return (ReferenceEquals(home, pred) ? home.Statements.Take(end).Skip(at).Any(WritesData) : WrittenBetween(home, pred, end)) ? null : Held(held.Offset, delta, home, at, depth + 1);
+                            }
                             return AtEnd(definition.Value, delta, pred, end, depth + 1);
                         default:
                             return null;
                     }
+                }
+                // 长度留在栈槽 slot 里、下标取它加 delta 时，at 的第 end 条语句之前的栈顶值。几条路径各写各的长度时，在它们合流的地方选。
+                Variable? Held(long slot, int delta, Block at, int end, int depth)
+                {
+                    if (depth > 32 || !(model!.Reach(at, end, slot, 4) is { Complete: true, Stores: { Count: > 0 } reached })) return null;
+                    if (reached is [{ Value.Width: 32 } written]) return AtEnd(written.Value, delta, at, end, depth + 1);
+                    var merge = at;
+                    for (var visited = new HashSet<Block>(); merge.Predecessors is [var only]; merge = only)
+                        if (!visited.Add(merge)) return null;
+                    if (chosen.TryGetValue((merge, slot, delta), out var known)) return known;
+                    if (merge.Predecessors.Count == 0 || WrittenBetween(merge, at, end)) return null;
+                    var top = fresh();
+                    chosen[(merge, slot, delta)] = top;
+                    var sources = merge.Predecessors.Select(p => Held(slot, delta, p, p.Statements.Count, depth + 1)).ToArray();
+                    if (sources.Any(v => v is null)) return null;
+                    plannedPhis.Add((merge, new Phi(load.Address, top, sources!)));
+                    return top;
                 }
                 Block? Defining(Variable variable) => function.Blocks.FirstOrDefault(b => b.Statements.Any(s => s is Define d && d.Target == variable || s is Phi p && p.Target == variable || s is Call c && c.Defines.Contains(variable)));
                 if (AtEnd(index, initial, block, i, 0) is not { } value) continue;
