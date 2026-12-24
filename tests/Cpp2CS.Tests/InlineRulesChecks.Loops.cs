@@ -206,34 +206,35 @@ internal static partial class InlineRulesChecks
     }
 
     /// <summary>
-    /// 环外的局部由圈里的调用经引用填写：第二圈开始时里面是上一圈的调用留下的。checkedLater：上一圈填完之后查过它的范围，但不是每条路径都查，
-    /// 第二圈开始时知道的，第三圈开始时未必成立。
+    /// Run(ref r, n) 每一圈经引用读 r，再由调用填写：第二圈开始时里面是上一圈的调用留下的。guarded：第一圈填完之后查过它的范围，
+    /// 第二圈开始时知道它不大；以后各圈有一条路径不查，第三圈开始时未必还是。
     /// </summary>
     private static void Loops_FilledByCall(Assertions check)
     {
-        foreach (var checkedLater in new[] { false, true })
+        foreach (var guarded in new[] { false, true })
         {
             var f = new Lab();
             var hidden = f.Hidden(f.Pool, "Done", f.E.Void);
             var fill = f.Method(f.Pool, "Fill", f.E.Void, ("r", new ByRefRef(f.E.Int32)));
-            var run = f.Method(f.Pool, "Run", f.E.Void, ("n", f.E.Int32));
-            ManagedBody Body(MethodDef method, bool ask, bool pending)
+            var run = f.Method(f.Pool, "Run", f.E.Void, ("r", new ByRefRef(f.E.Int32)), ("n", f.E.Int32));
+            var caller = f.Caller(f.E.Void, ("n", f.E.Int32));
+            var (i, c, p, x, y) = (f.Local(1, f.E.Int32), f.Local(2, f.E.Int32), f.Local(3, new ByRefRef(f.E.Int32)), f.Local(4, f.E.Int32), f.Local(5, f.E.Int32));
+            ManagedBody Body(MethodDef method, ManagedValue place, ManagedValue n, bool ask, bool pending)
             {
-                var (i, c, p, x, y) = (f.Local(1, f.E.Int32), f.Local(2, f.E.Int32), f.Local(3, new ByRefRef(f.E.Int32)), f.Local(4, f.E.Int32), f.Local(5, f.E.Int32));
-                var at = new IndirectValue(p, f.E.Int32, 32);
+                var at = new IndirectValue(place, f.E.Int32, 32);
                 return f.Blocks(method,
-                    (1, [f.Let(1, c, f.Int(0)), f.Let(2, p, new AddressValue(c)), new ManagedJump(3, Lab.To(3, (i, f.Int(0))))]),
-                    (3, [new ManagedBranch(3, f.Equal(i, f.Arg(0, f.E.Int32), Cond.Slt), Lab.To(5), Lab.To(9))]),
+                    (1, [.. pending ? new ManagedStatement[] { f.Let(1, p, new AddressValue(c)) } : [], new ManagedStore(2, at, f.Int(0)), new ManagedJump(3, Lab.To(3, (i, f.Int(0))))]),
+                    (3, [new ManagedBranch(3, f.Equal(i, n, Cond.Slt), Lab.To(5), Lab.To(9))]),
                     (5, [f.Let(5, x, at), new ManagedBranch(5, f.Equal(x, f.Int(5), Cond.Sgt), Lab.To(6), Lab.To(7))]),
                     (6, [.. ask ? new ManagedStatement[] { f.Call(6, f.Look, null, null) } : [], new ManagedJump(6, Lab.To(7))]),
-                    (7, [checkedLater ? new ManagedBranch(7, f.Equal(x, f.Int(0)), Lab.To(8), Lab.To(10)) : new ManagedJump(7, Lab.To(10))]),
-                    (8, [f.Call(8, fill, null, null, p), f.Let(8, y, at), new ManagedBranch(8, f.Equal(y, f.Int(5), Cond.Sgt), Lab.To(9), Lab.To(11))]),
-                    (10, [f.Call(10, fill, null, null, p), new ManagedJump(10, Lab.To(11))]),
+                    (7, [guarded ? new ManagedBranch(7, f.Equal(x, f.Int(0)), Lab.To(8), Lab.To(10)) : new ManagedJump(7, Lab.To(10))]),
+                    (8, [f.Call(8, fill, null, null, place), f.Let(8, y, at), new ManagedBranch(8, f.Equal(y, f.Int(5), Cond.Sgt), Lab.To(9), Lab.To(11))]),
+                    (10, [f.Call(10, fill, null, null, place), new ManagedJump(10, Lab.To(11))]),
                     (11, [new ManagedJump(11, Lab.To(3, (i, new BinaryValue(BinOp.Add, i, f.Int(1), f.E.Int32, 32))))]),
                     (9, [pending ? f.Secret(9, hidden, null, null) : f.Call(9, hidden, null, null), new ManagedReturn(10, null)]));
             }
-            var caller = f.Caller(f.E.Void, ("n", f.E.Int32));
-            check.True(Lab.Found(f.Fold(caller, Body(caller, false, true), (run, Body(run, true, false))), run) is null, checkedLater ? "环：环外的局部由圈里的调用填写，查过的范围只在一条路径上成立" : "环：环外的局部由圈里的调用填写，从第二圈起才不同");
+            var result = f.Fold(caller, Body(caller, p, f.Arg(0, f.E.Int32), false, true), (run, Body(run, f.Arg(0, new ByRefRef(f.E.Int32)), f.Arg(1, f.E.Int32), true, false)));
+            check.True(Lab.Found(result, run) is null, guarded ? "环：圈里的调用填写环外的局部，查过的范围只在第二圈开始时成立" : "环：圈里的调用填写环外的局部，从第二圈起才不同");
         }
     }
 
