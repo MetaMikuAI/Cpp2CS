@@ -33,11 +33,41 @@ internal sealed class JointPath
     /// <summary>新鲜局部单元的一一对应（A 侧单元根 → B 侧单元根，及其逆映射）。</summary>
     public ImmutableDictionary<Term, Term> CellMap { get; set; } = ImmutableDictionary.Create<Term, Term>(ReferenceEqualityComparer.Instance);
     public ImmutableDictionary<Term, Term> CellMapInverse { get; set; } = ImmutableDictionary.Create<Term, Term>(ReferenceEqualityComparer.Instance);
+    /// <summary>两侧一起进入过的环（各在哪一帧里），与进入时的情形。</summary>
+    public ImmutableDictionary<(int A, int B, LoopPair Pair), (Turn A, Turn B)> Turns { get; set; } = ImmutableDictionary<(int, int, LoopPair), (Turn, Turn)>.Empty;
+    /// <summary>只在一侧有的环走过的圈数。</summary>
+    public int Alone { get; set; }
     public JointPath Clone() => new()
     {
         A = A.Clone(), B = B.Clone(), Phi = Phi, Serial = Serial, Divergence = Divergence, SeenA = SeenA, SeenB = SeenB,
-        Waiting = Waiting, Mark = Mark, Since = Since, Returned = Returned, Last = Last, Blocked = Blocked, CellMap = CellMap, CellMapInverse = CellMapInverse,
+        Waiting = Waiting, Mark = Mark, Since = Since, Returned = Returned, Last = Last, Blocked = Blocked, Turns = Turns, Alone = Alone, CellMap = CellMap, CellMapInverse = CellMapInverse,
     };
+}
+
+/// <summary>两侧同时走到的一对环的头。</summary>
+internal readonly record struct LoopPair(Program A, ulong HeaderA, Program B, ulong HeaderB);
+
+/// <summary>
+/// 进入环时一侧的情形：环里没有改写的局部、已初始化的类型，和（环里不动公共存储时）存储的内容。走回来时与它相同，才是同一次进入的下一圈；
+/// 离开过这个环、改了别的局部再进来的不是。
+/// </summary>
+internal sealed record Turn(ImmutableDictionary<Variable, Term> Env, Term[] Arguments, ImmutableHashSet<DefinitionRef> Initialized, int Version, ImmutableList<(Term Location, Term Value)> Writes)
+{
+    public bool Same(Turn other, IEnumerable<Variable> kept, bool effects) => Initialized.SetEquals(other.Initialized)
+        && Arguments.Length == other.Arguments.Length && Arguments.Zip(other.Arguments).All(p => ReferenceEquals(p.First, p.Second))
+        && kept.All(v => ReferenceEquals(Env.GetValueOrDefault(v), other.Env.GetValueOrDefault(v)))
+        && (effects || Version == other.Version && Writes.Count == other.Writes.Count && Writes.Zip(other.Writes).All(p => ReferenceEquals(p.First.Location, p.Second.Location) && ReferenceEquals(p.First.Value, p.Second.Value)));
+}
+
+/// <summary>
+/// 各对环的头处，两侧的局部怎样对应：同一组的值相同。先按第一次进入时的值分组，走一圈回来不再相同的就分开，重新走，直到不变。
+/// 分组只会变细，所以会停下来；停下来时每一圈开始与结束都满足同一个对应，对任意圈数成立。
+/// </summary>
+internal sealed class LoopPlan
+{
+    public Dictionary<LoopPair, Dictionary<(bool A, Variable Local), int>> Groups { get; } = [];
+    /// <summary>上一次共同执行中分得更细了：结果建立在不成立的对应上，要重新走。</summary>
+    public bool Changed { get; set; }
 }
 
 /// <summary>一条路径的结果；Vacuous 表示路径条件在绑定下自相矛盾，这条路径不存在。</summary>
@@ -79,6 +109,8 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     public Func<Program, bool>? ReadOnly { get; init; }
     /// <summary>方法只用这个引用形参（-1 为接收者）所指的内容，不拿地址本身去比较或返回。</summary>
     public Func<Program, int, bool>? OnlyContents { get; init; }
+    /// <summary>模板或它内联的方法里有环：两侧的环一圈对一圈地比较。没有时调用方自己的环照旧直接走过。</summary>
+    public LoopPlan? Loops { get; init; }
     /// <summary>发现：模板的形参（下标 0 为 this，i + 1 为第 i 个形参）。</summary>
     public Term[]? Formals { get; init; }
     /// <summary>发现：模板没有返回值时，它做出的值（构造函数写成的新值）。</summary>
@@ -98,6 +130,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     public List<PathOutcome> Run(JointPath start, bool stopAtFailure)
     {
         entryLiterals = start.Phi.Count;
+        start.A.Looping = start.B.Looping = Loops is not null;
         var outcomes = new List<PathOutcome>();
         var stack = new Stack<JointPath>();
         stack.Push(start);
@@ -173,7 +206,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
                 // 分叉之前轨迹里已有出口时不再分叉：区域止于最早的出口，之后的分支属于续接。窗口也止于回边：再走只是续接里的循环。
                 var next = interpreter.Advance(path.B, path.Phi);
                 // 原生代码内联的事件（已证成的内联调用、透明构造）不是观察点：展开后继续推进。
-                while (next.Kind == StopKind.Event && Unfold(path, false, next.Event!)) next = interpreter.Advance(path.B, path.Phi);
+                while (next.Kind == StopKind.Event && Unfold(path, false, next.Event!) || next.Kind == StopKind.Loop && Pass(path.B)) next = interpreter.Advance(path.B, path.Phi);
                 path.Returned ??= new object();
                 var produced = a.Value ?? Produced?.Invoke(path.A);
                 if (next.Kind == StopKind.Fork)
@@ -232,6 +265,20 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
                     Resume(waiting ? path.A : path.B, (waiting ? a : b).Block);
                     continue;
                 }
+            }
+            if (a.Kind == StopKind.Loop && b.Kind == StopKind.Loop)
+            {
+                if (Meet(path, a.Block, b.Block) is { } met) return met;
+                continue;
+            }
+            if (a.Kind == StopKind.Loop || b.Kind == StopKind.Loop)
+            {
+                // 环可能在另一侧停着的调用里；不是时这个环只在一侧有，照常走。圈数不定的环这样走不完，走过几圈就不再试。
+                var ahead = a.Kind == StopKind.Loop;
+                if ((ahead ? b : a) is { Kind: StopKind.Event, Event: { } held } && TryUnfoldOne(path, !ahead, held)) continue;
+                if (++path.Alone > MaxAlone) return Failed(path, $"环 0x{(ahead ? a : b).Block:x} 只在{Side(ahead)}有");
+                Pass(ahead ? path.A : path.B);
+                continue;
             }
             switch (a.Kind, b.Kind)
             {
@@ -294,13 +341,119 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         StopKind.Throw => $"抛出 {stop.Thrown!.ExceptionType ?? "对象"}",
         StopKind.Return => "返回",
         StopKind.Soft => $"块 0x{stop.Block:x}",
+        StopKind.Loop => $"环 0x{stop.Block:x}",
         _ => stop.Kind.ToString(),
     };
 
     private static void Resume(SideState side, ulong block)
     {
         side.Resumed = block;
+        side.Stop = side.Looping && side.Top.Program.Loops?.ContainsKey(block) == true ? new Stop(StopKind.Loop) { Block = block } : null;
+    }
+
+    private const int MaxAlone = 16;
+
+    private static bool Pass(SideState side)
+    {
         side.Stop = null;
+        return true;
+    }
+
+    // ---- 环 ----
+
+    /// <summary>
+    /// 两侧都到了环的头。第一次到：公共存储相同，之后按任意一圈来走——环里改写过的局部换成未知量，同一组的是同一个；环里动过公共存储时开始新的堆版本。
+    /// 又走回来：公共存储仍相同、同一组的局部仍相同，下一圈与已经走过的这一圈情形一样，这条路径到此为止。
+    /// 圈里的事件、写入、抛出和离开环的条件都照常逐个比较，两侧转的圈数因此相同，一侧不停时另一侧也不停。
+    /// </summary>
+    private PathOutcome? Meet(JointPath path, ulong atA, ulong atB)
+    {
+        var (frameA, frameB) = (path.A.Top, path.B.Top);
+        var pair = new LoopPair(frameA.Program, atA, frameB.Program, atB);
+        var (loopA, loopB) = (frameA.Program.Loops![atA], frameB.Program.Loops![atB]);
+        interpreter.Publish(path.A);
+        interpreter.Publish(path.B);
+        if (SameHeap(path, false) is { } heap) return Failed(path, $"环 0x{atA:x} 与 0x{atB:x}：{heap}");
+        if (Carried(frameA.Program, loopA) || Carried(frameB.Program, loopB)) return Failed(path, $"环 0x{atA:x} 与 0x{atB:x}：每一圈改写的结构体局部带到下一圈");
+        var locals = Items(path, frameA, loopA, true).Concat(Items(path, frameB, loopB, false)).ToList();
+        if (locals.Any(l => l.Value is null)) return Failed(path, $"环 0x{atA:x} 与 0x{atB:x}：局部没有值");
+        var known = Loops!.Groups.TryGetValue(pair, out var groups);
+        if (!known) Loops.Groups[pair] = groups = Pair(path, locals);
+        // 同一组里值不再相同的分开。
+        var split = locals.GroupBy(l => groups!.GetValueOrDefault((l.A, l.Local.Variable), -1)).Where(g => g.Key >= 0)
+            .SelectMany(g => g.GroupBy(l => l.Value, ReferenceEqualityComparer.Instance).Skip(1)).ToArray();
+        if (split.Length > 0)
+        {
+            foreach (var part in split)
+            {
+                var id = groups!.Values.DefaultIfEmpty(0).Max() + 1;
+                foreach (var l in part) groups[(l.A, l.Local.Variable)] = id;
+            }
+            Loops.Changed = true;
+            return Failed(path, $"环 0x{atA:x} 与 0x{atB:x}：局部的对应变了");
+        }
+        // 类初始化只做一次：这一圈里新做过时，之后各圈的情形不同，再走一遍。
+        var effects = loopA.Effects || loopB.Effects;
+        var (turn, key) = ((A: State(path.A), B: State(path.B)), (frameA.Id, frameB.Id, pair));
+        if (path.Turns.TryGetValue(key, out var turned) && turned.A.Same(turn.A, Steady(frameA, loopA), effects) && turned.B.Same(turn.B, Steady(frameB, loopB), effects)) return new(path, null, true);
+        path.Turns = path.Turns.SetItem(key, turn);
+        var serial = ++path.Serial;
+        foreach (var l in locals)
+        {
+            var frame = l.A ? frameA : frameB;
+            var value = interpreter.Turn(l.Local, serial, groups![(l.A, l.Local.Variable)]);
+            value.Hint ??= l.Local.Type;
+            frame.Env = frame.Env.SetItem(l.Local.Variable, value);
+        }
+        if (effects)
+        {
+            interpreter.Barrier(path.A);
+            interpreter.Barrier(path.B);
+        }
+        path.A.Events++;
+        path.B.Events++;
+        path.SeenA = path.SeenB = ImmutableDictionary<ulong, SideState>.Empty;
+        Pass(path.A);
+        Pass(path.B);
+        return null;
+    }
+
+    private static bool Carried(Program program, Program.Loop loop) => loop.Arguments || loop.Cells.Overlaps(program.LiveIn(loop.Header));
+
+    private static Turn State(SideState side) => new(side.Top.Env, side.Top.Arguments, side.Initialized, side.Version, side.Writes);
+
+    private static IEnumerable<Variable> Steady(Frame frame, Program.Loop loop) => frame.Program.LiveIn(loop.Header).Where(v => !loop.Modified.Contains(v));
+
+    /// <summary>环里改写过、在头处还要用的局部与它此刻的值（代入绑定与路径条件，A 侧换成 B 侧的单元）。</summary>
+    private IEnumerable<(bool A, LocalValue Local, Term? Value)> Items(JointPath path, Frame frame, Program.Loop loop, bool a) =>
+        loop.Modified.Intersect(frame.Program.LiveIn(loop.Header)).Select(v => frame.Program.LocalOf(v)!).OrderBy(l => l.Variable.ToString(), StringComparer.Ordinal).Select(l =>
+        {
+            var value = frame.Env.GetValueOrDefault(l.Variable) ?? (frame.Id == 0 ? (a ? path.A : path.B).Entry?.Invoke(l) : null);
+            return (a, l, value is null ? null : (Term?)Solver.Fold(path.Phi, a ? MapCells(Terms, path.CellMap, value) : value));
+        });
+
+    /// <summary>
+    /// 第一次进入时的分组：值相同、同宽的在一组。发现时模板的初值可能是还没有绑定的形参，与调用方还没有对应的第一个局部对齐；
+    /// 只是一次选择，复核再确认。
+    /// </summary>
+    private Dictionary<(bool A, Variable Local), int> Pair(JointPath path, List<(bool A, LocalValue Local, Term? Value)> locals)
+    {
+        if (mode == JointMode.Discovery)
+            for (var i = 0; i < locals.Count; i++)
+            {
+                if (!locals[i].A || !locals[i].Value!.HasFormal) continue;
+                var trial = new Dictionary<Term, Term>(ReferenceEqualityComparer.Instance);
+                var other = locals.FirstOrDefault(l => !l.A && l.Local.Type.Equals(locals[i].Local.Type) && !locals.Any(o => o.A && ReferenceEquals(o.Value, l.Value))
+                    && Solver.MatchUnder(path.Phi, locals[i].Value!, l.Value!, trial));
+                if (other.Local is null) continue;
+                Solver.Bind(trial);
+                for (var j = 0; j < locals.Count; j++) locals[j] = locals[j] with { Value = Solver.Fold(path.Phi, locals[j].Value!) };
+            }
+        var groups = new Dictionary<(bool, Variable), int>();
+        var ids = new Dictionary<(Term, int), int>();
+        foreach (var (a, local, value) in locals)
+            groups[(a, local.Variable)] = ids.TryGetValue((value!, local.Width), out var id) ? id : ids[(value!, local.Width)] = ids.Count;
+        return groups;
     }
 
     private void Fork(JointPath path, Term[] alternatives, Stack<JointPath> stack, bool a)
@@ -563,10 +716,12 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         if (evt.Kind == EventKind.Call && evt.Identity is MethodRef method)
         {
             if (method.Method.IsAbstract || evt.Virtual && method.Method.IsOverridable && !ExactReceiver(side, evt.Receiver)) return null;
-            return templates(method);
+            return Usable(templates(method));
         }
-        if (evt.Kind == EventKind.Construct && evt.Identity is MethodRef constructor) return templates(constructor);
+        if (evt.Kind == EventKind.Construct && evt.Identity is MethodRef constructor) return Usable(templates(constructor));
         return null;
+
+        Program? Usable(Program? template) => template is { Cyclic: true } && Loops is null ? null : template;
     }
 
     /// <summary>接收者是本路径上分配的对象：运行时类型就是分配的类型，虚调用在静态上唯一。</summary>

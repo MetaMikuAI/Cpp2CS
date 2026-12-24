@@ -60,12 +60,71 @@ internal sealed class Program
         events = (opened.Count, 1);
         var bound = Units.SelectMany(u => u.Ops).Where(o => o is CallOp or ValueEventOp)
             .Sum(o => Callee(o) is var (method, inlined) && (inlined || opened.Contains(method)) && templates(method) is { } inner ? Math.Max(1, inner.EventBound(templates, opened)) : 1);
-        events = (opened.Count, bound);
+        if (Cyclic) bound = Unbounded;
+        events = (opened.Count, bound = Math.Min(bound, Unbounded));
         return bound;
     }
 
     private (int Version, int Bound)? events;
+    /// <summary>有环的方法体没有事件数的上限。</summary>
+    private const int Unbounded = 1 << 20;
     public required IReadOnlyDictionary<ulong, ManagedBlock> Blocks { get; init; }
+
+    /// <summary>
+    /// 自然环：从 Header 进入，走回 Header 的边都由 Header 支配。Modified 是环里赋值的局部，Cells 是环里改写或交出地址的存储单元；
+    /// Effects：环里有事件，或写局部以外的存储。Arguments：环里给形参赋值。
+    /// </summary>
+    internal sealed record Loop(ulong Header, IReadOnlySet<ulong> Blocks, IReadOnlySet<Variable> Modified, IReadOnlySet<Variable> Cells, bool Effects, bool Arguments);
+
+    private (IReadOnlyDictionary<ulong, Loop>? Found, bool Known) loops;
+
+    /// <summary>各个环，按头所在的块；同一个头的合成一个。控制流不可约时为 null。</summary>
+    public IReadOnlyDictionary<ulong, Loop>? Loops => (loops = loops.Known ? loops : (FindLoops(), true)).Found;
+    public bool Cyclic => Loops is not { Count: 0 };
+
+    private IReadOnlyDictionary<ulong, Loop>? FindLoops()
+    {
+        var idom = Dominators(Entry);
+        bool Dominates(ulong a, ulong b)
+        {
+            for (; ; b = idom[b])
+            {
+                if (a == b) return true;
+                if (!idom.ContainsKey(b) || idom[b] == b) return false;
+            }
+        }
+        IEnumerable<ulong> Next(ulong block) => Blocks[block].Statements.SelectMany(ManagedValues.Edges).Select(e => e.Target).Where(Blocks.ContainsKey).Distinct();
+        var back = idom.Keys.SelectMany(b => Next(b).Where(t => Dominates(t, b)).Select(t => (From: b, To: t))).ToHashSet();
+        // 去掉回边之后仍有环：有环能从两处进入。
+        var waiting = idom.Keys.ToDictionary(b => b, b => Predecessors(b).Count(p => idom.ContainsKey(p) && !back.Contains((p, b))));
+        var ready = new Queue<ulong>(waiting.Where(w => w.Value == 0).Select(w => w.Key));
+        var ordered = 0;
+        while (ready.TryDequeue(out var block))
+        {
+            ordered++;
+            foreach (var next in Next(block))
+                if (!back.Contains((block, next)) && --waiting[next] == 0) ready.Enqueue(next);
+        }
+        if (ordered < idom.Count) return null;
+        var found = new Dictionary<ulong, Loop>();
+        foreach (var group in back.GroupBy(e => e.To))
+        {
+            var inside = new HashSet<ulong> { group.Key };
+            var stack = new Stack<ulong>(group.Select(e => e.From));
+            while (stack.TryPop(out var block))
+                if (inside.Add(block)) foreach (var p in Predecessors(block)) if (idom.ContainsKey(p)) stack.Push(p);
+            var statements = inside.SelectMany(b => Blocks[b].Statements).ToArray();
+            var copied = statements.SelectMany(ManagedValues.Edges).Where(e => inside.Contains(e.Target)).SelectMany(e => e.Copies).Select(c => c.Target.Variable);
+            var ops = Units.Where(u => inside.Contains(u.Source)).SelectMany(u => u.Ops).ToArray();
+            var modified = statements.SelectMany(Definitions).Concat(copied).ToHashSet();
+            var cells = ops.Select(o => o switch { StoreOp { Place: { Root: RootKind.Cell, Local: { } stored } } => stored, AddressOp { Place: { Root: RootKind.Cell, Local: { } taken } } => taken, _ => null })
+                .OfType<LocalValue>().Select(l => l.Variable).Concat(modified.Where(Cells.Contains)).ToHashSet();
+            found[group.Key] = new(group.Key, inside, modified.Where(v => !Cells.Contains(v)).ToHashSet(), cells,
+                ops.Any(o => o is CallOp or ValueEventOp or UnsupportedOp or StoreOp { Place.Root: not RootKind.Cell } or LoadOp { Place.Root: RootKind.Static }),
+                statements.Any(s => s is ManagedStore { Target: ArgumentValue }));
+        }
+        return found;
+    }
 
     private const int MaxReturnPaths = 1024;
     private int? returnPaths;
@@ -75,6 +134,7 @@ internal sealed class Program
 
     private int CountReturnPaths()
     {
+        if (Cyclic) return MaxReturnPaths;
         var counts = new Dictionary<ulong, int>();
         var stack = new Stack<ulong>([Entry]);
         while (stack.TryPeek(out var block))

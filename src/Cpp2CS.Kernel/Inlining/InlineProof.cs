@@ -82,6 +82,39 @@ internal sealed class InlineProof
         return null;
     }
 
+    private readonly Dictionary<MethodRef, Program?> looping = [];
+
+    /// <summary>
+    /// 有环的模板：两侧的环一圈对一圈地比较（<see cref="LoopPlan"/>）。单独执行模板得到的摘要（访问器、只读、返回之后的事实）对它没有意义，
+    /// 所以与 <see cref="Template"/> 分开，只用在区域的证明里。
+    /// </summary>
+    private Program? Looping(MethodRef method)
+    {
+        if (Template(method) is not null || method.Method == caller.Method) return null;
+        if (looping.TryGetValue(method, out var known)) return known;
+        var source = replaced?.GetValueOrDefault(method) is { } replacement ? replacement.Published : summaries(method)?.Body;
+        return looping[method] = source is { Regions.Count: 0 } body && body.Blocks.Sum(b => b.Statements.Count) <= MaxLooping
+            && Program.Compile(body, types) is { Loops.Count: > 0 } program ? program : null;
+    }
+
+    private const int MaxLooping = 160;
+
+    private Program? Any(MethodRef method) => Template(method) ?? Looping(method);
+
+    /// <summary>模板自己或它内联的方法里有环。</summary>
+    private bool Loops(Program template)
+    {
+        var seen = new HashSet<Program>(ReferenceEqualityComparer.Instance) { template };
+        var pending = new Stack<Program>([template]);
+        while (pending.TryPop(out var program))
+        {
+            if (program.Cyclic) return true;
+            foreach (var (method, inlined) in program.Callees)
+                if ((inlined || opened.Contains(method)) && Any(method) is { } inner && seen.Add(inner)) pending.Push(inner);
+        }
+        return false;
+    }
+
     private static bool Acyclic(ManagedBody body)
     {
         var blocks = body.Blocks.ToDictionary(b => b.Address);
@@ -104,7 +137,7 @@ internal sealed class InlineProof
     /// <summary>
     /// 模板里有没有要找的成员：看模板自己，以及它调用的、调用方访问不到的方法——那次调用在模板里已经折回，或者单独编译时没有内联，
     /// 不可访问的成员要到被调的方法里看。被调的方法访问得到时不再往里看：它自己就是候选，不需要更外层的。
-    /// 没有内联的调用只看一层，并且被调的方法要访问得到这个成员：每看一个方法都要先恢复它，沿着真实调用一直看下去会牵出大半个程序。
+    /// 没有内联的调用只看一层，被调的方法没有环，并且要访问得到这个成员：每看一个方法都要先恢复它，沿着真实调用一直看下去会牵出大半个程序。
     /// </summary>
     private bool Within(Program template, Func<MethodRef, bool> reaches, Func<Program, bool> found)
     {
@@ -119,7 +152,7 @@ internal sealed class InlineProof
                 return true;
             }
             foreach (var (method, inlined) in program.Callees)
-                if (Hidden(method) && (inlined || through is null && evidence.Opens(method) && reaches(method)) && Template(method) is { } inner && seen.Add(inner)) pending.Enqueue((inner, inlined ? through : method));
+                if (Hidden(method) && (inlined || through is null && evidence.Opens(method) && reaches(method)) && (inlined ? Any(method) : Template(method)) is { } inner && seen.Add(inner)) pending.Enqueue((inner, inlined ? through : method));
         }
         return false;
     }
@@ -140,7 +173,7 @@ internal sealed class InlineProof
 
     private LocalValue NewLocal(TypeRef type) => new(new Variable(Storage.Temp(1000 + nextLocal++), 1), type, types.ValueWidth(type));
 
-    private RegionProver Prover() => new(types, evidence, Template, NewLocal, Accessor) { Openable = Openable, ValueConstruction = ProveValueConstruction, ReadOnly = semantic.IsReadOnly, OnlyContents = semantic.UsesOnlyContents, Opened = opened };
+    private RegionProver Prover() => new(types, evidence, Any, NewLocal, Accessor) { Openable = Openable, ValueConstruction = ProveValueConstruction, ReadOnly = semantic.IsReadOnly, OnlyContents = semantic.UsesOnlyContents, Opened = opened };
 
     // ---- 预算 ----
 
@@ -547,6 +580,27 @@ internal sealed class InlineProof
     }
 
     /// <summary>
+    /// 有环的模板的起点：锚点与支配它的各处，从近到远。锚点可能就在环里，起点在环之前；两侧的环能不能对应由共同执行判断。
+    /// </summary>
+    private static List<(ulong Block, int Index, int Covered)> LoopStarts(Program program, ulong block, int index, Func<ManagedStatement, bool> possible)
+    {
+        var starts = new List<(ulong, int, int)>();
+        var holding = Holding(program.Body);
+        var covered = 0;
+        for (var (current, last) = ((ulong?)block, index); current is { } at && starts.Count < 48; current = program.Dominator(at), last = current is { } next ? program.Blocks[next].Statements.Count - 1 : 0)
+        {
+            for (var i = last; i >= 0; i--)
+            {
+                var statement = program.Blocks[at].Statements[i];
+                if ((at, i) != (block, index) && !possible(statement)) return starts;
+                if (HasPending(statement) || Program.Uses(statement).Any(holding.Contains)) covered++;
+                starts.Add((at, i, covered));
+            }
+        }
+        return starts;
+    }
+
+    /// <summary>
     /// 合流块与它的直接支配者之间：返回支配者、各路径中最少跨过的事件数（含模板不可能做的调用的块不可走）、中间含待证访问或其读入值使用的语句数。
     /// 中间有环（区域里不能有调用方自己的循环）、合流块也可从支配者以外进入、或每条路径都跨过模板不可能做的调用时为 null。
     /// </summary>
@@ -657,10 +711,11 @@ internal sealed class InlineProof
         var prover = Prover();
         var reasons = new List<(string Reason, int Progress)>();
         (ManagedBody Body, (int, int, int) Key, string Form, MethodRef Method, ulong At)? best = null;
-        var candidates = anchor.Call is { } pendingCall
-            ? CallCandidates(pendingCall.Invocation.Method, pendingCall.Invocation.Receiver?.Type)
-            : createdAccess is not null ? CreatedCandidates(createdAccess).ToArray()
-            : composedAccess is not null ? ComposedCandidates(composedAccess) : Candidates(field!, receiver!);
+        IReadOnlyList<(MethodRef Method, Program Template)> Found(bool loops) => anchor.Call is { } pendingCall
+            ? CallCandidates(pendingCall.Invocation.Method, pendingCall.Invocation.Receiver?.Type, loops)
+            : createdAccess is not null ? CreatedCandidates(createdAccess, loops).ToArray()
+            : composedAccess is not null ? ComposedCandidates(composedAccess, loops) : Candidates(field!, receiver!, loops);
+        var candidates = Found(false);
         // 首字符的地址接着交给一次调用：接字符串、转给它的重载（RawText(string) 之于 RawText(char*, char*)）也可能是原来写的那个，先试。
         var taken = field?.DeclaringType.Equals(types.String) == true
             ? program.Blocks[anchor.Block].Statements.Skip(anchor.Index).OfType<ManagedCall>().FirstOrDefault(c => !c.Inlined)?.Invocation : null;
@@ -691,7 +746,13 @@ internal sealed class InlineProof
                 if (!candidates.Any(c => c.Method.Equals(witness.Method))) yield return witness;
             }
         }
-        foreach (var (method, template, exact) in candidates.Select(c => (c.Method, c.Template, false)).Concat(Witnessed().Select(c => (c.Method, c.Template, true))))
+        // 有环的模板排在没有环的之后：已有减少待证访问的替换时不再试。
+        IEnumerable<(MethodRef Method, Program Template)> Looped()
+        {
+            if (best is { } found && found.Key.Item1 < before.Pending) yield break;
+            foreach (var candidate in Found(true)) yield return candidate;
+        }
+        foreach (var (method, template, exact) in candidates.Select(c => (c.Method, c.Template, false)).Concat(Looped().Select(c => (c.Method, c.Template, false))).Concat(Witnessed().Select(c => (c.Method, c.Template, true))))
         {
             if (Spent || !exact && spent >= share) { reasons.Add((Exhausted, int.MaxValue)); if (Spent) break; continue; }
             var used = spent;
@@ -725,11 +786,12 @@ internal sealed class InlineProof
             var needed = new HashSet<Variable>();
             var (starts, impossible, uninitialized) = (0, 0, 0);
             var initializes = evidence.Initializes(method);
-            var calls = template.Reach(Template, opened);
+            var calls = template.Reach(Any, opened);
             var kept = anchor.Call?.Invocation.Method is { } target && !calls.Any(c => SameMethod(c, target)) && Swallows(template, target) ? target : null;
             if (kept is not null) calls = [.. calls, kept];
-            var silent = template.Silent(Template, opened);
-            foreach (var (block, index, covered) in Starts(program, anchor.Block, anchor.Index, template.EventBound(Template, opened), s => Possible(s, calls)))
+            var silent = template.Silent(Any, opened);
+            var loops = Loops(template);
+            foreach (var (block, index, covered) in loops ? LoopStarts(program, anchor.Block, anchor.Index, s => Possible(s, calls)) : Starts(program, anchor.Block, anchor.Index, template.EventBound(Any, opened), s => Possible(s, calls)))
             {
                 starts++;
                 // 已有成立的区域时，更远的起点只有多含待证访问、或能包括模板在起点之前做过的判断，才可能更优。
@@ -750,7 +812,7 @@ internal sealed class InlineProof
                     InlineTrace.Write($"  事实 0x{block:x}:{index}（迭代 {facts.Visits}/{program.Blocks.Count} 块） 局部 {string.Join("，", at.Vars.Select(v => $"{v.Key}={v.Value}"))} 存储 {string.Join("，", at.Known.Select(k => $"{k.Key}={k.Value}"))}");
                 }
                 var started = System.Diagnostics.Stopwatch.GetTimestamp();
-                var outcome = Prove(prover, program, facts, block, index, new Candidate(method, template, ReplacementKind.Call) { Exact = exact, Kept = kept }, Covers, Gains);
+                var outcome = Prove(prover, program, facts, block, index, new Candidate(method, template, ReplacementKind.Call) { Exact = exact, Kept = kept, Loops = loops }, Covers, Gains);
                 (ManagedBody Body, (int, int, int) Key)? gained = null;
                 var typed = outcome.Body is { } replaced ? ReturnedLocals.Widen(replaced, method, types) : null;
                 if (outcome.Body is not null && typed is null)
@@ -844,34 +906,35 @@ internal sealed class InlineProof
         statement is not ManagedCall { Inlined: false } call || Program.InitializesClass(call.Invocation) || call.Invocation.Virtual && call.Invocation.Method.Method.IsOverridable
         || calls.Any(m => m.Equals(call.Invocation.Method) || Joint.SharedCode(m, call.Invocation.Method)) || MathFunctions.Operation(call.Invocation.Method) is not null;
 
-    private readonly Dictionary<(FieldRef, TypeRef?), IReadOnlyList<(MethodRef, Program)>> candidates = [];
+    private readonly Dictionary<(FieldRef, TypeRef?, bool), IReadOnlyList<(MethodRef, Program)>> candidates = [];
 
     /// <summary>
     /// 访问该字段的候选模板：共同候选（<see cref="InlineEvidence.Candidates"/>）中方法体提到该字段的非泛型方法；
     /// 值类型的字段另加该类型带参数的构造函数（x = new T(...) 是对 x 的实例调用）。先试含写入的、再按方法体从小到大。
     /// </summary>
-    private IReadOnlyList<(MethodRef Method, Program Template)> Candidates(FieldRef field, TypeRef? receiver)
+    /// <param name="loops">只要有环的模板（<see cref="Looping"/>）；否则只要没有环的。</param>
+    private IReadOnlyList<(MethodRef Method, Program Template)> Candidates(FieldRef field, TypeRef? receiver, bool loops = false)
     {
-        if (candidates.TryGetValue((field, receiver), out var known)) return known;
+        if (candidates.TryGetValue((field, receiver, loops), out var known)) return known;
         var extra = evidence.FieldReferrers(field, receiver, out var clipped);
-        if (clipped > 0)
+        if (clipped > 0 && !loops)
             rules.Add(new(ProofRule, 0, Cpp2CS.Diagnostics.RewriteStatus.Blocked, "candidates-cap",
                 $"字段 {field.Field.Owner.FullName}.{field.Field.Name} 的反向候选超过上限 {MemberReferrers.MaxPerMember}，截断 {clipped} 个", null));
         var methods = evidence.Candidates(field, receiver).Where(m => m.MethodArguments.Count == 0 || m.IsClosed);
         if (field.DeclaringType is DefinitionRef owner && types.Kind(owner) == TypeKind.Struct && !field.Field.IsStatic)
             methods = methods.Concat(owner.Definition.Methods.Where(m => m.Name == ".ctor" && m.GenericParameters.Count == 0 && m.Parameters.Count > 0)
                 .Select(m => new MethodRef(m, owner.Arguments, [])));
-        return candidates[(field, receiver)] = Touching(methods, field, receiver);
+        return candidates[(field, receiver, loops)] = Touching(methods, field, receiver, loops);
     }
 
     /// <summary>可访问、方法体提到该字段的方法，先含写入的、再按方法体从小到大。</summary>
-    private IReadOnlyList<(MethodRef Method, Program Template)> Touching(IEnumerable<MethodRef> methods, FieldRef field, TypeRef? receiver)
+    private IReadOnlyList<(MethodRef Method, Program Template)> Touching(IEnumerable<MethodRef> methods, FieldRef field, TypeRef? receiver, bool loops = false)
     {
         var found = new List<(MethodRef, Program)>();
         foreach (var method in methods)
         {
             if (method.Method.Name != ".ctor" && !ManagedAccess.Method(types, caller.Method.Owner, method, method.Method.IsStatic ? null : receiver)) continue;
-            if (Template(method) is not { } template) continue;
+            if ((loops ? Looping(method) : Template(method)) is not { } template) continue;
             var touches = Within(template, m => ManagedAccess.Field(types, m, field, null), p => p.Body.Blocks.SelectMany(b => b.Statements).SelectMany(s => ManagedValues.Of(s).Concat(ManagedValues.CopiedValues(s)))
                 .SelectMany(ManagedValues.Walk).Any(v => FieldAccessor.FieldOf(v) is { } f && f.Field == field.Field));
             if (touches) found.Add((method, template));
@@ -882,11 +945,11 @@ internal sealed class InlineProof
             .ThenBy(f => $"{f.Item1.Method.Owner.FullName}.{f.Item1.Method.Name}", StringComparer.Ordinal).ToArray();
     }
 
-    private readonly Dictionary<(TypeRef, string), IReadOnlyList<(MethodRef Method, Program Template)>> composedCandidates = [];
+    private readonly Dictionary<(TypeRef, string, bool), IReadOnlyList<(MethodRef Method, Program Template)>> composedCandidates = [];
 
     /// <summary>结构体值的候选：声明类型上返回同一结构体的静态方法与带参数的构造函数，模板访问该值的某个叶子字段。</summary>
-    private IReadOnlyList<(MethodRef Method, Program Template)> ComposedCandidates(ComposedValue composed) =>
-        ComposedCandidates(composed.StructType, composed.Leaves.SelectMany(l => l.Path).Select(f => f.Field).ToHashSet());
+    private IReadOnlyList<(MethodRef Method, Program Template)> ComposedCandidates(ComposedValue composed, bool loops = false) =>
+        ComposedCandidates(composed.StructType, composed.Leaves.SelectMany(l => l.Path).Select(f => f.Field).ToHashSet(), loops);
 
     /// <summary>调用方访问得到、由别的方法启动的状态机：待证的只有新建这一处。</summary>
     private bool Nearby(NewObjectValue created) => ManagedAccess.Method(types, caller.Method.Owner, created.Constructor, null)
@@ -896,21 +959,21 @@ internal sealed class InlineProof
     /// 不可访问的构造：包装它的方法；构造的是值类型时，还有别的构造函数与工厂方法。只写字段的构造在原生代码里只剩拼出来的值，
     /// 写成哪个构造函数是由值反推的，源码调用的往往是带检查的那一个。
     /// </summary>
-    private IEnumerable<(MethodRef Method, Program Template)> CreatedCandidates(NewObjectValue created)
+    private IEnumerable<(MethodRef Method, Program Template)> CreatedCandidates(NewObjectValue created, bool loops = false)
     {
         // 启动方法写在状态机的名字里，不必恢复整个类来找。
-        if (Nearby(created)) return Wrapping(Cpp2CS.Recovery.Control.IteratorForms.Starters(created.Type), created.Constructor, null);
-        var wrapping = CallCandidates(created.Constructor, null);
+        if (Nearby(created)) return Wrapping(Cpp2CS.Recovery.Control.IteratorForms.Starters(created.Type), created.Constructor, null, loops);
+        var wrapping = CallCandidates(created.Constructor, null, loops);
         if (created.Type is not DefinitionRef { Definition.IsValueType: true } structure) return wrapping;
         // 类型转换运算符与工厂方法常常只是包着构造函数，两者都成立时取构造函数。
-        return wrapping.Concat(ComposedCandidates(structure, structure.Definition.Fields.Where(f => !f.IsStatic).ToHashSet())).DistinctBy(c => c.Method)
+        return wrapping.Concat(ComposedCandidates(structure, structure.Definition.Fields.Where(f => !f.IsStatic).ToHashSet(), loops)).DistinctBy(c => c.Method)
             .OrderBy(c => c.Method.Method.Name == ".ctor" ? 0 : 1);
     }
 
-    private IReadOnlyList<(MethodRef Method, Program Template)> ComposedCandidates(TypeRef type, HashSet<FieldDef> fields)
+    private IReadOnlyList<(MethodRef Method, Program Template)> ComposedCandidates(TypeRef type, HashSet<FieldDef> fields, bool loops = false)
     {
         if (type is not DefinitionRef structure) return [];
-        var key = (type, string.Join(",", fields.Select(f => f.Index).OrderBy(i => i)));
+        var key = (type, string.Join(",", fields.Select(f => f.Index).OrderBy(i => i)), loops);
         if (composedCandidates.TryGetValue(key, out var known)) return known;
         var found = new List<(MethodRef, Program)>();
         foreach (var definition in structure.Definition.Methods)
@@ -921,7 +984,7 @@ internal sealed class InlineProof
             var produces = definition.Name == ".ctor" ? definition.Parameters.Count > 0
                 : definition.IsStatic && structure.Definition != caller.Method.Owner && method.Concrete(definition.ReturnType).Equals(structure);
             if (!produces || method.Method == caller.Method) continue;
-            if (Template(method) is not { } template) continue;
+            if ((loops ? Looping(method) : Template(method)) is not { } template) continue;
             var touches = template.Body.Blocks.SelectMany(b => b.Statements)
                 .SelectMany(s => ManagedValues.Of(s).Concat(ManagedValues.CopiedValues(s)).SelectMany(ManagedValues.Walk))
                 .Any(v => FieldAccessor.FieldOf(v) is { } f ? fields.Contains(f.Field)
@@ -934,21 +997,21 @@ internal sealed class InlineProof
         return composedCandidates[key] = sorted;
     }
 
-    private readonly Dictionary<(MethodRef, TypeRef?), IReadOnlyList<(MethodRef Method, Program Template)>> callCandidates = [];
+    private readonly Dictionary<(MethodRef, TypeRef?, bool), IReadOnlyList<(MethodRef Method, Program Template)>> callCandidates = [];
 
     /// <summary>包装待证调用的可访问候选：模板存在且方法体里调用目标方法的候选，按方法体大小排序。</summary>
-    private IReadOnlyList<(MethodRef Method, Program Template)> CallCandidates(MethodRef target, TypeRef? receiver)
+    private IReadOnlyList<(MethodRef Method, Program Template)> CallCandidates(MethodRef target, TypeRef? receiver, bool loops = false)
     {
-        if (callCandidates.TryGetValue((target, receiver), out var known)) return known;
+        if (callCandidates.TryGetValue((target, receiver, loops), out var known)) return known;
         var list = evidence.CallCandidates(target, receiver, out var clipped);
-        if (clipped > 0)
+        if (clipped > 0 && !loops)
             rules.Add(new(ProofRule, 0, Cpp2CS.Diagnostics.RewriteStatus.Blocked, "candidates-cap",
                 $"方法 {target.Method.Owner.FullName}.{target.Method.Name} 的反向候选超过上限 {MemberReferrers.MaxPerMember}，截断 {clipped} 个", null));
-        return callCandidates[(target, receiver)] = Wrapping(list, target, receiver);
+        return callCandidates[(target, receiver, loops)] = Wrapping(list, target, receiver, loops);
     }
 
     /// <summary>可访问、方法体里调用目标方法（直接、经它自己内联的方法，或已经把目标内联了）的方法，按方法体从小到大。</summary>
-    private IReadOnlyList<(MethodRef Method, Program Template)> Wrapping(IEnumerable<MethodRef> methods, MethodRef target, TypeRef? receiver)
+    private IReadOnlyList<(MethodRef Method, Program Template)> Wrapping(IEnumerable<MethodRef> methods, MethodRef target, TypeRef? receiver, bool loops = false)
     {
         var found = new List<(MethodRef, Program)>();
         foreach (var method in methods)
@@ -956,7 +1019,7 @@ internal sealed class InlineProof
             if (method.Method == target.Method || method.Method == caller.Method || (method.MethodArguments.Count > 0 && !method.IsClosed)) continue;
             var accessReceiver = method.Method.IsStatic ? null : (receiver ?? method.DeclaringType);
             if (!ManagedAccess.Method(types, caller.Method.Owner, method, accessReceiver)) continue;
-            if (Template(method) is not { } template) continue;
+            if ((loops ? Looping(method) : Template(method)) is not { } template) continue;
             if (!Within(template, m => ManagedAccess.Method(types, m.Method.Owner, target, null), p => p.Callees.Any(c => SameMethod(c.Method, target))) && !Swallows(template, target)) continue;
             found.Add((method, template));
         }
@@ -1132,15 +1195,15 @@ internal sealed class InlineProof
             foreach (var definition in pending.Allocated.Definition.Methods.Where(m => m.Name == ".ctor" && !m.IsStatic))
             {
                 var method = new MethodRef(definition, pending.Allocated.Arguments, []);
-                if (Template(method) is not { } template) { reasons.Add(definition.Address == 0 ? "构造函数没有原生代码" : "构造函数不能作模板"); continue; }
-                if (pending.Base is null && definition.Parameters.Count == 0 && LeavesNothing(template) && Whole(body) && evidence.CallFailure(method, pending.Allocated, null) is null) { empty = method; continue; }
+                if (Any(method) is not { } template) { reasons.Add(definition.Address == 0 ? "构造函数没有原生代码" : "构造函数不能作模板"); continue; }
+                if (pending.Base is null && definition.Parameters.Count == 0 && !template.Cyclic && LeavesNothing(template) && Whole(body) && evidence.CallFailure(method, pending.Allocated, null) is null) { empty = method; continue; }
                 string? nearest = starts.Count == 0 ? "说不清对象从哪里开始使用" : null;
                 // 内联的构造函数紧接着分配开始，先从那里试；只从第一次用到的地方往前试，构造函数开头的内存屏障会留在 newobj 之前。
                 foreach (var (block, start) in starts.SelectMany(s => Before(program, s, allocated)).Prepend(allocation).Take(starts.Count == 0 ? 0 : int.MaxValue).Distinct())
                 {
                     if (Spent) { reasons.Add(Exhausted); break; }
                     if (Misplaced(program, facts, variable, pending, allocation, (block, start)) is { } misplaced) { nearest ??= misplaced; continue; }
-                    var candidate = new Candidate(method, template, ReplacementKind.Construct, local);
+                    var candidate = new Candidate(method, template, ReplacementKind.Construct, local) { Loops = Loops(template) };
                     var outcome = Try(candidate, block, start);
                     if (outcome.Body is not null) break;
                     if (outcome.Superseded is { } count) superseded.Add((count, candidate with { Superseded = true }, block, start));
@@ -1256,7 +1319,7 @@ internal sealed class InlineProof
         }
         var candidates = parent.Definition.Methods.Where(m => m.Name == ".ctor" && !m.IsStatic).Select(m => new MethodRef(m, parent.Arguments, []))
             .Where(m => evidence.CallFailure(m, new ArgumentValue(-1, owner, 64).Type, null) is null)
-            .SelectMany(m => Template(m) is { } template ? starts.Select(s => (Candidate: new Candidate(m, template, ReplacementKind.BaseConstructor), Start: s)) : []);
+            .SelectMany(m => Any(m) is { } template ? starts.Select(s => (Candidate: new Candidate(m, template, ReplacementKind.BaseConstructor) { Loops = Loops(template) }, Start: s)) : []);
         // 先找写入全部对得上的；都没有时，才接受只差在写过的位置又被改写的。
         var superseded = new List<(int Count, Candidate Candidate, (ulong, int) Start)>();
         return Search(candidates) ?? Search(superseded.OrderBy(s => s.Count).Select(s => (s.Candidate, s.Start)).ToArray()) ?? body;

@@ -29,6 +29,8 @@ internal sealed record Candidate(MethodRef Method, Program Template, Replacement
     /// 写回时后一次写入留在调用之后。只用于必定调用过某个构造函数的替换；普通方法没有这个前提，不能凭一个对不上的值认定调用过。
     /// </summary>
     public bool Superseded { get; init; }
+    /// <summary>模板或它内联的方法里有环。</summary>
+    public bool Loops { get; init; }
 }
 
 /// <summary>证明的入口：调用方在起点的状态（局部的值、共同的初始堆、路径条件、已初始化类型、实参）。</summary>
@@ -401,6 +403,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         var eager = new HashSet<(Program, int, int)>();
         List<PathOutcome>? outcomes = null;
         failure = null;
+        var (loops, turns) = (attempt.Candidate.Loops ? new LoopPlan() : null, 0);
         for (var round = 0; round < 6; round++)
         {
             attempt.Solver.Reset(seed);
@@ -409,6 +412,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             string? unsettled = null;
             var joint = new Joint(attempt.Interpreter, templates, JointMode.Discovery)
             {
+                Loops = loops,
                 Settled = p => Exits(attempt, new PathOutcome(p, null), out unsettled, true).Count > 0,
                 Eager = new HashSet<(Program, int, int)>(eager),
                 Strict = attempt.Strict,
@@ -436,6 +440,12 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             }
             failure = unproved[0].Failure ?? "有路径没有出口";
             // 换成展开的假设后重来：这一轮的绑定建立在另一种假设上，不沿用。
+            if (loops is { Changed: true })
+            {
+                loops.Changed = false;
+                if (++turns < MaxTurns) round--;
+                continue;
+            }
             if (unproved.Where(o => o.Path.Stalled).Select(o => o.Path.Waiting).OfType<(Program, int, int)>().Count(eager.Add) > 0) continue;
             if (unproved.Select(o => o.Path.Blocked).OfType<MethodRef>().Distinct().Count(m => Openable?.Invoke(m) == true) > 0) continue;
             var next = attempt.Solver.Snapshot();
@@ -1058,6 +1068,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
     }
 
     private bool conditioned = true;
+    /// <summary>环里局部的对应最多重新分几次组。</summary>
+    private const int MaxTurns = 12;
 
     private Outcome Prove(Program caller, EntryFacts facts, ulong block, int index, Candidate candidate, Func<TracePoint, bool> anchor, Func<ManagedBody, bool>? useful,
         IReadOnlyDictionary<int, LocalValue> outputs, IReadOnlyDictionary<int, LocalValue> inputs, bool strict, out Dictionary<int, (TypeRef Type, bool Filled)> missing, out bool guessed)
@@ -1994,10 +2006,22 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         var unchanged = new HashSet<ulong>(replaced.Blocks.Where(b => b.Address != attempt.Block && oldProgram.Blocks.TryGetValue(b.Address, out var old) && ReferenceEquals(old, b))
             .Select(b => b.Address));
         if (Introduced(oldProgram, newProgram, unchanged) is { } unfaithful) return unfaithful;
-        var failure = Compare(false, out var whole);
-        return failure is not null && whole && Compare(true, out _) is null ? null : failure;
+        var failure = Settle(false, out var whole);
+        return failure is not null && whole && Settle(true, out _) is null ? null : failure;
 
-        string? Compare(bool expand, out bool whole)
+        // 环的对应分得更细之后重新走，见 LoopPlan。
+        string? Settle(bool expand, out bool whole)
+        {
+            var loops = attempt.Candidate.Loops ? new LoopPlan() : null;
+            for (var turn = 0; ; turn++)
+            {
+                var result = Compare(expand, loops, out whole);
+                if (loops is not { Changed: true } || turn == MaxTurns) return result;
+                loops.Changed = false;
+            }
+        }
+
+        string? Compare(bool expand, LoopPlan? loops, out bool whole)
         {
             var solver = new Solver(attempt.Terms, types);
             var interpreter = new Interpreter(types, solver, evidence) { Meter = attempt.Interpreter.Meter };
@@ -2019,7 +2043,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             {
                 A = WithUnchanged(oldSide, shared), B = WithUnchanged(newSide, shared), Phi = attempt.Entry.Phi,
             };
-            var joint = new Joint(interpreter, templates, JointMode.Validation) { PathBudget = 512, Exact = attempt.Candidate.Exact, Expand = expand, ReadOnly = ReadOnly, OnlyContents = OnlyContents, Opened = Opened, Kept = attempt.Candidate.Kept };
+            var joint = new Joint(interpreter, templates, JointMode.Validation) { Loops = loops, PathBudget = 512, Exact = attempt.Candidate.Exact, Expand = expand, ReadOnly = ReadOnly, OnlyContents = OnlyContents, Opened = Opened, Kept = attempt.Candidate.Kept };
             var outcomes = joint.Run(path, true);
             whole = joint.Whole;
             return outcomes.FirstOrDefault(o => !o.Success)?.Failure;

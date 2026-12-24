@@ -35,7 +35,8 @@ internal readonly record struct CreatedObject(int Serial)
 /// <summary>抛出：隐式异常与 ManagedCheck 按异常类型的全名，显式 throw 按异常对象。</summary>
 internal sealed record ThrowInfo(string? ExceptionType, Term? Exception);
 
-internal enum StopKind { Event, Fork, Return, Throw, Soft, Fail }
+/// <summary>停下的原因。Soft：复核中到了两侧相同的块；Loop：到了环的头（<see cref="SideState.Looping"/>）。</summary>
+internal enum StopKind { Event, Fork, Return, Throw, Soft, Loop, Fail }
 
 internal sealed record Stop(StopKind Kind)
 {
@@ -175,6 +176,8 @@ internal sealed class SideState
     /// <summary>复核：进入两侧相同的块时停下比较。</summary>
     public IReadOnlySet<ulong>? Unchanged { get; init; }
     public ulong? Resumed { get; set; }
+    /// <summary>到环的头时停下，两侧的环一起处理。</summary>
+    public bool Looping { get; set; }
     /// <summary>记录底层帧的语句轨迹（发现区域时的调用方）。</summary>
     public bool Tracing { get; init; }
     public ImmutableList<TracePoint> Trace { get; set; } = [];
@@ -199,7 +202,7 @@ internal sealed class SideState
         Frames = Frames.Select(f => f.Clone()).ToList(), Version = Version, Writes = Writes, Exposed = Exposed,
         CallCells = CallCells, Settled = Settled, WrittenCells = WrittenCells, LeakedCells = LeakedCells, Fresh = Fresh,
         Initialized = Initialized, ActiveCctors = ActiveCctors, Stop = Stop, Steps = Steps, Entry = Entry, Unchanged = Unchanged, Resumed = Resumed,
-        Tracing = Tracing, Trace = Trace, last = last, PendingAt = PendingAt, PendingConstruct = PendingConstruct,
+        Looping = Looping, Tracing = Tracing, Trace = Trace, last = last, PendingAt = PendingAt, PendingConstruct = PendingConstruct,
         AllocationTarget = AllocationTarget, OuterContext = OuterContext, Events = Events, EntryCheck = EntryCheck,
     };
 
@@ -715,6 +718,12 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
         }
     }
 
+    /// <summary>没有交出的新对象都当作交出：环的下一圈里它们只是一个未知的对象，写过的内容要在这里就相同。</summary>
+    public void Publish(SideState side) => side.Fresh = ImmutableHashSet.Create<Term>(ReferenceEqualityComparer.Instance);
+
+    /// <summary>任意一圈开始时某个局部的值：同一组的局部是同一个未知量。</summary>
+    public Term Turn(LocalValue local, int serial, int group) => Terms.Atom(AtomKind.Result, (serial, "环", group), Math.Max(local.Width, 1), types.Kind(local.Type) == TypeKind.Bool);
+
     /// <summary>屏障：开始新的堆版本；不可变位置与私有存储的写入保留。</summary>
     public void Barrier(SideState side)
     {
@@ -1123,6 +1132,7 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
                         if (side.Frames.Count == 1 && side.Unchanged is { } unchanged && unchanged.Contains(jump.Block) && side.Resumed != jump.Block)
                             return new Stop(StopKind.Soft) { Block = jump.Block };
                         side.Resumed = null;
+                        if (side.Looping && program.Loops?.ContainsKey(jump.Block) == true) return new Stop(StopKind.Loop) { Block = jump.Block };
                         continue;
                     }
                 case ReturnOp ret:
