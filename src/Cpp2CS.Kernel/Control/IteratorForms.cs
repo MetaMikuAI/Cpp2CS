@@ -24,6 +24,28 @@ public static class IteratorForms
     /// <summary>共用块最多复制多少条语句；再多就不是这几步的合并。</summary>
     private const int TailLimit = 8;
 
+    /// <summary>
+    /// 迭代器状态机的启动方法；不是迭代器状态机时为空。Roslyn 把状态机命名为 &lt;方法名&gt;d（或再加 __序号），嵌套在方法所在的类型里，
+    /// 方法名里的点换成短横（GeneratedNames.MakeStateMachineTypeName）；方法的类型形参接在外层类型的后面。同名的重载分不出，全部给出。
+    /// </summary>
+    internal static IReadOnlyList<MethodRef> Starters(TypeRef type)
+    {
+        if (type is not DefinitionRef { Definition: { DeclaringType: { } outer, IsValueType: false } definition } machine
+            || !definition.Name.StartsWith('<') || definition.Name.LastIndexOf(">d", StringComparison.Ordinal) is not (> 0 and var end)
+            || !definition.Fields.Any(f => f.Name == StateMachineForm.StateName) || !definition.Fields.Any(f => f.Name == CurrentName)) return [];
+        var name = definition.Name[1..end];
+        var arity = outer.GenericParameters.Count;
+        return outer.Methods.Where(m => m.GenericParameters.Count == machine.Arguments.Count - arity && m.Name.Replace('.', '-') == name)
+            .Select(m => new MethodRef(m, machine.Arguments.Take(arity).ToArray(), machine.Arguments.Skip(arity).ToArray())).ToArray();
+    }
+
+    /// <summary>
+    /// caller 新建了别的方法的迭代器状态机：类型名在源码里写不出来，只有启动方法新建它，所以原生代码内联了启动方法。
+    /// 状态机自己的 GetEnumerator 也会新建一个，不算。
+    /// </summary>
+    internal static bool StartedElsewhere(MethodRef constructor, MethodRef caller) =>
+        caller.Method.Owner != constructor.Method.Owner && Starters(constructor.DeclaringType) is { Count: > 0 } starters && starters.All(s => s.Method != caller.Method);
+
     public static ManagedBody Run(ManagedBody body, TypeRef boolean, Func<MethodRef, ManagedBody?> summary, out string? rejected)
     {
         rejected = null;

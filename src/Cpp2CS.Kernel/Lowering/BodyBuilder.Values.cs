@@ -656,9 +656,10 @@ internal sealed partial class BodyBuilder
         return copy;
     }
 
-    /// <summary>构造函数对调用方不可访问：源码写的是别的构造函数或工厂方法，等内联的逆来认。</summary>
+    /// <summary>构造函数对调用方不可访问，或是别的方法的状态机：源码写的是别的构造函数、工厂方法或启动方法，等内联的逆来认。</summary>
     private PendingAccess? Inaccessible(MethodRef constructor, ulong address) =>
-        ManagedAccess.Method(types, analysis.Method.Method.Owner, constructor, null) ? null : new PendingAccess(address, $"内存 构造 {constructor.DeclaringType} 对调用方不可访问", false);
+        !ManagedAccess.Method(types, analysis.Method.Method.Owner, constructor, null) ? new PendingAccess(address, $"内存 构造 {constructor.DeclaringType} 对调用方不可访问", false)
+        : IteratorForms.StartedElsewhere(constructor, analysis.Method) ? new PendingAccess(address, $"内存 构造 {constructor.DeclaringType} 只由启动方法新建", false) : null;
 
     /// <summary>
     /// 能否在求值这个值之前写出语句。入边上的值在前驱末尾写出；前驱还有其他出边时，语句在那些路径上也会执行，

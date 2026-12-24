@@ -1369,11 +1369,12 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         switch (candidate.Kind)
         {
             case ReplacementKind.Construct:
-                // 证出的构造函数不可访问时，它又在别的方法里：再找包着它的工厂方法。
+                // 证出的构造函数不可访问，或只由别的方法新建时，它又在别的方法里：再找包着它的工厂方法。
                 call = new ManagedAssignment(at, candidate.Constructed!, new NewObjectValue(method, arguments)
                 {
                     Transparent = true, ProofBody = candidate.Template.Body,
-                    Pending = evidence.CallFailure(method, method.DeclaringType, null) is { } denied ? new PendingAccess(at, $"内存 构造 {method.DeclaringType}：{denied}", false) : null,
+                    Pending = evidence.CallFailure(method, method.DeclaringType, null) is { } denied ? new PendingAccess(at, $"内存 构造 {method.DeclaringType}：{denied}", false)
+                        : Cpp2CS.Recovery.Control.IteratorForms.StartedElsewhere(method, caller.Method) ? new PendingAccess(at, $"内存 构造 {method.DeclaringType} 只由启动方法新建", false) : null,
                 });
                 break;
             case ReplacementKind.BaseConstructor:

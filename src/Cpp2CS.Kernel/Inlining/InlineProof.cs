@@ -586,8 +586,13 @@ internal sealed class InlineProof
         var before = Progress(body);
         // 区域要覆盖的语句：待证访问，或使用读入它的局部的语句（与进展的度量一致）。
         var holding = Holding(body);
+        // 同类里内联的启动方法：写状态机字段的语句访问得到，不是待证访问，出口取早了它们会留在调用后面。区域要覆盖全部写入，和访问不到时一样。
+        var machine = createdAccess is not null && Nearby(createdAccess) && program.Blocks[anchor.Block].Statements[anchor.Index] is ManagedAssignment { Value: NewObjectValue, Target.Variable: var held } ? held : (Variable?)null;
+        bool Unfinished(ManagedBody replaced) => machine is { } started && replaced.Blocks.SelectMany(b => b.Statements).OfType<ManagedStore>()
+            .Any(s => ManagedValues.Walk(s.Target).Any(v => v is FieldValue { Receiver: LocalValue local } && local.Variable.Equals(started)));
         bool Gains(ManagedBody replaced)
         {
+            if (Unfinished(replaced)) return false;
             var after = Progress(DeadPendingReads(replaced));
             return after.Pending < before.Pending || after.Pending == before.Pending && after.Uses < before.Uses;
         }
@@ -811,12 +816,18 @@ internal sealed class InlineProof
     private IReadOnlyList<(MethodRef Method, Program Template)> ComposedCandidates(ComposedValue composed) =>
         ComposedCandidates(composed.StructType, composed.Leaves.SelectMany(l => l.Path).Select(f => f.Field).ToHashSet());
 
+    /// <summary>调用方访问得到、由别的方法启动的状态机：待证的只有新建这一处。</summary>
+    private bool Nearby(NewObjectValue created) => ManagedAccess.Method(types, caller.Method.Owner, created.Constructor, null)
+        && Cpp2CS.Recovery.Control.IteratorForms.StartedElsewhere(created.Constructor, caller);
+
     /// <summary>
     /// 不可访问的构造：包装它的方法；构造的是值类型时，还有别的构造函数与工厂方法。只写字段的构造在原生代码里只剩拼出来的值，
     /// 写成哪个构造函数是由值反推的，源码调用的往往是带检查的那一个。
     /// </summary>
     private IEnumerable<(MethodRef Method, Program Template)> CreatedCandidates(NewObjectValue created)
     {
+        // 启动方法写在状态机的名字里，不必恢复整个类来找。
+        if (Nearby(created)) return Wrapping(Cpp2CS.Recovery.Control.IteratorForms.Starters(created.Type), created.Constructor, null);
         var wrapping = CallCandidates(created.Constructor, null);
         if (created.Type is not DefinitionRef { Definition.IsValueType: true } structure) return wrapping;
         // 类型转换运算符与工厂方法常常只是包着构造函数，两者都成立时取构造函数。

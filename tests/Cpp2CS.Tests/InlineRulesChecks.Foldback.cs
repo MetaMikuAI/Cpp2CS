@@ -22,6 +22,7 @@ internal static partial class InlineRulesChecks
         Witness_StepLimit(check);
         Evidence_OnlyOutermost(check);
         Factory_StartsStateMachine(check);
+        Factory_StartedNearby(check);
         Factory_LocalTakesDeclaredType(check);
         Created_ApartFromEarlierPointers(check);
         Created_ClosureBeforeOutParameter(check);
@@ -404,7 +405,7 @@ internal static partial class InlineRulesChecks
         public readonly TypeDef Owner, Machine;
         public readonly DefinitionRef Enumerator, OwnerRef, MachineRef;
         public readonly FieldDef Self, Delay, Current;
-        public readonly MethodDef Constructor, OwnerConstructor, Start, Run, Caller, Move;
+        public readonly MethodDef Constructor, OwnerConstructor, Start, Run, Caller, Move, Sibling;
         public readonly LocalValue Receiver, Held;
 
         public StarterFixture()
@@ -418,11 +419,13 @@ internal static partial class InlineRulesChecks
             (OwnerRef, MachineRef) = (Env.Ref(Owner), Env.Ref(Machine));
             Self = E.AddField(Machine, "<>4__this", FieldAttributes.Public, OwnerRef);
             Delay = E.AddField(Machine, "delay", FieldAttributes.Public, E.Int32);
-            Current = E.AddField(Machine, "current", FieldAttributes.Public, Env.Ref(E.Obj));
+            Current = E.AddField(Machine, "<>2__current", FieldAttributes.Public, Env.Ref(E.Obj));
+            E.AddField(Machine, "<>1__state", FieldAttributes.Private, E.Int32);
             Constructor = E.AddMethod(Machine, ".ctor", MethodAttributes.Public | MethodAttributes.RTSpecialName, E.Void, ("state", E.Int32));
             Move = E.AddMethod(Machine, "Move", MethodAttributes.Public, E.Void);
             OwnerConstructor = E.AddMethod(Owner, ".ctor", MethodAttributes.Public | MethodAttributes.RTSpecialName, E.Void);
             Start = E.AddMethod(Owner, "Wait", MethodAttributes.Public, Enumerator, ("delay", E.Int32));
+            Sibling = E.AddMethod(Owner, "Sibling", MethodAttributes.Public | MethodAttributes.Static, E.Void, ("seconds", E.Int32));
             var user = E.AddType(E.App, "App", "User", TypeAttributes.Public | TypeAttributes.Class);
             Run = E.AddMethod(user, "StartCoroutine", MethodAttributes.Public | MethodAttributes.Static, E.Void, ("routine", Enumerator));
             Caller = E.AddMethod(user, "Run", MethodAttributes.Public | MethodAttributes.Static, E.Void, ("seconds", E.Int32));
@@ -443,13 +446,20 @@ internal static partial class InlineRulesChecks
                 Set(3, machine, Delay, new ArgumentValue(0, E.Int32, 32)), .. more, new ManagedReturn(5, machine)]));
         }
 
-        public TemplateResult Fold(ManagedStatement[] inlined, params (MethodRef Method, ManagedBody Body)[] templates)
+        public TemplateResult Fold(ManagedStatement[] inlined, params (MethodRef Method, ManagedBody Body)[] templates) => Fold(Caller, inlined, templates);
+
+        public TemplateResult Fold(MethodDef caller, ManagedStatement[] inlined, params (MethodRef Method, ManagedBody Body)[] templates)
         {
             MethodRecoveryResult? Summary(MethodRef m) => templates.FirstOrDefault(t => t.Method.Equals(m)) is { Body: { } found } ? new(m, 0x100, found, []) : null;
-            var body = Body(Env.Ref(Caller), [new ManagedAssignment(0x10, Receiver, new NewObjectValue(Env.Ref(OwnerConstructor), [])), .. inlined, new ManagedReturn(0x30, null)]);
-            var evidence = new InlineEvidence(E.Types, Env.Ref(Caller), Summary, referenced: [.. templates.Select(t => t.Method)]);
-            return new InlineProof(E.Types, Env.Ref(Caller), Summary, evidence).Run(body, new Dictionary<Variable, PendingConstruction>(), 20);
+            var body = Body(Env.Ref(caller), [new ManagedAssignment(0x10, Receiver, new NewObjectValue(Env.Ref(OwnerConstructor), [])), .. inlined, new ManagedReturn(0x30, null)]);
+            var evidence = new InlineEvidence(E.Types, Env.Ref(caller), Summary, referenced: [.. templates.Select(t => t.Method)]);
+            return new InlineProof(E.Types, Env.Ref(caller), Summary, evidence).Run(body, new Dictionary<Variable, PendingConstruction>(), 20);
         }
+
+        /// <summary>同一个类里内联的启动方法：成员都访问得到，只有新建状态机这一处待证。</summary>
+        public ManagedStatement[] InlinedNearby(long state = 0) =>
+            [new ManagedAssignment(0x11, Held, new NewObjectValue(Env.Ref(Constructor), [Int(state)]) { Pending = new PendingAccess(0x11, "内存 构造 只由启动方法新建", false) }),
+                Set(0x12, Held, Self, Receiver), Set(0x13, Held, Delay, new ArgumentValue(0, E.Int32, 32))];
 
         /// <summary>调用方内联的启动方法：各处写入都是待证访问。</summary>
         public ManagedStatement[] Inlined(long state = 0, ManagedValue? self = null, ManagedValue? delay = null) =>
@@ -484,6 +494,27 @@ internal static partial class InlineRulesChecks
         var (first, second) = (Setter("First"), Setter("Second"));
         (MethodRef, ManagedBody) Twin(MethodDef method) => (Env.Ref(method), Body(Env.Ref(method), Write(1, new ArgumentValue(0, f.OwnerRef, 64), false), new ManagedReturn(2, null)));
         check.True(CallTo(f.Fold([Write(0x11, f.Receiver, true)], Twin(second), Twin(first)), first) is not null, "两个不新建对象的方法相同时，仍取第一个");
+    }
+
+    /// <summary>状态机只由启动方法新建：同一个类的其他方法访问得到它，出现新建也说明内联了启动方法。</summary>
+    private static void Factory_StartedNearby(Assertions check)
+    {
+        var f = new StarterFixture();
+        ManagedStatement use = f.Use(0x20, f.Held);
+        bool Elsewhere(MethodDef caller) => Cpp2CS.Recovery.Control.IteratorForms.StartedElsewhere(Env.Ref(f.Constructor), Env.Ref(caller));
+        check.True(Elsewhere(f.Sibling), "状态机的新建：同类的其他方法里出现时待证");
+        check.True(!Elsewhere(f.Start), "反例：启动方法自己新建状态机");
+        check.True(!Elsewhere(f.Move), "反例：状态机自己的方法（GetEnumerator）新建状态机");
+        check.True(!Cpp2CS.Recovery.Control.IteratorForms.StartedElsewhere(Env.Ref(f.OwnerConstructor), Env.Ref(f.Caller)), "反例：普通类型的构造不待证");
+        check.True(CallTo(f.Fold(f.Sibling, [.. f.InlinedNearby(), use], f.Starter()), f.Start) is not null, "启动方法：同一个类里的内联也折回");
+        var kept = f.Fold(f.Sibling, [.. f.InlinedNearby(state: -2), use], f.Starter());
+        check.True(CallTo(kept, f.Start) is null && kept.Holes.Count == 0 && kept.Body.Blocks.SelectMany(b => b.Statements).OfType<ManagedAssignment>()
+            .Any(a => a.Value is NewObjectValue { Pending: null } created && created.Constructor.Method == f.Constructor), "启动方法反例：证不出时照原样新建，不留洞");
+        var read = new ManagedAssignment(0x18, Env.Local(4, f.E.Int32), new FieldValue(f.Held, Env.Ref(f.Delay), f.E.Int32, 32));
+        check.True(CallTo(f.Fold(f.Sibling, [.. f.InlinedNearby(), read, use], f.Starter()), f.Start) is null, "启动方法反例：同类的调用方还读了状态机的字段");
+        // 候选只按状态机的名字取：同一个类里别的方法不为它恢复。
+        var other = f.E.AddMethod(f.Owner, "Unrelated", MethodAttributes.Public, f.Enumerator, ("delay", f.E.Int32));
+        check.True(CallTo(f.Fold(f.Sibling, [.. f.InlinedNearby(), use], f.Starter(other)), other) is null, "启动方法反例：名字对不上的方法不是候选");
     }
 
     /// <summary>承接的局部改成声明的返回类型；使用处要求状态机本身的类型时，原代码不可能是这次调用。</summary>
