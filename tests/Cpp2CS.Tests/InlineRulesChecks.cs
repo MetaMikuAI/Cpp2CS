@@ -41,6 +41,7 @@ internal static partial class InlineRulesChecks
         ConstructionPlaces(check);
         Async(check);
         Access(check);
+        Residue(check);
         Lent(check);
     }
 

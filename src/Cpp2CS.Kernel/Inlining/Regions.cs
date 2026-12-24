@@ -800,7 +800,12 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             && (f.Field.Attributes & System.Reflection.FieldAttributes.InitOnly) == 0))) return new ComposedValue(structure, parts);
         if (ValueConstruction?.Invoke(structure, parts) is { } construction && construction.Arguments.All(Writable))
         {
-            if (!construction.Factory) return new NewObjectValue(construction.Constructor, construction.Arguments) { Transparent = true, ProofBody = construction.Body };
+            // 不可访问的构造函数照旧等待证明：换出来的方法体里还剩多少待证内容，决定几个都成立的替换里取哪一个。
+            if (!construction.Factory) return new NewObjectValue(construction.Constructor, construction.Arguments)
+            {
+                Transparent = true, ProofBody = construction.Body,
+                Pending = evidence.CallFailure(construction.Constructor, null, null) is { } denied ? new PendingAccess(moment.At, $"内存 构造 {structure}：{denied}", false) : null,
+            };
             if (moment.Prelude is { } before)
             {
                 var made = newLocal(structure);
