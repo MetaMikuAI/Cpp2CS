@@ -8,16 +8,20 @@ internal readonly record struct CallSite(MethodDef Caller, int Offset);
 
 internal sealed partial class CilInterpreter
 {
-    internal const int MaxDepth = 4;
+    /// <summary>最多进入多少层调用。一串只转手调用下一个的方法（派生类的空构造函数沿基类一路调上去）在原生里压成一次调用，层数就是继承的层数。</summary>
+    internal const int MaxDepth = 16;
     private const int MaxRetries = 64;
     private readonly HashSet<CallSite> entered = [];
     private readonly HashSet<MethodDef> active = [];
+    /// <summary>有方法体可以进入、但层数已到上限的调用点：首差落在这里时说明不了恢复错了。</summary>
+    private readonly HashSet<CallSite> tooDeep = [];
     private readonly Dictionary<(Instruction Instruction, MethodDef Target), MethodDefinition?> publishedCache = [];
     public int EnteredCount => entered.Count;
     public void ResetCalls()
     {
         entered.Clear();
         active.Clear();
+        tooDeep.Clear();
         publishedCache.Clear();
     }
 
@@ -25,8 +29,8 @@ internal sealed partial class CilInterpreter
     public bool Retry(CilSide side, int eventIndex, out bool exhausted)
     {
         exhausted = false;
-        if (!side.CallSites.TryGetValue(eventIndex, out var call) || !call.Eligible || entered.Contains(call.Site)) return false;
-        if (entered.Count == MaxRetries)
+        if (!side.CallSites.TryGetValue(eventIndex, out var call) || !call.Eligible || entered.Contains(call.Site) && !tooDeep.Contains(call.Site)) return false;
+        if (entered.Count == MaxRetries || tooDeep.Contains(call.Site))
         {
             exhausted = true;
             return false;
@@ -56,8 +60,13 @@ internal sealed partial class CilInterpreter
         var code = instruction.OpCode.Code;
         var newobjConstructor = code == Code.Newobj && target.Method is { Name: ".ctor", IsStatic: false } && !IsStringConstructor(target);
         var eligible = (code == Code.Call || code == Code.Callvirt && !target.Method.IsOverridable || newobjConstructor)
-            && callee.Method == target.Method && !IsTested(callee) && !active.Contains(callee.Method) && active.Count < MaxDepth;
+            && callee.Method == target.Method && !IsTested(callee) && !active.Contains(callee.Method);
         var body = eligible ? Published(instruction, callee) : null;
+        if (body is not null && active.Count >= MaxDepth)
+        {
+            tooDeep.Add(site);
+            return OrdinaryCall(side, (site, true, callee), values);
+        }
         var construction = eligible && newobjConstructor ? RuntimeConstruction(callee) : null;
         if (construction is { } machineCode && entered.Contains(site))
         {

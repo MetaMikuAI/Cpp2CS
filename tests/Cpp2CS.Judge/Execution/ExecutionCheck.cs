@@ -456,7 +456,7 @@ internal static partial class ExecutionCheck
                     if (difference is not null)
                     {
                         if (interpreter.Retry(cil, eventIndex, out var exhausted)) return null;
-                        if (exhausted) return new Outcome(ExecutionVerdict.NotCheckable, 0, caseCount, 0, "；进入调用点重跑次数超过上限", "进入调用点重跑次数超过上限");
+                        if (exhausted) return new Outcome(ExecutionVerdict.NotCheckable, 0, caseCount, 0, "；进入调用的次数或层数超过上限", "进入调用的次数或层数超过上限");
                     }
                     if (difference is not null)
                         mismatches.Add($"种子 {seed}：{difference}");
@@ -504,7 +504,7 @@ internal static partial class ExecutionCheck
                         if (difference is not null)
                         {
                             if (interpreter.Retry(cil, eventIndex, out var exhausted)) return null;
-                            if (exhausted) return new Outcome(ExecutionVerdict.NotCheckable, 0, caseCount, 0, "；进入调用点重跑次数超过上限", "进入调用点重跑次数超过上限", BaseSummary: baseSummary);
+                            if (exhausted) return new Outcome(ExecutionVerdict.NotCheckable, 0, caseCount, 0, "；进入调用的次数或层数超过上限", "进入调用的次数或层数超过上限", BaseSummary: baseSummary);
                         }
                         extraCases++;
                         if (difference is not null)

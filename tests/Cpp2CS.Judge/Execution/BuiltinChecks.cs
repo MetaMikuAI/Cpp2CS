@@ -41,6 +41,7 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         BarrierBeforeUse();
         FoldedIntrinsic();
         FoldedForwarder();
+        ForwardingChain();
         ConstrainedDispatch();
     }
 
@@ -735,6 +736,47 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         checks.True(right.Verdict == ExecutionVerdict.Verified, $"包装与里面的方法折叠在一起，进入包装的方法体，应当一致：{right.Verdict.Label()} {right.Matches}/{right.TotalCases} {right.Detail}");
         var wrong = merged.Run(Body(false));
         checks.True(wrong.Verdict == ExecutionVerdict.Mismatch, $"包装没有方法体可以进入，返回的值不同，应当不一致：{wrong.Verdict.Label()} {wrong.Matches}/{wrong.TotalCases} {wrong.Detail}");
+    }
+
+    /// <summary>
+    /// 一串只转手调用下一个的方法，原生里压没了：首差逐层落在里面的调用上，一层层进入，到底才看得出一致。
+    /// 层数到了上限时不下结论；最里面多做了一次调用时仍是不一致。
+    /// </summary>
+    private void ForwardingChain()
+    {
+        const string Info = "System.Reflection.MonoMethodInfo";
+        if (Find("System.Reflection.RuntimeMethodInfo", "get_Attributes") is not { } attributes || Find(Info, "GetAttributes") is not { } wrapper
+            || facts.Model.Types.Where(t => t.FullName == Info).SelectMany(t => t.Methods).FirstOrDefault(m => m.Name == "get_method_attributes") is not { } inner) return;
+        const int Needed = CilInterpreter.MaxDepth + 2;
+        var links = facts.Model.Types.Where(t => !t.IsValueType && t.GenericParameters.Count == 0 && !t.Methods.Any(m => m.Name == ".cctor")).SelectMany(t => t.Methods)
+            .Where(m => m.IsStatic && m.Address != 0 && m.Parameters.Count == 0 && m.GenericParameters.Count == 0 && ManagedTypes.IsVoid(m.ReturnType)).Take(Needed).Select(m => new MethodRef(m, [], [])).ToArray();
+        checks.True(links.Length == Needed, $"映像里有足够多的无参静态方法：{links.Length}");
+        if (links.Length < Needed) return;
+        var merged = judge.Merged(wrapper, new(inner, [], []));
+        // 样本方法照 FoldedForwarder 写成一致的，前面加上 length 层转手的调用；extra 时最里面再调用一个没有方法体的。
+        string Verdict(int length, bool extra) => merged.Run(new(attributes, (b, il) =>
+        {
+            if (length > 0) il.Emit(OpCodes.Call, b.Method(links[0]));
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldfld, b.Field(new(attributes.Method.Owner.Fields.Single(f => f.Name == "mhandle"), attributes.DeclaringType)));
+            il.Emit(OpCodes.Call, b.Method(wrapper));
+            il.Emit(OpCodes.Ret);
+            var forward = b.Publish(b.Method(wrapper));
+            forward.Emit(OpCodes.Ldarg_0);
+            forward.Emit(OpCodes.Call, b.Method(new MethodRef(inner, [], [])));
+            forward.Emit(OpCodes.Ret);
+            for (var i = 0; i < length; i++)
+            {
+                var link = b.Publish(b.Method(links[i]));
+                if (i + 1 < length || extra) link.Emit(OpCodes.Call, b.Method(links[i + 1]));
+                link.Emit(OpCodes.Ret);
+            }
+        })).Verdict.Label();
+        checks.Equal(ExecutionVerdict.Verified.Label(), Verdict(0, false), "没有这一串时一致");
+        checks.Equal(ExecutionVerdict.Verified.Label(), Verdict(6, false), "转手六层，应当一致");
+        checks.Equal(ExecutionVerdict.Verified.Label(), Verdict(CilInterpreter.MaxDepth, false), "正好到上限，应当一致");
+        checks.Equal(ExecutionVerdict.NotCheckable.Label(), Verdict(CilInterpreter.MaxDepth + 1, false), "超过上限，不下结论");
+        checks.Equal(ExecutionVerdict.Mismatch.Label(), Verdict(6, true), "最里面多调用了一次，应当不一致");
     }
 
     /// <summary>约束到引用类型的虚调用，对象是装箱的值：按运行时类型分派，不触发它的类初始化。约束到这个值类型时是直接调用，照规则触发。</summary>

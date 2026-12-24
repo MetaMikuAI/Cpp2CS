@@ -11,6 +11,8 @@ internal sealed record ConstructorResult(ProofStatus Status, int Instructions, i
 [ShapeModel("静态构造普查", Basis = "原生逐指令访存、调用和返回，IL2CPP 元数据槽、类布局与冻结 helper 契约")]
 internal sealed partial class ClassConstructorProof : IDisposable
 {
+    /// <summary>静态构造证明里原生调用的最大层数。</summary>
+    private const int MaxFrames = 4;
     private readonly WorldIndex index;
     private readonly MethodDef? initializeArray;
     private readonly INativePlatform cpu;
@@ -244,7 +246,7 @@ internal sealed partial class ClassConstructorProof : IDisposable
                 $"无法进入 0x{target:x} {name} frozen={helper?.ToString() ?? "未收录"} internal={internalCalls.Length} {internalCalls.FirstOrDefault()}");
             return false;
         }
-        if (frames.Count > CilInterpreter.MaxDepth || frames.Any(f => f.Body.Start == target))
+        if (frames.Count > MaxFrames || frames.Any(f => f.Body.Start == target))
         {
             Reject(ProofStatus.Limit, $"递归或调用过深 0x{target:x}");
             return false;
