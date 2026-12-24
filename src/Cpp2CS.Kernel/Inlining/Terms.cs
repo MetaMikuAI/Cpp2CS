@@ -85,7 +85,13 @@ internal sealed class Term
     /// <summary>读取与地址的位置。</summary>
     public Term Location => Args[0];
 
-    public override string ToString() => Kind switch
+    /// <summary>诊断文本最多写出的节点数。</summary>
+    internal const int TextNodes = 1024;
+
+    /// <summary>诊断文本。项是共享子项很多的有向无环图，逐路径展开会按深度指数增长：写满 <see cref="TextNodes"/> 个节点后，其余的写成省略号。</summary>
+    public override string ToString() => Text(new StrongBox<int>(TextNodes));
+
+    private string Text(StrongBox<int> left) => left.Value-- <= 0 ? "…" : Kind switch
     {
         TermKind.Constant => Width == 64 && Bits == 0 ? "0" : $"{(long)Bits}",
         TermKind.Atom => Atom switch
@@ -99,30 +105,30 @@ internal sealed class Term
         },
         TermKind.Operation => Op switch
         {
-            OpCode.Binary => $"({Args[0]} {BinOp} {Args[1]})",
-            OpCode.Unary => $"{(UnOp)Aux}({Args[0]})",
-            OpCode.Convert => $"{Conv}{Width}({Args[0]})",
-            OpCode.Compare => $"({Args[0]} {Cond} {Args[1]})",
-            OpCode.Not => $"!{Args[0]}",
-            OpCode.And => $"({Args[0]} && {Args[1]})",
-            OpCode.Or => $"({Args[0]} || {Args[1]})",
-            OpCode.Choice => $"({Args[0]} ? {Args[1]} : {Args[2]})",
-            _ => $"{Op}({string.Join(", ", Args.Select(a => a.ToString()))})",
+            OpCode.Binary => $"({Args[0].Text(left)} {BinOp} {Args[1].Text(left)})",
+            OpCode.Unary => $"{(UnOp)Aux}({Args[0].Text(left)})",
+            OpCode.Convert => $"{Conv}{Width}({Args[0].Text(left)})",
+            OpCode.Compare => $"({Args[0].Text(left)} {Cond} {Args[1].Text(left)})",
+            OpCode.Not => $"!{Args[0].Text(left)}",
+            OpCode.And => $"({Args[0].Text(left)} && {Args[1].Text(left)})",
+            OpCode.Or => $"({Args[0].Text(left)} || {Args[1].Text(left)})",
+            OpCode.Choice => $"({Args[0].Text(left)} ? {Args[1].Text(left)} : {Args[2].Text(left)})",
+            _ => $"{Op}({string.Join(", ", Args.Select(a => a.Text(left)))})",
         },
-        TermKind.Read => $"[{Args[0]}]@{Aux}",
-        TermKind.Tuple => $"{{{string.Join(", ", Args.Select(a => a.ToString()))}}}",
-        TermKind.Address => $"&{Args[0]}",
+        TermKind.Read => $"[{Args[0].Text(left)}]@{Aux}",
+        TermKind.Tuple => $"{{{string.Join(", ", Args.Select(a => a.Text(left)))}}}",
+        TermKind.Address => $"&{Args[0].Text(left)}",
         _ => Root switch
         {
-            RootKind.Field => $"{Args[0]}.{Path}",
+            RootKind.Field => $"{Args[0].Text(left)}.{Path}",
             RootKind.Static => $"{Path}",
-            RootKind.Element => $"{Args[0]}[{Args[1]}]{(Path.Count > 0 ? "." + Path : "")}",
-            RootKind.MultiElement => $"{Args[0]}[{string.Join(",", Args.Skip(1))}]{(Path.Count > 0 ? "." + Path : "")}",
-            RootKind.Reference => $"*{Args[0]}{(Path.Count > 0 ? "." + Path : "")}",
+            RootKind.Element => $"{Args[0].Text(left)}[{Args[1].Text(left)}]{(Path.Count > 0 ? "." + Path : "")}",
+            RootKind.MultiElement => $"{Args[0].Text(left)}[{string.Join(",", Args.Skip(1).Select(a => a.Text(left)))}]{(Path.Count > 0 ? "." + Path : "")}",
+            RootKind.Reference => $"*{Args[0].Text(left)}{(Path.Count > 0 ? "." + Path : "")}",
             RootKind.Cell => $"cell{Aux}:{TermTable.CellVariable(this)}{(TermTable.PathOf(this).Count > 0 ? "." + TermTable.PathOf(this) : "")}",
-            RootKind.Length => $"len({Args[0]})",
-            RootKind.StringLength => $"slen({Args[0]})",
-            _ => $"bound({Args[0]},{Aux})",
+            RootKind.Length => $"len({Args[0].Text(left)})",
+            RootKind.StringLength => $"slen({Args[0].Text(left)})",
+            _ => $"bound({Args[0].Text(left)},{Aux})",
         },
     };
 }

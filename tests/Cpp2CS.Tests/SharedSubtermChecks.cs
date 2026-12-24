@@ -1,5 +1,6 @@
 using Cpp2CS.Ir;
 using Cpp2CS.Recovery.Effects;
+using Cpp2CS.Recovery.Inlining;
 using Cpp2CS.Recovery.Values;
 
 namespace Cpp2CS.Tests;
@@ -24,5 +25,14 @@ internal static class SharedSubtermChecks
         var effect = Within<object>(() => MachineEffects.Computation(value, new(ReferenceEqualityComparer.Instance)), "作用按节点汇总");
         check.True(effect is EffectSummary { Exceptions: ExceptionEffect.Other, Kinds: EffectKind.None }, "最深处的除法仍算进作用");
         check.True(Within<object>(() => value.Equals(value), "同一个值不逐路径比较") is true, "值与自己相等");
+
+        var terms = new TermTable(null!);
+        var leaf = terms.Constant(7, 32);
+        var term = leaf;
+        for (var i = 0; i < Depth; i++) term = terms.Operation(OpCode.OutOfRange, 0, 1, null, term, term);
+        var text = Within(term.ToString, "诊断文本有上限") ?? "";
+        check.True(text.Contains('…') && text.Length < Term.TextNodes * 32, "超长的诊断文本以省略号收尾");
+        var small = terms.Operation(OpCode.OutOfRange, 0, 1, null, terms.Operation(OpCode.OutOfRange, 0, 1, null, leaf, leaf), leaf);
+        check.Equal("OutOfRange(OutOfRange(7, 7), 7)", small.ToString(), "反例：短的诊断文本完整写出");
     }
 }
