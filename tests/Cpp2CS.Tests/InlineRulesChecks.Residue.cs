@@ -21,6 +21,7 @@ internal static partial class InlineRulesChecks
         Residue_ReceiverNotGuessed(check);
         Residue_MergedCopy(check);
         Residue_HelperAfterMatch(check);
+        Residue_TermsAgree(check);
         Residue_OwnChecksLookAlike(check);
         Residue_FieldGivenToConstructor(check);
         Residue_ReadAgainAfterCheck(check);
@@ -334,5 +335,108 @@ internal static partial class InlineRulesChecks
         var other = terms.Atom(AtomKind.Argument, 3, 64);
         other.Hint = zero.Hint;
         check.True(Solve(other) is null, "残差：类型不相容的对象");
+    }
+
+    /// <summary>项的归一不改变取值，判定不与取值矛盾：随机造式子，两边都按定义算出来比。</summary>
+    private static void Residue_TermsAgree(Assertions check)
+    {
+        var f = new Lab();
+        var random = new Random(20);
+        static ulong Mask(int width) => width >= 64 ? ulong.MaxValue : (1UL << width) - 1;
+        static long Signed(ulong bits, int width) => (long)(bits << (64 - width)) >> (64 - width);
+        static ulong? Apply(BinOp op, ulong x, ulong y, int width) => op switch
+        {
+            BinOp.Add => x + y, BinOp.Sub => x - y, BinOp.Mul => x * y, BinOp.And => x & y, BinOp.Or => x | y, BinOp.Xor => x ^ y,
+            BinOp.Shl when y < (ulong)width => x << (int)y, BinOp.LShr when y < (ulong)width => x >> (int)y, BinOp.AShr when y < (ulong)width => (ulong)(Signed(x, width) >> (int)y),
+            BinOp.UDiv when y != 0 => x / y, BinOp.URem when y != 0 => x % y,
+            BinOp.SDiv when y != 0 && Signed(y, width) != -1 => (ulong)(Signed(x, width) / Signed(y, width)), BinOp.SRem when y != 0 && Signed(y, width) != -1 => (ulong)(Signed(x, width) % Signed(y, width)),
+            _ => null,
+        } & Mask(width);
+        static bool Holds(Cond cond, ulong x, ulong y, int width) => cond switch
+        {
+            Cond.Eq => x == y, Cond.Ne => x != y, Cond.Ult => x < y, Cond.Ule => x <= y, Cond.Ugt => x > y, Cond.Uge => x >= y,
+            Cond.Slt => Signed(x, width) < Signed(y, width), Cond.Sle => Signed(x, width) <= Signed(y, width), Cond.Sgt => Signed(x, width) > Signed(y, width), Cond.Sge => Signed(x, width) >= Signed(y, width),
+            _ => throw new NotSupportedException(cond.ToString()),
+        };
+        BinOp[] operations = [BinOp.Add, BinOp.Add, BinOp.Sub, BinOp.Mul, BinOp.And, BinOp.Or, BinOp.Xor, BinOp.Shl, BinOp.LShr, BinOp.AShr, BinOp.UDiv, BinOp.URem, BinOp.SDiv, BinOp.SRem];
+        Cond[] conditions = [Cond.Eq, Cond.Eq, Cond.Ne, Cond.Ult, Cond.Ule, Cond.Ugt, Cond.Uge, Cond.Slt, Cond.Sle, Cond.Sgt, Cond.Sge];
+        ulong[] corners = [0, 1, 2, 3, 0x7f, 0x80, 0xff, 0x7fffffff, 0x80000000, 0xffffffff, 0x8000000000000000, ulong.MaxValue];
+        var (wrong, decided) = (new List<string>(), 0);
+        for (var round = 0; round < 6000; round++)
+        {
+            var terms = new TermTable(f.E.Types);
+            var solver = new Solver(terms, f.E.Types);
+            var atoms = new Dictionary<Term, ulong>(ReferenceEqualityComparer.Instance);
+            ulong Pick(int width) => (random.Next(4) == 0 ? (ulong)random.NextInt64() : corners[random.Next(corners.Length)]) & Mask(width);
+            (Term Term, ulong Value) Atom(int width)
+            {
+                var bit = random.Next(3) == 0;
+                var term = terms.Atom(AtomKind.Argument, (random.Next(2), width, bit), width, bit);
+                if (!atoms.TryGetValue(term, out var value)) atoms[term] = value = bit ? (ulong)random.Next(2) : Pick(width);
+                return (term, value);
+            }
+            (Term Term, ulong Value) Condition(int depth)
+            {
+                if (depth == 0 || random.Next(5) == 0) return Atom(8) is var (truth, held) ? (terms.ToBit(truth), held != 0 ? 1UL : 0) : default;
+                if (random.Next(5) == 0) return Condition(depth - 1) is var (inner, known) ? (terms.Not(inner), known ^ 1) : default;
+                var width = random.Next(2) == 0 ? 32 : 8;
+                var (left, right) = (Number(width, depth - 1), random.Next(3) == 0 ? Number(width, depth - 1) : Constant(width));
+                var cond = conditions[random.Next(conditions.Length)];
+                return (terms.Compare(cond, left.Term, right.Term), Holds(cond, left.Value, right.Value, width) ? 1UL : 0);
+            }
+            (Term Term, ulong Value) Constant(int width) => Pick(width) is var value ? (terms.Constant(value, width), value) : default;
+            (Term Term, ulong Value) Number(int width, int depth)
+            {
+                if (depth == 0) return random.Next(2) == 0 ? Atom(width) : Constant(width);
+                switch (random.Next(6))
+                {
+                    case 0:
+                        var (chosen, yes, no) = (Condition(depth - 1), random.Next(2) == 0 ? Constant(width) : Number(width, depth - 1), Constant(width));
+                        return (terms.Choice(chosen.Term, yes.Term, no.Term, width), chosen.Value != 0 ? yes.Value : no.Value);
+                    case 1:
+                        var from = width == 8 ? 32 : width == 32 && random.Next(2) == 0 ? 64 : 8;
+                        var source = Number(from, depth - 1);
+                        var kind = from > width ? ConvKind.Truncate : random.Next(2) == 0 ? ConvKind.ZeroExtend : ConvKind.SignExtend;
+                        return (terms.Convert(kind, source.Term, width), (kind == ConvKind.SignExtend ? (ulong)Signed(source.Value, from) : source.Value) & Mask(width));
+                    case 2 when Condition(depth - 1) is var (truth, held):
+                        return (terms.Widen(truth, width), held);
+                    default:
+                        var op = operations[random.Next(operations.Length)];
+                        var (left, right) = (Number(width, depth - 1), random.Next(3) == 0 ? Number(width, depth - 1) : Constant(width));
+                        if (width == 8 && op is BinOp.Shl or BinOp.LShr or BinOp.AShr || Apply(op, left.Value, right.Value, width) is not { } result) return left;
+                        return (terms.Binary(op, left.Term, right.Term, width), result);
+                }
+            }
+            ulong Evaluate(Term term)
+            {
+                if (term.IsConstant) return term.Bits;
+                if (term.Kind == TermKind.Atom) return atoms[term];
+                var args = term.Args.Select(Evaluate).ToArray();
+                return term.Op switch
+                {
+                    OpCode.Binary => Apply(term.BinOp, args[0], args[1] & Mask(term.Width), term.Width) ?? throw new InvalidOperationException(term.ToString()),
+                    OpCode.Compare => Holds(term.Cond, args[0], args[1], Math.Max(term.Args[0].Width, term.Args[1].Width)) ? 1UL : 0,
+                    OpCode.Not => args[0] == 0 ? 1UL : 0,
+                    OpCode.ToBit => args[0] != 0 ? 1UL : 0,
+                    OpCode.And => args[0] & args[1],
+                    OpCode.Or => args[0] | args[1],
+                    OpCode.Choice => args[0] != 0 ? args[1] : args[2],
+                    OpCode.Convert => (term.Conv == ConvKind.SignExtend ? (ulong)Signed(args[0], term.Args[0].Width) : args[0]) & Mask(term.Width),
+                    _ => throw new NotSupportedException(term.ToString()),
+                };
+            }
+            var number = Number(32, 3);
+            if (Evaluate(number.Term) != number.Value) wrong.Add($"{number.Term} 应为 {number.Value:x}");
+            // 几个成立的条件之下判断另一个条件。
+            var known = System.Collections.Immutable.ImmutableList<Term>.Empty;
+            for (var i = 0; i < 3; i++)
+                if (Condition(2) is var (literal, holds)) known = known.Add(holds != 0 ? literal : terms.Not(literal));
+            var asked = Condition(2);
+            if (Evaluate(asked.Term) != asked.Value) wrong.Add($"{asked.Term} 应为 {asked.Value}");
+            if (solver.Decide(known, asked.Term) is not { } answer) continue;
+            decided++;
+            if (answer != (asked.Value != 0)) wrong.Add($"已知 {string.Join("，", known)}，{asked.Term} 判为 {answer}");
+        }
+        check.True(wrong.Count == 0 && decided > 500, $"残差：项的取值与判定（判定 {decided} 次）{string.Join("；", wrong.Take(3))}");
     }
 }
