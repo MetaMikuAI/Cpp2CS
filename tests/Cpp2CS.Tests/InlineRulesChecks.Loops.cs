@@ -18,6 +18,9 @@ internal static partial class InlineRulesChecks
         Loops_StructCarriedOver(check);
         Loops_StorageCarriedOver(check);
         Loops_AddressKept(check);
+        Loops_FilledByCall(check);
+        Loops_Shape(check);
+        Loops_Nested(check);
         Loops_ObjectMadeInside(check);
         Loops_SameTurn(check);
         Loops_Found(check);
@@ -198,6 +201,81 @@ internal static partial class InlineRulesChecks
             }
             var caller = f.Caller(f.E.Void, ("n", f.E.Int32));
             check.Equal(read, Lab.Found(f.Fold(caller, Body(caller, read, true), (run, Body(run, true, false))), run) is not null, read ? "环：每一圈把局部的地址按指针交出去" : "环：地址交出去之后，下一圈里读的已经不是写进去的");
+        }
+    }
+
+    /// <summary>环外的局部由圈里的调用经引用填写：第二圈开始时里面是上一圈的调用留下的。</summary>
+    private static void Loops_FilledByCall(Assertions check)
+    {
+        var f = new Lab();
+        var hidden = f.Hidden(f.Pool, "Done", f.E.Void);
+        var fill = f.Method(f.Pool, "Fill", f.E.Void, ("r", new ByRefRef(f.E.Int32)));
+        var run = f.Method(f.Pool, "Run", f.E.Void, ("n", f.E.Int32));
+        ManagedBody Body(MethodDef method, bool ask, bool pending)
+        {
+            var (i, c, p, x) = (f.Local(1, f.E.Int32), f.Local(2, f.E.Int32), f.Local(3, new ByRefRef(f.E.Int32)), f.Local(4, f.E.Int32));
+            return f.Blocks(method,
+                (1, [f.Let(1, c, f.Int(0)), f.Let(2, p, new AddressValue(c)), new ManagedJump(3, Lab.To(3, (i, f.Int(0))))]),
+                (3, [new ManagedBranch(3, f.Equal(i, f.Arg(0, f.E.Int32), Cond.Slt), Lab.To(5), Lab.To(9))]),
+                (5, [f.Let(5, x, new IndirectValue(p, f.E.Int32, 32)), new ManagedBranch(5, f.Equal(x, f.Int(0)), Lab.To(7), Lab.To(6))]),
+                (6, [.. ask ? new ManagedStatement[] { f.Call(6, f.Look, null, null) } : [], new ManagedJump(6, Lab.To(7))]),
+                (7, [f.Call(7, fill, null, null, p), new ManagedJump(8, Lab.To(3, (i, new BinaryValue(BinOp.Add, i, f.Int(1), f.E.Int32, 32))))]),
+                (9, [pending ? f.Secret(9, hidden, null, null) : f.Call(9, hidden, null, null), new ManagedReturn(10, null)]));
+        }
+        var caller = f.Caller(f.E.Void, ("n", f.E.Int32));
+        check.True(Lab.Found(f.Fold(caller, Body(caller, false, true), (run, Body(run, true, false))), run) is null, "环：环外的局部由圈里的调用填写，从第二圈起才不同");
+    }
+
+    /// <summary>while (Next()) { x = Read(); if (x < 0) throw; if (x == 0) return i; i++ } return -1：先判断还是先做、哪个出口、返回什么、抛不抛都要对。</summary>
+    private static void Loops_Shape(Assertions check)
+    {
+        foreach (var (name, early, last, guard, first, expected) in new[] { ("相同", 0, -1, true, false, true), ("从中间出去时多加一", 1, -1, true, false, false), ("走完时返回别的", 0, 0, true, false, false),
+            ("少了抛出", 0, -1, false, false, false), ("先做一次再判断", 0, -1, true, true, false) })
+        {
+            var f = new Lab();
+            var (next, read) = (f.Method(f.Pool, "Next", f.E.Bool), f.Method(f.Pool, "Read", f.E.Int32));
+            var hidden = f.Hidden(f.Pool, "Begin", f.E.Void);
+            var run = f.Method(f.Pool, "Run", f.E.Int32);
+            ManagedBody Body(MethodDef method, int offset, int end, bool thrown, bool ahead, bool pending)
+            {
+                var (i, x, more, r) = (f.Local(1, f.E.Int32), f.Local(2, f.E.Int32), f.Local(3, f.E.Bool), f.Local(4, f.E.Int32));
+                ManagedValue Plus(int by) => new BinaryValue(BinOp.Add, i, f.Int(by), f.E.Int32, 32);
+                return f.Blocks(method,
+                    (1, [pending ? f.Secret(1, hidden, null, null) : f.Call(1, hidden, null, null), new ManagedJump(2, Lab.To(ahead ? 5ul : 3, (i, f.Int(0))))]),
+                    (3, [f.Call(3, next, more, null), new ManagedBranch(4, more, Lab.To(5), Lab.To(9, (r, f.Int(end))))]),
+                    (5, [f.Call(5, read, x, null), .. thrown ? new ManagedStatement[] { new ManagedCheck(6, f.Equal(x, f.Int(0), Cond.Slt), Env.Ref(f.E.NreCtor)) } : [],
+                        new ManagedBranch(7, f.Equal(x, f.Int(0)), Lab.To(9, (r, offset == 0 ? i : Plus(offset))), Lab.To(8))]),
+                    (8, [new ManagedJump(8, Lab.To(3, (i, Plus(1))))]),
+                    (9, [new ManagedReturn(9, r)]));
+            }
+            var caller = f.Caller(f.E.Int32);
+            check.Equal(expected, Lab.Found(f.Fold(caller, Body(caller, early, last, guard, first, true), (run, Body(run, 0, -1, true, false, false))), run) is not null, $"环：几个出口，{name}");
+        }
+    }
+
+    /// <summary>for i { for j { Put(i, j) } }：里层从零开始还是从 i 开始，外层第一圈看不出来。</summary>
+    private static void Loops_Nested(Assertions check)
+    {
+        foreach (var same in new[] { true, false })
+        {
+            var f = new Lab();
+            var put = f.Method(f.Pool, "Put", f.E.Void, ("a", f.E.Int32), ("b", f.E.Int32));
+            var hidden = f.Hidden(f.Pool, "Done", f.E.Void);
+            var run = f.Method(f.Pool, "Run", f.E.Void, ("n", f.E.Int32));
+            ManagedBody Body(MethodDef method, bool zero, bool pending)
+            {
+                var (i, j) = (f.Local(1, f.E.Int32), f.Local(2, f.E.Int32));
+                ManagedValue Next(LocalValue l) => new BinaryValue(BinOp.Add, l, f.Int(1), f.E.Int32, 32);
+                return f.Blocks(method,
+                    (1, [new ManagedJump(1, Lab.To(3, (i, f.Int(0))))]),
+                    (3, [new ManagedBranch(3, f.Equal(i, f.Arg(0, f.E.Int32), Cond.Slt), Lab.To(5, (j, zero ? f.Int(0) : i)), Lab.To(9))]),
+                    (5, [new ManagedBranch(5, f.Equal(j, f.Arg(0, f.E.Int32), Cond.Slt), Lab.To(6), Lab.To(8))]),
+                    (6, [f.Call(6, put, null, null, i, j), new ManagedJump(7, Lab.To(5, (j, Next(j))))]),
+                    (8, [new ManagedJump(8, Lab.To(3, (i, Next(i))))]),
+                    (9, [pending ? f.Secret(9, hidden, null, null) : f.Call(9, hidden, null, null), new ManagedReturn(10, null)]));
+            }
+            var caller = f.Caller(f.E.Void, ("n", f.E.Int32));
+            check.Equal(same, Lab.Found(f.Fold(caller, Body(caller, same, true), (run, Body(run, true, false))), run) is not null, same ? "环：里外两层" : "环：里外两层，里层从外层的计数开始");
         }
     }
 

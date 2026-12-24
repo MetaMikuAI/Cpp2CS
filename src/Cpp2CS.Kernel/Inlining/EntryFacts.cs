@@ -547,7 +547,7 @@ internal sealed class EntryFacts
                         {
                             if (post.Parameter >= 0) continue;
                             var field = new FieldValue(a.Target, post.Field, post.Type, post.Width);
-                            if ((post.Constant is { } bits ? new ConstantValue(bits, post.Type, post.Width) : post.Argument is { } i ? made.Arguments[i] : null) is { } content
+                            if ((post.Constant is { } bits ? new ConstantValue(bits, post.Type, post.Width) : post.Argument is { } i && made.Arguments[i].Width == post.Width ? made.Arguments[i] : null) is { } content
                                 && Evaluable(content) && !Mentions(content, variable) && !MemoryReads(content).Any() && Settled(content, facts)) facts.Known[field] = content;
                         }
                     break;

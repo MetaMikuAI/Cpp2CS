@@ -22,6 +22,9 @@ internal static partial class InlineRulesChecks
         Residue_MergedCopy(check);
         Residue_HelperAfterMatch(check);
         Residue_TermsAgree(check);
+        Residue_BoundsLearned(check);
+        Residue_HelperRunsConstructor(check);
+        Residue_HelperCallsItself(check);
         Residue_OwnChecksLookAlike(check);
         Residue_FieldGivenToConstructor(check);
         Residue_ReadAgainAfterCheck(check);
@@ -206,7 +209,8 @@ internal static partial class InlineRulesChecks
     /// <summary>判过字段非空、又读了一次，之后有别的调用：读进局部的那一份仍非空。</summary>
     private static void Residue_ReadAgainAfterCheck(Assertions check)
     {
-        foreach (var (name, tested, expected) in new[] { ("判过非空之后重读的字段", Cond.Ne, true), ("没有判过空的字段", Cond.Slt, false), ("判过是空的字段", Cond.Eq, false) })
+        foreach (var (name, tested, shared, expected) in new[] { ("判过非空之后重读的字段", Cond.Ne, false, true), ("没有判过空的字段", Cond.Slt, false, false), ("判过是空的字段", Cond.Eq, false, false),
+            ("每次读取之后都有屏障，两次之间别的线程能改的字段", Cond.Ne, true, false) })
         {
             var f = new Lab();
             var text = f.E.AddField(f.Host, "text", FieldAttributes.Public | FieldAttributes.Static, f.Object);
@@ -216,7 +220,7 @@ internal static partial class InlineRulesChecks
             var (first, second) = (f.Local(1, f.Object), f.Local(2, f.Object));
             ManagedValue Text() => new StaticFieldValue(Env.Ref(text), f.Object, 64);
             // 检查的条件成立时抛出：要的是相反的那一边。
-            ManagedStatement[] before = tested == Cond.Slt ? [] : [f.Let(0x10, first, Text()), new ManagedCheck(0x11, f.Equal(first, f.Null(f.Object), tested == Cond.Ne ? Cond.Eq : Cond.Ne), Env.Ref(f.E.NreCtor))];
+            ManagedStatement[] before = tested == Cond.Slt ? [] : [f.Let(0x10, first, Text()), .. shared ? new ManagedStatement[] { f.Call(0x10, f.Look, null, null) } : [], new ManagedCheck(0x11, f.Equal(first, f.Null(f.Object), tested == Cond.Ne ? Cond.Eq : Cond.Ne), Env.Ref(f.E.NreCtor))];
             var result = f.Fold(caller, f.One(caller, [.. before, f.Let(0x12, second, Text()), f.Call(0x13, f.Look, null, null), f.Secret(0x14, core, null, null, second), new ManagedReturn(0x15, null)]),
                 (run, f.Blocks(run, (1, [new ManagedBranch(1, f.Equal(f.Arg(0, f.Object), f.Null(f.Object)), Lab.To(8), Lab.To(2))]), (2, [f.Call(2, core, null, null, f.Arg(0, f.Object)), new ManagedReturn(3, null)]),
                     (8, [f.Call(8, f.Use, null, null, f.Null(f.Object)), new ManagedReturn(9, null)]))));
@@ -438,5 +442,71 @@ internal static partial class InlineRulesChecks
             if (answer != (asked.Value != 0)) wrong.Add($"已知 {string.Join("，", known)}，{asked.Term} 判为 {answer}");
         }
         check.True(wrong.Count == 0 && decided > 500, $"残差：项的取值与判定（判定 {decided} 次）{string.Join("；", wrong.Take(3))}");
+    }
+
+    /// <summary>访问过的数组元素说明下标在界内；下标或数组换过、元素不一定访问到时不算。</summary>
+    private static void Residue_BoundsLearned(Assertions check)
+    {
+        var f = new Lab();
+        var list = new ArrayRef(f.E.Int32, 1);
+        var next = f.Method(f.Pool, "Next", f.E.Void, ("a", f.E.Int32), ("i", new ByRefRef(f.E.Int32)));
+        var caller = f.Caller(f.E.Void, ("a", list), ("b", list), ("n", f.E.Int32), ("c", f.E.Bool));
+        var (a, i, x, p) = (f.Local(1, list), f.Local(2, f.E.Int32), f.Local(3, f.E.Int32), f.Local(4, new ByRefRef(list)));
+        ManagedValue At(ManagedValue index) => new ArrayElementValue(a, index, f.E.Int32, 32);
+        bool Known(ManagedValue index, params ManagedStatement[] after)
+        {
+            var body = f.One(caller, [f.Let(1, a, f.Arg(0, list)), f.Let(2, i, f.Arg(2, f.E.Int32)), f.Call(3, f.Look, null, null), .. after, new ManagedReturn(0x20, null)]);
+            var state = new EntryFacts(Recovery.Inlining.Program.Compile(body, f.E.Types)).At(body.Blocks[0].Address, 3 + after.Length);
+            return state.Literals.Any(l => l is { Value: true, Key: ComparisonValue { Condition: Cond.Ult, Left: var left, Right: ArrayLengthValue } } && left.Equals(index));
+        }
+        check.True(Known(f.Arg(2, f.E.Int32), f.Let(5, x, At(i))) && Known(f.Int(5), f.Let(5, x, At(f.Int(5))), f.Let(6, x, At(f.Int(3)))), "残差：访问过的下标在界内，常量下标留最大的");
+        check.True(!Known(i, f.Call(5, next, null, null, At(i), new AddressValue(i))), "残差：访问时把下标按引用交了出去");
+        check.True(!Known(f.Int(5), f.Let(5, x, new ChoiceValue(f.Arg(3, f.E.Bool), At(f.Int(5)), f.Int(0), f.E.Int32, 32))), "残差：元素只在一种情形下访问");
+        check.True(!Known(f.Int(5), f.Let(5, x, At(f.Int(5))), f.Let(6, a, f.Arg(1, list))), "残差：访问之后换了数组");
+        check.True(!Known(f.Int(5), f.Let(5, x, At(f.Int(5))), f.Let(6, p, new AddressValue(a)), new ManagedStore(7, new IndirectValue(p, list, 64), f.Arg(1, list))), "残差：访问之后经引用换了数组");
+        check.True(!Known(f.Int(5), f.Let(4, p, new AddressValue(a)), f.Let(5, x, At(f.Int(5))), f.Call(6, f.Look, null, null)), "残差：数组的地址早就交了出去");
+    }
+
+    /// <summary>展开的私有方法在另一个类里：那个类有静态构造时，调用它先运行静态构造，调用方里没有。</summary>
+    private static void Residue_HelperRunsConstructor(Assertions check)
+    {
+        foreach (var initialized in new[] { false, true })
+        {
+            var f = new Lab();
+            var gate = f.Class("Gate");
+            if (initialized) f.E.AddMethod(gate, ".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.RTSpecialName, f.E.Void);
+            var native = f.Hidden(f.Pool, "Native", f.E.Void, ("x", f.E.Int32));
+            var core = f.E.AddMethod(gate, "Core", MethodAttributes.Assembly | MethodAttributes.Static, f.E.Void, ("x", f.E.Int32));
+            var put = f.Method(f.Pool, "Put", f.E.Void, ("x", f.E.Int32));
+            var wrap = f.Method(f.Pool, "Wrap", f.E.Void, ("x", f.E.Int32));
+            var caller = f.Caller(f.E.Void, ("n", f.E.Int32));
+            var n = f.Arg(0, f.E.Int32);
+            var result = f.Fold(caller, f.One(caller, f.Secret(0x10, native, null, null, n), f.Call(0x11, put, null, null, n), new ManagedReturn(0x12, null)),
+                (core, f.One(core, f.Call(1, put, null, null, n), new ManagedReturn(2, null))),
+                (wrap, f.One(wrap, f.Call(1, native, null, null, n), f.Call(2, core, null, null, n), new ManagedReturn(3, null))));
+            check.Equal(!initialized, Lab.Found(result, wrap) is not null, initialized ? "残差：展开的方法所在的类有静态构造" : "残差：展开的方法在另一个类里");
+        }
+    }
+
+    /// <summary>展开的私有方法调用自己：调用方里只内联了一层，里面那次照常调用；传的次数不同就不是。</summary>
+    private static void Residue_HelperCallsItself(Assertions check)
+    {
+        foreach (var same in new[] { true, false })
+        {
+            var f = new Lab();
+            var native = f.Hidden(f.Pool, "Native", f.E.Void, ("x", f.E.Int32));
+            var core = f.Hidden(f.Pool, "Core", f.E.Void, ("x", f.E.Int32));
+            var put = f.Method(f.Pool, "Put", f.E.Void, ("x", f.E.Int32));
+            var wrap = f.Method(f.Pool, "Wrap", f.E.Void, ("x", f.E.Int32));
+            var caller = f.Caller(f.E.Void, ("n", f.E.Int32));
+            ManagedStatement[] Core(ulong at, int step, bool pending) => [f.Call(at, put, null, null, f.Arg(0, f.E.Int32)), pending ? f.Secret(at + 1, core, null, null, Less(step)) : f.Call(at + 1, core, null, null, Less(step))];
+            ManagedValue Less(int step) => new BinaryValue(BinOp.Sub, f.Arg(0, f.E.Int32), f.Int(step), f.E.Int32, 32);
+            ManagedBody Whole(MethodDef method, ManagedStatement[] before, int step, bool pending, ulong at) => f.Blocks(method,
+                (at, [.. before, new ManagedBranch(at + 1, f.Equal(f.Arg(0, f.E.Int32), f.Int(0), Cond.Sgt), Lab.To(at + 4), Lab.To(at + 8))]),
+                (at + 4, [.. Core(at + 4, step, pending), new ManagedJump(at + 6, Lab.To(at + 8))]), (at + 8, [new ManagedReturn(at + 8, null)]));
+            var result = f.Fold(caller, Whole(caller, [f.Secret(0x10, native, null, null, f.Arg(0, f.E.Int32))], same ? 1 : 2, true, 0x10),
+                (core, Whole(core, [], 1, false, 1)), (wrap, f.One(wrap, f.Call(1, native, null, null, f.Arg(0, f.E.Int32)), f.Call(2, core, null, null, f.Arg(0, f.E.Int32)), new ManagedReturn(3, null))));
+            check.Equal(same, Lab.Found(result, wrap) is not null, same ? "残差：展开的方法调用自己" : "残差：展开的方法调用自己，传的不同");
+        }
     }
 }
