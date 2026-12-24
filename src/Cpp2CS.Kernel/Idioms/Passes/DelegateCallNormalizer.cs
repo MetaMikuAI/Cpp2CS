@@ -208,12 +208,13 @@ internal sealed class DelegateCallNormalizer
             || signature.This is not { Pieces: [var receiver] } || !Field(registers.GetValueOrDefault(receiver.Register), 0x40)
             // 参数占满寄存器时 MethodInfo 在栈上，没有寄存器见证；目标与接收者同根已经指名这个委托。
             || signature.MethodInfo is { } info && !Field(registers.GetValueOrDefault(info.Register), 0x28)) return null;
-        if (signature.Parameters.Any(a => a.Passing == Passing.Stack)) return null;
+        // 栈上的参数在提升时按 Invoke 的签名补齐，那时要知道调用处的 SP。
+        if (signature.Parameters.Any(a => a.Passing == Passing.Stack) && call.StackPointer is null && !call.Sources.Any(r => r.Bank == Bank.Stack)) return null;
         if (call.Memory.Length > 0 && !invoke.Equals(call.Resolved)) return null;
         // 经指针访问的局部单元属于这次调用，随调用保留。
         var sources = signature.Parameters.SelectMany(a => a.Pieces).Select(p => p.Register)
             .Concat(signature.Return is { Passing: Passing.Indirect } indirect ? indirect.Pieces.Select(p => p.Register) : [])
-            .Concat(call.Sources.Where(r => r.Bank == Bank.Local)).Distinct().ToArray();
+            .Concat(call.Sources.Where(r => r.Bank is Bank.Local or Bank.Stack)).Distinct().ToArray();
         if (sources.Any(r => !registers.ContainsKey(r))) return null;
         // 约定规定被调方交还结果缓冲区的地址时，整数结果寄存器有确定的含义。完全共享的返回值由 C++ 的 void 函数写出，没有这个结果。
         Storage? returnedBuffer = signature.Return is { Passing: Passing.Indirect, Type: var returned } && !SharedTypes.IsVariableSized(returned)

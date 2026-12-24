@@ -247,9 +247,20 @@ internal static class DelegateCallChecks
         check.True(Win(shared, [(slots[0], Field(Root, ReceiverOffset)), (slots[1], buffer), (slots[2], Field(Root, MethodOffset))], out var open).Resolved is not null
             && open.Observed.Length == 0, "完全共享的返回值：缓冲区在实参之后，整数结果没有含义");
 
-        // 实参占满寄存器时余下的在栈上，这里没有它们的见证。
+        // 实参占满寄存器时余下的在栈上：目标与接收者已经指名这个委托，栈上的在提升时按 Invoke 的签名从调用处的 SP 取。
         var wide = fixture.Handler(fixture.Value("Large"), fixture.Object, fixture.Object, fixture.Object);
-        check.True(Win(wide, [.. shifted[..2], (slots[2], Root), (slots[3], Root)], out _).Resolved is null, "反例：有实参落在栈上的委托不改写");
+        Call Stacked((Storage, Expr)[] inputs, Expr? stackPointer)
+        {
+            var site = new Site(win.Convention, true, CallKind.Indirect, inputs);
+            var statements = site.Function.Blocks[0].Statements;
+            statements[statements.IndexOf(site.Call)] = site.Call with { StackPointer = stackPointer };
+            return site.Run(winFacts, wide);
+        }
+        (Storage, Expr)[] occupied = [.. shifted[..2], (slots[2], Root), (slots[3], Root)];
+        var below = new FrameAddress(-0x80);
+        check.True(Stacked(occupied, below) is { Resolved: not null, StackPointer: { } kept } named && kept == below && named.Sources.SequenceEqual([slots[2], slots[3], slots[0]]), "有实参落在栈上的委托照样改写，留着调用处的 SP");
+        check.True(Stacked(occupied, null).Resolved is null, "反例：不知道调用处的 SP，栈上的实参取不到");
+        check.True(Stacked([shifted[0], (slots[1], Field(Reread, ReceiverOffset)), (slots[2], Root), (slots[3], Root)], below).Resolved is null, "反例：有实参落在栈上，接收者又取自另一次读取");
         var full = fixture.Handler(fixture.Value("Large"), fixture.Object, fixture.Object);
         check.True(Win(full, [.. shifted[..2], (slots[2], Root), (slots[3], Root)], out _).Resolved is not null, "实参正好占满寄存器：MethodInfo 在栈上，目标与接收者同根即可");
     }
