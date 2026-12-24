@@ -131,7 +131,8 @@ internal sealed class Solver(TermTable terms, ManagedTypes? types = null)
         {
             if (trial.TryGetValue(t, out var tried)) return ReferenceEquals(tried, c);
             if (t.Width != c.Width && !(c.Kind == TermKind.Tuple && t.Width == 0)) return false;
-            if (t.Hint is { } declared && c.Hint is { } actual && !Compatible(declared, actual)) return false;
+            // 空引用没有自己的类型：项是驻留的，同一个零上记着的是第一次用到它的地方的类型。
+            if (!c.IsConstant && t.Hint is { } declared && c.Hint is { } actual && !Compatible(declared, actual)) return false;
             trial[t] = c;
             return true;
         }

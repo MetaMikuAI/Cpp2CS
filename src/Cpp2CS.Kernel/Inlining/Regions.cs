@@ -440,6 +440,9 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             if (unproved.Select(o => o.Path.Blocked).OfType<MethodRef>().Distinct().Count(m => Openable?.Invoke(m) == true) > 0) continue;
             var next = attempt.Solver.Snapshot();
             foreach (var (formal, value) in Narrowing(attempt, unproved)) next.TryAdd(formal, value);
+            // 对象形参传的是 null 时，用到它的一边在调用方没有了。没有别的线索才这样猜：它可能只是还没有绑定。
+            if (next.Count == seed.Count)
+                foreach (var formal in Unequal(attempt, unproved)) next.TryAdd(formal, attempt.Terms.Zero64);
             if (next.Count == seed.Count) return null;
             seed = next;
         }
@@ -469,6 +472,11 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
                 }
             }
     }
+
+    /// <summary>失败路径假设不是 null 的、还没有绑定的对象形参。接收者不算：对 null 调用实例方法已经抛出，猜了会盖住真正缺的内容（见 <see cref="MissingStorage"/>）。</summary>
+    private static IEnumerable<Term> Unequal(Attempt attempt, PathOutcome[] failed) => failed.SelectMany(o => o.Path.Phi).Select(attempt.Solver.Apply)
+        .Where(l => l.IsOp(OpCode.Compare) && l.Cond == Cond.Ne && l.Args[0].IsAtom(AtomKind.Formal) && l.Args[0] is { Key: not -1, Width: 64, Hint: { } type } && ManagedTypes.IsReferenceType(type) && l.Args[1] is { IsConstant: true, Bits: 0 })
+        .Select(l => l.Args[0]);
 
     // ---- 出口 ----
 
@@ -1388,6 +1396,9 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             }
             else if (!Mentioned(candidate.Template.Body, i) && type is not ByRefRef)
                 arguments[i] = attempt.Interpreter.IsStruct(type) ? new ComposedValue(type, []) : new ConstantValue(0, type, types.ValueWidth(type));
+            // 构造函数只在某个选项下才用到的对象（附加到父任务时的父任务）：选项已定、用不到它，传的是 null。传别的行为也一样，由复核确认。
+            else if (candidate.Kind is ReplacementKind.Construct or ReplacementKind.BaseConstructor && ManagedTypes.IsReferenceType(type))
+                arguments[i] = new ConstantValue(0, type, 64);
             else { failure = $"实参 {i} 没有确定"; return null; }
         }
         // 新局部在调用之前写好内容，再传它的地址。每片叶子都要解出。
