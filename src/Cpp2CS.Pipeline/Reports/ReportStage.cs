@@ -167,6 +167,10 @@ internal static class ReportStage
         }));
     }
 
+    /// <summary>写出的泛型定义与别的原生实例的核对结果，每个看过的实例一行。</summary>
+    public static void WriteInstances(string output, IReadOnlyList<MethodRecoveryResult> emitted, IReadOnlyDictionary<ManagedBody, (NativeMethodEntry Entry, string Result)[]> checks) =>
+        File.WriteAllLines(Path.Combine(output, "instances.tsv"), emitted.SelectMany(r => checks.GetValueOrDefault(r.Body!, []).Select(c => $"0x{r.Entry:x}\t{r.Method}\t0x{c.Entry.Address:x}\t{c.Entry.Instance}\t{c.Result}")));
+
     public static void WriteUnselected(string output, SelectionStage.Selection selection)
     {
         File.WriteAllLines(Path.Combine(output, "unselected-methods.tsv"), new[] { "method\tdefinition_index\tkind\tnative_entries" }.Concat(selection.Unselected.Select(m =>

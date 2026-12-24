@@ -1,6 +1,15 @@
 namespace Cpp2CS.Managed;
 
-/// <summary>随类型实参在编译期确定的条件：RuntimeHelpers.IsReferenceOrContainsReferences&lt;T&gt;()。</summary>
+/// <summary>源码里随类型实参在编译期确定的条件。</summary>
+internal enum TypeConditionKind
+{
+    /// <summary>RuntimeHelpers.IsReferenceOrContainsReferences&lt;T&gt;()。</summary>
+    ContainsReferences,
+    /// <summary>default(T) == null：T 是引用类型或 Nullable。</summary>
+    NullDefault,
+}
+
+/// <summary>随类型实参在编译期确定的条件（<see cref="TypeConditionKind"/>）：求值、按条件合成定义体、代入实参后只留执行的一份。</summary>
 internal static class TypeConditions
 {
     private const string Owner = "System.Runtime.CompilerServices.RuntimeHelpers";
@@ -21,13 +30,43 @@ internal static class TypeConditions
         _ => types.Kind(type) is null ? null : false,
     };
 
+    public static bool? Evaluate(TypeConditionKind kind, TypeRef type, ManagedTypes types) => kind == TypeConditionKind.ContainsReferences ? Evaluate(type, types) : NullDefault(type, types);
+
+    /// <summary>default(T) 装箱后是不是空引用。</summary>
+    private static bool? NullDefault(TypeRef type, ManagedTypes types) => type switch
+    {
+        GenericParameterRef { NativeShared: true } => null,
+        GenericParameterRef { IsReference: true } => true,
+        GenericParameterRef { Binding.Layout: { } layout } => NullDefault(layout, types),
+        GenericParameterRef => null,
+        _ when ManagedTypes.IsReferenceType(type) => true,
+        _ => types.Kind(type) is null ? null : type is DefinitionRef && !ManagedTypes.BoxesToObject(type),
+    };
+
+    /// <summary>条件写成的值；定义不能写它时为 null。</summary>
+    private static ManagedValue? Condition(TypeConditionKind kind, MethodDef method, TypeRef parameter, ManagedTypes types)
+    {
+        if (kind == TypeConditionKind.NullDefault) return new ComparisonValue(Cond.Eq, new ComposedValue(parameter, []), new ConstantValue(0, types.Object, 64), types.Boolean);
+        return Predicate(types) is { } predicate && ManagedAccess.Method(types, method.Owner, new(predicate, [], [parameter]), null)
+            ? new StaticCallValue(new(predicate, [], [parameter]), types.Boolean, types.ValueWidth(types.Boolean), Inlined: false) : null;
+    }
+
+    /// <summary>入口分支的条件确定时的值；不是类型条件，或实参还不确定时为 null。</summary>
+    private static bool? Holds(ManagedValue condition, ManagedTypes types) => condition switch
+    {
+        StaticCallValue { Method: { MethodArguments: [var argument] } predicate } when IsPredicate(predicate.Method) => Evaluate(argument, types),
+        ComparisonValue { Condition: Cond.Eq, Left: BoxValue { Operand: ComposedValue { Leaves.Count: 0, StructType: var boxed } }, Right: ConstantValue { Bits: 0 } } => NullDefault(boxed, types),
+        ComparisonValue { Condition: Cond.Eq, Left: ComposedValue { Leaves.Count: 0, StructType: var held }, Right: ConstantValue { Bits: 0 } } => NullDefault(held, types),
+        _ => null,
+    };
+
     /// <summary>
-    /// 按条件合成的定义体：T 是引用或含引用时执行 shared，否则执行 plain。两份原样保留，不挪动、不合并任何语句，
+    /// 按条件合成的定义体：条件成立（默认是 T 为引用或含引用）时执行 shared，否则执行 plain。两份原样保留，不挪动、不合并任何语句，
     /// 因此代入实参后（<see cref="Specialize"/>）得到的正是其中一份。
     /// </summary>
-    public static ManagedBody? Merge(ManagedBody shared, ManagedBody plain, TypeRef parameter, ManagedTypes types)
+    public static ManagedBody? Merge(ManagedBody shared, ManagedBody plain, TypeRef parameter, ManagedTypes types, TypeConditionKind kind = TypeConditionKind.ContainsReferences)
     {
-        if (Predicate(types) is not { } predicate || !ManagedAccess.Method(types, shared.Method.Method.Owner, new(predicate, [], [parameter]), null) || shared.Regions.Count + plain.Regions.Count > 0) return null;
+        if (shared.Regions.Count + plain.Regions.Count > 0 || Condition(kind, shared.Method.Method, parameter, types) is not { } condition) return null;
         var taken = shared.Blocks.Select(b => b.Address).ToHashSet();
         ulong Fresh(ulong address)
         {
@@ -52,7 +91,6 @@ internal static class TypeConditions
                 _ => mapped,
             };
         }
-        var condition = new StaticCallValue(new(predicate, [], [parameter]), types.Boolean, types.ValueWidth(types.Boolean), Inlined: false);
         ManagedBlock[] blocks = [new(entry, [new ManagedBranch(entry, condition, new(shared.Blocks[0].Address, []), new(labels[plain.Blocks[0].Address], []))]),
             .. shared.Blocks, .. plain.Blocks.Select(b => new ManagedBlock(labels[b.Address], b.Statements.Select(Statement).ToArray()))];
         return shared with { Blocks = blocks, EntryDefaults = [.. shared.EntryDefaults, .. plain.EntryDefaults.Select(v => names.GetValueOrDefault(v, v))] };
@@ -61,8 +99,8 @@ internal static class TypeConditions
     /// <summary>入口就按类型条件分成两份的方法体，条件已能确定时只留下执行的那一份；其余方法体原样返回。</summary>
     public static ManagedBody Specialize(ManagedBody body, ManagedTypes types)
     {
-        if (body.Regions.Count > 0 || body.Blocks[0].Statements is not [ManagedBranch { Condition: StaticCallValue { Method: { MethodArguments: [var argument] } predicate }, Taken: { Copies.Count: 0 } yes, Fallthrough: { Copies.Count: 0 } no }]
-            || !IsPredicate(predicate.Method) || Evaluate(argument, types) is not { } holds) return body;
+        if (body.Regions.Count > 0 || body.Blocks[0].Statements is not [ManagedBranch { Condition: var condition, Taken: { Copies.Count: 0 } yes, Fallthrough: { Copies.Count: 0 } no }]
+            || Holds(condition, types) is not { } holds) return body;
         var blocks = body.Blocks.ToDictionary(b => b.Address);
         var reached = new HashSet<ulong>();
         var pending = new Stack<ulong>([(holds ? yes : no).Target]);

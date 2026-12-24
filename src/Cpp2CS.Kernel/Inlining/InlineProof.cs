@@ -370,12 +370,21 @@ internal sealed class InlineProof
         var type = method.Concrete(method.Method.ReturnType);
         var result = ManagedTypes.IsVoid(type) ? null : new LocalValue(new Variable(Storage.Temp(0), 1), type, types.ValueWidth(type));
         var direct = new ManagedCall(0, new ManagedInvocation(target, self, args, false), result);
-        var expected = Program.Compile(new ManagedBody(method, [new ManagedBlock(0, [direct, new ManagedReturn(0, result)])]), types);
+        return Agrees(Program.Compile(new ManagedBody(method, [new ManagedBlock(0, [direct, new ManagedReturn(0, result)])]), types), template);
+    }
+
+    /// <summary>同一个方法实例的两份方法体整体相符：实参同名，联合执行的每条路径上事件、存储、返回与抛出都相同。含异常区域或环的比不了，不算相符。</summary>
+    internal bool Agrees(ManagedBody left, ManagedBody right) => left.Regions.Count + right.Regions.Count == 0 && Acyclic(left) && Acyclic(right)
+        && Agrees(Program.Compile(left, types), Program.Compile(right, types));
+
+    private bool Agrees(Program left, Program right)
+    {
+        var method = left.Method;
         var terms = new TermTable(types);
         var meter = new Meter(RegionProver.AttemptSteps);
         var interpreter = new Interpreter(types, new Solver(terms, types), evidence) { Meter = meter };
-        var receiver = interpreter.Atom(AtomKind.Argument, -1, self.Type);
-        var inputs = parameters.Select((t, i) => interpreter.Atom(AtomKind.Argument, i, t)).ToArray();
+        var receiver = method.Method.IsStatic ? null : interpreter.Atom(AtomKind.Argument, -1, method.Method.Owner.IsValueType ? new ByRefRef(method.DeclaringType) : method.DeclaringType);
+        var inputs = method.Method.Parameters.Select((p, i) => interpreter.Atom(AtomKind.Argument, i, method.Concrete(p.Type))).ToArray();
         var entry = new EventInfo(EventKind.Call, method, receiver, inputs, false);
         SideState Start(Program program)
         {
@@ -385,7 +394,7 @@ internal sealed class InlineProof
         }
         var path = new JointPath
         {
-            A = Start(expected), B = Start(template), Phi = [terms.Not(terms.Compare(Cond.Eq, receiver, terms.Zero64))],
+            A = Start(left), B = Start(right), Phi = receiver is null ? [] : [terms.Not(terms.Compare(Cond.Eq, receiver, terms.Zero64))],
         };
         var outcomes = new Joint(interpreter, Template, JointMode.Validation).Run(path, true);
         spent += meter.Used;

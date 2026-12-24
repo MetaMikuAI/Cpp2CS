@@ -181,6 +181,11 @@ public sealed class MethodDecompiler
     internal MethodRecoveryResult Reprove(MethodRecoveryResult original, IReadOnlyDictionary<MethodRef, ReplacedTemplate> replaced) =>
         SourceForm(Run(original.Method, original.Entry, replaced, allowReferrers: summaryDepth == 0));
 
+    /// <summary>实例的两份方法体整体相符，见 <see cref="InlineProof.Agrees(ManagedBody, ManagedBody)"/>。</summary>
+    internal bool Agrees(NativeMethodEntry entry, ManagedBody left, ManagedBody right) =>
+        new InlineProof(types, entry.Instance, m => Template(m, entry.Address), InlineEvidence.For(facts, types, entry.Instance, entry.Address, Summary, [], outermost: false))
+            .Agrees(left with { Method = entry.Instance }, right with { Method = entry.Instance });
+
     private MethodRecoveryResult Run(MethodRef method, ulong entry, IReadOnlyDictionary<MethodRef, ReplacedTemplate>? replaced = null, bool allowReferrers = false)
     {
         List<PassStep>? passes = facts.Options.Diagnostics.PassHits ? [] : null;

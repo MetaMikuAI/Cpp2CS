@@ -58,6 +58,7 @@ internal static class CoreProfile
         var skeleton = new Skeleton(facts.Model, types);
         var emitter = new BodyEmitter(skeleton, types, diagnostics: request.Options.Diagnostics);
         var proofs = InlinePublication.For(batch.Recovery, guard);
+        var conditions = ConditionalDefinitions.For(batch.Recovery, Create, guard);
         MethodRecoveryResult[] results;
         Dictionary<ManagedBody, EmissionProblem> problems;
         while (true)
@@ -71,7 +72,7 @@ internal static class CoreProfile
             var bodies = results.Where(r => r.Body is not null).Select(r => r.Body!);
             problems = request.KeepGoing ? emitter.CheckEach(bodies, EmissionPolicy.Recovered) : emitter.Check(bodies, EmissionPolicy.Recovered);
             DependencyClosure.Validate(results, problems);
-            if (!proofs.Retry(results, emitter, problems, recovered)) break;
+            if (!manifest.Step("instances", () => conditions.Run(results, emitter, problems, recovered, request.Jobs)) && !proofs.Retry(results, emitter, problems, recovered)) break;
             for (var i = 0; i < targets.Length; i++) targets[i] = recovered[targets[i].Method.Method];
             Complete();
         }
@@ -131,6 +132,7 @@ internal static class CoreProfile
         AccessReport.Write(output, access, bytes);
         var waist = ReportStage.WriteWaist(output, targets);
         ReportStage.WriteEmitted(output, emitted, skeleton, dependencyMethods);
+        ReportStage.WriteInstances(output, emitted, conditions.Results);
         var sourceProblems = SourceSuitability.Check(emitted.Select(r => r.Body!).Concat(partialEmitted.Select(r => r.Partial!)));
         ReportStage.WriteSourceProblems(output, sourceProblems);
         ReportStage.WriteUnselected(output, selection);

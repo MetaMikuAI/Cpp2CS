@@ -10,7 +10,7 @@ using Cpp2CS.Recovery.Inlining;
 
 namespace Cpp2CS.Tests;
 
-/// <summary>引用实例多执行一段、值类型实例没有时，按 IsReferenceOrContainsReferences&lt;T&gt;() 合成定义体的正反例。</summary>
+/// <summary>定义代入别的实例证不出相符时，按类型条件合成两份见证的正反例。</summary>
 internal static class ConditionalDefinitionChecks
 {
     private sealed class Layouts(TypeDef withReferences) : ITypeLayouts
@@ -30,8 +30,9 @@ internal static class ConditionalDefinitionChecks
         var types = new ManagedTypes(f.Model, new Layouts(((DefinitionRef)f.HolderStruct).Definition));
         var method = f.Callers["Store"];
         method.GenericParameters = [new() { Name = "U", Position = 0, Attributes = 0 }];
-        var open = MethodRef.Open(method);
-        var u = open.MethodArguments[0];
+        var u = MethodRef.Open(method).MethodArguments[0];
+        // 定义取自引用类型的实例。
+        var open = new MethodRef(method, [], [(GenericParameterRef)u with { Binding = new(NativeBindingKind.Reference, types.Object, 0) }]);
         var counts = new ArrayRef(types.Int32, 1);
         method.Parameters = [new("counts", counts, 0, null, false), new("items", new ArrayRef(u, 1), 0, null, false), new("value", u, 0, null, false)];
         var skeleton = new Skeleton(f.Model, types);
@@ -57,7 +58,7 @@ internal static class ConditionalDefinitionChecks
         TypeRef[] all = [types.Object, types.String, types.Int32, f.Target, f.HolderStruct];
         bool Refers(TypeRef t) => TypeConditions.Evaluate(t, types) == true;
 
-        ManagedBody? Of(Func<TypeRef, ManagedBody> shared, Func<TypeRef, ManagedBody> plain, TypeRef[]? instances = null, Func<TypeRef, ManagedBody?>? own = null, bool unwritable = false)
+        ManagedBody? Of(Func<TypeRef, ManagedBody> shared, Func<TypeRef, ManagedBody> plain, TypeRef[]? instances = null, Func<TypeRef, ManagedBody?>? own = null, bool unwritable = false, Func<NativeMethodEntry, ManagedBody, ManagedBody, bool>? agrees = null)
         {
             var emitter = new BodyEmitter(skeleton, types);
             if (emitter.Check([shared(u), plain(u)], EmissionPolicy.Recovered).Values.FirstOrDefault() is { } problem != unwritable) throw new InvalidOperationException("用例的方法体能否写出与预期不符");
@@ -66,7 +67,7 @@ internal static class ConditionalDefinitionChecks
             {
                 var t = entry.Instance.MethodArguments[0];
                 return generic ? plain(u) : own is null ? Refers(t) ? shared(t) : plain(t) : own(t);
-            }).Of(shared(u), emitter);
+            }, agrees).Of(shared(u), emitter);
         }
 
         check.True(all.Select(t => TypeConditions.Evaluate(t, types)).SequenceEqual([true, true, false, false, true]) && TypeConditions.Evaluate(new ArrayRef(types.Int32, 1), types) == true
@@ -93,52 +94,31 @@ internal static class ConditionalDefinitionChecks
         ManagedBody Protected(ManagedBody body) => body with { Regions = [new([0x100], 0x110, [0x110], null, ManagedRegionKind.Fault)] };
         check.True(TypeConditions.Merge(Protected(Shared(u)), Plain(u), u, types) is null && TypeConditions.Merge(Shared(u), Protected(Plain(u)), u, types) is null, "带保护区的方法体不合成");
 
-        check.True(Of(Shared, Plain, [types.Object, types.Int32, f.Target]) is null, "反例：没有含引用的结构体见证，分不出条件是不是“T 是引用类型”");
-        check.True(Of(Shared, Plain, [types.Object, f.HolderStruct]) is null, "反例：没有不含引用的见证");
-        check.True(Of(Shared, Plain, own: t => t.Equals(f.HolderStruct) ? Plain(t) : Refers(t) ? Shared(t) : Plain(t)) is null, "反例：含引用的结构体实例没有执行这一段");
-        check.True(Of(Shared, Plain, own: t => t.Equals(f.Target) ? null : Refers(t) ? Shared(t) : Plain(t)) is null, "反例：有登记的实例没有完整的方法体可核对");
-        check.True(Of(Plain, Shared) is null, "反例：值类型的实例反而多执行一段");
+        static bool Asks(ManagedBody? body, bool nullDefault) => body?.Blocks[0].Statements is [ManagedBranch { Condition: var condition }] && (nullDefault ? condition is ComparisonValue { Left: ComposedValue { Leaves.Count: 0 } } : condition is StaticCallValue);
+        check.True(Asks(Of(Shared, Plain, [types.Object, types.Int32, f.Target]), nullDefault: false), "没有实例能分开两种条件时，按“含引用”写");
+        ManagedBody ByNull(TypeRef t) => ManagedTypes.IsReferenceType(t) ? Shared(t) : Plain(t);
+        var split = Of(Shared, Plain, own: ByNull);
+        check.True(Asks(split, nullDefault: true) && all.All(t => checker.SameCode(Take(split!, t), ByNull(t))), "含引用的结构体也走值类型的一份时，条件是 default(T) == null");
+        check.True(ReferenceEquals(TypeConditions.Specialize(split!, types), split), "default(T) == null：未知类型实参时条件保留");
+        check.True(Of(Shared, Plain, [types.Object, f.HolderStruct]) is null, "反例：看过的实例都与定义相符，不合成");
+        check.True(Of(Shared, Plain, own: t => t.Equals(f.Target) ? null : Refers(t) ? Shared(t) : Plain(t)) is null, "反例：条件另一边有实例没有完整的方法体可核对");
+        ManagedBody Third(TypeRef t) => Body(t, (0x100, [Write(0x104, 1), Return(0x10c)]));
+        check.True(Of(Shared, Plain, own: t => t.Equals(f.Target) ? Third(t) : Refers(t) ? Shared(t) : Plain(t)) is null, "反例：条件的另一边有两种写法");
         check.True(Of(Shared, Shared) is null, "反例：两份没有差别");
+        check.True(Of(Shared, Plain, agrees: (entry, own, body) => entry.Instance.MethodArguments[0].Equals(types.Int32) || entry.Instance.MethodArguments[0].Equals(f.Target)) is null, "反例：写出的指令不同，引擎证得相符，不合成");
+        check.True(Of(Shared, Plain, agrees: (_, _, _) => false) is not null, "引擎证不出时仍按写出的指令比");
 
-        // 差异不止一段：两次写入之间、末尾各多一次调用。
-        ManagedBody Twice(TypeRef t) => Body(t, (0x100, [Write(0x104, 0), Clear(0x106, t), Write(0x108, 1), Clear(0x10c, t), Return(0x110)]));
-        ManagedBody Once(TypeRef t) => Body(t, (0x100, [Write(0x104, 0), Write(0x108, 1), Clear(0x10c, t), Return(0x110)]));
-        check.True(Of(Twice, Plain) is null && Of(Once, Plain) is not null, "反例：差异不止一段；只有末尾一段时可以");
-        ManagedBody Both(TypeRef t) => Body(t, (0x100, [Write(0x104, 0), If(0x108, Positive(Count(2)), 0x110, 0x120)]), (0x110, [Clear(0x110, t), Write(0x114, 1), Return(0x118)]), (0x120, [Clear(0x120, t), Write(0x124, 2), Return(0x128)]));
-        ManagedBody Neither(TypeRef t) => Body(t, (0x100, [Write(0x104, 0), If(0x108, Positive(Count(2)), 0x110, 0x120)]), (0x110, [Write(0x114, 1), Return(0x118)]), (0x120, [Write(0x124, 2), Return(0x128)]));
-        check.True(Of(Both, Neither) is null, "反例：两条分支上各多一段");
-        ManagedBody Reversed(TypeRef t) => Body(t, (0x100, [Write(0x104, 1), Write(0x108, 0), Return(0x10c)]));
-        check.True(Of(Shared, Reversed) is null, "反例：两份的写入次序不同");
-        // 段后还有共同的读取：读取按发生在第几个事件之后比较，多出的一段不计入。
-        ManagedBody Copies(TypeRef t, bool clears, bool early) => Body(t, (0x100, [.. early ? [new ManagedAssignment(0x100, Local(1), Count(2))] : Array.Empty<ManagedStatement>(), Write(0x104, 0), .. clears ? [Clear(0x108, t)] : Array.Empty<ManagedStatement>(),
-            .. early ? Array.Empty<ManagedStatement>() : [new ManagedAssignment(0x10c, Local(1), Count(2))], new ManagedStore(0x110, Count(3), Local(1)), Return(0x114)]));
-        check.True(Of(t => Copies(t, true, false), t => Copies(t, false, false)) is not null, "多出的一段之后仍有相同的读取和写入");
-        check.True(Of(t => Copies(t, true, false), t => Copies(t, false, true)) is null, "反例：同一个读取在一份里先于写入，在另一份里后于写入");
-        ManagedBody Leaves(TypeRef t) => Body(t, (0x100, [Write(0x104, 0), If(0x108, Positive(Count(2)), 0x110, 0x118)]), (0x110, [Clear(0x110, t), Return(0x114)]), (0x118, [Write(0x118, 1), Return(0x11c)]));
-        check.True(Of(Leaves, Plain) is null, "反例：多出的一段不回到共同的后续");
-        ManagedBody Reads(TypeRef t) => Body(t, (0x100, [Write(0x104, 0), Write(0x108, 1), If(0x10c, Positive(Count(1)), 0x110, 0x118)]), (0x110, [Return(0x114)]), (0x118, [Return(0x118)]));
-        check.True(Of(Reads, Plain) is null, "反例：多出的一段什么也没做");
-
-        // 差异来自编码：对 T 判空、装箱、类型测试在值类型实例里被编译器折叠掉，不是源码里的类型条件。
         TypeRef Native(TypeRef t) => ReferenceEquals(t, u) ? Bound(NativeBindingKind.Reference, types.Object) : t;
-        ManagedValue Value(TypeRef t) => new ArgumentValue(2, Native(t), types.ValueWidth(Native(t)));
-        ManagedValue Null(TypeRef t) => new ConstantValue(0, Native(t), types.ValueWidth(Native(t)));
         // 类型形参的默认值只有绑定了引用布局时能写成空引用。
         ManagedBody Resets(TypeRef t, TypeRef native, bool clears) => Body(t, (0x100, [new ManagedStore(0x100, new ArrayElementValue(new ArgumentValue(1, new ArrayRef(t, 1), 64), Number(0), t, types.ValueWidth(t)), new ConstantValue(0, native, ReferenceEquals(t, u) ? 64 : types.ValueWidth(t))),
             .. clears ? [Clear(0x104, t)] : Array.Empty<ManagedStatement>(), Return(0x108)]));
-        TypeRef[] scalars = [types.Object, types.Int32, f.HolderStruct];
-        check.True(Of(t => Resets(t, Native(t), true), t => Resets(t, t, false), scalars, unwritable: true) is null, "反例：合成体里有一份写不出来");
-        ManagedBody Guarded(TypeRef t, ManagedValue condition) => Body(t, (0x100, [Write(0x104, 0), Write(0x108, 1), If(0x10c, condition, 0x110, 0x118)]), (0x110, [Clear(0x110, t), Return(0x114)]), (0x118, [Return(0x118)]));
-        check.True(Of(t => Guarded(t, new ComparisonValue(Cond.Ne, Value(t), Null(t), types.Boolean)), Plain) is null, "反例：差异来自对 T 判空");
-        check.True(Of(t => Guarded(t, new ComparisonValue(Cond.Ne, new BoxValue(Value(t), t, types.Object), new ConstantValue(0, types.Object, 64), types.Boolean)), Plain) is null, "反例：差异来自装箱");
-        // 差异来自字段布局：值类型实例逐个字段写，引用实例整体写。
-        ManagedBody Whole(TypeRef t) => Body(t, (0x100, [new ManagedStore(0x100, new ArrayElementValue(new ArgumentValue(1, new ArrayRef(t, 1), 64), Number(0), t, types.ValueWidth(t)), Value(t)), Return(0x104)]));
-        ManagedBody Pieces(TypeRef t) => Body(t, (0x100, [Write(0x100, 0), Write(0x104, 1), Return(0x108)]));
-        check.True(Of(Whole, Pieces) is null, "反例：差异来自字段布局");
+        check.True(Of(t => Resets(t, Native(t), true), t => Resets(t, t, false), [types.Object, types.Int32, f.HolderStruct], unwritable: true) is null, "反例：合成体里有一份写不出来");
+        Nulls(check, f, types);
 
         Publication(check, f, types, skeleton, method, open, all, Shared, Plain, Refers);
         method.GenericParameters = [method.GenericParameters[0], new() { Name = "V", Position = 1, Attributes = 0 }];
         var pair = MethodRef.Open(method);
+        pair = pair with { MethodArguments = pair.MethodArguments.Select(a => (TypeRef)((GenericParameterRef)a with { Binding = new(NativeBindingKind.Reference, types.Object, 0) })).ToArray() };
         ManagedBody? Pair(params (TypeRef First, TypeRef Second)[] instances)
         {
             var emitter = new BodyEmitter(new Skeleton(f.Model, types), types);
@@ -152,21 +132,44 @@ internal static class ConditionalDefinitionChecks
             { } first && first.Blocks[0].Statements is [ManagedBranch { Condition: StaticCallValue { Method.MethodArguments: [GenericParameterRef { Position: 0 }] } }], "实例能区分两个形参时，条件用对得上的那一个");
     }
 
+    /// <summary>返回 object 的方法：T 的局部有一路是空。引用类型的实例看不出那一路是 null 还是 default(T)，值类型的实例看得出。</summary>
+    private static void Nulls(Assertions check, RuleCheckModel.Fixture f, ManagedTypes types)
+    {
+        var method = new MethodDef { Index = 0, Owner = f.Callers["Store"].Owner, Name = "Find", Token = 0x06000fff, Attributes = MethodAttributes.Public | MethodAttributes.Static, ImplAttributes = 0, Slot = -1, ReturnType = types.Object, GenericParameters = f.Callers["Store"].GenericParameters };
+        method.Parameters = [new("value", MethodRef.Open(method).MethodArguments[0], 0, null, false), new("found", types.Boolean, 0, null, false)];
+        var declared = method.Owner.Methods;
+        method.Owner.Methods = [.. declared, method];
+        var skeleton = new Skeleton(f.Model, types);
+        method.Owner.Methods = declared;
+        var u = (GenericParameterRef)MethodRef.Open(method).MethodArguments[0] with { Binding = new(NativeBindingKind.Reference, types.Object, 0) };
+        // if (found) v = value; else v = 空; return v
+        ManagedBody Find(TypeRef t, bool isNull, bool used = false)
+        {
+            var held = new LocalValue(new Variable(Storage.Temp(1000), 1), isNull ? types.Object : t, 64);
+            ManagedValue value = new ArgumentValue(0, t, types.ValueWidth(t));
+            return new(new(method, [], [t]), [new(0, [new ManagedBranch(0, new ArgumentValue(1, types.Boolean, 8), new(0x10, []), new(0x20, [new(held, isNull ? new ConstantValue(0, types.Object, 64) : new ConstantValue(0, t, types.ValueWidth(t)))]))]),
+                new(0x10, [new ManagedAssignment(0x10, held, isNull ? new BoxValue(value, t, types.Object) : value), new ManagedJump(0x14, new(0x20, []))]),
+                new(0x20, [.. used ? [new ManagedAssignment(0x20, held with { Variable = new(Storage.Temp(1001), 1) }, held)] : Array.Empty<ManagedStatement>(), new ManagedReturn(0x24, held)])]);
+        }
+        ManagedBody? Of(bool isNull, bool used = false) => new ConditionalDefinitions(types, _ => [new(new(method, [], [types.String]), 0x1000), new(new(method, [], [types.Int32]), 0x1001)],
+            (entry, generic) => generic ? null : Find(entry.Instance.MethodArguments[0], isNull && entry.Instance.MethodArguments[0].Equals(types.Int32), used), (entry, _, _) => entry.Instance.MethodArguments[0].Equals(types.String)).Of(Find(u, false, used), new BodyEmitter(skeleton, types));
+        check.True(Of(isNull: true) is { Blocks: [{ Statements: [ManagedBranch { Fallthrough.Copies: [{ Value: ConstantValue { Bits: 0, Type: var type } }] }] }, { Statements: [ManagedAssignment { Value: BoxValue }, ManagedJump] }, _] } && type.Equals(types.Object), "值类型的实例那一路返回空：定义写成 return null，另一路装箱");
+        check.True(Of(isNull: false) is null, "反例：值类型的实例返回装箱的 default(T)");
+        check.True(Of(isNull: true, used: true) is null, "反例：局部还有别的用处");
+    }
+
     /// <summary>折回到值类型实例的调用因发布体不同被拒：定义换成合成体，调用方不必重证；合成不了时照旧重证。</summary>
     private static void Publication(Assertions check, RuleCheckModel.Fixture f, ManagedTypes types, Skeleton skeleton, MethodDef method, MethodRef open, TypeRef[] all,
         Func<TypeRef, ManagedBody> shared, Func<TypeRef, ManagedBody> plain, Func<TypeRef, bool> refers)
     {
         var u = open.MethodArguments[0];
         var target = MethodRef.Open(f.Callers["CallRead"]);
-        (bool Retried, int Reproved, int Recovered, ManagedBody? Definition, bool Settled) Run(TypeRef[] instances)
+        (bool Retried, int Reproved, ManagedBody? Definition, bool Settled) Run(bool complete)
         {
-            var (reproved, recoveredInstances) = (0, 0);
-            var entries = instances.Select((t, i) => new NativeMethodEntry(new(method, [], [t]), (ulong)(0x1000 + i))).ToArray();
-            var conditional = new ConditionalDefinitions(types, _ => entries, (entry, generic) =>
-            {
-                recoveredInstances++;
-                return generic ? plain(u) : refers(entry.Instance.MethodArguments[0]) ? shared(entry.Instance.MethodArguments[0]) : plain(entry.Instance.MethodArguments[0]);
-            });
+            var reproved = 0;
+            var entries = all.Select((t, i) => new NativeMethodEntry(new(method, [], [t]), (ulong)(0x1000 + i))).ToArray();
+            var conditional = new ConditionalDefinitions(types, _ => entries, (entry, generic) => !complete ? null
+                : generic ? plain(u) : refers(entry.Instance.MethodArguments[0]) ? shared(entry.Instance.MethodArguments[0]) : plain(entry.Instance.MethodArguments[0]));
             ManagedStatement Call(ulong at, TypeRef t)
             {
                 ManagedValue[] arguments = [new NewArrayValue(new ArrayRef(types.Int32, 1), new ConstantValue(4, types.Int32, 32)), new NewArrayValue(new ArrayRef(t, 1), new ConstantValue(1, types.Int32, 32)), new ConstantValue(0, t, types.ValueWidth(t))];
@@ -182,9 +185,9 @@ internal static class ConditionalDefinitionChecks
             var definition = recovered.GetValueOrDefault(method)?.Body;
             results = results.Select(r => recovered.GetValueOrDefault(r.Method.Method) ?? r).ToArray();
             emitter.Check(results.Select(r => r.Body!), EmissionPolicy.Recovered);
-            return (retried, reproved, recoveredInstances, definition, !publication.Retry(results, emitter, [], []));
+            return (retried, reproved, definition, !publication.Retry(results, emitter, [], []));
         }
-        check.True(Run(all) is { Retried: true, Reproved: 0, Definition: not null, Settled: true }, "折回被拒时定义换成合成体，值类型与引用类型的折回都保留，调用方不重证");
-        check.True(Run([types.Object, types.Int32]) is { Retried: true, Reproved: 1, Recovered: 0, Definition: null, Settled: true }, "合成不了时保持单见证，调用方照旧重证");
+        check.True(Run(complete: true) is { Retried: true, Reproved: 0, Definition: not null, Settled: true }, "折回被拒时定义换成合成体，值类型与引用类型的折回都保留，调用方不重证");
+        check.True(Run(complete: false) is { Retried: true, Reproved: 1, Definition: null, Settled: true }, "合成不了时保持单见证，调用方照旧重证");
     }
 }

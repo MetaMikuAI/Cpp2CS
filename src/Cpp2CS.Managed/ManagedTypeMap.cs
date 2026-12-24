@@ -25,6 +25,10 @@ public static class ManagedTypeMap
         call.TypeArguments.Count == 0 && call.MethodArguments.Count == 0
             ? body : Map(body, call.Concrete, types.ValueWidth, instantiate: true, types.Object);
 
+    /// <summary>别的泛型类型的实参里出现的 witness 换成类型形参：取自 witness 那个实例的方法体，分不清那里写的是 T 还是它。</summary>
+    internal static ManagedBody Generalize(ManagedBody body, TypeRef witness, TypeRef parameter) =>
+        Map(body, t => t is DefinitionRef { Arguments.Count: > 0 } ? Replace(t, witness, parameter) : t, null, instantiate: true);
+
     private static ManagedBody Map(ManagedBody body, Func<TypeRef, TypeRef> map, Func<TypeRef, int>? widthOf, bool instantiate, TypeRef? boxed = null)
     {
         int W(TypeRef before, TypeRef after, int width) => widthOf is not null && !before.Equals(after) ? widthOf(after) : width;
@@ -50,6 +54,10 @@ public static class ManagedTypeMap
                 _ => mapped,
             };
         }
+        // 类型形参的值放在要引用的位置，写出时会装箱：代入值类型后写明。
+        ManagedValue Held(ManagedValue operand, TypeRef? expected) => Value(operand) is var mapped && boxed is not null && operand.Type is GenericParameterRef && mapped.Type is DefinitionRef { Definition.IsValueType: true }
+            && expected is not null && ManagedTypes.IsReferenceType(expected) ? new BoxValue(mapped, mapped.Type, boxed) : mapped;
+        ManagedValue[] Passed(MethodRef callee, IReadOnlyList<ManagedValue> arguments) => arguments.Select((a, i) => Held(a, i < callee.Method.Parameters.Count ? callee.Concrete(callee.Method.Parameters[i].Type) : null)).ToArray();
         ManagedValue Value(ManagedValue value) => value switch
         {
             ArgumentValue v => v with { Type = map(v.Type), Width = W(v.Type, map(v.Type), v.Width) },
@@ -62,12 +70,12 @@ public static class ManagedTypeMap
             MethodHandleValue v => v with { Method = Method(v.Method) },
             StaticCallValue v => v with { Method = Method(v.Method), Type = map(v.Type), Width = W(v.Type, map(v.Type), v.Width) },
             NewArrayValue v => new NewArrayValue((ArrayRef)map(v.ArrayType), Value(v.Length)),
-            NewObjectValue v => new NewObjectValue(Method(v.Constructor), v.Arguments.Select(Value).ToArray()) { Transparent = v.Transparent, ProofBody = v.ProofBody },
+            NewObjectValue v => new NewObjectValue(Method(v.Constructor), Passed(Method(v.Constructor), v.Arguments)) { Transparent = v.Transparent, ProofBody = v.ProofBody },
             DelegateValue v => new DelegateValue((DefinitionRef)map(v.DelegateType), Value(v.Target), Method(v.Method), v.Binding),
             BoxValue v => new BoxValue(Value(v.Operand), map(v.Boxed), map(v.ObjectType)),
             UnboxAddressValue v => new UnboxAddressValue(Value(v.Operand), map(v.Target)),
             UnboxValue v => new UnboxValue(Value(v.Operand), map(v.Target), W(v.Type, map(v.Target), v.Width)),
-            IsInstValue v => new IsInstValue(Value(v.Operand), map(v.Target), v.BoxedType is { } boxed ? map(boxed) : null),
+            IsInstValue v => new IsInstValue(Held(v.Operand, boxed), map(v.Target), v.BoxedType is { } kept ? map(kept) : null),
             CheckedCastValue v => v with { Operand = Value(v.Operand), Target = map(v.Target) },
             ArrayLengthValue v => v with { Array = Value(v.Array), Type = map(v.Type) },
             StringLengthValue v => v with { String = Value(v.String), Type = map(v.Type) },
@@ -100,8 +108,11 @@ public static class ManagedTypeMap
         ManagedEdge Edge(ManagedEdge e) => e with { Copies = e.Copies.Select(c => new ManagedCopy(Local(c.Target), Value(c.Value))).ToArray() };
         ManagedStatement Statement(ManagedStatement statement) => statement switch
         {
-            ManagedAssignment a => a with { Target = Local(a.Target), Value = Value(a.Value) },
-            ManagedStore s => s with { Target = Value(s.Target), Value = Value(s.Value) },
+            ManagedAssignment a => a with { Target = Local(a.Target), Value = Held(a.Value, map(a.Target.Type)) },
+            ManagedStore s => s with { Target = Value(s.Target), Value = Held(s.Value, map(s.Target.Type)) },
+            // 类型形参的值上的虚调用写成受约束调用，接收者是它所在的位置。
+            ManagedCall { Invocation: { Virtual: true, Constraint: null, Receiver: { Type: GenericParameterRef } and (LocalValue or ArgumentValue) and var held } invocation } c when boxed is not null && map(held.Type) is DefinitionRef { Definition.IsValueType: true } own =>
+                Statement(c with { Invocation = invocation with { Receiver = new AddressValue(held), Constraint = own } }),
             ManagedCall c => c with
             {
                 Invocation = c.Invocation with
@@ -109,11 +120,11 @@ public static class ManagedTypeMap
                     Method = Method(c.Invocation.Method),
                     Constraint = c.Invocation.Constraint is { } constraint ? map(constraint) : null,
                     Receiver = c.Invocation.Receiver is { } receiver ? Value(receiver) : null,
-                    Arguments = c.Invocation.Arguments.Select(Value).ToArray(),
+                    Arguments = Passed(Method(c.Invocation.Method), c.Invocation.Arguments),
                 },
                 Result = c.Result is { } result ? Local(result) : null,
             },
-            ManagedReturn r => r with { Value = r.Value is { } returned ? Value(returned) : null },
+            ManagedReturn r => r with { Value = r.Value is { } returned ? Held(returned, map(body.Method.Concrete(body.Method.Method.ReturnType))) : null },
             ManagedJump j => j with { Edge = Edge(j.Edge) },
             ManagedBranch b => b with { Condition = Value(b.Condition), Taken = Edge(b.Taken), Fallthrough = Edge(b.Fallthrough) },
             ManagedSwitch w => w with { Index = Value(w.Index), Cases = w.Cases.Select(Edge).ToArray() },

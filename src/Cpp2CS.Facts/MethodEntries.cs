@@ -45,10 +45,13 @@ public sealed class MethodEntries
         .ThenBy(e => e.Address).ThenBy(e => NativeBindings.Key(e.Instance), StringComparer.Ordinal).First();
 
     /// <summary>泛型定义登记的全部实例，按入口排列。完全共享的入口不是哪个实例的代码，不在其中。</summary>
-    public IReadOnlyList<NativeMethodEntry> Instances(MethodDef method) => registrations.Entries
-        .Where(e => e.Kind == EntryKind.GenericMethod && e.Address != 0 && e.Method is { } instance && instance.Method == method
+    public IReadOnlyList<NativeMethodEntry> Instances(MethodDef method) => (instances ??= registrations.Entries
+        .Where(e => e.Kind == EntryKind.GenericMethod && e.Address != 0 && e.Method is { } instance
             && !instance.TypeArguments.Concat(instance.MethodArguments).Any(FieldLayouts.IsFullyShared))
-        .Select(e => new NativeMethodEntry(e.Method!, e.Address)).Distinct().OrderBy(e => e.Address).ThenBy(e => NativeBindings.Key(e.Instance), StringComparer.Ordinal).ToArray();
+        .Select(e => new NativeMethodEntry(e.Method!, e.Address)).Distinct().ToLookup(e => e.Instance.Method))[method]
+        .OrderBy(e => e.Address).ThenBy(e => NativeBindings.Key(e.Instance), StringComparer.Ordinal).ToArray();
+
+    private ILookup<MethodDef, NativeMethodEntry>? instances;
 
     /// <summary>方法实例的原生入口；没有时为 0。</summary>
     public ulong Of(MethodRef method) => Lookup(method) is var address and not 0 ? address : Witnessed(method) is { } witnessed ? Lookup(witnessed) : 0;

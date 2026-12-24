@@ -296,6 +296,14 @@ internal sealed partial class CilBodyWriter
         var target = through?.Method ?? invocation.Method.OnReceiverInstance(invocation.Receiver?.Type);
         called = target;
         if (parameter is not null && invocation.Receiver!.Type is GenericParameterRef) Address(invocation.Receiver);
+        else if (invocation is { Constraint: GenericParameterRef, Receiver: AddressValue { Target: ArrayElementValue element } })
+        {
+            // 受约束调用只经这个地址调用，不写它：readonly. 不查数组的确切元素类型（ECMA-335 III.2.3），和编译器写的一样。
+            Value(element.Array);
+            ElementIndex(element.Index);
+            il.Emit(OpCodes.Readonly);
+            il.Emit(OpCodes.Ldelema, TypeReference(element.Type));
+        }
         else if (invocation.Receiver is { } receiver)
         {
             TypeRef? expected = null;

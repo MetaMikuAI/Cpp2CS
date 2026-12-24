@@ -36,6 +36,8 @@ internal static class InstanceDefinitionChecks
         method.Parameters = [new("counts", new ArrayRef(types.Int32, 1), 0, null, false), new("value", u, 0, null, false), new("held", types.Object, 0, null, false)];
         Casts(check, u);
         Witnessed(check, u);
+        Places(check, u);
+        Boxes(check, u);
         OwnMethods(check);
     }
 
@@ -110,6 +112,25 @@ internal static class InstanceDefinitionChecks
         check.True(ParameterCasts.Run(Twice(nothing, throws: false), types).Blocks.Count == 10, "反例：测试失败不抛出");
         check.True(ParameterCasts.Run(Twice(nothing, source: new ArgumentValue(1, u, types.ValueWidth(u))), types).Blocks.SelectMany(b => b.Statements).Any(s => s is ManagedAssignment { Value: UnboxValue { Operand: BoxValue } }), "转换的本来就是 T：先装箱再拆，值类型的实例照样装箱");
     }
+    /// <summary>T 从字段或数组元素读到局部再调用：写成对原位置的受约束调用。</summary>
+    private static void Places(Assertions check, TypeRef u)
+    {
+        var open = MethodRef.Open(method);
+        var (value, index) = (new LocalValue(new Variable(Storage.Temp(1), 1), u, 64), new LocalValue(new Variable(Storage.Temp(2), 1), types.Int32, 32));
+        var element = new ArrayElementValue(new ArgumentValue(0, new ArrayRef(u, 1), 64), index, u, 64);
+        ManagedValue Field(FieldAttributes attributes) => new FieldValue(new ArgumentValue(2, f.HolderStruct, 64), new(new FieldDef { Index = 0, Owner = ((DefinitionRef)f.HolderStruct).Definition, Name = "item", Token = 0, Attributes = attributes, Type = u, Offset = 0 }, (DefinitionRef)f.HolderStruct), u, 64);
+        ManagedStatement Invoke(params ManagedValue[] arguments) => new ManagedCall(0, new(new(f.Callers["CallRead"], [], []), value, arguments, true), null);
+        ManagedStatement Null(ulong yes, ulong no) => If(Compared(Cond.Eq, value, new ConstantValue(0, u, 64)), yes, no);
+        bool Placed(params ManagedStatement[][] blocks) => ConstrainedReceivers.InPlace(Body(open, blocks)).Blocks.SelectMany(b => b.Statements).Any(s => s is ManagedCall { Invocation: { Receiver: AddressValue { Target: ArrayElementValue or FieldValue }, Constraint: GenericParameterRef } });
+        check.True(Placed([Set(value, element), Null(0x20, 0x30)], [Return()], [Invoke(), Return()]) && Placed([Set(value, Field(FieldAttributes.Public)), Invoke(), Return()]), "数组元素与字段：读出之后只判过空就调用");
+        check.True(!Placed([Set(value, Field(FieldAttributes.Public | FieldAttributes.InitOnly)), Invoke(), Return()]), "反例：只读字段，编译器先复制");
+        check.True(!Placed([Set(value, element), Call(), Invoke(), Return()]), "反例：读取与调用之间有别的调用");
+        check.True(!Placed([Set(value, element), Set(index, new ConstantValue(1, types.Int32, 32)), Invoke(), Return()]), "反例：下标在中间改了");
+        check.True(!Placed([Set(value, element), Go(0x30)], [Set(value, element), Go(0x30)], [Invoke(), Return()]), "反例：有两处读取");
+        var written = new BodyEmitter(new Skeleton(f.Model, types), types).BuildInstance(Body(open, [Set(index, new ConstantValue(0, types.Int32, 32)), new ManagedCall(0, new(new(f.Callers["CallRead"], [], []), new AddressValue(element with { Array = new ArgumentValue(0, new ArrayRef(u, 1), 64) }), [], true) { Constraint = u }, null), Return()])).Instructions.Select(i => i.OpCode.Code).Where(c => c != Mono.Cecil.Cil.Code.Nop).ToArray();
+        check.True(written.AsSpan().IndexOf([Mono.Cecil.Cil.Code.Readonly, Mono.Cecil.Cil.Code.Ldelema, Mono.Cecil.Cil.Code.Constrained]) >= 0, "数组元素上的受约束调用写 readonly. ldelema，不查数组的确切类型");
+    }
+
     /// <summary>见证类型的局部只接过 T 的值：它就是 T。</summary>
     private static void Witnessed(Assertions check, TypeRef u)
     {
@@ -118,5 +139,16 @@ internal static class InstanceDefinitionChecks
         ManagedBody Copied(params ManagedStatement[] more) => ConstrainedReceivers.Run(Body(MethodRef.Open(method), [Set(copy, new ArgumentValue(1, witnessed, 32)), .. more, new ManagedCall(0, new(new(f.Callers["CallRead"], [], []), new AddressValue(copy), [copy], false), null), Return()]), types);
         bool Generic(ManagedBody body) => body.Blocks[0].Statements is [ManagedAssignment { Target.Type: GenericParameterRef }, .., ManagedCall { Invocation: { Receiver: AddressValue { Target: LocalValue { Type: GenericParameterRef } }, Arguments: [LocalValue { Type: GenericParameterRef }] } }, ManagedReturn];
         check.True(Generic(Copied()) && !Generic(Copied(Set(copy, new ConstantValue(1, types.Int32, 32)))), "见证类型的局部只接过 T 的值时按 T 声明；还接过别的整数时不变");
+    }
+
+    /// <summary>代入值类型：T 的值放在引用位置要装箱，T 上的虚调用是在它所在位置的受约束调用。</summary>
+    private static void Boxes(Assertions check, TypeRef u)
+    {
+        var (value, kept) = (new ArgumentValue(1, u, 64), new LocalValue(new Variable(Storage.Temp(4), 1), types.Object, 64));
+        var takes = new MethodDef { Index = 0, Owner = f.Callers["CallRead"].Owner, Name = "Takes", Token = 0, Attributes = MethodAttributes.Public | MethodAttributes.Static, ImplAttributes = 0, Slot = -1, ReturnType = types.Object, Parameters = [new("x", types.Object, 0, null, false), new("y", types.Int32, 0, null, false)] };
+        ManagedStatement[] At(TypeRef t) => ManagedTypeMap.Instantiate(Body(new(method, [], [u]), [Set(kept, value), new ManagedCall(0, new(new(takes, [], []), null, [value, new ConstantValue(1, types.Int32, 32)], false), null),
+            new ManagedCall(0, new(new(f.Callers["CallRead"], [], []), value, [], true), null), Return()]), new(method, [], [t]), types).Blocks[0].Statements.ToArray();
+        check.True(At(types.Int32) is [ManagedAssignment { Value: BoxValue }, ManagedCall { Invocation.Arguments: [BoxValue, ConstantValue] }, ManagedCall { Invocation: { Receiver: AddressValue { Target: ArgumentValue }, Constraint: DefinitionRef } }, ManagedReturn], "代入值类型：引用位置装箱，虚调用受约束");
+        check.True(At(types.String) is [ManagedAssignment { Value: ArgumentValue }, ManagedCall { Invocation.Arguments: [ArgumentValue, ConstantValue] }, ManagedCall { Invocation: { Receiver: ArgumentValue, Constraint: null } }, ManagedReturn], "反例：代入引用类型时不变");
     }
 }

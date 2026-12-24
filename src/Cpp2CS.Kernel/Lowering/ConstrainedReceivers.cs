@@ -51,6 +51,49 @@ internal static class ConstrainedReceivers
         return body with { Blocks = body.Blocks.Select(b => b with { Statements = b.Statements.Select(s => ManagedValues.Map(s, Value) is ManagedAssignment a ? a with { Target = Local(a.Target) } : ManagedValues.Map(s, Value)).ToArray() }).ToArray() };
     }
 
+    /// <summary>
+    /// 接收者是从字段或数组元素读到局部的 T，读出之后到调用之间只有判空：写成对原位置的调用。引用类型的实例上两种写法相同，
+    /// 源码是 x.f?.M() 还是先取进局部，要看值类型的实例是不是在原位置调用；只读字段上的调用编译器固定先复制。
+    /// </summary>
+    public static ManagedBody InPlace(ManagedBody body)
+    {
+        var blocks = body.Blocks.ToDictionary(b => b.Address, b => b.Statements.ToArray());
+        var incoming = blocks.SelectMany(b => b.Value.SelectMany(ManagedValues.Edges).Select(e => (e.Target, From: b.Key, Edge: e))).ToLookup(e => e.Target);
+        var changed = false;
+        foreach (var (address, statements) in blocks)
+            for (var i = 0; i < statements.Length; i++)
+                if (statements[i] is ManagedCall { Invocation: { Virtual: true, Constraint: null, Receiver: LocalValue { Type: GenericParameterRef parameter } held } invocation } call && invocation.Arguments.All(Movable) && Place(address, i, held.Variable) is { } place)
+                {
+                    statements[i] = call with { Invocation = invocation with { Receiver = new AddressValue(place), Constraint = parameter } };
+                    changed = true;
+                }
+        return !changed ? body : body with { Blocks = body.Blocks.Select(b => b with { Statements = blocks[b.Address] }).ToArray() };
+
+        ManagedValue? Place(ulong block, int index, Variable held)
+        {
+            var assigned = new HashSet<Variable>();
+            for (var visited = new HashSet<ulong>(); visited.Add(block);)
+            {
+                for (var i = index - 1; i >= 0; i--)
+                    switch (blocks[block][i])
+                    {
+                        case ManagedAssignment { Target.Variable: var target, Value: var value } when target.Equals(held):
+                            return value is FieldValue { Accessor: null, Field.Field: var field } && (field.Attributes & System.Reflection.FieldAttributes.InitOnly) == 0 || value is ArrayElementValue
+                                ? ManagedValues.Walk(value).OfType<LocalValue>().Any(l => assigned.Contains(l.Variable)) ? null : value : null;
+                        case ManagedAssignment { Target.Variable: var other, Value: var value } when Movable(value): assigned.Add(other); break;
+                        case ManagedCheck { Condition: var condition } when Movable(condition): break;
+                        default: return null;
+                    }
+                if (incoming[block].ToArray() is not [var (_, from, edge)] || !edge.Copies.All(c => Movable(c.Value)) || edge.Copies.Any(c => c.Target.Variable.Equals(held))
+                    || blocks[from][^1] is not ManagedJump and not ManagedBranch || blocks[from][^1] is ManagedBranch { Condition: var tested } && !Movable(tested)
+                    || body.Regions.Any(r => r.Try.Contains(from) != r.Try.Contains(block) || r.HandlerEntry == block)) return null;
+                assigned.UnionWith(edge.Copies.Select(c => c.Target.Variable));
+                (block, index) = (from, blocks[from].Length - 1);
+            }
+            return null;
+        }
+    }
+
     /// <summary>接收者的读取可以移到这个求值之后：没有事件，也不读静态字段，它可能触发类初始化，静态构造函数能改写接收者所在的存储。</summary>
     private static bool Movable(ManagedValue value) => EntryFacts.Evaluable(value)
         && !ManagedValues.Walk(value).Any(v => v is StaticFieldValue field && ClassInitialization.TriggersOnStaticField(field.Field.DeclaringType));

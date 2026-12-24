@@ -1,46 +1,146 @@
+using System.Collections.Concurrent;
 using Cpp2CS.Facts;
 using Cpp2CS.Recovery;
+using Cpp2CS.Recovery.Inlining;
+using Cpp2CS.Recovery.Lowering;
 
 namespace Cpp2CS.Pipeline;
 
 /// <summary>
-/// 泛型定义只写一份方法体，通常取自引用类型的实例。源码按 IsReferenceOrContainsReferences&lt;T&gt;() 分支时，值类型的实例少执行一段，
-/// 折回到这些实例的调用与发布体对不上。这里用引用和值类型两份见证合成带这个条件的定义体。只在折回因此被拒时才做，每个定义做一次。
-/// 登记的每个实例代入后都要与自己的原生代码恢复出的方法体写出相同的指令，做不到就保持单见证。
+/// 泛型定义只写一份方法体，取自一个原生实例；别的实例的原生代码里，按类型实参分开的写法已经折叠成另一支，写出的定义就少了那一支。
+/// 这里拿定义按别的实例的实参代入，与那个实例自己的恢复体比：写出相同的指令，或内联证明的引擎证得整体相符。
+/// 证不出时用两份见证合成带类型条件的定义体，合成之后仍要对每个看过的实例成立，做不到就保持单见证。证不出不等于不符，对不对由对照器按实例判。
 /// </summary>
-/// <param name="instances">定义登记的全部实例。</param>
+/// <param name="instances">定义登记的全部实例；只看其中的代表。</param>
 /// <param name="recover">恢复一个实例，整理成写出用的源码形态；open 为真时仍以类型形参表示。没有完整方法体时为 null。</param>
-internal sealed class ConditionalDefinitions(ManagedTypes types, Func<MethodDef, IReadOnlyList<NativeMethodEntry>> instances, Func<NativeMethodEntry, bool, ManagedBody?> recover)
+/// <param name="agrees">引擎证得实例的两份方法体整体相符；没有时只比写出的指令。</param>
+internal sealed class ConditionalDefinitions(ManagedTypes types, Func<MethodDef, IReadOnlyList<NativeMethodEntry>> instances, Func<NativeMethodEntry, bool, ManagedBody?> recover,
+    Func<NativeMethodEntry, ManagedBody, ManagedBody, bool>? agrees = null)
 {
-    private readonly HashSet<MethodDef> attempted = [];
+    /// <summary>每个定义最多看几个实例；每一类实参先各取一个，其余的不看。</summary>
+    private const int MaxInstances = 6;
 
-    /// <summary>按条件合成的定义体；definition 是取自引用类型实例的发布体。</summary>
+    private readonly Dictionary<MethodDef, NativeMethodEntry[]> representatives = [];
+    private readonly ConcurrentDictionary<(ManagedBody Definition, NativeMethodEntry Entry), bool> proved = [];
+    private readonly HashSet<MethodDef> attempted = [];
+    /// <summary>核对结果，按写出的方法体：same、unproved，或合成之后才相符的 merged。</summary>
+    public Dictionary<ManagedBody, (NativeMethodEntry Entry, string Result)[]> Results { get; } = new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>每个线程一个恢复器；实例的方法体只恢复一次。</summary>
+    public static ConditionalDefinitions For(MethodDecompiler recovery, Func<MethodDecompiler> create, MethodGuard? guard)
+    {
+        var workers = new ThreadLocal<MethodDecompiler>(create);
+        var bodies = new ConcurrentDictionary<(NativeMethodEntry, bool), ManagedBody?>();
+        return new(recovery.Types, recovery.Instances, (entry, open) => bodies.GetOrAdd((entry, open), _ =>
+        {
+            var worker = workers.Value!;
+            MethodRecoveryResult Recover(MethodDecompiler w) => open ? new RecoveryTarget(entry.Instance, entry.Address).Recover(w) : w.SourceForm(w.Recover(entry.Instance, entry.Address));
+            var body = (guard is null ? Recover(worker) : guard.Run(entry.Instance, entry.Address, ref worker, Recover)).Body;
+            workers.Value = worker;
+            return body;
+        }), (entry, left, right) => workers.Value!.Agrees(entry, left, right));
+    }
+
+    /// <summary>逐个核对写出的泛型定义，能合成的换上；换过时为真。引擎的比较并行做，每个线程用自己的恢复器。</summary>
+    public bool Run(MethodRecoveryResult[] results, BodyEmitter emitter, IReadOnlyDictionary<ManagedBody, EmissionProblem> problems, Dictionary<MethodDef, MethodRecoveryResult> recovered, int jobs)
+    {
+        var fresh = results.Where(r => r.Body is not null && !problems.ContainsKey(r.Body) && !Results.ContainsKey(r.Body) && Arguments(r.Method).Length > 0 && Others(r.Method.Method, r.Entry).Length > 0).ToArray();
+        Parallel.ForEach(Partitioner.Create(fresh.SelectMany(r => Others(r.Method.Method, r.Entry).Select(e => (r.Body, Entry: e))), EnumerablePartitionerOptions.NoBuffering), new ParallelOptions { MaxDegreeOfParallelism = jobs },
+            p => proved[(p.Body!, p.Entry)] = recover(p.Entry, false) is { } own && agrees?.Invoke(p.Entry, own, Specialized(p.Body!, p.Entry)) == true);
+        foreach (var result in fresh)
+        {
+            var (method, others) = (result.Method.Method, Others(result.Method.Method, result.Entry));
+            var merged = Of(result.Body!, emitter);
+            if (merged is not null) recovered[method] = result with { Body = merged };
+            Results[merged ?? result.Body!] = others.Select(e => (e, Holds(result.Body!, e, emitter) ? "same" : merged is not null && Holds(merged, e, emitter) ? "merged" : "unproved")).ToArray();
+        }
+        return fresh.Any(r => recovered.TryGetValue(r.Method.Method, out var now) && !ReferenceEquals(now.Body, r.Body));
+    }
+
+    /// <summary>按条件合成的定义体。每个定义只试一次。</summary>
     public ManagedBody? Of(ManagedBody definition, BodyEmitter emitter)
     {
         var method = definition.Method.Method;
-        if (!attempted.Add(method)) return null;
-        var open = MethodRef.Open(method);
-        var parameters = Arguments(open);
-        if (parameters.Length == 0 || TypeConditions.Predicate(types) is null) return null;
-        var registered = instances(method).Select(e => (Entry: e, Arguments: Arguments(e.Instance))).ToArray();
-        ManagedBody? found = null;
+        var (parameters, witness) = (Arguments(MethodRef.Open(method)), Arguments(definition.Method));
+        if (parameters.Length == 0 || !attempted.Add(method)) return null;
+        var seen = Others(method, 0);
+        var original = definition;
+        if (ConstrainedReceivers.InPlace(definition) is var placed && !ReferenceEquals(placed, definition) && Confirmed(placed, definition, seen) && emitter.Check([placed], EmissionPolicy.Recovered).Count == 0) definition = placed;
+        if (NullReturns(definition) is { } returned && seen.All(e => Holds(returned, e, emitter) || !Holds(definition, e, emitter)) && seen.Any(e => Holds(returned, e, emitter) && !Holds(definition, e, emitter)) && emitter.Check([returned], EmissionPolicy.Recovered).Count == 0) definition = returned;
+        var wrong = seen.Where(e => !Holds(definition, e, emitter)).ToArray();
+        var candidates = new List<(int Parameter, int Proved, ManagedBody Body)>();
         for (var i = 0; i < parameters.Length; i++)
+            foreach (var kind in Enum.GetValues<TypeConditionKind>())
+            {
+                bool? At(NativeMethodEntry e) => TypeConditions.Evaluate(kind, Arguments(e.Instance)[i], types);
+                if (TypeConditions.Evaluate(kind, witness[i], types) is not { } holds) continue;
+                // 条件的另一边取一个没有证出的实例，别的形参尽量是引用，两份见证才只差这一个条件。
+                var other = i;
+                if (wrong.Where(e => At(e) == !holds).OrderByDescending(e => Arguments(e.Instance).Where((_, k) => k != other).All(ManagedTypes.IsReferenceType)).FirstOrDefault() is not { } entry
+                    || recover(entry, true) is not { } plain || !Fits(plain) && !Fits(plain = ManagedTypeMap.Generalize(plain, Arguments(entry.Instance)[i], parameters[i]))
+                    || (holds ? TypeConditions.Merge(definition, plain, parameters[i], types, kind) : TypeConditions.Merge(plain, definition, parameters[i], types, kind)) is not { } merged
+                    || emitter.Check([merged], EmissionPolicy.Recovered).Count > 0) continue;
+                // 条件与取得定义的实例一样时，代入后执行的还是原来的定义。
+                if (seen.All(e => At(e) == holds || Holds(merged, e, emitter))) candidates.Add((i, wrong.Count(e => At(e) == !holds), merged));
+            }
+        // 取说明得了最多实例的条件；换一个形参也一样说得通时，不知道源码判断的是哪一个。两种条件一样时没有实例能分开，按“含引用”写。
+        var best = candidates.GroupBy(c => c.Proved).MaxBy(g => g.Key)?.ToArray() ?? [];
+        return best.DistinctBy(c => c.Parameter).Count() == 1 ? best[0].Body : ReferenceEquals(definition, original) ? null : definition;
+    }
+
+    /// <summary>T 的局部有一路是空、只作为引用返回时，那一路写成 return null，不是装箱的 default(T)；没有这样的局部时为 null。</summary>
+    private ManagedBody? NullReturns(ManagedBody body)
+    {
+        if (body.Method.Method.ReturnType is GenericParameterRef || !ManagedTypes.IsReferenceType(body.Method.Method.ReturnType)) return null;
+        var statements = body.Blocks.SelectMany(b => b.Statements).ToArray();
+        var others = statements.Where(s => s is not ManagedReturn { Value: LocalValue }).SelectMany(Program.Uses).Concat(statements.OfType<ManagedCall>().SelectMany(Program.Definitions)).ToHashSet();
+        var held = statements.SelectMany(ManagedValues.Edges).SelectMany(e => e.Copies).Where(c => c.Target.Type is GenericParameterRef && c.Value is ConstantValue { Bits: 0 } && !others.Contains(c.Target.Variable)).Select(c => c.Target.Variable).ToHashSet();
+        if (held.Count == 0) return null;
+        LocalValue Local(LocalValue l) => held.Contains(l.Variable) ? l with { Type = types.Object, Width = 64 } : l;
+        ManagedValue Put(LocalValue target, ManagedValue value) => !held.Contains(target.Variable) ? value : value is ConstantValue { Bits: 0 } ? new ConstantValue(0, types.Object, 64) : new BoxValue(value, value.Type, types.Object);
+        return body with
         {
-            var witnesses = registered.Select(r => (r.Entry, r.Arguments, Argument: r.Arguments[i], Holds: TypeConditions.Evaluate(r.Arguments[i], types))).ToArray();
-            // 含引用的结构体也要有见证，否则分不出条件是“T 是引用类型”还是“T 是引用或含引用”。
-            if (!witnesses.Any(w => w.Holds == true && !ManagedTypes.IsReferenceType(w.Argument))) continue;
-            var others = i;
-            var witness = witnesses.Where(w => w.Holds == false)
-                .OrderByDescending(w => w.Arguments.Where((_, k) => k != others).All(ManagedTypes.IsReferenceType)).Select(w => w.Entry).FirstOrDefault();
-            if (witness is null || recover(witness, true) is not { } plain || !SingleDifference.Holds(definition, plain, types)
-                || TypeConditions.Merge(definition, plain, parameters[i], types) is not { } merged || emitter.Check([merged], EmissionPolicy.Recovered).Count > 0) continue;
-            if (!registered.All(r => recover(r.Entry, false) is { } own
-                && emitter.SameCode(InlinePublication.Direct(own), InlinePublication.Direct(TypeConditions.Specialize(ManagedTypeMap.Instantiate(merged, r.Entry.Instance, types), types))))) continue;
-            // 换一个形参也解释得通时，不知道源码判断的是哪一个。
-            if (found is not null) return null;
-            found = merged;
-        }
-        return found;
+            Blocks = body.Blocks.Select(b => b with
+            {
+                Statements = b.Statements.Select(s => ManagedValues.MapEdges(s switch { ManagedAssignment a => a with { Target = Local(a.Target), Value = Put(a.Target, a.Value) }, ManagedReturn { Value: LocalValue l } r => r with { Value = Local(l) }, _ => s },
+                    e => e with { Copies = e.Copies.Select(c => new ManagedCopy(Local(c.Target), Put(c.Target, c.Value))).ToArray() })).ToArray()
+            }).ToArray()
+        };
+    }
+
+    /// <summary>值类型的实例自己的代码里，这几次调用也都在同样的位置上，没有先复制。</summary>
+    private bool Confirmed(ManagedBody placed, ManagedBody definition, NativeMethodEntry[] seen)
+    {
+        static HashSet<(MethodRef, FieldRef?)> Calls(ManagedBody body) => [.. body.Blocks.SelectMany(b => b.Statements).OfType<ManagedCall>().Where(c => c.Invocation.Receiver is AddressValue { Target: FieldValue or ArrayElementValue })
+            .Select(c => (c.Invocation.Method, ((c.Invocation.Receiver as AddressValue)!.Target as FieldValue)?.Field))];
+        var checks = seen.Select(e => (Added: Calls(Specialized(placed, e)).Except(Calls(Specialized(definition, e))).ToArray(), Own: recover(e, false))).Where(c => c.Added.Length > 0 && c.Added.All(a => a.Item1.Method.Owner.IsValueType) && c.Own is not null).ToArray();
+        return checks.Length > 0 && checks.All(c => c.Added.All(Calls(c.Own!).Contains));
+    }
+
+    /// <summary>T 的值没有放在要见证的具体类型的位置：那样写不合法，说明这一处的类型本来就是 T。</summary>
+    private static bool Fits(ManagedBody body) => body.Blocks.SelectMany(b => b.Statements).OfType<ManagedCall>().All(c => c.Invocation.Arguments.Select((a, i) => a.Type is GenericParameterRef
+        && i < c.Invocation.Method.Method.Parameters.Count && c.Invocation.Method.Concrete(c.Invocation.Method.Method.Parameters[i].Type) is DefinitionRef { Definition.IsValueType: true }).All(wrong => !wrong));
+
+    private bool Holds(ManagedBody definition, NativeMethodEntry entry, BodyEmitter emitter)
+    {
+        if (recover(entry, false) is not { } own) return false;
+        if (!proved.TryGetValue((definition, entry), out var known)) proved[(definition, entry)] = known = agrees?.Invoke(entry, own, Specialized(definition, entry)) == true;
+        try { return known || emitter.SameCode(InlinePublication.Direct(own), Specialized(definition, entry)); }
+        // 代入后写不出来：没有证出。
+        catch (NotSupportedException) { return false; }
+    }
+
+    /// <summary>代入实例的实参；转换成 object 不会失败，不留着。</summary>
+    private ManagedBody Specialized(ManagedBody definition, NativeMethodEntry entry)
+    {
+        ManagedValue Value(ManagedValue value) => ManagedValues.Map(value, Value) is var mapped && mapped is UnboxValue { Target: var target } cast && target.Equals(types.Object) ? cast.Operand : mapped;
+        return InlinePublication.Direct(ManagedValues.Map(TypeConditions.Specialize(ManagedTypeMap.Instantiate(definition, entry.Instance, types), types), Value));
+    }
+
+    private NativeMethodEntry[] Others(MethodDef method, ulong entry)
+    {
+        if (!representatives.TryGetValue(method, out var known)) representatives[method] = known = InstanceKinds.Representatives(instances(method).Where(e => e.Address != entry), types, MaxInstances);
+        return known;
     }
 
     private static TypeRef[] Arguments(MethodRef method) => [.. method.TypeArguments, .. method.MethodArguments];
