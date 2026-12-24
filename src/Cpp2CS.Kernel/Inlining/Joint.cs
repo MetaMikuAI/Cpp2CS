@@ -24,6 +24,8 @@ internal sealed class JointPath
     public int Since { get; set; }
     /// <summary>发现：模板的返回路径的标识，模板返回时给出；返回之后调用方再分叉出来的路径与它相同。</summary>
     public object? Returned { get; set; }
+    /// <summary>发现：模板在这个真实调用之前都对得上，到它这里对不上。</summary>
+    public MethodRef? Blocked { get; set; }
     /// <summary>最近一对对应的事件（调用方一侧）。</summary>
     public EventInfo? Last { get; set; }
     /// <summary>发现：路径因等待而失败（模板停着时调用方绕回，或路径预算用尽），不是因为两侧不对应。</summary>
@@ -34,7 +36,7 @@ internal sealed class JointPath
     public JointPath Clone() => new()
     {
         A = A.Clone(), B = B.Clone(), Phi = Phi, Serial = Serial, Divergence = Divergence, SeenA = SeenA, SeenB = SeenB,
-        Waiting = Waiting, Mark = Mark, Since = Since, Returned = Returned, Last = Last, CellMap = CellMap, CellMapInverse = CellMapInverse,
+        Waiting = Waiting, Mark = Mark, Since = Since, Returned = Returned, Last = Last, Blocked = Blocked, CellMap = CellMap, CellMapInverse = CellMapInverse,
     };
 }
 
@@ -239,6 +241,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
                     if (Match(path, a.Event!, b.Event!) is { } mismatch)
                     {
                         if (TryUnfold(path, a.Event!, b.Event!)) continue;
+                        Block();
                         return Failed(path, mismatch);
                     }
                     path.SeenA = path.SeenB = ImmutableDictionary<ulong, SideState>.Empty;
@@ -251,7 +254,12 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
                 case (StopKind.Return, StopKind.Return):
                     return SameReturn(path, a.Value, b.Value) is { } different2 ? Failed(path, different2) : new(path, null);
                 default:
+                    Block();
                     return Failed(path, $"{Side(true)}的{Describe(a)}{Where(path.A)}对应{Side(false)}的{Describe(b)}{Where(path.B)}");
+            }
+            void Block()
+            {
+                if (mode == JointMode.Discovery && path.Serial > 0 && a.Event is { Kind: EventKind.Call, Inlined: false, Virtual: false, Identity: MethodRef called }) path.Blocked = called;
             }
         }
     }

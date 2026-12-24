@@ -14,6 +14,7 @@ internal static partial class InlineRulesChecks
         Residue_RebuiltConstruction(check);
         Residue_OverwrittenByDerived(check);
         Residue_MergedCopy(check);
+        Residue_HelperAfterMatch(check);
     }
 
     /// <summary>
@@ -93,6 +94,25 @@ internal static partial class InlineRulesChecks
                     f.Secret(0x14, sum, r, new AddressValue(copy)), new ManagedReturn(0x15, r)]),
                 (total, f.One(total, f.Let(1, first, new ComposedValue(type, [])), f.Call(2, fill, null, new AddressValue(first), f.Arg(0, f.E.Int32)), f.Call(3, sum, r, new AddressValue(first)), new ManagedReturn(4, r))));
             check.Equal(!again, Lab.Found(result, total) is not null, again ? "残差：抄完之后又改了原来那一份" : "残差：结构体抄进另一个局部再用");
+        }
+    }
+
+    /// <summary>Wrap(x) { Native(x); Core(x); }：Native 已经对上，Core 在调用方里也内联了。</summary>
+    private static void Residue_HelperAfterMatch(Assertions check)
+    {
+        foreach (var same in new[] { true, false })
+        {
+            var f = new Lab();
+            var native = f.Hidden(f.Pool, "Native", f.E.Void, ("x", f.E.Int32));
+            var core = f.Hidden(f.Pool, "Core", f.E.Void, ("x", f.E.Int32));
+            var put = f.Method(f.Pool, "Put", f.E.Void, ("x", f.E.Int32));
+            var wrap = f.Method(f.Pool, "Wrap", f.E.Void, ("x", f.E.Int32));
+            var caller = f.Caller(f.E.Void, ("n", f.E.Int32));
+            var n = f.Arg(0, f.E.Int32);
+            var result = f.Fold(caller, f.One(caller, f.Secret(0x10, native, null, null, n), f.Call(0x11, put, null, null, same ? n : f.Int(3)), new ManagedReturn(0x12, null)),
+                (core, f.One(core, f.Call(1, put, null, null, n), new ManagedReturn(2, null))),
+                (wrap, f.One(wrap, f.Call(1, native, null, null, n), f.Call(2, core, null, null, n), new ManagedReturn(3, null))));
+            check.Equal(same, Lab.Found(result, wrap) is not null, same ? "残差：前面都对得上，后面调用的私有方法也内联了" : "残差：内联的私有方法里传的不同");
         }
     }
 }

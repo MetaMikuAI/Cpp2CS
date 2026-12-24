@@ -130,6 +130,8 @@ internal sealed class InlineProof
     /// <summary>template 单独编译时把 target 内联了：它自己不调用 target，却做了只有 target 才做得到的调用。</summary>
     private bool Swallows(Program template, MethodRef target) => evidence.Opens(target) && !template.Callees.Any(c => SameMethod(c.Method, target))
         && Template(target) is { } inner && inner.Callees.Any(c => Hidden(c.Method) && template.Callees.Any(t => SameMethod(t.Method, c.Method)));
+    /// <summary>模板在这次真实调用之前都对得上：调用方里可能连它也内联了。访问得到的那种，调用方里内联的部分会先折回成对它的调用。</summary>
+    private bool Openable(MethodRef method) => Hidden(method) && evidence.Opens(method) && Template(method) is not null && opened.Add(method);
 
     private readonly Dictionary<MethodRef, bool> hidden = [];
     /// <summary>调用方访问不到的方法。</summary>
@@ -138,7 +140,7 @@ internal sealed class InlineProof
 
     private LocalValue NewLocal(TypeRef type) => new(new Variable(Storage.Temp(1000 + nextLocal++), 1), type, types.ValueWidth(type));
 
-    private RegionProver Prover() => new(types, evidence, Template, NewLocal, Accessor) { ValueConstruction = ProveValueConstruction, ReadOnly = semantic.IsReadOnly, OnlyContents = semantic.UsesOnlyContents, Opened = opened };
+    private RegionProver Prover() => new(types, evidence, Template, NewLocal, Accessor) { Openable = Openable, ValueConstruction = ProveValueConstruction, ReadOnly = semantic.IsReadOnly, OnlyContents = semantic.UsesOnlyContents, Opened = opened };
 
     // ---- 预算 ----
 

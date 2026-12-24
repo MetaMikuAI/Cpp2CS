@@ -77,6 +77,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
     public Func<Program, int, bool>? OnlyContents { get; init; }
     /// <summary>见 <see cref="Joint.Opened"/>。</summary>
     public IReadOnlySet<MethodRef> Opened { get; init; } = new HashSet<MethodRef>();
+    /// <summary>发现：模板停在对它的真实调用上对不上时，能不能改为展开；能时加进 <see cref="Opened"/>。</summary>
+    public Func<MethodRef, bool>? Openable { get; init; }
     /// <summary>值类型构造的证明：给定各叶子的值，解出构造函数与实参（9.2）。</summary>
     public Func<DefinitionRef, IReadOnlyList<(IReadOnlyList<FieldRef> Path, ManagedValue Value)>, ValueConstruction?>? ValueConstruction { get; init; }
 
@@ -435,6 +437,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             failure = unproved[0].Failure ?? "有路径没有出口";
             // 换成展开的假设后重来：这一轮的绑定建立在另一种假设上，不沿用。
             if (unproved.Where(o => o.Path.Stalled).Select(o => o.Path.Waiting).OfType<(Program, int, int)>().Count(eager.Add) > 0) continue;
+            if (unproved.Select(o => o.Path.Blocked).OfType<MethodRef>().Distinct().Count(m => Openable?.Invoke(m) == true) > 0) continue;
             var next = attempt.Solver.Snapshot();
             foreach (var (formal, value) in Narrowing(attempt, unproved)) next.TryAdd(formal, value);
             if (next.Count == seed.Count) return null;
