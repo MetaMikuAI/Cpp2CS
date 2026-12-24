@@ -56,6 +56,44 @@ public sealed partial class TypeOracle
         return CommonAddress(arms);
     }
 
+    /// <summary>
+    /// 以 0 或 1 为下标的访问落在两个不同的位置上：编译器把挨着的两个字段里按条件取一个（c ? o.B : o.A）合成一次访问。
+    /// 按条件选出地址再经它访问，只碰选中的那一个。
+    /// </summary>
+    private Location? Either(Sym root, long offset, Sym index, int scale, int width)
+    {
+        if (!MergedAddresses || scale * 8 != width || !ZeroOrOne(index, [])) return null;
+        var syms = values.Syms;
+        Sym At(long place) => syms.Binary(BinOp.Add, root, syms.Const(unchecked((ulong)place), 64), 64);
+        var (first, second) = (At(offset), At(offset + scale));
+        // 数组元素不在其中：取引用类型元素的地址要核对数组的实际类型，与直接读元素不同。
+        if (Locate(first, width) is not { Kind: LocationKind.Instance or LocationKind.Reference } || Locate(second, width) is not { Kind: LocationKind.Instance or LocationKind.Reference }
+            || CommonAddress([first, second]) is not { } reference || StorageBits(reference.Element) != width) return null;
+        return new(LocationKind.Reference, syms.Select(syms.Slice(index, 0, 1), second, first, 64), null, 0, null, [], reference.Element) { Through = reference };
+    }
+
+    /// <summary>值只能是 0 或 1：一位的、布尔的，以及由它们扩展、按位组合或合流来的。</summary>
+    private bool ZeroOrOne(Sym value, Dictionary<Sym, bool> seen)
+    {
+        value = SymTable.Resolve(value);
+        if (seen.TryGetValue(value, out var known)) return known;
+        // 绕回自己的合流不算。
+        seen[value] = false;
+        return seen[value] = value.Width == 1 || value switch
+        {
+            ConstSym constant => constant.Value <= 1,
+            // 按位组合时会拆成最低一位和其余各位：0 或 1 的其余各位是零。
+            ConcatSym concat => ZeroOrOne(concat.Parts[0], seen) && concat.Parts.Skip(1).All(p => SymTable.IsZero(p) || SymTable.Resolve(p) is SliceSym { Low: > 0 } rest && ZeroOrOne(rest.Base, seen)),
+            SliceSym { Low: 0 } slice => ZeroOrOne(slice.Base, seen) || Flag(),
+            PhiSym phi => phi.Sources.All(s => s is not null && ZeroOrOne(s, seen)),
+            OpSym { Op: { Kind: OperatorKind.Binary, Binary: BinOp.And }, Args: [var left, var right] } => ZeroOrOne(left, seen) || ZeroOrOne(right, seen),
+            OpSym { Op: { Kind: OperatorKind.Binary, Binary: BinOp.Or or BinOp.Xor }, Args: [var left, var right] } => ZeroOrOne(left, seen) && ZeroOrOne(right, seen),
+            _ => Flag(),
+        };
+
+        bool Flag() => TypeOf(value) is { } type && types.Kind(type) == TypeKind.Bool;
+    }
+
     /// <summary>几路都是位置的地址时，它们共同指向的类型的引用。</summary>
     private ByRefRef? CommonAddress(IReadOnlyList<Sym> arms)
     {

@@ -39,11 +39,39 @@ internal static class LocationChecks
         SearchedCursor(check);
         StringData(check);
         ChosenPlace(check);
+        FlaggedField(check);
         WrappedReference(check);
         StringPointers(check);
         SameSizeStructures(check);
         StackParameters(check);
         KnownNull(check);
+    }
+
+    /// <summary>c ? o.B : o.A 合成以标志为下标的一次访问，A、B 是挨着的两个字段：按标志选出地址，再经它访问。</summary>
+    private static void FlaggedField(Assertions check)
+    {
+        const int Header = TypeLayout.ObjectHeaderSize;
+        var f = new FoldedCallChecks.Fixture();
+        var holder = f.AddType("Tests.dll", "Holder", TypeAttributes.Public);
+        holder.Size = 32;
+        FieldDef Field(int index, TypeRef type) => new() { Index = index, Owner = holder, Name = $"F{index}", Type = type, Attributes = FieldAttributes.Public, Offset = index * 8 };
+        holder.Fields = [Field(0, f.Object), Field(1, f.Object), Field(2, f.Int64), Field(3, f.Object)];
+        var flagged = f.AddType("Tests.dll", "Host", TypeAttributes.Public);
+        var caller = f.AddMethod(flagged, "Pick", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000992, f.Param("o", new DefinitionRef(holder, [])), f.Param("x", f.Int64), f.Param("ready", new DefinitionRef(f.Model.Types.First(t => t.Name == "Boolean"), [])));
+        Expr And(Expr value, ulong mask) => new Binary(BinOp.And, value, Expr.C(mask, 64), 64);
+        string? Chosen(Expr index, int field = 0)
+        {
+            var (values, oracle, function, _) = Analyze(f, caller, new Store(0x20, Plus(Plus(Argument(0), Times(index, 8)), Header + field * 8), Expr.C(0, 64)));
+            return oracle.Locate(values.Operands(function.EntryBlock.Statements[0])[0], 64) is { Kind: LocationKind.Reference, Path.Count: 0, Type: var type, Base: OpSym { Op.Kind: OperatorKind.Select, Args: [_, var yes, var no] } } && type == f.Object
+                ? string.Join(" ", new[] { yes, no }.Select(a => oracle.Locate(a, 64)?.Path is [var only] ? only.Field.Name : "?")) : null;
+        }
+        check.Equal("F1 F0", Chosen(And(Argument(1), 1)), "下标只有最低一位：为一时是后一个字段");
+        var flag = new Ir.Convert(ConvKind.ZeroExtend, Argument(2, 8), 64);
+        check.Equal("F1 F0", Chosen(new Binary(BinOp.Or, flag, And(Argument(1), 1), 64)), "布尔值与一位的值按位或：同样只有 0 和 1");
+        check.True(Chosen(And(Argument(1), 3)) is null, "反例：下标可以是 2");
+        check.True(Chosen(new Binary(BinOp.Or, And(Argument(1), 1), Argument(1), 64)) is null, "反例：按位或的另一边可以是任何值");
+        check.True(Chosen(And(Argument(1), 1), 1) is null, "反例：两个字段的类型不同");
+        check.True(Chosen(And(Argument(1), 1), 3) is null, "反例：后一个超出了对象");
     }
 
     /// <summary>编译器用路上已知为空的寄存器代替立即数 0：整数和它比较，就是和 0 比较。</summary>

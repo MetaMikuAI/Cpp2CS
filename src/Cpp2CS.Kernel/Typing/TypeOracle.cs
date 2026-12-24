@@ -923,7 +923,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                 return new(LocationKind.LowerBound, multiArray, null, dimension, null, [], types.Int32);
             return null;
         }
-        return RegionOf(root) is { } region ? Place(region, root, offset, index, scale, width) : null;
+        return (RegionOf(root) is { } region ? Place(region, root, offset, index, scale, width) : null) ?? (index is null ? null : Either(root, offset, index, scale, width));
     }
 
     private readonly Dictionary<(Sym Address, int Width), Location> pointerElements = [];
