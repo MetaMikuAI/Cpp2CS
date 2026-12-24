@@ -35,6 +35,7 @@ internal static class Program
             ["source-project", var assembly, var output] => SourceProject(assembly, output),
             ["holes", var run, .. var options] => HoleCensus.Run(run, options),
             ["grade", var run, var result] => GradeCommand.Run(run, result),
+            ["grade", var run, var result, "--instances", var instances] => GradeCommand.Run(run, result, instances),
             ["platforms", var output, .. var options] => PlatformsCommand.Run(output, options),
             _ => Usage(),
         };
@@ -73,7 +74,7 @@ internal static class Program
                 ("facts" or "refs" or "layout" or "ssa" or "inspect" or "idioms" or "recover", "--fact-cache-file" or "--symbols" or "--unity-version") => 1,
                 ("recover", "--profile" or "--namespaces" or "--assemblies" or "--methods" or "--types"
                     or "--limit" or "--jobs" or "--heap-limit" or "--source-layout" or "--known-mismatch" or "--without") => 1,
-                ("idioms", "--owner" or "--limit") or ("helper-diff", "--symbols") or ("holes", "--top") or ("platforms", "--run" or "--original") => 1,
+                ("idioms", "--owner" or "--limit") or ("helper-diff", "--symbols") or ("holes", "--top") or ("grade", "--instances") or ("platforms", "--run" or "--original") => 1,
                 _ => -1,
             };
             if (arity < 0) return $"{command} 未知参数 {arg}";
@@ -111,8 +112,8 @@ internal static class Program
                                                                       逐层打印方法的恢复产物
                   cpp2cs holes <恢复输出目录> [--top N]
                                                                       按归一后的原因汇总未恢复方法，并统计拒绝规则与运行时痕迹
-                  cpp2cs grade <恢复输出目录> <对照结果.tsv>
-                                                                      把对照结论合并进 grades.tsv（verified / mismatch / unverified）
+                  cpp2cs grade <恢复输出目录> <对照结果.tsv> [--instances 按实例的对照结果.tsv]
+                                                                      把对照结论合并进 grades.tsv（verified / mismatch / unverified）；泛型定义有一个实例不一致就是 mismatch
                   cpp2cs platforms <输出目录> --run 平台名=产物目录 [--run ...] [--original 平台名=原版程序集目录 ...]
                                                                       同一份源码在几个平台上的恢复结果并列：现行占比、去掉声明、再去掉原版自己过不了 ILVerify 的方法；
                                                                       各平台写得出的差多少，差的部分按主因归类；结论不一致、内容不同的方法；写出的方法与原版 IL 的差别。

@@ -11,7 +11,8 @@ internal static class GradeCommand
         public static MethodKey Read(string assembly, string token) => new(assembly, Convert.ToUInt32(token, 16));
     }
 
-    public static int Run(string runDirectory, string resultPath)
+    /// <param name="instancesPath">按别的实例执行的结果（Judge judge --instances）：一个定义有多行，有一个实例不一致就是不一致。</param>
+    public static int Run(string runDirectory, string resultPath, string? instancesPath = null)
     {
         var gradesPath = Path.Combine(runDirectory, "grades.tsv");
         if (!File.Exists(gradesPath))
@@ -19,11 +20,12 @@ internal static class GradeCommand
             Console.Error.WriteLine($"找不到 {gradesPath}");
             return 1;
         }
-        if (!File.Exists(resultPath))
+        if (new[] { resultPath, instancesPath }.FirstOrDefault(p => p is not null && !File.Exists(p)) is { } missing)
         {
-            Console.Error.WriteLine($"找不到对照结果 {resultPath}");
+            Console.Error.WriteLine($"找不到对照结果 {missing}");
             return 1;
         }
+        var wrong = instancesPath is null ? [] : File.ReadLines(instancesPath).Select(l => l.Split('\t')).Where(c => c.Length >= 13 && c[2] == "mismatch").Select(c => MethodKey.Read(c[^2], c[^1])).ToHashSet();
         if (!ReadVerdicts(runDirectory, resultPath, gradesPath, out var verdicts))
         {
             Console.Error.WriteLine("对照结果重复或无法确定具体方法，未合并");
@@ -78,6 +80,7 @@ internal static class GradeCommand
                         break;
                 }
             }
+            if (columns[5] is "unverified" or "verified" && wrong.Contains(MethodKey.Read(columns[1], columns[2]))) (columns[5], columns[6]) = ("mismatch", "别的实例对照不一致");
             counts[columns[5]] = counts.GetValueOrDefault(columns[5]) + 1;
             if (note == FoldTier.SettledNote) settled[columns[5]] = settled.GetValueOrDefault(columns[5]) + 1;
             lines.Add(string.Join('\t', columns));
