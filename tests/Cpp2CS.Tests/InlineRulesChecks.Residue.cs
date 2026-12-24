@@ -21,6 +21,8 @@ internal static partial class InlineRulesChecks
         Residue_ReceiverNotGuessed(check);
         Residue_MergedCopy(check);
         Residue_HelperAfterMatch(check);
+        Residue_FieldGivenToConstructor(check);
+        Residue_ReadAgainAfterCheck(check);
         Residue_Terms(check);
     }
 
@@ -155,6 +157,50 @@ internal static partial class InlineRulesChecks
                 (core, f.One(core, f.Call(1, put, null, null, n), new ManagedReturn(2, null))),
                 (wrap, f.One(wrap, f.Call(1, native, null, null, n), f.Call(2, core, null, null, n), new ManagedReturn(3, null))));
             check.Equal(same, Lab.Found(result, wrap) is not null, same ? "残差：前面都对得上，后面调用的私有方法也内联了" : "残差：内联的私有方法里传的不同");
+        }
+    }
+
+    /// <summary>w = new Walker(r); w.Step()：Step 里读的 this.reader 就是刚传进去的 r，调用方直接用了 r。</summary>
+    private static void Residue_FieldGivenToConstructor(Assertions check)
+    {
+        foreach (var between in new[] { false, true })
+        {
+            var f = new Lab();
+            var (reader, walker) = (f.Class("Reader"), f.Class("Walker"));
+            var (size, held) = (f.E.AddField(reader, "size", FieldAttributes.Private, f.E.Int32), f.E.AddField(walker, "reader", FieldAttributes.Private, Env.Ref(reader)));
+            var steps = f.E.AddField(walker, "steps", FieldAttributes.Private, f.E.Int32);
+            var create = f.E.AddMethod(walker, ".ctor", MethodAttributes.Public | MethodAttributes.RTSpecialName, f.E.Void, ("r", Env.Ref(reader)));
+            var step = f.Instance(walker, "Step", f.E.Int32);
+            var caller = f.Caller(f.E.Int32, ("r", Env.Ref(reader)));
+            var self = new ArgumentValue(-1, Env.Ref(walker), 64);
+            var createBody = f.One(create, new ManagedStore(1, f.Field(self, held), f.Arg(0, Env.Ref(reader))), new ManagedReturn(2, null));
+            var (made, s, r) = (f.Local(1, Env.Ref(walker)), f.Local(2, f.E.Int32), f.Local(3, Env.Ref(reader)));
+            ManagedStatement[] more = between ? [f.Call(0x11, f.Use, null, null, made)] : [];
+            var result = f.Fold(caller, f.One(caller, [f.Let(0x10, made, new NewObjectValue(Env.Ref(create), [f.Arg(0, Env.Ref(reader))]) { Transparent = true, ProofBody = createBody }), .. more,
+                    f.Let(0x12, s, f.Field(f.Arg(0, Env.Ref(reader)), size, 0x12)), new ManagedStore(0x12, f.Field(made, steps, 0x12, true), f.Int(1)), f.Call(0x13, f.Use, null, null, made), new ManagedReturn(0x14, s)]),
+                (create, createBody), (step, f.One(step, f.Let(1, r, f.Field(self, held)), f.Let(2, s, f.Field(r, size)), new ManagedStore(2, f.Field(self, steps), f.Int(1)), new ManagedReturn(3, s))));
+            check.Equal(!between, Lab.Found(result, step) is not null, between ? "残差：构造之后又交给别的方法，字段可能换了" : "残差：字段就是刚传给构造函数的对象");
+        }
+    }
+
+    /// <summary>判过字段非空、又读了一次，之后有别的调用：读进局部的那一份仍非空。</summary>
+    private static void Residue_ReadAgainAfterCheck(Assertions check)
+    {
+        foreach (var (name, tested, expected) in new[] { ("判过非空之后重读的字段", Cond.Ne, true), ("没有判过空的字段", Cond.Slt, false), ("判过是空的字段", Cond.Eq, false) })
+        {
+            var f = new Lab();
+            var text = f.E.AddField(f.Host, "text", FieldAttributes.Public | FieldAttributes.Static, f.Object);
+            var core = f.Hidden(f.Pool, "Core", f.E.Void, ("x", f.Object));
+            var run = f.Method(f.Pool, "Run", f.E.Void, ("x", f.Object));
+            var caller = f.Caller(f.E.Void);
+            var (first, second) = (f.Local(1, f.Object), f.Local(2, f.Object));
+            ManagedValue Text() => new StaticFieldValue(Env.Ref(text), f.Object, 64);
+            // 检查的条件成立时抛出：要的是相反的那一边。
+            ManagedStatement[] before = tested == Cond.Slt ? [] : [f.Let(0x10, first, Text()), new ManagedCheck(0x11, f.Equal(first, f.Null(f.Object), tested == Cond.Ne ? Cond.Eq : Cond.Ne), Env.Ref(f.E.NreCtor))];
+            var result = f.Fold(caller, f.One(caller, [.. before, f.Let(0x12, second, Text()), f.Call(0x13, f.Look, null, null), f.Secret(0x14, core, null, null, second), new ManagedReturn(0x15, null)]),
+                (run, f.Blocks(run, (1, [new ManagedBranch(1, f.Equal(f.Arg(0, f.Object), f.Null(f.Object)), Lab.To(8), Lab.To(2))]), (2, [f.Call(2, core, null, null, f.Arg(0, f.Object)), new ManagedReturn(3, null)]),
+                    (8, [f.Call(8, f.Use, null, null, f.Null(f.Object)), new ManagedReturn(9, null)]))));
+            check.Equal(expected, Lab.Found(result, run) is not null, $"残差：{name}");
         }
     }
 

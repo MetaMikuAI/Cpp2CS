@@ -100,6 +100,7 @@ internal sealed class EntryFacts
     private readonly Func<ManagedCall, bool>? nonNull;
     private readonly Func<ManagedCall, IReadOnlyList<TemplateSummaries.Post>>? posts;
     private readonly Func<MethodRef, bool>? onlyBuilds;
+    private readonly Func<NewObjectValue, IReadOnlyList<TemplateSummaries.Post>>? created;
     private readonly Dictionary<ulong, State> entries = [];
     /// <summary>取过地址或被改写过的实参：它们的内容会变，其余按值传递的结构体实参在整个方法中不变。</summary>
     private readonly HashSet<int> changing = [];
@@ -111,14 +112,16 @@ internal sealed class EntryFacts
     /// <param name="nonNull">折回的调用从不返回空。原生代码里内联的方法体说明了这一点，后面不再判空；折回之后要由被调方法得知。</param>
     /// <param name="posts">折回的调用返回时，它写过的字段里是什么。</param>
     /// <param name="onlyBuilds">构造函数只写正在构造的对象，不改变按引用传给它的内容。</param>
+    /// <param name="created">构造函数返回时，它写过的字段里是什么。</param>
     public EntryFacts(Program program, Func<ManagedCall, bool>? readOnly = null, Func<ManagedCall, bool>? nonNull = null, Func<ManagedCall, IReadOnlyList<TemplateSummaries.Post>>? posts = null,
-        Func<MethodRef, bool>? onlyBuilds = null)
+        Func<MethodRef, bool>? onlyBuilds = null, Func<NewObjectValue, IReadOnlyList<TemplateSummaries.Post>>? created = null)
     {
         this.program = program;
         this.readOnly = readOnly;
         this.nonNull = nonNull;
         this.posts = posts;
         this.onlyBuilds = onlyBuilds;
+        this.created = created;
         var body = program.Body;
         foreach (var statement in body.Blocks.SelectMany(b => b.Statements))
         {
@@ -438,6 +441,26 @@ internal sealed class EntryFacts
             Pass(invocation.Arguments[i], i < method.Method.Parameters.Count ? method.Concrete(method.Method.Parameters[i].Type) : null);
     }
 
+    /// <summary>
+    /// 访问过数组元素：下标在界内。数组的长度不变，只记局部与实参里的，不必管存储后来怎样。
+    /// 同一个数组的几个常量下标只留最大的，其余由它得出：逐字节解析缓冲区的方法里有几十个，每条都要参加后面的每次判断。
+    /// </summary>
+    private void Bounded(ManagedValue array, ManagedValue index, State facts)
+    {
+        var length = new ArrayLengthValue(array, new PrimitiveRef("int"), 32);
+        index = Propagate(index, facts);
+        if (!Evaluable(index) || MemoryReads(index).Any()) return;
+        if (index is ConstantValue constant)
+            foreach (var known in facts.Literals.Keys.ToArray())
+                if (known is ComparisonValue { Condition: Cond.Ult, Left: ConstantValue other } bound && bound.Right.Equals(length))
+                {
+                    if (other.Bits >= constant.Bits) return;
+                    facts.Literals.Remove(known);
+                }
+        var within = new ComparisonValue(Cond.Ult, index, length, new PrimitiveRef("bool"));
+        if (Settled(within, facts)) facts.Literals[within] = true;
+    }
+
     private static bool IsKnownNonNull(ManagedValue value, State facts) => value switch
     {
         NewObjectValue or NewArrayValue or DelegateValue or StringValue => true,
@@ -471,6 +494,7 @@ internal sealed class EntryFacts
             else if (receiver is ArgumentValue arg) AddNonNullArg(facts, arg.Index);
         foreach (var value in ManagedValues.Of(statement).SelectMany(ManagedValues.WalkEvaluated))
         {
+            if (value is ArrayElementValue { Array: LocalValue or ArgumentValue, Index: { Width: 32 } index } element && Evaluable(index)) Bounded(element.Array, index, facts);
             if (value is StaticFieldValue s2 && s2.Field.DeclaringType is DefinitionRef owner) facts.Initialized.Add(owner);
             if (value is NewObjectValue { Type: DefinitionRef created } && !created.Definition.IsValueType) facts.Initialized.Add(created);
         }
@@ -500,7 +524,9 @@ internal sealed class EntryFacts
                     Dereferenced(statement, facts);
                     var variable = a.Target.Variable;
                     var value = Propagate(a.Value, facts);
-                    var nonNull = IsKnownNonNull(a.Value, facts);
+                    // 判过非空的字段又读了一次：之后的调用可能改写字段，读进局部的这一份仍非空。
+                    var nonNull = IsKnownNonNull(a.Value, facts) || a.Value.Width == 64 && facts.Literals.Any(l => l.Key is ComparisonValue { Condition: Cond.Eq or Cond.Ne, Right: ConstantValue { Bits: 0 } } test
+                        && l.Value == (test.Condition == Cond.Ne) && test.Left.Equals(value));
                     var constValue = value is ConstantValue c ? c : null;
                     EscapeAddresses(a.Value, facts);
                     Redefine(facts, variable);
@@ -515,6 +541,15 @@ internal sealed class EntryFacts
                     }
                     if (Evaluable(value) && !Mentions(value, variable) && Settled(value, facts)) facts.Vars[variable] = value;
                     if (nonNull) AddNonNull(facts, variable);
+                    // 构造函数写过的字段：内联之后紧接着的代码知道里面是什么。
+                    if (a.Value is NewObjectValue { Transparent: true } made && created is not null && ManagedTypes.IsReferenceType(a.Target.Type))
+                        foreach (var post in created(made))
+                        {
+                            if (post.Parameter >= 0) continue;
+                            var field = new FieldValue(a.Target, post.Field, post.Type, post.Width);
+                            if ((post.Constant is { } bits ? new ConstantValue(bits, post.Type, post.Width) : post.Argument is { } i ? made.Arguments[i] : null) is { } content
+                                && Evaluable(content) && !Mentions(content, variable) && !MemoryReads(content).Any() && Settled(content, facts)) facts.Known[field] = content;
+                        }
                     break;
                 }
             case ManagedStore s:
@@ -567,6 +602,7 @@ internal sealed class EntryFacts
                     if (call is { Inlined: true, Result: { } made } && ManagedTypes.IsReferenceType(made.Type) && nonNull?.Invoke(call) == true) AddNonNull(facts, made.Variable);
                     foreach (var post in call.Inlined && posts is not null ? posts(call) : [])
                     {
+                        if (post.Argument is not null) continue;
                         var holder = post.Parameter < 0 ? call.Invocation.Receiver : call.Invocation.Arguments[post.Parameter];
                         // 持有它的局部又被这次调用改写时，说的就不是同一个对象了。
                         if (holder is not (LocalValue or ArgumentValue) || holder is ArgumentValue given && changing.Contains(given.Index) || holder is LocalValue local && (local.Variable.Equals(call.Result?.Variable) || program.AddressTaken.Contains(local.Variable))) continue;

@@ -130,7 +130,11 @@ internal sealed class TemplateSummaries(ManagedTypes types, InlineEvidence evide
     }
 
     /// <summary>方法返回时某个形参（-1 为接收者）所指对象的字段里是什么：一个常量，或正是返回值（Constant 为 null）。</summary>
-    internal readonly record struct Post(int Parameter, FieldRef Field, TypeRef Type, int Width, ulong? Constant);
+    internal readonly record struct Post(int Parameter, FieldRef Field, TypeRef Type, int Width, ulong? Constant)
+    {
+        /// <summary>内容就是第几个形参。</summary>
+        public int? Argument { get; init; }
+    }
 
     private readonly Dictionary<MethodRef, Post[]> posts = [];
 
@@ -155,6 +159,7 @@ internal sealed class TemplateSummaries(ManagedTypes types, InlineEvidence evide
             var values = returning.Select(p => (Held: run.Interpreter.ReadValue(p.State, location, type, false), Returned: p.End.Value)).ToArray();
             if (values.All(v => v.Held is { IsConstant: true } held && held.Bits == values[0].Held!.Bits)) found.Add(new(parameter - 1, field, type, types.ValueWidth(type), values[0].Held!.Bits));
             else if (values.All(v => v.Held is not null && ReferenceEquals(v.Held, v.Returned))) found.Add(new(parameter - 1, field, type, types.ValueWidth(type), null));
+            else if (Array.FindIndex(run.Formals, 1, f => values.All(v => ReferenceEquals(v.Held, f))) is >= 1 and var given) found.Add(new(parameter - 1, field, type, types.ValueWidth(type), null) { Argument = given - 1 });
         }
         return posts[program.Method] = [.. found];
     }

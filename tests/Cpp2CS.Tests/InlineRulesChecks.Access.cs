@@ -1460,7 +1460,7 @@ internal static partial class InlineRulesChecks
     /// </summary>
     private static void Access_ViewOfArray(Assertions check)
     {
-        foreach (var (name, expected, length, checks) in new[] { ("地址与长度取自同一个数组", true, false, false), ("长度是别的数", false, true, false), ("取的是检查过界的元素", false, false, true) })
+        foreach (var (name, expected, length, checks, stored) in new[] { ("地址与长度取自同一个数组", true, false, false, false), ("长度是别的数", false, true, false, false), ("取的是检查过界的元素", false, false, true, false), ("取的是检查过界的元素，之前已经写过它", true, false, true, true) })
         {
             var f = new Lab();
             var (array, reference) = (new ArrayRef(f.E.Int32, 1), new ByRefRef(f.E.Int32));
@@ -1490,7 +1490,7 @@ internal static partial class InlineRulesChecks
             ManagedValue start = checks ? new AddressValue(new ArrayElementValue(items, f.Int(0), f.E.Int32, 32)) : new ArrayDataValue(items, f.E.Int32) { Pending = new PendingAccess(0x21, "内存 引用不到取数据区的内部方法", false) };
             var made = new NewObjectValue(Env.Ref(raw), [start, length ? f.Int(3) : size]) { Transparent = true, ProofBody = rawBody, Pending = new PendingAccess(0x22, "内存 构造函数对调用方不可访问", false) };
             var result = f.Fold(caller, f.Blocks(caller,
-                (0x10, [new ManagedBranch(0x10, f.Equal(items, f.Null(array)), Lab.To(0x30), Lab.To(0x20))]),
+                (0x10, [.. stored ? [new ManagedStore(0xe, new ArrayElementValue(items, f.Int(1), f.E.Int32, 32), f.Int(6)), new ManagedStore(0xf, new ArrayElementValue(items, f.Int(0), f.E.Int32, 32), f.Int(5))] : Array.Empty<ManagedStatement>(), new ManagedBranch(0x10, f.Equal(items, f.Null(array)), Lab.To(0x30), Lab.To(0x20))]),
                 (0x20, [f.Let(0x20, size, Length(items)), new ManagedJump(0x21, Lab.To(0x40, (held, made)))]),
                 (0x30, [new ManagedJump(0x30, Lab.To(0x40, (held, new ComposedValue(type, []))))]),
                 (0x40, [f.Call(0x40, show, null, null, held), new ManagedReturn(0x41, null)])), (raw, rawBody), (whole, wholeBody), (convert, convertBody));
