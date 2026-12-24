@@ -33,6 +33,8 @@ internal sealed class JointPath
     /// <summary>新鲜局部单元的一一对应（A 侧单元根 → B 侧单元根，及其逆映射）。</summary>
     public ImmutableDictionary<Term, Term> CellMap { get; set; } = ImmutableDictionary.Create<Term, Term>(ReferenceEqualityComparer.Instance);
     public ImmutableDictionary<Term, Term> CellMapInverse { get; set; } = ImmutableDictionary.Create<Term, Term>(ReferenceEqualityComparer.Instance);
+    /// <summary>发现：模板自己的检查加进 Φ 的文字。每次分叉都加，很少去查，所以用链表。</summary>
+    public ImmutableStack<Term> Asked { get; set; } = ImmutableStack<Term>.Empty;
     /// <summary>两侧一起进入过的环（各在哪一帧里），与进入时的情形。</summary>
     public ImmutableDictionary<(int A, int B, LoopPair Pair), (Turn A, Turn B)> Turns { get; set; } = ImmutableDictionary<(int, int, LoopPair), (Turn, Turn)>.Empty;
     /// <summary>只在一侧有的环走过的圈数。</summary>
@@ -40,7 +42,7 @@ internal sealed class JointPath
     public JointPath Clone() => new()
     {
         A = A.Clone(), B = B.Clone(), Phi = Phi, Serial = Serial, Divergence = Divergence, SeenA = SeenA, SeenB = SeenB,
-        Waiting = Waiting, Mark = Mark, Since = Since, Returned = Returned, Last = Last, Blocked = Blocked, Turns = Turns, Alone = Alone, CellMap = CellMap, CellMapInverse = CellMapInverse,
+        Waiting = Waiting, Mark = Mark, Since = Since, Returned = Returned, Last = Last, Blocked = Blocked, Turns = Turns, Alone = Alone, Asked = Asked, CellMap = CellMap, CellMapInverse = CellMapInverse,
     };
 }
 
@@ -458,13 +460,14 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
 
     private void Fork(JointPath path, Term[] alternatives, Stack<JointPath> stack, bool a)
     {
-        Align(path, alternatives);
+        Align(path, alternatives, a);
         var children = new List<JointPath>();
         foreach (var literal in alternatives)
         {
             if (Solver.Decide(path.Phi, literal) == false) continue;
             var child = path.Clone();
             child.Phi = child.Phi.Add(literal);
+            if (a && mode == JointMode.Discovery) child.Asked = child.Asked.Push(literal);
             // 两侧对应的单元各有各的名字：一侧对它的内容做过的检查，另一侧也要认得。
             if (MapCells(Terms, a ? path.CellMap : path.CellMapInverse, literal) is var mirrored && !ReferenceEquals(mirrored, literal)) child.Phi = child.Phi.Add(mirrored);
             if (child.A.Stop?.Kind == StopKind.Fork) child.A.Stop = null;
@@ -478,14 +481,15 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     /// 两侧的同一个检查：分叉的条件与 Φ 中另一侧已有的文字只差未绑定的形参时，取使两者相同的绑定，这次分叉就由 Φ 判定。
     /// 从最近的文字开始找。绑定只是发现的选择，复核再确认。
     /// </summary>
-    private void Align(JointPath path, Term[] alternatives)
+    private void Align(JointPath path, Term[] alternatives, bool a)
     {
-        if (mode != JointMode.Discovery || Align(path, alternatives, false) || Strict) return;
-        Guessed |= Align(path, alternatives, true);
+        if (mode != JointMode.Discovery || Align(path, alternatives, false, a) || Strict) return;
+        Guessed |= Align(path, alternatives, true, a);
     }
 
     /// <param name="flags">只看单独一个真假形参的文字；它与任何条件都能对上，别的文字都对不上时才用。</param>
-    private bool Align(JointPath path, Term[] alternatives, bool flags)
+    /// <param name="a">分叉的是模板。模板自己前后两次检查形状相同时，不说明后一次的形参就是前一次检查的内容：也只当作猜测。</param>
+    private bool Align(JointPath path, Term[] alternatives, bool flags, bool a)
     {
         for (var i = path.Phi.Count - 1; i >= entryLiterals; i--)
         {
@@ -501,7 +505,10 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
                 var trial = new Dictionary<Term, Term>(ReferenceEqualityComparer.Instance);
                 if (Solver.Match(pattern, target, trial) && trial.Count > 0)
                 {
+                    var own = a && path.Asked.Any(l => ReferenceEquals(l, path.Phi[i]));
+                    if (own && Strict) continue;
                     Solver.Bind(trial);
+                    Guessed |= own;
                     return true;
                 }
             }
@@ -518,7 +525,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         Term? Decided() => alternatives.FirstOrDefault(l => Solver.Decide(path.Phi, l) == true);
         if (Decided() is { } known) return known;
         if (!path.Phi.Skip(entryLiterals).Any(l => Solver.Apply(l).HasFormal)) return null;
-        Align(path, alternatives);
+        Align(path, alternatives, false);
         return Decided();
     }
 

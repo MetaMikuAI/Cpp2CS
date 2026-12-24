@@ -21,6 +21,7 @@ internal static partial class InlineRulesChecks
         Residue_ReceiverNotGuessed(check);
         Residue_MergedCopy(check);
         Residue_HelperAfterMatch(check);
+        Residue_OwnChecksLookAlike(check);
         Residue_FieldGivenToConstructor(check);
         Residue_ReadAgainAfterCheck(check);
         Residue_Terms(check);
@@ -158,6 +159,24 @@ internal static partial class InlineRulesChecks
                 (wrap, f.One(wrap, f.Call(1, native, null, null, n), f.Call(2, core, null, null, n), new ManagedReturn(3, null))));
             check.Equal(same, Lab.Found(result, wrap) is not null, same ? "残差：前面都对得上，后面调用的私有方法也内联了" : "残差：内联的私有方法里传的不同");
         }
+    }
+
+    /// <summary>模板先查自己的数组、再查传进来的数组：两次检查形状相同，不说明传进来的就是前一个。</summary>
+    private static void Residue_OwnChecksLookAlike(Assertions check)
+    {
+        var f = new Lab();
+        var array = new ArrayRef(f.E.Int32, 1);
+        var names = f.E.AddField(f.Pool, "names", FieldAttributes.Private | FieldAttributes.Static, array);
+        var put = f.Method(f.Pool, "Put", f.E.Void, ("a", f.E.Int32), ("b", f.E.Int32));
+        var compare = f.Method(f.Pool, "Compare", f.E.Void, ("other", array));
+        ManagedBody Body(MethodDef method, ulong pending)
+        {
+            var (own, other, a, b) = (f.Local(1, array), new ArgumentValue(0, array, 64), f.Local(2, f.E.Int32), f.Local(3, f.E.Int32));
+            return f.One(method, f.Let(1, own, new StaticFieldValue(Env.Ref(names), array, 64) { Pending = pending == 0 ? null : Denied(pending) }), f.Let(2, a, new ArrayElementValue(own, f.Int(0), f.E.Int32, 32)),
+                f.Let(3, b, new ArrayElementValue(other, f.Int(0), f.E.Int32, 32)), f.Call(4, put, null, null, a, b), new ManagedReturn(5, null));
+        }
+        var caller = f.Caller(f.E.Void, ("other", array));
+        check.True(Lab.Found(f.Fold(caller, Body(caller, 1), (compare, Body(compare, 0))), compare)?.Invocation.Arguments is [ArgumentValue { Index: 0 }], "残差：模板自己前后两次检查形状相同");
     }
 
     /// <summary>w = new Walker(r); w.Step()：Step 里读的 this.reader 就是刚传进去的 r，调用方直接用了 r。</summary>
