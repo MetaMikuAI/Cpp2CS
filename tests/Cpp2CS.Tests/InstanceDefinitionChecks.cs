@@ -35,6 +35,7 @@ internal static class InstanceDefinitionChecks
         var u = MethodRef.Open(method).MethodArguments[0];
         method.Parameters = [new("counts", new ArrayRef(types.Int32, 1), 0, null, false), new("value", u, 0, null, false), new("held", types.Object, 0, null, false)];
         Casts(check, u);
+        Witnessed(check, u);
         OwnMethods(check);
     }
 
@@ -62,6 +63,17 @@ internal static class InstanceDefinitionChecks
         (GenericParameterRef Parameter, MethodRef Method)? Through(MethodDef called) => new ManagedInvocation(new MethodRef(called, [], []), new ArgumentValue(0, new ByRefRef(t), 64), [], false).ThroughConstraint();
         check.True(Through(own) is { Method.Method: var target } && target == declared, "重写的 ToString：不需要约束就写成对 object 方法的受约束调用");
         check.True(Through(plain) is null, "反例：不是重写的方法不变");
+        // 约束是 IComparable<T>，实例实现的是 IComparable<Amount>。
+        var comparable = new TypeDef { Index = 0, Assembly = "mscorlib.dll", Namespace = "System", Name = "IComparable", Token = 0, Attributes = TypeAttributes.Interface | TypeAttributes.Abstract, IsValueType = false, IsEnum = false };
+        comparable.GenericParameters = [new() { Name = "T", Position = 0, Attributes = 0 }];
+        var compare = Method(comparable, "CompareTo", MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.Abstract, 0);
+        comparable.Methods = [compare];
+        structure.VTable = [new MethodRef(own, [], []), new MethodRef(plain, [], [])];
+        structure.InterfaceOffsets = [(new DefinitionRef(comparable, [new DefinitionRef(structure, [])]), 1)];
+        t.Parameter!.Constraints = [new DefinitionRef(comparable, [t])];
+        check.True(Through(plain) is { Method: { Method: var declaring, TypeArguments: [GenericParameterRef] } } && declaring == compare, "约束 IComparable<T> 对上实例实现的 IComparable<Amount>");
+        t.Parameter.Constraints = [new DefinitionRef(comparable, [types.Int32])];
+        check.True(Through(plain) is null, "反例：约束的是别的实参");
     }
 
     /// <summary>为空取空、否则测试类型、失败抛出：换回一次 unbox.any。</summary>
@@ -83,5 +95,28 @@ internal static class InstanceDefinitionChecks
         check.True(!Folded(Cast(true, Call(Used(Kept(1)), Kept(1)))), "反例：测试的结果还有别的用处");
         check.True(!Folded(Cast(true, Call(Used(Kept(1), new ArgumentValue(1, u, types.ValueWidth(u)))))), "反例：为空时取的不是默认值");
         check.True(!Folded(Cast(true, Call(Used(Kept(1))), new ArgumentValue(1, types.Object, 64))), "反例：测试的不是判过空的那个对象");
+        // 判空、测试；失败跳到共用的抛出块，两次转换与一路 default(T) 都在同一处合流。
+        ManagedBody Twice(ManagedValue nothingElse, bool throws = true, ManagedValue? source = null)
+        {
+            var joined = Kept(1);
+            ManagedStatement[] Tests(ulong next) => [Set(joined, new IsInstValue(source ?? held, u, types.Object)), If(Compared(Cond.Ne, joined, nothing), 0x80, next)];
+            return Body(open, [If(new ArgumentValue(3, types.Boolean, 8), 0x20, 0x30)], [If(Compared(Cond.Eq, source ?? held, nothing), 0x70, 0x40)], [If(Compared(Cond.Eq, source ?? held, nothing), 0x70, 0x50)], Tests(0x60), Tests(0x60),
+                throws ? [new ManagedThrow(0, new NewObjectValue(failure, []))] : [Return()], [Go(0x80, new ManagedCopy(joined, nothing))], [If(new ArgumentValue(3, types.Boolean, 8), 0x90, 0xa0)], [Call(Used(joined)), Return()], [Go(0x80, new ManagedCopy(joined, nothingElse))]);
+        }
+        var twice = ParameterCasts.Run(Twice(nothing), types);
+        check.True(twice.Blocks.SelectMany(b => b.Statements).Count(s => s is ManagedAssignment { Value: UnboxValue { Operand: ArgumentValue { Index: 2 } }, Target.Type: GenericParameterRef }) == 2 && twice.Blocks.All(b => b.Address is not (0x40 or 0x50 or 0x60 or 0x70))
+            && twice.Blocks.SelectMany(b => b.Statements).OfType<ManagedJump>().SelectMany(j => j.Edge.Copies).All(c => c is { Target.Type: GenericParameterRef, Value: ConstantValue { Bits: 0, Type: GenericParameterRef } }), "同一处合流的几次转换一起换回，别的路径放入的空是 default(T)，只为测试留着的块去掉");
+        check.True(ParameterCasts.Run(Twice(held), types).Blocks.Count == 10, "反例：合流处还放入了别的对象");
+        check.True(ParameterCasts.Run(Twice(nothing, throws: false), types).Blocks.Count == 10, "反例：测试失败不抛出");
+        check.True(ParameterCasts.Run(Twice(nothing, source: new ArgumentValue(1, u, types.ValueWidth(u))), types).Blocks.SelectMany(b => b.Statements).Any(s => s is ManagedAssignment { Value: UnboxValue { Operand: BoxValue } }), "转换的本来就是 T：先装箱再拆，值类型的实例照样装箱");
+    }
+    /// <summary>见证类型的局部只接过 T 的值：它就是 T。</summary>
+    private static void Witnessed(Assertions check, TypeRef u)
+    {
+        var witnessed = (GenericParameterRef)u with { Binding = new(NativeBindingKind.Scalar, types.Int32, 0) };
+        var copy = new LocalValue(new Variable(Storage.Temp(3), 1), types.Int32, 32);
+        ManagedBody Copied(params ManagedStatement[] more) => ConstrainedReceivers.Run(Body(MethodRef.Open(method), [Set(copy, new ArgumentValue(1, witnessed, 32)), .. more, new ManagedCall(0, new(new(f.Callers["CallRead"], [], []), new AddressValue(copy), [copy], false), null), Return()]), types);
+        bool Generic(ManagedBody body) => body.Blocks[0].Statements is [ManagedAssignment { Target.Type: GenericParameterRef }, .., ManagedCall { Invocation: { Receiver: AddressValue { Target: LocalValue { Type: GenericParameterRef } }, Arguments: [LocalValue { Type: GenericParameterRef }] } }, ManagedReturn];
+        check.True(Generic(Copied()) && !Generic(Copied(Set(copy, new ConstantValue(1, types.Int32, 32)))), "见证类型的局部只接过 T 的值时按 T 声明；还接过别的整数时不变");
     }
 }

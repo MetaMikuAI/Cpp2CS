@@ -120,7 +120,7 @@ public sealed record ManagedInvocation(MethodRef Method, ManagedValue? Receiver,
     /// 泛型定义上的方法体来自值类型实例时，原生直接调用实参类型自己的方法（如 Start&lt;TStateMachine&gt; 里状态机的 MoveNext）。
     /// 接收者是类型参数的存储，被调方法按 vtable 实现了约束里的接口方法时，写成对接口方法的受约束调用：值类型自己实现了该方法时，
     /// 以存储地址直接调用，不装箱也不判空（ECMA-335 III.2.1），和原生相同；泛型定义也不再引用某个实例的具体类型。
-    /// 约束是泛型接口时只接受和实例的接口完全相同的写法，其余保持原样。
+    /// 约束是泛型接口时，形参换成见证的类型后要和实例的接口完全相同（IComparable&lt;T&gt; 对 IComparable&lt;int&gt;），其余保持原样。
     /// 实例第一个字段的内层结构体地址与它相同，调用的可能是那个结构体的方法：声明类型须就是形参的见证实例。
     /// </summary>
     public (GenericParameterRef Parameter, MethodRef Method)? ThroughConstraint()
@@ -145,7 +145,7 @@ public sealed record ManagedInvocation(MethodRef Method, ManagedValue? Receiver,
             {
                 if (implemented is not DefinitionRef itf || slot < offset) continue;
                 if (itf.Definition.Methods.FirstOrDefault(m => m.Slot == slot - offset && !m.IsStatic) is not { } declared) continue;
-                var constraint = parameter.Parameter.Constraints.OfType<DefinitionRef>().FirstOrDefault(c => c.Definition == itf.Definition && c.Arguments.SequenceEqual(itf.Arguments));
+                var constraint = parameter.Parameter.Constraints.OfType<DefinitionRef>().FirstOrDefault(c => c.Definition == itf.Definition && c.Arguments.Select(a => ManagedTypeMap.Replace(a, parameter, witness)).SequenceEqual(itf.Arguments));
                 if (constraint is not null && declared.GenericParameters.Count == Method.MethodArguments.Count) return (parameter, new MethodRef(declared, constraint.Arguments, Method.MethodArguments));
             }
         }

@@ -14,6 +14,7 @@ internal static class ConstrainedReceivers
 {
     public static ManagedBody Run(ManagedBody body, ManagedTypes types)
     {
+        body = Copies(body);
         var program = new Lazy<Program>(() => Program.Compile(body, types));
         var blocks = body.Blocks.ToDictionary(b => b.Address, b => b.Statements.ToArray());
         var changed = false;
@@ -35,6 +36,19 @@ internal static class ConstrainedReceivers
                 changed = true;
             }
         return !changed ? body : body with { Blocks = body.Blocks.Select(b => b with { Statements = blocks[b.Address].Where(s => s is not null).ToArray() }).ToArray() };
+    }
+
+    /// <summary>定义取自值类型的实例时，T 的值复制到见证类型的局部再取地址调用：局部只接过这个值，它就是 T；按见证类型声明也写不合法。</summary>
+    private static ManagedBody Copies(ManagedBody body)
+    {
+        var statements = body.Blocks.SelectMany(b => b.Statements).ToArray();
+        var copies = statements.OfType<ManagedAssignment>().Where(a => a.Value.Type is GenericParameterRef { Binding.Layout: { } layout } && layout.Equals(a.Target.Type)).DistinctBy(a => a.Target.Variable)
+            .Where(a => statements.Count(s => Program.Definitions(s).Contains(a.Target.Variable)) == 1 && !statements.SelectMany(ManagedValues.Edges).SelectMany(e => e.Copies).Any(c => c.Target.Variable.Equals(a.Target.Variable)))
+            .ToDictionary(a => a.Target.Variable, a => a.Value);
+        if (copies.Count == 0) return body;
+        ManagedValue Value(ManagedValue v) => v is LocalValue l ? Local(l) : v is AddressValue { Target: LocalValue held } ? new AddressValue(Local(held)) : ManagedValues.Map(v, Value);
+        LocalValue Local(LocalValue l) => copies.TryGetValue(l.Variable, out var value) ? l with { Type = value.Type, Width = value.Width } : l;
+        return body with { Blocks = body.Blocks.Select(b => b with { Statements = b.Statements.Select(s => ManagedValues.Map(s, Value) is ManagedAssignment a ? a with { Target = Local(a.Target) } : ManagedValues.Map(s, Value)).ToArray() }).ToArray() };
     }
 
     /// <summary>接收者的读取可以移到这个求值之后：没有事件，也不读静态字段，它可能触发类初始化，静态构造函数能改写接收者所在的存储。</summary>

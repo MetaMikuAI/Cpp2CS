@@ -299,8 +299,10 @@ public sealed class MethodDecompiler
     private MethodRecoveryResult ControlForm(MethodRecoveryResult result)
     {
         if (result.Body is not { } body) return result;
-        var merged = AsReceivers.Run(body);
-        if (!ReferenceEquals(merged, body)) result = result with { Rules = [.. result.Rules, new RuleTrace("as.receivers", result.Entry, RewriteStatus.Applied, "merged", null, null)] };
+        // 转换先认一次：后面的改写会把合流处的返回分到各路上去；另有一些要等改写过才成形。
+        var cast = ParameterCasts.Run(body, types);
+        var merged = AsReceivers.Run(cast);
+        if (!ReferenceEquals(merged, cast)) result = result with { Rules = [.. result.Rules, new RuleTrace("as.receivers", result.Entry, RewriteStatus.Applied, "merged", null, null)] };
         var form = AsyncForms.Run(merged, types, Summary, Definition, out var rejected);
         if (rejected is not null) return result with { Rules = [.. result.Rules, new RuleTrace("async.form", result.Entry, RewriteStatus.Blocked, rejected, null, null)] };
         form = IteratorForms.Run(form, types.Boolean, method => Summary(method)?.Body, out rejected);

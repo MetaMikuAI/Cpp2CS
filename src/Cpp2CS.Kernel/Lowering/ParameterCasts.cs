@@ -7,72 +7,84 @@ namespace Cpp2CS.Recovery.Lowering;
 /// </summary>
 internal static class ParameterCasts
 {
-    /// <param name="closed">实参已经代入的方法体：目标是具体的引用类型时，同样的一段就是 castclass。</param>
-    public static ManagedBody Run(ManagedBody body, ManagedTypes types, bool closed = false)
+    public static ManagedBody Run(ManagedBody body, ManagedTypes types)
     {
-        while (Fold(body, types, closed) is { } folded) body = folded;
+        while (Fold(body, types) is { } folded) body = folded;
         return body;
     }
 
-    private static ManagedBody? Fold(ManagedBody body, ManagedTypes types, bool closed)
+    private static ManagedBody? Fold(ManagedBody body, ManagedTypes types)
     {
         var blocks = body.Blocks.ToDictionary(b => b.Address);
-        foreach (var block in body.Blocks)
+        // 只抛出 InvalidCastException 的块，中间可以隔着跳转。
+        bool Throws(ulong at) => blocks[at].Statements switch
         {
-            // if (x == null) goto 空 else 测试
-            if (block.Statements[^1] is not ManagedBranch { Condition: ComparisonValue { Condition: Cond.Eq or Cond.Ne, Left: var source, Right: ConstantValue { Bits: 0 } } test } branch || !Stable(source)) continue;
-            var (absent, present) = test.Condition == Cond.Eq ? (branch.Taken, branch.Fallthrough) : (branch.Fallthrough, branch.Taken);
-            if (present.Copies.Count > 0 || blocks[present.Target].Statements is not [ManagedAssignment { Target: var result, Value: IsInstValue { Target: var parameter, Operand: var tested } },
-                    ManagedCheck { Condition: ComparisonValue { Condition: Cond.Eq, Left: LocalValue failed, Right: ConstantValue { Bits: 0 } }, Exception.Method.Owner.FullName: "System.InvalidCastException" }, ManagedJump { Edge: var tail }]
-                || !(parameter is GenericParameterRef || closed && ManagedTypes.IsReferenceType(parameter)) || !tested.Equals(source) || failed.Variable != result.Variable || Predecessors(body, present.Target) != 1) continue;
-            // 空的一路：直接到合流处，或经过一个只有跳转的块。
-            if (absent.Target != tail.Target)
-            {
-                if (absent.Copies.Count > 0 || blocks[absent.Target].Statements is not [ManagedJump { Edge: var onward }] || onward.Target != tail.Target || Predecessors(body, absent.Target) != 1) continue;
-                absent = onward;
-            }
-            if (absent.Target != tail.Target || Predecessors(body, tail.Target) != 2 || body.Regions.Any(r => r.Try.Contains(block.Address) != r.Try.Contains(present.Target) || r.Handler.Contains(block.Address) != r.Handler.Contains(present.Target))) continue;
-            // 合流处的局部：空的一路是空引用，另一路是测试的结果。
-            Variable? merged = null;
-            var others = new List<ManagedCopy>();
-            var consistent = true;
-            foreach (var copy in absent.Copies)
-            {
-                var passed = tail.Copies.FirstOrDefault(c => c.Target.Variable == copy.Target.Variable)?.Value ?? (copy.Target.Variable == result.Variable ? result : null);
-                if (copy.Value is ConstantValue { Bits: 0 } && passed is LocalValue kept && kept.Variable == result.Variable && merged is null) merged = copy.Target.Variable;
-                else if (passed is not null && passed.Equals(copy.Value)) others.Add(copy);
-                else consistent = false;
-            }
-            if (!consistent || merged is not { } held || tail.Copies.Count(c => c.Target.Variable != held) != others.Count) continue;
-            var all = body.Blocks.SelectMany(b => b.Statements).ToArray();
-            // 结果只以“为空取 default(T)，否则拆箱”的样子用到；测试的局部没有别的用处。
-            bool Cast(ManagedValue value) => value is ChoiceValue { Condition: ComparisonValue { Condition: Cond.Ne, Left: LocalValue tried, Right: ConstantValue { Bits: 0 } }, True: UnboxValue { Operand: LocalValue unboxed, Target: var target }, False: ComposedValue { Leaves.Count: 0 } or ConstantValue { Bits: 0 } }
-                && tried.Variable == held && unboxed.Variable == held && target.Equals(parameter);
-            int Counted(Variable variable) => all.SelectMany(s => (s is ManagedAssignment a ? [a.Value] : ManagedValues.Of(s)).Concat(ManagedValues.CopiedValues(s))).SelectMany(ManagedValues.Walk).Count(v => v is LocalValue l && l.Variable == variable);
-            var direct = parameter is not GenericParameterRef;
-            var casts = direct ? 0 : all.SelectMany(s => (s is ManagedAssignment a ? [a.Value] : ManagedValues.Of(s)).Concat(ManagedValues.CopiedValues(s))).SelectMany(ManagedValues.Walk).Count(Cast);
-            if (!direct && (casts == 0 || Counted(held) != 2 * casts + (held == result.Variable ? 1 : 0)) || held != result.Variable && Counted(result.Variable) != 2
-                || Definitions(all, held) != 2 || held != result.Variable && Definitions(all, result.Variable) != 1) continue;
+            [ManagedThrow { Exception: NewObjectValue { Constructor.Method.Owner.FullName: "System.InvalidCastException" } }] => true,
+            [ManagedJump { Edge: { Copies.Count: 0, Target: var next } }] => Throws(next),
+            _ => false,
+        };
+        // 测试成功之后去哪里：失败写成检查，或跳到抛出的块。
+        ManagedEdge? Succeeds(IEnumerable<ManagedStatement> after, Variable result) => after.ToArray() switch
+        {
+            [ManagedCheck { Condition: ComparisonValue { Condition: Cond.Eq, Left: LocalValue failed, Right: ConstantValue { Bits: 0 } }, Exception.Method.Owner.FullName: "System.InvalidCastException" }, ManagedJump { Edge: var edge }] when failed.Variable == result => edge,
+            [ManagedBranch { Condition: ComparisonValue { Condition: Cond.Eq or Cond.Ne, Left: LocalValue failed, Right: ConstantValue { Bits: 0 } } test } b] when failed.Variable == result
+                && (test.Condition == Cond.Eq ? (b.Taken, b.Fallthrough) : (b.Fallthrough, b.Taken)) is ({ Copies.Count: 0 } fails, var edge) && Throws(fails.Target) => edge,
+            _ => null,
+        };
+        // 结果以“为空取 default(T)，否则拆箱”的样子用到。
+        (Variable Held, TypeRef Parameter)? Cast(ManagedValue value) => value is ChoiceValue { Condition: ComparisonValue { Condition: Cond.Ne, Left: LocalValue tried, Right: ConstantValue { Bits: 0 } }, True: UnboxValue { Operand: LocalValue unboxed, Target: GenericParameterRef target }, False: ComposedValue { Leaves.Count: 0 } or ConstantValue { Bits: 0 } }
+            && tried.Variable == unboxed.Variable ? (tried.Variable, target) : null;
+        var all = body.Blocks.SelectMany(b => b.Statements).ToArray();
+        var values = all.SelectMany(s => (s is ManagedAssignment a ? [a.Value] : ManagedValues.Of(s)).Concat(ManagedValues.CopiedValues(s))).SelectMany(ManagedValues.Walk).ToArray();
+        int Counted(Variable variable) => values.Count(v => v is LocalValue l && l.Variable == variable);
+        foreach (var (held, parameter) in values.Select(Cast).OfType<(Variable, TypeRef)>().Distinct())
+        {
+            var conversions = body.Blocks.Select(b => Conversion(b, held, parameter)).OfType<(ulong Block, ManagedValue Source, Variable Result, ManagedEdge Tail)>().ToDictionary(c => c.Block);
+            // 局部只由这些转换和 default(T) 放入，只以那个样子用到；测试的局部没有别的用处。
+            if (conversions.Count == 0 || Definitions(all, held) != conversions.Count + all.SelectMany(ManagedValues.Edges).SelectMany(e => e.Copies).Count(c => c.Target.Variable == held && c.Value is ConstantValue { Bits: 0 })
+                || Counted(held) != 2 * values.Count(v => Cast(v) == (held, parameter)) + conversions.Values.Count(c => c.Result == held)
+                || conversions.Values.Any(c => c.Result != held && (Counted(c.Result) != 2 || Definitions(all, c.Result) != 1))) continue;
             var value = new LocalValue(held, parameter, types.ValueWidth(parameter));
-            ManagedValue Replace(ManagedValue v) => direct ? v is LocalValue l && l.Variable == held ? value : ManagedValues.Map(v, Replace) : Cast(v) ? value : ManagedValues.Map(v, Replace);
-            var removed = new HashSet<ulong> { present.Target };
-            if ((test.Condition == Cond.Eq ? branch.Taken : branch.Fallthrough).Target is var via && via != tail.Target) removed.Add(via);
-            return body with
+            ManagedValue Replace(ManagedValue v) => Cast(v) == (held, parameter) ? value : ManagedValues.Map(v, Replace);
+            ManagedEdge Default(ManagedEdge edge) => edge with { Copies = edge.Copies.Select(c => c.Target.Variable == held ? new(value, new ConstantValue(0, parameter, value.Width)) : c).ToArray() };
+            var kept = body with
             {
-                Blocks = body.Blocks.Where(b => !removed.Contains(b.Address)).Select(b => b with
+                Blocks = body.Blocks.Select(b => b with
                 {
-                    Statements = (b.Address == block.Address
-                        ? [.. b.Statements.SkipLast(1), new ManagedAssignment(branch.Address, value, new UnboxValue(source, parameter, value.Width)), new ManagedJump(branch.Address, new(tail.Target, others))]
-                        : b.Statements).Select(s => ManagedValues.Map(s, Replace)).ToArray()
-                }).ToArray(),
-                Regions = body.Regions.Select(r => r with { Try = r.Try.Where(a => !removed.Contains(a)).ToArray(), Handler = r.Handler.Where(a => !removed.Contains(a)).ToArray() }).ToArray(),
+                    Statements = (conversions.TryGetValue(b.Address, out var c)
+                        ? [.. b.Statements.SkipLast(1), new ManagedAssignment(b.Statements[^1].Address, value, new UnboxValue(c.Source.Type is GenericParameterRef ? new BoxValue(c.Source, parameter, types.Object) : c.Source, parameter, value.Width)), new ManagedJump(b.Statements[^1].Address, c.Tail)]
+                        : b.Statements).Select(s => ManagedValues.MapEdges(ManagedValues.Map(s, Replace), Default)).ToArray()
+                }).ToArray()
             };
+            // 只为这些测试留着的块一并去掉。
+            while (kept.Blocks.Where(b => Predecessors(kept, b.Address) == 0 && Predecessors(body, b.Address) > 0).Select(b => b.Address).ToHashSet() is { Count: > 0 } removed)
+                kept = kept with
+                {
+                    Blocks = kept.Blocks.Where(b => !removed.Contains(b.Address)).ToArray(),
+                    Regions = kept.Regions.Select(r => r with { Try = r.Try.Where(a => !removed.Contains(a)).ToArray(), Handler = r.Handler.Where(a => !removed.Contains(a)).ToArray() }).ToArray(),
+                };
+            return kept;
         }
         return null;
-    }
 
-    /// <summary>判空与测试两次求值得到同一个值。</summary>
-    private static bool Stable(ManagedValue value) => value is LocalValue or ArgumentValue;
+        // 块末是 if (x == null) goto 空 else 测试，两路在合流处放入 held；Tail 是到合流处的边，不含 held。
+        (ulong, ManagedValue, Variable, ManagedEdge)? Conversion(ManagedBlock block, Variable held, TypeRef parameter)
+        {
+            if (block.Statements[^1] is not ManagedBranch { Condition: ComparisonValue { Condition: Cond.Eq or Cond.Ne, Left: LocalValue or ArgumentValue, Right: ConstantValue { Bits: 0 } } test } branch) return null;
+            var (absent, present) = test.Condition == Cond.Eq ? (branch.Taken, branch.Fallthrough) : (branch.Fallthrough, branch.Taken);
+            if (present.Copies.Count > 0 || blocks[present.Target].Statements is not [ManagedAssignment { Target.Variable: var result, Value: IsInstValue { Target: var target, Operand: var tested } }, ..]
+                || !target.Equals(parameter) || !tested.Equals(test.Left) || test.Left.Type is GenericParameterRef && !test.Left.Type.Equals(parameter) || Succeeds(blocks[present.Target].Statements.Skip(1), result) is not { } tail || Predecessors(body, present.Target) != 1) return null;
+            // 空的一路：直接到合流处，或经过一个只有跳转的块。
+            if (absent.Target != tail.Target && absent.Copies.Count == 0 && blocks[absent.Target].Statements is [ManagedJump { Edge: var onward }]) absent = onward;
+            if (absent.Target != tail.Target || body.Regions.Any(r => r.Try.Contains(block.Address) != r.Try.Contains(present.Target) || r.Handler.Contains(block.Address) != r.Handler.Contains(present.Target))) return null;
+            // 空的一路放入空引用，另一路放入测试的结果；别的局部两路放入的值相同。
+            var others = tail.Copies.Where(c => c.Target.Variable != held).ToArray();
+            return absent.Copies.Any(c => c.Target.Variable == held && c.Value is ConstantValue { Bits: 0 })
+                && (tail.Copies.FirstOrDefault(c => c.Target.Variable == held) is { } passed ? passed.Value is LocalValue l && l.Variable == result : held == result)
+                && absent.Copies.Count == others.Length + 1 && others.All(c => absent.Copies.Any(o => o.Target.Variable == c.Target.Variable && o.Value.Equals(c.Value)))
+                ? (block.Address, test.Left, result, new(tail.Target, others)) : null;
+        }
+    }
 
     private static int Predecessors(ManagedBody body, ulong address) => body.Blocks.SelectMany(b => b.Statements).SelectMany(ManagedValues.Edges).Count(e => e.Target == address)
         + (body.Blocks[0].Address == address ? 1 : 0) + body.Regions.Count(r => r.HandlerEntry == address);
