@@ -1304,7 +1304,8 @@ public sealed partial class TypeOracle
         if (otherShape.IsFolded) return CheckedInitialization(other, s => s is ArgSym { Index: -1 });
         foreach (var (cand, candSig, _) in otherShape.CandidateForms)
         {
-            if (candSig is not null && IsDirectCtorTarget(method, cand)
+            // 基类是泛型实例时，入口登记的是共享实例。
+            if (candSig is not null && (IsDirectCtorTarget(method, cand) || cand.Method.Owner == (method.Method.Owner.BaseType as DefinitionRef)?.Definition && Constructs(other, cand, candSig, method.DeclaringType))
                 && PassesSymInReceiverSlot(other, candSig, s => s is ArgSym { Index: -1 }))
                 return true;
         }
@@ -2073,6 +2074,10 @@ public sealed partial class TypeOracle
                 _ => false,
             };
         }
+
+        // 刚装箱的对象是什么类型是知道的，不止是 object。
+        if (valSym is ResultSym { Index: 0, Site: { Op.Kind: OpKind.Box } boxing } && ClassOperand(boxing) is { } boxed)
+            return expKind == TypeKind.Reference && types.IsBoxAssignable(boxed, expected);
 
         // 数组、对象或指针加偏移是地址，与下标相加的次序不同时按求值规则会得到下标的整数类型。
         if (expected is PointerRef && valSym is OpSym && Decompose(valSym) is (var root, _, _, _) && IsAddressRoot(root)) return true;

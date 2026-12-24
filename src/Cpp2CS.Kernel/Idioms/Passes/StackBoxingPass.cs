@@ -23,8 +23,10 @@ internal static class StackBoxingPass
         foreach (var block in function.Blocks)
             for (var i = 0; i < block.Statements.Count; i++)
             {
-                if (block.Statements[i] is not Call call || shapes(call) is not { Candidates: [{ Method.IsStatic: false } callee], Signature.This: { } self }
-                    || !ManagedTypes.IsReferenceType(callee.DeclaringType)) continue;
+                // 相同代码折叠后入口上可以有几个方法：有一个是这种类型的基类上的就够，之后按接收者的类型选定。
+                if (block.Statements[i] is not Call call || shapes(call) is not { Candidates: { Count: > 0 } candidates, Signature.This: { } self }) continue;
+                var callees = candidates.Where(c => !c.Method.IsStatic && ManagedTypes.IsReferenceType(c.DeclaringType)).ToArray();
+                if (callees.Length == 0) continue;
                 var receiver = call.ArgumentIndex(self.Pieces[0].Register);
                 if (receiver < 0) continue;
                 model ??= new FrameModel(function, effects);
@@ -32,7 +34,7 @@ internal static class StackBoxingPass
                 var values = model.Reach(block, i, frame + layout.ObjectKlass, 8);
                 if (!values.Complete || values.Stores.Select(s => Bits(model, s, frame + layout.ObjectKlass, 64)).Distinct().ToArray()
                     is not [Symbol { Kind: SymbolKind.Class, Value: DefinitionRef { Definition.IsValueType: true } type } header]
-                    || !DerivesFrom(type, callee.DeclaringType)) continue;
+                    || !callees.Any(c => DerivesFrom(type, c.DeclaringType))) continue;
                 var bytes = size(type);
                 if (bytes <= 0) continue;
                 var monitors = model.Reach(block, i, frame + layout.ObjectMonitor, 8);

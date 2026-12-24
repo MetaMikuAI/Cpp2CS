@@ -206,6 +206,7 @@ internal static class ArchitectureChecks
         var type = new DefinitionRef(definition, []);
         var method = new MethodRef(types.CorlibDefinition("System.Enum")!.Methods.Single(m => m.Name == "ToString" && m.Parameters.Count == 0), [], []);
         var abi = new ManagedAbi(facts.Layouts, facts.RuntimeLayout);
+        var stranger = new MethodRef(types.CorlibDefinition("System.Text.StringBuilder")!.Methods.First(m => !m.IsStatic), [], []);
         bool Run(string? variant = null)
         {
             var entry = new Block(0) { Statements = [new Branch(0, Expr.C(1, 1), 4, 8)] };
@@ -224,7 +225,8 @@ internal static class ArchitectureChecks
             MachineFunction.AddEdge(entry, left); MachineFunction.AddEdge(entry, right);
             MachineFunction.AddEdge(left, last); MachineFunction.AddEdge(right, last);
             var function = new MachineFunction { Entry = 0, Range = new(0, 32, CodeRegion.Managed, default), Blocks = [entry, left, right, last] };
-            CallShape Shape(Call c) => new(c, ReferenceEquals(c, call) ? [method] : [], ReferenceEquals(c, call) ? abi.Machine(method, out _) : null);
+            MethodRef[] registered = variant switch { "folded" => [stranger, method], "strangers" => [stranger, stranger], _ => [method] };
+            CallShape Shape(Call c) => new(c, ReferenceEquals(c, call) ? registered : [], ReferenceEquals(c, call) ? abi.Machine(method, out _) : null);
             var changed = StackBoxingPass.Run(function, new CallMemoryEffects(Shape, abi), Shape, _ => 4, () => new(Storage.Temp(800), 1), facts.RuntimeLayout, facts.Abi.Convention);
             return changed && last.Statements.OfType<Call>().Any(c => c.Op?.Kind == OpKind.Box
                 && c.Arguments[1] == new FrameAddress(-16)) && last.Statements.OfType<Store>().Count() >= 2;
@@ -236,6 +238,7 @@ internal static class ArchitectureChecks
         check.True(!Run("alias"), "取得栈对象地址的未知调用阻断装箱证明");
         check.True(Run("partial"), "载荷可以由完整写入与之后的部分改写拼成");
         check.True(!Run("fragment"), "任一路径只写了载荷的部分字节时拒绝装箱归一");
+        check.True(Run("folded") && !Run("strangers"), "折叠的入口上有一个是基类的方法就够；反例：一个也不是");
     }
 
     private static void FieldAvailability(Assertions check, ManagedTypes types)

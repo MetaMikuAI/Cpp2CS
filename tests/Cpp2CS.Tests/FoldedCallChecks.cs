@@ -39,6 +39,7 @@ internal static class FoldedCallChecks
         ContentOnlyRanks(check);
         NamedEntries(check);
         InstanceMethodInfo(check);
+        BoxedReceivers(check);
     }
 
     private static void Win64SecurityCookie(Assertions check)
@@ -1474,6 +1475,21 @@ internal static class FoldedCallChecks
         check.True(!Initialized(After(Box(f.Int32), shared, used: f.Int32)), "反例：值类型实例不能执行引用类型的共享代码，构造不成立");
         check.True(!Initialized(After(Box(element), shared, named: new(boxCtor, [f.Types.String], []))), "反例：MethodInfo 指名了别的实例时以指名的为准，不是这个对象的构造");
         check.True(!Initialized(After(Box(element), new(otherCtor, [f.Object], []))), "反例：不在继承链上的定义不算初始化");
+
+        // 派生类的构造函数里先调用基类构造，再在 this 上调用；基类是泛型实例，入口同样只登记共享实例。
+        var derivedCtor = f.AddMethod(derived.Definition, ".ctor", ctor, f.Void, 0x06000006);
+        bool Within(MethodRef registered, MethodRef? named = null, bool construct = true)
+        {
+            Call Invoke(ulong address, ulong target, Expr info) => new(address, CallKind.Direct, Expr.C(target, 64)) { Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [new Use(new Variable(Storage.Gpr(0), 0), 64), info] };
+            var use = Invoke(0x28, entry, UnknownInfo);
+            var block = new Block(0) { End = 0x40, Statements = [.. construct ? new Stmt[] { Invoke(0x20, constructor, named is null ? Expr.C(0, 64) : new Symbol(SymbolKind.Method, named)) } : [], use, new Return(0x2c)] };
+            AnalyzeFoldedMethodRefs(f, entry, [new(clear, [f.Object], []), new(reset, [], [])], derivedCtor, [block], use, out var binding, out _, out _, others: new() { [constructor] = [registered] });
+            return Initialized(binding);
+        }
+        check.True(Within(shared) && Within(shared, named: new(boxCtor, [element], [])), "基类是泛型的另一个实例：调用登记的共享构造之后，this 已经初始化");
+        check.True(!Within(shared, construct: false), "反例：没有调用基类构造，this 还没有初始化");
+        check.True(!Within(shared, named: new(boxCtor, [f.Types.String], [])), "反例：MethodInfo 指名了别的实例，不是这个类的基类构造");
+        check.True(!Within(new(otherCtor, [f.Object], [])), "反例：不是基类的构造");
     }
 
     /// <summary>返回值只用到一段：放在寄存器里的小结构体按布局取那一段比较；经缓冲区返回时，经返回的指针读出的内容按偏移处的字段比较。</summary>
@@ -2203,6 +2219,32 @@ internal static class FoldedCallChecks
         check.True(stubs.Of(native) is { IsFolded: false, Signature: null }, "反例：几个内部调用共用一个桩时不逐个候选猜测，没有签名就留洞");
     }
 
+    /// <summary>接收者刚装箱：按装箱的类型在折叠的候选里选，不止当作 object。</summary>
+    private static void BoxedReceivers(Assertions check)
+    {
+        const ulong entry = 0x5d80;
+        var f = BuildFixture();
+        var root = f.AddType("Tests.dll", "Valued", TypeAttributes.Public);
+        var branch = f.AddType("Tests.dll", "Enumerated", TypeAttributes.Public);
+        branch.BaseType = new DefinitionRef(root, []);
+        MethodDef Same(TypeDef owner, uint token) => f.AddMethod(owner, "Same", MethodAttributes.Public, f.Void, token, f.Param("other", f.Object));
+        var (rooted, branched) = (Same(root, 0x06000320), Same(branch, 0x06000321));
+        var caller = f.AddMethod(f.AddType("Tests.dll", "Host", TypeAttributes.Public), "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000322, f.Param("other", f.Object));
+        MethodDef? Pick(string name, TypeRef? baseType)
+        {
+            var type = f.AddType("Tests.dll", name, TypeAttributes.Public, valueType: true);
+            type.BaseType = baseType;
+            var boxed = new Variable(Storage.Gpr(0), 1);
+            var box = new Call(0x10, CallKind.Direct, Expr.C(0, 64)) { Op = new RuntimeOp(OpKind.Box, new DefinitionRef(type, [])), Results = [Storage.Gpr(0)], Defines = [boxed],
+                Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [new Symbol(SymbolKind.Class, new DefinitionRef(type, [])), new FrameAddress(-0x20)] };
+            var call = new Call(0x14, CallKind.Direct, Expr.C(entry, 64)) { Sources = [Storage.Gpr(0), Storage.Gpr(1), Storage.Gpr(2)], Arguments = [new Use(boxed, 64), new Use(new Variable(Storage.Gpr(0), 0), 64), Expr.C(0, 64)] };
+            AnalyzeFoldedMethodRefs(f, entry, [new(branched, [], []), new(rooted, [], [])], caller, [new Block(0) { End = 0x20, Statements = [box, call, new Return(0x18)] }], call, out var binding, out _, out _);
+            return binding.Method?.Method;
+        }
+        check.True(Pick("Pair", new DefinitionRef(root, [])) == rooted, "装箱的类型只从一个候选的声明类型派生：选它");
+        check.True(Pick("Stranger", f.Object) is null, "反例：装箱的类型不从任何一个候选的声明类型派生");
+    }
+
     /// <summary>泛型实例的调用传自己的 MethodInfo，空的 MethodInfo 说明目标不是泛型实例；委托的构造例外。</summary>
     private static void InstanceMethodInfo(Assertions check)
     {
@@ -2335,7 +2377,7 @@ internal static class FoldedCallChecks
             return new TypeLayout
             {
                 Type = type, InstanceSize = size, ActualSize = size, MinimumAlignment = SizeAndAlignment(type).Alignment,
-                Fields = type.Definition.Fields.Where(f => !f.IsStatic).Select(f => new FieldSlot(f, f.Type, TypeLayout.ObjectHeaderSize + f.Offset)).ToArray(),
+                Fields = type.Definition.Fields.Where(f => !f.IsStatic).Select(f => new FieldSlot(f, f.Type.Substitute(type.Arguments, []), TypeLayout.ObjectHeaderSize + f.Offset)).ToArray(),
                 HasReferences = type.Definition.Fields.Any(f => ManagedTypes.IsReferenceType(f.Type)),
                 Statics = type.Definition.Fields.Where(f => f.IsStatic).Select(f => new FieldSlot(f, f.Type, f.Offset)).ToArray(),
                 StaticSize = type.Definition.Fields.Where(f => f.IsStatic).Sum(f => SizeAndAlignment(f.Type).Size), ThreadStatics = [], FromMetadata = true,
