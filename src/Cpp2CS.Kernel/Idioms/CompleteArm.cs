@@ -24,7 +24,7 @@ internal static class CompleteArm
         // il2cpp_codegen_runtime_class_init_inline 的 cctor_finished_or_no_cctor
         new(Operation.ClassConstructor, 1, (state, _, flag) => flag.Width == 32 ? Owner(flag, state.facts.RuntimeLayout.ClassCctorFinishedOrNoCctor) : null),
         // 较早的版本先看 has_cctor，再看 cctor_finished。没有静态构造函数也算就绪；里面一层换成初始化之后，外面这一层直接到达它。
-        new(Operation.ClassConstructor, 0, (state, _, flag) => state.facts.RuntimeLayout is { ClassInitTestsHasCctor: 1 } layout && flag.Width == 8 ? Owner(flag, layout.ClassHasCctor) : null,
+        new(Operation.ClassConstructor, 0, (state, _, flag) => state.facts.RuntimeLayout is { ClassInitTestsHasCctor: 1 } layout ? Owner(flag, layout.ClassHasCctor) : null,
             layout => (ulong)layout.ClassHasCctorMask),
         // InitializedTypeInfo 的 initialized_and_no_error 位
         new(Operation.ClassLayout, 1, (state, condition, flag) => IsBitTest(condition, flag) ? Owner(flag, state.facts.RuntimeLayout.ClassBitflags1) : null),

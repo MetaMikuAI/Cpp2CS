@@ -53,6 +53,18 @@ internal static class FormatChecks
         check.True(Chosen(Evidence(0xE8, 0x130), formats) is { } refused && refused.StartsWith("! 尚未支持", StringComparison.Ordinal) && refused.Contains("+0xe8（10 处）"), "没有相符的布局时停止并指出不同之处");
         check.True(Chosen(Evidence(0xE0, 0x12C), formats, "2023.1.0f1")!.StartsWith("! 尚未支持", StringComparison.Ordinal), "指明的版本也要与代码相符");
         check.True(Chosen(Evidence(0xE0, 0x130), formats, "6000.4.5f1")!.Contains("不是 Unity 6000.4.5f1 的"), "指明的版本与元数据不符");
+        // 格式表里元数据版本相同的任意两组，要么由这些证据分得开，要么布局本来就相同，不需要另外指明版本。
+        foreach (var abi in new[] { TargetAbi.Itanium, TargetAbi.Msvc })
+            foreach (var format in Il2CppFormats.All)
+            {
+                var layout = format.Layout(abi);
+                var own = new ClassLayoutEvidence(new Dictionary<(long, int), int>
+                {
+                    [(layout.ClassCctorFinishedOrNoCctor, 4)] = 10, [(layout.ClassStaticFields, 8)] = 10, [(layout.ClassTypeHierarchyDepth, 1)] = 10, [(layout.ClassHasCctor, 1)] = 5,
+                }) { Bits = new Dictionary<(long, int), int> { [(layout.ClassHasCctor, layout.ClassHasCctorMask)] = 10 } };
+                var fitting = Il2CppFormats.ForMetadata(format.MetadataVersion).Where(f => own.Conflicts(f.Layout(abi)).Count == 0).ToArray();
+                check.True(fitting.Contains(format) && fitting.All(f => f.SameLayout(format, abi)), $"{format}（{abi}）的证据只与布局相同的格式相符：{string.Join("；", fitting.AsEnumerable())}");
+            }
     }
 
     /// <summary>元数据版本 39 的一个最小文件：每段给出偏移、字节数、项数，类型索引的宽度由二进制里的类型数决定。</summary>

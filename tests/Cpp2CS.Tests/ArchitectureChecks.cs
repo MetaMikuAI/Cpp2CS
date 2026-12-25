@@ -2917,7 +2917,8 @@ internal static class ArchitectureChecks
         var words = Words(0xf9000022); // str x2, [x1]
         check.True(Trace(words, 0x1000, null) is ({ Destination: 1, StoredValue: 2 }, 0x1020), "三参接口写入之后转到空的通知");
         check.True(Trace(words, 0x1010, 0x1020) is ({ Destination: 0, StoredValue: null }, 0x1020), "只标记的入口");
-        check.True(Trace(Words(0xd503201f), 0x1000, null) is null, "反例：没有写入，说不出这是不是写屏障");
+        check.True(Trace(Words(0xd503201f), 0x1000, null) is null, "反例：写入换成了空操作");
+        check.True(Trace([0xaa0103e0, 0x14000002, 0, 0xd65f03c0], 0x1000, null) is null, "反例：没有写入就转到空函数，说不出这是不是写屏障");
         check.True(Trace(Words(0xf9000062), 0x1000, null) is null, "反例：写的不是随后通知的位置"); // str x2, [x3]
     }
 
@@ -2979,6 +2980,7 @@ internal static class ArchitectureChecks
         check.Equal(HelperKind.Unknown, Kind(With(inline, 5, 0x35ffffa8), []), "重试没有回到读取处");
         check.Equal(HelperKind.Unknown, Kind(With(inline, 7, 0xf900001f), []), "不等的一侧写了内存"); // str xzr, [x0]
         check.Equal(HelperKind.Unknown, Kind(compare, atomicCompare, 0x3000), "第二次调用不是写屏障");
+        check.Equal(HelperKind.Unknown, Kind(With(compare, 11, 0xd503201f), atomicCompare), "没有通知写屏障"); // nop
         check.Equal(HelperKind.Unknown, Kind(With(compare, 12, 0xaa1403e0), atomicCompare), "返回的不是旧值"); // mov x0, x20
         check.Equal(HelperKind.Unknown, Kind(With(compare, 10, 0xaa1303e0), atomicCompare), "屏障通知的不是交换的位置"); // mov x0, x19
         check.Equal(HelperKind.Unknown, Kind(With(compare, 4, 0xaa0103e0), atomicCompare), "期望值与新值对调"); // mov x0, x1

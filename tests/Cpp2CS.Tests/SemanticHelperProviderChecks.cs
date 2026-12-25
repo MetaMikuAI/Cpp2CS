@@ -222,20 +222,25 @@ internal static class SemanticHelperProviderChecks
                 new Call(0x2216, CallKind.Tail, Expr.C(0x2200, 64)),
             ],
             [0x2220] = [new Assign(0x2220, ret, Expr.C(0, 64)), new Return(0x2222)],
+            // 0x2230 原样转发；0x2240 把首个实参换成固定的类再转过去。
+            [0x2230] = [new Call(0x2230, CallKind.Tail, Expr.C(0x2200, 64))],
+            [0x2240] = [new Assign(0x2240, arg0, Expr.C(0x5000, 64)), new Call(0x2244, CallKind.Tail, Expr.C(0x2200, 64))],
         };
 
-        var map = new StubCodeMap(image, Fn(0x2200, 0x2204), Fn(0x2210, 0x2224));
+        var map = new StubCodeMap(image, Fn(0x2200, 0x2204), Fn(0x2210, 0x2224), Fn(0x2230, 0x2234), Fn(0x2240, 0x2248));
         var provider = SemanticHelperProvider.Identify(
             new StubX64Machine(image, program),
             map,
             new EmptyScan(map),
-            new Dictionary<ulong, int> { [0x2200] = 5, [0x2210] = 5 },
+            new Dictionary<ulong, int> { [0x2200] = 5, [0x2210] = 5, [0x2230] = 5, [0x2240] = 5 },
             new Dictionary<ulong, int>(),
             RuntimeLayoutTable.Get(TargetAbi.Itanium));
 
         check.True(provider.At(0x2200) is { Kind: HelperKind.Box }, "直接导出 il2cpp_value_box 识别为 Box");
         check.True(provider.At(0x2210) is { Kind: HelperKind.Unknown },
             "反例：读取输入字段并重算实参后调用 il2cpp_value_box 的内部调用不被瘦包装误判为 Box");
+        check.True(provider.At(0x2230) is { Kind: HelperKind.Box }, "原样转发实参的跳板等于它转到的导出函数");
+        check.True(provider.At(0x2240) is { Kind: HelperKind.Unknown }, "反例：转过去之前换掉了实参，做的是另一件事");
     }
 
     private static void NullCheckAndExceptionClosureCases(Assertions check)
@@ -375,7 +380,7 @@ internal static class SemanticHelperProviderChecks
         var layout = RuntimeLayoutTable.Get(TargetAbi.Itanium);
         var image = BuildElfImageWithImports(
             [],
-            ("pthread_getspecific", 0x31f0, IsImport: true));
+            ("pthread_getspecific", 0x31f0, IsImport: true), ("GetLastError", 0x31e0, IsImport: true));
 
         // ThreadStaticData 正例：0x3000 读 [arg0 + ClassThreadStaticFieldsOffset] 后尾调 0x3010（pthread_getspecific + 高低 16 位两级加载）
         // ThreadStaticData 反例1：0x3020 尾调写非栈内存的 0x3030
@@ -439,6 +444,21 @@ internal static class SemanticHelperProviderChecks
                 new Assign(0x3068, Storage.Temp(1), new Load(new Binary(BinOp.Add, new Read(ret, 64), Expr.C(0x10, 64), 64), 64)),
                 new Assign(0x306a, ret, new Load(new Binary(BinOp.Add, new Read(Storage.Temp(1), 64), new Binary(BinOp.Shl, new Read(Storage.Temp(0), 64), Expr.C(3, 64), 64), 64), 64)),
                 new Return(0x306c),
+            ],
+            [0x31e0] = [],
+            [0x30d0] =
+            [
+                new Assign(0x30d0, arg0, new Load(new Binary(BinOp.Add, new Read(arg0, 64), Expr.C((ulong)layout.ClassThreadStaticFieldsOffset, 64), 64), 32)),
+                new Call(0x30d4, CallKind.Tail, Expr.C(0x30e0, 64)),
+            ],
+            [0x30e0] =
+            [
+                new Assign(0x30e0, Storage.Temp(0), new Ir.Convert(ConvKind.SignExtend, new Read(arg0, 32), 64)),
+                new Call(0x30e4, CallKind.Direct, Expr.C(0x31f0, 64)),
+                new Call(0x30e6, CallKind.Direct, Expr.C(0x31e0, 64)),
+                new Assign(0x30e8, Storage.Temp(1), new Load(new Binary(BinOp.Add, new Read(ret, 64), Expr.C(0x10, 64), 64), 64)),
+                new Assign(0x30ea, ret, new Load(new Binary(BinOp.Add, new Read(Storage.Temp(1), 64), new Binary(BinOp.Shl, new Read(Storage.Temp(0), 64), Expr.C(3, 64), 64), 64), 64)),
+                new Return(0x30ec),
             ],
             [0x30b0] =
             [
@@ -548,6 +568,7 @@ internal static class SemanticHelperProviderChecks
 
         var map = new StubCodeMap(image,
             new CodeFunction(0x31f0, 0x31f4, CodeRegion.Plt, BoundaryEvidence.EhFrame) { Import = "pthread_getspecific" },
+            new CodeFunction(0x31e0, 0x31e4, CodeRegion.Plt, BoundaryEvidence.EhFrame) { Import = "GetLastError" }, Fn(0x30d0, 0x30d8), Fn(0x30e0, 0x30f0),
             Fn(0x3000, 0x3008), Fn(0x3010, 0x3020), Fn(0x3020, 0x3028), Fn(0x3030, 0x3040),
             Fn(0x3040, 0x3048), Fn(0x3050, 0x3058), Fn(0x3060, 0x3070), Fn(0x30b0, 0x30b8), Fn(0x30c0, 0x30d0),
             Fn(0x3070, 0x3078), Fn(0x3080, 0x3088), Fn(0x3090, 0x30a0),
@@ -566,7 +587,7 @@ internal static class SemanticHelperProviderChecks
             new EmptyScan(map),
             new Dictionary<ulong, int>
             {
-                [0x3000] = 5, [0x3020] = 1, [0x3040] = 1, [0x3050] = 1, [0x30b0] = 1, [0x3070] = 1, [0x3090] = 1,
+                [0x3000] = 5, [0x3020] = 1, [0x3040] = 1, [0x3050] = 1, [0x30b0] = 1, [0x30d0] = 1, [0x3070] = 1, [0x3090] = 1,
                 [0x3100] = 5, [0x3120] = 1, [0x3140] = 1, [0x3150] = 1, [0x3170] = 1,
             },
             new Dictionary<ulong, int>(),
@@ -582,6 +603,8 @@ internal static class SemanticHelperProviderChecks
             "正例：线程对象里只有一级表、按整个编号取的较早写法");
         check.True(provider.At(0x30b0) is { Kind: HelperKind.Unknown },
             "反例：取的不是类里记的那个编号时不识别为 ThreadStaticData");
+        check.True(provider.At(0x30d0) is { Kind: HelperKind.Unknown },
+            "反例：表不是从线程局部存储的值取来的");
         check.True(provider.At(0x3070) is { Kind: HelperKind.Unknown },
             "反例：中间尾跳板修改第一个实参时不识别为 ThreadStaticData");
         check.True(provider.At(0x3090) is { Kind: HelperKind.ThreadStaticData },

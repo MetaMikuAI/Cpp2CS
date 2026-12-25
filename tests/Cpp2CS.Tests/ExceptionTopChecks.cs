@@ -189,5 +189,6 @@ internal static class ExceptionTopChecks
         check.True(Top(body: new Store(0x104, new FrameAddress(array - 8), Expr.C(0x30, 32))) is [0x14], "合流之后写的是别处");
         check.True(Top(pushed: new Use(T(1), 32)) is [], "反例：写入的不是常量");
         check.True(Top(before: new Store(0x44, pointer, new FrameAddress(array))) is [], "反例：数组的地址存到了别处");
+        check.True(Top(before: new Store(0x44, new FrameAddress(array + 1), Expr.C(1, 8))) is [], "反例：一条路径上又改写了元素的一部分");
     }
 }
