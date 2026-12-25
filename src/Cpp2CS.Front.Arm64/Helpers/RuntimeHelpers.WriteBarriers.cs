@@ -31,7 +31,8 @@ public sealed partial class RuntimeHelpers
         var pc = entry;
         for (var count = 0; count < 24 && wordAt(pc) is { } word; count++)
         {
-            if (terminal == pc || terminal is null && A64.IsAdrp(word) && CardMarkingBody(pc, wordAt))
+            // 没有开增量回收时通知是空函数。
+            if (terminal == pc || terminal is null && (A64.IsAdrp(word) && CardMarkingBody(pc, wordAt) || A64.IsRet(word) && destination is not null))
                 return destination is null || destination == regs[0] ? (new(regs[0], value), pc) : null;
             operations.Clear();
             Arm64Lifter.Lift(pc, word, operations);

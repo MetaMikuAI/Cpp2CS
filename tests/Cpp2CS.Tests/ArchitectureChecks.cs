@@ -109,6 +109,7 @@ internal static class ArchitectureChecks
         CardMarkingBarriers(checks);
         OutlinedExchanges(checks);
         ForwardingWrappers(checks);
+        EmptyBarriers(checks);
         CheckedByteArrays(checks, facts);
         ArrayElementTypes(checks, facts, types);
         PhiLoadWidths(checks, facts);
@@ -2904,6 +2905,20 @@ internal static class ArchitectureChecks
         check.True(!Marks(With(outlined, 20, 0xf8200020)), "外置的原子加不是置位"); // ldadd x0, x0, [x1]
         check.True(!Marks(With(outlined, 3, 0xf9000001)), "保存返回地址的位置上写了对象引用"); // str x1, [x0]
         check.True(!Marks(With(outlined, 2, 0x340000a8)), "开关为 0 时跳到函数中间"); // cbz w8, 置位之前
+    }
+
+    /// <summary>没有开增量回收时，写屏障的通知是空函数；写入照样由有名的三参接口给出。</summary>
+    private static void EmptyBarriers(Assertions check)
+    {
+        // 0x1000 三参接口：mov x0, x1; str x2, [x1]; b 0x1010。0x1010 只标记：b 0x1020。0x1020 空函数。
+        uint[] Words(uint store) => [0xaa0103e0, store, 0x14000002, 0, 0x14000004, 0, 0, 0, 0xd65f03c0];
+        (WriteBarrierContract Contract, ulong Terminal)? Trace(uint[] words, ulong entry, ulong? terminal) =>
+            RuntimeHelpers.TraceArmBarrier(entry, terminal, pc => pc >= 0x1000 && (pc - 0x1000) / 4 is var i && i < (ulong)words.Length ? words[i] : null, _ => false);
+        var words = Words(0xf9000022); // str x2, [x1]
+        check.True(Trace(words, 0x1000, null) is ({ Destination: 1, StoredValue: 2 }, 0x1020), "三参接口写入之后转到空的通知");
+        check.True(Trace(words, 0x1010, 0x1020) is ({ Destination: 0, StoredValue: null }, 0x1020), "只标记的入口");
+        check.True(Trace(Words(0xd503201f), 0x1000, null) is null, "反例：没有写入，说不出这是不是写屏障");
+        check.True(Trace(Words(0xf9000062), 0x1000, null) is null, "反例：写的不是随后通知的位置"); // str x2, [x3]
     }
 
     /// <summary>只有把实参原样传下去、没有别的效果的包装才等于它转到的函数。</summary>
