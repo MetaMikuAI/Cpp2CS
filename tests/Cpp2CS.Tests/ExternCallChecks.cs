@@ -184,6 +184,7 @@ internal static class ExternCallChecks
         PartialRegisterMetadataGuardCases(check, fixture);
         DominatingEqualityGuardCases(check, fixture);
         SummaryAndTopLevelCachesIsolated(check, fixture);
+        ClearingHelper(check, fixture);
         BatchSharesFinishedResults(check, fixture);
     }
 
@@ -583,6 +584,20 @@ internal static class ExternCallChecks
         check.True(Owner([pinvokeA, pinvokeB], [Write(0x5004, PInvokeSlot), Write(0x5008, CacheSlot)], [Write(0x5044, CacheSlot)]) is null, "反例：一个入口桩写了几个槽，分不出哪个是函数指针");
         var ordinary = new MethodDef { Index = 100, Owner = fixture.Owner, Name = "C", Token = 0, Address = 0x5000, Attributes = MethodAttributes.Public | MethodAttributes.Static, ImplAttributes = 0, Slot = -1, ReturnType = new PrimitiveRef("void") };
         check.True(Owner([ordinary], [Write(0x5004, PInvokeSlot)], [Write(0x5044, PInvokeSlot)]) is null, "反例：写它的都是普通方法");
+    }
+
+    /// <summary>两个实参的清零写成 memset(指针, 0, 长度)，之后与别的清零同样处理。</summary>
+    private static void ClearingHelper(Assertions check, ModelFixture fixture)
+    {
+        var helpers = new HelperDirectory(new Dictionary<ulong, RuntimeHelper> { [0x700] = new(0x700, HelperKind.Import, "bzero", "test", 1) });
+        var (start, length) = (new Variable(Storage.Gpr(0), 0), new Variable(Storage.Gpr(1), 0));
+        var call = new Call(0x10, CallKind.Direct, Expr.C(0x700, 64)) { Arguments = [new Use(start, 64), new Use(length, 64)], Sources = [start.Storage, length.Storage] };
+        var block = new Block(0) { End = 0x20, Statements = [call, new Return(0x14)] };
+        var function = new MachineFunction { Entry = 0, Range = new(0, 0x20, CodeRegion.Managed, default), Blocks = [block] };
+        var facts = Facts(fixture.Model, fixture.Model.Image, helpers);
+        var state = new IdiomState(new IdiomRewriter(facts), function) { defs = new IdiomRewriter.Defs(function, facts.RuntimeLayout) };
+        check.True(state.Direct(block, 0, call) is { Op: { Kind: OpKind.Import, Operand: "memset" }, Arguments: [Use { Variable: var to }, Const { Value: 0 }, Use { Variable: var size }], Sources: [] }
+            && to == start && size == length, "两个实参的清零写成 memset(指针, 0, 长度)");
     }
 
     /// <summary>惰性解析先由完整臂留下解析的一臂，再折成对方法的直接调用。</summary>

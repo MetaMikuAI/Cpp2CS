@@ -9,6 +9,7 @@ public static class NativeImports
     public static CallSignature? Signature(string? name, CallingConvention convention) => name switch
     {
         "memcpy" or "memmove" or "memset" => convention.CCallSignature([CArgKind.Integer, CArgKind.Integer, CArgKind.Integer], CArgKind.Integer, "libc"),
+        "bzero" => convention.CCallSignature([CArgKind.Integer, CArgKind.Integer], CArgKind.Void, "libc"),
         "__stack_chk_fail" => convention.CCallSignature([], CArgKind.Void, "libc"),
         // double modf(double, double*)；void sincosf(float, float* sin, float* cos)
         "modf" => convention.CCallSignature([CArgKind.Float, CArgKind.Integer], CArgKind.Float, "libm"),

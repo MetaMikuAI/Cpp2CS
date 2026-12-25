@@ -48,6 +48,7 @@ public sealed class SysVX64PlatformImports : IPlatformImports
     public CallSignature? ImportSignature(string importName, CallingConvention convention) => importName switch
     {
         "memcpy" or "memmove" or "memset" => convention.CCallSignature([CArgKind.Integer, CArgKind.Integer, CArgKind.Integer], CArgKind.Integer, "libc"),
+        "bzero" => convention.CCallSignature([CArgKind.Integer, CArgKind.Integer], CArgKind.Void, "libc"),
         "__stack_chk_fail" => new([], [], "libc"),
         "modf" => convention.CCallSignature([CArgKind.Float, CArgKind.Integer], CArgKind.Float, "libm"),
         "sincosf" => convention.CCallSignature([CArgKind.Float, CArgKind.Integer, CArgKind.Integer], CArgKind.Void, "libm"),
@@ -243,6 +244,7 @@ public sealed class Win64PlatformImports : IPlatformImports
     public CallSignature? ImportSignature(string importName, CallingConvention convention) => importName switch
     {
         "memcpy" or "memmove" or "memset" => convention.CCallSignature([CArgKind.Integer, CArgKind.Integer, CArgKind.Integer], CArgKind.Integer, "crt"),
+        "bzero" => convention.CCallSignature([CArgKind.Integer, CArgKind.Integer], CArgKind.Void, "crt"),
         "__security_check_cookie" => convention.CCallSignature([CArgKind.Integer], CArgKind.Void, "crt"),
         "__report_gsfailure" or "__std_terminate" or "terminate" => new([], [], "crt"),
         "_CxxThrowException" => convention.CCallSignature([CArgKind.Integer, CArgKind.Integer], CArgKind.Void, "crt"),

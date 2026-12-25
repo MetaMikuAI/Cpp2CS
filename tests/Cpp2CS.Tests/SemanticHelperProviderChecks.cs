@@ -73,6 +73,7 @@ internal static class SemanticHelperProviderChecks
         ThinWrapperHeapRejectionCase(check);
         NullCheckAndExceptionClosureCases(check);
         LeafAndAtomicReferenceCases(check);
+        MemoryFillThunkCases(check);
         ThreadStaticAndInitMethodRgctxCases(check);
     }
 
@@ -673,6 +674,49 @@ internal static class SemanticHelperProviderChecks
             "无条件写回的有序访存 + 卡表通知识别为 ExchangeReference");
         check.True(provider.At(0x2460) is { Kind: HelperKind.Unknown },
             "反例：尾调用卡表通知的原子交换（InternalCall 形态）不误标为 ExchangeReference");
+    }
+
+    /// <summary>瘦跳板转调 memset：三个实参原样转发的仍是 memset，(指针, 0, 长度) 是两个实参的清零，其余不下结论。</summary>
+    private static void MemoryFillThunkCases(Assertions check)
+    {
+        var conv = X64Machine.CreateSysVConvention();
+        var (arg0, arg1, arg2, ret) = (conv.IntegerArguments[0], conv.IntegerArguments[1], conv.IntegerArguments[2], conv.IntegerResults[0]);
+        var layout = RuntimeLayoutTable.Get(TargetAbi.Itanium);
+        var image = BuildElfImage([("il2cpp_object_new", 0x2500)]);
+        Stmt[] Thunk(ulong at, ulong target, Expr? value, Expr? size) =>
+        [
+            .. size is null ? Array.Empty<Stmt>() : [new Assign(at, arg2, size)],
+            .. value is null ? Array.Empty<Stmt>() : [new Assign(at + 1, arg1, value)],
+            new Call(at + 2, CallKind.Tail, Expr.C(target, 64)),
+        ];
+        var program = new Dictionary<ulong, Stmt[]>
+        {
+            // il2cpp_object_new：分配之后清零对象头以后的部分，memset 由此认出。
+            [0x2500] =
+            [
+                new Call(0x2500, CallKind.Direct, Expr.C(0x2520, 64)),
+                new Assign(0x2501, arg0, new Binary(BinOp.Add, new Read(ret, 64), Expr.C((ulong)layout.ObjectHeaderSize, 64), 64)),
+                new Assign(0x2502, arg1, Expr.C(0, 64)),
+                new Assign(0x2503, arg2, Expr.C(0x20, 64)),
+                new Call(0x2504, CallKind.Direct, Expr.C(0x2510, 64)),
+                new Return(0x2508),
+            ],
+            [0x2510] = [new Store(0x2510, new Read(arg0, 64), new Read(arg1, 64)), new Return(0x2514)],
+            [0x2520] = [new Assign(0x2520, ret, new Load(new Read(arg0, 64), 64)), new Return(0x2524)],
+            [0x2530] = Thunk(0x2530, 0x2510, Expr.C(0, 64), new Read(arg1, 64)),
+            [0x2540] = Thunk(0x2540, 0x2510, null, null),
+            [0x2550] = Thunk(0x2550, 0x2510, Expr.C(0, 64), Expr.C(0x10, 64)),
+            [0x2560] = Thunk(0x2560, 0x2510, Expr.C(1, 64), new Read(arg1, 64)),
+            [0x2570] = Thunk(0x2570, 0x2530, null, null),
+        };
+        var map = new StubCodeMap(image, [.. program.Keys.Order().Select(a => Fn(a, a + 12))]);
+        var provider = SemanticHelperProvider.Identify(new StubX64Machine(image, program), map, new EmptyScan(map),
+            new ulong[] { 0x2510, 0x2530, 0x2540, 0x2550, 0x2560, 0x2570 }.ToDictionary(a => a, _ => 5), new Dictionary<ulong, int>(), layout);
+        string? Named(ulong address) => provider.At(address) is { Kind: HelperKind.Import, Detail: var name } ? name : null;
+        check.True(Named(0x2510) == "memset" && Named(0x2540) == "memset", "memset 与原样转发三个实参的跳板");
+        check.True(Named(0x2530) == "bzero" && Named(0x2570) == "bzero", "跳板把第二个实参当长度、填零转调 memset：两个实参的清零");
+        check.True(Named(0x2550) is null, "反例：长度是跳板自己给的常量");
+        check.True(Named(0x2560) is null, "反例：填的不是零");
     }
 
     private static CodeFunction Fn(ulong start, ulong end) =>

@@ -69,6 +69,7 @@ internal static class DirectPass
                 => (OpKind.ExecutingAssembly, null, []),
             HelperKind.Import when state.facts.Exceptions.ClassifyCall(helper) == ExceptionCallRole.BeginCatch => (OpKind.BeginCatch, null, [Arg(0)]),
             HelperKind.Import when state.facts.Exceptions.ClassifyCall(helper) == ExceptionCallRole.EndCatch => (OpKind.EndCatch, null, []),
+            HelperKind.Import when helper.Detail == "bzero" => (OpKind.Import, "memset", [Arg(0), Expr.C(0, 32), Arg(1)]),
             HelperKind.Import => (OpKind.Import, helper.Detail, args),
             HelperKind.WriteBarrier when state.facts.Helpers.IsNotificationOnlyBarrier(helper.Address)
                 || state.PrecedingStore(block, index, Arg(0), Arg(1))
@@ -87,7 +88,7 @@ internal static class DirectPass
         {
             Op = new RuntimeOp(found.Kind, found.Operand),
             Arguments = found.Arguments,
-            Sources = found.Kind == OpKind.Import ? call.Sources : [],
+            Sources = found.Kind == OpKind.Import && ReferenceEquals(found.Arguments, args) ? call.Sources : [],
         };
     }
 

@@ -119,6 +119,8 @@ public sealed class SymbolHelperProvider : IHelperIdentityProvider, IHelperDirec
         new("memcpy", HelperKind.Import, Detail: "memcpy"),
         new("memmove", HelperKind.Import, Detail: "memmove"),
         new("memset", HelperKind.Import, Detail: "memset"),
+        new("bzero", HelperKind.Import, Detail: "bzero"),
+        new("il2cpp_codegen_initobj", HelperKind.Import, Detail: "bzero"),
         new("modf", HelperKind.Import, Detail: "modf"),
     ];
 

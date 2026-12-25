@@ -832,8 +832,8 @@ public sealed class SemanticHelperProvider : IHelperIdentityProvider, IHelperDir
                 $"读取 Il2CppClass+0x{layout.ClassThreadStaticFieldsOffset:x} 并经 0x{tsLookup:x} 按高低 16 位查询线程静态数据块", sites);
         }
 
-        // 10. 静态 CRT memcpy / memset（由 il2cpp_value_box / il2cpp_object_new 语义锚定且经叶函数校验）。
-        if (runtimeMemcpy is { } memcpyAddr && (address == memcpyAddr || chainLast == memcpyAddr)
+        // 10. 静态 CRT memcpy / memset（由 il2cpp_value_box / il2cpp_object_new 语义锚定且经叶函数校验）。瘦跳板须把三个实参原样转发。
+        if (runtimeMemcpy is { } memcpyAddr && (address == memcpyAddr || chainLast == memcpyAddr && ThinChainPreservesArgs(chain, 3))
             && IsRuntimeLeafCopyOrFill(chainLast, isFill: false))
         {
             return new RuntimeHelper(address, HelperKind.Import, "memcpy",
@@ -842,6 +842,9 @@ public sealed class SemanticHelperProvider : IHelperIdentityProvider, IHelperDir
         if (runtimeMemset is { } memsetAddr && (address == memsetAddr || chainLast == memsetAddr)
             && IsRuntimeLeafCopyOrFill(chainLast, isFill: true))
         {
+            if (address != memsetAddr && !ThinChainPreservesArgs(chain, 3))
+                return ForwardsZeroFill(chain) ? new RuntimeHelper(address, HelperKind.Import, "bzero",
+                    $"瘦跳板以 (指针, 0, 长度) 转调 memset (0x{memsetAddr:x})", sites) : null;
             return new RuntimeHelper(address, HelperKind.Import, "memset",
                 $"由 il2cpp_object_new 清零路径锚定且经运行时叶函数校验 (0x{memsetAddr:x})", sites);
         }
@@ -1675,6 +1678,11 @@ public sealed class SemanticHelperProvider : IHelperIdentityProvider, IHelperDir
         }
         return true;
     }
+
+    /// <summary>瘦跳板的最后一跳是 memset(第一个实参, 0, 第二个实参)，之前各跳原样转发这两个实参：il2cpp_codegen_initobj(指针, 长度)。</summary>
+    private bool ForwardsZeroFill(ulong[] chain) => chain.Length >= 2 && ThinChainPreservesArgs(chain[..^1], 2)
+        && ThinForwardArgs(chain[^2], chain[^1]) is [0, -1, 1, ..] && Lift(chain[^2]) is { } last
+        && AllCalls(last).Single(c => !IsLandingPadCall(last, c)).Arguments[1] is Const { Value: 0 };
 
     private ulong? ThinTarget(ulong address)
     {

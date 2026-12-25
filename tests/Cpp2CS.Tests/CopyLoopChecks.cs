@@ -40,17 +40,20 @@ internal static class CopyLoopChecks
         Joining(check);
         ConstantRounds(check);
 
-        int Cleared(Expr start, Storage? buffer)
+        string Cleared(Expr start, Storage? buffer, Expr? filled = null, ulong size = 24)
         {
-            var block = new Block(0) { Statements = [new Call(0, CallKind.Direct, Expr.C(0x40, 64)) { Op = new(OpKind.Import, "memset"), Arguments = [start, Expr.C(0, 32), Expr.C(24, 64)] }, new Return(4)] };
+            var block = new Block(0) { Statements = [new Call(0, CallKind.Direct, Expr.C(0x40, 64)) { Op = new(OpKind.Import, "memset"), Arguments = [start, filled ?? Expr.C(0, 32), Expr.C(size, 64)] }, new Return(4)] };
             var function = new MachineFunction { Entry = 0, Range = new(0, 8, CodeRegion.Managed, default), Blocks = [block] };
             var id = 900;
             ConstantMemoryNormalizer.Run(function, () => new(Storage.Temp(id++), 1), buffer);
-            return block.Statements.OfType<Store>().Count(s => s.Value is Const { Value: 0 });
+            return string.Join(",", block.Statements.Select(s => s switch { Store { Value: Const { Value: 0 } zero } => $"零{zero.Width}", Call => "调用", Return => "返回", _ => "其他" }));
         }
-        check.Equal(3, Cleared(new Use(Destination, 64), Storage.Gpr(1)), "结果缓冲区的定长清零展开为写入");
-        check.Equal(3, Cleared(new FrameAddress(-32), null), "栈帧的定长清零展开为写入");
-        check.True(Cleared(new Use(Source, 64), Storage.Gpr(1)) == 0 && Cleared(new Use(Destination, 64), null) == 0, "反例：其他指针指向的内存不展开");
+        check.Equal("零64,零64,零64,返回", Cleared(new Use(Destination, 64), Storage.Gpr(1)), "结果缓冲区的定长清零按 8 字节展开为写入");
+        check.Equal("零64,零64,零64,返回", Cleared(new FrameAddress(-32), null), "栈帧的定长清零按 8 字节展开为写入");
+        check.Equal("零192,返回", Cleared(new Use(Source, 64), Storage.Gpr(1)), "其他指针指向的定长清零是一次整段写零");
+        check.Equal("零192,返回", Cleared(new Use(Destination, 64), null), "不经缓冲区返回时，同一个寄存器也是其他指针");
+        check.Equal("调用,返回", Cleared(new Use(Source, 64), null, Expr.C(1, 32)), "反例：填的不是零");
+        check.Equal("调用,返回", Cleared(new Use(Source, 64), null, null, 8192), "反例：超过展开上限");
     }
 
     /// <summary>循环之后的尾段与展开的部分属于同一次复制：展开后和唯一的后继并成一块，后继的异常边与其他块的 φ 保持对应。</summary>
