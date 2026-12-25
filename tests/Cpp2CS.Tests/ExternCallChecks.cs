@@ -511,6 +511,16 @@ internal static class ExternCallChecks
         check.True(new CallShapes(facts, facts.Abi, (_, _) => false).Of(call).Signature is { MethodInfo: null },
             "P/Invoke 外部调用签名不含隐藏 MethodInfo 尾参");
 
+        // 桩与普通方法被折成同一段代码时，同一地址登记了两个方法，读的是哪个由调用方说明。
+        bool Folds(MethodDef subject)
+        {
+            var (read, _) = BuildWrapper(facts, CacheSlot, StringAddress, fixture.PInvokeTarget, CallKind.Indirect, false, false, pingvoke: true);
+            var entries = new[] { fixture.Target, fixture.PInvokeTarget }.Select((m, k) => new CodeEntry(read.function.Entry, EntryKind.Method, MethodRef.Open(m), k, null)).ToArray();
+            new IdiomRewriter(Facts(model, image, pInvokes: owners, entries: new() { [read.function.Entry] = entries })).Run(read.function, MethodRef.Open(subject));
+            return read.function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Any(c => c.Resolved is not null);
+        }
+        check.True(Folds(fixture.Target) && !Folds(fixture.PInvokeTarget), "桩与普通方法是同一段代码：当普通方法读时折成调用，当 P/Invoke 方法读时就是它自己的实现");
+
         // 解析函数按约定还写了浮点返回寄存器，残值被带进之后的调用。
         var (leftState, leftMerge) = BuildWrapper(facts, CacheSlot, StringAddress, fixture.PInvokeTarget, CallKind.Indirect, false, false, pingvoke: true);
         var left = new Variable(Storage.Vec(0), 1);

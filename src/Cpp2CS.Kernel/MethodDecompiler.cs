@@ -133,7 +133,7 @@ public sealed class MethodDecompiler
         if ((method.Method.Attributes & System.Reflection.MethodAttributes.PinvokeImpl) == 0) return null;
         var lifted = lifter.Lift(entry, null, null, simplify: true, promoteFrameSlots: false);
         if (!lifted.Succeeded) return new(method, entry, null, [new(entry, $"提升 {lifted.Errors[0]}")]);
-        var idioms = rewriter.Run(lifted.Function);
+        var idioms = rewriter.Run(lifted.Function, method);
         var effects = new CallMemoryEffects(shapes.Of, abi);
         MethodRecoveryResult result = PlatformInvokeStub.Read(lifted.Function, facts.Model.Image, effects) is { } import
             ? new(method, entry, null, []) { Declaration = RuntimeDeclarationKind.PlatformInvoke, PlatformImport = import }
