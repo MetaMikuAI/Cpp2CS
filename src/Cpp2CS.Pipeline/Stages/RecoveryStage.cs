@@ -9,9 +9,14 @@ internal static class RecoveryStage
 {
     internal sealed record RecoveryBatch(MethodDecompiler Recovery, MethodRecoveryResult[] Targets);
 
+    /// <summary>并行恢复选中的方法。因为堆超过水位而放弃的方法，在其余方法完成、各线程的缓存释放之后逐个重跑：占着堆的多半是同时在跑的其他方法。</summary>
     /// <param name="create">新建一个恢复器；各线程和返回的恢复器经它共用已完成的结果。</param>
-    internal static RecoveryBatch RecoverMethods(RecoveryTarget[] selected, Func<MethodDecompiler> create, int jobs, Action<string> Log, MethodGuard? guard = null)
+    /// <param name="recover">恢复一个方法；不给出时就是 <see cref="RecoveryTarget.Recover"/>。</param>
+    internal static RecoveryBatch RecoverMethods(RecoveryTarget[] selected, Func<MethodDecompiler> create, int jobs, Action<string> Log, MethodGuard? guard = null,
+        Func<RecoveryTarget, MethodDecompiler, MethodRecoveryResult>? recover = null)
     {
+        recover ??= (target, worker) => target.Recover(worker);
+        var postponed = new ConcurrentQueue<int>();
         var methods = selected;
         var watch = Stopwatch.StartNew();
         var recovery = create();
@@ -26,11 +31,19 @@ internal static class RecoveryStage
                 if (elapsed >= 30) Log($"恢复中 {elapsed:F1} s：0x{selected[index].Entry:x} {selected[index].Instance}");
             }
         }, null, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30));
-        void Recover(int i, ref MethodDecompiler worker)
+        void Recover(int i, ref MethodDecompiler worker, bool alone = false)
         {
             active[i] = Stopwatch.GetTimestamp();
-            targets[i] = guard is null ? selected[i].Recover(worker) : guard.Run(selected[i].Method, selected[i].Entry, ref worker, selected[i].Recover);
+            var result = guard is null ? recover(selected[i], worker)
+                : alone ? guard.Run(selected[i].Method, selected[i].Entry, ref worker, w => recover(selected[i], w))
+                : guard.TryRun(selected[i].Method, selected[i].Entry, ref worker, w => recover(selected[i], w));
             active.TryRemove(i, out _);
+            if (result is null)
+            {
+                postponed.Enqueue(i);
+                return;
+            }
+            targets[i] = result;
             var count = Interlocked.Increment(ref completed);
             if (count % 1000 == 0 || count == methods.Length)
                 Log($"恢复进度 {count}/{methods.Length}，{watch.Elapsed.TotalSeconds:F1} s");
@@ -49,6 +62,12 @@ internal static class RecoveryStage
                 Recover(i, ref worker);
                 workers.Value = worker;
             });
+        }
+        foreach (var i in postponed.Order())
+        {
+            GC.Collect();
+            var worker = create();
+            Recover(i, ref worker, true);
         }
         return new(recovery, targets);
     }

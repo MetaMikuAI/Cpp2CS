@@ -64,7 +64,7 @@ public sealed class RecoveryBudget(TimeSpan limit, long heapBytes = 0)
         var elapsed = Elapsed;
         if (elapsed >= limit) throw new RecoveryBudgetException(TimedOut(limit));
         if (heapBytes > 0 && elapsed >= HeapAge && GC.GetTotalMemory(false) >= heapBytes)
-            throw new RecoveryBudgetException($"恢复 托管堆超过水位 {heapBytes >> 30} GB");
+            throw new RecoveryBudgetException($"恢复 托管堆超过水位 {heapBytes >> 30} GB") { Crowded = true };
     }
 
     private void Pause()
@@ -83,4 +83,8 @@ public sealed class RecoveryBudget(TimeSpan limit, long heapBytes = 0)
 }
 
 /// <summary>一个方法的恢复超过了 <see cref="RecoveryBudget"/>。</summary>
-public sealed class RecoveryBudgetException(string message) : Exception(message);
+public sealed class RecoveryBudgetException(string message) : Exception(message)
+{
+    /// <summary>放弃的原因是整个进程的堆，不是这个方法自己的时限：占着堆的可能是同时在跑的其他方法。</summary>
+    public bool Crowded { get; init; }
+}

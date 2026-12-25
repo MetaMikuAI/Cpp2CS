@@ -20,16 +20,26 @@ internal sealed class MethodGuard(Func<MethodDecompiler> create, Action<string> 
     private int crashes;
     private int timeouts;
 
+    /// <summary>堆超过水位时，运行不到这么久的方法不放弃；不给出时用 <see cref="RecoveryBudget"/> 的默认值。</summary>
+    internal TimeSpan? HeapAge { get; init; }
+
     public int Crashes => crashes;
     public int Timeouts => timeouts;
 
     /// <summary>worker 在失败或超时后换成新的。</summary>
-    public MethodRecoveryResult Run(MethodRef method, ulong entry, ref MethodDecompiler worker, Func<MethodDecompiler, MethodRecoveryResult> recover)
+    public MethodRecoveryResult Run(MethodRef method, ulong entry, ref MethodDecompiler worker, Func<MethodDecompiler, MethodRecoveryResult> recover) =>
+        Attempt(method, entry, ref worker, recover, false)!;
+
+    /// <summary>与 <see cref="Run"/> 相同，只是因为堆超过水位而放弃时返回 null，不算失败：等别的方法都完成、堆空出来之后再试。</summary>
+    public MethodRecoveryResult? TryRun(MethodRef method, ulong entry, ref MethodDecompiler worker, Func<MethodDecompiler, MethodRecoveryResult> recover) =>
+        Attempt(method, entry, ref worker, recover, true);
+
+    private MethodRecoveryResult? Attempt(MethodRef method, ulong entry, ref MethodDecompiler worker, Func<MethodDecompiler, MethodRecoveryResult> recover, bool postpone)
     {
         MethodRecoveryResult? result = null;
         Exception? failure = null;
         var current = worker;
-        var budget = new RecoveryBudget(limit, heapBytes);
+        var budget = HeapAge is { } age ? new RecoveryBudget(limit, heapBytes) { HeapAge = age } : new RecoveryBudget(limit, heapBytes);
         var thread = new Thread(() =>
         {
             try { result = budget.Run(() => recover(current)); }
@@ -42,6 +52,12 @@ internal sealed class MethodGuard(Func<MethodDecompiler> create, Action<string> 
         {
             Interlocked.Increment(ref timeouts);
             reason = RecoveryBudget.TimedOut(limit);
+        }
+        else if (postpone && failure is RecoveryBudgetException { Crowded: true } crowded)
+        {
+            log($"0x{entry:x} {method}：{crowded.Message}，其余方法完成之后单独重跑");
+            worker = create();
+            return null;
         }
         else if (failure is RecoveryBudgetException stopped)
         {
