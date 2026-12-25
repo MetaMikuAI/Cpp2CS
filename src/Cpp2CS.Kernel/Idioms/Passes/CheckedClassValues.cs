@@ -132,7 +132,7 @@ internal static class CheckedClassValues
 
     /// <summary>
     /// 从 start 的 position 处起把原对象换成转换的结果。position 之前的语句可能抛出（类型不符就是这样抛的），那时转换还没有赋值，
-    /// 所以经 start 的处理块到得了的地方不换。
+    /// 所以经 start 的处理块到得了的地方不换。向量寄存器可以整个装着一个结构体，对象只是它的低 64 位：读到更高位的使用还是原来的值，不换。
     /// </summary>
     internal static bool Refine(MachineFunction function, Block start, int position, Use value, Variable cast, Dominators dominators)
     {
@@ -148,7 +148,7 @@ internal static class CheckedClassValues
             {
                 if (block.Statements[index] is Phi phi)
                 {
-                    var sources = phi.Sources.Select((source, edge) => source == value.Variable
+                    var sources = phi.Sources.Select((source, edge) => source == value.Variable && phi.Target.Width <= cast.Width
                         && Assigned(block.Predecessors[edge]) && !(caught.Contains(block) && block.Predecessors[edge] == start && block == start.Handler) ? cast : source).ToArray();
                     changed |= !sources.SequenceEqual(phi.Sources);
                     block.Statements[index] = phi with { Sources = sources };
@@ -159,7 +159,7 @@ internal static class CheckedClassValues
                         {
                             // 类型细化不改变对象身份；类指针继续使用原引用，便于跨成功分支合流。
                             if (part is Load { Width: 64, Address: Use header } && header.Variable == value.Variable) return part;
-                            if (part is not Use use || use.Variable != value.Variable) return null;
+                            if (part is not Use use || use.Variable != value.Variable || use.Width > cast.Width) return null;
                             changed = true;
                             return new Use(cast, use.Width);
                         }));

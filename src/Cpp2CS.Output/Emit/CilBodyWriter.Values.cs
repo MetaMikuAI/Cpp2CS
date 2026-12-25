@@ -540,11 +540,10 @@ internal sealed partial class CilBodyWriter
     /// <summary>多维数组类型由运行时提供的方法（ECMA-335 II.14.2）：.ctor 与 Get、Address 取各维 int32 下标，Set 再取元素值。</summary>
     private MethodReference ArrayMethod(ArrayRef array, string name)
     {
-        var module = destination.Module;
         var element = TypeReference(array.Element);
-        TypeReference returned = name switch { ".ctor" or "Set" => module.TypeSystem.Void, "Address" => new ByReferenceType(element), _ => element };
+        TypeReference returned = name switch { ".ctor" or "Set" => TypeReference(types.Corlib("System.Void")), "Address" => new ByReferenceType(element), _ => element };
         var method = new MethodReference(name, returned, TypeReference(array)) { HasThis = true };
-        for (var i = 0; i < array.Rank; i++) method.Parameters.Add(new ParameterDefinition(module.TypeSystem.Int32));
+        for (var i = 0; i < array.Rank; i++) method.Parameters.Add(new ParameterDefinition(TypeReference(types.Int32)));
         if (name == "Set") method.Parameters.Add(new ParameterDefinition(element));
         return method;
     }

@@ -350,6 +350,19 @@ internal static class IndirectCallChecks
         {
             Op = new(OpKind.IsInst, type), Arguments = [new Use(obj, 64)], Results = [Storage.Gpr(1)], Defines = [cast], SameObject = same,
         };
+        // 结构体整个放在向量寄存器里，对象是它的低 64 位：检查成功后只换掉读对象的使用，读高位的仍用原来的寄存器。
+        var packed = new Variable(Storage.Vec(0), 1);
+        var (low, high, joined) = (new Variable(Storage.Gpr(4), 1), new Variable(Storage.Gpr(5), 1), new Variable(Storage.Vec(1), 1));
+        var checkedBlock = new Block(0) { End = 0x10, Statements = [new Define(0, low, new Use(packed, 64)), new Define(4, high, new Ir.Convert(ConvKind.ZeroExtend, new Extract(new Use(packed, 128), 96, 16), 64)), new Jump(8, 0x10)] };
+        var after = new Block(0x10) { End = 0x20, Statements = [new Phi(0x10, joined, [packed]), new Return(0x14)] };
+        MachineFunction.AddEdge(checkedBlock, after);
+        var packedFunction = new MachineFunction { Entry = 0, Range = new(0, 0x20, CodeRegion.Managed, default), Blocks = [checkedBlock, after] };
+        packedFunction.Renumber();
+        check.True(CheckedClassValues.Refine(packedFunction, checkedBlock, 0, new Use(packed, 64), cast, Cpp2CS.Machine.Ssa.Dominators.Compute(packedFunction))
+            && checkedBlock.Statements[0] is Define { Value: Use { Variable: var narrowed, Width: 64 } } && narrowed == cast
+            && ExprMap.Operands(checkedBlock.Statements[1]).SelectMany(ExprMap.Walk).OfType<Use>().Single() is { Width: 128, Variable: var kept } && kept == packed
+            && after.Statements[0] is Phi { Sources: [var carried] } && carried == packed, "只替换对象那 64 位的使用，整个向量寄存器的读取与合流不换");
+
         // 前一句查的是别的对象或别的类型时，原生代码里的 isinst 仍可能得到 null；只有规则补出并标明的才等于原对象。
         foreach (var marked in new[] { true, false })
         {

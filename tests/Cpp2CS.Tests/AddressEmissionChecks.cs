@@ -110,6 +110,15 @@ internal static class AddressEmissionChecks
             Body(multi, Call(0, fixture.ReadMethod, new ArgumentValue(0, new ByRefRef(fixture.MultiOuter), 64)), new ManagedReturn(4, null)));
         check.Equal(2, multiInstructions.Count(i => i.OpCode == OpCodes.Ldflda), "多层偏移 0 首字段补两级 ldflda");
 
+        // 核心库自己的方法里用多维数组：运行时提供的方法的签名不能到别的程序集里找 void 与 int。
+        var int32 = fixture.Types.Int32;
+        var grid = new ArrayRef(int32, 2);
+        var made = new NewMultiArrayValue(grid, [new ConstantValue(2, int32, 32), new ConstantValue(3, int32, 32)]);
+        var gridBody = emitter.BuildInstance(Body(fixture.Callers["CorlibGrid"],
+            new ManagedStore(0, new MultiArrayElementValue(made, [new ConstantValue(1, int32, 32), new ConstantValue(2, int32, 32)], int32, 32), new ConstantValue(7, int32, 32)), new ManagedReturn(4, null)));
+        check.True(gridBody.Instructions.Select(i => i.Operand).OfType<Mono.Cecil.MethodReference>().Select(m => $"{m.Name}:{m.ReturnType.FullName}:{m.Parameters.Count}").SequenceEqual([".ctor:System.Void:2", "Set:System.Void:3"]),
+            "多维数组的构造与写入引用核心库自己的 void 与 int");
+
         var readonlyRun = fixture.Callers["ReadonlyReceiver"];
         var holderField = new FieldRef(fixture.HolderLeaf, fixture.Holder);
         var readonlyReceiver = new AddressValue(new FieldValue(
@@ -387,6 +396,7 @@ internal static class AddressEmissionChecks
         };
         var callers = names.ToDictionary(n => n.Name, n => AddMethod(caller, n.Name,
             MethodAttributes.Public | MethodAttributes.Static, Ref(allPrimitives["Void"]), n.Parameters));
+        callers["CorlibGrid"] = AddMethod(objectType, "Grid", MethodAttributes.Public | MethodAttributes.Static, Ref(allPrimitives["Void"]));
 
         layouts.Struct(target, Ref(target), (targetValue, Ref(primitives["Int32"].Type), 4, 0));
         layouts.Struct(outer, Ref(outer), (outerLeaf, Ref(target), 4, 0));
