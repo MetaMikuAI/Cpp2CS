@@ -309,6 +309,9 @@ public sealed class FrameModel
         return true;
     }
 
+    /// <summary>语句可能改写这段帧内存。</summary>
+    public bool Writes(Stmt statement, long offset, int bytes) => Kill(statement, offset, bytes, out _);
+
     private bool Kill(Stmt statement, long offset, int bytes, out Store? definite)
     {
         definite = null;

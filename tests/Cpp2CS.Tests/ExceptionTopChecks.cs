@@ -1,6 +1,7 @@
 using Cpp2CS.Idioms;
 using Cpp2CS.Ir;
 using Cpp2CS.Machine.Flow;
+using Cpp2CS.Machine.Ssa;
 using Cpp2CS.Recovery.Calls;
 using Cpp2CS.Recovery.Memory;
 
@@ -123,5 +124,70 @@ internal static class ExceptionTopChecks
         check.True(Kept(v => v, caught: true), "反例：处理块里也写过第一个元素时，下标越过了那个槽，它不是长度");
         check.True(Kept(v => new Binary(BinOp.Add, v, Expr.C(1, 64), 64), half: false), "反例：元素是 64 位的和时同样是数组的内容，不当作长度略过");
         check.True(Kept(v => v, half: false, pushed: true, replaced: Expr.C(7, 64)), "反例：两次读取之间写入的是常量，内容同样换过");
+        LeaveTargets(check);
+    }
+
+    /// <summary>
+    /// 较早版本的 finally 用帧上的小栈记离开之后跳到哪：元素是 32 位常量，后面紧跟栈深。正常路径压入一项，处理块带着空栈到合流，finally 之后读栈顶。
+    /// </summary>
+    private static void LeaveTargets(Assertions check)
+    {
+        const long array = -0x40, depth = -0x3c;
+        var pointer = new Entry(Storage.Gpr(0));
+        Variable T(int id) => new(Storage.Temp(id), 1);
+        // 返回读取换成了什么：常量，或合流的各个来源；没有换时为空。second：另一条正常路径压入的值。
+        ulong[] Top(ulong? second = null, bool stored = false, Stmt? body = null, Stmt? before = null, Expr? pushed = null, bool saved = false, ulong? guard = null)
+        {
+            Block[] blocks = [.. Enumerable.Range(0, guard is null ? 5 : 7).Select(i => new Block((ulong)i * 0x40) { End = (ulong)i * 0x40 + 0x40 })];
+            blocks[2].IsLandingPad = true;
+            Branch Either(ulong at, ulong value, ulong one, ulong other) => new(at, new Compare(Cond.Eq, new Entry(Storage.Gpr(1)), Expr.C(value, 64)), one, other);
+            void Push(Block block, Expr value) => block.Statements.AddRange([new Store(block.Start + 1, new FrameAddress(array), value), new Store(block.Start + 2, new FrameAddress(depth), Expr.C(1, 32))]);
+            blocks[0].Statements.AddRange([new Define(0, T(1), Expr.C(1, 64)), Either(8, 0, 0x40, 0xc0)]);
+            // 常量成对写入：元素与栈深合成一个 64 位常量。
+            if (pushed is null) blocks[1].Statements.Add(new Store(0x41, new FrameAddress(array), Expr.C(1UL << 32 | 0x14, 64))); else Push(blocks[1], pushed);
+            if (before is not null) blocks[1].Statements.Add(before);
+            blocks[1].Statements.Add(Either(0x48, 1, 0x80, 0x100));
+            blocks[2].Statements.AddRange([new Define(0x80, T(2), Expr.C(0, 64)), new Store(0x84, new FrameAddress(depth), Expr.C(0, 32)), new Jump(0x88, 0x100)]);
+            Push(blocks[3], Expr.C(second ?? 0x14, 32));
+            blocks[3].Statements.Add(new Jump(0xc8, 0x100));
+            Expr count = stored ? new Load(new FrameAddress(depth), 32) : new Use(T(3), 64);
+            if (!stored) blocks[4].Statements.Add(new Phi(0x100, T(3), [T(1), T(2), T(1)]));
+            else { blocks[4].Statements.Add(new Define(0x100, T(5), new Ir.Convert(ConvKind.ZeroExtend, count, 64))); count = new Use(T(5), 64); }
+            if (body is not null) blocks[4].Statements.Add(body);
+            var top = new Load(new Binary(BinOp.Add, new FrameAddress(array), new Binary(BinOp.Shl, new Binary(BinOp.Sub, count, Expr.C(1, 64), 64), Expr.C(2, 64), 64), 64), 32);
+            // 数组下面紧挨着保存的寄存器；读取之前可以先判栈不空。
+            if (saved) blocks[0].Statements.Insert(0, new Store(0, new FrameAddress(array - 8), new Entry(Storage.Gpr(21))));
+            var reader = guard is null ? blocks[4] : blocks[5];
+            reader.Statements.AddRange([new Define(0x110, T(4), top), new Store(0x114, pointer, new Use(T(4), 32)), new Return(0x118)]);
+            if (guard is { } tested)
+            {
+                blocks[4].Statements.Add(new Branch(0x10c, new Compare(Cond.Eq, new Ir.Convert(ConvKind.Truncate, count, 32), Expr.C(tested, 32)), 0x180, 0x140));
+                blocks[6].Statements.Add(new Return(0x180));
+                MachineFunction.AddEdge(blocks[4], blocks[6]);
+                MachineFunction.AddEdge(blocks[4], blocks[5]);
+            }
+            foreach (var (from, to) in new[] { (0, 1), (0, 3), (1, 4), (1, 2), (2, 4), (3, 4) }) MachineFunction.AddEdge(blocks[from], blocks[to]);
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x1c0, CodeRegion.Managed, default), Blocks = [.. blocks] };
+            function.Renumber();
+            var next = 900;
+            PathConstantElements.Run(function, new CallMemoryEffects(c => new(c, [], null), ContractChecks.GuardFacts(RuleCheckModel.Build(false)).Abi, settled: true), () => T(next++));
+            check.Equal(0, Cpp2CS.Machine.Ssa.SsaCheck.Verify(function, Dominators.Compute(function)).Count, "换掉之后仍然先定义后使用");
+            return function.Blocks.SelectMany(b => b.Statements).OfType<Define>().Single(d => d.Target == T(4)).Value switch
+            {
+                Const constant => [constant.Value],
+                Use use => [.. blocks[4].Statements.OfType<Phi>().Single(p => p.Target == use.Variable).Sources.Select(v => ((Const)function.Blocks.SelectMany(b => b.Statements).OfType<Define>().Single(d => d.Target == v).Value).Value)],
+                _ => [],
+            };
+        }
+        check.True(Top() is [0x14], "只有一个离开目标：空栈那条路径读到的内容未定义，栈顶就是它");
+        check.True(Top(second: 0x20) is [0x14, 0, 0x20], "两个离开目标：按路径合流");
+        check.True(Top(stored: true) is [0x14], "栈深留在帧槽里");
+        check.True(Top(second: 0x20, stored: true) is [0x14, 0, 0x20], "栈深留在帧槽里，两个离开目标");
+        check.True(Top(saved: true, guard: 0) is [0x14] && Top(saved: true, guard: 0, stored: true) is [0x14], "判过栈不空：空栈那条路径走不到读取，下面是什么都无关");
+        check.True(Top(saved: true) is [] && Top(saved: true, guard: 2) is [], "反例：没有判过栈不空，读到的可能是下面保存的寄存器");
+        check.True(Top(body: new Store(0x104, new FrameAddress(array), Expr.C(0x30, 32))) is [], "反例：合流之后又写了这个元素");
+        check.True(Top(body: new Store(0x104, new FrameAddress(array - 8), Expr.C(0x30, 32))) is [0x14], "合流之后写的是别处");
+        check.True(Top(pushed: new Use(T(1), 32)) is [], "反例：写入的不是常量");
+        check.True(Top(before: new Store(0x44, pointer, new FrameAddress(array))) is [], "反例：数组的地址存到了别处");
     }
 }
