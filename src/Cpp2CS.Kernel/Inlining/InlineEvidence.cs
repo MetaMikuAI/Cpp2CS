@@ -61,7 +61,7 @@ internal sealed class InlineEvidence(ManagedTypes types, MethodRef caller, Func<
     /// 没有时内联的是别的方法（如嵌套的包装类型直接读字段的那一个），写成这个调用会多出一次。
     /// </summary>
     public DefinitionRef? Initializes(MethodRef method) =>
-        method.Method is { IsStatic: false, Owner.IsValueType: true } && ClassInitialization.TriggersOnCall(method, caller, types.Model.Il2CppVersion) ? method.DeclaringType as DefinitionRef : null;
+        method.Method is { IsStatic: false, Owner.IsValueType: true } && ClassInitialization.TriggersOnCall(method, caller, types.Model.MetadataVersion) ? method.DeclaringType as DefinitionRef : null;
 
     /// <summary>
     /// 在 (block, index) 写成对 method 的调用时，它触发的类初始化原来就在这里：不触发，或到这里已经初始化，或接着的第一个有副作用的操作自己触发。
@@ -70,7 +70,7 @@ internal sealed class InlineEvidence(ManagedTypes types, MethodRef caller, Func<
     {
         if (Initializes(method) is not { } owner) return true;
         var already = facts.At(block, index).Initialized;
-        return already.Contains(owner) || program.InitializesFirst(block, index, owner, already, types.Model.Il2CppVersion);
+        return already.Contains(owner) || program.InitializesFirst(block, index, owner, already, types.Model.MetadataVersion);
     }
 
     /// <summary>

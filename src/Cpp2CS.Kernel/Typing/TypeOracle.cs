@@ -298,7 +298,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         // 直接调用内部调用的实现体，是所在类型的方法展开之后留下的：展开时静态构造已经不触发了，写成对它的调用却会触发。
         if (call.Resolved is null && call.Target is Const { Value: var body } && facts.InternalCallImplementationsAt(body).Contains(chosen.Method)
             && !facts.EntriesAt(body).Any(e => e.Method?.Method == chosen.Method)
-            && shape.Signature is { } direct && ClassInitialization.TriggersOnCall(chosen, method, types.Model.Il2CppVersion) && !HasClassInitEvidence(call, chosen, direct, values.Arguments(call)))
+            && shape.Signature is { } direct && ClassInitialization.TriggersOnCall(chosen, method, types.Model.MetadataVersion) && !HasClassInitEvidence(call, chosen, direct, values.Arguments(call)))
             return new(null, "内部调用所在类型的静态构造没有触发过");
         return new(BindPlaceholders(chosen, arguments), "调用现场与入口候选一致");
     }

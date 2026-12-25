@@ -28,11 +28,6 @@ public sealed class Il2CppFormat
     public string Versions { get; }
     public int MetadataVersion => Offset("Header.version");
 
-    /// <summary>
-    /// 生成代码一侧的版本。元数据文件头的 29 和 31 都横跨 2021 与 2022 两代生成器，用注册表里有没有分开的未解析调用表区分：没有的写作 29，有的从 29.1 起。
-    /// </summary>
-    public double GeneratorVersion => Has("CodeUnresolvedInstance") ? Math.Max(29.1, MetadataVersion) : Math.Min(29, MetadataVersion);
-
     public bool Has(string name) => cells.ContainsKey(name);
 
     /// <summary>字段的偏移或数值；这个版本没有这一项时为 -1。</summary>

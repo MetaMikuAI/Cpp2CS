@@ -389,12 +389,6 @@ public sealed class ProgramModel
     public TargetAbi TargetAbi => Image.Format == BinaryFormat.Pe64 ? TargetAbi.Msvc : TargetAbi.Itanium;
     public TargetDataLayout DataLayout => TargetDataLayout.For(Image);
     public required double MetadataVersion { get; init; }
-    /// <summary>
-    /// 按注册表布局判定的 il2cpp 版本，决定运行时布局与生成器的写法。它可以与元数据文件头不同：
-    /// 早期的 2022 版文件头仍是 29，较晚的 2021.3 版文件头是 31。没有另外给出时取文件头。
-    /// </summary>
-    public double Il2CppVersion { get => il2CppVersion ?? MetadataVersion; init => il2CppVersion = value; }
-    private readonly double? il2CppVersion;
     public required IReadOnlyList<AssemblyDef> Assemblies { get; init; }
     public required IReadOnlyList<TypeDef> Types { get; init; }
     public required IReadOnlyList<MethodDef> Methods { get; init; }

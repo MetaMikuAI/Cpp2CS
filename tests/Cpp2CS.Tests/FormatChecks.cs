@@ -24,12 +24,8 @@ internal static class FormatChecks
                 $"文件头版本 {group.Key} 的各种格式元数据部分相同");
 
         static Il2CppFormat? Of(string version) => Il2CppFormats.ForUnity(UnityVersion.Parse(version));
-        foreach (var (version, metadata, generator) in new[]
-            { ("2020.2.0f1", 27, 27.0), ("2021.1.29f1", 27, 27), ("2021.3.39f1", 29, 29), ("2021.3.45f2", 31, 29), ("2022.1.12f1", 29, 29.1), ("2022.3.62f2", 31, 31), ("6000.0.59f2", 31, 31), ("6000.4.5f1", 39, 39) })
-        {
+        foreach (var (version, metadata) in new[] { ("2020.2.0f1", 27), ("2021.1.29f1", 27), ("2021.3.39f1", 29), ("2021.3.45f2", 31), ("2022.1.12f1", 29), ("2022.3.62f2", 31), ("6000.0.59f2", 31), ("6000.4.5f1", 39) })
             check.Equal(metadata, Of(version)?.MetadataVersion ?? 0, $"{version} 的文件头版本");
-            check.Equal(generator, Of(version)?.GeneratorVersion ?? 0, $"{version} 的生成代码版本");
-        }
         check.True(Of("2019.4.40f1") is null && Of("6000.5.0f1") is null, "范围以外的版本没有格式");
         check.True(ReferenceEquals(Of("2022.3.33f1"), Of("2022.3.62f2")) && !ReferenceEquals(Of("2022.3.32f1"), Of("2022.3.33f1")), "同一次版本内按补丁号分段");
         var unity6 = RuntimeLayoutTable.Get("6000.0.59f2", TargetAbi.Itanium);

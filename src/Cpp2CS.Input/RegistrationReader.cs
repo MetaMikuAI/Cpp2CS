@@ -132,7 +132,6 @@ namespace Cpp2CS.Input
             {
                 CodeRegistration = code,
                 MetadataRegistration = meta,
-                Il2CppVersion = format.GeneratorVersion,
                 Entries = entries,
                 ByAddress = entries.GroupBy(e => e.Address).ToDictionary(g => g.Key, g => g.ToArray()),
                 Rgctx = rgctx,

@@ -353,16 +353,16 @@ internal static class ClassInitializationChecks
             (new Call(0x10, CallKind.Direct, Expr.C(0, 64)) { Op = new RuntimeOp(OpKind.Box, valueInit) }, null));
         Check("值类型实例方法触发类初始化吸收", true, valueInit, caller,
             (ManagedCall(0x10, new MethodRef(fixture.ValueInstanceMethod, [], [])), new MethodRef(fixture.ValueInstanceMethod, [], [])));
-        // 2021.3 的生成器不在值类型实例方法的调用之前插检查，静态方法照旧。按 il2cpp 版本区分，不看元数据文件头。
-        foreach (var (metadata, il2Cpp, instance) in new[] { (29.0, 29.0, false), (29.0, 29.1, true), (31.0, 29.0, false), (31.0, 31.0, true) })
+        // 元数据 31 以前的生成器不在值类型实例方法的调用之前插检查，静态方法照旧。
+        foreach (var (metadata, instance) in new[] { (27.0, false), (29.0, false), (31.0, true), (39.0, true) })
         {
-            var versioned = Build(metadata, il2Cpp);
+            var versioned = Build(metadata);
             foreach (var (name, expected, callee) in new[] { ("值类型实例方法", instance, versioned.ValueInstanceMethod), ("引用类型静态方法", true, versioned.RefStaticMethod) })
             {
                 var call = ManagedCall(0x10, new MethodRef(callee, [], []));
                 var function = new MachineFunction { Entry = 0, Range = new(0, 0x200, CodeRegion.Managed, default), Blocks = [new Block(0) { Statements = [call, new Return(0x100)] }] };
                 check.Equal(expected, Effects(versioned, new MethodRef(versioned.OtherMethod, [], []), function, new(ReferenceEqualityComparer.Instance) { [call] = new MethodRef(callee, [], []) })
-                    .Initializes(function.Blocks[0], 0, new DefinitionRef(callee.Owner, [])), $"文件头 {metadata}，il2cpp {il2Cpp}：{name}是否触发类初始化");
+                    .Initializes(function.Blocks[0], 0, new DefinitionRef(callee.Owner, [])), $"元数据 {metadata}：{name}是否触发类初始化");
             }
         }
         var derivedCtor = new MethodRef(fixture.DerivedCtor, [], []);
@@ -433,7 +433,7 @@ internal static class ClassInitializationChecks
         return new EffectAnalysis(values, oracle, caller, [], function.Blocks);
     }
 
-    private static Fixture Build(double metadataVersion = 31, double? il2CppVersion = null)
+    private static Fixture Build(double metadataVersion = 31)
     {
         var image = MinimalImage();
         var types = new List<TypeDef>();
@@ -533,7 +533,7 @@ internal static class ClassInitializationChecks
         };
         var model = new ProgramModel
         {
-            Image = image, MetadataVersion = metadataVersion, Il2CppVersion = il2CppVersion ?? metadataVersion, Assemblies = [mscorlib, tests], Types = types, Methods = methods,
+            Image = image, MetadataVersion = metadataVersion, Assemblies = [mscorlib, tests], Types = types, Methods = methods,
             Fields = fields, RuntimeTypes = [], MethodSpecs = [], FieldRefs = [], StringLiterals = [],
             Code = new Dictionary<ulong, IReadOnlyList<CodeOwner>>(),
         };

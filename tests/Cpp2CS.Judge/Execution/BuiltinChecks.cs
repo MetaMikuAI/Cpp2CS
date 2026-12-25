@@ -837,7 +837,7 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
             if (argument == 0 || !type.Equals(new CilSide(world).TypeOf(argument)) || !world.Uninitialized(type)) continue;
             cold++;
             checks.True(Call(world, Types.Object, argument).Events.All(e => !e.Text.StartsWith("cctor", StringComparison.Ordinal)), $"种子 {seed}：装箱的值经虚分派调用，不触发类初始化");
-            checks.Equal(ClassInitialization.TriggersOnCall(new MethodRef(sample, [], []), vehicle, facts.Model.Il2CppVersion),
+            checks.Equal(ClassInitialization.TriggersOnCall(new MethodRef(sample, [], []), vehicle, facts.Model.MetadataVersion),
                 Call(world, type, argument + RuntimeLayout.ObjectHeaderSize).Events.Any(e => e.Text.StartsWith("cctor", StringComparison.Ordinal)), $"种子 {seed}：直接调用值类型的实现，照规则触发");
         }
         checks.True(cold > 0, "有装着还没初始化的值类型的输入");

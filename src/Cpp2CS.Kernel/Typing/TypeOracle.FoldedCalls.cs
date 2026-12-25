@@ -352,7 +352,7 @@ public sealed partial class TypeOracle
                 if (!CheckConstructorEligibility(call, named, signature, inputs, out var proofOnly))
                     hiddenBinding = new CallBinding(null, "隐藏 MethodInfo 指名的目标与对象构造状态不符");
                 else if (named.Method.IsReferenceConstructor && (!CheckCandidateArguments(call, named, signature, inputs)
-                    || ClassInitialization.TriggersOnCall(named, method, types.Model.Il2CppVersion) && !HasClassInitEvidence(call, named, signature, inputs)))
+                    || ClassInitialization.TriggersOnCall(named, method, types.Model.MetadataVersion) && !HasClassInitEvidence(call, named, signature, inputs)))
                     hiddenBinding = new CallBinding(null, "隐藏 MethodInfo 指名的构造与调用现场不符");
                 else if (shape.FormsDiffer && !CheckCandidateArguments(call, named, signature, inputs))
                     hiddenBinding = new CallBinding(null, "隐藏 MethodInfo 指名的方法与实参类型不符");
@@ -1053,7 +1053,7 @@ public sealed partial class TypeOracle
         bool Settled(TypeRef declaring) => addressed is not null && (PlaceOf(addressed, declaring) is { } place ? TypeRefs.SameInstantiation(place, declaring)
             : SymTable.Resolve(addressed) is LocalSym slot && types.Size(declaring) is > 0 and var size && WholeContent(call, slot, size) is { } content && TypeRefs.SameInstantiation(content, declaring));
         var onValue = target.Method is { IsStatic: false, Owner.IsValueType: true, Name: not ".ctor" };
-        if (ClassInitialization.TriggersOnCall(target, method, types.Model.Il2CppVersion) && !(onValue && Settled(target.DeclaringType)) && !HasClassInitEvidence(call, target, candSig, inputs))
+        if (ClassInitialization.TriggersOnCall(target, method, types.Model.MetadataVersion) && !(onValue && Settled(target.DeclaringType)) && !HasClassInitEvidence(call, target, candSig, inputs))
         {
             if (!onValue || receiverType is null || !TypeRefs.SameInstantiation(receiverType, target.DeclaringType)) { rejection = "缺少类初始化依据"; return false; }
             unsettled = true;
@@ -1915,7 +1915,7 @@ public sealed partial class TypeOracle
                 && TypeRefs.SameInstantiation(rawType, owner))
                 return true;
             if (other.Resolved is { } resolved
-                && ClassInitialization.TriggersOnCall(resolved, method, types.Model.Il2CppVersion)
+                && ClassInitialization.TriggersOnCall(resolved, method, types.Model.MetadataVersion)
                 && TypeRefs.SameInstantiation(resolved.DeclaringType, owner))
                 return true;
         }
