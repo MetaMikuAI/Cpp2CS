@@ -13,7 +13,8 @@ internal static class ChecksPass
             if (state.removed.Contains(head) || head.Statements.LastOrDefault() is not Branch branch)
                 continue;
             var normal = head.NormalSuccessors.ToArray();
-            if (normal.Length != 2 || normal[0] == normal[1])
+            // 抛异常之前核对栈保护值：条件不是抛不抛，两边都不返回。留给栈保护归一处理。
+            if (normal.Length != 2 || normal[0] == normal[1] || normal.Any(state.FailsStackGuard))
                 continue;
             for (var side = 0; side < 2; side++)
             {
@@ -45,4 +46,9 @@ internal static class ChecksPass
 
         return changed;
     }
+
+    /// <summary>块只报告栈保护值被改写，随后终止进程。</summary>
+    private static bool FailsStackGuard(this IdiomState state, Block block) => block.Statements.OfType<Call>().FirstOrDefault() is { } call
+        && (call.Op is { Kind: OpKind.Import, Operand: string known } ? known : state.owner.HelperOf(call) is { Kind: HelperKind.Import, Detail: { } named } ? named : null) is { } import
+        && state.facts.Machine.StackGuard.IsFailureImport(import);
 }
