@@ -70,8 +70,8 @@ internal abstract partial class Side
             for (var i = 0; i < bytes.Length; i++)
                 if (World.Observable(address + (ulong)i)) writes.Add((address + (ulong)i, bytes[i]));
         }
-        SilentWrite(klass + RuntimeLayout.ClassCctorStarted);
-        SilentWrite(klass + RuntimeLayout.ClassCctorFinishedOrNoCctor);
+        SilentWrite(klass + World.Index.Offsets.ClassCctorStarted);
+        SilentWrite(klass + World.Index.Offsets.ClassCctorFinished);
         return ($"cctor {type}", writes);
     }
 

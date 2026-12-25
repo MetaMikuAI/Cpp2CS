@@ -203,8 +203,8 @@ internal abstract partial class Side(World world)
         if (!World.Uninitialized(type) || !initialized.Add(type)) return;
         var klass = World.Klass(type);
         Event($"cctor {type}");
-        WriteValue(klass + RuntimeLayout.ClassCctorStarted, 1, 4);
-        WriteValue(klass + RuntimeLayout.ClassCctorFinishedOrNoCctor, 1, 4);
+        WriteValue(klass + World.Index.Offsets.ClassCctorStarted, 1, 4);
+        WriteValue(klass + World.Index.Offsets.ClassCctorFinished, 1, 4);
     }
 
     public void Return(string value)

@@ -202,8 +202,10 @@ internal sealed partial class NativeMachine : IDisposable
         platform.Write(World.StackBase, emptyStack);
         platform.InitializeThread();
         world.Active = side;
+        defaultsReady = false;
         try
         {
+            PrepareDefaultClasses(function);
             platform.ResetEntryState(World.Sentinel);
             var locations = StructAbi.Arguments(signature);
             if (locations.Length != arguments.Count) throw new InvalidOperationException("实参个数与 ABI 不符");
@@ -235,6 +237,32 @@ internal sealed partial class NativeMachine : IDisposable
         finally
         {
             world.Active = null;
+        }
+    }
+
+    private void Enter(CodeFunction body)
+    {
+        entered.Add(body);
+        PrepareDefaultClasses(body);
+    }
+
+    private bool defaultsReady;
+
+    /// <summary>运行时启动时就填好的核心类表：执行到引用它的代码之前按同样的内容填好。</summary>
+    private void PrepareDefaultClasses(CodeFunction body)
+    {
+        if (defaultsReady || facts.DefaultClasses.Slots is not { Count: > 0 } slots) return;
+        // 表的开头是核心库的映像，几项之后才是第一个类；生成代码拿的可能是表的起点。
+        var (low, high) = (slots.Keys.Min() - 0x40, slots.Keys.Max());
+        var refers = false;
+        foreach (var reference in facts.Scan.Of(facts.Code.EntryIndex(body.Start)))
+            refers |= reference.Target >= low && reference.Target <= high || reference.LoadedPointer(facts.Model.Image) is { } pointee && pointee >= low && pointee <= high;
+        if (!refers) return;
+        defaultsReady = true;
+        foreach (var (slot, type) in slots)
+        {
+            SaveImage(slot, 8);
+            platform.Write(slot, StructAbi.Bytes(side.World.Klass(type), 8));
         }
     }
 
@@ -325,7 +353,7 @@ internal sealed partial class NativeMachine : IDisposable
                 if (facts.Code.At(address) is not { } intrinsic || intrinsic.Start != address)
                     throw new Unsupported($"内建入口 0x{address:x} 缺少函数区间");
                 if (enters) CheckIntrinsicInstance(registered);
-                entered.Add(intrinsic);
+                Enter(intrinsic);
                 platform.EnterHelperFrame();
                 lastBlockEndedWithIndirectJump = platform.EndsWithIndirectJump(address, size);
                 return;
@@ -368,7 +396,7 @@ internal sealed partial class NativeMachine : IDisposable
             else if (facts.Code.At(address) is { } forwarder && forwarder.Start == address
                 && side.World.Index.MethodsAt(address).ToArray() is [_, ..] invokes && invokes.All(DelegateModel.IsInvoke))
             {
-                entered.Add(forwarder);
+                Enter(forwarder);
                 platform.EnterHelperFrame();
                 lastBlockEndedWithIndirectJump = platform.EndsWithIndirectJump(address, size);
                 return;

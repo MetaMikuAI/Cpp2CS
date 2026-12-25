@@ -355,7 +355,7 @@ internal static class ExecutionUnit
             var side = new CilSide(world);
             world.Active = side;
             var info = world.MethodInfo(sample.Method);
-            var slot = info + RuntimeLayout.MethodRgctxData;
+            var slot = info + index.Offsets.MethodRgctxData;
             checks.Equal(seed == 0, side.Read64(slot) != 0, "只预填热态");
             checks.True(!world.TryInitMethodRgctx(info + 1), "拒绝非 MethodInfo 地址");
             checks.True(!world.TryInitMethodRgctx(world.MethodInfo(sample.Method with { MethodArguments = [] })), "拒绝没有方法实参的定义");
@@ -367,7 +367,7 @@ internal static class ExecutionUnit
 
             var again = new World(index, seed, new Hints([], []), null);
             var (method, rgctx) = (again.MethodInfo(sample.Method), 0UL);
-            ulong Published() => BitConverter.ToUInt64(again.RuntimeBytes[(int)(method + RuntimeLayout.MethodRgctxData - World.RuntimeBase)..]);
+            ulong Published() => BitConverter.ToUInt64(again.RuntimeBytes[(int)(method + index.Offsets.MethodRgctxData - World.RuntimeBase)..]);
             var hot = Published();
             checks.True(again.InitMethodRgctx(method) && (rgctx = Published()) != 0, "执行中初始化");
             again.ForgetInitializedRgctx();

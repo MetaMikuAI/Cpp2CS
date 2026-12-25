@@ -27,14 +27,14 @@ internal static class EagerClassConstruction
             throw new InvalidDataException("eager 模块名未终结");
         }
         var registration = facts.Registrations.CodeRegistration;
-        var (moduleCountOffset, modulesOffset) = facts.Registrations.Il2CppVersion >= 29.1 ? (120UL, 128UL) : (104UL, 112UL);
-        var moduleCount = image.ReadU32(registration + moduleCountOffset);
-        var modules = Pointer(registration + modulesOffset);
+        var offsets = RuntimeLayout.Of(facts);
+        var moduleCount = image.ReadU32(registration + offsets.CodeModuleCount);
+        var modules = Pointer(registration + offsets.CodeModuleCount + 8);
         var result = new HashSet<TypeDef>();
         for (var i = 0; i < moduleCount; i++)
         {
             var module = Pointer(modules + (ulong)i * 8);
-            var table = Pointer(module + 112);
+            var table = Pointer(module + offsets.ModuleEagerTypes);
             if (table == 0) continue;
             var name = Name(Pointer(module));
             for (var k = 0; k <= facts.Model.Types.Count; k++)

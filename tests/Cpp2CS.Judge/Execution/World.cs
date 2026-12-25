@@ -29,6 +29,9 @@ internal sealed class WorldIndex
     private readonly Dictionary<DefinitionRef, bool> buildable = new();
     private readonly Dictionary<DefinitionRef, (int RefFields, int TotalFields, int InstanceSize)> complexity = new();
 
+    /// <summary>这个文件的 Unity 版本对应的运行时结构偏移。</summary>
+    public VersionOffsets Offsets { get; }
+
     public WorldIndex(ProgramFacts facts, ManagedTypes types, IReadOnlySet<TypeDef>? initializedTypes = null)
     {
         Facts = facts;
@@ -37,6 +40,7 @@ internal sealed class WorldIndex
             ? barrier.Method : null;
         Abi = facts.Base.Abi;
         StructAbi = new StructAbi(this);
+        Offsets = RuntimeLayout.Of(facts);
         EagerTypes = initializedTypes ?? EagerClassConstruction.Read(facts);
         void Add(ulong address, MethodRef method)
         {
@@ -608,11 +612,12 @@ internal sealed partial class World
             && !Index.EagerTypes.Contains(withCctor.Definition)
             && (overrides?.ForceUninitializedClasses == true || Rng($"cctor:{type}").Next(3) == 0);
         if (pending) uninitialized.Add(type);
-        Put32(klass + RuntimeLayout.ClassCctorStarted, pending ? 0u : 1);
-        Put32(klass + RuntimeLayout.ClassCctorFinishedOrNoCctor, pending ? 0u : 1);
+        var rl = Index.Offsets;
+        Put32(klass + rl.ClassCctorStarted, pending ? 0u : 1);
+        Put32(klass + rl.ClassCctorFinished, pending ? 0u : 1);
 
-        var rl = RuntimeLayout.ForVersion(Index.Facts.Registrations.Il2CppVersion);
         var hierarchy = new List<TypeRef>();
+        var flags = rl.Bits.SizeReady | rl.Bits.VtableReady;
         if (type is ArrayRef array)
         {
             var element = Klass(array.Element);
@@ -662,12 +667,12 @@ internal sealed partial class World
             if (d.Arguments.Count > 0 && Index.Facts.Registrations.Rgctx.TryGetValue((d.Definition.Assembly, d.Definition.Token), out var classRgctx))
                 Put64(klass + RuntimeLayout.ClassRgctxData, RgctxArray(classRgctx, t => t.Substitute(d.Arguments, [])));
             hierarchy.AddRange(Hierarchy(d));
-            byte flags1 = 0x03;
-            if (d.Definition.IsEnum) flags1 |= 0x04;
-            if (layout.HasReferences) flags1 |= 0x20;
-            Put8(klass + rl.ClassBitflags1, flags1);
+            flags |= rl.Bits.Initialized;
+            if (d.Definition.IsEnum) flags |= rl.Bits.Enum;
+            if (layout.HasReferences) flags |= rl.Bits.HasReferences;
+            if (d.Definition.Methods.Any(m => m.Name == ".cctor")) flags |= rl.Bits.HasCctor;
         }
-        Put8(klass + rl.ClassBitflags2, 0x21);
+        Put16(klass + rl.ClassBitflags1, (ushort)flags);
         Put16(klass + rl.ClassVtableCount, (ushort)vtable.Count);
         var chain = Reserve(hierarchy.Count * 8, 8);
         for (var i = 0; i < hierarchy.Count; i++) Put64(chain + (ulong)(i * 8), hierarchy[i].Equals(type) ? klass : Klass(hierarchy[i]));
@@ -708,20 +713,21 @@ internal sealed partial class World
     public ulong MethodInfo(MethodRef method)
     {
         if (methodInfos.TryGetValue(method, out var info)) return info;
-        info = Reserve(RuntimeLayout.MethodInfoSize, 8);
+        var rl = Index.Offsets;
+        info = Reserve(rl.MethodInfoSize, 8);
         methodInfos.Add(method, info);
         methodInfoOwners.Add(info, method);
         var code = Index.CodeAddress(method);
         Put64(info + RuntimeLayout.MethodPointer, code);
-        Put64(info + RuntimeLayout.MethodVirtualPointer, code);
-        Put64(info + RuntimeLayout.MethodName, CString(method.Method.Name));
+        if (rl.HasVirtualMethodPointer) Put64(info + RuntimeLayout.MethodVirtualPointer, code);
+        Put64(info + rl.MethodName, CString(method.Method.Name));
         // 调用方几乎不读 MethodInfo 的内容；声明类型合成不了（如未实例化的泛型定义）时 klass 留 0
-        try { Put64(info + RuntimeLayout.MethodKlass, Klass(method.DeclaringType)); }
+        try { Put64(info + rl.MethodKlass, Klass(method.DeclaringType)); }
         catch (Unsupported) { }
-        Put32(info + RuntimeLayout.MethodToken, method.Method.Token);
-        Put16(info + RuntimeLayout.MethodFlags, (ushort)method.Method.Attributes);
-        Put16(info + RuntimeLayout.MethodSlot, (ushort)method.Method.Slot);
-        Put8(info + RuntimeLayout.MethodParametersCount, (byte)method.Method.Parameters.Count);
+        Put32(info + rl.MethodToken, method.Method.Token);
+        Put16(info + rl.MethodFlags, (ushort)method.Method.Attributes);
+        Put16(info + rl.MethodSlot, (ushort)method.Method.Slot);
+        Put8(info + rl.MethodParametersCount, (byte)method.Method.Parameters.Count);
         // 热态发布已登记的表。冷态保留空指针，使原生调用方实际执行慢臂。
         if ((seed & 1) == 0 && method.MethodArguments.Count > 0) TryInitMethodRgctx(info);
         return info;
@@ -739,7 +745,7 @@ internal sealed partial class World
     /// <summary>执行中初始化方法的 RGCTX；再执行一次时得到同一张表。</summary>
     public bool InitMethodRgctx(ulong info)
     {
-        var slot = info + RuntimeLayout.MethodRgctxData;
+        var slot = info + Index.Offsets.MethodRgctxData;
         if (initializedRgctx.TryGetValue(slot, out var known)) { Put64(slot, known); return true; }
         var cold = MethodOfInfo(info) is not null && BinaryPrimitives.ReadUInt64LittleEndian(runtime.AsSpan((int)(slot - RuntimeBase))) == 0;
         if (!TryInitMethodRgctx(info)) return false;
@@ -752,7 +758,7 @@ internal sealed partial class World
         if (MethodOfInfo(info) is not { MethodArguments.Count: > 0 } method
             || !Index.Facts.Registrations.Rgctx.TryGetValue((method.Method.Owner.Assembly, method.Method.Token), out var entries))
             return false;
-        var slot = info + RuntimeLayout.MethodRgctxData;
+        var slot = info + Index.Offsets.MethodRgctxData;
         if (BinaryPrimitives.ReadUInt64LittleEndian(runtime.AsSpan((int)(slot - RuntimeBase))) == 0)
         {
             // 先合成各槽再发布。Put64 同步到当前执行侧，元数据簿记不进入写入日志。

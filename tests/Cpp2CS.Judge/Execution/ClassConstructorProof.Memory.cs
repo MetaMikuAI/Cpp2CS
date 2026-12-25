@@ -101,7 +101,7 @@ internal sealed partial class ClassConstructorProof
         if (size == 8 && slots.ContainsKey(address)) return true;
         if (size == 8 && (WorldState.TypeOfKlass(address - RuntimeLayout.ClassStaticFields) is DefinitionRef
             || WorldState.TypeOfKlass(address - RuntimeLayout.ClassElementClass) is ArrayRef)) return true;
-        if (size == 4 && WorldState.TypeOfKlass(address - RuntimeLayout.ClassCctorFinishedOrNoCctor) is { } type)
+        if (size == 4 && WorldState.TypeOfKlass(address - index.Offsets.ClassCctorFinished) is { } type)
         {
             if (!type.Equals(owner) && WorldState.Uninitialized(type))
                 coldCheck ??= type;

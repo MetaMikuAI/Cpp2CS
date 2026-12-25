@@ -97,7 +97,7 @@ internal sealed partial class ClassConstructorProof : IDisposable
         var info = world.MethodInfo(method);
         cpu.Write(World.RuntimeBase, world.RuntimeBytes);
         world.Active = side;
-        var layout = RuntimeLayout.ForVersion(Facts.Registrations.Il2CppVersion);
+        var layout = index.Offsets;
         statics = (side.Read64(klass + RuntimeLayout.ClassStaticFields), side.ReadValue(klass + layout.ClassStaticFieldsSize, 4));
         cpu.Write(World.StackBase, emptyStack);
         cpu.InitializeThread();

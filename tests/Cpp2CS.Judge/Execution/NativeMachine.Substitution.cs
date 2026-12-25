@@ -51,7 +51,7 @@ internal sealed partial class NativeMachine
             if (Substituted(body.Start)) return;
         }
         else side.Helpers.Add(body.Start);
-        entered.Add(body);
+        Enter(body);
         platform.EnterHelperFrame();
         lastBlockEndedWithIndirectJump = platform.EndsWithIndirectJump(body.Start, size);
     }
