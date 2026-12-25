@@ -494,6 +494,8 @@ public sealed class SemanticHelperProvider : IHelperIdentityProvider, IHelperDir
         {
             if (exportChains.TryGetValue(hop, out var exp))
             {
+                // 途中换掉实参的函数是另一个操作：取默认类再转到 il2cpp_object_new 的函数不是“按实参创建对象”。
+                if (!KeepsArguments(chain, hop, exp.Prototype?.ParameterCount ?? 1)) break;
                 var proto = exp.Prototype;
                 if (exp.Kind == HelperKind.NewArrayFull && address != map.Image.Exports.GetValueOrDefault(exp.Export))
                     proto = InferArrayNewFullPrototype(address, exp.Prototype);
@@ -1505,6 +1507,8 @@ public sealed class SemanticHelperProvider : IHelperIdentityProvider, IHelperDir
             var rVal = UnwrapDefines(ret.Value, ldefs, 8);
             if (rVal is not Load { Width: 64, Address: var outerAddr }) return false;
             if (!TrySplitScaled8(UnwrapDefines(outerAddr, ldefs, 8), ldefs, out var outerBase, out var lowIdx)) return false;
+            // 较早的运行时只有一级：线程对象里的一张表，按整个编号取。
+            if (ArgIndex(StripIntWrap(UnwrapDefines(lowIdx, ldefs, 8))) == 0 && ReachedFrom(outerBase, tlsVar)) continue;
             if (!IsLowWord16OfArg0(lowIdx, ldefs)) return false;
             if (UnwrapDefines(outerBase, ldefs, 8) is not Load { Width: 64, Address: var innerAddr }) return false;
             if (!TrySplitScaled8(UnwrapDefines(innerAddr, ldefs, 8), ldefs, out var innerBase, out var highIdx)) return false;
@@ -1513,6 +1517,14 @@ public sealed class SemanticHelperProvider : IHelperIdentityProvider, IHelperDir
         }
         lookupTarget = resolvedLookup;
         return true;
+
+        // 从线程局部存储的值出发，只经过固定偏移的读取。
+        bool ReachedFrom(Expr value, Variable origin) => UnwrapDefines(value, ldefs, 8) switch
+        {
+            Use use => use.Variable == origin,
+            Load { Width: 64 } load => ReachedFrom(UnwrapDefines(load.Address, ldefs, 8) is Binary { Op: BinOp.Add, Left: var inner, Right: Const } ? inner : load.Address, origin),
+            _ => false,
+        };
     }
 
     private ulong ResolveThreadStaticLookup(ulong start)
@@ -1716,7 +1728,24 @@ public sealed class SemanticHelperProvider : IHelperIdentityProvider, IHelperDir
         return callee.Value;
     }
 
-    private int[]? ThinForwardArgs(ulong address, ulong expectedCallee)
+    /// <summary>从链首到 hop 的每一步都把前 count 个实参原样传下去；形状太复杂、看不出怎么传的不算换掉。</summary>
+    private bool KeepsArguments(ulong[] chain, ulong hop, int count)
+    {
+        for (var i = 0; i + 1 < chain.Length && chain[i] != hop; i++)
+            if (ThinCall(chain[i], chain[i + 1]) is var (function, call))
+            {
+                // 换宽度不算换掉：长度按 32 位传进来，扩展之后传下去。
+                var definitions = CollectDefines(function);
+                for (var k = 0; k < Math.Min(count, call.Arguments.Length); k++)
+                    if (ArgIndex(StripIntWrapAndDefines(call.Arguments[k], definitions)) != k) return false;
+            }
+        return true;
+    }
+
+    private int[]? ThinForwardArgs(ulong address, ulong expectedCallee) => ThinCall(address, expectedCallee)?.Call.Arguments.Select(a => ArgIndex(a) ?? -1).ToArray();
+
+    /// <summary>除了调用 expectedCallee 之外没有别的效果的函数，以及那次调用。</summary>
+    private (MachineFunction Function, Call Call)? ThinCall(ulong address, ulong expectedCallee)
     {
         if (Lift(address) is not { } fn || fn.Blocks.Count > 8 || HasBackEdge(fn)) return null;
         if (AnyStatementMatches(fn, s => s is Fence or Branch or OrderedAccess or IndirectJump or Trap)) return null;
@@ -1725,8 +1754,7 @@ public sealed class SemanticHelperProvider : IHelperIdentityProvider, IHelperDir
         var calls = AllCalls(fn).Where(c => !IsLandingPadCall(fn, c)).ToArray();
         if (calls.Length != 1 || calls[0] is not { Kind: CallKind.Direct or CallKind.Tail, Target: Const target } call)
             return null;
-        if (target.Value != expectedCallee) return null;
-        return call.Arguments.Select(a => ArgIndex(a) ?? -1).ToArray();
+        return target.Value == expectedCallee ? (fn, call) : null;
     }
 
     private List<ulong> CollectClosure(ulong address, int maxDepth = ClosureDepth)

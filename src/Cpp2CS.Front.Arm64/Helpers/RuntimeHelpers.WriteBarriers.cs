@@ -135,7 +135,7 @@ public sealed partial class RuntimeHelpers
             }
             else if (A64.IsBl(word))
             {
-                if (marked is not null || !OutlinedAtomicOr(A64.Imm26Target(word, pc), wordAt) || !registers.TryGetValue(1, out var at) || !registers.TryGetValue(0, out var value)) return null;
+                if (marked is not null || OutlinedAtomic(A64.Imm26Target(word, pc), wordAt) != AtomicOperation.Or || !registers.TryGetValue(1, out var at) || !registers.TryGetValue(0, out var value)) return null;
                 marked = (at, value);
                 registers.Clear();
                 pc += 4;
@@ -164,23 +164,5 @@ public sealed partial class RuntimeHelpers
         return null;
 
         static bool OnStack(Expr address) => ExprMap.Walk(address).OfType<Read>().ToArray() is [{ Storage: { Bank: Bank.Gpr, Index: stackPointer } }];
-    }
-
-    /// <summary>编译器运行库的外置原子或（x0 或进 [x1]）：按处理器能力选单条指令或独占访问的循环，两条路做同一件事。</summary>
-    private static bool OutlinedAtomicOr(ulong entry, Func<ulong, uint?> wordAt)
-    {
-        var w = Enumerable.Range(0, 12).Select(i => wordAt(entry + (uint)i * 4) ?? 0).ToArray();
-        if (w[0] == 0xD503245F) w = w[1..]; // bti c
-        return A64.IsAdrp(w[0]) && A64.Rd(w[0]) == 16
-            && (w[1] & 0xFFC003FF) == 0x39400210 // ldrb w16, [x16, 处理器能力]
-            && w[2] == 0x34000070 // cbz w16, 独占访问的循环
-            && (w[3] & 0xFF3FFFFF) == 0xF8203020 // ldset x0, x0, [x1]
-            && w[4] == 0xD65F03C0
-            && w[5] == 0xAA0003F0 // mov x16, x0
-            && (w[6] & 0xFFFF7FFF) == 0xC85F7C20 // ldxr x0, [x1]
-            && w[7] == 0xAA100011 // orr x17, x0, x16
-            && (w[8] & 0xFFFF7FFF) == 0xC80F7C31 // stxr w15, x17, [x1]
-            && w[9] == 0x35FFFFAF // cbnz w15, 重试
-            && (w[10] == 0xD65F03C0 || w[10] == 0xD5033BBF);
     }
 }

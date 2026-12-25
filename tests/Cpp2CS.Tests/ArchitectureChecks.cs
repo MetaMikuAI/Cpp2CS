@@ -107,6 +107,7 @@ internal static class ArchitectureChecks
         Barriers(checks, types);
         UnchangedBarriers(checks, facts);
         CardMarkingBarriers(checks);
+        OutlinedExchanges(checks);
         CheckedByteArrays(checks, facts);
         ArrayElementTypes(checks, facts, types);
         PhiLoadWidths(checks, facts);
@@ -1024,6 +1025,19 @@ internal static class ArchitectureChecks
             MachineFunction.AddEdge(test, failure);
             MachineFunction.AddEdge(test, normal);
             check.Equal(variant == "paired", StackGuardNormalizer.Run(function, facts.RuntimeLayout, facts.Machine.StackGuard), $"栈保护配对 {variant}");
+        }
+        // 抛异常之前先核对保护值：不合成条件抛出，留给栈保护归一。
+        var thrower = facts.Helpers.Helpers.Values.First(h => h is { Kind: HelperKind.Throw, Detail: not null });
+        foreach (var import in new[] { "__stack_chk_fail", "abort" })
+        {
+            var (test, raise, other) = (new Block(0), new Block(4), new Block(8));
+            test.Statements = [new Branch(0, new Compare(Cond.Ne, new Read(Storage.Gpr(8), 64), new Read(Storage.Gpr(9), 64)), 8, 4)];
+            raise.Statements = [new Call(4, CallKind.Direct, Expr.C(thrower.Address, 64))];
+            other.Statements = [new Call(8, CallKind.Direct, Expr.C(0, 64)) { Op = new(OpKind.Import, import) }];
+            var function = new MachineFunction { Entry = 0, Range = new(0, 12, CodeRegion.Managed, default), Blocks = [test, raise, other] };
+            MachineFunction.AddEdge(test, other);
+            MachineFunction.AddEdge(test, raise);
+            check.Equal(import == "abort", new IdiomState(new IdiomRewriter(facts), function).Checks(), $"另一侧是 {import} 的条件抛出");
         }
         // 帧里有缓冲区时，保存保护值和线程指针的槽都没有提升成变量。
         foreach (var variant in new[] { "unpromoted", "slot-rewritten", "slot-overlapped", "slot-read-elsewhere" })
@@ -2889,6 +2903,35 @@ internal static class ArchitectureChecks
         check.True(!Marks(With(outlined, 20, 0xf8200020)), "外置的原子加不是置位"); // ldadd x0, x0, [x1]
         check.True(!Marks(With(outlined, 3, 0xf9000001)), "保存返回地址的位置上写了对象引用"); // str x1, [x0]
         check.True(!Marks(With(outlined, 2, 0x340000a8)), "开关为 0 时跳到函数中间"); // cbz w8, 置位之前
+    }
+
+    /// <summary>引用的原子交换与比较交换，原子操作在运行库的函数里。</summary>
+    private static void OutlinedExchanges(Assertions check)
+    {
+        const ulong start = 0x1000, barrier = 0x2000;
+        static uint Bl(ulong from, ulong to) => 0x94000000u | (uint)((long)(to - from) / 4) & 0x03FFFFFF;
+        uint[] atomicCompare = [0xd503245f, 0x9000a570, 0x394c4210, 0x34000070, 0xc8e0fc41, 0xd65f03c0, 0xaa0003f0, 0xc85ffc40, 0xeb10001f, 0x54000061, 0xc811fc41, 0x35ffff91, 0xd65f03c0];
+        uint[] atomicSwap = [0xd503245f, 0x9000a570, 0x394c4210, 0x34000070, 0xf8e08020, 0xd65f03c0, 0xaa0003f0, 0xc85ffc20, 0xc811fc30, 0x35ffffd1, 0xd65f03c0];
+        // 比较交换：保存位置与期望值；调用；cmp、csel 得到旧值；通知；返回。
+        uint[] compare = [0xf81e0ffe, 0xa9014ff4, 0xaa0003f4, 0xaa0203f3, 0xaa0203e0, 0xaa1403e2, Bl(start + 24, start + 64), 0xeb13001f, 0xd5033bbf, 0x9a800273, 0xaa1403e0,
+            Bl(start + 44, barrier), 0xaa1303e0, 0xa9414ff4, 0xf84207fe, 0xd65f03c0];
+        // 交换：mov x19, x0; mov x0, x1; mov x1, x19; bl; mov x20, x0; mov x0, x19; bl 屏障; mov x0, x20
+        uint[] swap = [0xf81e0ffe, 0xa9014ff4, 0xaa0003f3, 0xaa0103e0, 0xaa1303e1, Bl(start + 20, start + 64), 0xaa0003f4, 0xaa1303e0, Bl(start + 32, barrier), 0xaa1403e0, 0xa9414ff4, 0xf84207fe, 0xd65f03c0, 0, 0, 0];
+        HelperKind Kind(uint[] body, uint[] atomic, ulong wall = barrier)
+        {
+            uint[] words = [.. body, .. atomic];
+            return RuntimeHelpers.OutlinedReferenceExchange(start, pc => pc >= start && (pc - start) / 4 is var i && i < (ulong)words.Length ? words[i] : null, target => target == wall);
+        }
+        uint[] With(uint[] words, int at, uint word) { var changed = words.ToArray(); changed[at] = word; return changed; }
+        check.Equal(HelperKind.CompareExchangeReference, Kind(compare, atomicCompare), "外置的引用比较交换");
+        check.Equal(HelperKind.ExchangeReference, Kind(swap, atomicSwap), "外置的引用交换");
+        check.Equal(HelperKind.Unknown, Kind(compare, atomicSwap), "比较交换的实参配交换");
+        check.Equal(HelperKind.Unknown, Kind(compare, atomicCompare, 0x3000), "第二次调用不是写屏障");
+        check.Equal(HelperKind.Unknown, Kind(With(compare, 12, 0xaa1403e0), atomicCompare), "返回的不是旧值"); // mov x0, x20
+        check.Equal(HelperKind.Unknown, Kind(With(compare, 10, 0xaa1303e0), atomicCompare), "屏障通知的不是交换的位置"); // mov x0, x19
+        check.Equal(HelperKind.Unknown, Kind(With(compare, 4, 0xaa0103e0), atomicCompare), "期望值与新值对调"); // mov x0, x1
+        check.Equal(HelperKind.Unknown, Kind(With(compare, 8, 0xf9000001), atomicCompare), "中间多写了一处内存"); // str x1, [x0]
+        check.Equal(HelperKind.Unknown, Kind(compare, With(atomicCompare, 9, 0x54000060)), "独占访问的循环在不等时继续写入"); // b.eq
     }
 
     private static void CheckedByteArrays(Assertions check, ProgramFacts facts)

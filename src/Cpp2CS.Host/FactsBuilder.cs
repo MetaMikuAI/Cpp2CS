@@ -57,7 +57,7 @@ namespace Cpp2CS.Input
                 usages = Step("usages", () => UsageSlots.Build(model, armMap, armScan));
                 usages.Check(checks, registrations);
                 runtimeLayout = Step("class-layout", () => SelectLayout(checks, ClassLayoutEvidence.Collect(armMap, armScan, usages, armMachine), builder.Formats, model.TargetAbi, options?.UnityVersion));
-                helpers = Step("helpers", () => IdentifyArm64Helpers(armMap, armScan, registrations, usages, checks, runtimeLayout));
+                helpers = Step("helpers", () => IdentifyArm64Helpers(armMachine, armMap, armScan, registrations, usages, checks, runtimeLayout));
                 internalCalls = Step("internal-calls", () => InternalCallImplementations.Build(model, armMap, armScan, helpers, registrations, armMachine));
                 pinvokeCaches = Step("pinvoke-caches", () => PInvokeCacheSlots.Build(model, armMap, armScan));
                 Step("checks.exceptions", () => { ExceptionFacts.Check(checks, armMap, armScan, helpers); return 0; });
@@ -192,25 +192,28 @@ namespace Cpp2CS.Input
         }
 
         /// <summary>托管代码调用的、没有托管所有者的目标：运行时 helper、PLT 导入，以及 il2cpp 节中生成的无元数据函数。</summary>
-        private static IHelperDirectory IdentifyArm64Helpers(ICodeMap map, ICodeScan scan, Registrations registrations, UsageSlots usages, FactChecks checks, RuntimeStructLayout runtimeLayout)
+        private static IHelperDirectory IdentifyArm64Helpers(IMachine machine, ICodeMap map, ICodeScan scan, Registrations registrations, UsageSlots usages, FactChecks checks, RuntimeStructLayout runtimeLayout)
         {
             var targets = CollectHelperTargets(map, scan, registrations);
             RuntimeHelpers fingerprint;
             SymbolHelperProvider? symbols = null;
             IHelperDirectory helpers;
+            // 指纹逐条比对指令，换了编译器或版本就可能对不上；对不上的再按与架构无关的语义规则认。
+            var semantic = new SemanticHelperProvider(machine, map, scan, runtimeLayout, usages.SlotAddressBeforeCall);
             if (map.Image.SymbolsSource is null)
             {
-                fingerprint = RuntimeHelpers.Identify(map, scan, targets, usages.SlotAddressBeforeCall, runtimeLayout);
-                helpers = fingerprint;
+                fingerprint = new RuntimeHelpers(map, scan, runtimeLayout, usages.SlotAddressBeforeCall);
+                helpers = HelperDirectory.Merge(targets, fingerprint, semantic);
             }
             else
             {
                 fingerprint = new RuntimeHelpers(map, scan, runtimeLayout, usages.SlotAddressBeforeCall);
                 symbols = new SymbolHelperProvider(map, SymbolHelperProvider.ElfAbiSymbols, scan, registrations.ByAddress.ContainsKey);
-                helpers = HelperDirectory.Merge(targets, symbols, fingerprint);
+                helpers = HelperDirectory.Merge(targets, symbols, fingerprint, semantic);
             }
             RecordHelperChecks(map, checks, helpers);
             fingerprint.Freeze();
+            semantic.Freeze();
             symbols?.Freeze();
             return helpers;
         }

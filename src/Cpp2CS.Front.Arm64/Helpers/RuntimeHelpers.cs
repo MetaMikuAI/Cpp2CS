@@ -274,6 +274,8 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
             var barrierCall, 0xaa1303e0, 0xa8c14ffe, 0xd65f03c0]
             && A64.IsBl(barrierCall) && calls is [var writeBarrier] && KindAt(writeBarrier) == HelperKind.WriteBarrier)
             return (HelperKind.CompareExchangeReference, null, "ldaxr/stlxr 比较交换重试；dmb ish；GC 写屏障；返回旧引用");
+        if (OutlinedReferenceExchange(body, map.Word, target => KindAt(target) == HelperKind.WriteBarrier) is var exchange and not HelperKind.Unknown)
+            return (exchange, null, "对首参指向的位置做一次外置原子操作；GC 写屏障；返回旧引用");
         // ARM64 引用交换（il2cpp-codegen.h InterlockedExchangeImplRef）：独占读旧值、写新值重试、完整屏障、GC 写屏障，返回旧引用。
         if (words is [0xa9bf4ffe, 0xc85ffc13, 0xc808fc01, 0x35ffffc8, 0xd5033bbf,
             var exchangeBarrierCall, 0xaa1303e0, 0xa8c14ffe, 0xd65f03c0]

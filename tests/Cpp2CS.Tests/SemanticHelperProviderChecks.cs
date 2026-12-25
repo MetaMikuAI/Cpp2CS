@@ -380,7 +380,8 @@ internal static class SemanticHelperProviderChecks
         // ThreadStaticData 正例：0x3000 读 [arg0 + ClassThreadStaticFieldsOffset] 后尾调 0x3010（pthread_getspecific + 高低 16 位两级加载）
         // ThreadStaticData 反例1：0x3020 尾调写非栈内存的 0x3030
         // ThreadStaticData 反例2：0x3040 读错偏移（ClassThreadStaticFieldsOffset - 4）
-        // ThreadStaticData 反例3：0x3050 尾调未拆分高低 16 位的 0x3060（v29 形态）
+        // ThreadStaticData 正例：0x3050 尾调只有一级表、按整个编号取的 0x3060（2021.3 及以前）
+        // ThreadStaticData 反例3：0x30b0 尾调的 0x30c0 取的不是自己那个编号
         // ThreadStaticData 反例4：0x3070 尾调修改第一个实参的跳板 0x3080 -> 0x3010
         // InitMethodRgctx 正例：0x3100 调 0x3110 并返回 arg0；0x3110 判 [arg0 + MethodRgctxData] == 0 且读 [arg0 + MethodGenericMethod]
         // InitMethodRgctx 正例2（多块包装）：0x3170 含 5 个块仍调用 0x3110 并返回 arg0
@@ -438,6 +439,19 @@ internal static class SemanticHelperProviderChecks
                 new Assign(0x3068, Storage.Temp(1), new Load(new Binary(BinOp.Add, new Read(ret, 64), Expr.C(0x10, 64), 64), 64)),
                 new Assign(0x306a, ret, new Load(new Binary(BinOp.Add, new Read(Storage.Temp(1), 64), new Binary(BinOp.Shl, new Read(Storage.Temp(0), 64), Expr.C(3, 64), 64), 64), 64)),
                 new Return(0x306c),
+            ],
+            [0x30b0] =
+            [
+                new Assign(0x30b0, arg0, new Load(new Binary(BinOp.Add, new Read(arg0, 64), Expr.C((ulong)layout.ClassThreadStaticFieldsOffset, 64), 64), 32)),
+                new Call(0x30b4, CallKind.Tail, Expr.C(0x30c0, 64)),
+            ],
+            [0x30c0] =
+            [
+                new Assign(0x30c0, Storage.Temp(0), new Ir.Convert(ConvKind.SignExtend, new Binary(BinOp.Add, new Read(arg0, 32), Expr.C(1, 32), 32), 64)),
+                new Call(0x30c4, CallKind.Direct, Expr.C(0x31f0, 64)),
+                new Assign(0x30c8, Storage.Temp(1), new Load(new Binary(BinOp.Add, new Read(ret, 64), Expr.C(0x10, 64), 64), 64)),
+                new Assign(0x30ca, ret, new Load(new Binary(BinOp.Add, new Read(Storage.Temp(1), 64), new Binary(BinOp.Shl, new Read(Storage.Temp(0), 64), Expr.C(3, 64), 64), 64), 64)),
+                new Return(0x30cc),
             ],
             [0x3070] =
             [
@@ -535,7 +549,7 @@ internal static class SemanticHelperProviderChecks
         var map = new StubCodeMap(image,
             new CodeFunction(0x31f0, 0x31f4, CodeRegion.Plt, BoundaryEvidence.EhFrame) { Import = "pthread_getspecific" },
             Fn(0x3000, 0x3008), Fn(0x3010, 0x3020), Fn(0x3020, 0x3028), Fn(0x3030, 0x3040),
-            Fn(0x3040, 0x3048), Fn(0x3050, 0x3058), Fn(0x3060, 0x3070),
+            Fn(0x3040, 0x3048), Fn(0x3050, 0x3058), Fn(0x3060, 0x3070), Fn(0x30b0, 0x30b8), Fn(0x30c0, 0x30d0),
             Fn(0x3070, 0x3078), Fn(0x3080, 0x3088), Fn(0x3090, 0x30a0),
             new CodeFunction(0x3100, 0x310c, CodeRegion.Runtime, BoundaryEvidence.EhFrame),
             Fn(0x3110, 0x3120),
@@ -552,7 +566,7 @@ internal static class SemanticHelperProviderChecks
             new EmptyScan(map),
             new Dictionary<ulong, int>
             {
-                [0x3000] = 5, [0x3020] = 1, [0x3040] = 1, [0x3050] = 1, [0x3070] = 1, [0x3090] = 1,
+                [0x3000] = 5, [0x3020] = 1, [0x3040] = 1, [0x3050] = 1, [0x30b0] = 1, [0x3070] = 1, [0x3090] = 1,
                 [0x3100] = 5, [0x3120] = 1, [0x3140] = 1, [0x3150] = 1, [0x3170] = 1,
             },
             new Dictionary<ulong, int>(),
@@ -564,8 +578,10 @@ internal static class SemanticHelperProviderChecks
             "反例：查询函数写非栈内存时不识别为 ThreadStaticData");
         check.True(provider.At(0x3040) is { Kind: HelperKind.Unknown },
             "反例：读取错偏移时不识别为 ThreadStaticData");
-        check.True(provider.At(0x3050) is { Kind: HelperKind.Unknown },
-            "反例：未按高低 16 位拆分索引（v29 形态）时不识别为 ThreadStaticData");
+        check.True(provider.At(0x3050) is { Kind: HelperKind.ThreadStaticData },
+            "正例：线程对象里只有一级表、按整个编号取的较早写法");
+        check.True(provider.At(0x30b0) is { Kind: HelperKind.Unknown },
+            "反例：取的不是类里记的那个编号时不识别为 ThreadStaticData");
         check.True(provider.At(0x3070) is { Kind: HelperKind.Unknown },
             "反例：中间尾跳板修改第一个实参时不识别为 ThreadStaticData");
         check.True(provider.At(0x3090) is { Kind: HelperKind.ThreadStaticData },
