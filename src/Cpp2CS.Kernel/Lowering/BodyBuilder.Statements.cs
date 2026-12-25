@@ -62,6 +62,7 @@ internal sealed partial class BodyBuilder
                     && effects.Absorbed(block, index + 1, receiver, null)) omissibleReads.Add(assignment);
             }
         }
+        if (shared.Count > 0) Share(statement, operands, block, index, output);
         switch (statement)
         {
             case Define or Phi or Nop or Assign:

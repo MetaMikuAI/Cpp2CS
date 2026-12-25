@@ -17,7 +17,20 @@ public abstract class Sym(int width)
     /// <summary>不含切片与拼接的 IL 值。</summary>
     public virtual bool IsAtom => true;
 
-    public abstract override string ToString();
+    /// <summary>一次最多写出多少个节点。</summary>
+    internal const int Printed = 1000;
+    [ThreadStatic] private static int printing;
+
+    /// <summary>给人看的写法，用在洞的原因和诊断里。值是共用节点的图，写成文字用到几次就写几次，太长时余下的写成省略号。</summary>
+    public sealed override string ToString()
+    {
+        if (printing > 0) return ++printing > Printed ? "…" : Text();
+        printing = 1;
+        try { return Text(); }
+        finally { printing = 0; }
+    }
+
+    protected abstract string Text();
 }
 
 /// <summary>IL 参数整体；Index -1 为 this。结构体参数的宽度是整个值的位数。</summary>
@@ -26,7 +39,7 @@ public sealed class ArgSym(int index, int width) : Sym(width)
     public int Index { get; } = index;
     public override bool Equals(object? obj) => obj is ArgSym o && o.Index == Index && o.Width == Width;
     public override int GetHashCode() => HashCode.Combine(1, Index, Width);
-    public override string ToString() => Index < 0 ? "this" : $"arg{Index}";
+    protected override string Text() => Index < 0 ? "this" : $"arg{Index}";
 }
 
 /// <summary>不超过 64 位的常量；更宽的常量是常量片的拼接。</summary>
@@ -36,7 +49,7 @@ public sealed class ConstSym(ulong value, int width) : Sym(width)
     public long Signed => Width >= 64 ? unchecked((long)Value) : (long)(Value << (64 - Width)) >> (64 - Width);
     public override bool Equals(object? obj) => obj is ConstSym o && o.Value == Value && o.Width == Width;
     public override int GetHashCode() => HashCode.Combine(2, Value, Width);
-    public override string ToString() => Width == 1 ? (Value != 0 ? "true" : "false") : $"0x{Value:x}:{Width}";
+    protected override string Text() => Width == 1 ? (Value != 0 ? "true" : "false") : $"0x{Value:x}:{Width}";
 }
 
 /// <summary>没有定义的位：填充、未初始化的栈内容、ABI 不保证的高位。下降时不能作为值使用。</summary>
@@ -44,7 +57,7 @@ public sealed class UndefSym(int width) : Sym(width)
 {
     public override bool Equals(object? obj) => obj is UndefSym o && o.Width == Width;
     public override int GetHashCode() => HashCode.Combine(3, Width);
-    public override string ToString() => $"undef:{Width}";
+    protected override string Text() => $"undef:{Width}";
 }
 
 /// <summary>模型表达不了的值，带原因；下降时成为洞。</summary>
@@ -54,7 +67,7 @@ public sealed class UnknownSym(string reason, int width, UnknownKind kind) : Sym
     public UnknownKind Kind { get; } = kind;
     public override bool Equals(object? obj) => obj is UnknownSym o && o.Reason == Reason && o.Width == Width && o.Kind == Kind;
     public override int GetHashCode() => HashCode.Combine(4, Reason, Width, Kind);
-    public override string ToString() => $"unknown<{Reason}>";
+    protected override string Text() => $"unknown<{Reason}>";
 }
 
 /// <summary>元数据实体（类、方法、字段、字符串、静态字段块等），来自 L2 的 <see cref="Symbol"/>。</summary>
@@ -63,7 +76,7 @@ public sealed class EntitySym(Symbol symbol) : Sym(64)
     public Symbol Symbol { get; } = symbol;
     public override bool Equals(object? obj) => obj is EntitySym o && o.Symbol.Equals(Symbol);
     public override int GetHashCode() => HashCode.Combine(5, Symbol);
-    public override string ToString() => Symbol.ToString();
+    protected override string Text() => Symbol.ToString();
 }
 
 /// <summary>方法私有内存中的地址：栈帧、结果缓冲区或实参副本内的字节偏移。</summary>
@@ -73,7 +86,7 @@ public sealed class LocalSym(LocalSpace space, long offset) : Sym(64)
     public long Offset { get; } = offset;
     public override bool Equals(object? obj) => obj is LocalSym o && o.Space == Space && o.Offset == Offset;
     public override int GetHashCode() => HashCode.Combine(6, Space, Offset);
-    public override string ToString() => Offset < 0 ? $"&{Space}-{-Offset:x}" : $"&{Space}+{Offset:x}";
+    protected override string Text() => Offset < 0 ? $"&{Space}-{-Offset:x}" : $"&{Space}+{Offset:x}";
 }
 
 /// <summary>调用或运行时操作的结果。Index 0 是 IL 返回值整体；签名未知时按结果寄存器的序号区分。</summary>
@@ -81,7 +94,7 @@ public sealed class ResultSym(Call site, int index, int width) : Sym(width)
 {
     public Call Site { get; } = site;
     public int Index { get; } = index;
-    public override string ToString() => Index == 0 ? $"ret@{Site.Address:x}" : $"ret{Index}@{Site.Address:x}";
+    protected override string Text() => Index == 0 ? $"ret@{Site.Address:x}" : $"ret{Index}@{Site.Address:x}";
 }
 
 /// <summary>调用经指针实参写入的值：<see cref="Argument"/> 为机器签名中的值序号（含结果缓冲区）。</summary>
@@ -89,7 +102,7 @@ public sealed class OutSym(Call site, int argument, int width) : Sym(width)
 {
     public Call Site { get; } = site;
     public int Argument { get; } = argument;
-    public override string ToString() => $"out{(Argument == MachineSignature.ReturnIndex ? "ret" : Argument.ToString())}@{Site.Address:x}";
+    protected override string Text() => $"out{(Argument == MachineSignature.ReturnIndex ? "ret" : Argument.ToString())}@{Site.Address:x}";
 }
 
 /// <summary>某程序点对内存的一次读取。Site 是读取所在语句，Ordinal 区分同一语句中的多次读取。</summary>
@@ -98,7 +111,7 @@ public sealed class ReadSym(Stmt site, int ordinal, Sym address, int width) : Sy
     public Stmt Site { get; } = site;
     public int Ordinal { get; } = ordinal;
     public Sym Address { get; } = address;
-    public override string ToString() => $"[{Address}]:{Width}@{Site.Address:x}";
+    protected override string Text() => $"[{Address}]:{Width}@{Site.Address:x}";
 }
 
 /// <summary>Base 的 [Low, Low+Width) 位。Base 是原子。</summary>
@@ -109,7 +122,7 @@ public sealed class SliceSym(Sym @base, int low, int width) : Sym(width)
     public override bool IsAtom => false;
     public override bool Equals(object? obj) => obj is SliceSym o && ReferenceEquals(o.Base, Base) && o.Low == Low && o.Width == Width;
     public override int GetHashCode() => HashCode.Combine(7, Base.Id, Low, Width);
-    public override string ToString() => $"{Base}[{Low}:{Width}]";
+    protected override string Text() => $"{Base}[{Low}:{Width}]";
 }
 
 /// <summary>低位在前的拼接。各部分不是拼接，至少两个。</summary>
@@ -125,7 +138,7 @@ public sealed class ConcatSym(Sym[] parts) : Sym(parts.Sum(p => p.Width))
         foreach (var part in Parts) hash.Add(part.Id);
         return hash.ToHashCode();
     }
-    public override string ToString() => $"{{{string.Join(" | ", Parts.Select(p => p.ToString()))}}}";
+    protected override string Text() => $"{{{string.Join(" | ", Parts.Select(p => p.ToString()))}}}";
 }
 
 public enum OperatorKind : byte { Binary, Unary, Compare, Convert, Select, And, Or, Not, Intrinsic }
@@ -168,7 +181,7 @@ public sealed class OpSym(Operator op, Sym[] args, int width) : Sym(width)
         foreach (var arg in Args) hash.Add(arg.Id);
         return hash.ToHashCode();
     }
-    public override string ToString() => $"{Op}({string.Join(", ", Args.Select(a => a.ToString()))})";
+    protected override string Text() => $"{Op}({string.Join(", ", Args.Select(a => a.ToString()))})";
 }
 
 /// <summary>
@@ -183,5 +196,5 @@ public sealed class PhiSym(Block block, object origin, int width) : Sym(width)
     public Sym?[] Sources { get; } = new Sym?[block.Predecessors.Count];
     public (PhiSym Whole, int Low)? Projection { get; init; }
     public Sym? Forward { get; internal set; }
-    public override string ToString() => Projection is { } p ? $"φ{p.Whole.Id}[{p.Low}:{Width}]" : $"φ{Id}";
+    protected override string Text() => Projection is { } p ? $"φ{p.Whole.Id}[{p.Low}:{Width}]" : $"φ{Id}";
 }

@@ -107,9 +107,21 @@ public sealed partial class SymTable
 
     public static bool IsZero(Sym sym) => Resolve(sym) is ConstSym { Value: 0 };
 
+    /// <summary>正在进行的一次切片里已经切过的节点：共用的操作数只切一次。φ 的来源填入之后同样的片可能不同，所以不留到下一次。</summary>
+    private Dictionary<(Sym, int, int), Sym>? slicing;
+
     public Sym Slice(Sym sym, int low, int width)
     {
         sym = Resolve(sym);
+        if (sym is not OpSym || low == 0 && width == sym.Width) return SliceOnce(sym, low, width);
+        var outermost = slicing is null;
+        slicing ??= [];
+        try { return slicing.TryGetValue((sym, low, width), out var known) ? known : slicing[(sym, low, width)] = SliceOnce(sym, low, width); }
+        finally { if (outermost) slicing = null; }
+    }
+
+    private Sym SliceOnce(Sym sym, int low, int width)
+    {
         if (low < 0 || width <= 0 || low + width > sym.Width) throw new ArgumentOutOfRangeException(nameof(low), $"{sym}[{low}:{width}]");
         if (low == 0 && width == sym.Width) return sym;
         switch (sym)
@@ -144,17 +156,17 @@ public sealed partial class SymTable
                 return Convert(ConvKind.SignExtend, Slice(convert.Args[0], low, convert.Args[0].Width - low), width);
             case OpSym { Op: { Kind: OperatorKind.Binary } op } binary when op.Binary is BinOp.And or BinOp.Or or BinOp.Xor
                 || low == 0 && op.Binary is BinOp.Add or BinOp.Sub or BinOp.Mul:
-                return Binary(op.Binary, Slice(binary.Args[0], low, width), Slice(binary.Args[1], low, width), width);
+                return Piece(binary, low, Binary(op.Binary, Slice(binary.Args[0], low, width), Slice(binary.Args[1], low, width), width));
             // 一个加数的低 low 位全为零（减法时是减数）：低位不产生进位或借位，高段只由两侧的高段决定。
             case OpSym { Op: { Kind: OperatorKind.Binary } op } carryless when low > 0 && op.Binary is BinOp.Add or BinOp.Sub
                 && (LowZeros(carryless.Args[1]) >= low || op.Binary == BinOp.Add && LowZeros(carryless.Args[0]) >= low):
-                return Binary(op.Binary, Slice(carryless.Args[0], low, width), Slice(carryless.Args[1], low, width), width);
+                return Piece(carryless, low, Binary(op.Binary, Slice(carryless.Args[0], low, width), Slice(carryless.Args[1], low, width), width));
             // 乘 2 的幂等于左移：低位为零，其上是乘数的低段；不在最低位开始的片按这个拼接取。
             case OpSym { Op: { Kind: OperatorKind.Binary } op, Args: [var factor, ConstSym { Value: not 0 } power] } product when low > 0 && op.Binary == BinOp.Mul
                 && System.Numerics.BitOperations.IsPow2(power.Value) && System.Numerics.BitOperations.TrailingZeroCount(power.Value) is var shift && shift < product.Width:
                 return Slice(Concat(Const(0, shift), Slice(factor, 0, product.Width - shift)), low, width);
             case OpSym { Op: { Kind: OperatorKind.Unary } op } unary when op.Unary == UnOp.Not || low == 0 && op.Unary == UnOp.Neg:
-                return Unary(op.Unary, Slice(unary.Args[0], low, width), width);
+                return Piece(unary, low, Unary(op.Unary, Slice(unary.Args[0], low, width), width));
             case PhiSym phi when ProjectPhi(phi, low, width) is { } projected:
                 return projected;
             // 选择逐位取一侧：片取两侧的同一段。只用于两侧都是常量的选择（按位打包的结构体由几个这样的选择按位或成），切片后仍是常量。
@@ -162,6 +174,74 @@ public sealed partial class SymTable
                 return Select(condition, Slice(whenTrue, low, width), Slice(whenFalse, low, width), width);
         }
         return Intern(new SliceSym(sym, low, width));
+    }
+
+    /// <summary>
+    /// 拼接只是把同一个运算的各段换了次序（循环移位、字节反转）时，返回那个运算和各段的起始位；高位补的零不算。
+    /// 运算的片分配到了操作数上，各段看起来是几个更窄的运算；不认回来，同一个运算就要按每种宽度各算一遍，一轮接一轮时成倍增长。
+    /// </summary>
+    public (OpSym Whole, int[] Lows)? Rearranged(ConcatSym concat)
+    {
+        var count = concat.Parts.Length;
+        while (count > 0 && Resolve(concat.Parts[count - 1]) is ConstSym { Value: 0 } or UndefSym) count--;
+        if (count < 2) return null;
+        var parts = concat.Parts.Take(count).Select(Resolve).ToArray();
+        foreach (var (whole, _) in Origins(parts[0]))
+        {
+            if (parts.Sum(p => p.Width) != whole.Width) continue;
+            var lows = parts.Select(p => Origins(p).Where(o => ReferenceEquals(o.Whole, whole)).Select(o => o.Low).DefaultIfEmpty(-1).First()).ToArray();
+            var at = 0;
+            if (parts.Zip(lows).OrderBy(p => p.Second).All(p => p.Second == at && (at += p.First.Width) > 0)) return (whole, lows);
+        }
+        return null;
+    }
+
+    /// <summary>窄运算是哪个 32 或 64 位运算的哪一段；它自己就是机器码里的运算时没有。</summary>
+    public (OpSym Whole, int Low)? Origin(Sym piece)
+    {
+        if (piece is not OpSym) return null;
+        foreach (var origin in Origins(piece)) if (origin.Whole.Width is 32 or 64) return origin;
+        return null;
+    }
+
+    /// <summary>那个运算自己用到了这一片时不算：互相指认就成了环。</summary>
+    private IEnumerable<(OpSym Whole, int Low)> Origins(Sym piece) => piece is SliceSym { Base: OpSym whole } slice ? [(whole, slice.Low)]
+        : origins.TryGetValue(piece, out var known) ? known.Where(o => !Uses(o.Whole, piece)) : [];
+
+    /// <summary>运算的片分配到操作数上时，记下它是哪个运算的哪一段；从片里再取的片也属于最初的运算。求值有好几遍，最近的在最前。</summary>
+    private Sym Piece(OpSym whole, int low, Sym piece)
+    {
+        if (piece is not OpSym) return piece;
+        if (!origins.TryGetValue(piece, out var known)) origins[piece] = known = [];
+        if (origins.TryGetValue(whole, out var outer) && outer.Find(o => o.Whole.Width is 32 or 64) is { Whole: { } first, Low: var at }) Belongs(first, at + low);
+        Belongs(whole, low);
+        return piece;
+
+        void Belongs(OpSym owner, int bit)
+        {
+            if (known.Count > 0 && known[0] == (owner, bit)) return;
+            if (!known.Remove((owner, bit)) && known.Count == Remembered) known.RemoveAt(Remembered - 1);
+            known.Insert(0, (owner, bit));
+        }
+    }
+
+    private const int Remembered = 8;
+    private readonly Dictionary<Sym, List<(OpSym Whole, int Low)>> origins = [];
+    private readonly Dictionary<(Sym, Sym), bool> uses = [];
+
+    /// <summary>在同一处求值的组成部分里有没有 <paramref name="piece"/>。组成部分总比用到它的先建，比它更早的不必再看。</summary>
+    private bool Uses(Sym value, Sym piece)
+    {
+        if (uses.TryGetValue((value, piece), out var known)) return known;
+        var seen = new HashSet<Sym>(ReferenceEqualityComparer.Instance);
+        var pending = new Stack<Sym>([value]);
+        while (pending.TryPop(out var next))
+        {
+            if (ReferenceEquals(next, piece)) return uses[(value, piece)] = true;
+            if (next.Id < piece.Id || !seen.Add(next)) continue;
+            foreach (var part in next switch { OpSym op => op.Args, ConcatSym concat => concat.Parts, SliceSym slice => [slice.Base], ReadSym read => [read.Address], _ => (IReadOnlyList<Sym>)[] }) pending.Push(Resolve(part));
+        }
+        return uses[(value, piece)] = false;
     }
 
     /// <summary>沿合流环存在完整片来源时投影 φ；先驻留投影身份，再连接来源，允许循环互相引用。</summary>

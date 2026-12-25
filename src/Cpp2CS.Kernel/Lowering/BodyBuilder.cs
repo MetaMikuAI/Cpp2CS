@@ -29,6 +29,9 @@ internal sealed partial class BodyBuilder
     /// <summary>经栈传进来的实参自己的槽，方法里取过它的地址，写成局部。</summary>
     private readonly Dictionary<int, LocalValue> stackArgumentLocals = [];
     private readonly HashSet<ReadSym> materialized = [];
+    private readonly IReadOnlySet<OpSym> shared;
+    /// <summary>落成局部的运算在哪些位置赋过值。</summary>
+    private readonly Dictionary<OpSym, List<(Block Block, int Index)>> computed = [];
     private readonly HashSet<PhiSym> phis = [];
     private readonly List<RecoveryHole> holes = [];
     private readonly List<Cpp2CS.Diagnostics.RuleTrace> unfolded = [];
@@ -38,6 +41,7 @@ internal sealed partial class BodyBuilder
     private readonly HashSet<Sym> absorbedChecks = [];
     /// <summary>原生代码做过元素类型检查的数组对象（IsInstArrayElement 的数组实参），写入时保留 stelem 的同一检查语义。</summary>
     private readonly HashSet<Sym> checkedArrays = [];
+    /// <summary>结果没有人读就可以不写的赋值。</summary>
     private readonly HashSet<ManagedStatement> omissibleReads = new(ReferenceEqualityComparer.Instance);
     /// <summary>清零序列的整体写入计划（<see cref="ZeroPlan"/>）与已经写出的位置。</summary>
     private readonly Dictionary<Store, List<(Location Place, long Start, long End, Store Emitter)>> zeroPlans = new(ReferenceEqualityComparer.Instance);
@@ -64,6 +68,7 @@ internal sealed partial class BodyBuilder
         values = analysis.Values;
         inlinedConstructions = new(analysis, oracle);
         materialized.UnionWith(uses.Materialized);
+        shared = uses.Shared;
     }
 
     public static LoweredBody Build(MethodAnalysis analysis, TypeOracle oracle, TypeUsePlan uses, InlineEvidence fields, InlineProof templates) =>

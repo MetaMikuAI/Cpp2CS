@@ -46,7 +46,9 @@ internal sealed partial class BodyBuilder
             return currentOutput is not null && currentBlock is { } at && oracle.NonNullAt(sym, at, currentIndex) ? unboxed
                 : new ChoiceValue(new ComparisonValue(Cond.Ne, held, new ConstantValue(0, typed, 64), types.Boolean), unboxed, new ComposedValue(parameter, []), parameter, Width(parameter));
         }
-        if (sym is not LocalSym && locals.TryGetValue(sym, out var known)) return Coerce(known, expected, address);
+        if (sym is not LocalSym && locals.TryGetValue(sym, out var known) && (sym is not OpSym || Computed(sym))) return Coerce(known, expected, address);
+        if (shared.Count > 0 && sym is OpSym narrow && (oracle.ModularArithmetic(narrow) ?? oracle.TypeOf(narrow)) is { } carrier && types.Kind(carrier) == TypeKind.Int && Cut(sym, carrier, address) is { } cut)
+            return Coerce(cut, expected, address);
         // 用作浮点值的位置和浮点运算的操作数一样，改写最高位就是取绝对值或相反数。
         if (expected is not null && types.Kind(expected) is TypeKind.Float or TypeKind.Double) sym = values.Syms.Floating(sym, Width(expected));
         switch (sym)
@@ -448,12 +450,17 @@ internal sealed partial class BodyBuilder
                     // 各段零扩展、移位、按位或；运算按目标位宽截断，目标范围之外及未定义的位不参与。
                     ManagedValue? result = null;
                     var at = 0;
-                    foreach (var part in parts)
+                    // 同一个运算的各段换了次序：都从那个运算取。
+                    var (origin, lows) = values.Syms.Rearranged(concat) ?? default;
+                    var (originType, originBits) = origin is null ? default : oracle.IntegerRepresentation(origin) ?? default;
+                    if (originBits is null) lows = null;
+                    foreach (var (index, part) in parts.Index())
                     {
                         var bit = at;
                         at += part.Width;
                         if (part is ConstSym { Value: 0 } or UndefSym || bit >= Width(expected)) continue;
-                        if (IntegerBits(part, expected, address) is not { } bits) return Hole(address, $"值 拼接段 {part} 作为 {expected}", expected);
+                        if ((lows is not null ? IntegerSlice(Coerce(View(origin!, originType, address), originBits!, address), lows[index], part.Width, expected, address)
+                            : IntegerBits(part, expected, address)) is not { } bits) return Hole(address, $"值 拼接段 {part} 作为 {expected}", expected);
                         if (bit > 0) bits = new BinaryValue(BinOp.Shl, bits, new ConstantValue((ulong)bit, types.Int32, 32), expected, Width(expected));
                         result = result is null ? bits : new BinaryValue(BinOp.Or, result, bits, expected, Width(expected));
                     }
@@ -676,6 +683,9 @@ internal sealed partial class BodyBuilder
         NewObjectValue { Transparent: true } created => created.Arguments.All(NoEffect),
         // 不检查溢出的算术、比较与转换不抛异常（ECMA-335 III.3）；除法和取余会抛 DivideByZero/Arithmetic。
         BinaryValue { Op: not (BinOp.SDiv or BinOp.UDiv or BinOp.SRem or BinOp.URem or BinOp.MulHighS or BinOp.MulHighU) } binary => NoEffect(binary.Left) && NoEffect(binary.Right),
+        // 除数是 0 和 -1 以外的常量时，除法和取余也不会抛出。
+        BinaryValue { Op: BinOp.SDiv or BinOp.UDiv or BinOp.SRem or BinOp.URem, Right: ConstantValue divisor } division
+            when (divisor.Bits & Expr.Mask(division.Width)) is not 0 and var bits && bits != Expr.Mask(division.Width) => NoEffect(division.Left),
         UnaryValue unary => NoEffect(unary.Operand),
         ConversionValue conversion => NoEffect(conversion.Operand),
         ComparisonValue comparison => NoEffect(comparison.Left) && NoEffect(comparison.Right),
@@ -692,6 +702,7 @@ internal sealed partial class BodyBuilder
     private ManagedValue? IntegerBits(Sym part, TypeRef target, ulong address)
     {
         part = SymTable.Resolve(part);
+        if (Cut(part, target, address) is { } cut) return cut;
         var targetWidth = Width(target);
         switch (part)
         {

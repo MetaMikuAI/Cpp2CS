@@ -5,7 +5,8 @@ using Cpp2CS.Recovery.Values;
 
 namespace Cpp2CS.Recovery.Typing;
 
-internal sealed record TypeUsePlan(TypeSolveState State, IReadOnlySet<ReadSym> Materialized);
+/// <param name="Shared">展开的次数太多、要在求值处落成局部的运算。</param>
+internal sealed record TypeUsePlan(TypeSolveState State, IReadOnlySet<ReadSym> Materialized, IReadOnlySet<OpSym> Shared);
 
 /// <summary>从 ABI、位置与值的用途收集约束和读取落点；不生成托管节点，也不调用下降器或构造模板。</summary>
 internal sealed class TypeUseAnalysis(MethodAnalysis analysis, TypeOracle oracle)
@@ -25,7 +26,7 @@ internal sealed class TypeUseAnalysis(MethodAnalysis analysis, TypeOracle oracle
             foreach (var statement in analysis.Function.Blocks.SelectMany(b => b.Statements)) Roots(statement);
             while (pending.TryDequeue(out var use)) Visit(use.Value, use.Type, use.User);
             var state = oracle.Solve();
-            if (state != TypeSolveState.Changed) return new(state, materialized.ToHashSet());
+            if (state != TypeSolveState.Changed) return new(state, materialized.ToHashSet(), SharedComputations.Plan(values, materialized));
         }
     }
 
@@ -230,6 +231,7 @@ internal sealed class TypeUseAnalysis(MethodAnalysis analysis, TypeOracle oracle
                 break;
             case ConcatSym concat:
                 if ((oracle.CompositeRead(concat) ?? oracle.OpenWholeRead(concat, expected)) is { } joined) { Use(joined, expected, user); break; }
+                if (values.Syms.Rearranged(concat) is var (rearranged, _)) { Use(rearranged, oracle.TypeOf(rearranged) ?? oracle.Unconstrained(rearranged.Width), user); break; }
                 foreach (var piece in concat.Parts)
                     Use(piece, oracle.TypeOf(piece) ?? oracle.Unconstrained(piece.Width) ?? expected, user);
                 break;
