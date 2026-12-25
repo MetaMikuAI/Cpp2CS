@@ -18,9 +18,11 @@ internal static partial class InlineRulesChecks
         Witness_OnlyWhenOthersFail(check);
         Witness_SlotsOfTheFunction(check);
         Witness_InstancesApart(check);
+        Witness_WrapperNamesTheTwin(check);
         Witness_TypesFit(check);
         Witness_StepLimit(check);
         Evidence_OnlyOutermost(check);
+        Witness_SharedContext(check);
         Factory_StartsStateMachine(check);
         Factory_StartedNearby(check);
         Factory_LocalTakesDeclaredType(check);
@@ -97,6 +99,32 @@ internal static partial class InlineRulesChecks
         var result = new InlineProof(f.Env.Types, Env.Ref(f.Caller), f.Summary, evidence).Run(f.Body, new Dictionary<Variable, PendingConstruction>(), 10);
         check.True(FoldedTo(result, f.Use), "内联见证：其他来源的候选已经证成时，结果不变");
         check.True(!f.Asked.Any(m => m.Equals(instance)), "内联见证：其他来源的候选已经证成时，不恢复只由槽见证的方法");
+    }
+
+    /// <summary>OnCompleted 与 UnsafeOnCompleted 的方法体相同：函数引用过的 Await&lt;T&gt; 调用后者，折回成后者；没有这个依据时取第一个。</summary>
+    private static void Witness_WrapperNamesTheTwin(Assertions check)
+    {
+        foreach (var known in new[] { false, true })
+        {
+            var f = new Lab();
+            var secret = f.Hidden(f.Pool, "Secret", f.E.Void, ("x", f.Object));
+            var (first, second) = (f.Method(f.Pool, "OnCompleted", f.E.Void, ("x", f.Object)), f.Method(f.Pool, "UnsafeOnCompleted", f.E.Void, ("x", f.Object)));
+            var outer = f.Method(f.Pool, "Await", f.E.Void, ("x", f.Object));
+            outer.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = 0 }];
+            var instance = new MethodRef(outer, [], [f.E.Int32]);
+            var x = f.Arg(0, f.Object);
+            var bodies = new Dictionary<MethodRef, ManagedBody>
+            {
+                [Env.Ref(first)] = f.One(first, f.Call(1, secret, null, null, x), new ManagedReturn(2, null)),
+                [Env.Ref(second)] = f.One(second, f.Call(1, secret, null, null, x), new ManagedReturn(2, null)),
+                [instance] = Body(instance, f.Call(1, f.Look, null, null), f.Call(2, second, null, null, x), new ManagedReturn(3, null)),
+            };
+            MethodRecoveryResult? Summary(MethodRef m) => bodies.TryGetValue(m, out var found) ? new(m, 0x100, found, []) : null;
+            var caller = f.Caller(f.E.Void, ("x", f.Object));
+            var evidence = new InlineEvidence(f.E.Types, Env.Ref(caller), Summary, referenced: [Env.Ref(first), Env.Ref(second)], witnessed: known ? [instance] : null);
+            var result = new InlineProof(f.E.Types, Env.Ref(caller), Summary, evidence).Run(f.One(caller, f.Secret(0x10, secret, null, null, x), new ManagedReturn(0x11, null)), new Dictionary<Variable, PendingConstruction>(), 20);
+            check.True(CallTo(result, known ? second : first) is not null, known ? "方法体相同的两个方法：取引用过的外层方法调用的那个" : "方法体相同的两个方法：没有依据时照旧取第一个");
+        }
     }
 
     /// <summary>两个见证只差引用类型的实参、共享同一份机器码：各处折成自己的那个实例；没有对应的见证时不借用别的实例。</summary>
@@ -384,6 +412,39 @@ internal static partial class InlineRulesChecks
         holder.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = 0 }];
         var initializer = f.Env.AddMethod(holder, ".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.RTSpecialName, f.Env.Void);
         check.Equal(0, Found(new MethodRef(initializer, [f.Env.Int32], []), 0x100).Length, "内联见证：类构造函数不是见证");
+    }
+
+    /// <summary>各个 T 共用的代码经泛型上下文表取方法实例：表里的泛型方法是见证，以调用方的类型参数写出。</summary>
+    private static void Witness_SharedContext(Assertions check)
+    {
+        var f = PoolFixture();
+        var machine = f.Env.AddType(f.Env.App, "App", "Machine`1", TypeAttributes.Public | TypeAttributes.Class);
+        machine.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = 0 }];
+        var own = new GenericParameterRef("T", false, 0) { Parameter = machine.GenericParameters[0] };
+        var step = f.Env.AddMethod(machine, "MoveNext", MethodAttributes.Public, f.Env.Void);
+        var other = f.Env.AddType(f.Env.App, "App", "Other`1", TypeAttributes.Public | TypeAttributes.Class);
+        other.GenericParameters = machine.GenericParameters;
+        var elsewhere = f.Env.AddMethod(other, "MoveNext", MethodAttributes.Public, f.Env.Void);
+        var initializer = f.Env.AddMethod(machine, ".cctor", MethodAttributes.Private | MethodAttributes.Static | MethodAttributes.RTSpecialName, f.Env.Void);
+        var facts = new ProgramFacts(new BaseFacts
+        {
+            Model = f.Env.Types.Model,
+            Registrations = new Registrations
+            {
+                CodeRegistration = 0, MetadataRegistration = 0, Entries = [], ByAddress = new Dictionary<ulong, CodeEntry[]>(),
+                Rgctx = new Dictionary<(string, uint), RgctxEntry[]>
+                {
+                    [(machine.Assembly, machine.Token)] = [new(RgctxKind.Class, own), new(RgctxKind.Method, new MethodRef(f.Take, [], [own])),
+                        new(RgctxKind.Method, new MethodRef(f.Use, [], [])), new(RgctxKind.Method, new MethodRef(initializer, [own], []))],
+                },
+                MetadataUsageSlots = [], TypePointers = new Dictionary<ulong, int>(), InvokerOf = new Dictionary<MethodDef, int>(),
+            },
+        });
+        check.True(MemberReferrers.SharedWitnesses(facts, new MethodRef(step, [own], [])) is [var open] && open.Equals(new MethodRef(f.Take, [], [own])), "共用代码的见证：只取表里的泛型方法");
+        var array = new ArrayRef(own, 1);
+        check.True(MemberReferrers.SharedWitnesses(facts, new MethodRef(step, [array], [])) is [var bound] && bound.Equals(new MethodRef(f.Take, [], [array])), "共用代码的见证：换成调用方的类型实参");
+        check.Equal(0, MemberReferrers.SharedWitnesses(facts, new MethodRef(step, [f.Env.Int32], [])).Length, "共用代码的见证：封闭的实例由元数据槽见证");
+        check.Equal(0, MemberReferrers.SharedWitnesses(facts, new MethodRef(elsewhere, [own], [])).Length, "共用代码的见证：别的类型的表不算");
     }
 
     /// <summary>反向引用与槽见证只用于最外层的方法。</summary>

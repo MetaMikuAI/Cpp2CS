@@ -18,7 +18,7 @@ internal sealed class InlineEvidence(ManagedTypes types, MethodRef caller, Func<
     /// </summary>
     public static InlineEvidence For(ProgramFacts facts, ManagedTypes types, MethodRef method, ulong entry, Func<MethodRef, MethodRecoveryResult?> summaries,
         IReadOnlyList<MethodRef> referenced, bool outermost) =>
-        new(types, method, summaries, referenced, outermost ? MemberReferrers.For(facts) : null, outermost ? MemberReferrers.Witnesses(facts, entry).Except(referenced).ToArray() : null)
+        new(types, method, summaries, referenced, outermost ? MemberReferrers.For(facts) : null, outermost ? MemberReferrers.Witnesses(facts, entry).Concat(MemberReferrers.SharedWitnesses(facts, method)).Except(referenced).ToArray() : null)
         {
             // 编译器只内联短的方法。
             Opens = m => outermost && facts.Code.At(m.Method.Address) is { Size: <= 512 },

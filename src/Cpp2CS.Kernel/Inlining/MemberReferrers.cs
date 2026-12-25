@@ -165,6 +165,21 @@ internal sealed class MemberReferrers
             .Where(m => m.IsClosed && m.TypeArguments.Count + m.MethodArguments.Count > 0 && m.Method.Name != ".cctor").Distinct().ToArray();
     }
 
+    /// <summary>
+    /// 各个 T 共用的代码不经元数据槽取方法实例，而经泛型上下文表：表里的条目以调用方自己的类型参数写出，内联之后同样没有人读。
+    /// 类型的表由它的全部方法共用，所以只说明这个类型引用过，是否真的内联了由证明判定。
+    /// </summary>
+    public static MethodRef[] SharedWitnesses(ProgramFacts facts, MethodRef caller)
+    {
+        if (caller.IsClosed || facts.Registrations is not { } registrations) return [];
+        TypeRef Own(TypeRef type) => type.Substitute(caller.TypeArguments, caller.MethodArguments);
+        IEnumerable<MethodRef> Entries(uint token) => registrations.Rgctx.TryGetValue((caller.Method.Owner.Assembly, token), out var entries)
+            ? entries.Select(e => e.Value).OfType<MethodRef>() : [];
+        return Entries(caller.Method.Token).Concat(Entries(caller.Method.Owner.Token))
+            .Where(m => m.TypeArguments.Count + m.MethodArguments.Count > 0 && m.MethodArguments.Count == m.Method.GenericParameters.Count && m.Method.Name != ".cctor")
+            .Select(m => m with { TypeArguments = m.TypeArguments.Select(Own).ToArray(), MethodArguments = m.MethodArguments.Select(Own).ToArray() }).Distinct().ToArray();
+    }
+
     private static MemberReferrers Build(ProgramFacts facts)
     {
         var model = facts.Model;

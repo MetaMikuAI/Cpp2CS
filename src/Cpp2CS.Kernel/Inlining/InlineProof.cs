@@ -710,7 +710,7 @@ internal sealed class InlineProof
                 if (extends && statements >= size) continue;
                 if (gained is { } g)
                 {
-                    if (best is null || g.Key.CompareTo(best.Value.Key) < 0)
+                    if (best is null || g.Key.CompareTo(best.Value.Key) is var order && (order < 0 || order == 0 && Wrapped(method) && !Wrapped(best.Value.Method)))
                         best = (g.Body, g.Key, outcome.Form, method, program.Blocks[block].Statements[index].Address);
                     if (exact) proven.Add((method, g.Key));
                     if (ReturnedLocals.Creates(template.Body)) creating.Add((method, g.Key));
@@ -747,6 +747,15 @@ internal sealed class InlineProof
                 : string.Join("；", reasons.OrderByDescending(r => r.Progress).Take(3).Select(r => r.Reason)));
         return result;
     }
+
+    private readonly Dictionary<MethodRef, bool> wrapped = [];
+
+    /// <summary>
+    /// 函数引用过的方法里有没有调用它的。几个方法的方法体相同时（OnCompleted 与 UnsafeOnCompleted）行为上分不出是哪一个；
+    /// 引用过的 AwaitUnsafeOnCompleted 调用其中一个，说明源码经它走到这里，选那一个外层才折得回来。
+    /// </summary>
+    private bool Wrapped(MethodRef method) => wrapped.TryGetValue(method, out var known) ? known
+        : wrapped[method] = evidence.Witnessed.Any(w => Template(w) is { } template && template.Callees.Any(c => c.Method.Equals(method)));
 
     private static TypeRef AnchorReceiverType(ManagedCall call, MethodRef wrapper)
     {
