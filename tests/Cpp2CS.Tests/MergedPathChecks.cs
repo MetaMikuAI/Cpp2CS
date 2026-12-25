@@ -119,6 +119,22 @@ internal static class MergedPathChecks
         check.True(!Merged([Checked(0x10, point, Object)], []).Changed, "反例：有一条路径没有检查过");
         check.True(!Merged([Checked(0x10, point, Object)], [Checked(0x20, point, Other)]).Changed, "反例：有一条路径检查的是别的对象");
         check.True(!Merged([Checked(0x10, point, Object)], [Checked(0x20, point, Object), new Call(0x24, CallKind.Direct, Expr.C(0x4000, 64))]).Changed, "反例：检查之后还有调用，检查不能移过它");
+
+        // m_value == (int)obj：检查、读自己的字段、拆箱。检查不能移过读取，拆箱提到检查处。
+        MachineFunction Straight(Stmt[] between, DefinitionRef? bound = null, Variable? unboxed = null) => Graph((0, [Checked(4, point, Object), new Jump(8, 0x10)]),
+            (0x10, [.. between, new Call(0x18, CallKind.Direct, Expr.C(0, 64)) { Op = new(OpKind.Unbox, null), Arguments = [new Use(unboxed ?? Object, 64), bound is null ? Expr.C(0, 64) : new Symbol(SymbolKind.Class, bound)], Results = [Storage.Gpr(0)], Defines = [new(Storage.Gpr(0), 1)] }, new Return(0x1c)]));
+        bool Raised(MachineFunction function) => new IdiomState(new IdiomRewriter(facts), function).UnboxGuards() && Gone(function)
+            && function.Blocks[0].Statements is [Call { Address: 4, Op: { Kind: OpKind.Unbox, Operand: var type }, Defines: [{ Version: 1 }] }, Jump] && Equals(type, point)
+            && !function.Blocks[1].Statements.Any(s => s is Call);
+        var read = new Define(0x10, new(Storage.Temp(40), 1), Word(new Use(Other, 64)));
+        var guarded = Straight([read]);
+        check.True(Raised(guarded) && guarded.Blocks[1].Statements[0] == read, "检查与拆箱之间隔着读取：拆箱提到检查处，读取照旧在检查之后");
+        check.True(!Raised(Straight([read, new Call(0x14, CallKind.Direct, Expr.C(0x4000, 64))])), "反例：检查与拆箱之间还有调用");
+        check.True(!Raised(Straight([read, new Store(0x14, new Use(Other, 64), Expr.C(0, 64))])), "反例：检查与拆箱之间写过内存");
+        check.True(!Raised(Straight([read], other)), "反例：拆箱的类型与检查的不同");
+        check.True(!Raised(Straight([read], unboxed: Other)), "反例：拆的是别的对象");
+        var copied = new Variable(Storage.Temp(41), 1);
+        check.True(!Raised(Straight([read, new Define(0x14, copied, new Use(Object, 64))], unboxed: copied)), "反例：对象放进了途中才定义的变量，检查处还没有它");
     }
 
     /// <summary>接口查找的槽号起初是合流值，拆开之后补到查找与调用上。</summary>

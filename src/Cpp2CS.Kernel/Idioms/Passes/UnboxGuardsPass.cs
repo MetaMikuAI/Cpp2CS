@@ -7,7 +7,7 @@ namespace Cpp2CS.Idioms;
 /// <summary>
 /// 运行时的拆箱只接收对象，要拆成的类型由前面的 element_class 检查给出（il2cpp-codegen-il2cpp.h 的 UnBox）。
 /// 几处拆箱的尾部常被合在一起，检查各在自己的入边上：到达拆箱的每条路径都刚检查过这个对象，类型就由那些检查给出，
-/// 几条路径类型不同时是合流值，由路径拆分分开。
+/// 几条路径类型不同时是合流值，由路径拆分分开。检查与拆箱之间隔着可能抛出的求值时，检查不能移过去，改为把拆箱提到检查处。
 /// </summary>
 internal static class UnboxGuardsPass
 {
@@ -26,14 +26,13 @@ internal static class UnboxGuardsPass
             {
                 if (block.Statements[i] is not Call { Op.Kind: OpKind.Unbox, Arguments.Length: > 0 } unbox) continue;
                 var plan = new Plan();
-                if (Checked(state, block, i, state.defs.Full(unbox.Arguments[0]), plan, []) is not { } klass) continue;
-                if (unbox.Arguments.Length > 1 && state.defs.Expand(unbox.Arguments[1]) is Symbol { Kind: SymbolKind.Class } bound && bound != klass) continue;
-                var type = (klass as Symbol)?.Value;
-                if (unbox.Op!.Operand is { } existing)
+                if (Checked(state, block, i, state.defs.Full(unbox.Arguments[0]), plan, []) is not { } klass)
                 {
-                    if (!Equals(existing, type)) continue;
+                    changed |= Raise(state, block, i, unbox);
+                    continue;
                 }
-                else block.Statements[i] = unbox with { Op = unbox.Op with { Operand = type }, Arguments = [unbox.Arguments[0], klass] };
+                if (Typed(state, unbox, klass) is not { } typed) continue;
+                block.Statements[i] = typed;
                 // unbox 在同一位置执行类型与 null 检查，原生 element_class 检查不另造托管字段访问。
                 foreach (var (from, index) in plan.Guards) from.Statements[index] = new Nop(from.Statements[index].Address, "拆箱类型检查");
                 foreach (var (merge, target, sources) in plan.Joins)
@@ -46,6 +45,63 @@ internal static class UnboxGuardsPass
         return changed;
     }
 
+    /// <summary>类型由检查给出的拆箱；它原来就有类型、与检查的不同时为 null。</summary>
+    private static Call? Typed(IdiomState state, Call unbox, Expr klass)
+    {
+        if (unbox.Arguments.Length > 1 && state.defs.Expand(unbox.Arguments[1]) is Symbol { Kind: SymbolKind.Class } bound && bound != klass) return null;
+        var type = (klass as Symbol)?.Value;
+        if (unbox.Op!.Operand is { } existing) return Equals(existing, type) ? unbox : null;
+        return unbox with { Op = unbox.Op with { Operand = type }, Arguments = [unbox.Arguments[0], klass] };
+    }
+
+    /// <summary>
+    /// 拆箱只算出对象里的地址，不写内存；空引用与类型不符在检查处已经抛出。所以它能移过途中的求值，在检查的位置一起做，
+    /// 途中的读取照旧在检查之后。只走没有岔路的一段；对象是途中才算出来的，检查处还没有它，不移。
+    /// </summary>
+    private static bool Raise(IdiomState state, Block block, int end, Call unbox)
+    {
+        if (unbox.Memory.Length > 0) return false;
+        var obj = state.defs.Full(unbox.Arguments[0]);
+        var needed = ExprMap.Walk(unbox.Arguments[0]).OfType<Use>().Select(u => u.Variable).ToHashSet();
+        var visited = new HashSet<Block> { block };
+        var (from, i) = (block, end - 1);
+        while (true)
+        {
+            if (i < 0)
+            {
+                if (from.IsLandingPad || from.Predecessors is not [var before] || !visited.Add(before) || before.NormalSuccessors.ToArray() is not [_]) return false;
+                (from, i) = (before, before.Statements.Count - 1);
+                continue;
+            }
+            var statement = from.Statements[i];
+            if (IsGuard(statement, out var compare))
+            {
+                if (Match(state, compare!, obj) is not { } klass || Typed(state, unbox, klass) is not { } typed) return false;
+                from.Statements[i] = typed with { Address = statement.Address, StackPointer = ((Call)statement).StackPointer };
+                block.Statements[end] = new Nop(unbox.Address, "拆箱提到类型检查处");
+                return true;
+            }
+            if (statement is Define define ? needed.Contains(define.Target) : !SkippableBeforeUnbox(statement)) return false;
+            i--;
+        }
+    }
+
+    private static bool IsGuard(Stmt statement, out Compare? compare)
+    {
+        compare = statement is Call { Op.Kind: OpKind.ThrowIf, Op.Operand: "System.InvalidCastException", Arguments: [Compare { Cond: Cond.Ne } found] } ? found : null;
+        return compare is not null;
+    }
+
+    /// <summary>检查比较的是对象 obj 时，检查用的类。</summary>
+    private static Expr? Match(IdiomState state, Compare compare, Expr obj)
+    {
+        var elementOffset = (ulong)state.facts.RuntimeLayout.ClassElementClass;
+        if (!MatchOperands(e => state.defs.Expand(e), compare.Left, compare.Right, elementOffset, out var tested, out var klass)
+            && !MatchOperands(e => state.defs.Expand(e), compare.Right, compare.Left, elementOffset, out tested, out klass)
+            || state.defs.Full(tested!) != obj) return null;
+        return klass;
+    }
+
     /// <summary>
     /// 到达 block 的第 end 条语句的每条路径都刚检查过对象 obj 时，检查用的类。检查与这里之间只有不影响检查结果的语句，也没有别的去处：
     /// 移到拆箱处一起做不会越过别的效果。检查与拆箱出自同一个模板，在同一个 try 里；每个抛出点各有自己的落地块，不能拿来比较。
@@ -55,12 +111,9 @@ internal static class UnboxGuardsPass
         for (var i = end - 1; i >= 0; i--)
         {
             var statement = block.Statements[i];
-            if (statement is Call { Op.Kind: OpKind.ThrowIf, Op.Operand: "System.InvalidCastException", Arguments: [Compare { Cond: Cond.Ne } compare] })
+            if (IsGuard(statement, out var compare))
             {
-                var elementOffset = (ulong)state.facts.RuntimeLayout.ClassElementClass;
-                if (!MatchOperands(e => state.defs.Expand(e), compare.Left, compare.Right, elementOffset, out var tested, out var klass)
-                    && !MatchOperands(e => state.defs.Expand(e), compare.Right, compare.Left, elementOffset, out tested, out klass)
-                    || state.defs.Full(tested!) != obj) return null;
+                if (Match(state, compare!, obj) is not { } klass) return null;
                 plan.Guards.Add((block, i));
                 return klass;
             }
