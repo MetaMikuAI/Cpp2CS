@@ -45,7 +45,7 @@ public sealed partial class TypeOracle
     {
         if (WholeRead(bits, structure) is { } whole) return new(whole, []);
         if (UpdatedRead(bits, structure) is var (snapshot, changed)) return new(null, changed) { Snapshot = snapshot };
-        if (WrittenFields(bits, structure) is not { } projected) return null;
+        if (WrittenFields(bits, structure, fresh: true) is not { } projected) return null;
         var fields = new List<ProjectedSym>();
         foreach (var (projection, part) in projected)
         {
@@ -137,14 +137,17 @@ public sealed partial class TypeOracle
             : fields.Select(p => new ProjectedSym(p, values.Syms.Slice(bits, p.Bit, p.Width))).ToArray();
     }
 
-    /// <summary>写全整个值要写的直接字段，供值组成与逐字段写入共用。</summary>
-    public IReadOnlyList<ProjectedSym>? WrittenFields(Sym bits, DefinitionRef structure) => FieldValues(bits, structure) is { } fields ? Views(structure, fields) : null;
+    /// <summary>写全整个值要写的直接字段，供值组成与逐字段写入共用。fresh：写在刚清零的新值上，已知为零的字节不必有字段盖住。</summary>
+    public IReadOnlyList<ProjectedSym>? WrittenFields(Sym bits, DefinitionRef structure, bool fresh = false) =>
+        FieldValues(bits, structure) is { } fields ? Views(structure, fields, fresh ? bits : null) : null;
 
     /// <summary>
     /// 显式布局里重叠的字段是同一段字节的几种看法，写全一种就写全了这段字节。取互不重叠、恰好铺满的一组，
     /// 优先不用转换就能写的（长整数写进长整数字段，不拆成字节，也不另写一遍浮点字段）；铺不满时照旧全部列出。
+    /// 写在刚清零的新值上时给出 cleared（整个值的位），其中为零的一段可以空着：new Value { Single = x } 只写浮点字段，不写成高位补零的长整数。
+    /// 选中的字段都能直接写时才空着；有只能由构造函数写的，构造函数写的是整段，照旧铺满才对得上。
     /// </summary>
-    private IReadOnlyList<ProjectedSym> Views(DefinitionRef structure, IReadOnlyList<ProjectedSym> fields)
+    private IReadOnlyList<ProjectedSym> Views(DefinitionRef structure, IReadOnlyList<ProjectedSym> fields, Sym? cleared)
     {
         if ((structure.Definition.Attributes & System.Reflection.TypeAttributes.LayoutMask) != System.Reflection.TypeAttributes.ExplicitLayout) return fields;
         var ordered = fields.OrderBy(f => f.Projection.Bit).ToArray();
@@ -156,17 +159,28 @@ public sealed partial class TypeOracle
             // 前后相接或重叠的一段：[first, last)，字节范围 [start, end)。
             var (start, end, last) = (ordered[first].Projection.Bit, End(ordered[first]), first + 1);
             for (; last < ordered.Length && ordered[last].Projection.Bit < end; last++) end = Math.Max(end, End(ordered[last]));
-            // 从某个字节起铺到末尾的最省的一组。
-            var best = new Dictionary<int, (int Cost, ProjectedSym? Field)> { [end] = (0, null) };
-            for (var i = last - 1; i >= first; i--)
-                if (best.TryGetValue(End(ordered[i]), out var rest) && rest.Cost + ViewCost(ordered[i]) is var cost
-                    && (!best.TryGetValue(ordered[i].Projection.Bit, out var known) || cost <= known.Cost)) best[ordered[i].Projection.Bit] = (cost, ordered[i]);
+            // 从某一位起铺到末尾的最省的一组：这一位上写哪个字段（空着时为 null），接着从哪一位铺。
+            var segment = ordered[first..last];
+            var best = new Dictionary<int, (int Cost, ProjectedSym? Field, int Next)> { [end] = (0, null, end) };
+            var bounds = segment.SelectMany(f => new[] { f.Projection.Bit, End(f) }).Distinct().OrderDescending().ToArray();
+            for (var k = 1; k < bounds.Length; k++)
+            {
+                var (at, next) = (bounds[k], bounds[k - 1]);
+                if (cleared is not null && best.TryGetValue(next, out var rest) && SymTable.IsZero(values.Syms.Slice(cleared, at, next - at))) best[at] = (rest.Cost, null, next);
+                foreach (var field in segment.Where(f => f.Projection.Bit == at).Reverse())
+                    if (best.TryGetValue(End(field), out var after) && after.Cost + ViewCost(field) is var cost && (!best.TryGetValue(at, out var known) || cost <= known.Cost)) best[at] = (cost, field, End(field));
+            }
             if (!best.ContainsKey(start)) return fields;
-            for (var at = start; best[at].Field is { } field; at = End(field)) chosen.Add(field);
+            for (var at = start; at < end; at = best[at].Next)
+                if (best[at].Field is { } field) chosen.Add(field);
             first = last;
         }
-        return chosen;
+        return cleared is not null && chosen.Any(f => !Writable(f)) ? Views(structure, fields, null) : chosen;
     }
+
+    /// <summary>方法里能直接写这个字段：可访问，也不是只读的。</summary>
+    private bool Writable(ProjectedSym field) =>
+        field.Projection.Path.All(f => (f.Field.Attributes & System.Reflection.FieldAttributes.InitOnly) == 0 && ManagedAccess.Field(types, method, f, f.DeclaringType));
 
     /// <summary>用这个字段写它那段字节的代价：字段不可直接写、值没有定义、要拼接、要在整数与浮点之间按位转换，依次更不愿意选；同样合适时字段少的优先。</summary>
     private int ViewCost(ProjectedSym field)
@@ -174,9 +188,10 @@ public sealed partial class TypeOracle
         const int Each = 4, Signedness = 2, Part = 6, Joined = 10, Reinterpreted = 40, Undefined = 200, Hidden = 1000;
         var (value, type) = (SymTable.Resolve(field.Value), field.Projection.Type);
         var cost = Each;
-        if (field.Projection.Path.Any(f => (f.Field.Attributes & System.Reflection.FieldAttributes.InitOnly) != 0 || !ManagedAccess.Field(types, method, f, f.DeclaringType))) cost += Hidden;
+        if (!Writable(field)) cost += Hidden;
         if (SymTable.Segments(value).Any(s => s is UndefSym or UnknownSym)) return cost + Undefined;
-        if (value is ConcatSym concat) return cost + Joined * concat.Parts.Length + (types.Kind(type) == TypeKind.Int ? 0 : Reinterpreted);
+        if (value is ConstSym { Value: 0 }) return cost;
+        if (value is ConcatSym concat) return cost + Joined * concat.Parts.Length + (types.Kind(type) == TypeKind.Int && !concat.Parts.Any(p => TypeOf(p) is { } part && types.Kind(part) is TypeKind.Float or TypeKind.Double) ? 0 : Reinterpreted);
         var natural = TypeOf(value);
         if (type.Equals(natural)) return cost;
         if (types.Kind(type) is TypeKind.Bool or TypeKind.Float or TypeKind.Double || natural is not null && types.Kind(natural) is TypeKind.Float or TypeKind.Double) return cost + Reinterpreted;
