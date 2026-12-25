@@ -260,6 +260,29 @@ public static partial class Arm64Lifter
                         SetV(Rd, q ? new Insert(V(Rd, 128), narrowed, 64) : narrowed);
                         return;
                     }
+                case (false, 0x12) when size < 3:
+                    {
+                        // xtn/xtn2：每个元素取低半，写入低半（清高半）或高半（保留低半）
+                        var to = 8 << size;
+                        var narrowed = Pack(64, to, i => new Ir.Convert(ConvKind.Truncate, Lane(Rn, i, to * 2), to));
+                        SetV(Rd, q ? new Insert(V(Rd, 128), narrowed, 64) : narrowed);
+                        return;
+                    }
+                case (false, 0x08 or 0x09 or 0x0A) or (true, 0x08 or 0x09) when !(size == 3 && !q):
+                    {
+                        // 与 0 作有符号比较：cmgt/cmeq/cmlt、cmge/cmle
+                        var lane = 8 << size;
+                        var cond = (u, opcode) switch
+                        {
+                            (false, 0x08) => Cond.Sgt,
+                            (false, 0x09) => Cond.Eq,
+                            (false, _) => Cond.Slt,
+                            (true, 0x08) => Cond.Sge,
+                            _ => Cond.Sle,
+                        };
+                        SetLanes(total, lane, i => AllOnes(new Compare(cond, Lane(Rn, i, lane), C(0, lane)), lane));
+                        return;
+                    }
                 case (false, 0x0C or 0x0D or 0x0E) or (true, 0x0C or 0x0D) when size >= 2 && !floatReserved:
                     {
                         var cond = (u, opcode) switch

@@ -13,6 +13,7 @@ internal static class WaistChecks
 {
     public static void Run(Assertions check)
     {
+        VectorLanes(check);
         Imports(check);
         Multiples(check);
         Constants(check);
@@ -288,6 +289,47 @@ internal static class WaistChecks
         var statements = new List<Stmt>();
         for (var i = 0; i < words.Length; i++) Arm64Lifter.Lift((ulong)i * 4, words[i], statements);
         return Lowered(statements, Arm64Machine.CreateConvention());
+    }
+
+    /// <summary>窄化与同 0 比较的向量指令：两个整数拼成一个向量，做一条指令，取回一半。</summary>
+    private static void VectorLanes(Assertions check)
+    {
+        const uint fromFirst = 0x9E670000, fromSecond = 0x4E181C20, lowHalf = 0x9E660020, highHalf = 0x4E183C20; // fmov d0, x0; mov v0.d[1], x1; fmov x0, d1; mov x0, v1.d[1]
+        const ulong first = 0x8000000212345678, second = 0x00000000FFFFFFFF;
+        foreach (var (name, word, half, expected) in new (string, uint, uint, ulong)[]
+        {
+            ("xtn v1.2s, v0.2d", 0x0EA12801, lowHalf, 0xFFFFFFFF12345678), ("xtn v1.4h, v0.4s", 0x0E612801, lowHalf, 0x0000FFFF00025678),
+            ("xtn v1.8b, v0.8h", 0x0E212801, lowHalf, 0x0000FFFF00023478), ("xtn 清高半", 0x0EA12801, highHalf, 0), ("xtn2 v1.4s, v0.2d", 0x4EA12801, highHalf, 0xFFFFFFFF12345678),
+            ("cmlt v1.4s, v0.4s, #0", 0x4EA0A801, lowHalf, 0xFFFFFFFF00000000), ("cmge v1.4s, v0.4s, #0", 0x6EA08801, lowHalf, 0x00000000FFFFFFFF),
+            ("cmgt v1.4s, v0.4s, #0", 0x4EA08801, highHalf, 0), ("cmle v1.4s, v0.4s, #0", 0x6EA09801, highHalf, ulong.MaxValue), ("cmeq v1.4s, v0.4s, #0", 0x4EA09801, highHalf, 0xFFFFFFFF00000000),
+        })
+        {
+            var function = Lifted([fromFirst, fromSecond, word, half]);
+            var statements = function.Blocks[0].Statements;
+            var definitions = statements.OfType<Define>().ToDictionary(d => d.Target);
+            // 按定义算出 128 位的值；化简器不必认得嵌套的拼接与截取，所以这里不用它。
+            UInt128 Mask(int width) => width == 128 ? UInt128.MaxValue : (UInt128.One << width) - 1;
+            long Signed(Expr e) => unchecked((long)(ulong)Value(e) << 64 - e.Width >> 64 - e.Width);
+            UInt128 Value(Expr e) => Mask(e.Width) & e switch
+            {
+                Const known => known.Value,
+                Use use when definitions.TryGetValue(use.Variable, out var d) => Value(d.Value),
+                Use use => use.Variable.Storage == Storage.Gpr(0) ? first : use.Variable.Storage == Storage.Gpr(1) ? second : 0, // 目标寄存器原来的内容
+                Insert insert => Value(insert.Base) & ~(Mask(insert.Value.Width) << insert.Low) | Value(insert.Value) << insert.Low,
+                Extract extract => Value(extract.Operand) >> extract.Low,
+                Ir.Convert { Kind: ConvKind.Truncate or ConvKind.ZeroExtend or ConvKind.Bitcast } convert => Value(convert.Operand),
+                Select select => Value(select.Condition) != 0 ? Value(select.True) : Value(select.False),
+                Compare compare => Holds(compare.Cond, Signed(compare.Left), Signed(compare.Right)) ? 1u : 0u,
+                _ => throw new InvalidOperationException($"{e}"),
+            };
+            check.Equal($"0x{expected:x}", $"0x{Value(statements.OfType<Return>().Single().Value!):x}", name);
+        }
+
+        static bool Holds(Cond cond, long left, long right) => cond switch
+        {
+            Cond.Eq => left == right, Cond.Ne => left != right, Cond.Slt => left < right, Cond.Sle => left <= right, Cond.Sgt => left > right, Cond.Sge => left >= right,
+            _ => throw new InvalidOperationException($"{cond}"),
+        };
     }
 
     /// <summary>直线代码：接上返回，建成 SSA 并清理。返回值是整数结果寄存器。</summary>
