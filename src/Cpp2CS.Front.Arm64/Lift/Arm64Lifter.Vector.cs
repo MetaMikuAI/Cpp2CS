@@ -268,6 +268,14 @@ public static partial class Arm64Lifter
                         SetV(Rd, q ? new Insert(V(Rd, 128), narrowed, 64) : narrowed);
                         return;
                     }
+                case (true, 0x13) when size < 3:
+                    {
+                        // shll/shll2：低半或高半扩宽，左移一个元素的宽度
+                        var from = 8 << size;
+                        var basis = q ? 64 / from : 0;
+                        SetLanes(128, from * 2, i => Op(BinOp.Shl, ZExt(Lane(Rn, basis + i, from), from * 2), C((ulong)from, from * 2)));
+                        return;
+                    }
                 case (false, 0x08 or 0x09 or 0x0A) or (true, 0x08 or 0x09) when !(size == 3 && !q):
                     {
                         // 与 0 作有符号比较：cmgt/cmeq/cmlt、cmge/cmle
@@ -437,16 +445,35 @@ public static partial class Arm64Lifter
                 });
                 return;
             }
+            if (!u && opcode == 0x10 && esize < 64)
+            {
+                // shrn/shrn2：右移后取每个元素的低半，写入低半（清高半）或高半（保留低半）
+                var amount = 2 * esize - immhb;
+                var narrowed = Pack(64, esize, i => new Ir.Convert(ConvKind.Truncate, Op(BinOp.LShr, Lane(Rn, i, esize * 2), C((ulong)amount, esize * 2)), esize));
+                SetV(Rd, q ? new Insert(V(Rd, 128), narrowed, 64) : narrowed);
+                return;
+            }
             if (esize == 64 && !q) { Unsupported("simd.shift.size"); return; }
             switch (u, opcode)
             {
-                case (_, 0x00):
+                case (_, 0x00 or 0x02):
                     {
                         var amount = 2 * esize - immhb;
                         // 移位量等于元素宽度：逻辑右移得 0，算术右移等于移 esize-1
-                        SetLanes(total, esize, i => u
+                        Expr Shifted(int i) => u
                             ? amount == esize ? C(0, esize) : Op(BinOp.LShr, Lane(Rn, i, esize), C((ulong)amount, esize))
-                            : Op(BinOp.AShr, Lane(Rn, i, esize), C((ulong)Math.Min(amount, esize - 1), esize)));
+                            : Op(BinOp.AShr, Lane(Rn, i, esize), C((ulong)Math.Min(amount, esize - 1), esize));
+                        // 0x02 是 usra/ssra：加到目标原来的元素上
+                        SetLanes(total, esize, i => opcode == 0 ? Shifted(i) : Add(Lane(Rd, i, esize), Shifted(i)));
+                        return;
+                    }
+                case (true, 0x08 or 0x0A):
+                    {
+                        // sri/sli：移位后插入目标，移空的那些位保留目标原来的内容
+                        var (amount, right) = (opcode == 0x08 ? 2 * esize - immhb : immhb - esize, opcode == 0x08);
+                        var filled = amount == esize ? 0 : right ? Expr.Mask(esize) >> amount : Expr.Mask(esize) << amount & Expr.Mask(esize);
+                        SetLanes(total, esize, i => filled == 0 ? Lane(Rd, i, esize) : Op(BinOp.Or, Op(BinOp.And, Lane(Rd, i, esize), C(~filled & Expr.Mask(esize), esize)),
+                            Op(right ? BinOp.LShr : BinOp.Shl, Lane(Rn, i, esize), C((ulong)amount, esize))));
                         return;
                     }
                 case (false, 0x0A):

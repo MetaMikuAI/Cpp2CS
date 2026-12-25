@@ -294,12 +294,17 @@ internal static class WaistChecks
     /// <summary>窄化与同 0 比较的向量指令：两个整数拼成一个向量，做一条指令，取回一半。</summary>
     private static void VectorLanes(Assertions check)
     {
-        const uint fromFirst = 0x9E670000, fromSecond = 0x4E181C20, lowHalf = 0x9E660020, highHalf = 0x4E183C20; // fmov d0, x0; mov v0.d[1], x1; fmov x0, d1; mov x0, v1.d[1]
+        const uint fromFirst = 0x9E670000, fromSecond = 0x4E181C20, lowHalf = 0x9E660020, highHalf = 0x4E183C20, itself = 0x9E660000; // fmov d0, x0; mov v0.d[1], x1; fmov x0, d1; mov x0, v1.d[1]; fmov x0, d0
         const ulong first = 0x8000000212345678, second = 0x00000000FFFFFFFF;
         foreach (var (name, word, half, expected) in new (string, uint, uint, ulong)[]
         {
             ("xtn v1.2s, v0.2d", 0x0EA12801, lowHalf, 0xFFFFFFFF12345678), ("xtn v1.4h, v0.4s", 0x0E612801, lowHalf, 0x0000FFFF00025678),
             ("xtn v1.8b, v0.8h", 0x0E212801, lowHalf, 0x0000FFFF00023478), ("xtn 清高半", 0x0EA12801, highHalf, 0), ("xtn2 v1.4s, v0.2d", 0x4EA12801, highHalf, 0xFFFFFFFF12345678),
+            ("shrn v1.2s, v0.2d, #32", 0x0F208401, lowHalf, 0x80000002), ("shrn 清高半", 0x0F208401, highHalf, 0), ("shrn2 v1.4s, v0.2d, #32", 0x4F208401, highHalf, 0x80000002),
+            ("shrn v1.2s, v0.2d, #8", 0x0F388401, lowHalf, 0x00FFFFFF02123456),
+            ("shll v1.2d, v0.2s, #32", 0x2EA13801, lowHalf, 0x1234567800000000), ("shll 第二个元素", 0x2EA13801, highHalf, 0x8000000200000000), ("shll2 v1.2d, v0.4s, #32", 0x6EA13801, lowHalf, 0xFFFFFFFF00000000),
+            ("usra v0.2s, v0.2s, #16", 0x2F301400, itself, 0x80008002123468AC), ("sri v0.2s, v0.2s, #16", 0x2F304400, itself, 0x8000800012341234),
+            ("sli v0.2s, v0.2s, #16", 0x2F305400, itself, 0x0002000256785678),
             ("cmlt v1.4s, v0.4s, #0", 0x4EA0A801, lowHalf, 0xFFFFFFFF00000000), ("cmge v1.4s, v0.4s, #0", 0x6EA08801, lowHalf, 0x00000000FFFFFFFF),
             ("cmgt v1.4s, v0.4s, #0", 0x4EA08801, highHalf, 0), ("cmle v1.4s, v0.4s, #0", 0x6EA09801, highHalf, ulong.MaxValue), ("cmeq v1.4s, v0.4s, #0", 0x4EA09801, highHalf, 0xFFFFFFFF00000000),
         })
@@ -320,6 +325,11 @@ internal static class WaistChecks
                 Ir.Convert { Kind: ConvKind.Truncate or ConvKind.ZeroExtend or ConvKind.Bitcast } convert => Value(convert.Operand),
                 Select select => Value(select.Condition) != 0 ? Value(select.True) : Value(select.False),
                 Compare compare => Holds(compare.Cond, Signed(compare.Left), Signed(compare.Right)) ? 1u : 0u,
+                Binary { Op: BinOp.Add } sum => Value(sum.Left) + Value(sum.Right),
+                Binary { Op: BinOp.And } and => Value(and.Left) & Value(and.Right),
+                Binary { Op: BinOp.Or } or => Value(or.Left) | Value(or.Right),
+                Binary { Op: BinOp.Shl } left => Value(left.Left) << (int)Value(left.Right),
+                Binary { Op: BinOp.LShr } right => Value(right.Left) >> (int)Value(right.Right),
                 _ => throw new InvalidOperationException($"{e}"),
             };
             check.Equal($"0x{expected:x}", $"0x{Value(statements.OfType<Return>().Single().Value!):x}", name);
