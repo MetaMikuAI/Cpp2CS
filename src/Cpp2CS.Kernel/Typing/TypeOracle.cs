@@ -274,12 +274,12 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         if (shape.Signature?.MethodInfo is { } info && Register(info.Register) is { } infoSym
             && SymTable.Resolve(infoSym) is EntitySym { Symbol: { Kind: SymbolKind.Method, Value: MethodRef exact } }
             && candidates.Any(c => c.Method == exact.Method))
-            return new(InContext(exact), "隐藏 MethodInfo 指名入口候选");
+            return new(exact, "隐藏 MethodInfo 指名入口候选");
         // 约束调用的 RGCTX 项指名接收者的确切类型，折叠的候选里取声明在该类型上的方法。
         if (shape.Signature?.MethodInfo is { } constrainedInfo && Register(constrainedInfo.Register) is { } constrainedSym
             && SymTable.Resolve(constrainedSym) is EntitySym { Symbol: { Kind: SymbolKind.Constrained, Value: ValueTuple<TypeRef, MethodRef> { Item1: DefinitionRef constrained } } }
             && candidates.FirstOrDefault(c => c.Method.Owner == constrained.Definition) is { } implementation)
-            return new(InContext(implementation with { TypeArguments = constrained.Arguments }), "约束 RGCTX 指名入口候选");
+            return new(implementation with { TypeArguments = constrained.Arguments }, "约束 RGCTX 指名入口候选");
         var receiver = shape.Signature?.This is { } self ? Register(self.Pieces[0].Register) : null;
         if (call is { Op.Kind: OpKind.CallDelegate, DelegateReceiver: not null } && 1 + call.Arguments.Length < operands.Count)
             receiver = operands[1 + call.Arguments.Length];
@@ -339,13 +339,6 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
             if (arguments[i + offset] is { } argument && TypeOf(argument) is { } actual) Unify(candidate.Method.Parameters[i].Type, actual);
         return candidate with { TypeArguments = bound };
     }
-
-    /// <summary>方法自身的 RGCTX 项写的是元数据里的类型参数，代入当前入口的实参后才带上原生布局见证。</summary>
-    private MethodRef InContext(MethodRef callee) => callee with
-    {
-        TypeArguments = callee.TypeArguments.Select(Substitute).ToArray(),
-        MethodArguments = callee.MethodArguments.Select(Substitute).ToArray(),
-    };
 
     /// <summary>接收者类型沿基类链到声明类型的距离；不在链上时为最大。</summary>
     private static int Distance(TypeRef? receiver, TypeRef owner)

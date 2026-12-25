@@ -856,7 +856,7 @@ public sealed partial class TypeOracle
             {
                 if ((ignored || !singleCommonMethodInfoSlot) && NativeBindings.MethodInstances.Equals(exact, method) && IsUntouchedEntryInput(call, hidden))
                     continue;
-                var target = InContext(exact);
+                var target = exact;
                 if (shape.ProvesInstance(target) && Abi.Machine(target, out _) is { MethodInfo: { } actualHidden } && actualHidden == hidden)
                 {
                     var checkedTarget = ValidateManagedTarget(target, "隐藏 MethodInfo 指名入口候选");
@@ -879,10 +879,9 @@ public sealed partial class TypeOracle
                 }
             }
             else if (meta is { Kind: SymbolKind.Constrained, Value: ValueTuple<TypeRef, MethodRef> constrained }
-                && GenericContext.Instantiate(constrained.Item1, method) is DefinitionRef owner)
+                && constrained.Item1 is DefinitionRef owner)
             {
-                var instantiated = InContext(constrained.Item2);
-                var target = ConstrainedTarget(owner, instantiated);
+                var target = ConstrainedTarget(owner, constrained.Item2);
                 if (target is not null && shape.ProvesInstance(target)
                     && Abi.Machine(target, out _) is { MethodInfo: { } actualHidden } && actualHidden == hidden)
                 {
@@ -1370,7 +1369,7 @@ public sealed partial class TypeOracle
         if (DeclaringInstance(allocated, candidate.Method.Owner) is not { } owner) return false;
         if (signature?.MethodInfo is { } info && values.CapturedInput(call, info.Register, values.Arguments(call)) is { } hidden
             && MetadataOperand(hidden) is { Kind: SymbolKind.Method, Value: MethodRef named } && named.Method == candidate.Method)
-            return TypeRefs.SameInstantiation(InContext(named).DeclaringType, owner);
+            return TypeRefs.SameInstantiation(named.DeclaringType, owner);
         return owner.Arguments.Zip(candidate.TypeArguments).All(p => TypeRefs.SameInstantiation(p.First, p.Second)
             || p.Second.Equals(types.SharedGenericArgument(p.First)) || SharedTypes.IsFullyShared(p.Second));
     }

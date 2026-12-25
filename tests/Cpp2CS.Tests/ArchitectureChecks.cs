@@ -2401,6 +2401,7 @@ internal static class ArchitectureChecks
             var function = new MachineFunction { Entry = 0, Range = new(0, 32, CodeRegion.Managed, default),
                 Blocks = [new Block(0) { End = 32, Statements = [.. statements, new Return(28)] }] };
             function.Renumber();
+            GenericContext.Instantiate(function, method);
             var environment = new MethodEnvironment(method, abi.Machine(method, out _)!, shapes);
             var values = ValueModel.Build(function, environment);
             return (new(types, facts, method, environment.Shape, values, new(cells)), values);
@@ -2423,6 +2424,18 @@ internal static class ArchitectureChecks
         });
         check.True(typed.CellType(narrow) is GenericParameterRef { SharedReference: true } && typed.Locate(new LocalSym(LocalSpace.Frame, -8), 64) is { Kind: LocationKind.Local },
             "RGCTX 项的类型参数代入当前入口后，单元可以按引用定位");
+
+        // 当前实例的实参里还有外层的 T（内联证明的模板）：T 换成 T[] 只能一次，再代入就成了 T[][]。
+        var nested = new ArrayRef(parameter, 1);
+        var named = new Call(4, CallKind.Direct, Expr.C(1, 64))
+        {
+            Resolved = new MethodRef(get, [], [parameter]),
+            Arguments = [new FrameAddress(-8), new Symbol(SymbolKind.Method, new MethodRef(get, [], [parameter]))],
+            Sources = [Storage.Gpr(0), Storage.Gpr(1)],
+        };
+        var (once, onceValues) = Analyze(narrow, new MethodRef(fill, [], [nested]), named);
+        check.True(onceValues.Function.Blocks[0].Statements.OfType<Call>().Single() is var bound && once.Callee(bound) is { MethodArguments: [var argument] } && argument.Equals(nested),
+            "泛型实参里带类型参数时只代入一次");
 
         // 证据来自 ref this；另一调用的接收者读自单元，它的类型在证据收集之后才可知。
         var holder = new TypeDef { Index = 832, Name = "Holder", Namespace = "Tests", Assembly = "Tests.dll", Token = 0,
