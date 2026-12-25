@@ -12,10 +12,9 @@ Cpp2CS 是面向 Unity IL2CPP 的反编译器：从 IL2CPP 二进制与匹配的
 
 ## 构建
 
-需要 .NET 10 SDK。元数据解析使用 Il2CppDumper 子模块，CIL 写出使用 Mono.Cecil，C# 输出使用 ILSpy。
+需要 .NET 10 SDK。CIL 写出使用 Mono.Cecil，C# 输出使用 ILSpy。
 
 ```bash
-git submodule update --init
 dotnet build Cpp2CS.slnx -c Release
 ```
 
