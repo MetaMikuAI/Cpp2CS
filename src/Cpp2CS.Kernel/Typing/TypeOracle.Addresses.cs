@@ -62,7 +62,17 @@ public sealed partial class TypeOracle
     /// </summary>
     private Location? Either(Sym root, long offset, Sym index, int scale, int width)
     {
-        if (!MergedAddresses || scale * 8 != width || !ZeroOrOne(index, [])) return null;
+        if (choosing || !MergedAddresses || scale * 8 != width || !ZeroOrOne(index, [])) return null;
+        choosing = true;
+        try { return Choose(root, offset, index, scale, width); }
+        finally { choosing = false; }
+    }
+
+    /// <summary>正在按条件取地址。取定一路之后的地址不再按条件拆开：沿自己递推的地址每次都能再拆出一层，不会停。</summary>
+    private bool choosing;
+
+    private Location? Choose(Sym root, long offset, Sym index, int scale, int width)
+    {
         var syms = values.Syms;
         Sym At(long place) => syms.Binary(BinOp.Add, root, syms.Const(unchecked((ulong)place), 64), 64);
         var (first, second) = (At(offset), At(offset + scale));

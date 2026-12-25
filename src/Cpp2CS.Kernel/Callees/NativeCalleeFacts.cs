@@ -18,8 +18,10 @@ internal sealed class NativeCalleeFacts(ProgramFacts facts, bool recoverUnusedIn
     private bool inputCycle;
     internal readonly Dictionary<ulong, bool> unusedResultBuffers = new();
 
+    /// <summary>函数不读隐藏的返回缓冲区地址，即没有大结构返回值。目标须是函数的入口：跳到别的函数中间时说不准。</summary>
     internal bool UnusedResultBuffer(ulong entry)
     {
+        if (facts.Code.At(entry) is not { } range || range.Start != entry) return false;
         if (!unusedResultBuffers.TryGetValue(entry, out var unused))
         {
             var convention = inputLifter.Machine.Convention;
