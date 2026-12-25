@@ -1141,6 +1141,8 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
     public StackValue Load(TypeRef type, ulong bits)
     {
         if (IsHandle(type)) return StackValue.I8(bits);
+        // 句柄按它的值压栈，指向句柄的引用要能与它分开：读字段时一个就是结果，一个是地址。
+        if (type is ByRefRef { Element: var handle } && IsHandle(handle)) return StackValue.O(bits);
         switch (Types.Kind(type))
         {
             case TypeKind.Bool or TypeKind.Int:

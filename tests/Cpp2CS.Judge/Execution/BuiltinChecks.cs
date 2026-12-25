@@ -44,6 +44,21 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         ForwardingChain();
         UnreadReference();
         ConstrainedDispatch();
+        HandleReceiver();
+    }
+
+    /// <summary>句柄自己的实例方法：接收者是句柄所在的位置，读字段得到里面的值，不是这个位置的地址。</summary>
+    private void HandleReceiver()
+    {
+        if (Find("System.RuntimeTypeHandle", "get_Value") is not { } get || get.Method.Owner.Fields.FirstOrDefault(f => !f.IsStatic) is not { } value) return;
+        UnitBody Body(bool reads) => new(get, (b, il) =>
+        {
+            il.Emit(OpCodes.Ldarg_0);
+            if (reads) il.Emit(OpCodes.Ldfld, b.Field(new(value, get.DeclaringType)));
+            il.Emit(OpCodes.Ret);
+        });
+        Right(Body(true), "从接收者里读出句柄的值");
+        Wrong(Body(false), "返回的是接收者的地址");
     }
 
     /// <param name="covered">机器码要基本走到，免得样本根本没有用到这个内建；接收者的输入总不为空，检查它的分支走不到。</param>
