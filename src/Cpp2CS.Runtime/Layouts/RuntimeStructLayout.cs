@@ -77,6 +77,8 @@ public sealed record RuntimeStructLayout
     /// <summary>has_cctor 所在的字节与掩码。</summary>
     public required int ClassHasCctor { get; init; }
     public required int ClassHasCctorMask { get; init; }
+    /// <summary>内联的类初始化检查先看 has_cctor 再看 cctor_finished 时为 1；之后的版本只看后者，它对没有静态构造函数的类也置位。</summary>
+    public required int ClassInitTestsHasCctor { get; init; }
     public required int ClassVtable { get; init; }
 
     // VirtualInvokeData / Il2CppRuntimeInterfaceOffsetPair

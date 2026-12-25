@@ -5,7 +5,8 @@ namespace Cpp2CS.Facts;
 /// TypeInfo 槽位里的指针就是 Il2CppClass*。生成代码在取得它之后内联了类初始化检查、类型转换和静态字段访问，
 /// 三者读取的宽度不同，因此按宽度就能分出读的是哪个字段。
 /// </summary>
-public sealed record ClassLayoutEvidence(IReadOnlyDictionary<(long Offset, int Size), int> Reads)
+/// <param name="Bits">读出的一个字节只测其中几位时的偏移与掩码。</param>
+public sealed record ClassLayoutEvidence(IReadOnlyDictionary<(long Offset, int Size), int> Reads, IReadOnlyDictionary<(long Offset, int Mask), int>? Bits = null)
 {
     private const int Window = 16;
 
@@ -19,7 +20,15 @@ public sealed record ClassLayoutEvidence(IReadOnlyDictionary<(long Offset, int S
     public IReadOnlyList<string> Conflicts(RuntimeStructLayout layout)
     {
         var conflicts = new List<string>();
-        Expect(1, ("typeHierarchyDepth", layout.ClassTypeHierarchyDepth));
+        if (layout.ClassInitTestsHasCctor == 0) Expect(1, ("typeHierarchyDepth", layout.ClassTypeHierarchyDepth));
+        else
+        {
+            Expect(1, ("typeHierarchyDepth", layout.ClassTypeHierarchyDepth), ("has_cctor", layout.ClassHasCctor));
+            // 只差位域里的位置的几种布局由此分开。
+            var tested = (Bits ?? new Dictionary<(long, int), int>()).Where(b => b.Key.Offset == layout.ClassHasCctor).ToArray();
+            if (tested.Where(b => b.Key.Mask == layout.ClassHasCctorMask).Sum(b => b.Value) * 2 <= tested.Sum(b => b.Value) || tested.Length == 0)
+                conflicts.Add($"has_cctor 应当是 +0x{layout.ClassHasCctor:x} 的 0x{layout.ClassHasCctorMask:x} 位，实际测试的是 {(tested.Length == 0 ? "别处" : string.Join("、", tested.OrderByDescending(b => b.Value).Take(3).Select(b => $"0x{b.Key.Mask:x}（{b.Value} 处）")))}");
+        }
         Expect(4, ("cctor_finished_or_no_cctor", layout.ClassCctorFinishedOrNoCctor));
         Expect(8, ("static_fields", layout.ClassStaticFields), ("element_class", layout.ClassElementClass));
         return conflicts;
@@ -44,14 +53,15 @@ public sealed record ClassLayoutEvidence(IReadOnlyDictionary<(long Offset, int S
     public static ClassLayoutEvidence Collect(ICodeMap map, ICodeScan scan, UsageSlots usages, IMachine machine)
     {
         var reads = new Dictionary<(long Offset, int Size), int>();
+        var bits = new Dictionary<(long Offset, int Mask), int>();
         for (var i = 0; i < map.Functions.Count; i++)
         {
             if (map.Functions[i].Region != CodeRegion.Managed) continue;
             foreach (var reference in scan.Of(i))
                 if (HoldsClass(map.Image, usages, reference) is { } holdsClass)
-                    Follow(machine, reference.Site, map.Functions[i].End, holdsClass, reads);
+                    Follow(machine, reference.Site, map.Functions[i].End, holdsClass, reads, bits);
         }
-        return new(reads);
+        return new(reads, bits);
     }
 
     /// <summary>引用取得 TypeInfo 槽位里的指针时为 true，取得槽位的地址（直接构造，或经 GOT 读出）时为 false，与 TypeInfo 槽位无关时为 null。</summary>
@@ -64,15 +74,25 @@ public sealed record ClassLayoutEvidence(IReadOnlyDictionary<(long Offset, int S
     }
 
     /// <summary>从取得指针的指令起沿直线代码走，记录经它读取类的偏移。条件分支只看不跳转的一侧，遇到调用或无条件转移停止。</summary>
-    private static void Follow(IMachine machine, ulong site, ulong end, bool holdsClass, Dictionary<(long Offset, int Size), int> reads)
+    private static void Follow(IMachine machine, ulong site, ulong end, bool holdsClass, Dictionary<(long Offset, int Size), int> reads, Dictionary<(long Offset, int Mask), int> bits)
     {
         var held = new Dictionary<Storage, Pointer>();
+        var bytes = new Dictionary<Storage, long>();
         var statements = new List<Stmt>();
         Pointer? Of(Expr value) => value switch
         {
             Read { Width: 64 } read => held.TryGetValue(read.Storage, out var known) ? known : null,
             Binary { Op: BinOp.Add, Left: var left, Right: Const offset } => Of(left) is { } known ? known with { Offset = known.Offset + (long)offset.Value } : null,
             Load { Width: 64 } load => Of(load.Address) is { Class: false, Offset: 0 } ? new Pointer(true, 0) : null,
+            _ => null,
+        };
+        // 从类里读出的一个字节，可能已扩展到整个寄存器。
+        long? ByteOf(Expr value) => value switch
+        {
+            Read read => bytes.TryGetValue(read.Storage, out var known) ? known : null,
+            Load { Width: 8 } load => Of(load.Address) is { Class: true } at ? at.Offset : null,
+            Ir.Convert convert => ByteOf(convert.Operand),
+            Extract { Low: 0 } low => ByteOf(low.Operand),
             _ => null,
         };
         var pc = site;
@@ -88,7 +108,11 @@ public sealed record ClassLayoutEvidence(IReadOnlyDictionary<(long Offset, int S
                     foreach (var part in ExprMap.Walk(operand))
                         if (part is Load load && Of(load.Address) is { Class: true } at)
                             reads[(at.Offset, load.Width / 8)] = reads.GetValueOrDefault((at.Offset, load.Width / 8)) + 1;
+                        else if (part is Binary { Op: BinOp.And, Right: Const mask } and && ByteOf(and.Left) is { } tested)
+                            bits[(tested, (int)mask.Value)] = bits.GetValueOrDefault((tested, (int)mask.Value)) + 1;
                 if (statement is not Assign assign) continue;
+                if (ByteOf(assign.Value) is { } read) bytes[assign.Target] = read;
+                else bytes.Remove(assign.Target);
                 var value = pc != site ? Of(assign.Value) : assign.Target.Bank == Bank.Gpr ? new Pointer(holdsClass, 0) : null;
                 if (value is { } known) held[assign.Target] = known;
                 else held.Remove(assign.Target);

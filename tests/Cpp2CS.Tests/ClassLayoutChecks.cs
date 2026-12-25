@@ -61,7 +61,9 @@ internal static class ClassLayoutChecks
         Metadata(check);
     }
 
-    private static Dictionary<(long, int), int> Collect(byte[] body, bool x64, params CodeRef[] references)
+    private static Dictionary<(long, int), int> Collect(byte[] body, bool x64, params CodeRef[] references) => new(Evidence(body, x64, references).Reads);
+
+    private static ClassLayoutEvidence Evidence(byte[] body, bool x64, params CodeRef[] references)
     {
         var code = new Code(body, x64, references);
         UsageSlot Slot(ulong address, UsageKind kind) => new(address, new Usage(kind, 0, "test"), 1, 0);
@@ -70,7 +72,7 @@ internal static class ClassLayoutChecks
             Slots = new Dictionary<ulong, UsageSlot> { [Klass] = Slot(Klass, UsageKind.TypeInfo), [Literal] = Slot(Literal, UsageKind.StringLiteral) },
             UnreferencedDecodable = new Dictionary<ulong, Usage>(), SlotAddressBeforeCall = new Dictionary<ulong, int>(),
         };
-        return new(ClassLayoutEvidence.Collect(code, code, usages, code).Reads);
+        return ClassLayoutEvidence.Collect(code, code, usages, code);
     }
 
     private static void Reads(Assertions check)
@@ -113,6 +115,14 @@ internal static class ClassLayoutChecks
         var reads = Collect(x64, true, load);
         check.True(reads.Count == 3 && reads.GetValueOrDefault((0xE4, 4)) == 1 && reads.GetValueOrDefault((0x130, 1)) == 1 && reads.GetValueOrDefault((0xB8, 8)) == 1,
             $"x64 按宽度读出三个字段，调用之后停止：{string.Join("、", reads.Select(r => $"{r.Key}={r.Value}"))}");
+
+        // 位域里的一位：直接测，或先扩展到整个寄存器再与。
+        static uint TestBit(int t, int bit) => 0x36000000u | (uint)bit << 19 | 2u << 5 | (uint)t;
+        static uint AndOne(int d, int n) => 0x12000000u | (uint)n << 5 | (uint)d;
+        IReadOnlyDictionary<(long, int), int> Tested(params uint[] words) => Evidence(words.SelectMany(BitConverter.GetBytes).ToArray(), false, load).Bits ?? new Dictionary<(long, int), int>();
+        check.True(Tested(Ldr(0, 8, 0), LdrB(9, 0, 0x133), AndOne(10, 9)) is { Count: 1 } one && one.GetValueOrDefault((0x133, 1)) == 1, "ARM64 与一个常量");
+        check.True(Tested(Ldr(0, 8, 0), LdrB(9, 0, 0x133), TestBit(9, 2)).Keys.All(k => k == (0x133, 4)), "ARM64 测一位");
+        check.Equal(0, Tested(Ldr(0, 8, 0), LdrB(9, 0, 0x133), Mov(9, 1), AndOne(10, 9)).Count, "寄存器改写之后不再是读出的字节");
     }
 
     private static void Tables(Assertions check)
@@ -137,6 +147,15 @@ internal static class ClassLayoutChecks
         ClassLayoutEvidence Mixed(int matched) => new(new Dictionary<(long, int), int>
             { [(0xE0, 4)] = matched, [(0xE4, 4)] = 10 - matched, [(0x130, 1)] = 10, [(0x40, 8)] = 10 });
         check.True(Mixed(6).Conflicts(table).Count == 0 && Mixed(5).Conflicts(table).Count == 1, "过半相符才算相符");
+
+        // 较早的版本先看 has_cctor：只差这一位位置的几种布局由测试的掩码分开。
+        var early = RuntimeLayoutTable.Get("2020.3.30f1", TargetAbi.Itanium);
+        ClassLayoutEvidence Flagged(int mask) => new(new Dictionary<(long, int), int> { [(early.ClassCctorFinishedOrNoCctor, 4)] = 10, [(early.ClassHasCctor, 1)] = 10, [(0xB8, 8)] = 10 },
+            new Dictionary<(long, int), int> { [(early.ClassHasCctor, mask)] = 10 });
+        check.Equal(1, early.ClassInitTestsHasCctor, "2020.3 的类初始化检查先看 has_cctor");
+        check.Equal(0, Flagged(early.ClassHasCctorMask).Conflicts(early).Count, "has_cctor 的位置与掩码都相符");
+        check.True(Flagged(early.ClassHasCctorMask * 2).Conflicts(early) is [var bit] && bit.Contains("has_cctor"), "has_cctor 的掩码不符");
+        check.True((Flagged(early.ClassHasCctorMask) with { Bits = null }).Conflicts(early) is [var untested] && untested.Contains("别处"), "没有测过这一位时不算相符");
     }
 
     private static void Metadata(Assertions check)

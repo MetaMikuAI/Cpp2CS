@@ -14,8 +14,8 @@ internal static class CompleteArm
 {
     internal enum Operation { Metadata, ClassConstructor, ClassLayout, MethodRgctx, NativeResolve }
 
-    /// <summary>标志的写法：位宽、就绪时的取值、标志属于谁（元数据是标志字节的地址，其余是类或方法的表达式）。</summary>
-    private sealed record Shape(Operation Kind, ulong Ready, Func<IdiomState, Expr, Load, Expr?> Subject);
+    /// <summary>标志的写法：就绪时的取值、标志属于谁（元数据是标志字节的地址，其余是类或方法的表达式）。没就绪时的取值不写就是 0。</summary>
+    private sealed record Shape(Operation Kind, ulong Ready, Func<IdiomState, Expr, Load, Expr?> Subject, Func<RuntimeStructLayout, ulong>? Pending = null);
 
     private static readonly Shape[] Shapes =
     [
@@ -23,6 +23,9 @@ internal static class CompleteArm
         new(Operation.Metadata, 1, (state, _, flag) => flag is { Width: 8, Address: Const at } && state.owner.guardSections.Any(s => s.Contains(at.Value)) ? at : null),
         // il2cpp_codegen_runtime_class_init_inline 的 cctor_finished_or_no_cctor
         new(Operation.ClassConstructor, 1, (state, _, flag) => flag.Width == 32 ? Owner(flag, state.facts.RuntimeLayout.ClassCctorFinishedOrNoCctor) : null),
+        // 较早的版本先看 has_cctor，再看 cctor_finished。没有静态构造函数也算就绪；里面一层换成初始化之后，外面这一层直接到达它。
+        new(Operation.ClassConstructor, 0, (state, _, flag) => state.facts.RuntimeLayout is { ClassInitTestsHasCctor: 1 } layout && flag.Width == 8 ? Owner(flag, layout.ClassHasCctor) : null,
+            layout => (ulong)layout.ClassHasCctorMask),
         // InitializedTypeInfo 的 initialized_and_no_error 位
         new(Operation.ClassLayout, 1, (state, condition, flag) => IsBitTest(condition, flag) ? Owner(flag, state.facts.RuntimeLayout.ClassBitflags1) : null),
         // il2cpp_rgctx_is_initialized：指针不为空
@@ -314,7 +317,7 @@ internal static class CompleteArm
         if (TopLoadsPass.TopLoads(condition).Distinct().ToArray() is not [var flag] || !state.defs.Intact(tested, condition)) return null;
         foreach (var shape in Shapes)
             if (shape.Subject(state, condition, flag) is { } subject
-                && DirectionPass.Direction(condition, ReplacePass.Replace(flag, 0)) is { } incomplete
+                && DirectionPass.Direction(condition, ReplacePass.Replace(flag, shape.Pending?.Invoke(state.facts.RuntimeLayout) ?? 0)) is { } incomplete
                 && DirectionPass.Direction(condition, ReplacePass.Replace(flag, shape.Ready)) == 1 - incomplete)
                 return (shape, subject, incomplete);
         return null;

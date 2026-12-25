@@ -104,6 +104,23 @@ internal static class CompleteArmChecks
         Kept("类构造隔着直通的块：标志已知的入边之前没有做过初始化", Split(), false);
         Kept("类构造隔着直通的块：标志已知的入边之前做过初始化", Split(Construct(type, 0x18)), true);
 
+        // 较早的版本先看有没有静态构造函数，再看执行过没有。
+        MachineFunction Nested(DefinitionRef of, int offset, int mask) => Graph(
+            (0, [new Branch(0, new Compare(Cond.Ne, new Binary(BinOp.And, new Load(Field(new Symbol(SymbolKind.Class, of), offset), 8), Expr.C((ulong)mask, 8), 8), Expr.C(0, 8)), 0x8, 0x20)]),
+            (0x8, [If(Ready(type), 0x20, 0x10)]), (0x10, [Construct(type), new Jump(0x18, 0x20)]), (0x20, [new Return(0x20)]));
+        bool Settles(MachineFunction function, bool tests)
+        {
+            var early = new ProgramFacts(facts.Base with { RuntimeLayout = layout with { ClassInitTestsHasCctor = tests ? 1 : 0 } });
+            var state = new IdiomState(new IdiomRewriter(early), function);
+            while (state.CompleteArms()) { }
+            return !function.Blocks.SelectMany(b => b.Statements).Any(s => s is Branch) && function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Count() == 1;
+        }
+        var (flagAt, flagBit) = (layout.ClassHasCctor, layout.ClassHasCctorMask);
+        check.True(Settles(Nested(type, flagAt, flagBit), true), "先看有没有静态构造函数的两层检查合成一次初始化");
+        check.True(!Settles(Nested(type, flagAt, flagBit), false), "只看完成标志的版本里，外面一层是普通判断");
+        check.True(!Settles(Nested(type, flagAt, flagBit * 2), true), "测的是位域里别的位");
+        check.True(!Settles(Nested(unrelated, flagAt, flagBit), true), "两层看的不是同一个类");
+
         // 另一条入边上是两次读取之差，不是已知的标志。
         Load Counter() => new(Field(Self, 0x18), 64);
         Kept("另一条入边上是两次读取之差", Graph((0, [new Branch(0, new Use(new Variable(Storage.Gpr(1), 0), 1), 0x10, 0x18)]),

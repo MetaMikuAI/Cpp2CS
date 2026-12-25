@@ -84,6 +84,9 @@ F1(ClassPackingSize, Il2CppClass, packingSize)
 BYTE(ClassBitflags1, Il2CppClass, initialized_and_no_error)
 BYTE(ClassBitflags2, Il2CppClass, is_vtable_initialized)
 FLAG(ClassHasCctor, Il2CppClass, has_cctor)
+// 没有静态构造函数的类也把“已完成”置位之后，内联的初始化检查只看这一个标志；之前先看 has_cctor。
+template <class T> int classInitTestsHasCctor() { if constexpr (HAS(T, cctor_finished_or_no_cctor)) return 0; else return 1; }
+static int classInitRun = (printf("ClassInitTestsHasCctor %d\n", classInitTestsHasCctor<Il2CppClass>()), 0);
 F1(ClassVtable, Il2CppClass, vtable)
 
 SIZE(VirtualInvokeDataSize, VirtualInvokeData)
