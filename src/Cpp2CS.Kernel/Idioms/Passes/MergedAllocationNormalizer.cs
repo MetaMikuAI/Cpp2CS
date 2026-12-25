@@ -13,7 +13,7 @@ internal static class MergedAllocationNormalizer
 {
     public static bool Run(MachineFunction function)
     {
-        var changed = false;
+        var changed = DropChecks(function);
         foreach (var block in function.Blocks)
             foreach (var phi in block.Statements.OfType<Phi>().ToArray())
                 if (block.Statements.Contains(phi) && Allocations(function, block, phi) is { } allocations)
@@ -29,6 +29,15 @@ internal static class MergedAllocationNormalizer
                     changed = true;
                 }
         return changed;
+    }
+
+    /// <summary>刚分配的对象不为空。有的版本在调用构造函数之前照样判一次空，判空夹在分配与合流之间就移不过去。</summary>
+    private static bool DropChecks(MachineFunction function)
+    {
+        var allocated = function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Where(c => c.Op?.Kind == OpKind.NewObject).Select(c => c.Defines.FirstOrDefault()).OfType<Variable>().ToHashSet();
+        if (allocated.Count == 0) return false;
+        allocated.IntersectWith(function.Blocks.SelectMany(b => b.Statements).OfType<Phi>().SelectMany(p => p.Sources));
+        return allocated.Count > 0 && function.Blocks.Sum(b => b.Statements.RemoveAll(s => s is Call { Op.Kind: OpKind.NullCheck, Arguments: [Use { Width: 64 } subject] } && allocated.Contains(subject.Variable))) > 0;
     }
 
     /// <summary>同一个块里来源完全相同的 φ 是同一个值。</summary>

@@ -79,7 +79,7 @@ internal static class MergedAllocationChecks
         check.True(!Seen(stored: true), "反例：合流块里构造之前写过本帧的槽，处理块可能读它");
 
         // 几处抛出合用一个尾巴：里层两条路径先合，外层再与第三条合，构造在外层合流之后的另一个块里。
-        int Remaining(DefinitionRef third, bool leaked = false)
+        int Remaining(DefinitionRef third, bool leaked = false, bool? selfTested = null)
         {
             var (a, b, c, inner, outer) = (new Variable(Storage.Gpr(4), 1), new Variable(Storage.Gpr(4), 2), new Variable(Storage.Gpr(4), 3), new Variable(Storage.Gpr(4), 4), new Variable(Storage.Gpr(4), 5));
             Expr Test(ulong value) => new Compare(Cond.Eq, new Use(argument, 64), Expr.C(value, 64));
@@ -93,7 +93,7 @@ internal static class MergedAllocationChecks
                 new(0x50) { End = 0x60, Statements = [new Phi(0x50, inner, [a, b]), new Jump(0x54, 0x60)] },
                 new(0x60) { End = 0x70, Statements = [new Phi(0x60, outer, [c, inner]), new Jump(0x64, 0x70)] },
                 // 分配与合流之间隔着一个直通的块。
-                new(0x28) { End = 0x30, Statements = [new Nop(0x28, "InitMetadata"), new Jump(0x2c, 0x50)] },
+                new(0x28) { End = 0x30, Statements = [new Nop(0x28, "InitMetadata"), .. selfTested is not { } self ? Array.Empty<Stmt>() : [new Call(0x2a, CallKind.Direct, Expr.C(0, 64)) { Op = new(OpKind.NullCheck, null), Arguments = [new Use(self ? a : argument, 64)] }], new Jump(0x2c, 0x50)] },
                 new(0x70) { End = 0x80, Statements = [new Call(0x70, CallKind.Direct, Expr.C(entry, 64)) { Sources = [Storage.Gpr(4), Storage.Gpr(1)], Arguments = [new Use(outer, 64), new Use(argument, 64)] }, new Return(0x74)] },
             ];
             foreach (var (from, to) in new[] { (0, 4), (0, 1), (1, 3), (1, 2), (2, 7), (7, 5), (3, 5), (4, 6), (5, 6), (6, 8) }) MachineFunction.AddEdge(blocks[from], blocks[to]);
@@ -106,5 +106,7 @@ internal static class MergedAllocationChecks
         check.Equal(1, Remaining(type), "两层合流、构造在后面的块里：只剩一次分配");
         check.Equal(2, Remaining(new DefinitionRef(plain, [])), "反例：外层那条路径分配的是别的类型，只合里层");
         check.Equal(2, Remaining(type, leaked: true), "反例：对象在合流之前已经存到别处，外层不合");
+        check.Equal(1, Remaining(type, selfTested: true), "刚分配的对象在合流之前判过空，照样合并");
+        check.Equal(3, Remaining(type, selfTested: false), "反例：分配与合流之间判的是别的对象，可能先抛出");
     }
 }
