@@ -114,6 +114,13 @@ public sealed partial class TypeOracle
         }
     }
 
+    /// <summary>支配 block 的条件分支已经判定 value 为零。</summary>
+    public bool ZeroAt(Sym value, Block block)
+    {
+        var zero = values.Syms.Const(0, value.Width);
+        return Known(values.Syms.Compare(Cond.Eq, value, zero), block) == true || Known(values.Syms.Compare(Cond.Ne, value, zero), block) == false;
+    }
+
     /// <summary>由支配 block 的条件分支决定的 condition 真假；沿支配树找不到时为 null。</summary>
     private bool? Known(Sym condition, Block block)
     {

@@ -46,6 +46,7 @@ internal sealed partial class BodyBuilder
             return currentOutput is not null && currentBlock is { } at && oracle.NonNullAt(sym, at, currentIndex) ? unboxed
                 : new ChoiceValue(new ComparisonValue(Cond.Ne, held, new ConstantValue(0, typed, 64), types.Boolean), unboxed, new ComposedValue(parameter, []), parameter, Width(parameter));
         }
+        if (BorrowedZero(sym, expected)) return new ConstantValue(0, expected!, Width(expected!));
         if (sym is not LocalSym && locals.TryGetValue(sym, out var known) && (sym is not OpSym || Computed(sym))) return Coerce(known, expected, address);
         if (shared.Count > 0 && sym is OpSym narrow && (oracle.ModularArithmetic(narrow) ?? oracle.TypeOf(narrow)) is { } carrier && types.Kind(carrier) == TypeKind.Int && Cut(sym, carrier, address) is { } cut)
             return Coerce(cut, expected, address);
@@ -113,6 +114,20 @@ internal sealed partial class BodyBuilder
                 return Hole(address, $"值 {unknown.Reason}", expected);
         }
         return Hole(address, $"值 {sym}", expected);
+    }
+
+    /// <summary>
+    /// 源码写的是 0、0f 或 null，寄存器里却是别的变量：支配这里的分支已经判定那个变量为零，编译器就拿它当零用。
+    /// 两者的类型分属整数、浮点与引用中不同的两类时才这样看；同一类的照原样写变量。
+    /// </summary>
+    private bool BorrowedZero(Sym sym, TypeRef? expected)
+    {
+        // 32 位的变量零扩展之后当引用用。
+        if (sym is ConcatSym { Parts: [var low, .. var rest] } && rest.All(SymTable.IsZero)) sym = SymTable.Resolve(low);
+        if (expected is null || currentBlock is not { } block || sym is ConstSym || oracle.TypeOf(sym) is not { } natural) return false;
+        int Class(TypeRef type) => ManagedTypes.IsReferenceType(type) ? 3 : types.Kind(type) switch { TypeKind.Int => 1, TypeKind.Float or TypeKind.Double => 2, _ => 0 };
+        var (from, to) = (Class(natural), Class(expected));
+        return from != 0 && to != 0 && from != to && oracle.ZeroAt(sym, block);
     }
 
     /// <summary>

@@ -90,6 +90,7 @@ internal static class ContractChecks
         ClassInitializationChecks.Run(check);
         ClassLayoutChecks.Run(check);
         SharedComputationChecks.Run(check);
+        BorrowedZeroChecks.Run(check);
         AddressEmissionChecks.Run(check);
         InternalCallAndHelperChecks.Run(check);
         ExternCallChecks.Run(check);
