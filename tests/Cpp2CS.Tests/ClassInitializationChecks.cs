@@ -143,7 +143,9 @@ internal static class ClassInitializationChecks
         var stringType = AddType("mscorlib.dll", "System", "String", false, TypeAttributes.Public | TypeAttributes.Sealed);
         var runtimeHelpers = AddType("mscorlib.dll", "System.Runtime.CompilerServices", "RuntimeHelpers", false,
             TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed | TypeAttributes.BeforeFieldInit);
-        corlib.AddRange([valueType, objectType, stringType, runtimeHelpers]);
+        var math = AddType("mscorlib.dll", "System", "Math", false, TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed);
+        corlib.AddRange([valueType, objectType, stringType, runtimeHelpers, math]);
+        math.BaseType = new DefinitionRef(objectType, []);
         valueType.BaseType = new DefinitionRef(objectType, []);
         stringType.BaseType = new DefinitionRef(objectType, []);
         runtimeHelpers.BaseType = new DefinitionRef(objectType, []);
@@ -160,6 +162,15 @@ internal static class ClassInitializationChecks
         };
         methods.Add(driver);
         driverType.Methods = [driver];
+        // Math 只剩下 Floor，其余被裁掉。
+        var floor = new MethodDef
+        {
+            Index = 1, Owner = math, Name = "Floor", Token = 0,
+            Attributes = MethodAttributes.Public | MethodAttributes.Static, ImplAttributes = MethodImplAttributes.InternalCall, Slot = -1,
+            ReturnType = new DefinitionRef(primitives["Double"], []), Parameters = [new ParameterDef("d", new DefinitionRef(primitives["Double"], []), ParameterAttributes.None, null, false)],
+        };
+        methods.Add(floor);
+        math.Methods = [floor];
 
         var mscorlib = new AssemblyDef
         {
@@ -194,8 +205,15 @@ internal static class ClassInitializationChecks
         check.True(managed.CorlibMethod("System.Runtime.CompilerServices.RuntimeHelpers", "RunClassConstructor", managed.Int32) is null,
             "签名不符时不返回补入声明");
 
+        check.True(managed.CorlibMethod("System.Math", "Floor", managed.Double)?.Method == floor, "元数据里还在的方法不补");
+        check.True(managed.CorlibMethod("System.Math", "Truncate", managed.Double) is { Method: { IsSupplemental: true, IsStatic: true } } truncate && truncate.Method.ReturnType.Equals(managed.Double),
+            "被裁掉的数值方法按公开签名补上");
+        check.True(managed.CorlibMethod("System.Math", "Truncate", managed.Single) is null, "没有的重载不补");
+        check.True(managed.CorlibMethod("System.BitConverter", "Int32BitsToSingle", managed.Int32) is null, "所在类型也不在时不补");
+
         var skeleton = new Skeleton(model, managed);
-        check.Equal(1, skeleton.SupplementalMethods.Count, "骨架构造时挂入可适用的补入声明");
+        // RunClassConstructor，以及 Math 除 Floor 之外的六个。
+        check.Equal(7, skeleton.SupplementalMethods.Count, "骨架构造时挂入可适用的补入声明");
         var definition = skeleton.Method(run!.Method);
         check.True(!definition.HasBody && definition.ImplAttributes == Mono.Cecil.MethodImplAttributes.InternalCall,
             "补入声明是无方法体的 InternalCall 占位声明");

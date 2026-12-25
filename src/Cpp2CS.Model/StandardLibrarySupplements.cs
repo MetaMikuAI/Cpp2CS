@@ -42,7 +42,25 @@ public static class StandardLibrarySupplements
                 + "libil2cpp 内部调用表仅登记 RunClassConstructor(System.IntPtr)（libil2cpp.icalls:250，实现于 icalls/mscorlib/System.Runtime.CompilerServices/RuntimeHelpers.cpp:77-86），"
                 + "与初始化检查慢路径 codegen/il2cpp-codegen-il2cpp.cpp:250-253（il2cpp-codegen-il2cpp.h:665-671）同调 il2cpp::vm::Runtime::ClassInit；"
                 + "由 ldtoken 所得句柄非空，两者在此行为等价（占位声明上的 InternalCall 标志仅为无体静态方法写法，不代表真实实现形式）"),
+        // 生成代码把这些方法内联成一两条指令，游戏自己没有调用时连同声明一起被裁掉。
+        Pure("Math", "Truncate", "Double", "Double", "d"),
+        Pure("Math", "Floor", "Double", "Double", "d"),
+        Pure("Math", "Ceiling", "Double", "Double", "a"),
+        Pure("Math", "Round", "Double", "Double", "a"),
+        Pure("Math", "Sqrt", "Double", "Double", "d"),
+        Pure("Math", "Abs", "Double", "Double", "value"),
+        Pure("Math", "Abs", "Single", "Single", "value"),
+        Pure("BitConverter", "SingleToInt32Bits", "Int32", "Single", "value"),
+        Pure("BitConverter", "Int32BitsToSingle", "Single", "Int32", "value"),
+        Pure("BitConverter", "DoubleToInt64Bits", "Int64", "Double", "value"),
+        Pure("BitConverter", "Int64BitsToDouble", "Double", "Int64", "value"),
     ];
+
+    /// <summary>只由一个数值实参算出结果的公开静态方法。</summary>
+    private static Entry Pure(string owner, string name, string result, string parameter, string parameterName) => new(
+        "mscorlib.dll", $"System.{owner}", name, $"System.{result}", [($"System.{parameter}", parameterName)],
+        MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig, MethodImplAttributes.InternalCall,
+        $"mscorlib 公开声明 public static {result} {owner}.{name}({parameter})；占位声明上的 InternalCall 标志仅为无体静态方法写法");
 
     internal static MethodRef? TryGet(
         ManagedTypes types,

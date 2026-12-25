@@ -89,13 +89,13 @@ internal static class FloatSignBitChecks
             && syms.Floating(syms.Slice(mixed, 96, 32), 32) is ConcatSym, "各道掩码不同时只有清掉最高位的那一道是绝对值");
     }
 
-    /// <summary>方法体只有一条返回语句时，按完整流程写出的返回值；<paramref name="math"/> 是核心库的 System.Math 里有的重载。</summary>
-    private static (ManagedValue? Value, IReadOnlyList<string> Holes) Returned(string input, string output, Func<Expr, Expr> value, params (string Name, string Type)[] math)
+    /// <summary>方法体只有一条返回语句时，按完整流程写出的返回值；<paramref name="math"/> 是核心库的 System.Math 里有的重载，为 null 时连这个类型都没有。</summary>
+    private static (ManagedValue? Value, IReadOnlyList<string> Holes) Returned(string input, string output, Func<Expr, Expr> value, params (string Name, string Type)[]? math)
     {
         var f = new FoldedCallChecks.Fixture();
         TypeRef Named(string name) => name switch { "float" => f.Types.Single, "double" => f.Types.Double, "int" => f.Types.Int32, _ => f.Types.Int64 };
-        var library = f.AddType("mscorlib.dll", "Math", TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed, ns: "System");
-        foreach (var (name, type) in math) f.AddMethod(library, name, MethodAttributes.Public | MethodAttributes.Static, Named(type), 0x06000500u + (uint)f.Model.Methods.Count, f.Param("value", Named(type)));
+        var library = math is null ? null : f.AddType("mscorlib.dll", "Math", TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed, ns: "System");
+        foreach (var (name, type) in math ?? []) f.AddMethod(library!, name, MethodAttributes.Public | MethodAttributes.Static, Named(type), 0x06000500u + (uint)f.Model.Methods.Count, f.Param("value", Named(type)));
         var method = new MethodRef(f.AddMethod(f.AddType("Tests.dll", "Host", TypeAttributes.Public), "Sign", MethodAttributes.Public | MethodAttributes.Static, Named(output), 0x06000400, f.Param("value", Named(input))), [], []);
         var facts = f.BuildFacts([]);
         var signature = facts.Abi.Machine(method, out _)!;
@@ -129,7 +129,7 @@ internal static class FloatSignBitChecks
         }
     }
 
-    /// <summary>核心库按需剪裁，没人用到的数学方法不在里面。</summary>
+    /// <summary>核心库按需剪裁，没人用到的数学方法不在里面：类型还在时补上公开的声明，类型也不在时写不出来。</summary>
     private static void MissingLibrary(Assertions check)
     {
         Expr Clear(Expr x) => new Binary(BinOp.And, x, Expr.C(Expr.Mask(x.Width) >> 1, x.Width), x.Width);
@@ -140,29 +140,31 @@ internal static class FloatSignBitChecks
             foreach (var (name, write) in new (string, Func<Expr, Expr>)[] { ("清", Clear), ("置", Set) })
             {
                 check.True(Rewritten(Returned(type, type, write, ("Abs", type)).Value), $"有 Math.Abs({type}) 时{name}最高位写成绝对值");
+                check.True(Rewritten(Returned(type, type, write, ("Abs", other)).Value), $"Math.Abs({type}) 被裁掉时{name}最高位照样写成绝对值");
                 // 不改写时置最高位仍写成位运算；清最高位本来就写不出来，留洞的原因不是缺方法。
-                var (plain, holes) = Returned(type, type, write, ("Abs", other));
-                check.True(!Rewritten(plain) && (name == "置" ? holes.Count == 0 : !holes.Any(h => h.Contains("核心库"))), $"反例：只有另一个重载时{name} {type} 的最高位不改写：{plain}{string.Join("；", holes)}");
+                var (plain, holes) = Returned(type, type, write, null);
+                check.True(!Rewritten(plain) && (name == "置" ? holes.Count == 0 : !holes.Any(h => h.Contains("核心库"))), $"反例：核心库没有 Math 时{name} {type} 的最高位不改写：{plain}{string.Join("；", holes)}");
             }
             check.True(Rewritten(Returned(type, type, x => new Binary(BinOp.Xor, x, Expr.C(1UL << (x.Width - 1), x.Width), x.Width)).Value), "相反数有对应的 IL 指令，不需要核心库");
-            var absolute = Returned(type, type, x => new Unary(UnOp.FAbs, x, x.Width), ("Abs", other));
-            check.True(absolute.Holes.Count == 1 && !Rewritten(absolute.Value), $"反例：指令就是取绝对值、核心库没有 Math.Abs({type}) 时留洞：{absolute.Value}{string.Join("；", absolute.Holes)}");
+            check.True(Returned(type, type, x => new Unary(UnOp.FAbs, x, x.Width), ("Abs", other)) is { Holes.Count: 0, Value: UnaryValue { Op: UnOp.FAbs } }, $"Math.Abs({type}) 被裁掉时用补上的声明");
+            var absolute = Returned(type, type, x => new Unary(UnOp.FAbs, x, x.Width), null);
+            check.True(absolute.Holes.Count == 1 && !Rewritten(absolute.Value), $"反例：指令就是取绝对值、核心库没有 Math 时留洞：{absolute.Value}{string.Join("；", absolute.Holes)}");
             check.True(Returned(type, type, x => new Unary(UnOp.FSqrt, x, x.Width), ("Sqrt", "double")) is { Holes.Count: 0, Value: UnaryValue { Op: UnOp.FSqrt } }, $"{type} 的平方根用双精度的重载");
-            var root = Returned(type, type, x => new Unary(UnOp.FSqrt, x, x.Width), ("Sqrt", "float"));
-            check.True(root.Holes.Count == 1 && !Rewritten(root.Value), $"反例：核心库没有 Math.Sqrt(double) 时留洞：{root.Value}{string.Join("；", root.Holes)}");
+            var root = Returned(type, type, x => new Unary(UnOp.FSqrt, x, x.Width), null);
+            check.True(root.Holes.Count == 1 && !Rewritten(root.Value), $"反例：核心库没有 Math 时平方根留洞：{root.Value}{string.Join("；", root.Holes)}");
             // 折回的模板带来的运算在写出前再查一次。
-            bool Writable(string overload)
+            bool Writable(string? overload)
             {
                 var f = new FoldedCallChecks.Fixture();
-                var library = f.AddType("mscorlib.dll", "Math", TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed, ns: "System");
+                var library = overload is null ? null : f.AddType("mscorlib.dll", "Math", TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed, ns: "System");
                 TypeRef named = type == "float" ? f.Types.Single : f.Types.Double;
-                f.AddMethod(library, "Abs", MethodAttributes.Public | MethodAttributes.Static, named, 0x06000500, f.Param("value", overload == "float" ? f.Types.Single : f.Types.Double));
+                if (library is not null) f.AddMethod(library, "Abs", MethodAttributes.Public | MethodAttributes.Static, named, 0x06000500, f.Param("value", overload == "float" ? f.Types.Single : f.Types.Double));
                 var caller = new MethodRef(f.AddMethod(f.AddType("Tests.dll", "Host", TypeAttributes.Public), "Sign", MethodAttributes.Public | MethodAttributes.Static, named, 0x06000400, f.Param("value", named)), [], []);
                 var width = f.Types.Bits(named);
                 var body = new ManagedBody(caller, [new ManagedBlock(0, [new ManagedReturn(0, new UnaryValue(UnOp.FAbs, new ArgumentValue(0, named, width), named, width))])]);
                 return new Cpp2CS.Output.BodyValidation(f.Types, Cpp2CS.Output.EmissionPolicy.Recovered, caller).Check(body, true) is null;
             }
-            check.True(Writable(type) && !Writable(other), $"反例：写出前发现核心库没有 Math.Abs({type})");
+            check.True(Writable(type) && Writable(other) && !Writable(null), $"反例：写出前发现核心库没有 Math（{type}）");
         }
     }
 }
