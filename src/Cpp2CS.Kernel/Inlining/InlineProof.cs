@@ -160,7 +160,7 @@ internal sealed class InlineProof
     private RegionProver.Outcome Prove(RegionProver prover, Program program, EntryFacts facts, ulong block, int index, Candidate candidate, Func<TracePoint, bool> anchor,
         Func<ManagedBody, bool>? useful = null, (ulong Block, int Index)? site = null)
     {
-        var key = (candidate.Method, candidate.Kind, candidate.Constructed?.Variable, block, index, candidate.Exact, site);
+        var key = (candidate.Method, candidate.Kind, candidate.Constructed?.Variable, block, index, candidate.Exact, candidate.Superseded, site);
         var at = facts.At(block, index);
         if (memo.TryGetValue(key, out var known) && (ReferenceEquals(known.Body, program.Body) || Holds(known))) return known.Outcome with { Steps = 0 };
         var outcome = prover.Prove(program, facts, block, index, candidate, anchor, useful);
@@ -174,7 +174,7 @@ internal sealed class InlineProof
 
     private IReadOnlyList<MethodRef> witnesses = [];
     private sealed record Attempted(ManagedBody Body, RegionProver.Outcome Outcome, EntryFacts.State Facts, (ulong Address, ManagedBlock Block)[]? Visited);
-    private readonly Dictionary<(MethodRef, ReplacementKind, Variable?, ulong, int, bool, (ulong, int)?), Attempted> memo = [];
+    private readonly Dictionary<(MethodRef, ReplacementKind, Variable?, ulong, int, bool, bool, (ulong, int)?), Attempted> memo = [];
 
     // ---- 入口 ----
 
@@ -1054,6 +1054,7 @@ internal sealed class InlineProof
             var reasons = new List<string>();
             var done = false;
             MethodRef? empty = null;
+            var superseded = new List<(int Count, Candidate Candidate, ulong Block, int Start)>();
             foreach (var definition in pending.Allocated.Definition.Methods.Where(m => m.Name == ".ctor" && !m.IsStatic))
             {
                 var method = new MethodRef(definition, pending.Allocated.Arguments, []);
@@ -1065,20 +1066,10 @@ internal sealed class InlineProof
                 {
                     if (Spent) { reasons.Add(Exhausted); break; }
                     if (Misplaced(program, facts, variable, pending, allocation, (block, start)) is { } misplaced) { nearest ??= misplaced; continue; }
-                    var outcome = Prove(prover, program, facts, block, start, new Candidate(method, template, ReplacementKind.Construct, local),
-                        point => point.Block == anchor.Block && point.Statement == anchor.Index, Whole, anchor);
-                    if (InlineTrace.For(caller.Method))
-                    {
-                        InlineTrace.Template(caller.Method, template.Body);
-                        InlineTrace.Write($"  构造 {pending.Allocated} {definition.Name}({definition.Parameters.Count}) 起点 0x{block:x}:{start} 进度 {outcome.Progress} 步 {outcome.Steps}：{outcome.Failure ?? outcome.Form}");
-                        foreach (var note in outcome.Plans) InlineTrace.Write($"    方案 {note}");
-                    }
-                    if (outcome.Body is { } replaced)
-                    {
-                        body = Adopt(replaced, program.Blocks[block].Statements[start].Address, $"construct+{outcome.Form}", method);
-                        done = true;
-                        break;
-                    }
+                    var candidate = new Candidate(method, template, ReplacementKind.Construct, local);
+                    var outcome = Try(candidate, block, start);
+                    if (done) break;
+                    if (outcome.Superseded is { } count) superseded.Add((count, candidate with { Superseded = true }, block, start));
                     nearest ??= outcome.Failure;
                 }
                 if (done) break;
@@ -1093,8 +1084,32 @@ internal sealed class InlineProof
                     made.Address, "construct+empty", empty);
                 done = true;
             }
+            // 没有写入全部对得上的构造函数，才接受只差在写过的位置又被改写的。
+            foreach (var (_, candidate, block, start) in superseded.OrderBy(s => s.Count))
+            {
+                if (done || Spent) break;
+                Try(candidate, block, start);
+            }
             if (done) constructed.Add(variable);
             else failed[variable] = reasons.Count == 0 ? "没有构造函数" : string.Join("；", reasons.Distinct().Take(3));
+
+            RegionProver.Outcome Try(Candidate candidate, ulong block, int start)
+            {
+                var (method, template) = (candidate.Method, candidate.Template);
+                var outcome = Prove(prover, program, facts, block, start, candidate, point => point.Block == anchor.Block && point.Statement == anchor.Index, Whole, anchor);
+                if (InlineTrace.For(caller.Method))
+                {
+                    InlineTrace.Template(caller.Method, template.Body);
+                    InlineTrace.Write($"  构造 {pending.Allocated} {method.Method.Name}({method.Method.Parameters.Count}) 起点 0x{block:x}:{start} 进度 {outcome.Progress} 步 {outcome.Steps}：{outcome.Failure ?? outcome.Form}");
+                    foreach (var note in outcome.Plans) InlineTrace.Write($"    方案 {note}");
+                }
+                if (outcome.Body is { } replaced)
+                {
+                    body = Adopt(replaced, program.Blocks[block].Statements[start].Address, $"construct+{outcome.Form}", method);
+                    done = true;
+                }
+                return outcome;
+            }
         }
         return body;
     }
@@ -1157,24 +1172,31 @@ internal sealed class InlineProof
             if (program.Blocks[current].Statements[^1] is not ManagedJump { Edge.Target: var next }) break;
             current = next;
         }
-        foreach (var definition in parent.Definition.Methods.Where(m => m.Name == ".ctor" && !m.IsStatic))
+        var candidates = parent.Definition.Methods.Where(m => m.Name == ".ctor" && !m.IsStatic).Select(m => new MethodRef(m, parent.Arguments, []))
+            .Where(m => evidence.CallFailure(m, new ArgumentValue(-1, owner, 64).Type, null) is null)
+            .SelectMany(m => Template(m) is { } template ? starts.Select(s => (Candidate: new Candidate(m, template, ReplacementKind.BaseConstructor), Start: s)) : []);
+        // 先找写入全部对得上的；都没有时，才接受只差在写过的位置又被改写的。
+        var superseded = new List<(int Count, Candidate Candidate, (ulong, int) Start)>();
+        return Search(candidates) ?? Search(superseded.OrderBy(s => s.Count).Select(s => (s.Candidate, s.Start)).ToArray()) ?? body;
+
+        ManagedBody? Search(IEnumerable<(Candidate Candidate, (ulong, int) Start)> tries)
         {
-            var method = new MethodRef(definition, parent.Arguments, []);
-            if (Template(method) is not { } template || evidence.CallFailure(method, new ArgumentValue(-1, owner, 64).Type, null) is not null) continue;
-            foreach (var (block, index) in starts)
+            foreach (var (candidate, (block, index)) in tries)
             {
-                if (Spent) return body;
-                var outcome = Prove(prover, program, facts, block, index, new Candidate(method, template, ReplacementKind.BaseConstructor), _ => true, Single);
+                if (Spent) return null;
+                var (method, template) = (candidate.Method, candidate.Template);
+                var outcome = Prove(prover, program, facts, block, index, candidate, _ => true, Single);
                 if (InlineTrace.For(caller.Method))
                 {
                     InlineTrace.Template(caller.Method, template.Body);
-                    InlineTrace.Write($"  基类构造 {parent} {definition.Parameters.Count} 起点 0x{block:x}:{index} 进度 {outcome.Progress} 步 {outcome.Steps}：{outcome.Failure ?? outcome.Form}");
+                    InlineTrace.Write($"  基类构造 {parent} {method.Method.Parameters.Count} 起点 0x{block:x}:{index} 进度 {outcome.Progress} 步 {outcome.Steps}：{outcome.Failure ?? outcome.Form}");
                     foreach (var note in outcome.Plans) InlineTrace.Write($"    方案 {note}");
                 }
                 if (outcome.Body is { } replaced) return Adopt(replaced, program.Blocks[block].Statements[index].Address, $"base+{outcome.Form}", method);
+                if (outcome.Superseded is { } count) superseded.Add((count, candidate with { Superseded = true }, (block, index)));
             }
+            return null;
         }
-        return body;
     }
 
     /// <summary>object 的构造函数什么也不做，内联之后不留痕迹：在入口补上对它的调用。入口还会再走到时补在那里就不止一次。</summary>

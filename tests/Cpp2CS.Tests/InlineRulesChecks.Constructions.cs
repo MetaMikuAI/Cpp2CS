@@ -58,8 +58,39 @@ internal static partial class InlineRulesChecks
         {
             var what = visible ? "基类构造看得见" : "基类构造也内联没了";
             check.True(Built(f, Caller(visible, 9), visible, Template(visible)) is { Arguments: [ArgumentValue { Index: 0 }] } made && made.Constructor.Method == f.Create, $"{what}：两个字段的写入收进构造函数，实参由字段写入定出");
-            check.True(Built(f, Caller(visible, 8), visible, Template(visible)) is null, $"反例，{what}：写进字段的内容与构造函数不同，写不成");
+            // 构造函数写的 9 紧接着被调用方的 8 盖掉，编译器只留下后一次写入。
+            ManagedStatement[] initial = [.. visible ? [f.Base(1, f.This)] : Array.Empty<ManagedStatement>(), f.Set(2, f.This, f.Next, nine), f.Set(3, f.This, f.Kind, x), new ManagedReturn(4, null)];
+            check.True(Built(f, Body(Env.Ref(f.Caller), [.. visible ? [f.Base(0x11, f.Made)] : Array.Empty<ManagedStatement>(), f.Set(0x12, f.Made, f.Next, new ConstantValue(8, f.E.Int32, 32)), f.Set(0x13, f.Made, f.Kind, x), new ManagedReturn(0x14, f.Made)]), visible, initial) is { Arguments: [ArgumentValue { Index: 0 }] } && Left() is [(var kept, 8)] && kept == f.Next, $"{what}：初值被改写过的字段，后一次写入留在构造之后");
+            check.True(Built(f, Body(Env.Ref(f.Caller), [.. visible ? [f.Base(0x12, f.Made)] : Array.Empty<ManagedStatement>(), f.Set(0x13, f.Made, f.Kind, x), new ManagedReturn(0x14, f.Made)]), visible, Template(visible)) is null,
+                $"反例，{what}：构造函数写的字段，调用方根本没有写过");
         }
+        check.True(Built(f, Caller(true, 8), true, Template(true)) is null, "反例：两次写入之间隔着一次调用，编译器删不掉前一次，不是改写");
+        // 写入全部对得上的优先；都对不上时，被改写的最少的优先。
+        var exact = f.E.AddMethod(f.Node, ".ctor", Constructor, f.E.Void, ("kind", f.E.Int32), ("unused", f.E.Int32));
+        (MethodRef, ManagedBody)[] Another(ulong next, bool kind) => [(Env.Ref(exact), Body(Env.Ref(exact), f.Set(1, f.This, f.Next, new ConstantValue(next, f.E.Int32, 32)), f.Set(2, f.This, f.Kind, kind ? x : nine), new ManagedReturn(3, null)))];
+        check.True(Built(f, Caller(false, 8), false, Template(false), more: Another(8, true))?.Constructor.Method == exact, "写入全部对得上的构造函数，优先于要靠改写才对得上的");
+        check.True(Built(f, Caller(false, 8), false, Template(false), more: Another(7, false))?.Constructor.Method == f.Create, "两个构造函数都要靠改写才对得上：取被改写的字段少的");
+        f.Node.Methods = [.. f.Node.Methods.Where(m => m != exact)];
+
+        // 派生类的构造函数：基类构造写的初值被派生类盖掉。
+        var leaf = f.E.AddType(f.E.App, "App", "Leaf", TypeAttributes.Public | TypeAttributes.Class, f.Type);
+        var derived = f.E.AddMethod(leaf, ".ctor", Constructor, f.E.Void, ("x", f.E.Int32));
+        ManagedStatement[] Derived(ulong? next, bool visible)
+        {
+            var self = new ArgumentValue(-1, Env.Ref(leaf), 64);
+            return [.. visible ? [f.Base(1, self)] : Array.Empty<ManagedStatement>(), .. next is { } value ? [f.Set(2, self, f.Next, new ConstantValue(value, f.E.Int32, 32))] : Array.Empty<ManagedStatement>(), f.Set(3, self, f.Kind, x), new ManagedReturn(4, null)];
+        }
+        bool Chained(ulong? next, bool visible = true)
+        {
+            written = Fold(f.E, derived, Body(Env.Ref(derived), Derived(next, visible)), (Env.Ref(f.Root), Body(Env.Ref(f.Root), new ManagedReturn(1, null))), (Env.Ref(f.Create), Body(Env.Ref(f.Create), [.. visible ? [f.Base(1, f.This)] : Array.Empty<ManagedStatement>(), f.Set(2, f.This, f.Next, nine), f.Set(3, f.This, f.Kind, x), new ManagedReturn(4, null)]))).Body;
+            return written.Blocks.SelectMany(b => b.Statements).OfType<ManagedCall>().Select(c => c.Invocation).ToArray() is [{ Arguments: [ArgumentValue { Index: 0 }], Receiver: ArgumentValue { Index: -1 }, Method.Method: var called }] && called == f.Create;
+        }
+        check.True(Chained(9) && Left().Length == 0, "基类构造整个内联：写回 base(x)");
+        check.True(Chained(8) && Left() is [(var own, 8)] && own == f.Next, "基类构造写的初值被派生类改写：写回 base(x)，派生类的写入留在后面");
+        check.True(Chained(8, visible: false) && Left() is [(var last, 8)] && last == f.Next && written!.Blocks[0].Statements is [ManagedCall, ManagedStore, ManagedReturn], "区域里没有调用时，派生类的写入也留在 base(x) 之后，不提到它前面");
+        check.True(!Chained(null), "反例：基类构造写的字段没有出现，不能认定调用过它");
+
+        (FieldDef Field, ulong Value)[] Left() => [.. written!.Blocks.SelectMany(b => b.Statements).OfType<ManagedStore>().Select(s => (((FieldValue)s.Target).Field.Field, s.Value is ConstantValue constant ? constant.Bits : ulong.MaxValue))];
 
         // 构造函数开头是一次内存屏障，它在第一次用到对象之前：区域从分配处算起，屏障收进构造函数，构造之后的那次留在外面。
         var fence = f.E.AddMethod(f.E.AddType(f.E.Core, "System.Threading", "Interlocked", TypeAttributes.Public | TypeAttributes.Class), "MemoryBarrier", MethodAttributes.Public | MethodAttributes.Static, f.E.Void);
@@ -74,7 +105,7 @@ internal static partial class InlineRulesChecks
         check.True(Built(f, Caller(false, 9), false, Template(false), more: empty)?.Constructor.Method == f.Create, "能把字段写入收进去的构造函数优先于什么也不做的");
         check.True(Built(f, Caller(false, 8), false, Template(false), more: empty)?.Constructor.Method == plain, "收不进去时写成什么也不做的构造函数，字段写入留在外面");
         (MethodRef, ManagedBody)[] writes = [(Env.Ref(plain), Body(Env.Ref(plain), f.Set(1, f.This, f.Kind, nine), new ManagedReturn(2, null)))];
-        check.True(Built(f, Caller(false, 8), false, Template(false), more: writes) is null, "反例：无参构造函数写了字段，不能当作什么也没做");
+        check.True(Built(f, Body(Env.Ref(f.Caller), f.Set(0x11, f.Made, f.Next, x), new ManagedReturn(0x12, f.Made)), false, Template(false), more: writes) is null, "反例：无参构造函数写了字段，不能当作什么也没做");
 
         // 0：分配；1：循环，里面第一次用到对象；2：返回。
         ManagedBody Looped(bool inside) => new(Env.Ref(f.Caller),

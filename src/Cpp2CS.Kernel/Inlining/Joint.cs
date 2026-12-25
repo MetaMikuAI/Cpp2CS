@@ -79,6 +79,8 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     public Term[]? Formals { get; init; }
     /// <summary>发现：模板没有返回值时，它做出的值（构造函数写成的新值）。</summary>
     public Func<SideState, Term?>? Produced { get; init; }
+    /// <summary>见 <see cref="Candidate.Superseded"/>：调用方改写过的初值不参加形参的绑定。</summary>
+    public bool Superseded { get; init; }
     /// <summary>发现：模板中按“调用方内联了它”立即展开的调用点（前几轮失败在这些调用点上等待）。</summary>
     public IReadOnlySet<(Program, int, int)> Eager { get; init; } = new HashSet<(Program, int, int)>();
     private Solver Solver => interpreter.Solver;
@@ -639,7 +641,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     {
         // 模板自己的局部在返回之后不再存在，不参加绑定。
         path = new JointPath { A = path.A.Clone(), B = path.B, Phi = path.Phi, CellMap = path.CellMap, CellMapInverse = path.CellMapInverse };
-        path.A.Writes = path.A.Writes.RemoveAll(w => Own(w.Location));
+        path.A.Writes = path.A.Writes.RemoveAll(w => Own(w.Location) || Superseded && Rewritten(w));
         var mark = Solver.Mark;
         if (SameHeap(path, false) is null) return;
         Solver.Undo(mark);
@@ -658,6 +660,13 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         SameHeap(path, false);
 
         static bool Written(TracePoint point, Term location) => point.Writes.Any(w => ReferenceEquals(w.Location, location));
+        bool Rewritten((Term Location, Term Value) initial)
+        {
+            if (!Initial(Solver.Fold(path.Phi, initial.Value))) return false;
+            var location = MapCells(Terms, path.CellMap, Solver.Fold(path.Phi, initial.Location));
+            var last = path.B.Writes.LastOrDefault(w => ReferenceEquals(w.Location, location));
+            return last.Location is not null && !ReferenceEquals(Solver.Fold(path.Phi, last.Value), Solver.Fold(path.Phi, initial.Value));
+        }
     }
 
     /// <summary>
@@ -730,6 +739,9 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     }
 
     // ---- 堆与上下文 ----
+
+    /// <summary>与实参和内存都无关的初值。</summary>
+    internal static bool Initial(Term value) => value.IsConstant || value.IsAtom(AtomKind.Text);
 
     /// <summary>发现：位置在模板一侧展开出来的帧里（调用方的局部编号为 0）。</summary>
     internal static bool Own(Term location) => location.Root == RootKind.Cell && location.Aux != 0;

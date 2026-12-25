@@ -22,6 +22,11 @@ internal sealed record Candidate(MethodRef Method, Program Template, Replacement
     /// 共享代码分不出它们。
     /// </summary>
     public bool Exact { get; init; }
+    /// <summary>
+    /// 模板写过常量初值的位置，调用方在区域里已经改写成别的值也算数：构造函数内联之后，初值紧接着被覆盖，编译器只留下后一次写入。
+    /// 写回时后一次写入留在调用之后。只用于必定调用过某个构造函数的替换；普通方法没有这个前提，不能凭一个对不上的值认定调用过。
+    /// </summary>
+    public bool Superseded { get; init; }
 }
 
 /// <summary>证明的入口：调用方在起点的状态（局部的值、共同的初始堆、路径条件、已初始化类型、实参）。</summary>
@@ -60,6 +65,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         public bool Decided { get; init; }
         /// <summary>按方法入口到这里已知的事实，这里根本走不到。</summary>
         public bool Unreachable { get; init; }
+        /// <summary>没有证成，但有出口只差在模板写过的几个位置被调用方改写过：可以按 <see cref="Candidate.Superseded"/> 再试。</summary>
+        public int? Superseded { get; init; }
     }
 
     /// <summary>见 <see cref="Joint.ReadOnly"/>。</summary>
@@ -266,6 +273,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         public required Candidate Candidate { get; init; }
         /// <summary>模板的形参（下标 0 为 this）。</summary>
         public Term[] Formals { get; set; } = [];
+        /// <summary>有出口只差在模板写过的位置被调用方改写过时，这样的位置最少有几个。</summary>
+        public int? Superseded { get; set; }
         /// <summary>
         /// 传新局部地址的 out 形参（按形参序号）。调用方只用取回的值、不把它放在内存里时，内联后 out 的写入就没有了，在调用方找不到对应的位置。
         /// 值类型的构造函数同样只写它的接收者（序号 -1）：新值整个放在寄存器里，或直接拼进别的值里，没有自己的位置。
@@ -399,6 +408,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
                 Settled = p => Exits(attempt, new PathOutcome(p, null), out unsettled, true).Count > 0,
                 Eager = new HashSet<(Program, int, int)>(eager),
                 Strict = attempt.Strict,
+                Superseded = attempt.Candidate.Superseded,
                 ReadOnly = ReadOnly, OnlyContents = OnlyContents,
                 Opened = Opened,
                 Formals = [.. attempt.Formals, .. attempt.Contents0.Values],
@@ -497,7 +507,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
                 reached = true;
                 var snapshot = Snapshot(point);
                 var phi = outcome.Path.Phi;
-                var differs = writes.FirstOrDefault(w =>
+                bool Differs((Term Location, Term Value) w)
                 {
                     var location = Joint.MapCells(attempt.Terms, outcome.Path.CellMap, attempt.Solver.Fold(phi, w.Location));
                     if (strict && location.HasFormal) return true;
@@ -507,7 +517,15 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
                     var actual = interpreter.ReadScalar(snapshot, location, new Leaf(FieldPath.Empty, HintOf(mappedValue), mappedValue.Width, mappedValue.Bit), false);
                     var trial = new Dictionary<Term, Term>(ReferenceEqualityComparer.Instance);
                     return actual is null || !attempt.Solver.MatchUnder(phi, mappedValue, actual, trial) || strict && trial.Count > 0;
-                });
+                }
+                bool Rewritten((Term Location, Term Value) w)
+                {
+                    var location = Joint.MapCells(attempt.Terms, outcome.Path.CellMap, attempt.Solver.Fold(phi, w.Location));
+                    return Joint.Initial(attempt.Solver.Fold(phi, w.Value)) && !location.HasFormal && snapshot.Writes.Any(o => ReferenceEquals(o.Location, location));
+                }
+                var differs = writes.FirstOrDefault(w => Differs(w) && !(attempt.Candidate.Superseded && Rewritten(w)));
+                if (differs.Location is not null && !strict && attempt.Candidate is { Superseded: false, Kind: ReplacementKind.Construct or ReplacementKind.BaseConstructor }
+                    && writes.Where(Differs).ToArray() is var lost && lost.All(Rewritten)) attempt.Superseded = Math.Min(attempt.Superseded ?? int.MaxValue, lost.Length);
                 if (differs.Location is not null)
                 {
                     var location = attempt.Solver.Fold(phi, differs.Location);
@@ -1044,6 +1062,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         Outcome Done(Outcome outcome) => outcome with
         {
             Steps = meter.Used,
+            Superseded = attempt.Superseded,
             Plans = notes.ToImmutableList(),
             Profile = $"发现 {discovered} 出口 {exited - discovered} 合成 {syntheses}/{synthesized} 复核 {validations}/{validated} ms",
         };
@@ -1396,6 +1415,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         foreach (var (location, value) in Whole(attempt, OwnWrites(attempt, chosen[0]).ToList()))
         {
             var parts = Parts(attempt, location, value);
+            // 模板自己也写的位置，调用方是在改写它的初值，只能留在调用之后。
+            if (attempt.Candidate.Superseded && parts.Any(p => chosen.Any(e => Overwrites(attempt, e, p.Location)))) continue;
             if (!chosen.All(e => parts.All(p => Early(e, p.Location, p.Value))) || Location(attempt, before, location, Use.Write) is not { } place
                 || Reify(attempt, before, value, place.Type) is not { } written) continue;
             moved.Add(location);
@@ -1578,6 +1599,9 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         Writes = [.. side.Writes.Select(w => (Location: solver.Apply(w.Location), Value: solver.Apply(w.Value))).Reverse().DistinctBy(w => w.Location, ReferenceEqualityComparer.Instance).Reverse()],
     };
 
+    private static bool Overwrites(Attempt attempt, Exit exit, Term location) => exit.Path.Path.A.Writes
+        .Any(w => ReferenceEquals(Joint.MapCells(attempt.Terms, exit.Path.Path.CellMap, attempt.Solver.Fold(exit.Path.Path.Phi, w.Location)), location));
+
     /// <summary>
     /// 一个出口的续接：出口处活跃、在区域内被改写的局部写成调用后的表达式（各路径必须一致）；调用方在区域内多出的写入移到调用之后；
     /// 出口语句含待证访问时以调用后的值改写。
@@ -1752,9 +1776,11 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         var template = Applied(attempt.Solver, exit.Path.Path.A);
         var snapshot = Snapshot(exit.Point);
         var phi = exit.Path.Path.Phi;
+        // 正在构造的对象还没有交给别处，但区域之后就靠它：构造函数之外写的字段照样要写出来。
+        var created = attempt.Candidate is { Kind: ReplacementKind.Construct, Constructed: { } constructed } ? exit.Point.Env.GetValueOrDefault(constructed.Variable) : null;
         foreach (var (location, value) in exit.Point.Writes)
         {
-            if (TermTable.Immutable(location) || interpreter.Private(snapshot, location)) continue;
+            if (TermTable.Immutable(location) || interpreter.Private(snapshot, location) && !(created is not null && location.Root == RootKind.Field && ReferenceEquals(location.Args[0], created))) continue;
             var templateLocation = Joint.MapCells(attempt.Terms, exit.Path.Path.CellMapInverse, attempt.Solver.Fold(phi, location));
             var templateValue = Joint.MapCells(attempt.Terms, exit.Path.Path.CellMapInverse, value);
             var leaf = new Leaf(FieldPath.Empty, value.Hint ?? types.Int32, value.Width, value.Bit);
