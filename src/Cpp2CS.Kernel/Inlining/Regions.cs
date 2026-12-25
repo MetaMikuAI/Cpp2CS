@@ -1310,6 +1310,41 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
     private static bool OtherInstance(TypeRef held, TypeRef declaring) => held is DefinitionRef x && declaring is DefinitionRef y
         && ReferenceEquals(x.Definition, y.Definition) && !x.Equals(y);
 
+    /// <summary>
+    /// 模板不读的叶子解不出来，单看它不知道原来是什么。包着它的结构体里，解出的叶子都读自同一处的对应字段时，传进去的就是那里的整个结构体，
+    /// 没解出的也从那里取。看最里面一层有解出叶子的结构体；各叶子不在同一处时原样返回。
+    /// </summary>
+    private static Term Unread(Attempt attempt, Term content)
+    {
+        if (content is not { Kind: TermKind.Tuple, HasFormal: true, Key: DefinitionRef structure } || attempt.Interpreter.Leaves(structure) is var leaves && leaves.Length != content.Args.Length) return content;
+        var terms = attempt.Terms;
+        var parts = content.Args.ToArray();
+        for (var i = 0; i < parts.Length; i++)
+        {
+            if (!content.Args[i].HasFormal) continue;
+            if (terms.IsView(structure, i) || !content.Args[i].IsAtom(AtomKind.Formal)) return content;
+            var fields = leaves[i].Path.Fields;
+            for (var depth = fields.Length - 1; depth >= 0 && ReferenceEquals(parts[i], content.Args[i]); depth--)
+            {
+                var solved = Enumerable.Range(0, parts.Length).Where(k => !content.Args[k].HasFormal && leaves[k].Path.Count > depth && leaves[k].Path.Fields.Take(depth).SequenceEqual(fields.Take(depth))).ToArray();
+                if (solved.Length == 0) continue;
+                var places = solved.Select(k => Place(content.Args[k], leaves[k].Path.Fields.Skip(depth).ToArray())).Distinct().ToArray();
+                if (places is not [{ } place]) return content;
+                parts[i] = terms.Read(place.Version, terms.Append(place.Location, terms.Path(fields.Skip(depth).ToArray())), leaves[i].Width, leaves[i].Bit);
+            }
+            if (ReferenceEquals(parts[i], content.Args[i])) return content;
+        }
+        return terms.Tuple(structure, parts);
+
+        // 读的是哪个结构体的 inner 字段：结构体的位置与读取的时刻。
+        (Term Location, int Version)? Place(Term leaf, FieldRef[] inner)
+        {
+            if (leaf is not { Kind: TermKind.Read, Location: var location } || location.Root is RootKind.Length or RootKind.StringLength or RootKind.Bound
+                || TermTable.PathOf(location) is var path && !(path.Count >= inner.Length && path.Fields.Skip(path.Count - inner.Length).SequenceEqual(inner))) return null;
+            return terms.Truncate(location, path.Count - inner.Length) is { } whole ? (whole, leaf.Aux) : null;
+        }
+    }
+
     private ManagedBody? Synthesize(Attempt attempt, Exit[] chosen, Plan plan, IReadOnlyList<(LocalValue Local, Term Content)> handed, out string form, out string? failure)
     {
         form = plan.Form;
@@ -1345,10 +1380,10 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
                 arguments[i] = attempt.Interpreter.IsStruct(type) ? new ComposedValue(type, []) : new ConstantValue(0, type, types.ValueWidth(type));
             else { failure = $"实参 {i} 没有确定"; return null; }
         }
-        // 新局部在调用之前写好内容，再传它的地址。每片叶子都要解出：模板不读的叶子看不出原来是什么。
+        // 新局部在调用之前写好内容，再传它的地址。每片叶子都要解出。
         ManagedValue? Filled(int index, LocalValue local)
         {
-            var content = attempt.Solver.Apply(attempt.Contents0[index]);
+            var content = Unread(attempt, attempt.Solver.Apply(attempt.Contents0[index]));
             if (content.HasFormal || Reify(attempt, before, content, local.Type) is not { } value) return null;
             before.Prelude!.Add(new ManagedAssignment(at, local, value));
             return new AddressValue(local);

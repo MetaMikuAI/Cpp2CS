@@ -95,6 +95,7 @@ internal sealed class EntryFacts
     private readonly Func<ManagedCall, bool>? readOnly;
     private readonly Func<ManagedCall, bool>? nonNull;
     private readonly Func<ManagedCall, IReadOnlyList<TemplateSummaries.Post>>? posts;
+    private readonly Func<MethodRef, bool>? onlyBuilds;
     private readonly Dictionary<ulong, State> entries = [];
     /// <summary>取过地址或被改写过的实参：它们的内容会变，其余按值传递的结构体实参在整个方法中不变。</summary>
     private readonly HashSet<int> changing = [];
@@ -105,12 +106,15 @@ internal sealed class EntryFacts
     /// <param name="readOnly">折回的调用只读，不改变内存。</param>
     /// <param name="nonNull">折回的调用从不返回空。原生代码里内联的方法体说明了这一点，后面不再判空；折回之后要由被调方法得知。</param>
     /// <param name="posts">折回的调用返回时，它写过的字段里是什么。</param>
-    public EntryFacts(Program program, Func<ManagedCall, bool>? readOnly = null, Func<ManagedCall, bool>? nonNull = null, Func<ManagedCall, IReadOnlyList<TemplateSummaries.Post>>? posts = null)
+    /// <param name="onlyBuilds">构造函数只写正在构造的对象，不改变按引用传给它的内容。</param>
+    public EntryFacts(Program program, Func<ManagedCall, bool>? readOnly = null, Func<ManagedCall, bool>? nonNull = null, Func<ManagedCall, IReadOnlyList<TemplateSummaries.Post>>? posts = null,
+        Func<MethodRef, bool>? onlyBuilds = null)
     {
         this.program = program;
         this.readOnly = readOnly;
         this.nonNull = nonNull;
         this.posts = posts;
+        this.onlyBuilds = onlyBuilds;
         var body = program.Body;
         foreach (var statement in body.Blocks.SelectMany(b => b.Statements))
         {
@@ -275,9 +279,10 @@ internal sealed class EntryFacts
         ManagedValues.Walk(value).Any(v => v is LocalValue l && l.Variable.Equals(variable));
 
     /// <summary>表达式中读内存（随写入与屏障变化）的子值；长度不变。</summary>
-    private IEnumerable<ManagedValue> MemoryReads(ManagedValue value) => ManagedValues.Walk(value).Where(v => v switch
+    /// <param name="at">给出时按程序点判断：取过地址的局部，在地址交出去之前也没有别处碰得到。</param>
+    private IEnumerable<ManagedValue> MemoryReads(ManagedValue value, State? at = null) => ManagedValues.Walk(value).Where(v => v switch
     {
-        FieldValue f => !LocalRooted(f.Receiver),
+        FieldValue f => !(LocalRooted(f.Receiver) || at is { Detached: false } && RootLocal(f) is { } local && !at.Escaped.Contains(local.Variable)),
         StaticFieldValue or ArrayElementValue or IndirectValue => true,
         _ => false,
     });
@@ -289,8 +294,6 @@ internal sealed class EntryFacts
         FieldValue f => !ManagedTypes.IsReferenceType(f.Receiver.Type) && f.Receiver.Type is not (ByRefRef or PointerRef) && LocalRooted(f.Receiver),
         _ => false,
     };
-
-    private bool ReadsMemory(ManagedValue value) => MemoryReads(value).Any();
 
     private static bool Clobbers(ManagedValue target, ManagedValue read) =>
         MemoryFootprint.MayAlias(MemoryFootprint.Of(target), MemoryFootprint.Of(read));
@@ -309,7 +312,7 @@ internal sealed class EntryFacts
         Kill(facts, v => Mentions(v, variable));
     }
 
-    private void Barrier(State facts) => Kill(facts, ReadsMemory);
+    private void Barrier(State facts) => Kill(facts, v => MemoryReads(v, facts).Any());
 
     private static LocalValue? RootLocal(ManagedValue value) => value switch
     {
@@ -370,7 +373,10 @@ internal sealed class EntryFacts
                 return;
             case NewObjectValue created when !Interpreter.Retains(created.Constructor):
                 for (var i = 0; i < created.Arguments.Count; i++)
-                    if (created.Arguments[i] is AddressValue { Target: var lent } && i < created.Constructor.Method.Parameters.Count && created.Constructor.Concrete(created.Constructor.Method.Parameters[i].Type) is ByRefRef) Lend(lent, facts);
+                    if (created.Arguments[i] is AddressValue { Target: var lent } && i < created.Constructor.Method.Parameters.Count && created.Constructor.Concrete(created.Constructor.Method.Parameters[i].Type) is ByRefRef)
+                    {
+                        if (RootLocal(lent) is null && RootArg(lent) is null || onlyBuilds?.Invoke(created.Constructor) != true) Lend(lent, facts);
+                    }
                     else EscapeAddresses(created.Arguments[i], facts);
                 return;
             case AddressValue address:
@@ -539,7 +545,7 @@ internal sealed class EntryFacts
                     }
                     EscapeAddresses(s.Value, facts);
                     EscapeAddresses(s.Target, facts);
-                    Kill(facts, v => MemoryReads(v).Any(read => Clobbers(s.Target, read)));
+                    Kill(facts, v => MemoryReads(v, RootLocal(s.Target) is null ? facts : null).Any(read => Clobbers(s.Target, read)));
                     foreach (var key in facts.Known.Keys.Where(k => Clobbers(s.Target, k)).ToArray()) facts.Known.Remove(key);
                     if (RootArg(s.Target) is { } holding) Reassign(facts, holding.Index);
                     if (Evaluable(s.Target) && Evaluable(s.Value) && s.Target is not IndirectValue && Settled(s.Target, facts) && Settled(s.Value, facts)) facts.Known[s.Target] = s.Value;

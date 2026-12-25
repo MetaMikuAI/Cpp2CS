@@ -95,6 +95,8 @@ internal static partial class InlineRulesChecks
         Access_WholeStructArgument(check);
         Access_StructUsedByFields(check);
         Access_StructArgumentIsStable(check);
+        Access_ConstructorOnlyReads(check);
+        Access_UnreadLeafComesAlong(check);
         Access_NegatedFlag(check);
         Access_BoxedBaseCall(check);
         Access_Terms(check);
@@ -503,6 +505,70 @@ internal static partial class InlineRulesChecks
             var facts = new EntryFacts(Recovery.Inlining.Program.Compile(f.One(caller, f.Let(0x10, copy, f.Arg(0, type)),
                 new ManagedStore(0x11, f.Field(f.Arg(written ? 0 : 1, type), fields[1]), f.Int(5)), new ManagedReturn(0x12, f.Int(1))), f.E.Types)).At(0, 2);
             check.Equal(!written, facts.Vars.ContainsKey(copy.Variable), written ? "事实：结构体实参改过字段之后，与先前抄下的那一份不同" : "事实：改的是另一个实参");
+        }
+    }
+
+    /// <summary>
+    /// 判过 task.source 非空之后，new Awaiter(ref task) 借用了 task 的地址：构造函数只写新值时，判过的条件仍然成立；
+    /// 它改写了 task，或还调用了别的方法时不成立。
+    /// </summary>
+    private static void Access_ConstructorOnlyReads(Assertions check)
+    {
+        foreach (var kind in new[] { "只读", "改写", "调用", "没有方法体" })
+        {
+            var f = new Lab();
+            var source = f.Class("Source");
+            var (task, parts) = f.Struct("Task", ("source", Env.Ref(source)), ("token", f.E.Int32));
+            var (awaiter, held) = f.Struct("Awaiter", ("task", Env.Ref(task)));
+            var type = Env.Ref(task);
+            var constructor = f.E.AddMethod(awaiter, ".ctor", MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, f.E.Void, ("task", new ByRefRef(type)));
+            var given = new IndirectValue(new ArgumentValue(0, new ByRefRef(type), 64), type, 0);
+            ManagedStatement[] extra = kind switch
+            {
+                "改写" => [new ManagedStore(2, f.Field(given, parts[0]), f.Null(Env.Ref(source)))],
+                "调用" => [f.Call(2, f.Look, null, null)],
+                _ => [],
+            };
+            var template = f.One(constructor, [new ManagedStore(1, f.Field(new ArgumentValue(-1, new ByRefRef(Env.Ref(awaiter)), 64), held[0]), given), .. extra, new ManagedReturn(3, null)]);
+            var caller = f.Caller(f.E.Int32, ("sink", new ByRefRef(Env.Ref(awaiter))));
+            var local = f.Local(1, type);
+            var make = f.Method(f.Pool, "Make", type);
+            var body = f.Blocks(caller,
+                (0x10, [f.Call(0x10, make, local, null), new ManagedBranch(0x11, f.Equal(f.Field(local, parts[0]), f.Null(Env.Ref(source))), Lab.To(0x40), Lab.To(0x20))]),
+                (0x20, [new ManagedStore(0x20, new IndirectValue(new ArgumentValue(0, new ByRefRef(Env.Ref(awaiter)), 64), Env.Ref(awaiter), 0), new NewObjectValue(Env.Ref(constructor), [new AddressValue(local)]) { Transparent = true }),
+                    new ManagedReturn(0x21, f.Int(1))]),
+                (0x40, [new ManagedReturn(0x40, f.Int(0))]));
+            var summaries = new TemplateSummaries(f.E.Types, new InlineEvidence(f.E.Types, Env.Ref(caller), _ => null));
+            var compiled = Recovery.Inlining.Program.Compile(template, f.E.Types);
+            var facts = new EntryFacts(Recovery.Inlining.Program.Compile(body, f.E.Types), onlyBuilds: m => kind != "没有方法体" && m.Method == constructor && summaries.OnlyBuilds(compiled));
+            check.Equal(1, facts.At(0x20, 0).Literals.Count, $"借用给构造函数之前判过的条件（{kind}）");
+            check.Equal(kind == "只读" ? 1 : 0, facts.At(0x20, 1).Literals.Count, $"借用给构造函数之后，判过的条件是否还成立（{kind}）");
+        }
+    }
+
+    /// <summary>
+    /// Awaiter.Go 只用 task 的 source 与 token，不读 result。调用方内联了它，手里是整个 task：result 解不出来，但 source 与 token 读自同一个 task，
+    /// 传进去的就是它。两段来自不同的 task 时说不出是哪一个。
+    /// </summary>
+    private static void Access_UnreadLeafComesAlong(Assertions check)
+    {
+        foreach (var mixed in new[] { false, true })
+        {
+            var f = new Lab();
+            var source = f.Class("Source");
+            var (task, parts) = f.Open("Task", ("source", Env.Ref(source)), ("result", f.Object), ("token", f.E.Int32));
+            var type = Env.Ref(task);
+            var (awaiter, held) = f.Open("Awaiter", ("task", type));
+            var hidden = f.Hidden(awaiter, "Send", f.E.Void, ("source", Env.Ref(source)), ("token", f.E.Int32));
+            var go = f.Instance(awaiter, "Go", f.E.Void);
+            var inside = f.Field(new ArgumentValue(-1, new ByRefRef(Env.Ref(awaiter)), 64), held[0]);
+            var template = f.One(go, f.Call(1, hidden, null, null, f.Field(inside, parts[0]), f.Field(inside, parts[2])), new ManagedReturn(2, null));
+            var caller = f.Caller(f.E.Void);
+            var (one, two) = (f.Local(1, type), f.Local(2, type));
+            var (make, look) = (f.Method(f.Pool, "Make", type), f.Method(f.Pool, "Peek", f.E.Void, ("task", new ByRefRef(type))));
+            var result = f.Fold(caller, f.One(caller, f.Call(0x10, make, one, null), f.Call(0x11, look, null, null, new AddressValue(one)), f.Call(0x12, make, two, null), f.Call(0x13, look, null, null, new AddressValue(two)),
+                f.Secret(0x14, hidden, null, null, f.Field(one, parts[0]), f.Field(mixed ? two : one, parts[2])), new ManagedReturn(0x15, null)), (go, template));
+            check.Equal(!mixed, Lab.Found(result, go) is not null, mixed ? "反例：两个字段来自不同的结构体，不能补出没读的那个" : "模板不读的字段随同一个结构体带进去");
         }
     }
 

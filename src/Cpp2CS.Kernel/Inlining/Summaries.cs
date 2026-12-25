@@ -90,10 +90,21 @@ internal sealed class TemplateSummaries(ManagedTypes types, InlineEvidence evide
     public bool IsReadOnly(Program program)
     {
         if (readOnly.TryGetValue(program.Method, out var known)) return known;
-        return readOnly[program.Method] = program.Body.Regions.Count == 0 && Execute(program, false) is { } run
-            && run.Paths.All(p => p.Events.Count == 0 && p.End.Kind is StopKind.Return or StopKind.Throw
-                && p.State.Writes.All(w => TermTable.Immutable(w.Location) || run.Interpreter.Private(p.State, w.Location)));
+        return readOnly[program.Method] = Quiet(program, false);
     }
+
+    private readonly Dictionary<MethodRef, bool> onlyBuilds = [];
+
+    /// <summary>构造函数只写正在构造的对象：没有事件，也没有别的对外可见的写入。按引用传给它的内容还是原来的。</summary>
+    public bool OnlyBuilds(Program constructor)
+    {
+        if (onlyBuilds.TryGetValue(constructor.Method, out var known)) return known;
+        return onlyBuilds[constructor.Method] = Quiet(constructor, true);
+    }
+
+    private bool Quiet(Program program, bool construct) => program.Body.Regions.Count == 0 && Execute(program, construct) is { } run
+        && run.Paths.All(p => p.Events.Count == 0 && p.End.Kind is StopKind.Return or StopKind.Throw
+            && p.State.Writes.All(w => TermTable.Immutable(w.Location) || run.Interpreter.Private(p.State, w.Location)));
 
     private readonly Dictionary<(MethodRef, int), bool> onlyContents = [];
 

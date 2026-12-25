@@ -553,7 +553,8 @@ internal sealed class InlineProof
         var program = Program.Compile(body, types);
         var facts = new EntryFacts(program, call => Template(call.Invocation.Method) is { } template && semantic.IsReadOnly(template),
             call => !(call.Invocation is { Virtual: true, Method.Method.IsOverridable: true }) && Template(call.Invocation.Method) is { } template && semantic.NeverNull(template, Template),
-            call => !(call.Invocation is { Virtual: true, Method.Method.IsOverridable: true }) && Template(call.Invocation.Method) is { } template ? semantic.Posts(template, Template) : []);
+            call => !(call.Invocation is { Virtual: true, Method.Method.IsOverridable: true }) && Template(call.Invocation.Method) is { } template ? semantic.Posts(template, Template) : [],
+            constructor => Template(constructor) is { } template && semantic.OnlyBuilds(template));
         analysis = (body, program, facts);
         return (program, facts);
     }
