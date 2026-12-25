@@ -2920,12 +2920,21 @@ internal static class ArchitectureChecks
         HelperKind Kind(uint[] body, uint[] atomic, ulong wall = barrier)
         {
             uint[] words = [.. body, .. atomic];
-            return RuntimeHelpers.OutlinedReferenceExchange(start, pc => pc >= start && (pc - start) / 4 is var i && i < (ulong)words.Length ? words[i] : null, target => target == wall);
+            return RuntimeHelpers.ReferenceExchange(start, pc => pc >= start && (pc - start) / 4 is var i && i < (ulong)words.Length ? words[i] : null, target => target == wall);
         }
         uint[] With(uint[] words, int at, uint word) { var changed = words.ToArray(); changed[at] = word; return changed; }
         check.Equal(HelperKind.CompareExchangeReference, Kind(compare, atomicCompare), "外置的引用比较交换");
         check.Equal(HelperKind.ExchangeReference, Kind(swap, atomicSwap), "外置的引用交换");
         check.Equal(HelperKind.Unknown, Kind(compare, atomicSwap), "比较交换的实参配交换");
+        // 就地写成的循环：stp; ldaxr x19, [x0]; cmp x19, x2; b.ne 不等; stlxr w8, x1, [x0]; cbnz w8, 重试; b 汇合; 不等: clrex; 汇合: dmb ish; bl 屏障; mov x0, x19; ldp; ret
+        uint[] inline = [0xa9bf7bf3, 0xc85ffc13, 0xeb02027f, 0x54000081, 0xc808fc01, 0x35ffff88, 0x14000002, 0xd5033f5f, 0xd5033bbf, Bl(start + 36, barrier), 0xaa1303e0, 0xa8c17bf3, 0xd65f03c0];
+        uint[] inlineSwap = [0xa9bf7bf3, 0xc85ffc13, 0xc808fc01, 0x35ffffc8, 0xd5033bbf, Bl(start + 20, barrier), 0xaa1303e0, 0xa8c17bf3, 0xd65f03c0];
+        check.Equal(HelperKind.CompareExchangeReference, Kind(inline, []), "就地写成循环的引用比较交换");
+        check.Equal(HelperKind.ExchangeReference, Kind(inlineSwap, []), "就地写成循环的引用交换");
+        check.Equal(HelperKind.Unknown, Kind(With(inline, 2, 0xeb01027f), []), "循环里比较的是新值"); // cmp x19, x1
+        check.Equal(HelperKind.Unknown, Kind(With(inline, 4, 0xc808fc02), []), "循环里写入的是期望值"); // stlxr w8, x2, [x0]
+        check.Equal(HelperKind.Unknown, Kind(With(inline, 5, 0x35ffffa8), []), "重试没有回到读取处");
+        check.Equal(HelperKind.Unknown, Kind(With(inline, 7, 0xf900001f), []), "不等的一侧写了内存"); // str xzr, [x0]
         check.Equal(HelperKind.Unknown, Kind(compare, atomicCompare, 0x3000), "第二次调用不是写屏障");
         check.Equal(HelperKind.Unknown, Kind(With(compare, 12, 0xaa1403e0), atomicCompare), "返回的不是旧值"); // mov x0, x20
         check.Equal(HelperKind.Unknown, Kind(With(compare, 10, 0xaa1303e0), atomicCompare), "屏障通知的不是交换的位置"); // mov x0, x19

@@ -30,10 +30,10 @@ public sealed partial class RuntimeHelpers
     }
 
     /// <summary>
-    /// 引用的原子交换与比较交换：对 x0 指向的位置做一次外置原子操作，通知写屏障，返回旧引用。
+    /// 引用的原子交换与比较交换：对 x0 指向的位置做一次原子操作（外置的，或就地写成独占访问的循环），通知写屏障，返回旧引用。
     /// 沿直线代码追踪各寄存器里是第几个实参还是旧值，不限寄存器怎样分配、几条搬运怎样排列。
     /// </summary>
-    internal static HelperKind OutlinedReferenceExchange(ulong entry, Func<ulong, uint?> wordAt, Func<ulong, bool> isWriteBarrier)
+    internal static HelperKind ReferenceExchange(ulong entry, Func<ulong, uint?> wordAt, Func<ulong, bool> isWriteBarrier)
     {
         const int old = -1, limit = 32, preserved = 19;
         // 寄存器 → 第几个实参，或旧值。
@@ -61,6 +61,14 @@ public sealed partial class RuntimeHelpers
                 if (!notified) registers[0] = old;
                 compared = null;
             }
+            else if (operation == AtomicOperation.None && InlineAtomic(pc, wordAt) is var (inline, location, stored, expected, loaded, status, next))
+            {
+                if (!Holds(location, 0) || !Holds(stored, 1) || inline == AtomicOperation.CompareSwap && !Holds(expected, 2)) return HelperKind.Unknown;
+                operation = inline;
+                registers.Remove(status);
+                Set(loaded, old);
+                pc = next - 4;
+            }
             else if ((word & 0xFFE0FFE0) == 0xAA0003E0) Set(A64.Rd(word), Value((int)(word >> 16) & 31)); // mov xd, xm
             else if ((word & 0xFFE0FC1F) == 0xEB00001F) // cmp xn, xm
                 compared = (Value(A64.Rn(word)) ?? limit, Value((int)(word >> 16) & 31) ?? limit);
@@ -82,6 +90,31 @@ public sealed partial class RuntimeHelpers
         int? Value(int register) => registers.TryGetValue(register, out var known) ? known : null;
         bool Holds(int register, int argument) => Value(register) == argument;
         void Set(int register, int? value) { if (value is { } known) registers[register] = known; else registers.Remove(register); }
+    }
+
+    /// <summary>就地写成的独占访问循环：做的是什么、位置、新值、期望值、旧值与状态所在的寄存器，以及循环之后的地址。</summary>
+    private static (AtomicOperation Operation, int Location, int Stored, int Expected, int Loaded, int Status, ulong Next)? InlineAtomic(ulong pc, Func<ulong, uint?> wordAt)
+    {
+        const uint clearExclusive = 0xD5033F5F;
+        uint At(int index) => wordAt(pc + (uint)index * 4) ?? 0;
+        var load = At(0);
+        if ((load & 0xFFFF7C00) != 0xC85F7C00) return null; // ldxr/ldaxr 旧值, [位置]
+        var (loaded, location) = (A64.Rd(load), A64.Rn(load));
+        // stxr/stlxr 状态, 新值, [位置]；cbnz 状态, 重试
+        (int Stored, int Status)? Store(int index) => At(index) is var store && (store & 0xFFE07C00) == 0xC8007C00 && A64.Rn(store) == location && At(index + 1) is var retry
+            && (retry & 0xFF000000) == 0x35000000 && A64.Rd(retry) == ((store >> 16) & 31) && A64.Imm19Target(retry, pc + (uint)(index + 1) * 4) == pc ? (A64.Rd(store), A64.Rd(retry)) : null;
+        if (Store(1) is var (value, flag)) return (AtomicOperation.Swap, location, value, -1, loaded, flag, pc + 12);
+        // cmp 旧值, 期望值；b.ne 不等
+        var (compare, differ) = (At(1), At(2));
+        if ((compare & 0xFFE0FFFF) != (0xEB00001Fu | (uint)loaded << 5) || (differ & 0xFF00001F) != 0x54000001 || Store(3) is not var (replacement, state)) return null;
+        // 不等的一侧可以多一条撤销独占，两侧随后走到同一处。
+        var (unequal, after) = (A64.Imm19Target(differ, pc + 8), pc + 20);
+        if (unequal != after)
+        {
+            if (!A64.IsB(At(5)) || unequal != pc + 24 || At(6) != clearExclusive || A64.Imm26Target(At(5), pc + 20) != pc + 28) return null;
+            after = pc + 28;
+        }
+        return (AtomicOperation.CompareSwap, location, replacement, (int)(compare >> 16) & 31, loaded, state, after);
     }
 
     /// <summary>建立和撤销栈帧：保存、恢复被调用者保存的寄存器，设置帧指针。</summary>
