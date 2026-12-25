@@ -65,9 +65,9 @@ internal static class SymbolsPass
                 {
                     (Symbol { Kind: SymbolKind.Class } c, var o) when o == (ulong)state.facts.RuntimeLayout.ClassStaticFields => new Symbol(SymbolKind.StaticFields, c.Value),
                     (Symbol { Kind: SymbolKind.Method, Value: MethodRef m }, var o) when o == (ulong)state.facts.RuntimeLayout.MethodKlass => new Symbol(SymbolKind.Class, m.DeclaringType),
-                    (_, var o) when o == (ulong)state.facts.RuntimeLayout.MethodKlass && own => new Symbol(SymbolKind.Class, GenericFormPass.GenericForm(ownDefinition!.Owner)),
+                    (_, var o) when o == (ulong)state.facts.RuntimeLayout.MethodKlass && own => new Symbol(SymbolKind.Class, state.instance?.DeclaringType ?? GenericFormPass.GenericForm(ownDefinition!.Owner)),
                     (Symbol { Kind: SymbolKind.Method, Value: MethodRef m }, var o) when rgctx && o == (ulong)state.facts.RuntimeLayout.MethodRgctxData => new Symbol(SymbolKind.Rgctx, TablePass.Table(m)),
-                    (_, var o) when rgctx && own && o == (ulong)state.facts.RuntimeLayout.MethodRgctxData => new Symbol(SymbolKind.Rgctx, new RgctxTable(ownDefinition!.Owner.Assembly, ownDefinition.Token, ownDefinition.ToString(), null, null)),
+                    (_, var o) when rgctx && own && o == (ulong)state.facts.RuntimeLayout.MethodRgctxData => new Symbol(SymbolKind.Rgctx, new RgctxTable(ownDefinition!.Owner.Assembly, ownDefinition.Token, ownDefinition.ToString(), state.instance?.TypeArguments, state.instance?.MethodArguments)),
                     (Symbol { Kind: SymbolKind.Class, Value: DefinitionRef t }, var o) when rgctx && o == (ulong)state.facts.RuntimeLayout.ClassRgctxData => new Symbol(SymbolKind.Rgctx, TablePass.Table(t)),
                     (Symbol { Kind: SymbolKind.Rgctx, Value: RgctxTable table }, var o) when o % 8 == 0 => state.Entry(table, (int)(o / 8)),
                     _ => null,

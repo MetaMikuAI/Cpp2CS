@@ -45,6 +45,9 @@ internal static class GenericContext
     {
         TypeRef type => Same(type, method.Concrete(type)),
         MethodRef callee => Instantiate(callee, method),
+        // 自身的泛型上下文表带上实参，之后（内存提升使表的读取成形时）从里面取出的条目就是当前实例的，不必再代入。
+        RgctxTable { TypeArguments: null, MethodArguments: null } own => own with { TypeArguments = method.TypeArguments, MethodArguments = method.MethodArguments },
+        RgctxTable table => table with { TypeArguments = table.TypeArguments?.Select(method.Concrete).ToArray(), MethodArguments = table.MethodArguments?.Select(method.Concrete).ToArray() },
         FieldRef field => Same(field.DeclaringType, method.Concrete(field.DeclaringType)) is var owner && !ReferenceEquals(owner, field.DeclaringType)
             ? field with { DeclaringType = owner } : field,
         ValueTuple<object?, int> pair => Instantiate(pair.Item1, method) is var first && !ReferenceEquals(first, pair.Item1) ? (first, pair.Item2) : pair,

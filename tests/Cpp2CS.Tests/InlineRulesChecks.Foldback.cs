@@ -1,6 +1,8 @@
 using System.Reflection;
 using Cpp2CS.Facts;
+using Cpp2CS.Idioms;
 using Cpp2CS.Image;
+using Cpp2CS.Machine.Flow;
 using Cpp2CS.Ir;
 using Cpp2CS.Model;
 using Cpp2CS.Recovery;
@@ -23,6 +25,7 @@ internal static partial class InlineRulesChecks
         Witness_StepLimit(check);
         Evidence_OnlyOutermost(check);
         Witness_SharedContext(check);
+        Context_AfterPromotion(check);
         Factory_StartsStateMachine(check);
         Factory_StartedNearby(check);
         Factory_LocalTakesDeclaredType(check);
@@ -445,6 +448,53 @@ internal static partial class InlineRulesChecks
         check.True(MemberReferrers.SharedWitnesses(facts, new MethodRef(step, [array], [])) is [var bound] && bound.Equals(new MethodRef(f.Take, [], [array])), "共用代码的见证：换成调用方的类型实参");
         check.Equal(0, MemberReferrers.SharedWitnesses(facts, new MethodRef(step, [f.Env.Int32], [])).Length, "共用代码的见证：封闭的实例由元数据槽见证");
         check.Equal(0, MemberReferrers.SharedWitnesses(facts, new MethodRef(elsewhere, [own], [])).Length, "共用代码的见证：别的类型的表不算");
+    }
+
+    /// <summary>MethodInfo 先存在栈上的，内存提升之后才认得出从泛型上下文表里取的类型；这时实参已经代入过，取出的要是当前实例的。</summary>
+    private static void Context_AfterPromotion(Assertions check)
+    {
+        var f = PoolFixture();
+        var machine = f.Env.AddType(f.Env.App, "App", "Machine`1", TypeAttributes.Public | TypeAttributes.Class);
+        machine.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = 0 }];
+        var (own, inner) = (new GenericParameterRef("T", false, 0) { Parameter = machine.GenericParameters[0] }, new GenericParameterRef("U", true, 0));
+        var step = f.Env.AddMethod(machine, "MoveNext", MethodAttributes.Public, f.Env.Void);
+        step.GenericParameters = [new GenericParameterDef { Name = "U", Position = 0, Attributes = 0 }];
+        CodeEntry[] entries = [new(0x100, EntryKind.GenericMethod, new MethodRef(step, [f.Env.Int32], [f.Env.Int32]), 0, null)];
+        var model = f.Env.Types.Model;
+        var abi = new ManagedAbi(f.Env.Types.Layouts, RuntimeLayoutTable.Get(TargetAbi.Itanium));
+        var facts = new ProgramFacts(new BaseFacts
+        {
+            Model = new ProgramModel
+            {
+                Image = ExternCallChecks.TestImage("", 0x8000, writableType: 1), MetadataVersion = 29, Assemblies = model.Assemblies, Types = model.Types, Methods = model.Methods, Fields = model.Fields,
+                RuntimeTypes = [], MethodSpecs = [], FieldRefs = [], StringLiterals = [], Code = new Dictionary<ulong, IReadOnlyList<CodeOwner>>(),
+            },
+            Code = new SlotMap(), Abi = abi, Machine = new ContractChecks.ConventionMachine(Architecture.Arm64, abi.Convention), Helpers = HelperDirectory.Empty,
+            Registrations = new Registrations
+            {
+                CodeRegistration = 0, MetadataRegistration = 0, Entries = entries, ByAddress = new Dictionary<ulong, CodeEntry[]> { [0x100] = entries },
+                Rgctx = new Dictionary<(string, uint), RgctxEntry[]> { [(machine.Assembly, machine.Token)] = [new(RgctxKind.Class, own)], [(machine.Assembly, step.Token)] = [new(RgctxKind.Class, inner)] },
+                MetadataUsageSlots = [], TypePointers = new Dictionary<ulong, int>(), InvokerOf = new Dictionary<MethodDef, int>(),
+            },
+        });
+        var layout = facts.RuntimeLayout;
+        var info = new Use(new Variable(facts.Abi.Classify(entries[0].Method!, out _)!.MethodInfo!.Register, 0), 64);
+        static Expr At(Expr address, long offset) => new Load(new Binary(BinOp.Add, address, Expr.C((ulong)offset, 64), 64), 64);
+        string Entry(Expr table)
+        {
+            var function = new MachineFunction { Entry = 0x100, Range = new(0x100, 16, CodeRegion.Managed, default),
+                Blocks = [new Block(0x100) { End = 0x110, Statements = [new Return(0x100) { Value = new Load(table, 64) }] }] };
+            function.Renumber();
+            new IdiomRewriter(facts).ResolvePromotedMetadata(function, [], new MethodRef(step, [new ArrayRef(own, 1)], [new ArrayRef(inner, 1)]));
+            return function.Blocks[0].Statements[0] is Return { Value: Symbol symbol } ? $"{symbol.Kind} {symbol.Value}" : "没有认出";
+        }
+        check.Equal("Class T[]", Entry(At(At(info, layout.MethodKlass), layout.ClassRgctxData)), "提升之后认出的类型表条目：是当前实例的");
+        check.Equal("Class U[]", Entry(At(info, layout.MethodRgctxData)), "提升之后认出的方法表条目：是当前实例的");
+        // 提升之前就认出、还没取条目的表：代入时一并带上实参。
+        var early = new MachineFunction { Entry = 0x100, Range = new(0x100, 16, CodeRegion.Managed, default),
+            Blocks = [new Block(0x100) { End = 0x110, Statements = [new Define(0x100, new Variable(Storage.Gpr(9), 1), new Symbol(SymbolKind.Rgctx, new RgctxTable(machine.Assembly, step.Token, "", null, null))), new Return(0x108)] }] };
+        GenericContext.Instantiate(early, new MethodRef(step, [new ArrayRef(own, 1)], [new ArrayRef(inner, 1)]));
+        check.Equal("T[] U[]", early.Blocks[0].Statements[0] is Define { Value: Symbol { Value: RgctxTable { TypeArguments: [var type], MethodArguments: [var argument] } } } ? $"{type} {argument}" : "没有实参", "代入时自身的表带上实参");
     }
 
     /// <summary>反向引用与槽见证只用于最外层的方法。</summary>

@@ -143,7 +143,7 @@ public sealed class IdiomRewriter(ProgramFacts facts)
     /// </summary>
     internal bool ResolvePromotedMetadata(MachineFunction function, List<PassStep> passes, MethodRef? subject = null)
     {
-        var state = new IdiomState(this, function, passes) { subject = subject };
+        var state = new IdiomState(this, function, passes) { subject = subject, instance = subject };
         IdiomPipeline.IdentifySelf(state);
         return state.selfMethodInfo is not null && state.Rule("metadata.symbols@promoted", () => state.Symbols(rgctx: true));
     }

@@ -139,6 +139,7 @@ internal static class IdiomPipeline
             state.self = new MethodRef(identity.Definition, [], []);
             state.selfMethodInfo = identity.Abi.MethodInfo?.Register;
         }
+        if (state.instance?.Method != state.self?.Method) state.instance = null;
     }
 
     /// <summary>元数据符号与守卫。RGCTX 数组只在其守卫（InitMethodRgctx）归一之后才当作已初始化的值。</summary>
