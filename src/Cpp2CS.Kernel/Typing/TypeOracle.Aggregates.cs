@@ -55,6 +55,8 @@ public sealed partial class TypeOracle
             {
                 if (Aggregate(part, nested) is not { } inner) return null;
                 if (inner.Whole is { } source) fields.Add(new(projection, source));
+                // 内层是快照改写：Fields 里只有改动的字段，整个内层字段留给下一层按快照写，原样的字段才不会当成零。
+                else if (inner.Snapshot is not null) fields.Add(new(projection, part));
                 else fields.AddRange(inner.Fields.Select(f => new ProjectedSym(f.Projection with
                 {
                     Path = [.. projection.Path, .. f.Projection.Path],

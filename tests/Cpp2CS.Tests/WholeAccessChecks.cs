@@ -12,7 +12,45 @@ namespace Cpp2CS.Tests;
 /// <summary>按段读写的结构体合成整体访问。</summary>
 internal static class WholeAccessChecks
 {
-    public static void Run(Assertions check) => InterleavedStores(check);
+    public static void Run(Assertions check)
+    {
+        InterleavedStores(check);
+        NestedUpdate(check);
+    }
+
+    /// <summary>
+    /// Outer { Inner x { float value; int unit }; float z }：x.value 与 z 是新算的，x.unit 原样来自另一处的 Inner，是私有字段。
+    /// 组成 Outer 时内层要整个交给下一层（复制那一处再改 value），只列出改动的字段会把 unit 当成零。
+    /// </summary>
+    private static void NestedUpdate(Assertions check)
+    {
+        var f = new FoldedCallChecks.Fixture();
+        var single = f.Types.Single;
+        FieldDef Field(TypeDef owner, int index, string name, TypeRef type, int offset, FieldAttributes access) =>
+            new() { Index = index, Owner = owner, Name = name, Type = type, Attributes = access, Offset = offset };
+        var inner = f.AddType("Tests.dll", "Inner", TypeAttributes.Public, valueType: true);
+        inner.Size = 8;
+        inner.Fields = [Field(inner, 0, "value", single, 0, FieldAttributes.Private), Field(inner, 1, "unit", f.Int32, 4, FieldAttributes.Private)];
+        var outer = f.AddType("Tests.dll", "Outer", TypeAttributes.Public, valueType: true);
+        outer.Size = 12;
+        outer.Fields = [Field(outer, 0, "x", new DefinitionRef(inner, []), 0, FieldAttributes.Public), Field(outer, 1, "z", single, 8, FieldAttributes.Public)];
+        var holder = f.AddType("Tests.dll", "Holder", TypeAttributes.Public);
+        holder.Size = 8;
+        holder.Fields = [Field(holder, 0, "Source", new DefinitionRef(inner, []), 0, FieldAttributes.Public)];
+        var caller = f.AddMethod(f.AddType("Tests.dll", "Host", TypeAttributes.Public), "Update", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000001,
+            f.Param("from", new DefinitionRef(holder, [])));
+        var read = new Variable(Storage.Vec(0), 1);
+        var (values, oracle, _, _) = LocationChecks.Analyze(f, caller, [new Block(0) { End = 0x100, Statements = [
+            new Define(1, read, new Load(new Binary(BinOp.Add, new Use(new Variable(Storage.Gpr(0), 0), 64), Expr.C(TypeLayout.ObjectHeaderSize, 64), 64), 64)), new Return(4)] }]);
+        var source = values.Of(read);
+        var computed = values.Syms.Unary(UnOp.FSqrt, values.Syms.Slice(source, 0, 32), 32);
+        string Plan(Sym bits, TypeDef type) => oracle.Aggregate(bits, new DefinitionRef(type, [])) is { } plan
+            ? (plan.Whole is not null ? "整体" : plan.Snapshot is not null ? "快照 " : "") + string.Join(" ", plan.Fields.Select(p => $"{string.Join(".", p.Projection.Path.Select(q => q.Field.Name))}:{p.Projection.Width}")) : "无";
+        var updated = values.Syms.Concat([computed, values.Syms.Slice(source, 32, 32)]);
+        check.Equal("快照 value:32", Plan(updated, inner), "一部分字段原样来自同一处：复制那一处再改其余字段");
+        check.Equal("x:64 z:32", Plan(values.Syms.Concat([updated, computed]), outer), "内层是快照改写时整个交给下一层，原样的 unit 不能漏掉");
+        check.Equal("x.value:32 z:32", Plan(values.Syms.Concat([computed, values.Syms.Const(0, 32), computed]), outer), "unit 确实为零时只列出不为零的字段");
+    }
 
     /// <summary>结构体分两段读出，两段之间夹着一条语句：只有证明它不改动这个结构体时才合成一次整体读取。</summary>
     private static void InterleavedStores(Assertions check)
