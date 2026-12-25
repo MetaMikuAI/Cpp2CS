@@ -135,6 +135,9 @@ public sealed partial class ValueModel
         return readsAt[statement] = found.OrderBy(r => r.Ordinal).ToArray();
     }
 
+    /// <summary>有 φ 转发到别的值之后重新求值；节点的身份不变。</summary>
+    internal void Refresh() => Run();
+
     private void Run()
     {
         for (Passes = 1; Passes <= MaxPasses; Passes++)

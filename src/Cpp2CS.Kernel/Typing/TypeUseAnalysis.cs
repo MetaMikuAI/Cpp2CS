@@ -26,6 +26,11 @@ internal sealed class TypeUseAnalysis(MethodAnalysis analysis, TypeOracle oracle
             foreach (var statement in analysis.Function.Blocks.SelectMany(b => b.Statements)) Roots(statement);
             while (pending.TryDequeue(out var use)) Visit(use.Value, use.Type, use.User);
             var state = oracle.Solve();
+            if (state != TypeSolveState.Changed && oracle.JoinLeafPhis(visited.Select(v => v.Value).OfType<PhiSym>()))
+            {
+                values.Refresh();
+                continue;
+            }
             if (state != TypeSolveState.Changed) return new(state, materialized.ToHashSet(), SharedComputations.Plan(values, materialized));
         }
     }

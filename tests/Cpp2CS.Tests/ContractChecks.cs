@@ -75,6 +75,7 @@ internal static class ContractChecks
         MovingAddressChecks.Run(check);
         LinearFormChecks.Run(check);
         LocationChecks.Run(check);
+        LeafPhiChecks.Run(check);
         UncheckedArrayChecks.Run(check);
         PointerEmissionChecks.Run(check);
         InstanceDefinitionChecks.Run(check);
