@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -61,8 +62,8 @@ namespace Cpp2CS.Input
 
         public static (ProgramModel Model, ModelBuilder Builder) Load(string binaryPath, string metadataPath, string? symbolsPath = null)
         {
+            var metadata = ReadMetadata(metadataPath);
             var image = ImageDocument.Load(binaryPath, symbolsPath);
-            var metadata = new Metadata(new MemoryStream(File.ReadAllBytes(metadataPath)));
             var bytes = File.ReadAllBytes(binaryPath);
             Il2Cpp il2Cpp = image.Format switch
             {
@@ -80,6 +81,20 @@ namespace Cpp2CS.Input
                 Il2CppVersion = il2Cpp.Version,
             };
             return (builder.Build(il2Cpp.MapVATR<Il2CppMetadataRegistration>(metadataRegistration)), builder);
+        }
+
+        /// <summary>
+        /// 只接受元数据版本 29 和 31：更早版本的自定义特性由生成函数构造，更新的版本文件头和表结构不同。
+        /// 解析器能读其中一部分旧版本，但后面的步骤不支持，所以在解析之前判断。
+        /// </summary>
+        internal static Metadata ReadMetadata(string path)
+        {
+            var bytes = File.ReadAllBytes(path);
+            if (bytes.Length < 8 || BinaryPrimitives.ReadUInt32LittleEndian(bytes) != 0xFAB11BAF)
+                throw new NotSupportedException("元数据文件头不是标准的 global-metadata.dat：文件可能被加密或改过，需要先还原");
+            var version = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(4));
+            if (version is not (29 or 31)) throw new NotSupportedException($"尚未支持元数据版本 {version}，只支持 29 和 31");
+            return new Metadata(new MemoryStream(bytes));
         }
 
         /// <summary>
@@ -450,7 +465,6 @@ namespace Cpp2CS.Input
         /// </summary>
         private void ReadCustomAttributes(AssemblyDef[] assemblies, MethodDef[] methods, FieldDef[] fields, PropertyDef[] properties)
         {
-            if (metadata.Version < 29) throw new NotSupportedException($"元数据版本 {metadata.Version} 的特性由生成函数构造，尚未支持");
             var byToken = new Dictionary<uint, Action<IReadOnlyList<CustomAttributeDef>>>();
             for (var a = 0; a < assemblies.Length; a++)
             {

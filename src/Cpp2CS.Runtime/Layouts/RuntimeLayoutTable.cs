@@ -13,6 +13,10 @@ public static class RuntimeLayoutTable
         [new("2022.3", TargetAbi.Msvc)] = Layout2022_3Msvc.Instance,
     };
 
+    /// <summary>
+    /// 按注册表版本选候选布局。2022.1 以及 2023.1 起的版本，注册表与 2022.2、2022.3 相同而布局不同，
+    /// 从版本分不开；候选是否适用由 ClassLayoutEvidence 按代码核对。
+    /// </summary>
     public static string VersionSeriesFor(double il2CppVersion) => il2CppVersion < 29.1 ? "2021.3" : "2022.3";
 
     public static RuntimeStructLayout ForVersion(TargetAbi targetAbi, double il2CppVersion) =>

@@ -56,6 +56,7 @@ namespace Cpp2CS.Input
                 Step("checks.code", () => { CodeChecks.Run(checks, armMap, armScan, registrations); return 0; });
                 usages = Step("usages", () => UsageSlots.Build(model, armMap, armScan));
                 usages.Check(checks, registrations);
+                Step("class-layout", () => { RequireClassLayout(checks, ClassLayoutEvidence.Collect(armMap, armScan, usages, armMachine), runtimeLayout); return 0; });
                 helpers = Step("helpers", () => IdentifyArm64Helpers(armMap, armScan, registrations, usages, checks, runtimeLayout));
                 internalCalls = Step("internal-calls", () => InternalCallImplementations.Build(model, armMap, armScan, helpers, registrations, armMachine));
                 pinvokeCaches = Step("pinvoke-caches", () => PInvokeCacheSlots.Build(model, armMap, armScan));
@@ -76,6 +77,7 @@ namespace Cpp2CS.Input
                 Step("checks.code", () => { CodeChecks.Run(checks, x64Map, x64Scan, registrations); return 0; });
                 usages = Step("usages", () => UsageSlots.Build(model, x64Map, x64Scan));
                 usages.Check(checks, registrations);
+                Step("class-layout", () => { RequireClassLayout(checks, ClassLayoutEvidence.Collect(x64Map, x64Scan, usages, x64Machine), runtimeLayout); return 0; });
                 helpers = Step("helpers", () => IdentifyX64Helpers(x64Machine, x64Map, x64Scan, registrations, usages, checks, runtimeLayout));
                 internalCalls = Step("internal-calls", () => InternalCallImplementations.Build(model, x64Map, x64Scan, helpers, registrations, x64Machine));
                 pinvokeCaches = Step("pinvoke-caches", () => PInvokeCacheSlots.Build(model, x64Map, x64Scan));
@@ -164,6 +166,15 @@ namespace Cpp2CS.Input
             }
             timings["total"] = Math.Round(clock.Elapsed.TotalSeconds, 3);
             return new ProgramFacts(basis) { Unregistered = inferred, AdjustorTargets = adjustors };
+        }
+
+        /// <summary>按注册表版本选出的布局只是候选。托管代码实际读取的偏移与它不符时停止，不用错误的偏移恢复。</summary>
+        private static void RequireClassLayout(FactChecks checks, ClassLayoutEvidence evidence, RuntimeStructLayout layout)
+        {
+            var conflicts = evidence.Conflicts(layout);
+            if (conflicts.Count > 0)
+                throw new NotSupportedException($"尚未支持这个文件的运行时结构布局，它与 Unity {layout.VersionSeries} 的不同：{string.Join("；", conflicts)}");
+            checks.Info("layout.class-reads", evidence.Reads.Values.Sum(), $"经 TypeInfo 槽位读取 Il2CppClass 的偏移与 {layout.VersionSeries} 布局相符：{evidence}");
         }
 
         /// <summary>托管代码调用的、没有托管所有者的目标：运行时 helper、PLT 导入，以及 il2cpp 节中生成的无元数据函数。</summary>
