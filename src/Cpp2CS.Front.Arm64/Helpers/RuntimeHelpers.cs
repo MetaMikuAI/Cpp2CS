@@ -163,13 +163,16 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
 
     /// <summary>无符号偏移读取 [Xn, #offset]（任意宽度）的指令是否出现在函数前 limit 条中。</summary>
     private bool LoadsOffset(ulong address, int offset, int limit = 24) =>
-        Words(address, limit).Any(x => A64.IsUnsignedOffsetAccess(x.Word) && !A64.IsStore(x.Word) && (int)A64.AccessOffset(x.Word) == offset);
+        Words(address, limit).Any(x => AccessesField(x.Word, offset) && !A64.IsStore(x.Word));
+
+    /// <summary>以 sp 为基址的是栈上的槽，不是结构字段。</summary>
+    private static bool AccessesField(uint word, int offset) => A64.IsUnsignedOffsetAccess(word) && A64.Rn(word) != 31 && (int)A64.AccessOffset(word) == offset;
 
     private bool StoresOffset(ulong address, int offset, int limit) =>
-        Words(address, limit).Any(x => A64.IsUnsignedOffsetAccess(x.Word) && A64.IsStore(x.Word) && (int)A64.AccessOffset(x.Word) == offset);
+        Words(address, limit).Any(x => AccessesField(x.Word, offset) && A64.IsStore(x.Word));
 
     private int LoadCount(ulong address, int offset, int limit = 24) =>
-        Words(address, limit).Count(x => A64.IsUnsignedOffsetAccess(x.Word) && !A64.IsStore(x.Word) && (int)A64.AccessOffset(x.Word) == offset);
+        Words(address, limit).Count(x => AccessesField(x.Word, offset) && !A64.IsStore(x.Word));
 
     /// <summary>是否读取结构字段 offset：直接偏移读取，或先 add 基址加常量再读取该寄存器指向的位置。</summary>
     private bool LoadsField(ulong address, int offset, int limit = 24)
@@ -237,7 +240,7 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
         var headCalls = head == body ? calls : CallsOf(head).ToArray();
         if (headWords.Length <= 16 && LoadsOffset(head, layout.ClassBitflags1, 16)
             && !LoadsOffset(head, layout.MethodGenericMethod, 24)
-            && headCalls is [var classInit] && InternalCall(classInit) is { Kind: HelperKind.InitializedTypeInfo })
+            && headCalls is [var classInit] && Forwards(head, Own(head), conditional: true) && InternalCall(classInit) is { Kind: HelperKind.InitializedTypeInfo })
             return (HelperKind.InitializedTypeInfo, null,
                 $"读取 Il2CppClass+0x{layout.ClassBitflags1:x} 的初始化位；未初始化时调用 0x{classInit:x} 完成类初始化，否则返回原参数");
         if (words.Length <= 24 && LoadsOffset(body, layout.MethodBitflags, 24)
@@ -308,8 +311,6 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
         // cbz x0, ...（0xB4000000 | imm19 << 5 | Rt=0）出现在前 6 条：空对象直接返回
         if (calls.Length >= 1 && KindAt(calls[0]) == HelperKind.IsAssignableFrom && words.Take(6).Any(w => (w & 0xFF00001F) == 0xB4000000))
             return (HelperKind.IsInst, null, $"空对象直接返回，否则调用 is_assignable_from 实现 0x{calls[0]:x}");
-        if (LoadsOffset(body, layout.ClassElementSize, 8) && words.Any(w => A64.IsAddImmediate64(w) && A64.AddImmediate(w) == (ulong)layout.ArrayData))
-            return (HelperKind.ArrayElementAddress, null, $"读取 Il2CppClass+0x{layout.ClassElementSize:x} element_size，并加数组头 0x{layout.ArrayData:x}");
         if (words.Length <= 10 && LoadsOffset(body, layout.FieldParent, 4) && LoadsOffset(body, layout.FieldOffset, 4) && calls.Length == 0)
             return (HelperKind.FieldAddress, null, $"读取 FieldInfo+0x{layout.FieldOffset:x} offset 加到对象地址（值类型扣除对象头）");
         return null;
@@ -349,11 +350,20 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
         return false;
     }
 
+    /// <summary>
+    /// 链首到 hop 的每一步都等于直接调用下一步。类初始化可以先看是不是已经做过，释放可以先判空；抛出之前可以先清掉异常对象里的旧堆栈。
+    /// </summary>
+    private bool Reaches(ulong[] chain, ulong hop, bool conditional = false, bool writes = false) => chain.TakeWhile(h => h != hop).All(h => Forwards(h, Own(h), conditional, writes));
+
+    /// <summary>展开库可以静态链接进来，也可以从系统库导入，两种都是继续展开。</summary>
+    private static RuntimeHelper Imported(ulong target, string? name, string evidence, int calls) =>
+        name == "_Unwind_Resume" ? new(target, HelperKind.UnwindResume, null, evidence, calls) : new(target, HelperKind.Import, name, evidence, calls);
+
     private RuntimeHelper Classify(ulong target, int calls, int slotCalls)
     {
         var function = map.At(target);
         if (function?.Region == CodeRegion.Plt)
-            return new(target, HelperKind.Import, function.Import, "PLT 导入", calls);
+            return Imported(target, function.Import, "PLT 导入", calls);
         foreach (var (name, address) in map.Image.Exports)
             if (address == target)
             {
@@ -362,19 +372,20 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
             }
 
         var chain = Chain(target).ToArray();
+        // 途中换了实参、写了内存或改了返回值的函数是另一个操作，不能当作它转到的那个。
         foreach (var hop in chain)
-            if (exportChains.TryGetValue(hop, out var e))
+            if (exportChains.TryGetValue(hop, out var e) && Reaches(chain, hop, conditional: e.Kind == HelperKind.ClassInit, writes: e.Kind == HelperKind.Raise))
                 return new(target, e.Kind, e.Kind == HelperKind.Export || e.Kind == HelperKind.VirtualMethodLookup ? e.Export : null,
                     $"跳板链 {string.Join(" → ", chain.TakeWhile(h => h != hop).Append(hop).Select(h => $"0x{h:x}"))} 与导出 {e.Export} 相交", calls);
         foreach (var hop in chain.Skip(1))
-            if (map.At(hop) is { Region: CodeRegion.Plt } plt)
-                return new(target, HelperKind.Import, plt.Import, $"跳板链到达 PLT 导入 {plt.Import}", calls);
+            if (map.At(hop) is { Region: CodeRegion.Plt } plt && Reaches(chain, hop, conditional: plt.Import == "free"))
+                return Imported(target, plt.Import, $"跳板链到达 PLT 导入 {plt.Import}", calls);
 
         if (Structural(target, chain) is { } structural)
             return new(target, structural.Kind, structural.Detail, structural.Evidence, calls);
 
         var closure = Closure(target);
-        if (function is { Size: <= ExceptionWrapperLimit * 4 } && closure.Any(HasTokenDecode) && slotCalls * 2 > calls)
+        if (function is { Size: <= ExceptionWrapperLimit * 4 } && closure.Any(HasTokenDecode) && slotCalls * 2 > calls && (HasTokenDecode(target) || Forwards(target, Own(target), conditional: true)))
             return new(target, HelperKind.InitMetadata, null,
                 $"闭包内有令牌解码（UBFX/LSR #29），{slotCalls}/{calls} 个调用点前紧邻构造已解码的元数据槽位地址", calls) { ReturnsInitializedMetadata = true };
 

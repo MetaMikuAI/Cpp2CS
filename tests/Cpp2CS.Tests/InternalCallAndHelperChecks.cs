@@ -531,7 +531,7 @@ internal static class InternalCallAndHelperChecks
             [0x3000] = 0x3944d408, // ldrb w8, [x0, #0x135] initialized 位
             [0x3004] = 0xd65f03c0,
             [0x1000] = 0x3944d408, // ldrb w8, [x0, #0x135]
-            [0x1004] = 0xd65f03c0,
+            [0x1004] = 0x140003ff, // b 0x2000
             [0x5000] = 0x39414c08, // ldrb w8, [x0, #0x53] MethodBitflags
             [0x5004] = 0xf9402009, // ldr x9, [x0, #0x40]
             [0x5008] = 0xf9402029, // ldr x9, [x1, #0x40]
@@ -571,6 +571,13 @@ internal static class InternalCallAndHelperChecks
         var wrong = new RuntimeHelpers(wrongMap, wrongScan, layout, new Dictionary<ulong, int>())
             .Identify(new Dictionary<ulong, int> { [0x1000] = 1, [0x5000] = 1, [0x7000] = 1 });
         check.True(wrong.Values.All(h => h.Kind == HelperKind.Unknown), "指纹偏移或指令证据不符时不识别");
+
+        // 展开库从系统库导入时与静态链接时是同一个操作。
+        CodeFunction Plt(ulong start, string name) => new(start, start + 0x10, CodeRegion.Plt, BoundaryEvidence.EhFrame) { Import = name };
+        var importMap = new StubCodeMap(MinimalImage(), [], Plt(0x8000, "_Unwind_Resume"), Plt(0x8010, "memcpy"));
+        var imported = new RuntimeHelpers(importMap, new StubScan(importMap, []), layout, new Dictionary<ulong, int>()).Identify(new Dictionary<ulong, int> { [0x8000] = 1, [0x8010] = 1 });
+        check.Equal(HelperKind.UnwindResume, imported[0x8000].Kind, "导入的 _Unwind_Resume 是继续展开");
+        check.True(imported[0x8010] is { Kind: HelperKind.Import, Detail: "memcpy" }, "其余导入仍按名字交给后面");
 
         var prototype = HelperPrototypes.Fixed(HelperKind.ResolveIcall);
         check.True(prototype is { Operation: null, ParameterCount: 1, ReturnsValue: true },

@@ -108,6 +108,7 @@ internal static class ArchitectureChecks
         UnchangedBarriers(checks, facts);
         CardMarkingBarriers(checks);
         OutlinedExchanges(checks);
+        ForwardingWrappers(checks);
         CheckedByteArrays(checks, facts);
         ArrayElementTypes(checks, facts, types);
         PhiLoadWidths(checks, facts);
@@ -2903,6 +2904,33 @@ internal static class ArchitectureChecks
         check.True(!Marks(With(outlined, 20, 0xf8200020)), "外置的原子加不是置位"); // ldadd x0, x0, [x1]
         check.True(!Marks(With(outlined, 3, 0xf9000001)), "保存返回地址的位置上写了对象引用"); // str x1, [x0]
         check.True(!Marks(With(outlined, 2, 0x340000a8)), "开关为 0 时跳到函数中间"); // cbz w8, 置位之前
+    }
+
+    /// <summary>只有把实参原样传下去、没有别的效果的包装才等于它转到的函数。</summary>
+    private static void ForwardingWrappers(Assertions check)
+    {
+        const ulong start = 0x1000;
+        const uint call = 0x94000100, tail = 0x14000100, save = 0xa9bf7bfd, frame = 0x910003fd, restore = 0xa8c17bfd, ret = 0xd65f03c0;
+        bool Forwards(uint[] words, bool conditional = false, bool writes = false) => RuntimeHelpers.Forwards(start, pc => (pc - start) / 4 is var i && i < (ulong)words.Length ? words[i] : null, conditional, writes);
+        check.True(Forwards([tail]), "单条跳转");
+        check.True(Forwards([save, frame, call, restore, ret]), "建帧、调用、返回");
+        check.True(Forwards([0x2a0103e1, tail]), "只换后一个实参的宽度"); // mov w1, w1
+        check.True(Forwards([0xaa1f03e1, tail]), "后面多补一个空实参"); // mov x1, xzr
+        check.True(Forwards([save, 0xaa0003f3, 0x52800020, 0xaa1303e0, call, restore, ret]), "首个实参先存起来再放回"); // mov x19, x0; mov w0, #1; mov x0, x19
+        check.True(!Forwards([0x52800a80, tail]), "首个实参换成常量"); // mov w0, #84
+        check.True(!Forwards([0xf9400c08, 0xf9400d00, tail]), "首个实参换成它的字段"); // ldr x8, [x0, #24]; ldr x0, [x8, #24]
+        check.True(!Forwards([0xa9400028, tail]), "成对读取覆盖了首个实参"); // ldp x8, x0, [x1]
+        check.True(!Forwards([0xaa0103e9, 0xaa0003e8, 0xaa0903e0, tail]), "首个实参换成第二个"); // mov x9, x1; mov x8, x0; mov x0, x9
+        check.True(!Forwards([0xf8010c01, tail]), "先写了一个字段"); // str x1, [x0, #16]!
+        check.True(!Forwards([0xf9400028, 0xc85ffc09, 0xc80afc08, 0x35ffffca, 0xd5033bbf, 0xf9000049, tail]), "先做了一次原子交换");
+        check.True(Forwards([0xf81f0ffe, 0xa9037c1f, call], writes: true), "抛出之前清掉旧堆栈"); // stp xzr, xzr, [x0, #48]
+        check.True(!Forwards([0xf81f0ffe, 0xa9037c1f, 0x52800020, call], writes: true), "清掉旧堆栈之后抛出的是别的对象");
+        check.True(!Forwards([save, frame, call, 0x2a2003e8, 0x12000100, restore, ret]), "返回值取反"); // mvn w8, w0; and w0, w8, #1
+        check.True(!Forwards([0xb4000040, tail, ret]), "有条件才调用"); // cbz x0, ret
+        check.True(Forwards([0xb4000040, tail, ret], conditional: true), "先看条件再调用");
+        check.True(Forwards([0xb940e008, 0x34000048, ret, tail], conditional: true), "已经做过时直接返回，调用排在后面"); // ldr w8, [x0, #224]; cbz w8, 调用
+        check.True(!Forwards([0xb940e008, 0x34000048, ret, 0xf9400000, tail], conditional: true), "调用排在后面，但换了实参");
+        check.True(!Forwards([0xf861d800, 0x3944c808, 0x37000048, tail, ret], conditional: true), "按下标取出来的不是首个实参"); // ldr x0, [x0, w1, sxtw #3]
     }
 
     /// <summary>引用的原子交换与比较交换，原子操作在运行库的函数里。</summary>

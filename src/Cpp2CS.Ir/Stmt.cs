@@ -105,8 +105,6 @@ public enum OpKind : byte
     BeginCatch, EndCatch, ResumeUnwind, Terminate,
     /// <summary>FieldInfo 给出的字段地址（共享泛型代码中偏移只在运行时可知）。</summary>
     FieldAddress,
-    /// <summary>按元素类的 element_size 计算的数组元素地址。</summary>
-    ArrayElementAddress,
     /// <summary>il2cpp_* 导出 API；Operand 为导出名。</summary>
     Export,
     /// <summary>libc 等外部函数（memcpy、数学函数等）；Operand 为符号名。</summary>

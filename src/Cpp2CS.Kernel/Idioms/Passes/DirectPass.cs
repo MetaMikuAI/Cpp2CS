@@ -58,7 +58,6 @@ internal static class DirectPass
             HelperKind.Terminate => (OpKind.Terminate, null, []),
             HelperKind.UnwindResume => (OpKind.ResumeUnwind, null, [Arg(0)]),
             HelperKind.FieldAddress => (OpKind.FieldAddress, null, [Arg(0), Arg(1)]),
-            HelperKind.ArrayElementAddress => (OpKind.ArrayElementAddress, null, [Arg(0), Arg(1), Arg(2)]),
             HelperKind.ReadByteArray when ArrayIndex32(state.defs.Expand(Arg(1))) is { } arrayIndex
                 => (OpKind.ReadByteArray, null, [Arg(0), arrayIndex]),
             HelperKind.Export => (OpKind.Export, helper.Detail, args),

@@ -32,8 +32,6 @@ public enum HelperKind
     UnwindResume,
     /// <summary>确保 MethodInfo 的 rgctx_data 已初始化（共享泛型方法），返回参数本身。</summary>
     InitMethodRgctx,
-    /// <summary>数组元素地址：arr + 0x20 + index × klass->element_size。</summary>
-    ArrayElementAddress,
     /// <summary>实例字段数据地址：obj + FieldInfo->offset（值类型减对象头）。</summary>
     FieldAddress,
     /// <summary>导入的 C/C++ 运行时函数（memcpy、__cxa_*、libm 等）。Detail 为符号名。</summary>
