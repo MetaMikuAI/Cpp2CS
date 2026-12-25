@@ -31,12 +31,12 @@ namespace Cpp2CS.Input
             }
 
             var (model, builder) = Step("model", () => ModelBuilder.Load(binaryPath, metadataPath, options?.SymbolsFile));
-            var runtimeLayout = RuntimeLayoutTable.ForVersion(model.TargetAbi, builder.Il2CppVersion);
             var checks = new FactChecks();
-            var (registrations, problems) = Step("registrations", () => RegistrationReader.Read(model, builder.CodeRegistration, builder.MetadataRegistration, builder.Il2CppVersion));
+            var (registrations, problems) = Step("registrations", () => RegistrationReader.Read(model, builder));
             checks.Add("registrations.read", "Error", registrations.Entries.Count, (IReadOnlyCollection<string>)problems,
                 $"CodeRegistration 0x{builder.CodeRegistration:x}，MetadataRegistration 0x{builder.MetadataRegistration:x}，元数据版本 {model.MetadataVersion}");
 
+            RuntimeStructLayout runtimeLayout;
             ICodeMap map;
             IMachine machine;
             ICodeScan scan;
@@ -56,7 +56,7 @@ namespace Cpp2CS.Input
                 Step("checks.code", () => { CodeChecks.Run(checks, armMap, armScan, registrations); return 0; });
                 usages = Step("usages", () => UsageSlots.Build(model, armMap, armScan));
                 usages.Check(checks, registrations);
-                Step("class-layout", () => { RequireClassLayout(checks, ClassLayoutEvidence.Collect(armMap, armScan, usages, armMachine), runtimeLayout); return 0; });
+                runtimeLayout = Step("class-layout", () => SelectLayout(checks, ClassLayoutEvidence.Collect(armMap, armScan, usages, armMachine), builder.Formats, model.TargetAbi, options?.UnityVersion));
                 helpers = Step("helpers", () => IdentifyArm64Helpers(armMap, armScan, registrations, usages, checks, runtimeLayout));
                 internalCalls = Step("internal-calls", () => InternalCallImplementations.Build(model, armMap, armScan, helpers, registrations, armMachine));
                 pinvokeCaches = Step("pinvoke-caches", () => PInvokeCacheSlots.Build(model, armMap, armScan));
@@ -77,7 +77,7 @@ namespace Cpp2CS.Input
                 Step("checks.code", () => { CodeChecks.Run(checks, x64Map, x64Scan, registrations); return 0; });
                 usages = Step("usages", () => UsageSlots.Build(model, x64Map, x64Scan));
                 usages.Check(checks, registrations);
-                Step("class-layout", () => { RequireClassLayout(checks, ClassLayoutEvidence.Collect(x64Map, x64Scan, usages, x64Machine), runtimeLayout); return 0; });
+                runtimeLayout = Step("class-layout", () => SelectLayout(checks, ClassLayoutEvidence.Collect(x64Map, x64Scan, usages, x64Machine), builder.Formats, model.TargetAbi, options?.UnityVersion));
                 helpers = Step("helpers", () => IdentifyX64Helpers(x64Machine, x64Map, x64Scan, registrations, usages, checks, runtimeLayout));
                 internalCalls = Step("internal-calls", () => InternalCallImplementations.Build(model, x64Map, x64Scan, helpers, registrations, x64Machine));
                 pinvokeCaches = Step("pinvoke-caches", () => PInvokeCacheSlots.Build(model, x64Map, x64Scan));
@@ -168,13 +168,26 @@ namespace Cpp2CS.Input
             return new ProgramFacts(basis) { Unregistered = inferred, AdjustorTargets = adjustors };
         }
 
-        /// <summary>按注册表版本选出的布局只是候选。托管代码实际读取的偏移与它不符时停止，不用错误的偏移恢复。</summary>
-        private static void RequireClassLayout(FactChecks checks, ClassLayoutEvidence evidence, RuntimeStructLayout layout)
+        /// <summary>
+        /// 元数据文件头与注册表相符的格式可能不止一种，它们的运行时结构不同，用托管代码实际读取的偏移分开。
+        /// 没有相符的，或者剩下的几种仍不相同，都停止，不用猜的偏移恢复。
+        /// </summary>
+        internal static RuntimeStructLayout SelectLayout(FactChecks checks, ClassLayoutEvidence evidence, IReadOnlyList<Il2CppFormat> formats, TargetAbi abi, UnityVersion? stated = null)
         {
-            var conflicts = evidence.Conflicts(layout);
-            if (conflicts.Count > 0)
-                throw new NotSupportedException($"尚未支持这个文件的运行时结构布局，它与 Unity {layout.VersionSeries} 的不同：{string.Join("；", conflicts)}");
-            checks.Info("layout.class-reads", evidence.Reads.Values.Sum(), $"经 TypeInfo 槽位读取 Il2CppClass 的偏移与 {layout.VersionSeries} 布局相符：{evidence}");
+            var candidates = formats;
+            if (stated is { } version)
+            {
+                candidates = formats.Where(f => f.Covers(version)).ToArray();
+                if (candidates.Count == 0) throw new NotSupportedException($"这个文件的元数据和注册表不是 Unity {version} 的，相符的是 {string.Join("；", formats)}");
+            }
+            var conflicts = candidates.Select(f => (Format: f, Found: evidence.Conflicts(f.Layout(abi)))).OrderBy(c => c.Found.Count).ToArray();
+            if (conflicts[0].Found.Count > 0)
+                throw new NotSupportedException($"尚未支持这个文件的运行时结构布局。最接近的是 {conflicts[0].Format}，不同之处：{string.Join("；", conflicts[0].Found)}");
+            var fitting = conflicts.Where(c => c.Found.Count == 0).Select(c => c.Format).ToArray();
+            if (fitting.Any(f => !f.SameLayout(fitting[0], abi)))
+                throw new NotSupportedException($"有几种运行时结构布局都与代码相符，需要用 --unity-version 指明版本：{string.Join("；", fitting.AsEnumerable())}");
+            checks.Info("layout.class-reads", evidence.Reads.Values.Sum(), $"经 TypeInfo 槽位读取 Il2CppClass 的偏移与 {string.Join("；", fitting.AsEnumerable())} 的布局相符：{evidence}");
+            return fitting[0].Layout(abi);
         }
 
         /// <summary>托管代码调用的、没有托管所有者的目标：运行时 helper、PLT 导入，以及 il2cpp 节中生成的无元数据函数。</summary>

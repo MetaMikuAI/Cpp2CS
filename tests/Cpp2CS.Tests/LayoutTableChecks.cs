@@ -62,6 +62,8 @@ internal static class LayoutTableChecks
         ["ClassPackingSize"] = 0x134,
         ["ClassBitflags1"] = 0x135,
         ["ClassBitflags2"] = 0x136,
+        ["ClassHasCctor"] = 0x136,
+        ["ClassHasCctorMask"] = 4,
         ["ClassVtable"] = 0x138,
         ["VirtualInvokeDataSize"] = 0x10,
         ["VirtualInvokeDataMethod"] = 0x08,
@@ -154,6 +156,8 @@ internal static class LayoutTableChecks
         ["ClassPackingSize"] = 0x134,
         ["ClassBitflags1"] = 0x135,
         ["ClassBitflags2"] = 0x136,
+        ["ClassHasCctor"] = 0x136,
+        ["ClassHasCctorMask"] = 4,
         ["ClassVtable"] = 0x138,
         ["VirtualInvokeDataSize"] = 0x10,
         ["VirtualInvokeDataMethod"] = 0x08,
@@ -193,8 +197,7 @@ internal static class LayoutTableChecks
     {
         var check = new Assertions();
         var itanium = RuntimeLayoutTable.Get("2022.3", TargetAbi.Itanium);
-        check.Equal("2022.3", itanium.VersionSeries, "Itanium 版本系列");
-        check.Equal("2022.3.62f2", itanium.ReferenceVersion, "Itanium 参考版本");
+        check.True(ReferenceEquals(itanium, RuntimeLayoutTable.Get("2022.3.62f2", TargetAbi.Itanium)), "只写次版本时取它最后一段的布局");
         check.Equal(TargetAbi.Itanium, itanium.TargetAbi, "Itanium 目标 ABI");
         var itaniumActual = Offsets(itanium);
         foreach (var (name, expected) in ItaniumOffsets)
@@ -207,8 +210,6 @@ internal static class LayoutTableChecks
         check.True(RuntimeLayoutTable.TryGet("未登记", TargetAbi.Itanium) is null, "TryGet 未登记返回 null");
 
         var msvc = RuntimeLayoutTable.Get("2022.3", TargetAbi.Msvc);
-        check.Equal("2022.3", msvc.VersionSeries, "MSVC 版本系列");
-        check.Equal("2022.3.62f2", msvc.ReferenceVersion, "MSVC 参考版本");
         check.Equal(TargetAbi.Msvc, msvc.TargetAbi, "MSVC 目标 ABI");
         check.True(ReferenceEquals(msvc, RuntimeLayoutTable.Get(TargetAbi.Msvc)), "MSVC 便捷重载返回同一布局");
         var msvcActual = Offsets(msvc);
@@ -247,10 +248,9 @@ internal static class LayoutTableChecks
             ["ClassPackingSize"] = 0x131,
             ["ClassBitflags1"] = 0x132,
             ["ClassBitflags2"] = 0x133,
+            ["ClassHasCctor"] = 0x133,
         };
         var layout = RuntimeLayoutTable.Get("2021.3", abi);
-        check.Equal("2021.3", layout.VersionSeries, $"{abi} 版本系列");
-        check.Equal("2021.3.58f1", layout.ReferenceVersion, $"{abi} 参考版本");
         check.Equal(abi, layout.TargetAbi, $"{abi} 目标 ABI");
         var actual = Offsets(layout);
         check.Equal(offsets.Count, actual.Count, $"{abi} 2021.3 字段数量");
@@ -260,12 +260,6 @@ internal static class LayoutTableChecks
             $"{abi} 缺失的栈槽大小不匹配负偏移");
         check.True(RuntimeFieldLookup.TryFieldAt(layout, RuntimeStructKind.Class, 0xFC, 8)?.Field == RuntimeFieldKind.ClassActualSize,
             $"{abi} 2021.3 的实例大小之后为实际大小");
-        foreach (var (version, series) in new[] { (29.0, "2021.3"), (29.1, "2022.3"), (31.0, "2022.3") })
-        {
-            check.Equal(series, RuntimeLayoutTable.VersionSeriesFor(version), $"版本 {version} 布局系列");
-            check.True(ReferenceEquals(RuntimeLayoutTable.Get(series, abi), RuntimeLayoutTable.ForVersion(abi, version)),
-                $"{abi} 版本 {version} 选择对应布局");
-        }
     }
 
     private static Dictionary<string, int> Offsets(RuntimeStructLayout layout)

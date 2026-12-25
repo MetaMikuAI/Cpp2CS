@@ -148,11 +148,11 @@ internal static class ClassLayoutChecks
             BinaryPrimitives.WriteUInt32LittleEndian(bytes, magic);
             BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(4), version);
             File.WriteAllBytes(path, bytes[..length]);
-            try { ModelBuilder.ReadMetadata(path); return null; }
+            try { MetadataFile.Open(path); return null; }
             catch (NotSupportedException refusal) { return refusal.Message; }
             finally { File.Delete(path); }
         }
-        foreach (var version in new[] { 24, 27, 28, 30, 39, 106 })
+        foreach (var version in new[] { 24, 26, 28, 30, 38, 104, 106 })
             check.True(Refusal(0xFAB11BAF, version)?.Contains($"元数据版本 {version}，") == true, $"元数据版本 {version} 在解析之前拒绝");
         check.True(Refusal(0, 31)?.Contains("文件头") == true && Refusal(0xFAB11BAF, 31, 4)?.Contains("文件头") == true, "文件头不对时说明原因");
     }

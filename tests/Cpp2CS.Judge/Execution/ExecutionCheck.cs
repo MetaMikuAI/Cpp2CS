@@ -55,6 +55,8 @@ internal static partial class ExecutionCheck
             runOptions = runOptions with { FactCacheFile = Path.GetFullPath(cache) };
         if (Option(options, "--symbols") is { } symbols)
             runOptions = runOptions with { SymbolsFile = Path.GetFullPath(symbols) };
+        if (Option(options, "--unity-version") is { } version)
+            runOptions = runOptions with { UnityVersion = UnityVersion.Parse(version) };
         var verbose = options.Contains("--verbose");
         var methodSteps = Option(options, "--method-steps") is { } steps ? long.Parse(steps, CultureInfo.InvariantCulture) : ExecutionBudget.MethodSteps;
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(methodSteps);

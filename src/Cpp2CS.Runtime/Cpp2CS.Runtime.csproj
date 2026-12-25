@@ -17,6 +17,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="Formats/il2cpp-formats.tsv" LogicalName="il2cpp-formats" />
+  </ItemGroup>
+
+  <ItemGroup>
 
     <ProjectReference Include="../Cpp2CS.Model/Cpp2CS.Model.csproj" />
   </ItemGroup>

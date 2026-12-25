@@ -70,7 +70,7 @@ internal static class Program
             {
                 ("ssa", "--idioms") or ("inspect", "--brief" or "--inline" or "--calls") => 0,
                 ("recover", "--all" or "--no-source" or "--stubs-only" or "--keep-going" or "--pass-hits") => 0,
-                ("facts" or "refs" or "layout" or "ssa" or "inspect" or "idioms" or "recover", "--fact-cache-file" or "--symbols") => 1,
+                ("facts" or "refs" or "layout" or "ssa" or "inspect" or "idioms" or "recover", "--fact-cache-file" or "--symbols" or "--unity-version") => 1,
                 ("recover", "--profile" or "--namespaces" or "--assemblies" or "--methods" or "--types"
                     or "--limit" or "--jobs" or "--heap-limit" or "--source-layout" or "--known-mismatch" or "--without") => 1,
                 ("idioms", "--owner" or "--limit") or ("helper-diff", "--symbols") or ("holes", "--top") or ("platforms", "--run" or "--original") => 1,
@@ -106,6 +106,7 @@ internal static class Program
                                                                       --pass-hits：在 analysis.jsonl 中统计规则表各趟实际改写的次数。
                                                                       --fact-cache-file 文件：显式固定事实快照，输入变化仍会失效；用于重构前后对比。
                                                                       --symbols 文件：显式加载旁侧符号表作为 helper 身份来源。
+                                                                      --unity-version 版本：输入文件的 Unity 版本（如 2022.3.62f2）；通常自动分辨，报告几种布局都相符时才需要。
                   cpp2cs inspect <libil2cpp.so> <global-metadata.dat> <十六进制入口|方法清单>... [--fact-cache-file 文件] [--symbols 文件]
                                                                       逐层打印方法的恢复产物
                   cpp2cs holes <恢复输出目录> [--top N]
@@ -150,15 +151,16 @@ internal static class Program
 
     /// <summary>打印函数入口的寄存器 SSA（调试用）；idioms 为真时打印 L2 归一之后的形式与残余。</summary>
     /// <summary>--fact-cache-file 复用事实快照，定位问题时不必每次重建。</summary>
-    private static Cpp2CS.Options.RecoveryOptions ParseOptions(string[] options)
+    internal static Cpp2CS.Options.RecoveryOptions ParseOptions(string[] options)
     {
-        string? cache = null, symbols = null;
+        var parsed = new Cpp2CS.Options.RecoveryOptions();
         for (var i = 0; i + 1 < options.Length; i++)
         {
-            if (options[i] == "--fact-cache-file") cache = Path.GetFullPath(options[++i]);
-            else if (options[i] == "--symbols") symbols = Path.GetFullPath(options[++i]);
+            if (options[i] == "--fact-cache-file") parsed = parsed with { FactCacheFile = Path.GetFullPath(options[++i]) };
+            else if (options[i] == "--symbols") parsed = parsed with { SymbolsFile = Path.GetFullPath(options[++i]) };
+            else if (options[i] == "--unity-version") parsed = parsed with { UnityVersion = Cpp2CS.Runtime.UnityVersion.Parse(options[++i]) };
         }
-        return new Cpp2CS.Options.RecoveryOptions { FactCacheFile = cache, SymbolsFile = symbols };
+        return parsed;
     }
 
     private static ulong[] Hex(string[] options)
@@ -168,7 +170,7 @@ internal static class Program
         {
             var option = options[i];
             if (option is "--idioms") continue;
-            if (option is "--fact-cache-file" or "--symbols") { i++; continue; }
+            if (option is "--fact-cache-file" or "--symbols" or "--unity-version") { i++; continue; }
             entries.Add(System.Convert.ToUInt64(option.StartsWith("0x", StringComparison.Ordinal) ? option[2..] : option, 16));
         }
         return entries.ToArray();
@@ -202,16 +204,13 @@ internal static class Program
     {
         string? prefix = null;
         var limit = int.MaxValue;
-        string? cache = null, symbols = null;
         for (var i = 0; i + 1 < options.Length; i++)
         {
             if (options[i] == "--owner") prefix = options[++i];
             else if (options[i] == "--limit") limit = int.Parse(options[++i]);
-            else if (options[i] == "--fact-cache-file") cache = Path.GetFullPath(options[++i]);
-            else if (options[i] == "--symbols") symbols = Path.GetFullPath(options[++i]);
         }
         var facts = FactsBuilder.Build(binary, metadata, Console.Error.WriteLine,
-            options: new Cpp2CS.Options.RecoveryOptions { FactCacheFile = cache, SymbolsFile = symbols }, derived: KernelDerivedFactsBuilder.Instance);
+            options: ParseOptions(options), derived: KernelDerivedFactsBuilder.Instance);
         var functions = facts.Code.Functions.Where(f => f.Region == CodeRegion.Managed)
             .Where(f => prefix is null || facts.EntriesAt(f.Start).Any(e => e.Method is not null && e.Method.ToString().StartsWith(prefix, StringComparison.Ordinal)))
             .Take(limit).ToArray();

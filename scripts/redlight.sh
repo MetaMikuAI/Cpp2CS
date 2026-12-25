@@ -64,7 +64,7 @@ WHITELIST = {
     "Cpp2CS.Runtime": {"Cpp2CS.Model"},
     "Cpp2CS.Ir": {"Cpp2CS.Model", "Cpp2CS.Runtime"},
     "Cpp2CS.Managed": {"Cpp2CS.Model", "Cpp2CS.Ir", "Cpp2CS.Runtime"},
-    "Cpp2CS.Input": {"Cpp2CS.Image", "Cpp2CS.Model"},
+    "Cpp2CS.Input": {"Cpp2CS.Image", "Cpp2CS.Model", "Cpp2CS.Runtime"},
     "Cpp2CS.Contracts": {"Cpp2CS.Image", "Cpp2CS.Model", "Cpp2CS.Runtime", "Cpp2CS.Ir"},
     "Cpp2CS.Machine": {"Cpp2CS.Image", "Cpp2CS.Model", "Cpp2CS.Runtime", "Cpp2CS.Ir", "Cpp2CS.Contracts"},
     "Cpp2CS.Facts": {"Cpp2CS.Image", "Cpp2CS.Model", "Cpp2CS.Runtime", "Cpp2CS.Ir", "Cpp2CS.Contracts", "Cpp2CS.Machine"},

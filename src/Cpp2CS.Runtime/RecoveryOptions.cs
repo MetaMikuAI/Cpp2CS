@@ -1,4 +1,6 @@
 
+using Cpp2CS.Runtime;
+
 namespace Cpp2CS.Options;
 
 [Flags]
@@ -14,6 +16,9 @@ public sealed record RecoveryOptions
     public string? FactCacheFile { get; init; }
     /// <summary>显式提供的旁侧符号表路径（ELF 调试符号文件或 PE 函数符号 TSV）；未提供时不加载符号。</summary>
     public string? SymbolsFile { get; init; }
+
+    /// <summary>输入文件的 Unity 版本。通常由文件自己分辨，只在几种布局都相符时才需要给出。</summary>
+    public UnityVersion? UnityVersion { get; init; }
     /// <summary>断开的 L2 规则名，只用于量某条规则的作用；不影响事实，事实快照照常复用。</summary>
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlySet<string>? WithoutRules { get; init; }

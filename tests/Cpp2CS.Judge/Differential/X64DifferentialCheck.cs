@@ -93,7 +93,7 @@ internal static class X64DifferentialCheck
         }
         else
         {
-            var (regs, _) = RegistrationReader.Read(model, builder.CodeRegistration, builder.MetadataRegistration, builder.Il2CppVersion);
+            var (regs, _) = RegistrationReader.Read(model, builder);
             var asmSet = assemblyFilter?
                 .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
                 .ToHashSet(StringComparer.Ordinal);

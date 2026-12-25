@@ -72,6 +72,7 @@ public sealed record RecoveryRequest(string Binary, string Metadata, string Outp
                 "--profile" => request with { Profile = value },
                 "--fact-cache-file" => request with { Options = request.Options with { FactCacheFile = Path.GetFullPath(value) } },
                 "--symbols" => request with { Options = request.Options with { SymbolsFile = Path.GetFullPath(value) } },
+                "--unity-version" => request with { Options = request.Options with { UnityVersion = Cpp2CS.Runtime.UnityVersion.Parse(value) } },
                 "--namespaces" => request with { Namespaces = Split(value) },
                 "--assemblies" => request with { Assemblies = Split(value) },
                 "--methods" => request with { Methods = value },

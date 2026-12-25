@@ -13,16 +13,14 @@ internal static class Inspect
 {
     internal static int Run(string binary, string metadata, string[] options)
     {
-        string? cache = null, symbols = null;
         var targets = new List<string>();
         for (var i = 0; i < options.Length; i++)
         {
-            if (options[i] == "--fact-cache-file" && i + 1 < options.Length) cache = Path.GetFullPath(options[++i]);
-            else if (options[i] == "--symbols" && i + 1 < options.Length) symbols = Path.GetFullPath(options[++i]);
+            if (options[i] is "--fact-cache-file" or "--symbols" or "--unity-version") i++;
             else if (options[i] is "--brief" or "--calls" or "--inline") continue;
             else targets.Add(options[i]);
         }
-        var facts = FactsBuilder.Build(binary, metadata, options: new Cpp2CS.Options.RecoveryOptions { FactCacheFile = cache, SymbolsFile = symbols }, derived: KernelDerivedFactsBuilder.Instance);
+        var facts = FactsBuilder.Build(binary, metadata, options: Program.ParseOptions(options), derived: KernelDerivedFactsBuilder.Instance);
         var types = new ManagedTypes(facts.Model, facts.Layouts);
         var decompiler = new MethodDecompiler(facts, types);
         foreach (var target in Targets(facts, types, targets))

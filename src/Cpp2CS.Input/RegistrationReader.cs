@@ -6,79 +6,36 @@ using System.Linq;
 using Cpp2CS.Facts;
 using Cpp2CS.Image;
 using Cpp2CS.Model;
+using Cpp2CS.Runtime;
 
 namespace Cpp2CS.Input
 {
-    /// <summary>
-    /// 按 Unity 2022.3.62f2 libil2cpp 头文件（il2cpp-class-internals.h / il2cpp-metadata.h）的精确布局，
-    /// 直接从映像读取 CodeRegistration / MetadataRegistration 中的代码入口表。
-    /// 偏移由 gcc 对 Il2CppVersions/headers/2022.3.62f2.h 计算（LP64，与 AArch64 一致）。
-    /// 指针一律经 <see cref="ImageDocument.ReadPointer"/> 读取，以应用 RELATIVE 重定位。
-    /// </summary>
+    /// <summary>从映像读取 CodeRegistration / MetadataRegistration 中的代码入口表。结构由 <see cref="Il2CppFormat"/> 给出，指针都经加载器重定位。</summary>
     public sealed class RegistrationReader
     {
-        // Il2CppCodeRegistration
-        private const int CrReversePInvokeCount = 0, CrReversePInvoke = 8, CrGenericMethodCount = 16, CrGenericMethods = 24,
-            CrGenericAdjustors = 32, CrInvokerCount = 40, CrInvokers = 48, CrUnresolvedCount = 56, CrUnresolvedVirtual = 64;
-        private readonly int crUnresolvedInstance, crUnresolvedStatic, crInteropCount, crInterop, crModuleCount, crModules;
-        // Il2CppCodeGenModule
-        private const int CmName = 0, CmMethodCount = 8, CmMethods = 16, CmAdjustorCount = 24, CmAdjustors = 32, CmInvokerIndices = 40,
-            CmReversePInvokeCount = 48, CmReversePInvokeIndices = 56, CmRgctxRangeCount = 64, CmRgctxRanges = 72, CmRgctxCount = 80,
-            CmRgctxs = 88, CmModuleInitializer = 104;
-        // Il2CppMetadataRegistration
-        private const int MrGenericMethodTableCount = 32, MrGenericMethodTable = 40, MrTypesCount = 48, MrTypes = 56,
-            MrUsagesCount = 112, MrUsages = 120;
-        private const int InteropSize = 56, AdjustorPairSize = 16, TokenIndexTupleSize = 24, RgctxSize = 16, TokenRangeSize = 12, GenericMethodTableSize = 16;
-
         private readonly ImageDocument image;
         private readonly ProgramModel model;
-        private readonly double il2CppVersion;
+        private readonly Il2CppFormat format;
+        private readonly RuntimeTables runtime;
         private readonly List<string> problems = new();
 
-        private RegistrationReader(ImageDocument image, ProgramModel model, double il2CppVersion)
+        private RegistrationReader(ProgramModel model, RuntimeTables runtime, Il2CppFormat format)
         {
-            this.image = image;
+            image = model.Image;
             this.model = model;
-            this.il2CppVersion = il2CppVersion;
-            if (il2CppVersion >= 29.1)
-            {
-                crUnresolvedInstance = 72;
-                crUnresolvedStatic = 80;
-                crInteropCount = 88;
-                crInterop = 96;
-                crModuleCount = 120;
-                crModules = 128;
-            }
-            else
-            {
-                crUnresolvedInstance = -1;
-                crUnresolvedStatic = -1;
-                crInteropCount = 72;
-                crInterop = 80;
-                crModuleCount = 104;
-                crModules = 112;
-            }
+            this.runtime = runtime;
+            this.format = format;
         }
 
-        public IReadOnlyList<string> Problems => problems;
-
-        public static (Registrations Registrations, IReadOnlyList<string> Problems) Read(ProgramModel model, ulong codeRegistration, ulong metadataRegistration, double il2CppVersion = 31.0)
+        public static (Registrations Registrations, IReadOnlyList<string> Problems) Read(ProgramModel model, ModelBuilder builder)
         {
-            var reader = new RegistrationReader(model.Image, model, il2CppVersion);
-            return (reader.Build(codeRegistration, metadataRegistration), reader.problems);
+            var reader = new RegistrationReader(model, builder.Runtime, builder.Formats[0]);
+            return (reader.Build(builder.CodeRegistration, builder.MetadataRegistration), reader.problems);
         }
 
-        private ulong Pointer(ulong address) => image.ReadPointer(address) ?? throw new InvalidDataException($"0x{address:x} 引用外部符号，不是注册表指针");
+        private ulong Pointer(ulong address) => runtime.Pointer(address);
         private uint U32(ulong address) => image.ReadU32(address);
         private int I32(ulong address) => image.ReadI32(address);
-        private ulong[] Pointers(ulong array, long count)
-        {
-            if (count == 0) return Array.Empty<ulong>();
-            if (array == 0) throw new InvalidDataException($"注册表数组为空指针但长度为 {count}");
-            var result = new ulong[count];
-            for (long i = 0; i < count; i++) result[i] = Pointer(array + (ulong)i * 8);
-            return result;
-        }
 
         private Registrations Build(ulong code, ulong meta)
         {
@@ -90,7 +47,7 @@ namespace Cpp2CS.Input
                 entries.Add(new CodeEntry(address, kind, method, index, detail));
             }
 
-            var typePointers = Pointers(Pointer(meta + MrTypes), I32(meta + MrTypesCount));
+            var typePointers = runtime.TypePointers();
             if (typePointers.Length != model.RuntimeTypes.Count)
                 throw new InvalidDataException($"types 数量 {typePointers.Length} 与模型 {model.RuntimeTypes.Count} 不一致");
             var typeIndex = new Dictionary<ulong, int>(typePointers.Length);
@@ -100,16 +57,14 @@ namespace Cpp2CS.Input
             var byImage = model.Assemblies.ToDictionary(a => a.Name, a => a.Types.SelectMany(t => t.Methods).ToDictionary(m => m.Token));
             var invokerOf = new Dictionary<MethodDef, int>();
             var rgctx = new Dictionary<(string, uint), RgctxEntry[]>();
-            var reverseWrappers = Pointers(Pointer(code + CrReversePInvoke), U32(code + CrReversePInvokeCount));
-            var modules = Pointers(Pointer(code + (ulong)crModules), U32(code + (ulong)crModuleCount));
-            foreach (var module in modules)
+            var reverseWrappers = runtime.CodeArray("CodeReversePInvoke", "CodeReversePInvokeCount");
+            foreach (var module in runtime.CodeArray("CodeModules", "CodeModuleCount"))
             {
-                var name = ReadCString(Pointer(module + CmName));
+                var name = runtime.CString(Pointer(module + (ulong)format.Offset("ModuleName")));
                 if (!byImage.TryGetValue(name, out var tokens)) throw new InvalidDataException($"CodeGenModule {name} 没有对应的程序集");
-                var methodCount = U32(module + CmMethodCount);
-                var methods = Pointers(Pointer(module + CmMethods), methodCount);
-                var invokerIndices = Pointer(module + CmInvokerIndices);
-                for (var rid = 1u; rid <= methodCount; rid++)
+                var methods = runtime.Array(module, "ModuleMethods", "ModuleMethodCount");
+                var invokerIndices = Pointer(module + (ulong)format.Offset("ModuleInvokerIndices"));
+                for (var rid = 1u; rid <= methods.Length; rid++)
                 {
                     var token = 0x06000000u | rid;
                     if (!tokens.TryGetValue(token, out var method)) { if (methods[rid - 1] != 0) problems.Add($"{name} 方法令牌 0x{token:x8} 有代码但没有定义"); continue; }
@@ -117,41 +72,35 @@ namespace Cpp2CS.Input
                     if (invokerIndices != 0) invokerOf[method] = I32(invokerIndices + (rid - 1) * 4);
                     if (method.Address != methods[rid - 1]) problems.Add($"{method} 的 Address 0x{method.Address:x} 与 methodPointers 0x{methods[rid - 1]:x} 不一致");
                 }
-                var adjustors = Pointer(module + CmAdjustors);
-                for (var i = 0u; i < U32(module + CmAdjustorCount); i++)
+                var adjustors = runtime.Table(module, "ModuleAdjustors", "ModuleAdjustorCount");
+                for (var i = 0u; i < adjustors.Count; i++)
                 {
-                    var pair = adjustors + i * AdjustorPairSize;
+                    var pair = adjustors.Start + i * (ulong)format.Offset("AdjustorPairSize");
                     var token = U32(pair);
                     if (!tokens.TryGetValue(token, out var method)) { problems.Add($"{name} adjustor 令牌 0x{token:x8} 没有定义"); continue; }
                     Add(Pointer(pair + 8), EntryKind.AdjustorThunk, new MethodRef(method, [], []), (int)i, name);
                 }
-                var tuples = Pointer(module + CmReversePInvokeIndices);
-                for (var i = 0u; i < U32(module + CmReversePInvokeCount); i++)
+                var tuples = runtime.Table(module, "ModuleReversePInvokeIndices", "ModuleReversePInvokeCount");
+                for (var i = 0u; i < tuples.Count; i++)
                 {
-                    var tuple = tuples + i * TokenIndexTupleSize;
+                    var tuple = tuples.Start + i * (ulong)format.Offset("ReversePInvokeTupleSize");
                     var token = U32(tuple);
                     var index = I32(tuple + 4);
-                    var generic = I32(tuple + 16);
+                    var generic = I32(tuple + (ulong)format.Offset("ReversePInvokeTupleGenericMethod"));
                     MethodRef? method = generic >= 0 && generic < model.MethodSpecs.Count ? model.MethodSpecs[generic]
                         : tokens.TryGetValue(token, out var def) ? new MethodRef(def, [], []) : null;
                     if (index < 0 || index >= reverseWrappers.Length) { problems.Add($"{name} 反向 P/Invoke 序号越界 {index}"); continue; }
                     Add(reverseWrappers[index], EntryKind.ReversePInvoke, method, index, name);
                 }
-                Add(Pointer(module + CmModuleInitializer), EntryKind.ModuleInitializer, null, 0, name);
+                Add(Pointer(module + (ulong)format.Offset("ModuleInitializer")), EntryKind.ModuleInitializer, null, 0, name);
                 ReadRgctx(name, module, rgctx);
             }
 
-            // 泛型方法实例与泛型 this 调整桩：genericMethodTable[i] = { methodSpec, { methodIndex, invokerIndex, adjustorThunkIndex } }
-            var genericPointers = Pointers(Pointer(code + CrGenericMethods), U32(code + CrGenericMethodCount));
-            var genericAdjustors = Pointer(code + CrGenericAdjustors);
-            var table = Pointer(meta + MrGenericMethodTable);
-            var tableCount = I32(meta + MrGenericMethodTableCount);
-            for (var i = 0; i < tableCount; i++)
+            // 泛型方法实例与泛型 this 调整桩
+            var genericPointers = runtime.CodeArray("CodeGenericMethods", "CodeGenericMethodCount");
+            var genericAdjustors = runtime.Field(code, "CodeGenericAdjustors") is { } thunks ? Pointer(thunks) : 0;
+            foreach (var (i, (spec, methodIndex, adjustorIndex)) in runtime.GenericMethods().Index())
             {
-                var row = table + (ulong)i * GenericMethodTableSize;
-                var spec = I32(row);
-                var methodIndex = I32(row + 4);
-                var adjustorIndex = I32(row + 12);
                 if (spec < 0 || spec >= model.MethodSpecs.Count || methodIndex < 0 || methodIndex >= genericPointers.Length)
                 { problems.Add($"genericMethodTable[{i}] 序号越界：spec {spec}, method {methodIndex}"); continue; }
                 Add(genericPointers[methodIndex], EntryKind.GenericMethod, model.MethodSpecs[spec], methodIndex, null);
@@ -159,22 +108,18 @@ namespace Cpp2CS.Input
                     Add(Pointer(genericAdjustors + (ulong)adjustorIndex * 8), EntryKind.GenericAdjustorThunk, model.MethodSpecs[spec], adjustorIndex, null);
             }
 
-            var invokers = Pointers(Pointer(code + CrInvokers), U32(code + CrInvokerCount));
+            var invokers = runtime.CodeArray("CodeInvokers", "CodeInvokerCount");
             for (var i = 0; i < invokers.Length; i++) Add(invokers[i], EntryKind.Invoker, null, i, null);
-            var unresolved = U32(code + CrUnresolvedCount);
-            foreach (var (offset, kind) in new[] { (CrUnresolvedVirtual, EntryKind.UnresolvedVirtualCall), (crUnresolvedInstance, EntryKind.UnresolvedInstanceCall), (crUnresolvedStatic, EntryKind.UnresolvedStaticCall) })
+            foreach (var (table, kind) in new[] { ("CodeUnresolvedVirtual", EntryKind.UnresolvedVirtualCall), ("CodeUnresolvedInstance", EntryKind.UnresolvedInstanceCall), ("CodeUnresolvedStatic", EntryKind.UnresolvedStaticCall) })
             {
-                if (offset < 0) continue;
-                var array = Pointer(code + (ulong)offset);
-                if (array == 0) continue;
-                var pointers = Pointers(array, unresolved);
+                var pointers = runtime.CodeArray(table, "CodeUnresolvedCount");
                 for (var i = 0; i < pointers.Length; i++) Add(pointers[i], kind, null, i, null);
             }
-            var interop = Pointer(code + (ulong)crInterop);
-            for (var i = 0u; i < U32(code + (ulong)crInteropCount); i++)
+            var interop = runtime.Table(code, "CodeInterop", "CodeInteropCount");
+            for (var i = 0u; i < interop.Count; i++)
             {
-                var row = interop + i * InteropSize;
-                var type = Pointer(row + 48);
+                var row = interop.Start + i * (ulong)format.Offset("InteropSize");
+                var type = Pointer(row + (ulong)format.Offset("InteropType"));
                 var detail = typeIndex.TryGetValue(type, out var t) ? model.RuntimeTypes[t].ToString() : $"type@0x{type:x}";
                 Add(Pointer(row), EntryKind.DelegatePInvokeWrapper, null, (int)i, detail);
                 Add(Pointer(row + 8), EntryKind.MarshalToNative, null, (int)i, detail);
@@ -183,38 +128,35 @@ namespace Cpp2CS.Input
                 Add(Pointer(row + 32), EntryKind.CreateCcw, null, (int)i, detail);
             }
 
-            var usageCount = image.ReadU64(meta + MrUsagesCount);
-            var usages = usageCount == 0 ? Array.Empty<ulong>() : Pointers(Pointer(meta + MrUsages), (long)usageCount);
-
             return new Registrations
             {
                 CodeRegistration = code,
                 MetadataRegistration = meta,
-                Il2CppVersion = il2CppVersion,
+                Il2CppVersion = format.GeneratorVersion,
                 Entries = entries,
                 ByAddress = entries.GroupBy(e => e.Address).ToDictionary(g => g.Key, g => g.ToArray()),
                 Rgctx = rgctx,
-                MetadataUsageSlots = usages,
+                MetadataUsageSlots = runtime.MetadataArray("RegistrationUsages", "RegistrationUsageCount"),
                 TypePointers = typeIndex,
                 InvokerOf = invokerOf,
             };
         }
 
         /// <summary>
-        /// v27.2+：Il2CppRGCTXDefinition { type; const void* data }，data 指向只读区中的定义数据：
+        /// Il2CppRGCTXDefinition { type; data }，data 是指向只读区中定义数据的指针，更早的版本直接写在 data 里：
         /// TYPE/CLASS/ARRAY 为 int32 类型表序号，METHOD 为 int32 methodSpec 序号，
         /// CONSTRAINED 为 Il2CppRGCTXConstrainedData { int32 typeIndex; uint32 encodedMethodIndex }。
         /// </summary>
         private void ReadRgctx(string name, ulong module, Dictionary<(string, uint), RgctxEntry[]> rgctx)
         {
-            var rangeCount = U32(module + CmRgctxRangeCount);
-            if (rangeCount == 0) return;
-            var ranges = Pointer(module + CmRgctxRanges);
-            var definitions = Pointer(module + CmRgctxs);
-            var count = U32(module + CmRgctxCount);
-            for (var r = 0u; r < rangeCount; r++)
+            var ranges = runtime.Table(module, "ModuleRgctxRanges", "ModuleRgctxRangeCount");
+            var (definitions, count) = runtime.Table(module, "ModuleRgctxs", "ModuleRgctxCount");
+            var size = (ulong)format.Offset("RgctxSize");
+            var dataOffset = (ulong)format.Offset("RgctxData");
+            var indirect = format.Offset("RgctxIndirect") != 0;
+            for (var r = 0u; r < ranges.Count; r++)
             {
-                var pair = ranges + r * TokenRangeSize;
+                var pair = ranges.Start + r * (ulong)format.Offset("TokenRangeSize");
                 var token = U32(pair);
                 var start = I32(pair + 4);
                 var length = I32(pair + 8);
@@ -222,9 +164,9 @@ namespace Cpp2CS.Input
                 var list = new RgctxEntry[length];
                 for (var k = 0; k < length; k++)
                 {
-                    var def = definitions + (ulong)(start + k) * RgctxSize;
+                    var def = definitions + (ulong)(start + k) * size;
                     var kind = (RgctxKind)U32(def);
-                    var data = Pointer(def + 8);
+                    var data = indirect ? Pointer(def + dataOffset) : def + dataOffset;
                     object? value = null;
                     switch (kind)
                     {
@@ -254,14 +196,6 @@ namespace Cpp2CS.Input
                 }
                 if (!rgctx.TryAdd((name, token), list)) problems.Add($"{name} RGCTX 令牌 0x{token:x8} 重复");
             }
-        }
-
-        private string ReadCString(ulong address)
-        {
-            var bytes = image.ReadUpTo(address, 512);
-            var end = bytes.IndexOf((byte)0);
-            if (end < 0) throw new InvalidDataException($"0x{address:x} 处字符串未终止");
-            return System.Text.Encoding.UTF8.GetString(bytes[..end]);
         }
     }
 }

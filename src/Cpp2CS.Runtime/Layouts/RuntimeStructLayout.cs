@@ -4,16 +4,13 @@ namespace Cpp2CS.Runtime;
 
 public enum VtableField { MethodPointer, MethodInfo }
 
-/// <summary>运行时结构布局表的查找键：Unity 版本系列与目标 ABI。</summary>
-public readonly record struct RuntimeLayoutKey(string VersionSeries, TargetAbi TargetAbi);
-
 /// <summary>
 /// libil2cpp 运行时结构（Il2CppObject / Il2CppArray / Il2CppString / Il2CppClass / MethodInfo / FieldInfo / Il2CppDelegate 等）的字段偏移数据。
-/// 按“版本系列、目标 ABI”分格，见 <see cref="RuntimeLayoutTable"/>。
+/// 属性名就是格式表里的行名，数值由 <see cref="Il2CppFormat"/> 填入；这个版本没有的字段为 -1。
 /// </summary>
 public sealed record RuntimeStructLayout
 {
-    public required string VersionSeries { get; init; }
+    /// <summary>用这种布局的最早的 Unity 正式版。</summary>
     public required string ReferenceVersion { get; init; }
     public required TargetAbi TargetAbi { get; init; }
 
@@ -77,6 +74,9 @@ public sealed record RuntimeStructLayout
     public required int ClassBitflags1 { get; init; }
     /// <summary>位域次字节：bit0 size_inited，bit1 has_finalize，bit2 has_cctor，bit3 is_blittable，bit4 is_import_or_windows_runtime，bit5 is_vtable_initialized，bit6 is_byref_like。</summary>
     public required int ClassBitflags2 { get; init; }
+    /// <summary>has_cctor 所在的字节与掩码。</summary>
+    public required int ClassHasCctor { get; init; }
+    public required int ClassHasCctorMask { get; init; }
     public required int ClassVtable { get; init; }
 
     // VirtualInvokeData / Il2CppRuntimeInterfaceOffsetPair
