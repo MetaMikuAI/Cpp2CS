@@ -51,7 +51,7 @@ public sealed partial class TypeOracle
         {
             if (SymTable.Resolve(part) is ConstSym { Value: 0 }) continue;
             // 一次宽读取的一段正好是内层结构体（q 寄存器复制跨过嵌套结构体）时，同样按叶子取。
-            if (projection.Type is DefinitionRef nested && types.Kind(nested) == TypeKind.Struct && (BitRepresentation(part) || SymTable.Resolve(part) is SliceSym { Base: ReadSym }))
+            if (projection.Type is DefinitionRef nested && types.Kind(nested) == TypeKind.Struct && Decomposed(part))
             {
                 if (Aggregate(part, nested) is not { } inner) return null;
                 if (inner.Whole is { } source) fields.Add(new(projection, source));
@@ -137,9 +137,9 @@ public sealed partial class TypeOracle
             : fields.Select(p => new ProjectedSym(p, values.Syms.Slice(bits, p.Bit, p.Width))).ToArray();
     }
 
-    /// <summary>写全整个值要写的直接字段，供值组成与逐字段写入共用。fresh：写在刚清零的新值上，已知为零的字节不必有字段盖住。</summary>
+    /// <summary>写全整个值要写的直接字段，供值组成与逐字段写入共用。fresh：写在刚清零的新值上，已知为零的字节不必有字段盖住。字段写不全时为 null。</summary>
     public IReadOnlyList<ProjectedSym>? WrittenFields(Sym bits, DefinitionRef structure, bool fresh = false) =>
-        FieldValues(bits, structure) is { } fields ? Views(structure, fields, fresh ? bits : null) : null;
+        FieldValues(bits, structure) is { } fields && !Truncates(bits, structure) ? Views(structure, fields, fresh ? bits : null) : null;
 
     /// <summary>
     /// 显式布局里重叠的字段是同一段字节的几种看法，写全一种就写全了这段字节。取互不重叠、恰好铺满的一组，
@@ -166,7 +166,7 @@ public sealed partial class TypeOracle
             for (var k = 1; k < bounds.Length; k++)
             {
                 var (at, next) = (bounds[k], bounds[k - 1]);
-                if (cleared is not null && best.TryGetValue(next, out var rest) && SymTable.IsZero(values.Syms.Slice(cleared, at, next - at))) best[at] = (rest.Cost, null, next);
+                if (cleared is not null && best.TryGetValue(next, out var rest) && Cleared(cleared, at, next - at)) best[at] = (rest.Cost, null, next);
                 foreach (var field in segment.Where(f => f.Projection.Bit == at).Reverse())
                     if (best.TryGetValue(End(field), out var after) && after.Cost + ViewCost(field) is var cost && (!best.TryGetValue(at, out var known) || cost <= known.Cost)) best[at] = (cost, field, End(field));
             }
@@ -178,17 +178,30 @@ public sealed partial class TypeOracle
         return cleared is not null && chosen.Any(f => !Writable(f)) ? Views(structure, fields, null) : chosen;
     }
 
+    /// <summary>作为结构体使用时要按字段取，不是一个现成的结构体值。</summary>
+    private bool Decomposed(Sym value) => BitRepresentation(value) || SymTable.Resolve(value) is SliceSym { Base: ReadSym };
+
+    /// <summary>固定缓冲区首元素之后的内容没有字段可写：那里不为零时，按字段组成会丢掉它们。</summary>
+    private bool Truncates(Sym bits, DefinitionRef structure)
+    {
+        var from = types.Fields(structure).Select(f => (f.Bit + f.Width + 7) / 8).DefaultIfEmpty(0).Max();
+        return from > 0 && from * 8 < bits.Width && types.IsDeclaredTail(structure, from) && !Cleared(bits, from * 8, bits.Width - from * 8);
+    }
+
+    /// <summary>这一段全是零；超过 64 位的零是几节常量。</summary>
+    private bool Cleared(Sym bits, int low, int width) => SymTable.Segments(values.Syms.Slice(bits, low, width)).All(SymTable.IsZero);
+
     /// <summary>方法里能直接写这个字段：可访问，也不是只读的。</summary>
     private bool Writable(ProjectedSym field) =>
         field.Projection.Path.All(f => (f.Field.Attributes & System.Reflection.FieldAttributes.InitOnly) == 0 && ManagedAccess.Field(types, method, f, f.DeclaringType));
 
-    /// <summary>用这个字段写它那段字节的代价：字段不可直接写、值没有定义、要拼接、要在整数与浮点之间按位转换，依次更不愿意选；同样合适时字段少的优先。</summary>
+    /// <summary>用这个字段写它那段字节的代价：字段不可直接写或写不全、值没有定义、要拼接、要在整数与浮点之间按位转换，依次更不愿意选；同样合适时字段少的优先。</summary>
     private int ViewCost(ProjectedSym field)
     {
         const int Each = 4, Signedness = 2, Part = 6, Joined = 10, Reinterpreted = 40, Undefined = 200, Hidden = 1000;
         var (value, type) = (SymTable.Resolve(field.Value), field.Projection.Type);
         var cost = Each;
-        if (!Writable(field)) cost += Hidden;
+        if (!Writable(field) || type is DefinitionRef structure && types.Kind(type) == TypeKind.Struct && Decomposed(value) && WholeRead(value, structure) is null && Truncates(value, structure)) cost += Hidden;
         if (SymTable.Segments(value).Any(s => s is UndefSym or UnknownSym)) return cost + Undefined;
         if (value is ConstSym { Value: 0 }) return cost;
         if (value is ConcatSym concat) return cost + Joined * concat.Parts.Length + (types.Kind(type) == TypeKind.Int && !concat.Parts.Any(p => TypeOf(p) is { } part && types.Kind(part) is TypeKind.Float or TypeKind.Double) ? 0 : Reinterpreted);

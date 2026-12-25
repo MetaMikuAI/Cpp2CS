@@ -1830,11 +1830,12 @@ internal static class ArchitectureChecks
 
     private static void RepresentationCopies(Assertions check, ProgramFacts facts, ManagedTypes types)
     {
-        DefinitionRef Structure(string name, int index, int size, bool explicitLayout, params (TypeRef Type, int Offset)[] fields)
+        DefinitionRef Structure(string name, int index, int size, bool explicitLayout, params (TypeRef Type, int Offset)[] fields) => Declared(name, index, size, explicitLayout, null, fields);
+        DefinitionRef Declared(string name, int index, int size, bool explicitLayout, bool? defaultSize, params (TypeRef Type, int Offset)[] fields)
         {
             var owner = new TypeDef { Index = index, Name = name, Namespace = "Tests", Assembly = "Tests.dll", Token = 0,
                 Attributes = TypeAttributes.Public | (explicitLayout ? TypeAttributes.ExplicitLayout : TypeAttributes.SequentialLayout),
-                IsValueType = true, IsEnum = false, Size = size };
+                IsValueType = true, IsEnum = false, Size = size, ClassSizeIsDefault = defaultSize };
             owner.Fields = fields.Select((f, i) => new FieldDef { Index = index * 10 + i, Owner = owner, Name = $"f{i}",
                 Type = f.Type, Offset = f.Offset, Attributes = FieldAttributes.Public }).ToArray();
             return new(owner, []);
@@ -1925,6 +1926,14 @@ internal static class ArchitectureChecks
             "重叠写入不能按字段集合推导值");
         // 显式布局：同一段字节的几种看法只写一种。
         var views = Structure("Views", 171, 16, true, (types.Boolean, 0), (types.Int32, 0), (types.Double, 0), (types.UInt64, 0), (types.Int64, 0), (types.Single, 0), (types.Single, 4), (types.Single, 8), (types.Single, 12), (types.Int64, 8));
+        // 固定缓冲区只有首元素写得出来：其余字节不为零时不能选它，也不能当作写全了。
+        var buffer = Declared("Buffer", 173, 4, false, false, (types.Byte, 0));
+        var report = Structure("Report", 174, 4, true, (types.Byte, 0), (types.Byte, 1), (types.Byte, 2), (types.Byte, 3), (buffer, 0));
+        check.True(Written(values.Syms.Const(0x10803102, 32), report).SequenceEqual(["f0", "f1", "f2", "f3"]), "固定缓冲区与逐个字段重叠时，内容写进各个字段");
+        check.True(Written(values.Syms.Const(0x02, 32), buffer).SequenceEqual(["f0"]) && oracle.Aggregate(values.Syms.Const(0x3102, 32), buffer) is null && oracle.WrittenFields(values.Syms.Const(0x3102, 32), buffer) is null, "固定缓冲区首元素之后不为零时，按字段组成或逐字段写入都写不全");
+        var large = Declared("LargeBuffer", 175, 24, false, false, (types.Byte, 0));
+        var packet = Structure("Packet", 176, 28, true, (types.Int32, 0), (types.Int32, 24), (large, 0));
+        check.True(Written(values.Syms.Concat([values.Syms.Const(0x3102, 32), values.Syms.Const(0, 64), values.Syms.Const(0, 64), values.Syms.Const(0, 32), values.Syms.Const(7, 32)]), packet).SequenceEqual(["f0", "f1"]), "新值里超过 64 位的一段零也可以空着");
         string[] Written(Sym bits, DefinitionRef structure) => [.. oracle.Aggregate(bits, structure)!.Fields.Select(f => f.Projection.Path[0].Field.Name)];
         var number = values.Syms.Arg(1, 64);
         check.True(Written(values.Syms.Concat([number, values.Syms.Const(0, 64)]), views).SequenceEqual(["f4"]), "长整数写进长整数字段，不另写布尔、浮点与无符号的字段");
