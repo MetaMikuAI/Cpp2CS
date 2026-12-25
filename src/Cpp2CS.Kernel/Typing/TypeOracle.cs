@@ -1098,6 +1098,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     /// <summary>
     /// 跨越多个标量字段的访问按布局拆成的段：每段是一个标量字段 Leaf 的 [FieldBit, FieldBit+Width) 位，位于访问的第 Bit 位起。
     /// 段覆盖整个字段时 FieldBit 为 0 且 Width 为字段宽度；访问只覆盖字段一部分时为部分段。
+    /// 声明了大小的值类型（固定缓冲区）尾部没有字段对应，整个落在访问内时自成一段，Leaf 是这个值类型。
     /// 不属于任何字段的字节是填充；不能定位又不是填充时拆分不成立，返回 null。
     /// </summary>
     public IReadOnlyList<AccessPart>? Split(Sym address, int width)
@@ -1114,8 +1115,10 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         {
             var piece = At(at);
             AccessPart? part = null;
+            if (DeclaredSize(piece) is { } declared && at + declared <= bytes && Locate(piece, declared * 8) is { Reinterpreted: false } buffer)
+                part = new(buffer, at * 8, 0, declared * 8);
             // 从此处开始的字段：整个落在访问内为整段，超出访问末尾为部分段。
-            foreach (var w in new[] { 64, 32, 16, 8 })
+            foreach (var w in part is null ? new[] { 64, 32, 16, 8 } : [])
                 if (Locate(piece, w) is { Reinterpreted: false } found && Innermost(found) is var location && types.Kind(location.Type) != TypeKind.Struct && Bits(location) == w)
                 {
                     part = new(location, at * 8, 0, Math.Min(w, (bytes - at) * 8));
@@ -1143,19 +1146,38 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
     }
 
     /// <summary>地址处的字节在其容器类型的布局中不属于任何字段。容器不能确定时为 false。</summary>
-    public bool Padding(Sym address)
+    public bool Padding(Sym address) => Container(address) is var (owner, offset, statics, thread) && !Covered(owner, offset, statics, thread);
+
+    /// <summary>从地址处开始、尾部有内容却没有字段的值类型字段（<see cref="ManagedTypes.IsDeclaredTail"/>）的字节数；有几层时取最外层。</summary>
+    private int? DeclaredSize(Sym address)
+    {
+        if (Container(address) is not var (owner, offset, statics, thread)) return null;
+        for (TypeRef? current = owner; current is DefinitionRef d && types.Layouts.Of(d) is { } layout;)
+        {
+            var slots = thread ? layout.ThreadStatics : statics ? layout.Statics : layout.Fields;
+            if (slots.FirstOrDefault(s => types.Kind(s.Type) == TypeKind.Struct && s.Offset <= offset && offset < s.Offset + types.Size(s.Type)) is { Type: DefinitionRef inner } slot)
+            {
+                if (slot.Offset == offset && types.IsDeclaredTail(inner, types.Size(inner) - 1)) return types.Size(inner);
+                (current, offset, statics, thread) = (inner, offset - slot.Offset + Layout.ObjectHeaderSize, false, false);
+            }
+            else current = statics ? null : d.Definition.BaseType?.Substitute(d.Arguments, []);
+        }
+        return null;
+    }
+
+    /// <summary>地址所在的类型和其中的偏移（实例含对象头）。</summary>
+    private (TypeRef Owner, long Offset, bool Statics, bool Thread)? Container(Sym address)
     {
         var (root, offset, index, scale) = Decompose(address);
-        (TypeRef Owner, long Offset, bool Statics, bool Thread)? container = null;
         if (root is LocalSym local && index is null && memory.Find(local.Space, local.Offset + offset, 1) is { Promoted: false } cell
             && CellType(cell) is { } cellType && types.Kind(cellType) == TypeKind.Struct)
-            container = (cellType, local.Offset + offset - cell.Start + Layout.ObjectHeaderSize, false, false);
-        else if (root is EntitySym { Symbol: { Kind: SymbolKind.StaticFields or SymbolKind.ThreadStaticFields, Value: TypeRef owner } entity } && index is null)
-            container = (owner, offset, true, entity.Kind == SymbolKind.ThreadStaticFields);
-        else if (RegionOf(root) is { } region && (region.Kind == LocationKind.Instance || types.Kind(region.Element) == TypeKind.Struct)
+            return (cellType, local.Offset + offset - cell.Start + Layout.ObjectHeaderSize, false, false);
+        if (root is EntitySym { Symbol: { Kind: SymbolKind.StaticFields or SymbolKind.ThreadStaticFields, Value: TypeRef owner } entity } && index is null)
+            return (owner, offset, true, entity.Kind == SymbolKind.ThreadStaticFields);
+        if (RegionOf(root) is { } region && (region.Kind == LocationKind.Instance || types.Kind(region.Element) == TypeKind.Struct)
             && Within(region, root, offset, index, scale, 0) is var (_, _, inside))
-            container = (region.Element, inside + Layout.ObjectHeaderSize, false, false);
-        return container is var (o, at, statics, thread) && !Covered(o, at, statics, thread);
+            return (region.Element, inside + Layout.ObjectHeaderSize, false, false);
+        return null;
     }
 
     /// <summary>布局中有字段覆盖该字节（对象头视为覆盖；值类型字段内部按其自身布局继续判断）。</summary>
@@ -1173,7 +1195,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                 return types.Kind(slot.Type) != TypeKind.Struct || Covered(slot.Type, offset - slot.Offset + Layout.ObjectHeaderSize, false, false);
             }
         }
-        return false;
+        return !statics && owner is DefinitionRef structure && types.Kind(owner) == TypeKind.Struct && types.IsDeclaredTail(structure, (int)(offset - Layout.ObjectHeaderSize));
     }
 
     /// <summary>width 位正好是这个类型的全部；bool 也可以只取最低位。不透明值没有固定位宽，只按位置访问（width 为负）。</summary>

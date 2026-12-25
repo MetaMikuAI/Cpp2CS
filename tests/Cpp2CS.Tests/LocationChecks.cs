@@ -37,6 +37,7 @@ internal static class LocationChecks
         DenseMerges(check);
         LateResult(check);
         SearchedCursor(check);
+        FixedBuffers(check);
         StringData(check);
         ChosenPlace(check);
         FlaggedField(check);
@@ -233,6 +234,42 @@ internal static class LocationChecks
         check.Equal("F0/F1", Written(0x10, 0x18), "两个对象的字段按条件选一个写入");
         check.Equal("洞", Written(0x10, 0x20), "反例：两边类型不同时没有共同的引用类型");
         check.Equal("洞", Written(0x10, 0), "反例：有一边不是字段");
+    }
+
+    /// <summary>固定缓冲区只有首元素一个字段，其余字节在布局里不属于任何字段：整个盖住时整体写，只盖住一部分时不能把其余字节当填充丢掉。</summary>
+    private static void FixedBuffers(Assertions check)
+    {
+        // 对象的字段依次是 int、fixed byte[12]、int、long，从第一个字段起第 from 字节开始写 size 字节的零。nested：固定缓冲区和一个 int 装在一个结构体里。
+        string Cleared(int from, int size, bool sized = true, bool nested = false)
+        {
+            var f = new FoldedCallChecks.Fixture();
+            ((DefinitionRef)f.Object).Definition.Size = 8;
+            var buffer = f.AddType("Tests.dll", "Buffer", TypeAttributes.Public, valueType: true, sized: sized);
+            buffer.Size = 12;
+            buffer.Fields = [Member(buffer, 0, f.Byte, 0)];
+            TypeRef held = new DefinitionRef(buffer, []);
+            if (nested)
+            {
+                var outer = f.AddType("Tests.dll", "Outer", TypeAttributes.Public, valueType: true);
+                outer.Size = 16;
+                outer.Fields = [Member(outer, 0, held, 0), Member(outer, 1, f.Int32, 12)];
+                held = new DefinitionRef(outer, []);
+            }
+            var node = f.AddType("Tests.dll", "Node", TypeAttributes.Public);
+            node.Size = 32;
+            node.Fields = [Member(node, 0, f.Int32, 0), Member(node, 1, held, 4), Member(node, 2, f.Int32, nested ? 20 : 16), Member(node, 3, f.Int64, 24)];
+            var caller = f.AddMethod(f.AddType("Tests.dll", "Host", TypeAttributes.Public), "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000950, f.Param("a", new DefinitionRef(node, [])));
+            var (statements, holes) = Lowered(f, caller, new Store(0x10, Plus(Argument(0), 0x10 + from), Expr.C(0, size * 8)));
+            static string Path(ManagedValue value) => value is not FieldValue { Receiver: var from, Field.Field.Name: var name } ? value.GetType().Name
+                : from is FieldValue or AddressValue { Target: FieldValue } ? $"{Path(from is AddressValue { Target: var held } ? held : from)}.{name}" : name;
+            return holes > 0 ? "洞" : string.Join("；", statements.OfType<ManagedStore>().Select(s => Path(s.Target)));
+        }
+        check.Equal("F0；F1；F2", Cleared(0, 20), "盖住整个固定缓冲区的清零整体写它");
+        check.Equal("F0；F1；F2；F3", Cleared(0, 32), "其后的字段照常写，对齐的填充跳过");
+        check.Equal("F0；F1.F0", Cleared(0, 16, nested: true), "固定缓冲区在里层的结构体中，只盖住它");
+        check.Equal("洞", Cleared(0, 8), "反例：只盖住固定缓冲区的前 4 个字节");
+        check.Equal("洞", Cleared(8, 12), "反例：从固定缓冲区中间开始");
+        check.Equal("F0；F1.F0；F2", Cleared(0, 20, sized: false), "没有声明大小的结构体，首字段之后是填充");
     }
 
     /// <summary>fixed 语句取字符串首字符的偏移没有内联时是一次调用；首字符的字段引用不到时改用 GetRawStringData。</summary>

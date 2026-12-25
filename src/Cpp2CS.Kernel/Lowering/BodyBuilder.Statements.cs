@@ -171,8 +171,7 @@ internal sealed partial class BodyBuilder
             if (FieldType(path[i - 1], null) is not DefinitionRef structure || types.Kind(structure) != TypeKind.Struct) continue;
             var inner = types.Projections(structure).ToArray();
             if (inner.Length == 0 || inner.Any(p => !p.Fits(types.StorageBits(structure)))) return null;
-            var suffix = path.Skip(i).ToArray();
-            if (inner.FirstOrDefault(p => p.Path.SequenceEqual(suffix)) is not { } leaf) return null;
+            if (types.Project(structure, path.Skip(i).ToArray()) is not { } leaf) return null;
             var bit = part.Bit - part.FieldBit - leaf.Bit;
             var size = types.Size(structure) * 8;
             if (size <= 0 || bit < 0 || bit + size > width) continue;
@@ -208,8 +207,7 @@ internal sealed partial class BodyBuilder
                     {
                         if (FieldType(path[i - 1], null) is not DefinitionRef structure || types.Kind(structure) != TypeKind.Struct) continue;
                         var inner = types.Projections(structure).ToArray();
-                        var suffix = path.Skip(i).ToArray();
-                        if (inner.Length == 0 || inner.FirstOrDefault(p => p.Path.SequenceEqual(suffix)) is not { } leaf) break;
+                        if (inner.Length == 0 || types.Project(structure, path.Skip(i).ToArray()) is not { } leaf) break;
                         if (!inner.Any(p => p.Path.Any(f => !fields.Accessible(f, f.DeclaringType)))) break;
                         // 这个字段自己就写不到时留给原来的写入：它按整个局部或外层的字段写。
                         if (!path.Take(i).All(f => fields.Accessible(f, f.DeclaringType))) break;

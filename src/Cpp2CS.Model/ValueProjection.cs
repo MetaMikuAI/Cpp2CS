@@ -29,14 +29,16 @@ public sealed partial class ManagedTypes
             else yield return field;
     }
 
-    /// <summary>
-    /// 第 offset 字节是对齐留下的填充，不属于任何字段。声明了大小的类型（固定缓冲区只有首元素一个字段）在最后一个字段之后的字节也是内容。
-    /// </summary>
+    /// <summary>声明了大小的类型（固定缓冲区只有首元素一个字段）在最后一个字段之后的字节也是内容。没有字段的结构体只占位，没有内容。</summary>
+    public bool IsDeclaredTail(DefinitionRef structure, int offset) => structure.Definition.ClassSizeIsDefault == false
+        && Fields(structure).ToArray() is { Length: > 0 } fields && fields.All(f => (f.Bit + f.Width + 7) / 8 <= offset);
+
+    /// <summary>第 offset 字节是对齐留下的填充，不属于任何字段。</summary>
     public bool IsPadding(DefinitionRef structure, int offset)
     {
         var fields = Fields(structure).ToArray();
         if (fields.Any(f => f.Bit / 8 <= offset && offset < (f.Bit + f.Width + 7) / 8 && !(f.Type is DefinitionRef inner && Kind(inner) == TypeKind.Struct && IsPadding(inner, offset - f.Bit / 8)))) return false;
-        return structure.Definition.ClassSizeIsDefault != false || fields.Any(f => f.Bit / 8 > offset);
+        return !IsDeclaredTail(structure, offset);
     }
 
     /// <summary>
