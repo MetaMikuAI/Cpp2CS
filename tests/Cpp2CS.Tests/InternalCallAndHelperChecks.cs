@@ -93,6 +93,8 @@ internal static class InternalCallAndHelperChecks
         InitMetadataSlotSelectionCases(check);
         InitMetadataPhiSelectionCase(check);
         HelperFingerprintCases(check);
+        RelocatedFieldFingerprintCases(check);
+        DefaultClassCases(check);
         OutlinedInvokerInliningCases(check);
         SmallHelperExpansionCases(check);
         SplitArmInterfaceSlotZeroAndBridgeCases(check);
@@ -415,6 +417,107 @@ internal static class InternalCallAndHelperChecks
             "InitMetadata 的 Select 含未登记地址时不改写");
         check.True(!RewriteInitMetadata(facts, Expr.C(0x9008, 64), out var plain, out _) && plain.lazyValues.Count == 0,
             "InitMetadata 的实参不是已登记槽地址时不改写");
+    }
+
+    /// <summary>较新的编译器和较早的运行时写出的同一批函数：标志在奇数偏移上先算地址再读，查接口之前先调用别的函数，加锁之后才读方法的 RGCTX。</summary>
+    private static void RelocatedFieldFingerprintCases(Assertions check)
+    {
+        var layout = RuntimeLayoutTable.Get("6000.0.59f2", TargetAbi.Itanium);
+        CodeFunction Function(ulong start, ulong size) => new(start, start + size, CodeRegion.Runtime, BoundaryEvidence.EhFrame);
+        static uint Ldr(int t, int n, int offset) => 0xF9400000u | (uint)(offset / 8) << 10 | (uint)n << 5 | (uint)t;
+        static uint Str(int t, int n, int offset) => 0xF9000000u | (uint)(offset / 8) << 10 | (uint)n << 5 | (uint)t;
+        static uint Add(int d, int n, int offset) => 0x91000000u | (uint)offset << 10 | (uint)n << 5 | (uint)d;
+        const uint ret = 0xD65F03C0, call = 0x94000001, returnSelf = 0xAA1303E0;
+        IReadOnlyDictionary<ulong, RuntimeHelper> Identify(int flags, bool publishes)
+        {
+            var words = new Dictionary<ulong, uint>
+            {
+                [0x1000] = 0xB9400000u | (uint)(layout.ClassInitializationExceptionGCHandle / 4) << 10, [0x1004] = ret,
+                [0x2000] = Add(8, 0, flags), [0x2004] = 0x79400108, [0x2008] = ret, // ldrh w8, [x8]
+                [0x3000] = 0xAA0003F3, [0x3004] = call, [0x3008] = returnSelf, [0x300c] = ret,
+                [0x4000] = call, [0x4004] = call, [0x4008] = call, [0x400c] = call, [0x4010] = call,
+                [0x4014] = Ldr(8, 0, layout.MethodRgctxData), [0x4018] = Ldr(9, 0, layout.MethodGenericMethod),
+                [0x401c] = publishes ? Str(8, 0, layout.MethodRgctxData) : Ldr(8, 0, layout.MethodRgctxData), [0x4020] = ret,
+            };
+            var map = new StubCodeMap(MinimalImage(), words, Function(0x1000, 8), Function(0x2000, 0xc), Function(0x3000, 0x10), Function(0x4000, 0x24));
+            var scan = new StubScan(map, new Dictionary<ulong, CodeRef[]>
+            {
+                [0x1000] = [new CodeRef(0x1000, 0x2000, RefKind.Call, 0)],
+                [0x3000] = [new CodeRef(0x3004, 0x4000, RefKind.Call, 0)],
+            });
+            return new RuntimeHelpers(map, scan, layout, new Dictionary<ulong, int>()).Identify(new Dictionary<ulong, int> { [0x1000] = 1, [0x3000] = 1 });
+        }
+        var found = Identify(layout.ClassBitflags1, true);
+        check.Equal(HelperKind.InitializedTypeInfo, found[0x1000].Kind, "标志的地址先算出来再读 16 位，仍是类初始化");
+        check.Equal(HelperKind.InitMethodRgctx, found[0x3000].Kind, "加锁之后才读 rgctx_data，建好之后写回");
+        var other = Identify(layout.ClassBitflags1 + 2, false);
+        check.Equal(HelperKind.Unknown, other[0x1000].Kind, "算出的是别的字段的地址");
+        check.Equal(HelperKind.Unknown, other[0x3000].Kind, "读取靠后又没有写回，不是建立 RGCTX");
+
+        // il2cpp_object_get_virtual_method：先调用一个函数判断是不是接口，读到接口表之后的那次调用才是查接口的慢路径。
+        ulong? Slow(params (ulong Site, ulong Target)[] calls)
+        {
+            var image = ExportImage("il2cpp_object_get_virtual_method", 0x1000);
+            var words = new Dictionary<ulong, uint>
+            {
+                [0x1000] = call, [0x1004] = 0x79400000u | (uint)(layout.ClassInterfaceOffsetsCount / 2) << 10 | 8, [0x1008] = Ldr(9, 0, layout.ClassInterfaceOffsets),
+                [0x100c] = call, [0x1010] = ret, [0x2000] = ret, [0x3000] = ret,
+            };
+            var map = new StubCodeMap(image, words, Function(0x1000, 0x14), Function(0x2000, 4), Function(0x3000, 4));
+            var scan = new StubScan(map, new Dictionary<ulong, CodeRef[]> { [0x1000] = [.. calls.Select(c => new CodeRef(c.Site, c.Target, RefKind.Call, 0))] });
+            return new RuntimeHelpers(map, scan, layout, new Dictionary<ulong, int>()).Identify(new Dictionary<ulong, int> { [0x2000] = 1, [0x3000] = 1 })
+                .Where(h => h.Value.Kind == HelperKind.InterfaceLookup).Select(h => (ulong?)h.Key).SingleOrDefault();
+        }
+        check.Equal((ulong?)0x3000, Slow((0x1000, 0x2000), (0x100c, 0x3000)), "查接口的慢路径取读到接口表之后的调用");
+        check.Equal((ulong?)null, Slow((0x1000, 0x2000)), "读到接口表之后没有调用时不认");
+    }
+
+    /// <summary>默认类表：从填表的代码读出每个地址放的类。</summary>
+    private static void DefaultClassCases(Assertions check)
+    {
+        const ulong table = 0x9000, fill = 0x1000;
+        string[] names = ["Object", "Byte", "Void", "Boolean", "Int16", "Int32", "Int64", "Single", "Double", "Char", "String", "Enum", "Array", "Delegate", "MulticastDelegate", "Type", "Exception", "Thread"];
+        TypeDef Class(string name) => new()
+        {
+            Index = 0, Assembly = "mscorlib.dll", Namespace = "System", Name = name, Token = 0, Attributes = TypeAttributes.Public, IsValueType = false, IsEnum = false,
+        };
+        var types = names.Select(Class).ToArray();
+        var text = "System\0" + string.Concat(names.Select(n => n + "\0"));
+        var image = ExternCallChecks.TestImage(text);
+        ulong Address(string name) => ExternCallChecks.StringAddress + (ulong)text.IndexOf("\0" + name + "\0", StringComparison.Ordinal) + 1;
+        var model = new ProgramModel
+        {
+            Image = image, MetadataVersion = 31, Assemblies = [], Types = types, Methods = [], Fields = [],
+            RuntimeTypes = [], MethodSpecs = [], FieldRefs = [], StringLiterals = [], Code = new Dictionary<ulong, IReadOnlyList<CodeOwner>>(),
+        };
+        Read X(int index) => new(Storage.Gpr(index), 64);
+        DefaultClasses Read(int count, Func<int, Stmt[]>? store = null, bool twice = false)
+        {
+            // 每一项：取两个名字、调用、写进表里；表的地址在循环外放进跨调用保留的寄存器。
+            var program = new Dictionary<ulong, Stmt[]> { [fill] = [new Assign(fill, Storage.Gpr(19), Expr.C(table, 64))] };
+            var pc = fill + 4;
+            for (var i = 0; i < count; i++)
+            {
+                program[pc] = [new Assign(pc, Storage.Gpr(1), Expr.C(ExternCallChecks.StringAddress, 64)), new Assign(pc, Storage.Gpr(2), Expr.C(Address(names[i]), 64))];
+                program[pc + 4] = [new Call(pc + 4, CallKind.Direct, Expr.C(0x5000, 64))];
+                program[pc + 8] = store?.Invoke(i) ?? [new Store(pc + 8, new Binary(BinOp.Add, X(19), Expr.C((ulong)i * 8, 64), 64), X(0))];
+                pc += 12;
+            }
+            CodeFunction[] functions = [new(fill, pc, CodeRegion.Runtime, default), new(pc, pc + 4, CodeRegion.Runtime, default)];
+            var map = new StubCodeMap(image, null, functions);
+            var landmark = new CodeRef(fill + 4, Address("MulticastDelegate"), RefKind.Address, 0);
+            var scan = new StubScan(map, new Dictionary<ulong, CodeRef[]> { [fill] = [landmark], [pc] = twice ? [landmark] : [] });
+            return DefaultClasses.Build(model, map, scan, new StubMachine(program));
+        }
+        var all = Read(names.Length);
+        check.True(all.Slots.Count == names.Length && names.Select((n, i) => all.At(table + (ulong)i * 8) is DefinitionRef d && d.Definition.Name == n).All(x => x), "逐项读出每个地址放的类");
+        check.True(all.At(table + (ulong)names.Length * 8) is null, "表以外的地址没有类");
+        check.Equal(0, Read(8).Slots.Count, "只取了几个类的不是那张表");
+        check.Equal(names.Length - 2, Read(names.Length, i => i == 3 ? [new Store(0, X(19), X(0))] : [new Store(0, new Binary(BinOp.Add, X(19), Expr.C((ulong)i * 8, 64), 64), X(0))]).Slots.Count,
+            "同一个地址写过两个类时都不算");
+        check.Equal(0, Read(names.Length, i => [new Call(0, CallKind.Direct, Expr.C(0x6000, 64)), new Store(0, new Binary(BinOp.Add, X(19), Expr.C((ulong)i * 8, 64), 64), X(0))]).Slots.Count,
+            "写进去的是后来别的调用的结果");
+        check.Equal(0, Read(names.Length, i => [new Jump(0, fill), new Store(0, new Binary(BinOp.Add, X(19), Expr.C((ulong)i * 8, 64), 64), X(0))]).Slots.Count, "跳走之后寄存器里不一定还是刚才的值");
     }
 
     private static void HelperFingerprintCases(Assertions check)

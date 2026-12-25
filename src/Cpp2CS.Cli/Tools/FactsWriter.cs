@@ -24,6 +24,8 @@ internal static class FactsWriter
             {
                 Hex(s.Address), s.Usage.Kind.ToString(), s.Usage.Index.ToString(), s.Usage.Value.ToString() ?? "", s.AddressingFunctions.ToString(), s.LoadingFunctions.ToString(),
             }));
+        Tsv(Path.Combine(output, "default-classes.tsv"), ["address", "class"],
+            facts.DefaultClasses.Slots.OrderBy(p => p.Key).Select(p => new[] { Hex(p.Key), p.Value.ToString() ?? "" }));
         Tsv(Path.Combine(output, "rgctx.tsv"), ["image", "token", "index", "kind", "value"],
             facts.Registrations.Rgctx.OrderBy(p => p.Key.Image, StringComparer.Ordinal).ThenBy(p => p.Key.Token)
                 .SelectMany(p => p.Value.Select((r, i) => new[] { p.Key.Image, $"0x{p.Key.Token:x8}", i.ToString(), r.Kind.ToString(), r.Value?.ToString() ?? "" })));

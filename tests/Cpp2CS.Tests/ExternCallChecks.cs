@@ -21,7 +21,7 @@ internal static class ExternCallChecks
     private const ulong ResolvePInvoke = 0x44ad3c;
     private const ulong CacheSlot = 0x600;
     private const ulong PInvokeSlot = 0x608;
-    private const ulong StringAddress = 0x400;
+    internal const ulong StringAddress = 0x400;
 
     private sealed class StubLayouts : ITypeLayouts
     {

@@ -17,6 +17,7 @@ public sealed record BaseFacts : IFunctionFacts
     public IHelperDirectory Helpers { get; init; } = null!;
     public InternalCallImplementations InternalCalls { get; init; } = InternalCallImplementations.Empty;
     public PInvokeCacheSlots PInvokeCaches { get; init; } = PInvokeCacheSlots.Empty;
+    public DefaultClasses DefaultClasses { get; init; } = DefaultClasses.Empty;
     public FieldLayouts Layouts { get; init; } = null!;
     public RuntimeStructLayout RuntimeLayout { get; init; } = RuntimeLayoutTable.Get(TargetAbi.Itanium);
     public IManagedAbi Abi { get; init; } = null!;

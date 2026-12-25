@@ -30,6 +30,13 @@ internal static class SymbolsPass
                     return new Symbol(SymbolKind.Field, new FieldRef(fieldType.Definition.Fields[(int)fieldIndex], fieldType));
                 }
 
+                // &klass->byval_arg 就是这个类的 Il2CppType：较新的生成代码对核心类的 typeof 这样取，不经过元数据槽位。
+                if (e is Binary { Op: BinOp.Add, Left: Symbol { Kind: SymbolKind.Class, Value: TypeRef described }, Right: Const { Value: var typeOffset } } && typeOffset == (ulong)state.facts.RuntimeLayout.ClassByvalArg)
+                {
+                    changed = true;
+                    return new Symbol(SymbolKind.Type, described);
+                }
+
                 // RGCTX 已解析为元数据表后，判空只决定运行时的延迟初始化；托管体使用初始化后的表。
                 if (e is Compare { Cond: Cond.Eq or Cond.Ne, Left: Symbol { Kind: SymbolKind.Rgctx, Value: RgctxTable guardTable }, Right: Const { Value: 0 } } guard && state.facts.Registrations.Rgctx.TryGetValue((guardTable.Image, guardTable.Token), out var entries) && entries.Length > 0)
                 {
@@ -55,6 +62,14 @@ internal static class SymbolsPass
                     changed = true;
                     var symbol = new Symbol(SymbolOfPass.SymbolOf(slot.Usage.Kind), slot.Usage.Value);
                     return symbol;
+                }
+
+                // 运行时启动时就填好的核心类，读之前不需要初始化元数据。
+                if (load.Address is Const entry && state.facts.DefaultClasses.At(entry.Value) is { } core)
+                {
+                    state.Result.Hit(Template.MetadataSlot);
+                    changed = true;
+                    return new Symbol(SymbolKind.Class, core);
                 }
 
                 var (basis, offset) = SplitPass.Split(load.Address);

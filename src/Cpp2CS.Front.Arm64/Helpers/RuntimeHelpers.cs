@@ -140,9 +140,10 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
         var index = map.EntryIndex(address);
         if (index < 0) return null;
         var function = map.Functions[index];
-        if (function.Size > ThinLimit * 4) return null;
-        // 导出 API 外层常有 catch(...) 落地块，其中的 __cxa_begin_catch/__cxa_end_catch/terminate 不算包装的调用
-        var refs = scan.Of(index).ToArray().Where(r => !IsExceptionPlumbing(r.Target)).ToArray();
+        // 导出 API 外层常有 catch(...) 落地块，其中的 __cxa_begin_catch/__cxa_end_catch/terminate 不算包装的调用，也不计入长度
+        var all = scan.Of(index).ToArray();
+        var refs = all.Where(r => !IsExceptionPlumbing(r.Target)).ToArray();
+        if (function.Size > (ulong)(ThinLimit + all.Length - refs.Length) * 4) return null;
         return refs.Length == 1 && refs[0].Kind is RefKind.Call or RefKind.TailCall ? refs[0].Target : null;
     }
 
@@ -163,6 +164,9 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
     /// <summary>无符号偏移读取 [Xn, #offset]（任意宽度）的指令是否出现在函数前 limit 条中。</summary>
     private bool LoadsOffset(ulong address, int offset, int limit = 24) =>
         Words(address, limit).Any(x => A64.IsUnsignedOffsetAccess(x.Word) && !A64.IsStore(x.Word) && (int)A64.AccessOffset(x.Word) == offset);
+
+    private bool StoresOffset(ulong address, int offset, int limit) =>
+        Words(address, limit).Any(x => A64.IsUnsignedOffsetAccess(x.Word) && A64.IsStore(x.Word) && (int)A64.AccessOffset(x.Word) == offset);
 
     private int LoadCount(ulong address, int offset, int limit = 24) =>
         Words(address, limit).Count(x => A64.IsUnsignedOffsetAccess(x.Word) && !A64.IsStore(x.Word) && (int)A64.AccessOffset(x.Word) == offset);
@@ -211,8 +215,12 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
     {
         if (!map.Image.Exports.TryGetValue("il2cpp_object_get_virtual_method", out var export)) return null;
         var body = Terminal(export);
-        if (!LoadsOffset(body, layout.ClassInterfaceOffsetsCount, 40) || !LoadsOffset(body, layout.ClassInterfaceOffsets, 40)) return null;
-        return CallsOf(body).FirstOrDefault() is var first && first != 0 ? first : null;
+        if (!LoadsOffset(body, layout.ClassInterfaceOffsetsCount, 40)) return null;
+        // 扫描之前可能先调用别的函数判断是不是接口，所以取读到接口表之后的第一次调用。
+        var table = Words(body, 40).FirstOrDefault(x => A64.IsUnsignedOffsetAccess(x.Word) && !A64.IsStore(x.Word) && (int)A64.AccessOffset(x.Word) == layout.ClassInterfaceOffsets).Pc;
+        var index = map.EntryIndex(body);
+        return table == 0 || index < 0 ? null
+            : scan.Of(index).ToArray().Where(r => r.Kind is RefKind.Call or RefKind.TailCall && r.Site > table).OrderBy(r => r.Site).Select(r => (ulong?)r.Target).FirstOrDefault();
     }
 
     /// <summary>结构规则：只依赖精确偏移与固定指令序列，命中的都写明依据。</summary>
@@ -285,10 +293,12 @@ public sealed partial class RuntimeHelpers : IHelperIdentityProvider, IHelperDir
         if (wrapperWords.Length <= 32 && wrapperCalls.Length >= 1)
         {
             if (LoadsOffset(wrapper, layout.ClassInitializationExceptionGCHandle, 12)
-                && LoadsOffset(wrapperCalls[0], layout.ClassBitflags1, 8))
+                && LoadsField(wrapperCalls[0], layout.ClassBitflags1, 8))
                 return (HelperKind.InitializedTypeInfo, null,
                     $"调用 0x{wrapperCalls[0]:x}（检查 Il2CppClass+0x{layout.ClassBitflags1:x} 的 initialized 位）后读取 +0x{layout.ClassInitializationExceptionGCHandle:x} initializationExceptionGCHandle");
-            if (LoadsOffset(wrapperCalls[0], layout.MethodRgctxData, 4) && LoadsOffset(wrapperCalls[0], layout.MethodGenericMethod, 24)
+            // 有的版本先加锁再看是否已经建好，读取的位置靠后，这时还要求建好之后写回同一个字段。
+            if ((LoadsOffset(wrapperCalls[0], layout.MethodRgctxData, 4) && LoadsOffset(wrapperCalls[0], layout.MethodGenericMethod, 24)
+                    || LoadsOffset(wrapperCalls[0], layout.MethodRgctxData, 64) && LoadsOffset(wrapperCalls[0], layout.MethodGenericMethod, 64) && StoresOffset(wrapperCalls[0], layout.MethodRgctxData, 64))
                 && wrapperWords.Contains(0xAA1303E0u))   // mov x0, x19：返回原参数
                 return (HelperKind.InitMethodRgctx, null,
                     $"调用 0x{wrapperCalls[0]:x}（读取 MethodInfo+0x{layout.MethodRgctxData:x} rgctx_data 与 +0x{layout.MethodGenericMethod:x} genericMethod）后返回原 MethodInfo");

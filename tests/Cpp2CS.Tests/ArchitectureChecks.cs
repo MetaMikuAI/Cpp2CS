@@ -1025,6 +1025,26 @@ internal static class ArchitectureChecks
             MachineFunction.AddEdge(test, normal);
             check.Equal(variant == "paired", StackGuardNormalizer.Run(function, facts.RuntimeLayout, facts.Machine.StackGuard), $"栈保护配对 {variant}");
         }
+        // 帧里有缓冲区时，保存保护值和线程指针的槽都没有提升成变量。
+        foreach (var variant in new[] { "unpromoted", "slot-rewritten", "slot-overlapped", "slot-read-elsewhere" })
+        {
+            var (thread, pointer, guard) = (new FrameAddress(-0x98), new FrameAddress(-0x68), new Variable(Storage.Gpr(8), 1));
+            Expr Guard(Expr from) => new Load(new Binary(BinOp.Add, from, Expr.C(40, 64), 64), 64);
+            var (test, normal, failure) = (new Block(0), new Block(4), new Block(8));
+            test.Statements = [new Store(0, thread, new Intrinsic("sysreg_tpidr_el0", [], 64)), new Define(0, guard, Guard(new Intrinsic("sysreg_tpidr_el0", [], 64))), new Store(0, pointer, new Use(guard, 64)),
+                new Branch(0, new Compare(Cond.Ne, Guard(new Load(thread, 64)), new Load(pointer, 64)), 8, 4)];
+            if (variant == "slot-rewritten") test.Statements.Insert(3, new Store(0, pointer, Expr.C(0, 64)));
+            if (variant == "slot-overlapped") test.Statements.Insert(3, new Store(0, new FrameAddress(-0x64), Expr.C(0, 32)));
+            normal.Statements = [new Return(4) { Value = variant == "slot-read-elsewhere" ? new Load(pointer, 64) : Expr.C(0, 64) }];
+            failure.Statements = [new Call(8, CallKind.Direct, Expr.C(0, 64)) { Op = new(OpKind.Import, "__stack_chk_fail") }];
+            var function = new MachineFunction { Entry = 0, Range = new(0, 12, CodeRegion.Managed, default), Blocks = [test, normal, failure] };
+            MachineFunction.AddEdge(test, failure);
+            MachineFunction.AddEdge(test, normal);
+            var removed = StackGuardNormalizer.Run(function, facts.RuntimeLayout, facts.Machine.StackGuard);
+            check.Equal(variant is "unpromoted" or "slot-read-elsewhere", removed, $"没有提升的栈保护槽 {variant}");
+            check.Equal(variant switch { "unpromoted" => 0, "slot-read-elsewhere" => 1, _ => 2 }, test.Statements.OfType<Store>().Count(s => s.Target == thread || s.Target == pointer) - (variant == "slot-rewritten" ? 1 : 0),
+                $"没有再读的保存值一并去掉 {variant}");
+        }
     }
 
     private static void PhiLoadWidths(Assertions check, ProgramFacts facts)
@@ -2853,13 +2873,22 @@ internal static class ArchitectureChecks
         uint[] body = [0xf003aea8, 0xb941c908, 0x340001e8, 0x90039e2a, 0xd3528008, 0x9133014a,
             0x528c9c0b, 0xd34cfc09, 0x72a0008b, 0x5280002c, 0x8b080d48, 0x8b0b0108,
             0x9ac92189, 0xc85f7d0a, 0xaa09014a, 0xc80b7d0a, 0x35ffffab, 0xd65f03c0];
-        check.True(RuntimeHelpers.CardMarkingBody(body), "GC 位图通知完整指令证据");
-        var referenceWrite = body.ToArray();
-        referenceWrite[15] = 0xf9000001; // str x1, [x0]
-        check.True(!RuntimeHelpers.CardMarkingBody(referenceWrite), "写入对象引用的实现不是纯 GC 通知");
-        var externalBranch = body.ToArray();
-        externalBranch[2] = 0x34000208; // cbz w8, body end
-        check.True(!RuntimeHelpers.CardMarkingBody(externalBranch), "跳出已证明函数体的实现不能归一");
+        // 新版编译器：原子操作放在运行库的函数里，为调用保存返回地址。
+        uint[] outlined = [0xb000a8e8, 0xb9410908, 0x340001a8, 0xf81f0ffe, 0xd3528009, 0xd000984a, 0x9130014a, 0xd34cfc08,
+            0x5280002b, 0x8b090d49, 0x9ac82160, 0x91411928, 0x91138101, 0x94000003, 0xf84107fe, 0xd65f03c0,
+            0xd503245f, 0x9000a570, 0x394c4210, 0x34000070, 0xf8203020, 0xd65f03c0, 0xaa0003f0, 0xc85f7c20, 0xaa100011, 0xc80f7c31, 0x35ffffaf, 0xd65f03c0];
+        static bool Marks(uint[] words) => RuntimeHelpers.CardMarkingBody(0x1000, pc => pc >= 0x1000 && (pc - 0x1000) / 4 is var i && i < (ulong)words.Length ? words[i] : null);
+        uint[] With(uint[] words, int at, uint word) { var changed = words.ToArray(); changed[at] = word; return changed; }
+        check.True(Marks(body), "GC 位图通知完整指令证据");
+        check.True(Marks(outlined), "原子操作放在单独函数里的 GC 位图通知");
+        check.True(!Marks(With(body, 15, 0xf9000001)), "写入对象引用的实现不是纯 GC 通知"); // str x1, [x0]
+        check.True(!Marks(With(body, 2, 0x34000208)), "跳出已证明函数体的实现不能归一"); // cbz w8, 函数体之后
+        check.True(!Marks(With(body, 7, 0xd34dfc09)), "位号取自别的地址位"); // lsr x9, x0, 13
+        check.True(!Marks(With(body, 4, 0xd3528408)), "字号少取一位"); // ubfx x8, x0, 18, 16 的变体
+        check.True(!Marks(With(body, 14, 0xca09014a)), "不是或"); // eor x10, x10, x9
+        check.True(!Marks(With(outlined, 20, 0xf8200020)), "外置的原子加不是置位"); // ldadd x0, x0, [x1]
+        check.True(!Marks(With(outlined, 3, 0xf9000001)), "保存返回地址的位置上写了对象引用"); // str x1, [x0]
+        check.True(!Marks(With(outlined, 2, 0x340000a8)), "开关为 0 时跳到函数中间"); // cbz w8, 置位之前
     }
 
     private static void CheckedByteArrays(Assertions check, ProgramFacts facts)

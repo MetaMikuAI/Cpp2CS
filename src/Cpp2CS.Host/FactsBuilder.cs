@@ -124,6 +124,7 @@ namespace Cpp2CS.Input
                 Helpers = helpers,
                 InternalCalls = internalCalls,
                 PInvokeCaches = pinvokeCaches,
+                DefaultClasses = Step("default-classes", () => DefaultClasses.Build(model, map, scan, machine)),
                 Layouts = layouts,
                 RuntimeLayout = runtimeLayout,
                 Abi = abi,
