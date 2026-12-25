@@ -57,8 +57,14 @@ internal static class ExternCallsPass
                 && Resolves(state, resolver, ((Const)fill.Target).Value) && !Remains(resolved, fill))
                 foreach (var block in state.function.Blocks)
                     for (var i = 0; i < block.Statements.Count; i++)
-                        if (ReferenceEquals(block.Statements[i], fill) || ReferenceEquals(block.Statements[i], resolver))
-                            (block.Statements[i], changed) = (new Nop(block.Statements[i].Address, "函数指针解析"), true);
+                    {
+                        if (!ReferenceEquals(block.Statements[i], fill) && !ReferenceEquals(block.Statements[i], resolver)) continue;
+                        // 解析函数不在 helper 表里时，按约定还算它写了别的返回寄存器。那是残留在寄存器里的值，换成未定义值，带着它的调用仍有定义可引用。
+                        var residual = block.Statements[i] == resolver ? resolver.Defines.Skip(1).Where(d => d is not null).ToArray() : [];
+                        (block.Statements[i], changed) = (new Nop(block.Statements[i].Address, "函数指针解析"), true);
+                        block.Statements.InsertRange(i + 1, residual.Select(d => new Define(resolver.Address, d, new Unknown("函数指针解析的返回值没有定义", d.Width, UnknownKind.Clobbered))));
+                        i += residual.Length;
+                    }
         return changed;
 
         // 解析的结果或缓存槽还有别的用处；折成直接调用之后没有人用的那次读取不算。

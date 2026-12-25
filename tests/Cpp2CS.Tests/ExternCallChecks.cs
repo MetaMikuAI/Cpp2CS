@@ -511,6 +511,17 @@ internal static class ExternCallChecks
         check.True(new CallShapes(facts, facts.Abi, (_, _) => false).Of(call).Signature is { MethodInfo: null },
             "P/Invoke 外部调用签名不含隐藏 MethodInfo 尾参");
 
+        // 解析函数按约定还写了浮点返回寄存器，残值被带进之后的调用。
+        var (leftState, leftMerge) = BuildWrapper(facts, CacheSlot, StringAddress, fixture.PInvokeTarget, CallKind.Indirect, false, false, pingvoke: true);
+        var left = new Variable(Storage.Vec(0), 1);
+        foreach (var block in leftState.function.Blocks)
+            for (var i = 0; i < block.Statements.Count; i++)
+                if (block.Statements[i] is Call { Kind: CallKind.Direct } resolver) block.Statements[i] = resolver with { Results = [.. resolver.Results, Storage.Vec(0)], Defines = [.. resolver.Defines, left] };
+                else if (block.Statements[i] is Call { Kind: CallKind.Indirect } called) block.Statements[i] = called with { Arguments = [.. called.Arguments, new Use(left, 128)], Sources = [.. called.Sources, Storage.Vec(0)] };
+        check.True(leftState.Extern() && leftMerge.Statements.OfType<Call>().Single() is { Kind: CallKind.Direct, Resolved: not null }
+            && leftState.All.OfType<Define>().Any(d => d.Target == left && d.Value is Unknown { Kind: UnknownKind.Clobbered }) && Cpp2CS.Machine.Ssa.Lowering.Cleanup(leftState.function).Count == 0,
+            "解析函数留在别的返回寄存器里的残值换成未定义值，之后的调用仍有定义可引用");
+
         // 无归属。
         var (noneState, noneMerge) = BuildWrapper(Facts(model, image), CacheSlot, StringAddress, fixture.PInvokeTarget, CallKind.Indirect, false, false, pingvoke: true);
         check.True(!noneState.Extern()
@@ -554,6 +565,14 @@ internal static class ExternCallChecks
         });
         check.True(PInvokeCacheSlots.Build(buildModel, singleMap, singleScan).OwnerOf(PInvokeSlot) == pinvokeA,
             "P/Invoke 入口桩独占写入的缓存槽归属该入口方法");
+        // 桩内联进了普通方法，那里也写同一个槽。
+        MethodDef? Owner(MethodDef[] stubs, params CodeRef[][] writes) => PInvokeCacheSlots.Build(Copy(model, methods: [.. model.Methods, .. stubs]), map,
+            new StubScan(map, new Dictionary<ulong, CodeRef[]> { [0x5000] = writes[0], [0x5040] = writes[1] })).OwnerOf(PInvokeSlot);
+        CodeRef Write(ulong at, ulong slot) => new(at, slot, RefKind.Store, 8);
+        check.True(Owner([pinvokeA], [Write(0x5004, PInvokeSlot)], [Write(0x5044, PInvokeSlot)]) == pinvokeA, "桩内联进普通方法之后几个函数写同一个槽：归入口桩的方法");
+        check.True(Owner([pinvokeA, pinvokeB], [Write(0x5004, PInvokeSlot), Write(0x5008, CacheSlot)], [Write(0x5044, CacheSlot)]) is null, "反例：一个入口桩写了几个槽，分不出哪个是函数指针");
+        var ordinary = new MethodDef { Index = 100, Owner = fixture.Owner, Name = "C", Token = 0, Address = 0x5000, Attributes = MethodAttributes.Public | MethodAttributes.Static, ImplAttributes = 0, Slot = -1, ReturnType = new PrimitiveRef("void") };
+        check.True(Owner([ordinary], [Write(0x5004, PInvokeSlot)], [Write(0x5044, PInvokeSlot)]) is null, "反例：写它的都是普通方法");
     }
 
     /// <summary>惰性解析先由完整臂留下解析的一臂，再折成对方法的直接调用。</summary>
