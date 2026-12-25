@@ -27,10 +27,33 @@ public sealed partial class TypeOracle
                     Sym part = values.Syms.Projection(whole, bit, width);
                     phi.Forward = phi.Width == width ? part : values.Syms.Concat(part, values.Syms.Zero(phi.Width - width));
                 }
+                foreach (var (wide, bit) in leaves.Where(l => l.Phi.Projection is not null).Select(l => (l.Phi.Projection!.Value.Whole, l.Bit - l.Phi.Projection!.Value.Low)).Distinct())
+                    if (Spans(whole, structure, leaves, wide, bit)) wide.Forward = values.Syms.Projection(whole, bit, wide.Width);
                 changed = true;
             }
-        if (changed) ClearCaches();
+        // 与下降时问的次序不同：循环里暂时求不出的类型、因此认不出的单元类型与调用目标会记成没有。没有改动也不留下，下降时重新求。
+        ClearCaches();
         return changed;
+    }
+
+    /// <summary>
+    /// 叶子是更宽的合流 wide 的片，wide 全在结构体之内（从第 bit 位起）、每条边上都是那一段：它也换成结构体合流的片。
+    /// 只换叶子的话，整个返回或整体复制时一半来自 wide、一半来自结构体合流，并不回一个结构体。
+    /// </summary>
+    private bool Spans(PhiSym whole, DefinitionRef structure, LeafPhi[] leaves, PhiSym wide, int bit)
+    {
+        if (wide.Forward is not null || bit < 0 || bit + wide.Width > whole.Width) return false;
+        for (var j = 0; j < wide.Sources.Length; j++)
+        {
+            var (held, expected) = (SymTable.Resolve(wide.Sources[j]!), SymTable.Resolve(values.Syms.Slice(whole.Sources[j]!, bit, wide.Width)));
+            if (ReferenceEquals(held, expected) || ReferenceEquals(held, wide) && ReferenceEquals(SymTable.Resolve(whole.Sources[j]!), whole)) continue;
+            if (SymTable.Segments(held).SequenceEqual(SymTable.Segments(expected), ReferenceEqualityComparer.Instance)) continue;
+            // 整个结构体是几次读取合成的一次读取：换成 wide 的那次读取之后仍合成同一次。
+            if (held is not ReadSym || SymTable.Resolve(whole.Sources[j]!) is not ReadSym read) return false;
+            var others = leaves.Where(l => l.Bit + l.Width <= bit || l.Bit >= bit + wide.Width).Append(new(wide, bit, wide.Width)).ToArray();
+            if (!ReferenceEquals(WholeRead(Joined(others, [.. others.Select(l => values.Syms.Slice(l.Phi.Sources[j]!, 0, l.Width))], whole.Width), structure), read)) return false;
+        }
+        return true;
     }
 
     /// <summary>某条入边上，几个合流的来源是同一个结构体的不同叶子：按这条边给出候选的结构体，外层的在前。</summary>

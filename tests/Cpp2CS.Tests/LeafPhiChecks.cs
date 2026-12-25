@@ -25,6 +25,9 @@ internal static class LeafPhiChecks
         check.Equal("", Joined(swapped: true), "反例：两边的字段对调了位置");
         check.Equal("", Joined(open: true), "字段都能访问时按字段写，不改");
         check.Equal("", Joined(gap: true), "反例：两段之间的距离与结构体里的不同");
+        check.Equal("Triple:0:64 Triple:64:64", Packed(false), "一个寄存器装着两个字段：包着它们的合流也换成结构体合流的片，整体并得回来");
+        check.Equal("Triple:0:32 不变", Packed(true), "反例：寄存器的另一半来自别处，只换字段");
+        check.Equal("Triple:0:64 Triple:64:64", Packed(false, stored: true), "两个寄存器各自从对象字段里读出：合成一次读取之后同样并得回来");
     }
 
     /// <summary>
@@ -71,6 +74,55 @@ internal static class LeafPhiChecks
             new(0x40) { End = 0x60, Statements = [new Define(0x44, c, reads.Item1), new Define(0x48, d, reads.Item2), new Jump(0x4c, 0x60)] },
             new(0x60) { End = 0x80, Statements = [new Phi(0x60, low, [a, c]), new Phi(0x60, high, [b, d]), new Return(0x70)] },
         ];
+        var (values, oracle) = Analyze(f, caller, blocks);
+        var phis = new[] { low, high }.Select(v => values.Of(v)).ToArray();
+        if (!oracle.JoinLeafPhis(phis.OfType<PhiSym>())) return "";
+        return string.Join(" ", phis.Select(p => SymTable.Resolve(p) switch { ConcatSym { Parts: [var part, ..] } => SymTable.Resolve(part), var whole => whole })
+            .Select(p => p is PhiSym { Projection: var (whole, bit) } ? $"{((oracle.TypeOf(whole) as DefinitionRef)?.Definition.Name ?? "?")}:{bit}" : "?"));
+    }
+
+    /// <summary>
+    /// Triple { int a; short b; long c }：第一个寄存器装着 a 与 b。0x20：Get() 的两个寄存器；0x40：全零。用到的是第一个合流的两片与第二个合流。
+    /// stored：0x20 处改为从对象的 Triple 字段分两次读出。foreign：0x20 处第一个寄存器的填充字节来自别处。返回两个寄存器的合流（foreign 时是 a 那一片与寄存器的合流）换成了什么。
+    /// </summary>
+    private static string Packed(bool foreign, bool stored = false)
+    {
+        var f = new FoldedCallChecks.Fixture();
+        ((DefinitionRef)f.Object).Definition.Size = 8;
+        var small = new DefinitionRef(f.AddType("mscorlib.dll", "Int16", TypeAttributes.Public, valueType: true, ns: "System"), []);
+        var triple = f.AddType("Tests.dll", "Triple", TypeAttributes.Public, valueType: true);
+        triple.Size = 16;
+        triple.Fields = Members(triple, FieldAttributes.Private, (f.Int32, 0), (small, 4), (f.Int64, 8));
+        var get = f.AddMethod(f.AddType("Tests.dll", "Source", TypeAttributes.Public), "Get", MethodAttributes.Public | MethodAttributes.Static, new DefinitionRef(triple, []), 0x06000960);
+        var box = f.AddType("Tests.dll", "Box", TypeAttributes.Public);
+        box.Size = 16;
+        box.Fields = Members(box, FieldAttributes.Public, (new DefinitionRef(triple, []), 0));
+        var caller = f.AddMethod(f.AddType("Tests.dll", "Host", TypeAttributes.Public), "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000961, f.Param("n", stored ? new DefinitionRef(box, []) : f.Int64), f.Param("x", f.Int64));
+        static Variable In(int register) => new(Storage.Gpr(register), 2);
+        static Expr Of(Variable variable) => new Use(variable, 64);
+        static Expr Field(int offset) => new Load(new Binary(BinOp.Add, Of(new Variable(Storage.Gpr(0), 0)), Expr.C((ulong)offset, 64), 64), 64);
+        var (first, second, a, b, c, d) = (In(19), In(20), In(21), In(22), In(23), In(24));
+        var (low, high) = (new Variable(Storage.Gpr(0), 1), new Variable(Storage.Gpr(1), 1));
+        var call = new Call(0x20, CallKind.Direct, Expr.C(0x5000, 64)) { Resolved = new(get, [], []), Results = [Storage.Gpr(0), Storage.Gpr(1)], Defines = [low, high] };
+        Expr held = foreign ? new Binary(BinOp.Or, new Binary(BinOp.And, Of(low), Expr.C(0xffffffffffff, 64), 64), new Binary(BinOp.And, Of(new Variable(Storage.Gpr(0), 0)), Expr.C(0xffff000000000000, 64), 64), 64) : Of(low);
+        Block[] blocks =
+        [
+            new(0) { End = 0x20, Statements = [new Branch(0x10, new Compare(Cond.Eq, Of(new Variable(Storage.Gpr(1), 0)), Expr.C(0, 64)), 0x20, 0x40)] },
+            new(0x20) { End = 0x40, Statements = stored ? [new Define(0x24, a, Field(16)), new Define(0x28, b, Field(24)), new Jump(0x2c, 0x60)] : [call, new Define(0x24, a, held), new Define(0x28, b, Of(high)), new Jump(0x2c, 0x60)] },
+            new(0x40) { End = 0x60, Statements = [new Define(0x44, c, Expr.C(0, 64)), new Define(0x48, d, Expr.C(0, 64)), new Jump(0x4c, 0x60)] },
+            new(0x60) { End = 0x80, Statements = [new Phi(0x60, first, [a, c]), new Phi(0x60, second, [b, d]), new Return(0x70)] },
+        ];
+        var (values, oracle) = Analyze(f, caller, blocks);
+        var (whole, rest) = (values.Of(first), values.Of(second));
+        var (left, right) = (values.Syms.Slice(whole, 0, 32), values.Syms.Slice(whole, 32, 16));
+        if (!oracle.JoinLeafPhis(new[] { left, right, rest }.OfType<PhiSym>())) return "";
+        string Became(Sym sym) => SymTable.Resolve(sym) is PhiSym { Projection: var (joined, bit) } part && oracle.TypeOf(joined) is DefinitionRef { Definition.Name: "Triple" } ? $"Triple:{bit}:{part.Width}" : "不变";
+        return foreign ? $"{Became(left)} {Became(whole)}" : $"{Became(whole)} {Became(rest)}";
+    }
+
+    /// <summary>四个块：0 分到 1 与 2，再汇合到 3。</summary>
+    private static (ValueModel Values, TypeOracle Oracle) Analyze(FoldedCallChecks.Fixture f, MethodDef caller, Block[] blocks)
+    {
         foreach (var (from, to) in new[] { (0, 1), (0, 2), (1, 3), (2, 3) }) MachineFunction.AddEdge(blocks[from], blocks[to]);
         var function = new MachineFunction { Entry = 0, Range = new(0, 0x100, CodeRegion.Managed, default), Blocks = [.. blocks] };
         function.Renumber();
@@ -78,11 +130,7 @@ internal static class LeafPhiChecks
         var method = new MethodRef(caller, [], []);
         var environment = new MethodEnvironment(method, facts.Abi.Machine(method, out _)!, new CallShapes(facts, facts.Abi, (_, _) => false));
         var values = ValueModel.Build(function, environment);
-        var oracle = new TypeOracle(f.Types, facts, method, environment.Shape, values);
-        var phis = new[] { low, high }.Select(v => values.Of(v)).ToArray();
-        if (!oracle.JoinLeafPhis(phis.OfType<PhiSym>())) return "";
-        return string.Join(" ", phis.Select(p => SymTable.Resolve(p) switch { ConcatSym { Parts: [var part, ..] } => SymTable.Resolve(part), var whole => whole })
-            .Select(p => p is PhiSym { Projection: var (whole, bit) } ? $"{((oracle.TypeOf(whole) as DefinitionRef)?.Definition.Name ?? "?")}:{bit}" : "?"));
+        return (values, new TypeOracle(f.Types, facts, method, environment.Shape, values));
     }
 
     private static FieldDef[] Members(TypeDef owner, FieldAttributes access, params (TypeRef Type, int Offset)[] members) =>
