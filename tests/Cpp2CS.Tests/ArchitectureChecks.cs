@@ -1923,6 +1923,26 @@ internal static class ArchitectureChecks
         var repeated = innerValue with { Leaves = [.. innerValue.Leaves, (pairFields[0].Path, two)] };
         check.True(ManagedProjections.Project(types, repeated, pairFields[0], f => f) is null,
             "重叠写入不能按字段集合推导值");
+        // 显式布局：同一段字节的几种看法只写一种。
+        var views = Structure("Views", 171, 16, true, (types.Boolean, 0), (types.Int32, 0), (types.Double, 0), (types.UInt64, 0), (types.Int64, 0), (types.Single, 0), (types.Single, 4), (types.Single, 8), (types.Single, 12), (types.Int64, 8));
+        string[] Written(Sym bits, DefinitionRef structure) => [.. oracle.Aggregate(bits, structure)!.Fields.Select(f => f.Projection.Path[0].Field.Name)];
+        var number = values.Syms.Arg(1, 64);
+        check.True(Written(values.Syms.Concat([number, values.Syms.Const(0, 64)]), views).SequenceEqual(["f4"]), "长整数写进长整数字段，不另写布尔、浮点与无符号的字段");
+        var singles = Structure("Singles", 172, 16, false, (types.Single, 0), (types.Single, 4), (types.Single, 8), (types.Single, 12));
+        method.Method.Parameters = [.. method.Method.Parameters, new("singles", singles, 0, null, false)];
+        var four = values.Syms.Arg(2, 128);
+        check.True(Written(values.Syms.Concat([.. Enumerable.Range(0, 4).Select(i => values.Syms.Unary(UnOp.FSqrt, values.Syms.Slice(four, i * 32, 32), 32))]), views).SequenceEqual(["f5", "f6", "f7", "f8"]), "四个浮点数写进四个浮点字段，不拼成长整数");
+        var uneven = Structure("Uneven", 173, 8, true, (types.Int32, 0), (types.Int32, 2));
+        check.True(Written(values.Syms.Const(0x0102030405060708, 64), uneven).SequenceEqual(["f0", "f1"]), "没有一组不重叠的字段恰好铺满时照旧全部列出");
+        var guarded = Structure("Guarded", 174, 8, true, (types.Int64, 0), (types.UInt64, 0));
+        guarded.Definition.Fields = [new FieldDef { Index = 1740, Owner = guarded.Definition, Name = "f0", Type = types.Int64, Offset = 0, Attributes = FieldAttributes.Public | FieldAttributes.InitOnly }, guarded.Definition.Fields[1]];
+        check.True(Written(number, guarded).SequenceEqual(["f1"]), "只读字段与可写字段重叠时写可写的");
+        var wide = types.Fields(views).First(f => f.Path[0].Field.Name == "f4");
+        var composedView = new ComposedValue(views, [(wide.Path, new ConstantValue(7, types.Int64, 64))]);
+        ManagedProjection? Read(string name) => ManagedProjections.Project(types, composedView, types.Fields(views).First(f => f.Path[0].Field.Name == name), f => f);
+        check.True(Read("f4")?.Value is ConstantValue { Bits: 7 } && Read("f9")?.Value is ConstantValue { Bits: 0 } && Read("f1") is null && Read("f3") is null,
+            "写了一种看法之后，与它重叠的字段不是零，不能由写入推出");
+
         var unavailable = Structure("UnboundLayout", 169, 8, false);
         unavailable.Definition.GenericParameters = [new() { Name = "T", Position = 0, Attributes = 0 }];
         check.True(oracle.Aggregate(values.Syms.Const(0, 64), unavailable) is null,

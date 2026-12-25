@@ -4,6 +4,7 @@ namespace Cpp2CS.Model;
 public sealed record ValueProjection(IReadOnlyList<FieldRef> Path, TypeRef Type, int Bit, int Width)
 {
     public bool Contains(int bit, int width) => width > 0 && bit >= Bit && (long)bit + width <= (long)Bit + Width;
+    public bool Overlaps(ValueProjection other) => Bit < (long)other.Bit + other.Width && other.Bit < (long)Bit + Width;
     public bool Fits(int width) => Bit >= 0 && Width > 0 && (long)Bit + Width <= width;
 }
 

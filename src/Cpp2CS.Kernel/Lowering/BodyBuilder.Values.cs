@@ -647,8 +647,15 @@ internal sealed partial class BodyBuilder
         if (source is null) return null;
         // 没有列出的叶子为零（或未定义，按默认值写出），来源上的这些叶子不一定如此：整个直接字段都没列出时，复制后把它写成零；
         // 只缺一部分叶子时不是一次复制加字段写入。
+        var written = leaves.Select(l => types.Project(structure, l.Path)).OfType<ValueProjection>().ToArray();
         foreach (var missing in types.Projections(structure).Where(p => !leaves.Any(l => p.Path.Take(l.Path.Count).SequenceEqual(l.Path))).GroupBy(p => p.Path[0]))
         {
+            // 显式布局里与已列出的字段重叠的，是同一段字节的另一种看法，不是零。
+            if (missing.Any(p => written.Any(w => w.Overlaps(p))))
+            {
+                if (missing.All(p => written.Any(w => w.Contains(p.Bit, p.Width)))) continue;
+                return null;
+            }
             var field = missing.Key;
             var type = FieldType(field, null);
             if (leaves.Any(l => l.Path[0].Equals(field))) return null;

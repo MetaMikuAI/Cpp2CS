@@ -277,13 +277,13 @@ internal sealed partial class BodyBuilder
         // 值类型构造函数写 this 的只读字段是合法的：按字段组成的值直接逐字段写回 this，不经过构造证明；
         // 整体读出的值仍整体写入。
         if (IsOwnStructCtorThis(place) && place.Type is DefinitionRef own && types.Kind(own) == TypeKind.Struct
-            && oracle.Aggregate(bits, own) is { Whole: null, Snapshot: null } && oracle.FieldValues(bits, own) is { } ownFields)
+            && oracle.Aggregate(bits, own) is { Whole: null, Snapshot: null } && oracle.WrittenFields(bits, own) is { } ownFields)
         {
             foreach (var (projection, part) in ownFields)
                 StoreTo(place with { Path = [.. place.Path, .. projection.Path], Type = projection.Type }, part, address, output);
             return;
         }
-        if (Leafwise(bits, place.Type!) && oracle.FieldValues(bits, (DefinitionRef)place.Type!) is { } fields)
+        if (Leafwise(bits, place.Type!) && oracle.WrittenFields(bits, (DefinitionRef)place.Type!) is { } fields)
         {
             foreach (var (projection, part) in fields)
                 StoreTo(place with { Path = [.. place.Path, .. projection.Path], Type = projection.Type }, part, address, output);

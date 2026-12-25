@@ -21,11 +21,14 @@ public static class ManagedProjections
             return new(value, []);
         }
 
-        // initobj 后的字段写入须互不重叠；否则最后一次写入决定内容，不能只比较字段集合。
+        // initobj 后的字段写入须互不重叠，否则最后一次写入决定内容，不能只比较字段集合。
         var ranges = composed.Leaves.Select(l => types.Project(structure, l.Path)).ToArray();
         if (ranges.Any(p => p is null)) return null;
         var ordered = ranges.OrderBy(p => p!.Bit).ToArray();
         if (ordered.Zip(ordered.Skip(1)).Any(p => (long)p.First!.Bit + p.First.Width > p.Second!.Bit)) return null;
+
+        // 显式布局里写的是这段字节的另一种看法：这个字段既不是零，也不等于列出的那个值。
+        if (composed.Leaves.Zip(ranges).Any(l => l.Second!.Overlaps(verified) && !Prefix(l.First.Path, projection.Path) && !Prefix(projection.Path, l.First.Path))) return null;
 
         var parent = composed.Leaves.FirstOrDefault(l => Prefix(l.Path, projection.Path));
         if (parent.Value is not null)
