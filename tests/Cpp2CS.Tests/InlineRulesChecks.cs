@@ -169,6 +169,8 @@ internal static partial class InlineRulesChecks
             if (size > 0) layouts.Primitive(td, size);
         }
         MakeType(core, "System", "String", TypeAttributes.Public | TypeAttributes.Sealed, new DefinitionRef(obj, []));
+        MakeType(core, "System", "MemoryExtensions", TypeAttributes.Public | TypeAttributes.Class, new DefinitionRef(obj, []));
+        MakeType(core, "System.Runtime.InteropServices", "MemoryMarshal", TypeAttributes.Public | TypeAttributes.Class, new DefinitionRef(obj, []));
         var nre = MakeType(core, "System", "NullReferenceException", TypeAttributes.Public | TypeAttributes.Class, new DefinitionRef(obj, []));
         var rh = MakeType(core, "System.Runtime.CompilerServices", "RuntimeHelpers", TypeAttributes.Public | TypeAttributes.Class, new DefinitionRef(obj, []));
         var model = new ProgramModel

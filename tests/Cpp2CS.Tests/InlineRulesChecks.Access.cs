@@ -66,10 +66,14 @@ internal static partial class InlineRulesChecks
         public static ManagedEdge To(ulong target, params (LocalValue Target, ManagedValue Value)[] copies) => new(target, copies.Select(c => new ManagedCopy(c.Target, c.Value)).ToArray());
 
         public TemplateResult Fold(MethodDef caller, ManagedBody body, params (MethodDef Method, ManagedBody Body)[] templates) => Fold(caller, body, templates.Select(t => (Env.Ref(t.Method), t.Body)).ToArray());
+        /// <summary>反向引用索引：哪些方法调用了它。</summary>
+        public readonly Dictionary<MethodDef, MethodRef[]> Referrers = [];
+
         public TemplateResult Fold(MethodDef caller, ManagedBody body, params (MethodRef Method, ManagedBody Body)[] templates)
         {
             MethodRecoveryResult? Summary(MethodRef m) => templates.FirstOrDefault(t => t.Method.Equals(m)) is { Body: { } found } ? new(m, 0x100, found, []) : null;
-            var evidence = new InlineEvidence(E.Types, Env.Ref(caller), Summary, referenced: [.. templates.Select(t => t.Method)]);
+            var evidence = new InlineEvidence(E.Types, Env.Ref(caller), Summary, referenced: [.. templates.Select(t => t.Method)],
+                referrers: Referrers.Count == 0 ? null : MemberReferrers.FromMaps(new EmptyCodeMap(), methods: Referrers));
             return new InlineProof(E.Types, Env.Ref(caller), Summary, evidence).Run(body, new Dictionary<Variable, PendingConstruction>(), 40);
         }
         public ManagedBody Blocks(MethodDef method, params (ulong At, ManagedStatement[] Statements)[] blocks) => new(Env.Ref(method), blocks.Select(b => new ManagedBlock(b.At, b.Statements)).ToArray());
@@ -149,8 +153,8 @@ internal static partial class InlineRulesChecks
         var view = new DefinitionRef(span, [character]);
         var (pointer, length) = (f.E.AddField(span, "_pointer", FieldAttributes.Private, place), f.E.AddField(span, "_length", FieldAttributes.Private, f.E.Int32));
         f.E.Layouts.Struct(span, view, (pointer, place, 8, 0), (length, f.E.Int32, 4, 8));
-        var asSpan = f.Method(f.E.AddType(f.E.Core, "System", "MemoryExtensions", TypeAttributes.Public | TypeAttributes.Class), "AsSpan", view, ("text", text), ("start", f.E.Int32), ("length", f.E.Int32));
-        var reference = f.Method(f.E.AddType(f.E.Core, "System.Runtime.InteropServices", "MemoryMarshal", TypeAttributes.Public | TypeAttributes.Class), "GetReference",
+        var asSpan = f.Method(f.E.Core.Types.First(t => t.Name == "MemoryExtensions"), "AsSpan", view, ("text", text), ("start", f.E.Int32), ("length", f.E.Int32));
+        var reference = f.Method(f.E.Core.Types.First(t => t.Name == "MemoryMarshal"), "GetReference",
             new ByRefRef(new GenericParameterRef("T", true, 0)), ("span", new DefinitionRef(span, [new GenericParameterRef("T", true, 0)])));
         reference.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = GenericParameterAttributes.None }];
         var copy = f.Method(f.Pool, "Copy", f.E.Void, ("place", place), ("count", f.E.Int32));
@@ -168,10 +172,24 @@ internal static partial class InlineRulesChecks
         ];
         var caller = f.Caller(f.E.Void, ("s", text));
         ManagedBody Copying(ManagedValue place, ManagedValue count) => f.One(caller, f.NotNull(0xf, s), f.Call(0x10, copy, null, null, place, count), new ManagedReturn(0x11, null));
+        f.Referrers[copy] = [Env.Ref(whole)];
         MethodDef[] Calls(TemplateResult result) => [.. result.Body.Blocks.SelectMany(b => b.Statements).OfType<ManagedCall>().Select(c => c.Invocation.Method.Method)];
         var written = f.Fold(caller, Copying(First(s, 0x10), f.Int(3)), templates);
         check.True(written.Holes.Count == 0 && Calls(written).SequenceEqual([asSpan, reference, copy]), "访问权限：引用不到首字符时，经公开方法取它的引用");
         check.True(Lab.Found(f.Fold(caller, Copying(First(s, 0x10), new StringLengthValue(s, f.E.Int32)), templates), whole)?.Invocation.Arguments is [ArgumentValue { Index: 0 }], "访问权限：地址和长度都交给接指针的重载，折回接字符串的那个");
+        // 两个重载都是受保护的实例方法：访问检查看的是那次调用的接收者，不是字符串。
+        var writer = f.Class("Writer");
+        var raw = f.E.AddMethod(writer, "Raw", MethodAttributes.Family, f.E.Void, ("place", place), ("count", f.E.Int32));
+        var rawText = f.E.AddMethod(writer, "Raw", MethodAttributes.Family, f.E.Void, ("text", text));
+        var derived = f.E.AddType(f.E.App, "App", "Derived", TypeAttributes.Public | TypeAttributes.Class, Env.Ref(writer));
+        var line = f.E.AddMethod(derived, "Line", MethodAttributes.Public, f.E.Void, ("s", text));
+        ManagedValue Self(TypeDef type) => new ArgumentValue(-1, Env.Ref(type), 64);
+        f.Referrers[raw] = [Env.Ref(rawText)];
+        var forwarded = f.One(rawText, new ManagedCall(1, new ManagedInvocation(Env.Ref(asSpan), null, [s, f.Int(0), new StringLengthValue(s, f.E.Int32)], false), opened) { Inlined = true },
+            new ManagedCall(2, new ManagedInvocation(new MethodRef(reference, [], [character]), null, [opened], false), at) { Inlined = true },
+            f.Call(3, raw, null, Self(writer), at, new StringLengthValue(s, f.E.Int32)), new ManagedReturn(4, null));
+        check.True(Lab.Found(f.Fold(line, f.One(line, f.NotNull(0xf, s), f.Call(0x10, raw, null, Self(derived), First(s, 0x10), new StringLengthValue(s, f.E.Int32)), new ManagedReturn(0x11, null)),
+            [.. templates, (Env.Ref(rawText), forwarded)]), rawText) is not null, "访问权限：受保护的重载按那次调用的接收者判断能不能访问");
         var guarded = new ChoiceValue(f.Equal(s, f.Null(text), Cond.Ne), First(s, 0x10), new ConstantValue(0, place, 64), place, 64);
         check.True(f.Fold(caller, Copying(guarded, f.Int(3)), templates).Holes.Count > 0, "反例：只在引用非空时才取的地址，不能提到语句之前");
     }

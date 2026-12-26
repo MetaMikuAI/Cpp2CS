@@ -609,11 +609,11 @@ internal sealed class InlineProof
             ? CallCandidates(pendingCall.Invocation.Method, pendingCall.Invocation.Receiver?.Type)
             : createdAccess is not null ? CreatedCandidates(createdAccess).ToArray()
             : composedAccess is not null ? ComposedCandidates(composedAccess) : Candidates(field!, receiver!);
-        // 首字符的地址接着交给一次调用：接字符串、转给它的重载（RawText(string) 之于 RawText(char*, char*)）也可能是原来写的那个。
-        if (field?.DeclaringType.Equals(types.String) == true
-            && program.Blocks[anchor.Block].Statements.Skip(anchor.Index).OfType<ManagedCall>().FirstOrDefault(c => !c.Inlined)?.Invocation is { } taken)
-            candidates = [.. candidates, .. Wrapping(evidence.CallReferrers(taken.Method, taken.Receiver?.Type, out _), taken.Method, taken.Receiver?.Type)
-                .Where(w => !candidates.Any(c => c.Method.Equals(w.Method)))];
+        // 首字符的地址接着交给一次调用：接字符串、转给它的重载（RawText(string) 之于 RawText(char*, char*)）也可能是原来写的那个，先试。
+        var taken = field?.DeclaringType.Equals(types.String) == true
+            ? program.Blocks[anchor.Block].Statements.Skip(anchor.Index).OfType<ManagedCall>().FirstOrDefault(c => !c.Inlined)?.Invocation : null;
+        var forwarding = taken is null ? [] : Wrapping(evidence.CallReferrers(taken.Method, taken.Receiver?.Type, out _), taken.Method, taken.Receiver?.Type);
+        candidates = [.. forwarding, .. candidates.Where(c => !forwarding.Any(w => w.Method.Equals(c.Method)))];
         // 值类型的构造函数写它的全部字段：方法体里没有写这个字段的地方时，读取不会来自它。
         if (field is { Field.IsStatic: false } && !anchor.Pending.Write && candidates.Any(c => c.Method.Method.Name == ".ctor") && !Writes(body, field))
             candidates = candidates.Where(c => c.Method.Method.Name != ".ctor").ToArray();
@@ -643,8 +643,8 @@ internal sealed class InlineProof
         {
             if (Spent || !exact && spent >= share) { reasons.Add((Exhausted, int.MaxValue)); if (Spent) break; continue; }
             var used = spent;
-            var candidateReceiver = anchor.Call is null ? (composedAccess is not null ? null : createdAccess is not null ? method.Method.IsStatic || method.Method.Owner.IsValueType && method.Method.Name == ".ctor" ? null : method.DeclaringType : receiver)
-                : method.Method.IsStatic ? null : AnchorReceiverType(anchor.Call, method);
+            var candidateReceiver = forwarding.Any(w => w.Method.Equals(method)) ? (method.Method.IsStatic ? null : AnchorReceiverType(taken!.Receiver?.Type, method)) : anchor.Call is null ? (composedAccess is not null ? null : createdAccess is not null ? method.Method.IsStatic || method.Method.Owner.IsValueType && method.Method.Name == ".ctor" ? null : method.DeclaringType : receiver)
+                : method.Method.IsStatic ? null : AnchorReceiverType(anchor.Call.Invocation.Receiver?.Type, method);
             // 引用类型的实例构造只能作为构造函数自身的 this/base 初始化调用；普通方法体里不能写成 call Foo..ctor。
             if (method.Method.IsReferenceConstructor
                 && !(caller.Method.Name == ".ctor" && !caller.Method.IsStatic
@@ -766,9 +766,8 @@ internal sealed class InlineProof
     private bool Wrapped(MethodRef method) => wrapped.TryGetValue(method, out var known) ? known
         : wrapped[method] = evidence.Witnessed.Any(w => Template(w) is { } template && template.Callees.Any(c => c.Method.Equals(method)));
 
-    private static TypeRef AnchorReceiverType(ManagedCall call, MethodRef wrapper)
+    private static TypeRef AnchorReceiverType(TypeRef? receiver, MethodRef wrapper)
     {
-        var receiver = call.Invocation.Receiver?.Type;
         if (receiver is ByRefRef byRef) receiver = byRef.Element;
         return receiver ?? wrapper.DeclaringType;
     }
