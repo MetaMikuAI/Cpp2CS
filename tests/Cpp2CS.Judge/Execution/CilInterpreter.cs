@@ -154,7 +154,7 @@ internal sealed class CilSide(World world) : Side(world)
     }
 
     /// <summary>依次调用的方法（已按运行时类型分派）。</summary>
-    public List<MethodRef> Callees { get; } = [];
+    public List<ExpectedCall> Callees { get; } = [];
     /// <summary>按事件序号记下的调用点。Eligible：被调方发布了方法体，可以进入。</summary>
     public Dictionary<int, (CallSite Site, bool Eligible, MethodRef Callee)> CallSites { get; } = [];
     /// <summary>按契约计算过的内建：当时已经有几个事件，算的是什么（<see cref="Side.Computation"/>）。原生调用折叠的入口时靠它认出说的是同一件事。</summary>
@@ -1110,7 +1110,7 @@ internal sealed partial class CilInterpreter(CecilModel model, WorldIndex index)
         var world = side.World;
         var callee = call.Callee;
         var ordinal = side.NextCall();
-        side.Callees.Add(callee);
+        side.Callees.Add(new(callee, within.TryPeek(out var body) ? body : null));
         index.StructAbi.Signature(callee);
         var arguments = StructAbi.ArgumentTypes(callee);
         if (arguments.Length != values.Length) throw new Unsupported($"被调方法 {callee} 的实参个数");

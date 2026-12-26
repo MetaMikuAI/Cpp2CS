@@ -336,6 +336,9 @@ internal static partial class ExecutionCheck
         var reliedCases = 0;
         // 两侧给被调方不读的 ref 实参的东西不同，除此之外一致的输入有几组。
         var unreadCases = 0;
+        // 原生走进了哪些登记的方法才一致，这样的输入有几组。
+        var stepped = new SortedSet<ulong>();
+        var steppedCases = 0;
         do { outcome = Pass(); } while (outcome is null);
         outcome = outcome with { OutsideFrozenRuntimeFunctions = machine.OutsideFrozenRuntimeFunctions.Count, Steps = budget.Used };
         if (unreadCases > 0)
@@ -345,6 +348,8 @@ internal static partial class ExecutionCheck
                 Reason = outcome.Verdict == ExecutionVerdict.Verified ? "被调方不读的 ref 实参两侧不同" : outcome.Reason,
                 Detail = $"{outcome.Detail}；{unreadCases} 组里被调方不读的 ref 实参两侧不同，没有比较它",
             };
+        if (steppedCases > 0)
+            outcome = outcome with { Detail = $"{outcome.Detail}；原生走进登记的方法才一致 {steppedCases} 组（{string.Join("，", stepped.Select(e => $"0x{e:x} {index.MethodsAt(e)[0]}"))}）" };
         return reliedCases == 0 ? outcome : Relied(outcome);
 
         // 一组输入上走法相同不能说明是同一个方法：要另外证明两份机器码是同一个，才能算全部一致，否则最高是部分一致。
@@ -369,9 +374,19 @@ internal static partial class ExecutionCheck
             budget.Spend(world.SynthesisSteps);
             if (cil.Exhausted && budget.MethodExhausted) throw new Unsupported(budget.Reason);
             var before = machine.Covered.ToArray();
-            var native = machine.Run(world, tested, signature, bits, cil.Callees, entry, computed: cil.Computed);
+            IReadOnlyList<ExpectedCall> callees = cil.Callees;
+            NativeSide native;
+            try { native = machine.Run(world, tested, signature, bits, callees, entry, computed: cil.Computed); }
+            // 走进去以后跑不完，什么也没有说明：不走进去，原来的分歧照样算。
+            catch (Unsupported e) when (machine.SteppedInto && e.Message != NativeMachine.StepLimitReason && !budget.MethodExhausted)
+            {
+                machine.Covered.Clear();
+                machine.Covered.UnionWith(before);
+                callees = cil.Callees.Select(c => c with { Within = null }).ToArray();
+                native = machine.Run(world, tested, signature, bits, callees, entry, computed: cil.Computed);
+            }
             var difference = Trace.Compare(world, native, cil, out var eventIndex);
-            var reliedOn = difference is null ? 0 : Identify(world, bits, cil, before, ref native, ref difference, ref eventIndex);
+            var reliedOn = difference is null ? 0 : Identify(world, bits, cil, callees, before, ref native, ref difference, ref eventIndex);
             if (cil.Exhausted && Trace.StoppedBefore(cil, difference, eventIndex))
             {
                 machine.Covered.Clear();
@@ -397,14 +412,14 @@ internal static partial class ExecutionCheck
         // 原生走进了没有身份的函数，CIL 写成对某个方法的调用，又没有发布的方法体可以进入，两侧的事件对不上，看不出名字写得对不对。
         // 用机器码核对：同一组输入，把这一次换成那个方法登记的机器码再跑一遍，全部事件、内存和返回时的结果都相同，才当成对它的调用重新比较。
         // 核对不出来就维持原来的差别。返回这一组输入靠几次核对。
-        int Identify(World world, IReadOnlyList<byte[]> bits, CilSide cil, IReadOnlyList<(ulong Address, uint Size)> before, ref NativeSide native, ref string? difference, ref int eventIndex)
+        int Identify(World world, IReadOnlyList<byte[]> bits, CilSide cil, IReadOnlyList<ExpectedCall> callees, IReadOnlyList<(ulong Address, uint Size)> before, ref NativeSide native, ref string? difference, ref int eventIndex)
         {
             var known = new List<Substitution>();
             NativeSide Run(Substitution next)
             {
                 machine.Covered.Clear();
                 machine.Covered.UnionWith(before);
-                return machine.Run(world, tested, signature, bits, cil.Callees, entry, [.. known, next], cil.Computed);
+                return machine.Run(world, tested, signature, bits, callees, entry, [.. known, next], cil.Computed);
             }
             // 跑不完、对照器分类不了的都不算核对出来。
             NativeSide? Probe(int visit, MethodRef method, SubstitutionKind kind)
@@ -447,7 +462,8 @@ internal static partial class ExecutionCheck
             machine.Covered.Clear();
             identities.Clear();
             relied.Clear();
-            (reliedCases, unreadCases) = (0, 0);
+            stepped.Clear();
+            (reliedCases, unreadCases, steppedCases) = (0, 0, 0);
             statics = interpreter.StaticFields(executed, tested).Distinct().ToArray();
             var throwPlan = ThrowPlans(tested, executed, cecil, interpreter, index, budget);
             var throwCases = 0;
@@ -460,6 +476,16 @@ internal static partial class ExecutionCheck
             HashSet<Instruction> arrayInstructions = arrayAccesses is null ? [] : definition.Body.Instructions.Where(i => ArrayLoad(i) || ArrayStore(i)).ToHashSet();
             var arrayCases = 0;
             var returns = 0;
+
+            void Accept(NativeSide native, CilSide cil, bool reliedOn)
+            {
+                matches++;
+                if (reliedOn) reliedCases++;
+                if (Trace.UnreadDiffers(native, cil)) unreadCases++;
+                if (native.Stepped.Count > 0) steppedCases++;
+                stepped.UnionWith(native.Stepped);
+            }
+
             for (var seed = 0; seed < caseCount; seed++)
             {
                 if (budget.MethodExhausted)
@@ -490,9 +516,7 @@ internal static partial class ExecutionCheck
                     }
                     if (difference is not null)
                         mismatches.Add($"种子 {seed}：{difference}");
-                    else matches++;
-                    if (difference is null && reliedOn) reliedCases++;
-                    if (difference is null && Trace.UnreadDiffers(native, cil)) unreadCases++;
+                    else Accept(native, cil, reliedOn);
                     if (verbose && difference is not null)
                     {
                         Console.WriteLine($"    种子 {seed} 原生：{string.Join(" | ", native.Events.Select(e => e.Text))}");
@@ -548,9 +572,7 @@ internal static partial class ExecutionCheck
                             }
                             break;
                         }
-                        matches++;
-                        if (reliedOn) reliedCases++;
-                        if (Trace.UnreadDiffers(native, cil)) unreadCases++;
+                        Accept(native, cil, reliedOn);
                         var afterStats = machine.ComputeCoverageStats(function);
                         if (afterStats.MissingBytes < currentStats.MissingBytes)
                         {

@@ -45,7 +45,83 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         UnreadReference();
         ConstrainedDispatch();
         HandleReceiver();
+        InjectedCall();
+        SiblingCall();
         ResolvedInternalCall();
+    }
+
+    /// <summary>
+    /// 原生调用 M；CIL 调用外层方法 P，P 的方法体里直接写着 M_Injected。P 的机器码里展开了 M 时原生也走进 M 的机器码比较。
+    /// 语料里没有这样的 P，借一个签名合适的方法，机器码调用了谁由用例说明。
+    /// </summary>
+    private void InjectedCall()
+    {
+        const string Hash = "UnityEngine.Hash128";
+        if (Find(Hash, "ToString") is not { } tested || Find(Hash, "Hash128ToStringImpl") is not { } kept || Find(Hash, "Hash128ToStringImpl_Injected") is not { } injected) return;
+        // 有的目标把 M 也展开进了被测方法，原生直接调用里面的那个，用不着走进去。
+        var keeps = false;
+        foreach (var reference in facts.Scan.Of(facts.Code.EntryIndex(index.CodeAddress(tested)))) keeps |= reference.Target == index.CodeAddress(kept);
+        if (!keeps) return;
+        if (Find("System.Reflection.AssemblyName", "get_Name") is not { } outer) return;
+        // through 为 null 时，里面的调用直接写在被测方法自己的方法体里。
+        UnitBody Body(MethodRef? through, bool other = false, bool twice = false) => new(tested, (b, il) =>
+        {
+            void Write(ILProcessor to)
+            {
+                var type = b.Type(new DefinitionRef(kept.Method.Owner, []));
+                var copy = new VariableDefinition(type);
+                to.Body.Variables.Add(copy);
+                if (!other)
+                {
+                    to.Emit(OpCodes.Ldarg_0);
+                    to.Emit(OpCodes.Ldobj, type);
+                    to.Emit(OpCodes.Stloc, copy);
+                }
+                if (twice) { to.Emit(OpCodes.Ldloca, copy); to.Emit(OpCodes.Call, b.Method(injected)); to.Emit(OpCodes.Pop); }
+                to.Emit(OpCodes.Ldloca, copy);
+                to.Emit(OpCodes.Call, b.Method(injected));
+                to.Emit(OpCodes.Ret);
+            }
+            if (through is null) { Write(il); return; }
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Call, b.Method(through));
+            il.Emit(OpCodes.Ret);
+            Write(b.Publish(b.Method(through)));
+        });
+        Wrong(Body(outer), "外层方法的机器码里没有展开被调的那个");
+        judge.Calls(outer, injected);
+        var right = judge.Run(Body(outer));
+        checks.True(right.Verdict == ExecutionVerdict.Verified && right.Detail.Contains("原生走进登记的方法才一致"), $"外层的方法里展开了被调的那个，应当一致：{right.Verdict.Label()} {right.Matches}/{right.TotalCases} {right.Detail}");
+        Wrong(Body(outer, other: true), "交给里面那个的实参错了");
+        Wrong(Body(outer, twice: true), "多调用了一次里面的那个");
+        Wrong(Body(null), "被测方法自己的方法体里写错了一层");
+        judge.MaxSteps = 0;
+        var limited = judge.Run(Body(outer));
+        judge.MaxSteps = 64;
+        checks.True(limited.Verdict == ExecutionVerdict.NotCheckable, $"走进去的次数到了上限，不下结论：{limited.Verdict.Label()} {limited.Detail}");
+        judge.Calls(outer, injected, kept);
+        Wrong(Body(outer), "外层方法的机器码自己也调用被调的那个，说明没有展开");
+    }
+
+    /// <summary>
+    /// 做法相近的两个方法调用里面的同一个，只差拿结果同哪个常数比：写错成另一个，不能因为里面的调用相同就走进去，输入多半区分不出那个常数。
+    /// </summary>
+    private void SiblingCall()
+    {
+        const string Handle = "System.RuntimeTypeHandle";
+        if (Find("System.RuntimeType", "IsByRefImpl") is not { } tested || Find(Handle, "GetCorElementType") is not { } inner || Find(Handle, "IsPointer") is not { } sibling) return;
+        Wrong(new(tested, (b, il) =>
+        {
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Call, b.Method(sibling));
+            il.Emit(OpCodes.Ret);
+            var to = b.Publish(b.Method(sibling));
+            to.Emit(OpCodes.Ldarg_0);
+            to.Emit(OpCodes.Call, b.Method(inner));
+            to.Emit(OpCodes.Ldc_I4, 0xf);
+            to.Emit(OpCodes.Ceq);
+            to.Emit(OpCodes.Ret);
+        }), "写成了做法相近的另一个方法");
     }
 
     /// <summary>引擎的内部调用按注册名解析一次、存进槽里再间接调用：记成对同名方法的调用。</summary>

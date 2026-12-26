@@ -152,7 +152,7 @@ internal sealed partial class CilInterpreter
             throw new Unsupported("委托栈上传参或聚合返回尚未建模");
         if (side.World.DelegateAt(values[0].Bits) is null) throw new Unsupported("委托调用接收者不是合成的单播输入");
         var ordinal = side.NextCall();
-        side.Callees.Add(invoke);
+        side.Callees.Add(new(invoke, null));
         var types = StructAbi.ArgumentTypes(invoke);
         var inputs = types.Select((type, i) => ToBytes(type, values[i])).ToArray();
         var observable = index.StructAbi.ObservableArguments(side, invoke, types, inputs);

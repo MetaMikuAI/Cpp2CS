@@ -6,6 +6,9 @@ namespace Cpp2CS.Judge.Execution;
 
 internal readonly record struct CallSite(MethodDef Caller, int Offset);
 
+/// <summary>CIL 侧的一次调用。Within：它写在哪个进入的方法体里；写在被测方法自己的方法体里时为 null。</summary>
+internal readonly record struct ExpectedCall(MethodRef Callee, MethodRef? Within);
+
 internal sealed partial class CilInterpreter
 {
     /// <summary>最多进入多少层调用。一串只转手调用下一个的方法（派生类的空构造函数沿基类一路调上去）在原生里压成一次调用，层数就是继承的层数。</summary>
@@ -13,6 +16,7 @@ internal sealed partial class CilInterpreter
     private const int MaxRetries = 64;
     private readonly HashSet<CallSite> entered = [];
     private readonly HashSet<MethodDef> active = [];
+    private readonly Stack<MethodRef> within = [];
     /// <summary>有方法体可以进入、但层数已到上限的调用点：首差落在这里时说明不了恢复错了。</summary>
     private readonly HashSet<CallSite> tooDeep = [];
     private readonly Dictionary<(Instruction Instruction, MethodDef Target), MethodDefinition?> publishedCache = [];
@@ -21,6 +25,7 @@ internal sealed partial class CilInterpreter
     {
         entered.Clear();
         active.Clear();
+        within.Clear();
         tooDeep.Clear();
         publishedCache.Clear();
     }
@@ -75,8 +80,13 @@ internal sealed partial class CilInterpreter
         }
         if (body is null || !entered.Contains(site)) return OrdinaryCall(side, (site, body is not null || construction is not null, callee), values);
         active.Add(callee.Method);
+        within.Push(callee);
         try { return Execute(side, body, callee, values, transparent: true); }
-        finally { active.Remove(callee.Method); }
+        finally
+        {
+            within.Pop();
+            active.Remove(callee.Method);
+        }
     }
 
     /// <summary>按已进入调用的实际泛型上下文收集静态字段，分别准备输入。</summary>

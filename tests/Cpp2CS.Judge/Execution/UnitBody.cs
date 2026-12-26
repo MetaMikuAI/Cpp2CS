@@ -143,6 +143,12 @@ internal sealed class UnitJudge(NativeMachine machine, WorldIndex index)
         return ExecutionCheck.Check(body.Tested, body.Definition, model, interpreter, machine, index, false, cases, extra, entry, budget, identified);
     }
 
+    /// <summary>一组输入里最多走进登记方法多少次。</summary>
+    public int MaxSteps { set => machine.MaxSteps = value; }
+
+    /// <summary>把一个方法的机器码当成直接调用了这些方法。</summary>
+    public void Calls(MethodRef method, params MethodRef[] targets) => machine.AssumeDirectCallees(index.CodeAddress(method), targets.Select(index.CodeAddress));
+
     /// <summary>同一台机器，把一个方法的入口当成没有登记：原生调用它时照机器码走进去，与调用没有登记的副本一样。</summary>
     public UnitJudge Unregistered(MethodRef method)
     {
