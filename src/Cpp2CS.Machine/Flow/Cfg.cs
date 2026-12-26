@@ -3,6 +3,8 @@ using Cpp2CS.Ir;
 
 namespace Cpp2CS.Machine.Flow;
 
+using Storage = Cpp2CS.Ir.Storage;
+
 
 
 public sealed class Block
@@ -490,7 +492,15 @@ public sealed class CfgBuilder
                     else
                     {
                         // 无法解析的寄存器跳转按间接尾调用处理（推测：托管代码里常见于尾位置的虚调用）
-                        block.Statements[^1] = new Call(jump.Address, CallKind.TailIndirect, jump.Target);
+                        // 目标从内存里读出来的，与间接调用一样先存进临时值；导入表的常量地址除外，那是固定的槽。
+                        var target = jump.Target;
+                        if (target is Load { Address: not Const })
+                        {
+                            var pointer = Storage.Temp(blocks.SelectMany(b => b.Statements).OfType<Assign>().Where(a => a.Target.Bank == Bank.Temp).Select(a => a.Target.Index).DefaultIfEmpty(-1).Max() + 1);
+                            block.Statements.Insert(block.Statements.Count - 1, new Assign(jump.Address, pointer, target));
+                            target = new Read(pointer, pointer.Width);
+                        }
+                        block.Statements[^1] = new Call(jump.Address, CallKind.TailIndirect, target);
                         unresolved++;
                     }
                 }

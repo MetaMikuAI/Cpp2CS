@@ -144,6 +144,9 @@ public static class CanonicalForm
                 return Expr.C((ulong)low & tested.Value, 64);
             case Ir.Convert { Kind: ConvKind.ZeroExtend, Operand: Const, Width: <= 128 } or Ir.Convert { Kind: ConvKind.SignExtend or ConvKind.Truncate, Operand: Const, Width: <= 64 }:
                 return Fold.Convert(((Ir.Convert)e).Kind, ((Ir.Convert)e).Operand, e.Width);
+            // 浮点的零由整数零搬过去，两边的位都是零。
+            case Ir.Convert { Kind: ConvKind.Bitcast, Operand: Const { Value: 0 } zero } moved when zero.Width == moved.Width:
+                return zero;
             case Insert { Base: Const { Value: 0 }, Value: Const { Value: 0 } } zeros:
                 return zeros.Base;
             case Insert { Base: Const { Value: 0 }, Low: 0 } widened when widened.Value.Width < widened.Width:

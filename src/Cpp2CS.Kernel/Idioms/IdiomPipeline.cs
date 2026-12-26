@@ -60,7 +60,6 @@ internal static class IdiomPipeline
         new("allocations.merged", s => MergedAllocationNormalizer.Run(s.function)),
         new("select.address-loads", s => SelectedAddressLoads.Run(s.function, s.ReceiverTypes())),
         new("division.constant", s => ConstantDivisionNormalizer.Run(s.function)),
-        new("phi.flags", s => s.FlagPhiConditions()),
     ];
 
     /// <summary>表中某一条之内的各步，以及规则在表外重跑的位置；都能用 --without 单独断开。</summary>
