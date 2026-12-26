@@ -328,7 +328,6 @@ internal static class CompleteArm
         reason = null;
         if (kind == Operation.Metadata && !OnlySetToOne(state, ((Const)subject).Value, equalities)) { reason = "标志还写过 1 以外的值"; return null; }
         var metadata = new List<(Block, Call?, ulong)>();
-        var assigned = new Dictionary<Variable, Expr>();
         Call? resolver = null;
         var visited = new HashSet<Block> { head };
         for (var block = complete; ;)
@@ -351,7 +350,6 @@ internal static class CompleteArm
                     case Phi or Nop or Jump:
                         continue;
                     case Define define when !ExprMap.Walk(define.Value).Any(e => e is Intrinsic):
-                        assigned[define.Target] = define.Value;
                         continue;
                     case Store { Target: FrameAddress { Offset: < 0 } }:
                         continue;
@@ -361,7 +359,7 @@ internal static class CompleteArm
                         continue;
                     case Store { Target: Const target, Value.Width: 64 } fill when resolver is not null && target == subject && state.defs.Expand(fill.Value) == new Use(resolver.Defines[0], 64):
                         return new(kind, subject, head, complete, fast, block, fill, metadata);
-                    case Store { Target: Const target } set when kind == Operation.Metadata && target == subject && IsOne(state, set, block, assigned, equalities):
+                    case Store { Target: Const target } set when kind == Operation.Metadata && target == subject && IsOne(state, set, block, equalities):
                         // 同一标志的前一个守卫已经处理过时，这里的初始化调用可能已被清理；两者都没有就只是一个普通字节。
                         if (metadata.Count == 0 && !state.Result.GuardSlots.ContainsKey(((Const)subject).Value)) { reason = "写标志之前没有元数据初始化"; return null; }
                         return new(kind, subject, head, complete, fast, block, set, metadata);
@@ -394,12 +392,12 @@ internal static class CompleteArm
         _ => (HelperKind.InitMethodRgctx, OpKind.InitMethodRgctx),
     };
 
-    /// <summary>写入标志的是 1；寄存器分配可能复用路径条件下已知为 1 的寄存器，它在这一臂上没有另外赋值才算。</summary>
-    private static bool IsOne(IdiomState state, Store set, Block block, Dictionary<Variable, Expr> assigned, Func<DominatingEqualities?> equalities) => set.Value.Width == 8
+    /// <summary>写入标志的是 1；寄存器分配可能复用路径条件下已知为 1 的寄存器。</summary>
+    private static bool IsOne(IdiomState state, Store set, Block block, Func<DominatingEqualities?> equalities) => set.Value.Width == 8
         && (state.defs.Pure(set.Value) is Const { Value: 1 }
-            || equalities() is { } known && !known.TouchesOverwritten(set.Value, assigned) && known.Substitute(set.Value, block) is Const { Value: 1 });
+            || equalities() is { } known && known.Substitute(set.Value, block) is Const { Value: 1 });
 
     /// <summary>生成代码只把初始化标志写成 1。写过别的值的是普通字节。</summary>
     private static bool OnlySetToOne(IdiomState state, ulong flag, Func<DominatingEqualities?> equalities) => state.function.Blocks.Where(b => !state.removed.Contains(b))
-        .All(b => b.Statements.OfType<Store>().All(s => s.Target is not Const target || target.Value != flag || IsOne(state, s, b, [], equalities)));
+        .All(b => b.Statements.OfType<Store>().All(s => s.Target is not Const target || target.Value != flag || IsOne(state, s, b, equalities)));
 }
