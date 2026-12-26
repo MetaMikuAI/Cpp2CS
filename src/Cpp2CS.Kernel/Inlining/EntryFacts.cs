@@ -32,6 +32,10 @@ internal sealed class EntryFacts
             Initialized = new(Initialized, InstantiationComparer.Instance),
         };
 
+        /// <summary>引用此刻已知非空：解引用过、是新对象，或判断过它。</summary>
+        public bool NotNull(ManagedValue value) => IsKnownNonNull(value, this) || Literals.Any(l =>
+            l.Key is ComparisonValue { Condition: Cond.Eq or Cond.Ne, Right: ConstantValue { Bits: 0 } } test && test.Left.Equals(value) && l.Value == (test.Condition == Cond.Ne));
+
         /// <summary>去掉由分支条件和检查得来的事实；交出过的地址、已做过的类初始化不是推测，照旧。</summary>
         public State Unconditioned()
         {
@@ -447,23 +451,26 @@ internal sealed class EntryFacts
     private static bool PreciseInit(TypeDef type) =>
         (type.Attributes & System.Reflection.TypeAttributes.BeforeFieldInit) == 0 && type.Methods.Any(m => m.Name == ".cctor");
 
+    /// <summary>语句求值时必定解引用的引用。</summary>
+    internal static IEnumerable<ManagedValue> Dereferenced(ManagedStatement statement) => ManagedValues.Of(statement).SelectMany(ManagedValues.WalkEvaluated).Select(value => value switch
+    {
+        FieldValue f when ManagedTypes.IsReferenceType(f.Receiver.Type) => f.Receiver,
+        ArrayElementValue e => e.Array,
+        ArrayLengthValue a => a.Array,
+        StringLengthValue s => s.String,
+        UnboxValue u => u.Operand,
+        UnboxAddressValue u => u.Operand,
+        _ => null,
+    }).OfType<ManagedValue>();
+
     /// <summary>语句执行之后：必定求值到的解引用过的局部与实参非空，访问过的静态字段、精确静态调用、非值类型构造与 RunClassConstructor 的类型实例已初始化。</summary>
     private void Dereferenced(ManagedStatement statement, State facts)
     {
-        foreach (var value in ManagedValues.Of(statement).SelectMany(ManagedValues.WalkEvaluated))
-        {
-            var receiver = value switch
-            {
-                FieldValue f when ManagedTypes.IsReferenceType(f.Receiver.Type) => f.Receiver,
-                ArrayElementValue e => e.Array,
-                ArrayLengthValue a => a.Array,
-                StringLengthValue s => s.String,
-                UnboxValue u => u.Operand,
-                UnboxAddressValue u => u.Operand,
-                _ => null,
-            };
+        foreach (var receiver in Dereferenced(statement))
             if (receiver is LocalValue local) AddNonNull(facts, local.Variable);
             else if (receiver is ArgumentValue arg) AddNonNullArg(facts, arg.Index);
+        foreach (var value in ManagedValues.Of(statement).SelectMany(ManagedValues.WalkEvaluated))
+        {
             if (value is StaticFieldValue s2 && s2.Field.DeclaringType is DefinitionRef owner) facts.Initialized.Add(owner);
             if (value is NewObjectValue { Type: DefinitionRef created } && !created.Definition.IsValueType) facts.Initialized.Add(created);
         }

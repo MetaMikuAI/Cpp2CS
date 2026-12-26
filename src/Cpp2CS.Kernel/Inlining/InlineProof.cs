@@ -1479,10 +1479,23 @@ internal sealed class InlineProof
         bool Plain(ManagedValue value) => !ManagedValues.Walk(value).Any(v => v is ChoiceValue or BooleanValue)
             && ManagedEffects.Value(value, v => First(v) is null ? null : EffectSummary.None) is var effect
             && (effect.Kinds & ~EffectKind.Read) == 0 && (effect.Exceptions & ~ExceptionEffect.NullReference) == 0;
-        IEnumerable<ManagedStatement> Written(ManagedStatement statement)
+        // 取的引用对空引用会抛出，原生代码只算出一个地址，取地址不算解引用：之前判过空，或接着没有别的效果就解引用它时，两者才一样。
+        ManagedValue Loaded(ManagedValue value) => value is AddressValue { Target: FieldValue } ? new ConstantValue(0, value.Type, 64) : ManagedValues.Map(value, Loaded);
+        bool Checked(ManagedBlock block, int index, ManagedValue text)
+        {
+            if (Analysis(body).Facts.At(block.Address, index).NotNull(text)) return true;
+            foreach (var next in block.Statements.Skip(index))
+            {
+                if (!ManagedValues.Of(next).All(Plain)) return false;
+                if (EntryFacts.Dereferenced(ManagedValues.Map(next, Loaded)).Contains(text)) return true;
+                if (next is not ManagedAssignment { Target: var target } || ManagedValues.Walk(text).Contains(target)) return false;
+            }
+            return false;
+        }
+        IEnumerable<ManagedStatement> Written(ManagedBlock block, ManagedStatement statement, int index)
         {
             var found = ManagedValues.Of(statement).SelectMany(ManagedValues.Walk).Where(v => First(v) is not null).Distinct().ToArray();
-            if (found.Length == 0 || UnsafeMethods.StringSpan(types, caller.Method.Owner) is not var (span, reference) || !ManagedValues.Of(statement).All(Plain)) return [statement];
+            if (found.Length == 0 || UnsafeMethods.StringSpan(types, caller.Method.Owner) is not var (span, reference) || !ManagedValues.Of(statement).All(Plain) || !found.All(v => Checked(block, index, First(v)!.Receiver))) return [statement];
             var output = new List<ManagedStatement>();
             var written = new Dictionary<ManagedValue, ManagedValue>();
             foreach (var value in found)
@@ -1498,7 +1511,7 @@ internal sealed class InlineProof
             ManagedValue Replace(ManagedValue value) => written.TryGetValue(value, out var place) ? place : ManagedValues.Map(value, Replace);
             return [.. output, ManagedValues.Map(statement, Replace)];
         }
-        return body with { Blocks = body.Blocks.Select(b => b with { Statements = b.Statements.SelectMany(Written).ToArray() }).ToArray() };
+        return body with { Blocks = body.Blocks.Select(b => b with { Statements = b.Statements.SelectMany((s, i) => Written(b, s, i)).ToArray() }).ToArray() };
     }
 
     /// <summary>未证明的访问按原生代码保留或记洞。</summary>

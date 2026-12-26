@@ -180,6 +180,15 @@ internal static partial class InlineRulesChecks
         check.True(Lab.Found(f.Fold(caller, Copying(First(s, 0x10), new StringLengthValue(s, f.E.Int32)), templates), whole)?.Invocation.Arguments is [ArgumentValue { Index: 0 }], "访问权限：地址和长度都交给接指针的重载，折回接字符串的那个");
         var size = f.E.AddField(text.Definition, "_stringLength", FieldAttributes.Private, f.E.Int32);
         check.True(f.Fold(caller, Copying(new AddressValue(f.Field(s, size, 0x10)), f.Int(3)), templates).Holes.Count > 0, "反例：取的是长度字段的地址，不是首字符的");
+        // 原生代码对空引用只算出一个地址；公开方法会抛出，所以要之前判过空，或接着没有别的效果就解引用它。
+        bool Referenced(params ManagedStatement[] rest) => f.Fold(caller, f.One(caller, [f.Let(0xf, at, First(s, 0xf)), .. rest, new ManagedReturn(0x20, null)]), templates).Holes.Count == 0;
+        var counted = f.Local(3, f.E.Int32);
+        var (measure, use) = (f.Let(0x10, counted, new StringLengthValue(s, f.E.Int32)), f.Call(0x11, copy, null, null, at, f.Int(3)));
+        check.True(Referenced(measure, use), "访问权限：先取首字符的引用，接着读长度，空引用照样抛出");
+        check.True(Referenced(f.Call(0x11, copy, null, null, at, new StringLengthValue(s, f.E.Int32))), "访问权限：同一次调用的实参里读长度");
+        check.True(!Referenced(use), "反例：没有判过空，也没有解引用");
+        check.True(!Referenced(use, measure), "反例：解引用之前先有一次调用，空引用时调用照样发生");
+        check.True(!Referenced(f.Let(0x10, f.Local(4, place), First(s, 0x10)), use), "反例：再取一次地址不是解引用");
         // 两个重载都是受保护的实例方法：访问检查看的是那次调用的接收者，不是字符串。
         var writer = f.Class("Writer");
         var raw = f.E.AddMethod(writer, "Raw", MethodAttributes.Family, f.E.Void, ("place", place), ("count", f.E.Int32));
