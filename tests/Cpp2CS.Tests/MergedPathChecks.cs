@@ -637,6 +637,22 @@ internal static class MergedPathChecks
         }
         check.True(Buffered(1)?.Method.Name == "Produce", "结果缓冲区占去第一个整数实参时，接收者在第二个");
         check.True(Buffered(0) is null, "反例：结果缓冲区的位置上不是接收者");
+
+        // 基类里对派生类的对象分派一个受保护的虚方法：写基类自己的声明。
+        var family = new FoldedCallChecks.Fixture();
+        TypeDef Layer(string name, TypeDef? parent, MethodAttributes access)
+        {
+            var layer = family.AddType("Tests.dll", name, TypeAttributes.Public);
+            layer.BaseType = parent is null ? family.Object : new DefinitionRef(parent, []);
+            layer.Methods = [new() { Index = 0, Owner = layer, Name = "React", Token = 0, Attributes = access | MethodAttributes.Virtual, ImplAttributes = 0, Slot = 7, ReturnType = family.Void, Parameters = [] }];
+            return layer;
+        }
+        var declared = Layer("Reactor", null, MethodAttributes.Family);
+        var (overriding, open, stranger) = (Layer("Panel", declared, MethodAttributes.Family), Layer("Button", declared, MethodAttributes.Public), family.AddType("Tests.dll", "Stranger", TypeAttributes.Public));
+        TypeDef Written(TypeDef caller, TypeDef receiver) => DispatchResolution.Reachable(family.Types, caller, new(receiver.Methods[0], [], []), new DefinitionRef(receiver, [])).Method.Owner;
+        check.True(Written(declared, overriding) == declared, "派生类的受保护重写在基类里不能指名，写同一个槽上能访问的声明");
+        check.True(Written(overriding, overriding) == overriding && Written(declared, open) == open, "反例：重写本来就能访问时不变");
+        check.True(Written(stranger, overriding) == overriding, "反例：哪一层都不能访问时不变");
         var win64 = new Win64ManagedAbi(fixture.Types.Layouts);
         var holder = (DefinitionRef)fixture.HolderClass;
         check.True(Resolved(win64, 0, holder)?.Method == holder.Definition.Methods.Single(m => m.Name == "Virtual"), "接收者在第一个整数实参");

@@ -128,6 +128,7 @@ internal sealed partial class BodyBuilder
             return AfterConstruction(call);
         }
         var dispatched = Dispatches(shape);
+        if (dispatched && receiver is not null && callee.Method is { IsVirtual: true, Slot: >= 0 }) callee = Calls.DispatchResolution.Reachable(types, analysis.Method.Method.Owner, callee, receiver.Type);
         var constraint = TypeOracle.ConstraintOf(call);
         // 无 constrained. 前缀的值类型方法是地址上的直接调用，callvirt 在值类型上不合法。
         var invocation = new ManagedInvocation(callee, receiver, managed,

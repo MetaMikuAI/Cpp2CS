@@ -117,6 +117,17 @@ internal static class DispatchResolution
         return type is DefinitionRef owner ? Slot(owner, slot, interfaceOnly: false) : null;
     }
 
+    /// <summary>
+    /// 分派只看虚表槽，写哪一层的声明都进入同一个重写。最近的重写是受保护的、调用方又不在它的派生类里时，沿基类取同一个槽上能访问的声明；没有时不变。
+    /// </summary>
+    internal static MethodRef Reachable(ManagedTypes types, TypeDef caller, MethodRef method, TypeRef receiver)
+    {
+        for (MethodRef? found = method; found is not null; found = found.DeclaringType is DefinitionRef { Definition: var owner } type
+            && owner.BaseType?.Substitute(type.Arguments, []) is DefinitionRef parent ? Slot(parent, method.Method.Slot, interfaceOnly: false) : null)
+            if (ManagedAccess.Method(types, caller, found, receiver)) return found;
+        return method;
+    }
+
     /// <summary>类型（沿基类链）中占据虚表槽 slot 的虚方法，类型实参代入声明类型。</summary>
     internal static MethodRef? Slot(DefinitionRef type, int slot, bool interfaceOnly)
     {
