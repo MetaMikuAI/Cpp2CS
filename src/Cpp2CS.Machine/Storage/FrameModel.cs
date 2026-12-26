@@ -669,24 +669,33 @@ public sealed class FrameModel
         private enum Step { Read, Write, Result }
 
         private readonly BlockGraph graph;
-        /// <summary>各块中与这段槽有关的语句，按次序；Whole 表示完整改写。</summary>
-        private readonly Dictionary<int, List<(int Index, Step Kind, bool Whole)>> events = [];
+        /// <summary>各块中与这段槽有关的语句，按次序。Bytes 是取回的或确定改写的那些字节。</summary>
+        private readonly Dictionary<int, List<(int Index, Step Kind, ulong Bytes)>> events = [];
         /// <summary>块入口处，可能还留着没有取回过的写入。</summary>
         private readonly bool[] pending;
-        /// <summary>块入口处的内容之后还会被取回。</summary>
-        private readonly bool[] live;
+        /// <summary>块入口处的内容里，之后不经改写还会被取回的字节。</summary>
+        private readonly ulong[] live;
+        private readonly ulong whole;
 
         public Reclaims(FrameModel model, long offset, int bytes)
         {
             graph = model.Graph;
             var count = model.function.Blocks.Count;
-            (pending, live) = (new bool[count], new bool[count]);
-            bool Overlapping(long start, long end) => start < offset + bytes && offset < end;
-            var whole = model.Whole(offset, bytes).ToHashSet();
-            foreach (var read in model.reloads.Where(r => Overlapping(r.Start, r.End))) Events(read.Block).Add((read.Index, Step.Read, false));
-            foreach (var store in model.slotWrites.Where(w => Overlapping(w.Start, w.End)))
-                Events(store.Block).Add((store.Index, Step.Write, whole.Remove((store.Block, store.Index))));
-            foreach (var (block, index) in whole) Events(block).Add((index, Step.Result, true));
+            (pending, live) = (new bool[count], new ulong[count]);
+            whole = Bytes(offset, offset + bytes);
+            ulong Bytes(long start, long end)
+            {
+                (start, end) = (Math.Max(start, offset), Math.Min(end, offset + bytes));
+                return start < end ? ulong.MaxValue >> (int)(64 - (end - start)) << (int)(start - offset) : 0;
+            }
+            void Add(int block, int index, Step kind, ulong mask) => (events.TryGetValue(block, out var list) ? list : events[block] = []).Add((index, kind, mask));
+            var stores = new HashSet<(int, int)>();
+            foreach (var (block, index, start, end) in model.reloads)
+                if (Bytes(start, end) is not 0 and var read) Add(block, index, Step.Read, read);
+            foreach (var (block, index, start, end) in model.slotWrites)
+                if (Bytes(start, end) != 0 && stores.Add((block, index))) Add(block, index, Step.Write, 0);
+            foreach (var (block, index, start, end) in model.overwriting)
+                if (Bytes(start, end) is not 0 and var written) Add(block, index, stores.Contains((block, index)) ? Step.Write : Step.Result, written);
             // 同一条语句先读后写。
             foreach (var list in events.Values) list.Sort((a, b) => a.Index != b.Index ? a.Index.CompareTo(b.Index) : a.Kind.CompareTo(b.Kind));
 
@@ -707,27 +716,22 @@ public sealed class FrameModel
             {
                 changed = false;
                 for (var block = count - 1; block >= 0; block--)
-                    if (!live[block] && Live(block, -1)) changed = live[block] = true;
+                    if (Live(block, -1) is var entering && entering != live[block]) (live[block], changed) = (entering, true);
             }
-
-            List<(int, Step, bool)> Events(int block) => events.TryGetValue(block, out var list) ? list : events[block] = [];
         }
 
-        public bool Takes(int block, int index) => Pending(block, index) && !Live(block, index) && !graph.Successors(block).Any(s => s.Exceptional && live[s.Block]);
+        /// <summary>调用可能抛出，处理块里的取回也算。</summary>
+        public bool Takes(int block, int index) => Pending(block, index) && Live(block, index) == 0 && !graph.Successors(block).Any(s => s.Exceptional && live[s.Block] != 0);
 
-        private List<(int Index, Step Kind, bool Whole)> Steps(int block) => events.GetValueOrDefault(block) ?? [];
+        private List<(int Index, Step Kind, ulong Bytes)> Steps(int block) => events.GetValueOrDefault(block) ?? [];
 
         private bool Pending(int block, int end) =>
-            Steps(block).TakeWhile(e => e.Index < end).Aggregate(pending[block], (left, e) => e.Kind == Step.Write);
+            Steps(block).TakeWhile(e => e.Index < end).Aggregate(pending[block], (left, e) => e.Kind == Step.Write || left && e.Kind == Step.Result && e.Bytes != whole);
 
-        private bool Live(int block, int from)
-        {
-            foreach (var step in Steps(block))
-                if (step.Index <= from) continue;
-                else if (step.Kind == Step.Read) return true;
-                else if (step.Whole) return false;
-            return graph.Successors(block).Any(s => live[s.Block]);
-        }
+        /// <summary>第 from 条语句之后，不经改写会被取回的字节。</summary>
+        private ulong Live(int block, int from) =>
+            Steps(block).AsEnumerable().Reverse().TakeWhile(e => e.Index > from).Aggregate(graph.Successors(block).Aggregate(0UL, (left, s) => left | live[s.Block]),
+                (left, e) => e.Kind == Step.Read ? left | e.Bytes : left & ~e.Bytes);
     }
 
     /// <summary>块的编号、后继与可达关系。同一个强连通分量里的块互相可达，可达集按分量共享。</summary>
@@ -1203,6 +1207,7 @@ public sealed class FrameModel
     private bool Takes(Call call, long offset, int bytes, Store? writer = null)
     {
         if (!ReadsOnStack(call, offset, bytes)) return false;
+        if (bytes > 64) return Takes(call, offset, 64, writer) || Takes(call, offset + 64, bytes - 64, writer);
         if (StackArguments(call).Known || !reloads.Any(r => r.Start < offset + bytes && offset < r.End) || !callPositions.TryGetValue(call.Site, out var at)) return true;
         if (!reclaims.TryGetValue((offset, bytes), out var flow)) reclaims[(offset, bytes)] = flow = new(this, offset, bytes);
         return flow.Takes(at.Block, at.Index) && (writer is null || !positions.ContainsKey(writer)

@@ -126,8 +126,8 @@ internal static class FrameModelChecks
         const long outgoing = -80, slot = -72, local = -16;
         var effects = new Effects(_ => ArgumentUse.None, null);
         Store Put() => new(1, new FrameAddress(slot), new FrameAddress(local));
-        Store Reuse() => new(2, new FrameAddress(slot), new Entry(Storage.Gpr(1)));
-        Define Back() => new(3, Temp(40), new Load(new FrameAddress(slot), 64));
+        Store Reuse(int width = 64) => new(2, new FrameAddress(slot), Fold.Extract(new Entry(Storage.Gpr(1)), 0, width));
+        Define Back(int width = 64) => new(3, Temp(40, width), new Load(new FrameAddress(slot), width));
         Call Unsettled() => new(4, CallKind.Indirect, new Entry(Storage.Gpr(2))) { StackPointer = new FrameAddress(outgoing) };
         Call Inner() => new(5, CallKind.Direct, Expr.C(0x40, 64));
         MachineFunction Function(Action<Block[]> link, params Stmt[][] blocks)
@@ -140,6 +140,8 @@ internal static class FrameModelChecks
         bool Taken(Action<Block[]> link, params Stmt[][] blocks) => new FrameModel(Function(link, blocks), effects).Escaped(local, 8);
 
         check.True(Taken(Fork, [Put(), Unsettled()], [Reuse(), Back(), new Return(60)], [new Return(60)]), "槽改作别用之后才取回：调用拿到的仍可能是先前的地址");
+        check.True(Taken(Fork, [Put(), Unsettled()], [Reuse(32), Back(32), new Return(60)], [new Return(60)]) && !Taken(Fork, [Put(), Unsettled()], [Reuse(32), Back(), new Return(60)], [new Return(60)]),
+            "只改写、只取回低半也一样；反例：取回的比改写的宽，高半仍是调用之前的");
         check.True(!Taken(Fork, [Put(), Unsettled()], [Back(), new Return(60)], [new Return(60)]), "反例：调用之后不经改写就取回，是本函数的保存");
         check.True(!Taken(Fork, [Put(), Back(), Unsettled()], [new Return(60)], [new Return(60)]), "反例：到达调用之前已经取回");
         check.True(Taken(Fork, [Put()], [Back(), new Return(60)], [Unsettled(), new Return(60)]), "只在另一条分支上取回，到达调用的这一条没有");
