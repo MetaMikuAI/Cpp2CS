@@ -3,10 +3,16 @@ using Cpp2CS.Ir;
 
 namespace Cpp2CS.Idioms;
 
-/// <summary>条件抛出折叠后，保留原落地点及沿入边携带的 SSA 值。</summary>
+/// <summary>
+/// 条件抛出折叠后，保留原落地点及沿入边携带的 SSA 值。落地点只属于这次检查：
+/// 同一块里排在前面、可能抛出的调用在原生代码里不受它保护，先从检查处切开，检查留在新块里。
+/// </summary>
 internal static class FoldedCheckEdges
 {
-    internal static bool Preserve(MachineFunction function, Block head, Block thrown, int edge, Func<Variable> fresh)
+    private static bool MayThrow(Stmt statement) => statement is Call call
+        && call.Op?.Kind is not (OpKind.TypeCheck or OpKind.GenericHasValue or OpKind.WriteBarrier or OpKind.MemoryBarrier);
+
+    internal static bool Preserve(MachineFunction function, ref Block head, Block thrown, int edge, Func<Variable> fresh)
     {
         if (thrown.Handler is not { } handler || handler == head.Handler) return true;
         if (head.Handler is not null) return false;
@@ -52,6 +58,12 @@ internal static class FoldedCheckEdges
         {
             handler.Statements.Insert(0, new Phi(handler.Start, target, [original]));
             inputs[target] = Resolve(original);
+        }
+        if (head.Statements.Take(head.Statements.Count - 1).Any(MayThrow))
+        {
+            var label = head.Statements[^1].Address;
+            while (function.Blocks.Any(b => b.Start == label)) label++;
+            head = function.SplitBlock(head, head.Statements.Count - 1, label, trimOriginalEnd: true, moveHandler: true);
         }
         head.Statements.InsertRange(head.Statements.Count - 1, constants);
         MachineFunction.AddEdge(head, handler);

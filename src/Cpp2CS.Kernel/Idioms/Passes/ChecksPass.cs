@@ -8,8 +8,9 @@ internal static class ChecksPass
     internal static bool Checks(this IdiomState state)
     {
         var changed = false;
-        foreach (var head in state.function.Blocks.ToArray())
+        foreach (var block in state.function.Blocks.ToArray())
         {
+            var head = block;
             if (state.removed.Contains(head) || head.Statements.LastOrDefault() is not Branch branch)
                 continue;
             var normal = head.NormalSuccessors.ToArray();
@@ -20,7 +21,7 @@ internal static class ChecksPass
             {
                 if (state.ThrowBlock(normal[side]) is not { } helper || state.ThrowBlock(normal[1 - side]) is not null)
                     continue;
-                if (!FoldedCheckEdges.Preserve(state.function, head, normal[side], side, state.Fresh))
+                if (!FoldedCheckEdges.Preserve(state.function, ref head, normal[side], side, state.Fresh))
                     continue;
                 var condition = Fold.Simplify(side == 0 ? branch.Condition : new Not(branch.Condition));
                 var (kind, template, arguments) = (helper.Detail, condition) switch

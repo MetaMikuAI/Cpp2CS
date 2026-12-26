@@ -117,6 +117,7 @@ internal static class ArchitectureChecks
         StackGuards(checks, facts);
         ClassLayoutGuards(checks, facts);
         CompleteArmChecks.Run(checks, facts);
+        CheckEdgeChecks.Run(checks, facts);
         CompleteArmChecks.MergedReferenceCast(checks, facts);
         return checks.Finish("架构边界");
     }
