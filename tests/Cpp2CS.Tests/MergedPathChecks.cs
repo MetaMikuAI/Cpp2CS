@@ -7,6 +7,7 @@ using Cpp2CS.Ir;
 using Cpp2CS.Machine.Flow;
 using Cpp2CS.Machine.Ssa;
 using Cpp2CS.Recovery.Calls;
+using Cpp2CS.Recovery.Control;
 using Cpp2CS.Recovery.Memory;
 using Cpp2CS.Recovery.Shape;
 using Cpp2CS.Recovery.Typing;
@@ -56,6 +57,7 @@ internal static class MergedPathChecks
         SharedConstruction(check, facts);
         SplitShape(check, facts);
         SplitLoopHeader(check, facts);
+        SplitInTry(check, facts);
     }
 
     /// <summary>几次接口查找共用慢路径、命中计算和间接调用：分开之后各是一次分派，参数、槽号和接收者都是自己那条路径的。</summary>
@@ -173,9 +175,9 @@ internal static class MergedPathChecks
         }
         check.True(Copies(null) == 3 && Copies([0, 1, 0]) == 2, "取值相同的入边归为一组时共用一份副本，不分组时每条入边一份");
 
-        // 合流块在 try 里：副本仍由同一个处理块保护，处理块读到的是各条路径自己的值；前驱不因此受保护。
+        // 合流块在 try 里：副本仍由同一个处理块保护，处理块读到的是各条路径自己的值。
         var (seen, handler) = (new Variable(Storage.Gpr(4), 9), new Block(0x80) { IsLandingPad = true });
-        handler.Statements.AddRange([new Phi(0x80, seen, [picked]), new Return(0x84) { Value = new Use(seen, 64) }]);
+        handler.Statements.AddRange([new Phi(0x80, seen, [picked, Flag, Flag, Flag]), new Return(0x84) { Value = new Use(seen, 64) }]);
         var guarded = Three();
         var protectedMerge = guarded.Blocks[^1];
         protectedMerge.Statements[^1] = new Jump(0x48, 0x50);
@@ -183,12 +185,13 @@ internal static class MergedPathChecks
         guarded.Blocks.AddRange([after, handler]);
         MachineFunction.AddEdge(protectedMerge, after);
         MachineFunction.AttachHandler(protectedMerge, handler);
+        foreach (var from in protectedMerge.Predecessors) MachineFunction.AttachHandler(from, handler);
         guarded.Renumber();
         var splits = MergeSplitting.Run(guarded, () => guarded.Blocks.Contains(protectedMerge) ? [new(protectedMerge, [0, 1, 0])] : [], new ConservativeCallModel(facts.Abi.Convention), new SplitLabels());
         var copies = guarded.Blocks.Where(b => b.Statements.Any(s => s is Call)).ToArray();
-        check.True(splits == 1 && copies.Length == 2 && copies.All(b => b.Handler == handler) && guarded.Blocks.Where(b => !copies.Contains(b)).All(b => b.Handler is null)
+        check.True(splits == 1 && copies.Length == 2 && copies.All(b => b.Handler == handler)
             && handler.Statements.OfType<Phi>().Single() is var caught && copies.All(b => b.Statements.OfType<Call>().Single().Arguments[0] is Use passed && caught.Sources[handler.Predecessors.IndexOf(b)] == passed.Variable)
-            && caught.Sources.ToHashSet().SetEquals([Object, Other]) && SsaCheck.Verify(guarded, Dominators.Compute(guarded)).Count == 0, "合流块在 try 里：副本各自受同一个处理块保护，处理块取到自己那条路径的值");
+            && caught.Sources.ToHashSet().SetEquals([Object, Other, Flag]) && SsaCheck.Verify(guarded, Dominators.Compute(guarded)).Count == 0, "合流块在 try 里：副本各自受同一个处理块保护，处理块取到自己那条路径的值");
     }
 
     /// <summary>引擎：合流块是循环头时，它的 φ 互为来源。φ 同时取值，副本里的赋值有先后，拆开前后执行的结果要相同。</summary>
@@ -242,6 +245,46 @@ internal static class MergedPathChecks
         Same("两条回边共用一份副本，移位", b, stepped, true, [0, 1, 1]);
         Same("两条回边共用一份副本，互换", b, a, true, [0, 1, 1]);
         Same("两条回边各一份副本，移位", b, stepped, true);
+    }
+
+    /// <summary>拆开 try 里的合流不能把 try 变大：前驱在 try 外的不拆，否则取接收者的调用会进 try，它们的异常被错误地接住。</summary>
+    private static void SplitInTry(Assertions check, ProgramFacts facts)
+    {
+        const ulong left = 0x5000, right = 0x6000, shared = 0x7000, opening = 0x8000;
+        Call Invoke(ulong at, ulong target, Variable? into = null) => new(at, CallKind.Direct, Expr.C(target, 64)) { Results = into is null ? [] : [into.Storage], Defines = into is null ? [] : [into] };
+        // 两条路径各取一个接收者，合流后调用。opened：前面已经有一次受同一个处理块保护的调用；covered：两条路径上的调用自己也受保护。
+        (int Splits, int Copies, ulong[] Guarded) Built(bool opened, bool covered)
+        {
+            var (one, two, picked) = (new Variable(Storage.Gpr(0), 1), new Variable(Storage.Gpr(0), 2), new Variable(Storage.Gpr(0), 3));
+            var function = Graph((0, [Invoke(0, opening), new Jump(4, 8)]), (8, [new Branch(8, new Use(Flag, 1), 0x10, 0x20)]), (0x10, [Invoke(0x10, left, one), new Jump(0x14, 0x18)]), (0x18, [new Jump(0x18, 0x30)]), (0x20, [Invoke(0x20, right, two), new Jump(0x24, 0x28)]), (0x28, [new Jump(0x28, 0x30)]),
+                (0x30, [new Phi(0x30, picked, [one, two]), new Call(0x34, CallKind.Direct, Expr.C(shared, 64)) { Arguments = [new Use(picked, 64)], Sources = [Storage.Gpr(0)] }, new Jump(0x38, 0x40)]), (0x40, [new Return(0x40)]));
+            var pad = new Block(0x80) { IsLandingPad = true, Statements = [new Return(0x80)] };
+            function.Blocks.Add(pad);
+            var guarded = new List<ulong> { 0x30 };
+            if (opened) guarded.Add(0);
+            if (covered) guarded.AddRange([0x18, 0x28]);
+            foreach (var block in function.Blocks.Where(b => guarded.Contains(b.Start))) MachineFunction.AttachHandler(block, pad);
+            function.Renumber();
+            var merge = function.Blocks.Single(b => b.Start == 0x30);
+            var splits = MergeSplitting.Run(function, () => function.Blocks.Contains(merge) ? [new(merge)] : [], new ConservativeCallModel(facts.Abi.Convention), new SplitLabels());
+            ulong[] Targets(IEnumerable<Block> blocks) => [.. blocks.SelectMany(b => b.Statements).OfType<Call>().Select(c => ((Const)c.Target).Value)];
+            return ExceptionRegions.Build(function).TryGet(out var plan, out _) ? (splits, Targets(function.Blocks).Count(t => t == shared), Targets(plan.Regions.Single().Try)) : (splits, -1, []);
+        }
+        check.True(Built(false, false) is { Guarded: var outside } && !outside.Contains(left) && !outside.Contains(right) && outside.Contains(shared), "合流块是 try 的第一块：取接收者的两次调用不进 try");
+        check.True(Built(true, true) is { Splits: 1, Copies: 2 } && Built(false, true) is { Splits: 1, Copies: 2 }, "前驱都由同一个处理块保护：照样拆开");
+
+        // 第一处合流有一条入边来自跳转表，拆不了：不动它，接着拆后面的。
+        var (first, second) = (new Variable(Storage.Gpr(5), 3), new Variable(Storage.Gpr(6), 3));
+        var tabled = Graph((0, [new Branch(0, new Use(Flag, 1), 0x10, 0x20)]), (0x10, [new Nop(0x10, "nop")]), (0x20, [new Jump(0x20, 0x30)]), (0x30, [new Phi(0x30, first, [Object, Other]), Invoke(0x30, left), Invoke(0x34, right), new Branch(0x38, new Use(Flag, 1), 0x40, 0x50)]),
+            (0x40, [new Jump(0x40, 0x60)]), (0x50, [new Jump(0x50, 0x60)]), (0x60, [new Phi(0x60, second, [Object, Other]), new Call(0x60, CallKind.Direct, Expr.C(shared, 64)) { Arguments = [new Use(second, 64)], Sources = [Storage.Gpr(0)] }, new Return(0x64)]));
+        var (table, early, late) = (tabled.Blocks.Single(b => b.Start == 0x10), tabled.Blocks.Single(b => b.Start == 0x30), tabled.Blocks.Single(b => b.Start == 0x60));
+        table.Statements[^1] = new IndirectJump(0x10, new Use(Flag, 64)) { Targets = [0x30] };
+        early.Predecessors.Insert(0, table);
+        table.Successors.Add(early);
+        var kept = early.Statements.OfType<Call>().First();
+        var done = MergeSplitting.Run(tabled, () => new[] { early, late }.Where(tabled.Blocks.Contains).Select(b => new MergeSplitting.Demand(b, null, b == early ? kept : null)), new ConservativeCallModel(facts.Abi.Convention), new SplitLabels());
+        var remaining = tabled.Blocks.SelectMany(b => b.Statements).OfType<Call>().Select(c => ((Const)c.Target).Value).ToArray();
+        check.True(done == 1 && tabled.Blocks.Contains(early) && early.Statements.OfType<Call>().Count() == 2 && remaining.Count(t => t == left) == 1 && remaining.Count(t => t == shared) == 2, "入边来自跳转表的合流不动，后面能拆的照样拆");
     }
 
     /// <summary>泛型虚方法的解析：结果从返回值来，或由运行时写进第三个实参所指的缓冲区。</summary>

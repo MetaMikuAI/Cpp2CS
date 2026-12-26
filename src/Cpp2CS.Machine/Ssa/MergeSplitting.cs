@@ -33,7 +33,6 @@ internal static class MergeSplitting
             if (demand.Last is { } last) CutAfter(function, demand.Merge, last, labels);
             SplitCriticalEdges(function, demand.Merge, labels);
             trace?.Invoke($"cut-{round}");
-            if (demand.Merge.Predecessors.Any(p => p.Statements.LastOrDefault() is not Jump jump || jump.Target != demand.Merge.Start)) break;
             if (demand.Groups is { } groups) JoinGroups(function, demand.Merge, groups, labels);
             Duplicate(function, demand.Merge, calls, labels);
             trace?.Invoke($"duplicate-{round}");
@@ -45,9 +44,20 @@ internal static class MergeSplitting
         return split;
     }
 
+    /// <summary>
+    /// 受保护的合流块，前驱要由同一个处理块保护：合流块是 try 的开头时拆成几份，它们的公共支配者在 try 外，建立区域时会把中间原本不受保护的调用并进 try。
+    /// </summary>
     private static bool Splittable(Block merge) => !merge.IsLandingPad && merge.Predecessors.Count >= 2
         && merge.Statements.Count <= MaxStatements && merge.Predecessors.Count * merge.Statements.Count <= MaxCopiedStatements
-        && merge.Predecessors.Distinct().Count() == merge.Predecessors.Count && !merge.Successors.Contains(merge) && merge.Predecessors.All(p => !p.IsLandingPad);
+        && merge.Predecessors.Distinct().Count() == merge.Predecessors.Count && !merge.Successors.Contains(merge) && merge.Predecessors.All(p => !p.IsLandingPad && Enters(p, merge) && (merge.Handler is null || p.Handler == merge.Handler));
+
+    /// <summary>前驱这条边切得开：跳转、两个去向不同的条件分支，或者经落空进入。跳转表的去向要核对，不在中间加块。</summary>
+    private static bool Enters(Block from, Block merge) => from.Statements.LastOrDefault() switch
+    {
+        Jump jump => jump.Target == merge.Start,
+        Branch branch => branch.Target != branch.Fallthrough,
+        var last => !Terminates(last) && from.NormalSuccessors.ToArray() is [var only] && only == merge,
+    };
 
     private static void Clean(MachineFunction function)
     {
