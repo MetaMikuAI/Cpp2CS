@@ -196,18 +196,19 @@ public sealed partial class TypeOracle
     private const string ByName = "程序集与token";
 
     /// <summary>
-    /// 第二层：给剩下的候选排次序，只排序不排除。依次看寄存器里的 MethodInfo、内容、换类型、形参贴合、虚槽，每一步只比还并列的；
+    /// 第二层：给剩下的候选排次序，只排序不排除。依次看寄存器里的 MethodInfo、内容、换类型、虚槽、形参贴合，每一步只比还并列的；
     /// 最后还并列的，是纯别名就挑读得懂的名字，否则按（程序集名，token，实例键）取第一个。
-    /// 选中的对其余每个候选都有一条证据时算证据定下，全体互为纯别名时算纯别名，其余封顶。依据只记真正分出先后的那几步。
+    /// 选中的对其余每个候选都有一条证据、又没有候选反过来胜过它时算证据定下，全体互为纯别名时算纯别名，其余封顶。依据只记真正分出先后的那几步。
     /// </summary>
-    private (FoldCandidate[] Ordered, string Tier, string Rule) OrderLayer2(FoldCandidate[] candidates)
+    /// <param name="fallback">候选全都过不了访问权限或派发方式，没有排除才留下：选哪个都封顶。</param>
+    private (FoldCandidate[] Ordered, string Tier, string Rule) OrderLayer2(FoldCandidate[] candidates, bool fallback)
     {
         FoldCandidate[] stable = [.. candidates.Order(Comparer<FoldCandidate>.Create(CompareStable))];
         var front = Undominated(stable);
         // 同宽的整数与 IntPtr、指针互转比包成结构体直接；没有互转的候选时不比这个。
         var converts = stable.Any(c => c.Conversion == Conversion.Native);
         FoldCandidate[] ranked = [.. stable.OrderByDescending(c => c.Indicated).ThenByDescending(c => c.Content).ThenByDescending(c => c.Contents.Explained)
-            .ThenBy(c => converts ? c.Conversion : Conversion.None).ThenByDescending(front.Contains)];
+            .ThenBy(c => converts ? c.Conversion : Conversion.None).ThenByDescending(c => c.Overridden).ThenByDescending(front.Contains)];
         var tied = ranked;
         var steps = new List<string>(4);
         void Keep(string rule, Func<FoldCandidate, bool> ahead)
@@ -221,18 +222,30 @@ public sealed partial class TypeOracle
         Keep("内容", c => c.Content == tied[0].Content);
         Keep("内容", c => c.Contents.Explained == tied[0].Contents.Explained);
         if (converts) Keep("换类型", c => c.Conversion == tied[0].Conversion);
-        Keep("形参贴合", front.Contains);
         Keep("同槽", c => c.Overridden);
+        Keep("形参贴合", front.Contains);
 
-        var lead = tied[0];
-        bool Beaten(FoldCandidate other) => IsStrictlyTighter(lead.Instance, other.Instance) || lead.Content == 2 && other.Content < 2 || lead.Overridden && !other.Overridden;
         var tier = FoldTier.Ambiguous;
-        if (tied.All(c => c is { Content: not 0, Unsettled: false }) && (tied.Length == 1 || ArePureAliases(tied)) && ranked.All(c => tied.Contains(c) || Beaten(c)))
-            tier = tied.Length == ranked.Length ? FoldTier.Alias : FoldTier.Settled;
-        if (tier != FoldTier.Ambiguous) Keep("别名写法", c => Spelling(c.Instance.Method) == tied.Min(o => Spelling(o.Instance.Method)));
+        if (!fallback && tied.All(c => c is { Content: not 0, Unsettled: false }) && (tied.Length == 1 || ArePureAliases(tied)))
+        {
+            var spelling = tied.Min(c => Spelling(c.Instance.Method));
+            var lead = tied.First(c => Spelling(c.Instance.Method) == spelling);
+            if (ranked.All(c => tied.Contains(c) || Proves(lead, c) && !Proves(c, lead)))
+            {
+                tier = tied.Length == ranked.Length ? FoldTier.Alias : FoldTier.Settled;
+                Keep("别名写法", c => Spelling(c.Instance.Method) == spelling);
+            }
+        }
         if (tied.Length > 1) steps.Add(ByName);
         return ([.. tied, .. ranked.Where(c => !tied.Contains(c))], tier, string.Join('>', steps));
     }
+
+    /// <summary>
+    /// 有证据说明调用的是前一个而不是后一个：内容原样是它的类型，它是正在重写的虚槽的上层实现，或者两个同名而它的形参更贴合。
+    /// 折叠的几个方法机器码相同，实参放得进更窄的形参不说明调的是它；只有源码写的是同一个名字，才是编译器在重载、声明类型之间选了更窄的。
+    /// </summary>
+    private bool Proves(FoldCandidate one, FoldCandidate other) => one.Content == 2 && other.Content < 2 || one.Overridden && !other.Overridden
+        || one.Instance.Method.Name == other.Instance.Method.Name && IsStrictlyTighter(one.Instance, other.Instance);
 
     /// <summary>没有别的候选比它更贴合的那些。</summary>
     private HashSet<FoldCandidate> Undominated(FoldCandidate[] candidates)

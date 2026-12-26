@@ -263,8 +263,8 @@ public sealed partial class TypeOracle
             }
         }
 
-        // 只剩一个但内容是别的类型，或类初始化的依据不足：按它写出，仍算不唯一。
-        if (ordered is [{ Content: not 0, Unsettled: false }])
+        // 只剩一个但内容是别的类型，类初始化的依据不足，或者自己也过不了访问权限、派发方式：按它写出，仍算不唯一。
+        if (layer1Fallbacks.Count == 0 && ordered is [{ Content: not 0, Unsettled: false }])
             return new CallBinding(ordered[0].Instance, singleEvidence ?? "调用现场与入口候选一致")
             {
                 SurvivingCandidates = [ordered[0].Instance],
@@ -276,7 +276,7 @@ public sealed partial class TypeOracle
 
         if (ordered.Length > 0)
         {
-            var (ranked, tier, layer2Rule) = OrderLayer2(ordered);
+            var (ranked, tier, layer2Rule) = OrderLayer2(ordered, layer1Fallbacks.Count > 0);
             return new CallBinding(null, tier == FoldTier.Alias ? "折叠候选为纯别名（行为等价）" : "多个托管方法共用入口，调用现场未能区分")
             {
                 SurvivingCandidates = ranked.Select(c => c.Instance).ToArray(),

@@ -35,7 +35,8 @@ public sealed record MethodAnalysis(MethodRef Method, ulong Entry, MachineSignat
 
     /// <summary>
     /// 按下降时看到的去向改选构造：每处的去向是同一种结构体，它的构造恰好有一个也说得通、机器签名又相同。每个调用点只改选一次。
-    /// 改选之后不再有矛盾，就是各处去向都原样合它的类型，算证据定下；仍有矛盾照旧留洞。
+    /// 改选之后不再有矛盾，就是各处去向都原样合它的类型，算证据定下；仍有矛盾照旧留洞。原来的次序里已经用过别的证据，
+    /// 或者候选是保底留下的，去向就只是互相矛盾的几条之一，照改选的写出而封顶。
     /// </summary>
     internal MethodAnalysis? Reselect(IManagedAbi abi)
     {
@@ -46,7 +47,12 @@ public sealed record MethodAnalysis(MethodRef Method, ulong Entry, MachineSignat
                 || uses.Any(w => !TypeRefs.SameInstantiation(w, uses.First()))
                 || candidates.Where(c => c.Method is { Name: ".ctor", IsStatic: false } && TypeRefs.SameInstantiation(c.DeclaringType, uses.First())).ToArray() is not [var fit]
                 || abi.Machine(current, out _) is not { } before || abi.Machine(fit, out _) is not { } after || !CallShapes.SameShape(before, after)) return null;
-            chosen.Add(uses.Key, binding with { Method = fit, FoldedAmbiguous = false, Tier = FoldTier.Settled, Reason = FoldTier.SettledNote, Layer2Rule = ByDestination, SurvivingIndices = null });
+            var disputed = binding.Layer1Fallbacks is not null || binding.Tier == FoldTier.Settled || binding.Layer2Rule?.Split('>').Any(rule => rule is "MethodInfo" or "内容" or "同槽") == true;
+            chosen.Add(uses.Key, binding with
+            {
+                Method = fit, FoldedAmbiguous = disputed, Tier = disputed ? FoldTier.Ambiguous : FoldTier.Settled, Reason = disputed ? FoldTier.AmbiguousNote : FoldTier.SettledNote,
+                Layer2Rule = ByDestination, SurvivingIndices = null,
+            });
         }
         if (chosen.Count == 0) return null;
         var function = Function.Copy(call => chosen.TryGetValue(call.Site, out var binding) ? call with { Resolved = binding.Method } : call);

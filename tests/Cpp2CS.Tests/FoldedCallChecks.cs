@@ -1054,6 +1054,16 @@ internal static class FoldedCallChecks
         check.True(fbBinding.Method is null && fbBinding.SurvivingCandidates?.Count == 2
             && fbRes.Layer1Fallbacks is not null && fbRes.Layer1Fallbacks.Contains("访问权限"),
             "全部候选都不可访问时访问权限保底生效而不排光候选");
+        // 5) 同名而形参更贴合本来算证据；自己也不可访问、只因别的都不可访问才留下的，不算。
+        CallBinding Overloads(MethodAttributes access, uint token)
+        {
+            var wide = f.AddMethod(baseType, "Overload", access | MethodAttributes.Static, f.Void, token, f.Param("p", new DefinitionRef(baseType, [])));
+            var narrow = f.AddMethod(baseType, "Overload", access | MethodAttributes.Static, f.Void, token + 1, f.Param("p", new DefinitionRef(derived, [])));
+            AnalyzeFolded(f, entry, [wide, narrow], caller, [MakeCall(0x10, argDerived), new Return(0x14)], out var binding, out _);
+            return binding with { SurvivingCandidates = binding.SurvivingCandidates is [var first, ..] && first.Method == narrow ? binding.SurvivingCandidates : null };
+        }
+        check.True(Overloads(MethodAttributes.Public, 0x06000021) is { Tier: "证据定下", SurvivingCandidates: not null }, "可以访问的两个重载，形参更贴合的算证据定下");
+        check.True(Overloads(MethodAttributes.Private, 0x06000023) is { Tier: "封顶", SurvivingCandidates: not null }, "反例：靠访问权限保底留下的一律封顶");
     }
 
     private static void DispatchAndFallback(Assertions check)
@@ -1123,6 +1133,15 @@ internal static class FoldedCallChecks
         check.True(dispFb.Method is null && dispFb.SurvivingCandidates?.Count == 2
             && dispFbRes.Layer1Fallbacks is not null && dispFbRes.Layer1Fallbacks.Contains("派发方式"),
             "全部候选均会被派发规则排空时保底生效");
+        // 5) 同名而接收者更窄的，派发方式保底时也不算证据。
+        var midType = f.AddType("A.dll", "OpenMid", TypeAttributes.Public | TypeAttributes.BeforeFieldInit);
+        midType.BaseType = new DefinitionRef(openType, []);
+        var hiding = f.AddMethod(midType, virt.Name, MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.NewSlot, f.Void, 0x06000011, 0, 2, []);
+        midType.VTable = [MethodRef.Open(virt), MethodRef.Open(virt2), MethodRef.Open(hiding)];
+        var midCaller = f.AddMethod(sealedType, "CallMid", MethodAttributes.Public, f.Void, 0x06000012, f.Param("x", new DefinitionRef(midType, [])));
+        AnalyzeFolded(f, entry, [virt, hiding], midCaller, [MakeCall(paramOpen), new Return(0x14)], out var midFb, out var midFbShapes);
+        check.True(midFb is { Tier: "封顶", SurvivingCandidates: [{ Method: var lead }, _] } && lead == hiding && midFb.At(0x10, entry, midFbShapes.EntryCandidates).Layer1Fallbacks is ["派发方式"],
+            "反例：靠派发方式保底留下的一律封顶");
     }
 
     private static void ReturnFlowThroughPhi(Assertions check)
@@ -1253,7 +1272,7 @@ internal static class FoldedCallChecks
         var caller = f.AddMethod(baseType, "Caller", shared, f.Void, 0x06000001,
             f.Param("x", new DefinitionRef(midType, [])));
 
-        // 1) 形参贴合：Z.dll 的窄形参 (ParamMid) 比 A.dll 的宽形参 (ParamBase) 贴合，算证据定下。
+        // 1) 形参贴合：Z.dll 的窄形参 (ParamMid) 比 A.dll 的宽形参 (ParamBase) 贴合，排在前面；两个同名时才算证据。
         var wide = f.AddMethod(baseType, "Wide", shared, f.Void, 0x06000002, f.Param("p", new DefinitionRef(baseType, [])));
         var narrow = f.AddMethod(midType, "Narrow", shared, f.Void, 0x06000003, f.Param("p", new DefinitionRef(midType, [])));
         var call1 = new Call(0x10, CallKind.Direct, Expr.C(entry, 64))
@@ -1265,9 +1284,14 @@ internal static class FoldedCallChecks
             [new Block(0) { End = 0x20, Statements = [call1, new Return(0x14)] }], call1, out _, out var tightOracle, out var tightShapes);
         var tightFinal = tightOracle.ResolveWithFoldedTieBreak(call1);
         var tightRes = tightFinal.At(0x10, entry, tightShapes.Of(call1).EntryCandidates);
-        check.True(tightFinal.Method?.Method == narrow && !tightFinal.FoldedAmbiguous
-            && tightFinal.Tier == "证据定下" && tightRes.Tier == "证据定下" && tightRes.Layer2Rule == "形参贴合",
-            "形参比其余候选都贴合时按证据定下");
+        check.True(tightFinal.Method?.Method == narrow && tightFinal.FoldedAmbiguous
+            && tightFinal.Tier == "封顶" && tightRes.Tier == "封顶" && tightRes.Layer2Rule == "形参贴合",
+            "反例：形参更贴合而不同名，只用来排次序");
+        var sameName = f.AddMethod(midType, wide.Name, shared, f.Void, 0x06000005, f.Param("p", new DefinitionRef(midType, [])));
+        AnalyzeFoldedBlocks(f, entry, [wide, sameName], caller,
+            [new Block(0) { End = 0x20, Statements = [call1, new Return(0x14)] }], call1, out _, out var namedOracle, out _);
+        check.True(namedOracle.ResolveWithFoldedTieBreak(call1) is { Method.Method: var named, FoldedAmbiguous: false, Tier: "证据定下", Layer2Rule: "形参贴合" } && named == sameName,
+            "同名而形参比其余候选都贴合时按证据定下");
         // 1b) 反例：再多一个同样贴合的候选，形参只能淘汰宽的那个，剩下两个仍靠次序。
         var twin = f.AddMethod(otherClass, "Twin", shared, f.Void, 0x06000004, f.Param("p", new DefinitionRef(midType, [])));
         AnalyzeFoldedBlocks(f, entry, [wide, twin, narrow], caller,
@@ -1290,10 +1314,16 @@ internal static class FoldedCallChecks
             [new Block(0) { End = 0x20, Statements = [call1, new Return(0x14)] }], call1, out _, out var opOracle, out _);
         check.True(opOracle.ResolveWithFoldedTieBreak(call1) is { Method.Method: var spelled, Tier: "纯别名", Layer2Rule: "别名写法" } && spelled == op,
             "同一行为的几个名字里优先写成运算符");
-        AnalyzeFoldedBlocks(f, entry, [wide, aliasB, aliasA], caller,
-            [new Block(0) { End = 0x20, Statements = [call1, new Return(0x14)] }], call1, out _, out var restOracle, out _);
-        check.True(restOracle.ResolveWithFoldedTieBreak(call1) is { Method.Method: var ofRest, FoldedAmbiguous: false, Tier: "证据定下" } && ofRest == aliasA,
+        var wideAlias = f.AddMethod(baseType, aliasA.Name, shared, f.Void, 0x06000019, f.Param("p", new DefinitionRef(baseType, [])));
+        CallBinding Rest(MethodDef beaten)
+        {
+            AnalyzeFoldedBlocks(f, entry, [beaten, aliasB, aliasA], caller,
+                [new Block(0) { End = 0x20, Statements = [call1, new Return(0x14)] }], call1, out _, out var restOracle, out _);
+            return restOracle.ResolveWithFoldedTieBreak(call1);
+        }
+        check.True(Rest(wideAlias) is { Method.Method: var ofRest, FoldedAmbiguous: false, Tier: "证据定下" } && ofRest == aliasA,
             "别名之外的候选都有证据淘汰时不封顶，把握按证据算");
+        check.True(Rest(wide) is { Method.Method: var ofOther, FoldedAmbiguous: true, Tier: "封顶" } && ofOther == aliasA, "反例：别名之外的候选只是不如它贴合，不同名");
 
         // 2b) 纯别名反例：ref/out/in 修饰不同或泛型方法实参不同，均不得视为纯别名（保持封顶）。
         var isReadOnlyType = new TypeDef
@@ -1377,6 +1407,12 @@ internal static class FoldedCallChecks
         check.True(Upper(closing, opened, closed) is { Method.Method: var upper, FoldedAmbiguous: false, Tier: "证据定下", Layer2Rule: "同槽" } && upper == closed,
             "重写里直接调用同一个虚槽的上层实现算证据定下");
         check.True(Upper(plain, opened, closed) is not { FoldedAmbiguous: false, Method: not null }, "反例：调用方不是重写时没有同槽可比");
+        var leaving = f.AddMethod(midType, "OnLeave", overriding | MethodAttributes.NewSlot, f.Void, 0x06000037, 0, 6, []);
+        check.True(Upper(closing, leaving, closed) is { Method.Method: var kept, FoldedAmbiguous: false, Tier: "证据定下", Layer2Rule: "同槽" } && kept == closed,
+            "本类另一个方法的声明类型更窄，仍取重写的上层实现");
+        var hiding = f.AddMethod(midType, closed.Name, MethodAttributes.Public, f.Void, 0x06000038);
+        check.True(Upper(closing, hiding, closed) is { Method.Method: var disputed, FoldedAmbiguous: true, Tier: "封顶" } && disputed == closed,
+            "反例：同名而更贴合的也在候选里，两条证据互相矛盾，封顶");
 
         // 5) 一个方法两处折叠：一处纯别名 + 一处封顶 -> 整个方法封顶；两处均为纯别名 -> 整个方法不封顶。
         const ulong eAlias = 0x4f00;
