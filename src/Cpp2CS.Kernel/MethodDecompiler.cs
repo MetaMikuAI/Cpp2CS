@@ -452,7 +452,7 @@ public sealed class MethodDecompiler
         trace?.Machine("normalize", function);
         var successors = new NativeSuccessors(function);
         var splits = PathSplitting.Run(function, f => ValueModel.Build(f, environment),
-            v => new TypeOracle(types, facts, method, environment.Shape, v), lifter.Calls, lifter.Machine.Convention.StackPointer, successors.Labels, f => rewriter.RecognizeSplitTypeChecks(f, idioms.Passes), trace);
+            v => new TypeOracle(types, facts, method, environment.Shape, v), lifter.Calls, successors.Labels, f => rewriter.RecognizeSplitTypeChecks(f, idioms.Passes), trace);
         trace?.Machine("split", function);
         if (successors.CheckSplit(function) is { } mismatch)
             return RecoveryDiagnostics.Fail(mismatch.Address, mismatch.Reason, rule: "ControlFlow");

@@ -22,18 +22,14 @@ internal static class IdiomPipeline
     private static readonly Rule[] Table =
     [
         new("metadata", Metadata),
-        new("interface.flatten", s => SharedInterfaceTails.FlattenSharedLookups(s.function, c => c.Op is null && s.owner.HelperOf(c)?.Kind == HelperKind.InterfaceLookup)),
-        new("interface.tails", s => SharedInterfaceTails.Run(s.function, c => c.Op is null && s.owner.HelperOf(c)?.Kind == HelperKind.InterfaceLookup, s.Fresh)),
-        new("indirect.tails", s => MergedIndirectTails.Run(s.function)),
+        new("merges.split", s => s.SplitMergedPaths()),
         new("interface.dispatch", s => s.InterfaceDispatch()),
-        new("interface.invokes", s => SharedInterfaceTails.SplitInvokes(s.function, e => s.defs.Expand(e), s.facts.RuntimeLayout)),
         new("extern.calls", s => s.ExternCalls()),
         Do("calls", s => s.Calls()),
         new("invoker", s => s.InvokerCalls()),
         new("shared.values", s => s.SharedValues()),
         new("stack.boxing", s => s.StackBoxing()),
         new("lazy.metadata", LazyMetadata),
-        Do("operands", s => s.RefreshOperands()),
         new("thread.statics", s => s.ThreadStaticBlocks()),
         new("memory.constant", s => ConstantMemoryNormalizer.Run(s.function, s.Fresh, s.selfResultBuffer)),
         new("loops.copies", s => CopyLoops.Run(s.function, s.Fresh)),
@@ -57,7 +53,6 @@ internal static class IdiomPipeline
         new("exception.stack", s => ExceptionStackValues.Run(s.function) | ExceptionStackValues.SelectedSlots(s.function, s.owner.CallEffects, s.Fresh)),
         Do("readonly.data", s => s.ReadOnlyData()),
         new("phi.address-loads", s => AddressPhiLoads.Run(s.function, s.Fresh, s.facts.RuntimeLayout, s.ReceiverTypes())),
-        new("allocations.merged", s => MergedAllocationNormalizer.Run(s.function)),
         new("select.address-loads", s => SelectedAddressLoads.Run(s.function, s.ReceiverTypes())),
         new("division.constant", s => ConstantDivisionNormalizer.Run(s.function)),
     ];
@@ -162,6 +157,11 @@ internal static class IdiomPipeline
         if (state.lazyValues.Count == 0) return false;
         state.ReplaceLazy();
         state.lazyValues.Clear();
+        state.Cleanup();
+        // 类刚换成符号，用它的操作跟着有了类型；后面的规则在这一轮就要用。
+        foreach (var block in state.function.Blocks)
+            for (var i = 0; i < block.Statements.Count; i++)
+                if (block.Statements[i] is Call call) block.Statements[i] = state.Typed(call);
         return true;
     }
 

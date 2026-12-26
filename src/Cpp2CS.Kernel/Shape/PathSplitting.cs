@@ -14,116 +14,19 @@ using Storage = Cpp2CS.Ir.Storage;
 /// 通用路径拆分：clang 把不同路径上的同构访问合并为“φ 出的地址 + 一次访问”。合流块中某条语句在需要单一实体的位置
 /// （读写地址的根、调用目标、调用经指针访问的实参）使用本块的 φ，而 φ 的来源是不同的实体（不同对象或字段的地址、
 /// 不同的局部地址、不同的元数据实体）时，把合流块复制回各入边，使每条路径上的访问各自指向一个实体。
-/// 这是恢复层唯一修改控制流图的步骤：进入合流块的关键边先切开，合流块连同终结语句复制到每个前驱，
-/// φ 在各副本中取对应来源，副本中重复的定义经 <see cref="SsaRepair"/> 恢复为 SSA。
+/// 这里只判断哪些块需要拆，复制由 <see cref="MergeSplitting"/> 完成。
 /// </summary>
 internal static class PathSplitting
 {
-    private const ulong SyntheticBase = 0xffff_fff0_0000_0000;
-    /// <summary>每轮只拆一个合流块；switch 的各分支共用一条装箱或调用尾部时，每层合流各要一轮。</summary>
-    private const int Rounds = 32;
-
-    private const int MaxStatements = 96;
-    /// <summary>复制的语句总量上限；分支很多的 switch 汇到短合流块也在此内。</summary>
-    private const int MaxCopiedStatements = 16 * MaxStatements;
-
-    public static int Run(MachineFunction function, Func<MachineFunction, ValueModel> evaluate, Func<ValueModel, TypeOracle> typing, ICallModel calls, Storage stackPointer,
-        SplitLabels labels, Func<MachineFunction, bool>? recognize = null, EdgeTrace? trace = null)
-    {
-        var split = 0;
-        for (var round = 0; round < Rounds; round++)
+    public static int Run(MachineFunction function, Func<MachineFunction, ValueModel> evaluate, Func<ValueModel, TypeOracle> typing, ICallModel calls,
+        SplitLabels labels, Func<MachineFunction, bool>? recognize = null, EdgeTrace? trace = null) =>
+        MergeSplitting.Run(function, () =>
         {
             var model = evaluate(function);
             var oracle = typing(model);
             oracle.MergedAddresses = false;
-            var merge = Demands(model, oracle).FirstOrDefault(b => b.Handler is null && !b.IsLandingPad && b.Predecessors.Count >= 2
-                && b.Statements.Count <= MaxStatements && b.Predecessors.Count * b.Statements.Count <= MaxCopiedStatements && b.Predecessors.Distinct().Count() == b.Predecessors.Count && !b.Successors.Contains(b)
-                && b.Predecessors.All(p => !p.IsLandingPad));
-            if (merge is null) break;
-            SplitCriticalEdges(function, merge, labels);
-            trace?.Machine($"cut-{round}", function);
-            if (!Duplicate(function, merge, calls, stackPointer, labels)) break;
-            trace?.Machine($"duplicate-{round}", function);
-            split++;
-            var errors = Machine.Ssa.Lowering.Cleanup(function);
-            if (errors.Count > 0) throw new InvalidOperationException($"路径拆分后 SSA 不成立：{errors[0]}");
-            trace?.Machine($"cleanup-{round}", function);
-            // 分开合流之后才完整的运行时惯用法。
-            if (recognize?.Invoke(function) == true)
-            {
-                errors = Machine.Ssa.Lowering.Cleanup(function);
-                if (errors.Count > 0) throw new InvalidOperationException($"路径拆分后 SSA 不成立：{errors[0]}");
-            }
-        }
-        return split;
-    }
-
-    /// <summary>把合流块连同终结语句复制到每个前驱。前驱都以跳转进入合流块。</summary>
-    private static bool Duplicate(MachineFunction function, Block merge, ICallModel calls, Storage stackPointer, SplitLabels labels)
-    {
-        var predecessors = merge.Predecessors.ToArray();
-        if (predecessors.Any(p => p.Statements.LastOrDefault() is not Ir.Jump jump || jump.Target != merge.Start)) return false;
-        var phis = merge.Statements.OfType<Phi>().ToArray();
-        var body = merge.Statements.Where(s => s is not Phi).ToArray();
-        var successors = merge.Successors.ToArray();
-        var exitSources = successors.Select(s => (s, s.Predecessors.IndexOf(merge))).ToArray();
-        var repaired = new HashSet<Variable>(phis.Select(p => p.Target));
-        var versions = function.Blocks.SelectMany(b => b.Statements).SelectMany(Defined).GroupBy(v => v.Storage).ToDictionary(g => g.Key, g => g.Max(v => v.Version) + 1);
-        foreach (var statement in body)
-            if (statement is Define define) repaired.Add(define.Target);
-            else if (statement is Call call) repaired.UnionWith(call.Defines.Where(d => d is not null));
-            else if (statement is OrderedAccess { Defined: { } defined }) repaired.Add(defined);
-        for (var j = 0; j < predecessors.Length; j++)
-        {
-            var from = predecessors[j];
-            labels.CopyExit(from.Start, merge.Start);
-            from.Statements.RemoveAt(from.Statements.Count - 1);
-            foreach (var phi in phis)
-                from.Statements.Add(new Define(phi.Address, phi.Target, phi.Sources[j] is { } source ? new Use(source, phi.Target.Width) : new Unknown("φ 来源缺失", phi.Target.Width, UnknownKind.Undefined)));
-            foreach (var statement in body)
-            {
-                // 每条路径各有自己的语句：帧模型和改写器都按语句的身份记位置。
-                if (statement is not Call call) { from.Statements.Add(statement with { }); continue; }
-                var fresh = call.Defines.Select(d => d is null ? null! : d with { Version = versions[d.Storage]++ }).ToArray();
-                var copy = call.Duplicate() with { Defines = fresh };
-                from.Statements.Add(copy);
-                for (var r = 0; r < fresh.Length; r++)
-                    if (call.Defines[r] is { } original)
-                        from.Statements.Insert(from.Statements.Count, new Define(call.Address, original, new Use(fresh[r], original.Width)));
-            }
-            // 调用之后的复制定义必须位于终结语句之前。
-            MoveTerminatorLast(from);
-            MachineFunction.RemoveEdge(from, merge);
-            foreach (var (successor, index) in exitSources)
-            {
-                MachineFunction.AddEdge(from, successor);
-                for (var i = 0; i < successor.Statements.Count && successor.Statements[i] is Phi phi; i++)
-                    successor.Statements[i] = phi with { Sources = [.. phi.Sources, phi.Sources[index]] };
-            }
-        }
-        foreach (var successor in successors) MachineFunction.RemoveEdge(merge, successor);
-        function.Renumber();
-        SsaRepair.Run(function, repaired, calls, stackPointer);
-        return true;
-    }
-
-    private static void MoveTerminatorLast(Block block)
-    {
-        var index = block.Statements.ToList().FindLastIndex(s => s is Ir.Jump or Ir.Branch or IndirectJump or Return or Trap or Call { Kind: CallKind.Tail or CallKind.TailIndirect });
-        if (index < 0 || index == block.Statements.Count - 1) return;
-        var terminator = block.Statements[index];
-        block.Statements.RemoveAt(index);
-        block.Statements.Add(terminator);
-    }
-
-    private static IEnumerable<Variable> Defined(Stmt statement) => statement switch
-    {
-        Phi p => [p.Target],
-        Define d => [d.Target],
-        Call c => c.Defines.OfType<Variable>(),
-        OrderedAccess { Defined: { } def } => [def],
-        _ => [],
-    };
+            return Demands(model, oracle).Select(block => new MergeSplitting.Demand(block));
+        }, calls, labels, recognize is null ? null : () => recognize(function), trace is null ? null : name => trace.Machine(name, function));
 
     /// <summary>需要拆分的合流块。</summary>
     private static IEnumerable<Block> Demands(ValueModel model, TypeOracle oracle)
@@ -381,62 +284,5 @@ internal static class PathSplitting
             LocalSym local => (local.Space, local.Offset + offset),
             _ => null,
         };
-    }
-
-    /// <summary>拆分后原块可能被删除，存活块数不能当作下一个编号。副本保留原生入口供出边核对。</summary>
-    internal sealed class SplitLabels
-    {
-        private ulong next = SyntheticBase;
-        private readonly Dictionary<ulong, ulong> origins = [];
-
-        // 复制后入口仍是前驱，终结语句来自被复制的合流块。
-        private readonly Dictionary<ulong, ulong> exits = [];
-        public ulong Exit(ulong label) => exits.GetValueOrDefault(label, label);
-        public void CopyExit(ulong destination, ulong source) => exits[destination] = Exit(source);
-
-        public ulong Origin(ulong label) => origins.GetValueOrDefault(label, label);
-
-        public ulong Allocate(MachineFunction function, ulong target)
-        {
-            while (function.Blocks.Any(b => b.Start == next)) next++;
-            var label = next++;
-            origins.Add(label, Origin(target));
-            return label;
-        }
-    }
-
-    /// <summary>以条件分支进入合流块的边插入只含跳转的块，使每个前驱都无条件进入合流块。</summary>
-    private static void SplitCriticalEdges(MachineFunction function, Block merge, SplitLabels labels)
-    {
-        for (var j = 0; j < merge.Predecessors.Count; j++)
-        {
-            var from = merge.Predecessors[j];
-            // 机器块可通过隐式落空边进入后继；复制前把它写成显式跳转。
-            if (from.NormalSuccessors.ToArray() is [var only] && only == merge
-                && from.Statements.LastOrDefault() is not (Ir.Jump or Ir.Branch or IndirectJump or Return or Trap or Call { Kind: CallKind.Tail or CallKind.TailIndirect }))
-            {
-                from.Statements.Add(new Ir.Jump(from.End, merge.Start));
-                if (from.Handler is null) continue;
-            }
-            // 从 try 内进入合流块的边也要切开：复制的语句不属于 try，不能并入前驱。
-            var last = from.Statements.LastOrDefault();
-            if (!(last is Ir.Branch { Target: var target, Fallthrough: var fallthrough } && target != fallthrough || last is Ir.Jump && from.Handler is not null)) continue;
-            var address = labels.Allocate(function, merge.Start);
-            var middle = new Block(address) { End = address };
-            middle.Statements.Add(new Ir.Jump(address, merge.Start));
-            var k = from.Successors.IndexOf(merge);
-            from.Successors[k] = middle;
-            middle.Predecessors.Add(from);
-            middle.Successors.Add(merge);
-            merge.Predecessors[j] = middle;
-            from.Statements[^1] = last switch
-            {
-                Ir.Branch branch => branch.Target == merge.Start ? branch with { Target = address } : branch with { Fallthrough = address },
-                Ir.Jump jump => jump with { Target = address },
-                _ => last!,
-            };
-            function.Blocks.Add(middle);
-        }
-        function.Renumber();
     }
 }

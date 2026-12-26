@@ -292,7 +292,7 @@ internal static class ControlFlowChecks
         var function = new MachineFunction { Entry = 0, Range = new(0, 0x70, CodeRegion.Managed, default), Blocks = [entry, left, right, merge] };
         function.Renumber();
         var count = PathSplitting.Run(function, f => ValueModel.Build(f, new SplitEnvironment()), values => new TypeOracle(types, facts, new MethodRef(method, [], []), c => new(c, [], null), values),
-            new ConservativeCallModel(convention), convention.StackPointer, new PathSplitting.SplitLabels());
+            new ConservativeCallModel(convention), new SplitLabels());
         var statements = function.Blocks.SelectMany(b => b.Statements).ToArray();
         check.True(count == 1 && statements.OfType<Call>().Count() == 2, "合流块拆成两份，每条路径各有一次调用");
         check.Equal(statements.Length, statements.Distinct<Stmt>(ReferenceEqualityComparer.Instance).Count(), "拆开之后每条语句只在函数里出现一次");
@@ -386,8 +386,7 @@ internal static class ControlFlowChecks
             fn => ValueModel.Build(fn, new SplitEnvironment()),
             values => new TypeOracle(modelTypes, facts, caller, c => new(c, [], null), values),
             new ConservativeCallModel(convention),
-            convention.StackPointer,
-            new PathSplitting.SplitLabels(),
+            new SplitLabels(),
             fn =>
             {
                 if (redirected) return false;

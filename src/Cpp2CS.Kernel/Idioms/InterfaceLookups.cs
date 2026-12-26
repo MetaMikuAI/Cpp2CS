@@ -95,10 +95,9 @@ internal static class InterfaceLookups
             && phi.Sources.All(source => state.defs.Pure(new Use(source, source.Width)) is Const || Chosen(source, seen));
     }
 
-    /// <summary>跳过查找之前的扫描；不成立时给出原因。unsettled 不为 null 表示这一轮折过别的，还没有清理。</summary>
-    private static string? Skip(IdiomState state, Block lookup, Call call, Expr receiver, Expr iface, Variable result, int slot, Dominators dominators, ref Unsettled? unsettled)
+    /// <summary>查找之前没有效果的块，以及以“这一项就是要找的接口”为条件的块和它命中的一侧。</summary>
+    internal static (HashSet<Block> Silent, Dictionary<Block, Block> Hits) Before(IdiomState state, Block lookup, Expr receiver, Expr iface)
     {
-        // 不走命中的边时一定到达查找的块：从查找往回收集没有效果的块，再去掉另有出口的。扫描的开头可以在做完别的事的块里。
         var hits = new Dictionary<Block, Block>();
         var scan = new HashSet<Block>();
         for (var pending = new Stack<Block>(lookup.Predecessors); pending.TryPop(out var block);)
@@ -109,6 +108,14 @@ internal static class InterfaceLookups
             scan.Add(block);
             foreach (var previous in block.Predecessors) pending.Push(previous);
         }
+        return (scan, hits);
+    }
+
+    /// <summary>跳过查找之前的扫描；不成立时给出原因。unsettled 不为 null 表示这一轮折过别的，还没有清理。</summary>
+    private static string? Skip(IdiomState state, Block lookup, Call call, Expr receiver, Expr iface, Variable result, int slot, Dominators dominators, ref Unsettled? unsettled)
+    {
+        // 不走命中的边时一定到达查找的块：从查找往回收集没有效果的块，再去掉另有出口的。扫描的开头可以在做完别的事的块里。
+        var (scan, hits) = Before(state, lookup, receiver, iface);
         if (hits.Count == 0) return "查找之前没有扫描接收者的接口表";
         bool Arrives(Block block) => block.NormalSuccessors.All(n => n == lookup || scan.Contains(n) || hits.GetValueOrDefault(block) == n);
         while (scan.RemoveWhere(b => !Arrives(b)) > 0) { }

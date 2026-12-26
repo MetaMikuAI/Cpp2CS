@@ -1,11 +1,10 @@
-using Cpp2CS.Recovery.Shape;
 
 namespace Cpp2CS.Recovery.Control;
 
 /// <summary>拆分前的正常后继。机器边以块为身份，下降后只能用标签寻址。</summary>
 internal sealed class NativeSuccessors(MachineFunction function)
 {
-    internal PathSplitting.SplitLabels Labels { get; } = new();
+    internal SplitLabels Labels { get; } = new();
     private readonly Dictionary<ulong, ulong[]> nativeTargets = !function.Blocks.Any(b => b.Handler is not null) ? []
         : function.Blocks.GroupBy(b => b.Start).ToDictionary(g => g.Key, g => g.SelectMany(Targets).ToArray());
 

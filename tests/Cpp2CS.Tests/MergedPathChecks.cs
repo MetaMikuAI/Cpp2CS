@@ -52,6 +52,125 @@ internal static class MergedPathChecks
         Receivers(check, fixture);
         PointerResults(check, facts, fixture);
         ResolvedIntoBuffer(check, fixture);
+        SharedLookups(check, facts);
+        SharedConstruction(check, facts);
+        SplitShape(check, facts);
+    }
+
+    /// <summary>几次接口查找共用慢路径、命中计算和间接调用：分开之后各是一次分派，参数、槽号和接收者都是自己那条路径的。</summary>
+    private static void SharedLookups(Assertions check, ProgramFacts guard)
+    {
+        const ulong lookup = 0x9000, slow = 0x90, hit = 0xa0, merge = 0xb0;
+        var facts = new ProgramFacts(guard.Base with { Helpers = new HelperDirectory(new Dictionary<ulong, RuntimeHelper> { [lookup] = new(lookup, HelperKind.InterfaceLookup, null, "test", 1) }) });
+        var (layout, registers) = (facts.RuntimeLayout, facts.Abi.Convention.IntegerArguments);
+        var iface = new DefinitionRef(new TypeDef
+        {
+            Index = 912, Assembly = "Tests.dll", Namespace = "Tests", Name = "IShared", Token = 0,
+            Attributes = TypeAttributes.Public | TypeAttributes.Interface | TypeAttributes.Abstract, IsValueType = false, IsEnum = false,
+        }, []);
+        // 每条路径：读类和接口表，逐项扫描，命中与没命中都走到共用的块。
+        (Call[] Calls, IReadOnlyList<string> Errors) Folded(Variable[] receivers, ulong[] slots, Variable[] arguments)
+        {
+            Variable T(int path, int n) => new(Storage.Temp(100 + 20 * path + n), 1);
+            var parts = new List<(ulong, Stmt[])> { (0, [new Branch(0, new Compare(Cond.Eq, new Use(Flag, 64), Expr.C(0, 64)), 0x10, 0x50)]) };
+            foreach (var path in new[] { 0, 1 })
+            {
+                var at = 0x10 + 0x40UL * (ulong)path;
+                var entry = new Binary(BinOp.Add, new Use(T(path, 2), 64), new Binary(BinOp.Shl, new Use(T(path, 3), 64), Expr.C(4, 64), 64), 64);
+                parts.Add((at, [new Define(at, T(path, 0), Word(new Use(receivers[path], 64))), new Define(at, T(path, 1), new Ir.Convert(ConvKind.ZeroExtend, new Load(Add(new Use(T(path, 0), 64), 0x12a), 16), 64)),
+                    new Define(at, T(path, 2), Word(Add(new Use(T(path, 0), 64), layout.ClassInterfaceOffsets))), new Branch(at, new Compare(Cond.Eq, new Use(T(path, 1), 64), Expr.C(0, 64)), slow, at + 0x10)]));
+                parts.Add((at + 0x10, [new Phi(at + 0x10, T(path, 3), [new(Storage.Temp(99), 0), T(path, 4)]), new Define(at + 0x10, T(path, 5), entry),
+                    new Branch(at + 0x18, new Compare(Cond.Eq, Word(new Use(T(path, 5), 64)), new Symbol(SymbolKind.Class, iface)), at + 0x30, at + 0x20)]));
+                parts.Add((at + 0x20, [new Define(at + 0x20, T(path, 4), Add(new Use(T(path, 3), 64), 1)), new Branch(at + 0x28, new Compare(Cond.Ult, new Use(T(path, 4), 64), new Use(T(path, 1), 64)), at + 0x10, slow)]));
+                parts.Add((at + 0x30, [new Define(at + 0x30, T(path, 6), new Binary(BinOp.Add, new Load(Add(new Use(T(path, 5), 64), 8), 32), Expr.C(slots[path], 32), 32)), new Jump(at + 0x38, hit)]));
+            }
+            Variable M(int n) => new(Storage.Temp(200 + n), 1);
+            Variable[] PerPath(Func<int, Variable> of) => [of(0), of(0), of(1), of(1)];
+            var numbers = new[] { 0, 1 }.Select(path => M(20 + path)).ToArray();
+            parts[0] = (0, [.. numbers.Select((n, path) => (Stmt)new Define(0, n, Expr.C(slots[path], 32))), .. parts[0].Item2]);
+            var data = new Variable(registers[0], 21);
+            parts.Add((slow, [new Phi(slow, M(0), PerPath(p => receivers[p])), new Phi(slow, M(1), PerPath(p => numbers[p])), new Phi(slow, M(2), PerPath(p => arguments[p])),
+                new Call(slow, CallKind.Direct, Expr.C(lookup, 64)) { Arguments = [new Use(M(0), 64), new Symbol(SymbolKind.Class, iface), new Use(M(1), 32)], Sources = [.. registers.Take(3)], Results = [data.Storage], Defines = [data] }, new Jump(slow + 8, merge)]));
+            parts.Add((hit, [new Phi(hit, M(3), receivers), new Phi(hit, M(4), [T(0, 0), T(1, 0)]), new Phi(hit, M(5), [T(0, 6), T(1, 6)]), new Phi(hit, M(6), arguments),
+                new Define(hit, M(7), Add(new Binary(BinOp.Add, new Use(M(4), 64), new Binary(BinOp.Shl, new Ir.Convert(ConvKind.SignExtend, new Use(M(5), 32), 64), Expr.C(4, 64), 64), 64), layout.VtableMethodPointer(0))), new Jump(hit + 8, merge)]));
+            var result = new Variable(registers[0], 41);
+            parts.Add((merge, [new Phi(merge, M(8), [M(0), M(3)]), new Phi(merge, M(9), [data, M(7)]), new Phi(merge, M(10), [M(2), M(6)]),
+                new Call(merge, CallKind.Indirect, Word(new Use(M(9), 64))) { Arguments = [new Use(M(8), 64), new Use(M(10), 64), Word(Add(new Use(M(9), 64), layout.VirtualInvokeDataMethod))], Sources = [.. registers.Take(3)], Results = [result.Storage], Defines = [result] },
+                new Return(merge + 8) { Value = new Use(result, 64) }]));
+            var function = Graph([.. parts]);
+            var done = new IdiomRewriter(facts).Run(function);
+            return ([.. function.Blocks.SelectMany(b => b.Statements).OfType<Call>()], done.Errors);
+        }
+        (Expr Receiver, int Slot, Expr Argument)[] Dispatches(Call[] calls) => [.. calls.Where(c => c.Op is { Kind: OpKind.CallInterface }).Select(c => (c.Arguments[0], ((ValueTuple<object?, int>)c.Op!.Operand!).Item2, c.Arguments[1]))];
+        void Apart(string name, Variable[] receivers, ulong[] slots, Variable[] arguments)
+        {
+            var (calls, errors) = Folded(receivers, slots, arguments);
+            var expected = new[] { 0, 1 }.Select(p => ((Expr)new Use(receivers[p], 64), (int)slots[p], (Expr)new Use(arguments[p], 64)));
+            check.True(errors.Count == 0 && Dispatches(calls).ToHashSet().SetEquals(expected) && calls.All(c => c.Op is not null), $"共用慢路径的两次查找各成一次分派：{name}");
+        }
+        var (first, second) = (new Variable(Storage.Gpr(20), 0), new Variable(Storage.Gpr(21), 0));
+        Apart("槽号不同", [Object, Object], [1, 4], [first, first]);
+        Apart("接收者不同", [Object, Other], [2, 2], [first, first]);
+        Apart("只有别的实参不同", [Object, Object], [3, 3], [first, second]);
+        var same = Folded([Object, Object], [3, 3], [first, first]);
+        check.True(same.Errors.Count == 0 && Dispatches(same.Calls) is { Length: 2 } both && both.Distinct().Count() == 1, "两次扫描互不相干、其余全同：按扫描分开");
+    }
+
+    /// <summary>几处新建的对象共用一次构造：分开之后各自构造；已经构造完才合流的不拆。</summary>
+    private static void SharedConstruction(Assertions check, ProgramFacts facts)
+    {
+        const ulong constructor = 0x5000, other = 0x6000;
+        var (left, right, merged, argument) = (new Variable(Storage.Gpr(0), 1), new Variable(Storage.Gpr(0), 2), new Variable(Storage.Gpr(0), 3), new Variable(Storage.Gpr(1), 0));
+        Call Allocate(ulong at, Variable into, string type) => new(at, CallKind.Direct, Expr.C(0, 64)) { Op = new(OpKind.NewObject, Value(type)), Arguments = [new Symbol(SymbolKind.Class, Value(type))], Results = [into.Storage], Defines = [into] };
+        Call Use(ulong at, ulong target, Variable subject) => new(at, CallKind.Direct, Expr.C(target, 64)) { Sources = [Storage.Gpr(0), Storage.Gpr(1)], Arguments = [new Use(subject, 64), new Use(argument, 64)] };
+        (bool Split, MachineFunction Function) Merged(string second, Stmt[] before, Stmt[] after)
+        {
+            var function = Graph((0, [new Branch(0, new Compare(Cond.Ne, new Use(argument, 64), Expr.C(0, 64)), 0x10, 0x20)]),
+                (0x10, [Allocate(0x10, left, "Node"), .. before, new Jump(0x18, 0x30)]), (0x20, [Allocate(0x20, right, second), .. before.Select(s => s is Call c ? c with { Arguments = [new Use(right, 64), .. c.Arguments.Skip(1)] } : s), new Jump(0x28, 0x30)]),
+                (0x30, [new Phi(0x30, merged, [left, right]), .. after]), (0x40, [new Return(0x40)]));
+            var split = new IdiomState(new IdiomRewriter(facts), function).SplitMergedPaths();
+            check.Equal(0, SsaCheck.Verify(function, Dominators.Compute(function)).Count, "拆分之后每个变量仍然先定义后使用");
+            return (split, function);
+        }
+        int Count(MachineFunction function, ulong target) => function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Count(c => c.Target is Const at && at.Value == target);
+        foreach (var second in new[] { "Node", "Leaf" })
+        {
+            var apart = Merged(second, [], [Use(0x30, constructor, merged), new Return(0x34)]);
+            check.True(apart.Split && Count(apart.Function, constructor) == 2, $"两条路径各分配一个对象（{second}），共用的构造分到各自的路径");
+        }
+        var shared = Merged("Node", [], [Use(0x30, constructor, merged), Use(0x34, other, argument), new Jump(0x38, 0x40)]);
+        check.True(shared.Split && Count(shared.Function, constructor) == 2 && Count(shared.Function, other) == 1, "构造之后的调用只留一份");
+        check.True(!Merged("Node", [Use(0x14, constructor, left)], [Use(0x30, other, merged), new Return(0x34)]).Split, "反例：对象已经各自构造完才合流");
+        check.True(!Merged("Node", [], [new Return(0x34) { Value = new Use(merged, 64) }]).Split, "反例：合流之后没有构造");
+        // 先选类、再分配、再构造：两个类的构造函数折叠在一个入口，选定类之后都要分开。
+        var (node, leaf) = (Value("Node"), Value("Leaf"));
+        MachineFunction Chosen(DefinitionRef second)
+        {
+            var (one, two, klass) = (new Variable(Storage.Gpr(2), 1), new Variable(Storage.Gpr(2), 2), new Variable(Storage.Gpr(2), 3));
+            var function = Graph((0, [new Branch(0, new Compare(Cond.Ne, new Use(argument, 64), Expr.C(0, 64)), 0x10, 0x20)]),
+                (0x10, [new Define(0x10, one, new Symbol(SymbolKind.Class, node)), new Jump(0x18, 0x30)]), (0x20, [new Define(0x20, two, new Symbol(SymbolKind.Class, second)), new Jump(0x28, 0x30)]),
+                (0x30, [new Phi(0x30, klass, [one, two]), new Call(0x30, CallKind.Direct, Expr.C(0, 64)) { Op = new(OpKind.NewObject, null), Arguments = [new Use(klass, 64)], Results = [merged.Storage], Defines = [merged] }, Use(0x34, constructor, merged), new Return(0x38)]));
+            new IdiomState(new IdiomRewriter(facts), function).SplitMergedPaths();
+            return function;
+        }
+        check.True(Count(Chosen(leaf), constructor) == 2, "先合流了类再分配：分配与构造一起分开");
+        check.True(Count(Chosen(node), constructor) == 1, "反例：两条路径选的是同一个类");
+    }
+
+    /// <summary>引擎：同组的入边共用一份副本。</summary>
+    private static void SplitShape(Assertions check, ProgramFacts facts)
+    {
+        var picked = new Variable(Storage.Gpr(3), 9);
+        MachineFunction Three() => Graph((0, [new Branch(0, new Use(Flag, 1), 0x10, 0x20)]), (0x10, [new Jump(0x10, 0x40)]), (0x20, [new Branch(0x20, new Use(Flag, 1), 0x30, 0x40)]), (0x30, [new Jump(0x30, 0x40)]),
+            (0x40, [new Phi(0x40, picked, [Object, Other, Object]), new Call(0x44, CallKind.Direct, Expr.C(0x5000, 64)) { Arguments = [new Use(picked, 64)], Sources = [Storage.Gpr(0)] }, new Return(0x48)]));
+        int Copies(int[]? groups)
+        {
+            var function = Three();
+            var merge = function.Blocks[^1];
+            MergeSplitting.Run(function, () => function.Blocks.Contains(merge) ? [new(merge, groups)] : [], new ConservativeCallModel(facts.Abi.Convention), new SplitLabels());
+            return function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Count();
+        }
+        check.True(Copies(null) == 3 && Copies([0, 1, 0]) == 2, "取值相同的入边归为一组时共用一份副本，不分组时每条入边一份");
     }
 
     /// <summary>泛型虚方法的解析：结果从返回值来，或由运行时写进第三个实参所指的缓冲区。</summary>
@@ -170,7 +289,7 @@ internal static class MergedPathChecks
                     new Return(0x38) { Value = new Use(data, 64) }]));
             var fixture = RuleCheckModel.Build(false);
             return PathSplitting.Run(function, f => ValueModel.Build(f, new Arguments()), values => new TypeOracle(fixture.Types, facts, new(fixture.Callers["Store"], [], []), c => new(c, [], null), values),
-                new ConservativeCallModel(facts.Abi.Convention), facts.Abi.Convention.StackPointer, new PathSplitting.SplitLabels());
+                new ConservativeCallModel(facts.Abi.Convention), new SplitLabels());
         }
         check.True(Separated(InterfaceLookups.ChosenSlot) == 1, "槽号待定的查找所在的合流块按路径分开");
         check.True(Separated(0) == 0, "反例：槽号已定的不为它拆分");

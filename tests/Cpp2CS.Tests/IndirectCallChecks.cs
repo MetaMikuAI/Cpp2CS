@@ -78,7 +78,6 @@ internal static class IndirectCallChecks
         ClassCheckRefinement(check);
         SyntheticCastRefinement(check);
         CastInsideTry(check);
-        SharedLookupFlatten(check);
         SealedVtableDispatch(check);
         ExchangeReference(check);
         UnboxGuardSymmetricAndSingleArg(check);
@@ -414,48 +413,6 @@ internal static class IndirectCallChecks
             check.True(hoistLeft.Statements.OfType<Define>().Single().Value is Binary { Left: Use { Variable: var hoistUsed } } && hoistUsed == (marked ? cast : obj)
                 && hoistBlock.Statements.OfType<Branch>().Single().Condition is Compare { Left: Use { Variable: var branchUsed } } && branchUsed == obj,
                 marked ? "提到判空分支之前的 isinst 只细化判空之后的后继块" : "判空分支之前的原生 isinst 不替换原对象");
-        }
-    }
-
-    private static void SharedLookupFlatten(Assertions check)
-    {
-        var dummyType = new TypeDef { Index = 904, Assembly = "Tests.dll", Namespace = "Tests", Name = "Contract", Token = 0, Attributes = TypeAttributes.Public, IsValueType = false, IsEnum = false };
-        foreach (var multiSlot in new[] { true, false })
-        {
-            var receiver = new Use(new Variable(Storage.Gpr(0), 0), 64);
-            var c1 = new Variable(Storage.Gpr(1), 1);
-            var c2 = new Variable(Storage.Gpr(2), 1);
-            var slotInner = new Variable(Storage.Gpr(3), 1);
-            var slotSlow = new Variable(Storage.Gpr(4), 1);
-            var head = new Block(0) { End = 4 };
-            var left = new Block(4) { End = 0x10, Statements = [new Define(4, c1, Expr.C(multiSlot ? 1UL : 1UL, 64)), new Jump(0xc, 0x20)] };
-            var right = new Block(0x10) { End = 0x20, Statements = [new Define(0x10, c2, Expr.C(multiSlot ? 2UL : 1UL, 64)), new Jump(0x18, 0x20)] };
-            var inner = new Block(0x20) { End = 0x30, Statements = [new Phi(0x20, slotInner, [c1, c2]), new Jump(0x28, 0x30)] };
-            var slow = new Block(0x30) { End = 0x40 };
-            var lookup = new Call(0x34, CallKind.Direct, Expr.C(0x9000, 64))
-            {
-                Arguments = [receiver, new Symbol(SymbolKind.Class, new DefinitionRef(dummyType, [])), new Use(slotSlow, 64)],
-                Sources = [Storage.Gpr(0), Storage.Gpr(1), Storage.Gpr(2)], Results = [Storage.Gpr(0)], Defines = [new Variable(Storage.Gpr(0), 1)],
-            };
-            slow.Statements.Add(new Phi(0x30, slotSlow, [slotInner]));
-            slow.Statements.Add(lookup);
-            slow.Statements.Add(new Return(0x3c));
-            head.Statements.Add(new Branch(0, Expr.C(1, 1), left.Start, right.Start));
-            MachineFunction.AddEdge(head, left);
-            MachineFunction.AddEdge(head, right);
-            MachineFunction.AddEdge(left, inner);
-            MachineFunction.AddEdge(right, inner);
-            MachineFunction.AddEdge(inner, slow);
-            var function = new MachineFunction { Entry = 0, Range = new(0, 0x40, CodeRegion.Managed, default), Blocks = [head, left, right, inner, slow] };
-            function.Renumber();
-            var changed = SharedInterfaceTails.FlattenSharedLookups(function, c => ReferenceEquals(c, lookup));
-            check.Equal(multiSlot, changed, $"多槽位共享接口查找展开合流块（multiSlot={multiSlot}）");
-            if (multiSlot)
-                check.True(!function.Blocks.Contains(inner) && slow.Predecessors.Count == 2
-                    && slow.Statements.OfType<Phi>().Single().Sources.SequenceEqual([c1, c2]),
-                    "展开后慢路径直接按各入边取值并保留调用");
-            else
-                check.True(function.Blocks.Contains(inner) && inner.Predecessors.Count == 2, "单槽位接口查找不展开合流块");
         }
     }
 

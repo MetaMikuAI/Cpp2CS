@@ -123,7 +123,6 @@ internal static class ContractChecks
         FrameReachChecks.Run(check);
         CallOperandChecks.Run(check);
         OutgoingSlotChecks.Run(check);
-        MergedAllocationChecks.Run(check);
         AssemblyReachChecks.Run(check);
         FrameEscapeChecks.Run(check);
         ExceptionTopChecks.Run(check);

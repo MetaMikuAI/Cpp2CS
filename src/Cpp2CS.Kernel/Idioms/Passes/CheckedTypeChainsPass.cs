@@ -20,7 +20,7 @@ internal static class CheckedTypeChainsPass
                 var klass = StripConversionsPass.StripConversions(state.RawDefinition(StripConversionsPass.StripConversions(depth.Left)) ?? depth.Left);
                 var objectClass = klass is Load { Address: Binary { Left: var basis } } ? basis : objectDepth.Left;
                 var hierarchy = new Load(Fold.Simplify(new Binary(BinOp.Add, objectDepth.Left, Expr.C((ulong)state.facts.RuntimeLayout.ClassTypeHierarchy, 64), 64)), 64);
-                foreach (var (block, statement) in Cpp2CS.Idioms.AllocationPairing.Following(head, index))
+                foreach (var (block, statement) in StraightLine.Following(head, index, StraightLinePolicy.Allocation))
                 {
                     if (statement is Define or Nop)
                         continue;

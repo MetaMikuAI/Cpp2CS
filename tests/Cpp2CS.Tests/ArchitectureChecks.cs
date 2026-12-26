@@ -53,8 +53,6 @@ internal static class ArchitectureChecks
         TailCallIdentities(checks, facts, types);
         PackedFieldAlignment(checks, facts, types);
         MethodPointers(checks, facts, types);
-        SharedInterfacePartitions(checks);
-        SharedInterfaceContinuations(checks);
         LowHalfArithmetic(checks);
         InvokerArguments(checks, facts, types);
         DispatchedInvokers(checks, facts, types);
@@ -412,7 +410,7 @@ internal static class ArchitectureChecks
             MachineFunction.AddEdge(left, merge);
             MachineFunction.AddEdge(right, merge);
             var function = new MachineFunction { Entry = 0, Range = new(0, 20, CodeRegion.Managed, default), Blocks = [head, left, right, merge] };
-            check.True(tail ? MergedIndirectTails.Run(function) : Cpp2CS.Machine.Ssa.TailDuplication.Run(function, b => b == merge),
+            check.Equal(1, MergeSplitting.Run(function, () => function.Blocks.Contains(merge) ? [new(merge)] : [], new ConservativeCallModel(facts.Abi.Convention), new SplitLabels()),
                 "共享调用尾部可拆回两条入边");
             var copies = function.Blocks.SelectMany(b => b.Statements).OfType<Call>().ToArray();
             check.True(copies.Length == 2 && copies.Select(c => c.Site).Distinct().Count() == 2,
@@ -818,147 +816,6 @@ internal static class ArchitectureChecks
             var forwarded = FrameForwarding.Run(function, effects);
             // 栈地址没有传给调用时，未解析的调用也看不到私有槽。
             check.Equal(variant != "escaped", forwarded, $"私有向量保存跨调用 {variant}");
-        }
-    }
-
-    private static void SharedInterfacePartitions(Assertions check)
-    {
-        foreach (var count in new[] { 2, 4 })
-        foreach (var consistent in new[] { true, false })
-        foreach (var withResult in new[] { true, false })
-        {
-            var version = 0;
-            Variable Fresh(int width = 64) => new(Storage.Gpr(20), ++version);
-            var receiver = new Use(new(Storage.Gpr(0), 0), 64);
-            var head = new Block(0);
-            var slow = new Block(1000) { End = 1008 };
-            var hit = new Block(1020) { End = 1028 };
-            var merge = new Block(1040) { End = 1048 };
-            var function = new MachineFunction { Entry = 0, Range = new(0, 1052, CodeRegion.Managed, default), Blocks = [head, slow, hit, merge] };
-            var slots = new List<Variable>();
-            var offsets = new List<Variable>();
-            for (var i = 0; i < count; i++)
-            {
-                var slot = Fresh(); slots.Add(slot);
-                var offset = Fresh(); offsets.Add(offset);
-                var branch = new Block((ulong)(4 + i * 12));
-                var left = new Block(branch.Start + 4) { Statements = [new Define(0, slot, Expr.C((ulong)i + 1, 64)), new Jump(0, slow.Start)] };
-                var right = new Block(branch.Start + 8) { Statements = [new Define(0, offset,
-                    new Ir.Convert(ConvKind.ZeroExtend, new Binary(BinOp.Add, new Use(new(Storage.Gpr(1), 0), 32), Expr.C((ulong)(consistent || i != count - 1 ? i + 1 : count + 1), 32), 32), 64)), new Jump(0, hit.Start)] };
-                branch.Statements.Add(new Branch(0, Expr.C(1, 1), left.Start, right.Start));
-                MachineFunction.AddEdge(head, branch);
-                MachineFunction.AddEdge(branch, left); MachineFunction.AddEdge(branch, right);
-                MachineFunction.AddEdge(left, slow); MachineFunction.AddEdge(right, hit);
-                function.Blocks.AddRange([branch, left, right]);
-            }
-            var slotPhi = Fresh();
-            var offsetPhi = Fresh();
-            var slowResult = Fresh();
-            var fastResult = Fresh();
-            var mergedResult = Fresh();
-            var lookup = new Call(1004, CallKind.Direct, Expr.C(2000, 64))
-                { Arguments = [receiver, Expr.C(3000, 64), new Use(slotPhi, 64)], Defines = [slowResult], Results = [Storage.Gpr(0)] };
-            slow.Statements = [new Phi(1000, slotPhi, slots.ToArray()), lookup, new Jump(1008, merge.Start)];
-            hit.Statements = [new Phi(1020, offsetPhi, offsets.ToArray()), new Define(1024, fastResult, new Use(offsetPhi, 64)), new Jump(1028, merge.Start)];
-            var callResult = Fresh();
-            var invocation = new Call(1044, withResult ? CallKind.Indirect : CallKind.TailIndirect, new Use(mergedResult, 64))
-                { Defines = withResult ? [callResult] : [], Results = withResult ? [Storage.Gpr(0)] : [] };
-            merge.Statements = [new Phi(1040, mergedResult, [slowResult, fastResult]), invocation];
-            MachineFunction.AddEdge(slow, merge); MachineFunction.AddEdge(hit, merge);
-            if (withResult)
-            {
-                var returned = Fresh();
-                var exit = new Block(1060) { End = 1064, Statements = [new Phi(1060, returned, [callResult]), new Return(1064) { Value = new Use(returned, 64) }] };
-                merge.Statements.Add(new Jump(1048, exit.Start));
-                MachineFunction.AddEdge(merge, exit);
-                function.Blocks.Add(exit);
-            }
-            function.Renumber();
-            var changed = SharedInterfaceTails.Run(function, c => ReferenceEquals(c, lookup), Fresh);
-            check.Equal(consistent, changed, "接口尾部逐一配对所有快慢路径槽位，缺少对应槽时拒绝拆分");
-            if (changed) check.Equal(count, function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Count(c => c.Kind is CallKind.Indirect or CallKind.TailIndirect),
-                "每个接口槽保留一个独立调用");
-            if (changed && withResult)
-            {
-                var results = function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Where(c => c.Kind == CallKind.Indirect).SelectMany(c => c.Defines).ToHashSet();
-                var exit = function.Blocks.Single(b => b.Start == 1060);
-                check.True(exit.Statements.OfType<Phi>().Single().Sources.All(results.Contains) && exit.Predecessors.Count == count,
-                    "各分支调用结果经新入边汇合，出口不引用被删除的调用结果");
-            }
-        }
-    }
-
-    /// <summary>查找尾部只复制到消费查找结果的调用；之后的语句保留一份，命中计算可以各占一块。</summary>
-    private static void SharedInterfaceContinuations(Assertions check)
-    {
-        foreach (var separateHits in new[] { false, true })
-        foreach (var consumed in new[] { true, false })
-        {
-            const int count = 2;
-            var version = 0;
-            Variable Fresh(int width = 64) => new(Storage.Gpr(20), ++version);
-            var receiver = new Use(new(Storage.Gpr(0), 0), 64);
-            var head = new Block(0);
-            var slow = new Block(1000) { End = 1008 };
-            var merge = new Block(1040) { End = 1048 };
-            var after = new Block(1080) { End = 1084 };
-            var function = new MachineFunction { Entry = 0, Range = new(0, 1100, CodeRegion.Managed, default), Blocks = [head, slow, merge, after] };
-            var shared = separateHits ? null : new Block(1020) { End = 1028 };
-            if (shared is not null) function.Blocks.Add(shared);
-            var slowResult = Fresh();
-            var mergedResult = Fresh();
-            var unrelated = Fresh();
-            // φ 来源与合流块前驱同序：各自的命中块先接入，再接入慢路径和合成的命中块。
-            var mergeSources = new List<Variable>();
-            var sharedSources = new List<Variable>();
-            for (var i = 0; i < count; i++)
-            {
-                var branch = new Block((ulong)(4 + i * 12));
-                var left = new Block(branch.Start + 4) { Statements = [new Jump(0, slow.Start)] };
-                var hitValue = Fresh();
-                var right = new Block(branch.Start + 8) { Statements = [new Define(0, hitValue, Expr.C((ulong)i + 16, 64)),
-                    new Jump(0, separateHits ? merge.Start : shared!.Start)] };
-                branch.Statements.Add(new Branch(0, Expr.C(1, 1), left.Start, right.Start));
-                MachineFunction.AddEdge(head, branch);
-                MachineFunction.AddEdge(branch, left); MachineFunction.AddEdge(branch, right);
-                MachineFunction.AddEdge(left, slow); MachineFunction.AddEdge(right, separateHits ? merge : shared!);
-                function.Blocks.AddRange([branch, left, right]);
-                if (separateHits) mergeSources.Add(hitValue); else sharedSources.Add(hitValue);
-            }
-            var lookup = new Call(1004, CallKind.Direct, Expr.C(2000, 64))
-                { Arguments = [receiver, Expr.C(3000, 64), Expr.C(1, 64)], Defines = [slowResult], Results = [Storage.Gpr(0)] };
-            slow.Statements = [lookup, new Jump(1008, merge.Start)];
-            MachineFunction.AddEdge(slow, merge);
-            mergeSources.Add(slowResult);
-            if (shared is not null)
-            {
-                var sharedPhi = Fresh();
-                var fastResult = Fresh();
-                shared.Statements = [new Phi(1020, sharedPhi, sharedSources.ToArray()), new Define(1024, fastResult, new Use(sharedPhi, 64)), new Jump(1028, merge.Start)];
-                MachineFunction.AddEdge(shared, merge);
-                mergeSources.Add(fastResult);
-            }
-            var callResult = Fresh();
-            var later = Fresh();
-            var returned = new Call(1064, CallKind.Direct, Expr.C(2100, 64)) { Arguments = [new Use(callResult, 64)], Defines = [later], Results = [Storage.Gpr(0)] };
-            // 调用之后的直接调用与分支都不属于查找尾部。
-            merge.Statements = [new Phi(1040, mergedResult, mergeSources.ToArray()), new Define(1042, unrelated, Expr.C(7, 64)),
-                new Call(1044, CallKind.Indirect, consumed ? new Use(mergedResult, 64) : new Use(unrelated, 64)) { Defines = [callResult], Results = [Storage.Gpr(0)] },
-                returned, new Jump(1048, after.Start)];
-            MachineFunction.AddEdge(merge, after);
-            after.Statements = [new Return(1084) { Value = new Use(later, 64) }];
-            function.Renumber();
-            var changed = SharedInterfaceTails.Run(function, c => ReferenceEquals(c, lookup), Fresh);
-            check.Equal(consumed, changed, $"接口尾部 hits={separateHits}：只有调用目标消费查找结果时才拆分");
-            if (!changed) continue;
-            var calls = function.Blocks.SelectMany(b => b.Statements).OfType<Call>().ToArray();
-            check.Equal(count, calls.Count(c => c.Kind == CallKind.Indirect), "每次查找保留一个独立调用");
-            check.Equal(count, calls.Count(c => c.Target is Const { Value: 2000 }), "每次查找保留一个独立慢路径");
-            check.Equal(1, calls.Count(c => c.Target is Const { Value: 2100 }), "调用之后的语句不复制");
-            var results = calls.Where(c => c.Kind == CallKind.Indirect).SelectMany(c => c.Defines).ToHashSet();
-            check.True(function.Blocks.SelectMany(b => b.Statements).OfType<Phi>().Any(p => p.Target == callResult && p.Sources.All(results.Contains)),
-                "调用结果在续接块入口按路径汇合，后续使用不改写");
-            check.True(SsaCheck.Verify(function, Dominators.Compute(function)).Count == 0, "拆分后 SSA 保持合法");
         }
     }
 
