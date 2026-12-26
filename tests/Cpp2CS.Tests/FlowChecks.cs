@@ -329,6 +329,35 @@ internal static class FlowChecks
         check.True(Copied(changed: false) is { JumpTables: 1, UnresolvedIndirectJumps: 0 } early
             && early.Blocks.SelectMany(b => b.Statements).OfType<IndirectJump>().Single().Targets.SequenceEqual([0x200UL, 0x204UL, 0x208UL]), "检查与查表各用一份更早的拷贝，每条路上都来自同一个值");
         check.True(Copied(changed: true) is { JumpTables: 0, UnresolvedIndirectJumps: 1 }, "反例：有一条路改过其中一份");
+        // 检查与查表各读一次同一处内存；两次读取在同一块里，或者读完之后还隔着一次分支。
+        MachineFunction Reread(Stmt between, bool split)
+        {
+            var (saved, slot) = (Storage.Gpr(19), new Read(Storage.Gpr(20), 64));
+            return new CfgBuilder(new StubMachine(new Dictionary<ulong, Stmt[]>
+            {
+                [0x180] = [new Assign(0x180, Storage.Gpr(22), new Load(slot, 32))],
+                [0x184] = [between],
+                [0x188] = split ? [new Assign(0x188, saved, new Load(slot, 32)), new Branch(0x188, new Compare(Cond.Eq, new Read(Storage.Gpr(23), 64), Expr.C(0, 64)), 0x204, 0x18c)] : [new Assign(0x188, saved, new Load(slot, 32))],
+                [0x18c] =
+                [
+                    new Assign(0x18c, flags, new Flags(FlagKind.Sub, new Read(Storage.Gpr(22), 32), Expr.C(2, 32), 32)),
+                    new Branch(0x18c, new TestFlags(new Read(flags, flags.Width), FlagCondition.Hi), 0x200, 0x190),
+                ],
+                [0x190] =
+                [
+                    new Assign(0x190, r1, new Load(new Binary(BinOp.Add, new Binary(BinOp.Shl, new Ir.Convert(ConvKind.ZeroExtend, new Read(saved, 32), 64), Expr.C(2, 64), 64), Expr.C(rvaTable, 64), 64), 32)),
+                    new IndirectJump(0x190, new Binary(BinOp.Add, new Ir.Convert(ConvKind.ZeroExtend, new Read(r1, 32), 64), Expr.C(baseAddress, 64), 64)),
+                ],
+                [0x200] = [new Return(0x200)], [0x204] = [new Return(0x204)], [0x208] = [new Return(0x208)],
+            }, image), new StubCodeMap(new CodeFunction(0x180, 0x300, CodeRegion.Managed, BoundaryEvidence.EhFrame))).Build(0x180);
+        }
+        foreach (var split in new[] { false, true })
+        {
+            check.True(Reread(new Nop(0x184, ""), split) is { JumpTables: 1 }, $"两次读取之间没有写入和调用，检查的就是查表用的下标（隔着分支：{split}）");
+            foreach (var between in new Stmt[] { new Store(0x184, new Read(Storage.Gpr(20), 64), new Read(Storage.Gpr(21), 32)), new Call(0x184, CallKind.Direct, Expr.C(0x900, 64)),
+                new OrderedAccess(0x184, new Read(Storage.Gpr(20), 64), 32, MemoryOrder.Release, new Read(Storage.Gpr(21), 32), null) })
+                check.True(Reread(between, split) is { JumpTables: 0 }, $"反例：两次读取之间有 {between.GetType().Name}（隔着分支：{split}）");
+        }
         // 另行证明的项数少算了表尾目标相同的几项。
         ImageDocument Repeated()
         {

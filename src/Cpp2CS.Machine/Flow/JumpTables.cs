@@ -8,13 +8,22 @@ using Storage = Cpp2CS.Ir.Storage;
 internal sealed class SymbolicState(CallingConvention convention)
 {
     private readonly Dictionary<Storage, Expr> values = new();
+    /// <summary>每种形式的内存读取是在第几次写入或调用之后求的；隔着写入或调用求过两次的为 -1，形式相同而值可以不同。</summary>
+    private readonly Dictionary<Load, int> loads = new();
 
     public int MemoryVersion { get; private set; }
-    public int FlagsMemoryVersion { get; private set; }
 
-    public Expr Eval(Expr expr) => Fold.Simplify(ExprMap.Map(expr, e => e is Read read && values.TryGetValue(read.Storage, out var value)
-        ? Fold.Convert(ConvKind.Truncate, value, read.Width)
-        : null));
+    public Expr Eval(Expr expr) => Fold.Simplify(ExprMap.Map(expr, e =>
+    {
+        if (e is Read read && values.TryGetValue(read.Storage, out var value)) return Fold.Convert(ConvKind.Truncate, value, read.Width);
+        if (e is not Load load) return null;
+        var loaded = load with { Address = Eval(load.Address) };
+        loads[loaded] = loads.TryGetValue(loaded, out var version) && version != MemoryVersion ? -1 : MemoryVersion;
+        return loaded;
+    }));
+
+    /// <summary>形式相同的两份就是同一个值：里面的内存读取都没有隔着写入或调用求过两次。</summary>
+    public bool Settled(Expr value) => ExprMap.Walk(value).All(e => e is not Load load || loads.GetValueOrDefault(load, -1) >= 0);
 
     public void Step(Stmt stmt)
     {
@@ -24,9 +33,12 @@ internal sealed class SymbolicState(CallingConvention convention)
                 var value = Eval(assign.Value);
                 if (assign.Target.Bank != Bank.Flags && value.Width < assign.Target.Width) value = Fold.Convert(ConvKind.ZeroExtend, value, assign.Target.Width);
                 values[assign.Target] = value;
-                if (assign.Target.Bank == Bank.Flags) FlagsMemoryVersion = MemoryVersion;
                 break;
             case Store:
+                MemoryVersion++;
+                break;
+            case OrderedAccess access:
+                if (access.Result is { } result) values[result] = new Unknown($"ordered {result}@{stmt.Address:x}", result.Width, UnknownKind.Undefined);
                 MemoryVersion++;
                 break;
             case Call:
@@ -144,7 +156,7 @@ internal static class JumpTables
         if (!hasLoad || blockMemoryClean)
         {
             foreach (var predecessor in block.Predecessors)
-                if (Bound(machine.Convention, entries, predecessor, block, root, hasLoad) is { } count) counts.Add(count);
+                if (Bound(machine.Convention, entries, predecessor, block, root) is { } count) counts.Add(count);
         }
         if (counts.Count == 0 && root is Binary { Op: BinOp.And, Right: Const { Value: < 256 } mask })
             counts.Add((int)mask.Value + 1);
@@ -193,18 +205,17 @@ internal static class JumpTables
     };
 
     /// <summary>前驱块以“index 超界则跳到别处”的分支结尾时，返回表项个数。检查与查表可以各用一份更早算好的拷贝。</summary>
-    private static int? Bound(CallingConvention convention, EntryConstants entries, Block predecessor, Block block, Expr index, bool hasLoad = false)
+    private static int? Bound(CallingConvention convention, EntryConstants entries, Block predecessor, Block block, Expr index)
     {
         if (predecessor.Statements.LastOrDefault() is not Branch branch) return null;
         var state = new SymbolicState(convention);
         foreach (var stmt in predecessor.Statements.Take(predecessor.Statements.Count - 1)) state.Step(stmt);
-        if (hasLoad && state.MemoryVersion != state.FlagsMemoryVersion) return null;
         if (state.Eval(branch.Condition) is not Compare { Right: Const limit } compare) return null;
         var takenToBlock = branch.Target == block.Start;
         var fallToBlock = branch.Fallthrough == block.Start;
         if (takenToBlock == fallToBlock) return null;
         var width = compare.Left.Width;
-        if (!entries.Same(predecessor, LowBits(state.Eval(index), width), LowBits(compare.Left, width))) return null;
+        if (!entries.Same(predecessor, state, LowBits(state.Eval(index), width), LowBits(compare.Left, width))) return null;
         var n = limit.Value;
         ulong? count = (compare.Cond, takenToBlock) switch
         {
@@ -236,21 +247,22 @@ internal sealed class EntryConstants(IMachine machine)
     /// 两个表达式在块入口处总是同一个值：沿全部前驱往回代入，每条路上都走得到形式相同的地方，绕回走过的状态不另提要求。
     /// 内存读取与调用留下的未知值不再往回代：隔着写入或另一轮循环，形式相同也不是同一个值。
     /// </summary>
-    public bool Same(Block start, Expr left, Expr right)
+    /// <param name="state">求出这两个表达式的块内执行；同一块里隔着写入或调用读过两次的内存也不是同一个值。</param>
+    public bool Same(Block start, SymbolicState state, Expr left, Expr right)
     {
         const int maxStates = 256;
         var visited = new HashSet<(Block, Expr, Expr)> { (start, left, right) };
-        var pending = new Stack<(Block Block, Expr Left, Expr Right)>(visited);
+        var pending = new Stack<(Block Block, SymbolicState State, Expr Left, Expr Right)>([(start, state, left, right)]);
         while (pending.TryPop(out var node))
         {
-            if (node.Left == node.Right) continue;
+            if (node.Left == node.Right && node.State.Settled(node.Left)) continue;
             if (node.Block.Predecessors.Count == 0 || visited.Count > maxStates
                 || ExprMap.Walk(node.Left).Concat(ExprMap.Walk(node.Right)).Any(e => e is Load or Unknown or Intrinsic)) return false;
             foreach (var predecessor in node.Block.Predecessors)
             {
                 var end = End(predecessor);
                 var next = (predecessor, JumpTables.LowBits(end.Eval(node.Left), node.Left.Width), JumpTables.LowBits(end.Eval(node.Right), node.Right.Width));
-                if (visited.Add(next)) pending.Push(next);
+                if (visited.Add(next)) pending.Push((predecessor, end, next.Item2, next.Item3));
             }
         }
         return true;
