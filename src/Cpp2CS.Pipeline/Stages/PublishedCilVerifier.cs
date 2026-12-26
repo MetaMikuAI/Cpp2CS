@@ -82,6 +82,8 @@ public static class PublishedCilVerifier
                             var offset = Convert.ToInt32(value);
                             offsets.Add(offset);
                             detail = $"IL_{offset:x4} {detail}";
+                            // 写只读字段和取它的地址报的是同一类错误，要分得开。
+                            if (error.Code == VerifierError.InitOnly && AddressOfStatic(pe, handle, offset)) detail += " ldsflda";
                         }
                         foreach (var argument in error.ErrorArguments ?? [])
                             if (argument.Name is "Found" or "Expected" or "Token") detail += $" {argument.Name}={argument.Value}";
@@ -100,6 +102,9 @@ public static class PublishedCilVerifier
         }
         return failures;
     }
+
+    private static bool AddressOfStatic(PEReader pe, MethodDefinitionHandle method, int offset) =>
+        pe.GetMethodBody(pe.GetMetadataReader().GetMethodDefinition(method).RelativeVirtualAddress).GetILContent()[offset] == (byte)ILOpCode.Ldsflda;
 
     private sealed class PublishedFiles(string directory, IReadOnlyDictionary<string, string> images) : IResolver, IDisposable
     {

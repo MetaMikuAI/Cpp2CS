@@ -277,7 +277,7 @@ internal static class ReadonlyAccessChecks
     }
 
     private static void Published(Assertions check, Fixture fixture, string name,
-        IReadOnlyList<(MethodDef Method, string Label)> positive, IReadOnlyList<(MethodDef Method, string Label, string Marker)> negative)
+        IReadOnlyList<(MethodDef Method, string Label)> positive, IReadOnlyList<(MethodDef Method, string Label, string Marker)> negative, (MethodDef Method, string Marker)? without = null)
     {
         var directory = Path.Combine(Path.GetTempPath(), "cpp2cs-readonly-" + Guid.NewGuid().ToString("N"));
         try
@@ -293,7 +293,7 @@ internal static class ReadonlyAccessChecks
             foreach (var (method, label, marker) in negative)
             {
                 var failed = PublishedCilVerifier.Check(directory, images, [Token(method)]);
-                check.True(failed.Count == 1 && failed.Values.Single().Detail.Contains(marker),
+                check.True(failed.Count == 1 && failed.Values.Single().Detail.Contains(marker) && !(without is var (excluded, mark) && excluded == method && failed.Values.Single().Detail.Contains(mark)),
                     $"{name} 反例{label}被 ILVerify 拒绝（{marker}）" + (failed.Count == 1 ? $"：{failed.Values.Single().Detail}" : $"：失败数 {failed.Count}"));
             }
         }
@@ -350,6 +350,20 @@ internal static class ReadonlyAccessChecks
         Published(check, fixture, "只读字段",
             [(fixture.PairCtorDirect, "所属类型构造函数直接写 this")],
             [(fixture.PairCtorLocal, "构造函数写局部副本", "InitOnly"), (fixture.CallerWriteExternal, "外部类型写只读字段", "FieldAccess")]);
+
+        // 写只读静态字段与取它的地址，ILVerify 报的是同一类错误，说明里要分得开。
+        var shared = new Mono.Cecil.FieldDefinition("shared", Mono.Cecil.FieldAttributes.Public | Mono.Cecil.FieldAttributes.Static | Mono.Cecil.FieldAttributes.InitOnly, fixture.Skeleton.Method(fixture.CallerAccessValue).ReturnType);
+        fixture.Skeleton.Method(fixture.WorkerOther).DeclaringType.Fields.Add(shared);
+        Raw(fixture.CallerCallPublic, Instruction.Create(OpCodes.Ldsflda, shared), Instruction.Create(OpCodes.Pop));
+        Raw(fixture.CallerProvenCall, Instruction.Create(OpCodes.Ldc_I4_1), Instruction.Create(OpCodes.Stsfld, shared));
+        Published(check, fixture, "只读静态字段", [], [(fixture.CallerCallPublic, "取地址", "InitOnly ldsflda"), (fixture.CallerProvenCall, "写入", "InitOnly")], (fixture.CallerProvenCall, "ldsflda"));
+
+        void Raw(MethodDef method, params Instruction[] instructions)
+        {
+            var definition = fixture.Skeleton.Method(method);
+            definition.Body = new(definition);
+            foreach (var instruction in instructions.Append(Instruction.Create(OpCodes.Ret))) definition.Body.Instructions.Add(instruction);
+        }
     }
 
     private static void SolverInverse(Assertions check)

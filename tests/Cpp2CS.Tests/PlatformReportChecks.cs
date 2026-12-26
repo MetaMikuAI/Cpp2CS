@@ -58,6 +58,12 @@ internal static class PlatformReportChecks
         check.Equal("I-ACC", illegal.Main, "几类 ILVerify 错误按固定次序取主因，不按出现次序");
         check.True(illegal.All.SetEquals(["I-ACC", "I-STK"]), "其余类别保留在全部代号里");
         check.Equal("I-OTH", RecoveryReasons.Of(true, [], null, "校验器异常").Main, "没有类别的不合法");
+        string? Listed(string kinds) => RecoveryReasons.Listed(RecoveryReasons.Of(true, [], null, $"ILVerify {kinds}").All);
+        check.Equal("I-ADR", RecoveryReasons.Of(true, [], null, "ILVerify IL_0006 InitOnly ldsflda").Main, "取只读静态字段的地址另有代号");
+        check.Equal("I-INIT", RecoveryReasons.Of(true, [], null, "ILVerify IL_0006 InitOnly；IL_0010 InitOnly ldsflda").Main, "写只读字段照旧");
+        check.Equal("取只读静态字段的地址", Listed("IL_0006 InitOnly ldsflda；IL_0010 UnmanagedPointer"), "原版也过不了的两类单列");
+        check.Equal("指针类", Listed("IL_0006 UnmanagedPointer；IL_0010 ReturnPtrToStack"), "指针类单列");
+        check.True(Listed("IL_0006 InitOnly") is null && Listed("IL_0006 InitOnly ldsflda；IL_0010 FieldAccess") is null, "反例：写只读字段、另有别的毛病的不单列");
         check.Equal("V-CAT", RecoveryReasons.Of(false, ["值 拼接段 x 作为 int", "内存 写入位置 &frame-10"], null, "内存 写入位置 &frame-10").Main, "有洞时取第一个独立洞");
         check.Equal("E-PTR", RecoveryReasons.Of(false, [], "指针偏移 类型或位宽不符", null).Main, "没有洞时取写出失败的原因");
         check.Equal("E-OTH", RecoveryReasons.Of(false, [], "从未见过的原因", null).Main, "认不出的写出失败不算未归类");

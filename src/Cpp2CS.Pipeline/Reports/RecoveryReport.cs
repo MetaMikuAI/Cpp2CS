@@ -77,6 +77,21 @@ internal static class RecoveryReport
         return report;
     }
 
+    /// <summary>各级别的方法数与字节（按入口去重，一个入口取它的第一个方法），不合法的再按主因分，并单列原版也过不了的。</summary>
+    internal static string Grades(IReadOnlyList<(ulong Entry, string Grade, string? Reason)> methods, IReadOnlyDictionary<ulong, long> bytes)
+    {
+        var report = new StringBuilder();
+        var entries = methods.DistinctBy(m => m.Entry).ToArray();
+        string Size(IEnumerable<ulong> rows) => rows.ToArray() is var found ? $"{found.Length} 个入口 / {found.Sum(e => bytes[e])} 字节" : "";
+        report.AppendLine($"级别：{string.Join("；", entries.GroupBy(m => m.Grade).OrderBy(g => g.Key, StringComparer.Ordinal).Select(g => $"{g.Key} {Size(g.Select(m => m.Entry))}"))}");
+        var illegal = entries.Where(m => m.Grade == "illegal").Select(m => (m.Entry, Codes: RecoveryReasons.Of(true, [], null, m.Reason))).ToArray();
+        foreach (var group in illegal.GroupBy(m => m.Codes.Main).OrderByDescending(g => g.Sum(m => bytes[m.Entry])).ThenBy(g => g.Key, StringComparer.Ordinal))
+            report.AppendLine($"  {Size(group.Select(m => m.Entry))}  {group.Key} {RecoveryReasons.Names[group.Key]}");
+        report.AppendLine($"不合法里单列的（原版程序集也过不了同一个 ILVerify，不算恢复率的提升）：{string.Join("；", illegal.Select(m => (m.Entry, Listed: RecoveryReasons.Listed(m.Codes.All)))
+            .Where(m => m.Listed is not null).GroupBy(m => m.Listed!).OrderBy(g => g.Key, StringComparer.Ordinal).Select(g => $"只有{g.Key} {Size(g.Select(m => m.Entry))}").DefaultIfEmpty("没有"))}");
+        return report.ToString();
+    }
+
     /// <summary>方法体用到的构造，用于挑选竖切集合和覆盖统计。loop 为深度优先遍历中的回边。</summary>
     internal static string[] Features(ManagedBody body)
     {

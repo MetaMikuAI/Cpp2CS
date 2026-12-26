@@ -139,6 +139,7 @@ internal static class CoreProfile
             targets.Select(r => r.Entry).Distinct().ToDictionary(e => e, e => bytes[e]));
         var files = manifest.Step("decompile", () => DecompileStage.Write(request, facts, assemblies, emitted, partialEmitted, results, selection.Methods, Log));
         report.AppendLine($"core：依赖 {dependencies.Count}，部分体 {partialEmitted.Count}，C# {files} 个类型文件");
+        report.Append(Grades([.. results.Select(r => (r.Entry, GradeOf(r), ReasonOf(r)))], bytes));
         report.Append(AccessReport.Summarize(access, bytes));
         report.AppendLine($"腰上不变量违例 {waist.Sum(w => w.Count)}" + string.Concat(waist.Select(w => $"；第 {w.Invariant} 条 {w.Shape} {w.Count} 处 {w.Methods} 个方法")));
         report.AppendLine($"源码形式限制 {sourceProblems.Count}（独立于 CIL 写出，不代表源码编译结果）");

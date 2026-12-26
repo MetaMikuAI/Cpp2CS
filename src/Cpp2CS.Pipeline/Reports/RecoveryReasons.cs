@@ -15,6 +15,7 @@ public static class RecoveryReasons
         ["I-PTR"] = "不合法：指针与引用混用",
         ["I-NUM"] = "不合法：该是数值的地方是指针或引用",
         ["I-INIT"] = "不合法：写只读字段",
+        ["I-ADR"] = "不合法：取只读静态字段的地址",
         ["I-RET"] = "不合法：返回栈上地址",
         ["I-STK"] = "不合法：栈类型不符",
         ["I-OTH"] = "不合法：其他",
@@ -69,7 +70,19 @@ public static class RecoveryReasons
         (["InitOnly"], "I-INIT"),
         (["ReturnPtrToStack"], "I-RET"),
         (["StackUnexpected", "ThisMismatch", "StackObjRef", "StackUnexpectedArrayType"], "I-STK"),
+        ([AddressKind], "I-ADR"),
     ];
+
+    /// <summary>C# 编译器在只读静态字段上调用不改写它的方法时直接取地址，不先复制一份；ILVerify 按写只读字段报错。</summary>
+    private const string AddressKind = "InitOnly ldsflda";
+    private static readonly string[] Pointers = ["I-PTR", "I-NUM", "I-RET"];
+
+    /// <summary>
+    /// 源码本来就这样写、原版程序集也过不了同一个 ILVerify 的不合法，单列报数，不算恢复率的提升：
+    /// 只有指针类的，和只取了只读静态字段地址的（或两样都有）。还有别的毛病时为 null。
+    /// </summary>
+    public static string? Listed(IReadOnlySet<string> codes) =>
+        codes.Count == 0 || !codes.All(c => c == "I-ADR" || Pointers.Contains(c)) ? null : codes.Contains("I-ADR") ? "取只读静态字段的地址" : "指针类";
 
     private static readonly (Regex Pattern, string Code)[] Rules = Compile(
         ("^内存 结果缓冲区的地址逃逸", "M-ESC"),
@@ -116,7 +129,7 @@ public static class RecoveryReasons
     private static readonly Regex Spaces = new(@"\s+");
     private static readonly Regex Location = new("^内存 .*?位置 (.*)");
     private static readonly Regex Outer = new(@"^(?:Add|Sub)\(");
-    private static readonly Regex VerifierKind = new(@"IL_[0-9a-f]+ (\w+)");
+    private static readonly Regex VerifierKind = new($@"IL_[0-9a-f]+ ({AddressKind}\b|\w+)");
 
     /// <summary>一条原因的代号。认不出的归 Z-OTH。</summary>
     public static string Code(string reason)
