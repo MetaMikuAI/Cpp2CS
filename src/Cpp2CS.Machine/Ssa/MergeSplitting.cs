@@ -69,13 +69,23 @@ internal static class MergeSplitting
             if (statement is Define define) repaired.Add(define.Target);
             else if (statement is Call call) repaired.UnionWith(call.Defines.Where(d => d is not null));
             else if (statement is OrderedAccess { Defined: { } defined }) repaired.Add(defined);
+        int? temp = null;
         for (var j = 0; j < predecessors.Length; j++)
         {
             var from = predecessors[j];
             labels.CopyExit(from.Start, merge.Start);
             from.Statements.RemoveAt(from.Statements.Count - 1);
+            // φ 同时取值，写成赋值就有先后：循环头里以另一个 φ 为来源的，取的是前一次循环的值，先读出来再赋。
+            var earlier = new Dictionary<Variable, Variable>();
             foreach (var phi in phis)
-                from.Statements.Add(new Define(phi.Address, phi.Target, phi.Sources[j] is { } source ? new Use(source, phi.Target.Width) : new Unknown("φ 来源缺失", phi.Target.Width, UnknownKind.Undefined)));
+                if (phi.Sources[j] is { } source && source != phi.Target && !earlier.ContainsKey(source) && phis.Any(p => p.Target == source))
+                {
+                    earlier[source] = new Variable(new Storage(Bank.Temp, temp ??= NextTemp(function), source.Width), 1);
+                    temp++;
+                    from.Statements.Add(new Define(phi.Address, earlier[source], new Use(source, source.Width)));
+                }
+            foreach (var phi in phis)
+                from.Statements.Add(new Define(phi.Address, phi.Target, phi.Sources[j] is { } source ? new Use(earlier.GetValueOrDefault(source, source), phi.Target.Width) : new Unknown("φ 来源缺失", phi.Target.Width, UnknownKind.Undefined)));
             foreach (var statement in body)
             {
                 // 每条路径各有自己的语句：帧模型和改写器都按语句的身份记位置。
@@ -122,6 +132,10 @@ internal static class MergeSplitting
         _ => [],
     };
 
+    /// <summary>还没有用过的临时单元编号；清理掉的定义仍供展开使用，也要避开。</summary>
+    private static int NextTemp(MachineFunction function) => function.Blocks.SelectMany(b => b.Statements).SelectMany(s => s is Phi p ? p.Sources.OfType<Variable>().Append(p.Target) : Defined(s)).Concat(function.Dead.Select(d => d.Define.Target))
+        .Where(v => v.Storage.Bank == Bank.Temp).Select(v => v.Storage.Index).DefaultIfEmpty(-1).Max() + 1;
+
     /// <summary>需要分开的语句之后还有调用、写入或分支时，从那里切成两块，后一块不复制。</summary>
     private static void CutAfter(MachineFunction function, Block merge, Stmt last, SplitLabels labels)
     {
@@ -149,8 +163,7 @@ internal static class MergeSplitting
     {
         var predecessors = merge.Predecessors.ToArray();
         var phis = merge.Statements.OfType<Phi>().ToArray();
-        var next = function.Blocks.SelectMany(b => b.Statements).SelectMany(s => s is Phi p ? p.Sources.OfType<Variable>().Append(p.Target) : Defined(s)).Concat(function.Dead.Select(d => d.Define.Target))
-            .Where(v => v.Storage.Bank == Bank.Temp).Select(v => v.Storage.Index).DefaultIfEmpty(-1).Max() + 1;
+        var next = NextTemp(function);
         foreach (var group in Enumerable.Range(0, predecessors.Length).GroupBy(i => groups[i]).Select(g => g.ToArray()).Where(g => g.Length > 1))
         {
             var address = labels.Allocate(function, merge.Start);

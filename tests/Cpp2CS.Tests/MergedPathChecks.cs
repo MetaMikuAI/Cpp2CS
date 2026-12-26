@@ -55,6 +55,7 @@ internal static class MergedPathChecks
         SharedLookups(check, facts);
         SharedConstruction(check, facts);
         SplitShape(check, facts);
+        SplitLoopHeader(check, facts);
     }
 
     /// <summary>几次接口查找共用慢路径、命中计算和间接调用：分开之后各是一次分派，参数、槽号和接收者都是自己那条路径的。</summary>
@@ -171,6 +172,59 @@ internal static class MergedPathChecks
             return function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Count();
         }
         check.True(Copies(null) == 3 && Copies([0, 1, 0]) == 2, "取值相同的入边归为一组时共用一份副本，不分组时每条入边一份");
+    }
+
+    /// <summary>引擎：合流块是循环头时，它的 φ 互为来源。φ 同时取值，副本里的赋值有先后，拆开前后执行的结果要相同。</summary>
+    private static void SplitLoopHeader(Assertions check, ProgramFacts facts)
+    {
+        Variable V(int n) => new(Storage.Temp(300 + n), 1);
+        var (a, b, i, a0, b0, i0, next, stepped, left, right) = (V(0), V(1), V(2), V(3), V(4), V(5), V(6), V(7), V(8), V(9));
+        Expr Plus(Variable v, ulong by) => new Binary(BinOp.Add, new Use(v, 64), Expr.C(by, 64), 64);
+        Expr Below(Variable v, ulong bound) => new Compare(Cond.Ult, new Use(v, 64), Expr.C(bound, 64));
+        // 头里判断次数；循环体按次数的奇偶走两条路径，各自回到头里或先合到一处。
+        MachineFunction Loop(int[] order, Variable fromA, Variable fromB, bool twoLatches)
+        {
+            Phi[] phis = [new(0x10, a, twoLatches ? [a0, fromA, fromA] : [a0, fromA]), new(0x10, b, twoLatches ? [b0, fromB, fromB == stepped ? next : fromB] : [b0, fromB]), new(0x10, i, twoLatches ? [i0, next, next] : [i0, next])];
+            return Graph([(0, [new Define(0, a0, Expr.C(1, 64)), new Define(0, b0, Expr.C(2, 64)), new Define(0, i0, Expr.C(0, 64)), new Jump(8, 0x10)]),
+                (0x10, [.. order.Select(n => phis[n]), new Branch(0x18, Below(i, 4), 0x20, 0x50)]),
+                (0x20, [new Define(0x20, next, Plus(i, 1)), new Define(0x24, stepped, Plus(i, 100)), twoLatches ? new Branch(0x28, Below(i, 2), 0x30, 0x40) : new Jump(0x28, 0x30)]),
+                (0x30, [new Jump(0x30, 0x10)]), .. twoLatches ? new (ulong, Stmt[])[] { (0x40, [new Jump(0x40, 0x10)]) } : [],
+                (0x50, [new Phi(0x50, left, [a]), new Phi(0x50, right, [b]), new Return(0x58) { Value = new Binary(BinOp.Add, new Binary(BinOp.Mul, new Use(left, 64), Expr.C(1000, 64), 64), new Use(right, 64), 64) }])]);
+        }
+        ulong? Execute(MachineFunction function)
+        {
+            var values = new Dictionary<Variable, ulong>();
+            ulong Of(Expr e) => (ulong)new Evaluator().Eval(ExprMap.Map(e, x => x is Use u ? Expr.C(values[u.Variable] & Expr.Mask(u.Width), u.Width) : null));
+            Block? from = null;
+            var block = function.EntryBlock;
+            for (var steps = 0; steps < 200; steps++)
+            {
+                var edge = from is null ? 0 : block.Predecessors.IndexOf(from);
+                foreach (var (target, value) in block.Statements.OfType<Phi>().Select(p => (p.Target, values[p.Sources[edge]])).ToArray()) values[target] = value;
+                foreach (var define in block.Statements.OfType<Define>()) values[define.Target] = Of(define.Value);
+                if (block.Statements[^1] is Return { Value: { } result }) return Of(result);
+                var to = block.Statements[^1] switch { Jump j => j.Target, Branch t => Of(t.Condition) != 0 ? t.Target : t.Fallthrough, _ => ulong.MaxValue };
+                (from, block) = (block, function.Blocks.Single(x => x.Start == to));
+            }
+            return null;
+        }
+        void Same(string name, Variable fromA, Variable fromB, bool twoLatches = false, int[]? groups = null)
+        {
+            foreach (var order in new int[][] { [0, 1, 2], [1, 0, 2] })
+            {
+                var expected = Execute(Loop(order, fromA, fromB, twoLatches));
+                var function = Loop(order, fromA, fromB, twoLatches);
+                var header = function.Blocks[1];
+                var split = MergeSplitting.Run(function, () => function.Blocks.Contains(header) ? [new(header, groups)] : [], new ConservativeCallModel(facts.Abi.Convention), new SplitLabels());
+                check.True(split == 1 && !function.Blocks.Contains(header) && expected is not null && Execute(function) == expected, $"拆开循环头之后取到的仍是前一次循环的值：{name}，φ 的次序 {string.Join(",", order)}");
+            }
+        }
+        Same("移位", b, stepped);
+        Same("互换", b, a);
+        Same("互不相干", next, stepped);
+        Same("两条回边共用一份副本，移位", b, stepped, true, [0, 1, 1]);
+        Same("两条回边共用一份副本，互换", b, a, true, [0, 1, 1]);
+        Same("两条回边各一份副本，移位", b, stepped, true);
     }
 
     /// <summary>泛型虚方法的解析：结果从返回值来，或由运行时写进第三个实参所指的缓冲区。</summary>
