@@ -101,7 +101,19 @@ internal static class ExceptionStackValues
         }
     }
 
-    /// <summary>frame + 下标 × 8。</summary>
+    /// <summary>frame + 常量 + 下标 × 8。常量加在哪一层都一样：寻址方式可以把数组的偏移写成位移，基址落在别的地方。</summary>
+    private static (long Root, Expr Index)? Indexed(Expr address) =>
+        Origin(address) is var (root, others) && others is [var offset] && Element(offset) is { } index ? (root, index) : null;
+
+    /// <summary>唯一的帧地址与各常量之和，以及其余的加数。没有帧地址或有几个时为 null。</summary>
+    private static (long Root, Expr[] Others)? Origin(Expr address)
+    {
+        var terms = TermsPass.Terms(address);
+        return terms.OfType<FrameAddress>().ToArray() is [var root]
+            ? (root.Offset + terms.OfType<Const>().Aggregate(0L, (sum, c) => sum + c.Signed), [.. terms.Where(t => t is not (Const or FrameAddress))]) : null;
+    }
+
+    /// <summary>frame + 下标 × 8，展开所有定义。</summary>
     private static (long Buffer, Variable Index)? Scaled(Expr address, IReadOnlyDictionary<Variable, Define> definitions)
     {
         Expr Expand(Expr e) => e is Use use && definitions.TryGetValue(use.Variable, out var d) ? Expand(d.Value) : e;
@@ -125,8 +137,7 @@ internal static class ExceptionStackValues
             // 长度字段放在栈槽时每次使用都重新读取：同一个槽的读取是同一个下标，前提是两次读取之间没有写它（见下面的回溯）。
             return value is Use use && definitions.TryGetValue(use.Variable, out var read) && Strip(read.Value) is Load { Address: FrameAddress } field ? field : value;
         }
-        (long Buffer, Expr Index)? Slot(Expr address) => Expand(address) is Binary { Op: BinOp.Add, Left: FrameAddress frame, Right: var offset }
-            && Element(offset) is { } index ? (frame.Offset, Index(index)) : null;
+        (long Buffer, Expr Index)? Slot(Expr address) => Indexed(Expand(address)) is var (root, index) ? (root, Index(index)) : null;
         // 基址只能作为下标读写的基址出现。
         bool Exposed(Expr expression, long buffer)
         {
@@ -199,7 +210,10 @@ internal static class ExceptionStackValues
         };
         var observed = statements.SelectMany(Observations).SelectMany(ExprMap.Walk).ToArray();
         var offsets = observed.OfType<FrameAddress>().Select(f => f.Offset).ToHashSet();
-        var indexedRoots = observed.OfType<Binary>().Where(b => b is { Op: BinOp.Add, Left: FrameAddress, Right: not Const }).Select(b => ((FrameAddress)b.Left).Offset).ToArray();
+        // 带下标的读取从哪里起，看基址与位移之和，不看写在式子里的那个帧地址。
+        var indexedRoots = observed.OfType<Load>().Select(l => slot(l.Address)?.Buffer).Concat(observed.OfType<Binary>().Where(b => b.Op == BinOp.Add).Select(b => Origin(b) is var (root, others) && others.Length > 0 ? root : (long?)null))
+            .OfType<long>().ToHashSet();
+        offsets.UnionWith(indexedRoots);
         var removed = false;
         HashSet<Block>? normal = null;
         HashSet<long>? lengths = null;
@@ -286,16 +300,10 @@ internal static class ExceptionStackValues
         static Expr Strip(Expr value) => value is Convert c ? Strip(c.Operand) : value;
         Expr Expand(Expr e) => ExprMap.Map(e, v => v is Use use && definitions.TryGetValue(use.Variable, out var d) && !ExprMap.Walk(d.Value).Any(p => p is Load) ? Expand(d.Value) : null);
         // frame + c + 下标 × 8。
-        (long Base, Expr Index)? Scaled(Expr address)
-        {
-            var terms = TermsPass.Terms(Expand(address)).ToArray();
-            var rest = terms.Where(t => t is not Const).ToArray();
-            return rest.Length == 2 && rest.OfType<FrameAddress>().ToArray() is [var root]
-                && rest.OfType<Binary>().ToArray() is [var offset] && Element(offset) is { } index
-                ? (root.Offset + terms.OfType<Const>().Aggregate(0L, (sum, c) => sum + c.Signed), Strip(index)) : null;
-        }
+        (long Base, Expr Index)? Scaled(Expr address) => Indexed(Expand(address)) is var (root, index) ? (root, Strip(index)) : null;
         (long Buffer, Expr Index)? Pushes(Expr address) => Scaled(address) is var (root, index) ? (root, index) : null;
         var stores = function.Blocks.SelectMany(b => b.Statements).OfType<Store>().ToArray();
+        var caught = function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Where(c => c.Op?.Kind == OpKind.BeginCatch).SelectMany(c => c.Defines).ToHashSet();
         var pushRoots = stores.Select(store => Pushes(store.Target)?.Buffer ?? (store.Target is FrameAddress field ? field.Offset : null)).OfType<long>().ToHashSet();
         FrameModel? model = null;
         var changed = false;
@@ -318,16 +326,11 @@ internal static class ExceptionStackValues
                 var plannedDefines = new List<(Block Block, Define Define)>();
                 var memo = new Dictionary<(Variable, int), Variable?>();
                 var chosen = new Dictionary<(Block, long, int), Variable>();
-                // 在 at 之前最近一次按 index 下标的 push 写入的值。
-                Variable? Pushed(Expr pushedIndex, Block at, int end)
-                {
-                    var visited = new HashSet<Block>();
-                    for (var current = at; current is not null && visited.Add(current); current = current.Predecessors is [var only] ? only : null)
-                        for (var k = (ReferenceEquals(current, at) ? end : current.Statements.Count) - 1; k >= 0; k--)
-                            if (current.Statements[k] is Store store && Pushes(store.Target) is var (pushRoot, pushIndex) && pushRoot == buffer && pushIndex == pushedIndex)
-                                return store.Value is Use { Width: 64 } value ? value.Variable : null;
-                    return null;
-                }
+                // 按同一个下标压入、支配这里、之后到这里没有再写数组：这里读到的就是它写入的值。
+                Variable? Pushed(Expr pushedIndex, Block at, int end) => function.Blocks.Where(b => dominators.Dominates(b.Index, at.Index))
+                    .SelectMany(home => home.Statements.Take(ReferenceEquals(home, at) ? end : home.Statements.Count).Select((s, k) => (Home: home, Index: k, Store: s as Store)))
+                    .Where(p => p.Store is { Value: Use { Width: 64 } } store && Pushes(store.Target) is var (root, index) && root == buffer && index == pushedIndex && !WrittenBetween(p.Home, p.Index + 1, at, end))
+                    .Select(p => ((Use)p.Store!.Value).Variable).FirstOrDefault();
                 // 数组内容的写入。长度和下标是 32 位的，按整数运算或常量写入；元素都是 64 位。
                 bool WritesWithin(Stmt statement, long limit) => statement is Store store
                     && (Pushes(store.Target)?.Buffer == buffer || store.Target is FrameAddress field && field.Offset >= buffer && field.Offset < limit)
@@ -339,32 +342,40 @@ internal static class ExceptionStackValues
                 var length = stores.Where(s => s is { Value.Width: 32, Target: FrameAddress held } && held.Offset > buffer && held.Offset < buffer + 72 && lengths.Contains(held.Offset))
                     .Select(s => ((FrameAddress)s.Target).Offset).DefaultIfEmpty(buffer).Min();
                 var above = function.Blocks.Where(b => !normal.Contains(b)).SelectMany(b => b.Statements).Any(s => !Constant(s) && WritesWithin(s, length)) && length > buffer ? length : buffer + 72;
+                // 装着托管引用的数组放不到栈上：压进去的是刚捕获的异常时，它只能是异常栈，正常路径上写过非常量内容的那一格已经是别的局部。
+                if (stores.Any(s => (Pushes(s.Target)?.Buffer ?? (s.Target as FrameAddress)?.Offset) == buffer && s.Value is Use pushed
+                    && definitions.TryGetValue(pushed.Variable, out var d) && d.Value is Load { Address: Use thrown } && caught.Contains(thrown.Variable)))
+                    above = function.Blocks.Where(normal.Contains).SelectMany(b => b.Statements).Where(s => !Constant(s)).OfType<Store>()
+                        .Select(s => s.Target).OfType<FrameAddress>().Select(f => f.Offset).Where(o => o > buffer).Append(above).Min();
                 bool WritesData(Stmt statement) => WritesWithin(statement, above);
                 // 空栈的内容取 0、把 -1 折叠进基址，都只对异常栈成立：它的内容只在 catch 路径上写入，正常路径上只写常量。普通数组从第一个元素读起。
                 if (function.Blocks.Where(normal.Contains).SelectMany(b => b.Statements).Any(s => !Constant(s) && WritesData(s))) continue;
-                // 从 from 的 φ 之后到 to 的第 end 条语句之前，某条路径上写了数组内容。
-                bool WrittenBetween(Block from, Block to, int end)
+                // 从 from 的第 start 条语句起，不再经过 from，到 to 的第 end 条语句之前，某条路径上写了数组内容。to 自己在回路上时整块都算。
+                bool WrittenBetween(Block from, int start, Block to, int end)
                 {
-                    HashSet<Block> Reach(Block start, Block stop, Func<Block, IEnumerable<Block>> next)
+                    if (ReferenceEquals(from, to)) return to.Statements.Take(end).Skip(start).Any(WritesData);
+                    HashSet<Block> Reach(IEnumerable<Block> starts, Func<Block, IEnumerable<Block>> next)
                     {
                         var reached = new HashSet<Block>();
-                        var pending = new Stack<Block>([start]);
+                        var pending = new Stack<Block>(starts);
                         while (pending.TryPop(out var current))
-                            if (reached.Add(current) && !ReferenceEquals(current, stop))
+                            if (!ReferenceEquals(current, from) && reached.Add(current))
                                 foreach (var following in next(current)) pending.Push(following);
                         return reached;
                     }
-                    var on = Reach(from, to, b => b.Successors);
-                    on.IntersectWith(Reach(to, from, b => b.Predecessors));
-                    return on.Any(b => (ReferenceEquals(b, to) ? b.Statements.Take(end) : b.Statements).Any(WritesData));
+                    var between = Reach(from.Successors, b => b.Successors);
+                    between.IntersectWith(Reach(to.Predecessors, b => b.Predecessors));
+                    return from.Statements.Skip(start).Any(WritesData) || to.Statements.Take(end).Any(WritesData) || between.Any(b => b.Statements.Any(WritesData));
                 }
                 // 下标取 value + delta 时、在 pred 的第 end 条语句之前可用的栈顶值。
                 Variable? AtEnd(Expr value, int delta, Block pred, int end, int depth)
                 {
                     if (depth > 32) return null;
                     value = Strip(value);
+                    // 刚按这个下标压进去的就是栈顶。
+                    if (delta == 0 && value is Use && Pushed(value, pred, end) is { } latest) return latest;
                     // φ 之后又写了数组时，入边上的内容不是这里的栈顶。
-                    if (value is Use merged && phis.TryGetValue(merged.Variable, out var merge) && WrittenBetween(merge.Block, pred, end)) return null;
+                    if (value is Use merged && phis.TryGetValue(merged.Variable, out var merge) && WrittenBetween(merge.Block, 0, pred, end)) return null;
                     switch (value)
                     {
                         case Const constant:
@@ -409,7 +420,7 @@ internal static class ExceptionStackValues
                                 // 长度读自栈槽：读取之后又写了数组时，那时的栈顶不是这里的。
                                 var home = Defining(use.Variable)!;
                                 var at = home.Statements.IndexOf(definition);
-                                return (ReferenceEquals(home, pred) ? home.Statements.Take(end).Skip(at).Any(WritesData) : WrittenBetween(home, pred, end)) ? null : Held(held.Offset, delta, home, at, depth + 1);
+                                return WrittenBetween(home, at, pred, end) ? null : Held(held.Offset, delta, home, at, depth + 1);
                             }
                             return AtEnd(definition.Value, delta, pred, end, depth + 1);
                         default:
@@ -425,7 +436,7 @@ internal static class ExceptionStackValues
                     for (var visited = new HashSet<Block>(); merge.Predecessors is [var only]; merge = only)
                         if (!visited.Add(merge)) return null;
                     if (chosen.TryGetValue((merge, slot, delta), out var known)) return known;
-                    if (merge.Predecessors.Count == 0 || WrittenBetween(merge, at, end)) return null;
+                    if (merge.Predecessors.Count == 0 || WrittenBetween(merge, 0, at, end)) return null;
                     var top = fresh();
                     chosen[(merge, slot, delta)] = top;
                     var sources = merge.Predecessors.Select(p => Held(slot, delta, p, p.Statements.Count, depth + 1)).ToArray();

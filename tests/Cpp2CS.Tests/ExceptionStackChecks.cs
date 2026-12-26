@@ -33,7 +33,61 @@ internal static class ExceptionStackChecks
             check.Equal(element, Top(scale), $"{name}：栈深是合流，栈顶按入边取到达的写入");
         }
         Fixed(check);
+        Displaced(check);
+        Branched(check);
         Arrays(check, forms.Where(f => f.Element).Select(f => (f.Name, f.Scale)));
+    }
+
+    /// <summary>数组的偏移写成位移、基址是下方别的地方：读取仍是这个数组的读取，刚压入的取得到，没有取到的那次写入也不删。</summary>
+    private static void Displaced(Assertions check)
+    {
+        Expr At(Variable index) => new Binary(BinOp.Add, Slot(-64, new Binary(BinOp.Shl, new Use(index, 64), Expr.C(3, 64), 64)), Expr.C(32, 64), 64);
+        (bool Read, bool Pushed) Peeked(Variable read, Expr? target = null)
+        {
+            var body = new Block(4) { IsLandingPad = true, Statements = [new Store(4, target ?? At(V(0)), new Use(V(1), 64)), new Define(8, V(2), new Load(At(read), 64)), new Return(12)] };
+            var entry = new Block(0) { Statements = [new Jump(0, 4)] };
+            MachineFunction.AddEdge(entry, body);
+            ExceptionStackValues.Run(new() { Entry = 0, Range = new(0, 16, CodeRegion.Managed, default), Blocks = [entry, body] });
+            return (body.Statements.OfType<Define>().Single().Value is Load, body.Statements.OfType<Store>().Any());
+        }
+        check.True(Peeked(V(0)) is (false, false), "写入与读取都带位移：读取换成写入的值，写入删去");
+        check.True(Peeked(V(0), Slot(-32, new Binary(BinOp.Shl, new Use(V(0), 64), Expr.C(3, 64), 64))) is (false, false), "写入以数组为基址、读取带位移，是同一个位置");
+        check.True(Peeked(V(5)) is (true, true), "反例：下标不同，读取保留，写入还有人读，也保留");
+    }
+
+    /// <summary>压入之后隔着分支再读同一个下标：压入支配读取、途中没有再写数组时，读到的就是压入的值。</summary>
+    private static void Branched(Assertions check)
+    {
+        Expr At(Variable index) => Slot(-32, new Binary(BinOp.Shl, new Use(index, 64), Expr.C(3, 64), 64));
+        // 处理块 1 压入，2、3 是分支的两边，在 4 合流后读取。between 放在分支的一边；again 放在读取所在的回路里。
+        bool Replaced(Stmt? between = null, Stmt? again = null, bool dominating = true)
+        {
+            Block[] blocks = [.. Enumerable.Range(0, 6).Select(i => new Block((ulong)i * 16) { End = (ulong)i * 16 + 16, IsLandingPad = i == 1 })];
+            var top = new Define(66, V(2), new Load(At(V(0)), 64));
+            blocks[dominating ? 1 : 3].Statements.Add(new Store(17, At(V(0)), new Use(V(1), 64)));
+            blocks[4].Statements.Add(top);
+            blocks[5].Statements.Add(new Return(80));
+            if (between is not null) blocks[2].Statements.Add(between);
+            foreach (var (from, to) in new[] { (0, 1), (0, 5), (1, 2), (1, 3), (2, 4), (3, 4), (4, 5) }) MachineFunction.AddEdge(blocks[from], blocks[to]);
+            if (again is not null)
+            {
+                var back = new Block(96) { End = 112, Statements = [again] };
+                MachineFunction.AddEdge(blocks[4], back);
+                MachineFunction.AddEdge(back, blocks[4]);
+                blocks = [.. blocks, back];
+            }
+            var function = new MachineFunction { Entry = 0, Range = new(0, 112, CodeRegion.Managed, default), Blocks = [.. blocks] };
+            function.Renumber();
+            var fresh = 950;
+            ExceptionStackValues.TopValues(function, new NoEffects(), () => new(Storage.Temp(fresh++), 1));
+            return blocks[4].Statements.OfType<Define>().Single(d => d.Target == V(2)).Value is Use value && value.Variable == V(1);
+        }
+        check.True(Replaced(), "分支两边都没有再写数组：读到的是压入的值");
+        check.True(!Replaced(dominating: false), "反例：只在一条路径上压入");
+        check.True(!Replaced(between: new Store(33, At(V(3)), new Use(V(4), 64))), "反例：一边又按别的下标写过数组，可能是同一格");
+        check.True(!Replaced(between: new Store(33, new FrameAddress(-32), new Use(V(4), 64))), "反例：一边写过数组的固定一格");
+        check.True(!Replaced(again: new Store(97, At(V(3)), new Use(V(4), 64))), "反例：读取在回路里，下一轮之前又写过数组");
+        check.True(Replaced(again: new Store(97, new FrameAddress(-64), new Use(V(4), 64))), "回路里写的是数组下方的别处");
     }
 
     /// <summary>普通的栈上数组不是异常栈：正常路径上的下标写入不删，中间有别的写入时下标读取不取之前写入的值。</summary>
