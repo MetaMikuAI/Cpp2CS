@@ -75,7 +75,12 @@ public sealed class FrameModel
     private readonly IndexSign signs;
     /// <summary>下标是帧上计数的地址（见 <see cref="IsCounter"/>）：计数不会是负数，最低指到计数为 0 的地方。</summary>
     private readonly Dictionary<Expr, long> countedFrom = [];
-    private readonly HashSet<long> loaded = [];
+    /// <summary>本函数从固定槽取回的内容，不含调用的操作数里列出的栈实参。</summary>
+    private readonly List<(int Block, int Index, long Start, long End)> reloads = [];
+    /// <summary>可能落在固定槽里的写入。</summary>
+    private readonly List<(int Block, int Index, long Start, long End)> slotWrites = [];
+    private readonly Dictionary<(long Offset, int Bytes), Reclaims> reclaims = [];
+    private readonly Dictionary<CallSite, (int Block, int Index)> callPositions = [];
     private readonly Dictionary<(long First, long Counter), bool> counters = [];
     /// <summary>由各计数槽给出位置的写入，在计数为 0 时写到哪里。</summary>
     private readonly Dictionary<long, long[]> pushes = [];
@@ -86,7 +91,7 @@ public sealed class FrameModel
     /// <summary>逃逸的帧地址与发生逃逸的语句：从那里开始，其他代码随时可以访问它。</summary>
     private readonly List<(long Offset, int? Size, Stmt Site)> escaped = [];
     private BlockGraph? graph;
-    private List<(int Block, int Index, long Start, long End)>? overwriting;
+    private readonly List<(int Block, int Index, long Start, long End)> overwriting;
     /// <summary>正在收集用途的语句。</summary>
     private Stmt? site;
 
@@ -98,9 +103,12 @@ public sealed class FrameModel
             for (var i = 0; i < block.Statements.Count; i++)
             {
                 positions[block.Statements[i]] = (block, i);
+                if (block.Statements[i] is Call call) callPositions[call.Site] = (Graph.IndexOf(block), i);
                 if (block.Statements[i] is Define define) definitions[define.Target] = define.Value;
                 else if (block.Statements[i] is Phi phi) merges[phi.Target] = phi;
             }
+        // 转发会改写和删去语句，之后的查询仍按建模时的位置。
+        overwriting = [.. Overwriting()];
         signs = new(definitions, merges);
         SolvePointers();
         SolveIndexed();
@@ -134,8 +142,7 @@ public sealed class FrameModel
         escapedAll || escaped.Any(e => Overlaps(e.Offset, e.Size, offset, bytes) && (ReferenceEquals(e.Site, statement) || Follows(e.Site, statement)));
 
     /// <summary>
-    /// 区间不再被读取，地址未逃逸，调用也不经指针观察它。没有被直接读取过的槽可能是未解析调用的栈实参，因此要求调用不读这段栈；
-    /// 被读取过的槽是私有保存，不在实参区。
+    /// 区间不再被读取，地址未逃逸，调用也不经指针或栈实参观察它。目标未定的调用取走哪些栈实参见 <see cref="Takes"/>。
     /// </summary>
     public bool Unobserved(long offset, int bytes) => Unobserved(offset, bytes, spillConfirmed: true);
 
@@ -143,14 +150,13 @@ public sealed class FrameModel
         Unobserved(offset, bytes, spillConfirmed, function.Blocks.SelectMany(b => b.Statements).OfType<Call>()) && !ReadsDirectly(offset, bytes);
 
     /// <summary>地址未逃逸，各调用也不经指针或栈实参区观察这段内存；直接读取另外判断。</summary>
-    private bool Unobserved(long offset, int bytes, bool spillConfirmed, IEnumerable<Call> observers)
+    private bool Unobserved(long offset, int bytes, bool spillConfirmed, IEnumerable<Call> observers, Store? writer = null)
     {
         if (Escaped(offset, bytes)) return false;
-        var spilled = spillConfirmed && loaded.Any(l => l >= offset && l < offset + bytes);
         foreach (var call in observers)
         {
             if (ranges.TryGetValue(call.Site, out var used) && used.Any(r => Overlaps(r.Offset, r.Size < 0 ? null : r.Size, offset, bytes))) return false;
-            if ((StackArguments(call).Known || !spilled) && ReadsOnStack(call, offset, bytes)) return false;
+            if (spillConfirmed ? Takes(call, offset, bytes, writer) : ReadsOnStack(call, offset, bytes)) return false;
         }
         return true;
     }
@@ -163,8 +169,9 @@ public sealed class FrameModel
         private readonly Call[] calls = model.function.Blocks.SelectMany(b => b.Statements).OfType<Call>().ToArray();
 
         public void Remove(Stmt site) => loads.RemoveAll(l => ReferenceEquals(l.Site, site));
-        public bool Unobserved(long offset, int bytes, bool spillConfirmed) =>
-            model.Unobserved(offset, bytes, spillConfirmed, calls) && !loads.Any(l => model.Reads(l.Load, offset, bytes));
+        /// <summary>writer 写进这段的内容没有别的读者；spillConfirmed 表示它在别处已经取回过。</summary>
+        public bool Unobserved(Store writer, long offset, int bytes, bool spillConfirmed) =>
+            model.Unobserved(offset, bytes, spillConfirmed, calls, writer) && !loads.Any(l => model.Reads(l.Load, offset, bytes));
     }
 
     internal bool ReadsDirectly(long offset, int bytes) =>
@@ -231,7 +238,6 @@ public sealed class FrameModel
         if (Escaped(offset, bytes)) return false;
         var inside = insideBlocks as IReadOnlySet<Block> ?? insideBlocks.ToHashSet();
         var insideStores = inside.SelectMany(b => b.Statements).OfType<Store>().ToHashSet(ReferenceEqualityComparer.Instance);
-        var spilled = loaded.Any(l => l >= offset && l < offset + bytes);
         foreach (var block in function.Blocks)
         {
             if (inside.Contains(block)) continue;
@@ -242,8 +248,7 @@ public sealed class FrameModel
                 {
                     if (ranges.TryGetValue(call.Site, out var used) && used.Any(r => Overlaps(r.Offset, r.Size < 0 ? null : r.Size, offset, bytes)))
                         return false;
-                    if ((StackArguments(call).Known || !spilled) && ReadsOnStack(call, offset, bytes))
-                        return false;
+                    if (Takes(call, offset, bytes)) return false;
                 }
                 foreach (var load in ExprMap.Operands(statement).SelectMany(ExprMap.Walk).OfType<Load>())
                 {
@@ -558,8 +563,7 @@ public sealed class FrameModel
     {
         var stores = writers[slot];
         if (flows.TryGetValue(slot, out var known) && known.Count == stores.Count) return known;
-        overwriting ??= Overwriting().ToList();
-        return flows[slot] = new(this, [.. stores], overwriting.Where(o => o.Start <= slot && o.End >= slot + 8).Select(o => (o.Block, o.Index)));
+        return flows[slot] = new(this, [.. stores], Whole(slot, 8));
     }
 
     /// <summary>
@@ -606,7 +610,12 @@ public sealed class FrameModel
         public IEnumerable<(Store Store, int Lane)> Reaching(Stmt site)
         {
             var (block, index) = model.positions[site];
-            var reaching = After(model.Graph.IndexOf(block), index);
+            return Reaching(model.Graph.IndexOf(block), index);
+        }
+
+        public IEnumerable<(Store Store, int Lane)> Reaching(int block, int index)
+        {
+            var reaching = After(block, index);
             for (var i = 0; i < stores.Length; i++)
                 if ((reaching[i >> 6] >> i & 1) != 0) yield return stores[i];
         }
@@ -647,6 +656,77 @@ public sealed class FrameModel
                 set[i] |= incoming[i];
             }
             return changed;
+        }
+    }
+
+    /// <summary>
+    /// 本函数取回一段槽的地方。实参区归被调方所有，调用返回之后里面的内容不再可靠：调用之后不经改写又读到它，它就不是这次调用的实参；
+    /// 到达调用的写入在每条路径上都已经取回过，也是写给本函数自己的（内联进来的方法体从传出区取它的实参）。两样都不成立时可能是实参。
+    /// 同一个槽在别处取回过不算依据：传出区由许多次调用先后共用。
+    /// </summary>
+    private sealed class Reclaims
+    {
+        private enum Step { Read, Write, Result }
+
+        private readonly BlockGraph graph;
+        /// <summary>各块中与这段槽有关的语句，按次序；Whole 表示完整改写。</summary>
+        private readonly Dictionary<int, List<(int Index, Step Kind, bool Whole)>> events = [];
+        /// <summary>块入口处，可能还留着没有取回过的写入。</summary>
+        private readonly bool[] pending;
+        /// <summary>块入口处的内容之后还会被取回。</summary>
+        private readonly bool[] live;
+
+        public Reclaims(FrameModel model, long offset, int bytes)
+        {
+            graph = model.Graph;
+            var count = model.function.Blocks.Count;
+            (pending, live) = (new bool[count], new bool[count]);
+            bool Overlapping(long start, long end) => start < offset + bytes && offset < end;
+            var whole = model.Whole(offset, bytes).ToHashSet();
+            foreach (var read in model.reloads.Where(r => Overlapping(r.Start, r.End))) Events(read.Block).Add((read.Index, Step.Read, false));
+            foreach (var store in model.slotWrites.Where(w => Overlapping(w.Start, w.End)))
+                Events(store.Block).Add((store.Index, Step.Write, whole.Remove((store.Block, store.Index))));
+            foreach (var (block, index) in whole) Events(block).Add((index, Step.Result, true));
+            // 同一条语句先读后写。
+            foreach (var list in events.Values) list.Sort((a, b) => a.Index != b.Index ? a.Index.CompareTo(b.Index) : a.Kind.CompareTo(b.Kind));
+
+            var work = new Queue<int>(events.Keys);
+            while (work.TryDequeue(out var block))
+            {
+                var after = Pending(block, int.MaxValue);
+                // 异常可能在块中任何一处离开，取回不一定执行过。
+                var interrupted = pending[block] || Steps(block).Any(e => e.Kind == Step.Write);
+                foreach (var (next, exceptional) in graph.Successors(block))
+                    if (!pending[next] && (exceptional ? interrupted : after))
+                    {
+                        pending[next] = true;
+                        work.Enqueue(next);
+                    }
+            }
+            for (var changed = true; changed;)
+            {
+                changed = false;
+                for (var block = count - 1; block >= 0; block--)
+                    if (!live[block] && Live(block, -1)) changed = live[block] = true;
+            }
+
+            List<(int, Step, bool)> Events(int block) => events.TryGetValue(block, out var list) ? list : events[block] = [];
+        }
+
+        public bool Takes(int block, int index) => Pending(block, index) && !Live(block, index) && !graph.Successors(block).Any(s => s.Exceptional && live[s.Block]);
+
+        private List<(int Index, Step Kind, bool Whole)> Steps(int block) => events.GetValueOrDefault(block) ?? [];
+
+        private bool Pending(int block, int end) =>
+            Steps(block).TakeWhile(e => e.Index < end).Aggregate(pending[block], (left, e) => e.Kind == Step.Write);
+
+        private bool Live(int block, int from)
+        {
+            foreach (var step in Steps(block))
+                if (step.Index <= from) continue;
+                else if (step.Kind == Step.Read) return true;
+                else if (step.Whole) return false;
+            return graph.Successors(block).Any(s => live[s.Block]);
         }
     }
 
@@ -969,6 +1049,8 @@ public sealed class FrameModel
             case Store store:
                 {
                     var direct = Points(store.Target).Any();
+                    var (block, index) = positions[store];
+                    slotWrites.AddRange(Targets(store.Target).Select(at => (Graph.IndexOf(block), index, at, at + store.Value.Width / 8)));
                     if (IndexedRoots(store.Target).Any()) WalkIndex(store.Target);
                     else if (!direct) Walk(store.Target, true);
                     // 经下标写入帧的地址、位置不定或可能落在帧外的写入，都按存入不可追踪的位置处理；带下标的帧地址存入内存后不再追踪。
@@ -1030,8 +1112,8 @@ public sealed class FrameModel
                     {
                         if (!Outgoing(load))
                         {
-                            loaded.Add(at);
-                            if (load.Width == 128 && at != UnknownOffset) loaded.Add(at + 8);
+                            var (block, index) = positions[site!];
+                            reloads.Add((Graph.IndexOf(block), index, at, at + load.Width / 8));
                         }
                         if (load.Width is not (64 or 128)) opaqueReads.Add((at, at + load.Width / 8, site!));
                     }
@@ -1114,6 +1196,23 @@ public sealed class FrameModel
     private bool ReadsOnStack(Call call, long offset, int bytes) =>
         StackArguments(call).Range is var (start, end) && start < end && offset + bytes > start && offset < end;
 
+    /// <summary>
+    /// 调用可能把这段栈当实参取走。签名没有给出长度时，只知道实参区从哪里开始，再往上可能是实参，也可能是本函数自己的保存，
+    /// 由本函数有没有取回它来区分（见 <see cref="Reclaims"/>）。给出 writer 时只问它写入的内容，到不了这次调用的不算。
+    /// </summary>
+    private bool Takes(Call call, long offset, int bytes, Store? writer = null)
+    {
+        if (!ReadsOnStack(call, offset, bytes)) return false;
+        if (StackArguments(call).Known || !reloads.Any(r => r.Start < offset + bytes && offset < r.End) || !callPositions.TryGetValue(call.Site, out var at)) return true;
+        if (!reclaims.TryGetValue((offset, bytes), out var flow)) reclaims[(offset, bytes)] = flow = new(this, offset, bytes);
+        return flow.Takes(at.Block, at.Index) && (writer is null || !positions.ContainsKey(writer)
+            || new SlotFlow(this, [(writer, 0)], Whole(offset, bytes)).Reaching(at.Block, at.Index).Any());
+    }
+
+    /// <summary>完整改写这一段的语句的位置。</summary>
+    private IEnumerable<(int Block, int Index)> Whole(long offset, int bytes) =>
+        overwriting.Where(o => o.Start <= offset && o.End >= offset + bytes).Select(o => (o.Block, o.Index));
+
     /// <summary>调用读取的栈实参区；Known 表示签名给出了长度。每条写入都要问一遍所有调用，因此按调用记下。</summary>
     private ((long Start, long End)? Range, bool Known) StackArguments(Call call)
     {
@@ -1179,8 +1278,7 @@ public sealed class FrameModel
         Stmt[] Observers(long slot) =>
         [
             .. opaqueReads.Where(r => IndexedOverlaps(r.Start, r.End, slot, 8)).Select(r => r.Site),
-            .. statements.Where(c => ReadsOnStack(c, slot, 8) && (StackArguments(c).Known || !loaded.Contains(slot))
-                || ranges.TryGetValue(c.Site, out var used) && used.Any(r => (r.Access & MemoryAccess.Read) != 0 && Overlaps(r.Offset, r.Size < 0 ? null : r.Size, slot, 8))),
+            .. statements.Where(c => Takes(c, slot, 8) || ranges.TryGetValue(c.Site, out var used) && used.Any(r => (r.Access & MemoryAccess.Read) != 0 && Overlaps(r.Offset, r.Size < 0 ? null : r.Size, slot, 8))),
         ];
     }
 }
@@ -1226,7 +1324,7 @@ internal static class FrameForwarding
                     if (block.Statements[i] is not Store { Value.Width: > 0 } store || model.Slot(store.Target) is not { } slot
                         || slot >= 0 && !(privateHome is var (homeStart, homeEnd) && slot >= homeStart && slot + store.Value.Width / 8 <= homeEnd)) continue;
                     var bytes = store.Value.Width / 8;
-                    if (!readers.Unobserved(slot, bytes, forwardedStores.Contains(store))
+                    if (!readers.Unobserved(store, slot, bytes, forwardedStores.Contains(store))
                         && !(lifetimes && store.Value is { Width: 64 } and not Const && model.UnobservedAfter(block, i, slot, bytes))) continue;
                     readers.Remove(store);
                     block.Statements.RemoveAt(i);

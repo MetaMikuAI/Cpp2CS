@@ -27,6 +27,7 @@ internal static class FrameModelChecks
         Signs(check);
         Counted(check);
         Lifetimes(check);
+        Reclaimed(check);
         MergedWithOutside(check);
         Signatures(check);
     }
@@ -114,6 +115,50 @@ internal static class FrameModelChecks
         Expr Lane(int low) => new Extract(new Use(wide, 128), low, 64);
         check.Equal(-64L, Paired(outside).Slot(Lane(0)), "帧地址所在的分道仍是确定的槽");
         check.True(Paired(outside).Slot(Lane(64)) is null, "另一个分道不是帧地址");
+    }
+
+    /// <summary>
+    /// 目标未定的调用可能取走传出区的任何一个槽。调用之后不经改写又取回，或到达调用之前每条路径都取回过，那是本函数自己的保存；
+    /// 同一个槽在别的生存期里取回过，不说明这一次写入不是实参。
+    /// </summary>
+    private static void Reclaimed(Assertions check)
+    {
+        const long outgoing = -80, slot = -72, local = -16;
+        var effects = new Effects(_ => ArgumentUse.None, null);
+        Store Put() => new(1, new FrameAddress(slot), new FrameAddress(local));
+        Store Reuse() => new(2, new FrameAddress(slot), new Entry(Storage.Gpr(1)));
+        Define Back() => new(3, Temp(40), new Load(new FrameAddress(slot), 64));
+        Call Unsettled() => new(4, CallKind.Indirect, new Entry(Storage.Gpr(2))) { StackPointer = new FrameAddress(outgoing) };
+        Call Inner() => new(5, CallKind.Direct, Expr.C(0x40, 64));
+        MachineFunction Function(Action<Block[]> link, params Stmt[][] blocks)
+        {
+            var built = blocks.Select((b, i) => new Block((ulong)i * 16) { Statements = [.. b] }).ToArray();
+            link(built);
+            return new() { Entry = 0, Range = new(0, 64, CodeRegion.Managed, default), Blocks = [.. built] };
+        }
+        void Fork(Block[] b) { MachineFunction.AddEdge(b[0], b[1]); MachineFunction.AddEdge(b[0], b[2]); }
+        bool Taken(Action<Block[]> link, params Stmt[][] blocks) => new FrameModel(Function(link, blocks), effects).Escaped(local, 8);
+
+        check.True(Taken(Fork, [Put(), Unsettled()], [Reuse(), Back(), new Return(60)], [new Return(60)]), "槽改作别用之后才取回：调用拿到的仍可能是先前的地址");
+        check.True(!Taken(Fork, [Put(), Unsettled()], [Back(), new Return(60)], [new Return(60)]), "反例：调用之后不经改写就取回，是本函数的保存");
+        check.True(!Taken(Fork, [Put(), Back(), Unsettled()], [new Return(60)], [new Return(60)]), "反例：到达调用之前已经取回");
+        check.True(Taken(Fork, [Put()], [Back(), new Return(60)], [Unsettled(), new Return(60)]), "只在另一条分支上取回，到达调用的这一条没有");
+        check.True(!Taken(b => { Fork(b); MachineFunction.AddEdge(b[1], b[1]); }, [], [Back(), Put(), Unsettled()], [new Return(60)]), "反例：下一轮循环里取回");
+        check.True(!Taken(b => MachineFunction.AttachHandler(b[0], b[1]), [Put(), Unsettled()], [Back(), new Return(60)]), "反例：调用抛出之后在处理块里取回");
+        check.True(Taken(b => MachineFunction.AttachHandler(b[0], b[1]), [Put(), Inner(), Back()], [Unsettled(), new Return(60)]), "取回之前就可能抛出：处理块里的调用仍可能拿到");
+
+        // 局部先清零，地址经传出槽交给目标未定的调用写回；同一个槽随后装别的实参，由内联进来的方法体取走。
+        MachineFunction Written(params Stmt[] before) => Function(Fork,
+            [new Store(0, new FrameAddress(local), Expr.C(0, 32)), Put(), .. before, Unsettled()],
+            [new Define(20, Temp(41, 32), new Load(new FrameAddress(local), 32)), new Return(24) { Value = new Use(Temp(41, 32), 32) }],
+            [Reuse(), Back(), new Return(60) { Value = new Use(Temp(40), 64) }]);
+        var written = Written();
+        FrameForwarding.Run(written, effects);
+        check.True(written.Blocks[1].Statements.OfType<Define>().Single().Value is Load && written.Blocks[0].Statements.OfType<Store>().Any(s => s.Value is FrameAddress), "调用写回的局部不换成初值，存进传出槽的地址不删");
+        check.True(written.Blocks[2].Statements.OfType<Define>().Single().Value is Entry, "反例：内联的方法体取到的是后一次写入");
+        var known = Written(Back() with { Target = Temp(42) }, Reuse());
+        FrameForwarding.Run(known, effects);
+        check.True(known.Blocks[1].Statements.OfType<Define>().Single().Value is Const { Value: 0 }, "反例：地址取回过、槽也改写过，调用碰不到这个局部");
     }
 
     private static Call Passing(ulong address, long offset, long? stack = null) => new(address, CallKind.Direct, Expr.C(0x40, 64))
