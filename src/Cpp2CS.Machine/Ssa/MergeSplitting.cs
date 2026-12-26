@@ -46,18 +46,18 @@ internal static class MergeSplitting
 
     private static bool Splittable(MachineFunction function, Block merge) => !merge.IsLandingPad && merge.Predecessors.Count >= 2
         && merge.Statements.Count <= MaxStatements && merge.Predecessors.Count * merge.Statements.Count <= MaxCopiedStatements
-        && merge.Predecessors.Distinct().Count() == merge.Predecessors.Count && !merge.Successors.Contains(merge) && merge.Predecessors.All(p => !p.IsLandingPad && Enters(p, merge)) && (merge.Handler is null || Inside(function, merge));
+        && merge.Predecessors.Distinct().Count() == merge.Predecessors.Count && !merge.Successors.Contains(merge) && merge.Predecessors.All(p => !p.IsLandingPad && Enters(p, merge)) && !OpensTry(function, merge);
 
     /// <summary>
-    /// 受保护的合流块拆开之后 try 不会变大：每条入边都受同一个处理块的另一个抛出块支配。前驱自己不抛的（判空、跳转）没有挂处理块，所以不看前驱本身。
-    /// try 从各抛出块的最近公共支配者算起，每份副本都受原有的一个抛出块支配，所以公共支配者只由原有抛出块决定，不会外移；
-    /// 合流块自己不可能是原来的入口，因为从外面进来的边不会受它里面的抛出块支配。
+    /// 合流块是某个 try 的入口：正好是同一处理块各抛出块的最近公共支配者。这时拆开，公共支配者会移到前面，前驱里不受保护的调用被并进 try。
+    /// 不是入口的可以拆：真正的入口要么支配合流块，也就支配它的每份副本；要么在合流块之后，只有一份。两种情形入口都不外移。
     /// </summary>
-    private static bool Inside(MachineFunction function, Block merge)
+    private static bool OpensTry(MachineFunction function, Block merge)
     {
+        var regions = function.Blocks.Where(b => b.Handler is not null).GroupBy(b => b.Handler, b => b.Index).ToArray();
+        if (regions.Length == 0) return false;
         var dominators = Dominators.Compute(function);
-        var throwing = function.Blocks.Where(b => b != merge && b.Handler == merge.Handler).ToArray();
-        return merge.Predecessors.All(p => dominators.Dominates(merge.Index, p.Index) || throwing.Any(b => dominators.Dominates(b.Index, p.Index)));
+        return regions.Any(throwing => throwing.Aggregate(dominators.Common) == merge.Index);
     }
 
     /// <summary>前驱这条边切得开：跳转、两个去向不同的条件分支，或者经落空进入。跳转表的去向要核对，不在中间加块。</summary>

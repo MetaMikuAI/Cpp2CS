@@ -30,7 +30,7 @@ internal static class ExceptionRegions
         foreach (var pad in pads)
         {
             var throwing = function.Blocks.Where(b => b.Handler == pad).ToArray();
-            var entry = throwing.Aggregate((a, b) => CommonDominator(dominators, function, a, b));
+            var entry = function.Blocks[throwing.Select(b => b.Index).Aggregate(dominators.Common)];
             var handler = function.Blocks.Where(b => dominators.Dominates(pad.Index, b.Index)).ToHashSet();
             var tryBlocks = Reaching(throwing, entry, dominators).Where(b => !handler.Contains(b)).ToHashSet();
             if (tryBlocks.Any(b => Foreign(b, pad, tryBlocks))) tryBlocks = Between(throwing, handler, pad);
@@ -61,14 +61,6 @@ internal static class ExceptionRegions
                 return RecoveryDiagnostics.Fail(a.Pad.Start, "异常 区域交叉", rule: "Exceptions");
             }
         return (regions, Layout(function.Blocks, regions));
-    }
-
-    private static Block CommonDominator(Dominators dominators, MachineFunction function, Block a, Block b)
-    {
-        var x = a.Index;
-        var y = b.Index;
-        while (!dominators.Dominates(x, y)) x = dominators.Idom[x];
-        return function.Blocks[x];
     }
 
     /// <summary>

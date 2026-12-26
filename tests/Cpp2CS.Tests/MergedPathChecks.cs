@@ -56,6 +56,7 @@ internal static class MergedPathChecks
         SharedLookups(check, facts);
         SharedConstruction(check, facts);
         SplitShape(check, facts);
+        SplitKeepsRegions(check, facts);
         SplitLoopHeader(check, facts);
         SplitInTry(check, facts);
     }
@@ -194,6 +195,63 @@ internal static class MergedPathChecks
             && caught.Sources.ToHashSet().SetEquals([Object, Other, Flag]) && SsaCheck.Verify(guarded, Dominators.Compute(guarded)).Count == 0, "合流块在 try 里：副本各自受同一个处理块保护，处理块取到自己那条路径的值");
     }
 
+    /// <summary>拆分前后，每个调用落在哪些 try 里应当相同；合流块是 try 入口的不拆，其余照拆。</summary>
+    private static void SplitKeepsRegions(Assertions check, ProgramFacts facts)
+    {
+        var picked = new Variable(Storage.Gpr(3), 9);
+        Call To(ulong at, ulong target) => new(at, CallKind.Direct, Expr.C(target, 64)) { Arguments = [new Use(Object, 64)], Sources = [Storage.Gpr(0)] };
+        Phi Join(int edges) => new(0x40, picked, [.. Enumerable.Range(0, edges).Select(e => e % 2 == 0 ? Object : Other)]);
+        Call Shared() => To(0x44, 0x5000) with { Arguments = [new Use(picked, 64)] };
+        Branch Either(ulong at, ulong yes, ulong no) => new(at, new Use(Flag, 1), yes, no);
+        string Protection(MachineFunction function)
+        {
+            var built = Cpp2CS.Recovery.Control.ExceptionRegions.Build(function);
+            if (!built.TryGet(out var plan, out var wrong)) return $"失败 {wrong.Address:x} {wrong.Reason}";
+            var regions = plan.Regions;
+            return string.Join("；", function.Blocks.SelectMany(b => b.Statements.OfType<Call>().Select(c => (((Const)c.Target).Value, In: string.Join("+", regions.Where(r => r.Try.Contains(b)).Select(r => $"{r.Pad.Start:x}").Order()))))
+                .GroupBy(c => c.Value).OrderBy(g => g.Key).Select(g => $"{g.Key:x}:{string.Join("|", g.Select(c => c.In).Distinct().Order())}"));
+        }
+        void Case(string name, bool opens, (ulong From, ulong Pad)[] handlers, ulong[] pads, params (ulong, Stmt[])[] graph)
+        {
+            MachineFunction Make()
+            {
+                var function = Graph([.. graph.Where(g => !pads.Contains(g.Item1)).Select(g => (g.Item1, g.Item2.Select(s => s is Call c ? c.Duplicate() : s with { }).ToArray()))]);
+                foreach (var pad in graph.Where(g => pads.Contains(g.Item1)))
+                    function.Blocks.Add(new Block(pad.Item1) { IsLandingPad = true, Statements = [.. pad.Item2.Select(s => s is Call c ? c.Duplicate() : s with { })] });
+                Block At(ulong start) => function.Blocks.Single(b => b.Start == start);
+                foreach (var pad in graph.Where(g => pads.Contains(g.Item1)))
+                    if (pad.Item2[^1] is Jump jump) MachineFunction.AddEdge(At(pad.Item1), At(jump.Target));
+                foreach (var (from, pad) in handlers) MachineFunction.AttachHandler(At(from), At(pad));
+                function.Renumber();
+                return function;
+            }
+            var before = Protection(Make());
+            var after = Make();
+            var merge = after.Blocks.Single(b => b.Start == 0x40);
+            var split = MergeSplitting.Run(after, () => after.Blocks.Contains(merge) ? [new(merge)] : [], new ConservativeCallModel(facts.Abi.Convention), new SplitLabels());
+            var now = Protection(after);
+            check.Equal(before, now, $"{name}：拆分前后调用所在的 try 相同");
+            check.Equal(opens ? 0 : 1, split, $"{name}：{(opens ? "是 try 的入口，不拆" : "照样拆开")}");
+        }
+        Case("受保护的合流是 try 的第一块", true, [(0x40, 0x80)], [0x80],
+            (0, [Either(0, 0x10, 0x20)]), (0x10, [To(0x10, 0x7000), new Jump(0x18, 0x40)]), (0x20, [new Jump(0x20, 0x40)]), (0x40, [Join(2), Shared(), new Jump(0x48, 0x50)]), (0x50, [new Return(0x50)]), (0x80, [new Return(0x80)]));
+        Case("合流在 try 外，之后分支到两个受保护的块", true, [(0x50, 0x80), (0x60, 0x80)], [0x80],
+            (0, [Either(0, 0x10, 0x20)]), (0x10, [To(0x10, 0x7000), new Jump(0x18, 0x40)]), (0x20, [new Jump(0x20, 0x40)]), (0x40, [Join(2), Either(0x48, 0x50, 0x60)]),
+            (0x50, [To(0x50, 0x5100), new Jump(0x58, 0x70)]), (0x60, [To(0x60, 0x5200), new Jump(0x68, 0x70)]), (0x70, [new Return(0x70)]), (0x80, [new Return(0x80)]));
+        Case("嵌套：前驱与合流都在内层", false, [(0x10, 0x80), (0x20, 0x80), (0x40, 0x80), (0x50, 0x90), (0x80, 0x90)], [0x80, 0x90],
+            (0, [To(0, 0x7000), Either(0, 0x10, 0x20)]), (0x10, [To(0x10, 0x5100), new Jump(0x18, 0x40)]), (0x20, [To(0x20, 0x5200), new Jump(0x28, 0x40)]), (0x40, [Join(2), Shared(), new Jump(0x48, 0x50)]),
+            (0x50, [To(0x50, 0x5300), new Jump(0x58, 0x60)]), (0x60, [To(0x60, 0x7100), new Return(0x68)]), (0x80, [To(0x80, 0x5400), new Jump(0x88, 0x60)]), (0x90, [new Return(0x90)]));
+        Case("嵌套：一个前驱只在外层，合流在内层", false, [(0x10, 0x90), (0x20, 0x80), (0x40, 0x80), (0x50, 0x90), (0x80, 0x90)], [0x80, 0x90],
+            (0, [Either(0, 0x10, 0x20)]), (0x10, [To(0x10, 0x5100), new Jump(0x18, 0x40)]), (0x20, [To(0x20, 0x5200), new Jump(0x28, 0x40)]), (0x40, [Join(2), Shared(), new Jump(0x48, 0x50)]),
+            (0x50, [To(0x50, 0x5300), new Jump(0x58, 0x60)]), (0x60, [To(0x60, 0x7100), new Return(0x68)]), (0x80, [To(0x80, 0x5400), new Jump(0x88, 0x60)]), (0x90, [new Return(0x90)]));
+        Case("嵌套：内层 try 的两个出口合到外层里的清理", false, [(0x10, 0x80), (0x20, 0x80), (0x40, 0x90), (0x80, 0x90)], [0x80, 0x90],
+            (0, [Either(0, 0x10, 0x20)]), (0x10, [To(0x10, 0x5100), new Jump(0x18, 0x40)]), (0x20, [To(0x20, 0x5200), new Jump(0x28, 0x40)]), (0x40, [Join(2), Shared(), new Jump(0x48, 0x60)]),
+            (0x60, [To(0x60, 0x7100), new Return(0x68)]), (0x80, [To(0x80, 0x5000), new Jump(0x88, 0x60)]), (0x90, [new Return(0x90)]));
+        Case("嵌套：外层只有合流块会抛，前面有不受保护的调用", true, [(0x10, 0x80), (0x20, 0x80), (0x40, 0x90)], [0x80, 0x90],
+            (0, [To(0, 0x7000), Either(0, 0x10, 0x20)]), (0x10, [To(0x10, 0x5100), new Jump(0x18, 0x40)]), (0x20, [To(0x20, 0x5200), new Jump(0x28, 0x40)]), (0x40, [Join(2), Shared(), new Jump(0x48, 0x60)]),
+            (0x60, [To(0x60, 0x7100), new Return(0x68)]), (0x80, [To(0x80, 0x5400), new Jump(0x88, 0x60)]), (0x90, [new Return(0x90)]));
+    }
+
     /// <summary>引擎：合流块是循环头时，它的 φ 互为来源。φ 同时取值，副本里的赋值有先后，拆开前后执行的结果要相同。</summary>
     private static void SplitLoopHeader(Assertions check, ProgramFacts facts)
     {
@@ -273,7 +331,7 @@ internal static class MergedPathChecks
         check.True(Built() is { Before: 0x30, After: 0x30, Guarded: [shared] }, "合流块是 try 的开头：取接收者的两次调用不进 try");
         check.True(Built(4) is { Splits: 1, Copies: 2, Before: 4, After: 4, Guarded: var opened } && !opened.Contains(before), "前驱自己不抛，但都受 try 里的抛出块支配：拆开，try 的入口不变，前面的调用不在里面");
         check.True(Built(0x10, 0x20) is { Splits: 1, Copies: 2, Before: 8, After: 8, Guarded: var both } && !both.Contains(before) && !both.Contains(opening), "两条路径各有自己的抛出块支配：同样拆开，入口不变");
-        check.True(Built(0x10) is { Splits: 0, Copies: 1 } && Built(0x20) is { Splits: 0, Copies: 1 }, "反例：两条入边里只有一条受抛出块支配，不拆");
+        check.True(Built(0x10) is { Splits: 1, Before: 8, After: 8 } && Built(0x20) is { Splits: 1, Before: 8, After: 8 }, "只有一条路径上另有抛出块：try 本来就从分支处开始，拆开后入口不变");
 
         // 第一处合流有一条入边来自跳转表，拆不了：不动它，接着拆后面的。
         var (first, second) = (new Variable(Storage.Gpr(5), 3), new Variable(Storage.Gpr(6), 3));

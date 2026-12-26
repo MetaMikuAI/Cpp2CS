@@ -28,6 +28,13 @@ public sealed class Dominators
     /// <summary>a 支配 b（含 a == b）。</summary>
     public bool Dominates(int a, int b) => preorder[a] <= preorder[b] && postorder[b] <= postorder[a];
 
+    /// <summary>两块的最近公共支配者。</summary>
+    public int Common(int a, int b)
+    {
+        while (!Dominates(a, b)) a = Idom[a];
+        return a;
+    }
+
     public static Dominators Compute(MachineFunction function)
     {
         var blocks = function.Blocks;
