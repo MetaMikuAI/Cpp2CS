@@ -316,13 +316,7 @@ internal sealed partial class BodyBuilder
                     var fromFloat = types.Kind(from) is TypeKind.Float or TypeKind.Double;
                     var toFloat = types.Kind(to) is TypeKind.Float or TypeKind.Double;
                     if (fromFloat == toFloat) break;
-                    // 写出优先用 Unsafe.As；目标库没有 Unsafe.As 时才回退 BitConverter。
-                    if (UnsafeAsTarget() is { } unsafeAs)
-                    {
-                        if (Is(unsafeAs)) return "Unsafe.As";
-                    }
-                    else if (BitConverterTarget(from, to) is { } bit && Is(bit))
-                        return $"BitConverter.{bit.Name}";
+                    if (BitConversions.Choose(types, current.Owner, from, to) is { } chosen && Is(chosen.Method.Method)) return $"{current.Owner.Name}.{current.Name}";
                     break;
                 }
             case UnaryValue math when Is(MathFunctions.Target(types, math.Op, math.Width)?.Method):
@@ -330,31 +324,6 @@ internal sealed partial class BodyBuilder
         }
         return null;
     }
-
-    private MethodDef? BitConverterTarget(TypeRef from, TypeRef to)
-    {
-        var width = types.Bits(from);
-        if (width != types.Bits(to) || width is not (32 or 64)) return null;
-        var name = (types.Kind(from), types.Kind(to)) switch
-        {
-            (TypeKind.Float, TypeKind.Int) => "SingleToInt32Bits",
-            (TypeKind.Double, TypeKind.Int) => "DoubleToInt64Bits",
-            (TypeKind.Int, TypeKind.Float) => "Int32BitsToSingle",
-            (TypeKind.Int, TypeKind.Double) => "Int64BitsToDouble",
-            _ => null,
-        };
-        if (name is null) return null;
-        var parameter = types.Kind(from) == TypeKind.Int ? types.Integer(width, true) : from;
-        var expected = types.Kind(to) == TypeKind.Int ? types.Integer(width, true) : to;
-        return types.CorlibMethod("System.BitConverter", name, parameter) is { Method.IsStatic: true } method
-            && method.Method.ReturnType.Equals(expected) ? method.Method : null;
-    }
-
-    private MethodDef? UnsafeAsTarget() =>
-        types.CorlibDefinition("System.Runtime.CompilerServices.Unsafe")?.Methods.FirstOrDefault(m => m.IsStatic && m.Name == "As"
-            && m.GenericParameters.Count == 2 && m.Parameters.Count == 1
-            && m.Parameters[0].Type is ByRefRef { Element: GenericParameterRef { IsMethod: true, Position: 0 } }
-            && m.ReturnType is ByRefRef { Element: GenericParameterRef { IsMethod: true, Position: 1 } });
 
     /// <summary>沿托管终结语句的出边与区域的处理入口可达的块。</summary>
     private HashSet<Block> Reachable(IReadOnlyList<(Block Block, Terminator? Exit)> lowered)

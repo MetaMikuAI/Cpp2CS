@@ -39,6 +39,20 @@ internal static class ReinterpretChecks
         check.True(withoutIl.Any(i => i.OpCode == OpCodes.Call && (i.Operand as Mono.Cecil.MethodReference)?.Name == "DoubleToInt64Bits")
             && withoutIl.All(i => (i.Operand as Mono.Cecil.MethodReference)?.Name != "As"),
             "目标库缺少 Unsafe.As 时回退 BitConverter 而不抛异常");
+
+        // Unsafe 是核心库内部的：调用方引用不到，改用公开的 BitConverter，读、写、换值三处一样。
+        var hidden = RuleCheckModel.Build(includeUnsafe: true, hiddenUnsafe: true);
+        var caller = hidden.Callers["Convert"];
+        var (real, whole) = (hidden.Types.Double, hidden.Types.Int64);
+        var (value, place) = (new LocalValue(new Variable(Storage.Temp(1), 1), real, 64), new LocalValue(new Variable(Storage.Temp(2), 1), new ByRefRef(real), 64));
+        string[] Calls(params ManagedStatement[] statements) => [.. new BodyEmitter(hidden.Skeleton, hidden.Types).BuildInstance(new ManagedBody(new MethodRef(caller, [], []), [new(0, statements)]))
+            .Instructions.Where(i => i.OpCode == OpCodes.Call).Select(i => ((Mono.Cecil.MethodReference)i.Operand).Name)];
+        ManagedStatement[] prepared = [new ManagedAssignment(0, value, new ArgumentValue(0, real, 64)), new ManagedAssignment(1, place, new AddressValue(value))];
+        check.True(Calls([.. prepared, new ManagedReturn(2, new ConversionValue(ConvKind.Bitcast, value, whole, 64))]) is ["DoubleToInt64Bits"], "引用不到 Unsafe.As：换值的类型用 BitConverter");
+        check.True(Calls([.. prepared, new ManagedReturn(2, new IndirectValue(place, whole, 64))]) is ["DoubleToInt64Bits"], "引用不到 Unsafe.As：按别的类型读用 BitConverter");
+        check.True(Calls([.. prepared, new ManagedStore(2, new IndirectValue(place, whole, 64), new ConstantValue(7, whole, 64)), new ManagedReturn(3, new ConstantValue(0, whole, 64))]) is ["Int64BitsToDouble"], "引用不到 Unsafe.As：按别的类型写，换的是值");
+        check.True(BitConversions.Choose(hidden.Types, ((DefinitionRef)hidden.Types.Object).Definition, real, whole) is ({ Method.Name: "As" }, true), "反例：核心库自己引用得到，照旧用 Unsafe.As");
+        check.True(BitConversions.Choose(hidden.Types, caller.Owner, hidden.Types.Boolean, real) is ({ Method.Name: "As" }, true), "反例：没有对应的 BitConverter，照原样写");
     }
 
     private static void NativeArithmeticAndComparisonEmission(Assertions check)

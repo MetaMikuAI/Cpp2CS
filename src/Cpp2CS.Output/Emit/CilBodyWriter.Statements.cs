@@ -31,15 +31,16 @@ internal sealed partial class CilBodyWriter
     private void EmitBitStore(IndirectValue target, ManagedValue value)
     {
         var actual = (ByRefRef)target.Address.Type;
-        if (BitConversions.UnsafeAs(types, actual.Element, target.Type) is { } conversion)
+        // 换目标地址的类型，或换值的类型，方向相反。
+        if (BitConversions.Choose(types, methodContext.Method.Owner, actual.Element, target.Type) is (var cast, true))
         {
             ValueFor(target.Address, new ByRefRef(actual.Element), copyReadonly: false);
-            il.Emit(OpCodes.Call, MethodReference(conversion));
+            il.Emit(OpCodes.Call, MethodReference(cast));
             ValueFor(value, target.Type);
             il.Emit(OpCodes.Stobj, TypeReference(target.Type));
             return;
         }
-        if (types.Bits(actual.Element) == types.Bits(target.Type) && BitConversions.Find(types, target.Type, actual.Element) is { } bits)
+        if (BitConversions.Find(types, target.Type, actual.Element) is { } bits)
         {
             ValueFor(target.Address, new ByRefRef(actual.Element), copyReadonly: false);
             ValueFor(value, target.Type);

@@ -456,27 +456,19 @@ internal sealed partial class CilBodyWriter
     private bool ReinterpretScalar(TypeRef type) =>
         types.Kind(type) is TypeKind.Int or TypeKind.Bool or TypeKind.Float or TypeKind.Double;
 
-    /// <summary>
-    /// 同宽（或不同宽）标量按目标类型重读：优先 Unsafe.As 保持地址重解释；目标库没有 Unsafe.As 时同宽位型回退 BitConverter。
-    /// 读取时的地址已按原元素类型给出，不经只读字段的防御性副本。
-    /// </summary>
+    /// <summary>标量按目标类型重读，写法见 <see cref="BitConversions.Choose"/>。读取时的地址已按原元素类型给出，不经只读字段的防御性副本。</summary>
     private bool TryEmitBitRead(ManagedValue address, TypeRef from, TypeRef to)
     {
-        if (BitConversions.UnsafeAs(types, from, to) is { } conversion)
-        {
-            Value(address);
-            il.Emit(OpCodes.Call, MethodReference(conversion));
-            il.Emit(OpCodes.Ldobj, TypeReference(to));
-            return true;
-        }
-        if (types.Bits(from) == types.Bits(to) && BitConversions.Find(types, from, to) is { } bits)
+        if (BitConversions.Choose(types, methodContext.Method.Owner, from, to) is not var (conversion, byReference)) return false;
+        if (byReference) Value(address);
+        else
         {
             ValueFor(address, new ByRefRef(from));
             il.Emit(OpCodes.Ldobj, TypeReference(from));
-            il.Emit(OpCodes.Call, MethodReference(bits));
-            return true;
         }
-        return false;
+        il.Emit(OpCodes.Call, MethodReference(conversion));
+        if (byReference) il.Emit(OpCodes.Ldobj, TypeReference(to));
+        return true;
     }
 
     private void Reinterpret(TypeRef from, TypeRef to)
@@ -495,20 +487,16 @@ internal sealed partial class CilBodyWriter
         var fromFloat = types.Kind(from) is TypeKind.Float or TypeKind.Double;
         var toFloat = types.Kind(to) is TypeKind.Float or TypeKind.Double;
         if (fromFloat == toFloat) return;
-        if (BitConversions.UnsafeAs(types, from, to) is { } conversion)
+        var (conversion, byReference) = BitConversions.Choose(types, methodContext.Method.Owner, from, to) ?? throw new NotSupportedException($"缺少同宽位重解释: {from} → {to}");
+        if (byReference)
         {
             var temporary = Temp(from);
             il.Emit(OpCodes.Stloc, temporary);
             il.Emit(OpCodes.Ldloca, temporary);
-            il.Emit(OpCodes.Call, MethodReference(conversion));
-            il.Emit(OpCodes.Ldobj, TypeReference(to));
-            return;
         }
-        il.Emit(OpCodes.Call, MethodReference(BitConversions.Find(types, from, to)
-            ?? throw new NotSupportedException($"缺少同宽位重解释: {from} → {to}")));
+        il.Emit(OpCodes.Call, MethodReference(conversion));
+        if (byReference) il.Emit(OpCodes.Ldobj, TypeReference(to));
     }
-
-
 
     private void Normalize(ManagedValue value)
     {

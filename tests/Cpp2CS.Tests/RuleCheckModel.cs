@@ -30,7 +30,7 @@ internal static class RuleCheckModel
         public required Dictionary<string, MethodDef> Callers { get; init; }
     }
 
-    internal static Fixture Build(bool includeUnsafe, bool dispatch = false, bool runtimeHelpers = false, MethodAttributes predicate = MethodAttributes.Public)
+    internal static Fixture Build(bool includeUnsafe, bool dispatch = false, bool runtimeHelpers = false, MethodAttributes predicate = MethodAttributes.Public, bool hiddenUnsafe = false)
     {
         var image = MinimalImage();
         var types = new List<TypeDef>();
@@ -59,7 +59,7 @@ internal static class RuleCheckModel
         corlib.Add(bitConverter);
         var nre = AddType("mscorlib.dll", "System", "NullReferenceException", false, TypeAttributes.Public);
         corlib.Add(nre);
-        var unsafeType = includeUnsafe ? AddType("mscorlib.dll", "System.Runtime.CompilerServices", "Unsafe", false, TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed) : null;
+        var unsafeType = includeUnsafe ? AddType("mscorlib.dll", "System.Runtime.CompilerServices", "Unsafe", false, (hiddenUnsafe ? TypeAttributes.NotPublic : TypeAttributes.Public) | TypeAttributes.Abstract | TypeAttributes.Sealed) : null;
         if (unsafeType is not null) corlib.Add(unsafeType);
         var helpers = runtimeHelpers ? AddType("mscorlib.dll", "System.Runtime.CompilerServices", "RuntimeHelpers", false, TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed) : null;
         if (helpers is not null) corlib.Add(helpers);
