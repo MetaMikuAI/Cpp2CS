@@ -1144,8 +1144,8 @@ internal static class ContractChecks
         var second = abi.Convention.IntegerArguments[1];
         var signature = new MachineSignature([], null, new AbiPiece(first, 64, 0), 0);
         MachineSignature Taking(int width) => signature with { Arguments = [new(0, fixture.Types.Int32, Transfer.Value, [new(second, width, 0)], width / 8, MemoryAccess.None)] };
-        // 局部写 5、调用、再读局部。held 是调用时第二个实参寄存器里的内容；joined 时它经另一条路径合流到调用。返回局部是否提升。
-        bool Promoted(MachineSignature? callee, Expr held, bool joined = false)
+        // 局部写 5、调用、再读局部。held 是调用时第二个实参寄存器里的内容；joined 时它经另一条路径合流到调用。shared 是共用入口的各个候选。返回读到的是否就是写入的值。
+        bool Private(MachineSignature? callee, Expr held, bool joined = false, params MachineSignature?[] shared)
         {
             Variable T(int id) => new(Storage.Temp(id), 1);
             Block[] blocks = [.. Enumerable.Range(0, joined ? 3 : 1).Select(i => new Block((ulong)i * 0x40) { End = (ulong)i * 0x40 + 0x40 })];
@@ -1161,15 +1161,28 @@ internal static class ContractChecks
                 new Return(0x98) { Value = new Load(new FrameAddress(-24), 32) }]);
             var function = new MachineFunction { Entry = 0, Range = new(0, 0xc0, CodeRegion.Managed, default), Blocks = [.. blocks] };
             function.Renumber();
-            var result = MemoryPromotion.Run(function, new([], null, null, 0), c => new(c, [], callee), abi, new Cpp2CS.Machine.Ssa.ConservativeCallModel(abi.Convention), abi.Convention.StackPointer);
-            return result.TryGet(out var layout, out _) && layout.Find(LocalSpace.Frame, -24, 4) is { Promoted: true };
+            MemoryPromotion.Run(function, new([], null, null, 0), c => new(c, [], callee) { IsFolded = shared.Length > 0, CandidateForms = [.. shared.Select(s => (new MethodRef(fixture.Read, [], []), s, (string?)null))] }, abi, new Cpp2CS.Machine.Ssa.ConservativeCallModel(abi.Convention), abi.Convention.StackPointer);
+            return function.Blocks[^1].Statements.OfType<Return>().Single().Value is Const { Value: 5 };
         }
         var address = new FrameAddress(-24);
-        check.True(Promoted(signature, address) && Promoted(signature, address, joined: true), "完整签名以外的寄存器残值不导致帧地址逃逸，经合流到达也一样");
-        check.True(!Promoted(null, address) && !Promoted(null, address, joined: true) && !Promoted(signature with { MethodInfo = new AbiPiece(second, 64, 0) }, address),
-            "反例：签名未知或隐藏实参占用的寄存器仍保留观察");
+        check.True(Private(signature, address) && Private(signature, address, joined: true), "完整签名以外的寄存器残值不导致帧地址逃逸，经合流到达也一样");
+        check.True(!Private(null, address) && !Private(null, address, joined: true), "反例：签名未知的调用可能读任何一个实参寄存器");
         var low = Fold.Insert(address, Expr.C(1, 8), 0);
-        check.True(Promoted(Taking(8), low) && !Promoted(Taking(64), low), "实参只占低 8 位时，高位里留下的地址不算传出；反例：读整个寄存器");
+        check.True(Private(Taking(8), low) && !Private(Taking(64), low) && !Private(Taking(64), address), "实参只占低 8 位时，高位里留下的地址不算传出；反例：读整个寄存器");
+        check.True(Private(signature, address, shared: [signature, signature]) && !Private(signature, address, shared: [signature, Taking(64)]) && !Private(signature, address, shared: [signature, null])
+            && !Private(null, address, shared: [signature, Taking(64)]), "共用入口的候选都不读那个寄存器才算残值；反例：选定的候选不读，另一个候选读，或签名不明");
+
+        // 结果写进调用方给的缓冲区，它的地址还留在寄存器里。
+        bool Returned(MachineSignature? callee)
+        {
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x40, CodeRegion.Managed, default), Blocks = [new(0) { End = 0x40, Statements = [
+                new Store(0, new Use(new Variable(second, 0), 64), Expr.C(5, 32)),
+                new Call(4, CallKind.Direct, Expr.C(1, 64)) { Sources = [first, second], Arguments = [Expr.C(0, 64), new Use(new Variable(second, 0), 64)] }, new Return(8)] }] };
+            function.Renumber();
+            var caller = new MachineSignature([], new(MachineSignature.ReturnIndex, fixture.Types.Int32, Transfer.ResultBuffer, [new(second, 64, 0)], 4, MemoryAccess.Write), null, 0);
+            return MemoryPromotion.Run(function, caller, c => new(c, [], callee), abi, new Cpp2CS.Machine.Ssa.ConservativeCallModel(abi.Convention), abi.Convention.StackPointer).TryGet(out _, out _);
+        }
+        check.True(Returned(signature) && !Returned(null), "结果缓冲区的地址留在不传参的寄存器里也不算流出；反例：签名未知");
     }
 
     /// <summary>

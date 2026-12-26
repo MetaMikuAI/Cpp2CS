@@ -109,32 +109,31 @@ internal sealed class MemoryPromotion
 
     /// <summary>
     /// 签名已知的调用只读签名占用的位，其余寄存器和高位里是先前留下的值。留在那里的局部地址没有交给谁：换成未定义值，只留读到的低位。
-    /// 地址往往经合流到达调用，途中的 φ 与保存随后没有人用，也就不算流出。
+    /// 地址往往经合流到达调用，途中的 φ 与保存随后没有人用，也就不算流出。几个方法共用的入口不看选定了哪一个：任何一个候选读的都算读，有候选的签名不明就不动。
     /// </summary>
     private bool DropResidualAddresses()
     {
-        var statements = function.Blocks.SelectMany(b => b.Statements).ToArray();
+        CollectDefinitions();
         var holding = new HashSet<Variable>();
-        bool Holds(Expr e) => e is FrameAddress || e is Use use && holding.Contains(use.Variable) || e is not Load && ExprMap.Children(e).Any(Holds);
-        for (var grown = true; grown;)
-        {
-            grown = false;
-            foreach (var statement in statements)
-                if (statement is Define define) grown |= !holding.Contains(define.Target) && Holds(define.Value) && holding.Add(define.Target);
-                else if (statement is Phi phi) grown |= !holding.Contains(phi.Target) && phi.Sources.Any(holding.Contains) && holding.Add(phi.Target);
-        }
+        bool Holds(Expr value) => Points(value) || value is Use use && holding.Contains(use.Variable) || value is not Load && ExprMap.Children(value).Any(Holds);
+        while (definitions.Count(d => !holding.Contains(d.Key) && Holds(d.Value) && holding.Add(d.Key))
+            + phis.Count(p => !holding.Contains(p.Key) && p.Value.Sources.Any(holding.Contains) && holding.Add(p.Key)) > 0) { }
         var changed = false;
         foreach (var block in function.Blocks)
             for (var i = 0; i < block.Statements.Count; i++)
             {
-                if (block.Statements[i] is not Call { Sources.Length: > 0 } call || shapes(call).Signature is not { } signature) continue;
+                if (block.Statements[i] is not Call { Sources.Length: > 0 } call) continue;
+                var shape = shapes(call);
+                var signatures = shape.IsFolded ? shape.CandidateForms.Select(f => f.Signature).ToArray() : [shape.Signature];
+                if (signatures.Length == 0 || signatures.Any(s => s is null)) continue;
+                var inputs = signatures.SelectMany(s => s!.Inputs).Select(p => p.Piece).ToLookup(p => p.Register, p => p.Width);
                 var arguments = call.Arguments.ToArray();
                 var first = arguments.Length - call.Sources.Length;
                 for (var k = first; k < arguments.Length; k++)
                 {
                     if (!Holds(arguments[k])) continue;
                     var (source, width) = (call.Sources[k - first], arguments[k].Width);
-                    var read = signature.Inputs.Where(p => p.Piece.Register == source).Select(p => p.Piece.Width).DefaultIfEmpty(0).Max();
+                    var read = inputs[source].DefaultIfEmpty(0).Max();
                     if (read < width) arguments[k] = read == 0 ? new Unknown($"{source} 不是实参", width, UnknownKind.Clobbered)
                         : Fold.Convert(ConvKind.ZeroExtend, Fold.Extract(arguments[k], 0, read), width);
                 }
@@ -142,6 +141,7 @@ internal sealed class MemoryPromotion
                 block.Statements[i] = call with { Arguments = arguments };
                 changed = true;
             }
+        frame = null;
         return changed;
     }
 
