@@ -931,6 +931,20 @@ internal static class FoldedCallChecks
         }
         check.Equal(((1, true), (1, true), (0, false)), (Shifted(BinOp.Shl, 3, 32), Shifted(BinOp.Shl, 32, 64), Shifted(BinOp.LShr, 3, 32)), "移位前后用到的位数相应换算：左移少用高位，右移多用高位");
 
+        // 返回值写进结构体单元里的一个字段，单元超出 128 位：只算写进去的那几位。
+        MethodDef[] Stored(int cell, int bits)
+        {
+            var storedCall = MakeRetCall();
+            var whole = new Variable(new Storage(Bank.Local, 0, cell), 1);
+            Expr part = bits == 64 ? new Use(r0, 64) : new Ir.Convert(ConvKind.Truncate, new Use(r0, 64), bits);
+            AnalyzeFolded(f, retEntry, [retByte, retInt], caller, [storedCall, new Define(0x14, whole, new Insert(new Unknown("原来的内容", cell, UnknownKind.Undefined), part, 64)),
+                new Store(0x18, new FrameAddress(-0x100), new Use(whole, cell)), new Return(0x1c)], out var storedBinding, out _);
+            return [.. (storedBinding.SurvivingCandidates ?? []).Select(c => c.Method)];
+        }
+        check.True(Stored(256, 8).Length == 2, "单元 256 位、写进 8 位：窄返回候选 Byte 保留存活");
+        check.True(Stored(160, 32) is [var ofField] && ofField == retInt, "单元 160 位、写进 32 位：Int32 保留存活，Byte 淘汰");
+        check.True(Stored(256, 64) is [], "反例：写进去的是全部 64 位");
+
         // B) 返回值被指针解引用：Int32 候选被淘汰，Object 候选唯一存活。
         const ulong ptrEntry = 0x4300;
         var retIntPtr = f.AddMethod(t, "RetIntPtr", MethodAttributes.Public | MethodAttributes.Static, f.Int32, 0x06000023);

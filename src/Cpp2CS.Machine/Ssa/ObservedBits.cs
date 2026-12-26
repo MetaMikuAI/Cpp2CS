@@ -16,14 +16,20 @@ public sealed class ObservedBits
     private readonly HashSet<Variable> wide = [];
     private readonly Stack<Variable> work = new();
     private readonly HashSet<Variable> queued = [];
+    /// <summary>超出 128 位的表达式里也逐层算到各个操作数；否则其中的变量都按全宽。</summary>
+    private readonly bool stepwise;
 
     public static ObservedBits Of(MachineFunction function) => new(function, null);
 
-    /// <summary>由调用方说明各条语句读取操作数的多少低位，说不清的（null）按操作数全宽。赋值和 φ 只往回传，已经删去的赋值不算。</summary>
+    /// <summary>
+    /// 由调用方说明各条语句读取操作数的多少低位，说不清的（null）按操作数全宽。赋值和 φ 只往回传，已经删去的赋值不算。
+    /// 结构体的单元可以超出 128 位，写进其中一个字段的值仍只算写进去的那几位。
+    /// </summary>
     public static ObservedBits Of(MachineFunction function, Func<Stmt, IEnumerable<(Expr Operand, int Bits)>?> reads) => new(function, reads);
 
     private ObservedBits(MachineFunction function, Func<Stmt, IEnumerable<(Expr Operand, int Bits)>?>? reads)
     {
+        stepwise = reads is not null;
         foreach (var statement in function.Blocks.SelectMany(b => b.Statements))
             if (statement is Define define) definitions.Add(define.Target, statement);
             else if (statement is Phi phi) definitions.Add(phi.Target, statement);
@@ -115,6 +121,11 @@ public sealed class ObservedBits
 
     private void Whole(Expr e)
     {
+        if (stepwise && e is not Use)
+        {
+            foreach (var child in ExprMap.Children(e)) Read(child, All(child.Width));
+            return;
+        }
         foreach (var use in ExprMap.Walk(e).OfType<Use>()) Read(use.Variable, All(use.Width));
     }
 }
