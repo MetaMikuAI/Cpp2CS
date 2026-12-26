@@ -7,8 +7,6 @@ namespace Cpp2CS.Recovery.Lowering;
 internal sealed record LoweredBody(ManagedBody? Body, IReadOnlyList<RecoveryHole> Holes,
     IReadOnlyDictionary<Variable, PendingConstruction> Constructions, int NextLocal)
 {
-    /// <summary>按原生代码直接写出、没有折回内联的同程序集访问。</summary>
-    public IReadOnlyList<Cpp2CS.Diagnostics.RuleTrace> Unfolded { get; init; } = [];
     public IReadOnlyList<CallResolution> Calls { get; init; } = [];
     public bool HasAmbiguousFoldedCall { get; init; }
 }

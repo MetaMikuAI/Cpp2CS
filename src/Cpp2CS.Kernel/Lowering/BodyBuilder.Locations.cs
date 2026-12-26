@@ -234,18 +234,8 @@ internal sealed partial class BodyBuilder
             // 中间是引用时取出来就行，写的是它指的对象：不可访问也有 getter 可以代替。中间是值类型才需要它的地址。
             if (store && !last && types.Kind(type) == TypeKind.Struct && !fields.Accessible(path[i], value.Type))
             {
-                var reason = $"内存 写入经过不可访问的值类型字段 {path[i].Field}";
-                if (path[i].Field.Owner.Assembly != analysis.Method.Method.Owner.Assembly
-                    || Inlining.InlineProof.SharedArgument(analysis.Method, path[i].DeclaringType))
-                {
-                    // 只能来自被内联的方法（如构建器写自己的字段）：待内联的逆证明覆盖，证明不成立时记为洞。
-                    value = new FieldValue(value, path[i], type, Width(type)) { Pending = new(address, reason, true) };
-                    if (types.Kind(type) == TypeKind.Struct) value = new AddressValue(value);
-                    continue;
-                }
-                unfolded.Add(new Cpp2CS.Diagnostics.RuleTrace(Inlining.InlineProof.UnfoldedRule, address, Cpp2CS.Diagnostics.RewriteStatus.Applied, "same-assembly-path", reason, null));
-                value = new FieldValue(value, path[i], type, Width(type)) { Unfolded = true };
-                if (types.Kind(type) == TypeKind.Struct) value = new AddressValue(value);
+                // 只能来自被内联的方法（如自动属性的 set、构建器写自己的字段）：待内联的逆证明覆盖；证明不成立时，同一程序集的照原样写出，其余记为洞。
+                value = new AddressValue(new FieldValue(value, path[i], type, Width(type)) { Pending = new(address, $"内存 写入经过不可访问的值类型字段 {path[i].Field}", true) });
                 continue;
             }
             value = (store ? null : OverlappingPieces(value, path[i], type, address)) ?? FieldAccess(value, path[i], type, store && last, address);

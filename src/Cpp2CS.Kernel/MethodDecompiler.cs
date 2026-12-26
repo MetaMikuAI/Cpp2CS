@@ -259,18 +259,17 @@ public sealed class MethodDecompiler
         var body = ConstrainedReceivers.Run(ReferenceViews.Run(LeafCopies.Run(LocalCoalescing.Run(recovered.Body), types), types), types);
         analysis.Trace?.Managed("locals", body);
         var holes = lowered.Holes.Concat(recovered.Holes).DistinctBy(h => (h.Address, h.Reason)).ToArray();
-        var unfolded = lowered.Unfolded.Concat(recovered.Rules).ToArray();
         return holes.Length == 0
             ? new(analysis.Method, analysis.Entry, body, [])
             {
-                Rules = unfolded,
+                Rules = recovered.Rules,
                 Calls = lowered.Calls,
                 HasAmbiguousFoldedCall = lowered.HasAmbiguousFoldedCall,
             }
             : new(analysis.Method, analysis.Entry, null, holes)
             {
                 Partial = body,
-                Rules = unfolded,
+                Rules = recovered.Rules,
                 Calls = lowered.Calls,
                 HasAmbiguousFoldedCall = lowered.HasAmbiguousFoldedCall,
             };

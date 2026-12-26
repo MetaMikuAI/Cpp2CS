@@ -34,7 +34,6 @@ internal sealed partial class BodyBuilder
     private readonly Dictionary<OpSym, List<(Block Block, int Index)>> computed = [];
     private readonly HashSet<PhiSym> phis = [];
     private readonly List<RecoveryHole> holes = [];
-    private readonly List<Cpp2CS.Diagnostics.RuleTrace> unfolded = [];
     private readonly List<CallResolution> callResolutions = [];
     private readonly HashSet<Block> ambiguousFoldedBlocks = [];
     private readonly Dictionary<ResultSym, Call> constructions = [];
@@ -276,7 +275,6 @@ internal sealed partial class BodyBuilder
         analysis.Trace?.Managed("entries", body);
         return new(body, holes.DistinctBy(h => (h.Address, h.Reason)).ToArray(), new Dictionary<Variable, PendingConstruction>(pendingConstructions), nextLocal)
         {
-            Unfolded = unfolded.DistinctBy(u => (u.Site, u.Detail)).ToArray(),
             Calls = callResolutions,
             HasAmbiguousFoldedCall = ambiguousFoldedBlocks.Any(reachable.Contains),
         };

@@ -132,6 +132,30 @@ internal static partial class InlineRulesChecks
         Access_ArrayDataOfNull(check);
         Access_LeftCallKeepsReason(check);
         Access_AddressOfHiddenField(check);
+        Access_StructFieldWrittenByLeaves(check);
+    }
+
+    /// <summary>自动属性 Hit { set; } 内联之后按叶子写进值类型的私有字段：折回 set；折不回时同一程序集的照原样写，别的程序集的留洞。</summary>
+    private static void Access_StructFieldWrittenByLeaves(Assertions check)
+    {
+        foreach (var inside in new[] { true, false })
+        {
+            var f = new Lab();
+            var (hit, parts) = f.Open("Hit", ("x", f.E.Int32), ("y", f.E.Int32));
+            var data = f.Class("Data");
+            var held = f.E.AddField(data, "hit", FieldAttributes.Private, Env.Ref(hit));
+            var setter = f.Instance(data, "set_Hit", f.E.Void, ("value", Env.Ref(hit)));
+            var template = f.One(setter, new ManagedStore(1, f.Field(new ArgumentValue(-1, Env.Ref(data), 64), held), f.Arg(0, Env.Ref(hit))), new ManagedReturn(2, null));
+            var caller = f.Method(inside ? f.Pool : f.Host, "Move", f.E.Void, ("d", Env.Ref(data)), ("h", Env.Ref(hit)));
+            ManagedStore Leaf(ulong at, int i) => new(at, f.Field(new AddressValue(f.Field(f.Arg(0, Env.Ref(data)), held, at, true)), parts[i]), f.Field(f.Arg(1, Env.Ref(hit)), parts[i]));
+            var (whole, part) = (Folded(true), Folded(false));
+            check.True(Lab.Found(whole, setter) is not null && whole.Holes.Count == 0 && !whole.Rules.Any(r => r.Rule == InlineProof.UnfoldedRule), "访问权限：逐个字段写满的结构体，折回属性的 set");
+            // 反例：只写了一个字段，不是给整个属性赋值。
+            check.True(Lab.Found(part, setter) is null && (inside ? part.Holes.Count == 0 && part.Rules.Any(r => r.Rule == InlineProof.UnfoldedRule) : part.Holes.Count > 0),
+                inside ? "反例：折不回时同一程序集的照原样写出，并留下原因" : "反例：折不回时别的程序集的留洞");
+
+            TemplateResult Folded(bool both) => f.Fold(caller, f.One(caller, [f.NotNull(0xf, f.Arg(0, Env.Ref(data))), Leaf(0x10, 0), .. both ? [Leaf(0x14, 1)] : Array.Empty<ManagedStatement>(), new ManagedReturn(0x18, null)]), (setter, template));
+        }
     }
 
     /// <summary>SetStruct(ref image.m_type, value) 是属性的 set 内联剩下的：取的是字段的地址，不能因为有 get 就当作读它的内容。</summary>
