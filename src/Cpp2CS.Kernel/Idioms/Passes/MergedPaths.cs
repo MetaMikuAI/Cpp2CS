@@ -174,7 +174,7 @@ internal static class MergedPaths
             if (made.Count < 2) yield break;
             foreach (var (block, call) in calls)
                 if (call is { Op: null, Arguments: [Use { Width: 64 } subject, ..] })
-                    foreach (var demand in Separate(Joins(subject).Where(j => j.Phi.Sources.All(made.Contains)), block, call, v => v)) yield return demand;
+                    foreach (var demand in Separate(Joins(subject).Where(j => j.Phi.Sources.All(made.Contains)), block, call, v => v, loops: true)) yield return demand;
         }
 
         /// <summary>值经转抄、运算和逐层合流来自哪些 φ。</summary>
@@ -198,16 +198,16 @@ internal static class MergedPaths
             return found;
         }
 
-        /// <summary>能沿直线到达 to 的合流块，各入边在这些 φ 上的身份不全相同时要拆开。</summary>
-        private IEnumerable<MergeSplitting.Demand> Separate(IEnumerable<(Block Block, Phi Phi)> found, Block to, Stmt? last, Func<Variable, object> identity)
+        /// <summary>能沿直线到达 to 的合流块，各入边在这些 φ 上的身份不全相同时要拆开。loops 表示循环头也拆：进循环前与循环体末尾各新建一个对象，循环头才构造。</summary>
+        private IEnumerable<MergeSplitting.Demand> Separate(IEnumerable<(Block Block, Phi Phi)> found, Block to, Stmt? last, Func<Variable, object> identity, bool loops = false)
         {
             foreach (var group in found.GroupBy(j => j.Block, j => j.Phi))
-                if (Leads(group.Key, to) && Demand(group.Key, [.. group], group.Key == to ? last : null, identity) is { } demand) yield return demand;
+                if (Leads(group.Key, to) && Demand(group.Key, [.. group], group.Key == to ? last : null, identity, loops) is { } demand) yield return demand;
         }
 
-        private MergeSplitting.Demand? Demand(Block merge, Phi[] phis, Stmt? last, Func<Variable, object> identity)
+        private MergeSplitting.Demand? Demand(Block merge, Phi[] phis, Stmt? last, Func<Variable, object> identity, bool loops)
         {
-            if (merge.Predecessors.Count < 2 || Loops(merge)) return null;
+            if (merge.Predecessors.Count < 2 || !loops && Loops(merge)) return null;
             var known = new Dictionary<object, int>();
             int Label(object value) => known.TryGetValue(value, out var label) ? label : known[value] = known.Count;
             var groups = Enumerable.Range(0, merge.Predecessors.Count).Select(edge => Label(string.Join(',', phis.Select(p => Label(identity(p.Sources[edge])))))).ToArray();

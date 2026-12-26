@@ -146,6 +146,16 @@ internal static class MergedPathChecks
         check.True(shared.Split && Count(shared.Function, constructor) == 2 && Count(shared.Function, other) == 1, "构造之后的调用只留一份");
         check.True(!Merged("Node", [Use(0x14, constructor, left)], [Use(0x30, other, merged), new Return(0x34)]).Split, "反例：对象已经各自构造完才合流");
         check.True(!Merged("Node", [], [new Return(0x34) { Value = new Use(merged, 64) }]).Split, "反例：合流之后没有构造");
+        // 进循环前与每一轮末尾各新建一个，循环头才构造。
+        (int Calls, int Errors) Repeated(bool made)
+        {
+            var function = Graph((0, [Allocate(0, left, "Node"), new Jump(0x8, 0x10)]), (0x10, [new Phi(0x10, merged, [left, right]), Use(0x10, constructor, merged), Use(0x14, other, argument), new Branch(0x18, new Compare(Cond.Ne, new Use(argument, 64), Expr.C(0, 64)), 0x20, 0x30)]),
+                (0x20, [made ? Allocate(0x20, right, "Node") : new Define(0x20, right, new Use(merged, 64)), new Jump(0x28, 0x10)]), (0x30, [new Return(0x30)]));
+            new IdiomState(new IdiomRewriter(facts), function).SplitMergedPaths();
+            return (Count(function, constructor) * 10 + Count(function, other), SsaCheck.Verify(function, Dominators.Compute(function)).Count);
+        }
+        check.True(Repeated(true) == (21, 0), "进循环前与每轮末尾各新建一个，循环头的构造分到两处，之后的调用只留一份");
+        check.True(Repeated(false) == (11, 0), "反例：循环里用的一直是同一个对象，循环头不拆");
         // 先选类、再分配、再构造：两个类的构造函数折叠在一个入口，选定类之后都要分开。
         var (node, leaf) = (Value("Node"), Value("Leaf"));
         MachineFunction Chosen(DefinitionRef second)
