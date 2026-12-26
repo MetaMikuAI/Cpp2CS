@@ -49,9 +49,9 @@ internal static class MergeSplitting
         && merge.Predecessors.Distinct().Count() == merge.Predecessors.Count && !merge.Successors.Contains(merge) && merge.Predecessors.All(p => !p.IsLandingPad && Enters(p, merge)) && KeepsRegions(function, merge);
 
     /// <summary>
-    /// 拆开之后，每个调用所在的 try 与处理块都不变。会变的只有两种：
-    /// 合流块就是某个 try 的入口（各抛出块的最近公共支配者），拆开后入口移到前面，前驱里不受保护的调用被并进 try；
-    /// 合流块里有调用，又有前驱在处理块里而合流块不在，那一份副本就落进处理块：合流块受保护时副本脱离保护，外面还有一层 try 时副本随处理块并进外层。
+    /// 拆开之后，没有调用换了保护。会换的有两种：合流块就是某个 try 的入口（各抛出块的最近公共支配者），拆开后入口移到前面，前驱里不受保护的调用被并进 try；
+    /// 合流块里有调用，保护它的处理块又跳回这里，那一份副本落进这个处理块，不再受它保护。
+    /// 正常路径与处理块在结尾共用的调用照拆；副本不受保护、处理块外面却还有一层 try 时，由区域构建拒绝并进外层。
     /// 落地块之后不做事的直线路径随后会收缩掉，几个落地块也就并成一个，所以收缩前后的两种归法都要看。
     /// </summary>
     private static bool KeepsRegions(MachineFunction function, Block merge)
@@ -59,25 +59,9 @@ internal static class MergeSplitting
         var throwing = function.Blocks.Where(b => b.Handler is not null).ToArray();
         if (throwing.Length == 0) return true;
         var dominators = Dominators.Compute(function);
-        var calls = merge.Statements.Any(s => s is Call);
-        var regions = throwing.GroupBy(b => b.Handler!).Concat(throwing.GroupBy(b => Landing(b.Handler!)))
-            .Select(g => (Handler: g.Key, Throwing: g.ToArray(), Entry: g.Select(b => b.Index).Aggregate(dominators.Common))).ToArray();
-        return regions.All(region => region.Entry != merge.Index && !(calls && Enters(region.Handler) && (merge.Handler is not null || Nested(region))));
-
-        bool Enters(Block handler) => !dominators.Dominates(handler.Index, merge.Index) && merge.Predecessors.Any(p => dominators.Dominates(handler.Index, p.Index));
-        // 外层 try 的入口支配内层的入口，从内层还能走到外层的抛出块。
-        bool Nested((Block Handler, Block[] Throwing, int Entry) inner) => regions.Any(outer => Landing(outer.Handler) != Landing(inner.Handler)
-            && dominators.Dominates(outer.Entry, inner.Entry) && Reaches(inner.Throwing, outer.Throwing));
-    }
-
-    private static bool Reaches(IEnumerable<Block> from, Block[] targets)
-    {
-        var seen = new HashSet<Block>();
-        var work = new Stack<Block>(from.SelectMany(b => b.Successors));
-        while (work.TryPop(out var block))
-            if (targets.Contains(block)) return true;
-            else if (seen.Add(block)) foreach (var next in block.Successors) work.Push(next);
-        return false;
+        return throwing.GroupBy(b => b.Handler!).Concat(throwing.GroupBy(b => Landing(b.Handler!))).All(region => region.Select(b => b.Index).Aggregate(dominators.Common) != merge.Index
+            && !(merge.Handler is { } own && Landing(own) == Landing(region.Key) && merge.Statements.Any(s => s is Call)
+                && !dominators.Dominates(region.Key.Index, merge.Index) && merge.Predecessors.Any(p => dominators.Dominates(region.Key.Index, p.Index))));
     }
 
     /// <summary>落地块之后不做事的直线路径走到的块。</summary>
