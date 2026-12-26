@@ -306,6 +306,19 @@ public sealed class IdiomRewriter(ProgramFacts facts)
         /// </summary>
         public Expr Full(Expr expr) => full.Of(expr);
 
+        /// <summary>
+        /// 展开按条件选出的地址：选的是哪几个展开，条件里只代入不读内存的定义。条件是在选择那里算的，连着里面的读取一起搬到用它的地方，
+        /// 就越过了中间的写入和调用；条件自己直接读内存的，这个变量不展开。
+        /// </summary>
+        public Expr Choices(Expr expr, int depth = 8)
+        {
+            if (depth == 0) return expr;
+            if (expr is Select choice) return choice with { Condition = Pure(choice.Condition), True = Choices(choice.True, depth - 1), False = Choices(choice.False, depth - 1) };
+            if (expr is not Use use || !values.TryGetValue(use.Variable, out var value) || value is not (Use or Select)) return Expand(expr, depth);
+            if (ExprMap.Walk(value).OfType<Select>().Any(s => ExprMap.Walk(s.Condition).Any(e => e is Load or Intrinsic or Unknown))) return expr;
+            return Fold.Convert(ConvKind.Truncate, Choices(value, depth - 1), use.Width);
+        }
+
         public Expr Expand(Expr expr, int depth = 8) => depth == 0 ? expr : Fold.Simplify(ExprMap.Map(expr, e =>
             e is Use use && values.TryGetValue(use.Variable, out var value)
                 ? Fold.Convert(ConvKind.Truncate, Expand(value, depth - 1), use.Width)

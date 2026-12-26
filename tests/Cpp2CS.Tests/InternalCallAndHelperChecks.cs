@@ -417,6 +417,22 @@ internal static class InternalCallAndHelperChecks
             "InitMetadata 的 Select 含未登记地址时不改写");
         check.True(!RewriteInitMetadata(facts, Expr.C(0x9008, 64), out var plain, out _) && plain.lazyValues.Count == 0,
             "InitMetadata 的实参不是已登记槽地址时不改写");
+
+        // 按字段选字符串：字段在调用之前读，字符串在调用之后取。判断仍用调用之前读到的值。
+        var (before, chosen, text) = (new Variable(Storage.Gpr(8), 1), new Variable(Storage.Gpr(9), 1), new Variable(Storage.Gpr(1), 1));
+        var field = new Load(new Binary(BinOp.Add, new Use(new Variable(Storage.Gpr(0), 0), 64), Expr.C(0x18, 64), 64), 32);
+        (bool Changed, Expr Text) Choose(Expr tested)
+        {
+            var block = new Block(0) { End = 0x20, Statements = [new Define(0, before, new Ir.Convert(ConvKind.ZeroExtend, field, 64)),
+                new Define(4, chosen, new Select(new Compare(Cond.Eq, tested, Expr.C(0, 32)), Expr.C(slotA, 64), Expr.C(slotB, 64), 64)),
+                new Call(8, CallKind.Direct, Expr.C(0x9100, 64)) { Arguments = [new Use(new Variable(Storage.Gpr(0), 0), 64)], Sources = [Storage.Gpr(0)] },
+                new Define(0xc, text, new Load(new Use(chosen, 64), 64)), new Return(0x10) { Value = new Use(text, 64) }] };
+            var function = new MachineFunction { Entry = 0, Range = new CodeFunction(0, 0x20, CodeRegion.Managed, BoundaryEvidence.EhFrame), Blocks = [block] };
+            return (new IdiomState(new IdiomRewriter(new ProgramFacts(facts)), function).StringSlotChoices(), ((Define)block.Statements[3]).Value);
+        }
+        check.True(Choose(new Use(before, 32)) is (true, Select { Condition: Compare { Left: Use { Variable: var kept } }, True: Symbol { Value: "slot0" }, False: Symbol { Value: "slot1" } }) && kept == before,
+            "按条件选的字符串改写后，条件仍是调用之前读到的值");
+        check.True(Choose(field) is (false, Load), "条件自己读内存时，不把这次读取搬到调用之后");
     }
 
     /// <summary>较新的编译器和较早的运行时写出的同一批函数：标志在奇数偏移上先算地址再读，查接口之前先调用别的函数，加锁之后才读方法的 RGCTX。</summary>

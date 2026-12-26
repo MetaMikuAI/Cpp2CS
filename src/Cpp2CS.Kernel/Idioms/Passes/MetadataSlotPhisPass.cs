@@ -57,7 +57,7 @@ internal static class MetadataSlotPhisPass
                 var choices = new List<(Expr Value, UsageSlot[] Slots)>();
                 foreach (var source in phi.Sources)
                 {
-                    var expression = definitions.Expand(new Use(source, source.Width));
+                    var expression = definitions.Choices(new Use(source, source.Width));
                     var collected = new List<UsageSlot>();
                     if (MapAddress(expression, collected) is not { } value) return null;
                     choices.Add((value, collected.ToArray()));
@@ -131,7 +131,7 @@ internal static class MetadataSlotPhisPass
                 }
                 if (statement is not Call call || call.Kind != CallKind.Direct || state.owner.HelperOf(call)?.Kind != HelperKind.InitMetadata
                     || call.Defines.Length > 1 || call.Arguments.Length == 0) continue;
-                var expanded = definitions.Expand(call.Arguments[0]);
+                var expanded = definitions.Choices(call.Arguments[0]);
                 var usedTargets = new HashSet<Variable>();
                 var mappedArgument = Replace(expanded, usedTargets);
                 if (usedTargets.Count == 0 || ReferenceEquals(mappedArgument, expanded)) continue;

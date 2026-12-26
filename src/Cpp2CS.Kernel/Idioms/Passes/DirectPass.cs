@@ -25,7 +25,7 @@ internal static class DirectPass
         }
 
         if (helper.Kind == HelperKind.InitMetadata && args.Length > 0
-            && state.SlotValue(state.defs.Expand(args[0]), out var initializedSlots) is { } initializedValue && initializedSlots.Length > 0)
+            && state.SlotValue(state.defs.Choices(args[0]), out var initializedSlots) is { } initializedValue && initializedSlots.Length > 0)
         {
             state.Result.InitializedSlots.UnionWith(initializedSlots.Select(s => s.Address));
             state.Result.Hit(Template.LazyMetadataInit);

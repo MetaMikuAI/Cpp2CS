@@ -15,10 +15,7 @@ internal static class StringSlotChoicesPass
                 {
                     if (part is not Load { Width: 64 } load)
                         return null;
-                    var address = load.Address;
-                    for (var depth = 0; depth < 8 && address is Use use && definitions.Raw(use.Variable) is { } value; depth++)
-                        address = value;
-                    if (address is not Select || state.SlotValue(definitions.Expand(address), out var slots) is not { } choice || slots.Any(s => s.Usage.Kind != UsageKind.StringLiteral))
+                    if (definitions.Choices(load.Address) is not Select address || state.SlotValue(address, out var slots) is not { } choice || slots.Any(s => s.Usage.Kind != UsageKind.StringLiteral))
                         return null;
                     changed = true;
                     state.Result.ReadSlots.UnionWith(slots.Select(s => s.Address));
