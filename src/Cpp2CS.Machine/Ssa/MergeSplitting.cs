@@ -46,18 +46,29 @@ internal static class MergeSplitting
 
     private static bool Splittable(MachineFunction function, Block merge) => !merge.IsLandingPad && merge.Predecessors.Count >= 2
         && merge.Statements.Count <= MaxStatements && merge.Predecessors.Count * merge.Statements.Count <= MaxCopiedStatements
-        && merge.Predecessors.Distinct().Count() == merge.Predecessors.Count && !merge.Successors.Contains(merge) && merge.Predecessors.All(p => !p.IsLandingPad && Enters(p, merge)) && !OpensTry(function, merge);
+        && merge.Predecessors.Distinct().Count() == merge.Predecessors.Count && !merge.Successors.Contains(merge) && merge.Predecessors.All(p => !p.IsLandingPad && Enters(p, merge)) && KeepsRegions(function, merge);
 
     /// <summary>
-    /// 合流块是某个 try 的入口：正好是同一处理块各抛出块的最近公共支配者。这时拆开，公共支配者会移到前面，前驱里不受保护的调用被并进 try。
-    /// 不是入口的可以拆：真正的入口要么支配合流块，也就支配它的每份副本；要么在合流块之后，只有一份。两种情形入口都不外移。
+    /// 拆开之后，每个调用所在的 try 与处理块都不变。try 的入口是各抛出块的最近公共支配者，处理块是落地块支配的块，所以看这两处与合流块的支配关系：
+    /// 合流块就是入口时，拆开后入口移到前面，前驱里不受保护的调用被并进 try；入口或落地块支配某个前驱、却不支配合流块时，那一份副本会落进 try 或处理块。
+    /// 落地块之后不做事的直线路径随后会收缩掉，几个落地块也就并成一个，所以收缩前后的两种归法都要看。
     /// </summary>
-    private static bool OpensTry(MachineFunction function, Block merge)
+    private static bool KeepsRegions(MachineFunction function, Block merge)
     {
-        var regions = function.Blocks.Where(b => b.Handler is not null).GroupBy(b => b.Handler, b => b.Index).ToArray();
-        if (regions.Length == 0) return false;
+        var throwing = function.Blocks.Where(b => b.Handler is not null).ToArray();
+        if (throwing.Length == 0) return true;
         var dominators = Dominators.Compute(function);
-        return regions.Any(throwing => throwing.Aggregate(dominators.Common) == merge.Index);
+        bool Kept(int anchor) => dominators.Dominates(anchor, merge.Index) || !merge.Predecessors.Any(p => dominators.Dominates(anchor, p.Index));
+        return throwing.GroupBy(b => b.Handler!).Concat(throwing.GroupBy(b => Landing(b.Handler!)))
+            .All(region => region.Select(b => b.Index).Aggregate(dominators.Common) is var entry && entry != merge.Index && Kept(entry) && Kept(region.Key.Index));
+    }
+
+    /// <summary>落地块之后不做事的直线路径走到的块。</summary>
+    private static Block Landing(Block pad)
+    {
+        var visited = new HashSet<Block>();
+        while (visited.Add(pad) && pad.Successors is [var next] && !pad.Statements.Any(s => s is Call or Store or OrderedAccess)) pad = next;
+        return pad;
     }
 
     /// <summary>前驱这条边切得开：跳转、两个去向不同的条件分支，或者经落空进入。跳转表的去向要核对，不在中间加块。</summary>
