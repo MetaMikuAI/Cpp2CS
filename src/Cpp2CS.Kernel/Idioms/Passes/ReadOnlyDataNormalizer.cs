@@ -16,15 +16,20 @@ internal static class ReadOnlyDataNormalizer
             value is Use use && definitions.TryGetValue(use.Variable, out var definition) && definition.Width >= use.Width
                 && !ExprMap.Walk(definition).Any(e => e is Load or Ir.Read or Intrinsic or Unknown)
                 ? Address(Fold.Convert(ConvKind.Truncate, definition, use.Width), depth + 1) : null));
-        var jumpLoads = new HashSet<Load>();
-        var visited = new HashSet<Variable>();
-        void JumpValues(Expr expression)
+        HashSet<Load> Feeding(IEnumerable<Expr> targets)
         {
-            foreach (var part in ExprMap.Walk(expression))
-                if (part is Load load) jumpLoads.Add(load);
-                else if (part is Use use && visited.Add(use.Variable) && definitions.TryGetValue(use.Variable, out var value)) JumpValues(value);
+            var loads = new HashSet<Load>();
+            var visited = new HashSet<Variable>();
+            var pending = new Stack<Expr>(targets);
+            while (pending.TryPop(out var expression))
+                foreach (var part in ExprMap.Walk(expression))
+                    if (part is Load load) loads.Add(load);
+                    else if (part is Use use && visited.Add(use.Variable) && definitions.TryGetValue(use.Variable, out var value)) pending.Push(value);
+            return loads;
         }
-        foreach (var jump in function.Blocks.SelectMany(b => b.Statements).OfType<IndirectJump>()) JumpValues(jump.Target);
+        var jumpLoads = Feeding(function.Blocks.SelectMany(b => b.Statements).OfType<IndirectJump>().Select(j => j.Target));
+        // 提升时没有解析的跳转表当成了尾调用。Windows 的表放在代码段里，只有求这种目标的读取才从那里取。
+        var tailLoads = Feeding(function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Where(c => c.Kind == CallKind.TailIndirect).Select(c => c.Target));
         var changed = false;
         Expr Rewrite(Expr expression, Block block, Expr[] guards) => ExprMap.Map(expression, value =>
                 {
@@ -62,7 +67,7 @@ internal static class ReadOnlyDataNormalizer
                     if (count is < 1 or > 256) return null;
                     var size = count * load.Width / 8;
                     var pointers = load.Width == 64 && (table.Value & 7) == 0 && ReadOnlyPointers(table.Value, size);
-                    if (!pointers && !Readable(table.Value, size)) return null;
+                    if (!pointers && !Readable(table.Value, size, tailLoads.Contains(load))) return null;
                     Expr Cell(int index) => pointers ? Expr.C(image.RelocatedPointer(table.Value + (ulong)index * 8)!.Value, 64)
                         : Read(table.Value + (ulong)index * (ulong)load.Width / 8, load.Width);
                     Expr result = Cell(count - 1);
@@ -119,10 +124,10 @@ internal static class ReadOnlyDataNormalizer
             return 0;
         }
 
-        bool Readable(ulong address, int size)
+        bool Readable(ulong address, int size, bool code = false)
         {
             var section = image.SectionAt(address);
-            if (section is null || section.Executable || (section.Flags & 1) != 0 || !section.Contains(address + (ulong)size - 1)
+            if (section is null || section.Executable && !code || (section.Flags & 1) != 0 || !section.Contains(address + (ulong)size - 1)
                 || image.ReadUpTo(address, size).Length != size) return false;
             for (var offset = -7; offset < size; offset++)
                 if (image.RelocatedPointer(unchecked(address + (ulong)offset)) is not null || image.Imports.ContainsKey(unchecked(address + (ulong)offset))) return false;

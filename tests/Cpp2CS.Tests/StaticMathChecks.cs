@@ -178,7 +178,8 @@ internal static class StaticMathChecks
     }
 
     /// <summary>只有一个只读数据节的映像，节里依次是 Names。</summary>
-    internal static ImageDocument TextImage()
+    /// <param name="code">字符串所在的节可执行。</param>
+    internal static ImageDocument TextImage(bool code = false)
     {
         const int Headers = 0x100, SectionNames = 0x200;
         var text = Encoding.ASCII.GetBytes(string.Concat(Names.Select(n => n + "\0")));
@@ -195,7 +196,7 @@ internal static class StaticMathChecks
             var at = Headers + 64 * index;
             Word(at, name); Word(at + 4, type); Long(at + 8, flags); Long(at + 16, address); Long(at + 24, offset); Long(at + 32, (ulong)size);
         }
-        Section(1, 1, 1, 2, Strings, Strings, text.Length);
+        Section(1, 1, 1, code ? 6UL : 2, Strings, Strings, text.Length);
         Section(2, 9, 3, 0, 0, SectionNames, names.Length);
         text.CopyTo(bytes, (int)Strings);
         names.CopyTo(bytes, SectionNames);
