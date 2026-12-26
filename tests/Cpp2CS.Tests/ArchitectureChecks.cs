@@ -399,7 +399,8 @@ internal static class ArchitectureChecks
             var leftTarget = new Variable(Storage.Gpr(9), 1);
             var rightTarget = new Variable(Storage.Gpr(9), 2);
             var mergedTarget = new Variable(Storage.Gpr(9), 3);
-            var head = new Block(0) { Statements = [new Branch(0, Expr.C(1, 1), 4, 8)] };
+            // 两条路径都走得到：条件是常量时拆开之后的清理会去掉一条，剩下一份副本看不出身份是否各自独立。
+            var head = new Block(0) { Statements = [new Branch(0, new Compare(Cond.Ne, new Use(new Variable(Storage.Gpr(8), 0), 64), Expr.C(0, 64)), 4, 8)] };
             var left = new Block(4) { Statements = [new Define(4, leftTarget, new Symbol(SymbolKind.Method, first)), new Jump(4, 12)] };
             var right = new Block(8) { Statements = [new Define(8, rightTarget, new Symbol(SymbolKind.Method, sameTarget ? first : second)), new Jump(8, 12)] };
             var call = new Call(12, tail ? CallKind.TailIndirect : CallKind.Indirect, new Use(mergedTarget, 64));
@@ -413,7 +414,8 @@ internal static class ArchitectureChecks
             check.Equal(1, MergeSplitting.Run(function, () => function.Blocks.Contains(merge) ? [new(merge)] : [], new ConservativeCallModel(facts.Abi.Convention), new SplitLabels()),
                 "共享调用尾部可拆回两条入边");
             var copies = function.Blocks.SelectMany(b => b.Statements).OfType<Call>().ToArray();
-            check.True(copies.Length == 2 && copies.Select(c => c.Site).Distinct().Count() == 2,
+            check.Equal(2, copies.Length, "两条入边各有一份调用");
+            check.True(copies.Select(c => c.Site).Distinct().Count() == 2 && copies.All(c => !ReferenceEquals(c.Site, call.Site)),
                 "尾部拆分后的调用点身份互不相同");
             check.True(copies.All(c => ReferenceEquals(c.Site.Origin, call.Site)), "尾部调用副本保留来源身份");
             if (copies.Select(c => c.Site).Distinct().Count() != 2) continue;
