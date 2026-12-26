@@ -95,6 +95,9 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         {
             cellTypes = [];
             var evidence = new Dictionary<Cell, HashSet<TypeRef>>();
+            // 折叠的入口本来就要靠单元的类型才选得出方法：有确切调用说得清时，不拿它反过来作证。
+            var firm = new HashSet<Cell>();
+            var certain = true;
             var pointerCells = new HashSet<Cell>();
             var partial = new HashSet<Cell>();
             void Note(Sym pointer, TypeRef? type)
@@ -113,14 +116,16 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                         foreach (var source in select.Args.Skip(1)) pending.Push(source);
                     else if (value is LocalSym local && memory.Find(local.Space, local.Offset, 1) is { Promoted: false } target && target.Start == local.Offset)
                     {
-                        if (!evidence.TryGetValue(target, out var set)) evidence[target] = set = [];
-                        set.Add(type);
+                        if (!certain && firm.Contains(target)) continue;
+                        if (certain ? firm.Add(target) : !evidence.ContainsKey(target)) evidence[target] = [];
+                        evidence[target].Add(type);
                     }
                 }
             }
             foreach (var call in values.Function.Blocks.SelectMany(b => b.Statements).OfType<Call>())
             {
                 var operands = values.Operands(call);
+                certain = !shapes(call).IsFolded;
                 if (call.Op is { Kind: OpKind.Box, Operand: TypeRef boxed } && operands.Count > 2) Note(operands[2], boxed);
                 // 按次序选定的折叠调用，签名取自选定的候选。
                 if ((shapes(call).Signature ?? (tieBreaks.TryGetValue(call, out var decided) && decided.Method is { } picked ? Abi.Machine(picked, out _) : null)) is not { } signature

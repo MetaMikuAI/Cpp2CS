@@ -51,6 +51,7 @@ internal static class EscapedBufferChecks
         Views(check, f, host, caller);
         Clears(check, f, caller);
         Unread(check, f, host, caller);
+        Shared(check, f, host, caller);
 
         // 保存区：只写过一次，写的是不传实参的寄存器的入口值。
         // 每次写入之后都把同一帧里的一个地址传给别人，写入才不会当作没人读或被覆盖而删去。
@@ -70,6 +71,29 @@ internal static class EscapedBufferChecks
         check.True(Saved(Entry(preserved)) is [true], "被调方保存寄存器的入口值写进的那一格是保存区");
         check.True(Saved(Entry(Storage.Gpr(30))) is [true], "返回地址也存在保存区里");
         check.True(Saved(Entry(Storage.Gpr(0))) is [false] && Saved(Entry(preserved), Expr.C(0, 64)) is [false], "反例：写的是形参，或者还写过别的值，不是保存区");
+    }
+
+    /// <summary>几个方法共用一个入口时，选哪一个要靠局部的类型，选出来的签名不能反过来推翻确切的调用给出的类型。</summary>
+    private static void Shared(Assertions check, FoldedCallChecks.Fixture f, TypeDef host, MethodDef caller)
+    {
+        var token = 0x06000780u;
+        DefinitionRef Structure(string name)
+        {
+            var type = f.AddType("Tests.dll", name, TypeAttributes.Public, valueType: true);
+            type.Size = 8;
+            type.Fields = [new() { Index = 0, Owner = type, Name = "value", Type = f.Int64, Attributes = FieldAttributes.Public, Offset = 0 }];
+            return new(type, []);
+        }
+        MethodRef Taking(TypeRef type) => new(f.AddMethod(host, $"Take{token}", MethodAttributes.Public | MethodAttributes.Static, f.Void, token++, f.Param("item", new ByRefRef(type))), [], []);
+        var (first, second) = (Structure("First"), Structure("Second"));
+        var (exact, folded, other) = (Taking(first), Taking(second), Taking(first));
+        var facts = f.BuildFacts(new() { [0x5000] = [exact], [0x5100] = [folded, other], [0x5200] = [folded] });
+        var cell = new Cell(0, LocalSpace.Frame, -0x40, 8, "调用实参");
+        TypeRef? Typed(params (ulong Entry, MethodRef Callee)[] calls) => Oracle(f, facts, caller, new([cell]), out _, [new Store(0x10, new FrameAddress(-0x40), Expr.C(0, 64)),
+            .. calls.Select((c, i) => new Call(0x14 + (ulong)i * 4, CallKind.Direct, Expr.C(c.Entry, 64)) { Resolved = c.Callee, Sources = [Storage.Gpr(0)], Arguments = [new FrameAddress(-0x40)] })]).CellType(cell);
+        check.True(Typed((0x5000, exact), (0x5100, folded)) == first && Typed((0x5100, folded), (0x5000, exact)) == first, "确切的调用说得清局部的类型：共用入口选出的签名不作数，与先后无关");
+        check.True(Typed((0x5100, folded)) == second, "反例：只有共用入口的调用时，照它选出的签名");
+        check.True(Typed((0x5000, exact), (0x5200, folded)) is null, "反例：两个确切的调用说法不一，不定类型");
     }
 
     /// <summary>局部的地址装在 Span 里传出去：只有一个元素时，那个局部就是一个 T。</summary>

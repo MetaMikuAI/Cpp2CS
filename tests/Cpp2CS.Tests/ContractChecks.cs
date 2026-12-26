@@ -1142,21 +1142,34 @@ internal static class ContractChecks
         var abi = GuardFacts(fixture).Abi;
         var first = abi.Convention.IntegerArguments[0];
         var second = abi.Convention.IntegerArguments[1];
-        var call = new Call(1, CallKind.Direct, Expr.C(1, 64))
-        {
-            Sources = [first, second],
-            Arguments = [Expr.C(0, 64), new FrameAddress(-24)],
-        };
         var signature = new MachineSignature([], null, new AbiPiece(first, 64, 0), 0);
-        bool Escaped(MachineSignature? callee, bool settled)
+        MachineSignature Taking(int width) => signature with { Arguments = [new(0, fixture.Types.Int32, Transfer.Value, [new(second, width, 0)], width / 8, MemoryAccess.None)] };
+        // 局部写 5、调用、再读局部。held 是调用时第二个实参寄存器里的内容；joined 时它经另一条路径合流到调用。返回局部是否提升。
+        bool Promoted(MachineSignature? callee, Expr held, bool joined = false)
         {
-            var model = new Cpp2CS.Recovery.Calls.CallMemoryEffects(c => new(c, [], callee), abi, settled);
-            var fn = new MachineFunction { Entry = 0, Range = new(0, 2, CodeRegion.Managed, default), Blocks = [new(0) { Statements = [call] }] };
-            return new FrameModel(fn, model).Escaped(-24, 8);
+            Variable T(int id) => new(Storage.Temp(id), 1);
+            Block[] blocks = [.. Enumerable.Range(0, joined ? 3 : 1).Select(i => new Block((ulong)i * 0x40) { End = (ulong)i * 0x40 + 0x40 })];
+            blocks[0].Statements.Add(new Store(0, new FrameAddress(-24), Expr.C(5, 32)));
+            if (joined)
+            {
+                blocks[0].Statements.AddRange([new Define(1, T(1), held), new Define(2, T(2), Expr.C(0, 64)), new Branch(8, new Compare(Cond.Ne, new Entry(first), Expr.C(0, 64)), 0x40, 0x80)]);
+                blocks[1].Statements.Add(new Jump(0x48, 0x80));
+                blocks[2].Statements.Add(new Phi(0x80, T(3), [T(1), T(2)]));
+                foreach (var (from, to) in new[] { (0, 2), (0, 1), (1, 2) }) MachineFunction.AddEdge(blocks[from], blocks[to]);
+            }
+            blocks[^1].Statements.AddRange([new Call(0x90, CallKind.Direct, Expr.C(1, 64)) { Sources = [first, second], Arguments = [Expr.C(0, 64), joined ? new Use(T(3), 64) : held] },
+                new Return(0x98) { Value = new Load(new FrameAddress(-24), 32) }]);
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0xc0, CodeRegion.Managed, default), Blocks = [.. blocks] };
+            function.Renumber();
+            var result = MemoryPromotion.Run(function, new([], null, null, 0), c => new(c, [], callee), abi, new Cpp2CS.Machine.Ssa.ConservativeCallModel(abi.Convention), abi.Convention.StackPointer);
+            return result.TryGet(out var layout, out _) && layout.Find(LocalSpace.Frame, -24, 4) is { Promoted: true };
         }
-        check.True(!Escaped(signature, true), "完整签名以外的寄存器残值不导致帧地址逃逸");
-        check.True(Escaped(signature, false) && Escaped(null, true) && Escaped(signature with { MethodInfo = new AbiPiece(second, 64, 0) }, true),
-            "反例：解析未完成、签名未知或隐藏实参占用的寄存器仍保留观察");
+        var address = new FrameAddress(-24);
+        check.True(Promoted(signature, address) && Promoted(signature, address, joined: true), "完整签名以外的寄存器残值不导致帧地址逃逸，经合流到达也一样");
+        check.True(!Promoted(null, address) && !Promoted(null, address, joined: true) && !Promoted(signature with { MethodInfo = new AbiPiece(second, 64, 0) }, address),
+            "反例：签名未知或隐藏实参占用的寄存器仍保留观察");
+        var low = Fold.Insert(address, Expr.C(1, 8), 0);
+        check.True(Promoted(Taking(8), low) && !Promoted(Taking(64), low), "实参只占低 8 位时，高位里留下的地址不算传出；反例：读整个寄存器");
     }
 
     /// <summary>

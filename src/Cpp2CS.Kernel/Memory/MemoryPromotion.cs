@@ -84,6 +84,7 @@ internal sealed class MemoryPromotion
     {
         var promotion = new MemoryPromotion(function, signature, shapes, abi);
         CallInputs.Complete(function, shapes, abi);
+        if (promotion.DropResidualAddresses()) Propagate.Run(function, Dominators.Compute(function));
         if (promotion.ForwardPassedAddresses(calls, stackPointer) is { } unforwarded) return RecoveryDiagnostics.Fail(function.Entry, $"内存 单元 SSA：{unforwarded}", rule: "Memory");
         var effects = new CallMemoryEffects(shapes, abi, settled: true);
         if (Machine.Storage.FrameForwarding.Run(function, effects, abi.Convention.PrivateHomeRange(abi.DataLayout), lifetimes: true)) Propagate.Run(function, Dominators.Compute(function));
@@ -104,6 +105,44 @@ internal sealed class MemoryPromotion
             return RecoveryDiagnostics.Fail(function.Entry, $"内存 单元 SSA：{error}", rule: "Memory");
         Propagate.Run(function, dominators);
         return layout;
+    }
+
+    /// <summary>
+    /// 签名已知的调用只读签名占用的位，其余寄存器和高位里是先前留下的值。留在那里的局部地址没有交给谁：换成未定义值，只留读到的低位。
+    /// 地址往往经合流到达调用，途中的 φ 与保存随后没有人用，也就不算流出。
+    /// </summary>
+    private bool DropResidualAddresses()
+    {
+        var statements = function.Blocks.SelectMany(b => b.Statements).ToArray();
+        var holding = new HashSet<Variable>();
+        bool Holds(Expr e) => e is FrameAddress || e is Use use && holding.Contains(use.Variable) || e is not Load && ExprMap.Children(e).Any(Holds);
+        for (var grown = true; grown;)
+        {
+            grown = false;
+            foreach (var statement in statements)
+                if (statement is Define define) grown |= !holding.Contains(define.Target) && Holds(define.Value) && holding.Add(define.Target);
+                else if (statement is Phi phi) grown |= !holding.Contains(phi.Target) && phi.Sources.Any(holding.Contains) && holding.Add(phi.Target);
+        }
+        var changed = false;
+        foreach (var block in function.Blocks)
+            for (var i = 0; i < block.Statements.Count; i++)
+            {
+                if (block.Statements[i] is not Call { Sources.Length: > 0 } call || shapes(call).Signature is not { } signature) continue;
+                var arguments = call.Arguments.ToArray();
+                var first = arguments.Length - call.Sources.Length;
+                for (var k = first; k < arguments.Length; k++)
+                {
+                    if (!Holds(arguments[k])) continue;
+                    var (source, width) = (call.Sources[k - first], arguments[k].Width);
+                    var read = signature.Inputs.Where(p => p.Piece.Register == source).Select(p => p.Piece.Width).DefaultIfEmpty(0).Max();
+                    if (read < width) arguments[k] = read == 0 ? new Unknown($"{source} 不是实参", width, UnknownKind.Clobbered)
+                        : Fold.Convert(ConvKind.ZeroExtend, Fold.Extract(arguments[k], 0, read), width);
+                }
+                if (arguments.SequenceEqual(call.Arguments, ReferenceEqualityComparer.Instance)) continue;
+                block.Statements[i] = call with { Arguments = arguments };
+                changed = true;
+            }
+        return changed;
     }
 
     /// <summary>
@@ -410,13 +449,11 @@ internal sealed class MemoryPromotion
                     // 隐藏 MethodInfo 只是方法指针，位置上残留的旧值不是实参；它在栈上而位置不定时，被取走的可能是帧上任何一处的写入。
                     if (shapes(call).Signature?.MethodInfo is { } hidden && call.ArgumentIndex(hidden.Register) is >= 0 and var slot
                         && (call.Arguments[slot] is not Load { Address: var place } || Resolve(place) is not null)) covered.Add(slot);
-                    // 签名已知时，输入只有签名占用的位置；其余寄存器里是调用前残留的值，被调方不读取，不是实参。
-                    var live = shapes(call).Signature?.Inputs.Select(i => i.Piece.Register).ToHashSet();
                     // 指针实参经合流或下标得到时，它可能指向的每一处都被访问同样大小。
                     foreach (var (argument, size) in PointerArguments(call))
                         if (Resolve(call.Arguments[argument]) is null) Reach(call.Arguments[argument], size, "经合流或下标的地址传给调用");
                     for (var i = 0; i < call.Arguments.Length; i++)
-                        if (!covered.Contains(i) && (live is null || i >= call.Sources.Length || live.Contains(call.Sources[i]))) Walk(call.Arguments[i], shapes(call) is { Signature: null, IsRuntime: false } ? "未知调用的实参" : "调用实参");
+                        if (!covered.Contains(i)) Walk(call.Arguments[i], shapes(call) is { Signature: null, IsRuntime: false } ? "未知调用的实参" : "调用实参");
                     if (call.DelegateReceiver is { } receiver) Walk(receiver, "委托接收者");
                     // 目标没有定下、SP 又算不出固定位置：从它可能指向的任何地方往上都可能是实参。
                     if (new CallMemoryEffects(shapes, abi).TakesStack(call) && Resolve(call.StackPointer!) is null) Reach(call.StackPointer!, 0, "目标未定的调用的栈实参");
