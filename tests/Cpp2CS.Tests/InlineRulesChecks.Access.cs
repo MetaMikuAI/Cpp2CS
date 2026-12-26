@@ -131,6 +131,28 @@ internal static partial class InlineRulesChecks
         Access_ViewOfArray(check);
         Access_ArrayDataOfNull(check);
         Access_LeftCallKeepsReason(check);
+        Access_AddressOfHiddenField(check);
+    }
+
+    /// <summary>SetStruct(ref image.m_type, value) 是属性的 set 内联剩下的：取的是字段的地址，不能因为有 get 就当作读它的内容。</summary>
+    private static void Access_AddressOfHiddenField(Assertions check)
+    {
+        var f = new Lab();
+        var image = f.Class("Image");
+        var type = Env.Ref(image);
+        var held = f.E.AddField(image, "m_type", FieldAttributes.Private, f.E.Int32);
+        var change = f.Method(f.Pool, "SetStruct", f.E.Void, ("place", new ByRefRef(f.E.Int32)), ("value", f.E.Int32));
+        var getter = f.Instance(image, "get_type", f.E.Int32);
+        var setter = f.Instance(image, "set_type", f.E.Void, ("value", f.E.Int32));
+        var self = new ArgumentValue(-1, type, 64);
+        (MethodDef, ManagedBody)[] templates = [(getter, f.One(getter, new ManagedReturn(1, f.Field(self, held)))),
+            (setter, f.One(setter, f.Call(1, change, null, null, new AddressValue(f.Field(self, held)), f.Arg(0, f.E.Int32)), new ManagedReturn(2, null)))];
+        var caller = f.Caller(f.E.Void, ("i", type));
+        var o = f.Arg(0, type);
+        var stored = f.Fold(caller, f.One(caller, f.NotNull(0xf, o), f.Call(0x10, change, null, null, new AddressValue(f.Field(o, held, 0x10)), f.Int(3)), new ManagedReturn(0x11, null)), templates);
+        check.True(Lab.Found(stored, setter)?.Invocation.Arguments is [ConstantValue { Bits: 3 }], "访问权限：取私有字段的地址，折回成取它地址的属性 set");
+        var read = f.Fold(caller, f.One(caller, f.Call(0x10, f.Use, null, null, new BoxValue(f.Field(o, held, 0x10), f.E.Int32, f.Object)), new ManagedReturn(0x11, null)), templates);
+        check.True(read.Body.Blocks.SelectMany(b => b.Statements).SelectMany(ManagedValues.Of).SelectMany(ManagedValues.Walk).Any(v => v is FieldValue { Accessor.Method.Method: var used } && used == getter), "反例：只读内容时仍用属性的 get");
     }
 
     /// <summary>没折回的调用和构造照原样写出，但要留下是谁、为什么。</summary>

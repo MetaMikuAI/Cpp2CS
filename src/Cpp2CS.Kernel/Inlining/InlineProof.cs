@@ -1338,8 +1338,15 @@ internal sealed class InlineProof
             return value;
         }
         body = Each(body, s => ManagedValues.Map(s, RewriteComparisons));
+        // 取地址要的是存储本身，访问器只给得出内容：保持待证，由内联的逆去找取这个地址的方法。
+        ManagedValue Storage(ManagedValue value) => value switch
+        {
+            FieldValue field when types.Kind(field.Receiver.Type) == TypeKind.Struct => field with { Receiver = Storage(field.Receiver) },
+            _ => ManagedValues.Map(value, child => Resolve(child, false)),
+        };
         ManagedValue Resolve(ManagedValue value, bool target)
         {
+            if (value is AddressValue address) return address with { Target = Storage(address.Target) };
             value = ManagedValues.Map(value, child => Resolve(child, false));
             return value switch
             {
