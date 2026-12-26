@@ -536,6 +536,8 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
         coverings.Clear();
         slotContents.Clear();
         observedVars = null;
+        demanded = null;
+        undemanded.Clear();
         varUsers = null;
     }
 

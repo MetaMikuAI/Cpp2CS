@@ -17,17 +17,38 @@ public sealed class ObservedBits
     private readonly Stack<Variable> work = new();
     private readonly HashSet<Variable> queued = [];
 
-    public static ObservedBits Of(MachineFunction function) => new(function);
+    public static ObservedBits Of(MachineFunction function) => new(function, null);
 
-    private ObservedBits(MachineFunction function)
+    /// <summary>由调用方说明各条语句读取操作数的多少低位，说不清的（null）按操作数全宽。赋值和 φ 只往回传，已经删去的赋值不算。</summary>
+    public static ObservedBits Of(MachineFunction function, Func<Stmt, IEnumerable<(Expr Operand, int Bits)>?> reads) => new(function, reads);
+
+    private ObservedBits(MachineFunction function, Func<Stmt, IEnumerable<(Expr Operand, int Bits)>?>? reads)
     {
         foreach (var statement in function.Blocks.SelectMany(b => b.Statements))
             if (statement is Define define) definitions.Add(define.Target, statement);
             else if (statement is Phi phi) definitions.Add(phi.Target, statement);
         foreach (var (_, removed) in function.Dead) definitions.TryAdd(removed.Target, removed);
-        foreach (var statement in function.Blocks.SelectMany(b => b.Statements).Concat(function.Dead.Select(d => d.Define)))
-            if (statement is not (Define { Target.Storage.Bank: not Bank.Local } or Phi))
+        foreach (var statement in function.Blocks.SelectMany(b => b.Statements).Concat(reads is null ? function.Dead.Select(d => d.Define) : []))
+            if (statement is not (Define or Phi) && reads?.Invoke(statement) is { } known) Add(known);
+            else if (statement is not (Define { Target.Storage.Bank: not Bank.Local } or Phi) && (reads is null || statement is not Define))
                 foreach (var operand in ExprMap.Operands(statement)) Read(operand, All(operand.Width));
+        Propagate();
+    }
+
+    /// <summary>补上另外几处读取。</summary>
+    public void Observe(IEnumerable<(Expr Operand, int Bits)> reads)
+    {
+        Add(reads);
+        Propagate();
+    }
+
+    private void Add(IEnumerable<(Expr Operand, int Bits)> reads)
+    {
+        foreach (var (operand, bits) in reads) Read(operand, All(Math.Min(bits, operand.Width)));
+    }
+
+    private void Propagate()
+    {
         while (work.TryPop(out var variable))
         {
             queued.Remove(variable);
