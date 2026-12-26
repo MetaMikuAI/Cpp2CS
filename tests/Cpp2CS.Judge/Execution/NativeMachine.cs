@@ -650,6 +650,13 @@ internal sealed partial class NativeMachine : IDisposable
             case HelperKind.ClassInit:
                 side.RunClassConstructor(TypeOfKlass(Arg(0)));
                 break;
+            case HelperKind.ResolveIcall:
+            {
+                // il2cpp_resolve_icall 按注册名查表，返回实现体。实现体在引擎里，不在映像中：给出同名方法登记的入口，经它的调用就记成对那个方法的调用。
+                var name = ImageStrings.CString(facts.Model.Image, Arg(0)) ?? throw new Unsupported("要解析的内部调用名字不在映像里");
+                Result(world.Index.CodeAddress(world.Index.InternalCall(name) ?? throw new Unsupported($"内部调用的名字对不上唯一的方法 {name}")));
+                break;
+            }
             case HelperKind.MemoryBarrier:
                 side.Event("barrier");
                 break;

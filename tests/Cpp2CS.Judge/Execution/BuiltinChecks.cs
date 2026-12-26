@@ -45,6 +45,28 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         UnreadReference();
         ConstrainedDispatch();
         HandleReceiver();
+        ResolvedInternalCall();
+    }
+
+    /// <summary>引擎的内部调用按注册名解析一次、存进槽里再间接调用：记成对同名方法的调用。</summary>
+    private void ResolvedInternalCall()
+    {
+        const string Transform = "UnityEngine.Transform";
+        if (Find(Transform, "get_position") is not { } position || Find(Transform, "get_position_Injected") is not { } right || Find(Transform, "get_rotation_Injected") is not { } wrong) return;
+        UnitBody Body(MethodRef resolved) => new(position, (b, il) =>
+        {
+            var (result, other) = (b.Local(position.Method.ReturnType), b.Local(((ByRefRef)resolved.Method.Parameters[0].Type).Element));
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldloca, resolved == right ? result : other);
+            il.Emit(OpCodes.Call, b.Method(resolved));
+            il.Emit(OpCodes.Ldloc, result);
+            il.Emit(OpCodes.Ret);
+        });
+        Right(Body(right), "按名字解析的内部调用");
+        Wrong(Body(wrong), "写成了另一个内部调用");
+        checks.Equal<MethodRef?>(right, index.InternalCall("UnityEngine.Transform::get_position_Injected(UnityEngine.Vector3&)"), "注册名对上唯一的方法");
+        checks.True(index.InternalCall("UnityEngine.Transform::get_position_Injected()") is null, "形参个数不同的不算");
+        checks.True(index.InternalCall("UnityEngine.Transform::get_position(UnityEngine.Vector3&)") is null, "同名的普通方法不算");
     }
 
     /// <summary>句柄自己的实例方法：接收者是句柄所在的位置，读字段得到里面的值，不是这个位置的地址。</summary>

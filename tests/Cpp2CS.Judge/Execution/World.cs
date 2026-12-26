@@ -75,6 +75,28 @@ internal sealed class WorldIndex
     public StructAbi StructAbi { get; }
     public IReadOnlySet<TypeDef> EagerTypes { get; }
 
+    private Dictionary<(string Type, string Name), MethodDef[]>? internalCalls;
+
+    /// <summary>
+    /// 内部调用的注册名（<c>命名空间.外层/类型::方法(形参类型,…)</c>）说的是哪个方法：类型、方法名、形参个数都相同，而且只有一个。分不清或没有时为 null。
+    /// </summary>
+    public MethodRef? InternalCall(string name)
+    {
+        if (name.IndexOf("::", StringComparison.Ordinal) is not (> 0 and var colons)) return null;
+        internalCalls ??= Facts.Model.Methods.Where(m => (m.ImplAttributes & MethodImplAttributes.InternalCall) != 0)
+            .GroupBy(m => (m.Owner.FullName, m.Name)).ToDictionary(g => g.Key, g => g.ToArray());
+        var open = name.IndexOf('(', colons);
+        var method = open < 0 ? name[(colons + 2)..] : name[(colons + 2)..open];
+        if (!internalCalls.TryGetValue((name[..colons].Replace('/', '.').Replace('+', '.'), method), out var named)) return null;
+        if (open >= 0)
+        {
+            var parameters = name[(open + 1)..].TrimEnd(')');
+            var count = parameters.Length == 0 ? 0 : parameters.Count(c => c == ',') + 1;
+            named = named.Where(m => m.Parameters.Count == count).ToArray();
+        }
+        return named is [{ GenericParameters.Count: 0, Owner.GenericParameters.Count: 0 } only] ? new(only, [], []) : null;
+    }
+
     /// <summary>开始对照一个方法：伪入口重新编号。编号出现在诊断里，不能随本线程先前判过哪些方法而变。</summary>
     public void BeginMethod()
     {
