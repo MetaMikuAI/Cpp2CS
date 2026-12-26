@@ -414,6 +414,25 @@ internal static class IndirectCallChecks
                 && hoistBlock.Statements.OfType<Branch>().Single().Condition is Compare { Left: Use { Variable: var branchUsed } } && branchUsed == obj,
                 marked ? "提到判空分支之前的 isinst 只细化判空之后的后继块" : "判空分支之前的原生 isinst 不替换原对象");
         }
+
+        // 对象存进保存槽，检查之后一条路径直接用它，另一条从槽里取回。内存提升之后取回的才换成原对象，那时再细化一次，合流的两路才是同一个值。
+        foreach (var (again, dominated) in new[] { (true, true), (false, true), (true, false) })
+        {
+            var (spill, back, merged) = (new FrameAddress(-8), new Variable(Storage.Gpr(6), 1), new Variable(Storage.Gpr(7), 1));
+            Call Checked() => IsInst(4, CastEquality.AfterCall);
+            Block[] b = [new(0) { End = 0x10, Statements = [new Store(0, spill, new Use(obj, 64)), .. dominated ? [Checked()] : Array.Empty<Stmt>(), new Branch(8, new Compare(Cond.Eq, new Use(new Variable(Storage.Gpr(3), 0), 64), Expr.C(0, 64)), 0x20, 0x10)] },
+                new(0x10) { End = 0x20, Statements = [.. dominated ? Array.Empty<Stmt>() : [Checked()], new Jump(0x14, 0x30)] }, new(0x20) { End = 0x30, Statements = [new Define(0x20, back, new Load(spill, 64)), new Jump(0x24, 0x30)] },
+                new(0x30) { End = 0x40, Statements = [new Phi(0x30, merged, [obj, back]), new Return(0x34) { Value = new Use(merged, 64) }] }];
+            foreach (var (from, to) in new[] { (0, 1), (0, 2), (1, 3), (2, 3) }) MachineFunction.AddEdge(b[from], b[to]);
+            var saved = new MachineFunction { Entry = 0, Range = new(0, 0x40, CodeRegion.Managed, default), Blocks = [.. b] };
+            saved.Renumber();
+            CheckedClassValues.RefineSyntheticCasts(saved);
+            Cpp2CS.Machine.Storage.FrameForwarding.Run(saved, new FrameModelChecks.Effects(_ => Cpp2CS.Machine.Storage.ArgumentUse.None, 0));
+            Cpp2CS.Machine.Ssa.Propagate.Run(saved, Cpp2CS.Machine.Ssa.Dominators.Compute(saved));
+            if (again && CheckedClassValues.RefineSyntheticCasts(saved)) Cpp2CS.Machine.Ssa.Lowering.Cleanup(saved);
+            check.True(b[3].Statements.OfType<Return>().Single().Value is Use { Variable: var returned } && (again && dominated ? returned == cast : returned == merged),
+                again && dominated ? "保存槽取回的对象在内存提升之后也换成转换的结果，合流消去" : dominated ? "反例：不再细化一次，合流一路是转换结果、一路是原对象" : "反例：检查只在一条路径上做过，另一条路径取回的仍是原对象");
+        }
     }
 
     private static void SealedVtableDispatch(Assertions check)

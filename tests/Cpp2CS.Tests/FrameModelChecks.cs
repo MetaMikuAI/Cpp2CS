@@ -10,7 +10,7 @@ namespace Cpp2CS.Tests;
 /// <summary>帧内存的可见范围：谁能读到存进栈槽的地址，大小未知的访问最远到哪里；以及共用地址的调用签名。</summary>
 internal static class FrameModelChecks
 {
-    private sealed class Effects(Func<Call, ArgumentUse> argument, int? stackRead) : IFrameCallEffects
+    internal sealed class Effects(Func<Call, ArgumentUse> argument, int? stackRead) : IFrameCallEffects
     {
         public ArgumentUse Argument(Call call, int index) => argument(call);
         public bool WritesEscaped(Call call) => true;

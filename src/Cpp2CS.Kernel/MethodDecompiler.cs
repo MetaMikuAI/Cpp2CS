@@ -476,7 +476,8 @@ public sealed class MethodDecompiler
             if (!MemoryPromotion.Run(function, signature, constructorSignatures.Count == 0 ? environment.Shape : PromotionShape,
                 abi, lifter.Calls, lifter.Machine.Convention.StackPointer).TryGet(out layout, out var memoryFailure))
                 return memoryFailure;
-            if ((rewriter.ResolvePromotedMetadata(function, idioms.Passes, method) | rewriter.RecognizePromotedCopies(function, idioms.Passes)) && Cpp2CS.Machine.Ssa.Lowering.Cleanup(function) is [var promotedError, ..])
+            // 保存槽到这里才换成存进去的对象时，它同样受先前类型检查的支配。
+            if ((rewriter.ResolvePromotedMetadata(function, idioms.Passes, method) | rewriter.RecognizePromotedCopies(function, idioms.Passes) | Rule("checked.synthetic", () => CheckedClassValues.RefineSyntheticCasts(function))) && Cpp2CS.Machine.Ssa.Lowering.Cleanup(function) is [var promotedError, ..])
                 return RecoveryDiagnostics.Fail(entry, $"L2 {promotedError}", rule: "PromotedMetadata");
             environment.Layout = layout;
             var promoted = ValueModel.Build(function, environment);
@@ -535,8 +536,7 @@ public sealed class MethodDecompiler
             foreach (var (site, target) in discovered) targets.Add(site, target);
         }
         trace?.Machine("promote", function);
-        // 活动异常栈的长度字段提升之后才是 SSA 值：栈顶可以按路径求出，读完之后 push 不再被观察。
-        // 读取换掉之后，下标地址的定义要清理掉，下一轮才能确认 push 没人读。
+        // 活动异常栈的长度字段提升之后才是 SSA 值：栈顶可以按路径求出。读取换掉、下标地址的定义清理掉之后，下一轮才能确认 push 没人读。
         for (var round = 0; round < 3 && Rule("exception.stack@promoted", () => ExceptionStackValues.TopValues(function, new CallMemoryEffects(environment.Shape, abi, settled: true), FreshTemporaries(function), layout) | ExceptionStackValues.Run(function, layout)); round++)
         {
             var errors = Cpp2CS.Machine.Ssa.Lowering.Cleanup(function);
