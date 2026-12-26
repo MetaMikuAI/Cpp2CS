@@ -30,7 +30,8 @@ internal sealed class SymbolicState(CallingConvention convention)
                 MemoryVersion++;
                 break;
             case Call:
-                foreach (var storage in convention.Clobbered) values[storage] = new Unknown("clobbered", storage.Width, UnknownKind.Clobbered);
+                // 每次调用、每个寄存器各是一个未知值，不能当成相同的。
+                foreach (var storage in convention.Clobbered) values[storage] = new Unknown($"clobbered {storage}@{stmt.Address:x}", storage.Width, UnknownKind.Clobbered);
                 MemoryVersion++;
                 break;
             case Opaque:
@@ -49,6 +50,7 @@ internal static class JumpTables
     /// 解析以寄存器跳转结尾的块：目标形如 base + ext(table[index]) &lt;&lt; k（或 table[index] 本身），
     /// 以及二级索引跳转表 base + ext(table2[table1[index]])；
     /// 表项个数取自某个前驱块末尾对同一索引的无符号上界检查、索引位掩码，或由调用方给出（<paramref name="knownCount"/>，已在别处按表项宽度证明）。
+    /// 给出的个数可能少算表尾目标相同的几项，后面目标仍与最后一项相同的都补上：多补的下标不会出现。
     /// 相邻两个下标的表项不能重叠。任何一步不符合即放弃。
     /// </summary>
     public static (ulong[] Targets, JumpTable Table)? Resolve(IMachine machine, Block block, Dictionary<ulong, Block> blockAt, Func<ulong, bool> inRange, int? knownCount = null)
@@ -73,29 +75,18 @@ internal static class JumpTables
             && machine.Image.SectionAt(innerBase) is not null)
         {
             var innerRoot = StripExtensions(innerIndex);
-            if (ResolveIndexCounts(machine, block, innerRoot, knownCount, state.MemoryVersion == 0) is { } innerCounts
-                && TryReadTwoLevel(machine, target, load, tableBase, scale, innerLoad, innerBase, innerScale, innerCounts, inRange) is { } twoLevelTargets)
+            if (ResolveIndexCounts(machine, resolver, block, innerRoot, knownCount, state.MemoryVersion == 0) is { } innerCounts
+                && TryReadTwoLevel(machine, target, load, tableBase, scale, innerLoad, innerBase, innerScale, innerCounts, knownCount is not null, inRange) is { } twoLevelTargets)
                 return (twoLevelTargets, new(innerBase, (int)innerScale, TwoLevel: true));
         }
 
-        if (ResolveIndexCounts(machine, block, root, knownCount, state.MemoryVersion == 0) is not { } counts) return null;
+        if (ResolveIndexCounts(machine, resolver, block, root, knownCount, state.MemoryVersion == 0) is not { } counts) return null;
         foreach (var count in counts)
         {
             if (count <= 0 || count > MaxEntries) continue;
-            var targets = new ulong[count];
-            var ok = true;
-            for (var i = 0; i < count; i++)
-            {
-                if (ReadEntry(machine, load.Width, tableBase + (ulong)i * scale) is not { } entry
-                    || Fold.Simplify(ExprMap.Map(target, e => ReferenceEquals(e, load) ? entry : null)) is not Const c
-                    || !inRange(c.Value))
-                {
-                    ok = false;
-                    break;
-                }
-                targets[i] = c.Value;
-            }
-            if (ok) return (targets, new(tableBase, (int)scale, TwoLevel: false));
+            if (ReadTargets(count, knownCount is not null, inRange, i => ReadEntry(machine, load.Width, tableBase + (ulong)i * scale) is { } entry
+                    ? Fold.Simplify(ExprMap.Map(target, e => ReferenceEquals(e, load) ? entry : null)) : null) is { } targets)
+                return (targets, new(tableBase, (int)scale, TwoLevel: false));
         }
         return null;
 
@@ -105,28 +96,29 @@ internal static class JumpTables
 
     private static ulong[]? TryReadTwoLevel(
         IMachine machine, Expr target, Load outerLoad, ulong tableBase, ulong scale,
-        Load innerLoad, ulong innerBase, ulong innerScale, IEnumerable<int> counts, Func<ulong, bool> inRange)
+        Load innerLoad, ulong innerBase, ulong innerScale, IEnumerable<int> counts, bool known, Func<ulong, bool> inRange)
     {
         foreach (var count in counts)
         {
             if (count <= 0 || count > MaxEntries) continue;
-            var targets = new ulong[count];
-            var ok = true;
-            for (var i = 0; i < count; i++)
-            {
-                if (ReadEntry(machine, innerLoad.Width, innerBase + (ulong)i * innerScale) is not Const idxConst
-                    || ReadEntry(machine, outerLoad.Width, tableBase + idxConst.Value * scale) is not { } entry
-                    || Fold.Simplify(ExprMap.Map(target, e => ReferenceEquals(e, outerLoad) ? entry : null)) is not Const c
-                    || !inRange(c.Value))
-                {
-                    ok = false;
-                    break;
-                }
-                targets[i] = c.Value;
-            }
-            if (ok) return targets;
+            if (ReadTargets(count, known, inRange, i => ReadEntry(machine, innerLoad.Width, innerBase + (ulong)i * innerScale) is Const idxConst
+                    && ReadEntry(machine, outerLoad.Width, tableBase + idxConst.Value * scale) is { } entry
+                    ? Fold.Simplify(ExprMap.Map(target, e => ReferenceEquals(e, outerLoad) ? entry : null)) : null) is { } targets) return targets;
         }
         return null;
+    }
+
+    /// <summary>表的前 count 个目标，有一个不在函数内就不是这张表。extend 时接着取后面与最后一项相同的。</summary>
+    private static ulong[]? ReadTargets(int count, bool extend, Func<ulong, bool> inRange, Func<int, Expr?> target)
+    {
+        var targets = new List<ulong>(count);
+        for (var i = 0; i < count; i++)
+        {
+            if (target(i) is not Const c || !inRange(c.Value)) return null;
+            targets.Add(c.Value);
+        }
+        while (extend && targets.Count < MaxEntries && target(targets.Count) is Const next && next.Value == targets[^1]) targets.Add(next.Value);
+        return [.. targets];
     }
 
     private static Expr? ReadEntry(IMachine machine, int width, ulong address)
@@ -143,7 +135,7 @@ internal static class JumpTables
         return Expr.C(raw, width);
     }
 
-    private static List<int>? ResolveIndexCounts(IMachine machine, Block block, Expr root, int? knownCount, bool blockMemoryClean)
+    private static List<int>? ResolveIndexCounts(IMachine machine, EntryConstants entries, Block block, Expr root, int? knownCount, bool blockMemoryClean)
     {
         if (ExprMap.Walk(root).Any(e => e is Unknown or Intrinsic)) return null;
         if (knownCount is { } given) return [given];
@@ -152,7 +144,7 @@ internal static class JumpTables
         if (!hasLoad || blockMemoryClean)
         {
             foreach (var predecessor in block.Predecessors)
-                if (Bound(machine.Convention, predecessor, block, root, hasLoad) is { } count) counts.Add(count);
+                if (Bound(machine.Convention, entries, predecessor, block, root, hasLoad) is { } count) counts.Add(count);
         }
         if (counts.Count == 0 && root is Binary { Op: BinOp.And, Right: Const { Value: < 256 } mask })
             counts.Add((int)mask.Value + 1);
@@ -185,18 +177,23 @@ internal static class JumpTables
         return expr;
     }
 
-    /// <summary>值的低 width 位。按位与和扩展移到截断之内，使宽度不同的同一计算（and x8, x0, #mask 与 and w8, w0, #mask）形式一致。</summary>
-    private static Expr LowBits(Expr value, int width) => value switch
+    /// <summary>
+    /// 值的低 width 位。低位只取决于操作数低位的运算和扩展都移到截断之内，使宽度不同、先截断或后截断的同一计算形式一致，
+    /// 如 and x8, x0, #mask 与 and w8, w0, #mask，或检查与查表各算一遍的 lea ecx, [rax - 2]。
+    /// </summary>
+    internal static Expr LowBits(Expr value, int width) => value switch
     {
+        Const c when width <= 64 => Expr.C(c.Value & (width >= 64 ? ulong.MaxValue : (1UL << width) - 1), width),
+        Binary { Op: BinOp.Add or BinOp.Sub or BinOp.Mul or BinOp.And or BinOp.Or or BinOp.Xor } low when value.Width >= width
+            => Fold.Simplify(new Binary(low.Op, LowBits(low.Left, width), LowBits(low.Right, width), width)),
+        Ir.Convert { Kind: ConvKind.Truncate, Operand: var whole } => LowBits(whole, width),
         _ when value.Width == width => value,
-        Binary { Op: BinOp.And, Left: var left, Right: Const mask } when value.Width > width
-            => Fold.Simplify(new Binary(BinOp.And, LowBits(left, width), Expr.C(mask.Value & (width >= 64 ? ulong.MaxValue : (1UL << width) - 1), width), width)),
         Ir.Convert { Kind: ConvKind.ZeroExtend or ConvKind.SignExtend, Operand: var operand } when operand.Width >= width => LowBits(operand, width),
         _ => Fold.Convert(ConvKind.Truncate, value, width),
     };
 
-    /// <summary>前驱块以“index 超界则跳到别处”的分支结尾时，返回表项个数。</summary>
-    internal static int? Bound(CallingConvention convention, Block predecessor, Block block, Expr index, bool hasLoad = false)
+    /// <summary>前驱块以“index 超界则跳到别处”的分支结尾时，返回表项个数。检查与查表可以各用一份更早算好的拷贝。</summary>
+    private static int? Bound(CallingConvention convention, EntryConstants entries, Block predecessor, Block block, Expr index, bool hasLoad = false)
     {
         if (predecessor.Statements.LastOrDefault() is not Branch branch) return null;
         var state = new SymbolicState(convention);
@@ -206,8 +203,8 @@ internal static class JumpTables
         var takenToBlock = branch.Target == block.Start;
         var fallToBlock = branch.Fallthrough == block.Start;
         if (takenToBlock == fallToBlock) return null;
-        var atEnd = state.Eval(index);
-        if (LowBits(atEnd, compare.Left.Width) != compare.Left) return null;
+        var width = compare.Left.Width;
+        if (!entries.Same(predecessor, LowBits(state.Eval(index), width), LowBits(compare.Left, width))) return null;
         var n = limit.Value;
         ulong? count = (compare.Cond, takenToBlock) switch
         {
@@ -220,7 +217,7 @@ internal static class JumpTables
 }
 
 /// <summary>
-/// 寄存器在块入口的常量值：所有前驱末尾的取值（递归到前驱的入口）都是同一个常量时成立。
+/// 块入口处的取值。寄存器是常量：所有前驱末尾的取值（递归到前驱的入口）都是同一个常量时成立。
 /// 只在环上原样传递的前驱不提供约束（乐观处理，与稀疏条件常量传播一致）。
 /// 表基址可以在很远的前驱里算好（大方法里隔着很多块），这里按工作表逐块回溯，不受路径长度限制。
 /// </summary>
@@ -234,6 +231,30 @@ internal sealed class EntryConstants(IMachine machine)
         read.Storage.Bank == Bank.Gpr && read.Storage != machine.Convention.StackPointer && Entry(block, read.Storage) is { } value
             ? Fold.Convert(ConvKind.Truncate, value, read.Width)
             : null;
+
+    /// <summary>
+    /// 两个表达式在块入口处总是同一个值：沿全部前驱往回代入，每条路上都走得到形式相同的地方，绕回走过的状态不另提要求。
+    /// 内存读取与调用留下的未知值不再往回代：隔着写入或另一轮循环，形式相同也不是同一个值。
+    /// </summary>
+    public bool Same(Block start, Expr left, Expr right)
+    {
+        const int maxStates = 256;
+        var visited = new HashSet<(Block, Expr, Expr)> { (start, left, right) };
+        var pending = new Stack<(Block Block, Expr Left, Expr Right)>(visited);
+        while (pending.TryPop(out var node))
+        {
+            if (node.Left == node.Right) continue;
+            if (node.Block.Predecessors.Count == 0 || visited.Count > maxStates
+                || ExprMap.Walk(node.Left).Concat(ExprMap.Walk(node.Right)).Any(e => e is Load or Unknown or Intrinsic)) return false;
+            foreach (var predecessor in node.Block.Predecessors)
+            {
+                var end = End(predecessor);
+                var next = (predecessor, JumpTables.LowBits(end.Eval(node.Left), node.Left.Width), JumpTables.LowBits(end.Eval(node.Right), node.Right.Width));
+                if (visited.Add(next)) pending.Push(next);
+            }
+        }
+        return true;
+    }
 
     private Const? Entry(Block block, Storage storage)
     {

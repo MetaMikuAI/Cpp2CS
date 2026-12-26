@@ -273,6 +273,82 @@ internal static class FlowChecks
         check.True(Stepped(2) is { JumpTables: 0, UnresolvedIndirectJumps: 1 }, "反例：步长小于表项宽度，相邻表项重叠");
         check.True(Stepped(4, known: 2).JumpTables == 1 && Stepped(8, known: 2).JumpTables == 0, "另行证明的项数按表项宽度计，步长不同时不能用");
 
+        // 检查与查表各算一遍下标，来源是调用的返回值；second 为 true 时检查的是另一次调用的返回值。
+        MachineFunction Recomputed(bool second)
+        {
+            var saved = Storage.Gpr(19);
+            Expr Index(Storage source) => new Ir.Convert(ConvKind.Truncate, new Binary(BinOp.Add, new Read(source, 64), Expr.C(unchecked((ulong)-4L), 64), 64), 32);
+            Call Invoke(ulong at) => new(at, CallKind.Direct, Expr.C(0x900, 64));
+            return new CfgBuilder(new StubMachine(new Dictionary<ulong, Stmt[]>
+            {
+                [0x180] = [Invoke(0x180)],
+                [0x184] = [new Assign(0x184, saved, new Read(r0, 64))],
+                [0x188] = second ? [Invoke(0x188)] : [new Nop(0x188, "")],
+                [0x18c] =
+                [
+                    new Assign(0x18c, r1, Index(r0)),
+                    new Assign(0x18c, flags, new Flags(FlagKind.Sub, new Read(r1, 32), Expr.C(2, 32), 32)),
+                    new Branch(0x18c, new TestFlags(new Read(flags, flags.Width), FlagCondition.Hi), 0x200, 0x190),
+                ],
+                [0x190] =
+                [
+                    new Assign(0x190, r1, new Load(new Binary(BinOp.Add, new Binary(BinOp.Shl, new Ir.Convert(ConvKind.SignExtend, Index(saved), 64), Expr.C(2, 64), 64), Expr.C(rvaTable, 64), 64), 32)),
+                    new IndirectJump(0x190, new Binary(BinOp.Add, new Ir.Convert(ConvKind.ZeroExtend, new Read(r1, 32), 64), Expr.C(baseAddress, 64), 64)),
+                ],
+                [0x200] = [new Return(0x200)], [0x204] = [new Return(0x204)], [0x208] = [new Return(0x208)],
+            }, image), new StubCodeMap(new CodeFunction(0x180, 0x300, CodeRegion.Managed, BoundaryEvidence.EhFrame))).Build(0x180);
+        }
+        check.True(Recomputed(second: false) is { JumpTables: 1, UnresolvedIndirectJumps: 0 } again
+            && again.Blocks.SelectMany(b => b.Statements).OfType<IndirectJump>().Single().Targets.SequenceEqual([0x200UL, 0x204UL, 0x208UL]), "检查与查表各算一遍下标，也是同一个下标");
+        check.True(Recomputed(second: true) is { JumpTables: 0, UnresolvedIndirectJumps: 1 }, "反例：检查的是另一次调用的返回值");
+        // 下标的拷贝在更早的块里就分成两份，检查时原来的寄存器已经减过；changed 为 true 时另一条路改过其中一份。
+        MachineFunction Copied(bool changed)
+        {
+            var saved = Storage.Gpr(19);
+            Expr Index(Storage source) => new Ir.Convert(ConvKind.Truncate, new Binary(BinOp.Add, new Read(source, 64), Expr.C(unchecked((ulong)-4L), 64), 64), 32);
+            return new CfgBuilder(new StubMachine(new Dictionary<ulong, Stmt[]>
+            {
+                [0x180] = [new Call(0x180, CallKind.Direct, Expr.C(0x900, 64))],
+                [0x184] = [new Assign(0x184, saved, new Read(r0, 64))],
+                [0x188] = [new Branch(0x188, new Compare(Cond.Eq, new Read(Storage.Gpr(20), 64), Expr.C(0, 64)), 0x1a0, 0x18c)],
+                [0x18c] =
+                [
+                    new Assign(0x18c, r0, Index(r0)),
+                    new Assign(0x18c, flags, new Flags(FlagKind.Sub, new Read(r0, 32), Expr.C(2, 32), 32)),
+                    new Branch(0x18c, new TestFlags(new Read(flags, flags.Width), FlagCondition.Hi), 0x200, 0x190),
+                ],
+                [0x190] =
+                [
+                    new Assign(0x190, r1, new Load(new Binary(BinOp.Add, new Binary(BinOp.Shl, new Ir.Convert(ConvKind.SignExtend, Index(saved), 64), Expr.C(2, 64), 64), Expr.C(rvaTable, 64), 64), 32)),
+                    new IndirectJump(0x190, new Binary(BinOp.Add, new Ir.Convert(ConvKind.ZeroExtend, new Read(r1, 32), 64), Expr.C(baseAddress, 64), 64)),
+                ],
+                [0x1a0] = changed ? [new Assign(0x1a0, saved, Expr.C(5, 64)), new Jump(0x1a0, 0x18c)] : [new Jump(0x1a0, 0x18c)],
+                [0x200] = [new Return(0x200)], [0x204] = [new Return(0x204)], [0x208] = [new Return(0x208)],
+            }, image), new StubCodeMap(new CodeFunction(0x180, 0x300, CodeRegion.Managed, BoundaryEvidence.EhFrame))).Build(0x180);
+        }
+        check.True(Copied(changed: false) is { JumpTables: 1, UnresolvedIndirectJumps: 0 } early
+            && early.Blocks.SelectMany(b => b.Statements).OfType<IndirectJump>().Single().Targets.SequenceEqual([0x200UL, 0x204UL, 0x208UL]), "检查与查表各用一份更早的拷贝，每条路上都来自同一个值");
+        check.True(Copied(changed: true) is { JumpTables: 0, UnresolvedIndirectJumps: 1 }, "反例：有一条路改过其中一份");
+        // 另行证明的项数少算了表尾目标相同的几项。
+        ImageDocument Repeated()
+        {
+            var bytes = new byte[0x80];
+            uint[] entries = [0, 4, 8, 8, 8, 4];
+            for (var i = 0; i < entries.Length; i++) BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(i * 4), entries[i]);
+            return TableImage(rvaTable, bytes);
+        }
+        ulong[] Known(int count) => new CfgBuilder(new StubMachine(new Dictionary<ulong, Stmt[]>
+        {
+            [0x1a0] =
+            [
+                new Assign(0x1a0, r1, new Load(new Binary(BinOp.Add, new Binary(BinOp.Shl, new Read(r0, 64), Expr.C(2, 64), 64), Expr.C(rvaTable, 64), 64), 32)),
+                new IndirectJump(0x1a0, new Binary(BinOp.Add, new Ir.Convert(ConvKind.ZeroExtend, new Read(r1, 32), 64), Expr.C(0x200, 64), 64)),
+            ],
+            [0x200] = [new Return(0x200)], [0x204] = [new Return(0x204)], [0x208] = [new Return(0x208)],
+        }, Repeated()), new StubCodeMap(new CodeFunction(0x1a0, 0x300, CodeRegion.Managed, BoundaryEvidence.EhFrame))).Build(0x1a0, new Dictionary<ulong, int> { [0x1a0] = count })
+            .Blocks.SelectMany(b => b.Statements).OfType<IndirectJump>().Single().Targets;
+        check.True(Known(3).SequenceEqual([0x200UL, 0x204UL, 0x208UL, 0x208UL, 0x208UL]) && Known(2).SequenceEqual([0x200UL, 0x204UL]), "另行证明的项数之后，只补目标与最后一项相同的");
+
         // 4. 反例：内存索引在比较后被写入污染，不误认作有界跳转表
         var fn4 = new CodeFunction(0x1b0, 0x300, CodeRegion.Managed, BoundaryEvidence.EhFrame);
         var m4 = new StubMachine(new Dictionary<ulong, Stmt[]>

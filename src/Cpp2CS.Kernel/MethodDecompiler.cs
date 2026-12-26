@@ -576,7 +576,7 @@ public sealed class MethodDecompiler
 
     /// <summary>
     /// 尾间接调用的目标是只读查表折成的选择链 Select(i == 0, t0, Select(i == 1, t1, … t(n-1)))（ReadOnlyDataNormalizer 只在证明了 i &lt; n 时这样写），
-    /// 返回调用地址到 n。
+    /// 返回调用地址到 n。表尾几项目标相同时选择链会化简，n 少算这几项，由提升时按表补上。i 自己也是查表得来的时候，跳转按里面那张表的下标，n 是里面那张的项数。
     /// </summary>
     private static Dictionary<ulong, int> JumpTableCounts(MachineFunction function, ValueModel values)
     {
@@ -618,7 +618,11 @@ public sealed class MethodDecompiler
                 k++;
                 chain = rest;
             }
-            return k > 0 && SymTable.Resolve(chain) is ConstSym ? k + 1 : null;
+            if (k == 0 || SymTable.Resolve(chain) is not ConstSym) return null;
+            var inner = index!;
+            while (inner is SliceSym or ConcatSym { Parts.Length: > 0 } or OpSym { Op.Kind: OperatorKind.Convert })
+                inner = SymTable.Resolve(inner switch { SliceSym slice => slice.Base, ConcatSym concat => concat.Parts[0], _ => ((OpSym)inner).Args[0] });
+            return inner is OpSym { Op.Kind: OperatorKind.Select } ? Length(inner) : k + 1;
         }
     }
 }
