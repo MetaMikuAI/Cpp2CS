@@ -23,7 +23,10 @@ internal sealed partial class BodyBuilder
             && analysis.FoldedCalls.GetValueOrDefault(output.Site.Site) is { Tier: FoldTier.Ambiguous or FoldTier.Settled, Method: { } chosen }
             && chosen.Method is { Name: ".ctor", Owner.IsValueType: true }
             && !TypeRefs.SameInstantiation(chosen.DeclaringType, target))
+        {
+            analysis.Misused.Add((output.Site.Site, target));
             return Hole(address, $"构造 折叠决胜后的 {chosen.DeclaringType} 不能原样用作 {target}", target);
+        }
         // 取址须能写入该位置，不接受只读的访问器证明。
         if (oracle.AddressArm(sym, expected) is { } addressed) return AddressOf(addressed, address, store: true);
         // 那里放的是别的类型：先取它的地址，元素类型由写出换（Unsafe.As）。

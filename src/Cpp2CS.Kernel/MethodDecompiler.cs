@@ -30,6 +30,34 @@ public sealed record MethodAnalysis(MethodRef Method, ulong Entry, MachineSignat
     public int Splits { get; init; }
     /// <summary>直接调用代码折叠候选的核对与消歧结果。</summary>
     internal IReadOnlyDictionary<CallSite, CallBinding> FoldedCalls { get; init; } = new Dictionary<CallSite, CallBinding>();
+    /// <summary>下降时发现折叠决胜选的结构体构造，结果却要原样用作另一种结构体的调用点。</summary>
+    internal List<(CallSite Site, DefinitionRef Wanted)> Misused { get; } = [];
+
+    /// <summary>
+    /// 按下降时看到的去向改选构造：每处的去向是同一种结构体，它的构造恰好有一个也说得通、机器签名又相同。每个调用点只改选一次。
+    /// 改选之后不再有矛盾，就是各处去向都原样合它的类型，算证据定下；仍有矛盾照旧留洞。
+    /// </summary>
+    internal MethodAnalysis? Reselect(IManagedAbi abi)
+    {
+        var chosen = new Dictionary<CallSite, CallBinding>();
+        foreach (var uses in Misused.GroupBy(m => m.Site, m => m.Wanted))
+        {
+            if (!FoldedCalls.TryGetValue(uses.Key, out var binding) || binding is not { Method: { } current, SurvivingCandidates: { } candidates, Layer2Rule: not ByDestination }
+                || uses.Any(w => !TypeRefs.SameInstantiation(w, uses.First()))
+                || candidates.Where(c => c.Method is { Name: ".ctor", IsStatic: false } && TypeRefs.SameInstantiation(c.DeclaringType, uses.First())).ToArray() is not [var fit]
+                || abi.Machine(current, out _) is not { } before || abi.Machine(fit, out _) is not { } after || !CallShapes.SameShape(before, after)) return null;
+            chosen.Add(uses.Key, binding with { Method = fit, FoldedAmbiguous = false, Tier = FoldTier.Settled, Reason = FoldTier.SettledNote, Layer2Rule = ByDestination, SurvivingIndices = null });
+        }
+        if (chosen.Count == 0) return null;
+        var function = Function.Copy(call => chosen.TryGetValue(call.Site, out var binding) ? call with { Resolved = binding.Method } : call);
+        return new MethodAnalysis(Method, Entry, Signature, function, Idioms, Memory, ValueModel.Build(function, Environment))
+        {
+            Environment = Environment, Splits = Splits, Trace = Trace,
+            FoldedCalls = FoldedCalls.ToDictionary(p => p.Key, p => chosen.GetValueOrDefault(p.Key) ?? p.Value),
+        };
+    }
+
+    private const string ByDestination = "构造结果的去向";
 }
 
 /// <summary>
@@ -168,6 +196,14 @@ public sealed class MethodDecompiler
     internal static MethodRecoveryResult Lower(MethodAnalysis analysis, ManagedTypes types, ProgramFacts facts,
         Func<MethodRef, MethodRecoveryResult?> summary, Func<MethodRef, MethodRecoveryResult?> template,
         IReadOnlyDictionary<MethodRef, ReplacedTemplate>? replaced = null, bool allowReferrers = false)
+    {
+        var result = LowerOnce(analysis, types, facts, summary, template, replaced, allowReferrers);
+        return result.Body is null && analysis.Reselect(facts.Abi) is { } again ? Lower(again, types, facts, summary, template, replaced, allowReferrers) : result;
+    }
+
+    private static MethodRecoveryResult LowerOnce(MethodAnalysis analysis, ManagedTypes types, ProgramFacts facts,
+        Func<MethodRef, MethodRecoveryResult?> summary, Func<MethodRef, MethodRecoveryResult?> template,
+        IReadOnlyDictionary<MethodRef, ReplacedTemplate>? replaced, bool allowReferrers)
     {
         var oracle = new TypeOracle(types, facts, analysis.Method, analysis.Environment.Shape, analysis.Values, analysis.Memory);
         var uses = new TypeUseAnalysis(analysis, oracle).Run();

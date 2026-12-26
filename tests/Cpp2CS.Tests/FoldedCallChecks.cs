@@ -456,26 +456,30 @@ internal static class FoldedCallChecks
         check.True(Second(store), "整值流向有声明类型的字段时，类型相符的构造排在前面");
         check.True(Ambiguous(copy with { Arguments = [copy.Arguments[0], copy.Arguments[1],
             new Ir.Convert(ConvKind.Bitcast, new Use(output, 192), 192)] }), "同宽重解释不能提供构造类型证据");
-        // 下游签名到决胜后才可知，不能靠跨类型逐字段复制消除差异。
+        // 下游签名到决胜后才可知：去向一致就按它改选构造；去向互相矛盾时留洞，不靠跨类型逐字段复制消除差异。
         var tied = Resolve(copy with { Resolved = null });
-        var selected = Create() with { Resolved = tied.Method };
-        var consumer = new MethodRef(caller, [], []);
-        var function = new MachineFunction
+        MethodRecoveryResult Late(params Stmt[] users)
         {
-            Entry = 0, Range = new(0, 0x80, CodeRegion.Managed, default),
-            Blocks = [new Block(0) { End = 0x80, Statements = [selected, copy, new Return(0x78)] }],
-        };
-        function.Renumber();
-        var facts = f.BuildFacts(new() { [entry] = candidates.Select(m => new MethodRef(m, [], [])).ToArray() });
-        var env = new MethodEnvironment(consumer, facts.Abi.Machine(consumer, out _)!, new CallShapes(facts, facts.Abi, (_, _) => false))
-            { Layout = new([cell]) };
-        var analysis = new MethodAnalysis(consumer, 0, env.Signature, function, new(), env.Layout, ValueModel.Build(function, env))
-        {
-            Environment = env, FoldedCalls = new Dictionary<CallSite, CallBinding> { [selected.Site] = tied },
-        };
-        var late = MethodDecompiler.Lower(analysis, f.Types, facts, _ => null, _ => null);
-        check.True(tied.FoldedAmbiguous && late.Body is null && late.HasAmbiguousFoldedCall
-            && late.Holes.Any(h => h.Reason.Contains("折叠决胜后的")), "迟到的类型矛盾阻止决胜后合成转换");
+            var selected = Create() with { Resolved = tied.Method };
+            var consumer = new MethodRef(caller, [], []);
+            var function = new MachineFunction
+            {
+                Entry = 0, Range = new(0, 0x80, CodeRegion.Managed, default),
+                Blocks = [new Block(0) { End = 0x80, Statements = [selected, .. users, new Return(0x78)] }],
+            };
+            function.Renumber();
+            var facts = f.BuildFacts(new() { [entry] = candidates.Select(m => new MethodRef(m, [], [])).ToArray() });
+            var env = new MethodEnvironment(consumer, facts.Abi.Machine(consumer, out _)!, new CallShapes(facts, facts.Abi, (_, _) => false))
+                { Layout = new([cell]) };
+            var analysis = new MethodAnalysis(consumer, 0, env.Signature, function, new(), env.Layout, ValueModel.Build(function, env))
+            {
+                Environment = env, FoldedCalls = new Dictionary<CallSite, CallBinding> { [selected.Site] = tied },
+            };
+            return MethodDecompiler.Lower(analysis, f.Types, facts, _ => null, _ => null);
+        }
+        check.True(tied is { FoldedAmbiguous: true, Method.Method: var guessed } && guessed == first
+            && Late(copy) is { HasAmbiguousFoldedCall: false, Body: not null, Calls: [{ Tier: "证据定下", Selected.Method: var reselected }] } && reselected == second, "下降时才看得出去向的，按去向改选构造");
+        check.True(Late(copy, Consume(takeFirst)) is { Body: null } late && late.Holes.Any(h => h.Reason.Contains("折叠决胜后的")), "反例：去向互相矛盾时留洞");
 
         var union = Constructor("Union", 0x06000006, overlap: true);
         candidates = [first, union];
