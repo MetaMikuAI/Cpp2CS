@@ -250,28 +250,30 @@ internal static class MergedPathChecks
     /// <summary>拆开 try 里的合流不能把 try 变大：前驱在 try 外的不拆，否则取接收者的调用会进 try，它们的异常被错误地接住。</summary>
     private static void SplitInTry(Assertions check, ProgramFacts facts)
     {
-        const ulong left = 0x5000, right = 0x6000, shared = 0x7000, opening = 0x8000;
+        const ulong left = 0x5000, right = 0x6000, shared = 0x7000, before = 0x8000, opening = 0x9000;
         Call Invoke(ulong at, ulong target, Variable? into = null) => new(at, CallKind.Direct, Expr.C(target, 64)) { Results = into is null ? [] : [into.Storage], Defines = into is null ? [] : [into] };
-        // 两条路径各取一个接收者，合流后调用。opened：前面已经有一次受同一个处理块保护的调用；covered：两条路径上的调用自己也受保护。
-        (int Splits, int Copies, ulong[] Guarded) Built(bool opened, bool covered)
+        // 0 处是 try 之前的调用；两条路径在 0x10、0x20 各取一个接收者，经只有跳转的块到 0x30 合流后调用。guarded 是挂着处理块的块，合流块总在其中。
+        (int Splits, int Copies, ulong? Before, ulong? After, ulong[] Guarded) Built(params ulong[] guarded)
         {
             var (one, two, picked) = (new Variable(Storage.Gpr(0), 1), new Variable(Storage.Gpr(0), 2), new Variable(Storage.Gpr(0), 3));
-            var function = Graph((0, [Invoke(0, opening), new Jump(4, 8)]), (8, [new Branch(8, new Use(Flag, 1), 0x10, 0x20)]), (0x10, [Invoke(0x10, left, one), new Jump(0x14, 0x18)]), (0x18, [new Jump(0x18, 0x30)]), (0x20, [Invoke(0x20, right, two), new Jump(0x24, 0x28)]), (0x28, [new Jump(0x28, 0x30)]),
+            var function = Graph((0, [Invoke(0, before), new Jump(2, 4)]), (4, [Invoke(4, opening), new Jump(6, 8)]), (8, [new Branch(8, new Use(Flag, 1), 0x10, 0x20)]),
+                (0x10, [Invoke(0x10, left, one), new Jump(0x14, 0x18)]), (0x18, [new Jump(0x18, 0x30)]), (0x20, [Invoke(0x20, right, two), new Jump(0x24, 0x28)]), (0x28, [new Jump(0x28, 0x30)]),
                 (0x30, [new Phi(0x30, picked, [one, two]), new Call(0x34, CallKind.Direct, Expr.C(shared, 64)) { Arguments = [new Use(picked, 64)], Sources = [Storage.Gpr(0)] }, new Jump(0x38, 0x40)]), (0x40, [new Return(0x40)]));
             var pad = new Block(0x80) { IsLandingPad = true, Statements = [new Return(0x80)] };
             function.Blocks.Add(pad);
-            var guarded = new List<ulong> { 0x30 };
-            if (opened) guarded.Add(0);
-            if (covered) guarded.AddRange([0x18, 0x28]);
-            foreach (var block in function.Blocks.Where(b => guarded.Contains(b.Start))) MachineFunction.AttachHandler(block, pad);
+            foreach (var block in function.Blocks.Where(b => b.Start == 0x30 || guarded.Contains(b.Start))) MachineFunction.AttachHandler(block, pad);
             function.Renumber();
+            ExceptionRegionPlan? Region() => ExceptionRegions.Build(function).TryGet(out var plan, out _) ? plan.Regions.Single() : null;
+            var entry = Region()?.Try[0].Start;
             var merge = function.Blocks.Single(b => b.Start == 0x30);
             var splits = MergeSplitting.Run(function, () => function.Blocks.Contains(merge) ? [new(merge)] : [], new ConservativeCallModel(facts.Abi.Convention), new SplitLabels());
             ulong[] Targets(IEnumerable<Block> blocks) => [.. blocks.SelectMany(b => b.Statements).OfType<Call>().Select(c => ((Const)c.Target).Value)];
-            return ExceptionRegions.Build(function).TryGet(out var plan, out _) ? (splits, Targets(function.Blocks).Count(t => t == shared), Targets(plan.Regions.Single().Try)) : (splits, -1, []);
+            return (splits, Targets(function.Blocks).Count(t => t == shared), entry, Region()?.Try[0].Start, Targets(Region()?.Try ?? []));
         }
-        check.True(Built(false, false) is { Guarded: var outside } && !outside.Contains(left) && !outside.Contains(right) && outside.Contains(shared), "合流块是 try 的第一块：取接收者的两次调用不进 try");
-        check.True(Built(true, true) is { Splits: 1, Copies: 2 } && Built(false, true) is { Splits: 1, Copies: 2 }, "前驱都由同一个处理块保护：照样拆开");
+        check.True(Built() is { Before: 0x30, After: 0x30, Guarded: [shared] }, "合流块是 try 的开头：取接收者的两次调用不进 try");
+        check.True(Built(4) is { Splits: 1, Copies: 2, Before: 4, After: 4, Guarded: var opened } && !opened.Contains(before), "前驱自己不抛，但都受 try 里的抛出块支配：拆开，try 的入口不变，前面的调用不在里面");
+        check.True(Built(0x10, 0x20) is { Splits: 1, Copies: 2, Before: 8, After: 8, Guarded: var both } && !both.Contains(before) && !both.Contains(opening), "两条路径各有自己的抛出块支配：同样拆开，入口不变");
+        check.True(Built(0x10) is { Splits: 0, Copies: 1 } && Built(0x20) is { Splits: 0, Copies: 1 }, "反例：两条入边里只有一条受抛出块支配，不拆");
 
         // 第一处合流有一条入边来自跳转表，拆不了：不动它，接着拆后面的。
         var (first, second) = (new Variable(Storage.Gpr(5), 3), new Variable(Storage.Gpr(6), 3));

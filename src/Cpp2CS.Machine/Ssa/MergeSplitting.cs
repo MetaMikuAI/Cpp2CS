@@ -29,7 +29,7 @@ internal static class MergeSplitting
         var split = 0;
         for (var round = 0; round < Rounds; round++)
         {
-            if (demands().FirstOrDefault(d => Splittable(d.Merge)) is not { } demand) break;
+            if (demands().FirstOrDefault(d => Splittable(function, d.Merge)) is not { } demand) break;
             if (demand.Last is { } last) CutAfter(function, demand.Merge, last, labels);
             SplitCriticalEdges(function, demand.Merge, labels);
             trace?.Invoke($"cut-{round}");
@@ -44,12 +44,21 @@ internal static class MergeSplitting
         return split;
     }
 
-    /// <summary>
-    /// 受保护的合流块，前驱要由同一个处理块保护：合流块是 try 的开头时拆成几份，它们的公共支配者在 try 外，建立区域时会把中间原本不受保护的调用并进 try。
-    /// </summary>
-    private static bool Splittable(Block merge) => !merge.IsLandingPad && merge.Predecessors.Count >= 2
+    private static bool Splittable(MachineFunction function, Block merge) => !merge.IsLandingPad && merge.Predecessors.Count >= 2
         && merge.Statements.Count <= MaxStatements && merge.Predecessors.Count * merge.Statements.Count <= MaxCopiedStatements
-        && merge.Predecessors.Distinct().Count() == merge.Predecessors.Count && !merge.Successors.Contains(merge) && merge.Predecessors.All(p => !p.IsLandingPad && Enters(p, merge) && (merge.Handler is null || p.Handler == merge.Handler));
+        && merge.Predecessors.Distinct().Count() == merge.Predecessors.Count && !merge.Successors.Contains(merge) && merge.Predecessors.All(p => !p.IsLandingPad && Enters(p, merge)) && (merge.Handler is null || Inside(function, merge));
+
+    /// <summary>
+    /// 受保护的合流块拆开之后 try 不会变大：每条入边都受同一个处理块的另一个抛出块支配。前驱自己不抛的（判空、跳转）没有挂处理块，所以不看前驱本身。
+    /// try 从各抛出块的最近公共支配者算起，每份副本都受原有的一个抛出块支配，所以公共支配者只由原有抛出块决定，不会外移；
+    /// 合流块自己不可能是原来的入口，因为从外面进来的边不会受它里面的抛出块支配。
+    /// </summary>
+    private static bool Inside(MachineFunction function, Block merge)
+    {
+        var dominators = Dominators.Compute(function);
+        var throwing = function.Blocks.Where(b => b != merge && b.Handler == merge.Handler).ToArray();
+        return merge.Predecessors.All(p => dominators.Dominates(merge.Index, p.Index) || throwing.Any(b => dominators.Dominates(b.Index, p.Index)));
+    }
 
     /// <summary>前驱这条边切得开：跳转、两个去向不同的条件分支，或者经落空进入。跳转表的去向要核对，不在中间加块。</summary>
     private static bool Enters(Block from, Block merge) => from.Statements.LastOrDefault() switch
