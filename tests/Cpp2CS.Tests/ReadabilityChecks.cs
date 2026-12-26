@@ -45,6 +45,11 @@ internal static class ReadabilityChecks
             Has("Between", "throw new NullReferenceException", "反例：判空和调用之间还有别的调用，检查保留");
             Lacks("Element", "throw", "lambda：越界检查、判空、存入元素三步都由最后的访问代替");
             Has("Other", "throw new IndexOutOfRangeException", "反例：访问的下标和检查的不同，越界检查保留");
+            Lacks("Cached", "??", "缓存的委托：两边是同一个方法组，?? 去掉");
+            Has("Cached", "b__9_0;", "缓存的委托：留下委托本身");
+            Has("_003CCached_003Eb__9_0", "b__9_2)", "缓存的委托：lambda 里再用到的 lambda 仍按名字引用");
+            check.True(text.Contains("void _003CCached_003Eb__9_2(", StringComparison.Ordinal), "缓存的委托：只被另一个 lambda 用到的 lambda 也要写出（CS1061）");
+            Has("Fallback", "?? ", "反例：左边是参数，?? 保留");
         }
         finally
         {
@@ -167,6 +172,32 @@ internal static class ReadabilityChecks
         Passed("Chosen", [(OpCodes.Ldstr, "A"), (OpCodes.Brfalse, "end"), .. Set, "end", OpCodes.Ret]);
         object[] Read(OpCode index) => [(OpCodes.Ldsfld, names), OpCodes.Stloc_0, .. BoundsCheck("inside"), .. NullCheck("ok"),
             OpCodes.Ldarg_0, OpCodes.Ldloc_0, index, OpCodes.Ldelem_Ref, (OpCodes.Callvirt, set), OpCodes.Ret];
+        // 不捕获的 lambda：单例 <>c.<>9 上的方法，委托缓存在 <>9__9_0。
+        var closures = new TypeDefinition("", "<>c", TypeAttributes.NestedPrivate | TypeAttributes.Class | TypeAttributes.Sealed, objectType);
+        closures.CustomAttributes.Add(new CustomAttribute(generated));
+        host.NestedTypes.Add(closures);
+        var single = new FieldDefinition("<>9", FieldAttributes.Public | FieldAttributes.Static | FieldAttributes.InitOnly, closures);
+        var cache = new FieldDefinition("<>9__9_0", FieldAttributes.Public | FieldAttributes.Static, handler);
+        closures.Fields.Add(single);
+        closures.Fields.Add(cache);
+        var inner = Method(closures, "<Cached>b__9_2", MethodAttributes.Assembly | MethodAttributes.HideBySig, voidType, [widget], OpCodes.Ret);
+        var cached = Method(closures, "<Cached>b__9_0", MethodAttributes.Assembly | MethodAttributes.HideBySig, voidType, [widget],
+            (OpCodes.Ldsfld, single), (OpCodes.Ldftn, inner), (OpCodes.Newobj, handlerCtor), (OpCodes.Call, use), OpCodes.Ret);
+        var captured = new TypeDefinition("", "<>c__DisplayClass9_0", TypeAttributes.NestedPrivate | TypeAttributes.Class | TypeAttributes.Sealed, objectType);
+        captured.CustomAttributes.Add(new CustomAttribute(generated));
+        widget.NestedTypes.Add(captured);
+        var created = new MethodDefinition(".ctor", MethodAttributes.Public | MethodAttributes.HideBySig | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName, voidType);
+        captured.Methods.Add(created);
+        Emit(created, [OpCodes.Ldarg_0, (OpCodes.Call, Created("System.Object")), OpCodes.Ret]);
+        var unfolded = Method(captured, "<Cached>b__1", MethodAttributes.Assembly | MethodAttributes.HideBySig, voidType, [widget], OpCodes.Ret);
+        // 开头那个委托的接收者是别的类型里的闭包类，反编译器折不回 lambda，整个方法改用不折叠的写法。
+        object[] Fill(object load) => [new TypeReference[] { handler, closures, captured },
+            OpCodes.Ldarg_0, (OpCodes.Brtrue, "one"), (OpCodes.Newobj, created), OpCodes.Stloc_2, (OpCodes.Br, "both"), "one", OpCodes.Ldnull, OpCodes.Stloc_2,
+            "both", OpCodes.Ldloc_2, (OpCodes.Ldftn, unfolded), (OpCodes.Newobj, handlerCtor), (OpCodes.Call, use),
+            load, OpCodes.Stloc_0, OpCodes.Ldloc_0, OpCodes.Ldnull, OpCodes.Ceq, OpCodes.Ldc_I4_0, OpCodes.Ceq, (OpCodes.Brtrue, "end"),
+            (OpCodes.Ldsfld, single), OpCodes.Stloc_1, OpCodes.Ldloc_1, (OpCodes.Ldftn, cached), (OpCodes.Newobj, handlerCtor), OpCodes.Stloc_0, OpCodes.Ldloc_0, (OpCodes.Stsfld, cache), "end", OpCodes.Ldloc_0, OpCodes.Ret];
+        Method(host, "Cached", Static, handler, [handler], Fill((OpCodes.Ldsfld, cache)));
+        Method(host, "Fallback", Static, handler, [handler], Fill(OpCodes.Ldarg_0));
         Passed("Element", Read(OpCodes.Ldc_I4_1));
         Passed("Other", Read(OpCodes.Ldc_I4_2));
     }

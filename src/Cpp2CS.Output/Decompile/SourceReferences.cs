@@ -30,6 +30,7 @@ public static class SourceReferences
         AddPlaceholderReference(main, changed);
         AddStrippedRuntimeMembers(resolver.Modules, main, changed);
         AddReadOnlyModifiers(resolver.Modules, changed);
+        BefriendUnsigned(resolver.Modules, main, changed);
         foreach (var file in Directory.GetFiles(searchDirectory, "*.dll"))
         {
             var destination = Path.Combine(target, Path.GetFileName(file));
@@ -38,6 +39,18 @@ public static class SourceReferences
             if (module is not null && changed.Contains(module)) module.Assembly.Write(destination);
             else File.Copy(file, destination, true);
         }
+    }
+
+    /// <summary>导出的工程不签名。依赖用 InternalsVisibleTo 授权本程序集时带着公钥，编译器会因为公钥对不上而拒绝（CS0281）：引用副本里只留名字。</summary>
+    private static void BefriendUnsigned(IReadOnlyList<ModuleDefinition> modules, ModuleDefinition main, HashSet<ModuleDefinition> changed)
+    {
+        foreach (var module in modules)
+            foreach (var attribute in module.Assembly.CustomAttributes.Where(a => a.AttributeType.FullName == "System.Runtime.CompilerServices.InternalsVisibleToAttribute" && a.ConstructorArguments.Count == 1).ToArray())
+            {
+                if (attribute.ConstructorArguments[0].Value is not string friend || friend.Split(',', 2) is not [var name, _] || name.Trim() != main.Assembly.Name.Name) continue;
+                attribute.ConstructorArguments[0] = new CustomAttributeArgument(attribute.ConstructorArguments[0].Type, name.Trim());
+                changed.Add(module);
+            }
     }
 
     /// <summary>
@@ -423,7 +436,7 @@ public static class SourceReferences
                 foreach (var attribute in attributes.Where(a => a.AttributeType.FullName == "System.Runtime.CompilerServices.IsReadOnlyAttribute").ToArray()) attributes.Remove(attribute);
             }
             if (Accessible(field.Attributes & FieldAttributes.FieldAccessMask, field.DeclaringType, field.IsStatic, instruction, method)) return;
-            field.Attributes = field.Attributes & ~FieldAttributes.FieldAccessMask | FieldAttributes.Assembly;
+            field.Attributes = field.Attributes & ~FieldAttributes.FieldAccessMask | (field.IsFamily ? FieldAttributes.FamORAssem : FieldAttributes.Assembly);
             changed.Add(field.Module);
             Raise(field.FieldType, false);
         }
@@ -493,6 +506,10 @@ public static class SourceReferences
 
         private void Widen(MethodDefinition method, MethodAttributes access)
         {
+            // 只扩大不缩小：protected 放宽为 protected internal。属性的另一个访问器是 protected 时也一样，C# 要求其中一个不比另一个宽松（CS0274）。
+            if (access == MethodAttributes.Assembly && (method.IsFamily || method.DeclaringType.Properties.Any(p => p.GetMethod == method && Protected(p.SetMethod) || p.SetMethod == method && Protected(p.GetMethod))))
+                access = MethodAttributes.FamORAssem;
+            static bool Protected(MethodDefinition? accessor) => accessor is { IsFamily: true } or { IsFamilyOrAssembly: true };
             method.Attributes = method.Attributes & ~MethodAttributes.MemberAccessMask | access;
             changed.Add(method.Module);
             Raise(method.ReturnType, access == MethodAttributes.Public);

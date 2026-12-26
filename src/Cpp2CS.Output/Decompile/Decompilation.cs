@@ -335,7 +335,8 @@ public static partial class Decompilation
             foreach (var scope in next.Scope.AncestorsAndSelf.OfType<TypeDeclaration>())
             {
                 var members = scope.Members.OfType<EntityDeclaration>().ToArray();
-                var shared = members.OfType<TypeDeclaration>().FirstOrDefault(t => t.Name == Shared);
+                // <>c 里的 lambda 又用到另一个 lambda 时，要找的就在 <>c 自己里。
+                var shared = scope.Name == Shared ? scope : members.OfType<TypeDeclaration>().FirstOrDefault(t => t.Name == Shared);
                 if (shared?.Members.OfType<EntityDeclaration>().FirstOrDefault(m => Declared(m) == next.Name) is { } inner)
                 {
                     if (!sharedLive.TryGetValue(shared, out var live)) sharedLive[shared] = live = [];

@@ -18,11 +18,88 @@ internal static class SourceProjectLegalityChecks
             CheckMinimalCorlibGuards(check, temp);
             CheckLegalityTransforms(check, temp);
             CheckExtendedLegalityTransforms(check, temp);
+            CheckWidenedDeclarations(check, temp);
         }
         finally
         {
             if (Directory.Exists(temp)) Directory.Delete(temp, recursive: true);
         }
+    }
+
+    /// <summary>方法体带着内联留下的越权访问：声明只放宽、不收窄；依赖里带公钥的友元声明在引用副本里只留名字。</summary>
+    private static void CheckWidenedDeclarations(Assertions check, string root)
+    {
+        var input = Directory.CreateDirectory(Path.Combine(root, "case5-in")).FullName;
+        var corlibPath = BuildCorlib(Path.Combine(input, "mscorlib.dll"), includeAwaiter: false, includeSpecialNames: true, makeUnsafePublic: true, includeAddByteOffset: true, externalRefName: null);
+        var app = Path.Combine(input, "AppWide.dll");
+        using (var corlib = ModuleDefinition.ReadModule(corlibPath))
+        {
+            const string Friend = "System.Runtime.CompilerServices.InternalsVisibleToAttribute";
+            using var friends = AssemblyDefinition.CreateAssembly(new AssemblyNameDefinition("Friends", new Version(1, 0, 0, 0)), "Friends.dll", ModuleKind.Dll);
+            var declared = new TypeDefinition("System.Runtime.CompilerServices", "InternalsVisibleToAttribute", TypeAttributes.NotPublic | TypeAttributes.Class, friends.MainModule.ImportReference(corlib.GetType("System.Attribute")));
+            var ctor = new MethodDefinition(".ctor", MethodAttributes.Public | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName | MethodAttributes.HideBySig, friends.MainModule.TypeSystem.Void)
+            {
+                Parameters = { new ParameterDefinition(friends.MainModule.TypeSystem.String) }, Body = { Instructions = { Instruction.Create(OpCodes.Ret) } },
+            };
+            declared.Methods.Add(ctor);
+            friends.MainModule.Types.Add(declared);
+            foreach (var name in new[] { "AppWide, PublicKey=0024", "Another, PublicKey=0024" })
+                friends.CustomAttributes.Add(new CustomAttribute(ctor) { ConstructorArguments = { new CustomAttributeArgument(friends.MainModule.TypeSystem.String, name) } });
+            check.True(friends.CustomAttributes.All(a => a.AttributeType.FullName == Friend), "友元声明的用例用的是正确的特性类型");
+            friends.Write(Path.Combine(input, "Friends.dll"));
+
+            using var assembly = AssemblyDefinition.CreateAssembly(new AssemblyNameDefinition("AppWide", new Version(1, 0, 0, 0)), "AppWide.dll", ModuleKind.Dll);
+            var module = assembly.MainModule;
+            var (integer, none, root0) = (module.TypeSystem.Int32, module.TypeSystem.Void, module.ImportReference(corlib.GetType("System.Object")));
+            var owner = new TypeDefinition("Sample", "Owner", TypeAttributes.Public | TypeAttributes.Class, root0);
+            var other = new TypeDefinition("Sample", "Other", TypeAttributes.Public | TypeAttributes.Class, root0);
+            module.Types.Add(owner);
+            module.Types.Add(other);
+            MethodDefinition Accessor(string name, MethodAttributes access, bool setter)
+            {
+                var method = new MethodDefinition(name, access | MethodAttributes.SpecialName | MethodAttributes.HideBySig, setter ? none : integer);
+                if (setter) method.Parameters.Add(new ParameterDefinition("value", ParameterAttributes.None, integer));
+                var il = method.Body.GetILProcessor();
+                if (!setter) il.Emit(OpCodes.Ldc_I4_1);
+                il.Emit(OpCodes.Ret);
+                owner.Methods.Add(method);
+                return method;
+            }
+            void Property(string name, MethodAttributes get, MethodAttributes set) => owner.Properties.Add(new PropertyDefinition(name, PropertyAttributes.None, integer)
+            {
+                GetMethod = Accessor("get_" + name, get, false), SetMethod = Accessor("set_" + name, set, true),
+            });
+            Property("Guarded", MethodAttributes.Family, MethodAttributes.Private);
+            Property("Open", MethodAttributes.Public, MethodAttributes.Private);
+            Property("Untouched", MethodAttributes.Family, MethodAttributes.Private);
+            var kept = new FieldDefinition("kept", FieldAttributes.Family, integer);
+            owner.Fields.Add(kept);
+            var poke = new MethodDefinition("Poke", MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig, none) { Parameters = { new ParameterDefinition("target", ParameterAttributes.None, owner) } };
+            var code = poke.Body.GetILProcessor();
+            foreach (var name in new[] { "set_Guarded", "set_Open" })
+            {
+                code.Emit(OpCodes.Ldarg_0);
+                code.Emit(OpCodes.Ldc_I4_1);
+                code.Emit(OpCodes.Callvirt, owner.Methods.Single(m => m.Name == name));
+            }
+            code.Emit(OpCodes.Ldarg_0);
+            code.Emit(OpCodes.Ldc_I4_1);
+            code.Emit(OpCodes.Stfld, kept);
+            code.Emit(OpCodes.Ret);
+            other.Methods.Add(poke);
+            assembly.Write(app);
+        }
+
+        var refs = Path.Combine(root, "case5-refs");
+        SourceReferences.Prepare(app, input, refs);
+        using var widened = ModuleDefinition.ReadModule(Path.Combine(refs, "AppWide.dll"));
+        MethodDefinition Method(string name) => widened.GetType("Sample.Owner").Methods.Single(m => m.Name == name);
+        check.True(Method("set_Guarded").IsFamilyOrAssembly && Method("get_Guarded").IsFamily, "属性的另一个访问器是 protected 时，放宽为 protected internal（CS0274）");
+        check.True(Method("set_Open").IsAssembly, "另一个访问器是 public 时，放宽为 internal");
+        check.True(Method("set_Untouched").IsPrivate, "反例：没有越权访问的访问器不放宽");
+        check.True(widened.GetType("Sample.Owner").Fields.Single().IsFamilyOrAssembly, "protected 字段放宽后派生类仍可访问");
+        using var granted = AssemblyDefinition.ReadAssembly(Path.Combine(refs, "Friends.dll"));
+        check.True(granted.CustomAttributes.Select(a => (string)a.ConstructorArguments[0].Value).SequenceEqual(["AppWide", "Another, PublicKey=0024"]), "授权本程序集的友元声明只留名字，别的不动（CS0281）");
     }
 
     private static void CheckProjectAndReferences(Assertions check, string root)

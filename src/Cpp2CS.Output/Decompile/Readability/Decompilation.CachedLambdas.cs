@@ -42,6 +42,9 @@ public static partial class Decompilation
                 if (write.Parent is ExpressionStatement statement) statement.Remove();
                 else if (IsDelegateValue(write.Right)) write.ReplaceWith(write.Right.Clone());
             }
+            // cache ?? (cache = lambda) 的两边都已经是同一个 lambda，左边不为空。方法组之间也不能写 ??。
+            foreach (var choice in body.Descendants.OfType<BinaryOperatorExpression>().Where(b => b.Operator == BinaryOperatorType.NullCoalescing && IsDelegateValue(b.Left)).ToArray())
+                choice.ReplaceWith(choice.Left!.Clone());
             FoldLocals(body);
         }
 
