@@ -51,6 +51,7 @@ internal static class ArchitectureChecks
         Identities(checks, types);
         CallIdentities(checks);
         TailCallIdentities(checks, facts, types);
+        PackedFieldAlignment(checks, facts, types);
         MethodPointers(checks, facts, types);
         SharedInterfacePartitions(checks);
         SharedInterfaceContinuations(checks);
@@ -120,6 +121,34 @@ internal static class ArchitectureChecks
         CheckEdgeChecks.Run(checks, facts);
         CompleteArmChecks.MergedReferenceCast(checks, facts);
         return checks.Finish("架构边界");
+    }
+
+    /// <summary>
+    /// 声明了 packing 的值类型作别的类型的字段：2022.2 之前，packing 使它的对齐不到 4 时按它里面字段自己的对齐排，之后一律照 packing 之后的对齐排。
+    /// 泛型实例的静态字段偏移只能算出来，System.Numerics.Vector&lt;T&gt; 的 Register 就是这样一个字段。
+    /// </summary>
+    private static void PackedFieldAlignment(Assertions check, ProgramFacts facts, ManagedTypes types)
+    {
+        FieldDef Field(TypeDef owner, int index, string name, TypeRef type, FieldAttributes attributes = FieldAttributes.Public) =>
+            new() { Index = index, Owner = owner, Name = name, Type = type, Attributes = attributes, Offset = -1 };
+        string Statics(string version, int packing)
+        {
+            var packed = new TypeDef
+            {
+                Index = 880, Name = "Packed", Namespace = "Tests", Assembly = "Tests.dll", Token = 0, Attributes = TypeAttributes.Public | TypeAttributes.SequentialLayout,
+                IsValueType = true, IsEnum = false, PackingSize = packing, BaseType = new DefinitionRef(facts.Model.Types.First(t => t.FullName == "System.ValueType"), []),
+            };
+            packed.Fields = [Field(packed, 880, "Tag", types.Byte), Field(packed, 881, "Value", types.Int64)];
+            var holder = Type("PackedHolder", 881);
+            holder.GenericParameters = [new() { Name = "T", Position = 0, Attributes = 0 }];
+            holder.Fields = [Field(holder, 882, "Count", types.Int32, FieldAttributes.Public | FieldAttributes.Static),
+                Field(holder, 883, "Value", new DefinitionRef(packed, []), FieldAttributes.Public | FieldAttributes.Static)];
+            var layout = new FieldLayouts(facts.Model, RuntimeLayoutTable.Get(facts.Model.TargetAbi, version)).Of(new(holder, [types.Int32]))!;
+            return string.Join(" ", layout.Statics.Select(f => $"{f.Field.Name}+{f.Offset}"));
+        }
+        check.Equal("Count+0 Value+8", Statics("2021.3", 1), "packing 为 1 的值类型作字段，按里面字段自己的对齐排");
+        check.Equal("Count+0 Value+4", Statics("2021.3", 4), "packing 之后的对齐到了 4，照它排");
+        check.Equal("Count+0 Value+4", Statics("2022.3", 1), "没有 naturalAligment 的版本，照 packing 之后的对齐排");
     }
 
     private static void MethodPointers(Assertions check, ProgramFacts facts, ManagedTypes types)

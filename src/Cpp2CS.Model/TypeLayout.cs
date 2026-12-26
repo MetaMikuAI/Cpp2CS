@@ -15,6 +15,8 @@ public sealed class TypeLayout
     public required int InstanceSize { get; init; }
     public required int ActualSize { get; init; }
     public required int MinimumAlignment { get; init; }
+    /// <summary>不计 packing 时的对齐：各字段对齐的最大值，没有实例字段时为 0。</summary>
+    public int NaturalAlignment { get; init; }
     public required bool HasReferences { get; init; }
     public required IReadOnlyList<FieldSlot> Fields { get; init; }
     public required IReadOnlyList<FieldSlot> Statics { get; init; }

@@ -67,7 +67,7 @@ public sealed class FieldLayouts : ITypeLayouts
         var valueType = definition.IsValueType;
 
         TypeLayout? parent = definition.BaseType?.Substitute(arguments, []) is DefinitionRef baseType ? Layout(baseType, preferMetadata) : null;
-        int instanceSize, actualSize, minimumAlignment;
+        int instanceSize, actualSize, minimumAlignment, naturalAlignment = 0;
         var hasReferences = parent?.HasReferences ?? false;
         if (parent is not null)
         {
@@ -100,7 +100,7 @@ public sealed class FieldLayouts : ITypeLayouts
             }
             var packing = hasReferences ? 0 : Math.Max(0, definition.PackingSize);
             var explicitLayout = (definition.Attributes & TypeAttributes.ExplicitLayout) != 0 && !generic;
-            var (classSize, actualClassSize, alignment, offsets) = LayoutFields(instance, FieldType, instanceSize, actualSize, minimumAlignment, packing,
+            (var classSize, var actualClassSize, var alignment, naturalAlignment, var offsets) = LayoutFields(instance, FieldType, instanceSize, actualSize, minimumAlignment, packing,
                 explicitLayout ? f => MetadataOffset(f) : null, preferMetadata);
             for (var i = 0; i < instance.Length; i++) fields.Add(new FieldSlot(instance[i], FieldType(instance[i]), offsets[i]));
             instanceSize = classSize;
@@ -116,6 +116,7 @@ public sealed class FieldLayouts : ITypeLayouts
                 InstanceSize = instanceSize,
                 ActualSize = actualSize,
                 MinimumAlignment = minimumAlignment,
+                NaturalAlignment = naturalAlignment,
                 HasReferences = hasReferences,
                 Fields = fields,
                 Statics = [],
@@ -124,10 +125,10 @@ public sealed class FieldLayouts : ITypeLayouts
                 FromMetadata = false,
             };
 
-            var (statSize, _, _, statOffsets) = LayoutFields(statics, FieldType, 0, 0, 1, 0, null, preferMetadata);
+            var (statSize, _, _, _, statOffsets) = LayoutFields(statics, FieldType, 0, 0, 1, 0, null, preferMetadata);
             staticSize = statSize;
             for (var i = 0; i < statics.Length; i++) staticSlots.Add(new FieldSlot(statics[i], FieldType(statics[i]), statOffsets[i]));
-            var (_, _, _, threadOffsets) = LayoutFields(threadStatics, FieldType, 0, 0, 1, 0, null, preferMetadata);
+            var (_, _, _, _, threadOffsets) = LayoutFields(threadStatics, FieldType, 0, 0, 1, 0, null, preferMetadata);
             for (var i = 0; i < threadStatics.Length; i++) threadSlots.Add(new FieldSlot(threadStatics[i], FieldType(threadStatics[i]), threadOffsets[i]));
         }
         else
@@ -153,6 +154,7 @@ public sealed class FieldLayouts : ITypeLayouts
             InstanceSize = instanceSize,
             ActualSize = actualSize,
             MinimumAlignment = minimumAlignment,
+            NaturalAlignment = naturalAlignment,
             HasReferences = hasReferences,
             Fields = fields,
             Statics = staticSlots,
@@ -209,16 +211,20 @@ public sealed class FieldLayouts : ITypeLayouts
         return Math.Max(declared, instanceSize);
     }
 
-    private (int ClassSize, int ActualClassSize, int MinimumAlignment, int[] Offsets) LayoutFields(FieldDef[] fields, Func<FieldDef, TypeRef> typeOf,
+    private (int ClassSize, int ActualClassSize, int MinimumAlignment, int NaturalAlignment, int[] Offsets) LayoutFields(FieldDef[] fields, Func<FieldDef, TypeRef> typeOf,
         int parentSize, int actualParentSize, int parentAlignment, int packing, Func<FieldDef, int?>? explicitOffset, bool preferMetadata)
     {
         var actual = actualParentSize;
-        var minimumAlignment = parentAlignment;
+        var (minimumAlignment, naturalAlignment) = (parentAlignment, 0);
         var offsets = new int[fields.Length];
         for (var i = 0; i < fields.Length; i++)
         {
-            var (size, alignment) = SizeAndAlignment(typeOf(fields[i]), preferMetadata);
+            var type = typeOf(fields[i]);
+            var (size, alignment) = SizeAndAlignment(type, preferMetadata);
+            var natural = NaturalAlignment(type, preferMetadata);
+            naturalAlignment = Math.Max(naturalAlignment, Math.Max(alignment, natural));
             if (packing > 0) alignment = Math.Min(alignment, packing);
+            else if (alignment < 4 && natural != 0) alignment = natural;
             // 显式布局取元数据偏移原值：il2cpp.exe 不再对齐；运行时的再对齐只用于调试断言，且显式布局只出现在非泛型类型
             var offset = explicitOffset?.Invoke(fields[i]) is { } fixedOffset ? fixedOffset : (actual + alignment - 1) & ~(alignment - 1);
             offsets[i] = offset;
@@ -227,8 +233,12 @@ public sealed class FieldLayouts : ITypeLayouts
         }
         var classSize = (actual & (minimumAlignment - 1)) != 0 ? (actual + minimumAlignment - 1) & ~(minimumAlignment - 1) : actual;
         _ = parentSize;
-        return (classSize, actual, minimumAlignment, offsets);
+        return (classSize, actual, minimumAlignment, naturalAlignment, offsets);
     }
+
+    /// <summary>非泛型值类型不计 packing 的对齐；别的类型，以及运行时没有这一项的版本，为 0。</summary>
+    private int NaturalAlignment(TypeRef type, bool preferMetadata) => runtimeLayout.FieldsUseNaturalAlignment
+        && type is DefinitionRef { Arguments.Count: 0, Definition: { IsValueType: true, IsEnum: false } } d && !IsPrimitive(d) ? Layout(d, preferMetadata)?.NaturalAlignment ?? 0 : 0;
 
     /// <summary>作为字段时的大小与对齐（FieldLayout::GetTypeSizeAndAlignment）。</summary>
     public (int Size, int Alignment) SizeAndAlignment(TypeRef type) => SizeAndAlignment(type, preferMetadata: true);

@@ -70,6 +70,11 @@ public sealed record RuntimeStructLayout
     public required int ClassRank { get; init; }
     public required int ClassMinimumAlignment { get; init; }
     public required int ClassPackingSize { get; init; }
+    /// <summary>
+    /// 2022.2 之前 minimumAlignment 与 packingSize 之间还有一个字节 naturalAligment：值类型声明了 packing、对齐不到 4 时，
+    /// 它作为别的类型的字段按里面字段自己的对齐排（FieldLayout::LayoutFields）。之后的版本去掉了这一项，照 packing 之后的对齐排。
+    /// </summary>
+    public bool FieldsUseNaturalAlignment => ClassPackingSize - ClassMinimumAlignment > 1;
     /// <summary>位域首字节：bit0 initialized_and_no_error，bit1 initialized，bit2 enumtype，bit3 nullabletype，bit4 is_generic，bit5 has_references，bit6 init_pending，bit7 size_init_pending。</summary>
     public required int ClassBitflags1 { get; init; }
     /// <summary>位域次字节：bit0 size_inited，bit1 has_finalize，bit2 has_cctor，bit3 is_blittable，bit4 is_import_or_windows_runtime，bit5 is_vtable_initialized，bit6 is_byref_like。</summary>
