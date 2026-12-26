@@ -241,11 +241,16 @@ public sealed partial class TypeOracle
     }
 
     /// <summary>
-    /// 有证据说明调用的是前一个而不是后一个：内容原样是它的类型，它是正在重写的虚槽的上层实现，或者两个同名而它的形参更贴合。
-    /// 折叠的几个方法机器码相同，实参放得进更窄的形参不说明调的是它；只有源码写的是同一个名字，才是编译器在重载、声明类型之间选了更窄的。
+    /// 有证据说明调用的是前一个而不是后一个：内容原样是它的类型，它是正在重写的虚槽的上层实现，或者源码是同一种写法而它的形参更贴合。
+    /// 折叠的几个方法机器码相同，实参放得进更窄的形参不说明调的是它；只有源码写法相同，才是编译器在重载、声明类型之间选了更窄的。
     /// </summary>
     private bool Proves(FoldCandidate one, FoldCandidate other) => one.Content == 2 && other.Content < 2 || one.Overridden && !other.Overridden
-        || one.Instance.Method.Name == other.Instance.Method.Name && IsStrictlyTighter(one.Instance, other.Instance);
+        || SpelledAlike(one.Instance, other.Instance) && IsStrictlyTighter(one.Instance, other.Instance);
+
+    /// <summary>两个方法同名，或者前一个是相等运算符而后一个按 object 比较：写 a == b 时编译器按声明类型选最贴合的运算符。</summary>
+    private bool SpelledAlike(MethodRef one, MethodRef other) => one.Method.Name == other.Method.Name
+        || one.Method is { IsStatic: true, Name: "op_Equality" or "op_Inequality" } && (one.Method.Attributes & MethodAttributes.SpecialName) != 0
+            && other.Method is { Name: "ReferenceEquals" or "Equals", Parameters.Count: > 0 } && other.Method.Parameters.All(p => TypeRefs.SameInstantiation(other.Concrete(p.Type), types.Object));
 
     /// <summary>没有别的候选比它更贴合的那些。</summary>
     private HashSet<FoldCandidate> Undominated(FoldCandidate[] candidates)

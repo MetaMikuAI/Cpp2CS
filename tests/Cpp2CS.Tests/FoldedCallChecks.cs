@@ -1292,6 +1292,30 @@ internal static class FoldedCallChecks
             [new Block(0) { End = 0x20, Statements = [call1, new Return(0x14)] }], call1, out _, out var namedOracle, out _);
         check.True(namedOracle.ResolveWithFoldedTieBreak(call1) is { Method.Method: var named, FoldedAmbiguous: false, Tier: "证据定下", Layer2Rule: "形参贴合" } && named == sameName,
             "同名而形参比其余候选都贴合时按证据定下");
+        // 1a) 相等运算符与按 object 比较的方法折叠在一起：形参更贴合算证据。
+        var pairCaller = f.AddMethod(baseType, "PairCaller", shared, f.Void, 0x06000040, f.Param("x", new DefinitionRef(midType, [])), f.Param("y", new DefinitionRef(midType, [])));
+        MethodDef Pair(TypeDef owner, string name, uint token, TypeRef type, MethodAttributes extra = 0) => f.AddMethod(owner, name, shared | extra, f.Void, token, f.Param("a", type), f.Param("b", type));
+        var pairCall = new Call(0x10, CallKind.Direct, Expr.C(entry, 64))
+        {
+            Arguments = [new Use(new Variable(Storage.Gpr(0), 0), 64), new Use(new Variable(Storage.Gpr(1), 0), 64), Expr.C(0, 64)],
+            Sources = [Storage.Gpr(0), Storage.Gpr(1), Storage.Gpr(2)],
+        };
+        string? Compared(MethodDef expected, params MethodDef[] candidates)
+        {
+            AnalyzeFoldedBlocks(f, entry, candidates, pairCaller,
+                [new Block(0) { End = 0x20, Statements = [pairCall, new Return(0x14)] }], pairCall, out _, out var pairOracle, out _);
+            return pairOracle.ResolveWithFoldedTieBreak(pairCall) is { Method.Method: var chosen } binding && chosen == expected ? binding.Tier : null;
+        }
+        var midRef = new DefinitionRef(midType, []);
+        var (equality, sameReference, equals) = (Pair(midType, "op_Equality", 0x06000041, midRef, MethodAttributes.SpecialName), Pair(baseType, "ReferenceEquals", 0x06000042, f.Object), Pair(baseType, "Equals", 0x06000043, f.Object));
+        check.True(Compared(equality, sameReference, equals, equality) == "证据定下", "相等运算符比按 object 比较的方法贴合，按证据定下");
+        var alike = Pair(midType, "AreSame", 0x06000044, midRef);
+        check.True(Compared(alike, sameReference, alike) == "封顶", "反例：选中的不是运算符");
+        var unmarked = Pair(midType, "op_Inequality", 0x06000045, midRef);
+        check.True(Compared(unmarked, sameReference, unmarked) == "封顶", "反例：名字像运算符而没有特殊名字标志");
+        check.True(Compared(equality, Pair(baseType, "Combine", 0x06000046, f.Object), equality) == "封顶", "反例：对方收 object 而不是比较方法");
+        check.True(Compared(equality, Pair(baseType, "ReferenceEquals", 0x06000047, new DefinitionRef(baseType, [])), equality) == "封顶", "反例：对方的形参不是 object");
+        check.True(Compared(equality, sameReference, Pair(otherClass, "op_Equality", 0x06000048, midRef, MethodAttributes.SpecialName), equality) == "封顶", "反例：另有一个同样贴合的运算符");
         // 1b) 反例：再多一个同样贴合的候选，形参只能淘汰宽的那个，剩下两个仍靠次序。
         var twin = f.AddMethod(otherClass, "Twin", shared, f.Void, 0x06000004, f.Param("p", new DefinitionRef(midType, [])));
         AnalyzeFoldedBlocks(f, entry, [wide, twin, narrow], caller,
