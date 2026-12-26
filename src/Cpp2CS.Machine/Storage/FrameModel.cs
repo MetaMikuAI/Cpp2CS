@@ -81,6 +81,8 @@ public sealed class FrameModel
     private readonly List<(int Block, int Index, long Start, long End)> slotWrites = [];
     private readonly Dictionary<(long Offset, int Bytes), Reclaims> reclaims = [];
     private readonly Dictionary<CallSite, (int Block, int Index)> callPositions = [];
+    /// <summary>各块中不是运行时操作的调用的位置。</summary>
+    private readonly Dictionary<int, int[]> plainCalls = [];
     private readonly Dictionary<(long First, long Counter), bool> counters = [];
     /// <summary>由各计数槽给出位置的写入，在计数为 0 时写到哪里。</summary>
     private readonly Dictionary<long, long[]> pushes = [];
@@ -107,6 +109,7 @@ public sealed class FrameModel
                 if (block.Statements[i] is Define define) definitions[define.Target] = define.Value;
                 else if (block.Statements[i] is Phi phi) merges[phi.Target] = phi;
             }
+        foreach (var block in function.Blocks) plainCalls[Graph.IndexOf(block)] = [.. Enumerable.Range(0, block.Statements.Count).Where(i => block.Statements[i] is Call { Op: null })];
         // 转发会改写和删去语句，之后的查询仍按建模时的位置。
         overwriting = [.. Overwriting()];
         signs = new(definitions, merges);
@@ -661,13 +664,15 @@ public sealed class FrameModel
 
     /// <summary>
     /// 本函数取回一段槽的地方。实参区归被调方所有，调用返回之后里面的内容不再可靠：调用之后不经改写又读到它，它就不是这次调用的实参；
-    /// 到达调用的写入在每条路径上都已经取回过，也是写给本函数自己的（内联进来的方法体从传出区取它的实参）。两样都不成立时可能是实参。
+    /// 到达调用的写入在每条路径上都已经取回过，也是写给本函数自己的（内联进来的方法体从传出区取它的实参）；
+    /// 写入与调用之间隔着别的调用时同样不是实参，传出区里的实参都在紧靠调用的地方写，中间的调用会占用这个区。都不成立时可能是实参。
     /// 同一个槽在别处取回过不算依据：传出区由许多次调用先后共用。
     /// </summary>
     private sealed class Reclaims
     {
         private enum Step { Read, Write, Result }
 
+        private readonly FrameModel model;
         private readonly BlockGraph graph;
         /// <summary>各块中与这段槽有关的语句，按次序。Bytes 是取回的或确定改写的那些字节。</summary>
         private readonly Dictionary<int, List<(int Index, Step Kind, ulong Bytes)>> events = [];
@@ -679,7 +684,7 @@ public sealed class FrameModel
 
         public Reclaims(FrameModel model, long offset, int bytes)
         {
-            graph = model.Graph;
+            (this.model, graph) = (model, model.Graph);
             var count = model.function.Blocks.Count;
             (pending, live) = (new bool[count], new ulong[count]);
             whole = Bytes(offset, offset + bytes);
@@ -725,8 +730,15 @@ public sealed class FrameModel
 
         private List<(int Index, Step Kind, ulong Bytes)> Steps(int block) => events.GetValueOrDefault(block) ?? [];
 
-        private bool Pending(int block, int end) =>
-            Steps(block).TakeWhile(e => e.Index < end).Aggregate(pending[block], (left, e) => e.Kind == Step.Write || left && e.Kind == Step.Result && e.Bytes != whole);
+        /// <summary>第 end 条语句之前留着没有取回过的写入，而且写入之后没有别的调用。</summary>
+        private bool Pending(int block, int end)
+        {
+            var (left, written) = (pending[block], -1);
+            foreach (var step in Steps(block).TakeWhile(e => e.Index < end))
+                if (step.Kind == Step.Write) (left, written) = (true, step.Index);
+                else if (step.Kind == Step.Read || step.Bytes == whole) left = false;
+            return left && !model.plainCalls[block].Any(i => i > written && i < end);
+        }
 
         /// <summary>第 from 条语句之后，不经改写会被取回的字节。</summary>
         private ulong Live(int block, int from) =>

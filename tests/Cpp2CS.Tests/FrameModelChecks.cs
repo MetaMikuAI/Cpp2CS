@@ -143,6 +143,8 @@ internal static class FrameModelChecks
         check.True(Taken(Fork, [Put(), Unsettled()], [Reuse(32), Back(32), new Return(60)], [new Return(60)]) && !Taken(Fork, [Put(), Unsettled()], [Reuse(32), Back(), new Return(60)], [new Return(60)]),
             "只改写、只取回低半也一样；反例：取回的比改写的宽，高半仍是调用之前的");
         check.True(!Taken(Fork, [Put(), Unsettled()], [Back(), new Return(60)], [new Return(60)]), "反例：调用之后不经改写就取回，是本函数的保存");
+        check.True(!Taken(Fork, [Put(), Inner(), Unsettled()], [Reuse(), Back(), new Return(60)], [new Return(60)]) && !Taken(Fork, [Put(), Inner()], [Unsettled(), Reuse(), Back(), new Return(60)], [new Return(60)])
+            && Taken(Fork, [Put()], [Inner(), Reuse(), Back(), new Return(60)], [Unsettled(), new Return(60)]), "反例：写入与调用之间隔着别的调用，不是它的实参；隔着的调用要在这条路径上");
         check.True(!Taken(Fork, [Put(), Back(), Unsettled()], [new Return(60)], [new Return(60)]), "反例：到达调用之前已经取回");
         check.True(Taken(Fork, [Put()], [Back(), new Return(60)], [Unsettled(), new Return(60)]), "只在另一条分支上取回，到达调用的这一条没有");
         check.True(!Taken(b => { Fork(b); MachineFunction.AddEdge(b[1], b[1]); }, [], [Back(), Put(), Unsettled()], [new Return(60)]), "反例：下一轮循环里取回");
