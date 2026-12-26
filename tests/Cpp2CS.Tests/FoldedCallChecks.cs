@@ -346,8 +346,8 @@ internal static class FoldedCallChecks
             return oracle.ResolveWithFoldedTieBreak(create);
         }
         bool Ambiguous(params Stmt[] users) => Resolve(users) is { FoldedAmbiguous: true, SurvivingCandidates.Count: 2 };
-        // 布局相同的两种结构体互转就是整块复制：去向的类型只用来排序，另一个构造仍然说得通。
-        bool Second(params Stmt[] users) => Resolve(users) is { FoldedAmbiguous: true, SurvivingCandidates: [var chosen, _] } && chosen.Method == second;
+        // 布局相同的两种结构体互转就是整块复制：去向的类型只用来排序，另一个构造仍然说得通，因此算证据定下而不是唯一。
+        bool Second(params Stmt[] users) => Resolve(users) is { Tier: "证据定下", Layer2Rule: "内容", SurvivingCandidates: [var chosen, _] } && chosen.Method == second;
         check.True(Second(Consume(takeSecond)), "整值复制的形参类型相符的构造排在前面，不排除另一个");
         check.True(Second(Consume(takeSecond), Consume(takeSecond)), "多次整值复制的形参类型一致时照旧排序");
         check.True(Ambiguous(Consume(takeSecond, 128)), "部分复制不能确定构造类型");
@@ -387,13 +387,13 @@ internal static class FoldedCallChecks
             return oracle.ResolveWithFoldedTieBreak(create);
         }
         bool Undecided(params Stmt[] users) => Moved(users) is { FoldedAmbiguous: true, SurvivingCandidates: [var chosen, _] } && chosen.Method == first;
-        bool Favoured(params Stmt[] users) => Moved(users) is { FoldedAmbiguous: true, SurvivingCandidates: [var chosen, _] } && chosen.Method == second;
-        check.True(Favoured(Part(At(0, header + 24), 128, 0), Part(At(0, header + 40), 64, 128)), "整值分两段搬进同一个字段时，声明类型是字段类型的构造排在前面");
+        bool Favoured(bool settled, params Stmt[] users) => Moved(users) is { SurvivingCandidates: [var chosen, _] } moved && moved.FoldedAmbiguous == !settled && chosen.Method == second;
+        check.True(Favoured(true, Part(At(0, header + 24), 128, 0), Part(At(0, header + 40), 64, 128)), "整值分两段搬进同一个字段时，声明类型是字段类型的构造排在前面");
         check.True(Undecided(Part(At(0, header + 88), 128, 0), Part(At(0, header + 104), 64, 128)), "反例：对象里有别的字段与它重叠时不提供类型证据");
         Thirds(second);
         // 每一段都由完整的字段组成时，也可能是逐个字段抄进另一种结构体：别的都分不出先后时才看它。
         Stmt[] whole = [Part(At(0, header + 24), 128, 0), Part(At(0, header + 40), 64, 128)], fields = [Part(At(0, header + 24), 64, 0), Part(At(0, header + 32), 64, 64), Part(At(0, header + 40), 64, 128)];
-        check.True(Favoured(whole) && Favoured(fields), "逐个字段搬进去时，声明类型是字段类型的构造仍排在前面");
+        check.True(Favoured(false, whole) && Favoured(false, fields), "逐个字段搬进去时，声明类型是字段类型的构造仍排在前面，但不算定下");
         Thirds(first);
         check.True(Resolve(Consume(takeFirst)) is { SurvivingCandidates: [var strong, _] } && strong.Method == first
             && Moved(Part(At(0, header), 64, 0), Part(At(0, header + 8), 64, 64), Part(At(0, header + 16), 64, 128), Consume(takeSecond)) is { SurvivingCandidates: [var passed, _] } && passed.Method == second, "反例：整值传给了形参时以形参的类型为准，逐个字段搬去的地方不算矛盾");
@@ -1249,7 +1249,7 @@ internal static class FoldedCallChecks
         var caller = f.AddMethod(baseType, "Caller", shared, f.Void, 0x06000001,
             f.Param("x", new DefinitionRef(midType, [])));
 
-        // 1) 形参贴合：Z.dll 的窄形参 (ParamMid) 排在 A.dll 的宽形参 (ParamBase) 前面，但仍封顶。
+        // 1) 形参贴合：Z.dll 的窄形参 (ParamMid) 比 A.dll 的宽形参 (ParamBase) 贴合，算证据定下。
         var wide = f.AddMethod(baseType, "Wide", shared, f.Void, 0x06000002, f.Param("p", new DefinitionRef(baseType, [])));
         var narrow = f.AddMethod(midType, "Narrow", shared, f.Void, 0x06000003, f.Param("p", new DefinitionRef(midType, [])));
         var call1 = new Call(0x10, CallKind.Direct, Expr.C(entry, 64))
@@ -1261,9 +1261,15 @@ internal static class FoldedCallChecks
             [new Block(0) { End = 0x20, Statements = [call1, new Return(0x14)] }], call1, out _, out var tightOracle, out var tightShapes);
         var tightFinal = tightOracle.ResolveWithFoldedTieBreak(call1);
         var tightRes = tightFinal.At(0x10, entry, tightShapes.Of(call1).EntryCandidates);
-        check.True(tightFinal.Method?.Method == narrow && tightFinal.FoldedAmbiguous
-            && tightFinal.Tier == "封顶" && tightRes.Tier == "封顶" && tightRes.Layer2Rule == "形参贴合",
-            "形参声明类型更贴合的候选排在前面并保持跨类封顶");
+        check.True(tightFinal.Method?.Method == narrow && !tightFinal.FoldedAmbiguous
+            && tightFinal.Tier == "证据定下" && tightRes.Tier == "证据定下" && tightRes.Layer2Rule == "形参贴合",
+            "形参比其余候选都贴合时按证据定下");
+        // 1b) 反例：再多一个同样贴合的候选，形参只能淘汰宽的那个，剩下两个仍靠次序。
+        var twin = f.AddMethod(otherClass, "Twin", shared, f.Void, 0x06000004, f.Param("p", new DefinitionRef(midType, [])));
+        AnalyzeFoldedBlocks(f, entry, [wide, twin, narrow], caller,
+            [new Block(0) { End = 0x20, Statements = [call1, new Return(0x14)] }], call1, out _, out var twinOracle, out _);
+        check.True(twinOracle.ResolveWithFoldedTieBreak(call1) is { Method.Method: var ofTwins, FoldedAmbiguous: true, Tier: "封顶", Layer2Rule: "形参贴合>程序集与token" }
+            && ofTwins == narrow, "同样贴合的不止一个时仍封顶，依据写明最后靠次序");
 
         // 2) 纯别名：同声明类型、同静态性、同签名、均不可重写、均可访问 -> 不封顶。
         var aliasA = f.AddMethod(otherClass, "AliasA", shared, f.Void, 0x06000010, f.Param("p", new DefinitionRef(midType, [])));
@@ -1275,6 +1281,15 @@ internal static class FoldedCallChecks
         check.True(aliasBase.Tier == "纯别名" && aliasFinal.Method?.Method == aliasA
             && !aliasFinal.FoldedAmbiguous && aliasRes.Tier == "纯别名" && aliasRes.Layer2Rule == "程序集与token",
             "纯别名候选不封顶，挑中项由第二层次序决定");
+        var op = f.AddMethod(otherClass, "op_Alias", shared | MethodAttributes.SpecialName, f.Void, 0x06000018, f.Param("p", new DefinitionRef(midType, [])));
+        AnalyzeFoldedBlocks(f, entry, [aliasA, aliasB, op], caller,
+            [new Block(0) { End = 0x20, Statements = [call1, new Return(0x14)] }], call1, out _, out var opOracle, out _);
+        check.True(opOracle.ResolveWithFoldedTieBreak(call1) is { Method.Method: var spelled, Tier: "纯别名", Layer2Rule: "别名写法" } && spelled == op,
+            "同一行为的几个名字里优先写成运算符");
+        AnalyzeFoldedBlocks(f, entry, [wide, aliasB, aliasA], caller,
+            [new Block(0) { End = 0x20, Statements = [call1, new Return(0x14)] }], call1, out _, out var restOracle, out _);
+        check.True(restOracle.ResolveWithFoldedTieBreak(call1) is { Method.Method: var ofRest, FoldedAmbiguous: false, Tier: "证据定下" } && ofRest == aliasA,
+            "别名之外的候选都有证据淘汰时不封顶，把握按证据算");
 
         // 2b) 纯别名反例：ref/out/in 修饰不同或泛型方法实参不同，均不得视为纯别名（保持封顶）。
         var isReadOnlyType = new TypeDef
@@ -1342,6 +1357,22 @@ internal static class FoldedCallChecks
         var mixFinal = mixOracle.ResolveWithFoldedTieBreak(selfCall);
         check.True(mixFinal.FoldedAmbiguous && mixFinal.Tier == "封顶",
             "静态与实例候选混杂仍然封顶");
+
+        // 4b) 重写里对 this 直接调用同一个虚槽的上层实现；同类里别的虚方法、同样贴合而次序靠前，也不选它。
+        const MethodAttributes overriding = MethodAttributes.Public | MethodAttributes.Virtual;
+        var opened = f.AddMethod(baseType, "OnOpen", overriding | MethodAttributes.NewSlot, f.Void, 0x06000033, 0, 4, []);
+        var closed = f.AddMethod(baseType, "OnClose", overriding | MethodAttributes.NewSlot, f.Void, 0x06000034, 0, 5, []);
+        var closing = f.AddMethod(midType, "OnClose", overriding, f.Void, 0x06000035, 0, 5, []);
+        var plain = f.AddMethod(midType, "Plain", MethodAttributes.Public, f.Void, 0x06000036);
+        CallBinding Upper(MethodDef from, params MethodDef[] candidates)
+        {
+            AnalyzeFoldedBlocks(f, entry, candidates, from,
+                [new Block(0) { End = 0x20, Statements = [selfCall, new Return(0x14)] }], selfCall, out _, out var upperOracle, out _);
+            return upperOracle.ResolveWithFoldedTieBreak(selfCall);
+        }
+        check.True(Upper(closing, opened, closed) is { Method.Method: var upper, FoldedAmbiguous: false, Tier: "证据定下", Layer2Rule: "同槽" } && upper == closed,
+            "重写里直接调用同一个虚槽的上层实现算证据定下");
+        check.True(Upper(plain, opened, closed) is not { FoldedAmbiguous: false, Method: not null }, "反例：调用方不是重写时没有同槽可比");
 
         // 5) 一个方法两处折叠：一处纯别名 + 一处封顶 -> 整个方法封顶；两处均为纯别名 -> 整个方法不封顶。
         const ulong eAlias = 0x4f00;
@@ -1809,7 +1840,7 @@ internal static class FoldedCallChecks
         {
             var call = Invoke(0x30, entry, frame, Expr.C(0, 64));
             AnalyzeFoldedMethodRefs(f, entry, [.. candidates.Select(c => new MethodRef(c, [], []))], caller, [new Block(0) { End = 0x40, Statements = [.. before, call, new Return(0x34)] }], call, out var binding, out _, out _, layout, others);
-            return binding is { Method: null, Tier: "封顶", SurvivingCandidates: { } kept } ? [.. kept.Select(c => c.Method)] : [];
+            return binding is { Method: null, Tier: "封顶" or "证据定下", SurvivingCandidates: { } kept } ? [.. kept.Select(c => c.Method)] : [];
         }
 
         // 编译器用一个寄存器搬前半段，另一个寄存器搬后半段。
@@ -1863,8 +1894,8 @@ internal static class FoldedCallChecks
         }
         // 大小不同的候选没有公共签名，选定之后的签名取自选定的那一个。
         foreach (var (other, swapped) in new[] { (useLongs, false), (useLongs, true), (useEarly, false), (useEarly, true) })
-            check.True(Settle(other, swapped) is [{ Method.Method: var early, FoldedAmbiguous: true }, { Method.Method: var late, FoldedAmbiguous: true }] && early == useTwin && late == useTwin,
-                "同一个槽上几次分不清的调用：看得出内容的先定，其余按它给出的类型核对，都标成不唯一");
+            check.True(Settle(other, swapped) is [{ Method.Method: var early, Tier: "证据定下" }, { Method.Method: var late, Tier: "证据定下" }] && early == useTwin && late == useTwin,
+                "同一个槽上几次分不清的调用：看得出内容的先定，其余按它给出的类型核对，把握与它相同");
 
         // 已知的方法按 ref 拿走地址，那里仍是一个该类型的值。
         check.True(Ranked([useTwin, useLongs], Write(0x10, slot, Argument(1)), Write(0x14, slot + 8, Argument(1)), Invoke(0x18, passObjects, frame), Invoke(0x20, passLongs, frame)).SequenceEqual([useLongs, useTwin]), "交给 ref 形参之后，槽里的值就是形参的类型");
@@ -2448,12 +2479,15 @@ internal static class FoldedCallChecks
         public MethodDef AddMethod(TypeDef owner, string name, MethodAttributes attributes, TypeRef returnType, uint token, params ParameterDef[] parameters) =>
             AddMethod(owner, name, attributes, returnType, token, 0, parameters);
 
-        public MethodDef AddMethod(TypeDef owner, string name, MethodAttributes attributes, TypeRef returnType, uint token, MethodImplAttributes implementation, params ParameterDef[] parameters)
+        public MethodDef AddMethod(TypeDef owner, string name, MethodAttributes attributes, TypeRef returnType, uint token, MethodImplAttributes implementation, params ParameterDef[] parameters) =>
+            AddMethod(owner, name, attributes, returnType, token, implementation, -1, parameters);
+
+        public MethodDef AddMethod(TypeDef owner, string name, MethodAttributes attributes, TypeRef returnType, uint token, MethodImplAttributes implementation, int slot, ParameterDef[] parameters)
         {
             var method = new MethodDef
             {
                 Index = methods.Count, Owner = owner, Name = name, Token = token,
-                Attributes = attributes, ImplAttributes = implementation, Slot = -1, ReturnType = returnType, Parameters = parameters,
+                Attributes = attributes, ImplAttributes = implementation, Slot = slot, ReturnType = returnType, Parameters = parameters,
             };
             methods.Add(method);
             owner.Methods = [.. owner.Methods, method];

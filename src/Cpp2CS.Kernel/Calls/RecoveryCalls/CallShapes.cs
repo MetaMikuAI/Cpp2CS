@@ -63,7 +63,7 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
         public int Unreachable { get; init; }
     }
 
-    internal const string OutOfReach = "调用方引用不到它的程序集";
+    internal const string OutOfReach = CallBinding.OutOfReach;
 
     private readonly Dictionary<ulong, DirectEntry> direct = [];
     /// <summary>按调用方能提到的程序集筛过的入口。</summary>
@@ -153,7 +153,7 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
             {
                 Unused = UnusedRegisters(signature, target.Value),
                 CandidateForms = entry.Forms,
-                EntryCandidates = candidates,
+                EntryCandidates = entry.Candidates,
                 // 同一定义的几个实例签名不同、又没有在寄存器里指名时，和代码折叠一样逐个候选核对。
                 // 内部调用不这样做：没有实现的都指向同一个桩，无参的那个跟任何现场都相容，核对不出是哪一个。
                 IsFolded = entry.IsFolded || signature is null && !entry.HasInternalCalls,

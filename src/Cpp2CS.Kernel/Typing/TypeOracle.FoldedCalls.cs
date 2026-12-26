@@ -17,18 +17,23 @@ public sealed partial class TypeOracle
     private Dictionary<Variable, List<Stmt>>? varUsers;
 
     /// <summary>
-    /// 依次定下这一轮仍不唯一的调用。证据多的先定：选定的目标给出栈槽的类型，别的调用再据此排序。
-    /// 靠前面这样选定的调用作证才缩到一个的，把握不比那次选择大，同样标成不唯一。
+    /// 依次定下这一轮仍不唯一的调用。有证据的先定：选定的目标给出栈槽的类型，别的调用据此重新核对；都分不开了才按次序选，其中证据多的在前。
+    /// 靠前面的选择作证才分得开的，把握不比那次选择大：前面都有证据时算证据定下，前面按次序选过就同样封顶。
     /// </summary>
     internal IEnumerable<(Call Call, CallBinding Binding)> ResolveFoldedTieBreaks(IReadOnlyList<Call> pending)
     {
         var before = pending.Select(c => (Call: c, Binding: Binding(c))).ToArray();
         var shared = SharedSlotTypes(before);
-        foreach (var (call, open) in before.OrderByDescending(b => b.Binding.Leads))
+        foreach (var (call, _) in before.Where(b => b.Binding.Tier != FoldTier.Ambiguous)) yield return (call, ResolveWithFoldedTieBreak(call, shared));
+        var guessed = false;
+        foreach (var (call, _) in before.Where(b => b.Binding.Tier == FoldTier.Ambiguous).Select(b => (b.Call, Binding: Binding(b.Call)))
+            .OrderBy(b => b.Binding.Tier == FoldTier.Ambiguous).ThenByDescending(b => b.Binding.Leads).ToArray())
         {
             var resolved = ResolveWithFoldedTieBreak(call, shared);
-            if (open.Tier == "封顶" && resolved is { Method: not null, FoldedAmbiguous: false })
-                resolved = resolved with { FoldedAmbiguous = true, Tier = "封顶", Reason = "折叠候选不唯一" };
+            if (resolved is { Method: not null, FoldedAmbiguous: false })
+                resolved = guessed ? resolved with { FoldedAmbiguous = true, Tier = FoldTier.Ambiguous, Reason = FoldTier.AmbiguousNote }
+                    : resolved with { Tier = FoldTier.Settled, Reason = FoldTier.SettledNote };
+            guessed |= resolved.FoldedAmbiguous;
             yield return (call, resolved);
         }
     }
@@ -67,9 +72,9 @@ public sealed partial class TypeOracle
     }
 
     /// <summary>
-    /// 代码折叠多候选在收敛后按第二层次序消歧（形参贴合、程序集与 token）。
+    /// 代码折叠多候选在收敛后按第二层次序消歧。
     /// 若返回值（或经定义/运算/合流到达的结果）流向本方法内另一未定折叠调用，按寄存器全宽重新过滤；
-    /// 若无候选满足，调用保留缺口。只有纯别名不封顶，其余仍标记为折叠候选不唯一。
+    /// 若无候选满足，调用保留缺口。证据定下和纯别名不封顶，其余标记为折叠候选不唯一。
     /// </summary>
     internal CallBinding ResolveWithFoldedTieBreak(Call call, IReadOnlyDictionary<(LocalSpace Space, long Offset), TypeRef>? shared = null)
     {
@@ -95,17 +100,18 @@ public sealed partial class TypeOracle
                 skipped++;
                 continue;
             }
-            var isPureAlias = baseBinding.Tier == "纯别名";
+            // 排在前面的因位宽出局，证据说的就不是现在这一个。
+            var tier = skipped == 0 ? baseBinding.Tier : FoldTier.Ambiguous;
             var finalIndices = baseBinding.SurvivingIndices is { } si
                 ? (skipped == 0 ? si : si.Skip(skipped).ToArray())
                 : null;
-            var decided = new CallBinding(candidate, isPureAlias ? "折叠候选为纯别名（行为等价）" : "折叠候选不唯一")
+            var decided = new CallBinding(candidate, tier switch { FoldTier.Alias => "折叠候选为纯别名（行为等价）", FoldTier.Settled => FoldTier.SettledNote, _ => FoldTier.AmbiguousNote })
             {
                 SurvivingCandidates = surviving,
                 SurvivingIndices = finalIndices,
                 Rejections = rejected,
-                FoldedAmbiguous = !isPureAlias,
-                Tier = isPureAlias ? "纯别名" : "封顶",
+                FoldedAmbiguous = tier == FoldTier.Ambiguous,
+                Tier = tier,
                 Layer1Eliminated = baseBinding.Layer1Eliminated,
                 Layer1Fallbacks = baseBinding.Layer1Fallbacks,
                 Layer2Rule = baseBinding.Layer2Rule,
@@ -151,6 +157,8 @@ public sealed partial class TypeOracle
         /// <summary>寄存器里放着它的 MethodInfo。</summary>
         public bool Indicated { get; init; }
         public Conversion Conversion { get; init; }
+        /// <summary>正在恢复的方法重写的就是它：在重写里对 this 直接调用同一个虚槽的上层实现，即 base.X()。</summary>
+        public bool Overridden { get; init; }
     }
 
     private static void Reject(Dictionary<string, int> counts, string reason, int count = 1)
@@ -221,40 +229,63 @@ public sealed partial class TypeOracle
 
     private const string ByName = "程序集与token";
 
-    // 第二层只排序不排除：先按形参贴合（取未被支配前沿），最后按（程序集名，token，实例键）稳定排序。
-    private (FoldCandidate[] Ordered, string Rule) OrderLayer2(FoldCandidate[] candidates)
+    /// <summary>
+    /// 第二层：给剩下的候选排次序，只排序不排除。依次看寄存器里的 MethodInfo、内容、换类型、形参贴合、虚槽，每一步只比还并列的；
+    /// 最后还并列的，是纯别名就挑读得懂的名字，否则按（程序集名，token，实例键）取第一个。
+    /// 选中的对其余每个候选都有一条证据时算证据定下，全体互为纯别名时算纯别名，其余封顶。依据只记真正分出先后的那几步。
+    /// </summary>
+    private (FoldCandidate[] Ordered, string Tier, string Rule) OrderLayer2(FoldCandidate[] candidates)
     {
-        if (candidates.Length <= 1) return (candidates, "");
-        var front = new List<FoldCandidate>();
-        var dominated = new List<FoldCandidate>();
-        for (var i = 0; i < candidates.Length; i++)
-        {
-            var isDominated = false;
-            for (var j = 0; j < candidates.Length; j++)
-            {
-                if (i != j && IsStrictlyTighter(candidates[j].Instance, candidates[i].Instance))
-                {
-                    isDominated = true;
-                    break;
-                }
-            }
-            if (isDominated) dominated.Add(candidates[i]);
-            else front.Add(candidates[i]);
-        }
-        front.Sort(CompareStable);
-        dominated.Sort(CompareStable);
-        var steps = new List<string>(4);
+        FoldCandidate[] stable = [.. candidates.Order(Comparer<FoldCandidate>.Create(CompareStable))];
+        var front = Undominated(stable);
         // 同宽的整数与 IntPtr、指针互转比包成结构体直接；没有互转的候选时不比这个。
-        var converts = candidates.Any(c => c.Conversion == Conversion.Native);
-        FoldCandidate[] ranked = [.. front.Concat(dominated).OrderByDescending(c => c.Indicated).ThenByDescending(c => c.Content).ThenByDescending(c => c.Contents.Explained)
-            .ThenBy(c => converts ? c.Conversion : Conversion.None)];
-        if (ranked.Any(c => c.Indicated)) steps.Add("MethodInfo");
-        if (ranked.Any(c => c.Content != ranked[0].Content || c.Contents.Explained != ranked[0].Contents.Explained)) steps.Add("内容");
-        if (converts && ranked.Any(c => c.Conversion != ranked[0].Conversion)) steps.Add("换类型");
-        if (dominated.Count > 0) steps.Add("形参贴合");
-        if (front.Count > 1) steps.Add(ByName);
-        return (ranked, string.Join(">", steps));
+        var converts = stable.Any(c => c.Conversion == Conversion.Native);
+        FoldCandidate[] ranked = [.. stable.OrderByDescending(c => c.Indicated).ThenByDescending(c => c.Content).ThenByDescending(c => c.Contents.Explained)
+            .ThenBy(c => converts ? c.Conversion : Conversion.None).ThenByDescending(front.Contains)];
+        var tied = ranked;
+        var steps = new List<string>(4);
+        void Keep(string rule, Func<FoldCandidate, bool> ahead)
+        {
+            var kept = tied.Where(ahead).ToArray();
+            if (kept.Length == 0 || kept.Length == tied.Length) return;
+            tied = kept;
+            if (!steps.Contains(rule)) steps.Add(rule);
+        }
+        Keep("MethodInfo", c => c.Indicated);
+        Keep("内容", c => c.Content == tied[0].Content);
+        Keep("内容", c => c.Contents.Explained == tied[0].Contents.Explained);
+        if (converts) Keep("换类型", c => c.Conversion == tied[0].Conversion);
+        Keep("形参贴合", front.Contains);
+        Keep("同槽", c => c.Overridden);
+
+        var lead = tied[0];
+        bool Beaten(FoldCandidate other) => IsStrictlyTighter(lead.Instance, other.Instance) || lead.Content == 2 && other.Content < 2 || lead.Overridden && !other.Overridden;
+        var tier = FoldTier.Ambiguous;
+        if (tied.All(c => c is { Content: not 0, Unsettled: false }) && (tied.Length == 1 || ArePureAliases(tied)) && ranked.All(c => tied.Contains(c) || Beaten(c)))
+            tier = tied.Length == ranked.Length ? FoldTier.Alias : FoldTier.Settled;
+        if (tier != FoldTier.Ambiguous) Keep("别名写法", c => Spelling(c.Instance.Method) == tied.Min(o => Spelling(o.Instance.Method)));
+        if (tied.Length > 1) steps.Add(ByName);
+        return ([.. tied, .. ranked.Where(c => !tied.Contains(c))], tier, string.Join('>', steps));
     }
+
+    /// <summary>没有别的候选比它更贴合的那些。</summary>
+    private HashSet<FoldCandidate> Undominated(FoldCandidate[] candidates)
+    {
+        var front = new List<FoldCandidate>();
+        foreach (var candidate in candidates)
+        {
+            if (front.Any(f => IsStrictlyTighter(f.Instance, candidate.Instance))) continue;
+            front.RemoveAll(f => IsStrictlyTighter(candidate.Instance, f.Instance));
+            front.Add(candidate);
+        }
+        return [.. front];
+    }
+
+    /// <summary>同一行为的几个名字里源码会用的那个：运算符、公开成员、其余、显式接口实现。</summary>
+    private static int Spelling(MethodDef method) =>
+        method.IsStatic && method.Name.StartsWith("op_", StringComparison.Ordinal) ? 0
+        : (method.Attributes & MethodAttributes.MemberAccessMask) == MethodAttributes.Public ? 1
+        : method.Name.IndexOf('.', 1) < 0 ? 2 : 3;
 
     // 纯别名：声明类型（含泛型实例）、静态性、泛型方法实参、形参与返回类型（含 ref/out/in）逐个相同，且都不可重写、对调用方都可访问。
     private bool ArePureAliases(FoldCandidate[] candidates)
@@ -364,7 +395,7 @@ public sealed partial class TypeOracle
             return hiddenBinding with
             {
                 Rejections = rejected,
-                Tier = hiddenBinding.Method is not null ? "唯一" : null,
+                Tier = hiddenBinding.Method is not null ? FoldTier.Unique : null,
             };
         }
 
@@ -414,6 +445,8 @@ public sealed partial class TypeOracle
                 {
                     Contents = contents, Unsettled = unsettled, Conversion = conversion,
                     Indicated = indicated is not null && entry.Method == indicated.Method,
+                    Overridden = receiverIsThis && method.Method is { IsVirtual: true, Slot: >= 0 } self && matched.Method is { IsVirtual: true } upper
+                        && upper.Slot == self.Slot && upper.Owner != self.Owner && !upper.Owner.IsInterface,
                 });
                 singleEvidence ??= evidence;
             }
@@ -521,21 +554,20 @@ public sealed partial class TypeOracle
             {
                 SurvivingCandidates = [ordered[0].Instance],
                 Rejections = rejected,
-                Tier = "唯一",
+                Tier = FoldTier.Unique,
                 Layer1Eliminated = FreezeEliminated(layer1Eliminated),
                 Layer1Fallbacks = layer1Fallbacks.Count > 0 ? layer1Fallbacks : null,
             };
 
         if (ordered.Length > 0)
         {
-            var (ranked, layer2Rule) = OrderLayer2(ordered);
-            var isPureAlias = ranked.All(c => c is { Content: not 0, Unsettled: false }) && ArePureAliases(ranked);
-            return new CallBinding(null, isPureAlias ? "折叠候选为纯别名（行为等价）" : "多个托管方法共用入口，调用现场未能区分")
+            var (ranked, tier, layer2Rule) = OrderLayer2(ordered);
+            return new CallBinding(null, tier == FoldTier.Alias ? "折叠候选为纯别名（行为等价）" : "多个托管方法共用入口，调用现场未能区分")
             {
                 SurvivingCandidates = ranked.Select(c => c.Instance).ToArray(),
                 SurvivingIndices = ranked.Select(c => c.Index).ToArray(),
                 Rejections = rejected,
-                Tier = isPureAlias ? "纯别名" : "封顶",
+                Tier = tier,
                 Layer1Eliminated = FreezeEliminated(layer1Eliminated),
                 Layer1Fallbacks = layer1Fallbacks.Count > 0 ? layer1Fallbacks : null,
                 Layer2Rule = layer2Rule,

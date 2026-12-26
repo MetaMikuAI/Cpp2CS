@@ -1,11 +1,29 @@
 namespace Cpp2CS.Managed;
 
+/// <summary>折叠调用选定目标的把握，依次递减。</summary>
+public static class FoldTier
+{
+    /// <summary>调用现场只容得下这一个候选。</summary>
+    public const string Unique = "唯一";
+    /// <summary>剩下的候选行为相同，只是名字不同。</summary>
+    public const string Alias = "纯别名";
+    /// <summary>剩下几个，选中的对其余每一个都有证据：形参更贴合、内容独占，或是正在恢复的方法所重写的那一个。</summary>
+    public const string Settled = "证据定下";
+    /// <summary>证据分不开，按固定次序选；所在方法最高只到 unverified。</summary>
+    public const string Ambiguous = "封顶";
+
+    /// <summary>写进分级与恢复报告的说明：方法里有封顶的调用。</summary>
+    public const string AmbiguousNote = "折叠候选不唯一";
+    /// <summary>写进分级与恢复报告的说明：方法里没有封顶的调用，但有证据定下的。</summary>
+    public const string SettledNote = "折叠候选按证据定下";
+}
+
 /// <summary>入口候选来自注册表，调用点只保存筛选结果和各原因的计数。</summary>
 public sealed record CallResolution(ulong Site, ulong? NativeEntry, IReadOnlyList<MethodRef> EntryCandidates,
     MethodRef? Selected, string Status, int Remaining, IReadOnlyDictionary<string, int> Rejections)
 {
     public IReadOnlyList<int>? SurvivingIndices { get; init; }
-    /// <summary>折叠调用的判定档位：唯一、纯别名、封顶。</summary>
+    /// <summary>折叠调用的判定档位，见 <see cref="FoldTier"/>。</summary>
     public string? Tier { get; init; }
     /// <summary>第一层各条规矩淘汰的入口候选下标。</summary>
     public IReadOnlyDictionary<string, int[]>? Layer1Eliminated { get; init; }
@@ -18,6 +36,9 @@ public sealed record CallResolution(ulong Site, ulong? NativeEntry, IReadOnlyLis
 /// <summary>当前类型解中一次调用可采用的托管身份，以及决定它的证据或缺口。</summary>
 public sealed record CallBinding(MethodRef? Method, string Reason)
 {
+    /// <summary>进入候选之前就筛掉的，不在入口候选里。</summary>
+    public const string OutOfReach = "调用方引用不到它的程序集";
+
     /// <summary>第一层排除后、决胜前的实例（已按第二层排序）。</summary>
     public IReadOnlyList<MethodRef>? SurvivingCandidates { get; init; }
     /// <summary>按第二层顺序排列的入口下标，指向泛型代入前的候选。</summary>
@@ -30,10 +51,10 @@ public sealed record CallBinding(MethodRef? Method, string Reason)
     /// <summary>排在最前的候选比其余的多一条证据；决胜时先定这样的调用，它们再给别的调用作证。</summary>
     internal bool Leads { get; init; }
 
-    /// <summary>折叠调用需封顶在 unverified（第一层后剩多个且非纯别名）。</summary>
+    /// <summary>折叠调用需封顶在 unverified，档位为 <see cref="FoldTier.Ambiguous"/>。</summary>
     public bool FoldedAmbiguous { get; init; }
 
-    /// <summary>折叠调用的判定档位：唯一、纯别名、封顶。</summary>
+    /// <summary>折叠调用的判定档位，见 <see cref="FoldTier"/>。</summary>
     public string? Tier { get; init; }
 
     /// <summary>第一层各条规矩淘汰的入口候选下标。</summary>
@@ -51,7 +72,7 @@ public sealed record CallBinding(MethodRef? Method, string Reason)
         // 已经解析的直接调用可能没有经过逐个候选核对。
         if (rejected.Count == 0 && SurvivingCandidates is null && ConstructorInputs.Count == 0)
             rejected = new Dictionary<string, int> { [Method is null ? Reason : "调用目标已确定"] = candidates.Count - (Method is null ? 0 : 1) };
-        var remaining = candidates.Count - rejected.Values.Sum();
+        var remaining = candidates.Count - rejected.Where(r => r.Key != OutOfReach).Sum(r => r.Value);
         if (ConstructorInputs.Count > 0)
             return new(site, nativeEntry, candidates, null, "proof-input", remaining, rejected)
             {

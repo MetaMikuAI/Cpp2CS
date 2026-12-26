@@ -1,12 +1,11 @@
 using System.Text.Json;
+using Cpp2CS.Managed;
 
 namespace Cpp2CS.Cli;
 
 /// <summary>把执行对照结果并入恢复产物的 grades.tsv。</summary>
 internal static class GradeCommand
 {
-    private const string Folded = "折叠候选不唯一";
-
     private readonly record struct MethodKey(string Assembly, uint Token)
     {
         public static MethodKey Read(string assembly, string token) => new(assembly, Convert.ToUInt32(token, 16));
@@ -32,6 +31,7 @@ internal static class GradeCommand
         }
         var lines = new List<string>();
         var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        var settled = new Dictionary<string, int>(StringComparer.Ordinal);
         // 旧产物只在 recovery.jsonl 中标记折叠。两份清单由同一结果序列写出。
         var recoveryPath = Path.Combine(runDirectory, "recovery.jsonl");
         using var recovery = File.Exists(recoveryPath) ? File.ReadLines(recoveryPath).GetEnumerator() : null;
@@ -44,6 +44,7 @@ internal static class GradeCommand
                 continue;
             }
             if (columns.Length < 7) Array.Resize(ref columns, 7);
+            string? note = null;
             if (recovery is not null)
             {
                 if (!recovery.MoveNext()) return Inconsistent();
@@ -51,18 +52,18 @@ internal static class GradeCommand
                 var record = row.RootElement;
                 if (record.GetProperty("address").GetString() != columns[0] || record.GetProperty("method").GetString() != columns[3])
                     return Inconsistent();
-                if (columns[5] is "unverified" or "verified" && record.TryGetProperty("foldedCallStatus", out var status)
-                    && status.GetString() == Folded)
+                if (record.TryGetProperty("foldedCallStatus", out var status)) note = status.GetString();
+                if (columns[5] is "unverified" or "verified" && note == FoldTier.AmbiguousNote)
                 {
                     columns[5] = "unverified";
-                    columns[6] = Folded;
+                    columns[6] = note;
                 }
             }
             if (columns[5] == "unverified" && verdicts.TryGetValue(MethodKey.Read(columns[1], columns[2]), out var verdict))
             {
                 switch (verdict)
                 {
-                    case not "mismatch" when columns[6] == Folded:
+                    case not "mismatch" when columns[6] == FoldTier.AmbiguousNote:
                         break;
                     case "verified":
                         columns[5] = "verified";
@@ -78,6 +79,7 @@ internal static class GradeCommand
                 }
             }
             counts[columns[5]] = counts.GetValueOrDefault(columns[5]) + 1;
+            if (note == FoldTier.SettledNote) settled[columns[5]] = settled.GetValueOrDefault(columns[5]) + 1;
             lines.Add(string.Join('\t', columns));
         }
         if (recovery?.MoveNext() == true) return Inconsistent();
@@ -86,6 +88,8 @@ internal static class GradeCommand
         File.Move(temporary, gradesPath, overwrite: true);
         foreach (var (grade, count) in counts.OrderBy(p => p.Key, StringComparer.Ordinal))
             Console.WriteLine($"{grade}\t{count}");
+        foreach (var (grade, count) in settled.OrderBy(p => p.Key, StringComparer.Ordinal))
+            Console.WriteLine($"其中{FoldTier.SettledNote}\t{grade}\t{count}");
         return 0;
     }
 
