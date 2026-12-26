@@ -142,7 +142,7 @@ internal sealed partial class BodyBuilder
         var tail = call.Kind is CallKind.Tail or CallKind.TailIndirect;
         // IL2CPP 对 String 构造的生成约定：newobj String..ctor(args) 会生成为以空接收者调用同参数表的实例方法 String.CreateString(args)，
         // 不经对象分配，直接返回新字符串；还原只按声明类型、无泛型、空接收者与参数类型全同匹配。
-        if (result is not null && StringConstructor(callee, receiver, managed) is { } stringCtor)
+        if (result is not null && StringConstructor(callee, receiver, managed, analysis.Method.Method.Owner) is { } stringCtor)
         {
             var returnsValue = oracle.ReturnType is { } target && !ManagedTypes.IsVoid(target);
             output.Add(new ManagedAssignment(call.Address, result, new NewObjectValue(stringCtor, managed)));
@@ -190,15 +190,15 @@ internal sealed partial class BodyBuilder
     }
 
     /// <summary>
-    /// IL2CPP 把 newobj String..ctor(args) 生成为以空接收者调用同参数表的实例方法 String.CreateString(args)。
-    /// 只按声明类型、非静态、无泛型、接收者为空常量和逐参数类型全同匹配，匹配不到返回 null。
+    /// IL2CPP 把 newobj String..ctor(args) 生成为以空接收者调用同参数表的实例方法 String.CreateString(args)；
+    /// 新版 corlib 的 CreateString 只转调静态方法 String.Ctor(args)，内联之后剩下后者；String 自己里面的是那次转调，不还原。
+    /// 只按声明类型、无泛型、接收者（静态的没有，实例的为空常量）和逐参数类型全同匹配，匹配不到返回 null。
     /// </summary>
-    internal static MethodRef? StringConstructor(MethodRef callee, ManagedValue? receiver, IReadOnlyList<ManagedValue> arguments)
+    internal static MethodRef? StringConstructor(MethodRef callee, ManagedValue? receiver, IReadOnlyList<ManagedValue> arguments, TypeDef caller)
     {
         var method = callee.Method;
-        if (method.Owner.FullName != "System.String" || method.Name != "CreateString" || method.IsStatic
+        if (method.Owner.FullName != "System.String" || !(method.IsStatic ? method.Name == "Ctor" && caller != method.Owner : method.Name == "CreateString" && receiver is ConstantValue { Bits: 0 })
             || method.GenericParameters.Count != 0 || callee.TypeArguments.Count != 0 || callee.MethodArguments.Count != 0
-            || receiver is not ConstantValue { Bits: 0 }
             || arguments.Count != method.Parameters.Count) return null;
         var constructor = method.Owner.Methods.FirstOrDefault(m => m is { Name: ".ctor", IsStatic: false }
             && m.GenericParameters.Count == 0 && m.Parameters.Count == method.Parameters.Count

@@ -168,11 +168,17 @@ internal static class InlineCandidateChecks
         var arrArg = new LocalValue(new Variable(Storage.Temp(2), 1), charArray, 64);
         var i32Arg = new ConstantValue(1, i32Ref, 32);
 
-        var matched = BodyBuilder.StringConstructor(new MethodRef(create, [], []), nullReceiver, [arrArg]);
+        var matched = BodyBuilder.StringConstructor(new MethodRef(create, [], []), nullReceiver, [arrArg], i32);
         check.True(matched is not null && matched.Method == ctor, "String.CreateString 空接收者且签名全同应映射为 String..ctor");
-        check.True(BodyBuilder.StringConstructor(new MethodRef(create, [], []), nonNullReceiver, [arrArg]) is null, "String.CreateString 非空接收者不应映射");
-        check.True(BodyBuilder.StringConstructor(new MethodRef(createStatic, [], []), null, [arrArg]) is null, "String.CreateString 静态方法不应映射");
-        check.True(BodyBuilder.StringConstructor(new MethodRef(createMismatch, [], []), nullReceiver, [arrArg, i32Arg]) is null, "String.CreateString 参数表不匹配不应映射");
+        var forwarded = AddMethod(allMethods, str, "Ctor", MethodAttributes.Private | MethodAttributes.Static, strRef, ("value", charArray));
+        var other = AddMethod(allMethods, str, "Create", MethodAttributes.Private | MethodAttributes.Static, strRef, ("value", charArray));
+        check.True(BodyBuilder.StringConstructor(new MethodRef(forwarded, [], []), null, [arrArg], i32)?.Method == ctor, "CreateString 转调的静态方法 String.Ctor 同样映射为 String..ctor");
+        check.True(BodyBuilder.StringConstructor(new MethodRef(other, [], []), null, [arrArg], i32) is null
+            && BodyBuilder.StringConstructor(new MethodRef(forwarded, [], []), null, [arrArg, i32Arg], i32) is null, "反例：别的静态方法、参数表不匹配不映射");
+        check.True(BodyBuilder.StringConstructor(new MethodRef(forwarded, [], []), null, [arrArg], str) is null, "反例：String 自己的 CreateString 转调 Ctor，改成构造会绕回它自己");
+        check.True(BodyBuilder.StringConstructor(new MethodRef(create, [], []), nonNullReceiver, [arrArg], i32) is null, "String.CreateString 非空接收者不应映射");
+        check.True(BodyBuilder.StringConstructor(new MethodRef(createStatic, [], []), null, [arrArg], i32) is null, "String.CreateString 静态方法不应映射");
+        check.True(BodyBuilder.StringConstructor(new MethodRef(createMismatch, [], []), nullReceiver, [arrArg, i32Arg], i32) is null, "String.CreateString 参数表不匹配不应映射");
         _ = asms;
     }
 
