@@ -1170,8 +1170,11 @@ internal static class ContractChecks
         check.True(!Private(null, address) && !Private(null, address, joined: true), "反例：签名未知的调用可能读任何一个实参寄存器");
         var low = Fold.Insert(address, Expr.C(1, 8), 0);
         check.True(Private(Taking(8), low) && !Private(Taking(64), low) && !Private(Taking(64), address), "实参只占低 8 位时，高位里留下的地址不算传出；反例：读整个寄存器");
-        check.True(Private(signature, address, shared: [signature, signature]) && !Private(signature, address, shared: [signature, Taking(64)]) && !Private(signature, address, shared: [signature, null])
-            && !Private(null, address, shared: [signature, Taking(64)]), "共用入口的候选都不读那个寄存器才算残值；反例：选定的候选不读，另一个候选读，或签名不明");
+        // 空方法体与几千个签名各异的方法共用入口：选定了无参的那个，机器码就不读别的寄存器，别的候选读多少、签名明不明都一样。
+        check.True(new[] { signature, Taking(64), null }.All(other => Private(signature, address, joined: true, shared: [signature, other])) && !Private(Taking(64), address, shared: [signature, Taking(64)]),
+            "共用入口选定了候选：它的签名不读的寄存器是残值，与别的候选无关；反例：选定的那个读");
+        check.True(Private(null, address, shared: [signature, signature]) && !Private(null, address, shared: [signature, Taking(64)]) && !Private(null, address, shared: [signature, null]),
+            "共用入口还没有选定：候选都不读那个寄存器才算残值；反例：有一个候选读，或签名不明");
 
         // 结果写进调用方给的缓冲区，它的地址还留在寄存器里。
         bool Returned(MachineSignature? callee)

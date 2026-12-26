@@ -109,7 +109,8 @@ internal sealed class MemoryPromotion
 
     /// <summary>
     /// 签名已知的调用只读签名占用的位，其余寄存器和高位里是先前留下的值。留在那里的局部地址没有交给谁：换成未定义值，只留读到的低位。
-    /// 地址往往经合流到达调用，途中的 φ 与保存随后没有人用，也就不算流出。几个方法共用的入口不看选定了哪一个：任何一个候选读的都算读，有候选的签名不明就不动。
+    /// 地址往往经合流到达调用，途中的 φ 与保存随后没有人用，也就不算流出。几个方法共用的入口是同一段机器码：已经选定其中一个时，它的签名以外的位机器码不会读，选得对不对都一样；
+    /// 还没有选定时，任何一个候选读的都算读，有候选的签名不明就不动。
     /// </summary>
     private bool DropResidualAddresses()
     {
@@ -124,7 +125,7 @@ internal sealed class MemoryPromotion
             {
                 if (block.Statements[i] is not Call { Sources.Length: > 0 } call) continue;
                 var shape = shapes(call);
-                var signatures = shape.IsFolded ? shape.CandidateForms.Select(f => f.Signature).ToArray() : [shape.Signature];
+                MachineSignature?[] signatures = shape is { Signature: null, IsFolded: true } ? [.. shape.CandidateForms.Select(f => f.Signature)] : [shape.Signature];
                 if (signatures.Length == 0 || signatures.Any(s => s is null)) continue;
                 var inputs = signatures.SelectMany(s => s!.Inputs).Select(p => p.Piece).ToLookup(p => p.Register, p => p.Width);
                 var arguments = call.Arguments.ToArray();
