@@ -207,6 +207,9 @@ internal sealed class InlineProof
         }
         body = Accesses(body);
         body = DeadPendingReads(OverlaidReads(body));
+        // 没有折回的调用与构造照原样写出，过不了访问检查；原因和字段访问一样要留下。
+        foreach (var left in Pending(body).Where(a => a.Call is not null || a.Access is NewObjectValue))
+            rules.Add(new(UnfoldedRule, left.Pending.Address, Cpp2CS.Diagnostics.RewriteStatus.Applied, "call", Reason(left.Pending), null));
         body = Seal(ClearCallAccess(body));
         body = SealConstructions(body, constructions, constructionFailures);
         body = ReturnedLocals.WidenAccessors(RestoreBaseCalls(body), types);
@@ -1431,22 +1434,24 @@ internal sealed class InlineProof
         _ => null,
     };
 
+    private string Reason(PendingAccess pending) =>
+        $"{pending.Reason}，也不在可证明的内联方法体中{(failures.TryGetValue(pending.Address, out var failure) ? $"；内联证明：{failure}" : "")}";
+
     /// <summary>未证明的访问按原生代码保留或记洞。</summary>
     private ManagedBody Seal(ManagedBody body)
     {
-        string Reason(PendingAccess pending)
-        {
-            var reason = $"{pending.Reason}，也不在可证明的内联方法体中";
-            if (failures.TryGetValue(pending.Address, out var failure)) reason += $"；内联证明：{failure}";
-            return reason;
-        }
         ManagedValue Visit(ManagedValue value)
         {
             // 只有已标记为 Unfolded（同程序集或发布回退）的只读结构体组成才保持按叶子写出；未证明的跨程序集组成转为洞。
             if (value is ComposedValue { Pending: not null } composed)
             {
-                if (composed.Unfolded) return composed with { Pending = null };
                 var composedReason = Reason(composed.Pending);
+                if (composed.Unfolded)
+                {
+                    var code = composed.Leaves.SelectMany(l => l.Path).Any(Retain) ? "publication-leaves" : "same-assembly-leaves";
+                    rules.Add(new Cpp2CS.Diagnostics.RuleTrace(UnfoldedRule, composed.Pending.Address, Cpp2CS.Diagnostics.RewriteStatus.Applied, code, composedReason, null));
+                    return composed with { Pending = null };
+                }
                 holes.Add(new RecoveryHole(composed.Pending.Address, composedReason));
                 return new HoleValue(composedReason, composed.Type, composed.Width);
             }

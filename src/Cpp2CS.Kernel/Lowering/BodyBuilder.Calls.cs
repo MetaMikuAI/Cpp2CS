@@ -243,7 +243,7 @@ internal sealed partial class BodyBuilder
         if (call.Pending is not null || call.Inlined) return call;
         if (invocation.Method.Method.Owner == analysis.Method.Method.Owner) return call;
         if (ManagedAccess.Method(types, analysis.Method.Method.Owner, invocation.Method, invocation.Method.Method.IsStatic ? null : invocation.Receiver?.Type)) return call;
-        return call with { Pending = new PendingAccess(call.Address, $"内存 调用 {invocation.Method} 对调用方不可访问", false) };
+        return call with { Pending = new PendingAccess(call.Address, $"内存 调用 {invocation.Method.Method} 对调用方不可访问", false) };
     }
 
     /// <summary>

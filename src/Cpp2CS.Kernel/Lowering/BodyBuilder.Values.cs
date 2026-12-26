@@ -577,11 +577,7 @@ internal sealed partial class BodyBuilder
             : $"内存 字段 {hidden[0].Field.Owner.FullName}.{hidden[0].Field.Name} 对调用方不可访问，结构体值按叶子组成";
         if (hidden.All(f => f.Field.Owner.Assembly == analysis.Method.Method.Owner.Assembly || templates.Retain(f))
             && !Inlining.InlineProof.SharedArgument(analysis.Method, [structure, .. leaves.SelectMany(l => l.Path).Select(f => f.DeclaringType)]))
-        {
-            var code = hidden.Any(templates.Retain) ? "publication-leaves" : "same-assembly-leaves";
-            unfolded.Add(new Cpp2CS.Diagnostics.RuleTrace(Inlining.InlineProof.UnfoldedRule, address, Cpp2CS.Diagnostics.RewriteStatus.Applied, code, reason, null));
             return new ComposedValue(structure, leaves) { Unfolded = true, Pending = new(address, reason, true) };
-        }
         // 跨程序集或含共享 object 实参的值类型组成同样留待内联证明；收尾未证明时在 Seal 转为洞，不直接写出。
         return new ComposedValue(structure, leaves) { Unfolded = false, Pending = new(address, reason, true) };
     }
@@ -690,7 +686,7 @@ internal sealed partial class BodyBuilder
 
     /// <summary>构造函数对调用方不可访问，或是别的方法的状态机：源码写的是别的构造函数、工厂方法或启动方法，等内联的逆来认。</summary>
     private PendingAccess? Inaccessible(MethodRef constructor, ulong address) =>
-        !ManagedAccess.Method(types, analysis.Method.Method.Owner, constructor, null) ? new PendingAccess(address, $"内存 构造 {constructor.DeclaringType} 对调用方不可访问", false)
+        !ManagedAccess.Method(types, analysis.Method.Method.Owner, constructor, null) ? new PendingAccess(address, $"内存 构造 {constructor.Method} 对调用方不可访问", false)
         : IteratorForms.StartedElsewhere(constructor, analysis.Method) ? new PendingAccess(address, $"内存 构造 {constructor.DeclaringType} 只由启动方法新建", false) : null;
 
     /// <summary>

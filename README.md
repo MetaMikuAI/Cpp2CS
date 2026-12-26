@@ -74,6 +74,7 @@ dotnet run --project src/Cpp2CS.Cli -c Release -- recover <binary> <metadata> <o
 | `recovery.jsonl` | 逐方法恢复结果、洞的原因、分级与写出诊断 |
 | `call-resolution.jsonl` | 调用目标解析记录；存在多个候选时记录候选与选择结果 |
 | `folded-entries.tsv` | 机器码相同而合并到同一地址的方法实例（地址、程序集、定义的签名、类型实参）；没有合并时为空 |
+| `access.tsv` | 没折回的访问：方法引用不到、又没证明出是内联了哪个方法的成员（地址、方法、级别、原生字节数、成员、失败的说法、是否仅此一个毛病、原因）；说法的代号见 `holes.txt` |
 | `holes.txt` | 未恢复原因与写出统计汇总 |
 
 同目录还会写出 `run.json`（运行请求、输入哈希、实现哈希、阶段耗时与产物清单）、`analysis.jsonl`、`rules.jsonl`、`waist.tsv`（腰上不变量的违例计数）、`source-diagnostics.jsonl`、`unselected-methods.tsv` 等辅助诊断文件。部分方法可以输出可读片段，并以 `Cpp2CS.Unrecovered` 和原生地址标记缺口；完整原因见 `recovery.jsonl`，不嵌入程序集字符串堆。这些方法不计入完整写出清单。

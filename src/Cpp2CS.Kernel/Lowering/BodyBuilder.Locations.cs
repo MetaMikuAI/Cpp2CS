@@ -234,7 +234,7 @@ internal sealed partial class BodyBuilder
             // 中间是引用时取出来就行，写的是它指的对象：不可访问也有 getter 可以代替。中间是值类型才需要它的地址。
             if (store && !last && types.Kind(type) == TypeKind.Struct && !fields.Accessible(path[i], value.Type))
             {
-                var reason = $"内存 写入经过不可访问的值类型字段 {path[i].Field.Name}";
+                var reason = $"内存 写入经过不可访问的值类型字段 {path[i].Field}";
                 if (path[i].Field.Owner.Assembly != analysis.Method.Method.Owner.Assembly
                     || Inlining.InlineProof.SharedArgument(analysis.Method, path[i].DeclaringType))
                 {

@@ -130,6 +130,25 @@ internal static partial class InlineRulesChecks
         Access_ConstructorIntoStaticField(check);
         Access_ViewOfArray(check);
         Access_ArrayDataOfNull(check);
+        Access_LeftCallKeepsReason(check);
+    }
+
+    /// <summary>没折回的调用和构造照原样写出，但要留下是谁、为什么。</summary>
+    private static void Access_LeftCallKeepsReason(Assertions check)
+    {
+        var f = new Lab();
+        var secret = f.Hidden(f.Pool, "Radians", f.E.Void, ("x", f.E.Int32));
+        var made = f.Class("Hidden", access: TypeAttributes.NotPublic);
+        var constructor = f.E.AddMethod(made, ".ctor", MethodAttributes.Assembly | MethodAttributes.RTSpecialName, f.E.Void);
+        var turn = f.Method(f.Pool, "Turn", f.E.Void, ("x", f.E.Int32));
+        var caller = f.Caller(f.E.Void, ("x", f.E.Int32));
+        string?[] Left(int argument) => [.. f.Fold(caller, f.One(caller, f.Secret(0x10, secret, null, null, f.Int(argument)), new ManagedReturn(0x11, null)),
+            (turn, f.One(turn, f.Call(1, secret, null, null, f.Int(3)), new ManagedReturn(2, null)))).Rules.Where(r => r is { Rule: InlineProof.UnfoldedRule, Code: "call" }).Select(r => r.Detail)];
+        check.True(Left(4) is [{ } reason] && reason.Contains("；内联证明：Pool.Turn"), "访问权限：没折回的调用留下最接近的候选与原因");
+        check.Equal(0, Left(3).Length, "反例：折回了的调用不留原因");
+        var created = new NewObjectValue(Env.Ref(constructor), []) { Pending = Denied(0x10) };
+        var kept = f.Fold(caller, f.One(caller, f.Let(0x10, f.Local(1, Env.Ref(made)), created), f.Call(0x11, f.Use, null, null, f.Local(1, Env.Ref(made))), new ManagedReturn(0x12, null)), Array.Empty<(MethodDef, ManagedBody)>());
+        check.True(kept.Rules.Any(r => r is { Rule: InlineProof.UnfoldedRule, Code: "call", Site: 0x10 }) && kept.Holes.Count == 0, "访问权限：没折回的构造照原样写出，并留下原因");
     }
 
     /// <summary>引用类型实参共享代码：在 Slot&lt;string&gt; 上折回时不能选 Slot&lt;Item&gt; 的方法。</summary>

@@ -140,6 +140,7 @@ internal static class ContractChecks
         MethodGuardChecks.Run(check);
         SharedSubtermChecks.Run(check);
         PlatformReportChecks.Run(check);
+        AccessReportChecks.Run(check);
         ConditionalAddressChecks.Run(check);
         FloatSignBitChecks.Run(check);
         ScalarJoinChecks.Run(check);
