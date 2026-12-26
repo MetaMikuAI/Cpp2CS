@@ -61,6 +61,21 @@ public static class UnsafeMethods
         && new MethodRef(data, [], []) is var method && Usable(types, caller, method) ? method : null;
 
     /// <summary>
+    /// 引用不到上面那个内部方法时，取字符串首字符的引用的公开写法：MemoryMarshal.GetReference(MemoryExtensions.AsSpan(s, 0, s.Length))。核心库里没有、或 caller 就是它们所在的类时为 null。
+    /// </summary>
+    public static (MethodRef Span, MethodRef Reference)? StringSpan(ManagedTypes types, TypeDef caller)
+    {
+        var span = types.CorlibDefinition("System.MemoryExtensions")?.Methods.FirstOrDefault(m => m is { Name: "AsSpan", IsStatic: true, GenericParameters.Count: 0, Parameters.Count: 3 }
+            && m.Parameters[0].Type.Equals(types.String) && m.Parameters[1].Type.Equals(types.Int32) && m.Parameters[2].Type.Equals(types.Int32));
+        if (span?.ReturnType is not DefinitionRef { Arguments: [var character] } view) return null;
+        var reference = types.CorlibDefinition("System.Runtime.InteropServices.MemoryMarshal")?.Methods.FirstOrDefault(m => m is { Name: "GetReference", IsStatic: true, GenericParameters.Count: 1 }
+            && m.Parameters is [{ Type: DefinitionRef { Arguments: [GenericParameterRef { IsMethod: true }] } taken }] && taken.Definition == view.Definition);
+        if (reference is null) return null;
+        var (first, second) = (new MethodRef(span, [], []), new MethodRef(reference, [], [character]));
+        return Usable(types, caller, first) && Usable(types, caller, second) ? (first, second) : null;
+    }
+
+    /// <summary>
     /// caller 能不能按引用访问元素为 element 的数组：上面几个方法都有、都引用得到，并且不是它自己所在的类（方法体不能写成调用自己）。
     /// </summary>
     public static bool Reaches(ManagedTypes types, TypeDef caller, TypeRef element) =>

@@ -1,5 +1,6 @@
 using System.Reflection;
 using Cpp2CS.Ir;
+using Cpp2CS.Recovery.Effects;
 
 namespace Cpp2CS.Recovery.Inlining;
 
@@ -608,6 +609,11 @@ internal sealed class InlineProof
             ? CallCandidates(pendingCall.Invocation.Method, pendingCall.Invocation.Receiver?.Type)
             : createdAccess is not null ? CreatedCandidates(createdAccess).ToArray()
             : composedAccess is not null ? ComposedCandidates(composedAccess) : Candidates(field!, receiver!);
+        // 首字符的地址接着交给一次调用：接字符串、转给它的重载（RawText(string) 之于 RawText(char*, char*)）也可能是原来写的那个。
+        if (field?.DeclaringType.Equals(types.String) == true
+            && program.Blocks[anchor.Block].Statements.Skip(anchor.Index).OfType<ManagedCall>().FirstOrDefault(c => !c.Inlined)?.Invocation is { } taken)
+            candidates = [.. candidates, .. Wrapping(evidence.CallReferrers(taken.Method, taken.Receiver?.Type, out _), taken.Method, taken.Receiver?.Type)
+                .Where(w => !candidates.Any(c => c.Method.Equals(w.Method)))];
         // 值类型的构造函数写它的全部字段：方法体里没有写这个字段的地方时，读取不会来自它。
         if (field is { Field.IsStatic: false } && !anchor.Pending.Write && candidates.Any(c => c.Method.Method.Name == ".ctor") && !Writes(body, field))
             candidates = candidates.Where(c => c.Method.Method.Name != ".ctor").ToArray();
@@ -1456,9 +1462,44 @@ internal sealed class InlineProof
     private string Reason(PendingAccess pending) =>
         $"{pending.Reason}，也不在可证明的内联方法体中{(failures.TryGetValue(pending.Address, out var failure) ? $"；内联证明：{failure}" : "")}";
 
+    /// <summary>
+    /// fixed 语句取字符串首字符的地址，原生代码里只是对象地址加固定偏移。字段引用不到、又没有折回时，写成公开方法取的引用（<see cref="UnsafeMethods.StringSpan"/>）：
+    /// 地址相同，空引用同样在这里抛出。两次调用要放在语句之前，所以只处理必定求值、语句里没有别的效果的。
+    /// </summary>
+    private ManagedBody StringReferences(ManagedBody body)
+    {
+        FieldValue? First(ManagedValue value) => value is AddressValue { Target: FieldValue { Pending.Write: false, Accessor: null, Receiver: LocalValue or ArgumentValue
+            or FieldValue { Pending: null, Accessor: null, Receiver: LocalValue or ArgumentValue } } field } && field.Field.DeclaringType.Equals(types.String) ? field : null;
+        // 前面的求值最多抛同样的空引用，提前取地址看不出区别。
+        bool Plain(ManagedValue value) => !ManagedValues.Walk(value).Any(v => v is ChoiceValue or BooleanValue)
+            && ManagedEffects.Value(value, v => First(v) is null ? null : EffectSummary.None) is var effect
+            && (effect.Kinds & ~EffectKind.Read) == 0 && (effect.Exceptions & ~ExceptionEffect.NullReference) == 0;
+        IEnumerable<ManagedStatement> Written(ManagedStatement statement)
+        {
+            var found = ManagedValues.Of(statement).SelectMany(ManagedValues.Walk).Where(v => First(v) is not null).Distinct().ToArray();
+            if (found.Length == 0 || UnsafeMethods.StringSpan(types, caller.Method.Owner) is not var (span, reference) || !ManagedValues.Of(statement).All(Plain)) return [statement];
+            var output = new List<ManagedStatement>();
+            var written = new Dictionary<ManagedValue, ManagedValue>();
+            foreach (var value in found)
+            {
+                var (field, at) = (First(value)!, statement.Address);
+                var view = NewLocal(span.Method.ReturnType);
+                var place = NewLocal(value.Type);
+                output.Add(new ManagedCall(at, new ManagedInvocation(span, null, [field.Receiver, new ConstantValue(0, types.Int32, 32), new StringLengthValue(field.Receiver, types.Int32)], false), view) { Inlined = true });
+                output.Add(new ManagedCall(at, new ManagedInvocation(reference, null, [view], false), place) { Inlined = true });
+                written[value] = place;
+                rules.Add(new(UnfoldedRule, field.Pending!.Address, Cpp2CS.Diagnostics.RewriteStatus.Applied, "string-span", Reason(field.Pending), null));
+            }
+            ManagedValue Replace(ManagedValue value) => written.TryGetValue(value, out var place) ? place : ManagedValues.Map(value, Replace);
+            return [.. output, ManagedValues.Map(statement, Replace)];
+        }
+        return body with { Blocks = body.Blocks.Select(b => b with { Statements = b.Statements.SelectMany(Written).ToArray() }).ToArray() };
+    }
+
     /// <summary>未证明的访问按原生代码保留或记洞。</summary>
     private ManagedBody Seal(ManagedBody body)
     {
+        body = StringReferences(body);
         ManagedValue Visit(ManagedValue value)
         {
             // 只有已标记为 Unfolded（同程序集或发布回退）的只读结构体组成才保持按叶子写出；未证明的跨程序集组成转为洞。

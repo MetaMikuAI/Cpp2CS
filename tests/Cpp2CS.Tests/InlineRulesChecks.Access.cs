@@ -133,6 +133,47 @@ internal static partial class InlineRulesChecks
         Access_LeftCallKeepsReason(check);
         Access_AddressOfHiddenField(check);
         Access_StructFieldWrittenByLeaves(check);
+        Access_PinnedString(check);
+    }
+
+    /// <summary>fixed (char* p = text) 取的是引用不到的首字符的地址：写成公开方法取的引用；接字符串的重载转给接指针的，折回成前者。</summary>
+    private static void Access_PinnedString(Assertions check)
+    {
+        var f = new Lab();
+        var text = (DefinitionRef)f.E.Types.String;
+        var character = Env.Ref(f.E.Core.Types.First(t => t.Name == "Char"));
+        var place = new ByRefRef(character);
+        var first = f.E.AddField(text.Definition, "_firstChar", FieldAttributes.Private, character);
+        var span = f.E.AddType(f.E.Core, "System", "ReadOnlySpan`1", TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.BeforeFieldInit, isValue: true);
+        span.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = GenericParameterAttributes.None }];
+        var view = new DefinitionRef(span, [character]);
+        var (pointer, length) = (f.E.AddField(span, "_pointer", FieldAttributes.Private, place), f.E.AddField(span, "_length", FieldAttributes.Private, f.E.Int32));
+        f.E.Layouts.Struct(span, view, (pointer, place, 8, 0), (length, f.E.Int32, 4, 8));
+        var asSpan = f.Method(f.E.AddType(f.E.Core, "System", "MemoryExtensions", TypeAttributes.Public | TypeAttributes.Class), "AsSpan", view, ("text", text), ("start", f.E.Int32), ("length", f.E.Int32));
+        var reference = f.Method(f.E.AddType(f.E.Core, "System.Runtime.InteropServices", "MemoryMarshal", TypeAttributes.Public | TypeAttributes.Class), "GetReference",
+            new ByRefRef(new GenericParameterRef("T", true, 0)), ("span", new DefinitionRef(span, [new GenericParameterRef("T", true, 0)])));
+        reference.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = GenericParameterAttributes.None }];
+        var copy = f.Method(f.Pool, "Copy", f.E.Void, ("place", place), ("count", f.E.Int32));
+        var whole = f.Method(f.Pool, "CopyText", f.E.Void, ("text", text));
+        FieldRef Of(FieldDef field) => new(field, view);
+        ManagedValue First(ManagedValue owner, ulong pending) => new AddressValue(f.Field(owner, first, pending));
+        var (s, opened, at) = (f.Arg(0, text), f.Local(1, view), f.Local(2, place));
+        (MethodRef, ManagedBody)[] templates =
+        [
+            (Env.Ref(asSpan), f.One(asSpan, new ManagedReturn(1, new ComposedValue(view, [([Of(pointer)], First(f.Arg(0, text), 0)), ([Of(length)], f.Arg(2, f.E.Int32))])))),
+            (new MethodRef(reference, [], [character]), Body(new MethodRef(reference, [], [character]), new ManagedReturn(1, new FieldValue(new ArgumentValue(0, view, 0), Of(pointer), place, 64)))),
+            (Env.Ref(whole), f.One(whole, new ManagedCall(1, new ManagedInvocation(Env.Ref(asSpan), null, [s, f.Int(0), new StringLengthValue(s, f.E.Int32)], false), opened) { Inlined = true },
+                new ManagedCall(2, new ManagedInvocation(new MethodRef(reference, [], [character]), null, [opened], false), at) { Inlined = true },
+                f.Call(3, copy, null, null, at, new StringLengthValue(s, f.E.Int32)), new ManagedReturn(4, null))),
+        ];
+        var caller = f.Caller(f.E.Void, ("s", text));
+        ManagedBody Copying(ManagedValue place, ManagedValue count) => f.One(caller, f.NotNull(0xf, s), f.Call(0x10, copy, null, null, place, count), new ManagedReturn(0x11, null));
+        MethodDef[] Calls(TemplateResult result) => [.. result.Body.Blocks.SelectMany(b => b.Statements).OfType<ManagedCall>().Select(c => c.Invocation.Method.Method)];
+        var written = f.Fold(caller, Copying(First(s, 0x10), f.Int(3)), templates);
+        check.True(written.Holes.Count == 0 && Calls(written).SequenceEqual([asSpan, reference, copy]), "访问权限：引用不到首字符时，经公开方法取它的引用");
+        check.True(Lab.Found(f.Fold(caller, Copying(First(s, 0x10), new StringLengthValue(s, f.E.Int32)), templates), whole)?.Invocation.Arguments is [ArgumentValue { Index: 0 }], "访问权限：地址和长度都交给接指针的重载，折回接字符串的那个");
+        var guarded = new ChoiceValue(f.Equal(s, f.Null(text), Cond.Ne), First(s, 0x10), new ConstantValue(0, place, 64), place, 64);
+        check.True(f.Fold(caller, Copying(guarded, f.Int(3)), templates).Holes.Count > 0, "反例：只在引用非空时才取的地址，不能提到语句之前");
     }
 
     /// <summary>自动属性 Hit { set; } 内联之后按叶子写进值类型的私有字段：折回 set；折不回时同一程序集的照原样写，别的程序集的留洞。</summary>

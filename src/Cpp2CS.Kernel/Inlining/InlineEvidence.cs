@@ -176,21 +176,23 @@ internal sealed class InlineEvidence(ManagedTypes types, MethodRef caller, Func<
         foreach (var method in referenced ?? [])
             if (method.Method.Name != ".cctor" && seen.Add(method))
                 list.Add(method);
-        clipped = 0;
-        if (referrers is not null)
-        {
-            var extras = referrers.ForMethod(target.Method, caller.Method.Owner.Assembly, out clipped, m =>
-                m.Method != target.Method
-                && m.Method != caller.Method
-                && m.Method.Name != ".cctor"
-                && (m.MethodArguments.Count == 0 || m.IsClosed)
-                && ReferrerCompatible(m, target.DeclaringType)
-                && ManagedAccess.Method(types, caller.Method.Owner, m, m.Method.IsStatic ? null : (receiver ?? m.DeclaringType)));
-            foreach (var method in extras)
-                if (seen.Add(method))
-                    list.Add(method);
-        }
+        foreach (var method in CallReferrers(target, receiver, out clipped))
+            if (seen.Add(method))
+                list.Add(method);
         return list;
+    }
+
+    /// <summary>元数据反向引用中调用或引用 target、调用方访问得到的方法。</summary>
+    public IReadOnlyList<MethodRef> CallReferrers(MethodRef target, TypeRef? receiver, out int clipped)
+    {
+        if (referrers is null) { clipped = 0; return []; }
+        return referrers.ForMethod(target.Method, caller.Method.Owner.Assembly, out clipped, m =>
+            m.Method != target.Method
+            && m.Method != caller.Method
+            && m.Method.Name != ".cctor"
+            && (m.MethodArguments.Count == 0 || m.IsClosed)
+            && ReferrerCompatible(m, target.DeclaringType)
+            && ManagedAccess.Method(types, caller.Method.Owner, m, m.Method.IsStatic ? null : (receiver ?? m.DeclaringType)));
     }
 
     // 转发方法只从接收者的静态类型取。泛型方法需要调用点留下的实例，不能猜测类型实参。
