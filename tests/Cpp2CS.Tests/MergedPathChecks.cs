@@ -172,6 +172,23 @@ internal static class MergedPathChecks
             return function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Count();
         }
         check.True(Copies(null) == 3 && Copies([0, 1, 0]) == 2, "取值相同的入边归为一组时共用一份副本，不分组时每条入边一份");
+
+        // 合流块在 try 里：副本仍由同一个处理块保护，处理块读到的是各条路径自己的值；前驱不因此受保护。
+        var (seen, handler) = (new Variable(Storage.Gpr(4), 9), new Block(0x80) { IsLandingPad = true });
+        handler.Statements.AddRange([new Phi(0x80, seen, [picked]), new Return(0x84) { Value = new Use(seen, 64) }]);
+        var guarded = Three();
+        var protectedMerge = guarded.Blocks[^1];
+        protectedMerge.Statements[^1] = new Jump(0x48, 0x50);
+        var after = new Block(0x50) { Statements = [new Return(0x50)] };
+        guarded.Blocks.AddRange([after, handler]);
+        MachineFunction.AddEdge(protectedMerge, after);
+        MachineFunction.AttachHandler(protectedMerge, handler);
+        guarded.Renumber();
+        var splits = MergeSplitting.Run(guarded, () => guarded.Blocks.Contains(protectedMerge) ? [new(protectedMerge, [0, 1, 0])] : [], new ConservativeCallModel(facts.Abi.Convention), new SplitLabels());
+        var copies = guarded.Blocks.Where(b => b.Statements.Any(s => s is Call)).ToArray();
+        check.True(splits == 1 && copies.Length == 2 && copies.All(b => b.Handler == handler) && guarded.Blocks.Where(b => !copies.Contains(b)).All(b => b.Handler is null)
+            && handler.Statements.OfType<Phi>().Single() is var caught && copies.All(b => b.Statements.OfType<Call>().Single().Arguments[0] is Use passed && caught.Sources[handler.Predecessors.IndexOf(b)] == passed.Variable)
+            && caught.Sources.ToHashSet().SetEquals([Object, Other]) && SsaCheck.Verify(guarded, Dominators.Compute(guarded)).Count == 0, "合流块在 try 里：副本各自受同一个处理块保护，处理块取到自己那条路径的值");
     }
 
     /// <summary>引擎：合流块是循环头时，它的 φ 互为来源。φ 同时取值，副本里的赋值有先后，拆开前后执行的结果要相同。</summary>

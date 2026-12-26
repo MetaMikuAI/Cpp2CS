@@ -45,7 +45,7 @@ internal static class MergeSplitting
         return split;
     }
 
-    private static bool Splittable(Block merge) => merge.Handler is null && !merge.IsLandingPad && merge.Predecessors.Count >= 2
+    private static bool Splittable(Block merge) => !merge.IsLandingPad && merge.Predecessors.Count >= 2
         && merge.Statements.Count <= MaxStatements && merge.Predecessors.Count * merge.Statements.Count <= MaxCopiedStatements
         && merge.Predecessors.Distinct().Count() == merge.Predecessors.Count && !merge.Successors.Contains(merge) && merge.Predecessors.All(p => !p.IsLandingPad);
 
@@ -54,7 +54,7 @@ internal static class MergeSplitting
         if (Lowering.Cleanup(function) is [var error, ..]) throw new InvalidOperationException($"路径拆分后 SSA 不成立：{error}");
     }
 
-    /// <summary>把合流块连同终结语句复制到每个前驱。前驱都以跳转进入合流块。</summary>
+    /// <summary>把合流块连同终结语句复制到每个前驱。前驱都以跳转进入合流块；合流块受保护时它们是新切出来的空块，副本仍由同一个处理块保护。</summary>
     private static void Duplicate(MachineFunction function, Block merge, ICallModel calls, SplitLabels labels)
     {
         var predecessors = merge.Predecessors.ToArray();
@@ -102,7 +102,8 @@ internal static class MergeSplitting
             MachineFunction.RemoveEdge(from, merge);
             foreach (var (successor, index) in exitSources)
             {
-                MachineFunction.AddEdge(from, successor);
+                if (successor == merge.Handler) MachineFunction.AttachHandler(from, successor);
+                else MachineFunction.AddEdge(from, successor);
                 for (var i = 0; i < successor.Statements.Count && successor.Statements[i] is Phi phi; i++)
                     successor.Statements[i] = phi with { Sources = [.. phi.Sources, phi.Sources[index]] };
             }
@@ -140,7 +141,8 @@ internal static class MergeSplitting
     private static void CutAfter(MachineFunction function, Block merge, Stmt last, SplitLabels labels)
     {
         var at = merge.Statements.FindIndex(s => ReferenceEquals(s, last)) + 1;
-        if (at == 0 || !merge.NormalSuccessors.Any() || !merge.Statements.Skip(at).Any(s => s is Call or Store or OrderedAccess or Branch or IndirectJump)) return;
+        // 受保护的块不切：抛出那一刻处理块读到什么，要按整块算。
+        if (at == 0 || merge.Handler is not null || !merge.NormalSuccessors.Any() || !merge.Statements.Skip(at).Any(s => s is Call or Store or OrderedAccess or Branch or IndirectJump)) return;
         var next = new Block(labels.Allocate(function, merge.Start)) { End = merge.End, Statements = merge.Statements.GetRange(at, merge.Statements.Count - at) };
         labels.CopyExit(next.Start, merge.Start);
         merge.Statements.RemoveRange(at, merge.Statements.Count - at);
@@ -191,7 +193,7 @@ internal static class MergeSplitting
         function.Renumber();
     }
 
-    /// <summary>以条件分支进入合流块的边插入只含跳转的块，使每个前驱都无条件进入合流块。</summary>
+    /// <summary>以条件分支进入合流块的边、进出 try 的边插入只含跳转的块，使每个前驱都无条件进入合流块，而且能接着写副本。</summary>
     private static void SplitCriticalEdges(MachineFunction function, Block merge, SplitLabels labels)
     {
         for (var j = 0; j < merge.Predecessors.Count; j++)
@@ -201,11 +203,11 @@ internal static class MergeSplitting
             if (from.NormalSuccessors.ToArray() is [var only] && only == merge && !Terminates(from.Statements.LastOrDefault()))
             {
                 from.Statements.Add(new Jump(from.End, merge.Start));
-                if (from.Handler is null) continue;
+                if (from.Handler is null && merge.Handler is null) continue;
             }
-            // 从 try 内进入合流块的边也要切开：复制的语句不属于 try，不能并入前驱。
+            // 进出 try 的边也要切开：复制的语句与前驱不一定由同一个处理块保护，不能并入前驱。
             var last = from.Statements.LastOrDefault();
-            if (!(last is Branch { Target: var target, Fallthrough: var fallthrough } && target != fallthrough || last is Jump && from.Handler is not null)) continue;
+            if (!(last is Branch { Target: var target, Fallthrough: var fallthrough } && target != fallthrough || last is Jump && (from.Handler ?? merge.Handler) is not null)) continue;
             var address = labels.Allocate(function, merge.Start);
             var middle = new Block(address) { End = address };
             middle.Statements.Add(new Jump(address, merge.Start));
