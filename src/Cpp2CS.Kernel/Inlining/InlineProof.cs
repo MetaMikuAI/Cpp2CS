@@ -1474,7 +1474,7 @@ internal sealed class InlineProof
     private ManagedBody StringReferences(ManagedBody body)
     {
         FieldValue? First(ManagedValue value) => value is AddressValue { Target: FieldValue { Pending.Write: false, Accessor: null, Receiver: LocalValue or ArgumentValue
-            or FieldValue { Pending: null, Accessor: null, Receiver: LocalValue or ArgumentValue } } field } && field.Field.DeclaringType.Equals(types.String) ? field : null;
+            or FieldValue { Pending: null, Accessor: null, Receiver: LocalValue or ArgumentValue } } field } && field.Field is { DeclaringType: var owner, Field.Type: PrimitiveRef { Name: "char" } or DefinitionRef { Definition: { Namespace: "System", Name: "Char" } } } && owner.Equals(types.String) ? field : null;
         // 前面的求值最多抛同样的空引用，提前取地址看不出区别。
         bool Plain(ManagedValue value) => !ManagedValues.Walk(value).Any(v => v is ChoiceValue or BooleanValue)
             && ManagedEffects.Value(value, v => First(v) is null ? null : EffectSummary.None) is var effect

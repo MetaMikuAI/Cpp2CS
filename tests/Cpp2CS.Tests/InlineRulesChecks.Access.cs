@@ -178,6 +178,8 @@ internal static partial class InlineRulesChecks
         var written = f.Fold(caller, Copying(First(s, 0x10), f.Int(3)), templates);
         check.True(written.Holes.Count == 0 && Calls(written).SequenceEqual([asSpan, reference, copy]), "访问权限：引用不到首字符时，经公开方法取它的引用");
         check.True(Lab.Found(f.Fold(caller, Copying(First(s, 0x10), new StringLengthValue(s, f.E.Int32)), templates), whole)?.Invocation.Arguments is [ArgumentValue { Index: 0 }], "访问权限：地址和长度都交给接指针的重载，折回接字符串的那个");
+        var size = f.E.AddField(text.Definition, "_stringLength", FieldAttributes.Private, f.E.Int32);
+        check.True(f.Fold(caller, Copying(new AddressValue(f.Field(s, size, 0x10)), f.Int(3)), templates).Holes.Count > 0, "反例：取的是长度字段的地址，不是首字符的");
         // 两个重载都是受保护的实例方法：访问检查看的是那次调用的接收者，不是字符串。
         var writer = f.Class("Writer");
         var raw = f.E.AddMethod(writer, "Raw", MethodAttributes.Family, f.E.Void, ("place", place), ("count", f.E.Int32));
