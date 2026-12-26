@@ -71,6 +71,8 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     public bool Whole { get; private set; }
     /// <summary>模板里真实调用、不可访问的成员又正在其中的方法：它单独编译时没有内联，在调用方里却一起内联了。</summary>
     public IReadOnlySet<MethodRef> Opened { get; init; } = new HashSet<MethodRef>();
+    /// <summary>反过来：调用方里真实调用、不可访问的方法，模板单独编译时却把它内联了。两侧对不上时，调用方一侧展开它来比。</summary>
+    public MethodRef? Kept { get; init; }
     /// <summary>方法体没有事件，也没有对外可见的写入。</summary>
     public Func<Program, bool>? ReadOnly { get; init; }
     /// <summary>方法只用这个引用形参（-1 为接收者）所指的内容，不拿地址本身去比较或返回。</summary>
@@ -548,7 +550,8 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         if (side.Frames.Count > UnfoldDepth) return null;
         // 模板里的真实调用：单独编译时没有内联，在调用方里却可能一起内联了，各处的取舍不同。只展开调用方访问不到、要证的成员又在其中的；
         // 访问得到的那种，调用方里内联的部分会先折回成对它的调用，两侧直接对得上。
-        if (!evt.Inlined && !((mode == JointMode.Discovery ? a : !a && side.Frames.Count > 1) && evt.Identity is MethodRef target && Opened.Contains(target))) return null;
+        if (!evt.Inlined && !((mode == JointMode.Discovery ? a : !a && side.Frames.Count > 1) && evt.Identity is MethodRef target && Opened.Contains(target))
+            && !((mode == JointMode.Discovery ? !a : a) && side.Frames.Count == 1 && evt.Identity is MethodRef real && real.Equals(Kept))) return null;
         if (evt.Kind == EventKind.Call && evt.Identity is MethodRef method)
         {
             if (method.Method.IsAbstract || evt.Virtual && method.Method.IsOverridable && !ExactReceiver(side, evt.Receiver)) return null;

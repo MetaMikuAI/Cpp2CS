@@ -24,7 +24,7 @@ internal sealed class InlineEvidence(ManagedTypes types, MethodRef caller, Func<
             Opens = m => outermost && facts.Code.At(m.Method.Address) is { Size: <= 512 },
         };
 
-    /// <summary>候选里真实调用的这个方法，会不会在调用方里一起内联了：值得为它再看一层。和反向引用一样，恢复模板时不看。</summary>
+    /// <summary>这个方法在有的地方内联、有的地方留作调用：候选和调用方的取舍可能不同，值得为它再看一层。和反向引用一样，恢复模板时不看。</summary>
     public Func<MethodRef, bool> Opens { get; init; } = _ => true;
 
     public ManagedTypes Types => types;

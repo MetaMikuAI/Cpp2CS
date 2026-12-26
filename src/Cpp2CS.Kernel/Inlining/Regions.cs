@@ -22,6 +22,8 @@ internal sealed record Candidate(MethodRef Method, Program Template, Replacement
     /// 共享代码分不出它们。
     /// </summary>
     public bool Exact { get; init; }
+    /// <summary>见 <see cref="Joint.Kept"/>。</summary>
+    public MethodRef? Kept { get; init; }
     /// <summary>
     /// 模板写过常量初值的位置，调用方在区域里已经改写成别的值也算数：构造函数内联之后，初值紧接着被覆盖，编译器只留下后一次写入。
     /// 写回时后一次写入留在调用之后。只用于必定调用过某个构造函数的替换；普通方法没有这个前提，不能凭一个对不上的值认定调用过。
@@ -410,7 +412,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
                 Strict = attempt.Strict,
                 Superseded = attempt.Candidate.Superseded,
                 ReadOnly = ReadOnly, OnlyContents = OnlyContents,
-                Opened = Opened,
+                Opened = Opened, Kept = attempt.Candidate.Kept,
                 Formals = [.. attempt.Formals, .. attempt.Contents0.Values],
                 Produced = attempt.Outputs.TryGetValue(-1, out var made) ? a => attempt.Interpreter.ReadValue(a, attempt.OutputCell(made), made.Type, false) : null,
             };
@@ -1998,7 +2000,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             {
                 A = WithUnchanged(oldSide, shared), B = WithUnchanged(newSide, shared), Phi = attempt.Entry.Phi,
             };
-            var joint = new Joint(interpreter, templates, JointMode.Validation) { PathBudget = 512, Exact = attempt.Candidate.Exact, Expand = expand, ReadOnly = ReadOnly, OnlyContents = OnlyContents, Opened = Opened };
+            var joint = new Joint(interpreter, templates, JointMode.Validation) { PathBudget = 512, Exact = attempt.Candidate.Exact, Expand = expand, ReadOnly = ReadOnly, OnlyContents = OnlyContents, Opened = Opened, Kept = attempt.Candidate.Kept };
             var outcomes = joint.Run(path, true);
             whole = joint.Whole;
             return outcomes.FirstOrDefault(o => !o.Success)?.Failure;

@@ -138,6 +138,7 @@ internal static partial class InlineRulesChecks
         Access_AddressOfHiddenField(check);
         Access_StructFieldWrittenByLeaves(check);
         Access_PinnedString(check);
+        Access_TemplateInlinedTheCall(check);
     }
 
     /// <summary>fixed (char* p = text) 取的是引用不到的首字符的地址：写成公开方法取的引用；接字符串的重载转给接指针的，折回成前者。</summary>
@@ -192,6 +193,23 @@ internal static partial class InlineRulesChecks
             [.. templates, (Env.Ref(rawText), forwarded)]), rawText) is not null, "访问权限：受保护的重载按那次调用的接收者判断能不能访问");
         var guarded = new ChoiceValue(f.Equal(s, f.Null(text), Cond.Ne), First(s, 0x10), new ConstantValue(0, place, 64), place, 64);
         check.True(f.Fold(caller, Copying(guarded, f.Int(3)), templates).Holes.Count > 0, "反例：只在引用非空时才取的地址，不能提到语句之前");
+    }
+
+    /// <summary>公开的 Turn 单独编译时把私有的 Middle 内联了，只剩更里面的 Inner；内联进调用方时 Middle 却留作调用：调用方这次调用要展开来比。</summary>
+    private static void Access_TemplateInlinedTheCall(Assertions check)
+    {
+        var f = new Lab();
+        var inner = f.Hidden(f.Pool, "Inner", f.E.Void, ("x", f.E.Int32), ("y", f.E.Int32));
+        var middle = f.Hidden(f.Pool, "Middle", f.E.Void, ("x", f.E.Int32));
+        var turn = f.Method(f.Pool, "Turn", f.E.Void, ("x", f.E.Int32));
+        var x = f.Arg(0, f.E.Int32);
+        var caller = f.Caller(f.E.Void, ("x", f.E.Int32));
+        bool Folded(MethodDef called, int second) => Lab.Found(f.Fold(caller, f.One(caller, f.Secret(0x10, middle, null, null, x), new ManagedReturn(0x11, null)),
+            (middle, f.One(middle, f.Call(1, inner, null, null, x, f.Int(3)), new ManagedReturn(2, null))),
+            (turn, f.One(turn, f.Call(1, called, null, null, x, f.Int(second)), new ManagedReturn(2, null)))), turn)?.Invocation.Arguments is [ArgumentValue { Index: 0 }];
+        check.True(Folded(inner, 3), "访问权限：模板把待证的调用内联了，调用方却留着它，展开调用方的来比");
+        check.True(!Folded(inner, 4), "反例：展开之后实参不同，不折回");
+        check.True(!Folded(f.Hidden(f.Pool, "Other", f.E.Void, ("x", f.E.Int32), ("y", f.E.Int32)), 3), "反例：模板调用的不是它里面的那个方法");
     }
 
     /// <summary>自动属性 Hit { set; } 内联之后按叶子写进值类型的私有字段：折回 set；折不回时同一程序集的照原样写，别的程序集的留洞。</summary>

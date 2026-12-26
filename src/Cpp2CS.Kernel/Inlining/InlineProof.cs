@@ -126,6 +126,10 @@ internal sealed class InlineProof
     /// <summary>见 <see cref="Joint.Opened"/>。</summary>
     private readonly HashSet<MethodRef> opened = [];
 
+    /// <summary>template 单独编译时把 target 内联了：它自己不调用 target，却做了只有 target 才做得到的调用。</summary>
+    private bool Swallows(Program template, MethodRef target) => evidence.Opens(target) && !template.Callees.Any(c => SameMethod(c.Method, target))
+        && Template(target) is { } inner && inner.Callees.Any(c => Hidden(c.Method) && template.Callees.Any(t => SameMethod(t.Method, c.Method)));
+
     private readonly Dictionary<MethodRef, bool> hidden = [];
     /// <summary>调用方访问不到的方法。</summary>
     private bool Hidden(MethodRef method) => hidden.TryGetValue(method, out var known) ? known
@@ -674,6 +678,8 @@ internal sealed class InlineProof
             var (starts, impossible, uninitialized) = (0, 0, 0);
             var initializes = evidence.Initializes(method);
             var calls = template.Reach(Template, opened);
+            var kept = anchor.Call?.Invocation.Method is { } target && !calls.Any(c => SameMethod(c, target)) && Swallows(template, target) ? target : null;
+            if (kept is not null) calls = [.. calls, kept];
             var silent = template.Silent(Template, opened);
             foreach (var (block, index, covered) in Starts(program, anchor.Block, anchor.Index, template.EventBound(Template, opened), s => Possible(s, calls)))
             {
@@ -696,7 +702,7 @@ internal sealed class InlineProof
                     InlineTrace.Write($"  事实 0x{block:x}:{index}（迭代 {facts.Visits}/{program.Blocks.Count} 块） 局部 {string.Join("，", at.Vars.Select(v => $"{v.Key}={v.Value}"))} 存储 {string.Join("，", at.Known.Select(k => $"{k.Key}={k.Value}"))}");
                 }
                 var started = System.Diagnostics.Stopwatch.GetTimestamp();
-                var outcome = Prove(prover, program, facts, block, index, new Candidate(method, template, ReplacementKind.Call) { Exact = exact }, Covers, Gains);
+                var outcome = Prove(prover, program, facts, block, index, new Candidate(method, template, ReplacementKind.Call) { Exact = exact, Kept = kept }, Covers, Gains);
                 (ManagedBody Body, (int, int, int) Key)? gained = null;
                 var typed = outcome.Body is { } replaced ? ReturnedLocals.Widen(replaced, method, types) : null;
                 if (outcome.Body is not null && typed is null)
@@ -893,7 +899,7 @@ internal sealed class InlineProof
         return callCandidates[(target, receiver)] = Wrapping(list, target, receiver);
     }
 
-    /// <summary>可访问、方法体里调用目标方法（直接，或经它自己内联的方法）的方法，按方法体从小到大。</summary>
+    /// <summary>可访问、方法体里调用目标方法（直接、经它自己内联的方法，或已经把目标内联了）的方法，按方法体从小到大。</summary>
     private IReadOnlyList<(MethodRef Method, Program Template)> Wrapping(IEnumerable<MethodRef> methods, MethodRef target, TypeRef? receiver)
     {
         var found = new List<(MethodRef, Program)>();
@@ -903,7 +909,7 @@ internal sealed class InlineProof
             var accessReceiver = method.Method.IsStatic ? null : (receiver ?? method.DeclaringType);
             if (!ManagedAccess.Method(types, caller.Method.Owner, method, accessReceiver)) continue;
             if (Template(method) is not { } template) continue;
-            if (!Within(template, m => ManagedAccess.Method(types, m.Method.Owner, target, null), p => p.Callees.Any(c => SameMethod(c.Method, target)))) continue;
+            if (!Within(template, m => ManagedAccess.Method(types, m.Method.Owner, target, null), p => p.Callees.Any(c => SameMethod(c.Method, target))) && !Swallows(template, target)) continue;
             found.Add((method, template));
         }
         return found
