@@ -1769,7 +1769,6 @@ internal static class ArchitectureChecks
         {
             var call = new Call(4, CallKind.Indirect, Field(root, 0x18))
             {
-                Op = new(OpKind.CallDelegate, null),
                 Sources = [Storage.Gpr(0), Storage.Gpr(1)],
                 Arguments = [Field(variant == "different-receiver" ? other : root, 0x40), Field(variant == "different-method" ? other : root, 0x28)],
                 Memory = variant == "memory-effects" ? [new CellAccess(Storage.Local(0, 64), 0, 64, 0, 0, 64, true)] : [],
@@ -1777,7 +1776,6 @@ internal static class ArchitectureChecks
             var block = new Block(0) { Statements = [call, new Return(8)] };
             var function = new MachineFunction { Entry = 0, Range = new(0, 12, CodeRegion.Managed, default), Blocks = [block] };
             var report = new IdiomResult();
-            report.Hit(Template.DelegateCall);
             DelegateCallNormalizer.Run(facts, function, report, e => variant != "unknown-type" && e == root ? type : null);
             var result = block.Statements.OfType<Call>().Single();
             check.Equal(variant == "proven", result.Resolved is not null && result.DelegateReceiver == root,
