@@ -64,6 +64,9 @@ public sealed class MachineFunction
         return Range.ExceptionRegions.Any(r => r.Start <= site && site < r.End && r.LandingPad != 0);
     }
 
+    /// <summary>有调用点表而这个位置不在任何一条区间里：编译器认定这里不会抛出，抛了就终止进程。没有表或按状态登记的平台上不知道，为 false。</summary>
+    internal bool NeverUnwinds(ulong site) => ProtectionByState is null && Range.HasExceptionRegions && Range.Contains(site) && !Range.ExceptionRegions.Any(r => r.Start <= site && site < r.End);
+
     /// <summary>传播删去的死定义及其所在块：机器状态里这些寄存器仍被写过，追溯某条指令处寄存器的值时需要它们。</summary>
     public List<(Block Block, Define Define)> Dead { get; } = [];
 

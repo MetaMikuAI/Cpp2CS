@@ -266,6 +266,24 @@ internal static class MergedPathChecks
         Case("内层处理块经两个跳板进入，出口合到两层之外", true, [(0x10, 0x80), (0x18, 0x88), (0x20, 0x90), (0xa0, 0x90)], [0x80, 0x88, 0x90],
             (0, [Either(0, 0x10, 0x18)]), (0x10, [To(0x10, 0x5100), new Jump(0x14, 0x20)]), (0x18, [To(0x18, 0x5110), new Jump(0x1c, 0x20)]), (0x20, [To(0x20, 0x5200), new Jump(0x24, 0x28)]), (0x28, [new Jump(0x28, 0x40)]), (0x30, [new Jump(0x30, 0x40)]),
             (0x40, [Join(2), To(0x44, 0x7000), new Return(0x48)]), (0x80, [new Jump(0x80, 0xa0)]), (0x88, [new Jump(0x88, 0xa0)]), (0x90, [new Return(0x90)]), (0xa0, [To(0xa0, 0x5400), new Jump(0xa8, 0x30)]));
+
+        // 不拆分时区域本身的范围。循环在末尾判断次数，抛出块就是循环头：循环体里 try 之后的调用经回边也到得了它。
+        (string Calls, ulong[] Try) Rotated(Call? after, params ExceptionRegion[] sites)
+        {
+            var function = Graph((0, [new Jump(0, 0x10)]), (0x10, [To(0x10, 0x5100), new Jump(0x18, 0x20)]), (0x20, [.. after is null ? Array.Empty<Stmt>() : [after], Either(0x28, 0x10, 0x30)]), (0x30, [new Return(0x30)]));
+            function = new() { Entry = 0, Range = new(0, 0x100, CodeRegion.Managed, default) { ExceptionRegions = sites }, Blocks = function.Blocks };
+            var landing = new Block(0x80) { IsLandingPad = true, Statements = [new Return(0x80)] };
+            function.Blocks.Add(landing);
+            MachineFunction.AttachHandler(function.Blocks.Single(b => b.Start == 0x10), landing);
+            function.Renumber();
+            return (Protection(function), Cpp2CS.Recovery.Control.ExceptionRegions.Build(function).TryGet(out var plan, out _) ? [.. plan.Regions.Single().Try.Select(b => b.Start).Order()] : []);
+        }
+        var outside = Rotated(To(0x20, 0x7000));
+        check.True(outside is { Calls: "5100:80；7000:", Try: [0x10] }, "循环在末尾判断次数，try 之后不受保护的调用不进 try");
+        check.True(Rotated(To(0x20, 0x7000), new(0x10, 0x14, 0x80), new ExceptionRegion(0x20, 0x24, 0)).Try is [0x10], "调用点表里登记为不受保护：同样不进 try");
+        check.True(Rotated(null).Try is [0x10, 0x20], "反例：循环体其余部分没有调用，整个循环仍在 try 里");
+        check.True(Rotated(To(0x20, 0x7000) with { Op = new(OpKind.WriteBarrier, null) }).Try is [0x10, 0x20], "反例：其余部分的调用不会抛出，范围不变");
+        check.True(Rotated(To(0x20, 0x7000), new ExceptionRegion(0x10, 0x14, 0x80)).Try is [0x10, 0x20], "反例：调用点表没有登记那次调用，编译器认定它不抛，范围不变");
     }
 
     /// <summary>引擎：合流块是循环头时，它的 φ 互为来源。φ 同时取值，副本里的赋值有先后，拆开前后执行的结果要相同。</summary>

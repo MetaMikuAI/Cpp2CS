@@ -9,7 +9,7 @@ namespace Cpp2CS.Idioms;
 /// </summary>
 internal static class FoldedCheckEdges
 {
-    private static bool MayThrow(Stmt statement) => statement is Call call
+    internal static bool MayThrow(Stmt statement) => statement is Call call
         && call.Op?.Kind is not (OpKind.TypeCheck or OpKind.GenericHasValue or OpKind.WriteBarrier or OpKind.MemoryBarrier);
 
     internal static bool Preserve(MachineFunction function, ref Block head, Block thrown, int edge, Func<Variable> fresh)

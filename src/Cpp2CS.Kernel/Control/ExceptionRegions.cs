@@ -32,7 +32,10 @@ internal static class ExceptionRegions
             var throwing = function.Blocks.Where(b => b.Handler == pad).ToArray();
             var entry = function.Blocks[throwing.Select(b => b.Index).Aggregate(dominators.Common)];
             var handler = function.Blocks.Where(b => dominators.Dominates(pad.Index, b.Index)).ToHashSet();
-            var tryBlocks = Reaching(throwing, entry, dominators).Where(b => !handler.Contains(b)).ToHashSet();
+            var tryBlocks = Reaching(throwing, entry, dominators, around: true).Where(b => !handler.Contains(b)).ToHashSet();
+            // 末尾判断次数的循环，入口就是循环头：绕过回边收进来的是整个循环体，里面不受保护的调用不能进 try。
+            var straight = Reaching(throwing, entry, dominators, around: false).Where(b => !handler.Contains(b)).ToHashSet();
+            if (tryBlocks.Any(b => !straight.Contains(b) && Exposed(function, b))) tryBlocks = straight;
             if (tryBlocks.Any(b => Foreign(b, pad, tryBlocks))) tryBlocks = Between(throwing, handler, pad);
             foreach (var block in handler)
                 foreach (var predecessor in block.Predecessors)
@@ -115,13 +118,19 @@ internal static class ExceptionRegions
         }
     }
 
-    /// <summary>入口支配的、能到达任一抛出块的块。</summary>
-    private static IEnumerable<Block> Reaching(IReadOnlyCollection<Block> throwing, Block entry, Dominators dominators)
+    /// <summary>
+    /// 块里有不受保护、又可能抛出的调用：没有挂处理块，操作本身可能抛出，原生的调用点表也没有排除。表里没有登记的位置，编译器认定不会抛。
+    /// </summary>
+    private static bool Exposed(MachineFunction function, Block block) => block.Handler is null
+        && block.Statements.OfType<Call>().Any(c => Idioms.FoldedCheckEdges.MayThrow(c) && !function.NeverUnwinds(c.NativeExceptionSite ?? c.Address));
+
+    /// <summary>入口支配的、能到达任一抛出块的块。around 为 false 时到入口为止，不再沿回到入口的边往回走。</summary>
+    private static HashSet<Block> Reaching(IReadOnlyCollection<Block> throwing, Block entry, Dominators dominators, bool around)
     {
         var result = new HashSet<Block>(throwing) { entry };
         var work = new Stack<Block>(throwing);
-        while (work.Count > 0)
-            foreach (var predecessor in work.Pop().Predecessors)
+        while (work.TryPop(out var block))
+            foreach (var predecessor in block == entry && !around ? [] : block.Predecessors)
                 if (dominators.Dominates(entry.Index, predecessor.Index) && result.Add(predecessor)) work.Push(predecessor);
         return result;
     }
