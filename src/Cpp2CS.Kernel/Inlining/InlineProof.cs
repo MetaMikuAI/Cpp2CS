@@ -186,6 +186,20 @@ internal sealed class InlineProof
     /// <param name="unwritable">下降已经留了洞，方法无论如何写不出：不再试只由元数据槽见证的候选，它们只会改变洞的说明。</param>
     public TemplateResult Run(ManagedBody body, IReadOnlyDictionary<Variable, PendingConstruction> constructions, int firstLocal, bool unwritable = false)
     {
+        // 构造函数写剩的字段可能属于包着构造的方法，先留着让它们领出那个方法；领不出来的，再换写得更全的构造函数重做一遍，剩下的更少才采用。
+        fuller = new HashSet<Variable>();
+        var (first, left, leaving) = Pass(body, constructions, firstLocal, unwritable);
+        if (leaving.Count == 0) return first;
+        fuller = leaving;
+        var (second, fewer, _) = Pass(body, constructions, firstLocal, unwritable);
+        return fewer < left ? second : first;
+    }
+
+    private IReadOnlySet<Variable> fuller = new HashSet<Variable>();
+
+    /// <returns>结果、没有证出的待证内容个数，以及构造已写回、调用方却还在写它引用不到的字段的新对象。</returns>
+    private (TemplateResult Result, int Left, IReadOnlySet<Variable> Leaving) Pass(ManagedBody body, IReadOnlyDictionary<Variable, PendingConstruction> constructions, int firstLocal, bool unwritable)
+    {
         witnesses = unwritable ? [] : evidence.Witnessed;
         holes.Clear();
         rules.Clear();
@@ -195,6 +209,7 @@ internal sealed class InlineProof
                     replacement.Published is null ? "publication" : "publication.template",
                     $"内联模板 {method} 没有相同的发布体{(replacement.Published is null ? "" : "，换用发布体重证")}", null));
         failures.Clear();
+        memo.Clear();
         constructed.Clear();
         (spent, witnessed) = (0, 0);
         budget = Math.Max(MethodSteps, ItemSteps * (Pending(body).Count() + constructions.Count + DirectCalls(body).Count()));
@@ -212,13 +227,25 @@ internal sealed class InlineProof
         }
         body = Accesses(body);
         body = DeadPendingReads(OverlaidReads(body));
+        var pendings = Pending(body).Count();
+        var leaving = constructed.Where(v => LeftWrites(body, v) > 0).ToHashSet();
         // 没有折回的调用与构造照原样写出，过不了访问检查；原因和字段访问一样要留下。
         foreach (var left in Pending(body).Where(a => a.Call is not null || a.Access is NewObjectValue))
             rules.Add(new(UnfoldedRule, left.Pending.Address, Cpp2CS.Diagnostics.RewriteStatus.Applied, "call", Reason(left.Pending), null));
         body = Seal(ClearCallAccess(body));
         body = SealConstructions(body, constructions, constructionFailures);
         body = ReturnedLocals.WidenAccessors(RestoreBaseCalls(body), types);
-        return new(body, holes.ToArray(), rules.ToArray());
+        return (new(body, holes.ToArray(), rules.ToArray()), pendings, leaving);
+    }
+
+    /// <summary>对新对象里引用不到的字段（含值类型字段的叶子）的写入个数。</summary>
+    private static int LeftWrites(ManagedBody body, Variable created)
+    {
+        return body.Blocks.SelectMany(b => b.Statements).Count(s => s is ManagedStore { Target: FieldValue target } && Denied(target));
+
+        bool Denied(FieldValue field) => Inner(field) is var inner && field.Pending is not null && Root(field) || inner is not null && Denied(inner);
+        bool Root(FieldValue field) => field.Receiver is LocalValue local ? local.Variable.Equals(created) : Inner(field) is { } inner && Root(inner);
+        static FieldValue? Inner(FieldValue field) => (field.Receiver is AddressValue address ? address.Target : field.Receiver) is FieldValue inner && !ManagedTypes.IsReferenceType(inner.Type) ? inner : null;
     }
 
     private ManagedStatement SealAncestor(ManagedStatement statement)
@@ -1079,10 +1106,8 @@ internal sealed class InlineProof
             var done = false;
             MethodRef? empty = null;
             var superseded = new List<(int Count, Candidate Candidate, ulong Block, int Start)>();
-            // 写回之后调用方还在写新对象里引用不到的字段：那多半是参数更多的另一个构造函数写的。接着找，都不行时取剩得最少的。
-            (int Left, Action Accept)? partial = null;
-            int Left(ManagedBody replaced) => replaced.Blocks.SelectMany(b => b.Statements)
-                .Count(s => s is ManagedStore { Target: FieldValue { Pending: not null, Receiver: LocalValue receiver } } && receiver.Variable.Equals(variable));
+            // 要换写得更全的构造函数时（见 Run）：接着找，都不行时取剩得最少的；构造函数自己引用不到时同样写不出，排在引用得到的后面。
+            ((bool Hidden, int Left) Rank, Action Accept)? partial = null;
             foreach (var definition in pending.Allocated.Definition.Methods.Where(m => m.Name == ".ctor" && !m.IsStatic))
             {
                 var method = new MethodRef(definition, pending.Allocated.Arguments, []);
@@ -1140,9 +1165,9 @@ internal sealed class InlineProof
                         body = Adopt(replaced, program.Blocks[block].Statements[start].Address, $"construct+{outcome.Form}", method);
                         done = true;
                     }
-                    var left = Left(replaced);
-                    if (left == 0) Accept();
-                    else if (partial is not { } fewest || left < fewest.Left) partial = (left, Accept);
+                    if (!fuller.Contains(variable)) Accept();
+                    else if ((evidence.CallFailure(method, pending.Allocated, null) is not null, LeftWrites(replaced, variable)) is var rank && rank is (false, 0)) Accept();
+                    else if (partial is not { } best || rank.CompareTo(best.Rank) < 0) partial = (rank, Accept);
                 }
                 return outcome;
             }

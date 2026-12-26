@@ -81,7 +81,22 @@ internal static partial class InlineRulesChecks
         check.True(Built(f, Hidden(true), false, fewer, more: Fuller(true))?.Constructor.Method == full && written!.Blocks[0].Statements.OfType<ManagedStore>().Count() == 0, "几个构造函数都对得上：取把引用不到的字段写全的那个");
         check.True(Built(f, Hidden(false), false, fewer, more: Fuller(true))?.Constructor.Method == f.Create, "反例：剩下的是引用得到的字段，本来就可以写在外面，取先对得上的");
         check.True(Built(f, Hidden(true), false, fewer, more: Fuller(false))?.Constructor.Method == f.Create && written!.Blocks[0].Statements.OfType<ManagedStore>().Count() == 1, "反例：写全了的那个对不上，取剩得最少的，剩下的写入留在外面");
-        f.Node.Methods = [.. f.Node.Methods.Where(m => m != full)];
+        // 剩下的写入属于包着构造的方法：先让它领出那个方法，领不出来才换写全了的构造函数。
+        var make = f.E.AddMethod(f.Node, "Make", MethodAttributes.Public | MethodAttributes.Static, Env.Ref(f.Node), ("kind", f.E.Int32));
+        (MethodRef, ManagedBody) Making(ulong next) => (Env.Ref(make), Body(Env.Ref(make), new ManagedAssignment(1, f.Made, new NewObjectValue(Env.Ref(f.Create), [x]) { Transparent = true }),
+            f.Set(2, f.Made, f.Next, new ConstantValue(next, f.E.Int32, 32)), new ManagedReturn(3, f.Made)));
+        MethodDef? Made(ulong next) => Built(f, Hidden(true), false, fewer, more: [.. Fuller(true), Making(next)]) is { } direct ? direct.Constructor.Method
+            : written!.Blocks[0].Statements.OfType<ManagedCall>().Select(c => c.Invocation.Method.Method).SingleOrDefault();
+        check.True(Made(8) == make, "包着构造的方法写了剩下的字段：先折回它，不换构造函数");
+        check.True(Made(7) == full, "反例：那个方法写的值不一样，换写全了的构造函数");
+        f.Node.Methods = [.. f.Node.Methods.Where(m => m != full && m != make)];
+
+        // 写得全的那个私有、另一个公开：取公开的；都引用不到时才按剩得最少取。
+        const MethodAttributes concealed = MethodAttributes.Private | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName;
+        var whole = f.E.AddMethod(f.Node, ".ctor", concealed, f.E.Void, ("kind", f.E.Int32), ("next", f.E.Int32));
+        (MethodRef, ManagedBody) Writes(MethodDef method, bool both) => (Env.Ref(method), Body(Env.Ref(method), [f.Set(1, f.This, f.Kind, x), .. both ? [f.Set(2, f.This, f.Next, new ArgumentValue(1, f.E.Int32, 32))] : Array.Empty<ManagedStatement>(), new ManagedReturn(3, null)]));
+        check.True(Built(f, Hidden(true), false, fewer, more: [Writes(whole, true)])?.Constructor.Method == f.Create && written!.Blocks[0].Statements.OfType<ManagedStore>().Count() == 1, "写得全的构造函数引用不到：取引用得到的那个");
+        f.Node.Methods = [.. f.Node.Methods.Where(m => m != whole)];
 
         // 派生类的构造函数：基类构造写的初值被派生类盖掉。
         var leaf = f.E.AddType(f.E.App, "App", "Leaf", TypeAttributes.Public | TypeAttributes.Class, f.Type);
