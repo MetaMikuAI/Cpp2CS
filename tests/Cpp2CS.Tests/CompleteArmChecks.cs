@@ -234,6 +234,23 @@ internal static class CompleteArmChecks
         var noted = State(Graph((0, [If(new Load(flag, 8), 0x20, 0x10)]), (0x10, [new Nop(0x10, "InitMetadata") { Slots = [slot] }, Set(), new Jump(0x16, 0x20)]), (0x20, [new Return(0x20)])));
         check.True(noted.CompleteArms() && noted.Result.GuardSlots[flag.Value].SequenceEqual([slot]), "初始化调用已换成标记时仍是守卫，槽照常登记");
 
+        // 继承检查的结果给后面同一个对象的重复比较用；字段隔着调用再读一次，可以是另一个对象。
+        foreach (var reread in new[] { false, true })
+        {
+            Expr Class(Variable pointer, int offset) => Field(new Use(pointer, 64), offset);
+            var symbol = new Symbol(SymbolKind.Class, type);
+            var subject = reread ? T(10) : T(1);
+            var graph = Graph((0, [new Define(0, T(1), new Load(Field(Self, 0x18), 64)), new Define(1, T(2), new Load(new Use(T(1), 64), 64)), new Define(2, T(3), new Load(Class(T(2), layout.ClassTypeHierarchyDepth), 8)),
+                    new Branch(3, new Compare(Cond.Ult, new Use(T(3), 8), new Load(Field(symbol, layout.ClassTypeHierarchyDepth), 8)), 0x40, 0x10)]),
+                (0x10, [new Define(0x10, T(4), new Load(Class(T(2), layout.ClassTypeHierarchy), 64)), new Define(0x11, T(5), new Load(Class(T(4), 0x10), 64)), new Branch(0x12, new Compare(Cond.Ne, new Use(T(5), 64), symbol), 0x40, 0x20)]),
+                (0x20, [new Call(0x20, CallKind.Direct, Expr.C(0x9000, 64)) { Arguments = [Self], Sources = [Storage.Gpr(0)] }, new Define(0x21, T(10), new Load(Field(Self, 0x18), 64)),
+                    new Define(0x22, T(6), new Load(new Use(subject, 64), 64)), new Define(0x23, T(7), new Load(Class(T(6), layout.ClassTypeHierarchy), 64)), new Define(0x24, T(8), new Load(Class(T(7), 0x10), 64)),
+                    new Define(0x25, T(9), new Select(new Compare(Cond.Eq, new Use(T(8), 64), symbol), new Use(subject, 64), Expr.C(0, 64), 64)), Give(T(9))]),
+                (0x40, [new Return(0x40)]));
+            check.True(State(graph).TypeChecks(), "继承检查 认出两次比较");
+            var picked = (Select)graph.Blocks.SelectMany(b => b.Statements).OfType<Define>().Single(d => d.Target == T(9)).Value;
+            check.Equal(reread, picked.Condition is Compare { Left: Use { Variable: var tested } } && tested == T(8), reread ? "继承检查 重新读出的对象不用前一次的结果" : "继承检查 同一个对象用前一次的结果");
+        }
         // 只写 1 的普通字节：没有元数据初始化。
         Kept("只写 1 的普通字节", Graph((0, [If(new Load(flag, 8), 0x20, 0x10)]), (0x10, [Set(), new Return(0x13) { Value = Expr.C(2, 64) }]), (0x20, [new Return(0x20) { Value = Expr.C(1, 64) }])), false);
         // 两个守卫条件里混进别的读取。

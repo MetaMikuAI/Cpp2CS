@@ -90,7 +90,12 @@ internal static class TypeChecksPass
                 };
             }
 
-            // 同一类继承表不会因字段写入改变；支配区域中的重复比较复用此次检查。
+            // 同一类继承表不会因字段写入改变；支配区域中的重复比较复用此次检查。比较的要是同一个对象：
+            // 同一字段隔着写入再读一次可以是另一个对象，展开之后看不出来，所以沿定义找回去，类指针要从同一个变量读出。
+            var pointer = state.defs.Expand(klass);
+            bool Another(Expr part) => part != klass && (part is Load load && state.defs.Expand(load) == pointer
+                ? load.Address != (state.RawDefinition(klass) as Load)?.Address
+                : part is Use use ? state.RawDefinition(use) is { } value && Another(value) : ExprMap.Children(part).Any(Another));
             // 先识别其余完整检查，避免提前改掉它们的继承链条件而留下孤立深度检查。
             reuseChecks.Add(() =>
             {
@@ -104,7 +109,7 @@ internal static class TypeChecksPass
                 }
                 foreach (var block in state.function.Blocks.Where(b => b != head && !state.removed.Contains(b) && !bypassed.Contains(b)))
                     for (var i = 0; i < block.Statements.Count; i++)
-                        block.Statements[i] = ExprMap.MapOperands(block.Statements[i], e => ExprMap.Map(e, Substitute));
+                        block.Statements[i] = ExprMap.MapOperands(block.Statements[i], e => ExprMap.Map(e, part => part is Compare && Another(part) ? null : Substitute(part)));
             });
 
             state.Result.Hit(Template.InlineTypeCheck);
