@@ -101,10 +101,6 @@ public sealed class IdiomRewriter(ProgramFacts facts)
     internal bool UnusedInput(ulong entry, Storage register) => NativeCallees.UnusedInput(entry, register);
     internal bool UnusedResultBuffer(ulong entry) => NativeCallees.UnusedResultBuffer(entry);
 
-    /// <summary>只读普查中的宽泛委托偏移标签；恢复器使用默认的严格归一。</summary>
-    public bool AuditLegacyDelegateCalls { get; init; }
-    /// <summary>仅供全程序普查保留 allocate/store/throw 的原始配对证据。</summary>
-    public bool AuditRawManagedThrows { get; init; }
     /// <summary>恢复托管调用时清理未用输入的残值；事实推断仍保留原始调用参数。</summary>
     public bool RecoverUnusedInputs { get; init; }
     /// <summary>不做要靠登记签名给接收者定类型的改写。求函数形状时用：副本的入口没有登记签名，同一份代码两边会改写得不一样。</summary>

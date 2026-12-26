@@ -94,9 +94,7 @@ internal sealed class DelegateCallNormalizer
 
     public static bool Run(ProgramFacts facts, MachineFunction function, IdiomResult report, Func<Expr, TypeRef?>? typeOf = null)
     {
-        static bool NeedsProof(Call call) => call.Op?.Kind == OpKind.CallDelegate
-            ? call is not { Target: Symbol { Kind: SymbolKind.Method }, DelegateReceiver: not null }
-            : call.Op is null && call.Target is Use or Load;
+        static bool NeedsProof(Call call) => call is { Op: null, Target: Use or Load };
         if (!function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Any(NeedsProof)) return false;
         var context = new DelegateCallNormalizer(facts, function);
         var invalidResults = new HashSet<Variable>();
@@ -104,18 +102,9 @@ internal sealed class DelegateCallNormalizer
             for (var i = 0; i < block.Statements.Count; i++)
             {
                 if (block.Statements[i] is not Call call || !NeedsProof(call)) continue;
-                var normalized = context.Normalize(call, block, typeOf);
-                if (normalized is null)
-                {
-                    if (call.Op?.Kind == OpKind.CallDelegate)
-                    {
-                        block.Statements[i] = call with { Op = null };
-                        report.Hits[Template.DelegateCall]--;
-                    }
-                    continue;
-                }
+                if (context.Normalize(call, block, typeOf) is not { } normalized) continue;
                 invalidResults.UnionWith(call.Defines.Except(normalized.Defines).Where(v => v is not null));
-                if (call.Op is null) report.Hit(Template.DelegateCall);
+                report.Hit(Template.DelegateCall);
                 block.Statements[i] = normalized;
             }
         // 保守 clobber 里不属于 Invoke 结果的值没有托管含义。真实使用保留 Unknown 留洞，不能猜成原寄存器值。

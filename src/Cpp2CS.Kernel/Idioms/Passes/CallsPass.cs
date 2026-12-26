@@ -19,8 +19,11 @@ internal static class CallsPass
         {
             for (var i = 0; i < block.Statements.Count; i++)
             {
-                if (block.Statements[i] is not Call { Op: null } call)
+                // 认成“经 MethodInfo 调用”而不知道是哪个方法的，接口或虚表读取认出来之后还会更确切。
+                if (block.Statements[i] is not Call call || call.Op is not (null or { Kind: OpKind.CallMethodPointer, Operand: null }))
                     continue;
+                var known = call.Op;
+                if (known is not null) call = call with { Op = null };
                 if (indirectOnly && call.Kind is not (CallKind.Indirect or CallKind.TailIndirect))
                     continue;
                 if (state.ChecksFieldSize(call))
@@ -29,7 +32,7 @@ internal static class CallsPass
                     continue;
                 }
                 var rewritten = call.Kind is CallKind.Indirect or CallKind.TailIndirect ? state.Indirect(call) : state.Direct(block, i, call);
-                if (rewritten is null)
+                if (rewritten is null || known is not null && rewritten.Op == known)
                     continue;
                 block.Statements[i] = rewritten;
                 if (rewritten.Op?.Kind == OpKind.ResolveGenericVirtual) block.Statements.InsertRange(i + 1, state.InvokeData(call, rewritten.Defines[0]));

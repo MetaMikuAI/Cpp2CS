@@ -34,11 +34,6 @@ internal static class IndirectPass
             op = new RuntimeOp(OpKind.CallGenericVirtual, gvm);
             template = Template.GenericVirtualCall;
         }
-        else if (rest.Count == 1 && constant == (ulong)state.facts.RuntimeLayout.DelegateInvokeImpl)
-        {
-            op = new RuntimeOp(OpKind.CallDelegate, null);
-            template = Template.DelegateCall;
-        }
         // MethodInfo.methodPointer：target = method->methodPointer，method 本身作为参数传入
         else if (constant == (ulong)state.facts.RuntimeLayout.MethodPointer && rest.Count == 1 && expanded.Contains(rest[0]))
         {
