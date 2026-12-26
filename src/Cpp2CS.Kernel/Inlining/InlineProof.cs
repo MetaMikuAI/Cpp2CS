@@ -1068,6 +1068,10 @@ internal sealed class InlineProof
             var done = false;
             MethodRef? empty = null;
             var superseded = new List<(int Count, Candidate Candidate, ulong Block, int Start)>();
+            // 写回之后调用方还在写新对象里引用不到的字段：那多半是参数更多的另一个构造函数写的。接着找，都不行时取剩得最少的。
+            (int Left, Action Accept)? partial = null;
+            int Left(ManagedBody replaced) => replaced.Blocks.SelectMany(b => b.Statements)
+                .Count(s => s is ManagedStore { Target: FieldValue { Pending: not null, Receiver: LocalValue receiver } } && receiver.Variable.Equals(variable));
             foreach (var definition in pending.Allocated.Definition.Methods.Where(m => m.Name == ".ctor" && !m.IsStatic))
             {
                 var method = new MethodRef(definition, pending.Allocated.Arguments, []);
@@ -1081,13 +1085,14 @@ internal sealed class InlineProof
                     if (Misplaced(program, facts, variable, pending, allocation, (block, start)) is { } misplaced) { nearest ??= misplaced; continue; }
                     var candidate = new Candidate(method, template, ReplacementKind.Construct, local);
                     var outcome = Try(candidate, block, start);
-                    if (done) break;
+                    if (outcome.Body is not null) break;
                     if (outcome.Superseded is { } count) superseded.Add((count, candidate with { Superseded = true }, block, start));
                     nearest ??= outcome.Failure;
                 }
                 if (done) break;
                 reasons.Add($"{definition.Name}({definition.Parameters.Count})：{nearest}");
             }
+            if (!done) partial?.Accept();
             if (!done && empty is not null)
             {
                 // 写在第一次使用之前；那里与原来的分配不一样时，原来在哪里分配就写在哪里。
@@ -1102,6 +1107,7 @@ internal sealed class InlineProof
             {
                 if (done || Spent) break;
                 Try(candidate, block, start);
+                if (!done) partial?.Accept();
             }
             if (done) constructed.Add(variable);
             else failed[variable] = reasons.Count == 0 ? "没有构造函数" : string.Join("；", reasons.Distinct().Take(3));
@@ -1118,8 +1124,14 @@ internal sealed class InlineProof
                 }
                 if (outcome.Body is { } replaced)
                 {
-                    body = Adopt(replaced, program.Blocks[block].Statements[start].Address, $"construct+{outcome.Form}", method);
-                    done = true;
+                    void Accept()
+                    {
+                        body = Adopt(replaced, program.Blocks[block].Statements[start].Address, $"construct+{outcome.Form}", method);
+                        done = true;
+                    }
+                    var left = Left(replaced);
+                    if (left == 0) Accept();
+                    else if (partial is not { } fewest || left < fewest.Left) partial = (left, Accept);
                 }
                 return outcome;
             }

@@ -72,6 +72,17 @@ internal static partial class InlineRulesChecks
         check.True(Built(f, Caller(false, 8), false, Template(false), more: Another(7, false))?.Constructor.Method == f.Create, "两个构造函数都要靠改写才对得上：取被改写的字段少的");
         f.Node.Methods = [.. f.Node.Methods.Where(m => m != exact)];
 
+        // 参数少的构造函数也对得上，但会把引用不到的字段的写入留在外面：接着找写全了的那个。
+        var full = f.E.AddMethod(f.Node, ".ctor", Constructor, f.E.Void, ("kind", f.E.Int32), ("next", f.E.Int32));
+        (MethodRef, ManagedBody)[] Fuller(bool same) => [(Env.Ref(full), Body(Env.Ref(full), f.Set(1, f.This, f.Kind, x), f.Set(2, f.This, f.Next, same ? new ArgumentValue(1, f.E.Int32, 32) : nine), new ManagedReturn(3, null)))];
+        ManagedStatement[] fewer = [f.Set(1, f.This, f.Kind, x), new ManagedReturn(2, null)];
+        ManagedBody Hidden(bool pending) => Body(Env.Ref(f.Caller), f.Set(0x11, f.Made, f.Kind, x),
+            new ManagedStore(0x12, new FieldValue(f.Made, Env.Ref(f.Next), f.E.Int32, 32) { Pending = pending ? Denied(0x12) : null }, new ConstantValue(8, f.E.Int32, 32)), new ManagedReturn(0x13, f.Made));
+        check.True(Built(f, Hidden(true), false, fewer, more: Fuller(true))?.Constructor.Method == full && written!.Blocks[0].Statements.OfType<ManagedStore>().Count() == 0, "几个构造函数都对得上：取把引用不到的字段写全的那个");
+        check.True(Built(f, Hidden(false), false, fewer, more: Fuller(true))?.Constructor.Method == f.Create, "反例：剩下的是引用得到的字段，本来就可以写在外面，取先对得上的");
+        check.True(Built(f, Hidden(true), false, fewer, more: Fuller(false))?.Constructor.Method == f.Create && written!.Blocks[0].Statements.OfType<ManagedStore>().Count() == 1, "反例：写全了的那个对不上，取剩得最少的，剩下的写入留在外面");
+        f.Node.Methods = [.. f.Node.Methods.Where(m => m != full)];
+
         // 派生类的构造函数：基类构造写的初值被派生类盖掉。
         var leaf = f.E.AddType(f.E.App, "App", "Leaf", TypeAttributes.Public | TypeAttributes.Class, f.Type);
         var derived = f.E.AddMethod(leaf, ".ctor", Constructor, f.E.Void, ("x", f.E.Int32));
