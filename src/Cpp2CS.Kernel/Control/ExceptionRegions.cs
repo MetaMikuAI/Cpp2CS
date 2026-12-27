@@ -36,7 +36,7 @@ internal static class ExceptionRegions
             // 末尾判断次数的循环，入口就是循环头：绕过回边收进来的是整个循环体，里面不受保护的调用不能进 try。
             var straight = Reaching(throwing, entry, dominators, around: false).Where(b => !handler.Contains(b)).ToHashSet();
             if (tryBlocks.Any(b => !straight.Contains(b) && Exposed(function, b))) tryBlocks = straight;
-            if (tryBlocks.Any(b => Foreign(b, pad, tryBlocks))) tryBlocks = Between(throwing, handler, pad);
+            if (tryBlocks.Any(b => Foreign(b, pad, tryBlocks) || Exposed(function, b))) tryBlocks = Between(function, throwing, handler, pad);
             foreach (var block in handler)
                 foreach (var predecessor in block.Predecessors)
                     if (block != pad && !handler.Contains(predecessor))
@@ -98,7 +98,7 @@ internal static class ExceptionRegions
     /// 位于两个抛出块之间的块：从抛出块出发可达，又能到达抛出块；不经过这个 try 的处理体。
     /// 循环把发往其他处理体的块也带进两个抛出块之间；这些块不属于 try，去掉后在余下的块里重新求闭包，直到没有越界的块。
     /// </summary>
-    private static HashSet<Block> Between(IReadOnlyCollection<Block> throwing, IReadOnlySet<Block> handler, Block pad)
+    private static HashSet<Block> Between(MachineFunction function, IReadOnlyCollection<Block> throwing, IReadOnlySet<Block> handler, Block pad)
     {
         static HashSet<Block> Closure(IEnumerable<Block> from, Func<Block, IEnumerable<Block>> next, IReadOnlySet<Block> excluded)
         {
@@ -114,7 +114,7 @@ internal static class ExceptionRegions
         {
             var forward = Closure(throwing, b => b.Successors, excluded);
             forward.IntersectWith(Closure(throwing, b => b.Predecessors, excluded));
-            var foreign = forward.Where(b => !throwing.Contains(b) && Foreign(b, pad, forward)).ToArray();
+            var foreign = forward.Where(b => !throwing.Contains(b) && (Foreign(b, pad, forward) || Exposed(function, b))).ToArray();
             if (foreign.Length == 0) return forward;
             excluded.UnionWith(foreign);
         }
@@ -124,7 +124,7 @@ internal static class ExceptionRegions
     /// 块里有不受保护、又可能抛出的调用：没有挂处理块，操作本身可能抛出，原生的调用点表也没有排除。表里没有登记的位置，编译器认定不会抛。
     /// </summary>
     private static bool Exposed(MachineFunction function, Block block) => block.Handler is null
-        && block.Statements.OfType<Call>().Any(c => Idioms.FoldedCheckEdges.MayThrow(c) && !function.NeverUnwinds(c.NativeExceptionSite ?? c.Address));
+        && block.Statements.OfType<Call>().Any(c => (c.Op is null || c.Op.Kind is not (OpKind.Import or OpKind.ImportOutPair) && Idioms.FoldedCheckEdges.MayThrow(c) && Runtime.RuntimeOps.Effects(c.Op).MayThrow) && !function.NeverUnwinds(c.NativeExceptionSite ?? c.Address));
 
     /// <summary>入口支配的、能到达任一抛出块的块。around 为 false 时到入口为止，不再沿回到入口的边往回走。</summary>
     private static HashSet<Block> Reaching(IReadOnlyCollection<Block> throwing, Block entry, Dominators dominators, bool around)

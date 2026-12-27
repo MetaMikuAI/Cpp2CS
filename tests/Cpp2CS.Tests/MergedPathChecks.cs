@@ -307,6 +307,22 @@ internal static class MergedPathChecks
         check.True(Rotated(null).Try is [0x10, 0x20], "反例：循环体其余部分没有调用，整个循环仍在 try 里");
         check.True(Rotated(To(0x20, 0x7000) with { Op = new(OpKind.WriteBarrier, null) }).Try is [0x10, 0x20], "反例：其余部分的调用不会抛出，范围不变");
         check.True(Rotated(To(0x20, 0x7000), new ExceptionRegion(0x10, 0x14, 0x80)).Try is [0x10, 0x20], "反例：调用点表没有登记那次调用，编译器认定它不抛，范围不变");
+
+        // 两个抛出块共用一个处理块，之间夹着不受保护的调用：它的异常原生不接，不能因为位于两者之间就进 try。
+        ulong[] Around(params (ulong, Stmt[])[] graph)
+        {
+            var function = Graph(graph);
+            var landing = new Block(0x80) { IsLandingPad = true, Statements = [new Return(0x80)] };
+            function.Blocks.Add(landing);
+            foreach (var start in new ulong[] { 0x10, 0x30 }) MachineFunction.AttachHandler(function.Blocks.Single(b => b.Start == start), landing);
+            function.Renumber();
+            return Cpp2CS.Recovery.Control.ExceptionRegions.Build(function).TryGet(out var plan, out _) ? [.. plan.Regions.Single().Try.Select(b => b.Start).Order()] : [];
+        }
+        ulong[] Between(Call middle) => Around((0, [new Jump(0, 0x10)]), (0x10, [To(0x10, 0x5100), new Jump(0x18, 0x20)]), (0x20, [middle, new Jump(0x28, 0x30)]), (0x30, [To(0x30, 0x5200), new Jump(0x38, 0x40)]), (0x40, [new Return(0x40)]));
+        check.True(Between(To(0x20, 0x7000)) is [0x10, 0x30], "夹在两个受保护的调用之间、自己不受保护的调用不进 try");
+        check.True(Between(To(0x20, 0x7000) with { Op = new(OpKind.Import, "memset") }) is [0x10, 0x20, 0x30], "反例：夹在中间的是不会抛出的库函数，范围不变");
+        check.True(Around((0, [new Jump(0, 0x10)]), (0x10, [To(0x10, 0x5100), new Jump(0x18, 0x30)]), (0x30, [To(0x30, 0x5200), new Jump(0x38, 0x40)]), (0x40, [To(0x40, 0x7000), Either(0x48, 0x30, 0x50)]), (0x50, [new Return(0x50)]))
+            is [0x10, 0x30], "循环里受保护的调用之后，不受保护的调用不经回边进 try");
     }
 
     /// <summary>引擎：合流块是循环头时，它的 φ 互为来源。φ 同时取值，副本里的赋值有先后，拆开前后执行的结果要相同。</summary>
@@ -388,7 +404,8 @@ internal static class MergedPathChecks
         check.True(Built() is { Before: 0x30, After: 0x30, Guarded: [shared] }, "合流块是 try 的开头：取接收者的两次调用不进 try");
         check.True(Built(4) is { Splits: 1, Copies: 2, Before: 4, After: 4, Guarded: var opened } && !opened.Contains(before), "前驱自己不抛，但都受 try 里的抛出块支配：拆开，try 的入口不变，前面的调用不在里面");
         check.True(Built(0x10, 0x20) is { Splits: 1, Copies: 2, Before: 8, After: 8, Guarded: var both } && !both.Contains(before) && !both.Contains(opening), "两条路径各有自己的抛出块支配：同样拆开，入口不变");
-        check.True(Built(0x10) is { Splits: 1, Before: 8, After: 8 } && Built(0x20) is { Splits: 1, Before: 8, After: 8 }, "只有一条路径上另有抛出块：try 本来就从分支处开始，拆开后入口不变");
+        check.True(Built(0x10) is { Splits: 1, Copies: 2, Guarded: var upper } && upper.Contains(left) && !upper.Contains(right) && Built(0x20) is { Splits: 1, Copies: 2, Guarded: var lower } && lower.Contains(right) && !lower.Contains(left),
+            "只有一条路径上另有抛出块：照样拆开，另一条路径上不受保护的调用不进 try");
 
         // 第一处合流有一条入边来自跳转表，拆不了：不动它，接着拆后面的。
         var (first, second) = (new Variable(Storage.Gpr(5), 3), new Variable(Storage.Gpr(6), 3));
