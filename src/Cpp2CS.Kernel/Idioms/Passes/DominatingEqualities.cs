@@ -69,12 +69,12 @@ internal sealed class DominatingEqualities
         return tested.Width is > 0 and <= 64 && (constant.Value & ~Expr.Mask(tested.Width)) == 0 && Bits(tested) is { } bits ? (bits, constant.Value) : null;
     }
 
-    /// <summary>表达式是哪个变量的哪一段位。</summary>
+    /// <summary>表达式是哪个变量的哪一段位；从运算结果里取出来的追不到别的变量，就算它自己的。</summary>
     private Slice? Bits(Expr expr, int depth = 0) => (expr, depth) switch
     {
         (_, > 16) => null,
-        (Use { Width: > 0 and <= 64 } use, _) when use.Width <= use.Variable.Width => aliases.TryGetValue(use.Variable, out var alias)
-            ? Bits(alias, depth + 1) is { } bits && use.Width <= bits.Width ? bits with { Width = use.Width } : null : new(use.Variable, 0, use.Width),
+        (Use { Width: > 0 and <= 64 } use, _) when use.Width <= use.Variable.Width => aliases.TryGetValue(use.Variable, out var alias) && Bits(alias, depth + 1) is { } bits
+            ? use.Width <= bits.Width ? bits with { Width = use.Width } : null : new(use.Variable, 0, use.Width),
         (Extract { Low: >= 0, Width: > 0 and <= 64 } part, _) => Bits(part.Operand, depth + 1) is { } bits && part.Low + part.Width <= bits.Width ? new(bits.Variable, bits.Low + part.Low, part.Width) : null,
         (Ir.Convert { Kind: ConvKind.Truncate, Width: > 0 and <= 64 } narrow, _) => Bits(narrow.Operand, depth + 1) is { } bits && narrow.Width <= bits.Width ? bits with { Width = narrow.Width } : null,
         _ => null,

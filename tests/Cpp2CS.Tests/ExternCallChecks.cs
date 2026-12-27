@@ -890,6 +890,21 @@ internal static class ExternCallChecks
         check.True(Folds(2, _ => Expr.C(0, 8), Less, joined: true) && !Folds(3, _ => Expr.C(0, 8), Less, joined: true), "守卫正例：合流处观察标志时，由已知的寄存器算出的写回同样算写 1");
         check.True(!Folds(3, _ => Expr.C(0, 8), Less) && !Folds(2, _ => Expr.C(0, 8), Less, dominated: false), "守卫反例：写回的值算出来不是 1，或寄存器的值未知");
 
+        // 变量由运算结果截断而来（取余之后判零，零又当作别处的比较值）：追不到别的变量，事实记在它自己上。
+        {
+            var entry = new Block(0x100) { End = 0x110 };
+            var head = new Block(0x110) { End = 0x120 };
+            var other = new Block(0x120) { End = 0x130 };
+            var (v, dividend) = (new Variable(Storage.Gpr(2), 1), new Variable(Storage.Gpr(0), 1));
+            entry.Statements.Add(new Define(0x100, v, new Ir.Convert(ConvKind.Truncate, new Binary(BinOp.SRem, new Use(dividend, 64), Expr.C(3, 64), 64), 32)));
+            entry.Statements.Add(new Branch(0x108, new Compare(Cond.Ne, new Use(v, 32), Expr.C(0, 32)), other.Start, head.Start));
+            head.Statements.Add(new Return(0x110));
+            other.Statements.Add(new Return(0x120));
+            var eq = DominatingEqualities.TryCreate(MakeGraph([entry, head, other], (entry, other), (entry, head)))!;
+            check.True(eq.TryConstant(new Use(v, 32), head, out var zero) && zero == 0, "查询正例：运算结果截断得到的变量等于 0");
+            check.True(!eq.TryConstant(new Use(v, 32), other, out _) && !eq.TryConstant(new Use(dividend, 32), head, out _), "查询反例：另一侧，以及被除数本身");
+        }
+
         // 3. 反例：目的块有两个前驱；使用点不被目的块支配；同分支两出口相同。
         {
             var entry = new Block(0x100) { End = 0x110 };
