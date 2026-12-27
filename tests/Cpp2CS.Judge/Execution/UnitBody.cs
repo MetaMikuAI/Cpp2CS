@@ -157,11 +157,11 @@ internal sealed class UnitJudge(NativeMachine machine, WorldIndex index)
         return new(machine, other);
     }
 
-    /// <summary>同一台机器，把另一个方法也登记在这个方法的入口上，与链接器把相同的机器码折叠在一起一样。</summary>
-    public UnitJudge Folded(MethodRef method, MethodRef other)
+    /// <summary>同一台机器，把另一个方法也登记在这个方法的入口上，与链接器把相同的机器码折叠在一起一样。first 时排在它前面。</summary>
+    public UnitJudge Folded(MethodRef method, MethodRef other, bool first = false)
     {
         var folded = new WorldIndex(index.Facts, index.Types);
-        folded.Fold(index.CodeAddress(method), other);
+        folded.Fold(index.CodeAddress(method), other, first);
         return new(machine, folded);
     }
 

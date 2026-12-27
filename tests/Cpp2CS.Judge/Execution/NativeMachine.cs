@@ -583,9 +583,12 @@ internal sealed partial class NativeMachine : IDisposable
             side.Write(box + RuntimeLayout.ObjectHeaderSize, data);
             arguments[0] = box;
         }
-        if (callee.Method is { Name: ".ctor", Parameters.Count: 0 } && Side.InExceptionRegion(arguments[0])) { Back(); return; }
+        // 异常对象的无参构造不记事件，也不占调用序号（与 CIL 侧的约定相同）。
+        if (arguments.Length > 0 && Side.InExceptionRegion(arguments[0]) && (callee.Method is { Name: ".ctor", Parameters.Count: 0 } || FoldedConstruction())) { Back(); return; }
+        // 入口上折叠着几个异常的构造函数时，挑中的可能是带参数的那个。CIL 这一次不期望调用这个入口，对象的类型在它上面又有无参构造，就是那一个。
+        bool FoldedConstruction() => identified is null && (expected is null || world.Index.CodeAddress(expected) != address)
+            && side.TypeOf(arguments[0]) is DefinitionRef type && world.Index.MethodsAt(address).Any(m => m.Method is { Name: ".ctor", IsStatic: false, Parameters.Count: 0 } && m.Method.Owner == type.Definition);
         _ = side.NextCall();
-        // 异常对象的无参构造不记事件（与 CIL 侧的约定相同）
         MethodRef? instance = null;
         if (Side.IsGenericInstance(callee))
         {

@@ -173,7 +173,7 @@ internal sealed class WorldIndex
     }
 
     /// <summary>单元用：再登记一个方法在这个入口上，与链接器把相同的机器码折叠在一起一样。</summary>
-    internal void Fold(ulong address, MethodRef method) => byAddress[address] = [.. MethodsAt(address), method];
+    internal void Fold(ulong address, MethodRef method, bool first) => byAddress[address] = first ? [method, .. MethodsAt(address)] : [.. MethodsAt(address), method];
 
     /// <summary>地址上的方法（ICF 合并的全部所有者，或伪入口对应的方法）。</summary>
     public IReadOnlyList<MethodRef> MethodsAt(ulong address) =>

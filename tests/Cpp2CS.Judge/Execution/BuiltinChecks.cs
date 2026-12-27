@@ -40,6 +40,7 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         DelegateConstruction();
         BarrierBeforeUse();
         FoldedIntrinsic();
+        FoldedException();
         FoldedForwarder();
         ForwardingChain();
         UnreadReference();
@@ -761,6 +762,24 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         Wrong(Body(2), "屏障挪到写入之后");
         Wrong(Body(3), "屏障挪到构造之后");
         Wrong(Body(4), "没有屏障");
+    }
+
+    /// <summary>异常的无参构造不记事件。它的入口上还折叠着别的异常带参数的构造函数、又排在前面时，照样认得出是哪一个。</summary>
+    private void FoldedException()
+    {
+        if (Find("System.Reflection.MemberInfo", "get_MetadataToken") is not { } tested || Find("System.InvalidOperationException", ".ctor", m => m.Parameters.Count == 0) is not { } plain
+            || Find("System.ArgumentException", ".ctor", m => m.Parameters.Count == 1) is not { } other || Find("System.InvalidCastException", ".ctor", m => m.Parameters.Count == 0) is not { } another) return;
+        UnitBody Body(MethodRef constructor) => new(tested, (b, il) =>
+        {
+            il.Emit(OpCodes.Newobj, b.Method(constructor));
+            il.Emit(OpCodes.Throw);
+        });
+        Right(Body(plain), "抛出无参构造的异常");
+        var folded = judge.Folded(plain, other, first: true);
+        var right = folded.Run(Body(plain));
+        checks.True(right.Verdict == ExecutionVerdict.Verified, $"入口上还有别的异常带参数的构造函数，应当一致：{right.Verdict.Label()} {right.Matches}/{right.TotalCases} {right.Detail}");
+        var wrong = folded.Run(Body(another));
+        checks.True(wrong.Verdict == ExecutionVerdict.Mismatch, $"抛出的是另一种异常，应当不一致：{wrong.Verdict.Label()} {wrong.Matches}/{wrong.TotalCases} {wrong.Detail}");
     }
 
     /// <summary>
