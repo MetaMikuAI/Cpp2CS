@@ -35,7 +35,7 @@ internal static class ExceptionRegions
             var tryBlocks = Reaching(throwing, entry, dominators, around: true).Where(b => !handler.Contains(b)).ToHashSet();
             // 末尾判断次数的循环，入口就是循环头：绕过回边收进来的是整个循环体，里面不受保护的调用不能进 try。
             var straight = Reaching(throwing, entry, dominators, around: false).Where(b => !handler.Contains(b)).ToHashSet();
-            if (tryBlocks.Any(b => !straight.Contains(b) && Exposed(function, b))) tryBlocks = straight;
+            if (tryBlocks.Any(b => !straight.Contains(b) && Exposed(function, b, listed: false))) tryBlocks = straight;
             if (tryBlocks.Any(b => Foreign(b, pad, tryBlocks) || Exposed(function, b))) tryBlocks = Between(function, throwing, handler, pad);
             foreach (var block in handler)
                 foreach (var predecessor in block.Predecessors)
@@ -70,7 +70,6 @@ internal static class ExceptionRegions
     /// 内层 try 位于外层 try 中时，内层的处理块也要整体在外层 try 中。处理块是落地块支配的块，末尾常有只跳回循环头的块：
     /// 它们到不了外层的抛出点，不在外层的 try 里。这些块的异常不发往别处，并入外层 try 不改变语义。
     /// 里面有不受保护又可能抛出的调用时不并：它的异常会被外层错误地接住，两个区域交叉，留洞。
-    /// 按状态登记保护的平台上说不准：catch 里类型不符、继续往外抛的那次抛出也没有登记，仍照旧并入。
     /// </summary>
     private static void EncloseInner(MachineFunction function, List<ExceptionRegionPlan> regions, IReadOnlyDictionary<Block, int> index)
     {
@@ -83,7 +82,7 @@ internal static class ExceptionRegions
                     var outer = regions[i];
                     if (ReferenceEquals(inner, outer) || !inner.Try.All(outer.Try.Contains)) continue;
                     var missing = inner.Handler.Where(b => !outer.Try.Contains(b)).ToArray();
-                    if (missing.Length == 0 || missing.Any(b => outer.Handler.Contains(b) || b.Handler is { } pad && pad != outer.Pad || function.ProtectionByState is null && Exposed(function, b))) continue;
+                    if (missing.Length == 0 || missing.Any(b => outer.Handler.Contains(b) || b.Handler is { } pad && pad != outer.Pad || Exposed(function, b))) continue;
                     regions[i] = outer with { Try = outer.Try.Concat(missing).OrderBy(b => index[b]).ToArray() };
                     changed = true;
                 }
@@ -122,8 +121,9 @@ internal static class ExceptionRegions
 
     /// <summary>
     /// 块里有不受保护、又可能抛出的调用：没有挂处理块，操作本身可能抛出，原生的调用点表也没有排除。表里没有登记的位置，编译器认定不会抛。
+    /// 按状态登记保护的平台没有这张表，说不准：catch 里继续往外抛的那次抛出、编译器知道不会抛出的调用都没有登记，listed 时一律不算。
     /// </summary>
-    private static bool Exposed(MachineFunction function, Block block) => block.Handler is null
+    private static bool Exposed(MachineFunction function, Block block, bool listed = true) => block.Handler is null && !(listed && function.ProtectionByState is not null)
         && block.Statements.OfType<Call>().Any(c => (c.Op is null || c.Op.Kind is not (OpKind.Import or OpKind.ImportOutPair) && Idioms.FoldedCheckEdges.MayThrow(c) && Runtime.RuntimeOps.Effects(c.Op).MayThrow) && !function.NeverUnwinds(c.NativeExceptionSite ?? c.Address));
 
     /// <summary>入口支配的、能到达任一抛出块的块。around 为 false 时到入口为止，不再沿回到入口的边往回走。</summary>

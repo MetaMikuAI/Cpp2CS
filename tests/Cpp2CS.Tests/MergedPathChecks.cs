@@ -309,12 +309,14 @@ internal static class MergedPathChecks
         check.True(Rotated(To(0x20, 0x7000), new ExceptionRegion(0x10, 0x14, 0x80)).Try is [0x10, 0x20], "反例：调用点表没有登记那次调用，编译器认定它不抛，范围不变");
 
         // 两个抛出块共用一个处理块，之间夹着不受保护的调用：它的异常原生不接，不能因为位于两者之间就进 try。
+        var byState = false;
         ulong[] Around(params (ulong, Stmt[])[] graph)
         {
             var function = Graph(graph);
             var landing = new Block(0x80) { IsLandingPad = true, Statements = [new Return(0x80)] };
             function.Blocks.Add(landing);
             foreach (var start in new ulong[] { 0x10, 0x30 }) MachineFunction.AttachHandler(function.Blocks.Single(b => b.Start == start), landing);
+            if (byState) function.ProtectionByState = (site, _) => site is < 0x20 or >= 0x30;
             function.Renumber();
             return Cpp2CS.Recovery.Control.ExceptionRegions.Build(function).TryGet(out var plan, out _) ? [.. plan.Regions.Single().Try.Select(b => b.Start).Order()] : [];
         }
@@ -323,6 +325,8 @@ internal static class MergedPathChecks
         check.True(Between(To(0x20, 0x7000) with { Op = new(OpKind.Import, "memset") }) is [0x10, 0x20, 0x30], "反例：夹在中间的是不会抛出的库函数，范围不变");
         check.True(Around((0, [new Jump(0, 0x10)]), (0x10, [To(0x10, 0x5100), new Jump(0x18, 0x30)]), (0x30, [To(0x30, 0x5200), new Jump(0x38, 0x40)]), (0x40, [To(0x40, 0x7000), Either(0x48, 0x30, 0x50)]), (0x50, [new Return(0x50)]))
             is [0x10, 0x30], "循环里受保护的调用之后，不受保护的调用不经回边进 try");
+        byState = true;
+        check.True(Between(To(0x20, 0x7000)) is [0x10, 0x20, 0x30], "反例：按状态登记保护的平台，编译器知道不会抛出的调用也没有登记，范围不变");
     }
 
     /// <summary>引擎：合流块是循环头时，它的 φ 互为来源。φ 同时取值，副本里的赋值有先后，拆开前后执行的结果要相同。</summary>
