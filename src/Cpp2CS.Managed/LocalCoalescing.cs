@@ -220,9 +220,16 @@ internal static class LocalCoalescing
         && (ReferenceEquals(invocation.Receiver, value) || invocation.Arguments.Zip(method.Method.Parameters).Any(p => ReferenceEquals(p.First, value) && method.Concrete(p.Second.Type) is ByRefRef))
         && !(ManagedTypes.HoldsReference(local.Type) ? method.Concrete(method.Method.ReturnType) is var type && (type is ByRefRef || ManagedTypes.IsNativePointer(type)) : ManagedTypes.Retains(method));
 
-    /// <summary>调用经地址读写的局部。</summary>
-    private static IEnumerable<Variable> Clobbered(ManagedStatement statement) =>
-        ManagedValues.Of(statement).Where(v => CallAddressed(statement, v)).Select(v => ((LocalValue)((AddressValue)v).Target).Variable);
+    /// <summary>不是整个赋值、内容却变了的局部：调用经地址读写的，与直接写它的字段的。</summary>
+    private static IEnumerable<Variable> Clobbered(ManagedStatement statement)
+    {
+        if (statement is ManagedStore { Target: var target })
+        {
+            while (target is FieldValue field && !ManagedTypes.IsReferenceType(field.Receiver.Type) && field.Receiver.Type is not (ByRefRef or PointerRef)) target = field.Receiver;
+            if (target is LocalValue written) return [written.Variable];
+        }
+        return ManagedValues.Of(statement).Where(v => CallAddressed(statement, v)).Select(v => ((LocalValue)((AddressValue)v).Target).Variable);
+    }
 
     private static IEnumerable<LocalValue> Definitions(ManagedStatement statement) => statement switch
     {
