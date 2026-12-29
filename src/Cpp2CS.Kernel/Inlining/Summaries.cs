@@ -95,11 +95,14 @@ internal sealed class TemplateSummaries(ManagedTypes types, InlineEvidence evide
 
     private readonly Dictionary<MethodRef, bool> onlyBuilds = [];
 
-    /// <summary>构造函数只写正在构造的对象：没有事件，也没有别的对外可见的写入。按引用传给它的内容还是原来的。</summary>
+    /// <summary>
+    /// 值类型的构造函数只写正在构造的值：没有事件，也没有别的对外可见的写入。按引用传给它的内容还是原来的。
+    /// 类的构造函数这里没有给它对象，写第一个字段就按空引用抛出，后面写了什么看不到，不作判断。
+    /// </summary>
     public bool OnlyBuilds(Program constructor)
     {
         if (onlyBuilds.TryGetValue(constructor.Method, out var known)) return known;
-        return onlyBuilds[constructor.Method] = Quiet(constructor, true);
+        return onlyBuilds[constructor.Method] = constructor.Method.Method.Owner.IsValueType && Quiet(constructor, true);
     }
 
     private bool Quiet(Program program, bool construct) => program.Body.Regions.Count == 0 && Execute(program, construct) is { } run
