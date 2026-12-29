@@ -76,6 +76,13 @@ internal static class ConditionalDefinitionChecks
         check.True(TypeConditions.Evaluate(Bound(NativeBindingKind.Reference, types.Object), types) == true && TypeConditions.Evaluate(Bound(NativeBindingKind.Scalar, types.Int32), types) == false
             && TypeConditions.Evaluate(Bound(NativeBindingKind.Aggregate, f.HolderStruct), types) == true && TypeConditions.Evaluate(Bound(NativeBindingKind.Shared, types.Object), types) is null, "形参绑定了原生布局时按布局判断，完全共享的入口未知");
 
+        // 两种条件在每一类实参上的值：可空值类型、枚举、两种结构体。
+        TypeDef Value(string name, TypeRef? underlying) { var type = new TypeDef { Index = 0, Assembly = "mscorlib.dll", Namespace = "System", Name = name, Token = 0, Attributes = 0, IsValueType = true, IsEnum = underlying is not null }; if (underlying is not null) type.Fields = [new() { Index = 0, Owner = type, Name = "value__", Token = 0, Attributes = 0, Type = underlying, Offset = 0 }]; return type; }
+        (TypeRef Type, bool Refers, bool Null)[] kinds = [(types.String, true, true), (new ArrayRef(types.Int32, 1), true, true), (types.Int32, false, false), (f.Target, false, false), (f.HolderStruct, true, false),
+            (new DefinitionRef(Value("DayOfWeek", types.Int32), []), false, false), (new DefinitionRef(Value("Nullable", null), [types.Int32]), false, true)];
+        foreach (var (type, refers, isNull) in kinds)
+            check.True(TypeConditions.Evaluate(TypeConditionKind.ContainsReferences, type, types) == refers && TypeConditions.Evaluate(TypeConditionKind.NullDefault, type, types) == isNull, $"{type}：是否含引用、默认值装箱后是否为空");
+
         var merged = Of(Shared, Plain);
         var checker = new BodyEmitter(skeleton, types);
         ManagedBody Take(ManagedBody body, TypeRef t) => TypeConditions.Specialize(ManagedTypeMap.Instantiate(body, new(method, [], [t]), types), types);

@@ -9,15 +9,15 @@ namespace Cpp2CS.Pipeline;
 /// <summary>
 /// 泛型定义只写一份方法体，取自一个原生实例；别的实例的原生代码里，按类型实参分开的写法已经折叠成另一支，写出的定义就少了那一支。
 /// 这里拿定义按别的实例的实参代入，与那个实例自己的恢复体比：写出相同的指令，或内联证明的引擎证得整体相符。
-/// 证不出时用两份见证合成带类型条件的定义体，合成之后仍要对每个看过的实例成立，做不到就保持单见证。证不出不等于不符，对不对由对照器按实例判。
+/// 证不出时用两份见证合成带类型条件的定义体，合成之后要对条件另一边登记的每个实例成立，做不到就保持单见证。证不出不等于不符，对不对由对照器按实例判。
 /// </summary>
-/// <param name="instances">定义登记的全部实例；只看其中的代表。</param>
+/// <param name="instances">定义登记的全部实例；平时只看其中的代表，合成时条件另一边的都看。</param>
 /// <param name="recover">恢复一个实例，整理成写出用的源码形态；open 为真时仍以类型形参表示。没有完整方法体时为 null。</param>
 /// <param name="agrees">引擎证得实例的两份方法体整体相符；没有时只比写出的指令。</param>
 internal sealed class ConditionalDefinitions(ManagedTypes types, Func<MethodDef, IReadOnlyList<NativeMethodEntry>> instances, Func<NativeMethodEntry, bool, ManagedBody?> recover,
     Func<NativeMethodEntry, ManagedBody, ManagedBody, bool>? agrees = null)
 {
-    /// <summary>每个定义最多看几个实例；每一类实参先各取一个，其余的不看。</summary>
+    /// <summary>每个定义最多看几个实例；每一类实参先各取一个，类别比上限多时有的类别看不到。</summary>
     private const int MaxInstances = 6;
 
     private readonly Dictionary<MethodDef, NativeMethodEntry[]> representatives = [];
