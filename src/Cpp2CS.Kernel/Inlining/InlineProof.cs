@@ -373,11 +373,14 @@ internal sealed class InlineProof
         return Agrees(Program.Compile(new ManagedBody(method, [new ManagedBlock(0, [direct, new ManagedReturn(0, result)])]), types), template);
     }
 
-    /// <summary>同一个方法实例的两份方法体整体相符：实参同名，联合执行的每条路径上事件、存储、返回与抛出都相同。含异常区域或环的比不了，不算相符。</summary>
+    /// <summary>
+    /// 同一个方法实例的两份方法体整体相符：实参同名，联合执行的每条路径上事件、存储、返回与抛出都相同。含异常区域或环的比不了，不算相符。
+    /// 两份的类型实参都已代入，事件的方法与类型按完全相同比较：共用机器码的实例只是原生代码相同，新建的 int[] 与 object[]、类型实参不同的调用行为不同。
+    /// </summary>
     internal bool Agrees(ManagedBody left, ManagedBody right) => left.Regions.Count + right.Regions.Count == 0 && Acyclic(left) && Acyclic(right)
-        && Agrees(Program.Compile(left, types), Program.Compile(right, types));
+        && Agrees(Program.Compile(left, types), Program.Compile(right, types), exact: true);
 
-    private bool Agrees(Program left, Program right)
+    private bool Agrees(Program left, Program right, bool exact = false)
     {
         var method = left.Method;
         var terms = new TermTable(types);
@@ -396,7 +399,7 @@ internal sealed class InlineProof
         {
             A = Start(left), B = Start(right), Phi = receiver is null ? [] : [terms.Not(terms.Compare(Cond.Eq, receiver, terms.Zero64))],
         };
-        var outcomes = new Joint(interpreter, Template, JointMode.Validation).Run(path, true);
+        var outcomes = new Joint(interpreter, Template, JointMode.Validation) { Exact = exact }.Run(path, true);
         spent += meter.Used;
         return outcomes.Count > 0 && outcomes.All(o => o.Success);
     }
