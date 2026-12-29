@@ -562,13 +562,17 @@ internal sealed class EntryFacts
                     if (nonNull) AddNonNull(facts, variable);
                     // 构造函数写过的字段：内联之后紧接着的代码知道里面是什么。
                     if (a.Value is NewObjectValue { Transparent: true } made && created is not null && ManagedTypes.IsReferenceType(a.Target.Type))
+                    {
+                        // 按值传进去的是调用之前的内容；同一个局部又按引用传给它、可能被它改写时，现在的已经不是那一份。
+                        var lent = onlyBuilds?.Invoke(made.Constructor) == true ? [] : made.Arguments.OfType<AddressValue>().Select(l => (ManagedValue?)RootLocal(l.Target) ?? RootArg(l.Target)).OfType<ManagedValue>().ToArray();
                         foreach (var post in created(made))
                         {
                             if (post.Parameter >= 0) continue;
                             var field = new FieldValue(a.Target, post.Field, post.Type, post.Width);
                             if ((post.Constant is { } bits ? new ConstantValue(bits, post.Type, post.Width) : post.Argument is { } i && made.Arguments[i].Width == post.Width ? made.Arguments[i] : null) is { } content
-                                && Evaluable(content) && !Mentions(content, variable) && !MemoryReads(content).Any() && Settled(content, facts)) facts.Known[field] = content;
+                                && Evaluable(content) && !Mentions(content, variable) && !MemoryReads(content).Any() && Settled(content, facts) && !ManagedValues.Walk(content).Any(lent.Contains)) facts.Known[field] = content;
                         }
+                    }
                     break;
                 }
             case ManagedStore s:
