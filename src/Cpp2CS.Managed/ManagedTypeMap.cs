@@ -76,7 +76,7 @@ public static class ManagedTypeMap
             UnboxAddressValue v => new UnboxAddressValue(Value(v.Operand), map(v.Target)),
             UnboxValue v => new UnboxValue(Value(v.Operand), map(v.Target), W(v.Type, map(v.Target), v.Width)),
             IsInstValue v => new IsInstValue(Held(v.Operand, boxed), map(v.Target), v.BoxedType is { } kept ? map(kept) : null),
-            CheckedCastValue v => v with { Operand = Value(v.Operand), Target = map(v.Target) },
+            CheckedCastValue v => v with { Operand = Held(v.Operand, boxed), Target = map(v.Target) },
             ArrayLengthValue v => v with { Array = Value(v.Array), Type = map(v.Type) },
             StringLengthValue v => v with { String = Value(v.String), Type = map(v.Type) },
             ArrayElementValue v => v with { Array = Value(v.Array), Index = Value(v.Index), Type = map(v.Type), Width = W(v.Type, map(v.Type), v.Width) },
@@ -98,14 +98,14 @@ public static class ManagedTypeMap
             UnaryValue v => v with { Operand = Value(v.Operand), Type = map(v.Type) },
             ConversionValue v => v with { Operand = Value(v.Operand), Type = map(v.Type) },
             ComparisonValue v => v with { Left = Compared(v.Left, v), Right = Compared(v.Right, v), Type = map(v.Type) },
-            ChoiceValue v => v with { Condition = Value(v.Condition), True = Value(v.True), False = Value(v.False), Type = map(v.Type) },
+            ChoiceValue v => v with { Condition = Value(v.Condition), True = Held(v.True, map(v.Type)), False = Held(v.False, map(v.Type)), Type = map(v.Type) },
             BooleanValue v => v with { Left = Value(v.Left), Right = Value(v.Right), Type = map(v.Type) },
             NegatedValue v => v with { Operand = Value(v.Operand), Type = map(v.Type) },
             HoleValue v => v with { Type = map(v.Type) },
             AsyncResultValue v => v with { Value = v.Value is { } result ? Value(result) : null, Type = map(v.Type) },
             _ => throw new NotSupportedException(value.ToString()),
         };
-        ManagedEdge Edge(ManagedEdge e) => e with { Copies = e.Copies.Select(c => new ManagedCopy(Local(c.Target), Value(c.Value))).ToArray() };
+        ManagedEdge Edge(ManagedEdge e) => e with { Copies = e.Copies.Select(c => new ManagedCopy(Local(c.Target), Held(c.Value, map(c.Target.Type)))).ToArray() };
         ManagedStatement Statement(ManagedStatement statement) => statement switch
         {
             ManagedAssignment a => a with { Target = Local(a.Target), Value = Held(a.Value, map(a.Target.Type)) },
