@@ -52,7 +52,8 @@ internal sealed class ConditionalDefinitions(ManagedTypes types, Func<MethodDef,
             var (method, others) = (result.Method.Method, Others(result.Method.Method, result.Entry));
             var merged = Of(result.Body!, emitter);
             if (merged is not null) recovered[method] = result with { Body = merged };
-            Results[merged ?? result.Body!] = others.Select(e => (e, Holds(result.Body!, e, emitter) ? "same" : merged is not null && Holds(merged, e, emitter) ? "merged" : "unproved")).ToArray();
+            // 结果说的是写出的那一份：换过写法之后，原来相符的也要重新算。
+            Results[merged ?? result.Body!] = others.Select(e => (e, !Holds(merged ?? result.Body!, e, emitter) ? "unproved" : merged is null || Holds(result.Body!, e, emitter) ? "same" : "merged")).ToArray();
         }
         return fresh.Any(r => recovered.TryGetValue(r.Method.Method, out var now) && !ReferenceEquals(now.Body, r.Body));
     }
