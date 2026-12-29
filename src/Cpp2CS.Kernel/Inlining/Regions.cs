@@ -2016,7 +2016,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             for (var turn = 0; ; turn++)
             {
                 var result = Compare(expand, loops, out whole);
-                if (loops is not { Changed: true } || turn == MaxTurns) return result;
+                if (loops is not { Changed: true }) return result;
+                if (turn == MaxTurns) return result ?? "环里局部的对应一直分不定";
                 loops.Changed = false;
             }
         }
