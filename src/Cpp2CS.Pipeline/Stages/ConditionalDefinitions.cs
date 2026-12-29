@@ -110,13 +110,14 @@ internal sealed class ConditionalDefinitions(ManagedTypes types, Func<MethodDef,
         };
     }
 
-    /// <summary>值类型的实例自己的代码里，这几次调用也都在同样的位置上，没有先复制。</summary>
+    /// <summary>值类型的实例自己的代码里，这几次调用也都在同样的位置上，没有先复制。同一个方法、同一个字段可以调用几次，次数也要一样：有一次是先复制再调用的，就不能一起换。</summary>
     private bool Confirmed(ManagedBody placed, ManagedBody definition, NativeMethodEntry[] seen)
     {
-        static HashSet<(MethodRef, FieldRef?)> Calls(ManagedBody body) => [.. body.Blocks.SelectMany(b => b.Statements).OfType<ManagedCall>().Where(c => c.Invocation.Receiver is AddressValue { Target: FieldValue or ArrayElementValue })
-            .Select(c => (c.Invocation.Method, ((c.Invocation.Receiver as AddressValue)!.Target as FieldValue)?.Field))];
-        var checks = seen.Select(e => (Added: Calls(Specialized(placed, e)).Except(Calls(Specialized(definition, e))).ToArray(), Own: recover(e, false))).Where(c => c.Added.Length > 0 && c.Added.All(a => a.Item1.Method.Owner.IsValueType) && c.Own is not null).ToArray();
-        return checks.Length > 0 && checks.All(c => c.Added.All(Calls(c.Own!).Contains));
+        static Dictionary<(MethodRef Method, FieldRef?), int> Calls(ManagedBody body) => body.Blocks.SelectMany(b => b.Statements).OfType<ManagedCall>().Where(c => c.Invocation.Receiver is AddressValue { Target: FieldValue or ArrayElementValue })
+            .GroupBy(c => (c.Invocation.Method, ((c.Invocation.Receiver as AddressValue)!.Target as FieldValue)?.Field)).ToDictionary(g => g.Key, g => g.Count());
+        var checks = seen.Select(e => (Before: Calls(Specialized(definition, e)), After: Calls(Specialized(placed, e)), Own: recover(e, false)))
+            .Select(c => (Added: c.After.Where(a => a.Value != c.Before.GetValueOrDefault(a.Key)).ToArray(), c.Own)).Where(c => c.Added.Length > 0 && c.Added.All(a => a.Key.Method.Method.Owner.IsValueType) && c.Own is not null).ToArray();
+        return checks.Length > 0 && checks.All(c => Calls(c.Own!) is var own && c.Added.All(a => own.GetValueOrDefault(a.Key) == a.Value));
     }
 
     /// <summary>T 的值没有放在要见证的具体类型的位置：那样写不合法，说明这一处的类型本来就是 T。</summary>
