@@ -112,10 +112,15 @@ internal static class ConditionalDefinitionChecks
         ManagedBody Third(TypeRef t) => Body(t, (0x100, [Write(0x104, 1), Return(0x10c)]));
         check.True(Of(Shared, Plain, own: t => t.Equals(f.Target) ? Third(t) : Refers(t) ? Shared(t) : Plain(t)) is null, "反例：条件的另一边有两种写法");
         check.True(Of(Shared, Shared) is null, "反例：两份没有差别");
-        // 登记的实例比看的上限多：六类基元占满了名额，两种结构体都没有看到。
+        // 登记的实例比看的上限多：最后一种基元没有看到，它走的是原来那一支。
+        TypeRef[] plenty = [types.Object, types.Boolean, types.Byte, types.Char, types.Double, types.Int16, types.Int32, types.Int64, types.SByte, types.Single];
+        check.True(Of(Shared, Plain, plenty, own: t => ManagedTypes.IsReferenceType(t) || t.Equals(types.Single) ? Shared(t) : Plain(t)) is null && Of(Shared, Plain, plenty) is not null, "反例：没看过的基元走的是原来那一支，合成的条件会把它换掉");
+        // 六类基元占不满名额：引用与两种结构体各看一个。
         TypeRef[] many = [types.Object, types.Boolean, types.Byte, types.Int16, types.Int32, types.Int64, types.Single, f.Target, f.HolderStruct];
-        check.True(Of(Shared, Plain, many, own: t => ManagedTypes.IsReferenceType(t) || t.Equals(f.Target) || t.Equals(f.HolderStruct) ? Shared(t) : Plain(t)) is null, "反例：没看过的结构体走的是原来那一支，合成的条件会把它换掉");
-        check.True(Asks(Of(Shared, Plain, many, own: ByNull), nullDefault: true), "两种条件由没看过的实例分开时，条件要对它也成立");
+        check.True(Of(Shared, Plain, many, own: t => ManagedTypes.IsReferenceType(t) || t.Equals(f.Target) || t.Equals(f.HolderStruct) ? Shared(t) : Plain(t)) is null, "反例：结构体走的是原来那一支，合成的条件会把它换掉");
+        check.True(Asks(Of(Shared, Plain, many, own: ByNull), nullDefault: true), "两种条件由含引用的结构体分开时，条件要对它也成立");
+        var chosen = InstanceKinds.Representatives(many.Select((t, i) => new NativeMethodEntry(new(method, [], [t]), (ulong)(0x1000 + i))), types, 6).Select(e => e.Instance.MethodArguments[0]).ToArray();
+        check.True(chosen.Length == 6 && new[] { types.Object, f.Target, f.HolderStruct }.All(chosen.Contains), "代表先保证引用与两种结构体各有一个，不会被基元占满");
         check.True(Of(Shared, Plain, agrees: (entry, own, body) => entry.Instance.MethodArguments[0].Equals(types.Int32) || entry.Instance.MethodArguments[0].Equals(f.Target)) is null, "反例：写出的指令不同，引擎证得相符，不合成");
         check.True(Of(Shared, Plain, agrees: (_, _, _) => false) is not null, "引擎证不出时仍按写出的指令比");
 
