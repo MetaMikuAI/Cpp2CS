@@ -105,6 +105,10 @@ internal static class ConditionalDefinitionChecks
         ManagedBody Third(TypeRef t) => Body(t, (0x100, [Write(0x104, 1), Return(0x10c)]));
         check.True(Of(Shared, Plain, own: t => t.Equals(f.Target) ? Third(t) : Refers(t) ? Shared(t) : Plain(t)) is null, "反例：条件的另一边有两种写法");
         check.True(Of(Shared, Shared) is null, "反例：两份没有差别");
+        // 登记的实例比看的上限多：六类基元占满了名额，两种结构体都没有看到。
+        TypeRef[] many = [types.Object, types.Boolean, types.Byte, types.Int16, types.Int32, types.Int64, types.Single, f.Target, f.HolderStruct];
+        check.True(Of(Shared, Plain, many, own: t => ManagedTypes.IsReferenceType(t) || t.Equals(f.Target) || t.Equals(f.HolderStruct) ? Shared(t) : Plain(t)) is null, "反例：没看过的结构体走的是原来那一支，合成的条件会把它换掉");
+        check.True(Asks(Of(Shared, Plain, many, own: ByNull), nullDefault: true), "两种条件由没看过的实例分开时，条件要对它也成立");
         check.True(Of(Shared, Plain, agrees: (entry, own, body) => entry.Instance.MethodArguments[0].Equals(types.Int32) || entry.Instance.MethodArguments[0].Equals(f.Target)) is null, "反例：写出的指令不同，引擎证得相符，不合成");
         check.True(Of(Shared, Plain, agrees: (_, _, _) => false) is not null, "引擎证不出时仍按写出的指令比");
 
@@ -113,7 +117,21 @@ internal static class ConditionalDefinitionChecks
         ManagedBody Resets(TypeRef t, TypeRef native, bool clears) => Body(t, (0x100, [new ManagedStore(0x100, new ArrayElementValue(new ArgumentValue(1, new ArrayRef(t, 1), 64), Number(0), t, types.ValueWidth(t)), new ConstantValue(0, native, ReferenceEquals(t, u) ? 64 : types.ValueWidth(t))),
             .. clears ? [Clear(0x104, t)] : Array.Empty<ManagedStatement>(), Return(0x108)]));
         check.True(Of(t => Resets(t, Native(t), true), t => Resets(t, t, false), [types.Object, types.Int32, f.HolderStruct], unwritable: true) is null, "反例：合成体里有一份写不出来");
+        // 取自 int 实例的一份里，T 的值直接当 int 用：代入 int 时与它相符，写成泛型定义却不合法。
+        ManagedBody Scalar(TypeRef t, Func<TypeRef, ManagedStatement> use) => Body(t, (0x100, [use(ReferenceEquals(t, u) ? Bound(NativeBindingKind.Scalar, types.Int32) : t), Write(0x104, 0), Return(0x108)]));
+        ManagedValue Given(TypeRef t) => new ArgumentValue(2, t, 32);
+        (string What, Func<TypeRef, ManagedStatement> Use)[] uses =
+        [
+            ("写进 int 数组", t => new ManagedStore(0x100, Count(1), Given(t))), ("放进 int 局部", t => new ManagedAssignment(0x100, Local(3), Given(t))),
+            ("参加运算", t => new ManagedStore(0x100, Count(1), new BinaryValue(BinOp.Add, Given(t), Number(1), types.Int32, 32))),
+        ];
+        foreach (var (what, use) in uses) check.True(Of(Shared, t => Scalar(t, use), [types.Object, types.Int32]) is null, $"反例：T 的值{what}，写成定义不合法");
+        var truth = new LocalValue(new Variable(Storage.Temp(1005), 1), types.Boolean, 8);
+        check.True(Of(Shared, t => Scalar(t, x => new ManagedAssignment(0x100, new LocalValue(new Variable(Storage.Temp(1006), 1), x, 32), Given(x))), [types.Object, types.Int32]) is not null
+            && Of(Shared, t => Scalar(t, x => new ManagedAssignment(0x100, truth, new ComparisonValue(Cond.Eq, Given(x), new ConstantValue(0, x, 32), types.Boolean))), [types.Object, types.Int32]) is not null, "T 的值放进 T 的局部、与零判等时照样合成");
+        Legality(check, f, types);
         Nulls(check, f, types);
+        Placed(check);
 
         Publication(check, f, types, skeleton, method, open, all, Shared, Plain, Refers);
         method.GenericParameters = [method.GenericParameters[0], new() { Name = "V", Position = 1, Attributes = 0 }];
@@ -130,6 +148,83 @@ internal static class ConditionalDefinitionChecks
         check.True(Pair((types.Object, types.Object), (types.Int32, types.Int32), (f.HolderStruct, f.HolderStruct)) is null, "反例：两个形参都解释得通，不知道判断的是哪一个");
         check.True(Pair((types.Object, types.Object), (types.Object, types.Int32), (types.Int32, types.Object), (f.HolderStruct, types.Int32)) is
             { } first && first.Blocks[0].Statements is [ManagedBranch { Condition: StaticCallValue { Method.MethodArguments: [GenericParameterRef { Position: 0 }] } }], "实例能区分两个形参时，条件用对得上的那一个");
+    }
+
+    /// <summary>T 的值当成见证的具体类型用，写出检查放过，ILVerify 不放过：独立说明上面几种为什么不能采用。</summary>
+    private static void Legality(Assertions check, RuleCheckModel.Fixture f, ManagedTypes types)
+    {
+        var owner = f.Callers["Store"].Owner;
+        var method = new MethodDef { Index = 0, Owner = owner, Name = "Use", Token = 0x06000ffe, Attributes = MethodAttributes.Public | MethodAttributes.Static, ImplAttributes = 0, Slot = -1, GenericParameters = [new() { Name = "T", Position = 0, Attributes = 0 }] };
+        var t = (GenericParameterRef)MethodRef.Open(method).MethodArguments[0] with { Binding = new(NativeBindingKind.Scalar, types.Int32, 0) };
+        method.Parameters = [new("value", t, 0, null, false)];
+        ManagedValue given = new ArgumentValue(0, t, 32);
+        LocalValue Local(TypeRef type, int width) => new(new Variable(Storage.Temp(1), 1), type, width);
+        string? Illegal(LocalValue target, ManagedValue value)
+        {
+            var (declared, body) = (owner.Methods, new ManagedBody(new(method, [], [t]), [new(0, [new ManagedAssignment(0, target, value), new ManagedReturn(4, null)])]));
+            owner.Methods = [.. declared, method];
+            var skeleton = new Skeleton(f.Model, types);
+            owner.Methods = declared;
+            if (new BodyEmitter(skeleton, types).Emit([body], EmissionPolicy.Recovered).Values.FirstOrDefault() is { } problem) throw new InvalidOperationException("用例的方法体不能写出 " + problem.Message);
+            var directory = Path.Combine(Path.GetTempPath(), "cpp2cs-conditions-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                skeleton.Write(directory);
+                var images = Directory.GetFiles(directory, "*.dll").ToDictionary(p => Path.GetFileNameWithoutExtension(p)!, p => Path.GetFileName(p)!);
+                return PublishedCilVerifier.Check(directory, images, [new(Skeleton.ImageFileName(owner.Assembly), checked((int)skeleton.Method(method).MetadataToken.ToUInt32()))]).Values.FirstOrDefault()?.Detail;
+            }
+            finally
+            {
+                if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+            }
+        }
+        ManagedValue Compared(ManagedValue right) => new ComparisonValue(Cond.Eq, given, right, types.Boolean);
+        check.True(Illegal(Local(t, 32), given) is null && Illegal(Local(types.Boolean, 8), Compared(new ConstantValue(0, t, 32))) is null && Illegal(Local(types.Boolean, 8), Compared(given)) is null, "T 的值放进 T 的局部、与 T 或零判等过得了 ILVerify");
+        (string What, string? Detail)[] wrong =
+        [
+            ("放进 int 局部", Illegal(Local(types.Int32, 32), given)), ("参加运算", Illegal(Local(types.Int32, 32), new BinaryValue(BinOp.Add, given, new ConstantValue(1, types.Int32, 32), types.Int32, 32))),
+        ];
+        foreach (var (what, detail) in wrong) check.True(detail?.Contains("Stack", StringComparison.Ordinal) == true || detail?.Contains("Expected", StringComparison.Ordinal) == true, $"T 的值{what}过不了 ILVerify：{detail}");
+    }
+
+    /// <summary>
+    /// 一处在原位置调用，一处先取进局部再调用，调的是同一个方法。引用类型的实例两处一样；值类型的实例只有前一处在原位置，
+    /// 后一处改动的是副本，不能因为前一处就一起换成原位置。
+    /// </summary>
+    private static void Placed(Assertions check)
+    {
+        var f = RuleCheckModel.Build(false, dispatch: true, runtimeHelpers: true);
+        var types = new ManagedTypes(f.Model, new Layouts(((DefinitionRef)f.HolderStruct).Definition));
+        var method = f.Callers["Store"];
+        method.GenericParameters = [new() { Name = "U", Position = 0, Attributes = 0 }];
+        var u = (GenericParameterRef)MethodRef.Open(method).MethodArguments[0] with { Binding = new(NativeBindingKind.Reference, types.Object, 0) };
+        method.Parameters = [new("items", new ArrayRef(u, 1), 0, null, false)];
+        int Width(TypeRef t) => t is GenericParameterRef ? 64 : types.ValueWidth(t);
+        ManagedBody Called(TypeRef t, params bool[] places)
+        {
+            var direct = t is not GenericParameterRef && !ManagedTypes.IsReferenceType(t);
+            var called = new MethodRef(((DefinitionRef)(direct ? t : types.Object)).Definition.Methods.Single(m => m.Name == "Virtual"), [], []);
+            return new(new(method, [], [t]), [new(0x100, [.. places.SelectMany((place, i) =>
+            {
+                var item = new ArrayElementValue(new ArgumentValue(0, new ArrayRef(t, 1), 64), new ConstantValue((ulong)i, types.Int32, 32), t, Width(t));
+                var kept = new LocalValue(new Variable(Storage.Temp(2000 + i), 1), t, Width(t));
+                ManagedStatement Invoke(ManagedValue receiver) => new ManagedCall(0x100, new(called, receiver, [], !direct), null);
+                return place && direct ? [Invoke(new AddressValue(item))] : new[] { new ManagedAssignment(0x100, kept, item), Invoke(direct ? new AddressValue(kept) : kept) };
+            }), new ManagedReturn(0x140, null)])]);
+        }
+        ConditionalDefinitions Conditions(params bool[] places) => new(types, _ => [new(new(method, [], [types.String]), 0x1000), new(new(method, [], [types.Int32]), 0x1001)],
+            (entry, generic) => generic ? null : Called(entry.Instance.MethodArguments[0], places), (_, _, _) => false);
+        var skeleton = new Skeleton(f.Model, types);
+        ManagedBody? Of(params bool[] places) => Conditions(places).Of(Called(u, places), new BodyEmitter(skeleton, types));
+        static int Direct(ManagedBody? body) => body?.Blocks.SelectMany(b => b.Statements).OfType<ManagedCall>().Count(c => c.Invocation.Receiver is AddressValue { Target: ArrayElementValue }) ?? 0;
+        check.True(Direct(Of(true, true)) == 2 && Of(false, false) is null, "值类型的实例两处都在原位置调用时一起换上，都先复制时不换");
+        check.True(Of(true, false) is null && Of(false, true) is null, "反例：值类型的实例只有一处在原位置调用");
+
+        // 换上之后写出的是另一份方法体，核对结果说的也是它：string 的实例原来写出相同的指令，换上之后没有证出。
+        var conditions = Conditions(true);
+        var (definition, emitter, recovered) = (Called(u, true), new BodyEmitter(skeleton, types), new Dictionary<MethodDef, MethodRecoveryResult>());
+        var changed = conditions.Run([new(definition.Method, 0x900, definition, [])], emitter, new Dictionary<ManagedBody, EmissionProblem>(), recovered, 1);
+        check.True(changed && conditions.Results.TryGetValue(recovered[method].Body!, out var said) && said.All(r => r.Result == "unproved"), "核对结果按换上之后的方法体写");
     }
 
     /// <summary>返回 object 的方法：T 的局部有一路是空。引用类型的实例看不出那一路是 null 还是 default(T)，值类型的实例看得出。</summary>

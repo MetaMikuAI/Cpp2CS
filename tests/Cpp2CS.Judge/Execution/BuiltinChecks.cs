@@ -123,6 +123,17 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
             to.Emit(OpCodes.Ceq);
             to.Emit(OpCodes.Ret);
         }), "写成了做法相近的另一个方法");
+        // 产物里没有那个方法的方法体时，单独执行看到的头一个事件也相同：按别的实例执行只能不下结论，写错了也看不出来，但不能算一致。
+        if (Find(Handle, "IsByRef") is not { } other) return;
+        UnitBody Unwritten() => new(sibling, (b, il) =>
+        {
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Call, b.Method(other));
+            il.Emit(OpCodes.Ret);
+        });
+        Wrong(Unwritten(), "写成了做法相近、没有方法体的另一个方法");
+        var blind = judge.Run(Unwritten(), other: true);
+        checks.True(blind.Verdict == ExecutionVerdict.NotCheckable && blind.Matches == 0, $"写成了做法相近、没有方法体的另一个方法，按别的实例执行时不下结论：{blind.Verdict.Label()} {blind.Matches}/{blind.TotalCases} {blind.Detail}");
     }
 
     /// <summary>引擎的内部调用按注册名解析一次、存进槽里再间接调用：记成对同名方法的调用。</summary>

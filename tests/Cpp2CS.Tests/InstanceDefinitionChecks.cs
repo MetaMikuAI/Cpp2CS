@@ -98,18 +98,24 @@ internal static class InstanceDefinitionChecks
         check.True(!Folded(Cast(true, Call(Used(Kept(1), new ArgumentValue(1, u, types.ValueWidth(u)))))), "反例：为空时取的不是默认值");
         check.True(!Folded(Cast(true, Call(Used(Kept(1))), new ArgumentValue(1, types.Object, 64))), "反例：测试的不是判过空的那个对象");
         // 判空、测试；失败跳到共用的抛出块，两次转换与一路 default(T) 都在同一处合流。
-        ManagedBody Twice(ManagedValue nothingElse, bool throws = true, ManagedValue? source = null)
+        ManagedBody Twice(ManagedValue nothingElse, bool throws = true, ManagedValue? source = null, NewObjectValue? thrown = null)
         {
             var joined = Kept(1);
             ManagedStatement[] Tests(ulong next) => [Set(joined, new IsInstValue(source ?? held, u, types.Object)), If(Compared(Cond.Ne, joined, nothing), 0x80, next)];
             return Body(open, [If(new ArgumentValue(3, types.Boolean, 8), 0x20, 0x30)], [If(Compared(Cond.Eq, source ?? held, nothing), 0x70, 0x40)], [If(Compared(Cond.Eq, source ?? held, nothing), 0x70, 0x50)], Tests(0x60), Tests(0x60),
-                throws ? [new ManagedThrow(0, new NewObjectValue(failure, []))] : [Return()], [Go(0x80, new ManagedCopy(joined, nothing))], [If(new ArgumentValue(3, types.Boolean, 8), 0x90, 0xa0)], [Call(Used(joined)), Return()], [Go(0x80, new ManagedCopy(joined, nothingElse))]);
+                throws ? [new ManagedThrow(0, thrown ?? new NewObjectValue(failure, []))] : [Return()], [Go(0x80, new ManagedCopy(joined, nothing))], [If(new ArgumentValue(3, types.Boolean, 8), 0x90, 0xa0)], [Call(Used(joined)), Return()], [Go(0x80, new ManagedCopy(joined, nothingElse))]);
         }
         var twice = ParameterCasts.Run(Twice(nothing), types);
         check.True(twice.Blocks.SelectMany(b => b.Statements).Count(s => s is ManagedAssignment { Value: UnboxValue { Operand: ArgumentValue { Index: 2 } }, Target.Type: GenericParameterRef }) == 2 && twice.Blocks.All(b => b.Address is not (0x40 or 0x50 or 0x60 or 0x70))
             && twice.Blocks.SelectMany(b => b.Statements).OfType<ManagedJump>().SelectMany(j => j.Edge.Copies).All(c => c is { Target.Type: GenericParameterRef, Value: ConstantValue { Bits: 0, Type: GenericParameterRef } }), "同一处合流的几次转换一起换回，别的路径放入的空是 default(T)，只为测试留着的块去掉");
         check.True(ParameterCasts.Run(Twice(held), types).Blocks.Count == 10, "反例：合流处还放入了别的对象");
         check.True(ParameterCasts.Run(Twice(nothing, throws: false), types).Blocks.Count == 10, "反例：测试失败不抛出");
+        var described = failure with { Method = new MethodDef { Index = 0, Owner = failure.Method.Owner, Name = ".ctor", Token = 0, Attributes = 0, ImplAttributes = 0, Slot = -1, ReturnType = types.Object, Parameters = [new("message", types.String, 0, null, false)] } };
+        check.True(ParameterCasts.Run(Twice(nothing, thrown: new(described, [new StringValue("x", types.String)])), types).Blocks.Count == 10, "反例：失败时抛出的是源码自己带消息的 InvalidCastException，不是转换的那个");
+        // 两次转换在 try 里，共用的抛出块在外面：换回之后异常会在 try 里抛出，被处理块接住。
+        ManagedBody Guarded(params ulong[] inside) => Twice(nothing) is var plain ? plain with { Blocks = [.. plain.Blocks, new(0xb0, [Return()])], Regions = [new(inside, 0xb0, [0xb0], null, ManagedRegionKind.Fault)] } : plain;
+        check.True(ParameterCasts.Run(Guarded(0x20, 0x30, 0x40, 0x50), types).Blocks.Count == 11, "反例：抛出的块与转换不在同样的异常区里");
+        check.True(ParameterCasts.Run(Guarded(0x20, 0x30, 0x40, 0x50, 0x60), types).Blocks.Count < 11, "抛出的块与转换都在 try 里时照样换回");
         check.True(ParameterCasts.Run(Twice(nothing, source: new ArgumentValue(1, u, types.ValueWidth(u))), types).Blocks.SelectMany(b => b.Statements).Any(s => s is ManagedAssignment { Value: UnboxValue { Operand: BoxValue } }), "转换的本来就是 T：先装箱再拆，值类型的实例照样装箱");
     }
     /// <summary>T 从字段或数组元素读到局部再调用：写成对原位置的受约束调用。</summary>
@@ -149,6 +155,10 @@ internal static class InstanceDefinitionChecks
         ManagedStatement[] At(TypeRef t) => ManagedTypeMap.Instantiate(Body(new(method, [], [u]), [Set(kept, value), new ManagedCall(0, new(new(takes, [], []), null, [value, new ConstantValue(1, types.Int32, 32)], false), null),
             new ManagedCall(0, new(new(f.Callers["CallRead"], [], []), value, [], true), null), Return()]), new(method, [], [t]), types).Blocks[0].Statements.ToArray();
         check.True(At(types.Int32) is [ManagedAssignment { Value: BoxValue }, ManagedCall { Invocation.Arguments: [BoxValue, ConstantValue] }, ManagedCall { Invocation: { Receiver: AddressValue { Target: ArgumentValue }, Constraint: DefinitionRef } }, ManagedReturn], "代入值类型：引用位置装箱，虚调用受约束");
+        // 边上的复制与条件值的两臂，写出时同样装箱。
+        ManagedValue Joined(TypeRef t, bool copied) => ManagedTypeMap.Instantiate(Body(new(method, [], [u]), copied ? [Go(0x20, new ManagedCopy(kept, value))] : [Set(kept, new ChoiceValue(Compared(Cond.Eq, new ConstantValue(0, types.Int32, 32), new ConstantValue(0, types.Int32, 32)), value, new ConstantValue(0, types.Object, 64), types.Object, 64)), Return()], [Return()]), new(method, [], [t]), types)
+            .Blocks[0].Statements[0] is var first && first is ManagedJump { Edge.Copies: [var copy] } ? copy.Value : ((ChoiceValue)((ManagedAssignment)first).Value).True;
+        check.True(Joined(types.Int32, true) is BoxValue && Joined(types.Int32, false) is BoxValue && Joined(types.String, true) is ArgumentValue && Joined(types.String, false) is ArgumentValue, "代入值类型：复制到引用的局部、条件值的一臂放进引用位置都装箱");
         check.True(At(types.String) is [ManagedAssignment { Value: ArgumentValue }, ManagedCall { Invocation.Arguments: [ArgumentValue, ConstantValue] }, ManagedCall { Invocation: { Receiver: ArgumentValue, Constraint: null } }, ManagedReturn], "反例：代入引用类型时不变");
     }
 }
