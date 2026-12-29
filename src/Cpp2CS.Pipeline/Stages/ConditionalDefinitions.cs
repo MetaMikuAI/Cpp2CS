@@ -120,9 +120,43 @@ internal sealed class ConditionalDefinitions(ManagedTypes types, Func<MethodDef,
         return checks.Length > 0 && checks.All(c => Calls(c.Own!) is var own && c.Added.All(a => own.GetValueOrDefault(a.Key) == a.Value));
     }
 
-    /// <summary>T 的值没有放在要见证的具体类型的位置：那样写不合法，说明这一处的类型本来就是 T。</summary>
-    private static bool Fits(ManagedBody body) => body.Blocks.SelectMany(b => b.Statements).OfType<ManagedCall>().All(c => c.Invocation.Arguments.Select((a, i) => a.Type is GenericParameterRef
-        && i < c.Invocation.Method.Method.Parameters.Count && c.Invocation.Method.Concrete(c.Invocation.Method.Method.Parameters[i].Type) is DefinitionRef { Definition.IsValueType: true }).All(wrong => !wrong));
+    /// <summary>
+    /// 取自值类型实例的一份里，T 的值没有当成见证的具体类型用，具体类型的值也没有当成 T 用。那样写不合法：T 在 CIL 里是单独的类型，
+    /// 赋给具体类型的位置、参加运算都过不了 ILVerify，而写出检查把 T 当成任意类型，看不出来。
+    /// 说明这一处的类型本来就是 T，或源码按具体类型分开写、中间有过转换。
+    /// </summary>
+    private static bool Fits(ManagedBody body)
+    {
+        static bool Open(TypeRef type) => type is GenericParameterRef { IsReference: false };
+        static bool Clashes(TypeRef from, TypeRef to) => Open(from) != Open(to) && !ManagedTypes.IsReferenceType(from) && !ManagedTypes.IsReferenceType(to);
+        // 零写进 T 的位置是 default(T)。
+        static bool Mixed(ManagedValue value, TypeRef to) => Clashes(value.Type, to) && !(Open(to) && value is ConstantValue { Bits: 0 });
+        static bool Passed(MethodRef callee, IReadOnlyList<ManagedValue> arguments) => arguments.Where((a, i) => i < callee.Method.Parameters.Count && Mixed(a, callee.Concrete(callee.Method.Parameters[i].Type))).Any();
+        static bool Wrong(ManagedValue value) => value switch
+        {
+            BinaryValue v => Open(v.Left.Type) || Open(v.Right.Type),
+            UnaryValue v => Open(v.Operand.Type),
+            ConversionValue v => Open(v.Operand.Type) != Open(v.Type),
+            // T 与 T、T 与零按值判等是合法的 CIL，大小与浮点的比较不是。
+            ComparisonValue { Condition: not (Cpp2CS.Ir.Cond.Eq or Cpp2CS.Ir.Cond.Ne) } v => Open(v.Left.Type) || Open(v.Right.Type),
+            ChoiceValue v => Mixed(v.True, v.Type) || Mixed(v.False, v.Type),
+            NewObjectValue v => Passed(v.Constructor, v.Arguments),
+            NewArrayValue v => Open(v.Length.Type),
+            ArrayElementValue v => Open(v.Index.Type),
+            FieldValue v => Open(v.Receiver.Type) || v.Receiver.Type is ByRefRef { Element: var element } && Open(element),
+            _ => false,
+        };
+        return !body.Blocks.SelectMany(b => b.Statements).Any(s => (s switch
+        {
+            ManagedAssignment a => Mixed(a.Value, a.Target.Type),
+            ManagedStore a => Mixed(a.Value, a.Target.Type),
+            ManagedCall c => Passed(c.Invocation.Method, c.Invocation.Arguments) || c.Result is { } result && Clashes(c.Invocation.Method.Concrete(c.Invocation.Method.Method.ReturnType), result.Type),
+            ManagedReturn { Value: { } returned } => Mixed(returned, body.Method.Concrete(body.Method.Method.ReturnType)),
+            ManagedSwitch w => Open(w.Index.Type),
+            _ => false,
+        }) || ManagedValues.Edges(s).SelectMany(e => e.Copies).Any(c => Mixed(c.Value, c.Target.Type))
+            || ManagedValues.Of(s).Concat(ManagedValues.CopiedValues(s)).SelectMany(ManagedValues.Walk).Any(Wrong));
+    }
 
     private bool Holds(ManagedBody definition, NativeMethodEntry entry, BodyEmitter emitter)
     {
