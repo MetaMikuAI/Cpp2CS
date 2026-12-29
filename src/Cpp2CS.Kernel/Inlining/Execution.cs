@@ -645,16 +645,35 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
         if (!Private(side, location)) Escape(side, value);
     }
 
+    /// <summary>对象或单元从此能被别处碰到，里面存着的新对象与单元地址也跟着能碰到。</summary>
+    private void Reached(SideState side, Term holder)
+    {
+        foreach (var (written, value) in side.Writes)
+            if (solver.Apply(written) is var location && (location.Root == RootKind.Cell ? ReferenceEquals(CellOf(location), holder)
+                : location.Root is RootKind.Field or RootKind.Element or RootKind.MultiElement && ReferenceEquals(location.Args[0], holder))) Escape(side, value);
+    }
+
+    private void Expose(SideState side, Term cell)
+    {
+        if (side.Exposed.Contains(cell)) return;
+        side.Exposed = side.Exposed.Add(cell);
+        Reached(side, cell);
+    }
+
     /// <summary>值进入公共存储或非调用事件：其中的新对象逃逸，单元地址交出并记为已泄漏（不可再按新鲜单元改名）。</summary>
     public void Escape(SideState side, Term value)
     {
         foreach (var t in TermTable.Walk(solver.Apply(value)))
         {
-            if (side.Fresh.Contains(t)) side.Fresh = side.Fresh.Remove(t);
+            if (side.Fresh.Contains(t))
+            {
+                side.Fresh = side.Fresh.Remove(t);
+                Reached(side, t);
+            }
             if (t.Kind == TermKind.Address && t.Location.Root == RootKind.Cell)
             {
                 var cell = CellOf(t.Location);
-                side.Exposed = side.Exposed.Add(cell);
+                Expose(side, cell);
                 side.LeakedCells = side.LeakedCells.Add(cell);
             }
         }
@@ -667,7 +686,7 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
         if (applied.Kind == TermKind.Address && applied.Location.Root == RootKind.Cell)
         {
             var cell = CellOf(applied.Location);
-            side.Exposed = side.Exposed.Add(cell);
+            Expose(side, cell);
             side.CallCells = side.CallCells.Add(cell);
             return;
         }
@@ -679,6 +698,9 @@ internal sealed class Interpreter(ManagedTypes types, Solver solver, InlineEvide
     public void HandOver(SideState side, EventInfo evt, IReadOnlySet<int>? kept = null)
     {
         var retains = Retains(evt);
+        // 地址不算交出的，内容仍被读到：里面的新对象它看得见，也可能就是返回值。
+        foreach (var operand in evt.Operands.Where((_, i) => kept?.Contains(i) == true))
+            if (solver.Apply(operand) is { Kind: TermKind.Address, Location: { Root: RootKind.Cell } glanced }) Reached(side, CellOf(glanced));
         foreach (var operand in evt.Operands.Where((_, i) => kept?.Contains(i) != true))
         {
             if (evt.Kind == EventKind.Call || evt.Kind == EventKind.Construct && !retains) EscapeForCall(side, operand);
