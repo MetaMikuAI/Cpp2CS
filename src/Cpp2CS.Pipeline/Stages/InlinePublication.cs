@@ -28,7 +28,7 @@ internal sealed class InlinePublication(ManagedTypes types, Func<ManagedBody, Ma
             new(recovery.Types, recovery.Instances, (entry, open) =>
             {
                 MethodRecoveryResult Recover(MethodDecompiler w) => open ? new RecoveryTarget(entry.Instance, entry.Address).Recover(w) : w.SourceForm(w.Recover(entry.Instance, entry.Address));
-                return (guard is null ? Recover(worker) : guard.Run(entry.Instance, entry.Address, ref worker, Recover)).Body;
+                return ConditionalDefinitions.Usable(guard is null ? Recover(worker) : guard.Run(entry.Instance, entry.Address, ref worker, Recover), open);
             }));
     }
 

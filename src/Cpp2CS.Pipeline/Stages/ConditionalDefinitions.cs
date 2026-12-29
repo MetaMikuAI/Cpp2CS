@@ -35,11 +35,17 @@ internal sealed class ConditionalDefinitions(ManagedTypes types, Func<MethodDef,
         {
             var worker = workers.Value!;
             MethodRecoveryResult Recover(MethodDecompiler w) => open ? new RecoveryTarget(entry.Instance, entry.Address).Recover(w) : w.SourceForm(w.Recover(entry.Instance, entry.Address));
-            var body = (guard is null ? Recover(worker) : guard.Run(entry.Instance, entry.Address, ref worker, Recover)).Body;
+            var body = Usable(guard is null ? Recover(worker) : guard.Run(entry.Instance, entry.Address, ref worker, Recover), open);
             workers.Value = worker;
             return body;
         }), (entry, left, right) => workers.Value!.Agrees(entry, left, right));
     }
+
+    /// <summary>
+    /// 一次恢复里能用的方法体。以类型形参表示的那一份要写进定义：里面有折叠候选分不开的调用时不用它，
+    /// 分级按取得定义的那次恢复封顶，看不到另一份里的调用是按次序选的。
+    /// </summary>
+    internal static ManagedBody? Usable(MethodRecoveryResult result, bool open) => open && result.HasAmbiguousFoldedCall ? null : result.Body;
 
     /// <summary>逐个核对写出的泛型定义，能合成的换上；换过时为真。引擎的比较并行做，每个线程用自己的恢复器。</summary>
     public bool Run(MethodRecoveryResult[] results, BodyEmitter emitter, IReadOnlyDictionary<ManagedBody, EmissionProblem> problems, Dictionary<MethodDef, MethodRecoveryResult> recovered, int jobs)

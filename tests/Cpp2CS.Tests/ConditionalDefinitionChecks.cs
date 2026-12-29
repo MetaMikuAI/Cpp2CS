@@ -130,6 +130,9 @@ internal static class ConditionalDefinitionChecks
         check.True(Of(Shared, t => Scalar(t, x => new ManagedAssignment(0x100, new LocalValue(new Variable(Storage.Temp(1006), 1), x, 32), Given(x))), [types.Object, types.Int32]) is not null
             && Of(Shared, t => Scalar(t, x => new ManagedAssignment(0x100, truth, new ComparisonValue(Cond.Eq, Given(x), new ConstantValue(0, x, 32), types.Boolean))), [types.Object, types.Int32]) is not null, "T 的值放进 T 的局部、与零判等时照样合成");
         Legality(check, f, types);
+        var guessed = new MethodRecoveryResult(open, 0x1000, Plain(u), []) { HasAmbiguousFoldedCall = true };
+        check.True(ConditionalDefinitions.Usable(guessed, open: true) is null && ConditionalDefinitions.Usable(guessed, open: false) is not null && ConditionalDefinitions.Usable(guessed with { HasAmbiguousFoldedCall = false }, open: true) is not null,
+            "有折叠候选分不开的调用时，那一份不写进合成的定义：分级看不到它");
         Nulls(check, f, types);
         Placed(check);
 
