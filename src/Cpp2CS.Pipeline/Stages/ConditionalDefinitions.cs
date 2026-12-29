@@ -68,6 +68,8 @@ internal sealed class ConditionalDefinitions(ManagedTypes types, Func<MethodDef,
         if (ConstrainedReceivers.InPlace(definition) is var placed && !ReferenceEquals(placed, definition) && Confirmed(placed, definition, seen) && emitter.Check([placed], EmissionPolicy.Recovered).Count == 0) definition = placed;
         if (NullReturns(definition) is { } returned && seen.All(e => Holds(returned, e, emitter) || !Holds(definition, e, emitter)) && seen.Any(e => Holds(returned, e, emitter) && !Holds(definition, e, emitter)) && emitter.Check([returned], EmissionPolicy.Recovered).Count == 0) definition = returned;
         var wrong = seen.Where(e => !Holds(definition, e, emitter)).ToArray();
+        // 合成会改变条件另一边每个实例走哪一支，没看过的也一样：有候选时再看它们，原来对的不能换错。
+        var rest = new Lazy<NativeMethodEntry[]>(() => instances(method).Where(e => seen.All(s => s.Address != e.Address)).DistinctBy(e => e.Address).ToArray());
         var candidates = new List<(int Parameter, int Proved, ManagedBody Body)>();
         for (var i = 0; i < parameters.Length; i++)
             foreach (var kind in Enum.GetValues<TypeConditionKind>())
@@ -81,7 +83,7 @@ internal sealed class ConditionalDefinitions(ManagedTypes types, Func<MethodDef,
                     || (holds ? TypeConditions.Merge(definition, plain, parameters[i], types, kind) : TypeConditions.Merge(plain, definition, parameters[i], types, kind)) is not { } merged
                     || emitter.Check([merged], EmissionPolicy.Recovered).Count > 0) continue;
                 // 条件与取得定义的实例一样时，代入后执行的还是原来的定义。
-                if (seen.All(e => At(e) == holds || Holds(merged, e, emitter))) candidates.Add((i, wrong.Count(e => At(e) == !holds), merged));
+                if (seen.Concat(rest.Value).All(e => At(e) == holds || Holds(merged, e, emitter))) candidates.Add((i, wrong.Count(e => At(e) == !holds) + rest.Value.Count(e => At(e) == !holds && !Holds(definition, e, emitter)), merged));
             }
         // 取说明得了最多实例的条件；换一个形参也一样说得通时，不知道源码判断的是哪一个。两种条件一样时没有实例能分开，按“含引用”写。
         var best = candidates.GroupBy(c => c.Proved).MaxBy(g => g.Key)?.ToArray() ?? [];
