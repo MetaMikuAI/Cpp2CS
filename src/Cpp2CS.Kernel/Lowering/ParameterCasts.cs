@@ -16,19 +16,26 @@ internal static class ParameterCasts
     private static ManagedBody? Fold(ManagedBody body, ManagedTypes types)
     {
         var blocks = body.Blocks.ToDictionary(b => b.Address);
-        // 只抛出 InvalidCastException 的块，中间可以隔着跳转。
-        bool Throws(ulong at) => blocks[at].Statements switch
+        bool SameRegions(ulong one, ulong other) => body.Regions.All(r => r.Try.Contains(one) == r.Try.Contains(other) && r.Handler.Contains(one) == r.Handler.Contains(other));
+        // 只抛出 InvalidCastException 的块，中间可以隔着跳转。转换自己抛出的由运行时新建，没有实参：带消息的是源码写的另一次抛出。
+        // 换回之后在 from 抛出，接住它的处理块要一样。
+        bool Throws(ulong from, ulong at)
         {
-            [ManagedThrow { Exception: NewObjectValue { Constructor.Method.Owner.FullName: "System.InvalidCastException" } }] => true,
-            [ManagedJump { Edge: { Copies.Count: 0, Target: var next } }] => Throws(next),
-            _ => false,
-        };
+            for (var passed = new HashSet<ulong>(); passed.Add(at) && SameRegions(from, at);)
+                switch (blocks[at].Statements)
+                {
+                    case [ManagedThrow { Exception: NewObjectValue { Transparent: false, Arguments.Count: 0, Constructor.Method.Owner.FullName: "System.InvalidCastException" } }]: return true;
+                    case [ManagedJump { Edge: { Copies.Count: 0, Target: var next } }]: at = next; break;
+                    default: return false;
+                }
+            return false;
+        }
         // 测试成功之后去哪里：失败写成检查，或跳到抛出的块。
-        ManagedEdge? Succeeds(IEnumerable<ManagedStatement> after, Variable result) => after.ToArray() switch
+        ManagedEdge? Succeeds(ulong from, IEnumerable<ManagedStatement> after, Variable result) => after.ToArray() switch
         {
             [ManagedCheck { Condition: ComparisonValue { Condition: Cond.Eq, Left: LocalValue failed, Right: ConstantValue { Bits: 0 } }, Exception.Method.Owner.FullName: "System.InvalidCastException" }, ManagedJump { Edge: var edge }] when failed.Variable == result => edge,
             [ManagedBranch { Condition: ComparisonValue { Condition: Cond.Eq or Cond.Ne, Left: LocalValue failed, Right: ConstantValue { Bits: 0 } } test } b] when failed.Variable == result
-                && (test.Condition == Cond.Eq ? (b.Taken, b.Fallthrough) : (b.Fallthrough, b.Taken)) is ({ Copies.Count: 0 } fails, var edge) && Throws(fails.Target) => edge,
+                && (test.Condition == Cond.Eq ? (b.Taken, b.Fallthrough) : (b.Fallthrough, b.Taken)) is ({ Copies.Count: 0 } fails, var edge) && Throws(from, fails.Target) => edge,
             _ => null,
         };
         // 结果以“为空取 default(T)，否则拆箱”的样子用到。
@@ -73,10 +80,10 @@ internal static class ParameterCasts
             if (block.Statements[^1] is not ManagedBranch { Condition: ComparisonValue { Condition: Cond.Eq or Cond.Ne, Left: LocalValue or ArgumentValue, Right: ConstantValue { Bits: 0 } } test } branch) return null;
             var (absent, present) = test.Condition == Cond.Eq ? (branch.Taken, branch.Fallthrough) : (branch.Fallthrough, branch.Taken);
             if (present.Copies.Count > 0 || blocks[present.Target].Statements is not [ManagedAssignment { Target.Variable: var result, Value: IsInstValue { Target: var target, Operand: var tested } }, ..]
-                || !target.Equals(parameter) || !tested.Equals(test.Left) || test.Left.Type is GenericParameterRef && !test.Left.Type.Equals(parameter) || Succeeds(blocks[present.Target].Statements.Skip(1), result) is not { } tail || Predecessors(body, present.Target) != 1) return null;
+                || !target.Equals(parameter) || !tested.Equals(test.Left) || test.Left.Type is GenericParameterRef && !test.Left.Type.Equals(parameter) || Succeeds(block.Address, blocks[present.Target].Statements.Skip(1), result) is not { } tail || Predecessors(body, present.Target) != 1) return null;
             // 空的一路：直接到合流处，或经过一个只有跳转的块。
             if (absent.Target != tail.Target && absent.Copies.Count == 0 && blocks[absent.Target].Statements is [ManagedJump { Edge: var onward }]) absent = onward;
-            if (absent.Target != tail.Target || body.Regions.Any(r => r.Try.Contains(block.Address) != r.Try.Contains(present.Target) || r.Handler.Contains(block.Address) != r.Handler.Contains(present.Target))) return null;
+            if (absent.Target != tail.Target || !SameRegions(block.Address, present.Target)) return null;
             // 空的一路放入空引用，另一路放入测试的结果；别的局部两路放入的值相同。
             var others = tail.Copies.Where(c => c.Target.Variable != held).ToArray();
             return absent.Copies.Any(c => c.Target.Variable == held && c.Value is ConstantValue { Bits: 0 })
