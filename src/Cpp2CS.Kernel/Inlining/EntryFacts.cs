@@ -328,6 +328,25 @@ internal sealed class EntryFacts
         _ => null,
     };
 
+    /// <summary>写入落在哪个局部或实参自己的存储里；字段的位置可以写成经它的地址。</summary>
+    private static ManagedValue? Holder(ManagedValue target) => target switch
+    {
+        LocalValue or ArgumentValue => target,
+        FieldValue { Receiver: AddressValue taken } => Holder(taken.Target),
+        IndirectValue { Address: AddressValue taken } => Holder(taken.Target),
+        FieldValue f when !ManagedTypes.IsReferenceType(f.Receiver.Type) && f.Receiver.Type is not (ByRefRef or PointerRef) => Holder(f.Receiver),
+        _ => null,
+    };
+
+    /// <summary>值里整个用到这个局部，不是只读它的某个字段或只取地址：改写它的一个字段，这个值就变了。</summary>
+    private static bool Whole(ManagedValue value, Variable variable) => value switch
+    {
+        LocalValue local => local.Variable.Equals(variable),
+        FieldValue when RootLocal(value) is not null => false,
+        AddressValue { Target: var target } when RootLocal(target) is not null => false,
+        _ => ManagedValues.Children(value).Any(v => Whole(v, variable)),
+    };
+
     private static void AddNonNull(State facts, Variable variable)
     {
         if (!facts.Escaped.Contains(variable)) facts.NonNull.Add(variable);
@@ -587,9 +606,16 @@ internal sealed class EntryFacts
                     }
                     EscapeAddresses(s.Value, facts);
                     EscapeAddresses(s.Target, facts);
-                    Kill(facts, v => MemoryReads(v, RootLocal(s.Target) is null ? facts : null).Any(read => Clobbers(s.Target, read)));
+                    var holder = Holder(s.Target);
+                    if (holder is LocalValue whole)
+                    {
+                        if (s.Target is IndirectValue) Redefine(facts, whole.Variable);
+                        facts.Vars.Remove(whole.Variable);
+                        Kill(facts, v => Whole(v, whole.Variable));
+                    }
+                    Kill(facts, v => MemoryReads(v, holder is LocalValue ? null : facts).Any(read => Clobbers(s.Target, read)));
                     foreach (var key in facts.Known.Keys.Where(k => Clobbers(s.Target, k)).ToArray()) facts.Known.Remove(key);
-                    if (RootArg(s.Target) is { } holding) Reassign(facts, holding.Index);
+                    if (holder is ArgumentValue holding) Reassign(facts, holding.Index);
                     if (Evaluable(s.Target) && Evaluable(s.Value) && s.Target is not IndirectValue && Settled(s.Target, facts) && Settled(s.Value, facts)) facts.Known[s.Target] = s.Value;
                     break;
                 }
