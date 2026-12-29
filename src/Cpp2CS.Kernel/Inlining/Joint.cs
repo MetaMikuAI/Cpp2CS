@@ -389,8 +389,10 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         if (Carried(frameA.Program, loopA) || Carried(frameB.Program, loopB)) return Failed(path, $"环 0x{atA:x} 与 0x{atB:x}：每一圈改写的结构体局部带到下一圈");
         var locals = Items(path, frameA, loopA, true).Concat(Items(path, frameB, loopB, false)).ToList();
         if (locals.Any(l => l.Value is null)) return Failed(path, $"环 0x{atA:x} 与 0x{atB:x}：局部没有值");
-        var known = Loops!.Groups.TryGetValue(pair, out var groups);
-        if (!known) Loops.Groups[pair] = groups = Pair(path, locals);
+        var key = (frameA.Id, frameB.Id, pair);
+        Loops!.Groups.TryGetValue(pair, out var groups);
+        if (!path.Turns.ContainsKey(key)) Start(path, locals, groups);
+        if (groups is null) Loops.Groups[pair] = groups = Pair(locals);
         // 同一组里值不再相同的分开。
         var split = locals.GroupBy(l => groups!.GetValueOrDefault((l.A, l.Local.Variable), -1)).Where(g => g.Key >= 0)
             .SelectMany(g => g.GroupBy(l => l.Value, ReferenceEqualityComparer.Instance).Skip(1)).ToArray();
@@ -406,7 +408,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         }
         // 类初始化只做一次：这一圈里新做过时，之后各圈的情形不同，再走一遍。
         var effects = loopA.Effects || loopB.Effects;
-        var (turn, key) = ((A: State(path.A, loopA), B: State(path.B, loopB)), (frameA.Id, frameB.Id, pair));
+        var turn = (A: State(path.A, loopA), B: State(path.B, loopB));
         if (path.Turns.TryGetValue(key, out var turned) && turned.A.Same(turn.A, Steady(frameA, loopA), effects) && turned.B.Same(turn.B, Steady(frameB, loopB), effects)) return new(path, null, true);
         path.Turns = path.Turns.SetItem(key, turn);
         var serial = ++path.Serial;
@@ -455,22 +457,28 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         });
 
     /// <summary>
-    /// 第一次进入时的分组：值相同、同宽的在一组。发现时模板的初值可能是还没有绑定的形参，与调用方还没有对应的第一个局部对齐；
+    /// 发现：进入环时模板的初值可能是还没有绑定的形参，与调用方还没有对应的第一个局部对齐；已经分过组、绑定却撤掉重来时，与同组的对齐。
     /// 只是一次选择，复核再确认。
     /// </summary>
-    private Dictionary<(bool A, Variable Local), int> Pair(JointPath path, List<(bool A, LocalValue Local, Term? Value)> locals)
+    private void Start(JointPath path, List<(bool A, LocalValue Local, Term? Value)> locals, Dictionary<(bool A, Variable Local), int>? groups)
     {
-        if (mode == JointMode.Discovery)
-            for (var i = 0; i < locals.Count; i++)
-            {
-                if (!locals[i].A || !locals[i].Value!.HasFormal) continue;
-                var trial = new Dictionary<Term, Term>(ReferenceEqualityComparer.Instance);
-                var other = locals.FirstOrDefault(l => !l.A && l.Local.Type.Equals(locals[i].Local.Type) && !locals.Any(o => o.A && ReferenceEquals(o.Value, l.Value))
-                    && Solver.MatchUnder(path.Phi, locals[i].Value!, l.Value!, trial));
-                if (other.Local is null) continue;
-                Solver.Bind(trial);
-                for (var j = 0; j < locals.Count; j++) locals[j] = locals[j] with { Value = Solver.Fold(path.Phi, locals[j].Value!) };
-            }
+        if (mode != JointMode.Discovery) return;
+        for (var i = 0; i < locals.Count; i++)
+        {
+            if (!locals[i].A || !locals[i].Value!.HasFormal) continue;
+            var trial = new Dictionary<Term, Term>(ReferenceEqualityComparer.Instance);
+            var other = locals.FirstOrDefault(l => !l.A && l.Local.Type.Equals(locals[i].Local.Type)
+                && (groups is null ? !locals.Any(o => o.A && ReferenceEquals(o.Value, l.Value)) : groups[(true, locals[i].Local.Variable)] == groups[(false, l.Local.Variable)])
+                && Solver.MatchUnder(path.Phi, locals[i].Value!, l.Value!, trial));
+            if (other.Local is null) continue;
+            Solver.Bind(trial);
+            for (var j = 0; j < locals.Count; j++) locals[j] = locals[j] with { Value = Solver.Fold(path.Phi, locals[j].Value!) };
+        }
+    }
+
+    /// <summary>第一次进入时的分组：值相同、同宽的在一组。</summary>
+    private static Dictionary<(bool A, Variable Local), int> Pair(List<(bool A, LocalValue Local, Term? Value)> locals)
+    {
         var groups = new Dictionary<(bool, Variable), int>();
         var ids = new Dictionary<(Term, int), int>();
         foreach (var (a, local, value) in locals)
