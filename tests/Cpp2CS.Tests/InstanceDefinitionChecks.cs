@@ -112,6 +112,8 @@ internal static class InstanceDefinitionChecks
         check.True(ParameterCasts.Run(Twice(nothing, throws: false), types).Blocks.Count == 10, "反例：测试失败不抛出");
         var described = failure with { Method = new MethodDef { Index = 0, Owner = failure.Method.Owner, Name = ".ctor", Token = 0, Attributes = 0, ImplAttributes = 0, Slot = -1, ReturnType = types.Object, Parameters = [new("message", types.String, 0, null, false)] } };
         check.True(ParameterCasts.Run(Twice(nothing, thrown: new(described, [new StringValue("x", types.String)])), types).Blocks.Count == 10, "反例：失败时抛出的是源码自己带消息的 InvalidCastException，不是转换的那个");
+        var spinning = Twice(nothing);
+        check.True(ParameterCasts.Run(spinning with { Blocks = spinning.Blocks.Select(b => b.Address == 0x60 ? b with { Statements = [Go(0x60)] } : b).ToArray() }, types).Blocks.Count == 10, "反例：测试失败之后原地空转");
         // 两次转换在 try 里，共用的抛出块在外面：换回之后异常会在 try 里抛出，被处理块接住。
         ManagedBody Guarded(params ulong[] inside) => Twice(nothing) is var plain ? plain with { Blocks = [.. plain.Blocks, new(0xb0, [Return()])], Regions = [new(inside, 0xb0, [0xb0], null, ManagedRegionKind.Fault)] } : plain;
         check.True(ParameterCasts.Run(Guarded(0x20, 0x30, 0x40, 0x50), types).Blocks.Count == 11, "反例：抛出的块与转换不在同样的异常区里");
