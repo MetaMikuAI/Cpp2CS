@@ -201,7 +201,7 @@ internal sealed class InlineProof
     private RegionProver.Outcome Prove(RegionProver prover, Program program, EntryFacts facts, ulong block, int index, Candidate candidate, Func<TracePoint, bool> anchor,
         Func<ManagedBody, bool>? useful = null, (ulong Block, int Index)? site = null)
     {
-        var key = (candidate.Method, candidate.Kind, candidate.Constructed?.Variable, block, index, candidate.Exact, candidate.Superseded, site);
+        var key = (candidate.Method, candidate.Kind, candidate.Constructed?.Variable, block, index, candidate.Exact, candidate.Superseded, candidate.Kept, site);
         var at = facts.At(block, index);
         if (memo.TryGetValue(key, out var known) && (ReferenceEquals(known.Body, program.Body) || Holds(known))) return known.Outcome with { Steps = 0 };
         var outcome = prover.Prove(program, facts, block, index, candidate, anchor, useful);
@@ -215,7 +215,7 @@ internal sealed class InlineProof
 
     private IReadOnlyList<MethodRef> witnesses = [];
     private sealed record Attempted(ManagedBody Body, RegionProver.Outcome Outcome, EntryFacts.State Facts, (ulong Address, ManagedBlock Block)[]? Visited);
-    private readonly Dictionary<(MethodRef, ReplacementKind, Variable?, ulong, int, bool, bool, (ulong, int)?), Attempted> memo = [];
+    private readonly Dictionary<(MethodRef, ReplacementKind, Variable?, ulong, int, bool, bool, MethodRef?, (ulong, int)?), Attempted> memo = [];
 
     // ---- 入口 ----
 
