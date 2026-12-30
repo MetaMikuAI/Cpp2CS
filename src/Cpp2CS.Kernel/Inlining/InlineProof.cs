@@ -805,6 +805,8 @@ internal sealed class InlineProof
             var needed = new HashSet<Variable>();
             var (starts, impossible, uninitialized) = (0, 0, 0);
             var initializes = evidence.Initializes(method);
+            // 只转一次手的模板调用的是自己字段上的方法（awaiter.IsCompleted 就是 _value.IsCompleted）：两层一起内联时，折回里面那一层写不出接收者。
+            if (template.Forwarded is { } inner && evidence.Opens(inner) && Template(inner) is not null) opened.Add(inner);
             var calls = template.Reach(Any, opened);
             var kept = anchor.Call?.Invocation.Method is { } target && !calls.Any(c => SameMethod(c, target)) && Swallows(template, target) ? target : null;
             if (kept is not null) calls = [.. calls, kept];

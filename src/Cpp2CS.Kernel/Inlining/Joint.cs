@@ -115,6 +115,8 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     public bool Whole { get; private set; }
     /// <summary>模板里真实调用、不可访问的成员又正在其中的方法：它单独编译时没有内联，在调用方里却一起内联了。</summary>
     public IReadOnlySet<MethodRef> Opened { get; init; } = new HashSet<MethodRef>();
+    /// <summary>展开过模板的这种真实调用。</summary>
+    public bool Within { get; private set; }
     /// <summary>反过来：调用方里真实调用、不可访问的方法，模板单独编译时却把它内联了。两侧对不上时，调用方一侧展开它来比。</summary>
     public MethodRef? Kept { get; init; }
     /// <summary>方法体没有事件，也没有对外可见的写入。</summary>
@@ -773,6 +775,7 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     {
         var side = a ? path.A : path.B;
         if (Unfoldable(path, a, evt) is not { } template) return false;
+        Within |= a && !evt.Inlined;
         if (evt.Kind == EventKind.Construct) interpreter.BeginConstruct(side, template, evt);
         else interpreter.Unfold(side, template, evt, null);
         return true;

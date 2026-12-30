@@ -51,6 +51,9 @@ internal sealed class Program
     /// <summary>触发类初始化的显式调用。已经初始化过时它什么也不做；被调方法入口的初始化也常常正是它。</summary>
     public static bool InitializesClass(ManagedInvocation invocation) => invocation is { Receiver: null, Arguments.Count: 1, Method.Method: { Name: "RunClassConstructor", Owner.FullName: "System.Runtime.CompilerServices.RuntimeHelpers" } };
 
+    /// <summary>方法体只做一次调用，转给另一个方法时是那个方法。</summary>
+    public MethodRef? Forwarded => !Cyclic && Units.SelectMany(u => u.Ops).Where(o => o is CallOp or ValueEventOp).Take(2).ToArray() is [var only] && Callee(only) is (var method, false) ? method : null;
+
     /// <summary>方法体中可能产生事件的微指令数，展开的调用按被调方法的算：无环方法体每条路径上的事件数不超过它。</summary>
     /// <param name="opened">模板里对它的真实调用也能展开的方法（<see cref="Joint.Opened"/>）。只增不减，缓存以个数为版本。</param>
     public int EventBound(Func<MethodRef, Program?> templates, IReadOnlySet<MethodRef> opened)

@@ -14,6 +14,7 @@ internal static partial class InlineRulesChecks
         Reach_RaisedByTheRuntime(check);
         Reach_FlagFoldedAway(check);
         Reach_FirstElement(check);
+        Reach_ForwardedToOwnField(check);
     }
 
     /// <summary>using (scope) 的 Dispose 是显式实现的，私有：源码写的是受约束的接口调用，去虚化成了直接调用。</summary>
@@ -122,5 +123,44 @@ internal static partial class InlineRulesChecks
         check.Equal(0UL, Index(terms.Compare(Cond.Ne, given, terms.Constant(0, 32))), "可达：第一个元素的下标检查写成长度非零");
         check.Equal(3UL, Index(terms.Compare(Cond.Uge, given, terms.Constant(4, 32))), "可达：下标是 3 时写成长度至少是 4");
         check.Equal(null, Index(terms.Compare(Cond.Eq, given, terms.Constant(4, 32))), "可达：长度等于某个数不是下标检查");
+    }
+
+    /// <summary>
+    /// Awaiter.IsDone() =&gt; task.Done()，Task.Done() 读自己的私有字段：两层都内联时，折回里面那一层要写 awaiter.task，访问不到，只能整个折回外层。
+    /// 外层自己还调用过别的方法、调用方没有调用时不是它。
+    /// </summary>
+    private static void Reach_ForwardedToOwnField(Assertions check)
+    {
+        foreach (var more in new[] { false, true })
+        {
+            var f = new Lab();
+            var (task, parts) = f.Struct("Task", ("source", f.Object));
+            var (awaiter, held) = f.Struct("Awaiter", ("task", Env.Ref(task)));
+            var (done, isDone) = (f.Instance(task, "Done", f.Object), f.Instance(awaiter, "IsDone", f.Object));
+            var (t, r) = (f.Local(1, f.Object), f.Local(2, f.Object));
+            ManagedValue Self(TypeDef type) => new ArgumentValue(-1, new ByRefRef(Env.Ref(type)), 64);
+            var inner = f.One(done, f.Let(1, t, f.Field(Self(task), parts[0])), f.Call(2, f.Use, null, null, t), new ManagedReturn(3, t));
+            ManagedStatement[] extra = more ? [f.Call(1, f.Look, null, null)] : [];
+            var outer = f.One(isDone, [.. extra, f.Call(2, done, r, new AddressValue(f.Field(Self(awaiter), held[0]))), new ManagedReturn(3, r)]);
+            var caller = f.Caller(f.Object);
+            var (waiting, source) = (f.Local(3, Env.Ref(awaiter)), f.Local(4, f.Object));
+            var result = f.Fold(caller, f.One(caller, f.Call(0x10, f.Method(f.Pool, "Make", Env.Ref(awaiter)), waiting, null), f.Let(0x11, source, f.Field(f.Field(waiting, held[0], 0x11), parts[0], 0x11)),
+                f.Call(0x12, f.Use, null, null, source), new ManagedReturn(0x13, source)), (done, inner), (isDone, outer));
+            check.Equal(!more, Lab.Found(result, isDone) is not null, more ? "可达：外层还调用过别的方法" : "可达：转给自己字段的调用一起内联");
+        }
+
+        // Info.Get(c) { Ensure(c); return label; }，Ensure 在 label 为空时才用到 c，取它的 current 登记之后填进去。调用方只读 label、随即经它调用：为空时两边都抛空引用，写成 Get(null) 行为相同，
+        // 却凭空多出一次调用。
+        var g = new Lab();
+        var (maker, info) = (g.Class("Maker"), g.Class("Info"));
+        var (current, label) = (g.E.AddField(maker, "current", FieldAttributes.Public, g.Object), g.E.AddField(info, "label", FieldAttributes.Private, g.Object));
+        var (ensure, get) = (g.Instance(info, "Ensure", g.E.Void, ("c", Env.Ref(maker))), g.Instance(info, "Get", g.Object, ("c", Env.Ref(maker))));
+        var own = new ArgumentValue(-1, Env.Ref(info), 64);
+        var filled = g.Blocks(ensure, (1, [new ManagedBranch(1, g.Equal(g.Field(own, label), g.Null(g.Object)), Lab.To(2), Lab.To(3))]), (2, [g.Let(2, g.Local(3, g.Object), g.Field(g.Arg(0, Env.Ref(maker)), current)), g.Call(2, g.Use, null, null, g.Local(3, g.Object)), new ManagedStore(2, g.Field(own, label), g.Local(3, g.Object)), new ManagedJump(2, Lab.To(3))]), (3, [new ManagedReturn(3, null)]));
+        var (l, value) = (g.Local(1, g.Object), g.Local(2, g.Object));
+        var reader = g.Caller(g.E.Void, ("info", Env.Ref(info)));
+        var read = g.Fold(reader, g.One(reader, g.Let(0x10, value, g.Field(g.Arg(0, Env.Ref(info)), label, 0x10)), g.NotNull(0x11, value), g.Call(0x12, g.Use, null, null, value), new ManagedReturn(0x13, null)),
+            (ensure, filled), (get, g.One(get, g.Call(1, ensure, null, own, g.Arg(0, Env.Ref(maker))), g.Let(2, l, g.Field(own, label)), new ManagedReturn(3, l))));
+        check.True(Lab.Found(read, get) is null, "可达：模板的真实调用在调用方里没有痕迹时，不当成传了空引用");
     }
 }

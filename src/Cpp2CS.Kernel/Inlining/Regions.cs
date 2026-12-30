@@ -458,7 +458,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             var next = attempt.Solver.Snapshot();
             foreach (var (formal, value) in Narrowing(attempt, unproved)) next.TryAdd(formal, value);
             // 对象形参传的是 null 时，用到它的一边在调用方没有了。没有别的线索才这样猜：它可能只是还没有绑定。
-            if (next.Count == seed.Count)
+            // 展开过模板的真实调用时不猜：那次调用在调用方里没有留下痕迹，多半根本没有发生（只读了它维护的字段）。
+            if (next.Count == seed.Count && !joint.Within)
                 foreach (var formal in Unequal(attempt, unproved)) next.TryAdd(formal, attempt.Terms.Zero64);
             if (next.Count == seed.Count) return null;
             seed = next;
