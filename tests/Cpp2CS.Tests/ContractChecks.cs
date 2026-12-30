@@ -145,6 +145,7 @@ internal static class ContractChecks
         ScalarJoinChecks.Run(check);
         SharedEntryChecks.Run(check);
         MergedPathChecks.Run(check);
+        CallTargetChecks.Run(check);
         SplitWriteChecks.Run(check);
         StackSharingChecks.Run(check);
         InlinedCheckChecks.Run(check);
