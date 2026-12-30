@@ -14,10 +14,19 @@ public sealed partial class ManagedTypes
     public int StorageBits(TypeRef type) => IsReferenceType(type) || type is ByRefRef or PointerRef ? 64
         : Kind(type) is not { } kind ? -1 : kind == TypeKind.Struct ? Size(type) * 8 : Math.Max(1, Bits(type));
 
-    /// <summary>直接字段投影，保留嵌套结构体整体。</summary>
-    public IEnumerable<ValueProjection> Fields(DefinitionRef structure) => Layouts.Of(structure) is { } layout
-        ? layout.Fields.OrderBy(f => f.Offset).Select(f => new ValueProjection([new FieldRef(f.Field, structure)], f.Type,
-            (f.Offset - TypeLayout.ObjectHeaderSize) * 8, StorageBits(f.Type))) : [];
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<TypeLayout, ValueProjection[]> fields = [];
+
+    /// <summary>
+    /// 直接字段投影，保留嵌套结构体整体。同一个类型会问很多遍，状态机有几百个字段，算过就跟着布局记住。
+    /// 含类型形参的不记：形参相等不看绑定，路径里却带着它。
+    /// </summary>
+    public IReadOnlyList<ValueProjection> Fields(DefinitionRef structure)
+    {
+        if (Layouts.Of(structure) is not { } layout) return [];
+        return structure.ContainsGenericParameter() ? Direct(layout) : fields.GetValue(layout, Direct);
+        ValueProjection[] Direct(TypeLayout from) => from.Fields.OrderBy(f => f.Offset).Select(f => new ValueProjection([new FieldRef(f.Field, structure)], f.Type,
+            (f.Offset - TypeLayout.ObjectHeaderSize) * 8, StorageBits(f.Type))).ToArray();
+    }
 
     /// <summary>标量叶子投影；嵌套路径和位偏移只在此展开。</summary>
     public IEnumerable<ValueProjection> Projections(DefinitionRef structure)
