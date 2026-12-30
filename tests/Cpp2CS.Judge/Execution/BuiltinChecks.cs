@@ -45,6 +45,7 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         ForwardingChain();
         UnreadReference();
         UnreadReceiver();
+        DelegateOutputs();
         ConstrainedDispatch();
         HandleReceiver();
         InjectedCall();
@@ -1025,6 +1026,41 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         var (empty, given) = (Called(ignores, false), Called(ignores, true));
         checks.True(empty.Event == given.Event && empty.Given.Length > 0 && empty.Given != given.Given, $"机器码不读接收者：调用事件相同，给的是什么另外记下：{empty} {given}");
         checks.True(Called(reads, false).Event != Called(reads, true).Event, "反例：机器码读接收者，内容不同就是不同的调用");
+    }
+
+    /// <summary>委托调用经 out 传出的值与普通调用一样合成：不写回的话，读到的是调用之前留在那个变量里的内容，两侧的变量各是各的。</summary>
+    private void DelegateOutputs()
+    {
+        // 映像里没有带 out 形参的委托：拿一个只有引用形参的，把第二个形参当成 out。
+        if (facts.Model.Types.FirstOrDefault(t => t.FullName == "System.AssemblyLoadEventHandler")?.Methods.FirstOrDefault(m => m.Name == "Invoke") is not { Parameters: [var sender, var taken] } invoke) { checks.True(false, "映像里有样本委托"); return; }
+        var vehicle = Types.CorlibMethod("System.String", "get_Length")!;
+        try
+        {
+            Declare(taken with { Type = new ByRefRef(taken.Type), Attributes = System.Reflection.ParameterAttributes.Out });
+            var body = new UnitBody(vehicle, (b, il) =>
+            {
+                var result = b.Local(taken.Type);
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldnull);
+                il.Emit(OpCodes.Ldloca, result);
+                il.Emit(OpCodes.Callvirt, b.Method(new(invoke, [], [])));
+                il.Emit(OpCodes.Ldloc, result);
+                il.Emit(OpCodes.Ldnull);
+                il.Emit(OpCodes.Cgt_Un);
+                il.Emit(OpCodes.Ret);
+            });
+            // 各个种子合成的对象有空有不空，有一个不空就分得出写没写回。
+            (string Expected, string? Actual)[] seen = [.. Enumerable.Range(0, 8).Select(seed =>
+            {
+                var world = new World(index, seed, new Hints([], []), null);
+                var side = new CilInterpreter(body.Model(), index).Run(world, body.Definition, vehicle, [StackValue.O(world.Object(new DefinitionRef(invoke.Owner, []), "委托", 0))]);
+                return ($"return 0x{(world.CallWriteBytes(0, 2, taken.Type).Any(x => x != 0) ? 1 : 0)}", side.Result);
+            })];
+            checks.True(seen.All(s => s.Expected == s.Actual) && seen.Any(s => s.Expected != "return 0x0"), $"委托的 out 实参读回合成的值：{string.Join("；", seen)}");
+        }
+        finally { Declare(taken); }
+        // 模型是只读的，只在这里改一下形参的声明，用完放回去。
+        void Declare(ParameterDef second) => typeof(MethodDef).GetProperty(nameof(MethodDef.Parameters))!.SetValue(invoke, new[] { sender, second });
     }
 
     /// <summary>约束到引用类型的虚调用，对象是装箱的值：按运行时类型分派，不触发它的类初始化。约束到这个值类型时是直接调用，照规则触发。</summary>

@@ -132,6 +132,7 @@ internal sealed partial class NativeMachine
         var observable = world.Index.StructAbi.ObservableArguments(side, binding.Invoke, StructAbi.ArgumentTypes(binding.Invoke), inputs);
         side.CommitForCall(inputs, observable);
         DelegateModel.Event(side, binding.Receiver, observable.Skip(1));
+        world.Index.StructAbi.WriteBack(side, binding.Invoke, ordinal, inputs);
         if (signature.Return is { } result)
         {
             var returnType = binding.Invoke.Method.ReturnType.Substitute(binding.Invoke.TypeArguments, binding.Invoke.MethodArguments);
@@ -159,6 +160,7 @@ internal sealed partial class CilInterpreter
         side.CommitForCall(inputs, observable);
         side.CallSites[side.Events.Count] = (site, false, invoke);
         DelegateModel.Event(side, values[0].Bits, observable.Skip(1));
+        index.StructAbi.WriteBack(side, invoke, ordinal, inputs);
         var returnType = invoke.Method.ReturnType.Substitute(invoke.TypeArguments, invoke.MethodArguments);
         return signature.Return is not null ? Load(returnType, side.World.ReturnValue(ordinal, returnType)) : null;
     }
