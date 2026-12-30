@@ -21,7 +21,7 @@ internal static class StackSharingChecks
         Observers(check);
     }
 
-    /// <summary>写入有没有人看：经处理块、经交出去的地址看到的都要算。</summary>
+    /// <summary>写入有没有人看：经处理块、经隐藏的实参、经交出去的地址看到的都要算。</summary>
     private static void Observers(Assertions check)
     {
         var fixture = RuleCheckModel.Build(false);
@@ -60,6 +60,14 @@ internal static class StackSharingChecks
         check.True(Kept(MemoryAccess.Write) && Kept(MemoryAccess.Write, joined: true), "out 实参：抛出时里面可能还是调用之前的内容，处理块读得到，留在内存里");
         check.True(Kept(MemoryAccess.Write, buffer: true) && Kept(MemoryAccess.Write, buffer: true, joined: true), "结果缓冲区一样");
         check.True(!Kept(MemoryAccess.Write, shown: false) && !Kept(MemoryAccess.ReadWrite), "反例：处理块不读；又读又写的调用拿到了之前的内容，处理块读的就是那个局部");
+
+        // 隐藏的 MethodInfo 经同一个栈槽先后传给两次调用，之后那里又放了一个地址交了出去的局部。
+        var hidden = new AbiPiece(Storage.Slot(0), 64, 0);
+        MachineSignature Named(Call call) => call.Arguments.Length == 1 ? new([], null, hidden, 0) : new([Lent(MemoryAccess.ReadWrite, 16)], new(MachineSignature.ReturnIndex, new ByRefRef(fixture.Types.Int64), Transfer.Value, [new(result, 64, 0)], 8, MemoryAccess.None), null, 0);
+        var passing = Promoted(Named, out _, new Block(0) { End = 0x100, Statements = [new Store(0, place, new Load(Input(1), 64)), Calling(4, (hidden.Register, new Load(place, 64))), new Store(8, place, new Load(Input(2), 64)), Calling(12, (hidden.Register, new Load(place, 64))),
+            new Store(16, place, new Entry(abi.Convention.FloatArguments[0])), Calling(20, (pointer, place), (second, Expr.C(0, 64))), new Return(24)] });
+        var kept = passing.Blocks[0].Statements.OfType<Define>().ToDictionary(d => d.Target, d => d.Value);
+        check.True(passing.Blocks[0].Statements.OfType<Call>().Take(2).Select(c => c.Arguments[0] is Use { Variable: var from } ? kept.GetValueOrDefault(from) : null).SequenceEqual([new Load(Input(1), 64), new Load(Input(2), 64)]), $"经栈传递的隐藏实参跟着写进去的那一次走（{string.Join("；", passing.Blocks[0].Statements)}）");
 
         // 同一条语句里别的实参被转发，换掉的还是那次调用：它仍看得到交给它的局部。
         var forwarded = Promoted(c => new([Lent(MemoryAccess.ReadWrite, 8), new(1, fixture.Types.Int64, Transfer.Value, [new(second, 64, 0)], 8, MemoryAccess.None)], new(MachineSignature.ReturnIndex, new ByRefRef(fixture.Types.Int64), Transfer.Value, [new(result, 64, 0)], 8, MemoryAccess.None), null, 0), out _,

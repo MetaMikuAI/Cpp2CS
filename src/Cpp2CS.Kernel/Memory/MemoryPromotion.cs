@@ -64,6 +64,8 @@ internal sealed class MemoryPromotion
     private readonly Dictionary<long, LocalSpace> stackPointers = [];
     private readonly Dictionary<Load, LocalSpace> incoming = new(ReferenceEqualityComparer.Instance);
     private readonly List<Access> accesses = [];
+    /// <summary>隐藏的 MethodInfo 从栈上取走的那一下。里面可能是残留的旧值，划分单元时不算；分开生存期时要跟着写进去的那次走。</summary>
+    private readonly List<Access> hiddenReads = [];
     private readonly List<(Place Place, long? End, int Size, string Reason)> openAccesses = [];
     private Machine.Storage.FrameModel? frame;
     /// <summary>已经给分开的局部用掉几段专用的位置。</summary>
@@ -266,7 +268,7 @@ internal sealed class MemoryPromotion
         var before = regions;
         foreach (var cell in shared)
         {
-            var members = accesses.Where(a => a.Space == cell.Space && a.Offset >= cell.Start && a.Offset < cell.End).ToArray();
+            var members = accesses.Concat(hiddenReads).Where(a => a.Space == cell.Space && a.Offset >= cell.Start && a.Offset < cell.End).ToArray();
             foreach (var member in members) placed.Add(member, member.Offset);
             foreach (var web in Lifetimes.Split(function, [.. members.Select(a => a is { Leaks: true, Size: <= 1 } ? new Lifetimes.Use(a.Site!, cell.Start, cell.End, a.Kind, true) : new(a.Site!, a.Offset, a.End, a.Kind, a.Leaks))], cell.Start, cell.End))
             {
@@ -446,6 +448,7 @@ internal sealed class MemoryPromotion
     private MemoryLayout Partition()
     {
         accesses.Clear();
+        hiddenReads.Clear();
         openAccesses.Clear();
         frame = null;
         CollectDefinitions();
@@ -597,7 +600,11 @@ internal sealed class MemoryPromotion
                     var covered = effects.Select(e => e.Argument).ToHashSet();
                     // 隐藏 MethodInfo 只是方法指针，位置上残留的旧值不是实参；它在栈上而位置不定时，被取走的可能是帧上任何一处的写入。
                     if (shapes(call).Signature?.MethodInfo is { } hidden && call.ArgumentIndex(hidden.Register) is >= 0 and var slot
-                        && (call.Arguments[slot] is not Load { Address: var place } || Resolve(place) is not null)) covered.Add(slot);
+                        && (call.Arguments[slot] is not Load { Address: var place } || Resolve(place) is not null))
+                    {
+                        covered.Add(slot);
+                        if (call.Arguments[slot] is Load { Address: var kept } && Resolve(kept) is var (at, offset)) hiddenReads.Add(new(at, offset, 8, null) { Site = call, Kind = MemoryAccess.Read });
+                    }
                     // 指针实参经合流或下标得到时，它可能指向的每一处都被访问同样大小。
                     foreach (var (argument, size) in PointerArguments(call))
                         if (Resolve(call.Arguments[argument]) is null) Reach(call.Arguments[argument], size, "经合流或下标的地址传给调用");
