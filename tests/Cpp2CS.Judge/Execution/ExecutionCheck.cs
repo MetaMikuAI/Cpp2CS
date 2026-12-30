@@ -326,7 +326,6 @@ internal static partial class ExecutionCheck
         NativeAbiSignature signature;
         try { signature = index.StructAbi.Signature(tested); }
         catch (Unsupported e) { return new Outcome(ExecutionVerdict.NotCheckable, 0, caseCount, 0, $"；{e.Message}", e.Message); }
-        index.StructAbi.Examine(function.Start);
         var executed = definition;
         // 世界按被解释方法体的提示生成，和 CIL 的对照用同一批输入。
         var hints = HintsOf(executed, cecil);

@@ -42,6 +42,7 @@ internal static class RuntimeCalleeChecks
         }
 
         public Listing Through(Expr target) => Add((at, _) => new Call(at, CallKind.Indirect, target));
+        public Listing Leap(Expr target) => Add((at, _) => new IndirectJump(at, target));
         public Listing Unknown() => Add((at, _) => new Opaque(at, "unknown"));
 
         public (Dictionary<ulong, Stmt[]> Program, ulong End) At(ulong start) =>
@@ -403,6 +404,36 @@ internal static class RuntimeCalleeChecks
         }
         check.True(Handled(0), $"{t.Name}：只有外提的处理体读栈实参，也是读过");
         check.True(!Handled(8), $"反例：{t.Name}：处理体读的是下一个槽");
+
+        // 寄存器实参：出口跳到哪里说不清时，在那之前每条路上都已经整个改写、又没有人读过的，仍是不读。
+        var (first, second) = (t.Convention.IntegerArguments[0], t.Convention.IntegerArguments[1]);
+        bool Unread(Storage register, Listing code)
+        {
+            var world = Create(t, new Listing().Back(), change: b => b[Many] = (CodeRegion.Managed, code));
+            return new NativeCalleeFacts(new ProgramFacts(world.Facts), true).UnusedInput(Many, register);
+        }
+        Listing Leaves(Action<Listing> before) { var code = new Listing(); before(code); return code.Leap(new Read(Storage.Gpr(11), 64)); }
+        Expr Table(Storage from) => new Load(new Load(new Read(from, 64), 64), 64);
+        check.True(Unread(first, Leaves(c => c.Let(Storage.Gpr(11), Table(second)).Let(first, new Read(second, 64)))), $"{t.Name}：间接跳转之前改写了第一个实参，没有读过");
+        check.True(!Unread(second, Leaves(c => c.Let(Storage.Gpr(11), Table(second)).Let(first, new Read(second, 64)))), $"反例：{t.Name}：第二个实参读过");
+        check.True(!Unread(first, Leaves(c => c.Let(Storage.Gpr(11), Table(second)))), $"反例：{t.Name}：跳转时第一个实参还是入口的值，去的地方可能读它");
+        check.True(!Unread(first, Leaves(c => c.When(new Compare(Cond.Eq, new Read(second, 64), Expr.C(0, 64)), "leave").Let(first, new Read(second, 64)).Mark("leave").Let(Storage.Gpr(11), Table(second)))), $"反例：{t.Name}：有一条路没有改写");
+        // 虚调用：目标与 MethodInfo 取自同一个虚表项，MethodInfo 是最后一个实参，排在它后面的寄存器没有传东西。
+        var third = t.Convention.IntegerArguments[2];
+        var layout = RuntimeLayoutTable.Get(TargetAbi.Itanium);
+        Listing Virtual(Storage info, long entry, long method, bool stacked = false)
+        {
+            Expr Item(long offset) => new Load(new Binary(BinOp.Add, new Read(Storage.Gpr(10), 64), Expr.C((ulong)(layout.ClassVtable + offset), 64), 64), 64);
+            var code = new Listing().Let(Storage.Gpr(10), new Load(new Read(first, 64), 64)).Let(Storage.Gpr(11), Item(entry)).Let(info, Item(method));
+            if (stacked) code.Put(new Binary(BinOp.Add, new Read(t.Convention.StackPointer, 64), Expr.C((ulong)t.Convention.ShadowSpaceSize, 64), 64), new Read(info, 64));
+            return code.Through(new Read(Storage.Gpr(11), 64)).Back();
+        }
+        var (item, half) = (layout.VirtualInvokeDataSize, layout.VirtualInvokeDataSize / 2);
+        check.True(Unread(third, Virtual(second, item, item + half)), $"{t.Name}：MethodInfo 在第二个寄存器，虚调用没有用到第三个");
+        check.True(!Unread(first, Virtual(second, item, item + half)) && !Unread(second, Virtual(third, item, item + half)), $"反例：{t.Name}：MethodInfo 前面的寄存器是实参");
+        check.True(!Unread(third, Virtual(second, item, half)) && !Unread(third, Virtual(second, half, item)), $"反例：{t.Name}：寄存器里不是这一项的 MethodInfo，说不清它是不是最后一个");
+        // 整数与浮点实参共用位置时，浮点那一位的整数寄存器空着，可以借来把 MethodInfo 搬到栈上；后面的寄存器照样是实参。
+        check.True(!Unread(third, Virtual(second, item, item + half, stacked: true)), $"反例：{t.Name}：MethodInfo 从栈上传，寄存器只是经过");
 
         // 登记过的托管小方法也会在别的翻译单元里展开：哪一边展开都认得，凭两边都调用的、大得不会展开的那个方法找到彼此；它的内容不同、太大或有异常区时不认。
         World Helped(bool copied, Shape shape, Func<CodeFunction, CodeFunction>? change = null)

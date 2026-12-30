@@ -46,6 +46,10 @@ internal static class NativeInputs
         return true;
     }
 
+    /// <summary>有未解析的间接出口时，传递实参的寄存器里不能证明 <see cref="UnreadBeforeIndirectExit"/> 的那些。</summary>
+    public static HashSet<Storage> ReadsBeforeIndirectExit(LiftedFunction lifted, CallingConvention convention) =>
+        [.. convention.IntegerArguments.Concat(convention.FloatArguments).Concat(convention.IndirectResult is { } buffer ? [buffer] : []).Where(r => !UnreadBeforeIndirectExit(lifted, r))];
+
     /// <summary>
     /// 入口处的机器码读了栈实参区的哪些字节，偏移从入口的栈指针算起。提升不成时一律按读过。
     /// lifter 须把外提的处理体展开回来：Windows 的 catch 与 cleanup 是另外的函数，经建立者的帧直接读父函数的栈实参，父函数自己可以一次也不读。
@@ -95,7 +99,8 @@ internal static class NativeInputs
         return reads;
     }
 
-    public static HashSet<Storage>? Reads(LiftedFunction lifted, RuntimeStructLayout layout, Func<Call, Storage, bool>? unused = null, Func<Call, bool>? knownTail = null)
+    /// <param name="convention">给出时，经虚表项的调用不算用到排在 MethodInfo 之后的寄存器（<see cref="Beyond"/>）。</param>
+    public static HashSet<Storage>? Reads(LiftedFunction lifted, RuntimeStructLayout layout, Func<Call, Storage, bool>? unused = null, Func<Call, bool>? knownTail = null, CallingConvention? convention = null)
     {
         var statements = lifted.Function.Blocks.SelectMany(b => b.Statements).ToArray();
         var tails = statements.OfType<Call>().Where(c => c.Kind == CallKind.TailIndirect).ToArray();
@@ -137,8 +142,11 @@ internal static class NativeInputs
                 if (ExprMap.Walk(define.Value).Any(e => e is Load or Intrinsic)) roots.UnionWith(inputs);
             }
             else if (statement is Call call)
+            {
+                var beyond = convention is null ? [] : Beyond(call, statements, layout, convention);
                 roots.UnionWith(Uses([call.Target, .. call.Arguments.Where((value, i) => i >= call.Sources.Length
-                    || !CarriesEntry(value) || !unused(call, call.Sources[i]))]));
+                    || !CarriesEntry(value) || !beyond.Contains(call.Sources[i]) && !unused(call, call.Sources[i]))]));
+            }
             else roots.UnionWith(Uses(ExprMap.Operands(statement)));
         }
         var pending = new Stack<Variable>(roots);
@@ -165,14 +173,37 @@ internal static class NativeInputs
     }
 
     // 已知 vtable 取址及同一对象作为 this，足以证明该跳转是尾调用；所有实参仍参与入口读取分析。
-    private static bool VirtualTail(Call call, Stmt[] statements, RuntimeStructLayout layout)
+    private static bool VirtualTail(Call call, Stmt[] statements, RuntimeStructLayout layout) => VirtualEntry(call, Expanding(statements, 32), layout) is not null;
+
+    private static Func<Expr, Expr> Expanding(Stmt[] statements, int limit)
     {
         var definitions = statements.OfType<Define>().ToDictionary(d => d.Target, d => d.Value);
-        Expr Expand(Expr value, int depth = 32) => depth == 0 ? value : Fold.Simplify(ExprMap.Map(value,
+        Expr Expand(Expr value, int depth) => depth == 0 ? value : Fold.Simplify(ExprMap.Map(value,
             e => e is Use use && definitions.TryGetValue(use.Variable, out var source) ? Expand(source, depth - 1) : null));
-        if (Expand(call.Target) is not Load { Width: 64, Address: Binary { Op: BinOp.Add, Left: Load { Width: 64 } klass, Right: Const offset } }
-            || offset.Value < (ulong)layout.ClassVtable || (offset.Value - (ulong)layout.ClassVtable) % (ulong)layout.VirtualInvokeDataSize != 0)
-            return false;
-        return call.Arguments.Length > 0 && Expand(call.Arguments[0]) == klass.Address;
+        return value => Expand(value, limit);
+    }
+
+    /// <summary>目标取自第一个实参的虚表项时，那个对象的类与这一项的偏移；不是时为 null。</summary>
+    private static (Expr Class, ulong Offset)? VirtualEntry(Call call, Func<Expr, Expr> expand, RuntimeStructLayout layout) =>
+        expand(call.Target) is Load { Width: 64, Address: Binary { Op: BinOp.Add, Left: Load { Width: 64 } klass, Right: Const { Value: var offset } } }
+            && offset >= (ulong)layout.ClassVtable && (offset - (ulong)layout.ClassVtable) % (ulong)layout.VirtualInvokeDataSize == 0
+            && call.Arguments.Length > 0 && expand(call.Arguments[0]) == klass.Address ? (klass, offset) : null;
+
+    /// <summary>
+    /// 虚调用没有传东西的整数寄存器。虚表项里方法指针在前、MethodInfo 在后，MethodInfo 总是最后一个整数实参：
+    /// 目标与某个寄存器里的 MethodInfo 取自同一项时，排在这个寄存器后面的都是残值。被调方要到运行时才知道，按约定列出的全部寄存器里只有这些能排除。
+    /// </summary>
+    private static HashSet<Storage> Beyond(Call call, Stmt[] statements, RuntimeStructLayout layout, CallingConvention convention)
+    {
+        if (call is not { Kind: CallKind.Indirect or CallKind.TailIndirect, Op: null }) return [];
+        // 从调用往回只有几次搬运、一次取类、一次取项。
+        const int Depth = 8;
+        var expand = Expanding(statements, Depth);
+        if (VirtualEntry(call, expand, layout) is not var (klass, offset)) return [];
+        var info = new Load(new Binary(BinOp.Add, klass, Expr.C(offset + (ulong)convention.StackPointer.Width / 8, 64), 64), 64);
+        var last = Array.FindIndex(convention.IntegerArguments, register => Array.IndexOf(call.Sources, register) is >= 0 and var at && expand(call.Arguments[at]) == info);
+        // 存进内存或栈槽的，那个寄存器可能只是把 MethodInfo 搬到栈实参区时经过的：整数与浮点实参共用位置时，浮点那一位的整数寄存器空着，后面的却是实参。
+        if (last < 0 || statements.Any(s => (s is Store store ? store.Value : s is Define { Target.Storage.Bank: not (Bank.Gpr or Bank.Temp), Value: var kept } ? kept : null) is { } value && expand(value) == info)) return [];
+        return [.. convention.IntegerArguments.Skip(last + 1)];
     }
 }

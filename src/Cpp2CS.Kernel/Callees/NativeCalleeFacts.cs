@@ -112,10 +112,12 @@ internal sealed class NativeCalleeFacts(ProgramFacts facts, bool recoverUnusedIn
         var delegates = recoverUnusedInputs ? DelegateCallNormalizer.InputReads(facts, lifted.Function) : [];
         var interfaceTails = InterfaceTailProof.Find(lifted.Function, call => call is { Kind: CallKind.Direct or CallKind.Tail, Target: Const target } && facts.Code.RegionOf(target.Value) != CodeRegion.Managed && facts.Helpers.At(target.Value)?.Kind == HelperKind.InterfaceLookup, facts.RuntimeLayout, abi.Convention);
         // 委托尾跳转沿用完整布局与 Invoke ABI 证明；原始字段读取仍参与入口依赖分析。
-        return Cpp2CS.Machine.Lifting.NativeInputs.Reads(lifted, facts.RuntimeLayout,
+        var known = Cpp2CS.Machine.Lifting.NativeInputs.Reads(lifted, facts.RuntimeLayout,
             recoverUnusedInputs ? (call, input) => delegates.TryGetValue(call, out var used) ? !used.Contains(input)
                 : call is { Op: null, Kind: CallKind.Direct or CallKind.Tail, Target: Const target } && (facts.IdleMethodInfo(target.Value) == input || UnusedInput(target.Value, input)) : null,
-            call => delegates.ContainsKey(call) || interfaceTails.Contains(call));
+            call => delegates.ContainsKey(call) || interfaceTails.Contains(call), Convention);
+        // 有去向不明的间接出口时逐个寄存器看：在那之前已经整个改写、又没有人读过的，去了哪里都读不到入口的值。
+        return known ?? Cpp2CS.Machine.Lifting.NativeInputs.ReadsBeforeIndirectExit(lifted, Convention);
     }
 
     private static bool Overridable(Cpp2CS.Model.MethodDef method) => method.IsOverridable;

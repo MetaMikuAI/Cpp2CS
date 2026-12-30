@@ -87,23 +87,20 @@ public sealed partial class TypeOracle
         : callee.Concrete(callee.Method.Parameters[index].Type);
 
     /// <summary>
-    /// 原生被调方不读取的位置，只有无法按签名解释时才用类型正确的无关值。寄存器被前一次调用破坏之后没有再写过，也说明被调方不读它：
-    /// C++ 里实参总是有值的，只有编译器查过被调方的代码、知道它不用这个形参，才会不给。
+    /// 原生被调方不读取的位置，只有无法按签名解释时才用类型正确的无关值。不读要由被调方自己的机器码说明：调用点上的寄存器被前一次调用破坏之后没有再写过，
+    /// 可能是编译器省掉了不用的实参，也可能是它查过前一次调用的机器码、知道那里不动这个寄存器，里面就是要传的值；前一次调用的返回值认错了也是这个样子。
     /// </summary>
     public ArgumentSupply Supply(CallShape shape, MachineValue value, TypeRef type, Sym content)
     {
-        var parts = SymTable.Segments(content);
-        var missing = parts.All(p => p is UndefSym or UnknownSym { Kind: UnknownKind.Clobbered });
-        var registers = value.Pieces.Select(p => p.Register).ToArray();
-        // 只有一部分没有定义的（按窄类型返回的高位）仍要给，不算省掉。
-        var omitted = missing && !parts.Any(p => p is UndefSym) && shape.Call is { Op: null, Kind: CallKind.Direct or CallKind.Tail };
-        if (value.Transfer is not (Transfer.Value or Transfer.Reference) || registers.Length == 0 || !omitted && !registers.All(shape.Unused.Contains)) return ArgumentSupply.Content;
+        if (value.Transfer is not (Transfer.Value or Transfer.Reference) || value.Pieces.Length == 0 || !value.Pieces.All(p => shape.Unused.Contains(p.Register))) return ArgumentSupply.Content;
         // ref 实参：寄存器里不是哪个变量的地址时，随便哪个那种类型的变量都一样。值类型的接收者也是 ref。
         if (value.Transfer == Transfer.Reference)
             return value.Size > 0 && type is ByRefRef { Element: var element } && !SharedTypes.IsVariableSized(element)
                 && SymTable.Resolve(content) is not LocalSym && TypeOf(content) is not (ByRefRef or PointerRef)
                 && Locate(content, Math.Max(8, value.Size * 8)) is null && Pointed(content, element) is null
                     ? value.Index < 0 && !method.Method.IsStatic && type.Equals(Parameter(-1)) ? ArgumentSupply.This : ArgumentSupply.Default : ArgumentSupply.Content;
+        // 整个没有内容的谈不上解释；φ 的某一路没有内容时仍看别的路。
+        var missing = SymTable.Segments(content).All(p => p is UndefSym or UnknownSym { Kind: UnknownKind.Clobbered });
         if (!missing && Interpretable(content, type, [])) return ArgumentSupply.Content;
         if (value.Index < 0 && !method.Method.IsStatic && Parameter(-1) is { } self && (self.Equals(type) || types.IsAssignable(self, type))) return ArgumentSupply.This;
         return ManagedTypes.IsReferenceType(type) || types.Kind(type) is TypeKind.Int or TypeKind.Bool or TypeKind.Float or TypeKind.Double or TypeKind.Pointer or TypeKind.Struct

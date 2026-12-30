@@ -989,13 +989,6 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         checks.True(loose.Verdict == ExecutionVerdict.Partial && loose.Matches == loose.TotalCases && loose.Detail.Contains("被调方不读的 ref 实参两侧不同"),
             $"只有不读的 ref 实参不同，应当部分一致：{loose.Verdict.Label()} {loose.Matches}/{loose.TotalCases} {loose.Detail}");
         checks.Equal(ExecutionVerdict.Mismatch.Label(), Outcome(false).Verdict.Label(), "另一个实参也不同，应当不一致");
-        // 机器码里没有给出这个实参时，寄存器里是残值，两侧不同不算数；给出的实参照旧要一致。
-        judge.Omits(inner, 1);
-        var omitted = Outcome(false);
-        checks.True(omitted.Verdict == ExecutionVerdict.Partial && omitted.Matches == omitted.TotalCases, $"没有给出的实参不同，不算不一致：{omitted.Verdict.Label()} {omitted.Matches}/{omitted.TotalCases} {omitted.Detail}");
-        judge.Omits(inner, 0);
-        checks.Equal(ExecutionVerdict.Mismatch.Label(), Outcome(false).Verdict.Label(), "没有给出的是另一个，这一个不同仍是不一致");
-        judge.Omits(inner);
     }
 
     /// <summary>约束到引用类型的虚调用，对象是装箱的值：按运行时类型分派，不触发它的类初始化。约束到这个值类型时是直接调用，照规则触发。</summary>
