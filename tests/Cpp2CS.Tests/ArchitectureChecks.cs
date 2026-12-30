@@ -2742,6 +2742,8 @@ internal static class ArchitectureChecks
             .GroupBy(e => e.Method!).ToDictionary(g => g.Key, g => g.Select(e => e.Address).ToHashSet());
         check.True(entries.Definitions.Where(e => e.Instance.Method.Address == 0)
             .All(e => generic.TryGetValue(e.Instance, out var bodies) && bodies.Contains(e.Address)), "泛型定义见证来自方法本体注册");
+        var wrapped = facts.Registrations.Entries.Where(e => e.Kind == EntryKind.ReversePInvoke).ToArray();
+        check.True(wrapped.Length > 0 && wrapped.All(e => e.Method?.Method.IsStatic == true), $"原生回调托管的包装对应的都是静态方法：{string.Join("、", wrapped.Select(e => e.Method).Distinct())}");
     }
 
     private static void Barriers(Assertions check, ManagedTypes types)

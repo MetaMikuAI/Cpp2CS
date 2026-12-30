@@ -87,8 +87,9 @@ namespace Cpp2CS.Input
                     var token = U32(tuple);
                     var index = I32(tuple + 4);
                     var generic = I32(tuple + (ulong)format.Offset("ReversePInvokeTupleGenericMethod"));
-                    MethodRef? method = generic >= 0 && generic < model.MethodSpecs.Count ? model.MethodSpecs[generic]
-                        : tokens.TryGetValue(token, out var def) ? new MethodRef(def, [], []) : null;
+                    // 不是泛型的方法那个序号填的是 0，不是第 0 个泛型实例：实例的定义就是令牌说的方法时才用它。
+                    MethodRef? method = !tokens.TryGetValue(token, out var def) ? null
+                        : generic >= 0 && generic < model.MethodSpecs.Count && model.MethodSpecs[generic].Method == def ? model.MethodSpecs[generic] : new MethodRef(def, [], []);
                     if (index < 0 || index >= reverseWrappers.Length) { problems.Add($"{name} 反向 P/Invoke 序号越界 {index}"); continue; }
                     Add(reverseWrappers[index], EntryKind.ReversePInvoke, method, index, name);
                 }
