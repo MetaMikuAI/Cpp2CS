@@ -15,7 +15,9 @@ internal static class MathImportNormalizer
         return new Select(new Compare(Cond.FEq, input, integral), signedZero, new Binary(BinOp.FSub, input, integral, 64), 64);
     }
 
-    internal static bool Run(MachineFunction function, Func<Variable> fresh, CallingConvention convention)
+    /// <param name="privateHome">入口 SP 之上归本函数使用的一段；结果也可以放在那里。</param>
+    /// <param name="splits">这个地址是 modf：静态链接时没有导入名，由登记给它的内部调用 System.Math.ModF 指明。</param>
+    internal static bool Run(MachineFunction function, Func<Variable> fresh, CallingConvention convention, (long Start, long End)? privateHome = null, Func<ulong, bool>? splits = null)
     {
         var changed = false;
         foreach (var block in function.Blocks)
@@ -61,11 +63,11 @@ internal static class MathImportNormalizer
                 }
                 if (block.Statements[i] is not Call
                     {
-                        Kind: CallKind.Direct, Op: { Kind: OpKind.Import, Operand: "modf" },
-                        Arguments: [var operand, FrameAddress { Offset: < 0 } frame],
+                        Kind: CallKind.Direct, Op: null or { Kind: OpKind.Import, Operand: "modf" },
+                        Arguments: [var operand, FrameAddress frame],
                         Results: [var register], Defines: [{ } result]
-                    } call || register != convention.FloatResults[0]
-                    || frame.Offset + 8 > 0 || operand.Width < 64) continue;
+                    } call || call.Op is null && !(call.Target is Const target && splits?.Invoke(target.Value) == true) || register != convention.FloatResults[0]
+                    || frame.Offset + 8 > 0 && !(privateHome is var (start, end) && frame.Offset >= start && frame.Offset + 8 <= end) || operand.Width < 64) continue;
                 var input = fresh(); var integral = fresh();
                 var value = new Use(input, 64); var integer = new Use(integral, 64);
                 block.Statements.RemoveAt(i);

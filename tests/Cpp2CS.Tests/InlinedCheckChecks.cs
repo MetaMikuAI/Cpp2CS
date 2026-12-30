@@ -6,6 +6,8 @@ using Cpp2CS.Machine.Flow;
 using Cpp2CS.Machine.Ssa;
 using Cpp2CS.Recovery;
 using Cpp2CS.Recovery.Calls;
+using Cpp2CS.Recovery.Shape;
+using Cpp2CS.Recovery.Typing;
 using Cpp2CS.Recovery.Values;
 
 namespace Cpp2CS.Tests;
@@ -67,6 +69,8 @@ internal static class InlinedCheckChecks
         FarThrows(check, facts);
         Handles(check, facts);
         SavedMethodInfo(check, facts);
+        Splitting(check, facts, fixture);
+        SplitNumber(check, facts);
         FreshObjects(check);
     }
 
@@ -258,6 +262,45 @@ internal static class InlinedCheckChecks
         check.True(!Recovered(new Use(Other, 64)), "反例：存的是普通实参，它可以按 ref 传出去再改");
         check.True(!Recovered(entry, new Call(6, CallKind.Direct, Expr.C(0x4000, 64)) { Arguments = [slot], Sources = [Storage.Gpr(0)] }), "反例：槽的地址交了出去");
         check.True(!Recovered(entry, new Store(6, new FrameAddress(-0x44), Expr.C(0, 64))), "反例：槽里又写过别的");
+    }
+
+    /// <summary>几条路径各查一个类或各访问一个静态字段，共用的那次比较或访问按路径分开。</summary>
+    private static void Splitting(Assertions check, ProgramFacts facts, RuleCheckModel.Fixture fixture)
+    {
+        var (first, second) = (new Symbol(SymbolKind.Class, Type("First", false)), new Symbol(SymbolKind.Class, Type("Second", false)));
+        int Splits(Expr left, Expr right, Func<Expr, Stmt[]> use)
+        {
+            var function = Graph((0, [new Branch(0, Some, 0x10, 0x20)]), (0x10, [new Define(0x10, T(1), left), new Jump(0x18, 0x30)]), (0x20, [new Define(0x20, T(2), right), new Jump(0x28, 0x30)]),
+                (0x30, [new Phi(0x30, T(3), [T(1), T(2)]), .. use(V(3))]), (0x40, [new Return(0x40)]), (0x50, [new Return(0x50) { Value = Expr.C(1, 64) }]));
+            return PathSplitting.Run(function, f => ValueModel.Build(f, new MergedPathChecks.Arguments()), values => new TypeOracle(fixture.Types, facts, new(fixture.Callers["Store"], [], []), c => new(c, [], null), values),
+                new ConservativeCallModel(facts.Abi.Convention), new SplitLabels());
+        }
+        Stmt[] Compared(Expr chosen) => [new Define(0x34, T(4), new Load(new Use(Object, 64), 64)), new Branch(0x38, new Compare(Cond.Ne, V(4), chosen), 0x40, 0x50)];
+        Stmt[] Moved(Expr chosen) => [Op(0x34, OpKind.CopyGenericValue, fixture.Types.Int64, new FrameAddress(-0x20), chosen), new Jump(0x38, 0x40)];
+        Stmt[] Written(Expr chosen) => [new Store(0x34, new Binary(BinOp.Add, new Symbol(SymbolKind.StaticFields, first.Value), chosen, 64), new Use(Object, 64)), new Jump(0x38, 0x40)];
+        check.True(Splits(first, second, Compared) == 1, "拿来比较的类由合流选出：每条路径各查一个类");
+        check.True(Splits(first, first, Compared) == 0 && Splits(new Use(Object, 64), new Use(Other, 64), Compared) == 0, "反例：两条路径是同一个类，或选的不是类");
+        check.True(Splits(new FrameAddress(-0x40), new Load(Add(new Use(Object, 64), 0x10), 64), Moved) == 1, "运行时操作要访问的位置由合流选出：每条路径各访问一处");
+        check.True(Splits(new Use(Object, 64), new Use(Object, 64), Moved) == 0, "反例：两条路径是同一处");
+        check.True(Splits(Expr.C(0x10, 64), Expr.C(0x20, 64), Written) == 1, "写入的静态字段由合流的偏移选出：每条路径各写一个字段");
+        check.True(Splits(Expr.C(0x10, 64), Expr.C(0x10, 64), Written) == 0 && Splits(Expr.C(0x10, 64), new Use(Other, 64), Written) == 0, "反例：偏移相同，或有一条路径的偏移不是常量");
+    }
+
+    /// <summary>静态链接的 modf 没有导入名，由登记给它的内部调用指明；结果可以放在归本函数用的实参回存区。</summary>
+    private static void SplitNumber(Assertions check, ProgramFacts facts)
+    {
+        var convention = Front.X64.X64Machine.CreateWin64Convention();
+        bool Replaced(long place, bool named = true)
+        {
+            var block = new Block(0) { Statements = [new Call(0, CallKind.Direct, Expr.C(0x7000, 64)) { Arguments = [new Use(new Variable(Storage.Vec(0), 0), 128), new FrameAddress(place)], Sources = [Storage.Vec(0), convention.IntegerArguments[1]],
+                Results = [convention.FloatResults[0]], Defines = [new(convention.FloatResults[0], 1)] }, new Return(4)] };
+            var next = 100;
+            MathImportNormalizer.Run(new() { Entry = 0, Range = new(0, 8, CodeRegion.Managed, default), Blocks = [block] }, () => T(next++), convention, (8, 40), address => named && address == 0x7000);
+            return !block.Statements.OfType<Call>().Any();
+        }
+        check.True(Replaced(-0x20) && Replaced(0x18), "整数部分写进局部或回存区：拆成算式");
+        check.True(!Replaced(0x18, named: false), "反例：那个地址没有登记成取整数部分的内部调用");
+        check.True(!Replaced(0x24) && !Replaced(0x28), "反例：写到了回存区之外，那里是调用方的");
     }
 
     /// <summary>以刚分配或刚装箱的对象的虚方法建委托：对象的类是确定的，虚表槽上就是那个方法。</summary>

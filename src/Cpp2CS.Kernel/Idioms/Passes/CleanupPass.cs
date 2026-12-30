@@ -9,8 +9,7 @@ internal static class CleanupPass
     {
         state.Result.Errors.AddRange(Lowering.Cleanup(state.function));
         // 规则看到的表达式不含私有栈槽的搬运：转发后再清理一次。
-        var privateHome = state.facts.Abi.Convention.PrivateHomeRange(state.facts.Abi.DataLayout);
-        while (Cpp2CS.Machine.Storage.FrameForwarding.Run(state.function, state.owner.CallEffects, privateHome))
+        while (Cpp2CS.Machine.Storage.FrameForwarding.Run(state.function, state.owner.CallEffects, state.PrivateHome))
             state.Result.Errors.AddRange(Lowering.Cleanup(state.function));
         state.removed.Clear();
         state.defs = new Defs(state.function, state.facts.RuntimeLayout);

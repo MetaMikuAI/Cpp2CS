@@ -3,6 +3,7 @@ using Cpp2CS.Ir;
 using Cpp2CS.Machine.Flow;
 using Cpp2CS.Machine.Ssa;
 using Cpp2CS.Recovery.Control;
+using Cpp2CS.Recovery.Runtime;
 using Cpp2CS.Recovery.Typing;
 using Cpp2CS.Recovery.Values;
 
@@ -91,11 +92,30 @@ internal static class PathSplitting
                             || call.Op is not null && SymTable.Resolve(s) is EntitySym { Symbol.Kind: SymbolKind.Class }))
                         || Entities(phi, call.Op is not null) is { Count: > 1 }))
                         yield return phi;
+                // 运行时操作按位置访问的输入。
+                if (call.Op is { } op)
+                    foreach (var input in RuntimeOps.Of(op.Kind)?.Inputs?.Invoke(call, [.. operands.Skip(1).Take(call.OriginalArgumentCount)], oracle) ?? [])
+                        if (input.Kind == RuntimeInputKind.Location && oracle.Locate(input.Value, -1) is null) yield return input.Value;
                 break;
         }
         foreach (var operand in operands)
             foreach (var read in Reads(operand))
                 if (oracle.Locate(read.Address, read.Width) is null) yield return read.Address;
+        // 几次内联的类型检查共用最后那次比较时，要找的类由 φ 选出：各路径各检查一个类。
+        foreach (var tested in Tested(operands))
+            if (Entities(tested, runtime: true) is { Count: > 1 }) yield return tested;
+    }
+
+    /// <summary>拿来比较的合流值，比较可以是选择的条件或逻辑运算的一部分。</summary>
+    private static IEnumerable<PhiSym> Tested(IEnumerable<Sym> operands)
+    {
+        foreach (var operand in operands.Select(SymTable.Resolve))
+            if (operand is OpSym { Op.Kind: OperatorKind.Compare } compare)
+                foreach (var side in compare.Args.Select(SymTable.Resolve).OfType<PhiSym>()) yield return side;
+            else if (operand is OpSym { Width: 1 } logic)
+                foreach (var side in Tested(logic.Args)) yield return side;
+            else if (operand is OpSym { Op.Kind: OperatorKind.Select, Args: [var condition, ..] })
+                foreach (var side in Tested([condition])) yield return side;
     }
 
     /// <summary>
@@ -210,6 +230,10 @@ internal static class PathSplitting
     private static bool Distinct(Sym sym, Block block, TypeOracle oracle)
     {
         var root = Root(SymTable.Resolve(sym));
+        // 同一个对象或静态区，偏移由本块的 φ 选出：各路径访问的是它的不同字段。
+        if (root is OpSym { Op.Kind: OperatorKind.Binary, Args: [var left, var right] } sum && sum.Op.Binary == BinOp.Add
+            && (Chosen(left) ?? Chosen(right)) is { } offsets) return offsets.Count > 1;
+        HashSet<ulong>? Chosen(Sym part) => SymTable.Resolve(part) is PhiSym chosen && ReferenceEquals(chosen.Block, block) && Constants(chosen, []) is { } values ? values : null;
         if (root is not PhiSym phi || !ReferenceEquals(phi.Block, block) || phi.Sources.Any(s => s is null)) return false;
         // 多层合流的实体选择：先拆外层，φ 随之下移到前驱，下一轮再拆。
         if (phi.Sources.Any(s => SymTable.Resolve(s!) is PhiSym) && Entities(phi, true, addresses: true) is { } entities) return entities.Count > 1;
@@ -219,6 +243,16 @@ internal static class PathSplitting
         var identities = new HashSet<object>();
         var expanded = new HashSet<PhiSym>();
         return phi.Sources.All(s => Leaves(SymTable.Resolve(s!), 0, phi, oracle, expanded, identities)) && identities.Count > 1;
+    }
+
+    /// <summary>合流值可能是哪几个常量，来源可以又是合流；有来源不是常量时为 null。</summary>
+    private static HashSet<ulong>? Constants(PhiSym phi, HashSet<ulong> values, int depth = 0)
+    {
+        if (depth > 4) return null;
+        foreach (var source in phi.Sources)
+            if ((source is null ? null : SymTable.Resolve(source)) is ConstSym constant) values.Add(constant.Value);
+            else if (source is null || SymTable.Resolve(source) is not PhiSym nested || Constants(nested, values, depth + 1) is null) return null;
+        return values;
     }
 
     /// <summary>把来源的身份（经嵌套 φ 展开，计入沿途的常量偏移）加入 identities；有来源的身份未知时为 false。</summary>

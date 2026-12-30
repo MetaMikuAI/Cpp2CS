@@ -3,7 +3,7 @@ using Cpp2CS.Ir;
 
 namespace Cpp2CS.Idioms;
 
-/// <summary>合流后的首个地址读取分发到必经前驱，保留读取顺序和异常区域。</summary>
+/// <summary>合流后的首个地址读取分发到必经前驱，保留读取顺序和异常区域。读的是同一个对象的几个字段之一时，前面隔着别的读取也算：读取之间没有先后。</summary>
 internal static class AddressPhiLoads
 {
     /// <param name="types">查表达式的类型，用来认定同一个接收者的字段；为 null 时不作这种认定。</param>
@@ -30,10 +30,11 @@ internal static class AddressPhiLoads
             _ => false,
         };
         var changed = false;
-        foreach (var block in function.Blocks.ToArray())
+        foreach (var (block, read) in function.Blocks.ToArray().Where(b => !b.IsLandingPad && b.Predecessors.Count >= 2)
+            .SelectMany(b => b.Statements.TakeWhile(s => s is Phi or Nop or Define).OfType<Define>().ToArray().Select(d => (b, d))))
         {
-            if (block.IsLandingPad || block.Statements.FirstOrDefault(s => s is not (Phi or Nop)) is not Define read
-                || block.Predecessors.Count < 2 || block.Predecessors.Any(p => p == block || p.Handler != block.Handler || !p.NormalSuccessors.Contains(block))) continue;
+            if (block.Predecessors.Any(p => p == block || p.Handler != block.Handler || !p.NormalSuccessors.Contains(block))) continue;
+            var first = ReferenceEquals(block.Statements.First(s => s is not (Phi or Nop)), read);
             var value = read.Value;
             while (value is Ir.Convert { Kind: ConvKind.ZeroExtend or ConvKind.SignExtend or ConvKind.Truncate } conversion)
                 value = conversion.Operand;
@@ -45,12 +46,12 @@ internal static class AddressPhiLoads
             // 基址和索引可分别合流；同一前驱的所有来源一起代入，不能交叉组合。
             var addresses = Enumerable.Range(0, block.Predecessors.Count).Select(i => Fold.Simplify(Expand(ExprMap.Map(address,
                 e => e is Use use && merged.TryGetValue(use.Variable, out var phi) ? new Use(phi.Sources[i], use.Width) : null)))).ToArray();
-            if (addresses.Any(e => !Pure(e) || ExprMap.Walk(e).OfType<Use>().Any(u => merged.ContainsKey(u.Variable)))) continue;
+            if (addresses.Any(e => !Pure(e) || ExprMap.Walk(e).OfType<Use>().Any(u => merged.ContainsKey(u.Variable) || !first && block.Statements.Any(s => s is Define local && local.Target == u.Variable)))) continue;
             // 分别合流的扩展限于变址常量表，以及同一对象加不同的常量（源码是按条件选字段，不是对选出的对象取字段）；
             // 普通字段、数组保留原读取形态，供后续访问器认回。
             var direct = load.Address is Use pointer && merged.ContainsKey(pointer.Variable);
             var critical = block.Predecessors.Any(p => p.NormalSuccessors.Count() != 1);
-            if ((critical || !direct && addresses.Any(e => e is not Binary { Op: BinOp.Add, Right: Const, Left: Binary { Op: BinOp.Shl, Right: Const scale } }
+            if ((critical || !first || !direct && addresses.Any(e => e is not Binary { Op: BinOp.Add, Right: Const, Left: Binary { Op: BinOp.Shl, Right: Const scale } }
                 || scale.Value > 3 || (1UL << (int)scale.Value) != (ulong)load.Width / 8))
                 && !SelectedAddressLoads.FieldsOfOne(types, addresses, load.Width)) continue;
             // 浮点相等由两条分支组成，编译器只能让偏移合流；有的入边是条件分支的一侧，读取放进这条边上新加的块。

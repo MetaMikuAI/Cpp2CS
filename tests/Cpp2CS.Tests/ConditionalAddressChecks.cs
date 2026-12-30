@@ -248,6 +248,8 @@ internal static class ConditionalAddressChecks
         }
         Split("各入边都无条件", Add(self, merged), 0x14, 0x10, 32, (_, left, right, _) => Unconditional(left, right));
 
+        Split("前面隔着另一次读取", Add(merged, self), 0x14, 0x10, 32, (_, _, _, join) => join.Statements.Insert(1, new Define(0x18, Temp(8), new Load(Add(self, C(0x20)), 64))));
+        Kept("读取的地址取自合流块里刚读出的对象", Add(merged, new Use(Temp(8), 64)), edit: (_, _, _, join) => join.Statements.Insert(1, new Define(0x18, Temp(8), new Load(Add(self, C(0x40)), 64))));
         Kept("一条入边的偏移在填充里", Add(merged, self), one: 0x1a, other: 0x18, width: 8);
         Kept("一条入边只覆盖字段的一半", Add(merged, self), one: 0x12, other: 0x18, width: 8);
         Kept("数组元素", Add(merged, new Use(Temp(6), 64)), one: 0x24, other: 0x20, edit: (entry, _, _, _) => entry.Statements.Insert(0, new Define(0, Temp(6), new Load(Add(self, C(0x30)), 64))));

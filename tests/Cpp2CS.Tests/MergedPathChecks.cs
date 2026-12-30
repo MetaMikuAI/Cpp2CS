@@ -612,7 +612,7 @@ internal static class MergedPathChecks
         check.True(!Promoted(true), "反例：那个槽的地址也交了出去，别人拿得到局部的地址");
     }
 
-    private sealed class Arguments : IValueEnvironment
+    internal sealed class Arguments : IValueEnvironment
     {
         public Sym? Entry(SymTable syms, Storage storage) => syms.Arg((int)storage.Index, 64);
         public Sym? CallResult(SymTable syms, Call call, int index, IReadOnlyList<Sym> arguments) => null;

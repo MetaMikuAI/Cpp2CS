@@ -11,6 +11,8 @@ internal sealed class IdiomState(IdiomRewriter owner, MachineFunction function, 
     internal readonly IdiomRewriter owner = owner;
     internal readonly MachineFunction function = function;
     internal readonly ProgramFacts facts = owner.facts;
+    /// <summary>入口 SP 之上归本函数使用的一段；平台没有时为 null。</summary>
+    internal readonly (long Start, long End)? PrivateHome = owner.facts.Abi.Convention.PrivateHomeRange(owner.facts.Abi.DataLayout);
     internal readonly HashSet<Block> removed = [];
     internal readonly Dictionary<Variable, object> interfaceData = new();
     /// <summary>泛型虚方法解析结果（MethodInfo*）→ 方法。</summary>
