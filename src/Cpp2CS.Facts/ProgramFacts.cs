@@ -1,9 +1,12 @@
 using Cpp2CS.Image;
+using Cpp2CS.Ir;
 using Cpp2CS.Machine.Flow;
 using Cpp2CS.Machine.Lifting;
 using Cpp2CS.Runtime;
 
 namespace Cpp2CS.Facts;
+
+using Storage = Cpp2CS.Ir.Storage;
 
 /// <summary>基础事实与派生事实的只读组合；初始化转发保留构造兼容性。</summary>
 public sealed class ProgramFacts : IFunctionFacts
@@ -34,6 +37,17 @@ public sealed class ProgramFacts : IFunctionFacts
     public IUnregisteredFacts Unregistered { get; init; } = EmptyFactTables.Unregistered;
     public IAdjustorFacts AdjustorTargets { get; init; } = EmptyFactTables.Adjustors;
     public CodeEntry[] EntriesAt(ulong address) => Base.EntriesAt(address);
+
+    /// <summary>
+    /// target 上都是非泛型方法时，隐藏 MethodInfo 实参所在的寄存器。它对这样的方法不带信息，原函数转传自己的，编译器也可以留着别的内容不管：
+    /// 流进这个位置不算读取。有泛型方法、位置不同或在栈上时为 null。
+    /// </summary>
+    public Storage? IdleMethodInfo(ulong target)
+    {
+        var methods = EntriesAt(target).Select(e => e.Method).OfType<MethodRef>().ToArray();
+        if (methods.Length == 0 || methods.Any(m => m.TypeArguments.Count + m.MethodArguments.Count + m.Method.GenericParameters.Count + m.Method.Owner.GenericParameters.Count > 0)) return null;
+        return methods.Select(m => Abi.Classify(m, out _)?.MethodInfo?.Register).Distinct().ToArray() is [{ Bank: Bank.Gpr } only] ? only : null;
+    }
 
     ImageDocument IFunctionFacts.Image => Base.Model.Image;
     bool IFunctionFacts.PromoteFrameSlots => Base.Options.PromoteFrameSlots;

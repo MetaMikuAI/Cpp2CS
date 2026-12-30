@@ -52,9 +52,16 @@ internal sealed class NormalizedShapes(BaseFacts facts)
     /// 调用真正传给被调方的实参：去掉不带信息的 MethodInfo，标量浮点只留有定义的低位。被调方可能从栈上取实参时为 null，那部分内容不在调用里。
     /// 运行时函数里实参超出寄存器的只有约束调用，它只出现在完全共享的泛型代码里，那里的副本本来就不认。
     /// </summary>
-    private Call? Passed(Call call)
+    internal Call? Passed(Call call)
     {
-        if (call.Target is not Const target) return null;
+        if (call.Target is not Const target)
+        {
+            // 接口调用和泛型虚调用的目标运行时才知道，叫的是哪个声明却写明了，实参按它的签名取，别的寄存器里是残值。
+            if (Dispatched(call) is not { } declared || facts.Abi.Machine(declared, out _) is not { StackSize: 0 } signature) return null;
+            var inputs = signature.Inputs.Select(p => p.Piece.Register).ToHashSet();
+            var kept = Enumerable.Range(0, call.Sources.Length).Where(i => inputs.Contains(call.Sources[i])).ToArray();
+            return call.Arguments.Length != call.Sources.Length ? null : call with { Arguments = [.. kept.Select(i => call.Arguments[i])], Sources = [.. kept.Select(i => call.Sources[i])] };
+        }
         if (Callees(target.Value) is { Length: > 0 } methods ? methods.Any(m => m is null || facts.Abi.Machine(m, out _) is not { StackSize: 0 })
             : call.Op is null && (Lifter.Calls as FactsCallModel)?.Signature(target.Value) is null) return null;
         var widths = FloatWidths(call, results: false);
@@ -64,6 +71,13 @@ internal sealed class NormalizedShapes(BaseFacts facts)
             Arguments = [.. call.Arguments.Select((a, i) => i >= first && widths.TryGetValue(call.Sources[i - first], out var width) ? Fold.Convert(ConvKind.Truncate, a, width) : a)],
         }, Hidden(Lifter), implied: true);
     }
+
+    private static MethodRef? Dispatched(Call call) => call.Op switch
+    {
+        { Kind: OpKind.CallGenericVirtual, Operand: MethodRef method } => method,
+        { Kind: OpKind.CallInterface, Operand: ValueTuple<object?, int> { Item1: DefinitionRef type } slot } => Recovery.Calls.DispatchResolution.Slot(type, slot.Item2, interfaceOnly: true),
+        _ => null,
+    };
 
     /// <summary>目标地址上的托管方法，或以它为原生实现的内部调用；不是方法的登记入口为 null。</summary>
     private MethodRef?[] Callees(ulong target) =>
@@ -76,8 +90,7 @@ internal sealed class NormalizedShapes(BaseFacts facts)
     private Dictionary<Storage, int> FloatWidths(Call call, bool results)
     {
         var widths = new Dictionary<Storage, int>();
-        if (call is not { Op: null, Target: Const target }) return widths;
-        foreach (var method in Callees(target.Value))
+        foreach (var method in call is { Op: null, Target: Const target } ? Callees(target.Value) : Dispatched(call) is { } declared ? [declared] : [])
         {
             var signature = facts.Abi.Classify(method!, out _)!;
             foreach (var piece in (results ? signature.Return is { } value ? [value] : [] : signature.Arguments).SelectMany(v => v.Pieces))

@@ -67,7 +67,9 @@ public static partial class UnregisteredInference
 
         private void IndexRegistered()
         {
+            if (normalizedShapes is not null) return;
             normalizedShapes = new(facts);
+            callees.IndexReferrers();
             registeredByReferences = [];
             registeredByReach = [];
             foreach (var candidate in facts.Code.Functions)
@@ -92,10 +94,12 @@ public static partial class UnregisteredInference
         /// </summary>
         private (MethodRef Method, ulong Entry)? NormalizedCopy(CodeFunction function)
         {
+            IndexRegistered();
             // 返回位置按候选的签名取：两边都按它求形状。
             var same = (registeredByReferences!.GetValueOrDefault(References(function.Start)) ?? []).Where(entry => Returned(entry) is { } returned
                 && normalizedShapes!.Of(function.Start, returned) is { } shape && normalizedShapes.Of(entry, returned) == shape).ToArray();
             if (same.Length == 0) same = ExpandedCopies(function.Start);
+            if (same.Length == 0) same = InlinedCopies(function.Start);
             var methods = same.SelectMany(facts.EntriesAt).Where(e => e.Kind is EntryKind.Method or EntryKind.GenericMethod).Select(e => e.Method).OfType<MethodRef>().Distinct().ToArray();
             return methods is [var only] && only.TypeArguments.Count + only.MethodArguments.Count == 0 && IsComplete(only) && Signature(only) is { MethodInfo: not null }
                 ? (only, same[0]) : null;
@@ -110,11 +114,23 @@ public static partial class UnregisteredInference
         private ulong[] ExpandedCopies(ulong copy)
         {
             var (reached, references) = callees.Reach(copy);
-            return (registeredByReach!.GetValueOrDefault(references) ?? []).Where(candidate => Returned(candidate.Entry) is { } returned
-                && normalizedShapes!.SamePaths((copy, [.. reached.Except(candidate.Expandable)]), (candidate.Entry, [.. candidate.Expandable.Except(reached)]),
-                    [.. returned.Select(r => r.Register.Bank == Bank.Gpr ? r with { Width = r.Register.Width } : r)]))
-                .Select(candidate => candidate.Entry).ToArray();
+            return [.. (registeredByReach!.GetValueOrDefault(references) ?? []).Where(candidate => SamePaths((copy, reached), (candidate.Entry, candidate.Expandable))).Select(candidate => candidate.Entry)];
         }
+
+        /// <summary>
+        /// 两份编译结果里展开的托管方法不同时，直接引用的集合对不上，归一后的形状也不同。从引用者最少的目标反查可能的原方法，
+        /// 只有一边到达的小方法在那一边展开，再逐路径比较。
+        /// </summary>
+        private ulong[] InlinedCopies(ulong copy)
+        {
+            if (callees.Relatives(copy) is not { Count: > 0 } relatives) return [];
+            var reached = callees.Inlined(copy);
+            return [.. relatives.Where(entry => SamePaths((copy, reached), (entry, callees.Inlined(entry))))];
+        }
+
+        private bool SamePaths((ulong Entry, HashSet<ulong> Expandable) copy, (ulong Entry, HashSet<ulong> Expandable) original) => Returned(original.Entry) is { } returned
+            && normalizedShapes!.SamePaths((copy.Entry, [.. copy.Expandable.Except(original.Expandable)]), (original.Entry, [.. original.Expandable.Except(copy.Expandable)]),
+                [.. returned.Select(r => r.Register.Bank == Bank.Gpr ? r with { Width = r.Register.Width } : r)]);
 
         /// <summary>登记入口的返回值所在的寄存器；没有返回值或写入结果缓冲区时为空集合，签名未知或同一入口的方法返回位置不同时为 null。</summary>
         private (Storage Register, int Width, int Offset)[]? Returned(ulong entry)

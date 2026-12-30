@@ -145,9 +145,9 @@ internal sealed class PathEquivalence
                     case Define define:
                         values[define.Target] = Value(define.Value, effects);
                         break;
-                    // 函数自己写进帧里、又没有提升成变量的内容可能是经栈传递的实参，位置有含义，不比较。
-                    case Store { Target: var target }:
-                        return Value(target, effects) is not FrameAddress frame || !owner.Private(frame.Offset);
+                    // 写进帧里的局部也照常比较：两边差的只是整个帧的位置。经栈传递的实参位置另有含义，那样的调用由 passed 排除。
+                    case Store:
+                        return true;
                     case Branch branch:
                         if (Value(branch.Condition, effects) is not Const known) return true;
                         Enter(known.Value != 0 ? 0 : 1);

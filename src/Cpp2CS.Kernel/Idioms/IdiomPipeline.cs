@@ -108,6 +108,8 @@ internal static class IdiomPipeline
     private static void Identify(IdiomState state)
     {
         IdentifySelf(state);
+        // 求函数形状时，没有登记的副本认不出栈上的实参，登记过的也不认，两边写法才一样。
+        if (state.owner.WithoutSignatures) return;
         var signatures = state.facts.EntriesAt(state.function.Entry).Select(e => e.Method).OfType<MethodRef>().Distinct().Select(m => state.owner.abi.Classify(m, out _)).ToArray();
         if (signatures.Length == 0 && state.facts.Unregistered.At(state.function.Entry) is { } stackIdentity)
             signatures = [stackIdentity.Abi];

@@ -93,6 +93,8 @@ public static partial class UnregisteredInference
                     {
                         if (normalized is var (_, original)) (reason, matches) = ("接受", [original]);
                         else reason = Compare(functions[group.Key], definition, signature, shapes, out matches);
+                        // 机器码同形、只是守卫或地址的用途逐条核对不出来的，归一之后再比。
+                        if (reason != "接受" && copy.Unique is not null && NormalizedCopy(functions[group.Key]) is var (again, source) && again.Method == definition) (reason, matches) = ("接受", [source]);
                         // ABI 由本调用的完整实例分类；开放参数不替换成任意封闭见证。
                     }
                 }
