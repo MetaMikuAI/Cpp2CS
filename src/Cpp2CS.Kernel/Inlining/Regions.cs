@@ -69,6 +69,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         public bool Decided { get; init; }
         /// <summary>按方法入口到这里已知的事实，这里根本走不到。</summary>
         public bool Unreachable { get; init; }
+        /// <summary>没有证成，有个真假形参在调用方里看不出传的是什么。</summary>
+        public int? Open { get; init; }
         /// <summary>没有证成，但有出口只差在模板写过的几个位置被调用方改写过：可以按 <see cref="Candidate.Superseded"/> 再试。</summary>
         public int? Superseded { get; init; }
     }
@@ -296,6 +298,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         public HashSet<ulong> Visited { get; } = [];
         /// <summary>见 <see cref="Joint.Strict"/>。</summary>
         public bool Strict { get; init; }
+        /// <summary>见 <see cref="Outcome.Open"/>。</summary>
+        public int? Open { get; set; }
         /// <summary>各个 Inputs 局部交出时的内容，用形参的叶子表示。</summary>
         public Dictionary<int, Term> Contents0 { get; } = [];
         public IEnumerable<LocalValue> Supplied => Outputs.Values.Concat(Inputs.Values);
@@ -400,6 +404,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         guessed = false;
         failed = [];
         var seed = new Dictionary<Term, Term>(ReferenceEqualityComparer.Instance);
+        if (assumed.Count > 0) _ = TemplateSide(attempt);
+        foreach (var (formal, bits) in assumed) seed[attempt.Formals[formal + 1]] = attempt.Terms.Constant(bits, attempt.Formals[formal + 1].Width);
         // 模板中在调用方被内联的调用点：路径因等待而失败、模板停在可展开的事件上时，下一轮在那里立即展开。
         var eager = new HashSet<(Program, int, int)>();
         List<PathOutcome>? outcomes = null;
@@ -1019,6 +1025,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
     {
         settled = method => evidence.Settled(method, caller, facts, block, index);
         conditioned = true;
+        assumed = NoAssumptions;
         var outcome = Prove(caller, facts, block, index, candidate, anchor, useful, false, out var guessed);
         // 原来的代码在这里又判了一次已经判过的条件，编译器没有去掉走不到的一侧。写法照样要还原：不用条件带来的事实再证一次。
         if (outcome.Unreachable)
@@ -1026,10 +1033,29 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             conditioned = false;
             outcome = Prove(caller, facts, block, index, candidate, anchor, useful, false, out guessed);
         }
-        if (outcome.Body is not null || !guessed) return outcome;
-        var strict = Prove(caller, facts, block, index, candidate, anchor, useful, true, out _);
-        return Better(outcome, strict, "不对齐真假形参");
+        if (outcome.Body is null && guessed) outcome = Better(outcome, Prove(caller, facts, block, index, candidate, anchor, useful, true, out _), "不对齐真假形参");
+        return outcome.Body is null && outcome.Open is { } open ? Suppose(outcome, open, 2) : outcome;
+
+        // 模板按真假形参选做一部分，传的是常量时，那次判断在内联时折叠掉了：两种取值下都可能对得上，调用方里看不出传的是什么。各试一次，先试做得多的。
+        Outcome Suppose(Outcome before, int formal, int depth)
+        {
+            var known = assumed;
+            foreach (var bits in new[] { 1UL, 0UL })
+            {
+                assumed = new Dictionary<int, ulong>(known) { [formal] = bits };
+                var tried = Prove(caller, facts, block, index, candidate, anchor, useful, true, out _);
+                if (tried.Body is null && tried.Open is { } next && !assumed.ContainsKey(next) && depth > 1) tried = Suppose(tried, next, depth - 1);
+                before = Better(before, tried, $"实参 {formal} 取 {bits} ");
+                if (before.Body is not null) break;
+            }
+            assumed = known;
+            return before;
+        }
     }
+
+    /// <summary>假设的真假形参（按形参序号）：值只决定模板走哪一边，见 Prove。</summary>
+    private static readonly IReadOnlyDictionary<int, ulong> NoAssumptions = new Dictionary<int, ulong>();
+    private IReadOnlyDictionary<int, ulong> assumed = NoAssumptions;
 
     private Outcome Prove(Program caller, EntryFacts facts, ulong block, int index, Candidate candidate, Func<TracePoint, bool> anchor, Func<ManagedBody, bool>? useful, bool strict, out bool guessed)
     {
@@ -1044,7 +1070,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
 
     /// <summary>换一种假设再试过：成立的、走得更远的那次作为结果，步数算在一起；另一次的结局留作诊断。</summary>
     private static Outcome Better(Outcome first, Outcome second, string how) => second.Body is not null || second.Progress > first.Progress
-        ? second with { Steps = first.Steps + second.Steps } : first with { Steps = first.Steps + second.Steps, Visited = first.Visited is { } one && second.Visited is { } two ? one.Union(two).ToHashSet() : null, Plans = first.Plans.Add($"{how}再试：{second.Failure}") };
+        ? second with { Steps = first.Steps + second.Steps } : first with { Steps = first.Steps + second.Steps, Open = second.Open ?? first.Open, Visited = first.Visited is { } one && second.Visited is { } two ? one.Union(two).ToHashSet() : null, Plans = first.Plans.Add($"{how}再试：{second.Failure}") };
 
     /// <summary>
     /// 没有绑定到调用方位置的引用形参与值类型的接收者：序号（接收者为 -1）、被引用的类型，以及调用之前要不要先写好内容。
@@ -1095,7 +1121,7 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
         Outcome Done(Outcome outcome) => outcome with
         {
             Steps = meter.Used,
-            Superseded = attempt.Superseded,
+            Superseded = attempt.Superseded, Open = attempt.Open,
             Plans = notes.ToImmutableList(),
             Profile = $"发现 {discovered} 出口 {exited - discovered} 合成 {syntheses}/{synthesized} 复核 {validations}/{validated} ms",
         };
@@ -1414,7 +1440,12 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             // 构造函数只在某个选项下才用到的对象（附加到父任务时的父任务）：选项已定、用不到它，传的是 null。传别的行为也一样，由复核确认。
             else if (candidate.Kind is ReplacementKind.Construct or ReplacementKind.BaseConstructor && ManagedTypes.IsReferenceType(type))
                 arguments[i] = new ConstantValue(0, type, 64);
-            else { failure = $"实参 {i} 没有确定"; return null; }
+            else
+            {
+                if (type.Equals(types.Boolean)) attempt.Open = i;
+                failure = $"实参 {i} 没有确定";
+                return null;
+            }
         }
         // 新局部在调用之前写好内容，再传它的地址。每片叶子都要解出。
         ManagedValue? Filled(int index, LocalValue local)

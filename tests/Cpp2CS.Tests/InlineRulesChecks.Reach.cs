@@ -12,6 +12,7 @@ internal static partial class InlineRulesChecks
     {
         Reach_ExplicitImplementation(check);
         Reach_RaisedByTheRuntime(check);
+        Reach_FlagFoldedAway(check);
         Reach_FirstElement(check);
     }
 
@@ -62,6 +63,34 @@ internal static partial class InlineRulesChecks
             var result = f.Fold(caller, f.One(caller, f.NotNull(0xe, f.Arg(0, type)), f.Call(0xf, f.Look, null, null), f.Let(0x10, length, f.Field(f.Arg(0, type), count, 0x10)), new ManagedCheck(0x11, f.Equal(f.Arg(1, f.E.Int32), length, Cond.Uge), Env.Ref(range)),
                 f.Let(0x12, item, f.Field(f.Arg(0, type), data, 0x12)), new ManagedReturn(0x13, item)), (at, template), (fail, thrower));
             check.Equal(!other && !busy, Lab.Found(result, at) is not null, $"可达：{name}");
+        }
+    }
+
+    /// <summary>
+    /// Reader.Finish(bool update) { state = 8; if (update &amp;&amp; has) position++; }。传的是常量，那次判断在内联时折叠掉了：做了后半段的传的是 true，
+    /// 只写了 state 的传的是 false；后半段判断反过来的两者都不是。
+    /// </summary>
+    private static void Reach_FlagFoldedAway(Assertions check)
+    {
+        foreach (var (name, body, expected) in new[] { ("做了后半段，传的是 true", 1, 1UL), ("没有后半段，传的是 false", 0, 0UL), ("后半段的条件反过来", 2, (ulong?)null) })
+        {
+            var f = new Lab();
+            var reader = f.Class("Reader");
+            var type = Env.Ref(reader);
+            FieldDef Member(string name, TypeRef held) => f.E.AddField(reader, name, FieldAttributes.Private, held);
+            var (state, has, position) = (Member("state", f.E.Int32), Member("has", f.E.Bool), Member("position", f.E.Int32));
+            var finish = f.Instance(reader, "Finish", f.E.Void, ("update", f.E.Bool));
+            var self = new ArgumentValue(-1, type, 64);
+            ManagedStatement Count(ulong at, ManagedValue owner, ulong pending) => new ManagedStore(at, f.Field(owner, position, pending, pending != 0), new BinaryValue(BinOp.Add, f.Field(owner, position, pending), f.Int(1), f.E.Int32, 32));
+            var template = f.Blocks(finish, (1, [new ManagedStore(1, f.Field(self, state), f.Int(8)), new ManagedBranch(2, f.Arg(0, f.E.Bool), Lab.To(3), Lab.To(5))]),
+                (3, [new ManagedBranch(3, f.Field(self, has), Lab.To(4), Lab.To(5))]), (4, [Count(4, self, 0), new ManagedJump(4, Lab.To(5))]), (5, [new ManagedReturn(5, null)]));
+            var caller = f.Caller(f.E.Void, ("r", type));
+            var owner = f.Arg(0, type);
+            var write = new ManagedStore(0x10, f.Field(owner, state, 0x10, true), f.Int(8));
+            var result = f.Fold(caller, body == 0 ? f.One(caller, write, new ManagedReturn(0x15, null)) : f.Blocks(caller,
+                (0x10, [write, new ManagedBranch(0x11, f.Field(owner, has, 0x11), Lab.To(body == 1 ? 0x12UL : 0x15), Lab.To(body == 1 ? 0x15UL : 0x12))]),
+                (0x12, [Count(0x12, owner, 0x12), new ManagedJump(0x13, Lab.To(0x15))]), (0x15, [new ManagedReturn(0x15, null)])), (finish, template));
+            check.True(expected is { } bits ? Lab.Found(result, finish)?.Invocation.Arguments is [ConstantValue passed] && passed.Bits == bits : Lab.Found(result, finish) is null, $"可达：{name}");
         }
     }
 
