@@ -278,6 +278,29 @@ internal static class CallTargetChecks
         check.Equal("Unsigned", string.Join(" ", Used(0, 0, address: false)), "读出来当无符号数用：读无符号的那个字段");
         check.Equal("Unsigned", string.Join(" ", Used(8, 8, address: true)), "在无符号数上调用方法：传无符号的那个字段的地址");
         check.True(!Used(8, 0, address: false).Contains("Unsigned") && !Used(0, 8, address: true).Contains("Unsigned"), "反例：无符号的字段在别的位置，仍用这一处的");
+        // 只读开头的几个字节再放宽着用：同一处还有更宽的字段，多出来的字节里是别的内容，不能拿它当放宽之后的值。
+        foreach (var (type, bits, signed) in new[] { ("System.Byte", 8, false), ("System.SByte", 8, true), ("System.Int16", 16, true), ("System.UInt16", 16, false), ("System.Boolean", 8, false), ("System.Int32", 32, true), ("System.UInt32", 32, false) })
+        {
+            var f = new FoldedCallChecks.Fixture();
+            string[] wider = [.. new[] { "System.Int16", "System.UInt16", "System.Int32", "System.UInt32", "System.Int64", "System.UInt64" }.Where(n => n != type && f.Types.Bits(f.Types.Corlib(n)!) > bits)];
+            var union = f.AddType("Tests.dll", "Split", TypeAttributes.Public | TypeAttributes.ExplicitLayout, valueType: true);
+            union.Size = 8;
+            union.Fields = [.. wider.Prepend(type).Select((n, i) => new FieldDef { Index = i, Owner = union, Name = i == 0 ? "Low" : n, Type = f.Types.Corlib(n)!, Attributes = FieldAttributes.Public, Offset = 0 })];
+            var low = new Load(new Use(new(Storage.Gpr(0), 0), 64), bits);
+            Expr Wide(int width) => width == bits ? low : new Ir.Convert(signed ? ConvKind.SignExtend : ConvKind.ZeroExtend, low, width);
+            Use Other(int width) => new(new(Storage.Gpr(1), 0), width);
+            (string Name, Expr Value)[] uses = [("返回", Wide(64)), ("相加", new Binary(BinOp.Add, Wide(64), Expr.C(1, 64), 64)), ("相乘", new Binary(BinOp.Mul, Wide(64), Other(64), 64)), ("移位", new Binary(BinOp.Shl, Wide(64), Expr.C(4, 64), 64)),
+                ("本宽比较", new Ir.Convert(ConvKind.ZeroExtend, new Compare(signed ? Cond.Slt : Cond.Ult, low, Expr.C(5, bits)), 64)), ("与参数比较", new Ir.Convert(ConvKind.ZeroExtend, new Compare(Cond.Eq, low, Other(bits)), 64)),
+                ("放宽比较", new Ir.Convert(ConvKind.ZeroExtend, new Compare(Cond.Eq, Wide(64), Other(64)), 64)), ("本宽相加", new Ir.Convert(ConvKind.ZeroExtend, new Binary(BinOp.Add, low, Expr.C(1, bits), bits), 64)),
+                ("选择", new Select(new Compare(Cond.Eq, Other(64), Expr.C(0, 64)), Wide(64), Other(64), 64)), ("取高位", new Ir.Convert(ConvKind.ZeroExtend, new Binary(BinOp.LShr, low, Expr.C(3, bits), bits), 64)), ("与掩码", new Binary(BinOp.And, Wide(64), Other(64), 64))];
+            foreach (var (name, use) in uses)
+            {
+                var caller = f.AddMethod(f.AddType("Tests.dll", $"Host{name}", TypeAttributes.Public), "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Int64, 0x06000a48, f.Param("value", new ByRefRef(new DefinitionRef(union, []))), f.Param("other", f.Int64));
+                var (blocks, holes) = LocationChecks.Lowered(f, caller, [new Block(0) { End = 0x100, Statements = [new Return(0xf0) { Pieces = [new(0, use)] }] }]);
+                var fields = blocks.SelectMany(b => b.Statements).SelectMany(ManagedValues.Of).SelectMany(ManagedValues.Walk).OfType<FieldValue>().Select(v => v.Field.Field.Name).Distinct().ToArray();
+                check.True(holes > 0 || fields is ["Low"], $"反例：读 {type} 放宽着用（{name}），读的还是那个窄字段：{string.Join(' ', fields)}");
+            }
+        }
     }
 
     /// <summary>内联折回写出来的语句：值与放它的地方是不同的值类型、或引用与非引用时不采用；没有改动的语句不查。</summary>

@@ -146,12 +146,15 @@ internal sealed partial class BodyBuilder
     private TypeRef Stored(IReadOnlyList<FieldRef> path, TypeRef type, Sym value) =>
         path.Count > 0 && TypeOracle.Referent(path[^1].DeclaringType) is { } referent && SymTable.Resolve(value) is not ConstSym ? new ByRefRef(referent) : type;
 
-    /// <summary>显式布局里占着同一段字节的几个字段是同一处的几种看法：取要的那种类型的一个（value 是字段的地址时取那一个的地址）。没有时为 null。</summary>
-    private ManagedValue? Overlaid(ManagedValue value, TypeRef expected, ulong address)
+    /// <summary>
+    /// 显式布局里占着同一段字节的几个字段是同一处的几种看法：取要的那种类型的一个（value 是字段的地址时取那一个的地址，located）。没有时为 null。
+    /// 读出来的值要一样宽：窄字段的值放宽着用时补的是零或符号，宽字段多出来的字节里是别的内容。
+    /// </summary>
+    private ManagedValue? Overlaid(ManagedValue value, TypeRef expected, ulong address, bool located = false)
     {
-        if (value is AddressValue { Target: var held }) return expected is ByRefRef { Element: var element } && !held.Type.Equals(element) && Overlaid(held, element, address) is { } there ? new AddressValue(there) : null;
+        if (value is AddressValue { Target: var held }) return expected is ByRefRef { Element: var element } && !held.Type.Equals(element) && Overlaid(held, element, address, located: true) is { } there ? new AddressValue(there) : null;
         return value is FieldValue { Accessor: null } seen && ExplicitLayout(seen.Field, out var union) && types.Fields(union).FirstOrDefault(f => f.Path[0].Equals(seen.Field)) is { } place
-            && types.Fields(union).FirstOrDefault(f => f.Bit == place.Bit && f.Type.Equals(expected) && fields.Accessible(f.Path[0], seen.Receiver.Type)) is { } other
+            && types.Fields(union).FirstOrDefault(f => f.Bit == place.Bit && (located || f.Width == place.Width) && f.Type.Equals(expected) && fields.Accessible(f.Path[0], seen.Receiver.Type)) is { } other
             ? FieldAccess(seen.Receiver, other.Path[0], expected, false, address) : null;
     }
 
