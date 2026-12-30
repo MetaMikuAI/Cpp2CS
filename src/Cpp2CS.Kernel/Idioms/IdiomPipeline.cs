@@ -141,6 +141,7 @@ internal static class IdiomPipeline
     /// <summary>
     /// 隐藏的 MethodInfo 存进栈上再取回：寄存器不够时编译器自己存的，源码里没有它，取不到它的地址，生成的代码也不把它放进任何数组。
     /// 只存过一次、没有别的语句直接写这个槽或取它的地址时，取回的就是入口值，不必等别的调用说清它们会不会改写栈。
+    /// 它用完之后，编译器可以拿这一格放别的局部，那个局部从更低的地方开始、由调用写满，这里就看不见：已经知道大小的当场排除，还不知道的提升内存时再核对。
     /// </summary>
     internal static bool SavedMethodInfo(IdiomState state)
     {
@@ -153,13 +154,16 @@ internal static class IdiomPipeline
             var slot = ((FrameAddress)saved.Target).Offset;
             bool Taken(Expr e) => e is FrameAddress { Offset: var at } && at >= slot && at < slot + 8 || e is not Load { Address: FrameAddress } && ExprMap.Children(e).Any(Taken);
             if (stores.Any(s => !ReferenceEquals(s.Store, saved) && s.Store.Target is FrameAddress { Offset: var at } && at < slot + 8 && slot < at + s.Store.Value.Width / 8)
-                || state.function.Blocks.SelectMany(b => b.Statements).Any(s => (s is Store store ? [.. store.Target is FrameAddress ? [] : new[] { store.Target }, store.Value] : ExprMap.Operands(s)).Any(Taken))) continue;
+                || state.function.Blocks.SelectMany(b => b.Statements).Any(s => (s is Store store ? [.. store.Target is FrameAddress ? [] : new[] { store.Target }, store.Value] : ExprMap.Operands(s)).Any(Taken))
+                || state.function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Any(c => c.Arguments.Where((a, i) => a is FrameAddress { Offset: var at } && at < slot
+                    && state.owner.CallEffects.Argument(c, i) is { Size: > 0 and var size } use && (use.Access & MemoryAccess.Write) != 0 && slot < at + size).Any())) continue;
             var dominators = Dominators.Compute(state.function);
             foreach (var block in state.function.Blocks.Where(b => dominators.Dominates(home.Index, b.Index)))
                 for (var i = block == home ? home.Statements.IndexOf(saved) + 1 : 0; i < block.Statements.Count; i++)
                     if (ExprMap.Operands(block.Statements[i]).SelectMany(ExprMap.Walk).Any(Reads))
                     {
                         block.Statements[i] = ExprMap.MapOperands(block.Statements[i], e => ExprMap.Map(e, part => Reads(part) ? saved.Value : null));
+                        state.Result.MethodInfoHomes.Add(slot);
                         changed = true;
                     }
             bool Reads(Expr e) => e is Load { Width: 64, Address: FrameAddress { Offset: var from } } && from == slot;

@@ -31,11 +31,11 @@ internal static class StackSharingChecks
         var place = new FrameAddress(-32);
         Expr Input(int index) => new Entry(abi.Convention.IntegerArguments[index]);
         MachineValue Lent(MemoryAccess access, int size) => new(0, new ByRefRef(fixture.Types.Int64), Transfer.Reference, [new(pointer, 64, 0)], size, access);
-        MachineFunction Promoted(Func<Call, MachineSignature?> signatures, out MemoryLayout? layout, params Block[] blocks)
+        MachineFunction Promoted(Func<Call, MachineSignature?> signatures, IReadOnlyCollection<long>? homes, out MemoryLayout? layout, params Block[] blocks)
         {
             var function = new MachineFunction { Entry = 0, Range = new(0, 0x200, CodeRegion.Managed, default), Blocks = [.. blocks] };
             function.Renumber();
-            layout = MemoryPromotion.Run(function, new([], null, null, 0), c => new(c, [], signatures(c)), abi, new ConservativeCallModel(abi.Convention), abi.Convention.StackPointer).TryGet(out var found, out _) ? found : null;
+            layout = MemoryPromotion.Run(function, new([], null, null, 0), c => new(c, [], signatures(c)), abi, new ConservativeCallModel(abi.Convention), abi.Convention.StackPointer, homes).TryGet(out var found, out _) ? found : null;
             return function;
         }
         Call Calling(ulong at, params (Storage Source, Expr Value)[] arguments) => new(at, CallKind.Direct, Expr.C(0x1000, 64)) { Sources = [.. arguments.Select(a => a.Source)], Arguments = [.. arguments.Select(a => a.Value)] };
@@ -54,7 +54,7 @@ internal static class StackSharingChecks
                 MachineFunction.AddEdge(again, leave);
                 MachineFunction.AttachHandler(again, pad);
             }
-            Promoted(c => c.Arguments.Length == 0 ? new([], null, null, 0) : signature, out var layout, joined ? [body, again, leave, pad] : [body, leave, pad]);
+            Promoted(c => c.Arguments.Length == 0 ? new([], null, null, 0) : signature, null, out var layout, joined ? [body, again, leave, pad] : [body, leave, pad]);
             return layout!.Cells.Single(c => c.Start == -32) is { Promoted: false };
         }
         check.True(Kept(MemoryAccess.Write) && Kept(MemoryAccess.Write, joined: true), "out 实参：抛出时里面可能还是调用之前的内容，处理块读得到，留在内存里");
@@ -64,16 +64,23 @@ internal static class StackSharingChecks
         // 隐藏的 MethodInfo 经同一个栈槽先后传给两次调用，之后那里又放了一个地址交了出去的局部。
         var hidden = new AbiPiece(Storage.Slot(0), 64, 0);
         MachineSignature Named(Call call) => call.Arguments.Length == 1 ? new([], null, hidden, 0) : new([Lent(MemoryAccess.ReadWrite, 16)], new(MachineSignature.ReturnIndex, new ByRefRef(fixture.Types.Int64), Transfer.Value, [new(result, 64, 0)], 8, MemoryAccess.None), null, 0);
-        var passing = Promoted(Named, out _, new Block(0) { End = 0x100, Statements = [new Store(0, place, new Load(Input(1), 64)), Calling(4, (hidden.Register, new Load(place, 64))), new Store(8, place, new Load(Input(2), 64)), Calling(12, (hidden.Register, new Load(place, 64))),
+        var passing = Promoted(Named, null, out _, new Block(0) { End = 0x100, Statements = [new Store(0, place, new Load(Input(1), 64)), Calling(4, (hidden.Register, new Load(place, 64))), new Store(8, place, new Load(Input(2), 64)), Calling(12, (hidden.Register, new Load(place, 64))),
             new Store(16, place, new Entry(abi.Convention.FloatArguments[0])), Calling(20, (pointer, place), (second, Expr.C(0, 64))), new Return(24)] });
         var kept = passing.Blocks[0].Statements.OfType<Define>().ToDictionary(d => d.Target, d => d.Value);
         check.True(passing.Blocks[0].Statements.OfType<Call>().Take(2).Select(c => c.Arguments[0] is Use { Variable: var from } ? kept.GetValueOrDefault(from) : null).SequenceEqual([new Load(Input(1), 64), new Load(Input(2), 64)]), $"经栈传递的隐藏实参跟着写进去的那一次走（{string.Join("；", passing.Blocks[0].Statements)}）");
 
         // 同一条语句里别的实参被转发，换掉的还是那次调用：它仍看得到交给它的局部。
-        var forwarded = Promoted(c => new([Lent(MemoryAccess.ReadWrite, 8), new(1, fixture.Types.Int64, Transfer.Value, [new(second, 64, 0)], 8, MemoryAccess.None)], new(MachineSignature.ReturnIndex, new ByRefRef(fixture.Types.Int64), Transfer.Value, [new(result, 64, 0)], 8, MemoryAccess.None), null, 0), out _,
+        var forwarded = Promoted(c => new([Lent(MemoryAccess.ReadWrite, 8), new(1, fixture.Types.Int64, Transfer.Value, [new(second, 64, 0)], 8, MemoryAccess.None)], new(MachineSignature.ReturnIndex, new ByRefRef(fixture.Types.Int64), Transfer.Value, [new(result, 64, 0)], 8, MemoryAccess.None), null, 0), null, out _,
             new Block(0) { End = 0x40, Statements = [new Store(0, new FrameAddress(-48), Input(3)), new Store(4, place, Input(1)), Calling(8, (pointer, place), (second, new Load(new FrameAddress(-48), 64))), new Return(12)] });
         check.True(forwarded.Blocks[0].Statements.OfType<Store>().Any(s => s.Target == place), $"交给调用的局部在调用之前写的内容留着（{string.Join("；", forwarded.Blocks[0].Statements)}）");
 
+        // 存隐藏 MethodInfo 的槽认定没有与别的局部共用；目标定下来之后看到有调用从更低的地方写到了这里，就分不清取回的是哪一个。
+        bool Exclusive(int size)
+        {
+            Promoted(c => new([Lent(MemoryAccess.Write, size)], null, null, 0), [-24], out var layout, new Block(0) { End = 0x40, Statements = [new Store(0, new FrameAddress(-24), Input(1)), Calling(4, (pointer, place)), new Return(8)] });
+            return layout is not null;
+        }
+        check.True(Exclusive(8) && !Exclusive(16), "调用只写到槽之前：照旧；反例：写到了槽里，留洞");
     }
 
     /// <summary>按写入能不能到达读取，把同一段栈上的访问分组。</summary>

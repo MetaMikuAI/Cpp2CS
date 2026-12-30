@@ -505,7 +505,7 @@ public sealed class MethodDecompiler
             environment = new MethodEnvironment(method, signature, shapes);
             CallShape PromotionShape(Call call) => environment.PromotionShape(call, constructorSignatures);
             if (!MemoryPromotion.Run(function, signature, constructorSignatures.Count == 0 ? environment.Shape : PromotionShape,
-                abi, lifter.Calls, lifter.Machine.Convention.StackPointer).TryGet(out layout, out var memoryFailure))
+                abi, lifter.Calls, lifter.Machine.Convention.StackPointer, idioms.MethodInfoHomes).TryGet(out layout, out var memoryFailure))
                 return memoryFailure;
             // 保存槽到这里才换成存进去的对象时，它同样受先前类型检查的支配。
             if ((rewriter.ResolvePromotedMetadata(function, idioms.Passes, method) | rewriter.RecognizePromotedCopies(function, idioms.Passes) | Rule("checked.synthetic", () => CheckedClassValues.RefineSyntheticCasts(function))) && Cpp2CS.Machine.Ssa.Lowering.Cleanup(function) is [var promotedError, ..])

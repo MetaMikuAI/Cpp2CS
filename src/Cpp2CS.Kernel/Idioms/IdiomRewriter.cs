@@ -63,6 +63,8 @@ public sealed class IdiomResult
     /// <summary>形态已命中、但证明没有成立的规则，用于把下游的洞归因到第一处拒绝。</summary>
     public List<Cpp2CS.Diagnostics.RuleRejection> Rejections { get; } = [];
     public List<string> Errors { get; } = [];
+    /// <summary>存着隐藏 MethodInfo 的栈槽，当时认定它没有与别的局部共用；调用各访问多大要等目标定下来才知道，提升内存时核对。</summary>
+    public HashSet<long> MethodInfoHomes { get; } = [];
     public List<PassStep> Passes { get; init; } = [];
     /// <summary>本函数守卫中初始化的槽位、读取的槽位、守卫字节地址。</summary>
     public HashSet<ulong> InitializedSlots { get; } = [];

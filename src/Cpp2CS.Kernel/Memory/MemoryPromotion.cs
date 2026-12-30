@@ -94,7 +94,7 @@ internal sealed class MemoryPromotion
     }
 
     public static RecoveryResult<MemoryLayout> Run(MachineFunction function, MachineSignature signature, Func<Call, CallShape> shapes,
-        IManagedAbi abi, ICallModel calls, Storage stackPointer)
+        IManagedAbi abi, ICallModel calls, Storage stackPointer, IReadOnlyCollection<long>? homes = null)
     {
         var promotion = new MemoryPromotion(function, signature, shapes, abi);
         CallInputs.Complete(function, shapes, abi);
@@ -107,6 +107,8 @@ internal sealed class MemoryPromotion
         if (Idioms.PathConstantElements.Run(function, effects, MethodDecompiler.FreshTemporaries(function))) Propagate.Run(function, Dominators.Compute(function));
         promotion.SeparateClears();
         var layout = promotion.Partition();
+        if (homes?.FirstOrDefault(slot => promotion.accesses.Any(a => a is { Site: Call, Space.Kind: LocalKind.Frame } && (a.Kind & MemoryAccess.Write) != 0 && a.Offset < slot && slot < a.End), long.MaxValue) is < long.MaxValue and var shared)
+            return RecoveryDiagnostics.Fail(function.Entry, $"内存 存隐藏 MethodInfo 的栈槽 {shared:x} 又装过别的局部，取回的是哪一个分不清", rule: "Memory");
         if (promotion.SeparateLifetimes(layout)) layout = promotion.Partition();
         if (promotion.Isolate(layout.Cells.Where(c => !c.Promoted && c.Space == LocalSpace.Frame))) layout = promotion.Partition();
         if (layout.Cells.Count == 0) return layout;

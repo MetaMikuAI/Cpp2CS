@@ -262,6 +262,8 @@ internal static class InlinedCheckChecks
         check.True(!Recovered(new Use(Other, 64)), "反例：存的是普通实参，它可以按 ref 传出去再改");
         check.True(!Recovered(entry, new Call(6, CallKind.Direct, Expr.C(0x4000, 64)) { Arguments = [slot], Sources = [Storage.Gpr(0)] }), "反例：槽的地址交了出去");
         check.True(!Recovered(entry, new Store(6, new FrameAddress(-0x44), Expr.C(0, 64))), "反例：槽里又写过别的");
+        Stmt Cleared(long from) => Op(6, OpKind.Import, "memset", new FrameAddress(from), Expr.C(0, 64), Expr.C(0x10, 64));
+        check.True(!Recovered(entry, Cleared(-0x48)) && Recovered(entry, Cleared(-0x50)), "反例：用完之后这一格归了别的局部，它从更低的地方开始，由一次调用写满；正好止于槽之前的不算");
     }
 
     /// <summary>几条路径各查一个类或各访问一个静态字段，共用的那次比较或访问按路径分开。</summary>
