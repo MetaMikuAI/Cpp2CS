@@ -829,6 +829,7 @@ internal sealed class InlineProof
                 var typed = outcome.Body is { } replaced ? ReturnedLocals.Widen(replaced, method, types) : null;
                 if (outcome.Body is not null && typed is null)
                     outcome = outcome with { Body = null, Failure = $"承接返回值的局部有使用处要求比 {method.Concrete(method.Method.ReturnType)} 更具体的类型" };
+                if (typed is not null && Misfit(typed, body, types) is { } misfit) (typed, outcome) = (null, outcome with { Body = null, Failure = misfit });
                 if (typed is not null)
                 {
                     var next = DeadPendingReads(typed);
@@ -883,6 +884,32 @@ internal sealed class InlineProof
             failures.TryAdd(anchor.Pending.Address, reasons.Count == 0 ? "没有可作模板的方法"
                 : string.Join("；", reasons.OrderByDescending(r => r.Progress).Take(3).Select(r => r.Reason)));
         return result;
+    }
+
+    /// <summary>
+    /// 替换写出的语句里，值与它放进去的地方不是同一个值类型，或者一边是引用、一边不是。共同执行只看机器上的内容：引用类型实参共用代码的几个实例、
+    /// 模板没有读到的实参都比不出差别，写出来的却不是原来的调用。原因说明是哪两种类型；都放得进去时为 null。句柄（ldtoken）按机器上的整数记类型，写出来就是要的那种句柄，不查。
+    /// </summary>
+    internal static string? Misfit(ManagedBody replaced, ManagedBody original, ManagedTypes types)
+    {
+        var kept = original.Blocks.SelectMany(b => b.Statements).ToHashSet<ManagedStatement>(ReferenceEqualityComparer.Instance);
+        return replaced.Blocks.SelectMany(b => b.Statements).Where(s => !kept.Contains(s)).SelectMany(Places).Where(p => Clash(p.Value, p.Declared))
+            .Select(p => $"{p.Value.Type} 的值放不进 {p.Declared}").FirstOrDefault();
+
+        static IEnumerable<(ManagedValue Value, TypeRef Declared)> Places(ManagedStatement statement)
+        {
+            if (statement is ManagedAssignment assignment) yield return (assignment.Value, assignment.Target.Type);
+            var calls = ManagedValues.Of(statement).Concat(ManagedValues.CopiedValues(statement)).SelectMany(ManagedValues.Walk).OfType<NewObjectValue>().Select(n => (n.Constructor, n.Arguments));
+            foreach (var (method, arguments) in statement is ManagedCall { Invocation: var made } ? calls.Append((made.Method, made.Arguments)) : calls)
+                foreach (var (argument, parameter) in arguments.Zip(method.Method.Parameters)) yield return (argument, method.Concrete(parameter.Type));
+        }
+
+        bool Clash(ManagedValue value, TypeRef declared)
+        {
+            var (from, to) = value.Type is ByRefRef held && declared is ByRefRef wanted ? (held.Element, wanted.Element) : (value.Type, declared);
+            if (value is ConstantValue or HoleValue or TypeHandleValue or FieldHandleValue or MethodHandleValue || from is not DefinitionRef && to is not DefinitionRef || from.ContainsGenericParameter() || to.ContainsGenericParameter()) return false;
+            return types.Kind(from) == TypeKind.Struct || types.Kind(to) == TypeKind.Struct ? !TypeRefs.SameInstantiation(from, to) : ManagedTypes.IsReferenceType(from) != ManagedTypes.IsReferenceType(to);
+        }
     }
 
     private readonly Dictionary<MethodRef, bool> wrapped = [];
