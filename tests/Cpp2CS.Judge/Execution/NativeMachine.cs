@@ -777,14 +777,18 @@ internal sealed partial class NativeMachine : IDisposable
                 platform.SetFloatResultBits(BitConverter.DoubleToUInt64Bits(result), 64);
                 break;
             }
-            case HelperKind.Import when helper.Detail is "memcpy" or "memmove" or "memset":
-                Result(MemoryImport(side, helper.Detail, Arg(0), Arg(1), Arg(2)));
+            case HelperKind.Import when helper.Detail is "memcpy" or "memmove" or "memset" or "bzero":
+                Result(MemoryImport(side, helper.Detail, Arg));
                 break;
             default:
                 throw new Unsupported($"helper {helper}");
         }
         Back();
     }
+
+    /// <summary>按函数名取实参。bzero 是以（指针, 0, 长度）转调 memset 的跳板：长度是第二个实参，第三个没有意义。</summary>
+    internal static ulong MemoryImport(Side memory, string name, Func<int, ulong> argument) => name == "bzero"
+        ? MemoryImport(memory, "memset", argument(0), 0, argument(1)) : MemoryImport(memory, name, argument(0), argument(1), argument(2));
 
     internal static ulong MemoryImport(Side memory, string name, ulong destination, ulong sourceOrValue, ulong count)
     {

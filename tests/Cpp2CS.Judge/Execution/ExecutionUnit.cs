@@ -204,6 +204,9 @@ internal static class ExecutionUnit
         Reject("memset", 0, 1, "目的");
         checks.Equal(0x1000UL, NativeMachine.MemoryImport(memory, "memset", 0x1000, 0, 4), "填充值零合法");
         checks.Equal(0UL, memory.ReadValue(0x1000, 4), "零页以外按长度清零");
+        memory.WriteValue(0x1000, 0x1122334455667788, 8);
+        checks.Equal(0x1000UL, NativeMachine.MemoryImport(memory, "bzero", i => i switch { 0 => 0x1000, 1 => 4, _ => throw new InvalidOperationException("bzero 只有两个实参") }), "bzero 的长度是第二个实参");
+        checks.Equal(0x1122334400000000UL, memory.ReadValue(0x1000, 8), "bzero 只清零给定的长度");
 
         const ulong target = World.HeapBase + 0x100, source = target + 16;
         void Apply(string name, ulong destination, ulong sourceOrValue, ulong count, ulong expected)
