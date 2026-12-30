@@ -34,7 +34,14 @@ public sealed class MemoryLayout(IReadOnlyList<Cell> cells)
 /// </summary>
 internal sealed class MemoryPromotion
 {
-    private sealed record Access(LocalSpace Space, long Offset, int Size, string? Escape);
+    private sealed record Access(LocalSpace Space, long Offset, int Size, string? Escape)
+    {
+        /// <summary>所在的语句；读还是写；地址从这里交了出去，之后谁都可能经它访问。</summary>
+        public Stmt? Site { get; init; }
+        public MemoryAccess Kind { get; init; }
+        public bool Leaks { get; init; }
+        public long End => Offset + Math.Max(1, Size);
+    }
 
     /// <summary>地址可能指向的一处局部内存。Above、Below 表示还加了变量下标或在回路里移动：从 Offset 起向上、向下到所在空间的尽头都可能被访问。</summary>
     private readonly record struct Place(LocalSpace Space, long Offset, bool Above, bool Below)
@@ -50,6 +57,7 @@ internal sealed class MemoryPromotion
     private readonly Func<Call, CallShape> shapes;
     private readonly IManagedAbi abi;
     private readonly Dictionary<Variable, Expr> definitions = [];
+    /// <summary>就是另一个局部地址的变量：返回结果缓冲区地址的调用结果，各入边都是同一个地址的合流。</summary>
     private readonly Dictionary<Variable, Expr> callResults = [];
     private readonly Dictionary<Storage, LocalSpace> pointers = [];
     /// <summary>实参副本的指针经栈传入的槽，与读到指针入口值的那些读取。</summary>
@@ -58,6 +66,10 @@ internal sealed class MemoryPromotion
     private readonly List<Access> accesses = [];
     private readonly List<(Place Place, long? End, int Size, string Reason)> openAccesses = [];
     private Machine.Storage.FrameModel? frame;
+    /// <summary>已经给分开的局部用掉几段专用的位置。</summary>
+    private int regions;
+    /// <summary>正在收集的语句。</summary>
+    private Stmt? site;
     private readonly Dictionary<Variable, Phi> phis = [];
     private Machine.Storage.IndexSign signs = null!;
     /// <summary>可能持有局部地址的变量；展开地址时只沿着它们走。</summary>
@@ -93,11 +105,16 @@ internal sealed class MemoryPromotion
         if (Idioms.PathConstantElements.Run(function, effects, MethodDecompiler.FreshTemporaries(function))) Propagate.Run(function, Dominators.Compute(function));
         promotion.SeparateClears();
         var layout = promotion.Partition();
+        if (promotion.SeparateLifetimes(layout)) layout = promotion.Partition();
+        if (promotion.Isolate(layout.Cells.Where(c => !c.Promoted && c.Space == LocalSpace.Frame))) layout = promotion.Partition();
         if (layout.Cells.Count == 0) return layout;
         if (signature.Return is { Transfer: Transfer.ResultBuffer, Size: > 0 } && layout.Cells.Any(c => c.Space == LocalSpace.Result && !c.Promoted))
             return RecoveryDiagnostics.Fail(function.Entry, "内存 结果缓冲区的地址逃逸：" + string.Join("；", layout.Cells
                 .Where(c => c.Space == LocalSpace.Result && !c.Promoted).Select(c => $"+{c.Start:x} {c.Escape}")), rule: "Memory");
         layout = promotion.KeepThrowObservedCells(layout, calls, stackPointer);
+        // 处理块看得到的那一段往往只是一次宽复制的一半，或者几个局部先后用过同一段：拆开之后重新划分，其余照常提升。
+        if (layout.Cells.Where(c => c.Escape == ThrowObserved).ToArray() is { Length: > 0 } seen && (promotion.SeparateLifetimes(new(seen)) | promotion.Isolate(seen)))
+            layout = promotion.KeepThrowObservedCells(promotion.Partition(), calls, stackPointer);
         promotion.Rewrite(layout);
         var dominators = Dominators.Compute(function);
         SsaBuilder.Build(function, dominators, s => s.Bank == Bank.Local, calls, stackPointer);
@@ -116,9 +133,14 @@ internal sealed class MemoryPromotion
     {
         CollectDefinitions();
         var holding = new HashSet<Variable>();
-        bool Holds(Expr value) => Points(value) || value is Use use && holding.Contains(use.Variable) || value is not Load && ExprMap.Children(value).Any(Holds);
+        // 存过局部地址的槽，从那里取回的也是。
+        var saved = new HashSet<(LocalSpace Space, long Offset)>();
+        var stores = function.Blocks.SelectMany(b => b.Statements).OfType<Store>().Where(s => s.Value.Width >= 64 && Resolve(s.Target) is not null).ToList();
+        bool Holds(Expr value) => Points(value) || value is Use use && holding.Contains(use.Variable)
+            || (value is Load load ? load.Width >= 64 && Resolve(load.Address) is { } place && saved.Contains(place) : ExprMap.Children(value).Any(Holds));
         while (definitions.Count(d => !holding.Contains(d.Key) && Holds(d.Value) && holding.Add(d.Key))
-            + phis.Count(p => !holding.Contains(p.Key) && p.Value.Sources.Any(holding.Contains) && holding.Add(p.Key)) > 0) { }
+            + phis.Count(p => !holding.Contains(p.Key) && p.Value.Sources.Any(holding.Contains) && holding.Add(p.Key))
+            + stores.RemoveAll(s => Holds(s.Value) && (saved.Add(Resolve(s.Target)!.Value) || true)) > 0) { }
         var changed = false;
         foreach (var block in function.Blocks)
             for (var i = 0; i < block.Statements.Count; i++)
@@ -229,6 +251,117 @@ internal sealed class MemoryPromotion
         }
     }
 
+    /// <summary>
+    /// 编译器让不同时段的几个局部共用同一段栈。各自只在寄存器大小时由 SSA 分开；要取地址的提升不了，类型又各不相同，合在一起就说不出是什么。
+    /// 前一次写的内容没有一条路径能到达后一次读，两边就是两个局部：把后者搬到一段专用的位置（<see cref="Machine.Storage.FrameModel.Separated"/>），只改地址，不改行为。
+    /// 地址交出去之后随时可能被访问，从那里往后能执行到的访问都算同一个局部，说不清交出去多少的按整个单元算；处理块读到的可以是被保护块里任何一次写之前或之后的内容。
+    /// </summary>
+    private bool SeparateLifetimes(MemoryLayout layout)
+    {
+        var shared = layout.Cells.Where(c => !c.Promoted && c.Space == LocalSpace.Frame && !openAccesses.Any(o => o.Place.Space == c.Space
+            && (o.Place.Below || o.Place.Offset < c.End) && (o.Place.Above || c.Start < o.Place.Offset + Math.Max(1, o.Size)))).ToArray();
+        if (shared.Length == 0) return false;
+        // 这些单元的每次访问该落在哪里；没有搬的留在原处，也要记着：地址从调用的结果得到时会跟着那次调用变。
+        var placed = new Dictionary<Access, long>(ReferenceEqualityComparer.Instance);
+        var before = regions;
+        foreach (var cell in shared)
+        {
+            var members = accesses.Where(a => a.Space == cell.Space && a.Offset >= cell.Start && a.Offset < cell.End).ToArray();
+            foreach (var member in members) placed.Add(member, member.Offset);
+            foreach (var web in Lifetimes.Split(function, [.. members.Select(a => a is { Leaks: true, Size: <= 1 } ? new Lifetimes.Use(a.Site!, cell.Start, cell.End, a.Kind, true) : new(a.Site!, a.Offset, a.End, a.Kind, a.Leaks))], cell.Start, cell.End))
+            {
+                // 只有清零、后来没有人读的一组不必搬。
+                if (web.All(i => members[i].Site is Store { Value: Const })) continue;
+                if (regions == Machine.Storage.FrameModel.MaxRegions) break;
+                regions++;
+                foreach (var member in web) placed[members[member]] = members[member].Offset + (regions - Machine.Storage.FrameModel.Region(cell.Start)) * Machine.Storage.FrameModel.Separated;
+            }
+        }
+        if (regions == before) return false;
+        var bySite = placed.ToLookup(m => m.Key.Site!, m => (m.Key.Offset, To: new FrameAddress(m.Value)), ReferenceEqualityComparer.Instance);
+        // 先记下每处地址该是什么，再改：改了调用的实参，从它的结果得到的地址就跟着变。
+        var homes = new Dictionary<Stmt, Dictionary<Expr, FrameAddress>>(ReferenceEqualityComparer.Instance);
+        foreach (var access in placed.Keys) homes.TryAdd(access.Site!, []);
+        foreach (var (statement, known) in homes)
+            foreach (var address in ExprMap.Operands(statement).SelectMany(ExprMap.Walk).OfType<Load>().Select(l => l.Address)
+                .Concat(statement switch { Store store => [store.Target], Call call => Effects(call).Select(e => call.Arguments[e.Argument]), _ => Array.Empty<Expr>() }))
+                if (Resolve(address) is var (space, offset) && space == LocalSpace.Frame && bySite[statement].FirstOrDefault(m => m.Offset == offset).To is { } to) known[address] = to;
+        // 经调用返回的指针访问结果缓冲区的，地址已经跟着变了就照旧留着：那个指针怎么用，是认出调用的是哪个方法的依据。
+        foreach (var calls in new[] { true, false })
+        {
+            if (!calls) CollectDefinitions();
+            Expr? Home(Stmt statement, Expr address) => homes[statement].TryGetValue(address, out var to) && !(Resolve(address) is var (space, offset) && space == LocalSpace.Frame && offset == to.Offset) ? to : null;
+            foreach (var block in function.Blocks)
+                for (var i = 0; i < block.Statements.Count; i++)
+                {
+                    var statement = block.Statements[i];
+                    if (statement is Call != calls || !homes.ContainsKey(statement)) continue;
+                    var effects = statement is Call source ? Effects(source).Select(e => e.Argument).ToHashSet() : [];
+                    var target = statement is Store written ? Home(statement, written.Target) : null;
+                    var rewritten = ExprMap.MapOperands(statement, operand => ExprMap.Map(operand, e => e is Load load && Home(statement, load.Address) is { } home ? load with { Address = home } : null));
+                    block.Statements[i] = rewritten switch
+                    {
+                        Store store when target is not null => store with { Target = target },
+                        Call call => call with { Arguments = [.. call.Arguments.Select((a, k) => effects.Contains(k) ? Home(statement, ((Call)statement).Arguments[k]) ?? a : a)] },
+                        var other => other,
+                    };
+                }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// 地址交给别人的只是单元里的一段，其余是相邻的字段或局部，被一次宽读写连在一起：按交出去的那几段的边界把宽读写拆开，
+    /// 各段自成单元。交出去的几段互相跨过边界时，那里不是边界；说不清交出去多少的，从它开始往上都算。
+    /// </summary>
+    private bool Isolate(IEnumerable<Cell> cells)
+    {
+        var cuts = new List<(LocalSpace Space, long At)>();
+        foreach (var cell in cells)
+        {
+            if (openAccesses.Any(o => o.Place.Space == cell.Space && (o.Place.Below || o.Place.Offset < cell.End) && (o.Place.Above || cell.Start < o.Place.Offset + Math.Max(1, o.Size)))) continue;
+            var lent = accesses.Where(a => a.Space == cell.Space && a.Offset >= cell.Start && a.Offset < cell.End && (a.Site is Call || a.Leaks))
+                .Select(a => (Start: a.Offset, End: a.Leaks && a.Size <= 1 ? cell.End : Math.Min(cell.End, a.End))).ToArray();
+            cuts.AddRange(lent.SelectMany(l => new[] { l.Start, l.End }).Where(at => at > cell.Start && at < cell.End && !lent.Any(l => l.Start < at && at < l.End)).Distinct().Select(at => (cell.Space, at)));
+        }
+        if (cuts.Count == 0) return false;
+        long[] Within(LocalSpace space, long offset, int bytes) => [.. cuts.Where(c => c.Space == space && c.At > offset && c.At < offset + bytes).Select(c => c.At).Order()];
+        // 在边界处断开，每一段是能一次读写的宽度。
+        static IEnumerable<(int Byte, int Bytes)> Pieces(long offset, int bytes, long[] cuts)
+        {
+            for (var at = offset; at < offset + bytes;)
+            {
+                var (end, width) = (cuts.FirstOrDefault(c => c > at, offset + bytes), 16);
+                while (at + width > end) width /= 2;
+                yield return ((int)(at - offset), width);
+                at += width;
+            }
+        }
+        static Expr Part(Expr value, int low, int width) => value is Const c ? new Const(low < 64 ? c.Value >> low & Expr.Mask(Math.Min(64, width)) : 0, width) : Fold.Extract(value, low, width);
+        static Expr At(Expr address, int bytes) => Fold.Binary(BinOp.Add, address, Expr.C((ulong)bytes, 64), 64);
+        var changed = false;
+        foreach (var block in function.Blocks)
+            for (var i = 0; i < block.Statements.Count; i++)
+            {
+                var statement = block.Statements[i] is Call ? block.Statements[i] : ExprMap.MapOperands(block.Statements[i], operand => ExprMap.Map(operand, e =>
+                    e is Load { Width: > 8 } load && Resolve(load.Address) is var (space, offset) && Within(space, offset, load.Width / 8) is { Length: > 0 } inside
+                        ? Pieces(offset, load.Width / 8, inside).Aggregate((Expr)new Const(0, load.Width), (whole, p) => new Insert(whole, new Load(At(load.Address, p.Byte), p.Bytes * 8), p.Byte * 8)) : null));
+                changed |= !ReferenceEquals(statement, block.Statements[i]);
+                block.Statements[i] = statement;
+                if (statement is not Store store || Resolve(store.Target) is not var (stored, start) || Within(stored, start, store.Value.Width / 8) is not { Length: > 0 } crossed) continue;
+                // 存的值只算一次：先记下来，各段再各取各的位。
+                var held = store.Value is Const or Use ? null : new Variable(new Storage(Bank.Temp, MethodDecompiler.FreshTemporaries(function)().Storage.Index, store.Value.Width), 1);
+                Expr value = held is null ? store.Value : new Use(held, store.Value.Width);
+                var pieces = Pieces(start, store.Value.Width / 8, crossed).Select(p => (Stmt)new Store(store.Address, At(store.Target, p.Byte), Part(value, p.Byte * 8, p.Bytes * 8))).ToList();
+                if (held is not null) pieces.Insert(0, new Define(store.Address, held, store.Value));
+                block.Statements.RemoveAt(i);
+                block.Statements.InsertRange(i, pieces);
+                i += pieces.Count - 1;
+                changed = true;
+            }
+        return changed;
+    }
+
     // ---- 地址 ----
 
     /// <summary>局部地址：帧地址、副本或结果缓冲区指针的入口值，加常量；私有栈传递的值参数映射到对应的参数副本空间。</summary>
@@ -278,6 +411,16 @@ internal sealed class MemoryPromotion
                     callResults[call.Defines[resIdx]] = call.Arguments[argIdx];
                 if (statement is Phi phi) phis[phi.Target] = phi;
             }
+        // 各入边都是同一个地址的合流就是那个地址：几条路径各调用一次、都把结果写进同一处时，返回寄存器里合流的都是那一处。
+        for (var found = true; found;)
+        {
+            found = false;
+            foreach (var phi in phis.Values)
+                if (phi.Target.Width == 64 && !callResults.ContainsKey(phi.Target) && phi.Sources.All(s => s is not null)
+                    && phi.Sources.Where(s => s != phi.Target).Select(s => Resolve(new Use(s, 64))).Distinct().ToArray() is [{ }])
+                    found = callResults.TryAdd(phi.Target, new Use(phi.Sources.First(s => s != phi.Target), 64));
+        }
+        foreach (var merged in phis.Keys.Where(callResults.ContainsKey).ToArray()) phis.Remove(merged);
         signs = new(definitions, phis);
         if (stackPointers.Count > 0)
             foreach (var block in function.Blocks)
@@ -370,13 +513,13 @@ internal sealed class MemoryPromotion
 
     /// <summary>从 place 向下最远能访问到哪里：对象的开头；帧上到最低的一处访问为止。</summary>
     private long Lowest(Place place) => ObjectSize(place.Space) > 0 ? 0
-        : accesses.Where(a => a.Space == place.Space).Select(a => a.Offset).Concat(openAccesses.Where(o => o.Place.Space == place.Space).Select(o => o.Place.Offset)).Min();
+        : accesses.Where(a => a.Space == place.Space && Machine.Storage.FrameModel.Region(a.Offset) == 0).Select(a => a.Offset).Concat(openAccesses.Where(o => o.Place.Space == place.Space).Select(o => o.Place.Offset)).Min();
 
     private static Cell Make(int id, LocalSpace space, long start, long end, string? escape) =>
         new(id, space, start, checked((int)(end - start)), escape ?? (end - start > 4096 ? "单元超过 4096 字节" : null));
 
-    private void Add(LocalSpace space, long offset, int size) => accesses.Add(new(space, offset, size, null));
-    private void Escape(LocalSpace space, long offset, string reason) => accesses.Add(new(space, offset, 1, reason));
+    private void Add(LocalSpace space, long offset, int size, MemoryAccess kind) => accesses.Add(new(space, offset, size, null) { Site = site, Kind = kind });
+    private void Escape(LocalSpace space, long offset, string reason) => accesses.Add(new(space, offset, 1, reason) { Site = site, Kind = MemoryAccess.ReadWrite, Leaks = true });
 
     /// <summary>经合流、选择或下标得到的地址被访问 size 字节：它可能指向的每一处都登记同样大小，单元不提升。size 不为正时范围未知。</summary>
     private void Reach(Expr address, int size, string reason, Func<Machine.Storage.FrameModel, long, long?>? bound = null)
@@ -385,7 +528,7 @@ internal sealed class MemoryPromotion
         {
             if (!place.Open && size > 0)
             {
-                accesses.Add(new(place.Space, place.Offset, size, reason));
+                accesses.Add(new(place.Space, place.Offset, size, reason) { Site = site, Kind = MemoryAccess.ReadWrite, Leaks = true });
                 continue;
             }
             var (open, end) = (place, (long?)null);
@@ -404,6 +547,7 @@ internal sealed class MemoryPromotion
 
     private void Collect(Stmt statement)
     {
+        site = statement;
         switch (statement)
         {
             case Define define:
@@ -413,12 +557,13 @@ internal sealed class MemoryPromotion
                     if (Points(define.Value)) WalkIndices(define.Value, "参与运算");
                     else Walk(define.Value, "参与运算");
                 break;
+            case Phi phi when Resolve(new Use(phi.Target, 64)) is not null: break;
             case Phi phi:
                 foreach (var source in phi.Sources)
                     if (source is not null && Resolve(new Use(source, 64)) is var (space, offset)) Escape(space, offset, "进入 φ");
                 break;
             case Store store:
-                if (Resolve(store.Target) is var (targetSpace, targetOffset)) Add(targetSpace, targetOffset, store.Value.Width / 8);
+                if (Resolve(store.Target) is var (targetSpace, targetOffset)) Add(targetSpace, targetOffset, store.Value.Width / 8, MemoryAccess.Write);
                 else
                 {
                     Reach(store.Target, store.Value.Width / 8, "经合流或下标的地址写入", (model, root) => model.IndexEnd(store.Target, root));
@@ -441,11 +586,14 @@ internal sealed class MemoryPromotion
                     foreach (var effect in references)
                         if (references.Any(other => other.Argument != effect.Argument && other.Space == effect.Space
                             && other.Offset < effect.Offset + effect.Size && effect.Offset < other.Offset + other.Size))
-                            Escape(effect.Space, effect.Offset, "调用的 ref 实参重叠");
+                            accesses.Add(new(effect.Space, effect.Offset, 1, "调用的 ref 实参重叠") { Site = call, Kind = MemoryAccess.ReadWrite });
                     foreach (var effect in effects)
                         if (effect.Size <= 0) Escape(effect.Space, effect.Offset, "调用访问范围未知");
-                        else accesses.Add(new(effect.Space, effect.Offset, effect.Size,
-                            references.Contains(effect) && CallMemoryEffects.CarriesOut(shapes(call).Signature!, effect.Value) ? "调用可能把 ref 实参带出去" : null));
+                        else
+                        {
+                            var carried = references.Contains(effect) && CallMemoryEffects.CarriesOut(shapes(call).Signature!, effect.Value);
+                            accesses.Add(new(effect.Space, effect.Offset, effect.Size, carried ? "调用可能把 ref 实参带出去" : null) { Site = call, Kind = effect.Access, Leaks = carried });
+                        }
                     var covered = effects.Select(e => e.Argument).ToHashSet();
                     // 隐藏 MethodInfo 只是方法指针，位置上残留的旧值不是实参；它在栈上而位置不定时，被取走的可能是帧上任何一处的写入。
                     if (shapes(call).Signature?.MethodInfo is { } hidden && call.ArgumentIndex(hidden.Register) is >= 0 and var slot
@@ -471,7 +619,7 @@ internal sealed class MemoryPromotion
     {
         if (expression is Load load)
         {
-            if (Resolve(load.Address) is var (space, offset)) Add(space, offset, load.Width / 8);
+            if (Resolve(load.Address) is var (space, offset)) Add(space, offset, load.Width / 8, MemoryAccess.Read);
             else
             {
                 Reach(load.Address, load.Width / 8, "经合流或下标的地址读取", (model, root) => model.ReadEnd(load, root));
@@ -634,8 +782,10 @@ internal sealed class MemoryPromotion
                         && live[landing.Start].Any(b => b.Cell == phi.Target.Storage.Index))
                         observed.Add(phi.Target.Storage.Index);
         return observed.Count == 0 ? layout
-            : new MemoryLayout(layout.Cells.Select(c => observed.Contains(c.Id) ? c with { Escape = "异常路径观察 ref 调用写入的内容" } : c).ToList());
+            : new MemoryLayout(layout.Cells.Select(c => observed.Contains(c.Id) ? c with { Escape = ThrowObserved } : c).ToList());
     }
+
+    private const string ThrowObserved = "异常路径观察 ref 调用写入的内容";
 
     /// <summary>
     /// 各块入口按字节活跃的单元内容（后向数据流）：读取和调用的读效果产生活跃，写入只杀死写到的字节。
@@ -735,11 +885,11 @@ internal sealed class MemoryPromotion
                         block.Statements.Insert(i + 1, new Return(call.Address));
                     }
                 }
-                if (statement is Return ret && signature.Return is { Transfer: Transfer.ResultBuffer, Size: > 0 })
+                if (statement is Return ret && signature.Return is { Transfer: Transfer.ResultBuffer, Size: > 0, Pieces: [{ Register: var result }, ..] })
                     statement = ret with
                     {
                         Pieces = layout.Cells.Where(c => c.Space == LocalSpace.Result).OrderBy(c => c.Start)
-                            .Select(c => new ReturnPiece((int)c.Start, new Read(c.Storage, c.Size * 8))).ToArray(),
+                            .Select(c => new ReturnPiece((int)c.Start, c.Promoted ? new Read(c.Storage, c.Size * 8) : new Load(Fold.Binary(BinOp.Add, new Use(new(result, 0), 64), Expr.C((ulong)c.Start, 64), 64), c.Size * 8))).ToArray(),
                     };
                 block.Statements[i] = statement;
             }

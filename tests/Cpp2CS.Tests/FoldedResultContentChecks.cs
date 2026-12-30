@@ -90,6 +90,31 @@ internal static class FoldedResultContentChecks
         }
         check.True(Written(output: false) is { SurvivingCandidates.Count: 2 }, "经缓冲区返回、结果只按 ref this 使用时，候选不因为没有返回寄存器出局");
         check.True(Written(output: true) is { SurvivingCandidates.Count: 2 }, "out 实参带出的内容只按 ref this 使用时同样");
+
+        // 单元的内容整个存进字段：字段的类型就是返回值的用途，与经返回的指针读出来再存一样。
+        var twin = f.AddType("Types.dll", "Twin", TypeAttributes.Public | TypeAttributes.SequentialLayout, valueType: true);
+        twin.Size = 24;
+        twin.Fields = [.. Enumerable.Range(0, 3).Select(i => new FieldDef { Index = i, Owner = twin, Name = $"field{i}", Type = f.Int64, Attributes = FieldAttributes.Public, Offset = i * 8 })];
+        MethodDef Maker(TypeDef type) => f.AddMethod(host!, "Make" + type.Name, shared, new DefinitionRef(type, []), token++, f.Param("system", f.Object));
+        MethodDef[] makers = [Maker(twin), Maker(large)];
+        MethodDef? Kept(TypeDef kept)
+        {
+            var holder = f.AddType("Types.dll", "Holder" + kept.Name, TypeAttributes.Public);
+            holder.Size = 24;
+            holder.Fields = [new FieldDef { Index = 0, Owner = holder, Name = "value", Type = new DefinitionRef(kept, []), Attributes = FieldAttributes.Public, Offset = 0 }];
+            var keeper = f.AddMethod(host!, "Keep" + kept.Name, shared, f.Void, token++, f.Param("holder", new DefinitionRef(holder, [])));
+            var slot = new Cell(0, LocalSpace.Frame, -24, 24, null);
+            var (made, self) = (new Variable(slot.Storage, 1), new Use(new Variable(Storage.Gpr(0), 0), 64));
+            var make = new Call(0x10, CallKind.Direct, Expr.C(entry, 64))
+            {
+                Sources = [Storage.Gpr(0), Storage.Gpr(1), Storage.Gpr(8)], Arguments = [self, Expr.C(0, 64), new FrameAddress(-24)],
+                Results = [slot.Storage], Defines = [made], Memory = [new(slot.Storage, MachineSignature.ReturnIndex, 192, 0, 0, 192, true)],
+            };
+            FoldedCallChecks.AnalyzeFoldedMethodRefs(f, entry, [.. makers.Select(m => new MethodRef(m, [], []))], keeper,
+                [new Block(0) { End = 0x30, Statements = [make, new Store(0x20, new Binary(BinOp.Add, self, Expr.C(16, 64), 64), new Use(made, 192)), new Return(0x24)] }], make, out var binding, out _, out _, new([slot]));
+            return binding.Method?.Method ?? binding.SurvivingCandidates?[0].Method;
+        }
+        check.True(Kept(large) == makers[1] && Kept(twin) == makers[0], "结果缓冲区里的内容整个存进字段时，按字段的类型选定");
     }
 
     private static TypeDef? host;

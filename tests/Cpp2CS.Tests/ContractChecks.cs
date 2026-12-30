@@ -146,6 +146,7 @@ internal static class ContractChecks
         SharedEntryChecks.Run(check);
         MergedPathChecks.Run(check);
         SplitWriteChecks.Run(check);
+        StackSharingChecks.Run(check);
         CallChoiceChecks.Run(check);
         return check.Finish("平台合同");
     }

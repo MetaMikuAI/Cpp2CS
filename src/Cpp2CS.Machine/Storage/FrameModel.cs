@@ -46,6 +46,12 @@ public sealed class FrameModel
     private const long UnknownOffset = long.MinValue;
     /// <summary>下标可能是负数时，访问从帧底算起。它比任何帧都低，再加减位移也还是帧底。</summary>
     private const long Bottom = -(1L << 30);
+    /// <summary>不同时段共用一段栈的几个局部分开之后，搬走的各占一段：偏移加上它的倍数，比真正的帧都低，彼此不相接，仍高于帧底。</summary>
+    public const long Separated = -(1L << 20);
+    /// <summary>最多能分出多少段。</summary>
+    public const int MaxRegions = 256;
+    /// <summary>偏移在搬走的第几段里；没有搬过的是 0。</summary>
+    public static long Region(long offset) => (Separated / 2 + offset) / Separated;
     /// <summary>单个变量可枚举的帧偏移上限；循环携带的指针算术会不断产生新偏移，超过后归为未知。</summary>
     private const int MaxOffsets = 64;
     private bool escapedAll;
@@ -191,46 +197,66 @@ public sealed class FrameModel
         Unknown(load.Address) || Points(load.Address).Any(at => at < offset + bytes && offset < at + load.Width / 8)
         || IndexedRoots(load.Address).Any(root => IndexedOverlaps(root, ReadEnd(load, root), offset, bytes));
 
-    /// <summary>从指定写入之后检查旧值的所有观察路径。调用正常返回时才可用完整写出截断路径。</summary>
+    /// <summary>
+    /// 从指定写入之后检查旧值的所有观察路径。调用正常返回时才可用完整写出截断路径。逐字节看还剩下哪些没有被盖住：
+    /// 同一个槽后来装别的类型时，新的写入往往只盖住一部分，之后读的也只是那一部分。
+    /// </summary>
     internal bool UnobservedAfter(Block block, int index, long offset, int bytes)
     {
         var written = block.Statements[index];
-        if (escapedAll || escaped.Any(e => Overlaps(e.Offset, e.Size, offset, bytes) && Follows(e.Site, written))) return false;
+        if (bytes > 64 || escapedAll || escaped.Any(e => Overlaps(e.Offset, e.Size, offset, bytes) && Follows(e.Site, written))) return false;
         var exposing = escaped.Where(e => Overlaps(e.Offset, e.Size, offset, bytes)).Select(e => e.Site).ToHashSet<Stmt>(ReferenceEqualityComparer.Instance);
-        var pending = new Stack<(Block Block, int Start)>();
-        var visited = new HashSet<Block>();
+        var pending = new Stack<(Block Block, int Start, ulong Left)>();
+        var visited = new Dictionary<Block, ulong>();
         var steps = 0;
-        pending.Push((block, index + 1));
-        void Enter(Block next)
+        pending.Push((block, index + 1, ulong.MaxValue >> (64 - bytes)));
+        void Enter(Block next, ulong left)
         {
-            if (visited.Add(next)) pending.Push((next, 0));
+            var known = visited.GetValueOrDefault(next);
+            if ((left & ~known) == 0) return;
+            visited[next] = known | left;
+            pending.Push((next, 0, left & ~known));
+        }
+        ulong Covered(long start, long end)
+        {
+            var (from, to) = (Math.Max(start, offset) - offset, Math.Min(end, offset + bytes) - offset);
+            return from < to ? ulong.MaxValue >> (int)(64 - (to - from)) << (int)from : 0;
+        }
+        // 还剩下的字节，连着的合成一段。
+        List<(long At, int Size)> Runs(ulong left)
+        {
+            var runs = new List<(long, int)>();
+            for (var at = 0; at < bytes; at++)
+            {
+                var from = at;
+                while (at < bytes && (left >> at & 1) != 0) at++;
+                if (at > from) runs.Add((offset + from, at - from));
+            }
+            return runs;
         }
         while (pending.TryPop(out var current))
         {
-            var killed = false;
-            for (var i = current.Start; i < current.Block.Statements.Count; i++)
+            var (left, runs) = (current.Left, Runs(current.Left));
+            void Cover(long start, long end)
+            {
+                if ((left & Covered(start, end)) == 0) return;
+                left &= ~Covered(start, end);
+                runs = Runs(left);
+            }
+            for (var i = current.Start; i < current.Block.Statements.Count && left != 0; i++)
             {
                 var statement = current.Block.Statements[i];
-                if (++steps > ReachBudget || statement is OrderedAccess or Opaque || exposing.Contains(statement) || ReadsDirectly(statement, offset, bytes)) return false;
-                if (statement is Store { Target: FrameAddress target } store
-                    && target.Offset <= offset && target.Offset + store.Value.Width / 8 >= offset + bytes)
-                {
-                    killed = true;
-                    break;
-                }
+                if (++steps > ReachBudget || statement is OrderedAccess or Opaque || exposing.Contains(statement) || runs.Any(r => ReadsDirectly(statement, r.At, r.Size))) return false;
+                if (statement is Store { Target: FrameAddress target } store) Cover(target.Offset, target.Offset + store.Value.Width / 8);
                 if (statement is not Call call) continue;
-                if (current.Block.Handler is { } handler) Enter(handler);
-                if (ReadsOnStack(call, offset, bytes)
+                if (current.Block.Handler is { } handler) Enter(handler, left);
+                if (runs.Any(run => ReadsOnStack(call, run.At, run.Size)
                     || ranges.TryGetValue(call.Site, out var used) && used.Any(r => (r.Access & MemoryAccess.Read) != 0
-                        && Overlaps(r.Offset, r.Size < 0 ? null : r.Size, offset, bytes))) return false;
-                if (Overwritten(call).Any(w => w.Start <= offset && w.End >= offset + bytes))
-                {
-                    killed = true;
-                    break;
-                }
+                        && Overlaps(r.Offset, r.Size < 0 ? null : r.Size, run.At, run.Size)))) return false;
+                foreach (var (start, end) in Overwritten(call)) Cover(start, end);
             }
-            if (!killed)
-                foreach (var next in current.Block.Successors) Enter(next);
+            if (left != 0)
+                foreach (var next in current.Block.Successors) Enter(next, left);
         }
         return true;
     }
@@ -363,7 +389,7 @@ public sealed class FrameModel
     /// 大小未知的访问从 start 起最远能到的位置。入口 SP 以下是本函数自己的帧，以上是返回地址、实参回存区与调用方的内存：
     /// 本函数的局部对象和传出的栈实参都不跨过入口 SP。只用于作为完整地址传出或存入内存的帧地址。
     /// </summary>
-    private static long Ceiling(long start) => start < 0 ? 0 : long.MaxValue;
+    private static long Ceiling(long start) => start > Bottom / 2 && Region(start) is > 0 and var moved ? moved * Separated - Separated / 2 : start < 0 ? 0 : long.MaxValue;
 
     // ---- 指向关系 ----
 

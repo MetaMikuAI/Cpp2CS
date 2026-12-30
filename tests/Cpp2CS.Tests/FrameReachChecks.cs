@@ -26,6 +26,7 @@ internal static class FrameReachChecks
         Variable T(int id) => new(Storage.Temp(id), 1);
         Expr V(int id) => new Use(T(id), 64);
 
+        var why = "";
         // 每个 8 字节的探针先写低半、最后读整个（读取不能直接转发），其余语句放在中间。返回各探针的单元是否提升。
         bool[] Promoted(long[] probes, Func<Call, CallShape>? shapes, Action<Block[]>? link, params Stmt[][] blocks)
         {
@@ -37,6 +38,7 @@ internal static class FrameReachChecks
             var function = new MachineFunction { Entry = 0, Range = new(0, (ulong)built.Length * 0x40, CodeRegion.Managed, default), Blocks = [.. built] };
             function.Renumber();
             var result = MemoryPromotion.Run(function, new([], null, null, 0), shapes ?? (c => new(c, [], null)), abi, model, abi.Convention.StackPointer);
+            why = result.TryGet(out var shown, out var error) ? string.Join(" ", shown.Cells) : error.ToString();
             return result.TryGet(out var layout, out _) ? [.. probes.Select(p => layout.Find(LocalSpace.Frame, p, 8) is { Promoted: true })] : [];
         }
         bool[] Straight(long[] probes, params Stmt[] statements) => Promoted(probes, null, null, statements);
@@ -82,6 +84,7 @@ internal static class FrameReachChecks
             is [false, false, true, false, false, true], "经合流的地址写入：两个来源都登记写到的每个字节");
         check.True(Joined([-56, -24], null, At(-64), At(-32), new Store(0xc4, V(3), Expr.C(1, 64))) is [true, true], "反例：没有写到的字节照常提升");
         check.True(Straight([-56, -24, -16], new Store(4, Plus(new Select(condition, At(-64), At(-32), 64), Expr.C(8, 64)), Expr.C(1, 64))) is [false, false, true], "条件选择的地址与合流相同");
+        check.True(Joined([-64], null, At(-64), At(-64), new Store(0xc4, V(3), Expr.C(1, 32))) is [true], "各入边都是同一个地址：合流的就是那个地址，与直接写它一样" + why);
         check.True(Joined([-72, -56, -24], null, At(-64), new Entry(pointer), new Store(0xc4, Plus(V(3), Scaled(index)), Expr.C(1, 64))) is [true, false, false], "合流之后再加下标：从局部的那个来源起整段登记");
 
         // SP 由帧地址减变量得到：签名未知的调用可能从任何地方取实参；签名已知、只用寄存器的调用碰不到栈。

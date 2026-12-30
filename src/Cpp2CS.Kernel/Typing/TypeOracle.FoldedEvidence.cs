@@ -1097,8 +1097,15 @@ public sealed partial class TypeOracle
         for (var r = 0; r < call.Defines.Length && r < call.Results.Length; r++)
         {
             if (call.Defines[r] is not { } defVar) continue;
+            if (!observedVars!.Contains(defVar)) continue;
             // 内存提升把调用写出的单元（this、out 实参、结果缓冲区）也放进 Results：有人用它们，不说明调用必须有返回寄存器。
-            if (!observedVars!.Contains(defVar) || call.Results[r].Bank == Bank.Local) continue;
+            // 结果缓冲区提升之后，单元的内容就是返回值，它的用途与经返回的指针读出来时一样作数。
+            if (call.Results[r].Bank == Bank.Local)
+            {
+                var ignored = false;
+                if (values.Of(defVar) is OutSym { Argument: MachineSignature.ReturnIndex } content) CollectReturnTypeUses(call, defVar, content, new(call.Results[r], 0, 0, null, Buffered: true), expectedTypes, ref ignored, []);
+                continue;
+            }
             liveRegs.Add(call.Results[r]);
             var sym = values.Of(defVar);
             CollectReturnTypeUses(call, defVar, sym, new(call.Results[r], 0, 0, null), expectedTypes, ref dereferenced, []);

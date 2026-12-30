@@ -511,6 +511,11 @@ internal static class FrameModelChecks
         Store Clear() => new(3, new FrameAddress(-64), Expr.C(0, 64));
         check.True(Hidden(Keep(), Clear(), Passing(4, -64)), "写入的内容在槽逃逸之前已被覆盖：没有观察者");
         check.True(!Hidden(Keep(), Passing(4, -64), Clear()) && !Hidden(Passing(0, -64), Keep(), Clear()), "反例：槽在写入之前已经逃逸，或在覆盖之前逃逸");
+        // 逐字节看：几次较窄的写入合起来盖住它，或者后来读的只是重新写过的那几个字节。
+        Store Part(long offset) => new(3, new FrameAddress(offset), Expr.C(0, 32));
+        Define Half(long offset) => new(5, Temp(40, 32), new Load(new FrameAddress(offset), 32));
+        check.True(Hidden(Keep(), Part(-64), Part(-60), Passing(4, -64)) && Hidden(Keep(), Part(-60), Half(-60)), "分两次盖住，或只读重新写过的一半：旧值没有观察者");
+        check.True(!Hidden(Keep(), Part(-64), Passing(4, -64)) && !Hidden(Keep(), Part(-60), Half(-64)), "反例：还有一半没有盖住就读到它");
         bool Handled(bool exceptional) => Graph(Known(), b =>
         {
             if (exceptional) MachineFunction.AttachHandler(b[0], b[1]);
