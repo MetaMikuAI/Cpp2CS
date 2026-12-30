@@ -12,8 +12,17 @@ internal static class Program
             ["check-layouts"] => LayoutTableChecks.Run(),
             ["check-contracts"] => ContractChecks.Run(),
             ["check-dependencies"] => DependencyChecks.Run(),
+            ["check-promotion", var first, var count] => Promotion(int.Parse(first), int.Parse(count)),
             _ => Usage(),
         };
+    }
+
+    /// <summary>随机程序比检查里的多跑一些：从第几个种子起，跑多少个。</summary>
+    private static int Promotion(int first, int count)
+    {
+        var check = new Assertions();
+        PromotionEquivalence.Run(check, first, count);
+        return check.Finish("内存提升前后");
     }
 
     private static int Usage()
@@ -22,6 +31,7 @@ internal static class Program
         Console.Error.WriteLine("      Cpp2CS.Tests check-layouts");
         Console.Error.WriteLine("      Cpp2CS.Tests check-contracts");
         Console.Error.WriteLine("      Cpp2CS.Tests check-dependencies");
+        Console.Error.WriteLine("      Cpp2CS.Tests check-promotion <第一个种子> <个数>");
         return 2;
     }
 }

@@ -19,6 +19,7 @@ internal static class StackSharingChecks
         Lifetimes(check);
         Layouts(check);
         Observers(check);
+        PromotionEquivalence.Run(check, 1, 600);
     }
 
     /// <summary>写入有没有人看：经处理块、经隐藏的实参、经交出去的地址看到的都要算。</summary>
