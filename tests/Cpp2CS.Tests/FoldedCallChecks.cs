@@ -1094,6 +1094,20 @@ internal static class FoldedCallChecks
             AnalyzeFolded(f, entry, [secret, close], user, [MakeCall(0x10, new Use(new Variable(Storage.Gpr(0), 0), 64)), new Return(0x14)], out var closed, out _);
             check.Equal(implements, closed.Method?.Method == close && closed.Tier == "唯一", implements ? "显式实现的接口方法按接口方法看可访问" : "反例：没有实现接口的私有方法照旧不可访问");
         }
+        // 经接口调用还要写出值类型自己（受约束调用的约束）：它引用不到时写不出，不能凭接口挤掉可以访问的候选。
+        {
+            var contract = f.AddType("A.dll", "ICursorOpen", TypeAttributes.Public | TypeAttributes.Interface | TypeAttributes.Abstract);
+            f.AddMethod(contract, "Close", MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.Abstract, f.Void, 0x06000041, 0, 0, []);
+            var cursor = f.AddType("A.dll", "HiddenCursor", TypeAttributes.NotPublic, valueType: true);
+            var close = f.AddMethod(cursor, "ICursorOpen.Close", MethodAttributes.Private | MethodAttributes.Virtual | MethodAttributes.Final, f.Void, 0x06000042);
+            cursor.VTable = [new MethodRef(close, [], [])];
+            cursor.InterfaceOffsets = [(new DefinitionRef(contract, []), 0)];
+            var reference = new ByRefRef(new DefinitionRef(cursor, []));
+            var visible = f.AddMethod(other, "VisibleCursor", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000043, f.Param("c", reference));
+            var user = f.AddMethod(other, "UseHidden", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000044, f.Param("c", reference));
+            AnalyzeFolded(f, entry, [close, visible], user, [MakeCall(0x10, new Use(new Variable(Storage.Gpr(0), 0), 64)), new Return(0x14)], out var hidden, out _);
+            check.True(hidden.Method?.Method == visible && hidden.Tier == "唯一", "反例：值类型自己引用不到时，接口方法访问得到也没有用");
+        }
     }
 
     private static void DispatchAndFallback(Assertions check)

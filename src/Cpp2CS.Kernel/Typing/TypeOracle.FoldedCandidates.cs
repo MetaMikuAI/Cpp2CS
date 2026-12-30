@@ -225,10 +225,10 @@ public sealed partial class TypeOracle
         // 第一层规则 2：访问权限（含受保护成员对接收者类型的约束），全部被排空时保底不生效。
         if (ordered.Length > 1)
         {
-            // 值类型显式实现的接口方法是私有的，源码经接口调用（foreach 结束时的 Dispose），按接口方法看。
+            // 值类型显式实现的接口方法是私有的，源码经接口调用（foreach 结束时的 Dispose），按接口方法看；受约束调用里还要写出值类型自己。
             var accessible = ordered.Where(c =>
                 ManagedAccess.Method(types, method.Method.Owner, c.Instance, c.Instance.Method.IsStatic ? null : c.ReceiverType)
-                || ManagedInvocation.Implemented(c.Instance) is { } declared && ManagedAccess.Method(types, method.Method.Owner, declared, null)).ToArray();
+                || ManagedInvocation.Implemented(c.Instance) is { } declared && ManagedAccess.Method(types, method.Method.Owner, declared, null) && ManagedAccess.Type(types, method.Method.Owner, c.Instance.DeclaringType)).ToArray();
             if (accessible.Length == 0)
             {
                 layer1Fallbacks.Add("访问权限");
