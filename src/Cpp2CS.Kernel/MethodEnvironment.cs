@@ -119,6 +119,9 @@ internal sealed class MethodEnvironment(MethodRef method, MachineSignature signa
         {
             EntitySym e => (e, 0L),
             OpSym { Op.Kind: OperatorKind.Binary, Args: [EntitySym e, ConstSym c] } add when add.Op.Binary == BinOp.Add => (e, c.Signed),
+            // 刚分配或刚装箱的对象，类就是分配时的那个，虚表槽上是哪个方法也就定了。
+            OpSym { Op.Kind: OperatorKind.Binary, Args: [ReadSym { Width: 64, Address: ResultSym { Index: 0, Site.Op: { Kind: OpKind.NewObject or OpKind.Box, Operand: TypeRef made } } }, ConstSym c] } add when add.Op.Binary == BinOp.Add =>
+                ((EntitySym)syms.Entity(new Symbol(SymbolKind.Class, made)), c.Signed),
             _ => (null, 0L),
         };
         // 类的 static_fields 指针即该类的静态字段区（与 L2 的元数据符号规则相同）；路径拆分之后类才成为常量时在这里补上。

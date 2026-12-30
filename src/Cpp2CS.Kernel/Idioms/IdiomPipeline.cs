@@ -136,9 +136,39 @@ internal static class IdiomPipeline
         if (state.instance?.Method != state.self?.Method) state.instance = null;
     }
 
+    /// <summary>
+    /// 隐藏的 MethodInfo 存进栈上再取回：寄存器不够时编译器自己存的，源码里没有它，取不到它的地址，生成的代码也不把它放进任何数组。
+    /// 只存过一次、没有别的语句直接写这个槽或取它的地址时，取回的就是入口值，不必等别的调用说清它们会不会改写栈。
+    /// </summary>
+    internal static bool SavedMethodInfo(IdiomState state)
+    {
+        if (state.selfMethodInfo is not { } register) return false;
+        bool Entry(Expr value) => value is Use { Width: 64, Variable: { Version: 0 } own } && own.Storage == register;
+        var stores = state.function.Blocks.SelectMany(b => b.Statements.OfType<Store>().Select(s => (Block: b, Store: s))).ToArray();
+        var changed = false;
+        foreach (var (home, saved) in stores.Where(s => s.Store.Target is FrameAddress && Entry(s.Store.Value)).ToArray())
+        {
+            var slot = ((FrameAddress)saved.Target).Offset;
+            bool Taken(Expr e) => e is FrameAddress { Offset: var at } && at >= slot && at < slot + 8 || e is not Load { Address: FrameAddress } && ExprMap.Children(e).Any(Taken);
+            if (stores.Any(s => !ReferenceEquals(s.Store, saved) && s.Store.Target is FrameAddress { Offset: var at } && at < slot + 8 && slot < at + s.Store.Value.Width / 8)
+                || state.function.Blocks.SelectMany(b => b.Statements).Any(s => (s is Store store ? [.. store.Target is FrameAddress ? [] : new[] { store.Target }, store.Value] : ExprMap.Operands(s)).Any(Taken))) continue;
+            var dominators = Dominators.Compute(state.function);
+            foreach (var block in state.function.Blocks.Where(b => dominators.Dominates(home.Index, b.Index)))
+                for (var i = block == home ? home.Statements.IndexOf(saved) + 1 : 0; i < block.Statements.Count; i++)
+                    if (ExprMap.Operands(block.Statements[i]).SelectMany(ExprMap.Walk).Any(Reads))
+                    {
+                        block.Statements[i] = ExprMap.MapOperands(block.Statements[i], e => ExprMap.Map(e, part => Reads(part) ? saved.Value : null));
+                        changed = true;
+                    }
+            bool Reads(Expr e) => e is Load { Width: 64, Address: FrameAddress { Offset: var from } } && from == slot;
+        }
+        return changed;
+    }
+
     /// <summary>元数据符号与守卫。RGCTX 数组只在其守卫（InitMethodRgctx）归一之后才当作已初始化的值。</summary>
     private static bool Metadata(IdiomState state)
     {
+        if (SavedMethodInfo(state)) state.Cleanup();
         if (!state.rgctxReady)
         {
             state.rgctxReady = true;

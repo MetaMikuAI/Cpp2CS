@@ -85,7 +85,21 @@ internal static class PointerEmissionChecks
         check.Equal("Object", Merged(first, other, f.Object), "反例：有一个来源没有实现时照旧");
         check.Equal("First", Merged(first, first, new DefinitionRef(first, [])), "反例：原来的类型够用时不改声明");
 
-        // 这些写法都过得了 ILVerify。
+        // 大小随类型实参而变的结构体数组：取元素里字段的地址，要先取元素的地址，不能把元素读出来。
+        var (entry, owner) = (f.AddType("Tests.dll", "Entry", TypeAttributes.Public, valueType: true), f.AddType("Tests.dll", "EntryHost", TypeAttributes.Public));
+        foreach (var type in new[] { entry, owner }) type.GenericParameters = [new GenericParameterDef { Name = "T", Position = 0, Attributes = 0 }];
+        FieldDef Part(int index, string name, TypeRef type) => new() { Index = index, Owner = entry, Name = name, Type = type, Attributes = FieldAttributes.Public, Offset = index * 8 };
+        TypeRef Open(TypeDef of) => new GenericParameterRef("T", false, 0) { Parameter = of.GenericParameters[0], Binding = new(NativeBindingKind.Shared, f.Object, 0) };
+        entry.Fields = [Part(0, "count", f.Int32), Part(1, "value", new GenericParameterRef("T", false, 0) { Parameter = entry.GenericParameters[0] })];
+        var element = new DefinitionRef(entry, [Open(owner)]);
+        var walker = f.AddMethod(owner, "Caller", shared, f.Void, token++, f.Param("items", new ArrayRef(element, 1)), f.Param("at", f.Int32));
+        var inside = new AddressValue(new FieldValue(new ArrayElementValue(new ArgumentValue(0, new ArrayRef(element, 1), 64), new ArgumentValue(1, f.Int32, 32), element, 0), new FieldRef(entry.Fields[0], element), f.Int32, 32));
+        var taker = new MethodRef(f.AddMethod(f.AddType("Tests.dll", "EntryTaker", TypeAttributes.Public), "Take", shared, f.Void, token++, f.Param("at", new ByRefRef(f.Int32))), [], []);
+        var walked = new ManagedBody(new(walker, [Open(owner)], []), [new(0, [new ManagedCall(1, new ManagedInvocation(taker, null, [inside], false), null), new ManagedReturn(2, null)])]);
+        emitter = new BodyEmitter(new Skeleton(f.Model), f.Types);
+        check.Equal("ldarg ldarg ldelema ldflda call ret", string.Join(" ", emitter.BuildInstance(walked).Instructions.Select(i => i.OpCode.Name).Where(n => n != "nop")), "大小可变的结构体数组：从元素的地址取字段的地址");
+
+        // 前面几种写法都过得了 ILVerify。
         var skeleton = new Skeleton(f.Model);
         emitter = new BodyEmitter(skeleton, f.Types);
         check.Equal(0, emitter.Emit(bodies.Select(b => b.Body), EmissionPolicy.Recovered).Count, "写出检查通过");

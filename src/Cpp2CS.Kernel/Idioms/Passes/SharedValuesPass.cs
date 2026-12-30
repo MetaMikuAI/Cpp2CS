@@ -148,11 +148,7 @@ internal static class SharedValuesPass
                 {
                     if (part is not Select select || ValueSelection(select) is not var (_, value, reference)) return null;
                     var handle = state.defs.Expand(value);
-                    if (state.defs.Expand(reference) == new Load(handle, 64)) { rewritten = true; return value; }
-                    model ??= new FrameModel(state.function, state.owner.CallEffects);
-                    // 保存槽的地址只作为形参地址传出，被调方不改写它。
-                    if (model.Slot(reference) is not { } saved || model.Reach(block, index, saved, 8, throughCalls: true) is not { Complete: true, Stores: [var store] }
-                        || state.defs.Expand(store.Value) != handle) return null;
+                    if (!Holds(state, ref model, block, index, reference, value, handle)) return null;
                     rewritten = true;
                     return value;
                 }
@@ -167,9 +163,28 @@ internal static class SharedValuesPass
         return changed;
     }
 
+    /// <summary>
+    /// 引用类型一侧的表示是不是同一个句柄：从句柄处取出的引用，或存着这个句柄的保存槽的地址。
+    /// 句柄 value 展开为 handle，用在 block 的第 index 条语句处，或只有纯定义的 arm 里。
+    /// </summary>
+    private static bool Holds(IdiomState state, ref FrameModel? model, Block block, int index, Expr reference, Expr value, Expr handle, Block? arm = null)
+    {
+        var place = state.defs.Expand(reference);
+        if (place == new Load(handle, 64)) return true;
+        // 句柄刚从保存槽里取出来：取出之后槽没有再写过，存着的还是它。
+        if (handle == new Load(place, 64) && (value is Load || value is Use { Variable: var taken } && (Defines(arm?.Statements, taken)
+            || block.Statements.FindIndex(s => s is Define d && d.Target == taken) is >= 0 and var at && at < index && block.Statements.Skip(at + 1).Take(index - at - 1).All(s => s is Define or Nop)))) return true;
+        model ??= new FrameModel(state.function, state.owner.CallEffects);
+        // 保存槽的地址只作为形参地址传出，被调方不改写它。
+        return model.Slot(reference) is { } saved && model.Reach(block, index, saved, 8, throughCalls: true) is { Complete: true, Stores: [var store] }
+            && state.defs.Expand(store.Value) == handle;
+        static bool Defines(IEnumerable<Stmt>? statements, Variable variable) => statements?.Any(s => s is Define d && d.Target == variable) == true;
+    }
+
     /// <summary>按值类型分支、两臂只有纯定义、合流值都是同一句柄的两种表示时，分支没有托管意义。</summary>
     private static bool ValueBranches(IdiomState state)
     {
+        FrameModel? model = null;
         var changed = false;
         foreach (var head in state.function.Blocks)
         {
@@ -184,17 +199,18 @@ internal static class SharedValuesPass
             var (value, reference) = valueTaken ? (taken, fallthrough) : (fallthrough, taken);
             static bool Arm(Block arm, Block head) => arm.Predecessors is [var only] && only == head && !arm.IsLandingPad
                 && arm.Statements.All(s => s is Define or Nop or Jump);
-            if (!Arm(reference, head) || reference.NormalSuccessors.ToArray() is not [var join]) continue;
-            var direct = value == join;
-            if (!direct && (!Arm(value, head) || value.NormalSuccessors.ToArray() is not [var other] || other != join)) continue;
-            var valueEdge = join.Predecessors.IndexOf(direct ? head : value);
-            var referenceEdge = join.Predecessors.IndexOf(reference);
+            // 两臂之一可以是空的：分支的那一侧直接进入合流。
+            var join = Arm(reference, head) && reference.NormalSuccessors.ToArray() is [var after] ? after : reference;
+            if (value != join && (!Arm(value, head) || value.NormalSuccessors.ToArray() is not [var other] || other != join) || value == reference) continue;
+            var valueEdge = join.Predecessors.IndexOf(value == join ? head : value);
+            var referenceEdge = join.Predecessors.IndexOf(reference == join ? head : reference);
             if (valueEdge < 0 || referenceEdge < 0) continue;
             var same = join.Statements.OfType<Phi>().All(phi =>
             {
-                var handle = state.defs.Expand(new Use(phi.Sources[valueEdge], phi.Target.Width));
-                var held = state.defs.Expand(new Use(phi.Sources[referenceEdge], phi.Target.Width));
-                return handle == held || phi.Target.Width == 64 && held == new Load(handle, 64);
+                var chosen = new Use(phi.Sources[valueEdge], phi.Target.Width);
+                var handle = state.defs.Expand(chosen);
+                var held = new Use(phi.Sources[referenceEdge], phi.Target.Width);
+                return handle == state.defs.Expand(held) || phi.Target.Width == 64 && Holds(state, ref model, head, head.Statements.Count - 1, held, chosen, handle, value == join ? null : value);
             });
             if (!same)
             {
@@ -203,6 +219,7 @@ internal static class SharedValuesPass
             }
             head.Statements[^1] = new Jump(branch.Address, value.Start);
             MachineFunction.RemoveEdge(head, reference);
+            model = null;
             changed = true;
         }
         return changed;
@@ -251,11 +268,24 @@ internal static class SharedValuesPass
     internal static bool CopyOperations(IdiomState state)
     {
         var changed = false;
+        var phis = state.All.OfType<Phi>().ToDictionary(p => p.Target);
+        // 大小在循环外读一次，寄存器不够时绕着循环搬：各来源都是同一个类型的大小就是它。
+        TypeRef? CopiedType(Expr size)
+        {
+            var (types, seen) = (new HashSet<TypeRef?>(), new HashSet<Variable>());
+            for (var pending = new Stack<Expr>([size]); pending.TryPop(out var next);)
+                if (state.defs.Expand(next) is var whole && whole is Use use && phis.TryGetValue(use.Variable, out var phi))
+                {
+                    if (seen.Add(use.Variable)) foreach (var source in phi.Sources) pending.Push(new Use(source, use.Width));
+                }
+                else types.Add(SlotSizeOf(whole));
+            return types.Count == 1 ? types.Single() : null;
+        }
         foreach (var block in state.function.Blocks)
             for (var i = 0; i < block.Statements.Count; i++)
             {
                 if (block.Statements[i] is not Call { Op: { Kind: OpKind.Import, Operand: string symbol }, Arguments: [var target, var source, var size] } call
-                    || SlotSizeOf(state.defs.Expand(size)) is not { } type) continue;
+                    || CopiedType(size) is not { } type) continue;
                 if (symbol is "memcpy" or "memmove")
                     block.Statements[i] = call with { Op = new(OpKind.CopyGenericValue, type), Arguments = [target, source], Sources = [] };
                 else if (symbol == "memset" && state.defs.Expand(source) is Const { Value: 0 })

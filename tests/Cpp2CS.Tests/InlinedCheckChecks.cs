@@ -4,6 +4,9 @@ using Cpp2CS.Idioms;
 using Cpp2CS.Ir;
 using Cpp2CS.Machine.Flow;
 using Cpp2CS.Machine.Ssa;
+using Cpp2CS.Recovery;
+using Cpp2CS.Recovery.Calls;
+using Cpp2CS.Recovery.Values;
 
 namespace Cpp2CS.Tests;
 
@@ -62,6 +65,9 @@ internal static class InlinedCheckChecks
         Chains(check, facts);
         Unboxing(check, facts);
         FarThrows(check, facts);
+        Handles(check, facts);
+        SavedMethodInfo(check, facts);
+        FreshObjects(check);
     }
 
     private static IdiomState State(ProgramFacts facts, MachineFunction function) => new(new IdiomRewriter(facts), function);
@@ -198,5 +204,80 @@ internal static class InlinedCheckChecks
         check.True(Folded(push), "失败一侧先对齐栈再抛出：认作判空");
         check.True(!Folded(push, handled: true), "反例：抛出由本函数的处理块接住，它看得到刚压进去的内容");
         check.True(!Folded(new Store(0x20, new Use(Other, 64), Expr.C(1, 64))) && !Folded(new Define(0x20, T(1), new Load(new Use(Other, 64), 64))), "反例：抛出之前写了别处的内存，或读了可能不能读的地址");
+    }
+
+    /// <summary>T 按值传递时句柄就是地址，按引用时地址是存着句柄的那个槽：分支两侧是同一个值的两种表示。</summary>
+    private static void Handles(Assertions check, ProgramFacts facts)
+    {
+        var generic = new GenericParameterRef("T", false, 0);
+        var flag = new ClassProperty(generic, ClassPropertyKind.IsValueType, 1);
+        var slot = new FrameAddress(-0x40);
+        // 句柄先存进槽；值类型一侧从槽里取回，引用类型一侧直接用槽的地址，那一臂是空的。
+        bool Merged(bool early = false, Stmt? written = null, Expr? address = null)
+        {
+            var read = new Define(early ? 4u : 0x10u, T(1), new Load(slot, 64));
+            var function = Graph((0, [new Store(0, slot, new Use(Object, 64)), new Define(2, T(2), address ?? slot), .. early ? [read] : Array.Empty<Stmt>(), .. written is null ? [] : new[] { written }, new Branch(8, flag, 0x10, 0x20)]),
+                (0x10, [.. early ? [] : new Stmt[] { read }, new Jump(0x14, 0x20)]), (0x20, [new Nop(0x20, "合流")]));
+            var join = At(function, 0x20);
+            join.Statements.AddRange([new Phi(0x20, T(3), join.Predecessors.Select(p => p.Start == 0 ? T(2) : T(1)).ToArray()), new Return(0x24) { Value = V(3) }]);
+            State(facts, function).SharedValues();
+            return At(function, 0).Statements[^1] is Jump;
+        }
+        check.True(Merged() && Merged(early: true), "一侧从槽里取回句柄，另一侧是槽的地址：分支没有托管意义");
+        check.True(!Merged(early: true, written: new Store(6, slot, new Use(Other, 64))), "反例：取回之后槽又写过，两侧不是同一个句柄");
+        check.True(!Merged(address: new FrameAddress(-0x50)), "反例：另一侧是别的槽的地址");
+
+        // 按 sizeof(T) 复制，大小绕着循环搬：0 → 0x10 → 0x20 → 0x10 或 0x30。
+        bool Copied(Expr other)
+        {
+            var size = new ClassProperty(generic, ClassPropertyKind.StackSlotSize, 32);
+            var function = Graph((0, [new Define(0, T(10), new Ir.Convert(ConvKind.ZeroExtend, size, 64)), new Define(1, T(11), other), new Jump(4, 0x10)]), (0x10, [new Phi(0x10, T(12), [T(10), T(13)]), new Jump(0x14, 0x20)]),
+                (0x20, [new Phi(0x20, T(13), [T(12)]), Op(0x24, OpKind.Import, "memcpy", new Use(Object, 64), new Use(Other, 64), V(12)), new Branch(0x28, Some, 0x10, 0x30)]), (0x30, [new Return(0x30) { Value = V(11) }]));
+            if (other is not Const) At(function, 0x20).Statements[0] = new Phi(0x20, T(13), [T(11)]);
+            SharedValuesPass.CopyOperations(State(facts, function));
+            return At(function, 0x20).Statements.OfType<Call>().Single().Op!.Kind == OpKind.CopyGenericValue;
+        }
+        check.True(Copied(Expr.C(0, 64)), "大小的各个来源都是 sizeof(T)：是对 T 位置的复制");
+        check.True(!Copied(new Load(Add(new Use(Object, 64), 0x18), 64)), "反例：有一个来源不是 sizeof(T)");
+    }
+
+    /// <summary>隐藏的 MethodInfo 存进栈上再取回：取回的就是入口值。</summary>
+    private static void SavedMethodInfo(Assertions check, ProgramFacts facts)
+    {
+        var slot = new FrameAddress(-0x40);
+        bool Recovered(Expr stored, params Stmt[] between)
+        {
+            var function = Graph((0, [new Store(0, slot, stored), new Call(4, CallKind.Direct, Expr.C(0x4000, 64)) { Arguments = [new FrameAddress(-0x60)], Sources = [Storage.Gpr(0)] }, .. between, new Define(8, T(1), new Load(slot, 64)), new Return(12) { Value = V(1) }]));
+            var state = State(facts, function);
+            state.selfMethodInfo = Flag.Storage;
+            IdiomPipeline.SavedMethodInfo(state);
+            return At(function, 0).Statements.OfType<Define>().Single(d => d.Target == T(1)).Value is Use { Variable: var taken } && taken == Flag;
+        }
+        var entry = new Use(Flag, 64);
+        check.True(Recovered(entry), "中间有来历不明的调用也一样：没有人拿到过这个槽的地址");
+        check.True(!Recovered(new Use(Other, 64)), "反例：存的是普通实参，它可以按 ref 传出去再改");
+        check.True(!Recovered(entry, new Call(6, CallKind.Direct, Expr.C(0x4000, 64)) { Arguments = [slot], Sources = [Storage.Gpr(0)] }), "反例：槽的地址交了出去");
+        check.True(!Recovered(entry, new Store(6, new FrameAddress(-0x44), Expr.C(0, 64))), "反例：槽里又写过别的");
+    }
+
+    /// <summary>以刚分配或刚装箱的对象的虚方法建委托：对象的类是确定的，虚表槽上就是那个方法。</summary>
+    private static void FreshObjects(Assertions check)
+    {
+        var f = new FoldedCallChecks.Fixture();
+        var made = f.AddType("Tests.dll", "Comparer", TypeAttributes.Public);
+        var compare = f.AddMethod(made, "Compare", MethodAttributes.Public | MethodAttributes.Virtual, f.Int32, 0x06000a01, default(MethodImplAttributes), 3, []);
+        var method = new MethodRef(f.AddMethod(f.AddType("Tests.dll", "Host", TypeAttributes.Public), "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000a02), [], []);
+        var facts = f.BuildFacts([]);
+        var layout = facts.RuntimeLayout;
+        var taken = Add(V(1), layout.ClassVtable + 3 * layout.VirtualInvokeDataSize + layout.VirtualInvokeDataMethod);
+        bool Known(OpKind kind)
+        {
+            var type = new DefinitionRef(made, []);
+            var function = Graph((0, [Op(0, kind, type, new Symbol(SymbolKind.Class, type)) with { Results = [T(3).Storage], Defines = [T(3)] }, new Define(4, T(1), new Load(V(3), 64)), new Define(8, T(2), new Load(taken, 64)), new Return(12) { Value = V(2) }]));
+            var values = ValueModel.Build(function, new MethodEnvironment(method, facts.Abi.Machine(method, out _)!, new CallShapes(facts, facts.Abi, (_, _) => false)));
+            return values.Of(T(2)) is EntitySym { Symbol: { Kind: SymbolKind.Method, Value: MethodRef found } } && found.Method == compare;
+        }
+        check.True(Known(OpKind.NewObject) && Known(OpKind.Box), "刚分配或装箱的对象：虚表槽上的方法是确定的");
+        check.True(!Known(OpKind.IsInst), "反例：转换得到的对象可以是派生类，槽上是哪个方法不知道");
     }
 }

@@ -179,7 +179,10 @@ public static class RuntimeOps
         };
         yield return new(OpKind.FieldAddress)
         {
-            Inputs = (call, a, t) => a.Count == 2 ? [new(a[0], t.TypeOf(a[0]) ?? t.FieldOperand(call, 1)?.DeclaringType)] : [],
+            // 大小可变的结构体数组：元素的地址只按位置认得，没有类型。
+            Inputs = (call, a, t) => a.Count != 2 ? [] : t.TypeOf(a[0]) is { } known && (known is ByRefRef or PointerRef || ManagedTypes.IsReferenceType(known)) ? [new(a[0], known)]
+                : t.LocationType(call, 0, -1) is DefinitionRef { Definition.IsValueType: true } located ? [new(a[0], located, RuntimeInputKind.Location)]
+                : [new(a[0], t.TypeOf(a[0]) ?? t.FieldOperand(call, 1)?.DeclaringType)],
             ResultType = (call, typing) => typing.FieldOperand(call, 1) is { DeclaringType: DefinitionRef owner } field
                 ? new ByRefRef(field.Field.Type.Substitute(owner.Arguments, [])) : null,
             Lower = (IRuntimeLowering c, out ManagedStatement? terminal) =>
