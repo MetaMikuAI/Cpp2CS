@@ -44,6 +44,7 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         FoldedForwarder();
         ForwardingChain();
         UnreadReference();
+        UnreadReceiver();
         ConstrainedDispatch();
         HandleReceiver();
         InjectedCall();
@@ -989,6 +990,41 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         checks.True(loose.Verdict == ExecutionVerdict.Partial && loose.Matches == loose.TotalCases && loose.Detail.Contains("被调方不读的 ref 实参两侧不同"),
             $"只有不读的 ref 实参不同，应当部分一致：{loose.Verdict.Label()} {loose.Matches}/{loose.TotalCases} {loose.Detail}");
         checks.Equal(ExecutionVerdict.Mismatch.Label(), Outcome(false).Verdict.Label(), "另一个实参也不同，应当不一致");
+    }
+
+    /// <summary>值类型实例方法的接收者也是按引用传的：机器码不读它时，给的是哪个变量不比较，另外记下来；读它的方法照常比较内容。</summary>
+    private void UnreadReceiver()
+    {
+        const string Owner = "System.Runtime.CompilerServices.AsyncMethodBuilderCore";
+        if (Find(Owner, "OutputAsyncCausalityEvents") is not { } ignores || Find(Owner, "GetCompletionAction") is not { } reads) return;
+        var vehicle = Types.CorlibMethod("System.String", "get_Length")!;
+        (string Event, string Given) Called(MethodRef callee, bool filled)
+        {
+            var body = new UnitBody(vehicle, (b, il) =>
+            {
+                var core = b.Local(callee.DeclaringType);
+                if (filled)
+                {
+                    il.Emit(OpCodes.Ldloca, core);
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Stfld, b.Field(new(callee.Method.Owner.Fields.First(f => !f.IsStatic && ManagedTypes.IsReferenceType(f.Type)), callee.DeclaringType)));
+                }
+                il.Emit(OpCodes.Ldloca, core);
+                foreach (var parameter in callee.Method.Parameters)
+                    if (parameter.Type is ByRefRef { Element: var element }) il.Emit(OpCodes.Ldloca, b.Local(element));
+                    else il.Emit(OpCodes.Ldnull);
+                il.Emit(OpCodes.Call, b.Method(callee));
+                if (!ManagedTypes.IsVoid(callee.Method.ReturnType)) il.Emit(OpCodes.Pop);
+                il.Emit(OpCodes.Ldc_I4_0);
+                il.Emit(OpCodes.Ret);
+            });
+            var world = new World(index, 0, new Hints([], []), null);
+            var side = new CilInterpreter(body.Model(), index).Run(world, body.Definition, vehicle, [StackValue.O(world.String("abc"))]);
+            return (side.Events.Select(e => e.Text).First(t => t.StartsWith("call", StringComparison.Ordinal)), string.Join('；', side.Unread));
+        }
+        var (empty, given) = (Called(ignores, false), Called(ignores, true));
+        checks.True(empty.Event == given.Event && empty.Given.Length > 0 && empty.Given != given.Given, $"机器码不读接收者：调用事件相同，给的是什么另外记下：{empty} {given}");
+        checks.True(Called(reads, false).Event != Called(reads, true).Event, "反例：机器码读接收者，内容不同就是不同的调用");
     }
 
     /// <summary>约束到引用类型的虚调用，对象是装箱的值：按运行时类型分派，不触发它的类初始化。约束到这个值类型时是直接调用，照规则触发。</summary>

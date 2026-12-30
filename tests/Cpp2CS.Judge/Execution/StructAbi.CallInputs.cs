@@ -31,7 +31,7 @@ internal sealed partial class StructAbi
 
     /// <summary>
     /// 被调原生代码完全不读的按引用实参：调用方不必在那里放地址，两侧可以不同。这里只指出是哪几个，由调用事件另外记下两侧各给了什么，
-    /// 不同时这一组输入不算完全一致。值类型实例方法的接收者不在其中。
+    /// 不同时这一组输入不算完全一致。值类型实例方法的接收者也是按引用传的，一样对待。
     /// </summary>
     private int[] UnreadReferences(MethodRef method) => Unused(method).References;
 
@@ -68,7 +68,7 @@ internal sealed partial class StructAbi
                 .Where(p => p.location is { StackOffset: null, Indirect: false, Pieces: { Length: > 0 } pieces } && pieces.All(piece => IsUnused(piece.Register)))
                 .Select(p => p.i).ToArray();
             return ([.. unread.Where(i => index.Types.Kind(types[i]) is not TypeKind.Pointer || i == 0 && emptyReceiver)],
-                [.. unread.Where(i => types[i] is ByRefRef && i >= (definition.IsStatic ? 0 : 1))]);
+                [.. unread.Where(i => types[i] is ByRefRef && !(i == 0 && emptyReceiver))]);
         }
     }
 
