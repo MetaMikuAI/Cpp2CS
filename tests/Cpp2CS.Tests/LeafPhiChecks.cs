@@ -20,21 +20,27 @@ internal static class LeafPhiChecks
         check.Equal("Awaiter:0 Awaiter:32", Joined(), "一边是调用结果的高低两段，一边从字段逐个读出");
         check.Equal("Awaiter:0 Awaiter:32", Joined(wide: true), "调用结果是更宽的结构体，两段都在它的第一个字段里");
         check.Equal("Awaiter:0 Awaiter:32", Joined(other: Edge.Zero), "一边全是零：default");
+        check.Equal("Awaiter:0 Awaiter:32", Joined(inner: true), "两边读的位置一个声明成 Task，一个声明成只包着它的 Awaiter");
         check.Equal("", Joined(other: Edge.Mixed), "反例：两段读自两个不同的字段");
+        check.Equal("", Joined(inner: true, other: Edge.Mixed), "反例：一段读自 Awaiter 里的 Task，一段读自另一个 Task");
+        check.Equal("Awaiter:0 Awaiter:32", Joined(inner: true, unread: true), "结构体里有一个字段从没用到，哪边都没有读它");
+        check.Equal("", Joined(inner: true, unread: true, other: Edge.Mixed), "反例：有没读的字段时，读过的两段仍要来自同一个结构体");
         check.Equal("", Joined(masked: false), "反例：窄字段所在寄存器的高位不是零");
         check.Equal("", Joined(swapped: true), "反例：两边的字段对调了位置");
         check.Equal("", Joined(open: true), "字段都能访问时按字段写，不改");
         check.Equal("", Joined(gap: true), "反例：两段之间的距离与结构体里的不同");
+        check.Equal("Task:0 Task:64", Nested(false), "一段是内层的整个结构体，放在一个宽寄存器里");
+        check.Equal("", Nested(true), "反例：内层结构体读自另一个 Task");
         check.Equal("Triple:0:64 Triple:64:64", Packed(false), "一个寄存器装着两个字段：包着它们的合流也换成结构体合流的片，整体并得回来");
         check.Equal("Triple:0:32 不变", Packed(true), "反例：寄存器的另一半来自别处，只换字段");
         check.Equal("Triple:0:64 Triple:64:64", Packed(false, stored: true), "两个寄存器各自从对象字段里读出：合成一次读取之后同样并得回来");
     }
 
     /// <summary>
-    /// Awaiter { Task { int source; short token } }。0x20：r0 = Get()，取 [0:32] 与 [32:16]；0x40：读 this.first 的两段。0x60 处两个寄存器各自合流。
+    /// Awaiter { Task { int source; short token } }。0x20：r0 = Get()，取 [0:32] 与 [32:16]，inner 时改为读 this.second（声明成 Task）的两段；0x40：读 this.first 的两段。0x60 处两个寄存器各自合流。
     /// 返回两个合流各是哪个结构体合流的第几位；没有还原时为空。
     /// </summary>
-    private static string Joined(bool wide = false, Edge other = Edge.First, bool masked = true, bool swapped = false, bool open = false, bool gap = false)
+    private static string Joined(bool wide = false, Edge other = Edge.First, bool masked = true, bool swapped = false, bool open = false, bool gap = false, bool inner = false, bool unread = false)
     {
         var f = new FoldedCallChecks.Fixture();
         ((DefinitionRef)f.Object).Definition.Size = 8;
@@ -46,11 +52,13 @@ internal static class LeafPhiChecks
             type.Fields = Members(type, open ? FieldAttributes.Public : FieldAttributes.Private, members);
             return type;
         }
-        var awaiter = new DefinitionRef(Struct("Awaiter", 8, (new DefinitionRef(Struct("Task", 8, (f.Int32, 0), (small, 4)), []), 0)), []);
+        var second = unread ? 16 : 8;
+        var task = new DefinitionRef(Struct("Task", unread ? 12 : 8, [(f.Int32, 0), (small, 4), .. unread ? [(f.Int32, 8)] : Array.Empty<(TypeRef, int)>()]), []);
+        var awaiter = new DefinitionRef(Struct("Awaiter", unread ? 12 : 8, (task, 0)), []);
         TypeRef returned = wide ? new DefinitionRef(Struct("Wide", 16, (awaiter, 0), (f.Int64, 8)), []) : awaiter;
         var node = f.AddType("Tests.dll", "Node", TypeAttributes.Public);
         node.Size = 32;
-        node.Fields = Members(node, FieldAttributes.Public, (awaiter, 0), (awaiter, 8));
+        node.Fields = Members(node, FieldAttributes.Public, (awaiter, 0), (inner ? task : awaiter, second));
         var get = f.AddMethod(f.AddType("Tests.dll", "Source", TypeAttributes.Public), "Get", MethodAttributes.Public | MethodAttributes.Static, returned, 0x06000960);
         var caller = f.AddMethod(f.AddType("Tests.dll", "Host", TypeAttributes.Public), "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000961,
             f.Param("node", new DefinitionRef(node, [])), f.Param("x", f.Int64));
@@ -65,12 +73,13 @@ internal static class LeafPhiChecks
         {
             Edge.Zero => (Expr.C(0, 64), Expr.C(0, 64)),
             _ when swapped => (Read(4, 16), Read(0, 32)),
-            _ => (Read(0, 32), Read(other == Edge.Mixed ? 12 : 4, 16)),
+            _ => (Read(0, 32), Read(other == Edge.Mixed ? second + 4 : 4, 16)),
         };
         Block[] blocks =
         [
             new(0) { End = 0x20, Statements = [new Branch(0x10, new Compare(Cond.Eq, new Use(new Variable(Storage.Gpr(1), 0), 64), Expr.C(0, 64)), 0x20, 0x40)] },
-            new(0x20) { End = 0x40, Statements = [call, new Define(0x24, a, Extended(new Use(result, 32))), new Define(0x28, b, masked ? new Binary(BinOp.And, upper, Expr.C(0xffff, 64), 64) : upper), new Jump(0x2c, 0x60)] },
+            new(0x20) { End = 0x40, Statements = inner ? [new Define(0x24, a, Read(second, 32)), new Define(0x28, b, Read(second + 4, 16)), new Jump(0x2c, 0x60)]
+                : [call, new Define(0x24, a, Extended(new Use(result, 32))), new Define(0x28, b, masked ? new Binary(BinOp.And, upper, Expr.C(0xffff, 64), 64) : upper), new Jump(0x2c, 0x60)] },
             new(0x40) { End = 0x60, Statements = [new Define(0x44, c, reads.Item1), new Define(0x48, d, reads.Item2), new Jump(0x4c, 0x60)] },
             new(0x60) { End = 0x80, Statements = [new Phi(0x60, low, [a, c]), new Phi(0x60, high, [b, d]), new Return(0x70)] },
         ];
@@ -78,6 +87,39 @@ internal static class LeafPhiChecks
         var phis = new[] { low, high }.Select(v => values.Of(v)).ToArray();
         if (!oracle.JoinLeafPhis(phis.OfType<PhiSym>())) return "";
         return string.Join(" ", phis.Select(p => SymTable.Resolve(p) switch { ConcatSym { Parts: [var part, ..] } => SymTable.Resolve(part), var whole => whole })
+            .Select(p => p is PhiSym { Projection: var (whole, bit) } ? $"{((oracle.TypeOf(whole) as DefinitionRef)?.Definition.Name ?? "?")}:{bit}" : "?"));
+    }
+
+    /// <summary>Task { long source; Result { int x; int y } result }：两条入边各从对象的一个 Task 字段读出 source 与整个 result。crossed：第二条边的 result 读自另一个字段。</summary>
+    private static string Nested(bool crossed)
+    {
+        var f = new FoldedCallChecks.Fixture();
+        ((DefinitionRef)f.Object).Definition.Size = 8;
+        DefinitionRef Struct(string name, int size, params (TypeRef Type, int Offset)[] members)
+        {
+            var type = f.AddType("Tests.dll", name, TypeAttributes.Public, valueType: true);
+            type.Size = size;
+            type.Fields = Members(type, FieldAttributes.Private, members);
+            return new(type, []);
+        }
+        var task = Struct("Task", 16, (f.Int64, 0), (Struct("Result", 8, (f.Int32, 0), (f.Int32, 4)), 8));
+        var node = f.AddType("Tests.dll", "Node", TypeAttributes.Public);
+        node.Size = 48;
+        node.Fields = Members(node, FieldAttributes.Public, (task, 0), (task, 16));
+        var caller = f.AddMethod(f.AddType("Tests.dll", "Host", TypeAttributes.Public), "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000961, f.Param("node", new DefinitionRef(node, [])), f.Param("x", f.Int64));
+        static Variable In(int register) => new(Storage.Gpr(register), 2);
+        static Expr Read(int offset) => new Load(new Binary(BinOp.Add, new Use(new Variable(Storage.Gpr(0), 0), 64), Expr.C((ulong)(TypeLayout.ObjectHeaderSize + offset), 64), 64), 64);
+        var (source, result, a, b, c, d) = (In(19), In(20), In(21), In(22), In(23), In(24));
+        Block[] blocks =
+        [
+            new(0) { End = 0x20, Statements = [new Branch(0x10, new Compare(Cond.Eq, new Use(new Variable(Storage.Gpr(1), 0), 64), Expr.C(0, 64)), 0x20, 0x40)] },
+            new(0x20) { End = 0x40, Statements = [new Define(0x24, a, Read(0)), new Define(0x28, b, Read(8)), new Jump(0x2c, 0x60)] },
+            new(0x40) { End = 0x60, Statements = [new Define(0x44, c, Read(16)), new Define(0x48, d, Read(crossed ? 8 : 24)), new Jump(0x4c, 0x60)] },
+            new(0x60) { End = 0x80, Statements = [new Phi(0x60, source, [a, c]), new Phi(0x60, result, [b, d]), new Return(0x70)] },
+        ];
+        var (values, oracle) = Analyze(f, caller, blocks);
+        var phis = new[] { source, result }.Select(v => values.Of(v)).ToArray();
+        return !oracle.JoinLeafPhis(phis.OfType<PhiSym>()) ? "" : string.Join(" ", phis.Select(SymTable.Resolve)
             .Select(p => p is PhiSym { Projection: var (whole, bit) } ? $"{((oracle.TypeOf(whole) as DefinitionRef)?.Definition.Name ?? "?")}:{bit}" : "?"));
     }
 

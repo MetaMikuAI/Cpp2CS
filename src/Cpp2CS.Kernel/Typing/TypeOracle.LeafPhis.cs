@@ -5,11 +5,11 @@ namespace Cpp2CS.Recovery.Typing;
 
 /// <summary>
 /// 编译器把结构体局部拆进几个寄存器之后，合流处每个叶子各自合流，整体的身份丢了：之后读它的私有字段没有接收者可认。
-/// 各叶子在每条入边上都是同一个结构体的对应位段时，还原成一个结构体合流，叶子是它的片。
+/// 各叶子在每条入边上都是同一个结构体的对应位段时，还原成一个结构体合流，叶子是它的片。没有用到的叶子各边上都不读，不要求它们也合流过。
 /// </summary>
 public sealed partial class TypeOracle
 {
-    /// <summary>散开的叶子：合流的低 Width 位是结构体从第 Bit 位起的一个字段，更高的位在每条入边上都是零。</summary>
+    /// <summary>散开的叶子：合流的低 Width 位是结构体从第 Bit 位起的一个字段（内层的结构体常常整个放进一个宽寄存器），更高的位在每条入边上都是零。</summary>
     private sealed record LeafPhi(PhiSym Phi, int Bit, int Width);
 
     /// <summary>把 used 里散开的叶子合流换成结构体合流的片；有改动时为 true，调用方重新求值。只处理有不可访问字段的结构体，其余按叶子写同样成立。</summary>
@@ -27,6 +27,8 @@ public sealed partial class TypeOracle
                     Sym part = values.Syms.Projection(whole, bit, width);
                     phi.Forward = phi.Width == width ? part : values.Syms.Concat(part, values.Syms.Zero(phi.Width - width));
                 }
+                foreach (var piece in group.Where(p => p.Forward is null))
+                    if (piece.Projection is var (held, low) && leaves.FirstOrDefault(l => ReferenceEquals(l.Phi, held)) is { } outer && low + piece.Width <= outer.Width) piece.Forward = values.Syms.Projection(whole, outer.Bit + low, piece.Width);
                 foreach (var (wide, bit) in leaves.Where(l => l.Phi.Projection is not null).Select(l => (l.Phi.Projection!.Value.Whole, l.Bit - l.Phi.Projection!.Value.Low)).Distinct())
                     if (Spans(whole, structure, leaves, wide, bit)) wide.Forward = values.Syms.Projection(whole, bit, wide.Width);
                 changed = true;
@@ -68,12 +70,15 @@ public sealed partial class TypeOracle
                 var piece = source is ConcatSym { Parts: [var low, .. var rest] } && rest.All(SymTable.IsZero) ? SymTable.Resolve(low) : source;
                 foreach (var (structure, depth, origin, bit) in Holders(piece))
                 {
-                    if (!types.Projections(structure).Any(l => l.Bit == bit && l.Width == piece.Width)) continue;
+                    if (types.Project(structure, bit, piece.Width)?.Width != piece.Width) continue;
                     var key = $"{j}|{depth}|{origin}|{structure}";
                     if (!found.TryGetValue(key, out var entry)) found[key] = entry = (structure, depth, []);
                     entry.Leaves.Add(new(phi, bit, piece.Width));
                 }
             }
+        // 内层结构体整个合流时，它的片不另算。
+        foreach (var entry in found.Values)
+            entry.Leaves.RemoveAll(l => entry.Leaves.Any(o => o.Width > l.Width && o.Bit <= l.Bit && l.Bit + l.Width <= o.Bit + o.Width));
         return found.Values.Where(f => f.Leaves.Count > 1 && f.Leaves.Select(l => l.Bit).Distinct().Count() == f.Leaves.Count
                 && types.Projections(f.Structure).Any(l => l.Path.Any(p => !ManagedAccess.Field(types, method, p, p.DeclaringType))))
             .OrderByDescending(f => f.Leaves.Count).ThenBy(f => f.Depth).Select(f => (f.Structure, f.Leaves.ToArray())).ToArray();
@@ -119,11 +124,14 @@ public sealed partial class TypeOracle
             var parts = leaves.Select(l => SymTable.Resolve(values.Syms.Slice(l.Phi.Sources[j]!, 0, l.Width))).ToArray();
             if (parts.All(p => p is UndefSym)) { sources[j] = values.Syms.Undef(total); continue; }
             if (parts.All(SymTable.IsZero)) { sources[j] = values.Syms.Zero(total); continue; }
-            if ((WholeValue(leaves, parts, total) ?? WholeRead(Joined(leaves, parts, total), structure)) is not { } whole
+            if ((WholeValue(leaves, parts, total) ?? WholeRead(Joined(leaves, parts, total), structure, true) ?? Wrapped(parts[0], Joined(leaves, parts, total))) is not { } whole
                 || TypeOf(whole) is not { } type || !type.Equals(structure) && Inside(structure, type) is null && Inside(type, structure) is null) return null;
             (sources[j], known) = (whole, true);
         }
         return known ? sources : null;
+
+        // 有的边上读的位置声明成只包着它一个字段的外层结构体（Awaiter 里只有一个 Task），两者占同一段内存：按外层整个读出，写到合流时取里面那一层。
+        Sym? Wrapped(Sym part, Sym joined) => Holders(part).Where(h => Inside(h.Structure, structure) is not null).Select(h => WholeRead(joined, h.Structure, true)).FirstOrDefault(r => r is not null);
     }
 
     /// <summary>各叶子是同一个值在对应位置上的位段时，这个值里的整个结构体；值可以更宽（同一个栈槽先后放过大小不同的结构体）。</summary>

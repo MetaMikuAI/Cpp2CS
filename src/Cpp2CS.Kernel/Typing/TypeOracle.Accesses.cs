@@ -249,7 +249,8 @@ public sealed partial class TypeOracle
         expected is not null and not DefinitionRef && types.Kind(expected) == TypeKind.Struct ? WholeRead(bits, expected) : null;
 
     /// <summary>结构体值 bits 的全部叶子来自同段内存的读取时，在第一次读取处对该结构体位置的整体读取；不成立时为 null。</summary>
-    public ReadSym? WholeRead(Sym bits, TypeRef structure)
+    /// <param name="partial">没有给出（未定义）的叶子不要求读过：那里没有用到，整体读取多读到它们不改变什么。</param>
+    public ReadSym? WholeRead(Sym bits, TypeRef structure, bool partial = false)
     {
         var total = types.Size(structure) * 8;
         if (total <= 0) return null;
@@ -260,8 +261,8 @@ public sealed partial class TypeOracle
             ? types.Leaves(definition).Select(l => (l.Offset, Width: StorageBits(l.Type)))
             : [(Offset: 0, Width: total)];
         foreach (var (offset, width) in ranges)
-            if (width <= 0 || offset * 8 + width > bits.Width || !FromReads(bits, offset, width, ref address, reads)) return null;
-        return Snapshot(address, reads, structure, total);
+            if (width <= 0 || offset * 8 + width > bits.Width || !(partial && SymTable.Resolve(values.Syms.Slice(bits, offset * 8, width)) is UndefSym) && !FromReads(bits, offset, width, ref address, reads)) return null;
+        return reads.Count == 0 ? null : Snapshot(address, reads, structure, total);
     }
 
     /// <summary>位段 [offset, offset + width)（字节偏移、位宽）的各片都读自同段内存时，记下这些读取并给出或核对整体的起点。</summary>
