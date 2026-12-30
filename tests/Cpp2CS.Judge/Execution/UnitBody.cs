@@ -149,6 +149,9 @@ internal sealed class UnitJudge(NativeMachine machine, WorldIndex index)
     /// <summary>把一个方法的机器码当成直接调用了这些方法。</summary>
     public void Calls(MethodRef method, params MethodRef[] targets) => machine.AssumeDirectCallees(index.CodeAddress(method), targets.Select(index.CodeAddress));
 
+    /// <summary>当作被测方法的机器码调用 method 时没有给出第几个实参（从 0 起）。不列就是都给了。</summary>
+    public void Omits(MethodRef method, params int[] arguments) => index.StructAbi.Assume(method, arguments);
+
     /// <summary>同一台机器，把一个方法的入口当成没有登记：原生调用它时照机器码走进去，与调用没有登记的副本一样。</summary>
     public UnitJudge Unregistered(MethodRef method)
     {

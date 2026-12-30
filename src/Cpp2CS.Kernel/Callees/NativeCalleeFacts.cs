@@ -59,37 +59,9 @@ internal sealed class NativeCalleeFacts(ProgramFacts facts, bool recoverUnusedIn
     /// </summary>
     internal bool ReadsStack(ulong entry, Storage slot)
     {
-        if (!stackReads.TryGetValue(entry, out var reads)) stackReads[entry] = reads = StackReads(entry);
+        if (!stackReads.TryGetValue(entry, out var reads)) stackReads[entry] = reads = Cpp2CS.Machine.Lifting.NativeInputs.StackReads(inputLifter, entry, abi.DataLayout);
         var at = abi.Convention.IncomingStackArgumentOffset(abi.DataLayout) + (long)slot.Index;
         return reads.Any(r => r.Start < at + 8 && at < r.End);
-    }
-
-    private IReadOnlyList<(long Start, long End)> StackReads(ulong entry)
-    {
-        if (inputLifter.Lift(entry) is not { Succeeded: true, Function: { Problems.Count: 0 } function }) return [(0, long.MaxValue)];
-        // 归位区不是实参，从第一个栈实参槽算起。
-        var first = (long)abi.Convention.IncomingStackArgumentOffset(abi.DataLayout) + abi.Convention.ShadowSpaceSize;
-        var reads = new List<(long, long)>();
-        void Visit(Expr expression)
-        {
-            if (expression is Load { Address: FrameAddress direct } load)
-            {
-                if (direct.Offset + load.Width / 8 > first) reads.Add((direct.Offset, direct.Offset + load.Width / 8));
-            }
-            else if (expression is FrameAddress taken)
-            {
-                if (taken.Offset >= first) reads.Add((taken.Offset, long.MaxValue));
-            }
-            else foreach (var child in ExprMap.Children(expression)) Visit(child);
-        }
-        foreach (var statement in function.Blocks.SelectMany(b => b.Statements))
-        {
-            foreach (var operand in ExprMap.Operands(statement))
-                if (statement is not Store { Target: FrameAddress target } || !ReferenceEquals(operand, target)) Visit(operand);
-            // 目标未知的尾调用可能把全部实参转交出去；SP 已列在操作数里，加上归位区才到第一个实参。
-            if (statement is Call { Kind: CallKind.Tail or CallKind.TailIndirect, StackPointer: not null }) reads.Add((first, long.MaxValue));
-        }
-        return reads;
     }
 
     internal bool UnusedInput(ulong entry, Storage register)

@@ -167,18 +167,20 @@ internal static class EscapedBufferChecks
     {
         const ulong entry = 0x5e00;
         var callee = f.AddMethod(host, "Lookup", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000760, f.Param("place", new ByRefRef(f.Int32)));
-        ArgumentSupply Supplied(Expr content, bool unread = true)
+        ArgumentSupply Supplied(Expr content, bool unread = true, CallKind kind = CallKind.Direct)
         {
             var facts = f.BuildFacts(new Dictionary<ulong, MethodRef[]> { [entry] = [new(callee, [], [])] });
             var register = facts.Abi.Convention.IntegerArguments[0];
-            var call = new Call(0x14, CallKind.Direct, Expr.C(entry, 64)) { Sources = [register], Arguments = [content] };
+            var call = new Call(0x14, kind, Expr.C(entry, 64)) { Resolved = kind == CallKind.Direct ? null : new(callee, [], []), Sources = [register], Arguments = [content] };
             var oracle = Oracle(f, facts, caller, new([new Cell(0, LocalSpace.Frame, -0x40, 4, "调用实参")]), out var values, call);
             var shape = new CallShapes(facts, facts.Abi, (_, r) => unread && r == register).Of(call);
             return oracle.Supply(shape, shape.Signature!.Arguments[0], new ByRefRef(f.Int32), values.Operands(call)[1]);
         }
         var stale = new Unknown("被调用破坏", 64, UnknownKind.Clobbered);
         check.True(Supplied(stale) == ArgumentSupply.Default && Supplied(new Symbol(SymbolKind.Class, new DefinitionRef(host, []))) == ArgumentSupply.Default, "被调方不读取的 ref 实参：寄存器里不是地址时给一个新局部");
-        check.True(Supplied(stale, unread: false) == ArgumentSupply.Content, "反例：被调方读取它，来历不明就是洞");
+        check.True(Supplied(stale, unread: false) == ArgumentSupply.Default, "被前一次调用破坏之后没有再写过：编译器省掉了这个实参，说明被调方不读");
+        check.True(Supplied(new Unknown("入口", 64, UnknownKind.Entry), unread: false) == ArgumentSupply.Content && Supplied(stale, unread: false, CallKind.Indirect) == ArgumentSupply.Content,
+            "反例：入口留下的残值、间接调用（编译器不知道叫的是谁）都说明不了被调方读不读，来历不明就是洞");
         check.True(Supplied(new FrameAddress(-0x40)) == ArgumentSupply.Content, "反例：寄存器里是局部的地址，照样传它");
     }
 }

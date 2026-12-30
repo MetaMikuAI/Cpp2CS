@@ -46,6 +46,50 @@ internal static class NativeInputs
         return true;
     }
 
+    /// <summary>入口处的机器码读了栈实参区的哪些字节，偏移从入口的栈指针算起。提升不成时一律按读过。</summary>
+    public static IReadOnlyList<(long Start, long End)> StackReads(FunctionLifter lifter, ulong entry, TargetDataLayout layout)
+    {
+        var convention = lifter.Machine.Convention;
+        // 读出来只为返回的也是读：出口处的结果寄存器都算用到，不然那次读取会当成没用的删掉。
+        var returned = new Intrinsic("return", [.. convention.IntegerResults.Concat(convention.FloatResults).Select(r => (Expr)new Read(r, r.Width))], 64);
+        // 归位区不是实参，从第一个栈实参槽算起。
+        return lifter.Lift(entry, returned) is { Succeeded: true, Function: { Problems.Count: 0 } function }
+            ? StackReads(function, (long)convention.IncomingStackArgumentOffset(layout) + convention.ShadowSpaceSize) : [(0, long.MaxValue)];
+    }
+
+    public static IReadOnlyList<(long Start, long End)> StackReads(MachineFunction function, long first)
+    {
+        var reads = new List<(long, long)>();
+        // 转交给下一个函数的实参按签名补出来，地址还没有化简成一个偏移。
+        static long? Frame(Expr address) => address switch
+        {
+            FrameAddress direct => direct.Offset,
+            Binary { Op: BinOp.Add, Left: var root, Right: Const by } when Frame(root) is { } at => at + (long)by.Value,
+            Binary { Op: BinOp.Sub, Left: var root, Right: Const by } when Frame(root) is { } at => at - (long)by.Value,
+            _ => null,
+        };
+        void Visit(Expr expression)
+        {
+            if (expression is Load load && Frame(load.Address) is { } direct)
+            {
+                if (direct + load.Width / 8 > first) reads.Add((direct, direct + load.Width / 8));
+            }
+            else if (Frame(expression) is { } taken)
+            {
+                if (taken >= first) reads.Add((taken, long.MaxValue));
+            }
+            else foreach (var child in ExprMap.Children(expression)) Visit(child);
+        }
+        foreach (var statement in function.Blocks.SelectMany(b => b.Statements))
+        {
+            foreach (var operand in ExprMap.Operands(statement))
+                if (statement is not Store { Target: FrameAddress target } || !ReferenceEquals(operand, target)) Visit(operand);
+            // 目标未知的尾调用可能把全部实参转交出去；SP 已列在操作数里，加上归位区才到第一个实参。
+            if (statement is Call { Kind: CallKind.Tail or CallKind.TailIndirect, StackPointer: not null }) reads.Add((first, long.MaxValue));
+        }
+        return reads;
+    }
+
     public static HashSet<Storage>? Reads(LiftedFunction lifted, RuntimeStructLayout layout, Func<Call, Storage, bool>? unused = null, Func<Call, bool>? knownTail = null)
     {
         var statements = lifted.Function.Blocks.SelectMany(b => b.Statements).ToArray();

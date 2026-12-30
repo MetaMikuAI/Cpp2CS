@@ -110,7 +110,12 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
             var signature = entry.Common;
             // 几个内部调用登记了同一份实现时行为没有差别，名字按调用方访问得到的取：不可访问的那个在源码里写不出来。
             if (entry.HasInternalCalls && candidates.Length > 1 && caller is not null
-                && candidates.Where(c => ManagedAccess.Method(Types, caller.Method.Owner, c, null)).ToArray() is { Length: > 0 } reachable) candidates = reachable;
+                && candidates.Where(c => ManagedAccess.Method(Types, caller.Method.Owner, c, null)).ToArray() is { Length: > 0 } reachable && reachable.Length < candidates.Length)
+            {
+                // 签名不同只因访问不到的那几个时，留下的说明得了实参在哪。
+                candidates = reachable;
+                signature = Common([.. entry.Forms.Where(f => reachable.Contains(f.Method)).Select(f => f.Signature)]);
+            }
             // 折叠的入口筛到只剩一个，也还是共享入口，仍按实例核对。
             if (candidates.Length <= 1 && !entry.IsFolded)
             {
@@ -169,7 +174,7 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
 
     private HashSet<Storage> UnusedRegisters(MachineSignature? signature, ulong address) =>
         signature?.Arguments.SelectMany(a => a.Pieces).Select(p => p.Register)
-            .Where(r => r.Bank is Bank.Gpr or Bank.Vec && unused(address, r)).ToHashSet() ?? [];
+            .Where(r => r.Bank is Bank.Gpr or Bank.Vec ? unused(address, r) : r.Bank == Bank.Stack && readsStack?.Invoke(address, r) == false).ToHashSet() ?? [];
 
     private DirectEntry Direct(ulong address, MethodRef? caller)
     {
@@ -213,13 +218,14 @@ public sealed class CallShapes(ProgramFacts facts, IManagedAbi abi, Func<ulong, 
             var sig = internalSet?.Contains(c.Method) == true ? ExternMachine(abi, c, out var p) : abi.Machine(c, out p);
             return (Method: c, Signature: sig, Problem: p);
         }).ToArray();
-        var common = forms.Length > 0 && forms.All(f => f.Signature is not null && SameShape(f.Signature!, forms[0].Signature!))
-            ? forms[0].Signature : null;
+        var common = Common([.. forms.Select(f => f.Signature)]);
         var problem = isFolded && forms.Length > 1 && common is null
             ? forms.FirstOrDefault(f => f.Problem is not null).Problem ?? "目标地址的候选 ABI 不一致"
             : null;
         return new(candidates, forms, common, problem, internalCalls.Length > 0, isFolded);
     }
+
+    private static MachineSignature? Common(MachineSignature?[] forms) => forms is [{ } first, ..] && forms.All(f => f is not null && SameShape(f, first)) ? first : null;
 
     private static bool IsExtern(MethodRef method) =>
         (method.Method.ImplAttributes & System.Reflection.MethodImplAttributes.InternalCall) != 0

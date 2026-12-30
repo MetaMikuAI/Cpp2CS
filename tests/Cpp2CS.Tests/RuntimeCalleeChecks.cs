@@ -387,6 +387,28 @@ internal static class RuntimeCalleeChecks
         check.True(Narrow(f => Guarded(f, Original)).Identity() is null, $"反例：{t.Name}：真正的原方法不能比较时，不认成只差返回宽度的方法");
         check.Equal("Other", Create(t, inlined, change: b => b[Second] = (CodeRegion.Managed, Converter(t, new(), inline: true))).Identity(), $"{t.Name}：有形状完全相同的登记方法时，不看展开后才相同的");
 
+        // 栈实参读没读：读出来直接返回、参加运算、转交给别人的都算；只读别的槽的不算。
+        var slot = Storage.Slot(t.Convention.ShadowSpaceSize);
+        Expr Incoming(int extra) => new Load(new Binary(BinOp.Add, new Read(t.Convention.StackPointer, 64), Expr.C((ulong)(t.Convention.IncomingStackArgumentOffset(t.Abi.DataLayout) + t.Convention.ShadowSpaceSize + extra), 64), 64), 64);
+        bool Reads(Listing code) => new Cpp2CS.Kernel.Callees.NativeCalleeFacts(new ProgramFacts(Create(t, code).Facts), false).ReadsStack(Copy, slot);
+        check.True(Reads(new Listing().Let(Scratch, Incoming(0)).Back()) && Reads(new Listing().Put(Expr.C(Global, 64), Incoming(0)).Back()), $"{t.Name}：栈实参读出来返回或写到别处，都是读过");
+        check.True(!Reads(new Listing().Let(Scratch, Incoming(8)).Back()) && !Reads(new Listing().Back()), $"反例：{t.Name}：读的是下一个槽、什么都没读");
+
+        // 登记过的托管小方法也会在别的翻译单元里展开：哪一边展开都认得，凭两边都调用的、大得不会展开的那个方法找到彼此；它的内容不同、太大或有异常区时不认。
+        World Helped(bool copied, Shape shape, Func<CodeFunction, CodeFunction>? change = null)
+        {
+            var (called, expanded) = (Converter(t, new() { Helper = Scalars }, inline: false), Converter(t, new(), inline: true));
+            return Create(t, copied ? called : expanded, copied ? expanded : called, scalars: [("Double", "Double")], function: f => f.Start == Prepare ? f with { End = f.Start + 0x204 } : change?.Invoke(f) ?? f, change: b => b[Scalars] = (CodeRegion.Managed, RoundFunction(t, shape)));
+        }
+        foreach (var copied in new[] { false, true })
+        {
+            var side = copied ? "副本里留作调用、原方法里展开" : "副本里展开、原方法里留作调用";
+            check.Equal("Convert", Helped(copied, new()).Identity(), $"{t.Name}：托管小方法在{side}，认得");
+            check.True(Helped(copied, new() { Even = false }).Identity() is null, $"反例：{t.Name}：托管小方法在{side}，内容不同");
+            check.True(Helped(copied, new(), f => f.Start == Scalars ? f with { End = f.Start + 0x104 } : f).Identity() is null, $"反例：{t.Name}：托管小方法在{side}，超过大小上限");
+            check.True(Helped(copied, new(), f => Guarded(f, Scalars)).Identity() is null, $"反例：{t.Name}：托管小方法在{side}，有异常区");
+        }
+
         // 标量浮点只有低位有定义：同一地址有几个方法时按最宽的算。两份程序的实参只在 32 位以上不同，结果按 64 位取用。
         Listing Scalar(bool inline, bool uses)
         {
@@ -539,7 +561,9 @@ internal static class RuntimeCalleeChecks
         Different("两次写入的次序不同", Function([new Store(0, x, y), new Store(0, y, x), Returns(x)]), Function([new Store(0, y, x), new Store(0, x, y), Returns(x)]));
         Different("同一地址先读后写与先写后读", Function([Set(1, At(x)), new Store(0, x, y), Returns(U(1))]), Function([new Store(0, x, y), Returns(At(x))]));
         Different("少一次写入", Writes(x, y), Function([Returns(x)]));
-        Different("自己写进帧里、没有提升的内容", Writes(new FrameAddress(-8), y), Writes(new FrameAddress(-8), y));
+        Equal("自己写进帧里、没有提升的内容相同", Writes(new FrameAddress(-8), y), Writes(new FrameAddress(-8), y));
+        Different("写进帧里的值不同", Writes(new FrameAddress(-8), y), Writes(new FrameAddress(-8), x));
+        Different("少一次写进帧里", Writes(new FrameAddress(-8), y), Function([Returns(x)]));
         Equal("写经栈传入的实参自己的位置", Writes(new FrameAddress(0x28), y), Writes(new FrameAddress(0x28), y));
         check.True(Same(Writes(new FrameAddress(-8), y), Function([Returns(x)]), saved: true), "逐路径比较：没有人读的寄存器保存不影响行为");
 

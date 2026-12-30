@@ -21,6 +21,8 @@ public sealed partial class TypeOracle
                 if (hint is not null && types.Kind(hint) == TypeKind.Struct && op.Args[1].Width == op.Args[0].Width
                     && types.Size(hint) * 8 == op.Args[0].Width && Innermost(hint).Type is var scalar
                     && (types.Kind(scalar) is TypeKind.Int or TypeKind.Bool || ManagedTypes.IsReferenceType(scalar))) hint = scalar;
+                // 比的是对象里面的位置（fixed 得到的指针走到头没有）：按指针比，对象加整数不是值。
+                if ((Interior(op.Args[0]) ?? Interior(op.Args[1])) is { } item) hint = new PointerRef(item);
                 return new(types.Boolean, [hint, hint]);
             case OperatorKind.And or OperatorKind.Or: return new(types.Boolean, [types.Boolean, types.Boolean]);
             case OperatorKind.Not: return new(types.Boolean, [types.Boolean]);
@@ -69,6 +71,11 @@ public sealed partial class TypeOracle
         }
     }
 
+    /// <summary>字符串或数组的引用加上偏移，指着其中一个字符或元素时，那个字符或元素的类型。</summary>
+    private TypeRef? Interior(Sym address) => SymTable.Resolve(address) is OpSym { Width: 64, Op: { Kind: OperatorKind.Binary, Binary: BinOp.Add or BinOp.Sub } }
+        && (TypeOf(Decompose(address).Root) switch { ArrayRef { IsVector: true } array => array.Element, var type when types.String.Equals(type) => types.Char, _ => null }) is { } item
+        && Pointed(address, item) is { Kind: LocationKind.StringChar or LocationKind.Element, Path.Count: 0 } ? item : null;
+
     /// <summary>调用中实参的类型；受约束调用的接收者是约束类型的托管地址。</summary>
     public static TypeRef ArgumentType(Call call, MethodRef callee, int index) => index < 0 && ConstraintOf(call) is { } constraint
         ? new ByRefRef(constraint) : ArgumentType(callee, index);
@@ -79,16 +86,25 @@ public sealed partial class TypeOracle
         ? callee.Method.Owner.IsValueType ? new ByRefRef(callee.DeclaringType) : callee.DeclaringType
         : callee.Concrete(callee.Method.Parameters[index].Type);
 
-    /// <summary>原生被调方不读取的位置，只有无法按签名解释时才用类型正确的无关值。</summary>
+    /// <summary>
+    /// 原生被调方不读取的位置，只有无法按签名解释时才用类型正确的无关值。寄存器被前一次调用破坏之后没有再写过，也说明被调方不读它：
+    /// C++ 里实参总是有值的，只有编译器查过被调方的代码、知道它不用这个形参，才会不给。
+    /// </summary>
     public ArgumentSupply Supply(CallShape shape, MachineValue value, TypeRef type, Sym content)
     {
-        if (value.Transfer is not (Transfer.Value or Transfer.Reference) || value.Pieces.Length == 0 || !value.Pieces.All(p => shape.Unused.Contains(p.Register))) return ArgumentSupply.Content;
-        // ref 实参：寄存器里不是哪个变量的地址时，随便哪个那种类型的变量都一样。
+        var parts = SymTable.Segments(content);
+        var missing = parts.All(p => p is UndefSym or UnknownSym { Kind: UnknownKind.Clobbered });
+        var registers = value.Pieces.Select(p => p.Register).ToArray();
+        // 只有一部分没有定义的（按窄类型返回的高位）仍要给，不算省掉。
+        var omitted = missing && !parts.Any(p => p is UndefSym) && shape.Call is { Op: null, Kind: CallKind.Direct or CallKind.Tail };
+        if (value.Transfer is not (Transfer.Value or Transfer.Reference) || registers.Length == 0 || !omitted && !registers.All(shape.Unused.Contains)) return ArgumentSupply.Content;
+        // ref 实参：寄存器里不是哪个变量的地址时，随便哪个那种类型的变量都一样。值类型的接收者也是 ref。
         if (value.Transfer == Transfer.Reference)
-            return value.Index >= 0 && value.Size > 0 && type is ByRefRef { Element: var element } && !SharedTypes.IsVariableSized(element)
+            return value.Size > 0 && type is ByRefRef { Element: var element } && !SharedTypes.IsVariableSized(element)
                 && SymTable.Resolve(content) is not LocalSym && TypeOf(content) is not (ByRefRef or PointerRef)
-                && Locate(content, Math.Max(8, value.Size * 8)) is null && Pointed(content, element) is null ? ArgumentSupply.Default : ArgumentSupply.Content;
-        if (Interpretable(content, type, [])) return ArgumentSupply.Content;
+                && Locate(content, Math.Max(8, value.Size * 8)) is null && Pointed(content, element) is null
+                    ? value.Index < 0 && !method.Method.IsStatic && type.Equals(Parameter(-1)) ? ArgumentSupply.This : ArgumentSupply.Default : ArgumentSupply.Content;
+        if (!missing && Interpretable(content, type, [])) return ArgumentSupply.Content;
         if (value.Index < 0 && !method.Method.IsStatic && Parameter(-1) is { } self && (self.Equals(type) || types.IsAssignable(self, type))) return ArgumentSupply.This;
         return ManagedTypes.IsReferenceType(type) || types.Kind(type) is TypeKind.Int or TypeKind.Bool or TypeKind.Float or TypeKind.Double or TypeKind.Pointer or TypeKind.Struct
             ? ArgumentSupply.Default : ArgumentSupply.Content;
@@ -104,7 +120,7 @@ public sealed partial class TypeOracle
         if (content is ConcatSym concat && concat.Parts.Skip(1).All(p => p is ConstSym { Value: 0 } or UndefSym)
             && TypeOf(concat.Parts[0]) is { } low && Compatible(low, type)) return true;
         if (content is PhiSym { Projection: null } phi) return phi.Sources.All(s => s is null || Interpretable(s, type, seen));
-        return TypeOf(content) is { } actual && Compatible(actual, type);
+        return TypeOf(content) is { } actual && Compatible(actual, type) || type is PointerRef && Interior(content) is not null;
     }
 
     private bool Compatible(TypeRef actual, TypeRef expected) =>
