@@ -219,6 +219,12 @@ internal static class ConditionalDefinitionChecks
         check.True(Asked(plain) is [{ Target: GenericParameterRef }], "常量就是元素大小：写成 sizeof(T)");
         check.True(plain is not null && all.All(t => ElementSizes.Folded(ManagedTypeMap.Instantiate(plain, new(plain.Method.Method, [], [t]), types), types).Blocks[0].Statements[0] is ManagedStore { Value: ConstantValue { Bits: var bits } } && bits == Size(t)), "代入每个实例都得到它自己的常量");
         check.True(Asked(Merged(t => number(3 * Size(t) + 5))).Length == 1, "元素大小乘三加五");
+        // 加上一个窄的负数：扩展时要带上符号，不能当成二百多。
+        foreach (var (name, width) in new[] { ("System.SByte", 8), ("System.Int16", 16) })
+        {
+            var less = Merged(t => new BinaryValue(BinOp.Add, number(Size(t)), new ConversionValue(ConvKind.SignExtend, new ConstantValue(Expr.Mask(width), types.Corlib(name)!, width), types.Int32, 32), types.Int32, 32));
+            check.True(Asked(less).Length == 1 && all.All(t => ElementSizes.Folded(ManagedTypeMap.Instantiate(less!, new(less!.Method.Method, [], [t]), types), types).Blocks[0].Statements[0] is ManagedStore { Value: ConstantValue { Bits: var bits } } && (int)bits == (int)Size(t) - 1), $"元素大小减一，减的一是 {width} 位的负一");
+        }
         check.True(Asked(Merged(t => Size(t) is 1 ? scaled : new BinaryValue(BinOp.Shl, scaled, number((ulong)System.Numerics.BitOperations.Log2(Size(t))), types.Int32, 32))).Length == 1, "左移的位数由元素大小决定：写成乘以 sizeof(T)");
         check.True(Merged(t => number(t.Equals(types.Int64) ? 9 : Size(t))) is null, "反例：有一个实例的常量不是它的大小");
         check.True(Merged(t => number(16 - Size(t))) is null, "反例：元素越大常量越小，不是大小的倍数");

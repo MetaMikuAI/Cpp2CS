@@ -58,7 +58,9 @@ internal static class ElementSizes
                 case SizeOfValue size when !size.Target.ContainsGenericParameter() && Bytes(size.Target, types) is { } bytes:
                     return new ConstantValue((ulong)bytes, size.Type, 32);
                 case ConversionValue { Kind: ConvKind.ZeroExtend or ConvKind.SignExtend or ConvKind.Truncate, Operand: ConstantValue operand } conversion when Integer(operand, types) && types.Kind(conversion.Type) == TypeKind.Int:
-                    return new ConstantValue((conversion.Kind == ConvKind.SignExtend && operand.Width == 32 ? (ulong)(int)operand.Bits : operand.Bits) & Expr.Mask(conversion.Width), conversion.Type, conversion.Width);
+                    var bits = operand.Bits & Expr.Mask(operand.Width);
+                    if (conversion.Kind == ConvKind.SignExtend && (bits >> (operand.Width - 1) & 1) != 0) bits |= ~Expr.Mask(operand.Width);
+                    return new ConstantValue(bits & Expr.Mask(conversion.Width), conversion.Type, conversion.Width);
                 case BinaryValue { Op: BinOp.Mul or BinOp.Add, Left: ConstantValue x, Right: ConstantValue y } both when Integer(x, types) && Integer(y, types):
                     return new ConstantValue((both.Op == BinOp.Mul ? x.Bits * y.Bits : x.Bits + y.Bits) & Expr.Mask(both.Width), both.Type, both.Width);
                 case BinaryValue { Op: BinOp.Mul, Right: ConstantValue { Bits: 1 } } once when Integer((ConstantValue)once.Right, types): return once.Left;
