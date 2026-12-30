@@ -112,6 +112,7 @@ internal sealed partial class BodyBuilder
                 // 被吸收的判空要求接收者就是判过的值：换成默认值后 callvirt 必然抛出。
                 : value.Index < 0 && absorbedChecks.Contains(contents[i]) && oracle.ReceiverUsed(call) ? Argument(call, value, type, contents[i], arguments, output)
                 : Unconstrained(shape, value, type, contents[i], output) ?? Argument(call, value, type, contents[i], arguments, output);
+            if (type is not null && Overlaid(argument, type, call.Address) is { } twin) argument = twin;
             if (value.Index < 0)
             {
                 receiver = argument;

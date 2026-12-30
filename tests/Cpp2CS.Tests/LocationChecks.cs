@@ -593,6 +593,25 @@ internal static class LocationChecks
         check.True(Whole(FieldAttributes.Private, rest: false) == 0, "反例：没有写满整个结构体时不合并");
         check.True(Whole(FieldAttributes.Public) == 0, "反例：成员都能直接访问时逐个字段写出");
         check.True(Whole(FieldAttributes.Private, at: -8) == 0, "反例：第一次写入从结构体之前开始时不合并");
+
+        // 位置本身就是这个结构体，从另一处分两次搬来，末尾的填充不写。
+        int Direct(FieldAttributes access, bool rest = true, bool copied = true)
+        {
+            var view = f.AddType("Tests.dll", $"View{access}{rest}{copied}", TypeAttributes.Public, valueType: true);
+            view.Size = 16;
+            view.Fields = [Field(view, 0, f.Object, 0, access), Field(view, 1, f.Int32, 8, access)];
+            var place = new ByRefRef(new DefinitionRef(view, []));
+            var caller = f.AddMethod(f.AddType("Tests.dll", $"Direct{access}{rest}{copied}", TypeAttributes.Public), "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000503,
+                f.Param("target", place), f.Param("source", place), f.Param("item", f.Object), f.Param("count", f.Int32));
+            var (low, high) = (new Variable(Storage.Temp(40), 1), new Variable(Storage.Temp(41), 1));
+            var leader = new Store(0x18, Argument(0), copied ? new Use(low, 64) : Argument(2));
+            var (_, oracle, _, _) = Analyze(f, caller, [new Define(0x10, low, new Load(Argument(1), 64)), new Define(0x14, high, new Load(Plus(Argument(1), 8), 32)), leader,
+                .. rest ? [new Store(0x1c, Plus(Argument(0), 8), copied ? new Use(high, 32) : new Use(new Variable(Storage.Gpr(3), 0), 32))] : Array.Empty<Stmt>()]);
+            return oracle.StoreGroupOf(leader) is { Target.Type: DefinitionRef { Definition: var type } } group && type == view ? group.Members.Count : 0;
+        }
+        check.True(Direct(FieldAttributes.Private) == 2, "写满引用所指的整个结构体（填充不计），内容整个来自另一处：合成一次赋值");
+        check.True(Direct(FieldAttributes.Private, rest: false) == 0 && Direct(FieldAttributes.Public) == 0, "反例：没有写满、或成员都能直接访问时不合并");
+        check.True(Direct(FieldAttributes.Private, copied: false) == 0, "反例：各成员是分别算出来的，那是内联的构造函数写的，留给折回");
     }
 
     private static FieldDef Member(TypeDef owner, int index, TypeRef type, int offset, FieldAttributes access = FieldAttributes.Public) =>

@@ -387,6 +387,9 @@ public sealed partial class SymTable
             case BinOp.Ror when shift >= 0:
                 shift %= width;
                 return shift == 0 ? left : Concat(Slice(left, shift, width - shift), Slice(left, 0, shift));
+            // 与一位的符号扩展：这一位成立时原样，否则全零。两边可能是对象，对象不能参加位运算，写成选择才说得出是哪个对象。
+            case BinOp.And when width == 64 && right is not ConstSym && (Spread(left) ?? Spread(right)) is { } bit:
+                return Select(bit, Spread(left) is null ? left : right, Zero(width), width);
             case BinOp.And or BinOp.Or or BinOp.Xor when Bitwise(op, left, right, width) is { } bits:
                 return bits;
             case BinOp.Add or BinOp.Sub when right is ConstSym { Value: 0 }:
@@ -630,6 +633,9 @@ public sealed partial class SymTable
         return Op(Operator.Of(kind, floatOverflow), width, operand);
     }
 
+    /// <summary>一位的符号扩展：每一位都是那一位。其余为 null。</summary>
+    private static Sym? Spread(Sym sym) => sym is OpSym { Op: { Kind: OperatorKind.Convert, Conversion: ConvKind.SignExtend }, Args: [{ Width: 1 } bit] } ? bit : null;
+
     public Sym Compare(Cond cond, Sym left, Sym right)
     {
         var floating = cond is >= Cond.FEq and <= Cond.FUne;
@@ -637,6 +643,9 @@ public sealed partial class SymTable
         right = floating ? Floating(right, right.Width) : Resolve(right);
         if (left is ConstSym lc && right is ConstSym rc && Fold.Compare(cond, new IrConst(lc.Value, lc.Width), new IrConst(rc.Value, rc.Width)) is IrConst folded)
             return Const(folded.Value, 1);
+        // 取相反数看有没有借位（neg; sbb）：0 - x 按无符号大于零，就是 x 不为零。x 可能是对象，对象不能参加减法。
+        if (cond is Cond.Eq or Cond.Ne or Cond.Ugt or Cond.Ule && right is ConstSym { Value: 0 } && left is OpSym { Op: { Kind: OperatorKind.Binary, Binary: BinOp.Sub }, Args: [ConstSym { Value: 0 }, var negated] } && negated.Width == left.Width)
+            return Compare(cond is Cond.Eq or Cond.Ule ? Cond.Eq : Cond.Ne, negated, right);
         // 只取 0/1 的值与 0 或 1 的相等比较就是那一位或其否定。
         if (cond is Cond.Eq or Cond.Ne)
         {

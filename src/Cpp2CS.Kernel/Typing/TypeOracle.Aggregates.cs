@@ -31,8 +31,17 @@ public sealed partial class TypeOracle
         var (chosen, other) = (new List<Sym>(), new List<Sym>());
         foreach (var part in bits.Parts)
         {
-            if (SymTable.Resolve(part) is not OpSym { Op.Kind: OperatorKind.Select, Args: [var test, var yes, var no] }
+            // 字段之间没有定义的填充、两路相同而已经化简掉选择的常量，两路都一样。
+            if (SymTable.Resolve(part) is UndefSym or ConstSym)
+            {
+                chosen.Add(part);
+                other.Add(part);
+                continue;
+            }
+            var (whole, low) = SymTable.Resolve(part) is SliceSym slice ? (SymTable.Resolve(slice.Base), slice.Low) : (SymTable.Resolve(part), 0);
+            if (whole is not OpSym { Op.Kind: OperatorKind.Select, Args: [var test, var yes, var no] }
                 || condition is not null && !ReferenceEquals(SymTable.Resolve(test), condition)) return null;
+            if (part.Width != whole.Width) (yes, no) = (values.Syms.Slice(yes, low, part.Width), values.Syms.Slice(no, low, part.Width));
             condition = SymTable.Resolve(test);
             chosen.Add(yes);
             other.Add(no);
@@ -43,7 +52,7 @@ public sealed partial class TypeOracle
     /// <summary>先证明整体读取，再按共享布局投影字段；只省略已知为零的位，不省略未知或未定义值。</summary>
     public AggregatePlan? Aggregate(Sym bits, DefinitionRef structure)
     {
-        if (WholeRead(bits, structure) is { } whole) return new(whole, []);
+        if ((WholeRead(bits, structure) ?? WholeValue(bits, structure)) is { } whole) return new(whole, []);
         if (UpdatedRead(bits, structure) is var (snapshot, changed)) return new(null, changed) { Snapshot = snapshot };
         if (WrittenFields(bits, structure, fresh: true) is not { } projected) return null;
         var fields = new List<ProjectedSym>();
@@ -123,7 +132,29 @@ public sealed partial class TypeOracle
             if (root is null || bit != projection.Bit || root.Width != types.Size(structure) * 8 || whole is not null && !ReferenceEquals(whole, root)) { whole = null; break; }
             whole = root;
         }
-        return whole ?? (StructPhiEdge(leaves, structure, index) is { } edge ? WholeRead(edge, structure) : null);
+        return whole ?? (StructPhiEdge(leaves, structure, index) is { } edge ? Entire(edge, structure) : null);
+    }
+
+    /// <summary>这些位不逐个取叶子就写得出的整个值：默认值、对一处的整体读取、同一个值的各段、另一处结构体 φ，或同一条件下这样的两路之一。</summary>
+    private Sym? Entire(Sym bits, DefinitionRef structure)
+    {
+        bits = SymTable.Resolve(bits);
+        if (SymTable.Segments(bits).All(s => SymTable.IsZero(s) || s is UndefSym)) return values.Syms.Zero(bits.Width);
+        if (structure.Equals(TypeOf(bits))) return bits;
+        if ((WholeRead(bits, structure) ?? WholeValue(bits, structure)) is { } whole) return whole;
+        if (bits is not ConcatSym parts) return null;
+        if (JoinedSelect(parts) is OpSym { Args: [_, var yes, var no] } selected) return Entire(yes, structure) is not null && Entire(no, structure) is not null ? selected : null;
+        return Aggregate(bits, structure) is { Whole: null, Snapshot: null } plan && StructPhiLeaves(plan) is not null ? bits : null;
+    }
+
+    /// <summary>全部叶子都是同一个结构体值在相同位置的位段：值就是它，叶子之间的填充不计。</summary>
+    private Sym? WholeValue(Sym bits, DefinitionRef structure)
+    {
+        var total = types.Size(structure) * 8;
+        Sym? whole = null;
+        foreach (var (_, type, offset) in types.Leaves(structure))
+            if (StorageBits(type) is not (> 0 and var width) || offset * 8 + width > bits.Width || !FromValue(bits, offset, width, total, ref whole)) return null;
+        return whole is not null && !ReferenceEquals(whole, SymTable.Resolve(bits)) && structure.Equals(TypeOf(whole)) ? whole : null;
     }
 
     /// <summary>结构体 φ 的每条入边都能整体取得：值与写入都整体进行，不需要逐个访问叶子。</summary>
@@ -141,15 +172,16 @@ public sealed partial class TypeOracle
 
     /// <summary>写全整个值要写的直接字段，供值组成与逐字段写入共用。fresh：写在刚清零的新值上，已知为零的字节不必有字段盖住。字段写不全时为 null。</summary>
     public IReadOnlyList<ProjectedSym>? WrittenFields(Sym bits, DefinitionRef structure, bool fresh = false) =>
-        FieldValues(bits, structure) is { } fields && !Truncates(bits, structure) ? Views(structure, fields, fresh ? bits : null) : null;
+        FieldValues(bits, structure) is { } fields && !Truncates(bits, structure) ? Views(structure, fields, fresh ? (at, width) => Cleared(bits, at, width) : null) : null;
 
     /// <summary>
     /// 显式布局里重叠的字段是同一段字节的几种看法，写全一种就写全了这段字节。取互不重叠、恰好铺满的一组，
     /// 优先不用转换就能写的（长整数写进长整数字段，不拆成字节，也不另写一遍浮点字段）；铺不满时照旧全部列出。
-    /// 写在刚清零的新值上时给出 cleared（整个值的位），其中为零的一段可以空着：new Value { Single = x } 只写浮点字段，不写成高位补零的长整数。
+    /// spare 说明哪一段（起始位、位宽）已经是要写的内容，可以空着：写在刚清零的新值上时是为零的一段，new Value { Single = x } 只写浮点字段，
+    /// 不写成高位补零的长整数；改写别处复制来的值时是没有变的一段。
     /// 选中的字段都能直接写时才空着；有只能由构造函数写的，构造函数写的是整段，照旧铺满才对得上。
     /// </summary>
-    private IReadOnlyList<ProjectedSym> Views(DefinitionRef structure, IReadOnlyList<ProjectedSym> fields, Sym? cleared)
+    private IReadOnlyList<ProjectedSym> Views(DefinitionRef structure, IReadOnlyList<ProjectedSym> fields, Func<int, int, bool>? spare)
     {
         if ((structure.Definition.Attributes & System.Reflection.TypeAttributes.LayoutMask) != System.Reflection.TypeAttributes.ExplicitLayout) return fields;
         var ordered = fields.OrderBy(f => f.Projection.Bit).ToArray();
@@ -168,7 +200,7 @@ public sealed partial class TypeOracle
             for (var k = 1; k < bounds.Length; k++)
             {
                 var (at, next) = (bounds[k], bounds[k - 1]);
-                if (cleared is not null && best.TryGetValue(next, out var rest) && Cleared(cleared, at, next - at)) best[at] = (rest.Cost, null, next);
+                if (spare is not null && best.TryGetValue(next, out var rest) && spare(at, next - at)) best[at] = (rest.Cost, null, next);
                 foreach (var field in segment.Where(f => f.Projection.Bit == at).Reverse())
                     if (best.TryGetValue(End(field), out var after) && after.Cost + ViewCost(field) is var cost && (!best.TryGetValue(at, out var known) || cost <= known.Cost)) best[at] = (cost, field, End(field));
             }
@@ -177,7 +209,7 @@ public sealed partial class TypeOracle
                 if (best[at].Field is { } field) chosen.Add(field);
             first = last;
         }
-        return cleared is not null && chosen.Any(f => !Writable(f)) ? Views(structure, fields, null) : chosen;
+        return spare is not null && chosen.Any(f => !Writable(f)) ? Views(structure, fields, null) : chosen;
     }
 
     /// <summary>作为结构体使用时要按字段取，不是一个现成的结构体值。</summary>

@@ -1119,7 +1119,7 @@ public sealed partial class TypeOracle : Runtime.IRuntimeTyping
                 part = new(buffer, at * 8, 0, declared * 8);
             // 从此处开始的字段：整个落在访问内为整段，超出访问末尾为部分段。
             foreach (var w in part is null ? new[] { 64, 32, 16, 8 } : [])
-                if (Locate(piece, w) is { Reinterpreted: false } found && Innermost(found) is var location && types.Kind(location.Type) != TypeKind.Struct && Bits(location) == w)
+                if (Locate(piece, w) is { } found && (!found.Reinterpreted || Untyped(found)) && Innermost(found) is var location && types.Kind(location.Type) != TypeKind.Struct && Bits(location) == w)
                 {
                     part = new(location, at * 8, 0, Math.Min(w, (bytes - at) * 8));
                     break;

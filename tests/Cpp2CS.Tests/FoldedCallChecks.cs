@@ -2473,7 +2473,7 @@ internal static class FoldedCallChecks
     {
         private readonly Dictionary<string, (int Size, int Alignment)> sizes = new(StringComparer.Ordinal)
         {
-            ["Void"] = (0, 1), ["Boolean"] = (1, 1), ["Char"] = (2, 2), ["SByte"] = (1, 1), ["Byte"] = (1, 1),
+            ["Void"] = (1, 1), ["Boolean"] = (1, 1), ["Char"] = (2, 2), ["SByte"] = (1, 1), ["Byte"] = (1, 1),
             ["Int16"] = (2, 2), ["UInt16"] = (2, 2), ["Int32"] = (4, 4), ["UInt32"] = (4, 4),
             ["Int64"] = (8, 8), ["UInt64"] = (8, 8), ["Single"] = (4, 4), ["Double"] = (8, 8),
             ["IntPtr"] = (8, 8), ["UIntPtr"] = (8, 8),

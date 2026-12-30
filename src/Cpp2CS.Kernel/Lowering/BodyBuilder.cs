@@ -87,6 +87,13 @@ internal sealed partial class BodyBuilder
         return LowerBlocks();
     }
 
+    /// <summary>先于定义用到的调用结果所在的局部，以及用到它的地方。</summary>
+    private readonly Dictionary<Variable, ulong> early = [];
+    private readonly HashSet<Block> visited = [];
+
+    /// <summary>这次调用所在的块要写出来，还没有轮到。</summary>
+    private bool Waiting(Call site) => values.BlockOf(site) is var block && order.Contains(block) && !visited.Contains(block);
+
     private LoweredBody LowerBlocks()
     {
         var function = analysis.Function;
@@ -101,6 +108,7 @@ internal sealed partial class BodyBuilder
         {
             var output = new List<ManagedStatement>();
             Terminator? exit = null;
+            visited.Add(block);
             currentBlock = block;
             var holesBefore = holes.Count;
             currentOutput = output;
@@ -143,6 +151,9 @@ internal sealed partial class BodyBuilder
         foreach (var (block, (from, to)) in holeRanges.OrderByDescending(p => p.Value.From))
             if (!reachable.Contains(block)) holes.RemoveRange(from, to - from);
         lowered.RemoveAll(l => !reachable.Contains(l.Block));
+        // 定义没有写成对局部的赋值（自己是洞，或者换了写法）时，先用到的地方就是没有定义的值。
+        var assigned = lowered.SelectMany(l => l.Statements).Select(s => s switch { ManagedAssignment a => a.Target.Variable, ManagedCall { Result: { } result } => result.Variable, _ => null }).OfType<Variable>().ToHashSet();
+        foreach (var (variable, at) in early) if (!assigned.Contains(variable)) holes.Add(new(at, "值 调用的结果没有写进局部"));
         // φ 的闭包：入边赋值的来源可能用到新的 φ。
         var done = new HashSet<PhiSym>();
         var copies = new Dictionary<(Block From, Block To, int Index), List<ManagedCopy>>();

@@ -50,6 +50,10 @@ public sealed partial class TypeOracle
         return null;
     }
 
+    /// <summary>void* 指着的内容：没有声明类型，按访问的宽度当成整数。</summary>
+    public bool Untyped(Location location) => ManagedTypes.IsVoid(location.Type)
+        || location is { Reinterpreted: true, Base: { } root } && TypeOf(root) is PointerRef { Element: var pointee } && ManagedTypes.IsVoid(pointee);
+
     /// <summary>值本身就是一个 ref T 的库类型：所指的类型；其他类型为 null。</summary>
     public static TypeRef? Referent(TypeRef? type) => LibraryContracts.Referent(type);
 
@@ -102,6 +106,9 @@ public sealed partial class TypeOracle
             // 只有一个引用字段的结构体：机器读取得到的引用就是这个字段，它随后被当作对象指针使用。
             if (single && kind == TypeKind.Struct && width == 64 && types.Size(element) == 8
                 && FieldAt(element, Layout.ObjectHeaderSize, 64, false, false) is var (only, held) && ManagedTypes.IsReferenceType(held)) return (only, held, false);
+            // void* 没有说指着什么：读写多宽就当多宽的整数，步长是一个字节。
+            if (kind == TypeKind.Void && region.Kind == LocationKind.Reference && width is 8 or 16 or 32 or 64) return ([], types.Integer(width, false), true);
+            if (kind == TypeKind.Void && width > 64) return null;
             if (Whole(element, width) || single && kind is null or TypeKind.Void) return ([], element, false);
             if (single && root is not PhiSym && kind is TypeKind.Int or TypeKind.Bool or TypeKind.Float or TypeKind.Double && width is 8 or 16 or 32 or 64)
                 return ([], types.Integer(width, false), true);

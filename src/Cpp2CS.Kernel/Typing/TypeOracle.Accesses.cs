@@ -98,7 +98,7 @@ public sealed partial class TypeOracle
 
     /// <summary>
     /// clang 拆开结构体局部（SROA）后写回对象字段：各叶子的写入和同一对象其他字段的写入交错，填充字节不再写入。
-    /// 领头写入落在含不可访问叶子的值类型字段内时，由外向内取这样的字段：从领头写入起、到第一个读取、调用或别的根的写入为止，
+    /// 领头写入落在含不可访问叶子的值类型里时，由外向内取这样的结构体（位置本身，或它的字段）：从领头写入起、到第一个读取、调用或别的根的写入为止，
     /// 同根且落在该字段内的写入盖满它的全部叶子（填充不计），同根的其余写入都和它不相交，就合成一次整体写入，填充为未定义。
     /// 这些写入互不相交、之间没有读取，提前到第一个成员处不改变结果；第一个成员已验证接收者。
     /// </summary>
@@ -107,11 +107,12 @@ public sealed partial class TypeOracle
         var leader = (Store)statements[i];
         var operands = values.Operands(leader);
         var origin = AccessAddress(operands[0]);
-        if (origin.Index is not null || operands[1].Width % 8 != 0 || Leading(operands[0], operands[1].Width) is not { Path.Count: > 1 } leaf) return null;
-        for (var k = 1; k < leaf.Path.Count; k++)
+        if (origin.Index is not null || operands[1].Width % 8 != 0 || Leading(operands[0], operands[1].Width) is not { Path.Count: > 0 } leaf) return null;
+        for (var k = 0; k < leaf.Path.Count; k++)
         {
-            var field = leaf.Path[k - 1];
-            if (field.DeclaringType is not DefinitionRef owner || field.Field.Type.Substitute(owner.Arguments, []) is not DefinitionRef structure
+            // 最外一层是这个位置本身：局部、引用所指的整个结构体。
+            var held = k == 0 ? leaf.Path[0].DeclaringType : leaf.Path[k - 1] is { DeclaringType: DefinitionRef owner } field ? field.Field.Type.Substitute(owner.Arguments, []) : null;
+            if (held is not DefinitionRef structure
                 || types.Kind(structure) != TypeKind.Struct || types.Size(structure) is not (> 0 and var size)
                 || types.Project(structure, leaf.Path.Skip(k).ToArray()) is not { Bit: var bit } || bit % 8 != 0) continue;
             var leaves = types.Projections(structure).ToArray();
@@ -138,7 +139,10 @@ public sealed partial class TypeOracle
             if (members.Count == 0 || members.FirstOrDefault(m => m.Offset == start) is not { Store: not null } first
                 || Covering(members, start, size * 8, Padding) is not { } pieces
                 || Locate(first.Address, size * 8) is not { } location || !location.Type.Equals(structure)) continue;
-            return new StoreGroup(members.Select(m => m.Store).ToArray(), location, values.Syms.Concat(pieces));
+            var value = values.Syms.Concat(pieces);
+            // 位置本身就是这个结构体时只合并整个搬来的；逐个成员算出来的是内联的构造函数写的，留给折回。
+            if (k == 0 && (WholeRead(value, structure) ?? WholeValue(value, structure)) is null) continue;
+            return new StoreGroup(members.Select(m => m.Store).ToArray(), location, value);
         }
         return null;
     }
@@ -288,6 +292,7 @@ public sealed partial class TypeOracle
     {
         var total = types.Size(structure) * 8;
         if (total <= 0 || total > bits.Width || FieldValues(bits, structure) is not { } direct) return null;
+        if (Overlaid(structure)) return UpdatedUnion(bits, structure, direct, total);
         var groups = types.Leaves(structure).GroupBy(l => l.Path[0]).ToArray();
         bool Hidden(IEnumerable<(IReadOnlyList<FieldRef> Path, TypeRef Type, int Offset)> leaves) =>
             leaves.Any(l => l.Path.Any(f => !ManagedAccess.Field(types, method, f, f.DeclaringType)));
@@ -343,6 +348,40 @@ public sealed partial class TypeOracle
         return Snapshot(address, reads, structure, total) is { } snapshot ? (snapshot, changed) : null;
     }
 
+    /// <summary>结构体是显式布局，而且有字段占着同一段字节。</summary>
+    private bool Overlaid(DefinitionRef structure)
+    {
+        if ((structure.Definition.Attributes & System.Reflection.TypeAttributes.LayoutMask) != System.Reflection.TypeAttributes.ExplicitLayout) return false;
+        var fields = types.Fields(structure).OrderBy(f => f.Bit).ToArray();
+        return fields.Zip(fields.Skip(1)).Any(p => p.First.Bit + p.First.Width > p.Second.Bit);
+    }
+
+    /// <summary>
+    /// 共用体式的结构体改写了几个字段：同一段字节有几个字段，改了哪一个看哪个字段正好写得出变了的字节，没有变的留给快照。
+    /// 按整个值重新组成时要把没有变的字节也归给某个字段，只能选盖得最宽的那个，新写的值就被拆散。
+    /// </summary>
+    private (Sym Snapshot, IReadOnlyList<ProjectedSym> Changed)? UpdatedUnion(Sym bits, DefinitionRef structure, IReadOnlyList<ProjectedSym> direct, int total)
+    {
+        var leaves = types.Projections(structure).ToArray();
+        // 改写的字段都写得出，也确实有没有变的叶子留给快照。
+        bool Partial(IReadOnlyList<ProjectedSym> changed) => changed.Count > 0 && changed.All(f => Writable(f)) && leaves.Any(l => !changed.Any(c => c.Projection.Contains(l.Bit, l.Width)));
+        foreach (var leaf in leaves.Where(l => l.Bit % 8 == 0 && l.Fits(bits.Width)))
+        {
+            Sym? value = null, address = null;
+            if (FromValue(bits, leaf.Bit / 8, leaf.Width, total, ref value))
+            {
+                if (structure.Equals(TypeOf(value!)) && Views(structure, direct, (at, width) => at % 8 == 0 && FromValue(bits, at / 8, width, total, ref value)) is var changed && Partial(changed)) return (value!, changed);
+            }
+            else if (FromReads(bits, leaf.Bit / 8, leaf.Width, ref address, []) && Locate(address!, total) is { } located && located.Type.Equals(structure))
+            {
+                var reads = new HashSet<ReadSym>();
+                var changed = Views(structure, direct, (at, width) => at % 8 == 0 && FromReads(bits, at / 8, width, ref address, reads));
+                if (Partial(changed) && Snapshot(address, reads, structure, total) is { } snapshot) return (snapshot, changed);
+            }
+        }
+        return null;
+    }
+
     /// <summary>
     /// 快照改写的字段写得出：对调用方可访问、与调用方同程序集（按原生代码直接写），或所在类型有参数恰为字段类型的 setter 形方法（可能是被内联的访问器）。
     /// 都不成立时（如别的程序集值类型的私有字段且没有 setter）改写只能是洞，不按快照改写。
@@ -371,26 +410,49 @@ public sealed partial class TypeOracle
         return true;
     }
 
-    /// <summary>在这些读取的第一处对 address 处结构体位置的整体读取；各读取之间只能是定义。</summary>
+    /// <summary>
+    /// 在这些读取的第一处对 address 处结构体位置的整体读取。整体读取落在第一段处，后面的段读同一对象，提前读不改变异常。各段之间不能有改动这段内存的语句：
+    /// 定义只读内存，写屏障不改内容；写入须与整个结构体证明不相交（按段搬运时源的读取与目的的写入交错）。
+    /// </summary>
     private ReadSym? Snapshot(Sym? address, HashSet<ReadSym> reads, TypeRef structure, int total)
     {
         if (address is null || (Locate(address, total) is { } located && located.Type.Equals(structure) ? located : PointerElement(address, structure)) is null) return null;
-        var block = values.BlockOf(reads.First().Site);
-        var sites = reads.Select(r => block.Statements.FindIndex(s => ReferenceEquals(s, r.Site))).ToArray();
-        if (sites.Any(s => s < 0)) return null;
-        var first = sites.Min();
-        // 整体读取落在第一段处，后面的段读同一对象，提前读不改变异常。各段之间不能有改动这段内存的语句：
-        // 定义只读内存，写屏障不改内容；写入须与整个结构体证明不相交（按段搬运时源的读取与目的的写入交错）。
-        for (var i = first; i <= sites.Max(); i++)
-            if (!(block.Statements[i] is Define or Nop or Call { Op.Kind: OpKind.WriteBarrier }
-                || block.Statements[i] is Store store && Disjoint(values.Operands(store)[0], store.Value.Width, address, total))) return null;
-        var site = block.Statements[first];
+        if (Between(reads, statement => statement is Define or Nop or Phi or Branch or Jump or Call { Op.Kind: OpKind.WriteBarrier }
+            || statement is Store store && Disjoint(values.Operands(store)[0], store.Value.Width, address, total)) is not { } site) return null;
         if (wholeReads.TryGetValue((site, address, total), out var whole)) return whole;
         whole = values.Syms.Read(site, -1 - wholeReads.Count, address, total);
         wholeReads[(site, address, total)] = whole;
         if (!wholeReadSites.TryGetValue(site, out var at)) wholeReadSites[site] = at = [];
         at.Add(whole);
         return whole;
+    }
+
+    /// <summary>
+    /// 这些读取里最先执行的一处，要求走到其余每一处之前必定先经过它，途中只有 harmless 的语句。各处可以隔着分支（先读标志，标志成立才读值）：
+    /// 从最后一处沿唯一的正常前驱往回找。
+    /// </summary>
+    private Stmt? Between(HashSet<ReadSym> reads, Func<Stmt, bool> harmless)
+    {
+        const int MaxBlocks = 8;
+        var sites = reads.Select(r => r.Site).ToHashSet<Stmt>(ReferenceEqualityComparer.Instance);
+        return sites.Select(values.BlockOf).Distinct().Select(First).FirstOrDefault(found => found is not null);
+
+        Stmt? First(Block block)
+        {
+            var missing = new HashSet<Stmt>(sites, ReferenceEqualityComparer.Instance);
+            for (var steps = 0; steps < MaxBlocks; steps++)
+            {
+                foreach (var statement in Enumerable.Reverse(block.Statements))
+                {
+                    if (!missing.Remove(statement) && missing.Count == sites.Count) continue;
+                    if (!harmless(statement)) return null;
+                    if (missing.Count == 0) return statement;
+                }
+                if (block.IsLandingPad || block.Predecessors is not [var before] || !before.NormalSuccessors.Contains(block)) return null;
+                block = before;
+            }
+            return null;
+        }
     }
 
     /// <summary>

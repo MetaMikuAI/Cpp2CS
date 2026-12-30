@@ -160,7 +160,7 @@ internal sealed class TypeUseAnalysis(MethodAnalysis analysis, TypeOracle oracle
     }
 
     /// <summary>访问没有位置，或只按无类型指针的字节定位。</summary>
-    private bool Untyped(Sym address, int width) => oracle.Locate(address, width) is not { } located || ManagedTypes.IsVoid(located.Type);
+    private bool Untyped(Sym address, int width) => oracle.Locate(address, width) is not { } located || oracle.Untyped(located);
 
     private void Read(ReadSym read, Stmt? user)
     {

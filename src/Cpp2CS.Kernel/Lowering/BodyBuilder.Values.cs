@@ -84,6 +84,10 @@ internal sealed partial class BodyBuilder
                 return Read(read, address) is { } value ? Coerce(value, expected, address) : Hole(address, "内存 读取", expected);
             case ResultSym result when constructions.ContainsKey(result):
                 return Hole(address, "构造 对象在构造函数调用前被使用", expected);
+            // 受保护区域的块排在一起，下降的次序不一定先定义后使用：定义还没有下降，先给它一个局部，轮到定义时写进去。
+            case ResultSym { Index: 0, Site: { Op.Kind: not OpKind.NewObject } or { Op: null } } later when Waiting(later.Site) && oracle.TypeOf(later) is { } resultType:
+                early.TryAdd(Local(later, resultType).Variable, address);
+                return Coerce(Local(later, resultType), expected, address);
             case PhiSym phi:
                 {
                     if (oracle.ProjectedField(phi) is var (whole, wholeType, path, fieldType))
@@ -142,13 +146,23 @@ internal sealed partial class BodyBuilder
     private TypeRef Stored(IReadOnlyList<FieldRef> path, TypeRef type, Sym value) =>
         path.Count > 0 && TypeOracle.Referent(path[^1].DeclaringType) is { } referent && SymTable.Resolve(value) is not ConstSym ? new ByRefRef(referent) : type;
 
+    /// <summary>显式布局里占着同一段字节的几个字段是同一处的几种看法：取要的那种类型的一个（value 是字段的地址时取那一个的地址）。没有时为 null。</summary>
+    private ManagedValue? Overlaid(ManagedValue value, TypeRef expected, ulong address)
+    {
+        if (value is AddressValue { Target: var held }) return expected is ByRefRef { Element: var element } && !held.Type.Equals(element) && Overlaid(held, element, address) is { } there ? new AddressValue(there) : null;
+        return value is FieldValue { Accessor: null } seen && ExplicitLayout(seen.Field, out var union) && types.Fields(union).FirstOrDefault(f => f.Path[0].Equals(seen.Field)) is { } place
+            && types.Fields(union).FirstOrDefault(f => f.Bit == place.Bit && f.Type.Equals(expected) && fields.Accessible(f.Path[0], seen.Receiver.Type)) is { } other
+            ? FieldAccess(seen.Receiver, other.Path[0], expected, false, address) : null;
+    }
+
     private ManagedValue Coerce(ManagedValue value, TypeRef? expected, ulong address = 0)
     {
         if (expected is null || value.Type.Equals(expected) || value is HoleValue) return value;
+        if (Overlaid(value, expected, address) is { } twin) return twin;
         if (expected is ByRefRef && value is FieldValue { Accessor: null } inside && TypeOracle.Referent(inside.Field.DeclaringType) is not null)
             return Coerce(inside.Receiver, expected, address);
         // ByReference<T> 里的引用经它的 Value 取出：字段本身声明成 IntPtr，不能直接当引用用。
-        if (expected is ByRefRef && TypeOracle.Referent(value.Type) is { } referent && value.Type is DefinitionRef holder
+        if (expected is ByRefRef or PointerRef && TypeOracle.Referent(value.Type) is { } referent && value.Type is DefinitionRef holder
             && types.Fields(holder).FirstOrDefault() is { Path: [var held] } && holder.Definition.Methods.FirstOrDefault(m => m is { Name: "get_Value", IsStatic: false, Parameters.Count: 0 }) is { } getter)
         {
             var reference = new ByRefRef(referent);
@@ -457,6 +471,9 @@ internal sealed partial class BodyBuilder
         {
             case TypeKind.Struct when expected is DefinitionRef structure:
                 return StructBits(concat, structure, address);
+            // 按位拼出来的浮点数：先拼成同宽的整数，再按位解释。
+            case TypeKind.Float or TypeKind.Double when concat.Width == Width(expected):
+                return Coerce(Composite(concat, types.Integer(concat.Width, false), address), expected, address);
             case TypeKind.Int or TypeKind.Bool or TypeKind.Pointer:
                 {
                     var parts = concat.Parts;
@@ -716,6 +733,14 @@ internal sealed partial class BodyBuilder
     private bool sharedEdge;
     private List<ManagedStatement>? currentOutput;
 
+    /// <summary>值是哪个合流的一段，从第几位开始。</summary>
+    private static (PhiSym Merge, int Low)? Merged(Sym part) => part switch
+    {
+        SliceSym { Base: PhiSym { Projection: null } merge } slice => (merge, slice.Low),
+        PhiSym { Projection: var (whole, low) } => (whole, low),
+        _ => null,
+    };
+
     /// <summary>
     /// 一段位作为整数类型 target 的值（零扩展）：常量；整数原子；整数原子的切片为右移与掩码。
     /// 运算在来源的类型中进行，最后按宽度转换到 target。不能表达时为 null。
@@ -747,6 +772,11 @@ internal sealed partial class BodyBuilder
             // 已落成局部的读取（位置可能来自类型判断之后的视图，与位置无关的类型推断看不到）：按局部的类型取整数位。
             case ReadSym read when locals.TryGetValue(read, out var known) && types.Kind(known.Type) is TypeKind.Int or TypeKind.Bool or TypeKind.Pointer:
                 return Resize(known, target);
+            // 合流出来的值里的几位（没有这么窄的整数类型），都在低 32 位里：低 32 位单独合流，从那里取。
+            case SliceSym or PhiSym when part.Width is not (1 or 8 or 16 or 32) && Merged(part) is var (merge, from) && merge.Width >= 32 && from + part.Width <= 32
+                && (merge.Width == 32 ? merge : values.Syms.Projection(merge, 0, 32)) is var half && oracle.IntegerRepresentation(half) is var (held, bits):
+                if (types.Kind(bits) == TypeKind.Pointer) (held, bits) = (types.Integer(32, false), types.Integer(32, false));
+                return IntegerSlice(Coerce(View(half, held, address), bits, address), from, part.Width, target, address);
             case PhiSym phi when oracle.ProjectedScalar(phi) is var (scalar, scalarType, low):
                 return IntegerSlice(View(scalar, scalarType, address), low, phi.Width, target, address);
             case SliceSym slice when oracle.UntypedWidePhiPiece(slice) is { } widePiece:
@@ -802,8 +832,10 @@ internal sealed partial class BodyBuilder
         if (source is ConversionValue { Kind: ConvKind.SignExtend or ConvKind.ZeroExtend, Operand: var narrow } && types.Kind(narrow.Type) == TypeKind.Int && Width(narrow.Type) >= low + width)
             return IntegerSlice(narrow, low, width, target, address);
         var sourceWidth = Width(source.Type);
-        var integer = types.Kind(source.Type) is TypeKind.Float or TypeKind.Double ? types.Integer(sourceWidth, false) : source.Type;
-        var value = Coerce(source, integer, address);
+        // 指针和引用不能参加位运算，也没有那种类型的常量：按地址的整数取。
+        var pointer = types.Kind(source.Type) == TypeKind.Pointer && low + width < sourceWidth;
+        var integer = pointer || types.Kind(source.Type) is TypeKind.Float or TypeKind.Double ? types.Integer(sourceWidth, false) : source.Type;
+        var value = pointer ? source : Coerce(source, integer, address);
         if (low > 0) value = new BinaryValue(BinOp.LShr, value, new ConstantValue((ulong)low, types.Int32, 32), integer, sourceWidth);
         if (width < sourceWidth && low + width < sourceWidth)
             value = new BinaryValue(BinOp.And, value, new ConstantValue(Expr.Mask(width), integer, sourceWidth), integer, sourceWidth);
