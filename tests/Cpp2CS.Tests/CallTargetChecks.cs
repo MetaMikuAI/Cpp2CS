@@ -384,6 +384,56 @@ internal static class CallTargetChecks
         foreach (var (condition, equal) in new[] { (Cond.Ugt, false), (Cond.Ne, false), (Cond.Ule, true), (Cond.Eq, true) })
             check.True(ReferenceEquals(syms.Compare(condition, negated, syms.Const(0, 64)), syms.Compare(equal ? Cond.Eq : Cond.Ne, subject, syms.Const(0, 64))), $"相反数与零比较（{condition}）就是判空");
         check.True(!ReferenceEquals(syms.Compare(Cond.Sgt, negated, syms.Const(0, 64)), syms.Compare(Cond.Ne, subject, syms.Const(0, 64))), "反例：有符号的大于零看的是正负");
+        Masks(check);
+    }
+
+    /// <summary>掩码写成选择、相反数写成判空，逐位宽、逐条件随机求值，与按定义算出来的比。</summary>
+    private static void Masks(Assertions check)
+    {
+        var random = new Random(20);
+        ulong[] edges = [0, 1, 2, 3, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fffffff, 0x80000000, 0xffffffff, 1UL << 32, long.MaxValue, 1UL << 63, ulong.MaxValue];
+        ulong Pick() => random.Next(3) == 0 ? edges[random.Next(edges.Length)] : (ulong)random.NextInt64(long.MinValue, long.MaxValue) >> random.Next(64);
+        static ulong Extended(ulong value, int bits) => (value >> (bits - 1) & 1) != 0 ? value | ~Expr.Mask(bits) : value & Expr.Mask(bits);
+        var wrong = new SortedSet<string>();
+        foreach (var width in new[] { 8, 16, 32, 64 })
+        {
+            var syms = new SymTable();
+            var (x, y) = (syms.Arg(0, width), syms.Arg(1, 64));
+            Sym[] fields = [.. from bits in new[] { 1, 2, 7 } from low in new[] { 0, 3, 31, 57 } select syms.Slice(y, low, bits)];
+            var cases = new List<(string Name, Sym Built, Func<ulong, ulong, ulong> Expected)>();
+            foreach (var (field, i) in fields.Select((f, i) => (f, i)))
+            {
+                var (bits, low) = (field.Width, new[] { 0, 3, 31, 57 }[i % 4]);
+                ulong Spread(ulong b) => Extended(b >> low & Expr.Mask(bits), bits) & Expr.Mask(width);
+                var spread = syms.Convert(ConvKind.SignExtend, field, width);
+                foreach (var op in new[] { BinOp.And, BinOp.Or, BinOp.Xor })
+                {
+                    ulong Apply(ulong a, ulong b) => op switch { BinOp.And => a & b, BinOp.Or => a | b, _ => a ^ b };
+                    cases.Add(($"x {op} 扩展({bits}@{low})", syms.Binary(op, x, spread, width), (a, b) => Apply(a, Spread(b))));
+                    cases.Add(($"扩展({bits}@{low}) {op} x", syms.Binary(op, spread, x, width), (a, b) => Apply(a, Spread(b))));
+                    cases.Add(($"扩展 {op} 扩展({bits}@{low})", syms.Binary(op, spread, syms.Convert(ConvKind.SignExtend, syms.Slice(y, 9, 1), width), width), (a, b) => Apply(Extended(b >> 9 & 1, 1) & Expr.Mask(width), Spread(b))));
+                }
+                // 同样的内容经零扩展得来的不是每一位都相同。
+                cases.Add(($"x And 零扩展({bits}@{low})", syms.Binary(BinOp.And, x, syms.ZeroExtend(field, width), width), (a, b) => a & (b >> low & Expr.Mask(bits)) & Expr.Mask(width)));
+            }
+            // 算术右移到只剩符号位，与一位的符号扩展是同一件事。
+            var sign = syms.Binary(BinOp.AShr, x, syms.Const((ulong)width - 1, width), width);
+            cases.Add(("x And 符号", syms.Binary(BinOp.And, x, sign, width), (a, _) => (a >> (width - 1) & 1) != 0 ? a : 0));
+            var negated = syms.Binary(BinOp.Sub, syms.Const(0, width), x, width);
+            foreach (var condition in new[] { Cond.Eq, Cond.Ne, Cond.Slt, Cond.Sle, Cond.Sgt, Cond.Sge, Cond.Ult, Cond.Ule, Cond.Ugt, Cond.Uge })
+                foreach (var constant in new ulong[] { 0, 1 })
+                {
+                    cases.Add(($"0-x {condition} {constant}", syms.Compare(condition, negated, syms.Const(constant, width)), (a, _) => ContractChecks.Holds(condition, (0 - a) & Expr.Mask(width), constant, width) ? 1UL : 0));
+                    cases.Add(($"{constant} {condition} 0-x", syms.Compare(condition, syms.Const(constant, width), negated), (a, _) => ContractChecks.Holds(condition, constant, (0 - a) & Expr.Mask(width), width) ? 1UL : 0));
+                }
+            for (var round = 0; round < 400; round++)
+            {
+                var (a, b) = (Pick() & Expr.Mask(width), Pick());
+                foreach (var (name, built, expected) in cases)
+                    if (ContractChecks.Evaluate(built, s => ReferenceEquals(s, x) ? a : ReferenceEquals(s, y) ? b : null) != expected(a, b)) wrong.Add($"{width} 位 {name}");
+            }
+        }
+        check.True(wrong.Count == 0, $"掩码与相反数的改写逐点相同：{string.Join("；", wrong.Take(8))}");
     }
 
     /// <summary>入口处的代码读了哪些栈实参：地址有没有化简都算，转交给下一个函数的也算；取了地址另作他用时，从那里往上都算。</summary>

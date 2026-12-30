@@ -389,6 +389,16 @@ internal static class RuntimeCalleeChecks
         check.True(Narrow(f => Guarded(f, Original)).Identity() is null, $"反例：{t.Name}：真正的原方法不能比较时，不认成只差返回宽度的方法");
         check.Equal("Other", Create(t, inlined, change: b => b[Second] = (CodeRegion.Managed, Converter(t, new(), inline: true))).Identity(), $"{t.Name}：有形状完全相同的登记方法时，不看展开后才相同的");
 
+        // 机器码同形、守卫或地址的用途却逐条核对不出来：归一之后相同才认。形状里抹掉的正是常数与地址，只差一个常数、一个数据地址的同形方法不能认。
+        string? Shaped(Listing copy, Listing registered, bool twice = false) => Create(t, copy, registered, change: b => { if (twice) b[Second] = (CodeRegion.Managed, registered); }) is var world
+            ? (world with { Facts = world.Facts with { ShapeEvidence = new OneShape(Copy, Original, twice ? Second : Original) } }).Identity() : null;
+        Listing Marked(ulong value, ulong at = Global) => new Listing().Invoke(Prepare).Put(Expr.C(at, 64), new Read(Storage.Gpr(1), 64)).Let(Scratch, Expr.C(value, 64)).Back();
+        check.Equal("Convert", Shaped(Marked(5), Marked(5)), $"{t.Name}：同形、核对不出地址用途，归一之后相同");
+        check.True(Shaped(Marked(6), Marked(5)) is null, $"反例：{t.Name}：同形，只差返回的常数");
+        check.True(Shaped(Marked(5, Global + 8), Marked(5)) is null, $"反例：{t.Name}：同形，只差写到哪个静态字段");
+        check.True(Shaped(new Listing().Put(Expr.C(Global, 64), new Read(Storage.Gpr(1), 64)).Back(), new Listing().Put(Expr.C(Global, 64), new Read(Storage.Gpr(1), 64)).Back()) is null, $"反例：{t.Name}：同形，但没有任何有身份的引用");
+        check.True(Shaped(Marked(5), Marked(5), twice: true) is null, $"反例：{t.Name}：两个登记方法都同形，不认");
+
         // 栈实参读没读：读出来直接返回、参加运算、转交给别人的都算；只读别的槽的不算。
         var slot = Storage.Slot(t.Convention.ShadowSpaceSize);
         Expr Incoming(int extra) => new Load(new Binary(BinOp.Add, new Read(t.Convention.StackPointer, 64), Expr.C((ulong)(t.Convention.IncomingStackArgumentOffset(t.Abi.DataLayout) + t.Convention.ShadowSpaceSize + extra), 64), 64), 64);
@@ -691,6 +701,18 @@ internal static class RuntimeCalleeChecks
             output.AddRange(statements);
             return 4;
         }
+    }
+
+    /// <summary>前端说这几个函数机器码同形，里面地址的用途却证不出来。</summary>
+    private sealed class OneShape(params ulong[] entries) : INativeShapeEvidence
+    {
+        public NativeShapeKey? TryBuildKey(CodeFunction function, out string description)
+        {
+            description = "";
+            return entries.Contains(function.Start) ? new("同形", new HashSet<ulong>(), new Dictionary<ulong, ulong>(), new HashSet<ulong>()) : null;
+        }
+
+        public bool Verify(ulong entry, NativeShapeKey key, Action<string>? diagnostic = null) => false;
     }
 
     /// <summary>处理体编译成了另外的函数，展开时接回父函数的图里。</summary>

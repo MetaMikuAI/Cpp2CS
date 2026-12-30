@@ -1449,11 +1449,14 @@ internal static class ContractChecks
     }
 
     /// <summary>选择值在实参取给定值时的结果。</summary>
-    private static ulong Evaluate(Sym sym, Sym argument, ulong value)
+    private static ulong Evaluate(Sym sym, Sym argument, ulong value) => Evaluate(sym, s => ReferenceEquals(s, argument) ? value : null);
+
+    /// <summary>符号值在各实参取给定值时的结果。</summary>
+    internal static ulong Evaluate(Sym sym, Func<Sym, ulong?> given)
     {
         sym = SymTable.Resolve(sym);
-        if (ReferenceEquals(sym, argument)) return value & Expr.Mask(argument.Width);
-        ulong Sub(Sym s) => Evaluate(s, argument, value);
+        if (given(sym) is { } value) return value & Expr.Mask(sym.Width);
+        ulong Sub(Sym s) => Evaluate(s, given);
         switch (sym)
         {
             case ConstSym c: return c.Value;
@@ -1465,10 +1468,27 @@ internal static class ContractChecks
             case OpSym { Op: { Kind: OperatorKind.Convert, Conversion: var kind }, Args: [var inner] }:
                 return kind == ConvKind.SignExtend && (Sub(inner) >> (inner.Width - 1) & 1) != 0 ? (Sub(inner) | ~Expr.Mask(inner.Width)) & Expr.Mask(sym.Width) : Sub(inner) & Expr.Mask(sym.Width);
             case OpSym { Op: { Kind: OperatorKind.Binary, Binary: var op }, Args: [var left, var right] }:
-                return op switch { BinOp.Add => Sub(left) + Sub(right), BinOp.Sub => Sub(left) - Sub(right), BinOp.Mul => Sub(left) * Sub(right), BinOp.And => Sub(left) & Sub(right),
-                    BinOp.Shl => Sub(left) << (int)Sub(right), BinOp.LShr => Sub(left) >> (int)Sub(right), _ => throw new NotSupportedException(op.ToString()) } & Expr.Mask(sym.Width);
+                return op switch { BinOp.Add => Sub(left) + Sub(right), BinOp.Sub => Sub(left) - Sub(right), BinOp.Mul => Sub(left) * Sub(right), BinOp.And => Sub(left) & Sub(right), BinOp.Or => Sub(left) | Sub(right),
+                    BinOp.Xor => Sub(left) ^ Sub(right), BinOp.Shl => Sub(left) << (int)Sub(right), BinOp.LShr => Sub(left) >> (int)Sub(right), _ => throw new NotSupportedException(op.ToString()) } & Expr.Mask(sym.Width);
+            case OpSym { Op.Kind: OperatorKind.Select, Args: [var test, var yes, var no] }: return Sub(test) != 0 ? Sub(yes) : Sub(no);
+            case OpSym { Op.Kind: OperatorKind.Not, Args: [var negated] }: return Sub(negated) ^ 1;
+            case OpSym { Op: { Kind: OperatorKind.Unary, Unary: UnOp.Not }, Args: [var flipped] }: return ~Sub(flipped) & Expr.Mask(sym.Width);
+            case OpSym { Op: { Kind: OperatorKind.Unary, Unary: UnOp.Neg }, Args: [var opposite] }: return (0 - Sub(opposite)) & Expr.Mask(sym.Width);
+            case OpSym { Op.Kind: OperatorKind.And or OperatorKind.Or, Args: var both }: return both.Select(Sub).Aggregate((a, b) => sym is OpSym { Op.Kind: OperatorKind.And } ? a & b : a | b);
+            case OpSym { Op: { Kind: OperatorKind.Compare, Cond: var cond }, Args: [var first, var second] }: return Holds(cond, Sub(first), Sub(second), first.Width) ? 1UL : 0;
             default: throw new NotSupportedException(sym.ToString());
         }
+    }
+
+    /// <summary>两个 width 位的数按条件比较。</summary>
+    internal static bool Holds(Cond condition, ulong a, ulong b, int width)
+    {
+        long Signed(ulong x) => (long)(x << (64 - width)) >> (64 - width);
+        return condition switch
+        {
+            Cond.Eq => a == b, Cond.Ne => a != b, Cond.Slt => Signed(a) < Signed(b), Cond.Sle => Signed(a) <= Signed(b), Cond.Sgt => Signed(a) > Signed(b), Cond.Sge => Signed(a) >= Signed(b),
+            Cond.Ult => a < b, Cond.Ule => a <= b, Cond.Ugt => a > b, Cond.Uge => a >= b, _ => throw new NotSupportedException(condition.ToString()),
+        };
     }
 
     internal static ProgramFacts GuardFacts(RuleCheckModel.Fixture fixture)
