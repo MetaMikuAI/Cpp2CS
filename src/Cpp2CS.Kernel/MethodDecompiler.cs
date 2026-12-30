@@ -392,7 +392,8 @@ public sealed class MethodDecompiler
     {
         if (Template(method) is { } finished) return finished;
         var entry = entries!.Of(method);
-        if (entry == 0 || Length(entry) >= Length(caller)) return null;
+        if (entry == 0) return Substituted(method);
+        if (Length(entry) >= Length(caller)) return null;
         var request = new MethodRequest(method, entry, RecoveryMode.Instance);
         if (!unproved.TryGetValue(request, out var body))
             unproved[request] = body = Analyze(method, entry, null, null).TryGet(out var analysis, out _) ? Lower(analysis, types, facts, _ => null, _ => null) : null;
@@ -401,6 +402,20 @@ public sealed class MethodDecompiler
     }
 
     private readonly Dictionary<MethodRequest, MethodRecoveryResult?> unproved = [];
+
+    /// <summary>
+    /// 这个实例没有自己的原生代码：用到它的地方都内联了，编译器没有留下单独的一份（元素是结构体的 List&lt;S&gt;.Add）。
+    /// 写出的定义取自别的实例，按这个实例的实参代入之后，正是折回的调用将要执行的代码，以它为模板。
+    /// </summary>
+    internal MethodRecoveryResult? Substituted(MethodRef method)
+    {
+        if (!method.IsClosed || method.TypeArguments.Count + method.MethodArguments.Count == 0 || (entries ??= new MethodEntries(facts, types)).ForDefinition(method.Method) is not { } witness) return null;
+        if (substituted.TryGetValue(method, out var known)) return known;
+        if (Template(BindShared(witness.Instance, witness.Address))?.Body is not { } definition || TypeConditions.Instance(definition, method, types) is not { } body) return null;
+        return substituted[method] = new(method, witness.Address, body, []);
+    }
+
+    private readonly Dictionary<MethodRef, MethodRecoveryResult> substituted = [];
 
     internal static Func<Variable> FreshTemporaries(MachineFunction function)
     {

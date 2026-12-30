@@ -186,6 +186,33 @@ internal static class ExternCallChecks
         SummaryAndTopLevelCachesIsolated(check, fixture);
         ClearingHelper(check, fixture);
         BatchSharesFinishedResults(check, fixture);
+        InstanceWithoutCode(check, fixture);
+    }
+
+    /// <summary>用到 Echo&lt;int&gt; 的地方都内联了，它没有自己的入口：以 Echo&lt;string&gt; 的代码恢复出的定义代入 int 作模板。定义里有代入值类型后看不出的类型测试时没有模板。</summary>
+    private static void InstanceWithoutCode(Assertions check, ModelFixture fixture)
+    {
+        const ulong entry = 0x9100;
+        var parameter = new GenericParameterRef("T", true, 0);
+        var echo = new MethodDef
+        {
+            Index = fixture.Model.Methods.Count, Owner = fixture.Owner, Name = "Echo", Token = 0x06000900, Attributes = MethodAttributes.Public | MethodAttributes.Static, ImplAttributes = 0, Slot = -1,
+            ReturnType = parameter, Address = 0, GenericParameters = [new() { Name = "T", Position = 0, Attributes = 0 }], Parameters = [new("value", parameter, ParameterAttributes.None, null, false)],
+        };
+        var (text, number) = (new MethodRef(echo, [], [new DefinitionRef(fixture.String, [])]), new MethodRef(echo, [], [new DefinitionRef(fixture.Int32, [])]));
+        var facts = Facts(fixture.Model, fixture.Model.Image, registered: [new CodeEntry(entry, EntryKind.GenericMethod, text, 0, null)]);
+        foreach (var tested in new[] { false, true })
+        {
+            var summaries = new ConcurrentDictionary<MethodRequest, MethodRecoveryResult>();
+            var recovery = new MethodDecompiler(facts, new ManagedTypes(facts.Model, facts.Layouts), new ConcurrentDictionary<MethodRequest, MethodRecoveryResult>(), summaries);
+            var open = recovery.BindShared(text, entry);
+            var argument = new ArgumentValue(0, open.MethodArguments[0], 64);
+            var definition = new ManagedBody(open, [new ManagedBlock(entry, [new ManagedReturn(entry, tested ? new IsInstValue(argument, open.MethodArguments[0]) : argument)])]);
+            summaries[new MethodRequest(open, entry, RecoveryMode.Instance)] = new(open, entry, definition, []);
+            var template = recovery.Substituted(number);
+            check.Equal(!tested, template is { Body.Blocks: [{ Statements: [ManagedReturn { Value: ArgumentValue { Type: DefinitionRef { Definition: var held } } }] }] } && held == fixture.Int32,
+                tested ? "没有入口的实例：定义代入后看不全时没有模板" : "没有入口的实例以代入实参的定义作模板");
+        }
     }
 
     /// <summary>
@@ -1069,7 +1096,7 @@ internal static class ExternCallChecks
         }
     }
 
-    private static ProgramFacts Facts(ProgramModel model, ImageDocument image, IHelperDirectory? helpers = null, PInvokeCacheSlots? pInvokes = null, UsageSlots? usages = null, Dictionary<ulong, CodeEntry[]>? entries = null)
+    private static ProgramFacts Facts(ProgramModel model, ImageDocument image, IHelperDirectory? helpers = null, PInvokeCacheSlots? pInvokes = null, UsageSlots? usages = null, Dictionary<ulong, CodeEntry[]>? entries = null, CodeEntry[]? registered = null)
     {
         var map = new StubCodeMap(image);
         var layout = RuntimeLayoutTable.Get(TargetAbi.Itanium);
@@ -1079,7 +1106,7 @@ internal static class ExternCallChecks
             Model = model, Code = map, Scan = new StubScan(map, new Dictionary<ulong, CodeRef[]>()),
             Machine = new StubMachine(image), Registrations = new Registrations
             {
-                CodeRegistration = 0, MetadataRegistration = 0, Entries = [], ByAddress = entries ?? new Dictionary<ulong, CodeEntry[]>(),
+                CodeRegistration = 0, MetadataRegistration = 0, Entries = registered ?? [], ByAddress = entries ?? new Dictionary<ulong, CodeEntry[]>(),
                 Rgctx = new Dictionary<(string Image, uint Token), RgctxEntry[]>(), MetadataUsageSlots = [],
                 TypePointers = new Dictionary<ulong, int>(), InvokerOf = new Dictionary<MethodDef, int>(),
             },

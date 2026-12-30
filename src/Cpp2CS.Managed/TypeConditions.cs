@@ -30,6 +30,18 @@ internal static class TypeConditions
         _ => types.Kind(type) is null ? null : false,
     };
 
+    /// <summary>
+    /// 定义按 method 的实参代入得到的方法体。它须完整表示写出的代码，否则为 null：对类型形参的类型测试与转换写出时带一次拆箱，
+    /// 代入值类型后拆箱会抛出或把零值当成不匹配，方法体里看不到。
+    /// </summary>
+    public static ManagedBody? Instance(ManagedBody definition, MethodRef method, ManagedTypes types)
+    {
+        var body = Specialize(ManagedTypeMap.Instantiate(definition, method, types), types);
+        var values = body.Blocks.SelectMany(b => b.Statements).SelectMany(s => ManagedValues.Of(s).Concat(ManagedValues.CopiedValues(s)).Concat(s is ManagedStore store ? [store.Target] : Array.Empty<ManagedValue>()));
+        return values.SelectMany(ManagedValues.Walk).Any(v => v is IsInstValue { BoxedType: null, Target: var tested } && !ManagedTypes.IsReferenceType(tested)
+            || v is CheckedCastValue { Target: var cast } && !ManagedTypes.IsReferenceType(cast)) ? null : body;
+    }
+
     public static bool? Evaluate(TypeConditionKind kind, TypeRef type, ManagedTypes types) => kind == TypeConditionKind.ContainsReferences ? Evaluate(type, types) : NullDefault(type, types);
 
     /// <summary>default(T) 装箱后是不是空引用。</summary>
