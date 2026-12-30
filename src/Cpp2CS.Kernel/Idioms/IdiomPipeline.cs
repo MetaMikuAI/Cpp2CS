@@ -44,7 +44,7 @@ internal static class IdiomPipeline
         new("arms", s => s.CompleteArms()),
         new("conditions.finite", s => FiniteConditions.Simplify(s.function)),
         new("conditions.zero-union", s => s.ZeroUnionConditions()),
-        new("checked.references", s => s.CheckedReferenceValues(), Once: true),
+        new("checked.references", s => s.CheckedReferenceValues()),
         new("checked.types", s => s.SuccessfulTypeCheckValues(), Once: true),
         new("checked.classes", s => CheckedClassValues.Run(s.function, s.RawDefinition, s.Fresh), Once: true),
         new("phi.zero-sources", s => s.ZeroPhiSources()),

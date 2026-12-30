@@ -20,21 +20,21 @@ internal static class TypeChecksPass
             // 深度比较：Ult(objDepth, typeDepth) 跳到失败一侧（或 Uge 跳到继续一侧）
             if (StripConversionsPass.StripConversions(Fold.Simplify(branch.Condition)) is not Compare { Cond: Cond.Ult or Cond.Uge } depth)
                 continue;
-            if (StripConversionsPass.StripConversions(state.RawDefinition(StripConversionsPass.StripConversions(depth.Left)) ?? depth.Left) is not Load { Width: 8, Address: Binary { Op: BinOp.Add, Right: Const { Value: var objectDepthOffset } } objectDepth } || objectDepthOffset != (ulong)state.facts.RuntimeLayout.ClassTypeHierarchyDepth)
+            if (Depth(state, depth.Left) is not Load { Width: 8, Address: Binary { Op: BinOp.Add, Right: Const { Value: var objectDepthOffset } } objectDepth } || objectDepthOffset != (ulong)state.facts.RuntimeLayout.ClassTypeHierarchyDepth)
                 continue;
-            var expandedTypeDepth = StripConversionsPass.StripConversions(state.defs.Expand(depth.Right));
-            if (expandedTypeDepth is not Load { Width: 8, Address: Binary { Op: BinOp.Add, Left: Symbol { Kind: SymbolKind.Class } type, Right: Const { Value: var typeDepthOffset } } } || typeDepthOffset != (ulong)state.facts.RuntimeLayout.ClassTypeHierarchyDepth)
+            if (DepthOf(state, depth.Right) is not { } type)
                 continue;
             var klass = objectDepth.Left;
             var (fail, next) = depth.Cond == Cond.Ult ? (normal[0], normal[1]) : (normal[1], normal[0]);
             if (next.Predecessors.Count != 1 || next.IsLandingPad)
                 continue;
             // 继承链比较：*(klass->typeHierarchy + depth*8 - 8) == T
-            var hierarchy = Fold.Simplify(new Load(Fold.Simplify(new Binary(BinOp.Add, state.defs.Expand(klass), Expr.C((ulong)state.facts.RuntimeLayout.ClassTypeHierarchy, 64), 64)), 64));
+            var pointer = state.defs.Full(klass);
+            var hierarchy = Fold.Simplify(new Load(Fold.Simplify(new Binary(BinOp.Add, pointer, Expr.C((ulong)state.facts.RuntimeLayout.ClassTypeHierarchy, 64), 64)), 64));
             bool IsHierarchyTest(Expr e, out bool equal)
             {
                 equal = false;
-                if (state.defs.Expand(e) is not Compare { Cond: Cond.Eq or Cond.Ne } c)
+                if (state.defs.Full(e) is not Compare { Cond: Cond.Eq or Cond.Ne } c)
                     return false;
                 var (entry, symbol) = c.Right is Symbol ? (c.Left, c.Right) : (c.Right, c.Left);
                 equal = c.Cond == Cond.Eq;
@@ -92,8 +92,7 @@ internal static class TypeChecksPass
 
             // 同一类继承表不会因字段写入改变；支配区域中的重复比较复用此次检查。比较的要是同一个对象：
             // 同一字段隔着写入再读一次可以是另一个对象，展开之后看不出来，所以沿定义找回去，类指针要从同一个变量读出。
-            var pointer = state.defs.Expand(klass);
-            bool Another(Expr part) => part != klass && (part is Load load && state.defs.Expand(load) == pointer
+            bool Another(Expr part) => part != klass && (part is Load load && state.defs.Full(load) == pointer
                 ? load.Address != (state.RawDefinition(klass) as Load)?.Address
                 : part is Use use ? state.RawDefinition(use) is { } value && Another(value) : ExprMap.Children(part).Any(Another));
             // 先识别其余完整检查，避免提前改掉它们的继承链条件而留下孤立深度检查。
@@ -107,7 +106,7 @@ internal static class TypeChecksPass
                     if (reachable == head || !bypassed.Add(reachable)) continue;
                     foreach (var successor in reachable.Successors) pending.Push(successor);
                 }
-                foreach (var block in state.function.Blocks.Where(b => b != head && !state.removed.Contains(b) && !bypassed.Contains(b)))
+                foreach (var block in state.function.Blocks.Where(b => b != head && !state.removed.Contains(b) && !bypassed.Contains(b) && !DepthTested(state, b, type)))
                     for (var i = 0; i < block.Statements.Count; i++)
                         block.Statements[i] = ExprMap.MapOperands(block.Statements[i], e => ExprMap.Map(e, part => part is Compare && Another(part) ? null : Substitute(part)));
             });
@@ -118,6 +117,32 @@ internal static class TypeChecksPass
 
         foreach (var reuse in reuseChecks) reuse();
         return changed;
+    }
+
+    /// <summary>对象的层级深度是怎么读出来的。只往寄存器的低字节里写的，读的也只是低字节，旧值不相干。</summary>
+    internal static Expr Depth(IdiomState state, Expr depth)
+    {
+        var value = StripConversionsPass.StripConversions(depth);
+        if (state.RawDefinition(value) is not { } defined) return value;
+        return StripConversionsPass.StripConversions(defined is Insert { Low: 0, Value: var low } && value.Width <= low.Width ? low : defined);
+    }
+
+    /// <summary>读的是哪个类的层级深度。</summary>
+    internal static Symbol? DepthOf(IdiomState state, Expr depth) => StripConversionsPass.StripConversions(state.defs.Full(depth)) is Load { Width: 8, Address: Binary { Op: BinOp.Add, Left: Symbol { Kind: SymbolKind.Class } type, Right: Const { Value: var offset } } }
+        && offset == (ulong)state.facts.RuntimeLayout.ClassTypeHierarchyDepth ? type : null;
+
+    /// <summary>
+    /// 到达 block 之前刚比过这个类的层级深度：这里的继承链比较是一次还没有认出来的检查的后一半（两半各自抛出，要等抛出归一之后才认）。
+    /// 先把它换掉，前一半就再也认不出来。
+    /// </summary>
+    private static bool DepthTested(IdiomState state, Block block, Symbol type)
+    {
+        bool Tests(Stmt? statement) => statement switch { Branch branch => branch.Condition, Call { Op.Kind: OpKind.ThrowIf, Arguments: [var condition] } => condition, _ => null } is { } tested
+            && StripConversionsPass.StripConversions(Fold.Simplify(tested)) is Compare { Cond: Cond.Ult or Cond.Uge } depth && DepthOf(state, depth.Right) == type;
+        if (block.Statements.Any(Tests)) return true;
+        for (var steps = 0; steps < 4 && block.Predecessors is [var previous] && previous != block; steps++, block = previous)
+            if (previous.Statements.Any(Tests)) return true;
+        return false;
     }
 
     /// <summary>

@@ -19,7 +19,7 @@ internal static class ChecksPass
                 continue;
             for (var side = 0; side < 2; side++)
             {
-                if (state.ThrowBlock(normal[side]) is not { } helper || state.ThrowBlock(normal[1 - side]) is not null)
+                if (state.ThrowPath(normal[side]) is not var (helper, thrown) || state.ThrowPath(normal[1 - side]) is not null)
                     continue;
                 if (!FoldedCheckEdges.Preserve(state.function, ref head, normal[side], side, state.Fresh))
                     continue;
@@ -30,11 +30,11 @@ internal static class ChecksPass
                     ("System.IndexOutOfRangeException", Compare { Cond: Cond.Uge or Cond.Ugt or Cond.Ule or Cond.Ult } compare) => (OpKind.BoundsCheck, Template.BoundsCheck, BoundsPass.Bounds(compare)),
                     _ => (OpKind.ThrowIf, Template.ThrowIf, new[] { condition }),
                 };
-                var op = new Call(branch.Address, CallKind.Direct, ((Call)normal[side].Statements[^1]).Target)
+                var op = new Call(branch.Address, CallKind.Direct, thrown.Target)
                 {
                     Op = new RuntimeOp(kind, kind == OpKind.ThrowIf ? helper.Detail : null),
                     Arguments = arguments,
-                    NativeExceptionSite = normal[side].Statements[^1].Address,
+                    NativeExceptionSite = thrown.Address,
                 };
                 head.Statements[^1] = op;
                 head.Statements.Add(new Jump(branch.Address, normal[1 - side].Start));

@@ -25,13 +25,15 @@ internal static class UnboxGuardsPass
             for (var i = 0; i < block.Statements.Count; i++)
             {
                 if (block.Statements[i] is not Call { Op.Kind: OpKind.Unbox, Arguments.Length: > 0 } unbox) continue;
-                var plan = new Plan();
-                if (Checked(state, block, i, state.defs.Full(unbox.Arguments[0]), plan, []) is not { } klass)
+                var (plan, obj, held) = (new Plan(), state.defs.Full(unbox.Arguments[0]), (unbox.Arguments[0] as Use)?.Variable);
+                var klass = Checked(state, block, i, obj, held, plan, [], branches: false);
+                if (klass is null && Raise(state, block, i, unbox))
                 {
-                    changed |= Raise(state, block, i, unbox);
+                    changed = true;
                     continue;
                 }
-                if (Typed(state, unbox, klass) is not { } typed) continue;
+                if ((klass ?? Checked(state, block, i, obj, held, plan = new(), [], branches: true)) is not { } found) continue;
+                if (Typed(state, unbox, found) is not { } typed || ReferenceEquals(typed, unbox) && plan.Guards.Count == 0) continue;
                 block.Statements[i] = typed;
                 // unbox 在同一位置执行类型与 null 检查，原生 element_class 检查不另造托管字段访问。
                 foreach (var (from, index) in plan.Guards) from.Statements[index] = new Nop(from.Statements[index].Address, "拆箱类型检查");
@@ -106,7 +108,18 @@ internal static class UnboxGuardsPass
     /// 到达 block 的第 end 条语句的每条路径都刚检查过对象 obj 时，检查用的类。检查与这里之间只有不影响检查结果的语句，也没有别的去处：
     /// 移到拆箱处一起做不会越过别的效果。检查与拆箱出自同一个模板，在同一个 try 里；每个抛出点各有自己的落地块，不能拿来比较。
     /// </summary>
-    private static Expr? Checked(IdiomState state, Block block, int end, Expr obj, Plan plan, HashSet<Block> visited)
+    /// <param name="branches">没有找到刚做过的检查时，更早的分支比较过对象的类也算。</param>
+    private static Expr? Checked(IdiomState state, Block block, int end, Expr obj, Variable? held, Plan plan, HashSet<Block> visited, bool branches)
+    {
+        var (guards, joins) = (plan.Guards.Count, plan.Joins.Count);
+        var klass = Guarded(state, block, end, obj, held, plan, visited, branches);
+        if (klass is not null || !branches) return klass;
+        plan.Guards.RemoveRange(guards, plan.Guards.Count - guards);
+        plan.Joins.RemoveRange(joins, plan.Joins.Count - joins);
+        return Tested(state, block, obj, held);
+    }
+
+    private static Expr? Guarded(IdiomState state, Block block, int end, Expr obj, Variable? held, Plan plan, HashSet<Block> visited, bool branches)
     {
         for (var i = end - 1; i >= 0; i--)
         {
@@ -127,7 +140,8 @@ internal static class UnboxGuardsPass
             var from = block.Predecessors[edge];
             if (from.NormalSuccessors.ToArray() is not [var only] || only != block) return null;
             var arriving = state.defs.Full(ExprMap.Map(obj, part => part is Use use && joins.TryGetValue(use.Variable, out var phi) ? use with { Variable = phi.Sources[edge] } : null));
-            if (Checked(state, from, from.Statements.Count, arriving, plan, visited) is not { } klass) return null;
+            var carried = held is not null && joins.TryGetValue(held, out var merged) ? merged.Sources[edge] : held;
+            if (Checked(state, from, from.Statements.Count, arriving, carried, plan, visited, branches) is not { } klass) return null;
             classes[edge] = klass;
         }
         // 同一个类：它的定义支配每一处检查，也就支配这里。
@@ -135,6 +149,22 @@ internal static class UnboxGuardsPass
         var target = state.Fresh();
         plan.Joins.Add((block, target, classes));
         return new Use(target, 64);
+    }
+
+    /// <summary>
+    /// 走到这里的分支比较过对象的类，相等的一侧就是那个类（<c>obj is int</c> 之后拆箱，编译器去掉了重复的检查）。
+    /// 对象的类不会变，中间隔着什么都不要紧；对象本身要是同一个值：同一个变量 held，或算式里不读内存。经内存重读的不算。
+    /// </summary>
+    private static Expr? Tested(IdiomState state, Block block, Expr obj, Variable? held)
+    {
+        var steady = !ExprMap.Walk(obj).Any(e => e is Load);
+        bool Same(Expr header, Expr tested) => held is not null && (state.RawDefinition(header) ?? header) is Load { Width: 64, Address: Use { Width: 64 } from } && from.Variable == held || steady && tested == obj;
+        var seen = new HashSet<Block>();
+        for (; !block.IsLandingPad && block.Predecessors is [var before] && seen.Add(block); block = before)
+            if (before.Statements.LastOrDefault() is Branch branch && branch.Target != branch.Fallthrough
+                && branch.Condition is Compare { Left: var header } && state.defs.Full(branch.Condition) is Compare { Cond: Cond.Eq or Cond.Ne, Left: Load { Width: 64, Address: var tested }, Right: Symbol { Kind: SymbolKind.Class } klass } compare
+                && Same(header, tested) && (compare.Cond == Cond.Eq ? branch.Target : branch.Fallthrough) == block.Start) return klass;
+        return null;
     }
 
     /// <summary>类在入边上的变量；是元数据符号时在前驱末尾定义一个。</summary>
