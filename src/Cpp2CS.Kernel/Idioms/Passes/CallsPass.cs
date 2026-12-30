@@ -15,12 +15,14 @@ internal static class CallsPass
 
     internal static void Calls(this IdiomState state)
     {
+        // 这一步不改控制流，支配关系求一次就够。
+        var equalities = new Lazy<DominatingEqualities?>(() => state.removed.Count == 0 ? DominatingEqualities.TryCreate(state.function) : null);
         foreach (var block in state.function.Blocks)
         {
             for (var i = 0; i < block.Statements.Count; i++)
             {
                 if (block.Statements[i] is not Call call) continue;
-                if (state.Typed(call) is var typed && !ReferenceEquals(typed, call))
+                if (state.Typed(call, value => equalities.Value?.Class(value, block)) is var typed && !ReferenceEquals(typed, call))
                 {
                     block.Statements[i] = typed;
                     continue;
@@ -44,9 +46,15 @@ internal static class CallsPass
     }
 
     /// <summary>按类取操作的类型。认出操作时类可能还是合流值，定下来之后再补。</summary>
-    internal static Call Typed(this IdiomState state, Call call) =>
-        call.Op is { Operand: null, Kind: OpKind.InitClass or OpKind.RunClassConstructor or OpKind.NewObject or OpKind.NewArray or OpKind.Box or OpKind.Unbox or OpKind.UnboxGenericValue or OpKind.IsInst or OpKind.GenericHasValue } op
-            && call.Arguments.Select(a => state.defs.Expand(a)).OfType<Symbol>().FirstOrDefault(s => s.Kind == SymbolKind.Class)?.Value is { } type ? call with { Op = op with { Operand = type } } : call;
+    /// <param name="known">表达式在这次调用处已知等于哪个类。</param>
+    internal static Call Typed(this IdiomState state, Call call, Func<Expr, Symbol?>? known = null)
+    {
+        if (call.Op is not { Operand: null, Kind: OpKind.InitClass or OpKind.RunClassConstructor or OpKind.NewObject or OpKind.NewArray or OpKind.Box or OpKind.Unbox or OpKind.UnboxGenericValue or OpKind.IsInst or OpKind.GenericHasValue } op) return call;
+        if (call.Arguments.Select(a => state.defs.Expand(a)).OfType<Symbol>().FirstOrDefault(s => s.Kind == SymbolKind.Class)?.Value is { } type) return call with { Op = op with { Operand = type } };
+        // 只收一个类的操作，实参就是类；其余操作的实参里还有对象和地址，不能拿来当类。
+        return known is not null && op.Kind is OpKind.InitClass or OpKind.RunClassConstructor or OpKind.NewObject && call.Arguments is [var klass] && known(klass) is { } equal
+            ? call with { Op = op with { Operand = equal.Value }, Arguments = [equal] } : call;
+    }
 
     /// <summary>
     /// 较新的运行时把泛型虚方法的解析结果写进第三个实参所指的 VirtualInvokeData（方法指针在前，MethodInfo 在后），不再返回 MethodInfo。

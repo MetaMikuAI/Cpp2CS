@@ -199,10 +199,8 @@ internal static class IdiomPipeline
 
     private static bool MathImports(IdiomState state)
     {
-        if (!MathImportNormalizer.Run(state.function, state.Fresh, state.facts.Abi.Convention, state.PrivateHome,
-            target => state.facts.InternalCalls.At(target).Any(m => m is { Owner.FullName: "System.Math", Name: "ModF" }))) return false;
-        if (state.facts.Options.PromoteFrameSlots
-            && FrameSlotPromotion.Run(state.function, privateHome: state.PrivateHome) > 0)
+        if (!MathImportNormalizer.Run(state.function, state.Fresh, state.facts.Abi.Convention, state.PrivateHome)) return false;
+        if (state.facts.Options.PromoteFrameSlots && FrameSlotPromotion.Run(state.function, privateHome: state.PrivateHome) > 0)
             SsaBuilder.Build(state.function, Dominators.Compute(state.function), s => s.Bank == Bank.Stack, state.owner.calls, state.owner.NativeCallees.Convention.StackPointer);
         return true;
     }

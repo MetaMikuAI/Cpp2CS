@@ -15,6 +15,7 @@ internal sealed class DominatingEqualities
     private readonly Dominators dominators;
     private readonly Dictionary<Variable, Expr> aliases = [];
     private readonly Dictionary<Variable, List<(Block Scope, Slice Bits, ulong Value)>> facts = [];
+    private readonly List<(Block Scope, Variable Variable, Symbol Class)> classes = [];
 
     private DominatingEqualities(MachineFunction function)
     {
@@ -25,11 +26,15 @@ internal sealed class DominatingEqualities
         {
             if (block.Statements.LastOrDefault() is not Branch branch || block.NormalSuccessors.ToArray() is not [var taken, var fallthrough] || taken == fallthrough) continue;
             foreach (var (scope, truth) in new[] { (taken, true), (fallthrough, false) })
-                if (scope.Predecessors is [_] && scope != function.EntryBlock && Equality(branch.Condition, truth) is var (bits, value))
+            {
+                if (scope.Predecessors is not [_] || scope == function.EntryBlock) continue;
+                if (Equality(branch.Condition, truth) is var (bits, value))
                 {
                     if (!facts.TryGetValue(bits.Variable, out var known)) facts[bits.Variable] = known = [];
                     known.Add((scope, bits, value));
                 }
+                if (ClassEquality(branch.Condition, truth) is var (subject, type)) classes.Add((scope, subject, type));
+            }
         }
     }
 
@@ -55,9 +60,23 @@ internal sealed class DominatingEqualities
         return true;
     }
 
+    /// <summary>
+    /// 表达式在给定块入口已知等于的类。判断过“对象的类就是 T”之后，编译器把对象的类当成 T 用，后面 T 的初始化、分配里就只剩对象的类。
+    /// </summary>
+    internal Symbol? Class(Expr expr, Block at) => Bits(expr) is { Low: 0, Width: 64 } whole
+        && classes.Where(f => f.Variable == whole.Variable && dominators.Dominates(f.Scope.Index, at.Index)).Select(f => f.Class).Distinct().ToArray() is [var only] ? only : null;
+
     /// <summary>把表达式中在给定块入口已知等于常量的部分代入后化简。</summary>
     internal Expr Substitute(Expr expr, Block at) =>
         Fold.Simplify(ExprMap.Map(expr, part => part.Width is > 0 and <= 64 && TryConstant(part, at, out var value) ? Expr.C(value, part.Width) : null));
+
+    private (Variable Subject, Symbol Class)? ClassEquality(Expr condition, bool truth)
+    {
+        while (condition is Not not) (condition, truth) = (not.Operand, !truth);
+        if (condition is not Compare compare || compare.Cond != (truth ? Cond.Eq : Cond.Ne)) return null;
+        var (subject, type) = compare is { Left: Symbol { Kind: SymbolKind.Class } left } ? (compare.Right, left) : (compare.Left, compare.Right as Symbol);
+        return type is { Kind: SymbolKind.Class } && Bits(subject) is { Low: 0, Width: 64 } whole ? (whole.Variable, type) : null;
+    }
 
     private (Slice Bits, ulong Value)? Equality(Expr condition, bool truth)
     {

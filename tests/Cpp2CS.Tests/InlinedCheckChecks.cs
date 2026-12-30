@@ -286,20 +286,20 @@ internal static class InlinedCheckChecks
         check.True(Splits(Expr.C(0x10, 64), Expr.C(0x10, 64), Written) == 0 && Splits(Expr.C(0x10, 64), new Use(Other, 64), Written) == 0, "反例：偏移相同，或有一条路径的偏移不是常量");
     }
 
-    /// <summary>静态链接的 modf 没有导入名，由登记给它的内部调用指明；结果可以放在归本函数用的实参回存区。</summary>
+    /// <summary>取整数部分的调用（动态导入，或由登记给它的内部调用指明）拆成算式；结果可以放在归本函数用的实参回存区。</summary>
     private static void SplitNumber(Assertions check, ProgramFacts facts)
     {
         var convention = Front.X64.X64Machine.CreateWin64Convention();
         bool Replaced(long place, bool named = true)
         {
-            var block = new Block(0) { Statements = [new Call(0, CallKind.Direct, Expr.C(0x7000, 64)) { Arguments = [new Use(new Variable(Storage.Vec(0), 0), 128), new FrameAddress(place)], Sources = [Storage.Vec(0), convention.IntegerArguments[1]],
+            var block = new Block(0) { Statements = [new Call(0, CallKind.Direct, Expr.C(0x7000, 64)) { Op = named ? new RuntimeOp(OpKind.Import, "modf") : null, Arguments = [new Use(new Variable(Storage.Vec(0), 0), 128), new FrameAddress(place)], Sources = [Storage.Vec(0), convention.IntegerArguments[1]],
                 Results = [convention.FloatResults[0]], Defines = [new(convention.FloatResults[0], 1)] }, new Return(4)] };
             var next = 100;
-            MathImportNormalizer.Run(new() { Entry = 0, Range = new(0, 8, CodeRegion.Managed, default), Blocks = [block] }, () => T(next++), convention, (8, 40), address => named && address == 0x7000);
+            MathImportNormalizer.Run(new() { Entry = 0, Range = new(0, 8, CodeRegion.Managed, default), Blocks = [block] }, () => T(next++), convention, (8, 40));
             return !block.Statements.OfType<Call>().Any();
         }
         check.True(Replaced(-0x20) && Replaced(0x18), "整数部分写进局部或回存区：拆成算式");
-        check.True(!Replaced(0x18, named: false), "反例：那个地址没有登记成取整数部分的内部调用");
+        check.True(!Replaced(0x18, named: false), "反例：没有认成取整数部分的调用不动");
         check.True(!Replaced(0x24) && !Replaced(0x28), "反例：写到了回存区之外，那里是调用方的");
     }
 

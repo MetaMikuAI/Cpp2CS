@@ -191,6 +191,28 @@ internal static class MergeSplitting
         function.Renumber();
     }
 
+    /// <summary>block 的第 at 条语句按条件选一个值，写成分支：两臂各定义自己的值，到后半段合流。块不受保护。</summary>
+    public static void BranchOnSelect(MachineFunction function, Block block, int at, SplitLabels labels, Func<Variable> fresh)
+    {
+        var define = (Define)block.Statements[at];
+        var choice = (Select)define.Value;
+        var tail = function.SplitBlock(block, at + 1, labels.Allocate(function, block.Start), trimOriginalEnd: false, moveHandler: false);
+        labels.CopyExit(tail.Start, block.Start);
+        if (!Terminates(tail.Statements.LastOrDefault()) && tail.NormalSuccessors.ToArray() is [var next]) tail.Statements.Add(new Jump(tail.End, next.Start));
+        MachineFunction.RemoveEdge(block, tail);
+        var arms = new[] { choice.True, choice.False }.Select(value =>
+        {
+            var (label, own) = (labels.Allocate(function, tail.Start), fresh());
+            var arm = new Block(label) { End = label, Statements = [new Define(define.Address, own, value), new Jump(define.Address, tail.Start)] };
+            function.Blocks.Add(arm);
+            MachineFunction.AddEdge(block, arm);
+            MachineFunction.AddEdge(arm, tail);
+            return (label, own);
+        }).ToArray();
+        block.Statements[at] = new Branch(define.Address, choice.Condition, arms[0].label, arms[1].label);
+        tail.Statements.Insert(0, new Phi(define.Address, define.Target, [.. arms.Select(a => a.own)]));
+    }
+
     /// <summary>同组的几条入边先并到一个块，组内取值不同的 φ 在那里合流。</summary>
     private static void JoinGroups(MachineFunction function, Block merge, int[] groups, SplitLabels labels)
     {

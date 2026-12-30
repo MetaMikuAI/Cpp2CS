@@ -23,7 +23,7 @@ internal static class SuccessfulTypeCheckValuesPass
         var changed = false;
         foreach (var (checkBlock, check) in checks)
         {
-            if (check.Op?.Operand is not TypeRef type || check.Arguments is not [Use klass] || definitionOf(klass) is not Load { Width: 64, Address: Use obj } || check.Defines.FirstOrDefault() is not { } flag)
+            if (check.Op?.Operand is not TypeRef type || check.Arguments is not [var klass] || (klass is Use read ? definitionOf(read) : klass) is not Load { Width: 64, Address: Use obj } || check.Defines.FirstOrDefault() is not { } flag)
                 continue;
             bool DirectFlag(Expr value, int depth = 0) => depth < 12 && value switch
             {

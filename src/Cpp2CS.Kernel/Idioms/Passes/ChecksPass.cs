@@ -27,7 +27,7 @@ internal static class ChecksPass
                 var (kind, template, arguments) = (helper.Detail, condition) switch
                 {
                     ("System.NullReferenceException", Compare { Cond: Cond.Eq, Left: { Width: 64 } value, Right: Const { Value: 0 } }) => (OpKind.NullCheck, Template.NullCheck, new[] { value }),
-                    ("System.IndexOutOfRangeException", Compare { Cond: Cond.Uge or Cond.Ugt or Cond.Ule or Cond.Ult } compare) => (OpKind.BoundsCheck, Template.BoundsCheck, BoundsPass.Bounds(compare)),
+                    ("System.IndexOutOfRangeException", Compare compare) when BoundsPass.Bounds(compare) is { } bounds => (OpKind.BoundsCheck, Template.BoundsCheck, bounds),
                     _ => (OpKind.ThrowIf, Template.ThrowIf, new[] { condition }),
                 };
                 var op = new Call(branch.Address, CallKind.Direct, thrown.Target)

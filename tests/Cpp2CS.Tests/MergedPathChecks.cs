@@ -169,6 +169,34 @@ internal static class MergedPathChecks
         }
         check.True(Count(Chosen(leaf), constructor) == 2, "先合流了类再分配：分配与构造一起分开");
         check.True(Count(Chosen(node), constructor) == 1, "反例：两条路径选的是同一个类");
+        // 同一个块里按条件选类（csel），再分配对象或数组：分开之后每次分配的类都已知，条件的两臂不能对调。
+        Dictionary<ulong, string> Selected(OpKind kind, Expr otherwise, bool guarded = false)
+        {
+            var klass = new Variable(Storage.Gpr(2), 1);
+            var function = Graph((0, [new Define(0, klass, new Select(new Compare(Cond.Ne, new Use(argument, 64), Expr.C(0, 64)), new Symbol(SymbolKind.Class, node), otherwise, 64)),
+                new Call(4, CallKind.Direct, Expr.C(0, 64)) { Op = new(kind, null), Arguments = [new Use(klass, 64), new Use(argument, 64)], Results = [merged.Storage], Defines = [merged] }, new Return(8) { Value = new Use(merged, 64) }]));
+            if (guarded)
+            {
+                var pad = new Block(0x80) { IsLandingPad = true, Statements = [new Return(0x80)] };
+                function.Blocks.Add(pad);
+                MachineFunction.AttachHandler(function.Blocks[0], pad);
+                function.Renumber();
+            }
+            var state = new IdiomState(new IdiomRewriter(facts), function);
+            state.SplitMergedPaths();
+            check.Equal(0, SsaCheck.Verify(function, Dominators.Compute(function)).Count, "选择写成分支之后每个变量仍然先定义后使用");
+            // 分支两臂各走到哪个类的分配。
+            var found = new Dictionary<ulong, string>();
+            if (function.Blocks[0].Statements[^1] is not Branch branch) return found;
+            foreach (var (name, start) in new[] { (1UL, branch.Target), (0UL, branch.Fallthrough) })
+                for (var at = function.Blocks.Single(b => b.Start == start); at is not null; at = at.NormalSuccessors.FirstOrDefault())
+                    if (at.Statements.OfType<Call>().FirstOrDefault() is { Arguments: [var used, ..] }) { found[name] = $"{state.defs.Expand(used)}"; break; }
+            return found;
+        }
+        foreach (var kind in new[] { OpKind.NewObject, OpKind.NewArray })
+            check.True(Selected(kind, new Symbol(SymbolKind.Class, leaf)) is { Count: 2 } arms && arms[1] == $"{new Symbol(SymbolKind.Class, node)}" && arms[0] == $"{new Symbol(SymbolKind.Class, leaf)}", $"{kind}：按条件选类再分配，两臂各分配自己的类");
+        check.True(Selected(OpKind.NewObject, new Load(new Use(argument, 64), 64)).Count == 0, "反例：有一臂不知道是哪个类，不写成分支");
+        check.True(Selected(OpKind.NewObject, new Symbol(SymbolKind.Class, leaf), guarded: true).Count == 0, "反例：受保护的块里不写成分支");
     }
 
     /// <summary>引擎：同组的入边共用一份副本。</summary>

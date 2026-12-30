@@ -8,9 +8,13 @@ internal static class DirectPass
 {
     internal static Call? Direct(this IdiomState state, Block block, int index, Call call)
     {
+        var args = call.Arguments;
+        // Math.ModF 的实现体就是静态链接的 modf，内联的取整直接调用它：和动态导入的 modf 一样归一。Math 自己的方法里才可能是源码写的 ModF。
+        if (call is { Kind: CallKind.Direct, Target: Const implementation } && args.Length >= 2
+            && state.facts.InternalCallImplementationsAt(implementation.Value) is [{ Name: "ModF", Owner.FullName: "System.Math", Parameters.Count: 2 } modf] && state.subject?.Method.Owner != modf.Owner)
+            return call with { Op = new RuntimeOp(OpKind.Import, "modf"), Arguments = [args[0], args[1]], Sources = [.. call.Sources.Take(2)] };
         if (state.owner.HelperOf(call) is not { } helper)
             return null;
-        var args = call.Arguments;
         // 泛型虚方法：helper(vtable/接口槽的 method, m)，m 为封闭泛型方法；接口槽须匹配声明类型和槽号。
         if (args.Length >= 2 && state.defs.Expand(args[1]) is Symbol { Kind: SymbolKind.Method, Value: MethodRef generic } && generic.MethodArguments.Count > 0 && state.GenericVirtualSlot(state.defs.Expand(args[0]), generic) && call.Defines.FirstOrDefault() is { } resolved)
         {

@@ -14,14 +14,16 @@ internal static class MergedPaths
 {
     internal static bool SplitMergedPaths(this IdiomState state)
     {
+        var labels = new SplitLabels();
+        var branched = state.BranchOnClasses(labels);
         var fresh = true;
         var split = MergeSplitting.Run(state.function, () =>
         {
             if (!fresh) state.defs = new Defs(state.function, state.facts.RuntimeLayout);
             fresh = false;
             return new Search(state).Demands();
-        }, state.owner.calls, new SplitLabels());
-        if (split == 0) return false;
+        }, state.owner.calls, labels);
+        if (split == 0) return branched;
         // 副本里的查找与解析有了新的结果变量，按变量记下的结论重新来过。
         state.Names = null;
         state.strayLookups.Clear();
@@ -29,6 +31,37 @@ internal static class MergedPaths
             if (call is { Op: { Operand: { } operand } op, Defines: [{ } result, ..] })
                 if (op.Kind == OpKind.InterfaceInvokeData) state.interfaceData[result] = operand;
                 else if (op.Kind == OpKind.ResolveGenericVirtual) state.genericVirtual[result] = (MethodRef)operand;
+        return true;
+    }
+
+    /// <summary>分配对象或数组，分配的是哪个类还说不清。</summary>
+    private static bool Allocates(Call call) => call is { Op: { Kind: OpKind.NewObject or OpKind.NewArray, Operand: null }, Arguments: [Use, ..] };
+
+    /// <summary>
+    /// 按条件选一个类再拿它分配（csel）：和几条路径各带一个类来合流一样。把选择写成分支，之后照合流拆开。受保护的块里不写：处理块要按整块看。
+    /// </summary>
+    private static bool BranchOnClasses(this IdiomState state, SplitLabels labels)
+    {
+        var function = state.function;
+        var statements = function.Blocks.SelectMany(b => b.Statements).ToArray();
+        var phis = statements.OfType<Phi>().ToDictionary(p => p.Target);
+        var (wanted, pending) = (new HashSet<Variable>(), new Stack<Variable>(statements.OfType<Call>().Where(Allocates).Select(c => ((Use)c.Arguments[0]).Variable)));
+        while (pending.TryPop(out var variable))
+            if (wanted.Add(variable))
+                foreach (var source in phis.TryGetValue(variable, out var phi) ? phi.Sources : state.defs.Raw(variable) is Use copied ? [copied.Variable] : []) pending.Push(source);
+        var changed = false;
+        for (var i = 0; i < function.Blocks.Count; i++)
+        {
+            var block = function.Blocks[i];
+            var at = block.Handler is not null ? -1 : block.Statements.FindIndex(s =>
+                s is Define { Value: Select { True: Symbol { Kind: SymbolKind.Class }, False: Symbol { Kind: SymbolKind.Class } } } chosen && wanted.Contains(chosen.Target));
+            if (at < 0) continue;
+            MergeSplitting.BranchOnSelect(function, block, at, labels, state.Fresh);
+            changed = true;
+        }
+        if (!changed) return false;
+        function.Renumber();
+        state.defs = new Defs(function, state.facts.RuntimeLayout);
         return true;
     }
 
@@ -51,7 +84,7 @@ internal static class MergedPaths
             data = calls.Where(c => c.Call.Op?.Kind == OpKind.InterfaceInvokeData).SelectMany(c => c.Call.Defines).OfType<Variable>().ToHashSet();
         }
 
-        public IEnumerable<MergeSplitting.Demand> Demands() => joins.Count == 0 ? [] : Lookups().Concat(Hits()).Concat(Invokes()).Concat(Constructions());
+        public IEnumerable<MergeSplitting.Demand> Demands() => joins.Count == 0 ? [] : Lookups().Concat(Hits()).Concat(Resolutions()).Concat(Invokes()).Concat(Constructions());
 
         private Expr Full(Variable variable) => state.defs.Full(new Use(variable, variable.Width));
         private Load? Read(Expr value) => state.defs.Expand(value) is Load { Width: 64 } load ? load : null;
@@ -122,6 +155,18 @@ internal static class MergedPaths
             return $"{constant}+{string.Join('+', parts.Order(StringComparer.Ordinal))}";
         }
 
+        /// <summary>几次泛型虚调用共用解析和调用：解析的是哪个方法实例、接口槽来自哪一次查找由合流选出，分开之后各条路径各解析各的。</summary>
+        private IEnumerable<MergeSplitting.Demand> Resolutions()
+        {
+            static bool Generic(Expr value) => value is Symbol { Kind: SymbolKind.Method, Value: MethodRef { MethodArguments.Count: > 0 } };
+            foreach (var (block, call) in calls)
+            {
+                if (call is not { Op: null, Arguments: [var slot, var method, ..] } || !(Generic(method) || method is Use use && Every(use.Variable, v => Generic(Full(v)))) || state.owner.HelperOf(call) is null) continue;
+                var looked = Read(slot) is { } entry && SplitPass.Split(entry.Address).Item1 is Use found && Every(found.Variable, data.Contains) ? found : null;
+                foreach (var demand in Separate(new Expr?[] { method, looked }.OfType<Use>().SelectMany(Joins), block, call, v => data.Contains(v) ? v : Full(v))) yield return demand;
+            }
+        }
+
         /// <summary>
         /// 没有定下方法的间接调用，目标由合流选出：各路径是接口查找的结果、虚表项或委托的 invoke_impl，或者先合流了查找的结果或类，再从同一个位置读目标。
         /// </summary>
@@ -166,7 +211,7 @@ internal static class MergedPaths
         {
             // 先合流了类、再分配的，从分配那里分开。
             foreach (var (block, call) in calls)
-                if (call is { Op: { Kind: OpKind.NewObject, Operand: null }, Arguments: [Use klass, ..] } && Every(klass.Variable, v => Full(v) is Symbol { Kind: SymbolKind.Class }))
+                if (Allocates(call) && call.Arguments[0] is Use klass && Every(klass.Variable, v => Full(v) is Symbol { Kind: SymbolKind.Class }))
                     foreach (var demand in Separate(Joins(klass), block, call, Full)) yield return demand;
             var made = calls.Where(c => c.Call.Op?.Kind == OpKind.NewObject).Select(c => c.Call.Defines.FirstOrDefault()).OfType<Variable>().ToHashSet();
             // 合流之前已经交给别的调用的，构造完了。
