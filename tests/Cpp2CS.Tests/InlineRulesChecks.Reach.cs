@@ -16,6 +16,7 @@ internal static partial class InlineRulesChecks
         Reach_ThrownElsewhere(check);
         Reach_FlagFoldedAway(check);
         Reach_FirstElement(check);
+        Reach_RestAfterFirst(check);
         Reach_ForwardedToOwnField(check);
     }
 
@@ -191,6 +192,45 @@ internal static partial class InlineRulesChecks
         check.Equal(0UL, Index(terms.Compare(Cond.Ne, given, terms.Constant(0, 32))), "可达：第一个元素的下标检查写成长度非零");
         check.Equal(3UL, Index(terms.Compare(Cond.Uge, given, terms.Constant(4, 32))), "可达：下标是 3 时写成长度至少是 4");
         check.Equal(null, Index(terms.Compare(Cond.Eq, given, terms.Constant(4, 32))), "可达：长度等于某个数不是下标检查");
+    }
+
+    /// <summary>
+    /// range.First() = 5; Pass(range.From(1))：两处都从私有的起点算起。First() 能把两处读取一起盖住，From(1) 只盖住后一处，剩下的待证访问一样多。
+    /// 前一种之后，后面那一段是用 First() 返回的引用构造的，再没有模板对得上，所以要选后一种。
+    /// 引用本来就是别的调用返回的时，换与不换都有这一次，不能算进展。
+    /// </summary>
+    private static void Reach_RestAfterFirst(Assertions check)
+    {
+        foreach (var (name, shorter, borrowed) in new[] { ("写第一个元素，再取后面的一段", true, false), ("长度没有跟着减少，不是后面的一段", false, false), ("引用是别的调用返回的，不算进展", true, true) })
+        {
+            var f = new Lab();
+            var (item, reference) = (f.E.Types.Byte, new ByRefRef(f.E.Types.Byte));
+            var (range, fields) = f.Struct("Range", ("start", reference), ("count", f.E.Int32));
+            var type = Env.Ref(range);
+            var raw = f.E.AddMethod(range, ".ctor", MethodAttributes.Assembly | MethodAttributes.RTSpecialName, f.E.Void, ("start", reference), ("count", f.E.Int32));
+            var (first, from) = (f.Instance(range, "First", reference), f.Instance(range, "From", type, ("skip", f.E.Int32)));
+            var (pass, locate) = (f.Method(f.Pool, "Pass", f.E.Void, ("r", type)), f.Method(f.Pool, "Locate", reference));
+            var self = new ArgumentValue(-1, new ByRefRef(type), 64);
+            var rawBody = f.One(raw, new ManagedStore(1, f.Field(self, fields[0]), new ArgumentValue(0, reference, 64)), new ManagedStore(2, f.Field(self, fields[1]), f.Arg(1, f.E.Int32)), new ManagedReturn(3, null));
+            NewObjectValue Made(ManagedValue start, ManagedValue offset, ManagedValue count) => new(Env.Ref(raw), [new PointerOffsetValue(start, offset), count]) { Transparent = true, ProofBody = rawBody };
+            // 比 least 个还少时抛出。
+            ManagedCheck Fewer(ulong at, ManagedValue of, ManagedValue least) => new(at, f.Equal(f.Field(of, fields[1]), least, Cond.Ult), Env.Ref(f.E.NreCtor));
+            ManagedValue Count(ManagedValue of, BinOp op, ManagedValue by) => new BinaryValue(op, f.Field(of, fields[1]), by, f.E.Int32, 32);
+            var firstBody = f.One(first, Fewer(1, self, f.Int(1)), new ManagedReturn(2, f.Field(self, fields[0])));
+            var skip = f.Arg(0, f.E.Int32);
+            var fromBody = f.One(from, Fewer(1, self, skip), new ManagedReturn(2, Made(f.Field(self, fields[0]), new ConversionValue(ConvKind.SignExtend, skip, f.E.Types.Int64, 64), Count(self, BinOp.Sub, skip))));
+            var caller = f.Caller(f.E.Void, ("v", type));
+            var (v, held) = (f.Arg(0, type), f.Local(1, reference));
+            ManagedValue Start(ulong at) => borrowed ? held : f.Field(v, fields[0], at);
+            var result = f.Fold(caller, f.One(caller, [.. borrowed ? [f.Call(0xf, locate, held, null)] : Array.Empty<ManagedStatement>(), Fewer(0x10, v, f.Int(1)),
+                    new ManagedStore(0x11, new IndirectValue(Start(0x11), item, 8), new ConstantValue(5, item, 8)),
+                    f.Call(0x12, pass, null, null, Made(Start(0x12), new ConstantValue(1, f.E.Types.Int64, 64), shorter ? Count(v, BinOp.Add, f.Int(-1)) : f.Field(v, fields[1])) with { Pending = Denied(0x12) }),
+                    new ManagedReturn(0x13, null)]),
+                (raw, rawBody), (first, firstBody), (from, fromBody));
+            var whole = shorter && !borrowed;
+            var bare = result.Body.Blocks.SelectMany(b => b.Statements).SelectMany(ManagedValues.Of).SelectMany(ManagedValues.Walk).OfType<NewObjectValue>().Any(n => n.Constructor.Method == raw);
+            check.Equal((!borrowed, whole, !whole), (Lab.Found(result, first) is not null, Lab.Found(result, from) is not null, bare), $"可达：{name}（取第一个，取后面的，私有的构造还在）");
+        }
     }
 
     /// <summary>
