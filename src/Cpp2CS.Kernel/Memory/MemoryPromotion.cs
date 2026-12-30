@@ -761,12 +761,17 @@ internal sealed class MemoryPromotion
     private MemoryLayout KeepThrowObservedCells(MemoryLayout layout, ICallModel calls, Storage stackPointer)
     {
         var writers = new HashSet<(ulong Block, Storage Cell)>();
+        // 只写不读的调用：之前的内容没有交给它。处理块里没有这个单元的 φ 时，读到的就是调用写出的那个版本，而抛出时里面可能还是之前的。
+        var unread = new HashSet<(Block Handler, Cell Cell)>();
+        // 运行时操作不算：只写不读的是清零与复制，不抛出；引用交换又读又写，位置是局部时也不会是空引用。
         foreach (var block in function.Blocks.Where(b => b.Handler is not null))
-            foreach (var call in block.Statements.OfType<Call>())
-                foreach (var effect in Effects(call).Where(e => e.Size > 0 && (e.Access & MemoryAccess.Write) != 0
-                    && shapes(call).Signature?.Arguments.Any(a => a.Index == e.Value && a.Transfer == Transfer.Reference) == true))
+            foreach (var call in block.Statements.OfType<Call>().Where(c => !shapes(c).IsRuntime))
+                foreach (var effect in Effects(call).Where(e => e.Size > 0 && (e.Access & MemoryAccess.Write) != 0))
                     foreach (var cell in layout.Cells.Where(c => c.Promoted && c.Space == effect.Space && c.Start < effect.Offset + effect.Size && effect.Offset < c.End))
+                    {
                         writers.Add((block.Start, cell.Storage));
+                        if ((effect.Access & MemoryAccess.Read) == 0) unread.Add((block.Handler!, cell));
+                    }
         if (writers.Count == 0) return layout;
         var live = LiveBytes(writers.Select(w => layout.Cells[w.Cell.Index]).Distinct().ToArray());
         var probe = function.Copy();
@@ -774,7 +779,7 @@ internal sealed class MemoryPromotion
         trial.Partition();
         trial.Rewrite(layout);
         SsaBuilder.Build(probe, Dominators.Compute(probe), s => s.Bank == Bank.Local, calls, stackPointer);
-        var observed = new HashSet<int>();
+        var observed = unread.Where(u => live[u.Handler.Start].Any(b => b.Cell == u.Cell.Id) && !probe.Blocks[u.Handler.Index].Statements.OfType<Phi>().Any(p => p.Target.Storage == u.Cell.Storage)).Select(u => u.Cell.Id).ToHashSet();
         foreach (var landing in probe.Blocks.Where(b => b.IsLandingPad))
             foreach (var phi in landing.Statements.OfType<Phi>().Where(p => p.Target.Storage.Bank == Bank.Local))
                 for (var i = 0; i < phi.Sources.Length; i++)

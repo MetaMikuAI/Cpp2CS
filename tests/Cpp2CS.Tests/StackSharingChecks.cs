@@ -21,7 +21,7 @@ internal static class StackSharingChecks
         Observers(check);
     }
 
-    /// <summary>写入有没有人看：经交出去的地址看到的也要算。</summary>
+    /// <summary>写入有没有人看：经处理块、经交出去的地址看到的都要算。</summary>
     private static void Observers(Assertions check)
     {
         var fixture = RuleCheckModel.Build(false);
@@ -39,6 +39,27 @@ internal static class StackSharingChecks
             return function;
         }
         Call Calling(ulong at, params (Storage Source, Expr Value)[] arguments) => new(at, CallKind.Direct, Expr.C(0x1000, 64)) { Sources = [.. arguments.Select(a => a.Source)], Arguments = [.. arguments.Select(a => a.Value)] };
+        Stmt Shown(ulong at) => new Store(at, Input(2), new Load(place, 64));
+
+        // try { F(out x); } catch { 用 x; }：被调方赋值之前就抛出时，x 还是原来的内容。
+        bool Kept(MemoryAccess access, bool buffer = false, bool joined = false, bool shown = true)
+        {
+            var signature = buffer ? new MachineSignature([], new(MachineSignature.ReturnIndex, fixture.Types.Int64, Transfer.ResultBuffer, [new(pointer, 64, 0)], 8, access), null, 0) : new([Lent(access, 8)], null, null, 0);
+            Block body = new(0) { End = 0x40, Statements = [new Store(0, place, Input(1)), Calling(8, (pointer, place))] }, leave = new(0x40) { End = 0x80, Statements = [new Return(0x44)] },
+                pad = new(0x80) { End = 0xc0, IsLandingPad = true, Statements = [.. shown ? new[] { Shown(0x84) } : [], new Return(0x88)] }, again = new(0xc0) { End = 0x100, Statements = [new Store(0xc0, place, Input(3)), Calling(0xc8)] };
+            MachineFunction.AddEdge(body, joined ? again : leave);
+            MachineFunction.AttachHandler(body, pad);
+            if (joined)
+            {
+                MachineFunction.AddEdge(again, leave);
+                MachineFunction.AttachHandler(again, pad);
+            }
+            Promoted(c => c.Arguments.Length == 0 ? new([], null, null, 0) : signature, out var layout, joined ? [body, again, leave, pad] : [body, leave, pad]);
+            return layout!.Cells.Single(c => c.Start == -32) is { Promoted: false };
+        }
+        check.True(Kept(MemoryAccess.Write) && Kept(MemoryAccess.Write, joined: true), "out 实参：抛出时里面可能还是调用之前的内容，处理块读得到，留在内存里");
+        check.True(Kept(MemoryAccess.Write, buffer: true) && Kept(MemoryAccess.Write, buffer: true, joined: true), "结果缓冲区一样");
+        check.True(!Kept(MemoryAccess.Write, shown: false) && !Kept(MemoryAccess.ReadWrite), "反例：处理块不读；又读又写的调用拿到了之前的内容，处理块读的就是那个局部");
 
         // 同一条语句里别的实参被转发，换掉的还是那次调用：它仍看得到交给它的局部。
         var forwarded = Promoted(c => new([Lent(MemoryAccess.ReadWrite, 8), new(1, fixture.Types.Int64, Transfer.Value, [new(second, 64, 0)], 8, MemoryAccess.None)], new(MachineSignature.ReturnIndex, new ByRefRef(fixture.Types.Int64), Transfer.Value, [new(result, 64, 0)], 8, MemoryAccess.None), null, 0), out _,
