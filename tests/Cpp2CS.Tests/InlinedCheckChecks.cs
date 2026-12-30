@@ -311,18 +311,21 @@ internal static class InlinedCheckChecks
         var f = new FoldedCallChecks.Fixture();
         var made = f.AddType("Tests.dll", "Comparer", TypeAttributes.Public);
         var compare = f.AddMethod(made, "Compare", MethodAttributes.Public | MethodAttributes.Virtual, f.Int32, 0x06000a01, default(MethodImplAttributes), 3, []);
+        var (number, optional) = (f.AddType("Tests.dll", "Number", TypeAttributes.Public, valueType: true), f.AddType("System.dll", "Nullable", TypeAttributes.Public, valueType: true, ns: "System"));
+        foreach (var (owner, token) in new[] { (number, 0x06000a03u), (optional, 0x06000a04u) }) f.AddMethod(owner, "ToString", MethodAttributes.Public | MethodAttributes.Virtual, f.Object, token, default(MethodImplAttributes), 3, []);
         var method = new MethodRef(f.AddMethod(f.AddType("Tests.dll", "Host", TypeAttributes.Public), "Caller", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000a02), [], []);
         var facts = f.BuildFacts([]);
         var layout = facts.RuntimeLayout;
         var taken = Add(V(1), layout.ClassVtable + 3 * layout.VirtualInvokeDataSize + layout.VirtualInvokeDataMethod);
-        bool Known(OpKind kind)
+        bool Known(OpKind kind, TypeDef? of = null)
         {
-            var type = new DefinitionRef(made, []);
+            var type = new DefinitionRef(of ?? made, []);
             var function = Graph((0, [Op(0, kind, type, new Symbol(SymbolKind.Class, type)) with { Results = [T(3).Storage], Defines = [T(3)] }, new Define(4, T(1), new Load(V(3), 64)), new Define(8, T(2), new Load(taken, 64)), new Return(12) { Value = V(2) }]));
             var values = ValueModel.Build(function, new MethodEnvironment(method, facts.Abi.Machine(method, out _)!, new CallShapes(facts, facts.Abi, (_, _) => false)));
-            return values.Of(T(2)) is EntitySym { Symbol: { Kind: SymbolKind.Method, Value: MethodRef found } } && found.Method == compare;
+            return values.Of(T(2)) is EntitySym { Symbol: { Kind: SymbolKind.Method, Value: MethodRef found } } && found.Method == (of ?? made).Methods[0];
         }
-        check.True(Known(OpKind.NewObject) && Known(OpKind.Box), "刚分配或装箱的对象：虚表槽上的方法是确定的");
+        check.True(Known(OpKind.NewObject) && Known(OpKind.Box, number), "刚分配或装箱的对象：虚表槽上的方法是确定的");
         check.True(!Known(OpKind.IsInst), "反例：转换得到的对象可以是派生类，槽上是哪个方法不知道");
+        check.True(!Known(OpKind.Box, optional) && !Known(OpKind.Box), "反例：Nullable<T> 装箱得到的是装着 T 的箱子，槽上是 T 的方法；引用类型装箱就是原来那个对象");
     }
 }

@@ -119,8 +119,9 @@ internal sealed class MethodEnvironment(MethodRef method, MachineSignature signa
         {
             EntitySym e => (e, 0L),
             OpSym { Op.Kind: OperatorKind.Binary, Args: [EntitySym e, ConstSym c] } add when add.Op.Binary == BinOp.Add => (e, c.Signed),
-            // 刚分配或刚装箱的对象，类就是分配时的那个，虚表槽上是哪个方法也就定了。
-            OpSym { Op.Kind: OperatorKind.Binary, Args: [ReadSym { Width: 64, Address: ResultSym { Index: 0, Site.Op: { Kind: OpKind.NewObject or OpKind.Box, Operand: TypeRef made } } }, ConstSym c] } add when add.Op.Binary == BinOp.Add =>
+            // 刚分配或刚装箱的对象，类就是分配时的那个，虚表槽上是哪个方法也就定了。Nullable<T> 装箱得到的是装着 T 的箱子，不算。
+            OpSym { Op.Kind: OperatorKind.Binary, Args: [ReadSym { Width: 64, Address: ResultSym { Index: 0, Site.Op: { Kind: OpKind.NewObject or OpKind.Box, Operand: TypeRef made } fresh } }, ConstSym c] } add
+                when add.Op.Binary == BinOp.Add && (fresh.Kind == OpKind.NewObject || ManagedTypes.BoxesToObject(made)) =>
                 ((EntitySym)syms.Entity(new Symbol(SymbolKind.Class, made)), c.Signed),
             _ => (null, 0L),
         };
