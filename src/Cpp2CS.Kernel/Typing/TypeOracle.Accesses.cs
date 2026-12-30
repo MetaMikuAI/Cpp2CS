@@ -47,6 +47,7 @@ public sealed partial class TypeOracle
             var crossedReads = new List<ReadSym>();
             var moved = new List<ReadSym>();
             StoreGroup? found = null;
+            bool? untyped = null;
             static bool Constant(Sym value) => value is ConstSym || value is ConcatSym concat && concat.Parts.All(Constant);
             // 成员是语句次序上的前缀；取能铺满结构体位置的最长前缀。
             for (var j = i; j < statements.Count; j++)
@@ -76,11 +77,14 @@ public sealed partial class TypeOracle
                 if (members.Count < 2) continue;
                 var start = members.Min(m => m.Offset);
                 var width = (int)(members.Max(m => m.Offset + m.Value.Width / 8) - start) * 8;
-                if (Covering(members, start, width) is not { } pieces) continue;
                 var first = members.First(m => m.Offset == start);
+                // 先看位置再拼值：连着写几百个字段时，绝大多数前缀不是哪个结构体的大小，逐个拼值是立方级的。没有位置时，只有无类型指针还能由值的类型定位。
+                var placed = Locate(first.Address, width);
+                if (placed is null ? !(untyped ??= RegionOf(origin.Root) is { Kind: LocationKind.Reference } region && ManagedTypes.IsVoid(region.Element))
+                    : types.Kind(placed.Type) != TypeKind.Struct || types.Size(placed.Type) * 8 != width) continue;
+                if (Covering(members, start, width) is not { } pieces) continue;
                 var value = values.Syms.Concat(pieces);
-                if ((Locate(first.Address, width) ?? (TypeOf(value) is { } valueType && types.Size(valueType) * 8 == width ? PointerElement(first.Address, valueType) : null))
-                    is not { Type: { } type } location
+                if ((placed ?? (TypeOf(value) is { } valueType && types.Size(valueType) * 8 == width ? PointerElement(first.Address, valueType) : null)) is not { Type: { } type } location
                     || types.Kind(type) != TypeKind.Struct || types.Size(type) * 8 != width) continue;
                 if (crossedReads.Count > 0 && (location.Kind is not (LocationKind.Instance or LocationKind.Reference)
                     || crossedReads.Any(r => AccessAddress(r.Address).Offset < start + width / 8
