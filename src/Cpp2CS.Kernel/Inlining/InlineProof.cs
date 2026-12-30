@@ -262,7 +262,7 @@ internal sealed class InlineProof
             body = body with { Blocks = body.Blocks.Select(b => b with { Statements = b.Statements.Select(SealAncestor).ToArray() }).ToArray() };
         }
         body = Accesses(body);
-        body = DeadPendingReads(OverlaidReads(body));
+        body = Constrained(DeadPendingReads(OverlaidReads(body)));
         var pendings = Pending(body).Count();
         var leaving = constructed.Where(v => LeftWrites(body, v) > 0).ToHashSet();
         // 没有折回的调用与构造照原样写出，过不了访问检查；原因和字段访问一样要留下。
@@ -1069,6 +1069,17 @@ internal sealed class InlineProof
 
     private static bool SameMethod(MethodRef a, MethodRef b) =>
         a.Equals(b) || Joint.SharedCode(a, b) || Joint.SameSlot(a.Method, b.Method);
+
+    /// <summary>没有折回的直接调用里，值类型显式实现的接口方法写成受约束的接口调用（<see cref="ManagedInvocation.ThroughInterface"/>）；接口也引用不到时照旧。</summary>
+    private ManagedBody Constrained(ManagedBody body) => body with
+    {
+        Blocks = body.Blocks.Select(b => b with
+        {
+            Statements = b.Statements.Select(s => s is ManagedCall { Pending: not null } call && !OnTypeArgument(body.Method, call.Invocation) && call.Invocation.ThroughInterface() is { } through
+                && ManagedAccess.Method(types, caller.Method.Owner, through.Method, null) && ManagedAccess.Type(types, caller.Method.Owner, through.Constraint!)
+                ? call with { Invocation = through, Pending = null } : s).ToArray(),
+        }).ToArray(),
+    };
 
     /// <summary>证明未成立的待证调用与构造去掉待证标记，保留原调用并按普通权限检查写出。</summary>
     private static ManagedBody ClearCallAccess(ManagedBody body)

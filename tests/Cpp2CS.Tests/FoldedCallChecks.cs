@@ -1078,6 +1078,22 @@ internal static class FoldedCallChecks
         }
         check.True(Overloads(MethodAttributes.Public, 0x06000021) is { Tier: "证据定下", SurvivingCandidates: not null }, "可以访问的两个重载，形参更贴合的算证据定下");
         check.True(Overloads(MethodAttributes.Private, 0x06000023) is { Tier: "封顶", SurvivingCandidates: not null }, "反例：靠访问权限保底留下的一律封顶");
+
+        // 6) 值类型显式实现的接口方法是私有的，源码经接口调用：按接口方法看可访问。没有实现接口的私有方法照旧排除。
+        foreach (var implements in new[] { true, false })
+        {
+            var contract = f.AddType("A.dll", "ICursor" + implements, TypeAttributes.Public | TypeAttributes.Interface | TypeAttributes.Abstract);
+            f.AddMethod(contract, "Close", MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.Abstract, f.Void, 0x06000031, 0, 0, []);
+            var cursor = f.AddType("A.dll", "Cursor" + implements, TypeAttributes.Public, valueType: true);
+            var close = f.AddMethod(cursor, "ICursor.Close", MethodAttributes.Private | MethodAttributes.Virtual | MethodAttributes.Final, f.Void, 0x06000032);
+            cursor.VTable = [new MethodRef(close, [], [])];
+            if (implements) cursor.InterfaceOffsets = [(new DefinitionRef(contract, []), 0)];
+            var reference = new ByRefRef(new DefinitionRef(cursor, []));
+            var secret = f.AddMethod(baseType, "Secret" + implements, MethodAttributes.Private | MethodAttributes.Static, f.Void, 0x06000033, f.Param("c", reference));
+            var user = f.AddMethod(other, "Use" + implements, MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000034, f.Param("c", reference));
+            AnalyzeFolded(f, entry, [secret, close], user, [MakeCall(0x10, new Use(new Variable(Storage.Gpr(0), 0), 64)), new Return(0x14)], out var closed, out _);
+            check.Equal(implements, closed.Method?.Method == close && closed.Tier == "唯一", implements ? "显式实现的接口方法按接口方法看可访问" : "反例：没有实现接口的私有方法照旧不可访问");
+        }
     }
 
     private static void DispatchAndFallback(Assertions check)

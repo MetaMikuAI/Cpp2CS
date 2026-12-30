@@ -152,6 +152,24 @@ public sealed record ManagedInvocation(MethodRef Method, ManagedValue? Receiver,
         return null;
     }
 
+    /// <summary>
+    /// 值类型显式实现的接口方法是私有的，源码里只能经接口调用；编译器对值类型的变量固定生成受约束的接口调用（如 using 的 Dispose），
+    /// IL2CPP 去虚化成对实现方法的直接调用。这个类型自己实现了接口方法，受约束调用落到的就是它（ECMA-335 III.2.1），不装箱也不判空。
+    /// </summary>
+    public ManagedInvocation? ThroughInterface() => Virtual || Constraint is not null || Receiver?.Type is not ByRefRef || Implemented(Method) is not { } declared ? null
+        : this with { Method = declared, Virtual = true, Constraint = Method.DeclaringType };
+
+    /// <summary>值类型的方法按虚表实现的接口方法；没有时为 null。</summary>
+    public static MethodRef? Implemented(MethodRef method)
+    {
+        if (method is not { Method: { IsStatic: false, IsVirtual: true, Owner: { IsValueType: true } owner } own, DeclaringType: DefinitionRef self }) return null;
+        foreach (var (implemented, offset) in owner.InterfaceOffsets)
+            if (implemented.Substitute(self.Arguments, []) is DefinitionRef contract && contract.Definition.Methods.FirstOrDefault(m => !m.IsStatic && m.Slot >= 0
+                && offset + m.Slot < owner.VTable.Count && owner.VTable[offset + m.Slot]?.Method == own) is { } declared && declared.GenericParameters.Count == method.MethodArguments.Count)
+                return new MethodRef(declared, contract.Arguments, method.MethodArguments);
+        return null;
+    }
+
     private static TypeDef? Root(TypeDef type)
     {
         while (type.BaseType is DefinitionRef { Definition: var parent }) type = parent;

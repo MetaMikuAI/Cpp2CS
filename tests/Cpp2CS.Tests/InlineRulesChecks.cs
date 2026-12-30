@@ -46,6 +46,7 @@ internal static partial class InlineRulesChecks
         Lent(check);
         Crossed(check);
         Agrees(check);
+        Reach(check);
     }
 
     private sealed class EmptyLayouts : ITypeLayouts
