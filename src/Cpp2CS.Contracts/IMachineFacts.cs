@@ -21,6 +21,8 @@ public interface IFunctionFacts : ICallFacts
     /// <summary>提升与清理之后核对规范写法（诊断选项）。</summary>
     bool CheckForm { get; }
     HelperKind HelperKindAt(ulong address);
+    /// <summary>调用这个地址最后做的是哪个运行时操作：地址自己没有身份、只是转到另一个时，按转到的那个算。</summary>
+    HelperKind HelperReachedAt(ulong address) => HelperKindAt(address);
     /// <summary>共享字段写入模板的位宽（64 或 32）；按指针复制为 -1；不是模板为 0。</summary>
     int SharedFieldTemplateWidth(ulong address);
     /// <summary>内部调用实现地址（含纯跳转跳板入口）对应的 InternalCall 方法定义；不是内部调用入口时为空。</summary>

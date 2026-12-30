@@ -96,6 +96,7 @@ internal static class InternalCallAndHelperChecks
         RelocatedFieldFingerprintCases(check);
         DefaultClassCases(check);
         OutlinedInvokerInliningCases(check);
+        ExpandedBodyCases(check);
         SmallHelperExpansionCases(check);
         SplitArmInterfaceSlotZeroAndBridgeCases(check);
         TemplateExpansionCases(check);
@@ -757,6 +758,59 @@ internal static class InternalCallAndHelperChecks
             .Select(c => (c.Target as Const)?.Value ?? 0).ToHashSet();
         check.True(negLifted.Succeeded && negTargets.Contains(globalStub) && negTargets.Contains(unknownCallStub) && negTargets.Contains(registeredStub),
             "反例：含全局数据引用、未知直接调用或已注册入口时不误内联");
+    }
+
+    /// <summary>提升需要的事实只有签名与运行时函数的身份，另有跳到另一个函数的入口按转到的那个算。</summary>
+    private sealed class ExpansionFacts(ICodeMap code, IMachine machine, Dictionary<ulong, CallSignature> signatures, Dictionary<ulong, HelperKind> kinds, Dictionary<ulong, HelperKind> reached) : IFunctionFacts
+    {
+        public ICodeMap Code => code;
+        public IMachine Machine => machine;
+        public ImageDocument Image => code.Image;
+        public RuntimeStructLayout RuntimeLayout { get; } = RuntimeLayoutTable.Get(TargetAbi.Itanium);
+        public IExceptionContract Exceptions => machine.Exceptions;
+        public bool PromoteFrameSlots => false;
+        public bool CheckForm => false;
+        public CallSignature? ResolveSignature(ulong target) => signatures.GetValueOrDefault(target);
+        public HelperKind HelperKindAt(ulong address) => kinds.GetValueOrDefault(address);
+        public HelperKind HelperReachedAt(ulong address) => reached.GetValueOrDefault(address, HelperKindAt(address));
+        public int SharedFieldTemplateWidth(ulong address) => 0;
+        public MethodDef[] InternalCallImplementationsAt(ulong address) => [];
+        public bool IsInternalCallImplementation(ulong address) => false;
+    }
+
+    /// <summary>没有身份的函数能不能展开到调用处：闭包、codegen 内联成员函数的外提副本。</summary>
+    private static void ExpandedBodyCases(Assertions check)
+    {
+        const ulong caller = 0x1000, target = 0x2000, callee = 0x3000, wrapper = 0x4000, barrier = 0x5000, other = 0x6000;
+        var (x0, x1, x2) = (Storage.Gpr(0), Storage.Gpr(1), Storage.Gpr(2));
+        Call To(ulong address, CallKind kind = CallKind.Direct) => new(0, kind, Expr.C(address, 64));
+        // 调用者把栈上捕获区的地址交给它。每条语句占四个字节；size 是登记的函数大小，默认比小函数展开的上限大。返回调用者里剩下的直接调用。
+        ulong[] Remaining(Dictionary<ulong, Stmt[]> bodies, Dictionary<ulong, CallSignature> signatures, uint size = 0x80, HelperKind behind = HelperKind.WriteBarrier)
+        {
+            var program = new Dictionary<ulong, Stmt[]>();
+            foreach (var (start, body) in bodies.Append(new(caller, [new Assign(0, x0, new Binary(BinOp.Add, new Read(Arm64Machine.CreateConvention().StackPointer, 64), Expr.C(0x10, 64), 64)), To(target), new Return(0)])))
+                for (var i = 0; i < body.Length; i++)
+                    program[start + (ulong)i * 4] = [body[i] switch { Assign a => a with { Address = start + (ulong)i * 4 }, Call c => c with { Address = start + (ulong)i * 4 }, Store s => s with { Address = start + (ulong)i * 4 }, var r => new Return(start + (ulong)i * 4) }];
+            var functions = bodies.Select(b => new CodeFunction(b.Key, b.Key + (b.Key == target ? size : (ulong)b.Value.Length * 4), CodeRegion.Runtime, BoundaryEvidence.Reference)).Append(new(caller, caller + 12, CodeRegion.Managed, BoundaryEvidence.EhFrame)).ToArray();
+            var facts = new ExpansionFacts(new StubCodeMap(MinimalImage(), [], functions), new StubMachine(program), signatures, new() { [barrier] = HelperKind.WriteBarrier }, new() { [wrapper] = behind });
+            var lifted = new FunctionLifter(facts) { InlinesClosures = true }.Lift(caller, null, null, simplify: true, promoteFrameSlots: false);
+            check.True(lifted.Succeeded, $"展开用例提升成功（{string.Join("; ", lifted.Errors)}）");
+            return [.. lifted.Function.Blocks.SelectMany(b => b.Statements).OfType<Call>().Select(c => ((Const)c.Target).Value)];
+        }
+
+        // 闭包取出捕获的对象调用一个方法。机器码相同的几个方法共用那个地址，签名列着并集：第二个实参不一定真的读。
+        Dictionary<ulong, Stmt[]> Captured(params Stmt[] body) => new() { [target] = [new Assign(0, x0, new Load(new Read(x0, 64), 64)), To(callee), new Return(0)], [callee] = body };
+        var union = new Dictionary<ulong, CallSignature> { [callee] = new([new(x0, 64), new(x1, 64)], [x0], "合并的签名") };
+        var unread = Remaining(Captured(new Assign(0, x0, new Load(new Read(x0, 64), 64)), new Return(0)), union);
+        check.True(unread is [callee], $"被调方的机器码不读那个寄存器：函数只读捕获的内容，是闭包，展开（{string.Join(" ", unread.Select(t => $"{t:x}"))}）");
+        check.True(Remaining(Captured(new Assign(0, x0, new Load(new Read(x1, 64), 64)), new Return(0)), union) is [target], "反例：被调方真的读它，那就是这个函数的第二个实参，不是闭包");
+        check.True(Remaining(Captured(new Return(0)), union) is [callee], "被调方是空函数时一样：调用照旧留着，它可以是源码里对基类空方法的调用");
+
+        // 经包着一层的写屏障写字段。
+        Dictionary<ulong, Stmt[]> Setting(ulong through) => new() { [target] = [new Store(0, new Read(x0, 64), new Read(x1, 64)), To(through), new Return(0)], [wrapper] = [To(barrier, CallKind.Tail)], [other] = [new Assign(0, x2, new Load(new Read(x0, 64), 64)), To(other), new Return(0)] };
+        check.True(Remaining(Setting(wrapper), []) is [wrapper] or [barrier], "写字段之后转到写屏障的跳板：是内联成员函数的外提副本，展开");
+        check.True(Remaining(Setting(other), []) is [target], "反例：调用的是来历不明的函数，不展开");
+        check.True(Remaining(Setting(wrapper), [], size: 0x200) is [target], "反例：太大的函数不是外提的成员函数");
     }
 
     private static void SmallHelperExpansionCases(Assertions check)

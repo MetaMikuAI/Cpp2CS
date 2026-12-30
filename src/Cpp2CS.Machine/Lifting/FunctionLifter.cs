@@ -57,10 +57,11 @@ public sealed class FunctionLifter
     private readonly Dictionary<ulong, bool> outlined = [];
     private readonly HashSet<ulong> outlinedActive = [];
     private readonly Dictionary<ulong, bool> smallHelpers = [];
-    private const int OutlinedHelperBytes = 96;
+    private readonly Dictionary<ulong, bool> empty = [];
+    private readonly Dictionary<ulong, HashSet<Storage>?> nativeReads = [];
     private const int SmallHelperBytes = 96;
     private const int SmallHelperMaxDepth = 3;
-    private const int InvokerHelperBytes = 256;
+    private const int OutlinedHelperBytes = 256;
 
     /// <summary>
     /// 闭包函数：没有任何元数据或运行时依据的函数，入口只读第一个实参，而且只把它当作基址访问内存。
@@ -87,9 +88,9 @@ public sealed class FunctionLifter
     }
 
     /// <summary>
-    /// codegen 内联成员函数的外提副本：没有任何元数据或运行时依据，不引用元数据或全局数据（没有 ADRP），很小，
-    /// 其中的调用只有写屏障、实例检查和抛出。真正的托管方法即使未注册也要读元数据槽或调用其他方法，不符合这个形态。
-    /// 经 FieldInfo 写字段的模板由 L2 按字段地址展开，不在这里处理。
+    /// codegen 内联成员函数的外提副本：没有任何元数据或运行时依据，不引用元数据或全局数据，很小，
+    /// 其中的调用只有这类函数会用到的几种（<see cref="Member"/>）。真正的托管方法即使未注册也要读元数据槽或调用其他方法，不符合这个形态。
+    /// 架构前端已经认出的写字段模板由 L2 按字段地址展开，不在这里处理。
     /// </summary>
     private bool IsOutlinedHelper(ulong target)
     {
@@ -178,7 +179,7 @@ public sealed class FunctionLifter
         {
             if (facts.Code.RegionOf(target) is not (CodeRegion.Managed or CodeRegion.Runtime) || facts.IsInternalCallImplementation(target)
                 || facts.HelperKindAt(target) is not HelperKind.Unknown || knownCalls.Signature(target) is not null
-                || facts.Code.At(target) is not { Size: <= InvokerHelperBytes } range || range.Start != target
+                || facts.Code.At(target) is not { Size: <= OutlinedHelperBytes } range || range.Start != target
                 || facts.Exceptions.HasExceptions(range)
                 || facts.SharedFieldTemplateWidth(target) != 0) return false;
             if (Machine.HasGlobalDataReference(range.Start, range.End)) return false;
@@ -186,13 +187,19 @@ public sealed class FunctionLifter
             if (inner.Problems.Count > 0) return false;
             var called = inner.Blocks.SelectMany(b => b.Statements).OfType<Call>().ToArray();
             if (called.Length == 0) return false;
-            if (range.Size <= OutlinedHelperBytes && called.All(c => c.Target is Const callee && facts.HelperKindAt(callee.Value)
-                is HelperKind.WriteBarrier or HelperKind.IsInst or HelperKind.Throw or HelperKind.GetException or HelperKind.Raise))
+            if (called.All(c => c is { Kind: CallKind.Direct or CallKind.Tail, Target: Const callee } && Member(callee.Value)))
                 return true;
             return IsDispatchInvoker(target, inner, called);
         }
         finally { outlinedActive.Remove(target); }
     }
+
+    /// <summary>
+    /// codegen 头文件里的内联成员函数会调用的：写屏障、实例检查、抛出、经 FieldInfo 求字段地址（写字段的模板）、内存复制，
+    /// 空函数，或另一个这样的函数（包着写屏障的一层）。
+    /// </summary>
+    private bool Member(ulong callee) => facts.HelperReachedAt(callee) is HelperKind.WriteBarrier or HelperKind.IsInst or HelperKind.Throw or HelperKind.GetException or HelperKind.Raise or HelperKind.FieldAddress
+        || facts.Code.At(callee)?.Import is "memcpy" or "memmove" || IsEmpty(callee) || OutlinedHelperShape(callee);
 
     /// <summary>
     /// 语义识别未注册的虚方法/接口/泛型虚调用器桩（不依赖符号名）：
@@ -295,7 +302,7 @@ public sealed class FunctionLifter
                 var known = statement is Call { Target: Const callee } ? knownCalls.Signature(callee.Value) : null;
                 var operands = statement is not Call call ? ExprMap.Operands(statement).ToArray()
                     : known is null ? [call.Target]
-                    : [.. call.Arguments.Where((_, i) => i >= call.Sources.Length || call.Sources[i] != known.MethodInfo), call.Target];
+                    : [.. call.Arguments.Where((a, i) => i >= call.Sources.Length || call.Sources[i] != known.MethodInfo && !(Input(a) is { } passed && others.Contains(passed) && Unread(((Const)call.Target).Value, call.Sources[i]))), call.Target];
                 if (statement is Store store && IsBase(store.Target)) bases++;
                 foreach (var node in operands.SelectMany(ExprMap.Walk))
                 {
@@ -306,6 +313,18 @@ public sealed class FunctionLifter
                 }
             }
         return inputs > 0 && inputs == bases;
+    }
+
+    /// <summary>
+    /// 被调函数的机器码不读这个寄存器。机器码相同的方法共用一个地址时签名是各方法的并集，列着的寄存器实际不一定读：空方法一个也不读。
+    /// </summary>
+    private bool Unread(ulong target, Storage register)
+    {
+        if (nativeReads.TryGetValue(target, out var reads)) return reads is not null && !reads.Contains(register);
+        reads = NativeInputs.Reads(Lift(target, simplify: false), facts.RuntimeLayout);
+        // 判断闭包时又绕回了自己：这次的结果与从哪里开始问有关，不留着。
+        if (!closureCycle) nativeReads[target] = reads;
+        return reads is not null && !reads.Contains(register);
     }
 
     /// <summary>是否做帧槽提升（默认是）；环境变量 CPP2CS_FRAME_SLOTS=off 时关闭，用于对比与排查。</summary>
@@ -374,6 +393,13 @@ public sealed class FunctionLifter
     private ClosureInlining Inlining(Func<ulong, bool> isClosure, Func<ulong, bool> isOutlined) => new(cfg, isClosure, isOutlined,
         Machine.Convention.IntegerArguments[0], Machine.Convention.StackPointer, Machine.Convention.FramePointer ?? Machine.Convention.StackPointer,
         calleeSaved, facts.Exceptions, Machine.Convention.ReturnAddressOnStack ? Machine.Convention.StackPointer.Width / 8 : 0);
+
+    /// <summary>函数只有一条返回。</summary>
+    private bool IsEmpty(ulong target)
+    {
+        if (empty.TryGetValue(target, out var known)) return known;
+        return empty[target] = facts.Code.At(target) is { Size: <= 16 } range && range.Start == target && cfg.Build(target) is { Problems.Count: 0, Blocks: [var only] } && only.Statements.All(s => s is Return or Nop) && only.Statements.Count > 0;
+    }
 
     /// <summary>常量地址上的读取若来自常量内存则替换为常量。返回是否有替换。</summary>
     private bool FoldConstantMemory(MachineFunction function)

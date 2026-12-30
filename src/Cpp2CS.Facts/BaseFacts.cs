@@ -34,6 +34,7 @@ public sealed record BaseFacts : IFunctionFacts
     bool IFunctionFacts.PromoteFrameSlots => Options.PromoteFrameSlots;
     bool IFunctionFacts.CheckForm => Options.Diagnostics.CheckForm;
     HelperKind IFunctionFacts.HelperKindAt(ulong address) => Helpers.At(address)?.Kind ?? HelperKind.Unknown;
+    HelperKind IFunctionFacts.HelperReachedAt(ulong address) => Helpers.InternalCall(address)?.Kind ?? HelperKind.Unknown;
     int IFunctionFacts.SharedFieldTemplateWidth(ulong address) => Patterns.SharedFieldTemplateWidth(address);
     public MethodDef[] InternalCallImplementationsAt(ulong address) => InternalCalls.At(address);
     public bool IsInternalCallImplementation(ulong address) => InternalCalls.Contains(address);

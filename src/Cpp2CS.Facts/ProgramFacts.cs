@@ -39,6 +39,7 @@ public sealed class ProgramFacts : IFunctionFacts
     bool IFunctionFacts.PromoteFrameSlots => Base.Options.PromoteFrameSlots;
     bool IFunctionFacts.CheckForm => Base.Options.Diagnostics.CheckForm;
     HelperKind IFunctionFacts.HelperKindAt(ulong address) => Base.Helpers.At(address)?.Kind ?? HelperKind.Unknown;
+    HelperKind IFunctionFacts.HelperReachedAt(ulong address) => Base.Helpers.InternalCall(address)?.Kind ?? HelperKind.Unknown;
     int IFunctionFacts.SharedFieldTemplateWidth(ulong address) => Base.Patterns.SharedFieldTemplateWidth(address);
     public MethodDef[] InternalCallImplementationsAt(ulong address) => Base.InternalCalls.At(address);
     public bool IsInternalCallImplementation(ulong address) => Base.InternalCalls.Contains(address);
