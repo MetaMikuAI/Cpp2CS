@@ -49,9 +49,12 @@ internal sealed class WorldIndex
             addresses.TryAdd(method, address);
         }
         foreach (var method in facts.Model.Methods.Where(m => m.Address != 0)) Add(method.Address, new MethodRef(method, [], []));
-        foreach (var entry in facts.Registrations.Entries)
-            if (entry.Method is { } method && entry.Address != 0) Add(entry.Address, method);
+        foreach (var entry in BodiesFirst(facts.Registrations.Entries)) Add(entry.Address, entry.Method!);
     }
+
+    /// <summary>登记着方法的入口，本体在前：反向包装和调整桩也登记着同一个方法，但不是它的方法体，有本体时方法的入口取本体。</summary>
+    internal static IEnumerable<CodeEntry> BodiesFirst(IEnumerable<CodeEntry> entries) =>
+        entries.Where(e => e.Method is not null && e.Address != 0).OrderBy(e => e.Kind is not (EntryKind.Method or EntryKind.GenericMethod));
 
     private readonly Dictionary<TypeDef, TypeLayout?> layouts = new();
 

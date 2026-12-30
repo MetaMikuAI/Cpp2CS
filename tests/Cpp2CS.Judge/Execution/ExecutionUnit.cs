@@ -336,6 +336,9 @@ internal static class ExecutionUnit
     private static void CheckMethodRgctx(WorldIndex index, Assertions checks)
     {
         var registrations = index.Facts.Registrations;
+        var body = registrations.Entries.First(e => e.Kind == EntryKind.GenericMethod && e is { Method: not null, Address: > 16 });
+        CodeEntry[] shared = [body with { Address = body.Address - 16, Kind = EntryKind.ReversePInvoke }, body with { Address = body.Address - 8, Kind = EntryKind.GenericAdjustorThunk }, body];
+        checks.Equal(body.Address, WorldIndex.BodiesFirst(shared).First().Address, "方法的入口取本体，不取反向包装与调整桩");
         var sample = (from entry in registrations.Entries
                       let m = entry.Method
                       where m is { IsClosed: true, MethodArguments.Count: > 0 }
