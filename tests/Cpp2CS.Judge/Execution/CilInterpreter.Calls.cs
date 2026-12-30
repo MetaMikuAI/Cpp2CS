@@ -82,7 +82,9 @@ internal sealed partial class CilInterpreter
     {
         var code = instruction.OpCode.Code;
         var newobjConstructor = code == Code.Newobj && target.Method is { Name: ".ctor", IsStatic: false } && !IsStringConstructor(target);
-        var eligible = (code == Code.Call || code == Code.Callvirt && !target.Method.IsOverridable || newobjConstructor)
+        // newobj 字符串生成的是对 String.CreateString 的调用，它和别的调用一样可以进入。
+        var created = code == Code.Newobj && target.Method is { Name: "CreateString", IsStatic: false } && target.Method.Owner == Types.String.Definition;
+        var eligible = (code == Code.Call || code == Code.Callvirt && !target.Method.IsOverridable || newobjConstructor || created)
             && callee.Method == target.Method && !IsTested(callee) && !active.Contains(callee.Method);
         var body = eligible ? Published(instruction, callee) : null;
         if (body is not null && active.Count >= MaxDepth)
@@ -126,7 +128,11 @@ internal sealed partial class CilInterpreter
                     || instruction.Operand is not MethodReference called) continue;
                 var method = context.Method(called);
                 if (instruction.Previous is { OpCode.Code: Code.Constrained, Operand: TypeReference constrained } && method.Method.IsVirtual && context.Type(constrained) is DefinitionRef { Definition.IsValueType: true } direct) method = Slot(direct, method);
-                if (instruction.OpCode.Code == Code.Newobj && IsStringConstructor(method)) continue;
+                if (instruction.OpCode.Code == Code.Newobj && IsStringConstructor(method))
+                {
+                    if (StringCreateString(method) is not { } create) continue;
+                    method = create;
+                }
                 if (Published(instruction, method) is { } body) pending.Enqueue((body, method, next.Depth + 1));
             }
         }

@@ -46,6 +46,7 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         UnreadReference();
         UnreadReceiver();
         DelegateOutputs();
+        StringConstruction();
         ConstrainedDispatch();
         HandleReceiver();
         InjectedCall();
@@ -1061,6 +1062,43 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         finally { Declare(taken); }
         // 模型是只读的，只在这里改一下形参的声明，用完放回去。
         void Declare(ParameterDef second) => typeof(MethodDef).GetProperty(nameof(MethodDef.Parameters))!.SetValue(invoke, new[] { sender, second });
+    }
+
+    /// <summary>newobj 字符串是对 CreateString 的调用：原生把它展开时，首差落在这里，同样进入它的方法体从头比较；没有发布的方法体时不进入。</summary>
+    private void StringConstruction()
+    {
+        bool Arrays(MethodDef m) => m.Parameters is [{ Type: ArrayRef }, _, _];
+        if (Find("System.String", "CreateString", Arrays) is not { } create || Find("System.String", "Ctor", Arrays) is not { } inner
+            || Types.String.Definition.Methods.FirstOrDefault(m => m.Name == ".ctor" && Arrays(m)) is not { } constructor) return;
+        var vehicle = Types.CorlibMethod("System.String", "get_Length")!;
+        (bool Entered, string First) Built(bool published)
+        {
+            var body = new UnitBody(vehicle, (b, il) =>
+            {
+                il.Emit(OpCodes.Ldnull);
+                il.Emit(OpCodes.Ldc_I4_1);
+                il.Emit(OpCodes.Ldc_I4_2);
+                il.Emit(OpCodes.Newobj, b.Method(new(constructor, [], [])));
+                il.Emit(OpCodes.Pop);
+                il.Emit(OpCodes.Ldc_I4_0);
+                il.Emit(OpCodes.Ret);
+                if (!published) return;
+                var forward = b.Publish(b.Method(create));
+                forward.Emit(OpCodes.Ldarg_1);
+                forward.Emit(OpCodes.Ldarg_2);
+                forward.Emit(OpCodes.Ldarg_3);
+                forward.Emit(OpCodes.Call, b.Method(inner));
+                forward.Emit(OpCodes.Ret);
+            });
+            var interpreter = new CilInterpreter(body.Model(), index);
+            CilSide Run() { var world = new World(index, 0, new Hints([], []), null); return interpreter.Run(world, body.Definition, vehicle, [StackValue.O(world.String("abc"))]); }
+            var entered = interpreter.Retry(Run(), null!, 0, out _);
+            return (entered, Run().Events[0].Text);
+        }
+        string At(MethodRef method) => $"call 0x{index.CodeAddress(method):x}(";
+        check(Built(published: true) is (true, var walked) && walked.StartsWith(At(inner), StringComparison.Ordinal), "有方法体：进入以后看到的是里面的调用");
+        check(Built(published: false) is (false, var kept) && kept.StartsWith(At(create), StringComparison.Ordinal), "反例：没有发布的方法体，仍是对它的调用");
+        void check(bool condition, string message) => checks.True(condition, $"newobj 字符串：{message}");
     }
 
     /// <summary>约束到引用类型的虚调用，对象是装箱的值：按运行时类型分派，不触发它的类初始化。约束到这个值类型时是直接调用，照规则触发。</summary>
