@@ -42,6 +42,7 @@ internal static class RuntimeCalleeChecks
         }
 
         public Listing Through(Expr target) => Add((at, _) => new Call(at, CallKind.Indirect, target));
+        public Listing Unknown() => Add((at, _) => new Opaque(at, "unknown"));
 
         public (Dictionary<ulong, Stmt[]> Program, ulong End) At(ulong start) =>
             (lines.Select((line, i) => (At: start + 4 * (ulong)i, line)).ToDictionary(l => l.At, l => new[] { l.line(l.At, name => start + 4 * (ulong)labels[name]) }), start + 4 * (ulong)lines.Count);
@@ -393,6 +394,15 @@ internal static class RuntimeCalleeChecks
         bool Reads(Listing code) => new Cpp2CS.Kernel.Callees.NativeCalleeFacts(new ProgramFacts(Create(t, code).Facts), false).ReadsStack(Copy, slot);
         check.True(Reads(new Listing().Let(Scratch, Incoming(0)).Back()) && Reads(new Listing().Put(Expr.C(Global, 64), Incoming(0)).Back()), $"{t.Name}：栈实参读出来返回或写到别处，都是读过");
         check.True(!Reads(new Listing().Let(Scratch, Incoming(8)).Back()) && !Reads(new Listing().Back()), $"反例：{t.Name}：读的是下一个槽、什么都没读");
+        // 不认识的指令读了什么看不出来；外提的处理体是另外的函数，经父函数的帧读它的实参，父函数自己可以一次也不读。
+        check.True(Reads(new Listing().Unknown().Back()), $"{t.Name}：函数里有不认识的指令，一律按读过");
+        bool Handled(int extra)
+        {
+            var world = Create(t, new Listing().Invoke(Prepare).Back());
+            return new NativeCalleeFacts(new ProgramFacts(world.Facts with { Machine = new Machine(world.Program, t.Convention) { Exceptions = new OutlinedHandler([new Store(0x7ffff000, Expr.C(Global, 64), Incoming(extra)), new Return(0x7ffff004)]) } }), false).ReadsStack(Copy, slot);
+        }
+        check.True(Handled(0), $"{t.Name}：只有外提的处理体读栈实参，也是读过");
+        check.True(!Handled(8), $"反例：{t.Name}：处理体读的是下一个槽");
 
         // 登记过的托管小方法也会在别的翻译单元里展开：哪一边展开都认得，凭两边都调用的、大得不会展开的那个方法找到彼此；它的内容不同、太大或有异常区时不认。
         World Helped(bool copied, Shape shape, Func<CodeFunction, CodeFunction>? change = null)
@@ -641,7 +651,7 @@ internal static class RuntimeCalleeChecks
         public Architecture Architecture => convention.ReturnLink is null ? Architecture.X64 : Architecture.Arm64;
         public ImageDocument Image { get; } = MinimalImage();
         public CallingConvention Convention => convention;
-        public IExceptionContract Exceptions { get; } = new StandardExceptionContract(new ExceptionEntryAbi(Scratch, null));
+        public IExceptionContract Exceptions { get; init; } = new StandardExceptionContract(new ExceptionEntryAbi(Scratch, null));
         public IStackGuardContract StackGuard => NullStackGuardContract.Instance;
         public bool HasGlobalDataReference(ulong start, ulong end) => false;
         public int Lift(ulong address, List<Stmt> output)
@@ -649,6 +659,21 @@ internal static class RuntimeCalleeChecks
             if (!program.TryGetValue(address, out var statements)) return 0;
             output.AddRange(statements);
             return 4;
+        }
+    }
+
+    /// <summary>处理体编译成了另外的函数，展开时接回父函数的图里。</summary>
+    private sealed class OutlinedHandler(Stmt[] body) : IExceptionContract, IExceptionCfgExpander
+    {
+        public ExceptionEntryAbi EntryAbi { get; } = new(Scratch, null);
+        public long SelectorFilterAt(CodeFunction function, ulong landingPad) => 0;
+        public IReadOnlyList<(ulong Handler, ulong[] Continuations)>? Catches(CodeFunction function) => [];
+        public void ExpandExceptions(MachineFunction function, CfgBuilder cfg, IFunctionFacts facts, ICallModel calls)
+        {
+            var pad = new Block(body[0].Address) { End = body[^1].Address + 4, IsLandingPad = true, Statements = [.. body] };
+            function.Blocks.Add(pad);
+            MachineFunction.AttachHandler(function.EntryBlock, pad);
+            function.Renumber();
         }
     }
 

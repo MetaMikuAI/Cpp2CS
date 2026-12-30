@@ -11,6 +11,8 @@ internal sealed class NativeCalleeFacts(ProgramFacts facts, bool recoverUnusedIn
 {
     private readonly IManagedAbi abi = facts.Abi;
     private readonly Cpp2CS.Machine.Lifting.FunctionLifter inputLifter = new(facts);
+    /// <summary>把外提的闭包与处理体展开回来的提升器：看函数连同它们一共读了什么。</summary>
+    private readonly Cpp2CS.Machine.Lifting.FunctionLifter wholeLifter = new(facts) { InlinesClosures = true };
     internal readonly Dictionary<ulong, HashSet<Storage>?> nativeInputs = new();
     private readonly Dictionary<ulong, HashSet<Storage>?> cyclicInputs = new();
     private Dictionary<ulong, HashSet<Storage>?>? evaluationInputs;
@@ -59,7 +61,7 @@ internal sealed class NativeCalleeFacts(ProgramFacts facts, bool recoverUnusedIn
     /// </summary>
     internal bool ReadsStack(ulong entry, Storage slot)
     {
-        if (!stackReads.TryGetValue(entry, out var reads)) stackReads[entry] = reads = Cpp2CS.Machine.Lifting.NativeInputs.StackReads(inputLifter, entry, abi.DataLayout);
+        if (!stackReads.TryGetValue(entry, out var reads)) stackReads[entry] = reads = Cpp2CS.Machine.Lifting.NativeInputs.StackReads(wholeLifter, entry, abi.DataLayout);
         var at = abi.Convention.IncomingStackArgumentOffset(abi.DataLayout) + (long)slot.Index;
         return reads.Any(r => r.Start < at + 8 && at < r.End);
     }

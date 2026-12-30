@@ -46,14 +46,17 @@ internal static class NativeInputs
         return true;
     }
 
-    /// <summary>入口处的机器码读了栈实参区的哪些字节，偏移从入口的栈指针算起。提升不成时一律按读过。</summary>
+    /// <summary>
+    /// 入口处的机器码读了栈实参区的哪些字节，偏移从入口的栈指针算起。提升不成时一律按读过。
+    /// lifter 须把外提的处理体展开回来：Windows 的 catch 与 cleanup 是另外的函数，经建立者的帧直接读父函数的栈实参，父函数自己可以一次也不读。
+    /// </summary>
     public static IReadOnlyList<(long Start, long End)> StackReads(FunctionLifter lifter, ulong entry, TargetDataLayout layout)
     {
         var convention = lifter.Machine.Convention;
         // 读出来只为返回的也是读：出口处的结果寄存器都算用到，不然那次读取会当成没用的删掉。
         var returned = new Intrinsic("return", [.. convention.IntegerResults.Concat(convention.FloatResults).Select(r => (Expr)new Read(r, r.Width))], 64);
         // 归位区不是实参，从第一个栈实参槽算起。
-        return lifter.Lift(entry, returned) is { Succeeded: true, Function: { Problems.Count: 0 } function }
+        return lifter.Lift(entry, returned, null, simplify: true, promoteFrameSlots: false) is { Succeeded: true, Function: { Problems.Count: 0 } function }
             ? StackReads(function, (long)convention.IncomingStackArgumentOffset(layout) + convention.ShadowSpaceSize) : [(0, long.MaxValue)];
     }
 
@@ -82,6 +85,8 @@ internal static class NativeInputs
         }
         foreach (var statement in function.Blocks.SelectMany(b => b.Statements))
         {
+            // 不认识的指令读了什么、去向不明的跳转之后读了什么，都看不见。
+            if (statement is Opaque or IndirectJump { Targets.Length: 0 }) return [(0, long.MaxValue)];
             foreach (var operand in ExprMap.Operands(statement))
                 if (statement is not Store { Target: FrameAddress target } || !ReferenceEquals(operand, target)) Visit(operand);
             // 目标未知的尾调用可能把全部实参转交出去；SP 已列在操作数里，加上归位区才到第一个实参。
