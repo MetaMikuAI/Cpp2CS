@@ -150,7 +150,7 @@ internal sealed partial class CilBodyWriter
                 if (i.Address.Type is ByRefRef actual && !actual.Element.Equals(i.Type)
                     && ReinterpretScalar(actual.Element) && ReinterpretScalar(i.Type)
                     && TryEmitBitRead(i.Address, actual.Element, i.Type)) break;
-                ValueFor(i.Address, new ByRefRef(i.Type)); il.Emit(OpCodes.Ldobj, TypeReference(i.Type)); break;
+                ValueFor(i.Address, new ByRefRef(i.Type), accessed: true); il.Emit(OpCodes.Ldobj, TypeReference(i.Type)); break;
             case ComposedValue c: Compose(c); break;
             case FieldValue f:
                 // 枚举的 value__ 是整个值的底层表示；以 ldobj 读取，避免 C# 泄漏不可访问的字段名。
@@ -177,7 +177,7 @@ internal sealed partial class CilBodyWriter
                     AccessorCall(structGetter);
                     break;
                 }
-                Value(f.Receiver is AddressValue address ? address.Target : f.Receiver);
+                FieldReceiver(f, f.Receiver is AddressValue address ? address.Target : f.Receiver);
                 if (f.Accessor is { } getter) AccessorCall(getter); else il.Emit(OpCodes.Ldfld, FieldReference(f.Field)); break;
             case StaticFieldValue f:
                 if (f.Accessor is { } staticGetter) AccessorCall(staticGetter); else il.Emit(OpCodes.Ldsfld, FieldReference(f.Field)); break;
@@ -213,6 +213,13 @@ internal sealed partial class CilBodyWriter
             case NegatedValue n: Value(n.Operand); Invert(); break;
             default: throw new NotSupportedException(value.ToString());
         }
+    }
+
+    /// <summary>字段的接收者。T 约束到一个类时，那个类的字段从装箱的结果里取，和源码编译器写的一样：T 是引用，装箱还是它自己。</summary>
+    private void FieldReceiver(FieldValue field, ManagedValue receiver)
+    {
+        Value(receiver);
+        if (receiver.Type is GenericParameterRef parameter && ManagedTypes.IsReferenceType(field.Field.DeclaringType)) il.Emit(OpCodes.Box, TypeReference(parameter));
     }
 
     private void Binary(BinaryValue b)

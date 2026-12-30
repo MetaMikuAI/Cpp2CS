@@ -56,7 +56,7 @@ internal sealed partial class CilBodyWriter
             case FieldValue f:
                 // 大小随类型实参而变的结构体没有机器上的类别，照样要先取地址。
                 if (types.Kind(f.Receiver.Type) == TypeKind.Struct || f.Receiver.Type is DefinitionRef { Definition.IsValueType: true } open && SharedTypes.IsVariableSized(open)) Address(f.Receiver);
-                else Value(f.Receiver);
+                else FieldReceiver(f, f.Receiver);
                 il.Emit(OpCodes.Ldflda, FieldReference(f.Field));
                 break;
             case StaticFieldValue s: il.Emit(OpCodes.Ldsflda, FieldReference(s.Field)); break;

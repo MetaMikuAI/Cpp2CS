@@ -8,6 +8,8 @@ internal sealed partial class CilBodyWriter
     private void EmitDelegate(DelegateValue value)
     {
         Value(value.Target);
+        // 委托的目标是对象：T 约束到类时装箱还是它自己。
+        if (value.Target.Type is GenericParameterRef parameter && !value.Method.Method.IsStatic) BoxParameter(parameter, value.Method.DeclaringType);
         if (value.Binding == DelegateBinding.VirtualInstance)
         {
             il.Emit(OpCodes.Dup);

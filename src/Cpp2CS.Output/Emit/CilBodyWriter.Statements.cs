@@ -48,7 +48,7 @@ internal sealed partial class CilBodyWriter
             il.Emit(OpCodes.Stobj, TypeReference(actual.Element));
             return;
         }
-        ValueFor(target.Address, new ByRefRef(target.Type), copyReadonly: false);
+        ValueFor(target.Address, new ByRefRef(target.Type), copyReadonly: false, accessed: true);
         ValueFor(value, target.Type);
         il.Emit(OpCodes.Stobj, TypeReference(target.Type));
     }
@@ -60,7 +60,7 @@ internal sealed partial class CilBodyWriter
         {
             case ManagedAssignment a: ValueFor(a.Value, a.Target.Type); il.Emit(OpCodes.Stloc, Local(a.Target)); break;
             case ManagedStore { Target: IndirectValue i, Value: ComposedValue { Leaves.Count: 0 } }:
-                ValueFor(i.Address, new ByRefRef(i.Type), copyReadonly: false);
+                ValueFor(i.Address, new ByRefRef(i.Type), copyReadonly: false, accessed: true);
                 var initialization = Instruction.Create(OpCodes.Initobj, TypeReference(i.Type));
                 il.Append(initialization); ExplicitInitializations.Add(initialization); break;
             case ManagedStore { Target: IndirectValue i } s when i.Address.Type is ByRefRef actual && !actual.Element.Equals(i.Type)
@@ -68,14 +68,14 @@ internal sealed partial class CilBodyWriter
                 EmitBitStore(i, s.Value);
                 break;
             case ManagedStore { Target: IndirectValue i } s:
-                ValueFor(i.Address, new ByRefRef(i.Type), copyReadonly: false); ValueFor(s.Value, i.Type); il.Emit(OpCodes.Stobj, TypeReference(i.Type)); break;
+                ValueFor(i.Address, new ByRefRef(i.Type), copyReadonly: false, accessed: true); ValueFor(s.Value, i.Type); il.Emit(OpCodes.Stobj, TypeReference(i.Type)); break;
             // 结构体字段清零写成 ldflda; initobj，和 C# 编译器一样；反编译器认状态机清理被提升的局部时只认这个写法。
             case ManagedStore { Target: FieldValue { Accessor: null } f, Value: ComposedValue { Leaves.Count: 0 } }:
-                Value(f.Receiver); il.Emit(OpCodes.Ldflda, FieldReference(f.Field)); il.Emit(OpCodes.Initobj, TypeReference(f.Type)); break;
+                FieldReceiver(f, f.Receiver); il.Emit(OpCodes.Ldflda, FieldReference(f.Field)); il.Emit(OpCodes.Initobj, TypeReference(f.Type)); break;
             case ManagedStore { Target: FieldValue { Accessor: null } f } s when LibraryContracts.Wrapping(f.Field, s.Value) is { } wrapping:
-                Value(f.Receiver); Wrap(wrapping, s.Value); break;
+                FieldReceiver(f, f.Receiver); Wrap(wrapping, s.Value); break;
             case ManagedStore { Target: FieldValue f } s:
-                Value(f.Receiver); ValueFor(s.Value, f.Type);
+                FieldReceiver(f, f.Receiver); ValueFor(s.Value, f.Type);
                 if (f.Accessor is { } setter) AccessorCall(setter); else il.Emit(OpCodes.Stfld, FieldReference(f.Field)); break;
             case ManagedStore { Target: StaticFieldValue f } s:
                 ValueFor(s.Value, f.Type);
@@ -286,6 +286,10 @@ internal sealed partial class CilBodyWriter
         return order;
     }
 
+    /// <summary>读出来的对象声明的类型就是 object。</summary>
+    private bool DeclaredObject(ManagedValue value) => value is LocalValue or ArgumentValue or FieldValue or StaticFieldValue or ArrayElementValue
+        && (value is LocalValue local && localDeclaredTypes.TryGetValue(local.Variable, out var declared) ? declared : value.Type).Equals(types.Object);
+
     private Instruction Invocation(ManagedInvocation invocation, out MethodRef called)
     {
         // 虚调用的接收者是类型参数的值时走受约束调用（ECMA-335 III.2.1），CIL 才合法，C# 也不必转换。值在局部或参数里才有地址可取。
@@ -316,6 +320,14 @@ internal sealed partial class CilBodyWriter
             // 引用类型上的只读实例字段作值类型方法接收者时，原生代码直接传字段地址，不建防御性副本；不改动接收者的方法在哪里都直接传。
             // 直接调用基类的方法时，栈上要是刚装箱的值本身；转换过的引用不再被看作装箱值。
             if (receiver is BoxValue boxed && !invocation.Virtual && expected is not null && types.IsBoxAssignable(boxed.Boxed, expected)) Value(boxed);
+            // 声明成 object 的对象上调用接口的方法：源码要先转成接口，机器码里没有检查，直接按接口分派。有不检查的写法时照机器码写；
+            // 用不到时源码只能是检查的转换，生成的代码把它省掉了。
+            else if (expected is not null && invocation.Virtual && target.Method.Owner.IsInterface && DeclaredObject(receiver))
+            {
+                Value(receiver);
+                if (Usable(UnsafeMethods.Reinterpreted(types, expected)) is { } direct) il.Emit(OpCodes.Call, MethodReference(direct));
+                else il.Emit(OpCodes.Castclass, TypeReference(expected));
+            }
             else ValueFor(receiver, expected, copyReadonly: !target.Method.IsReadOnlyMember && ReadonlyReceiverNeedsCopy(receiver));
         }
         var formalRef = through is null ? target : invocation.Method;

@@ -9,7 +9,8 @@ namespace Cpp2CS.Output;
 /// </summary>
 internal sealed partial class CilBodyWriter
 {
-    private void ValueFor(ManagedValue value, TypeRef? expected, bool copyReadonly = true)
+    /// <param name="accessed">取得的地址就地读写：指令自己写明类型，同宽的整数不分有无符号。交给别处时要正好是那种引用。</param>
+    private void ValueFor(ManagedValue value, TypeRef? expected, bool copyReadonly = true, bool accessed = false)
     {
         // 指针、空引用当作 ref：Unsafe.AsRef。
         if (expected is ByRefRef { Element: var pointee } && (value.Type is PointerRef || value is ConstantValue { Type: ByRefRef }) && Usable(BitConversions.UnsafeAsRef(types, pointee)) is { } reference)
@@ -38,8 +39,8 @@ internal sealed partial class CilBodyWriter
                 foreach (var field in path) il.Emit(OpCodes.Ldflda, FieldReference(field));
                 return;
             }
-            // 指向别的类型：换元素类型写成 Unsafe.As，源码也只能这样写。同宽的整数之间 IL 不区分。
-            if (!(types.Kind(actual.Element) is TypeKind.Int or TypeKind.Bool && types.Kind(target.Element) is TypeKind.Int or TypeKind.Bool && types.Bits(actual.Element) == types.Bits(target.Element))
+            // 指向别的类型：换元素类型写成 Unsafe.As，源码也只能这样写。
+            if (!(accessed && types.Kind(actual.Element) is TypeKind.Int or TypeKind.Bool && types.Kind(target.Element) is TypeKind.Int or TypeKind.Bool && types.Bits(actual.Element) == types.Bits(target.Element))
                 && Usable(BitConversions.UnsafeAs(types, actual.Element, target.Element)) is { } reinterpreted)
             {
                 Value(value);

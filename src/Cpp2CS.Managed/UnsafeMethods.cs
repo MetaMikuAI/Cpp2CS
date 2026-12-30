@@ -51,6 +51,11 @@ public static class UnsafeMethods
             ? (new MethodRef(data, [], []), new MethodRef(cast, [], [raw, element])) : null;
     }
 
+    /// <summary>不检查地把一个对象当作 target：Unsafe.As&lt;T&gt;(object)。核心库里没有时为 null。</summary>
+    public static MethodRef? Reinterpreted(ManagedTypes types, TypeRef target) =>
+        Holder(types)?.Methods.FirstOrDefault(m => m.IsStatic && m.Name == "As" && m.GenericParameters.Count == 1 && m.Parameters is [{ Type: var taken }] && taken.Equals(types.Object)
+            && m.ReturnType is GenericParameterRef { IsMethod: true }) is { } method ? new MethodRef(method, [], [target]) : null;
+
     /// <summary>caller 能不能把一个引用换成别的元素类型（Unsafe.As&lt;TFrom, TTo&gt;）。</summary>
     public static bool Casts(ManagedTypes types, TypeDef caller) =>
         Holder(types)?.Methods.FirstOrDefault(m => m.IsStatic && m.Name == "As" && m.GenericParameters.Count == 2 && m.Parameters is [{ Type: ByRefRef }]) is { } cast && Usable(types, caller, new MethodRef(cast, [], [types.Int32, types.Int32]));
