@@ -52,7 +52,7 @@ internal sealed class ConditionalDefinitions(ManagedTypes types, Func<MethodDef,
     {
         var fresh = results.Where(r => r.Body is not null && !problems.ContainsKey(r.Body) && !Results.ContainsKey(r.Body) && Arguments(r.Method).Length > 0 && Others(r.Method.Method, r.Entry).Length > 0).ToArray();
         Parallel.ForEach(Partitioner.Create(fresh.SelectMany(r => Others(r.Method.Method, r.Entry).Select(e => (r.Body, Entry: e))), EnumerablePartitionerOptions.NoBuffering), new ParallelOptions { MaxDegreeOfParallelism = jobs },
-            p => proved[(p.Body!, p.Entry)] = recover(p.Entry, false) is { } own && agrees?.Invoke(p.Entry, own, Specialized(p.Body!, p.Entry)) == true);
+            p => proved[(p.Body!, p.Entry)] = recover(p.Entry, false) is { } own && agrees?.Invoke(p.Entry, ElementSizes.Folded(own, types), Specialized(p.Body!, p.Entry)) == true);
         foreach (var result in fresh)
         {
             var (method, others) = (result.Method.Method, Others(result.Method.Method, result.Entry));
@@ -74,9 +74,10 @@ internal sealed class ConditionalDefinitions(ManagedTypes types, Func<MethodDef,
         var original = definition;
         if (ConstrainedReceivers.InPlace(definition) is var placed && !ReferenceEquals(placed, definition) && Confirmed(placed, definition, seen) && emitter.Check([placed], EmissionPolicy.Recovered).Count == 0) definition = placed;
         if (NullReturns(definition) is { } returned && seen.All(e => Holds(returned, e, emitter) || !Holds(definition, e, emitter)) && seen.Any(e => Holds(returned, e, emitter) && !Holds(definition, e, emitter)) && emitter.Check([returned], EmissionPolicy.Recovered).Count == 0) definition = returned;
-        var wrong = seen.Where(e => !Holds(definition, e, emitter)).ToArray();
         // 合成会改变条件另一边每个实例走哪一支，没看过的也一样：有候选时再看它们，原来对的不能换错。
         var rest = new Lazy<NativeMethodEntry[]>(() => instances(method).Where(e => seen.All(s => s.Address != e.Address)).DistinctBy(e => e.Address).ToArray());
+        if (Sized(definition, seen, rest, emitter) is { } sized) definition = sized;
+        var wrong = seen.Where(e => !Holds(definition, e, emitter)).ToArray();
         var candidates = new List<(int Parameter, int Proved, ManagedBody Body)>();
         for (var i = 0; i < parameters.Length; i++)
             foreach (var kind in Enum.GetValues<TypeConditionKind>())
@@ -95,6 +96,25 @@ internal sealed class ConditionalDefinitions(ManagedTypes types, Func<MethodDef,
         // 取说明得了最多实例的条件；换一个形参也一样说得通时，不知道源码判断的是哪一个。两种条件一样时没有实例能分开，按“含引用”写。
         var best = candidates.GroupBy(c => c.Proved).MaxBy(g => g.Key)?.ToArray() ?? [];
         return best.DistinctBy(c => c.Parameter).Count() == 1 ? best[0].Body : ReferenceEquals(definition, original) ? null : definition;
+    }
+
+    /// <summary>
+    /// 把见证里 sizeof(T) 折成的常量写回来（<see cref="ElementSizes"/>）。取大小不同的两份见证，写成之后对登记的每个实例都要成立。
+    /// 取得定义的那个实例大小是 1 时，乘法已经化掉，看不出哪里乘过：那时以另一个实例的一份为准。
+    /// </summary>
+    private ManagedBody? Sized(ManagedBody definition, NativeMethodEntry[] seen, Lazy<NativeMethodEntry[]> rest, BodyEmitter emitter)
+    {
+        var parameters = Arguments(MethodRef.Open(definition.Method.Method));
+        if (seen.All(e => Holds(definition, e, emitter))) return null;
+        (ManagedBody Body, TypeRef[] Arguments)[] witnesses = [(definition, Arguments(definition.Method)),
+            .. seen.Select(e => (Body: recover(e, true), Arguments: Arguments(e.Instance))).Where(w => w.Body is { Regions.Count: 0 } body && Fits(body)).Select(w => (w.Body!, w.Arguments))];
+        foreach (var (first, from) in witnesses)
+            foreach (var (second, to) in witnesses)
+                for (var i = 0; i < parameters.Length; i++)
+                    if (ElementSizes.Bytes(from[i], types) is { } here && ElementSizes.Bytes(to[i], types) is { } there && here != there
+                        && ElementSizes.Unify(first, second, (here, there), parameters[i], types, (a, b) => emitter.SameCode(a, b)) is { } sized
+                        && emitter.Check([sized], EmissionPolicy.Recovered).Count == 0 && seen.Concat(rest.Value).All(e => Holds(sized, e, emitter))) return sized;
+        return null;
     }
 
     /// <summary>T 的局部有一路是空、只作为引用返回时，那一路写成 return null，不是装箱的 default(T)；没有这样的局部时为 null。</summary>
@@ -168,8 +188,8 @@ internal sealed class ConditionalDefinitions(ManagedTypes types, Func<MethodDef,
     private bool Holds(ManagedBody definition, NativeMethodEntry entry, BodyEmitter emitter)
     {
         if (recover(entry, false) is not { } own) return false;
-        if (!proved.TryGetValue((definition, entry), out var known)) proved[(definition, entry)] = known = agrees?.Invoke(entry, own, Specialized(definition, entry)) == true;
-        try { return known || emitter.SameCode(InlinePublication.Direct(own), Specialized(definition, entry)); }
+        if (!proved.TryGetValue((definition, entry), out var known)) proved[(definition, entry)] = known = agrees?.Invoke(entry, ElementSizes.Folded(own, types), Specialized(definition, entry)) == true;
+        try { return known || emitter.SameCode(ElementSizes.Folded(InlinePublication.Direct(own), types), Specialized(definition, entry)); }
         // 代入后写不出来：没有证出。
         catch (NotSupportedException) { return false; }
     }
@@ -178,7 +198,7 @@ internal sealed class ConditionalDefinitions(ManagedTypes types, Func<MethodDef,
     private ManagedBody Specialized(ManagedBody definition, NativeMethodEntry entry)
     {
         ManagedValue Value(ManagedValue value) => ManagedValues.Map(value, Value) is var mapped && mapped is UnboxValue { Target: var target } cast && target.Equals(types.Object) ? cast.Operand : mapped;
-        return InlinePublication.Direct(ManagedValues.Map(TypeConditions.Specialize(ManagedTypeMap.Instantiate(definition, entry.Instance, types), types), Value));
+        return ElementSizes.Folded(InlinePublication.Direct(ManagedValues.Map(TypeConditions.Specialize(ManagedTypeMap.Instantiate(definition, entry.Instance, types), types), Value)), types);
     }
 
     private NativeMethodEntry[] Others(MethodDef method, ulong entry)

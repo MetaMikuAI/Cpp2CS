@@ -147,6 +147,12 @@ internal static class ConditionalDefinitionChecks
             "有折叠候选分不开的调用时，那一份不写进合成的定义：分级看不到它");
         Nulls(check, f, types);
         Placed(check);
+        // write（写成哪个类型，常量取自哪个实例）：定义取自引用类型的实例，每个实例另给一份写成泛型定义的见证。
+        Sizes(check, types, (instances, write) =>
+        {
+            var entries = instances.Select((t, i) => new NativeMethodEntry(new(method, [], [t]), (ulong)(0x1000 + i))).ToArray();
+            return new ConditionalDefinitions(types, _ => entries, (entry, generic) => write(generic ? u : entry.Instance.MethodArguments[0], entry.Instance.MethodArguments[0]), null).Of(write(u, types.Object), new BodyEmitter(skeleton, types));
+        }, (t, value) => Body(t, (0x100, [new ManagedStore(0x100, Count(0), value), Return(0x104)])), Count(1), Number);
 
         Publication(check, f, types, skeleton, method, open, all, Shared, Plain, Refers);
         method.GenericParameters = [method.GenericParameters[0], new() { Name = "V", Position = 1, Attributes = 0 }];
@@ -200,6 +206,23 @@ internal static class ConditionalDefinitionChecks
             ("放进 int 局部", Illegal(Local(types.Int32, 32), given)), ("参加运算", Illegal(Local(types.Int32, 32), new BinaryValue(BinOp.Add, given, new ConstantValue(1, types.Int32, 32), types.Int32, 32))),
         ];
         foreach (var (what, detail) in wrong) check.True(detail?.Contains("Stack", StringComparison.Ordinal) == true || detail?.Contains("Expected", StringComparison.Ordinal) == true, $"T 的值{what}过不了 ILVerify：{detail}");
+    }
+
+    /// <summary>元素大小折成的常量：两份大小不同的见证说明它是 k×sizeof(T)+c，写回来之后对登记的每个实例都要成立。</summary>
+    private static void Sizes(Assertions check, ManagedTypes types, Func<TypeRef[], Func<TypeRef, TypeRef, ManagedBody>, ManagedBody?> define, Func<TypeRef, ManagedValue, ManagedBody> body, ManagedValue scaled, Func<ulong, ConstantValue> number)
+    {
+        TypeRef[] all = [types.Object, types.Boolean, types.Int32, types.Int64];
+        ulong Size(TypeRef t) => (ulong)ElementSizes.Bytes(t, types)!.Value;
+        ManagedBody? Merged(Func<TypeRef, ManagedValue> value) => define(all, (written, instance) => body(written, value(instance)));
+        static SizeOfValue[] Asked(ManagedBody? merged) => merged is null ? [] : [.. merged.Blocks.SelectMany(b => b.Statements).SelectMany(ManagedValues.Of).SelectMany(ManagedValues.Walk).OfType<SizeOfValue>()];
+        var plain = Merged(t => number(Size(t)));
+        check.True(Asked(plain) is [{ Target: GenericParameterRef }], "常量就是元素大小：写成 sizeof(T)");
+        check.True(plain is not null && all.All(t => ElementSizes.Folded(ManagedTypeMap.Instantiate(plain, new(plain.Method.Method, [], [t]), types), types).Blocks[0].Statements[0] is ManagedStore { Value: ConstantValue { Bits: var bits } } && bits == Size(t)), "代入每个实例都得到它自己的常量");
+        check.True(Asked(Merged(t => number(3 * Size(t) + 5))).Length == 1, "元素大小乘三加五");
+        check.True(Asked(Merged(t => Size(t) is 1 ? scaled : new BinaryValue(BinOp.Shl, scaled, number((ulong)System.Numerics.BitOperations.Log2(Size(t))), types.Int32, 32))).Length == 1, "左移的位数由元素大小决定：写成乘以 sizeof(T)");
+        check.True(Merged(t => number(t.Equals(types.Int64) ? 9 : Size(t))) is null, "反例：有一个实例的常量不是它的大小");
+        check.True(Merged(t => number(16 - Size(t))) is null, "反例：元素越大常量越小，不是大小的倍数");
+        check.True(Merged(_ => number(8)) is null, "反例：各实例的常量相同，是源码里的数");
     }
 
     /// <summary>
