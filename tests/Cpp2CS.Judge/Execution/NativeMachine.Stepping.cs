@@ -10,6 +10,7 @@ internal sealed partial class NativeMachine
     internal int MaxSteps { get; set; } = 64;
     internal const string StepLimitReason = "原生走进登记方法的次数超过上限";
     private int steps;
+    private bool through;
     private readonly Dictionary<ulong, IReadOnlySet<ulong>> direct = [];
 
     /// <summary>上一次执行里走进过登记方法。</summary>
@@ -20,9 +21,13 @@ internal sealed partial class NativeMachine
     /// 被测方法的机器码把 P 展开、留下了对 M 的调用。这时走进 M 的机器码继续比较。
     /// M_Injected 是引擎的绑定生成器给 M 配的私有内部调用，源码里只有 M 调用它，M 也只把实参转手给它。所以 P 登记的机器码直接调用它、
     /// 又没有调用 M，就证明 P 里展开了 M。只凭“两边都调用了里面的同一个”不够：做法相近的两个方法也是这样，写错了会看不出来。
+    /// 单独执行到底时（<see cref="Alone"/>）登记的方法都走进去；构造函数照记，异常带没带实参要看得出来。
     /// </summary>
     private bool StepsInto(ulong address)
     {
+        if (through)
+            return !function.Contains(address) && facts.Code.At(address) is { } called && called.Start == address
+                && side.World.Index.MethodsAt(address).All(m => m.Method.Name != ".ctor") && !platform.HasInlineFence(address);
         if (side.CallOrdinal >= callees.Count || callees[side.CallOrdinal] is not { Within: { } within, Callee: { Method: var injected } inner }) return false;
         var index = side.World.Index;
         var (target, outer) = (index.CodeAddress(inner), index.CodeAddress(within));

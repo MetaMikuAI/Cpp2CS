@@ -41,6 +41,7 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
         BarrierBeforeUse();
         FoldedIntrinsic();
         FoldedException();
+        RaisedByLibrary();
         FoldedForwarder();
         ForwardingChain();
         UnreadReference();
@@ -831,6 +832,65 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
     }
 
     /// <summary>
+    /// 数组下标越界由运行时直接抛出。CIL 自己判断、再调用库里专门抛这种异常的方法，产物里没有它的方法体：机器码说明它只做这一件事时是同一回事。
+    /// 判断写错、抛的是带消息的别的异常、调用的方法并不抛出，或者会返回、只是这一次的实参让它抛出时仍是不一致。
+    /// </summary>
+    private void RaisedByLibrary()
+    {
+        const string Helper = "System.ThrowHelper";
+        if (Find("System.ParamsArray", "GetAtSlow") is not { } tested || Find(Helper, "ThrowIndexOutOfRangeException", m => m.Parameters.Count == 0) is not { } raise
+            || Find(Helper, "CreateIndexOutOfRangeException", m => m.Parameters.Count == 0) is not { } create || Find(Helper, "ThrowArgumentException_DestinationTooShort", m => m.Parameters.Count == 0) is not { } other) return;
+        FieldRef Part(string name) => new(tested.Method.Owner.Fields.Single(f => f.Name == name), tested.DeclaringType);
+        UnitBody Body(MethodRef thrower, bool inverted = false, MethodRef? onNull = null) => new(tested, (b, il) =>
+        {
+            var (values, index) = (b.Local(new ArrayRef(Types.Object, 1)), b.Local(Types.Int32));
+            foreach (var (at, name) in new[] { (1, "_arg1"), (2, "_arg2") })
+            {
+                var next = il.Create(OpCodes.Nop);
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Ldc_I4, at);
+                il.Emit(OpCodes.Bne_Un, next);
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldfld, b.Field(Part(name)));
+                il.Emit(OpCodes.Ret);
+                il.Append(next);
+            }
+            var inside = il.Create(OpCodes.Ldloc, values);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldfld, b.Field(Part("_args")));
+            il.Emit(OpCodes.Stloc, values);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Stloc, index);
+            if (onNull is not null)
+            {
+                var present = il.Create(OpCodes.Nop);
+                il.Emit(OpCodes.Ldloc, values);
+                il.Emit(OpCodes.Brtrue, present);
+                il.Emit(OpCodes.Ldloca, b.Local(tested.DeclaringType));
+                il.Emit(OpCodes.Ldnull);
+                il.Emit(OpCodes.Call, b.Method(onNull));
+                il.Append(present);
+            }
+            il.Emit(OpCodes.Ldloc, index);
+            il.Emit(OpCodes.Ldloc, values);
+            il.Emit(OpCodes.Ldlen);
+            il.Emit(OpCodes.Conv_I4);
+            il.Emit(inverted ? OpCodes.Bge_Un : OpCodes.Blt_Un, inside);
+            il.Emit(OpCodes.Call, b.Method(thrower));
+            if (!ManagedTypes.IsVoid(thrower.Method.ReturnType)) il.Emit(OpCodes.Pop);
+            il.Append(inside);
+            il.Emit(OpCodes.Ldloc, index);
+            il.Emit(OpCodes.Ldelem_Ref);
+            il.Emit(OpCodes.Ret);
+        });
+        Right(Body(raise), "运行时抛出的越界写成调用只抛这种异常的库方法");
+        Wrong(Body(raise, inverted: true), "判断写反了");
+        Wrong(Body(create), "调用的方法只造出异常、并不抛出");
+        Wrong(Body(other), "调用的方法抛的是另一种带消息的异常");
+        if (Find("System.ParamsArray", ".ctor", m => m.Parameters is [{ Type: ArrayRef }]) is { } fill) Wrong(Body(raise, onNull: fill), "调用的方法会返回，只是空引用让它抛出");
+    }
+
+    /// <summary>
     /// 取 Span 首元素的引用与普通方法折叠在一个入口上，原生调用了它。CIL 在同一处按契约取出同一个引用，说的是同一件事；
     /// 直接读字段得到同一个引用，就是少写了一次调用，结果相同也不一致。
     /// </summary>
@@ -1092,7 +1152,9 @@ internal sealed class BuiltinChecks(UnitJudge judge, ProgramFacts facts, WorldIn
             });
             var interpreter = new CilInterpreter(body.Model(), index);
             CilSide Run() { var world = new World(index, 0, new Hints([], []), null); return interpreter.Run(world, body.Definition, vehicle, [StackValue.O(world.String("abc"))]); }
-            var entered = interpreter.Retry(Run(), null!, 0, out _);
+            var first = Run();
+            // 只看进不进得去：原生一侧没有事件。
+            var entered = interpreter.Retry(first, new NativeSide(first.World, null!), 0, out _);
             return (entered, Run().Events[0].Text);
         }
         string At(MethodRef method) => $"call 0x{index.CodeAddress(method):x}(";

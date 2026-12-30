@@ -40,9 +40,12 @@ internal sealed partial class CilInterpreter
     {
         exhausted = false;
         if (!side.CallSites.TryGetValue(eventIndex, out var call)) return false;
-        if (OtherInstance && side.Unpublished.TryGetValue(eventIndex, out var arguments) && Expanded(side.World, native, eventIndex, call.Callee, arguments))
+        var missing = side.Unpublished.GetValueOrDefault(eventIndex);
+        var raises = missing is not null && eventIndex < native.Events.Count && native.Events[eventIndex].Text.StartsWith("throw ", StringComparison.Ordinal)
+            && native.Unidentified.All(u => u.Event != eventIndex) && Raised(side.World, call.Callee, missing) is not null;
+        if (OtherInstance && !raises && missing is not null && Expanded(side.World, native, eventIndex, call.Callee, missing))
             throw new Unsupported($"原生展开了 {call.Callee.Method.Owner.FullName}.{call.Callee.Method.Name}，产物里没有它的方法体可以进入");
-        if (!call.Eligible || entered.Contains(call.Site) && !tooDeep.Contains(call.Site)) return false;
+        if (!call.Eligible && !raises || entered.Contains(call.Site) && !tooDeep.Contains(call.Site)) return false;
         if (entered.Count == MaxRetries || tooDeep.Contains(call.Site))
         {
             exhausted = true;
@@ -57,6 +60,22 @@ internal sealed partial class CilInterpreter
         if (constructors is null || index.Registered(callee) is not { } code || eventIndex >= native.Events.Count) return false;
         try { return constructors.Alone(world, callee, code, arguments).Events is [{ Text: var first }, ..] && first == native.Events[eventIndex].Text; }
         catch (Exception e) when (e is Unsupported or InvalidDataException) { return false; }
+    }
+
+    /// <summary>
+    /// 库里专门抛异常的方法：没有发布的方法体，登记的机器码按这一次的实参执行到底（它调用的方法也走进去），只造出一个默认构造的异常就抛出，没有别的事件和写入。
+    /// 是时给出抛的哪种异常。IL2CPP 把用到它的地方换成内建之后，由运行时直接抛出同一种异常，两侧是同一件事。
+    /// 会返回的方法不算：这一次的实参恰好让它抛出，说明不了写的是哪个方法。
+    /// </summary>
+    private DefinitionRef? Raised(World world, MethodRef callee, byte[][] arguments)
+    {
+        if (constructors is null || index.Registered(callee) is not { } code || noReturn?.IsNoReturn(code) != true) return null;
+        try
+        {
+            return constructors.Alone(world, callee, code, arguments, through: true) is { Events: [{ Text: var only }], WriteLog.Count: 0, Result: { } result } && only == result
+                && result.StartsWith("throw ", StringComparison.Ordinal) && !result.Contains('@') && Types.CorlibDefinition(result["throw ".Length..]) is not null ? Types.Corlib(result["throw ".Length..]) : null;
+        }
+        catch (Exception e) when (e is Unsupported or InvalidDataException) { return null; }
     }
 
     // 只执行本次发布的定义体，在该调用的闭合上下文里解释 VAR/MVAR。不能用另一次恢复的实例体替换输出。
@@ -98,7 +117,11 @@ internal sealed partial class CilInterpreter
             EnterConstruction(side, callee, machineCode, values);
             return null;
         }
-        if (eligible && body is null && construction is null) unpublished.Add(site);
+        if (eligible && body is null && construction is null)
+        {
+            unpublished.Add(site);
+            if (entered.Contains(site) && Raised(side.World, callee, [.. StructAbi.ArgumentTypes(callee).Zip(values, ToBytes)]) is { } raised) throw new CilThrow(raised);
+        }
         if (body is null || !entered.Contains(site)) return OrdinaryCall(side, (site, body is not null || construction is not null, callee), values);
         active.Add(callee.Method);
         within.Push(callee);

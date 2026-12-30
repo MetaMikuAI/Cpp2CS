@@ -85,8 +85,10 @@ internal sealed partial class CilInterpreter
 internal sealed partial class NativeMachine
 {
     /// <summary>单独执行一次方法登记的机器码。不算被测方法的覆盖；接收者处写过的内存清掉，这次执行不留下痕迹。</summary>
-    public NativeSide Alone(World world, MethodRef method, ulong code, IReadOnlyList<byte[]> arguments)
+    /// <param name="through">它调用的登记方法也照机器码走进去，见 <see cref="StepsInto"/>。</param>
+    public NativeSide Alone(World world, MethodRef method, ulong code, IReadOnlyList<byte[]> arguments, bool through = false)
     {
+        this.through = through;
         var (covered, outside, active) = (Covered.ToArray(), OutsideFrozenRuntimeFunctions.ToArray(), world.Active);
         try
         {
@@ -101,6 +103,7 @@ internal sealed partial class NativeMachine
             OutsideFrozenRuntimeFunctions.Clear();
             OutsideFrozenRuntimeFunctions.UnionWith(outside);
             world.Active = active;
+            this.through = false;
         }
     }
 
