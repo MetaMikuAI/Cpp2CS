@@ -156,7 +156,58 @@ public sealed class FunctionTable
             : BinaryPrimitives.ReadInt64LittleEndian(augmentationBytes[1..]);
         var lsda = checked((ulong)((long)fde + 17 + lsdaRel));
         var regions = ExceptionTable.Read(image, lsda, start, checked(start + range));
-        ranges.Add(new(start, checked(start + range), BoundaryEvidence.EhFrame, null) { ExceptionRegions = regions });
+        ranges.Add(new(start, checked(start + range), BoundaryEvidence.EhFrame, null)
+        {
+            ExceptionRegions = regions,
+            PushedArguments = PushedArguments(image.Read(fde + 17 + (ulong)lsdaSize, checked((int)(length + 4 - 17 - (uint)lsdaSize))), start, cieData[cieEnd + 1]),
+        });
+    }
+
+    /// <summary>
+    /// 展开表程序里 DW_CFA_GNU_args_size 给出的压栈字节数。DWARF 5 的 6.4.2 节给出各指令的编码，这一条是 GNU 扩展：
+    /// 有落地块的函数用 push 传栈上实参时，编译器在每次变化处写出，展开器进入落地块之前据此收回。遇到不认识的指令就停下，之前的仍然有效。
+    /// </summary>
+    internal static (ulong From, int Bytes)[] PushedArguments(ReadOnlySpan<byte> program, ulong start, byte codeAlignment)
+    {
+        var changes = new List<(ulong, int)>();
+        var (at, i) = (start, 0);
+        while (i < program.Length)
+        {
+            var op = program[i++];
+            var operands = 0;
+            switch (op)
+            {
+                case >= 0xc0 or 0x00 or 0x0a or 0x0b: break;
+                case >= 0x80: operands = 1; break;
+                case >= 0x40: at += (ulong)(op & 0x3f) * codeAlignment; break;
+                case 0x02: at += (ulong)program[i++] * codeAlignment; break;
+                case 0x03: at += (ulong)BinaryPrimitives.ReadUInt16LittleEndian(program[i..]) * codeAlignment; i += 2; break;
+                case 0x04: at += (ulong)BinaryPrimitives.ReadUInt32LittleEndian(program[i..]) * codeAlignment; i += 4; break;
+                case 0x06 or 0x07 or 0x08 or 0x0d or 0x0e or 0x13: operands = 1; break;
+                case 0x05 or 0x09 or 0x0c or 0x11 or 0x12 or 0x14 or 0x15: operands = 2; break;
+                case 0x0f or 0x10 or 0x16:
+                    if (op != 0x0f) SkipLeb(program, ref i);
+                    var length = Uleb(program, ref i);
+                    i += length;
+                    break;
+                case 0x2e: changes.Add((at, Uleb(program, ref i))); break;
+                default: return [.. changes];
+            }
+            for (; operands > 0; operands--) SkipLeb(program, ref i);
+        }
+        return [.. changes];
+
+        static int Uleb(ReadOnlySpan<byte> data, ref int offset)
+        {
+            var value = 0;
+            for (var shift = 0; ; shift += 7)
+            {
+                var b = data[offset++];
+                value |= (b & 127) << shift;
+                if ((b & 128) == 0) return value;
+                if (shift > 21) throw new InvalidDataException("展开表程序中的 ULEB128 过长");
+            }
+        }
     }
 
     private static void SkipLeb(ReadOnlySpan<byte> data, ref int offset)

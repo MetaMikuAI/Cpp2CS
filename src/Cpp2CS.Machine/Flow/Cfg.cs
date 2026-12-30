@@ -484,6 +484,24 @@ public sealed class CfgBuilder
             to.Predecessors.Add(from);
         }
 
+        /// <summary>
+        /// 为调用压栈的实参在进入落地块之前由展开器收回，落地块里的 SP 是压栈之前的。各抛出点压了多少不一定相同，
+        /// 所以在调用之前各自算好，落地块再取。没有压过栈时不加语句。
+        /// </summary>
+        private Stmt? Unwound(List<Block> blocks, Block pad)
+        {
+            var calls = pad.Predecessors.Where(p => p.Handler == pad).Distinct().Select(p => (Block: p, At: p.Statements.FindLastIndex(s => s is Call))).Where(p => p.At >= 0).ToArray();
+            if (calls.All(c => range.PushedAt(c.Block.Statements[c.At].Address) == 0)) return null;
+            var stack = owner.machine.Convention.StackPointer;
+            var restored = Storage.Temp(blocks.SelectMany(b => b.Statements).OfType<Assign>().Where(a => a.Target.Bank == Bank.Temp).Select(a => a.Target.Index).DefaultIfEmpty(-1).Max() + 1);
+            foreach (var (block, at) in calls)
+            {
+                var address = block.Statements[at].Address;
+                block.Statements.Insert(at, new Assign(address, restored, Fold.Binary(BinOp.Add, new Read(stack, stack.Width), Expr.C((ulong)range.PushedAt(address), stack.Width), stack.Width)));
+            }
+            return new Assign(pad.Start, stack, new Read(restored, restored.Width));
+        }
+
         private MachineFunction Finish(List<Block> blocks, Dictionary<ulong, Block> blockAt)
         {
             var unresolved = 0;
@@ -518,6 +536,7 @@ public sealed class CfgBuilder
                 };
                 if (abi.SelectorRegister is { } selector)
                     injected.Add(new Assign(root, selector, new Intrinsic("eh_selector", [], 64)));
+                if (Unwound(blocks, pad) is { } restored) injected.Add(restored);
                 pad.Statements.InsertRange(0, injected);
             }
             var ordered = blocks.OrderBy(b => b.Start != entry).ToList();

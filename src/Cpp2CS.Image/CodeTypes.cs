@@ -10,6 +10,10 @@ public sealed record CodeFunction(ulong Start, ulong End, CodeRegion Region, Bou
     public bool Contains(ulong address) => address >= Start && address < End;
     /// <summary>LSDA 给出的 call-site 区间（落地块只能经由展开到达）。</summary>
     public ExceptionRegion[] ExceptionRegions { get; init; } = [];
+    /// <summary>为调用压栈的实参字节数的变化，见 <see cref="FunctionRange.PushedArguments"/>。</summary>
+    public (ulong From, int Bytes)[] PushedArguments { get; init; } = [];
+    /// <summary>执行到这条指令时，栈顶有多少字节是为调用压入的实参。</summary>
+    public int PushedAt(ulong address) => PushedArguments.LastOrDefault(p => p.From <= address).Bytes;
     /// <summary>PLT 桩所引用的动态符号名。</summary>
     public string? Import { get; init; }
     /// <summary>附属片段（例如非连续链式展开区间）。</summary>

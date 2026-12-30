@@ -37,6 +37,9 @@ public sealed record FunctionRange(ulong Start, ulong End, BoundaryEvidence Evid
 {
     public ExceptionRegion[] ExceptionRegions { get; init; } = [];
 
+    /// <summary>x86_64 ELF：为调用压栈的实参字节数从哪条指令起变成多少（DW_CFA_GNU_args_size），按地址升序。展开到落地块时这些字节已经收回。</summary>
+    public (ulong From, int Bytes)[] PushedArguments { get; init; } = [];
+
     /// <summary>x64：通过 UNW_FLAG_CHAININFO 链到本函数的其他代码片段（已按地址排序）。</summary>
     public FunctionRange[] Fragments { get; init; } = [];
 

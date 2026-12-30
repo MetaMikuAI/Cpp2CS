@@ -53,6 +53,7 @@ internal static class FlowChecks
         DepthLimitDoesNotLeakCachedResult(check);
         RelativeRvaAndTwoLevelJumpTables(check);
         StackProbeBecomesNopInCfg(check);
+        PushedArgumentsAreReclaimed(check);
     }
 
     private static void TerminalCallIsLocal(Assertions check)
@@ -479,6 +480,31 @@ internal static class FlowChecks
         public bool IsFailureImport(string importSymbol) => false;
         public Storage? StackProbeSizeRegister => Storage.Gpr(0);
         public bool IsStackProbe(ulong target) => target == probeTarget;
+    }
+
+    /// <summary>为调用压栈的实参：展开表给出各处压了多少，落地块看到的 SP 是收回它们之后的。</summary>
+    private static void PushedArgumentsAreReclaimed(Assertions check)
+    {
+        // advance 3；CFA 偏移 32（长操作数）；args_size 16；advance 9（一字节）；带表达式的规则；args_size 0。
+        byte[] program = [0x43, 0x0e, 0xa0, 0x01, 0x2e, 0x10, 0x02, 0x09, 0x10, 0x03, 0x02, 0x77, 0x08, 0x2e, 0x00];
+        check.True(FunctionTable.PushedArguments(program, 0x100, 1) is [(0x103, 16), (0x10c, 0)], "展开表程序里压栈字节数的变化");
+        check.True(FunctionTable.PushedArguments([0x2e, 0x08, 0x1c, 0x2e, 0x00], 0x100, 1) is [(0x100, 8)], "遇到不认识的指令就停下，之前的仍然有效");
+
+        // 0x100 压栈，0x104 调用（受保护），0x108 返回；落地块 0x10c 用 SP。
+        Expr Landing(params (ulong, int)[] pushed)
+        {
+            var stack = Arm64Machine.CreateConvention().StackPointer;
+            var fn = new CodeFunction(0x100, 0x114, CodeRegion.Managed, BoundaryEvidence.EhFrame) { ExceptionRegions = [new(0x104, 0x108, 0x10c)], PushedArguments = pushed };
+            var machine = new StubMachine(new Dictionary<ulong, Stmt[]>
+            {
+                [0x100] = [new Assign(0x100, stack, new Binary(BinOp.Sub, new Read(stack, 64), Expr.C(16, 64), 64))], [0x104] = [new Call(0x104, CallKind.Direct, Expr.C(0x9000, 64))], [0x108] = [new Return(0x108)],
+                [0x10c] = [new Assign(0x10c, Storage.Gpr(1), new Read(stack, 64))], [0x110] = [new Return(0x110)],
+            });
+            var pad = new CfgBuilder(machine, new StubCodeMap(fn)).Build(0x100).Blocks.Single(b => b.IsLandingPad);
+            return pad.Statements.OfType<Assign>().LastOrDefault(a => a.Target == stack)?.Value ?? Expr.C(0, 64);
+        }
+        check.True(Landing((0x104, 16)) is Read { Storage.Bank: Bank.Temp }, "落地块的 SP 取自调用之前算好的、压栈之前的位置");
+        check.True(Landing() is Const, "没有压过栈时不改");
     }
 
     private static void StackProbeBecomesNopInCfg(Assertions check)

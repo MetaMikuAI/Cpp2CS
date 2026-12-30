@@ -132,6 +132,7 @@ public sealed class X64CodeMap : ICodeMap
             list.Add(new(range.Start, end, Region(image.SectionAt(range.Start)), range.Evidence)
             {
                 ExceptionRegions = range.ExceptionRegions,
+                PushedArguments = range.PushedArguments,
                 ExceptionHandler = range.Handler,
                 Fragments = remainingFragments?.ToArray() ?? [],
             });
