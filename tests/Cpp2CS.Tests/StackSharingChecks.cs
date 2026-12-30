@@ -18,6 +18,33 @@ internal static class StackSharingChecks
     {
         Lifetimes(check);
         Layouts(check);
+        Observers(check);
+    }
+
+    /// <summary>写入有没有人看：经交出去的地址看到的也要算。</summary>
+    private static void Observers(Assertions check)
+    {
+        var fixture = RuleCheckModel.Build(false);
+        var facts = ContractChecks.GuardFacts(fixture);
+        var abi = facts.Abi;
+        var (pointer, second, result) = (abi.Convention.IntegerArguments[0], abi.Convention.IntegerArguments[1], abi.Convention.IntegerResults[0]);
+        var place = new FrameAddress(-32);
+        Expr Input(int index) => new Entry(abi.Convention.IntegerArguments[index]);
+        MachineValue Lent(MemoryAccess access, int size) => new(0, new ByRefRef(fixture.Types.Int64), Transfer.Reference, [new(pointer, 64, 0)], size, access);
+        MachineFunction Promoted(Func<Call, MachineSignature?> signatures, out MemoryLayout? layout, params Block[] blocks)
+        {
+            var function = new MachineFunction { Entry = 0, Range = new(0, 0x200, CodeRegion.Managed, default), Blocks = [.. blocks] };
+            function.Renumber();
+            layout = MemoryPromotion.Run(function, new([], null, null, 0), c => new(c, [], signatures(c)), abi, new ConservativeCallModel(abi.Convention), abi.Convention.StackPointer).TryGet(out var found, out _) ? found : null;
+            return function;
+        }
+        Call Calling(ulong at, params (Storage Source, Expr Value)[] arguments) => new(at, CallKind.Direct, Expr.C(0x1000, 64)) { Sources = [.. arguments.Select(a => a.Source)], Arguments = [.. arguments.Select(a => a.Value)] };
+
+        // 同一条语句里别的实参被转发，换掉的还是那次调用：它仍看得到交给它的局部。
+        var forwarded = Promoted(c => new([Lent(MemoryAccess.ReadWrite, 8), new(1, fixture.Types.Int64, Transfer.Value, [new(second, 64, 0)], 8, MemoryAccess.None)], new(MachineSignature.ReturnIndex, new ByRefRef(fixture.Types.Int64), Transfer.Value, [new(result, 64, 0)], 8, MemoryAccess.None), null, 0), out _,
+            new Block(0) { End = 0x40, Statements = [new Store(0, new FrameAddress(-48), Input(3)), new Store(4, place, Input(1)), Calling(8, (pointer, place), (second, new Load(new FrameAddress(-48), 64))), new Return(12)] });
+        check.True(forwarded.Blocks[0].Statements.OfType<Store>().Any(s => s.Target == place), $"交给调用的局部在调用之前写的内容留着（{string.Join("；", forwarded.Blocks[0].Statements)}）");
+
     }
 
     /// <summary>按写入能不能到达读取，把同一段栈上的访问分组。</summary>

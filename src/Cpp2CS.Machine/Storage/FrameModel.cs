@@ -849,6 +849,14 @@ public sealed class FrameModel
         }
     }
 
+    /// <summary>转发换掉了一条语句：位置不变，地址从那里交出去的也还是从那里。</summary>
+    internal void Replace(Stmt before, Stmt after)
+    {
+        if (positions.TryGetValue(before, out var at)) positions[after] = at;
+        for (var i = 0; i < escaped.Count; i++)
+            if (ReferenceEquals(escaped[i].Site, before)) escaped[i] = escaped[i] with { Site = after };
+    }
+
     /// <summary>later 可以在 from 之后执行，包括经回边与异常边再次到达。</summary>
     private bool Follows(Stmt from, Stmt later)
     {
@@ -1357,6 +1365,7 @@ internal static class FrameForwarding
                         return value;
                     })));
                     if (!forwarded) continue;
+                    model.Replace(statement, rewritten);
                     block.Statements[i] = rewritten;
                     changed = true;
                 }
