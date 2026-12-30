@@ -307,7 +307,7 @@ internal sealed class EffectAnalysis(ValueModel values, TypeOracle oracle, Metho
                 case Define when Transparent(statement, nonNull): continue;
                 case Store store:
                     return Static(values.Operands(store)[0], store.Value.Width);
-                case Call call when MachineEffects.Operation(call).CanDiscard: continue;
+                case Call when Transparent(statement, nonNull): continue;
                 case Call call when call.Op is { Kind: OpKind.NewObject } && oracle.ClassOperand(call) is { } created:
                     return SameOwner(created) && ClassInitialization.TriggersOnNewObject(owner);
                 case Call call when call.Op is { Kind: OpKind.Box } && oracle.ClassOperand(call) is { } boxed:

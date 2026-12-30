@@ -383,6 +383,16 @@ internal static class ClassInitializationChecks
         Check("中间隔着其他副作用时保留显式初始化", false, refInit, caller,
             (ManagedCall(0x10, new MethodRef(fixture.OtherMethod, [], [])), new MethodRef(fixture.OtherMethod, [], [])),
             (new Define(0x20, new Variable(Storage.Temp(1), 1), new Load(staticField, 32)), null));
+
+        // 判过空的对象再判一次不会抛出，不挡住后面的静态字段；对别的对象判空可能抛出，初始化要在它之前。
+        foreach (var again in new[] { true, false })
+        {
+            Variable Held(int number) => new(Storage.Temp(number), 1);
+            Define Read(ulong at, int number) => new(at, Held(number), new Load(new Binary(BinOp.Add, staticField, Expr.C((ulong)number * 8, 64), 64), 64));
+            Call Test(ulong at, int number) => new(at, CallKind.Direct, Expr.C(0, 64)) { Op = new(OpKind.NullCheck, null), Arguments = [new Use(Held(number), 64)], Sources = [Storage.Gpr(0)] };
+            var function = Function(Read(0x8, 2), Read(0xc, 3), Test(0x10, 2), Test(0x18, again ? 2 : 3), new Define(0x20, new Variable(Storage.Temp(1), 1), new Load(staticField, 32)));
+            check.Equal(again, Effects(fixture, caller, function, null).Initializes(function.Blocks[0], 3, refInit), again ? "已知非空的判空不挡住类初始化吸收" : "可能抛出的判空挡住类初始化吸收");
+        }
     }
 
     private static Call ManagedCall(ulong address, MethodRef callee) =>

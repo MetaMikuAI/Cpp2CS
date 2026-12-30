@@ -48,7 +48,8 @@ internal sealed class MachineEffects(ValueModel values, TypeOracle oracle)
 
     public EffectSummary Statement(Stmt statement, IReadOnlySet<Sym> nonNull)
     {
-        var effect = Operation(statement);
+        // 已知非空的对象再判一次空不会抛出。
+        var effect = statement is Call { Op.Kind: OpKind.NullCheck } check && values.Operands(check) is [_, var target, ..] && nonNull.Contains(SymTable.Resolve(target)) ? EffectSummary.None : Operation(statement);
         foreach (var read in values.ReadsAt(statement)) effect |= Read(read, nonNull).Effects;
         var seen = new HashSet<Sym>(ReferenceEqualityComparer.Instance);
         foreach (var value in values.Operands(statement)) effect |= Computation(value, seen);
