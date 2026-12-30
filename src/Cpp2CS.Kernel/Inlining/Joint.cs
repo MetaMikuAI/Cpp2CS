@@ -312,10 +312,10 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
                     continue;
                 case (StopKind.Throw, StopKind.Throw):
                     return SameThrow(path, a.Thrown!, b.Thrown!) is { } different ? Failed(path, different) : new(path, null);
-                case (StopKind.Event, StopKind.Throw) when Raised(path.A, path.Phi, a.Event!, path.Serial + 1) is { } raised:
-                    return SameThrow(path, raised, b.Thrown!) is { } differentA ? Failed(path, differentA) : new(path, null);
-                case (StopKind.Throw, StopKind.Event) when Raised(path.B, path.Phi, b.Event!, path.Serial + 1) is { } raised:
-                    return SameThrow(path, a.Thrown!, raised) is { } differentB ? Failed(path, differentB) : new(path, null);
+                case (StopKind.Event, StopKind.Throw) when Raised(path, true, a.Event!) is { } raised:
+                    return SameThrow(path, raised.Thrown, b.Thrown!, raised.At) is { } differentA ? Failed(path, differentA) : new(path, null);
+                case (StopKind.Throw, StopKind.Event) when Raised(path, false, b.Event!) is { } raised:
+                    return SameThrow(path, a.Thrown!, raised.Thrown, raised.At) is { } differentB ? Failed(path, differentB) : new(path, null);
                 case (StopKind.Return, StopKind.Return):
                     return SameReturn(path, a.Value, b.Value) is { } different2 ? Failed(path, different2) : new(path, null);
                 default:
@@ -803,14 +803,16 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     /// <summary>
     /// 停着的构造做的是 throw new E()：默认构造的异常，接着没有别的操作就抛出它。与运行时抛出的 E 是同一件事（见 <see cref="CheckOp"/>）：
     /// 库里专门抛异常的方法写成 throw new E()，IL2CPP 换成内建的地方（如 Span 的下标）直接由运行时抛出。
+    /// 写入不是观察点，构造之后还改过公共存储或异常自己的，不是同一件事。At：走到抛出时的情形，抛出的地方与构造的地方可以不在同一个 try 里。
     /// </summary>
-    private ThrowInfo? Raised(SideState side, ImmutableList<Term> phi, EventInfo evt, int serial)
+    private (ThrowInfo Thrown, JointPath At)? Raised(JointPath path, bool a, EventInfo evt)
     {
         if (evt is not { Kind: EventKind.Construct, Inlined: false, Arguments: [], Identity: MethodRef { DeclaringType: DefinitionRef type } }) return null;
-        var ahead = side.Clone();
-        var made = interpreter.Result(evt, serial);
-        interpreter.Complete(ahead, evt, made);
-        return interpreter.Advance(ahead, phi) is { Kind: StopKind.Throw, Thrown: { ExceptionType: null, Exception: { } thrown } } && ReferenceEquals(thrown, made) ? new ThrowInfo(type.Definition.FullName, null) : null;
+        var at = path.Clone();
+        var (side, made) = (a ? at.A : at.B, interpreter.Result(evt, path.Serial + 1));
+        interpreter.Complete(side, evt, made);
+        return interpreter.Advance(side, path.Phi) is { Kind: StopKind.Throw, Thrown: { ExceptionType: null, Exception: { } thrown } } && ReferenceEquals(thrown, made)
+            && !PublicWrites(side).Any() && !side.Writes.Any(w => w.Location.Root == RootKind.Field && ReferenceEquals(w.Location.Args[0], made)) ? (new ThrowInfo(type.Definition.FullName, null), at) : null;
     }
 
     /// <summary>
@@ -1104,12 +1106,13 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         return null;
     }
 
-    private string? SameThrow(JointPath path, ThrowInfo a, ThrowInfo b)
+    /// <param name="at">抛出那一刻的情形，与 path 不同时给出，见 <see cref="Raised"/>。</param>
+    private string? SameThrow(JointPath path, ThrowInfo a, ThrowInfo b, JointPath? at = null)
     {
         if (a.ExceptionType != b.ExceptionType) return $"抛出的异常不同（{a.ExceptionType ?? "对象"} 与 {b.ExceptionType ?? "对象"}）";
         if (a.Exception is not null && (b.Exception is null || !Solver.UnifyUnder(path.Phi, MapCells(Terms, path.CellMap, a.Exception), b.Exception))) return "抛出的异常对象不同";
         if (a.Exception is not null) { interpreter.Escape(path.A, a.Exception); interpreter.Escape(path.B, b.Exception!); }
-        return SameHeap(path, false) ?? SameContext(path);
+        return SameHeap(path, false) ?? SameContext(at ?? path);
     }
 
     private string? SameReturn(JointPath path, Term? a, Term? b)

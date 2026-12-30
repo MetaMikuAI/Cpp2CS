@@ -12,6 +12,8 @@ internal static partial class InlineRulesChecks
     {
         Reach_ExplicitImplementation(check);
         Reach_RaisedByTheRuntime(check);
+        Reach_BetweenCreationAndThrow(check);
+        Reach_ThrownElsewhere(check);
         Reach_FlagFoldedAway(check);
         Reach_FirstElement(check);
         Reach_ForwardedToOwnField(check);
@@ -64,6 +66,72 @@ internal static partial class InlineRulesChecks
             var result = f.Fold(caller, f.One(caller, f.NotNull(0xe, f.Arg(0, type)), f.Call(0xf, f.Look, null, null), f.Let(0x10, length, f.Field(f.Arg(0, type), count, 0x10)), new ManagedCheck(0x11, f.Equal(f.Arg(1, f.E.Int32), length, Cond.Uge), Env.Ref(range)),
                 f.Let(0x12, item, f.Field(f.Arg(0, type), data, 0x12)), new ManagedReturn(0x13, item)), (at, template), (fail, thrower));
             check.Equal(!other && !busy, Lab.Found(result, at) is not null, $"可达：{name}");
+        }
+    }
+
+    /// <summary>抛出异常的方法在构造与抛出之间还写过内存：运行时直接抛出时没有这次写入，写成对它的调用会多改一处。只把异常放进自己的局部时没有别的效果。</summary>
+    private static void Reach_BetweenCreationAndThrow(Assertions check)
+    {
+        foreach (var name in new[] { "放进自己的局部", "改写了静态字段", "把异常存进了静态字段", "改写了异常自己的字段" })
+        {
+            var f = new Lab();
+            var exception = f.E.AddType(f.E.Core, "System", "Exception", TypeAttributes.Public | TypeAttributes.Class);
+            var code = f.E.AddField(exception, "code", FieldAttributes.Public, f.E.Int32);
+            var range = f.E.AddMethod(f.E.AddType(f.E.Core, "System", "IndexOutOfRangeException", TypeAttributes.Public | TypeAttributes.Class, Env.Ref(exception)), ".ctor", Constructor, f.E.Void);
+            var (failures, last) = (f.E.AddField(f.Pool, "failures", FieldAttributes.Public | FieldAttributes.Static, f.E.Int32), f.E.AddField(f.Pool, "last", FieldAttributes.Public | FieldAttributes.Static, Env.Ref(exception)));
+            var buffer = f.Class("Buffer");
+            var (count, data) = (f.E.AddField(buffer, "count", FieldAttributes.Private, f.E.Int32), f.E.AddField(buffer, "data", FieldAttributes.Private, f.Object));
+            var type = Env.Ref(buffer);
+            var fail = f.Method(f.Pool, "Fail", f.E.Void);
+            var at = f.Instance(buffer, "At", f.Object, ("i", f.E.Int32));
+            var self = new ArgumentValue(-1, type, 64);
+            var (n, d, made, copy) = (f.Local(1, f.E.Int32), f.Local(2, f.Object), f.Local(3, Env.Ref(exception)), f.Local(4, Env.Ref(exception)));
+            ManagedStatement late = name switch
+            {
+                "改写了静态字段" => new ManagedStore(2, new StaticFieldValue(Env.Ref(failures), f.E.Int32, 32), f.Int(5)),
+                "把异常存进了静态字段" => new ManagedStore(2, new StaticFieldValue(Env.Ref(last), Env.Ref(exception), 64), made),
+                "改写了异常自己的字段" => new ManagedStore(2, f.Field(made, code), f.Int(5)),
+                _ => f.Let(2, copy, made),
+            };
+            var template = f.Blocks(at, (1, [f.Call(0, f.Look, null, null), f.Let(1, n, f.Field(self, count)), new ManagedBranch(2, f.Equal(f.Arg(0, f.E.Int32), n, Cond.Ult), Lab.To(5), Lab.To(3))]),
+                (3, [f.Call(3, fail, null, null), new ManagedThrow(4, f.Null(f.Object))]), (5, [f.Let(5, d, f.Field(self, data)), new ManagedReturn(6, d)]));
+            var thrower = f.One(fail, f.Let(1, made, new NewObjectValue(Env.Ref(range), [])), late, new ManagedThrow(3, made));
+            var caller = f.Caller(f.Object, ("b", type), ("i", f.E.Int32));
+            var (length, item) = (f.Local(5, f.E.Int32), f.Local(6, f.Object));
+            var result = f.Fold(caller, f.One(caller, f.NotNull(0xe, f.Arg(0, type)), f.Call(0xf, f.Look, null, null), f.Let(0x10, length, f.Field(f.Arg(0, type), count, 0x10)), new ManagedCheck(0x11, f.Equal(f.Arg(1, f.E.Int32), length, Cond.Uge), Env.Ref(range)),
+                f.Let(0x12, item, f.Field(f.Arg(0, type), data, 0x12)), new ManagedReturn(0x13, item)), (at, template), (fail, thrower));
+            check.Equal(name == "放进自己的局部", Lab.Found(result, at) is not null, $"可达：构造与抛出之间{name}");
+        }
+    }
+
+    /// <summary>
+    /// 调用方自己造出异常再抛出，模板由运行时在同一处抛出。两者相同，看的是抛出的那一刻：抛出的地方在 try 里、构造在外面时，异常会被接住；
+    /// 处理块要读的局部在构造之后才改写时，接住之后读到的不同。
+    /// </summary>
+    private static void Reach_ThrownElsewhere(Assertions check)
+    {
+        foreach (var (name, tried, late) in new[] { ("没有处理块", Array.Empty<ulong>(), false), ("两处都在 try 里", [0x10, 0x20, 0x30, 0x40], false), ("只有抛出在 try 里", [0x40], false), ("处理块要读的局部在构造之后改写", new ulong[] { 0x10, 0x20, 0x30, 0x40 }, true) })
+        {
+            var f = new Lab();
+            var exception = Env.Ref(f.E.AddType(f.E.Core, "System", "Exception", TypeAttributes.Public | TypeAttributes.Class));
+            var range = f.E.AddMethod(f.E.AddType(f.E.Core, "System", "IndexOutOfRangeException", TypeAttributes.Public | TypeAttributes.Class, exception), ".ctor", Constructor, f.E.Void);
+            var buffer = f.Class("Buffer");
+            var (count, data) = (f.E.AddField(buffer, "count", FieldAttributes.Private, f.E.Int32), f.E.AddField(buffer, "data", FieldAttributes.Private, f.Object));
+            var type = Env.Ref(buffer);
+            var at = f.Instance(buffer, "At", f.Object, ("i", f.E.Int32));
+            var self = new ArgumentValue(-1, type, 64);
+            var (n, d) = (f.Local(1, f.E.Int32), f.Local(2, f.Object));
+            var template = f.One(at, f.Call(0, f.Look, null, null), f.Let(1, n, f.Field(self, count)), new ManagedCheck(2, f.Equal(f.Arg(0, f.E.Int32), n, Cond.Uge), Env.Ref(range)), f.Let(3, d, f.Field(self, data)), new ManagedReturn(4, d));
+            var caller = f.Caller(f.Object, ("b", type), ("i", f.E.Int32), ("x", f.Object));
+            var (length, item, made, seen) = (f.Local(4, f.E.Int32), f.Local(5, f.Object), f.Local(6, exception), f.Local(7, f.Object));
+            var body = f.Blocks(caller, (0, [f.NotNull(0xd, f.Arg(0, type)), f.Let(0xe, seen, f.Arg(2, f.Object)), new ManagedJump(0xf, Lab.To(0x10))]),
+                (0x10, [f.Call(0x10, f.Look, null, null), f.Let(0x11, length, f.Field(f.Arg(0, type), count, 0x11)), new ManagedBranch(0x12, f.Equal(f.Arg(1, f.E.Int32), length, Cond.Ult), Lab.To(0x20), Lab.To(0x30))]),
+                (0x20, [f.Let(0x20, item, f.Field(f.Arg(0, type), data, 0x20)), new ManagedReturn(0x21, item)]),
+                (0x30, [f.Let(0x30, made, new NewObjectValue(Env.Ref(range), [])), .. late ? [f.Let(0x31, seen, f.Null(f.Object))] : Array.Empty<ManagedStatement>(), new ManagedJump(0x32, Lab.To(0x40))]),
+                (0x40, [new ManagedThrow(0x40, made)]), (0x50, [new ManagedReturn(0x50, seen)]));
+            body = tried.Length == 0 ? body with { Blocks = [.. body.Blocks.Take(5)] } : body with { Regions = [new ManagedRegion(tried, 0x50, [0x50], f.Local(8, f.Object), ManagedRegionKind.Catch)] };
+            var result = f.Fold(caller, body, (at, template));
+            check.Equal(tried.Length is 0 or 4 && !late, Lab.Found(result, at) is not null, $"可达：调用方自己抛出，{name}");
         }
     }
 
