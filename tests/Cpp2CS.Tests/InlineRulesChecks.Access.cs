@@ -105,6 +105,7 @@ internal static partial class InlineRulesChecks
         Access_BoxedBaseCall(check);
         Access_Terms(check);
         Access_NestedMergeKeepsInterface(check);
+        Access_ReceiverIsLeadingField(check);
         Access_InternalCallNames(check);
         Access_FieldBehindHiddenHelper(check);
         Access_HelperInlinedOnlyInCaller(check);
@@ -812,6 +813,33 @@ internal static partial class InlineRulesChecks
             foreach (var (from, to) in new[] { (head, inner), (head, third), (inner, first), (inner, second), (first, nested), (second, nested), (nested, outer), (third, outer) }) MachineFunction.AddEdge(from, to);
             var passed = Lowered(f, caller, facts, head, inner, first, second, nested, third, outer).Body?.Blocks.SelectMany(b => b.Statements).OfType<ManagedCall>().SingleOrDefault(c => c.Invocation.Method.Method == take)?.Invocation.Arguments[0];
             check.Equal(missing < 0, passed?.Type.Equals(signer) == true, $"访问权限：两层汇合的类型，{name}");
+        }
+    }
+
+    /// <summary>传的是 Awaiter 的引用，被调方法属于它唯一的字段的类型：两者地址和大小都相同，接收者是那个字段的地址。那个字段不在开头时地址不是它的。</summary>
+    private static void Access_ReceiverIsLeadingField(Assertions check)
+    {
+        foreach (var leading in new[] { true, false })
+        {
+            var f = new FoldedCallChecks.Fixture();
+            TypeDef Struct(string name, int size, params (string Name, TypeRef Type, int Offset)[] members)
+            {
+                var type = f.AddType("Tests.dll", name, TypeAttributes.Public, valueType: true);
+                type.Size = size;
+                type.Fields = [.. members.Select((m, i) => new FieldDef { Index = 7000 + i, Owner = type, Name = m.Name, Attributes = FieldAttributes.Public, Type = m.Type, Offset = m.Offset })];
+                return type;
+            }
+            var task = Struct("Task", 8, ("value", f.Int64, 0));
+            var held = new DefinitionRef(task, []);
+            var awaiter = new DefinitionRef(leading ? Struct("Awaiter", 8, ("task", held, 0)) : Struct("Awaiter", 16, ("state", f.Int64, 0), ("task", held, 8)), []);
+            var done = f.AddMethod(task, "Done", MethodAttributes.Public, f.Void, 0x06000400);
+            var caller = f.AddMethod(f.AddType("Tests.dll", "Host", TypeAttributes.Public), "Run", MethodAttributes.Public | MethodAttributes.Static, f.Void, 0x06000401, f.Param("a", new ByRefRef(awaiter)));
+            const ulong entry = 0x4000;
+            var facts = f.BuildFacts(new Dictionary<ulong, MethodRef[]> { [entry] = [new(done, [], [])] });
+            var receiver = Lowered(f, caller, facts, new Block(0) { End = 0x10, Statements = [
+                new Call(4, CallKind.Direct, Expr.C(entry, 64)) { Sources = [Storage.Gpr(0)], Arguments = [new Use(new Variable(Storage.Gpr(0), 0), 64)] }, new Return(8)] })
+                .Body?.Blocks.SelectMany(b => b.Statements).OfType<ManagedCall>().SingleOrDefault(c => c.Invocation.Method.Method == done)?.Invocation.Receiver;
+            check.Equal(leading, receiver is AddressValue { Target: FieldValue { Field.Field.Name: "task" } }, leading ? "访问权限：接收者是引用所指结构体开头的字段" : "访问权限：后面的字段地址不同，不取开头");
         }
     }
 

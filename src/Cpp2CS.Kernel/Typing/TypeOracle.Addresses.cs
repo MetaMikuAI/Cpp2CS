@@ -166,12 +166,13 @@ public sealed partial class TypeOracle
         _ => null,
     };
 
-    /// <summary>值在期望的托管指针类型下是位置的地址时的位置。</summary>
+    /// <summary>值在期望的托管指针类型下是位置的地址时的位置。引用指向的结构体开头正是要的类型时（awaiter 里的 task），取里面那个字段的地址：两者地址相同。</summary>
     public Location? AddressArm(Sym value, TypeRef? expected) =>
         expected is ByRefRef { Element: var element } && SymTable.Resolve(value) is var sym
         && (sym is OpSym { Op: { Kind: OperatorKind.Binary, Binary: BinOp.Add } }
             or EntitySym { Symbol.Kind: SymbolKind.StaticFields or SymbolKind.ThreadStaticFields }
-            || sym is PhiSym phi && !ReferenceEquals(Decompose(phi).Root, phi)) ? Addressed(sym, element) : null;
+            || sym is PhiSym phi && !ReferenceEquals(Decompose(phi).Root, phi)
+            || TypeOf(sym) is ByRefRef { Element: var outer } && !outer.Equals(element) && Inside(outer, element) is not null) ? Addressed(sym, element) : null;
 
     /// <summary>地址处类型为 element 的位置；表示链上的外层按字段进入。</summary>
     private Location? Addressed(Sym address, TypeRef element)
