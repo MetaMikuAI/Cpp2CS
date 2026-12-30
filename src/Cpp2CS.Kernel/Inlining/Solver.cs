@@ -151,6 +151,7 @@ internal sealed class Solver(TermTable terms, ManagedTypes? types = null)
         }
         // 含单个未绑定形参的常量运算直接解出形参的常数值（零扩展的乘法、移位、加减），再按结构比较。
         if (c.IsConstant && SolveConstant(t, c, trial)) return true;
+        if (t.IsOp(OpCode.Compare) && c.IsOp(OpCode.Compare) && c.Args[1].IsConstant && MatchBound(t, c, trial)) return true;
         // 结合的次序不同时，两个运算数各自对得上也可能配错了项：可以重排的运算先逐项对应。
         if (t.IsOp(OpCode.Binary) && t.Width == c.Width && TermTable.Associative(t.BinOp))
         {
@@ -179,7 +180,7 @@ internal sealed class Solver(TermTable terms, ManagedTypes? types = null)
 
     /// <summary>
     /// 连加、连异或一类：不看结合的次序，逐项对应。不含形参的项两侧都要有；余下只有一项含形参时，调用方余下的各项合起来就是它，
-    /// 有几项时个数要相同，依次试着对应。
+    /// 有几项时个数要相同，依次试着对应。调用方没有剩下的项时，含形参的那一项是零（相乘时是一）：下标乘元素大小，取第一个元素时只剩元素大小。
     /// </summary>
     private bool MatchParts(Term t, Term c, Dictionary<Term, Term> trial)
     {
@@ -190,7 +191,7 @@ internal sealed class Solver(TermTable terms, ManagedTypes? types = null)
             if (part.HasFormal) open.Add(part);
             else if (rest.FindIndex(p => ReferenceEquals(p, part)) is >= 0 and var at) rest.RemoveAt(at);
             else return false;
-        if (rest.Count == 0) return false;
+        if (rest.Count == 0) return open is [var none] && op is BinOp.Add or BinOp.Mul && MatchFree(none, terms.Constant(op == BinOp.Mul ? 1UL : 0UL, width), trial);
         if (open is [var only]) return MatchFree(only, rest is [var single] ? single : terms.Chain(op, rest, width), trial);
         const int most = 4;
         return open.Count == rest.Count && open.Count <= most && Assign(0);
@@ -209,6 +210,22 @@ internal sealed class Solver(TermTable terms, ManagedTypes? types = null)
             }
             return false;
         }
+    }
+
+    /// <summary>与常量的比较归一过写法（0 &lt; n 是 n != 0，3 &lt; n 是 n &gt;= 4）：一端是形参时，取使归一后写法相同的那个常数。两端都是形参时与什么检查都对得上，不算。</summary>
+    private bool MatchBound(Term t, Term c, Dictionary<Term, Term> trial)
+    {
+        if (Array.FindIndex(t.Args, a => a.IsAtom(AtomKind.Formal) && !trial.ContainsKey(a)) is not (>= 0 and var side) || t.Args[1 - side].IsAtom(AtomKind.Formal)) return false;
+        foreach (var step in new[] { 0L, 1, -1 })
+        {
+            var bound = terms.Constant(c.Args[1].Bits + (ulong)step, t.Args[side].Width);
+            var fixedTo = side == 0 ? terms.Compare(t.Cond, bound, t.Args[1]) : terms.Compare(t.Cond, t.Args[0], bound);
+            var saved = new Dictionary<Term, Term>(trial, ReferenceEqualityComparer.Instance);
+            trial[t.Args[side]] = bound;
+            if (fixedTo.IsOp(OpCode.Compare) && fixedTo.Cond == c.Cond && ReferenceEquals(fixedTo.Args[1], c.Args[1]) && (ReferenceEquals(fixedTo.Args[0], c.Args[0]) || MatchFree(fixedTo.Args[0], c.Args[0], trial))) return true;
+            Restore(trial, saved);
+        }
+        return false;
     }
 
     private bool TryAddIdentity(Term t, Term c, Dictionary<Term, Term> trial)
@@ -272,6 +289,12 @@ internal sealed class Solver(TermTable terms, ManagedTypes? types = null)
                 {
                     var width = t.Width;
                     if (width is <= 0 or > 64) break;
+                    // 乘以一个不含形参的量得零：取乘以零。
+                    if (t.BinOp == BinOp.Mul && c.Bits == 0 && t.Args[0].HasFormal != t.Args[1].HasFormal)
+                    {
+                        Ok = t.Args.First(a => a.HasFormal) is var factor && Try(factor, 0, factor.Width);
+                        break;
+                    }
                     var mask = Mask(width);
                     var left = t.Args[1].IsConstant ? t.Args[0]
                         : t.Args[0].IsConstant && Commutative(t) ? t.Args[1] : null;

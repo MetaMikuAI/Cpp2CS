@@ -449,12 +449,16 @@ internal sealed class InlineProof
             }
     }
 
-    /// <summary>证明的进展：待证访问数，其次是读入待证访问的局部的使用数（一次读取可能被多个内联共用）。</summary>
+    /// <summary>
+    /// 证明的进展：待证访问数，其次是读入待证访问的局部的使用数（一次读取可能被多个内联共用）。待证的构造里由局部的引用偏移得来的指针也算一次：
+    /// 它原来取自结构体自己的指针字段（span.Slice(1) 里的 new Span(ref _pointer + 1, …)），换成别的调用返回的引用之后，没有模板能对上这个构造。
+    /// </summary>
     private static (int Pending, int Uses) Progress(ManagedBody body)
     {
         var statements = body.Blocks.SelectMany(b => b.Statements).ToArray();
         var held = Holding(body);
-        return (Pending(body).Count(), statements.SelectMany(Program.Uses).Count(held.Contains));
+        return (Pending(body).Count(), statements.SelectMany(Program.Uses).Count(held.Contains) + Pending(body).Select(p => p.Access).OfType<NewObjectValue>()
+            .Count(n => n.Arguments.SelectMany(ManagedValues.Walk).Any(v => v is PointerOffsetValue { Pointer: LocalValue { Type: ByRefRef } or AddressValue { Target: IndirectValue { Address: LocalValue { Type: ByRefRef } } } })));
     }
 
     /// <summary>一次证成的替换。Primary：待证访问减少；否则只减少了读入待证访问的局部的使用。</summary>

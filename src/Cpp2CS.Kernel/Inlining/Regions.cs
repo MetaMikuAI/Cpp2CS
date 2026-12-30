@@ -726,6 +726,8 @@ internal sealed class RegionProver(ManagedTypes types, InlineEvidence evidence, 
             case OpCode.Binary:
                 {
                     if (Sub(0) is not { } l || Sub(1, l.Type) is not { } r) return null;
+                    // 引用加偏移不是能写的值：指针取自结构体的字段时可以这样算，换成调用返回的引用就不行了。
+                    if (l.Type is ByRefRef || r.Type is ByRefRef) return null;
                     return new BinaryValue(term.BinOp, l, r, term.Hint ?? want ?? l.Type, term.Width);
                 }
             case OpCode.Unary:

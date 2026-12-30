@@ -835,8 +835,10 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
         Siblings(path);
         if (returned is not null) returned = MapCells(Terms, path.CellMap, returned);
         if (returned is null || !Solver.Apply(returned).HasFormal) return;
+        // 返回值多半是区域里算出来的：一进来就有的值（实参、局部）放在后面，否则原样的一份也能当成取从零开始的一段。
+        var given = path.B.Frames[0].Arguments.Concat(path.B.Trace.FirstOrDefault()?.Env.Values ?? []).ToHashSet<Term>(ReferenceEqualityComparer.Instance);
         var candidates = path.B.Trace.SelectMany(p => p.Nodes.Values).Concat(path.B.Frames[0].Env.Values)
-            .Where(c => !c.HasFormal && !c.IsConstant).Distinct(ReferenceEqualityComparer.Instance).Cast<Term>().ToArray();
+            .Where(c => !c.HasFormal && !c.IsConstant).Distinct(ReferenceEqualityComparer.Instance).Cast<Term>().OrderBy(given.Contains).ToArray();
         var parts = returned.Kind == TermKind.Tuple && returned.Key is DefinitionRef structure
             ? [returned, .. returned.Args.Where((_, i) => !Terms.IsView(structure, i))] : new[] { returned };
         foreach (var part in parts)
