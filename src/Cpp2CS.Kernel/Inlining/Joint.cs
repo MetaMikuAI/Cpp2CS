@@ -24,8 +24,8 @@ internal sealed class JointPath
     public int Since { get; set; }
     /// <summary>发现：模板的返回路径的标识，模板返回时给出；返回之后调用方再分叉出来的路径与它相同。</summary>
     public object? Returned { get; set; }
-    /// <summary>发现：模板在这个真实调用之前都对得上，到它这里对不上。</summary>
-    public MethodRef? Blocked { get; set; }
+    /// <summary>发现：模板在这个真实调用之前都对得上，到它这里对不上；Ending：它之后只有抛出。</summary>
+    public (MethodRef Method, bool Ending)? Blocked { get; set; }
     /// <summary>最近一对对应的事件（调用方一侧）。</summary>
     public EventInfo? Last { get; set; }
     /// <summary>发现：路径因等待而失败（模板停着时调用方绕回，或路径预算用尽），不是因为两侧不对应。</summary>
@@ -310,6 +310,10 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
                     continue;
                 case (StopKind.Throw, StopKind.Throw):
                     return SameThrow(path, a.Thrown!, b.Thrown!) is { } different ? Failed(path, different) : new(path, null);
+                case (StopKind.Event, StopKind.Throw) when Raised(path.A, path.Phi, a.Event!, path.Serial + 1) is { } raised:
+                    return SameThrow(path, raised, b.Thrown!) is { } differentA ? Failed(path, differentA) : new(path, null);
+                case (StopKind.Throw, StopKind.Event) when Raised(path.B, path.Phi, b.Event!, path.Serial + 1) is { } raised:
+                    return SameThrow(path, a.Thrown!, raised) is { } differentB ? Failed(path, differentB) : new(path, null);
                 case (StopKind.Return, StopKind.Return):
                     return SameReturn(path, a.Value, b.Value) is { } different2 ? Failed(path, different2) : new(path, null);
                 default:
@@ -318,10 +322,13 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
             }
             void Block()
             {
-                if (mode == JointMode.Discovery && path.Serial > 0 && a.Event is { Kind: EventKind.Call, Inlined: false, Virtual: false, Identity: MethodRef called }) path.Blocked = called;
+                if (mode == JointMode.Discovery && a.Event is { Kind: EventKind.Call, Inlined: false, Virtual: false, Identity: MethodRef called } && Ends(path.A.Top) is var ending && (ending || path.Serial > 0)) path.Blocked = (called, ending);
             }
         }
     }
+
+    /// <summary>停着的调用之后只有抛出：它自己不返回（后面是抛出空对象，见 <see cref="Unreachable"/>），或者造出要抛的异常。</summary>
+    private static bool Ends(Frame frame) => frame.Program.Units[frame.Unit].Ops.Skip(frame.Op + 1).SkipWhile(o => o is PureOp or LocalOp).FirstOrDefault() is ThrowOp;
 
     /// <summary>发现：模板上次推进以来调用方第二次执行到的语句。</summary>
     private static (ulong Block, int Statement)? Looped(JointPath path)
@@ -789,6 +796,19 @@ internal sealed class Joint(Interpreter interpreter, Func<MethodRef, Program?> t
     private bool CannotThrow(EventInfo evt) =>
         evt is { Kind: EventKind.Call, Identity: MethodRef method } && !(evt.Virtual && method.Method.IsOverridable) && !method.Method.IsAbstract
         && templates(method) is { } template && template.Total;
+
+    /// <summary>
+    /// 停着的构造做的是 throw new E()：默认构造的异常，接着没有别的操作就抛出它。与运行时抛出的 E 是同一件事（见 <see cref="CheckOp"/>）：
+    /// 库里专门抛异常的方法写成 throw new E()，IL2CPP 换成内建的地方（如 Span 的下标）直接由运行时抛出。
+    /// </summary>
+    private ThrowInfo? Raised(SideState side, ImmutableList<Term> phi, EventInfo evt, int serial)
+    {
+        if (evt is not { Kind: EventKind.Construct, Inlined: false, Arguments: [], Identity: MethodRef { DeclaringType: DefinitionRef type } }) return null;
+        var ahead = side.Clone();
+        var made = interpreter.Result(evt, serial);
+        interpreter.Complete(ahead, evt, made);
+        return interpreter.Advance(ahead, phi) is { Kind: StopKind.Throw, Thrown: { ExceptionType: null, Exception: { } thrown } } && ReferenceEquals(thrown, made) ? new ThrowInfo(type.Definition.FullName, null) : null;
+    }
 
     /// <summary>
     /// 走到了不返回的调用后面。编译器知道被调方只会抛出时，不在调用后面生成代码，恢复出来是抛出空对象；不知道时照常往下走。

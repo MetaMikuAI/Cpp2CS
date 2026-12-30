@@ -163,8 +163,11 @@ internal sealed class InlineProof
     /// <summary>template 单独编译时把 target 内联了：它自己不调用 target，却做了只有 target 才做得到的调用。</summary>
     private bool Swallows(Program template, MethodRef target) => evidence.Opens(target) && !template.Callees.Any(c => SameMethod(c.Method, target))
         && Template(target) is { } inner && inner.Callees.Any(c => Hidden(c.Method) && template.Callees.Any(t => SameMethod(t.Method, c.Method)));
-    /// <summary>模板在这次真实调用之前都对得上：调用方里可能连它也内联了。访问得到的那种，调用方里内联的部分会先折回成对它的调用。</summary>
-    private bool Openable(MethodRef method) => Hidden(method) && evidence.Opens(method) && Template(method) is not null && opened.Add(method);
+    /// <summary>
+    /// 模板在这次真实调用之前都对得上：调用方里可能连它也内联了。访问得到的那种，调用方里内联的部分会先折回成对它的调用；
+    /// 只为抛异常而有的方法（ending）除外，内联之后只剩抛出，没有什么可以折回；它们不调用别的什么，恢复模板时也可以展开。
+    /// </summary>
+    private bool Openable(MethodRef method, bool ending) => (ending ? evidence.Brief(method) : Hidden(method) && evidence.Opens(method)) && Template(method) is not null && opened.Add(method);
 
     private readonly Dictionary<MethodRef, bool> hidden = [];
     /// <summary>调用方访问不到的方法。</summary>

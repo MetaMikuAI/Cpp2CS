@@ -21,11 +21,13 @@ internal sealed class InlineEvidence(ManagedTypes types, MethodRef caller, Func<
         new(types, method, summaries, referenced, outermost ? MemberReferrers.For(facts) : null, outermost ? MemberReferrers.Witnesses(facts, entry).Concat(MemberReferrers.SharedWitnesses(facts, method)).Except(referenced).ToArray() : null)
         {
             // 编译器只内联短的方法。
-            Opens = m => outermost && facts.Code.At(m.Method.Address) is { Size: <= 512 },
+            Opens = m => outermost && facts.Code.At(m.Method.Address) is { Size: <= 512 }, Brief = m => facts.Code.At(m.Method.Address) is { Size: <= 512 },
         };
 
     /// <summary>这个方法在有的地方内联、有的地方留作调用：候选和调用方的取舍可能不同，值得为它再看一层。和反向引用一样，恢复模板时不看。</summary>
     public Func<MethodRef, bool> Opens { get; init; } = _ => true;
+    /// <summary>方法的原生代码很短。</summary>
+    public Func<MethodRef, bool> Brief { get; init; } = _ => true;
 
     public ManagedTypes Types => types;
     public MethodRef Caller => caller;
